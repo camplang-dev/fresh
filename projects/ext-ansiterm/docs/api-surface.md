@@ -196,6 +196,11 @@ public void setCursorStyle(CursorStyle style);
 public void clear(ClearType clearType = ALL);
 public void scrollUp(ushort rows = 1);
 public void scrollDown(ushort rows = 1);
+public void setScrollRegion(ushort top, ushort bottom);
+public void resetScrollRegion();
+public void insertLines(ushort rows = 1);
+public void deleteLines(ushort rows = 1);
+public void eraseLine(ClearType clearType = CURRENT_LINE);
 public void setTitle(const char[] title);
 public void enterAlternateScreen();
 public void leaveAlternateScreen();
@@ -204,6 +209,16 @@ public void disableLineWrap();
 public void beginSynchronizedUpdate();
 public void endSynchronizedUpdate();
 ```
+
+`moveTo` and `setScrollRegion` use zero-based Camp coordinates. The ANSI
+sequences they emit are converted to the terminal's one-based coordinates.
+Scroll-region boundaries are inclusive. For example,
+`Terminal.Stdout.setScrollRegion(0, 23)` limits scrolling to rows 1 through 24
+in terminal coordinates.
+
+Scroll regions are sticky terminal state. If a program sets one, it should call
+`resetScrollRegion()` during cleanup, especially before leaving the alternate
+screen.
 
 ## Terminal State
 
@@ -281,6 +296,7 @@ static class AnsiStrings
 {
 	public inline string RESET_COLOR = "\x1B[39;49;59m";
 	public inline string RESET_ALL_ATTRIBUTES = "\x1B[0m";
+	public inline string RESET_SCROLL_REGION = "\x1B[r";
 
 	public static prep char[] foreground(overload Color color);
 	public static prep char[] foregroundRgb(RgbColor color);
@@ -294,6 +310,12 @@ static class AnsiStrings
 
 	public static prep char[] moveTo(ushort column, ushort row);
 	public static prep char[] clear(ClearType clearType = ALL);
+	public static prep char[] eraseLine(ClearType clearType = CURRENT_LINE);
+	public static prep char[] scrollUp(ushort rows = 1);
+	public static prep char[] scrollDown(ushort rows = 1);
+	public static prep char[] setScrollRegion(ushort top, ushort bottom);
+	public static prep char[] insertLines(ushort rows = 1);
+	public static prep char[] deleteLines(ushort rows = 1);
 	public static prep char[] copyToClipboard(const char[] text, ClipboardSelection selection = CLIPBOARD);
 }
 ```
