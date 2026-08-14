@@ -181,15 +181,16 @@ parseArgs(args, null, step => {
 Use `out string[]` to capture the rest immediately.
 
 ```camp
-string[] childArgs = default;
-
 parseArgs(args, null, step => {
 	if (step.match({ .longFlag = "" }, out string[] rest))
-		childArgs = rest;
+		runChild(rest);
 });
 ```
 
-The marker itself is not included in the returned remainder.
+The marker itself is not included in the returned remainder. The returned array
+is owned by the current `ArgStep`; it remains valid only until the callback
+returns and is then cleaned up by the parser. Copy any values you need to keep
+after the callback.
 
 ## Response files and inserted arguments
 
