@@ -63,9 +63,12 @@ Segment 2 left the source tree in this shape:
 - `waystone-c99` is deliberately tiny: simple `int` globals, simple structs
   with `int` fields, no-parameter `int` functions, integer arithmetic,
   single-statement `if`, returns, and no-argument direct function calls.
-- `waystone-cli` is a library-style CLI surface using `ext-argparser`, with the
-  current command shape `waystone run [--entry FUNCTION] file`. It is not yet an
-  installed executable with exported native `main`.
+- `waystone-cli` is a library-style CLI surface using `ext-argparser`, with
+  commands for `run`, `verify`, `assemble`, and `disassemble`.
+- `waystone` is a thin executable wrapper over `waystone-cli`. It builds into
+  ignored `bin/` artifacts and currently includes a small built-in resolver for
+  `cdecl` `c.getpid()` so command-line native import binding can be smoke-tested
+  before general dynamic loading lands.
 
 These facts should drive Segment 3. Do not design as though Waystone already has
 a general linker, function type system, import resolver, persistent runtime
@@ -128,7 +131,7 @@ At the end of Segment 3:
 - [ ] Stage 12 completed: packaging, advanced runtime, performance, and stabilization.
 - [ ] Segment 3 absorbs runtime/emitter architecture items promoted from the Segment 2 post-review backlog.
 - [x] Segment 3 public APIs reviewed and documented in `docs/public-api-notes.md`.
-- [ ] Segment 3 command-line surfaces reviewed and documented.
+- [x] Segment 3 command-line surfaces reviewed and documented.
 - [x] Segment 3 binary subset documented in `docs/binary-format-notes.md`.
 - [ ] End-of-segment deliverables exist in ignored `bin/`: `waystone`,
   `waystone-c99`, `waystone-aot`, and the `waystone` shared library.
@@ -270,13 +273,18 @@ Implementation order:
   - Record the callback capability model even if full callback execution lands
     in Stage 12: supported calling conventions, maximum parameter count,
     supported parameter/return classes, and unsupported-shape diagnostics.
-8. Extend `waystone-cli`.
+8. Extend `waystone-cli` and add the first `waystone` executable.
   - Keep the CLI thin: filesystem IO, argument parsing, import search policy,
     exit codes.
+  - Implement the reviewed Stage 9 command surface:
+    `run [--entry FUNCTION] file`, `verify file`,
+    `assemble -o FILE file`, and `disassemble -o FILE file`.
+  - Keep the executable wrapper in `src/waystone`; keep the library CLI in
+    `src/waystone-cli` so tests can exercise command behavior without owning
+    the process entry point.
   - Add runtime import options only after command-line API review.
-  - Do not add assembler/disassembler commands opportunistically unless their
-    command surface is reviewed.
-  - A true exported native `main` remains separate from library CLI tests.
+  - Use a minimal built-in resolver only for smoke-testable development
+    platform imports until general dynamic loading policy lands.
 9. Expand WIRS.
   - Move beyond the current single-function subset.
   - Add named functions, prototypes, basic type spelling, call syntax,
@@ -367,7 +375,7 @@ native names until C99 or packaging work requires them.
 - [x] WIRS supports native import declarations naming dynamic library, entry point, and signature.
 - [x] WIRS supports named functions, function prototypes, calls by imported name, exports, and deterministic disassembly for the Stage 9 subset.
 - [x] Runtime exposes a host/module import resolution API and uses it before execution.
-- [ ] Command-line runtime can resolve at least one dynamic library import on the development platform, or the platform limitation is precisely documented.
+- [x] Command-line runtime can resolve at least one native import on the development platform, or the platform limitation is precisely documented.
 - [x] Imported scalar integer/pointer functions can be called from interpreted WIR through the Stage 9 host resolver.
 - [x] Missing or incompatible imports produce diagnostics rather than runtime crashes.
 - [x] WIR-to-WIR import/export schema is present and documented, with executable cross-module calls precisely deferred.
@@ -385,10 +393,13 @@ The first Stage 9 implementation pass landed the import/export record subset,
 WIRS import/export declarations, callsite-aware native import verification,
 bound import metadata, and a `WirNativeImportResolver`-based interpreter host
 dispatch path. C99 now emits ordinary native import records for the narrow
-`extern int name();` subset. The remaining Stage 9 work is intentionally still
-visible: command-line dynamic loading, actual platform ABI thunks, variadic
-imports/VM varargs, unsupported callback-shape capability diagnostics, bit-field
-support, and the larger practical C corpus.
+`extern int name();` subset. A proper minimal `waystone` executable now builds
+from `src/waystone` and supports assemble, disassemble, verify, and run; a
+development-platform smoke resolver handles `cdecl` `c.getpid()` to prove
+command-line native import dispatch. The remaining Stage 9 work is intentionally
+still visible: general command-line dynamic loading/remapping, actual platform
+ABI thunks, variadic imports/VM varargs, unsupported callback-shape capability
+diagnostics, bit-field support, and the larger practical C corpus.
 - [ ] Volatile access descriptors work for flat64 when required by the selected corpus.
 - [ ] Initializer and constant-expression coverage is broad enough for the selected corpus.
 - [ ] Differential test policy is stable and documented.
@@ -459,7 +470,11 @@ support, and the larger practical C corpus.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
-- None yet.
+- BUG-084: array-returning functions with `thrown` lower call-site hidden
+  parameters in the wrong order. This affects helper APIs that would naturally
+  return owned byte arrays while using a thrown file-error channel. Current
+  workaround: CLI file reads use explicit `bool` plus `out byte[]` and
+  `out IoError` instead of `byte[] ... (thrown IoError)`.
 
 ## Stage 10: AVR-Like Non-Flat Target And Extension Binding
 

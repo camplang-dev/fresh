@@ -1,6 +1,6 @@
 # Waystone Public API Notes
 
-Status: living notes through Segment 2.
+Status: living notes through Segment 3 Stage 9.
 
 All Waystone Camp source uses namespace `Wstn`. Package boundaries are expressed
 through build files and source layout, not through namespace nesting. Public type
@@ -197,11 +197,28 @@ CLI public names:
 - `parseWirCliArgs`
 - `disposeWirCliOptions`
 - `runWirCliArgs`
+- `runWirCliArgsWithHost`
 
-The CLI layer uses `ext-argparser`. `parseWirCliArgs` currently returns an owned
-`string file`; callers that only parse must call `disposeWirCliOptions`. The
-first command surface is `run [--entry FUNCTION] file`. A true exported native
-`main` is deferred so tests do not fight the test harness entry point.
+The CLI layer uses `ext-argparser`. `parseWirCliArgs` returns owned `string`
+fields for input and output paths; callers that only parse must call
+`disposeWirCliOptions`.
+
+Current command surface:
+
+```text
+waystone run [--entry FUNCTION] file
+waystone verify file
+waystone assemble -o FILE file
+waystone disassemble -o FILE file
+```
+
+`runWirCliArgs` uses the import-free runtime convenience path.
+`runWirCliArgsWithHost` accepts an explicit `WirRuntimeHost` and is the path used
+by the `waystone` executable when native import resolution is needed. The first
+executable wrapper lives in `src/waystone` and builds into ignored `bin/`
+artifacts. Stage 9 intentionally keeps filesystem IO, command parsing, and the
+small built-in smoke-test resolver in the executable/CLI layer rather than in
+the runtime core.
 
 C99 producer public names:
 

@@ -3,7 +3,9 @@
 This file records project guidance that future LLM agents need in order to work
 on Waystone with little additional context. Keep it free of machine-identifying
 details such as personal absolute paths, hostnames, account names, and local-only
-tool quirks. Put those in `local/`, which is ignored by git.
+tool quirks. Put those in `local/`, which is ignored by git. Use ignored
+`tmp/` for scratch files, smoke-test inputs, temporary `.wir` output, and other
+throwaway artifacts.
 
 ## Project Identity
 
@@ -61,7 +63,8 @@ AOT from ABI bridge descriptors rather than compiled from C helper sources.
 - `src/waystone-target-flat64` defines the first flat 64-bit target.
 - `src/waystone-runtime` interprets bound WIR.
 - `src/waystone-c99` contains the early custom C99 frontend/producer.
-- `src/waystone-cli` contains the current CLI library surface.
+- `src/waystone-cli` contains the CLI library surface.
+- `src/waystone` contains the current `waystone` executable wrapper.
 
 Tests live with their package, usually under `src/<package>/tests`. Top-level
 integration tests should stay minimal and cross-layer. If Camp's test runner
@@ -131,8 +134,10 @@ dependency examples, inspect:
 
 ## CLI State
 
-The current `waystone-cli` package is a callable CLI library surface, not yet an
-installed executable with an exported native `main`. Current public names are:
+The current CLI has two layers: `src/waystone-cli` is the callable library
+surface used by tests and embedding code, and `src/waystone` builds the
+`waystone` executable into the ignored repository `bin/` directory. Current
+public names are:
 
 - `WirCliCommand`
 - `WirCliOptions`
@@ -140,15 +145,21 @@ installed executable with an exported native `main`. Current public names are:
 - `parseWirCliArgs`
 - `disposeWirCliOptions`
 - `runWirCliArgs`
+- `runWirCliArgsWithHost`
 
 The current command shape is:
 
 ```text
 waystone run [--entry FUNCTION] file
+waystone verify file
+waystone assemble -o FILE file
+waystone disassemble -o FILE file
 ```
 
-Assembler/disassembler command-line surfaces and a true native executable wrapper
-still need explicit API review before implementation.
+The executable currently has a tiny built-in native resolver for `cdecl`
+`c.getpid()` so Stage 9 can smoke-test native import binding from the command
+line. General dynamic loading, import remapping flags, variadic imports, and
+native callback thunks remain Segment 3 work.
 
 ## Compiler Bug Protocol
 
@@ -192,6 +203,7 @@ When the human gives durable general instructions, record them in one of:
 
 - `AGENTS.md` for repo-wide guidance that is safe to track;
 - `local/` for machine-specific or private guidance;
+- `tmp/` for ignored scratch files and temporary generated artifacts;
 - the active segment plan for stage-specific decisions and completion state.
 
 ## Privacy And Local Files
@@ -201,5 +213,6 @@ Before committing docs or bug reports, scan for personal absolute paths and
 replace them with relative paths or generalized descriptions.
 
 Use `local/` for private notes such as local checkout paths, local environment
-setup, shell aliases, or machine-specific troubleshooting. Files under `local/`
-must remain untracked.
+setup, shell aliases, or machine-specific troubleshooting. Use `tmp/` for
+scratch inputs and generated outputs. Files under `local/` and `tmp/` must
+remain untracked.
