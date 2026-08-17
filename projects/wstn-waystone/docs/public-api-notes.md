@@ -213,7 +213,10 @@ The C99 producer API is deliberately in-memory. It returns owned `.wir` bytes
 and diagnostics, and it emits through `WirEmitter`; it does not hand-pack binary
 sections. The Segment 2 subset accepts simple `int` globals, simple `struct`
 declarations with `int` fields, no-parameter `int` functions, and no-argument
-direct function calls.
+direct function calls. Stage 9 adds a narrow `extern int name();` declaration
+subset that emits ordinary `cdecl` native import records against logical library
+`"c"` and callsite-aware `CALL.D` instructions for calls to those prototypes.
+Richer declarators, arguments, headers, and variadic imports are still pending.
 
 C ABI review notes:
 
