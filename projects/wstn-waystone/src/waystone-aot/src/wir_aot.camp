@@ -1,0 +1,448 @@
+namespace Wstn;
+
+public struct WirAotOptions
+{
+	uint entryFunctionId;
+}
+
+public struct WirAotResult
+{
+	char[] text;
+	WirDiagnosticList diagnostics;
+
+	public bool succeeded() => !this.diagnostics.hasErrors();
+}
+
+public WirAotResult compileWirToNativeC(const byte[] bytes, WirTarget target, WirAotOptions options, within allocator)
+{
+	WirAotResult result = default;
+	WirReadResult read = readWirImage(bytes);
+	if (!read.succeeded())
+	{
+		result.diagnostics.add(wirAotError(read.code, 0));
+		return result;
+	}
+	WirVerifyResult verified = verifyWirImage(bytes);
+	if (!verified.succeeded())
+	{
+		result.diagnostics = verified.diagnostics;
+		return result;
+	}
+	WirBindResult bound = bindWirImage(bytes, target, { true });
+	if (!bound.succeeded())
+	{
+		result.diagnostics = bound.diagnostics;
+		return result;
+	}
+	result.text = emitWirNativeC(read.image, bound.module, options, &result.diagnostics);
+	return result;
+}
+
+char[] emitWirNativeC(WirImageView image, WirBoundModule module, WirAotOptions options, WirDiagnosticList* diagnostics, within allocator)
+{
+	auto output = new List<char>() finally delete;
+	WirSectionView functionSection;
+	WirSectionView codeSection;
+	bool hasSections = image.findSection(FUNCTIONS, out functionSection) && image.findSection(CODE, out codeSection);
+	if (!hasSections)
+	{
+		diagnostics.add(wirAotError(SECTION_OUT_OF_RANGE, 0));
+	}
+	else
+	{
+		uint entry = options.entryFunctionId == 0 ? findWirAotMainFunction(image) : options.entryFunctionId;
+		if (entry == 0)
+			entry = 1;
+
+		writeAotText(output, "#include <stdint.h>\n\n");
+		writeAotImports(output, image, module, diagnostics);
+		writeAotFunctionPrototypes(output, functionSection);
+		writeAotText(output, "\nint main(void)\n{\n    return (int)wstn_fn_");
+		writeAotUInt(output, entry);
+		writeAotText(output, "();\n}\n\n");
+		writeAotFunctions(output, image, functionSection, codeSection, module, diagnostics);
+	}
+	return output.takeBuffer();
+}
+
+void writeAotImports(List<char>* output, WirImageView image, WirBoundModule module, WirDiagnosticList* diagnostics)
+{
+	for (uint importIndex = 0; importIndex < module.importCount; importIndex++)
+	{
+		WirBoundImport import = module.imports[importIndex];
+		if ((import.flags & WIR_IMPORT_FLAG_VARIADIC) != 0)
+		{
+			diagnostics.add(wirAotError(UNSUPPORTED_NATIVE_SIGNATURE, import.id.raw()));
+			continue;
+		}
+		writeAotText(output, "extern int64_t ");
+		writeAotSanitizedName(output, import.entryName());
+		writeAotText(output, "(");
+		for (byte parameter = 0; parameter < import.parameterCount; parameter++)
+		{
+			if (parameter != 0)
+				writeAotText(output, ", ");
+			writeAotText(output, "int64_t");
+		}
+		writeAotText(output, ");\n");
+	}
+	if (module.importCount != 0)
+		writeAotText(output, "\n");
+}
+
+void writeAotFunctionPrototypes(List<char>* output, WirSectionView functionSection)
+{
+	const byte[] functionBytes = functionSection.payload();
+	for (uint index = 0; index < functionSection.entryCount(); index++)
+	{
+		nuint offset = index * WIR_FUNCTION_RECORD_SIZE;
+		uint codeCount = readAotU32(functionBytes, offset + 16);
+		if (codeCount == 0)
+			continue;
+		WirFunctionId function = (WirFunctionId)readAotU32(functionBytes, offset);
+		byte parameterCount = functionBytes[offset + 21];
+		writeAotText(output, "static int64_t wstn_fn_");
+		writeAotUInt(output, function.raw());
+		writeAotText(output, "(");
+		for (byte signatureParameter = 0; signatureParameter < parameterCount; signatureParameter++)
+		{
+			if (signatureParameter != 0)
+				writeAotText(output, ", ");
+			writeAotText(output, "int64_t p");
+			writeAotUInt(output, signatureParameter);
+		}
+		writeAotText(output, ");\n");
+	}
+}
+
+void writeAotFunctions(List<char>* output, WirImageView image, WirSectionView functionSection, WirSectionView codeSection, WirBoundModule module, WirDiagnosticList* diagnostics)
+{
+	const byte[] functionBytes = functionSection.payload();
+	WirCodeView code = image.codeView(codeSection);
+	for (uint index = 0; index < functionSection.entryCount(); index++)
+	{
+		nuint offset = index * WIR_FUNCTION_RECORD_SIZE;
+		uint codeFirst = readAotU32(functionBytes, offset + 12);
+		uint codeCount = readAotU32(functionBytes, offset + 16);
+		if (codeCount == 0)
+			continue;
+		WirFunctionId function = (WirFunctionId)readAotU32(functionBytes, offset);
+		byte registerCount = functionBytes[offset + 20];
+		byte parameterCount = functionBytes[offset + 21];
+		writeAotText(output, "static int64_t wstn_fn_");
+		writeAotUInt(output, function.raw());
+		writeAotText(output, "(");
+		for (byte parameter = 0; parameter < parameterCount; parameter++)
+		{
+			if (parameter != 0)
+				writeAotText(output, ", ");
+			writeAotText(output, "int64_t p");
+			writeAotUInt(output, parameter);
+		}
+		writeAotText(output, ")\n{\n    int64_t r[");
+		writeAotUInt(output, registerCount == 0 ? 1 : registerCount);
+		writeAotText(output, "] = {0};\n");
+		for (byte initParameter = 0; initParameter < parameterCount; initParameter++)
+		{
+			writeAotText(output, "    r[");
+			writeAotUInt(output, initParameter);
+			writeAotText(output, "] = p");
+			writeAotUInt(output, initParameter);
+			writeAotText(output, ";\n");
+		}
+		for (uint pc = 0; pc < codeCount; pc++)
+		{
+			WirInstruction instruction = code.instructionAt(codeFirst + pc);
+			writeAotText(output, "L");
+			writeAotUInt(output, pc);
+			writeAotText(output, ": ");
+			writeAotInstruction(output, image, module, instruction, pc, diagnostics);
+		}
+		writeAotText(output, "    return 0;\n}\n\n");
+	}
+}
+
+void writeAotInstruction(List<char>* output, WirImageView image, WirBoundModule module, WirInstruction instruction, uint pc, WirDiagnosticList* diagnostics)
+{
+	WirOpcode opcode = (WirOpcode)instruction.opcode();
+	if (opcode == LDI16)
+	{
+		writeAotRegAssign(output, instruction.a());
+		writeAotInt(output, instruction.sbx());
+		writeAotText(output, ";\n");
+	}
+	else if (opcode == MOV)
+	{
+		writeAotRegAssign(output, instruction.a());
+		writeAotReg(output, instruction.b());
+		writeAotText(output, ";\n");
+	}
+	else if (opcode >= ADD_S && opcode <= REM_U)
+		writeAotBinary(output, opcode, instruction.a(), instruction.b(), instruction.c(), diagnostics);
+	else if (opcode == NEG_S || opcode == NEG_W || opcode == NOT || opcode == TOBOOL)
+		writeAotUnary(output, opcode, instruction.a(), instruction.b());
+	else if (opcode >= AND && opcode <= SHR_U)
+		writeAotBinary(output, opcode, instruction.a(), instruction.b(), instruction.c(), diagnostics);
+	else if (opcode >= CMP_EQ && opcode <= CMP_LE_U)
+		writeAotBinary(output, opcode, instruction.a(), instruction.b(), instruction.c(), diagnostics);
+	else if (opcode == JMP)
+		writeAotGoto(output, (uint)((int)pc + 1 + instruction.sax()));
+	else if (opcode == BR_ZERO)
+	{
+		writeAotText(output, "if (");
+		writeAotReg(output, instruction.a());
+		writeAotText(output, " == 0) goto L");
+		writeAotUInt(output, (uint)((int)pc + 1 + instruction.sbx()));
+		writeAotText(output, ";\n");
+	}
+	else if (opcode == BR_NONZERO)
+	{
+		writeAotText(output, "if (");
+		writeAotReg(output, instruction.a());
+		writeAotText(output, " != 0) goto L");
+		writeAotUInt(output, (uint)((int)pc + 1 + instruction.sbx()));
+		writeAotText(output, ";\n");
+	}
+	else if (opcode == CALL_D)
+		writeAotDirectCall(output, image, module, instruction, diagnostics);
+	else if (opcode == RET)
+	{
+		writeAotText(output, "return ");
+		writeAotReg(output, instruction.a());
+		writeAotText(output, ";\n");
+	}
+	else if (opcode == RET_VOID)
+		writeAotText(output, "return 0;\n");
+	else
+	{
+		diagnostics.add(wirAotError(RUNTIME_UNSUPPORTED_INSTRUCTION, instruction.raw()));
+		writeAotText(output, "/* unsupported instruction */ return 0;\n");
+	}
+}
+
+void writeAotBinary(List<char>* output, WirOpcode opcode, byte a, byte b, byte c, WirDiagnosticList* diagnostics)
+{
+	writeAotRegAssign(output, a);
+	if (opcode == CMP_EQ || opcode == CMP_NE || opcode == CMP_LT_S || opcode == CMP_LE_S || opcode == CMP_LT_U || opcode == CMP_LE_U)
+		writeAotText(output, "(");
+	writeAotReg(output, b);
+	writeAotText(output, aotBinaryOperator(opcode, diagnostics));
+	writeAotReg(output, c);
+	if (opcode == CMP_EQ || opcode == CMP_NE || opcode == CMP_LT_S || opcode == CMP_LE_S || opcode == CMP_LT_U || opcode == CMP_LE_U)
+		writeAotText(output, ") ? 1 : 0");
+	writeAotText(output, ";\n");
+}
+
+const char[] aotBinaryOperator(WirOpcode opcode, WirDiagnosticList* diagnostics)
+{
+	if (opcode == ADD_S || opcode == ADD_W)
+		return " + ";
+	if (opcode == SUB_S || opcode == SUB_W)
+		return " - ";
+	if (opcode == MUL_S || opcode == MUL_W)
+		return " * ";
+	if (opcode == DIV_S || opcode == DIV_U)
+		return " / ";
+	if (opcode == REM_S || opcode == REM_U)
+		return " % ";
+	if (opcode == AND)
+		return " & ";
+	if (opcode == OR)
+		return " | ";
+	if (opcode == XOR)
+		return " ^ ";
+	if (opcode == SHL_S || opcode == SHL_W)
+		return " << ";
+	if (opcode == SHR_S || opcode == SHR_U)
+		return " >> ";
+	if (opcode == CMP_EQ)
+		return " == ";
+	if (opcode == CMP_NE)
+		return " != ";
+	if (opcode == CMP_LT_S || opcode == CMP_LT_U)
+		return " < ";
+	if (opcode == CMP_LE_S || opcode == CMP_LE_U)
+		return " <= ";
+	diagnostics.add(wirAotError(RUNTIME_UNSUPPORTED_INSTRUCTION, (uint)(byte)opcode));
+	return " + ";
+}
+
+void writeAotUnary(List<char>* output, WirOpcode opcode, byte a, byte b)
+{
+	writeAotRegAssign(output, a);
+	if (opcode == NEG_S || opcode == NEG_W)
+		writeAotText(output, "-");
+	else if (opcode == NOT)
+		writeAotText(output, "~");
+	else if (opcode == TOBOOL)
+		writeAotText(output, "(");
+	writeAotReg(output, b);
+	if (opcode == TOBOOL)
+		writeAotText(output, " != 0) ? 1 : 0");
+	writeAotText(output, ";\n");
+}
+
+void writeAotDirectCall(List<char>* output, WirImageView image, WirBoundModule module, WirInstruction instruction, WirDiagnosticList* diagnostics)
+{
+	WirFunctionId target = (WirFunctionId)(uint)instruction.b();
+	WirBoundImport import;
+	bool imported = findBoundImport(module, target, out import);
+	byte parameterCount = imported ? findAotCallsiteArgumentCount(image, (WirCallsiteId)(uint)instruction.c()) : findAotFunctionParameterCount(image, target);
+	writeAotRegAssign(output, instruction.a());
+	if (imported)
+	{
+		if ((import.flags & WIR_IMPORT_FLAG_VARIADIC) != 0)
+			diagnostics.add(wirAotError(UNSUPPORTED_NATIVE_SIGNATURE, import.id.raw()));
+		writeAotSanitizedName(output, import.entryName());
+	}
+	else
+	{
+		writeAotText(output, "wstn_fn_");
+		writeAotUInt(output, target.raw());
+	}
+	writeAotText(output, "(");
+	for (byte argument = 0; argument < parameterCount; argument++)
+	{
+		if (argument != 0)
+			writeAotText(output, ", ");
+		writeAotReg(output, argument);
+	}
+	writeAotText(output, ");\n");
+}
+
+byte findAotFunctionParameterCount(WirImageView image, WirFunctionId function)
+{
+	WirSectionView section;
+	if (!image.findSection(FUNCTIONS, out section))
+		return 0;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
+		if (readAotU32(bytes, offset) == function.raw())
+			return bytes[offset + 21];
+	}
+	return 0;
+}
+
+byte findAotCallsiteArgumentCount(WirImageView image, WirCallsiteId callsite)
+{
+	WirSectionView section;
+	if (!image.findSection(CALLSITES, out section))
+		return 0;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_CALLSITE_RECORD_SIZE;
+		if (readAotU32(bytes, offset) == callsite.raw())
+			return bytes[offset + 9];
+	}
+	return 0;
+}
+
+uint findWirAotMainFunction(WirImageView image)
+{
+	WirSectionView functionSection;
+	if (!image.findSection(FUNCTIONS, out functionSection))
+		return 0;
+	const byte[] bytes = functionSection.payload();
+	for (uint i = 0; i < functionSection.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
+		WirStringId functionName = (WirStringId)readAotU32(bytes, offset + 4);
+		if (functionName.raw() != 0 && aotStringEquals(image, functionName, "main"))
+			return readAotU32(bytes, offset);
+	}
+	return 0;
+}
+
+bool aotStringEquals(WirImageView image, WirStringId id, const char[] expected)
+{
+	WirSectionView section;
+	if (!image.findSection(STRINGS, out section))
+		return false;
+	const byte[] bytes = section.payload();
+	nuint offset = 0;
+	for (uint i = 1; i <= section.entryCount(); i++)
+	{
+		uint length = readAotU32(bytes, offset);
+		offset += 4;
+		if (i == id.raw())
+		{
+			if (length != expected.length)
+				return false;
+			for (uint ch = 0; ch < length; ch++)
+			{
+				if ((char)bytes[offset + ch] != expected[ch])
+					return false;
+			}
+			return true;
+		}
+		offset += length;
+	}
+	return false;
+}
+
+void writeAotRegAssign(List<char>* output, byte reg)
+{
+	writeAotText(output, "r[");
+	writeAotUInt(output, reg);
+	writeAotText(output, "] = ");
+}
+
+void writeAotReg(List<char>* output, byte reg)
+{
+	writeAotText(output, "r[");
+	writeAotUInt(output, reg);
+	writeAotText(output, "]");
+}
+
+void writeAotGoto(List<char>* output, uint target)
+{
+	writeAotText(output, "goto L");
+	writeAotUInt(output, target);
+	writeAotText(output, ";\n");
+}
+
+void writeAotSanitizedName(List<char>* output, const char[] text)
+{
+	for (nuint i = 0; i < text.length; i++)
+	{
+		char ch = text[i];
+		if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')
+			output.add(ch);
+		else
+			output.add('_');
+	}
+}
+
+void writeAotText(List<char>* output, const char[] text)
+{
+	for (nuint i = 0; i < text.length; i++)
+		output.add(text[i]);
+}
+
+void writeAotUInt(List<char>* output, uint value)
+{
+	char[] text = value.toString();
+	writeAotText(output, text);
+}
+
+void writeAotInt(List<char>* output, int value)
+{
+	char[] text = value.toString();
+	writeAotText(output, text);
+}
+
+uint readAotU32(const byte[] bytes, nuint offset)
+{
+	return (uint)bytes[offset]
+		| ((uint)bytes[offset + 1] << 8)
+		| ((uint)bytes[offset + 2] << 16)
+		| ((uint)bytes[offset + 3] << 24);
+}
+
+WirDiagnostic wirAotError(WirDiagnosticCode code, uint value)
+{
+	return { ERROR, code, { RECORD, NONE, (WirFunctionId)0, value, 0 } };
+}
