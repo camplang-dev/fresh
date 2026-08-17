@@ -71,9 +71,12 @@ Coverage after the final focused test pass:
 - `waystone-verify` package run: 78.5% line coverage; `waystone-verify/src/wir_verify.camp` has 96.2% line coverage.
 - `waystone-wirs` package run: 78.9% line coverage; `waystone-wirs/src/wirs.camp` has 93.2% line coverage.
 
-Known compiler/tooling issue discovered during sign-off:
+Compiler/tooling issue discovered during sign-off and fixed afterward:
 
-- `BUG-082` in `../../dev/tests/OutstandingBugs.md`: `campc cover` mishandles layered package source roots and output directories. This does not require a Waystone source workaround, but coverage runs for layered packages currently need explicit `--sourcefile-root`, `--out-dir`, and `--coverage-output-dir`.
+- `BUG-082` in `../../dev/tests/OutstandingBugs.md`: `campc cover`
+  previously mishandled layered package source roots and output directories.
+  This was fixed by the compiler change that separates default test artifacts
+  into `_TEST` outputs and coverage artifacts into `_COVER` outputs.
 
 ## Standing Segment Rules
 

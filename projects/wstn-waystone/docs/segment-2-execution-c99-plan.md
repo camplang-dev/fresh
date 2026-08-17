@@ -84,14 +84,16 @@ At the end of Segment 2:
 - Use `waystone-emit` for producer-style WIR construction once it exists; reserve low-level `WirWriter` tests for binary-format behavior.
 - Make regular commits only after relevant tests pass.
 - Follow the compiler bug protocol from Segment 1.
-- For layered coverage runs, use the `BUG-082` workaround until `campc cover` is fixed: explicit `--sourcefile-root`, `--out-dir`, and `--coverage-output-dir`.
 
 ## Segment 2 Compiler Bugs And Workarounds
 
-- `BUG-082`: coverage for layered packages needs explicit source/output roots.
-- `BUG-083`: diagnostics for locals that shadow the implicit thrown parameter
-  name `error` should explain the thrown-parameter surface. Waystone CLI tests
-  use `ioError` for local `IoError` variables to avoid the unclear diagnostic.
+- None currently active.
+- Fixed after initial Segment 2 implementation: `BUG-082` no longer requires
+  explicit layered coverage output roots because `campc test` and `campc cover`
+  now use separate `_TEST` and `_COVER` artifact outputs.
+- Fixed after initial Segment 2 implementation: `BUG-083` now reports a clear
+  diagnostic when a local named `error` shadows the implicit thrown parameter
+  name for an unnamed `thrown` clause.
 
 ## Intended Project Structure After Segment 2
 
@@ -243,7 +245,7 @@ Spec references:
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
-- `BUG-082` affects coverage invocation for layered packages, not Waystone source.
+- None. `BUG-082` was fixed after this stage.
 
 ## Stage 6: Core Interpreter and Runtime CLI
 
@@ -312,7 +314,7 @@ Spec references:
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
-- `BUG-082` affects coverage invocation for layered packages, not Waystone source.
+- None. `BUG-082` was fixed after this stage.
 
 ## Stage 7: Objects, Globals, Callsites, Switches, and Basic Debug Metadata
 
@@ -386,7 +388,7 @@ Spec references:
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
-- `BUG-082` affects coverage invocation for layered packages, not Waystone source.
+- None. `BUG-082` was fixed after this stage.
 
 ## Stage 8: Custom C99 Frontend Skeleton and WIR Producer
 
@@ -487,7 +489,7 @@ support for machine-dependent toolchain probes.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
-- `BUG-082` affects coverage invocation for layered packages, not Waystone source.
+- None. `BUG-082` was fixed after this stage.
 
 ## Segment 2 Post-Review Cleanup Backlog
 
