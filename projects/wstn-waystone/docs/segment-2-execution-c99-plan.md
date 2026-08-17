@@ -68,6 +68,7 @@ At the end of Segment 2:
 - [x] Segment 2 command-line surfaces reviewed and documented.
 - [x] All Segment 2 tests pass with `../../dev/bin/campc`.
 - [x] No unresolved Segment 2 compiler workarounds remain undocumented.
+- [ ] Segment 2 post-review cleanup backlog is resolved or explicitly carried forward.
 - [ ] Segment 2 plan frozen after completion.
 
 ## Standing Segment Rules
@@ -88,9 +89,9 @@ At the end of Segment 2:
 ## Segment 2 Compiler Bugs And Workarounds
 
 - `BUG-082`: coverage for layered packages needs explicit source/output roots.
-- `BUG-083`: generated C can collide a local variable named `error` with a
-  synthesized thrown test parameter. Waystone CLI tests use `ioError` for local
-  `IoError` variables to avoid the collision.
+- `BUG-083`: diagnostics for locals that shadow the implicit thrown parameter
+  name `error` should explain the thrown-parameter surface. Waystone CLI tests
+  use `ioError` for local `IoError` variables to avoid the unclear diagnostic.
 
 ## Intended Project Structure After Segment 2
 
@@ -487,3 +488,29 @@ support for machine-dependent toolchain probes.
 ### Outstanding Compiler Bugs Affecting This Stage
 
 - `BUG-082` affects coverage invocation for layered packages, not Waystone source.
+
+## Segment 2 Post-Review Cleanup Backlog
+
+These items came from the Segment 2 source review. They are local hardening and
+quality improvements, not new architectural phases. They should be resolved
+before Segment 2 is signed off, unless an item is deliberately promoted into
+Segment 3 with a note explaining why.
+
+- [ ] Add fixed-record schema validation before binder/runtime code reads
+  section payloads beyond verifier-checked container structure. Cover at least
+  `TYPES`, `FIELDS`, `CONST_LITERALS`, `CONST_EXPR`, `CONSTRAINTS`, `GLOBALS`,
+  `LOCAL_OBJECTS`, `CALLSITES`, `SWITCHES`, and `DEBUG_LINES`.
+- [ ] Add capacity checks and diagnostics for fixed Segment 2 tables in
+  `WirEmitter`, `WirBinder`, `WirWriter`, and the WIRS assembler instead of
+  unchecked writes or silent truncation.
+- [ ] Replace constant-expression evaluation with a memoized, cycle-detecting
+  evaluator. Invalid constant ids, unsupported node kinds, and invalid
+  operations should produce binding diagnostics rather than falling back to
+  zero.
+- [ ] Add diagnostic-list overflow reporting so callers can tell when
+  diagnostics were truncated.
+- [ ] Store `WirEmitter` string character totals and current function index so
+  common emission paths do not repeatedly scan prior records.
+- [ ] Review WIRS disassembler numeric formatting and reduce avoidable
+  allocation if it shows up in tests or profiling; otherwise document it as
+  acceptable debug/tooling overhead.

@@ -41,6 +41,11 @@ At the end of Segment 3:
 - A prototype x64 AOT path can compile verified/bound WIR to assembly or object output.
 - Packaging tools can attach WIR to startup stubs and begin shared-library export stub work.
 - Runtime diagnostics, debugging, profiling, and performance behavior are substantially improved.
+- Runtime module-instance state, bound metadata caches, and hot-path lookup
+  structures are designed for larger C-produced programs rather than only
+  small Segment 2 fixtures.
+- Large-module writer/emitter behavior is measured and either optimized or
+  documented as acceptable for the next segment.
 - Hot replacement and checked memory shadowing are either implemented or precisely scoped for follow-up if the segment becomes too large.
 - Direct Camp-to-WIR remains explicitly deferred to a future phase 13+.
 
@@ -50,6 +55,7 @@ At the end of Segment 3:
 - [ ] Stage 10 completed: one non-flat target and extension binding.
 - [ ] Stage 11 completed: prototype AOT compiler.
 - [ ] Stage 12 completed: packaging, advanced runtime, performance, and long-term stabilization.
+- [ ] Segment 3 absorbs any larger runtime/emitter architecture items promoted from the Segment 2 post-review backlog.
 - [ ] Segment 3 public APIs reviewed and documented.
 - [ ] Segment 3 command-line surfaces reviewed and documented.
 - [ ] All Segment 3 tests pass with `../../dev/bin/campc`.
@@ -297,10 +303,21 @@ Primary implementation areas:
   - checked memory shadowing;
   - use-after-lifetime and bounds diagnostics;
   - optional sandbox policies.
+- Runtime architecture:
+  - persistent module-instance state owned outside individual function frames;
+  - stable execution-context API for globals, object storage, imports, and
+    debugger/profiler state;
+  - precomputed runtime lookup tables for functions, constants, switches, and
+    debug line mappings;
+  - shared bound metadata shape for interpreter and AOT where practical.
 - Performance:
   - realistic C workload profiling;
   - dispatch and side-table layout measurements;
   - default vs extended memory path tuning;
+  - section lookup and metadata-cache measurements during bind/load/runtime;
+  - large-module emitter/writer copy and allocation measurements;
+  - direct or streaming writer path if temporary section buffers become a
+    bottleneck;
   - selected semantic superinstructions only if justified.
 - Documentation stabilization:
   - public APIs;
@@ -331,6 +348,10 @@ Spec references:
 - [ ] Checked register initialization works.
 - [ ] Checked memory shadowing works, or remaining work is explicitly scoped.
 - [ ] Bounds/lifetime diagnostics work for selected runtime memory representation.
+- [ ] Runtime globals and module-instance mutable state persist outside a single function invocation.
+- [ ] Function, constant, switch, and debug-line lookup tables are precomputed during bind/load and used by runtime hot paths.
+- [ ] Interpreter and AOT paths share bound metadata where doing so keeps the public/runtime model simpler.
+- [ ] Large-module emit/write path avoids unnecessary temporary copies, or profiling documents the current overhead as acceptable.
 - [ ] Performance profiling exists for realistic C workloads.
 - [ ] Any new opcode/superinstruction proposal is justified against spec Section 48.3.
 - [ ] Public API and CLI docs are updated.
@@ -353,6 +374,20 @@ Spec references:
   - Best guess: only after profiling shows startup binding cost matters.
 7. Direct Camp-to-WIR backend?
   - Best guess: no. Explicitly defer to future Phase 13+ and self-compiling Camp work.
+8. Runtime execution-context API.
+  - Best guess: expose an explicit module-instance/runtime-context object
+    owned by the host, with function calls borrowing it instead of allocating
+    globals per call.
+9. Metadata cache ownership.
+  - Best guess: compute caches during bind/load and keep them behind bound
+    module/runtime internals unless a public inspection API needs them.
+10. Writer optimization direction.
+  - Best guess: keep the low-level writer simple, then add a direct/final-buffer
+    section writer or measured emitter finish path for large modules.
+11. Segment 3 benchmark corpus.
+  - Best guess: use the Stage 9 curated C corpus for bind, emit, interpret,
+    disassemble, and later AOT measurements so performance work follows real
+    pressure.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
