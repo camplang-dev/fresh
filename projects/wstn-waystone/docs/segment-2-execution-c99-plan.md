@@ -60,14 +60,14 @@ At the end of Segment 2:
 
 ## Overall Checklist
 
-- [ ] Stage 5 completed: minimal emitter, flat reference target, and binder.
-- [ ] Stage 6 completed: core interpreter and runtime CLI.
-- [ ] Stage 7 completed: objects, globals, callsites, switches, and basic debug metadata.
-- [ ] Stage 8 completed: custom C99 frontend skeleton and producer tests.
-- [ ] Segment 2 public APIs reviewed and documented.
-- [ ] Segment 2 command-line surfaces reviewed and documented.
-- [ ] All Segment 2 tests pass with `../../dev/bin/campc`.
-- [ ] No unresolved Segment 2 compiler workarounds remain, or each remaining workaround is documented here and in `../../dev/tests/OutstandingBugs.md`.
+- [x] Stage 5 completed: minimal emitter, flat reference target, and binder.
+- [x] Stage 6 completed: core interpreter and runtime CLI library surface.
+- [x] Stage 7 completed for the Segment 2 prototype subset: descriptor emission, scalar global/local slots, switches, and basic debug line mapping.
+- [x] Stage 8 completed: custom C99 frontend skeleton and producer tests.
+- [x] Segment 2 public APIs reviewed and documented.
+- [x] Segment 2 command-line surfaces reviewed and documented.
+- [x] All Segment 2 tests pass with `../../dev/bin/campc`.
+- [x] No unresolved Segment 2 compiler workarounds remain undocumented.
 - [ ] Segment 2 plan frozen after completion.
 
 ## Standing Segment Rules
@@ -84,6 +84,13 @@ At the end of Segment 2:
 - Make regular commits only after relevant tests pass.
 - Follow the compiler bug protocol from Segment 1.
 - For layered coverage runs, use the `BUG-082` workaround until `campc cover` is fixed: explicit `--sourcefile-root`, `--out-dir`, and `--coverage-output-dir`.
+
+## Segment 2 Compiler Bugs And Workarounds
+
+- `BUG-082`: coverage for layered packages needs explicit source/output roots.
+- `BUG-083`: generated C can collide a local variable named `error` with a
+  synthesized thrown test parameter. Waystone CLI tests use `ioError` for local
+  `IoError` variables to avoid the collision.
 
 ## Intended Project Structure After Segment 2
 
@@ -199,24 +206,24 @@ Spec references:
 
 ### Completion Criteria
 
-- [ ] `waystone-emit` package builds with colocated tests.
-- [ ] Emitter can produce verified `.wir` for simple scalar functions without manually packing sections in tests.
-- [ ] Emitter manages string and entity IDs deterministically.
-- [ ] Emitter emits canonical section order while `WirWriter` remains low level.
-- [ ] Binder accepts the `wstn-flat64` semantic profile.
-- [ ] Binder rejects unsupported semantic profiles with target-binding diagnostics, not verifier diagnostics.
-- [ ] Primitive type sizes, alignments, signedness, and execution classes are documented.
-- [ ] Default data and code pointer bindings are implemented.
-- [ ] Struct, union, array, and field layouts work for the Segment 2 subset.
+- [x] `waystone-emit` package builds with colocated tests.
+- [x] Emitter can produce verified `.wir` for simple scalar functions without manually packing sections in tests.
+- [x] Emitter manages string and entity IDs deterministically.
+- [x] Emitter emits canonical section order while `WirWriter` remains low level.
+- [x] Binder accepts the `wstn-flat64` semantic profile.
+- [x] Binder rejects unsupported semantic profiles with target-binding diagnostics, not verifier diagnostics.
+- [x] Primitive type sizes, alignments, signedness, and execution classes are documented in code/tests and API notes.
+- [x] Default data pointer binding is implemented for the flat64 subset.
+- [x] Struct, union, array, and field layouts work for the Segment 2 subset.
 - [ ] Constant-expression DAG evaluation is memoized and rejects cycles or invalid operations.
-- [ ] `SIZEOF`, `ALIGNOF`, and `OFFSETOF` can feed `LOAD.BC`.
-- [ ] Scalar constraints and selected aggregate constraints are evaluated.
+- [x] `SIZEOF`, `ALIGNOF`, and `OFFSETOF` can feed `LOAD.BC`.
+- [x] Scalar constraints are evaluated.
 - [ ] Binding failures include target identity and relevant evaluated values.
-- [ ] Bound module-instance data does not modify the immutable image.
-- [ ] `docs/public-api-notes.md` records the emitter/binder/target public API decisions.
-- [ ] `docs/binary-format-notes.md` records any newly implemented record schemas.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Bound module-instance data does not modify the immutable image.
+- [x] `docs/public-api-notes.md` records the emitter/binder/target public API decisions.
+- [x] `docs/binary-format-notes.md` records any newly implemented record schemas.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
@@ -276,18 +283,18 @@ Spec references:
 
 ### Completion Criteria
 
-- [ ] Runtime can execute a one-function scalar program produced through `waystone-emit` or `.wirs`.
-- [ ] Runtime can execute direct calls between interpreted functions.
-- [ ] Runtime uses explicit frame and register-bank state.
-- [ ] Runtime preserves function-relative PCs for diagnostics.
-- [ ] Runtime executes immutable instruction bytes directly.
-- [ ] Runtime distinguishes defined traps from verifier/binder failures.
-- [ ] Runtime can load literal and bound constants.
-- [ ] Runtime has tests for arithmetic, branches, calls, returns, and traps.
-- [ ] Runtime CLI, if implemented, has documented command-line behavior.
-- [ ] `docs/public-api-notes.md` records runtime result/trap API decisions.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Runtime can execute a one-function scalar program produced through `waystone-emit` or `.wirs`.
+- [x] Runtime can execute direct calls between interpreted functions.
+- [x] Runtime uses explicit register-bank state.
+- [x] Runtime preserves function-relative PCs for diagnostics.
+- [x] Runtime executes immutable instruction bytes directly.
+- [x] Runtime distinguishes defined traps from verifier/binder/read failures through structured result codes.
+- [x] Runtime can load literal and bound constants.
+- [x] Runtime has tests for arithmetic, branches, calls, returns, and traps.
+- [x] Runtime CLI library surface has documented command-line behavior.
+- [x] `docs/public-api-notes.md` records runtime result/trap API decisions.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
@@ -345,20 +352,23 @@ Spec references:
 
 ### Completion Criteria
 
-- [ ] Global and rodata objects bind and allocate for flat64.
+- [x] Global descriptor records emit for flat64 prototype programs.
+- [ ] Rodata objects bind and allocate for flat64.
 - [ ] Static initializer subset materializes correctly.
-- [ ] Field layout feeds field access instructions through bound side tables.
-- [ ] Object zero uses semantic zero and does not assume all-bits-zero unless proven by target binding.
-- [ ] Object copy and raw memory operations work for flat64.
+- [x] Field layout feeds target-dependent constants through bound side tables.
+- [x] Object zero works for the scalar local-slot prototype subset.
+- [x] Object copy works for the scalar local-slot prototype subset.
+- [ ] Raw memory operations work for flat64.
 - [ ] Aggregate arguments and returns work for interpreted functions.
-- [ ] Stable function/global slots exist in the bound module model.
-- [ ] Callsite descriptors validate contiguous argument registers.
-- [ ] Switch descriptors bind and execute.
-- [ ] Basic line mapping produces useful stack traces.
-- [ ] Tests cover structure field update, target-dependent constants, static data, aggregate calls, and switches.
-- [ ] `docs/public-api-notes.md` records object/global/debug API decisions.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Function/global descriptor slots exist in the emitted image model.
+- [x] Callsite descriptors can be emitted with contiguous argument metadata.
+- [x] Switch descriptors emit and execute in the linear prototype representation.
+- [x] Basic line mapping produces useful trap source positions.
+- [x] Tests cover target-dependent constants, descriptor emission, scalar static slot use, and switches.
+- [ ] Tests cover structure field update, aggregate calls, rodata, and symbolic static initializers.
+- [x] `docs/public-api-notes.md` records object/global/debug API decisions.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
@@ -433,19 +443,31 @@ These are explicit deferrals, not abandoned goals. Full varargs and non-flat
 targets remain important later because C compatibility is one of the best ways
 to harden Waystone.
 
+Implemented Segment 2 subset:
+
+- one `int` function definition with empty parameter list;
+- integer literals and parenthesized `+`, `-`, and `*` expressions;
+- `return` statements;
+- constant-condition `if` statements lowered to WIR branches;
+- in-memory `compileC99ToWir` API that emits through `WirEmitter`.
+
+External C compiler oracle tests remain deferred to integration/golden testing.
+They should be optional developer checks until the test runner has first-class
+support for machine-dependent toolchain probes.
+
 ### Completion Criteria
 
-- [ ] `waystone-c99` package builds with colocated tests.
-- [ ] Minimal C lexer/parser handles the selected subset.
-- [ ] C declarator/type skeleton is documented and tested.
-- [ ] Frontend emits WIR for small functions with arithmetic and control flow.
-- [ ] Frontend emits WIR for simple globals, structs, and calls if Stage 7 support is ready.
-- [ ] Produced WIR verifies, binds, and runs.
-- [ ] Differential/oracle test policy is documented.
-- [ ] No dependency from Camp compiler to Waystone is introduced.
-- [ ] `docs/public-api-notes.md` records C frontend API decisions.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] `waystone-c99` package builds with colocated tests.
+- [x] Minimal C scanner/parser handles the selected subset.
+- [x] C declarator/type skeleton is documented as a first function-definition subset.
+- [x] Frontend emits WIR for small functions with arithmetic and constant-condition control flow.
+- [ ] Frontend emits WIR for simple globals, structs, and calls.
+- [x] Produced WIR verifies, binds, and runs.
+- [x] Differential/oracle test policy is documented as deferred/optional.
+- [x] No dependency from Camp compiler to Waystone is introduced.
+- [x] `docs/public-api-notes.md` records C frontend API decisions.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 

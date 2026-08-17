@@ -1,6 +1,6 @@
 # Waystone Binary Format Notes
 
-Status: living notes for Segment 1.
+Status: living notes through Segment 2.
 
 These notes track the subset of the draft binary format implemented by the
 current source tree. The authoritative design remains
@@ -83,3 +83,53 @@ Known deferrals:
 - descriptor table kind/range checks;
 - import/export consistency;
 - debug metadata verification.
+
+## Segment 2 Emitter/Runtime Record Subset
+
+Segment 2 adds producer-owned fixed-record sections for the first binding and
+runtime subset. These records follow the draft appendix shape where the draft is
+specific, and stay deliberately small where the draft is still fluid.
+
+Implemented fixed record sizes:
+
+- `TYPES`: 24 bytes.
+- `FIELDS`: 20 bytes.
+- `CONST_LITERALS`: 16 bytes.
+- `CONST_EXPR`: 24 bytes.
+- `CONSTRAINTS`: 12 bytes.
+- `GLOBALS`: 16 bytes.
+- `FUNCTIONS`: 60-byte Segment 1 subset.
+- `LOCAL_OBJECTS`: 16 bytes.
+- `CALLSITES`: 16 bytes.
+- `SWITCHES`: 16 bytes.
+- `DEBUG_LINES`: 20 bytes.
+- `CODE`: 4 bytes per instruction.
+
+Emitter canonical order:
+
+```text
+STRINGS, TYPES, FIELDS, CONST_LITERALS, CONST_EXPR, CONSTRAINTS,
+GLOBALS, FUNCTIONS, REG_TYPES, LOCAL_OBJECTS, CALLSITES, SWITCHES,
+DEBUG_LINES, CODE
+```
+
+Runtime-executed instruction subset:
+
+- scalar setup and constants: `NOP`, `MOV`, `ZERO`, `UNDEF`, `LDI16`,
+  `LOAD.BC`;
+- integer operations: `ADD.S`, `ADD.W`, `SUB.S`, `SUB.W`, `MUL.S`, `MUL.W`,
+  `ADDI.S`, `ADDI.W`, `CMP.EQ`, `CMP.NE`, `CMP.LT.S`, `CMP.LE.S`, `TOBOOL`;
+- direct scalar storage subset: `LOAD.GLOBAL`, `STORE.GLOBAL`, `LOAD.LOCAL`,
+  `STORE.LOCAL`, `OBJECT.ZERO`, `OBJECT.COPY`;
+- control flow: `JMP`, `BR.ZERO`, `BR.NONZERO`, `SWITCH`;
+- calls/returns/traps: `CALL.D`, `RET`, `RET.VOID`, `TRAP`, `UNREACHABLE`,
+  `DEBUG.TRAP`.
+
+Known deferrals:
+
+- full descriptor validation for globals, locals, callsites, switches, and
+  debug records;
+- real object-table memory identity, aggregate arguments/returns, raw memory
+  operations, and symbolic initializer materialization;
+- exported native executable `main` for the CLI;
+- full `.wirs` syntax for Segment 2 descriptors.

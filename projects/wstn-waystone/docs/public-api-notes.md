@@ -1,6 +1,6 @@
 # Waystone Public API Notes
 
-Status: living notes for Segment 1.
+Status: living notes through Segment 2.
 
 All Waystone Camp source uses namespace `Wstn`. Package boundaries are expressed
 through build files and source layout, not through namespace nesting. Public type
@@ -93,3 +93,92 @@ The WIRS library API is in-memory. The assembler accepts borrowed source text
 and returns owned `.wir` bytes on success. The disassembler reads from
 `WirImageView` and returns owned source text. Filesystem IO and command-line
 argument parsing remain deferred to a CLI layer.
+
+## Segment 2 Public Surface Review
+
+Segment 2 keeps most data shapes transparent and reserves classes for stateful
+builders with internal invariants.
+
+Emitter public names:
+
+- `WirEmitter`
+- `WirEmitOptions`
+- `WirEmitResult`
+
+`WirEmitter` is a class, not a struct. It owns large fixed-capacity builder
+tables, maintains current-function state, and would be an unfriendly by-value
+C ABI type. Callers should allocate it as a handle and delete it when finished.
+The result type remains a transparent struct with owned `.wir` bytes and
+diagnostics. Construction methods use direct verbs such as `addString`,
+`addPrimitiveType`, `addFunctionPrototype`, `beginFunction`, `emit`, and
+`finish`.
+
+Target and binder public names:
+
+- `WirTarget`
+- `makeWirFlat64Target`
+- `WirBindOptions`
+- `WirBinder`
+- `WirBindResult`
+- `WirBoundModule`
+- `WirBoundType`
+- `WirBoundField`
+- `WirBoundConst`
+- `bindWirImage`
+- `findBoundType`
+- `boundTypeSize`
+- `boundTypeAlignment`
+- `boundFieldOffset`
+- `boundConstValue`
+
+`WirBoundModule` is transparent target-derived data. It intentionally does not
+store a borrowed `WirImageView`; runtime APIs take the immutable image and bound
+module separately. This keeps ownership obvious and avoids hiding pointer
+lifetimes inside a by-value result.
+
+Runtime public names:
+
+- `WirRuntimeOptions`
+- `WirRuntimeTrap`
+- `WirRuntimeResult`
+- `WirRuntime`
+- `runWirImage`
+- `findWirDebugLine`
+
+The runtime result/trap API is structured and boring: successful execution has
+`trapped == false`, and runtime/binder/read failures set a diagnostic code plus
+function-relative PC/debug-line fields where available. `WirRuntime.run` takes
+`WirImageView` and `WirBoundModule` separately.
+
+CLI public names:
+
+- `WirCliCommand`
+- `WirCliOptions`
+- `WirCliResult`
+- `parseWirCliArgs`
+- `disposeWirCliOptions`
+- `runWirCliArgs`
+
+The CLI layer uses `ext-argparser`. `parseWirCliArgs` currently returns an owned
+`string file`; callers that only parse must call `disposeWirCliOptions`. The
+first command surface is `run [--entry FUNCTION] file`. A true exported native
+`main` is deferred so tests do not fight the test harness entry point.
+
+C99 producer public names:
+
+- `WirC99CompileOptions`
+- `WirC99CompileResult`
+- `compileC99ToWir`
+
+The C99 producer API is deliberately in-memory. It returns owned `.wir` bytes
+and diagnostics, and it emits through `WirEmitter`; it does not hand-pack binary
+sections.
+
+C ABI review notes:
+
+- Public structs are simple data with no accessor-only ceremony.
+- Large mutable builders are handles/classes.
+- Owned arrays and strings are explicit result fields; disposal expectations
+  are documented where ownership crosses a call.
+- Public names retain the `WstnWir...` prefix shape and avoid generic
+  `getValue`/`setValue` naming.
