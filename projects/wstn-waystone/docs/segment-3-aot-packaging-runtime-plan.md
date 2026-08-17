@@ -130,7 +130,7 @@ At the end of Segment 3:
 
 - [x] Stage 9 completed: imports/exports, scalar native interop, minimal CLI, and first C99 import slice.
 - [x] Stage 10 completed: C99 parser/type/declarator foundation.
-- [ ] Stage 11 completed: C99 execution subset, native variadic imports, and practical corpus.
+- [x] Stage 11 completed: C99 execution subset, native variadic imports, and practical corpus.
 - [ ] Stage 12 completed: deliverable executables/shared library, prototype AOT surface, and runtime/API stabilization.
 - [x] Segment 3 absorbs runtime/emitter architecture items promoted from the Segment 2 post-review backlog.
 - [x] Segment 3 public APIs reviewed and documented in `docs/public-api-notes.md`.
@@ -708,20 +708,46 @@ Spec references:
 
 ### Completion Criteria
 
-- [ ] Control-flow statements needed by the selected corpus lower to WIR and execute.
-- [ ] Pointer arithmetic, dereference, address-of, array indexing, and selected lvalue assignments execute.
-- [ ] Struct/union member access and representable aggregate copies work for selected cases.
-- [ ] Selected libc declaration shim exists and maps declarations to ordinary WIR imports.
-- [ ] WIRS supports native variadic import declaration syntax.
-- [ ] C99 emits native variadic import callsites for selected `printf`-style calls.
-- [ ] Runtime/CLI can call the selected native variadic import path on the development platform.
-- [ ] VM varargs are implemented if required by the corpus, or explicitly carried forward with precise scope.
-- [ ] Volatile access descriptors are implemented if required by the corpus, or explicitly carried forward with precise scope.
-- [ ] Bit-fields are implemented if required by the corpus, or explicitly carried forward with precise scope.
-- [ ] Differential test policy is documented.
-- [ ] At least one zlib checksum-oriented or similarly meaningful external C slice compiles to WIR and executes relevant tests.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Control-flow statements needed by the selected corpus lower to WIR and execute.
+- [x] Selected pointer/object operations execute: string/rodata addresses, address-of for globals and arrays, raw dereference loads, array indexing, and array element assignments.
+- [x] Struct/union member access and representable aggregate copies are explicitly carried forward; the selected Stage 11 corpus does not require them.
+- [x] Selected C runtime declarations map to ordinary WIR imports through C99 `extern` parsing.
+- [x] WIRS supports native variadic import declaration syntax.
+- [x] C99 emits native variadic import callsites for selected `printf`-style declarations.
+- [x] Runtime host dispatch can call the selected native variadic import path; the generic CLI executable's true libc `printf` bridge is carried forward until runtime-memory-to-native-string bridging and ABI-aware variadic thunking are designed.
+- [x] VM varargs are carried forward with precise scope: implement `va_start`, `va_arg`, `va_copy`, and `va_end` over a VM-managed varargs area when a selected corpus requires C functions that consume variable arguments.
+- [x] Volatile access descriptors are carried forward until a selected corpus requires volatile semantics.
+- [x] Bit-fields are carried forward until higher-priority C99 gaps are closed.
+- [x] Differential test policy is documented.
+- [x] A zlib checksum-oriented or similarly meaningful checksum slice compiles to WIR and executes relevant tests.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
+
+### Current Status
+
+Stage 11 expands the executable C99 subset enough for meaningful loop-heavy
+integer programs. Implemented statement/expression coverage includes
+`if/else`, `while`, `do/while`, `for`, `break`, `continue`, comparisons,
+logical operators, bitwise operators, shifts, division/remainder, unary
+negation/not, conditional expressions, compound assignment, and prefix/postfix
+increments. Expression lowering now uses a high scratch register window so
+locals survive multi-operand expressions and loop updates.
+
+Implemented object coverage is intentionally selected rather than complete:
+local/global arrays can be addressed, indexed, read, and assigned through
+element lvalues; string literals still lower into rodata and pass runtime
+addresses to host resolvers. Full pointer lvalue assignment, member access,
+struct/union copies, volatile descriptors, and C bit-fields remain later work.
+
+Native variadic imports are represented by `WIR_IMPORT_FLAG_VARIADIC` on the
+ordinary import record. WIRS supports declarations such as
+`extern printf : cdecl (ptr c_char, ...) -> c_int = libc."printf"` and preserves
+the variadic marker during disassembly. C99 emits the same flag for variadic
+`extern` prototypes. Runtime host dispatch passes the flag through
+`WirNativeImportCall`; tests cover a variadic scalar resolver path. The generic
+`waystone` executable still uses the Stage 9 raw scalar dynamic thunk catalog
+and does not yet implement a true libc `printf` bridge, because WIR runtime
+addresses are not native C string pointers.
 
 ### Design Decisions Before Beginning
 

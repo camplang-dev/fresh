@@ -1,6 +1,6 @@
 # Waystone Binary Format Notes
 
-Status: living notes through Segment 2.
+Status: living notes through Segment 3 Stage 11.
 
 These notes track the subset of the draft binary format implemented by the
 current source tree. The authoritative design remains
@@ -127,7 +127,7 @@ u8  symbol_kind          ; 1 function, 2 global
 u8  source               ; 1 native library, 2 WIR module
 u8  calling_convention   ; 1 cdecl; other reserved values diagnose unsupported
 u8  reserved
-u32 flags
+u32 flags                 ; bit 0 = native variadic import
 u32 function_id
 u32 global_id
 u32 library_name_string
@@ -167,6 +167,12 @@ For Stage 9, `CALL.D` keeps operand `A` as the destination register and operand
 behavior for internal WIR functions. Operand `C != 0` names the callsite
 metadata used by native import dispatch; imported native functions require it.
 
+Stage 11 defines `WIR_IMPORT_FLAG_VARIADIC == 1`. This marks native-library
+imports whose fixed function record parameter count covers only the fixed
+arguments and whose remaining actual arguments are native variadic arguments.
+The flag is preserved through emitter, writer, reader, verifier, WIRS,
+binder, and runtime host dispatch. It is not VM-level `va_list` support.
+
 Known deferrals:
 
 - full function signature tables;
@@ -180,7 +186,9 @@ Runtime-executed instruction subset:
 - scalar setup and constants: `NOP`, `MOV`, `ZERO`, `UNDEF`, `LDI16`,
   `LOAD.BC`;
 - integer operations: `ADD.S`, `ADD.W`, `SUB.S`, `SUB.W`, `MUL.S`, `MUL.W`,
-  `ADDI.S`, `ADDI.W`, `CMP.EQ`, `CMP.NE`, `CMP.LT.S`, `CMP.LE.S`, `TOBOOL`;
+  `DIV.S`, `DIV.U`, `REM.S`, `REM.U`, `NEG.S`, `NEG.W`, `AND`, `OR`, `XOR`,
+  `NOT`, `SHL.S`, `SHL.W`, `SHR.S`, `SHR.U`, `ADDI.S`, `ADDI.W`, `CMP.EQ`,
+  `CMP.NE`, `CMP.LT.S`, `CMP.LE.S`, `CMP.LT.U`, `CMP.LE.U`, `TOBOOL`;
 - address and storage subset: `ADDR.LOCAL`, `ADDR.GLOBAL`, `ADDR.RODATA`,
   `ADDR.FIELD`, `LOAD`, `STORE`, `LOAD.FIELD`, `STORE.FIELD`,
   `LOAD.GLOBAL`, `STORE.GLOBAL`, `LOAD.LOCAL`, `STORE.LOCAL`,

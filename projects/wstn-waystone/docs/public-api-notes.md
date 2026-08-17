@@ -1,6 +1,6 @@
 # Waystone Public API Notes
 
-Status: living notes through Segment 3 Stage 9.
+Status: living notes through Segment 3 Stage 11.
 
 All Waystone Camp source uses namespace `Wstn`. Package boundaries are expressed
 through build files and source layout, not through namespace nesting. Public type
@@ -124,12 +124,16 @@ objects and symbolic initializer APIs belong to a later emitter pass.
 Stage 9 adds import/export builder verbs:
 
 - `addNativeLibraryImport`
+- `addNativeLibraryImportWithFlags`
 - `addWirModuleImport`
 - `addFunctionExport`
 
 Imports and exports point at ordinary function/global ids. Stage 9 native
 library imports accept `CDECL`; `SYSV`, `WIN64`, and `STDCALL` are reserved
 calling convention names but diagnose as unsupported until implemented.
+Stage 11 also exposes `codeOffset` and `replaceInstruction` so structured
+frontends can emit forward branches and patch them after the target offset is
+known.
 
 Target and binder public names:
 
@@ -185,8 +189,11 @@ Stage 9 adds `WirRuntime.runWithHost` and `runWirImageWithHost` for native
 imports. `WirNativeImportResolver` is a nominal delegate newtype, not an
 interface/class implementation contract and not a `fn` plus explicit context.
 The resolver receives `WirNativeImportCall`, which carries logical library and
-entry names, `cdecl`, up to eight scalar arguments, and a scalar return slot.
-The existing import-free runtime APIs remain valid and report
+entry names, `cdecl`, import flags, up to eight scalar arguments, and a scalar
+return slot. Stage 11 defines `WIR_IMPORT_FLAG_VARIADIC`; native variadic
+imports are represented as ordinary imports with that flag set and fixed
+argument count stored on the function record. The existing import-free runtime
+APIs remain valid and report
 `UNRESOLVED_IMPORT` if imported code is called without a host.
 
 CLI public names:
@@ -225,8 +232,11 @@ The executable host currently supports logical library `"c"` through a tiny
 dynamic raw-scalar thunk catalog: `cdecl` only, up to eight integer/pointer-class
 arguments, and a raw scalar return slot. This is sufficient for early imports
 such as `getpid()` and `labs(c_long)`, but it is not a full native ABI layer.
-Floats, structs, struct returns, variadic imports, and type-preserving callsite
-metadata remain Stage 9 follow-up work.
+The library/runtime resolver path can observe and handle native variadic import
+flags; the generic executable does not yet implement a libc-aware `printf`
+bridge because WIR rodata addresses are runtime addresses, not native `char*`
+pointers. Floats, structs, struct returns, type-preserving callsite metadata,
+and general ABI-aware native variadic thunking remain later work.
 
 C99 producer public names:
 
@@ -266,6 +276,22 @@ initializers preserve the string bytes in rodata, and integer constants,
 initializer-list syntax, enum constants, and `sizeof(type)` are accepted in the
 supported constant subset. Unsupported bit-fields and unions produce
 `C99_SEMANTIC_ERROR` instead of generic syntax failures.
+
+Stage 11 keeps the same public API and expands the implemented executable
+subset. The frontend now lowers `if/else`, `while`, `do/while`, `for`, `break`,
+`continue`, comparison operators, logical operators, bitwise operators, shifts,
+division/remainder, unary negation/not, conditional expressions, compound
+assignment, prefix/postfix increments, native variadic extern declarations,
+array indexing, and selected array element assignments. It uses a high scratch
+register window for expression lowering so local registers are not clobbered
+while compiling loop and checksum-style code. Native variadic C declarations
+such as `extern int printf(const char*, ...);` emit ordinary `"c"` native
+import records with `WIR_IMPORT_FLAG_VARIADIC`.
+
+Still unsupported in the C99 frontend: `switch`, full pointer lvalue
+assignment, struct/union member access in expressions, struct/union copies,
+volatile access descriptors, VM-level `va_*`, bit-fields, floating-point calls,
+and a real C preprocessor/header model.
 
 C ABI review notes:
 
