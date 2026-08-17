@@ -32,6 +32,23 @@ struct WirRuntimeFunction
 	byte registerCount;
 }
 
+struct WirRuntimeObject
+{
+	ulong offset;
+	ulong size;
+	bool immutable;
+}
+
+struct WirRuntimeContext
+{
+	fixed byte[4096] memory;
+	ulong memoryUsed;
+	fixed WirRuntimeObject[128] objects;
+	uint objectCount;
+	fixed long[64] globalAddresses;
+	fixed long[64] rodataAddresses;
+}
+
 public struct WirRuntime
 {
 	public WirRuntimeResult run(WirImageView image, WirBoundModule module, WirRuntimeOptions options)
@@ -39,7 +56,11 @@ public struct WirRuntime
 		WirRuntimeResult result = default;
 		uint entry = options.entryFunctionId == 0 ? 1 : options.entryFunctionId;
 		uint maxDepth = options.maxCallDepth == 0 ? 64 : options.maxCallDepth;
-		result.returnValue = executeFunction(image, module, (WirFunctionId)entry, maxDepth, &result);
+		WirRuntimeContext context = default;
+		initializeRuntimeContext(&context, image, module, &result);
+		if (result.trapped)
+			return result;
+		result.returnValue = executeFunction(&context, image, module, (WirFunctionId)entry, maxDepth, null, 0, &result);
 		return result;
 	}
 }
@@ -74,7 +95,7 @@ public WirRuntimeResult runWirImage(const byte[] bytes, WirTarget target, WirRun
 	return runtime.run(read.image, bound.module, options);
 }
 
-long executeFunction(WirImageView image, WirBoundModule module, WirFunctionId functionId, uint depthRemaining, WirRuntimeResult* result)
+long executeFunction(WirRuntimeContext* context, WirImageView image, WirBoundModule module, WirFunctionId functionId, uint depthRemaining, long* incoming, byte incomingCount, WirRuntimeResult* result)
 {
 	if (depthRemaining == 0)
 	{
@@ -98,8 +119,12 @@ long executeFunction(WirImageView image, WirBoundModule module, WirFunctionId fu
 
 	WirCodeView code = image.codeView(codeSection);
 	fixed long[256] registers = default;
-	fixed long[64] globals = default;
-	fixed long[64] locals = default;
+	for (byte argument = 0; argument < incomingCount; argument++)
+		registers[argument] = incoming[argument];
+	fixed long[64] localAddresses = default;
+	allocateLocalObjects(context, image, module, functionId, localAddresses, result);
+	if (result.trapped)
+		return 0;
 	uint pc = 0;
 	while (pc < function.codeCount && !result.trapped)
 	{
@@ -120,6 +145,21 @@ long executeFunction(WirImageView image, WirBoundModule module, WirFunctionId fu
 		else if (opcode == (byte)WirOpcode.MOV)
 		{
 			registers[instruction.a()] = registers[instruction.b()];
+			pc++;
+		}
+		else if (opcode == (byte)WirOpcode.ADDR_LOCAL)
+		{
+			registers[instruction.a()] = localAddresses[instruction.bx()];
+			pc++;
+		}
+		else if (opcode == (byte)WirOpcode.ADDR_GLOBAL)
+		{
+			registers[instruction.a()] = context.globalAddresses[instruction.bx()];
+			pc++;
+		}
+		else if (opcode == (byte)WirOpcode.ADDR_RODATA)
+		{
+			registers[instruction.a()] = context.rodataAddresses[instruction.bx()];
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ZERO)
@@ -179,32 +219,69 @@ long executeFunction(WirImageView image, WirBoundModule module, WirFunctionId fu
 		}
 		else if (opcode == (byte)WirOpcode.LOAD_GLOBAL)
 		{
-			registers[instruction.a()] = globals[instruction.bx()];
+			registers[instruction.a()] = readRuntimeScalar(context, context.globalAddresses[instruction.bx()], 4);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.STORE_GLOBAL)
 		{
-			globals[instruction.bx()] = registers[instruction.a()];
+			writeRuntimeScalar(context, context.globalAddresses[instruction.bx()], registers[instruction.a()], 4, result, functionId, pc);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.LOAD_LOCAL)
 		{
-			registers[instruction.a()] = locals[instruction.bx()];
+			registers[instruction.a()] = readRuntimeScalar(context, localAddresses[instruction.bx()], 4);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.STORE_LOCAL)
 		{
-			locals[instruction.bx()] = registers[instruction.a()];
+			writeRuntimeScalar(context, localAddresses[instruction.bx()], registers[instruction.a()], 4, result, functionId, pc);
+			pc++;
+		}
+		else if (opcode == (byte)WirOpcode.LOAD)
+		{
+			registers[instruction.a()] = readRuntimeScalar(context, registers[instruction.b()], 4);
+			pc++;
+		}
+		else if (opcode == (byte)WirOpcode.STORE)
+		{
+			writeRuntimeScalar(context, registers[instruction.a()], registers[instruction.b()], 4, result, functionId, pc);
+			pc++;
+		}
+		else if (opcode == (byte)WirOpcode.ADDR_FIELD)
+		{
+			registers[instruction.a()] = registers[instruction.b()] + (long)boundFieldOffset(module, (WirFieldId)(uint)instruction.c());
+			pc++;
+		}
+		else if (opcode == (byte)WirOpcode.LOAD_FIELD)
+		{
+			long address = registers[instruction.b()] + (long)boundFieldOffset(module, (WirFieldId)(uint)instruction.c());
+			registers[instruction.a()] = readRuntimeScalar(context, address, 4);
+			pc++;
+		}
+		else if (opcode == (byte)WirOpcode.STORE_FIELD)
+		{
+			long address = registers[instruction.a()] + (long)boundFieldOffset(module, (WirFieldId)(uint)instruction.c());
+			writeRuntimeScalar(context, address, registers[instruction.b()], 4, result, functionId, pc);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.OBJECT_ZERO)
 		{
-			locals[instruction.bx()] = 0;
+			zeroRuntimeObject(context, localAddresses[instruction.bx()], result, functionId, pc);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.OBJECT_COPY)
 		{
-			locals[instruction.a()] = locals[instruction.b()];
+			copyRuntimeObject(context, registers[instruction.a()], registers[instruction.b()], result, functionId, pc);
+			pc++;
+		}
+		else if (opcode == (byte)WirOpcode.MEMCPY || opcode == (byte)WirOpcode.MEMMOVE)
+		{
+			copyRuntimeBytes(context, registers[instruction.a()], registers[instruction.b()], (ulong)registers[instruction.c()], result, functionId, pc);
+			pc++;
+		}
+		else if (opcode == (byte)WirOpcode.MEMSET)
+		{
+			setRuntimeBytes(context, registers[instruction.a()], (byte)registers[instruction.b()], (ulong)registers[instruction.c()], result, functionId, pc);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.JMP)
@@ -233,7 +310,7 @@ long executeFunction(WirImageView image, WirBoundModule module, WirFunctionId fu
 		}
 		else if (opcode == (byte)WirOpcode.CALL_D)
 		{
-			long value = executeFunction(image, module, (WirFunctionId)(uint)instruction.b(), depthRemaining - 1, result);
+			long value = executeFunction(context, image, module, (WirFunctionId)(uint)instruction.b(), depthRemaining - 1, &registers[0], 16, result);
 			registers[instruction.a()] = value;
 			pc++;
 		}
@@ -241,6 +318,8 @@ long executeFunction(WirImageView image, WirBoundModule module, WirFunctionId fu
 			return registers[instruction.a()];
 		else if (opcode == (byte)WirOpcode.RET_VOID)
 			return 0;
+		else if (opcode == (byte)WirOpcode.RET_OBJECT)
+			return registers[instruction.a()];
 		else if (opcode == (byte)WirOpcode.TRAP || opcode == (byte)WirOpcode.UNREACHABLE || opcode == (byte)WirOpcode.DEBUG_TRAP)
 		{
 			trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
@@ -253,6 +332,198 @@ long executeFunction(WirImageView image, WirBoundModule module, WirFunctionId fu
 		}
 	}
 	return 0;
+}
+
+void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, WirBoundModule module, WirRuntimeResult* result)
+{
+	WirSectionView globalSection;
+	if (image.findSection(GLOBALS, out globalSection))
+	{
+		const byte[] globalBytes = globalSection.payload();
+		for (uint i = 0; i < globalSection.entryCount(); i++)
+		{
+			nuint offset = i * WIR_GLOBAL_RECORD_SIZE;
+			WirGlobalId id = (WirGlobalId)readRuntimeU32(globalBytes, offset);
+			WirTypeId typeId = (WirTypeId)readRuntimeU32(globalBytes, offset + 8);
+			WirConstExprId initializer = (WirConstExprId)readRuntimeU32(globalBytes, offset + 12);
+			ulong size = boundTypeSize(module, typeId);
+			ulong objectSize = size;
+			if (objectSize == 0)
+				objectSize = 8;
+			long address = allocateRuntimeObject(context, objectSize, false, result);
+			context.globalAddresses[id.raw()] = address;
+			if (initializer.raw() != 0)
+			{
+				ulong scalarSize = objectSize;
+				if (scalarSize > 8)
+					scalarSize = 8;
+				writeRuntimeScalar(context, address, boundConstValue(module, initializer), scalarSize, result, (WirFunctionId)0, 0);
+			}
+		}
+	}
+
+	WirSectionView rodataSection;
+	if (image.findSection(RODATA, out rodataSection))
+	{
+		long address = allocateRuntimeObject(context, rodataSection.byteSize(), true, result);
+		context.rodataAddresses[1] = address;
+		copyBytesToRuntime(context, address, rodataSection.payload(), result);
+	}
+}
+
+void allocateLocalObjects(WirRuntimeContext* context, WirImageView image, WirBoundModule module, WirFunctionId function, long[] localAddresses, WirRuntimeResult* result)
+{
+	WirSectionView localSection;
+	if (!image.findSection(LOCAL_OBJECTS, out localSection))
+		return;
+	const byte[] localBytes = localSection.payload();
+	for (uint i = 0; i < localSection.entryCount(); i++)
+	{
+		nuint offset = i * WIR_LOCAL_OBJECT_RECORD_SIZE;
+		WirLocalObjectId id = (WirLocalObjectId)readRuntimeU32(localBytes, offset);
+		if (readRuntimeU32(localBytes, offset + 4) != function.raw())
+			continue;
+		WirTypeId typeId = (WirTypeId)readRuntimeU32(localBytes, offset + 8);
+		ulong size = boundTypeSize(module, typeId);
+		ulong objectSize = size;
+		if (objectSize == 0)
+			objectSize = 8;
+		localAddresses[id.raw()] = allocateRuntimeObject(context, objectSize, false, result);
+	}
+}
+
+long allocateRuntimeObject(WirRuntimeContext* context, ulong size, bool immutable, WirRuntimeResult* result)
+{
+	if (context.objectCount >= context.objects.length || context.memoryUsed + size > context.memory.length)
+	{
+		result.trapped = true;
+		result.trap = { RUNTIME_TRAP, (WirFunctionId)0, 0, 0, 0 };
+		return 0;
+	}
+	uint index = context.objectCount;
+	context.objects[index] = { context.memoryUsed, size, immutable };
+	context.objectCount++;
+	context.memoryUsed += size;
+	return (long)(((ulong)(index + 1) << 32));
+}
+
+uint runtimeObjectIndex(long address)
+{
+	return (uint)(((ulong)address >> 32) - 1);
+}
+
+ulong runtimeObjectOffset(long address)
+{
+	return (ulong)address & (ulong)0xFFFFFFFF;
+}
+
+bool runtimeAddressRange(WirRuntimeContext* context, long address, ulong size, out ulong memoryOffset)
+{
+	memoryOffset = 0;
+	uint objectIndex = runtimeObjectIndex(address);
+	if (objectIndex >= context.objectCount)
+		return false;
+	WirRuntimeObject object = context.objects[objectIndex];
+	ulong objectOffset = runtimeObjectOffset(address);
+	if (objectOffset + size > object.size)
+		return false;
+	memoryOffset = object.offset + objectOffset;
+	return true;
+}
+
+long readRuntimeScalar(WirRuntimeContext* context, long address, ulong size)
+{
+	ulong memoryOffset = 0;
+	if (!runtimeAddressRange(context, address, size, out memoryOffset))
+		return 0;
+	long value = 0;
+	for (ulong i = 0; i < size; i++)
+		value |= (long)context.memory[(nuint)(memoryOffset + i)] << (int)(i * 8);
+	return value;
+}
+
+void writeRuntimeScalar(WirRuntimeContext* context, long address, long value, ulong size, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	ulong memoryOffset = 0;
+	if (!runtimeAddressRange(context, address, size, out memoryOffset) || context.objects[runtimeObjectIndex(address)].immutable)
+	{
+		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		return;
+	}
+	for (ulong i = 0; i < size; i++)
+		context.memory[(nuint)(memoryOffset + i)] = (byte)((ulong)value >> (int)(i * 8));
+}
+
+void zeroRuntimeObject(WirRuntimeContext* context, long address, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	uint objectIndex = runtimeObjectIndex(address);
+	if (objectIndex >= context.objectCount)
+	{
+		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		return;
+	}
+	WirRuntimeObject object = context.objects[objectIndex];
+	for (ulong i = 0; i < object.size; i++)
+		context.memory[(nuint)(object.offset + i)] = 0;
+}
+
+void copyRuntimeObject(WirRuntimeContext* context, long destination, long source, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	uint sourceIndex = runtimeObjectIndex(source);
+	if (sourceIndex >= context.objectCount)
+	{
+		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		return;
+	}
+	copyRuntimeBytes(context, destination, source, context.objects[sourceIndex].size, result, function, pc);
+}
+
+void copyRuntimeBytes(WirRuntimeContext* context, long destination, long source, ulong count, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	ulong sourceOffset = 0;
+	ulong destinationOffset = 0;
+	if (!runtimeAddressRange(context, source, count, out sourceOffset)
+		|| !runtimeAddressRange(context, destination, count, out destinationOffset)
+		|| context.objects[runtimeObjectIndex(destination)].immutable)
+	{
+		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		return;
+	}
+	if (destinationOffset > sourceOffset && destinationOffset < sourceOffset + count)
+	{
+		for (ulong i = count; i > 0; i--)
+			context.memory[(nuint)(destinationOffset + i - 1)] = context.memory[(nuint)(sourceOffset + i - 1)];
+	}
+	else
+	{
+		for (ulong i = 0; i < count; i++)
+			context.memory[(nuint)(destinationOffset + i)] = context.memory[(nuint)(sourceOffset + i)];
+	}
+}
+
+void setRuntimeBytes(WirRuntimeContext* context, long destination, byte value, ulong count, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	ulong destinationOffset = 0;
+	if (!runtimeAddressRange(context, destination, count, out destinationOffset) || context.objects[runtimeObjectIndex(destination)].immutable)
+	{
+		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		return;
+	}
+	for (ulong i = 0; i < count; i++)
+		context.memory[(nuint)(destinationOffset + i)] = value;
+}
+
+void copyBytesToRuntime(WirRuntimeContext* context, long destination, const byte[] bytes, WirRuntimeResult* result)
+{
+	ulong destinationOffset = 0;
+	if (!runtimeAddressRange(context, destination, bytes.length, out destinationOffset))
+	{
+		result.trapped = true;
+		result.trap = { RUNTIME_TRAP, (WirFunctionId)0, 0, 0, 0 };
+		return;
+	}
+	for (nuint i = 0; i < bytes.length; i++)
+		context.memory[(nuint)destinationOffset + i] = bytes[i];
 }
 
 bool findRuntimeFunction(WirImageView image, WirFunctionId id, out WirRuntimeFunction function)
@@ -303,6 +574,12 @@ void trapRuntime(WirRuntimeResult* result, WirImageView image, WirDiagnosticCode
 	result.trap.function = function;
 	result.trap.pc = pc;
 	findWirDebugLine(image, function, pc, out result.trap.line, out result.trap.column);
+}
+
+void trapRuntimeNoDebug(WirRuntimeResult* result, WirDiagnosticCode code, WirFunctionId function, uint pc)
+{
+	result.trapped = true;
+	result.trap = { code, function, pc, 0, 0 };
 }
 
 uint jumpRelative(uint pc, int offset)

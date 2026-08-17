@@ -72,9 +72,9 @@ Verifier public names:
 
 Diagnostics are structured first. Formatting helpers are intentionally deferred
 until the structured model has had more use. `WirDiagnosticList` currently uses
-a small fixed-capacity backing store; this is sufficient for Segment 1 fixtures
-and can grow into an allocated list later without changing the diagnostic field
-shape.
+a small fixed-capacity backing store and exposes `wasTruncated()` so callers can
+tell when additional diagnostics were dropped. It can grow into an allocated
+list later without changing the diagnostic field shape.
 
 ## Stage 4 WIRS Surface
 
@@ -111,7 +111,9 @@ C ABI type. Callers should allocate it as a handle and delete it when finished.
 The result type remains a transparent struct with owned `.wir` bytes and
 diagnostics. Construction methods use direct verbs such as `addString`,
 `addPrimitiveType`, `addFunctionPrototype`, `beginFunction`, `emit`, and
-`finish`.
+`finish`. Segment 2 also exposes `addRodataBytes` as a deliberately small
+single-rodata-object hook for runtime tests and early producers; richer rodata
+objects and symbolic initializer APIs belong to a later emitter pass.
 
 Target and binder public names:
 
@@ -148,7 +150,10 @@ Runtime public names:
 The runtime result/trap API is structured and boring: successful execution has
 `trapped == false`, and runtime/binder/read failures set a diagnostic code plus
 function-relative PC/debug-line fields where available. `WirRuntime.run` takes
-`WirImageView` and `WirBoundModule` separately.
+`WirImageView` and `WirBoundModule` separately. Segment 2 runtime object support
+uses an internal fixed flat64 byte-object store sufficient for globals, rodata,
+locals, field access, raw memory operations, and aggregate call/return tests;
+persistent module-instance state is still Segment 3 work.
 
 CLI public names:
 
@@ -172,7 +177,9 @@ C99 producer public names:
 
 The C99 producer API is deliberately in-memory. It returns owned `.wir` bytes
 and diagnostics, and it emits through `WirEmitter`; it does not hand-pack binary
-sections.
+sections. The Segment 2 subset accepts simple `int` globals, simple `struct`
+declarations with `int` fields, no-parameter `int` functions, and no-argument
+direct function calls.
 
 C ABI review notes:
 

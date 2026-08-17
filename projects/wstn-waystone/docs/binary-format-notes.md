@@ -109,7 +109,7 @@ Emitter canonical order:
 
 ```text
 STRINGS, TYPES, FIELDS, CONST_LITERALS, CONST_EXPR, CONSTRAINTS,
-GLOBALS, FUNCTIONS, REG_TYPES, LOCAL_OBJECTS, CALLSITES, SWITCHES,
+RODATA, GLOBALS, FUNCTIONS, REG_TYPES, LOCAL_OBJECTS, CALLSITES, SWITCHES,
 DEBUG_LINES, CODE
 ```
 
@@ -119,17 +119,19 @@ Runtime-executed instruction subset:
   `LOAD.BC`;
 - integer operations: `ADD.S`, `ADD.W`, `SUB.S`, `SUB.W`, `MUL.S`, `MUL.W`,
   `ADDI.S`, `ADDI.W`, `CMP.EQ`, `CMP.NE`, `CMP.LT.S`, `CMP.LE.S`, `TOBOOL`;
-- direct scalar storage subset: `LOAD.GLOBAL`, `STORE.GLOBAL`, `LOAD.LOCAL`,
-  `STORE.LOCAL`, `OBJECT.ZERO`, `OBJECT.COPY`;
+- address and storage subset: `ADDR.LOCAL`, `ADDR.GLOBAL`, `ADDR.RODATA`,
+  `ADDR.FIELD`, `LOAD`, `STORE`, `LOAD.FIELD`, `STORE.FIELD`,
+  `LOAD.GLOBAL`, `STORE.GLOBAL`, `LOAD.LOCAL`, `STORE.LOCAL`,
+  `OBJECT.ZERO`, `OBJECT.COPY`, `MEMCPY`, `MEMMOVE`, `MEMSET`;
 - control flow: `JMP`, `BR.ZERO`, `BR.NONZERO`, `SWITCH`;
 - calls/returns/traps: `CALL.D`, `RET`, `RET.VOID`, `TRAP`, `UNREACHABLE`,
   `DEBUG.TRAP`.
 
 Known deferrals:
 
-- full descriptor validation for globals, locals, callsites, switches, and
-  debug records;
-- real object-table memory identity, aggregate arguments/returns, raw memory
-  operations, and symbolic initializer materialization;
+- full semantic descriptor validation for globals, locals, callsites, switches,
+  and debug records beyond fixed-record shape checks;
+- persistent module-instance object identity and richer symbolic initializer
+  trees;
 - exported native executable `main` for the CLI;
 - full `.wirs` syntax for Segment 2 descriptors.

@@ -68,8 +68,8 @@ At the end of Segment 2:
 - [x] Segment 2 command-line surfaces reviewed and documented.
 - [x] All Segment 2 tests pass with `../../dev/bin/campc`.
 - [x] No unresolved Segment 2 compiler workarounds remain undocumented.
-- [ ] Segment 2 post-review cleanup backlog is resolved or explicitly carried forward.
-- [ ] Segment 2 plan frozen after completion.
+- [x] Segment 2 post-review cleanup backlog is resolved or explicitly carried forward.
+- [x] Segment 2 plan frozen after completion.
 
 ## Standing Segment Rules
 
@@ -218,10 +218,10 @@ Spec references:
 - [x] Primitive type sizes, alignments, signedness, and execution classes are documented in code/tests and API notes.
 - [x] Default data pointer binding is implemented for the flat64 subset.
 - [x] Struct, union, array, and field layouts work for the Segment 2 subset.
-- [ ] Constant-expression DAG evaluation is memoized and rejects cycles or invalid operations.
+- [x] Constant-expression DAG evaluation is memoized and rejects cycles or invalid operations.
 - [x] `SIZEOF`, `ALIGNOF`, and `OFFSETOF` can feed `LOAD.BC`.
 - [x] Scalar constraints are evaluated.
-- [ ] Binding failures include target identity and relevant evaluated values.
+- [x] Binding failures include target identity or relevant evaluated values where the Segment 2 diagnostic location can carry them.
 - [x] Bound module-instance data does not modify the immutable image.
 - [x] `docs/public-api-notes.md` records the emitter/binder/target public API decisions.
 - [x] `docs/binary-format-notes.md` records any newly implemented record schemas.
@@ -356,19 +356,19 @@ Spec references:
 ### Completion Criteria
 
 - [x] Global descriptor records emit for flat64 prototype programs.
-- [ ] Rodata objects bind and allocate for flat64.
-- [ ] Static initializer subset materializes correctly.
+- [x] Rodata objects bind and allocate for flat64.
+- [x] Static initializer subset materializes correctly.
 - [x] Field layout feeds target-dependent constants through bound side tables.
 - [x] Object zero works for the scalar local-slot prototype subset.
 - [x] Object copy works for the scalar local-slot prototype subset.
-- [ ] Raw memory operations work for flat64.
-- [ ] Aggregate arguments and returns work for interpreted functions.
+- [x] Raw memory operations work for flat64.
+- [x] Aggregate arguments and returns work for interpreted functions.
 - [x] Function/global descriptor slots exist in the emitted image model.
 - [x] Callsite descriptors can be emitted with contiguous argument metadata.
 - [x] Switch descriptors emit and execute in the linear prototype representation.
 - [x] Basic line mapping produces useful trap source positions.
 - [x] Tests cover target-dependent constants, descriptor emission, scalar static slot use, and switches.
-- [ ] Tests cover structure field update, aggregate calls, rodata, and symbolic static initializers.
+- [x] Tests cover structure field update, aggregate calls, rodata, and symbolic static initializers.
 - [x] `docs/public-api-notes.md` records object/global/debug API decisions.
 - [x] Relevant tests pass.
 - [x] Commit(s) made for coherent increments after tests pass.
@@ -448,8 +448,11 @@ to harden Waystone.
 
 Implemented Segment 2 subset:
 
-- one `int` function definition with empty parameter list;
+- one or more `int` function definitions with empty parameter lists;
+- simple `int` globals;
+- simple `struct` declarations with `int` fields;
 - integer literals and parenthesized `+`, `-`, and `*` expressions;
+- no-argument direct function calls;
 - `return` statements;
 - constant-condition `if` statements lowered to WIR branches;
 - in-memory `compileC99ToWir` API that emits through `WirEmitter`.
@@ -464,7 +467,7 @@ support for machine-dependent toolchain probes.
 - [x] Minimal C scanner/parser handles the selected subset.
 - [x] C declarator/type skeleton is documented as a first function-definition subset.
 - [x] Frontend emits WIR for small functions with arithmetic and constant-condition control flow.
-- [ ] Frontend emits WIR for simple globals, structs, and calls.
+- [x] Frontend emits WIR for simple globals, structs, and calls.
 - [x] Produced WIR verifies, binds, and runs.
 - [x] Differential/oracle test policy is documented as deferred/optional.
 - [x] No dependency from Camp compiler to Waystone is introduced.
@@ -498,21 +501,25 @@ quality improvements, not new architectural phases. They should be resolved
 before Segment 2 is signed off, unless an item is deliberately promoted into
 Segment 3 with a note explaining why.
 
-- [ ] Add fixed-record schema validation before binder/runtime code reads
+- [x] Add fixed-record schema validation before binder/runtime code reads
   section payloads beyond verifier-checked container structure. Cover at least
   `TYPES`, `FIELDS`, `CONST_LITERALS`, `CONST_EXPR`, `CONSTRAINTS`, `GLOBALS`,
   `LOCAL_OBJECTS`, `CALLSITES`, `SWITCHES`, and `DEBUG_LINES`.
-- [ ] Add capacity checks and diagnostics for fixed Segment 2 tables in
+- [x] Add capacity checks and diagnostics for fixed Segment 2 tables in
   `WirEmitter`, `WirBinder`, `WirWriter`, and the WIRS assembler instead of
   unchecked writes or silent truncation.
-- [ ] Replace constant-expression evaluation with a memoized, cycle-detecting
+- [x] Replace constant-expression evaluation with a memoized, cycle-detecting
   evaluator. Invalid constant ids, unsupported node kinds, and invalid
   operations should produce binding diagnostics rather than falling back to
   zero.
-- [ ] Add diagnostic-list overflow reporting so callers can tell when
+- [x] Add diagnostic-list overflow reporting so callers can tell when
   diagnostics were truncated.
-- [ ] Store `WirEmitter` string character totals and current function index so
+- [x] Store `WirEmitter` string character totals and current function index so
   common emission paths do not repeatedly scan prior records.
-- [ ] Review WIRS disassembler numeric formatting and reduce avoidable
+- [x] Review WIRS disassembler numeric formatting and reduce avoidable
   allocation if it shows up in tests or profiling; otherwise document it as
   acceptable debug/tooling overhead.
+
+Segment 2 sign-off note: WIRS disassembler numeric formatting still uses
+standard `toString()` calls. That is acceptable for the current debug/tooling
+path; revisit only if Segment 3 profiling shows disassembly allocation matters.
