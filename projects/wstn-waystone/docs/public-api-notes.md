@@ -238,16 +238,20 @@ The C99 producer API is deliberately in-memory. It returns owned `.wir` bytes
 and diagnostics, and it emits through `WirEmitter`; it does not hand-pack binary
 sections. The Segment 2 subset accepts simple `int` globals, simple `struct`
 declarations with `int` fields, no-parameter `int` functions, and no-argument
-direct function calls. Stage 9 adds a narrow `extern int name();` declaration
-subset that emits ordinary `cdecl` native import records against logical library
-`"c"` and callsite-aware `CALL.D` instructions for calls to those prototypes.
-The next Stage 9 slice adds `int` function parameters, calls with up to eight
-integer arguments, parameter references, signed integer literals, register-backed
-`int` locals, default-zero local declarations, initialized local declarations,
-and simple assignments. Arguments are currently lowered into the runtime's raw
-`r0..` call window. Richer declarators, addressable locals, pointers, string
-literals, headers, typed callsite metadata, and variadic imports are still
-pending.
+direct function calls. Stage 9 adds a narrow `extern int name(...);`
+declaration subset that emits ordinary `cdecl` native import records against
+logical library `"c"` and callsite-aware `CALL.D` instructions for calls to
+those prototypes. Supported prototype parameters are currently `int`, `char*`,
+and `const char*`; the string pointer forms are accepted so simple C runtime
+calls can receive string literal addresses. The Stage 9 expression subset
+includes `int` function parameters, calls with up to eight scalar/pointer
+arguments, parameter references, signed integer literals, register-backed `int`
+locals, default-zero local declarations, initialized local declarations, simple
+assignments, and string literals emitted into one rodata blob. Arguments are
+currently lowered into the runtime's raw `r0..` call window. Richer declarators,
+addressable locals, pointer operations, headers, typed callsite metadata, native
+variadic imports, VM varargs, and bit-fields are carried forward into the
+C99-focused follow-up stages.
 
 C ABI review notes:
 
