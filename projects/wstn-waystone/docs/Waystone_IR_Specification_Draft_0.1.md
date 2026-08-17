@@ -767,6 +767,38 @@ Exports expose stable function/global identities. AOT output maps them to the na
 
 Mixed execution uses typed thunks at the boundary. A thunk marshals Waystone semantic arguments and results to the selected native ABI or vice versa. The function slot remains stable regardless of whether its current implementation is interpreted, AOT-compiled, or native-imported.
 
+## 13.5 ABI bridge descriptors
+
+Waystone should not require a general "naked function" facility in source-level
+Camp or in ordinary portable WIR. Native boundary code that needs a special
+prologue, callback entry, hidden return pointer handling, register capture, or
+ABI-specific argument classification is represented as an **ABI bridge
+descriptor** plus ordinary semantic code.
+
+An ABI bridge descriptor records the intent and shape of a native boundary:
+
+- bridge kind, such as import thunk, export wrapper, callback entry, or runtime
+  dispatch bridge;
+- selected calling class or native ABI family;
+- semantic function/global slot;
+- native parameter and return classifications;
+- aggregate, floating-point, vector, pointer, and hidden-result handling
+  requirements;
+- trap/error policy when control crosses a native frame; and
+- target feature requirements.
+
+Interpreters may satisfy a descriptor with a precompiled catalog of entry
+stubs, with artifact-specific generated helper sources, or by rejecting the
+module for the selected runtime artifact. AOT compilers lower the same
+descriptor to native assembly, object records, relocations, wrapper symbols, or
+target-specific interworking stubs.
+
+The canonical module stores no host process pointers, generated machine code, or
+resolved native library handles. It stores enough semantic and ABI information
+for a target package, interpreter artifact, package tool, or AOT backend to
+decide whether the bridge can be supplied and to produce precise diagnostics
+when it cannot.
+
 # 14. Constant system
 
 Waystone distinguishes values known by the producer from values known only when a target is selected.
@@ -3996,4 +4028,3 @@ Ranges for one variable must be ordered and non-overlapping. A debugger may show
 **[R11]** WebAssembly, [core specification](https://webassembly.github.io/spec/core/) and [design goals](https://webassembly.org/docs/high-level-goals/).
 
 **[R12]** LLVM, [*Language Reference Manual*](https://llvm.org/docs/LangRef.html), including target data layout and address-space concepts.
-

@@ -563,14 +563,23 @@ Implementation order:
   - Stage 9 native imports become external symbol references or documented
     stubs in assembly output.
   - Unsupported import signatures produce AOT diagnostics.
-7. Keep the eventual `waystone-aot` executable in view.
+7. Preserve ABI bridge descriptors.
+  - Do not require source-level naked Camp functions or ordinary portable WIR to
+    spell native prologue/epilogue machinery directly.
+  - Represent native import thunks, export wrappers, callback entries, and
+    runtime dispatch bridges as ABI bridge descriptors with semantic slots,
+    native signature/calling-class facts, and target requirements.
+  - The Stage 11 AOT backend does not need to lower every bridge kind, but its
+    API and metadata shape must leave room for lowering these descriptors to
+    assembly/object code later.
+8. Keep the eventual `waystone-aot` executable in view.
   - The Stage 11 library API should be shaped so a thin command-line wrapper can
     read `.wir`, run verify/bind, invoke AOT, and write a native image in Stage
     12.
   - If Stage 11 cannot produce a linked native image yet, it must still preserve
     enough assembly/object/linker metadata for Stage 12 to add that wrapper
     without redesigning the AOT package.
-8. Test against interpreter.
+9. Test against interpreter.
   - Use WIR fixtures and C99-produced programs from Stage 9.
   - Golden assembly tests are acceptable for backend details; behavioral tests
     compare interpreter and AOT only once execution/linking is available.
@@ -592,6 +601,7 @@ Spec references:
 - [ ] x64 assembly output works for scalar arithmetic, branches, returns, and direct calls.
 - [ ] Native ABI lowering does not assume Waystone call-base registers are native argument registers.
 - [ ] Imported scalar functions lower to native symbol references or documented linker stubs.
+- [ ] ABI bridge descriptor metadata is preserved through AOT inputs/options even when not fully lowered yet.
 - [ ] AOT API is suitable for a `waystone-aot` executable wrapper without redesign.
 - [ ] Interpreter-vs-AOT tests pass for selected programs when executable linking is available.
 - [ ] Golden assembly tests cover the non-executable backend subset.
@@ -619,6 +629,11 @@ Spec references:
   - Decision: preserve Stage 9 imports as external symbol references in
     assembly/object output. Generate thunks only when Waystone signature or
     calling class differs from the selected native ABI.
+7. ABI bridge lowering.
+  - Decision: do not add a general naked-function facility to portable WIR.
+    Represent native boundary machinery as ABI bridge descriptors. Near-term
+    helpers may be generated C/assembly, but the long-term no-C-compiler path is
+    for Waystone AOT to lower those descriptors directly.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
@@ -712,6 +727,10 @@ Implementation order:
   - Keep callback trap/error policy explicit: callbacks cannot throw through C
     frames, so traps must become configured default returns, stored last-error
     state, aborts, or another documented policy.
+  - Preserve the bootstrap path: generated C/assembly helper sources are a
+    near-term implementation tool, not the final semantic model. The durable WIR
+    contract is the ABI bridge descriptor, which a future self-hosted Waystone
+    AOT compiler can lower without invoking a C compiler.
 9. Documentation stabilization.
   - Public APIs.
   - Command-line APIs.
@@ -802,25 +821,31 @@ Spec references:
     image, generate or include exact callback stubs for the WIR's known callback
     signatures where possible. Reject hidden or unsupported callback shapes at
     build/bind time.
-10. Hot replacement priority relative to checked memory shadowing.
+10. Long-term no-C-compiler bootstrap path.
+  - Decision: generated C helper sources are a temporary implementation path
+    while Waystone AOT matures. The final model is that WIR carries ABI bridge
+    descriptors and Waystone AOT emits the native bridge code directly, allowing
+    Camp/WIR-built tools to provide callback/export/import bridges without an
+    external C compiler.
+11. Hot replacement priority relative to checked memory shadowing.
   - Decision: implement whichever is unblocked by the runtime module-instance
     shape first. If both are unblocked, hot replacement comes first because
     stable slots are already part of the import/export model.
-11. Runtime memory representation for checked mode.
+12. Runtime memory representation for checked mode.
   - Decision: object-handle/shadow-friendly mode separate from fastest flat64
     mode.
-12. Persistent binding cache.
+13. Persistent binding cache.
   - Decision: profile first. Implement only if startup binding cost matters.
-13. Direct Camp-to-WIR backend.
+14. Direct Camp-to-WIR backend.
   - Decision: no. Explicitly defer to future phase 13+ and self-compiling Camp
     work.
-14. Metadata cache ownership.
+15. Metadata cache ownership.
   - Decision: compute caches during bind/load and keep them behind bound
     module/runtime internals unless a public inspection API needs them.
-15. Writer optimization direction.
+16. Writer optimization direction.
   - Decision: keep the low-level writer simple. Add direct/final-buffer section
     writing only after measurement.
-16. Segment 3 benchmark corpus.
+17. Segment 3 benchmark corpus.
   - Decision: use the Stage 9 curated C corpus for bind, emit, interpret,
     disassemble, and AOT measurements so performance work follows real pressure.
 

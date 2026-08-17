@@ -18,6 +18,11 @@ target for C-like programs. The current strategic path is:
 - Do not build a direct Camp-to-WIR backend before phase/stage 13 or later.
   Earlier Camp targeting should happen indirectly by producing C99 that can be
   compiled to WIR.
+- The long-term bootstrap goal is that Camp/WIR tooling can build Camp and
+  Waystone without requiring an external C compiler. Do not model callback or
+  export bridges as source-level naked Camp functions. Model them as WIR ABI
+  bridge descriptors that interpreters can satisfy with prebuilt/generated
+  helper stubs and AOT backends can lower directly to native code.
 
 Always consult the current segment plan in `docs/` before starting work. Segment
 plans are living documents while active. Once a segment is completed and the
@@ -34,6 +39,12 @@ The intended import model is simple for WIRS authors: declare the dynamic
 library, entry point, and signature, then call the function as an ordinary
 function. Runtime and AOT layers own platform-specific loading, thunking,
 relocation, and linker details.
+
+For native callbacks into interpreted WIR, the current direction is a
+build-time fixed thunk catalog for generic interpreter artifacts and
+artifact-specific generated stubs for packaged interpreter/AOT outputs. In the
+eventual self-hosted/no-C-compiler world, these stubs are emitted by Waystone
+AOT from ABI bridge descriptors rather than compiled from C helper sources.
 
 ## Repository Layout
 
