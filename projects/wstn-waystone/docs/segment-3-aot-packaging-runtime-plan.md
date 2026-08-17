@@ -254,10 +254,16 @@ Implementation order:
   - Introduce a runtime host/module API before adding dynamic loading. The
     Segment 2 convenience `runWirImage` wrapper may stay, but it should call the
     new path internally when imports are present.
+  - Use an ergonomic host/module object for ordinary Camp callers and CLI code.
+    Custom import resolution is supplied through a nominal `newtype delegate`
+    resolver, not a class-override pattern and not a plain `fn` plus explicit
+    context pointer. Review exact delegate/lifetime/export syntax in Camp docs
+    before implementation.
   - Keep immutable image bytes separate from mutable bound/runtime state.
   - Bind imports before execution and report binding diagnostics for missing
     libraries, missing symbols, unsupported signatures, and unsupported calling
-    classes.
+    classes. Stage 9 uses bind/load diagnostics for unresolved imports;
+    delayed runtime traps may be added later when lazy binding is useful.
   - For Stage 9, implement typed native thunks for scalar integer and pointer
     arguments/returns first. Struct returns, callbacks, floating-point, and
     generic variadic native calls come after the scalar path is correct.
@@ -329,8 +335,8 @@ Implementation order:
 Proposed WIRS shape for API review:
 
 ```asm
-includelib libc, "libc.dylib"
-extern puts proto c : (ptr c_char) -> c_int from libc, "puts"
+library libc = "c"
+extern puts : cdecl (ptr c_char) -> c_int = libc."puts"
 export main
 
 function main returns c_int registers 4 params 0
@@ -343,9 +349,12 @@ end
 rodata hello bytes "hello", 0
 ```
 
-The exact library spelling must be portable enough to allow platform-specific
-aliases later. The canonical WIR image stores the spelling supplied by the
-producer; runtime hosts may remap it through policy.
+The `library` directive stores a producer-supplied logical/library string. The
+runtime host may remap that string through policy. `extern` uses a formal
+declaration style: local WIRS name, calling convention, signature, and optional
+native binding. Stage 9 accepts `cdecl`; other calling convention names may be
+reserved and diagnosed as unsupported until implemented. Exports omit explicit
+native names until C99 or packaging work requires them.
 
 ### Completion Criteria
 
@@ -394,12 +403,16 @@ producer; runtime hosts may remap it through policy.
     records. WIRS can name the dynamic library, entry point, and signature
     directly; runtime/AOT handles platform linkage.
 5. WIRS import syntax shape.
-  - Decision: MASM-leaning directives and prototypes, broadly like the proposed
-    shape above. Exact spelling must be reviewed once before implementation and
-    then recorded in `docs/public-api-notes.md`.
+  - Decision: use formal declaration-style syntax rather than sentence-like
+    declarations. The selected Stage 9 spelling is broadly:
+    `library alias = "logical-name"` and
+    `extern name : cdecl (args) -> ret = alias."entry"`. Avoid `includelib`.
+    Record exact syntax in `docs/public-api-notes.md` before implementation.
 6. First native import signatures.
   - Decision: scalar integer and pointer arguments/returns first. Floating,
-    structs, callbacks, and native variadic imports follow after the scalar path.
+    structs, callbacks, and native variadic imports follow after the scalar
+    path, with structs and variadic imports prioritized soon after Stage 9
+    because they are needed for realistic C runtime calls such as `printf`.
 7. Native callbacks into interpreted WIR.
   - Decision: no runtime native code generation in the interpreter. The generic
     interpreter uses a build-time fixed thunk catalog. Packaged interpreter
@@ -416,11 +429,19 @@ producer; runtime hosts may remap it through policy.
 10. Dynamic library loading policy.
   - Decision: the WIR image stores declared library names and requirements, not
     local paths or handles. Runtime hosts may remap library names and search
-    paths by policy. CLI flags for that policy require command-line API review.
+    paths by policy. The Stage 9 command-line runtime may load declared library
+    names by default so imports are easy to test; CLI flags for remapping/search
+    policy require command-line API review.
 11. Runtime API ownership.
   - Decision: introduce an explicit runtime host/module shape for imports and
     persistent state rather than expanding `runWirImage` into a hidden global
     loader. The convenience wrapper may remain for import-free programs.
+    Ordinary Camp callers and CLI code may use an ergonomic host/module object.
+    Custom resolver behavior must be represented as a nominal `newtype delegate`
+    so context travels with the callable. Do not model the source API as a class
+    override pattern or as `fn` plus an explicit `void*` context. Review exact
+    delegate syntax, escaping/lifetime requirements, and exported ABI projection
+    before implementation.
 12. Undefined behavior in frontend tests.
   - Decision: differential tests use defined C programs only. Checked-runtime
     UB diagnostics are Stage 12 work unless needed earlier for safety.
