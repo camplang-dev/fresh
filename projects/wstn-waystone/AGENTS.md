@@ -156,12 +156,17 @@ waystone assemble -o FILE file
 waystone disassemble -o FILE file
 ```
 
+When `--entry` is omitted, the CLI resolves a function named `main`; if no such
+function can be found, it falls back to function id 1. This matters because
+imported functions can occupy lower function ids than `main`.
+
 The executable currently has a deliberately tiny dynamic native resolver for
-logical library `"c"` and zero-argument `cdecl int()` imports. This is enough for
-Stage 9 smoke tests such as `c.getpid()` while keeping general ABI thunking out
-of the CLI wrapper. Import remapping flags, broader dynamic loading policy,
-scalar argument thunks, variadic imports, and native callback thunks remain
-Segment 3 work.
+logical library `"c"` and raw scalar `cdecl` imports with up to eight
+integer/pointer-class parameters. This is enough for Stage 9 smoke tests such as
+`c.getpid()` and `c.labs(c_long)` while keeping general ABI thunking out of the
+CLI wrapper. Import remapping flags, broader dynamic loading policy, typed
+callsite metadata, variadic imports, and native callback thunks remain Segment 3
+work.
 
 ## Compiler Bug Protocol
 

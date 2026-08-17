@@ -218,8 +218,15 @@ by the `waystone` executable when native import resolution is needed. The first
 executable wrapper lives in `src/waystone` and builds into ignored `bin/`
 artifacts. Stage 9 intentionally keeps filesystem IO, command parsing, and the
 small dynamic smoke-test resolver in the executable/CLI layer rather than in the
-runtime core. That resolver currently supports logical library `"c"` with
-zero-argument `cdecl int()` imports only.
+runtime core. When `--entry` is omitted, the CLI resolves a function named
+`main`; if no such function can be found, it falls back to function id 1.
+
+The executable host currently supports logical library `"c"` through a tiny
+dynamic raw-scalar thunk catalog: `cdecl` only, up to eight integer/pointer-class
+arguments, and a raw scalar return slot. This is sufficient for early imports
+such as `getpid()` and `labs(c_long)`, but it is not a full native ABI layer.
+Floats, structs, struct returns, variadic imports, and type-preserving callsite
+metadata remain Stage 9 follow-up work.
 
 C99 producer public names:
 

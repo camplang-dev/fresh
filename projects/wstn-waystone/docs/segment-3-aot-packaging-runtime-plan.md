@@ -394,14 +394,16 @@ WIRS import/export declarations, callsite-aware native import verification,
 bound import metadata, and a `WirNativeImportResolver`-based interpreter host
 dispatch path. C99 now emits ordinary native import records for the narrow
 `extern int name();` subset. A proper minimal `waystone` executable now builds
-from `src/waystone` and supports assemble, disassemble, verify, and run; its
-development-platform resolver dynamically loads logical library `"c"` and
-supports zero-argument `cdecl int()` entries such as `getpid` to prove
-command-line native import dispatch. The remaining Stage 9 work is intentionally
-still visible: general command-line dynamic loading/remapping, broader scalar
-argument/return ABI thunks, variadic imports/VM varargs, unsupported
-callback-shape capability diagnostics, bit-field support, and the larger
-practical C corpus.
+from `src/waystone` and supports assemble, disassemble, verify, and run. When
+`--entry` is omitted, the CLI now resolves a function named `main`, which is
+required once imported prototypes can occupy function id 1. The executable
+resolver dynamically loads logical library `"c"` and supports raw scalar
+`cdecl` calls with up to eight integer/pointer-class arguments, proving both
+zero-argument `getpid()` and one-argument `labs(c_long)` smoke fixtures. The
+remaining Stage 9 work is intentionally still visible: general command-line
+dynamic loading/remapping, type-preserving callsite metadata, floating/struct
+ABI thunks, variadic imports/VM varargs, unsupported callback-shape capability
+diagnostics, bit-field support, and the larger practical C corpus.
 - [ ] Volatile access descriptors work for flat64 when required by the selected corpus.
 - [ ] Initializer and constant-expression coverage is broad enough for the selected corpus.
 - [ ] Differential test policy is stable and documented.
@@ -469,6 +471,43 @@ practical C corpus.
 12. Undefined behavior in frontend tests.
   - Decision: differential tests use defined C programs only. Checked-runtime
     UB diagnostics are Stage 12 work unless needed earlier for safety.
+13. Fixed native import thunk scope.
+  - Decision: implement `cdecl` only for the first fixed thunk catalog. Support
+    integer/pointer-class values represented in raw runtime register slots, with
+    returns in the same raw scalar slot. Start with up to eight parameters.
+    Floats, structs, struct returns, and native variadics are explicitly outside
+    this fixed-call path.
+14. Native thunk ownership.
+  - Decision: keep the first dynamic thunk catalog in the `waystone` executable
+    host layer, not in `waystone-runtime`. The runtime continues to expose the
+    resolver delegate API. Extract a shared host/native package only when
+    packaging or shared-library host code needs the same implementation.
+15. Dynamic library policy.
+  - Decision: WIR stores logical library names such as `"c"`. The Stage 9 CLI
+    host uses a small built-in mapping for `"c"` to the platform C runtime.
+    Search paths and remapping flags are deferred until command-line API review.
+16. Native variadic imports.
+  - Decision: implement fixed scalar native calls first. Add `printf`-style
+    native variadic imports as a separate ABI-aware path, with WIRS syntax such
+    as `extern printf : cdecl (ptr c_char, ...) -> c_int = libc."printf"`.
+17. VM varargs sequencing.
+  - Decision: native variadic imports and VM-level varargs are related but
+    separate. Implement enough native variadic import support for C runtime
+    calls before implementing WIR functions that use `va_start`, `va_arg`,
+    `va_copy`, and `va_end`.
+18. Callback capability diagnostics.
+  - Decision: add capability metadata and diagnostics before actual callback
+    thunks. The selected runtime/artifact declares calling conventions, maximum
+    parameter count, parameter/return classes, and aggregate support; binding or
+    packaging rejects unsupported callback/export shapes.
+19. Next C99 slice.
+  - Decision: after native fixed calls, prioritize function parameters, function
+    calls with arguments, local variables, assignments, pointers, and string
+    literals sufficient for calls like `strlen`, `puts`, and later `printf`.
+20. CLI diagnostics.
+  - Decision: add minimal command-line diagnostics now. On failures, print the
+    command and diagnostic/trap code information. Pretty diagnostic formatting
+    remains deferred.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
