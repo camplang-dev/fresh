@@ -158,12 +158,20 @@ Implemented verification:
 - fixed `IMPORTS`/`EXPORTS` section shape;
 - supported enum values for symbol kind, import source, export visibility, and
   `cdecl`;
-- function/string references used by import/export records.
+- function/string references used by import/export records;
+- `CALL.D` to a native imported function requires operand `C` to name an
+  existing callsite record.
+
+For Stage 9, `CALL.D` keeps operand `A` as the destination register and operand
+`B` as the function id. Operand `C == 0` preserves the Segment 2 direct-call
+behavior for internal WIR functions. Operand `C != 0` names the callsite
+metadata used by native import dispatch; imported native functions require it.
 
 Known deferrals:
 
 - full function signature tables;
-- native import binding and thunk execution;
+- platform dynamic-library loading and ABI thunks beyond the Camp resolver
+  dispatch hook;
 - WIR-to-WIR executable dependency binding;
 - callback ABI bridge descriptor records.
 
