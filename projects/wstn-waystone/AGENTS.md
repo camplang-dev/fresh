@@ -17,7 +17,8 @@ target for C-like programs. The current strategic path is:
 - Use WIR to harden C compatibility with real C library slices.
 - Keep the Camp compiler away from a direct WIR dependency until Waystone is
   mature and public.
-- Do not build a direct Camp-to-WIR backend before phase/stage 13 or later.
+- Do not build a direct Camp-to-WIR backend in the current Segment 3/4 roadmap.
+  It belongs to later self-compiling-Camp work, not to Segment 4 Stage 13.
   Earlier Camp targeting should happen indirectly by producing C99 that can be
   compiled to WIR.
 - The long-term bootstrap goal is that Camp/WIR tooling can build Camp and

@@ -12,9 +12,9 @@ point, and signature, then call the function normally. Runtime and AOT layers
 own platform-specific loading, thunking, relocation, and linker details.
 
 This segment still does not include a direct Camp-to-WIR backend. That belongs
-to a future phase 13 or later, likely as part of Camp becoming self-compiling.
-Until then, Camp can target WIR indirectly by emitting C99 that a C99-to-WIR
-frontend can compile.
+to a future self-compiling-Camp roadmap after the current Segment 3/4 plan, not
+to Segment 4 Stage 13. Until then, Camp can target WIR indirectly by emitting
+C99 that a C99-to-WIR frontend can compile.
 
 ## Specification Anchors
 
@@ -88,9 +88,8 @@ At the end of Segment 3:
 - WIR-to-WIR imports/exports have a stable first schema and manual binding path,
   even if automatic dependency discovery is deferred.
 - Native callbacks into interpreted WIR are specified around callback signature
-  descriptors and ABI thunk capabilities. Plain `waystone run` uses a
-  build-time fixed thunk catalog; packaged interpreter artifacts and AOT output
-  generate or include only the callback shapes they need.
+  descriptors and ABI thunk capabilities. Actual thunk catalogs, packaged
+  callback stubs, and export callback validation move to Segment 4 Stage 15.
 - The C99 producer supports a practical, documented subset large enough for
   meaningful real C library slices and useful Camp-to-C-to-WIR experiments.
 - Native variadic imports are specified and at least the selected `printf`-style
@@ -99,7 +98,7 @@ At the end of Segment 3:
 - Full VM-level varargs and C bit-fields remain visible and specified enough to
   avoid design traps, but are carried forward unless they are required by the
   selected corpus.
-- Non-flat target proof work is carried forward to the next segment so the
+- Non-flat target proof work is carried forward to Segment 4 Stage 13 so the
   current segment can make C99 substantially stronger first.
 - A prototype `waystone-aot` executable exists and exposes the AOT/native-image
   surface developed so far, even if native image generation remains partial.
@@ -113,17 +112,19 @@ At the end of Segment 3:
 - A `waystone` shared library is available for the non-C99 public APIs,
   including emitter, reader, writer, verifier, binder, runtime, WIRS, target,
   and AOT surfaces that are ready to expose.
-- A `waystone-aot` executable is available for producing a native image,
-  executable or shared library, from `.wir` for the supported AOT subset.
+- A `waystone-aot` executable is available for producing the selected prototype
+  native artifact from `.wir` for the supported AOT subset. Deep CFG/lowering
+  and fuller x64 assembly work move to Segment 4 Stage 14.
 - A local build script/process places these deliverables into an ignored
   repository `bin/` directory so the tools can be added to `PATH` easily.
 - Runtime diagnostics and import binding behavior are materially stronger than
   the Segment 2 interpreter.
 - Runtime module-instance state and hot-path lookup structures are improved
-  only where needed for larger C-produced programs; deeper debugging,
-  profiling, hot replacement, checked memory shadowing, and non-flat targets are
-  carried forward.
-- Direct Camp-to-WIR remains explicitly deferred to a future phase 13+.
+  only where needed for larger C-produced programs and deliverables; deeper
+  debugging, profiling, hot replacement, and checked memory shadowing move to
+  Segment 4 Stage 16.
+- Direct Camp-to-WIR remains explicitly deferred to a future self-compiling-Camp
+  roadmap after the current Segment 3/4 plan.
 
 ## Overall Checklist
 
@@ -193,6 +194,22 @@ done
 - Do not add a separate linker package in Stage 9 unless WIR-to-WIR binding
   needs independent ownership. Prefer extending `waystone-bind`,
   `waystone-runtime`, and `waystone-cli` first.
+
+## Segment 4 Handoff
+
+The detailed non-flat, AOT, packaging/callback, and advanced-runtime criteria
+that were originally drafted as Segment 3 Stages 10-12 are preserved in
+`docs/segment-4-nonflat-aot-runtime-plan.md` and split across four later stages:
+
+- Segment 4 Stage 13: AVR-like non-flat target and extension binding.
+- Segment 4 Stage 14: prototype x64 AOT compiler deepening.
+- Segment 4 Stage 15: packaging, shared-library exports, and callback bridges.
+- Segment 4 Stage 16: advanced runtime debugging, safety, performance, and replacement.
+
+Segment 3 should leave Segment 4 with stronger C99 corpus pressure, stable
+import/export records, usable command-line/library deliverables, and the first
+prototype AOT command surface. Segment 4 should not need to rediscover the C99
+frontend basics before tackling target, AOT, package, and runtime depth.
 
 ## Stage 9: Imports/Exports, Scalar Native Interop, Minimal CLI, and First C99 Import Slice
 
@@ -759,17 +776,19 @@ Implementation order:
   - Keep immutable image bytes separate from mutable runtime state.
 6. Preserve ABI bridge and callback decisions.
   - Record callback capability descriptors and unsupported-shape diagnostics for
-    runtime/package/AOT artifacts.
+    runtime/package/AOT artifacts, then hand actual thunk work to Segment 4
+    Stage 15.
   - Generic `waystone run` uses no runtime native code generation; future
     callback entry stubs come from a fixed thunk catalog or artifact-specific
     generated helpers.
   - Long-term no-C-compiler bootstrap path remains WIR ABI bridge descriptors
     lowered directly by Waystone AOT.
 7. Freeze carry-forward work.
-  - Non-flat AVR-like target proof moves to the next segment.
+  - Non-flat AVR-like target proof moves to Segment 4 Stage 13.
   - Deep debugging, profiling, hot replacement, checked memory shadowing,
     complete VM varargs, bit-fields, and larger C corpus expansion are either
-    completed if already unblocked or precisely carried forward.
+    completed if already unblocked or precisely carried forward to Segment 4 or
+    a later C99/runtime segment.
 
 Spec references:
 
@@ -795,9 +814,9 @@ Spec references:
 - [ ] Native ABI lowering does not assume Waystone call-base registers are native argument registers.
 - [ ] Imported scalar functions lower to native symbol references or documented linker stubs in AOT output.
 - [ ] Runtime/module API improvements needed by deliverables are implemented and documented.
-- [ ] Callback capability checks reject unsupported callback/export shapes where such shapes are representable by the selected artifact.
-- [ ] Non-flat target proof is either implemented or explicitly scheduled for the next segment.
-- [ ] Deep debugging, hot replacement, checked memory shadowing, and full VM varargs are implemented or precisely carried forward.
+- [ ] Callback capability model is documented and linked to Segment 4 Stage 15 for executable thunk/package enforcement.
+- [ ] Non-flat target proof is explicitly scheduled for Segment 4 Stage 13.
+- [ ] Deep debugging, hot replacement, checked memory shadowing, and full VM varargs are implemented or precisely carried forward to Segment 4/later stages.
 - [ ] Public API and CLI docs are updated.
 - [ ] Relevant tests pass.
 - [ ] Commit(s) made for coherent increments after tests pass.
@@ -827,14 +846,13 @@ Spec references:
     support uses a fixed thunk catalog; artifact-specific outputs may include
     exact generated helpers. Camp owns dispatcher/metadata, while the native ABI
     edge is generated C/assembly until Waystone AOT can lower ABI bridge
-    descriptors directly.
+    descriptors directly. Segment 3 records and exposes this model; Segment 4
+    Stage 15 implements it.
 7. Direct Camp-to-WIR backend.
-  - Decision: no. Explicitly defer to future phase 13+ and self-compiling Camp
-    work.
+  - Decision: no. Explicitly defer to a future self-compiling-Camp roadmap after
+    the current Segment 3/4 plan.
 8. Non-flat target sequencing.
-  - Decision: carry the AVR-like target proof into the next segment unless C99
-    work unexpectedly completes early enough to include it without compromising
-    deliverables.
+  - Decision: carry the AVR-like target proof into Segment 4 Stage 13.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
