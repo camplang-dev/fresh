@@ -42,7 +42,7 @@ At the end of Segment 1:
 ## Overall Checklist
 
 - [x] Stage 1 completed: repository conventions, package skeleton, core vocabulary, and test policy.
-- [ ] Stage 2 completed: binary container reader/writer and golden binary fixtures.
+- [x] Stage 2 completed: binary container reader/writer and golden binary fixtures.
 - [ ] Stage 3 completed: structural verifier and diagnostic model.
 - [ ] Stage 4 completed: minimal `.wirs` assembler/disassembler round trip.
 - [ ] Segment 1 public APIs reviewed and documented.
@@ -257,40 +257,42 @@ Spec references:
 
 ### Completion Criteria
 
-- [ ] `waystone-read` package builds and has colocated tests.
-- [ ] `waystone-write` package builds and has colocated tests.
-- [ ] Reader rejects invalid magic.
-- [ ] Reader rejects unsupported major version.
-- [ ] Reader rejects header sizes smaller than the known header.
-- [ ] Reader rejects section directory ranges outside the file.
-- [ ] Reader rejects overlapping sections unless a future spec feature explicitly allows it.
-- [ ] Reader rejects section alignment violations.
-- [ ] Reader rejects variable records whose sizes underflow, overflow, or leave their section.
-- [ ] Writer can emit a minimal module with header, section directory, and selected sections.
-- [ ] Writer emits deterministic little-endian output.
-- [ ] Reader can read writer output without loss.
-- [ ] Golden binary tests cover valid and invalid cases.
-- [ ] `docs/binary-format-notes.md` is updated with exact implemented sections and unsupported fields.
-- [ ] No target binding or semantic validation leaks into reader/writer APIs.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] `waystone-read` package builds and has colocated tests.
+- [x] `waystone-write` package builds and has colocated tests.
+- [x] Reader rejects invalid magic.
+- [x] Reader rejects unsupported major version.
+- [x] Reader rejects header sizes smaller than the known header.
+- [x] Reader rejects section directory ranges outside the file.
+- [x] Reader rejects overlapping sections unless a future spec feature explicitly allows it.
+- [x] Reader rejects section alignment violations.
+- [x] Reader rejects variable records whose sizes underflow, overflow, or leave their section.
+- [x] Writer can emit a minimal module with header, section directory, and selected sections.
+- [x] Writer emits deterministic little-endian output.
+- [x] Reader can read writer output without loss.
+- [x] Golden binary tests cover valid and invalid cases.
+- [x] `docs/binary-format-notes.md` is updated with exact implemented sections and unsupported fields.
+- [x] No target binding or semantic validation leaks into reader/writer APIs.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
 1. Reader ownership model: borrow immutable bytes from caller, own copied bytes, or support both?
-  - Best guess: start with borrowed immutable byte views; add owned convenience later.
+  - Decision: start with borrowed immutable byte views; add owned convenience later.
 2. Error model: return diagnostic lists, first error, or thrown errors?
-  - Best guess: return structured result plus diagnostics; avoid exceptions as control flow.
+  - Decision: return structured result plus diagnostics; avoid exceptions as control flow.
 3. Header `content_hash`: implement real hash in Stage 2 or write zero and verify policy later?
-  - Best guess: write zero for draft files and document that content hash verification is deferred.
+  - Decision: write zero for draft files and document that content hash verification is deferred.
 4. Section ordering: enforce spec-order writer output?
-  - Best guess: yes for deterministic output, while reader accepts any valid non-overlapping order.
+  - Decision: writer is low-level and allows any section order. Tests and examples should always use canonical section order.
 5. Unknown section handling: should reader classify only, leaving required/optional rejection to verifier?
-  - Best guess: reader classifies and exposes; verifier enforces required unknown section policy.
+  - Decision: reader classifies and exposes; verifier enforces required unknown section policy.
 6. Golden fixture storage: binary files committed, generated from `.wirs`, or constructed in tests?
-  - Best guess: start with tiny committed binaries plus writer-generated round trips.
+  - Decision: start with tiny committed binaries plus writer-generated round trips.
 7. Public API names for image, section, record, and writer builder types.
-  - Best guess: discuss before implementation.
+  - Decision: use `WirImageView`, `WirHeaderView`, `WirSectionView`, `WirRecordView`, `WirRecordCursor`, `WirCodeView`, `WirWriter`, and `WirSectionData`.
+  - Rationale: reader-facing types are borrowed views over immutable bytes; writer-facing types are active construction/output helpers. Keep `Reader` out of most type names because the public reader API is the view surface.
+  - Implementation note: be intentional with methods named `getValue` and `setValue`, since they are eligible for Camp property accessor syntax. If property syntax is not intended, choose a more specific method name such as `raw`, `readX`, `writeX`, `findX`, or `sectionAt`.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
@@ -361,17 +363,19 @@ Spec references:
 ### Design Decisions Before Beginning
 
 1. Diagnostic transport: structured diagnostics only, formatted text helpers, or both?
-  - Best guess: structured diagnostics with optional formatting helpers.
+  - Decision: structured diagnostics with optional formatting helpers.
 2. Verifier strictness: enforce all canonical unused operand bytes immediately?
-  - Best guess: yes for implemented opcodes, with explicit TODOs for future feature-permitted relaxation.
+  - Decision: yes for implemented opcodes, with explicit TODOs for future feature-permitted relaxation.
 3. Function subset: what minimum function/type records must exist before verifier can check code?
-  - Best guess: implement enough `FUNCTIONS`, `REG_TYPES`, and `CODE` shape to check simple scalar functions.
+  - Decision: implement enough `FUNCTIONS`, `REG_TYPES`, and `CODE` shape to check simple scalar functions.
 4. Type checking depth: only register/category checks for Segment 1, or full static opcode type checks?
-  - Best guess: begin with range/control checks and basic register type availability; defer full semantic type checking to Segment 2.
+  - Decision: begin with range/control checks and basic register type availability; defer full semantic type checking to Segment 2.
 5. Expected-diagnostic test style: exact text, code-only, or code plus selected fields?
-  - Best guess: code plus selected fields; avoid brittle full-text golden tests unless formatting itself is under test.
+  - Decision: code plus selected fields; avoid brittle full-text golden tests unless formatting itself is under test.
 6. Public API names for verifier result, diagnostic, severity, and location types.
-  - Best guess: discuss before implementation.
+  - Decision: use `WirVerifier`, `WirVerifyResult`, `WirDiagnostic`, `WirDiagnosticList`, `WirDiagnosticLocation`, and `WirLocationKind`.
+  - Implementation note: keep diagnostics structured first. Add formatting helpers only after the structured model is settled.
+  - Naming note: prefer helper names such as `succeeded`, `hasErrors`, `firstErrorCode`, `formatDiagnostic`, and `locationText` over generic `getValue`/`setValue` shapes.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
@@ -450,21 +454,24 @@ Initial `.wirs` scope should likely include:
 ### Design Decisions Before Beginning
 
 1. `.wirs` style: directive-heavy assembly, S-expression-like records, or readable block syntax?
-  - Best guess: readable block syntax with directives only for metadata-heavy constructs.
+  - Decision: lean toward MASM-style assembly syntax, while borrowing readable examples from the Waystone draft spec where they fit. S-expression-like records are explicitly out of scope.
+  - Implementation note: MASM syntax probably will not cover every Waystone construct cleanly. Use directives or structured blocks for metadata-heavy constructs when needed.
 2. Type spelling: mirror spec names exactly (`c_int`, `b1`) or use friendlier aliases?
-  - Best guess: mirror spec names exactly in canonical disassembly.
+  - Decision: mirror spec names exactly in canonical disassembly.
 3. Literal syntax: decimal/hex integer support in Stage 4?
-  - Best guess: support decimal and `0x` hexadecimal for integers.
+  - Decision: support decimal and `0x` hexadecimal for integers.
 4. Label syntax: `name:` labels or directive labels?
-  - Best guess: `name:` for code labels.
+  - Decision: use `name:` for code labels.
 5. Canonical disassembly: preserve user labels or generate deterministic labels?
-  - Best guess: generate deterministic labels; preserving original names can come later through debug/source metadata.
+  - Decision: generate deterministic labels; preserving original names can come later through debug/source metadata.
 6. CLI scope in Segment 1: library only, or include basic `waystone assemble|disassemble|verify`?
-  - Best guess: include CLI only if package/dependency setup is low-friction; library functionality is required either way.
+  - Decision: include CLI only if package/dependency setup is low-friction; library functionality is required either way.
 7. CLI command name: `waystone`, `wirc`, or separate tools?
-  - Best guess: start with one `waystone` frontend and subcommands, unless we prefer Unix-style separate tools.
+  - Decision: start with one `waystone` frontend and subcommands, unless we prefer Unix-style separate tools.
 8. Public parser/assembler API names and ownership model.
-  - Best guess: discuss before implementation.
+  - Decision: use `WirsParser`, `WirsParseResult`, `WirsAssembler`, `WirsAssembleResult`, `WirsDisassembler`, `WirsDisassembleOptions`, and `WirsLabelStyle`.
+  - Ownership model: library APIs are in-memory. Parser/assembler accept borrowed source text. Parse/assemble results own diagnostics and produced output as needed. Disassembler reads from `WirImageView`, not directly from filesystem paths. CLI handles filesystem IO.
+  - Implementation note: expose `WirsToken` only if public token access becomes truly necessary.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 

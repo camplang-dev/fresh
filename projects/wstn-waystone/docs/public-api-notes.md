@@ -31,3 +31,29 @@ The first public surface is intentionally small:
 - diagnostic severity and code enums
 
 This surface can grow during Segment 1 when a downstream package requires it.
+
+## Stage 2 Reader/Writer Surface
+
+Reader-facing public names:
+
+- `WirImageView`
+- `WirHeaderView`
+- `WirSectionView`
+- `WirRecordView`
+- `WirRecordCursor`
+- `WirCodeView`
+- `WirReadResult`
+- `readWirImage`
+
+Writer-facing public names:
+
+- `WirWriter`
+- `WirSectionData`
+
+The reader API is borrowed and in-memory. It does not own image bytes and does
+not perform target binding. The writer API is low level and allows caller-chosen
+section order, though tests and examples should use canonical section order.
+
+Avoid generic `getValue`/`setValue` method names unless property accessor syntax
+is intentionally part of the API. Current helpers use names such as `raw`,
+`sectionAt`, `findSection`, `instructionAt`, and `succeeded`.
