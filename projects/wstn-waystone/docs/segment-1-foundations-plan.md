@@ -1,6 +1,6 @@
 # Waystone Segment 1 Plan: Foundations, Binary Format, Verification, and WIRS
 
-Status: living plan, not yet started.
+Status: completed and frozen as of 2026-08-17.
 
 This segment establishes the project skeleton and the first usable Waystone
 tooling loop: define the shared vocabulary, read and write `.wir` containers,
@@ -45,11 +45,35 @@ At the end of Segment 1:
 - [x] Stage 2 completed: binary container reader/writer and golden binary fixtures.
 - [x] Stage 3 completed: structural verifier and diagnostic model.
 - [x] Stage 4 completed: minimal `.wirs` assembler/disassembler round trip.
-- [ ] Segment 1 public APIs reviewed and documented.
-- [ ] Segment 1 command-line surfaces reviewed and documented.
-- [ ] All Segment 1 tests pass with `../../dev/bin/campc`.
-- [ ] No unresolved Segment 1 compiler workarounds remain, or each remaining workaround is documented here and in `../../dev/tests/OutstandingBugs.md`.
-- [ ] Segment 1 plan frozen after completion.
+- [x] Segment 1 public APIs reviewed and documented.
+- [x] Segment 1 command-line surfaces reviewed and documented as deferred library-only scope.
+- [x] All Segment 1 tests pass with `../../dev/bin/campc`.
+- [x] No unresolved Segment 1 source workarounds remain.
+- [x] Segment 1 plan frozen after completion.
+
+## Segment 1 Sign-Off Notes
+
+Segment 1 is signed off after code review preparation and the focused coverage
+pass. The implemented scope remains library-only: no command-line frontend was
+added in Segment 1, and that deferral is intentional.
+
+Final colocated test count at sign-off:
+
+- `waystone-core`: 7 passing tests.
+- `waystone-read`: 8 passing tests.
+- `waystone-write`: 3 passing tests.
+- `waystone-verify`: 11 passing tests.
+- `waystone-wirs`: 7 passing tests.
+
+Coverage after the final focused test pass:
+
+- `waystone-read` package run: 67.2% line coverage; `waystone-read/src/wir_read.camp` has 85.8% line coverage.
+- `waystone-verify` package run: 78.5% line coverage; `waystone-verify/src/wir_verify.camp` has 96.2% line coverage.
+- `waystone-wirs` package run: 78.9% line coverage; `waystone-wirs/src/wirs.camp` has 93.2% line coverage.
+
+Known compiler/tooling issue discovered during sign-off:
+
+- `BUG-082` in `../../dev/tests/OutstandingBugs.md`: `campc cover` mishandles layered package source roots and output directories. This does not require a Waystone source workaround, but coverage runs for layered packages currently need explicit `--sourcefile-root`, `--out-dir`, and `--coverage-output-dir`.
 
 ## Standing Segment Rules
 
@@ -63,7 +87,7 @@ At the end of Segment 1:
 - Use `../pkg.camplang.org/ext-*` packages as examples of idiomatic working Camp code when needed.
 - Use `../playground/projects/jsonview`, `../playground/projects/askmeansi`, and `../playground/projects/win32-forms-sample` as examples of Camp project/library dependency structure when needed.
 - Make regular commits during implementation, but do not commit code that does not pass the relevant tests.
-- This document is living while Segment 1 is active. Once Segment 1 is complete and Segment 2 begins, freeze this file for historical purposes.
+- This document is frozen for historical purposes after Segment 1 sign-off.
 
 ## Compiler Bug Protocol
 
@@ -78,9 +102,9 @@ If an apparent Camp compiler bug is encountered:
 7. Add a note to this plan under the affected stage.
 8. Try to remove the workaround before freezing the segment.
 
-## Intended Project Structure After Segment 1
+## Project Structure After Segment 1
 
-The exact Camp package spelling is a Stage 1 decision, but the intended shape is:
+Segment 1 completed with this library-only package shape:
 
 ```text
 waystone/
@@ -114,10 +138,6 @@ waystone/
       src/
       tests/
 
-    waystone-cli/
-      src/
-      tests/
-
   tests/
     integration/
       fixtures/
@@ -131,7 +151,6 @@ waystone-core
   -> waystone-write
   -> waystone-verify
   -> waystone-wirs
-  -> waystone-cli
 ```
 
 `waystone-core` must not depend on filesystem, command-line, runtime binding, interpretation, AOT, or target-specific behavior.

@@ -1,6 +1,6 @@
-# Waystone Segment 2 Plan: Binding, Runtime Execution, Objects, and C99 Producer
+# Waystone Segment 2 Plan: Emitter, Binding, Runtime Execution, Objects, and C99 Producer
 
-Status: future living plan, intentionally less concrete than Segment 1.
+Status: living plan for Segment 2, direction solidified after Segment 1.
 
 This segment turns verified Waystone images into executable programs and begins
 the C99-to-WIR producer path. It does not add a direct Camp-to-WIR backend. Camp
@@ -10,47 +10,59 @@ integration remains indirect for now:
 Camp -> C99 -> C99-to-WIR -> WIR
 ```
 
-The segment focuses on the flat reference target, target binding, constant and
-constraint evaluation, the core interpreter, object/global semantics, basic
-debug metadata, and the first custom C99 frontend skeleton. The goal is to
-harden Waystone through C producer pressure while keeping the Camp compiler
-independent of Waystone until a much later self-compiling effort.
+Segment 1 proved the low-level container loop: core vocabulary, borrowed binary
+views, low-level writer, verifier, and a narrow `.wirs` round trip. Segment 2
+builds on that by adding a minimal high-level emitter, a flat reference target,
+target binding, direct interpretation, object/global semantics, basic debug
+metadata, and the first custom C99 frontend skeleton.
+
+The main architectural rule for this segment is that runtime and producer work
+must not hand-pack binary records except in narrow binary-format tests. New WIR
+programs should be produced through `waystone-emit`, then verified, bound, and
+executed through the same public layers a real producer will use.
 
 Relevant specification anchors:
 
 - Section 4, Architectural overview.
 - Section 6, Semantic profile and target binding boundary.
-- Section 7, Target binder and Interpreter roles.
+- Section 7, Target Binder and Interpreter roles.
 - Sections 8 through 16, semantic entities, types, memory, extensions, functions, constants, initializers, and constraints.
 - Section 18, mutable module-instance state.
 - Sections 23 through 31, instruction semantics.
 - Section 33, interpreter implementation.
 - Section 34, debugger implementation, for basic source mapping only in this segment.
+- Section 36, interpreter performance guidance.
 - Section 44, complete lowering examples.
 - Section 45, front-end producer guidance.
 - Section 46, target package interface.
 - Section 47, diagnostics.
 - Section 51.1, flat reference target roadmap.
+- Section 52.1, producer checklist.
 - Section 52.2, interpreter checklist.
+- Appendix B, constant-expression node reference.
+- Appendix C, constraint reference.
+- Appendix D, suggested execution classes.
+- Appendix E, suggested wire record schemas.
 
 ## Segment Outcomes
 
 At the end of Segment 2:
 
-- Verified `.wir` images can be bound to a flat reference target.
+- A minimal high-level WIR emitter can produce type, field, function, constant, constraint, initializer, local, callsite, switch, and debug records for the Segment 2 subset.
+- Verified `.wir` images can be bound to the `wstn-flat64` reference target.
 - Late constants and the first constraints are evaluated deterministically.
-- Core scalar `.wirs` programs can execute under the interpreter.
+- Core scalar `.wirs` and emitter-produced programs can execute under the interpreter.
 - Globals, rodata, fields, object copy/zero, calls, returns, and switches are usable for simple C-like programs.
 - Basic line/debug mapping supports stack traces and source-line diagnostics.
 - A small custom C99 frontend can produce WIR for a deliberately limited C subset.
 - Differential tests can compare simple C programs compiled normally versus C-to-WIR execution where practical.
-- Public binding/runtime/C producer APIs and CLI surfaces have been discussed before implementation.
+- Public binding/runtime/emitter/C producer APIs and CLI surfaces have been discussed before implementation.
 
 ## Overall Checklist
 
-- [ ] Stage 5 completed: flat reference target package and binder.
+- [ ] Stage 5 completed: minimal emitter, flat reference target, and binder.
 - [ ] Stage 6 completed: core interpreter and runtime CLI.
-- [ ] Stage 7 completed: objects, globals, calls, switches, and basic debug metadata.
+- [ ] Stage 7 completed: objects, globals, callsites, switches, and basic debug metadata.
 - [ ] Stage 8 completed: custom C99 frontend skeleton and producer tests.
 - [ ] Segment 2 public APIs reviewed and documented.
 - [ ] Segment 2 command-line surfaces reviewed and documented.
@@ -62,104 +74,196 @@ At the end of Segment 2:
 
 - Do not begin a stage until its design decisions are answered.
 - Present decision questions plus likely answers before implementation.
+- Discuss public library APIs before implementing them.
+- Discuss command-line APIs before implementing them.
 - Keep tests colocated with each package. Use top-level integration tests only for true cross-layer behavior.
 - Use `../../dev/bin/campc`.
 - Do not introduce a Camp compiler dependency on Waystone.
 - Do not implement a direct Camp-to-WIR backend in this segment.
+- Use `waystone-emit` for producer-style WIR construction once it exists; reserve low-level `WirWriter` tests for binary-format behavior.
 - Make regular commits only after relevant tests pass.
 - Follow the compiler bug protocol from Segment 1.
+- For layered coverage runs, use the `BUG-082` workaround until `campc cover` is fixed: explicit `--sourcefile-root`, `--out-dir`, and `--coverage-output-dir`.
 
-## Stage 5: Flat Reference Target and Binder
+## Intended Project Structure After Segment 2
+
+```text
+waystone/
+  src/
+    waystone-core/
+    waystone-read/
+    waystone-write/
+    waystone-verify/
+    waystone-wirs/
+
+    waystone-emit/
+      src/
+      tests/
+
+    waystone-bind/
+      src/
+      tests/
+
+    waystone-target-flat64/
+      src/
+      tests/
+
+    waystone-runtime/
+      src/
+      tests/
+
+    waystone-cli/
+      src/
+      tests/
+
+    waystone-c99/
+      src/
+      tests/
+
+  tests/
+    integration/
+      fixtures/
+```
+
+Expected dependency direction:
+
+```text
+waystone-core
+  -> waystone-read
+  -> waystone-write
+  -> waystone-verify
+  -> waystone-emit
+  -> waystone-bind
+  -> waystone-target-flat64
+  -> waystone-runtime
+  -> waystone-c99
+  -> waystone-cli
+```
+
+`waystone-wirs` may grow to use `waystone-emit` instead of hand-building
+sections when the emitter supports the needed subset. `waystone-cli` should stay
+thin and handle filesystem IO, command-line parsing, and exit codes; library
+packages remain in-memory first.
+
+## Stage 5: Minimal Emitter, Flat Reference Target, and Binder
 
 ### Implementation
 
-Implement the first target binder and module-instance state. This stage is where target-independent verification ends and target-dependent binding begins. The reference target should be deliberately simple but architecturally honest: flat data/code spaces, little-endian scalar storage, LP64-ish pointer behavior unless decided otherwise, ordinary primitive alignment, and no non-flat extensions yet.
+Implement the first producer-quality construction layer and target binder. This
+stage is where target-independent verification ends and target-dependent binding
+begins.
+
+The high-level emitter is included in this stage because Segment 1 only has a
+low-level writer. Binder, runtime, WIRS expansion, and C99 producer tests need a
+less brittle way to construct WIR records. The emitter should stay intentionally
+small: enough to build the Segment 2 subset, manage IDs, manage constant pools,
+and produce deterministic `.wir` bytes through `WirWriter`.
 
 Primary implementation areas:
 
-- `waystone-bind` package.
-- `targets/flat64` or equivalent package/module.
-- Semantic profile acceptance.
-- Primitive type binding.
-- Pointer class binding for default data and code pointers.
-- Basic aggregate, array, and field layout.
-- Bound constant evaluation for `SIZEOF`, `ALIGNOF`, `OFFSETOF`, arithmetic, comparisons, conversions, and selected address/link expressions.
-- Constraint evaluator for scalar predicates and first aggregate predicates.
-- Bound side tables for:
-  - types;
-  - fields;
-  - constants;
-  - access descriptors;
-  - conversion descriptors;
-  - switches, initially maybe placeholder;
-  - globals and function slots, initially simple.
-- Binding diagnostics that include target identity and source/entity location when available.
+- `waystone-emit` package:
+  - stable module builder/emitter API;
+  - string pool and ID allocation;
+  - type, field, function, local, constant-expression, constraint, initializer, callsite, switch, and debug-line record emission for the Segment 2 subset;
+  - code emission helpers for fixed-width instructions;
+  - canonical section order;
+  - validation hook through `waystone-verify`, but no duplicate verifier logic.
+- `waystone-bind` package:
+  - binding context and result diagnostics;
+  - immutable image plus mutable bound module-instance separation;
+  - semantic profile acceptance;
+  - primitive type binding;
+  - pointer class binding for default data and code pointers;
+  - basic aggregate, array, and field layout;
+  - bound constant evaluation for `SIZEOF`, `ALIGNOF`, `OFFSETOF`, arithmetic, comparisons, conversions, and selected address/link expressions;
+  - scalar constraints and first aggregate constraints;
+  - bound side tables for types, fields, constants, access descriptors, conversion descriptors, globals, function slots, and switches.
+- `waystone-target-flat64` package:
+  - `wstn-flat64` target definition;
+  - LP64-like data model named as a Waystone reference target, not host ABI;
+  - little-endian scalar storage;
+  - ordinary C-like natural layout for the selected profile;
+  - fixed integer support first, with floating support deferred unless it becomes cheap.
 
 Spec references:
 
 - Section 6.1 through 6.4, semantic profile and binding boundary.
-- Section 9, type system.
-- Section 11, object and memory model.
-- Section 12, target-defined semantic extensions.
-- Section 14, constant system.
-- Section 16, constraint language and processing order.
+- Sections 8 through 16, semantic entities, types, memory, constants, initializers, and constraints.
 - Section 18, mutable module-instance state.
 - Section 46, target package interface.
 - Section 47, diagnostics.
+- Appendix B, constant-expression nodes.
+- Appendix C, constraints.
+- Appendix D, execution classes.
+- Appendix E, suggested wire record schemas.
 
 ### Completion Criteria
 
-- [ ] Binder accepts the selected flat reference semantic profile.
+- [ ] `waystone-emit` package builds with colocated tests.
+- [ ] Emitter can produce verified `.wir` for simple scalar functions without manually packing sections in tests.
+- [ ] Emitter manages string and entity IDs deterministically.
+- [ ] Emitter emits canonical section order while `WirWriter` remains low level.
+- [ ] Binder accepts the `wstn-flat64` semantic profile.
 - [ ] Binder rejects unsupported semantic profiles with target-binding diagnostics, not verifier diagnostics.
 - [ ] Primitive type sizes, alignments, signedness, and execution classes are documented.
 - [ ] Default data and code pointer bindings are implemented.
-- [ ] Struct, union, array, and field layouts work for Segment 2 subset.
+- [ ] Struct, union, array, and field layouts work for the Segment 2 subset.
 - [ ] Constant-expression DAG evaluation is memoized and rejects cycles or invalid operations.
 - [ ] `SIZEOF`, `ALIGNOF`, and `OFFSETOF` can feed `LOAD.BC`.
 - [ ] Scalar constraints and selected aggregate constraints are evaluated.
 - [ ] Binding failures include target identity and relevant evaluated values.
 - [ ] Bound module-instance data does not modify the immutable image.
+- [ ] `docs/public-api-notes.md` records the emitter/binder/target public API decisions.
+- [ ] `docs/binary-format-notes.md` records any newly implemented record schemas.
 - [ ] Relevant tests pass.
 - [ ] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
-1. Reference target data model: LP64, LLP64, or explicitly named custom flat64?
-  - Best guess: LP64-like flat64 because it is natural on the current development host, but name it as a Waystone reference target rather than host ABI.
-2. Primitive profile: fixed `int`/`long` widths and floating support in first binder?
-  - Best guess: support fixed integer profile first; defer floating execution if it slows the stage.
-3. Endianness: little-endian only for first target?
-  - Best guess: yes.
-4. Layout algorithm: implement C-like natural layout now or minimal deterministic layout?
-  - Best guess: C-like natural layout for the selected profile, documented as the flat reference target contract.
-5. Bound value representation in Camp: value union/class/newtype strategy?
-  - Best guess: choose a simple representation first; optimize only after interpreter profiling.
-6. Public target package API shape.
-  - Best guess: discuss before implementation.
+1. Reference target data model.
+  - Decision: implement an LP64-like `wstn-flat64` reference target. Treat it as a Waystone target contract, not the host ABI.
+2. Primitive profile.
+  - Decision: support fixed integer semantics first. Defer floating execution unless it is low-friction; if floating type records appear, binder/runtime may report unsupported-subset diagnostics.
+3. Endianness.
+  - Decision: little-endian only for the first target.
+4. Layout algorithm.
+  - Decision: implement C-like natural layout for the selected flat reference profile, and document the exact sizes/alignments.
+5. Bound value representation.
+  - Decision: start with a simple fixed-size scalar slot plus execution-class/type metadata. Optimize only after interpreter profiling and real tests.
+6. Public target/binder/emitter API shape.
+  - Decision: discuss concrete names and ownership before implementation. Likely names include `WirEmitter`, `WirEmitterResult`, `WirBinder`, `WirBindResult`, `WirBoundModule`, `WirTarget`, and `WirFlat64Target`.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
-- None yet.
+- `BUG-082` affects coverage invocation for layered packages, not Waystone source.
 
 ## Stage 6: Core Interpreter and Runtime CLI
 
 ### Implementation
 
-Implement direct interpretation over bound modules. The interpreter must execute the immutable instruction stream rather than translating each instruction into another canonical image. It may use internal helper tables and execution classes selected by binding.
+Implement direct interpretation over bound modules. The interpreter must execute
+the immutable instruction stream rather than translating each instruction into
+another canonical image. It may use compact bound side tables and handler
+families selected by binding.
 
 Primary implementation areas:
 
-- `waystone-runtime` package.
-- Explicit frames and register banks.
-- Program counter as function-relative instruction index.
-- Core scalar handlers:
-  - `NOP`, `MOV`, `ZERO`, `UNDEF`, `LDI16`, `LOAD.K`, `LOAD.BC`;
-  - selected integer arithmetic, bitwise, shifts, comparisons, and `TOBOOL`;
-  - `JMP`, `BR.ZERO`, `BR.NONZERO`, selected compare-and-branch forms;
-  - `TRAP`, `UNREACHABLE`;
-  - `CALL.D`, `RET`, `RET.VOID` for interpreted direct calls.
-- Runtime diagnostic/trap model.
-- Runtime CLI to run a verified and bound `.wir` file, if CLI surface has been discussed.
+- `waystone-runtime` package:
+  - explicit frames and register banks;
+  - program counter as function-relative instruction index;
+  - runtime value access helpers for flat64 scalar slots;
+  - normal structured runtime result/trap model;
+  - scalar handlers for:
+    - `NOP`, `MOV`, `ZERO`, `UNDEF`, `LDI16`, `LOAD.K`, `LOAD.BC`;
+    - selected integer arithmetic, bitwise, shifts, comparisons, and `TOBOOL`;
+    - `JMP`, `BR.ZERO`, `BR.NONZERO`, selected compare-and-branch forms;
+    - `TRAP`, `UNREACHABLE`;
+    - `CALL.D`, `RET`, `RET.VOID` for interpreted direct calls.
+- `waystone-cli` package, if the runtime command-line surface has been discussed:
+  - load, read, verify, bind, run;
+  - use `ext-argparser` after checking dependency examples;
+  - stable exit-code policy;
+  - no compiler frontend behavior in the runtime command.
 
 Spec references:
 
@@ -167,11 +271,12 @@ Spec references:
 - Section 20.3, program counter.
 - Sections 23, 25, 29, and 30 for implemented instructions.
 - Section 33.1 through 33.7, interpreter startup, dispatch, and frame stacks.
-- Section 36, performance guidance, especially avoiding predecode as a default.
+- Section 36, interpreter performance guidance, especially avoiding predecode as a default.
+- Section 52.2, interpreter checklist.
 
 ### Completion Criteria
 
-- [ ] Runtime can execute a one-function scalar program.
+- [ ] Runtime can execute a one-function scalar program produced through `waystone-emit` or `.wirs`.
 - [ ] Runtime can execute direct calls between interpreted functions.
 - [ ] Runtime uses explicit frame and register-bank state.
 - [ ] Runtime preserves function-relative PCs for diagnostics.
@@ -180,41 +285,46 @@ Spec references:
 - [ ] Runtime can load literal and bound constants.
 - [ ] Runtime has tests for arithmetic, branches, calls, returns, and traps.
 - [ ] Runtime CLI, if implemented, has documented command-line behavior.
+- [ ] `docs/public-api-notes.md` records runtime result/trap API decisions.
 - [ ] Relevant tests pass.
 - [ ] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
-1. Interpreter dispatch style: switch dispatch first?
-  - Best guess: yes; computed goto is not portable Camp and belongs later if at all.
+1. Interpreter dispatch style.
+  - Decision: switch dispatch first. Computed goto is not portable Camp and belongs later, if at all.
 2. Runtime value representation for flat target.
-  - Best guess: simple fixed-size scalar slot plus typed helper access, revisited after tests.
+  - Decision: simple fixed-size scalar slot plus typed helper access, revisited after tests.
 3. Trap/error API shape.
-  - Best guess: structured runtime result with diagnostic/trap payload.
+  - Decision: structured runtime result with diagnostic/trap payload.
 4. CLI command names and exit codes.
-  - Best guess: discuss before implementation.
-5. Checked register initialization in Stage 6?
-  - Best guess: no, except maybe minimal debug assertions in tests; full checked register mode belongs later.
+  - Decision: discuss before implementation.
+5. Checked register initialization in Stage 6.
+  - Decision: no full checked mode in Stage 6. Minimal debug assertions in tests are acceptable; full checked register/memory shadowing belongs later.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
-- None yet.
+- `BUG-082` affects coverage invocation for layered packages, not Waystone source.
 
 ## Stage 7: Objects, Globals, Callsites, Switches, and Basic Debug Metadata
 
 ### Implementation
 
-Expand the binder/runtime from scalar programs to useful C-like programs with addressable storage, global data, field access, object operations, aggregate calls, switch descriptors, and basic debug/source mapping.
+Expand the binder/runtime from scalar programs to useful C-like programs with
+addressable storage, global data, field access, object operations, aggregate
+calls, switch descriptors, and basic debug/source mapping.
 
 Primary implementation areas:
 
-- Globals and rodata allocation for flat target.
+- Emitter support for the required records if not already complete.
+- Globals and rodata allocation for flat64.
 - Symbolic initializer materialization.
 - `ADDR.LOCAL`, `ADDR.GLOBAL`, `ADDR.RODATA`, `ADDR.FUNC`.
 - Scalar `LOAD`, `STORE`, direct `LOAD.GLOBAL`, `STORE.GLOBAL`, `LOAD.LOCAL`, `STORE.LOCAL`.
 - `ADDR.FIELD`, `LOAD.FIELD`, `STORE.FIELD`.
 - `OBJECT.COPY`, `OBJECT.ZERO`, `MEMCPY`, `MEMMOVE`, `MEMSET`.
 - Aggregate arguments and aggregate returns for the interpreter.
+- Stable function/global slot shape, implemented lightly enough to avoid later API churn.
 - Callsites with contiguous argument register validation.
 - Switch descriptor binding and runtime dispatch.
 - Basic `DEBUG_LINES` sufficient for stack traces and diagnostics.
@@ -222,58 +332,68 @@ Primary implementation areas:
 Spec references:
 
 - Section 11, object and memory model.
-- Section 13, stable function/global identity, initially simple.
+- Section 13, functions, symbols, and replacement.
 - Section 15, static initializers.
 - Section 17.8 and 17.9, callsites and switches.
 - Section 23.8, address-producing instructions.
 - Section 24, memory and object instruction semantics.
 - Section 30.1, call-base convention.
 - Sections 30.8 and 30.9, aggregate return and arguments.
-- Sections 33.10 and 33.11, calls and switch execution.
+- Sections 33.8 through 33.11, memory representation, calls, and switch execution.
 - Sections 34.1 through 34.3, stack traces and inspection, basic subset only.
 - Section 44.1 and 44.2, complete lowering examples.
 
 ### Completion Criteria
 
-- [ ] Global and rodata objects bind and allocate for flat target.
+- [ ] Global and rodata objects bind and allocate for flat64.
 - [ ] Static initializer subset materializes correctly.
 - [ ] Field layout feeds field access instructions through bound side tables.
 - [ ] Object zero uses semantic zero and does not assume all-bits-zero unless proven by target binding.
-- [ ] Object copy and raw memory operations work for the flat target.
+- [ ] Object copy and raw memory operations work for flat64.
 - [ ] Aggregate arguments and returns work for interpreted functions.
+- [ ] Stable function/global slots exist in the bound module model.
+- [ ] Callsite descriptors validate contiguous argument registers.
 - [ ] Switch descriptors bind and execute.
 - [ ] Basic line mapping produces useful stack traces.
 - [ ] Tests cover structure field update, target-dependent constants, static data, aggregate calls, and switches.
+- [ ] `docs/public-api-notes.md` records object/global/debug API decisions.
 - [ ] Relevant tests pass.
 - [ ] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
-1. Global slot model: implement stable slots now or simple direct bound globals?
-  - Best guess: implement the stable-slot shape lightly now so later hot replacement/imports do not force API churn.
-2. Memory representation: direct flat arena, object handles, or hybrid for flat target?
-  - Best guess: simple object table plus offsets may be better for diagnostics; decide based on interpreter simplicity.
+1. Global slot model.
+  - Decision: implement the stable-slot shape lightly now so later hot replacement/imports do not force API churn.
+2. Memory representation.
+  - Decision: use a simple object table plus offsets for flat64 if it keeps diagnostics and future checked modes cleaner; use a direct arena only where that clearly simplifies the runtime without losing object identity.
 3. Initializer subset boundaries.
-  - Best guess: scalars, arrays, structs, strings, zero-fill, and simple link addresses.
+  - Decision: support scalars, arrays, structs, strings, zero-fill, and simple link addresses.
 4. Switch table representation.
-  - Best guess: choose simple sorted/linear first; dense/perfect hash later.
+  - Decision: simple sorted or linear representation first; dense/perfect hash belongs later.
 5. Debug line encoding subset.
-  - Best guess: simple PC-to-line table before compressed encoding.
+  - Decision: simple PC-to-line table before compressed encoding.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
-- None yet.
+- `BUG-082` affects coverage invocation for layered packages, not Waystone source.
 
 ## Stage 8: Custom C99 Frontend Skeleton and WIR Producer
 
 ### Implementation
 
-Begin a custom C99-to-WIR frontend. This is not a direct Camp compiler backend and should not introduce a dependency from the Camp compiler to Waystone. The frontend is a future asset for compiling C projects into the same toolchain and a near-term producer that pressures Waystone with real C semantics.
+Begin a custom C99-to-WIR frontend. This is not a direct Camp compiler backend
+and must not introduce a dependency from the Camp compiler to Waystone. The
+frontend is a future asset for compiling C projects into the same toolchain and
+a near-term producer that pressures Waystone with real C semantics.
+
+This stage should prove the frontend skeleton and WIR producer loop rather than
+pretend to be a complete C compiler. It should reuse `waystone-emit`; it should
+not write binary sections directly.
 
 Primary implementation areas:
 
-- `waystone-c99` or `waystone-cfront` package, naming to be decided.
-- Lexing and parsing for a small C99 subset.
+- `waystone-c99` package.
+- Hand-written lexer/parser for a small C99 subset.
 - C declarator and type binder skeleton.
 - Minimal semantic analysis:
   - primitive integer types;
@@ -284,7 +404,7 @@ Primary implementation areas:
   - expressions;
   - statements;
   - function definitions and calls.
-- WIR emitter integration through `waystone-emit`, if that package exists by then.
+- WIR producer integration through `waystone-emit`.
 - Producer tests from tiny C snippets to `.wir` to runtime result.
 - Optional differential tests against an external C compiler as an oracle, without making that compiler the WIR producer.
 
@@ -298,7 +418,7 @@ Spec references:
 - Section 45, front-end producer guidance.
 - Section 52.1, producer checklist.
 
-Initial C subset should likely exclude:
+Initial C subset should exclude:
 
 - full preprocessor;
 - full standard library;
@@ -309,11 +429,13 @@ Initial C subset should likely exclude:
 - setjmp/longjmp;
 - non-flat extensions.
 
-Those are not forgotten; they become explicit Segment 3 hardening work.
+These are explicit deferrals, not abandoned goals. Full varargs and non-flat
+targets remain important later because C compatibility is one of the best ways
+to harden Waystone.
 
 ### Completion Criteria
 
-- [ ] C frontend package builds with colocated tests.
+- [ ] `waystone-c99` package builds with colocated tests.
 - [ ] Minimal C lexer/parser handles the selected subset.
 - [ ] C declarator/type skeleton is documented and tested.
 - [ ] Frontend emits WIR for small functions with arithmetic and control flow.
@@ -321,24 +443,25 @@ Those are not forgotten; they become explicit Segment 3 hardening work.
 - [ ] Produced WIR verifies, binds, and runs.
 - [ ] Differential/oracle test policy is documented.
 - [ ] No dependency from Camp compiler to Waystone is introduced.
+- [ ] `docs/public-api-notes.md` records C frontend API decisions.
 - [ ] Relevant tests pass.
 - [ ] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
-1. Package name: `waystone-c99`, `waystone-cfront`, or another name?
-  - Best guess: `waystone-c99` because the scope is explicit.
-2. Frontend architecture: hand-written lexer/parser or parser generator?
-  - Best guess: hand-written initially, following Camp compiler parser lessons, unless a suitable Camp parser library exists.
+1. Package name.
+  - Decision: use `waystone-c99` because the scope is explicit.
+2. Frontend architecture.
+  - Decision: hand-written lexer/parser initially, following Camp compiler parser lessons, unless a suitable Camp parser library is discovered before implementation.
 3. Preprocessor scope in first frontend stage.
-  - Best guess: support no preprocessor or only trivial object-like macros; use already-preprocessed sources for early tests.
-4. External C compiler oracle: required for tests or optional developer check?
-  - Best guess: optional developer/integration check at first to avoid brittle machine dependencies.
+  - Decision: support no preprocessor or only trivial object-like macros; use already-preprocessed sources for early tests.
+4. External C compiler oracle.
+  - Decision: optional developer/integration check at first to avoid brittle machine dependencies.
 5. WIR emitter package boundary.
-  - Best guess: create/solidify `waystone-emit` before the frontend writes low-level records directly.
+  - Decision: create and use `waystone-emit` before the frontend writes producer output.
 6. Public C frontend API and CLI.
-  - Best guess: discuss before implementation.
+  - Decision: discuss before implementation.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
-- None yet.
+- `BUG-082` affects coverage invocation for layered packages, not Waystone source.
