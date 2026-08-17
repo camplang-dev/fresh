@@ -253,6 +253,20 @@ addressable locals, pointer operations, headers, typed callsite metadata, native
 variadic imports, VM varargs, and bit-fields are carried forward into the
 C99-focused follow-up stages.
 
+Stage 10 keeps the same public API but substantially strengthens the internal
+frontend. The supported subset now has comment-aware token helpers, a small
+frontend type model for scalar integer ranks, qualifiers, pointers, arrays,
+function types, structs, enums, typedef names, and recognized unsupported unions.
+Declarators cover objects, functions, prototypes, pointers, arrays, and
+typedefs. File/function/block symbols are tracked well enough for typedefs, enum
+constants, globals, parameters, and block-scoped locals. Scalar globals can be
+used in expressions, array globals and local arrays lower to WIR array/local
+object records with zero/default initialization, string-literal array
+initializers preserve the string bytes in rodata, and integer constants,
+initializer-list syntax, enum constants, and `sizeof(type)` are accepted in the
+supported constant subset. Unsupported bit-fields and unions produce
+`C99_SEMANTIC_ERROR` instead of generic syntax failures.
+
 C ABI review notes:
 
 - Public structs are simple data with no accessor-only ceremony.

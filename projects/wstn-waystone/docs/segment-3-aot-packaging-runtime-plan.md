@@ -129,7 +129,7 @@ At the end of Segment 3:
 ## Overall Checklist
 
 - [x] Stage 9 completed: imports/exports, scalar native interop, minimal CLI, and first C99 import slice.
-- [ ] Stage 10 completed: C99 parser/type/declarator foundation.
+- [x] Stage 10 completed: C99 parser/type/declarator foundation.
 - [ ] Stage 11 completed: C99 execution subset, native variadic imports, and practical corpus.
 - [ ] Stage 12 completed: deliverable executables/shared library, prototype AOT surface, and runtime/API stabilization.
 - [x] Segment 3 absorbs runtime/emitter architecture items promoted from the Segment 2 post-review backlog.
@@ -605,19 +605,19 @@ Spec references:
 
 ### Completion Criteria
 
-- [ ] C99 lexer/token helpers replace ad hoc whitespace/keyword parsing for the selected subset.
-- [ ] Existing Stage 9 C99 tests still pass.
-- [ ] C frontend type model represents the selected scalar, pointer, array, function, struct, union, enum, qualifier, and typedef forms.
-- [ ] Declarator parser supports selected object, function, pointer, array, typedef, and prototype forms.
-- [ ] Scoped symbol tables support file, function, and block scopes.
-- [ ] Tentative definitions and external declarations lower predictably.
-- [ ] Integer constant expressions, enum constants, basic casts, and `sizeof` work for supported constants.
-- [ ] Scalar/array/string/zero initializers lower for supported globals and locals.
-- [ ] Register/temp allocation preserves live values across nested supported calls.
-- [ ] Unsupported declarations such as bit-fields produce explicit unsupported diagnostics instead of generic syntax failures.
-- [ ] Supported C99 subset documentation is updated.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] C99 lexer/token helpers replace ad hoc whitespace/keyword parsing for the selected subset.
+- [x] Existing Stage 9 C99 tests still pass.
+- [x] C frontend type model represents the selected scalar, pointer, array, function, struct, union, enum, qualifier, and typedef forms.
+- [x] Declarator parser supports selected object, function, pointer, array, typedef, and prototype forms.
+- [x] Scoped symbol tables support file, function, and block scopes.
+- [x] Tentative definitions and external declarations lower predictably.
+- [x] Integer constant expressions, enum constants, basic casts, and `sizeof` work for supported constants.
+- [x] Scalar/array/string/zero initializers lower for supported globals and locals.
+- [x] Register/temp allocation preserves live values across nested supported calls.
+- [x] Unsupported declarations such as bit-fields produce explicit unsupported diagnostics instead of generic syntax failures.
+- [x] Supported C99 subset documentation is updated.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
@@ -641,6 +641,17 @@ Spec references:
 ### Outstanding Compiler Bugs Affecting This Stage
 
 - None yet.
+
+### Current Status
+
+Stage 10 keeps `compileC99ToWir` as the public in-memory API while adding
+package-local token helpers, a frontend type/declarator model, typedef and enum
+tracking, global symbols, block-scoped locals, array type lowering, local object
+lowering for local arrays, scalar global loads, comment handling, initializer
+list parsing for the selected subset, string-literal array initializer rodata
+preservation, `sizeof(type)`, and safer temporary/register allocation around
+calls. Unions and bit-fields are recognized and diagnosed as unsupported
+semantic forms rather than generic syntax errors.
 
 ## Stage 11: C Runtime Interop, Native Variadic Imports, and Practical C Corpus
 
