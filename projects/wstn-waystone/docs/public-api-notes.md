@@ -57,3 +57,21 @@ section order, though tests and examples should use canonical section order.
 Avoid generic `getValue`/`setValue` method names unless property accessor syntax
 is intentionally part of the API. Current helpers use names such as `raw`,
 `sectionAt`, `findSection`, `instructionAt`, and `succeeded`.
+
+## Stage 3 Verifier Surface
+
+Verifier public names:
+
+- `WirVerifier`
+- `WirVerifyResult`
+- `WirDiagnostic`
+- `WirDiagnosticList`
+- `WirDiagnosticLocation`
+- `WirLocationKind`
+- `verifyWirImage`
+
+Diagnostics are structured first. Formatting helpers are intentionally deferred
+until the structured model has had more use. `WirDiagnosticList` currently uses
+a small fixed-capacity backing store; this is sufficient for Segment 1 fixtures
+and can grow into an allocated list later without changing the diagnostic field
+shape.

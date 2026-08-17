@@ -54,3 +54,32 @@ Known deferrals:
 - unknown required/optional section policy, which belongs to the verifier;
 - schema validation for specific variable-record kinds;
 - filesystem IO, which belongs to CLI layers.
+
+## Stage 3 Verifier Subset
+
+Stage 3 adds target-independent structural verification over reader views.
+
+Implemented verification:
+
+- reader failure codes are converted into structured verifier diagnostics;
+- unknown section kinds greater than the current standard section range are
+  rejected;
+- `CODE` byte size must be a multiple of the fixed 4-byte instruction size;
+- `FUNCTIONS` records use the draft 60-byte fixed function record subset;
+- function code ranges must fit inside the `CODE` section;
+- opcodes must be defined and must not use reserved/future ranges without a
+  feature declaration;
+- branch targets are checked inside the containing function for `JMP`,
+  `BR.ZERO`, `BR.NONZERO`, and short compare branches;
+- implemented functions must end in a terminator;
+- register operands are range-checked against the function register count.
+- unknown required features in the `FEATURES` section are rejected;
+- optional unknown sections are ignored only when their flags mark them as
+  ignorable.
+
+Known deferrals:
+
+- full static type checking through `REG_TYPES`;
+- descriptor table kind/range checks;
+- import/export consistency;
+- debug metadata verification.

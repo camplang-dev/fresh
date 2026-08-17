@@ -43,7 +43,7 @@ At the end of Segment 1:
 
 - [x] Stage 1 completed: repository conventions, package skeleton, core vocabulary, and test policy.
 - [x] Stage 2 completed: binary container reader/writer and golden binary fixtures.
-- [ ] Stage 3 completed: structural verifier and diagnostic model.
+- [x] Stage 3 completed: structural verifier and diagnostic model.
 - [ ] Stage 4 completed: minimal `.wirs` assembler/disassembler round trip.
 - [ ] Segment 1 public APIs reviewed and documented.
 - [ ] Segment 1 command-line surfaces reviewed and documented.
@@ -342,23 +342,23 @@ Spec references:
 
 ### Completion Criteria
 
-- [ ] `waystone-verify` package builds and has colocated tests.
-- [ ] Verifier accepts the Stage 2 writer's minimal valid module.
-- [ ] Verifier rejects malformed headers and sections with stable diagnostic codes.
-- [ ] Verifier rejects unknown required features.
-- [ ] Verifier ignores optional unknown sections only when their flags allow it.
-- [ ] Verifier rejects invalid opcodes, including `FF`.
-- [ ] Verifier rejects reserved opcode ranges not implemented by the declared feature set.
-- [ ] Verifier checks four-byte code alignment and function code ranges.
-- [ ] Verifier checks branch targets for implemented branch opcodes.
-- [ ] Verifier checks function control flow cannot fall off for implemented functions.
-- [ ] Verifier checks register indexes against declared register count.
-- [ ] Verifier distinguishes verifier failure from target-binding failure in API and diagnostics.
-- [ ] Diagnostic tests include expected diagnostic code and stable message fragment or structured payload.
-- [ ] `docs/public-api-notes.md` is updated with verifier API decisions.
-- [ ] `docs/binary-format-notes.md` is updated with verifier subset details.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] `waystone-verify` package builds and has colocated tests.
+- [x] Verifier accepts the Stage 2 writer's minimal valid module.
+- [x] Verifier rejects malformed headers and sections with stable diagnostic codes.
+- [x] Verifier rejects unknown required features.
+- [x] Verifier ignores optional unknown sections only when their flags allow it.
+- [x] Verifier rejects invalid opcodes, including `FF`.
+- [x] Verifier rejects reserved opcode ranges not implemented by the declared feature set.
+- [x] Verifier checks four-byte code alignment and function code ranges.
+- [x] Verifier checks branch targets for implemented branch opcodes.
+- [x] Verifier checks function control flow cannot fall off for implemented functions.
+- [x] Verifier checks register indexes against declared register count.
+- [x] Verifier distinguishes verifier failure from target-binding failure in API and diagnostics.
+- [x] Diagnostic tests include expected diagnostic code and stable message fragment or structured payload.
+- [x] `docs/public-api-notes.md` is updated with verifier API decisions.
+- [x] `docs/binary-format-notes.md` is updated with verifier subset details.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
