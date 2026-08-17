@@ -1,0 +1,194 @@
+# Waystone Agent Guide
+
+This file records project guidance that future LLM agents need in order to work
+on Waystone with little additional context. Keep it free of machine-identifying
+details such as personal absolute paths, hostnames, account names, and local-only
+tool quirks. Put those in `local/`, which is ignored by git.
+
+## Project Identity
+
+Waystone is an independent Camp project, not part of the Camp compiler repo. It
+is intended to become a binary IR, assembler/disassembler, runtime host, and AOT
+target for C-like programs. The current strategic path is:
+
+- Build stable, reliable C99-to-WIR capability first.
+- Use WIR to harden C compatibility with real C library slices.
+- Keep the Camp compiler away from a direct WIR dependency until Waystone is
+  mature and public.
+- Do not build a direct Camp-to-WIR backend before phase/stage 13 or later.
+  Earlier Camp targeting should happen indirectly by producing C99 that can be
+  compiled to WIR.
+
+Always consult the current segment plan in `docs/` before starting work. Segment
+plans are living documents while active. Once a segment is completed and the
+project moves on, the previous segment plan is frozen for historical purposes.
+
+## Current Direction
+
+Segment 1 is signed off and Segment 2 is complete. Segment 3 is the next major
+direction. Stage 9 should prioritize imports/exports and dynamic-library binding
+before deeper C99 runtime work, because a useful C runtime needs external symbol
+binding.
+
+The intended import model is simple for WIRS authors: declare the dynamic
+library, entry point, and signature, then call the function as an ordinary
+function. Runtime and AOT layers own platform-specific loading, thunking,
+relocation, and linker details.
+
+## Repository Layout
+
+- `docs/` contains the draft specification, public API notes, binary format
+  notes, and segment plans.
+- `src/waystone-core` contains shared binary constants, IDs, diagnostics,
+  opcodes, and low-level record definitions.
+- `src/waystone-read` reads immutable in-memory `.wir` bytes.
+- `src/waystone-write` writes low-level `.wir` images.
+- `src/waystone-verify` performs structural validation.
+- `src/waystone-wirs` assembles/disassembles the current `.wirs` subset.
+- `src/waystone-emit` provides the higher-level emitter.
+- `src/waystone-bind` binds target-dependent facts into a mutable bound module.
+- `src/waystone-target-flat64` defines the first flat 64-bit target.
+- `src/waystone-runtime` interprets bound WIR.
+- `src/waystone-c99` contains the early custom C99 frontend/producer.
+- `src/waystone-cli` contains the current CLI library surface.
+
+Tests live with their package, usually under `src/<package>/tests`. Top-level
+integration tests should stay minimal and cross-layer. If Camp's test runner
+cannot support a needed golden/integration workflow, improve or extend the
+general runner rather than building a Waystone-only test process.
+
+## Camp Tooling
+
+Use the current development Camp compiler from the sibling `dev` checkout:
+
+```sh
+../dev/bin/campc test src/waystone-core/waystone-core.campbuild
+```
+
+Run targeted package tests while iterating, then finish meaningful stages with a
+full package suite. A practical full suite command is:
+
+```sh
+for build in \
+  src/waystone-core/waystone-core.campbuild \
+  src/waystone-read/waystone-read.campbuild \
+  src/waystone-write/waystone-write.campbuild \
+  src/waystone-verify/waystone-verify.campbuild \
+  src/waystone-wirs/waystone-wirs.campbuild \
+  src/waystone-emit/waystone-emit.campbuild \
+  src/waystone-bind/waystone-bind.campbuild \
+  src/waystone-target-flat64/waystone-target-flat64.campbuild \
+  src/waystone-runtime/waystone-runtime.campbuild \
+  src/waystone-c99/waystone-c99.campbuild \
+  src/waystone-cli/waystone-cli.campbuild
+do
+  ../dev/bin/campc test "$build" || exit 1
+done
+```
+
+Use `campc cover` when coverage work is requested. Test artifacts use `_TEST`
+outputs and coverage artifacts use `_COVER` outputs by compiler design.
+
+Consult `../dev/docs/camp-llm-coding-guide.md` and the relevant language or
+semantics docs before using unfamiliar Camp features. If examples of idiomatic
+working Camp code are needed, inspect `../pkg.camplang.org/ext-*`. For package
+dependency examples, inspect:
+
+- `../playground/projects/jsonview`
+- `../playground/projects/askmeansi`
+- `../playground/win32-forms-sample`
+
+## Camp API And Style Decisions
+
+- All Waystone packages use namespace `Wstn`. Do not create separate namespaces
+  per package, because the namespace is a hard prefix on exported native symbols.
+- Package directories use names such as `waystone-core` on disk.
+- Name public types and methods with the eventual public symbol in mind. Public
+  symbols should be boring, obvious, and pleasant across the C ABI.
+- Use `public` only for declarations needed downstream.
+- Use `internal` only for declarations truly shared across files in a package.
+- Use no visibility modifier for file-private declarations.
+- Do not hand-write C-style header files. Group code naturally and let Camp
+  visibility generate the public interface.
+- Camp structs expose their fields. This is normal and expected. If layout must
+  be hidden, use a class rather than accessor-heavy structs.
+- Do not add `getValue`/`setValue`-style methods unless property accessor syntax
+  is intended.
+- Prefer standard library helpers for trimming, equality, copying, parsing, and
+  other ordinary operations. Do not reimplement helpers unless the local code
+  needs different semantics.
+
+## CLI State
+
+The current `waystone-cli` package is a callable CLI library surface, not yet an
+installed executable with an exported native `main`. Current public names are:
+
+- `WirCliCommand`
+- `WirCliOptions`
+- `WirCliResult`
+- `parseWirCliArgs`
+- `disposeWirCliOptions`
+- `runWirCliArgs`
+
+The current command shape is:
+
+```text
+waystone run [--entry FUNCTION] file
+```
+
+Assembler/disassembler command-line surfaces and a true native executable wrapper
+still need explicit API review before implementation.
+
+## Compiler Bug Protocol
+
+If you suspect a Camp compiler bug:
+
+1. First verify intended behavior by reading `../dev/docs`, especially semantics
+   docs and the LLM coding guide.
+2. Create a minimal repro that does not depend on Waystone.
+3. Describe the bug in general Camp terms in `../dev/tests/OutstandingBugs.md`.
+4. Do not include personal absolute paths, host-specific details, or references
+   to Waystone in compiler bug reports.
+5. Work around the issue in Waystone only if needed.
+6. Document any workaround in the Waystone source near the workaround, in the
+   active segment plan, and in `OutstandingBugs.md`.
+7. Try to remove workarounds before signing off a segment.
+
+Compiler diagnostic misunderstandings should be corrected rather than logged as
+compiler bugs. For example, unnamed `thrown` parameters have the implicit surface
+name `error`; a local named `error` in that scope should be rejected because it
+would shadow the thrown parameter.
+
+## Documentation And Planning Discipline
+
+Before beginning a stage, confirm that every numbered design decision in the
+stage plan has been answered. When decisions are open, ask numbered questions
+and include a best guess for each answer.
+
+Public API surfaces and command-line APIs must be discussed before
+implementation. Scope and direction should also be discussed before large
+modules are started.
+
+As stages are completed:
+
+- Check off completed criteria inside the stage.
+- Update the segment-level checklist.
+- Record outstanding compiler bugs or deliberate deferrals in the active segment
+  plan.
+- Make regular commits after coherent increments pass relevant tests.
+
+When the human gives durable general instructions, record them in one of:
+
+- `AGENTS.md` for repo-wide guidance that is safe to track;
+- `local/` for machine-specific or private guidance;
+- the active segment plan for stage-specific decisions and completion state.
+
+## Privacy And Local Files
+
+Tracked documentation and source must not contain machine-identifying details.
+Before committing docs or bug reports, scan for personal absolute paths and
+replace them with relative paths or generalized descriptions.
+
+Use `local/` for private notes such as local checkout paths, local environment
+setup, shell aliases, or machine-specific troubleshooting. Files under `local/`
+must remain untracked.

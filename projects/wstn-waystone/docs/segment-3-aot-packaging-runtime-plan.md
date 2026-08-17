@@ -1,14 +1,15 @@
-# Waystone Segment 3 Plan: C99 Hardening, Non-Flat Target, AOT, Packaging, and Advanced Runtime
+# Waystone Segment 3 Plan: Imports, C99 Hardening, Non-Flat Target, AOT, Packaging, and Advanced Runtime
 
 Status: future living plan, intentionally broad.
 
 This segment makes Waystone prove itself beyond the flat interpreter path. It
-hardens the C99 producer, implements full varargs and more complete C semantics,
-adds one genuinely non-flat target, proves AOT compilation, and then turns to
-packaging, performance, and advanced runtime capabilities. Hot replacement and
-checked memory shadowing remain important, but they are placed late because the
-earlier phases must preserve the semantic structure that makes those features
-possible.
+first gives modules a practical external binding model, because a useful C
+runtime cannot exist without importing external symbols. It then hardens the C99
+producer, implements full varargs and more complete C semantics, adds one
+genuinely non-flat target, proves AOT compilation, and turns to packaging,
+performance, and advanced runtime capabilities. Hot replacement and checked
+memory shadowing remain important, but they are placed late because the earlier
+phases must preserve the semantic structure that makes those features possible.
 
 This segment still does not include a direct Camp-to-WIR backend. That belongs
 to a future phase 13 or later, likely as part of Camp becoming self-compiling.
@@ -36,6 +37,12 @@ Relevant specification anchors:
 At the end of Segment 3:
 
 - The C99 producer supports a broad enough subset to compile meaningful real C libraries or library slices.
+- `.wirs` can declare imported functions from a dynamic library using a compact
+  human-authored syntax that names the library, entry point, and signature.
+- The runtime can bind and call selected native imports through typed thunks,
+  and the AOT plan preserves the same import records for native linking.
+- WIR-to-WIR imports/exports have a stable first schema, even if cross-module
+  packaging remains limited.
 - Full varargs support exists through descriptors, runtime intrinsics, and AOT lowering plans.
 - At least one non-flat target proves address spaces, pointer flavours, placement/calling classes, conversions, and extended accesses.
 - A prototype x64 AOT path can compile verified/bound WIR to assembly or object output.
@@ -51,7 +58,7 @@ At the end of Segment 3:
 
 ## Overall Checklist
 
-- [ ] Stage 9 completed: C99 hardening, full varargs, and larger C corpus.
+- [ ] Stage 9 completed: imports/exports, C99 hardening, full varargs, and larger C corpus.
 - [ ] Stage 10 completed: one non-flat target and extension binding.
 - [ ] Stage 11 completed: prototype AOT compiler.
 - [ ] Stage 12 completed: packaging, advanced runtime, performance, and long-term stabilization.
@@ -73,14 +80,51 @@ At the end of Segment 3:
 - Make regular commits only after relevant tests pass.
 - Follow the compiler bug protocol from Segment 1.
 
-## Stage 9: C99 Hardening, Full Varargs, and Larger Corpus
+## Stage 9: Imports/Exports, C99 Hardening, Full Varargs, and Larger Corpus
 
 ### Implementation
 
-Grow the custom C99 frontend and producer from skeleton to practical compiler frontend for meaningful C code. This stage should still be incremental: compile curated library slices before attempting whole projects.
+Grow the module binding model and custom C99 frontend from skeleton to practical
+tools for meaningful C code. The first priority is simple external symbol
+binding: WIRS should let a human declare a dynamic library import by naming the
+library, entry point, and Waystone signature, then call the imported function
+like an ordinary function. The runtime and later AOT compiler own the platform
+details.
+
+This stage should still be incremental: prove imports with small WIRS fixtures,
+then use those imports to support curated C library/runtime calls before
+attempting whole projects.
 
 Primary implementation areas:
 
+- Import/export record schema:
+  - imported function/global records;
+  - exported function/global records;
+  - symbol name storage and ownership;
+  - library/module name storage;
+  - signature/type identity references;
+  - linkage, visibility, and calling-class fields;
+  - version/feature extension points.
+- WIRS import/export syntax:
+  - MASM-leaning directive style rather than record/S-expression syntax;
+  - compact dynamic library imports that include library name, entry point, and
+    signature;
+  - WIR-to-WIR module imports by module name or logical module id;
+  - ordinary call syntax after declaration, with assembler resolving to function
+    ids/slots.
+- Writer/emitter support for import/export records and stable function/global
+  slots.
+- Reader/verifier support for import/export section structure and cross-record
+  sanity checks.
+- Binder/runtime import resolution:
+  - explicit host import resolver API;
+  - dynamic library loading policy for the command-line runtime;
+  - typed native thunks for the first scalar signatures;
+  - WIR-to-WIR export lookup shape;
+  - precise diagnostics for missing libraries, symbols, incompatible
+    signatures, or unsupported calling classes.
+- CLI support for runtime import policy where needed, such as library search
+  paths or resolver configuration, after command-line API review.
 - More complete C declarator handling.
 - Translation units and linkage.
 - Header/preprocessor strategy.
@@ -94,7 +138,8 @@ Primary implementation areas:
   - `va_start`, `va_arg`, `va_copy`, `va_end` intrinsics;
   - interpreter varargs area;
   - native import thunk policy.
-- Library/import modeling for common C runtime functions.
+- Library/import modeling for common C runtime functions, built on the same
+  import records exposed through WIRS.
 - Differential tests against external compiler output where practical.
 - Curated real-C corpus:
   - small single-file programs;
@@ -110,11 +155,21 @@ Spec references:
 - Section 14 and 16, constants and constraints.
 - Section 24.7 and 24.8, bit-field instructions.
 - Section 30.10, variadic calls.
+- Section 33.1, loader/binder sequence including import resolution.
 - Section 45, front-end producer guidance.
+- Section 46, target package interface.
 - Section 52.1, producer checklist.
 
 ### Completion Criteria
 
+- [ ] Import/export binary records are implemented for the selected Stage 9 subset.
+- [ ] Reader, writer, verifier, emitter, and WIRS support the selected import/export subset.
+- [ ] WIRS supports a concise native import declaration naming dynamic library, entry point, and signature.
+- [ ] Runtime exposes a host import resolver API and uses it during binding/load.
+- [ ] Command-line runtime can resolve at least one dynamic library import on the development platform, or the platform limitation is precisely documented.
+- [ ] Imported scalar functions can be called from interpreted WIR through typed thunks.
+- [ ] Missing or incompatible imports produce binding diagnostics rather than runtime crashes.
+- [ ] WIR-to-WIR import/export schema is present and documented, even if dependency discovery remains manual.
 - [ ] C frontend supports the selected practical C99 subset.
 - [ ] Full varargs descriptors and runtime support work for interpreted execution.
 - [ ] `va_*` intrinsics are represented and documented.
@@ -135,8 +190,26 @@ Spec references:
 3. Varargs internal representation.
   - Best guess: VM varargs area described by callsite actual types, not native ABI layout.
 4. Native libc strategy for interpreted runtime.
-  - Best guess: typed service/thunk layer, not raw host ABI reuse.
-5. How strict to be about undefined behavior in frontend tests.
+  - Decision: import ordinary external functions through typed resolver/thunk
+    records. WIRS should be able to name the dynamic library, entry point, and
+    signature directly; the runtime/AOT compiler handles platform linkage.
+5. WIRS import syntax shape.
+  - Best guess: MASM-leaning directives such as a module/library import plus a
+    function prototype, with no S-expression-like records. Exact spelling must
+    be discussed before implementation.
+6. First native import signatures.
+  - Best guess: scalar integer/pointer arguments and scalar integer/pointer
+    returns first; floating, structs, callbacks, and varargs follow as explicit
+    expansions.
+7. WIR-to-WIR dependency identity.
+  - Best guess: logical module name plus exported symbol name first, with module
+    UUID/content hash constraints added when the binary schema needs stronger
+    reproducibility.
+8. Dynamic library loading policy.
+  - Best guess: host resolver receives declared library names and search policy
+    from the runtime/CLI; the canonical WIR image stores names and requirements,
+    not resolved host paths or handles.
+9. How strict to be about undefined behavior in frontend tests.
   - Best guess: defined C programs only for differential tests; separate checked-runtime diagnostics later.
 
 ### Outstanding Compiler Bugs Affecting This Stage
@@ -233,6 +306,12 @@ Primary implementation areas:
   - emit object files directly; or
   - use a small backend abstraction.
 - Native ABI lowering for direct calls, scalar returns, and selected aggregate cases.
+- Imported symbol lowering:
+  - preserve Stage 9 import records as native imports/relocations where
+    possible;
+  - reuse the same signature/calling-class information used by interpreter
+    thunks;
+  - reject unsupported native import shapes with AOT diagnostics.
 - Object/relocation or assembly/linker integration.
 - Interpreter-vs-AOT differential tests.
 
@@ -251,6 +330,7 @@ Spec references:
 - [ ] Simple optimization pass runs without changing behavior.
 - [ ] x64 output works for scalar arithmetic and direct calls.
 - [ ] Native ABI lowering does not assume Waystone call-base registers are native argument registers.
+- [ ] Imported scalar functions lower to native symbol references or documented linker stubs.
 - [ ] Interpreter-vs-AOT tests pass for selected programs.
 - [ ] Object/assembly output path is documented.
 - [ ] Relevant tests pass.
@@ -268,6 +348,10 @@ Spec references:
   - Best guess: whole-AOT non-replaceable mode first; mixed/hot replacement later.
 5. Debug output in first AOT.
   - Best guess: none or line comments in assembly; real DWARF/CodeView later.
+6. AOT imported symbol handling.
+  - Best guess: preserve Stage 9 imports as external symbol references in
+    assembly/object output; generated thunks only when Waystone signature or
+    calling class differs from the selected native ABI.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
@@ -285,7 +369,7 @@ Primary implementation areas:
   - attach `.wir` to startup stub;
   - produce self-contained interpreted executable;
   - shared library stubs for exported WIR functions;
-  - import/export symbol policy;
+  - import/export symbol policy built on the Stage 9 records;
   - linker integration, likely starting with `lld-link` or platform equivalent if still desired.
 - Advanced debugging:
   - local/global inspection;
