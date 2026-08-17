@@ -66,9 +66,9 @@ Segment 2 left the source tree in this shape:
 - `waystone-cli` is a library-style CLI surface using `ext-argparser`, with
   commands for `run`, `verify`, `assemble`, and `disassemble`.
 - `waystone` is a thin executable wrapper over `waystone-cli`. It builds into
-  ignored `bin/` artifacts and currently includes a small built-in resolver for
-  `cdecl` `c.getpid()` so command-line native import binding can be smoke-tested
-  before general dynamic loading lands.
+  ignored `bin/` artifacts and currently includes a small dynamic resolver for
+  logical library `"c"` and zero-argument `cdecl int()` imports so command-line
+  native import binding can be smoke-tested before general ABI thunking lands.
 
 These facts should drive Segment 3. Do not design as though Waystone already has
 a general linker, function type system, import resolver, persistent runtime
@@ -283,8 +283,8 @@ Implementation order:
     `src/waystone-cli` so tests can exercise command behavior without owning
     the process entry point.
   - Add runtime import options only after command-line API review.
-  - Use a minimal built-in resolver only for smoke-testable development
-    platform imports until general dynamic loading policy lands.
+  - Use a minimal dynamic resolver only for smoke-testable development platform
+    imports until general ABI thunking and remapping policy land.
 9. Expand WIRS.
   - Move beyond the current single-function subset.
   - Add named functions, prototypes, basic type spelling, call syntax,
@@ -394,12 +394,14 @@ WIRS import/export declarations, callsite-aware native import verification,
 bound import metadata, and a `WirNativeImportResolver`-based interpreter host
 dispatch path. C99 now emits ordinary native import records for the narrow
 `extern int name();` subset. A proper minimal `waystone` executable now builds
-from `src/waystone` and supports assemble, disassemble, verify, and run; a
-development-platform smoke resolver handles `cdecl` `c.getpid()` to prove
+from `src/waystone` and supports assemble, disassemble, verify, and run; its
+development-platform resolver dynamically loads logical library `"c"` and
+supports zero-argument `cdecl int()` entries such as `getpid` to prove
 command-line native import dispatch. The remaining Stage 9 work is intentionally
-still visible: general command-line dynamic loading/remapping, actual platform
-ABI thunks, variadic imports/VM varargs, unsupported callback-shape capability
-diagnostics, bit-field support, and the larger practical C corpus.
+still visible: general command-line dynamic loading/remapping, broader scalar
+argument/return ABI thunks, variadic imports/VM varargs, unsupported
+callback-shape capability diagnostics, bit-field support, and the larger
+practical C corpus.
 - [ ] Volatile access descriptors work for flat64 when required by the selected corpus.
 - [ ] Initializer and constant-expression coverage is broad enough for the selected corpus.
 - [ ] Differential test policy is stable and documented.

@@ -156,10 +156,12 @@ waystone assemble -o FILE file
 waystone disassemble -o FILE file
 ```
 
-The executable currently has a tiny built-in native resolver for `cdecl`
-`c.getpid()` so Stage 9 can smoke-test native import binding from the command
-line. General dynamic loading, import remapping flags, variadic imports, and
-native callback thunks remain Segment 3 work.
+The executable currently has a deliberately tiny dynamic native resolver for
+logical library `"c"` and zero-argument `cdecl int()` imports. This is enough for
+Stage 9 smoke tests such as `c.getpid()` while keeping general ABI thunking out
+of the CLI wrapper. Import remapping flags, broader dynamic loading policy,
+scalar argument thunks, variadic imports, and native callback thunks remain
+Segment 3 work.
 
 ## Compiler Bug Protocol
 

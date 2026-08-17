@@ -217,8 +217,9 @@ waystone disassemble -o FILE file
 by the `waystone` executable when native import resolution is needed. The first
 executable wrapper lives in `src/waystone` and builds into ignored `bin/`
 artifacts. Stage 9 intentionally keeps filesystem IO, command parsing, and the
-small built-in smoke-test resolver in the executable/CLI layer rather than in
-the runtime core.
+small dynamic smoke-test resolver in the executable/CLI layer rather than in the
+runtime core. That resolver currently supports logical library `"c"` with
+zero-argument `cdecl int()` imports only.
 
 C99 producer public names:
 
