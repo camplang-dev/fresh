@@ -298,6 +298,11 @@ Implementation order:
   - Native callbacks into interpreted WIR require native entry stubs whose
     signatures match the callback ABI exactly. A universal `void*`-parameter
     thunk is not valid.
+  - Camp does not provide naked functions. The thunk catalog is therefore not
+    pure Camp source: implement the ABI edge as generated or handwritten native
+    C/assembly helper sources compiled into the interpreter/package artifact,
+    with ordinary Camp code owning the runtime dispatcher, module state, and
+    signature metadata behind that edge.
   - The generic interpreter deliverable uses a build-time fixed thunk catalog
     for impromptu `waystone run` scenarios. The catalog should be configurable
     when building the interpreter artifact: maximum parameter count, supported
@@ -693,6 +698,10 @@ Implementation order:
 8. Callback/export support.
   - Build the generic interpreter callback thunk catalog as a compile-time
     artifact option, not runtime code generation.
+  - Implement thunk entry points in generated or handwritten native C/assembly
+    helper sources, because Camp has no naked-function feature. The helper
+    sources should immediately identify the thunk/signature slot and enter a
+    normal exported Camp dispatcher with normalized argument storage.
   - Provide build knobs for catalog shape: maximum parameter count, supported
     parameter/return classes, supported calling conventions, and whether
     aggregate parameters/returns are included.
@@ -784,30 +793,34 @@ Spec references:
     maximum parameter count, supported parameter/return classes, and supported
     calling conventions. A broad catalog up to about eight parameters is the
     expected default if size remains acceptable.
-8. Artifact-specific callback stubs.
+8. Callback thunk implementation language.
+  - Decision: Camp owns the runtime dispatcher and metadata, but the ABI entry
+    stubs are generated or handwritten native C/assembly helper sources compiled
+    with the artifact. Do not require Camp naked functions.
+9. Artifact-specific callback stubs.
   - Decision: when producing a self-contained interpreter artifact or AOT native
     image, generate or include exact callback stubs for the WIR's known callback
     signatures where possible. Reject hidden or unsupported callback shapes at
     build/bind time.
-9. Hot replacement priority relative to checked memory shadowing.
+10. Hot replacement priority relative to checked memory shadowing.
   - Decision: implement whichever is unblocked by the runtime module-instance
     shape first. If both are unblocked, hot replacement comes first because
     stable slots are already part of the import/export model.
-10. Runtime memory representation for checked mode.
+11. Runtime memory representation for checked mode.
   - Decision: object-handle/shadow-friendly mode separate from fastest flat64
     mode.
-11. Persistent binding cache.
+12. Persistent binding cache.
   - Decision: profile first. Implement only if startup binding cost matters.
-12. Direct Camp-to-WIR backend.
+13. Direct Camp-to-WIR backend.
   - Decision: no. Explicitly defer to future phase 13+ and self-compiling Camp
     work.
-13. Metadata cache ownership.
+14. Metadata cache ownership.
   - Decision: compute caches during bind/load and keep them behind bound
     module/runtime internals unless a public inspection API needs them.
-14. Writer optimization direction.
+15. Writer optimization direction.
   - Decision: keep the low-level writer simple. Add direct/final-buffer section
     writing only after measurement.
-15. Segment 3 benchmark corpus.
+16. Segment 3 benchmark corpus.
   - Decision: use the Stage 9 curated C corpus for bind, emit, interpret,
     disassemble, and AOT measurements so performance work follows real pressure.
 
