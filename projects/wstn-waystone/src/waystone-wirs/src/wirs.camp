@@ -50,6 +50,26 @@ struct WirsLabel
 	uint pc;
 }
 
+struct WirsLibrary
+{
+	const char[] shortName;
+	WirStringId libraryName;
+}
+
+struct WirsFunction
+{
+	const char[] name;
+	WirFunctionId id;
+	WirTypeId returnType;
+	byte parameterCount;
+	bool imported;
+}
+
+struct WirsName
+{
+	const char[] value;
+}
+
 struct WirsPendingInstruction
 {
 	WirOpcode opcode;
@@ -58,8 +78,11 @@ struct WirsPendingInstruction
 	byte c;
 	short immediate;
 	const char[] label;
+	const char[] callee;
 	bool hasLabel;
+	bool hasCallee;
 	byte format;
+	byte argumentCount;
 }
 
 public struct WirsAssembler
@@ -67,6 +90,19 @@ public struct WirsAssembler
 	public WirsAssembleResult assemble(const char[] source, within allocator)
 	{
 		WirsAssembleResult result = default;
+		WirEmitter* emitter = new WirEmitter();
+		emitter.beginModule({ true });
+		WirTypeId voidType = emitter.addPrimitiveType(VOID);
+		WirTypeId charType = emitter.addPrimitiveType(C_CHAR);
+		WirTypeId intType = emitter.addPrimitiveType(C_INT);
+		WirTypeId ulongType = emitter.addPrimitiveType(ULONG);
+		WirTypeId cCharPointerType = emitter.addPointerType(charType);
+		fixed WirsLibrary[32] libraries = default;
+		nuint libraryCount = 0;
+		fixed WirsFunction[64] functions = default;
+		nuint functionCount = 0;
+		fixed WirsName[32] pendingExports = default;
+		nuint pendingExportCount = 0;
 		fixed WirsLabel[64] labels = default;
 		nuint labelCount = 0;
 		fixed WirsPendingInstruction[256] instructions = default;
@@ -74,6 +110,7 @@ public struct WirsAssembler
 		byte registerCount = 0;
 		byte parameterCount = 0;
 		bool sawFunction = false;
+		WirFunctionId currentFunction = (WirFunctionId)0;
 		uint lineNumber = 1;
 
 		nuint lineStart = 0;
@@ -85,13 +122,40 @@ public struct WirsAssembler
 			const char[] line = stripComment(source[lineStart..lineEnd]).trim();
 			if (line.length > 0)
 			{
-				if (startsWithWord(line, "function"))
+				if (startsWithWord(line, "library"))
+				{
+					parseLibraryLine(line, lineNumber, emitter, libraries, &libraryCount, &result.diagnostics);
+				}
+				else if (startsWithWord(line, "extern"))
+				{
+					parseExternLine(line, lineNumber, emitter, libraries, libraryCount, functions, &functionCount, voidType, intType, ulongType, cCharPointerType, &result.diagnostics);
+				}
+				else if (startsWithWord(line, "export"))
+				{
+					parseExportLine(line, lineNumber, pendingExports, &pendingExportCount, &result.diagnostics);
+				}
+				else if (startsWithWord(line, "function"))
 				{
 					sawFunction = true;
-					parseFunctionLine(line, lineNumber, out registerCount, out parameterCount, &result.diagnostics);
+					parseFunctionLine(line, lineNumber, emitter, functions, &functionCount, intType, out currentFunction, out registerCount, out parameterCount, &result.diagnostics);
+					emitter.beginFunction(currentFunction, registerCount, parameterCount);
+					for (byte reg = 0; reg < registerCount; reg++)
+						emitter.setRegisterType(reg, intType);
 				}
 				else if (line.compareTo("end", true) == 0)
 				{
+					if (currentFunction.raw() != 0)
+					{
+						for (nuint pc = 0; pc < instructionCount; pc++)
+						{
+							WirInstruction instruction = resolveInstruction(instructions[pc], labels, labelCount, functions, functionCount, currentFunction, intType, (uint)pc, emitter, &result.diagnostics);
+							emitter.emit(instruction);
+						}
+						emitter.finishFunction();
+						currentFunction = (WirFunctionId)0;
+						labelCount = 0;
+						instructionCount = 0;
+					}
 				}
 				else if (line[line.length - 1] == ':')
 				{
@@ -124,37 +188,17 @@ public struct WirsAssembler
 
 		if (!sawFunction)
 			result.diagnostics.add(wirsErrorAt(1, 1));
-		if (result.diagnostics.hasErrors())
-			return result;
-
-		byte[] codeBytes = new byte[instructionCount * WIR_INSTRUCTION_SIZE];
-		for (nuint pc = 0; pc < instructionCount; pc++)
-		{
-			WirInstruction instruction = resolveInstruction(instructions[pc], labels, labelCount, (uint)pc, &result.diagnostics);
-			writeWirsU32(codeBytes, pc * WIR_INSTRUCTION_SIZE, instruction.raw());
-		}
-
+		resolvePendingExports(emitter, functions, functionCount, pendingExports, pendingExportCount, &result.diagnostics);
 		if (result.diagnostics.hasErrors())
 		{
-			delete codeBytes;
+			delete emitter;
 			return result;
 		}
 
-		byte[] functionBytes = new byte[WIR_FUNCTION_RECORD_SIZE];
-		writeWirsU32(functionBytes, 0, 1);
-		writeWirsU32(functionBytes, 12, 0);
-		writeWirsU32(functionBytes, 16, (uint)instructionCount);
-		functionBytes[20] = registerCount;
-		functionBytes[21] = parameterCount;
-
-		WirSectionData[] sections = [
-			{ FUNCTIONS, 0, functionBytes, 1, WIR_FUNCTION_RECORD_SIZE, WIR_RECORD_ALIGNMENT },
-			{ CODE, 0, codeBytes, (uint)instructionCount, WIR_INSTRUCTION_SIZE, WIR_INSTRUCTION_SIZE },
-		];
-		WirWriter writer = default;
-		result.bytes = writer.write(sections);
-		delete functionBytes;
-		delete codeBytes;
+		WirEmitResult emitted = emitter.finish();
+		result.bytes = emitted.bytes;
+		result.diagnostics = emitted.diagnostics;
+		delete emitter;
 		return result;
 	}
 }
@@ -169,22 +213,28 @@ public struct WirsDisassembler
 		if (!image.findSection(FUNCTIONS, out functionSection) || !image.findSection(CODE, out codeSection))
 			return output.takeBuffer();
 
+		writeImportExportText(output, image);
 		const byte[] functionBytes = functionSection.payload();
-		byte registerCount = functionBytes[20];
-		byte parameterCount = functionBytes[21];
-		writeText(output, "function f0 registers ");
+		nuint functionOffset = firstCodeFunctionOffset(functionSection);
+		byte registerCount = functionBytes[functionOffset + 20];
+		byte parameterCount = functionBytes[functionOffset + 21];
+		uint codeFirst = readWirsU32(functionBytes, functionOffset + 12);
+		uint codeCount = readWirsU32(functionBytes, functionOffset + 16);
+		writeText(output, "function ");
+		writeFunctionNameById(output, image, (WirFunctionId)readWirsU32(functionBytes, functionOffset));
+		writeText(output, " registers ");
 		writeUIntText(output, (uint)registerCount);
 		writeText(output, " params ");
 		writeUIntText(output, (uint)parameterCount);
 		writeText(output, "\n");
 
 		WirCodeView code = image.codeView(codeSection);
-		for (nuint pc = 0; pc < code.instructionCount(); pc++)
+		for (uint pc = 0; pc < codeCount; pc++)
 		{
 			writeText(output, "L");
-			writeUIntText(output, (uint)pc);
+			writeUIntText(output, pc);
 			writeText(output, ":\n    ");
-			writeInstructionText(output, code.instructionAt(pc), (uint)pc);
+			writeInstructionText(output, image, code.instructionAt(codeFirst + pc), pc);
 			writeText(output, "\n");
 		}
 
@@ -193,23 +243,148 @@ public struct WirsDisassembler
 	}
 }
 
-void parseFunctionLine(const char[] line, uint lineNumber, out byte registerCount, out byte parameterCount, WirDiagnosticList* diagnostics)
+nuint firstCodeFunctionOffset(WirSectionView functionSection)
 {
+	const byte[] bytes = functionSection.payload();
+	for (uint i = 0; i < functionSection.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
+		if (readWirsU32(bytes, offset + 16) != 0)
+			return offset;
+	}
+	return 0;
+}
+
+void parseLibraryLine(const char[] line, uint lineNumber, WirEmitter* emitter, WirsLibrary[] libraries, nuint* libraryCount, WirDiagnosticList* diagnostics)
+{
+	const char[] rest = line[7..].trim();
+	const char[] alias = firstWord(rest);
+	if (alias.length == 0 || *libraryCount >= libraries.length)
+	{
+		diagnostics.add(wirsErrorAt(lineNumber, 1));
+		return;
+	}
+	const char[] afterAlias = rest[alias.length..].trim();
+	if (afterAlias.length < 4 || afterAlias[0] != '=')
+	{
+		diagnostics.add(wirsErrorAt(lineNumber, 1));
+		return;
+	}
+	const char[] literal = afterAlias[1..].trim();
+	const char[] value = parseQuoted(literal);
+	if (value.length == 0)
+	{
+		diagnostics.add(wirsErrorAt(lineNumber, 1));
+		return;
+	}
+	libraries[*libraryCount] = { alias, emitter.addString(value) };
+	(*libraryCount)++;
+}
+
+void parseExternLine(const char[] line, uint lineNumber, WirEmitter* emitter, WirsLibrary[] libraries, nuint libraryCount, WirsFunction[] functions, nuint* functionCount, WirTypeId voidType, WirTypeId intType, WirTypeId ulongType, WirTypeId cCharPointerType, WirDiagnosticList* diagnostics)
+{
+	const char[] rest = line[6..].trim();
+	const char[] name = firstWord(rest);
+	if (name.length == 0)
+	{
+		diagnostics.add(wirsErrorAt(lineNumber, 1));
+		return;
+	}
+	nuint colon = findChar(rest, ':');
+	nuint arrow = findText(rest, "->");
+	nuint equals = findChar(rest, '=');
+	if (colon == rest.length || arrow == rest.length || equals == rest.length)
+	{
+		diagnostics.add(wirsErrorAt(lineNumber, 1));
+		return;
+	}
+	const char[] conventionAndArgs = rest[colon + 1..arrow].trim();
+	const char[] convention = firstWord(conventionAndArgs);
+	WirCallingConvention callingConvention = parseCallingConvention(convention);
+	if (callingConvention != CDECL)
+	{
+		diagnostics.add(wirsError(UNSUPPORTED_CALLING_CONVENTION, lineNumber, 1));
+		return;
+	}
+	byte parameterCount = countSignatureArguments(conventionAndArgs, lineNumber, diagnostics);
+	WirTypeId returnType = parseWirsType(rest[arrow + 2..equals].trim(), voidType, intType, ulongType, cCharPointerType);
+	if (returnType.raw() == 0)
+	{
+		diagnostics.add(wirsError(UNSUPPORTED_NATIVE_SIGNATURE, lineNumber, 1));
+		return;
+	}
+	const char[] binding = rest[equals + 1..].trim();
+	nuint dot = findChar(binding, '.');
+	if (dot == binding.length || dot + 1 >= binding.length)
+	{
+		diagnostics.add(wirsErrorAt(lineNumber, 1));
+		return;
+	}
+	WirStringId libraryName = findWirsLibrary(libraries, libraryCount, binding[..dot].trim());
+	const char[] entryName = parseQuoted(binding[dot + 1..].trim());
+	if (libraryName.raw() == 0 || entryName.length == 0 || *functionCount >= functions.length)
+	{
+		diagnostics.add(wirsErrorAt(lineNumber, 1));
+		return;
+	}
+	WirFunctionId function = emitter.addFunctionPrototype(emitter.addString(name), returnType, parameterCount);
+	emitter.addNativeLibraryImport(libraryName, emitter.addString(entryName), function, callingConvention);
+	functions[*functionCount] = { name, function, returnType, parameterCount, true };
+	(*functionCount)++;
+}
+
+void parseExportLine(const char[] line, uint lineNumber, WirsName[] pendingExports, nuint* pendingExportCount, WirDiagnosticList* diagnostics)
+{
+	const char[] name = line[6..].trim();
+	if (name.length == 0 || *pendingExportCount >= pendingExports.length)
+	{
+		diagnostics.add(wirsErrorAt(lineNumber, 1));
+		return;
+	}
+	pendingExports[*pendingExportCount] = { name };
+	(*pendingExportCount)++;
+}
+
+void parseFunctionLine(const char[] line, uint lineNumber, WirEmitter* emitter, WirsFunction[] functions, nuint* functionCount, WirTypeId intType, out WirFunctionId function, out byte registerCount, out byte parameterCount, WirDiagnosticList* diagnostics)
+{
+	function = (WirFunctionId)0;
 	registerCount = 0;
 	parameterCount = 0;
+	const char[] name = secondWord(line);
 	const char[] registersText = wordAfter(line, "registers");
 	const char[] paramsText = wordAfter(line, "params");
 	uint registers = 0;
 	uint parameterValue = 0;
 	bool registersParsed = registersText.tryParse(out registers);
 	bool paramsParsed = paramsText.tryParse(out parameterValue);
-	if (!registersParsed || !paramsParsed || registers > 255 || parameterValue > 255)
+	if (name.length == 0 || !registersParsed || !paramsParsed || registers > 255 || parameterValue > 255 || *functionCount >= functions.length)
 	{
 		diagnostics.add(wirsErrorAt(lineNumber, 1));
 		return;
 	}
 	registerCount = (byte)registers;
 	parameterCount = (byte)parameterValue;
+	function = findWirsFunction(functions, *functionCount, name);
+	if (function.raw() == 0)
+	{
+		function = emitter.addFunctionPrototype(emitter.addString(name), intType, parameterCount);
+		functions[*functionCount] = { name, function, intType, parameterCount, false };
+		(*functionCount)++;
+	}
+}
+
+void resolvePendingExports(WirEmitter* emitter, WirsFunction[] functions, nuint functionCount, WirsName[] pendingExports, nuint pendingExportCount, WirDiagnosticList* diagnostics)
+{
+	for (nuint i = 0; i < pendingExportCount; i++)
+	{
+		WirFunctionId function = findWirsFunction(functions, functionCount, pendingExports[i].value);
+		if (function.raw() == 0)
+		{
+			diagnostics.add(wirsErrorAt(1, 1));
+			return;
+		}
+		emitter.addFunctionExport(emitter.addString(pendingExports[i].value), function);
+	}
 }
 
 WirsPendingInstruction parseInstruction(const char[] line, uint lineNumber, WirDiagnosticList* diagnostics)
@@ -219,32 +394,66 @@ WirsPendingInstruction parseInstruction(const char[] line, uint lineNumber, WirD
 	const char[] operands = line[mnemonic.length..].trim();
 
 	if (mnemonic.compareTo("NOP", true) == 0)
-		return { NOP, 0, 0, 0, 0, default, false, 0 };
+		return { NOP, 0, 0, 0, 0, default, default, false, false, 0, 0 };
 	if (mnemonic.compareTo("RET.VOID", true) == 0)
-		return { RET_VOID, 0, 0, 0, 0, default, false, 0 };
+		return { RET_VOID, 0, 0, 0, 0, default, default, false, false, 0, 0 };
 	if (mnemonic.compareTo("LDI16", true) == 0)
 	{
 		byte a = parseRegister(firstOperand(operands), lineNumber, diagnostics);
 		short value = parseShort(secondOperand(operands), lineNumber, diagnostics);
-		return { LDI16, a, 0, 0, value, default, false, 1 };
+		return { LDI16, a, 0, 0, value, default, default, false, false, 1, 0 };
 	}
 	if (mnemonic.compareTo("MOV", true) == 0)
-		return { MOV, parseRegister(firstOperand(operands), lineNumber, diagnostics), parseRegister(secondOperand(operands), lineNumber, diagnostics), 0, 0, default, false, 0 };
+		return { MOV, parseRegister(firstOperand(operands), lineNumber, diagnostics), parseRegister(secondOperand(operands), lineNumber, diagnostics), 0, 0, default, default, false, false, 0, 0 };
 	if (mnemonic.compareTo("ADD.S", true) == 0)
-		return { ADD_S, parseRegister(firstOperand(operands), lineNumber, diagnostics), parseRegister(secondOperand(operands), lineNumber, diagnostics), parseRegister(thirdOperand(operands), lineNumber, diagnostics), 0, default, false, 0 };
+		return { ADD_S, parseRegister(firstOperand(operands), lineNumber, diagnostics), parseRegister(secondOperand(operands), lineNumber, diagnostics), parseRegister(thirdOperand(operands), lineNumber, diagnostics), 0, default, default, false, false, 0, 0 };
+	if (mnemonic.compareTo("CALL.D", true) == 0)
+		return parseCallInstruction(operands, lineNumber, diagnostics);
 	if (mnemonic.compareTo("JMP", true) == 0)
-		return { JMP, 0, 0, 0, 0, firstOperand(operands), true, 2 };
+		return { JMP, 0, 0, 0, 0, firstOperand(operands), default, true, false, 2, 0 };
 	if (mnemonic.compareTo("BR.ZERO", true) == 0)
-		return { BR_ZERO, parseRegister(firstOperand(operands), lineNumber, diagnostics), 0, 0, 0, secondOperand(operands), true, 3 };
+		return { BR_ZERO, parseRegister(firstOperand(operands), lineNumber, diagnostics), 0, 0, 0, secondOperand(operands), default, true, false, 3, 0 };
 	if (mnemonic.compareTo("BR.NONZERO", true) == 0)
-		return { BR_NONZERO, parseRegister(firstOperand(operands), lineNumber, diagnostics), 0, 0, 0, secondOperand(operands), true, 3 };
+		return { BR_NONZERO, parseRegister(firstOperand(operands), lineNumber, diagnostics), 0, 0, 0, secondOperand(operands), default, true, false, 3, 0 };
 
 	diagnostics.add(wirsErrorAt(lineNumber, 1));
 	return instruction;
 }
 
-WirInstruction resolveInstruction(WirsPendingInstruction instruction, WirsLabel[] labels, nuint labelCount, uint pc, WirDiagnosticList* diagnostics)
+WirsPendingInstruction parseCallInstruction(const char[] operands, uint lineNumber, WirDiagnosticList* diagnostics)
 {
+	byte destination = parseRegister(firstOperand(operands), lineNumber, diagnostics);
+	const char[] target = secondOperand(operands).trim();
+	nuint open = findChar(target, '(');
+	nuint close = findChar(target, ')');
+	if (open == target.length || close == target.length || close < open)
+	{
+		diagnostics.add(wirsErrorAt(lineNumber, 1));
+		return default;
+	}
+	byte argumentCount = countCallArguments(target[open + 1..close].trim());
+	return { CALL_D, destination, 0, 0, 0, default, target[..open].trim(), false, true, 0, argumentCount };
+}
+
+WirInstruction resolveInstruction(WirsPendingInstruction instruction, WirsLabel[] labels, nuint labelCount, WirsFunction[] functions, nuint functionCount, WirFunctionId currentFunction, WirTypeId intType, uint pc, WirEmitter* emitter, WirDiagnosticList* diagnostics)
+{
+	if (instruction.hasCallee)
+	{
+		WirsFunction callee;
+		if (!findWirsFunctionInfo(functions, functionCount, instruction.callee, out callee))
+		{
+			diagnostics.add(wirsErrorAt(1, 1));
+			return makeWirABC(NOP, 0, 0, 0);
+		}
+		byte callsiteId = 0;
+		if (callee.imported || instruction.argumentCount != 0)
+		{
+			WirCallsiteId callsite = emitter.addCallsite(currentFunction, 0, instruction.argumentCount, callee.returnType);
+			callsiteId = (byte)callsite.raw();
+		}
+		return makeWirABC(CALL_D, instruction.a, (byte)callee.id.raw(), callsiteId);
+	}
+
 	if (!instruction.hasLabel)
 	{
 		if (instruction.format == 1)
@@ -279,7 +488,167 @@ bool findLabel(WirsLabel[] labels, nuint labelCount, const char[] name, out uint
 	return false;
 }
 
-void writeInstructionText(List<char>* output, WirInstruction instruction, uint pc)
+WirStringId findWirsLibrary(WirsLibrary[] libraries, nuint libraryCount, const char[] shortName)
+{
+	for (nuint i = 0; i < libraryCount; i++)
+	{
+		if (libraries[i].shortName.compareTo(shortName) == 0)
+			return libraries[i].libraryName;
+	}
+	return (WirStringId)0;
+}
+
+WirFunctionId findWirsFunction(WirsFunction[] functions, nuint functionCount, const char[] name)
+{
+	WirsFunction function;
+	if (findWirsFunctionInfo(functions, functionCount, name, out function))
+		return function.id;
+	return (WirFunctionId)0;
+}
+
+bool findWirsFunctionInfo(WirsFunction[] functions, nuint functionCount, const char[] name, out WirsFunction function)
+{
+	function = default;
+	for (nuint i = 0; i < functionCount; i++)
+	{
+		if (functions[i].name.compareTo(name) == 0)
+		{
+			function = functions[i];
+			return true;
+		}
+	}
+	return false;
+}
+
+WirCallingConvention parseCallingConvention(const char[] text)
+{
+	if (text.compareTo("cdecl", true) == 0)
+		return CDECL;
+	if (text.compareTo("sysv", true) == 0)
+		return SYSV;
+	if (text.compareTo("win64", true) == 0)
+		return WIN64;
+	if (text.compareTo("stdcall", true) == 0)
+		return STDCALL;
+	return NONE;
+}
+
+WirTypeId parseWirsType(const char[] text, WirTypeId voidType, WirTypeId intType, WirTypeId ulongType, WirTypeId cCharPointerType)
+{
+	const char[] trimmed = text.trim();
+	if (trimmed.compareTo("void", true) == 0)
+		return voidType;
+	if (trimmed.compareTo("c_int", true) == 0)
+		return intType;
+	if (trimmed.compareTo("c_ulong", true) == 0)
+		return ulongType;
+	if (trimmed.compareTo("ptr c_char", true) == 0)
+		return cCharPointerType;
+	return (WirTypeId)0;
+}
+
+byte countSignatureArguments(const char[] conventionAndArgs, uint lineNumber, WirDiagnosticList* diagnostics)
+{
+	nuint open = findChar(conventionAndArgs, '(');
+	nuint close = findChar(conventionAndArgs, ')');
+	if (open == conventionAndArgs.length || close == conventionAndArgs.length || close < open)
+	{
+		diagnostics.add(wirsErrorAt(lineNumber, 1));
+		return 0;
+	}
+	const char[] args = conventionAndArgs[open + 1..close].trim();
+	return countCallArguments(args);
+}
+
+byte countCallArguments(const char[] args)
+{
+	if (args.length == 0)
+		return 0;
+	byte count = 1;
+	for (nuint i = 0; i < args.length; i++)
+	{
+		if (args[i] == ',')
+			count++;
+	}
+	return count;
+}
+
+const char[] parseQuoted(const char[] text)
+{
+	const char[] trimmed = text.trim();
+	if (trimmed.length < 2 || trimmed[0] != '"' || trimmed[trimmed.length - 1] != '"')
+		return default;
+	return trimmed[1..trimmed.length - 1];
+}
+
+void writeImportExportText(List<char>* output, WirImageView image)
+{
+	WirSectionView importSection;
+	if (image.findSection(IMPORTS, out importSection))
+	{
+		const byte[] importBytes = importSection.payload();
+		for (uint i = 0; i < importSection.entryCount(); i++)
+		{
+			nuint offset = i * WIR_IMPORT_RECORD_SIZE;
+			WirFunctionId function = (WirFunctionId)readWirsU32(importBytes, offset + 12);
+			WirStringId libraryName = (WirStringId)readWirsU32(importBytes, offset + 20);
+			WirStringId entryName = (WirStringId)readWirsU32(importBytes, offset + 28);
+			writeText(output, "library lib");
+			writeUIntText(output, i + 1);
+			writeText(output, " = \"");
+			writeStringById(output, image, libraryName);
+			writeText(output, "\"\nextern ");
+			writeFunctionNameById(output, image, function);
+			writeText(output, " : cdecl (");
+			writeFunctionParameterPlaceholders(output, image, function);
+			writeText(output, ") -> ");
+			writeTypeNameByFunctionId(output, image, function);
+			writeText(output, " = lib");
+			writeUIntText(output, i + 1);
+			writeText(output, ".\"");
+			writeStringById(output, image, entryName);
+			writeText(output, "\"\n");
+		}
+	}
+
+	WirSectionView exportSection;
+	if (image.findSection(EXPORTS, out exportSection))
+	{
+		const byte[] exportBytes = exportSection.payload();
+		for (uint i = 0; i < exportSection.entryCount(); i++)
+		{
+			nuint offset = i * WIR_EXPORT_RECORD_SIZE;
+			writeText(output, "export ");
+			writeStringById(output, image, (WirStringId)readWirsU32(exportBytes, offset + 20));
+			writeText(output, "\n");
+		}
+	}
+}
+
+void writeFunctionParameterPlaceholders(List<char>* output, WirImageView image, WirFunctionId function)
+{
+	WirSectionView functionSection;
+	if (!image.findSection(FUNCTIONS, out functionSection))
+		return;
+	const byte[] bytes = functionSection.payload();
+	for (uint i = 0; i < functionSection.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
+		if (readWirsU32(bytes, offset) == function.raw())
+		{
+			byte parameterCount = bytes[offset + 21];
+			for (byte parameter = 0; parameter < parameterCount; parameter++)
+			{
+				if (parameter != 0)
+					writeText(output, ", ");
+				writeText(output, "c_int");
+			}
+			return;
+		}
+	}
+}
+
+void writeInstructionText(List<char>* output, WirImageView image, WirInstruction instruction, uint pc)
 {
 	byte opcode = instruction.opcode();
 	if (opcode == (byte)WirOpcode.NOP)
@@ -297,6 +666,14 @@ void writeInstructionText(List<char>* output, WirInstruction instruction, uint p
 		writeRegReg(output, "MOV", instruction.a(), instruction.b());
 	else if (opcode == (byte)WirOpcode.ADD_S)
 		writeRegRegReg(output, "ADD.S", instruction.a(), instruction.b(), instruction.c());
+	else if (opcode == (byte)WirOpcode.CALL_D)
+	{
+		writeText(output, "CALL.D r");
+		writeUIntText(output, instruction.a());
+		writeText(output, ", ");
+		writeFunctionNameById(output, image, (WirFunctionId)(uint)instruction.b());
+		writeText(output, "()");
+	}
 	else if (opcode == (byte)WirOpcode.JMP)
 		writeBranch(output, "JMP", pc, instruction.sax());
 	else if (opcode == (byte)WirOpcode.BR_ZERO)
@@ -305,6 +682,103 @@ void writeInstructionText(List<char>* output, WirInstruction instruction, uint p
 		writeBranchReg(output, "BR.NONZERO", instruction.a(), pc, instruction.sbx());
 	else
 		writeText(output, "NOP");
+}
+
+void writeFunctionNameById(List<char>* output, WirImageView image, WirFunctionId function)
+{
+	WirSectionView functionSection;
+	if (!image.findSection(FUNCTIONS, out functionSection))
+	{
+		writeText(output, "f0");
+		return;
+	}
+	const byte[] bytes = functionSection.payload();
+	for (uint i = 0; i < functionSection.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
+		if (readWirsU32(bytes, offset) == function.raw())
+		{
+			WirStringId name = (WirStringId)readWirsU32(bytes, offset + 4);
+			if (name.raw() == 0)
+				writeText(output, "f0");
+			else
+				writeStringById(output, image, name);
+			return;
+		}
+	}
+	writeText(output, "f0");
+}
+
+void writeTypeNameByFunctionId(List<char>* output, WirImageView image, WirFunctionId function)
+{
+	WirSectionView functionSection;
+	if (!image.findSection(FUNCTIONS, out functionSection))
+	{
+		writeText(output, "c_int");
+		return;
+	}
+	const byte[] bytes = functionSection.payload();
+	for (uint i = 0; i < functionSection.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
+		if (readWirsU32(bytes, offset) == function.raw())
+		{
+			writeTypeNameById(output, image, (WirTypeId)readWirsU32(bytes, offset + 8));
+			return;
+		}
+	}
+	writeText(output, "c_int");
+}
+
+void writeTypeNameById(List<char>* output, WirImageView image, WirTypeId type)
+{
+	WirSectionView section;
+	if (!image.findSection(TYPES, out section))
+	{
+		writeText(output, "c_int");
+		return;
+	}
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_TYPE_RECORD_SIZE;
+		if (readWirsU32(bytes, offset) == type.raw())
+		{
+			WirTypeKind kind = (WirTypeKind)bytes[offset + 4];
+			WirPrimitiveType primitive = (WirPrimitiveType)bytes[offset + 5];
+			if (kind == PRIMITIVE && primitive == VOID)
+				writeText(output, "void");
+			else if (kind == PRIMITIVE && primitive == ULONG)
+				writeText(output, "c_ulong");
+			else if (kind == POINTER)
+				writeText(output, "ptr c_char");
+			else
+				writeText(output, "c_int");
+			return;
+		}
+	}
+	writeText(output, "c_int");
+}
+
+void writeStringById(List<char>* output, WirImageView image, WirStringId id)
+{
+	WirSectionView section;
+	if (!image.findSection(STRINGS, out section))
+		return;
+	const byte[] bytes = section.payload();
+	nuint offset = 0;
+	for (uint i = 1; i <= section.entryCount(); i++)
+	{
+		uint length = readWirsU32(bytes, offset);
+		offset += 4;
+		if (i == id.raw())
+		{
+			for (uint ch = 0; ch < length; ch++)
+				output.add((char)bytes[offset + ch]);
+			return;
+		}
+		offset += length;
+	}
 }
 
 void writeRegReg(List<char>* output, const char[] mnemonic, byte a, byte b)
@@ -410,6 +884,19 @@ const char[] firstWord(const char[] text)
 	return text[..end];
 }
 
+const char[] secondWord(const char[] text)
+{
+	nuint index = 0;
+	while (index < text.length && !isWhitespace(text[index]))
+		index++;
+	while (index < text.length && isWhitespace(text[index]))
+		index++;
+	nuint start = index;
+	while (index < text.length && !isWhitespace(text[index]))
+		index++;
+	return text[start..index];
+}
+
 const char[] wordAfter(const char[] text, const char[] marker)
 {
 	nuint index = 0;
@@ -438,6 +925,34 @@ bool startsWithWord(const char[] text, const char[] word)
 {
 	const char[] first = firstWord(text);
 	return first.compareTo(word, true) == 0;
+}
+
+nuint findChar(const char[] text, char value)
+{
+	for (nuint i = 0; i < text.length; i++)
+	{
+		if (text[i] == value)
+			return i;
+	}
+	return text.length;
+}
+
+nuint findText(const char[] text, const char[] value)
+{
+	if (value.length == 0 || value.length > text.length)
+		return text.length;
+	for (nuint i = 0; i <= text.length - value.length; i++)
+	{
+		bool matched = true;
+		for (nuint j = 0; j < value.length; j++)
+		{
+			if (text[i + j] != value[j])
+				matched = false;
+		}
+		if (matched)
+			return i;
+	}
+	return text.length;
 }
 
 const char[] firstOperand(const char[] text) => operandAt(text, 0).trim();
@@ -492,6 +1007,14 @@ void writeIntText(List<char>* output, int value)
 {
 	char[] text = value.toString();
 	writeText(output, text);
+}
+
+uint readWirsU32(const byte[] bytes, nuint offset)
+{
+	return (uint)bytes[offset]
+		| ((uint)bytes[offset + 1] << 8)
+		| ((uint)bytes[offset + 2] << 16)
+		| ((uint)bytes[offset + 3] << 24);
 }
 
 void writeWirsU32(byte[] bytes, nuint offset, uint value)
