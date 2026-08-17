@@ -142,8 +142,10 @@ Target and binder public names:
 - `WirBoundType`
 - `WirBoundField`
 - `WirBoundConst`
+- `WirBoundImport`
 - `bindWirImage`
 - `findBoundType`
+- `findBoundImport`
 - `boundTypeSize`
 - `boundTypeAlignment`
 - `boundFieldOffset`
@@ -154,13 +156,21 @@ store a borrowed `WirImageView`; runtime APIs take the immutable image and bound
 module separately. This keeps ownership obvious and avoids hiding pointer
 lifetimes inside a by-value result.
 
+Stage 9 native import binding stores logical library and entry names in fixed
+buffers on `WirBoundImport`. This keeps the bound module self-contained enough
+for runtime dispatch while avoiding heap ownership in the binder result.
+
 Runtime public names:
 
 - `WirRuntimeOptions`
 - `WirRuntimeTrap`
 - `WirRuntimeResult`
+- `WirNativeImportCall`
+- `WirNativeImportResolver`
+- `WirRuntimeHost`
 - `WirRuntime`
 - `runWirImage`
+- `runWirImageWithHost`
 - `findWirDebugLine`
 
 The runtime result/trap API is structured and boring: successful execution has
@@ -170,6 +180,14 @@ function-relative PC/debug-line fields where available. `WirRuntime.run` takes
 uses an internal fixed flat64 byte-object store sufficient for globals, rodata,
 locals, field access, raw memory operations, and aggregate call/return tests;
 persistent module-instance state is still Segment 3 work.
+
+Stage 9 adds `WirRuntime.runWithHost` and `runWirImageWithHost` for native
+imports. `WirNativeImportResolver` is a nominal delegate newtype, not an
+interface/class implementation contract and not a `fn` plus explicit context.
+The resolver receives `WirNativeImportCall`, which carries logical library and
+entry names, `cdecl`, up to eight scalar arguments, and a scalar return slot.
+The existing import-free runtime APIs remain valid and report
+`UNRESOLVED_IMPORT` if imported code is called without a host.
 
 CLI public names:
 

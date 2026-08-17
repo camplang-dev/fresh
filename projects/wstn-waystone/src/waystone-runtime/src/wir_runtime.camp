@@ -24,6 +24,23 @@ public struct WirRuntimeResult
 	public bool succeeded() => !this.trapped;
 }
 
+public struct WirNativeImportCall
+{
+	const char[] libraryName;
+	const char[] entryName;
+	WirCallingConvention callingConvention;
+	fixed long[8] arguments;
+	byte argumentCount;
+	long returnValue;
+}
+
+public newtype delegate bool WirNativeImportResolver(WirNativeImportCall* call);
+
+public struct WirRuntimeHost
+{
+	WirNativeImportResolver nativeImportResolver;
+}
+
 struct WirRuntimeFunction
 {
 	WirFunctionId id;
@@ -63,6 +80,19 @@ public struct WirRuntime
 		result.returnValue = executeFunction(&context, image, module, (WirFunctionId)entry, maxDepth, null, 0, &result);
 		return result;
 	}
+
+	public WirRuntimeResult runWithHost(WirImageView image, WirBoundModule module, WirRuntimeOptions options, WirRuntimeHost host)
+	{
+		WirRuntimeResult result = default;
+		uint entry = options.entryFunctionId == 0 ? 1 : options.entryFunctionId;
+		uint maxDepth = options.maxCallDepth == 0 ? 64 : options.maxCallDepth;
+		WirRuntimeContext context = default;
+		initializeRuntimeContext(&context, image, module, &result);
+		if (result.trapped)
+			return result;
+		result.returnValue = executeFunctionWithHost(&context, image, module, host, (WirFunctionId)entry, maxDepth, null, 0, &result);
+		return result;
+	}
 }
 
 public WirRuntimeResult runWirImage(const byte[] bytes, WirTarget target, WirRuntimeOptions options)
@@ -95,7 +125,47 @@ public WirRuntimeResult runWirImage(const byte[] bytes, WirTarget target, WirRun
 	return runtime.run(read.image, bound.module, options);
 }
 
+public WirRuntimeResult runWirImageWithHost(const byte[] bytes, WirTarget target, WirRuntimeOptions options, WirRuntimeHost host)
+{
+	WirReadResult read = readWirImage(bytes);
+	WirRuntimeResult result = default;
+	if (!read.succeeded())
+	{
+		result.trapped = true;
+		result.trap = { read.code, (WirFunctionId)0, 0, 0, 0 };
+		return result;
+	}
+	WirVerifier verifier = default;
+	WirVerifyResult verified = verifier.verifyImage(read.image);
+	if (!verified.succeeded())
+	{
+		result.trapped = true;
+		result.trap = { verified.diagnostics.firstErrorCode(), (WirFunctionId)0, 0, 0, 0 };
+		return result;
+	}
+	WirBinder binder = default;
+	WirBindResult bound = binder.bind(read.image, target, { true });
+	if (!bound.succeeded())
+	{
+		result.trapped = true;
+		result.trap = { bound.diagnostics.firstErrorCode(), (WirFunctionId)0, 0, 0, 0 };
+		return result;
+	}
+	WirRuntime runtime = default;
+	return runtime.runWithHost(read.image, bound.module, options, host);
+}
+
 long executeFunction(WirRuntimeContext* context, WirImageView image, WirBoundModule module, WirFunctionId functionId, uint depthRemaining, long* incoming, byte incomingCount, WirRuntimeResult* result)
+{
+	return executeFunctionCore(context, image, module, null, functionId, depthRemaining, incoming, incomingCount, result);
+}
+
+long executeFunctionWithHost(WirRuntimeContext* context, WirImageView image, WirBoundModule module, WirRuntimeHost host, WirFunctionId functionId, uint depthRemaining, long* incoming, byte incomingCount, WirRuntimeResult* result)
+{
+	return executeFunctionCore(context, image, module, &host, functionId, depthRemaining, incoming, incomingCount, result);
+}
+
+long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoundModule module, WirRuntimeHost* host, WirFunctionId functionId, uint depthRemaining, long* incoming, byte incomingCount, WirRuntimeResult* result)
 {
 	if (depthRemaining == 0)
 	{
@@ -310,7 +380,13 @@ long executeFunction(WirRuntimeContext* context, WirImageView image, WirBoundMod
 		}
 		else if (opcode == (byte)WirOpcode.CALL_D)
 		{
-			long value = executeFunction(context, image, module, (WirFunctionId)(uint)instruction.b(), depthRemaining - 1, &registers[0], 16, result);
+			WirFunctionId targetFunction = (WirFunctionId)(uint)instruction.b();
+			long value = 0;
+			WirBoundImport import;
+			if (findBoundImport(module, targetFunction, out import))
+				value = executeNativeImport(image, module, host, import, (WirCallsiteId)(uint)instruction.c(), registers, result, functionId, pc);
+			else
+				value = executeFunctionCore(context, image, module, host, targetFunction, depthRemaining - 1, &registers[0], 16, result);
 			registers[instruction.a()] = value;
 			pc++;
 		}
@@ -369,6 +445,66 @@ void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, Wi
 		context.rodataAddresses[1] = address;
 		copyBytesToRuntime(context, address, rodataSection.payload(), result);
 	}
+}
+
+long executeNativeImport(WirImageView image, WirBoundModule module, WirRuntimeHost* host, WirBoundImport import, WirCallsiteId callsite, long[] registers, WirRuntimeResult* result, WirFunctionId caller, uint pc)
+{
+	if (host == null)
+	{
+		trapRuntime(result, image, UNRESOLVED_IMPORT, caller, pc);
+		return 0;
+	}
+	if (callsite.raw() == 0)
+	{
+		trapRuntime(result, image, UNRESOLVED_IMPORT, caller, pc);
+		return 0;
+	}
+	byte firstArgumentRegister = 0;
+	byte argumentCount = 0;
+	if (!findRuntimeCallsite(image, callsite, out firstArgumentRegister, out argumentCount))
+	{
+		trapRuntime(result, image, UNRESOLVED_IMPORT, caller, pc);
+		return 0;
+	}
+	if (argumentCount > 8)
+	{
+		trapRuntime(result, image, UNSUPPORTED_NATIVE_SIGNATURE, caller, pc);
+		return 0;
+	}
+	WirNativeImportCall nativeCall = default;
+	nativeCall.libraryName = import.libraryName();
+	nativeCall.entryName = import.entryName();
+	nativeCall.callingConvention = import.callingConvention;
+	nativeCall.argumentCount = argumentCount;
+	for (byte argument = 0; argument < argumentCount; argument++)
+		nativeCall.arguments[argument] = registers[firstArgumentRegister + argument];
+	if (!host.nativeImportResolver(&nativeCall))
+	{
+		trapRuntime(result, image, UNRESOLVED_IMPORT, caller, pc);
+		return 0;
+	}
+	return nativeCall.returnValue;
+}
+
+bool findRuntimeCallsite(WirImageView image, WirCallsiteId callsite, out byte firstArgumentRegister, out byte argumentCount)
+{
+	firstArgumentRegister = 0;
+	argumentCount = 0;
+	WirSectionView section;
+	if (!image.findSection(CALLSITES, out section))
+		return false;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_CALLSITE_RECORD_SIZE;
+		if (readRuntimeU32(bytes, offset) == callsite.raw())
+		{
+			firstArgumentRegister = bytes[offset + 8];
+			argumentCount = bytes[offset + 9];
+			return true;
+		}
+	}
+	return false;
 }
 
 void allocateLocalObjects(WirRuntimeContext* context, WirImageView image, WirBoundModule module, WirFunctionId function, long[] localAddresses, WirRuntimeResult* result)
