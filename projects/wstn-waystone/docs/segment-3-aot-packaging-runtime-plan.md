@@ -83,6 +83,10 @@ At the end of Segment 3:
   typed thunks.
 - WIR-to-WIR imports/exports have a stable first schema and manual binding path,
   even if automatic dependency discovery is deferred.
+- Native callbacks into interpreted WIR are specified around callback signature
+  descriptors and ABI thunk capabilities. Plain `waystone run` uses a
+  build-time fixed thunk catalog; packaged interpreter artifacts and AOT output
+  generate or include only the callback shapes they need.
 - The C99 producer supports a practical subset large enough for meaningful real
   C library slices.
 - Full VM-level varargs support exists, and native variadic imports are handled
@@ -217,6 +221,9 @@ Implementation order:
   - Function return type and parameter count continue to live on the function
     record for Stage 9. Argument type details come from callsite/register type
     metadata until a richer function type table is needed.
+  - Callback/export records must preserve enough signature and calling-class
+    information for a runtime, package tool, or AOT compiler to decide whether a
+    native callback entry point can be supplied.
 4. Make `CALL.D` callsite-aware.
   - Keep operand `A` as destination register and operand `B` as function id.
   - Use operand `C` as optional callsite id for Stage 9+ calls.
@@ -254,6 +261,9 @@ Implementation order:
   - For Stage 9, implement typed native thunks for scalar integer and pointer
     arguments/returns first. Struct returns, callbacks, floating-point, and
     generic variadic native calls come after the scalar path is correct.
+  - Record the callback capability model even if full callback execution lands
+    in Stage 12: supported calling conventions, maximum parameter count,
+    supported parameter/return classes, and unsupported-shape diagnostics.
 8. Extend `waystone-cli`.
   - Keep the CLI thin: filesystem IO, argument parsing, import search policy,
     exit codes.
@@ -284,7 +294,27 @@ Implementation order:
     intrinsics/runtime operations over a VM varargs area.
   - Native variadic imports must use ABI-aware thunks. Do not pass the VM
     varargs area as if it were a native `va_list`.
-12. Add corpus and differential tests.
+12. Specify interpreted callback/export behavior.
+  - Native callbacks into interpreted WIR require native entry stubs whose
+    signatures match the callback ABI exactly. A universal `void*`-parameter
+    thunk is not valid.
+  - The generic interpreter deliverable uses a build-time fixed thunk catalog
+    for impromptu `waystone run` scenarios. The catalog should be configurable
+    when building the interpreter artifact: maximum parameter count, supported
+    parameter/return classes, and supported calling conventions.
+  - A catalog covering common scalar/pointer/floating callback signatures up to
+    roughly eight parameters is the expected starting point if size remains
+    reasonable.
+  - Binding/loading/package validation must reject callback shapes that the
+    selected runtime artifact cannot support.
+  - When Waystone generates an artifact for a specific WIR image, such as an
+    interpreted executable/shared-library stub or AOT native output, generate or
+    include only the callback thunks required by that image.
+  - If a raw function pointer is passed to native code in a way that hides the
+    required signature/calling convention from the runtime or package tool, that
+    use must be rejected at build/bind time unless the selected artifact's
+    generic catalog covers it.
+13. Add corpus and differential tests.
   - Start with small defined C programs and WIRS import fixtures.
   - Then add a zlib checksum-oriented slice as the first real-C corpus target.
   - Use an external C compiler only as an optional behavioral oracle.
@@ -327,6 +357,8 @@ producer; runtime hosts may remap it through policy.
 - [ ] Imported scalar integer/pointer functions can be called from interpreted WIR through typed thunks.
 - [ ] Missing or incompatible imports produce binding diagnostics rather than runtime crashes.
 - [ ] WIR-to-WIR import/export schema is present and documented, with at least manual binding tests or precise deferral of executable cross-module calls.
+- [ ] Callback/export signature descriptors and artifact capability checks are documented.
+- [ ] Unsupported callback shapes produce binding/package diagnostics for the selected runtime artifact.
 - [ ] C frontend supports the selected practical C99 subset for the first corpus.
 - [ ] C frontend emits ordinary import records for selected external C runtime/library calls.
 - [ ] Full VM varargs descriptors and runtime support work for interpreted execution.
@@ -363,18 +395,28 @@ producer; runtime hosts may remap it through policy.
 6. First native import signatures.
   - Decision: scalar integer and pointer arguments/returns first. Floating,
     structs, callbacks, and native variadic imports follow after the scalar path.
-7. WIR-to-WIR dependency identity.
+7. Native callbacks into interpreted WIR.
+  - Decision: no runtime native code generation in the interpreter. The generic
+    interpreter uses a build-time fixed thunk catalog. Packaged interpreter
+    artifacts and AOT outputs may generate exact native callback stubs for the
+    WIR image being built.
+8. Callback capability validation.
+  - Decision: the selected runtime/artifact declares supported callback calling
+    conventions, maximum parameter count, parameter/return classes, and
+    aggregate support. Binding or packaging rejects WIR that requires unsupported
+    callback shapes.
+9. WIR-to-WIR dependency identity.
   - Decision: logical module name plus exported symbol name first. Module UUID
     and content-hash constraints are added when reproducibility requires them.
-8. Dynamic library loading policy.
+10. Dynamic library loading policy.
   - Decision: the WIR image stores declared library names and requirements, not
     local paths or handles. Runtime hosts may remap library names and search
     paths by policy. CLI flags for that policy require command-line API review.
-9. Runtime API ownership.
+11. Runtime API ownership.
   - Decision: introduce an explicit runtime host/module shape for imports and
     persistent state rather than expanding `runWirImage` into a hidden global
     loader. The convenience wrapper may remain for import-free programs.
-10. Undefined behavior in frontend tests.
+12. Undefined behavior in frontend tests.
   - Decision: differential tests use defined C programs only. Checked-runtime
     UB diagnostics are Stage 12 work unless needed earlier for safety.
 
@@ -604,6 +646,9 @@ Implementation order:
   - Shared-library export stubs follow after executable packaging works.
   - Import/export symbol policy is the Stage 9 symbol model, not a separate
     packaging-only mechanism.
+  - Packaged interpreter artifacts may generate or include exact callback entry
+    stubs for the WIR image being packaged instead of relying only on the
+    generic interpreter thunk catalog.
 3. End-of-segment deliverable artifacts.
   - `bin/waystone`: command-line frontend for assemble, disassemble, verify, and
     run. It may expose only the implemented subset, but each command must call
@@ -645,7 +690,20 @@ Implementation order:
     lifetime are ready.
   - Precisely document remaining work if either checked memory shadowing or hot
     replacement is deferred.
-8. Documentation stabilization.
+8. Callback/export support.
+  - Build the generic interpreter callback thunk catalog as a compile-time
+    artifact option, not runtime code generation.
+  - Provide build knobs for catalog shape: maximum parameter count, supported
+    parameter/return classes, supported calling conventions, and whether
+    aggregate parameters/returns are included.
+  - Make `waystone run` reject callback shapes outside the catalog selected for
+    that interpreter build.
+  - Make packaged interpreter and AOT flows generate or include exact stubs for
+    known callback signatures when possible.
+  - Keep callback trap/error policy explicit: callbacks cannot throw through C
+    frames, so traps must become configured default returns, stored last-error
+    state, aborts, or another documented policy.
+9. Documentation stabilization.
   - Public APIs.
   - Command-line APIs.
   - Binary format subset.
@@ -675,6 +733,9 @@ Spec references:
 - [ ] `bin/waystone-c99` can compile supported C input to `.wir`.
 - [ ] `bin/waystone-aot` can produce a native image, executable or shared library, from `.wir` for the supported AOT subset.
 - [ ] `bin/` contains a `waystone` shared library exposing non-C99 public APIs, including emitter, verification, and execution APIs.
+- [ ] Generic interpreter callback thunk catalog is implemented or precisely deferred with documented build options and limitations.
+- [ ] `waystone run` rejects callback shapes unsupported by its selected thunk catalog.
+- [ ] Packaged interpreter/AOT artifact flow can generate or include exact callback stubs for known callback signatures, or the remaining work is explicitly scoped.
 - [ ] Packaging tool can produce a self-contained interpreted executable for selected targets.
 - [ ] Shared-library export stub scope is implemented or precisely deferred with documentation.
 - [ ] Native executable CLI entry points are implemented for `waystone`, `waystone-c99`, and `waystone-aot`, or any platform limitation is precisely documented.
@@ -717,25 +778,36 @@ Spec references:
 6. Build script output location.
   - Decision: ignored repository `bin/`. The script cleans stale artifacts
     before rebuilding and leaves `bin/` uncommitted.
-7. Hot replacement priority relative to checked memory shadowing.
+7. Generic interpreter callback catalog.
+  - Decision: no runtime native code generation. The interpreter artifact may be
+    built with a fixed callback thunk catalog. The catalog is configurable by
+    maximum parameter count, supported parameter/return classes, and supported
+    calling conventions. A broad catalog up to about eight parameters is the
+    expected default if size remains acceptable.
+8. Artifact-specific callback stubs.
+  - Decision: when producing a self-contained interpreter artifact or AOT native
+    image, generate or include exact callback stubs for the WIR's known callback
+    signatures where possible. Reject hidden or unsupported callback shapes at
+    build/bind time.
+9. Hot replacement priority relative to checked memory shadowing.
   - Decision: implement whichever is unblocked by the runtime module-instance
     shape first. If both are unblocked, hot replacement comes first because
     stable slots are already part of the import/export model.
-8. Runtime memory representation for checked mode.
+10. Runtime memory representation for checked mode.
   - Decision: object-handle/shadow-friendly mode separate from fastest flat64
     mode.
-9. Persistent binding cache.
+11. Persistent binding cache.
   - Decision: profile first. Implement only if startup binding cost matters.
-10. Direct Camp-to-WIR backend.
+12. Direct Camp-to-WIR backend.
   - Decision: no. Explicitly defer to future phase 13+ and self-compiling Camp
     work.
-11. Metadata cache ownership.
+13. Metadata cache ownership.
   - Decision: compute caches during bind/load and keep them behind bound
     module/runtime internals unless a public inspection API needs them.
-12. Writer optimization direction.
+14. Writer optimization direction.
   - Decision: keep the low-level writer simple. Add direct/final-buffer section
     writing only after measurement.
-13. Segment 3 benchmark corpus.
+15. Segment 3 benchmark corpus.
   - Decision: use the Stage 9 curated C corpus for bind, emit, interpret,
     disassemble, and AOT measurements so performance work follows real pressure.
 
