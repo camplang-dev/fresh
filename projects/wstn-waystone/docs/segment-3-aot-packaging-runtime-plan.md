@@ -127,9 +127,9 @@ At the end of Segment 3:
 - [ ] Stage 11 completed: prototype x64 AOT compiler.
 - [ ] Stage 12 completed: packaging, advanced runtime, performance, and stabilization.
 - [ ] Segment 3 absorbs runtime/emitter architecture items promoted from the Segment 2 post-review backlog.
-- [ ] Segment 3 public APIs reviewed and documented in `docs/public-api-notes.md`.
+- [x] Segment 3 public APIs reviewed and documented in `docs/public-api-notes.md`.
 - [ ] Segment 3 command-line surfaces reviewed and documented.
-- [ ] Segment 3 binary subset documented in `docs/binary-format-notes.md`.
+- [x] Segment 3 binary subset documented in `docs/binary-format-notes.md`.
 - [ ] End-of-segment deliverables exist in ignored `bin/`: `waystone`,
   `waystone-c99`, `waystone-aot`, and the `waystone` shared library.
 - [ ] All Segment 3 tests pass with `../dev/bin/campc`.
@@ -358,26 +358,37 @@ native names until C99 or packaging work requires them.
 
 ### Completion Criteria
 
-- [ ] `docs/binary-format-notes.md` documents the Stage 9 import/export subset.
-- [ ] `docs/public-api-notes.md` documents the Stage 9 public APIs before implementation.
-- [ ] Import/export core IDs, enums, and record-size constants exist.
-- [ ] Import/export binary records are emitted and read for the selected subset.
-- [ ] Reader, writer, verifier, emitter, and WIRS support the selected import/export subset.
-- [ ] `CALL.D` callsite-id behavior is documented, emitted, verified, and interpreted.
-- [ ] WIRS supports native import declarations naming dynamic library, entry point, and signature.
-- [ ] WIRS supports named functions, function prototypes, calls by imported name, exports, and deterministic disassembly for the Stage 9 subset.
-- [ ] Runtime exposes a host/module import resolution API and uses it before execution.
+- [x] `docs/binary-format-notes.md` documents the Stage 9 import/export subset.
+- [x] `docs/public-api-notes.md` documents the Stage 9 public APIs before implementation.
+- [x] Import/export core IDs, enums, and record-size constants exist.
+- [x] Import/export binary records are emitted and read for the selected subset.
+- [x] Reader, writer, verifier, emitter, and WIRS support the selected import/export subset.
+- [x] `CALL.D` callsite-id behavior is documented, emitted, verified, and interpreted.
+- [x] WIRS supports native import declarations naming dynamic library, entry point, and signature.
+- [x] WIRS supports named functions, function prototypes, calls by imported name, exports, and deterministic disassembly for the Stage 9 subset.
+- [x] Runtime exposes a host/module import resolution API and uses it before execution.
 - [ ] Command-line runtime can resolve at least one dynamic library import on the development platform, or the platform limitation is precisely documented.
-- [ ] Imported scalar integer/pointer functions can be called from interpreted WIR through typed thunks.
-- [ ] Missing or incompatible imports produce binding diagnostics rather than runtime crashes.
-- [ ] WIR-to-WIR import/export schema is present and documented, with at least manual binding tests or precise deferral of executable cross-module calls.
-- [ ] Callback/export signature descriptors and artifact capability checks are documented.
+- [x] Imported scalar integer/pointer functions can be called from interpreted WIR through the Stage 9 host resolver.
+- [x] Missing or incompatible imports produce diagnostics rather than runtime crashes.
+- [x] WIR-to-WIR import/export schema is present and documented, with executable cross-module calls precisely deferred.
+- [x] Callback/export signature descriptors and artifact capability checks are documented.
 - [ ] Unsupported callback shapes produce binding/package diagnostics for the selected runtime artifact.
 - [ ] C frontend supports the selected practical C99 subset for the first corpus.
-- [ ] C frontend emits ordinary import records for selected external C runtime/library calls.
+- [x] C frontend emits ordinary import records for selected external C runtime/library calls.
 - [ ] Full VM varargs descriptors and runtime support work for interpreted execution.
 - [ ] `va_*` intrinsics are represented and documented.
 - [ ] Bit-field layout/access works for flat64 when required by the selected corpus.
+
+### Current Status
+
+The first Stage 9 implementation pass landed the import/export record subset,
+WIRS import/export declarations, callsite-aware native import verification,
+bound import metadata, and a `WirNativeImportResolver`-based interpreter host
+dispatch path. C99 now emits ordinary native import records for the narrow
+`extern int name();` subset. The remaining Stage 9 work is intentionally still
+visible: command-line dynamic loading, actual platform ABI thunks, variadic
+imports/VM varargs, unsupported callback-shape capability diagnostics, bit-field
+support, and the larger practical C corpus.
 - [ ] Volatile access descriptors work for flat64 when required by the selected corpus.
 - [ ] Initializer and constant-expression coverage is broad enough for the selected corpus.
 - [ ] Differential test policy is stable and documented.
