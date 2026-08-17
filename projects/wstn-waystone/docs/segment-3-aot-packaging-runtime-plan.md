@@ -93,6 +93,18 @@ At the end of Segment 3:
   and preserves Stage 9 import records as native symbols or linker stubs.
 - Packaging tools can attach WIR to startup stubs and begin shared-library
   export stub work.
+- A `waystone` executable is available for the functionality implemented so far:
+  at minimum assemble `.wirs`, disassemble `.wir`, verify `.wir`, and execute
+  `.wir`.
+- A `waystone-c99` executable is available for compiling the supported C subset
+  to `.wir`.
+- A `waystone` shared library is available for the non-C99 public APIs,
+  including emitter, reader, writer, verifier, binder, runtime, WIRS, target,
+  and AOT surfaces that are ready to expose.
+- A `waystone-aot` executable is available for producing a native image,
+  executable or shared library, from `.wir` for the supported AOT subset.
+- A local build script/process places these deliverables into an ignored
+  repository `bin/` directory so the tools can be added to `PATH` easily.
 - Runtime diagnostics, debugging hooks, profiling, and performance behavior are
   materially stronger than the Segment 2 interpreter.
 - Runtime module-instance state, bound metadata caches, and hot-path lookup
@@ -114,6 +126,8 @@ At the end of Segment 3:
 - [ ] Segment 3 public APIs reviewed and documented in `docs/public-api-notes.md`.
 - [ ] Segment 3 command-line surfaces reviewed and documented.
 - [ ] Segment 3 binary subset documented in `docs/binary-format-notes.md`.
+- [ ] End-of-segment deliverables exist in ignored `bin/`: `waystone`,
+  `waystone-c99`, `waystone-aot`, and the `waystone` shared library.
 - [ ] All Segment 3 tests pass with `../dev/bin/campc`.
 - [ ] No unresolved Segment 3 compiler workarounds remain, or each remaining workaround is documented here and in `../dev/tests/OutstandingBugs.md`.
 - [ ] Segment 3 plan frozen after completion.
@@ -162,6 +176,8 @@ done
 - Stage 11 adds `src/waystone-aot`.
 - Stage 12 adds `src/waystone-pack` unless packaging clearly belongs inside
   `waystone-cli` after API review.
+- Stage 12 adds tracked build tooling, likely under `tools/` or `scripts/`, for
+  producing the ignored `bin/` deliverables.
 - Do not add a separate linker package in Stage 9 unless WIR-to-WIR binding
   needs independent ownership. Prefer extending `waystone-bind`,
   `waystone-runtime`, and `waystone-cli` first.
@@ -500,7 +516,14 @@ Implementation order:
   - Stage 9 native imports become external symbol references or documented
     stubs in assembly output.
   - Unsupported import signatures produce AOT diagnostics.
-7. Test against interpreter.
+7. Keep the eventual `waystone-aot` executable in view.
+  - The Stage 11 library API should be shaped so a thin command-line wrapper can
+    read `.wir`, run verify/bind, invoke AOT, and write a native image in Stage
+    12.
+  - If Stage 11 cannot produce a linked native image yet, it must still preserve
+    enough assembly/object/linker metadata for Stage 12 to add that wrapper
+    without redesigning the AOT package.
+8. Test against interpreter.
   - Use WIR fixtures and C99-produced programs from Stage 9.
   - Golden assembly tests are acceptable for backend details; behavioral tests
     compare interpreter and AOT only once execution/linking is available.
@@ -522,6 +545,7 @@ Spec references:
 - [ ] x64 assembly output works for scalar arithmetic, branches, returns, and direct calls.
 - [ ] Native ABI lowering does not assume Waystone call-base registers are native argument registers.
 - [ ] Imported scalar functions lower to native symbol references or documented linker stubs.
+- [ ] AOT API is suitable for a `waystone-aot` executable wrapper without redesign.
 - [ ] Interpreter-vs-AOT tests pass for selected programs when executable linking is available.
 - [ ] Golden assembly tests cover the non-executable backend subset.
 - [ ] Object/linker path is documented as implemented or deferred.
@@ -574,29 +598,46 @@ Implementation order:
     during load/bind.
 2. Packaging tools.
   - Add `waystone-pack` unless CLI review selects another ownership boundary.
-  - First artifact is a self-contained interpreted executable stub.
+  - First artifact is a local deliverable build process that writes tools and
+    libraries into ignored `bin/`.
+  - Then produce a self-contained interpreted executable stub.
   - Shared-library export stubs follow after executable packaging works.
   - Import/export symbol policy is the Stage 9 symbol model, not a separate
     packaging-only mechanism.
-3. CLI completion.
-  - Add native executable `main` only when it no longer conflicts with test
-    harness behavior.
+3. End-of-segment deliverable artifacts.
+  - `bin/waystone`: command-line frontend for assemble, disassemble, verify, and
+    run. It may expose only the implemented subset, but each command must call
+    the same library APIs used by tests.
+  - `bin/waystone-c99`: command-line frontend for compiling supported C input to
+    `.wir`. It must not pull the C99 compiler into the `waystone` shared
+    library.
+  - `bin/waystone-aot`: command-line frontend for producing a native image,
+    executable or shared library, from `.wir` for the supported AOT subset.
+  - `bin/<waystone shared library>`: shared library exposing non-C99 Waystone
+    APIs, including emitter, verification, and execution surfaces. Exact file
+    extension is platform-specific.
+  - The tracked build script should clean stale deliverables before rebuilding
+    and should not rely on committed `bin/` artifacts.
+4. CLI completion.
+  - Add native executable `main` for `waystone`, `waystone-c99`, and
+    `waystone-aot`, while keeping test harness behavior isolated.
   - Review and document command surfaces for assemble, disassemble, verify, run,
-    package, and possibly aot commands before implementation.
-4. Debugger support.
+    c99 compile, aot compile, package, and any shared-library options before
+    implementation.
+5. Debugger support.
   - Add breakpoints and stepping without rewriting canonical instruction bytes
     by default.
   - Add local/global inspection through module/runtime object identity.
   - Add stack traces and source line printing using existing and expanded debug
     metadata.
-5. Performance work.
+6. Performance work.
   - Profile realistic Stage 9 C workloads.
   - Measure section lookup, bind/load metadata caching, writer/emitter temporary
     buffer costs, and runtime dispatch hot paths.
   - Optimize only measured bottlenecks.
   - Add direct/streaming writer paths only if temporary section buffers are a
     real problem.
-6. Safety and replacement.
+7. Safety and replacement.
   - Add checked register initialization.
   - Add checked memory shadowing and bounds/lifetime diagnostics if runtime
     memory representation is ready.
@@ -604,7 +645,7 @@ Implementation order:
     lifetime are ready.
   - Precisely document remaining work if either checked memory shadowing or hot
     replacement is deferred.
-7. Documentation stabilization.
+8. Documentation stabilization.
   - Public APIs.
   - Command-line APIs.
   - Binary format subset.
@@ -629,9 +670,14 @@ Spec references:
 
 - [ ] Runtime module/context API owns persistent globals, rodata, imports, and object state.
 - [ ] Function, constant, switch, import, and debug-line lookup tables are precomputed during bind/load and used by runtime hot paths.
+- [ ] Tracked build script/process creates an ignored `bin/` deliverable directory.
+- [ ] `bin/waystone` can assemble `.wirs`, disassemble `.wir`, verify `.wir`, and execute `.wir` for supported subsets.
+- [ ] `bin/waystone-c99` can compile supported C input to `.wir`.
+- [ ] `bin/waystone-aot` can produce a native image, executable or shared library, from `.wir` for the supported AOT subset.
+- [ ] `bin/` contains a `waystone` shared library exposing non-C99 public APIs, including emitter, verification, and execution APIs.
 - [ ] Packaging tool can produce a self-contained interpreted executable for selected targets.
 - [ ] Shared-library export stub scope is implemented or precisely deferred with documentation.
-- [ ] Native executable CLI entry point is implemented or precisely deferred with documented reason.
+- [ ] Native executable CLI entry points are implemented for `waystone`, `waystone-c99`, and `waystone-aot`, or any platform limitation is precisely documented.
 - [ ] Runtime debugger supports breakpoints and stepping without rewriting canonical instruction bytes by default.
 - [ ] Stack traces, source line printing, and local/global inspection work for selected fixtures.
 - [ ] Checked register initialization works.
@@ -653,29 +699,43 @@ Spec references:
     expand heavily, complete packaging/runtime stabilization first and defer hot
     replacement or checked memory shadowing explicitly.
 2. First packaging artifact.
-  - Decision: executable stub first, shared-library stub second.
+  - Decision: local `bin/` deliverable build first, executable stubs next,
+    shared-library export stubs after that.
 3. Stub implementation language and platform.
   - Decision: prefer Camp once exported native `main` is practical; use a
     minimal native C stub only if required by the platform packaging boundary.
-4. Hot replacement priority relative to checked memory shadowing.
+4. Required Segment 3 deliverables.
+  - Decision: by Segment 3 sign-off, produce `waystone`, `waystone-c99`,
+    `waystone-aot`, and a `waystone` shared library into ignored `bin/`. These
+    tools expose the implemented functionality so far and do not need to be
+    feature-complete.
+5. Shared library scope.
+  - Decision: the `waystone` shared library excludes the C99 compiler. It
+    includes non-C99 public APIs that are ready for external use, especially
+    emitter, reader/writer, verifier, binder, runtime, WIRS, target, and AOT
+    APIs.
+6. Build script output location.
+  - Decision: ignored repository `bin/`. The script cleans stale artifacts
+    before rebuilding and leaves `bin/` uncommitted.
+7. Hot replacement priority relative to checked memory shadowing.
   - Decision: implement whichever is unblocked by the runtime module-instance
     shape first. If both are unblocked, hot replacement comes first because
     stable slots are already part of the import/export model.
-5. Runtime memory representation for checked mode.
+8. Runtime memory representation for checked mode.
   - Decision: object-handle/shadow-friendly mode separate from fastest flat64
     mode.
-6. Persistent binding cache.
+9. Persistent binding cache.
   - Decision: profile first. Implement only if startup binding cost matters.
-7. Direct Camp-to-WIR backend.
+10. Direct Camp-to-WIR backend.
   - Decision: no. Explicitly defer to future phase 13+ and self-compiling Camp
     work.
-8. Metadata cache ownership.
+11. Metadata cache ownership.
   - Decision: compute caches during bind/load and keep them behind bound
     module/runtime internals unless a public inspection API needs them.
-9. Writer optimization direction.
+12. Writer optimization direction.
   - Decision: keep the low-level writer simple. Add direct/final-buffer section
     writing only after measurement.
-10. Segment 3 benchmark corpus.
+13. Segment 3 benchmark corpus.
   - Decision: use the Stage 9 curated C corpus for bind, emit, interpret,
     disassemble, and AOT measurements so performance work follows real pressure.
 
