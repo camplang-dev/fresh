@@ -104,6 +104,12 @@ Emitter public names:
 - `WirEmitter`
 - `WirEmitOptions`
 - `WirEmitResult`
+- `WirImportId`
+- `WirExportId`
+- `WirSymbolKind`
+- `WirImportSource`
+- `WirCallingConvention`
+- `WirExportVisibility`
 
 `WirEmitter` is a class, not a struct. It owns large fixed-capacity builder
 tables, maintains current-function state, and would be an unfriendly by-value
@@ -114,6 +120,16 @@ diagnostics. Construction methods use direct verbs such as `addString`,
 `finish`. Segment 2 also exposes `addRodataBytes` as a deliberately small
 single-rodata-object hook for runtime tests and early producers; richer rodata
 objects and symbolic initializer APIs belong to a later emitter pass.
+
+Stage 9 adds import/export builder verbs:
+
+- `addNativeLibraryImport`
+- `addWirModuleImport`
+- `addFunctionExport`
+
+Imports and exports point at ordinary function/global ids. Stage 9 native
+library imports accept `CDECL`; `SYSV`, `WIN64`, and `STDCALL` are reserved
+calling convention names but diagnose as unsupported until implemented.
 
 Target and binder public names:
 

@@ -102,6 +102,8 @@ Implemented fixed record sizes:
 - `LOCAL_OBJECTS`: 16 bytes.
 - `CALLSITES`: 16 bytes.
 - `SWITCHES`: 16 bytes.
+- `IMPORTS`: 32 bytes.
+- `EXPORTS`: 24 bytes.
 - `DEBUG_LINES`: 20 bytes.
 - `CODE`: 4 bytes per instruction.
 
@@ -110,8 +112,60 @@ Emitter canonical order:
 ```text
 STRINGS, TYPES, FIELDS, CONST_LITERALS, CONST_EXPR, CONSTRAINTS,
 RODATA, GLOBALS, FUNCTIONS, REG_TYPES, LOCAL_OBJECTS, CALLSITES, SWITCHES,
-DEBUG_LINES, CODE
+IMPORTS, EXPORTS, DEBUG_LINES, CODE
 ```
+
+## Segment 3 Import/Export Record Subset
+
+Stage 9 begins with fixed-record import/export sections.
+
+`IMPORTS` record, 32 bytes:
+
+```text
+u32 id
+u8  symbol_kind          ; 1 function, 2 global
+u8  source               ; 1 native library, 2 WIR module
+u8  calling_convention   ; 1 cdecl; other reserved values diagnose unsupported
+u8  reserved
+u32 flags
+u32 function_id
+u32 global_id
+u32 library_name_string
+u32 module_name_string
+u32 entry_name_string
+```
+
+`EXPORTS` record, 24 bytes:
+
+```text
+u32 id
+u8  symbol_kind          ; 1 function, 2 global
+u8  visibility           ; 1 public
+u8  reserved0
+u8  reserved1
+u32 flags
+u32 function_id
+u32 global_id
+u32 symbol_name_string
+```
+
+The canonical image stores declared names and requirements. It does not store
+resolved host paths, loaded library handles, process pointers, or generated
+machine code.
+
+Implemented verification:
+
+- fixed `IMPORTS`/`EXPORTS` section shape;
+- supported enum values for symbol kind, import source, export visibility, and
+  `cdecl`;
+- function/string references used by import/export records.
+
+Known deferrals:
+
+- full function signature tables;
+- native import binding and thunk execution;
+- WIR-to-WIR executable dependency binding;
+- callback ABI bridge descriptor records.
 
 Runtime-executed instruction subset:
 
