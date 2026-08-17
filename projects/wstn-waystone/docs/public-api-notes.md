@@ -1,0 +1,33 @@
+# Waystone Public API Notes
+
+Status: living notes for Segment 1.
+
+All Waystone Camp source uses namespace `Wstn`. Package boundaries are expressed
+through build files and source layout, not through namespace nesting. Public type
+and method names must be chosen with their final exported Camp/native symbol
+shape in mind.
+
+## Stage 1 Decisions
+
+1. Packages use hyphenated folder names such as `waystone-core`.
+2. Source namespace is always `Wstn`.
+3. Components are distinguished through type and function prefixes, such as
+   `WirWriter`, `WirInstruction`, or `WirTypeId`.
+4. Use `public` only for declarations needed downstream.
+5. Use `internal` only for declarations shared across files inside a package.
+6. Use no visibility modifier for file-local implementation details.
+7. Do not create header-style source files. Group code by natural ownership and
+   let Camp visibility generate the public interface.
+
+## Initial `waystone-core` Surface
+
+The first public surface is intentionally small:
+
+- `WirOpcode`
+- `WirInstruction`
+- core ID newtypes such as `WirTypeId` and `WirFunctionId`
+- `WirSectionKind`
+- format constants needed by binary reader/writer packages
+- diagnostic severity and code enums
+
+This surface can grow during Segment 1 when a downstream package requires it.
