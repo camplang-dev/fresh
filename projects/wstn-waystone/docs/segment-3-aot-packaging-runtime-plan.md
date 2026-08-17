@@ -515,11 +515,7 @@ initialized local declarations, and simple assignments.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
-- BUG-084: array-returning functions with `thrown` lower call-site hidden
-  parameters in the wrong order. This affects helper APIs that would naturally
-  return owned byte arrays while using a thrown file-error channel. Current
-  workaround: CLI file reads use explicit `bool` plus `out byte[]` and
-  `out IoError` instead of `byte[] ... (thrown IoError)`.
+- None currently.
 
 ## Stage 10: AVR-Like Non-Flat Target And Extension Binding
 
