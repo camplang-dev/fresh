@@ -75,3 +75,21 @@ until the structured model has had more use. `WirDiagnosticList` currently uses
 a small fixed-capacity backing store; this is sufficient for Segment 1 fixtures
 and can grow into an allocated list later without changing the diagnostic field
 shape.
+
+## Stage 4 WIRS Surface
+
+WIRS public names:
+
+- `WirsParser`
+- `WirsParseResult`
+- `WirsAssembler`
+- `WirsAssembleResult`
+- `WirsDisassembler`
+- `WirsDisassembleOptions`
+- `WirsLabelStyle`
+- `WirsSourceFile`
+
+The WIRS library API is in-memory. The assembler accepts borrowed source text
+and returns owned `.wir` bytes on success. The disassembler reads from
+`WirImageView` and returns owned source text. Filesystem IO and command-line
+argument parsing remain deferred to a CLI layer.

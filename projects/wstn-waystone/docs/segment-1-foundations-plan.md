@@ -44,7 +44,7 @@ At the end of Segment 1:
 - [x] Stage 1 completed: repository conventions, package skeleton, core vocabulary, and test policy.
 - [x] Stage 2 completed: binary container reader/writer and golden binary fixtures.
 - [x] Stage 3 completed: structural verifier and diagnostic model.
-- [ ] Stage 4 completed: minimal `.wirs` assembler/disassembler round trip.
+- [x] Stage 4 completed: minimal `.wirs` assembler/disassembler round trip.
 - [ ] Segment 1 public APIs reviewed and documented.
 - [ ] Segment 1 command-line surfaces reviewed and documented.
 - [ ] All Segment 1 tests pass with `../../dev/bin/campc`.
@@ -437,19 +437,19 @@ Initial `.wirs` scope should likely include:
 
 ### Completion Criteria
 
-- [ ] `docs/wirs-syntax.md` describes the implemented Stage 4 syntax.
-- [ ] `waystone-wirs` package builds and has colocated parser/assembler/disassembler tests.
-- [ ] Minimal `.wirs` files assemble into `.wir` bytes.
-- [ ] Assembled `.wir` files pass Stage 3 verification.
-- [ ] Disassembler emits canonical `.wirs` for the implemented subset.
-- [ ] Assemble/disassemble/assemble round trips produce equivalent verified modules.
-- [ ] Label resolution handles forward and backward relative branches.
-- [ ] Syntax diagnostics report line/column and stable diagnostic codes.
-- [ ] If CLI commands are implemented, their API and option names were discussed first and documented in `docs/public-api-notes.md`.
-- [ ] If `ext-argparser` is used, dependency and API usage were checked before coding.
-- [ ] Cross-layer integration tests are minimal and only cover full assemble/verify/disassemble loops.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] `docs/wirs-syntax.md` describes the implemented Stage 4 syntax.
+- [x] `waystone-wirs` package builds and has colocated parser/assembler/disassembler tests.
+- [x] Minimal `.wirs` files assemble into `.wir` bytes.
+- [x] Assembled `.wir` files pass Stage 3 verification.
+- [x] Disassembler emits canonical `.wirs` for the implemented subset.
+- [x] Assemble/disassemble/assemble round trips produce equivalent verified modules.
+- [x] Label resolution handles forward and backward relative branches.
+- [x] Syntax diagnostics report line/column and stable diagnostic codes.
+- [x] If CLI commands are implemented, their API and option names were discussed first and documented in `docs/public-api-notes.md`.
+- [x] If `ext-argparser` is used, dependency and API usage were checked before coding.
+- [x] Cross-layer integration tests are minimal and only cover full assemble/verify/disassemble loops.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
