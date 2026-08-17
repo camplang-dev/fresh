@@ -241,7 +241,11 @@ declarations with `int` fields, no-parameter `int` functions, and no-argument
 direct function calls. Stage 9 adds a narrow `extern int name();` declaration
 subset that emits ordinary `cdecl` native import records against logical library
 `"c"` and callsite-aware `CALL.D` instructions for calls to those prototypes.
-Richer declarators, arguments, headers, and variadic imports are still pending.
+The next Stage 9 slice adds `int` function parameters, calls with up to eight
+integer arguments, parameter references, and signed integer literals. Arguments
+are currently lowered into the runtime's raw `r0..` call window. Richer
+declarators, locals, assignments, pointers, string literals, headers, typed
+callsite metadata, and variadic imports are still pending.
 
 C ABI review notes:
 

@@ -403,7 +403,10 @@ zero-argument `getpid()` and one-argument `labs(c_long)` smoke fixtures. The
 remaining Stage 9 work is intentionally still visible: general command-line
 dynamic loading/remapping, type-preserving callsite metadata, floating/struct
 ABI thunks, variadic imports/VM varargs, unsupported callback-shape capability
-diagnostics, bit-field support, and the larger practical C corpus.
+diagnostics, locals/assignments/pointers/string literals in C99, bit-field
+support, and the larger practical C corpus. The C99 frontend now supports `int`
+function parameters, parameter references, signed integer literals, and calls
+with up to eight integer arguments.
 - [ ] Volatile access descriptors work for flat64 when required by the selected corpus.
 - [ ] Initializer and constant-expression coverage is broad enough for the selected corpus.
 - [ ] Differential test policy is stable and documented.
