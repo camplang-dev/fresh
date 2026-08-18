@@ -120,13 +120,13 @@ Minimum libpng smoke workload:
 
 | Area | Status | Stage | Notes |
 | --- | --- | --- | --- |
-| direct scalar WIR calls | Implemented | 25 | Needs typed callsite completion. |
-| native scalar imports | Partial | 25, 26 | Current `cdecl` scalar resolver exists. |
-| native variadic import records | Partial | 25 | Current flag is preserved, but VM/native variadic semantics are incomplete. |
-| function pointers | Not Started | 25 | Required for callbacks and tables. |
-| aggregate arguments/results | Partial | 25 | Object copy exists; full call boundary behavior does not. |
-| VM varargs and `va_list` | Not Started | 25 | Required for C variadic functions. |
-| floating point execution | Partial | 24 | Runtime supports `FADD`/`FSUB`/`FMUL`/`FDIV`/`FNEG`, FP comparisons, integer/float conversions, and width-aware memory loads/stores. Native FP argument/result execution is carried by Stage 25 typed-call work. |
+| direct scalar WIR calls | Implemented | 25 | C99 now emits callsite descriptors for direct calls; runtime still accepts legacy descriptor-less direct calls. |
+| native scalar imports | Partial | 25, 26 | Current `cdecl` resolver supports scalar/pointer/floating argument payloads through typed callsites; broader libc policy is Stage 26. |
+| native variadic import records | Partial | 25 | Variadic flags are preserved and selected printf-style string/integer/floating resolver shapes execute; true host ABI variadic thunks remain packaging/runtime bridge work. |
+| function pointers | Partial | 25 | Function decay/address, simple local function-pointer declarators, storage, comparison, and indirect calls are implemented. Function-pointer arrays/tables need broader declarator/initializer coverage. |
+| aggregate arguments/results | Implemented | 25 | Current flat64 aggregate by-value parameters are copied into callee-owned storage; aggregate returns can be copied by callers. |
+| VM varargs and `va_list` | Partial | 25 | `va_start`, sequential `va_arg`, `va_copy`, and `va_end` execute for the current C99 lowering over contiguous VM argument registers. |
+| floating point execution | Implemented | 25 | Runtime supports `FADD`/`FSUB`/`FMUL`/`FDIV`/`FNEG`, FP comparisons, integer/float conversions, width-aware memory loads/stores, and native FP argument/result payloads through the resolver API. |
 | heap allocation | Not Started | 26 | Needed for hosted library support. |
 | memory/string functions | Partial | 26 | Raw memory WIR ops exist; libc surface is incomplete. |
 | formatted output | Not Started | 25, 26 | `printf`-class support is required for practical tests. |

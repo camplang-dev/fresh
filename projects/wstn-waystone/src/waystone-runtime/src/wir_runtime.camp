@@ -94,6 +94,7 @@ public struct WirRuntimeCallsite
 	WirCallsiteId id;
 	byte firstArgumentRegister;
 	byte argumentCount;
+	WirTypeId returnType;
 }
 
 public struct WirRuntimeSwitchCase
@@ -475,6 +476,9 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		fixed ulong[64] stackMarkMemory = default;
 		fixed bool[64] stackMarkInitialized = default;
 		allocateLocalObjects(context, image, module, functionId, localAddresses, result);
+	if (result.trapped)
+		return 0;
+	copyAggregateParameters(context, image, module, functionId, registers, result);
 	if (result.trapped)
 		return 0;
 	uint pc = 0;
@@ -933,6 +937,34 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
+		else if (opcode == (byte)WirOpcode.CALL_I)
+		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
+			WirFunctionId targetFunction = (WirFunctionId)(uint)registers[instruction.b()];
+			if (targetFunction.isNone())
+			{
+				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
+				return 0;
+			}
+			if (!runtimeIndirectCallCompatible(image, targetFunction, (WirCallsiteId)(uint)instruction.c()))
+			{
+				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
+				return 0;
+			}
+			long value = 0;
+			WirBoundImport import;
+			if (findBoundImport(*module, targetFunction, out import))
+				value = executeNativeImport(image, loaded, module, host, import, (WirCallsiteId)(uint)instruction.c(), registers, result, functionId, pc);
+			else
+				value = executeFunctionCore(context, image, module, loaded, host, targetFunction, depthRemaining - 1, &registers[0], 16, result);
+			if (result.trapped)
+				return 0;
+			registers[instruction.a()] = value;
+			floatRegisters[instruction.a()] = runtimeBitsToDouble((ulong)value);
+			registerInitialized[instruction.a()] = true;
+			pc++;
+		}
 		else if (opcode == (byte)WirOpcode.RET)
 		{
 			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
@@ -1082,6 +1114,99 @@ bool findRuntimeCallsite(WirImageView image, WirCallsiteId callsite, out byte fi
 		}
 	}
 	return false;
+}
+
+bool findRuntimeCallsiteReturnType(WirImageView image, WirCallsiteId callsite, out WirTypeId returnType)
+{
+	returnType = (WirTypeId)0;
+	WirSectionView section;
+	if (!image.findSection(CALLSITES, out section))
+		return false;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_CALLSITE_RECORD_SIZE;
+		if (readRuntimeU32(bytes, offset) == callsite.raw())
+		{
+			returnType = (WirTypeId)readRuntimeU32(bytes, offset + 12);
+			return true;
+		}
+	}
+	return false;
+}
+
+bool findRuntimeFunctionSignature(WirImageView image, WirFunctionId function, out byte parameterCount, out uint flags, out WirTypeId returnType, WirTypeId[] parameterTypes)
+{
+	parameterCount = 0;
+	flags = 0;
+	returnType = (WirTypeId)0;
+	WirSectionView section;
+	if (!image.findSection(FUNCTION_SIGNATURES, out section))
+		return false;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_SIGNATURE_RECORD_SIZE;
+		if (readRuntimeU32(bytes, offset) != function.raw())
+			continue;
+		returnType = (WirTypeId)readRuntimeU32(bytes, offset + 4);
+		parameterCount = bytes[offset + 8];
+		flags = readRuntimeU32(bytes, offset + 12);
+		for (byte parameter = 0; parameter < parameterCount && parameter < 16; parameter++)
+			parameterTypes[parameter] = (WirTypeId)readRuntimeU32(bytes, offset + 16 + ((nuint)parameter * 4));
+		return true;
+	}
+	return false;
+}
+
+bool runtimeIndirectCallCompatible(WirImageView image, WirFunctionId target, WirCallsiteId callsite)
+{
+	byte firstArgumentRegister = 0;
+	byte callsiteArgumentCount = 0;
+	if (!findRuntimeCallsite(image, callsite, out firstArgumentRegister, out callsiteArgumentCount))
+		return false;
+	_ = firstArgumentRegister;
+	WirTypeId callsiteReturnType = (WirTypeId)0;
+	if (!findRuntimeCallsiteReturnType(image, callsite, out callsiteReturnType))
+		return false;
+	fixed WirTypeId[16] parameterTypes = default;
+	byte targetParameterCount = 0;
+	uint flags = 0;
+	WirTypeId targetReturnType = (WirTypeId)0;
+	if (!findRuntimeFunctionSignature(image, target, out targetParameterCount, out flags, out targetReturnType, parameterTypes[..]))
+		return false;
+	if ((flags & WIR_IMPORT_FLAG_VARIADIC) == 0 && callsiteArgumentCount != targetParameterCount)
+		return false;
+	if ((flags & WIR_IMPORT_FLAG_VARIADIC) != 0 && callsiteArgumentCount < targetParameterCount)
+		return false;
+	return callsiteReturnType.raw() == targetReturnType.raw();
+}
+
+void copyAggregateParameters(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirFunctionId function, long[] registers, WirRuntimeResult* result)
+{
+	fixed WirTypeId[16] parameterTypes = default;
+	byte parameterCount = 0;
+	uint flags = 0;
+	WirTypeId returnType = (WirTypeId)0;
+	if (!findRuntimeFunctionSignature(image, function, out parameterCount, out flags, out returnType, parameterTypes[..]))
+		return;
+	_ = flags;
+	_ = returnType;
+	for (byte parameter = 0; parameter < parameterCount; parameter++)
+	{
+		WirBoundType parameterType;
+		if (!findBoundType(*module, parameterTypes[parameter], out parameterType))
+			continue;
+		if (parameterType.executionClass != OBJECT)
+			continue;
+		long copy = allocateRuntimeObject(context, parameterType.byteSize, false, result);
+		if (result != null && result.trapped)
+			return;
+		copyRuntimeBytes(context, copy, registers[parameter], parameterType.byteSize, result, function, 0);
+		if (result != null && result.trapped)
+			return;
+		registers[parameter] = copy;
+	}
 }
 
 void allocateLocalObjects(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirFunctionId function, long[] localAddresses, WirRuntimeResult* result)
@@ -1357,7 +1482,7 @@ void loadRuntimeCallsiteCache(WirRuntimeModule* module, WirDiagnosticList* diagn
 			return;
 		}
 		nuint offset = i * WIR_CALLSITE_RECORD_SIZE;
-		module.callsites[module.callsiteCount] = { (WirCallsiteId)readRuntimeU32(bytes, offset), bytes[offset + 8], bytes[offset + 9] };
+		module.callsites[module.callsiteCount] = { (WirCallsiteId)readRuntimeU32(bytes, offset), bytes[offset + 8], bytes[offset + 9], (WirTypeId)readRuntimeU32(bytes, offset + 12) };
 		module.callsiteCount++;
 	}
 }

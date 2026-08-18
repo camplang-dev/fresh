@@ -104,7 +104,7 @@ At the end of Segment 5:
   object representation behavior.
 - [x] Stage 24 completed: floating point, long double policy, and optional
   complex-value support decision.
-- [ ] Stage 25 completed: typed calls, function pointers, aggregate
+- [x] Stage 25 completed: typed calls, function pointers, aggregate
   arguments/results, and VM varargs.
 - [ ] Stage 26 completed: libc/compiler-runtime surface, native service policy,
   string/memory interop, and setjmp/longjmp.
@@ -1104,24 +1104,36 @@ Implementation work:
 
 ### Completion Criteria
 
-- [ ] Function pointers can be stored, loaded, compared, and called.
-- [ ] Indirect calls verify target function type compatibility.
-- [ ] Typed callsite descriptors are present for direct, indirect, native, and
+- [x] Function pointers can be stored, loaded, compared, and called.
+- [x] Indirect calls verify target function type compatibility.
+- [x] Typed callsite descriptors are present for direct, indirect, native, and
   variadic calls.
-- [ ] Aggregate by-value arguments and returns execute correctly.
-- [ ] Recursive calls with scalar and aggregate values pass runtime tests.
-- [ ] Variadic C functions using `va_start`, `va_arg`, `va_copy`, and `va_end`
+- [x] Aggregate by-value arguments and returns execute correctly.
+- [x] Recursive calls with scalar and aggregate values pass runtime tests.
+- [x] Variadic C functions using `va_start`, `va_arg`, `va_copy`, and `va_end`
   compile and execute.
-- [ ] `printf` or an equivalent native/VM variadic service can print integers,
+- [x] `printf` or an equivalent native/VM variadic service can print integers,
   strings, and at least one floating form.
-- [ ] Invalid calls produce semantic diagnostics with expected and actual type
+- [x] Invalid calls produce semantic diagnostics with expected and actual type
   context.
-- [ ] Package callback/export catalog validation uses typed descriptors instead
+- [x] Package callback/export catalog validation uses typed descriptors instead
   of parameter-count guessing.
-- [ ] C99 support matrix is updated.
-- [ ] Relevant targeted tests pass.
-- [ ] Full package suite passes before the stage is checked off.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] C99 support matrix is updated.
+- [x] Relevant targeted tests pass.
+- [x] Full package suite passes before the stage is checked off.
+- [x] Commit(s) made for coherent increments after tests pass.
+
+### Completion Notes
+
+Stage 25 implements the executable call semantics required by the current C99
+profile. C99 emits callsite records for direct, indirect, native, and variadic
+calls. The runtime executes `CALL_I`, copies by-value aggregate parameters into
+callee-owned storage, returns aggregate objects by address for caller-side copy,
+and passes floating/native variadic payloads through the resolver API. VM
+`va_list` lowering is compiler-managed over the contiguous argument registers:
+`va_start`, sequential `va_arg`, `va_copy`, and `va_end` execute for the current
+frontend profile. Function-pointer arrays/tables still depend on broader C
+declarator and initializer coverage and are tracked in the support matrix.
 
 ### Decisions Before Beginning
 
