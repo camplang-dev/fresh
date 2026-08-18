@@ -86,7 +86,7 @@ At the end of Segment 5:
 
 ## Overall Checklist
 
-- [ ] Stage 17 completed: baseline conformance matrix, corpus harness, and
+- [x] Stage 17 completed: baseline conformance matrix, corpus harness, and
   diagnostics framework.
 - [ ] Stage 18 completed: preprocessing, include handling, and preprocessing
   diagnostics.
@@ -113,9 +113,9 @@ At the end of Segment 5:
 - [ ] Stage 30 completed: libpng corpus builds, executes, and packages.
 - [ ] Stage 31 completed: final recalibration, coverage review, public API
   review, documentation, and sign-off preparation.
-- [ ] Segment 5 stage decisions answered and recorded by the implementer before
+- [x] Segment 5 stage decisions answered and recorded by the implementer before
   each stage begins.
-- [ ] Segment 5 public APIs reviewed and documented before implementation of
+- [x] Segment 5 public APIs reviewed and documented before implementation of
   each stage that changes public surfaces.
 - [ ] Segment 5 command-line APIs reviewed and documented before implementation
   of each stage that changes CLI behavior.
@@ -238,41 +238,81 @@ Implementation work:
 
 ### Completion Criteria
 
-- [ ] C99 support matrix exists and covers preprocessing, declarations, types,
+- [x] C99 support matrix exists and covers preprocessing, declarations, types,
   expressions, statements, object model, calls, varargs, floating point,
   aggregates, library/runtime hooks, packaging, and diagnostics.
-- [ ] zlib and libpng corpus versions are selected and checksummed.
-- [ ] Corpus acquisition/build policy avoids committing third-party source or
+- [x] zlib and libpng corpus versions are selected and checksummed.
+- [x] Corpus acquisition/build policy avoids committing third-party source or
   local paths unless explicitly approved.
-- [ ] C99 diagnostics carry stable codes, severity, source range, and at least
+- [x] C99 diagnostics carry stable codes, severity, source range, and at least
   one contextual note slot.
-- [ ] Diagnostic tests can assert structured fields.
-- [ ] Current unsupported-feature tests fail with intentional unsupported or
+- [x] Diagnostic tests can assert structured fields.
+- [x] Current unsupported-feature tests fail with intentional unsupported or
   semantic diagnostic codes, not generic parser confusion.
-- [ ] Baseline coverage for `waystone-c99`, `waystone-runtime`, and
+- [x] Baseline coverage for `waystone-c99`, `waystone-runtime`, and
   `waystone-pack` is measured and recorded.
-- [ ] Public C99 diagnostic API surface is reviewed.
-- [ ] Relevant targeted tests pass.
-- [ ] Full package suite passes before the stage is checked off.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Public C99 diagnostic API surface is reviewed.
+- [x] Relevant targeted tests pass.
+- [x] Full package suite passes before the stage is checked off.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Decisions Before Beginning
 
 1. Where should the C99 support matrix live?
   - Best guess: `docs/c99-support-matrix.md`.
+  - Decision: use `docs/c99-support-matrix.md`.
 2. How should zlib/libpng source be obtained for repeatable tests?
   - Best guess: ignored cache populated by a script with pinned URLs and
     checksums.
+  - Decision: use ignored cache/scratch locations populated from pinned source
+    archives with checksums. Do not commit third-party source unless a later
+    license/vendor decision explicitly changes this.
 3. Should diagnostic rendered text become public API in this stage?
   - Best guess: structured diagnostics are public; rendered text is helper-level
     until formats settle.
+  - Decision: structured C99 diagnostics become public baseline API in this
+    stage. Rendered diagnostic text remains helper/CLI-level until Stage 28.
 4. What coverage threshold should trigger review?
   - Best guess: no hard percentage gate yet, but any high-risk package below
     roughly Segment 1/2 coverage quality requires a written gap note.
+  - Decision: no hard percentage gate. Stage 17 records baseline coverage and
+    requires a written gap note for high-risk package coverage meaningfully
+    below the stronger Segment 1/2 package coverage.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
 - None yet.
+
+### Current Status
+
+Stage 17 created `docs/c99-support-matrix.md`, added `tools/fetch-corpus.sh`,
+pinned the initial corpus targets, added source-aware C99 diagnostics, and
+recorded the delegated decision answers above. The structured C99 diagnostic API
+is intentionally simple: `WirC99CompileResult` still contains the shared
+`WirDiagnosticList`, and now also contains `WirC99SourceDiagnosticList` with
+code, severity, single-source range, expected text, actual text, and one note
+string. Rendered diagnostic text remains Stage 28 work.
+
+Pinned corpus sources:
+
+- zlib 1.3.2, `zlib-1.3.2.tar.xz`, SHA-256
+  `d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3`.
+- libpng 1.6.58, `libpng-1.6.58.tar.xz`, SHA-256
+  `28eb403f51f0f7405249132cecfe82ea5c0ef97f1b32c5a65828814ae0d34775`.
+
+Coverage baseline:
+
+- `waystone-c99`: 2174/3248 lines covered (66.9%), 295/395 functions covered
+  (74.7%).
+- `waystone-runtime`: 1375/2017 lines covered (68.2%), 235/310 functions
+  covered (75.8%).
+- `waystone-pack`: 742/2128 lines covered (34.9%), 155/317 functions covered
+  (48.9%).
+
+Coverage note: `waystone-pack` is below the rest of the high-risk baseline
+because the package currently has only three focused tests and its full
+shared-library build/stub surface is still ahead in Stage 27. Stage 27 must add
+meaningful package artifact, typed export, error-path, and host-call coverage.
 
 ## Stage 18: Preprocessor, Includes, And Preprocessing Diagnostics
 

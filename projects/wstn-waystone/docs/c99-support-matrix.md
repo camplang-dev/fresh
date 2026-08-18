@@ -1,0 +1,160 @@
+# Waystone C99 Support Matrix
+
+Status: created for Segment 5 Stage 17. This is a living document during
+Segment 5 and should be updated as each stage changes compiler, interpreter, or
+packaging behavior.
+
+Waystone's C99 goal for Segment 5 is a hosted C99 profile capable of compiling,
+interpreting, and packaging zlib/libpng-class portable C libraries. The profile
+should remain honest about implementation-defined C behavior, optional C99
+features, and target-specific semantics.
+
+## Corpus Pins
+
+Third-party source archives are not committed by default. Corpus acquisition
+should use ignored cache/scratch locations and verify the recorded checksum
+before unpacking or testing.
+
+Use `tools/fetch-corpus.sh` to populate the ignored corpus cache. By default it
+writes to `tmp/corpus`; set `WAYSTONE_CORPUS_DIR` to choose another ignored or
+local cache location.
+
+| Library | Version | Archive | SHA-256 | Source |
+| --- | --- | --- | --- | --- |
+| zlib | 1.3.2 | `zlib-1.3.2.tar.xz` | `d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3` | `https://zlib.net/zlib-1.3.2.tar.xz` |
+| libpng | 1.6.58 | `libpng-1.6.58.tar.xz` | `28eb403f51f0f7405249132cecfe82ea5c0ef97f1b32c5a65828814ae0d34775` | `https://downloads.sourceforge.net/project/libpng/libpng16/1.6.58/libpng-1.6.58.tar.xz` |
+
+Minimum zlib smoke workload:
+
+- `adler32` and `crc32` checksum calls.
+- `compress`/`uncompress` or `compress2` round trip over a memory buffer.
+- Core `deflate`/`inflate` init/use/end path for a tiny buffer.
+- Shared-library package call through at least one exported checksum and one
+  compression API.
+
+Minimum libpng smoke workload:
+
+- `png_sig_cmp` or equivalent signature/header check.
+- In-memory read of a tiny PNG fixture.
+- In-memory write or transform round trip.
+- Error path that exercises `setjmp`/`longjmp`.
+- At least one custom callback path.
+- Shared-library package call through a small exported API slice, using the
+  WIR-produced zlib dependency.
+
+## Status Legend
+
+- `Implemented`: supported by the current source tree at Segment 5 Stage 17.
+- `Planned`: explicitly scheduled in Segment 5.
+- `Partial`: supported for the existing prototype subset, but not complete
+  enough for zlib/libpng-class C99.
+- `Profile Decision`: optional or implementation-defined area that must be
+  decided before final Segment 5 sign-off.
+- `Not Started`: known required area with no real implementation yet.
+
+## Preprocessing And Source Management
+
+| Area | Status | Stage | Notes |
+| --- | --- | --- | --- |
+| Logical source files and source ranges | Planned | 17, 18 | Stage 17 adds baseline diagnostic source ranges; Stage 18 adds multi-file source management. |
+| Comment skipping | Partial | 18 | Current parser skips `//` and `/* */` comments directly. |
+| line splicing | Not Started | 18 | Required before real preprocessing. |
+| object-like macros | Not Started | 18 | Required for all real headers. |
+| function-like macros | Not Started | 18 | Required for zlib/libpng headers. |
+| variadic macros | Not Started | 18 | Required for practical hosted headers and diagnostics. |
+| stringification and token pasting | Not Started | 18 | Required for real macro compatibility. |
+| `#include` search | Not Started | 18 | Must use logical paths in diagnostics. |
+| conditional directives | Not Started | 18 | Includes `#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`, `#endif`, and `defined`. |
+| `#line`, `#error`, `#pragma` policy | Not Started | 18 | Pragmas may diagnose unsupported unless corpus requires selected handling. |
+| trigraphs | Profile Decision | 18 | Implement only if selected corpus/conformance policy requires them. |
+
+## Declarations, Types, And Linkage
+
+| Area | Status | Stage | Notes |
+| --- | --- | --- | --- |
+| basic `int`, `char`, `short`, `long` | Partial | 19 | Current semantic model is narrow and mostly lowers through existing primitive types. |
+| signed/unsigned ranks and promotions | Partial | 20 | Needs complete conversion model. |
+| `_Bool` | Not Started | 19 | Required for hosted C99. |
+| `float`, `double`, `long double` | Not Started | 24 | `long double` policy must be documented. |
+| `void` | Partial | 19 | Current void type exists, but function/object constraints need completion. |
+| `const` | Partial | 19 | Accepted in narrow pointer contexts; not fully semantic. |
+| `volatile` | Partial | 23 | Needs access descriptors and interpreter behavior. |
+| `restrict` | Not Started | 19 | Mostly metadata for this segment. |
+| typedef names | Partial | 19 | Current fixed tables are too small for real headers. |
+| enum types/constants | Partial | 19, 20 | Current simple enum constants exist; type compatibility and constant-expression integration need completion. |
+| struct declarations | Partial | 23 | Current simple `int` fields only. |
+| union declarations | Partial | 23 | Recognized mostly to diagnose unsupported behavior. |
+| bit-fields | Not Started | 23 | Required by full C object layout. |
+| flexible array members | Not Started | 23 | Likely relevant to real libraries. |
+| storage classes | Partial | 19 | `extern` and `typedef` have narrow handling; `static`, `auto`, `register`, and linkage need completion. |
+| `inline` | Not Started | 19 | Required for C99 headers. |
+| multi-translation-unit compile | Not Started | 19 | Required for zlib/libpng source sets. |
+| function signatures | Partial | 19 | Current WIR records know count/return only; full parameter types are required. |
+
+## Expressions And Statements
+
+| Area | Status | Stage | Notes |
+| --- | --- | --- | --- |
+| integer literals | Partial | 20 | Decimal basics exist; suffix/radix/range behavior needs completion. |
+| string literals | Partial | 18, 20 | Current rodata emission is narrow; concatenation/escapes need preprocessing/token work. |
+| character constants | Not Started | 18, 20 | Required for ordinary headers. |
+| arithmetic operators | Partial | 20 | Current integer subset covers many basic ops. |
+| usual arithmetic conversions | Not Started | 20 | Required before full scalar correctness. |
+| casts | Not Started | 20 | Required for real C. |
+| address-of/dereference | Not Started | 20 | Required for pointers and calls. |
+| pointer arithmetic/comparison | Not Started | 20 | Interpreter object identity must be preserved. |
+| array indexing | Partial | 20 | Current simple local/global array indexing exists. |
+| member access `.` and `->` | Not Started | 23 | Required for zlib/libpng structs. |
+| assignment/compound assignment | Partial | 20 | Current scalar and selected indexed forms exist. |
+| conditional expression | Partial | 20 | Current scalar subset exists. |
+| comma expression | Not Started | 20 | Required for full expression grammar. |
+| `sizeof` | Partial | 20 | Current `sizeof(type)` subset exists. |
+| `if`, loops, `break`, `continue` | Partial | 21 | Current common scalar lowering exists. |
+| `switch`, `case`, `default` | Not Started | 21 | WIR runtime supports switch, but C lowering does not. |
+| `goto` and labels | Not Started | 21 | Required by some C libraries and error paths. |
+| VLA and dynamic stack storage | Not Started | 21 | Required C99 feature. |
+| `alloca` extension | Profile Decision | 21 | Implement as builtin if corpus requires it. |
+
+## Runtime, Calls, And Libraries
+
+| Area | Status | Stage | Notes |
+| --- | --- | --- | --- |
+| direct scalar WIR calls | Implemented | 25 | Needs typed callsite completion. |
+| native scalar imports | Partial | 25, 26 | Current `cdecl` scalar resolver exists. |
+| native variadic import records | Partial | 25 | Current flag is preserved, but VM/native variadic semantics are incomplete. |
+| function pointers | Not Started | 25 | Required for callbacks and tables. |
+| aggregate arguments/results | Partial | 25 | Object copy exists; full call boundary behavior does not. |
+| VM varargs and `va_list` | Not Started | 25 | Required for C variadic functions. |
+| floating point execution | Not Started | 24 | Opcodes exist in vocabulary but runtime behavior is not complete. |
+| heap allocation | Not Started | 26 | Needed for hosted library support. |
+| memory/string functions | Partial | 26 | Raw memory WIR ops exist; libc surface is incomplete. |
+| formatted output | Not Started | 25, 26 | `printf`-class support is required for practical tests. |
+| `errno` | Not Started | 26 | Policy required for hosted profile. |
+| `setjmp`/`longjmp` | Not Started | 26 | Required for libpng error handling. |
+| checked pointer/object diagnostics | Partial | 20, 21, 26 | Current bounds/rodata checks exist; pointer/lifetime checks need completion. |
+
+## Packaging And ABI Boundary
+
+| Area | Status | Stage | Notes |
+| --- | --- | --- | --- |
+| generated interpreted executable stub source | Partial | 27 | Existing text stub output remains useful. |
+| generated shared-library stub source | Partial | 27 | Existing scalar stub source needs typed signature expansion. |
+| final shared-library build orchestration | Not Started | 27 | Must place artifacts under ignored `bin/` or `tmp/`. |
+| generated headers | Not Started | 27 | Required for callers of packaged libraries. |
+| export catalog validation | Partial | 27 | Current conservative scalar catalog needs typed descriptors. |
+| callbacks into interpreted WIR | Partial | 25, 27 | Descriptor/catalog direction exists; broad signature support is not complete. |
+| WIR-to-WIR dependency binding | Not Started | 30 | Needed for libpng using WIR-produced zlib. |
+| AOT compilation | Not Planned | none | Explicitly outside Segment 5 goals. |
+
+## Diagnostics
+
+| Area | Status | Stage | Notes |
+| --- | --- | --- | --- |
+| stable diagnostic codes | Partial | 17, 28 | Generic C99 syntax/semantic codes exist; taxonomy must grow. |
+| source range | Partial | 17, 18 | Stage 17 adds single-source ranges; Stage 18 handles included/macro sources. |
+| include stack | Not Started | 18, 28 | Needs source manager. |
+| macro expansion notes | Not Started | 18, 28 | Needs preprocessor. |
+| expected/actual details | Partial | 17, 28 | Stage 17 adds baseline fields. |
+| parser recovery | Not Started | 28 | Required for multiple actionable errors. |
+| semantic recovery | Not Started | 28 | Required to avoid cascades. |
+| CLI diagnostic rendering | Partial | 28 | Current CLI is basic; rendered errors need source context. |

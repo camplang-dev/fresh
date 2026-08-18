@@ -1,6 +1,6 @@
 # Waystone Public API Notes
 
-Status: current through completed Segment 4.
+Status: current through Segment 5 Stage 17.
 
 All Waystone Camp source uses namespace `Wstn`. Package boundaries are expressed
 through build files and source layout, not through namespace nesting. Public type
@@ -332,6 +332,9 @@ C99 producer public names:
 
 - `WirC99CompileOptions`
 - `WirC99CompileResult`
+- `WirC99SourceRange`
+- `WirC99SourceDiagnostic`
+- `WirC99SourceDiagnosticList`
 - `compileC99ToWir`
 
 The C99 producer API is deliberately in-memory. It returns owned `.wir` bytes
@@ -382,6 +385,16 @@ Still unsupported in the C99 frontend: `switch`, full pointer lvalue
 assignment, struct/union member access in expressions, struct/union copies,
 volatile access descriptors, VM-level `va_*`, bit-fields, floating-point calls,
 and a real C preprocessor/header model.
+
+Segment 5 Stage 17 adds `WirC99SourceDiagnosticList` beside the existing shared
+`WirDiagnosticList` in `WirC99CompileResult`. The shared diagnostic list remains
+the compatibility path used by existing verifier/emitter/runtime consumers.
+The C99 source diagnostic list is the frontend-specific public baseline for
+actionable compilation diagnostics: stable code, severity, single-source range,
+and borrowed expected/actual/note text. Stage 17 intentionally keeps rendered
+diagnostic text out of the public API; Stage 28 will decide the final rendering
+surface after preprocessing, include stacks, macro expansion notes, and recovery
+exist.
 
 AOT public names:
 
