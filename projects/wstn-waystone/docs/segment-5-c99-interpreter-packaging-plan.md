@@ -51,8 +51,8 @@ first non-flat target rejection path.
 
 The current packager emits generated C source for interpreted executables and
 shared-library export stubs. It validates a conservative callback/export catalog
-but does not yet build final shared-library artifacts with a complete typed stub
-surface.
+but does not yet build final executable or shared-library artifacts with a
+complete typed startup/export stub surface.
 
 ## Segment Outcomes
 
@@ -71,9 +71,11 @@ At the end of Segment 5:
   by the completed C99 frontend, including typed calls, aggregate arguments and
   returns, `va_list`, setjmp/longjmp-style unwinding, floating point, checked
   pointer/object behavior, and native/libc service calls needed by the corpus.
-- The packager can produce a usable native shared library artifact from a WIR
-  module by embedding interpreted WIR and generating export stubs for supported
-  C ABI signatures.
+- The packager can produce usable native executable and shared-library
+  artifacts from a WIR module by embedding interpreted WIR and generating
+  startup/export stubs for supported C ABI signatures.
+- Packaged executables can run hosted C entry points, pass basic `argc`/`argv`
+  state where supported, and return process exit codes.
 - Packaged zlib and libpng smoke tests can call exported functions through the
   generated shared-library stubs.
 - Compilation diagnostics include stable codes, source ranges, expected/actual
@@ -106,8 +108,8 @@ At the end of Segment 5:
   arguments/results, and VM varargs.
 - [ ] Stage 26 completed: libc/compiler-runtime surface, native service policy,
   string/memory interop, and setjmp/longjmp.
-- [ ] Stage 27 completed: shared-library packaging, generated export stubs, and
-  package build orchestration.
+- [ ] Stage 27 completed: executable/shared-library packaging, generated
+  startup/export stubs, and package build orchestration.
 - [ ] Stage 28 completed: compilation diagnostic hardening and recovery.
 - [ ] Stage 29 completed: zlib corpus builds, executes, and packages.
 - [ ] Stage 30 completed: libpng corpus builds, executes, and packages.
@@ -192,8 +194,8 @@ Segment 5 testing should advance in parallel with features:
   memory objects, pointer objects, calls, varargs, native services, debug/check
   mode, and persistent module state.
 - `src/waystone-pack` will grow from text stub generation into package artifact
-  planning, typed stub generation, shared-library build orchestration, and
-  package manifest/report generation.
+  planning, typed startup/export stub generation, executable and shared-library
+  build orchestration, and package manifest/report generation.
 - `src/waystone-bind`, `src/waystone-emit`, `src/waystone-verify`, and
   `src/waystone-wirs` should grow only where the C99/runtime work requires
   canonical WIR metadata or validation.
@@ -1226,42 +1228,54 @@ Implementation work:
 
 - None yet.
 
-## Stage 27: Shared-Library Packaging And Export Stubs
+## Stage 27: Executable And Shared-Library Packaging
 
 ### Implementation
 
-Move packaging from generated stub source toward a usable shared-library
-artifact. The result should let a C-compatible host call exported functions from
-an interpreted WIR module through native stubs, without compiling the WIR body to
-native code.
+Move packaging from generated stub source toward usable executable and
+shared-library artifacts. The executable path should embed interpreted WIR behind
+a native startup stub. The shared-library path should let a C-compatible host
+call exported functions from an interpreted WIR module through native stubs,
+without compiling the WIR body to native code.
 
 Implementation work:
 
 1. Define package artifact plans.
+  - executable.
   - shared library.
   - optional generated header.
   - manifest/report.
   - embedded WIR image.
   - runtime library dependency or statically linked runtime option.
-2. Generate typed export stubs.
+2. Generate executable startup stubs.
+  - runtime initialization and module binding.
+  - hosted `main` discovery.
+  - basic `argc`/`argv` mapping for supported C signatures.
+  - process exit-code mapping from the interpreted `main` result.
+  - stable startup/load/trap diagnostics.
+3. Generate typed export stubs.
   - scalar integer and pointer parameters/results.
   - floating parameters/results.
   - aggregate parameters/results where catalog supports them.
   - hidden result mechanics where needed.
   - stable last-error handling when interpreted execution traps.
-3. Build artifact-specific callback catalogs.
+4. Build artifact-specific callback catalogs.
   - Determine required export and callback shapes from the WIR image.
   - Reject unsupported shapes during package validation.
   - Record catalog limits in the manifest.
-4. Add build orchestration.
+5. Add build orchestration.
   - Run the platform compiler/linker for generated stubs when configured.
   - Keep all generated output in ignored `bin/` or `tmp/`.
   - Avoid absolute local paths in manifests or generated tracked fixtures.
-5. Add CLI support.
+6. Add CLI support.
+  - `waystone package-exe` produces the final executable when build tools are
+    configured.
   - `waystone package-lib` produces the final shared library when build tools
     are configured.
   - A source-only/stub-only mode remains available for inspection.
-6. Add host-call smoke tests.
+7. Add package smoke tests.
+  - A tiny executable with scalar exit status.
+  - executable `argc`/`argv` behavior for the supported hosted profile.
   - A tiny exported scalar function.
   - pointer/string input.
   - aggregate input or output.
@@ -1269,11 +1283,19 @@ Implementation work:
 
 ### Completion Criteria
 
+- [ ] `waystone package-exe` can produce a final executable artifact on the
+  supported development platform when required build tools are configured.
+- [ ] Packaged executables initialize the interpreter runtime, load embedded WIR,
+  invoke the selected entry point, and map `main` return values to process exit
+  codes.
+- [ ] Packaged executables support the documented hosted `main` signatures, with
+  actionable diagnostics for unsupported startup signatures.
 - [ ] `waystone package-lib` can produce a final shared-library artifact on the
   supported development platform when required build tools are configured.
-- [ ] `waystone package-lib` can still emit source/manifest-only artifacts for
-  environments without a native linker.
-- [ ] Generated stubs call the interpreter runtime, not AOT-compiled WIR bodies.
+- [ ] `waystone package-exe` and `waystone package-lib` can still emit
+  source/manifest-only artifacts for environments without a native linker.
+- [ ] Generated startup/export stubs call the interpreter runtime, not
+  AOT-compiled WIR bodies.
 - [ ] Exported scalar, pointer/string, floating, and selected aggregate
   signatures are tested.
 - [ ] Unsupported export/callback shapes fail package validation before build.
@@ -1302,6 +1324,10 @@ Implementation work:
 4. How should aggregate C ABI stubs be limited?
   - Best guess: support the flat64 hosted C profile cases required by corpus
     exports; reject the rest with catalog diagnostics.
+5. What hosted executable entry signatures should Stage 27 support?
+  - Best guess: `int main(void)` and `int main(int argc, char **argv)` first,
+    with explicit diagnostics for `envp` and implementation-specific startup
+    forms until they are added.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
