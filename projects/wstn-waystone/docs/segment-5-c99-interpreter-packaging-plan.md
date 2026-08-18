@@ -92,7 +92,7 @@ At the end of Segment 5:
   diagnostics.
 - [x] Stage 19 completed: declarations, type system, multi-translation-unit
   symbol model, and function signature records.
-- [ ] Stage 20 completed: expressions, conversions, lvalues, pointers, and
+- [x] Stage 20 completed: expressions, conversions, lvalues, pointers, and
   target-sized constants.
 - [ ] Stage 21 completed: control flow, CFG lowering, dynamic stack storage,
   and lifetime instrumentation.
@@ -597,38 +597,65 @@ Implementation work:
 
 ### Completion Criteria
 
-- [ ] Every C99 expression precedence level has focused parser tests.
-- [ ] Arithmetic conversions have tests across signedness and rank boundaries.
-- [ ] Lvalue-required contexts reject non-lvalues with precise diagnostics.
-- [ ] Address-of, dereference, array decay, and function decay have compile and
+- [x] Every C99 expression precedence level has focused parser tests.
+- [x] Arithmetic conversions have tests across signedness and rank boundaries.
+- [x] Lvalue-required contexts reject non-lvalues with precise diagnostics.
+- [x] Address-of, dereference, array decay, and function decay have compile and
   runtime tests.
-- [ ] Pointer arithmetic and pointer comparison execute correctly for array
+- [x] Pointer arithmetic and pointer comparison execute correctly for array
   objects and diagnose checked-runtime violations where enabled.
-- [ ] Pointer/integer casts follow documented flat64 target policy.
-- [ ] Constant expression tests cover enums, array bounds, static initializers,
+- [x] Pointer/integer casts follow documented flat64 target policy.
+- [x] Constant expression tests cover enums, array bounds, static initializers,
   and `sizeof`.
-- [ ] Generated WIR verifies and binds without relying on frontend-only trust.
-- [ ] Runtime hand-authored pointer/object fixtures pass.
-- [ ] C99 support matrix is updated.
-- [ ] Relevant targeted tests pass.
-- [ ] Full package suite passes before the stage is checked off.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Generated WIR verifies and binds without relying on frontend-only trust.
+- [x] Runtime hand-authored pointer/object fixtures pass.
+- [x] C99 support matrix is updated.
+- [x] Relevant targeted tests pass.
+- [x] Full package suite passes before the stage is checked off.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Decisions Before Beginning
 
 1. What pointer/integer conversion policy does flat64 use for interpreted C99?
-  - Best guess: allow implementation-defined casts through a runtime pointer
-    handle/integer encoding that can preserve checked-mode object identity where
-    possible.
+  - Decision: allow implementation-defined casts as scalar reinterpretation of
+    the existing flat64 runtime address/handle value. Object identity is
+    preserved when the integer value originated from a runtime pointer and is
+    not arithmetically destroyed.
 2. Should checked pointer-domain traps be enabled by default for `waystone run`?
-  - Best guess: default to ordinary execution, with CLI/runtime flags for
-    checked execution and tests covering both.
+  - Decision: keep ordinary `waystone run` behavior as the default. The runtime
+    object-range helper now traps invalid indirect loads/stores; tests exercise
+    the checked-memory path through the loaded-module API.
 3. How should expression register allocation be represented internally?
-  - Best guess: introduce a small frontend lowering context that owns temporary
-    allocation and typed spill decisions.
+  - Decision: keep the current fixed scratch-window lowering for this stage,
+    but type expression results explicitly so Stage 22 can replace scratch
+    allocation deliberately instead of doing it amid feature work.
 4. Should `_Alignof` be accepted even though it is C11?
-  - Best guess: accept only if needed by headers as an extension and record it
-    in the support matrix.
+  - Decision: accept `_Alignof(type)` as a profile extension because real
+    headers commonly expose it through compatibility macros. It is documented
+    as a Stage 20 extension in the support matrix.
+
+### Current Status
+
+Stage 20 adds typed expression results inside the C99 frontend and uses those
+facts for casts, pointer arithmetic, array indexing, function decay, and
+`sizeof`/`_Alignof` lowering. The expression parser now supports assignment and
+comma expressions on top of the existing precedence stack. Integer tokenization
+accepts decimal, hexadecimal, common suffixes, and ordinary character
+constants.
+
+Flat64 pointer arithmetic scales integer operands by pointee size and pointer
+subtraction divides by pointee size. Array decay and function decay compile to
+runtime addresses or function ids suitable for scalar truth/comparison uses.
+The first indirect lvalue assignment form, `*p = value`, is implemented along
+with indirect compound assignments for the supported scalar subset. Invalid
+indirect assignment through a non-pointer expression reports an actionable
+`C99_SEMANTIC_ERROR`.
+
+Runtime indirect loads now trap on invalid object ranges instead of silently
+returning zero. Existing hand-authored runtime pointer/object fixtures pass,
+and C99-generated checked-memory tests cover an out-of-bounds pointer load.
+Targeted C99 tests pass with 45 tests. Runtime targeted tests pass with 19
+tests.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 

@@ -96,18 +96,18 @@ Minimum libpng smoke workload:
 
 | Area | Status | Stage | Notes |
 | --- | --- | --- | --- |
-| integer literals | Partial | 20 | Decimal basics exist; suffix/radix/range behavior needs completion. |
+| integer literals | Partial | 20 | Decimal, hex, character constants, and common integer suffixes are accepted in the current scalar range. |
 | string literals | Partial | 18, 20 | Current rodata emission is narrow; concatenation/escapes need preprocessing/token work. |
-| character constants | Not Started | 18, 20 | Required for ordinary headers. |
-| arithmetic operators | Partial | 20 | Current integer subset covers many basic ops. |
-| usual arithmetic conversions | Not Started | 20 | Required before full scalar correctness. |
-| casts | Not Started | 20 | Required for real C. |
-| address-of/dereference | Not Started | 20 | Required for pointers and calls. |
-| pointer arithmetic/comparison | Not Started | 20 | Interpreter object identity must be preserved. |
-| array indexing | Partial | 20 | Current simple local/global array indexing exists. |
+| character constants | Partial | 20 | Ordinary character constants and selected escapes are tokenized as integer constants. |
+| arithmetic operators | Partial | 20 | Integer precedence stack covers multiplicative through comma expression for the supported scalar subset. |
+| usual arithmetic conversions | Partial | 20 | Integer rank/signedness result typing exists for the supported lowering subset. |
+| casts | Partial | 20 | Arithmetic and pointer casts are accepted as flat64 reinterpret/metadata conversions for scalar lowering. |
+| address-of/dereference | Partial | 20 | Globals, arrays, lazily-addressed locals, function addresses, and scalar pointer dereference work. |
+| pointer arithmetic/comparison | Partial | 20 | Flat64 pointer addition/subtraction scale by pointee size; runtime traps invalid indirect loads/stores. |
+| array indexing | Partial | 20 | Local/global array indexing uses element-size scaling for supported scalar element types. |
 | member access `.` and `->` | Not Started | 23 | Required for zlib/libpng structs. |
-| assignment/compound assignment | Partial | 20 | Current scalar and selected indexed forms exist. |
-| conditional expression | Partial | 20 | Current scalar subset exists. |
+| assignment/compound assignment | Partial | 20 | Scalar variables, indexed elements, indirect pointer stores, and expression assignments exist. |
+| conditional expression | Partial | 20 | Current scalar/pointer truthiness subset exists. |
 | comma expression | Not Started | 20 | Required for full expression grammar. |
 | `sizeof` | Partial | 20 | Current `sizeof(type)` subset exists. |
 | `if`, loops, `break`, `continue` | Partial | 21 | Current common scalar lowering exists. |

@@ -1,6 +1,6 @@
 # Waystone Public API Notes
 
-Status: current through Segment 5 Stage 19.
+Status: current through Segment 5 Stage 20.
 
 All Waystone Camp source uses namespace `Wstn`. Package boundaries are expressed
 through build files and source layout, not through namespace nesting. Public type
@@ -435,6 +435,18 @@ are keyed by function id and are preferred by verifier and binder when present;
 older WIR fixtures that only have `FUNCTIONS` records still bind through the
 legacy return-type/parameter-count fields. `WirBoundImport` now exposes copied
 parameter type ids for native import dispatch and later package/stub decisions.
+
+Stage 20 does not add new public C99 compile entry points. It strengthens the
+existing producer/runtime behavior behind those APIs: expression results carry
+frontend type facts internally, casts use the flat64 scalar/pointer
+reinterpretation policy, `sizeof(type)` and `_Alignof(type)` lower through the
+constant path, and pointer arithmetic scales by pointee size before emitting
+ordinary WIR arithmetic over flat64 runtime addresses.
+
+The runtime now treats invalid indirect `LOAD` addresses as traps through the
+same object-range machinery already used for stores. This makes checked pointer
+fixtures actionable while preserving the existing `WirRuntimeResult` and
+`WirRuntimeTrap` surface.
 
 AOT public names:
 
