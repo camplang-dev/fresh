@@ -113,10 +113,12 @@ At the end of Segment 5:
 - [ ] Stage 30 completed: libpng corpus builds, executes, and packages.
 - [ ] Stage 31 completed: final recalibration, coverage review, public API
   review, documentation, and sign-off preparation.
-- [ ] Segment 5 public APIs reviewed before implementation of each stage that
-  changes public surfaces.
-- [ ] Segment 5 command-line APIs reviewed before implementation of each stage
-  that changes CLI behavior.
+- [ ] Segment 5 stage decisions answered and recorded by the implementer before
+  each stage begins.
+- [ ] Segment 5 public APIs reviewed and documented before implementation of
+  each stage that changes public surfaces.
+- [ ] Segment 5 command-line APIs reviewed and documented before implementation
+  of each stage that changes CLI behavior.
 - [ ] All Segment 5 tests pass with the current development Camp compiler.
 - [ ] No unresolved Segment 5 compiler workarounds remain, or each remaining
   workaround is documented here and in the compiler bug log.
@@ -124,9 +126,20 @@ At the end of Segment 5:
 
 ## Standing Segment Rules
 
-- Do not begin a stage until its numbered design decisions have been answered.
-- Public library APIs and command-line APIs must be discussed before
-  implementation when a stage changes them.
+- For Segment 5, routine numbered design decisions are delegated to the
+  implementer. Before beginning a stage, answer each decision in the plan using
+  the latest specification, source, test, and corpus information available.
+- Err on the side of boring, conventional C compiler design. Keep the final
+  outcomes in mind: zlib/libpng-class C99, complete interpreter execution for
+  generated WIR, shared-library packaging, and actionable diagnostics.
+- Prefer long-term API shapes over local shortcuts, especially at public library,
+  CLI, binary format, runtime, and C ABI boundaries.
+- Ask for human guidance only when the available information conflicts with
+  explicit project goals, or when a decision would be unusually costly to
+  unwind after implementation.
+- Public library APIs and command-line APIs must be reviewed and documented
+  before implementation when a stage changes them. For Segment 5 this review is
+  implementer-owned unless the previous rule requires escalation.
 - Keep tests colocated with the package or layer they exercise. Cross-package
   corpus/golden tests may live outside package tests only when the workflow is
   genuinely integration-level.
