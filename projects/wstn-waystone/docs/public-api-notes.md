@@ -1,6 +1,6 @@
 # Waystone Public API Notes
 
-Status: current through Segment 5 Stage 20.
+Status: current through Segment 5 Stage 21.
 
 All Waystone Camp source uses namespace `Wstn`. Package boundaries are expressed
 through build files and source layout, not through namespace nesting. Public type
@@ -134,6 +134,17 @@ calling convention names but diagnose as unsupported until implemented.
 Stage 11 also exposes `codeOffset` and `replaceInstruction` so structured
 frontends can emit forward branches and patch them after the target offset is
 known.
+
+Stage 21 adds grouped switch construction to the emitter:
+
+- `reserveSwitch`
+- `addSwitchCaseFor`
+
+`addSwitchCase` remains available for one-record switch fixtures and old tests.
+New structured producers should reserve one switch id, emit the `SWITCH`
+instruction with that id, and then add every case record with
+`addSwitchCaseFor`. This keeps the public surface explicit without exposing the
+emitter's internal switch table layout.
 
 Target and binder public names:
 

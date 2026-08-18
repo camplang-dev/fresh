@@ -1,6 +1,6 @@
 # Waystone C99 Support Matrix
 
-Status: current through Segment 5 Stage 18. This is a living document during
+Status: current through Segment 5 Stage 21. This is a living document during
 Segment 5 and should be updated as each stage changes compiler, interpreter, or
 packaging behavior.
 
@@ -108,13 +108,13 @@ Minimum libpng smoke workload:
 | member access `.` and `->` | Not Started | 23 | Required for zlib/libpng structs. |
 | assignment/compound assignment | Partial | 20 | Scalar variables, indexed elements, indirect pointer stores, and expression assignments exist. |
 | conditional expression | Partial | 20 | Current scalar/pointer truthiness subset exists. |
-| comma expression | Not Started | 20 | Required for full expression grammar. |
+| comma expression | Partial | 20 | Scalar comma expressions lower left-to-right for the supported expression subset. |
 | `sizeof` | Partial | 20 | Current `sizeof(type)` subset exists. |
-| `if`, loops, `break`, `continue` | Partial | 21 | Current common scalar lowering exists. |
-| `switch`, `case`, `default` | Not Started | 21 | WIR runtime supports switch, but C lowering does not. |
-| `goto` and labels | Not Started | 21 | Required by some C libraries and error paths. |
-| VLA and dynamic stack storage | Not Started | 21 | Required C99 feature. |
-| `alloca` extension | Profile Decision | 21 | Implement as builtin if corpus requires it. |
+| `if`, loops, `break`, `continue` | Partial | 21 | Common scalar lowering exists; dynamic-scope cleanup is emitted for jump paths leaving active VLA scopes. |
+| `switch`, `case`, `default` | Partial | 21 | Integer selectors lower to grouped WIR switch records with duplicate-case diagnostics. |
+| `goto` and labels | Partial | 21 | Forward labels and jumps out of nested blocks work; jumps into deeper scopes are rejected. |
+| VLA and dynamic stack storage | Partial | 21 | Local VLA creation, indexing, nested cleanup, and invalid dynamic-bound traps exist for the scalar subset. |
+| `alloca` extension | Partial | 21 | `__builtin_alloca` lowers to the same dynamic object machinery as VLAs. |
 
 ## Runtime, Calls, And Libraries
 
@@ -132,7 +132,7 @@ Minimum libpng smoke workload:
 | formatted output | Not Started | 25, 26 | `printf`-class support is required for practical tests. |
 | `errno` | Not Started | 26 | Policy required for hosted profile. |
 | `setjmp`/`longjmp` | Not Started | 26 | Required for libpng error handling. |
-| checked pointer/object diagnostics | Partial | 20, 21, 26 | Current bounds/rodata checks exist; pointer/lifetime checks need completion. |
+| checked pointer/object diagnostics | Partial | 20, 21, 26 | Current bounds, rodata, and dynamic lifetime-end checks exist; complete pointer provenance remains later work. |
 
 ## Packaging And ABI Boundary
 

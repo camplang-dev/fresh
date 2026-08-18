@@ -94,7 +94,7 @@ At the end of Segment 5:
   symbol model, and function signature records.
 - [x] Stage 20 completed: expressions, conversions, lvalues, pointers, and
   target-sized constants.
-- [ ] Stage 21 completed: control flow, CFG lowering, dynamic stack storage,
+- [x] Stage 21 completed: control flow, CFG lowering, dynamic stack storage,
   and lifetime instrumentation.
 - [ ] Stage 22 completed: first recalibration and frontend/runtime refactor
   checkpoint.
@@ -700,35 +700,44 @@ Implementation work:
 
 ### Completion Criteria
 
-- [ ] `switch`, `case`, and `default` compile to deterministic WIR switch data.
-- [ ] Duplicate case values after target binding are diagnosed.
-- [ ] `goto` and labels compile, including forward jumps and jumps out of nested
+- [x] `switch`, `case`, and `default` compile to deterministic WIR switch data.
+- [x] Duplicate case values after target binding are diagnosed.
+- [x] `goto` and labels compile, including forward jumps and jumps out of nested
   blocks.
-- [ ] VLA tests cover creation, indexing, nested scopes, and cleanup.
-- [ ] Dynamic stack reset occurs on `break`, `continue`, `goto`, and `return`
+- [x] VLA tests cover creation, indexing, nested scopes, and cleanup.
+- [x] Dynamic stack reset occurs on `break`, `continue`, `goto`, and `return`
   paths that leave a VLA scope.
-- [ ] Checked runtime traps use-after-lifetime for dynamic objects in at least
+- [x] Checked runtime traps use-after-lifetime for dynamic objects in at least
   one focused fixture.
-- [ ] `alloca` policy is implemented or explicitly diagnosed with a corpus-safe
+- [x] `alloca` policy is implemented or explicitly diagnosed with a corpus-safe
   workaround.
-- [ ] Runtime switch and dynamic object tests include hand-authored WIR fixtures.
-- [ ] C99 support matrix is updated.
-- [ ] Relevant targeted tests pass.
-- [ ] Full package suite passes before the stage is checked off.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Runtime switch and dynamic object tests include hand-authored WIR fixtures.
+- [x] C99 support matrix is updated.
+- [x] Relevant targeted tests pass.
+- [x] Full package suite passes before the stage is checked off.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Decisions Before Beginning
 
 1. Should `alloca` be implemented as a builtin, a libc import, or an extension?
   - Best guess: implement as a recognized compiler builtin that lowers to the
     same dynamic object machinery as VLAs.
+  - Decision: implement `__builtin_alloca` as a recognized compiler builtin
+    that returns a dynamic object address and shares VLA stack/lifetime
+    lowering.
 2. What is the default runtime behavior for dynamically invalid VLA bounds?
   - Best guess: trap with a structured runtime diagnostic.
+  - Decision: trap with `RUNTIME_TRAP`; richer runtime diagnostic payloads can
+    be added when the runtime diagnostic model is broadened.
 3. Should `goto` into a scope with uninitialized VLA objects be rejected?
   - Best guess: yes, diagnose according to C constraints and lifetime safety.
+  - Decision: reject forward or backward `goto` targets whose label scope is
+    deeper than the source jump scope.
 4. How much unreachable-code warning behavior belongs in this segment?
   - Best guess: errors only where C constraints require them; warnings can stay
     minimal.
+  - Decision: emit only required errors for now; leave warning-quality
+    unreachable analysis to the diagnostics hardening stage.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 

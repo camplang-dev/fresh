@@ -115,6 +115,7 @@ struct WirC99Cursor
 	List<WirC99TypedefSymbol>* typedefs;
 	List<WirC99EnumConstantSymbol>* enumConstants;
 	WirFunctionId currentFunction;
+	WirC99Type currentReturnType;
 	fixed WirC99Name[16] parameterNames;
 	fixed WirC99Type[16] parameterTypes;
 	byte parameterCount;
@@ -123,17 +124,25 @@ struct WirC99Cursor
 	fixed byte[32] localDepths;
 	fixed WirC99Type[32] localTypes;
 	fixed bool[32] localArrays;
+	fixed bool[32] localDynamic;
 	fixed WirLocalObjectId[32] localObjects;
 	byte localCount;
 	byte nextRegister;
 	byte blockDepth;
+	fixed bool[16] blockHasDynamic;
 	fixed uint[64] breakPatches;
 	fixed uint[64] continuePatches;
 	fixed byte[16] loopBreakBases;
 	fixed byte[16] loopContinueBases;
+	fixed byte[16] switchBreakBases;
 	byte breakPatchCount;
 	byte continuePatchCount;
 	byte loopDepth;
+	byte switchDepth;
+	fixed WirC99LabelSymbol[64] labels;
+	byte labelCount;
+	fixed WirC99GotoPatch[64] gotoPatches;
+	byte gotoPatchCount;
 	fixed byte[2048] rodata;
 	uint rodataCount;
 	WirTypeId intType;
@@ -234,6 +243,8 @@ struct WirC99Declarator
 	bool isFunction;
 	bool isArray;
 	uint arrayCount;
+	bool isVla;
+	byte vlaSizeRegister;
 	bool isVariadic;
 	byte parameterCount;
 	fixed WirC99Type[16] parameterTypes;
@@ -258,6 +269,21 @@ struct WirC99VariableInfo
 	byte localIndex;
 	bool isGlobal;
 	bool found;
+}
+
+struct WirC99LabelSymbol
+{
+	const char[] name;
+	uint codeOffset;
+	byte blockDepth;
+	bool defined;
+}
+
+struct WirC99GotoPatch
+{
+	const char[] name;
+	uint codeOffset;
+	byte blockDepth;
 }
 
 public WirC99CompileResult compileC99ToWir(const char[] source, WirC99CompileOptions options, within allocator)
@@ -382,7 +408,7 @@ bool parseC99TopLevel(WirC99Cursor* cursor, WirEmitter* emitter)
 			continue;
 		}
 		WirC99Declarator declarator;
-		if (!parseC99Declarator(cursor, emitter, baseType, true, out declarator))
+		if (!parseC99Declarator(cursor, emitter, baseType, true, false, out declarator))
 			return c99Error(cursor);
 		skipC99Space(cursor);
 		if (declarator.isFunction && peekC99(cursor) == '{')
@@ -429,7 +455,7 @@ bool parseC99ExternDeclaration(WirC99Cursor* cursor, WirEmitter* emitter)
 	if (!parseC99TypeSpec(cursor, emitter, out baseType))
 		return false;
 	WirC99Declarator declarator;
-	if (!parseC99Declarator(cursor, emitter, baseType, true, out declarator) || !declarator.isFunction || !expectChar(cursor, ';'))
+	if (!parseC99Declarator(cursor, emitter, baseType, true, false, out declarator) || !declarator.isFunction || !expectChar(cursor, ';'))
 		return c99Error(cursor);
 	const char[] name = c99DeclaratorName(cursor, declarator);
 	WirFunctionId function = findC99Function(cursor, name);
@@ -449,7 +475,7 @@ bool parseC99TypedefDeclaration(WirC99Cursor* cursor, WirEmitter* emitter)
 	if (!parseC99TypeSpec(cursor, emitter, out baseType))
 		return false;
 	WirC99Declarator declarator;
-	if (!parseC99Declarator(cursor, emitter, baseType, false, out declarator) || declarator.nameLength == 0 || !expectChar(cursor, ';'))
+	if (!parseC99Declarator(cursor, emitter, baseType, false, false, out declarator) || declarator.nameLength == 0 || !expectChar(cursor, ';'))
 		return c99Error(cursor);
 	return addC99Typedef(cursor, c99DeclaratorName(cursor, declarator), declarator.type);
 }
@@ -469,6 +495,7 @@ bool parseC99FunctionAfterDeclarator(WirC99Cursor* cursor, WirEmitter* emitter, 
 	else if (!mergeC99FunctionDeclaration(cursor, emitter, name, function, false, true, declarator))
 		return false;
 	cursor.currentFunction = function;
+	cursor.currentReturnType = declarator.type;
 	cursor.parameterCount = declarator.parameterCount;
 	for (byte parameter = 0; parameter < declarator.parameterCount; parameter++)
 	{
@@ -481,17 +508,27 @@ bool parseC99FunctionAfterDeclarator(WirC99Cursor* cursor, WirEmitter* emitter, 
 	cursor.breakPatchCount = 0;
 	cursor.continuePatchCount = 0;
 	cursor.loopDepth = 0;
+	cursor.switchDepth = 0;
+	cursor.labelCount = 0;
+	cursor.gotoPatchCount = 0;
+	cursor.blockHasDynamic[cursor.blockDepth] = false;
 	emitter.beginFunction(function, 64, declarator.parameterCount);
 	for (byte reg = 0; reg < 64; reg++)
 		emitter.setRegisterType(reg, cursor.intType);
+	emitC99EnterBlock(cursor, emitter, cursor.blockDepth);
 
 	bool ok = parseC99Statements(cursor, emitter);
 	if (!ok)
 		return false;
+	if (!resolveC99Gotos(cursor, emitter))
+		return false;
 	if (!expectChar(cursor, '}'))
 		return false;
+	emitC99LeaveBlock(cursor, emitter, cursor.blockDepth);
+	emitC99DefaultReturn(cursor, emitter);
 	emitter.finishFunction();
 	cursor.currentFunction = (WirFunctionId)0;
+	cursor.currentReturnType = default;
 	cursor.parameterCount = 0;
 	cursor.localCount = 0;
 	cursor.nextRegister = 0;
@@ -519,24 +556,42 @@ bool parseC99Statement(WirC99Cursor* cursor, WirEmitter* emitter)
 	{
 		cursor.offset++;
 		cursor.blockDepth++;
+		emitC99EnterBlock(cursor, emitter, cursor.blockDepth);
 		if (!parseC99Statements(cursor, emitter) || !expectChar(cursor, '}'))
 			return false;
+		emitC99LeaveBlock(cursor, emitter, cursor.blockDepth);
 		popC99Locals(cursor, cursor.blockDepth);
 		cursor.blockDepth--;
 		return true;
 	}
+	if (parseC99LabelStatement(cursor, emitter))
+		return true;
+	if (matchKeyword(cursor, "case") || matchKeyword(cursor, "default"))
+		return c99SemanticError(cursor, "switch statement label", "case/default outside switch body", "while lowering switch");
 	if (matchKeyword(cursor, "return"))
 	{
+		skipC99Space(cursor);
+		if (peekC99(cursor) == ';')
+		{
+			cursor.offset++;
+			if (cursor.currentReturnType.kind != C99_TYPE_VOID || cursor.currentReturnType.pointerDepth != 0)
+				return c99SemanticError(cursor, "return value", "return without value", "while lowering return statement");
+			emitC99ResetDynamicScopes(cursor, emitter, 1);
+			emitter.emit(makeWirABC(RET_VOID, 0, 0, 0));
+			return true;
+		}
 		WirC99ExpressionResult expr = parseC99Expression(cursor, emitter, C99_EXPR_REGISTER);
 		if (!expr.ok || !expectChar(cursor, ';'))
 			return false;
+		emitC99ResetDynamicScopes(cursor, emitter, 1);
 		emitter.emit(makeWirABC(RET, expr.registerIndex, 0, 0));
 		return true;
 	}
 	if (matchKeyword(cursor, "break"))
 	{
-		if (cursor.loopDepth == 0 || cursor.breakPatchCount >= cursor.breakPatches.length || !expectChar(cursor, ';'))
+		if ((cursor.loopDepth == 0 && cursor.switchDepth == 0) || cursor.breakPatchCount >= cursor.breakPatches.length || !expectChar(cursor, ';'))
 			return c99Error(cursor);
+		emitC99ResetDynamicScopes(cursor, emitter, 1);
 		cursor.breakPatches[cursor.breakPatchCount] = emitter.codeOffset();
 		cursor.breakPatchCount++;
 		emitter.emit(makeWirAx(JMP, 0));
@@ -546,6 +601,7 @@ bool parseC99Statement(WirC99Cursor* cursor, WirEmitter* emitter)
 	{
 		if (cursor.loopDepth == 0 || cursor.continuePatchCount >= cursor.continuePatches.length || !expectChar(cursor, ';'))
 			return c99Error(cursor);
+		emitC99ResetDynamicScopes(cursor, emitter, 1);
 		cursor.continuePatches[cursor.continuePatchCount] = emitter.codeOffset();
 		cursor.continuePatchCount++;
 		emitter.emit(makeWirAx(JMP, 0));
@@ -560,9 +616,9 @@ bool parseC99Statement(WirC99Cursor* cursor, WirEmitter* emitter)
 	if (matchKeyword(cursor, "for"))
 		return parseC99ForStatement(cursor, emitter);
 	if (matchKeyword(cursor, "switch"))
-		return c99Unsupported(cursor);
+		return parseC99SwitchStatement(cursor, emitter);
 	if (matchKeyword(cursor, "goto"))
-		return c99Unsupported(cursor);
+		return parseC99GotoStatement(cursor, emitter);
 
 	nuint declarationStart = cursor.offset;
 	WirC99Type localType;
@@ -701,6 +757,151 @@ bool parseC99ForStatement(WirC99Cursor* cursor, WirEmitter* emitter)
 	if (exitBranch != 0)
 		patchC99Branch(emitter, exitBranch, endOffset, conditionRegister, BR_ZERO);
 	patchC99Loop(cursor, emitter, loopIndex, endOffset, incrementOffset);
+	return true;
+}
+
+bool parseC99SwitchStatement(WirC99Cursor* cursor, WirEmitter* emitter)
+{
+	if (!expectChar(cursor, '('))
+		return false;
+	WirC99ExpressionResult selector = parseC99Expression(cursor, emitter, C99_EXPR_REGISTER);
+	if (!selector.ok || !expectChar(cursor, ')') || !expectChar(cursor, '{'))
+		return false;
+	WirSwitchId switchId = emitter.reserveSwitch();
+	uint switchOffset = emitter.codeOffset();
+	emitter.emit(makeWirABx(SWITCH, selector.registerIndex, (ushort)switchId.raw()));
+	uint defaultJump = emitter.codeOffset();
+	emitter.emit(makeWirAx(JMP, 0));
+	fixed long[64] caseValues = default;
+	fixed uint[64] caseOffsets = default;
+	byte caseCount = 0;
+	uint defaultOffset = 0;
+	bool hasDefault = false;
+	if (cursor.switchDepth >= cursor.switchBreakBases.length)
+		return c99Error(cursor);
+	byte switchIndex = cursor.switchDepth;
+	cursor.switchBreakBases[switchIndex] = cursor.breakPatchCount;
+	cursor.switchDepth++;
+	while (true)
+	{
+		skipC99Space(cursor);
+		if (peekC99(cursor) == '}')
+			break;
+		if (matchKeyword(cursor, "case"))
+		{
+			long value = 0;
+			if (!parseC99ConstInt(cursor, emitter, out value) || !expectChar(cursor, ':'))
+				return false;
+			for (byte i = 0; i < caseCount; i++)
+			{
+				if (caseValues[i] == value)
+					return c99SemanticError(cursor, "unique switch case value", "duplicate case value", "while lowering switch");
+			}
+			if (caseCount >= caseValues.length)
+				return c99Error(cursor);
+			caseValues[caseCount] = value;
+			caseOffsets[caseCount] = emitter.codeOffset();
+			caseCount++;
+			continue;
+		}
+		if (matchKeyword(cursor, "default"))
+		{
+			if (!expectChar(cursor, ':'))
+				return false;
+			if (hasDefault)
+				return c99SemanticError(cursor, "single default label", "duplicate default label", "while lowering switch");
+			hasDefault = true;
+			defaultOffset = emitter.codeOffset();
+			continue;
+		}
+		if (!parseC99Statement(cursor, emitter))
+			return false;
+	}
+	if (!expectChar(cursor, '}'))
+		return false;
+	uint endOffset = emitter.codeOffset();
+	for (byte i = 0; i < caseCount; i++)
+		emitter.addSwitchCaseFor(switchId, caseValues[i], (int)c99JumpDisplacement(switchOffset, caseOffsets[i]));
+	if (!hasDefault)
+		defaultOffset = endOffset;
+	patchC99Jump(emitter, defaultJump, defaultOffset);
+	byte breakBase = cursor.switchBreakBases[switchIndex];
+	for (byte breakIndex = breakBase; breakIndex < cursor.breakPatchCount; breakIndex++)
+		patchC99Jump(emitter, cursor.breakPatches[breakIndex], endOffset);
+	cursor.breakPatchCount = breakBase;
+	cursor.switchDepth = switchIndex;
+	return true;
+}
+
+bool parseC99GotoStatement(WirC99Cursor* cursor, WirEmitter* emitter)
+{
+	const char[] name = readIdentifier(cursor);
+	if (name.length == 0 || cursor.gotoPatchCount >= cursor.gotoPatches.length || !expectChar(cursor, ';'))
+		return c99Error(cursor);
+	emitC99ResetDynamicScopes(cursor, emitter, 1);
+	cursor.gotoPatches[cursor.gotoPatchCount] = { name, emitter.codeOffset(), cursor.blockDepth };
+	cursor.gotoPatchCount++;
+	emitter.emit(makeWirAx(JMP, 0));
+	return true;
+}
+
+bool parseC99LabelStatement(WirC99Cursor* cursor, WirEmitter* emitter)
+{
+	nuint start = cursor.offset;
+	const char[] name = readIdentifier(cursor);
+	if (name.length == 0)
+		return false;
+	skipC99Space(cursor);
+	if (peekC99(cursor) != ':')
+	{
+		cursor.offset = start;
+		return false;
+	}
+	cursor.offset++;
+	if (!addC99Label(cursor, name, emitter.codeOffset()))
+		return false;
+	skipC99Space(cursor);
+	if (peekC99(cursor) == '}')
+		return true;
+	return parseC99Statement(cursor, emitter);
+}
+
+bool addC99Label(WirC99Cursor* cursor, const char[] name, uint codeOffset)
+{
+	for (byte i = 0; i < cursor.labelCount; i++)
+	{
+		if (cursor.labels[i].name.compareTo(name) == 0)
+			return c99SemanticError(cursor, "unique label", name, "duplicate label definition");
+	}
+	if (cursor.labelCount >= cursor.labels.length)
+		return c99Error(cursor);
+	cursor.labels[cursor.labelCount] = { name, codeOffset, cursor.blockDepth, true };
+	cursor.labelCount++;
+	return true;
+}
+
+bool resolveC99Gotos(WirC99Cursor* cursor, WirEmitter* emitter)
+{
+	for (byte patch = 0; patch < cursor.gotoPatchCount; patch++)
+	{
+		WirC99GotoPatch gotoPatch = cursor.gotoPatches[patch];
+		bool found = false;
+		WirC99LabelSymbol label = default;
+		for (byte labelIndex = 0; labelIndex < cursor.labelCount; labelIndex++)
+		{
+			if (cursor.labels[labelIndex].name.compareTo(gotoPatch.name) == 0)
+			{
+				label = cursor.labels[labelIndex];
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			return c99SemanticError(cursor, "defined label", gotoPatch.name, "unresolved goto target");
+		if (label.blockDepth > gotoPatch.blockDepth)
+			return c99SemanticError(cursor, "reachable label scope", gotoPatch.name, "goto into deeper scope is rejected");
+		patchC99Jump(emitter, gotoPatch.codeOffset, label.codeOffset);
+	}
 	return true;
 }
 
@@ -1380,12 +1581,22 @@ WirC99ExpressionResult parseC99Primary(WirC99Cursor* cursor, WirEmitter* emitter
 		return expr;
 	}
 
-	const char[] identifier = readIdentifier(cursor);
-	if (identifier.length != 0)
-	{
-		skipC99Space(cursor);
-		if (peekC99(cursor) != '(')
+		const char[] identifier = readIdentifier(cursor);
+		if (identifier.length != 0)
 		{
+			skipC99Space(cursor);
+			if (identifier.compareTo("__builtin_alloca") == 0 && peekC99(cursor) == '(')
+			{
+				byte argumentCount = 0;
+				if (!parseC99CallArguments(cursor, emitter, out argumentCount) || argumentCount != 1)
+					return { 0, c99SemanticError(cursor, "one alloca byte-count argument", "__builtin_alloca call", "while lowering dynamic stack allocation") };
+				ensureC99DynamicBlockMark(cursor, emitter, cursor.blockDepth);
+				emitter.emit(makeWirABC(ALLOCA_BYTES, target, 0, 0));
+				WirC99Type voidType = { C99_TYPE_VOID, false, false, false, 0, cursor.voidType };
+				return { target, true, c99PointerTo(cursor, emitter, voidType) };
+			}
+			if (peekC99(cursor) != '(')
+			{
 			byte parameterRegister = 0;
 			WirC99VariableInfo variable = findC99VariableInfo(cursor, identifier);
 			if (variable.found)
@@ -1730,7 +1941,7 @@ bool parseC99EnumType(WirC99Cursor* cursor, WirEmitter* emitter, out WirC99Type 
 	return expectChar(cursor, '}');
 }
 
-bool parseC99Declarator(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type baseType, bool allowFunction, out WirC99Declarator declarator)
+bool parseC99Declarator(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type baseType, bool allowFunction, bool allowVla, out WirC99Declarator declarator)
 {
 	declarator = default;
 	declarator.type = baseType;
@@ -1754,18 +1965,31 @@ bool parseC99Declarator(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type ba
 	if (declarator.nameLength == 0)
 		return c99Error(cursor);
 	skipC99Space(cursor);
-	if (peekC99(cursor) == '[')
-	{
-		cursor.offset++;
-		long count = 0;
-		if (!parseC99ConstInt(cursor, emitter, out count) || count <= 0 || !expectChar(cursor, ']'))
-			return c99Error(cursor);
-		declarator.isArray = true;
-		declarator.arrayCount = (uint)count;
-		WirConstExprId countExpr = makeC99IntConst(emitter, cursor.intType, count);
-		declarator.type.wirType = emitter.addArrayType(declarator.type.wirType, countExpr);
-		declarator.type.arrayCount = (uint)count;
-	}
+		if (peekC99(cursor) == '[')
+		{
+			cursor.offset++;
+			long count = 0;
+			declarator.isArray = true;
+			nuint boundStart = cursor.offset;
+			if (shouldParseC99VlaBound(cursor, allowVla))
+			{
+				declarator.isVla = true;
+				declarator.vlaSizeRegister = 55;
+				WirC99ExpressionResult bound = parseC99Expression(cursor, emitter, declarator.vlaSizeRegister);
+				if (!bound.ok || !expectChar(cursor, ']'))
+					return false;
+			}
+			else
+			{
+				cursor.offset = boundStart;
+				if (!parseC99ConstInt(cursor, emitter, out count) || count <= 0 || !expectChar(cursor, ']'))
+					return c99Error(cursor);
+				declarator.arrayCount = (uint)count;
+				WirConstExprId countExpr = makeC99IntConst(emitter, cursor.intType, count);
+				declarator.type.wirType = emitter.addArrayType(declarator.type.wirType, countExpr);
+				declarator.type.arrayCount = (uint)count;
+			}
+		}
 	skipC99Space(cursor);
 	if (peekC99(cursor) == '(')
 	{
@@ -1776,6 +2000,24 @@ bool parseC99Declarator(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type ba
 			return false;
 	}
 	return true;
+}
+
+bool shouldParseC99VlaBound(WirC99Cursor* cursor, bool allowVla)
+{
+	if (!allowVla)
+		return false;
+	nuint before = cursor.offset;
+	const char[] name = readIdentifier(cursor);
+	if (name.length == 0)
+	{
+		cursor.offset = before;
+		return false;
+	}
+	long value = 0;
+	bool isEnum = findC99EnumConstant(cursor, name, out value);
+	_ = value;
+	cursor.offset = before;
+	return !isEnum && name.compareTo("sizeof") != 0;
 }
 
 bool parseC99FunctionParameterList(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Declarator* declarator)
@@ -1874,7 +2116,7 @@ bool parseC99GlobalInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99
 bool parseC99LocalDeclarationAfterType(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type type)
 {
 	WirC99Declarator declarator;
-	if (!parseC99Declarator(cursor, emitter, type, false, out declarator))
+	if (!parseC99Declarator(cursor, emitter, type, false, true, out declarator))
 		return false;
 	if (cursor.localCount >= cursor.localNames.length || cursor.nextRegister >= 63)
 		return c99Error(cursor);
@@ -1885,14 +2127,30 @@ bool parseC99LocalDeclarationAfterType(WirC99Cursor* cursor, WirEmitter* emitter
 	cursor.localDepths[cursor.localCount] = cursor.blockDepth;
 	cursor.localTypes[cursor.localCount] = declarator.type;
 	cursor.localArrays[cursor.localCount] = declarator.isArray;
+	cursor.localDynamic[cursor.localCount] = declarator.isVla;
 	cursor.localObjects[cursor.localCount] = (WirLocalObjectId)0;
 	cursor.localCount++;
 	if (declarator.isArray)
 	{
-		WirLocalObjectId local = emitter.addLocalObject(cursor.currentFunction, declarator.type.wirType, 0);
-		cursor.localObjects[cursor.localCount - 1] = local;
-		emitter.emit(makeWirABx(ADDR_LOCAL, registerIndex, (ushort)local.raw()));
-		emitter.emit(makeWirABx(OBJECT_ZERO, 0, (ushort)local.raw()));
+		if (declarator.isVla)
+		{
+			long elementSize = c99TypeSize(type);
+			if (elementSize != 1)
+			{
+				emitter.emit(makeWirAsBx(LDI16, 54, (short)elementSize));
+				emitter.emit(makeWirABC(MUL_S, declarator.vlaSizeRegister, declarator.vlaSizeRegister, 54));
+			}
+			ensureC99DynamicBlockMark(cursor, emitter, cursor.blockDepth);
+			emitter.emit(makeWirABC(ALLOCA_BYTES, registerIndex, declarator.vlaSizeRegister, 0));
+			emitter.emit(makeWirABC(LIFETIME_BEGIN, registerIndex, 0, 0));
+		}
+		else
+		{
+			WirLocalObjectId local = emitter.addLocalObject(cursor.currentFunction, declarator.type.wirType, 0);
+			cursor.localObjects[cursor.localCount - 1] = local;
+			emitter.emit(makeWirABx(ADDR_LOCAL, registerIndex, (ushort)local.raw()));
+			emitter.emit(makeWirABx(OBJECT_ZERO, 0, (ushort)local.raw()));
+		}
 	}
 	else
 	{
@@ -1909,6 +2167,71 @@ bool parseC99LocalDeclarationAfterType(WirC99Cursor* cursor, WirEmitter* emitter
 			emitter.emit(makeWirAsBx(LDI16, registerIndex, 0));
 	}
 	return expectChar(cursor, ';');
+}
+
+void emitC99EnterBlock(WirC99Cursor* cursor, WirEmitter* emitter, byte depth)
+{
+	_ = emitter;
+	cursor.blockHasDynamic[depth] = false;
+}
+
+void ensureC99DynamicBlockMark(WirC99Cursor* cursor, WirEmitter* emitter, byte depth)
+{
+	if (cursor.blockHasDynamic[depth])
+		return;
+	emitter.emit(makeWirABC(STACK_MARK, c99StackMarkRegister(depth), 0, 0));
+	cursor.blockHasDynamic[depth] = true;
+}
+
+void emitC99LeaveBlock(WirC99Cursor* cursor, WirEmitter* emitter, byte depth)
+{
+	emitC99EndDynamicLocalsAtDepth(cursor, emitter, depth);
+	if (cursor.blockHasDynamic[depth])
+		emitter.emit(makeWirABC(STACK_RESET, c99StackMarkRegister(depth), 0, 0));
+	cursor.blockHasDynamic[depth] = false;
+}
+
+void emitC99EndDynamicLocalsAtDepth(WirC99Cursor* cursor, WirEmitter* emitter, byte depth)
+{
+	for (byte i = 0; i < cursor.localCount; i++)
+	{
+		if (cursor.localDepths[i] == depth && cursor.localDynamic[i])
+			emitter.emit(makeWirABC(LIFETIME_END, cursor.localRegisters[i], 0, 0));
+	}
+}
+
+void emitC99ResetDynamicScopes(WirC99Cursor* cursor, WirEmitter* emitter, byte minimumDepth)
+{
+	byte depth = cursor.blockDepth;
+	while (depth >= minimumDepth && depth != 0)
+	{
+		if (cursor.blockHasDynamic[depth])
+		{
+			emitC99EndDynamicLocalsAtDepth(cursor, emitter, depth);
+			emitter.emit(makeWirABC(STACK_RESET, c99StackMarkRegister(depth), 0, 0));
+		}
+		if (depth == 0)
+			return;
+		depth--;
+	}
+}
+
+byte c99StackMarkRegister(byte depth)
+{
+	if (depth >= 15)
+		return 1;
+	return (byte)(15 - depth);
+}
+
+void emitC99DefaultReturn(WirC99Cursor* cursor, WirEmitter* emitter)
+{
+	if (cursor.currentReturnType.kind == C99_TYPE_VOID && cursor.currentReturnType.pointerDepth == 0)
+	{
+		emitter.emit(makeWirABC(RET_VOID, 0, 0, 0));
+		return;
+	}
+	emitter.emit(makeWirAsBx(LDI16, C99_EXPR_REGISTER, 0));
+	emitter.emit(makeWirABC(RET, C99_EXPR_REGISTER, 0, 0));
 }
 
 const char[] c99DeclaratorName(WirC99Cursor* cursor, WirC99Declarator declarator)

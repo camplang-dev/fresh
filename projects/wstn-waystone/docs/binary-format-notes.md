@@ -209,6 +209,28 @@ Verifier and binder prefer this section when present and fall back to the older
 function record's return type/count fields for hand-authored Segment 1 through
 Segment 4 fixtures.
 
+Stage 21 makes grouped switch descriptors producer-visible. `SWITCHES` records
+keep the existing 16-byte shape, but multiple records may share the same
+`switch_id`; each record maps one integer case value to a displacement relative
+to the `SWITCH` instruction. A missing case falls through to the following
+instruction, so C99 lowering emits an explicit default jump immediately after
+the `SWITCH` instruction.
+
+Stage 21 also begins executing the dynamic-stack opcode family in the
+interpreter:
+
+- `STACK_MARK A`: records the current runtime object-count and memory mark in
+  register-indexed interpreter state.
+- `STACK_RESET A`: restores the object arena to a previous mark.
+- `ALLOCA_BYTES A, B`: allocates a mutable dynamic object whose byte size comes
+  from register `B` and returns its address in register `A`; non-positive sizes
+  trap.
+- `ALLOCA_TYPE A, Bx`: allocates a dynamic object using the bound type size.
+- `LIFETIME_BEGIN A`: currently records no serialized state and executes as a
+  no-op.
+- `LIFETIME_END A`: invalidates the addressed live runtime object so checked
+  later loads/stores trap.
+
 Known deferrals:
 
 - platform dynamic-library loading and ABI thunks beyond the Camp resolver
