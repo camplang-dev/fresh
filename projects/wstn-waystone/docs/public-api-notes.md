@@ -244,6 +244,8 @@ waystone run [--entry FUNCTION] file
 waystone verify file
 waystone assemble -o FILE file
 waystone disassemble -o FILE file
+waystone package-exe -o FILE file
+waystone package-lib -o FILE file
 waystone-c99 compile -o FILE file
 waystone-aot emit-c -o FILE file
 waystone-aot emit-asm -o FILE file
@@ -373,13 +375,43 @@ bridges. It is intentionally not a serialized binary record yet; the current
 `.wir` file continues to store canonical import/export/callsite facts while AOT
 derives bridge descriptors during binding/lowering.
 
+Packaging public names:
+
+- `WirPackageArtifactKind`
+- `WirCallbackTrapPolicy`
+- `WirCallbackCatalogOptions`
+- `WirPackageOptions`
+- `WirPackageResult`
+- `defaultWirCallbackCatalog`
+- `defaultWirPackageOptions`
+- `packageWirImage`
+- `validateWirRunCallbackCatalog`
+
+Stage 15 adds `src/waystone-pack` as the reusable packaging boundary. It reads,
+verifies, and binds `.wir` bytes, validates exported function shapes against a
+fixed callback catalog, and emits owned text artifacts for the first package
+paths. `INTERPRETED_EXECUTABLE` emits a C launcher stub that embeds the WIR
+image and calls a runtime-provided `WstnWaystoneRunEmbedded` entry point.
+`SHARED_LIBRARY` emits C export stubs for selected scalar exports that call a
+runtime-provided `WstnWaystoneInvokeEmbedded` entry point. The generated source
+is the concrete Stage 15 package artifact; final OS-specific linking and exact
+runtime entry implementation stay outside the canonical `.wir` bytes.
+
+The default callback catalog is scalar and conservative: `cdecl`, integer and
+pointer return classes, up to eight parameters, no floating-point parameters,
+and no aggregate parameters/returns. `waystone run` uses the same catalog
+validation before executing an image, so exported callback shapes unsupported by
+the selected interpreter artifact fail before execution. Callback traps do not
+throw through native frames; the default recorded policy is `STORE_LAST_ERROR`,
+with `DEFAULT_RETURN` and `ABORT` reserved as explicit artifact choices.
+
 Shared library build:
 
 - `src/waystone-lib/waystone-lib.campbuild`
 - artifact name `waystone`
 - excludes `waystone-c99`
-- includes core/read/write/verify/WIRS/emitter/flat64/bind/runtime/CLI/AOT
-  public surfaces that are currently ready
+- includes core/read/write/verify/WIRS/emitter/flat64/AVR/bind/runtime/CLI/AOT
+  and package public surfaces that are currently ready
 - exposes `waystoneLibraryApiVersion` as a small exported presence check
 
 C ABI review notes:

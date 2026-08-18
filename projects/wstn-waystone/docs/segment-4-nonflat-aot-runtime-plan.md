@@ -54,7 +54,7 @@ At the end of Segment 4:
 
 - [x] Stage 13 completed: AVR-like non-flat target and extension binding.
 - [x] Stage 14 completed: prototype x64 AOT compiler deepening.
-- [ ] Stage 15 completed: packaging, shared-library exports, and callback bridges.
+- [x] Stage 15 completed: packaging, shared-library exports, and callback bridges.
 - [ ] Stage 16 completed: advanced runtime debugging, safety, performance, and replacement.
 - [ ] Segment 4 public APIs reviewed and documented before implementation.
 - [ ] Segment 4 command-line surfaces reviewed and documented before implementation.
@@ -426,17 +426,17 @@ Implementation order:
 
 ### Completion Criteria
 
-- [ ] Packaging ownership is documented and implemented in the selected package/tool boundary.
-- [ ] Packaging tool can produce a self-contained interpreted executable for selected targets.
-- [ ] Shared-library export stub path works for at least one scalar export.
-- [ ] `bin/` deliverable build integrates packaging outputs without committing artifacts.
-- [ ] Generic interpreter callback thunk catalog is implemented or precisely deferred with documented build options and limitations.
-- [ ] `waystone run` rejects callback shapes unsupported by its selected thunk catalog.
-- [ ] Packaged interpreter/AOT artifact flow can generate or include exact callback stubs for known callback signatures, or the remaining work is explicitly scoped.
-- [ ] Callback trap/error policy is documented.
-- [ ] ABI bridge descriptors remain the durable model for imports, exports, callbacks, and runtime dispatch bridges.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Packaging ownership is documented and implemented in the selected package/tool boundary.
+- [x] Packaging tool can produce a self-contained interpreted executable for selected targets.
+- [x] Shared-library export stub path works for at least one scalar export.
+- [x] `bin/` deliverable build integrates packaging outputs without committing artifacts.
+- [x] Generic interpreter callback thunk catalog is implemented or precisely deferred with documented build options and limitations.
+- [x] `waystone run` rejects callback shapes unsupported by its selected thunk catalog.
+- [x] Packaged interpreter/AOT artifact flow can generate or include exact callback stubs for known callback signatures, or the remaining work is explicitly scoped.
+- [x] Callback trap/error policy is documented.
+- [x] ABI bridge descriptors remain the durable model for imports, exports, callbacks, and runtime dispatch bridges.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
@@ -473,6 +473,36 @@ Implementation order:
 ### Outstanding Compiler Bugs Affecting This Stage
 
 - None yet.
+
+### Current Status
+
+Stage 15 adds `src/waystone-pack` as the reusable package boundary and wires
+the public tool path into the existing `waystone` executable through
+`package-exe` and `package-lib` modes. The implemented package artifact is
+generated C stub source: interpreted executable stubs embed the `.wir` bytes and
+call a runtime-provided `WstnWaystoneRunEmbedded`, while shared-library export
+stubs emit scalar exported functions that call `WstnWaystoneInvokeEmbedded`.
+This gives the current toolchain concrete package outputs without baking
+host-specific link paths, loaded handles, or generated machine-code pointers
+into canonical WIR.
+
+The default callback catalog is represented by `WirCallbackCatalogOptions`:
+`cdecl`, up to eight integer/pointer-class parameters, integer/pointer returns,
+no floating-point values, and no aggregates. `waystone run` validates exported
+callback candidates against that catalog before execution, so unsupported
+callback shapes fail during the bind/package/run setup path instead of entering
+the interpreter. The callback trap policy is explicit in `WirCallbackTrapPolicy`;
+the default package policy is `STORE_LAST_ERROR`, with `DEFAULT_RETURN` and
+`ABORT` reserved as alternative artifact policies.
+
+Final verification for Stage 15:
+
+- `../dev/bin/campc test src/waystone-pack/waystone-pack.campbuild` passed with
+  3/3 tests.
+- `../dev/bin/campc test src/waystone-cli/waystone-cli.campbuild` passed with
+  8/8 tests.
+- `tools/build-deliverables.sh` rebuilt the ignored `bin/` deliverables with
+  the package command surface included.
 
 ## Stage 16: Advanced Runtime Debugging, Safety, Performance, and Replacement
 

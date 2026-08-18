@@ -172,6 +172,8 @@ waystone run [--entry FUNCTION] file
 waystone verify file
 waystone assemble -o FILE file
 waystone disassemble -o FILE file
+waystone package-exe -o FILE file
+waystone package-lib -o FILE file
 waystone-c99 compile -o FILE file
 waystone-aot emit-c -o FILE file
 waystone-aot emit-asm -o FILE file
@@ -196,6 +198,13 @@ It emits deterministic C source with `emit-c` and NASM-style x64 assembly with
 `emit-asm` for the prototype AOT subset. Both wrappers treat
 `main(string[] args)` as including the program name and return exit code 2 for
 malformed arguments.
+
+`src/waystone-pack` owns packaging semantics. The current `waystone package-exe`
+and `waystone package-lib` commands emit generated C stub source that embeds the
+WIR image and calls runtime-provided embedded-image entry points. The default
+interpreter callback catalog is `cdecl`, up to eight integer/pointer-class
+parameters, integer/pointer returns, no floats, and no aggregates. `waystone run`
+validates exported callback shapes against that catalog before execution.
 
 ## Compiler Bug Protocol
 
