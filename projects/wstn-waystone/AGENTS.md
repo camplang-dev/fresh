@@ -174,6 +174,7 @@ waystone assemble -o FILE file
 waystone disassemble -o FILE file
 waystone-c99 compile -o FILE file
 waystone-aot emit-c -o FILE file
+waystone-aot emit-asm -o FILE file
 ```
 
 When `--entry` is omitted, the CLI resolves a function named `main`; if no such
@@ -190,9 +191,11 @@ work.
 
 `waystone-c99` is a thin executable over `compileC99ToWir`. It uses a fixed
 Stage 12 command shape, not the shared `waystone-cli` parser. `waystone-aot`
-is a thin executable over `compileWirToNativeC` and emits deterministic C source
-for the prototype AOT subset. Both wrappers treat `main(string[] args)` as
-including the program name and return exit code 2 for malformed arguments.
+is a thin executable over `compileWirToNativeC` and `compileWirToX64Assembly`.
+It emits deterministic C source with `emit-c` and NASM-style x64 assembly with
+`emit-asm` for the prototype AOT subset. Both wrappers treat
+`main(string[] args)` as including the program name and return exit code 2 for
+malformed arguments.
 
 ## Compiler Bug Protocol
 

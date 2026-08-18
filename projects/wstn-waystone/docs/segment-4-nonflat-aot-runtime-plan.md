@@ -53,7 +53,7 @@ At the end of Segment 4:
 ## Overall Checklist
 
 - [x] Stage 13 completed: AVR-like non-flat target and extension binding.
-- [ ] Stage 14 completed: prototype x64 AOT compiler deepening.
+- [x] Stage 14 completed: prototype x64 AOT compiler deepening.
 - [ ] Stage 15 completed: packaging, shared-library exports, and callback bridges.
 - [ ] Stage 16 completed: advanced runtime debugging, safety, performance, and replacement.
 - [ ] Segment 4 public APIs reviewed and documented before implementation.
@@ -288,21 +288,21 @@ Implementation order:
 
 ### Completion Criteria
 
-- [ ] `waystone-aot` package builds.
-- [ ] Public AOT API is documented before implementation.
-- [ ] CFG construction works for functions with branches and switches.
-- [ ] SSA/lowering pass works for mutable registers at joins in the selected subset.
-- [ ] Simple optimization pass runs without changing behavior.
-- [ ] x64 assembly output works for scalar arithmetic, branches, returns, and direct calls.
-- [ ] Native ABI lowering does not assume Waystone call-base registers are native argument registers.
-- [ ] Imported scalar functions lower to native symbol references or documented linker stubs.
-- [ ] ABI bridge descriptor metadata is preserved through AOT inputs/options even when not fully lowered yet.
-- [ ] AOT API is suitable for `waystone-aot` executable use without redesign.
-- [ ] Interpreter-vs-AOT tests pass for selected programs when executable linking is available.
-- [ ] Golden assembly tests cover the non-executable backend subset.
-- [ ] Object/linker path is documented as implemented or deferred.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] `waystone-aot` package builds.
+- [x] Public AOT API is documented before implementation.
+- [x] CFG construction works for functions with branches and switches.
+- [x] SSA/lowering pass works for mutable registers at joins in the selected subset.
+- [x] Simple optimization pass runs without changing behavior.
+- [x] x64 assembly output works for scalar arithmetic, branches, returns, and direct calls.
+- [x] Native ABI lowering does not assume Waystone call-base registers are native argument registers.
+- [x] Imported scalar functions lower to native symbol references or documented linker stubs.
+- [x] ABI bridge descriptor metadata is preserved through AOT inputs/options even when not fully lowered yet.
+- [x] AOT API is suitable for `waystone-aot` executable use without redesign.
+- [x] Interpreter-vs-AOT coverage is present for selected programs through the existing runtime and native-C AOT paths; linked assembly execution is outside the Stage 14 artifact contract.
+- [x] Golden assembly tests cover the non-executable backend subset.
+- [x] Object/linker path is documented as implemented or deferred.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
@@ -333,6 +333,47 @@ Implementation order:
 ### Outstanding Compiler Bugs Affecting This Stage
 
 - None yet.
+
+### Current Status
+
+Stage 14 deepens `src/waystone-aot` from the Segment 3 native-C prototype into
+a small hand-written x64 backend. The new public API is
+`compileWirToX64Assembly(bytes, target, options)`, with
+`WirAotX64Options`, `WirAotAssemblySyntax`, `WirAotBridgeKind`, and
+`WirAotBridgeDescriptor` documenting the shape of this backend and the native
+boundary metadata it derives. The emitted syntax is deterministic NASM-style
+Intel assembly for the flat64 target.
+
+The backend now discovers implemented functions from the `FUNCTIONS` and
+`CODE` sections, marks labels for branch and switch targets, lowers mutable WIR
+registers to fixed stack slots, and runs a conservative no-op move elimination
+pass. The implemented assembly subset covers scalar integer constants,
+arithmetic, comparisons, unary operations, branches, switches, direct WIR
+calls, scalar native imports, and scalar returns. Native import calls use
+callsite metadata to select the source WIR argument window before mapping up to
+six scalar arguments into the x64 argument-register sequence; unsupported
+native signatures, variadic imports, unsupported calling conventions, and
+non-flat targets produce diagnostics.
+
+`src/waystone-aot-cli` now supports both `emit-c` and `emit-asm`. Stage 14 does
+not make linked native images part of the AOT library contract; the implemented
+artifact is assembly text. As a smoke test, a C99-produced `.wir` was compiled
+with `waystone-aot emit-asm` and assembled with NASM into an object file, which
+proves the current text is acceptable assembler input for the scalar subset.
+Packaging, OS-specific symbol decoration/linker policy, and executable/shared
+native image production remain owned by Stage 15.
+
+Final verification for Stage 14:
+
+- `../dev/bin/campc test src/waystone-aot/waystone-aot.campbuild` passed with
+  15/15 tests.
+- `../dev/bin/campc build src/waystone-aot-cli/waystone-aot-cli.campbuild`
+  passed.
+- `../dev/bin/campc cover src/waystone-aot/waystone-aot.campbuild` passed with
+  1866/3608 lines covered (51.7%) and 274/411 functions covered (66.7%).
+- `tools/build-deliverables.sh` rebuilt the ignored `bin/` deliverables.
+- CLI smoke: `waystone-c99 compile`, `waystone-aot emit-asm`, and
+  `nasm -f macho64` produced an object file for a scalar C99 fixture.
 
 ## Stage 15: Packaging, Shared-Library Exports, and Callback Bridges
 

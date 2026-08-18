@@ -1,6 +1,6 @@
 # Waystone Binary Format Notes
 
-Status: living notes through Segment 4 Stage 13.
+Status: living notes through Segment 4 Stage 14.
 
 These notes track the subset of the draft binary format implemented by the
 current source tree. The authoritative design remains
@@ -201,6 +201,13 @@ Known deferrals:
   dispatch hook;
 - WIR-to-WIR executable dependency binding;
 - callback ABI bridge descriptor records.
+
+Segment 4 Stage 14 adds no new serialized sections. The x64 AOT backend derives
+`WirAotBridgeDescriptor` values from already-serialized import, export,
+function, and callsite records during binding/lowering. Those descriptors are
+public AOT metadata, not canonical `.wir` records yet, so `.wir` files remain
+free of host paths, process handles, generated code pointers, object-file
+relocations, or linker decisions.
 
 Runtime-executed instruction subset:
 

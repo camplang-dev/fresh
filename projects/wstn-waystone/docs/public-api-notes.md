@@ -1,6 +1,6 @@
 # Waystone Public API Notes
 
-Status: living notes through Segment 4 Stage 13.
+Status: living notes through Segment 4 Stage 14.
 
 All Waystone Camp source uses namespace `Wstn`. Package boundaries are expressed
 through build files and source layout, not through namespace nesting. Public type
@@ -246,6 +246,7 @@ waystone assemble -o FILE file
 waystone disassemble -o FILE file
 waystone-c99 compile -o FILE file
 waystone-aot emit-c -o FILE file
+waystone-aot emit-asm -o FILE file
 ```
 
 `runWirCliArgs` uses the import-free runtime convenience path.
@@ -270,10 +271,11 @@ and general ABI-aware native variadic thunking remain later work.
 Stage 12 adds two thin executable wrappers. `src/waystone-c99-cli` builds the
 `waystone-c99` executable and routes `compile -o out.wir input.c` through the
 in-memory `compileC99ToWir` API. `src/waystone-aot-cli` builds the
-`waystone-aot` executable and routes `emit-c -o out.c input.wir` through the
-prototype AOT API. These wrappers currently use fixed-form argument parsing
-rather than the shared `waystone-cli` parser; their command surface is small and
-intentionally stable enough for smoke testing.
+`waystone-aot` executable and routes `emit-c -o out.c input.wir` and
+`emit-asm -o out.asm input.wir` through the prototype AOT APIs. These wrappers
+currently use fixed-form argument parsing rather than the shared `waystone-cli`
+parser; their command surface is small and intentionally stable enough for
+smoke testing.
 
 C99 producer public names:
 
@@ -333,8 +335,13 @@ and a real C preprocessor/header model.
 AOT public names:
 
 - `WirAotOptions`
+- `WirAotAssemblySyntax`
+- `WirAotBridgeKind`
+- `WirAotBridgeDescriptor`
+- `WirAotX64Options`
 - `WirAotResult`
 - `compileWirToNativeC`
+- `compileWirToX64Assembly`
 
 The Stage 12 AOT API is deliberately honest and narrow. It reads, verifies, and
 binds `.wir` bytes, then emits deterministic C source for a scalar subset:
@@ -344,6 +351,27 @@ returns. It does not assume Waystone call-base registers are native ABI
 registers; generated calls are ordinary C calls based on callee/callsite
 metadata. Unsupported opcodes or signatures produce diagnostics rather than
 silently generating misleading native code.
+
+Stage 14 adds deterministic textual x64 assembly output through
+`compileWirToX64Assembly`. The current syntax is `NASM_INTEL`; the first target
+contract is flat64 with 8-byte little-endian data pointers. The backend builds a
+small function/label discovery pass, lowers WIR registers to fixed stack slots,
+runs a conservative no-op move elimination pass, and emits scalar integer
+arithmetic, comparisons, branches, switches, direct WIR calls, returns, and
+native import calls.
+
+Native import lowering uses callsite metadata for the source WIR argument
+window, then maps up to six scalar arguments into the selected x64 register
+sequence. Imported scalar functions are emitted as external symbols. Unsupported
+native signatures, variadic imports, non-`cdecl` imports, and non-flat targets
+produce diagnostics rather than partial code.
+
+`WirAotBridgeDescriptor` is the public semantic shape for native boundary
+metadata. Stage 14 uses it for native import validation and reserves bridge
+kinds for WIR calls, export wrappers, callback entries, and runtime dispatch
+bridges. It is intentionally not a serialized binary record yet; the current
+`.wir` file continues to store canonical import/export/callsite facts while AOT
+derives bridge descriptors during binding/lowering.
 
 Shared library build:
 
