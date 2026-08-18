@@ -1,6 +1,6 @@
 # Waystone Public API Notes
 
-Status: current through Segment 5 Stage 17.
+Status: current through Segment 5 Stage 18.
 
 All Waystone Camp source uses namespace `Wstn`. Package boundaries are expressed
 through build files and source layout, not through namespace nesting. Public type
@@ -332,10 +332,14 @@ C99 producer public names:
 
 - `WirC99CompileOptions`
 - `WirC99CompileResult`
+- `WirC99SourceUnit`
+- `WirC99Text`
+- `WirC99ProjectOptions`
 - `WirC99SourceRange`
 - `WirC99SourceDiagnostic`
 - `WirC99SourceDiagnosticList`
 - `compileC99ToWir`
+- `compileC99SourcesToWir`
 
 The C99 producer API is deliberately in-memory. It returns owned `.wir` bytes
 and diagnostics, and it emits through `WirEmitter`; it does not hand-pack binary
@@ -395,6 +399,23 @@ and borrowed expected/actual/note text. Stage 17 intentionally keeps rendered
 diagnostic text out of the public API; Stage 28 will decide the final rendering
 surface after preprocessing, include stacks, macro expansion notes, and recovery
 exist.
+
+Stage 18 keeps `compileC99ToWir` as the single-source convenience API and adds
+`compileC99SourcesToWir` for source-unit/project compilation. The project API
+accepts transparent `WirC99SourceUnit` values and `WirC99ProjectOptions` with
+wrapped text slices for include roots, `-D` definitions, and `-U` undefinitions.
+The `WirC99Text` wrapper is intentional because Camp does not support arrays of
+expanded `const char[]` values directly, and the wrapper is a clearer C ABI
+shape anyway.
+
+The Stage 18 preprocessor is not a standalone public API. It is an internal
+layer used by C99 compilation. It supports line splicing, logical line joining
+for open parentheses, quoted and angle includes through logical source units and
+include roots, object-like/function-like/variadic macros, basic stringification
+and token pasting, conditional directives, `#line`, `#error`, and ignored
+unsupported pragmas as warnings. Rendered CLI diagnostics now include the first
+source diagnostic line/column and expected/actual/note fields, but the final
+rendering API remains Stage 28 work.
 
 AOT public names:
 

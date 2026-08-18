@@ -46,7 +46,7 @@ bin/waystone verify program.wir
 bin/waystone run program.wir
 bin/waystone disassemble -o program.out.wirs program.wir
 
-bin/waystone-c99 compile -o program.wir program.c
+bin/waystone-c99 compile -I include/waystone-c99 -DNAME=VALUE -o program.wir program.c
 
 bin/waystone-aot emit-c -o program.c program.wir
 bin/waystone-aot emit-asm -o program.asm program.wir
@@ -63,6 +63,8 @@ the `.wir` image; final platform-specific linking is still a separate step.
 
 - `docs/`: draft specification, public API notes, binary format notes, and
   frozen segment plans.
+- `include/waystone-c99`: minimal C99 header overlay used by the current
+  preprocessor-era frontend.
 - `src/waystone-core`: shared format constants, ids, opcodes, diagnostics, and
   semantic vocabulary.
 - `src/waystone-read` and `src/waystone-write`: low-level in-memory binary

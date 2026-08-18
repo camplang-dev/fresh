@@ -88,7 +88,7 @@ At the end of Segment 5:
 
 - [x] Stage 17 completed: baseline conformance matrix, corpus harness, and
   diagnostics framework.
-- [ ] Stage 18 completed: preprocessing, include handling, and preprocessing
+- [x] Stage 18 completed: preprocessing, include handling, and preprocessing
   diagnostics.
 - [ ] Stage 19 completed: declarations, type system, multi-translation-unit
   symbol model, and function signature records.
@@ -117,7 +117,7 @@ At the end of Segment 5:
   each stage begins.
 - [x] Segment 5 public APIs reviewed and documented before implementation of
   each stage that changes public surfaces.
-- [ ] Segment 5 command-line APIs reviewed and documented before implementation
+- [x] Segment 5 command-line APIs reviewed and documented before implementation
   of each stage that changes CLI behavior.
 - [ ] All Segment 5 tests pass with the current development Camp compiler.
 - [ ] No unresolved Segment 5 compiler workarounds remain, or each remaining
@@ -360,42 +360,89 @@ Implementation work:
 
 ### Completion Criteria
 
-- [ ] Preprocessor package/source layer builds as part of `waystone-c99`.
-- [ ] `compileC99ToWir` can accept multiple logical source files through an API
+- [x] Preprocessor package/source layer builds as part of `waystone-c99`.
+- [x] `compileC99ToWir` can accept multiple logical source files through an API
   shape reviewed before implementation.
-- [ ] `waystone-c99 compile` supports include roots and `-D`/`-U` style macro
+- [x] `waystone-c99 compile` supports include roots and `-D`/`-U` style macro
   definitions after CLI review.
-- [ ] Object-like, function-like, and variadic macros have positive tests.
-- [ ] Stringification and token pasting have positive and negative tests.
-- [ ] Conditional compilation selects the correct branch for integer expressions
+- [x] Object-like, function-like, and variadic macros have positive tests.
+- [x] Stringification and token pasting have positive and negative tests.
+- [x] Conditional compilation selects the correct branch for integer expressions
   used by typical portable headers.
-- [ ] Include stack diagnostics identify the including source and the included
+- [x] Include stack diagnostics identify the including source and the included
   logical name without local absolute paths.
-- [ ] Macro-expansion diagnostics include at least one useful expansion note.
-- [ ] zlib and libpng public headers preprocess far enough to reveal the next
+- [x] Macro-expansion diagnostics include at least one useful expansion note.
+- [x] zlib and libpng public headers preprocess far enough to reveal the next
   unsupported frontend feature rather than failing on preprocessing itself.
-- [ ] Relevant targeted tests pass.
-- [ ] Full package suite passes before the stage is checked off.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Relevant targeted tests pass.
+- [x] Full package suite passes before the stage is checked off.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Decisions Before Beginning
 
 1. Should preprocessing be exposed as a public library API?
   - Best guess: expose only through C99 compile options/results in this stage;
     add a standalone API only if tests or tooling need it.
+  - Decision: keep preprocessing internal. Expose source-unit/project
+    compilation through `compileC99SourcesToWir`, and let preprocessing remain
+    an implementation detail until Stage 28 decides final diagnostic rendering.
 2. What should include-root options be named on the CLI?
   - Best guess: `-I PATH`, `-D NAME[=VALUE]`, and `-U NAME`, matching C tool
     habits.
+  - Decision: support `-I PATH`, `-IPATH`, `-D NAME[=VALUE]`, `-DNAME[=VALUE]`,
+    `-U NAME`, and `-UNAME` in `waystone-c99 compile`.
 3. How should builtin macros be supplied?
   - Best guess: target/profile code supplies a small builtin macro table, and
     callers may add definitions through compile options.
+  - Decision: Stage 18 does not add target builtin macros beyond caller-supplied
+    `-D` definitions and header overlay macros. Stage 19 and Stage 26 will own
+    target/profile builtin type and library facts.
 4. Should trigraphs be implemented now?
   - Best guess: document policy in the support matrix; implement only if the
     selected corpus or conformance fixtures require them.
+  - Decision: do not implement trigraphs in Stage 18. Keep them documented as a
+    profile decision because the pinned zlib/libpng header smoke does not need
+    them.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
 - None yet.
+
+### Current Status
+
+Stage 18 adds an internal preprocessor layer inside `waystone-c99`, a
+source-unit project API, command-line include/macro flags, a minimal tracked
+`include/waystone-c99` header overlay, and source diagnostic output from the
+`waystone-c99` CLI. The preprocessor supports line splicing, logical line
+joining while parentheses are open, logical and file-root includes, object-like
+macros, function-like macros, variadic macros with `__VA_ARGS__`, basic
+stringification, basic token pasting, conditional directives, `#line`, `#error`,
+and ignored unsupported pragmas as warnings.
+
+Public API changes:
+
+- `WirC99SourceUnit`
+- `WirC99Text`
+- `WirC99ProjectOptions`
+- `compileC99SourcesToWir`
+
+CLI changes:
+
+- `waystone-c99 compile -I PATH -D NAME[=VALUE] -U NAME -o FILE input.c`
+- Joined flag forms `-IPATH`, `-DNAME[=VALUE]`, and `-UNAME` are also accepted.
+
+Corpus header smoke:
+
+- zlib 1.3.2 `zlib.h` preprocesses with `include/waystone-c99` and the zlib
+  source root, then reaches an unsupported C construct diagnostic.
+- libpng 1.6.58 `png.h` preprocesses with `include/waystone-c99`, the libpng
+  source root, a copied `pnglibconf.h.prebuilt` in ignored scratch space, and
+  the zlib source root, then reaches parser syntax diagnostics.
+
+Implementation note: the Stage 18 preprocessor keeps temporary source buffers
+alive so macro definitions and diagnostics can retain slices during a compile.
+Stage 22 should replace this with owned source storage as part of the planned
+frontend refactor.
 
 ## Stage 19: Declarations, Type System, Translation Units, And Signatures
 

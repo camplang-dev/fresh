@@ -1,6 +1,6 @@
 # Waystone C99 Support Matrix
 
-Status: created for Segment 5 Stage 17. This is a living document during
+Status: current through Segment 5 Stage 18. This is a living document during
 Segment 5 and should be updated as each stage changes compiler, interpreter, or
 packaging behavior.
 
@@ -56,17 +56,18 @@ Minimum libpng smoke workload:
 
 | Area | Status | Stage | Notes |
 | --- | --- | --- | --- |
-| Logical source files and source ranges | Planned | 17, 18 | Stage 17 adds baseline diagnostic source ranges; Stage 18 adds multi-file source management. |
-| Comment skipping | Partial | 18 | Current parser skips `//` and `/* */` comments directly. |
-| line splicing | Not Started | 18 | Required before real preprocessing. |
-| object-like macros | Not Started | 18 | Required for all real headers. |
-| function-like macros | Not Started | 18 | Required for zlib/libpng headers. |
-| variadic macros | Not Started | 18 | Required for practical hosted headers and diagnostics. |
-| stringification and token pasting | Not Started | 18 | Required for real macro compatibility. |
-| `#include` search | Not Started | 18 | Must use logical paths in diagnostics. |
-| conditional directives | Not Started | 18 | Includes `#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`, `#endif`, and `defined`. |
-| `#line`, `#error`, `#pragma` policy | Not Started | 18 | Pragmas may diagnose unsupported unless corpus requires selected handling. |
-| trigraphs | Profile Decision | 18 | Implement only if selected corpus/conformance policy requires them. |
+| Logical source files and source ranges | Partial | 17, 18 | Stage 18 adds `compileC99SourcesToWir` and logical include names; full include/macro source mapping remains Stage 28 work. |
+| Comment skipping | Partial | 18 | Current parser skips comments and the preprocessor preserves strings/chars while processing directives and macro text. |
+| line splicing | Implemented | 18 | Backslash-newline and CRLF splices are handled before directive processing. |
+| logical line joining | Implemented | 18 | Physical lines are joined while parentheses are open so multiline macro invocations preprocess. |
+| object-like macros | Implemented | 18 | Includes command-line `-D` definitions. |
+| function-like macros | Partial | 18 | Basic substitution works; full C99 corner cases and arity diagnostics remain later hardening. |
+| variadic macros | Partial | 18 | `__VA_ARGS__` substitution works for the supported subset. |
+| stringification and token pasting | Partial | 18 | Basic `#param` and `##` support exists. Escaping/corner cases need later hardening. |
+| `#include` search | Partial | 18 | Quoted and angle includes search logical source units and configured roots. Include cycles are depth-limited but not yet identity-deduplicated. |
+| conditional directives | Partial | 18 | Supports `#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`, `#endif`, `defined`, boolean/comparison/additive expressions, macro-valued expressions, and integer suffix stripping. |
+| `#line`, `#error`, `#pragma` policy | Partial | 18 | `#line` is accepted as a no-op, `#error` is an error, unsupported pragmas are warnings. |
+| trigraphs | Profile Decision | 18 | Not implemented; keep as an explicit profile decision. |
 
 ## Declarations, Types, And Linkage
 
