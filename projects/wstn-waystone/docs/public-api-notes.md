@@ -217,6 +217,8 @@ waystone run [--entry FUNCTION] file
 waystone verify file
 waystone assemble -o FILE file
 waystone disassemble -o FILE file
+waystone-c99 compile -o FILE file
+waystone-aot emit-c -o FILE file
 ```
 
 `runWirCliArgs` uses the import-free runtime convenience path.
@@ -237,6 +239,14 @@ flags; the generic executable does not yet implement a libc-aware `printf`
 bridge because WIR rodata addresses are runtime addresses, not native `char*`
 pointers. Floats, structs, struct returns, type-preserving callsite metadata,
 and general ABI-aware native variadic thunking remain later work.
+
+Stage 12 adds two thin executable wrappers. `src/waystone-c99-cli` builds the
+`waystone-c99` executable and routes `compile -o out.wir input.c` through the
+in-memory `compileC99ToWir` API. `src/waystone-aot-cli` builds the
+`waystone-aot` executable and routes `emit-c -o out.c input.wir` through the
+prototype AOT API. These wrappers currently use fixed-form argument parsing
+rather than the shared `waystone-cli` parser; their command surface is small and
+intentionally stable enough for smoke testing.
 
 C99 producer public names:
 
@@ -292,6 +302,30 @@ Still unsupported in the C99 frontend: `switch`, full pointer lvalue
 assignment, struct/union member access in expressions, struct/union copies,
 volatile access descriptors, VM-level `va_*`, bit-fields, floating-point calls,
 and a real C preprocessor/header model.
+
+AOT public names:
+
+- `WirAotOptions`
+- `WirAotResult`
+- `compileWirToNativeC`
+
+The Stage 12 AOT API is deliberately honest and narrow. It reads, verifies, and
+binds `.wir` bytes, then emits deterministic C source for a scalar subset:
+register setup, integer arithmetic/comparison/branches, internal direct calls,
+fixed scalar native imports as C `extern int64_t` references, and scalar
+returns. It does not assume Waystone call-base registers are native ABI
+registers; generated calls are ordinary C calls based on callee/callsite
+metadata. Unsupported opcodes or signatures produce diagnostics rather than
+silently generating misleading native code.
+
+Shared library build:
+
+- `src/waystone-lib/waystone-lib.campbuild`
+- artifact name `waystone`
+- excludes `waystone-c99`
+- includes core/read/write/verify/WIRS/emitter/flat64/bind/runtime/CLI/AOT
+  public surfaces that are currently ready
+- exposes `waystoneLibraryApiVersion` as a small exported presence check
 
 C ABI review notes:
 

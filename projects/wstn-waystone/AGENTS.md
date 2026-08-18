@@ -66,6 +66,13 @@ AOT from ABI bridge descriptors rather than compiled from C helper sources.
 - `src/waystone-c99` contains the early custom C99 frontend/producer.
 - `src/waystone-cli` contains the CLI library surface.
 - `src/waystone` contains the current `waystone` executable wrapper.
+- `src/waystone-c99-cli` contains the `waystone-c99` executable wrapper.
+- `src/waystone-aot` contains the prototype AOT/native C emitter library.
+- `src/waystone-aot-cli` contains the `waystone-aot` executable wrapper.
+- `src/waystone-lib` builds the non-C99 shared library artifact named
+  `waystone`.
+- `tools/build-deliverables.sh` builds Stage 12 deliverables into ignored
+  repository `bin/` and moves stale ignored artifacts under `tmp/`.
 
 Tests live with their package, usually under `src/<package>/tests`. Top-level
 integration tests should stay minimal and cross-layer. If Camp's test runner
@@ -95,11 +102,21 @@ for build in \
   src/waystone-target-flat64/waystone-target-flat64.campbuild \
   src/waystone-runtime/waystone-runtime.campbuild \
   src/waystone-c99/waystone-c99.campbuild \
-  src/waystone-cli/waystone-cli.campbuild
+  src/waystone-cli/waystone-cli.campbuild \
+  src/waystone-aot/waystone-aot.campbuild \
+  src/waystone/waystone.campbuild \
+  src/waystone-c99-cli/waystone-c99-cli.campbuild \
+  src/waystone-aot-cli/waystone-aot-cli.campbuild \
+  src/waystone-lib/waystone-lib.campbuild
 do
   ../dev/bin/campc test "$build" || exit 1
 done
 ```
+
+Use `tools/build-deliverables.sh` to produce the current runnable artifacts.
+It creates target-specific artifact directories plus convenience links such as
+`bin/waystone`, `bin/waystone-c99`, `bin/waystone-aot`, and the target shared
+library link.
 
 Use `campc cover` when coverage work is requested. Test artifacts use `_TEST`
 outputs and coverage artifacts use `_COVER` outputs by compiler design.
@@ -155,6 +172,8 @@ waystone run [--entry FUNCTION] file
 waystone verify file
 waystone assemble -o FILE file
 waystone disassemble -o FILE file
+waystone-c99 compile -o FILE file
+waystone-aot emit-c -o FILE file
 ```
 
 When `--entry` is omitted, the CLI resolves a function named `main`; if no such
@@ -168,6 +187,12 @@ integer/pointer-class parameters. This is enough for Stage 9 smoke tests such as
 CLI wrapper. Import remapping flags, broader dynamic loading policy, typed
 callsite metadata, variadic imports, and native callback thunks remain Segment 3
 work.
+
+`waystone-c99` is a thin executable over `compileC99ToWir`. It uses a fixed
+Stage 12 command shape, not the shared `waystone-cli` parser. `waystone-aot`
+is a thin executable over `compileWirToNativeC` and emits deterministic C source
+for the prototype AOT subset. Both wrappers treat `main(string[] args)` as
+including the program name and return exit code 2 for malformed arguments.
 
 ## Compiler Bug Protocol
 

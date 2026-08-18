@@ -131,15 +131,15 @@ At the end of Segment 3:
 - [x] Stage 9 completed: imports/exports, scalar native interop, minimal CLI, and first C99 import slice.
 - [x] Stage 10 completed: C99 parser/type/declarator foundation.
 - [x] Stage 11 completed: C99 execution subset, native variadic imports, and practical corpus.
-- [ ] Stage 12 completed: deliverable executables/shared library, prototype AOT surface, and runtime/API stabilization.
+- [x] Stage 12 completed: deliverable executables/shared library, prototype AOT surface, and runtime/API stabilization.
 - [x] Segment 3 absorbs runtime/emitter architecture items promoted from the Segment 2 post-review backlog.
 - [x] Segment 3 public APIs reviewed and documented in `docs/public-api-notes.md`.
 - [x] Segment 3 command-line surfaces reviewed and documented.
 - [x] Segment 3 binary subset documented in `docs/binary-format-notes.md`.
-- [ ] End-of-segment deliverables exist in ignored `bin/`: `waystone`,
+- [x] End-of-segment deliverables exist in ignored `bin/`: `waystone`,
   `waystone-c99`, `waystone-aot`, and the `waystone` shared library.
-- [ ] All Segment 3 tests pass with `../dev/bin/campc`.
-- [ ] No unresolved Segment 3 compiler workarounds remain, or each remaining workaround is documented here and in `../dev/tests/OutstandingBugs.md`.
+- [x] All Segment 3 tests pass with `../dev/bin/campc`.
+- [x] No unresolved Segment 3 compiler workarounds remain, or each remaining workaround is documented here and in `../dev/tests/OutstandingBugs.md`.
 - [ ] Segment 3 plan frozen after completion.
 
 ## Standing Segment Rules
@@ -174,7 +174,12 @@ for build in \
   src/waystone-target-flat64/waystone-target-flat64.campbuild \
   src/waystone-runtime/waystone-runtime.campbuild \
   src/waystone-c99/waystone-c99.campbuild \
-  src/waystone-cli/waystone-cli.campbuild
+  src/waystone-cli/waystone-cli.campbuild \
+  src/waystone-aot/waystone-aot.campbuild \
+  src/waystone/waystone.campbuild \
+  src/waystone-c99-cli/waystone-c99-cli.campbuild \
+  src/waystone-aot-cli/waystone-aot-cli.campbuild \
+  src/waystone-lib/waystone-lib.campbuild
 do
   ../dev/bin/campc test "$build" || exit 1
 done
@@ -184,13 +189,12 @@ done
 
 - Stage 10 may add internal parser/type modules under `src/waystone-c99`; add a
   separate package only if the C99 frontend needs a public reusable parser API.
-- Stage 12 adds `src/waystone-c99-cli` or an executable wrapper under
-  `src/waystone-c99` after build/package review.
-- Stage 12 adds `src/waystone-aot` for the first native-image/AOT command
-  surface.
-- Stage 12 adds packaging/build tooling under `tools/` or `scripts/`; add
-  `src/waystone-pack` only if packaging needs library ownership separate from
-  `waystone-cli`.
+- Stage 12 adds `src/waystone-c99-cli` as the executable wrapper for
+  `waystone-c99`.
+- Stage 12 adds `src/waystone-aot` for the prototype AOT/native C emitter and
+  `src/waystone-aot-cli` as the executable wrapper for `waystone-aot`.
+- Stage 12 adds `src/waystone-lib` for the non-C99 shared library and
+  `tools/build-deliverables.sh` for local deliverable builds.
 - Do not add a separate linker package in Stage 9 unless WIR-to-WIR binding
   needs independent ownership. Prefer extending `waystone-bind`,
   `waystone-runtime`, and `waystone-cli` first.
@@ -842,21 +846,53 @@ Spec references:
 
 ### Completion Criteria
 
-- [ ] Build process writes ignored `bin/waystone`, `bin/waystone-c99`, `bin/waystone-aot`, and the `waystone` shared library.
-- [ ] `waystone` executable can assemble/disassemble `.wirs`, verify `.wir`, and execute `.wir`.
-- [ ] `waystone-c99` executable can compile the supported C subset to `.wir`.
-- [ ] `waystone` shared library exposes emitter, verification, execution, and other non-C99 public APIs that are ready.
-- [ ] `waystone-aot` executable can produce the selected native artifact for the supported subset, or clearly emits the closest implemented artifact with diagnostics.
-- [ ] Prototype AOT API is documented before implementation.
-- [ ] Native ABI lowering does not assume Waystone call-base registers are native argument registers.
-- [ ] Imported scalar functions lower to native symbol references or documented linker stubs in AOT output.
-- [ ] Runtime/module API improvements needed by deliverables are implemented and documented.
-- [ ] Callback capability model is documented and linked to Segment 4 Stage 15 for executable thunk/package enforcement.
-- [ ] Non-flat target proof is explicitly scheduled for Segment 4 Stage 13.
-- [ ] Deep debugging, hot replacement, checked memory shadowing, and full VM varargs are implemented or precisely carried forward to Segment 4/later stages.
-- [ ] Public API and CLI docs are updated.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Build process writes ignored `bin/waystone`, `bin/waystone-c99`, `bin/waystone-aot`, and the `waystone` shared library.
+- [x] `waystone` executable can assemble/disassemble `.wirs`, verify `.wir`, and execute `.wir`.
+- [x] `waystone-c99` executable can compile the supported C subset to `.wir`.
+- [x] `waystone` shared library exposes emitter, verification, execution, and other non-C99 public APIs that are ready.
+- [x] `waystone-aot` executable can produce the selected native artifact for the supported subset, or clearly emits the closest implemented artifact with diagnostics.
+- [x] Prototype AOT API is documented before implementation.
+- [x] Native ABI lowering does not assume Waystone call-base registers are native argument registers.
+- [x] Imported scalar functions lower to native symbol references or documented linker stubs in AOT output.
+- [x] Runtime/module API improvements needed by deliverables are implemented and documented.
+- [x] Callback capability model is documented and linked to Segment 4 Stage 15 for executable thunk/package enforcement.
+- [x] Non-flat target proof is explicitly scheduled for Segment 4 Stage 13.
+- [x] Deep debugging, hot replacement, checked memory shadowing, and full VM varargs are implemented or precisely carried forward to Segment 4/later stages.
+- [x] Public API and CLI docs are updated.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
+
+### Current Status
+
+Stage 12 adds the deliverable package surface without freezing Segment 3 yet.
+`tools/build-deliverables.sh` moves existing ignored `bin/` artifacts into
+ignored `tmp/stale-bin-*`, builds serially, and creates convenience links:
+`bin/waystone`, `bin/waystone-c99`, `bin/waystone-aot`, and the target shared
+library link such as `bin/libwaystone.dylib`.
+
+`src/waystone-c99-cli` builds the `waystone-c99` executable. Its command shape
+is `waystone-c99 compile -o FILE file`, and it routes through
+`compileC99ToWir`.
+
+`src/waystone-aot` adds `compileWirToNativeC`, a prototype AOT API that emits
+deterministic C source for a scalar subset. It verifies and binds the input
+before emission, emits ordinary C calls for internal WIR calls, emits fixed
+scalar native imports as external C symbol references, and diagnoses
+unsupported opcodes/signatures.
+
+`src/waystone-aot-cli` builds the `waystone-aot` executable. Its command shape
+is `waystone-aot emit-c -o FILE file`.
+
+`src/waystone-lib` builds a shared library artifact named `waystone`, excluding
+the C99 frontend and including the current non-C99 core/read/write/verify/WIRS/
+emitter/target/binder/runtime/CLI/AOT public surfaces. It also exports
+`waystoneLibraryApiVersion` as a tiny presence/version check.
+
+Runtime/module APIs did not need structural changes beyond the Stage 11 import
+flag pass-through for the Stage 12 deliverables. Persistent module instances,
+deeper import caches, callback thunk enforcement, package stubs, and advanced
+debug/safety/runtime state continue into Segment 4 where they have clearer
+pressure from non-flat/AOT/package work.
 
 ### Design Decisions Before Beginning
 
