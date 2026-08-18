@@ -146,6 +146,31 @@ instruction with that id, and then add every case record with
 `addSwitchCaseFor`. This keeps the public surface explicit without exposing the
 emitter's internal switch table layout.
 
+## Segment 5 Stage 22 API Review
+
+No public API renames are planned after the Stage 17 through Stage 21 review.
+
+The C99 API remains intentionally data-oriented:
+
+- `WirC99CompileOptions`, `WirC99ProjectOptions`, `WirC99SourceUnit`, and
+  diagnostic structs are transparent Camp structs.
+- Compile results own their byte buffer and expose diagnostics directly.
+- The source diagnostic list remains fixed-capacity for now; Stage 28 should
+  revisit capacity and rendered diagnostic helpers when recovery can produce
+  multiple independent diagnostics.
+
+The runtime API remains C-ABI friendly:
+
+- `WirNativeImportResolver` is a newtype delegate callback.
+- `WirRuntimeHost` is a transparent holder of callbacks and policy fields,
+  not an interface that foreign callers must implement.
+- `WirRuntimeModule` is a fixed struct intended to be allocated by callers that
+  want persistent module state.
+
+The emitter remains a class/handle because it owns large mutable builder state.
+The new grouped-switch methods are deliberately plain verbs and avoid property
+accessor names.
+
 Target and binder public names:
 
 - `WirTarget`

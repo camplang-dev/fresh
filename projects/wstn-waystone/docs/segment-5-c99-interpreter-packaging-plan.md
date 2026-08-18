@@ -96,7 +96,7 @@ At the end of Segment 5:
   target-sized constants.
 - [x] Stage 21 completed: control flow, CFG lowering, dynamic stack storage,
   and lifetime instrumentation.
-- [ ] Stage 22 completed: first recalibration and frontend/runtime refactor
+- [x] Stage 22 completed: first recalibration and frontend/runtime refactor
   checkpoint.
 - [ ] Stage 23 completed: aggregates, unions, bit-fields, initializers, and
   object representation behavior.
@@ -782,32 +782,106 @@ Implementation work:
 
 ### Completion Criteria
 
-- [ ] Frontend file/module split is intentional and documented.
-- [ ] Runtime file/module split is intentional and documented.
-- [ ] Public API review notes are added to `docs/public-api-notes.md`.
-- [ ] Binary-format changes from Stages 17 through 21 are documented.
-- [ ] No known stale compiler workarounds remain unless they are still logged.
-- [ ] Coverage is measured for high-risk packages and gaps are recorded here.
-- [ ] At least one refactor or cleanup commit improves maintainability without
+- [x] Frontend file/module split is intentional and documented.
+- [x] Runtime file/module split is intentional and documented.
+- [x] Public API review notes are added to `docs/public-api-notes.md`.
+- [x] Binary-format changes from Stages 17 through 21 are documented.
+- [x] No known stale compiler workarounds remain unless they are still logged.
+- [x] Coverage is measured for high-risk packages and gaps are recorded here.
+- [x] At least one refactor or cleanup commit improves maintainability without
   changing behavior, unless review finds no useful refactor.
-- [ ] Relevant targeted tests pass.
-- [ ] Full package suite passes before the stage is checked off.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Relevant targeted tests pass.
+- [x] Full package suite passes before the stage is checked off.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Decisions Before Beginning
 
 1. Is the C99 frontend ready to split into separate package directories?
   - Best guess: keep one package, split source files inside `src/waystone-c99`.
+  - Decision: keep one package; split source files inside `src/waystone-c99`
+    as parser/semantic/lowering ownership becomes clear.
 2. Should runtime object/pointer machinery become a separate package?
   - Best guess: keep it inside `waystone-runtime` until another package needs
     the internal representation.
+  - Decision: keep runtime object and pointer machinery inside
+    `waystone-runtime`; make internal source-file splits before creating another
+    package.
 3. Should any Stage 17 through 21 APIs be renamed before more callers depend on
    them?
   - Best guess: decide from the public API review.
+  - Decision: no renames now. `reserveSwitch` and `addSwitchCaseFor` are
+    explicit enough, and the C99/runtime public structs remain transparent
+    where Camp callers expect field access.
 4. Should coverage gaps be fixed in this stage or assigned to the feature stage
    that naturally exercises them?
   - Best guess: fix gaps that are cheap and high-risk now; otherwise record
     them in the next stage criteria.
+  - Decision: fix only cheap high-risk gaps in this stage; assign aggregate,
+    floating, calls, diagnostics, and packaging coverage to their feature
+    stages where the tests can be meaningful.
+
+### Review Notes
+
+Frontend shape after Stage 21:
+
+- `wir_c99_preprocess.camp` already owns preprocessing, logical source units,
+  macros, include lookup, and preprocessor diagnostics.
+- `wir_c99.camp` still combines tokens, declarators, semantic tables,
+  expression parsing, statement lowering, constant evaluation, and emitter
+  bridging. This remains acceptable for Stage 22, but Stage 23 should split
+  aggregate/type-layout work into separate source files before struct/union
+  behavior becomes too intertwined with expression parsing.
+- The current parser/lowerer is intentionally single pass. That is still viable
+  for the scalar subset, but aggregate initializers, member lookup, function
+  pointers, and VM varargs should pressure a separate semantic/type model rather
+  than continuing to add wide cursor fields.
+
+Runtime shape after Stage 21:
+
+- `wir_runtime.camp` still owns loading, persistent module caches, dispatch,
+  object arena behavior, native import dispatch, debug stepping, stack traces,
+  and checked traps. Keep this in one package for now.
+- The first useful source split is internal: object arena helpers, dispatch
+  helpers, module-cache loading, and native import dispatch can become separate
+  source files inside `waystone-runtime` when Stage 25/26 grows calls and libc
+  services.
+- Dynamic object lifetime is now executable but intentionally conservative.
+  Complete provenance, richer runtime diagnostics, and heap lifetime checks
+  remain Stage 26/31 work.
+
+Public API review:
+
+- Stage 17 through 21 C99 diagnostic structs remain transparent and
+  ABI-friendly. The fixed diagnostic list is still acceptable while diagnostics
+  are broad-code/prototype quality; Stage 28 should revisit capacity and
+  rendered diagnostic APIs.
+- `WirNativeImportResolver` remains a newtype delegate, matching the agreed
+  cross-ABI callback direction.
+- `WirRuntimeHost` is a transparent options struct, not an interface callers
+  must implement.
+- `WirEmitter` remains the correct class/handle boundary. Stage 21's
+  `reserveSwitch`/`addSwitchCaseFor` API is explicit and stable enough for
+  structured producers.
+- No public API renamed in this checkpoint.
+
+Coverage measured during Stage 22:
+
+- `waystone-c99`: `../dev/bin/campc cover src/waystone-c99/waystone-c99.campbuild`
+  passed with 3283/4600 lines covered (71.4%) and 406/500 functions covered
+  (81.2%). This is acceptable for the current parser/preprocessor surface; the
+  largest meaningful gaps belong to Stage 23 aggregate layout/initializers,
+  Stage 24 floating point, Stage 25 calls/varargs, and Stage 28 diagnostic
+  recovery.
+- `waystone-runtime`: `../dev/bin/campc cover src/waystone-runtime/waystone-runtime.campbuild`
+  passed with 1454/2199 lines covered (66.1%) and 243/322 functions covered
+  (75.5%). Runtime coverage now includes hand-authored switch, dynamic stack,
+  and lifetime-end traps. Remaining high-risk gaps align with future floating,
+  typed-call, VM varargs, libc, and heap-object behavior.
+- `waystone-pack`: `../dev/bin/campc cover src/waystone-pack/waystone-pack.campbuild`
+  passed with 762/2248 lines covered (33.9%) and 158/327 functions covered
+  (48.3%). This remains low because package artifact orchestration, typed
+  export stubs, generated headers, and shared-library build output are Stage 27
+  work; adding broad tests before that would mostly lock in prototype output.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
