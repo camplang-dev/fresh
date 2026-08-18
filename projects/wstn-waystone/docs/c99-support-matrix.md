@@ -1,6 +1,6 @@
 # Waystone C99 Support Matrix
 
-Status: current through Segment 5 Stage 23. This is a living document during
+Status: current through Segment 5 Stage 24. This is a living document during
 Segment 5 and should be updated as each stage changes compiler, interpreter, or
 packaging behavior.
 
@@ -76,7 +76,7 @@ Minimum libpng smoke workload:
 | basic `int`, `char`, `short`, `long` | Partial | 19 | Current semantic model is narrow and mostly lowers through existing primitive types. |
 | signed/unsigned ranks and promotions | Partial | 20 | Needs complete conversion model. |
 | `_Bool` | Not Started | 19 | Required for hosted C99. |
-| `float`, `double`, `long double` | Not Started | 24 | `long double` policy must be documented. |
+| `float`, `double`, `long double` | Partial | 24 | Decimal/hex literals, arithmetic, comparisons, conversions, locals, arrays, globals, and fields execute. Flat64 maps `long double` to `double`. |
 | `void` | Partial | 19 | Void type exists and can appear in signatures; full object/function constraints continue in later semantic passes. |
 | `const` | Partial | 19 | Accepted in declaration specifiers and pointer contexts; access semantics continue in later lvalue/object stages. |
 | `volatile` | Partial | 23 | Needs access descriptors and interpreter behavior. |
@@ -126,7 +126,7 @@ Minimum libpng smoke workload:
 | function pointers | Not Started | 25 | Required for callbacks and tables. |
 | aggregate arguments/results | Partial | 25 | Object copy exists; full call boundary behavior does not. |
 | VM varargs and `va_list` | Not Started | 25 | Required for C variadic functions. |
-| floating point execution | Not Started | 24 | Opcodes exist in vocabulary but runtime behavior is not complete. |
+| floating point execution | Partial | 24 | Runtime supports `FADD`/`FSUB`/`FMUL`/`FDIV`/`FNEG`, FP comparisons, integer/float conversions, and width-aware memory loads/stores. Native FP argument/result execution is carried by Stage 25 typed-call work. |
 | heap allocation | Not Started | 26 | Needed for hosted library support. |
 | memory/string functions | Partial | 26 | Raw memory WIR ops exist; libc surface is incomplete. |
 | formatted output | Not Started | 25, 26 | `printf`-class support is required for practical tests. |

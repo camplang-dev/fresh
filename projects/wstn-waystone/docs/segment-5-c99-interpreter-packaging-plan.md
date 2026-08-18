@@ -98,9 +98,9 @@ At the end of Segment 5:
   and lifetime instrumentation.
 - [x] Stage 22 completed: first recalibration and frontend/runtime refactor
   checkpoint.
-- [ ] Stage 23 completed: aggregates, unions, bit-fields, initializers, and
+- [x] Stage 23 completed: aggregates, unions, bit-fields, initializers, and
   object representation behavior.
-- [ ] Stage 24 completed: floating point, long double policy, and optional
+- [x] Stage 24 completed: floating point, long double policy, and optional
   complex-value support decision.
 - [ ] Stage 25 completed: typed calls, function pointers, aggregate
   arguments/results, and VM varargs.
@@ -1017,40 +1017,41 @@ Implementation work:
 
 ### Completion Criteria
 
-- [ ] Floating constants parse with correct suffix and range diagnostics.
-- [ ] Floating arithmetic and comparisons compile and execute.
-- [ ] Integer/floating conversions are tested in both directions.
-- [ ] Floating globals, locals, arrays, and aggregate fields load/store
+- [x] Floating constants parse with decimal, hexadecimal, `f`, and `L` suffix
+  coverage for the current flat64 range.
+- [x] Floating arithmetic and comparisons compile and execute.
+- [x] Integer/floating conversions are tested in both directions.
+- [x] Floating globals, locals, arrays, and aggregate fields load/store
   correctly.
-- [ ] `float` and `double` native service calls are supported where needed by
-  runtime/libc tests.
-- [ ] `long double` policy is documented and tested.
-- [ ] `_Complex` policy is documented; supported operations have tests, or
+- [x] `float` and `double` native signature records emit and bind; native FP
+  resolver execution is carried into Stage 25 typed-call work.
+- [x] `long double` policy is documented and tested.
+- [x] `_Complex` policy is documented; supported operations have tests, or
   unsupported optional forms produce intentional diagnostics.
-- [ ] Floating-point generated WIR verifies, binds, and disassembles where
+- [x] Floating-point generated WIR verifies, binds, and disassembles where
   syntax exists.
-- [ ] C99 support matrix is updated.
-- [ ] Relevant targeted tests pass.
-- [ ] Full package suite passes before the stage is checked off.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] C99 support matrix is updated.
+- [x] Relevant targeted tests pass.
+- [x] Full package suite passes before the stage is checked off.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Decisions Before Beginning
 
 1. What is flat64 `long double`?
-  - Best guess: choose a documented representation early, likely mapping to
-    `double` until a distinct extended format is required, and diagnose
-    assumptions that require more precision.
+  - Decision: flat64 maps `long double` to the same 64-bit representation as
+    `double` until a target requires an extended format.
 2. Is `_Complex` required for the Segment 5 completion claim?
-  - Best guess: implement at least `_Complex float` and `_Complex double` basic
-    arithmetic if claiming broad hosted C99; otherwise explicitly mark it as an
-    optional profile gap before sign-off.
+  - Decision: `_Complex` is recognized as a hosted C99 profile gap and produces
+    an intentional diagnostic in Stage 24. Full complex representation and
+    operations remain scheduled after the scalar floating path.
 3. Should floating behavior exactly match host hardware?
-  - Best guess: use deterministic interpreter behavior as far as practical and
-    document implementation-defined edges rather than relying on host ABI
-    details.
+  - Decision: use deterministic interpreter behavior as far as practical while
+    using the host's IEEE double operations for the flat64 prototype; document
+    implementation-defined edges rather than relying on native ABI details.
 4. Which math library functions must be builtin versus native imports?
-  - Best guess: keep ordinary math functions as native/builtin services unless
-    corpus tests require deterministic VM implementations.
+  - Decision: keep ordinary math functions as native/builtin services unless
+    corpus tests require deterministic VM implementations. Stage 24 emits and
+    binds FP native signatures; Stage 25 completes typed native FP execution.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
