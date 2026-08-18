@@ -140,7 +140,7 @@ At the end of Segment 3:
   `waystone-c99`, `waystone-aot`, and the `waystone` shared library.
 - [x] All Segment 3 tests pass with `../dev/bin/campc`.
 - [x] No unresolved Segment 3 compiler workarounds remain, or each remaining workaround is documented here and in `../dev/tests/OutstandingBugs.md`.
-- [ ] Segment 3 plan frozen after completion.
+- [x] Segment 3 plan frozen after completion.
 
 ## Standing Segment Rules
 
@@ -864,7 +864,7 @@ Spec references:
 
 ### Current Status
 
-Stage 12 adds the deliverable package surface without freezing Segment 3 yet.
+Stage 12 adds the deliverable package surface and closes Segment 3.
 `tools/build-deliverables.sh` moves existing ignored `bin/` artifacts into
 ignored `tmp/stale-bin-*`, builds serially, and creates convenience links:
 `bin/waystone`, `bin/waystone-c99`, `bin/waystone-aot`, and the target shared
@@ -930,3 +930,30 @@ pressure from non-flat/AOT/package work.
 ### Outstanding Compiler Bugs Affecting This Stage
 
 - None yet.
+
+## Segment 3 Sign-Off
+
+Segment 3 is frozen after completion. The final assessment added focused AOT
+tests for named-main entry selection, explicit entry selection, branch and
+comparison emission, scalar native import preservation, native variadic import
+diagnostics, and invalid input diagnostics.
+
+Coverage at sign-off is intentionally practical rather than exhaustive:
+
+- `waystone-c99`: 2075/2876 lines covered (72.1%), 273/339 functions covered
+  (80.5%).
+- `waystone-runtime`: 1166/1685 lines covered (69.2%), 201/260 functions
+  covered (77.3%).
+- `waystone-wirs`: 1116/1508 lines covered (74.0%), 187/253 functions covered
+  (73.9%).
+- `waystone-aot`: improved from 1309/3144 lines covered (41.6%) and 209/361
+  functions covered (57.9%) to 1547/3144 lines covered (49.2%) and 233/361
+  functions covered (64.5%). This package still reports lower aggregate
+  coverage because it pulls the broad C99/read/verify/bind/runtime dependency
+  stack, but the Stage 12 AOT API's meaningful success, unsupported, import,
+  entry-selection, branch, and invalid-input paths are now covered.
+
+Final verification:
+
+- `../dev/bin/campc test` over every `src/*/*.campbuild` package passed.
+- `tools/build-deliverables.sh` rebuilt the ignored `bin/` deliverables.
