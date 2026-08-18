@@ -194,9 +194,23 @@ arguments and whose remaining actual arguments are native variadic arguments.
 The flag is preserved through emitter, writer, reader, verifier, WIRS,
 binder, and runtime host dispatch. It is not VM-level `va_list` support.
 
+Stage 19 adds `FUNCTION_SIGNATURES` records as a semantic section. The existing
+`FUNCTIONS` record remains the stable code body/index record; signatures are a
+separate descriptor table keyed by function id. Each signature record stores:
+
+- function id;
+- return type id;
+- parameter count;
+- signature flags, currently sharing `WIR_IMPORT_FLAG_VARIADIC` for native C
+  variadic signatures;
+- up to sixteen parameter type ids.
+
+Verifier and binder prefer this section when present and fall back to the older
+function record's return type/count fields for hand-authored Segment 1 through
+Segment 4 fixtures.
+
 Known deferrals:
 
-- full function signature tables;
 - platform dynamic-library loading and ABI thunks beyond the Camp resolver
   dispatch hook;
 - WIR-to-WIR executable dependency binding;

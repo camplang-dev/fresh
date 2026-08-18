@@ -1,6 +1,6 @@
 # Waystone Public API Notes
 
-Status: current through Segment 5 Stage 18.
+Status: current through Segment 5 Stage 19.
 
 All Waystone Camp source uses namespace `Wstn`. Package boundaries are expressed
 through build files and source layout, not through namespace nesting. Public type
@@ -356,9 +356,8 @@ arguments, parameter references, signed integer literals, register-backed `int`
 locals, default-zero local declarations, initialized local declarations, simple
 assignments, and string literals emitted into one rodata blob. Arguments are
 currently lowered into the runtime's raw `r0..` call window. Richer declarators,
-addressable locals, pointer operations, headers, typed callsite metadata, native
-variadic imports, VM varargs, and bit-fields are carried forward into the
-C99-focused follow-up stages.
+addressable locals, pointer operations, VM varargs, and bit-fields are carried
+forward into the C99-focused follow-up stages.
 
 Stage 10 keeps the same public API but substantially strengthens the internal
 frontend. The supported subset now has comment-aware token helpers, a small
@@ -416,6 +415,26 @@ and token pasting, conditional directives, `#line`, `#error`, and ignored
 unsupported pragmas as warnings. Rendered CLI diagnostics now include the first
 source diagnostic line/column and expected/actual/note fields, but the final
 rendering API remains Stage 28 work.
+
+Stage 19 keeps the `compileC99SourcesToWir` project API and makes it the
+multi-translation-unit entry point. Source units still compile as one merged WIR
+image after preprocessing; the frontend now tracks file-scope functions,
+globals, typedefs, and enum constants in growable `List<T>` symbol tables
+instead of fixed prototype arrays. Function declarations distinguish unresolved
+extern/native imports from definitions, so a later definition of an `extern`
+prototype does not also emit a native import.
+
+Stage 19 adds one public emitter method and one binary-format section:
+
+- `WirEmitter.setFunctionSignature`
+- `FUNCTION_SIGNATURES`
+
+`setFunctionSignature` copies return type, parameter type ids, parameter count,
+and signature flags into emitter-owned metadata. `FUNCTION_SIGNATURES` records
+are keyed by function id and are preferred by verifier and binder when present;
+older WIR fixtures that only have `FUNCTIONS` records still bind through the
+legacy return-type/parameter-count fields. `WirBoundImport` now exposes copied
+parameter type ids for native import dispatch and later package/stub decisions.
 
 AOT public names:
 

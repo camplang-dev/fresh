@@ -90,7 +90,7 @@ At the end of Segment 5:
   diagnostics framework.
 - [x] Stage 18 completed: preprocessing, include handling, and preprocessing
   diagnostics.
-- [ ] Stage 19 completed: declarations, type system, multi-translation-unit
+- [x] Stage 19 completed: declarations, type system, multi-translation-unit
   symbol model, and function signature records.
 - [ ] Stage 20 completed: expressions, conversions, lvalues, pointers, and
   target-sized constants.
@@ -492,39 +492,60 @@ Implementation work:
 
 ### Completion Criteria
 
-- [ ] Declaration parsing no longer relies on the single-file fixed-table
+- [x] Declaration parsing no longer relies on the single-file fixed-table
   limits that block real headers.
-- [ ] Standard C99 scalar type spellings parse and produce semantic types.
-- [ ] Storage duration and linkage are represented for globals and functions.
-- [ ] Incomplete types and later completion work for structs/unions/enums.
-- [ ] Function, object, pointer, array, and abstract declarators have positive
+- [x] Standard C99 scalar type spellings parse and produce semantic types.
+- [x] Storage duration and linkage are represented for globals and functions.
+- [x] Incomplete types and later completion work for structs/unions/enums.
+- [x] Function, object, pointer, array, and abstract declarators have positive
   and negative tests.
-- [ ] Function signatures are serialized or otherwise available to verifier,
+- [x] Function signatures are serialized or otherwise available to verifier,
   binder, runtime, WIRS, and packager without guessing from parameter count.
-- [ ] Incompatible redeclarations produce actionable diagnostics.
-- [ ] Multi-translation-unit compile tests cover at least two source files with
+- [x] Incompatible redeclarations produce actionable diagnostics.
+- [x] Multi-translation-unit compile tests cover at least two source files with
   shared declarations and one duplicate-definition failure.
-- [ ] C99 support matrix is updated.
-- [ ] Relevant targeted tests pass.
-- [ ] Full package suite passes before the stage is checked off.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] C99 support matrix is updated.
+- [x] Relevant targeted tests pass.
+- [x] Full package suite passes before the stage is checked off.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Decisions Before Beginning
 
 1. What is the first public compile API for multiple translation units?
-  - Best guess: add a `compileC99ProjectToWir` or similarly named API that takes
-    an array of logical source units and compile options, while keeping
-    `compileC99ToWir` as a convenience wrapper.
+  - Decision: keep `compileC99SourcesToWir` as the first project API. It takes
+    logical source units plus project options and keeps `compileC99ToWir` as
+    the single-source convenience wrapper.
 2. Should old-style K&R function definitions be accepted?
-  - Best guess: support only if zlib/libpng or selected compatibility fixtures
-    require it; otherwise diagnose as unsupported profile input.
+  - Decision: do not accept old-style K&R definitions in this stage. Diagnose
+    them as unsupported profile input until corpus evidence justifies the work.
 3. Should function signature records extend the existing fixed function record
    or become a separate descriptor section?
-  - Best guess: use a separate signature/parameter descriptor section to avoid
-    churn in the existing fixed function record.
+  - Decision: use a separate `FUNCTION_SIGNATURES` section keyed by function id.
+    The old function record remains the code-body/index record and acts as a
+    fallback for older fixtures.
 4. How much of the standard header typedef surface should be builtin?
-  - Best guess: keep builtin typedefs minimal and prefer actual headers once
-    the preprocessor can include them.
+  - Decision: keep builtin typedefs minimal and prefer the checked-in
+    `include/waystone-c99` header overlay until Stage 26 owns the real hosted
+    library/runtime surface.
+
+### Current Status
+
+Stage 19 replaces fixed file-scope frontend symbol tables with growable
+`List<T>` symbol records for functions, globals, typedefs, and enum constants.
+Function symbols now track import/definition state, variadic flag, return type,
+and parameter type facts. Unresolved `extern` function declarations emit native
+`cdecl` imports after parsing; an `extern` declaration later satisfied by a WIR
+definition remains internal.
+
+The emitter now provides `WirEmitter.setFunctionSignature`, and serialized
+`FUNCTION_SIGNATURES` records carry function id, return type id, parameter
+count, signature flags, and up to sixteen parameter type ids. Verifier and
+binder understand the section and fall back to `FUNCTIONS` for older fixtures.
+`WirBoundImport` carries copied parameter type ids for later runtime/package ABI
+work.
+
+Targeted C99 tests pass with 37 tests. The touched package sweep for core,
+emit, verify, bind, runtime, pack, WIRS, and C99 passed before sign-off.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 

@@ -77,20 +77,20 @@ Minimum libpng smoke workload:
 | signed/unsigned ranks and promotions | Partial | 20 | Needs complete conversion model. |
 | `_Bool` | Not Started | 19 | Required for hosted C99. |
 | `float`, `double`, `long double` | Not Started | 24 | `long double` policy must be documented. |
-| `void` | Partial | 19 | Current void type exists, but function/object constraints need completion. |
-| `const` | Partial | 19 | Accepted in narrow pointer contexts; not fully semantic. |
+| `void` | Partial | 19 | Void type exists and can appear in signatures; full object/function constraints continue in later semantic passes. |
+| `const` | Partial | 19 | Accepted in declaration specifiers and pointer contexts; access semantics continue in later lvalue/object stages. |
 | `volatile` | Partial | 23 | Needs access descriptors and interpreter behavior. |
-| `restrict` | Not Started | 19 | Mostly metadata for this segment. |
-| typedef names | Partial | 19 | Current fixed tables are too small for real headers. |
-| enum types/constants | Partial | 19, 20 | Current simple enum constants exist; type compatibility and constant-expression integration need completion. |
-| struct declarations | Partial | 23 | Current simple `int` fields only. |
-| union declarations | Partial | 23 | Recognized mostly to diagnose unsupported behavior. |
+| `restrict` | Partial | 19 | Accepted in declaration specifiers; no alias semantics yet. |
+| typedef names | Partial | 19 | Growable typedef table with compatible redeclaration checks. |
+| enum types/constants | Partial | 19, 20 | Growable enum-constant table; richer constant-expression integration continues in Stage 20. |
+| struct declarations | Partial | 23 | Simple complete structs and incomplete tag spelling parse; full layout/member behavior remains Stage 23. |
+| union declarations | Partial | 23 | Incomplete union tags parse; complete union definitions remain Stage 23. |
 | bit-fields | Not Started | 23 | Required by full C object layout. |
 | flexible array members | Not Started | 23 | Likely relevant to real libraries. |
-| storage classes | Partial | 19 | `extern` and `typedef` have narrow handling; `static`, `auto`, `register`, and linkage need completion. |
-| `inline` | Not Started | 19 | Required for C99 headers. |
-| multi-translation-unit compile | Not Started | 19 | Required for zlib/libpng source sets. |
-| function signatures | Partial | 19 | Current WIR records know count/return only; full parameter types are required. |
+| storage classes | Partial | 19 | `extern`, `static`, `auto`, `register`, and `typedef` parse; external function definitions/imports are distinguished. |
+| `inline` | Partial | 19 | Accepted as a function specifier; full inline linkage semantics are not implemented. |
+| multi-translation-unit compile | Partial | 19 | Logical source units preprocess and compile together with duplicate-definition diagnostics. |
+| function signatures | Partial | 19 | WIR `FUNCTION_SIGNATURES` records carry return type, parameter type ids, parameter count, and variadic flag. |
 
 ## Expressions And Statements
 
