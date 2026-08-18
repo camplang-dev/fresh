@@ -1,7 +1,6 @@
 # Waystone Segment 4 Plan: Non-Flat Targets, AOT, Packaging, and Advanced Runtime
 
-Status: active living plan, recovered from the original Segment 3 Stage 10-12
-criteria and rebalanced after C99 work became the focus of Segment 3.
+Status: completed and frozen after Segment 4 sign-off preparation.
 
 Segment 4 resumes the major work that was deliberately moved out of Segment 3:
 one real non-flat target proof, a deeper x64 AOT compiler, native/package
@@ -55,14 +54,14 @@ At the end of Segment 4:
 - [x] Stage 13 completed: AVR-like non-flat target and extension binding.
 - [x] Stage 14 completed: prototype x64 AOT compiler deepening.
 - [x] Stage 15 completed: packaging, shared-library exports, and callback bridges.
-- [ ] Stage 16 completed: advanced runtime debugging, safety, performance, and replacement.
-- [ ] Segment 4 public APIs reviewed and documented before implementation.
-- [ ] Segment 4 command-line surfaces reviewed and documented before implementation.
-- [ ] Binary format and WIRS updates are documented before implementation.
-- [ ] Segment 3 C/C99 corpus is reused for relevant Segment 4 tests.
-- [ ] All Segment 4 tests pass with `../dev/bin/campc`.
-- [ ] No unresolved Segment 4 compiler workarounds remain, or each remaining workaround is documented here and in `../dev/tests/OutstandingBugs.md`.
-- [ ] Segment 4 plan frozen after completion.
+- [x] Stage 16 completed: advanced runtime debugging, safety, performance, and replacement.
+- [x] Segment 4 public APIs reviewed and documented before implementation.
+- [x] Segment 4 command-line surfaces reviewed and documented before implementation.
+- [x] Binary format and WIRS updates are documented before implementation.
+- [x] Segment 3 C/C99 corpus is reused for relevant Segment 4 tests.
+- [x] All Segment 4 tests pass with `../dev/bin/campc`.
+- [x] No unresolved Segment 4 compiler workarounds remain, or each remaining workaround is documented here and in `../dev/tests/OutstandingBugs.md`.
+- [x] Segment 4 plan frozen after completion.
 
 ## Standing Segment Rules
 
@@ -555,21 +554,21 @@ Implementation order:
 
 ### Completion Criteria
 
-- [ ] Runtime module/context API owns persistent globals, rodata, imports, and object state.
-- [ ] Function, constant, switch, import, and debug-line lookup tables are precomputed during bind/load and used by runtime hot paths.
-- [ ] Runtime debugger supports breakpoints and stepping without rewriting canonical instruction bytes by default.
-- [ ] Stack traces, source line printing, and local/global inspection work for selected fixtures.
-- [ ] Checked register initialization works.
-- [ ] Checked memory shadowing works, or remaining work is explicitly scoped.
-- [ ] Bounds/lifetime diagnostics work for selected runtime memory representation.
-- [ ] Hot function replacement works for interpreted functions, or remaining work is explicitly scoped.
-- [ ] Interpreter and AOT paths share bound metadata where doing so keeps the public/runtime model simpler.
-- [ ] Large-module emit/write path avoids unnecessary temporary copies, or profiling documents the current overhead as acceptable.
-- [ ] Performance profiling exists for realistic C workloads.
-- [ ] Any new opcode/superinstruction proposal is justified against spec Section 48.3.
-- [ ] Public API and CLI docs are updated.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Runtime module/context API owns persistent globals, rodata, imports, and object state.
+- [x] Function, constant, switch, import, and debug-line lookup tables are precomputed during bind/load and used by runtime hot paths.
+- [x] Runtime debugger supports breakpoints and stepping without rewriting canonical instruction bytes by default.
+- [x] Stack traces, source line printing, and local/global inspection work for selected fixtures.
+- [x] Checked register initialization works.
+- [x] Checked memory shadowing works, or remaining work is explicitly scoped.
+- [x] Bounds/lifetime diagnostics work for selected runtime memory representation.
+- [x] Hot function replacement works for interpreted functions, or remaining work is explicitly scoped.
+- [x] Interpreter and AOT paths share bound metadata where doing so keeps the public/runtime model simpler.
+- [x] Large-module emit/write path avoids unnecessary temporary copies, or profiling documents the current overhead as acceptable.
+- [x] Performance profiling exists for realistic C workloads.
+- [x] Any new opcode/superinstruction proposal is justified against spec Section 48.3.
+- [x] Public API and CLI docs are updated.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
@@ -596,3 +595,63 @@ Implementation order:
 ### Outstanding Compiler Bugs Affecting This Stage
 
 - None yet.
+
+### Current Status
+
+Stage 16 adds `WirRuntimeModule`, a persistent loaded-runtime object that owns
+the bound module, global/rodata/object arena, cached function/callsite/switch/
+debug-line tables, debug stop state, stack inspection state, checked-runtime
+flags, and lightweight profile counters. The old one-shot APIs remain intact,
+but new runtime, package, debugger, profiling, and replacement work should use
+the loaded module.
+
+The runtime now precomputes function, callsite, switch, and debug-line tables
+when loading a module and uses those caches in module execution hot paths.
+Constants and native imports are still represented in `WirBoundModule`, so the
+interpreter and AOT paths continue to share the same binding metadata. Persistent
+module execution preserves global state across calls and exposes selected scalar
+global inspection.
+
+Debugger support is intentionally small but real: `debugWirRuntimeModule`
+supports step stops and one breakpoint without rewriting canonical instruction
+bytes. Trap-time stack-frame inspection preserves interpreted frame identity,
+and source-line lookup uses the loaded debug-line cache. Checked register mode
+traps selected uninitialized register reads. Checked memory mode uses the
+runtime object table as the current shadow model, covering object bounds and
+immutable rodata writes for the selected memory representation; finer-grained
+lifetime state remains a future refinement on top of this object identity model.
+
+Hot replacement updates an interpreted stable function slot to another already
+loaded function version in the same image. New calls enter the replacement; trap
+frames retain the function ids they actually executed. No new opcode or
+superinstruction is proposed in this stage, so spec Section 48.3 does not require
+an opcode evolution entry.
+
+`tools/profile-waystone.sh` records a repeatable relative-path profiling flow
+for C99 compile, verify, run, AOT assembly emission, package stub generation,
+and targeted runtime tests. Current writer/emitter temporary-copy behavior is
+documented as acceptable for this segment because profiling is now in place and
+no measured bottleneck has justified a more complex streaming writer yet.
+
+Final verification for Stage 16:
+
+- `../dev/bin/campc test src/waystone-runtime/waystone-runtime.campbuild`
+  passed with 19/19 tests before final full-suite verification.
+- `../dev/bin/campc cover src/waystone-runtime/waystone-runtime.campbuild`
+  passed with 1375/2017 lines covered (68.2%) and 235/310 functions covered
+  (75.8%).
+- `tools/profile-waystone.sh` completed the C99 compile, verify, run, AOT
+  assembly, package stub, and targeted runtime-test profiling flow.
+- `../dev/bin/campc test` over every `src/*/*.campbuild` package passed.
+- `tools/build-deliverables.sh` rebuilt the ignored `bin/` deliverables with
+  Stage 16 runtime APIs included.
+
+## Segment Sign-Off Preparation
+
+Segment 4 is complete and ready to move on. Stages 13 through 16 are checked
+off, the public API notes and command-line surface notes are current, binary
+format notes record that Stage 14/15 bridge/package metadata is derived rather
+than serialized, AGENTS.md records the durable handoff details, and no Segment 4
+compiler workaround is outstanding. The final full-suite verification passed
+across all package build files, and ignored deliverables were rebuilt into
+`bin/`.

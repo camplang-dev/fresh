@@ -1,6 +1,6 @@
 # Waystone Binary Format Notes
 
-Status: living notes through Segment 4 Stage 14.
+Status: current through completed Segment 4.
 
 These notes track the subset of the draft binary format implemented by the
 current source tree. The authoritative design remains

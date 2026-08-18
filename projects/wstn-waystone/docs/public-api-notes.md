@@ -1,6 +1,6 @@
 # Waystone Public API Notes
 
-Status: living notes through Segment 4 Stage 14.
+Status: current through completed Segment 4.
 
 All Waystone Camp source uses namespace `Wstn`. Package boundaries are expressed
 through build files and source layout, not through namespace nesting. Public type
@@ -199,9 +199,34 @@ Runtime public names:
 - `WirNativeImportCall`
 - `WirNativeImportResolver`
 - `WirRuntimeHost`
+- `WirRuntimeDebugStopReason`
+- `WirRuntimeProfile`
+- `WirRuntimeDebugOptions`
+- `WirRuntimeDebugResult`
+- `WirRuntimeFunction`
+- `WirRuntimeCallsite`
+- `WirRuntimeSwitchCase`
+- `WirRuntimeDebugLine`
+- `WirRuntimeObject`
+- `WirRuntimeContext`
+- `WirRuntimeModule`
+- `WirRuntimeLoadResult`
 - `WirRuntime`
 - `runWirImage`
 - `runWirImageWithHost`
+- `loadWirRuntimeModule`
+- `runWirRuntimeModule`
+- `runWirRuntimeModuleWithHost`
+- `debugWirRuntimeModule`
+- `setWirRuntimeBreakpoint`
+- `clearWirRuntimeBreakpoint`
+- `enableWirRuntimeChecks`
+- `replaceWirRuntimeFunction`
+- `getWirRuntimeProfile`
+- `getWirRuntimeStackDepth`
+- `getWirRuntimeStackFrame`
+- `inspectWirRuntimeGlobal`
+- `findWirRuntimeSourceLine`
 - `findWirDebugLine`
 
 The runtime result/trap API is structured and boring: successful execution has
@@ -222,6 +247,30 @@ imports are represented as ordinary imports with that flag set and fixed
 argument count stored on the function record. The existing import-free runtime
 APIs remain valid and report
 `UNRESOLVED_IMPORT` if imported code is called without a host.
+
+Stage 16 adds `WirRuntimeModule` as the persistent loaded-module API. It keeps
+the borrowed immutable image view separate from mutable runtime state, owns the
+bound module, persistent globals/rodata/object arena, and precomputed caches for
+functions, callsites, switches, and debug lines. The old `runWirImage` and
+`runWirImageWithHost` convenience APIs remain available and continue to create a
+temporary runtime context per call.
+
+`runWirRuntimeModule` and `runWirRuntimeModuleWithHost` execute against the
+persistent module state, so globals survive multiple calls. Debug execution uses
+`debugWirRuntimeModule`, `WirRuntimeDebugOptions`, and
+`WirRuntimeDebugResult`; stepping and breakpoints stop through side tables
+without rewriting canonical instruction bytes. Stack inspection is exposed
+through `getWirRuntimeStackDepth` and `getWirRuntimeStackFrame` after traps.
+`findWirRuntimeSourceLine` uses the loaded debug-line cache, and
+`inspectWirRuntimeGlobal` exposes selected scalar global reads.
+
+`enableWirRuntimeChecks` turns on selected checked behavior. Checked register
+initialization traps on selected uninitialized reads, and checked memory mode
+uses the object table's bounds and immutable-object checks as the current shadow
+model. `replaceWirRuntimeFunction` updates an interpreted stable function slot
+to another already-bound function version in the same image; active trapped
+frames keep their recorded function identities for inspection. `getWirRuntimeProfile`
+returns lightweight counters for executed instructions and cached lookup use.
 
 CLI public names:
 

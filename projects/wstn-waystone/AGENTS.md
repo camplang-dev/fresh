@@ -206,6 +206,13 @@ interpreter callback catalog is `cdecl`, up to eight integer/pointer-class
 parameters, integer/pointer returns, no floats, and no aggregates. `waystone run`
 validates exported callback shapes against that catalog before execution.
 
+`WirRuntimeModule` is the persistent runtime API. Prefer it for new runtime,
+debugger, profiling, package, and replacement work. It owns bound metadata,
+global/rodata/object state, cached function/callsite/switch/debug-line tables,
+debug stop state, stack-frame inspection state, selected checked runtime flags,
+and profile counters. The older `runWirImage` helpers remain valid convenience
+APIs for one-shot execution.
+
 ## Compiler Bug Protocol
 
 If you suspect a Camp compiler bug:
