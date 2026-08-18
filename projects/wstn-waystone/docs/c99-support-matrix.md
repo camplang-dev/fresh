@@ -1,6 +1,6 @@
 # Waystone C99 Support Matrix
 
-Status: current through Segment 5 Stage 21. This is a living document during
+Status: current through Segment 5 Stage 23. This is a living document during
 Segment 5 and should be updated as each stage changes compiler, interpreter, or
 packaging behavior.
 
@@ -83,10 +83,10 @@ Minimum libpng smoke workload:
 | `restrict` | Partial | 19 | Accepted in declaration specifiers; no alias semantics yet. |
 | typedef names | Partial | 19 | Growable typedef table with compatible redeclaration checks. |
 | enum types/constants | Partial | 19, 20 | Growable enum-constant table; richer constant-expression integration continues in Stage 20. |
-| struct declarations | Partial | 23 | Simple complete structs and incomplete tag spelling parse; full layout/member behavior remains Stage 23. |
-| union declarations | Partial | 23 | Incomplete union tags parse; complete union definitions remain Stage 23. |
-| bit-fields | Not Started | 23 | Required by full C object layout. |
-| flexible array members | Not Started | 23 | Likely relevant to real libraries. |
+| struct declarations | Partial | 23 | Simple complete and incomplete tagged structs lower to WIR aggregate types; anonymous aggregates and packed layout remain profile work. |
+| union declarations | Partial | 23 | Simple complete and incomplete tagged unions lower to WIR union types and share storage at offset zero. |
+| bit-fields | Partial | 23 | Flat64 prototype supports unsigned/signed integer fields by masking ordinary field storage; final serialized bit-field descriptors/storage-unit packing remain future layout work. |
+| flexible array members | Partial | 23 | Recognized and diagnosed with a specific semantic diagnostic until the object-size model supports them. |
 | storage classes | Partial | 19 | `extern`, `static`, `auto`, `register`, and `typedef` parse; external function definitions/imports are distinguished. |
 | `inline` | Partial | 19 | Accepted as a function specifier; full inline linkage semantics are not implemented. |
 | multi-translation-unit compile | Partial | 19 | Logical source units preprocess and compile together with duplicate-definition diagnostics. |
@@ -105,7 +105,7 @@ Minimum libpng smoke workload:
 | address-of/dereference | Partial | 20 | Globals, arrays, lazily-addressed locals, function addresses, and scalar pointer dereference work. |
 | pointer arithmetic/comparison | Partial | 20 | Flat64 pointer addition/subtraction scale by pointee size; runtime traps invalid indirect loads/stores. |
 | array indexing | Partial | 20 | Local/global array indexing uses element-size scaling for supported scalar element types. |
-| member access `.` and `->` | Not Started | 23 | Required for zlib/libpng structs. |
+| member access `.` and `->` | Partial | 23 | Scalar member expressions and assignments work; array fields, union storage, and pointer member reads are covered. Deep lvalue chains still need broader lvalue lowering. |
 | assignment/compound assignment | Partial | 20 | Scalar variables, indexed elements, indirect pointer stores, and expression assignments exist. |
 | conditional expression | Partial | 20 | Current scalar/pointer truthiness subset exists. |
 | comma expression | Partial | 20 | Scalar comma expressions lower left-to-right for the supported expression subset. |

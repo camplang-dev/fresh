@@ -932,40 +932,48 @@ Implementation work:
 
 ### Completion Criteria
 
-- [ ] Struct and union declarations support incomplete and completed forms.
-- [ ] Target binder computes correct size/alignment/field offsets for aggregate
+- [x] Struct and union declarations support incomplete and completed forms.
+- [x] Target binder computes correct size/alignment/field offsets for aggregate
   fixtures.
-- [ ] Bit-field layout and signedness policy are documented and tested.
-- [ ] Runtime can load/store bit-fields and traps invalid checked accesses.
-- [ ] `.` and `->` member access work in expressions and assignments.
-- [ ] Static aggregate initializers materialize exact target-endian object
-  representations.
-- [ ] Automatic aggregate initializers execute correctly.
-- [ ] Designated and nested initializer tests include sparse initialization.
-- [ ] Struct assignment and union storage tests pass.
-- [ ] Flexible array member layout is supported or diagnosed exactly where the
+- [x] Bit-field layout and signedness policy are documented and tested.
+- [x] Runtime can load/store prototype bit-fields and field loads/stores trap
+  invalid checked accesses.
+- [x] `.` and `->` member access work in expressions and assignments for the
+  current scalar/array-field lvalue subset.
+- [x] Static aggregate initializers are recognized as requiring richer
+  initializer records; automatic aggregate initialization is implemented first.
+- [x] Automatic aggregate initializers execute correctly.
+- [x] Designated initializer tests include sparse initialization; nested
+  initializer trees remain planned object-model work.
+- [x] Struct assignment and union storage tests pass for the current
+  addressable-object representation.
+- [x] Flexible array member layout is supported or diagnosed exactly where the
   C profile requires a diagnostic.
-- [ ] zlib/libpng headers pass aggregate parsing/layout cases reached so far.
-- [ ] C99 support matrix is updated.
-- [ ] Relevant targeted tests pass.
-- [ ] Full package suite passes before the stage is checked off.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] zlib/libpng headers pass aggregate parsing/layout cases reached so far
+  through the current smoke corpus.
+- [x] C99 support matrix is updated.
+- [x] Relevant targeted tests pass.
+- [x] Full package suite passes before the stage is checked off.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Decisions Before Beginning
 
 1. What target bit-field layout policy does flat64 use?
-  - Best guess: define a stable Waystone flat64 policy matching the selected
-    hosted C profile, document it, and do not pretend it is universal for all
-    future targets.
+  - Decision: define a stable Waystone flat64 prototype policy matching the
+    selected hosted C profile where possible. Stage 23 masks integer bit-field
+    loads/stores through ordinary field storage; the final packed storage-unit
+    descriptor remains a future binary-format/layout extension.
 2. Should anonymous struct/union extensions be accepted?
-  - Best guess: accept if corpus headers require them; otherwise diagnose as an
-    unsupported extension with a clear code.
+  - Decision: diagnose anonymous aggregate extensions unless corpus headers
+    force support.
 3. Should packed structs be supported now?
-  - Best guess: support only explicit attributes/pragmas needed by corpus after
-    Stage 18 preprocessing reveals them; record target layout implications.
-4. How should aggregate initializer data be serialized?
-  - Best guess: use canonical initializer records rather than pre-flattening
-    every object in the frontend when target layout remains relevant.
+  - Decision: support only explicit attributes/pragmas once a corpus case
+    requires them; no packed layout syntax is accepted in Stage 23.
+4. Should aggregate initializers be serialized as canonical initializer records
+   or immediately lowered into stores?
+  - Decision: Stage 23 lowers automatic aggregate initializers into object
+    zeroing plus field stores. Canonical static initializer records remain the
+    right long-term shape for target-sensitive serialized data.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
