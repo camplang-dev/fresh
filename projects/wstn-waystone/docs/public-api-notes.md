@@ -1,6 +1,6 @@
 # Waystone Public API Notes
 
-Status: living notes through Segment 3 Stage 11.
+Status: living notes through Segment 4 Stage 13.
 
 All Waystone Camp source uses namespace `Wstn`. Package boundaries are expressed
 through build files and source layout, not through namespace nesting. Public type
@@ -139,6 +139,10 @@ Target and binder public names:
 
 - `WirTarget`
 - `makeWirFlat64Target`
+- `makeWirAvrTarget`
+- `WirAddressSpace`
+- `WirPointerFlavor`
+- `WirPlacementClass`
 - `WirBindOptions`
 - `WirBinder`
 - `WirBindResult`
@@ -156,9 +160,32 @@ Target and binder public names:
 - `boundConstValue`
 
 `WirBoundModule` is transparent target-derived data. It intentionally does not
-store a borrowed `WirImageView`; runtime APIs take the immutable image and bound
-module separately. This keeps ownership obvious and avoids hiding pointer
-lifetimes inside a by-value result.
+store a borrowed `WirImageView`; runtime APIs take the immutable image and a
+`WirBoundModule*` separately. This keeps ownership obvious, avoids hiding
+pointer lifetimes inside a by-value result, and avoids copying a large bound
+module across the C ABI.
+
+Stage 13 makes `WirTarget` target-neutral rather than flat64-shaped while
+keeping the by-value descriptor compact for the C ABI. It records primitive C
+integer sizes, pointer size/alignment, endian mode, and capability flags.
+Helper functions expose default/rodata address spaces, placement classes,
+program-address support, and whether the current interpreter can execute the
+target's pointer model. `makeWirFlat64Target` preserves the existing flat data
+model. `makeWirAvrTarget` describes the first non-flat proof target:
+
+- name: `wstn-avr-harvard`;
+- `c_int` is 2 bytes, `c_long` is 4 bytes;
+- ordinary data pointers are 2-byte data-space pointers;
+- rodata uses program/flash address space and `PROGRAM_RODATA` placement;
+- interpreter execution currently reports `RUNTIME_UNSUPPORTED_INSTRUCTION`
+  rather than pretending program-space pointers are flat addresses.
+
+`WirEmitter.addPointerTypeInAddressSpace` is the Stage 13 pointer API for
+frontends and WIRS. The compact WIRS spelling for the selected non-flat pointer
+subset is `ptr.program c_char`. C99 target-specific spelling remains deferred.
+Recorded function parameter types are still not part of the current fixed
+function-record subset, so WIRS can round-trip this spelling for recorded return
+types but still prints placeholder parameter types during disassembly.
 
 Stage 9 native import binding stores logical library and entry names in fixed
 buffers on `WirBoundImport`. This keeps the bound module self-contained enough

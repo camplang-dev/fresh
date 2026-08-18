@@ -1,6 +1,6 @@
 # Waystone Segment 4 Plan: Non-Flat Targets, AOT, Packaging, and Advanced Runtime
 
-Status: future living plan, recovered from the original Segment 3 Stage 10-12
+Status: active living plan, recovered from the original Segment 3 Stage 10-12
 criteria and rebalanced after C99 work became the focus of Segment 3.
 
 Segment 4 resumes the major work that was deliberately moved out of Segment 3:
@@ -52,7 +52,7 @@ At the end of Segment 4:
 
 ## Overall Checklist
 
-- [ ] Stage 13 completed: AVR-like non-flat target and extension binding.
+- [x] Stage 13 completed: AVR-like non-flat target and extension binding.
 - [ ] Stage 14 completed: prototype x64 AOT compiler deepening.
 - [ ] Stage 15 completed: packaging, shared-library exports, and callback bridges.
 - [ ] Stage 16 completed: advanced runtime debugging, safety, performance, and replacement.
@@ -159,19 +159,19 @@ Implementation order:
 
 ### Completion Criteria
 
-- [ ] `waystone-target-avr` package builds.
-- [ ] AVR-like target facts are documented.
-- [ ] Required extension entities bind for the AVR-like target.
-- [ ] Unsupported extension use fails during target binding with precise diagnostics.
-- [ ] Flat64 behavior remains unchanged for existing fixtures.
-- [ ] Program/flash rodata placement preserves address-space identity.
-- [ ] Pointer arithmetic/comparison/conversion tests cover behavior that differs from flat64 behavior.
-- [ ] Extended access descriptors execute for the selected subset or are cleanly rejected as target-unsupported.
-- [ ] Placement/calling classes are represented at least to the extent required by the selected target subset.
-- [ ] WIRS fixtures cover selected target-specific pointer/address-space constructs.
-- [ ] C frontend target-specific spelling is implemented or explicitly deferred with documentation.
-- [ ] Relevant tests pass.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] `waystone-target-avr` package builds.
+- [x] AVR-like target facts are documented.
+- [x] Required extension entities bind for the AVR-like target.
+- [x] Unsupported extension use fails during target binding with precise diagnostics.
+- [x] Flat64 behavior remains unchanged for existing fixtures.
+- [x] Program/flash rodata placement preserves address-space identity.
+- [x] Pointer arithmetic/comparison/conversion tests cover behavior that differs from flat64 behavior.
+- [x] Extended access descriptors execute for the selected subset or are cleanly rejected as target-unsupported.
+- [x] Placement/calling classes are represented at least to the extent required by the selected target subset.
+- [x] WIRS fixtures cover selected target-specific pointer/address-space constructs.
+- [x] C frontend target-specific spelling is implemented or explicitly deferred with documentation.
+- [x] Relevant tests pass.
+- [x] Commit(s) made for coherent increments after tests pass.
 
 ### Design Decisions Before Beginning
 
@@ -196,6 +196,38 @@ Implementation order:
 ### Outstanding Compiler Bugs Affecting This Stage
 
 - None yet.
+
+### Current Status
+
+Stage 13 adds `src/waystone-target-avr` and keeps the target API transparent but
+compact enough to remain friendly across the C ABI. The first AVR-like target
+is deliberately small but not fake: it uses 2-byte ordinary pointers, 2-byte
+`c_int`, 4-byte `c_long`, a distinct program/flash address space for rodata,
+and program-pointer type binding. Pointer type records keep their 24-byte size;
+for pointer records, the final two `u32` fields now carry address-space and
+pointer-flavour ids.
+
+The binder accepts data/data and program/program pointer classes when the target
+supports them, rejects program pointers under flat64 with
+`TARGET_BINDING_FAILURE`, and preserves rodata placement identity on the bound
+module. The interpreter does not collapse program pointers into flat runtime
+addresses; AVR execution reports `RUNTIME_UNSUPPORTED_INSTRUCTION` until the
+extended access/runtime pointer representation is implemented in a later stage.
+
+WIRS accepts and disassembles the compact non-flat pointer spelling
+`ptr.program c_char` for recorded return types. Function parameter type
+round-tripping remains limited by the current function-record subset, which
+stores parameter count but not parameter type ids.
+
+Final verification for Stage 13:
+
+- `../dev/bin/campc test` over every `src/*/*.campbuild` package passed.
+- `tools/build-deliverables.sh` rebuilt the ignored `bin/` deliverables.
+- `../dev/bin/campc cover src/waystone-target-avr/waystone-target-avr.campbuild`
+  passed with 1158/2379 lines covered (48.7%) and 202/337 functions covered
+  (59.9%). The aggregate includes binder/runtime/WIRS dependencies; the
+  AVR-specific tests cover the new target facts, data/program pointer binding,
+  flat64 rejection, clean runtime rejection, and WIRS spelling.
 
 ## Stage 14: Prototype x64 AOT Compiler Deepening
 

@@ -1,6 +1,6 @@
 # Waystone Binary Format Notes
 
-Status: living notes through Segment 3 Stage 11.
+Status: living notes through Segment 4 Stage 13.
 
 These notes track the subset of the draft binary format implemented by the
 current source tree. The authoritative design remains
@@ -114,6 +114,27 @@ STRINGS, TYPES, FIELDS, CONST_LITERALS, CONST_EXPR, CONSTRAINTS,
 RODATA, GLOBALS, FUNCTIONS, REG_TYPES, LOCAL_OBJECTS, CALLSITES, SWITCHES,
 IMPORTS, EXPORTS, DEBUG_LINES, CODE
 ```
+
+Stage 13 uses the existing 24-byte `TYPES` record for the first non-flat
+pointer proof. For pointer records only, the final two `u32` fields are
+interpreted as extension ids:
+
+```text
+u32 id
+u8  kind                  ; 2 pointer
+u8  primitive             ; 0 none
+u16 reserved
+u32 related_type          ; pointee type
+u32 count_expr            ; 0 for pointer
+u32 address_space         ; 1 data, 2 program
+u32 pointer_flavour       ; 1 data, 2 program
+```
+
+Older flat pointer records use data/data. Flat64 rejects required program
+pointers during target binding. The AVR-like target accepts data/data and
+program/program pointers and keeps rodata placement in program/flash address
+space. The interpreter still rejects non-flat execution cleanly until extended
+access descriptors and non-flat runtime pointer values are implemented.
 
 ## Segment 3 Import/Export Record Subset
 
