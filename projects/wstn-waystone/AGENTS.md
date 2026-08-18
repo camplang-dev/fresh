@@ -17,8 +17,9 @@ target for C-like programs. The current strategic path is:
 - Use WIR to harden C compatibility with real C library slices.
 - Keep the Camp compiler away from a direct WIR dependency until Waystone is
   mature and public.
-- Do not build a direct Camp-to-WIR backend in the current Segment 3/4 roadmap.
-  It belongs to later self-compiling-Camp work, not to Segment 4 Stage 13.
+- Do not build a direct Camp-to-WIR backend in the current Waystone roadmap.
+  It belongs to later self-compiling-Camp work, not to the active C99,
+  interpreter, or packaging plans.
   Earlier Camp targeting should happen indirectly by producing C99 that can be
   compiled to WIR.
 - The long-term bootstrap goal is that Camp/WIR tooling can build Camp and
@@ -33,21 +34,21 @@ project moves on, the previous segment plan is frozen for historical purposes.
 
 ## Current Direction
 
-Segment 1 is signed off and Segment 2 is complete. Segment 3 is the next major
-direction. Stage 9 should prioritize imports/exports and dynamic-library binding
-before deeper C99 runtime work, because a useful C runtime needs external symbol
-binding.
+Segments 1 through 4 are complete. Segment 5 is the active planning direction:
+finish enough C99, interpreter, diagnostics, and shared-library packaging to
+compile and run real portable C libraries such as zlib and libpng. AOT
+compilation is not a goal for Segment 5.
 
-The intended import model is simple for WIRS authors: declare the dynamic
-library, entry point, and signature, then call the function as an ordinary
-function. Runtime and AOT layers own platform-specific loading, thunking,
-relocation, and linker details.
+The intended import model remains simple for WIRS/C authors: declare the
+logical library, entry point, calling convention, and signature, then call the
+function as an ordinary function. Runtime, package, and later AOT layers own
+platform-specific loading, thunking, relocation, and linker details.
 
-For native callbacks into interpreted WIR, the current direction is a
-build-time fixed thunk catalog for generic interpreter artifacts and
-artifact-specific generated stubs for packaged interpreter/AOT outputs. In the
-eventual self-hosted/no-C-compiler world, these stubs are emitted by Waystone
-AOT from ABI bridge descriptors rather than compiled from C helper sources.
+For native callbacks into interpreted WIR, the current direction is a build-time
+fixed thunk catalog for generic interpreter artifacts and artifact-specific
+generated stubs for packaged interpreter outputs. In the eventual
+self-hosted/no-C-compiler world, these stubs are emitted by Waystone AOT from
+ABI bridge descriptors rather than compiled from C helper sources.
 
 ## Repository Layout
 

@@ -1,0 +1,1402 @@
+# Waystone Segment 5 Plan: Complete C99, Interpreter, and Shared-Library Packaging
+
+Status: active living plan.
+
+Segment 5 turns Waystone from a capable prototype into a practical C99 execution
+toolchain. The intended outcomes are a C99 compiler that can build real C
+libraries such as zlib and libpng, an interpreter that can execute every WIR
+instruction and semantic pattern that compiler emits, a packager that can expose
+interpreted WIR as a native shared library through generated export stubs, and
+basic but actionable diagnostics for compilation errors.
+
+AOT compilation is not a goal for this segment. Existing AOT packages and CLI
+commands may continue to build, but Segment 5 completion must not depend on
+deepening native-code generation for WIR bodies. Native stubs used by the
+packager are package/runtime bridge infrastructure, not WIR AOT output.
+
+## Specification Anchors
+
+- Section 6, semantic profile and target binding boundary.
+- Section 7.4, interpreter runtime role.
+- Section 9, C-oriented type system, pointer facets, function types, qualifiers,
+  atomics, and complex values.
+- Sections 10 and 11, registers, frames, object storage, pointer identity,
+  volatile access, object copies, and checked memory behavior.
+- Sections 13 and 13.4, imports, exports, stable function slots, and ABI bridge
+  descriptors.
+- Sections 14 through 16, constant expressions, static initializers, constraints,
+  and late validation.
+- Section 31, source-level debug and lifetime metadata.
+- Sections 33, 36, and 37, loader/binder sequence, interpreter performance, and
+  runtime safety.
+- Section 45, C front-end producer guidance.
+- Section 46, target package interface.
+- Section 47, diagnostics.
+- Section 52, conformance checklists.
+- Appendix A and the implemented binary-format notes for opcode and record
+  coverage.
+
+## Starting Point
+
+The current C99 frontend handles a useful scalar subset: functions, parameters,
+simple globals, block locals, arrays, typedefs, enums, a narrow extern/import
+model, integer expressions, basic control flow, array indexing, selected native
+variadic import records, and simple string literal rodata.
+
+The current interpreter executes the flat64 scalar/object subset, direct calls,
+selected imports through a scalar `cdecl` resolver, persistent runtime module
+state, debug stepping/breakpoints, stack traces, checked register reads, bounds
+traps, immutable rodata traps, aggregate copies, raw memory operations, and the
+first non-flat target rejection path.
+
+The current packager emits generated C source for interpreted executables and
+shared-library export stubs. It validates a conservative callback/export catalog
+but does not yet build final shared-library artifacts with a complete typed stub
+surface.
+
+## Segment Outcomes
+
+At the end of Segment 5:
+
+- `waystone-c99` can compile a documented hosted C99 profile broad enough for
+  zlib, libpng, and similar portable C libraries.
+- The C frontend supports real preprocessing, header inclusion, multi-file
+  translation units, declarations, complete object types, pointers, lvalues,
+  aggregates, bit-fields, floating point, function pointers, varargs, volatile
+  operations, dynamic stack storage, and the required library/compiler-runtime
+  hooks.
+- Every generated WIR image verifies, binds, disassembles where syntax exists,
+  and executes correctly on the flat64 interpreter.
+- The interpreter implements every WIR instruction and semantic descriptor used
+  by the completed C99 frontend, including typed calls, aggregate arguments and
+  returns, `va_list`, setjmp/longjmp-style unwinding, floating point, checked
+  pointer/object behavior, and native/libc service calls needed by the corpus.
+- The packager can produce a usable native shared library artifact from a WIR
+  module by embedding interpreted WIR and generating export stubs for supported
+  C ABI signatures.
+- Packaged zlib and libpng smoke tests can call exported functions through the
+  generated shared-library stubs.
+- Compilation diagnostics include stable codes, source ranges, expected/actual
+  details where practical, include stacks, macro-expansion context, and a clear
+  distinction between syntax errors, semantic errors, unsupported target/profile
+  features, and internal/compiler bugs.
+- Coverage is measured for the high-risk packages, gaps are reviewed, and tests
+  are strong enough that later stages cannot silently skip major language or
+  interpreter behavior.
+
+## Overall Checklist
+
+- [ ] Stage 17 completed: baseline conformance matrix, corpus harness, and
+  diagnostics framework.
+- [ ] Stage 18 completed: preprocessing, include handling, and preprocessing
+  diagnostics.
+- [ ] Stage 19 completed: declarations, type system, multi-translation-unit
+  symbol model, and function signature records.
+- [ ] Stage 20 completed: expressions, conversions, lvalues, pointers, and
+  target-sized constants.
+- [ ] Stage 21 completed: control flow, CFG lowering, dynamic stack storage,
+  and lifetime instrumentation.
+- [ ] Stage 22 completed: first recalibration and frontend/runtime refactor
+  checkpoint.
+- [ ] Stage 23 completed: aggregates, unions, bit-fields, initializers, and
+  object representation behavior.
+- [ ] Stage 24 completed: floating point, long double policy, and optional
+  complex-value support decision.
+- [ ] Stage 25 completed: typed calls, function pointers, aggregate
+  arguments/results, and VM varargs.
+- [ ] Stage 26 completed: libc/compiler-runtime surface, native service policy,
+  string/memory interop, and setjmp/longjmp.
+- [ ] Stage 27 completed: shared-library packaging, generated export stubs, and
+  package build orchestration.
+- [ ] Stage 28 completed: compilation diagnostic hardening and recovery.
+- [ ] Stage 29 completed: zlib corpus builds, executes, and packages.
+- [ ] Stage 30 completed: libpng corpus builds, executes, and packages.
+- [ ] Stage 31 completed: final recalibration, coverage review, public API
+  review, documentation, and sign-off preparation.
+- [ ] Segment 5 public APIs reviewed before implementation of each stage that
+  changes public surfaces.
+- [ ] Segment 5 command-line APIs reviewed before implementation of each stage
+  that changes CLI behavior.
+- [ ] All Segment 5 tests pass with the current development Camp compiler.
+- [ ] No unresolved Segment 5 compiler workarounds remain, or each remaining
+  workaround is documented here and in the compiler bug log.
+- [ ] Segment 5 plan frozen after completion.
+
+## Standing Segment Rules
+
+- Do not begin a stage until its numbered design decisions have been answered.
+- Public library APIs and command-line APIs must be discussed before
+  implementation when a stage changes them.
+- Keep tests colocated with the package or layer they exercise. Cross-package
+  corpus/golden tests may live outside package tests only when the workflow is
+  genuinely integration-level.
+- If Camp's general test runner cannot express a needed golden or corpus test,
+  improve the reusable test-runner workflow rather than building a
+  Waystone-only harness.
+- Use the current development Camp compiler from the sibling `dev` checkout.
+- Use targeted package tests while iterating and a full package suite before
+  signing off each stage.
+- Use coverage as a risk signal, not a pursuit of 100 percent. Low-value
+  coverage for trivial accessors or code that is necessarily exercised by other
+  tests is not a goal.
+- Make regular commits after coherent increments pass relevant tests.
+- Follow the compiler bug protocol from `AGENTS.md`.
+- Do not commit machine-identifying paths or local-only details.
+
+## Balanced Testing Plan
+
+Segment 5 testing should advance in parallel with features:
+
+- Each accepted C feature needs at least one compile test, one generated-WIR
+  verification/binding test, one interpreter execution test when executable, and
+  one negative diagnostic test for a plausible invalid use.
+- Each new or newly-used WIR instruction/descriptor needs verifier/binder tests
+  for malformed records, runtime tests for successful behavior, and checked
+  runtime tests where the operation can trap.
+- Preprocessor and diagnostics tests should use golden text or structured
+  diagnostic assertions that include error code, source location, and relevant
+  note/context fields.
+- Runtime tests should include hand-authored WIR/emitter fixtures in addition to
+  C-generated fixtures, so interpreter behavior is not only tested through the
+  C frontend.
+- C frontend tests should include small differential fixtures when a host C
+  compiler is available, but core package tests must not require the user's
+  system to have a particular external C compiler installed.
+- Corpus tests should pin source versions and checksums. Third-party source
+  should be fetched or unpacked into ignored cache/scratch locations unless a
+  licensing decision is explicitly made to vendor it.
+- By Segment 5 sign-off, coverage for `waystone-c99`, `waystone-runtime`, and
+  `waystone-pack` must be measured and reviewed. The desired end state is
+  coverage comparable to the stronger Segment 1 and Segment 2 package coverage,
+  with any uncovered high-risk paths documented in this plan.
+
+## Expected Package And Tooling Changes
+
+- `src/waystone-c99` will likely split into multiple source files for lexing,
+  preprocessing, parsing, declarations, semantic analysis, lowering, diagnostics,
+  and corpus-facing compile orchestration.
+- `src/waystone-runtime` will likely split execution support for scalar ops,
+  memory objects, pointer objects, calls, varargs, native services, debug/check
+  mode, and persistent module state.
+- `src/waystone-pack` will grow from text stub generation into package artifact
+  planning, typed stub generation, shared-library build orchestration, and
+  package manifest/report generation.
+- `src/waystone-bind`, `src/waystone-emit`, `src/waystone-verify`, and
+  `src/waystone-wirs` should grow only where the C99/runtime work requires
+  canonical WIR metadata or validation.
+- `tools/build-deliverables.sh` should continue to place runnable artifacts into
+  ignored `bin/` and must not rely on stale package `bin/` outputs.
+
+## Stage 17: Baseline Matrix, Corpus Harness, And Diagnostic Framework
+
+### Implementation
+
+Establish the factual baseline before adding more language features. This stage
+creates a C99 support matrix, a corpus-test strategy, and the first structured
+diagnostic framework that later frontend stages will use instead of returning
+only broad syntax/semantic failures.
+
+Implementation work:
+
+1. Add or update a C99 support matrix document.
+  - Track every major C99 language and preprocessing area.
+  - Classify each item as implemented, planned in this segment, optional/profile
+    decision required, implementation-defined target policy, or out of scope
+    only by explicit sign-off.
+  - Include zlib/libpng-relevant notes where known.
+2. Choose the initial corpus versions and acquisition model.
+  - Pin zlib and libpng versions by archive URL and checksum.
+  - Decide whether archives are fetched into ignored cache, manually supplied,
+    or vendored after license review.
+  - Define a minimum smoke workload for each library.
+3. Add structured C99 diagnostic storage.
+  - Stable diagnostic code.
+  - Severity.
+  - source file id, line, column, and range when known.
+  - optional include-stack and macro-expansion note slots.
+  - expected/actual text or symbol/type ids where useful.
+4. Add a small golden/structured diagnostic test helper.
+  - Prefer assertions on structured fields.
+  - Use golden rendered text only for final formatting tests.
+5. Add baseline feature tests that intentionally fail for currently unsupported
+   major C99 areas and mark them as expected-unsupported in the matrix.
+6. Measure current coverage for `waystone-c99`, `waystone-runtime`, and
+   `waystone-pack`, then record the baseline here.
+
+### Completion Criteria
+
+- [ ] C99 support matrix exists and covers preprocessing, declarations, types,
+  expressions, statements, object model, calls, varargs, floating point,
+  aggregates, library/runtime hooks, packaging, and diagnostics.
+- [ ] zlib and libpng corpus versions are selected and checksummed.
+- [ ] Corpus acquisition/build policy avoids committing third-party source or
+  local paths unless explicitly approved.
+- [ ] C99 diagnostics carry stable codes, severity, source range, and at least
+  one contextual note slot.
+- [ ] Diagnostic tests can assert structured fields.
+- [ ] Current unsupported-feature tests fail with intentional unsupported or
+  semantic diagnostic codes, not generic parser confusion.
+- [ ] Baseline coverage for `waystone-c99`, `waystone-runtime`, and
+  `waystone-pack` is measured and recorded.
+- [ ] Public C99 diagnostic API surface is reviewed.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. Where should the C99 support matrix live?
+  - Best guess: `docs/c99-support-matrix.md`.
+2. How should zlib/libpng source be obtained for repeatable tests?
+  - Best guess: ignored cache populated by a script with pinned URLs and
+    checksums.
+3. Should diagnostic rendered text become public API in this stage?
+  - Best guess: structured diagnostics are public; rendered text is helper-level
+    until formats settle.
+4. What coverage threshold should trigger review?
+  - Best guess: no hard percentage gate yet, but any high-risk package below
+    roughly Segment 1/2 coverage quality requires a written gap note.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 18: Preprocessor, Includes, And Preprocessing Diagnostics
+
+### Implementation
+
+Implement a real C99 preprocessing layer so library headers can enter the
+frontend without manual source simplification. This stage owns translation
+phase basics, macro expansion, conditional compilation, include lookup, and
+preprocessing diagnostics.
+
+Implementation work:
+
+1. Add a source manager.
+  - Store logical source names, borrowed or owned source text, line starts, and
+    parent include locations.
+  - Keep logical names separate from host absolute paths.
+2. Implement translation phase basics needed for portable C99.
+  - line splicing.
+  - block and line comments.
+  - string/character literal preservation.
+  - tokenization of identifiers, numbers, strings, characters, punctuators, and
+    preprocessing numbers.
+3. Implement include handling.
+  - quoted includes.
+  - angle includes through configured include roots.
+  - include-cycle and include-depth diagnostics.
+  - deterministic logical include names in diagnostics.
+4. Implement macro handling.
+  - object-like macros.
+  - function-like macros.
+  - variadic macros.
+  - stringification.
+  - token pasting.
+  - macro disabled-expansion rules to avoid immediate recursion.
+5. Implement conditional directives.
+  - `#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`, `#endif`.
+  - `defined`.
+  - integer constant expression evaluation in preprocessing space.
+6. Implement required preprocessing directives.
+  - `#define`, `#undef`, `#include`, `#line`, `#error`, and recognized
+    diagnostic behavior for unsupported `#pragma`.
+7. Connect preprocessing output to the current parser.
+  - Preserve source locations through macro expansion.
+  - Keep macro-expansion notes for diagnostics.
+
+### Completion Criteria
+
+- [ ] Preprocessor package/source layer builds as part of `waystone-c99`.
+- [ ] `compileC99ToWir` can accept multiple logical source files through an API
+  shape reviewed before implementation.
+- [ ] `waystone-c99 compile` supports include roots and `-D`/`-U` style macro
+  definitions after CLI review.
+- [ ] Object-like, function-like, and variadic macros have positive tests.
+- [ ] Stringification and token pasting have positive and negative tests.
+- [ ] Conditional compilation selects the correct branch for integer expressions
+  used by typical portable headers.
+- [ ] Include stack diagnostics identify the including source and the included
+  logical name without local absolute paths.
+- [ ] Macro-expansion diagnostics include at least one useful expansion note.
+- [ ] zlib and libpng public headers preprocess far enough to reveal the next
+  unsupported frontend feature rather than failing on preprocessing itself.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. Should preprocessing be exposed as a public library API?
+  - Best guess: expose only through C99 compile options/results in this stage;
+    add a standalone API only if tests or tooling need it.
+2. What should include-root options be named on the CLI?
+  - Best guess: `-I PATH`, `-D NAME[=VALUE]`, and `-U NAME`, matching C tool
+    habits.
+3. How should builtin macros be supplied?
+  - Best guess: target/profile code supplies a small builtin macro table, and
+    callers may add definitions through compile options.
+4. Should trigraphs be implemented now?
+  - Best guess: document policy in the support matrix; implement only if the
+    selected corpus or conformance fixtures require them.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 19: Declarations, Type System, Translation Units, And Signatures
+
+### Implementation
+
+Complete the C declaration and type foundation so later expression and runtime
+work has accurate semantic facts. This stage should eliminate ad hoc parser
+knowledge of declarations and create a robust semantic model for symbols,
+storage duration, linkage, and function signatures.
+
+Implementation work:
+
+1. Replace fixed tiny symbol tables where they block real libraries.
+  - file scope symbols.
+  - block scope symbols.
+  - tag scopes.
+  - labels.
+  - enum constants.
+  - typedef names.
+  - function parameters.
+2. Implement C99 declaration specifiers.
+  - storage classes: `extern`, `static`, `auto`, `register`, `typedef`.
+  - function specifier: `inline`.
+  - qualifiers: `const`, `volatile`, `restrict`.
+  - scalar types: `void`, `_Bool`, all standard signed/unsigned integer ranks,
+    `char` variants, `float`, `double`, and `long double` placeholder policy.
+  - struct, union, enum tags, including incomplete types.
+3. Implement declarators and abstract declarators.
+  - pointers with qualifiers.
+  - arrays, incomplete arrays, static array parameters, and VLA markers.
+  - functions, prototypes, old-style function definitions if required by corpus,
+    and variadic prototypes.
+4. Add multi-translation-unit compile orchestration.
+  - Compile each translation unit independently.
+  - Merge/link WIR-level symbols consistently.
+  - Diagnose duplicate definitions, incompatible declarations, and unresolved
+    required definitions.
+5. Add canonical function signature metadata.
+  - Preserve parameter types, return type, variadic flag, calling convention, and
+    function-pointer type identity.
+  - Update emitter, binary records, verifier, binder, WIRS, runtime, and package
+    code where the current fixed function subset is not enough.
+6. Implement target-profile type facts.
+  - C integer sizes and ranks for flat64.
+  - `size_t`, `ptrdiff_t`, `intptr_t`, `uintptr_t`, and standard limit macros.
+  - alignment facts needed by later aggregate stages.
+
+### Completion Criteria
+
+- [ ] Declaration parsing no longer relies on the single-file fixed-table
+  limits that block real headers.
+- [ ] Standard C99 scalar type spellings parse and produce semantic types.
+- [ ] Storage duration and linkage are represented for globals and functions.
+- [ ] Incomplete types and later completion work for structs/unions/enums.
+- [ ] Function, object, pointer, array, and abstract declarators have positive
+  and negative tests.
+- [ ] Function signatures are serialized or otherwise available to verifier,
+  binder, runtime, WIRS, and packager without guessing from parameter count.
+- [ ] Incompatible redeclarations produce actionable diagnostics.
+- [ ] Multi-translation-unit compile tests cover at least two source files with
+  shared declarations and one duplicate-definition failure.
+- [ ] C99 support matrix is updated.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. What is the first public compile API for multiple translation units?
+  - Best guess: add a `compileC99ProjectToWir` or similarly named API that takes
+    an array of logical source units and compile options, while keeping
+    `compileC99ToWir` as a convenience wrapper.
+2. Should old-style K&R function definitions be accepted?
+  - Best guess: support only if zlib/libpng or selected compatibility fixtures
+    require it; otherwise diagnose as unsupported profile input.
+3. Should function signature records extend the existing fixed function record
+   or become a separate descriptor section?
+  - Best guess: use a separate signature/parameter descriptor section to avoid
+    churn in the existing fixed function record.
+4. How much of the standard header typedef surface should be builtin?
+  - Best guess: keep builtin typedefs minimal and prefer actual headers once
+    the preprocessor can include them.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 20: Expressions, Conversions, Lvalues, And Pointers
+
+### Implementation
+
+Implement the expression semantics that make C feel like C rather than a scalar
+calculator. This stage owns precedence, conversions, lvalue/rvalue behavior,
+addressing, pointer operations, constant expressions, and the interpreter object
+model required to execute those operations correctly.
+
+Implementation work:
+
+1. Implement expression parsing with complete C99 precedence.
+  - postfix, unary, cast, multiplicative, additive, shifts, relational,
+    equality, bitwise, logical, conditional, assignment, and comma expressions.
+  - prefix/postfix increment and decrement on valid modifiable lvalues.
+2. Implement C conversions.
+  - integer promotions.
+  - usual arithmetic conversions.
+  - scalar to `_Bool`.
+  - pointer conversions.
+  - null pointer constants.
+  - casts between arithmetic, pointer, and integer types where the profile
+    allows them.
+3. Implement lvalue/rvalue lowering.
+  - address-of and dereference.
+  - array-to-pointer and function-to-pointer conversions.
+  - assignable lvalues.
+  - compound assignments.
+  - sequence-point-sensitive lowering for supported operators.
+4. Implement pointer operations in WIR and runtime.
+  - pointer addition/subtraction in units of pointee type.
+  - pointer comparison domain checks.
+  - one-past representation.
+  - pointer difference result type.
+  - pointer-to-integer and integer-to-pointer policy.
+5. Complete constant expression evaluation.
+  - integer constant expressions for arrays, enums, case labels, static
+    initializers, and preprocessor-connected target constants.
+  - `sizeof` expression and type forms.
+  - `_Alignof` if included in the selected profile or documented as extension.
+6. Improve register pressure management.
+  - Introduce a planned scratch/register allocator or spill strategy before the
+    current fixed scratch window becomes a correctness risk.
+
+### Completion Criteria
+
+- [ ] Every C99 expression precedence level has focused parser tests.
+- [ ] Arithmetic conversions have tests across signedness and rank boundaries.
+- [ ] Lvalue-required contexts reject non-lvalues with precise diagnostics.
+- [ ] Address-of, dereference, array decay, and function decay have compile and
+  runtime tests.
+- [ ] Pointer arithmetic and pointer comparison execute correctly for array
+  objects and diagnose checked-runtime violations where enabled.
+- [ ] Pointer/integer casts follow documented flat64 target policy.
+- [ ] Constant expression tests cover enums, array bounds, static initializers,
+  and `sizeof`.
+- [ ] Generated WIR verifies and binds without relying on frontend-only trust.
+- [ ] Runtime hand-authored pointer/object fixtures pass.
+- [ ] C99 support matrix is updated.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. What pointer/integer conversion policy does flat64 use for interpreted C99?
+  - Best guess: allow implementation-defined casts through a runtime pointer
+    handle/integer encoding that can preserve checked-mode object identity where
+    possible.
+2. Should checked pointer-domain traps be enabled by default for `waystone run`?
+  - Best guess: default to ordinary execution, with CLI/runtime flags for
+    checked execution and tests covering both.
+3. How should expression register allocation be represented internally?
+  - Best guess: introduce a small frontend lowering context that owns temporary
+    allocation and typed spill decisions.
+4. Should `_Alignof` be accepted even though it is C11?
+  - Best guess: accept only if needed by headers as an extension and record it
+    in the support matrix.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 21: Control Flow, CFG Lowering, Dynamic Stack, And Lifetimes
+
+### Implementation
+
+Finish statement/control-flow behavior and add the dynamic local storage needed
+by C99 VLAs and stack-allocation idioms. This stage should also make lifetime
+metadata real enough for the checked interpreter to catch common object lifetime
+mistakes.
+
+Implementation work:
+
+1. Complete C statements.
+  - `switch`, `case`, `default`.
+  - `goto` and labels.
+  - nested `break` and `continue` behavior.
+  - returns for every supported return type.
+  - empty, expression, compound, selection, iteration, and jump statements.
+2. Add CFG-oriented lowering.
+  - Label creation and patching should be systematic.
+  - Switch lowering should produce canonical WIR switch descriptors.
+  - Unreachable paths should be diagnosed or emitted intentionally.
+3. Implement VLA and dynamic stack storage.
+  - Runtime-sized local objects.
+  - stack marks.
+  - stack reset on all normal control-flow exits.
+  - support for `alloca` as a recognized extension or runtime helper if used by
+    the corpus.
+4. Emit and execute lifetime metadata.
+  - Begin/end lifetime instructions or descriptors for fixed and dynamic local
+    objects.
+  - Checked runtime invalidates ended dynamic objects.
+  - Debug metadata remains consistent around scopes.
+5. Add target-binding checks for dynamic object sizes.
+  - Reject impossible object sizes.
+  - Diagnose invalid VLA bounds before execution when statically known, or trap
+    at runtime when only dynamically known.
+
+### Completion Criteria
+
+- [ ] `switch`, `case`, and `default` compile to deterministic WIR switch data.
+- [ ] Duplicate case values after target binding are diagnosed.
+- [ ] `goto` and labels compile, including forward jumps and jumps out of nested
+  blocks.
+- [ ] VLA tests cover creation, indexing, nested scopes, and cleanup.
+- [ ] Dynamic stack reset occurs on `break`, `continue`, `goto`, and `return`
+  paths that leave a VLA scope.
+- [ ] Checked runtime traps use-after-lifetime for dynamic objects in at least
+  one focused fixture.
+- [ ] `alloca` policy is implemented or explicitly diagnosed with a corpus-safe
+  workaround.
+- [ ] Runtime switch and dynamic object tests include hand-authored WIR fixtures.
+- [ ] C99 support matrix is updated.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. Should `alloca` be implemented as a builtin, a libc import, or an extension?
+  - Best guess: implement as a recognized compiler builtin that lowers to the
+    same dynamic object machinery as VLAs.
+2. What is the default runtime behavior for dynamically invalid VLA bounds?
+  - Best guess: trap with a structured runtime diagnostic.
+3. Should `goto` into a scope with uninitialized VLA objects be rejected?
+  - Best guess: yes, diagnose according to C constraints and lifetime safety.
+4. How much unreachable-code warning behavior belongs in this segment?
+  - Best guess: errors only where C constraints require them; warnings can stay
+    minimal.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 22: First Recalibration And Refactor Checkpoint
+
+### Implementation
+
+Pause feature growth long enough to keep the implementation from hardening
+around prototype shortcuts. This is an intentional quality stage: it should
+review architecture, split files where useful, retire obsolete workarounds, and
+make the next aggregate/floating/call stages easier to implement.
+
+Implementation work:
+
+1. Review `waystone-c99` module boundaries.
+  - lexer/preprocessor.
+  - parser.
+  - semantic model.
+  - type checker.
+  - constant evaluator.
+  - lowering/emitter bridge.
+  - diagnostics.
+2. Review runtime module boundaries.
+  - dispatch and opcode handlers.
+  - memory/object arena.
+  - pointer representation.
+  - call frames.
+  - debug/check/profile state.
+  - native services.
+3. Review public APIs added in Stages 17 through 21.
+  - Naming.
+  - C ABI friendliness.
+  - transparent structs versus classes.
+  - ownership and disposal.
+  - diagnostic stability.
+4. Remove dead compatibility code and obsolete prototype shortcuts.
+5. Update docs to match the actual shape before adding aggregates and varargs.
+6. Re-run coverage and identify high-risk untested areas to address in the next
+   feature stages.
+
+### Completion Criteria
+
+- [ ] Frontend file/module split is intentional and documented.
+- [ ] Runtime file/module split is intentional and documented.
+- [ ] Public API review notes are added to `docs/public-api-notes.md`.
+- [ ] Binary-format changes from Stages 17 through 21 are documented.
+- [ ] No known stale compiler workarounds remain unless they are still logged.
+- [ ] Coverage is measured for high-risk packages and gaps are recorded here.
+- [ ] At least one refactor or cleanup commit improves maintainability without
+  changing behavior, unless review finds no useful refactor.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. Is the C99 frontend ready to split into separate package directories?
+  - Best guess: keep one package, split source files inside `src/waystone-c99`.
+2. Should runtime object/pointer machinery become a separate package?
+  - Best guess: keep it inside `waystone-runtime` until another package needs
+    the internal representation.
+3. Should any Stage 17 through 21 APIs be renamed before more callers depend on
+   them?
+  - Best guess: decide from the public API review.
+4. Should coverage gaps be fixed in this stage or assigned to the feature stage
+   that naturally exercises them?
+  - Best guess: fix gaps that are cheap and high-risk now; otherwise record
+    them in the next stage criteria.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 23: Aggregates, Unions, Bit-Fields, And Initializers
+
+### Implementation
+
+Complete C object layout and initialization. This stage pressures binder and
+interpreter layout code to handle the real C aggregate model, including unions,
+bit-fields, padding, alignment, flexible array members, member access, aggregate
+copying, and nested initializers.
+
+Implementation work:
+
+1. Implement struct and union semantic completion.
+  - field declarations.
+  - anonymous structs/unions if required by corpus or documented profile.
+  - recursive/incomplete type handling.
+  - flexible array members.
+  - alignment and padding through target binding.
+2. Implement bit-fields.
+  - declared width constant expressions.
+  - zero-width fields.
+  - signedness policy for plain `int` bit-fields.
+  - storage-unit allocation policy from the target.
+  - load/store/extract/insert behavior in runtime.
+3. Implement member access.
+  - `.` and `->`.
+  - nested member chains.
+  - array-of-struct and struct-containing-array access.
+4. Implement aggregate initialization.
+  - brace lists.
+  - nested initializers.
+  - designated initializers.
+  - string initialization for character arrays.
+  - partial initialization and zero fill.
+  - static and automatic aggregate initializers.
+5. Implement aggregate operations.
+  - struct/union assignment.
+  - aggregate object copies.
+  - memcpy/memmove/memset behavior preserving object bytes.
+  - return-by-value groundwork, even if call ABI completion lands in Stage 25.
+6. Expand WIR layout verification.
+  - Validate field ids, offsets, bit-field descriptors, initializer references,
+    and object-copy descriptors.
+
+### Completion Criteria
+
+- [ ] Struct and union declarations support incomplete and completed forms.
+- [ ] Target binder computes correct size/alignment/field offsets for aggregate
+  fixtures.
+- [ ] Bit-field layout and signedness policy are documented and tested.
+- [ ] Runtime can load/store bit-fields and traps invalid checked accesses.
+- [ ] `.` and `->` member access work in expressions and assignments.
+- [ ] Static aggregate initializers materialize exact target-endian object
+  representations.
+- [ ] Automatic aggregate initializers execute correctly.
+- [ ] Designated and nested initializer tests include sparse initialization.
+- [ ] Struct assignment and union storage tests pass.
+- [ ] Flexible array member layout is supported or diagnosed exactly where the
+  C profile requires a diagnostic.
+- [ ] zlib/libpng headers pass aggregate parsing/layout cases reached so far.
+- [ ] C99 support matrix is updated.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. What target bit-field layout policy does flat64 use?
+  - Best guess: define a stable Waystone flat64 policy matching the selected
+    hosted C profile, document it, and do not pretend it is universal for all
+    future targets.
+2. Should anonymous struct/union extensions be accepted?
+  - Best guess: accept if corpus headers require them; otherwise diagnose as an
+    unsupported extension with a clear code.
+3. Should packed structs be supported now?
+  - Best guess: support only explicit attributes/pragmas needed by corpus after
+    Stage 18 preprocessing reveals them; record target layout implications.
+4. How should aggregate initializer data be serialized?
+  - Best guess: use canonical initializer records rather than pre-flattening
+    every object in the frontend when target layout remains relevant.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 24: Floating Point, Long Double Policy, And Complex Values
+
+### Implementation
+
+Add floating point to the frontend, WIR metadata, interpreter, native service
+boundary, and diagnostics. This stage also decides the practical C99 policy for
+`long double`, `_Complex`, and optional imaginary types.
+
+Implementation work:
+
+1. Implement floating lexical and constant parsing.
+  - decimal and hexadecimal floating constants as required by C99.
+  - suffixes for `float`, `double`, and `long double`.
+  - conversion diagnostics for out-of-range constants.
+2. Implement floating types and conversions.
+  - `float`, `double`, and `long double` according to flat64 policy.
+  - integer/floating casts.
+  - default argument promotions for later varargs.
+  - usual arithmetic conversions involving floating types.
+3. Implement floating operators.
+  - arithmetic.
+  - unary plus/minus.
+  - comparisons.
+  - conditional and assignment integration.
+4. Implement runtime floating storage.
+  - register value representation.
+  - typed loads/stores.
+  - object copies.
+  - endian-aware materialization in memory.
+5. Decide and implement complex support policy.
+  - `_Complex float`, `_Complex double`, and `_Complex long double` if included.
+  - Represent complex values as two scalar components or an addressable
+    temporary according to the draft spec.
+  - Diagnose optional imaginary types if not supported.
+6. Add library hooks for math only to the extent required by corpus or tests.
+
+### Completion Criteria
+
+- [ ] Floating constants parse with correct suffix and range diagnostics.
+- [ ] Floating arithmetic and comparisons compile and execute.
+- [ ] Integer/floating conversions are tested in both directions.
+- [ ] Floating globals, locals, arrays, and aggregate fields load/store
+  correctly.
+- [ ] `float` and `double` native service calls are supported where needed by
+  runtime/libc tests.
+- [ ] `long double` policy is documented and tested.
+- [ ] `_Complex` policy is documented; supported operations have tests, or
+  unsupported optional forms produce intentional diagnostics.
+- [ ] Floating-point generated WIR verifies, binds, and disassembles where
+  syntax exists.
+- [ ] C99 support matrix is updated.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. What is flat64 `long double`?
+  - Best guess: choose a documented representation early, likely mapping to
+    `double` until a distinct extended format is required, and diagnose
+    assumptions that require more precision.
+2. Is `_Complex` required for the Segment 5 completion claim?
+  - Best guess: implement at least `_Complex float` and `_Complex double` basic
+    arithmetic if claiming broad hosted C99; otherwise explicitly mark it as an
+    optional profile gap before sign-off.
+3. Should floating behavior exactly match host hardware?
+  - Best guess: use deterministic interpreter behavior as far as practical and
+    document implementation-defined edges rather than relying on host ABI
+    details.
+4. Which math library functions must be builtin versus native imports?
+  - Best guess: keep ordinary math functions as native/builtin services unless
+    corpus tests require deterministic VM implementations.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 25: Typed Calls, Function Pointers, Aggregate Calls, And VM Varargs
+
+### Implementation
+
+Complete C call semantics. This stage makes function types, function pointers,
+by-value aggregate arguments and returns, recursive calls, native import callsite
+typing, and VM-level varargs work together in the interpreter and package
+metadata.
+
+Implementation work:
+
+1. Implement function pointer expressions.
+  - address of function.
+  - function-to-pointer conversion.
+  - pointer-to-function calls.
+  - function pointer comparisons against null and compatible pointers.
+  - arrays/tables of function pointers.
+2. Implement typed call lowering.
+  - argument conversions at callsites.
+  - return conversions where allowed.
+  - callsite descriptor records for all semantic argument/result types.
+  - diagnostics for incompatible calls.
+3. Implement aggregate calls.
+  - by-value aggregate parameter copies.
+  - by-value aggregate return storage.
+  - hidden-result style interpreter mechanics where needed.
+  - recursive and nested aggregate-return tests.
+4. Implement VM varargs.
+  - variadic function definitions.
+  - default argument promotions.
+  - `va_list` representation.
+  - `va_start`, `va_arg`, `va_copy`, and `va_end`.
+  - diagnostics for invalid `va_arg` type usage where possible.
+5. Implement native variadic imports.
+  - at least enough for `printf`-style scalar/string calls.
+  - typed callsite descriptors include actual variadic argument types after
+    default promotions.
+  - runtime may route recognized libc variadics to VM services rather than a
+    general host ABI variadic thunk.
+6. Extend callback/export catalog descriptors.
+  - Include typed scalar, pointer, floating, aggregate, and variadic shape
+    information, even where a specific catalog still rejects a shape.
+
+### Completion Criteria
+
+- [ ] Function pointers can be stored, loaded, compared, and called.
+- [ ] Indirect calls verify target function type compatibility.
+- [ ] Typed callsite descriptors are present for direct, indirect, native, and
+  variadic calls.
+- [ ] Aggregate by-value arguments and returns execute correctly.
+- [ ] Recursive calls with scalar and aggregate values pass runtime tests.
+- [ ] Variadic C functions using `va_start`, `va_arg`, `va_copy`, and `va_end`
+  compile and execute.
+- [ ] `printf` or an equivalent native/VM variadic service can print integers,
+  strings, and at least one floating form.
+- [ ] Invalid calls produce semantic diagnostics with expected and actual type
+  context.
+- [ ] Package callback/export catalog validation uses typed descriptors instead
+  of parameter-count guessing.
+- [ ] C99 support matrix is updated.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. How should VM `va_list` be represented?
+  - Best guess: an addressable runtime object that indexes a typed varargs area
+    built from callsite descriptors.
+2. Should `printf` be a VM libc service or a native variadic bridge first?
+  - Best guess: VM libc service first for portability and simpler interpreter
+    behavior, with native bridge descriptors preserved for later platforms.
+3. What aggregate return model should the interpreter use?
+  - Best guess: callee writes into caller-provided hidden storage tracked by the
+    runtime frame, while WIR preserves semantic return type.
+4. Should incompatible function pointer calls trap at runtime or be rejected
+   earlier?
+  - Best guess: reject statically when type facts are available; checked runtime
+    traps when an indirect value is not compatible with the callsite descriptor.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 26: Libc, Compiler Runtime, Native Services, And setjmp/longjmp
+
+### Implementation
+
+Provide the C library and compiler-runtime surface needed by practical C
+libraries. This does not require implementing every standard-library function
+immediately, but the supported surface must be coherent, documented, and good
+enough for zlib/libpng workloads without hand-editing their source.
+
+Implementation work:
+
+1. Add Waystone-provided headers or header overlays.
+  - `stddef.h`, `stdint.h`, `stdbool.h`, `limits.h`, `float.h`.
+  - `stdarg.h` mapped to VM varargs.
+  - `string.h`, `stdlib.h`, `stdio.h`, `assert.h`, `errno.h`, and `setjmp.h`
+    subset needed by corpus.
+2. Implement compiler-runtime helpers.
+  - integer helpers only if generated lowering requires them.
+  - floating helpers only if needed by selected representation.
+  - object copy/set helpers as semantic intrinsics where useful.
+3. Implement memory allocation services.
+  - `malloc`, `calloc`, `realloc`, `free`.
+  - optional corpus allocator hooks.
+  - checked heap object lifetime diagnostics.
+4. Implement string and memory services.
+  - `memcpy`, `memmove`, `memset`, `memcmp`.
+  - `strlen`, `strcmp`, `strncmp`, `strcpy`, `strncpy`, `strchr`, and related
+    functions as corpus requires.
+5. Implement minimal I/O services.
+  - enough `printf`/`fprintf`/`snprintf` behavior for diagnostics and corpus
+    tests.
+  - file-backed I/O only if zlib/libpng selected tests require it; otherwise
+    prefer memory-buffer tests first.
+6. Implement `setjmp`/`longjmp`.
+  - VM stack snapshot/restore model.
+  - object lifetime interaction.
+  - libpng error path coverage.
+7. Implement native service policy.
+  - Logical library names remain producer-supplied strings.
+  - Runtime policy maps logical names to approved VM services or native
+    libraries.
+  - Missing or disallowed services fail during binding/load when required.
+
+### Completion Criteria
+
+- [ ] Waystone C header overlay compiles through the normal preprocessor.
+- [ ] Required standard typedefs, macros, and prototypes match the selected
+  flat64 C profile.
+- [ ] Memory allocation functions execute and checked heap lifetime traps are
+  tested.
+- [ ] String/memory functions have focused runtime tests, including overlap for
+  `memmove`.
+- [ ] Minimal formatted output supports corpus-needed conversions and has tests.
+- [ ] `errno` policy is documented and tested.
+- [ ] `assert` behavior is implemented or intentionally configured for corpus
+  builds.
+- [ ] `setjmp`/`longjmp` works for normal and error paths, including libpng-like
+  unwinding.
+- [ ] Runtime native-service resolution is configurable without embedding host
+  absolute paths in WIR.
+- [ ] C99 support matrix and public API notes are updated.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. Should Waystone ship header overlays as source files in the repo?
+  - Best guess: yes, under a tracked non-machine-specific include directory with
+    clear license ownership.
+2. Should libc functions be VM-implemented first or imported from the host C
+   library?
+  - Best guess: VM-implemented for core memory/string/varargs/setjmp behavior;
+    host/native services only where policy explicitly allows them.
+3. What is the initial file I/O scope?
+  - Best guess: memory-buffer tests first, then file I/O only when required by
+    selected zlib/libpng smoke cases.
+4. What should happen when a WIR image requires a native service not allowed by
+   runtime policy?
+  - Best guess: load/bind diagnostic before execution for required imports.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 27: Shared-Library Packaging And Export Stubs
+
+### Implementation
+
+Move packaging from generated stub source toward a usable shared-library
+artifact. The result should let a C-compatible host call exported functions from
+an interpreted WIR module through native stubs, without compiling the WIR body to
+native code.
+
+Implementation work:
+
+1. Define package artifact plans.
+  - shared library.
+  - optional generated header.
+  - manifest/report.
+  - embedded WIR image.
+  - runtime library dependency or statically linked runtime option.
+2. Generate typed export stubs.
+  - scalar integer and pointer parameters/results.
+  - floating parameters/results.
+  - aggregate parameters/results where catalog supports them.
+  - hidden result mechanics where needed.
+  - stable last-error handling when interpreted execution traps.
+3. Build artifact-specific callback catalogs.
+  - Determine required export and callback shapes from the WIR image.
+  - Reject unsupported shapes during package validation.
+  - Record catalog limits in the manifest.
+4. Add build orchestration.
+  - Run the platform compiler/linker for generated stubs when configured.
+  - Keep all generated output in ignored `bin/` or `tmp/`.
+  - Avoid absolute local paths in manifests or generated tracked fixtures.
+5. Add CLI support.
+  - `waystone package-lib` produces the final shared library when build tools
+    are configured.
+  - A source-only/stub-only mode remains available for inspection.
+6. Add host-call smoke tests.
+  - A tiny exported scalar function.
+  - pointer/string input.
+  - aggregate input or output.
+  - error/trap path.
+
+### Completion Criteria
+
+- [ ] `waystone package-lib` can produce a final shared-library artifact on the
+  supported development platform when required build tools are configured.
+- [ ] `waystone package-lib` can still emit source/manifest-only artifacts for
+  environments without a native linker.
+- [ ] Generated stubs call the interpreter runtime, not AOT-compiled WIR bodies.
+- [ ] Exported scalar, pointer/string, floating, and selected aggregate
+  signatures are tested.
+- [ ] Unsupported export/callback shapes fail package validation before build.
+- [ ] Runtime traps crossing an export stub record actionable last-error state
+  and return according to the selected trap policy.
+- [ ] Generated headers match exported symbols and C ABI names.
+- [ ] Package manifests avoid machine-identifying paths.
+- [ ] `tools/build-deliverables.sh` places package artifacts under ignored
+  `bin/` without stale artifact confusion.
+- [ ] Public package API and CLI API are reviewed and documented.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. What is the first supported shared-library platform for final artifacts?
+  - Best guess: the current development platform first, with manifest fields
+    designed so other platforms can be added without changing WIR.
+2. Should generated stubs link dynamically or statically to the Waystone runtime
+   library by default?
+  - Best guess: dynamic runtime by default for smaller artifacts, with static
+    linking as a later option if the build tool supports it cleanly.
+3. What should the source-only package mode be called?
+  - Best guess: `--emit-source` or `--source-only`, decided during CLI review.
+4. How should aggregate C ABI stubs be limited?
+  - Best guess: support the flat64 hosted C profile cases required by corpus
+    exports; reject the rest with catalog diagnostics.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 28: Actionable Compilation Diagnostics And Recovery
+
+### Implementation
+
+Harden user-facing diagnostics after the major language surfaces exist. Earlier
+stages add structured diagnostic data; this stage makes the diagnostics
+consistent, readable, recoverable enough to report multiple errors, and useful
+when a real library fails to compile.
+
+Implementation work:
+
+1. Review diagnostic code taxonomy.
+  - preprocessing.
+  - lexical.
+  - syntax.
+  - declaration/type.
+  - semantic constraint.
+  - lowering.
+  - target/profile unsupported.
+  - internal bug.
+2. Improve source rendering.
+  - one-line and multi-line ranges.
+  - include stack.
+  - macro expansion stack.
+  - related notes.
+  - expected/actual type formatting.
+3. Add parser recovery.
+  - declaration synchronization.
+  - statement synchronization.
+  - preprocessing directive synchronization.
+  - cap diagnostics to avoid floods.
+4. Add semantic recovery.
+  - poison/error types.
+  - unresolved symbols.
+  - incompatible declarations.
+  - invalid lvalues.
+  - invalid call expressions.
+5. Wire diagnostics through CLI.
+  - `waystone-c99 compile` prints useful errors.
+  - Exit codes distinguish invalid arguments, compile failure, and internal
+    failure.
+6. Add golden diagnostics for real-world-like failures.
+  - missing include.
+  - bad macro invocation.
+  - duplicate symbol.
+  - incompatible pointer.
+  - invalid aggregate initializer.
+  - unsupported target/profile feature.
+
+### Completion Criteria
+
+- [ ] Diagnostic code taxonomy is documented.
+- [ ] Rendered diagnostics include source ranges and caret-style context.
+- [ ] Include stack and macro expansion notes render without local absolute
+  paths.
+- [ ] Parser recovery reports multiple independent errors in one translation
+  unit.
+- [ ] Semantic recovery prevents cascades from obscuring the first useful error.
+- [ ] CLI exit codes are documented and tested.
+- [ ] Golden diagnostics cover preprocessing, syntax, semantic, and unsupported
+  profile failures.
+- [ ] At least one zlib-style and one libpng-style intentional failure produce
+  actionable diagnostics.
+- [ ] Public diagnostic API and CLI output are reviewed.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. Should rendered diagnostic formatting be part of public API?
+  - Best guess: yes, after this stage, but keep structured diagnostics primary.
+2. What is the maximum default diagnostic count?
+  - Best guess: 20 errors plus notes, configurable through compile options.
+3. Should warnings be introduced here?
+  - Best guess: only for clearly useful cases; errors and unsupported-feature
+    diagnostics are higher priority.
+4. Should diagnostic codes be namespaced?
+  - Best guess: yes, using existing Waystone diagnostic enum naming conventions.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 29: zlib Corpus Completion
+
+### Implementation
+
+Use zlib as the first full real-library hardening target. zlib is small enough
+to debug, but broad enough to stress preprocessing, multi-file C compilation,
+integer/pointer correctness, structs, macros, memory functions, and shared
+library packaging.
+
+Implementation work:
+
+1. Configure zlib for the Waystone C profile.
+  - Use pinned source.
+  - Record compile macros and include roots.
+  - Prefer memory-buffer smoke tests before file/gzip CLI behavior.
+2. Compile the full selected zlib source set.
+  - No hand-edited zlib source.
+  - Header overlays or configuration headers are allowed if documented.
+  - Any unsupported features discovered must be implemented in this stage unless
+    explicitly moved by plan update before work continues.
+3. Execute zlib smoke tests in the interpreter.
+  - checksum functions.
+  - deflate/inflate round trip.
+  - compress/uncompress convenience APIs.
+  - allocator hook behavior if selected.
+4. Package zlib as a shared library.
+  - Export selected public functions.
+  - Generate matching header/manifest.
+  - Run a tiny host-call smoke test against the generated shared library when
+    platform build tools are configured.
+5. Measure performance and failure modes.
+  - Record interpreter runtime for small and medium buffers.
+  - Identify any pathological dispatch/memory behavior for Stage 31 review.
+
+### Completion Criteria
+
+- [ ] Pinned zlib source and checksum are documented.
+- [ ] zlib compile configuration is documented and reproducible.
+- [ ] zlib selected source files compile to WIR without source edits.
+- [ ] Generated zlib WIR verifies and binds on flat64.
+- [ ] zlib checksum tests execute correctly in the interpreter.
+- [ ] zlib compression/decompression round-trip tests execute correctly in the
+  interpreter.
+- [ ] zlib shared-library package builds where package build tools are
+  configured.
+- [ ] Packaged zlib exported functions pass host-call smoke tests.
+- [ ] zlib diagnostics are actionable for at least one intentional config/header
+  failure.
+- [ ] Coverage is measured after zlib hardening and high-risk gaps are recorded.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. Which zlib version is pinned?
+  - Best guess: choose the current stable release at Stage 17 and do not change
+    during the segment without a plan update.
+2. Which zlib APIs are exported for the first packaged shared library?
+  - Best guess: checksum, `compress2`, `compress`, `uncompress`, and the core
+    deflate/inflate entry points needed by smoke tests.
+3. Are gzip/file APIs required for Segment 5 sign-off?
+  - Best guess: not required for the first zlib sign-off if memory APIs are
+    complete, but file API gaps must be documented.
+4. Should zlib corpus tests run by default?
+  - Best guess: lightweight checksum/roundtrip smoke tests by default after the
+    corpus is available; larger tests behind an explicit corpus flag.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 30: libpng Corpus Completion
+
+### Implementation
+
+Use libpng as the second full-library hardening target. libpng adds pressure in
+areas zlib does not cover as heavily: callbacks, setjmp/longjmp error handling,
+larger headers, cross-library dependencies, structs, configuration macros, and
+exported shared-library behavior.
+
+Implementation work:
+
+1. Configure libpng for the Waystone C profile.
+  - Use pinned source.
+  - Build against the WIR-produced zlib dependency.
+  - Record compile macros, include roots, and feature choices.
+2. Compile the full selected libpng source set.
+  - No hand-edited libpng source.
+  - Configuration headers are allowed if documented.
+  - Any unsupported features discovered must be implemented in this stage unless
+    explicitly moved by plan update before work continues.
+3. Execute libpng smoke tests in the interpreter.
+  - PNG signature/check helpers.
+  - in-memory read of a tiny PNG fixture.
+  - in-memory write or transform round trip.
+  - error path using `setjmp`/`longjmp`.
+4. Exercise callback paths.
+  - custom read callback.
+  - custom write callback if selected.
+  - error/warning callback.
+  - memory allocation callback if selected.
+5. Package libpng as a shared library.
+  - Export selected public functions.
+  - Link or bind against packaged zlib.
+  - Run a tiny host-call smoke test against generated shared libraries when
+    platform build tools are configured.
+
+### Completion Criteria
+
+- [ ] Pinned libpng source and checksum are documented.
+- [ ] libpng compile configuration is documented and reproducible.
+- [ ] libpng selected source files compile to WIR without source edits.
+- [ ] Generated libpng WIR verifies and binds on flat64.
+- [ ] libpng uses the WIR-produced zlib dependency in tests.
+- [ ] Tiny PNG read smoke test executes correctly in the interpreter.
+- [ ] PNG write or transform smoke test executes correctly in the interpreter.
+- [ ] `setjmp`/`longjmp` error path is tested through libpng-like behavior.
+- [ ] Callback smoke tests cover read/write/error or documented selected subset.
+- [ ] libpng shared-library package builds where package build tools are
+  configured.
+- [ ] Packaged libpng exported functions pass host-call smoke tests with the
+  packaged zlib dependency.
+- [ ] libpng diagnostics are actionable for at least one intentional
+  config/header failure.
+- [ ] Coverage is measured after libpng hardening and high-risk gaps are
+  recorded.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. Which libpng version is pinned?
+  - Best guess: choose the current stable release at Stage 17 and do not change
+    during the segment without a plan update.
+2. Which libpng feature macros are enabled for the first Waystone build?
+  - Best guess: start with the portable core needed for in-memory read/write and
+    explicitly disable optional platform/file features not needed by smoke
+    tests.
+3. How should WIR-to-WIR dependency binding between libpng and zlib be expressed
+   in the test/package flow?
+  - Best guess: use logical module/library strings and runtime/package remapping
+    policy, never host absolute paths in WIR.
+4. Which libpng APIs are exported for package smoke tests?
+  - Best guess: select a small public API slice required by in-memory read/write
+    smoke tests, then expand after the first artifact works.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 31: Final Recalibration, Coverage, Documentation, And Sign-Off
+
+### Implementation
+
+Close the segment deliberately. This stage is for final architecture cleanup,
+coverage review, public API review, documentation, and sign-off preparation once
+zlib and libpng are working through the compiler, interpreter, and packager.
+
+Implementation work:
+
+1. Recalibrate the C99 support matrix.
+  - No major feature should remain unclassified.
+  - Any optional or implementation-defined behavior must be explicit.
+  - Any gap that prevents a reasonable "C99-capable" claim must be fixed or
+    brought back for sign-off discussion.
+2. Review public APIs.
+  - C99 compile APIs.
+  - diagnostics.
+  - runtime/interpreter APIs.
+  - native service policy.
+  - package APIs.
+  - CLI surfaces.
+3. Review C ABI friendliness.
+  - symbol names.
+  - data layout exposure.
+  - ownership and disposal.
+  - callback delegate shapes.
+  - generated export stubs.
+4. Review runtime completeness.
+  - Every opcode and descriptor emitted by `waystone-c99` is interpreted.
+  - Checked runtime behavior is documented.
+  - Non-flat target limitations remain honest and tested.
+5. Review packaging completeness.
+  - Shared libraries build for supported platform.
+  - Generated headers/manifests are stable.
+  - Export errors are actionable.
+6. Review tests and coverage.
+  - Targeted package coverage.
+  - corpus test runtime.
+  - diagnostic golden coverage.
+  - package artifact tests.
+  - skipped/slow test policy.
+7. Update documentation.
+  - README usage.
+  - public API notes.
+  - binary-format notes.
+  - WIRS syntax notes where new WIR constructs are representable.
+  - corpus build notes.
+8. Prepare sign-off.
+  - Full suite.
+  - deliverable build.
+  - zlib/libpng smoke run.
+  - no machine-identifying tracked content.
+  - final commit.
+
+### Completion Criteria
+
+- [ ] C99 support matrix is current and reviewed.
+- [ ] No unexamined major C99 language area remains.
+- [ ] Public API notes are current through Segment 5.
+- [ ] CLI help and README describe the completed compiler/interpreter/package
+  workflows.
+- [ ] Binary-format notes document all new records/descriptors/instructions used
+  by Segment 5.
+- [ ] WIRS syntax notes document any new supported syntax or explicitly state
+  what remains binary/emitter-only.
+- [ ] Coverage is measured for high-risk packages and reviewed against the
+  balanced testing plan.
+- [ ] zlib and libpng corpus tests pass at the selected default level.
+- [ ] Generated zlib and libpng shared-library packages pass smoke tests where
+  package build tools are configured.
+- [ ] `tools/build-deliverables.sh` produces expected ignored artifacts.
+- [ ] Full package suite passes.
+- [ ] Repository scan finds no machine-identifying tracked paths/details.
+- [ ] No unresolved compiler workaround remains undocumented.
+- [ ] Segment 5 plan is ready to freeze after human review.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. What claim should Segment 5 make about C99 completeness?
+  - Best guess: "hosted C99 profile sufficient for zlib/libpng-class portable C
+    libraries, with documented implementation-defined and optional-feature
+    policy."
+2. Which tests run in the default full suite versus explicit slow corpus suite?
+  - Best guess: fast corpus smoke tests default when corpus is available; larger
+    corpus/performance tests explicit.
+3. Should any public APIs be renamed before freezing the segment?
+  - Best guess: decide from final public API review, even if it causes a small
+    compatibility cleanup.
+4. Are any remaining unsupported optional features acceptable after Segment 5?
+  - Best guess: only after explicit sign-off and documentation in the support
+    matrix.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
