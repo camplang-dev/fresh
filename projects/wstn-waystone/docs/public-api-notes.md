@@ -1,6 +1,6 @@
 # Waystone Public API Notes
 
-Status: current through Segment 5 Stage 21.
+Status: current through Segment 5 Stage 26.
 
 All Waystone Camp source uses namespace `Wstn`. Package boundaries are expressed
 through build files and source layout, not through namespace nesting. Public type
@@ -166,6 +166,25 @@ The runtime API remains C-ABI friendly:
   not an interface that foreign callers must implement.
 - `WirRuntimeModule` is a fixed struct intended to be allocated by callers that
   want persistent module state.
+
+Stage 26 keeps native service policy inside the runtime rather than expanding
+the public host callback contract. Imports whose logical library string is `c`
+are first offered to built-in VM services for the current hosted-C profile:
+allocation, memory/string routines, minimal formatted output, `abs`,
+`setjmp`, and `longjmp`. Imports not handled by those VM services still flow to
+`WirRuntimeHost.nativeImportResolver`. This preserves the ABI-friendly resolver
+shape and avoids embedding host absolute paths or platform loader choices in
+WIR files.
+
+The runtime result struct now carries internal non-local-jump state used while
+unwinding interpreter frames. Callers should continue to treat
+`returnValue`, `trap`, `trapped`, and `succeeded()` as the stable result
+surface; the longjmp fields are transparent today because Camp structs expose
+fields, but they are not intended as a general host callback protocol.
+
+The C99 header overlay in `include/waystone-c99` is part of the public source
+profile. It currently models `errno` as an ordinary single-image global and
+configures `assert(expr)` as a no-op for corpus-oriented builds.
 
 The emitter remains a class/handle because it owns large mutable builder state.
 The new grouped-switch methods are deliberately plain verbs and avoid property

@@ -20,6 +20,11 @@ public struct WirRuntimeResult
 	long returnValue;
 	WirRuntimeTrap trap;
 	bool trapped;
+	bool longjmpActive;
+	WirFunctionId longjmpFunction;
+	uint longjmpPc;
+	byte longjmpRegister;
+	long longjmpValue;
 
 	public bool succeeded() => !this.trapped;
 }
@@ -117,6 +122,16 @@ public struct WirRuntimeObject
 	ulong offset;
 	ulong size;
 	bool immutable;
+	bool freed;
+}
+
+public struct WirRuntimeJumpBuffer
+{
+	long address;
+	WirFunctionId function;
+	uint pc;
+	byte resultRegister;
+	bool active;
 }
 
 public struct WirRuntimeContext
@@ -125,6 +140,8 @@ public struct WirRuntimeContext
 	ulong memoryUsed;
 	fixed WirRuntimeObject[128] objects;
 	uint objectCount;
+	fixed WirRuntimeJumpBuffer[16] jumpBuffers;
+	uint jumpBufferCount;
 	fixed long[64] globalAddresses;
 	fixed long[64] rodataAddresses;
 }
@@ -927,9 +944,16 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 			long value = 0;
 			WirBoundImport import;
 			if (findBoundImport(*module, targetFunction, out import))
-				value = executeNativeImport(image, loaded, module, host, import, (WirCallsiteId)(uint)instruction.c(), registers, result, functionId, pc);
+				value = executeNativeImport(context, image, loaded, module, host, import, (WirCallsiteId)(uint)instruction.c(), registers, instruction.a(), result, functionId, pc);
 			else
 				value = executeFunctionCore(context, image, module, loaded, host, targetFunction, depthRemaining - 1, &registers[0], 16, result);
+			if (result.longjmpActive)
+			{
+				if (resumeRuntimeLongjmpInFrame(result, function.id, registers, registerInitialized, &pc))
+					continue;
+				popRuntimeFrame(loaded);
+				return 0;
+			}
 			if (result.trapped)
 				return 0;
 			registers[instruction.a()] = value;
@@ -955,9 +979,16 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 			long value = 0;
 			WirBoundImport import;
 			if (findBoundImport(*module, targetFunction, out import))
-				value = executeNativeImport(image, loaded, module, host, import, (WirCallsiteId)(uint)instruction.c(), registers, result, functionId, pc);
+				value = executeNativeImport(context, image, loaded, module, host, import, (WirCallsiteId)(uint)instruction.c(), registers, instruction.a(), result, functionId, pc);
 			else
 				value = executeFunctionCore(context, image, module, loaded, host, targetFunction, depthRemaining - 1, &registers[0], 16, result);
+			if (result.longjmpActive)
+			{
+				if (resumeRuntimeLongjmpInFrame(result, function.id, registers, registerInitialized, &pc))
+					continue;
+				popRuntimeFrame(loaded);
+				return 0;
+			}
 			if (result.trapped)
 				return 0;
 			registers[instruction.a()] = value;
@@ -1004,12 +1035,15 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 void endRuntimeObjectLifetime(WirRuntimeContext* context, long address, WirRuntimeResult* result, WirFunctionId function, uint pc)
 {
 	uint objectIndex = runtimeObjectIndex(address);
-	if (objectIndex >= context.objectCount)
+	if (address == 0)
+		return;
+	if (objectIndex >= context.objectCount || runtimeObjectOffset(address) != 0 || context.objects[objectIndex].freed || context.objects[objectIndex].immutable)
 	{
 		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
 		return;
 	}
 	context.objects[objectIndex].size = 0;
+	context.objects[objectIndex].freed = true;
 }
 
 void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirRuntimeResult* result)
@@ -1055,13 +1089,8 @@ void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, Wi
 	}
 }
 
-long executeNativeImport(WirImageView image, WirRuntimeModule* loaded, WirBoundModule* module, WirRuntimeHost* host, WirBoundImport import, WirCallsiteId callsite, long[] registers, WirRuntimeResult* result, WirFunctionId caller, uint pc)
+long executeNativeImport(WirRuntimeContext* context, WirImageView image, WirRuntimeModule* loaded, WirBoundModule* module, WirRuntimeHost* host, WirBoundImport import, WirCallsiteId callsite, long[] registers, byte resultRegister, WirRuntimeResult* result, WirFunctionId caller, uint pc)
 {
-	if (host == null)
-	{
-		trapRuntime(result, image, UNRESOLVED_IMPORT, caller, pc);
-		return 0;
-	}
 	if (callsite.raw() == 0)
 	{
 		trapRuntime(result, image, UNRESOLVED_IMPORT, caller, pc);
@@ -1087,12 +1116,165 @@ long executeNativeImport(WirImageView image, WirRuntimeModule* loaded, WirBoundM
 	nativeCall.argumentCount = argumentCount;
 	for (byte argument = 0; argument < argumentCount; argument++)
 		nativeCall.arguments[argument] = registers[firstArgumentRegister + argument];
-	if (!host.nativeImportResolver(&nativeCall))
+	if (resolveRuntimeNativeService(context, &nativeCall, resultRegister, result, caller, pc))
+		return nativeCall.returnValue;
+	if (result != null && result.trapped)
+		return 0;
+	if (host == null || !host.nativeImportResolver(&nativeCall))
 	{
 		trapRuntime(result, image, UNRESOLVED_IMPORT, caller, pc);
 		return 0;
 	}
 	return nativeCall.returnValue;
+}
+
+bool resolveRuntimeNativeService(WirRuntimeContext* context, WirNativeImportCall* call, byte resultRegister, WirRuntimeResult* result, WirFunctionId caller, uint pc)
+{
+	if (call.libraryName.compareTo("c") != 0)
+		return false;
+	if (call.entryName.compareTo("malloc") == 0 && call.argumentCount == 1)
+	{
+		call.returnValue = allocateRuntimeObject(context, (ulong)call.arguments[0], false, result);
+		return true;
+	}
+	if (call.entryName.compareTo("calloc") == 0 && call.argumentCount == 2)
+	{
+		ulong count = (ulong)call.arguments[0];
+		ulong size = (ulong)call.arguments[1];
+		ulong bytes = count * size;
+		if (size != 0 && bytes / size != count)
+		{
+			trapRuntimeNoDebug(result, RUNTIME_TRAP, caller, pc);
+			return true;
+		}
+		call.returnValue = allocateRuntimeObject(context, bytes, false, result);
+		if (call.returnValue != 0)
+			setRuntimeBytes(context, call.returnValue, 0, bytes, result, caller, pc);
+		return true;
+	}
+	if (call.entryName.compareTo("free") == 0 && call.argumentCount == 1)
+	{
+		endRuntimeObjectLifetime(context, call.arguments[0], result, caller, pc);
+		call.returnValue = 0;
+		return true;
+	}
+	if (call.entryName.compareTo("realloc") == 0 && call.argumentCount == 2)
+	{
+		call.returnValue = reallocRuntimeObject(context, call.arguments[0], (ulong)call.arguments[1], result, caller, pc);
+		return true;
+	}
+	if (call.entryName.compareTo("abs") == 0 && call.argumentCount == 1)
+	{
+		call.returnValue = call.arguments[0] < 0 ? -call.arguments[0] : call.arguments[0];
+		return true;
+	}
+	if (call.entryName.compareTo("memcpy") == 0 && call.argumentCount == 3)
+	{
+		copyRuntimeBytes(context, call.arguments[0], call.arguments[1], (ulong)call.arguments[2], result, caller, pc);
+		call.returnValue = call.arguments[0];
+		return true;
+	}
+	if (call.entryName.compareTo("memmove") == 0 && call.argumentCount == 3)
+	{
+		copyRuntimeBytes(context, call.arguments[0], call.arguments[1], (ulong)call.arguments[2], result, caller, pc);
+		call.returnValue = call.arguments[0];
+		return true;
+	}
+	if (call.entryName.compareTo("memset") == 0 && call.argumentCount == 3)
+	{
+		setRuntimeBytes(context, call.arguments[0], (byte)call.arguments[1], (ulong)call.arguments[2], result, caller, pc);
+		call.returnValue = call.arguments[0];
+		return true;
+	}
+	if (call.entryName.compareTo("memcmp") == 0 && call.argumentCount == 3)
+	{
+		call.returnValue = compareRuntimeBytes(context, call.arguments[0], call.arguments[1], (ulong)call.arguments[2], result, caller, pc);
+		return true;
+	}
+	if (call.entryName.compareTo("strlen") == 0 && call.argumentCount == 1)
+	{
+		call.returnValue = (long)runtimeStringLength(context, call.arguments[0], result, caller, pc);
+		return true;
+	}
+	if (call.entryName.compareTo("strcmp") == 0 && call.argumentCount == 2)
+	{
+		call.returnValue = compareRuntimeStrings(context, call.arguments[0], call.arguments[1], false, 0, result, caller, pc);
+		return true;
+	}
+	if (call.entryName.compareTo("strncmp") == 0 && call.argumentCount == 3)
+	{
+		call.returnValue = compareRuntimeStrings(context, call.arguments[0], call.arguments[1], true, (ulong)call.arguments[2], result, caller, pc);
+		return true;
+	}
+	if (call.entryName.compareTo("strcpy") == 0 && call.argumentCount == 2)
+	{
+		copyRuntimeString(context, call.arguments[0], call.arguments[1], false, 0, result, caller, pc);
+		call.returnValue = call.arguments[0];
+		return true;
+	}
+	if (call.entryName.compareTo("strncpy") == 0 && call.argumentCount == 3)
+	{
+		copyRuntimeString(context, call.arguments[0], call.arguments[1], true, (ulong)call.arguments[2], result, caller, pc);
+		call.returnValue = call.arguments[0];
+		return true;
+	}
+	if (call.entryName.compareTo("strchr") == 0 && call.argumentCount == 2)
+	{
+		call.returnValue = findRuntimeStringChar(context, call.arguments[0], (byte)call.arguments[1], result, caller, pc);
+		return true;
+	}
+	if (call.entryName.compareTo("printf") == 0 && call.argumentCount >= 1)
+	{
+		char[] rendered = renderRuntimeFormat(context, call, 1, result, caller, pc, within default);
+		if (result != null && result.trapped)
+		{
+			within(default) delete rendered;
+			return true;
+		}
+		Console.write(rendered);
+		call.returnValue = (long)rendered.length;
+		within(default) delete rendered;
+		return true;
+	}
+	if (call.entryName.compareTo("fprintf") == 0 && call.argumentCount >= 2)
+	{
+		char[] rendered = renderRuntimeFormat(context, call, 2, result, caller, pc, within default);
+		if (result != null && result.trapped)
+		{
+			within(default) delete rendered;
+			return true;
+		}
+		Console.write(rendered);
+		call.returnValue = (long)rendered.length;
+		within(default) delete rendered;
+		return true;
+	}
+	if (call.entryName.compareTo("snprintf") == 0 && call.argumentCount >= 3)
+	{
+		char[] rendered = renderRuntimeFormat(context, call, 3, result, caller, pc, within default);
+		if (result != null && result.trapped)
+		{
+			within(default) delete rendered;
+			return true;
+		}
+		writeRuntimeFormattedBuffer(context, call.arguments[0], (ulong)call.arguments[1], rendered, result, caller, pc);
+		call.returnValue = (long)rendered.length;
+		within(default) delete rendered;
+		return true;
+	}
+	if (call.entryName.compareTo("setjmp") == 0 && call.argumentCount == 1)
+	{
+		recordRuntimeJumpBuffer(context, call.arguments[0], caller, pc, resultRegister, result, caller, pc);
+		call.returnValue = 0;
+		return true;
+	}
+	if (call.entryName.compareTo("longjmp") == 0 && call.argumentCount == 2)
+	{
+		beginRuntimeLongjmp(context, call.arguments[0], call.arguments[1], result, caller, pc);
+		call.returnValue = 0;
+		return true;
+	}
+	return false;
 }
 
 bool findRuntimeCallsite(WirImageView image, WirCallsiteId callsite, out byte firstArgumentRegister, out byte argumentCount)
@@ -1241,12 +1423,12 @@ long allocateRuntimeObject(WirRuntimeContext* context, ulong size, bool immutabl
 		}
 		return 0;
 	}
-	uint index = context.objectCount;
-	context.objects[index] = { context.memoryUsed, size, immutable };
-	context.objectCount++;
-	context.memoryUsed += size;
-	return (long)(((ulong)(index + 1) << 32));
-}
+		uint index = context.objectCount;
+		context.objects[index] = { context.memoryUsed, size, immutable, false };
+		context.objectCount++;
+		context.memoryUsed += size;
+		return (long)(((ulong)(index + 1) << 32));
+	}
 
 uint runtimeObjectIndex(long address)
 {
@@ -1262,13 +1444,363 @@ bool runtimeAddressRange(WirRuntimeContext* context, long address, ulong size, o
 {
 	memoryOffset = 0;
 	uint objectIndex = runtimeObjectIndex(address);
-	if (objectIndex >= context.objectCount)
+		if (objectIndex >= context.objectCount)
+			return false;
+		WirRuntimeObject object = context.objects[objectIndex];
+		if (object.freed)
+			return false;
+		ulong objectOffset = runtimeObjectOffset(address);
+		if (objectOffset + size > object.size)
+			return false;
+		memoryOffset = object.offset + objectOffset;
+		return true;
+	}
+
+bool runtimeObjectSize(WirRuntimeContext* context, long address, out ulong size)
+{
+	size = 0;
+	if (address == 0)
 		return false;
-	WirRuntimeObject object = context.objects[objectIndex];
-	ulong objectOffset = runtimeObjectOffset(address);
-	if (objectOffset + size > object.size)
+	uint objectIndex = runtimeObjectIndex(address);
+	if (objectIndex >= context.objectCount || runtimeObjectOffset(address) != 0 || context.objects[objectIndex].freed)
 		return false;
-	memoryOffset = object.offset + objectOffset;
+	size = context.objects[objectIndex].size;
+	return true;
+}
+
+long reallocRuntimeObject(WirRuntimeContext* context, long address, ulong size, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	if (address == 0)
+		return allocateRuntimeObject(context, size, false, result);
+	if (size == 0)
+	{
+		endRuntimeObjectLifetime(context, address, result, function, pc);
+		return 0;
+	}
+	ulong oldSize = 0;
+	if (!runtimeObjectSize(context, address, out oldSize))
+	{
+		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		return 0;
+	}
+	long newAddress = allocateRuntimeObject(context, size, false, result);
+	if (result != null && result.trapped)
+		return 0;
+	ulong copySize = oldSize < size ? oldSize : size;
+	copyRuntimeBytes(context, newAddress, address, copySize, result, function, pc);
+	if (result != null && result.trapped)
+		return 0;
+	endRuntimeObjectLifetime(context, address, result, function, pc);
+	return newAddress;
+}
+
+byte readRuntimeByteChecked(WirRuntimeContext* context, long address, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	return (byte)readRuntimeScalarChecked(context, address, 1, result, function, pc);
+}
+
+void writeRuntimeByteChecked(WirRuntimeContext* context, long address, byte value, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	writeRuntimeScalar(context, address, (long)value, 1, result, function, pc);
+}
+
+long compareRuntimeBytes(WirRuntimeContext* context, long left, long right, ulong count, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	for (ulong index = 0; index < count; index++)
+	{
+		byte leftValue = readRuntimeByteChecked(context, left + (long)index, result, function, pc);
+		if (result != null && result.trapped)
+			return 0;
+		byte rightValue = readRuntimeByteChecked(context, right + (long)index, result, function, pc);
+		if (result != null && result.trapped)
+			return 0;
+		if (leftValue != rightValue)
+			return (long)leftValue - (long)rightValue;
+	}
+	return 0;
+}
+
+ulong runtimeStringLength(WirRuntimeContext* context, long address, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	ulong length = 0;
+	while (true)
+	{
+		byte value = readRuntimeByteChecked(context, address + (long)length, result, function, pc);
+		if (result != null && result.trapped)
+			return 0;
+		if (value == 0)
+			return length;
+		length++;
+	}
+	return 0;
+}
+
+long compareRuntimeStrings(WirRuntimeContext* context, long left, long right, bool hasLimit, ulong limit, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	ulong index = 0;
+	while (!hasLimit || index < limit)
+	{
+		byte leftValue = readRuntimeByteChecked(context, left + (long)index, result, function, pc);
+		if (result != null && result.trapped)
+			return 0;
+		byte rightValue = readRuntimeByteChecked(context, right + (long)index, result, function, pc);
+		if (result != null && result.trapped)
+			return 0;
+		if (leftValue != rightValue)
+			return (long)leftValue - (long)rightValue;
+		if (leftValue == 0)
+			return 0;
+		index++;
+	}
+	return 0;
+}
+
+void copyRuntimeString(WirRuntimeContext* context, long destination, long source, bool hasLimit, ulong limit, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	ulong index = 0;
+	while (!hasLimit || index < limit)
+	{
+		byte value = readRuntimeByteChecked(context, source + (long)index, result, function, pc);
+		if (result != null && result.trapped)
+			return;
+		writeRuntimeByteChecked(context, destination + (long)index, value, result, function, pc);
+		if (result != null && result.trapped)
+			return;
+		index++;
+		if (value == 0)
+			break;
+	}
+	while (hasLimit && index < limit)
+	{
+		writeRuntimeByteChecked(context, destination + (long)index, 0, result, function, pc);
+		if (result != null && result.trapped)
+			return;
+		index++;
+	}
+}
+
+long findRuntimeStringChar(WirRuntimeContext* context, long address, byte ch, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	ulong index = 0;
+	while (true)
+	{
+		byte value = readRuntimeByteChecked(context, address + (long)index, result, function, pc);
+		if (result != null && result.trapped)
+			return 0;
+		if (value == ch)
+			return address + (long)index;
+		if (value == 0)
+			return 0;
+		index++;
+	}
+	return 0;
+}
+
+void writeRuntimeFormattedBuffer(WirRuntimeContext* context, long address, ulong count, const char[] rendered, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	if (count == 0)
+		return;
+	ulong writable = count - 1;
+	if (writable > rendered.length)
+		writable = rendered.length;
+	for (ulong index = 0; index < writable; index++)
+	{
+		writeRuntimeByteChecked(context, address + (long)index, (byte)rendered[(nuint)index], result, function, pc);
+		if (result != null && result.trapped)
+			return;
+	}
+	writeRuntimeByteChecked(context, address + (long)writable, 0, result, function, pc);
+}
+
+char[] renderRuntimeFormat(WirRuntimeContext* context, WirNativeImportCall* call, byte firstArgument, WirRuntimeResult* result, WirFunctionId function, uint pc, within allocator)
+{
+	auto output = new List<char>() finally delete;
+	long formatAddress = call.arguments[firstArgument - 1];
+	byte argument = firstArgument;
+	ulong offset = 0;
+	while (true)
+	{
+		byte raw = readRuntimeByteChecked(context, formatAddress + (long)offset, result, function, pc);
+		if (result != null && result.trapped)
+			break;
+		offset++;
+		if (raw == 0)
+			break;
+		char ch = (char)raw;
+		if (ch != '%')
+		{
+			output.add(ch);
+			continue;
+		}
+		byte nextRaw = readRuntimeByteChecked(context, formatAddress + (long)offset, result, function, pc);
+		if (result != null && result.trapped)
+			break;
+		offset++;
+		char spec = (char)nextRaw;
+		if (spec == '%')
+		{
+			output.add('%');
+			continue;
+		}
+		while (isRuntimeFormatModifier(spec))
+		{
+			nextRaw = readRuntimeByteChecked(context, formatAddress + (long)offset, result, function, pc);
+			if (result != null && result.trapped)
+				break;
+			offset++;
+			spec = (char)nextRaw;
+		}
+		if (result != null && result.trapped)
+			break;
+		if (argument >= call.argumentCount)
+			break;
+		if (spec == 'd' || spec == 'i')
+		{
+			appendRuntimeLong(output, call.arguments[argument]);
+			argument++;
+		}
+		else if (spec == 'u')
+		{
+			appendRuntimeULong(output, (ulong)call.arguments[argument]);
+			argument++;
+		}
+		else if (spec == 's')
+		{
+			appendRuntimeCString(context, output, call.arguments[argument], result, function, pc);
+			argument++;
+		}
+		else if (spec == 'c')
+		{
+			output.add((char)(byte)call.arguments[argument]);
+			argument++;
+		}
+		else if (spec == 'f')
+		{
+			appendRuntimeDouble(output, runtimeBitsToDouble((ulong)call.arguments[argument]));
+			argument++;
+		}
+		else
+		{
+			output.add('%');
+			output.add(spec);
+		}
+	}
+	return output.takeBuffer();
+}
+
+bool isRuntimeFormatModifier(char ch)
+{
+	return ch == '-' || ch == '+' || ch == ' ' || ch == '#' || ch == '0'
+		|| ch == '.' || ch == 'h' || ch == 'l' || ch == 'j' || ch == 'z'
+		|| ch == 't' || (ch >= '0' && ch <= '9');
+}
+
+void appendRuntimeCString(WirRuntimeContext* context, List<char>* output, long address, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	if (address == 0)
+	{
+		appendRuntimeText(output, "(null)");
+		return;
+	}
+	ulong offset = 0;
+	while (true)
+	{
+		byte value = readRuntimeByteChecked(context, address + (long)offset, result, function, pc);
+		if (result != null && result.trapped)
+			return;
+		if (value == 0)
+			return;
+		output.add((char)value);
+		offset++;
+	}
+}
+
+void appendRuntimeText(List<char>* output, const char[] text)
+{
+	for (nuint index = 0; index < text.length; index++)
+		output.add(text[index]);
+}
+
+void appendRuntimeLong(List<char>* output, long value)
+{
+	char[] text = value.toString();
+	appendRuntimeText(output, text);
+}
+
+void appendRuntimeULong(List<char>* output, ulong value)
+{
+	char[] text = value.toString();
+	appendRuntimeText(output, text);
+}
+
+void appendRuntimeDouble(List<char>* output, double value)
+{
+	long whole = (long)value;
+	appendRuntimeLong(output, whole);
+	double fraction = value - (double)whole;
+	if (fraction < 0.0)
+		fraction = -fraction;
+	output.add('.');
+	for (uint digit = 0; digit < 6; digit++)
+	{
+		fraction *= 10.0;
+		long part = (long)fraction;
+		output.add((char)('0' + (char)part));
+		fraction -= (double)part;
+	}
+}
+
+void recordRuntimeJumpBuffer(WirRuntimeContext* context, long address, WirFunctionId function, uint pc, byte resultRegister, WirRuntimeResult* result, WirFunctionId trapFunction, uint trapPc)
+{
+	if (address == 0)
+	{
+		trapRuntimeNoDebug(result, RUNTIME_TRAP, trapFunction, trapPc);
+		return;
+	}
+	for (uint index = 0; index < context.jumpBufferCount; index++)
+	{
+		if (context.jumpBuffers[index].address == address)
+		{
+			context.jumpBuffers[index] = { address, function, pc, resultRegister, true };
+			return;
+		}
+	}
+	if (context.jumpBufferCount >= context.jumpBuffers.length)
+	{
+		trapRuntimeNoDebug(result, RUNTIME_TRAP, trapFunction, trapPc);
+		return;
+	}
+	uint bufferIndex = context.jumpBufferCount;
+	context.jumpBuffers[bufferIndex] = { address, function, pc, resultRegister, true };
+	context.jumpBufferCount++;
+}
+
+void beginRuntimeLongjmp(WirRuntimeContext* context, long address, long value, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	for (uint index = 0; index < context.jumpBufferCount; index++)
+	{
+		WirRuntimeJumpBuffer buffer = context.jumpBuffers[index];
+		if (buffer.active && buffer.address == address)
+		{
+			result.longjmpActive = true;
+			result.longjmpFunction = buffer.function;
+			result.longjmpPc = buffer.pc;
+			result.longjmpRegister = buffer.resultRegister;
+			result.longjmpValue = value == 0 ? 1 : value;
+			return;
+		}
+	}
+	trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+}
+
+bool resumeRuntimeLongjmpInFrame(WirRuntimeResult* result, WirFunctionId function, long[] registers, bool[] registerInitialized, uint* pc)
+{
+	if (!result.longjmpActive || result.longjmpFunction.raw() != function.raw())
+		return false;
+	registers[result.longjmpRegister] = result.longjmpValue;
+	registerInitialized[result.longjmpRegister] = true;
+	*pc = result.longjmpPc + 1;
+	result.longjmpActive = false;
 	return true;
 }
 

@@ -106,7 +106,7 @@ At the end of Segment 5:
   complex-value support decision.
 - [x] Stage 25 completed: typed calls, function pointers, aggregate
   arguments/results, and VM varargs.
-- [ ] Stage 26 completed: libc/compiler-runtime surface, native service policy,
+- [x] Stage 26 completed: libc/compiler-runtime surface, native service policy,
   string/memory interop, and setjmp/longjmp.
 - [ ] Stage 27 completed: executable/shared-library packaging, generated
   startup/export stubs, and package build orchestration.
@@ -1200,25 +1200,51 @@ Implementation work:
 
 ### Completion Criteria
 
-- [ ] Waystone C header overlay compiles through the normal preprocessor.
-- [ ] Required standard typedefs, macros, and prototypes match the selected
+- [x] Waystone C header overlay compiles through the normal preprocessor.
+- [x] Required standard typedefs, macros, and prototypes match the selected
   flat64 C profile.
-- [ ] Memory allocation functions execute and checked heap lifetime traps are
+- [x] Memory allocation functions execute and checked heap lifetime traps are
   tested.
-- [ ] String/memory functions have focused runtime tests, including overlap for
+- [x] String/memory functions have focused runtime tests, including overlap for
   `memmove`.
-- [ ] Minimal formatted output supports corpus-needed conversions and has tests.
-- [ ] `errno` policy is documented and tested.
-- [ ] `assert` behavior is implemented or intentionally configured for corpus
+- [x] Minimal formatted output supports corpus-needed conversions and has tests.
+- [x] `errno` policy is documented and tested.
+- [x] `assert` behavior is implemented or intentionally configured for corpus
   builds.
-- [ ] `setjmp`/`longjmp` works for normal and error paths, including libpng-like
+- [x] `setjmp`/`longjmp` works for normal and error paths, including libpng-like
   unwinding.
-- [ ] Runtime native-service resolution is configurable without embedding host
+- [x] Runtime native-service resolution is configurable without embedding host
   absolute paths in WIR.
-- [ ] C99 support matrix and public API notes are updated.
-- [ ] Relevant targeted tests pass.
-- [ ] Full package suite passes before the stage is checked off.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] C99 support matrix and public API notes are updated.
+- [x] Relevant targeted tests pass.
+- [x] Full package suite passes before the stage is checked off.
+- [x] Commit(s) made for coherent increments after tests pass.
+
+### Stage 26 Notes
+
+- Completed with VM-backed services for logical library `c`: `malloc`,
+  `calloc`, `realloc`, `free`, `abs`, `memcpy`, `memmove`, `memset`,
+  `memcmp`, `strlen`, `strcmp`, `strncmp`, `strcpy`, `strncpy`, `strchr`,
+  `printf`, `fprintf`, `snprintf`, `setjmp`, and `longjmp`.
+- The runtime tries built-in VM services before `WirRuntimeHost` native
+  fallback. WIR stores producer-supplied logical library strings only; no host
+  absolute paths are embedded.
+- The current hosted profile models `errno` as an ordinary single-image global
+  from `include/waystone-c99/errno.h`.
+- `assert(expr)` is intentionally configured as a no-op for current corpus
+  builds.
+- Runtime `setjmp`/`longjmp` supports interpreter-frame unwinding. C99 coverage
+  uses a plain `int env[8]`; the header `jmp_buf` typedef-array spelling
+  compiles, but typedef-array decay at call sites remains a frontend support
+  gap to address in later C declarator hardening.
+- Targeted tests passed:
+  `../dev/bin/campc test src/waystone-runtime/waystone-runtime.campbuild` and
+  `../dev/bin/campc test src/waystone-c99/waystone-c99.campbuild`.
+- Coverage checks passed:
+  `waystone-runtime` 1708/2705 lines (63.1%) and 261/350 functions (74.6%);
+  `waystone-c99` 4281/5732 lines (74.7%) and 472/559 functions (84.4%).
+- Full package suite passed with `../dev/bin/campc test` over every
+  `src/*/*.campbuild` package.
 
 ### Decisions Before Beginning
 

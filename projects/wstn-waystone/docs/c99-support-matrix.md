@@ -1,6 +1,6 @@
 # Waystone C99 Support Matrix
 
-Status: current through Segment 5 Stage 24. This is a living document during
+Status: current through Segment 5 Stage 26. This is a living document during
 Segment 5 and should be updated as each stage changes compiler, interpreter, or
 packaging behavior.
 
@@ -121,18 +121,19 @@ Minimum libpng smoke workload:
 | Area | Status | Stage | Notes |
 | --- | --- | --- | --- |
 | direct scalar WIR calls | Implemented | 25 | C99 now emits callsite descriptors for direct calls; runtime still accepts legacy descriptor-less direct calls. |
-| native scalar imports | Partial | 25, 26 | Current `cdecl` resolver supports scalar/pointer/floating argument payloads through typed callsites; broader libc policy is Stage 26. |
+| native scalar imports | Partial | 25, 26 | Current `cdecl` resolver supports scalar/pointer/floating argument payloads through typed callsites. The runtime resolves logical library `c` to VM services first, then falls back to the host resolver. |
 | native variadic import records | Partial | 25 | Variadic flags are preserved and selected printf-style string/integer/floating resolver shapes execute; true host ABI variadic thunks remain packaging/runtime bridge work. |
 | function pointers | Partial | 25 | Function decay/address, simple local function-pointer declarators, storage, comparison, and indirect calls are implemented. Function-pointer arrays/tables need broader declarator/initializer coverage. |
 | aggregate arguments/results | Implemented | 25 | Current flat64 aggregate by-value parameters are copied into callee-owned storage; aggregate returns can be copied by callers. |
 | VM varargs and `va_list` | Partial | 25 | `va_start`, sequential `va_arg`, `va_copy`, and `va_end` execute for the current C99 lowering over contiguous VM argument registers. |
 | floating point execution | Implemented | 25 | Runtime supports `FADD`/`FSUB`/`FMUL`/`FDIV`/`FNEG`, FP comparisons, integer/float conversions, width-aware memory loads/stores, and native FP argument/result payloads through the resolver API. |
-| heap allocation | Not Started | 26 | Needed for hosted library support. |
-| memory/string functions | Partial | 26 | Raw memory WIR ops exist; libc surface is incomplete. |
-| formatted output | Not Started | 25, 26 | `printf`-class support is required for practical tests. |
-| `errno` | Not Started | 26 | Policy required for hosted profile. |
-| `setjmp`/`longjmp` | Not Started | 26 | Required for libpng error handling. |
-| checked pointer/object diagnostics | Partial | 20, 21, 26 | Current bounds, rodata, and dynamic lifetime-end checks exist; complete pointer provenance remains later work. |
+| heap allocation | Partial | 26 | VM services implement `malloc`, `calloc`, `realloc`, and `free` over runtime heap objects. Freed-object access traps; allocator reuse/free lists remain later hardening. |
+| memory/string functions | Partial | 26 | VM services implement `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strncmp`, `strcpy`, `strncpy`, and `strchr` for the flat64 runtime. |
+| formatted output | Partial | 25, 26 | VM `printf`/`fprintf`/`snprintf` support `%d`, `%i`, `%u`, `%s`, `%c`, `%f`, `%%`, and simple flags/width/length skipping. File-backed stdio remains future work. |
+| `errno` | Partial | 26 | Header overlay declares `errno` as a normal program global for the current single-image hosted profile. TLS/imported host `errno` is not modeled yet. |
+| `assert` | Partial | 26 | Header overlay intentionally configures `assert(expr)` as a no-op for corpus builds, equivalent to an always-`NDEBUG` hosted profile. |
+| `setjmp`/`longjmp` | Partial | 26 | Runtime services record jump buffers and unwind interpreter frames. C-level tests use plain `int env[8]`; `jmp_buf` typedef-array decay remains a frontend declarator gap. |
+| checked pointer/object diagnostics | Partial | 20, 21, 26 | Current bounds, rodata, dynamic lifetime-end, and heap free checks exist; complete pointer provenance remains later work. |
 
 ## Packaging And ABI Boundary
 
