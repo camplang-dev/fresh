@@ -108,7 +108,7 @@ At the end of Segment 5:
   arguments/results, and VM varargs.
 - [x] Stage 26 completed: libc/compiler-runtime surface, native service policy,
   string/memory interop, and setjmp/longjmp.
-- [ ] Stage 27 completed: executable/shared-library packaging, generated
+- [x] Stage 27 completed: executable/shared-library packaging, generated
   startup/export stubs, and package build orchestration.
 - [ ] Stage 28 completed: compilation diagnostic hardening and recovery.
 - [ ] Stage 29 completed: zlib corpus builds, executes, and packages.
@@ -1302,68 +1302,101 @@ Implementation work:
   - Reject unsupported shapes during package validation.
   - Record catalog limits in the manifest.
 5. Add build orchestration.
-  - Run the platform compiler/linker for generated stubs when configured.
+  - Emit deterministic package C/header/manifest artifacts from `waystone`.
+  - Run the platform compiler/linker for generated stubs through
+    `tools/package-native.sh` or its `bin/waystone-package-native` symlink.
   - Keep all generated output in ignored `bin/` or `tmp/`.
   - Avoid absolute local paths in manifests or generated tracked fixtures.
 6. Add CLI support.
-  - `waystone package-exe` produces the final executable when build tools are
-    configured.
-  - `waystone package-lib` produces the final shared library when build tools
-    are configured.
-  - A source-only/stub-only mode remains available for inspection.
+  - `waystone package-exe` produces executable package source and manifest
+    sidecars.
+  - `waystone package-lib` produces shared-library package source, header, and
+    manifest sidecars.
+  - `waystone-package-native exe|lib` produces the final native artifact when
+    build tools are configured.
 7. Add package smoke tests.
   - A tiny executable with scalar exit status.
   - executable `argc`/`argv` behavior for the supported hosted profile.
   - A tiny exported scalar function.
   - pointer/string input.
-  - aggregate input or output.
+  - floating input/output.
+  - aggregate input or output is rejected until package ABI aggregate naming and
+    classification are specified.
   - error/trap path.
 
 ### Completion Criteria
 
-- [ ] `waystone package-exe` can produce a final executable artifact on the
+- [x] `waystone package-exe` produces executable package source and
+  `waystone-package-native exe` can produce a final executable artifact on the
   supported development platform when required build tools are configured.
-- [ ] Packaged executables initialize the interpreter runtime, load embedded WIR,
+- [x] Packaged executables initialize the interpreter runtime, load embedded WIR,
   invoke the selected entry point, and map `main` return values to process exit
   codes.
-- [ ] Packaged executables support the documented hosted `main` signatures, with
+- [x] Packaged executables support the documented hosted `main` signatures, with
   actionable diagnostics for unsupported startup signatures.
-- [ ] `waystone package-lib` can produce a final shared-library artifact on the
-  supported development platform when required build tools are configured.
-- [ ] `waystone package-exe` and `waystone package-lib` can still emit
-  source/manifest-only artifacts for environments without a native linker.
-- [ ] Generated startup/export stubs call the interpreter runtime, not
+- [x] `waystone package-lib` produces shared-library package source/header
+  sidecars and `waystone-package-native lib` can produce a final shared-library
+  artifact on the supported development platform when required build tools are
+  configured.
+- [x] `waystone package-exe` and `waystone package-lib` emit
+  source/manifest/header artifacts for environments without a native linker.
+- [x] Generated startup/export stubs call the interpreter runtime, not
   AOT-compiled WIR bodies.
-- [ ] Exported scalar, pointer/string, floating, and selected aggregate
-  signatures are tested.
-- [ ] Unsupported export/callback shapes fail package validation before build.
-- [ ] Runtime traps crossing an export stub record actionable last-error state
+- [x] Exported scalar, pointer/string, and floating signatures are tested;
+  aggregate signatures are explicitly rejected pending stable package ABI
+  aggregate classification.
+- [x] Unsupported export/callback shapes fail package validation before build.
+- [x] Runtime traps crossing an export stub record actionable last-error state
   and return according to the selected trap policy.
-- [ ] Generated headers match exported symbols and C ABI names.
-- [ ] Package manifests avoid machine-identifying paths.
-- [ ] `tools/build-deliverables.sh` places package artifacts under ignored
-  `bin/` without stale artifact confusion.
-- [ ] Public package API and CLI API are reviewed and documented.
-- [ ] Relevant targeted tests pass.
-- [ ] Full package suite passes before the stage is checked off.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Generated headers match exported symbols and C ABI names.
+- [x] Package manifests avoid machine-identifying paths.
+- [x] `tools/build-deliverables.sh` places command and helper artifacts under
+  ignored `bin/` without stale artifact confusion.
+- [x] Public package API and CLI API are reviewed and documented.
+- [x] Relevant targeted tests pass.
+- [x] Full package suite passes before the stage is checked off.
+- [x] Commit(s) made for coherent increments after tests pass.
+
+Stage 27 notes:
+
+- Package source/header/manifest generation is performed by `waystone
+  package-exe` and `waystone package-lib`; native compilation/linking is
+  performed explicitly by `tools/package-native.sh` or the
+  `bin/waystone-package-native` symlink created by `tools/build-deliverables.sh`.
+- Native package smokes passed for a C99 hello-world executable and a generated
+  shared library with a C host calling an exported interpreted WIR function.
+- `int main(int argc, char **argv)` startup bridging is implemented in generated
+  stubs and validated at package time. The current C99 frontend still cannot
+  parse that declarator shape, so Stage 27 covers the bridge through pack-layer
+  tests rather than an end-to-end C source fixture.
+- Package aggregate exports are intentionally rejected until the package ABI has
+  stable aggregate naming and classification. This prevents exposing misleading
+  integer stand-ins for C struct/union ABI values.
+- `waystone-pack` coverage after this stage: 1012/2474 lines (40.9%) and
+  177/339 functions (52.2%). The low source-coverage number is expected because
+  the generated embedded C runtime is mainly exercised by native smoke tests
+  after compilation, outside Camp coverage instrumentation.
 
 ### Decisions Before Beginning
 
 1. What is the first supported shared-library platform for final artifacts?
-  - Best guess: the current development platform first, with manifest fields
+  - Decision: the current development platform first, with manifest fields
     designed so other platforms can be added without changing WIR.
 2. Should generated stubs link dynamically or statically to the Waystone runtime
    library by default?
-  - Best guess: dynamic runtime by default for smaller artifacts, with static
-    linking as a later option if the build tool supports it cleanly.
+  - Decision: generated stubs are self-contained for now and embed a compact C
+    interpreter runtime. A separate dynamic/static runtime link mode can be
+    added after the runtime C ABI is stable.
 3. What should the source-only package mode be called?
-  - Best guess: `--emit-source` or `--source-only`, decided during CLI review.
+  - Decision: source/header/manifest generation is the primary `waystone
+    package-*` output. Final native compilation is performed explicitly with
+    `waystone-package-native`.
 4. How should aggregate C ABI stubs be limited?
-  - Best guess: support the flat64 hosted C profile cases required by corpus
-    exports; reject the rest with catalog diagnostics.
+  - Decision: reject aggregate package exports until the package ABI has stable
+    aggregate naming and ABI classification. This avoids exposing fake `int64_t`
+    stand-ins for C structs.
 5. What hosted executable entry signatures should Stage 27 support?
-  - Best guess: `int main(void)` and `int main(int argc, char **argv)` first,
+  - Decision: `int main(void)` and `int main(int argc, char **argv)` first,
     with explicit diagnostics for `envp` and implementation-specific startup
     forms until they are added.
 

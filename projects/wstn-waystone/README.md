@@ -53,11 +53,15 @@ bin/waystone-aot emit-asm -o program.asm program.wir
 
 bin/waystone package-exe -o program-package.c program.wir
 bin/waystone package-lib -o program-lib.c program.wir
+bin/waystone-package-native exe program-package.c program
+bin/waystone-package-native lib program-lib.c libprogram.dylib
 ```
 
 Current AOT assembly output is deterministic NASM-style x64 text for the flat64
 scalar subset. Current package commands emit generated C stub source that embeds
-the `.wir` image; final platform-specific linking is still a separate step.
+the `.wir` image plus manifest sidecars; library packages also emit headers.
+`waystone-package-native` compiles those generated sources into native
+executables or shared libraries with `CC` or `cc`.
 
 ## Source Tour
 
@@ -83,7 +87,7 @@ the `.wir` image; final platform-specific linking is still a separate step.
 - `src/waystone-cli`, `src/waystone`, `src/waystone-c99-cli`, and
   `src/waystone-aot-cli`: command-line surfaces.
 - `src/waystone-lib`: shared-library build surface.
-- `tools/`: helper scripts for deliverables and profiling.
+- `tools/`: helper scripts for deliverables, native packaging, and profiling.
 
 Tests are colocated with packages under `src/<package>/tests`.
 

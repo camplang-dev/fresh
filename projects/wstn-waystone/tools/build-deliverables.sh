@@ -31,6 +31,7 @@ fi
 ln -sf "${exec_dir#bin/}/waystone" bin/waystone
 ln -sf "${exec_dir#bin/}/waystone-c99" bin/waystone-c99
 ln -sf "${exec_dir#bin/}/waystone-aot" bin/waystone-aot
+ln -sf ../tools/package-native.sh bin/waystone-package-native
 
 shared_file="$(find "${shared_dir}" -maxdepth 1 -type f \( -name "libwaystone.*" -o -name "waystone.*" \) | sort | head -n 1)"
 if [[ -z "${shared_file}" ]]; then

@@ -556,23 +556,37 @@ Packaging public names:
 - `packageWirImage`
 - `validateWirRunCallbackCatalog`
 
-Stage 15 adds `src/waystone-pack` as the reusable packaging boundary. It reads,
-verifies, and binds `.wir` bytes, validates exported function shapes against a
-fixed callback catalog, and emits owned text artifacts for the first package
-paths. `INTERPRETED_EXECUTABLE` emits a C launcher stub that embeds the WIR
-image and calls a runtime-provided `WstnWaystoneRunEmbedded` entry point.
-`SHARED_LIBRARY` emits C export stubs for selected scalar exports that call a
-runtime-provided `WstnWaystoneInvokeEmbedded` entry point. The generated source
-is the concrete Stage 15 package artifact; final OS-specific linking and exact
-runtime entry implementation stay outside the canonical `.wir` bytes.
+Stage 27 expands `src/waystone-pack` into the first usable packaging boundary.
+It reads, verifies, and binds `.wir` bytes, validates exported function and
+startup shapes against a fixed callback catalog, and emits owned text artifacts
+for executable and shared-library package paths. `INTERPRETED_EXECUTABLE` emits
+a self-contained C launcher that embeds the WIR image, includes a compact
+interpreter runtime, discovers `main`, supports `int main(void)` and
+`int main(int argc, char **argv)`, and maps the interpreted result to the native
+process exit code.
+
+`SHARED_LIBRARY` emits self-contained C export stubs and a generated C header.
+Export stubs currently cover integer, pointer/string, and floating scalar
+parameters/results in the supported callback catalog. The generated header
+declares exported symbols and `WstnWaystoneLastError`, which reports traps that
+cross an export stub. Aggregate exports remain rejected until the public package
+ABI has stable aggregate layout/classification names that can be represented
+honestly to C callers.
+
+The `waystone package-exe` and `waystone package-lib` CLI modes write generated
+C source plus a `.manifest` sidecar; shared-library packages also write a
+matching `.h` sidecar. The ignored `tools/package-native.sh` helper, symlinked
+as `bin/waystone-package-native` by `tools/build-deliverables.sh`, compiles
+those generated sources into platform-native executable or shared-library
+artifacts using `CC` or `cc`.
 
 The default callback catalog is scalar and conservative: `cdecl`, integer and
 pointer return classes, up to eight parameters, no floating-point parameters,
 and no aggregate parameters/returns. `waystone run` uses the same catalog
 validation before executing an image, so exported callback shapes unsupported by
 the selected interpreter artifact fail before execution. Callback traps do not
-throw through native frames; the default recorded policy is `STORE_LAST_ERROR`,
-with `DEFAULT_RETURN` and `ABORT` reserved as explicit artifact choices.
+throw through native frames; the default policy is `STORE_LAST_ERROR`, and
+`ABORT` emits native stubs that abort after a trapped interpreted call.
 
 Shared library build:
 
