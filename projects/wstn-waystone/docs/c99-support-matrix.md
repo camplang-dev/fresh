@@ -139,11 +139,11 @@ Minimum libpng smoke workload:
 
 | Area | Status | Stage | Notes |
 | --- | --- | --- | --- |
-| generated interpreted executable stub source | Partial | 27 | Existing text stub output remains useful. |
-| generated shared-library stub source | Partial | 27 | Existing scalar stub source needs typed signature expansion. |
-| final shared-library build orchestration | Not Started | 27 | Must place artifacts under ignored `bin/` or `tmp/`. |
-| generated headers | Not Started | 27 | Required for callers of packaged libraries. |
-| export catalog validation | Partial | 27 | Current conservative scalar catalog needs typed descriptors. |
+| generated interpreted executable stub source | Implemented | 27 | Generated-C bootstrap embeds WIR and a compact interpreter runtime, supports `int main(void)` and `int main(int argc, char **argv)`, and emits a manifest sidecar. |
+| generated shared-library stub source | Partial | 27 | Generated-C bootstrap supports scalar integer, pointer/string, and floating exports, emits a header and manifest, and rejects aggregate exports pending stable package ABI classification. |
+| final shared-library build orchestration | Partial | 27, 32-35 | `waystone-package-native` can build generated-C bootstrap artifacts with a C compiler; Segment 6 owns no-C-compiler assembly/object packaging. |
+| generated headers | Implemented | 27 | Shared-library packages emit matching C headers with exports and last-error access. |
+| export catalog validation | Partial | 27 | Conservative catalog validates parameter counts, scalar classes, float opt-in, calling convention, and unsupported aggregate shapes. |
 | callbacks into interpreted WIR | Partial | 25, 27 | Descriptor/catalog direction exists; broad signature support is not complete. |
 | WIR-to-WIR dependency binding | Not Started | 30 | Needed for libpng using WIR-produced zlib. |
 | AOT compilation | Not Planned | none | Explicitly outside Segment 5 goals. |

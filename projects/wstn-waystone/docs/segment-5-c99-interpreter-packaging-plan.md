@@ -50,9 +50,12 @@ traps, immutable rodata traps, aggregate copies, raw memory operations, and the
 first non-flat target rejection path.
 
 The current packager emits generated C source for interpreted executables and
-shared-library export stubs. It validates a conservative callback/export catalog
-but does not yet build final executable or shared-library artifacts with a
-complete typed startup/export stub surface.
+shared-library export stubs. It validates a conservative callback/export
+catalog, emits package manifests and headers, and can produce native artifacts
+through a helper that invokes a host C compiler. This generated-C package path is
+a bootstrap bridge, not the final architecture: Segment 6 owns removing the C
+compiler from normal package production through generated assembly stubs and
+direct object-file emission.
 
 ## Segment Outcomes
 
@@ -73,7 +76,9 @@ At the end of Segment 5:
   pointer/object behavior, and native/libc service calls needed by the corpus.
 - The packager can produce usable native executable and shared-library
   artifacts from a WIR module by embedding interpreted WIR and generating
-  startup/export stubs for supported C ABI signatures.
+  startup/export stubs for supported C ABI signatures. Segment 5 may continue to
+  use the generated-C bootstrap path; Segment 6 will replace normal package
+  production with non-C native stub/object generation.
 - Packaged executables can run hosted C entry points, pass basic `argc`/`argv`
   state where supported, and return process exit codes.
 - Packaged zlib and libpng smoke tests can call exported functions through the
@@ -201,6 +206,9 @@ Segment 5 testing should advance in parallel with features:
   canonical WIR metadata or validation.
 - `tools/build-deliverables.sh` should continue to place runnable artifacts into
   ignored `bin/` and must not rely on stale package `bin/` outputs.
+- Segment 5 should not deepen native object/linker ownership beyond what is
+  needed for corpus packaging. No-C-compiler executable/shared-library packaging
+  is planned as Segment 6.
 
 ## Stage 17: Baseline Matrix, Corpus Harness, And Diagnostic Framework
 

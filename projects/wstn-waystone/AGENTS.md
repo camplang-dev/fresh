@@ -27,6 +27,12 @@ target for C-like programs. The current strategic path is:
   export bridges as source-level naked Camp functions. Model them as WIR ABI
   bridge descriptors that interpreters can satisfy with prebuilt/generated
   helper stubs and AOT backends can lower directly to native code.
+- Segment 5's generated-C package path is a bootstrap convenience, not the
+  final package architecture. Segment 6 is planned to remove the C compiler from
+  normal executable/shared-library packaging by adding generated assembly stubs,
+  direct object-file emission, and first-class Windows x64 package support.
+  The eventual no-assembler/no-linker self-contained package writer remains a
+  later bootstrap-era goal.
 
 Always consult the current segment plan in `docs/` before starting work. Segment
 plans are living documents while active. Once a segment is completed and the
@@ -37,7 +43,9 @@ project moves on, the previous segment plan is frozen for historical purposes.
 Segments 1 through 4 are complete. Segment 5 is the active planning direction:
 finish enough C99, interpreter, diagnostics, and shared-library packaging to
 compile and run real portable C libraries such as zlib and libpng. AOT
-compilation is not a goal for Segment 5.
+compilation is not a goal for Segment 5. Segment 6 has been drafted as the next
+packaging architecture segment: no-C-compiler native packaging with Windows x64
+near the beginning.
 
 The intended import model remains simple for WIRS/C authors: declare the
 logical library, entry point, calling convention, and signature, then call the
@@ -202,10 +210,17 @@ malformed arguments.
 
 `src/waystone-pack` owns packaging semantics. The current `waystone package-exe`
 and `waystone package-lib` commands emit generated C stub source that embeds the
-WIR image and calls runtime-provided embedded-image entry points. The default
-interpreter callback catalog is `cdecl`, up to eight integer/pointer-class
-parameters, integer/pointer returns, no floats, and no aggregates. `waystone run`
-validates exported callback shapes against that catalog before execution.
+WIR image and a compact interpreter runtime, plus manifest/header sidecars. The
+helper `tools/package-native.sh`, symlinked by `tools/build-deliverables.sh` as
+`bin/waystone-package-native`, compiles those generated sources through `CC` or
+`cc`. Treat this as a Segment 5 bootstrap path. Segment 6 should make normal
+package production use assembly/object stubs and runtime ABI entry points
+instead of requiring a C compiler.
+
+The default interpreter callback catalog is `cdecl`, up to eight
+integer/pointer-class parameters, integer/pointer returns, no floats, and no
+aggregates. `waystone run` validates exported callback shapes against that
+catalog before execution.
 
 `WirRuntimeModule` is the persistent runtime API. Prefer it for new runtime,
 debugger, profiling, package, and replacement work. It owns bound metadata,
