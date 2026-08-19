@@ -36,6 +36,12 @@ target for C-like programs. The current strategic path is:
   runtime linking is possible for embedders and diagnostics but should not drive
   the default architecture. The eventual no-assembler/no-linker self-contained
   package writer remains a later bootstrap-era goal.
+- Segment 6 also owns binary GitHub releases for all six first-class platforms.
+  Release archives should contain Waystone binaries, C headers, and required
+  runtime/package artifacts only; users should not need Camp, `campc`, or a C
+  compiler to install and use Waystone. README one-line installers should fetch
+  GitHub Release archives, verify checksums, install the layout, and leave only
+  assembler/linker requirements for native package production.
 
 Always consult the current segment plan in `docs/` before starting work. Segment
 plans are living documents while active. Once a segment is completed and the
@@ -50,7 +56,10 @@ compilation is not a goal for Segment 5. Segment 6 has been drafted as the next
 packaging architecture segment: no-C-compiler native packaging, static
 interpreter linking, and Linux x86/x64, macOS x64/arm64, and Windows x86/x64 as
 first-class targets. Windows x86/x64 belongs near the beginning, not as a late
-port.
+port. Segment 6 also includes release-build/release-publish workflows,
+installers, release notes, checksums, and archive smoke tests. macOS arm64 and
+Linux x86 are not assumed to be locally testable; GitHub Actions must cover
+them during the release cycle.
 
 Waystone should be shaped as an underlying engine for Camp as much as a
 standalone tool. The likely future Camp compiler shape is that the Waystone

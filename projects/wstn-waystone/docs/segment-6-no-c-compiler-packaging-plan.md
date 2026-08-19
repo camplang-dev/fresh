@@ -3,12 +3,14 @@
 Status: planned living plan.
 
 Segment 6 removes the C compiler from Waystone's normal executable and
-shared-library packaging loop. Segment 5 proves package semantics with generated
+shared-library packaging loop and turns Waystone into something users can
+install as prebuilt binaries. Segment 5 proves package semantics with generated
 C stubs; Segment 6 replaces that bootstrap path with native assembly stubs,
 direct object-file emission, statically linkable interpreter runtime artifacts,
-and proper Linux, macOS, and Windows executable/shared-library support.
-Requiring an assembler is acceptable for the first part of this segment.
-Requiring a C compiler for packaging is not acceptable by Segment 6 sign-off.
+proper Linux, macOS, and Windows executable/shared-library support, and release
+archives published through GitHub. Requiring an assembler/linker is acceptable
+for the first no-C-compiler package path. Requiring a C compiler for normal use
+or packaging is not acceptable by Segment 6 sign-off.
 
 The long-term fully self-contained goal, where Waystone writes final executable
 and shared-library images directly or drives a bundled linker without relying on
@@ -24,6 +26,17 @@ interpreter is statically linked into `campc`, allowing `campc run` and debugger
 flows to execute `.wir` directly and, eventually, compile and run through
 in-memory WIR without exposing Waystone as a required user-facing dependency.
 
+The release distribution goal is binary-only for users: release archives include
+runnable Waystone tools, package/runtime artifacts needed by those tools, public
+C header files, and README/LICENSE/VERSION metadata. Release checksums and
+installer scripts are release/repository assets rather than source dependencies.
+Release archives must not require users to install Camp or `campc`. A one-line
+installer command documented in the README should download a matching GitHub
+Release archive, verify its checksum, install the binaries and headers, and
+leave users able to assemble/run `.wirs` and compile/run supported C files with
+only the documented assembler/linker tools required for native package
+production.
+
 ## Specification Anchors
 
 - Section 13.4, imports, exports, stable function slots, and ABI bridge
@@ -37,6 +50,9 @@ in-memory WIR without exposing Waystone as a required user-facing dependency.
 - Existing Segment 4 notes on ABI bridge descriptors and callback thunk
   catalog direction.
 - Existing Segment 5 package API and generated-C bootstrap implementation.
+- Camp's release request protocol, release-build/release-publish workflow shape,
+  installer scripts, archive smoke tests, checksums, release notes, and
+  installed-layout testing.
 
 ## Starting Point
 
@@ -53,6 +69,13 @@ installed-toolchain shape is that Camp/Waystone can compile C99 to WIR, run WIR,
 and package WIR as native executable/shared-library artifacts with no external C
 compiler.
 
+Users also cannot install Waystone as a binary toolchain yet. There are no
+GitHub release archives, installer scripts, release-build/release-publish
+workflows, archive smoke tests, or release notes protocol for Waystone. The
+Segment 6 release path must cover all six first-class platforms, including
+platforms not available locally to the maintainer: macOS arm64 and Linux x86
+must be built and validated in GitHub Actions as part of the release cycle.
+
 Current gaps relevant to Segment 6:
 
 - Runtime entry points such as embedded-image startup and export invocation live
@@ -66,6 +89,9 @@ Current gaps relevant to Segment 6:
   package outputs are not first-class.
 - Generated shared-library exports reject aggregates until C ABI
   classification and naming are stable.
+- Binary release archives and one-line installers do not exist yet.
+- GitHub-hosted release testing is not in place for macOS arm64 or Linux x86,
+  which cannot be tested on the maintainer's local machines.
 
 ## Segment Outcomes
 
@@ -104,6 +130,17 @@ At the end of Segment 6:
 - Documentation tells users exactly which external native tools are still
   required: assembler/linker for the assembly backend, linker only for direct
   object emission, and no C compiler for either normal Segment 6 path.
+- GitHub release archives are produced and smoke-tested for all six first-class
+  platforms: Linux x86, Linux x64, macOS x64, macOS arm64, Windows x86, and
+  Windows x64.
+- Release archives contain binaries only plus public C headers and required
+  runtime/package data; users do not need Camp source, `campc`, or a C compiler
+  to install and use Waystone.
+- README documents a one-line Unix installer and a one-line Windows PowerShell
+  installer for the latest release.
+- Waystone has a release protocol modeled after Camp: version recommendation,
+  curated release notes, rehearsal workflow, publish workflow, checksums,
+  archive smoke tests, installer verification, and GitHub Release assets.
 
 ## Overall Checklist
 
@@ -114,6 +151,8 @@ At the end of Segment 6:
 - [ ] Stage 34 completed: direct object-file package stub emission.
 - [ ] Stage 35 completed: cross-platform packaging integration, documentation,
   coverage review, and sign-off preparation.
+- [ ] Stage 36 completed: GitHub binary releases, installers, release notes,
+  archive smoke tests, and release protocol.
 - [ ] Segment 6 package paths no longer require a C compiler for normal
   executable/shared-library packaging.
 - [ ] Linux x86/x64, macOS x64/arm64, and Windows x86/x64 package targets are
@@ -123,6 +162,12 @@ At the end of Segment 6:
   runtime linking remains possible but secondary.
 - [ ] Generated-C package mode remains available but is documented as bootstrap
   and diagnostic support.
+- [ ] Binary release archives exist for Linux x86/x64, macOS x64/arm64, and
+  Windows x86/x64.
+- [ ] One-line README installers can install Waystone binaries and C headers
+  without requiring Camp, `campc`, or a C compiler.
+- [ ] GitHub Actions validates release builds for macOS arm64 and Linux x86,
+  which are not locally testable by the maintainer.
 - [ ] All Segment 6 public package/runtime/CLI APIs are reviewed before being
   frozen.
 - [ ] All Segment 6 tests pass with the current development Camp compiler.
@@ -161,6 +206,13 @@ At the end of Segment 6:
   skip or mark that smoke test clearly when the tool is not present. Core unit
   tests must still cover object/assembly text structure without requiring every
   platform tool to be installed.
+- Treat binary release distribution as part of the product, not a postscript.
+  Release artifacts must be installable without Camp source or `campc`.
+- GitHub Actions must cover platform builds/tests that cannot be run locally,
+  especially macOS arm64 and Linux x86.
+- Follow Camp's release discipline: do not tag or publish until release notes
+  are committed, rehearsal builds pass, and the maintainer explicitly approves
+  publishing.
 - Follow the compiler bug protocol from `AGENTS.md`.
 
 ## Expected Package And Tooling Changes
@@ -183,6 +235,17 @@ At the end of Segment 6:
 - `tools/package-native.sh` may remain as the generated-C bootstrap helper, but
   a new no-C-compiler helper or CLI path should own assembler/linker and object
   linking flows.
+- Add `.github/workflows/release-build.yml` and
+  `.github/workflows/release-publish.yml` modeled on Camp's two-step release
+  process.
+- Add release packaging scripts for Unix and Windows that produce archives named
+  predictably, include checksums, and stage an installed layout containing
+  `bin/`, `include/`, static runtime/package artifacts, optional shared runtime
+  artifacts, `README.md`, `LICENSE`, and `VERSION`.
+- Add Unix and Windows installer scripts that fetch the matching GitHub Release
+  archive, verify SHA-256 checksums, unpack to a stable user install directory,
+  and optionally update PATH.
+- Add `docs/releases/` for curated user-facing Waystone release notes.
 
 ## Balanced Testing Plan
 
@@ -207,6 +270,14 @@ At the end of Segment 6:
 - Optional platform integration tests may be gated by tool availability, but the
   no-C-compiler promise must be validated on at least one real platform before
   Segment 6 sign-off.
+- Release archive tests must unpack the installed layout and run `waystone -h`,
+  `waystone-c99` argument handling, `.wirs` assemble/verify/run, C99
+  compile/run, and package no-C-compiler smoke tests where assembler/linker
+  tools are available.
+- GitHub release matrices must build all six first-class platforms. Tests that
+  cannot run locally, especially macOS arm64 and Linux x86, must run in GitHub
+  Actions or be represented by cross-architecture archive/object validation with
+  an explicit follow-up risk note.
 - Coverage should be measured for `waystone-pack`, any new object/platform
   package, and the runtime ABI/static-link additions. Native smoke tests should
   be recorded separately because linked artifact execution is outside Camp
@@ -504,13 +575,13 @@ Implementation work:
 
 - None yet.
 
-## Stage 35: Integration, Documentation, And No-C-Compiler Sign-Off
+## Stage 35: Cross-Platform Packaging Integration And Documentation
 
 ### Implementation
 
 Close Segment 6 by making the no-C-compiler package path the documented normal
-workflow, reviewing public surfaces, hardening Windows support, and recording
-what remains for the future fully self-contained linker/executable-writer goal.
+workflow, reviewing public surfaces, hardening Windows support, and preparing
+the installed layout that Stage 36 will release.
 
 Implementation work:
 
@@ -534,6 +605,7 @@ Implementation work:
   - public API notes.
   - binary/object-format notes.
   - Windows packaging notes.
+  - installed binary layout notes.
   - generated-C bootstrap caveats.
   - future self-contained linker/loader goal.
 5. Add final smokes.
@@ -566,6 +638,8 @@ Implementation work:
 - [ ] Generated-C bootstrap mode is documented as non-default diagnostic support.
 - [ ] README and public API notes describe required external tools exactly:
   assembler/linker, linker-only, or generated-C bootstrap.
+- [ ] README draft includes the intended one-line installer commands, marked as
+  release availability once Stage 36 publishes binaries.
 - [ ] Binary/object-format notes document the object records emitted by
   Waystone.
 - [ ] Package manifests contain no local absolute paths and describe backend,
@@ -575,6 +649,9 @@ Implementation work:
   can be statically linked into `campc`, `campc run` can run/debug WIR directly,
   and standalone package production need not expose Waystone to casual Camp
   users.
+- [ ] Installed binary layout is documented for Stage 36 release packaging:
+  `bin/`, `include/`, runtime/package artifacts, `README.md`, `LICENSE`, and
+  `VERSION`.
 - [ ] Public API surface is reviewed for conventional Camp style and C ABI
   friendliness.
 - [ ] Native smoke tests pass for executable and shared-library package flows.
@@ -583,7 +660,8 @@ Implementation work:
 - [ ] Full package suite passes.
 - [ ] Repository scan finds no machine-identifying tracked paths/details.
 - [ ] No unresolved compiler workaround remains undocumented.
-- [ ] Segment 6 plan is ready to freeze after human review.
+- [ ] Stage 36 has enough packaging/install layout detail to begin release
+  workflow implementation.
 - [ ] Commit(s) made for coherent increments after tests pass.
 
 ### Decisions Before Beginning
@@ -605,6 +683,159 @@ Implementation work:
   - Best guess: static interpreter runtime archives/objects are required;
     user-facing static library package output is not required. Executables and
     shared libraries are the package deliverables.
+
+### Outstanding Compiler Bugs Affecting This Stage
+
+- None yet.
+
+## Stage 36: GitHub Binary Releases, Installers, And Release Protocol
+
+### Implementation
+
+Make Waystone installable without Camp, `campc`, or a C compiler. This stage
+adds release build/publish workflows, archive packaging, one-line installers,
+release notes, and release validation for every first-class platform. It is the
+final Segment 6 sign-off stage.
+
+Implementation work:
+
+1. Define the installed binary layout.
+  - `bin/waystone`, `bin/waystone-c99`, `bin/waystone-aot`, and package helper
+    tools, with `.exe` suffixes on Windows.
+  - public C headers under `include/`.
+  - static interpreter runtime archive/object and package runtime metadata.
+  - optional shared runtime library for embedders.
+  - `README.md`, `LICENSE`, and `VERSION`.
+  - no Camp source, no Camp compiler binaries, and no local absolute paths.
+2. Add release packaging scripts.
+  - Unix shell packaging script.
+  - Windows PowerShell packaging script.
+  - predictable archive names:
+    `waystone-<version>-linux-x86.tar.gz`,
+    `waystone-<version>-linux-x64.tar.gz`,
+    `waystone-<version>-macos-x64.tar.gz`,
+    `waystone-<version>-macos-arm64.tar.gz`,
+    `waystone-<version>-windows-x86.zip`,
+    `waystone-<version>-windows-x64.zip`.
+  - SHA-256 checksum files.
+  - executable permissions on Unix archives.
+3. Add release archive smoke tests.
+  - unpack the archive.
+  - verify required files.
+  - run `waystone -h`.
+  - run `waystone assemble`, `verify`, and `run` on a tiny `.wirs` fixture.
+  - run `waystone-c99 compile` and `waystone run` on a tiny C fixture.
+  - run no-C-compiler package smoke where assembler/linker tools are available.
+  - verify generated headers exist and can be consumed by package smoke tests
+    where host tools permit.
+4. Add one-line installers.
+  - Unix `install.sh` command suitable for README copy/paste.
+  - Windows PowerShell `install.ps1` command suitable for README copy/paste.
+  - latest release resolution.
+  - platform detection across all six first-class targets.
+  - checksum verification.
+  - stable user install directory.
+  - optional PATH update.
+  - dry-run/help modes.
+5. Add GitHub Actions release workflows.
+  - `release-build` rehearsal workflow.
+  - `release-publish` workflow with explicit maintainer confirmation.
+  - full six-platform matrix.
+  - macOS arm64 build/test in GitHub Actions because no local Apple Silicon
+    machine is available.
+  - Linux x86 build/test in GitHub Actions because no local Linux x86 machine is
+    available.
+  - archive upload during rehearsal.
+  - tag creation only in publish workflow after the matrix passes.
+  - GitHub Release asset upload and checksum verification.
+  - installer verification against published release assets.
+6. Document release protocol.
+  - version recommendation process.
+  - release note creation under `docs/releases/<version>.md`.
+  - release notes are user-facing and must not start with a Markdown heading.
+  - rehearsal workflow before publish.
+  - maintainer approval before publish.
+  - published release verification.
+  - handling transient CI failures versus real release blockers.
+7. Update README.
+  - one-line Unix install command.
+  - one-line Windows install command.
+  - manual archive links/description.
+  - supported release platforms.
+  - external assembler/linker requirements for native package production.
+  - no Camp/`campc`/C compiler requirement for normal installed use.
+8. Final Segment 6 sign-off.
+  - full package suite.
+  - deliverables build.
+  - release-build rehearsal.
+  - installer/archive smoke tests.
+  - repository scan for machine-identifying content.
+  - final public API and CLI review.
+
+### Completion Criteria
+
+- [ ] Installed binary layout is implemented and documented.
+- [ ] Release archives contain binaries, C headers, runtime/package artifacts,
+  `README.md`, `LICENSE`, and `VERSION`, without Camp source or `campc`.
+- [ ] Release archives are produced for `linux-x86`, `linux-x64`, `macos-x64`,
+  `macos-arm64`, `windows-x86`, and `windows-x64`.
+- [ ] SHA-256 checksum files are produced and verified for every archive.
+- [ ] Unix installer supports one-line install, checksum verification, platform
+  detection, stable install location, optional PATH update, help, and dry-run.
+- [ ] Windows installer supports one-line PowerShell install, checksum
+  verification, platform detection, stable install location, optional PATH
+  update, help, and dry-run.
+- [ ] README documents the one-line install commands and manual archive path.
+- [ ] README states that installed Waystone does not require Camp, `campc`, or a
+  C compiler for normal use.
+- [ ] README states the remaining assembler/linker requirement for native
+  package production.
+- [ ] `release-build` rehearsal workflow builds, packages, and smoke-tests all
+  six first-class platform archives.
+- [ ] `release-publish` workflow requires explicit confirmation, validates
+  release notes, creates the tag only after the matrix passes, uploads assets,
+  verifies checksums, and runs installer checks.
+- [ ] macOS arm64 release archive build/test is covered in GitHub Actions.
+- [ ] Linux x86 release archive build/test is covered in GitHub Actions.
+- [ ] Release archive smoke tests cover `waystone -h`, `.wirs`
+  assemble/verify/run, C99 compile/run, and no-C-compiler package smoke where
+  assembler/linker tools are available.
+- [ ] Release protocol is documented and modeled after Camp's two-step
+  rehearsal/publish process.
+- [ ] `docs/releases/` exists and contains release-note guidance or the first
+  curated release note file.
+- [ ] Public API and CLI release surfaces are reviewed.
+- [ ] Relevant targeted tests pass.
+- [ ] Full package suite passes before the stage is checked off.
+- [ ] Repository scan finds no machine-identifying tracked paths/details.
+- [ ] No unresolved compiler workaround remains undocumented.
+- [ ] Segment 6 plan is ready to freeze after human review.
+- [ ] Commit(s) made for coherent increments after tests pass.
+
+### Decisions Before Beginning
+
+1. What release artifact platform names should be used?
+  - Decision: use the first-class Waystone platform names:
+    `linux-x86`, `linux-x64`, `macos-x64`, `macos-arm64`, `windows-x86`, and
+    `windows-x64`.
+2. Should release archives include Camp or `campc`?
+  - Decision: no. Release archives are binary Waystone distributions plus C
+    headers and required runtime/package artifacts.
+3. Should release archives include generated-C bootstrap support?
+  - Best guess: yes, as an explicit diagnostic/bootstrap helper if still
+    supported, but no normal installed workflow may require a C compiler.
+4. How should macOS arm64 and Linux x86 be tested without local hardware?
+  - Decision: they must be built and validated in GitHub Actions as part of the
+    release cycle. If a true native runner is unavailable for a specific target,
+    the workflow must use the best available cross-build/archive/object
+    validation and document remaining risk before release approval.
+5. Should Waystone preview releases be GitHub prereleases?
+  - Best guess: follow Camp: preview labels live in the version string, and
+    GitHub Releases are normal/latest releases unless the maintainer explicitly
+    asks otherwise.
+6. Should installers update PATH automatically?
+  - Best guess: not silently. Provide an explicit flag such as `--add-to-path`
+    or `-AddToPath` and always print PATH instructions.
 
 ### Outstanding Compiler Bugs Affecting This Stage
 
