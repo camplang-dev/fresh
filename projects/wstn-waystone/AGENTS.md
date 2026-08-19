@@ -30,9 +30,12 @@ target for C-like programs. The current strategic path is:
 - Segment 5's generated-C package path is a bootstrap convenience, not the
   final package architecture. Segment 6 is planned to remove the C compiler from
   normal executable/shared-library packaging by adding generated assembly stubs,
-  direct object-file emission, and first-class Windows x64 package support.
-  The eventual no-assembler/no-linker self-contained package writer remains a
-  later bootstrap-era goal.
+  direct object-file emission, statically linkable interpreter runtime
+  artifacts, and first-class Linux x86/x64, macOS x64/arm64, and Windows x86/x64
+  package support. Static interpreter linking is the primary path; shared
+  runtime linking is possible for embedders and diagnostics but should not drive
+  the default architecture. The eventual no-assembler/no-linker self-contained
+  package writer remains a later bootstrap-era goal.
 
 Always consult the current segment plan in `docs/` before starting work. Segment
 plans are living documents while active. Once a segment is completed and the
@@ -44,8 +47,17 @@ Segments 1 through 4 are complete. Segment 5 is the active planning direction:
 finish enough C99, interpreter, diagnostics, and shared-library packaging to
 compile and run real portable C libraries such as zlib and libpng. AOT
 compilation is not a goal for Segment 5. Segment 6 has been drafted as the next
-packaging architecture segment: no-C-compiler native packaging with Windows x64
-near the beginning.
+packaging architecture segment: no-C-compiler native packaging, static
+interpreter linking, and Linux x86/x64, macOS x64/arm64, and Windows x86/x64 as
+first-class targets. Windows x86/x64 belongs near the beginning, not as a late
+port.
+
+Waystone should be shaped as an underlying engine for Camp as much as a
+standalone tool. The likely future Camp compiler shape is that the Waystone
+interpreter is statically linked into `campc`; `campc run` can run/debug `.wir`
+directly, perhaps compile and run through in-memory WIR, and may produce
+standalone executables/shared libraries without exposing Waystone as a concept
+casual Camp users need to understand.
 
 The intended import model remains simple for WIRS/C authors: declare the
 logical library, entry point, calling convention, and signature, then call the
@@ -214,8 +226,9 @@ WIR image and a compact interpreter runtime, plus manifest/header sidecars. The
 helper `tools/package-native.sh`, symlinked by `tools/build-deliverables.sh` as
 `bin/waystone-package-native`, compiles those generated sources through `CC` or
 `cc`. Treat this as a Segment 5 bootstrap path. Segment 6 should make normal
-package production use assembly/object stubs and runtime ABI entry points
-instead of requiring a C compiler.
+package production use assembly/object stubs and statically linked interpreter
+runtime ABI entry points instead of requiring a C compiler. Shared runtime
+linking should remain possible but secondary.
 
 The default interpreter callback catalog is `cdecl`, up to eight
 integer/pointer-class parameters, integer/pointer returns, no floats, and no
