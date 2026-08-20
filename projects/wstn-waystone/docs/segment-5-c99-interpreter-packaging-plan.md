@@ -115,7 +115,7 @@ At the end of Segment 5:
   string/memory interop, and setjmp/longjmp.
 - [x] Stage 27 completed: executable/shared-library packaging, generated
   startup/export stubs, and package build orchestration.
-- [ ] Stage 28 completed: compilation diagnostic hardening and recovery.
+- [x] Stage 28 completed: compilation diagnostic hardening and recovery.
 - [ ] Stage 29 completed: zlib corpus builds, executes, and packages.
 - [ ] Stage 30 completed: libpng corpus builds, executes, and packages.
 - [ ] Stage 31 completed: final recalibration, coverage review, public API
@@ -1463,22 +1463,44 @@ Implementation work:
 
 ### Completion Criteria
 
-- [ ] Diagnostic code taxonomy is documented.
-- [ ] Rendered diagnostics include source ranges and caret-style context.
-- [ ] Include stack and macro expansion notes render without local absolute
+- [x] Diagnostic code taxonomy is documented.
+- [x] Rendered diagnostics include source ranges and caret-style context.
+- [x] Include stack and macro expansion notes render without local absolute
   paths.
-- [ ] Parser recovery reports multiple independent errors in one translation
+- [x] Parser recovery reports multiple independent errors in one translation
   unit.
-- [ ] Semantic recovery prevents cascades from obscuring the first useful error.
-- [ ] CLI exit codes are documented and tested.
-- [ ] Golden diagnostics cover preprocessing, syntax, semantic, and unsupported
+- [x] Semantic recovery prevents cascades from obscuring the first useful error.
+- [x] CLI exit codes are documented and tested.
+- [x] Golden diagnostics cover preprocessing, syntax, semantic, and unsupported
   profile failures.
-- [ ] At least one zlib-style and one libpng-style intentional failure produce
+- [x] At least one zlib-style and one libpng-style intentional failure produce
   actionable diagnostics.
-- [ ] Public diagnostic API and CLI output are reviewed.
-- [ ] Relevant targeted tests pass.
-- [ ] Full package suite passes before the stage is checked off.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Public diagnostic API and CLI output are reviewed.
+- [x] Relevant targeted tests pass.
+- [x] Full package suite passes before the stage is checked off.
+- [x] Commit(s) made for coherent increments after tests pass.
+
+Stage 28 notes:
+
+- Public C99 diagnostic rendering now lives in `renderC99Diagnostic` and
+  `renderC99DiagnosticList`. The renderer emits `file:line:column`, stable C99
+  code, diagnostic category, caret context, expected/actual text, and notes.
+- `classifyC99Diagnostic` documents the Stage 28 taxonomy while preserving the
+  existing structured diagnostic code model.
+- `waystone-c99 compile` now uses the renderer and stable exit-code constants:
+  success `0`, compile failure `1`, invalid arguments `2`, and internal I/O or
+  tool failure `3`.
+- Parser recovery is intentionally conservative. Statement-level recovery can
+  report multiple independent errors in a function body; declaration-level
+  recovery remains limited so the frontend does not continue from ambiguous
+  top-level state.
+- Include and macro diagnostics render logical names and strip local directory
+  prefixes. Full source-manager remapping for macro-expanded text and complete
+  include-stack objects remain future work.
+- Stage 28 tightened implicit assignment checking so pointer/non-pointer
+  assignment is rejected unless the source uses an explicit cast.
+- Validation: targeted `waystone-c99` tests passed with 80 tests; the full
+  package suite passed across all package build files.
 
 ### Decisions Before Beginning
 

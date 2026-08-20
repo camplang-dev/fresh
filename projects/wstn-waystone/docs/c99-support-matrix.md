@@ -152,11 +152,11 @@ Minimum libpng smoke workload:
 
 | Area | Status | Stage | Notes |
 | --- | --- | --- | --- |
-| stable diagnostic codes | Partial | 17, 28 | Generic C99 syntax/semantic codes exist; taxonomy must grow. |
-| source range | Partial | 17, 18 | Stage 17 adds single-source ranges; Stage 18 handles included/macro sources. |
-| include stack | Not Started | 18, 28 | Needs source manager. |
-| macro expansion notes | Not Started | 18, 28 | Needs preprocessor. |
-| expected/actual details | Partial | 17, 28 | Stage 17 adds baseline fields. |
-| parser recovery | Not Started | 28 | Required for multiple actionable errors. |
-| semantic recovery | Not Started | 28 | Required to avoid cascades. |
-| CLI diagnostic rendering | Partial | 28 | Current CLI is basic; rendered errors need source context. |
+| stable diagnostic codes | Partial | 17, 28 | Generic C99 syntax/semantic codes remain the stored codes; Stage 28 adds a documented category classifier for preprocessing, syntax, declaration/type, semantic, lowering, unsupported profile, and internal failures. |
+| source range | Partial | 17, 18, 28 | Stage 28 renders source ranges with caret context. Full source-manager remapping for macro-expanded/include text remains future work. |
+| include stack | Partial | 18, 28 | Include failures render logical including source notes and strip local directory prefixes from displayed names. A full include stack object is still future work. |
+| macro expansion notes | Partial | 18, 28 | Function-like macro definition/invocation diagnostics render expansion notes; full expansion stack tracking remains future work. |
+| expected/actual details | Implemented | 17, 28 | Structured expected/actual/note fields are rendered by the public formatter. |
+| parser recovery | Partial | 28 | Statement-level recovery can report multiple independent errors in one function body. Declaration-level recovery remains conservative. |
+| semantic recovery | Partial | 28 | Poison-type infrastructure is still future work, but Stage 28 prevents common cascades and preserves the first useful error during recovery. |
+| CLI diagnostic rendering | Implemented | 28 | `waystone-c99 compile` renders caret-style diagnostics and stable exit codes. |

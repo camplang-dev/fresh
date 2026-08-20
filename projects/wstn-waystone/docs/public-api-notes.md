@@ -155,9 +155,19 @@ The C99 API remains intentionally data-oriented:
 - `WirC99CompileOptions`, `WirC99ProjectOptions`, `WirC99SourceUnit`, and
   diagnostic structs are transparent Camp structs.
 - Compile results own their byte buffer and expose diagnostics directly.
-- The source diagnostic list remains fixed-capacity for now; Stage 28 should
-  revisit capacity and rendered diagnostic helpers when recovery can produce
-  multiple independent diagnostics.
+- The source diagnostic list remains fixed-capacity for now. Stage 28 caps
+  emitted source errors at 20 before marking the list truncated.
+- `renderC99Diagnostic` and `renderC99DiagnosticList` are public formatting
+  helpers. The structured `WirC99SourceDiagnostic` data remains the primary API,
+  but callers can use the renderer for command-line style output with
+  `file:line:column`, a C99 diagnostic code, a diagnostic category, caret
+  context, expected/actual text, and notes.
+- `classifyC99Diagnostic` and `c99DiagnosticCategoryName` expose the Stage 28
+  taxonomy: preprocessing, lexical, syntax, declaration/type, semantic
+  constraint, lowering, unsupported profile, and internal.
+- C99 command-line exit-code constants are part of the public source API:
+  `C99_CLI_OK`, `C99_CLI_COMPILE_FAILED`, `C99_CLI_INVALID_ARGUMENTS`, and
+  `C99_CLI_INTERNAL_FAILURE`.
 
 The runtime API remains C-ABI friendly:
 

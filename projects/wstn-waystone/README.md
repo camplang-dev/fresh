@@ -63,6 +63,10 @@ the `.wir` image plus manifest sidecars; library packages also emit headers.
 `waystone-package-native` compiles those generated sources into native
 executables or shared libraries with `CC` or `cc`.
 
+`waystone-c99 compile` prints caret-style source diagnostics for compilation
+failures. Exit code `0` means success, `1` means compilation failed, `2` means
+invalid command-line arguments, and `3` means an internal I/O or tool failure.
+
 ## Source Tour
 
 - `docs/`: draft specification, public API notes, binary format notes, and
