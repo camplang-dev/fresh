@@ -116,7 +116,7 @@ At the end of Segment 5:
 - [x] Stage 27 completed: executable/shared-library packaging, generated
   startup/export stubs, and package build orchestration.
 - [x] Stage 28 completed: compilation diagnostic hardening and recovery.
-- [ ] Stage 29 completed: zlib corpus builds, executes, and packages.
+- [x] Stage 29 completed: zlib corpus builds, executes, and packages.
 - [ ] Stage 30 completed: libpng corpus builds, executes, and packages.
 - [ ] Stage 31 completed: final recalibration, coverage review, public API
   review, documentation, and sign-off preparation.
@@ -1554,22 +1554,72 @@ Implementation work:
 
 ### Completion Criteria
 
-- [ ] Pinned zlib source and checksum are documented.
-- [ ] zlib compile configuration is documented and reproducible.
-- [ ] zlib selected source files compile to WIR without source edits.
-- [ ] Generated zlib WIR verifies and binds on flat64.
-- [ ] zlib checksum tests execute correctly in the interpreter.
-- [ ] zlib compression/decompression round-trip tests execute correctly in the
+- [x] Pinned zlib source and checksum are documented.
+- [x] zlib compile configuration is documented and reproducible.
+- [x] zlib selected source files compile to WIR without source edits.
+- [x] Generated zlib WIR verifies and binds on flat64.
+- [x] zlib checksum tests execute correctly in the interpreter.
+- [x] zlib compression/decompression round-trip tests execute correctly in the
   interpreter.
-- [ ] zlib shared-library package builds where package build tools are
+- [x] zlib shared-library package builds where package build tools are
   configured.
-- [ ] Packaged zlib exported functions pass host-call smoke tests.
-- [ ] zlib diagnostics are actionable for at least one intentional config/header
+- [x] Packaged zlib exported functions pass host-call smoke tests.
+- [x] zlib diagnostics are actionable for at least one intentional config/header
   failure.
-- [ ] Coverage is measured after zlib hardening and high-risk gaps are recorded.
-- [ ] Relevant targeted tests pass.
-- [ ] Full package suite passes before the stage is checked off.
-- [ ] Commit(s) made for coherent increments after tests pass.
+- [x] Coverage is measured after zlib hardening and high-risk gaps are recorded.
+- [x] Relevant targeted tests pass.
+- [x] Full package suite passes before the stage is checked off.
+- [x] Commit(s) made for coherent increments after tests pass.
+
+### Current Status
+
+Stage 29 hardening now compiles the selected zlib 1.3.2 source files
+`adler32.c`, `crc32.c`, `zutil.c`, `compress.c`, `uncompr.c`, `deflate.c`,
+`trees.c`, `inflate.c`, `inftrees.c`, and `inffast.c` to WIR without editing
+zlib sources. The generated per-file WIR verifies, the Adler-32 harness for
+`"hello"` executes successfully in the interpreter, and both executable and
+shared-library package source generation succeed for zlib WIR.
+
+The combined single-translation-unit zlib harness now compiles, verifies, and
+executes a full deflate/inflate stream roundtrip in the interpreter. The final
+runtime blocker was a C99 call-argument register collision: direct and indirect
+call arguments were staged in registers `24..31`, overlapping later local
+variables in larger functions such as `inflate` where `out` occupied `r24`.
+Moving the C99 call-argument window to `48..55` fixes the zlib checksum update
+path and is covered by a targeted regression test.
+
+The C99 compiler can now mark requested function names as WIR exports via
+`WirC99ProjectOptions.exportNames` and the `waystone-c99 compile --export NAME`
+CLI flag. A generated shared-library package for unedited zlib `adler32.c`
+exports `adler32`, builds with `tools/package-native.sh lib`, and passes a C
+host-call smoke test against the generated header and native library.
+
+The generated package runtime was extended to support `LOAD_BC`, literal/simple
+constant expressions, the zlib-relevant integer arithmetic/bitwise/shift opcode
+set, and native host pointers passed through export stubs. The package runtime
+now treats values outside the active WIR object table as native pointers for
+export-call arguments.
+
+Targeted tests passing during this pass:
+
+- `waystone-bind`: 7 passed.
+- `waystone-c99`: 139 passed.
+- `waystone-runtime`: 27 passed.
+- `waystone-pack`: 9 passed.
+- `waystone-target-avr`: 5 passed.
+
+Coverage measured after zlib hardening:
+
+- `waystone-c99`: 5367/7356 lines (73.0%), 521/621 functions (83.9%).
+- `waystone-runtime`: 1740/2774 lines (62.7%), 263/361 functions (72.9%).
+- `waystone-pack`: 1081/2522 lines (42.9%), 185/349 functions (53.0%).
+  Pack coverage remains the main gap because much of the package layer is
+  generated C text and platform-native artifact orchestration; Stage 29 added
+  focused source assertions plus an explicit native zlib export smoke for the
+  high-risk generated runtime paths.
+
+Final Stage 29 full package sweep passed with `../dev/bin/campc test` over
+every `src/*/*.campbuild` package.
 
 ### Decisions Before Beginning
 

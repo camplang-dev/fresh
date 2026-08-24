@@ -1,6 +1,7 @@
 namespace Wstn;
 
 inline byte C99_EXPR_REGISTER = 40;
+inline byte C99_CALL_ARGUMENT_REGISTER = 48;
 
 public struct WirC99CompileOptions
 {
@@ -41,6 +42,7 @@ public struct WirC99ProjectOptions
 	const WirC99Text[] includeRoots;
 	const WirC99Text[] macroDefinitions;
 	const WirC99Text[] macroUndefinitions;
+	const WirC99Text[] exportNames;
 }
 
 public struct WirC99SourceRange
@@ -118,7 +120,7 @@ internal struct WirC99PreprocessResult
 	char[] source;
 	WirC99SourceDiagnosticList diagnostics;
 
-	bool succeeded() => !this.diagnostics.hasErrors();
+	public bool succeeded() => !this.diagnostics.hasErrors();
 }
 
 struct WirC99Cursor
@@ -162,11 +164,16 @@ struct WirC99Cursor
 	fixed WirC99Name[4] vaListNames;
 	fixed byte[4] vaListNextRegisters;
 	byte vaListCount;
+	fixed WirCallsiteId[128] cachedCallsites;
+	fixed byte[128] cachedCallsiteFirstRegisters;
+	fixed byte[128] cachedCallsiteArgumentCounts;
+	fixed WirTypeId[128] cachedCallsiteReturnTypes;
+	byte cachedCallsiteCount;
 	fixed WirC99LabelSymbol[64] labels;
 	byte labelCount;
 	fixed WirC99GotoPatch[64] gotoPatches;
 	byte gotoPatchCount;
-	fixed byte[2048] rodata;
+	fixed byte[524288] rodata;
 	uint rodataCount;
 	WirTypeId intType;
 	WirTypeId charType;
@@ -309,6 +316,10 @@ internal struct WirC99Type
 	WirTypeId wirType;
 	uint arrayCount;
 	WirTypeId pointeeWirType;
+	WirTypeId aggregateWirType;
+	bool functionPointer;
+	byte functionParameterCount;
+	WirTypeId functionReturnWirType;
 }
 
 struct WirC99FunctionSymbol
@@ -331,6 +342,8 @@ struct WirC99GlobalSymbol
 	bool isArray;
 	bool defined;
 	bool externalLinkage;
+	bool rodataBacked;
+	uint rodataOffset;
 }
 
 struct WirC99TypedefSymbol
@@ -400,6 +413,8 @@ struct WirC99VariableInfo
 	WirLocalObjectId localObject;
 	byte localIndex;
 	bool isGlobal;
+	bool rodataBacked;
+	uint rodataOffset;
 	bool found;
 }
 
@@ -450,7 +465,7 @@ public WirC99CompileResult compileC99SourcesToWir(const WirC99SourceUnit[] sourc
 			within(default) delete preprocessed.source;
 		return result;
 	}
-	result = compilePreprocessedC99ToWir(preprocessed.source, { options.validate }, within allocator);
+	result = compilePreprocessedC99ToWirWithExports(preprocessed.source, { options.validate }, options.exportNames, within allocator);
 	if (result.sourceDiagnostics.count == 0)
 		result.sourceDiagnostics = preprocessed.diagnostics;
 	within(default) delete preprocessed.source;
@@ -458,6 +473,11 @@ public WirC99CompileResult compileC99SourcesToWir(const WirC99SourceUnit[] sourc
 }
 
 WirC99CompileResult compilePreprocessedC99ToWir(const char[] source, WirC99CompileOptions options, within allocator)
+{
+	return compilePreprocessedC99ToWirWithExports(source, options, default, within allocator);
+}
+
+WirC99CompileResult compilePreprocessedC99ToWirWithExports(const char[] source, WirC99CompileOptions options, const WirC99Text[] exportNames, within allocator)
 {
 	WirC99CompileResult result = default;
 	WirC99Cursor cursor = { source, 0, default };
@@ -473,7 +493,7 @@ WirC99CompileResult compilePreprocessedC99ToWir(const char[] source, WirC99Compi
 	cursor.charType = emitter.addPrimitiveType(C_CHAR);
 	cursor.voidType = emitter.addPrimitiveType(VOID);
 
-	if (!parseC99TopLevel(&cursor, emitter) || !emitC99PendingNativeImports(&cursor, emitter))
+	if (!parseC99TopLevel(&cursor, emitter) || !emitC99RequestedExports(&cursor, emitter, exportNames) || !emitC99PendingNativeImports(&cursor, emitter))
 	{
 		result.diagnostics = cursor.diagnostics;
 		result.sourceDiagnostics = cursor.sourceDiagnostics;
@@ -553,18 +573,34 @@ bool parseC99TopLevel(WirC99Cursor* cursor, WirEmitter* emitter)
 			if (!parseC99FunctionAfterDeclarator(cursor, emitter, declarator))
 				return false;
 		}
+		else if (declarator.isFunction)
+		{
+			const char[] name = c99DeclaratorName(cursor, declarator);
+			WirFunctionId function = findC99Function(cursor, name);
+			if (function.raw() == 0)
+			{
+				function = emitter.addFunctionPrototype(emitter.addString(name), declarator.type.wirType, declarator.parameterCount);
+				addC99Function(cursor, emitter, name, function, true, false, declarator);
+			}
+			else if (!mergeC99FunctionDeclaration(cursor, emitter, name, function, true, false, declarator))
+				return false;
+			if (!expectChar(cursor, ';'))
+				return false;
+		}
 		else
 		{
 			WirConstExprId initializer = makeC99ZeroConst(emitter, cursor.intType);
+			bool rodataBacked = false;
+			uint rodataOffset = 0;
 			if (peekC99(cursor) == '=')
 			{
 				cursor.offset++;
-				if (!parseC99GlobalInitializer(cursor, emitter, declarator.type, out initializer))
+				if (!parseC99GlobalInitializer(cursor, emitter, declarator.type, out initializer, out rodataBacked, out rodataOffset))
 					return false;
 			}
 			const char[] name = c99DeclaratorName(cursor, declarator);
 			WirGlobalId global = emitter.addGlobal(emitter.addString(name), declarator.type.wirType, initializer);
-			if (!addC99Global(cursor, name, global, declarator.type, declarator.isArray))
+			if (!addC99Global(cursor, name, global, declarator.type, declarator.isArray, true, rodataBacked, rodataOffset))
 				return false;
 			if (!expectChar(cursor, ';'))
 				return false;
@@ -592,8 +628,20 @@ bool parseC99ExternDeclaration(WirC99Cursor* cursor, WirEmitter* emitter)
 	if (!parseC99TypeSpec(cursor, emitter, out baseType))
 		return false;
 	WirC99Declarator declarator;
-	if (!parseC99Declarator(cursor, emitter, baseType, true, false, out declarator) || !declarator.isFunction || !expectChar(cursor, ';'))
+	if (!parseC99Declarator(cursor, emitter, baseType, true, false, out declarator) || !expectChar(cursor, ';'))
 		return c99Error(cursor);
+	if (!declarator.isFunction)
+	{
+		const char[] globalName = c99DeclaratorName(cursor, declarator);
+		if (findC99Global(cursor, globalName).raw() == 0)
+		{
+			WirConstExprId initializer = makeC99ZeroConst(emitter, cursor.intType);
+			WirGlobalId global = emitter.addGlobal(emitter.addString(globalName), declarator.type.wirType, initializer);
+			if (!addC99Global(cursor, globalName, global, declarator.type, declarator.isArray, false, false, 0))
+				return false;
+		}
+		return true;
+	}
 	const char[] name = c99DeclaratorName(cursor, declarator);
 	WirFunctionId function = findC99Function(cursor, name);
 	if (function.raw() == 0)
@@ -792,13 +840,14 @@ bool parseC99Statement(WirC99Cursor* cursor, WirEmitter* emitter)
 		return parseC99LocalDeclarationAfterType(cursor, emitter, localType);
 	cursor.offset = declarationStart;
 
-	nuint statementStart = cursor.offset;
-	if (parseC99AssignmentStatement(cursor, emitter))
-		return true;
-	cursor.offset = statementStart;
-	if (peekC99(cursor) == ';')
-	{
-		cursor.offset++;
+		if (peekC99(cursor) == '*')
+		{
+			if (parseC99AssignmentStatement(cursor, emitter))
+				return true;
+		}
+		if (peekC99(cursor) == ';')
+		{
+			cursor.offset++;
 		return true;
 	}
 	WirC99ExpressionResult expr = parseC99Expression(cursor, emitter, C99_EXPR_REGISTER);
@@ -914,7 +963,8 @@ bool parseC99ForStatement(WirC99Cursor* cursor, WirEmitter* emitter)
 	{
 		nuint saved = cursor.offset;
 		cursor.offset = incrementStart;
-		if (!parseC99AssignmentCore(cursor, emitter, false) || cursor.offset != incrementEnd)
+		WirC99ExpressionResult increment = parseC99Expression(cursor, emitter, C99_EXPR_REGISTER);
+		if (!increment.ok || cursor.offset != incrementEnd)
 			return c99Error(cursor);
 		cursor.offset = saved;
 	}
@@ -1091,10 +1141,10 @@ bool parseC99AssignmentCore(WirC99Cursor* cursor, WirEmitter* emitter, bool requ
 		return false;
 	}
 	bool indexed = false;
-	byte indexedAddress = 58;
+	byte indexedAddress = 55;
 	WirC99Type indexedType = default;
 	bool member = false;
-	byte memberAddress = 58;
+	byte memberAddress = 55;
 	WirC99FieldSymbol memberField = default;
 	if (matchC99Text(cursor, "["))
 	{
@@ -1102,37 +1152,195 @@ bool parseC99AssignmentCore(WirC99Cursor* cursor, WirEmitter* emitter, bool requ
 		WirC99ExpressionResult index = parseC99Expression(cursor, emitter, 59);
 		if (!index.ok || !expectChar(cursor, ']'))
 			return false;
-		WirC99Type elementType = variable.type;
-		elementType.arrayCount = 0;
+			WirC99Type elementType = c99TypeIsPointer(variable.type) ? c99PointeeType(cursor, emitter, variable.type) : variable.type;
+			elementType.arrayCount = 0;
 		indexedType = elementType;
-		long elementSize = c99TypeSize(elementType);
+		long elementSize = c99FlatTypeSize(cursor, elementType);
 		if (elementSize != 1)
 		{
 			emitter.emit(makeWirAsBx(LDI16, 57, (short)elementSize));
 			emitter.emit(makeWirABC(MUL_S, index.registerIndex, index.registerIndex, 57));
-		}
-		emitter.emit(makeWirABC(ADD_S, indexedAddress, indexedAddress, index.registerIndex));
-		indexed = true;
-	}
+					}
+					emitter.emit(makeWirABC(ADD_S, indexedAddress, indexedAddress, index.registerIndex));
+					indexed = true;
+					if (matchC99Text(cursor, "."))
+					{
+						const char[] fieldName = readIdentifier(cursor);
+						if (fieldName.length == 0 || !findC99Field(cursor, indexedType.wirType, fieldName, out memberField))
+							return c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering indexed member assignment");
+						memberAddress = indexedAddress;
+						emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+						indexed = false;
+						member = true;
+						while (matchC99Text(cursor, "."))
+						{
+							if (!c99TypeIsAggregate(memberField.type))
+								return c99SemanticError(cursor, "aggregate member field", fieldName, "while lowering nested indexed member assignment");
+							const char[] nestedFieldName = readIdentifier(cursor);
+							if (nestedFieldName.length == 0 || !findC99Field(cursor, memberField.type.wirType, nestedFieldName, out memberField))
+								return c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering nested indexed member assignment");
+							emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+						}
+					}
+				}
 	else if (matchC99Text(cursor, "."))
-	{
-		const char[] fieldName = readIdentifier(cursor);
-		if (fieldName.length == 0 || !findC99Field(cursor, variable.type.wirType, fieldName, out memberField))
-			return c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering member assignment");
-		emitC99LoadVariable(emitter, variable, memberAddress);
-		emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
-		member = true;
-		if (matchC99Text(cursor, "["))
 		{
-			if (memberField.type.arrayCount == 0)
-				return c99SemanticError(cursor, "array field", fieldName, "while lowering indexed member assignment");
+			const char[] fieldName = readIdentifier(cursor);
+			if (fieldName.length == 0 || !findC99Field(cursor, variable.type.wirType, fieldName, out memberField))
+				return c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering member assignment");
+			emitC99LoadVariable(emitter, variable, memberAddress);
+			emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+			member = true;
+			while (matchC99Text(cursor, "->"))
+			{
+				if (!c99TypeIsPointer(memberField.type))
+					return c99SemanticError(cursor, "pointer member field", fieldName, "while lowering chained pointer member assignment");
+				emitC99LoadMember(cursor, emitter, memberAddress, memberAddress, memberField);
+				const char[] nestedFieldName = readIdentifier(cursor);
+				WirC99Type nestedPointee = c99PointeeType(cursor, emitter, memberField.type);
+				if (nestedFieldName.length == 0 || !findC99Field(cursor, nestedPointee.wirType, nestedFieldName, out memberField))
+					return c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering chained pointer member assignment");
+				emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+			}
+			while (matchC99Text(cursor, "."))
+			{
+				if (!c99TypeIsAggregate(memberField.type))
+					return c99SemanticError(cursor, "aggregate member field", fieldName, "while lowering nested pointer member assignment");
+				const char[] nestedFieldName = readIdentifier(cursor);
+				if (nestedFieldName.length == 0 || !findC99Field(cursor, memberField.type.wirType, nestedFieldName, out memberField))
+					return c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering nested pointer member assignment");
+				emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+			}
+			if (matchC99Text(cursor, "["))
+			{
+				if (memberField.type.arrayCount == 0)
+					return c99SemanticError(cursor, "array field", fieldName, "while lowering indexed member assignment");
 			WirC99ExpressionResult index = parseC99Expression(cursor, emitter, 59);
 			if (!index.ok || !expectChar(cursor, ']'))
 				return false;
 			WirC99Type elementType = memberField.type;
 			elementType.arrayCount = 0;
 			indexedType = elementType;
-			long elementSize = c99TypeSize(elementType);
+			long elementSize = c99FlatTypeSize(cursor, elementType);
+			if (elementSize != 1)
+			{
+				emitter.emit(makeWirAsBx(LDI16, 57, (short)elementSize));
+				emitter.emit(makeWirABC(MUL_S, index.registerIndex, index.registerIndex, 57));
+			}
+							emitter.emit(makeWirABC(ADD_S, memberAddress, memberAddress, index.registerIndex));
+							member = false;
+							indexed = true;
+							indexedAddress = memberAddress;
+							if (matchC99Text(cursor, "."))
+							{
+								const char[] indexedFieldName = readIdentifier(cursor);
+								if (indexedFieldName.length == 0 || !findC99Field(cursor, indexedType.wirType, indexedFieldName, out memberField))
+									return c99SemanticError(cursor, "known aggregate field", indexedFieldName, "while lowering indexed pointer member assignment");
+								memberAddress = indexedAddress;
+								emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+								indexed = false;
+								member = true;
+								while (matchC99Text(cursor, "."))
+								{
+									if (!c99TypeIsAggregate(memberField.type))
+										return c99SemanticError(cursor, "aggregate member field", indexedFieldName, "while lowering nested indexed pointer member assignment");
+									const char[] nestedFieldName = readIdentifier(cursor);
+									if (nestedFieldName.length == 0 || !findC99Field(cursor, memberField.type.wirType, nestedFieldName, out memberField))
+										return c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering nested indexed pointer member assignment");
+									emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+								}
+							}
+						}
+					if (matchC99Text(cursor, "["))
+					{
+						if (memberField.type.arrayCount == 0)
+							return c99SemanticError(cursor, "array field", fieldName, "while lowering indexed member assignment");
+						WirC99ExpressionResult index = parseC99Expression(cursor, emitter, 59);
+						if (!index.ok || !expectChar(cursor, ']'))
+							return false;
+						WirC99Type elementType = memberField.type;
+						elementType.arrayCount = 0;
+						indexedType = elementType;
+						long elementSize = c99FlatTypeSize(cursor, elementType);
+						if (elementSize != 1)
+						{
+							emitter.emit(makeWirAsBx(LDI16, 57, (short)elementSize));
+							emitter.emit(makeWirABC(MUL_S, index.registerIndex, index.registerIndex, 57));
+						}
+							emitter.emit(makeWirABC(ADD_S, memberAddress, memberAddress, index.registerIndex));
+							member = false;
+							indexed = true;
+							indexedAddress = memberAddress;
+							if (matchC99Text(cursor, "."))
+								{
+									const char[] indexedFieldName = readIdentifier(cursor);
+									if (indexedFieldName.length == 0 || !findC99Field(cursor, indexedType.wirType, indexedFieldName, out memberField))
+										return c99SemanticError(cursor, "known aggregate field", indexedFieldName, "while lowering indexed pointer member assignment");
+									memberAddress = indexedAddress;
+									emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+									indexed = false;
+									member = true;
+									while (matchC99Text(cursor, "."))
+									{
+										if (!c99TypeIsAggregate(memberField.type))
+											return c99SemanticError(cursor, "aggregate member field", indexedFieldName, "while lowering nested indexed pointer member assignment");
+										const char[] nestedFieldName = readIdentifier(cursor);
+										if (nestedFieldName.length == 0 || !findC99Field(cursor, memberField.type.wirType, nestedFieldName, out memberField))
+											return c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering nested indexed pointer member assignment");
+										emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+									}
+								}
+						}
+				}
+				else if (matchC99Text(cursor, "->"))
+	{
+		const char[] fieldName = readIdentifier(cursor);
+			WirC99Type pointee = c99PointeeType(cursor, emitter, variable.type);
+			if (fieldName.length == 0 || !findC99Field(cursor, pointee.wirType, fieldName, out memberField))
+				return c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering pointer member assignment");
+			emitC99LoadVariable(emitter, variable, memberAddress);
+			emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+			member = true;
+			while (matchC99Text(cursor, "->"))
+			{
+				if (!c99TypeIsPointer(memberField.type))
+					return c99SemanticError(cursor, "pointer member field", fieldName, "while lowering chained pointer member assignment");
+				emitC99LoadMember(cursor, emitter, memberAddress, memberAddress, memberField);
+				const char[] nestedFieldName = readIdentifier(cursor);
+				WirC99Type nestedPointee = c99PointeeType(cursor, emitter, memberField.type);
+				if (nestedFieldName.length == 0 || !findC99Field(cursor, nestedPointee.wirType, nestedFieldName, out memberField))
+					return c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering chained pointer member assignment");
+				emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+			}
+			while (matchC99Text(cursor, "."))
+			{
+				if (!c99TypeIsAggregate(memberField.type))
+					return c99SemanticError(cursor, "aggregate member field", fieldName, "while lowering nested member assignment");
+				const char[] nestedFieldName = readIdentifier(cursor);
+				if (nestedFieldName.length == 0 || !findC99Field(cursor, memberField.type.wirType, nestedFieldName, out memberField))
+					return c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering nested member assignment");
+				emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+			}
+			if (matchC99Text(cursor, "["))
+			{
+				if (c99TypeIsPointer(memberField.type))
+				{
+					emitC99LoadMember(cursor, emitter, memberAddress, memberAddress, memberField);
+				indexedType = c99PointeeType(cursor, emitter, memberField.type);
+			}
+							else if (memberField.type.arrayCount != 0)
+							{
+								indexedType = memberField.type;
+								indexedType.arrayCount = 0;
+								if (memberField.type.pointeeWirType.raw() != 0)
+									indexedType.wirType = memberField.type.pointeeWirType;
+							}
+			else
+				return c99SemanticError(cursor, "indexable field", fieldName, "while lowering indexed pointer member assignment");
+			WirC99ExpressionResult index = parseC99Expression(cursor, emitter, 59);
+			if (!index.ok || !expectChar(cursor, ']'))
+				return false;
+			long elementSize = c99FlatTypeSize(cursor, indexedType);
 			if (elementSize != 1)
 			{
 				emitter.emit(makeWirAsBx(LDI16, 57, (short)elementSize));
@@ -1149,6 +1357,11 @@ bool parseC99AssignmentCore(WirC99Cursor* cursor, WirEmitter* emitter, bool requ
 	{
 		if (indexed)
 			return c99Unsupported(cursor);
+		if (member)
+		{
+			emitC99IncrementMember(cursor, emitter, memberAddress, memberField, 1);
+			return !requireSemicolon || expectChar(cursor, ';');
+		}
 		emitC99Increment(cursor, emitter, variable, 1);
 		return !requireSemicolon || expectChar(cursor, ';');
 	}
@@ -1156,26 +1369,20 @@ bool parseC99AssignmentCore(WirC99Cursor* cursor, WirEmitter* emitter, bool requ
 	{
 		if (indexed)
 			return c99Unsupported(cursor);
+		if (member)
+		{
+			emitC99IncrementMember(cursor, emitter, memberAddress, memberField, -1);
+			return !requireSemicolon || expectChar(cursor, ';');
+		}
 		emitC99Increment(cursor, emitter, variable, -1);
 		return !requireSemicolon || expectChar(cursor, ';');
 	}
-	if (matchC99Text(cursor, "+="))
+	WirOpcode compoundOpcode = ADD_S;
+	if (matchC99CompoundAssignmentOperator(cursor, out compoundOpcode))
 	{
 		if (member)
-			return parseC99MemberCompoundAssignment(cursor, emitter, memberAddress, memberField, ADD_S, requireSemicolon);
-		return parseC99CompoundAssignment(cursor, emitter, variable, indexed, indexedAddress, ADD_S, requireSemicolon);
-	}
-	if (matchC99Text(cursor, "-="))
-	{
-		if (member)
-			return parseC99MemberCompoundAssignment(cursor, emitter, memberAddress, memberField, SUB_S, requireSemicolon);
-		return parseC99CompoundAssignment(cursor, emitter, variable, indexed, indexedAddress, SUB_S, requireSemicolon);
-	}
-	if (matchC99Text(cursor, "*="))
-	{
-		if (member)
-			return parseC99MemberCompoundAssignment(cursor, emitter, memberAddress, memberField, MUL_S, requireSemicolon);
-		return parseC99CompoundAssignment(cursor, emitter, variable, indexed, indexedAddress, MUL_S, requireSemicolon);
+			return parseC99MemberCompoundAssignment(cursor, emitter, memberAddress, memberField, compoundOpcode, requireSemicolon);
+		return parseC99CompoundAssignment(cursor, emitter, variable, indexed, indexedAddress, compoundOpcode, requireSemicolon);
 	}
 	if (peekC99(cursor) != '=')
 	{
@@ -1201,14 +1408,14 @@ bool parseC99AssignmentCore(WirC99Cursor* cursor, WirEmitter* emitter, bool requ
 	{
 		emitC99Convert(emitter, value.registerIndex, value.type, indexedType);
 		if (c99TypeIsFloating(indexedType))
-			emitter.emit(makeWirABC(STORE_X, indexedAddress, value.registerIndex, (byte)c99TypeSize(indexedType)));
+			emitter.emit(makeWirABC(STORE_X, indexedAddress, value.registerIndex, (byte)c99FlatTypeSize(cursor, indexedType)));
 		else
 			emitter.emit(makeWirABC(STORE, indexedAddress, value.registerIndex, 0));
 	}
 	else if (member)
 		emitC99StoreMember(cursor, emitter, memberAddress, memberField, value.registerIndex);
 	else
-		emitC99StoreVariable(emitter, variable, value.registerIndex);
+		emitC99StoreVariable(cursor, emitter, variable, value.registerIndex);
 	if (requireSemicolon && !expectChar(cursor, ';'))
 		return false;
 	return true;
@@ -1230,18 +1437,90 @@ bool parseC99MemberCompoundAssignment(WirC99Cursor* cursor, WirEmitter* emitter,
 
 bool parseC99IndirectAssignment(WirC99Cursor* cursor, WirEmitter* emitter, bool requireSemicolon)
 {
+	nuint indirectPostIncrementStart = cursor.offset;
+	if (matchC99Text(cursor, "(") && matchC99Text(cursor, "*"))
+	{
+		const char[] indirectName = readIdentifier(cursor);
+		WirC99VariableInfo indirect = findC99VariableInfo(cursor, indirectName);
+		if (indirectName.length != 0 && indirect.found && c99TypeIsPointer(indirect.type) && expectChar(cursor, ')') && matchC99Text(cursor, "++"))
+		{
+			skipC99Space(cursor);
+			if (peekC99(cursor) != '=')
+				return c99LvalueError(cursor);
+			cursor.offset++;
+			byte tableAddressRegister = 58;
+			byte oldAddressRegister = 59;
+			byte nextAddressRegister = 60;
+			emitC99LoadVariable(emitter, indirect, tableAddressRegister);
+			emitter.emit(makeWirABC(LOAD, oldAddressRegister, tableAddressRegister, 0));
+			emitter.emit(makeWirABC(MOV, nextAddressRegister, oldAddressRegister, 0));
+			long step = c99PointeeSize(c99PointeeType(cursor, emitter, indirect.type));
+			if (step != 0)
+			{
+				emitter.emit(makeWirAsBx(LDI16, 61, (short)step));
+				emitter.emit(makeWirABC(ADD_S, nextAddressRegister, nextAddressRegister, 61));
+			}
+			emitter.emit(makeWirABC(STORE, tableAddressRegister, nextAddressRegister, 0));
+			WirC99ExpressionResult value = parseC99Expression(cursor, emitter, C99_EXPR_REGISTER);
+			if (!value.ok)
+				return false;
+			WirC99Type pointerType = c99PointeeType(cursor, emitter, indirect.type);
+			WirC99Type pointee = c99PointeeType(cursor, emitter, pointerType);
+			emitC99Convert(emitter, value.registerIndex, value.type, pointee);
+			if (c99TypeIsAggregate(pointee))
+				emitter.emit(makeWirABC(OBJECT_COPY, oldAddressRegister, value.registerIndex, 0));
+			else if (c99TypeIsFloating(pointee) || c99TypeSize(pointee) != 8)
+				emitter.emit(makeWirABC(STORE_X, oldAddressRegister, value.registerIndex, (byte)c99TypeSize(pointee)));
+			else
+				emitter.emit(makeWirABC(STORE, oldAddressRegister, value.registerIndex, 0));
+			if (requireSemicolon && !expectChar(cursor, ';'))
+				return false;
+			return true;
+		}
+	}
+	cursor.offset = indirectPostIncrementStart;
+	nuint postfixStart = cursor.offset;
+	const char[] pointerName = readIdentifier(cursor);
+	if (pointerName.length != 0)
+	{
+		WirC99VariableInfo pointerVariable = findC99VariableInfo(cursor, pointerName);
+		if (pointerVariable.found && c99TypeIsPointer(pointerVariable.type) && matchC99Text(cursor, "++"))
+		{
+			byte addressRegister = 58;
+			emitC99LoadVariable(emitter, pointerVariable, addressRegister);
+			emitC99Increment(cursor, emitter, pointerVariable, 1);
+			skipC99Space(cursor);
+			WirOpcode compoundOpcode = ADD_S;
+			if (matchC99CompoundAssignmentOperator(cursor, out compoundOpcode))
+				return parseC99IndirectCompoundAssignment(cursor, emitter, addressRegister, compoundOpcode, requireSemicolon);
+			if (peekC99(cursor) != '=')
+				return c99LvalueError(cursor);
+			cursor.offset++;
+			WirC99ExpressionResult value = parseC99Expression(cursor, emitter, C99_EXPR_REGISTER);
+			if (!value.ok)
+				return false;
+			WirC99Type pointee = c99PointeeType(cursor, emitter, pointerVariable.type);
+			emitC99Convert(emitter, value.registerIndex, value.type, pointee);
+			long pointeeSize = c99TypeSize(pointee);
+			if (c99TypeIsFloating(pointee) || pointeeSize != 8)
+				emitter.emit(makeWirABC(STORE_X, addressRegister, value.registerIndex, (byte)c99TypeSize(pointee)));
+			else
+				emitter.emit(makeWirABC(STORE, addressRegister, value.registerIndex, 0));
+			if (requireSemicolon && !expectChar(cursor, ';'))
+				return false;
+			return true;
+		}
+	}
+	cursor.offset = postfixStart;
 	WirC99ExpressionResult address = parseC99Unary(cursor, emitter, 58);
 	if (!address.ok)
 		return false;
 	if (!c99TypeIsPointer(address.type))
 		return c99LvalueError(cursor);
 	skipC99Space(cursor);
-	if (matchC99Text(cursor, "+="))
-		return parseC99IndirectCompoundAssignment(cursor, emitter, address.registerIndex, ADD_S, requireSemicolon);
-	if (matchC99Text(cursor, "-="))
-		return parseC99IndirectCompoundAssignment(cursor, emitter, address.registerIndex, SUB_S, requireSemicolon);
-	if (matchC99Text(cursor, "*="))
-		return parseC99IndirectCompoundAssignment(cursor, emitter, address.registerIndex, MUL_S, requireSemicolon);
+	WirOpcode compoundOpcode = ADD_S;
+	if (matchC99CompoundAssignmentOperator(cursor, out compoundOpcode))
+		return parseC99IndirectCompoundAssignment(cursor, emitter, address.registerIndex, compoundOpcode, requireSemicolon);
 	if (peekC99(cursor) != '=')
 		return c99LvalueError(cursor);
 	cursor.offset++;
@@ -1250,7 +1529,8 @@ bool parseC99IndirectAssignment(WirC99Cursor* cursor, WirEmitter* emitter, bool 
 		return false;
 	WirC99Type pointee = c99PointeeType(cursor, emitter, address.type);
 	emitC99Convert(emitter, value.registerIndex, value.type, pointee);
-	if (c99TypeIsFloating(pointee))
+	long pointeeSize = c99TypeSize(pointee);
+	if (c99TypeIsFloating(pointee) || pointeeSize != 8)
 		emitter.emit(makeWirABC(STORE_X, address.registerIndex, value.registerIndex, (byte)c99TypeSize(pointee)));
 	else
 		emitter.emit(makeWirABC(STORE, address.registerIndex, value.registerIndex, 0));
@@ -1285,10 +1565,63 @@ bool parseC99CompoundAssignment(WirC99Cursor* cursor, WirEmitter* emitter, WirC9
 	if (indexed)
 		emitter.emit(makeWirABC(STORE, indexedAddress, C99_EXPR_REGISTER, 0));
 	else
-		emitC99StoreVariable(emitter, variable, C99_EXPR_REGISTER);
+		emitC99StoreVariable(cursor, emitter, variable, C99_EXPR_REGISTER);
 	if (requireSemicolon && !expectChar(cursor, ';'))
 		return false;
 	return true;
+}
+
+bool matchC99CompoundAssignmentOperator(WirC99Cursor* cursor, out WirOpcode opcode)
+{
+	opcode = ADD_S;
+	if (matchC99Text(cursor, "+="))
+		return true;
+	if (matchC99Text(cursor, "-="))
+	{
+		opcode = SUB_S;
+		return true;
+	}
+	if (matchC99Text(cursor, "*="))
+	{
+		opcode = MUL_S;
+		return true;
+	}
+	if (matchC99Text(cursor, "/="))
+	{
+		opcode = DIV_S;
+		return true;
+	}
+	if (matchC99Text(cursor, "%="))
+	{
+		opcode = REM_S;
+		return true;
+	}
+	if (matchC99Text(cursor, "&="))
+	{
+		opcode = AND;
+		return true;
+	}
+	if (matchC99Text(cursor, "|="))
+	{
+		opcode = OR;
+		return true;
+	}
+	if (matchC99Text(cursor, "^="))
+	{
+		opcode = XOR;
+		return true;
+	}
+	if (matchC99Text(cursor, "<<="))
+	{
+		opcode = SHL_S;
+		return true;
+	}
+	if (matchC99Text(cursor, ">>="))
+	{
+		opcode = SHR_S;
+		return true;
+	}
+	return false;
 }
 
 byte pushC99Loop(WirC99Cursor* cursor)
@@ -1357,41 +1690,384 @@ WirC99ExpressionResult parseC99CommaExpression(WirC99Cursor* cursor, WirEmitter*
 WirC99ExpressionResult parseC99AssignmentExpression(WirC99Cursor* cursor, WirEmitter* emitter, byte target)
 {
 	nuint start = cursor.offset;
-	const char[] name = readIdentifier(cursor);
-	if (name.length != 0)
+	if (matchC99Text(cursor, "(") && matchC99Text(cursor, "*"))
+	{
+		const char[] indirectName = readIdentifier(cursor);
+		WirC99VariableInfo indirect = findC99VariableInfo(cursor, indirectName);
+		if (indirectName.length != 0 && indirect.found && c99TypeIsPointer(indirect.type) && expectChar(cursor, ')'))
 		{
-			WirC99VariableInfo variable = findC99VariableInfo(cursor, name);
-			if (variable.found)
+			nuint lvalueStart = cursor.offset;
+			skipC99LValueSuffixesForAssignmentProbe(cursor);
+			skipC99Space(cursor);
+			bool hasSimpleAssignment = false;
+			if (peekC99(cursor) == '=' && (cursor.offset + 1 >= cursor.source.length || cursor.source[cursor.offset + 1] != '='))
+				hasSimpleAssignment = true;
+			if (hasSimpleAssignment)
 			{
-				skipC99Space(cursor);
-				bool simpleAssignment = false;
-				if (peekC99(cursor) == '=')
+				cursor.offset = lvalueStart;
+				byte memberAddress = 55;
+				emitC99LoadVariable(emitter, indirect, memberAddress);
+				emitter.emit(makeWirABC(LOAD, memberAddress, memberAddress, 0));
+				WirC99Type indexedType = c99PointeeType(cursor, emitter, c99PointeeType(cursor, emitter, indirect.type));
+				if (!expectChar(cursor, '['))
+					return { 0, false };
+				WirC99ExpressionResult index = parseC99Expression(cursor, emitter, 59);
+				if (!index.ok || !expectChar(cursor, ']'))
+					return { 0, false };
+				long elementSize = c99FlatTypeSize(cursor, indexedType);
+				if (elementSize != 1)
 				{
-					if (cursor.offset + 1 >= cursor.source.length || cursor.source[cursor.offset + 1] != '=')
-						simpleAssignment = true;
+					emitter.emit(makeWirAsBx(LDI16, 57, (short)elementSize));
+					emitter.emit(makeWirABC(MUL_S, index.registerIndex, index.registerIndex, 57));
 				}
-				if (simpleAssignment)
+				emitter.emit(makeWirABC(ADD_S, memberAddress, memberAddress, index.registerIndex));
+				if (!expectChar(cursor, '.'))
+					return { 0, false };
+				const char[] fieldName = readIdentifier(cursor);
+				WirC99FieldSymbol memberField;
+				if (fieldName.length == 0 || !findC99Field(cursor, indexedType.wirType, fieldName, out memberField))
+					return { 0, c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering indexed dereferenced pointer member assignment expression") };
+				emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+				while (matchC99Text(cursor, "."))
 				{
-					cursor.offset++;
+					if (!c99TypeIsAggregate(memberField.type))
+						return { 0, c99SemanticError(cursor, "aggregate member field", fieldName, "while lowering nested indexed dereferenced pointer member assignment expression") };
+					const char[] nestedFieldName = readIdentifier(cursor);
+					if (nestedFieldName.length == 0 || !findC99Field(cursor, memberField.type.wirType, nestedFieldName, out memberField))
+						return { 0, c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering nested indexed dereferenced pointer member assignment expression") };
+					emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+				}
+				if (!expectChar(cursor, '='))
+					return { 0, false };
 				WirC99ExpressionResult assigned = parseC99AssignmentExpression(cursor, emitter, target);
 				if (!assigned.ok)
 					return assigned;
-				emitC99Convert(emitter, assigned.registerIndex, assigned.type, variable.type);
-				emitC99StoreVariable(emitter, variable, assigned.registerIndex);
+				emitC99Convert(emitter, assigned.registerIndex, assigned.type, memberField.type);
+				emitC99StoreMember(cursor, emitter, memberAddress, memberField, assigned.registerIndex);
 				if (assigned.registerIndex != target)
 					emitter.emit(makeWirABC(MOV, target, assigned.registerIndex, 0));
 				assigned.registerIndex = target;
-				assigned.type = variable.type;
+				assigned.type = memberField.type;
 				return assigned;
 			}
 		}
 	}
 	cursor.offset = start;
-	return parseC99Conditional(cursor, emitter, target);
-}
+	const char[] name = readIdentifier(cursor);
+	if (name.length != 0)
+	{
+		WirC99VariableInfo variable = findC99VariableInfo(cursor, name);
+		if (variable.found)
+		{
+			bool indexed = false;
+			byte indexedAddress = 55;
+			WirC99Type indexedType = default;
+			bool member = false;
+			byte memberAddress = 55;
+				WirC99FieldSymbol memberField = default;
+				nuint lvalueStart = cursor.offset;
+				skipC99LValueSuffixesForAssignmentProbe(cursor);
+				skipC99Space(cursor);
+				bool hasAssignmentOperator = false;
+				if (peekC99(cursor) == '=')
+				{
+					if (cursor.offset + 1 >= cursor.source.length || cursor.source[cursor.offset + 1] != '=')
+						hasAssignmentOperator = true;
+				}
+				nuint operatorStart = cursor.offset;
+				WirOpcode ignoredCompoundOpcode = ADD_S;
+				if (matchC99CompoundAssignmentOperator(cursor, out ignoredCompoundOpcode))
+					hasAssignmentOperator = true;
+				cursor.offset = operatorStart;
+				cursor.offset = lvalueStart;
+			if (!hasAssignmentOperator)
+			{
+				cursor.offset = start;
+				return parseC99Conditional(cursor, emitter, target);
+			}
+			if (matchC99Text(cursor, "["))
+			{
+				emitC99LoadVariable(emitter, variable, indexedAddress);
+				WirC99ExpressionResult index = parseC99Expression(cursor, emitter, 59);
+				if (!index.ok || !expectChar(cursor, ']'))
+					return { 0, false };
+					if (c99TypeIsPointer(variable.type))
+						indexedType = c99PointeeType(cursor, emitter, variable.type);
+					else
+					{
+						indexedType = variable.type;
+						indexedType.arrayCount = 0;
+						if (indexedType.aggregateWirType.raw() != 0)
+							indexedType.wirType = indexedType.aggregateWirType;
+						else if (indexedType.pointeeWirType.raw() != 0)
+							indexedType.wirType = indexedType.pointeeWirType;
+					}
+				long elementSize = c99FlatTypeSize(cursor, indexedType);
+				if (elementSize != 1)
+				{
+					emitter.emit(makeWirAsBx(LDI16, 57, (short)elementSize));
+					emitter.emit(makeWirABC(MUL_S, index.registerIndex, index.registerIndex, 57));
+					}
+					emitter.emit(makeWirABC(ADD_S, indexedAddress, indexedAddress, index.registerIndex));
+					indexed = true;
+					if (matchC99Text(cursor, "."))
+					{
+						const char[] fieldName = readIdentifier(cursor);
+						if (fieldName.length == 0 || !findC99Field(cursor, indexedType.wirType, fieldName, out memberField))
+							return { 0, c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering indexed member assignment expression") };
+						memberAddress = indexedAddress;
+						emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+						indexed = false;
+						member = true;
+						while (matchC99Text(cursor, "."))
+						{
+							if (!c99TypeIsAggregate(memberField.type))
+								return { 0, c99SemanticError(cursor, "aggregate member field", fieldName, "while lowering nested indexed member assignment expression") };
+							const char[] nestedFieldName = readIdentifier(cursor);
+							if (nestedFieldName.length == 0 || !findC99Field(cursor, memberField.type.wirType, nestedFieldName, out memberField))
+								return { 0, c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering nested indexed member assignment expression") };
+							emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+						}
+					}
+				}
+			else if (matchC99Text(cursor, "."))
+			{
+				const char[] fieldName = readIdentifier(cursor);
+				if (fieldName.length == 0 || !findC99Field(cursor, variable.type.wirType, fieldName, out memberField))
+					return { 0, c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering member assignment expression") };
+				emitC99LoadVariable(emitter, variable, memberAddress);
+				emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+				member = true;
+				while (matchC99Text(cursor, "->"))
+				{
+					if (!c99TypeIsPointer(memberField.type))
+						return { 0, c99SemanticError(cursor, "pointer member field", fieldName, "while lowering chained pointer member assignment expression") };
+					emitC99LoadMember(cursor, emitter, memberAddress, memberAddress, memberField);
+					const char[] nestedFieldName = readIdentifier(cursor);
+					WirC99Type nestedPointee = c99PointeeType(cursor, emitter, memberField.type);
+						if (nestedFieldName.length == 0 || !findC99Field(cursor, nestedPointee.wirType, nestedFieldName, out memberField))
+							return { 0, c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering chained pointer member assignment expression") };
+						emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+					}
+					while (matchC99Text(cursor, "."))
+					{
+						if (!c99TypeIsAggregate(memberField.type))
+							return { 0, c99SemanticError(cursor, "aggregate member field", fieldName, "while lowering nested member assignment expression") };
+						const char[] nestedFieldName = readIdentifier(cursor);
+						if (nestedFieldName.length == 0 || !findC99Field(cursor, memberField.type.wirType, nestedFieldName, out memberField))
+							return { 0, c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering nested member assignment expression") };
+						emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+					}
+					if (matchC99Text(cursor, "["))
+					{
+						if (memberField.type.arrayCount == 0)
+							return { 0, c99SemanticError(cursor, "array field", fieldName, "while lowering indexed member assignment expression") };
+						WirC99ExpressionResult index = parseC99Expression(cursor, emitter, 59);
+						if (!index.ok || !expectChar(cursor, ']'))
+							return { 0, false };
+						WirC99Type elementType = memberField.type;
+						elementType.arrayCount = 0;
+						indexedType = elementType;
+						long elementSize = c99FlatTypeSize(cursor, elementType);
+						if (elementSize != 1)
+						{
+							emitter.emit(makeWirAsBx(LDI16, 57, (short)elementSize));
+							emitter.emit(makeWirABC(MUL_S, index.registerIndex, index.registerIndex, 57));
+						}
+						emitter.emit(makeWirABC(ADD_S, memberAddress, memberAddress, index.registerIndex));
+						member = false;
+						indexed = true;
+						indexedAddress = memberAddress;
+					}
+				}
+			else if (matchC99Text(cursor, "->"))
+			{
+				const char[] fieldName = readIdentifier(cursor);
+			WirC99Type pointee = c99PointeeType(cursor, emitter, variable.type);
+			if (fieldName.length == 0 || !findC99Field(cursor, pointee.wirType, fieldName, out memberField))
+				return { 0, c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering pointer member assignment expression") };
+					emitC99LoadVariable(emitter, variable, memberAddress);
+					emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+					member = true;
+					while (matchC99Text(cursor, "->"))
+					{
+						if (!c99TypeIsPointer(memberField.type))
+							return { 0, c99SemanticError(cursor, "pointer member field", fieldName, "while lowering chained pointer member assignment expression") };
+						emitC99LoadMember(cursor, emitter, memberAddress, memberAddress, memberField);
+						const char[] nestedFieldName = readIdentifier(cursor);
+						WirC99Type nestedPointee = c99PointeeType(cursor, emitter, memberField.type);
+						if (nestedFieldName.length == 0 || !findC99Field(cursor, nestedPointee.wirType, nestedFieldName, out memberField))
+							return { 0, c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering chained pointer member assignment expression") };
+						emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+					}
+					while (matchC99Text(cursor, "."))
+					{
+						if (!c99TypeIsAggregate(memberField.type))
+							return { 0, c99SemanticError(cursor, "aggregate member field", fieldName, "while lowering nested pointer member assignment expression") };
+						const char[] nestedFieldName = readIdentifier(cursor);
+						if (nestedFieldName.length == 0 || !findC99Field(cursor, memberField.type.wirType, nestedFieldName, out memberField))
+							return { 0, c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering nested pointer member assignment expression") };
+						emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+					}
+					if (matchC99Text(cursor, "["))
+					{
+						if (c99TypeIsPointer(memberField.type))
+						{
+							emitC99LoadMember(cursor, emitter, memberAddress, memberAddress, memberField);
+							indexedType = c99PointeeType(cursor, emitter, memberField.type);
+						}
+							else if (memberField.type.arrayCount != 0)
+							{
+								indexedType = memberField.type;
+								indexedType.arrayCount = 0;
+								if (memberField.type.pointeeWirType.raw() != 0)
+									indexedType.wirType = memberField.type.pointeeWirType;
+							}
+							else
+								return { 0, c99SemanticError(cursor, "indexable field", fieldName, "while lowering indexed pointer member assignment expression") };
+							WirC99ExpressionResult index = parseC99Expression(cursor, emitter, 59);
+							if (!index.ok || !expectChar(cursor, ']'))
+								return { 0, false };
+						long elementSize = c99FlatTypeSize(cursor, indexedType);
+						if (elementSize != 1)
+						{
+							emitter.emit(makeWirAsBx(LDI16, 57, (short)elementSize));
+							emitter.emit(makeWirABC(MUL_S, index.registerIndex, index.registerIndex, 57));
+						}
+							emitter.emit(makeWirABC(ADD_S, memberAddress, memberAddress, index.registerIndex));
+							member = false;
+							indexed = true;
+							indexedAddress = memberAddress;
+							if (matchC99Text(cursor, "."))
+							{
+								const char[] indexedFieldName = readIdentifier(cursor);
+								if (indexedFieldName.length == 0 || !findC99Field(cursor, indexedType.wirType, indexedFieldName, out memberField))
+									return { 0, c99SemanticError(cursor, "known aggregate field", indexedFieldName, "while lowering indexed pointer member assignment expression") };
+								memberAddress = indexedAddress;
+								emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+								indexed = false;
+								member = true;
+								while (matchC99Text(cursor, "."))
+								{
+									if (!c99TypeIsAggregate(memberField.type))
+										return { 0, c99SemanticError(cursor, "aggregate member field", indexedFieldName, "while lowering nested indexed pointer member assignment expression") };
+									const char[] nestedFieldName = readIdentifier(cursor);
+									if (nestedFieldName.length == 0 || !findC99Field(cursor, memberField.type.wirType, nestedFieldName, out memberField))
+										return { 0, c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering nested indexed pointer member assignment expression") };
+									emitter.emit(makeWirABC(ADDR_FIELD, memberAddress, memberAddress, (byte)memberField.field.raw()));
+								}
+							}
+						}
+				}
+				skipC99Space(cursor);
+				WirOpcode compoundOpcode = ADD_S;
+				if (matchC99CompoundAssignmentOperator(cursor, out compoundOpcode))
+				{
+					WirC99Type targetType = variable.type;
+					if (member)
+						targetType = memberField.type;
+					else if (indexed)
+						targetType = indexedType;
+					if (indexed)
+					{
+						if (c99TypeIsFloating(indexedType) || c99FlatTypeSize(cursor, indexedType) != 8)
+							emitter.emit(makeWirABC(LOAD_X, target, indexedAddress, (byte)c99FlatTypeSize(cursor, indexedType)));
+						else
+							emitter.emit(makeWirABC(LOAD, target, indexedAddress, 0));
+					}
+					else if (member)
+						emitC99LoadMember(cursor, emitter, target, memberAddress, memberField);
+					else
+						emitC99LoadVariable(emitter, variable, target);
+					WirC99ExpressionResult assigned = parseC99AssignmentExpression(cursor, emitter, (byte)(target + 1));
+					if (!assigned.ok)
+						return assigned;
+					emitC99Convert(emitter, assigned.registerIndex, assigned.type, targetType);
+					emitter.emit(makeWirABC(compoundOpcode, target, target, assigned.registerIndex));
+					if (indexed)
+					{
+						if (c99TypeIsFloating(indexedType) || c99FlatTypeSize(cursor, indexedType) != 8)
+							emitter.emit(makeWirABC(STORE_X, indexedAddress, target, (byte)c99FlatTypeSize(cursor, indexedType)));
+						else
+							emitter.emit(makeWirABC(STORE, indexedAddress, target, 0));
+					}
+					else if (member)
+						emitC99StoreMember(cursor, emitter, memberAddress, memberField, target);
+					else
+						emitC99StoreVariable(cursor, emitter, variable, target);
+					return { target, true, targetType };
+				}
+				bool simpleAssignment = false;
+			if (peekC99(cursor) == '=')
+			{
+				if (cursor.offset + 1 >= cursor.source.length || cursor.source[cursor.offset + 1] != '=')
+					simpleAssignment = true;
+			}
+			if (simpleAssignment)
+			{
+				cursor.offset++;
+				WirC99ExpressionResult assigned = parseC99AssignmentExpression(cursor, emitter, target);
+				if (!assigned.ok)
+					return assigned;
+				WirC99Type targetType = variable.type;
+				if (member)
+					targetType = memberField.type;
+				else if (indexed)
+					targetType = indexedType;
+				emitC99Convert(emitter, assigned.registerIndex, assigned.type, targetType);
+				if (indexed)
+				{
+					if (c99TypeIsFloating(indexedType) || c99FlatTypeSize(cursor, indexedType) != 8)
+						emitter.emit(makeWirABC(STORE_X, indexedAddress, assigned.registerIndex, (byte)c99FlatTypeSize(cursor, indexedType)));
+					else
+						emitter.emit(makeWirABC(STORE, indexedAddress, assigned.registerIndex, 0));
+				}
+				else if (member)
+					emitC99StoreMember(cursor, emitter, memberAddress, memberField, assigned.registerIndex);
+				else
+					emitC99StoreVariable(cursor, emitter, variable, assigned.registerIndex);
+				if (assigned.registerIndex != target)
+					emitter.emit(makeWirABC(MOV, target, assigned.registerIndex, 0));
+				assigned.registerIndex = target;
+				assigned.type = targetType;
+				return assigned;
+			}
+		}
+	}
+		cursor.offset = start;
+		return parseC99Conditional(cursor, emitter, target);
+	}
 
-WirC99ExpressionResult parseC99Conditional(WirC99Cursor* cursor, WirEmitter* emitter, byte target)
-{
+	void skipC99LValueSuffixesForAssignmentProbe(WirC99Cursor* cursor)
+	{
+		while (true)
+		{
+			skipC99Space(cursor);
+			if (matchC99Text(cursor, "["))
+			{
+				byte bracketDepth = 1;
+				while (cursor.offset < cursor.source.length && bracketDepth != 0)
+				{
+					if (cursor.source[cursor.offset] == '[')
+						bracketDepth++;
+					else if (cursor.source[cursor.offset] == ']')
+						bracketDepth--;
+					cursor.offset++;
+				}
+				continue;
+			}
+			if (matchC99Text(cursor, ".") || matchC99Text(cursor, "->"))
+			{
+				const char[] ignoredFieldName = readIdentifier(cursor);
+				_ = ignoredFieldName;
+				continue;
+			}
+			return;
+		}
+	}
+
+	WirC99ExpressionResult parseC99Conditional(WirC99Cursor* cursor, WirEmitter* emitter, byte target)
+	{
 	WirC99ExpressionResult condition = parseC99LogicalOr(cursor, emitter, target);
 	if (!condition.ok)
 		return condition;
@@ -1412,10 +2088,13 @@ WirC99ExpressionResult parseC99Conditional(WirC99Cursor* cursor, WirEmitter* emi
 	WirC99ExpressionResult falseValue = parseC99Expression(cursor, emitter, target);
 	if (!falseValue.ok)
 		return { 0, false };
+	WirC99Type resultType = usualC99ArithmeticType(cursor, emitter, trueValue.type, falseValue.type);
+	if (c99TypeIsPointer(trueValue.type) || c99TypeIsPointer(falseValue.type))
+		resultType = c99TypeIsPointer(trueValue.type) ? trueValue.type : falseValue.type;
 	if (falseValue.registerIndex != target)
 		emitter.emit(makeWirABC(MOV, target, falseValue.registerIndex, 0));
 	patchC99Jump(emitter, endJump, emitter.codeOffset());
-	return { target, true };
+	return { target, true, resultType };
 }
 
 WirC99ExpressionResult parseC99LogicalOr(WirC99Cursor* cursor, WirEmitter* emitter, byte target)
@@ -1464,7 +2143,7 @@ WirC99ExpressionResult parseC99BitwiseOr(WirC99Cursor* cursor, WirEmitter* emitt
 			cursor.offset -= 2;
 			return left;
 		}
-		if (!matchC99Text(cursor, "|"))
+		if (!matchC99BinaryOperatorText(cursor, "|"))
 			return left;
 		WirC99ExpressionResult right = parseC99BitwiseXor(cursor, emitter, (byte)(left.registerIndex + 1));
 		if (!right.ok)
@@ -1479,7 +2158,7 @@ WirC99ExpressionResult parseC99BitwiseXor(WirC99Cursor* cursor, WirEmitter* emit
 	WirC99ExpressionResult left = parseC99BitwiseAnd(cursor, emitter, target);
 	if (!left.ok)
 		return left;
-	while (matchC99Text(cursor, "^"))
+	while (matchC99BinaryOperatorText(cursor, "^"))
 	{
 		WirC99ExpressionResult right = parseC99BitwiseAnd(cursor, emitter, (byte)(left.registerIndex + 1));
 		if (!right.ok)
@@ -1501,7 +2180,7 @@ WirC99ExpressionResult parseC99BitwiseAnd(WirC99Cursor* cursor, WirEmitter* emit
 			cursor.offset -= 2;
 			return left;
 		}
-		if (!matchC99Text(cursor, "&"))
+		if (!matchC99BinaryOperatorText(cursor, "&"))
 			return left;
 		WirC99ExpressionResult right = parseC99Equality(cursor, emitter, (byte)(left.registerIndex + 1));
 		if (!right.ok)
@@ -1535,7 +2214,7 @@ WirC99ExpressionResult parseC99Equality(WirC99Cursor* cursor, WirEmitter* emitte
 			opcode = opcode == CMP_EQ ? FCMP_EQ : FCMP_NE;
 		}
 		emitter.emit(makeWirABC(opcode, left.registerIndex, left.registerIndex, right.registerIndex));
-		left.type = { C99_TYPE_INT, false, false, false, 0, cursor.intType };
+		left.type = { C99_TYPE_INT, false, false, false, 0, cursor.intType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 };
 	}
 	return left;
 }
@@ -1578,7 +2257,7 @@ WirC99ExpressionResult parseC99Relational(WirC99Cursor* cursor, WirEmitter* emit
 			emitter.emit(makeWirABC(opcode, left.registerIndex, right.registerIndex, left.registerIndex));
 		else
 			emitter.emit(makeWirABC(opcode, left.registerIndex, left.registerIndex, right.registerIndex));
-		left.type = { C99_TYPE_INT, false, false, false, 0, cursor.intType };
+		left.type = { C99_TYPE_INT, false, false, false, 0, cursor.intType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 };
 	}
 	return left;
 }
@@ -1591,9 +2270,9 @@ WirC99ExpressionResult parseC99Shift(WirC99Cursor* cursor, WirEmitter* emitter, 
 	while (true)
 	{
 		WirOpcode opcode = SHL_S;
-		if (matchC99Text(cursor, "<<"))
+		if (matchC99BinaryOperatorText(cursor, "<<"))
 			opcode = SHL_S;
-		else if (matchC99Text(cursor, ">>"))
+		else if (matchC99BinaryOperatorText(cursor, ">>"))
 			opcode = SHR_S;
 		else
 			return left;
@@ -1613,9 +2292,9 @@ WirC99ExpressionResult parseC99Additive(WirC99Cursor* cursor, WirEmitter* emitte
 	while (true)
 	{
 		WirOpcode opcode = ADD_S;
-		if (matchC99Text(cursor, "+"))
+		if (matchC99BinaryOperatorText(cursor, "+"))
 			opcode = ADD_S;
-		else if (matchC99Text(cursor, "-"))
+		else if (matchC99BinaryOperatorText(cursor, "-"))
 			opcode = SUB_S;
 		else
 			return left;
@@ -1642,7 +2321,7 @@ WirC99ExpressionResult parseC99Additive(WirC99Cursor* cursor, WirEmitter* emitte
 				emitter.emit(makeWirAsBx(LDI16, 63, (short)elementSize));
 				emitter.emit(makeWirABC(DIV_S, left.registerIndex, left.registerIndex, 63));
 			}
-			left.type = { C99_TYPE_LONG, false, false, false, 0, emitter.addPrimitiveType(C_LONG) };
+			left.type = { C99_TYPE_LONG, false, false, false, 0, emitter.addPrimitiveType(C_LONG), 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 };
 			continue;
 		}
 		if (c99TypeIsFloating(left.type) || c99TypeIsFloating(right.type))
@@ -1665,11 +2344,11 @@ WirC99ExpressionResult parseC99Multiplicative(WirC99Cursor* cursor, WirEmitter* 
 	while (true)
 	{
 		WirOpcode opcode = MUL_S;
-		if (matchC99Text(cursor, "*"))
+		if (matchC99BinaryOperatorText(cursor, "*"))
 			opcode = MUL_S;
-		else if (matchC99Text(cursor, "/"))
+		else if (matchC99BinaryOperatorText(cursor, "/"))
 			opcode = DIV_S;
-		else if (matchC99Text(cursor, "%"))
+		else if (matchC99BinaryOperatorText(cursor, "%"))
 			opcode = REM_S;
 		else
 			return left;
@@ -1704,23 +2383,28 @@ WirC99ExpressionResult parseC99Unary(WirC99Cursor* cursor, WirEmitter* emitter, 
 		nuint typeStart = cursor.offset;
 		if (parseC99TypeSpec(cursor, emitter, out sizeType))
 		{
+			skipC99Space(cursor);
 			while (peekC99(cursor) == '*')
 			{
 				cursor.offset++;
 				sizeType = c99PointerTo(cursor, emitter, sizeType);
+				while (matchKeyword(cursor, "const") || matchKeyword(cursor, "volatile") || matchKeyword(cursor, "restrict"))
+				{
+				}
+				skipC99Space(cursor);
 			}
 			if (!expectChar(cursor, ')'))
 				return { 0, false };
 			WirConstExprId expr = emitter.addSizeOf(sizeType.wirType);
 			emitter.emit(makeWirABx(LOAD_BC, target, (ushort)expr.raw()));
-			return { target, true, { C99_TYPE_INT, false, false, false, 0, cursor.intType } };
+			return { target, true, { C99_TYPE_INT, false, false, false, 0, cursor.intType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 } };
 		}
 		cursor.offset = typeStart;
 		WirC99ExpressionResult sized = parseC99Expression(cursor, emitter, target);
 		if (!sized.ok || !expectChar(cursor, ')'))
 			return { 0, false };
 		emitter.emit(makeWirAsBx(LDI16, target, (short)c99TypeSize(sized.type)));
-		return { target, true, { C99_TYPE_INT, false, false, false, 0, cursor.intType } };
+		return { target, true, { C99_TYPE_INT, false, false, false, 0, cursor.intType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 } };
 	}
 	if (matchKeyword(cursor, "_Alignof"))
 	{
@@ -1729,10 +2413,15 @@ WirC99ExpressionResult parseC99Unary(WirC99Cursor* cursor, WirEmitter* emitter, 
 		WirC99Type alignType;
 		if (!parseC99TypeSpec(cursor, emitter, out alignType))
 			return { 0, false };
+		skipC99Space(cursor);
 		while (peekC99(cursor) == '*')
 		{
 			cursor.offset++;
 			alignType = c99PointerTo(cursor, emitter, alignType);
+			while (matchKeyword(cursor, "const") || matchKeyword(cursor, "volatile") || matchKeyword(cursor, "restrict"))
+			{
+			}
+			skipC99Space(cursor);
 		}
 		if (!expectChar(cursor, ')'))
 			return { 0, false };
@@ -1740,7 +2429,7 @@ WirC99ExpressionResult parseC99Unary(WirC99Cursor* cursor, WirEmitter* emitter, 
 		if (alignment > 8)
 			alignment = 8;
 		emitter.emit(makeWirAsBx(LDI16, target, (short)alignment));
-		return { target, true, { C99_TYPE_INT, false, false, false, 0, cursor.intType } };
+		return { target, true, { C99_TYPE_INT, false, false, false, 0, cursor.intType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 } };
 	}
 	if (peekC99(cursor) == '(')
 	{
@@ -1749,10 +2438,15 @@ WirC99ExpressionResult parseC99Unary(WirC99Cursor* cursor, WirEmitter* emitter, 
 		WirC99Type castType;
 		if (parseC99TypeSpec(cursor, emitter, out castType))
 		{
+			skipC99Space(cursor);
 			while (peekC99(cursor) == '*')
 			{
 				cursor.offset++;
 				castType = c99PointerTo(cursor, emitter, castType);
+				while (matchKeyword(cursor, "const") || matchKeyword(cursor, "volatile") || matchKeyword(cursor, "restrict"))
+				{
+				}
+				skipC99Space(cursor);
 			}
 			if (expectChar(cursor, ')'))
 			{
@@ -1806,8 +2500,11 @@ WirC99ExpressionResult parseC99Unary(WirC99Cursor* cursor, WirEmitter* emitter, 
 		WirC99ExpressionResult address = parseC99Unary(cursor, emitter, target);
 		if (!address.ok)
 			return address;
+		if (peekC99(cursor) == ')' && c99NextNonSpaceIs(cursor, cursor.offset + 1, '('))
+			return address;
 		address.type = c99PointeeType(cursor, emitter, address.type);
-		if (c99TypeIsFloating(address.type))
+		long pointeeSize = c99TypeSize(address.type);
+		if (c99TypeIsFloating(address.type) || pointeeSize != 8)
 			emitter.emit(makeWirABC(LOAD_X, address.registerIndex, address.registerIndex, (byte)c99TypeSize(address.type)));
 		else
 			emitter.emit(makeWirABC(LOAD, address.registerIndex, address.registerIndex, 0));
@@ -1830,18 +2527,58 @@ WirC99ExpressionResult parseC99Postfix(WirC99Cursor* cursor, WirEmitter* emitter
 			WirC99ExpressionResult index = parseC99Expression(cursor, emitter, (byte)(value.registerIndex + 1));
 			if (!index.ok || !expectChar(cursor, ']'))
 				return { 0, false };
-			long elementSize = c99PointeeSize(value.type);
+			WirC99Type indexedElementType = c99PointeeType(cursor, emitter, value.type);
+			long elementSize = c99FlatTypeSize(cursor, indexedElementType);
 			if (elementSize != 1)
 			{
 				emitter.emit(makeWirAsBx(LDI16, 63, (short)elementSize));
 				emitter.emit(makeWirABC(MUL_S, index.registerIndex, index.registerIndex, 63));
-			}
-			emitter.emit(makeWirABC(ADD_S, value.registerIndex, value.registerIndex, index.registerIndex));
-			value.type = c99PointeeType(cursor, emitter, value.type);
-			if (c99TypeIsFloating(value.type))
+				}
+				emitter.emit(makeWirABC(ADD_S, value.registerIndex, value.registerIndex, index.registerIndex));
+				value.type = indexedElementType;
+				if (matchC99Text(cursor, "++") || matchC99Text(cursor, "--"))
+				{
+					bool decrement = cursor.source[cursor.offset - 1] == '-';
+					emitter.emit(makeWirABC(MOV, 62, value.registerIndex, 0));
+					long valueSize = c99TypeSize(value.type);
+					if (c99TypeIsFloating(value.type) || valueSize != 8)
+						emitter.emit(makeWirABC(LOAD_X, value.registerIndex, 62, (byte)valueSize));
+					else
+						emitter.emit(makeWirABC(LOAD, value.registerIndex, 62, 0));
+					long step = decrement ? -1 : 1;
+					if (c99TypeIsPointer(value.type))
+						step *= c99PointeeSize(value.type);
+					emitter.emit(makeWirABC(MOV, 60, value.registerIndex, 0));
+					emitter.emit(makeWirAsBx(LDI16, 63, (short)step));
+					emitter.emit(makeWirABC(ADD_S, 60, 60, 63));
+					if (c99TypeIsFloating(value.type) || valueSize != 8)
+						emitter.emit(makeWirABC(STORE_X, 62, 60, (byte)valueSize));
+					else
+						emitter.emit(makeWirABC(STORE, 62, 60, 0));
+					continue;
+				}
+				if (c99TypeIsAggregate(value.type) || value.type.arrayCount != 0)
+					continue;
+			long valueSize = c99TypeSize(value.type);
+			if (c99TypeIsFloating(value.type) || valueSize != 8)
 				emitter.emit(makeWirABC(LOAD_X, value.registerIndex, value.registerIndex, (byte)c99TypeSize(value.type)));
 			else
 				emitter.emit(makeWirABC(LOAD, value.registerIndex, value.registerIndex, 0));
+			continue;
+		}
+		if (peekC99(cursor) == '(' && c99TypeIsPointer(value.type))
+		{
+			byte argumentCount = 0;
+			if (!parseC99CallArguments(cursor, emitter, out argumentCount))
+				return { 0, false };
+			if (value.type.functionPointer && value.type.functionParameterCount != argumentCount)
+				return { 0, c99SemanticError(cursor, "matching function pointer argument count", "indirect call", "while lowering function pointer call") };
+			WirC99Type returnType = c99FunctionPointerReturnType(cursor, emitter, value.type);
+			WirCallsiteId callsite = (WirCallsiteId)0;
+			if (!addC99Callsite(cursor, emitter, C99_CALL_ARGUMENT_REGISTER, argumentCount, returnType.wirType, out callsite))
+				return { 0, false };
+			emitter.emit(makeWirABC(CALL_I, value.registerIndex, value.registerIndex, (byte)callsite.raw()));
+			value.type = returnType;
 			continue;
 		}
 		if (matchC99Text(cursor, "."))
@@ -1850,11 +2587,26 @@ WirC99ExpressionResult parseC99Postfix(WirC99Cursor* cursor, WirEmitter* emitter
 			WirC99FieldSymbol field;
 			if (fieldName.length == 0 || !findC99Field(cursor, value.type.wirType, fieldName, out field))
 				return { 0, c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering member access") };
-			emitter.emit(makeWirABC(ADDR_FIELD, value.registerIndex, value.registerIndex, (byte)field.field.raw()));
-			emitC99LoadMember(cursor, emitter, value.registerIndex, value.registerIndex, field);
-			value.type = field.type;
-			continue;
-		}
+			emitter.emit(makeWirABC(MOV, 62, value.registerIndex, 0));
+			emitter.emit(makeWirABC(ADDR_FIELD, 62, 62, (byte)field.field.raw()));
+			if (matchC99Text(cursor, "++"))
+			{
+				emitC99LoadMember(cursor, emitter, value.registerIndex, 62, field);
+				emitC99StoreIncrementedMemberValue(cursor, emitter, 62, field, value.registerIndex, 1);
+				value.type = field.type;
+				continue;
+			}
+			if (matchC99Text(cursor, "--"))
+			{
+				emitC99LoadMember(cursor, emitter, value.registerIndex, 62, field);
+				emitC99StoreIncrementedMemberValue(cursor, emitter, 62, field, value.registerIndex, -1);
+				value.type = field.type;
+				continue;
+			}
+				emitC99LoadMember(cursor, emitter, value.registerIndex, 62, field);
+				value.type = c99DecayArrayType(cursor, emitter, field.type);
+				continue;
+			}
 		if (matchC99Text(cursor, "->"))
 		{
 			const char[] fieldName = readIdentifier(cursor);
@@ -1862,11 +2614,26 @@ WirC99ExpressionResult parseC99Postfix(WirC99Cursor* cursor, WirEmitter* emitter
 			WirC99FieldSymbol field;
 			if (fieldName.length == 0 || !findC99Field(cursor, pointee.wirType, fieldName, out field))
 				return { 0, c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering pointer member access") };
-			emitter.emit(makeWirABC(ADDR_FIELD, value.registerIndex, value.registerIndex, (byte)field.field.raw()));
-			emitC99LoadMember(cursor, emitter, value.registerIndex, value.registerIndex, field);
-			value.type = field.type;
-			continue;
-		}
+			emitter.emit(makeWirABC(MOV, 62, value.registerIndex, 0));
+			emitter.emit(makeWirABC(ADDR_FIELD, 62, 62, (byte)field.field.raw()));
+			if (matchC99Text(cursor, "++"))
+			{
+				emitC99LoadMember(cursor, emitter, value.registerIndex, 62, field);
+				emitC99StoreIncrementedMemberValue(cursor, emitter, 62, field, value.registerIndex, 1);
+				value.type = field.type;
+				continue;
+			}
+			if (matchC99Text(cursor, "--"))
+			{
+				emitC99LoadMember(cursor, emitter, value.registerIndex, 62, field);
+				emitC99StoreIncrementedMemberValue(cursor, emitter, 62, field, value.registerIndex, -1);
+				value.type = field.type;
+				continue;
+			}
+				emitC99LoadMember(cursor, emitter, value.registerIndex, 62, field);
+				value.type = c99DecayArrayType(cursor, emitter, field.type);
+				continue;
+			}
 		return value;
 	}
 	return value;
@@ -1888,7 +2655,7 @@ WirC99ExpressionResult parseC99Primary(WirC99Cursor* cursor, WirEmitter* emitter
 			emitter.emit(makeWirAsBx(LDI16, 63, (short)offset));
 			emitter.emit(makeWirABC(ADD_S, target, target, 63));
 		}
-		WirC99Type charType = { C99_TYPE_CHAR, false, true, false, 0, cursor.charType };
+		WirC99Type charType = { C99_TYPE_CHAR, false, true, false, 0, cursor.charType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 };
 		return { target, true, c99PointerTo(cursor, emitter, charType) };
 	}
 	if (peekC99(cursor) == '(')
@@ -1910,8 +2677,8 @@ WirC99ExpressionResult parseC99Primary(WirC99Cursor* cursor, WirEmitter* emitter
 				if (!parseC99CallArguments(cursor, emitter, out argumentCount) || argumentCount != 1)
 					return { 0, c99SemanticError(cursor, "one alloca byte-count argument", "__builtin_alloca call", "while lowering dynamic stack allocation") };
 				ensureC99DynamicBlockMark(cursor, emitter, cursor.blockDepth);
-				emitter.emit(makeWirABC(ALLOCA_BYTES, target, 0, 0));
-				WirC99Type voidType = { C99_TYPE_VOID, false, false, false, 0, cursor.voidType };
+				emitter.emit(makeWirABC(ALLOCA_BYTES, target, C99_CALL_ARGUMENT_REGISTER, 0));
+				WirC99Type voidType = { C99_TYPE_VOID, false, false, false, 0, cursor.voidType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 };
 				return { target, true, c99PointerTo(cursor, emitter, voidType) };
 			}
 			if (identifier.compareTo("__builtin_va_start") == 0 && peekC99(cursor) == '(')
@@ -1919,21 +2686,21 @@ WirC99ExpressionResult parseC99Primary(WirC99Cursor* cursor, WirEmitter* emitter
 				if (!parseC99BuiltinVaStart(cursor))
 					return { 0, false };
 				emitter.emit(makeWirAsBx(LDI16, target, 0));
-				return { target, true, { C99_TYPE_VOID, false, false, false, 0, cursor.voidType } };
+				return { target, true, { C99_TYPE_VOID, false, false, false, 0, cursor.voidType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 } };
 			}
 			if (identifier.compareTo("__builtin_va_copy") == 0 && peekC99(cursor) == '(')
 			{
 				if (!parseC99BuiltinVaCopy(cursor))
 					return { 0, false };
 				emitter.emit(makeWirAsBx(LDI16, target, 0));
-				return { target, true, { C99_TYPE_VOID, false, false, false, 0, cursor.voidType } };
+				return { target, true, { C99_TYPE_VOID, false, false, false, 0, cursor.voidType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 } };
 			}
 			if (identifier.compareTo("__builtin_va_end") == 0 && peekC99(cursor) == '(')
 			{
 				if (!parseC99BuiltinVaEnd(cursor))
 					return { 0, false };
 				emitter.emit(makeWirAsBx(LDI16, target, 0));
-				return { target, true, { C99_TYPE_VOID, false, false, false, 0, cursor.voidType } };
+				return { target, true, { C99_TYPE_VOID, false, false, false, 0, cursor.voidType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 } };
 			}
 			if (identifier.compareTo("__builtin_va_arg") == 0 && peekC99(cursor) == '(')
 				return parseC99BuiltinVaArg(cursor, emitter, target);
@@ -1955,19 +2722,19 @@ WirC99ExpressionResult parseC99Primary(WirC99Cursor* cursor, WirEmitter* emitter
 					emitC99Increment(cursor, emitter, variable, -1);
 					return { target, true };
 				}
-				emitC99LoadVariable(emitter, variable, target);
-				WirC99Type resultType = variable.type;
-				if (variable.isArray)
-					resultType = c99PointerTo(cursor, emitter, variable.type);
-				return { target, true, resultType };
-			}
+					emitC99LoadVariable(emitter, variable, target);
+					WirC99Type resultType = variable.type;
+					if (variable.isArray)
+						resultType = c99DecayArrayType(cursor, emitter, variable.type);
+					return { target, true, resultType };
+				}
 			long enumValue = 0;
 			if (findC99EnumConstant(cursor, identifier, out enumValue))
 			{
 				if (enumValue < -32768 || enumValue > 32767)
 					return { 0, c99Error(cursor) };
 				emitter.emit(makeWirAsBx(LDI16, target, (short)enumValue));
-				return { target, true, { C99_TYPE_ENUM, false, false, false, 0, cursor.intType } };
+				return { target, true, { C99_TYPE_ENUM, false, false, false, 0, cursor.intType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 } };
 			}
 			WirFunctionId function = findC99Function(cursor, identifier);
 			if (function.raw() != 0)
@@ -1979,7 +2746,7 @@ WirC99ExpressionResult parseC99Primary(WirC99Cursor* cursor, WirEmitter* emitter
 			if (global.raw() != 0)
 			{
 				emitter.emit(makeWirABx(LOAD_GLOBAL, target, (ushort)global.raw()));
-				return { target, true, { C99_TYPE_INT, false, false, false, 0, cursor.intType } };
+				return { target, true, { C99_TYPE_INT, false, false, false, 0, cursor.intType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 } };
 			}
 			return { 0, c99Error(cursor) };
 		}
@@ -1990,8 +2757,12 @@ WirC99ExpressionResult parseC99Primary(WirC99Cursor* cursor, WirEmitter* emitter
 			emitC99LoadVariable(emitter, indirect, 23);
 			if (!parseC99CallArguments(cursor, emitter, out argumentCount))
 				return { 0, false };
-			WirC99Type returnType = c99PointeeType(cursor, emitter, indirect.type);
-			WirCallsiteId callsite = emitter.addCallsite(cursor.currentFunction, 0, argumentCount, returnType.wirType);
+			if (indirect.type.functionPointer && indirect.type.functionParameterCount != argumentCount)
+				return { 0, c99SemanticError(cursor, "matching function pointer argument count", identifier, "while lowering function pointer call") };
+			WirC99Type returnType = c99FunctionPointerReturnType(cursor, emitter, indirect.type);
+			WirCallsiteId callsite = (WirCallsiteId)0;
+			if (!addC99Callsite(cursor, emitter, C99_CALL_ARGUMENT_REGISTER, argumentCount, returnType.wirType, out callsite))
+				return { 0, false };
 			emitter.emit(makeWirABC(CALL_I, target, 23, (byte)callsite.raw()));
 			return { target, true, returnType };
 		}
@@ -2008,8 +2779,10 @@ WirC99ExpressionResult parseC99Primary(WirC99Cursor* cursor, WirEmitter* emitter
 			return { 0, c99Error(cursor) };
 		if (!validateC99CallArguments(cursor, emitter, symbol, argumentCount))
 			return { 0, false };
-		byte callsite = (byte)emitter.addCallsite(cursor.currentFunction, 0, argumentCount, symbol.returnType.wirType).raw();
-		emitter.emit(makeWirABC(CALL_D, target, (byte)function.raw(), callsite));
+		WirCallsiteId callsite = (WirCallsiteId)0;
+		if (!addC99Callsite(cursor, emitter, C99_CALL_ARGUMENT_REGISTER, argumentCount, symbol.returnType.wirType, out callsite))
+			return { 0, false };
+		emitter.emit(makeWirABC(CALL_D, target, (byte)function.raw(), (byte)callsite.raw()));
 		return { target, true, symbol.returnType };
 	}
 
@@ -2027,15 +2800,29 @@ WirC99ExpressionResult parseC99Primary(WirC99Cursor* cursor, WirEmitter* emitter
 				return { 0, c99Error(cursor) };
 			emitter.emit(makeWirAsBx(LDI16, 63, (short)offset));
 			emitter.emit(makeWirABC(ADD_S, target, target, 63));
+			}
+			emitter.emit(makeWirABC(LOAD_X, target, target, 8));
+			WirTypeId floatWirType = emitter.addPrimitiveType(F64);
+			if (floatKind == C99_TYPE_FLOAT)
+				floatWirType = emitter.addPrimitiveType(F32);
+			return { target, true, { floatKind, false, false, false, 0, floatWirType, 0, (WirTypeId)0 } };
 		}
-		emitter.emit(makeWirABC(LOAD_X, target, target, 8));
-		return { target, true, { floatKind, false, false, false, 0, floatKind == C99_TYPE_FLOAT ? emitter.addPrimitiveType(F32) : emitter.addPrimitiveType(F64) } };
-	}
 	long value = readC99Int(cursor);
-	if (cursor.offset == before || value < -32768 || value > 32767)
+	if (cursor.offset == before)
 		return { 0, c99Error(cursor) };
-	emitter.emit(makeWirAsBx(LDI16, target, (short)value));
-	return { target, true, { C99_TYPE_INT, false, false, false, 0, cursor.intType } };
+	emitC99LoadIntegerConstant(cursor, emitter, target, value);
+	return { target, true, { C99_TYPE_INT, false, false, false, 0, cursor.intType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 } };
+}
+
+void emitC99LoadIntegerConstant(WirC99Cursor* cursor, WirEmitter* emitter, byte target, long value)
+{
+	if (value >= -32768 && value <= 32767)
+	{
+		emitter.emit(makeWirAsBx(LDI16, target, (short)value));
+		return;
+	}
+	WirConstExprId expr = makeC99IntConst(emitter, cursor.intType, value);
+	emitter.emit(makeWirABx(LOAD_BC, target, (ushort)expr.raw()));
 }
 
 bool parseC99StringLiteral(WirC99Cursor* cursor, out uint offset)
@@ -2219,7 +3006,7 @@ bool parseC99TypeSpec(WirC99Cursor* cursor, WirEmitter* emitter, out WirC99Type 
 		WirC99Type typedefType;
 		nuint before = cursor.offset;
 		const char[] typedefName = readIdentifier(cursor);
-		if (typedefName.length != 0 && findC99Typedef(cursor, typedefName, out typedefType))
+		if (!sawType && typedefName.length != 0 && findC99Typedef(cursor, typedefName, out typedefType))
 		{
 			type = typedefType;
 			sawType = true;
@@ -2237,21 +3024,26 @@ bool parseC99AggregateType(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type
 	type.kind = kind;
 	type.wirType = cursor.intType;
 	const char[] tagName = readIdentifier(cursor);
-	if (tagName.length == 0)
+	bool anonymous = tagName.length == 0;
+	if (anonymous)
 		tagName = "anon";
 	skipC99Space(cursor);
 	WirC99AggregateSymbol aggregate;
-	if (!findC99Aggregate(cursor, tagName, kind, out aggregate))
+	if (anonymous || !findC99Aggregate(cursor, tagName, kind, out aggregate))
 	{
 		WirTypeId aggregateType = kind == C99_TYPE_UNION ? emitter.beginUnionType(emitter.addString(tagName)) : emitter.beginStructType(emitter.addString(tagName));
 		aggregate = { tagName, kind, aggregateType, false, (uint)cursor.fields.getLength(), 0, false };
 		cursor.aggregates.add(aggregate);
 	}
 	type.wirType = aggregate.type;
+	type.aggregateWirType = aggregate.type;
 	if (peekC99(cursor) != '{')
 		return true;
-	if (aggregate.complete)
-		return c99SemanticError(cursor, "single aggregate definition", tagName, "duplicate aggregate tag definition");
+	if (!anonymous && aggregate.complete)
+	{
+		cursor.offset++;
+		return skipC99InitializerListAfterOpenBrace(cursor);
+	}
 	cursor.offset++;
 	aggregate.firstField = (uint)cursor.fields.getLength();
 	while (true)
@@ -2286,13 +3078,14 @@ bool parseC99AggregateType(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type
 				updateC99Aggregate(cursor, aggregate);
 				return c99SemanticError(cursor, "supported flexible array member layout", field, "flexible array members are diagnosed until the object-size model is expanded");
 			}
-			long fieldCount = 0;
-			if (!parseC99ConstInt(cursor, emitter, out fieldCount) || fieldCount <= 0 || !expectChar(cursor, ']'))
-				return c99SemanticError(cursor, "positive fixed array field bound", field, "while parsing aggregate field");
-			fieldType.arrayCount = (uint)fieldCount;
-			WirConstLiteralId countLiteral = emitter.addIntLiteral(cursor.intType, fieldCount);
-			WirConstExprId countExpr = emitter.addLiteralExpr(countLiteral, cursor.intType);
-			fieldType.wirType = emitter.addArrayType(fieldType.wirType, countExpr);
+				long fieldCount = 0;
+				if (!parseC99ConstInt(cursor, emitter, out fieldCount) || fieldCount <= 0 || !expectChar(cursor, ']'))
+					return c99SemanticError(cursor, "positive fixed array field bound", field, "while parsing aggregate field");
+				fieldType.arrayCount = (uint)fieldCount;
+				fieldType.pointeeWirType = fieldType.wirType;
+				WirConstLiteralId countLiteral = emitter.addIntLiteral(cursor.intType, fieldCount);
+				WirConstExprId countExpr = emitter.addLiteralExpr(countLiteral, cursor.intType);
+				fieldType.wirType = emitter.addArrayType(fieldType.wirType, countExpr);
 		}
 		bool bitField = false;
 		byte bitWidth = 0;
@@ -2340,7 +3133,7 @@ void updateC99Aggregate(WirC99Cursor* cursor, WirC99AggregateSymbol aggregate)
 	for (nuint i = 0; i < cursor.aggregates.getLength(); i++)
 	{
 		WirC99AggregateSymbol candidate = cursor.aggregates.getItem(i);
-		if (candidate.kind == aggregate.kind && candidate.tagName.compareTo(aggregate.tagName) == 0)
+		if (candidate.type.raw() == aggregate.type.raw())
 		{
 			cursor.aggregates.setItem(i, aggregate);
 			return;
@@ -2450,6 +3243,9 @@ bool parseC99Declarator(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type ba
 			{
 				if (!parseC99FunctionParameterList(cursor, emitter, &declarator))
 					return false;
+				declarator.type.functionPointer = true;
+				declarator.type.functionParameterCount = declarator.parameterCount;
+				declarator.type.functionReturnWirType = declarator.type.pointeeWirType;
 			}
 			return true;
 		}
@@ -2462,29 +3258,41 @@ bool parseC99Declarator(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type ba
 	if (declarator.nameLength == 0)
 		return c99Error(cursor);
 	skipC99Space(cursor);
+	while (matchKeyword(cursor, "const") || matchKeyword(cursor, "volatile") || matchKeyword(cursor, "restrict"))
+	{
+	}
+	skipC99Space(cursor);
 		if (peekC99(cursor) == '[')
 		{
 			cursor.offset++;
 			long count = 0;
 			declarator.isArray = true;
-			nuint boundStart = cursor.offset;
-			if (shouldParseC99VlaBound(cursor, allowVla))
+			if (peekC99(cursor) == ']')
 			{
-				declarator.isVla = true;
-				declarator.vlaSizeRegister = 55;
-				WirC99ExpressionResult bound = parseC99Expression(cursor, emitter, declarator.vlaSizeRegister);
-				if (!bound.ok || !expectChar(cursor, ']'))
-					return false;
+				cursor.offset++;
 			}
 			else
 			{
-				cursor.offset = boundStart;
-				if (!parseC99ConstInt(cursor, emitter, out count) || count <= 0 || !expectChar(cursor, ']'))
-					return c99Error(cursor);
-				declarator.arrayCount = (uint)count;
-				WirConstExprId countExpr = makeC99IntConst(emitter, cursor.intType, count);
-				declarator.type.wirType = emitter.addArrayType(declarator.type.wirType, countExpr);
-				declarator.type.arrayCount = (uint)count;
+				nuint boundStart = cursor.offset;
+				if (shouldParseC99VlaBound(cursor, allowVla))
+				{
+					declarator.isVla = true;
+					declarator.vlaSizeRegister = 55;
+					WirC99ExpressionResult bound = parseC99Expression(cursor, emitter, declarator.vlaSizeRegister);
+					if (!bound.ok || !expectChar(cursor, ']'))
+						return false;
+				}
+				else
+				{
+					cursor.offset = boundStart;
+					if (!parseC99ConstInt(cursor, emitter, out count) || count <= 0 || !expectChar(cursor, ']'))
+						return c99Error(cursor);
+					declarator.arrayCount = (uint)count;
+						WirConstExprId countExpr = makeC99IntConst(emitter, cursor.intType, count);
+						declarator.type.pointeeWirType = declarator.type.wirType;
+						declarator.type.wirType = emitter.addArrayType(declarator.type.wirType, countExpr);
+					declarator.type.arrayCount = (uint)count;
+				}
 			}
 		}
 	skipC99Space(cursor);
@@ -2528,6 +3336,18 @@ bool parseC99FunctionParameterList(WirC99Cursor* cursor, WirEmitter* emitter, Wi
 		cursor.offset++;
 		return true;
 	}
+	nuint voidStart = cursor.offset;
+	WirC99Type voidParameterType;
+	if (parseC99TypeSpec(cursor, emitter, out voidParameterType))
+	{
+		skipC99Space(cursor);
+		if (voidParameterType.kind == C99_TYPE_VOID && voidParameterType.pointerDepth == 0 && peekC99(cursor) == ')')
+		{
+			cursor.offset++;
+			return true;
+		}
+	}
+	cursor.offset = voidStart;
 	while (true)
 	{
 		if (matchC99Text(cursor, "..."))
@@ -2538,12 +3358,17 @@ bool parseC99FunctionParameterList(WirC99Cursor* cursor, WirEmitter* emitter, Wi
 		WirC99Type parameterType;
 		if (!parseC99TypeSpec(cursor, emitter, out parameterType))
 			return false;
+		skipC99Space(cursor);
 		while (peekC99(cursor) == '*')
 		{
 			cursor.offset++;
 			parameterType.pointeeWirType = parameterType.wirType;
 			parameterType.pointerDepth++;
 			parameterType.wirType = emitter.addPointerType(parameterType.wirType);
+			while (matchKeyword(cursor, "const") || matchKeyword(cursor, "volatile") || matchKeyword(cursor, "restrict"))
+			{
+			}
+			skipC99Space(cursor);
 		}
 		skipC99Space(cursor);
 		nuint nameStart = cursor.offset;
@@ -2567,16 +3392,42 @@ bool parseC99FunctionParameterList(WirC99Cursor* cursor, WirEmitter* emitter, Wi
 	return c99Error(cursor);
 }
 
-bool parseC99GlobalInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type type, out WirConstExprId initializer)
+bool parseC99GlobalInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type type, out WirConstExprId initializer, out bool rodataBacked, out uint rodataOffset)
 {
 	initializer = makeC99ZeroConst(emitter, cursor.intType);
+	rodataBacked = false;
+	rodataOffset = 0;
 	skipC99Space(cursor);
-	if (peekC99(cursor) == '{')
-	{
-		cursor.offset++;
-		if (peekC99(cursor) == '}')
-			return expectChar(cursor, '}');
-		long firstValue = 0;
+		if (peekC99(cursor) == '{')
+		{
+			uint aggregateRodataOffset = 0;
+			if (type.arrayCount != 0 && parseC99RodataAggregateArrayInitializer(cursor, emitter, type, out aggregateRodataOffset))
+			{
+				rodataBacked = true;
+				rodataOffset = aggregateRodataOffset;
+				return true;
+			}
+			if (type.arrayCount != 0 && type.constQualified && parseC99RodataScalarArrayInitializer(cursor, emitter, type, out aggregateRodataOffset))
+			{
+				rodataBacked = true;
+				rodataOffset = aggregateRodataOffset;
+				return true;
+			}
+			if (type.arrayCount == 0 && c99AggregateHasPointerField(cursor, type) && parseC99RodataAggregateInitializer(cursor, emitter, type, out aggregateRodataOffset))
+			{
+				rodataBacked = true;
+				rodataOffset = aggregateRodataOffset;
+				return true;
+			}
+			cursor.offset++;
+			if (peekC99(cursor) == '}')
+				return expectChar(cursor, '}');
+			if (c99TypeIsAggregate(type) || type.arrayCount != 0)
+				return skipC99InitializerListAfterOpenBrace(cursor);
+			long firstValue = 0;
+			skipC99Space(cursor);
+		if (peekC99(cursor) == '(' || peekC99(cursor) == '"' || peekC99(cursor) == '\'' || peekC99(cursor) == '{')
+			return skipC99InitializerListAfterOpenBrace(cursor);
 		if (!parseC99ConstInt(cursor, emitter, out firstValue))
 			return false;
 		initializer = makeC99IntConst(emitter, type.wirType, firstValue);
@@ -2600,7 +3451,11 @@ bool parseC99GlobalInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99
 		uint offset = 0;
 		if (!parseC99StringLiteral(cursor, out offset))
 			return false;
-		_ = offset;
+		if (type.constQualified && type.kind == C99_TYPE_CHAR && type.pointerDepth == 0)
+		{
+			rodataBacked = true;
+			rodataOffset = offset;
+		}
 		initializer = makeC99ZeroConst(emitter, cursor.intType);
 		return true;
 	}
@@ -2611,65 +3466,170 @@ bool parseC99GlobalInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99
 	return true;
 }
 
+bool skipC99InitializerListAfterOpenBrace(WirC99Cursor* cursor)
+{
+	uint braceDepth = 1;
+	while (cursor.offset < cursor.source.length)
+	{
+		char ch = cursor.source[cursor.offset];
+		if (ch == '"' || ch == '\'')
+		{
+			skipC99Quoted(cursor);
+			continue;
+		}
+		if (ch == '{')
+			braceDepth++;
+		else if (ch == '}')
+		{
+			braceDepth--;
+			cursor.offset++;
+			return braceDepth == 0 || skipC99InitializerTail(cursor, braceDepth);
+		}
+		cursor.offset++;
+	}
+	return c99Error(cursor);
+}
+
+bool skipC99InitializerTail(WirC99Cursor* cursor, uint braceDepth)
+{
+	while (braceDepth != 0 && cursor.offset < cursor.source.length)
+	{
+		char ch = cursor.source[cursor.offset];
+		if (ch == '"' || ch == '\'')
+		{
+			skipC99Quoted(cursor);
+			continue;
+		}
+		if (ch == '{')
+			braceDepth++;
+		else if (ch == '}')
+			braceDepth--;
+		cursor.offset++;
+	}
+	return braceDepth == 0;
+}
+
 bool parseC99LocalDeclarationAfterType(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type type)
 {
-	WirC99Declarator declarator;
-	if (!parseC99Declarator(cursor, emitter, type, false, true, out declarator))
-		return false;
-	if (cursor.localCount >= cursor.localNames.length || cursor.nextRegister >= 63)
-		return c99Error(cursor);
-	byte registerIndex = cursor.nextRegister;
-	cursor.nextRegister++;
-	cursor.localNames[cursor.localCount] = { c99DeclaratorName(cursor, declarator) };
-	cursor.localRegisters[cursor.localCount] = registerIndex;
-	cursor.localDepths[cursor.localCount] = cursor.blockDepth;
-	cursor.localTypes[cursor.localCount] = declarator.type;
-	cursor.localArrays[cursor.localCount] = declarator.isArray;
-	cursor.localDynamic[cursor.localCount] = declarator.isVla;
-	cursor.localObjects[cursor.localCount] = (WirLocalObjectId)0;
-	cursor.localCount++;
-	if (declarator.isArray || c99TypeIsAggregate(declarator.type))
+	while (true)
 	{
-		if (declarator.isVla)
+		WirC99Declarator declarator;
+		if (!parseC99Declarator(cursor, emitter, type, false, true, out declarator))
+			return false;
+		if (cursor.localCount >= cursor.localNames.length || cursor.nextRegister >= 63)
+			return c99Error(cursor);
+		byte registerIndex = cursor.nextRegister;
+		cursor.nextRegister++;
+		cursor.localNames[cursor.localCount] = { c99DeclaratorName(cursor, declarator) };
+		cursor.localRegisters[cursor.localCount] = registerIndex;
+		cursor.localDepths[cursor.localCount] = cursor.blockDepth;
+		cursor.localTypes[cursor.localCount] = declarator.type;
+		cursor.localArrays[cursor.localCount] = declarator.isArray;
+		cursor.localDynamic[cursor.localCount] = declarator.isVla;
+		cursor.localObjects[cursor.localCount] = (WirLocalObjectId)0;
+		cursor.localCount++;
+		if (declarator.isArray || c99TypeIsAggregate(declarator.type))
 		{
-			long elementSize = c99TypeSize(type);
-			if (elementSize != 1)
+			bool initializedStringArray = false;
+			bool initializedRodataArray = false;
+			if (!declarator.isVla && declarator.isArray && declarator.type.kind == C99_TYPE_CHAR && declarator.type.pointerDepth == 0)
 			{
-				emitter.emit(makeWirAsBx(LDI16, 54, (short)elementSize));
-				emitter.emit(makeWirABC(MUL_S, declarator.vlaSizeRegister, declarator.vlaSizeRegister, 54));
+				nuint initializerStart = cursor.offset;
+				skipC99Space(cursor);
+				if (peekC99(cursor) == '=')
+				{
+					cursor.offset++;
+					skipC99Space(cursor);
+					if (peekC99(cursor) == '"')
+					{
+						uint offset = 0;
+						if (!parseC99StringLiteral(cursor, out offset))
+							return false;
+						emitter.emit(makeWirABx(ADDR_RODATA, registerIndex, 1));
+						if (offset != 0)
+						{
+							if (offset > 32767)
+								return c99Error(cursor);
+							emitter.emit(makeWirAsBx(LDI16, 63, (short)offset));
+							emitter.emit(makeWirABC(ADD_S, registerIndex, registerIndex, 63));
+						}
+						initializedStringArray = true;
+					}
+					else
+						cursor.offset = initializerStart;
+				}
 			}
-			ensureC99DynamicBlockMark(cursor, emitter, cursor.blockDepth);
-			emitter.emit(makeWirABC(ALLOCA_BYTES, registerIndex, declarator.vlaSizeRegister, 0));
-			emitter.emit(makeWirABC(LIFETIME_BEGIN, registerIndex, 0, 0));
+			if (!initializedStringArray && !declarator.isVla && declarator.isArray && c99TypeIsInteger(declarator.type))
+			{
+				uint offset = 0;
+				if (parseC99RodataArrayInitializer(cursor, emitter, declarator.type, out offset))
+				{
+					emitter.emit(makeWirABx(ADDR_RODATA, registerIndex, 1));
+					if (offset != 0)
+					{
+						if (offset > 32767)
+							return c99Error(cursor);
+						emitter.emit(makeWirAsBx(LDI16, 63, (short)offset));
+						emitter.emit(makeWirABC(ADD_S, registerIndex, registerIndex, 63));
+					}
+					initializedRodataArray = true;
+				}
+			}
+			if (initializedStringArray)
+			{
+			}
+			else if (initializedRodataArray)
+			{
+			}
+			else
+			if (declarator.isVla)
+			{
+				long elementSize = c99TypeSize(type);
+				if (elementSize != 1)
+				{
+					emitter.emit(makeWirAsBx(LDI16, 54, (short)elementSize));
+					emitter.emit(makeWirABC(MUL_S, declarator.vlaSizeRegister, declarator.vlaSizeRegister, 54));
+				}
+				ensureC99DynamicBlockMark(cursor, emitter, cursor.blockDepth);
+				emitter.emit(makeWirABC(ALLOCA_BYTES, registerIndex, declarator.vlaSizeRegister, 0));
+				emitter.emit(makeWirABC(LIFETIME_BEGIN, registerIndex, 0, 0));
+			}
+			else
+			{
+				WirLocalObjectId local = emitter.addLocalObject(cursor.currentFunction, declarator.type.wirType, 0);
+				cursor.localObjects[cursor.localCount - 1] = local;
+				emitter.emit(makeWirABx(ADDR_LOCAL, registerIndex, (ushort)local.raw()));
+				emitter.emit(makeWirABx(OBJECT_ZERO, 0, (ushort)local.raw()));
+				if (c99TypeIsAggregate(declarator.type) && !parseC99AutomaticAggregateInitializer(cursor, emitter, declarator.type, registerIndex))
+					return false;
+			}
 		}
 		else
 		{
-			WirLocalObjectId local = emitter.addLocalObject(cursor.currentFunction, declarator.type.wirType, 0);
-			cursor.localObjects[cursor.localCount - 1] = local;
-			emitter.emit(makeWirABx(ADDR_LOCAL, registerIndex, (ushort)local.raw()));
-			emitter.emit(makeWirABx(OBJECT_ZERO, 0, (ushort)local.raw()));
-			if (c99TypeIsAggregate(declarator.type) && !parseC99AutomaticAggregateInitializer(cursor, emitter, declarator.type, registerIndex))
-				return false;
+			skipC99Space(cursor);
+			if (peekC99(cursor) == '=')
+			{
+				cursor.offset++;
+				WirC99ExpressionResult value = parseC99AssignmentExpression(cursor, emitter, C99_EXPR_REGISTER);
+				if (!value.ok)
+					return false;
+				if (!c99TypesAssignable(declarator.type, value.type))
+					return c99SemanticError(cursor, "assignable initializer type", "incompatible initializer type", "while checking local initializer");
+				emitC99Convert(emitter, value.registerIndex, value.type, declarator.type);
+				emitter.emit(makeWirABC(MOV, registerIndex, value.registerIndex, 0));
+			}
+			else
+				emitter.emit(makeWirAsBx(LDI16, registerIndex, 0));
 		}
-	}
-	else
-	{
 		skipC99Space(cursor);
-		if (peekC99(cursor) == '=')
+		if (peekC99(cursor) == ',')
 		{
 			cursor.offset++;
-			WirC99ExpressionResult value = parseC99Expression(cursor, emitter, C99_EXPR_REGISTER);
-			if (!value.ok)
-				return false;
-			if (!c99TypesAssignable(declarator.type, value.type))
-				return c99SemanticError(cursor, "assignable initializer type", "incompatible initializer type", "while checking local initializer");
-			emitC99Convert(emitter, value.registerIndex, value.type, declarator.type);
-			emitter.emit(makeWirABC(MOV, registerIndex, value.registerIndex, 0));
+			continue;
 		}
-		else
-			emitter.emit(makeWirAsBx(LDI16, registerIndex, 0));
+		return expectChar(cursor, ';');
 	}
-	return expectChar(cursor, ';');
+	return false;
 }
 
 bool parseC99AutomaticAggregateInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type type, byte baseAddress)
@@ -2720,6 +3680,437 @@ bool parseC99AutomaticAggregateInitializer(WirC99Cursor* cursor, WirEmitter* emi
 			return c99Error(cursor);
 	}
 	return c99Error(cursor);
+}
+
+void restoreC99Diagnostics(WirC99Cursor* cursor, nuint diagnosticCount, nuint sourceDiagnosticCount)
+{
+	cursor.diagnostics.count = diagnosticCount;
+	cursor.sourceDiagnostics.count = sourceDiagnosticCount;
+}
+
+bool parseC99RodataArrayInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type type, out uint offset)
+{
+	_ = emitter;
+	offset = 0;
+	nuint start = cursor.offset;
+	uint rodataStart = cursor.rodataCount;
+	nuint diagnosticStart = cursor.diagnostics.count;
+	nuint sourceDiagnosticStart = cursor.sourceDiagnostics.count;
+	skipC99Space(cursor);
+	if (peekC99(cursor) != '=')
+	{
+		cursor.offset = start;
+		return false;
+	}
+	cursor.offset++;
+	skipC99Space(cursor);
+	if (peekC99(cursor) != '{')
+	{
+		cursor.offset = start;
+		return false;
+	}
+	cursor.offset++;
+	offset = cursor.rodataCount;
+	WirC99Type elementType = type;
+	elementType.arrayCount = 0;
+	long elementSize = c99FlatTypeSize(cursor, elementType);
+	if (elementSize <= 0 || elementSize > 8)
+		return c99Unsupported(cursor);
+	uint count = 0;
+	while (true)
+	{
+		skipC99Space(cursor);
+		if (peekC99(cursor) == '}')
+		{
+			cursor.offset++;
+			break;
+		}
+		if (type.arrayCount != 0 && count >= type.arrayCount)
+			return c99SemanticError(cursor, "array initializer within declared bound", "too many initializer values", "while lowering local rodata array initializer");
+		long value = 0;
+		if (!parseC99ConstInt(cursor, emitter, out value))
+		{
+			cursor.offset = start;
+			cursor.rodataCount = rodataStart;
+			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
+			return false;
+		}
+		if (!appendC99IntegerLittleEndian(cursor, value, (byte)elementSize))
+			return c99Error(cursor);
+		count++;
+		skipC99Space(cursor);
+		if (peekC99(cursor) == ',')
+		{
+			cursor.offset++;
+			continue;
+		}
+		if (peekC99(cursor) != '}')
+		{
+			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
+			return c99Error(cursor);
+		}
+	}
+	while (type.arrayCount != 0 && count < type.arrayCount)
+	{
+		if (!appendC99IntegerLittleEndian(cursor, 0, (byte)elementSize))
+			return c99Error(cursor);
+		count++;
+	}
+	return true;
+}
+
+bool parseC99RodataScalarArrayInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type type, out uint offset)
+{
+	offset = 0;
+	nuint start = cursor.offset;
+	uint rodataStart = cursor.rodataCount;
+	nuint diagnosticStart = cursor.diagnostics.count;
+	nuint sourceDiagnosticStart = cursor.sourceDiagnostics.count;
+	skipC99Space(cursor);
+	if (peekC99(cursor) != '{' || type.arrayCount == 0 || c99TypeIsAggregate(type))
+		return false;
+	cursor.offset++;
+	offset = cursor.rodataCount;
+	uint count = 0;
+	WirC99Type elementType = type;
+	elementType.arrayCount = 0;
+	while (true)
+	{
+		skipC99Space(cursor);
+		if (peekC99(cursor) == '}')
+		{
+			cursor.offset++;
+			break;
+		}
+		if (count >= type.arrayCount)
+		{
+			cursor.offset = start;
+			cursor.rodataCount = rodataStart;
+			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
+			return false;
+		}
+		long value = 0;
+		if (!parseC99ConstInt(cursor, emitter, out value))
+		{
+			cursor.offset = start;
+			cursor.rodataCount = rodataStart;
+			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
+			return false;
+		}
+		if (!appendC99IntegerLittleEndian(cursor, value, (byte)c99FlatTypeSize(cursor, elementType)))
+		{
+			cursor.offset = start;
+			cursor.rodataCount = rodataStart;
+			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
+			return false;
+		}
+		count++;
+		skipC99Space(cursor);
+		if (peekC99(cursor) == ',')
+		{
+			cursor.offset++;
+			continue;
+		}
+		if (peekC99(cursor) != '}')
+		{
+			cursor.offset = start;
+			cursor.rodataCount = rodataStart;
+			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
+			return false;
+		}
+	}
+	long elementSize = c99FlatTypeSize(cursor, elementType);
+	while (count < type.arrayCount)
+	{
+		if (!appendC99ZeroBytes(cursor, (uint)elementSize))
+		{
+			cursor.offset = start;
+			cursor.rodataCount = rodataStart;
+			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
+			return false;
+		}
+		count++;
+	}
+	return true;
+}
+
+bool parseC99RodataAggregateInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type type, out uint offset)
+{
+	offset = 0;
+	nuint start = cursor.offset;
+	uint rodataStart = cursor.rodataCount;
+	nuint diagnosticStart = cursor.diagnostics.count;
+	nuint sourceDiagnosticStart = cursor.sourceDiagnostics.count;
+	skipC99Space(cursor);
+	if (!c99TypeIsAggregate(type))
+		return false;
+	offset = cursor.rodataCount;
+	if (parseC99RodataAggregateElement(cursor, emitter, type))
+		return true;
+	cursor.offset = start;
+	cursor.rodataCount = rodataStart;
+	restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
+	return false;
+}
+
+bool parseC99RodataAggregateArrayInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type type, out uint offset)
+{
+	offset = 0;
+	nuint start = cursor.offset;
+	uint rodataStart = cursor.rodataCount;
+	nuint diagnosticStart = cursor.diagnostics.count;
+	nuint sourceDiagnosticStart = cursor.sourceDiagnostics.count;
+	skipC99Space(cursor);
+	if (peekC99(cursor) != '{')
+		return false;
+	WirC99Type elementType = type;
+	elementType.arrayCount = 0;
+	if (elementType.aggregateWirType.raw() != 0)
+		elementType.wirType = elementType.aggregateWirType;
+	if (!c99TypeIsAggregate(elementType))
+		return false;
+	cursor.offset++;
+	offset = cursor.rodataCount;
+	uint count = 0;
+	while (true)
+	{
+		skipC99Space(cursor);
+		if (peekC99(cursor) == '}')
+		{
+			cursor.offset++;
+			break;
+		}
+		if (type.arrayCount != 0 && count >= type.arrayCount)
+			return c99SemanticError(cursor, "array initializer within declared bound", "too many initializer values", "while lowering global aggregate rodata initializer");
+		if (!parseC99RodataAggregateElement(cursor, emitter, elementType))
+		{
+			cursor.offset = start;
+			cursor.rodataCount = rodataStart;
+			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
+			return false;
+		}
+		count++;
+		skipC99Space(cursor);
+		if (peekC99(cursor) == ',')
+		{
+			cursor.offset++;
+			continue;
+		}
+		if (peekC99(cursor) != '}')
+			return c99Error(cursor);
+	}
+	long elementSize = c99FlatAggregateSize(cursor, elementType);
+	while (type.arrayCount != 0 && count < type.arrayCount)
+	{
+		if (!appendC99ZeroBytes(cursor, (uint)elementSize))
+			return c99Error(cursor);
+		count++;
+	}
+	return true;
+}
+
+bool c99AggregateHasPointerField(WirC99Cursor* cursor, WirC99Type type)
+{
+	WirC99Type elementType = type;
+	elementType.arrayCount = 0;
+	if (elementType.aggregateWirType.raw() != 0)
+		elementType.wirType = elementType.aggregateWirType;
+	if (!c99TypeIsAggregate(elementType))
+		return false;
+	for (nuint fieldIndex = 0; fieldIndex < cursor.fields.getLength(); fieldIndex++)
+	{
+		WirC99FieldSymbol field = cursor.fields.getItem(fieldIndex);
+		if (field.ownerType.raw() == elementType.wirType.raw() && c99TypeIsPointer(field.type))
+			return true;
+	}
+	return false;
+}
+
+bool parseC99RodataAggregateElement(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type type)
+{
+	skipC99Space(cursor);
+	if (!expectChar(cursor, '{'))
+		return false;
+	if (type.kind == C99_TYPE_UNION)
+	{
+		uint maxSize = (uint)c99FlatAggregateSize(cursor, type);
+		bool wrote = false;
+		for (nuint fieldIndex = 0; fieldIndex < cursor.fields.getLength(); fieldIndex++)
+		{
+			WirC99FieldSymbol field = cursor.fields.getItem(fieldIndex);
+			if (field.ownerType.raw() != type.wirType.raw())
+				continue;
+			if (!parseC99RodataFieldInitializer(cursor, emitter, field.type))
+				return false;
+			uint written = (uint)c99FlatTypeSize(cursor, field.type);
+			if (written < maxSize && !appendC99ZeroBytes(cursor, maxSize - written))
+				return false;
+			wrote = true;
+			break;
+		}
+		if (!wrote && !appendC99ZeroBytes(cursor, maxSize))
+			return false;
+		skipC99Space(cursor);
+		return expectChar(cursor, '}');
+	}
+	uint written = 0;
+	uint maxSize = (uint)c99FlatAggregateSize(cursor, type);
+	for (nuint fieldIndex = 0; fieldIndex < cursor.fields.getLength(); fieldIndex++)
+	{
+		WirC99FieldSymbol field = cursor.fields.getItem(fieldIndex);
+		if (field.ownerType.raw() != type.wirType.raw())
+			continue;
+		uint fieldAlignment = (uint)c99FlatTypeAlignment(cursor, field.type);
+		uint aligned = alignC99U32(written, fieldAlignment);
+		if (aligned > written && !appendC99ZeroBytes(cursor, aligned - written))
+			return false;
+		written = aligned;
+		if (!parseC99RodataFieldInitializer(cursor, emitter, field.type))
+			return false;
+		written += (uint)c99FlatTypeSize(cursor, field.type);
+		skipC99Space(cursor);
+		if (peekC99(cursor) == ',')
+		{
+			cursor.offset++;
+			continue;
+		}
+		break;
+	}
+	if (written < maxSize && !appendC99ZeroBytes(cursor, maxSize - written))
+		return false;
+	skipC99Space(cursor);
+	return expectChar(cursor, '}');
+}
+
+bool parseC99RodataFieldInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type type)
+{
+	skipC99Space(cursor);
+	if (c99TypeIsAggregate(type))
+		return parseC99RodataAggregateElement(cursor, emitter, type);
+	nuint before = cursor.offset;
+	if (peekC99(cursor) == '(' && c99TypeIsPointer(type))
+	{
+		nuint diagnosticStart = cursor.diagnostics.count;
+		nuint sourceDiagnosticStart = cursor.sourceDiagnostics.count;
+		cursor.offset++;
+		uint depth = 1;
+		while (cursor.offset < cursor.source.length && depth != 0)
+		{
+			char ch = cursor.source[cursor.offset];
+			cursor.offset++;
+			if (ch == '(')
+				depth++;
+			else if (ch == ')')
+				depth--;
+		}
+		long castedValue = 0;
+		if (depth == 0 && parseC99ConstInt(cursor, emitter, out castedValue))
+			return appendC99IntegerLittleEndian(cursor, castedValue, 8);
+		cursor.offset = before;
+		restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
+	}
+	const char[] name = readIdentifier(cursor);
+	if (name.length != 0 && c99TypeIsPointer(type))
+	{
+		WirFunctionId function = findC99Function(cursor, name);
+		if (function.raw() != 0)
+			return appendC99IntegerLittleEndian(cursor, (long)function.raw(), 8);
+		WirC99VariableInfo global = findC99VariableInfo(cursor, name);
+		if (global.found && global.isGlobal && global.rodataBacked)
+			return appendC99IntegerLittleEndian(cursor, ((long)1 << 32) + (long)global.rodataOffset, 8);
+		cursor.offset = before;
+	}
+	else
+		cursor.offset = before;
+	long value = 0;
+	if (!parseC99ConstInt(cursor, emitter, out value))
+		return false;
+	return appendC99IntegerLittleEndian(cursor, value, (byte)c99FlatTypeSize(cursor, type));
+}
+
+bool appendC99ZeroBytes(WirC99Cursor* cursor, uint count)
+{
+	for (uint i = 0; i < count; i++)
+	{
+		if (cursor.rodataCount >= cursor.rodata.length)
+			return false;
+		cursor.rodata[cursor.rodataCount] = 0;
+		cursor.rodataCount++;
+	}
+	return true;
+}
+
+long c99FlatAggregateSize(WirC99Cursor* cursor, WirC99Type type)
+{
+	if (type.kind == C99_TYPE_UNION)
+	{
+		long size = 0;
+		long maxAlign = 1;
+		for (nuint fieldIndex = 0; fieldIndex < cursor.fields.getLength(); fieldIndex++)
+		{
+			WirC99FieldSymbol field = cursor.fields.getItem(fieldIndex);
+			if (field.ownerType.raw() != type.wirType.raw())
+				continue;
+			long fieldSize = c99FlatTypeSize(cursor, field.type);
+			long alignment = c99FlatTypeAlignment(cursor, field.type);
+			if (fieldSize > size)
+				size = fieldSize;
+			if (alignment > maxAlign)
+				maxAlign = alignment;
+		}
+		return (long)alignC99U32((uint)size, (uint)maxAlign);
+	}
+	long offset = 0;
+	long maxAlign = 1;
+	for (nuint fieldIndex = 0; fieldIndex < cursor.fields.getLength(); fieldIndex++)
+	{
+		WirC99FieldSymbol field = cursor.fields.getItem(fieldIndex);
+		if (field.ownerType.raw() != type.wirType.raw())
+			continue;
+		long alignment = c99FlatTypeAlignment(cursor, field.type);
+		offset = (long)alignC99U32((uint)offset, (uint)alignment);
+		offset += c99FlatTypeSize(cursor, field.type);
+		if (alignment > maxAlign)
+			maxAlign = alignment;
+	}
+	return (long)alignC99U32((uint)offset, (uint)maxAlign);
+}
+
+long c99FlatTypeSize(WirC99Cursor* cursor, WirC99Type type)
+{
+	if (type.arrayCount != 0)
+	{
+		uint count = type.arrayCount;
+		type.arrayCount = 0;
+		return (long)count * c99FlatTypeSize(cursor, type);
+	}
+	if (c99TypeIsAggregate(type) && type.aggregateWirType.raw() != 0)
+		type.wirType = type.aggregateWirType;
+	else if (c99TypeIsAggregate(type) && type.pointeeWirType.raw() != 0)
+		type.wirType = type.pointeeWirType;
+	if (c99TypeIsAggregate(type))
+		return c99FlatAggregateSize(cursor, type);
+	return c99TypeSize(type);
+}
+
+long c99FlatTypeAlignment(WirC99Cursor* cursor, WirC99Type type)
+{
+	long size = c99FlatTypeSize(cursor, type);
+	if (size > 8)
+		return 8;
+	if (size <= 0)
+		return 1;
+	return size;
+}
+
+uint alignC99U32(uint value, uint alignment)
+{
+	if (alignment <= 1)
+		return value;
+	uint remainder = value % alignment;
+	if (remainder == 0)
+		return value;
+	return value + alignment - remainder;
 }
 
 bool findC99FieldByIndex(WirC99Cursor* cursor, WirTypeId ownerType, byte fieldIndex, out WirC99FieldSymbol field)
@@ -2824,8 +4215,82 @@ WirConstExprId makeC99IntConst(WirEmitter* emitter, WirTypeId type, long value)
 
 bool parseC99ConstInt(WirC99Cursor* cursor, WirEmitter* emitter, out long value)
 {
+	return parseC99ConstAdd(cursor, emitter, out value);
+}
+
+bool parseC99ConstAdd(WirC99Cursor* cursor, WirEmitter* emitter, out long value)
+{
+	if (!parseC99ConstMul(cursor, emitter, out value))
+		return false;
+	while (true)
+	{
+		if (matchC99BinaryOperatorText(cursor, "+"))
+		{
+			long right = 0;
+			if (!parseC99ConstMul(cursor, emitter, out right))
+				return false;
+			value += right;
+			continue;
+		}
+		if (matchC99BinaryOperatorText(cursor, "-"))
+		{
+			long right = 0;
+			if (!parseC99ConstMul(cursor, emitter, out right))
+				return false;
+			value -= right;
+			continue;
+		}
+		return true;
+	}
+	return true;
+}
+
+bool parseC99ConstMul(WirC99Cursor* cursor, WirEmitter* emitter, out long value)
+{
+	if (!parseC99ConstPrimary(cursor, emitter, out value))
+		return false;
+	while (true)
+	{
+		if (matchC99BinaryOperatorText(cursor, "*"))
+		{
+			long right = 0;
+			if (!parseC99ConstPrimary(cursor, emitter, out right))
+				return false;
+			value *= right;
+			continue;
+		}
+		if (matchC99BinaryOperatorText(cursor, "/"))
+		{
+			long right = 0;
+			if (!parseC99ConstPrimary(cursor, emitter, out right) || right == 0)
+				return false;
+			value /= right;
+			continue;
+		}
+		if (matchC99BinaryOperatorText(cursor, "%"))
+		{
+			long right = 0;
+			if (!parseC99ConstPrimary(cursor, emitter, out right) || right == 0)
+				return false;
+			value %= right;
+			continue;
+		}
+		return true;
+	}
+	return true;
+}
+
+bool parseC99ConstPrimary(WirC99Cursor* cursor, WirEmitter* emitter, out long value)
+{
 	value = 0;
 	skipC99Space(cursor);
+	if (peekC99(cursor) == '(')
+	{
+		cursor.offset++;
+		if (!parseC99ConstAdd(cursor, emitter, out value) || !expectChar(cursor, ')'))
+			return false;
+		return true;
+	}
 	if (matchKeyword(cursor, "sizeof"))
 	{
 		if (!expectChar(cursor, '('))
@@ -2863,7 +4328,7 @@ bool parseC99CallArguments(WirC99Cursor* cursor, WirEmitter* emitter, out byte a
 	{
 		if (argumentCount >= 8)
 			return c99Error(cursor);
-		byte argumentRegister = (byte)(24 + argumentCount);
+		byte argumentRegister = (byte)(C99_CALL_ARGUMENT_REGISTER + argumentCount);
 		WirC99ExpressionResult argument = parseC99AssignmentExpression(cursor, emitter, argumentRegister);
 		if (!argument.ok)
 			return false;
@@ -2875,8 +4340,6 @@ bool parseC99CallArguments(WirC99Cursor* cursor, WirEmitter* emitter, out byte a
 		if (peekC99(cursor) == ')')
 		{
 			cursor.offset++;
-			for (byte argumentIndex = 0; argumentIndex < argumentCount; argumentIndex++)
-				emitter.emit(makeWirABC(MOV, argumentIndex, (byte)(24 + argumentIndex), 0));
 			return true;
 		}
 		if (!expectChar(cursor, ','))
@@ -2998,6 +4461,33 @@ void advanceC99VaList(WirC99Cursor* cursor, const char[] name)
 	}
 }
 
+bool addC99Callsite(WirC99Cursor* cursor, WirEmitter* emitter, byte firstArgumentRegister, byte argumentCount, WirTypeId returnType, out WirCallsiteId callsite)
+{
+	callsite = (WirCallsiteId)0;
+	for (byte i = 0; i < cursor.cachedCallsiteCount; i++)
+	{
+		if (cursor.cachedCallsiteFirstRegisters[i] == firstArgumentRegister
+			&& cursor.cachedCallsiteArgumentCounts[i] == argumentCount
+			&& cursor.cachedCallsiteReturnTypes[i].raw() == returnType.raw())
+		{
+			callsite = cursor.cachedCallsites[i];
+			return true;
+		}
+	}
+	callsite = emitter.addCallsite(cursor.currentFunction, firstArgumentRegister, argumentCount, returnType);
+	if (callsite.raw() > 255)
+		return c99SemanticError(cursor, "encodable callsite id", "too many callsite shapes", "while lowering call");
+	if (cursor.cachedCallsiteCount >= cursor.cachedCallsites.length)
+		return c99SemanticError(cursor, "available callsite cache entry", "too many callsite shapes", "while lowering call");
+	byte index = cursor.cachedCallsiteCount;
+	cursor.cachedCallsites[index] = callsite;
+	cursor.cachedCallsiteFirstRegisters[index] = firstArgumentRegister;
+	cursor.cachedCallsiteArgumentCounts[index] = argumentCount;
+	cursor.cachedCallsiteReturnTypes[index] = returnType;
+	cursor.cachedCallsiteCount++;
+	return true;
+}
+
 bool validateC99CallArguments(WirC99Cursor* cursor, WirEmitter* emitter, WirC99FunctionSymbol symbol, byte argumentCount)
 {
 	if (!symbol.variadic && argumentCount != symbol.parameterCount)
@@ -3008,10 +4498,10 @@ bool validateC99CallArguments(WirC99Cursor* cursor, WirEmitter* emitter, WirC99F
 	{
 		if (!c99TypesAssignable(symbol.parameterTypes[fixedArgument], cursor.argumentTypes[fixedArgument]))
 			return c99SemanticError(cursor, "compatible function argument type", symbol.name, "while lowering call");
-		emitC99Convert(emitter, fixedArgument, cursor.argumentTypes[fixedArgument], symbol.parameterTypes[fixedArgument]);
+		emitC99Convert(emitter, (byte)(24 + fixedArgument), cursor.argumentTypes[fixedArgument], symbol.parameterTypes[fixedArgument]);
 	}
 	for (byte variadicArgument = symbol.parameterCount; variadicArgument < argumentCount; variadicArgument++)
-		emitC99DefaultArgumentPromotion(emitter, variadicArgument, &cursor.argumentTypes[variadicArgument]);
+		emitC99DefaultArgumentPromotion(emitter, (byte)(24 + variadicArgument), &cursor.argumentTypes[variadicArgument]);
 	return true;
 }
 
@@ -3077,6 +4567,8 @@ WirC99VariableInfo findC99VariableInfo(WirC99Cursor* cursor, const char[] name)
 			info.isArray = global.isArray;
 			info.global = global.id;
 			info.isGlobal = true;
+			info.rodataBacked = global.rodataBacked;
+			info.rodataOffset = global.rodataOffset;
 			info.found = true;
 			return info;
 		}
@@ -3084,10 +4576,25 @@ WirC99VariableInfo findC99VariableInfo(WirC99Cursor* cursor, const char[] name)
 	return info;
 }
 
+void emitC99RodataAddress(WirEmitter* emitter, byte target, uint offset)
+{
+	emitter.emit(makeWirABx(ADDR_RODATA, target, 1));
+	if (offset != 0)
+	{
+		emitter.emit(makeWirAsBx(LDI16, 63, (short)offset));
+		emitter.emit(makeWirABC(ADD_S, target, target, 63));
+	}
+}
+
 void emitC99LoadVariable(WirEmitter* emitter, WirC99VariableInfo variable, byte target)
 {
 	if (variable.isGlobal)
 	{
+		if (variable.rodataBacked)
+		{
+			emitC99RodataAddress(emitter, target, variable.rodataOffset);
+			return;
+		}
 		if (variable.isArray || c99TypeIsAggregate(variable.type))
 			emitter.emit(makeWirABx(ADDR_GLOBAL, target, (ushort)variable.global.raw()));
 		else if (c99TypeIsFloating(variable.type))
@@ -3109,10 +4616,12 @@ void emitC99LoadVariable(WirEmitter* emitter, WirC99VariableInfo variable, byte 
 		emitter.emit(makeWirABC(MOV, target, variable.registerIndex, 0));
 }
 
-void emitC99StoreVariable(WirEmitter* emitter, WirC99VariableInfo variable, byte source)
+void emitC99StoreVariable(WirC99Cursor* cursor, WirEmitter* emitter, WirC99VariableInfo variable, byte source)
 {
 	if (variable.isGlobal)
 	{
+		if (variable.rodataBacked)
+			return;
 		if (c99TypeIsFloating(variable.type))
 		{
 			emitter.emit(makeWirABx(ADDR_GLOBAL, 63, (ushort)variable.global.raw()));
@@ -3124,7 +4633,7 @@ void emitC99StoreVariable(WirEmitter* emitter, WirC99VariableInfo variable, byte
 	}
 	if (c99TypeIsAggregate(variable.type))
 	{
-		emitter.emit(makeWirABC(OBJECT_COPY, variable.registerIndex, source, 0));
+		emitC99CopyAggregate(cursor, emitter, variable.registerIndex, source, variable.type);
 		return;
 	}
 	emitter.emit(makeWirABC(MOV, variable.registerIndex, source, 0));
@@ -3139,8 +4648,9 @@ void emitC99LoadMember(WirC99Cursor* cursor, WirEmitter* emitter, byte target, b
 			emitter.emit(makeWirABC(MOV, target, addressRegister, 0));
 		return;
 	}
-	if (c99TypeIsFloating(field.type))
-		emitter.emit(makeWirABC(LOAD_X, target, addressRegister, (byte)c99TypeSize(field.type)));
+	ulong loadSize = c99TypeSize(field.type);
+	if (c99TypeIsFloating(field.type) || loadSize != 4)
+		emitter.emit(makeWirABC(LOAD_X, target, addressRegister, (byte)loadSize));
 	else
 		emitter.emit(makeWirABC(LOAD, target, addressRegister, 0));
 	if (field.bitField)
@@ -3151,12 +4661,19 @@ void emitC99LoadMember(WirC99Cursor* cursor, WirEmitter* emitter, byte target, b
 	}
 }
 
+void emitC99CopyAggregate(WirC99Cursor* cursor, WirEmitter* emitter, byte destinationAddress, byte sourceAddress, WirC99Type type)
+{
+	long size = c99FlatTypeSize(cursor, type);
+	emitter.emit(makeWirAsBx(LDI16, 63, (short)size));
+	emitter.emit(makeWirABC(MEMCPY, destinationAddress, sourceAddress, 63));
+}
+
 void emitC99StoreMember(WirC99Cursor* cursor, WirEmitter* emitter, byte addressRegister, WirC99FieldSymbol field, byte source)
 {
 	_ = cursor;
 	if (c99TypeIsAggregate(field.type) || field.type.arrayCount != 0)
 	{
-		emitter.emit(makeWirABC(OBJECT_COPY, addressRegister, source, 0));
+		emitC99CopyAggregate(cursor, emitter, addressRegister, source, field.type);
 		return;
 	}
 	byte storeSource = source;
@@ -3167,36 +4684,155 @@ void emitC99StoreMember(WirC99Cursor* cursor, WirEmitter* emitter, byte addressR
 		emitter.emit(makeWirABC(AND, 62, source, 63));
 		storeSource = 62;
 	}
-	if (c99TypeIsFloating(field.type))
-		emitter.emit(makeWirABC(STORE_X, addressRegister, storeSource, (byte)c99TypeSize(field.type)));
+	ulong storeSize = c99TypeSize(field.type);
+	if (c99TypeIsFloating(field.type) || storeSize != 4)
+		emitter.emit(makeWirABC(STORE_X, addressRegister, storeSource, (byte)storeSize));
 	else
 		emitter.emit(makeWirABC(STORE, addressRegister, storeSource, 0));
 }
 
 void emitC99Increment(WirC99Cursor* cursor, WirEmitter* emitter, WirC99VariableInfo variable, int amount)
 {
-	_ = cursor;
+	long step = amount;
+	if (c99TypeIsPointer(variable.type))
+		step *= c99PointeeSize(variable.type);
 	emitC99LoadVariable(emitter, variable, 60);
-	emitter.emit(makeWirAsBx(LDI16, 61, (short)amount));
+	emitter.emit(makeWirAsBx(LDI16, 61, (short)step));
 	emitter.emit(makeWirABC(ADD_S, 60, 60, 61));
-	emitC99StoreVariable(emitter, variable, 60);
+	emitC99StoreVariable(cursor, emitter, variable, 60);
 }
 
-WirC99ExpressionResult parseC99PrefixIncrement(WirC99Cursor* cursor, WirEmitter* emitter, byte target, int amount)
+void emitC99IncrementMember(WirC99Cursor* cursor, WirEmitter* emitter, byte addressRegister, WirC99FieldSymbol field, int amount)
 {
-	const char[] name = readIdentifier(cursor);
-	if (name.length == 0)
-		return { 0, c99Error(cursor) };
-	WirC99VariableInfo variable = findC99VariableInfo(cursor, name);
-	if (!variable.found)
-		return { 0, c99Error(cursor) };
-	emitC99Increment(cursor, emitter, variable, amount);
-	emitC99LoadVariable(emitter, variable, target);
-	return { target, true };
+	long step = amount;
+	if (c99TypeIsPointer(field.type))
+		step *= c99PointeeSize(field.type);
+	emitC99LoadMember(cursor, emitter, 60, addressRegister, field);
+	emitter.emit(makeWirAsBx(LDI16, 61, (short)step));
+	emitter.emit(makeWirABC(ADD_S, 60, 60, 61));
+	emitC99StoreMember(cursor, emitter, addressRegister, field, 60);
 }
+
+void emitC99StoreIncrementedMemberValue(WirC99Cursor* cursor, WirEmitter* emitter, byte addressRegister, WirC99FieldSymbol field, byte loadedValueRegister, int amount)
+{
+	long step = amount;
+	if (c99TypeIsPointer(field.type))
+		step *= c99PointeeSize(field.type);
+	emitter.emit(makeWirABC(MOV, 60, loadedValueRegister, 0));
+	emitter.emit(makeWirAsBx(LDI16, 61, (short)step));
+	emitter.emit(makeWirABC(ADD_S, 60, 60, 61));
+	emitC99StoreMember(cursor, emitter, addressRegister, field, 60);
+}
+
+	WirC99ExpressionResult parseC99PrefixIncrement(WirC99Cursor* cursor, WirEmitter* emitter, byte target, int amount)
+	{
+		skipC99Space(cursor);
+		if (matchC99Text(cursor, "("))
+		{
+			WirC99ExpressionResult value = parseC99PrefixIncrement(cursor, emitter, target, amount);
+			if (!value.ok || !expectChar(cursor, ')'))
+				return { 0, false };
+			return value;
+		}
+		const char[] name = readIdentifier(cursor);
+		if (name.length == 0)
+			return { 0, c99Error(cursor) };
+		WirC99VariableInfo variable = findC99VariableInfo(cursor, name);
+		if (!variable.found)
+			return { 0, c99Error(cursor) };
+		if (matchC99Text(cursor, "["))
+		{
+			byte addressRegister = 58;
+			emitC99LoadVariable(emitter, variable, addressRegister);
+			WirC99ExpressionResult index = parseC99Expression(cursor, emitter, 59);
+			if (!index.ok || !expectChar(cursor, ']'))
+				return { 0, false };
+			WirC99Type elementType = c99TypeIsPointer(variable.type) ? c99PointeeType(cursor, emitter, variable.type) : variable.type;
+			elementType.arrayCount = 0;
+			long elementSize = c99FlatTypeSize(cursor, elementType);
+			if (elementSize != 1)
+			{
+				emitter.emit(makeWirAsBx(LDI16, 63, (short)elementSize));
+				emitter.emit(makeWirABC(MUL_S, index.registerIndex, index.registerIndex, 63));
+			}
+			emitter.emit(makeWirABC(ADD_S, addressRegister, addressRegister, index.registerIndex));
+			if (c99TypeIsFloating(elementType) || elementSize != 8)
+				emitter.emit(makeWirABC(LOAD_X, target, addressRegister, (byte)elementSize));
+			else
+				emitter.emit(makeWirABC(LOAD, target, addressRegister, 0));
+			long step = amount;
+			if (c99TypeIsPointer(elementType))
+				step *= c99PointeeSize(elementType);
+			emitter.emit(makeWirAsBx(LDI16, 63, (short)step));
+			emitter.emit(makeWirABC(ADD_S, target, target, 63));
+			if (c99TypeIsFloating(elementType) || elementSize != 8)
+				emitter.emit(makeWirABC(STORE_X, addressRegister, target, (byte)elementSize));
+			else
+				emitter.emit(makeWirABC(STORE, addressRegister, target, 0));
+			return { target, true, elementType };
+		}
+		if (matchC99Text(cursor, "->"))
+		{
+			const char[] fieldName = readIdentifier(cursor);
+			WirC99Type pointee = c99PointeeType(cursor, emitter, variable.type);
+			WirC99FieldSymbol field;
+			if (fieldName.length == 0 || !findC99Field(cursor, pointee.wirType, fieldName, out field))
+				return { 0, c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering prefix pointer member increment") };
+			byte addressRegister = 58;
+			emitC99LoadVariable(emitter, variable, addressRegister);
+			emitter.emit(makeWirABC(ADDR_FIELD, addressRegister, addressRegister, (byte)field.field.raw()));
+			while (matchC99Text(cursor, "->"))
+			{
+				if (!c99TypeIsPointer(field.type))
+					return { 0, c99SemanticError(cursor, "pointer member field", fieldName, "while lowering chained prefix pointer member increment") };
+				emitC99LoadMember(cursor, emitter, addressRegister, addressRegister, field);
+				const char[] nestedFieldName = readIdentifier(cursor);
+				WirC99Type nestedPointee = c99PointeeType(cursor, emitter, field.type);
+				if (nestedFieldName.length == 0 || !findC99Field(cursor, nestedPointee.wirType, nestedFieldName, out field))
+					return { 0, c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering chained prefix pointer member increment") };
+				emitter.emit(makeWirABC(ADDR_FIELD, addressRegister, addressRegister, (byte)field.field.raw()));
+			}
+			while (matchC99Text(cursor, "."))
+			{
+				if (!c99TypeIsAggregate(field.type))
+					return { 0, c99SemanticError(cursor, "aggregate member field", fieldName, "while lowering nested prefix pointer member increment") };
+				const char[] nestedFieldName = readIdentifier(cursor);
+				if (nestedFieldName.length == 0 || !findC99Field(cursor, field.type.wirType, nestedFieldName, out field))
+					return { 0, c99SemanticError(cursor, "known aggregate field", nestedFieldName, "while lowering nested prefix pointer member increment") };
+				emitter.emit(makeWirABC(ADDR_FIELD, addressRegister, addressRegister, (byte)field.field.raw()));
+			}
+			emitC99IncrementMember(cursor, emitter, addressRegister, field, amount);
+			emitC99LoadMember(cursor, emitter, target, addressRegister, field);
+			return { target, true, field.type };
+		}
+		if (matchC99Text(cursor, "."))
+		{
+			const char[] fieldName = readIdentifier(cursor);
+			WirC99FieldSymbol field;
+			if (fieldName.length == 0 || !findC99Field(cursor, variable.type.wirType, fieldName, out field))
+				return { 0, c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering prefix member increment") };
+			byte addressRegister = 58;
+			emitC99LoadVariable(emitter, variable, addressRegister);
+			emitter.emit(makeWirABC(ADDR_FIELD, addressRegister, addressRegister, (byte)field.field.raw()));
+			emitC99IncrementMember(cursor, emitter, addressRegister, field, amount);
+			emitC99LoadMember(cursor, emitter, target, addressRegister, field);
+			return { target, true, field.type };
+		}
+		emitC99Increment(cursor, emitter, variable, amount);
+		emitC99LoadVariable(emitter, variable, target);
+		return { target, true, variable.type };
+	}
 
 WirC99ExpressionResult parseC99AddressOf(WirC99Cursor* cursor, WirEmitter* emitter, byte target)
 {
+	skipC99Space(cursor);
+	if (matchC99Text(cursor, "("))
+	{
+		WirC99ExpressionResult value = parseC99AddressOf(cursor, emitter, target);
+		if (!value.ok || !expectChar(cursor, ')'))
+			return { 0, false };
+		return value;
+	}
 	const char[] name = readIdentifier(cursor);
 	if (name.length == 0)
 		return { 0, c99Error(cursor) };
@@ -3209,9 +4845,60 @@ WirC99ExpressionResult parseC99AddressOf(WirC99Cursor* cursor, WirEmitter* emitt
 	WirC99VariableInfo variable = findC99VariableInfo(cursor, name);
 	if (!variable.found)
 		return { 0, c99Error(cursor) };
+	if (matchC99Text(cursor, "->"))
+	{
+		const char[] fieldName = readIdentifier(cursor);
+		WirC99Type pointee = c99PointeeType(cursor, emitter, variable.type);
+		WirC99FieldSymbol field;
+		if (fieldName.length == 0 || !findC99Field(cursor, pointee.wirType, fieldName, out field))
+			return { 0, c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering pointer member address") };
+		emitC99LoadVariable(emitter, variable, target);
+		emitter.emit(makeWirABC(ADDR_FIELD, target, target, (byte)field.field.raw()));
+		WirC99Type addressType = field.type;
+		if (matchC99Text(cursor, "["))
+		{
+			if (c99TypeIsPointer(field.type))
+			{
+				emitC99LoadMember(cursor, emitter, target, target, field);
+				addressType = c99PointeeType(cursor, emitter, field.type);
+			}
+			else if (field.type.arrayCount != 0)
+			{
+				addressType = field.type;
+				addressType.arrayCount = 0;
+			}
+			else
+				return { 0, c99SemanticError(cursor, "indexable field", fieldName, "while lowering indexed member address") };
+			WirC99ExpressionResult index = parseC99Expression(cursor, emitter, (byte)(target + 1));
+			if (!index.ok || !expectChar(cursor, ']'))
+				return { 0, false };
+			long elementSize = c99FlatTypeSize(cursor, addressType);
+			if (elementSize != 1)
+			{
+				emitter.emit(makeWirAsBx(LDI16, 63, (short)elementSize));
+				emitter.emit(makeWirABC(MUL_S, index.registerIndex, index.registerIndex, 63));
+			}
+			emitter.emit(makeWirABC(ADD_S, target, target, index.registerIndex));
+			return { target, true, c99PointerTo(cursor, emitter, addressType) };
+		}
+		return { target, true, c99PointerTo(cursor, emitter, field.type) };
+	}
+	if (matchC99Text(cursor, "."))
+	{
+		const char[] fieldName = readIdentifier(cursor);
+		WirC99FieldSymbol field;
+		if (fieldName.length == 0 || !findC99Field(cursor, variable.type.wirType, fieldName, out field))
+			return { 0, c99SemanticError(cursor, "known aggregate field", fieldName, "while lowering member address") };
+		emitC99LoadVariable(emitter, variable, target);
+		emitter.emit(makeWirABC(ADDR_FIELD, target, target, (byte)field.field.raw()));
+		return { target, true, c99PointerTo(cursor, emitter, field.type) };
+	}
 	if (variable.isGlobal)
 	{
-		emitter.emit(makeWirABx(ADDR_GLOBAL, target, (ushort)variable.global.raw()));
+		if (variable.rodataBacked)
+			emitC99RodataAddress(emitter, target, variable.rodataOffset);
+		else
+			emitter.emit(makeWirABx(ADDR_GLOBAL, target, (ushort)variable.global.raw()));
 		return { target, true, c99PointerTo(cursor, emitter, variable.type) };
 	}
 	if (variable.isArray)
@@ -3264,6 +4951,36 @@ bool findC99FunctionSymbol(WirC99Cursor* cursor, WirFunctionId function, out Wir
 		}
 	}
 	return false;
+}
+
+bool findC99FunctionSymbolByName(WirC99Cursor* cursor, const char[] name, out WirC99FunctionSymbol symbol)
+{
+	symbol = default;
+	for (nuint i = 0; i < cursor.functions.getLength(); i++)
+	{
+		WirC99FunctionSymbol candidate = cursor.functions.getItem(i);
+		if (candidate.name.compareTo(name) == 0)
+		{
+			symbol = candidate;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool emitC99RequestedExports(WirC99Cursor* cursor, WirEmitter* emitter, const WirC99Text[] exportNames)
+{
+	for (nuint i = 0; i < exportNames.length; i++)
+	{
+		const char[] name = exportNames[i].value;
+		if (name.length == 0)
+			continue;
+		WirC99FunctionSymbol symbol;
+		if (!findC99FunctionSymbolByName(cursor, name, out symbol) || !symbol.defined || symbol.imported)
+			return c99SemanticError(cursor, "defined C function export", name, "while exporting C99 function");
+		emitter.addFunctionExport(emitter.addString(name), symbol.id);
+	}
+	return true;
 }
 
 void addC99Function(WirC99Cursor* cursor, WirEmitter* emitter, const char[] name, WirFunctionId id, bool imported, bool defined, WirC99Declarator declarator)
@@ -3320,7 +5037,7 @@ void setC99EmitterFunctionSignature(WirEmitter* emitter, WirFunctionId function,
 WirC99Declarator makeC99ImplicitFunctionDeclarator(WirC99Cursor* cursor, byte argumentCount)
 {
 	WirC99Declarator declarator = default;
-	declarator.type = { C99_TYPE_INT, false, false, false, 0, cursor.intType };
+	declarator.type = { C99_TYPE_INT, false, false, false, 0, cursor.intType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 };
 	declarator.isFunction = true;
 	declarator.parameterCount = argumentCount;
 	for (byte parameter = 0; parameter < argumentCount; parameter++)
@@ -3344,10 +5061,23 @@ bool c99FunctionTypesCompatible(WirC99FunctionSymbol symbol, WirC99Declarator de
 
 bool c99TypesCompatible(WirC99Type left, WirC99Type right)
 {
-	return left.kind == right.kind
-		&& left.unsignedType == right.unsignedType
-		&& left.pointerDepth == right.pointerDepth
-		&& left.wirType.raw() == right.wirType.raw();
+	if (left.kind != right.kind || left.unsignedType != right.unsignedType || left.pointerDepth != right.pointerDepth || left.arrayCount != right.arrayCount)
+		return false;
+	if (left.functionPointer != right.functionPointer)
+		return false;
+	if (left.functionPointer && (left.functionParameterCount != right.functionParameterCount || left.functionReturnWirType.raw() != right.functionReturnWirType.raw()))
+		return false;
+	if (left.pointerDepth != 0)
+	{
+		if ((left.kind == C99_TYPE_STRUCT || left.kind == C99_TYPE_UNION) && left.aggregateWirType.raw() != 0 && right.aggregateWirType.raw() != 0)
+			return left.aggregateWirType.raw() == right.aggregateWirType.raw();
+		if ((left.kind == C99_TYPE_STRUCT || left.kind == C99_TYPE_UNION) && left.pointeeWirType.raw() != 0 && right.pointeeWirType.raw() != 0)
+			return left.pointeeWirType.raw() == right.pointeeWirType.raw();
+		return true;
+	}
+	if (left.kind == C99_TYPE_STRUCT || left.kind == C99_TYPE_UNION)
+		return left.wirType.raw() == right.wirType.raw();
+	return true;
 }
 
 internal bool c99TypesAssignable(WirC99Type destination, WirC99Type source)
@@ -3362,6 +5092,8 @@ internal bool c99TypesAssignable(WirC99Type destination, WirC99Type source)
 		return true;
 	if (c99TypeIsPointer(destination) && c99TypeIsPointer(source))
 		return true;
+	if (c99TypeIsPointer(destination) && c99TypeIsInteger(source))
+		return true;
 	return false;
 }
 
@@ -3373,23 +5105,23 @@ WirC99Type functionReturnTypeC99(WirC99Cursor* cursor, WirFunctionId function)
 		if (symbol.id.raw() == function.raw())
 			return symbol.returnType;
 	}
-	return { C99_TYPE_INT, false, false, false, 0, cursor.intType };
+	return { C99_TYPE_INT, false, false, false, 0, cursor.intType, 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 };
 }
 
 WirC99Type usualC99ArithmeticType(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type left, WirC99Type right)
 {
 	_ = cursor;
 	if (left.kind == C99_TYPE_LONG_DOUBLE || right.kind == C99_TYPE_LONG_DOUBLE)
-		return { C99_TYPE_LONG_DOUBLE, false, false, false, 0, emitter.addPrimitiveType(F64) };
+		return { C99_TYPE_LONG_DOUBLE, false, false, false, 0, emitter.addPrimitiveType(F64), 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 };
 	if (left.kind == C99_TYPE_DOUBLE || right.kind == C99_TYPE_DOUBLE)
-		return { C99_TYPE_DOUBLE, false, false, false, 0, emitter.addPrimitiveType(F64) };
+		return { C99_TYPE_DOUBLE, false, false, false, 0, emitter.addPrimitiveType(F64), 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 };
 	if (left.kind == C99_TYPE_FLOAT || right.kind == C99_TYPE_FLOAT)
-		return { C99_TYPE_FLOAT, false, false, false, 0, emitter.addPrimitiveType(F32) };
+		return { C99_TYPE_FLOAT, false, false, false, 0, emitter.addPrimitiveType(F32), 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 };
 	if (left.kind == C99_TYPE_LLONG || right.kind == C99_TYPE_LLONG)
-		return { C99_TYPE_LLONG, left.unsignedType || right.unsignedType, false, false, 0, emitter.addPrimitiveType((left.unsignedType || right.unsignedType) ? ULLONG : C_LLONG) };
+		return { C99_TYPE_LLONG, left.unsignedType || right.unsignedType, false, false, 0, emitter.addPrimitiveType((left.unsignedType || right.unsignedType) ? ULLONG : C_LLONG), 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 };
 	if (left.kind == C99_TYPE_LONG || right.kind == C99_TYPE_LONG)
-		return { C99_TYPE_LONG, left.unsignedType || right.unsignedType, false, false, 0, emitter.addPrimitiveType((left.unsignedType || right.unsignedType) ? ULONG : C_LONG) };
-	return { C99_TYPE_INT, left.unsignedType || right.unsignedType, false, false, 0, emitter.addPrimitiveType((left.unsignedType || right.unsignedType) ? UINT : C_INT) };
+		return { C99_TYPE_LONG, left.unsignedType || right.unsignedType, false, false, 0, emitter.addPrimitiveType((left.unsignedType || right.unsignedType) ? ULONG : C_LONG), 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 };
+	return { C99_TYPE_INT, left.unsignedType || right.unsignedType, false, false, 0, emitter.addPrimitiveType((left.unsignedType || right.unsignedType) ? UINT : C_INT), 0, (WirTypeId)0, (WirTypeId)0, false, 0, (WirTypeId)0 };
 }
 
 bool c99TypeIsPointer(WirC99Type type)
@@ -3498,29 +5230,61 @@ WirTypeId c99ScalarWirType(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type
 	return type.unsignedType ? emitter.addPrimitiveType(UINT) : cursor.intType;
 }
 
-WirC99Type c99PointerTo(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type elementType)
-{
-	WirC99Type pointerType = elementType;
-	pointerType.pointeeWirType = elementType.wirType;
-	pointerType.pointerDepth++;
-	pointerType.arrayCount = 0;
-	pointerType.wirType = emitter.addPointerType(elementType.wirType);
-	return pointerType;
-}
+	WirC99Type c99PointerTo(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type elementType)
+	{
+		WirC99Type pointerType = elementType;
+		if ((pointerType.kind == C99_TYPE_STRUCT || pointerType.kind == C99_TYPE_UNION) && pointerType.aggregateWirType.raw() == 0)
+			pointerType.aggregateWirType = elementType.wirType;
+		pointerType.pointeeWirType = elementType.wirType;
+		pointerType.pointerDepth++;
+		pointerType.arrayCount = 0;
+		pointerType.wirType = emitter.addPointerType(elementType.wirType);
+		pointerType.functionPointer = false;
+		pointerType.functionParameterCount = 0;
+		pointerType.functionReturnWirType = (WirTypeId)0;
+		return pointerType;
+	}
 
-WirC99Type c99PointeeType(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type pointerType)
-{
-	WirC99Type elementType = pointerType;
-	if (elementType.pointerDepth != 0)
-		elementType.pointerDepth--;
-	elementType.arrayCount = 0;
-	if (pointerType.pointeeWirType.raw() != 0)
-		elementType.wirType = pointerType.pointeeWirType;
-	else
-		elementType.wirType = c99ScalarWirType(cursor, emitter, elementType);
-	elementType.pointeeWirType = (WirTypeId)0;
-	return elementType;
-}
+	WirC99Type c99DecayArrayType(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type arrayType)
+	{
+		if (arrayType.arrayCount == 0)
+			return arrayType;
+		WirC99Type elementType = arrayType;
+		elementType.arrayCount = 0;
+		if (arrayType.pointeeWirType.raw() != 0)
+			elementType.wirType = arrayType.pointeeWirType;
+		return c99PointerTo(cursor, emitter, elementType);
+	}
+
+	WirC99Type c99PointeeType(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type pointerType)
+	{
+		WirC99Type elementType = pointerType;
+		if (elementType.pointerDepth != 0)
+			elementType.pointerDepth--;
+		elementType.arrayCount = 0;
+		if (pointerType.pointeeWirType.raw() != 0)
+			elementType.wirType = pointerType.pointeeWirType;
+		else
+			elementType.wirType = c99ScalarWirType(cursor, emitter, elementType);
+		if ((elementType.kind == C99_TYPE_STRUCT || elementType.kind == C99_TYPE_UNION) && elementType.pointerDepth == 0 && elementType.aggregateWirType.raw() != 0)
+			elementType.wirType = elementType.aggregateWirType;
+		if ((elementType.kind == C99_TYPE_STRUCT || elementType.kind == C99_TYPE_UNION) && elementType.pointerDepth == 1 && elementType.aggregateWirType.raw() != 0)
+			elementType.pointeeWirType = elementType.aggregateWirType;
+		else
+			elementType.pointeeWirType = (WirTypeId)0;
+		elementType.functionPointer = false;
+		elementType.functionParameterCount = 0;
+		elementType.functionReturnWirType = (WirTypeId)0;
+		return elementType;
+	}
+
+	WirC99Type c99FunctionPointerReturnType(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type pointerType)
+	{
+		WirC99Type returnType = c99PointeeType(cursor, emitter, pointerType);
+		if (pointerType.functionPointer && pointerType.functionReturnWirType.raw() != 0)
+			returnType.wirType = pointerType.functionReturnWirType;
+		return returnType;
+	}
 
 long c99TypeSize(WirC99Type type)
 {
@@ -3569,6 +5333,19 @@ void appendC99U64LittleEndian(WirC99Cursor* cursor, ulong value)
 		cursor.rodata[cursor.rodataCount] = (byte)(value >> (int)(i * 8));
 		cursor.rodataCount++;
 	}
+}
+
+bool appendC99IntegerLittleEndian(WirC99Cursor* cursor, long value, byte size)
+{
+	ulong bits = (ulong)value;
+	for (byte i = 0; i < size; i++)
+	{
+		if (cursor.rodataCount >= cursor.rodata.length)
+			return false;
+		cursor.rodata[cursor.rodataCount] = (byte)(bits >> (int)(i * 8));
+		cursor.rodataCount++;
+	}
+	return true;
 }
 
 bool tryParseC99FloatingLiteral(WirC99Cursor* cursor, out double value, out WirC99TypeKind kind)
@@ -3715,20 +5492,52 @@ bool isC99ImportedFunction(WirC99Cursor* cursor, WirFunctionId function)
 	return false;
 }
 
-bool addC99Global(WirC99Cursor* cursor, const char[] name, WirGlobalId id, WirC99Type type, bool isArray)
+bool addC99Global(WirC99Cursor* cursor, const char[] name, WirGlobalId id, WirC99Type type, bool isArray, bool defined, bool rodataBacked, uint rodataOffset)
 {
 	for (nuint i = 0; i < cursor.globals.getLength(); i++)
 	{
 		WirC99GlobalSymbol existing = cursor.globals.getItem(i);
-		if (existing.name.compareTo(name) == 0 && existing.defined)
+		if (existing.name.compareTo(name) != 0)
+			continue;
+		if (!c99GlobalTypesCompatible(existing.type, type))
+			return c99SemanticError(cursor, "compatible external object declaration", name, "incompatible global redeclaration");
+		if (defined && existing.defined)
 			return c99SemanticError(cursor, "single external object definition", name, "duplicate global definition");
+		if (defined)
+		{
+			existing.id = id;
+			existing.type = type;
+			existing.isArray = isArray;
+			existing.defined = true;
+			existing.rodataBacked = rodataBacked;
+			existing.rodataOffset = rodataOffset;
+			cursor.globals.setItem(i, existing);
+		}
+		return true;
 	}
-	WirC99GlobalSymbol symbol = { name, id, type, isArray, true, true };
+	WirC99GlobalSymbol symbol = { name, id, type, isArray, defined, true, rodataBacked, rodataOffset };
 	cursor.globals.add(symbol);
 	return true;
 }
 
-WirGlobalId findC99Global(WirC99Cursor* cursor, const char[] name)
+	bool c99GlobalTypesCompatible(WirC99Type existing, WirC99Type redeclared)
+	{
+		if (c99TypesCompatible(existing, redeclared))
+			return true;
+		if (existing.arrayCount == 0 && redeclared.arrayCount == 0)
+			return false;
+		WirC99Type existingElement = existing;
+		WirC99Type redeclaredElement = redeclared;
+		existingElement.arrayCount = 0;
+		redeclaredElement.arrayCount = 0;
+		if (existing.pointeeWirType.raw() != 0)
+			existingElement.wirType = existing.pointeeWirType;
+		if (redeclared.pointeeWirType.raw() != 0)
+			redeclaredElement.wirType = redeclared.pointeeWirType;
+		return c99TypesCompatible(existingElement, redeclaredElement);
+	}
+
+	WirGlobalId findC99Global(WirC99Cursor* cursor, const char[] name)
 {
 	for (nuint i = 0; i < cursor.globals.getLength(); i++)
 	{
@@ -3744,6 +5553,8 @@ bool addC99Typedef(WirC99Cursor* cursor, const char[] name, WirC99Type type)
 	WirC99Type existing;
 	if (findC99Typedef(cursor, name, out existing))
 	{
+		if ((existing.kind == C99_TYPE_STRUCT || existing.kind == C99_TYPE_UNION) && existing.kind == type.kind && existing.pointerDepth == 0 && type.pointerDepth == 0 && existing.arrayCount == 0 && type.arrayCount == 0)
+			return true;
 		if (!c99TypesCompatible(existing, type))
 			return c99SemanticError(cursor, "compatible typedef redeclaration", name, "incompatible typedef redeclaration");
 		return true;
@@ -3772,7 +5583,11 @@ bool addC99EnumConstant(WirC99Cursor* cursor, const char[] name, long value)
 {
 	long existing = 0;
 	if (findC99EnumConstant(cursor, name, out existing))
+	{
+		if (existing == value)
+			return true;
 		return c99SemanticError(cursor, "unique enum constant", name, "duplicate enum constant");
+	}
 	WirC99EnumConstantSymbol symbol = { name, value };
 	cursor.enumConstants.add(symbol);
 	return true;
@@ -3851,6 +5666,26 @@ bool matchC99Text(WirC99Cursor* cursor, const char[] text)
 	}
 	cursor.offset += text.length;
 	return true;
+}
+
+bool matchC99BinaryOperatorText(WirC99Cursor* cursor, const char[] text)
+{
+	nuint before = cursor.offset;
+	if (!matchC99Text(cursor, text))
+		return false;
+	if (cursor.offset < cursor.source.length && cursor.source[cursor.offset] == '=')
+	{
+		cursor.offset = before;
+		return false;
+	}
+	return true;
+}
+
+bool c99NextNonSpaceIs(WirC99Cursor* cursor, nuint offset, char expected)
+{
+	while (offset < cursor.source.length && (cursor.source[offset] == ' ' || cursor.source[offset] == '\t' || cursor.source[offset] == '\r' || cursor.source[offset] == '\n'))
+		offset++;
+	return offset < cursor.source.length && cursor.source[offset] == expected;
 }
 
 const char[] readIdentifier(WirC99Cursor* cursor)
