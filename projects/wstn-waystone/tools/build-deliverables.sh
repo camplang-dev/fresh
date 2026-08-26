@@ -2,6 +2,10 @@
 set -euo pipefail
 
 campc="${CAMP:-../dev/bin/campc}"
+if [[ "${campc}" == */* ]]; then
+	campc_dir="$(cd "$(dirname "${campc}")" && pwd)"
+	campc="${campc_dir}/$(basename "${campc}")"
+fi
 profile="${PROFILE:-DEBUG}"
 stamp="$(date +%Y%m%d-%H%M%S)"
 
@@ -15,14 +19,14 @@ if (( ${#stale[@]} > 0 )); then
 	done
 fi
 
-"${campc}" restore src/waystone/waystone.campbuild
-"${campc}" restore src/waystone-cli/waystone-cli.campbuild
-"${campc}" restore src/waystone-lib/waystone-lib.campbuild
+(cd src/waystone && "${campc}" restore waystone.campbuild)
+(cd src/waystone-cli && "${campc}" restore waystone-cli.campbuild)
+(cd src/waystone-lib && "${campc}" restore waystone-lib.campbuild)
 
-"${campc}" build src/waystone/waystone.campbuild
-"${campc}" build src/waystone-c99-cli/waystone-c99-cli.campbuild
-"${campc}" build src/waystone-aot-cli/waystone-aot-cli.campbuild
-"${campc}" build src/waystone-lib/waystone-lib.campbuild
+(cd src/waystone && "${campc}" build waystone.campbuild)
+(cd src/waystone-c99-cli && "${campc}" build waystone-c99-cli.campbuild)
+(cd src/waystone-aot-cli && "${campc}" build waystone-aot-cli.campbuild)
+(cd src/waystone-lib && "${campc}" build waystone-lib.campbuild)
 
 exec_dir="$(find bin -maxdepth 1 -type d -name "*_${profile}" ! -name "*_shared_${profile}" | sort | head -n 1)"
 shared_dir="$(find bin -maxdepth 1 -type d -name "*_shared_${profile}" | sort | head -n 1)"

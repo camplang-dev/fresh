@@ -118,13 +118,14 @@ Use the current development Camp compiler from the sibling `dev` checkout:
 ```
 
 Current Camp package builds consume restored cache entries, not live
-`--use-source` directories. When touching `waystone`, `waystone-cli`, or
-`waystone-lib`, run restore before build/test:
+`--use-source` directories. `packages.ini` and `cache/` belong beside the
+project's `.campbuild` file. When touching `waystone`, `waystone-cli`, or
+`waystone-lib`, run restore from the project directory before build/test:
 
 ```sh
-../dev/bin/campc restore src/waystone/waystone.campbuild
-../dev/bin/campc restore src/waystone-cli/waystone-cli.campbuild
-../dev/bin/campc restore src/waystone-lib/waystone-lib.campbuild
+(cd src/waystone && ../../../dev/bin/campc restore waystone.campbuild)
+(cd src/waystone-cli && ../../../dev/bin/campc restore waystone-cli.campbuild)
+(cd src/waystone-lib && ../../../dev/bin/campc restore waystone-lib.campbuild)
 ```
 
 Run targeted package tests while iterating, then finish meaningful stages with a
@@ -132,8 +133,10 @@ full package suite. A practical full suite command is:
 
 ```sh
 for build in src/*/*.campbuild; do
-  ../dev/bin/campc restore "$build" || exit 1
-  ../dev/bin/campc test "$build" || exit 1
+  project="$(dirname "$build")"
+  file="$(basename "$build")"
+  (cd "$project" && ../../../dev/bin/campc restore "$file") || exit 1
+  (cd "$project" && ../../../dev/bin/campc test "$file") || exit 1
 done
 ```
 
