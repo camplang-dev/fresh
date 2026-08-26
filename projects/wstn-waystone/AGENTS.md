@@ -117,28 +117,22 @@ Use the current development Camp compiler from the sibling `dev` checkout:
 ../dev/bin/campc test src/waystone-core/waystone-core.campbuild
 ```
 
+Current Camp package builds consume restored cache entries, not live
+`--use-source` directories. When touching `waystone`, `waystone-cli`, or
+`waystone-lib`, run restore before build/test:
+
+```sh
+../dev/bin/campc restore src/waystone/waystone.campbuild
+../dev/bin/campc restore src/waystone-cli/waystone-cli.campbuild
+../dev/bin/campc restore src/waystone-lib/waystone-lib.campbuild
+```
+
 Run targeted package tests while iterating, then finish meaningful stages with a
 full package suite. A practical full suite command is:
 
 ```sh
-for build in \
-  src/waystone-core/waystone-core.campbuild \
-  src/waystone-read/waystone-read.campbuild \
-  src/waystone-write/waystone-write.campbuild \
-  src/waystone-verify/waystone-verify.campbuild \
-  src/waystone-wirs/waystone-wirs.campbuild \
-  src/waystone-emit/waystone-emit.campbuild \
-  src/waystone-bind/waystone-bind.campbuild \
-  src/waystone-target-flat64/waystone-target-flat64.campbuild \
-  src/waystone-runtime/waystone-runtime.campbuild \
-  src/waystone-c99/waystone-c99.campbuild \
-  src/waystone-cli/waystone-cli.campbuild \
-  src/waystone-aot/waystone-aot.campbuild \
-  src/waystone/waystone.campbuild \
-  src/waystone-c99-cli/waystone-c99-cli.campbuild \
-  src/waystone-aot-cli/waystone-aot-cli.campbuild \
-  src/waystone-lib/waystone-lib.campbuild
-do
+for build in src/*/*.campbuild; do
+  ../dev/bin/campc restore "$build" || exit 1
   ../dev/bin/campc test "$build" || exit 1
 done
 ```

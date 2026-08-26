@@ -15,6 +15,10 @@ if (( ${#stale[@]} > 0 )); then
 	done
 fi
 
+"${campc}" restore src/waystone/waystone.campbuild
+"${campc}" restore src/waystone-cli/waystone-cli.campbuild
+"${campc}" restore src/waystone-lib/waystone-lib.campbuild
+
 "${campc}" build src/waystone/waystone.campbuild
 "${campc}" build src/waystone-c99-cli/waystone-c99-cli.campbuild
 "${campc}" build src/waystone-aot-cli/waystone-aot-cli.campbuild

@@ -15,6 +15,15 @@ Use the development Camp compiler from a sibling `dev` checkout:
 ../dev/bin/campc test src/waystone-core/waystone-core.campbuild
 ```
 
+Restore source-only package dependencies before building package-dependent
+surfaces such as the combined CLI or shared library:
+
+```sh
+../dev/bin/campc restore src/waystone/waystone.campbuild
+../dev/bin/campc restore src/waystone-cli/waystone-cli.campbuild
+../dev/bin/campc restore src/waystone-lib/waystone-lib.campbuild
+```
+
 Build all current command-line/shared-library deliverables into ignored `bin/`:
 
 ```sh
@@ -25,6 +34,7 @@ Run the full package test suite:
 
 ```sh
 for build in src/*/*.campbuild; do
+  ../dev/bin/campc restore "$build" || exit 1
   ../dev/bin/campc test "$build" || exit 1
 done
 ```
