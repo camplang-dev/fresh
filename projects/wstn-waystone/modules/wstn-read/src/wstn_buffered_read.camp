@@ -1,0 +1,217 @@
+namespace Wstn;
+
+/// Supplies immutable WIR bytes to a bounded reader.
+public abstract escaped class WirReadSource
+{
+	/// Reports the immutable source length.
+	public abstract ulong byteLength();
+
+	/// Copies an exact source range into the destination.
+	/// - offset: The source byte offset.
+	/// - destination: The buffer filled on success.
+	public abstract bool read(ulong offset, byte[] destination);
+}
+
+/// Describes a section without retaining its payload.
+public struct WirBufferedSection
+{
+	uint rawKind;
+	uint flags;
+	ulong offset;
+	ulong byteSize;
+	uint entryCount;
+	uint entrySize;
+	uint alignment;
+
+	public WirSectionKind kind() => (WirSectionKind)this.rawKind;
+}
+
+/// Reads WIR structure through bounded source windows.
+public struct WirBufferedReader
+{
+	WirReadSource* source;
+	ulong maxAddressableOffset;
+
+	/// Validates the container without loading section payloads.
+	public WirDiagnosticCode validate()
+	{
+		fixed byte[WIR_HEADER_SIZE] header = default;
+		WirDiagnosticCode headerCode = readBufferedHeader(this.source, this.maxAddressableOffset, header);
+		if (headerCode != OK)
+			return headerCode;
+		if ((bufferedU32(header, 16) & WIR_HEADER_FLAG_CONTENT_HASH_VALID) != 0
+			&& !bufferedHashMatches(this.source, header))
+			return CHECKSUM_MISMATCH;
+
+		uint sectionCount = bufferedU32(header, 36);
+		ulong directoryOffset = bufferedU64(header, 28);
+		for (uint leftIndex = 0; leftIndex < sectionCount; leftIndex++)
+		{
+			WirBufferedSection left;
+			WirDiagnosticCode leftCode = this.sectionAt(leftIndex, out left);
+			if (leftCode != OK)
+				return leftCode;
+			if (left.offset > this.maxAddressableOffset || left.byteSize > this.maxAddressableOffset - left.offset)
+				return RESOURCE_LIMIT;
+			if (!bufferedRangeFits(this.source.byteLength(), left.offset, left.byteSize))
+				return SECTION_OUT_OF_RANGE;
+			if (left.alignment > 1 && left.offset % left.alignment != 0)
+				return SECTION_ALIGNMENT_ERROR;
+
+			for (uint rightIndex = leftIndex + 1; rightIndex < sectionCount; rightIndex++)
+			{
+				WirBufferedSection right;
+				WirDiagnosticCode rightCode = this.sectionAt(rightIndex, out right);
+				if (rightCode != OK)
+					return rightCode;
+				if (bufferedRangesOverlap(left.offset, left.byteSize, right.offset, right.byteSize))
+					return SECTION_OVERLAP;
+			}
+		}
+		return OK;
+	}
+
+	/// Reads one section-directory record.
+	/// - index: The zero-based directory index.
+	/// - section: Receives the decoded descriptor.
+	public WirDiagnosticCode sectionAt(uint index, out WirBufferedSection section)
+	{
+		section = default;
+		fixed byte[WIR_HEADER_SIZE] header = default;
+		WirDiagnosticCode headerCode = readBufferedHeader(this.source, this.maxAddressableOffset, header);
+		if (headerCode != OK)
+			return headerCode;
+		uint sectionCount = bufferedU32(header, 36);
+		if (index >= sectionCount)
+			return SECTION_DIRECTORY_OUT_OF_RANGE;
+		ulong directoryOffset = bufferedU64(header, 28);
+		ulong entryOffset = directoryOffset + (ulong)index * WIR_SECTION_DIRECTORY_ENTRY_SIZE;
+		fixed byte[WIR_SECTION_DIRECTORY_ENTRY_SIZE] entry = default;
+		if (!this.source.read(entryOffset, entry))
+			return SOURCE_FAILURE;
+		section = {
+			bufferedU32(entry, 0), bufferedU32(entry, 4), bufferedU64(entry, 8), bufferedU64(entry, 16),
+			bufferedU32(entry, 24), bufferedU32(entry, 28), bufferedU32(entry, 32),
+		};
+		return OK;
+	}
+
+	/// Copies a section payload into caller-owned storage.
+	/// - section: The previously validated section descriptor.
+	/// - destination: Must be at least [section.byteSize] bytes.
+	public WirDiagnosticCode copySection(WirBufferedSection section, byte[] destination)
+	{
+		if (section.byteSize > destination.length)
+			return BUFFER_TOO_SMALL;
+		if (section.byteSize > (ulong)nuint.MAX)
+			return RESOURCE_LIMIT;
+		if (!this.source.read(section.offset, destination[..(nuint)section.byteSize]))
+			return SOURCE_FAILURE;
+		return OK;
+	}
+}
+
+/// Opens a bounded reader over an immutable source.
+/// - source: Storage retained by the caller for the reader lifetime.
+/// - maxAddressableOffset: Largest addressable source extent for the host.
+public WirBufferedReader openWirBufferedReader(WirReadSource* source, ulong maxAddressableOffset)
+{
+	return { source, maxAddressableOffset };
+}
+
+WirDiagnosticCode readBufferedHeader(WirReadSource* source, ulong maxAddressableOffset, byte[] header)
+{
+	if (source.byteLength() < WIR_HEADER_SIZE)
+		return INVALID_HEADER_SIZE;
+	if (!source.read(0, header))
+		return SOURCE_FAILURE;
+	if (header[0] != WIR_MAGIC_0 || header[1] != WIR_MAGIC_1 || header[2] != WIR_MAGIC_2 || header[3] != WIR_MAGIC_3
+		|| header[4] != WIR_MAGIC_4 || header[5] != WIR_MAGIC_5 || header[6] != WIR_MAGIC_6 || header[7] != WIR_MAGIC_7)
+		return INVALID_MAGIC;
+	if (bufferedU16(header, 8) != WIR_FORMAT_MAJOR)
+		return UNSUPPORTED_FORMAT_VERSION;
+	if (bufferedU32(header, 12) < WIR_HEADER_SIZE)
+		return INVALID_HEADER_SIZE;
+	ulong fileSize = bufferedU64(header, 20);
+	if (fileSize != source.byteLength())
+		return FILE_SIZE_MISMATCH;
+	if (fileSize > maxAddressableOffset)
+		return RESOURCE_LIMIT;
+	ulong directoryOffset = bufferedU64(header, 28);
+	ulong directorySize = (ulong)bufferedU32(header, 36) * WIR_SECTION_DIRECTORY_ENTRY_SIZE;
+	if (!bufferedRangeFits(fileSize, directoryOffset, directorySize))
+		return SECTION_DIRECTORY_OUT_OF_RANGE;
+	return OK;
+}
+
+bool bufferedRangeFits(ulong length, ulong offset, ulong size)
+{
+	return offset <= length && size <= length - offset;
+}
+
+bool bufferedRangesOverlap(ulong leftOffset, ulong leftSize, ulong rightOffset, ulong rightSize)
+{
+	if (leftSize == 0 || rightSize == 0)
+		return false;
+	if (leftSize > ulong.MAX - leftOffset || rightSize > ulong.MAX - rightOffset)
+		return true;
+	return leftOffset < rightOffset + rightSize && rightOffset < leftOffset + leftSize;
+}
+
+ushort bufferedU16(const byte[] bytes, nuint offset)
+{
+	return (ushort)((ushort)bytes[offset] | ((ushort)bytes[offset + 1] << 8));
+}
+
+uint bufferedU32(const byte[] bytes, nuint offset)
+{
+	return (uint)bytes[offset] | ((uint)bytes[offset + 1] << 8) | ((uint)bytes[offset + 2] << 16) | ((uint)bytes[offset + 3] << 24);
+}
+
+ulong bufferedU64(const byte[] bytes, nuint offset)
+{
+	return (ulong)bufferedU32(bytes, offset) | ((ulong)bufferedU32(bytes, offset + 4) << 32);
+}
+
+bool bufferedHashMatches(WirReadSource* source, const byte[] header)
+{
+	fixed uint[8] lanes = [
+		(uint)2166136261, (uint)2166136261 ^ (uint)0x9E3779B9,
+		(uint)2166136261 ^ (uint)0x85EBCA6B, (uint)2166136261 ^ (uint)0xC2B2AE35,
+		(uint)2166136261 ^ (uint)0x27D4EB2F, (uint)2166136261 ^ (uint)0x165667B1,
+		(uint)2166136261 ^ (uint)0xD3A2646C, (uint)2166136261 ^ (uint)0xFD7046C5,
+	];
+	fixed byte[256] window = default;
+	ulong sourceOffset = 0;
+	while (sourceOffset < source.byteLength())
+	{
+		nuint count = (nuint)(source.byteLength() - sourceOffset);
+		if (count > window.length)
+			count = window.length;
+		if (!source.read(sourceOffset, window[..count]))
+			return false;
+		for (nuint index = 0; index < count; index++)
+		{
+			ulong absoluteOffset = sourceOffset + index;
+			byte value = absoluteOffset >= WIR_CONTENT_HASH_OFFSET && absoluteOffset < WIR_CONTENT_HASH_OFFSET + WIR_CONTENT_HASH_SIZE
+				? (byte)0
+				: window[index];
+			for (nuint lane = 0; lane < lanes.length; lane++)
+			{
+				lanes[lane] = lanes[lane] ^ (uint)(value + (byte)lane);
+				lanes[lane] = lanes[lane] * (uint)16777619;
+			}
+		}
+		sourceOffset += count;
+	}
+	for (nuint laneIndex = 0; laneIndex < lanes.length; laneIndex++)
+	{
+		uint value = lanes[laneIndex];
+		for (nuint byteIndex = 0; byteIndex < 4; byteIndex++)
+		{
+			if (header[WIR_CONTENT_HASH_OFFSET + laneIndex * 4 + byteIndex] != (byte)((value >> (byteIndex * 8)) & (uint)0xFF))
+				return false;
+		}
+	}
+	return true;
+}
