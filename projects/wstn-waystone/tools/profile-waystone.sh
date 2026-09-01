@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-campc="${CAMP:-../dev/bin/campc}"
+campc="${CAMP:-}"
+if [[ -z "${campc}" ]]; then
+	echo "profile-waystone: set CAMP to a compatible compiler executable" >&2
+	exit 64
+fi
 mkdir -p tmp
 
 if [[ ! -x bin/waystone || ! -x bin/waystone-c99 || ! -x bin/waystone-aot ]]; then

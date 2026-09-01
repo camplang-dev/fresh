@@ -1,0 +1,15 @@
+# Beta Standard Library
+
+This is the beta-owned working copy of the standard library. Alpha remains the
+authoritative source while beta implementation is under development. Files move
+from alpha only with an entry in `../../docs/migration/beta-source-provenance.tsv`.
+
+The working copy may temporarily omit or comment declarations that cannot yet
+compile with the self-hosting compiler; every such exception is recorded in the
+same provenance/status ledger. No beta build file or source may resolve into
+alpha at build time.
+
+`src/` contains the source being migrated and `tests/` contains standard-library
+tests. Existing C source is retained as an explicitly tracked migration input;
+the B8 standard-library work eliminates it in favor of Camp implementations,
+intrinsics, and private header-faithful bindings.

@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-campc="${CAMP:-../dev/bin/campc}"
+campc="${CAMP:-}"
+if [[ -z "${campc}" ]]; then
+	echo "build-deliverables: set CAMP to a compatible compiler executable" >&2
+	exit 64
+fi
 if [[ "${campc}" == */* ]]; then
 	campc_dir="$(cd "$(dirname "${campc}")" && pwd)"
 	campc="${campc_dir}/$(basename "${campc}")"

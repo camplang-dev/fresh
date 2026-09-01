@@ -5,34 +5,34 @@ is inspired by Crossterm, but the public surface is shaped around Camp classes,
 prepared strings, explicit ownership, and simple error values.
 
 ```camp
-namespace Ext::AnsiTerm;
+namespace Ext;
 ```
 
 Typical use:
 
 ```camp
-using Ext::AnsiTerm;
+using Ext;
 ```
 
-## Terminal Entry Point
+## AnsiTerminal Entry Point
 
-Terminal operations are performed through `Terminal.Stdout`, `Terminal.Stderr`,
-or a queue created with `Terminal.createQueue()`.
+AnsiTerminal operations are performed through `AnsiTerminal.Stdout`, `AnsiTerminal.Stderr`,
+or a queue created with `AnsiTerminal.createQueue()`.
 
 ```camp
-Terminal.Stdout.Foreground = RED;
-Terminal.Stdout.BackgroundRgb = { 50, 50, 100 };
-Terminal.Stdout.moveDown();
-Terminal.Stdout.writeLine("Message here");
+AnsiTerminal.Stdout.Foreground = RED;
+AnsiTerminal.Stdout.BackgroundRgb = { 50, 50, 100 };
+AnsiTerminal.Stdout.moveDown();
+AnsiTerminal.Stdout.writeLine("Message here");
 
-Terminal* queue = Terminal.createQueue();
+AnsiTerminal* queue = AnsiTerminal.createQueue();
 try
 {
 	queue.moveUp();
 	queue.BackgroundIndex = 33;
 	queue.write("queued");
 
-	Terminal.Stdout.write(queue);
+	AnsiTerminal.Stdout.write(queue);
 }
 finally
 {
@@ -40,21 +40,21 @@ finally
 }
 ```
 
-`Terminal` is a public escaped abstract class. The concrete stdout, stderr, and
+`AnsiTerminal` is a public escaped abstract class. The concrete stdout, stderr, and
 queue implementations are package implementation details and are not public API.
 
 ```camp
-public escaped abstract class Terminal
+public escaped abstract class AnsiTerminal
 {
-	public static Terminal* getStdout();
-	public static Terminal* getStderr();
-	public static Terminal* createQueue(nuint initialCapacity = 256, within Allocator* allocator);
+	public static AnsiTerminal* getStdout();
+	public static AnsiTerminal* getStderr();
+	public static AnsiTerminal* createQueue(nuint initialCapacity = 256, within Allocator* allocator);
 
 	public virtual void destroy();
 
 	public void write(overload char value);
 	public void write(overload const char[] value);
-	public void write(overload Terminal* queue);
+	public void write(overload AnsiTerminal* queue);
 	public void writeLine(const char[] value = default);
 	public void newLine();
 }
@@ -66,10 +66,10 @@ queue; this appends the source queue's serialized bytes to the target queue.
 
 ## Errors
 
-Terminal failures throw a simple enum value:
+AnsiTerminal failures throw a simple enum value:
 
 ```camp
-public enum TerminalError: byte
+public enum AnsiTerminalError: byte
 {
 	UNKNOWN,
 	UNSUPPORTED,
@@ -84,11 +84,11 @@ There is no allocated console error object.
 
 ## Colors
 
-`Color` is the 16-color terminal palette. RGB colors use `RgbColor`, and 256
+`AnsiColor` is the 16-color terminal palette. RGB colors use `AnsiRgbColor`, and 256
 color indexed values use a plain `byte`.
 
 ```camp
-public enum Color: byte
+public enum AnsiColor: byte
 {
 	BLACK,
 	DARK_GREY,
@@ -108,7 +108,7 @@ public enum Color: byte
 	GREY,
 }
 
-public struct RgbColor
+public struct AnsiRgbColor
 {
 	byte red;
 	byte green;
@@ -116,17 +116,17 @@ public struct RgbColor
 }
 ```
 
-Terminal methods:
+AnsiTerminal methods:
 
 ```camp
-public void setForeground(Color color);
-public void setForegroundRgb(RgbColor color);
+public void setForeground(AnsiColor color);
+public void setForegroundRgb(AnsiRgbColor color);
 public void setForegroundIndex(byte index);
-public void setBackground(Color color);
-public void setBackgroundRgb(RgbColor color);
+public void setBackground(AnsiColor color);
+public void setBackgroundRgb(AnsiRgbColor color);
 public void setBackgroundIndex(byte index);
-public void setUnderline(Color color);
-public void setUnderlineRgb(RgbColor color);
+public void setUnderline(AnsiColor color);
+public void setUnderlineRgb(AnsiRgbColor color);
 public void setUnderlineIndex(byte index);
 public void resetColor();
 ```
@@ -134,9 +134,9 @@ public void resetColor();
 Property accessor syntax is supported for the setter-shaped methods:
 
 ```camp
-Terminal.Stdout.Foreground = RED;
-Terminal.Stdout.BackgroundRgb = { 1, 2, 3 };
-Terminal.Stdout.UnderlineIndex = 123;
+AnsiTerminal.Stdout.Foreground = RED;
+AnsiTerminal.Stdout.BackgroundRgb = { 1, 2, 3 };
+AnsiTerminal.Stdout.UnderlineIndex = 123;
 ```
 
 ## Attributes
@@ -167,9 +167,9 @@ public void resetStyle();
 Example:
 
 ```camp
-Terminal.Stdout.Bold = true;
-Terminal.Stdout.writeLine("bold");
-Terminal.Stdout.Bold = false;
+AnsiTerminal.Stdout.Bold = true;
+AnsiTerminal.Stdout.writeLine("bold");
+AnsiTerminal.Stdout.Bold = false;
 ```
 
 ## Cursor And Screen Control
@@ -191,16 +191,16 @@ public void hideCursor();
 public void showCursor();
 public void enableCursorBlinking();
 public void disableCursorBlinking();
-public void setCursorStyle(CursorStyle style);
+public void setCursorStyle(AnsiCursorStyle style);
 
-public void clear(ClearType clearType = ALL);
+public void clear(AnsiClearType clearType = ALL);
 public void scrollUp(ushort rows = 1);
 public void scrollDown(ushort rows = 1);
 public void setScrollRegion(ushort top, ushort bottom);
 public void resetScrollRegion();
 public void insertLines(ushort rows = 1);
 public void deleteLines(ushort rows = 1);
-public void eraseLine(ClearType clearType = CURRENT_LINE);
+public void eraseLine(AnsiClearType clearType = CURRENT_LINE);
 public void setTitle(const char[] title);
 public void enterAlternateScreen();
 public void leaveAlternateScreen();
@@ -213,45 +213,45 @@ public void endSynchronizedUpdate();
 `moveTo` and `setScrollRegion` use zero-based Camp coordinates. The ANSI
 sequences they emit are converted to the terminal's one-based coordinates.
 Scroll-region boundaries are inclusive. For example,
-`Terminal.Stdout.setScrollRegion(0, 23)` limits scrolling to rows 1 through 24
+`AnsiTerminal.Stdout.setScrollRegion(0, 23)` limits scrolling to rows 1 through 24
 in terminal coordinates.
 
 Scroll regions are sticky terminal state. If a program sets one, it should call
 `resetScrollRegion()` during cleanup, especially before leaving the alternate
 screen.
 
-## Terminal State
+## AnsiTerminal State
 
-Terminal state and size operations are static because they describe the process
+AnsiTerminal state and size operations are static because they describe the process
 terminal rather than one queued output buffer.
 
 ```camp
-public static bool Terminal.isInputTty();
-public static bool Terminal.isOutputTty();
-public static bool Terminal.isErrorTty();
-public static void Terminal.enableRawMode(thrown TerminalError error);
-public static void Terminal.disableRawMode(thrown TerminalError error);
-public static bool Terminal.isRawModeEnabled();
-public static TerminalSize Terminal.getSize(thrown TerminalError error);
-public static WindowSize Terminal.getWindowSize(thrown TerminalError error);
-public static void Terminal.setSize(ushort columns, ushort rows, thrown TerminalError error);
+public static bool AnsiTerminal.isInputTty();
+public static bool AnsiTerminal.isOutputTty();
+public static bool AnsiTerminal.isErrorTty();
+public static void AnsiTerminal.enableRawMode(thrown AnsiTerminalError error);
+public static void AnsiTerminal.disableRawMode(thrown AnsiTerminalError error);
+public static bool AnsiTerminal.isRawModeEnabled();
+public static AnsiTerminalSize AnsiTerminal.getSize(thrown AnsiTerminalError error);
+public static AnsiWindowSize AnsiTerminal.getWindowSize(thrown AnsiTerminalError error);
+public static void AnsiTerminal.setSize(ushort columns, ushort rows, thrown AnsiTerminalError error);
 ```
 
 Raw mode is process-global terminal state. Repeated enable calls are no-ops when
 raw mode is already enabled, and repeated disable calls are no-ops when it is
 not enabled.
 
-## Event Capture And Requests
+## AnsiEvent Capture And Requests
 
-Terminal request commands are written to a terminal, and responses arrive
-through `EventReader`.
+AnsiTerminal request commands are written to a terminal, and responses arrive
+through `AnsiEventReader`.
 
 ```camp
-Terminal.Stdout.requestCursorPosition();
+AnsiTerminal.Stdout.requestCursorPosition();
 
-EventReader reader = EventReader() finally delete;
-TerminalError error = default;
-Event* event = reader.readEvent(catch error);
+AnsiEventReader reader = AnsiEventReader() finally delete;
+AnsiTerminalError error = default;
+AnsiEvent* event = reader.readEvent(catch error);
 if (event != null && event.isCursorPosition())
 {
 	ushort column = event.column;
@@ -259,17 +259,17 @@ if (event != null && event.isCursorPosition())
 }
 ```
 
-EventReader owns its pending input buffer and current event storage.
+AnsiEventReader owns its pending input buffer and current event storage.
 
 ```camp
-public fixed struct EventReader
+public fixed struct AnsiEventReader
 {
-	public EventReader(nuint initialCapacity = 256, within Allocator* allocator);
-	public ~EventReader();
+	public AnsiEventReader(nuint initialCapacity = 256, within Allocator* allocator);
+	public ~AnsiEventReader();
 
-	public bool poll(TimeSpan timeout = TimeSpan.ZERO, thrown TerminalError error);
-	public scoped Event* readEvent(thrown TerminalError error);
-	public scoped Event* tryReadEvent(TimeSpan timeout = TimeSpan.ZERO, thrown TerminalError error);
+	public bool poll(TimeSpan timeout = TimeSpan.ZERO, thrown AnsiTerminalError error);
+	public scoped AnsiEvent* readEvent(thrown AnsiTerminalError error);
+	public scoped AnsiEvent* tryReadEvent(TimeSpan timeout = TimeSpan.ZERO, thrown AnsiTerminalError error);
 	public void clearPending();
 }
 ```
@@ -282,8 +282,8 @@ the next one.
 Clipboard support uses OSC 52.
 
 ```camp
-Terminal.Stdout.copyToClipboard("copied");
-Terminal.Stdout.copyToClipboard("selected", PRIMARY);
+AnsiTerminal.Stdout.copyToClipboard("copied");
+AnsiTerminal.Stdout.copyToClipboard("selected", PRIMARY);
 ```
 
 ## Prepared ANSI Helpers
@@ -298,25 +298,25 @@ static class AnsiStrings
 	public inline string RESET_ALL_ATTRIBUTES = "\x1B[0m";
 	public inline string RESET_SCROLL_REGION = "\x1B[r";
 
-	public static prep char[] foreground(overload Color color);
-	public static prep char[] foregroundRgb(RgbColor color);
+	public static prep char[] foreground(overload AnsiColor color);
+	public static prep char[] foregroundRgb(AnsiRgbColor color);
 	public static prep char[] foregroundIndex(byte index);
-	public static prep char[] background(overload Color color);
-	public static prep char[] backgroundRgb(RgbColor color);
+	public static prep char[] background(overload AnsiColor color);
+	public static prep char[] backgroundRgb(AnsiRgbColor color);
 	public static prep char[] backgroundIndex(byte index);
-	public static prep char[] underline(overload Color color);
-	public static prep char[] underlineRgb(RgbColor color);
+	public static prep char[] underline(overload AnsiColor color);
+	public static prep char[] underlineRgb(AnsiRgbColor color);
 	public static prep char[] underlineIndex(byte index);
 
 	public static prep char[] moveTo(ushort column, ushort row);
-	public static prep char[] clear(ClearType clearType = ALL);
-	public static prep char[] eraseLine(ClearType clearType = CURRENT_LINE);
+	public static prep char[] clear(AnsiClearType clearType = ALL);
+	public static prep char[] eraseLine(AnsiClearType clearType = CURRENT_LINE);
 	public static prep char[] scrollUp(ushort rows = 1);
 	public static prep char[] scrollDown(ushort rows = 1);
 	public static prep char[] setScrollRegion(ushort top, ushort bottom);
 	public static prep char[] insertLines(ushort rows = 1);
 	public static prep char[] deleteLines(ushort rows = 1);
-	public static prep char[] copyToClipboard(const char[] text, ClipboardSelection selection = CLIPBOARD);
+	public static prep char[] copyToClipboard(const char[] text, AnsiClipboardSelection selection = CLIPBOARD);
 }
 ```
 
