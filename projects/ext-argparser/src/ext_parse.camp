@@ -1,0 +1,1239 @@
+namespace Ext::ArgParser;
+
+enum ArgValueKind
+{
+	BOOL,
+	TEXT,
+	UINT,
+	REMAINDER,
+	MODE,
+}
+
+// Normalized declaration captured from each match/mode call. The parser records
+// declarations during ordinary matching, during completion, and during help
+// replay so validation and generated help can use the same callback surface.
+struct ArgDeclaration
+{
+	ArgValueKind kind;
+	bool applies;
+	ArgSyntax syntax;
+	escaped string flag;
+	escaped string longFlag;
+	escaped string name;
+	escaped string description;
+	bool required;
+	bool hidden;
+	bool multiple;
+	bool noPrefix;
+	bool endOfFlags;
+	escaped string modeName;
+	escaped string modeDescription;
+	bool modeHidden;
+	bool matched;
+	bool finalPass;
+}
+
+// Arguments inserted by ArgStep.insertArgs are processed as a stack. This gives
+// response-file style expansion predictable depth-first behavior.
+struct ArgInsertedStream
+{
+	string* elements;
+	nuint length;
+	nuint index;
+}
+
+// Parse state is owned by parseArgs and is never retained after that call
+// returns. ArgStep exposes only an opaque pointer to this context.
+struct ArgParseContext
+{
+	string[] args;
+	ArgSyntax activeSyntax;
+	bool disableAutoHelp;
+	CharWriter output;
+	CharWriter errorOutput;
+	Allocator* allocator;
+	string programName;
+	string description;
+
+	nuint index;
+	bool endOfFlags;
+	string activeMode;
+	bool hasMode;
+
+	ArgParseStatus status;
+	int exitCode;
+	bool terminal;
+	bool consumed;
+	bool clusterConsumed;
+	bool complete;
+	bool replay;
+	bool helpRequested;
+
+	string* currentElements;
+	nuint currentIndex;
+	bool currentHasValue;
+	bool currentBoolValue;
+	bool currentRemainder;
+	string[] currentRemainderValues;
+
+	List<ArgDeclaration>* declarations;
+	List<ArgInsertedStream>* streams;
+}
+
+/// Parses command-line arguments using an immediate callback surface.
+///
+/// The parser calls `body` once for each argument. The callback should call
+/// `mode` and `match` methods on the provided ArgStep to declare and match the
+/// current argument. After input is exhausted, the parser calls the callback one
+/// final time with `step.complete` set so required options and operands can be
+/// validated from the same declarations.
+///
+/// `config` may be null, in which case the parser uses AUTO syntax, automatic
+/// help, standard output for help, and standard error for diagnostics.
+public ArgParseResult parseArgs(string[] args, const ArgParseConfig* config, delegate void(ArgStep* step) body, within allocator)
+{
+	ArgParseContext context = default;
+	context.args = args;
+	context.activeSyntax = selectSyntax(config == null ? AUTO : config.syntax);
+	context.disableAutoHelp = config != null && config.disableAutoHelp;
+	if (config != null && config.output.call != null)
+		context.output = config.output;
+	else
+		context.output = Console.getWriter();
+	if (config != null && config.errorOutput.call != null)
+		context.errorOutput = config.errorOutput;
+	else
+		context.errorOutput = Console.getError();
+	context.allocator = allocator;
+	context.programName = config == null ? default : config.programName;
+	context.description = config == null ? default : config.description;
+	context.status = OK;
+	context.exitCode = 0;
+	context.declarations = new List<ArgDeclaration>() finally delete;
+	context.streams = new List<ArgInsertedStream>() finally delete;
+
+	ArgStep step = { .context = (void*)&context };
+
+	// First pass: scan real and inserted arguments, letting the callback decide
+	// which declaration consumes each token.
+	while (!context.terminal)
+	{
+		if (!loadNext(&context))
+				break;
+
+		context.consumed = false;
+		context.clusterConsumed = false;
+		context.complete = false;
+		step.complete = false;
+		body(&step);
+		cleanupRemainder(&context);
+		processInsertedArgs(&context, &step, body);
+		if (!context.consumed && !context.terminal)
+			unknownCurrent(&context);
+	}
+
+	// Completion pass: no current token exists. The callback re-declares its
+	// surface so required items and declaration-shape errors can be validated.
+	if (!context.terminal)
+	{
+		context.currentElements = default;
+		context.currentIndex = 0;
+		context.currentHasValue = false;
+		context.currentBoolValue = false;
+		context.currentRemainder = false;
+		context.currentRemainderValues = default;
+		context.consumed = false;
+		context.clusterConsumed = false;
+		context.complete = true;
+		step.complete = true;
+		body(&step);
+		cleanupRemainder(&context);
+		processInsertedArgs(&context, &step, body);
+		if (!context.terminal)
+			validateCompletion(&context);
+	}
+
+	// Help pass: replay declarations after recognizing a help token so generated
+	// help includes the user's actual mode/option declarations.
+	if (context.helpRequested && context.status == HELP_REQUESTED)
+	{
+		context.currentElements = default;
+		context.currentIndex = 0;
+		context.consumed = false;
+		context.clusterConsumed = false;
+		context.complete = false;
+		context.replay = true;
+		step.complete = false;
+		body(&step);
+		cleanupRemainder(&context);
+		processInsertedArgs(&context, &step, body);
+		writeHelp(&context);
+	}
+
+	return { .status = context.status, .exitCode = context.exitCode };
+}
+
+ArgSyntax selectSyntax(ArgSyntax syntax)
+{
+	if (syntax != AUTO)
+		return syntax;
+	if (configured(OS_WIN32))
+		return WINDOWS;
+	return GNU;
+}
+
+bool loadNext(ArgParseContext* context)
+{
+	if (context.streams.Length > 0)
+	{
+		ArgInsertedStream stream = context.streams.getItem(context.streams.Length - 1);
+		if (stream.index < stream.length)
+		{
+			context.currentElements = stream.elements;
+			context.currentIndex = stream.index;
+			stream.index++;
+			context.streams.setItem(context.streams.Length - 1, stream);
+			return true;
+		}
+		context.streams.remove(context.streams.Length - 1);
+		return loadNext(context);
+	}
+
+	if (context.index >= context.args.length)
+		return false;
+
+	// The context is stack-local to parseArgs; the escaped pointer is bounded by
+	// that call and is not retained after parsing returns.
+	context.currentElements = (escaped)context.args.elements;
+	context.currentIndex = context.index;
+	context.index++;
+	return true;
+}
+
+void setTerminal(ArgParseContext* context, ArgParseStatus status, int exitCode)
+{
+	if (context == null || context.terminal)
+		return;
+	context.status = status;
+	context.exitCode = exitCode;
+	context.terminal = true;
+	context.consumed = true;
+}
+
+string currentArg(ArgParseContext* context)
+{
+	if (context == null || context.currentElements == null)
+		return "";
+	return context.currentElements[context.currentIndex];
+}
+
+string currentToken(ArgParseContext* context)
+{
+	return currentArg(context);
+}
+
+nuint stringLength(string value)
+{
+	return value == null ? 0 : value.Length;
+}
+
+bool stringEquals(string value, const char[] text)
+{
+	return value != null && value.compareTo(text) == 0;
+}
+
+bool stringEqualsString(string left, string right)
+{
+	if (left == null || right == null)
+		return left == null && right == null;
+	return left.compareTo(right) == 0;
+}
+
+/// Returns true during the parser's final completion step.
+///
+/// Most applications do not need to call this directly; it is useful when a
+/// parser callback wants to run its own final validation after all arguments
+/// and inserted arguments have been processed.
+public bool getComplete(ArgStep* this)
+{
+	ArgParseContext* context = this == null ? null : (ArgParseContext*)this.context;
+	return context != null && context.complete;
+}
+
+/// Attempts to match the current argument as a bool option.
+///
+/// Bool options accept a present/absent value. In GNU syntax, a `noPrefix`
+/// option also accepts `--no-name` for false. Bool options may be matched more
+/// than once; each match calls the callback normally with the current value.
+public bool match(ArgStep* this, const ArgOption* option, overload out bool value)
+{
+	ArgParseContext* context = this == null ? null : (ArgParseContext*)this.context;
+	value = false;
+	if (!registerDeclaration(context, option, BOOL))
+		return false;
+	if (!canMatch(context, option, BOOL))
+		return false;
+	if (isOperand(option))
+	{
+		configError(context, "bool operands are not valid");
+		return false;
+	}
+	if (option.noPrefix && stringLength(option.longFlag) == 0)
+	{
+		configError(context, "noPrefix requires a long bool option");
+		return false;
+	}
+	bool boolValue = false;
+	const char[] optionValue = default;
+	if (!matchOption(context, option, BOOL, out boolValue, out optionValue))
+		return false;
+	value = boolValue;
+	context.consumed = true;
+	context.clusterConsumed = isGnuShortClusterMatch(context, option);
+	markMatched(context);
+	if (option.endOfFlags)
+		context.endOfFlags = true;
+	return true;
+}
+
+/// Attempts to match the current argument as a text option or operand.
+///
+/// For options, the value may be attached to the option token or supplied by the
+/// next argument. For operands, leave both `flag` and `longFlag` null in the
+/// ArgOption. The returned slice points into the argument storage supplied to
+/// parseArgs or insertArgs.
+public bool match(ArgStep* this, const ArgOption* option, overload out const char[] value)
+{
+	ArgParseContext* context = this == null ? null : (ArgParseContext*)this.context;
+	value = default;
+	if (!registerDeclaration(context, option, TEXT))
+		return false;
+	if (!canMatch(context, option, TEXT))
+		return false;
+	if (isOperand(option))
+	{
+			if (!matchOperand(context, option))
+				return false;
+			value = currentToken(context);
+			context.consumed = true;
+			if (!validateDuplicate(context, option, TEXT))
+				return false;
+			markMatched(context);
+			return true;
+	}
+	bool ignored = false;
+	const char[] optionValue = default;
+	if (!matchOption(context, option, TEXT, out ignored, out optionValue))
+		return false;
+	if (!context.currentHasValue)
+	{
+		missingValue(context, option);
+		return false;
+	}
+	value = optionValue;
+	context.consumed = true;
+	if (!validateDuplicate(context, option, TEXT))
+		return false;
+	markMatched(context);
+	if (option.endOfFlags)
+		context.endOfFlags = true;
+	return true;
+}
+
+/// Attempts to match the current argument as an unsigned integer option or operand.
+///
+/// Parsing fails with INVALID_VALUE if the matched text is not a valid uint.
+/// Repeated matches require `multiple = true`.
+public bool match(ArgStep* this, const ArgOption* option, overload out uint value)
+{
+	ArgParseContext* context = this == null ? null : (ArgParseContext*)this.context;
+	value = 0;
+	if (!registerDeclaration(context, option, UINT))
+		return false;
+	if (!canMatch(context, option, UINT))
+		return false;
+	const char[] text = default;
+	if (isOperand(option))
+	{
+		if (!matchOperand(context, option))
+			return false;
+			text = currentToken(context);
+	}
+	else
+	{
+		bool ignored = false;
+		const char[] optionValue = default;
+		if (!matchOption(context, option, UINT, out ignored, out optionValue))
+			return false;
+		if (!context.currentHasValue)
+		{
+			missingValue(context, option);
+			return false;
+		}
+		text = optionValue;
+	}
+	if (!text.tryParse(out value))
+	{
+		setError(context, INVALID_VALUE, 2, "invalid unsigned integer value");
+		return false;
+	}
+	context.consumed = true;
+	if (!validateDuplicate(context, option, UINT))
+		return false;
+	markMatched(context);
+	if (option.endOfFlags)
+		context.endOfFlags = true;
+	return true;
+}
+
+/// Attempts to capture the remaining arguments.
+///
+/// This overload consumes the current match and returns every remaining
+/// argument in one array. It can be used with `endOfFlags` for `--`-style
+/// forwarding, or with any other flag that should capture the rest of the
+/// command line. The returned array is owned by the parser and remains valid
+/// only until the current callback returns.
+public bool match(ArgStep* this, const ArgOption* option, overload out string[] value)
+{
+	ArgParseContext* context = this == null ? null : (ArgParseContext*)this.context;
+	value = default;
+	if (!registerDeclaration(context, option, REMAINDER))
+		return false;
+	if (!canMatch(context, option, REMAINDER))
+		return false;
+	if (isOperand(option))
+	{
+		if (!matchOperand(context, option))
+			return false;
+		collectRemainder(context, true, out value);
+		context.consumed = true;
+		markMatched(context);
+		return true;
+	}
+	bool ignored = false;
+	const char[] optionValue = default;
+	if (!matchOption(context, option, REMAINDER, out ignored, out optionValue))
+		return false;
+	collectRemainder(context, false, out value);
+	context.consumed = true;
+	markMatched(context);
+	if (option.endOfFlags)
+		context.endOfFlags = true;
+	return true;
+}
+
+/// Attempts to match a subcommand mode.
+///
+/// A mode is a first positional command such as `build` or `test`. Options and
+/// operands can opt into specific modes through ArgOption.modes.
+public bool mode(ArgStep* this, unscoped string name, unscoped string description, bool hidden = false)
+{
+	ArgParseContext* context = this == null ? null : (ArgParseContext*)this.context;
+	if (context == null)
+		return false;
+	registerMode(context, name, description, hidden);
+	if (context.complete || context.replay || context.consumed || context.terminal || context.hasMode)
+		return false;
+	if (currentToken(context).compareTo(name) != 0)
+		return false;
+	context.activeMode = name;
+	context.hasMode = true;
+	context.consumed = true;
+	markMatched(context);
+	return true;
+}
+
+/// Inserts arguments at the current parse position and parses them immediately.
+///
+/// This is intended for response-file style expansion. Inserted arguments are
+/// parsed before the parser resumes the original argument stream. When called
+/// during completion, inserted arguments are parsed immediately without causing
+/// an additional completion callback.
+public void insertArgs(ArgStep* this, string[] args)
+{
+	ArgParseContext* context = this == null ? null : (ArgParseContext*)this.context;
+	if (context == null || args.length == 0 || context.terminal)
+		return;
+	ArgInsertedStream stream = { .elements = args.elements, .length = args.length, .index = 0 };
+	context.streams.add(stream);
+}
+
+void processInsertedArgs(ArgParseContext* context, ArgStep* step, delegate void(ArgStep* step) body)
+{
+	if (context == null || step == null || body.call == null)
+		return;
+
+	// Inserted arguments temporarily replace the current token while preserving
+	// the outer step. This keeps insertArgs usable from both match branches and
+	// the completion step without leaking parser state.
+	string* savedElements = context.currentElements;
+	nuint savedIndex = context.currentIndex;
+	bool savedHasValue = context.currentHasValue;
+	bool savedBoolValue = context.currentBoolValue;
+	bool savedRemainder = context.currentRemainder;
+	string[] savedRemainderValues = context.currentRemainderValues;
+	bool savedConsumed = context.consumed;
+	bool savedClusterConsumed = context.clusterConsumed;
+	bool savedComplete = context.complete;
+	bool savedStepComplete = step.complete;
+
+	while (context.streams.Length > 0 && !context.terminal)
+	{
+		if (!loadNextInserted(context))
+			break;
+
+		context.consumed = false;
+		context.clusterConsumed = false;
+		context.complete = false;
+		step.complete = false;
+		body(step);
+		cleanupRemainder(context);
+		if (!context.consumed && !context.terminal)
+			unknownCurrent(context);
+	}
+
+	context.currentElements = (escaped)savedElements;
+	context.currentIndex = savedIndex;
+	context.currentHasValue = savedHasValue;
+	context.currentBoolValue = savedBoolValue;
+	context.currentRemainder = savedRemainder;
+	context.currentRemainderValues = (escaped)savedRemainderValues;
+	context.consumed = savedConsumed;
+	context.clusterConsumed = savedClusterConsumed;
+	context.complete = savedComplete;
+	step.complete = savedStepComplete;
+}
+
+bool loadNextInserted(ArgParseContext* context)
+{
+	if (context.streams.Length == 0)
+		return false;
+
+	ArgInsertedStream stream = context.streams.getItem(context.streams.Length - 1);
+	if (stream.index < stream.length)
+	{
+		context.currentElements = stream.elements;
+		context.currentIndex = stream.index;
+		stream.index++;
+		context.streams.setItem(context.streams.Length - 1, stream);
+		return true;
+	}
+
+	context.streams.remove(context.streams.Length - 1);
+	return false;
+}
+
+/// Terminates parsing with a custom failure.
+///
+/// The message is written to the configured error writer and parsing stops
+/// immediately with CUSTOM_FAILURE and the supplied exit code.
+public void fail(ArgStep* this, const char[] message, int exitCode = 2)
+{
+	ArgParseContext* context = this == null ? null : (ArgParseContext*)this.context;
+	writeError(context, message);
+	setTerminal(context, CUSTOM_FAILURE, exitCode);
+}
+
+bool registerDeclaration(ArgParseContext* context, const ArgOption* option, ArgValueKind kind)
+{
+	if (context == null || option == null)
+		return false;
+
+	// Every public match call is also a declaration. Replaying the same callback
+	// during completion and help keeps the API immediate-mode while still giving
+	// the parser enough metadata to validate and document the command surface.
+	ArgDeclaration declaration = default;
+	declaration.kind = kind;
+	declaration.applies = modeApplies(context, option);
+	declaration.syntax = option.syntax;
+	declaration.flag = option.flag;
+	declaration.longFlag = option.longFlag;
+	declaration.name = option.name;
+	declaration.description = option.description;
+	declaration.required = option.required;
+	declaration.hidden = option.hidden;
+	declaration.multiple = option.multiple;
+	declaration.noPrefix = option.noPrefix;
+	declaration.endOfFlags = option.endOfFlags;
+	declaration.finalPass = context.complete && !context.replay;
+	context.declarations.add(declaration);
+	if (context.complete && option.required && declaration.applies && !optionMatched(context, option, kind))
+	{
+		if (isOperand(option))
+			setError(context, MISSING_REQUIRED_OPERAND, 2, "missing required argument");
+		else
+			setError(context, MISSING_REQUIRED_OPTION, 2, "missing required option");
+	}
+	return true;
+}
+
+void registerMode(ArgParseContext* context, string name, string description, bool hidden)
+{
+	ArgDeclaration declaration = { .kind = MODE, .applies = true, .flag = name, .description = description, .hidden = hidden, .modeName = name, .modeDescription = description, .modeHidden = hidden, .finalPass = context.complete && !context.replay };
+	context.declarations.add(declaration);
+}
+
+bool canMatch(ArgParseContext* context, const ArgOption* option, ArgValueKind kind)
+{
+	if (context == null || option == null)
+		return false;
+	if (context.complete || context.replay || context.consumed || context.terminal)
+	{
+		if (!(context.clusterConsumed && kind == BOOL && isGnuShortClusterMatch(context, option)))
+			return false;
+	}
+	if (!syntaxApplies(context, option))
+		return false;
+	if (!modeApplies(context, option))
+		return false;
+	return true;
+}
+
+void markMatched(ArgParseContext* context)
+{
+	if (context == null || context.declarations.Length == 0)
+		return;
+	ArgDeclaration declaration = context.declarations.getItem(context.declarations.Length - 1);
+	declaration.matched = true;
+	context.declarations.setItem(context.declarations.Length - 1, declaration);
+}
+
+bool validateDuplicate(ArgParseContext* context, const ArgOption* option, ArgValueKind kind)
+{
+	if (option.multiple)
+		return true;
+	for (nuint i = 0; i < context.declarations.Length; i++)
+	{
+		ArgDeclaration existing = context.declarations.getItem(i);
+		if (existing.matched && existing.kind == kind && sameDescriptorOption(&existing, option))
+		{
+			setError(context, DUPLICATE_OPTION, 2, "duplicate option");
+			return false;
+		}
+	}
+	return true;
+}
+
+bool syntaxApplies(ArgParseContext* context, const ArgOption* option)
+{
+	return option.syntax == AUTO || option.syntax == context.activeSyntax;
+}
+
+bool modeApplies(ArgParseContext* context, const ArgOption* option)
+{
+	if (option.modes.length == 0)
+		return true;
+	if (!context.hasMode)
+		return false;
+	for (nuint i = 0; i < option.modes.length; i++)
+	{
+		if (stringEqualsString(option.modes[i], context.activeMode))
+			return true;
+	}
+	return false;
+}
+
+bool isOperand(const ArgOption* option)
+{
+	return option.flag == null && option.longFlag == null;
+}
+
+bool declarationModeApplies(ArgParseContext* context, const ArgDeclaration* declaration)
+{
+	return declaration.applies;
+}
+
+bool declarationIsOperand(const ArgDeclaration* declaration)
+{
+	return declaration.flag == null && declaration.longFlag == null;
+}
+
+bool matchOperand(ArgParseContext* context, const ArgOption* option)
+{
+	if (!context.endOfFlags && looksLikeOption(context, currentToken(context)))
+		return false;
+	return true;
+}
+
+bool looksLikeOption(ArgParseContext* context, const char[] token)
+{
+	if (token.length == 0)
+		return false;
+	if (context.activeSyntax == GNU)
+		return token[0] == '-';
+	return token[0] == '/';
+}
+
+bool matchOption(ArgParseContext* context, const ArgOption* option, ArgValueKind kind, out bool boolValue, out const char[] optionValue)
+{
+	boolValue = true;
+	optionValue = default;
+	context.currentHasValue = false;
+	if (context.endOfFlags)
+		return false;
+	if (context.activeSyntax == GNU)
+		return matchGnuOption(context, option, kind, out boolValue, out optionValue);
+	return matchWindowsOption(context, option, kind, out boolValue, out optionValue);
+}
+
+bool matchGnuOption(ArgParseContext* context, const ArgOption* option, ArgValueKind kind, out bool boolValue, out const char[] optionValue)
+{
+	boolValue = true;
+	optionValue = default;
+	const char[] token = currentToken(context);
+	if (token.length < 1 || token[0] != '-')
+		return false;
+	if (token.length >= 2 && token[1] == '-')
+	{
+		const char[] nameValue = token[2..];
+		nint equalsAt = nameValue.indexOf((uchar)'=');
+		const char[] name = default;
+		const char[] value = default;
+		if (equalsAt < 0)
+		{
+			name = nameValue;
+		}
+		else
+		{
+			name = nameValue[..(nuint)equalsAt];
+			value = nameValue[(nuint)equalsAt + 1..];
+		}
+		if (stringEquals(option.longFlag, name))
+		{
+			if (equalsAt >= 0)
+			{
+				context.currentHasValue = true;
+				optionValue = value;
+			}
+			return applyValuePresence(context, kind, optionValue, out boolValue, out optionValue);
+		}
+		if (kind == BOOL && option.noPrefix && stringLength(option.longFlag) > 0 && name.startsWith("no-") && stringEquals(option.longFlag, name[3..]))
+		{
+			boolValue = false;
+			if (equalsAt >= 0)
+			{
+				setError(context, UNEXPECTED_VALUE, 2, "unexpected value for no-prefix option");
+				return false;
+			}
+			return true;
+		}
+		return false;
+	}
+	const char[] shortText = token[1..];
+	if (stringLength(option.flag) == 0)
+		return shortText.length == 0 && stringLength(option.longFlag) == 0;
+	if (!shortText.startsWith(option.flag))
+	{
+		if (kind == BOOL && stringLength(option.flag) == 1)
+			return containsShortFlag(shortText, option.flag[0]);
+		return false;
+	}
+	const char[] rest = shortText[stringLength(option.flag)..];
+	if (rest.length > 0)
+	{
+		if (rest[0] == '=')
+		{
+			context.currentHasValue = true;
+			optionValue = rest[1..];
+		}
+		else if (kind == BOOL)
+		{
+			if (stringLength(option.flag) != 1)
+				return false;
+			// A clustered bool short option consumes only when every earlier character
+			// has been handled by this direct token match. This implementation matches
+			// single-character bool flags by scanning the token.
+			return containsShortFlag(shortText, option.flag[0]);
+		}
+		else
+		{
+			if (kind == UINT && stringLength(option.flag) == 1 && (rest[0] < '0' || rest[0] > '9'))
+				return false;
+			context.currentHasValue = true;
+			optionValue = rest;
+		}
+	}
+	return applyValuePresence(context, kind, optionValue, out boolValue, out optionValue);
+}
+
+bool containsShortFlag(const char[] text, char flag)
+{
+	for (nuint i = 0; i < text.length; i++)
+	{
+		if (text[i] == flag)
+			return true;
+	}
+	return false;
+}
+
+bool isGnuShortClusterMatch(ArgParseContext* context, const ArgOption* option)
+{
+	if (context == null || option == null || context.activeSyntax != GNU)
+		return false;
+	const char[] token = currentToken(context);
+	if (token.length < 2 || token[0] != '-' || token[1] == '-')
+		return false;
+	return stringLength(option.flag) == 1 && containsShortFlag(token[1..], option.flag[0]);
+}
+
+bool matchWindowsOption(ArgParseContext* context, const ArgOption* option, ArgValueKind kind, out bool boolValue, out const char[] optionValue)
+{
+	boolValue = true;
+	optionValue = default;
+	const char[] token = currentToken(context);
+	if (token.length < 2 || token[0] != '/')
+		return false;
+	const char[] nameValue = token[1..];
+	nint colonAt = nameValue.indexOf((uchar)':');
+	nint equalsAt = nameValue.indexOf((uchar)'=');
+	nint splitAt = colonAt;
+	if (splitAt < 0 || (equalsAt >= 0 && equalsAt < splitAt))
+		splitAt = equalsAt;
+	const char[] name = default;
+	const char[] value = default;
+	if (splitAt < 0)
+	{
+		name = nameValue;
+	}
+	else
+	{
+		name = nameValue[..(nuint)splitAt];
+		value = nameValue[(nuint)splitAt + 1..];
+	}
+	if (!stringEquals(option.flag, name) && !stringEquals(option.longFlag, name))
+		return false;
+	if (splitAt >= 0)
+	{
+		context.currentHasValue = true;
+		optionValue = value;
+	}
+	return applyValuePresence(context, kind, optionValue, out boolValue, out optionValue);
+}
+
+bool applyValuePresence(ArgParseContext* context, ArgValueKind kind, const char[] suppliedValue, out bool boolValue, out const char[] optionValue)
+{
+	boolValue = true;
+	optionValue = suppliedValue;
+	if (kind == BOOL)
+	{
+		if (!context.currentHasValue)
+			return true;
+		if (optionValue.compareTo("true") == 0 || optionValue.compareTo("1") == 0)
+		{
+			boolValue = true;
+			return true;
+		}
+		if (optionValue.compareTo("false") == 0 || optionValue.compareTo("0") == 0)
+		{
+			boolValue = false;
+			return true;
+		}
+		setError(context, INVALID_VALUE, 2, "invalid boolean value");
+		return false;
+	}
+	if (kind == REMAINDER)
+		return true;
+	if (context.currentHasValue)
+		return true;
+	if (context.streams.Length > 0)
+	{
+		ArgInsertedStream stream = context.streams.getItem(context.streams.Length - 1);
+		if (stream.index < stream.length)
+		{
+			context.currentHasValue = true;
+			optionValue = stream.elements[stream.index];
+			stream.index++;
+			context.streams.setItem(context.streams.Length - 1, stream);
+			return true;
+		}
+	}
+	if (context.index < context.args.length)
+	{
+		context.currentHasValue = true;
+		string consumedValue = context.args[context.index];
+		optionValue = consumedValue;
+		context.index++;
+		return true;
+	}
+	return true;
+}
+
+void collectRemainder(ArgParseContext* context, bool includeCurrent, out string[] values)
+{
+	// Remainder capture must materialize a compact array because it can combine
+	// the current token, inserted streams, and the original argument stream.
+	cleanupRemainder(context);
+	nuint totalCount = (includeCurrent ? 1 : 0) + (context.args.length - context.index);
+	if (context.streams.Length > 0)
+	{
+		ArgInsertedStream stream = context.streams.getItem(context.streams.Length - 1);
+		totalCount += stream.length - stream.index;
+	}
+	values = within (context.allocator) new string[totalCount];
+	nuint at = 0;
+	if (includeCurrent)
+	{
+		values[at] = currentArg(context);
+		at++;
+	}
+	if (context.streams.Length > 0)
+	{
+		ArgInsertedStream stream = context.streams.getItem(context.streams.Length - 1);
+		while (stream.index < stream.length)
+		{
+			values[at] = stream.elements[stream.index];
+			at++;
+			stream.index++;
+		}
+		context.streams.setItem(context.streams.Length - 1, stream);
+	}
+	while (context.index < context.args.length)
+	{
+		values[at] = context.args[context.index];
+		at++;
+		context.index++;
+	}
+	context.currentRemainderValues = values;
+}
+
+void cleanupRemainder(ArgParseContext* context)
+{
+	if (context == null || context.currentRemainderValues.elements == null)
+		return;
+	within (context.allocator) delete context.currentRemainderValues;
+	context.currentRemainderValues = default;
+}
+
+void unknownCurrent(ArgParseContext* context)
+{
+	if (!context.disableAutoHelp && isHelpToken(context))
+	{
+		context.helpRequested = true;
+		setTerminal(context, HELP_REQUESTED, 0);
+		return;
+	}
+	if (looksLikeOption(context, currentToken(context)) && !context.endOfFlags)
+		setError(context, UNKNOWN_OPTION, 2, "unknown option");
+	else if (!context.hasMode)
+		setError(context, UNKNOWN_MODE, 2, "unknown mode or argument");
+	else
+		setError(context, TOO_MANY_OPERANDS, 2, "too many arguments");
+}
+
+bool isHelpToken(ArgParseContext* context)
+{
+	if (context.activeSyntax == GNU)
+		return currentToken(context).compareTo("-h") == 0 || currentToken(context).compareTo("--help") == 0;
+	return currentToken(context).compareTo("/?") == 0;
+}
+
+void validateCompletion(ArgParseContext* context)
+{
+	validateFinalDeclarations(context);
+	if (context.terminal)
+		return;
+	for (nuint i = 0; i < context.declarations.Length; i++)
+	{
+		ArgDeclaration declaration = context.declarations.getItem(i);
+		if (declaration.required && declarationModeApplies(context, &declaration) && !declarationMatched(context, &declaration))
+		{
+			if (declarationIsOperand(&declaration))
+				setError(context, MISSING_REQUIRED_OPERAND, 2, "missing required argument");
+			else
+				setError(context, MISSING_REQUIRED_OPTION, 2, "missing required option");
+			return;
+		}
+	}
+}
+
+void validateFinalDeclarations(ArgParseContext* context)
+{
+	bool sawRepeatedOperand = false;
+	bool sawOperandAfterRepeatedOperand = false;
+	for (nuint i = 0; i < context.declarations.Length; i++)
+	{
+		ArgDeclaration declaration = context.declarations.getItem(i);
+		if (!declaration.finalPass || !declaration.applies)
+			continue;
+		if (declaration.kind == MODE)
+		{
+			if (hasDuplicateMode(context, &declaration, i))
+			{
+				configError(context, "duplicate mode declaration");
+				return;
+			}
+			continue;
+		}
+		if (declarationIsOperand(&declaration))
+		{
+			if (sawRepeatedOperand)
+				sawOperandAfterRepeatedOperand = true;
+			if (declaration.multiple)
+				sawRepeatedOperand = true;
+			if (sawOperandAfterRepeatedOperand)
+			{
+				configError(context, "repeated operand must be last");
+				return;
+			}
+			continue;
+		}
+		if (hasDuplicateOptionDeclaration(context, &declaration, i))
+		{
+			configError(context, "duplicate option declaration");
+			return;
+		}
+	}
+}
+
+bool hasDuplicateMode(ArgParseContext* context, const ArgDeclaration* declaration, nuint before)
+{
+	for (nuint i = 0; i < before; i++)
+	{
+		ArgDeclaration existing = context.declarations.getItem(i);
+		if (existing.finalPass && existing.kind == MODE && stringEqualsString(existing.modeName, declaration.modeName))
+			return true;
+	}
+	return false;
+}
+
+bool hasDuplicateOptionDeclaration(ArgParseContext* context, const ArgDeclaration* declaration, nuint before)
+{
+	for (nuint i = 0; i < before; i++)
+	{
+		ArgDeclaration existing = context.declarations.getItem(i);
+		if (!existing.finalPass || existing.kind == MODE || declarationIsOperand(&existing) || !existing.applies)
+			continue;
+		if (stringLength(existing.flag) > 0 && stringEqualsString(existing.flag, declaration.flag))
+			return true;
+		if (existing.longFlag != null && stringEqualsString(existing.longFlag, declaration.longFlag))
+			return true;
+	}
+	return false;
+}
+
+bool declarationMatched(ArgParseContext* context, const ArgDeclaration* declaration)
+{
+	for (nuint i = 0; i < context.declarations.Length; i++)
+	{
+		ArgDeclaration existing = context.declarations.getItem(i);
+		if (existing.matched && sameDescriptorDeclaration(&existing, declaration) && existing.kind == declaration.kind)
+			return true;
+	}
+	return false;
+}
+
+bool optionMatched(ArgParseContext* context, const ArgOption* option, ArgValueKind kind)
+{
+	for (nuint i = 0; i < context.declarations.Length; i++)
+	{
+		ArgDeclaration existing = context.declarations.getItem(i);
+		if (existing.matched && existing.kind == kind && sameDescriptorOption(&existing, option))
+			return true;
+	}
+	return false;
+}
+
+bool sameDescriptorOption(const ArgDeclaration* left, const ArgOption* right)
+{
+	return stringEqualsString(left.flag, right.flag) && stringEqualsString(left.longFlag, right.longFlag) && stringEqualsString(left.name, right.name);
+}
+
+bool sameDescriptorDeclaration(const ArgDeclaration* left, const ArgDeclaration* right)
+{
+	return stringEqualsString(left.flag, right.flag) && stringEqualsString(left.longFlag, right.longFlag) && stringEqualsString(left.name, right.name);
+}
+
+void configError(ArgParseContext* context, const char[] message)
+{
+	setError(context, CONFIGURATION_ERROR, 2, message);
+}
+
+void missingValue(ArgParseContext* context, const ArgOption* option)
+{
+	setError(context, MISSING_VALUE, 2, "missing value");
+}
+
+void setError(ArgParseContext* context, ArgParseStatus status, int exitCode, const char[] message)
+{
+	writeError(context, message);
+	setTerminal(context, status, exitCode);
+}
+
+void writeError(ArgParseContext* context, const char[] message)
+{
+	if (context == null)
+		return;
+	context.errorOutput.write("error: ");
+	context.errorOutput.write(message);
+	if (currentToken(context).Length > 0)
+	{
+		context.errorOutput.write(" \"");
+		context.errorOutput.write(currentToken(context));
+		context.errorOutput.write("\"");
+	}
+	context.errorOutput.newLine();
+}
+
+void writeHelp(ArgParseContext* context)
+{
+	if (context == null)
+		return;
+	CharWriter writer = context.output;
+	bool hasModes = hasVisibleModes(context);
+	writer.write("Usage:");
+	if (stringLength(context.programName) > 0)
+	{
+		writer.write(" ");
+		writer.write(context.programName);
+	}
+	if (context.hasMode)
+	{
+		writer.write(" ");
+		writer.write(context.activeMode);
+	}
+	else if (hasModes)
+	{
+		writer.write(" <mode>");
+	}
+	writer.writeLine(" [options]");
+	if (stringLength(context.description) > 0)
+	{
+		writer.newLine();
+		writer.writeLine(context.description);
+	}
+	if (!context.hasMode && hasModes)
+	{
+		writer.newLine();
+		writer.writeLine("Modes:");
+		writeModes(context, writer);
+	}
+	writer.newLine();
+	writer.writeLine("Options:");
+	if (!context.disableAutoHelp)
+	{
+		writer.write("  ");
+		nuint optionLength = 0;
+		if (context.activeSyntax == GNU)
+		{
+			writer.write("-h, --help");
+			optionLength = 10;
+		}
+		else
+		{
+			writer.write("/?");
+			optionLength = 2;
+		}
+		writeHelpDescription(writer, optionLength, "Show help.");
+	}
+	for (nuint i = 0; i < context.declarations.Length; i++)
+	{
+		ArgDeclaration declaration = context.declarations.getItem(i);
+		if (declaration.kind == MODE || !declaration.applies || declaration.hidden || declarationIsOperand(&declaration))
+			continue;
+		if (helpAlreadyWrote(context, &declaration, i))
+			continue;
+		writer.write("  ");
+		nuint optionLength = writeOptionName(writer, &declaration);
+		if (stringLength(declaration.name) > 0)
+		{
+			writer.write(" ");
+			writer.write(declaration.name);
+			optionLength += 1 + stringLength(declaration.name);
+		}
+		if (stringLength(declaration.description) > 0)
+			writeHelpDescription(writer, optionLength, declaration.description);
+		else
+			writer.newLine();
+	}
+}
+
+bool hasVisibleModes(ArgParseContext* context)
+{
+	for (nuint i = 0; i < context.declarations.Length; i++)
+	{
+		ArgDeclaration declaration = context.declarations.getItem(i);
+		if (declaration.kind == MODE && !declaration.hidden)
+			return true;
+	}
+	return false;
+}
+
+void writeModes(ArgParseContext* context, CharWriter writer)
+{
+	for (nuint i = 0; i < context.declarations.Length; i++)
+	{
+		ArgDeclaration declaration = context.declarations.getItem(i);
+		if (declaration.kind != MODE || declaration.hidden)
+			continue;
+		if (modeAlreadyWrote(context, &declaration, i))
+			continue;
+		writer.write("  ");
+		writer.write(declaration.modeName);
+		if (stringLength(declaration.description) > 0)
+			writeHelpDescription(writer, stringLength(declaration.modeName), declaration.description);
+		else
+			writer.newLine();
+	}
+}
+
+bool modeAlreadyWrote(ArgParseContext* context, const ArgDeclaration* declaration, nuint before)
+{
+	for (nuint i = 0; i < before; i++)
+	{
+		ArgDeclaration existing = context.declarations.getItem(i);
+		if (existing.kind == MODE && !existing.hidden && stringEqualsString(existing.modeName, declaration.modeName))
+			return true;
+	}
+	return false;
+}
+
+void writeHelpDescription(CharWriter writer, nuint optionLength, const char[] description)
+{
+	const nuint optionColumn = 32;
+	if (optionLength < optionColumn)
+	{
+		for (nuint i = optionLength; i < optionColumn; i++)
+			writer.write(' ');
+	}
+	else
+	{
+		writer.write(' ');
+	}
+	writer.writeLine(description);
+}
+
+bool helpAlreadyWrote(ArgParseContext* context, const ArgDeclaration* declaration, nuint before)
+{
+	for (nuint i = 0; i < before; i++)
+	{
+		ArgDeclaration existing = context.declarations.getItem(i);
+		if (existing.kind == declaration.kind && !existing.hidden && !declarationIsOperand(&existing) && sameDescriptorDeclaration(&existing, declaration))
+			return true;
+	}
+	return false;
+}
+
+nuint writeOptionName(CharWriter writer, const ArgDeclaration* declaration)
+{
+	bool wrote = false;
+	nuint length = 0;
+	if (declaration.flag != null)
+	{
+		writer.write("-");
+		writer.write(declaration.flag);
+		length += 1 + stringLength(declaration.flag);
+		wrote = true;
+	}
+	if (declaration.longFlag != null)
+	{
+		if (wrote)
+		{
+			writer.write(", ");
+			length += 2;
+		}
+		writer.write("--");
+		writer.write(declaration.longFlag);
+		length += 2 + stringLength(declaration.longFlag);
+	}
+	return length;
+}
