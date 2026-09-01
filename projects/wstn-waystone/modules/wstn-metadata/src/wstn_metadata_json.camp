@@ -1,0 +1,504 @@
+namespace Wstn;
+
+public inline uint WIR_METADATA_JSON_SCRATCH = 256;
+
+/// Selects how metadata references appear in JSON.
+public enum WirMetadataJsonReferenceMode: byte
+{
+	ID = 0,
+	EXPAND = 1,
+}
+
+/// Controls generic metadata JSON selection and resource bounds.
+public struct WirMetadataJsonOptions
+{
+	uint setId;
+	uint tableId;
+	WirMetadataJsonReferenceMode references;
+	uint maxDepth;
+	uint maxRows;
+	ulong maxBytes;
+	bool pretty;
+}
+
+/// Receives one transactional metadata JSON stream.
+public abstract escaped class WirMetadataJsonSink
+{
+	public abstract bool begin();
+	public abstract bool write(const byte[] bytes);
+	public abstract bool commit();
+	public abstract void abort();
+}
+
+/// Reports generic metadata JSON export status and bounded work.
+public struct WirMetadataJsonResult
+{
+	WirDiagnosticCode code;
+	ulong bytesWritten;
+	uint rowsWritten;
+	uint peakScratchBytes;
+	bool incomplete;
+
+	public bool succeeded() => this.code == OK || this.code == METADATA_OUTPUT_INCOMPLETE;
+}
+
+struct WirMetadataJsonState
+{
+	WirMetadataJsonSink* sink;
+	WirMetadataView metadata;
+	WirMetadataJsonOptions options;
+	fixed byte[WIR_METADATA_JSON_SCRATCH] scratch;
+	nuint scratchLength;
+	ulong bytesWritten;
+	uint rowsWritten;
+	bool failed;
+	bool incomplete;
+	fixed uint[32] activeSets;
+	fixed uint[32] activeTables;
+	fixed uint[32] activeRows;
+}
+
+/// Streams selected metadata as deterministic, lossless JSON.
+/// @remarks The writer retains only fixed scratch and recursion state. JSON
+/// import is intentionally not part of the v1 API.
+/// - imageBytes: Complete verified WIR image.
+/// - sink: Transactional output destination.
+/// - options: Set/table selection, reference policy, and resource bounds.
+public WirMetadataJsonResult writeWirMetadataJson(
+	const byte[] imageBytes,
+	WirMetadataJsonSink* sink,
+	WirMetadataJsonOptions options)
+{
+	WirMetadataJsonResult result = default;
+	result.peakScratchBytes = WIR_METADATA_JSON_SCRATCH;
+	if (options.maxBytes != 0 && options.maxBytes < 32)
+	{
+		result.code = RESOURCE_LIMIT;
+		return result;
+	}
+	WirMetadataReadResult read = readWirMetadata(imageBytes);
+	if (!read.succeeded())
+	{
+		result.code = read.code;
+		return result;
+	}
+	if (!sink.begin())
+	{
+		result.code = SOURCE_FAILURE;
+		return result;
+	}
+	if (options.maxBytes != 0 && options.maxBytes < 512)
+	{
+		WirMetadataJsonState bounded = default;
+		bounded.sink = sink;
+		bounded.options = options;
+		bounded.incomplete = true;
+		jsonText(&bounded, "{\"sets\":[],\"incomplete\":true}");
+		jsonFlush(&bounded);
+		if (bounded.failed || !sink.commit())
+		{
+			sink.abort();
+			result.code = SOURCE_FAILURE;
+			return result;
+		}
+		result.bytesWritten = bounded.bytesWritten;
+		result.incomplete = true;
+		result.code = METADATA_OUTPUT_INCOMPLETE;
+		return result;
+	}
+	WirMetadataJsonState state = default;
+	state.sink = sink;
+	state.metadata = read.metadata;
+	state.options = options;
+	jsonText(&state, "{\"sets\":[");
+	jsonWriteSets(&state);
+	jsonText(&state, "],\"incomplete\":");
+	jsonText(&state, state.incomplete ? "true}" : "false}");
+	jsonFlush(&state);
+	if (state.failed || !sink.commit())
+	{
+		sink.abort();
+		result.code = SOURCE_FAILURE;
+		return result;
+	}
+	result.bytesWritten = state.bytesWritten;
+	result.rowsWritten = state.rowsWritten;
+	result.incomplete = state.incomplete;
+	result.code = state.incomplete ? METADATA_OUTPUT_INCOMPLETE : OK;
+	return result;
+}
+
+void jsonWriteSets(WirMetadataJsonState* state)
+{
+	const byte[] bytes = state.metadata.bytes;
+	uint count = metadataReadU32(bytes, 12);
+	nuint offset = (nuint)metadataReadU32(bytes, 32);
+	bool first = true;
+	for (uint setOrdinal = 0; setOrdinal < count; setOrdinal++)
+	{
+		nuint set = offset + (nuint)setOrdinal * WIR_METADATA_SET_SIZE;
+		uint setId = metadataReadU32(bytes, set);
+		if (state.options.setId != 0 && state.options.setId != setId)
+			continue;
+		if (!first)
+			jsonSeparator(state);
+		first = false;
+		jsonText(state, "{\"id\":");
+		jsonUnsigned(state, setId);
+		jsonText(state, ",\"name\":");
+		jsonStringId(state, metadataReadU32(bytes, set + 4));
+		jsonText(state, ",\"major\":");
+		jsonUnsigned(state, metadataReadU16(bytes, set + 8));
+		jsonText(state, ",\"minor\":");
+		jsonUnsigned(state, metadataReadU16(bytes, set + 10));
+		jsonText(state, ",\"flags\":");
+		jsonUnsigned(state, metadataReadU32(bytes, set + 12));
+		jsonText(state, ",\"tables\":[");
+		jsonWriteTables(state, setId, metadataReadU32(bytes, set + 16), metadataReadU32(bytes, set + 20));
+		jsonText(state, "]}");
+	}
+}
+
+void jsonWriteTables(WirMetadataJsonState* state, uint setId, uint firstTable, uint tableCount)
+{
+	const byte[] bytes = state.metadata.bytes;
+	nuint tables = (nuint)metadataReadU32(bytes, 36);
+	bool first = true;
+	for (uint tableInSet = 0; tableInSet < tableCount; tableInSet++)
+	{
+		nuint table = tables + (nuint)(firstTable + tableInSet) * WIR_METADATA_TABLE_SIZE;
+		uint tableId = metadataReadU32(bytes, table);
+		if (state.options.tableId != 0 && state.options.tableId != tableId)
+			continue;
+		if (!first)
+			jsonSeparator(state);
+		first = false;
+		jsonText(state, "{\"id\":");
+		jsonUnsigned(state, tableId);
+		jsonText(state, ",\"name\":");
+		jsonStringId(state, metadataReadU32(bytes, table + 8));
+		jsonText(state, ",\"keyWidth\":");
+		jsonUnsigned(state, (uint)bytes[table + 16]);
+		jsonText(state, ",\"columns\":[");
+		jsonWriteColumns(state, tableId, metadataReadU32(bytes, table + 28), metadataReadU32(bytes, table + 32));
+		jsonText(state, "],\"rows\":[");
+		jsonWriteRows(state, setId, tableId, table, 0);
+		jsonText(state, "]}");
+	}
+}
+
+void jsonWriteColumns(WirMetadataJsonState* state, uint tableId, uint firstColumn, uint columnCount)
+{
+	const byte[] bytes = state.metadata.bytes;
+	nuint columns = (nuint)metadataReadU32(bytes, 40);
+	for (uint columnInTable = 0; columnInTable < columnCount; columnInTable++)
+	{
+		if (columnInTable != 0)
+			jsonSeparator(state);
+		nuint column = columns + (nuint)(firstColumn + columnInTable) * WIR_METADATA_COLUMN_SIZE;
+		jsonText(state, "{\"id\":");
+		jsonUnsigned(state, metadataReadU32(bytes, column));
+		jsonText(state, ",\"name\":");
+		jsonStringId(state, metadataReadU32(bytes, column + 8));
+		jsonText(state, ",\"type\":\"");
+		jsonPhysicalType(state, (WirMetadataPhysicalType)bytes[column + 12]);
+		jsonText(state, "\",\"nullable\":");
+		jsonText(state, (metadataReadU32(bytes, column + 16) & WIR_METADATA_COLUMN_NULLABLE) != 0 ? "true" : "false");
+		jsonText(state, "}");
+	}
+}
+
+void jsonWriteRows(WirMetadataJsonState* state, uint setId, uint tableId, nuint table, uint depth)
+{
+	const byte[] bytes = state.metadata.bytes;
+	uint rowCount = metadataReadU32(bytes, table + 20);
+	bool first = true;
+	for (uint rowId = 1; rowId <= rowCount; rowId++)
+	{
+		if (state.options.maxRows != 0 && state.rowsWritten >= state.options.maxRows)
+		{
+			state.incomplete = true;
+			break;
+		}
+		ulong estimate = jsonEstimateRow(state, table);
+		if (state.options.maxBytes != 0 && state.bytesWritten + (ulong)state.scratchLength + estimate + 64 > state.options.maxBytes)
+		{
+			state.incomplete = true;
+			break;
+		}
+		if (!first)
+			jsonSeparator(state);
+		first = false;
+		jsonWriteRow(state, setId, tableId, table, rowId, depth);
+		state.rowsWritten++;
+	}
+}
+
+void jsonWriteRow(WirMetadataJsonState* state, uint setId, uint tableId, nuint table, uint rowId, uint depth)
+{
+	const byte[] bytes = state.metadata.bytes;
+	uint firstColumn = metadataReadU32(bytes, table + 28);
+	uint columnCount = metadataReadU32(bytes, table + 32);
+	nuint columns = (nuint)metadataReadU32(bytes, 40);
+	nuint rows = (nuint)metadataReadU32(bytes, table + 44);
+	uint stride = metadataReadU32(bytes, table + 24);
+	byte nullBytes = bytes[table + 17];
+	nuint row = rows + (nuint)(rowId - 1) * stride;
+	if (depth < state.activeRows.length)
+	{
+		state.activeSets[depth] = setId;
+		state.activeTables[depth] = tableId;
+		state.activeRows[depth] = rowId;
+	}
+	jsonText(state, "{\"id\":");
+	jsonUnsigned(state, rowId);
+	jsonText(state, ",\"values\":[");
+	for (uint columnInRow = 0; columnInRow < columnCount; columnInRow++)
+	{
+		if (columnInRow != 0)
+			jsonText(state, ",");
+		nuint column = columns + (nuint)(firstColumn + columnInRow) * WIR_METADATA_COLUMN_SIZE;
+		bool nullable = (metadataReadU32(bytes, column + 16) & WIR_METADATA_COLUMN_NULLABLE) != 0;
+		byte nullBit = bytes[column + 14];
+		bool isNull = nullable && (nuint)(nullBit / 8) < nullBytes && (bytes[row + (nuint)(nullBit / 8)] & (byte)(1 << (nullBit & 7))) != 0;
+		if (isNull)
+			jsonText(state, "null");
+		else
+			jsonWriteValue(state, setId, tableId, row, column, depth);
+	}
+	jsonText(state, "]}");
+}
+
+void jsonWriteValue(WirMetadataJsonState* state, uint setId, uint tableId, nuint row, nuint column, uint depth)
+{
+	const byte[] bytes = state.metadata.bytes;
+	WirMetadataPhysicalType type = (WirMetadataPhysicalType)bytes[column + 12];
+	nuint value = row + (nuint)metadataReadU32(bytes, column + 20);
+	if (type == BOOL)
+		jsonText(state, (uint)bytes[value] == 0 ? "false" : "true");
+	else if (type == I8)
+		jsonSigned(state, (uint)bytes[value] >= 128 ? (long)bytes[value] - 256 : (long)bytes[value]);
+	else if (type == U8)
+		jsonUnsigned(state, (uint)bytes[value]);
+	else if (type == I16)
+		jsonSigned(state, (long)(short)metadataReadU16(bytes, value));
+	else if (type == U16)
+		jsonUnsigned(state, metadataReadU16(bytes, value));
+	else if (type == I32)
+		jsonSigned(state, (long)(int)metadataReadU32(bytes, value));
+	else if (type == U32)
+		jsonUnsigned(state, metadataReadU32(bytes, value));
+	else if (type == I64)
+	{
+		jsonText(state, "{\"$i64\":\"");
+		jsonSigned(state, (long)metadataReadU64(bytes, value));
+		jsonText(state, "\"}");
+	}
+	else if (type == U64)
+	{
+		jsonText(state, "{\"$u64\":\"");
+		jsonUnsigned64(state, metadataReadU64(bytes, value));
+		jsonText(state, "\"}");
+	}
+	else if (type == F32 || type == F64)
+	{
+		jsonText(state, type == F32 ? "{\"$f32_bits\":\"" : "{\"$f64_bits\":\"");
+		if (type == F32)
+			jsonHex(state, (ulong)metadataReadU32(bytes, value), 8);
+		else
+			jsonHex(state, metadataReadU64(bytes, value), 16);
+		jsonText(state, "\"}");
+	}
+	else if (type == STRING32)
+		jsonStringId(state, metadataReadU32(bytes, value));
+	else if (type == BYTES)
+	{
+		uint blobOffset = metadataReadU32(bytes, value);
+		uint blobLength = metadataReadU32(bytes, value + 4);
+		jsonText(state, "{\"$bytes_hex\":\"");
+		for (uint blobIndex = 0; blobIndex < blobLength; blobIndex++)
+			jsonHex(state, (ulong)bytes[(nuint)blobOffset + blobIndex], 2);
+		jsonText(state, "\"}");
+	}
+	else if (type == REF16 || type == REF32)
+	{
+		uint reference = type == REF16 ? (uint)metadataReadU16(bytes, value) : metadataReadU32(bytes, value);
+		jsonWriteReference(state, metadataReadU32(bytes, column + 28), metadataReadU32(bytes, column + 32), reference, depth);
+	}
+	else if (type == WIR_REF32)
+	{
+		jsonText(state, "{\"$wir_ref\":{\"domain\":\"");
+		jsonEntityDomain(state, (WirMetadataEntityDomain)bytes[column + 13]);
+		jsonText(state, "\",\"id\":");
+		jsonUnsigned(state, metadataReadU32(bytes, value));
+		jsonText(state, "}}");
+	}
+}
+
+void jsonWriteReference(WirMetadataJsonState* state, uint setId, uint tableId, uint rowId, uint depth)
+{
+	jsonText(state, "{\"$ref\":{\"set\":");
+	jsonUnsigned(state, setId);
+	jsonText(state, ",\"table\":");
+	jsonUnsigned(state, tableId);
+	jsonText(state, ",\"row\":");
+	jsonUnsigned(state, rowId);
+	jsonText(state, "}");
+	if (state.options.references == EXPAND)
+	{
+		bool cycle = false;
+		for (uint active = 0; active <= depth && active < state.activeRows.length; active++)
+			if (state.activeSets[active] == setId && state.activeTables[active] == tableId && state.activeRows[active] == rowId)
+				cycle = true;
+		if (cycle)
+			jsonText(state, ",\"cycle\":true");
+		else if (state.options.maxDepth != 0 && depth >= state.options.maxDepth)
+		{
+			jsonText(state, ",\"truncated\":\"depth\"");
+			state.incomplete = true;
+		}
+		else
+		{
+			WirMetadataTableView target;
+			if (state.metadata.findTable(setId, tableId, out target))
+			{
+				jsonText(state, ",\"value\":");
+				jsonWriteRow(state, setId, tableId, target.descriptorOffset, rowId, depth + 1);
+			}
+		}
+	}
+	jsonText(state, "}");
+}
+
+ulong jsonEstimateRow(WirMetadataJsonState* state, nuint table)
+{
+	const byte[] bytes = state.metadata.bytes;
+	uint columnCount = metadataReadU32(bytes, table + 32);
+	return 256 + (ulong)columnCount * 256 + (ulong)state.options.maxDepth * 128;
+}
+
+void jsonStringId(WirMetadataJsonState* state, uint stringId)
+{
+	const byte[] text;
+	if (!state.metadata.stringBytes(stringId, out text))
+	{
+		jsonText(state, "null");
+		return;
+	}
+	jsonText(state, "\"");
+	for (nuint index = 0; index < text.length; index++)
+	{
+		byte value = text[index];
+		if (value == (byte)'\"')
+			jsonText(state, "\\\"");
+		else if (value == (byte)'\\')
+			jsonText(state, "\\\\");
+		else if (value < 0x20)
+		{
+			jsonText(state, "\\u00");
+			jsonHex(state, value, 2);
+		}
+		else
+			jsonByte(state, value);
+	}
+	jsonText(state, "\"");
+}
+
+void jsonPhysicalType(WirMetadataJsonState* state, WirMetadataPhysicalType type)
+{
+	if (type == BOOL) jsonText(state, "bool");
+	else if (type == I8) jsonText(state, "i8");
+	else if (type == U8) jsonText(state, "u8");
+	else if (type == I16) jsonText(state, "i16");
+	else if (type == U16) jsonText(state, "u16");
+	else if (type == I32) jsonText(state, "i32");
+	else if (type == U32) jsonText(state, "u32");
+	else if (type == I64) jsonText(state, "i64");
+	else if (type == U64) jsonText(state, "u64");
+	else if (type == F32) jsonText(state, "f32");
+	else if (type == F64) jsonText(state, "f64");
+	else if (type == STRING32) jsonText(state, "string32");
+	else if (type == BYTES) jsonText(state, "bytes");
+	else if (type == REF16) jsonText(state, "ref16");
+	else if (type == REF32) jsonText(state, "ref32");
+	else if (type == WIR_REF32) jsonText(state, "wir_ref32");
+}
+
+void jsonEntityDomain(WirMetadataJsonState* state, WirMetadataEntityDomain domain)
+{
+	if (domain == TYPE) jsonText(state, "type");
+	else if (domain == FUNCTION) jsonText(state, "function");
+	else if (domain == GLOBAL) jsonText(state, "global");
+	else if (domain == IMPORT) jsonText(state, "import");
+	else if (domain == EXPORT) jsonText(state, "export");
+}
+
+void jsonUnsigned(WirMetadataJsonState* state, uint value) => jsonUnsigned64(state, value);
+
+void jsonUnsigned64(WirMetadataJsonState* state, ulong value)
+{
+	fixed byte[24] reversed = default;
+	nuint count = 0;
+	do
+	{
+		reversed[count++] = (byte)('0' + (byte)(value % 10));
+		value /= 10;
+	}
+	while (value != 0);
+	while (count > 0)
+		jsonByte(state, reversed[--count]);
+}
+
+void jsonSigned(WirMetadataJsonState* state, long value)
+{
+	if (value < 0)
+	{
+		jsonByte(state, (byte)'-');
+		jsonUnsigned64(state, (ulong)(-(value + 1)) + 1);
+	}
+	else
+		jsonUnsigned64(state, (ulong)value);
+}
+
+void jsonHex(WirMetadataJsonState* state, ulong value, byte digits)
+{
+	for (byte digit = digits; digit > 0; digit--)
+	{
+		byte nibble = (byte)((value >> ((digit - 1) * 4)) & 0xF);
+		jsonByte(state, nibble < 10 ? (byte)('0' + nibble) : (byte)('a' + nibble - 10));
+	}
+}
+
+void jsonText(WirMetadataJsonState* state, const char[] text)
+{
+	for (nuint index = 0; index < text.length; index++)
+		jsonByte(state, (byte)text[index]);
+}
+
+void jsonSeparator(WirMetadataJsonState* state)
+{
+	jsonText(state, state.options.pretty ? ",\n" : ",");
+}
+
+void jsonByte(WirMetadataJsonState* state, byte value)
+{
+	if (state.failed)
+		return;
+	if (state.scratchLength == state.scratch.length)
+		jsonFlush(state);
+	if (!state.failed)
+		state.scratch[state.scratchLength++] = value;
+}
+
+void jsonFlush(WirMetadataJsonState* state)
+{
+	if (state.failed || state.scratchLength == 0)
+		return;
+	if (!state.sink.write(state.scratch[..state.scratchLength]))
+	{
+		state.failed = true;
+		return;
+	}
+	state.bytesWritten += state.scratchLength;
+	state.scratchLength = 0;
+}
