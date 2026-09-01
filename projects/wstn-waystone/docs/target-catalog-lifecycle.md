@@ -28,8 +28,9 @@ Independent builders may be used concurrently.
 
 Every `TargetCatalog` query (`generation`, `hasBuiltInExtension`,
 `extensionCount`, `extensionAt`, `targetCount`, `targetAt`, `factCount`,
-`factAt`, `typeSpecCount`, `typeSpecAt`, `callSpecCount`, and `callSpecAt`) is
-safe to call concurrently.
+`factAt`, `typeSpecCount`, `typeSpecAt`, `callSpecCount`, `callSpecAt`,
+`variantCount`, `variantAt`, `targetFactCount`, `targetFactAt`, and
+`copySnapshot`) is safe to call concurrently.
 `createContext` is also safe concurrently because backing retention is atomic
 and creation writes only new context storage. Every `TargetContext` query
 (`catalogGeneration`, `hasBuiltInExtension`, `extensionCount`, `extensionAt`,
@@ -41,9 +42,18 @@ the context owns an independent backing reference.
 
 ## Limits and IDs
 
-Target and fact IDs are 32-bit, generation-local, one-based values. Zero is
-reserved. B3.3 uses bounded compact arrays with at most 128 records of each kind
-and names shorter than 64 characters. The builder checks its configured limit
-and 32-bit increment boundary before writing a record. Later aggregation stages
-may replace the storage strategy without widening public IDs or changing the
-lifecycle.
+Target, fact, typespec, and callspec IDs are 32-bit, generation-local,
+one-based values. Zero is reserved. Frozen records are ordered by kind and
+lexical identity before IDs are assigned, so registration order does not affect
+an ID or the caller-buffer snapshot returned by `copySnapshot`.
+
+The builder uses bounded compact arrays with at most 128 records of each kind
+and names shorter than 64 characters. Options can impose lower per-kind record
+and retained-registration-byte limits. All extension declarations are
+validated and sized before any record is committed.
+
+Compatible shared fact, typespec, callspec, variant, and target-fact
+declarations merge into one canonical record. A target identity is unique and
+cannot be shared. Incompatible declarations fail with a category-specific
+status and both provider identities. Names are opaque atoms: the catalog has no
+reserved spelling or prefix and records no compiler-side fact version.
