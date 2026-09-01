@@ -65,6 +65,53 @@ Known deferrals:
 - multiple functions;
 - type declarations and register type sections;
 - constants beyond `LDI16`;
-- descriptor-heavy metadata;
 - preserving user-authored label names;
-- command-line assembly/disassembly frontend.
+- source-form reconstruction of producer-language declarations.
+
+## Lossless container form
+
+Setting `WirsDisassembleOptions.lossless` selects the canonical container form.
+It begins with `wir-image 0.1 flags <u32>`. Every non-metadata section is a
+single deterministic record:
+
+```text
+section <kind> flags <flags> entries <count> entry-size <size> alignment <alignment> hex <payload>
+```
+
+Section kind is the stable numeric `WirSectionKind` value. The payload is
+lowercase hexadecimal; an empty payload has no characters after `hex`. This
+spells every standard section, descriptor, opcode, debug record, and extension
+payload released through B2 without guessing at producer-language meaning.
+
+Metadata is not emitted as one opaque section payload. It is bracketed by
+`metadata begin ...` and `metadata end`, with separate records for:
+
+- `metadata-header`;
+- `metadata-set <id>`;
+- `metadata-table <id> owner <set-id>`;
+- `metadata-column <id> owner <table-id> type <physical-type>` followed by its
+  target set/table, making metadata and WIR references explicit;
+- `metadata-string` and `metadata-string-bytes`;
+- `metadata-row <table-id> owner <row-id>`;
+- `metadata-index` and `metadata-index-rows`;
+- `metadata-extra` for nonzero producer extension bytes outside known records.
+
+Every record carries its section-relative offset and exact record bytes. The
+assembler initializes omitted padding to zero and applies records in source
+order. This representation makes generic structure visible while preserving
+unknown-schema records and extension bytes exactly. `metadata-extra` is the
+approved B2 attachment escape hatch for producer extension bytes; it is not the
+normal representation for tables or rows.
+
+Canonical lossless disassembly orders sections as stored and metadata records
+as header, sets, tables/rows, columns, indexes, strings, then extension bytes.
+Hex is lowercase and numeric fields are decimal. Repeated canonical
+disassembly is byte-identical. Assembly accepts at most 64 sections in B2 and
+reports `EMITTER_CAPACITY_EXCEEDED`/source diagnostics when a bounded facility
+cannot represent the input.
+
+`WirsAssembler.assembleFile` accepts a source ID, display name, and text.
+Failures report the source ID, line, column, directive category, and expected
+form through `WirsDiagnosticDetail`; the caller maps the source ID back to the
+display name. This keeps diagnostics usable without retaining or copying file
+names into every result.
