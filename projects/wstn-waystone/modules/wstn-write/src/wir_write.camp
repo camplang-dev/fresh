@@ -10,8 +10,120 @@ public struct WirSectionData
 	uint alignment;
 }
 
+/// Reports the outcome of bounded WIR emission.
+public enum WirWriteStatus
+{
+	OK = 0,
+	RESOURCE_LIMIT = 1,
+	SINK_FAILURE = 2,
+}
+
+/// Controls bounded WIR emission.
+public struct WirWriteOptions
+{
+	ulong scratchLimit;
+}
+
+/// Reports memory and spill use from WIR emission.
+public struct WirWriterTelemetry
+{
+	ulong peakScratchBytes;
+	ulong spillBytes;
+}
+
+/// Receives one atomic WIR image transaction.
+/// @remarks The writer calls [abort] after any failure following [begin]. A
+/// sink must not publish bytes until [commit] succeeds.
+public abstract escaped class WirWriteSink
+{
+	public abstract bool begin(ulong byteCount);
+	public abstract bool write(const byte[] bytes);
+	public abstract bool commit();
+	public abstract void abort();
+}
+
+/// Describes the result of bounded WIR emission.
+public struct WirWriteResult
+{
+	WirWriteStatus status;
+	WirWriterTelemetry telemetry;
+
+	public bool succeeded() => this.status == OK;
+}
+
 public struct WirWriter
 {
+	/// Writes a WIR image incrementally to an atomic sink.
+	/// - sections: Immutable section payload segments in producer order.
+	/// - sink: The destination transaction.
+	/// - options: Scratch-memory limit; zero selects the default stack budget.
+	public WirWriteResult writeTo(const WirSectionData[] sections, WirWriteSink* sink, WirWriteOptions options)
+	{
+		WirWriteResult result = default;
+		result.telemetry.peakScratchBytes = WIR_HEADER_SIZE;
+		if (options.scratchLimit != 0 && options.scratchLimit < WIR_HEADER_SIZE)
+		{
+			result.status = RESOURCE_LIMIT;
+			return result;
+		}
+
+		ulong totalSize;
+		if (!tryCalculateWirImageSize(sections, out totalSize))
+		{
+			result.status = RESOURCE_LIMIT;
+			return result;
+		}
+		if (!sink.begin(totalSize))
+		{
+			result.status = SINK_FAILURE;
+			return result;
+		}
+
+		fixed byte[WIR_HEADER_SIZE] header = default;
+		nuint headerOffset = 0;
+		writeHeader(header, &headerOffset, sections.length, totalSize);
+		if (!sink.write(header))
+			return abortWirWrite(sink, result.telemetry);
+
+		ulong payloadOffset = WIR_HEADER_SIZE + (ulong)sections.length * WIR_SECTION_DIRECTORY_ENTRY_SIZE;
+		for (nuint directoryIndex = 0; directoryIndex < sections.length; directoryIndex++)
+		{
+			ulong alignment = sections[directoryIndex].alignment == 0 ? 1 : sections[directoryIndex].alignment;
+			payloadOffset = alignWirOffset64(payloadOffset, alignment);
+			fixed byte[WIR_SECTION_DIRECTORY_ENTRY_SIZE] entry = default;
+			nuint entryOffset = 0;
+			writeSectionDirectoryEntry(entry, &entryOffset, &sections[directoryIndex], payloadOffset);
+			if (!sink.write(entry))
+				return abortWirWrite(sink, result.telemetry);
+			payloadOffset += sections[directoryIndex].bytes.length;
+		}
+
+		ulong emittedOffset = WIR_HEADER_SIZE + (ulong)sections.length * WIR_SECTION_DIRECTORY_ENTRY_SIZE;
+		fixed byte[64] zeroes = default;
+		for (nuint payloadIndex = 0; payloadIndex < sections.length; payloadIndex++)
+		{
+			ulong alignment = sections[payloadIndex].alignment == 0 ? 1 : sections[payloadIndex].alignment;
+			ulong alignedOffset = alignWirOffset64(emittedOffset, alignment);
+			while (emittedOffset < alignedOffset)
+			{
+				nuint count = (nuint)(alignedOffset - emittedOffset);
+				if (count > zeroes.length)
+					count = zeroes.length;
+				if (!sink.write(zeroes[..count]))
+					return abortWirWrite(sink, result.telemetry);
+				emittedOffset += count;
+			}
+			if (!sink.write(sections[payloadIndex].bytes))
+				return abortWirWrite(sink, result.telemetry);
+			emittedOffset += sections[payloadIndex].bytes.length;
+		}
+
+		if (!sink.commit())
+			return abortWirWrite(sink, result.telemetry);
+		result.status = OK;
+		return result;
+	}
+
 	public byte[] write(WirSectionData[] sections, within allocator)
 	{
 		nuint directoryOffset = WIR_HEADER_SIZE;
@@ -40,6 +152,45 @@ public struct WirWriter
 
 		return output;
 	}
+}
+
+WirWriteResult abortWirWrite(WirWriteSink* sink, WirWriterTelemetry telemetry)
+{
+	sink.abort();
+	return { SINK_FAILURE, telemetry };
+}
+
+bool tryCalculateWirImageSize(const WirSectionData[] sections, out ulong size)
+{
+	size = 0;
+	if ((ulong)sections.length > (ulong.MAX - WIR_HEADER_SIZE) / WIR_SECTION_DIRECTORY_ENTRY_SIZE)
+		return false;
+	ulong offset = WIR_HEADER_SIZE + (ulong)sections.length * WIR_SECTION_DIRECTORY_ENTRY_SIZE;
+	for (nuint index = 0; index < sections.length; index++)
+	{
+		ulong alignment = sections[index].alignment == 0 ? 1 : sections[index].alignment;
+		ulong remainder = offset % alignment;
+		if (remainder != 0)
+		{
+			ulong padding = alignment - remainder;
+			if (padding > ulong.MAX - offset)
+				return false;
+			offset += padding;
+		}
+		if ((ulong)sections[index].bytes.length > ulong.MAX - offset)
+			return false;
+		offset += sections[index].bytes.length;
+	}
+	size = offset;
+	return true;
+}
+
+ulong alignWirOffset64(ulong value, ulong alignment)
+{
+	if (alignment <= 1)
+		return value;
+	ulong remainder = value % alignment;
+	return remainder == 0 ? value : value + alignment - remainder;
 }
 
 void writeHeader(byte[] output, nuint* offset, nuint sectionCount, ulong fileSize)
