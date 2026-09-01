@@ -1,0 +1,570 @@
+namespace Wstn;
+
+public enum WirLocationKind: byte
+{
+	NONE = 0,
+	HEADER = 1,
+	SECTION = 2,
+	FUNCTION = 3,
+	INSTRUCTION = 4,
+	RECORD = 5,
+}
+
+public struct WirDiagnosticLocation
+{
+	WirLocationKind kind;
+	WirSectionKind section;
+	WirFunctionId function;
+	uint pc;
+	ulong byteOffset;
+}
+
+public struct WirDiagnostic
+{
+	WirDiagnosticSeverity severity;
+	WirDiagnosticCode code;
+	WirDiagnosticLocation location;
+}
+
+public struct WirDiagnosticList
+{
+	fixed WirDiagnostic[32] items;
+	nuint count;
+	bool truncated;
+
+	public void add(WirDiagnostic diagnostic)
+	{
+		if (this.count < this.items.length)
+		{
+			this.items[this.count] = diagnostic;
+			this.count++;
+		}
+		else
+		{
+			this.truncated = true;
+		}
+	}
+
+	public bool hasErrors()
+	{
+		for (nuint i = 0; i < this.count; i++)
+		{
+			if (this.items[i].severity == ERROR)
+				return true;
+		}
+		return false;
+	}
+
+	public WirDiagnosticCode firstErrorCode()
+	{
+		for (nuint i = 0; i < this.count; i++)
+		{
+			if (this.items[i].severity == ERROR)
+				return this.items[i].code;
+		}
+		return WirDiagnosticCode.OK;
+	}
+
+	public bool wasTruncated() => this.truncated;
+}
+
+public struct WirVerifyResult
+{
+	WirDiagnosticList diagnostics;
+
+	public bool succeeded() => !this.diagnostics.hasErrors();
+}
+
+public struct WirVerifier
+{
+	public WirVerifyResult verifyImage(WirImageView image)
+	{
+		WirVerifyResult result = default;
+		verifySections(image, &result.diagnostics);
+		verifyCodeWithoutFunctions(image, &result.diagnostics);
+		verifyFunctions(image, &result.diagnostics);
+		verifyImportsAndExports(image, &result.diagnostics);
+		return result;
+	}
+}
+
+public WirVerifyResult verifyWirImage(const byte[] bytes)
+{
+	WirReadResult readResult = readWirImage(bytes);
+	WirVerifyResult verifyResult = default;
+	if (!readResult.succeeded())
+	{
+		verifyResult.diagnostics.add(errorDiagnostic(readResult.code, { HEADER, NONE, (WirFunctionId)0, 0, 0 }));
+		return verifyResult;
+	}
+
+	WirVerifier verifier = default;
+	return verifier.verifyImage(readResult.image);
+}
+
+void verifySections(WirImageView image, WirDiagnosticList* diagnostics)
+{
+	bool hasCode = false;
+	for (nuint i = 0; i < image.sectionCount(); i++)
+	{
+		WirSectionView section = image.sectionAt(i);
+		if (section.reserved() != 0)
+			diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, sectionLocation(section)));
+		if (section.rawKind() > (uint)WirSectionKind.FUNCTION_SIGNATURES && (section.flags() & WIR_SECTION_FLAG_OPTIONAL_UNKNOWN_IGNORABLE) == 0)
+			diagnostics.add(errorDiagnostic(UNKNOWN_REQUIRED_SECTION, sectionLocation(section)));
+		if (section.kind() == CODE)
+			hasCode = true;
+		if (section.kind() == CODE && section.byteSize() % WIR_INSTRUCTION_SIZE != 0)
+			diagnostics.add(errorDiagnostic(SECTION_ALIGNMENT_ERROR, sectionLocation(section)));
+		verifyKnownSectionRecordShape(section, diagnostics);
+		if (section.kind() == FEATURES)
+			verifyFeatures(section, diagnostics);
+	}
+
+	WirSectionView functionSection;
+	if (image.findSection(FUNCTIONS, out functionSection) && !hasCode)
+		diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, sectionLocation(functionSection)));
+}
+
+void verifyKnownSectionRecordShape(WirSectionView section, WirDiagnosticList* diagnostics)
+{
+	uint expected = fixedRecordSizeForSection(section.kind());
+	if (expected == 0)
+		return;
+	if (section.entrySize() != expected || section.byteSize() != section.entryCount() * expected)
+		diagnostics.add(errorDiagnostic(RECORD_SIZE_INVALID, sectionLocation(section)));
+}
+
+uint fixedRecordSizeForSection(WirSectionKind kind)
+{
+	if (kind == TYPES)
+		return WIR_TYPE_RECORD_SIZE;
+	if (kind == FIELDS)
+		return WIR_FIELD_RECORD_SIZE;
+	if (kind == CONST_LITERALS)
+		return WIR_CONST_LITERAL_RECORD_SIZE;
+	if (kind == CONST_EXPR)
+		return WIR_CONST_EXPR_RECORD_SIZE;
+	if (kind == CONSTRAINTS)
+		return WIR_CONSTRAINT_RECORD_SIZE;
+	if (kind == GLOBALS)
+		return WIR_GLOBAL_RECORD_SIZE;
+	if (kind == FUNCTIONS)
+		return WIR_FUNCTION_RECORD_SIZE;
+	if (kind == FUNCTION_SIGNATURES)
+		return WIR_FUNCTION_SIGNATURE_RECORD_SIZE;
+	if (kind == LOCAL_OBJECTS)
+		return WIR_LOCAL_OBJECT_RECORD_SIZE;
+	if (kind == CALLSITES)
+		return WIR_CALLSITE_RECORD_SIZE;
+	if (kind == SWITCHES)
+		return WIR_SWITCH_RECORD_SIZE;
+	if (kind == IMPORTS)
+		return WIR_IMPORT_RECORD_SIZE;
+	if (kind == EXPORTS)
+		return WIR_EXPORT_RECORD_SIZE;
+	if (kind == DEBUG_LINES)
+		return WIR_DEBUG_LINE_RECORD_SIZE;
+	return 0;
+}
+
+void verifyImportsAndExports(WirImageView image, WirDiagnosticList* diagnostics)
+{
+	WirSectionView importSection;
+	if (image.findSection(IMPORTS, out importSection))
+		verifyImportRecords(image, importSection, diagnostics);
+
+	WirSectionView exportSection;
+	if (image.findSection(EXPORTS, out exportSection))
+		verifyExportRecords(image, exportSection, diagnostics);
+}
+
+void verifyImportRecords(WirImageView image, WirSectionView section, WirDiagnosticList* diagnostics)
+{
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_IMPORT_RECORD_SIZE;
+		WirDiagnosticLocation location = { RECORD, IMPORTS, (WirFunctionId)0, i, section.offset() + (ulong)offset };
+		WirSymbolKind kind = (WirSymbolKind)bytes[offset + 4];
+		WirImportSource source = (WirImportSource)bytes[offset + 5];
+		WirCallingConvention convention = (WirCallingConvention)bytes[offset + 6];
+		uint flags = readVerifyU32(bytes, offset + 8);
+		WirFunctionId function = (WirFunctionId)readVerifyU32(bytes, offset + 12);
+		WirGlobalId global = (WirGlobalId)readVerifyU32(bytes, offset + 16);
+		WirStringId libraryName = (WirStringId)readVerifyU32(bytes, offset + 20);
+		WirStringId moduleName = (WirStringId)readVerifyU32(bytes, offset + 24);
+		WirStringId entryName = (WirStringId)readVerifyU32(bytes, offset + 28);
+		if (kind != SYMBOL_FUNCTION && kind != SYMBOL_GLOBAL)
+			diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, location));
+		if (source != NATIVE_LIBRARY && source != WIR_MODULE)
+			diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, location));
+		if (convention != CDECL)
+			diagnostics.add(errorDiagnostic(UNSUPPORTED_CALLING_CONVENTION, location));
+		if ((flags & ~WIR_IMPORT_FLAG_VARIADIC) != 0)
+			diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, location));
+		if (kind == SYMBOL_FUNCTION && (function.isNone() || !functionExists(image, function)))
+			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+		if (kind == SYMBOL_GLOBAL && global.isNone())
+			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+		if (source == NATIVE_LIBRARY && (libraryName.isNone() || !stringExists(image, libraryName)))
+			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+		if (source == WIR_MODULE && (moduleName.isNone() || !stringExists(image, moduleName)))
+			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+		if (entryName.isNone() || !stringExists(image, entryName))
+			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+	}
+}
+
+void verifyExportRecords(WirImageView image, WirSectionView section, WirDiagnosticList* diagnostics)
+{
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_EXPORT_RECORD_SIZE;
+		WirDiagnosticLocation location = { RECORD, EXPORTS, (WirFunctionId)0, i, section.offset() + (ulong)offset };
+		WirSymbolKind kind = (WirSymbolKind)bytes[offset + 4];
+		WirExportVisibility visibility = (WirExportVisibility)bytes[offset + 5];
+		WirFunctionId function = (WirFunctionId)readVerifyU32(bytes, offset + 12);
+		WirGlobalId global = (WirGlobalId)readVerifyU32(bytes, offset + 16);
+		WirStringId symbolName = (WirStringId)readVerifyU32(bytes, offset + 20);
+		if (kind != SYMBOL_FUNCTION && kind != SYMBOL_GLOBAL)
+			diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, location));
+		if (visibility != PUBLIC)
+			diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, location));
+		if (kind == SYMBOL_FUNCTION && (function.isNone() || !functionExists(image, function)))
+			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+		if (kind == SYMBOL_GLOBAL && global.isNone())
+			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+		if (symbolName.isNone() || !stringExists(image, symbolName))
+			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+	}
+}
+
+bool functionExists(WirImageView image, WirFunctionId function)
+{
+	WirSectionView section;
+	if (!image.findSection(FUNCTIONS, out section))
+		return false;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
+		if (readVerifyU32(bytes, offset) == function.raw())
+			return true;
+	}
+	return false;
+}
+
+bool functionHasNativeImport(WirImageView image, WirFunctionId function)
+{
+	WirSectionView section;
+	if (!image.findSection(IMPORTS, out section))
+		return false;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_IMPORT_RECORD_SIZE;
+		if ((WirImportSource)bytes[offset + 5] == NATIVE_LIBRARY
+			&& (WirSymbolKind)bytes[offset + 4] == SYMBOL_FUNCTION
+			&& readVerifyU32(bytes, offset + 12) == function.raw())
+			return true;
+	}
+	return false;
+}
+
+bool typeExists(WirImageView image, WirTypeId type)
+{
+	WirSectionView section;
+	if (!image.findSection(TYPES, out section))
+		return false;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_TYPE_RECORD_SIZE;
+		if (readVerifyU32(bytes, offset) == type.raw())
+			return true;
+	}
+	return false;
+}
+
+bool callsiteExists(WirImageView image, WirCallsiteId callsite)
+{
+	WirSectionView section;
+	if (!image.findSection(CALLSITES, out section))
+		return false;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_CALLSITE_RECORD_SIZE;
+		if (readVerifyU32(bytes, offset) == callsite.raw())
+			return true;
+	}
+	return false;
+}
+
+bool stringExists(WirImageView image, WirStringId stringId)
+{
+	WirSectionView section;
+	if (!image.findSection(STRINGS, out section))
+		return false;
+	return stringId.raw() <= section.entryCount();
+}
+
+void verifyFeatures(WirSectionView section, WirDiagnosticList* diagnostics)
+{
+	if (section.byteSize() % 4 != 0)
+	{
+		diagnostics.add(errorDiagnostic(RECORD_SIZE_INVALID, sectionLocation(section)));
+		return;
+	}
+
+	const byte[] featureBytes = section.payload();
+	for (nuint offset = 0; offset < featureBytes.length; offset += 4)
+	{
+		uint feature = readVerifyU32(featureBytes, offset);
+		if (feature > (uint)WirFeature.OPTIONAL_DEBUG)
+			diagnostics.add(errorDiagnostic(UNKNOWN_REQUIRED_FEATURE, { SECTION, FEATURES, (WirFunctionId)0, 0, section.offset() + (ulong)offset }));
+	}
+}
+
+void verifyCodeWithoutFunctions(WirImageView image, WirDiagnosticList* diagnostics)
+{
+	WirSectionView functionSection;
+	if (image.findSection(FUNCTIONS, out functionSection))
+		return;
+
+	WirSectionView codeSection;
+	if (!image.findSection(CODE, out codeSection))
+		return;
+
+	WirCodeView code = image.codeView(codeSection);
+	for (nuint pc = 0; pc < code.instructionCount(); pc++)
+	{
+		WirInstruction instruction = code.instructionAt(pc);
+		verifyOpcode(instruction, diagnostics, { INSTRUCTION, CODE, (WirFunctionId)0, (uint)pc, codeSection.offset() + (ulong)(pc * WIR_INSTRUCTION_SIZE) });
+	}
+}
+
+void verifyFunctions(WirImageView image, WirDiagnosticList* diagnostics)
+{
+	WirSectionView functionSection;
+	if (!image.findSection(FUNCTIONS, out functionSection))
+		return;
+
+	WirSectionView codeSection;
+	if (!image.findSection(CODE, out codeSection))
+	{
+		diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, sectionLocation(functionSection)));
+		return;
+	}
+
+	if (functionSection.entrySize() != WIR_FUNCTION_RECORD_SIZE)
+	{
+		diagnostics.add(errorDiagnostic(RECORD_SIZE_INVALID, sectionLocation(functionSection)));
+		return;
+	}
+
+	WirCodeView code = image.codeView(codeSection);
+	const byte[] functionBytes = functionSection.payload();
+	for (nuint functionIndex = 0; functionIndex < (nuint)functionSection.entryCount(); functionIndex++)
+	{
+		nuint recordOffset = functionIndex * WIR_FUNCTION_RECORD_SIZE;
+		WirFunctionId functionId = (WirFunctionId)readVerifyU32(functionBytes, recordOffset);
+		uint codeFirst = readVerifyU32(functionBytes, recordOffset + 12);
+		uint codeCount = readVerifyU32(functionBytes, recordOffset + 16);
+		byte registerCount = functionBytes[recordOffset + 20];
+		if ((ulong)codeFirst + (ulong)codeCount > (ulong)code.instructionCount())
+		{
+			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, { FUNCTION, FUNCTIONS, functionId, 0, functionSection.offset() + (ulong)recordOffset }));
+			continue;
+		}
+
+	verifyFunctionCode(image, code, codeSection, functionId, codeFirst, codeCount, registerCount, diagnostics);
+	}
+	verifyFunctionSignatures(image, diagnostics);
+}
+
+void verifyFunctionSignatures(WirImageView image, WirDiagnosticList* diagnostics)
+{
+	WirSectionView section;
+	if (!image.findSection(FUNCTION_SIGNATURES, out section))
+		return;
+	if (section.entrySize() != WIR_FUNCTION_SIGNATURE_RECORD_SIZE)
+	{
+		diagnostics.add(errorDiagnostic(RECORD_SIZE_INVALID, sectionLocation(section)));
+		return;
+	}
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_SIGNATURE_RECORD_SIZE;
+		WirDiagnosticLocation location = { RECORD, FUNCTION_SIGNATURES, (WirFunctionId)0, i, section.offset() + (ulong)offset };
+		WirFunctionId function = (WirFunctionId)readVerifyU32(bytes, offset);
+		WirTypeId returnType = (WirTypeId)readVerifyU32(bytes, offset + 4);
+		byte parameterCount = bytes[offset + 8];
+		if (function.isNone() || !functionExists(image, function))
+			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+		if (returnType.isNone() || !typeExists(image, returnType))
+			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+		if (parameterCount > 16)
+			diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, location));
+		for (byte parameter = 0; parameter < parameterCount && parameter < 16; parameter++)
+		{
+			WirTypeId parameterType = (WirTypeId)readVerifyU32(bytes, offset + 16 + ((nuint)parameter * 4));
+			if (parameterType.isNone() || !typeExists(image, parameterType))
+				diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+		}
+	}
+}
+
+void verifyFunctionCode(WirImageView image, WirCodeView code, WirSectionView codeSection, WirFunctionId functionId, uint codeFirst, uint codeCount, byte registerCount, WirDiagnosticList* diagnostics)
+{
+	for (uint relativePc = 0; relativePc < codeCount; relativePc++)
+	{
+		uint absolutePc = codeFirst + relativePc;
+		WirInstruction instruction = code.instructionAt((nuint)absolutePc);
+		WirDiagnosticLocation location = { INSTRUCTION, CODE, functionId, relativePc, codeSection.offset() + (ulong)(absolutePc * WIR_INSTRUCTION_SIZE) };
+		verifyOpcode(instruction, diagnostics, location);
+		verifyRegisterIndexes(instruction, registerCount, diagnostics, location);
+		verifyBranchTarget(instruction, relativePc, codeCount, diagnostics, location);
+		verifyCallsiteMetadata(image, instruction, diagnostics, location);
+	}
+
+	if (codeCount > 0)
+	{
+		WirInstruction last = code.instructionAt((nuint)(codeFirst + codeCount - 1));
+		if (!isTerminator(last.opcode()))
+			diagnostics.add(errorDiagnostic(FUNCTION_CAN_FALL_OFF_END, { INSTRUCTION, CODE, functionId, codeCount - 1, codeSection.offset() + (ulong)((codeFirst + codeCount - 1) * WIR_INSTRUCTION_SIZE) }));
+	}
+}
+
+void verifyCallsiteMetadata(WirImageView image, WirInstruction instruction, WirDiagnosticList* diagnostics, WirDiagnosticLocation location)
+{
+	byte opcode = instruction.opcode();
+	if (opcode != (byte)WirOpcode.CALL_D && opcode != (byte)WirOpcode.TAILCALL_D && opcode != (byte)WirOpcode.CALL_I && opcode != (byte)WirOpcode.TAILCALL_I)
+		return;
+	if (opcode == (byte)WirOpcode.CALL_I || opcode == (byte)WirOpcode.TAILCALL_I)
+	{
+		WirCallsiteId indirectCallsite = (WirCallsiteId)(uint)instruction.c();
+		if (indirectCallsite.isNone() || !callsiteExists(image, indirectCallsite))
+			diagnostics.add(errorDiagnostic(UNRESOLVED_IMPORT, location));
+		return;
+	}
+	WirFunctionId target = (WirFunctionId)(uint)instruction.b();
+	if (!functionHasNativeImport(image, target))
+		return;
+	WirCallsiteId callsite = (WirCallsiteId)(uint)instruction.c();
+	if (callsite.isNone() || !callsiteExists(image, callsite))
+		diagnostics.add(errorDiagnostic(UNRESOLVED_IMPORT, location));
+}
+
+void verifyOpcode(WirInstruction instruction, WirDiagnosticList* diagnostics, WirDiagnosticLocation location)
+{
+	byte opcode = instruction.opcode();
+	if (isWirOpcodeInvalid(opcode) || (!isWirOpcodeDefined(opcode) && !isWirOpcodeReserved(opcode)))
+		diagnostics.add(errorDiagnostic(INVALID_OPCODE, location));
+	else if (isWirOpcodeReserved(opcode))
+		diagnostics.add(errorDiagnostic(RESERVED_OPCODE, location));
+}
+
+void verifyRegisterIndexes(WirInstruction instruction, byte registerCount, WirDiagnosticList* diagnostics, WirDiagnosticLocation location)
+{
+	byte opcode = instruction.opcode();
+	if (registerCount == 0)
+		return;
+
+	if (usesRegisterA(opcode) && instruction.a() >= registerCount)
+		diagnostics.add(errorDiagnostic(REGISTER_INDEX_OUT_OF_RANGE, location));
+	if (usesRegisterB(opcode) && instruction.b() >= registerCount)
+		diagnostics.add(errorDiagnostic(REGISTER_INDEX_OUT_OF_RANGE, location));
+	if (usesRegisterC(opcode) && instruction.c() >= registerCount)
+		diagnostics.add(errorDiagnostic(REGISTER_INDEX_OUT_OF_RANGE, location));
+}
+
+void verifyBranchTarget(WirInstruction instruction, uint pc, uint codeCount, WirDiagnosticList* diagnostics, WirDiagnosticLocation location)
+{
+	int displacement = 0;
+	bool branch = true;
+	byte opcode = instruction.opcode();
+	if (opcode == (byte)WirOpcode.JMP)
+		displacement = instruction.sax();
+	else if (opcode == (byte)WirOpcode.BR_ZERO || opcode == (byte)WirOpcode.BR_NONZERO)
+		displacement = (int)instruction.sbx();
+	else if (opcode >= (byte)WirOpcode.BR_EQ && opcode <= (byte)WirOpcode.BR_LE_U)
+		displacement = signExtendByte(instruction.c());
+	else
+		branch = false;
+
+	if (!branch)
+		return;
+
+	int target = (int)pc + 1 + displacement;
+	if (target < 0 || target >= (int)codeCount)
+		diagnostics.add(errorDiagnostic(INVALID_BRANCH_TARGET, location));
+}
+
+bool usesRegisterA(byte opcode)
+{
+	if (opcode == (byte)WirOpcode.JMP || opcode == (byte)WirOpcode.TRAP || opcode == (byte)WirOpcode.UNREACHABLE)
+		return false;
+	return isWirOpcodeDefined(opcode) && opcode < 0xF0;
+}
+
+bool usesRegisterB(byte opcode)
+{
+	return opcode == (byte)WirOpcode.MOV
+		|| opcode == (byte)WirOpcode.ALLOCA_BYTES
+		|| (opcode >= (byte)WirOpcode.ADD_S && opcode <= (byte)WirOpcode.TOBOOL)
+		|| (opcode >= (byte)WirOpcode.FADD && opcode <= (byte)WirOpcode.FCMP_LE)
+		|| (opcode >= (byte)WirOpcode.SEXT && opcode <= (byte)WirOpcode.INT_TO_PTR)
+		|| (opcode >= (byte)WirOpcode.PADD && opcode <= (byte)WirOpcode.PTR_CANON)
+		|| (opcode >= (byte)WirOpcode.BR_EQ && opcode <= (byte)WirOpcode.BR_LE_U)
+		|| opcode == (byte)WirOpcode.CALL_I
+		|| opcode == (byte)WirOpcode.TAILCALL_I;
+}
+
+bool usesRegisterC(byte opcode)
+{
+	return (opcode >= (byte)WirOpcode.ADD_S && opcode <= (byte)WirOpcode.CMP_LE_U)
+		|| (opcode >= (byte)WirOpcode.FADD && opcode <= (byte)WirOpcode.FCMP_LE)
+		|| opcode == (byte)WirOpcode.PADD
+		|| opcode == (byte)WirOpcode.PSUB;
+}
+
+bool isTerminator(byte opcode)
+{
+	return opcode == (byte)WirOpcode.JMP
+		|| opcode == (byte)WirOpcode.TRAP
+		|| opcode == (byte)WirOpcode.UNREACHABLE
+		|| opcode == (byte)WirOpcode.RET
+		|| opcode == (byte)WirOpcode.RET_VOID
+		|| opcode == (byte)WirOpcode.RET_OBJECT
+		|| opcode == (byte)WirOpcode.TAILCALL_D
+		|| opcode == (byte)WirOpcode.TAILCALL_I;
+}
+
+int signExtendByte(byte value)
+{
+	if ((value & 0x80) != 0)
+		return (int)value - 0x100;
+	return (int)value;
+}
+
+WirDiagnostic errorDiagnostic(WirDiagnosticCode code, WirDiagnosticLocation location)
+{
+	return { ERROR, code, location };
+}
+
+WirDiagnosticLocation sectionLocation(WirSectionView section)
+{
+	return { SECTION, section.kind(), (WirFunctionId)0, 0, section.offset() };
+}
+
+uint readVerifyU32(const byte[] bytes, nuint offset)
+{
+	return (uint)bytes[offset]
+		| ((uint)bytes[offset + 1] << 8)
+		| ((uint)bytes[offset + 2] << 16)
+		| ((uint)bytes[offset + 3] << 24);
+}

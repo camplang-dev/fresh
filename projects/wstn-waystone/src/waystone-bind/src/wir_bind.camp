@@ -1,0 +1,814 @@
+namespace Wstn;
+
+public struct WirBindOptions
+{
+	bool evaluateConstraints;
+}
+
+public struct WirBoundType
+{
+	WirTypeId id;
+	WirTypeKind kind;
+	WirPrimitiveType primitive;
+	WirTypeId relatedType;
+	WirConstExprId countExpr;
+	uint firstField;
+	uint fieldCount;
+	WirAddressSpace addressSpace;
+	WirPointerFlavor pointerFlavor;
+	ulong byteSize;
+	uint alignment;
+	WirExecutionClass executionClass;
+}
+
+public struct WirBoundField
+{
+	WirFieldId id;
+	WirTypeId ownerType;
+	WirTypeId fieldType;
+	ulong offset;
+}
+
+public struct WirBoundConst
+{
+	WirConstExprId id;
+	long value;
+	bool valid;
+}
+
+public struct WirBoundImport
+{
+	WirImportId id;
+	WirFunctionId function;
+	WirCallingConvention callingConvention;
+	uint flags;
+	fixed char[64] libraryNameChars;
+	nuint libraryNameLength;
+	fixed char[64] entryNameChars;
+	nuint entryNameLength;
+	byte parameterCount;
+	WirTypeId returnType;
+	fixed WirTypeId[16] parameterTypes;
+
+	public const char[] libraryName() => { this.libraryNameChars.elements, this.libraryNameLength };
+	public const char[] entryName() => { this.entryNameChars.elements, this.entryNameLength };
+}
+
+struct WirFunctionSignatureInfo
+{
+	bool found;
+	WirTypeId returnType;
+	byte parameterCount;
+	uint flags;
+	fixed WirTypeId[16] parameterTypes;
+}
+
+public struct WirBoundModule
+{
+	byte pointerSize;
+	byte pointerAlignment;
+	WirAddressSpace defaultAddressSpace;
+	WirAddressSpace rodataAddressSpace;
+	WirPlacementClass defaultPlacement;
+	WirPlacementClass rodataPlacement;
+	bool supportsProgramAddressSpace;
+	bool runtimeSupportsNonFlatPointers;
+	fixed WirBoundType[2048] types;
+	uint typeCount;
+	fixed WirBoundField[256] fields;
+	uint fieldCount;
+	fixed WirBoundConst[512] constants;
+	uint constantCount;
+	fixed WirBoundImport[64] imports;
+	uint importCount;
+}
+
+struct WirConstEvalContext
+{
+	WirImageView image;
+	WirBoundModule* module;
+	const byte[] exprBytes;
+	uint exprCount;
+	fixed byte[512] states;
+}
+
+public struct WirBindResult
+{
+	WirBoundModule module;
+	WirDiagnosticList diagnostics;
+
+	public bool succeeded() => !this.diagnostics.hasErrors();
+}
+
+public struct WirBinder
+{
+	public WirBindResult bind(WirImageView image, WirTarget target, WirBindOptions options)
+	{
+		WirBindResult result = default;
+		this.bindInto(image, target, options, &result);
+		return result;
+	}
+
+	public void bindInto(WirImageView image, WirTarget target, WirBindOptions options, WirBindResult* result)
+	{
+		*result = default;
+		result.module.pointerSize = target.pointerSize;
+		result.module.pointerAlignment = target.pointerAlignment;
+		result.module.defaultAddressSpace = wirTargetDefaultAddressSpace(target);
+		result.module.rodataAddressSpace = wirTargetRodataAddressSpace(target);
+		result.module.defaultPlacement = wirTargetDefaultPlacement(target);
+		result.module.rodataPlacement = wirTargetRodataPlacement(target);
+		result.module.supportsProgramAddressSpace = wirTargetSupportsProgramAddressSpace(target);
+		result.module.runtimeSupportsNonFlatPointers = wirTargetRuntimeSupportsPointerModel(target);
+		if (!target.littleEndian || target.pointerSize == 0)
+		{
+			result.diagnostics.add(bindErrorWithValue(TARGET_BINDING_FAILURE, target.pointerSize));
+			return;
+		}
+		if (result.module.rodataAddressSpace == PROGRAM && !result.module.supportsProgramAddressSpace)
+		{
+			result.diagnostics.add(bindErrorWithValue(TARGET_BINDING_FAILURE, (uint)(byte)result.module.rodataAddressSpace));
+			return;
+		}
+
+		loadTypes(image, &target, &result.module, &result.diagnostics);
+		loadFields(image, &result.module, &result.diagnostics);
+		loadImports(image, &result.module, &result.diagnostics);
+		evaluateConstants(image, &result.module, &result.diagnostics);
+		layoutTypes(&result.module);
+		result.module.constantCount = 0;
+		evaluateConstants(image, &result.module, &result.diagnostics);
+		if (options.evaluateConstraints)
+			evaluateConstraints(image, &result.module, &result.diagnostics);
+	}
+}
+
+void loadImports(WirImageView image, WirBoundModule* module, WirDiagnosticList* diagnostics)
+{
+	WirSectionView section;
+	if (!image.findSection(IMPORTS, out section))
+		return;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		if (module.importCount >= module.imports.length)
+		{
+			diagnostics.add(bindErrorWithValue(EMITTER_CAPACITY_EXCEEDED, module.importCount));
+			return;
+		}
+		nuint offset = i * WIR_IMPORT_RECORD_SIZE;
+		WirImportSource source = (WirImportSource)bytes[offset + 5];
+		WirSymbolKind kind = (WirSymbolKind)bytes[offset + 4];
+		if (source != NATIVE_LIBRARY || kind != SYMBOL_FUNCTION)
+			continue;
+		WirFunctionId function = (WirFunctionId)readBindU32(bytes, offset + 12);
+		WirBoundImport import = default;
+		import.id = (WirImportId)readBindU32(bytes, offset);
+		import.function = function;
+		import.callingConvention = (WirCallingConvention)bytes[offset + 6];
+		import.flags = readBindU32(bytes, offset + 8);
+		copyStringById(image, (WirStringId)readBindU32(bytes, offset + 20), import.libraryNameChars, out import.libraryNameLength);
+		copyStringById(image, (WirStringId)readBindU32(bytes, offset + 28), import.entryNameChars, out import.entryNameLength);
+		WirFunctionSignatureInfo signature = functionSignatureInfo(image, function);
+		import.parameterCount = signature.parameterCount;
+		import.returnType = signature.returnType;
+		for (byte parameter = 0; parameter < import.parameterCount && parameter < 16; parameter++)
+			import.parameterTypes[parameter] = signature.parameterTypes[parameter];
+		if (!isSupportedNativeImportSignature(module, import))
+			diagnostics.add(bindErrorWithValue(UNSUPPORTED_NATIVE_SIGNATURE, import.id.raw()));
+		module.imports[module.importCount] = import;
+		module.importCount++;
+	}
+}
+
+public WirBindResult bindWirImage(const byte[] bytes, WirTarget target, WirBindOptions options)
+{
+	WirReadResult read = readWirImage(bytes);
+	WirBindResult result = default;
+	if (!read.succeeded())
+	{
+		result.diagnostics.add(bindError(read.code));
+		return result;
+	}
+	WirVerifier verifier = default;
+	WirVerifyResult verified = verifier.verifyImage(read.image);
+	if (!verified.succeeded())
+	{
+		result.diagnostics = verified.diagnostics;
+		return result;
+	}
+	WirBinder binder = default;
+	binder.bindInto(read.image, target, options, &result);
+	return result;
+}
+
+public bool bindWirImageInto(const byte[] bytes, WirTarget target, WirBindOptions options, WirBindResult* result)
+{
+	*result = default;
+	WirReadResult read = readWirImage(bytes);
+	if (!read.succeeded())
+	{
+		result.diagnostics.add(bindError(read.code));
+		return false;
+	}
+	WirVerifier verifier = default;
+	WirVerifyResult verified = verifier.verifyImage(read.image);
+	if (!verified.succeeded())
+	{
+		result.diagnostics = verified.diagnostics;
+		return false;
+	}
+	WirBinder binder = default;
+	binder.bindInto(read.image, target, options, result);
+	return result.succeeded();
+}
+
+void loadTypes(WirImageView image, WirTarget* target, WirBoundModule* module, WirDiagnosticList* diagnostics)
+{
+	WirSectionView section;
+	if (!image.findSection(TYPES, out section))
+		return;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		if (module.typeCount >= module.types.length)
+		{
+			diagnostics.add(bindErrorWithValue(EMITTER_CAPACITY_EXCEEDED, module.typeCount));
+			return;
+		}
+		nuint offset = i * WIR_TYPE_RECORD_SIZE;
+		WirBoundType type = default;
+		type.id = (WirTypeId)readBindU32(bytes, offset);
+		type.kind = (WirTypeKind)bytes[offset + 4];
+		type.primitive = (WirPrimitiveType)bytes[offset + 5];
+		type.relatedType = (WirTypeId)readBindU32(bytes, offset + 8);
+		type.countExpr = (WirConstExprId)readBindU32(bytes, offset + 12);
+		type.firstField = readBindU32(bytes, offset + 16);
+		type.fieldCount = readBindU32(bytes, offset + 20);
+		if (type.kind == PRIMITIVE)
+		{
+			type.byteSize = wirTargetPrimitiveSizeRef(target, type.primitive);
+			type.alignment = wirTargetPrimitiveAlignmentRef(target, type.primitive);
+			type.executionClass = wirTargetPrimitiveExecutionClassRef(target, type.primitive);
+		}
+		else if (type.kind == POINTER)
+		{
+			type.addressSpace = (WirAddressSpace)readBindU32(bytes, offset + 16);
+			type.pointerFlavor = (WirPointerFlavor)readBindU32(bytes, offset + 20);
+			if (type.addressSpace == NONE)
+				type.addressSpace = wirTargetDefaultAddressSpace(*target);
+			if (type.pointerFlavor == NONE)
+				type.pointerFlavor = wirTargetDefaultPointerFlavor(*target);
+			if (!targetSupportsPointerType(target, type))
+				diagnostics.add(bindErrorWithValue(TARGET_BINDING_FAILURE, type.id.raw()));
+			type.byteSize = targetPointerSize(target, type.addressSpace, type.pointerFlavor);
+			type.alignment = targetPointerAlignment(target, type.addressSpace, type.pointerFlavor);
+			type.executionClass = PTR;
+		}
+		module.types[module.typeCount] = type;
+		module.typeCount++;
+	}
+}
+
+bool targetSupportsPointerType(WirTarget* target, WirBoundType type)
+{
+	if (type.addressSpace == DATA && type.pointerFlavor == DATA)
+		return target.pointerSize != 0;
+	if (type.addressSpace == PROGRAM && type.pointerFlavor == PROGRAM)
+		return wirTargetSupportsProgramAddressSpace(*target) && target.pointerSize != 0;
+	return false;
+}
+
+uint targetPointerSize(WirTarget* target, WirAddressSpace addressSpace, WirPointerFlavor flavor)
+{
+	return target.pointerSize;
+}
+
+uint targetPointerAlignment(WirTarget* target, WirAddressSpace addressSpace, WirPointerFlavor flavor)
+{
+	return target.pointerAlignment;
+}
+
+void loadFields(WirImageView image, WirBoundModule* module, WirDiagnosticList* diagnostics)
+{
+	WirSectionView section;
+	if (!image.findSection(FIELDS, out section))
+		return;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		if (module.fieldCount >= module.fields.length)
+		{
+			diagnostics.add(bindErrorWithValue(EMITTER_CAPACITY_EXCEEDED, module.fieldCount));
+			return;
+		}
+		nuint offset = i * WIR_FIELD_RECORD_SIZE;
+		module.fields[module.fieldCount] = {
+			(WirFieldId)readBindU32(bytes, offset),
+			(WirTypeId)readBindU32(bytes, offset + 4),
+			(WirTypeId)readBindU32(bytes, offset + 12),
+			0
+		};
+		module.fieldCount++;
+	}
+}
+
+void layoutTypes(WirBoundModule* module)
+{
+	for (uint pass = 0; pass < 4; pass++)
+	{
+		for (uint i = 0; i < module.typeCount; i++)
+		{
+			if (module.types[i].kind == ARRAY)
+				layoutArray(module, i);
+			else if (module.types[i].kind == STRUCT)
+				layoutStruct(module, i);
+			else if (module.types[i].kind == UNION)
+				layoutUnion(module, i);
+		}
+	}
+}
+
+void layoutArray(WirBoundModule* module, uint index)
+{
+	WirBoundType element;
+	if (!findBoundTypeRef(module, module.types[index].relatedType, out element))
+		return;
+	long count = boundConstValueRef(module, module.types[index].countExpr);
+	if (count < 0)
+		count = 0;
+	module.types[index].alignment = element.alignment;
+	module.types[index].byteSize = element.byteSize * (ulong)count;
+	module.types[index].executionClass = OBJECT;
+}
+
+void layoutStruct(WirBoundModule* module, uint index)
+{
+	ulong offset = 0;
+	uint maxAlign = 1;
+	uint laidOut = 0;
+	for (uint fieldIndex = 0; fieldIndex < module.fieldCount && laidOut < module.types[index].fieldCount; fieldIndex++)
+	{
+		if (module.fields[fieldIndex].ownerType.raw() != module.types[index].id.raw())
+			continue;
+		WirBoundType fieldType;
+		if (!findBoundTypeRef(module, module.fields[fieldIndex].fieldType, out fieldType))
+			continue;
+		offset = alignU64(offset, fieldType.alignment);
+		module.fields[fieldIndex].offset = offset;
+		offset += fieldType.byteSize;
+		if (fieldType.alignment > maxAlign)
+			maxAlign = fieldType.alignment;
+		laidOut++;
+	}
+	module.types[index].alignment = maxAlign;
+	module.types[index].byteSize = alignU64(offset, maxAlign);
+	module.types[index].executionClass = OBJECT;
+}
+
+void layoutUnion(WirBoundModule* module, uint index)
+{
+	ulong size = 0;
+	uint maxAlign = 1;
+	uint laidOut = 0;
+	for (uint fieldIndex = 0; fieldIndex < module.fieldCount && laidOut < module.types[index].fieldCount; fieldIndex++)
+	{
+		if (module.fields[fieldIndex].ownerType.raw() != module.types[index].id.raw())
+			continue;
+		WirBoundType fieldType;
+		if (!findBoundTypeRef(module, module.fields[fieldIndex].fieldType, out fieldType))
+			continue;
+		if (fieldType.byteSize > size)
+			size = fieldType.byteSize;
+		if (fieldType.alignment > maxAlign)
+			maxAlign = fieldType.alignment;
+		laidOut++;
+	}
+	module.types[index].alignment = maxAlign;
+	module.types[index].byteSize = alignU64(size, maxAlign);
+	module.types[index].executionClass = OBJECT;
+}
+
+void evaluateConstants(WirImageView image, WirBoundModule* module, WirDiagnosticList* diagnostics)
+{
+	WirSectionView section;
+	if (!image.findSection(CONST_EXPR, out section))
+		return;
+	const byte[] bytes = section.payload();
+	WirConstEvalContext context = { image, module, bytes, section.entryCount(), default };
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		if (module.constantCount >= module.constants.length)
+		{
+			diagnostics.add(bindErrorWithValue(EMITTER_CAPACITY_EXCEEDED, module.constantCount));
+			return;
+		}
+		nuint offset = i * WIR_CONST_EXPR_RECORD_SIZE;
+		WirConstExprId id = (WirConstExprId)readBindU32(bytes, offset);
+		long value = 0;
+		evaluateConstExpr(&context, id, diagnostics, out value);
+	}
+}
+
+bool evaluateConstExpr(WirConstEvalContext* context, WirConstExprId id, WirDiagnosticList* diagnostics, out long value)
+{
+	value = 0;
+	uint rawId = id.raw();
+	if (rawId == 0 || rawId > context.exprCount || rawId > context.states.length)
+	{
+		diagnostics.add(bindErrorWithValue(TARGET_BINDING_FAILURE, rawId));
+		return false;
+	}
+	uint index = rawId - 1;
+	long cached = 0;
+	if (findBoundConstRef(context.module, id, out cached))
+	{
+		value = cached;
+		return true;
+	}
+	if (context.states[index] == 1)
+	{
+		diagnostics.add(bindErrorWithValue(CONST_EXPR_CYCLE, rawId));
+		return false;
+	}
+	if (context.states[index] == 2)
+	{
+		value = 0;
+		return true;
+	}
+	context.states[index] = 1;
+	nuint offset = (id.raw() - 1) * WIR_CONST_EXPR_RECORD_SIZE;
+	WirConstExprKind kind = (WirConstExprKind)context.exprBytes[offset + 4];
+	uint payload = readBindU32(context.exprBytes, offset + 12);
+	WirConstExprId left = (WirConstExprId)readBindU32(context.exprBytes, offset + 16);
+	WirConstExprId right = (WirConstExprId)readBindU32(context.exprBytes, offset + 20);
+	bool ok = true;
+	if (kind == LITERAL)
+		ok = literalValue(context.image, (WirConstLiteralId)payload, diagnostics, out value);
+	else if (kind == SIZEOF)
+		value = (long)boundTypeSizeRef(context.module, (WirTypeId)readBindU32(context.exprBytes, offset + 8));
+	else if (kind == ALIGNOF)
+		value = (long)boundTypeAlignmentRef(context.module, (WirTypeId)readBindU32(context.exprBytes, offset + 8));
+	else if (kind == OFFSETOF)
+		value = (long)boundFieldOffsetRef(context.module, (WirFieldId)payload);
+	else if (kind == ADD || kind == SUB || kind == MUL)
+	{
+		long leftValue = 0;
+		long rightValue = 0;
+		ok = evaluateConstExpr(context, left, diagnostics, out leftValue)
+			&& evaluateConstExpr(context, right, diagnostics, out rightValue);
+		if (ok && kind == ADD)
+			value = leftValue + rightValue;
+		else if (ok && kind == SUB)
+			value = leftValue - rightValue;
+		else if (ok)
+			value = leftValue * rightValue;
+	}
+	else
+	{
+		diagnostics.add(bindErrorWithValue(TARGET_BINDING_FAILURE, (uint)kind));
+		ok = false;
+	}
+
+	context.states[index] = ok ? (byte)2 : (byte)3;
+	if (ok)
+	{
+		if (context.module.constantCount >= context.module.constants.length)
+		{
+			diagnostics.add(bindErrorWithValue(EMITTER_CAPACITY_EXCEEDED, context.module.constantCount));
+			return false;
+		}
+		context.module.constants[context.module.constantCount] = { id, value, true };
+		context.module.constantCount++;
+	}
+	return ok;
+}
+
+void evaluateConstraints(WirImageView image, WirBoundModule* module, WirDiagnosticList* diagnostics)
+{
+	WirSectionView section;
+	if (!image.findSection(CONSTRAINTS, out section))
+		return;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_CONSTRAINT_RECORD_SIZE;
+		WirConstraintKind kind = (WirConstraintKind)readBindU32(bytes, offset + 4);
+		WirConstExprId expr = (WirConstExprId)readBindU32(bytes, offset + 8);
+		long value = boundConstValueRef(module, expr);
+		if (kind == POSITIVE && value <= 0)
+			diagnostics.add(bindErrorWithValue(CONSTRAINT_FAILED, (ulong)value));
+	}
+}
+
+public bool findBoundType(WirBoundModule module, WirTypeId id, out WirBoundType type)
+{
+	return findBoundTypeRef(&module, id, out type);
+}
+
+public bool findBoundTypeRef(WirBoundModule* module, WirTypeId id, out WirBoundType type)
+{
+	type = default;
+	for (uint i = 0; i < module.typeCount; i++)
+	{
+		if (module.types[i].id.raw() == id.raw())
+		{
+			type = module.types[i];
+			return true;
+		}
+	}
+	return false;
+}
+
+public ulong boundTypeSize(WirBoundModule module, WirTypeId id)
+{
+	return boundTypeSizeRef(&module, id);
+}
+
+public ulong boundTypeSizeRef(WirBoundModule* module, WirTypeId id)
+{
+	WirBoundType type;
+	if (findBoundTypeRef(module, id, out type))
+		return type.byteSize;
+	return 0;
+}
+
+public uint boundTypeAlignment(WirBoundModule module, WirTypeId id)
+{
+	return boundTypeAlignmentRef(&module, id);
+}
+
+public uint boundTypeAlignmentRef(WirBoundModule* module, WirTypeId id)
+{
+	WirBoundType type;
+	if (findBoundTypeRef(module, id, out type))
+		return type.alignment;
+	return 0;
+}
+
+public ulong boundFieldOffset(WirBoundModule module, WirFieldId id)
+{
+	return boundFieldOffsetRef(&module, id);
+}
+
+public ulong boundFieldOffsetRef(WirBoundModule* module, WirFieldId id)
+{
+	for (uint i = 0; i < module.fieldCount; i++)
+	{
+		if (module.fields[i].id.raw() == id.raw())
+			return module.fields[i].offset;
+	}
+	return 0;
+}
+
+public ulong boundFieldSizeRef(WirBoundModule* module, WirFieldId id)
+{
+	for (uint i = 0; i < module.fieldCount; i++)
+	{
+		if (module.fields[i].id.raw() == id.raw())
+			return boundTypeSizeRef(module, module.fields[i].fieldType);
+	}
+	return 0;
+}
+
+public long boundConstValue(WirBoundModule module, WirConstExprId id)
+{
+	return boundConstValueRef(&module, id);
+}
+
+public long boundConstValueRef(WirBoundModule* module, WirConstExprId id)
+{
+	long value = 0;
+	findBoundConstRef(module, id, out value);
+	return value;
+}
+
+public bool findBoundImport(WirBoundModule module, WirFunctionId function, out WirBoundImport import)
+{
+	return findBoundImportRef(&module, function, out import);
+}
+
+public bool findBoundImportRef(WirBoundModule* module, WirFunctionId function, out WirBoundImport import)
+{
+	import = default;
+	for (uint i = 0; i < module.importCount; i++)
+	{
+		if (module.imports[i].function.raw() == function.raw())
+		{
+			import = module.imports[i];
+			return true;
+		}
+	}
+	return false;
+}
+
+bool findBoundConst(WirBoundModule module, WirConstExprId id, out long value)
+{
+	return findBoundConstRef(&module, id, out value);
+}
+
+bool findBoundConstRef(WirBoundModule* module, WirConstExprId id, out long value)
+{
+	value = 0;
+	for (uint i = 0; i < module.constantCount; i++)
+	{
+		if (module.constants[i].id.raw() == id.raw())
+		{
+			value = module.constants[i].value;
+			return module.constants[i].valid;
+		}
+	}
+	return false;
+}
+
+bool isSupportedNativeImportSignature(WirBoundModule* module, WirBoundImport import)
+{
+	if (import.callingConvention != CDECL)
+		return false;
+	WirBoundType returnType;
+	if (!findBoundTypeRef(module, import.returnType, out returnType))
+		return false;
+	return returnType.executionClass == I8
+		|| returnType.executionClass == I16
+		|| returnType.executionClass == I32
+		|| returnType.executionClass == I64
+		|| returnType.executionClass == FP32
+		|| returnType.executionClass == FP64
+		|| returnType.executionClass == PTR
+		|| returnType.executionClass == VOID;
+}
+
+byte functionParameterCount(WirImageView image, WirFunctionId function)
+{
+	WirFunctionSignatureInfo signature = functionSignatureInfo(image, function);
+	if (signature.found)
+		return signature.parameterCount;
+	WirSectionView section;
+	if (!image.findSection(FUNCTIONS, out section))
+		return 0;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
+		if (readBindU32(bytes, offset) == function.raw())
+			return bytes[offset + 21];
+	}
+	return 0;
+}
+
+WirTypeId functionReturnType(WirImageView image, WirFunctionId function)
+{
+	WirFunctionSignatureInfo signature = functionSignatureInfo(image, function);
+	if (signature.found)
+		return signature.returnType;
+	WirSectionView section;
+	if (!image.findSection(FUNCTIONS, out section))
+		return (WirTypeId)0;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
+		if (readBindU32(bytes, offset) == function.raw())
+			return (WirTypeId)readBindU32(bytes, offset + 8);
+	}
+	return (WirTypeId)0;
+}
+
+WirFunctionSignatureInfo functionSignatureInfo(WirImageView image, WirFunctionId function)
+{
+	WirFunctionSignatureInfo signature = default;
+	WirSectionView section;
+	if (!image.findSection(FUNCTION_SIGNATURES, out section))
+	{
+		signature.returnType = functionRecordReturnType(image, function);
+		signature.parameterCount = functionRecordParameterCount(image, function);
+		return signature;
+	}
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_SIGNATURE_RECORD_SIZE;
+		if (readBindU32(bytes, offset) != function.raw())
+			continue;
+		signature.found = true;
+		signature.returnType = (WirTypeId)readBindU32(bytes, offset + 4);
+		signature.parameterCount = bytes[offset + 8];
+		signature.flags = readBindU32(bytes, offset + 12);
+		for (byte parameter = 0; parameter < signature.parameterCount && parameter < 16; parameter++)
+			signature.parameterTypes[parameter] = (WirTypeId)readBindU32(bytes, offset + 16 + ((nuint)parameter * 4));
+		return signature;
+	}
+	signature.returnType = functionRecordReturnType(image, function);
+	signature.parameterCount = functionRecordParameterCount(image, function);
+	return signature;
+}
+
+byte functionRecordParameterCount(WirImageView image, WirFunctionId function)
+{
+	WirSectionView section;
+	if (!image.findSection(FUNCTIONS, out section))
+		return 0;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
+		if (readBindU32(bytes, offset) == function.raw())
+			return bytes[offset + 21];
+	}
+	return 0;
+}
+
+WirTypeId functionRecordReturnType(WirImageView image, WirFunctionId function)
+{
+	WirSectionView section;
+	if (!image.findSection(FUNCTIONS, out section))
+		return (WirTypeId)0;
+	const byte[] bytes = section.payload();
+	for (uint i = 0; i < section.entryCount(); i++)
+	{
+		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
+		if (readBindU32(bytes, offset) == function.raw())
+			return (WirTypeId)readBindU32(bytes, offset + 8);
+	}
+	return (WirTypeId)0;
+}
+
+void copyStringById(WirImageView image, WirStringId id, char[] destination, out nuint written)
+{
+	written = 0;
+	WirSectionView section;
+	if (!image.findSection(STRINGS, out section))
+		return;
+	const byte[] bytes = section.payload();
+	nuint offset = 0;
+	for (uint i = 1; i <= section.entryCount(); i++)
+	{
+		uint length = readBindU32(bytes, offset);
+		offset += 4;
+		if (i == id.raw())
+		{
+			nuint count = length;
+			if (count > destination.length)
+				count = destination.length;
+			for (nuint ch = 0; ch < count; ch++)
+				destination[ch] = (char)bytes[offset + ch];
+			written = count;
+			return;
+		}
+		offset += length;
+	}
+}
+
+bool literalValue(WirImageView image, WirConstLiteralId id, WirDiagnosticList* diagnostics, out long value)
+{
+	value = 0;
+	WirSectionView section;
+	if (!image.findSection(CONST_LITERALS, out section))
+	{
+		diagnostics.add(bindErrorWithValue(TARGET_BINDING_FAILURE, id.raw()));
+		return false;
+	}
+	if (id.raw() == 0 || id.raw() > section.entryCount())
+	{
+		diagnostics.add(bindErrorWithValue(TARGET_BINDING_FAILURE, id.raw()));
+		return false;
+	}
+	const byte[] bytes = section.payload();
+	nuint offset = (id.raw() - 1) * WIR_CONST_LITERAL_RECORD_SIZE;
+	value = (long)readBindU64(bytes, offset + 8);
+	return true;
+}
+
+ulong alignU64(ulong value, uint alignment)
+{
+	if (alignment <= 1)
+		return value;
+	ulong align = alignment;
+	ulong remainder = value % align;
+	if (remainder == 0)
+		return value;
+	return value + align - remainder;
+}
+
+WirDiagnostic bindError(WirDiagnosticCode code)
+{
+	return { ERROR, code, { NONE, NONE, (WirFunctionId)0, 0, 0 } };
+}
+
+WirDiagnostic bindErrorWithValue(WirDiagnosticCode code, ulong value)
+{
+	return { ERROR, code, { RECORD, NONE, (WirFunctionId)0, 0, value } };
+}
+
+uint readBindU32(const byte[] bytes, nuint offset)
+{
+	return (uint)bytes[offset]
+		| ((uint)bytes[offset + 1] << 8)
+		| ((uint)bytes[offset + 2] << 16)
+		| ((uint)bytes[offset + 3] << 24);
+}
+
+ulong readBindU64(const byte[] bytes, nuint offset)
+{
+	return (ulong)readBindU32(bytes, offset) | ((ulong)readBindU32(bytes, offset + 4) << 32);
+}
