@@ -1,0 +1,437 @@
+namespace Wstn;
+
+/// Defines the byte width of one WIR predicate record.
+public inline uint WIR_PREDICATE_RECORD_SIZE = 12;
+
+/// Defines the hard v1 node limit for one predicate evaluation.
+public inline uint WIR_PREDICATE_MAX_EVALUATION_NODES = 4096;
+
+/// Defines the bounded capacity of the in-memory predicate builder.
+public inline uint WIR_PREDICATE_BUILDER_CAPACITY = 256;
+
+/// Identifies a target fact in a frozen fact universe.
+public newtype WirFactId: uint
+{
+	/// Reports whether this ID is the reserved null value.
+	public bool isNone() => (uint)this == 0;
+
+	/// Returns the underlying 32-bit identifier.
+	public uint raw() => (uint)this;
+}
+
+/// Identifies a Boolean predicate node in one WIR predicate pool.
+/// @remarks Zero denotes an implicit true predicate. Nonzero identifiers
+/// are one-based indexes into the pool.
+public newtype WirPredicateId: uint
+{
+	/// Reports whether this ID denotes the implicit true predicate.
+	public bool isImplicitTrue() => (uint)this == 0;
+
+	/// Returns the underlying 32-bit identifier.
+	public uint raw() => (uint)this;
+}
+
+/// Defines the packed operation stored in a WIR predicate record.
+public enum WirPredicateOpcode: byte
+{
+	TRUE = 1,
+	FALSE = 2,
+	FACT = 3,
+	NOT = 4,
+	AND = 5,
+	OR = 6,
+}
+
+/// Reports structural validation of a WIR predicate pool.
+public enum WirPredicateValidationStatus
+{
+	OK,
+	MALFORMED,
+	RESOURCE_LIMIT,
+}
+
+/// Reports the stable result of evaluating a WIR predicate.
+public enum WirPredicateEvaluationStatus
+{
+	TRUE,
+	FALSE,
+	UNKNOWN_FACT,
+	MALFORMED,
+	RESOURCE_LIMIT,
+}
+
+/// Limits iterative WIR predicate validation and evaluation.
+public struct WirPredicateOptions
+{
+	uint maxNodes;
+}
+
+/// Supplies one known fact value to predicate evaluation.
+public struct WirFactAssignment
+{
+	WirFactId fact;
+	bool value;
+}
+
+/// Views fixed-width predicate records without copying them.
+public struct WirPredicatePoolView
+{
+	const byte[] bytes;
+	uint nodeCount;
+
+	/// Returns the number of predicate nodes in the pool.
+	public uint count() => this.nodeCount;
+
+	/// Returns the operation stored for a predicate node.
+	/// - id: A nonzero predicate ID in this pool.
+	public WirPredicateOpcode operation(WirPredicateId id)
+	{
+		return (WirPredicateOpcode)this.bytes[predicateRecordOffset(id)];
+	}
+
+	/// Returns the first operand or fact ID stored for a predicate node.
+	/// - id: A nonzero predicate ID in this pool.
+	public uint first(WirPredicateId id)
+	{
+		return readPredicateU32(this.bytes, predicateRecordOffset(id) + 4);
+	}
+
+	/// Returns the second operand stored for a predicate node.
+	/// - id: A nonzero predicate ID in this pool.
+	public uint second(WirPredicateId id)
+	{
+		return readPredicateU32(this.bytes, predicateRecordOffset(id) + 8);
+	}
+}
+
+/// Contains encoded predicate bytes produced by [WirPredicateBuilder].
+public struct WirPredicateWriteResult
+{
+	WirPredicateValidationStatus status;
+	byte[] bytes;
+	uint nodeCount;
+
+	/// Reports whether predicate encoding succeeded.
+	public bool succeeded() => this.status == OK;
+}
+
+struct WirPredicateBuilderRecord
+{
+	WirPredicateOpcode operation;
+	uint first;
+	uint second;
+}
+
+/// Builds a bounded, canonical WIR predicate DAG.
+/// @remarks The builder interns identical records and applies the v1 constant,
+/// idempotence, double-negation, and commutative-ordering rewrites. It does not
+/// attempt general Boolean minimization.
+public fixed struct WirPredicateBuilder
+{
+	fixed WirPredicateBuilderRecord[WIR_PREDICATE_BUILDER_CAPACITY] records;
+	uint nodeCount;
+	bool exceededCapacity;
+
+	/// Adds or reuses a Boolean constant node.
+	/// - value: The constant value.
+	public WirPredicateId constant(bool value)
+	{
+		if (value)
+			return internPredicateRecord(this, WirPredicateOpcode.TRUE, 0, 0);
+		return internPredicateRecord(this, WirPredicateOpcode.FALSE, 0, 0);
+	}
+
+	/// Adds or reuses a target-fact node.
+	/// - fact: The nonzero fact ID referenced by the predicate.
+	public WirPredicateId fact(WirFactId fact)
+	{
+		if (fact.isNone())
+			return invalidBuiltPredicate(this);
+		return internPredicateRecord(this, WirPredicateOpcode.FACT, fact.raw(), 0);
+	}
+
+	/// Adds a canonical logical negation.
+	/// - operand: The predicate to negate.
+	public WirPredicateId negate(WirPredicateId operand)
+	{
+		if (!validBuiltPredicate(this, operand))
+			return invalidBuiltPredicate(this);
+		WirPredicateBuilderRecord source = this.records[operand.raw() - 1];
+		if (source.operation == WirPredicateOpcode.TRUE)
+			return this.constant(false);
+		if (source.operation == WirPredicateOpcode.FALSE)
+			return this.constant(true);
+		if (source.operation == WirPredicateOpcode.NOT)
+			return (WirPredicateId)source.first;
+		return internPredicateRecord(this, WirPredicateOpcode.NOT, operand.raw(), 0);
+	}
+
+	/// Adds a canonical logical conjunction.
+	/// - left: The left predicate.
+	/// - right: The right predicate.
+	public WirPredicateId both(WirPredicateId left, WirPredicateId right)
+	{
+		return combineBuiltPredicates(this, WirPredicateOpcode.AND, left, right);
+	}
+
+	/// Adds a canonical logical disjunction.
+	/// - left: The left predicate.
+	/// - right: The right predicate.
+	public WirPredicateId either(WirPredicateId left, WirPredicateId right)
+	{
+		return combineBuiltPredicates(this, WirPredicateOpcode.OR, left, right);
+	}
+
+	/// Encodes all interned nodes as fixed-width WIR records.
+	/// @remarks The returned byte array is owned by the caller's allocation
+	/// context. A prior capacity failure returns [RESOURCE_LIMIT] and no bytes.
+	public WirPredicateWriteResult write(within allocator)
+	{
+		if (this.exceededCapacity)
+			return { RESOURCE_LIMIT, default, 0 };
+		byte[] bytes = new byte[(nuint)this.nodeCount * WIR_PREDICATE_RECORD_SIZE];
+		for (uint index = 0; index < this.nodeCount; index++)
+		{
+			nuint offset = (nuint)index * WIR_PREDICATE_RECORD_SIZE;
+			bytes[offset] = (byte)this.records[index].operation;
+			bytes[offset + 1] = 0;
+			bytes[offset + 2] = 0;
+			bytes[offset + 3] = 0;
+			writePredicateU32(bytes, offset + 4, this.records[index].first);
+			writePredicateU32(bytes, offset + 8, this.records[index].second);
+		}
+		return { OK, bytes, this.nodeCount };
+	}
+}
+
+/// Validates a topologically ordered WIR predicate pool without recursion.
+/// - pool: The borrowed fixed-width predicate records.
+/// - options: The maximum accepted node count; zero selects the hard v1 limit.
+public WirPredicateValidationStatus validateWirPredicatePool(
+	WirPredicatePoolView pool,
+	const WirPredicateOptions* options = null)
+{
+	uint limit = predicateNodeLimit(options);
+	if (pool.nodeCount > limit || pool.nodeCount > WIR_PREDICATE_MAX_EVALUATION_NODES)
+		return RESOURCE_LIMIT;
+	if ((ulong)pool.nodeCount * WIR_PREDICATE_RECORD_SIZE != (ulong)pool.bytes.length)
+		return MALFORMED;
+	for (uint index = 0; index < pool.nodeCount; index++)
+	{
+		nuint offset = (nuint)index * WIR_PREDICATE_RECORD_SIZE;
+		if (pool.bytes[offset + 1] != (byte)0
+			|| pool.bytes[offset + 2] != (byte)0
+			|| pool.bytes[offset + 3] != (byte)0)
+			return MALFORMED;
+		WirPredicateOpcode operation = (WirPredicateOpcode)pool.bytes[offset];
+		uint first = readPredicateU32(pool.bytes, offset + 4);
+		uint second = readPredicateU32(pool.bytes, offset + 8);
+		uint id = index + 1;
+		if (operation == WirPredicateOpcode.TRUE || operation == WirPredicateOpcode.FALSE)
+		{
+			if (first != 0 || second != 0)
+				return MALFORMED;
+		}
+		else if (operation == WirPredicateOpcode.FACT)
+		{
+			if (first == 0 || second != 0)
+				return MALFORMED;
+		}
+		else if (operation == WirPredicateOpcode.NOT)
+		{
+			if (first == 0 || first >= id || second != 0)
+				return MALFORMED;
+		}
+		else if (operation == WirPredicateOpcode.AND || operation == WirPredicateOpcode.OR)
+		{
+			if (first == 0 || second == 0 || first >= id || second >= id || first > second)
+				return MALFORMED;
+		}
+		else
+			return MALFORMED;
+	}
+	return OK;
+}
+
+/// Evaluates a predicate against known target facts without recursion.
+/// @remarks Missing fact assignments produce [UNKNOWN_FACT] unless Boolean
+/// short-circuit semantics determine the result without that fact.
+/// - pool: The validated or untrusted predicate pool.
+/// - root: The root predicate; zero means implicit true.
+/// - facts: The known fact values.
+/// - options: The maximum accepted node count; zero selects the hard v1 limit.
+public WirPredicateEvaluationStatus evaluateWirPredicate(
+	WirPredicatePoolView pool,
+	WirPredicateId root,
+	const WirFactAssignment[] facts,
+	const WirPredicateOptions* options = null)
+{
+	WirPredicateValidationStatus validation = validateWirPredicatePool(pool, options);
+	if (validation == WirPredicateValidationStatus.RESOURCE_LIMIT)
+		return WirPredicateEvaluationStatus.RESOURCE_LIMIT;
+	if (validation != WirPredicateValidationStatus.OK)
+		return WirPredicateEvaluationStatus.MALFORMED;
+	if (root.isImplicitTrue())
+		return WirPredicateEvaluationStatus.TRUE;
+	if (root.raw() > pool.nodeCount)
+		return WirPredicateEvaluationStatus.MALFORMED;
+
+	fixed byte[WIR_PREDICATE_MAX_EVALUATION_NODES] values = default;
+	for (uint index = 0; index < pool.nodeCount; index++)
+	{
+		WirPredicateId id = (WirPredicateId)(index + 1);
+		WirPredicateOpcode operation = pool.operation(id);
+		uint first = pool.first(id);
+		uint second = pool.second(id);
+		if (operation == WirPredicateOpcode.TRUE)
+			values[index] = 2;
+		else if (operation == WirPredicateOpcode.FALSE)
+			values[index] = 1;
+		else if (operation == WirPredicateOpcode.FACT)
+			values[index] = predicateFactValue((WirFactId)first, facts);
+		else if (operation == WirPredicateOpcode.NOT)
+			values[index] = predicateNot(values[first - 1]);
+		else if (operation == WirPredicateOpcode.AND)
+			values[index] = predicateAnd(values[first - 1], values[second - 1]);
+		else
+			values[index] = predicateOr(values[first - 1], values[second - 1]);
+	}
+	byte value = values[root.raw() - 1];
+	if (value == 1)
+		return WirPredicateEvaluationStatus.FALSE;
+	if (value == 2)
+		return WirPredicateEvaluationStatus.TRUE;
+	return WirPredicateEvaluationStatus.UNKNOWN_FACT;
+}
+
+WirPredicateId combineBuiltPredicates(
+	WirPredicateBuilder* builder,
+	WirPredicateOpcode operation,
+	WirPredicateId left,
+	WirPredicateId right)
+{
+	if (!validBuiltPredicate(builder, left) || !validBuiltPredicate(builder, right))
+		return invalidBuiltPredicate(builder);
+	if (left == right)
+		return left;
+	WirPredicateOpcode leftOperation = builder.records[left.raw() - 1].operation;
+	WirPredicateOpcode rightOperation = builder.records[right.raw() - 1].operation;
+	if (operation == WirPredicateOpcode.AND)
+	{
+		if (leftOperation == WirPredicateOpcode.FALSE || rightOperation == WirPredicateOpcode.FALSE)
+			return builder.constant(false);
+		if (leftOperation == WirPredicateOpcode.TRUE)
+			return right;
+		if (rightOperation == WirPredicateOpcode.TRUE)
+			return left;
+	}
+	else
+	{
+		if (leftOperation == WirPredicateOpcode.TRUE || rightOperation == WirPredicateOpcode.TRUE)
+			return builder.constant(true);
+		if (leftOperation == WirPredicateOpcode.FALSE)
+			return right;
+		if (rightOperation == WirPredicateOpcode.FALSE)
+			return left;
+	}
+	if (left.raw() > right.raw())
+	{
+		WirPredicateId temporary = left;
+		left = right;
+		right = temporary;
+	}
+	return internPredicateRecord(builder, operation, left.raw(), right.raw());
+}
+
+WirPredicateId internPredicateRecord(
+	WirPredicateBuilder* builder,
+	WirPredicateOpcode operation,
+	uint first,
+	uint second)
+{
+	for (uint index = 0; index < builder.nodeCount; index++)
+	{
+		WirPredicateBuilderRecord record = builder.records[index];
+		if (record.operation == operation && record.first == first && record.second == second)
+			return (WirPredicateId)(index + 1);
+	}
+	if (builder.nodeCount >= WIR_PREDICATE_BUILDER_CAPACITY)
+		return invalidBuiltPredicate(builder);
+	builder.records[builder.nodeCount] = { operation, first, second };
+	builder.nodeCount++;
+	return (WirPredicateId)builder.nodeCount;
+}
+
+WirPredicateId invalidBuiltPredicate(WirPredicateBuilder* builder)
+{
+	builder.exceededCapacity = true;
+	return (WirPredicateId)0;
+}
+
+bool validBuiltPredicate(WirPredicateBuilder* builder, WirPredicateId id)
+{
+	return !id.isImplicitTrue() && id.raw() <= builder.nodeCount;
+}
+
+uint predicateNodeLimit(const WirPredicateOptions* options)
+{
+	if (options == null || options.maxNodes == 0)
+		return WIR_PREDICATE_MAX_EVALUATION_NODES;
+	return options.maxNodes;
+}
+
+byte predicateFactValue(WirFactId fact, const WirFactAssignment[] facts)
+{
+	for (nuint index = 0; index < facts.length; index++)
+		if (facts[index].fact == fact)
+			return facts[index].value ? 2 : 1;
+	return 3;
+}
+
+byte predicateNot(byte value)
+{
+	if (value == 1)
+		return 2;
+	if (value == 2)
+		return 1;
+	return 3;
+}
+
+byte predicateAnd(byte left, byte right)
+{
+	if (left == 1 || right == 1)
+		return 1;
+	if (left == 2 && right == 2)
+		return 2;
+	return 3;
+}
+
+byte predicateOr(byte left, byte right)
+{
+	if (left == 2 || right == 2)
+		return 2;
+	if (left == 1 && right == 1)
+		return 1;
+	return 3;
+}
+
+nuint predicateRecordOffset(WirPredicateId id)
+{
+	return (nuint)(id.raw() - 1) * WIR_PREDICATE_RECORD_SIZE;
+}
+
+uint readPredicateU32(const byte[] bytes, nuint offset)
+{
+	return (uint)bytes[offset]
+		| ((uint)bytes[offset + 1] << 8)
+		| ((uint)bytes[offset + 2] << 16)
+		| ((uint)bytes[offset + 3] << 24);
+}
+
+internal void writePredicateU32(byte[] bytes, nuint offset, uint value)
+{
+	bytes[offset] = (byte)(value & 0xFF);
+	bytes[offset + 1] = (byte)((value >> 8) & 0xFF);
+	bytes[offset + 2] = (byte)((value >> 16) & 0xFF);
+	bytes[offset + 3] = (byte)((value >> 24) & 0xFF);
+}

@@ -38,18 +38,22 @@ without wrapping before a pointer or source read is formed.
 
 ## Standard section and feature vocabulary
 
-Section values 1–27 are: `STRINGS`, `FILES`, `SEMANTIC_PROFILE`, `EXTENSIONS`,
+Section values 1–28 are: `STRINGS`, `FILES`, `SEMANTIC_PROFILE`, `EXTENSIONS`,
 `TYPES`, `FIELDS`, `CONST_LITERALS`, `CONST_EXPR`, `CONSTRAINTS`, `RODATA`,
 `GLOBALS`, `INITIALIZERS`, `FUNCTIONS`, `REG_TYPES`, `LOCAL_OBJECTS`,
 `REF_TABLES`, `CALLSITES`, `SWITCHES`, `CODE`, `IMPORTS`, `EXPORTS`,
 `DEBUG_LINES`, `DEBUG_SCOPES`, `DEBUG_LOCATIONS`, `FEATURES`,
-`FUNCTION_SIGNATURES`, and `METADATA_TABLES`, in that exact order. Zero means
-no section. Features are zero `NONE`, 1 `LARGE_IDS_64` (recognized but not
-emitted by B2), 2 `OPTIONAL_DEBUG`, and 3 `METADATA_TABLES`.
+`FUNCTION_SIGNATURES`, `METADATA_TABLES`, and `PREDICATES`, in that exact order.
+Zero means no section. Features are zero `NONE`, 1 `LARGE_IDS_64` (recognized
+but not emitted by B2), 2 `OPTIONAL_DEBUG`, 3 `METADATA_TABLES`, and 4
+`PREDICATES`.
 
 `METADATA_TABLES` is section kind 27 and requires the `METADATA_TABLES` feature.
 It is a language-neutral container facility. Its schema and table identifiers
 are 32-bit values, and its table references are explicitly 16- or 32-bit.
+
+`PREDICATES` is section kind 28 and requires the `PREDICATES` feature. Its
+fixed-width DAG encoding is defined by [wir-predicates-v1.md](wir-predicates-v1.md).
 
 | Case | Reader result |
 |---|---|

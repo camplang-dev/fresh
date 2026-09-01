@@ -41,5 +41,5 @@ bin/waystone disassemble -o sample.lossless.wirs sample.wir
 ```
 
 See [docs/cli.md](docs/cli.md) for exit codes, stream ownership, and atomic
-no-clobber output behavior. Container, metadata, JSON, and lossless WIRS details
-are defined by the versioned documents in `docs/`.
+no-clobber output behavior. Container, predicates, metadata, JSON, and lossless
+WIRS details are defined by the versioned documents in `docs/`.
