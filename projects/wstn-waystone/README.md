@@ -24,6 +24,10 @@ The standard metadata-table implementation is isolated in `wstn-metadata` and
 depends on the core container, reader, writer, and verifier modules. It owns
 language-neutral physical storage and does not define Camp metadata semantics.
 
+The target lifecycle begins in `wstn-target`: mutable builders freeze immutable
+catalog generations, and selected contexts pin those generations independently.
+See [docs/target-catalog-lifecycle.md](docs/target-catalog-lifecycle.md).
+
 ## Initial command-line surface
 
 Build `modules/wstn-tool/wstn-tool.campbuild` to produce `bin/waystone`. The B2
