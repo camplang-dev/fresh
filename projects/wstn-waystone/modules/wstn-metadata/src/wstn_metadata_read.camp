@@ -73,11 +73,82 @@ public struct WirMetadataColumnView
 	public uint nameId() => metadataReadU32(this.bytes, this.descriptorOffset + 8);
 	public WirMetadataPhysicalType physicalType() => (WirMetadataPhysicalType)this.bytes[this.descriptorOffset + 12];
 	public WirMetadataEntityDomain entityDomain() => (WirMetadataEntityDomain)this.bytes[this.descriptorOffset + 13];
+	public byte nullBit() => this.bytes[this.descriptorOffset + 14];
 	public uint flags() => metadataReadU32(this.bytes, this.descriptorOffset + 16);
 	public uint rowOffset() => metadataReadU32(this.bytes, this.descriptorOffset + 20);
 	public uint width() => metadataReadU32(this.bytes, this.descriptorOffset + 24);
 	public uint targetSet() => metadataReadU32(this.bytes, this.descriptorOffset + 28);
 	public uint targetTable() => metadataReadU32(this.bytes, this.descriptorOffset + 32);
+}
+
+/// Provides a borrowed view and bounded lookup over a persisted sorted index.
+public struct WirMetadataIndexView
+{
+	const byte[] bytes;
+	nuint descriptorOffset;
+
+	public uint id() => metadataReadU32(this.bytes, this.descriptorOffset);
+	public uint tableId() => metadataReadU32(this.bytes, this.descriptorOffset + 4);
+	public uint flags() => metadataReadU32(this.bytes, this.descriptorOffset + 12);
+	public byte keyCount() => this.bytes[this.descriptorOffset + 16];
+	public byte rowIdWidth() => this.bytes[this.descriptorOffset + 17];
+	public uint rowIdCount() => metadataReadU32(this.bytes, this.descriptorOffset + 24);
+	public uint keyColumn(byte keyIndex) => metadataReadU32(this.bytes, this.descriptorOffset + 28 + (nuint)keyIndex * 4);
+
+	/// Returns a row ID from the persisted sorted order.
+	public uint rowIdAt(uint ordinal)
+	{
+		nuint offset = (nuint)metadataReadU32(this.bytes, this.descriptorOffset + 20) + (nuint)ordinal * this.rowIdWidth();
+		return this.rowIdWidth() == 2 ? (uint)metadataReadU16(this.bytes, offset) : metadataReadU32(this.bytes, offset);
+	}
+
+	/// Finds the contiguous equal-key range using bounded binary search.
+	/// @remarks Values for string columns are one-based metadata string IDs.
+	/// The search performs no allocations and never copies the table.
+	/// - metadata: Verified metadata containing this index and table.
+	/// - key: Up to four values and a matching null mask.
+	/// - firstOrdinal: Receives the first index ordinal in the range.
+	/// - matchCount: Receives the number of matching row IDs.
+	/// - telemetry: Receives comparison and allocation counts.
+	public bool equalRange(
+		WirMetadataView* metadata,
+		WirMetadataIndexKey* key,
+		out uint firstOrdinal,
+		out uint matchCount,
+		WirMetadataIndexTelemetry* telemetry)
+	{
+		firstOrdinal = 0;
+		matchCount = 0;
+		telemetry.comparisons = 0;
+		telemetry.allocations = 0;
+		uint low = 0;
+		uint high = this.rowIdCount();
+		while (low < high)
+		{
+			uint middle = low + (high - low) / 2;
+			int comparison = compareMetadataIndexRow(metadata, this, this.rowIdAt(middle), key);
+			telemetry.comparisons++;
+			if (comparison < 0)
+				low = middle + 1;
+			else
+				high = middle;
+		}
+		uint first = low;
+		high = this.rowIdCount();
+		while (low < high)
+		{
+			uint middle = low + (high - low) / 2;
+			int comparison = compareMetadataIndexRow(metadata, this, this.rowIdAt(middle), key);
+			telemetry.comparisons++;
+			if (comparison <= 0)
+				low = middle + 1;
+			else
+				high = middle;
+		}
+		firstOrdinal = first;
+		matchCount = low - first;
+		return matchCount != 0;
+	}
 }
 
 /// Provides allocation-free access to a verified metadata section.
@@ -89,6 +160,7 @@ public struct WirMetadataView
 	public uint tableCount() => metadataReadU32(this.bytes, 16);
 	public uint columnCount() => metadataReadU32(this.bytes, 20);
 	public uint stringCount() => metadataReadU32(this.bytes, 28);
+	public uint indexCount() => metadataReadU32(this.bytes, 24);
 
 	/// Finds a table by its set and table identifiers.
 	public bool findTable(uint setId, uint tableId, out WirMetadataTableView table)
@@ -118,6 +190,23 @@ public struct WirMetadataView
 			if (metadataReadU32(this.bytes, offset) == columnId && metadataReadU32(this.bytes, offset + 4) == tableId)
 			{
 				column = { this.bytes, offset };
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/// Finds a persisted index in a selected table.
+	public bool findIndex(uint tableId, uint indexId, out WirMetadataIndexView index)
+	{
+		index = default;
+		nuint indexesOffset = (nuint)metadataReadU32(this.bytes, 44);
+		for (uint indexOrdinal = 0; indexOrdinal < this.indexCount(); indexOrdinal++)
+		{
+			nuint offset = indexesOffset + (nuint)indexOrdinal * WIR_METADATA_INDEX_SIZE;
+			if (metadataReadU32(this.bytes, offset) == indexId && metadataReadU32(this.bytes, offset + 4) == tableId)
+			{
+				index = { this.bytes, offset };
 				return true;
 			}
 		}
@@ -161,6 +250,8 @@ public WirMetadataReadResult readWirMetadata(const byte[] imageBytes)
 	if (!read.image.findSection(METADATA_TABLES, out section))
 		return { default, SECTION_OUT_OF_RANGE, 0 };
 	WirDiagnosticCode code = verifyWirMetadataSection(section.payload(), section.offset());
+	if (code == OK)
+		code = verifyWirMetadataEntityReferences(read.image, section);
 	return { { section.payload() }, code, metadataFailureOffset() };
 }
 
@@ -177,4 +268,79 @@ internal uint metadataReadU32(const byte[] bytes, nuint offset)
 internal ulong metadataReadU64(const byte[] bytes, nuint offset)
 {
 	return (ulong)metadataReadU32(bytes, offset) | ((ulong)metadataReadU32(bytes, offset + 4) << 32);
+}
+
+internal int compareMetadataIndexRow(WirMetadataView* metadata, WirMetadataIndexView* index, uint rowId, WirMetadataIndexKey* key)
+{
+	WirMetadataTableView table;
+	if (!metadata.findTable(metadataTableSetId(metadata, index.tableId()), index.tableId(), out table))
+		return 0;
+	WirMetadataRowView row;
+	if (!table.row(rowId, out row))
+		return 0;
+	for (byte keyIndex = 0; keyIndex < index.keyCount(); keyIndex++)
+	{
+		WirMetadataColumnView column;
+		if (!metadata.findColumn(index.tableId(), index.keyColumn(keyIndex), out column))
+			return 0;
+		bool rowNull = (column.flags() & WIR_METADATA_COLUMN_NULLABLE) != 0 && row.isNull(column.nullBit());
+		bool keyNull = key.isNull(keyIndex);
+		if (rowNull != keyNull)
+		{
+			bool nullsFirst = (index.flags() & WIR_METADATA_INDEX_NULLS_FIRST) != 0;
+			return rowNull == nullsFirst ? -1 : 1;
+		}
+		if (rowNull)
+			continue;
+		int comparison = compareMetadataColumnValue(metadata, row, column, key.valueAt(keyIndex));
+		if (comparison != 0)
+			return comparison;
+	}
+	return 0;
+}
+
+internal uint metadataTableSetId(WirMetadataView* metadata, uint tableId)
+{
+	nuint tablesOffset = (nuint)metadataReadU32(metadata.bytes, 36);
+	for (uint tableOrdinal = 0; tableOrdinal < metadata.tableCount(); tableOrdinal++)
+	{
+		nuint offset = tablesOffset + (nuint)tableOrdinal * WIR_METADATA_TABLE_SIZE;
+		if (metadataReadU32(metadata.bytes, offset) == tableId)
+			return metadataReadU32(metadata.bytes, offset + 4);
+	}
+	return 0;
+}
+
+internal int compareMetadataColumnValue(WirMetadataView* metadata, WirMetadataRowView row, WirMetadataColumnView column, ulong keyValue)
+{
+	WirMetadataPhysicalType type = column.physicalType();
+	ulong rowValue = type == I8 || type == U8 || type == BOOL ? (ulong)row.u8(column.rowOffset())
+		: type == I16 || type == U16 || type == REF16 ? (ulong)row.u16(column.rowOffset())
+		: type == I64 || type == U64 || type == F64 ? row.u64(column.rowOffset())
+		: (ulong)row.u32(column.rowOffset());
+	if (type == STRING32)
+	{
+		const byte[] left;
+		const byte[] right;
+		if (!metadata.stringBytes((uint)rowValue, out left) || !metadata.stringBytes((uint)keyValue, out right))
+			return 0;
+		nuint common = left.length < right.length ? left.length : right.length;
+		for (nuint byteIndex = 0; byteIndex < common; byteIndex++)
+		{
+			if (left[byteIndex] < right[byteIndex])
+				return -1;
+			if (left[byteIndex] > right[byteIndex])
+				return 1;
+		}
+		if (left.length < right.length)
+			return -1;
+		if (left.length > right.length)
+			return 1;
+		return 0;
+	}
+	if (rowValue < keyValue)
+		return -1;
+	if (rowValue > keyValue)
+		return 1;
+	return 0;
 }

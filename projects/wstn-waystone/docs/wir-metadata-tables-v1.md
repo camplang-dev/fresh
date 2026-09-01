@@ -39,3 +39,24 @@ For example, bytes `01 00 2A 00 00 00` represent a row whose null bit zero is
 set, followed by one padding byte and an `U32` value 42 at row offset 2. A
 reader selects the row and columns directly from mapped or caller-owned bytes;
 it does not rebuild tables or producer-language declarations.
+
+`REF16` and `REF32` columns name a target metadata set and table and must match
+that table's 16- or 32-bit key width. `WIR_REF32` instead names exactly one
+standard WIR entity domain: type, function, global, import, or export. Other
+column types must not carry either target form. The verifier distinguishes an
+invalid domain declaration, a forbidden zero/null, and an out-of-range target.
+
+Each 48-byte sorted-index descriptor contains index ID, table ID, name, flags,
+key count (one through four), row-ID width, row-ID data offset/count, and four
+key-column IDs. Its immutable data is a complete array of table row IDs in
+lexicographic key order. Flags select uniqueness, nulls-first ordering, and the
+producer's declaration that the leading key is a stable prehash. Prehashing
+does not change equality: producers sort by `(hash, full key...)`, and lookup
+compares every declared component so collisions remain distinct.
+
+`WirMetadataIndexView.equalRange` performs lower- and upper-bound binary
+searches directly over persisted row IDs. Telemetry reports physical key
+comparisons and allocations; allocations are always zero. Equal nonunique keys
+produce a contiguous range in index order, while a unique index rejects equal
+adjacent keys during verification. No API performs joins or automatically
+follows references.
