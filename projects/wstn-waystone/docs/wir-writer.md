@@ -6,7 +6,8 @@ zero. Repeating the same section descriptors and bytes therefore emits the
 same image.
 
 The writer borrows section payload segments and never constructs a second
-complete image. Its maximum scratch object is the 92-byte header. A sink may
+complete image. Its declared stack-scratch bound is 512 bytes, including the
+SHA-256 state, header, one directory entry, digest, and padding window. A sink may
 write directly to a seekable destination, buffer a transaction, or spill its
 uncommitted transaction to a temporary file. Publication is the sink's
 `commit` operation; any writer or sink failure invokes `abort` and must leave

@@ -7,12 +7,45 @@ Container offsets and lengths are unsigned 64-bit values. Readers on hosts that
 cannot address a declared range must return a resource-limit status before
 forming a native pointer.
 
-The writer emits sections in ascending section-kind order unless an explicitly
-documented producer order is part of the semantic section contract. Padding is
-zero and all hashes cover the exact emitted byte range. A reader accepts the
-current major version and equal-or-lower known minor versions. An unknown
+Producer order is the canonical v1 section order. Padding is zero. The 32-byte
+content hash is SHA-256 over the complete image with bytes 60–91 treated as
+zero; the flags field, directory, padding, and every section byte are in the
+hash domain. A reader accepts major 0 and minor versions through 1. An unknown
 required feature or required section rejects the image; an unknown optional
-section is retained only when a preservation-capable reader is requested.
+section is ignored by an execution-only reader and retained by a future
+preservation-capable reader.
+
+## Header and directory
+
+| Header offset | Width | Field |
+|---:|---:|---|
+| 0 | 8 | `WSTN\r\n\x1A\n` magic |
+| 8 | 2 | major version |
+| 10 | 2 | minor version |
+| 12 | 4 | header size |
+| 16 | 4 | flags; bit 0 means content hash valid |
+| 20 | 8 | complete file size |
+| 28 | 8 | section-directory offset |
+| 36 | 4 | section count |
+| 40 | 4 | semantic-profile ID |
+| 44 | 16 | producer UUID |
+| 60 | 32 | SHA-256 content hash |
+
+Each 40-byte directory entry is kind `u32`, flags `u32`, offset `u64`, byte
+size `u64`, entry count `u32`, entry size `u32`, alignment `u32`, and reserved
+`u32`. Directory arithmetic and every `offset + size` relation are validated
+without wrapping before a pointer or source read is formed.
+
+## Standard section and feature vocabulary
+
+Section values 1–27 are: `STRINGS`, `FILES`, `SEMANTIC_PROFILE`, `EXTENSIONS`,
+`TYPES`, `FIELDS`, `CONST_LITERALS`, `CONST_EXPR`, `CONSTRAINTS`, `RODATA`,
+`GLOBALS`, `INITIALIZERS`, `FUNCTIONS`, `REG_TYPES`, `LOCAL_OBJECTS`,
+`REF_TABLES`, `CALLSITES`, `SWITCHES`, `CODE`, `IMPORTS`, `EXPORTS`,
+`DEBUG_LINES`, `DEBUG_SCOPES`, `DEBUG_LOCATIONS`, `FEATURES`,
+`FUNCTION_SIGNATURES`, and `METADATA_TABLES`, in that exact order. Zero means
+no section. Features are zero `NONE`, 1 `LARGE_IDS_64` (recognized but not
+emitted by B2), 2 `OPTIONAL_DEBUG`, and 3 `METADATA_TABLES`.
 
 `METADATA_TABLES` is section kind 27 and requires the `METADATA_TABLES` feature.
 It is a language-neutral container facility. Its schema and table identifiers
@@ -26,3 +59,9 @@ are 32-bit values, and its table references are explicitly 16- or 32-bit.
 | offset or size outside image | reject before access |
 | addressable range exceeds host profile | resource limit |
 | null reserved entity ID where non-null required | reject |
+
+Portable package WIR, temporary in-memory WIR, executable WIR, and metadata-only
+WIR all use this outer container. Their role is expressed by present sections
+and features, not by changing ID or offset widths. Unknown optional bytes are
+only promised byte preservation by the preservation profile introduced in
+B2.7; B2.1 readers may ignore them.
