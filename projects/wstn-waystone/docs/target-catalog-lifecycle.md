@@ -26,12 +26,14 @@ Builder construction, registration, observation, freezing, and destruction are
 not concurrently safe; callers externally serialize all access to one builder.
 Independent builders may be used concurrently.
 
-Every `TargetCatalog` query (`generation`, `hasBuiltInExtension`, `targetCount`,
-`targetAt`, `factCount`, and `factAt`) is safe to call concurrently.
+Every `TargetCatalog` query (`generation`, `hasBuiltInExtension`,
+`extensionCount`, `extensionAt`, `targetCount`, `targetAt`, `factCount`,
+`factAt`, `typeSpecCount`, `typeSpecAt`, `callSpecCount`, and `callSpecAt`) is
+safe to call concurrently.
 `createContext` is also safe concurrently because backing retention is atomic
 and creation writes only new context storage. Every `TargetContext` query
-(`catalogGeneration`, `hasBuiltInExtension`, `selectedTargetInfo`, `factCount`,
-and `factAt`) is safe concurrently.
+(`catalogGeneration`, `hasBuiltInExtension`, `extensionCount`, `extensionAt`,
+`selectedTargetInfo`, `factCount`, and `factAt`) is safe concurrently.
 
 Deletion of a particular facade must not race a call made through that same
 facade. Deleting another catalog facade while a context is in use is safe because
