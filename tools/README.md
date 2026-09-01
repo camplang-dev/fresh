@@ -5,6 +5,13 @@ generated data within ignored `bin/`, `pub/`, `cache/`, or `tmp/` directories,
 avoid machine-specific configuration, and produce stable diagnostics suitable
 for automation.
 
-The initial tools validate Camp source style and enforce the B1 migration scope.
-Build, test, clean, bootstrap, and plan-validation entry points are introduced
-as their implementation stages establish the behavior they verify.
+`build.sh`/`build.ps1`, `test.sh`/`test.ps1`, and
+`validate.sh`/`validate.ps1` provide the repository entry points. The bootstrap
+wrappers require `CAMP_BOOTSTRAP_TOOL`; they never discover or modify alpha
+implicitly. Structure, source, style, seeded-world, and plan validators remain
+individually callable so failures can be isolated without running a build.
+
+The baseline orchestrator currently covers the bootstrap modules established
+in B1. B2's complete WIR and metadata suites are module tests under
+`projects/wstn-waystone/modules/` and are recorded in the B2 evidence. Later
+segments extend the root suite only when their product graph is ready.
