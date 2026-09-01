@@ -46,4 +46,4 @@ echo "profile: package executable stub"
 time bin/waystone package-exe -o "$pack_file" "$wir_file"
 
 echo "profile: targeted runtime tests"
-time "$campc" test src/waystone-runtime/waystone-runtime.campbuild >/dev/null
+time "$campc" test modules/wstn-runtime/wstn-runtime.campbuild >/dev/null

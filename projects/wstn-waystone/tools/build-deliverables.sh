@@ -19,14 +19,14 @@ if (( ${#stale[@]} > 0 )); then
 	done
 fi
 
-(cd src/waystone && "${campc}" restore waystone.campbuild)
-(cd src/waystone-cli && "${campc}" restore waystone-cli.campbuild)
-(cd src/waystone-lib && "${campc}" restore waystone-lib.campbuild)
+(cd modules/wstn-tool && "${campc}" restore wstn-tool.campbuild)
+(cd modules/wstn-cli && "${campc}" restore wstn-cli.campbuild)
+(cd modules/wstn-lib && "${campc}" restore wstn-lib.campbuild)
 
-(cd src/waystone && "${campc}" build waystone.campbuild)
-(cd src/waystone-c99-cli && "${campc}" build waystone-c99-cli.campbuild)
-(cd src/waystone-aot-cli && "${campc}" build waystone-aot-cli.campbuild)
-(cd src/waystone-lib && "${campc}" build waystone-lib.campbuild)
+(cd modules/wstn-tool && "${campc}" build wstn-tool.campbuild)
+(cd modules/wstn-c99-cli && "${campc}" build wstn-c99-cli.campbuild)
+(cd modules/wstn-aot-cli && "${campc}" build wstn-aot-cli.campbuild)
+(cd modules/wstn-lib && "${campc}" build wstn-lib.campbuild)
 
 exec_dir="$(find bin -maxdepth 1 -type d -name "*_${profile}" ! -name "*_shared_${profile}" | sort | head -n 1)"
 shared_dir="$(find bin -maxdepth 1 -type d -name "*_shared_${profile}" | sort | head -n 1)"

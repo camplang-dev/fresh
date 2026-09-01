@@ -1,0 +1,22 @@
+# Camp Compiler
+
+`camp-compiler` is the self-hosted compiler product. It uses the single flat
+`Camp` namespace; module names organize build dependencies and never become
+namespaces.
+
+## Layout
+
+- `modules/` contains real compiler modules, each with a matching `.campbuild`.
+- `tests/` holds compiler-wide tests when a test is not owned by one module.
+- `docs/` contains product-specific architecture and operational notes.
+- `tools/` contains compiler-product orchestration when it is not repository-wide.
+- `bin/` and `tmp/` are generated/temporary roots and are ignored.
+
+During beta development modules reference other beta modules directly, as
+recorded by `../../docs/module-graph.tsv`. The alpha compiler is an external
+bootstrap executable only; it is never a source or package dependency.
+
+The first `camp-core` module provides the minimal buildable seed required for
+the B1 bootstrap smoke. Syntax, build, semantic, metadata, WIR, service, and
+front-end modules are introduced only in the segment where each gains a real
+implementation responsibility.
