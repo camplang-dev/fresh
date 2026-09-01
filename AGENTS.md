@@ -1,0 +1,65 @@
+# Beta Agent Instructions
+
+These instructions apply to all work under `beta/`.
+
+## Authority and scope
+
+- Treat `../1-self-hosting-program-plan.md`,
+  `../2-waystone-product-plan.md`, and
+  `../3-camp-compiler-architecture-plan.md` as the canonical architecture.
+- Follow the numbered `../B0-*.md` and `../B1-*.md` through `../B11-*.md`
+  implementation plans in order. Historical plans do not override them.
+- Keep implementation changes inside `beta/`. Do not modify the alpha compiler,
+  alpha standard library/packages, or playground as part of beta work.
+- Alpha may be invoked only as a pinned external bootstrap tool or behavior
+  oracle where the active stage permits it.
+
+## Local and sensitive information
+
+- Store host names, connection commands, credentials, private paths, and other
+  machine-local notes only in `beta/local/`.
+- `beta/local/` is ignored and must never be committed.
+- Do not put machine-identifying or sensitive information in tracked source,
+  READMEs, tests, logs, fixtures, manifests, or comments.
+- Keep remote work inside the agent-owned test location identified by the local
+  runbook. Never alter a user working copy or its remotes.
+
+## Work protocol
+
+- Work on one numbered stage at a time. Read its full completion criteria before
+  editing.
+- Use `rg`/`rg --files` first for searches and `apply_patch` for manual edits.
+- Preserve unrelated user changes and avoid destructive repository commands.
+- Run targeted tests while iterating, then every test required by the stage.
+- Platform-specific stdlib and Waystone target work requires Windows, Linux,
+  and macOS evidence. Generic code may use the implementation platform normally,
+  with the scheduled cross-platform insurance required by the plans.
+- Finish each stage with at least one commit carrying the exact trailer
+  `Beta-Stage: Bn.s`. Do not combine unfinished stages in that commit.
+- Check a stage criterion only after preserving its evidence. Check the stage in
+  the B0 ledger only after every criterion in the segment file is checked.
+- At every segment gate, run the required debt/refactoring review and implement
+  accepted gate-scoped refactorings before closure.
+
+## Code and documentation
+
+- Read and follow `docs/camp-coding-style.md` before writing Camp source. All new
+  beta Camp code and tests must conform to it. Imported historical source is not
+  subject to a wholesale style rewrite unless an active stage approves one.
+- Use the canonical flat namespaces and project/module/source naming rules.
+- Keep IDs 32-bit or narrower and maintain the legacy resource profiles.
+- Give every public API a basic caller-accessible doc comment. Use sparse,
+  helpful comments in non-trivial implementation code; do not narrate obvious
+  code or require blanket comments on private APIs.
+- Keep repository/project/module READMEs synchronized with actual layout,
+  dependencies, commands, and generated inputs.
+- Keep generated output in ignored `bin/`, `pub/`, `cache/`, or `tmp/` roots.
+
+## Completion discipline
+
+- A passing test without the required platform, artifact, measurement, or
+  compatibility evidence does not close a criterion.
+- Do not mark deferred work complete. Record it using the canonical closure
+  states and required owner/rationale/consequence/revisit trigger.
+- Do not weaken a criterion to match the implementation. Update the plan only
+  through an explicit reviewed planning decision.
