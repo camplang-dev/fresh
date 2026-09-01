@@ -23,3 +23,23 @@ baseline; its historical internal file names are not a beta namespace policy.
 The standard metadata-table implementation is isolated in `wstn-metadata` and
 depends on the core container, reader, writer, and verifier modules. It owns
 language-neutral physical storage and does not define Camp metadata semantics.
+
+## Initial command-line surface
+
+Build `modules/wstn-tool/wstn-tool.campbuild` to produce `bin/waystone`. The B2
+tool supports `assemble`, `verify`, `disassemble`, `run`, `inspect-metadata`,
+`metadata-json`, `package-exe`, and `package-lib`. Assembly and disassembly are
+thin wrappers over `WirsAssembler`/`WirsDisassembler`; metadata export calls the
+same bounded streaming API available to embedders.
+
+```sh
+bin/waystone assemble -o sample.wir sample.wirs
+bin/waystone verify sample.wir
+bin/waystone inspect-metadata sample.wir
+bin/waystone metadata-json --set 7 --table 11 sample.wir
+bin/waystone disassemble -o sample.lossless.wirs sample.wir
+```
+
+See [docs/cli.md](docs/cli.md) for exit codes, stream ownership, and atomic
+no-clobber output behavior. Container, metadata, JSON, and lossless WIRS details
+are defined by the versioned documents in `docs/`.

@@ -1,0 +1,44 @@
+# Waystone command-line contract
+
+The initial `waystone` executable is a thin frontend over callable `Wstn`
+library APIs. `--help` writes usage to standard output and exits 0. Argument
+errors write usage/diagnostics to standard error and exit 2. A command failure
+writes a `waystone:` diagnostic to standard error and exits 1. Successful
+non-running commands exit 0. `run` returns the interpreted program's integer
+result when execution succeeds.
+
+`verify` has no success output. `inspect-metadata` and `metadata-json` write to
+standard output unless `-o/--output` is supplied. No other successful command
+writes ordinary data to standard error. Structured library results retain the
+underlying `WirDiagnosticCode`; the CLI renders only stable consumer-facing
+terms and numeric details in B2.
+
+File-producing commands never overwrite an existing destination. They create
+`<destination>.waystone-tmp` exclusively, complete and close it, then rename it
+to the destination without overwrite. A failed write or rename removes the
+temporary file when possible. The destination therefore becomes visible as a
+complete file, and an existing destination remains byte-for-byte unchanged.
+An existing stale temporary path is also treated as a failure instead of being
+deleted implicitly.
+
+Commands and relevant options:
+
+```text
+waystone assemble -o FILE INPUT.wirs
+waystone verify INPUT.wir
+waystone disassemble -o FILE INPUT.wir
+waystone inspect-metadata [--set ID] [--table ID] [-o FILE] INPUT.wir
+waystone metadata-json [--set ID] [--table ID] [--expand]
+                       [--max-depth N] [--max-rows N] [--pretty]
+	                   [--max-bytes N]
+                       [-o FILE] INPUT.wir
+waystone run [--entry FUNCTION] INPUT.wir
+waystone package-exe -o FILE INPUT.wir
+waystone package-lib -o FILE INPUT.wir
+```
+
+Set, table, and entity IDs are unsigned 32-bit values. Lossless disassembly is
+the CLI default so metadata-only images, unknown producer schemas, explicit IDs,
+references, indexes, and extension bytes survive reassembly. JSON is compact by
+default; `--pretty` selects deterministic line breaks. Bounds that stop JSON
+early still produce a valid document marked `"incomplete": true`.
