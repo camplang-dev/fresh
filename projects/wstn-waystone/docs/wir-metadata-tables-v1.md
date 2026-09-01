@@ -26,6 +26,13 @@ domain, null-bit number (`0xFF` when non-nullable), flags, row offset, exact
 physical width, and reference target set/table. The row begins with its fixed
 null bitmap, followed by producer-chosen fixed offsets. Padding is zero.
 
+Set flag bit 0 means a dependency consumer must recognize the producer schema;
+bit 1 requires preservation by a semantic round trip; bits 2, 3, and 4 identify
+debug, documentation-bearing, and complete-interface sets. Structural
+verification remains schema-neutral. A dependency consumer separately supplies
+the set IDs and schema versions it understands; an unknown required set fails,
+while an optional preservable set remains valid and is copied byte-for-byte.
+
 Physical encodings are `BOOL`, `I8/U8`, `I16/U16`, `I32/U32`, `I64/U64`,
 `F32/F64`, `STRING32`, `BYTES`, `REF16/REF32`, and `WIR_REF32`. Integer and
 floating values use their exact little-endian bit representations. Boolean is

@@ -23,7 +23,7 @@ preservation-capable reader.
 | 8 | 2 | major version |
 | 10 | 2 | minor version |
 | 12 | 4 | header size |
-| 16 | 4 | flags; bit 0 means content hash valid |
+| 16 | 4 | flags; bit 0 means content hash valid; bit 1 means metadata-only |
 | 20 | 8 | complete file size |
 | 28 | 8 | section-directory offset |
 | 36 | 4 | section count |
@@ -65,3 +65,9 @@ WIR all use this outer container. Their role is expressed by present sections
 and features, not by changing ID or offset widths. Unknown optional bytes are
 only promised byte preservation by the preservation profile introduced in
 B2.7; B2.1 readers may ignore them.
+
+A metadata-only image sets header flag bit 1, contains `METADATA_TABLES`, and
+contains no `CODE`, `FUNCTIONS`, `GLOBALS`, or `INITIALIZERS` section. Readers
+reject a contradictory flag/section combination. Metadata-only images need no
+fake function or code record. Mixed executable images carry metadata without
+the role flag.
