@@ -27,6 +27,8 @@ language-neutral physical storage and does not define Camp metadata semantics.
 The target lifecycle begins in `wstn-target`: mutable builders freeze immutable
 catalog generations, and selected contexts pin those generations independently.
 See [docs/target-catalog-lifecycle.md](docs/target-catalog-lifecycle.md).
+The built-in fact vocabulary, variants, and support states are recorded in
+[docs/builtin-target-matrix.md](docs/builtin-target-matrix.md).
 
 ## Initial command-line surface
 
