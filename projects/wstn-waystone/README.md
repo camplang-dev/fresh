@@ -19,3 +19,7 @@ Camp release version.
 The canonical direct dependency graph is in `../../docs/module-graph.tsv` and
 is validated by the repository tooling. Current imported source remains a
 baseline; its historical internal file names are not a beta namespace policy.
+
+The standard metadata-table implementation is isolated in `wstn-metadata` and
+depends on the core container, reader, writer, and verifier modules. It owns
+language-neutral physical storage and does not define Camp metadata semantics.
