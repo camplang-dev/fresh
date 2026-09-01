@@ -75,15 +75,50 @@ public struct WirVerifyResult
 	public bool succeeded() => !this.diagnostics.hasErrors();
 }
 
+/// Describes one condition-sensitive reference between WIR entities.
+public struct WirConditionReference
+{
+	WirConditionEntityKind sourceKind;
+	uint sourceOwnerId;
+	uint sourceEntityId;
+	WirConditionEntityKind targetKind;
+	uint targetOwnerId;
+	uint targetEntityId;
+}
+
+/// Reports validation of one selected cross-condition reference.
+public enum WirConditionReferenceStatus
+{
+	OK,
+	INACTIVE_TARGET,
+	UNKNOWN_FACT,
+	MALFORMED,
+	RESOURCE_LIMIT,
+}
+
+/// Contains the exact entity IDs associated with reference validation.
+public struct WirConditionReferenceResult
+{
+	WirConditionReferenceStatus status;
+	uint sourceEntityId;
+	uint targetEntityId;
+
+	/// Reports whether the selected reference is legal.
+	public bool succeeded() => this.status == OK;
+}
+
 struct WirVerifier
 {
+	const WirFactAssignment[] facts;
+	bool applyConditions;
+
 	WirVerifyResult verifyImage(WirImageView image)
 	{
 		WirVerifyResult result = default;
 		verifySections(image, &result.diagnostics);
 		verifyCodeWithoutFunctions(image, &result.diagnostics);
 		verifyFunctions(image, &result.diagnostics);
-		verifyImportsAndExports(image, &result.diagnostics);
+		verifyImportsAndExports(image, this.facts, this.applyConditions, &result.diagnostics);
 		return result;
 	}
 }
@@ -99,7 +134,31 @@ public WirVerifyResult verifyWirImage(const byte[] bytes)
 		return verifyResult;
 	}
 
-	WirVerifier verifier = default;
+	WirVerifier verifier = { default, false };
+	return verifier.verifyImage(readResult.image);
+}
+
+/// Verifies a WIR image after applying a complete selected fact assignment.
+/// @remarks Inactive records remain structurally checked through their
+/// condition attachments, but target-dependent import resolution is skipped.
+/// Unknown selected facts are reported distinctly.
+/// - bytes: The complete borrowed WIR image.
+/// - facts: The selected fact values.
+public WirVerifyResult verifyWirImageWithFacts(
+	const byte[] bytes,
+	const WirFactAssignment[] facts)
+{
+	WirReadResult readResult = readWirImage(bytes);
+	WirVerifyResult verifyResult = default;
+	if (!readResult.succeeded())
+	{
+		WirLocationKind kind = readResult.errorSection() == NONE ? HEADER : SECTION;
+		verifyResult.diagnostics.add(errorDiagnostic(
+			readResult.code,
+			{ kind, readResult.errorSection(), (WirFunctionId)0, 0, readResult.errorOffset() }));
+		return verifyResult;
+	}
+	WirVerifier verifier = { facts, true };
 	return verifier.verifyImage(readResult.image);
 }
 
@@ -107,7 +166,7 @@ public WirVerifyResult verifyWirImage(const byte[] bytes)
 /// - image: Borrowed image view to verify.
 public WirVerifyResult verifyWirImageView(WirImageView image)
 {
-	WirVerifier verifier = default;
+	WirVerifier verifier = { default, false };
 	return verifier.verifyImage(image);
 }
 
@@ -124,7 +183,7 @@ void verifySections(WirImageView image, WirDiagnosticList* diagnostics)
 		}
 		if (section.reserved() != 0)
 			diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, sectionLocation(section)));
-		if (section.rawKind() > (uint)WirSectionKind.PREDICATES && (section.flags() & WIR_SECTION_FLAG_OPTIONAL_UNKNOWN_IGNORABLE) == 0)
+		if (section.rawKind() > (uint)WirSectionKind.CONDITIONS && (section.flags() & WIR_SECTION_FLAG_OPTIONAL_UNKNOWN_IGNORABLE) == 0)
 			diagnostics.add(errorDiagnostic(UNKNOWN_REQUIRED_SECTION, sectionLocation(section)));
 		if (section.kind() == CODE)
 			hasCode = true;
@@ -137,6 +196,8 @@ void verifySections(WirImageView image, WirDiagnosticList* diagnostics)
 			verifyStrings(section, diagnostics);
 		if (section.kind() == PREDICATES)
 			verifyPredicates(section, diagnostics);
+		if (section.kind() == CONDITIONS)
+			verifyConditions(image, section, diagnostics);
 	}
 
 	WirSectionView functionSection;
@@ -258,6 +319,8 @@ uint fixedRecordSizeForSection(WirSectionKind kind)
 		return WIR_DEBUG_LINE_RECORD_SIZE;
 	if (kind == PREDICATES)
 		return WIR_PREDICATE_RECORD_SIZE;
+	if (kind == CONDITIONS)
+		return WIR_CONDITION_RECORD_SIZE;
 	return 0;
 }
 
@@ -271,24 +334,141 @@ void verifyPredicates(WirSectionView section, WirDiagnosticList* diagnostics)
 		diagnostics.add(errorDiagnostic(PREDICATE_RESOURCE_LIMIT, sectionLocation(section)));
 }
 
-void verifyImportsAndExports(WirImageView image, WirDiagnosticList* diagnostics)
+void verifyConditions(
+	WirImageView image,
+	WirSectionView section,
+	WirDiagnosticList* diagnostics)
+{
+	WirSectionView predicateSection;
+	if (!image.findSection(PREDICATES, out predicateSection))
+	{
+		diagnostics.add(errorDiagnostic(CONDITION_MALFORMED, sectionLocation(section)));
+		return;
+	}
+	WirConditionTableView table = { section.payload(), section.entryCount() };
+	WirConditionValidationStatus status = validateWirConditionTable(
+		table,
+		predicateSection.entryCount());
+	if (status == WirConditionValidationStatus.MALFORMED)
+		diagnostics.add(errorDiagnostic(CONDITION_MALFORMED, sectionLocation(section)));
+	else if (status == WirConditionValidationStatus.RESOURCE_LIMIT)
+		diagnostics.add(errorDiagnostic(CONDITION_RESOURCE_LIMIT, sectionLocation(section)));
+}
+
+/// Validates that a selected active entity does not reference an inactive one.
+/// @remarks An inactive source is legal because it is removed with its
+/// reference. Missing assignments, malformed condition data, and resource
+/// exhaustion remain distinct from an inactive target.
+/// - image: The structurally readable portable WIR image.
+/// - reference: The source and target entity identities.
+/// - facts: The selected target-fact values.
+public WirConditionReferenceResult validateWirConditionReference(
+	WirImageView image,
+	const WirConditionReference* reference,
+	const WirFactAssignment[] facts)
+{
+	WirPredicateEvaluationStatus source = evaluateEntityCondition(
+		image,
+		reference.sourceKind,
+		reference.sourceOwnerId,
+		reference.sourceEntityId,
+		facts);
+	WirPredicateEvaluationStatus target = evaluateEntityCondition(
+		image,
+		reference.targetKind,
+		reference.targetOwnerId,
+		reference.targetEntityId,
+		facts);
+	if (source == WirPredicateEvaluationStatus.RESOURCE_LIMIT
+		|| target == WirPredicateEvaluationStatus.RESOURCE_LIMIT)
+		return { RESOURCE_LIMIT, reference.sourceEntityId, reference.targetEntityId };
+	if (source == WirPredicateEvaluationStatus.MALFORMED
+		|| target == WirPredicateEvaluationStatus.MALFORMED)
+		return { MALFORMED, reference.sourceEntityId, reference.targetEntityId };
+	if (source == WirPredicateEvaluationStatus.UNKNOWN_FACT
+		|| target == WirPredicateEvaluationStatus.UNKNOWN_FACT)
+		return { UNKNOWN_FACT, reference.sourceEntityId, reference.targetEntityId };
+	if (source == WirPredicateEvaluationStatus.FALSE)
+		return { OK, reference.sourceEntityId, reference.targetEntityId };
+	if (target == WirPredicateEvaluationStatus.FALSE)
+		return { INACTIVE_TARGET, reference.sourceEntityId, reference.targetEntityId };
+	return { OK, reference.sourceEntityId, reference.targetEntityId };
+}
+
+WirPredicateEvaluationStatus evaluateEntityCondition(
+	WirImageView image,
+	WirConditionEntityKind kind,
+	uint ownerId,
+	uint entityId,
+	const WirFactAssignment[] facts)
+{
+	WirSectionView conditionSection;
+	if (!image.findSection(CONDITIONS, out conditionSection))
+		return WirPredicateEvaluationStatus.TRUE;
+	WirSectionView predicateSection;
+	if (!image.findSection(PREDICATES, out predicateSection))
+		return WirPredicateEvaluationStatus.MALFORMED;
+	WirConditionTableView conditions = {
+		conditionSection.payload(),
+		conditionSection.entryCount(),
+	};
+	if (validateWirConditionTable(conditions, predicateSection.entryCount())
+		!= WirConditionValidationStatus.OK)
+		return WirPredicateEvaluationStatus.MALFORMED;
+	WirConditionRecord condition;
+	if (!conditions.findCondition(kind, ownerId, entityId, out condition))
+		return WirPredicateEvaluationStatus.TRUE;
+	WirPredicatePoolView predicates = {
+		predicateSection.payload(),
+		predicateSection.entryCount(),
+	};
+	return evaluateWirPredicate(predicates, condition.predicate, facts);
+}
+
+void verifyImportsAndExports(
+	WirImageView image,
+	const WirFactAssignment[] facts,
+	bool applyConditions,
+	WirDiagnosticList* diagnostics)
 {
 	WirSectionView importSection;
 	if (image.findSection(IMPORTS, out importSection))
-		verifyImportRecords(image, importSection, diagnostics);
+		verifyImportRecords(image, importSection, facts, applyConditions, diagnostics);
 
 	WirSectionView exportSection;
 	if (image.findSection(EXPORTS, out exportSection))
 		verifyExportRecords(image, exportSection, diagnostics);
 }
 
-void verifyImportRecords(WirImageView image, WirSectionView section, WirDiagnosticList* diagnostics)
+void verifyImportRecords(
+	WirImageView image,
+	WirSectionView section,
+	const WirFactAssignment[] facts,
+	bool applyConditions,
+	WirDiagnosticList* diagnostics)
 {
 	const byte[] bytes = section.payload();
 	for (uint i = 0; i < section.entryCount(); i++)
 	{
 		nuint offset = i * WIR_IMPORT_RECORD_SIZE;
 		WirDiagnosticLocation location = { RECORD, IMPORTS, (WirFunctionId)0, i, section.offset() + (ulong)offset };
+		uint importId = readVerifyU32(bytes, offset);
+		if (applyConditions)
+		{
+			WirPredicateEvaluationStatus condition = evaluateEntityCondition(
+				image,
+				WirConditionEntityKind.IMPORT,
+				0,
+				importId,
+				facts);
+			if (condition == WirPredicateEvaluationStatus.FALSE)
+				continue;
+			if (condition == WirPredicateEvaluationStatus.UNKNOWN_FACT)
+			{
+				diagnostics.add(errorDiagnostic(PREDICATE_UNKNOWN_FACT, location));
+				continue;
+			}
+		}
 		WirSymbolKind kind = (WirSymbolKind)bytes[offset + 4];
 		WirImportSource source = (WirImportSource)bytes[offset + 5];
 		WirCallingConvention convention = (WirCallingConvention)bytes[offset + 6];
@@ -307,15 +487,15 @@ void verifyImportRecords(WirImageView image, WirSectionView section, WirDiagnost
 		if ((flags & ~WIR_IMPORT_FLAG_VARIADIC) != 0)
 			diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, location));
 		if (kind == SYMBOL_FUNCTION && (function.isNone() || !functionExists(image, function)))
-			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+			diagnostics.add(errorDiagnostic(UNRESOLVED_IMPORT, location));
 		if (kind == SYMBOL_GLOBAL && global.isNone())
 			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
 		if (source == NATIVE_LIBRARY && (libraryName.isNone() || !stringExists(image, libraryName)))
-			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+			diagnostics.add(errorDiagnostic(UNRESOLVED_IMPORT, location));
 		if (source == WIR_MODULE && (moduleName.isNone() || !stringExists(image, moduleName)))
-			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+			diagnostics.add(errorDiagnostic(UNRESOLVED_IMPORT, location));
 		if (entryName.isNone() || !stringExists(image, entryName))
-			diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, location));
+			diagnostics.add(errorDiagnostic(UNRESOLVED_IMPORT, location));
 	}
 }
 
@@ -426,7 +606,7 @@ void verifyFeatures(WirSectionView section, WirDiagnosticList* diagnostics)
 	for (nuint offset = 0; offset < featureBytes.length; offset += 4)
 	{
 		uint feature = readVerifyU32(featureBytes, offset);
-		if (feature > (uint)WirFeature.PREDICATES)
+		if (feature > (uint)WirFeature.CONDITIONS)
 			diagnostics.add(errorDiagnostic(UNKNOWN_REQUIRED_FEATURE, { SECTION, FEATURES, (WirFunctionId)0, 0, section.offset() + (ulong)offset }));
 	}
 }
