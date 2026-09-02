@@ -92,6 +92,17 @@ wstn_metadata_table_tests.camp
 Tests live with the module or project whose behavior they verify. Do not create
 a synthetic integration-test module or cross-product test category.
 
+Every Camp source under a project's `tests/` directory that is included by a
+`.campbuild` starts with this file-level requirement:
+
+```camp
+requires (TEST_MODULE);
+```
+
+The requirement applies to the entire file, including test helpers and types
+that are not themselves marked `@test`. Keep it as the first non-comment,
+non-blank line so none of the file's declarations enter a non-test build.
+
 ### 3.3 File responsibility and size
 
 A file owns one coherent feature or closely related group. One file per type is

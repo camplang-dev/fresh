@@ -46,6 +46,8 @@ These instructions apply to all work under `beta/`.
 - Read and follow `docs/camp-coding-style.md` before writing Camp source. All new
   beta Camp code and tests must conform to it. Imported historical source is not
   subject to a wholesale style rewrite unless an active stage approves one.
+- Begin every maintained `tests/*.camp` source included by a `.campbuild` with
+  the file-level requirement `requires (TEST_MODULE);`.
 - Use the canonical flat namespaces and project/module/source naming rules.
 - Keep IDs 32-bit or narrower and maintain the legacy resource profiles.
 - Give every public API a basic caller-accessible doc comment. Use sparse,
