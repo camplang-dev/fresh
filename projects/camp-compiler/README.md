@@ -20,3 +20,18 @@ The first `camp-core` module provides the minimal buildable seed required for
 the B1 bootstrap smoke. Syntax, build, semantic, metadata, WIR, service, and
 front-end modules are introduced only in the segment where each gains a real
 implementation responsibility.
+
+## Canonical allocator syntax
+
+The beta compiler accepts `within` on parameter declarations and as an
+expression or statement allocation context. It must not accept `within` as an
+argument modifier. Although the alpha bootstrap compiler currently permits the
+legacy form `operation(value, within allocator)`, that behavior is neither a
+beta language feature nor a compatibility requirement. Beta source uses
+`within (allocator) operation(value)`, and beta parser/semantic fixtures must
+eventually prove that the legacy argument form is rejected.
+
+All compiler library paths follow the allocator rules in
+[`../../docs/camp-coding-style.md`](../../docs/camp-coding-style.md): a supplied
+allocation context governs returned and temporary allocations transitively,
+and `within (default)` requires a documented, exceptional justification.

@@ -367,10 +367,59 @@ Constructors do not throw. If construction can encounter an ordinary failure,
 use a factory/result shape or create an object whose status can be queried as
 defined by the API.
 
-Tie retained allocations to an explicit owner and allocator policy. Prefer
-`within this.allocator` for a class whose owned buffers share its allocator.
+Tie retained allocations to an explicit owner and allocator policy. An escaped
+owner that keeps caller-funded allocations also captures that allocator, for
+example with a constructor parameter such as `within this.allocator`. Its
+destruction API activates the captured allocator and does not ask the caller to
+provide the allocator again. This keeps allocation and eventual destruction in
+the same domain even when the object outlives the creating call.
+
 Pair every allocation or native handle with deterministic destruction, cleanup,
 or an appropriate `finally` action. Do not store a scoped view in escaped state.
+
+`within` may modify a parameter declaration, or it may introduce an expression
+or statement allocation context. It is not an argument modifier. Invoke an
+allocator-aware operation by applying the context to the call:
+
+```camp
+Result result = within (allocator) performWork(input);
+```
+
+When `allocator` is already the method's `within` parameter, it is the active
+context and is forwarded implicitly to allocator-aware calls, `new`, and
+`delete`. Do not redundantly repeat `within (allocator)`. When code must activate
+a retained or genuinely alternate allocator for several operations, prefer a
+single statement block:
+
+```camp
+within (this.allocator)
+{
+	delete this.buffer;
+	delete this.index;
+}
+```
+
+Do not write the alpha-accepted legacy form
+`performWork(input, within allocator)`. That form has no canonical Camp
+semantics, must not appear in beta source, and must be rejected by the beta
+compiler.
+
+An allocator-aware library operation must keep every allocation made on behalf
+of the call in the caller-supplied context. This includes returned objects,
+temporary buffers, child operations, generated delegate state, and matching
+cleanup. Do not silently substitute `default` or another allocator. Doing so
+hides allocations from tracking allocators, prevents reliable arena and bounded
+allocator use, and can conceal leaks from the Camp test runner. Allocating in
+one context and deleting in another is a correctness and memory-safety defect.
+
+`within (default)` is not an escape hatch for `#within explicit`, an explicit
+default-within policy, missing allocator plumbing, or inconvenient cleanup.
+Library code may use it only when the facility is intentionally unconcerned
+with caller allocation policy and the reason is documented at the use site.
+Executable entry points and narrowly scoped platform facilities are common
+examples; an allocator-aware library method is not. If a library genuinely
+needs a separate allocation domain, make that domain part of its documented API
+or owned state and test both domains explicitly.
 
 Selective internal reference counting is permitted for coarse immutable backing
 cores when independently owned façades share them. It is not exposed as the
@@ -494,7 +543,10 @@ Before committing new Camp code, verify:
 - array views, pointers, callbacks, interfaces, async state, and borrowed results
   have valid lifetimes;
 - constructors do not throw and routine failures use structured results;
-- allocations and native resources have deterministic cleanup;
+- allocations and native resources have deterministic cleanup in the same
+  allocation domain;
+- allocator-aware library paths contain no undocumented `within (default)` or
+  alternate allocator and no `within` argument modifiers;
 - large outputs do not use stack-default prepared returns;
 - generic code declares every capability it uses;
 - target and interop details remain at their boundary;

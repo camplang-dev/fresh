@@ -49,6 +49,17 @@ These instructions apply to all work under `beta/`.
 - Begin every maintained `tests/*.camp` source included by a `.campbuild` with
   the file-level requirement `requires (TEST_MODULE);`.
 - Use the canonical flat namespaces and project/module/source naming rules.
+- Never use alpha's legacy `call(..., within allocator)` argument form; apply
+  allocation context as `within (allocator) call(...)`. The beta compiler must
+  reject `within` as an argument modifier.
+- In allocator-aware library code, propagate the supplied context through all
+  returned and temporary allocations and matching cleanup. Do not use
+  `within (default)` or another allocator as an undocumented escape from
+  explicit-within policy; tracking allocators must observe the whole call.
+- An escaped owner of caller-funded allocations captures the allocator and uses
+  it during destruction; do not require the caller to supply that allocator a
+  second time. A method's `within` parameter is already the active context, so
+  do not redundantly wrap ordinary calls, `new`, or `delete` in it.
 - Keep IDs 32-bit or narrower and maintain the legacy resource profiles.
 - Give every public API a basic caller-accessible doc comment. Use sparse,
   helpful comments in non-trivial implementation code; do not narrate obvious
