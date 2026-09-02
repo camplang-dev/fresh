@@ -63,6 +63,25 @@ Keep the dependency graph explicit and acyclic. During beta development,
 references between beta projects and modules are direct `.campbuild` references.
 Directory containment and a shared namespace do not grant access.
 
+Compile each module's source exactly once, as that module. A consuming module
+references the dependency's `.campbuild` as a static dependency:
+
+```text
+--project-reference ../wstn-core/wstn-core.campbuild:static
+```
+
+Do not list another module's `src/*.camp` files in the consumer. Doing so merges
+the sources into one module, defeats `internal` and `public` boundaries, and
+prevents reuse of the dependency's compiled artifact. Source sharing between
+modules is exceptional: document why ownership cannot reside in one module and
+add a narrowly scoped exception to repository structure validation before using
+it. Build files list direct dependencies rather than copying a dependency's
+transitive reference list.
+
+Dependency edges between beta modules use static linkage. Executable and
+shared-product modules consume those static `.campbuild` references and choose
+their own final artifact kind.
+
 ### 3.2 Source and test names
 
 Source filenames use:

@@ -73,10 +73,31 @@ while IFS=$'\t' read -r project module build_file namespace dependency_list; do
 		fi
 		printf '%s %s\n' "$dependency" "$module" >> "$edge_file"
 
-		if [ "$graph_only" -eq 0 ] && ! rg -F "../$dependency/src/*.camp" "$repo_root/$build_file" >/dev/null; then
+		if [ "$graph_only" -eq 0 ]; then
 
-			echo "STRUCT107 implicit-or-missing-direct-reference $module:$dependency" >&2
-			exit 1
+			dependency_build_file="$(awk -F '\t' -v expected="$dependency" 'NR > 1 && $2 == expected { print $3; exit }' "$manifest")"
+			dependency_path="$repo_root/$dependency_build_file"
+			reference_found=0
+			while IFS= read -r reference; do
+
+				reference="${reference#--project-reference }"
+				case "$reference" in
+					*:static) reference="${reference%:static}" ;;
+					*) continue ;;
+				esac
+				resolved_reference="$(cd "$module_dir" && realpath "$reference")"
+				if [ "$resolved_reference" = "$dependency_path" ]; then
+
+					reference_found=1
+					break
+				fi
+			done < <(rg '^--project-reference ' "$repo_root/$build_file" || true)
+
+			if [ "$reference_found" -ne 1 ]; then
+
+				echo "STRUCT107 implicit-or-missing-static-project-reference $module:$dependency" >&2
+				exit 1
+			fi
 		fi
 	done
 done < "$manifest"
@@ -90,6 +111,12 @@ if rg -q 'cycle' "$repo_root/tmp/module-cycle.txt"; then
 fi
 
 if [ "$graph_only" -eq 0 ]; then
+
+	if rg -n '^\.\./.*\.camp$' "$repo_root/projects" --glob '*.campbuild' >/dev/null; then
+
+		echo "STRUCT110 cross-module-source-inclusion" >&2
+		exit 1
+	fi
 
 	for module_dir in "$repo_root"/projects/*/modules/*; do
 

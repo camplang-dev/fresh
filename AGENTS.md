@@ -31,6 +31,10 @@ These instructions apply to all work under `beta/`.
 - Use `rg`/`rg --files` first for searches and `apply_patch` for manual edits.
 - Preserve unrelated user changes and avoid destructive repository commands.
 - Run targeted tests while iterating, then every test required by the stage.
+- Treat a required full-suite result as cumulative across the gated change. A
+  downstream-only correction invalidates and reruns that module and its affected
+  downstream tests, not already-passing upstream modules whose inputs did not
+  change. Rerun an upstream suite only when its own inputs or behavior changed.
 - Platform-specific stdlib and Waystone target work requires Windows, Linux,
   and macOS evidence. Generic code may use the implementation platform normally,
   with the scheduled cross-platform insurance required by the plans.
@@ -49,6 +53,11 @@ These instructions apply to all work under `beta/`.
 - Begin every maintained `tests/*.camp` source included by a `.campbuild` with
   the file-level requirement `requires (TEST_MODULE);`.
 - Use the canonical flat namespaces and project/module/source naming rules.
+- Treat every `.campbuild` as a module boundary. Reference another beta module
+  through its `.campbuild` with `--project-reference <path>:static`; do not add
+  that module's source files to the consuming build. Sharing source files
+  between modules is exceptional and requires a documented architectural
+  justification plus an explicit validation-policy exception.
 - Never use alpha's legacy `call(..., within allocator)` argument form; apply
   allocation context as `within (allocator) call(...)`. The beta compiler must
   reject `within` as an argument modifier.
