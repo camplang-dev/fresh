@@ -30,11 +30,13 @@ Every `TargetCatalog` query (`generation`, `hasBuiltInExtension`,
 `extensionCount`, `extensionAt`, `targetCount`, `targetAt`, `factCount`,
 `factAt`, `typeSpecCount`, `typeSpecAt`, `callSpecCount`, `callSpecAt`,
 `variantCount`, `variantAt`, `targetFactCount`, `targetFactAt`, and
-`copySnapshot`) is safe to call concurrently.
+`targetBehaviorCount`, and `copySnapshot`) is safe to call concurrently.
 `createContext` is also safe concurrently because backing retention is atomic
 and creation writes only new context storage. Every `TargetContext` query
 (`catalogGeneration`, `hasBuiltInExtension`, `extensionCount`, `extensionAt`,
-`selectedTargetInfo`, `factCount`, and `factAt`) is safe concurrently.
+`selectedTargetInfo`, `factCount`, `factAt`, `queryTypeSpec`, `queryCallSpec`,
+and `queryConversion`) is safe concurrently. Runtime conversion and FFI hook
+thread safety follows the owning extension's documented callback contract.
 
 Deletion of a particular facade must not race a call made through that same
 facade. Deleting another catalog facade while a context is in use is safe because

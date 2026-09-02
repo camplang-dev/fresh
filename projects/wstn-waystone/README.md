@@ -29,6 +29,8 @@ catalog generations, and selected contexts pin those generations independently.
 See [docs/target-catalog-lifecycle.md](docs/target-catalog-lifecycle.md).
 The built-in fact vocabulary, variants, and support states are recorded in
 [docs/builtin-target-matrix.md](docs/builtin-target-matrix.md).
+Target specification, conversion, qualifier, and FFI-plan queries are described
+in [docs/target-specs-and-conversions.md](docs/target-specs-and-conversions.md).
 
 ## Initial command-line surface
 

@@ -59,6 +59,22 @@ static uint32_t fixture_fail(void)
 	return 41;
 }
 
+static uint32_t fixture_runtime_convert(uint32_t plan_key, const void *request, void *result)
+{
+	(void)plan_key;
+	(void)request;
+	(void)result;
+	return 4;
+}
+
+static uint32_t fixture_invoke_ffi(uint32_t plan_key, const void *request, void *result)
+{
+	(void)plan_key;
+	(void)request;
+	(void)result;
+	return 4;
+}
+
 static const WstnFixtureEntity fixture_entities[] = {
 	{ sizeof(WstnFixtureEntity), 1, "EXT_FIXTURE", 11, NULL, 0, NULL, 0, 1, 0 },
 	{ sizeof(WstnFixtureEntity), 2, "_fixture", 8, NULL, 0, NULL, 0, 2, 0 },
@@ -86,8 +102,8 @@ WSTN_EXPORT uint32_t Wstn_registerTargetExtension(
 	descriptor->probe = WSTN_FIXTURE_KIND == 3
 		? NULL
 		: (void (*)(void))(WSTN_FIXTURE_KIND == 4 ? fixture_fail : fixture_ok);
-	descriptor->runtime_convert = (void (*)(void))fixture_ok;
-	descriptor->invoke_ffi = (void (*)(void))fixture_ok;
+	descriptor->runtime_convert = (void (*)(void))fixture_runtime_convert;
+	descriptor->invoke_ffi = (void (*)(void))fixture_invoke_ffi;
 	descriptor->compile_and_link = (void (*)(void))fixture_ok;
 	if (WSTN_FIXTURE_KIND == 2)
 		descriptor->struct_size = 16;

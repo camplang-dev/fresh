@@ -27,9 +27,19 @@ Enum carriers appearing in these records are explicitly 32-bit because they are
 foreign transport fields.
 
 The mandatory callback groups are the health/lifetime probe, runtime value
-conversion, FFI invocation, and native compile/link service. Revision 1 validates
-all four addresses even though later B3 and B4 stages define their detailed
-request/result records and behavior.
+conversion, FFI invocation, and native compile/link service. Runtime conversion
+uses `TargetRuntimeConversionRequest`/`TargetRuntimeConversionResult`; FFI uses
+`TargetFfiInvokeRequest`/`TargetFfiInvokeResult`. Both receive an opaque
+extension-owned 32-bit plan key selected from the frozen rule table. The request
+records contain native buffers and function addresses, not Camp type-system
+objects. Native compile/link request records remain assigned to the later AOT
+stage.
+
+Entity kinds 1–6 declare facts, specs, targets, variants, and target facts.
+Kinds 7–11 declare type-spec behavior, call-spec behavior, conversion
+availability, conversion behavior, and pointer qualifier requirements. They use
+the same atom/subject/dimension/key/flags transport record; no additional ABI
+pointer graph is introduced.
 
 ## Registration and lifetime
 
