@@ -35,6 +35,11 @@ waystone metadata-json [--set ID] [--table ID] [--expand]
 waystone run [--entry FUNCTION] INPUT.wir
 waystone package-exe -o FILE INPUT.wir
 waystone package-lib -o FILE INPUT.wir
+waystone targets [--extension FILE]
+waystone target inspect [--extension FILE] [--variant NAME=VALUE] TARGET
+waystone materialize [--extension FILE] --target TARGET
+                     [--variant NAME=VALUE] [--profile debug|release|aot]
+                     -o FILE INPUT.wir
 ```
 
 Set, table, and entity IDs are unsigned 32-bit values. Lossless disassembly is
@@ -42,3 +47,8 @@ the CLI default so metadata-only images, unknown producer schemas, explicit IDs,
 references, indexes, and extension bytes survive reassembly. JSON is compact by
 default; `--pretty` selects deterministic line breaks. Bounds that stop JSON
 early still produce a valid document marked `"incomplete": true`.
+
+Target listing and inspection use the stable version-1 line formats defined in
+`target-materialization.md`. Materialized images are explicitly nonportable and
+carry machine-queryable provenance and fingerprints. `materialize` follows the
+same atomic no-clobber rule as the other file-producing commands.

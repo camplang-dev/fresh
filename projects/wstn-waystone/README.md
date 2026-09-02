@@ -31,12 +31,17 @@ The built-in fact vocabulary, variants, and support states are recorded in
 [docs/builtin-target-matrix.md](docs/builtin-target-matrix.md).
 Target specification, conversion, qualifier, and FFI-plan queries are described
 in [docs/target-specs-and-conversions.md](docs/target-specs-and-conversions.md).
+`wstn-materialize` depends on the target catalog plus the core reader, writer,
+and verifier. It owns conditional graph selection, profiles, fragments,
+provenance, and cache identity; see
+[docs/target-materialization.md](docs/target-materialization.md).
 
 ## Initial command-line surface
 
 Build `modules/wstn-tool/wstn-tool.campbuild` to produce `bin/waystone`. The B2
 tool supports `assemble`, `verify`, `disassemble`, `run`, `inspect-metadata`,
-`metadata-json`, `package-exe`, and `package-lib`. Assembly and disassembly are
+`metadata-json`, `package-exe`, `package-lib`, `targets`, `target inspect`, and
+`materialize`. Assembly and disassembly are
 thin wrappers over `WirsAssembler`/`WirsDisassembler`; metadata export calls the
 same bounded streaming API available to embedders.
 
@@ -46,6 +51,9 @@ bin/waystone verify sample.wir
 bin/waystone inspect-metadata sample.wir
 bin/waystone metadata-json --set 7 --table 11 sample.wir
 bin/waystone disassemble -o sample.lossless.wirs sample.wir
+bin/waystone targets
+bin/waystone target inspect windows-x16 --variant memory=large --variant unicode=true
+bin/waystone materialize --target linux-x64-musl --profile debug -o sample.host.wir sample.wir
 ```
 
 See [docs/cli.md](docs/cli.md) for exit codes, stream ownership, and atomic
