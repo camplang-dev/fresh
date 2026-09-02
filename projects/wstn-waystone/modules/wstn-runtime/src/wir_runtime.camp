@@ -2,6 +2,12 @@ namespace Wstn;
 
 public inline uint WIR_RUNTIME_DEFAULT_MEMORY_SIZE = 4194304;
 
+/// Specifies the largest interpreter frame stack accepted by this runtime build.
+/// @remarks The explicit limit bounds memory use and is independent of the host
+/// call stack. A smaller per-execution limit may be selected with
+/// [WirRuntimeOptions.maxCallDepth].
+public inline uint WIR_RUNTIME_MAX_FRAME_COUNT = 1024;
+
 public struct WirRuntimeOptions
 {
 	uint entryFunctionId;
@@ -146,6 +152,38 @@ public struct WirRuntimeContext
 	uint jumpBufferCount;
 	fixed long[256] globalAddresses;
 	fixed long[256] rodataAddresses;
+}
+
+struct WirRuntimeExecutionFrame
+{
+	WirRuntimeFunction function;
+	uint pc;
+	byte returnRegister;
+	fixed long[256] registers;
+	fixed double[256] floatRegisters;
+	fixed bool[256] registerInitialized;
+	fixed long[64] localAddresses;
+	fixed uint[64] stackMarkObjects;
+	fixed ulong[64] stackMarkMemory;
+	fixed bool[64] stackMarkInitialized;
+}
+
+enum WirRuntimeFrameTransitionKind
+{
+	NONE,
+	CALL,
+	RETURN,
+	LONGJMP,
+}
+
+struct WirRuntimeFrameTransition
+{
+	WirRuntimeFrameTransitionKind kind;
+	WirFunctionId targetFunction;
+	byte firstArgumentRegister;
+	byte argumentCount;
+	byte returnRegister;
+	long returnValue;
 }
 
 escaped class WirRuntimeModuleStorage
@@ -574,48 +612,175 @@ long executeFunctionWithHost(WirRuntimeContext* context, WirImageView image, Wir
 
 long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirRuntimeModule* loaded, WirRuntimeHost* host, WirFunctionId functionId, uint depthRemaining, long* incoming, byte incomingCount, WirRuntimeResult* result, within allocator)
 {
-	if (depthRemaining == 0)
+	uint frameLimit = depthRemaining;
+	if (frameLimit > WIR_RUNTIME_MAX_FRAME_COUNT)
+		frameLimit = WIR_RUNTIME_MAX_FRAME_COUNT;
+	if (frameLimit == 0)
 	{
-		trapRuntime(result, image, RUNTIME_TRAP, functionId, 0);
+		trapRuntime(result, image, RUNTIME_FRAME_LIMIT, functionId, 0);
+		return 0;
+	}
+	WirRuntimeExecutionFrame[] frames = new WirRuntimeExecutionFrame[frameLimit];
+	if (!initializeRuntimeExecutionFrame(
+		&frames[0],
+		context,
+		image,
+		module,
+		loaded,
+		functionId,
+		incoming,
+		incomingCount,
+		0,
+		result))
+	{
+		delete frames;
 		return 0;
 	}
 
-	WirRuntimeFunction function;
-	if (!findRuntimeFunctionForExecution(image, loaded, functionId, out function))
+	uint frameCount = 1;
+	long finalValue = 0;
+	while (frameCount > 0 && !result.trapped)
+	{
+		WirRuntimeExecutionFrame* frame = &frames[frameCount - 1];
+		WirRuntimeFrameTransition transition = default;
+		executeRuntimeFrame(context, image, module, loaded, host, frame, &transition, result);
+		if (result.trapped)
+			break;
+		if (transition.kind == CALL)
+		{
+			if (frameCount >= frameLimit)
+			{
+				trapRuntime(result, image, RUNTIME_FRAME_LIMIT, frame.function.id, frame.pc == 0 ? 0 : frame.pc - 1);
+				break;
+			}
+			if (!initializeRuntimeExecutionFrame(
+				&frames[frameCount],
+				context,
+				image,
+				module,
+				loaded,
+				transition.targetFunction,
+				&frame.registers[transition.firstArgumentRegister],
+				transition.argumentCount,
+				transition.returnRegister,
+				result))
+				break;
+			frameCount++;
+			continue;
+		}
+		if (transition.kind == LONGJMP)
+		{
+			bool resumed = false;
+			while (frameCount > 0)
+			{
+				WirRuntimeExecutionFrame* candidate = &frames[frameCount - 1];
+				if (resumeRuntimeLongjmpInFrame(
+					result,
+					candidate.function.id,
+					candidate.registers,
+					candidate.registerInitialized,
+					&candidate.pc))
+				{
+					resumed = true;
+					break;
+				}
+				popRuntimeFrame(loaded);
+				frameCount--;
+			}
+			if (!resumed)
+				trapRuntime(result, image, RUNTIME_TRAP, frame.function.id, frame.pc);
+			continue;
+		}
+		if (transition.kind != RETURN)
+		{
+			trapRuntime(result, image, RUNTIME_TRAP, frame.function.id, frame.pc);
+			break;
+		}
+
+		byte returnRegister = frame.returnRegister;
+		long returnValue = transition.returnValue;
+		popRuntimeFrame(loaded);
+		frameCount--;
+		if (frameCount == 0)
+		{
+			finalValue = returnValue;
+			break;
+		}
+		WirRuntimeExecutionFrame* caller = &frames[frameCount - 1];
+		caller.registers[returnRegister] = returnValue;
+		caller.floatRegisters[returnRegister] = runtimeBitsToDouble((ulong)returnValue);
+		caller.registerInitialized[returnRegister] = true;
+	}
+	delete frames;
+	return finalValue;
+}
+
+bool initializeRuntimeExecutionFrame(
+	WirRuntimeExecutionFrame* frame,
+	WirRuntimeContext* context,
+	WirImageView image,
+	WirBoundModule* module,
+	WirRuntimeModule* loaded,
+	WirFunctionId functionId,
+	long* incoming,
+	byte incomingCount,
+	byte returnRegister,
+	WirRuntimeResult* result)
+{
+	*frame = default;
+
+	if (!findRuntimeFunctionForExecution(image, loaded, functionId, out frame.function))
 	{
 		trapRuntime(result, image, RUNTIME_TRAP, functionId, 0);
-		return 0;
+		return false;
 	}
-	pushRuntimeFrame(loaded, function.id);
+	frame.returnRegister = returnRegister;
+	for (byte argument = 0; argument < incomingCount; argument++)
+	{
+		frame.registers[argument] = incoming[argument];
+		frame.floatRegisters[argument] = runtimeBitsToDouble((ulong)incoming[argument]);
+		frame.registerInitialized[argument] = true;
+	}
+	allocateLocalObjects(context, image, module, functionId, frame.localAddresses, result);
+	if (result.trapped)
+		return false;
+	copyAggregateParameters(context, image, module, functionId, frame.registers, result);
+	if (result.trapped)
+		return false;
+	pushRuntimeFrame(loaded, frame.function.id);
+	return true;
+}
+
+long executeRuntimeFrame(
+	WirRuntimeContext* context,
+	WirImageView image,
+	WirBoundModule* module,
+	WirRuntimeModule* loaded,
+	WirRuntimeHost* host,
+	WirRuntimeExecutionFrame* frame,
+	WirRuntimeFrameTransition* transition,
+	WirRuntimeResult* result,
+	within allocator)
+{
+	WirRuntimeFunction function = frame.function;
+	WirFunctionId functionId = function.id;
 
 	WirSectionView codeSection;
 	if (!image.findSection(CODE, out codeSection))
 	{
-		trapRuntime(result, image, RUNTIME_TRAP, functionId, 0);
+		trapRuntime(result, image, RUNTIME_TRAP, function.id, 0);
 		return 0;
 	}
 
 	WirCodeView code = image.codeView(codeSection);
-	fixed long[256] registers = default;
-	fixed double[256] floatRegisters = default;
-	fixed bool[256] registerInitialized = default;
-	for (byte argument = 0; argument < incomingCount; argument++)
-	{
-		registers[argument] = incoming[argument];
-		floatRegisters[argument] = runtimeBitsToDouble((ulong)incoming[argument]);
-		registerInitialized[argument] = true;
-	}
-		fixed long[64] localAddresses = default;
-		fixed uint[64] stackMarkObjects = default;
-		fixed ulong[64] stackMarkMemory = default;
-		fixed bool[64] stackMarkInitialized = default;
-		allocateLocalObjects(context, image, module, functionId, localAddresses, result);
-	if (result.trapped)
-		return 0;
-	copyAggregateParameters(context, image, module, functionId, registers, result);
-	if (result.trapped)
-		return 0;
-	uint pc = 0;
+	long[] registers = frame.registers[..];
+	double[] floatRegisters = frame.floatRegisters[..];
+	bool[] registerInitialized = frame.registerInitialized[..];
+	long[] localAddresses = frame.localAddresses[..];
+	uint[] stackMarkObjects = frame.stackMarkObjects[..];
+	ulong[] stackMarkMemory = frame.stackMarkMemory[..];
+	bool[] stackMarkInitialized = frame.stackMarkInitialized[..];
+	uint pc = frame.pc;
 	while (pc < function.codeCount && !result.trapped)
 	{
 		if (shouldStopRuntimeDebug(loaded, function.id, pc))
@@ -760,101 +925,160 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		}
 		else if (opcode == (byte)WirOpcode.DIV_S || opcode == (byte)WirOpcode.DIV_U)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			if (registers[instruction.c()] == 0)
 			{
-				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
+				trapRuntime(result, image, RUNTIME_DIVIDE_BY_ZERO, functionId, pc);
 				return 0;
 			}
-			registers[instruction.a()] = registers[instruction.b()] / registers[instruction.c()];
+			registers[instruction.a()] = opcode == (byte)WirOpcode.DIV_U
+				? (long)((ulong)registers[instruction.b()] / (ulong)registers[instruction.c()])
+				: registers[instruction.b()] / registers[instruction.c()];
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.REM_S || opcode == (byte)WirOpcode.REM_U)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			if (registers[instruction.c()] == 0)
 			{
-				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
+				trapRuntime(result, image, RUNTIME_DIVIDE_BY_ZERO, functionId, pc);
 				return 0;
 			}
-			registers[instruction.a()] = registers[instruction.b()] % registers[instruction.c()];
+			registers[instruction.a()] = opcode == (byte)WirOpcode.REM_U
+				? (long)((ulong)registers[instruction.b()] % (ulong)registers[instruction.c()])
+				: registers[instruction.b()] % registers[instruction.c()];
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.NEG_S || opcode == (byte)WirOpcode.NEG_W)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = -registers[instruction.b()];
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.AND)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = registers[instruction.b()] & registers[instruction.c()];
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.OR)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = registers[instruction.b()] | registers[instruction.c()];
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.XOR)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = registers[instruction.b()] ^ registers[instruction.c()];
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.NOT)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = ~registers[instruction.b()];
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.SHL_S || opcode == (byte)WirOpcode.SHL_W)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = registers[instruction.b()] << (int)registers[instruction.c()];
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.SHR_S || opcode == (byte)WirOpcode.SHR_U)
 		{
-			registers[instruction.a()] = registers[instruction.b()] >> (int)registers[instruction.c()];
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
+			registers[instruction.a()] = opcode == (byte)WirOpcode.SHR_U
+				? (long)((ulong)registers[instruction.b()] >> (int)registers[instruction.c()])
+				: registers[instruction.b()] >> (int)registers[instruction.c()];
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ADDI_S || opcode == (byte)WirOpcode.ADDI_W)
 		{
-			registers[instruction.a()] = registers[instruction.b()] + instruction.c();
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
+			registers[instruction.a()] = registers[instruction.b()] + runtimeSignExtendByte(instruction.c());
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.CMP_EQ)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = registers[instruction.b()] == registers[instruction.c()] ? 1 : 0;
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.CMP_NE)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = registers[instruction.b()] != registers[instruction.c()] ? 1 : 0;
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.CMP_LT_S)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = registers[instruction.b()] < registers[instruction.c()] ? 1 : 0;
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.CMP_LE_S)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = registers[instruction.b()] <= registers[instruction.c()] ? 1 : 0;
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.CMP_LT_U)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = (ulong)registers[instruction.b()] < (ulong)registers[instruction.c()] ? 1 : 0;
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.CMP_LE_U)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = (ulong)registers[instruction.b()] <= (ulong)registers[instruction.c()] ? 1 : 0;
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.TOBOOL)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = registers[instruction.b()] != 0 ? 1 : 0;
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FADD)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			floatRegisters[instruction.a()] = floatRegisters[instruction.b()] + floatRegisters[instruction.c()];
 			registers[instruction.a()] = (long)runtimeDoubleToBits(floatRegisters[instruction.a()]);
 			registerInitialized[instruction.a()] = true;
@@ -862,6 +1086,8 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		}
 		else if (opcode == (byte)WirOpcode.FSUB)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			floatRegisters[instruction.a()] = floatRegisters[instruction.b()] - floatRegisters[instruction.c()];
 			registers[instruction.a()] = (long)runtimeDoubleToBits(floatRegisters[instruction.a()]);
 			registerInitialized[instruction.a()] = true;
@@ -869,6 +1095,8 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		}
 		else if (opcode == (byte)WirOpcode.FMUL)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			floatRegisters[instruction.a()] = floatRegisters[instruction.b()] * floatRegisters[instruction.c()];
 			registers[instruction.a()] = (long)runtimeDoubleToBits(floatRegisters[instruction.a()]);
 			registerInitialized[instruction.a()] = true;
@@ -876,6 +1104,8 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		}
 		else if (opcode == (byte)WirOpcode.FDIV)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			floatRegisters[instruction.a()] = floatRegisters[instruction.b()] / floatRegisters[instruction.c()];
 			registers[instruction.a()] = (long)runtimeDoubleToBits(floatRegisters[instruction.a()]);
 			registerInitialized[instruction.a()] = true;
@@ -883,6 +1113,8 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		}
 		else if (opcode == (byte)WirOpcode.FNEG)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
 			floatRegisters[instruction.a()] = -floatRegisters[instruction.b()];
 			registers[instruction.a()] = (long)runtimeDoubleToBits(floatRegisters[instruction.a()]);
 			registerInitialized[instruction.a()] = true;
@@ -890,30 +1122,40 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		}
 		else if (opcode == (byte)WirOpcode.FCMP_EQ)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = floatRegisters[instruction.b()] == floatRegisters[instruction.c()] ? 1 : 0;
 			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FCMP_NE)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = floatRegisters[instruction.b()] != floatRegisters[instruction.c()] ? 1 : 0;
 			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FCMP_LT)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = floatRegisters[instruction.b()] < floatRegisters[instruction.c()] ? 1 : 0;
 			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FCMP_LE)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = floatRegisters[instruction.b()] <= floatRegisters[instruction.c()] ? 1 : 0;
 			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ITOF_S || opcode == (byte)WirOpcode.ITOF_U)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
 			floatRegisters[instruction.a()] = opcode == (byte)WirOpcode.ITOF_U ? (double)(ulong)registers[instruction.b()] : (double)registers[instruction.b()];
 			registers[instruction.a()] = (long)runtimeDoubleToBits(floatRegisters[instruction.a()]);
 			registerInitialized[instruction.a()] = true;
@@ -921,6 +1163,14 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		}
 		else if (opcode == (byte)WirOpcode.FTOI_S || opcode == (byte)WirOpcode.FTOI_U)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
+			bool unsignedResult = opcode == (byte)WirOpcode.FTOI_U;
+			if (!runtimeFloatConversionValid(floatRegisters[instruction.b()], unsignedResult))
+			{
+				trapRuntime(result, image, RUNTIME_INVALID_CONVERSION, functionId, pc);
+				return 0;
+			}
 			registers[instruction.a()] = opcode == (byte)WirOpcode.FTOI_U ? (long)(ulong)floatRegisters[instruction.b()] : (long)floatRegisters[instruction.b()];
 			floatRegisters[instruction.a()] = (double)registers[instruction.a()];
 			registerInitialized[instruction.a()] = true;
@@ -928,6 +1178,8 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		}
 		else if (opcode == (byte)WirOpcode.FEXT || opcode == (byte)WirOpcode.FTRUNC)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
 			floatRegisters[instruction.a()] = floatRegisters[instruction.b()];
 			registers[instruction.a()] = (long)runtimeDoubleToBits(floatRegisters[instruction.a()]);
 			registerInitialized[instruction.a()] = true;
@@ -936,25 +1188,33 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		else if (opcode == (byte)WirOpcode.LOAD_GLOBAL)
 		{
 			registers[instruction.a()] = readRuntimeScalar(context, context.globalAddresses[instruction.bx()], 4);
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.STORE_GLOBAL)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+				return 0;
 			writeRuntimeScalar(context, context.globalAddresses[instruction.bx()], registers[instruction.a()], 4, result, functionId, pc);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.LOAD_LOCAL)
 		{
 			registers[instruction.a()] = readRuntimeScalar(context, localAddresses[instruction.bx()], 4);
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.STORE_LOCAL)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+				return 0;
 			writeRuntimeScalar(context, localAddresses[instruction.bx()], registers[instruction.a()], 4, result, functionId, pc);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.LOAD_X)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
 			ulong size = instruction.c();
 			registers[instruction.a()] = readRuntimeScalarChecked(context, registers[instruction.b()], size, result, functionId, pc);
 			if (result.trapped)
@@ -968,28 +1228,40 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		}
 		else if (opcode == (byte)WirOpcode.STORE_X)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
 			writeRuntimeScalar(context, registers[instruction.a()], registers[instruction.b()], instruction.c(), result, functionId, pc);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.LOAD)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = readRuntimeScalarChecked(context, registers[instruction.b()], 4, result, functionId, pc);
 			if (result.trapped)
 				return 0;
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.STORE)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
 			writeRuntimeScalar(context, registers[instruction.a()], registers[instruction.b()], 4, result, functionId, pc);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ADDR_FIELD)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
 			registers[instruction.a()] = registers[instruction.b()] + (long)boundFieldOffsetRef(module, (WirFieldId)(uint)instruction.c());
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.LOAD_FIELD)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
 			WirFieldId field = (WirFieldId)(uint)instruction.c();
 			ulong size = boundFieldSizeRef(module, field);
 			if (size == 0)
@@ -998,10 +1270,13 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 			registers[instruction.a()] = readRuntimeScalarChecked(context, address, size, result, functionId, pc);
 			if (!result.succeeded())
 				return 0;
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.STORE_FIELD)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				return 0;
 			WirFieldId field = (WirFieldId)(uint)instruction.c();
 			ulong size = boundFieldSizeRef(module, field);
 			if (size == 0)
@@ -1017,6 +1292,8 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		}
 			else if (opcode == (byte)WirOpcode.OBJECT_COPY)
 			{
+				if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+					return 0;
 				copyRuntimeObject(context, registers[instruction.a()], registers[instruction.b()], result, functionId, pc);
 				pc++;
 			}
@@ -1026,16 +1303,22 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 			}
 			else if (opcode == (byte)WirOpcode.LIFETIME_END)
 			{
+				if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+					return 0;
 				endRuntimeObjectLifetime(context, registers[instruction.a()], result, functionId, pc);
 				pc++;
 			}
 		else if (opcode == (byte)WirOpcode.MEMCPY || opcode == (byte)WirOpcode.MEMMOVE)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			copyRuntimeBytes(context, registers[instruction.a()], registers[instruction.b()], (ulong)registers[instruction.c()], result, functionId, pc);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.MEMSET)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
 			setRuntimeBytes(context, registers[instruction.a()], (byte)registers[instruction.b()], (ulong)registers[instruction.c()], result, functionId, pc);
 			pc++;
 		}
@@ -1043,6 +1326,8 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 			pc = jumpRelative(pc, instruction.sax());
 		else if (opcode == (byte)WirOpcode.BR_ZERO)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+				return 0;
 			if (registers[instruction.a()] == 0)
 				pc = jumpRelative(pc, instruction.sbx());
 			else
@@ -1050,6 +1335,8 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		}
 		else if (opcode == (byte)WirOpcode.BR_NONZERO)
 		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+				return 0;
 			if (registers[instruction.a()] != 0)
 				pc = jumpRelative(pc, instruction.sbx());
 			else
@@ -1069,7 +1356,21 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 			long value = 0;
 			WirBoundImport import;
 			if (findBoundImportRef(module, targetFunction, out import))
+			{
 				value = executeNativeImport(context, image, loaded, module, host, import, (WirCallsiteId)(uint)instruction.c(), registers, instruction.a(), result, functionId, pc);
+				if (result.longjmpActive)
+				{
+					transition.kind = LONGJMP;
+					frame.pc = pc;
+					return 0;
+				}
+				if (result.trapped)
+					return 0;
+				registers[instruction.a()] = value;
+				floatRegisters[instruction.a()] = runtimeBitsToDouble((ulong)value);
+				registerInitialized[instruction.a()] = true;
+				pc++;
+			}
 			else
 			{
 				byte firstArgumentRegister = 0;
@@ -1079,21 +1380,14 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 					trapRuntime(result, image, UNRESOLVED_IMPORT, functionId, pc);
 					return 0;
 				}
-				value = executeFunctionCore(context, image, module, loaded, host, targetFunction, depthRemaining - 1, &registers[firstArgumentRegister], argumentCount, result);
-			}
-			if (result.longjmpActive)
-			{
-				if (resumeRuntimeLongjmpInFrame(result, function.id, registers, registerInitialized, &pc))
-					continue;
-				popRuntimeFrame(loaded);
+				transition.kind = CALL;
+				transition.targetFunction = targetFunction;
+				transition.firstArgumentRegister = firstArgumentRegister;
+				transition.argumentCount = argumentCount;
+				transition.returnRegister = instruction.a();
+				frame.pc = pc + 1;
 				return 0;
 			}
-			if (result.trapped)
-				return 0;
-			registers[instruction.a()] = value;
-			floatRegisters[instruction.a()] = runtimeBitsToDouble((ulong)value);
-			registerInitialized[instruction.a()] = true;
-			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.CALL_I)
 		{
@@ -1102,18 +1396,32 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 			WirFunctionId targetFunction = (WirFunctionId)(uint)registers[instruction.b()];
 			if (targetFunction.isNone())
 			{
-				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
+				trapRuntime(result, image, RUNTIME_INVALID_INDIRECT_CALL, functionId, pc);
 				return 0;
 			}
 			if (!runtimeIndirectCallCompatible(image, targetFunction, (WirCallsiteId)(uint)instruction.c()))
 			{
-				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
+				trapRuntime(result, image, RUNTIME_INVALID_INDIRECT_CALL, functionId, pc);
 				return 0;
 			}
 			long value = 0;
 			WirBoundImport import;
 			if (findBoundImportRef(module, targetFunction, out import))
+			{
 				value = executeNativeImport(context, image, loaded, module, host, import, (WirCallsiteId)(uint)instruction.c(), registers, instruction.a(), result, functionId, pc);
+				if (result.longjmpActive)
+				{
+					transition.kind = LONGJMP;
+					frame.pc = pc;
+					return 0;
+				}
+				if (result.trapped)
+					return 0;
+				registers[instruction.a()] = value;
+				floatRegisters[instruction.a()] = runtimeBitsToDouble((ulong)value);
+				registerInitialized[instruction.a()] = true;
+				pc++;
+			}
 			else
 			{
 				byte firstArgumentRegister = 0;
@@ -1123,40 +1431,39 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 					trapRuntime(result, image, UNRESOLVED_IMPORT, functionId, pc);
 					return 0;
 				}
-				value = executeFunctionCore(context, image, module, loaded, host, targetFunction, depthRemaining - 1, &registers[firstArgumentRegister], argumentCount, result);
-			}
-			if (result.longjmpActive)
-			{
-				if (resumeRuntimeLongjmpInFrame(result, function.id, registers, registerInitialized, &pc))
-					continue;
-				popRuntimeFrame(loaded);
+				transition.kind = CALL;
+				transition.targetFunction = targetFunction;
+				transition.firstArgumentRegister = firstArgumentRegister;
+				transition.argumentCount = argumentCount;
+				transition.returnRegister = instruction.a();
+				frame.pc = pc + 1;
 				return 0;
 			}
-			if (result.trapped)
-				return 0;
-			registers[instruction.a()] = value;
-			floatRegisters[instruction.a()] = runtimeBitsToDouble((ulong)value);
-			registerInitialized[instruction.a()] = true;
-			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.RET)
 		{
 			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
 				return 0;
-			popRuntimeFrame(loaded);
-			return registers[instruction.a()];
+			transition.kind = RETURN;
+			transition.returnValue = registers[instruction.a()];
+			frame.pc = pc;
+			return 0;
 		}
 		else if (opcode == (byte)WirOpcode.RET_VOID)
 		{
-			popRuntimeFrame(loaded);
+			transition.kind = RETURN;
+			transition.returnValue = 0;
+			frame.pc = pc;
 			return 0;
 		}
 		else if (opcode == (byte)WirOpcode.RET_OBJECT)
 		{
 			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
 				return 0;
-			popRuntimeFrame(loaded);
-			return registers[instruction.a()];
+			transition.kind = RETURN;
+			transition.returnValue = registers[instruction.a()];
+			frame.pc = pc;
+			return 0;
 		}
 		else if (opcode == (byte)WirOpcode.TRAP || opcode == (byte)WirOpcode.UNREACHABLE || opcode == (byte)WirOpcode.DEBUG_TRAP)
 		{
@@ -1170,10 +1477,9 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		}
 	}
 
-		if (!result.trapped)
-			popRuntimeFrame(loaded);
-		return 0;
-	}
+	frame.pc = pc;
+	return 0;
+}
 
 void endRuntimeObjectLifetime(WirRuntimeContext* context, long address, WirRuntimeResult* result, WirFunctionId function, uint pc)
 {
@@ -1182,7 +1488,7 @@ void endRuntimeObjectLifetime(WirRuntimeContext* context, long address, WirRunti
 		return;
 	if (objectIndex >= context.objectCount || runtimeObjectOffset(address) != 0 || context.objects[objectIndex].freed || context.objects[objectIndex].immutable)
 	{
-		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
 		return;
 	}
 	context.objects[objectIndex].size = 0;
@@ -1637,7 +1943,7 @@ long reallocRuntimeObject(WirRuntimeContext* context, long address, ulong size, 
 	ulong oldSize = 0;
 	if (!runtimeObjectSize(context, address, out oldSize))
 	{
-		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
 		return 0;
 	}
 	long newAddress = allocateRuntimeObject(context, size, false, result);
@@ -1977,7 +2283,7 @@ long readRuntimeScalarChecked(WirRuntimeContext* context, long address, ulong si
 	ulong memoryOffset = 0;
 	if (!runtimeAddressRange(context, address, size, out memoryOffset))
 	{
-		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
 		return 0;
 	}
 	long value = 0;
@@ -1996,12 +2302,28 @@ ulong runtimeDoubleToBits(double value)
 	return *(ulong*)(void*)&value;
 }
 
+bool runtimeFloatConversionValid(double value, bool unsignedResult)
+{
+	if (value != value)
+		return false;
+	if (unsignedResult)
+		return value >= 0.0 && value < 18446744073709551616.0;
+	return value >= -9223372036854775808.0 && value < 9223372036854775808.0;
+}
+
+int runtimeSignExtendByte(byte value)
+{
+	if ((value & 0x80) != 0)
+		return (int)value - 0x100;
+	return (int)value;
+}
+
 void writeRuntimeScalar(WirRuntimeContext* context, long address, long value, ulong size, WirRuntimeResult* result, WirFunctionId function, uint pc)
 {
 	ulong memoryOffset = 0;
 	if (!runtimeAddressRange(context, address, size, out memoryOffset) || context.objects[runtimeObjectIndex(address)].immutable)
 	{
-		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
 		return;
 	}
 	for (ulong i = 0; i < size; i++)
@@ -2013,7 +2335,7 @@ void zeroRuntimeObject(WirRuntimeContext* context, long address, WirRuntimeResul
 	uint objectIndex = runtimeObjectIndex(address);
 	if (objectIndex >= context.objectCount)
 	{
-		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
 		return;
 	}
 	WirRuntimeObject object = context.objects[objectIndex];
@@ -2026,7 +2348,7 @@ void copyRuntimeObject(WirRuntimeContext* context, long destination, long source
 	uint sourceIndex = runtimeObjectIndex(source);
 	if (sourceIndex >= context.objectCount)
 	{
-		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
 		return;
 	}
 	copyRuntimeBytes(context, destination, source, context.objects[sourceIndex].size, result, function, pc);
@@ -2040,7 +2362,7 @@ void copyRuntimeBytes(WirRuntimeContext* context, long destination, long source,
 		|| !runtimeAddressRange(context, destination, count, out destinationOffset)
 		|| context.objects[runtimeObjectIndex(destination)].immutable)
 	{
-		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
 		return;
 	}
 	if (destinationOffset > sourceOffset && destinationOffset < sourceOffset + count)
@@ -2060,7 +2382,7 @@ void setRuntimeBytes(WirRuntimeContext* context, long destination, byte value, u
 	ulong destinationOffset = 0;
 	if (!runtimeAddressRange(context, destination, count, out destinationOffset) || context.objects[runtimeObjectIndex(destination)].immutable)
 	{
-		trapRuntimeNoDebug(result, RUNTIME_TRAP, function, pc);
+		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
 		return;
 	}
 	for (ulong i = 0; i < count; i++)
