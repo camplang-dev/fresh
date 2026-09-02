@@ -2,6 +2,8 @@ namespace Wstn;
 
 /// Defines the bounded number of graph records in one materialization request.
 public inline uint WIR_MATERIALIZATION_RECORD_CAPACITY = 256;
+public inline uint WIR_MATERIALIZATION_PROVENANCE_SIZE = 128;
+public inline uint WIR_MATERIALIZATION_CACHE_CAPACITY = 8;
 
 /// Identifies the role of a WIR artifact.
 public enum WirArtifactRole
@@ -130,6 +132,7 @@ public escaped class WirMaterializedModule
 	uint importCount;
 	fixed byte[WIR_CONTENT_HASH_SIZE] sourceIdentity;
 	fixed byte[WIR_CONTENT_HASH_SIZE] configurationIdentity;
+	fixed byte[WIR_CONTENT_HASH_SIZE] cacheIdentity;
 	WirArtifactRole artifactRole;
 	WirMaterializationProfile materializationProfile;
 	uint requestedRoot;
@@ -213,6 +216,153 @@ public escaped class WirMaterializedModule
 			destination[index] = this.configurationIdentity[index];
 		return true;
 	}
+
+	/// Copies the complete materialization cache key.
+	/// - destination: A buffer of at least 32 bytes.
+	public bool copyCacheKey(byte[] destination)
+	{
+		if (destination.length < WIR_CONTENT_HASH_SIZE)
+			return false;
+		for (uint index = 0; index < WIR_CONTENT_HASH_SIZE; index++)
+			destination[index] = this.cacheIdentity[index];
+		return true;
+	}
+
+	/// Serializes provenance and selected manifests as a nonportable WIR image.
+	/// @remarks Package readers reject the resulting image because its header is
+	/// marked with the materialized-image header flag.
+	public byte[] serialize(within allocator)
+	{
+		uint payloadSize = WIR_MATERIALIZATION_PROVENANCE_SIZE
+			+ this.reachableCount * 4 + this.importCount * 4 + this.selectedCount * 8;
+		byte[] payload = new byte[payloadSize];
+		writeMaterializationProvenance(this, payload);
+		uint offset = WIR_MATERIALIZATION_PROVENANCE_SIZE;
+		for (uint index = 0; index < this.reachableCount; index++)
+		{
+			writeMaterializationU32(payload, offset, this.reachableFunctions[index]);
+			offset += 4;
+		}
+		for (uint importIndex = 0; importIndex < this.importCount; importIndex++)
+		{
+			writeMaterializationU32(payload, offset, this.selectedImports[importIndex]);
+			offset += 4;
+		}
+		for (uint nodeIndex = 0; nodeIndex < this.selectedCount; nodeIndex++)
+		{
+			writeMaterializationU32(payload, offset, (uint)this.selectedNodeKinds[nodeIndex]);
+			writeMaterializationU32(payload, offset + 4, this.selectedNodeIds[nodeIndex]);
+			offset += 8;
+		}
+		WirSectionData[] sections = [
+			{ MATERIALIZATION, WIR_SECTION_FLAG_REQUIRED | WIR_SECTION_FLAG_SEMANTIC, payload, 1, 0, WIR_RECORD_ALIGNMENT },
+		];
+		WirWriter writer = default;
+		byte[] image = writer.write(sections, within allocator);
+		image[16] |= (byte)WIR_HEADER_FLAG_MATERIALIZED;
+		applyWirContentHash(image);
+		within (allocator) delete payload;
+		return image;
+	}
+}
+
+/// Carries machine-queryable provenance from a serialized host image.
+public struct WirMaterializationProvenance
+{
+	WirArtifactRole role;
+	WirMaterializationProfile profile;
+	fixed byte[WIR_CONTENT_HASH_SIZE] sourceIdentity;
+	fixed byte[WIR_CONTENT_HASH_SIZE] configurationIdentity;
+	fixed byte[WIR_CONTENT_HASH_SIZE] cacheKey;
+	uint requestedFunction;
+	uint functionCount;
+	uint importCount;
+	uint nodeCount;
+}
+
+/// Reports a materialization-cache lookup and its stored provenance.
+public struct WirMaterializationCacheResult
+{
+	bool hit;
+	WirMaterializationProvenance provenance;
+}
+
+/// Stores a small bounded set of exact materialization-key hits.
+public escaped class WirMaterializationCache
+{
+	fixed WirMaterializationProvenance[WIR_MATERIALIZATION_CACHE_CAPACITY] entries;
+	uint entryCount;
+
+	/// Looks up an exact materialization key.
+	/// - key: The complete 32-byte key.
+	public WirMaterializationCacheResult lookup(const byte[] key)
+	{
+		if (key.length != WIR_CONTENT_HASH_SIZE)
+			return default;
+		for (uint index = 0; index < this.entryCount; index++)
+			if (materializationHashEqual(this.entries[index].cacheKey, key))
+				return { true, this.entries[index] };
+		return default;
+	}
+
+	/// Records provenance for an exact future cache hit.
+	/// @remarks Once full, the oldest entry is discarded deterministically.
+	/// - module: The completed immutable materialization.
+	public void remember(WirMaterializedModule* module)
+	{
+		WirMaterializationProvenance provenance = materializationProvenance(module);
+		if (this.entryCount == WIR_MATERIALIZATION_CACHE_CAPACITY)
+		{
+			for (uint index = 1; index < this.entryCount; index++)
+				this.entries[index - 1] = this.entries[index];
+			this.entryCount--;
+		}
+		this.entries[this.entryCount++] = provenance;
+	}
+}
+
+/// Reads provenance from a serialized materialized WIR image.
+/// - bytes: The complete image bytes.
+/// - provenance: Receives the parsed record.
+/// @returns False for malformed, portable, or unsupported images.
+public bool readWirMaterializationProvenance(
+	const byte[] bytes,
+	out WirMaterializationProvenance provenance)
+{
+	provenance = default;
+	WirReadResult read = readWirImage(bytes);
+	if (!read.succeeded() || (read.image.header().flags() & WIR_HEADER_FLAG_MATERIALIZED) == 0)
+		return false;
+	WirSectionView section;
+	if (!read.image.findSection(MATERIALIZATION, out section))
+		return false;
+	if (section.payload().length < WIR_MATERIALIZATION_PROVENANCE_SIZE)
+		return false;
+	const byte[] payload = section.payload();
+	if (readMaterializationU32(payload, 0) != (uint)0x3154414d
+		|| readMaterializationU32(payload, 4) != 1)
+		return false;
+	provenance.role = (WirArtifactRole)readMaterializationU32(payload, 8);
+	provenance.profile = (WirMaterializationProfile)readMaterializationU32(payload, 12);
+	for (uint index = 0; index < WIR_CONTENT_HASH_SIZE; index++)
+	{
+		provenance.sourceIdentity[index] = payload[16 + index];
+		provenance.configurationIdentity[index] = payload[48 + index];
+		provenance.cacheKey[index] = payload[80 + index];
+	}
+	provenance.requestedFunction = readMaterializationU32(payload, 112);
+	provenance.functionCount = readMaterializationU32(payload, 116);
+	provenance.importCount = readMaterializationU32(payload, 120);
+	provenance.nodeCount = readMaterializationU32(payload, 124);
+	return provenance.role == HOST_MATERIALIZATION;
+}
+
+/// Reports whether an image is acceptable as a portable package dependency.
+/// - bytes: The complete candidate WIR image.
+public bool isPortableWirPackage(const byte[] bytes)
+{
+	WirReadResult read = readWirImage(bytes);
+	return read.succeeded() && (read.image.header().flags() & WIR_HEADER_FLAG_MATERIALIZED) == 0;
 }
 
 /// Returns the preservation and optimization policy for one profile.
@@ -271,6 +421,7 @@ public WirMaterializationResult materializeWirModule(
 	{
 		for (nuint index = 0; index < source.nodes.length; index++)
 			appendSelectedNode(output, &source.nodes[index]);
+		computeMaterializationCacheKey(output);
 		return { OK, output };
 	}
 
@@ -283,6 +434,7 @@ public WirMaterializationResult materializeWirModule(
 	freezeMaterializationRoots(source, request, active, output);
 	expandMaterializationDependencies(source, active, output);
 	selectMaterializationRecords(source, request, active, output);
+	computeMaterializationCacheKey(output);
 	return { OK, output };
 }
 
@@ -432,4 +584,76 @@ void writeMaterializationU32(byte[] destination, uint offset, uint value)
 	destination[offset + 1] = (byte)(value >> 8);
 	destination[offset + 2] = (byte)(value >> 16);
 	destination[offset + 3] = (byte)(value >> 24);
+}
+
+uint readMaterializationU32(const byte[] source, uint offset)
+{
+	return (uint)source[offset] | ((uint)source[offset + 1] << 8)
+		| ((uint)source[offset + 2] << 16) | ((uint)source[offset + 3] << 24);
+}
+
+void computeMaterializationCacheKey(WirMaterializedModule* module)
+{
+	fixed byte[112] keyInput = default;
+	for (uint index = 0; index < WIR_CONTENT_HASH_SIZE; index++)
+	{
+		keyInput[index] = module.sourceIdentity[index];
+		keyInput[32 + index] = module.configurationIdentity[index];
+	}
+	writeMaterializationU32(keyInput, 64, (uint)module.artifactRole);
+	writeMaterializationU32(keyInput, 68, (uint)module.materializationProfile);
+	writeMaterializationU32(keyInput, 72, module.requestedRoot);
+	writeMaterializationU32(keyInput, 76, module.reachableCount);
+	writeMaterializationU32(keyInput, 80, module.importCount);
+	writeMaterializationU32(keyInput, 84, module.selectedCount);
+	WirContentHashState hash = default;
+	initializeWirContentHash(&hash);
+	appendWirContentHash(&hash, keyInput, WIR_HEADER_SIZE);
+	finishWirContentHash(&hash, module.cacheIdentity);
+}
+
+WirMaterializationProvenance materializationProvenance(WirMaterializedModule* module)
+{
+	WirMaterializationProvenance result = default;
+	result.role = module.artifactRole;
+	result.profile = module.materializationProfile;
+	for (uint index = 0; index < WIR_CONTENT_HASH_SIZE; index++)
+	{
+		result.sourceIdentity[index] = module.sourceIdentity[index];
+		result.configurationIdentity[index] = module.configurationIdentity[index];
+		result.cacheKey[index] = module.cacheIdentity[index];
+	}
+	result.requestedFunction = module.requestedRoot;
+	result.functionCount = module.reachableCount;
+	result.importCount = module.importCount;
+	result.nodeCount = module.selectedCount;
+	return result;
+}
+
+void writeMaterializationProvenance(WirMaterializedModule* module, byte[] payload)
+{
+	writeMaterializationU32(payload, 0, (uint)0x3154414d);
+	writeMaterializationU32(payload, 4, 1);
+	writeMaterializationU32(payload, 8, (uint)module.artifactRole);
+	writeMaterializationU32(payload, 12, (uint)module.materializationProfile);
+	for (uint index = 0; index < WIR_CONTENT_HASH_SIZE; index++)
+	{
+		payload[16 + index] = module.sourceIdentity[index];
+		payload[48 + index] = module.configurationIdentity[index];
+		payload[80 + index] = module.cacheIdentity[index];
+	}
+	writeMaterializationU32(payload, 112, module.requestedRoot);
+	writeMaterializationU32(payload, 116, module.reachableCount);
+	writeMaterializationU32(payload, 120, module.importCount);
+	writeMaterializationU32(payload, 124, module.selectedCount);
+}
+
+bool materializationHashEqual(const byte[] left, const byte[] right)
+{
+	if (left.length != right.length)
+		return false;
+	for (nuint index = 0; index < left.length; index++)
+		if (left[index] != right[index])
+			return false;
+	return true;
 }
