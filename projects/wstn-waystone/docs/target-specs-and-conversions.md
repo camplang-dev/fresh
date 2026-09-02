@@ -14,8 +14,10 @@ Behavior records carry an extension-owned plan key and a selector fact. A
 specific matching record wins over a record marked `TARGET_BEHAVIOR_FALLBACK`.
 
 Conversion availability is separate from selected representation. Its record
-names source and destination specs, prerequisite fact, and classification. A
-conversion-behavior record supplies its runtime plan and whether it is a no-op.
+names source and destination specs, value-or-pointer operand shape,
+prerequisite fact, and classification. A conversion-behavior record supplies
+its runtime plan and whether it is a no-op. A query whose operand shape differs
+from the declaration is malformed rather than silently reclassified.
 This separation lets `_near` to `_far` require only `OS_WINDOWS` while selecting
 a distinct Windows X16 plan and a representation-preserving x86/x64 plan.
 
