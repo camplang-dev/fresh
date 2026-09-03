@@ -5,11 +5,78 @@ inspection, tests, diagnostics, and deterministic WIR round trips. It exposes
 WIR declarations and instructions directly; it is not a systems language and
 does not infer source-language types.
 
-This document describes the semantic syntax available through B4.8, including
-the complete released opcode set and its executable descriptor records. Debug
-records, metadata tables, and command-line tooling are extended in B4.9 and
-B4.10. The separate lossless `wir-image` syntax remains available for byte-exact
-container inspection.
+This document describes the semantic syntax available through B4.9, including
+the complete released opcode set and its executable descriptor records. WIRS
+also has a lossless complete-image form for conditions, portable imports,
+debug records, metadata tables, materializations, and compatible extension
+sections. Command-line tooling is extended in B4.10.
+
+## Complete-image form
+
+Semantic WIRS is concise for ordinary executable code. The lossless
+`wir-image` form is the canonical textual representation whenever semantic
+WIRS would omit information. The disassembler selects it automatically for
+metadata-only images, condition/predicate data, portable module imports,
+complete debug data, target/profile/extension records, materializations, and
+unknown compatible sections. Callers can also force it through
+[WirsDisassembleOptions.lossless].
+
+```wirs
+wir-image 0.1 flags 0
+section 28 flags 2 entries 3 entry-size 12 alignment 4 hex 010000000300000007000000...
+section 29 flags 2 entries 1 entry-size 20 alignment 4 hex 010000000a000000000000000300000001000000
+```
+
+The `section` directive is:
+
+```text
+section <raw-kind> flags <uint> entries <uint> entry-size <uint> alignment <uint> hex <lowercase-hex>
+```
+
+`raw-kind` is the numeric WIR section kind. `hex` is authoritative: WIRS
+recreates the exact payload, flags, record count, record size, and alignment.
+This makes a released or compatible section inspectable and round-trippable
+before WIRS has a convenient semantic spelling for it. The core container
+reference names the standard kind numbers.
+
+### Metadata tables
+
+Metadata belongs in the WIR file; WIRS does not need a JSON sidecar or an API
+header. A metadata section uses a dedicated block so table records can be
+identified while retaining their exact bytes:
+
+```wirs
+metadata begin 352 flags 2 entries 1 entry-size 0 alignment 8
+metadata-header offset 0 hex 4d5442310100000040000000...
+metadata-set 1 offset 64 hex 0100000001000000010000000b000000...
+metadata-table 1 owner 1 offset 112 hex 010000000100000002000000...
+metadata-column 1 owner 1 type 15 target-set 1 target-table 2 offset 176 hex ...
+metadata-row 1 owner 1 offset 272 hex ...
+metadata-index 1 owner 1 offset 224 hex ...
+metadata-index-rows 1 offset 304 hex 0100
+metadata-string 1 offset 272 hex 000000000b000000
+; metadata string 1: "camp.metadata"
+metadata-string-bytes 1 offset 320 hex 63616d702e6d65746164617461
+metadata end
+```
+
+The `metadata-*` labels identify sets, tables, physical column types, typed
+references, rows, indexes, strings, and any unrecognized preserved bytes. Their
+`offset` and `hex` fields remain authoritative. The comments before metadata
+string bytes are readable annotations only; they include documentation text
+without becoming a second metadata format. Camp and other producers own the
+schema meaning, while Waystone owns this compact table storage and WIRS
+preserves it without interpreting language-specific rows.
+
+### Debug, conditions, and compatible sections
+
+`FILES`, `DEBUG_LINES`, `DEBUG_SCOPES`, and `DEBUG_LOCATIONS` retain their
+source paths, spans, scope records, instruction mappings, and variable-location
+records through `section` directives. `PREDICATES` and `CONDITIONS` retain the
+portable fact DAG and its entity attachments without selecting a target.
+`EXTENSIONS`, `SEMANTIC_PROFILE`, and `MATERIALIZATION` use the same form for
+fact/spec atoms and provenance. An unknown section is legal only when its
+optional-compatible flag is set; WIRS reproduces it verbatim.
 
 ## Lexical rules
 
