@@ -22,3 +22,8 @@ than recursive host-language calls. Its B4.3 opcode contract, specification
 links, success fixtures, invalid-input fixtures, and cross-host smoke goldens
 are maintained in
 [`../../docs/runtime-opcode-coverage.md`](../../docs/runtime-opcode-coverage.md).
+
+Native imports can be dispatched through an immutable target context. The
+marshalling shapes, stable failures, callback behavior, and the explicit warning
+that native calls run with host-process authority are documented in
+[`../../docs/runtime-native-ffi.md`](../../docs/runtime-native-ffi.md).

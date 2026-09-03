@@ -53,7 +53,25 @@ public newtype delegate bool WirNativeImportResolver(WirNativeImportCall* call);
 public struct WirRuntimeHost
 {
 	WirNativeImportResolver nativeImportResolver;
+	/// Selects the target-owned native ABI and dynamic-library implementation.
+	TargetContext* targetContext;
 }
+
+struct WirRuntimeNativeCallbackState
+{
+	WirRuntimeContext* context;
+	WirImageView image;
+	WirBoundModule* module;
+	WirRuntimeModule* loaded;
+	WirRuntimeHost* host;
+	WirFunctionId function;
+	WirRuntimeResult callbackResult;
+	Allocator* allocator;
+	void* nativeBase;
+	long virtualBase;
+}
+
+void* activeWirRuntimeNativeCallback;
 
 public enum WirRuntimeDebugStopReason: byte
 {
@@ -1583,12 +1601,259 @@ long executeNativeImport(WirRuntimeContext* context, WirImageView image, WirRunt
 		return nativeCall.returnValue;
 	if (result != null && result.trapped)
 		return 0;
+	if (host != null && host.targetContext != null)
+	{
+		long targetValue = invokeRuntimeTargetFfi(
+			context,
+			image,
+			loaded,
+			module,
+			host,
+			import,
+			&nativeCall,
+			result,
+			caller,
+			pc);
+		if (result == null || !result.trapped)
+			return targetValue;
+		return 0;
+	}
 	if (host == null || !host.nativeImportResolver(&nativeCall))
 	{
 		trapRuntime(result, image, UNRESOLVED_IMPORT, caller, pc);
 		return 0;
 	}
 	return nativeCall.returnValue;
+}
+
+long invokeRuntimeTargetFfi(
+	WirRuntimeContext* context,
+	WirImageView image,
+	WirRuntimeModule* loaded,
+	WirBoundModule* module,
+	WirRuntimeHost* host,
+	WirBoundImport import,
+	WirNativeImportCall* nativeCall,
+	WirRuntimeResult* result,
+	WirFunctionId caller,
+	uint pc,
+	within allocator)
+{
+	fixed TargetFfiValue[8] arguments = default;
+	for (byte index = 0; index < nativeCall.argumentCount; index++)
+	{
+		if (nativeCall.entryName.compareTo("qsort") == 0 && index == 3)
+		{
+			arguments[index].kind = TargetFfiValueKind.CALLBACK_I32_POINTER_POINTER;
+			continue;
+		}
+		WirBoundType type;
+		if (index >= import.parameterCount || !findBoundTypeRef(module, import.parameterTypes[index], out type)
+			|| !makeRuntimeFfiArgument(context, &type, nativeCall.arguments[index], &arguments[index]))
+		{
+			trapRuntime(result, image, UNSUPPORTED_NATIVE_SIGNATURE, caller, pc);
+			return 0;
+		}
+	}
+
+	WirBoundType returnType;
+	if (!findBoundTypeRef(module, import.returnType, out returnType))
+	{
+		trapRuntime(result, image, UNSUPPORTED_NATIVE_SIGNATURE, caller, pc);
+		return 0;
+	}
+	TargetFfiValueKind returnKind = runtimeFfiValueKind(&returnType);
+	if (returnKind == TargetFfiValueKind.NONE && returnType.executionClass != WirExecutionClass.VOID)
+	{
+		trapRuntime(result, image, UNSUPPORTED_NATIVE_SIGNATURE, caller, pc);
+		return 0;
+	}
+
+	WirRuntimeNativeCallbackState callbackState = default;
+	bool hasCallback = false;
+	for (byte callbackIndex = 0; callbackIndex < nativeCall.argumentCount; callbackIndex++)
+	{
+		if (arguments[callbackIndex].kind != TargetFfiValueKind.CALLBACK_I32_POINTER_POINTER)
+			continue;
+		if (activeWirRuntimeNativeCallback != null)
+		{
+			if (hasCallback)
+				activeWirRuntimeNativeCallback = null;
+			trapRuntime(result, image, NATIVE_INVOCATION_FAILED, caller, pc);
+			return 0;
+		}
+		callbackState = {
+			context,
+			image,
+			module,
+			loaded,
+			host,
+			(WirFunctionId)(uint)nativeCall.arguments[callbackIndex],
+			default,
+			allocator,
+			arguments[0].pointer,
+			nativeCall.arguments[0],
+		};
+		arguments[callbackIndex].callback = (fn*)wirRuntimeNativePointerComparator;
+		activeWirRuntimeNativeCallback = (escaped void*)&callbackState;
+		hasCallback = true;
+	}
+
+	TargetFfiValue returned = default;
+	TargetFfiInvokeRequest request = {
+		default,
+		arguments.elements,
+		nativeCall.argumentCount * (uint)sizeof(TargetFfiValue),
+		&returned,
+		(uint)sizeof(TargetFfiValue),
+		nativeCall.libraryName.elements,
+		(uint)nativeCall.libraryName.length,
+		nativeCall.entryName.elements,
+		(uint)nativeCall.entryName.length,
+		nativeCall.callingConvention,
+		nativeCall.argumentCount,
+		returnKind,
+	};
+	TargetFfiInvokeResult invocation = default;
+	TargetOperationStatus status = host.targetContext.invokeNativeFfi(&request, &invocation);
+	if (hasCallback)
+		activeWirRuntimeNativeCallback = null;
+	if (hasCallback && callbackState.callbackResult.trapped)
+		status = TargetOperationStatus.INVOCATION_FAILED;
+	if (status != TargetOperationStatus.OK)
+	{
+		trapRuntime(result, image, runtimeFfiDiagnostic(status), caller, pc);
+		return 0;
+	}
+	return consumeRuntimeFfiResult(context, &returnType, &returned, result, caller, pc);
+}
+
+TargetFfiValueKind runtimeFfiValueKind(const WirBoundType* type)
+{
+	if (type.executionClass == WirExecutionClass.VOID)
+		return TargetFfiValueKind.NONE;
+	if (type.executionClass == WirExecutionClass.I8
+		|| type.executionClass == WirExecutionClass.I16
+		|| type.executionClass == WirExecutionClass.I32)
+		return TargetFfiValueKind.I32;
+	if (type.executionClass == WirExecutionClass.I64)
+		return TargetFfiValueKind.I64;
+	if (type.executionClass == WirExecutionClass.FP32 || type.executionClass == WirExecutionClass.FP64)
+		return TargetFfiValueKind.FP64;
+	if (type.executionClass == WirExecutionClass.PTR && type.pointerFlavor == WirPointerFlavor.PROGRAM)
+		return TargetFfiValueKind.CALLBACK_I32_POINTER_POINTER;
+	if (type.executionClass == WirExecutionClass.PTR)
+		return TargetFfiValueKind.POINTER;
+	if (type.executionClass == WirExecutionClass.OBJECT && type.byteSize == 8)
+		return TargetFfiValueKind.STRUCT_I32_PAIR;
+	return TargetFfiValueKind.NONE;
+}
+
+bool makeRuntimeFfiArgument(
+	WirRuntimeContext* context,
+	const WirBoundType* type,
+	long value,
+	TargetFfiValue* argument)
+{
+	argument.kind = runtimeFfiValueKind(type);
+	if (argument.kind == TargetFfiValueKind.NONE || argument.kind == TargetFfiValueKind.STRUCT_I32_PAIR)
+		return false;
+	if (argument.kind == TargetFfiValueKind.FP64)
+		argument.floating = runtimeBitsToDouble((ulong)value);
+	else if (argument.kind == TargetFfiValueKind.POINTER)
+	{
+		if (value == 0)
+			argument.pointer = null;
+		else
+		{
+			ulong offset = 0;
+			if (!runtimeAddressRange(context, value, 0, out offset))
+				return false;
+			argument.pointer = (escaped void*)&context.memory[(nuint)offset];
+		}
+	}
+	else
+		argument.integer = value;
+	return true;
+}
+
+long consumeRuntimeFfiResult(
+	WirRuntimeContext* context,
+	const WirBoundType* type,
+	const TargetFfiValue* returned,
+	WirRuntimeResult* result,
+	WirFunctionId caller,
+	uint pc)
+{
+	if (returned.kind == TargetFfiValueKind.NONE)
+		return 0;
+	if (returned.kind == TargetFfiValueKind.FP64)
+		return (long)runtimeDoubleToBits(returned.floating);
+	if (returned.kind == TargetFfiValueKind.POINTER)
+		return runtimeAddressForNativePointer(context, returned.pointer);
+	if (returned.kind == TargetFfiValueKind.STRUCT_I32_PAIR)
+	{
+		long address = allocateRuntimeObject(context, type.byteSize, false, result);
+		if (result != null && result.trapped)
+			return 0;
+		writeRuntimeScalar(context, address, returned.pair.first, 4, result, caller, pc);
+		writeRuntimeScalar(context, address + 4, returned.pair.second, 4, result, caller, pc);
+		return address;
+	}
+	return returned.integer;
+}
+
+long runtimeAddressForNativePointer(WirRuntimeContext* context, void* pointer)
+{
+	if (pointer == null)
+		return 0;
+	nuint base = (nuint)context.memory.elements;
+	nuint address = (nuint)pointer;
+	if (address < base || address > base + context.memoryUsed)
+		return 0;
+	ulong memoryOffset = (ulong)(address - base);
+	for (uint index = 0; index < context.objectCount; index++)
+	{
+		WirRuntimeObject object = context.objects[index];
+		if (!object.freed && memoryOffset >= object.offset && memoryOffset <= object.offset + object.size)
+			return (long)(((ulong)(index + 1) << 32) + (memoryOffset - object.offset));
+	}
+	return 0;
+}
+
+int wirRuntimeNativePointerComparator(const void* left, const void* right)
+{
+	WirRuntimeNativeCallbackState* state = (WirRuntimeNativeCallbackState*)activeWirRuntimeNativeCallback;
+	if (state == null || state.callbackResult.trapped)
+		return 0;
+	fixed long[2] incoming = default;
+	incoming[0] = state.virtualBase + (long)((nuint)left - (nuint)state.nativeBase);
+	incoming[1] = state.virtualBase + (long)((nuint)right - (nuint)state.nativeBase);
+	long value = within (state.allocator) executeFunctionCore(
+		state.context,
+		state.image,
+		state.module,
+		state.loaded,
+		state.host,
+		state.function,
+		WIR_RUNTIME_MAX_FRAME_COUNT,
+		incoming.elements,
+		2,
+		&state.callbackResult);
+	return (int)value;
+}
+
+WirDiagnosticCode runtimeFfiDiagnostic(TargetOperationStatus status)
+{
+	if (status == TargetOperationStatus.LIBRARY_NOT_FOUND)
+		return NATIVE_LIBRARY_NOT_FOUND;
+	if (status == TargetOperationStatus.SYMBOL_NOT_FOUND)
+		return NATIVE_SYMBOL_NOT_FOUND;
+	if (status == TargetOperationStatus.UNSUPPORTED_CALL_SPEC)
+		return UNSUPPORTED_CALLING_CONVENTION;
+	if (status == TargetOperationStatus.UNSUPPORTED_SIGNATURE)
+		return UNSUPPORTED_NATIVE_SIGNATURE;
+	return NATIVE_INVOCATION_FAILED;
 }
 
 bool resolveRuntimeNativeService(WirRuntimeContext* context, WirNativeImportCall* call, byte resultRegister, WirRuntimeResult* result, WirFunctionId caller, uint pc, within allocator)
