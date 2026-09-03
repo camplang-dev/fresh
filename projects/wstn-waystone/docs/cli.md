@@ -21,6 +21,11 @@ complete file, and an existing destination remains byte-for-byte unchanged.
 An existing stale temporary path is also treated as a failure instead of being
 deleted implicitly.
 
+For `assemble` and `disassemble`, the input or output path may be `-` for
+standard input or standard output. Binary WIR bytes are written without text
+conversion. Named outputs retain the atomic no-clobber policy; stdout cannot be
+rolled back after a downstream pipe closes.
+
 Commands and relevant options:
 
 ```text
@@ -32,7 +37,7 @@ waystone metadata-json [--set ID] [--table ID] [--expand]
                        [--max-depth N] [--max-rows N] [--pretty]
 	                   [--max-bytes N]
                        [-o FILE] INPUT.wir
-waystone run [--entry FUNCTION] INPUT.wir
+waystone run [--entry FUNCTION] [--target host] INPUT.wir
 waystone package-exe -o FILE INPUT.wir
 waystone package-lib -o FILE INPUT.wir
 waystone targets [--extension FILE]

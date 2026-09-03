@@ -5,11 +5,31 @@ inspection, tests, diagnostics, and deterministic WIR round trips. It exposes
 WIR declarations and instructions directly; it is not a systems language and
 does not infer source-language types.
 
-This document describes the semantic syntax available through B4.9, including
+This document describes the semantic syntax available through B4.10, including
 the complete released opcode set and its executable descriptor records. WIRS
 also has a lossless complete-image form for conditions, portable imports,
 debug records, metadata tables, materializations, and compatible extension
-sections. Command-line tooling is extended in B4.10.
+sections.
+
+## Command-line workflow
+
+Build the Waystone deliverables, then assemble, verify, disassemble, and run a
+source file as follows (replace `bin/waystone` with `bin/waystone.exe` on
+Windows):
+
+```sh
+waystone assemble hello-world.wirs -o hello-world.wir
+waystone verify hello-world.wir
+waystone disassemble hello-world.wir -o hello-world.canonical.wirs
+waystone run hello-world.wir --target host
+```
+
+For `assemble` and `disassemble`, `INPUT` and `OUTPUT` may be `-`. This reads
+standard input or writes standard output, so `waystone disassemble input.wir -o
+- | waystone assemble - -o output.wir` is a supported binary/text pipeline.
+File output is atomic and never overwrites an existing destination. Exit 0 is
+success, exit 1 is an input, I/O, or command failure, and exit 2 is an argument
+error. The two subcommands' `--help` text is the authoritative option summary.
 
 ## Complete-image form
 
@@ -77,6 +97,55 @@ portable fact DAG and its entity attachments without selecting a target.
 `EXTENSIONS`, `SEMANTIC_PROFILE`, and `MATERIALIZATION` use the same form for
 fact/spec atoms and provenance. An unknown section is legal only when its
 optional-compatible flag is set; WIRS reproduces it verbatim.
+
+## Conditions and startup constants
+
+Portable WIR stores target facts as string atoms and predicates as a Boolean
+DAG. Condition records attach a predicate to a type, field, function, import,
+export, constant, global, metadata set, metadata table, metadata row, or another
+defined entity. WIRS does not evaluate those records and therefore does not
+turn a portable package into target-specific text. The canonical spelling is a
+lossless `section` directive for `PREDICATES` (kind 28) and `CONDITIONS` (kind
+29). Their record schemas and validation rules are defined by
+[wir-predicates-v1.md](wir-predicates-v1.md) and
+[wir-conditions-v1.md](wir-conditions-v1.md).
+
+Startup-evaluated constants remain ordinary constant-expression and condition
+records until target materialization. A disassembly taken before materializing
+is target agnostic; a disassembly of a materialized image also preserves its
+materialization provenance. The [condition.wirs](examples/wirs/condition.wirs)
+example shows the minimal portable section shape.
+
+## Type specs, call specs, and compatible extensions
+
+Target extensions own recognized typespec and callspec atoms and the rules that
+bind them. Portable WIR retains those atoms in extension and semantic-profile
+records; complete-image WIRS preserves the corresponding sections byte for
+byte. WIRS deliberately does not define target conversions or FFI behavior.
+Use the target inspection commands to understand the selected target, and use
+`section` directives to inspect or round-trip records whose semantic spelling
+has not been standardized.
+
+## Debug information
+
+`FILES`, `DEBUG_LINES`, `DEBUG_SCOPES`, and `DEBUG_LOCATIONS` record source
+documents, instruction-to-source spans, lexical scopes, and value locations.
+Complete-image WIRS prints them as sections with exact record bytes. File IDs,
+function IDs, instruction offsets, scopes, and locations therefore survive a
+round trip even when a consumer does not interpret the source language. See
+[debug.wirs](examples/wirs/debug.wirs) and the WIR container specification for
+the physical record schemas.
+
+## Metadata table representation
+
+The `metadata begin`/`metadata end` block is the canonical complete-image form
+of `METADATA_TABLES`. Each line identifies the physical record role and offset;
+its lowercase hexadecimal bytes are authoritative. Readable metadata-string
+comments are annotations and may be discarded. Camp or another producer owns
+the table schemas, while Waystone owns only the language-neutral table storage.
+See [wir-metadata-tables-v1.md](wir-metadata-tables-v1.md) for column types,
+references, key widths, indexes, and mapping constraints, and
+[metadata.wirs](examples/wirs/metadata.wirs) for a complete table.
 
 ## Lexical rules
 
@@ -377,6 +446,27 @@ omitted operand. This form covers memory, integer/floating arithmetic,
 conversion, pointer, control-flow, direct/indirect call, aggregate, stack,
 debug, atomic, and wide instruction families.
 
+### Mnemonic and operand reference
+
+The released instruction families and their normative operand meanings are:
+
+| Family | Opcodes | Reference |
+|---|---|---|
+| Core and stack | `NOP` through `ASSUME` | [WIR specification §21.1](Waystone_IR_Specification_Draft_0.1.md#211-core-opcodes) |
+| Memory, objects, atomics | `LOAD` through `ATOMIC.CMPXCHG` | [§21.2](Waystone_IR_Specification_Draft_0.1.md#212-memory-and-object-opcodes) |
+| Integer and Boolean | `ADD.S` through `TOBOOL` | [§21.3](Waystone_IR_Specification_Draft_0.1.md#213-integer-and-boolean-opcodes) |
+| Floating point | `FADD` through `FCMP.LE` | [§21.4](Waystone_IR_Specification_Draft_0.1.md#214-floating-opcodes) |
+| Conversions | `SEXT` through `INT.TO.PTR` | [§21.5](Waystone_IR_Specification_Draft_0.1.md#215-conversion-opcodes) |
+| Pointers | `PADD` through `PTR.CANON` | [§21.6](Waystone_IR_Specification_Draft_0.1.md#216-pointer-opcodes) |
+| Control flow | `JMP` through `UNREACHABLE` | [§21.7](Waystone_IR_Specification_Draft_0.1.md#217-control-flow-opcodes) |
+| Calls and returns | `CALL.D` through `RET.OBJECT` | [§21.8](Waystone_IR_Specification_Draft_0.1.md#218-call-and-return-opcodes) |
+| Debug and lifetime | `DEBUG.TRAP`, `LIFETIME.BEGIN`, `LIFETIME.END` | [§21.9](Waystone_IR_Specification_Draft_0.1.md#219-debug-and-lifetime-opcodes) |
+| Wide encodings | `LOAD.X.W` through `CALL.I.W` | [Appendix A](Waystone_IR_Specification_Draft_0.1.md#appendix-a-compact-opcode-reference) |
+
+The disassembler's `INST <mnemonic> <format>` form is canonical for every
+released opcode not listed among the compact forms above. The mnemonic table is
+tested against every value accepted by `isWirOpcodeDefined`.
+
 Callsite and grouped-switch records are written in the owning function before
 the instruction stream:
 
@@ -451,3 +541,24 @@ where WIR requires information or behavior that MASM does not represent:
 These differences are representational, not high-level conveniences. WIRS does
 not add classes, overload resolution, implicit conversions, target selection, or
 source-language control flow.
+
+## Examples and multi-module use
+
+The committed [examples/wirs](examples/wirs/) directory contains canonical
+sources for Hello World, control flow, data and structures, direct/indirect
+calls, conditions, debug mappings, metadata, and a provider/consumer module
+pair. `tools/test-wirs-docs.sh` assembles, verifies, and canonically round-trips
+each applicable source. Executable examples are also run.
+
+Multi-module linking is an API operation: assemble each source independently,
+create one `WirRuntimeModuleInput` per named image, and pass all inputs to
+`linkWirRuntimeModules`. WIR-module import records are retained by complete-image
+WIRS. The runtime loader resolves them transactionally before initialization;
+it is not a textual include or source concatenation facility.
+
+## Evolution rule
+
+Any stage that introduces a new standard WIR construct or encoding must, in the
+same stage, confirm an existing semantic WIRS spelling or add one, add a
+round-trip fixture, and update this manual. Compatible producer-specific
+sections may continue to use complete-image `section` spelling.
