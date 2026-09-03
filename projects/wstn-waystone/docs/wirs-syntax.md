@@ -1,117 +1,268 @@
-# Waystone WIRS Syntax Notes
+# WIRS syntax
 
-Status: placeholder for Segment 1 Stage 4.
+WIRS is Waystone's low-level textual representation of WIR. It is intended for
+inspection, tests, diagnostics, and deterministic WIR round trips. It exposes
+WIR declarations and instructions directly; it is not a systems language and
+does not infer source-language types.
 
-`.wirs` is the human-readable Waystone assembly/disassembly format. The first
-implemented syntax will be deliberately narrow and will grow with the verifier,
-binder, and runtime.
+This document describes the semantic syntax available through B4.6. Data,
+storage, initializers, the complete opcode set, debug records, metadata tables,
+and complete semantic round-trip coverage are added by B4.7 through B4.10. The
+separate lossless `wir-image` syntax remains available for byte-exact container
+inspection.
 
-## Incremental Syntax Policy
+## Lexical rules
 
-- Canonical instruction mnemonics should mirror the draft spec.
-- Camp-safe source/API names may use underscores, but `.wirs` text should prefer
-  the spec spelling where practical, such as `LOAD.K` and `BR.ZERO`.
-- The first syntax should support labels, simple function declarations, primitive
-  register type annotations, integer literals, and the Segment 1 instruction
-  subset.
-- Metadata-heavy constructs may use directives once their binary records exist.
-- Canonical disassembly may generate deterministic labels instead of preserving
-  user-authored label names.
+- Source is UTF-8 and is divided into lines by LF. A preceding CR is whitespace.
+- Space, tab, CR, and LF are whitespace. Whitespace separates tokens except
+  where punctuation already provides a boundary.
+- `;` starts a comment that continues to the end of the line. A semicolon in a
+  quoted string is ordinary text.
+- Keywords, directives, primitive names, calling conventions, and instruction
+  mnemonics are case-insensitive. User-defined identifiers retain their spelling
+  and are compared case-insensitively.
+- An identifier is a nonempty token delimited by whitespace or the punctuation
+  used by its declaration. Generated identifiers use `T` followed by a decimal
+  type ID, `K` followed by a decimal constant-expression ID, and `L` followed by
+  a decimal instruction offset. Source may use descriptive identifiers instead.
+- A quoted name begins and ends with `"`. B4.6 quoted names do not yet define
+  escapes; escaped strings and byte literals are B4.7 work.
+- Decimal integers have optional leading `-`. Hexadecimal integers use `0x` or
+  `-0x`. Hex digits are case-insensitive.
+- Commas separate list items and operands. A comma inside parentheses belongs to
+  the nested list. `:` separates a field or constant value from its type. `->`
+  separates parameters from a function return type. `.` joins a library alias
+  and quoted entry-point name.
+- Blank and comment-only lines have no effect.
 
-## Stage 4 Implemented Subset
+## File and declaration order
 
-The first syntax is MASM-leaning, line-oriented, and intentionally narrow.
-S-expression-like records are out of scope.
+One semantic WIRS file describes one WIR module. There is no module wrapper.
+Declarations add records to the module in source order, and the assembler assigns
+32-bit WIR IDs in that order. Disassembly uses stable `T<ID>`, `K<ID>`, and
+`L<instruction-offset>` names where WIR has no retained source name.
 
-Supported function shape:
+A declaration may refer only to an earlier type, constant, library, or function.
+This makes assignment of IDs deterministic and prevents ambiguous forward
+resolution. Exports may precede the function they name because they are resolved
+after all declarations. Identifiers may not be reused across types, constants,
+libraries, and functions.
 
-```text
-function main registers 3 params 0
-entry:
-    LDI16 r0, 0x7
-    MOV r1, r0
-    ADD.S r2, r0, r1
-    BR.ZERO r2, done
-    JMP done
-done:
-    RET.VOID
-end
+The top-level declaration categories are:
+
+```wirs
+name TYPE type-expression
+name STRUCT "tag"
+name UNION "tag"
+name EQU integer : type
+library alias = "native-library-name"
+extern name : convention (parameter-types) -> return-type = alias."entry-name"
+export function-name
+name PROC (parameter-types) -> return-type
 ```
 
-Supported syntax:
+## Types
 
-- `;` line comments;
-- blank lines;
-- one function per source file;
-- `function <name> registers <n> params <n>`;
-- labels using `name:`;
-- decimal and `0x` hexadecimal signed immediates for `LDI16`;
-- registers as `r0` through `r255`;
-- deterministic disassembler labels `L0`, `L1`, etc.
+WIRS requires every type to be declared. A function, parameter, register, field,
+constant, pointer target, or array element may not silently default to `c_int`.
 
-Supported instructions:
+### Primitive types
 
-- `NOP`
-- `RET.VOID`
-- `LDI16 rA, imm`
-- `MOV rA, rB`
-- `ADD.S rA, rB, rC`
-- `JMP label`
-- `BR.ZERO rA, label`
-- `BR.NONZERO rA, label`
+Each released WIR primitive has one spelling:
 
-Known deferrals:
-
-- multiple functions;
-- type declarations and register type sections;
-- constants beyond `LDI16`;
-- preserving user-authored label names;
-- source-form reconstruction of producer-language declarations.
-
-## Lossless container form
-
-Setting `WirsDisassembleOptions.lossless` selects the canonical container form.
-It begins with `wir-image 0.1 flags <u32>`. Every non-metadata section is a
-single deterministic record:
-
-```text
-section <kind> flags <flags> entries <count> entry-size <size> alignment <alignment> hex <payload>
+```wirs
+Bool      TYPE b1
+Char      TYPE c_char
+Short     TYPE c_short
+Int       TYPE c_int
+Long      TYPE c_long
+LongLong  TYPE c_llong
+UChar     TYPE uchar
+UShort    TYPE ushort
+UInt      TYPE uint
+ULong     TYPE ulong
+ULongLong TYPE ullong
+Void      TYPE void
+Float     TYPE f32
+Double    TYPE f64
+NativeInt TYPE nint
+NativeUInt TYPE nuint
 ```
 
-Section kind is the stable numeric `WirSectionKind` value. The payload is
-lowercase hexadecimal; an empty payload has no characters after `hex`. This
-spells every standard section, descriptor, opcode, debug record, and extension
-payload released through B2 without guessing at producer-language meaning.
+The declaration creates a distinct WIR type record even when two primitive
+records use the same primitive kind.
 
-Metadata is not emitted as one opaque section payload. It is bracketed by
-`metadata begin ...` and `metadata end`, with separate records for:
+### Pointer types
 
-- `metadata-header`;
-- `metadata-set <id>`;
-- `metadata-table <id> owner <set-id>`;
-- `metadata-column <id> owner <table-id> type <physical-type>` followed by its
-  target set/table, making metadata and WIR references explicit;
-- `metadata-string` and `metadata-string-bytes`;
-- `metadata-row <table-id> owner <row-id>`;
-- `metadata-index` and `metadata-index-rows`;
-- `metadata-extra` for nonzero producer extension bytes outside known records.
+```wirs
+IntPointer TYPE PTR(DATA, DATA) Int
+CodePointer TYPE PTR(PROGRAM, PROGRAM) Char
+```
 
-Every record carries its section-relative offset and exact record bytes. The
-assembler initializes omitted padding to zero and applies records in source
-order. This representation makes generic structure visible while preserving
-unknown-schema records and extension bytes exactly. `metadata-extra` is the
-approved B2 attachment escape hatch for producer extension bytes; it is not the
-normal representation for tables or rows.
+The first `PTR` facet is the WIR address space and the second is the pointer
+flavor. Each facet is `NONE`, `DATA`, or `PROGRAM`. They are written separately
+because WIR preserves them separately; WIRS does not infer one from the other.
 
-Canonical lossless disassembly orders sections as stored and metadata records
-as header, sets, tables/rows, columns, indexes, strings, then extension bytes.
-Hex is lowercase and numeric fields are decimal. Repeated canonical
-disassembly is byte-identical. Assembly accepts at most 64 sections in B2 and
-reports `EMITTER_CAPACITY_EXCEEDED`/source diagnostics when a bounded facility
-cannot represent the input.
+### Arrays and constants
 
-`WirsAssembler.assembleFile` accepts a source ID, display name, and text.
-Failures report the source ID, line, column, directive category, and expected
-form through `WirsDiagnosticDetail`; the caller maps the source ID back to the
-display name. This keeps diagnostics usable without retaining or copying file
-names into every result.
+```wirs
+UInt TYPE uint
+Char TYPE c_char
+K1 EQU 64 : UInt
+NameBuffer TYPE ARRAY Char, K1
+```
+
+An array count names an earlier constant expression. B4.6 accepts a signed
+integer literal constant. Other WIR constant-expression forms are documented
+with B4.7.
+
+### Structures and unions
+
+```wirs
+Int TYPE c_int
+Pair STRUCT "Pair"
+    FIELD "left" : Int
+    FIELD "right" : Int
+Pair ENDS
+
+Scalar UNION "Scalar"
+    FIELD "integer" : Int
+Scalar ENDS
+```
+
+`FIELD` is required in canonical output. The opening identifier must be repeated
+before `ENDS`. Fields appear in WIR field-record order. A field type must already
+be declared. Nested `STRUCT` and `UNION` declarations are not permitted.
+
+## Functions, imports, and exports
+
+### Defined functions
+
+```wirs
+Int TYPE c_int
+
+addOne PROC (Int) -> Int
+    REGISTERS Int, Int
+    LDI16 r1, 1
+    ADD.S r0, r0, r1
+    RET r0
+addOne ENDP
+```
+
+`PROC` creates the WIR function and function-signature records. Parameters are a
+comma-separated list of declared types. The return type after `->` is mandatory.
+The first statement must be exactly one `REGISTERS` declaration. Its list gives
+the static WIR type of each register in register-number order; an empty list is
+valid. A function ends with the same identifier followed by `ENDP`.
+
+Parameter values occupy the function's initial registers by WIR convention. WIRS
+records both the parameter signature and complete register vector; it does not
+infer one from the other. A source with the old `function ... registers ...`
+header is rejected because that form omitted the types needed for exact WIR.
+
+### Native imports
+
+```wirs
+Char TYPE c_char
+Int TYPE c_int
+CharPointer TYPE PTR(DATA, DATA) Char
+
+library libc = "c"
+extern printf : cdecl (CharPointer, ...) -> Int = libc."printf"
+```
+
+Calling conventions released in B4.6 are `cdecl`, `sysv`, `win64`, and
+`stdcall`. `...` is accepted only as the final item of an imported signature.
+The library alias must be declared first. B4.6 native imports map directly to WIR
+native-library import records.
+
+### Exports
+
+```wirs
+export main
+```
+
+An export names a function in the same module. Duplicate exports are rejected.
+
+## Labels and operands
+
+A label is an identifier followed immediately by `:` on its own logical line.
+Labels are local to the current function. The canonical disassembler emits one
+label for each instruction as `L0`, `L1`, and so on. Branch displacements are
+converted to these symbolic labels.
+
+A register operand is `r` followed by a decimal number from 0 through 255. It
+must be within the current `REGISTERS` vector. An immediate operand is a decimal
+or hexadecimal integer accepted by its opcode. A direct call target is an
+earlier function name followed by a parenthesized comma-separated register list:
+
+```wirs
+CALL.D r0, helper(r0, r1)
+```
+
+B4.6 recognizes the instruction forms required by the existing semantic WIRS
+baseline:
+
+```wirs
+NOP
+RET.VOID
+RET r0
+LDI16 r0, -7
+MOV r0, r1
+ADD.S r0, r1, r2
+ATOMIC.XCHG r0, r1, r2
+ATOMIC.CMPXCHG r0, r1, r2
+CALL.D r0, function(r0)
+JMP label
+BR.ZERO r0, label
+BR.NONZERO r0, label
+```
+
+Opcode spelling and coverage are completed in B4.8. Unknown instructions are
+diagnosed; no instruction receives inferred operands or types.
+
+## Diagnostics and canonical output
+
+The semantic assembler reports a source file ID, line, column, directive
+category, expected form, and stable WIR diagnostic code. In particular it
+distinguishes missing types, unknown types, duplicate symbols, invalid ordering,
+invalid signatures, and missing register vectors. It does not create placeholder
+types or substitute `c_int`.
+
+Canonical semantic disassembly writes:
+
+1. primitive type records;
+2. literal constants;
+3. composite type and field records;
+4. imports and exports; and
+5. every defined function and its instructions.
+
+Generated type, constant, and label names reflect their WIR IDs. Function,
+field, aggregate-tag, library, entry-point, and export names use retained WIR
+strings. Missing required semantic records are written as `?`, which is
+deliberately not assemblable and therefore cannot be mistaken for a successful
+round trip.
+
+## Intentional differences from MASM
+
+WIRS follows MASM's line-oriented form, `PROC`/`ENDP`, `STRUCT`/`UNION`/`ENDS`,
+`EQU`, labels, comma-separated operands, and semicolon comments. It differs only
+where WIR requires information or behavior that MASM does not represent:
+
+| WIRS difference | WIR-specific reason |
+|---|---|
+| Types use `name TYPE expression`. | WIR assigns IDs to semantic type records; CPU storage-size names are insufficient. |
+| `PTR(address-space, flavor) target` has two facets. | WIR stores address space and pointer flavor independently for non-flat targets. |
+| Array counts name constant expressions. | WIR array records refer to a constant-expression ID, not an assembler-time byte count. |
+| Fields carry quoted names and explicit types. | WIR retains field identity and semantic type rather than only byte offsets. |
+| `PROC` includes typed parameters and a return type. | WIR has an exact function-signature table independent of a native calling convention. |
+| `REGISTERS` gives every register's type. | WIR registers are per-function typed values, not untyped physical CPU registers. |
+| Native imports use `library` and `extern` records. | WIR preserves library, entry point, signature, flags, and calling convention as structured records. |
+| Functions may call only earlier declarations in B4.6. | Deterministic single-pass ID assignment avoids an implicit linker or source-language declaration model. |
+| Canonical labels are instruction offsets. | WIR branches store relative instruction displacements and do not retain source label names. |
+| Missing semantic information prints as `?`. | Canonical output must fail loudly rather than invent a type or produce a misleading module. |
+| One file has no `SEGMENT`, `.MODEL`, or module wrapper. | The WIR container, not a CPU object-file model, is the module boundary. |
+
+These differences are representational, not high-level conveniences. WIRS does
+not add classes, overload resolution, implicit conversions, target selection, or
+source-language control flow.

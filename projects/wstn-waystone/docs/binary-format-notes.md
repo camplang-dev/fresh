@@ -79,7 +79,8 @@ Implemented verification:
 
 Known deferrals:
 
-- full static type checking through `REG_TYPES`;
+- rejection of legacy non-atomic functions that omit `REG_TYPES` entirely;
+- full static type checking beyond the released atomic-operation checks;
 - descriptor table kind/range checks;
 - import/export consistency;
 - debug metadata verification.
@@ -99,6 +100,7 @@ Implemented fixed record sizes:
 - `CONSTRAINTS`: 12 bytes.
 - `GLOBALS`: 16 bytes.
 - `FUNCTIONS`: 60-byte Segment 1 subset.
+- `REG_TYPES`: 4-byte `TypeId` entries, concatenated per-function vectors.
 - `LOCAL_OBJECTS`: 16 bytes.
 - `CALLSITES`: 16 bytes.
 - `SWITCHES`: 16 bytes.
@@ -114,6 +116,13 @@ STRINGS, TYPES, FIELDS, CONST_LITERALS, CONST_EXPR, CONSTRAINTS,
 RODATA, GLOBALS, FUNCTIONS, REG_TYPES, LOCAL_OBJECTS, CALLSITES, SWITCHES,
 IMPORTS, EXPORTS, DEBUG_LINES, CODE
 ```
+
+The `FUNCTIONS` record stores `reg_type_first` as a zero-based `u32` entry
+index at byte offset 24. Its byte at offset 20 is the register count. The
+function therefore owns the half-open `REG_TYPES` range
+`[reg_type_first, reg_type_first + register_count)`. Every entry is a complete
+32-bit `TypeId`; no module-global register vector and no byte-truncated type ID
+is valid.
 
 Stage 13 uses the existing 24-byte `TYPES` record for the first non-flat
 pointer proof. For pointer records only, the final two `u32` fields are

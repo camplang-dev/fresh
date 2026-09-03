@@ -60,5 +60,8 @@ See [docs/cli.md](docs/cli.md) for exit codes, stream ownership, and atomic
 no-clobber output behavior. Container, predicates, metadata, JSON, and lossless
 WIRS details are defined by the versioned documents in `docs/`.
 
+See [docs/wirs-syntax.md](docs/wirs-syntax.md) for the semantic WIRS lexical
+rules, declarations, typed functions, operands, and MASM compatibility notes.
+
 See [docs/atomic-operations.md](docs/atomic-operations.md) for the portable
 exchange/compare-exchange contract and target capability rules.

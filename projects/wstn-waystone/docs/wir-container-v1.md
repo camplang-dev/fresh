@@ -58,6 +58,11 @@ fixed-width DAG encoding is defined by [wir-predicates-v1.md](wir-predicates-v1.
 `CONDITIONS` is section kind 29 and requires the `CONDITIONS` feature. Its
 sparse association encoding is defined by [wir-conditions-v1.md](wir-conditions-v1.md).
 
+`REG_TYPES` contains four-byte `TypeId` entries. Each `FUNCTIONS` record names
+its vector with the zero-based `reg_type_first` entry index at byte offset 24
+and the register count at byte offset 20. This permits exact independent type
+vectors for every function and retains the container-wide 32-bit ID model.
+
 | Case | Reader result |
 |---|---|
 | current version, valid directory/checksum | accept |
