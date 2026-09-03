@@ -10,6 +10,13 @@ fi
 mkdir -p tmp
 run_dir="$(mktemp -d tmp/wirs-docs.XXXXXX)"
 
+"${waystone}" assemble --help > "${run_dir}/assemble-help.txt"
+grep -F 'Usage: waystone assemble INPUT.wirs -o OUTPUT.wir' "${run_dir}/assemble-help.txt" > /dev/null
+grep -F 'Exit codes:' "${run_dir}/assemble-help.txt" > /dev/null
+"${waystone}" disassemble --help > "${run_dir}/disassemble-help.txt"
+grep -F 'Usage: waystone disassemble INPUT.wir -o OUTPUT.wirs' "${run_dir}/disassemble-help.txt" > /dev/null
+grep -F 'Exit codes:' "${run_dir}/disassemble-help.txt" > /dev/null
+
 for source in docs/examples/wirs/*.wirs; do
 	name="$(basename "${source}" .wirs)"
 	"${waystone}" assemble "${source}" -o "${run_dir}/${name}.wir"

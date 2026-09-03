@@ -11,6 +11,15 @@ New-Item -ItemType Directory -Force -Path tmp | Out-Null
 $runDir = Join-Path tmp ("wirs-docs-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $runDir | Out-Null
 
+$assembleHelp = & $Waystone assemble --help
+if ($LASTEXITCODE -ne 0 -or ($assembleHelp -join "`n") -notmatch [regex]::Escape("Usage: waystone assemble INPUT.wirs -o OUTPUT.wir") -or ($assembleHelp -join "`n") -notmatch [regex]::Escape("Exit codes:")) {
+    throw "assemble help differed"
+}
+$disassembleHelp = & $Waystone disassemble --help
+if ($LASTEXITCODE -ne 0 -or ($disassembleHelp -join "`n") -notmatch [regex]::Escape("Usage: waystone disassemble INPUT.wir -o OUTPUT.wirs") -or ($disassembleHelp -join "`n") -notmatch [regex]::Escape("Exit codes:")) {
+    throw "disassemble help differed"
+}
+
 Get-ChildItem docs/examples/wirs/*.wirs | ForEach-Object {
     $name = $_.BaseName
     $wir = Join-Path $runDir "$name.wir"
