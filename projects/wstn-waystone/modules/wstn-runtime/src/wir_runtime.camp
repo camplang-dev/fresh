@@ -164,6 +164,7 @@ public struct WirRuntimeContext
 {
 	byte[] memory;
 	ulong memoryUsed;
+	nuint atomicLock;
 	fixed WirRuntimeObject[2048] objects;
 	uint objectCount;
 	fixed WirRuntimeJumpBuffer[16] jumpBuffers;
@@ -915,6 +916,48 @@ long executeRuntimeFrame(
 		{
 			registers[instruction.a()] = 0;
 			registerInitialized[instruction.a()] = false;
+			pc++;
+		}
+		else if (opcode == (byte)WirOpcode.ATOMIC_XCHG
+			|| opcode == (byte)WirOpcode.ATOMIC_CMPXCHG)
+		{
+			if (isRuntimeRegisterUninitialized(
+					loaded,
+					registerInitialized,
+					instruction.b(),
+					result,
+					function.id,
+					pc)
+				|| isRuntimeRegisterUninitialized(
+					loaded,
+					registerInitialized,
+					instruction.c(),
+					result,
+					function.id,
+					pc)
+				|| (opcode == (byte)WirOpcode.ATOMIC_CMPXCHG
+					&& isRuntimeRegisterUninitialized(
+						loaded,
+						registerInitialized,
+						instruction.a(),
+						result,
+						function.id,
+						pc)))
+				return 0;
+			long expected = registers[instruction.a()];
+			registers[instruction.a()] = executeRuntimeAtomic(
+				context,
+				module,
+				registers[instruction.b()],
+				expected,
+				registers[instruction.c()],
+				opcode == (byte)WirOpcode.ATOMIC_CMPXCHG,
+				result,
+				function.id,
+				pc);
+			if (result.trapped)
+				return 0;
+			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ADD_S || opcode == (byte)WirOpcode.ADD_W)
@@ -2142,7 +2185,11 @@ void allocateLocalObjects(WirRuntimeContext* context, WirImageView image, WirBou
 
 long allocateRuntimeObject(WirRuntimeContext* context, ulong size, bool immutable, WirRuntimeResult* result)
 {
-	if (context.objectCount >= context.objects.length || context.memoryUsed + size > context.memory.length)
+	ulong alignedOffset = (context.memoryUsed + 7) & ~(ulong)7;
+	if (alignedOffset < context.memoryUsed
+		|| alignedOffset > context.memory.length
+		|| size > (ulong)context.memory.length - alignedOffset
+		|| context.objectCount >= context.objects.length)
 	{
 		if (result != null)
 		{
@@ -2152,11 +2199,53 @@ long allocateRuntimeObject(WirRuntimeContext* context, ulong size, bool immutabl
 		return 0;
 	}
 		uint index = context.objectCount;
-		context.objects[index] = { context.memoryUsed, size, immutable, false };
+		context.objects[index] = { alignedOffset, size, immutable, false };
 		context.objectCount++;
-		context.memoryUsed += size;
+		context.memoryUsed = alignedOffset + size;
 		return (long)(((ulong)(index + 1) << 32));
 	}
+
+internal long executeRuntimeAtomic(
+	WirRuntimeContext* context,
+	WirBoundModule* module,
+	long address,
+	long expected,
+	long value,
+	bool compare,
+	WirRuntimeResult* result,
+	WirFunctionId function,
+	uint pc)
+{
+	ulong width = module.pointerSize;
+	ulong memoryOffset = 0;
+	uint objectIndex = runtimeObjectIndex(address);
+	if ((width != 4 && width != 8)
+		|| !runtimeAddressRange(context, address, width, out memoryOffset)
+		|| objectIndex >= context.objectCount
+		|| context.objects[objectIndex].immutable)
+	{
+		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
+		return 0;
+	}
+	if (runtimeObjectOffset(address) % width != 0 || memoryOffset % width != 0)
+	{
+		trapRuntimeNoDebug(result, ATOMIC_ALIGNMENT_INVALID, function, pc);
+		return 0;
+	}
+
+	while (atomicCompareExchange(&context.atomicLock, (nuint)0, (nuint)1) != 0)
+	{
+	}
+	ulong previousBits = 0;
+	for (ulong index = 0; index < width; index++)
+		previousBits |= (ulong)context.memory[(nuint)(memoryOffset + index)] << (int)(index * 8);
+	long previous = (long)previousBits;
+	if (!compare || previous == expected)
+		for (ulong writeIndex = 0; writeIndex < width; writeIndex++)
+			context.memory[(nuint)(memoryOffset + writeIndex)] = (byte)((ulong)value >> (int)(writeIndex * 8));
+	atomicExchange(&context.atomicLock, (nuint)0);
+	return previous;
+}
 
 uint runtimeObjectIndex(long address)
 {
@@ -2532,15 +2621,15 @@ bool resumeRuntimeLongjmpInFrame(WirRuntimeResult* result, WirFunctionId functio
 	return true;
 }
 
-long readRuntimeScalar(WirRuntimeContext* context, long address, ulong size)
+internal long readRuntimeScalar(WirRuntimeContext* context, long address, ulong size)
 {
 	ulong memoryOffset = 0;
 	if (!runtimeAddressRange(context, address, size, out memoryOffset))
 		return 0;
-	long value = 0;
+	ulong bits = 0;
 	for (ulong i = 0; i < size; i++)
-		value |= (long)context.memory[(nuint)(memoryOffset + i)] << (int)(i * 8);
-	return value;
+		bits |= (ulong)context.memory[(nuint)(memoryOffset + i)] << (int)(i * 8);
+	return (long)bits;
 }
 
 long readRuntimeScalarChecked(WirRuntimeContext* context, long address, ulong size, WirRuntimeResult* result, WirFunctionId function, uint pc)
@@ -2551,10 +2640,10 @@ long readRuntimeScalarChecked(WirRuntimeContext* context, long address, ulong si
 		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
 		return 0;
 	}
-	long value = 0;
+	ulong bits = 0;
 	for (ulong i = 0; i < size; i++)
-		value |= (long)context.memory[(nuint)(memoryOffset + i)] << (int)(i * 8);
-	return value;
+		bits |= (ulong)context.memory[(nuint)(memoryOffset + i)] << (int)(i * 8);
+	return (long)bits;
 }
 
 double runtimeBitsToDouble(ulong bits)

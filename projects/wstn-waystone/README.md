@@ -59,3 +59,6 @@ bin/waystone materialize --target linux-x64-musl --profile debug -o sample.host.
 See [docs/cli.md](docs/cli.md) for exit codes, stream ownership, and atomic
 no-clobber output behavior. Container, predicates, metadata, JSON, and lossless
 WIRS details are defined by the versioned documents in `docs/`.
+
+See [docs/atomic-operations.md](docs/atomic-operations.md) for the portable
+exchange/compare-exchange contract and target capability rules.

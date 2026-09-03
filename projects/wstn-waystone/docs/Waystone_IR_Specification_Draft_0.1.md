@@ -343,6 +343,7 @@ Recommended core type kinds are:
 | `c_llong`, `c_ullong` | semantic C long long types |
 | `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64` | exact-width implementation types |
 | `c_size`, `c_ptrdiff`, `c_intptr`, `c_uintptr` | target-sized semantic integer types |
+| `nint`, `nuint` | signed and unsigned natural integers with pointer-model width |
 | `f32`, `f64`, `fext` | floating semantic classes |
 | `stackmark` | opaque dynamic-frame mark |
 
@@ -1395,7 +1396,7 @@ The following allocation is normative for draft version 1. Unlisted values are r
 | Range | Category |
 |---|---|
 | `00-0F` | core values, addresses, dynamic stack |
-| `10-23` | memory and object operations |
+| `10-25` | memory, object, and baseline atomic operations |
 | `30-53` | integer and Boolean operations |
 | `58-60` | floating operations |
 | `68-74` | conversions |
@@ -1452,6 +1453,8 @@ The following allocation is normative for draft version 1. Unlisted values are r
 | `21` | `MEMCPY` | ABC |
 | `22` | `MEMMOVE` | ABC |
 | `23` | `MEMSET` | ABC |
+| `24` | `ATOMIC.XCHG` | ABC |
+| `25` | `ATOMIC.CMPXCHG` | ABC |
 
 ## 21.3 Integer and Boolean opcodes
 
@@ -1903,6 +1906,35 @@ MEMSET  rA, rB, rC
 `MEMSET` stores the low `unsigned char` value from `rB` into `rC` bytes beginning at `rA`.
 
 These are raw object-representation operations. They do not create typed scalar reads of the source. Bounds, address-space compatibility, permissions, and target byte addressing still apply.
+
+## 24.13 Baseline atomic operations
+
+```text
+ATOMIC.XCHG    rA, rB, rC
+ATOMIC.CMPXCHG rA, rB, rC
+```
+
+Both instructions operate on naturally aligned `nint`, `nuint`, or ordinary
+data-pointer storage at address `rB`. The value in `rC` is the desired value.
+`ATOMIC.XCHG` stores it unconditionally and writes the previous destination
+value to `rA`.
+
+For `ATOMIC.CMPXCHG`, `rA` is both the expected-value input and the
+previous-value output. The instruction stores `rC` only when the destination
+equals the incoming `rA`. This register constraint represents the operation's
+four logical roles in one ABC instruction.
+
+Both operations are sequentially consistent. The value, result, and pointee
+types must match; typespecced and program-space pointers are not accepted. The
+verifier rejects invalid operand types and the runtime traps a dynamically
+misaligned address. A selected target without `HAS_ATOMIC` rejects an active
+atomic instruction during binding. The binder validates its selected active
+function set; for an already-pruned image, it validates every remaining
+function.
+
+These opcodes are portable WIR operations, not imports. An interpreter lock,
+native instruction, compiler intrinsic, or private AOT helper may implement
+them, but no helper identity is part of WIR metadata or a package ABI.
 
 # 25. Integer and Boolean instruction semantics
 
