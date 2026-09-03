@@ -5,10 +5,11 @@ inspection, tests, diagnostics, and deterministic WIR round trips. It exposes
 WIR declarations and instructions directly; it is not a systems language and
 does not infer source-language types.
 
-This document describes the semantic syntax available through B4.7. The complete
-opcode set, debug records, metadata tables, and complete semantic round-trip
-coverage are added by B4.8 through B4.10. The separate lossless `wir-image`
-syntax remains available for byte-exact container inspection.
+This document describes the semantic syntax available through B4.8, including
+the complete released opcode set and its executable descriptor records. Debug
+records, metadata tables, and command-line tooling are extended in B4.9 and
+B4.10. The separate lossless `wir-image` syntax remains available for byte-exact
+container inspection.
 
 ## Lexical rules
 
@@ -288,8 +289,53 @@ BR.ZERO r0, label
 BR.NONZERO r0, label
 ```
 
-Opcode spelling and coverage are completed in B4.8. Unknown instructions are
-diagnosed; no instruction receives inferred operands or types.
+## Complete instruction spelling
+
+Every released WIR opcode has a canonical semantic spelling. The ordinary forms
+above remain preferred for the compact, common instructions. The complete
+inspection form is deliberately explicit about the fixed WIR encoding:
+
+```wirs
+INST ADD.W ABC 0, 1, 2
+INST LOAD.BC ABX 0, 1
+INST LDI16 ASBX 0, -7
+INST JMP AX -1
+```
+
+`ABC` supplies the three encoded byte fields, `ABX` supplies one byte and one
+unsigned 16-bit field, `ASBX` supplies one byte and one signed 16-bit field,
+and `AX` supplies the signed 24-bit field. The mnemonic selects one required
+form; the assembler does not infer a field, a type, or a reference from an
+omitted operand. This form covers memory, integer/floating arithmetic,
+conversion, pointer, control-flow, direct/indirect call, aggregate, stack,
+debug, atomic, and wide instruction families.
+
+Callsite and grouped-switch records are written in the owning function before
+the instruction stream:
+
+```wirs
+callsite1 CALLSITE r0, 2, T1
+switch1 SWITCHCASE 7, L4
+INST CALL.I ABC 0, 1, 1
+INST SWITCH ABX 0, 1
+```
+
+The callsite operands are first argument register, argument count, and result
+type. A `SWITCHCASE` names the switch ID, case value, and target label; several
+records with the same switch name form one grouped WIR switch descriptor. When
+the target is not an instruction label in the current function, use `OFFSET
+signed` to preserve its exact relative displacement.
+
+When a disassembler reads an opcode that is not released WIR, it writes a
+syntactically valid deliberate error instead of inventing an instruction:
+
+```wirs
+error unsupported-opcode bytes 0xF1, 0x12, 0x34, 0x56
+```
+
+The bytes are the encountered instruction word in file byte order. The
+assembler recognizes this directive and fails with
+`WIRS_UNSUPPORTED_OPCODE`; it never substitutes `NOP` or executable raw data.
 
 ## Diagnostics and canonical output
 
@@ -306,7 +352,8 @@ Canonical semantic disassembly writes:
 3. composite type and field records;
 4. named RODATA and global storage;
 5. imports and exports; and
-6. every defined function, its local storage, and its instructions.
+6. every defined function, its local storage, callsite and switch descriptors,
+   and its instructions.
 
 Generated type, constant, and label names reflect their WIR IDs. Function,
 field, aggregate-tag, library, entry-point, and export names use retained WIR
