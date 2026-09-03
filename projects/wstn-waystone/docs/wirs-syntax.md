@@ -5,11 +5,10 @@ inspection, tests, diagnostics, and deterministic WIR round trips. It exposes
 WIR declarations and instructions directly; it is not a systems language and
 does not infer source-language types.
 
-This document describes the semantic syntax available through B4.6. Data,
-storage, initializers, the complete opcode set, debug records, metadata tables,
-and complete semantic round-trip coverage are added by B4.7 through B4.10. The
-separate lossless `wir-image` syntax remains available for byte-exact container
-inspection.
+This document describes the semantic syntax available through B4.7. The complete
+opcode set, debug records, metadata tables, and complete semantic round-trip
+coverage are added by B4.8 through B4.10. The separate lossless `wir-image`
+syntax remains available for byte-exact container inspection.
 
 ## Lexical rules
 
@@ -25,8 +24,10 @@ inspection.
   used by its declaration. Generated identifiers use `T` followed by a decimal
   type ID, `K` followed by a decimal constant-expression ID, and `L` followed by
   a decimal instruction offset. Source may use descriptive identifiers instead.
-- A quoted name begins and ends with `"`. B4.6 quoted names do not yet define
-  escapes; escaped strings and byte literals are B4.7 work.
+- A quoted byte string begins and ends with `"`. Its source characters are UTF-8
+  encoded. `\\0`, `\\n`, `\\r`, `\\t`, `\\\\`, `\\"`, and `\\xHH` name exact bytes.
+  An invalid escape is an assembly error; strings may therefore contain NUL and
+  other non-text bytes without relying on host text encoding.
 - Decimal integers have optional leading `-`. Hexadecimal integers use `0x` or
   `-0x`. Hex digits are case-insensitive.
 - Commas separate list items and operands. A comma inside parentheses belongs to
@@ -55,6 +56,8 @@ name TYPE type-expression
 name STRUCT "tag"
 name UNION "tag"
 name EQU integer : type
+name RODATA [ALIGN power-of-two] = byte-literal
+name GLOBAL type [= constant]
 library alias = "native-library-name"
 extern name : convention (parameter-types) -> return-type = alias."entry-name"
 export function-name
@@ -113,8 +116,24 @@ NameBuffer TYPE ARRAY Char, K1
 ```
 
 An array count names an earlier constant expression. B4.6 accepts a signed
-integer literal constant. Other WIR constant-expression forms are documented
-with B4.7.
+integer literal constant. B4.7 also spells every released symbolic constant
+expression directly:
+
+```wirs
+K2 EQU SIZEOF(UInt)
+K3 EQU ALIGNOF(UInt)
+K4 EQU OFFSETOF(F1)
+K5 EQU ADD(K1, K2)
+K6 EQU SUB(K5, K3)
+K7 EQU MUL(K6, K4)
+```
+
+`OFFSETOF` takes the canonical numeric field label emitted by the disassembler.
+`SIZEOF` and `ALIGNOF` take a declared type name. `ADD`, `SUB`, and `MUL` take
+two earlier constant names. Literal constants retain their explicit result type
+after `:`. In a type position, a primitive WIR spelling such as `c_int` may also
+be used directly; the assembler creates one shared implicit primitive record for
+that spelling when no declared name is available.
 
 ### Structures and unions
 
@@ -133,6 +152,57 @@ Scalar ENDS
 `FIELD` is required in canonical output. The opening identifier must be repeated
 before `ENDS`. Fields appear in WIR field-record order. A field type must already
 be declared. Nested `STRUCT` and `UNION` declarations are not permitted.
+
+## Data and storage
+
+`RODATA` declares a named, immutable byte object. Its name is a relocatable WIR
+RODATA ID, rather than an offset into an implicit module-wide blob. The compact
+RODATA section contains a descriptor table followed by the exact byte payload,
+so tools can map the records without copying the bytes.
+
+```wirs
+message RODATA ALIGN 8 = "Hello, World!\n\0"
+table   RODATA = BYTE { 0x00, 0x7F, 0x80, 0xFF }
+empty   RODATA = BYTE { }
+padding RODATA = ZERO 64
+layout  RODATA ALIGN 16 = INIT 8 { 0: BYTE { 0x11, 0x22 } | 4: ZERO 4 }
+```
+
+`BYTE { ... }` accepts decimal or hexadecimal values from 0 through 255 and is
+the canonical spelling when data is not concise printable text. `ZERO count`
+creates exactly `count` zero bytes. `ALIGN` is a positive power of two; omitted
+alignment is one. Canonical output uses a quoted form for ordinary printable
+ASCII (including escaped NUL/control characters) and `BYTE` for arbitrary bytes.
+
+`INIT size { ... }` is an offset-based byte initializer. Each `offset:` fragment
+contains an ordinary byte literal (`"..."`, `BYTE { ... }`, or `ZERO count`) and
+fragments are separated by `|`; semicolon remains the WIRS comment marker.
+Unspecified bytes are zero-filled. A fragment must fit within `size`, and two
+fragments may not initialize the same byte. This makes zero-fill and overlap
+errors explicit while preserving the exact final byte sequence in WIR.
+
+`GLOBAL` declares mutable module storage. Its optional initializer names an
+earlier WIR constant expression; omitted initialization is zero storage.
+`LOCAL` appears in a `PROC` before `REGISTERS`, belongs to that function, and
+creates a WIR local-object record.
+
+```wirs
+Int TYPE c_int
+K1 EQU 7 : Int
+value GLOBAL Int = K1
+
+main PROC () -> Int
+    scratch LOCAL Int
+    REGISTERS Int, Int
+    ADDR.GLOBAL r1, value
+    LDI16 r0, 0
+    RET r0
+main ENDP
+```
+
+`ADDR.RODATA rN, name` and `ADDR.GLOBAL rN, name` resolve the named storage to
+its WIR ID. They preserve relocatable symbolic intent in source instead of
+requiring an author to hard-code a numeric offset or ID.
 
 ## Functions, imports, and exports
 
@@ -234,8 +304,9 @@ Canonical semantic disassembly writes:
 1. primitive type records;
 2. literal constants;
 3. composite type and field records;
-4. imports and exports; and
-5. every defined function and its instructions.
+4. named RODATA and global storage;
+5. imports and exports; and
+6. every defined function, its local storage, and its instructions.
 
 Generated type, constant, and label names reflect their WIR IDs. Function,
 field, aggregate-tag, library, entry-point, and export names use retained WIR
