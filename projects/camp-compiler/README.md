@@ -16,11 +16,12 @@ During beta development modules reference other beta modules directly, as
 recorded by `../../docs/module-graph.tsv`. The alpha compiler is an external
 bootstrap executable only; it is never a source or package dependency.
 
-The `camp-core` module provides the first buildable compiler surface: stable
-IDs, source spans/locations, shared statuses, service profiles, and exported
-ABI conventions. Syntax, build, semantic, metadata, WIR, service, and front-end
-modules are introduced only in the segment where each gains a real
-implementation responsibility.
+The `camp-core` module provides stable IDs, source spans/locations, shared
+statuses, service profiles, and exported ABI conventions. `camp-service`
+provides the initial owning service/workspace/snapshot façade and finite memory
+policy. Syntax, build, semantic, metadata, WIR, and front-end modules are
+introduced only in the segment where each gains a real implementation
+responsibility.
 
 `modules/camp-core/tools/validate-camp-core-abi.sh` validates the generated C
 declaration view and the compiler's x86/x64 layout-model fixtures using the

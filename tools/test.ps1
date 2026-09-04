@@ -3,5 +3,6 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ([string]::IsNullOrEmpty($env:CAMP_BOOTSTRAP_TOOL)) { throw 'set CAMP_BOOTSTRAP_TOOL' }
 Push-Location (Join-Path $repoRoot 'projects/camp-compiler/modules/camp-core'); & $env:CAMP_BOOTSTRAP_TOOL test camp-core.campbuild; Pop-Location
+Push-Location (Join-Path $repoRoot 'projects/camp-compiler/modules/camp-service'); & $env:CAMP_BOOTSTRAP_TOOL test camp-service.campbuild; Pop-Location
 Push-Location (Join-Path $repoRoot 'projects/wstn-waystone/modules/wstn-core'); & $env:CAMP_BOOTSTRAP_TOOL test wstn-core.campbuild; Pop-Location
 '{"result":"passed","suite":"baseline"}'

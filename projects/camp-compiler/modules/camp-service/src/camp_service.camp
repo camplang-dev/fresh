@@ -1,0 +1,529 @@
+namespace Camp;
+
+const nuint MIB = 1024 * 1024;
+
+/// Identifies a stable service-layer diagnostic.
+export enum ServiceDiagnosticCode
+{
+	NONE,
+	INVALID_SOURCE,
+	RESOURCE_BUDGET_EXCEEDED,
+	ALLOCATION_FAILED,
+	CLOSED_OWNER,
+	REFERENCE_LIMIT,
+}
+
+/// Describes one service-layer diagnostic without borrowing message storage.
+export struct ServiceDiagnostic
+{
+	ServiceDiagnosticCode code;
+	DiagnosticSeverity severity;
+	SourceLocation location;
+}
+
+/// Configures creation of one compiler service.
+export struct CompilerServiceOptions
+{
+	ServiceProfile profile;
+	nuint memoryBudget;
+}
+
+/// Reports the finite policy selected for one service profile.
+export struct ServicePolicy
+{
+	ServiceProfile profile;
+	nuint memoryBudget;
+	uint workerCount;
+	uint retainedDocumentLimit;
+	uint nameIndexEntryLimit;
+	bool backgroundQueries;
+	bool debuggerCaches;
+}
+
+/// Summarizes current and peak service-owned memory.
+export struct ServiceMemorySnapshot
+{
+	nuint budget;
+	nuint currentBytes;
+	nuint peakBytes;
+}
+
+/// Contains a compiler-service creation result.
+export struct CompilerServiceCreateResult
+{
+	OperationStatus status;
+	escaped CompilerService* service;
+	ServiceDiagnostic diagnostic;
+
+	/// Reports whether [service] was created.
+	public bool succeeded() => this.status == OK && this.service != null;
+}
+
+/// Contains a workspace creation result.
+export struct WorkspaceCreateResult
+{
+	OperationStatus status;
+	escaped Workspace* workspace;
+	ServiceDiagnostic diagnostic;
+
+	/// Reports whether [workspace] was created.
+	public bool succeeded() => this.status == OK && this.workspace != null;
+}
+
+/// Contains an immutable snapshot publication result.
+export struct SnapshotUpdateResult
+{
+	OperationStatus status;
+	escaped SolutionSnapshot* snapshot;
+	ServiceDiagnostic diagnostic;
+
+	/// Reports whether valid source was published.
+	public bool succeeded() => this.status == OK && this.snapshot != null;
+
+	/// Reports whether a meaningful immutable snapshot was returned.
+	public bool hasSnapshot() => this.snapshot != null;
+}
+
+nuint serviceAuditRoots;
+nuint serviceAuditWorkspaces;
+nuint serviceAuditSnapshots;
+
+internal struct ServiceLifetimeAudit
+{
+	nuint roots;
+	nuint workspaces;
+	nuint snapshots;
+}
+
+ServicePolicy selectServicePolicy(CompilerServiceOptions options)
+{
+	ServicePolicy policy = default;
+	policy.profile = options.profile;
+	if (options.profile == IDE_BASIC)
+	{
+		policy.memoryBudget = 512 * MIB;
+		policy.workerCount = 2;
+		policy.retainedDocumentLimit = 32;
+		policy.nameIndexEntryLimit = 65536;
+		policy.backgroundQueries = true;
+	}
+	else if (options.profile == TOOLING_FULL)
+	{
+		policy.memoryBudget = 1024 * MIB;
+		policy.workerCount = 4;
+		policy.retainedDocumentLimit = 128;
+		policy.nameIndexEntryLimit = 262144;
+		policy.backgroundQueries = true;
+		policy.debuggerCaches = true;
+	}
+	else
+	{
+		policy.profile = BATCH_LEGACY;
+		policy.memoryBudget = 256 * MIB;
+		policy.workerCount = 1;
+		policy.retainedDocumentLimit = 1;
+	}
+	if (options.memoryBudget != 0)
+		policy.memoryBudget = options.memoryBudget;
+	return policy;
+}
+
+ServiceDiagnostic makeServiceDiagnostic(
+	ServiceDiagnosticCode code,
+	DocumentId document = (DocumentId)0)
+{
+	return { code, ERROR, { document, default } };
+}
+
+escaped class CompilerServiceCore
+{
+	nuint referenceCount;
+	ServicePolicy policy;
+	nuint currentBytes;
+	nuint peakBytes;
+	uint nextSourceId;
+	uint nextVersion;
+
+	CompilerServiceCore(ServicePolicy policy, within this.allocator)
+	{
+		this.referenceCount = 1;
+		this.policy = policy;
+		this.currentBytes = sizeof(CompilerServiceCore) + sizeof(CompilerService);
+		this.peakBytes = this.currentBytes;
+		this.nextSourceId = 1;
+		this.nextVersion = 1;
+		serviceAuditRoots++;
+	}
+
+	~CompilerServiceCore()
+	{
+		serviceAuditRoots--;
+	}
+
+	bool tryRetain()
+	{
+		nuint observed = this.referenceCount;
+		while (true)
+		{
+			if (observed == nuint.MAX)
+				return false;
+			nuint actual = atomicCompareExchange(&this.referenceCount, observed, observed + 1);
+			if (actual == observed)
+				return true;
+			observed = actual;
+		}
+		return false;
+	}
+
+	void release()
+	{
+		nuint observed = this.referenceCount;
+		while (observed != 0)
+		{
+			nuint replacement = observed - 1;
+			nuint actual = atomicCompareExchange(&this.referenceCount, observed, replacement);
+			if (actual == observed)
+			{
+				if (replacement == 0)
+					within (this.allocator) delete this;
+				return;
+			}
+			observed = actual;
+		}
+	}
+
+	bool tryReserve(nuint bytes)
+	{
+		if (bytes > this.policy.memoryBudget)
+			return false;
+		nuint observed = this.currentBytes;
+		while (true)
+		{
+			if (observed > this.policy.memoryBudget - bytes)
+				return false;
+			nuint replacement = observed + bytes;
+			nuint actual = atomicCompareExchange(&this.currentBytes, observed, replacement);
+			if (actual == observed)
+			{
+				nuint peak = this.peakBytes;
+				while (peak < replacement)
+				{
+					nuint prior = atomicCompareExchange(&this.peakBytes, peak, replacement);
+					if (prior == peak)
+						break;
+					peak = prior;
+				}
+				return true;
+			}
+			observed = actual;
+		}
+		return false;
+	}
+
+	void releaseBytes(nuint bytes)
+	{
+		nuint observed = this.currentBytes;
+		while (observed >= bytes)
+		{
+			nuint actual = atomicCompareExchange(&this.currentBytes, observed, observed - bytes);
+			if (actual == observed)
+				return;
+			observed = actual;
+		}
+	}
+
+	ServiceMemorySnapshot memory() => {
+		this.policy.memoryBudget,
+		this.currentBytes,
+		this.peakBytes,
+	};
+}
+
+escaped class WorkspaceCore
+{
+	CompilerServiceCore* service;
+	nuint charge;
+
+	WorkspaceCore(escaped CompilerServiceCore* service, nuint charge, within this.allocator)
+	{
+		this.service = service;
+		this.charge = charge;
+		serviceAuditWorkspaces++;
+	}
+
+	~WorkspaceCore()
+	{
+		serviceAuditWorkspaces--;
+		this.service.releaseBytes(this.charge);
+		this.service.release();
+	}
+}
+
+escaped class SolutionSnapshotCore
+{
+	CompilerServiceCore* service;
+	DocumentId document;
+	SourceId source;
+	VersionStamp version;
+	byte[] bytes;
+	nuint charge;
+	bool initialized;
+
+	SolutionSnapshotCore(
+		escaped CompilerServiceCore* service,
+		DocumentId document,
+		SourceId source,
+		VersionStamp version,
+		const byte[] bytes,
+		nuint charge,
+		within this.allocator)
+	{
+		this.service = service;
+		this.document = document;
+		this.source = source;
+		this.version = version;
+		this.charge = charge;
+		this.bytes = new byte[bytes.length];
+		if (bytes.length != 0 && &this.bytes[0] == null)
+			return;
+		for (nuint index = 0; index < bytes.length; index++)
+			this.bytes[index] = bytes[index];
+		this.initialized = true;
+		serviceAuditSnapshots++;
+	}
+
+	~SolutionSnapshotCore()
+	{
+		within (this.allocator) delete this.bytes;
+		if (this.initialized)
+			serviceAuditSnapshots--;
+		this.service.releaseBytes(this.charge);
+		this.service.release();
+	}
+}
+
+/// Owns one compiler service and its finite resource policy.
+/// @remarks Workspaces and snapshots retain the backing service independently.
+export escaped class CompilerService
+{
+	CompilerServiceCore* core;
+
+	CompilerService(escaped CompilerServiceCore* core, within this.allocator)
+	{
+		this.core = core;
+	}
+
+	public ~CompilerService()
+	{
+		this.close();
+	}
+
+	/// Creates a compiler service using a finite effective budget.
+	/// @remarks Zero [CompilerServiceOptions.memoryBudget] selects the profile
+	/// default. Allocation and budget failures are returned, not thrown.
+	public static CompilerServiceCreateResult begin(
+		CompilerServiceOptions options,
+		within allocator)
+	{
+		ServicePolicy policy = selectServicePolicy(options);
+		nuint baseCharge = sizeof(CompilerServiceCore) + sizeof(CompilerService);
+		if (policy.memoryBudget < baseCharge)
+			return { RESOURCE_LIMIT, null, makeServiceDiagnostic(RESOURCE_BUDGET_EXCEEDED) };
+		CompilerServiceCore* core = new CompilerServiceCore(policy);
+		if (core == null)
+			return { FAILED, null, makeServiceDiagnostic(ALLOCATION_FAILED) };
+		CompilerService* service = new CompilerService(core);
+		if (service == null)
+		{
+			core.release();
+			return { FAILED, null, makeServiceDiagnostic(ALLOCATION_FAILED) };
+		}
+		return { OK, service, default };
+	}
+
+	/// Releases this façade's service ownership deterministically.
+	public void close()
+	{
+		if (this.core == null)
+			return;
+		this.core.release();
+		this.core = null;
+	}
+
+	/// Returns the selected finite profile policy.
+	public ServicePolicy policy()
+	{
+		return this.core == null ? default : this.core.policy;
+	}
+
+	/// Returns current and peak service-owned memory charges.
+	public ServiceMemorySnapshot memory()
+	{
+		return this.core == null ? default : this.core.memory();
+	}
+
+	/// Creates an independently owned workspace.
+	public WorkspaceCreateResult createWorkspace()
+	{
+		if (this.core == null)
+			return { FAILED, null, makeServiceDiagnostic(CLOSED_OWNER) };
+		nuint charge = sizeof(WorkspaceCore) + sizeof(Workspace);
+		if (!this.core.tryReserve(charge))
+			return { RESOURCE_LIMIT, null, makeServiceDiagnostic(RESOURCE_BUDGET_EXCEEDED) };
+		if (!this.core.tryRetain())
+		{
+			this.core.releaseBytes(charge);
+			return { FAILED, null, makeServiceDiagnostic(REFERENCE_LIMIT) };
+		}
+		WorkspaceCore* workspaceCore = within (this.core.allocator) new WorkspaceCore(this.core, charge);
+		if (workspaceCore == null)
+		{
+			this.core.releaseBytes(charge);
+			this.core.release();
+			return { FAILED, null, makeServiceDiagnostic(ALLOCATION_FAILED) };
+		}
+		Workspace* workspace = within (this.core.allocator) new Workspace(workspaceCore);
+		if (workspace == null)
+		{
+			within (this.core.allocator) delete workspaceCore;
+			return { FAILED, null, makeServiceDiagnostic(ALLOCATION_FAILED) };
+		}
+		return { OK, workspace, default };
+	}
+}
+
+/// Owns one mutable workspace publication lineage.
+/// @remarks Publication is serialized by the caller. Returned snapshots are
+/// immutable and retain the service independently of this façade.
+export escaped class Workspace
+{
+	WorkspaceCore* core;
+
+	Workspace(escaped WorkspaceCore* core, within this.allocator)
+	{
+		this.core = core;
+	}
+
+	public ~Workspace()
+	{
+		this.close();
+	}
+
+	/// Releases this façade's workspace ownership deterministically.
+	public void close()
+	{
+		if (this.core == null)
+			return;
+		within (this.core.allocator) delete this.core;
+		this.core = null;
+	}
+
+	/// Publishes copied immutable bytes as a new snapshot.
+	/// @remarks A zero byte is reported as invalid source in this foundational
+	/// byte API, but a meaningful snapshot is still returned for diagnostics.
+	public SnapshotUpdateResult publish(DocumentId document, const byte[] bytes)
+	{
+		if (this.core == null)
+			return { FAILED, null, makeServiceDiagnostic(CLOSED_OWNER, document) };
+		CompilerServiceCore* service = this.core.service;
+		nuint fixedCharge = sizeof(SolutionSnapshotCore) + sizeof(SolutionSnapshot);
+		if (bytes.length > nuint.MAX - fixedCharge)
+			return { RESOURCE_LIMIT, null, makeServiceDiagnostic(RESOURCE_BUDGET_EXCEEDED, document) };
+		nuint charge = fixedCharge + bytes.length;
+		if (!service.tryReserve(charge))
+			return { RESOURCE_LIMIT, null, makeServiceDiagnostic(RESOURCE_BUDGET_EXCEEDED, document) };
+		if (!service.tryRetain())
+		{
+			service.releaseBytes(charge);
+			return { FAILED, null, makeServiceDiagnostic(REFERENCE_LIMIT, document) };
+		}
+		SourceId source = (SourceId)service.nextSourceId++;
+		VersionStamp version = (VersionStamp)service.nextVersion++;
+		SolutionSnapshotCore* snapshotCore = within (service.allocator) new SolutionSnapshotCore(
+			service,
+			document,
+			source,
+			version,
+			bytes,
+			charge);
+		if (snapshotCore == null)
+		{
+			service.releaseBytes(charge);
+			service.release();
+			return { FAILED, null, makeServiceDiagnostic(ALLOCATION_FAILED, document) };
+		}
+		if (!snapshotCore.initialized)
+		{
+			within (service.allocator) delete snapshotCore;
+			return { FAILED, null, makeServiceDiagnostic(ALLOCATION_FAILED, document) };
+		}
+		SolutionSnapshot* snapshot = within (service.allocator) new SolutionSnapshot(snapshotCore);
+		if (snapshot == null)
+		{
+			within (service.allocator) delete snapshotCore;
+			return { FAILED, null, makeServiceDiagnostic(ALLOCATION_FAILED, document) };
+		}
+		for (nuint index = 0; index < bytes.length; index++)
+			if (bytes[index] == (byte)0)
+				return { INVALID_ARGUMENT, snapshot, makeServiceDiagnostic(INVALID_SOURCE, document) };
+		return { OK, snapshot, default };
+	}
+}
+
+/// Owns one immutable source snapshot.
+export escaped class SolutionSnapshot
+{
+	SolutionSnapshotCore* core;
+
+	SolutionSnapshot(escaped SolutionSnapshotCore* core, within this.allocator)
+	{
+		this.core = core;
+	}
+
+	public ~SolutionSnapshot()
+	{
+		this.close();
+	}
+
+	/// Releases this façade's snapshot ownership deterministically.
+	public void close()
+	{
+		if (this.core == null)
+			return;
+		within (this.core.allocator) delete this.core;
+		this.core = null;
+	}
+
+	/// Returns the stable document identity, or zero after close.
+	public DocumentId document() => this.core == null ? (DocumentId)0 : this.core.document;
+
+	/// Returns the snapshot-local source identity, or zero after close.
+	public SourceId source() => this.core == null ? (SourceId)0 : this.core.source;
+
+	/// Returns the immutable version, or zero after close.
+	public VersionStamp version() => this.core == null ? (VersionStamp)0 : this.core.version;
+
+	/// Borrows immutable source bytes from this snapshot.
+	/// @remarks The returned view expires when this snapshot is closed or deleted.
+	public const byte[] sourceBytes()
+	{
+		return this.core == null ? default : this.core.bytes;
+	}
+}
+
+internal ServiceLifetimeAudit readServiceLifetimeAudit() => {
+	serviceAuditRoots,
+	serviceAuditWorkspaces,
+	serviceAuditSnapshots,
+};
+
+internal bool tryReserveServiceBytesForTest(CompilerService* service, nuint bytes)
+{
+	return service.core != null && service.core.tryReserve(bytes);
+}
+
+internal void releaseServiceBytesForTest(CompilerService* service, nuint bytes)
+{
+	if (service.core != null)
+		service.core.releaseBytes(bytes);
+}
