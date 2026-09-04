@@ -1,0 +1,804 @@
+namespace Camp;
+
+/// Owns a deterministic normalized `.campbuild` project and module graph.
+/// @remarks Returned descriptors borrow path and value text from this owner.
+/// Delete the graph only after consumers have finished inspecting those values.
+export escaped class BuildGraph
+{
+	Allocator* ownerAllocator;
+	fixed BuildProjectDescriptor[BUILD_MAX_PROJECTS] projects;
+	uint projectCount;
+	fixed BuildDocumentDescriptor[BUILD_MAX_SOURCES] documents;
+	uint documentCount;
+	fixed BuildModuleRecord[BUILD_MAX_MODULES] modules;
+	uint moduleCount;
+	fixed BuildSourceDescriptor[BUILD_MAX_SOURCES] sources;
+	uint sourceCount;
+	fixed BuildDiagnostic[BUILD_MAX_DIAGNOSTICS] diagnostics;
+	uint diagnosticCount;
+	fixed uint[BUILD_MAX_CYCLE_MODULES] cycleModules;
+	uint cycleModuleCount;
+	fixed char[BUILD_SERIALIZATION_CAPACITY] serialization;
+	uint serializationLength;
+	bool initialized;
+
+	BuildGraph(within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+		this.initialized = true;
+	}
+
+	/// Releases all graph-owned normalized path and directive strings.
+	public ~BuildGraph()
+	{
+		within (this.ownerAllocator)
+		{
+			for (uint documentIndex = 0; documentIndex < this.documentCount; documentIndex++)
+				delete this.documents[documentIndex].path;
+			for (uint projectIndex = 0; projectIndex < this.projectCount; projectIndex++)
+				delete this.projects[projectIndex].name;
+			for (uint moduleIndex = 0; moduleIndex < this.moduleCount; moduleIndex++)
+			{
+				BuildModuleRecord* module = &this.modules[moduleIndex];
+				delete module.descriptor.buildPath;
+				delete module.descriptor.name;
+				for (uint directiveIndex = 0; directiveIndex < module.directiveCount; directiveIndex++)
+					delete module.directives[directiveIndex].value;
+				for (uint referenceIndex = 0; referenceIndex < module.referenceCount; referenceIndex++)
+					delete module.references[referenceIndex];
+			}
+			for (uint sourceIndex = 0; sourceIndex < this.sourceCount; sourceIndex++)
+				delete this.sources[sourceIndex].path;
+		}
+	}
+
+	/// Returns the number of normalized projects.
+	public uint getProjectCount() => this.projectCount;
+	/// Returns the number of normalized modules.
+	public uint getModuleCount() => this.moduleCount;
+	/// Returns the number of normalized selected sources.
+	public uint getSourceCount() => this.sourceCount;
+	/// Returns the number of retained build-model diagnostics.
+	public uint getDiagnosticCount() => this.diagnosticCount;
+	/// Returns the normalized path for one diagnostic document ID, or null when absent.
+	public string getDocumentPath(DocumentId id)
+	{
+		for (uint documentIndex = 0; documentIndex < this.documentCount; documentIndex++)
+			if (this.documents[documentIndex].id == id)
+				return this.documents[documentIndex].path;
+		return null;
+	}
+	/// Returns one project descriptor, or the default descriptor when out of range.
+	public BuildProjectDescriptor getProject(uint index) => index < this.projectCount ? this.projects[index] : default;
+	/// Returns one module descriptor, or the default descriptor when out of range.
+	public BuildModuleDescriptor getModule(uint index) => index < this.moduleCount ? this.modules[index].descriptor : default;
+	/// Returns one selected source descriptor, or the default descriptor when out of range.
+	public BuildSourceDescriptor getSource(uint index) => index < this.sourceCount ? this.sources[index] : default;
+	/// Returns one preserved directive descriptor, or the default descriptor when out of range.
+	public BuildDirectiveDescriptor getDirective(uint moduleIndex, uint directiveIndex)
+	{
+		if (moduleIndex >= this.moduleCount)
+			return default;
+		if (directiveIndex >= this.modules[moduleIndex].directiveCount)
+			return default;
+		return this.modules[moduleIndex].directives[directiveIndex];
+	}
+	/// Returns one diagnostic, or the default diagnostic when out of range.
+	public BuildDiagnostic getDiagnostic(uint index) => index < this.diagnosticCount ? this.diagnostics[index] : default;
+	/// Copies canonical normalized graph serialization into caller storage.
+	/// - destination: Receives the full canonical serialization when large enough.
+	/// - required: Returns the complete serialization byte count.
+	/// @returns A buffer-too-small status without a partial copy when [destination] is too small.
+	public OperationStatus copyNormalized(byte[] destination, out uint required)
+	{
+		required = this.serializationLength;
+		if (destination.length < this.serializationLength)
+			return BUFFER_TOO_SMALL;
+		for (uint index = 0; index < this.serializationLength; index++)
+			destination[index] = (byte)this.serialization[index];
+		return OK;
+	}
+
+	bool appendDiagnostic(BuildDiagnostic diagnostic)
+	{
+		if (this.diagnosticCount == this.diagnostics.length)
+			return false;
+		this.diagnostics[this.diagnosticCount++] = diagnostic;
+		return true;
+	}
+
+	bool appendSerializationChar(char value)
+	{
+		if (this.serializationLength == this.serialization.length)
+			return false;
+		this.serialization[this.serializationLength++] = value;
+		return true;
+	}
+
+	bool appendSerializationText(const char[] value)
+	{
+		for (nuint index = 0; index < value.length; index++)
+			if (!this.appendSerializationChar(value[index]))
+				return false;
+		return true;
+	}
+}
+
+BuildDiagnostic makeBuildDiagnostic(
+	BuildDiagnosticCode code,
+	SourceLocation location,
+	SourceLocation related = default) => {
+	code,
+	ERROR,
+	location,
+	related,
+};
+
+internal struct BuildInputEntry
+{
+	uint inputIndex;
+	DocumentId documentId;
+	string path;
+}
+
+internal int compareBuildText(const char[] left, const char[] right)
+{
+	nuint commonLength = left.length < right.length ? left.length : right.length;
+	for (nuint index = 0; index < commonLength; index++)
+	{
+		if (left[index] < right[index])
+			return -1;
+		if (left[index] > right[index])
+			return 1;
+	}
+	return left.length == right.length ? 0 : left.length < right.length ? -1 : 1;
+}
+
+internal void sortBuildInputs(BuildInputEntry[] entries)
+{
+	for (nuint index = 1; index < entries.length; index++)
+	{
+		BuildInputEntry current = entries[index];
+		nuint position = index;
+		while (position != 0 && compareBuildText(entries[position - 1].path, current.path) > 0)
+		{
+			entries[position] = entries[position - 1];
+			position--;
+		}
+		entries[position] = current;
+	}
+}
+
+internal void sortBuildModules(BuildGraph* graph)
+{
+	for (uint index = 1; index < graph.moduleCount; index++)
+	{
+		BuildModuleRecord current = graph.modules[index];
+		uint position = index;
+		while (position != 0 && compareBuildText(graph.modules[position - 1].descriptor.buildPath, current.descriptor.buildPath) > 0)
+		{
+			graph.modules[position] = graph.modules[position - 1];
+			position--;
+		}
+		graph.modules[position] = current;
+	}
+}
+
+internal void sortBuildProjects(BuildGraph* graph)
+{
+	for (uint index = 1; index < graph.projectCount; index++)
+	{
+		BuildProjectDescriptor current = graph.projects[index];
+		uint position = index;
+		while (position != 0 && compareBuildText(graph.projects[position - 1].name, current.name) > 0)
+		{
+			graph.projects[position] = graph.projects[position - 1];
+			position--;
+		}
+		graph.projects[position] = current;
+	}
+	for (uint projectIndex = 0; projectIndex < graph.projectCount; projectIndex++)
+		graph.projects[projectIndex].id = (ProjectId)(projectIndex + 1);
+}
+
+internal escaped string buildProjectName(const char[] path, within allocator)
+{
+	const char[] marker = "projects/";
+	for (uint index = 0; index + marker.length < path.length; index++)
+	{
+		if (!buildTextStartsWith(path[index..], marker))
+			continue;
+		uint start = index + (uint)marker.length;
+		uint end = start;
+		while (end < path.length && path[end] != '/')
+			end++;
+		return copyBuildText(path[start..end]);
+	}
+	return null;
+}
+
+internal escaped string buildModuleName(const char[] buildPath, within allocator)
+{
+	uint lastSlash = 0;
+	for (uint index = 0; index < buildPath.length; index++)
+		if (buildPath[index] == '/')
+			lastSlash = index;
+	if (lastSlash == 0)
+		return null;
+	uint previousSlash = 0;
+	for (uint parentIndex = 0; parentIndex + 1 < lastSlash; parentIndex++)
+		if (buildPath[parentIndex] == '/')
+			previousSlash = parentIndex + 1;
+	return copyBuildText(buildPath[previousSlash..lastSlash]);
+}
+
+internal SourceLocation makeBuildLocation(DocumentId document, TextSpan span) => { document, span };
+
+internal bool appendBuildDirective(
+	BuildGraph* graph,
+	BuildModuleRecord* module,
+	BuildDirectiveKind kind,
+	const char[] value,
+	SourceLocation location,
+	out BuildDiagnostic diagnostic,
+	within allocator)
+{
+	diagnostic = default;
+	if (module.directiveCount == module.directives.length)
+	{
+		diagnostic = makeBuildDiagnostic(RESOURCE_LIMIT, location);
+		return false;
+	}
+	string copied = copyBuildText(value);
+	if (copied == null)
+	{
+		diagnostic = makeBuildDiagnostic(RESOURCE_LIMIT, location);
+		return false;
+	}
+	module.directives[module.directiveCount++] = { kind, location, copied };
+	return true;
+}
+
+internal bool splitBuildReference(const char[] value, out const char[] path, out bool staticLink)
+{
+	path = default;
+	staticLink = false;
+	uint separator = uint.MAX;
+	for (uint index = 0; index < value.length; index++)
+		if (value[index] == ':')
+			separator = index;
+	if (separator == uint.MAX || separator == 0 || separator + 1 >= value.length)
+		return false;
+	path = value[..separator];
+	staticLink = buildTextEquals(value[separator + 1..], "static");
+	return staticLink;
+}
+
+internal bool buildDefinitionNameEquals(const char[] left, const char[] right)
+{
+	nuint leftEnd = 0;
+	while (leftEnd < left.length && left[leftEnd] != '=')
+		leftEnd++;
+	nuint rightEnd = 0;
+	while (rightEnd < right.length && right[rightEnd] != '=')
+		rightEnd++;
+	return leftEnd != 0 && rightEnd != 0 && buildTextEquals(left[..leftEnd], right[..rightEnd]);
+}
+
+internal bool addBuildReference(
+	BuildModuleRecord* module,
+	const char[] buildPath,
+	const char[] referenceValue,
+	SourceLocation location,
+	const char[] betaRoot,
+	out BuildDiagnostic diagnostic,
+	within allocator)
+{
+	diagnostic = default;
+	const char[] referencePath = default;
+	bool staticLink = false;
+	if (!splitBuildReference(referenceValue, out referencePath, out staticLink))
+	{
+		diagnostic = makeBuildDiagnostic(MALFORMED_DIRECTIVE, location);
+		return false;
+	}
+	string normalized = joinBuildPath(buildPath, referencePath);
+	if (normalized == null || !isWithinBuildRoot(normalized, betaRoot))
+	{
+		delete normalized;
+		diagnostic = makeBuildDiagnostic(OUTSIDE_BETA_ROOT, location);
+		return false;
+	}
+	if (module.referenceCount == module.references.length)
+	{
+		delete normalized;
+		diagnostic = makeBuildDiagnostic(RESOURCE_LIMIT, location);
+		return false;
+	}
+	module.references[module.referenceCount] = normalized;
+	module.referenceLocations[module.referenceCount] = location;
+	module.referenceCount++;
+	return true;
+}
+
+internal bool parseBuildDocument(
+	BuildGraph* graph,
+	BuildModuleRecord* module,
+	const char[] text,
+	const char[] betaRoot,
+	out BuildDiagnostic diagnostic,
+	within allocator)
+{
+	diagnostic = default;
+	uint lineStart = 0;
+	while (lineStart < text.length)
+	{
+		uint lineEnd = lineStart;
+		while (lineEnd < text.length && text[lineEnd] != '\n')
+			lineEnd++;
+		BuildTokenStore tokens = default;
+		if (!tokenizeBuildLine(text, lineStart, lineEnd, out tokens))
+		{
+			diagnostic = makeBuildDiagnostic(MALFORMED_DIRECTIVE, makeBuildLocation(module.documentId, { lineStart, lineEnd - lineStart }));
+			return false;
+		}
+		if (tokens.count != 0)
+		{
+			fixed BuildArgument[4] arguments = default;
+			for (uint tokenIndex = 0; tokenIndex < tokens.count; tokenIndex++)
+				arguments[tokenIndex] = { tokens.values[tokenIndex], tokens.spans[tokenIndex] };
+			BuildArgumentParseResult parsed = parseBuildArguments(arguments[..tokens.count]);
+			SourceLocation location = makeBuildLocation(module.documentId, parsed.span);
+			if (!parsed.succeeded())
+			{
+				disposeBuildTokenStore(&tokens);
+				diagnostic = makeBuildDiagnostic(MALFORMED_DIRECTIVE, location);
+				return false;
+			}
+			for (uint directiveIndex = 0; directiveIndex < module.directiveCount; directiveIndex++)
+			{
+				BuildDirectiveDescriptor prior = module.directives[directiveIndex];
+				if ((parsed.kind == DEFINE || parsed.kind == CONFIGURE) && prior.kind == parsed.kind &&
+					buildDefinitionNameEquals(prior.value, parsed.value))
+				{
+					disposeBuildTokenStore(&tokens);
+					diagnostic = makeBuildDiagnostic(DUPLICATE_DEFINITION, location, prior.location);
+					return false;
+				}
+			}
+			if (!appendBuildDirective(graph, module, parsed.kind, parsed.value, location, out diagnostic))
+			{
+				disposeBuildTokenStore(&tokens);
+				return false;
+			}
+			if (parsed.kind == PROJECT_REFERENCE &&
+				!addBuildReference(module, module.descriptor.buildPath, parsed.value, location, betaRoot, out diagnostic))
+			{
+				disposeBuildTokenStore(&tokens);
+				return false;
+			}
+			disposeBuildTokenStore(&tokens);
+		}
+		lineStart = lineEnd + 1;
+	}
+	return true;
+}
+
+internal bool buildGlobMatches(const char[] pattern, const char[] path)
+{
+	nuint patternIndex = 0;
+	nuint pathIndex = 0;
+	nuint star = nuint.MAX;
+	nuint retry = 0;
+	while (pathIndex < path.length)
+	{
+		if (patternIndex < pattern.length && pattern[patternIndex] == '*')
+		{
+			star = patternIndex++;
+			retry = pathIndex;
+		}
+		else if (patternIndex < pattern.length && pattern[patternIndex] == path[pathIndex])
+		{
+			patternIndex++;
+			pathIndex++;
+		}
+		else if (star != nuint.MAX)
+		{
+			patternIndex = star + 1;
+			pathIndex = ++retry;
+		}
+		else
+			return false;
+	}
+	while (patternIndex < pattern.length && pattern[patternIndex] == '*')
+		patternIndex++;
+	return patternIndex == pattern.length;
+}
+
+internal bool addSelectedSources(
+	BuildGraph* graph,
+	BuildModuleRecord* module,
+	BuildInputEntry[] inputs,
+	out BuildDiagnostic diagnostic,
+	within allocator)
+{
+	diagnostic = default;
+	for (uint directiveIndex = 0; directiveIndex < module.directiveCount; directiveIndex++)
+	{
+		BuildDirectiveDescriptor directive = module.directives[directiveIndex];
+		if (directive.kind != SOURCE_SET)
+			continue;
+		string pattern = joinBuildPath(module.descriptor.buildPath, directive.value);
+		if (pattern == null)
+		{
+			diagnostic = makeBuildDiagnostic(RESOURCE_LIMIT, directive.location);
+			return false;
+		}
+		bool matched = false;
+		for (nuint inputIndex = 0; inputIndex < inputs.length; inputIndex++)
+		{
+			BuildInputEntry input = inputs[inputIndex];
+			if (!buildTextEndsWith(input.path, ".camp") || !buildGlobMatches(pattern, input.path))
+				continue;
+			matched = true;
+			for (uint sourceIndex = 0; sourceIndex < graph.sourceCount; sourceIndex++)
+			{
+				if (graph.sources[sourceIndex].moduleId == module.descriptor.id &&
+					buildTextEquals(graph.sources[sourceIndex].path, input.path))
+				{
+					delete pattern;
+					diagnostic = makeBuildDiagnostic(DUPLICATE_SOURCE, directive.location, graph.sources[sourceIndex].declaration);
+					return false;
+				}
+			}
+			if (graph.sourceCount == graph.sources.length)
+			{
+				delete pattern;
+				diagnostic = makeBuildDiagnostic(RESOURCE_LIMIT, directive.location);
+				return false;
+			}
+			string sourcePath = copyBuildText(input.path);
+			if (sourcePath == null)
+			{
+				delete pattern;
+				diagnostic = makeBuildDiagnostic(RESOURCE_LIMIT, directive.location);
+				return false;
+			}
+			graph.sources[graph.sourceCount] = {
+				module.descriptor.projectId,
+				module.descriptor.id,
+				(SourceId)(graph.sourceCount + 1),
+				sourcePath,
+				directive.location,
+			};
+			graph.sourceCount++;
+		}
+		delete pattern;
+		if (!matched)
+		{
+			diagnostic = makeBuildDiagnostic(MISSING_SOURCE, directive.location);
+			return false;
+		}
+	}
+	return true;
+}
+
+internal int findBuildModule(BuildGraph* graph, const char[] path)
+{
+	for (uint index = 0; index < graph.moduleCount; index++)
+		if (buildTextEquals(graph.modules[index].descriptor.buildPath, path))
+			return (int)index;
+	return -1;
+}
+
+internal bool resolveBuildReferences(BuildGraph* graph, out BuildDiagnostic diagnostic)
+{
+	diagnostic = default;
+	for (uint moduleIndex = 0; moduleIndex < graph.moduleCount; moduleIndex++)
+	{
+		BuildModuleRecord* module = &graph.modules[moduleIndex];
+		for (uint referenceIndex = 0; referenceIndex < module.referenceCount; referenceIndex++)
+		{
+			int target = findBuildModule(graph, module.references[referenceIndex]);
+			if (target < 0)
+			{
+				diagnostic = makeBuildDiagnostic(MISSING_SOURCE, module.referenceLocations[referenceIndex]);
+				return false;
+			}
+			module.referenceTargets[referenceIndex] = (uint)target;
+		}
+	}
+	return true;
+}
+
+internal bool visitBuildModule(
+	BuildGraph* graph,
+	uint moduleIndex,
+	byte[] states,
+	uint[] stack,
+	uint* stackCount,
+	out BuildDiagnostic diagnostic)
+{
+	diagnostic = default;
+	states[moduleIndex] = 1;
+	stack[(*stackCount)++] = moduleIndex;
+	BuildModuleRecord* module = &graph.modules[moduleIndex];
+	for (uint referenceIndex = 0; referenceIndex < module.referenceCount; referenceIndex++)
+	{
+		uint target = module.referenceTargets[referenceIndex];
+		if (states[target] == 1)
+		{
+			uint cycleStart = 0;
+			while (cycleStart < *stackCount && stack[cycleStart] != target)
+				cycleStart++;
+			graph.cycleModuleCount = 0;
+			for (uint cycleIndex = cycleStart; cycleIndex < *stackCount; cycleIndex++)
+				graph.cycleModules[graph.cycleModuleCount++] = stack[cycleIndex];
+			graph.cycleModules[graph.cycleModuleCount++] = target;
+			diagnostic = makeBuildDiagnostic(DIRECT_REFERENCE_CYCLE, module.referenceLocations[referenceIndex], graph.modules[target].referenceCount == 0 ? default : graph.modules[target].referenceLocations[0]);
+			return false;
+		}
+		if (states[target] == 0 && !visitBuildModule(graph, target, states, stack, stackCount, out diagnostic))
+			return false;
+	}
+	(*stackCount)--;
+	states[moduleIndex] = 2;
+	return true;
+}
+
+internal bool checkBuildCycles(BuildGraph* graph, out BuildDiagnostic diagnostic)
+{
+	diagnostic = default;
+	fixed byte[BUILD_MAX_MODULES] states = default;
+	fixed uint[BUILD_MAX_MODULES] stack = default;
+	uint stackCount = 0;
+	for (uint moduleIndex = 0; moduleIndex < graph.moduleCount; moduleIndex++)
+		if (states[moduleIndex] == 0 && !visitBuildModule(graph, moduleIndex, states, stack, &stackCount, out diagnostic))
+			return false;
+	return true;
+}
+
+internal bool appendBuildUInt(BuildGraph* graph, uint value)
+{
+	fixed char[10] digits = default;
+	uint count = 0;
+	do
+	{
+		digits[count++] = (char)('0' + value % 10);
+		value /= 10;
+	} while (value != 0);
+	while (count != 0)
+		if (!graph.appendSerializationChar(digits[--count]))
+			return false;
+	return true;
+}
+
+internal bool appendBuildLocation(BuildGraph* graph, SourceLocation location)
+{
+	return appendBuildUInt(graph, (uint)location.document) && graph.appendSerializationChar(':') &&
+		appendBuildUInt(graph, location.span.start) && graph.appendSerializationChar(':') &&
+		appendBuildUInt(graph, location.span.length);
+}
+
+internal bool appendCanonicalBuildDirectiveValue(
+	BuildGraph* graph,
+	BuildDirectiveKind kind,
+	const char[] value)
+{
+	if (kind != SOURCE_SET && kind != SOURCEFILE_ROOT && kind != OUTPUT_DIRECTORY &&
+		kind != PROJECT_REFERENCE && kind != WAYSTONE_EXTENSION && kind != PUBLICATION_DIRECTORY)
+		return graph.appendSerializationText(value);
+	for (nuint index = 0; index < value.length; index++)
+	{
+		char current = value[index] == '\\' ? '/' : value[index];
+		if (!graph.appendSerializationChar(current))
+			return false;
+	}
+	return true;
+}
+
+internal bool renderBuildGraph(BuildGraph* graph)
+{
+	graph.serializationLength = 0;
+	for (uint projectIndex = 0; projectIndex < graph.projectCount; projectIndex++)
+	{
+		BuildProjectDescriptor project = graph.projects[projectIndex];
+		if (!graph.appendSerializationText("project ") || !appendBuildUInt(graph, (uint)project.id) ||
+			!graph.appendSerializationChar(' ') || !graph.appendSerializationText(project.name) ||
+			!graph.appendSerializationChar('\n'))
+			return false;
+	}
+	for (uint moduleIndex = 0; moduleIndex < graph.moduleCount; moduleIndex++)
+	{
+		BuildModuleRecord* module = &graph.modules[moduleIndex];
+		if (!graph.appendSerializationText("module ") || !appendBuildUInt(graph, (uint)module.descriptor.projectId) ||
+			!graph.appendSerializationChar('.') || !appendBuildUInt(graph, (uint)module.descriptor.id) ||
+			!graph.appendSerializationChar(' ') || !graph.appendSerializationText(module.descriptor.buildPath) ||
+			!graph.appendSerializationChar(' ') || !graph.appendSerializationText(module.descriptor.name) ||
+			!graph.appendSerializationChar('\n'))
+			return false;
+		for (uint directiveIndex = 0; directiveIndex < module.directiveCount; directiveIndex++)
+		{
+			BuildDirectiveDescriptor directive = module.directives[directiveIndex];
+			if (!graph.appendSerializationText("directive ") || !appendBuildUInt(graph, (uint)directive.kind) ||
+				!graph.appendSerializationChar(' ') || !appendCanonicalBuildDirectiveValue(graph, directive.kind, directive.value) ||
+				!graph.appendSerializationChar(' ') || !appendBuildLocation(graph, directive.location) ||
+				!graph.appendSerializationChar('\n'))
+				return false;
+		}
+		for (uint referenceIndex = 0; referenceIndex < module.referenceCount; referenceIndex++)
+			if (!graph.appendSerializationText("reference ") || !graph.appendSerializationText(module.references[referenceIndex]) ||
+				!graph.appendSerializationChar('\n'))
+				return false;
+	}
+	for (uint sourceIndex = 0; sourceIndex < graph.sourceCount; sourceIndex++)
+	{
+		BuildSourceDescriptor source = graph.sources[sourceIndex];
+		if (!graph.appendSerializationText("source ") || !appendBuildUInt(graph, (uint)source.projectId) ||
+			!graph.appendSerializationChar('.') || !appendBuildUInt(graph, (uint)source.moduleId) ||
+			!graph.appendSerializationChar('.') || !appendBuildUInt(graph, (uint)source.id) ||
+			!graph.appendSerializationChar(' ') || !graph.appendSerializationText(source.path) ||
+			!graph.appendSerializationChar(' ') || !appendBuildLocation(graph, source.declaration) ||
+			!graph.appendSerializationChar('\n'))
+			return false;
+	}
+	if (graph.cycleModuleCount != 0)
+	{
+		if (!graph.appendSerializationText("cycle "))
+			return false;
+		for (uint index = 0; index < graph.cycleModuleCount; index++)
+		{
+			if (index != 0 && !graph.appendSerializationChar('>'))
+				return false;
+			if (!graph.appendSerializationText(graph.modules[graph.cycleModules[index]].descriptor.name))
+				return false;
+		}
+		if (!graph.appendSerializationChar('\n'))
+			return false;
+	}
+	return true;
+}
+
+/// Loads a normalized beta-only project and module graph from supplied documents.
+/// @remarks The loader never walks host paths. A caller supplies every build and
+/// source document in the closed beta-root universe, making resolution portable
+/// across host path models and preventing accidental alpha/package reach-back.
+/// - inputs: All `.campbuild` and candidate Camp source documents in the universe.
+/// - betaRoot: The normalized logical beta root that every resolved path must remain beneath.
+/// @returns A graph when parsing succeeds, or a graph with retained diagnostics for
+/// ordinary build-model errors.
+public BuildGraphLoadResult loadBuildGraph(
+	BuildModelInput[] inputs,
+	const char[] betaRoot,
+	within Allocator* allocator)
+{
+	if (inputs.length > BUILD_MAX_SOURCES || betaRoot.length == 0)
+		return { RESOURCE_LIMIT, null, default };
+	string normalizedRoot = normalizeBuildPath(betaRoot);
+	if (normalizedRoot == null)
+		return { INVALID_ARGUMENT, null, default };
+	BuildGraph* graph = new BuildGraph();
+	if (graph == null)
+	{
+		delete normalizedRoot;
+		return { FAILED, null, default };
+	}
+	fixed BuildInputEntry[BUILD_MAX_SOURCES] entries = default;
+	uint entryCount = 0;
+	BuildDiagnostic diagnostic = default;
+	for (nuint inputIndex = 0; inputIndex < inputs.length; inputIndex++)
+	{
+		string path = normalizeBuildPath(inputs[inputIndex].path);
+		if (path == null)
+		{
+			delete path;
+			diagnostic = makeBuildDiagnostic(OUTSIDE_BETA_ROOT, { (DocumentId)0, default });
+			goto failed;
+		}
+		if (!isWithinBuildRoot(path, normalizedRoot))
+		{
+			delete path;
+			diagnostic = makeBuildDiagnostic(OUTSIDE_BETA_ROOT, { (DocumentId)0, default });
+			goto failed;
+		}
+		entries[entryCount++] = { (uint)inputIndex, (DocumentId)0, path };
+	}
+	sortBuildInputs(entries[..entryCount]);
+	for (uint entryIndex = 0; entryIndex < entryCount; entryIndex++)
+	{
+		entries[entryIndex].documentId = (DocumentId)(entryIndex + 1);
+		if (entryIndex != 0)
+		{
+			if (buildTextEquals(entries[entryIndex - 1].path, entries[entryIndex].path))
+			{
+				diagnostic = makeBuildDiagnostic(DUPLICATE_SOURCE, makeBuildLocation(entries[entryIndex].documentId, default));
+				goto failed;
+			}
+		}
+		string documentPath = copyBuildText(entries[entryIndex].path);
+		if (documentPath == null)
+		{
+			diagnostic = makeBuildDiagnostic(RESOURCE_LIMIT, makeBuildLocation(entries[entryIndex].documentId, default));
+			goto failed;
+		}
+		graph.documents[graph.documentCount++] = { entries[entryIndex].documentId, documentPath };
+		if (!buildTextEndsWith(entries[entryIndex].path, ".campbuild"))
+			continue;
+		if (graph.moduleCount == graph.modules.length)
+		{
+			diagnostic = makeBuildDiagnostic(RESOURCE_LIMIT, makeBuildLocation(entries[entryIndex].documentId, default));
+			goto failed;
+		}
+		BuildModuleRecord* module = &graph.modules[graph.moduleCount];
+		module.descriptor.buildPath = copyBuildText(entries[entryIndex].path);
+		module.descriptor.name = buildModuleName(entries[entryIndex].path);
+		module.documentId = entries[entryIndex].documentId;
+		if (module.descriptor.buildPath == null || module.descriptor.name == null)
+		{
+			diagnostic = makeBuildDiagnostic(RESOURCE_LIMIT, makeBuildLocation(module.documentId, default));
+			goto failed;
+		}
+		graph.moduleCount++;
+		BuildModelInput input = inputs[entries[entryIndex].inputIndex];
+		if (!parseBuildDocument(graph, module, input.text, normalizedRoot, out diagnostic))
+			goto failed;
+		string projectName = buildProjectName(entries[entryIndex].path);
+		if (projectName == null)
+		{
+			diagnostic = makeBuildDiagnostic(MALFORMED_DIRECTIVE, makeBuildLocation(module.documentId, default));
+			goto failed;
+		}
+		bool foundProject = false;
+		for (uint projectIndex = 0; projectIndex < graph.projectCount; projectIndex++)
+			if (buildTextEquals(graph.projects[projectIndex].name, projectName))
+				foundProject = true;
+		if (foundProject)
+			delete projectName;
+		else if (graph.projectCount == graph.projects.length)
+		{
+			delete projectName;
+			diagnostic = makeBuildDiagnostic(RESOURCE_LIMIT, makeBuildLocation(module.documentId, default));
+			goto failed;
+		}
+		else
+			graph.projects[graph.projectCount++].name = projectName;
+	}
+	sortBuildProjects(graph);
+	sortBuildModules(graph);
+	for (uint moduleIndex = 0; moduleIndex < graph.moduleCount; moduleIndex++)
+	{
+		BuildModuleRecord* module = &graph.modules[moduleIndex];
+		string projectName = buildProjectName(module.descriptor.buildPath);
+		if (projectName == null)
+		{
+			diagnostic = makeBuildDiagnostic(RESOURCE_LIMIT, makeBuildLocation(module.documentId, default));
+			goto failed;
+		}
+		for (uint projectIndex = 0; projectIndex < graph.projectCount; projectIndex++)
+			if (buildTextEquals(graph.projects[projectIndex].name, projectName))
+				module.descriptor.projectId = graph.projects[projectIndex].id;
+		delete projectName;
+		module.descriptor.id = (ModuleId)(moduleIndex + 1);
+		if (!addSelectedSources(graph, module, entries[..entryCount], out diagnostic))
+			goto failed;
+	}
+	if (!resolveBuildReferences(graph, out diagnostic) || !checkBuildCycles(graph, out diagnostic))
+		goto failed;
+	if (!renderBuildGraph(graph))
+	{
+		diagnostic = makeBuildDiagnostic(RESOURCE_LIMIT, default);
+		goto failed;
+	}
+	for (uint successEntryIndex = 0; successEntryIndex < entryCount; successEntryIndex++)
+		delete entries[successEntryIndex].path;
+	delete normalizedRoot;
+	return { OK, graph, default };
+
+failed:
+	graph.appendDiagnostic(diagnostic);
+	renderBuildGraph(graph);
+	for (uint failedEntryIndex = 0; failedEntryIndex < entryCount; failedEntryIndex++)
+		delete entries[failedEntryIndex].path;
+	delete normalizedRoot;
+	return { INVALID_ARGUMENT, graph, diagnostic };
+}

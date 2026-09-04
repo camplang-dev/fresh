@@ -17,10 +17,11 @@ recorded by `../../docs/module-graph.tsv`. The alpha compiler is an external
 bootstrap executable only; it is never a source or package dependency.
 
 The `camp-core` module provides stable IDs, source spans/locations, shared
-statuses, service profiles, and exported ABI conventions. `camp-workspace`
-provides normalized immutable source text, source providers, ordered edits, and
-streaming extraction. `camp-service` provides the initial owning
-service/workspace/snapshot façade and finite memory policy. Syntax, build,
+statuses, service profiles, and exported ABI conventions. `camp-build` parses
+closed beta `.campbuild` document sets into deterministic module graphs.
+`camp-workspace` provides normalized immutable source text, source providers,
+ordered edits, and streaming extraction. `camp-service` provides the initial
+owning service/workspace/snapshot façade and finite memory policy. Syntax,
 semantic, metadata, WIR, and front-end modules are introduced only in the
 segment where each gains a real implementation responsibility.
 

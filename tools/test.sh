@@ -15,6 +15,7 @@ done
 case "$platform" in ''|macos|windows|linux) ;; *) echo "TEST098 invalid-platform $platform" >&2; exit 98 ;; esac
 if [ "$suite" != 'baseline' ]; then echo "TEST097 unsupported-suite $suite" >&2; exit 97; fi
 (cd "$repo_root/projects/camp-compiler/modules/camp-core" && "$tool" test camp-core.campbuild)
+(cd "$repo_root/projects/camp-compiler/modules/camp-build" && "$tool" test camp-build.campbuild)
 (cd "$repo_root/projects/camp-compiler/modules/camp-workspace" && "$tool" test camp-workspace.campbuild)
 (cd "$repo_root/projects/camp-compiler/modules/camp-service" && "$tool" test camp-service.campbuild)
 (cd "$repo_root/projects/wstn-waystone/modules/wstn-core" && "$tool" test wstn-core.campbuild)
