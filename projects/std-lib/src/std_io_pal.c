@@ -361,7 +361,14 @@ intptr_t camp_io_file_read(intptr_t handle, void *buffer, uintptr_t length, int 
         length = (uintptr_t)UINT32_MAX;
     if (!ReadFile((HANDLE)handle, buffer, (DWORD)length, &done, NULL))
     {
-        camp_io_set_error(error, camp_io_error_from_windows(GetLastError()));
+        DWORD native_error = GetLastError();
+        /* A closed anonymous pipe is the Windows spelling of end-of-file. */
+        if (native_error == ERROR_BROKEN_PIPE)
+        {
+            camp_io_set_error(error, CAMP_IO_OK);
+            return 0;
+        }
+        camp_io_set_error(error, camp_io_error_from_windows(native_error));
         return -1;
     }
     camp_io_set_error(error, CAMP_IO_OK);
