@@ -19,3 +19,15 @@ conservative default. Allocation failure, invalid source, and resource limits
 are routine status/diagnostic results in this initial API; B5.2 documents no
 checked exceptional failure. Later service integrations may add checked errors
 only for exceptional inability to establish or use an external service.
+
+`Workspace.parseMemory()` returns an independently owned full-fidelity syntax
+tree and ordered `CompilerDiagnosticSet`. Diagnostics retain stable codes,
+severity, localization-neutral arguments, primary/related spans, and support
+both all-or-nothing caller-buffer copying and deterministic streaming. The
+returned syntax tree provides node, token, and source queries without changing
+published snapshots. `Workspace.loadBuildModel()` exposes the same diagnostic
+shape for closed `.campbuild` input universes.
+
+The generated-C ABI fixture lives in [tests/c_abi](tests/c_abi/README.md). It
+is the narrow documented exception to the normal Camp `@test` rule because it
+must compile and execute an actual C caller against generated Camp exports.
