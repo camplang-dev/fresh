@@ -1,0 +1,538 @@
+namespace Camp;
+
+internal struct GreenSyntaxNode
+{
+	SyntaxId id;
+	SyntaxNodeKind kind;
+	uint tokenStart;
+	uint tokenEnd;
+	uint childStart;
+	uint childCount;
+	TextSpan explicitSpan;
+	bool hasExplicitSpan;
+	bool missing;
+	bool reused;
+}
+
+internal struct GreenSyntaxEdge
+{
+	uint parent;
+	SyntaxChildKind kind;
+	uint index;
+}
+
+/// Owns one compact immutable full-fidelity Camp syntax tree.
+/// @remarks Green node records are parentless and share compact child/token
+/// tables. Parent and span observations are materialized only by tree queries.
+export escaped class SyntaxTree
+{
+	escaped char[] source;
+	escaped LexedDocument* lexedDocument;
+	escaped GreenSyntaxNode[] nodes;
+	uint nodeCount;
+	escaped GreenSyntaxEdge[] edges;
+	uint edgeCount;
+	escaped uint[] parents;
+	escaped uint[] idToNode;
+	uint maximumId;
+	escaped ParserDiagnostic[] diagnostics;
+	uint diagnosticCount;
+	uint reusedNodeCount;
+	bool initialized;
+
+	SyntaxTree(const char[] input, escaped LexedDocument* document, within this.allocator)
+	{
+		this.lexedDocument = document;
+		this.source = new char[input.length];
+		if (input.length != 0 && this.source.elements == null)
+			return;
+		for (nuint index = 0; index < input.length; index++)
+			this.source[index] = input[index];
+		this.initialized = true;
+	}
+
+	public ~SyntaxTree()
+	{
+		within (this.allocator)
+		{
+			delete this.source;
+			delete this.lexedDocument;
+			delete this.nodes;
+			delete this.edges;
+			delete this.parents;
+			delete this.idToNode;
+			delete this.diagnostics;
+		}
+	}
+
+	/// Returns the number of immutable green syntax nodes.
+	public uint getNodeCount() => this.nodeCount;
+
+	/// Returns the number of recovering parser diagnostics.
+	public uint getDiagnosticCount() => this.diagnosticCount;
+
+	/// Returns the number of nodes whose IDs were reused by localized reparse.
+	public uint getReusedNodeCount() => this.reusedNodeCount;
+
+	/// Returns the UTF-8 byte length of the retained source snapshot.
+	public uint getSourceLength() => (uint)this.source.length;
+
+	/// Returns the retained full-fidelity lexical document.
+	/// @remarks The returned pointer expires with this tree.
+	public LexedDocument* getLexedDocument() => this.lexedDocument;
+
+	/// Copies one syntax node by compact table index.
+	public bool getNode(uint index, out SyntaxNodeDescriptor descriptor)
+	{
+		descriptor = default;
+		if (index >= this.nodeCount)
+			return false;
+		descriptor = this.describeNode(index);
+		return true;
+	}
+
+	/// Finds one syntax node by its tree-scoped stable ID.
+	public bool findNode(SyntaxId id, out SyntaxNodeDescriptor descriptor)
+	{
+		descriptor = default;
+		uint raw = (uint)id;
+		if (raw == 0 || raw >= this.idToNode.length || this.idToNode[raw] == 0)
+			return false;
+		descriptor = this.describeNode(this.idToNode[raw] - 1);
+		return true;
+	}
+
+	/// Returns the compilation-unit root.
+	public SyntaxNodeDescriptor getRoot() => this.nodeCount == 0 ? default : this.describeNode(0);
+
+	/// Returns the direct parent of [id], or the default descriptor for the root.
+	public SyntaxNodeDescriptor getParent(SyntaxId id)
+	{
+		uint node = this.findNodeIndex(id);
+		if (node == uint.MAX || node >= this.parents.length || this.parents[node] == 0)
+			return default;
+		return this.describeNode(this.parents[node] - 1);
+	}
+
+	/// Returns one direct node or token child.
+	public bool getChild(SyntaxId id, uint ordinal, out SyntaxChildDescriptor child)
+	{
+		child = default;
+		uint nodeIndex = this.findNodeIndex(id);
+		if (nodeIndex == uint.MAX)
+			return false;
+		GreenSyntaxNode node = this.nodes[nodeIndex];
+		if (ordinal >= node.childCount)
+			return false;
+		GreenSyntaxEdge edge = this.edges[node.childStart + ordinal];
+		child.kind = edge.kind;
+		if (edge.kind == SyntaxChildKind.NODE)
+			child.node = this.describeNode(edge.index);
+		else if (edge.kind == SyntaxChildKind.TOKEN)
+			this.lexedDocument.getToken(edge.index, out child.token);
+		return true;
+	}
+
+	/// Copies retained source bytes for one half-open span.
+	public OperationStatus copySource(
+		TextSpan span,
+		char[] destination,
+		out uint required)
+	{
+		required = span.length;
+		if (span.start > this.source.length || span.length > this.source.length - span.start)
+			return OperationStatus.INVALID_ARGUMENT;
+		if (destination.length < span.length)
+			return OperationStatus.BUFFER_TOO_SMALL;
+		for (uint index = 0; index < span.length; index++)
+			destination[index] = this.source[span.start + index];
+		return OperationStatus.OK;
+	}
+
+	/// Copies one parser diagnostic by zero-based index.
+	public bool getDiagnostic(uint index, out ParserDiagnostic diagnostic)
+	{
+		diagnostic = default;
+		if (index >= this.diagnosticCount)
+			return false;
+		diagnostic = this.diagnostics[index];
+		return true;
+	}
+
+	internal uint appendNode(
+		SyntaxNodeKind kind,
+		uint tokenStart,
+		uint parent)
+	{
+		if ((parent != uint.MAX && parent >= this.nodeCount)
+			|| this.nodeCount == PARSER_MAX_NODES
+			|| !this.ensureNodeCapacity())
+			return uint.MAX;
+		uint index = this.nodeCount++;
+		this.nodes[index] = {
+			(SyntaxId)(index + 1),
+			kind,
+			tokenStart,
+			tokenStart,
+			0,
+			0,
+			default,
+			false,
+			false,
+			false,
+		};
+		this.parents[index] = parent == uint.MAX ? 0 : parent + 1;
+		this.maximumId = index + 1;
+		return index;
+	}
+
+	internal bool appendEdge(uint parent, SyntaxChildKind kind, uint index)
+	{
+		if (parent >= this.nodeCount
+			|| (kind == SyntaxChildKind.NODE && index >= this.nodeCount)
+			|| (kind == SyntaxChildKind.TOKEN && index >= this.lexedDocument.getTokenCount())
+			|| this.edgeCount == PARSER_MAX_CHILDREN
+			|| !this.ensureEdgeCapacity())
+			return false;
+		this.edges[this.edgeCount++] = { parent, kind, index };
+		return true;
+	}
+
+	internal uint wrapNode(
+		SyntaxNodeKind kind,
+		uint child,
+		uint parent)
+	{
+		if (child >= this.nodeCount)
+			return uint.MAX;
+		uint wrapper = this.appendNode(kind, this.nodes[child].tokenStart, parent);
+		if (wrapper == uint.MAX)
+			return uint.MAX;
+		uint replacedEdge = uint.MAX;
+		for (uint reverse = this.edgeCount; reverse != 0; reverse--)
+		{
+			GreenSyntaxEdge edge = this.edges[reverse - 1];
+			if (edge.parent == parent && edge.kind == SyntaxChildKind.NODE && edge.index == child)
+			{
+				this.edges[reverse - 1].index = wrapper;
+				replacedEdge = reverse - 1;
+				break;
+			}
+		}
+		if (replacedEdge == uint.MAX
+			|| !this.appendEdge(wrapper, SyntaxChildKind.NODE, child))
+		{
+			if (replacedEdge != uint.MAX)
+				this.edges[replacedEdge].index = child;
+			this.parents[child] = parent == uint.MAX ? 0 : parent + 1;
+			this.nodeCount--;
+			this.maximumId = this.nodeCount;
+			return uint.MAX;
+		}
+		this.parents[child] = wrapper + 1;
+		return wrapper;
+	}
+
+	internal void finishNode(uint index, uint tokenEnd, bool missing = false)
+	{
+		if (index >= this.nodeCount)
+			return;
+		this.nodes[index].tokenEnd = tokenEnd;
+		this.nodes[index].missing = missing;
+	}
+
+	internal void setNodeKind(uint index, SyntaxNodeKind kind)
+	{
+		if (index < this.nodeCount)
+			this.nodes[index].kind = kind;
+	}
+
+	internal void setNodeSpan(uint index, TextSpan span)
+	{
+		if (index >= this.nodeCount)
+			return;
+		this.nodes[index].explicitSpan = span;
+		this.nodes[index].hasExplicitSpan = true;
+	}
+
+	internal bool appendDiagnostic(ParserDiagnostic diagnostic)
+	{
+		if (this.diagnosticCount == PARSER_MAX_DIAGNOSTICS || !this.ensureDiagnosticCapacity())
+			return false;
+		this.diagnostics[this.diagnosticCount++] = diagnostic;
+		return true;
+	}
+
+	internal void restoreBuilder(uint nodes, uint edges, uint diagnostics)
+	{
+		// Speculative wrappers replace a retained parent edge in place. Recover
+		// the wrapped child before discarding the speculative node and its edge.
+		for (uint retained = 0; retained < edges; retained++)
+		{
+			while (this.edges[retained].kind == SyntaxChildKind.NODE
+				&& this.edges[retained].index >= nodes
+				&& this.edges[retained].index < this.nodeCount)
+			{
+				uint wrapper = this.edges[retained].index;
+				bool found = false;
+				for (uint candidate = edges; candidate < this.edgeCount; candidate++)
+				{
+					GreenSyntaxEdge nested = this.edges[candidate];
+					if (nested.parent == wrapper && nested.kind == SyntaxChildKind.NODE)
+					{
+						this.edges[retained].index = nested.index;
+						if (nested.index < nodes)
+							this.parents[nested.index] = this.edges[retained].parent + 1;
+						found = true;
+						break;
+					}
+				}
+				if (!found)
+					break;
+			}
+		}
+		this.nodeCount = nodes;
+		this.edgeCount = edges;
+		this.diagnosticCount = diagnostics;
+		this.maximumId = nodes;
+	}
+
+	internal bool finalizeBuilder()
+	{
+		if (this.nodeCount == 0)
+			return false;
+		for (uint validationIndex = 0; validationIndex < this.edgeCount; validationIndex++)
+			if (this.edges[validationIndex].parent >= this.nodeCount)
+				return false;
+		uint[] counts = within (this.allocator) new uint[this.nodeCount];
+		uint[] positions = within (this.allocator) new uint[this.nodeCount];
+		GreenSyntaxEdge[] packed = within (this.allocator) new GreenSyntaxEdge[this.edgeCount];
+		if (counts.elements == null || positions.elements == null
+			|| (this.edgeCount != 0 && packed.elements == null))
+		{
+			within (this.allocator) delete packed;
+			within (this.allocator) delete positions;
+			within (this.allocator) delete counts;
+			return false;
+		}
+		for (uint countIndex = 0; countIndex < this.nodeCount; countIndex++)
+			counts[countIndex] = 0;
+		for (uint edgeIndex = 0; edgeIndex < this.edgeCount; edgeIndex++)
+			counts[this.edges[edgeIndex].parent]++;
+		uint offset = 0;
+		for (uint node = 0; node < this.nodeCount; node++)
+		{
+			this.nodes[node].childStart = offset;
+			this.nodes[node].childCount = counts[node];
+			positions[node] = offset;
+			offset += counts[node];
+		}
+		for (uint packingIndex = 0; packingIndex < this.edgeCount; packingIndex++)
+		{
+			GreenSyntaxEdge value = this.edges[packingIndex];
+			packed[positions[value.parent]++] = value;
+		}
+		within (this.allocator) delete this.edges;
+		this.edges = (escaped GreenSyntaxEdge[])packed;
+		within (this.allocator) delete positions;
+		within (this.allocator) delete counts;
+		return this.rebuildIdIndex();
+	}
+
+	internal const char[] syntaxSource(const this) => this.source;
+	internal bool syntaxInitialized(const this) => this.initialized;
+	internal GreenSyntaxNode greenNode(const this, uint index) => index < this.nodeCount ? this.nodes[index] : default;
+	internal uint syntaxNodeCount(const this) => this.nodeCount;
+	internal uint syntaxMaximumId(const this) => this.maximumId;
+	internal uint builderEdgeCount(const this) => this.edgeCount;
+	internal uint builderDiagnosticCount(const this) => this.diagnosticCount;
+
+	internal void assignSyntaxId(uint index, SyntaxId id, bool reused)
+	{
+		if (index >= this.nodeCount)
+			return;
+		this.nodes[index].id = id;
+		this.nodes[index].reused = reused;
+		if (reused)
+			this.reusedNodeCount++;
+		if ((uint)id > this.maximumId)
+			this.maximumId = (uint)id;
+	}
+
+	internal bool finalizeSyntaxIds() => this.rebuildIdIndex();
+
+	internal uint importSyntaxSubtree(
+		const SyntaxTree* sourceTree,
+		uint sourceIndex,
+		uint parent,
+		uint spanOffset)
+	{
+		if (sourceTree == null || sourceIndex >= sourceTree.nodeCount)
+			return uint.MAX;
+		GreenSyntaxNode sourceNode = sourceTree.nodes[sourceIndex];
+		uint imported = this.appendNode(sourceNode.kind, 0, parent);
+		if (imported == uint.MAX
+			|| (parent != uint.MAX
+				&& !this.appendEdge(parent, SyntaxChildKind.NODE, imported)))
+			return uint.MAX;
+		TextSpan span = sourceTree.nodeSpan(sourceIndex, false);
+		if (span.start > uint.MAX - spanOffset)
+			return uint.MAX;
+		span.start += spanOffset;
+		this.setNodeSpan(imported, span);
+		this.nodes[imported].missing = sourceNode.missing;
+		for (uint ordinal = 0; ordinal < sourceNode.childCount; ordinal++)
+		{
+			GreenSyntaxEdge child = sourceTree.edges[sourceNode.childStart + ordinal];
+			if (child.kind == SyntaxChildKind.NODE
+				&& this.importSyntaxSubtree(sourceTree, child.index, imported, spanOffset) == uint.MAX)
+				return uint.MAX;
+		}
+		return imported;
+	}
+
+	internal TextSpan nodeSpan(const this, uint index, bool full)
+	{
+		if (index >= this.nodeCount)
+			return default;
+		GreenSyntaxNode node = this.nodes[index];
+		if (node.hasExplicitSpan)
+			return node.explicitSpan;
+		SyntaxToken first = default;
+		if (!this.lexedDocument.getToken(node.tokenStart, out first))
+			return { this.lexedDocument.getSourceLength(), 0 };
+		if (node.tokenStart == node.tokenEnd)
+			return { first.span.start, 0 };
+		SyntaxToken last = default;
+		if (!this.lexedDocument.getToken(node.tokenEnd - 1, out last))
+			return { first.span.start, 0 };
+		uint start = first.span.start;
+		if (full && first.leadingTriviaCount != 0)
+		{
+			SyntaxTrivia trivia = default;
+			if (this.lexedDocument.getTrivia(first.leadingTriviaStart, out trivia))
+				start = trivia.span.start;
+		}
+		uint end = last.span.start + last.span.length;
+		return { start, end - start };
+	}
+
+	bool rebuildIdIndex()
+	{
+		uint[] index = within (this.allocator) new uint[this.maximumId + 1];
+		if (index.elements == null)
+			return false;
+		for (uint clearIndex = 0; clearIndex < index.length; clearIndex++)
+			index[clearIndex] = 0;
+		for (uint node = 0; node < this.nodeCount; node++)
+		{
+			uint id = (uint)this.nodes[node].id;
+			if (id == 0 || id >= index.length || index[id] != 0)
+			{
+				within (this.allocator) delete index;
+				return false;
+			}
+			index[id] = node + 1;
+		}
+		within (this.allocator) delete this.idToNode;
+		this.idToNode = (escaped uint[])index;
+		return true;
+	}
+
+	uint findNodeIndex(const this, SyntaxId id)
+	{
+		uint raw = (uint)id;
+		return raw != 0 && raw < this.idToNode.length && this.idToNode[raw] != 0
+			? this.idToNode[raw] - 1
+			: uint.MAX;
+	}
+
+	SyntaxNodeDescriptor describeNode(const this, uint index)
+	{
+		GreenSyntaxNode node = this.nodes[index];
+		return {
+			node.id,
+			node.kind,
+			this.nodeSpan(index, false),
+			this.nodeSpan(index, true),
+			node.childCount,
+			node.missing,
+			node.reused,
+		};
+	}
+
+	bool ensureNodeCapacity()
+	{
+		if (this.nodeCount < this.nodes.length)
+			return true;
+		uint capacity = this.nodes.length == 0 ? PARSER_INITIAL_RECORD_CAPACITY : (uint)this.nodes.length;
+		if (capacity > PARSER_MAX_NODES / 2)
+			capacity = PARSER_MAX_NODES;
+		else
+			capacity *= 2;
+		GreenSyntaxNode[] expanded = within (this.allocator) new GreenSyntaxNode[capacity];
+		uint[] expandedParents = within (this.allocator) new uint[capacity];
+		if (expanded.elements == null || expandedParents.elements == null)
+		{
+			within (this.allocator) delete expanded;
+			within (this.allocator) delete expandedParents;
+			return false;
+		}
+		for (uint index = 0; index < this.nodeCount; index++)
+		{
+			expanded[index] = this.nodes[index];
+			expandedParents[index] = this.parents[index];
+		}
+		within (this.allocator) delete this.nodes;
+		within (this.allocator) delete this.parents;
+		this.nodes = (escaped GreenSyntaxNode[])expanded;
+		this.parents = (escaped uint[])expandedParents;
+		return true;
+	}
+
+	bool ensureEdgeCapacity()
+	{
+		if (this.edgeCount < this.edges.length)
+			return true;
+		uint capacity = this.edges.length == 0 ? PARSER_INITIAL_RECORD_CAPACITY : (uint)this.edges.length;
+		if (capacity > PARSER_MAX_CHILDREN / 2)
+			capacity = PARSER_MAX_CHILDREN;
+		else
+			capacity *= 2;
+		GreenSyntaxEdge[] expanded = within (this.allocator) new GreenSyntaxEdge[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.edgeCount; index++)
+			expanded[index] = this.edges[index];
+		within (this.allocator) delete this.edges;
+		this.edges = (escaped GreenSyntaxEdge[])expanded;
+		return true;
+	}
+
+	bool ensureDiagnosticCapacity()
+	{
+		if (this.diagnosticCount < this.diagnostics.length)
+			return true;
+		uint capacity = this.diagnostics.length == 0 ? PARSER_INITIAL_RECORD_CAPACITY : (uint)this.diagnostics.length;
+		if (capacity > PARSER_MAX_DIAGNOSTICS / 2)
+			capacity = PARSER_MAX_DIAGNOSTICS;
+		else
+			capacity *= 2;
+		ParserDiagnostic[] expanded = within (this.allocator) new ParserDiagnostic[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.diagnosticCount; index++)
+			expanded[index] = this.diagnostics[index];
+		within (this.allocator) delete this.diagnostics;
+		this.diagnostics = (escaped ParserDiagnostic[])expanded;
+		return true;
+	}
+}
+
+internal escaped SyntaxTree* createSyntaxTree(
+	const char[] source,
+	escaped LexedDocument* document,
+	within allocator)
+{
+	return new SyntaxTree(source, document);
+}

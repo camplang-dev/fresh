@@ -1,0 +1,244 @@
+namespace Camp;
+
+SyntaxTreeCreateResult parserResourceFailure(TextSpan span) => {
+	RESOURCE_LIMIT,
+	null,
+	makeParserDiagnostic(ParserDiagnosticCode.RESOURCE_LIMIT, span),
+};
+
+uint parserMaximumWork(uint tokenCount, uint sourceLength)
+{
+	if (tokenCount > uint.MAX - sourceLength)
+		return uint.MAX;
+	uint units = tokenCount + sourceLength;
+	if (units > (uint.MAX - 1024) / PARSER_WORK_FACTOR)
+		return uint.MAX;
+	return units * PARSER_WORK_FACTOR + 1024;
+}
+
+SyntaxTreeCreateResult parseSyntaxTree(
+	const char[] source,
+	escaped LexedDocument* document,
+	within allocator)
+{
+	SyntaxTree* tree = createSyntaxTree(source, document);
+	if (tree == null || !tree.syntaxInitialized())
+	{
+		delete tree;
+		return parserResourceFailure({ 0, 0 });
+	}
+	SyntaxParserState state = default;
+	state.source = tree.syntaxSource();
+	state.document = tree.getLexedDocument();
+	state.tree = tree;
+	state.allocator = allocator;
+	state.maximumWork = parserMaximumWork(document.getTokenCount(), document.getSourceLength());
+
+	ParserNodeMark root = parserBeginNode(&state, SyntaxNodeKind.COMPILATION_UNIT);
+	while (!parserAtEnd(&state))
+		parseSyntaxCompilationUnitItemOrSkipped(&state, true);
+	if (state.cursor < document.getTokenCount())
+		parserTake(&state);
+	parserFinishNode(&state, root);
+
+	if (state.resourceFailed || !tree.finalizeBuilder())
+	{
+		TextSpan failureSpan = parserCurrentSpan(&state);
+		delete tree;
+		return parserResourceFailure(failureSpan);
+	}
+	return { OK, tree, default };
+}
+
+internal SyntaxTreeCreateResult parseSyntaxExpressionFragment(
+	const char[] source,
+	uint recursionDepth,
+	within Allocator* allocator)
+{
+	LexedDocumentCreateResult lexed = lex(source);
+	if (!lexed.succeeded())
+		return parserResourceFailure(lexed.diagnostic.span);
+	SyntaxTree* tree = createSyntaxTree(source, lexed.document);
+	if (tree == null || !tree.syntaxInitialized())
+	{
+		delete tree;
+		return parserResourceFailure({ 0, 0 });
+	}
+	SyntaxParserState state = default;
+	state.source = tree.syntaxSource();
+	state.document = tree.getLexedDocument();
+	state.tree = tree;
+	state.allocator = allocator;
+	state.recursionDepth = recursionDepth;
+	state.maximumWork = parserMaximumWork(
+		state.document.getTokenCount(),
+		state.document.getSourceLength());
+
+	ParserNodeMark root = parserBeginNode(
+		&state,
+		SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION_SEGMENT);
+	if (parseSyntaxExpressionItem(&state) == uint.MAX)
+		parserAddMissing(&state, ParserDiagnosticCode.EXPECTED_EXPRESSION);
+	while (!parserAtEnd(&state))
+		parserSkipOne(&state, ParserDiagnosticCode.UNEXPECTED_TOKEN);
+	if (state.cursor < state.document.getTokenCount())
+		parserTake(&state);
+	parserFinishNode(&state, root);
+
+	if (state.resourceFailed || !tree.finalizeBuilder())
+	{
+		TextSpan failureSpan = parserCurrentSpan(&state);
+		delete tree;
+		return parserResourceFailure(failureSpan);
+	}
+	return { OK, tree, default };
+}
+
+/// Parses one UTF-8 Camp source snapshot into an immutable full-fidelity tree.
+/// @remarks Ordinary invalid source returns an inspectable tree with bounded
+/// diagnostics. The returned tree owns its source and lexical data and must be deleted.
+/// - source: The complete source snapshot to parse.
+/// - allocator: Supplies all storage retained by the returned tree.
+public SyntaxTreeCreateResult parse(
+	const char[] source,
+	within Allocator* allocator)
+{
+	LexedDocumentCreateResult lexed = lex(source);
+	if (!lexed.succeeded())
+		return parserResourceFailure(lexed.diagnostic.span);
+	return parseSyntaxTree(source, lexed.document);
+}
+
+bool parserSpanBefore(TextSpan span, uint boundary)
+{
+	return span.start <= boundary && span.length <= boundary - span.start;
+}
+
+bool parserSpanAfter(TextSpan span, uint boundary)
+{
+	return span.start >= boundary;
+}
+
+bool parserSourceEqual(
+	const char[] oldSource,
+	TextSpan oldSpan,
+	const char[] newSource,
+	TextSpan newSpan)
+{
+	if (oldSpan.length != newSpan.length
+		|| oldSpan.start > oldSource.length
+		|| oldSpan.length > oldSource.length - oldSpan.start
+		|| newSpan.start > newSource.length
+		|| newSpan.length > newSource.length - newSpan.start)
+		return false;
+	for (uint offset = 0; offset < oldSpan.length; offset++)
+		if (oldSource[oldSpan.start + offset] != newSource[newSpan.start + offset])
+			return false;
+	return true;
+}
+
+bool parserReusableNode(
+	const SyntaxTree* previous,
+	uint oldIndex,
+	const SyntaxTree* current,
+	uint newIndex,
+	SyntaxReparseEdit edit)
+{
+	GreenSyntaxNode oldNode = previous.greenNode(oldIndex);
+	GreenSyntaxNode newNode = current.greenNode(newIndex);
+	if (oldNode.kind != newNode.kind || oldNode.missing != newNode.missing
+		|| oldNode.childCount != newNode.childCount)
+		return false;
+	TextSpan oldSpan = previous.nodeSpan(oldIndex, true);
+	TextSpan newSpan = current.nodeSpan(newIndex, true);
+	uint oldEnd = edit.oldSpan.start + edit.oldSpan.length;
+	uint newEnd = edit.oldSpan.start + edit.newLength;
+	if (parserSpanBefore(oldSpan, edit.oldSpan.start))
+	{
+		if (!parserSpanBefore(newSpan, edit.oldSpan.start) || oldSpan.start != newSpan.start)
+			return false;
+	}
+	else if (parserSpanAfter(oldSpan, oldEnd))
+	{
+		if (!parserSpanAfter(newSpan, newEnd)
+			|| oldSpan.start - oldEnd != newSpan.start - newEnd)
+			return false;
+	}
+	else
+		return false;
+	return parserSourceEqual(
+		previous.syntaxSource(), oldSpan,
+		current.syntaxSource(), newSpan);
+}
+
+bool assignReparseSyntaxIds(
+	const SyntaxTree* previous,
+	SyntaxTree* current,
+	SyntaxReparseEdit edit)
+{
+	uint previousMaximum = previous.syntaxMaximumId();
+	if (current.syntaxNodeCount() > uint.MAX - previousMaximum)
+		return false;
+	for (uint index = 0; index < current.syntaxNodeCount(); index++)
+		current.assignSyntaxId(index, (SyntaxId)(previousMaximum + index + 1), false);
+
+	uint oldIndex = 0;
+	uint newIndex = 0;
+	while (oldIndex < previous.syntaxNodeCount() && newIndex < current.syntaxNodeCount())
+	{
+		if (parserReusableNode(previous, oldIndex, current, newIndex, edit))
+		{
+			current.assignSyntaxId(newIndex, previous.greenNode(oldIndex).id, true);
+			oldIndex++;
+			newIndex++;
+			continue;
+		}
+		TextSpan oldSpan = previous.nodeSpan(oldIndex, true);
+		TextSpan newSpan = current.nodeSpan(newIndex, true);
+		uint oldEnd = edit.oldSpan.start + edit.oldSpan.length;
+		uint newEnd = edit.oldSpan.start + edit.newLength;
+		uint adjustedOldStart = oldSpan.start >= oldEnd
+			? newEnd + oldSpan.start - oldEnd
+			: oldSpan.start;
+		if (adjustedOldStart < newSpan.start)
+			oldIndex++;
+		else if (adjustedOldStart > newSpan.start)
+			newIndex++;
+		else
+		{
+			oldIndex++;
+			newIndex++;
+		}
+	}
+	return current.finalizeSyntaxIds();
+}
+
+/// Reparses an edited source snapshot and preserves IDs for unchanged subtrees.
+/// @remarks [edit] describes how [source] differs from [previous]. The returned
+/// tree is independently owned; [previous] remains immutable and queryable.
+/// - previous: The prior immutable tree used to correlate unchanged subtrees.
+/// - source: The complete edited source snapshot.
+/// - edit: The replaced old span and replacement byte length.
+/// - allocator: Supplies all storage retained by the returned tree.
+public SyntaxTreeCreateResult reparse(
+	const SyntaxTree* previous,
+	const char[] source,
+	SyntaxReparseEdit edit,
+	within Allocator* allocator)
+{
+	if (previous == null
+		|| edit.oldSpan.start > previous.getSourceLength()
+		|| edit.oldSpan.length > previous.getSourceLength() - edit.oldSpan.start
+		|| edit.newLength > uint.MAX - (previous.getSourceLength() - edit.oldSpan.length)
+		|| source.length != previous.getSourceLength() - edit.oldSpan.length + edit.newLength)
+		return { INVALID_ARGUMENT, null, makeParserDiagnostic(ParserDiagnosticCode.UNEXPECTED_TOKEN, edit.oldSpan) };
+	SyntaxTreeCreateResult result = parse(source);
+	if (!result.succeeded())
+		return result;
+	if (!assignReparseSyntaxIds(previous, result.tree, edit))
+	{
+		delete result.tree;
+		return parserResourceFailure(edit.oldSpan);
+	}
+	return result;
+}
