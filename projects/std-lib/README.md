@@ -2,7 +2,8 @@
 
 This is the beta-owned working copy of the standard library. Alpha remains the
 authoritative source while beta implementation is under development. Files move
-from alpha only with an entry in `../../docs/migration/beta-source-provenance.tsv`.
+from alpha only with an entry in
+`../../journals/provenance/source-files.tsv`.
 
 The working copy may temporarily omit or comment declarations that cannot yet
 compile with the self-hosting compiler; every such exception is recorded in the

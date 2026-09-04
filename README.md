@@ -16,10 +16,12 @@ repository is intentionally independent from the alpha development tree.
 
 ## Layout
 
-- `docs/` — repository-wide guidance, planning evidence, and project-neutral docs.
+- `docs/` — user-facing documentation suitable for publication.
+- `journals/` — curated maintainer decisions, milestones, open items,
+  provenance, and standards.
 - `projects/` — independently buildable Camp, Waystone, standard-library, and
   sponsored Ext projects.
-- `tools/` — portable repository validation, build, test, and migration tools.
+- `tools/` — repository validation, build, and test orchestration.
 - `local/` — ignored host-local instructions and credentials; never commit it.
 - `tmp/` — ignored temporary work, including migration rehearsals.
 
@@ -29,8 +31,8 @@ are ready to be maintained.
 
 ## Repository commands
 
-Set `CAMP_BOOTSTRAP_TOOL` to the pinned alpha compiler described in
-`docs/bootstrap-toolchain.md`, then run these commands from this directory:
+Set `CAMP_BOOTSTRAP_TOOL` to the pinned alpha compiler identified by
+`bootstrap.lock`, then run these commands from this directory:
 
 ```sh
 ./tools/build.sh --platform macos

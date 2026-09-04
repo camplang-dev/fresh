@@ -5,8 +5,8 @@ inspection, tests, diagnostics, and deterministic WIR round trips. It exposes
 WIR declarations and instructions directly; it is not a systems language and
 does not infer source-language types.
 
-This document describes the semantic syntax available through B4.10, including
-the complete released opcode set and its executable descriptor records. WIRS
+This document describes the current semantic syntax, including the complete
+released opcode set and its executable descriptor records. WIRS
 also has a lossless complete-image form for conditions, portable imports,
 debug records, metadata tables, materializations, and compatible extension
 sections.
@@ -252,9 +252,8 @@ K1 EQU 64 : UInt
 NameBuffer TYPE ARRAY Char, K1
 ```
 
-An array count names an earlier constant expression. B4.6 accepts a signed
-integer literal constant. B4.7 also spells every released symbolic constant
-expression directly:
+An array count names an earlier constant expression. Signed integer literals
+and every released symbolic constant expression can be written directly:
 
 ```wirs
 K2 EQU SIZEOF(UInt)
@@ -378,9 +377,9 @@ library libc = "c"
 extern printf : cdecl (CharPointer, ...) -> Int = libc."printf"
 ```
 
-Calling conventions released in B4.6 are `cdecl`, `sysv`, `win64`, and
+Released calling conventions are `cdecl`, `sysv`, `win64`, and
 `stdcall`. `...` is accepted only as the final item of an imported signature.
-The library alias must be declared first. B4.6 native imports map directly to WIR
+The library alias must be declared first. Native imports map directly to WIR
 native-library import records.
 
 ### Exports
@@ -407,8 +406,7 @@ earlier function name followed by a parenthesized comma-separated register list:
 CALL.D r0, helper(r0, r1)
 ```
 
-B4.6 recognizes the instruction forms required by the existing semantic WIRS
-baseline:
+The semantic syntax recognizes these instruction forms:
 
 ```wirs
 NOP
@@ -533,7 +531,7 @@ where WIR requires information or behavior that MASM does not represent:
 | `PROC` includes typed parameters and a return type. | WIR has an exact function-signature table independent of a native calling convention. |
 | `REGISTERS` gives every register's type. | WIR registers are per-function typed values, not untyped physical CPU registers. |
 | Native imports use `library` and `extern` records. | WIR preserves library, entry point, signature, flags, and calling convention as structured records. |
-| Functions may call only earlier declarations in B4.6. | Deterministic single-pass ID assignment avoids an implicit linker or source-language declaration model. |
+| Functions may call only earlier declarations. | Deterministic single-pass ID assignment avoids an implicit linker or source-language declaration model. |
 | Canonical labels are instruction offsets. | WIR branches store relative instruction displacements and do not retain source label names. |
 | Missing semantic information prints as `?`. | Canonical output must fail loudly rather than invent a type or produce a misleading module. |
 | One file has no `SEGMENT`, `.MODEL`, or module wrapper. | The WIR container, not a CPU object-file model, is the module boundary. |
@@ -558,7 +556,7 @@ it is not a textual include or source concatenation facility.
 
 ## Evolution rule
 
-Any stage that introduces a new standard WIR construct or encoding must, in the
-same stage, confirm an existing semantic WIRS spelling or add one, add a
+Any change that introduces a standard WIR construct or encoding must also
+confirm an existing semantic WIRS spelling or add one, add a
 round-trip fixture, and update this manual. Compatible producer-specific
 sections may continue to use complete-image `section` spelling.

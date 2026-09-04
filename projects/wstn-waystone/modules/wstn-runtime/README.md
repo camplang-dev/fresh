@@ -18,10 +18,8 @@ initialization for mapped or buffered inputs. See
 contract, inspection records, and bounded fragment behavior.
 
 The interpreter executes WIR calls with an explicit bounded frame array rather
-than recursive host-language calls. Its B4.3 opcode contract, specification
-links, success fixtures, invalid-input fixtures, and cross-host smoke goldens
-are maintained in
-[`../../docs/runtime-opcode-coverage.md`](../../docs/runtime-opcode-coverage.md).
+than recursive host-language calls. Maintained module tests enumerate the
+released opcode surface and its invalid-input behavior.
 
 Native imports can be dispatched through an immutable target context. The
 marshalling shapes, stable failures, callback behavior, and the explicit warning

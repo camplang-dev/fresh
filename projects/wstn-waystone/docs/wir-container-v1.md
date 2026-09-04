@@ -45,7 +45,7 @@ Section values 1–29 are: `STRINGS`, `FILES`, `SEMANTIC_PROFILE`, `EXTENSIONS`,
 `DEBUG_LINES`, `DEBUG_SCOPES`, `DEBUG_LOCATIONS`, `FEATURES`,
 `FUNCTION_SIGNATURES`, `METADATA_TABLES`, `PREDICATES`, and `CONDITIONS`, in that exact order.
 Zero means no section. Features are zero `NONE`, 1 `LARGE_IDS_64` (recognized
-but not emitted by B2), 2 `OPTIONAL_DEBUG`, 3 `METADATA_TABLES`, 4 `PREDICATES`,
+but not currently emitted), 2 `OPTIONAL_DEBUG`, 3 `METADATA_TABLES`, 4 `PREDICATES`,
 and 5 `CONDITIONS`.
 
 `METADATA_TABLES` is section kind 27 and requires the `METADATA_TABLES` feature.
@@ -75,8 +75,8 @@ vectors for every function and retains the container-wide 32-bit ID model.
 Portable package WIR, temporary in-memory WIR, executable WIR, and metadata-only
 WIR all use this outer container. Their role is expressed by present sections
 and features, not by changing ID or offset widths. Unknown optional bytes are
-only promised byte preservation by the preservation profile introduced in
-B2.7; B2.1 readers may ignore them.
+only promised byte preservation by a preservation-capable reader; ordinary
+execution readers may ignore them.
 
 A metadata-only image sets header flag bit 1, contains `METADATA_TABLES`, and
 contains no `CODE`, `FUNCTIONS`, `GLOBALS`, or `INITIALIZERS` section. Readers

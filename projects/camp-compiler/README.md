@@ -8,16 +8,15 @@ namespaces.
 
 - `modules/` contains real compiler modules, each with a matching `.campbuild`.
 - `tests/` holds compiler-wide tests when a test is not owned by one module.
-- `docs/` contains product-specific architecture and operational notes.
 - `tools/` contains compiler-product orchestration when it is not repository-wide.
 - `bin/` and `tmp/` are generated/temporary roots and are ignored.
 
-During beta development modules reference other beta modules directly, as
-recorded by `../../docs/module-graph.tsv`. The alpha compiler is an external
-bootstrap executable only; it is never a source or package dependency.
+During beta development, modules reference other beta modules directly through
+their `.campbuild` files. The alpha compiler is an external bootstrap
+executable only; it is never a source or package dependency.
 
 The `camp-core` module provides stable IDs, source spans/locations, shared
-statuses, service profiles, and exported ABI conventions. `camp-build` parses
+statuses, service profiles, and exported API conventions. `camp-build` parses
 closed beta `.campbuild` document sets into deterministic module graphs.
 `camp-workspace` provides normalized immutable source text, source providers,
 ordered edits, and streaming extraction. `camp-service` provides the initial
@@ -40,6 +39,6 @@ beta language feature nor a compatibility requirement. Beta source uses
 eventually prove that the legacy argument form is rejected.
 
 All compiler library paths follow the allocator rules in
-[`../../docs/camp-coding-style.md`](../../docs/camp-coding-style.md): a supplied
+[`../../journals/standards/camp-coding-style.md`](../../journals/standards/camp-coding-style.md): a supplied
 allocation context governs returned and temporary allocations transitively,
 and `within (default)` requires a documented, exceptional justification.

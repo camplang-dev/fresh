@@ -1,6 +1,6 @@
 # Waystone verified runtime loader
 
-The B4 runtime loader is transactional. It accepts a bounded set of named WIR
+The runtime loader is transactional. It accepts a bounded set of named WIR
 modules, a selected target/catalog/profile identity, the concrete target data
 model, and selected startup facts. It produces one `WirRuntimeProgram` only
 after the entire link set passes preflight.

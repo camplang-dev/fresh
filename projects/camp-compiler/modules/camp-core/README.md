@@ -1,9 +1,9 @@
 # camp-core
 
-This module owns the compiler's ABI-stable core vocabulary: 32-bit owner-scoped
-IDs, UTF-8 source spans and locations, common operation/diagnostic/profile
-enums, and the explicit [CampAllocator] standard-library re-export reserved for
-future exported compiler APIs.
+This module owns the compiler's core vocabulary: 32-bit owner-scoped IDs, UTF-8
+source spans and locations, common operation/diagnostic/profile enums, and the
+explicit [CampAllocator] standard-library re-export reserved for future
+exported compiler APIs.
 
 The declarations are deliberately transparent where callers need their values:
 IDs are `uint` newtypes and source descriptors use normal structs with no

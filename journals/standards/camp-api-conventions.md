@@ -1,10 +1,9 @@
 # Camp Compiler API Conventions
 
-Status: B5.1 core ABI convention
-
 The compiler API is authored once as direct exported declarations in the flat
 `Camp` namespace. Generated Camp metadata and C declarations are views of that
-one surface; the compiler does not maintain a separate C API.
+one surface; the compiler does not maintain a separate C API. Native layout is
+provisional until a public ABI is deliberately versioned.
 
 ## Names and dependency types
 
@@ -18,12 +17,6 @@ Camp-owned re-export. The core module reserves [Std::Allocator] as
 [CampAllocator]; the generated external view emits it when an exported
 signature needs the allocator. Other dependency types are wrapped by direct
 Camp-owned declarations rather than projected into the compiler ABI.
-
-The pinned alpha bootstrap has BUG-121: using a re-export alias as an internal
-source type can generate an undeclared double-prefixed C type. B5.1 therefore
-uses [Std::Allocator] internally and retains the explicit re-export for the
-first exported compiler signature that needs it. This is a documented bootstrap
-workaround, not a second API spelling.
 
 ## Values, ownership, and errors
 

@@ -1,6 +1,6 @@
 # Target inspection and materialization
 
-Status: B3 contract, version 1
+Contract version: 1
 
 Waystone separates a portable package role from host materialization. Portable
 WIR preserves all conditional declarations and language metadata. A host image
@@ -59,7 +59,7 @@ profile, and fragment root. An exact cache hit returns the stored provenance.
 
 ## Extension-author example
 
-Extensions remain trusted host libraries for B3. An author exports the v1
+Extensions are trusted host libraries. An author exports the v1
 entrypoint described in `target-extension-abi-v1.md`, then checks aggregation:
 
 ```sh

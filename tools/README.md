@@ -1,6 +1,7 @@
 # Beta Tools
 
-Repository tools are portable shell and PowerShell entry points. They must keep
+Repository tools use paired shell and PowerShell entry points where supported.
+They must keep
 generated data within ignored `bin/`, `pub/`, `cache/`, or `tmp/` directories,
 avoid machine-specific configuration, and produce stable diagnostics suitable
 for automation.
@@ -11,11 +12,28 @@ wrappers require `CAMP_BOOTSTRAP_TOOL`; they never discover or modify alpha
 implicitly. Structure, source, style, seeded-world, and plan validators remain
 individually callable so failures can be isolated without running a build.
 
-`validate-structure.sh` also enforces module isolation: dependencies recorded in
-`docs/module-graph.tsv` must be static references to their `.campbuild` files,
-and a module may not compile source from another module directly.
+`validate-structure.sh` derives the module graph from `.campbuild` static project
+references. It rejects cycles, missing references, duplicate module names, and
+direct inclusion of another module's Camp source.
 
-The baseline orchestrator currently covers the bootstrap modules established
-in B1. B2's complete WIR and metadata suites are module tests under
-`projects/wstn-waystone/modules/` and are recorded in the B2 evidence. Later
-segments extend the root suite only when their product graph is ready.
+The baseline orchestrator covers the registered bootstrap modules. Complete
+product coverage remains in each module's Camp `@test` suite.
+
+## External test exceptions
+
+Tests normally use Camp `@test`. The following boundary tests require an
+external process or repository fixture and are retained with paired platform
+entry points where the boundary is platform-sensitive:
+
+- `run-bootstrap-fixtures.sh` checks bootstrap executable identity and stable
+  process exit codes before Camp code can run. Revisit when bootstrap is removed.
+- `run-structure-fixtures.sh` checks malformed repository graphs that cannot be
+  represented inside a module test. Revisit when repository validation is
+  implemented by the self-hosted toolchain.
+- `tests/style-fixtures/run-style-fixtures.sh` checks the repository style
+  validator against intentionally invalid source trees. Revisit with the style
+  validator's eventual portable replacement.
+- Waystone's WIRS documentation tests execute published files through the real
+  CLI, and its interruption tests exercise operating-system process signals.
+  Their shell and PowerShell implementations are owned by Waystone and remain
+  until the CLI exposes a portable process-test harness.

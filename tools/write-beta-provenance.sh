@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 workspace_root="$(CDPATH= cd -- "$repo_root/.." && pwd)"
-output="$repo_root/docs/migration/beta-source-provenance.tsv"
+output="$repo_root/journals/provenance/source-files.tsv"
 
 {
 	printf 'beta_path\tsource_path\tsource_sha256\tstatus\tplanned_resolution\n'

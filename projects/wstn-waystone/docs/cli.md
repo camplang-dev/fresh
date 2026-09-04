@@ -11,7 +11,7 @@ result when execution succeeds.
 standard output unless `-o/--output` is supplied. No other successful command
 writes ordinary data to standard error. Structured library results retain the
 underlying `WirDiagnosticCode`; the CLI renders only stable consumer-facing
-terms and numeric details in B2.
+terms and numeric details in the current command contract.
 
 File-producing commands never overwrite an existing destination. They create
 `<destination>.waystone-tmp` exclusively, complete and close it, then rename it

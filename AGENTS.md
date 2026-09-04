@@ -24,6 +24,26 @@ These instructions apply to all work under `beta/`.
 - Keep remote work inside the agent-owned test location identified by the local
   runbook. Never alter a user working copy or its remotes.
 
+## Documentation and journal hygiene
+
+- Every `docs/` directory is reserved for organized, user-facing documentation
+  that is suitable for publication with its owning product.
+- `journals/` contains only durable maintainer knowledge: consequential
+  decisions, brief milestone summaries, unresolved work, active migration
+  provenance, and standards that do not belong in user documentation.
+- Do not retain raw logs, generated inventories, command transcripts,
+  per-test results, duplicated plan criteria, or a per-stage audit trail. Put
+  disposable work in ignored `tmp/`, machine-specific material in `local/`, and
+  CI results in the CI system.
+- Before adding a journal entry, confirm that it will help a future maintainer
+  and cannot be recovered more naturally from source, tests, Git history, or
+  the canonical plans. Give temporary records an explicit removal trigger.
+- Keep `journals/milestones.md` brief. Stage checkboxes and `Beta-Stage` commit
+  trailers are the completion record; a separate evidence file or closure
+  ledger is not required.
+- Keep only unresolved items in `journals/open-items.md`. Remove an item when it
+  is resolved instead of preserving its resolution as an audit trail.
+
 ## Work protocol
 
 - Work on one numbered stage at a time. Read its full completion criteria before
@@ -35,13 +55,12 @@ These instructions apply to all work under `beta/`.
   Use the prescribed three-platform matrix for platform-specific changes and
   segment gates; do not repeat unaffected upstream suites or clean builds unless
   the stage explicitly requires them or their inputs changed.
-- Keep progress reporting concise and evidence-oriented. Report a real blocker
+- Keep progress reporting concise and outcome-oriented. Report a real blocker
   promptly; otherwise report at the requested milestone or stage completion
   rather than interrupting active builds for routine status checks.
-- Prefer concise retained evidence (command, platform, revision, result totals,
-  and relevant diagnostics) over voluminous command transcripts. Keep remote
-  agent-owned environments warm and incremental; use clean builds only when the
-  active criterion requires them.
+- Keep remote agent-owned environments warm and incremental; use clean builds
+  only when the active criterion requires them. Test output is transient unless
+  a still-relevant platform or resource result is summarized in the journal.
 - Use `rg`/`rg --files` first for searches and `apply_patch` for manual edits.
 - Preserve unrelated user changes and avoid destructive repository commands.
 - Run targeted tests while iterating, then every test required by the stage.
@@ -61,16 +80,17 @@ These instructions apply to all work under `beta/`.
   with the scheduled cross-platform insurance required by the plans.
 - Finish each stage with at least one commit carrying the exact trailer
   `Beta-Stage: Bn.s`. Do not combine unfinished stages in that commit.
-- Check a stage criterion only after preserving its evidence. Check the stage in
-  the B0 ledger only after every criterion in the segment file is checked.
+- Check a stage criterion only after verification. Check the stage in B0 only
+  after every criterion in the segment file is checked.
 - At every segment gate, run the required debt/refactoring review and implement
   accepted gate-scoped refactorings before closure.
 
 ## Code and documentation
 
-- Read and follow `docs/camp-coding-style.md` before writing Camp source. All new
-  beta Camp code and tests must conform to it. Imported historical source is not
-  subject to a wholesale style rewrite unless an active stage approves one.
+- Read and follow `journals/standards/camp-coding-style.md` before writing Camp
+  source. All new beta Camp code and tests must conform to it. Imported
+  historical source is not subject to a wholesale style rewrite unless an
+  active stage approves one.
 - Begin every maintained `tests/*.camp` source included by a `.campbuild` with
   the file-level requirement `requires (TEST_MODULE);`.
 - Use the canonical flat namespaces and project/module/source naming rules.
@@ -100,9 +120,10 @@ These instructions apply to all work under `beta/`.
 
 ## Completion discipline
 
-- A passing test without the required platform, artifact, measurement, or
-  compatibility evidence does not close a criterion.
-- Do not mark deferred work complete. Record it using the canonical closure
-  states and required owner/rationale/consequence/revisit trigger.
+- A passing test without a required platform, artifact, measurement, or
+  compatibility result does not close a criterion.
+- Do not mark deferred work complete. Keep a concrete unresolved item in
+  `journals/open-items.md` only when it needs an owner, consequence, and revisit
+  trigger beyond what the canonical plans already say.
 - Do not weaken a criterion to match the implementation. Update the plan only
   through an explicit reviewed planning decision.

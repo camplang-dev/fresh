@@ -4,12 +4,6 @@ set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 plan_root="$(CDPATH= cd -- "$repo_root/.." && pwd)"
 
-if [ "${1:-}" = "--write" ]; then
-
-	"$0" > "$repo_root/docs/plan-inventory.tsv"
-	exit 0
-fi
-
 for required_file in \
 	1-self-hosting-program-plan.md \
 	2-waystone-product-plan.md \

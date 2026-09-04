@@ -2,132 +2,120 @@
 set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-manifest="${1:-$repo_root/docs/module-graph.tsv}"
-graph_only=0
-
-if [ "${1:-}" = "--graph-only" ]; then
-
-	graph_only=1
-	manifest="$2"
-fi
-
-if [ ! -f "$manifest" ]; then
-
-	echo "STRUCT100 missing-manifest" >&2
-	exit 1
-fi
-
-if tail -n +2 "$manifest" | cut -f2 | sort | uniq -d | grep -q .; then
-
-	echo "STRUCT102 duplicate-module" >&2
-	exit 1
-fi
-
 edge_file="$repo_root/tmp/module-edges.tsv"
+module_file="$repo_root/tmp/modules.actual.tsv"
 : > "$edge_file"
 
-while IFS=$'\t' read -r project module build_file namespace dependency_list; do
+validate_edges() {
+	tsort "$edge_file" >/dev/null 2>"$repo_root/tmp/module-cycle.txt" || true
+	if rg -q 'cycle' "$repo_root/tmp/module-cycle.txt"; then
+		echo "STRUCT108 dependency-cycle" >&2
+		exit 1
+	fi
+}
 
-	[ "$module" = "module" ] && continue
-	if [ -z "$module" ] || [ -z "$build_file" ] || [ -z "$namespace" ]; then
+if [ "${1:-}" = "--graph-only" ]; then
+	manifest="${2:?missing graph fixture}"
+	if [ ! -f "$manifest" ]; then
+		echo "STRUCT100 missing-manifest" >&2
+		exit 1
+	fi
+	if tail -n +2 "$manifest" | cut -f2 | sort | uniq -d | rg -q .; then
+		echo "STRUCT102 duplicate-module" >&2
+		exit 1
+	fi
+	while IFS=$'\t' read -r _project module _build_file _namespace dependency_list; do
+		[ "$module" = "module" ] && continue
+		if [ -z "$module" ] || [ -z "$dependency_list" ]; then
+			echo "STRUCT101 malformed-manifest-row" >&2
+			exit 1
+		fi
+		[ "$dependency_list" = "-" ] && continue
+		old_ifs="$IFS"
+		IFS=','
+		set -- $dependency_list
+		IFS="$old_ifs"
+		for dependency in "$@"; do
+			if ! awk -F '\t' -v expected="$dependency" 'NR > 1 && $2 == expected { found = 1 } END { exit found ? 0 : 1 }' "$manifest"; then
+				echo "STRUCT106 unknown-dependency $module:$dependency" >&2
+				exit 1
+			fi
+			printf '%s %s\n' "$dependency" "$module" >> "$edge_file"
+		done
+	done < "$manifest"
+	validate_edges
+	echo "structure validation: passed"
+	exit 0
+fi
 
-		echo "STRUCT101 malformed-manifest-row" >&2
+printf 'module\tbuild_file\n' > "$module_file"
+while IFS= read -r build_path; do
+	build_file="${build_path#"$repo_root/"}"
+	module="$(basename "$build_file" .campbuild)"
+	module_dir="$(dirname "$build_path")"
+
+	if [ "$(basename "$module_dir")" != "$module" ]; then
+		echo "STRUCT103 missing-or-misnamed-build $module" >&2
+		exit 1
+	fi
+	if [ ! -d "$module_dir/src" ]; then
+		echo "STRUCT104 missing-source-root $module" >&2
+		exit 1
+	fi
+	if awk -F '\t' -v expected="$module" 'NR > 1 && $1 == expected { found = 1 } END { exit found ? 0 : 1 }' "$module_file"; then
+		echo "STRUCT102 duplicate-module $module" >&2
 		exit 1
 	fi
 
-	if [ "$graph_only" -eq 0 ]; then
-
-		module_dir="$repo_root/$(dirname "$build_file")"
-		if [ ! -f "$repo_root/$build_file" ] || [ "$(basename "$build_file" .campbuild)" != "$module" ]; then
-
-			echo "STRUCT103 missing-or-misnamed-build $module" >&2
-			exit 1
-		fi
-		if [ ! -d "$module_dir/src" ]; then
-
-			echo "STRUCT104 missing-source-root $module" >&2
-			exit 1
-		fi
-		if rg -n "^namespace ${namespace}::" "$module_dir/src" "$module_dir/tests" 2>/dev/null >/dev/null; then
-
-			echo "STRUCT105 nested-namespace $module" >&2
-			exit 1
-		fi
+	case "$build_file" in
+		projects/camp-compiler/*) namespace=Camp ;;
+		projects/wstn-waystone/*) namespace=Wstn ;;
+		projects/ext-*/*) namespace=Ext ;;
+		projects/std-lib/*) namespace=Std ;;
+		*) namespace= ;;
+	esac
+	if [ -n "$namespace" ] && rg -n "^namespace ${namespace}::" "$module_dir/src" "$module_dir/tests" 2>/dev/null >/dev/null; then
+		echo "STRUCT105 nested-namespace $module" >&2
+		exit 1
 	fi
 
-	if [ "$dependency_list" = "-" ]; then
+	printf '%s\t%s\n' "$module" "$build_path" >> "$module_file"
+done < <(find "$repo_root/projects" -type f -name '*.campbuild' \
+	-not -path '*/bin/*' \
+	-not -path '*/pub/*' \
+	-not -path '*/cache/*' \
+	-not -path '*/tmp/*' | sort)
 
-		continue
-	fi
-
-	old_ifs="$IFS"
-	IFS=','
-	set -- $dependency_list
-	IFS="$old_ifs"
-	for dependency in "$@"; do
-
-		if ! awk -F '\t' -v expected="$dependency" 'NR > 1 && $2 == expected { found = 1 } END { exit found ? 0 : 1 }' "$manifest"; then
-
-			echo "STRUCT106 unknown-dependency $module:$dependency" >&2
+while IFS=$'\t' read -r module build_path; do
+	[ "$module" = "module" ] && continue
+	module_dir="$(dirname "$build_path")"
+	while IFS= read -r reference; do
+		reference="${reference#--project-reference }"
+		case "$reference" in
+			*:static) reference="${reference%:static}" ;;
+			*)
+				echo "STRUCT107 non-static-project-reference $module" >&2
+				exit 1
+				;;
+		esac
+		if ! dependency_path="$(cd "$module_dir" && realpath "$reference" 2>/dev/null)" || [ ! -f "$dependency_path" ]; then
+			echo "STRUCT106 unknown-dependency $module:$reference" >&2
+			exit 1
+		fi
+		dependency="$(awk -F '\t' -v expected="$dependency_path" 'NR > 1 && $2 == expected { print $1; exit }' "$module_file")"
+		if [ -z "$dependency" ]; then
+			echo "STRUCT106 unknown-dependency $module:$reference" >&2
 			exit 1
 		fi
 		printf '%s %s\n' "$dependency" "$module" >> "$edge_file"
+	done < <(rg '^--project-reference ' "$build_path" || true)
+done < "$module_file"
 
-		if [ "$graph_only" -eq 0 ]; then
+validate_edges
 
-			dependency_build_file="$(awk -F '\t' -v expected="$dependency" 'NR > 1 && $2 == expected { print $3; exit }' "$manifest")"
-			dependency_path="$repo_root/$dependency_build_file"
-			reference_found=0
-			while IFS= read -r reference; do
-
-				reference="${reference#--project-reference }"
-				case "$reference" in
-					*:static) reference="${reference%:static}" ;;
-					*) continue ;;
-				esac
-				resolved_reference="$(cd "$module_dir" && realpath "$reference")"
-				if [ "$resolved_reference" = "$dependency_path" ]; then
-
-					reference_found=1
-					break
-				fi
-			done < <(rg '^--project-reference ' "$repo_root/$build_file" || true)
-
-			if [ "$reference_found" -ne 1 ]; then
-
-				echo "STRUCT107 implicit-or-missing-static-project-reference $module:$dependency" >&2
-				exit 1
-			fi
-		fi
-	done
-done < "$manifest"
-
-tsort "$edge_file" >/dev/null 2>"$repo_root/tmp/module-cycle.txt" || true
-
-if rg -q 'cycle' "$repo_root/tmp/module-cycle.txt"; then
-
-	echo "STRUCT108 dependency-cycle" >&2
+if rg -n '^\.\./.*\.camp$' "$repo_root/projects" --glob '*.campbuild' >/dev/null; then
+	echo "STRUCT110 cross-module-source-inclusion" >&2
 	exit 1
-fi
-
-if [ "$graph_only" -eq 0 ]; then
-
-	if rg -n '^\.\./.*\.camp$' "$repo_root/projects" --glob '*.campbuild' >/dev/null; then
-
-		echo "STRUCT110 cross-module-source-inclusion" >&2
-		exit 1
-	fi
-
-	for module_dir in "$repo_root"/projects/*/modules/*; do
-
-		[ -d "$module_dir" ] || continue
-		module="$(basename "$module_dir")"
-		if ! awk -F '\t' -v expected="$module" 'NR > 1 && $2 == expected { found = 1 } END { exit found ? 0 : 1 }' "$manifest"; then
-
-			echo "STRUCT109 unlisted-module $module" >&2
-			exit 1
-		fi
-	done
 fi
 
 echo "structure validation: passed"
