@@ -13,6 +13,6 @@ pairs without retaining a directory copy, trading CPU for a bounded memory
 profile suitable for legacy hosts.
 
 Both profiles reject offset/length overflow before forming pointers. An
-explicit maximum addressable extent allows 32-bit behavior to be tested on a
-64-bit host. An image outside that extent returns `RESOURCE_LIMIT`; values are
+explicit maximum addressable extent enforces 32-bit addressability independently
+of the host. An image outside that extent returns `RESOURCE_LIMIT`; values are
 never truncated to the host pointer width.

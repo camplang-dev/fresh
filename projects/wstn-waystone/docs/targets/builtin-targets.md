@@ -1,7 +1,7 @@
 # Built-in target matrix
 
-The statically linked `wstn.builtin` extension declares the small target set
-needed by the beta program. It is represented as one
+The statically linked `wstn.builtin` extension declares Waystone's built-in
+target set. It is represented as one
 `TargetExtensionRegistration` and passes through the same copied declaration,
 validation, aggregation, and freezing path as a loaded extension. Only native
 image loading and ABI transport are bypassed.

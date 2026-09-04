@@ -107,13 +107,13 @@ defined entity. WIRS does not evaluate those records and therefore does not
 turn a portable package into target-specific text. The canonical spelling is a
 lossless `section` directive for `PREDICATES` (kind 28) and `CONDITIONS` (kind
 29). Their record schemas and validation rules are defined by
-[wir-predicates-v1.md](wir-predicates-v1.md) and
-[wir-conditions-v1.md](wir-conditions-v1.md).
+[predicates-v1.md](../wir/predicates-v1.md) and
+[conditions-v1.md](../wir/conditions-v1.md).
 
 Startup-evaluated constants remain ordinary constant-expression and condition
 records until target materialization. A disassembly taken before materializing
 is target agnostic; a disassembly of a materialized image also preserves its
-materialization provenance. The [condition.wirs](examples/wirs/condition.wirs)
+materialization provenance. The [condition.wirs](examples/condition.wirs)
 example shows the minimal portable section shape.
 
 ## Type specs, call specs, and compatible extensions
@@ -133,7 +133,7 @@ documents, instruction-to-source spans, lexical scopes, and value locations.
 Complete-image WIRS prints them as sections with exact record bytes. File IDs,
 function IDs, instruction offsets, scopes, and locations therefore survive a
 round trip even when a consumer does not interpret the source language. See
-[debug.wirs](examples/wirs/debug.wirs) and the WIR container specification for
+[debug.wirs](examples/debug.wirs) and the WIR container specification for
 the physical record schemas.
 
 ## Metadata table representation
@@ -143,9 +143,9 @@ of `METADATA_TABLES`. Each line identifies the physical record role and offset;
 its lowercase hexadecimal bytes are authoritative. Readable metadata-string
 comments are annotations and may be discarded. Camp or another producer owns
 the table schemas, while Waystone owns only the language-neutral table storage.
-See [wir-metadata-tables-v1.md](wir-metadata-tables-v1.md) for column types,
+See [metadata-tables-v1.md](../wir/metadata-tables-v1.md) for column types,
 references, key widths, indexes, and mapping constraints, and
-[metadata.wirs](examples/wirs/metadata.wirs) for a complete table.
+[metadata.wirs](examples/metadata.wirs) for a complete table.
 
 ## Lexical rules
 
@@ -450,16 +450,16 @@ The released instruction families and their normative operand meanings are:
 
 | Family | Opcodes | Reference |
 |---|---|---|
-| Core and stack | `NOP` through `ASSUME` | [WIR specification §21.1](Waystone_IR_Specification_Draft_0.1.md#211-core-opcodes) |
-| Memory, objects, atomics | `LOAD` through `ATOMIC.CMPXCHG` | [§21.2](Waystone_IR_Specification_Draft_0.1.md#212-memory-and-object-opcodes) |
-| Integer and Boolean | `ADD.S` through `TOBOOL` | [§21.3](Waystone_IR_Specification_Draft_0.1.md#213-integer-and-boolean-opcodes) |
-| Floating point | `FADD` through `FCMP.LE` | [§21.4](Waystone_IR_Specification_Draft_0.1.md#214-floating-opcodes) |
-| Conversions | `SEXT` through `INT.TO.PTR` | [§21.5](Waystone_IR_Specification_Draft_0.1.md#215-conversion-opcodes) |
-| Pointers | `PADD` through `PTR.CANON` | [§21.6](Waystone_IR_Specification_Draft_0.1.md#216-pointer-opcodes) |
-| Control flow | `JMP` through `UNREACHABLE` | [§21.7](Waystone_IR_Specification_Draft_0.1.md#217-control-flow-opcodes) |
-| Calls and returns | `CALL.D` through `RET.OBJECT` | [§21.8](Waystone_IR_Specification_Draft_0.1.md#218-call-and-return-opcodes) |
-| Debug and lifetime | `DEBUG.TRAP`, `LIFETIME.BEGIN`, `LIFETIME.END` | [§21.9](Waystone_IR_Specification_Draft_0.1.md#219-debug-and-lifetime-opcodes) |
-| Wide encodings | `LOAD.X.W` through `CALL.I.W` | [Appendix A](Waystone_IR_Specification_Draft_0.1.md#appendix-a-compact-opcode-reference) |
+| Core and stack | `NOP` through `ASSUME` | [WIR specification §21.1](../wir/specification-draft-0.1.md#211-core-opcodes) |
+| Memory, objects, atomics | `LOAD` through `ATOMIC.CMPXCHG` | [§21.2](../wir/specification-draft-0.1.md#212-memory-and-object-opcodes) |
+| Integer and Boolean | `ADD.S` through `TOBOOL` | [§21.3](../wir/specification-draft-0.1.md#213-integer-and-boolean-opcodes) |
+| Floating point | `FADD` through `FCMP.LE` | [§21.4](../wir/specification-draft-0.1.md#214-floating-opcodes) |
+| Conversions | `SEXT` through `INT.TO.PTR` | [§21.5](../wir/specification-draft-0.1.md#215-conversion-opcodes) |
+| Pointers | `PADD` through `PTR.CANON` | [§21.6](../wir/specification-draft-0.1.md#216-pointer-opcodes) |
+| Control flow | `JMP` through `UNREACHABLE` | [§21.7](../wir/specification-draft-0.1.md#217-control-flow-opcodes) |
+| Calls and returns | `CALL.D` through `RET.OBJECT` | [§21.8](../wir/specification-draft-0.1.md#218-call-and-return-opcodes) |
+| Debug and lifetime | `DEBUG.TRAP`, `LIFETIME.BEGIN`, `LIFETIME.END` | [§21.9](../wir/specification-draft-0.1.md#219-debug-and-lifetime-opcodes) |
+| Wide encodings | `LOAD.X.W` through `CALL.I.W` | [Appendix A](../wir/specification-draft-0.1.md#appendix-a-compact-opcode-reference) |
 
 The disassembler's `INST <mnemonic> <format>` form is canonical for every
 released opcode not listed among the compact forms above. The mnemonic table is
@@ -542,11 +542,9 @@ source-language control flow.
 
 ## Examples and multi-module use
 
-The committed [examples/wirs](examples/wirs/) directory contains canonical
-sources for Hello World, control flow, data and structures, direct/indirect
-calls, conditions, debug mappings, metadata, and a provider/consumer module
-pair. `tools/test-wirs-docs.sh` assembles, verifies, and canonically round-trips
-each applicable source. Executable examples are also run.
+The [examples](examples/) directory contains canonical sources for Hello World,
+control flow, data and structures, direct/indirect calls, conditions, debug
+mappings, metadata, and a provider/consumer module pair.
 
 Multi-module linking is an API operation: assemble each source independently,
 create one `WirRuntimeModuleInput` per named image, and pass all inputs to

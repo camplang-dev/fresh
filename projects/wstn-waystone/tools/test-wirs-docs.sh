@@ -17,7 +17,7 @@ grep -F 'Exit codes:' "${run_dir}/assemble-help.txt" > /dev/null
 grep -F 'Usage: waystone disassemble INPUT.wir -o OUTPUT.wirs' "${run_dir}/disassemble-help.txt" > /dev/null
 grep -F 'Exit codes:' "${run_dir}/disassemble-help.txt" > /dev/null
 
-for source in docs/examples/wirs/*.wirs; do
+for source in docs/wirs/examples/*.wirs; do
 	name="$(basename "${source}" .wirs)"
 	"${waystone}" assemble "${source}" -o "${run_dir}/${name}.wir"
 	"${waystone}" verify "${run_dir}/${name}.wir"
@@ -53,7 +53,7 @@ if [[ "${hello_output}" != "Hello, world!" || "${hello_status}" -ne 14 ]]; then
 	exit 1
 fi
 
-cat docs/examples/wirs/hello-world.wirs \
+cat docs/wirs/examples/hello-world.wirs \
 	| "${waystone}" assemble - -o - \
 	| "${waystone}" disassemble - -o "${run_dir}/pipe.wirs"
 "${waystone}" assemble "${run_dir}/pipe.wirs" -o "${run_dir}/pipe.wir"

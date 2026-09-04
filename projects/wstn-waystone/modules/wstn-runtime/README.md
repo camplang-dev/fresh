@@ -7,14 +7,14 @@ on the reader, verifier, binder, emitter, and target-model modules listed in its
 The Camp ownership API begins with `WirRuntimeInstance.begin()`, loads a
 `WirLoadedModule`, and creates `WirExecution` objects only for independent
 execution lifetime. See
-[`../../docs/runtime-ownership.md`](../../docs/runtime-ownership.md) for the
+[`../../docs/runtime/ownership.md`](../../docs/runtime/ownership.md) for the
 retaining-edge and release table. The older one-shot functions remain
 convenience adapters while beta callers migrate.
 
 `linkWirRuntimeModules` performs transactional proof/verification, compatibility
 checking, active module-import resolution, binding, and dependency-ordered
 initialization for mapped or buffered inputs. See
-[`../../docs/runtime-loader.md`](../../docs/runtime-loader.md) for the preflight
+[`../../docs/runtime/loader.md`](../../docs/runtime/loader.md) for the preflight
 contract, inspection records, and bounded fragment behavior.
 
 The interpreter executes WIR calls with an explicit bounded frame array rather
@@ -24,4 +24,4 @@ released opcode surface and its invalid-input behavior.
 Native imports can be dispatched through an immutable target context. The
 marshalling shapes, stable failures, callback behavior, and the explicit warning
 that native calls run with host-process authority are documented in
-[`../../docs/runtime-native-ffi.md`](../../docs/runtime-native-ffi.md).
+[`../../docs/runtime/native-ffi.md`](../../docs/runtime/native-ffi.md).

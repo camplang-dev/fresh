@@ -53,4 +53,4 @@ plan key. Results contain byte counts and extension-defined status detail.
 Neither interface exposes a Camp type, symbol, overload, or syntax concept.
 
 Forbidden or inapplicable rules never reach a callback. Missing hooks and
-later-stage backends return structured operation statuses instead of throwing.
+unimplemented backends return structured operation statuses instead of throwing.

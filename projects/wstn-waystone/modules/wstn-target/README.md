@@ -9,8 +9,8 @@ Trusted shared libraries use the fixed-width revision-1 transport ABI, after
 which their records enter the same copied registration path as built-ins.
 Accepted images are intentionally never unloaded.
 
-See `../../docs/target-catalog-lifecycle.md` for ownership and thread-safety
-rules and `../../docs/target-extension-abi-v1.md` for the native handshake.
+See `../../docs/targets/catalog-lifecycle.md` for ownership and thread-safety
+rules and `../../docs/targets/extension-abi-v1.md` for the native handshake.
 Generated tests, fixture libraries, and binaries remain in ignored `bin/`.
 
 Build fixture libraries before the extension tests:

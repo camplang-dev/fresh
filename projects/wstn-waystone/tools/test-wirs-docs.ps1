@@ -20,7 +20,7 @@ if ($LASTEXITCODE -ne 0 -or ($disassembleHelp -join "`n") -notmatch [regex]::Esc
     throw "disassemble help differed"
 }
 
-Get-ChildItem docs/examples/wirs/*.wirs | ForEach-Object {
+Get-ChildItem docs/wirs/examples/*.wirs | ForEach-Object {
     $name = $_.BaseName
     $wir = Join-Path $runDir "$name.wir"
     $first = Join-Path $runDir "$name.1.wirs"
@@ -60,7 +60,7 @@ if (($helloOutput -join "`n") -ne "Hello, world!" -or $LASTEXITCODE -ne 14) {
     throw "Hello World output or return value differed"
 }
 
-$helloSource = (Resolve-Path "docs/examples/wirs/hello-world.wirs").Path
+$helloSource = (Resolve-Path "docs/wirs/examples/hello-world.wirs").Path
 $pipeImage = Join-Path $runDir "pipe.wir"
 $pipeText = Join-Path $runDir "pipe.wirs"
 & cmd.exe /d /c "type `"$helloSource`" | `"$Waystone`" assemble - -o - > `"$pipeImage`""

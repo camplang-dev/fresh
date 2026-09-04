@@ -21,3 +21,8 @@ while its rationale still affects compatibility or future design.
 
 Every directory named `docs/` in beta is reserved for organized, user-facing
 material suitable for publication.
+
+Product-specific records belong in the owning project's `journals/` directory.
+This root journal owns Camp compiler records and decisions that materially
+govern more than one beta product. Link across ownership boundaries only when
+it helps discovery; do not keep duplicate copies.

@@ -9,7 +9,7 @@ The public entry points are `WirsParser`, `WirsAssembler`, and
 code; complete-image WIRS preserves conditions, debug information, metadata,
 materialization records, and compatible unknown sections exactly.
 
-The syntax manual is [../../docs/wirs-syntax.md](../../docs/wirs-syntax.md).
+The syntax manual is [../../docs/wirs/syntax.md](../../docs/wirs/syntax.md).
 Runnable and round-trip examples are under
-[../../docs/examples/wirs](../../docs/examples/wirs/). Tests are split between
+[../../docs/wirs/examples](../../docs/wirs/examples/). Tests are split between
 the baseline, semantic, atomic, and canonical-corpus sources in `tests/`.

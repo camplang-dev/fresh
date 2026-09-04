@@ -31,6 +31,9 @@ These instructions apply to all work under `beta/`.
 - `journals/` contains only durable maintainer knowledge: consequential
   decisions, brief milestone summaries, unresolved work, active migration
   provenance, and standards that do not belong in user documentation.
+- Place product-specific records in that product's `journals/` directory. Keep
+  compiler-only and genuinely cross-product records in the beta-root journal;
+  link when discovery benefits, but do not duplicate records across journals.
 - Do not retain raw logs, generated inventories, command transcripts,
   per-test results, duplicated plan criteria, or a per-stage audit trail. Put
   disposable work in ignored `tmp/`, machine-specific material in `local/`, and

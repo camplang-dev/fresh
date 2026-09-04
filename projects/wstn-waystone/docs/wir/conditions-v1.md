@@ -1,7 +1,7 @@
 # WIR Conditional Entity Attachments v1
 
 WIR condition attachments associate the predicate DAG defined in
-[wir-predicates-v1.md](wir-predicates-v1.md) with language-neutral executable,
+[predicates-v1.md](predicates-v1.md) with language-neutral executable,
 metadata, layout, binding, reachability, and debug entities. They preserve every
 alternative in portable WIR; they do not select a producer-host target.
 
@@ -41,8 +41,8 @@ every entity record. Measured v1 fixtures produce:
 
 The break-even point is 20 percent conditioned entities. Portable libraries are
 expected to remain below it, and the sparse form avoids widening old record
-layouts. The committed size fixture makes these assumptions explicit; a future
-format may add a dense form only through a compatibility decision.
+layouts. A future format may add a dense form only through a compatibility
+decision.
 
 ## Validation and selection
 

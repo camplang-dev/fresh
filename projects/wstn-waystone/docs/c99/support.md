@@ -5,39 +5,6 @@ is intended to compile, interpret, and package zlib/libpng-class portable C
 libraries while remaining explicit about implementation-defined behavior,
 optional C99 features, and target-specific semantics.
 
-## Corpus Pins
-
-Third-party source archives are not committed by default. Corpus acquisition
-should use ignored cache/scratch locations and verify the recorded checksum
-before unpacking or testing.
-
-Use `tools/fetch-corpus.sh` to populate the ignored corpus cache. By default it
-writes to `tmp/corpus`; set `WAYSTONE_CORPUS_DIR` to choose another ignored or
-local cache location.
-
-| Library | Version | SHA-256 | Source |
-| --- | --- | --- | --- |
-| zlib | 1.3.2 | `d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3` | `https://zlib.net/zlib-1.3.2.tar.xz` |
-| libpng | 1.6.58 | `28eb403f51f0f7405249132cecfe82ea5c0ef97f1b32c5a65828814ae0d34775` | `https://downloads.sourceforge.net/project/libpng/libpng16/1.6.58/libpng-1.6.58.tar.xz` |
-
-Minimum zlib smoke workload:
-
-- `adler32` and `crc32` checksum calls.
-- `compress`/`uncompress` or `compress2` round trip over a memory buffer.
-- Core `deflate`/`inflate` init/use/end path for a tiny buffer.
-- Shared-library package call through at least one exported checksum and one
-  compression API.
-
-Minimum libpng smoke workload:
-
-- `png_sig_cmp` or equivalent signature/header check.
-- In-memory read of a tiny PNG fixture.
-- In-memory write or transform round trip.
-- Error path that exercises `setjmp`/`longjmp`.
-- At least one custom callback path.
-- Shared-library package call through a small exported API slice, using the
-  WIR-produced zlib dependency.
-
 ## Status Legend
 
 - `Implemented`: supported by the current source tree.

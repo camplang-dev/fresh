@@ -53,10 +53,10 @@ It is a language-neutral container facility. Its schema and table identifiers
 are 32-bit values, and its table references are explicitly 16- or 32-bit.
 
 `PREDICATES` is section kind 28 and requires the `PREDICATES` feature. Its
-fixed-width DAG encoding is defined by [wir-predicates-v1.md](wir-predicates-v1.md).
+fixed-width DAG encoding is defined by [predicates-v1.md](predicates-v1.md).
 
 `CONDITIONS` is section kind 29 and requires the `CONDITIONS` feature. Its
-sparse association encoding is defined by [wir-conditions-v1.md](wir-conditions-v1.md).
+sparse association encoding is defined by [conditions-v1.md](conditions-v1.md).
 
 `REG_TYPES` contains four-byte `TypeId` entries. Each `FUNCTIONS` record names
 its vector with the zero-based `reg_type_first` entry index at byte offset 24

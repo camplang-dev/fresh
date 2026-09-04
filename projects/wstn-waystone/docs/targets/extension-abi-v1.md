@@ -2,9 +2,8 @@
 
 Waystone target extensions are trusted libraries built for the compiler host.
 They export the natural Camp ABI symbol `Wstn_registerTargetExtension`. There is
-no separately designed C API; the C fixture mechanically implements the same
-lowered transport layout so the ABI can be tested before Camp shared-library
-production is self-hosted.
+no separately designed C API. Non-Camp libraries can implement the same lowered
+transport layout when they conform exactly to this revision.
 
 ## Handshake
 
@@ -32,8 +31,8 @@ uses `TargetRuntimeConversionRequest`/`TargetRuntimeConversionResult`; FFI uses
 `TargetFfiInvokeRequest`/`TargetFfiInvokeResult`. Both receive an opaque
 extension-owned 32-bit plan key selected from the frozen rule table. The request
 records contain native buffers and function addresses, not Camp type-system
-objects. Native compile/link request records remain assigned to the later AOT
-stage.
+objects. Native compile/link requests use the same bounded transport shape when
+those services are implemented.
 
 Entity kinds 1–6 declare facts, specs, targets, variants, and target facts.
 Kinds 7–11 declare type-spec behavior, call-spec behavior, conversion
@@ -61,15 +60,3 @@ into runtime or compiled-result owners.
 wrong ABI, wrong host, truncated descriptor/record, missing callback, callback
 failure, malicious count, duplicate identity, and each aggregation conflict
 category. ABI and shape failures occur before the probe or target callbacks.
-
-## Fixture workflow
-
-On POSIX hosts:
-
-```sh
-./tools/build-extension-fixtures.sh
-../../../../../dev/bin/campc test wstn-target.campbuild
-```
-
-On Windows, run `tools/build-extension-fixtures.ps1` from a Visual Studio native
-tools environment, then run the same module through `campc.exe test`.

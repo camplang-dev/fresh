@@ -1,0 +1,20 @@
+# Waystone documentation
+
+This directory contains the public documentation for Waystone users, tool
+authors, target authors, and embedders.
+
+- [Commands](commands/cli.md) — command-line workflows, diagnostics, and file
+  behavior.
+- [WIR](wir/specification-draft-0.1.md) — the portable instruction format,
+  container, predicates, conditions, metadata tables, and atomic operations.
+- [WIRS](wirs/syntax.md) — textual syntax and runnable examples.
+- Reader, writer, and verifier APIs — embedding contracts for
+  [consuming](api/reader.md), [producing](api/writer.md), and
+  [validating](api/verifier.md) WIR.
+- [Runtime](runtime/loader.md) — module loading, ownership, and native FFI.
+- [Targets](targets/builtin-targets.md) — built-in support, catalog lifecycle,
+  extension ABI, specifications, conversions, and materialization.
+- [C99 support](c99/support.md) — the supported source-language subset.
+
+Maintainer decisions, milestone summaries, and unresolved work are kept
+separately in `../journals/`; they are not part of the published documentation.

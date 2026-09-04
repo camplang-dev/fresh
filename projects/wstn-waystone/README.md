@@ -13,6 +13,7 @@ release/version metadata never uses a Camp release version.
 
 - `modules/` — buildable `wstn-*` modules and retained baseline tool adapters.
 - `docs/` — Waystone user and implementer documentation.
+- `journals/` — curated Waystone maintainer decisions, milestones, and open work.
 - `tools/` — Waystone-only build, packaging, profiling, and release support.
 - `bin/` and `tmp/` — ignored deliverable and temporary roots.
 
@@ -26,19 +27,19 @@ language-neutral physical storage and does not define Camp metadata semantics.
 
 The target lifecycle begins in `wstn-target`: mutable builders freeze immutable
 catalog generations, and selected contexts pin those generations independently.
-See [docs/target-catalog-lifecycle.md](docs/target-catalog-lifecycle.md).
+See [docs/targets/catalog-lifecycle.md](docs/targets/catalog-lifecycle.md).
 The built-in fact vocabulary, variants, and support states are recorded in
-[docs/builtin-target-matrix.md](docs/builtin-target-matrix.md).
+[docs/targets/builtin-targets.md](docs/targets/builtin-targets.md).
 Target specification, conversion, qualifier, and FFI-plan queries are described
-in [docs/target-specs-and-conversions.md](docs/target-specs-and-conversions.md).
+in [docs/targets/specs-and-conversions.md](docs/targets/specs-and-conversions.md).
 `wstn-materialize` depends on the target catalog plus the core reader, writer,
 and verifier. It owns conditional graph selection, profiles, fragments,
 provenance, and cache identity; see
-[docs/target-materialization.md](docs/target-materialization.md).
+[docs/targets/materialization.md](docs/targets/materialization.md).
 
 ## Initial command-line surface
 
-Build `modules/wstn-tool/wstn-tool.campbuild` to produce `bin/waystone`. The B2
+Build `modules/wstn-tool/wstn-tool.campbuild` to produce `bin/waystone`. The
 tool supports `assemble`, `verify`, `disassemble`, `run`, `inspect-metadata`,
 `metadata-json`, `package-exe`, `package-lib`, `targets`, `target inspect`, and
 `materialize`. Assembly and disassembly are
@@ -56,12 +57,12 @@ bin/waystone target inspect windows-x16 --variant memory=large --variant unicode
 bin/waystone materialize --target linux-x64-musl --profile debug -o sample.host.wir sample.wir
 ```
 
-See [docs/cli.md](docs/cli.md) for exit codes, stream ownership, and atomic
+See [docs/commands/cli.md](docs/commands/cli.md) for exit codes, stream ownership, and atomic
 no-clobber output behavior. Container, predicates, metadata, JSON, and lossless
 WIRS details are defined by the versioned documents in `docs/`.
 
-See [docs/wirs-syntax.md](docs/wirs-syntax.md) for the semantic WIRS lexical
+See [docs/wirs/syntax.md](docs/wirs/syntax.md) for the semantic WIRS lexical
 rules, declarations, typed functions, operands, and MASM compatibility notes.
 
-See [docs/atomic-operations.md](docs/atomic-operations.md) for the portable
+See [docs/wir/atomic-operations.md](docs/wir/atomic-operations.md) for the portable
 exchange/compare-exchange contract and target capability rules.
