@@ -28,6 +28,20 @@ These instructions apply to all work under `beta/`.
 
 - Work on one numbered stage at a time. Read its full completion criteria before
   editing.
+- Treat token and execution efficiency as an ongoing project constraint. Prefer
+  bounded stage requests, batch related edits before testing, preserve valid
+  cumulative evidence, and avoid exploratory work outside the active stage.
+- During iteration, run only directly affected tests on the implementation host.
+  Use the prescribed three-platform matrix for platform-specific changes and
+  segment gates; do not repeat unaffected upstream suites or clean builds unless
+  the stage explicitly requires them or their inputs changed.
+- Keep progress reporting concise and evidence-oriented. Report a real blocker
+  promptly; otherwise report at the requested milestone or stage completion
+  rather than interrupting active builds for routine status checks.
+- Prefer concise retained evidence (command, platform, revision, result totals,
+  and relevant diagnostics) over voluminous command transcripts. Keep remote
+  agent-owned environments warm and incremental; use clean builds only when the
+  active criterion requires them.
 - Use `rg`/`rg --files` first for searches and `apply_patch` for manual edits.
 - Preserve unrelated user changes and avoid destructive repository commands.
 - Run targeted tests while iterating, then every test required by the stage.
