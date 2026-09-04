@@ -1,6 +1,22 @@
 # camp-core
 
-This bootstrap module owns the compiler's first internal build identity. It is
-intentionally small: B5 expands it with IDs, spans, diagnostics, cancellation,
-budgets, and common storage once those responsibilities have implementation
-code and tests.
+This module owns the compiler's ABI-stable core vocabulary: 32-bit owner-scoped
+IDs, UTF-8 source spans and locations, common operation/diagnostic/profile
+enums, and the explicit [CampAllocator] standard-library re-export reserved for
+future exported compiler APIs.
+
+The declarations are deliberately transparent where callers need their values:
+IDs are `uint` newtypes and source descriptors use normal structs with no
+pointer-width-dependent fields. The generated external view emits
+[CampAllocator] when a later exported signature uses it. Service/workspace
+ownership, source storage, and syntax data arrive in later B5 stages.
+
+Run the focused module tests with the pinned bootstrap tool:
+
+```sh
+"$CAMP_BOOTSTRAP_TOOL" test camp-core.campbuild
+```
+
+Run `tools/validate-camp-core-abi.sh` from this directory to generate the
+native declaration view and compile the ABI fixture against both x86 and x64
+target models.
