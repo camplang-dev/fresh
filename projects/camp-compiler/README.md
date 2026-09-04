@@ -23,11 +23,13 @@ contains the opaque Waystone boundary, while `camp-target` exposes the
 compiler-owned read-only target catalog façade.
 `camp-workspace` provides normalized immutable source text, source providers,
 ordered edits, and streaming extraction. `camp-service` provides the initial
-owning service/workspace/snapshot façade, frozen target root, and finite memory
-policy. `camp-syntax` provides compact UTF-8 lexical records, source trivia,
-lexical diagnostics, and reusable re-lexing checkpoints. Semantic, metadata,
-WIR, and front-end modules are introduced only in the segment where each gains
-a real implementation responsibility.
+owning service/workspace/snapshot façade, frozen target root, finite memory
+policy, and the bridge from resolved build/target configuration into source
+projection. `camp-syntax` provides compact UTF-8 lexical records, source trivia,
+lexical diagnostics, reusable re-lexing checkpoints, and target-agnostic
+conditional source regions. Semantic, metadata, WIR, and front-end modules are
+introduced only in the segment where each gains a real implementation
+responsibility.
 
 During bootstrap, `camp-core` does not promise a stable native ABI. Native
 compatibility coverage is deferred until a public ABI is deliberately
