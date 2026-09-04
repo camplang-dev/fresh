@@ -45,6 +45,13 @@ These instructions apply to all work under `beta/`.
 - Use `rg`/`rg --files` first for searches and `apply_patch` for manual edits.
 - Preserve unrelated user changes and avoid destructive repository commands.
 - Run targeted tests while iterating, then every test required by the stage.
+- Write maintained behavioral tests as Camp `@test` declarations by default. A
+  test that runs outside the `@test` runner requires a written exception in its
+  owning README, plan, or evidence: name the external boundary, explain why an
+  `@test` cannot cover it, state its supported platform-neutral invocation (or
+  the required platform coverage), and give an owner plus removal or revisit
+  trigger. Do not add a platform-specific test script where a portable test
+  path is available.
 - Treat a required full-suite result as cumulative across the gated change. A
   downstream-only correction invalidates and reruns that module and its affected
   downstream tests, not already-passing upstream modules whose inputs did not

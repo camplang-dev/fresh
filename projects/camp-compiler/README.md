@@ -25,9 +25,9 @@ owning service/workspace/snapshot façade and finite memory policy. Syntax,
 semantic, metadata, WIR, and front-end modules are introduced only in the
 segment where each gains a real implementation responsibility.
 
-`modules/camp-core/tools/validate-camp-core-abi.sh` validates the generated C
-declaration view and the compiler's x86/x64 layout-model fixtures using the
-pinned bootstrap compiler.
+During bootstrap, `camp-core` does not promise a stable native ABI. Native
+compatibility coverage is deferred until a public ABI is deliberately
+versioned; module behavior is covered through Camp `@test` suites.
 
 ## Canonical allocator syntax
 

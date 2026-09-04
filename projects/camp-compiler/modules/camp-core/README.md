@@ -17,6 +17,6 @@ Run the focused module tests with the pinned bootstrap tool:
 "$CAMP_BOOTSTRAP_TOOL" test camp-core.campbuild
 ```
 
-Run `tools/validate-camp-core-abi.sh` from this directory to generate the
-native declaration view and compile the ABI fixture against both x86 and x64
-target models.
+The module deliberately does not freeze a native ABI during bootstrap. Its
+maintained coverage is the Camp `@test` suite; native compatibility testing is
+introduced only when a supported public ABI is deliberately versioned.
