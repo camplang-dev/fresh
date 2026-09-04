@@ -1,0 +1,490 @@
+namespace Camp;
+
+internal inline ulong SOURCE_HASH_OFFSET = 1469598103934665603;
+internal inline ulong SOURCE_HASH_PRIME = 1099511628211;
+inline uint SOURCE_STREAM_CHUNK_SIZE = 4096;
+
+uint sourceTextNextVersion = 1;
+
+internal struct SourcePiece
+{
+	SourceBuffer* buffer;
+	uint start;
+	uint length;
+	bool temporaryOwner;
+}
+
+internal escaped class SourceBuffer
+{
+	nuint referenceCount;
+	escaped byte[] storage;
+	uint length;
+	SourceContentId contentId;
+
+	SourceBuffer(escaped byte[] storage, uint length, SourceContentId contentId, within this.allocator)
+	{
+		this.referenceCount = 1;
+		this.storage = storage;
+		this.length = length;
+		this.contentId = contentId;
+	}
+
+	~SourceBuffer()
+	{
+		within (this.allocator) delete this.storage;
+	}
+
+	bool tryRetain()
+	{
+		nuint observed = this.referenceCount;
+		while (true)
+		{
+			if (observed == nuint.MAX)
+				return false;
+			nuint actual = atomicCompareExchange(&this.referenceCount, observed, observed + 1);
+			if (actual == observed)
+				return true;
+			observed = actual;
+		}
+		return false;
+	}
+
+	void release()
+	{
+		nuint observed = this.referenceCount;
+		while (observed != 0)
+		{
+			nuint actual = atomicCompareExchange(&this.referenceCount, observed, observed - 1);
+			if (actual == observed)
+			{
+				if (observed == 1)
+					within (this.allocator) delete this;
+				return;
+			}
+			observed = actual;
+		}
+	}
+
+	const byte[] bytes(uint start, uint length) => this.storage[start..start + length];
+}
+
+internal escaped class SourceTextCore
+{
+	nuint referenceCount;
+	escaped SourcePiece[] pieces;
+	uint pieceCount;
+	uint length;
+	SourceContentId contentId;
+	VersionStamp version;
+	escaped string path;
+	bool initialized;
+
+	SourceTextCore(
+		const SourcePiece[] sourcePieces,
+		uint pieceCount,
+		uint length,
+		SourceContentId contentId,
+		VersionStamp version,
+		escaped string path,
+		within this.allocator)
+	{
+		this.referenceCount = 1;
+		this.pieceCount = 0;
+		this.length = length;
+		this.contentId = contentId;
+		this.version = version;
+		this.path = path;
+		this.pieces = new SourcePiece[pieceCount];
+		if (pieceCount != 0 && this.pieces.elements == null)
+			return;
+		for (uint index = 0; index < pieceCount; index++)
+		{
+			if (!sourcePieces[index].buffer.tryRetain())
+			{
+				for (uint prior = 0; prior < index; prior++)
+					this.pieces[prior].buffer.release();
+				return;
+			}
+			this.pieces[index] = sourcePieces[index];
+		}
+		this.pieceCount = pieceCount;
+		this.initialized = true;
+	}
+
+	~SourceTextCore()
+	{
+		for (uint index = 0; index < this.pieceCount; index++)
+			this.pieces[index].buffer.release();
+		within (this.allocator)
+		{
+			delete this.pieces;
+			delete this.path;
+		}
+	}
+
+	bool tryRetain()
+	{
+		nuint observed = this.referenceCount;
+		while (true)
+		{
+			if (observed == nuint.MAX)
+				return false;
+			nuint actual = atomicCompareExchange(&this.referenceCount, observed, observed + 1);
+			if (actual == observed)
+				return true;
+			observed = actual;
+		}
+		return false;
+	}
+
+	void release()
+	{
+		nuint observed = this.referenceCount;
+		while (observed != 0)
+		{
+			nuint actual = atomicCompareExchange(&this.referenceCount, observed, observed - 1);
+			if (actual == observed)
+			{
+				if (observed == 1)
+					within (this.allocator) delete this;
+				return;
+			}
+			observed = actual;
+		}
+	}
+}
+
+/// Owns normalized immutable UTF-8 source text.
+/// @remarks Source text borrows no provider state. Its chunks remain valid
+/// until this owner is closed or deleted.
+export escaped class SourceText
+{
+	SourceTextCore* core;
+
+	SourceText(escaped SourceTextCore* core, within this.allocator)
+	{
+		this.core = core;
+	}
+
+	public ~SourceText()
+	{
+		this.close();
+	}
+
+	/// Releases this source-text façade deterministically.
+	public void close()
+	{
+		if (this.core == null)
+			return;
+		this.core.release();
+		this.core = null;
+	}
+
+	/// Returns this immutable text version, or zero after close.
+	public VersionStamp getVersion() => this.core == null ? (VersionStamp)0 : this.core.version;
+
+	/// Returns the normalized UTF-8 byte length, or zero after close.
+	public uint getLength() => this.core == null ? 0 : this.core.length;
+
+	/// Returns the normalized content identity, or zero after close.
+	public SourceContentId getContentId() => this.core == null ? (SourceContentId)0 : this.core.contentId;
+
+	/// Returns this text's normalized logical path.
+	/// @remarks The returned view expires with this source-text owner.
+	public string getPath() => this.core == null ? null : this.core.path;
+
+	/// Returns the backing slice containing [offset].
+	/// @remarks The returned identity and range let incremental clients retain
+	/// unchanged piece identities without exposing mutable backing storage.
+	public SourceTextSlice sliceAt(uint offset)
+	{
+		if (this.core == null || offset >= this.core.length)
+			return default;
+		uint logical = 0;
+		for (uint index = 0; index < this.core.pieceCount; index++)
+		{
+			SourcePiece piece = this.core.pieces[index];
+			if (offset < logical + piece.length)
+				return { piece.buffer.contentId, piece.start + offset - logical, logical + piece.length - offset };
+			logical += piece.length;
+		}
+		return default;
+	}
+
+	/// Copies normalized source bytes to caller-provided storage.
+	/// - destination: Receives complete source bytes when large enough.
+	/// - required: Returns the complete normalized byte count.
+/// @returns A buffer-too-small status without a partial copy when
+	/// [destination] is too small.
+	public OperationStatus copyText(byte[] destination, out uint required)
+	{
+		required = this.core == null ? 0 : this.core.length;
+		if (this.core == null)
+			return FAILED;
+		if (destination.length < this.core.length)
+			return BUFFER_TOO_SMALL;
+		uint destinationOffset = 0;
+		for (uint index = 0; index < this.core.pieceCount; index++)
+		{
+			SourcePiece piece = this.core.pieces[index];
+			const byte[] bytes = piece.buffer.bytes(piece.start, piece.length);
+			for (uint byteIndex = 0; byteIndex < piece.length; byteIndex++)
+				destination[destinationOffset + byteIndex] = bytes[byteIndex];
+			destinationOffset += piece.length;
+		}
+		return OK;
+	}
+
+	/// Streams normalized source bytes without materializing a combined buffer.
+	public OperationStatus writeTo(SourceTextSink* sink)
+	{
+		if (this.core == null || sink == null)
+			return FAILED;
+		for (uint pieceIndex = 0; pieceIndex < this.core.pieceCount; pieceIndex++)
+		{
+			SourcePiece piece = this.core.pieces[pieceIndex];
+			uint offset = 0;
+			while (offset < piece.length)
+			{
+				uint count = piece.length - offset;
+				if (count > SOURCE_STREAM_CHUNK_SIZE)
+					count = SOURCE_STREAM_CHUNK_SIZE;
+				if (!sink.write(piece.buffer.bytes(piece.start + offset, count)))
+					return FAILED;
+				offset += count;
+			}
+		}
+		return OK;
+	}
+
+	/// Applies ordered non-overlapping byte edits and returns new immutable text.
+	public SourceTextChangeResult withChanges(TextChange[] changes, within allocator)
+	{
+		return applySourceTextChanges(this.core, changes);
+	}
+
+	internal SourceTextCore* sourceCore() => this.core;
+}
+
+internal SourceDiagnostic makeSourceDiagnostic(SourceDiagnosticCode code, TextSpan span = default) => {
+	code,
+	ERROR,
+	span,
+};
+
+internal SourceContentId calculateSourceContentId(const byte[] bytes)
+{
+	ulong hash = SOURCE_HASH_OFFSET;
+	for (nuint index = 0; index < bytes.length; index++)
+	{
+		hash ^= (ulong)bytes[index];
+		hash *= SOURCE_HASH_PRIME;
+	}
+	return (SourceContentId)hash;
+}
+
+SourceContentId calculateSourceContentIdFromPieces(const SourcePiece[] pieces, uint pieceCount)
+{
+	ulong hash = SOURCE_HASH_OFFSET;
+	for (uint pieceIndex = 0; pieceIndex < pieceCount; pieceIndex++)
+	{
+		SourcePiece piece = pieces[pieceIndex];
+		const byte[] bytes = piece.buffer.bytes(piece.start, piece.length);
+		for (uint byteIndex = 0; byteIndex < piece.length; byteIndex++)
+		{
+			hash ^= (ulong)bytes[byteIndex];
+			hash *= SOURCE_HASH_PRIME;
+		}
+	}
+	return (SourceContentId)hash;
+}
+
+internal SourceTextCreateResult createSourceTextFromNormalized(
+	escaped string path,
+	escaped byte[] storage,
+	uint length,
+	within allocator)
+{
+	SourceContentId contentId = calculateSourceContentId(storage[..length]);
+	SourceBuffer* buffer = new SourceBuffer(storage, length, contentId);
+	if (buffer == null)
+	{
+		delete storage;
+		delete path;
+		return { FAILED, null, makeSourceDiagnostic(ALLOCATION_FAILED) };
+	}
+	fixed SourcePiece[1] initialPieces = default;
+	initialPieces[0] = { buffer, 0, length, false };
+	VersionStamp version = (VersionStamp)sourceTextNextVersion++;
+	SourceTextCore* core = new SourceTextCore(initialPieces, 1, length, contentId, version, path);
+	buffer.release();
+	if (core == null || !core.initialized)
+	{
+		if (core != null)
+			core.release();
+		return { FAILED, null, makeSourceDiagnostic(ALLOCATION_FAILED) };
+	}
+	SourceText* text = new SourceText(core);
+	if (text == null)
+	{
+		core.release();
+		return { FAILED, null, makeSourceDiagnostic(ALLOCATION_FAILED) };
+	}
+	return { OK, text, default };
+}
+
+internal SourceTextCreateResult cloneSourceText(SourceTextCore* core, within allocator)
+{
+	if (core == null || !core.tryRetain())
+		return { FAILED, null, makeSourceDiagnostic(ALLOCATION_FAILED) };
+	SourceText* text = new SourceText(core);
+	if (text == null)
+	{
+		core.release();
+		return { FAILED, null, makeSourceDiagnostic(ALLOCATION_FAILED) };
+	}
+	return { OK, text, default };
+}
+
+escaped string copySourcePath(const char[] text, within allocator)
+{
+	char[] copy = new char[text.length + 1];
+	if (copy.elements == null)
+		return null;
+	for (nuint index = 0; index < text.length; index++)
+		copy[index] = text[index];
+	copy[text.length] = '\0';
+	return (string)copy.elements;
+}
+
+SourceBuffer* createReplacementSourceBuffer(const byte[] bytes, within allocator)
+{
+	byte[] storage = new byte[bytes.length];
+	if (bytes.length != 0 && storage.elements == null)
+		return null;
+	for (nuint index = 0; index < bytes.length; index++)
+		storage[index] = bytes[index];
+	SourceBuffer* buffer = new SourceBuffer(
+		(escaped)storage,
+		(uint)bytes.length,
+		calculateSourceContentId(storage));
+	if (buffer == null)
+		delete storage;
+	return buffer;
+}
+
+uint appendExistingSourceRange(
+	SourceTextCore* core,
+	uint start,
+	uint length,
+	SourcePiece[] destination,
+	uint destinationCount)
+{
+	if (length == 0)
+		return destinationCount;
+	uint rangeEnd = start + length;
+	uint logical = 0;
+	for (uint pieceIndex = 0; pieceIndex < core.pieceCount; pieceIndex++)
+	{
+		SourcePiece piece = core.pieces[pieceIndex];
+		uint pieceEnd = logical + piece.length;
+		if (pieceEnd <= start)
+		{
+			logical = pieceEnd;
+			continue;
+		}
+		if (logical >= rangeEnd)
+			return destinationCount;
+		uint from = start > logical ? start - logical : 0;
+		uint to = rangeEnd < pieceEnd ? rangeEnd - logical : piece.length;
+		if (from < to)
+			destination[destinationCount++] = { piece.buffer, piece.start + from, to - from, false };
+		logical = pieceEnd;
+	}
+	return destinationCount;
+}
+
+void releaseTemporaryPieceBuffers(SourcePiece[] pieces, uint count)
+{
+	for (uint index = 0; index < count; index++)
+		if (pieces[index].temporaryOwner)
+			pieces[index].buffer.release();
+}
+
+internal SourceTextChangeResult applySourceTextChanges(
+	SourceTextCore* core,
+	TextChange[] changes,
+	within allocator)
+{
+	if (core == null)
+		return { FAILED, null, makeSourceDiagnostic(ALLOCATION_FAILED) };
+	if (changes.length > uint.MAX / 2 || core.pieceCount > uint.MAX - (uint)changes.length * 2)
+		return { RESOURCE_LIMIT, null, makeSourceDiagnostic(INVALID_EDIT_RANGE) };
+	uint capacity = core.pieceCount + (uint)changes.length * 2;
+	SourcePiece[] pieces = new SourcePiece[capacity];
+	if (capacity != 0 && pieces.elements == null)
+		return { FAILED, null, makeSourceDiagnostic(ALLOCATION_FAILED) };
+	uint priorEnd = 0;
+	uint outputCount = 0;
+	uint newLength = core.length;
+	for (nuint changeIndex = 0; changeIndex < changes.length; changeIndex++)
+	{
+		TextChange change = changes[changeIndex];
+		if (change.span.start < priorEnd || change.span.start > core.length ||
+			change.span.length > core.length - change.span.start ||
+			change.replacement.length > uint.MAX ||
+			change.replacement.length > uint.MAX - (newLength - change.span.length))
+		{
+			releaseTemporaryPieceBuffers(pieces, outputCount);
+			delete pieces;
+			return { INVALID_ARGUMENT, null, makeSourceDiagnostic(INVALID_EDIT_RANGE, change.span) };
+		}
+		outputCount = appendExistingSourceRange(core, priorEnd, change.span.start - priorEnd, pieces, outputCount);
+		if (change.replacement.length != 0)
+		{
+			SourceBuffer* replacement = createReplacementSourceBuffer(change.replacement);
+			if (replacement == null)
+			{
+				releaseTemporaryPieceBuffers(pieces, outputCount);
+				delete pieces;
+				return { FAILED, null, makeSourceDiagnostic(ALLOCATION_FAILED) };
+			}
+			pieces[outputCount++] = { replacement, 0, (uint)change.replacement.length, true };
+		}
+		newLength = newLength - change.span.length + (uint)change.replacement.length;
+		priorEnd = change.span.start + change.span.length;
+	}
+	outputCount = appendExistingSourceRange(core, priorEnd, core.length - priorEnd, pieces, outputCount);
+
+	string path = copySourcePath(core.path);
+	if (path == null)
+	{
+		releaseTemporaryPieceBuffers(pieces, outputCount);
+		delete pieces;
+		return { FAILED, null, makeSourceDiagnostic(ALLOCATION_FAILED) };
+	}
+	SourceContentId contentId = calculateSourceContentIdFromPieces(pieces, outputCount);
+	VersionStamp version = (VersionStamp)sourceTextNextVersion++;
+	SourceTextCore* nextCore = new SourceTextCore(
+		pieces,
+		outputCount,
+		newLength,
+		contentId,
+		version,
+		path);
+	releaseTemporaryPieceBuffers(pieces, outputCount);
+	delete pieces;
+	if (nextCore == null || !nextCore.initialized)
+	{
+		if (nextCore != null)
+			nextCore.release();
+		return { FAILED, null, makeSourceDiagnostic(ALLOCATION_FAILED) };
+	}
+	SourceText* text = new SourceText(nextCore);
+	if (text == null)
+	{
+		nextCore.release();
+		return { FAILED, null, makeSourceDiagnostic(ALLOCATION_FAILED) };
+	}
+	return { OK, text, default };
+}

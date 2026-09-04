@@ -1,0 +1,170 @@
+requires (TEST_MODULE);
+
+namespace Camp;
+
+SourceText* createTestSourceText(const byte[] bytes, within allocator, thrown Assertion*)
+{
+	MemorySourceProviderCreateResult provider = MemorySourceProvider.fromMemory("memory/source.camp", bytes);
+	assert(provider.succeeded());
+	SourceReadResult read = provider.provider.read();
+	assert(read.succeeded());
+	delete provider.provider;
+	return read.text;
+}
+
+@test
+void sourceTextRejectsInvalidOrderedEditRanges(within Allocator* allocator, thrown Assertion*)
+{
+	fixed byte[6] bytes = [ 97, 98, 99, 100, 101, 102 ];
+	SourceText* text = createTestSourceText(bytes);
+	fixed byte[1] replacement = [ 88 ];
+	fixed TextChange[2] unordered = [
+		{ { 4, 1 }, replacement },
+		{ { 2, 1 }, replacement },
+	];
+	SourceTextChangeResult result = text.withChanges(unordered[..]);
+	assert(result.status == INVALID_ARGUMENT);
+	assert(result.text == null);
+	assert(result.diagnostic.code == SourceDiagnosticCode.INVALID_EDIT_RANGE);
+	assert(result.diagnostic.span.start == 2);
+	assert(result.diagnostic.span.length == 1);
+	delete text;
+}
+
+@test
+void sourceTextAppliesRandomOrderedEditsWithoutMutatingOlderText(within Allocator* allocator, thrown Assertion*)
+{
+	fixed byte[64] expected = default;
+	uint expectedLength = 32;
+	for (uint index = 0; index < expectedLength; index++)
+		expected[index] = (byte)('a' + (index % 26));
+	SourceText* text = createTestSourceText(expected[..expectedLength]);
+	uint seed = 0x4d595df4;
+	for (uint iteration = 0; iteration < 48; iteration++)
+	{
+		seed = seed * 1664525 + 1013904223;
+		uint start = seed % (expectedLength + 1);
+		uint removed = start < expectedLength && ((seed >> 8) & 1) != 0 ? 1 : 0;
+		byte replacementByte = (byte)('A' + (iteration % 26));
+		fixed byte[1] replacement = [ replacementByte ];
+		fixed TextChange[1] change = [ { { start, removed }, replacement } ];
+		SourceTextChangeResult changed = text.withChanges(change[..]);
+		assert(changed.succeeded());
+		if (removed == 0)
+			for (uint move = expectedLength; move > start; move--)
+				expected[move] = expected[move - 1];
+		expected[start] = replacementByte;
+		expectedLength = expectedLength - removed + 1;
+		fixed byte[64] copied = default;
+		uint required = 0;
+		assert(changed.text.copyText(copied, out required) == OK);
+		assert(required == expectedLength);
+		for (uint verify = 0; verify < expectedLength; verify++)
+			assert(copied[verify] == expected[verify]);
+		delete text;
+		text = changed.text;
+	}
+	delete text;
+}
+
+inline nuint SOURCE_EDIT_PEAK_ALLOCATION_LIMIT = 64 * 1024;
+
+nuint sourceEditRequestedBytes;
+
+void* sourceEditTrackingAlloc(Allocator* allocator, nuint size)
+{
+	sourceEditRequestedBytes += size;
+	return malloc(size);
+}
+
+void* sourceEditTrackingRealloc(Allocator* allocator, void* pointer, nuint size)
+{
+	sourceEditRequestedBytes += size;
+	return realloc(pointer, size);
+}
+
+void sourceEditTrackingFree(Allocator* allocator, void* pointer)
+{
+	free(pointer);
+}
+
+Allocator SourceEditTrackingAllocator = {
+	.alloc = sourceEditTrackingAlloc,
+	.realloc = sourceEditTrackingRealloc,
+	.free = sourceEditTrackingFree,
+};
+
+@test
+void sourceTextEditsTenMegabytesWithoutASecondWholeFileAllocation(within Allocator* allocator, thrown Assertion*)
+{
+	byte[] raw = new byte[10 * 1024 * 1024] finally delete;
+	for (nuint index = 0; index < raw.length; index++)
+		raw[index] = (byte)'a';
+	MemorySourceProviderCreateResult provider = within (&SourceEditTrackingAllocator)
+		MemorySourceProvider.fromMemory("large/source.camp", raw);
+	assert(provider.succeeded());
+	SourceReadResult read = within (&SourceEditTrackingAllocator) provider.provider.read();
+	assert(read.succeeded());
+	SourceTextSlice prefixBefore = read.text.sliceAt(0);
+	SourceTextSlice suffixBefore = read.text.sliceAt(7 * 1024 * 1024);
+	fixed byte[10] replacement = [
+		(byte)'Z', (byte)'Z', (byte)'Z', (byte)'Z', (byte)'Z',
+		(byte)'Z', (byte)'Z', (byte)'Z', (byte)'Z', (byte)'Z',
+	];
+	fixed TextChange[1] changes = [ { { 5 * 1024 * 1024, 10 }, replacement } ];
+	sourceEditRequestedBytes = 0;
+	SourceTextChangeResult changed = within (&SourceEditTrackingAllocator) read.text.withChanges(changes[..]);
+	assert(changed.succeeded());
+	assert(sourceEditRequestedBytes < SOURCE_EDIT_PEAK_ALLOCATION_LIMIT);
+	SourceTextSlice prefixAfter = changed.text.sliceAt(0);
+	SourceTextSlice suffixAfter = changed.text.sliceAt(7 * 1024 * 1024);
+	assert(prefixBefore.backingContent == prefixAfter.backingContent);
+	assert(prefixBefore.start == prefixAfter.start);
+	assert(suffixBefore.backingContent == suffixAfter.backingContent);
+	assert(suffixBefore.start == suffixAfter.start);
+	assert(read.text.getContentId() != changed.text.getContentId());
+	within (&SourceEditTrackingAllocator) delete changed.text;
+	within (&SourceEditTrackingAllocator) delete read.text;
+	within (&SourceEditTrackingAllocator) delete provider.provider;
+}
+
+escaped sealed class CountingSourceTextSink: SourceTextSink
+{
+	nuint total;
+	nuint largest;
+	ulong hash;
+
+	CountingSourceTextSink()
+	{
+		this.hash = SOURCE_HASH_OFFSET;
+	}
+
+	override bool write(const byte[] bytes)
+	{
+		if (bytes.length > this.largest)
+			this.largest = bytes.length;
+		for (nuint index = 0; index < bytes.length; index++)
+		{
+			this.hash ^= (ulong)bytes[index];
+			this.hash *= SOURCE_HASH_PRIME;
+		}
+		this.total += bytes.length;
+		return true;
+	}
+}
+
+@test
+void sourceTextStreamsLargeExtractionInBoundedBorrowedChunks(within Allocator* allocator, thrown Assertion*)
+{
+	byte[] bytes = new byte[1024 * 1024] finally delete;
+	for (nuint index = 0; index < bytes.length; index++)
+		bytes[index] = (byte)('a' + (index % 26));
+	SourceText* text = createTestSourceText(bytes);
+	CountingSourceTextSink* sink = new CountingSourceTextSink();
+	assert(text.writeTo(sink) == OK);
+	assert(sink.total == bytes.length);
+	assert(sink.largest <= 4096);
+	assert((SourceContentId)sink.hash == text.getContentId());
+	delete sink;
+	delete text;
+}
