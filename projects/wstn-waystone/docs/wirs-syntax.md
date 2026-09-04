@@ -314,10 +314,9 @@ ASCII (including escaped NUL/control characters) and `BYTE` for arbitrary bytes.
 `INIT size { ... }` is an offset-based byte initializer. Each `offset:` fragment
 contains an ordinary byte literal (`"..."`, `BYTE { ... }`, or `ZERO count`) and
 fragments are separated by `|`; semicolon remains the WIRS comment marker.
-Fragments are written in strictly non-overlapping increasing offset order.
-Unspecified bytes are zero-filled, and a fragment must fit within `size`. This
-makes zero-fill and overlap errors explicit while preserving the exact final byte
-sequence in WIR.
+Unspecified bytes are zero-filled. A fragment must fit within `size`, and two
+fragments may not initialize the same byte. This makes zero-fill and overlap
+errors explicit while preserving the exact final byte sequence in WIR.
 
 `GLOBAL` declares mutable module storage. Its optional initializer names an
 earlier WIR constant expression; omitted initialization is zero storage.
