@@ -9,3 +9,9 @@ does not search the host filesystem or resolve packages, so every source and
 direct project reference is validated against that universe before graph
 construction. Syntax, target resolution, and package loading remain later-stage
 responsibilities.
+
+The same `ext-argparser`-backed directive parser recognizes command arguments,
+`.campbuild` lines, and source-directive adapters. `-d` declares a symbolic
+module flag/default; `-c` configures an already declared flag. The resolver
+retains formulas, scope, documentation, and provenance without mutating
+imported Waystone facts.

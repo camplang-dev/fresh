@@ -10,6 +10,10 @@ deleted.
 valid only while that snapshot façade remains alive and open. Callers retain
 the snapshot, rather than a raw view, when bytes must outlive the current call.
 
+Each service creates and owns one frozen target catalog. Workspaces and
+snapshots retain that service root, so a published snapshot keeps its target
+vocabulary and catalog fingerprint after the service façade is deleted.
+
 All configured memory budgets are finite. Zero selects the selected profile's
 conservative default. Allocation failure, invalid source, and resource limits
 are routine status/diagnostic results in this initial API; B5.2 documents no

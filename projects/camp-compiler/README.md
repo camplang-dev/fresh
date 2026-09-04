@@ -17,10 +17,14 @@ executable only; it is never a source or package dependency.
 
 The `camp-core` module provides stable IDs, source spans/locations, shared
 statuses, service profiles, and exported API conventions. `camp-build` parses
-closed beta `.campbuild` document sets into deterministic module graphs.
+closed beta `.campbuild` document sets into deterministic module graphs and
+resolves symbolic `-d`/`-c` configuration formulas. `camp-target-waystone`
+contains the opaque Waystone boundary, while `camp-target` exposes the
+compiler-owned read-only target catalog façade.
 `camp-workspace` provides normalized immutable source text, source providers,
 ordered edits, and streaming extraction. `camp-service` provides the initial
-owning service/workspace/snapshot façade and finite memory policy. Syntax,
+owning service/workspace/snapshot façade, frozen target root, and finite memory
+policy. Syntax,
 semantic, metadata, WIR, and front-end modules are introduced only in the
 segment where each gains a real implementation responsibility.
 
