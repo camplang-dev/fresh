@@ -96,6 +96,11 @@ These instructions apply to all work under `beta/`.
   active stage approves one.
 - Begin every maintained `tests/*.camp` source included by a `.campbuild` with
   the file-level requirement `requires (TEST_MODULE);`.
+- Treat file-private visibility (no modifier) as the default. `internal` is a
+  deliberate same-module API: use it only after identifying a consumer in
+  another source file, including a maintained test. Keep helpers with their
+  callers whenever that preserves file-private visibility. Treat `public` and
+  `export` as consumer and ABI design choices, never convenience modifiers.
 - Use the canonical flat namespaces and project/module/source naming rules.
 - Treat every `.campbuild` as a module boundary. Reference another beta module
   through its `.campbuild` with `--project-reference <path>:static`; do not add

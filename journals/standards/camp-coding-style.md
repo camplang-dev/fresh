@@ -246,6 +246,19 @@ Use the narrowest visibility that works:
 - `public` for the Camp consumer surface; and
 - `export` only for declarations that cross the external ABI boundary.
 
+File-private visibility is the normal implementation default, not a fallback.
+Do not mark a declaration `internal` speculatively or merely to avoid deciding
+where a helper belongs. Before adding `internal`, identify its maintained
+consumer in another source file (a test is a valid consumer). If a helper has no
+such consumer, leave it unmodified; if its only consumers are a small local
+feature, move it beside them when that makes it file-private. Apply the same
+rule to members: an `internal` member is a same-module protocol, whereas a
+file-private member is implementation detail of its source file.
+
+Choose `public` only for the intended Camp-facing surface of the module, and
+choose `export` only when that surface must be visible through the external ABI.
+Neither modifier substitutes for an internal implementation seam.
+
 Camp compiler APIs are authored once as direct exported Camp declarations.
 Do not create a separately designed C API. Do not use an export projection or
 `@symbol` merely to restate the natural exported name of a Camp-owned type or
@@ -553,6 +566,8 @@ Before committing new Camp code, verify:
 - naming, formatting, and declaration order follow this guide;
 - every called API exists in current documentation, metadata, or source;
 - visibility is no broader than necessary;
+- every `internal` declaration has an identified cross-file consumer, and
+  helpers remain file-private when co-location makes that possible;
 - every public/exported declaration has a concise summary and appropriate
   remarks, parameter entries, return documentation, and square-bracket code
   references;
