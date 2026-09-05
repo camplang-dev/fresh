@@ -1,0 +1,692 @@
+namespace Camp;
+
+/// Binds parsed module declarations and source type forms into [types].
+/// @remarks Inputs and the symbol index are borrowed for this call. Binding is
+/// deterministic in symbol-ID order and reports the exact source span that
+/// produced the first invalid type.
+public SemanticTypeBindResult bindSemanticTypes(
+	SemanticTypeSystem* types,
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	ResolvedTarget* target = null)
+{
+	if (types == null || symbols == null)
+		return { OperationStatus.INVALID_ARGUMENT,
+			{ SemanticDiagnosticCode.INVALID_TYPE } };
+	for (uint index = 0; index < symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor symbol = symbols.getSymbol(index);
+		if (!semanticSourceDeclaresType(symbol.kind))
+			continue;
+		SyntaxTree* tree = semanticSourceTree(inputs, symbol.document);
+		SyntaxNodeDescriptor node = semanticSourceNode(tree, symbol.span,
+			symbol.kind == SymbolKind.ALIAS ? SyntaxNodeKind.ALIAS_DECLARATION
+				: SyntaxNodeKind.TYPE_DECLARATION);
+		bool fixedStorage = semanticNodeHasDirectToken(tree, node, "fixed");
+		bool escapedStorage = semanticNodeHasDirectToken(tree, node, "escaped");
+		SemanticTypeId enumUnderlying = (SemanticTypeId)0;
+		if (symbol.kind == SymbolKind.ENUM)
+			enumUnderlying = semanticEnumUnderlying(types, tree, node, symbol.nameSpan);
+		SemanticTypeCreateResult declared = types.declareSymbol(
+			symbol, fixedStorage, escapedStorage, enumUnderlying);
+		if (!declared.succeeded())
+			return semanticSourceFailure(declared.diagnostic, symbol.document, symbol.span);
+	}
+	for (uint parameterIndex = 0; parameterIndex < symbols.getSymbolCount(); parameterIndex++)
+	{
+		SymbolDescriptor parameter = symbols.getSymbol(parameterIndex);
+		if (parameter.kind != SymbolKind.GENERIC_PARAMETER)
+			continue;
+		SemanticTypeId owner = types.findBySymbol(parameter.owner);
+		if (owner.isNone())
+			continue;
+		SyntaxTree* tree = semanticSourceTree(inputs, parameter.document);
+		SyntaxNodeDescriptor node = semanticSourceNode(tree, parameter.span,
+			SyntaxNodeKind.GENERIC_PARAMETER);
+		SemanticGenericConstraint constraint = semanticGenericConstraint(tree, node);
+		SemanticTypeCreateResult added = types.addGenericParameter(owner, parameter.name, constraint);
+		if (!added.succeeded())
+			return semanticSourceFailure(added.diagnostic, parameter.document, parameter.span);
+	}
+	for (uint bindingIndex = 0; bindingIndex < symbols.getSymbolCount(); bindingIndex++)
+	{
+		SymbolDescriptor symbol = symbols.getSymbol(bindingIndex);
+		SyntaxTree* tree = semanticSourceTree(inputs, symbol.document);
+		if (tree == null)
+			return semanticSourceFailure({ SemanticDiagnosticCode.INVALID_TYPE },
+				symbol.document, symbol.span);
+		if (symbol.kind == SymbolKind.ALIAS)
+		{
+			SemanticTypeBindResult aliasResult = semanticBindAlias(types, symbols, tree, symbol, target);
+			if (!aliasResult.succeeded())
+				return aliasResult;
+		}
+		else if (symbol.kind == SymbolKind.MEMBER)
+		{
+			SemanticTypeBindResult memberResult = semanticBindField(types, symbols, tree, symbol, target);
+			if (!memberResult.succeeded())
+				return memberResult;
+		}
+	}
+	for (uint relationIndex = 0; relationIndex < symbols.getSymbolCount(); relationIndex++)
+	{
+		SymbolDescriptor symbol = symbols.getSymbol(relationIndex);
+		if (symbol.kind != SymbolKind.STRUCT && symbol.kind != SymbolKind.CLASS)
+			continue;
+		SemanticTypeId concrete = types.findBySymbol(symbol.id);
+		SyntaxTree* tree = semanticSourceTree(inputs, symbol.document);
+		SyntaxNodeDescriptor declaration = semanticSourceNode(tree, symbol.span,
+			SyntaxNodeKind.TYPE_DECLARATION);
+		SyntaxNodeDescriptor list = semanticDirectNode(tree, declaration,
+			SyntaxNodeKind.UNDERLYING_TYPE_LIST, 0);
+		if ((uint)list.id == 0)
+			continue;
+		for (uint ordinal = 0; ordinal < list.childCount; ordinal++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (!tree.getChild(list.id, ordinal, out child) || child.kind != SyntaxChildKind.NODE
+				|| !semanticSyntaxIsType(child.node.kind))
+				continue;
+			SemanticTypeCreateResult bound = semanticBindTypeNode(
+				types, symbols, tree, child.node, symbol.owner, symbol.document, target, 0);
+			if (!bound.succeeded())
+				return semanticSourceFailure(bound.diagnostic, symbol.document, child.node.span);
+			if (types.getType(bound.type).kind == SemanticTypeKind.INTERFACE)
+				types.addInterfaceImplementation(concrete, bound.type);
+		}
+	}
+	return { OperationStatus.OK };
+}
+
+SemanticTypeBindResult semanticBindField(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SymbolDescriptor symbol,
+	ResolvedTarget* target)
+{
+	SemanticTypeId owner = types.findBySymbol(symbol.owner);
+	SemanticTypeKind ownerKind = types.getType(owner).kind;
+	if (ownerKind != SemanticTypeKind.STRUCT && ownerKind != SemanticTypeKind.CLASS)
+		return { OperationStatus.OK };
+	SyntaxNodeDescriptor member = semanticSourceNode(tree, symbol.span,
+		SyntaxNodeKind.MEMBER_DECLARATION);
+	if ((uint)member.id == 0 || (uint)semanticDirectNode(tree, member,
+		SyntaxNodeKind.PARAMETER_LIST, 0).id != 0)
+		return { OperationStatus.OK };
+	SyntaxNodeDescriptor typeNode = semanticFirstTypeNode(tree, member);
+	if ((uint)typeNode.id == 0)
+		return { OperationStatus.OK };
+	SemanticTypeCreateResult fieldType = semanticBindTypeNode(
+		types, symbols, tree, typeNode, symbol.owner, symbol.document, target, 0);
+	if (!fieldType.succeeded())
+		return semanticSourceFailure(fieldType.diagnostic, symbol.document, typeNode.span);
+	fixed char[SEMANTIC_TYPE_NAME_CAPACITY] leading = default;
+	uint leadingLength = semanticFirstTokenText(tree, member, leading);
+	if (leadingLength != 0 && leading[0] == '_')
+	{
+		SemanticTypeDescriptor pointerType = types.getType(fieldType.type);
+		if (pointerType.kind != SemanticTypeKind.POINTER)
+			return semanticSourceFailure({ SemanticDiagnosticCode.INVALID_TYPE_SPEC, fieldType.type },
+				symbol.document, member.span);
+		SemanticTypeId pointee = pointerType.relatedType;
+		SemanticTypeQualifier qualifiers = pointerType.qualifiers;
+		SemanticTypeDescriptor pointeeType = types.getType(pointee);
+		if (pointeeType.kind == SemanticTypeKind.QUALIFIED)
+		{
+			pointee = pointeeType.relatedType;
+			qualifiers = pointeeType.qualifiers;
+		}
+		SemanticTypeCreateResult specified = types.pointer(pointee,
+			qualifiers, leading[..leadingLength], target);
+		if (!specified.succeeded())
+			return semanticSourceFailure(specified.diagnostic, symbol.document, member.span);
+		fieldType = specified;
+	}
+	fixed char[SEMANTIC_TYPE_NAME_CAPACITY] requirement = default;
+	uint requirementLength = semanticSourceRequirement(tree, member, requirement);
+	OperationStatus added = types.addFieldCore(owner, symbol.name, fieldType.type,
+		requirement[..requirementLength]);
+	if (added != OperationStatus.OK)
+		return semanticSourceFailure({ SemanticDiagnosticCode.INVALID_TYPE, fieldType.type },
+			symbol.document, member.span);
+	return { OperationStatus.OK };
+}
+
+SemanticTypeBindResult semanticBindAlias(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SymbolDescriptor symbol,
+	ResolvedTarget* target)
+{
+	SemanticTypeId aliasType = types.findBySymbol(symbol.id);
+	SyntaxNodeDescriptor declaration = semanticSourceNode(tree, symbol.span,
+		SyntaxNodeKind.ALIAS_DECLARATION);
+	for (uint ordinal = 0; ordinal < declaration.childCount; ordinal++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(declaration.id, ordinal, out child)
+			|| child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.ALIAS_TARGET_CANDIDATE)
+			continue;
+		SyntaxNodeDescriptor targetNode = semanticFirstTypeNode(tree, child.node);
+		SemanticTypeCreateResult bound = semanticBindTypeNode(
+			types, symbols, tree, targetNode, symbol.owner, symbol.document, target, 0);
+		if (!bound.succeeded())
+			return semanticSourceFailure(bound.diagnostic, symbol.document, targetNode.span);
+		fixed char[SEMANTIC_TYPE_NAME_CAPACITY] requirement = default;
+		uint requirementLength = semanticConfiguredRequirement(tree, child.node, requirement);
+		if (types.addAliasChoice(aliasType, bound.type, requirement[..requirementLength])
+			!= OperationStatus.OK)
+			return semanticSourceFailure({ SemanticDiagnosticCode.INVALID_TYPE, aliasType },
+				symbol.document, child.node.span);
+	}
+	return { OperationStatus.OK };
+}
+
+SemanticTypeCreateResult semanticBindTypeNode(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	SymbolId owner,
+	DocumentId document,
+	ResolvedTarget* target,
+	uint depth)
+{
+	if (depth >= 64 || (uint)node.id == 0)
+		return semanticTypeFailure(SemanticDiagnosticCode.INVALID_TYPE, default);
+	if (node.kind == SyntaxNodeKind.QUALIFIED_NAME_TYPE
+		|| node.kind == SyntaxNodeKind.QUALIFIED_NAME)
+		return semanticBindNamedType(types, symbols, tree, node, owner, document);
+	if (node.kind == SyntaxNodeKind.POINTER_TYPE)
+	{
+		SyntaxNodeDescriptor childNode = semanticFirstTypeNode(tree, node);
+		if (childNode.kind == SyntaxNodeKind.TARGET_SPEC_TYPE)
+		{
+			SemanticTypeCreateResult specified = semanticBindChildType(
+				types, symbols, tree, childNode, owner, document, target, depth + 1);
+			if (!specified.succeeded())
+				return specified;
+			SemanticTypeDescriptor specifiedType = types.getType(specified.type);
+			SemanticTypeQualifier qualifiers = SemanticTypeQualifier.NONE;
+			SemanticTypeId pointee = specified.type;
+			if (specifiedType.kind == SemanticTypeKind.QUALIFIED)
+			{
+				qualifiers = specifiedType.qualifiers;
+				pointee = specifiedType.relatedType;
+			}
+			fixed char[SEMANTIC_TYPE_NAME_CAPACITY] spec = default;
+			uint length = semanticFirstTokenText(tree, childNode, spec);
+			return types.pointer(pointee, qualifiers, spec[..length], target);
+		}
+		SemanticTypeCreateResult related = semanticBindChildType(
+			types, symbols, tree, node, owner, document, target, depth);
+		return related.succeeded() ? types.pointer(related.type) : related;
+	}
+	if (node.kind == SyntaxNodeKind.ARRAY_TYPE)
+	{
+		SemanticTypeCreateResult related = semanticBindChildType(
+			types, symbols, tree, node, owner, document, target, depth);
+		if (!related.succeeded())
+			return related;
+		uint count = semanticArrayCount(tree, node);
+		return count == 0 ? types.array(related.type) : types.fixedArray(related.type, count);
+	}
+	if (node.kind == SyntaxNodeKind.DECLARATOR_TYPE)
+	{
+		SemanticTypeCreateResult related = semanticBindChildType(
+			types, symbols, tree, node, owner, document, target, depth);
+		if (!related.succeeded())
+			return related;
+		SemanticTypeQualifier qualifiers = SemanticTypeQualifier.NONE;
+		SyntaxNodeDescriptor declarator = semanticDirectNode(tree, node,
+			SyntaxNodeKind.TYPE_DECLARATOR, 0);
+		if (semanticNodeHasToken(tree, declarator, "const"))
+			qualifiers = (SemanticTypeQualifier)((uint)qualifiers | (uint)SemanticTypeQualifier.CONST);
+		if (semanticNodeHasToken(tree, declarator, "volatile"))
+			qualifiers = (SemanticTypeQualifier)((uint)qualifiers | (uint)SemanticTypeQualifier.VOLATILE);
+		return qualifiers == SemanticTypeQualifier.NONE ? related : types.qualify(related.type, qualifiers);
+	}
+	if (node.kind == SyntaxNodeKind.GENERIC_TYPE)
+	{
+		SyntaxNodeDescriptor definitionNode = semanticFirstTypeNode(tree, node);
+		SemanticTypeCreateResult definition = semanticBindTypeNode(
+			types, symbols, tree, definitionNode, owner, document, target, depth + 1);
+		if (!definition.succeeded())
+			return definition;
+		fixed SemanticTypeId[32] arguments = default;
+		uint count = 0;
+		SyntaxNodeDescriptor list = semanticDirectNode(tree, node, SyntaxNodeKind.TYPE_LIST, 0);
+		for (uint ordinal = 0; ordinal < list.childCount && count < arguments.length; ordinal++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (!tree.getChild(list.id, ordinal, out child) || child.kind != SyntaxChildKind.NODE
+				|| !semanticSyntaxIsType(child.node.kind))
+				continue;
+			SemanticTypeCreateResult argument = semanticBindTypeNode(
+				types, symbols, tree, child.node, owner, document, target, depth + 1);
+			if (!argument.succeeded())
+				return argument;
+			arguments[count++] = argument.type;
+		}
+		return types.genericInstance(definition.type, arguments[..count], target);
+	}
+	if (node.kind == SyntaxNodeKind.CALLABLE_TYPE)
+	{
+		SyntaxNodeDescriptor resultNode = semanticFirstTypeNode(tree, node);
+		SemanticTypeCreateResult result = semanticBindTypeNode(
+			types, symbols, tree, resultNode, owner, document, target, depth + 1);
+		if (!result.succeeded())
+			return result;
+		fixed SemanticTypeId[32] parameters = default;
+		uint count = 0;
+		SyntaxNodeDescriptor list = semanticDirectNode(tree, node, SyntaxNodeKind.PARAMETER_LIST, 0);
+		semanticBindParameterTypes(types, symbols, tree, list, owner, document,
+			target, parameters[..], &count, depth + 1);
+		return types.function(result.type, parameters[..count]);
+	}
+	if (node.kind == SyntaxNodeKind.TARGET_SPEC_TYPE)
+	{
+		SemanticTypeCreateResult related = semanticBindChildType(
+			types, symbols, tree, node, owner, document, target, depth);
+		if (!related.succeeded())
+			return related;
+		SemanticTypeDescriptor value = types.getType(related.type);
+		if (value.kind != SemanticTypeKind.POINTER)
+			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_TYPE_SPEC, related.type);
+		fixed char[SEMANTIC_TYPE_NAME_CAPACITY] spec = default;
+		uint length = semanticFirstTokenText(tree, node, spec);
+		return types.pointer(value.relatedType, value.qualifiers, spec[..length], target);
+	}
+	return semanticTypeFailure(SemanticDiagnosticCode.INVALID_TYPE, default);
+}
+
+void semanticBindParameterTypes(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor list,
+	SymbolId owner,
+	DocumentId document,
+	ResolvedTarget* target,
+	SemanticTypeId[] parameters,
+	uint* count,
+	uint depth)
+{
+	for (uint ordinal = 0; ordinal < list.childCount && *count < parameters.length; ordinal++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(list.id, ordinal, out child) || child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.VALUE_PARAMETER)
+			continue;
+		SyntaxNodeDescriptor typeNode = semanticFirstTypeNode(tree, child.node);
+		SemanticTypeCreateResult bound = semanticBindTypeNode(
+			types, symbols, tree, typeNode, owner, document, target, depth);
+		if (bound.succeeded())
+			parameters[(*count)++] = bound.type;
+	}
+}
+
+SemanticTypeCreateResult semanticBindChildType(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	SymbolId owner,
+	DocumentId document,
+	ResolvedTarget* target,
+	uint depth)
+{
+	return semanticBindTypeNode(types, symbols, tree, semanticFirstTypeNode(tree, node),
+		owner, document, target, depth + 1);
+}
+
+SemanticTypeCreateResult semanticBindNamedType(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	SymbolId owner,
+	DocumentId document)
+{
+	fixed char[SEMANTIC_TYPE_NAME_CAPACITY] name = default;
+	uint length = semanticLastIdentifierText(tree, node, name);
+	SemanticTypeId builtIn = semanticBuiltInNamed(types, name[..length]);
+	if (!builtIn.isNone())
+		return { OperationStatus.OK, builtIn };
+	SymbolId scope = owner;
+	while (true)
+	{
+		SymbolLookupResult found = symbols.lookup(scope, name[..length], document);
+		if (found.succeeded())
+		{
+			SemanticTypeId type = types.findBySymbol(found.symbol.id);
+			if (!type.isNone())
+				return { OperationStatus.OK, type };
+			if (found.symbol.kind == SymbolKind.GENERIC_PARAMETER)
+			{
+				SemanticTypeId ownerType = types.findBySymbol(found.symbol.owner);
+				for (uint typeIndex = 0; typeIndex < types.getTypeCount(); typeIndex++)
+				{
+					SemanticTypeDescriptor candidate = types.getType((SemanticTypeId)(typeIndex + 1));
+					if (candidate.kind == SemanticTypeKind.GENERIC_PARAMETER
+						&& candidate.relatedType == ownerType
+						&& semanticTextEquals(candidate.name(), name[..length]))
+						return { OperationStatus.OK, candidate.id };
+				}
+			}
+		}
+		if ((uint)scope == 0)
+			break;
+		SymbolDescriptor parent = semanticSymbolById(symbols, scope);
+		scope = parent.owner;
+	}
+	return semanticTypeFailure(SemanticDiagnosticCode.INVALID_TYPE, default);
+}
+
+SemanticTypeId semanticBuiltInNamed(SemanticTypeSystem* types, const char[] name)
+{
+	if (semanticTextEquals(name, "void")) return types.getVoid();
+	for (uint index = 0; index < types.getTypeCount(); index++)
+	{
+		SemanticTypeDescriptor candidate = types.getType((SemanticTypeId)(index + 1));
+		if (candidate.kind == SemanticTypeKind.PRIMITIVE && semanticTextEquals(candidate.name(), name))
+			return candidate.id;
+	}
+	return (SemanticTypeId)0;
+}
+
+SemanticTypeId semanticEnumUnderlying(
+	SemanticTypeSystem* types,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	TextSpan nameSpan)
+{
+	SyntaxNodeDescriptor candidate = semanticFirstTypeNode(tree, node);
+	if ((uint)candidate.id == 0 || candidate.span.start >= nameSpan.start)
+	{
+		SyntaxNodeDescriptor list = semanticDirectNode(tree, node,
+			SyntaxNodeKind.UNDERLYING_TYPE_LIST, 0);
+		candidate = semanticFirstTypeNode(tree, list);
+	}
+	if ((uint)candidate.id == 0)
+		return (SemanticTypeId)0;
+	fixed char[SEMANTIC_TYPE_NAME_CAPACITY] name = default;
+	uint length = semanticLastIdentifierText(tree, candidate, name);
+	return semanticBuiltInNamed(types, name[..length]);
+}
+
+SemanticGenericConstraint semanticGenericConstraint(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	if (semanticNodeHasToken(tree, node, "copyable")) return SemanticGenericConstraint.COPYABLE;
+	if (semanticNodeHasToken(tree, node, "integer")) return SemanticGenericConstraint.INTEGER;
+	if (semanticNodeHasToken(tree, node, "natural")) return SemanticGenericConstraint.NATURAL;
+	return SemanticGenericConstraint.ANY;
+}
+
+bool semanticSourceDeclaresType(SymbolKind kind) => kind == SymbolKind.ALIAS
+	|| kind == SymbolKind.STRUCT || kind == SymbolKind.CLASS
+	|| kind == SymbolKind.INTERFACE || kind == SymbolKind.ENUM;
+
+SyntaxTree* semanticSourceTree(SymbolIndexInput[] inputs, DocumentId document)
+{
+	for (nuint index = 0; index < inputs.length; index++)
+		if (inputs[index].document == document)
+			return inputs[index].tree;
+	return null;
+}
+
+SymbolDescriptor semanticSymbolById(SymbolIndex* symbols, SymbolId id)
+{
+	uint raw = (uint)id;
+	return raw == 0 ? default : symbols.getSymbol(raw - 1);
+}
+
+SyntaxNodeDescriptor semanticSourceNode(
+	SyntaxTree* tree,
+	TextSpan span,
+	SyntaxNodeKind kind)
+{
+	if (tree == null)
+		return default;
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (tree.getNode(index, out node) && node.kind == kind
+			&& node.span.start == span.start && node.span.length == span.length)
+			return node;
+	}
+	return default;
+}
+
+SyntaxNodeDescriptor semanticDirectNode(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor owner,
+	SyntaxNodeKind kind,
+	uint match)
+{
+	for (uint ordinal = 0; ordinal < owner.childCount; ordinal++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(owner.id, ordinal, out child) && child.kind == SyntaxChildKind.NODE
+			&& child.node.kind == kind)
+		{
+			if (match == 0)
+				return child.node;
+			match--;
+		}
+	}
+	return default;
+}
+
+SyntaxNodeDescriptor semanticFirstTypeNode(SyntaxTree* tree, SyntaxNodeDescriptor owner)
+{
+	for (uint ordinal = 0; ordinal < owner.childCount; ordinal++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(owner.id, ordinal, out child) && child.kind == SyntaxChildKind.NODE
+			&& semanticSyntaxIsType(child.node.kind))
+			return child.node;
+	}
+	return default;
+}
+
+bool semanticSyntaxIsType(SyntaxNodeKind kind) => kind == SyntaxNodeKind.QUALIFIED_NAME_TYPE
+	|| kind == SyntaxNodeKind.QUALIFIED_NAME
+	|| kind == SyntaxNodeKind.CALLABLE_TYPE || kind == SyntaxNodeKind.ARRAY_TYPE
+	|| kind == SyntaxNodeKind.POINTER_TYPE || kind == SyntaxNodeKind.GENERIC_TYPE
+	|| kind == SyntaxNodeKind.DECLARATOR_TYPE || kind == SyntaxNodeKind.TARGET_SPEC_TYPE;
+
+bool semanticNodeHasDirectToken(SyntaxTree* tree, SyntaxNodeDescriptor node, const char[] text)
+{
+	for (uint ordinal = 0; ordinal < node.childCount; ordinal++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(node.id, ordinal, out child) && child.kind == SyntaxChildKind.NODE
+			&& (child.node.kind == SyntaxNodeKind.TYPE_DECLARATOR
+				|| child.node.kind == SyntaxNodeKind.MEMBER_DECLARATOR)
+			&& semanticNodeHasToken(tree, child.node, text))
+			return true;
+	}
+	return false;
+}
+
+bool semanticNodeHasToken(SyntaxTree* tree, SyntaxNodeDescriptor node, const char[] text)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		if (semanticTokenEquals(tree, token, text))
+			return true;
+	}
+	return false;
+}
+
+uint semanticArrayCount(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		if (token.kind != SyntaxTokenKind.NUMBER_LITERAL)
+			continue;
+		fixed char[16] text = default;
+		uint required = 0;
+		if (tree.copySource(token.span, text, out required) != OperationStatus.OK)
+			return 0;
+		uint value = 0;
+		for (uint digit = 0; digit < required; digit++)
+		{
+			if (text[digit] < '0' || text[digit] > '9') return 0;
+			value = value * 10 + (uint)(text[digit] - '0');
+		}
+		return value;
+	}
+	return 0;
+}
+
+uint semanticLastIdentifierText(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	char[] destination)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	SyntaxToken selected = default;
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		if (token.kind == SyntaxTokenKind.IDENTIFIER)
+			selected = token;
+	}
+	uint required = 0;
+	return tree.copySource(selected.span, destination, out required) == OperationStatus.OK ? required : 0;
+}
+
+uint semanticFirstTokenText(SyntaxTree* tree, SyntaxNodeDescriptor node, char[] destination)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		uint required = 0;
+		return tree.copySource(token.span, destination, out required) == OperationStatus.OK ? required : 0;
+	}
+	return 0;
+}
+
+uint semanticSourceRequirement(SyntaxTree* tree, SyntaxNodeDescriptor node, char[] destination)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(node.id);
+	uint length = 0;
+	while ((uint)parent.id != 0)
+	{
+		if (parent.kind == SyntaxNodeKind.REQUIREMENT_SCOPE)
+		{
+			fixed char[SEMANTIC_TYPE_NAME_CAPACITY] expression = default;
+			uint expressionLength = semanticDelimitedExpression(
+				tree, parent, "requires", expression);
+			uint needed = expressionLength + 2 + (length == 0 ? 0 : 4);
+			if (needed > destination.length - length)
+				return 0;
+			if (length != 0)
+			{
+				destination[length++] = ' ';
+				destination[length++] = '&';
+				destination[length++] = '&';
+				destination[length++] = ' ';
+			}
+			destination[length++] = '(';
+			for (uint index = 0; index < expressionLength; index++)
+				destination[length++] = expression[index];
+			destination[length++] = ')';
+		}
+		if (parent.kind == SyntaxNodeKind.TYPE_DECLARATION_SCOPE)
+			break;
+		parent = tree.getParent(parent.id);
+	}
+	return length;
+}
+
+uint semanticConfiguredRequirement(SyntaxTree* tree, SyntaxNodeDescriptor node, char[] destination)
+{
+	return semanticNodeHasToken(tree, node, "configured")
+		? semanticDelimitedExpression(tree, node, "configured", destination) : 0;
+}
+
+uint semanticDelimitedExpression(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	const char[] introducer,
+	char[] destination)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	bool seen = false;
+	uint start = 0;
+	uint end = 0;
+	uint level = 0;
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		if (!seen)
+		{
+			seen = semanticTokenEquals(tree, token, introducer);
+			continue;
+		}
+		if (semanticTokenEquals(tree, token, "("))
+		{
+			if (level++ == 0) start = token.span.start + token.span.length;
+		}
+		else if (semanticTokenEquals(tree, token, ")") && level != 0 && --level == 0)
+		{
+			end = token.span.start;
+			break;
+		}
+	}
+	if (end < start || end - start > destination.length)
+		return 0;
+	uint required = 0;
+	return tree.copySource({ start, end - start }, destination, out required) == OperationStatus.OK
+		? required : 0;
+}
+
+bool semanticTokenEquals(SyntaxTree* tree, SyntaxToken token, const char[] text)
+{
+	if (token.span.length != text.length || text.length > SEMANTIC_TYPE_NAME_CAPACITY)
+		return false;
+	fixed char[SEMANTIC_TYPE_NAME_CAPACITY] value = default;
+	uint required = 0;
+	return tree.copySource(token.span, value, out required) == OperationStatus.OK
+		&& semanticTextEquals(value[..required], text);
+}
+
+SemanticTypeBindResult semanticSourceFailure(
+	SemanticDiagnostic diagnostic,
+	DocumentId document,
+	TextSpan span)
+{
+	diagnostic.location = { document, span };
+	return { OperationStatus.INVALID_ARGUMENT, diagnostic };
+}
