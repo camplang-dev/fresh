@@ -10,6 +10,7 @@
 | B5.6 | `a9241f6` | Full-fidelity lexical records, source trivia, and reusable re-lexing checkpoints | Intel Mac: 512 KiB corpus in 5.43 s, 85.3 MB max RSS; tracked lexer tables below 32 MiB |
 | B5 gate | `a52d39a` | Public syntax/service API, closed `.campbuild` loading, conditional projection, and thin `campc parse` client | macOS, Windows, Linux; generated-C caller; 8-document project in 0.28 s and 4.8 MB max RSS on Intel Mac |
 | B6.2 | `aa82be1` | Source-bound Camp type identity, aliases, target layouts, conditional members, storage/copy rules, and source-located diagnostics | 6 focused Camp `@test`s on macOS; target behavior previously qualified on macOS, Windows, and Linux |
+| B6.3 | `b003449` | Callable signatures, selector overloads, generic inference, conversions, property validation, and source-linked ABI expansion | `campc test` for target (2/2), semantics (10/10), and expansion (1/1) on macOS, Windows, and Linux with bootstrap `f187d15` |
 
 Canonical plan checkboxes and commits carrying `Beta-Stage` trailers remain the
 authoritative stage-completion record.
