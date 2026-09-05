@@ -19,8 +19,9 @@ Run focused tests with the pinned bootstrap compiler:
 ```
 
 The 10,000-declaration indexing fixture is intentionally optional so routine
-module tests remain quick. Run it for index scalability or performance work:
+module tests remain quick. Run it in the same module project for index
+scalability or performance work:
 
 ```sh
-"$CAMP_BOOTSTRAP_TOOL" test camp-symbols-stress.campbuild
+"$CAMP_BOOTSTRAP_TOOL" test camp-symbols.campbuild --configure SYMBOL_INDEX_STRESS
 ```
