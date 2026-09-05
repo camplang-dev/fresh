@@ -1,0 +1,202 @@
+namespace Camp;
+
+/// Computes one type's physical layout from the selected Waystone target facts.
+public SemanticTypeLayout getSemanticTypeLayout(
+	SemanticTypeSystem* types,
+	SemanticTypeId type,
+	ResolvedTarget* target)
+{
+	if (types == null || target == null)
+		return { SemanticLayoutStatus.INVALID, 0, 0, 0,
+			{ SemanticDiagnosticCode.LAYOUT_UNAVAILABLE, type } };
+	TargetDataLayout targetLayout = target.getDataLayout();
+	if (!targetLayout.isAvailable())
+		return { SemanticLayoutStatus.UNKNOWN, 0, 0, 0,
+			{ SemanticDiagnosticCode.LAYOUT_UNAVAILABLE, type } };
+	fixed SemanticTypeId[128] path = default;
+	return computeSemanticTypeLayout(types, type, target, targetLayout, path[..], 0, default);
+}
+
+/// Computes one declared field's active state and offset for a selected target.
+public SemanticFieldLayout getSemanticFieldLayout(
+	SemanticTypeSystem* types,
+	SemanticTypeId owner,
+	uint fieldOrdinal,
+	ResolvedTarget* target)
+{
+	SemanticFieldLayout result = default;
+	if (types == null || target == null)
+		return result;
+	TargetDataLayout targetLayout = target.getDataLayout();
+	if (!targetLayout.isAvailable())
+		return result;
+	SemanticTypeDescriptor ownerType = types.getType(owner);
+	if (ownerType.kind != SemanticTypeKind.STRUCT && ownerType.kind != SemanticTypeKind.CLASS)
+		return result;
+	ulong offset = 0;
+	uint seen = 0;
+	fixed SemanticTypeId[128] path = default;
+	for (uint index = 0; index < types.getFieldCount(); index++)
+	{
+		SemanticFieldDescriptor field = types.getField(index);
+		if (field.owner != owner)
+			continue;
+		if (seen++ != fieldOrdinal)
+		{
+			if (!semanticRequirementEnabled(field.requirement(), target))
+				continue;
+			SemanticTypeLayout prior = computeSemanticTypeLayout(
+				types, field.type, target, targetLayout, path[..], 0, default);
+			if (!prior.available())
+				return result;
+			offset = alignSemanticOffset(offset, prior.byteAlignment);
+			offset += prior.byteSize;
+			continue;
+		}
+		if (!semanticRequirementEnabled(field.requirement(), target))
+			return result;
+		result.layout = computeSemanticTypeLayout(
+			types, field.type, target, targetLayout, path[..], 0, default);
+		if (!result.layout.available())
+			return default;
+		result.active = true;
+		result.byteOffset = alignSemanticOffset(offset, result.layout.byteAlignment);
+		return result;
+	}
+	return result;
+}
+
+SemanticTypeLayout computeSemanticTypeLayout(
+	SemanticTypeSystem* types,
+	SemanticTypeId type,
+	ResolvedTarget* target,
+	TargetDataLayout targetLayout,
+	SemanticTypeId[] path,
+	uint depth,
+	SemanticTypeId genericInstance)
+{
+	if (depth >= path.length)
+		return { SemanticLayoutStatus.INVALID };
+	SemanticTypeDescriptor value = types.getType(type);
+	if (value.kind == SemanticTypeKind.GENERIC_PARAMETER && !genericInstance.isNone())
+	{
+		SemanticTypeDescriptor instance = types.getType(genericInstance);
+		if (instance.kind == SemanticTypeKind.GENERIC_INSTANCE
+			&& value.relatedType == instance.relatedType && value.elementCount < instance.componentCount)
+			return computeSemanticTypeLayout(types,
+				types.getComponent(instance.componentStart + value.elementCount), target,
+				targetLayout, path, depth, default);
+	}
+	if (value.kind == SemanticTypeKind.ALIAS)
+	{
+		SemanticTypeCreateResult canonical = types.canonicalType(type, target);
+		if (!canonical.succeeded())
+			return { SemanticLayoutStatus.INVALID };
+		return computeSemanticTypeLayout(types, canonical.type, target, targetLayout, path, depth, genericInstance);
+	}
+	if (value.kind == SemanticTypeKind.QUALIFIED)
+		return computeSemanticTypeLayout(types, value.relatedType, target, targetLayout,
+			path, depth, genericInstance);
+	if (value.kind == SemanticTypeKind.VOID
+		|| value.kind == SemanticTypeKind.GENERIC_PARAMETER || value.kind == SemanticTypeKind.INTERFACE)
+		return { SemanticLayoutStatus.UNSIZED };
+	if (value.kind == SemanticTypeKind.PRIMITIVE)
+		return semanticPrimitiveLayout(value.primitive, targetLayout);
+	if (value.kind == SemanticTypeKind.POINTER || value.kind == SemanticTypeKind.FUNCTION)
+		return {
+			SemanticLayoutStatus.AVAILABLE,
+			targetLayout.getPointerByteSize(),
+			targetLayout.getPointerByteAlignment(),
+		};
+	if (value.kind == SemanticTypeKind.ARRAY)
+		return {
+			SemanticLayoutStatus.AVAILABLE,
+			(ulong)targetLayout.getPointerByteSize() * 2,
+			targetLayout.getPointerByteAlignment(),
+		};
+	if (value.kind == SemanticTypeKind.FIXED_ARRAY)
+	{
+		SemanticTypeLayout element = computeSemanticTypeLayout(types, value.relatedType, target,
+			targetLayout, path, depth, genericInstance);
+		if (!element.available())
+			return element;
+		if (element.byteSize != 0 && value.elementCount > ulong.MAX / element.byteSize)
+			return { SemanticLayoutStatus.INVALID };
+		return { SemanticLayoutStatus.AVAILABLE, element.byteSize * value.elementCount, element.byteAlignment };
+	}
+	if (value.kind == SemanticTypeKind.ENUM)
+		return computeSemanticTypeLayout(types, value.relatedType, target, targetLayout,
+			path, depth, genericInstance);
+	if (value.kind == SemanticTypeKind.GENERIC_INSTANCE)
+	{
+		return computeSemanticTypeLayout(types, value.relatedType, target, targetLayout,
+			path, depth, type);
+	}
+	if (value.kind != SemanticTypeKind.STRUCT && value.kind != SemanticTypeKind.CLASS)
+		return { SemanticLayoutStatus.INVALID };
+	for (uint index = 0; index < depth; index++)
+		if (path[index] == type)
+			return { SemanticLayoutStatus.INVALID, 0, 0, 0,
+				{ SemanticDiagnosticCode.RECURSIVE_VALUE_TYPE, type } };
+	path[depth] = type;
+	ulong size = 0;
+	uint alignment = 1;
+	uint activeFields = 0;
+	for (uint fieldIndex = 0; fieldIndex < types.getFieldCount(); fieldIndex++)
+	{
+		SemanticFieldDescriptor field = types.getField(fieldIndex);
+		if (field.owner != type || !semanticRequirementEnabled(field.requirement(), target))
+			continue;
+		SemanticTypeLayout fieldLayout = computeSemanticTypeLayout(types, field.type, target,
+			targetLayout, path, depth + 1, genericInstance);
+		if (!fieldLayout.available())
+			return fieldLayout;
+		if (fieldLayout.byteAlignment == 0)
+			return { SemanticLayoutStatus.INVALID };
+		size = alignSemanticOffset(size, fieldLayout.byteAlignment);
+		if (fieldLayout.byteSize > ulong.MAX - size)
+			return { SemanticLayoutStatus.INVALID };
+		size += fieldLayout.byteSize;
+		if (fieldLayout.byteAlignment > alignment)
+			alignment = fieldLayout.byteAlignment;
+		activeFields++;
+	}
+	if (size == 0)
+		size = 1;
+	else
+		size = alignSemanticOffset(size, alignment);
+	return { SemanticLayoutStatus.AVAILABLE, size, alignment, activeFields };
+}
+
+SemanticTypeLayout semanticPrimitiveLayout(
+	SemanticPrimitiveKind primitive,
+	TargetDataLayout target)
+{
+	if (primitive == SemanticPrimitiveKind.UNTYPED || primitive == SemanticPrimitiveKind.NONE)
+		return { SemanticLayoutStatus.UNSIZED };
+	if (primitive == SemanticPrimitiveKind.SBYTE || primitive == SemanticPrimitiveKind.BYTE
+		|| primitive == SemanticPrimitiveKind.BOOL || primitive == SemanticPrimitiveKind.CHAR
+		|| primitive == SemanticPrimitiveKind.ACHAR)
+		return { SemanticLayoutStatus.AVAILABLE, 1, 1 };
+	if (primitive == SemanticPrimitiveKind.SHORT || primitive == SemanticPrimitiveKind.USHORT
+		|| primitive == SemanticPrimitiveKind.WCHAR)
+		return { SemanticLayoutStatus.AVAILABLE, 2, 2 };
+	if (primitive == SemanticPrimitiveKind.INT || primitive == SemanticPrimitiveKind.UINT)
+		return { SemanticLayoutStatus.AVAILABLE, target.getIntByteSize(), target.getIntByteAlignment() };
+	if (primitive == SemanticPrimitiveKind.FLOAT || primitive == SemanticPrimitiveKind.UCHAR)
+		return { SemanticLayoutStatus.AVAILABLE, 4, 4 };
+	if (primitive == SemanticPrimitiveKind.LONG || primitive == SemanticPrimitiveKind.ULONG
+		|| primitive == SemanticPrimitiveKind.DOUBLE)
+		return { SemanticLayoutStatus.AVAILABLE, 8, 8 };
+	if (primitive == SemanticPrimitiveKind.NINT || primitive == SemanticPrimitiveKind.NUINT)
+		return { SemanticLayoutStatus.AVAILABLE, target.getPointerByteSize(), target.getPointerByteAlignment() };
+	return { SemanticLayoutStatus.INVALID };
+}
+
+ulong alignSemanticOffset(ulong value, uint alignment)
+{
+	if (alignment <= 1)
+		return value;
+	ulong remainder = value % alignment;
+	return remainder == 0 ? value : value + alignment - remainder;
+}

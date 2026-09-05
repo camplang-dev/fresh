@@ -29,7 +29,10 @@ projection. `camp-syntax` provides compact UTF-8 lexical records, source trivia,
 lexical diagnostics, reusable re-lexing checkpoints, and target-agnostic
 conditional source regions. `camp-symbols` consumes parsed syntax to retain
 deterministic declaration-only per-file index shards; it does not perform body
-binding. Later semantic, metadata, WIR, and front-end modules are introduced
+binding. `camp-semantics` binds nominal symbols and canonical structural type
+identities, validates aliases, qualifiers, generics, copyability, and interface
+relations, and materializes conditional aggregate layouts from the selected
+Waystone target facts. Later metadata, WIR, and front-end modules are introduced
 only in the segment where each gains a real implementation responsibility.
 `camp-cli` is the initial `campc` executable: a thin client of
 the public service API that projects syntax and diagnostics as text or JSON.
