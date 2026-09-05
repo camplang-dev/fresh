@@ -1,0 +1,788 @@
+namespace Camp;
+
+/// Owns compact, declaration-only shards for one module snapshot.
+/// @remarks The index copies declaration text and spans, but never retains or
+/// queries method-body semantic state from its input syntax trees.
+public escaped class SymbolIndex
+{
+	Allocator* ownerAllocator;
+	escaped SymbolRecord[] records;
+	uint recordCount;
+	fixed uint[SYMBOL_NAME_SLOT_COUNT] nameSlots;
+	escaped SymbolFileShard[] files;
+	uint fileCount;
+	escaped SymbolDiagnostic[] diagnostics;
+	uint diagnosticCount;
+
+	SymbolIndex(within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+		for (uint slot = 0; slot < this.nameSlots.length; slot++)
+			this.nameSlots[slot] = 0;
+	}
+
+	public ~SymbolIndex()
+	{
+		within (this.ownerAllocator)
+		{
+			for (uint index = 0; index < this.recordCount; index++)
+			{
+				delete this.records[index].descriptor.name;
+				delete this.records[index].aliasTarget;
+			}
+			for (uint fileIndex = 0; fileIndex < this.fileCount; fileIndex++)
+				delete this.files[fileIndex].logicalPath;
+			delete this.diagnostics;
+			delete this.files;
+			delete this.records;
+		}
+	}
+
+	/// Returns the number of retained declaration records.
+	public uint getSymbolCount() => this.recordCount;
+
+	/// Returns one declaration record, or the default record when absent.
+	public SymbolDescriptor getSymbol(uint index) => index < this.recordCount
+		? this.records[index].descriptor
+		: default;
+
+	/// Returns the number of deterministic per-file shards.
+	public uint getFileCount() => this.fileCount;
+
+	/// Returns one file shard, or the default shard when absent.
+	public SymbolFileShard getFile(uint index) => index < this.fileCount
+		? this.files[index]
+		: default;
+
+	/// Returns the number of retained duplicate and alias-cycle diagnostics.
+	public uint getDiagnosticCount() => this.diagnosticCount;
+
+	/// Returns one retained index diagnostic, or the default diagnostic when absent.
+	public SymbolDiagnostic getDiagnostic(uint index) => index < this.diagnosticCount
+		? this.diagnostics[index]
+		: default;
+
+	/// Finds one direct declaration within [owner].
+	/// @remarks A nonzero [requestingDocument] enforces file-private visibility.
+	public SymbolLookupResult lookup(
+		SymbolId owner,
+		const char[] name,
+		DocumentId requestingDocument = (DocumentId)0)
+	{
+		SymbolDescriptor first = default;
+		SymbolDescriptor inaccessible = default;
+		uint accessibleCount = 0;
+		for (uint index = 0; index < this.recordCount; index++)
+		{
+			SymbolDescriptor candidate = this.records[index].descriptor;
+			if (candidate.owner != owner || !symbolTextEquals(candidate.name, name))
+				continue;
+			if (candidate.visibility == FILE_PRIVATE && requestingDocument != (DocumentId)0
+				&& candidate.document != requestingDocument)
+			{
+				if ((uint)inaccessible.id == 0)
+					inaccessible = candidate;
+				continue;
+			}
+			if (accessibleCount == 0)
+				first = candidate;
+			accessibleCount++;
+		}
+		if (accessibleCount == 1)
+			return { OK, first, default };
+		if (accessibleCount > 1)
+			return {
+				FAILED,
+				default,
+				this.makeLookupDiagnostic(AMBIGUOUS_NAME, first, this.findNextMatch(owner, name, first.id)),
+			};
+		if ((uint)inaccessible.id != 0)
+			return { FAILED, default, this.makeLookupDiagnostic(INACCESSIBLE_NAME, inaccessible, default) };
+		return { NOT_FOUND, default, this.makeMissingDiagnostic(owner, name) };
+	}
+
+	/// Builds a deterministic declaration index from parsed module documents.
+	/// @remarks Inputs may arrive in any filesystem order; logical paths determine
+	/// the resulting file order and owner-scoped symbol IDs.
+	public static SymbolIndexBuildResult build(SymbolIndexInput[] inputs, within allocator)
+	{
+		if (inputs.length > SYMBOL_MAX_DOCUMENTS)
+			return { RESOURCE_LIMIT, null, makeSymbolResourceDiagnostic() };
+		SymbolIndex* result = new SymbolIndex();
+		if (result == null)
+			return { FAILED, null, makeSymbolResourceDiagnostic() };
+		if (!result.indexDocuments(inputs))
+		{
+			delete result;
+			return { RESOURCE_LIMIT, null, makeSymbolResourceDiagnostic() };
+		}
+		result.detectAliasCycles();
+		return { OK, result, default };
+	}
+
+	bool indexDocuments(SymbolIndexInput[] inputs)
+	{
+		SymbolIndexInput[] ordered = within (this.ownerAllocator) new SymbolIndexInput[inputs.length];
+		if (inputs.length != 0 && ordered.elements == null)
+			return false;
+		for (uint inputIndex = 0; inputIndex < inputs.length; inputIndex++)
+		{
+			if (inputs[inputIndex].tree == null)
+			{
+				within (this.ownerAllocator) delete ordered;
+				return false;
+			}
+			ordered[inputIndex] = inputs[inputIndex];
+		}
+		sortSymbolInputs(ordered);
+		for (uint documentIndex = 0; documentIndex < ordered.length; documentIndex++)
+		{
+			uint start = this.recordCount;
+			if (!this.appendFile(ordered[documentIndex].document, ordered[documentIndex].logicalPath)
+				|| !this.visitContainer(ordered[documentIndex].tree, ordered[documentIndex].tree.getRoot(), (SymbolId)0, ordered[documentIndex].document))
+			{
+				within (this.ownerAllocator) delete ordered;
+				return false;
+			}
+			this.files[this.fileCount - 1].symbolStart = start;
+			this.files[this.fileCount - 1].symbolCount = this.recordCount - start;
+		}
+		within (this.ownerAllocator) delete ordered;
+		return true;
+	}
+
+	bool visitContainer(
+		SyntaxTree* tree,
+		SyntaxNodeDescriptor container,
+		SymbolId initialOwner,
+		DocumentId document)
+	{
+		SymbolId activeOwner = initialOwner;
+		for (uint ordinal = 0; ordinal < container.childCount; ordinal++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (!tree.getChild(container.id, ordinal, out child) || child.kind != NODE)
+				continue;
+			if (child.node.kind == NAMESPACE_DECLARATION)
+			{
+				if (!this.indexNamespace(tree, child.node, activeOwner, document, out activeOwner))
+					return false;
+			}
+			else if (child.node.kind == NAMESPACE_BLOCK)
+			{
+				SymbolId nestedOwner = activeOwner;
+				if (!this.indexNamespace(tree, child.node, activeOwner, document, out nestedOwner)
+					|| !this.visitContainer(tree, child.node, nestedOwner, document))
+					return false;
+			}
+			else if (child.node.kind == REQUIREMENT_SCOPE)
+			{
+				if (!this.visitContainer(tree, child.node, activeOwner, document))
+					return false;
+			}
+			else if (child.node.kind == USING_DECLARATION)
+			{
+				if (!this.indexUsing(tree, child.node, activeOwner, document))
+					return false;
+			}
+			else if (child.node.kind == ALIAS_DECLARATION)
+			{
+				if (!this.indexAlias(tree, child.node, activeOwner, document))
+					return false;
+			}
+			else if (child.node.kind == TYPE_DECLARATION)
+			{
+				if (!this.indexType(tree, child.node, activeOwner, document))
+					return false;
+			}
+			else if (child.node.kind == MEMBER_DECLARATION)
+			{
+				if (!this.indexMember(tree, child.node, activeOwner, document))
+					return false;
+			}
+			else if (child.node.kind == EXPORT_DECLARATION || child.node.kind == EXPORT_PROJECTION_DECLARATION)
+			{
+				if (!this.indexProjection(tree, child.node, activeOwner, document))
+					return false;
+			}
+		}
+		return true;
+	}
+
+	bool indexNamespace(
+		SyntaxTree* tree,
+		SyntaxNodeDescriptor node,
+		SymbolId parent,
+		DocumentId document,
+		out SymbolId owner)
+	{
+		owner = parent;
+		bool afterNamespace = false;
+		uint tokenIndex = findSymbolToken(tree, node.span);
+		LexedDocument* lexical = tree.getLexedDocument();
+		while (tokenIndex < lexical.getTokenCount())
+		{
+			SyntaxToken token = default;
+			lexical.getToken(tokenIndex++, out token);
+			if (!symbolSpanContains(node.span, token.span))
+				break;
+			if (!afterNamespace)
+			{
+				afterNamespace = symbolTokenEquals(tree, token, "namespace");
+				continue;
+			}
+			if (symbolTokenEquals(tree, token, ";") || symbolTokenEquals(tree, token, "{"))
+				break;
+			if (token.kind != IDENTIFIER)
+				continue;
+			SymbolId existing = this.findNamespace(owner, tree, token);
+			if ((uint)existing == 0)
+			{
+				SymbolId created = this.appendTokenSymbol(
+					tree, token, owner, document, NAMESPACE, FILE_PRIVATE, node.span, null);
+				if ((uint)created == 0)
+					return false;
+				owner = created;
+			}
+			else
+				owner = existing;
+		}
+		return true;
+	}
+
+	bool indexUsing(SyntaxTree* tree, SyntaxNodeDescriptor node, SymbolId owner, DocumentId document)
+	{
+		SyntaxToken name = default;
+		if (!findLastIndexedName(tree, node, "using", out name))
+			return true;
+		return (uint)this.appendTokenSymbol(tree, name, owner, document, IMPORT,
+			FILE_PRIVATE, node.span, null) != 0;
+	}
+
+	bool indexAlias(SyntaxTree* tree, SyntaxNodeDescriptor node, SymbolId owner, DocumentId document)
+	{
+		SyntaxToken name = default;
+		if (!findFirstIndexedName(tree, node, "alias", out name))
+			return true;
+		string target = within (this.ownerAllocator) copyAliasTarget(tree, node);
+		if (target == null)
+			return false;
+		SymbolId id = this.appendTokenSymbol(tree, name, owner, document, ALIAS,
+			symbolNodeVisibility(tree, node), node.span, target);
+		within (this.ownerAllocator) delete target;
+		return (uint)id != 0;
+	}
+
+	bool indexType(SyntaxTree* tree, SyntaxNodeDescriptor node, SymbolId owner, DocumentId document)
+	{
+		SymbolKind kind = symbolTypeKind(tree, node);
+		SyntaxToken name = default;
+		if (kind == NEWTYPE)
+			findLastIndexedName(tree, node, "newtype", out name);
+		else
+		{
+			const char[] introducer = "params";
+			if (kind == STRUCT)
+				introducer = "struct";
+			else if (kind == CLASS)
+				introducer = "class";
+			else if (kind == INTERFACE)
+				introducer = "interface";
+			else if (kind == ENUM)
+				introducer = "enum";
+			findFirstIndexedName(tree, node, introducer, out name);
+		}
+		if (kind == NONE || name.kind != IDENTIFIER)
+			return true;
+		SymbolId type = this.appendTokenSymbol(tree, name, owner, document, kind,
+			symbolNodeVisibility(tree, node), node.span, null);
+		if ((uint)type == 0 || !this.indexGenericParameters(tree, node, type, document))
+			return false;
+		for (uint ordinal = 0; ordinal < node.childCount; ordinal++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (!tree.getChild(node.id, ordinal, out child) || child.kind != NODE)
+				continue;
+			if (child.node.kind == TYPE_DECLARATION_SCOPE
+				&& !this.visitTypeScope(tree, child.node, type, document, kind == ENUM))
+				return false;
+		}
+		return true;
+	}
+
+	bool visitTypeScope(
+		SyntaxTree* tree,
+		SyntaxNodeDescriptor scope,
+		SymbolId owner,
+		DocumentId document,
+		bool isEnum)
+	{
+		for (uint ordinal = 0; ordinal < scope.childCount; ordinal++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (!tree.getChild(scope.id, ordinal, out child) || child.kind != NODE)
+				continue;
+			if (child.node.kind == MEMBER_DECLARATION)
+			{
+				if (!this.indexMember(tree, child.node, owner, document))
+					return false;
+			}
+			else if (child.node.kind == TYPE_DECLARATION)
+			{
+				if (!this.indexType(tree, child.node, owner, document))
+					return false;
+			}
+			else if (isEnum && child.node.kind == ENUM_VALUE)
+			{
+				SyntaxToken name = default;
+				if (symbolNodeFirstIdentifier(tree, child.node, out name)
+					&& (uint)this.appendTokenSymbol(tree, name, owner, document, ENUM_VALUE,
+						FILE_PRIVATE, child.node.span, null) == 0)
+					return false;
+			}
+			else if (isEnum && child.node.kind == ENUM_VALUE_LIST
+				&& !this.indexEnumValues(tree, child.node, owner, document))
+				return false;
+			else if (child.node.kind == REQUIREMENT_SCOPE
+				&& !this.visitTypeScope(tree, child.node, owner, document, isEnum))
+				return false;
+		}
+		return true;
+	}
+
+	bool indexEnumValues(
+		SyntaxTree* tree,
+		SyntaxNodeDescriptor list,
+		SymbolId owner,
+		DocumentId document)
+	{
+		for (uint ordinal = 0; ordinal < list.childCount; ordinal++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (!tree.getChild(list.id, ordinal, out child)
+				|| child.kind != NODE || child.node.kind != ENUM_VALUE)
+				continue;
+			SyntaxToken name = default;
+			if (symbolNodeFirstIdentifier(tree, child.node, out name)
+				&& (uint)this.appendTokenSymbol(tree, name, owner, document, ENUM_VALUE,
+					FILE_PRIVATE, child.node.span, null) == 0)
+				return false;
+		}
+		return true;
+	}
+
+	bool indexMember(SyntaxTree* tree, SyntaxNodeDescriptor node, SymbolId owner, DocumentId document)
+	{
+	SyntaxToken name = default;
+	if (!symbolNodeDirectName(tree, node, out name))
+		return true;
+		SymbolKind kind = symbolNodeHasToken(tree, node, "overload") ? OVERLOAD : MEMBER;
+		SymbolId member = this.appendTokenSymbol(tree, name, owner, document, kind,
+			symbolNodeVisibility(tree, node), node.span, null);
+		return (uint)member != 0 && this.indexGenericParameters(tree, node, member, document);
+	}
+
+	bool indexProjection(SyntaxTree* tree, SyntaxNodeDescriptor node, SymbolId owner, DocumentId document)
+	{
+		SyntaxToken name = default;
+		if (!findLastIndexedName(tree, node, "export", out name))
+			return true;
+		return (uint)this.appendTokenSymbol(tree, name, owner, document, EXPORT_PROJECTION,
+			EXPORT, node.span, null) != 0;
+	}
+
+	bool indexGenericParameters(SyntaxTree* tree, SyntaxNodeDescriptor node, SymbolId owner, DocumentId document)
+	{
+		for (uint ordinal = 0; ordinal < node.childCount; ordinal++)
+		{
+			SyntaxChildDescriptor list = default;
+			if (!tree.getChild(node.id, ordinal, out list) || list.kind != NODE
+				|| list.node.kind != GENERIC_PARAMETER_LIST)
+				continue;
+			for (uint parameterOrdinal = 0; parameterOrdinal < list.node.childCount; parameterOrdinal++)
+			{
+				SyntaxChildDescriptor parameter = default;
+				if (!tree.getChild(list.node.id, parameterOrdinal, out parameter)
+					|| parameter.kind != NODE || parameter.node.kind != GENERIC_PARAMETER)
+					continue;
+				SyntaxToken name = default;
+				if (symbolNodeFirstIdentifier(tree, parameter.node, out name)
+					&& (uint)this.appendTokenSymbol(tree, name, owner, document, GENERIC_PARAMETER,
+						FILE_PRIVATE, parameter.node.span, null) == 0)
+					return false;
+			}
+		}
+		return true;
+	}
+
+	bool appendFile(DocumentId document, const char[] path)
+	{
+		if (this.fileCount == SYMBOL_MAX_DOCUMENTS || !this.ensureFileCapacity())
+			return false;
+		string copy = within (this.ownerAllocator) copySymbolPath(path);
+		if (copy == null)
+			return false;
+		this.files[this.fileCount++] = { document, copy, 0, 0 };
+		return true;
+	}
+
+	SymbolId appendTokenSymbol(
+		SyntaxTree* tree,
+		SyntaxToken token,
+		SymbolId owner,
+		DocumentId document,
+		SymbolKind kind,
+		SymbolVisibility visibility,
+		TextSpan span,
+		string aliasTarget)
+	{
+		string name = within (this.ownerAllocator) copySymbolText(tree, token.span);
+		if (name == null)
+			return (SymbolId)0;
+		SymbolId result = this.appendSymbol({
+			default,
+			owner,
+			document,
+			kind,
+			visibility,
+			name,
+			span,
+			token.span,
+		}, aliasTarget);
+		within (this.ownerAllocator) delete name;
+		return result;
+	}
+
+	SymbolId appendSymbol(SymbolDescriptor descriptor, string aliasTarget)
+	{
+		if (this.recordCount == SYMBOL_MAX_RECORDS || !this.ensureRecordCapacity())
+			return (SymbolId)0;
+		string name = within (this.ownerAllocator) copySymbolPath(descriptor.name);
+		string target = aliasTarget == null ? null : within (this.ownerAllocator) copySymbolPath(aliasTarget);
+		if (name == null || (aliasTarget != null && target == null))
+		{
+			within (this.ownerAllocator) delete target;
+			within (this.ownerAllocator) delete name;
+			return (SymbolId)0;
+		}
+		descriptor.id = (SymbolId)(this.recordCount + 1);
+		descriptor.name = name;
+		SymbolId duplicate = this.findDuplicate(descriptor);
+		this.records[this.recordCount++] = { descriptor, target };
+		if ((uint)duplicate == 0)
+			this.insertNameSlot(descriptor);
+		if ((uint)duplicate != 0 && !this.appendDiagnostic(this.makeDuplicateDiagnostic(descriptor, duplicate)))
+			return (SymbolId)0;
+		return descriptor.id;
+	}
+
+	SymbolId findNamespace(SymbolId owner, SyntaxTree* tree, SyntaxToken token)
+	{
+		for (uint index = 0; index < this.recordCount; index++)
+		{
+			SymbolDescriptor candidate = this.records[index].descriptor;
+			if (candidate.owner == owner && candidate.kind == NAMESPACE
+				&& candidate.nameSpan.length == token.span.length
+				&& symbolTokenEquals(tree, token, candidate.name))
+				return candidate.id;
+		}
+		return (SymbolId)0;
+	}
+
+	SymbolId findDuplicate(SymbolDescriptor descriptor)
+	{
+		if (descriptor.kind == NAMESPACE || descriptor.kind == OVERLOAD)
+			return (SymbolId)0;
+		uint slot = symbolTextHash(descriptor.owner, descriptor.kind, descriptor.name)
+			% (uint)this.nameSlots.length;
+		while (this.nameSlots[slot] != 0)
+		{
+			SymbolDescriptor prior = this.records[this.nameSlots[slot] - 1].descriptor;
+			if (prior.owner == descriptor.owner && prior.kind == descriptor.kind
+				&& symbolTextEquals(prior.name, descriptor.name))
+				return prior.id;
+			slot = (slot + 1) % (uint)this.nameSlots.length;
+		}
+		return (SymbolId)0;
+	}
+
+	void insertNameSlot(SymbolDescriptor descriptor)
+	{
+		if (descriptor.kind == NAMESPACE || descriptor.kind == OVERLOAD)
+			return;
+		uint slot = symbolTextHash(descriptor.owner, descriptor.kind, descriptor.name)
+			% (uint)this.nameSlots.length;
+		while (this.nameSlots[slot] != 0)
+			slot = (slot + 1) % (uint)this.nameSlots.length;
+		this.nameSlots[slot] = (uint)descriptor.id;
+	}
+
+	SymbolDescriptor findNextMatch(SymbolId owner, const char[] name, SymbolId first)
+	{
+		for (uint index = 0; index < this.recordCount; index++)
+		{
+			SymbolDescriptor candidate = this.records[index].descriptor;
+			if (candidate.id != first && candidate.owner == owner && symbolTextEquals(candidate.name, name))
+				return this.records[index].descriptor;
+		}
+		return default;
+	}
+
+	SymbolDiagnostic makeLookupDiagnostic(
+		SymbolDiagnosticCode code,
+		SymbolDescriptor symbol,
+		SymbolDescriptor related) => {
+		code,
+		ERROR,
+		{ symbol.document, symbol.nameSpan },
+		symbol.id,
+		{ related.document, related.nameSpan },
+		related.id,
+	};
+
+	SymbolDiagnostic makeMissingDiagnostic(SymbolId owner, const char[] name) => {
+		MISSING_NAME,
+		ERROR,
+		default,
+		owner,
+		default,
+		(SymbolId)0,
+	};
+
+	SymbolDiagnostic makeDuplicateDiagnostic(SymbolDescriptor descriptor, SymbolId prior)
+	{
+		SymbolDescriptor related = this.records[(uint)prior - 1].descriptor;
+		return this.makeLookupDiagnostic(DUPLICATE_NAME, descriptor, related);
+	}
+
+	bool appendDiagnostic(SymbolDiagnostic diagnostic)
+	{
+		if (this.diagnosticCount == SYMBOL_MAX_DIAGNOSTICS || !this.ensureDiagnosticCapacity())
+			return false;
+		this.diagnostics[this.diagnosticCount++] = diagnostic;
+		return true;
+	}
+
+	void detectAliasCycles()
+	{
+		for (uint start = 0; start < this.recordCount; start++)
+		{
+			if (this.records[start].descriptor.kind != ALIAS || this.records[start].aliasTarget == null)
+				continue;
+			uint current = start;
+			for (uint steps = 0; steps < this.recordCount; steps++)
+			{
+				SymbolRecord record = this.records[current];
+				uint next = this.findAlias(record.descriptor.owner, record.aliasTarget);
+				if (next == uint.MAX)
+					break;
+				if (next == start)
+				{
+					this.appendDiagnostic(this.makeLookupDiagnostic(
+						CYCLIC_NAME,
+						this.records[start].descriptor,
+						this.records[current].descriptor));
+					break;
+				}
+				current = next;
+			}
+		}
+	}
+
+	uint findAlias(SymbolId owner, const char[] name)
+	{
+		for (uint index = 0; index < this.recordCount; index++)
+			if (this.records[index].descriptor.owner == owner
+				&& this.records[index].descriptor.kind == ALIAS
+				&& symbolTextEquals(this.records[index].descriptor.name, name))
+				return index;
+		return uint.MAX;
+	}
+
+	bool ensureRecordCapacity()
+	{
+		if (this.recordCount < this.records.length)
+			return true;
+		uint capacity = this.records.length == 0 ? SYMBOL_INITIAL_CAPACITY : (uint)this.records.length * 2;
+		if (capacity > SYMBOL_MAX_RECORDS)
+			capacity = SYMBOL_MAX_RECORDS;
+		SymbolRecord[] expanded = within (this.ownerAllocator) new SymbolRecord[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.recordCount; index++)
+			expanded[index] = this.records[index];
+		within (this.ownerAllocator) delete this.records;
+		this.records = (escaped SymbolRecord[])expanded;
+		return true;
+	}
+
+	bool ensureFileCapacity()
+	{
+		if (this.fileCount < this.files.length)
+			return true;
+		uint capacity = this.files.length == 0 ? SYMBOL_INITIAL_CAPACITY : (uint)this.files.length * 2;
+		if (capacity > SYMBOL_MAX_DOCUMENTS)
+			capacity = SYMBOL_MAX_DOCUMENTS;
+		SymbolFileShard[] expanded = within (this.ownerAllocator) new SymbolFileShard[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.fileCount; index++)
+			expanded[index] = this.files[index];
+		within (this.ownerAllocator) delete this.files;
+		this.files = (escaped SymbolFileShard[])expanded;
+		return true;
+	}
+
+	bool ensureDiagnosticCapacity()
+	{
+		if (this.diagnosticCount < this.diagnostics.length)
+			return true;
+		uint capacity = this.diagnostics.length == 0 ? SYMBOL_INITIAL_CAPACITY : (uint)this.diagnostics.length * 2;
+		if (capacity > SYMBOL_MAX_DIAGNOSTICS)
+			capacity = SYMBOL_MAX_DIAGNOSTICS;
+		SymbolDiagnostic[] expanded = within (this.ownerAllocator) new SymbolDiagnostic[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.diagnosticCount; index++)
+			expanded[index] = this.diagnostics[index];
+		within (this.ownerAllocator) delete this.diagnostics;
+		this.diagnostics = (escaped SymbolDiagnostic[])expanded;
+		return true;
+	}
+}
+
+void sortSymbolInputs(SymbolIndexInput[] inputs)
+{
+	for (uint index = 1; index < inputs.length; index++)
+	{
+		SymbolIndexInput current = inputs[index];
+		uint position = index;
+		while (position != 0 && compareSymbolInputs(inputs[position - 1], current) > 0)
+		{
+			inputs[position] = inputs[position - 1];
+			position--;
+		}
+		inputs[position] = current;
+	}
+}
+
+int compareSymbolInputs(SymbolIndexInput left, SymbolIndexInput right)
+{
+	int compared = compareSymbolText(left.logicalPath, right.logicalPath);
+	if (compared != 0)
+		return compared;
+	return (uint)left.document == (uint)right.document ? 0
+		: (uint)left.document < (uint)right.document ? -1 : 1;
+}
+
+int compareSymbolText(const char[] left, const char[] right)
+{
+	nuint common = left.length < right.length ? left.length : right.length;
+	for (nuint index = 0; index < common; index++)
+	{
+		if (left[index] < right[index])
+			return -1;
+		if (left[index] > right[index])
+			return 1;
+	}
+	return left.length == right.length ? 0 : left.length < right.length ? -1 : 1;
+}
+
+escaped string copySymbolPath(const char[] value, within allocator)
+{
+	char[] copy = new char[value.length + 1];
+	if (copy.elements == null)
+		return null;
+	for (nuint index = 0; index < value.length; index++)
+		copy[index] = value[index];
+	copy[value.length] = '\0';
+	return (string)copy.elements;
+}
+
+bool findFirstIndexedName(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	const char[] introducer,
+	out SyntaxToken name)
+{
+	name = default;
+	bool afterIntroducer = false;
+	uint tokenIndex = findSymbolToken(tree, node.span);
+	LexedDocument* document = tree.getLexedDocument();
+	while (tokenIndex < document.getTokenCount())
+	{
+		SyntaxToken token = default;
+		document.getToken(tokenIndex++, out token);
+		if (!symbolSpanContains(node.span, token.span))
+			break;
+		if (!afterIntroducer)
+		{
+			afterIntroducer = symbolTokenEquals(tree, token, introducer);
+			continue;
+		}
+		if (token.kind == IDENTIFIER)
+		{
+			name = token;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool findLastIndexedName(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	const char[] introducer,
+	out SyntaxToken name)
+{
+	name = default;
+	bool afterIntroducer = false;
+	uint tokenIndex = findSymbolToken(tree, node.span);
+	LexedDocument* document = tree.getLexedDocument();
+	while (tokenIndex < document.getTokenCount())
+	{
+		SyntaxToken token = default;
+		document.getToken(tokenIndex++, out token);
+		if (!symbolSpanContains(node.span, token.span))
+			break;
+		if (!afterIntroducer)
+		{
+			afterIntroducer = symbolTokenEquals(tree, token, introducer);
+			continue;
+		}
+		if (token.kind == IDENTIFIER)
+			name = token;
+	}
+	return name.kind == IDENTIFIER;
+}
+
+escaped string copyAliasTarget(SyntaxTree* tree, SyntaxNodeDescriptor node, within allocator)
+{
+	bool afterEquals = false;
+	uint tokenIndex = findSymbolToken(tree, node.span);
+	LexedDocument* document = tree.getLexedDocument();
+	while (tokenIndex < document.getTokenCount())
+	{
+		SyntaxToken token = default;
+		document.getToken(tokenIndex++, out token);
+		if (!symbolSpanContains(node.span, token.span))
+			break;
+		if (!afterEquals)
+		{
+			afterEquals = symbolTokenEquals(tree, token, "=");
+			continue;
+		}
+		if (token.kind == IDENTIFIER)
+			return copySymbolText(tree, token.span);
+	}
+	return copySymbolPath("");
+}
+
+SymbolDiagnostic makeSymbolResourceDiagnostic() => {
+	RESOURCE_LIMIT,
+	ERROR,
+	default,
+	(SymbolId)0,
+	default,
+	(SymbolId)0,
+};

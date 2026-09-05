@@ -27,9 +27,11 @@ owning service/workspace/snapshot façade, frozen target root, finite memory
 policy, and the bridge from resolved build/target configuration into source
 projection. `camp-syntax` provides compact UTF-8 lexical records, source trivia,
 lexical diagnostics, reusable re-lexing checkpoints, and target-agnostic
-conditional source regions. Semantic, metadata, WIR, and front-end modules are
-introduced only in the segment where each gains a real implementation
-responsibility. `camp-cli` is the initial `campc` executable: a thin client of
+conditional source regions. `camp-symbols` consumes parsed syntax to retain
+deterministic declaration-only per-file index shards; it does not perform body
+binding. Later semantic, metadata, WIR, and front-end modules are introduced
+only in the segment where each gains a real implementation responsibility.
+`camp-cli` is the initial `campc` executable: a thin client of
 the public service API that projects syntax and diagnostics as text or JSON.
 For a `.campbuild` input it uses the public build-model query to discover the
 input module's transitive static-reference closure and selected Camp sources
