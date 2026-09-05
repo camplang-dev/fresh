@@ -29,7 +29,11 @@ projection. `camp-syntax` provides compact UTF-8 lexical records, source trivia,
 lexical diagnostics, reusable re-lexing checkpoints, and target-agnostic
 conditional source regions. Semantic, metadata, WIR, and front-end modules are
 introduced only in the segment where each gains a real implementation
-responsibility.
+responsibility. `camp-cli` is the initial `campc` executable: a thin client of
+the public service API that projects syntax and diagnostics as text or JSON.
+For a `.campbuild` input it uses the public build-model query to discover the
+input module's transitive static-reference closure and selected Camp sources
+before applying that same syntax projection.
 
 During bootstrap, `camp-core` does not promise a stable native ABI. Native
 compatibility coverage is deferred until a public ABI is deliberately

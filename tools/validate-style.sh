@@ -45,6 +45,10 @@ while IFS= read -r -d '' source_file; do
 		echo "$source_file: malformed documentation tag" >&2
 		status=1
 	fi
-done < <(find "$input_root" -type f -name '*.camp' -print0 | sort -z)
+done < <(find "$input_root" -type f -name '*.camp' \
+	-not -path '*/bin/*' \
+	-not -path '*/cache/*' \
+	-not -path '*/pub/*' \
+	-not -path '*/tmp/*' -print0 | sort -z)
 
 exit "$status"

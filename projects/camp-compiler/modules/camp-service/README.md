@@ -20,8 +20,10 @@ are routine status/diagnostic results in this initial API; B5.2 documents no
 checked exceptional failure. Later service integrations may add checked errors
 only for exceptional inability to establish or use an external service.
 
-`Workspace.parseMemory()` returns an independently owned full-fidelity syntax
-tree and ordered `CompilerDiagnosticSet`. Diagnostics retain stable codes,
+`Workspace.parseMemory()` and `Workspace.parseFile()` return an independently
+owned full-fidelity syntax tree and ordered `CompilerDiagnosticSet`.
+`parseFile()` reads through the normalized filesystem source provider before
+delegating to the same parsing API. Diagnostics retain stable codes,
 severity, localization-neutral arguments, primary/related spans, and support
 both all-or-nothing caller-buffer copying and deterministic streaming. The
 returned syntax tree provides node, token, and source queries without changing

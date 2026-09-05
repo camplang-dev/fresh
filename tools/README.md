@@ -14,10 +14,15 @@ individually callable so failures can be isolated without running a build.
 
 `validate-structure.sh` derives the module graph from `.campbuild` static project
 references. It rejects cycles, missing references, duplicate module names, and
-direct inclusion of another module's Camp source.
+direct inclusion of another module's Camp source. It also rejects direct
+Waystone project references from frontend modules; only the compiler target and
+service façades may cross that boundary.
 
-The baseline orchestrator covers the registered bootstrap modules. Complete
-product coverage remains in each module's Camp `@test` suite.
+The baseline orchestrator covers the registered B1–B5 compiler modules and the
+Waystone core prerequisite. Complete product coverage remains in each module's
+Camp `@test` suite. A successful build installs the host `campc` executable
+directly in `projects/camp-compiler/bin/`; target-specific build intermediates
+remain below that directory.
 
 ## External test exceptions
 

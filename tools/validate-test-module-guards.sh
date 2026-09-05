@@ -13,7 +13,8 @@ while IFS= read -r -d '' source_file; do
 		status=1
 	fi
 done < <(find "$repo_root/projects" -path '*/tests/*.camp' -type f \
-	-not -path '*/cache/*' -print0 | sort -z)
+	-not -path '*/cache/*' \
+	-not -path '*/tests/c_abi/*' -print0 | sort -z)
 
 if [ "$status" -eq 0 ]; then
 

@@ -84,7 +84,8 @@ done < <(find "$repo_root/projects" -type f -name '*.campbuild' \
 	-not -path '*/bin/*' \
 	-not -path '*/pub/*' \
 	-not -path '*/cache/*' \
-	-not -path '*/tmp/*' | sort)
+	-not -path '*/tmp/*' \
+	-not -path '*/tests/c_abi/*' | sort)
 
 while IFS=$'\t' read -r module build_path; do
 	[ "$module" = "module" ] && continue
@@ -107,6 +108,16 @@ while IFS=$'\t' read -r module build_path; do
 			echo "STRUCT106 unknown-dependency $module:$reference" >&2
 			exit 1
 		fi
+		case "$module" in
+			camp-core|camp-syntax|camp-build|camp-workspace|camp-cli)
+				case "$dependency_path" in
+					"$repo_root"/projects/wstn-waystone/*)
+						echo "STRUCT111 frontend-waystone-dependency $module:$dependency" >&2
+						exit 1
+						;;
+				esac
+				;;
+		esac
 		printf '%s %s\n' "$dependency" "$module" >> "$edge_file"
 	done < <(rg '^--project-reference ' "$build_path" || true)
 done < "$module_file"
