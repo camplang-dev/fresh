@@ -1,0 +1,804 @@
+namespace Camp;
+
+inline uint COMPILER_SEMANTIC_MAX_DIAGNOSTICS = 16384;
+inline ulong COMPILER_SEMANTIC_HASH_OFFSET = 1469598103934665603;
+inline ulong COMPILER_SEMANTIC_HASH_PRIME = 1099511628211;
+
+/// Identifies the semantic query represented by one dependency-trace event.
+export enum CompilerDependencyQueryKind: uint
+{
+	BODY = 5,
+}
+
+/// Reports whether a dependency query reused or recomputed its result.
+export enum CompilerDependencyQueryDisposition: uint
+{
+	REUSED = 1,
+	RECOMPUTED = 2,
+}
+
+/// Explains why a dependency query could not reuse its previous result.
+export enum CompilerDependencyInvalidationReason: uint
+{
+	NONE,
+	CACHE_MISS,
+	BODY_CHANGED,
+	PUBLIC_SIGNATURE_CHANGED,
+}
+
+internal escaped class CompilerSemanticCachedBody
+{
+	uint body;
+	ulong inputFingerprint;
+	ulong signatureFingerprint;
+	ulong resultFingerprint;
+	uint bodyCount;
+	uint expressionCount;
+	uint demandCount;
+	SemanticBodyDiagnostic[] diagnostics;
+	uint diagnosticCount;
+	bool initialized;
+
+	CompilerSemanticCachedBody(
+		uint body,
+		ulong inputFingerprint,
+		ulong signatureFingerprint,
+		SemanticBodyAnalysis* analysis,
+		within this.allocator)
+	{
+		this.body = body;
+		this.inputFingerprint = inputFingerprint;
+		this.signatureFingerprint = signatureFingerprint;
+		this.bodyCount = analysis.getBodyCount();
+		this.expressionCount = analysis.getExpressionCount();
+		this.demandCount = analysis.getDemandCount();
+		this.diagnosticCount = analysis.getDiagnosticCount();
+		this.diagnostics = new SemanticBodyDiagnostic[
+			this.diagnosticCount == 0 ? 1 : this.diagnosticCount] {};
+		if (this.diagnostics.elements == null)
+			return;
+		for (uint index = 0; index < this.diagnosticCount; index++)
+			this.diagnostics[index] = analysis.getDiagnostic(index);
+		this.resultFingerprint = fingerprintCompilerSemanticCachedBody(this);
+		this.initialized = this.resultFingerprint != 0;
+	}
+
+	~CompilerSemanticCachedBody()
+	{
+		within (this.allocator) delete this.diagnostics;
+	}
+
+	static CompilerSemanticCachedBody* capture(
+		uint body,
+		ulong inputFingerprint,
+		ulong signatureFingerprint,
+		SemanticBodyAnalysis* analysis,
+		within allocator)
+	{
+		CompilerSemanticCachedBody* cached = new CompilerSemanticCachedBody(
+			body, inputFingerprint, signatureFingerprint, analysis);
+		if (cached == null || !cached.initialized)
+		{
+			if (cached != null)
+				delete cached;
+			return null;
+		}
+		return cached;
+	}
+
+	uint getBody() => this.body;
+	ulong getInputFingerprint() => this.inputFingerprint;
+	ulong getSignatureFingerprint() => this.signatureFingerprint;
+	ulong getResultFingerprint() => this.resultFingerprint;
+	uint getBodyCount() => this.bodyCount;
+	uint getExpressionCount() => this.expressionCount;
+	uint getDemandCount() => this.demandCount;
+	uint getDiagnosticCount() => this.diagnosticCount;
+	SemanticBodyDiagnostic getDiagnostic(uint index) => index < this.diagnosticCount
+		? this.diagnostics[index] : default;
+	nuint getResidentBytes() => sizeof(CompilerSemanticCachedBody)
+		+ this.diagnostics.length * sizeof(SemanticBodyDiagnostic);
+}
+
+internal struct CompilerSemanticCacheProbe
+{
+	escaped CompilerSemanticCachedBody* cached;
+	uint generation;
+	CompilerDependencyInvalidationReason invalidationReason;
+	bool reused;
+}
+
+internal struct CompilerSemanticCacheEntry
+{
+	escaped CompilerSemanticCachedBody* cached;
+}
+
+internal escaped class CompilerSemanticCache
+{
+	CompilerSemanticCacheEntry[] entries;
+	uint nextReplacement;
+	uint generation;
+	nuint currentBytes;
+	nuint peakBytes;
+	uint evictionCount;
+	uint reusedCount;
+	uint recomputedCount;
+	bool initialized;
+
+	CompilerSemanticCache(uint capacity, within this.allocator)
+	{
+		this.entries = new CompilerSemanticCacheEntry[
+			capacity == 0 ? 1 : capacity] {};
+		for (uint index = 0; index < this.entries.length; index++)
+			this.entries[index] = default;
+		this.initialized = this.entries.elements != null;
+	}
+
+	internal ~CompilerSemanticCache()
+	{
+		within (this.allocator)
+		{
+			for (uint index = 0; index < this.entries.length; index++)
+				if (this.entries[index].cached != null)
+					delete this.entries[index].cached;
+			delete this.entries;
+		}
+	}
+
+	internal static CompilerSemanticCache* begin(uint capacity, within allocator)
+	{
+		CompilerSemanticCache* cache = new CompilerSemanticCache(capacity);
+		if (cache == null || !cache.initialized)
+		{
+			if (cache != null)
+				delete cache;
+			return null;
+		}
+		return cache;
+	}
+
+	CompilerSemanticCacheProbe probe(
+		uint body,
+		ulong inputFingerprint,
+		ulong signatureFingerprint)
+	{
+		this.generation++;
+		for (uint index = 0; index < this.entries.length; index++)
+		{
+			CompilerSemanticCachedBody* entry = this.entries[index].cached;
+			if (entry == null || entry.getBody() != body)
+				continue;
+			if (entry.getInputFingerprint() == inputFingerprint)
+			{
+				this.reusedCount++;
+				return { this.entries[index].cached, this.generation,
+					CompilerDependencyInvalidationReason.NONE, true };
+			}
+			this.recomputedCount++;
+			CompilerDependencyInvalidationReason invalidationReason = entry.getSignatureFingerprint()
+				!= signatureFingerprint
+				? CompilerDependencyInvalidationReason.PUBLIC_SIGNATURE_CHANGED
+				: CompilerDependencyInvalidationReason.BODY_CHANGED;
+			return { null, this.generation,
+				invalidationReason,
+				false };
+		}
+		this.recomputedCount++;
+		return { null, this.generation,
+			CompilerDependencyInvalidationReason.CACHE_MISS, false };
+	}
+
+	bool record(escaped CompilerSemanticCachedBody* cached)
+	{
+		if (cached == null)
+			return false;
+		uint index = (uint)(this.nextReplacement++ % this.entries.length);
+		if (this.entries[index].cached != null)
+		{
+			this.currentBytes -= this.entries[index].cached.getResidentBytes();
+			within (this.allocator) delete this.entries[index].cached;
+			this.evictionCount++;
+		}
+		this.entries[index].cached = cached;
+		this.currentBytes += cached.getResidentBytes();
+		if (this.currentBytes > this.peakBytes)
+			this.peakBytes = this.currentBytes;
+		return true;
+	}
+
+	nuint getCurrentBytes() => this.currentBytes;
+	nuint getPeakBytes() => this.peakBytes;
+	uint getEvictionCount() => this.evictionCount;
+	uint getReusedCount() => this.reusedCount;
+	uint getRecomputedCount() => this.recomputedCount;
+	uint getResidentPartitionCount()
+	{
+		uint count = 0;
+		for (uint index = 0; index < this.entries.length; index++)
+			if (this.entries[index].cached != null)
+				count++;
+		return count;
+	}
+}
+
+/// Summarizes bounded semantic-cache activity without exposing storage layout.
+export struct CompilerCacheStatistics
+{
+	nuint residentBytes;
+	nuint peakBytes;
+	uint residentPartitionCount;
+	uint evictionCount;
+	uint reusedCount;
+	uint recomputedCount;
+
+	/// Returns currently resident semantic-result bytes.
+	public nuint getResidentBytes() => this.residentBytes;
+	/// Returns the highest observed resident semantic-result byte count.
+	public nuint getPeakBytes() => this.peakBytes;
+	/// Returns the number of retained semantic partitions.
+	public uint getResidentPartitionCount() => this.residentPartitionCount;
+	/// Returns the number of completed semantic-result evictions.
+	public uint getEvictionCount() => this.evictionCount;
+	/// Returns the cumulative number of exact semantic-result reuses.
+	public uint getReusedCount() => this.reusedCount;
+	/// Returns the cumulative number of semantic recomputations.
+	public uint getRecomputedCount() => this.recomputedCount;
+}
+
+/// Summarizes semantic analysis for one immutable source snapshot.
+export struct CompilerSemanticSummary
+{
+	DocumentId document;
+	SourceId source;
+	VersionStamp version;
+	ulong fingerprint;
+	uint bodyCount;
+	uint diagnosticCount;
+	uint expressionCount;
+	uint demandCount;
+	uint reusedBodyCount;
+	uint recomputedBodyCount;
+
+	/// Returns the document associated with this analysis.
+	public DocumentId getDocument() => this.document;
+	/// Returns the immutable source identity associated with this analysis.
+	public SourceId getSource() => this.source;
+	/// Returns the snapshot version associated with this analysis.
+	public VersionStamp getVersion() => this.version;
+	/// Returns the deterministic identity of the semantic output.
+	public ulong getFingerprint() => this.fingerprint;
+	/// Returns the number of requested body analyses completed.
+	public uint getBodyCount() => this.bodyCount;
+	/// Returns the number of retained semantic diagnostics.
+	public uint getDiagnosticCount() => this.diagnosticCount;
+	/// Returns the number of retained bound expressions.
+	public uint getExpressionCount() => this.expressionCount;
+	/// Returns the number of retained body-demand records.
+	public uint getDemandCount() => this.demandCount;
+	/// Returns the number of body results reused from the cache.
+	public uint getReusedBodyCount() => this.reusedBodyCount;
+	/// Returns the number of body results recomputed for this request.
+	public uint getRecomputedBodyCount() => this.recomputedBodyCount;
+}
+
+/// Describes one source-range diagnostic from semantic body analysis.
+export struct CompilerSemanticDiagnostic
+{
+	uint code;
+	uint body;
+	SourceLocation location;
+	SourceLocation related;
+	uint sourceType;
+	uint destinationType;
+
+	/// Returns the stable semantic diagnostic code.
+	public uint getCode() => this.code;
+	/// Returns the snapshot-local body identity that reported this diagnostic.
+	public uint getBody() => this.body;
+	/// Returns the primary source location.
+	public SourceLocation getLocation() => this.location;
+	/// Returns the related source location when one is available.
+	public SourceLocation getRelated() => this.related;
+	/// Returns the source type identity associated with this diagnostic.
+	public uint getSourceType() => this.sourceType;
+	/// Returns the destination type identity associated with this diagnostic.
+	public uint getDestinationType() => this.destinationType;
+}
+
+/// Describes one completed incremental query without exposing cache storage.
+export struct CompilerDependencyTraceEvent
+{
+	CompilerDependencyQueryKind queryKind;
+	uint owner;
+	uint subject;
+	CompilerDependencyQueryDisposition disposition;
+	CompilerDependencyInvalidationReason invalidationReason;
+	uint generation;
+	ulong resultFingerprint;
+	uint dependencyCount;
+
+	/// Returns the stable query-kind value.
+	public CompilerDependencyQueryKind getQueryKind() => this.queryKind;
+	/// Returns the snapshot-local owner component of the query key.
+	public uint getOwner() => this.owner;
+	/// Returns the snapshot-local subject component of the query key.
+	public uint getSubject() => this.subject;
+	/// Returns whether the query reused or recomputed its result.
+	public CompilerDependencyQueryDisposition getDisposition() => this.disposition;
+	/// Returns the stable invalidation reason.
+	public CompilerDependencyInvalidationReason getInvalidationReason() =>
+		this.invalidationReason;
+	/// Returns the completed incremental generation.
+	public uint getGeneration() => this.generation;
+	/// Returns the deterministic semantic-result identity.
+	public ulong getResultFingerprint() => this.resultFingerprint;
+	/// Returns the number of completed body dependencies observed for the query.
+	public uint getDependencyCount() => this.dependencyCount;
+}
+
+/// Receives one optional bounded dependency trace.
+export escaped interface CompilerDependencyTraceSink
+{
+	/// Begins one trace transaction.
+	public bool begin();
+	/// Receives one completed query event.
+	public bool write(CompilerDependencyTraceEvent value);
+	/// Commits the complete trace transaction.
+	public bool commit();
+	/// Discards an incomplete trace transaction.
+	public void abort();
+}
+
+/// Owns semantic summaries, diagnostics, and trace events for one snapshot.
+export escaped class CompilerSemanticAnalysis
+{
+	CompilerSemanticSummary summary;
+	escaped CompilerSemanticDiagnostic[] diagnostics;
+	uint diagnosticCount;
+	escaped CompilerDependencyTraceEvent[] traces;
+	uint traceCount;
+	escaped SymbolIndex* symbols;
+	escaped SemanticTypeSystem* types;
+	escaped SemanticSignatureSet* signatures;
+	bool initialized;
+
+	CompilerSemanticAnalysis(
+		DocumentId document,
+		SourceId source,
+		VersionStamp version,
+		escaped SymbolIndex* symbols,
+		escaped SemanticTypeSystem* types,
+		escaped SemanticSignatureSet* signatures,
+		uint diagnosticCapacity,
+		uint traceCapacity,
+		within this.allocator)
+	{
+		this.summary.document = document;
+		this.summary.source = source;
+		this.summary.version = version;
+		this.symbols = symbols;
+		this.types = types;
+		this.signatures = signatures;
+		this.diagnostics = new CompilerSemanticDiagnostic[
+			diagnosticCapacity == 0 ? 1 : diagnosticCapacity] {};
+		this.traces = new CompilerDependencyTraceEvent[
+			traceCapacity == 0 ? 1 : traceCapacity] {};
+		this.initialized = this.diagnostics.elements != null && this.traces.elements != null;
+	}
+
+	public ~CompilerSemanticAnalysis()
+	{
+		within (this.allocator)
+		{
+			delete this.signatures;
+			delete this.types;
+			delete this.symbols;
+			delete this.traces;
+			delete this.diagnostics;
+		}
+	}
+
+	/// Returns the immutable snapshot-bound semantic summary.
+	public CompilerSemanticSummary getSummary() => this.summary;
+	/// Returns the number of retained structured semantic diagnostics.
+	public uint getDiagnosticCount() => this.diagnosticCount;
+	/// Returns one semantic diagnostic, or a zero descriptor when out of range.
+	public CompilerSemanticDiagnostic getDiagnostic(uint index) =>
+		index < this.diagnosticCount ? this.diagnostics[index] : default;
+	/// Returns the number of retained incremental trace events.
+	public uint getDependencyTraceCount() => this.traceCount;
+	/// Emits a complete Camp metadata interface for this semantic snapshot.
+	/// @remarks The returned artifact is independent of this analysis. Emission is
+	/// explicit and does not run during ordinary semantic analysis.
+	/// - options: Selects the logical identity and version stored in the artifact.
+	/// - allocator: Supplies the returned artifact and temporary encoder state.
+	public CompilerMetadataEmitResult emitMetadata(
+		CompilerMetadataOptions options,
+		within Allocator* allocator) => emitCompilerSemanticMetadata(this, options);
+	/// Streams the optional bounded trace in one transactional operation.
+	/// @remarks A sink failure aborts the transaction and returns
+	/// a failed status. Calling this method never performs semantic work.
+	public OperationStatus writeDependencyTrace(CompilerDependencyTraceSink* sink)
+	{
+		if (sink == null)
+			return INVALID_ARGUMENT;
+		if (!sink.begin())
+			return FAILED;
+		for (uint index = 0; index < this.traceCount; index++)
+			if (!sink.write(this.traces[index]))
+			{
+				sink.abort();
+				return FAILED;
+			}
+		if (!sink.commit())
+		{
+			sink.abort();
+			return FAILED;
+		}
+		return OK;
+	}
+
+	bool appendDiagnostic(SemanticBodyDiagnostic diagnostic)
+	{
+		if (this.diagnosticCount == this.diagnostics.length)
+			return false;
+		this.diagnostics[this.diagnosticCount++] = {
+			(uint)diagnostic.code,
+			(uint)diagnostic.body,
+			diagnostic.location,
+			diagnostic.related,
+			(uint)diagnostic.sourceType,
+			(uint)diagnostic.destinationType,
+		};
+		return true;
+	}
+
+	bool appendTrace(
+		uint owner,
+		uint subject,
+		bool reused,
+		CompilerDependencyInvalidationReason invalidationReason,
+		uint generation,
+		ulong resultFingerprint,
+		uint completedDependencyCount)
+	{
+		if (this.traceCount == this.traces.length)
+			return false;
+		CompilerDependencyQueryDisposition disposition = reused
+			? CompilerDependencyQueryDisposition.REUSED
+			: CompilerDependencyQueryDisposition.RECOMPUTED;
+		this.traces[this.traceCount++] = {
+			CompilerDependencyQueryKind.BODY,
+			owner,
+			subject,
+			disposition,
+			invalidationReason,
+			generation,
+			resultFingerprint,
+			completedDependencyCount,
+		};
+		return true;
+	}
+
+	internal SymbolIndex* metadataSymbols() => this.symbols;
+	internal SemanticTypeSystem* metadataTypes() => this.types;
+	internal SemanticSignatureSet* metadataSignatures() => this.signatures;
+}
+
+/// Contains one snapshot-bound semantic analysis result.
+export struct CompilerSemanticAnalysisResult
+{
+	OperationStatus status;
+	escaped CompilerSemanticAnalysis* analysis;
+	ServiceDiagnostic diagnostic;
+
+	/// Reports whether semantic analysis completed.
+	public bool succeeded() => this.status == OK && this.analysis != null;
+	/// Returns the operation status for this analysis request.
+	public OperationStatus getStatus() => this.status;
+	/// Returns the independently owned semantic analysis when available.
+	public escaped CompilerSemanticAnalysis* getAnalysis() => this.analysis;
+	/// Returns the structured service diagnostic for a failed request.
+	public ServiceDiagnostic getDiagnostic() => this.diagnostic;
+}
+
+internal CompilerSemanticAnalysisResult analyzeCompilerSnapshot(
+	DocumentId document,
+	SourceId source,
+	VersionStamp version,
+	const byte[] bytes,
+	CompilerSemanticCache* cache,
+	within Allocator* allocator)
+{
+	if (cache == null)
+		return { INVALID_ARGUMENT, null, makeServiceDiagnostic(
+			ServiceDiagnosticCode.CLOSED_OWNER, document) };
+	char[] text = new char[bytes.length] finally delete;
+	if (bytes.length != 0 && text.elements == null)
+		return { RESOURCE_LIMIT, null, makeServiceDiagnostic(
+			ServiceDiagnosticCode.RESOURCE_BUDGET_EXCEEDED, document) };
+	for (nuint index = 0; index < bytes.length; index++)
+		text[index] = (char)bytes[index];
+	SyntaxTreeCreateResult parsed = parse(text);
+	if (!parsed.succeeded())
+		return { parsed.status, null, makeServiceDiagnostic(
+			ServiceDiagnosticCode.INVALID_SOURCE, document) };
+	SyntaxTree* tree = parsed.tree;
+	fixed SymbolIndexInput[1] inputs = [ { document, "<snapshot>", tree } ];
+	SymbolIndexBuildResult indexed = SymbolIndex.build(inputs[..]);
+	if (!indexed.succeeded())
+	{
+		delete tree;
+		return { indexed.status, null, makeServiceDiagnostic(
+			ServiceDiagnosticCode.INVALID_SOURCE, document) };
+	}
+	SymbolIndex* symbols = indexed.index;
+	SemanticTypeSystem* types = SemanticTypeSystem.begin();
+	if (types == null)
+	{
+		delete symbols;
+		delete tree;
+		return { RESOURCE_LIMIT, null, makeServiceDiagnostic(
+			ServiceDiagnosticCode.RESOURCE_BUDGET_EXCEEDED, document) };
+	}
+	SemanticTypeBindResult typeResult = bindSemanticTypes(types, inputs[..], symbols);
+	if (!typeResult.succeeded())
+	{
+		delete types;
+		delete symbols;
+		delete tree;
+		return { typeResult.status, null, makeServiceDiagnostic(
+			ServiceDiagnosticCode.INVALID_SOURCE, document) };
+	}
+	SemanticSignatureSet* signatures = SemanticSignatureSet.begin();
+	if (signatures == null)
+	{
+		delete types;
+		delete symbols;
+		delete tree;
+		return { RESOURCE_LIMIT, null, makeServiceDiagnostic(
+			ServiceDiagnosticCode.RESOURCE_BUDGET_EXCEEDED, document) };
+	}
+	SemanticSignatureBindResult signatureResult = bindSemanticSignatures(
+		signatures, types, inputs[..], symbols);
+	if (!signatureResult.succeeded())
+	{
+		delete signatures;
+		delete types;
+		delete symbols;
+		delete tree;
+		return { signatureResult.status, null, makeServiceDiagnostic(
+			ServiceDiagnosticCode.INVALID_SOURCE, document) };
+	}
+	uint signatureCount = signatures.getSignatureCount();
+	uint diagnosticCapacity = signatureCount > COMPILER_SEMANTIC_MAX_DIAGNOSTICS / 4
+		? COMPILER_SEMANTIC_MAX_DIAGNOSTICS : signatureCount * 4;
+	CompilerSemanticAnalysis* analysis = new CompilerSemanticAnalysis(
+		document, source, version, symbols, types, signatures, diagnosticCapacity,
+		signatureCount);
+	if (analysis == null || !analysis.initialized)
+	{
+		if (analysis != null)
+			delete analysis;
+		else
+		{
+			delete signatures;
+			delete types;
+			delete symbols;
+		}
+		delete tree;
+		return { RESOURCE_LIMIT, null, makeServiceDiagnostic(
+			ServiceDiagnosticCode.RESOURCE_BUDGET_EXCEEDED, document) };
+	}
+
+	for (uint signatureIndex = 0; signatureIndex < signatureCount; signatureIndex++)
+	{
+		SemanticSignatureDescriptor signature = signatures.getSignatureAt(signatureIndex);
+		uint flags = (uint)signature.getFlags();
+		if ((flags & ((uint)SemanticCallableFlags.EXTERN
+			| (uint)SemanticCallableFlags.ABSTRACT)) != 0)
+			continue;
+		ulong bodyFingerprint = compilerSemanticBodySourceFingerprint(bytes, signature);
+		ulong signatureFingerprint = compilerSemanticPublicSignatureFingerprint(signatures);
+		ulong inputFingerprint = combineCompilerSemanticFingerprints(
+			bodyFingerprint, signatureFingerprint);
+		if (inputFingerprint == 0)
+		{
+			delete analysis;
+			delete tree;
+			return { RESOURCE_LIMIT, null, makeServiceDiagnostic(
+				ServiceDiagnosticCode.RESOURCE_BUDGET_EXCEEDED, document) };
+		}
+		uint body = signature.getId().raw();
+		CompilerSemanticCacheProbe probe = cache.probe(
+			body, inputFingerprint, signatureFingerprint);
+		CompilerSemanticCachedBody* cached = probe.cached;
+		if (cached == null)
+		{
+			SemanticBodyAnalysis* bound = SemanticBodyAnalysis.begin();
+			if (bound == null)
+			{
+				delete analysis;
+				delete tree;
+				return { RESOURCE_LIMIT, null, makeServiceDiagnostic(
+					ServiceDiagnosticCode.RESOURCE_BUDGET_EXCEEDED, document) };
+			}
+			SemanticBodyBindResult boundResult = bindSemanticBody(
+				bound, types, signatures, inputs[..], symbols, signature.getId());
+			if (boundResult.status == OperationStatus.RESOURCE_LIMIT)
+			{
+				delete bound;
+				delete analysis;
+				delete tree;
+				return { RESOURCE_LIMIT, null, makeServiceDiagnostic(
+					ServiceDiagnosticCode.RESOURCE_BUDGET_EXCEEDED, document) };
+			}
+			cached = CompilerSemanticCachedBody.capture(
+				body, inputFingerprint, signatureFingerprint, bound);
+			delete bound;
+			if (cached == null || !cache.record(cached))
+			{
+				if (cached != null)
+					delete cached;
+				delete analysis;
+				delete tree;
+				return { RESOURCE_LIMIT, null, makeServiceDiagnostic(
+					ServiceDiagnosticCode.RESOURCE_BUDGET_EXCEEDED, document) };
+			}
+		}
+		if (cached.getBodyCount() != 0)
+			analysis.summary.bodyCount++;
+		analysis.summary.expressionCount += cached.getExpressionCount();
+		analysis.summary.demandCount += cached.getDemandCount();
+		if (probe.reused)
+			analysis.summary.reusedBodyCount++;
+		else
+			analysis.summary.recomputedBodyCount++;
+		uint completedDependencies = cached.getDemandCount() == 0
+			? 0 : cached.getDemandCount() - 1;
+		if (!analysis.appendTrace(1, body, probe.reused,
+			probe.invalidationReason, probe.generation,
+			cached.getResultFingerprint(), completedDependencies))
+		{
+			delete analysis;
+			delete tree;
+			return { RESOURCE_LIMIT, null, makeServiceDiagnostic(
+				ServiceDiagnosticCode.RESOURCE_BUDGET_EXCEEDED, document) };
+		}
+		for (uint diagnosticIndex = 0;
+			diagnosticIndex < cached.getDiagnosticCount(); diagnosticIndex++)
+			if (!analysis.appendDiagnostic(cached.getDiagnostic(diagnosticIndex)))
+			{
+				delete analysis;
+				delete tree;
+				return { RESOURCE_LIMIT, null,
+					makeServiceDiagnostic(ServiceDiagnosticCode.RESOURCE_BUDGET_EXCEEDED,
+						document) };
+			}
+	}
+	delete tree;
+	analysis.summary.diagnosticCount = analysis.diagnosticCount;
+	analysis.summary.fingerprint = compilerSemanticAnalysisFingerprint(analysis.summary);
+	return { OK, analysis, default };
+}
+
+ulong compilerSemanticBodySourceFingerprint(
+	const byte[] bytes,
+	SemanticSignatureDescriptor body)
+{
+	TextSpan span = body.getSpan();
+	if (span.start > bytes.length || span.length > bytes.length - span.start)
+		return 0;
+	ulong hash = COMPILER_SEMANTIC_HASH_OFFSET;
+	for (uint index = 0; index < span.length; index++)
+		hash = updateCompilerSemanticHash(hash, (uint)bytes[span.start + index]);
+	return hash == 0 ? 1 : hash;
+}
+
+ulong compilerSemanticPublicSignatureFingerprint(SemanticSignatureSet* signatures)
+{
+	ulong hash = COMPILER_SEMANTIC_HASH_OFFSET;
+	for (uint signatureIndex = 0;
+		signatureIndex < signatures.getSignatureCount(); signatureIndex++)
+	{
+		SemanticSignatureDescriptor signature = signatures.getSignatureAt(signatureIndex);
+		if (signature.getVisibility() != SymbolVisibility.PUBLIC
+			&& signature.getVisibility() != SymbolVisibility.EXPORT)
+			continue;
+		hash = updateCompilerSemanticHash(hash, signature.getId().raw());
+		hash = updateCompilerSemanticHash(hash, signature.getResultType().raw());
+		hash = updateCompilerSemanticHash(hash, (uint)signature.getFlags());
+		hash = updateCompilerSemanticTextHash(hash, signature.getSourceName());
+		for (uint parameterIndex = 0;
+			parameterIndex < signature.getParameterCount(); parameterIndex++)
+		{
+			SemanticParameterDescriptor parameter = signatures.getParameter(
+				signature.getId(), parameterIndex);
+			hash = updateCompilerSemanticHash(hash, parameter.getType().raw());
+			hash = updateCompilerSemanticHash(hash, (uint)parameter.getFlags());
+			hash = updateCompilerSemanticTextHash(hash, parameter.getName());
+		}
+	}
+	return hash == 0 ? 1 : hash;
+}
+
+ulong combineCompilerSemanticFingerprints(ulong body, ulong signatures)
+{
+	if (body == 0 || signatures == 0)
+		return 0;
+	ulong hash = COMPILER_SEMANTIC_HASH_OFFSET;
+	hash = updateCompilerSemanticHash(hash, (uint)body);
+	hash = updateCompilerSemanticHash(hash, (uint)(body >> 32));
+	hash = updateCompilerSemanticHash(hash, (uint)signatures);
+	hash = updateCompilerSemanticHash(hash, (uint)(signatures >> 32));
+	return hash == 0 ? 1 : hash;
+}
+
+ulong compilerSemanticAnalysisFingerprint(CompilerSemanticSummary summary)
+{
+	ulong hash = COMPILER_SEMANTIC_HASH_OFFSET;
+	hash = updateCompilerSemanticHash(hash, (uint)summary.document);
+	hash = updateCompilerSemanticHash(hash, (uint)summary.source);
+	hash = updateCompilerSemanticHash(hash, (uint)summary.version);
+	hash = updateCompilerSemanticHash(hash, summary.bodyCount);
+	hash = updateCompilerSemanticHash(hash, summary.diagnosticCount);
+	hash = updateCompilerSemanticHash(hash, summary.expressionCount);
+	hash = updateCompilerSemanticHash(hash, summary.demandCount);
+	return hash == 0 ? 1 : hash;
+}
+
+ulong fingerprintCompilerSemanticCachedBody(CompilerSemanticCachedBody* cached)
+{
+	ulong hash = COMPILER_SEMANTIC_HASH_OFFSET;
+	hash = updateCompilerSemanticHash(hash, cached.getBody());
+	hash = updateCompilerSemanticHash(hash, cached.getBodyCount());
+	hash = updateCompilerSemanticHash(hash, cached.getExpressionCount());
+	hash = updateCompilerSemanticHash(hash, cached.getDemandCount());
+	hash = updateCompilerSemanticHash(hash, cached.getDiagnosticCount());
+	for (uint index = 0; index < cached.getDiagnosticCount(); index++)
+	{
+		SemanticBodyDiagnostic diagnostic = cached.getDiagnostic(index);
+		hash = updateCompilerSemanticHash(hash, (uint)diagnostic.code);
+		hash = updateCompilerSemanticHash(hash, (uint)diagnostic.body);
+		hash = updateCompilerSemanticHash(hash, (uint)diagnostic.location.document);
+		hash = updateCompilerSemanticHash(hash, diagnostic.location.span.start);
+		hash = updateCompilerSemanticHash(hash, diagnostic.location.span.length);
+		hash = updateCompilerSemanticHash(hash, (uint)diagnostic.related.document);
+		hash = updateCompilerSemanticHash(hash, diagnostic.related.span.start);
+		hash = updateCompilerSemanticHash(hash, diagnostic.related.span.length);
+		hash = updateCompilerSemanticHash(hash, (uint)diagnostic.sourceType);
+		hash = updateCompilerSemanticHash(hash, (uint)diagnostic.destinationType);
+	}
+	return hash == 0 ? 1 : hash;
+}
+
+ulong updateCompilerSemanticTextHash(ulong hash, const char[] value)
+{
+	for (nuint index = 0; index < value.length; index++)
+		hash = updateCompilerSemanticHash(hash, (uint)(byte)value[index]);
+	return hash;
+}
+
+ulong updateCompilerSemanticHash(ulong hash, uint value)
+{
+	for (uint byteIndex = 0; byteIndex < 4; byteIndex++)
+	{
+		hash ^= (ulong)(byte)(value >> (byteIndex * 8));
+		hash *= COMPILER_SEMANTIC_HASH_PRIME;
+	}
+	return hash;
+}
+
+internal CompilerCacheStatistics summarizeCompilerCache(CompilerSemanticCache* cache)
+{
+	if (cache == null)
+		return default;
+	return {
+		cache.getCurrentBytes(),
+		cache.getPeakBytes(),
+		cache.getResidentPartitionCount(),
+		cache.getEvictionCount(),
+		cache.getReusedCount(),
+		cache.getRecomputedCount(),
+	};
+}

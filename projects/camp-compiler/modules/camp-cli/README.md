@@ -32,3 +32,29 @@ The module depends directly on the `camp-service`/`camp-build` façade,
 `ext-argparser`, and `ext-json`. Its platform-local directory adapter is private
 to this executable module. It does not reference Waystone modules; the service
 remains the target boundary.
+
+## Semantic and metadata queries
+
+```sh
+campc analyze INPUT.camp --result-format json --cache-stats --dependency-trace
+campc metadata emit INPUT.camp --output OUTPUT.wir
+campc metadata json INPUT.camp
+campc api compare BASELINE.wir CANDIDATE.wir
+```
+
+`analyze` publishes one immutable source snapshot and reports its semantic
+summary and structured diagnostics. `--cache-stats` appends only bounded totals;
+`--dependency-trace` streams the completed body-query observations and is never
+enabled implicitly. Neither option changes the semantic result.
+
+`metadata emit` writes a complete metadata-only WIR artifact containing the
+versioned `camp.api` and `camp.wir-map` sets. `metadata json` opens the same
+artifact shape from source or WIR and writes its deterministic JSON projection
+only to the requested output stream. `metadata json --max-declarations COUNT`
+and `--max-bytes BYTES` bound that projection. `api compare` accepts source or WIR inputs
+and reports bounded stable-key API differences through the same compiler-service
+operation used by direct clients.
+
+The commands use these exit codes: `0` for a completed conforming operation,
+`1` for invalid input, I/O, or semantic diagnostics, `2` for command misuse, and
+`3` when `api compare` completed successfully but found API differences.

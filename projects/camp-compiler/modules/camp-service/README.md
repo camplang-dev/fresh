@@ -33,6 +33,18 @@ returned syntax tree provides node, token, and source queries without changing
 published snapshots. `Workspace.loadBuildModel()` exposes the same diagnostic
 shape for closed `.campbuild` input universes.
 
+`Workspace.analyze()` accepts a published snapshot and returns an independently
+owned semantic result. Its summary, structured diagnostics, optional streamed
+dependency trace, and metadata projection remain tied to that immutable source
+snapshot. Releasing the analysis releases its semantic model. Repeated matching
+body queries may reuse the workspace's bounded cache; `getCacheStatistics()`
+reports totals only and intentionally does not expose cache entries or storage
+addresses. `CompilerSemanticAnalysis.emitMetadata()` produces an independently
+owned metadata-only WIR artifact containing `camp.api` and `camp.wir-map`.
+Its JSON view is streamed only when the caller supplies a sink. Static
+`CompilerService.openMetadata()` validates and copies caller WIR bytes, while
+`compareMetadata()` compares two such artifacts by stable declaration key.
+
 The generated-C ABI fixture lives in [tests/c_abi](tests/c_abi/README.md). It
 is the narrow documented exception to the normal Camp `@test` rule because it
 must compile and execute an actual C caller against generated Camp exports.
