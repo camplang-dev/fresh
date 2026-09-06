@@ -17,6 +17,13 @@ Signature binding retains declared parameter order, defaults and source-capture
 forms, generic capabilities, attributes, async/iterator contracts, overload
 identity, and property metadata.
 
+Checked errors are part of those callable contracts: callers must catch or
+propagate a declared `thrown` type, and implementations preserve interface and
+override error channels. Public and exported APIs are checked for constructor,
+parameter, prepared-result, and external-ABI shapes that would be unsafe or
+surprising for callers. Invalid source remains a diagnostic result rather than
+an exception from the compiler-facing API.
+
 `bindSemanticBody()` binds one callable and the source bodies it directly
 demands, retaining compact expression, flow, lifetime, diagnostic, and trace
 results in `SemanticBodyAnalysis`. `bindSemanticConstants()` evaluates inline

@@ -118,7 +118,7 @@ public SemanticSignatureBindResult bindSemanticSignatures(
 	SemanticSignatureBindResult families = validateSemanticOverloadFamilies(signatures, types);
 	if (!families.succeeded())
 		return families;
-	return validateSemanticExportSurface(inputs, symbols);
+	return validateSemanticExportSurface(inputs, symbols, types, signatures, target);
 }
 
 SemanticSignatureBindResult bindOneSemanticSignature(
@@ -132,6 +132,11 @@ SemanticSignatureBindResult bindOneSemanticSignature(
 {
 	SemanticSignatureDescriptor signature = signatures.getSignature(
 		signatures.findBySymbol(symbol.id));
+	if (signature.visibility == SymbolVisibility.EXPORT
+		&& signatureSpanContainsText(tree, member.span, "Std::"))
+		return signatureSourceFailure(
+			SemanticSignatureDiagnosticCode.UNEXPORTED_API_TYPE,
+			symbol.document, member.span);
 	SyntaxNodeDescriptor resultNode = signatureFirstTypeNode(tree, member, 0);
 	if (signature.kind == SemanticCallableKind.CONSTRUCTOR
 		|| signature.kind == SemanticCallableKind.DESTRUCTOR)
@@ -572,9 +577,15 @@ SemanticSignatureBindResult validateSemanticOverloadFamilies(
 	return { OperationStatus.OK };
 }
 
+// Larger prepared results should use an allocator, caller buffer, or stream.
+inline ulong SEMANTIC_API_PREP_MAX_BYTES = 256;
+
 SemanticSignatureBindResult validateSemanticExportSurface(
 	SymbolIndexInput[] inputs,
-	SymbolIndex* symbols)
+	SymbolIndex* symbols,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	ResolvedTarget* target)
 {
 	for (uint index = 0; index < symbols.getSymbolCount(); index++)
 	{
@@ -593,7 +604,232 @@ SemanticSignatureBindResult validateSemanticExportSurface(
 				SemanticSignatureDiagnosticCode.INVALID_EXPORT_SURFACE,
 				symbol.document, symbol.span);
 	}
+	for (uint signatureIndex = 0;
+		signatureIndex < signatures.getSignatureCount(); signatureIndex++)
+	{
+		SemanticSignatureDescriptor signature = signatures.getSignatureAt(signatureIndex);
+		SemanticSignatureBindResult shape = validateSemanticPublicApiShape(
+			inputs, types, symbols, signatures, signature, target);
+		if (!shape.succeeded())
+			return shape;
+		SemanticSignatureBindResult contract = validateSemanticThrownContract(
+			inputs, symbols, types, signatures, signature);
+		if (!contract.succeeded())
+			return contract;
+	}
 	return { OperationStatus.OK };
+}
+
+SemanticSignatureBindResult validateSemanticPublicApiShape(
+	SymbolIndexInput[] inputs,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor signature,
+	ResolvedTarget* target)
+{
+	bool exposed = signature.visibility == SymbolVisibility.PUBLIC
+		|| signature.visibility == SymbolVisibility.EXPORT;
+	for (uint index = 0; index < signature.parameterCount; index++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature.id, index);
+		if (signature.kind == SemanticCallableKind.CONSTRUCTOR
+			&& ((uint)parameter.flags & (uint)SemanticParameterFlags.THROWN) != 0)
+			return signatureDescriptorFailure(
+				SemanticSignatureDiagnosticCode.THROWING_CONSTRUCTOR,
+				signature, parameter.span, index);
+		if (exposed && ((uint)parameter.flags & (uint)SemanticParameterFlags.IN) != 0
+			&& !semanticApiInParameterIsJustified(types, parameter.type))
+			return signatureDescriptorFailure(
+				SemanticSignatureDiagnosticCode.INVALID_IN_PARAMETER,
+				signature, parameter.span, index);
+		if (signature.visibility == SymbolVisibility.EXPORT
+			&& semanticApiTypeLeaksUnexportedSymbol(types, symbols, parameter.type))
+			return signatureDescriptorFailure(
+				SemanticSignatureDiagnosticCode.UNEXPORTED_API_TYPE,
+				signature, parameter.span, index);
+	}
+	if (signature.visibility == SymbolVisibility.EXPORT
+		&& semanticApiTypeLeaksUnexportedSymbol(types, symbols, signature.resultType))
+		return signatureDescriptorFailure(
+			SemanticSignatureDiagnosticCode.UNEXPORTED_API_TYPE,
+			signature, signature.span);
+	if (exposed && ((uint)signature.flags & (uint)SemanticCallableFlags.PREP_RESULT) != 0
+		&& semanticApiPrepResultIsLarge(types, signature.resultType, target))
+		return signatureDescriptorFailure(
+			SemanticSignatureDiagnosticCode.LARGE_PREP_RESULT,
+			signature, signature.span);
+	return { OperationStatus.OK };
+}
+
+bool semanticApiInParameterIsJustified(
+	SemanticTypeSystem* types,
+	SemanticTypeId type)
+{
+	SemanticTypeDescriptor descriptor = types.getType(type);
+	return descriptor.kind == SemanticTypeKind.GENERIC_PARAMETER;
+}
+
+bool semanticApiTypeLeaksUnexportedSymbol(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SemanticTypeId type)
+{
+	SemanticTypeDescriptor descriptor = types.getType(type);
+	if (descriptor.kind == SemanticTypeKind.POINTER
+		|| descriptor.kind == SemanticTypeKind.ARRAY
+		|| descriptor.kind == SemanticTypeKind.FIXED_ARRAY
+		|| descriptor.kind == SemanticTypeKind.OPTIONAL
+		|| descriptor.kind == SemanticTypeKind.QUALIFIED)
+		return semanticApiTypeLeaksUnexportedSymbol(types, symbols, descriptor.relatedType);
+	if ((uint)descriptor.symbol == 0)
+		return false;
+	SymbolDescriptor symbol = signatureSymbolById(symbols, descriptor.symbol);
+	return symbol.visibility != SymbolVisibility.EXPORT;
+}
+
+bool semanticApiPrepResultIsLarge(
+	SemanticTypeSystem* types,
+	SemanticTypeId type,
+	ResolvedTarget* target)
+{
+	if (target == null)
+		return false;
+	SemanticTypeLayout layout = getSemanticTypeLayout(types, type, target);
+	return layout.available() && layout.byteSize > SEMANTIC_API_PREP_MAX_BYTES;
+}
+
+SemanticSignatureBindResult validateSemanticThrownContract(
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor implementation)
+{
+	SemanticTypeId owner = types.findBySymbol(implementation.owner);
+	if (owner.isNone())
+		return { OperationStatus.OK };
+	for (uint index = 0; index < signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor required = signatures.getSignatureAt(index);
+		if (required.owner == implementation.owner
+			|| required.getSourceName().compareTo(implementation.getSourceName()) != 0)
+			continue;
+		bool interfaceContract = types.implementsInterface(owner,
+			types.findBySymbol(required.owner));
+		bool overrideContract = ((uint)implementation.flags
+			& (uint)SemanticCallableFlags.OVERRIDE) != 0
+			&& ((uint)required.flags & (uint)SemanticCallableFlags.VIRTUAL) != 0
+			&& signatureOwnerListsBase(inputs, symbols, implementation.owner,
+				required.owner);
+		if (!interfaceContract && !overrideContract)
+			continue;
+		if (!semanticCallableContractShapeMatches(signatures, implementation, required))
+			continue;
+		if (!semanticThrownParametersMatch(signatures, implementation, required))
+			return signatureDescriptorFailureRelated(
+				SemanticSignatureDiagnosticCode.INCOMPATIBLE_THROWN_CONTRACT,
+				implementation, implementation.span,
+				{ required.document, required.span });
+	}
+	return { OperationStatus.OK };
+}
+
+bool signatureOwnerListsBase(
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SymbolId owner,
+	SymbolId expectedBase)
+{
+	SymbolDescriptor ownerSymbol = signatureSymbolById(symbols, owner);
+	SymbolDescriptor baseSymbol = signatureSymbolById(symbols, expectedBase);
+	if ((uint)ownerSymbol.id == 0 || (uint)baseSymbol.id == 0)
+		return false;
+	SyntaxTree* tree = signatureSourceTree(inputs, ownerSymbol.document);
+	SyntaxNodeDescriptor declaration = signatureSourceNode(tree, ownerSymbol.span,
+		SyntaxNodeKind.TYPE_DECLARATION);
+	SyntaxNodeDescriptor bases = signatureDirectNode(tree, declaration,
+		SyntaxNodeKind.UNDERLYING_TYPE_LIST, 0);
+	return bases.id != (SyntaxId)0 && signatureSpanContainsText(tree,
+		bases.span, baseSymbol.name);
+}
+
+bool semanticCallableContractShapeMatches(
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor implementation,
+	SemanticSignatureDescriptor required)
+{
+	if (implementation.kind != required.kind
+		|| implementation.resultType != required.resultType
+		|| implementation.genericParameterCount != required.genericParameterCount
+		|| implementation.propertyKind != required.propertyKind)
+		return false;
+	uint implementationIndex = 0;
+	uint requiredIndex = 0;
+	while (true)
+	{
+		while (implementationIndex < implementation.parameterCount
+			&& ((uint)signatures.getParameter(implementation.id, implementationIndex).flags
+				& (uint)SemanticParameterFlags.THROWN) != 0)
+			implementationIndex++;
+		while (requiredIndex < required.parameterCount
+			&& ((uint)signatures.getParameter(required.id, requiredIndex).flags
+				& (uint)SemanticParameterFlags.THROWN) != 0)
+			requiredIndex++;
+		if (implementationIndex == implementation.parameterCount
+			|| requiredIndex == required.parameterCount)
+			return implementationIndex == implementation.parameterCount
+				&& requiredIndex == required.parameterCount;
+		SemanticParameterDescriptor actual = signatures.getParameter(
+			implementation.id, implementationIndex++);
+		SemanticParameterDescriptor expected = signatures.getParameter(
+			required.id, requiredIndex++);
+		if (actual.kind != expected.kind || actual.flags != expected.flags
+			|| actual.type != expected.type)
+			return false;
+	}
+	return false;
+}
+
+bool semanticThrownParametersMatch(
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor implementation,
+	SemanticSignatureDescriptor required)
+{
+	uint implementationCount = 0;
+	uint requiredCount = 0;
+	for (uint implementationParameterIndex = 0;
+		implementationParameterIndex < implementation.parameterCount;
+		implementationParameterIndex++)
+		if (((uint)signatures.getParameter(implementation.id,
+			implementationParameterIndex).flags
+			& (uint)SemanticParameterFlags.THROWN) != 0)
+			implementationCount++;
+	for (uint requiredParameterIndex = 0;
+		requiredParameterIndex < required.parameterCount;
+		requiredParameterIndex++)
+		if (((uint)signatures.getParameter(required.id,
+			requiredParameterIndex).flags
+			& (uint)SemanticParameterFlags.THROWN) != 0)
+			requiredCount++;
+	if (implementationCount != requiredCount)
+		return false;
+	uint implementationIndex = 0;
+	for (uint requiredIndex = 0; requiredIndex < required.parameterCount; requiredIndex++)
+	{
+		SemanticParameterDescriptor expected = signatures.getParameter(required.id, requiredIndex);
+		if (((uint)expected.flags & (uint)SemanticParameterFlags.THROWN) == 0)
+			continue;
+		while (implementationIndex < implementation.parameterCount
+			&& ((uint)signatures.getParameter(implementation.id, implementationIndex).flags
+				& (uint)SemanticParameterFlags.THROWN) == 0)
+			implementationIndex++;
+		if (implementationIndex == implementation.parameterCount
+			|| signatures.getParameter(implementation.id, implementationIndex).type != expected.type)
+			return false;
+		implementationIndex++;
+	}
+	return true;
 }
 
 bool makeSemanticCallableName(
@@ -1059,4 +1295,14 @@ SemanticSignatureBindResult signatureDescriptorFailure(
 	uint detail = 0) => {
 	OperationStatus.FAILED,
 	{ code, signature.id, detail, { signature.document, span } },
+};
+
+SemanticSignatureBindResult signatureDescriptorFailureRelated(
+	SemanticSignatureDiagnosticCode code,
+	SemanticSignatureDescriptor signature,
+	TextSpan span,
+	SourceLocation related,
+	uint detail = 0) => {
+	OperationStatus.FAILED,
+	{ code, signature.id, detail, { signature.document, span }, related },
 };
