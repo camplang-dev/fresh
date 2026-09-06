@@ -14,6 +14,7 @@
 | B6.4 | `f6609ab` | Demand-bound bodies, flow/lifetime diagnostics, target-materialized inline constants, and symbolic availability proof | Intel macOS: `campc test` syntax 28/28 and semantics 22/22; exact-span negative fixtures and all committed target contexts passed |
 | B6.5 | `c457ef5` | Checked errors, callable error-contract preservation, API-shape diagnostics, and no-throw invalid-program service behavior | Intel macOS: `campc test camp-semantics.campbuild` 25/25 and `campc test camp-service.campbuild` 16/16; stable checked-error/API diagnostics and consumer invalid-source status path covered |
 | B6.6 | `7a589e8` | Pre-computation query probes, separate input/result fingerprints, real semantic reuse, exact invalidation traces, and validated disposable cache records | Intel macOS: `campc test camp-workspace.campbuild` 15/15 and `campc test camp-service.campbuild` 16/16; 64 real-source and 96 graph-model deterministic edits matched clean analysis after every edit |
+| B6.7 | `f74d721` | Memory-tiered semantic partition caches, deterministic bounded scheduling, reconstructible eviction, cancellation, and partition-local diagnostics | Intel macOS: workspace 18/18 and service 16/16; 128 MiB compilation-only policy peaked at 42.5 MiB RSS in 0.29 s; one/four-worker results matched and ThreadSanitizer reported no race |
 
 Canonical plan checkboxes and commits carrying `Beta-Stage` trailers remain the
 authoritative stage-completion record.
