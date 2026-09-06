@@ -15,6 +15,7 @@
 | B6.5 | `c457ef5` | Checked errors, callable error-contract preservation, API-shape diagnostics, and no-throw invalid-program service behavior | Intel macOS: `campc test camp-semantics.campbuild` 25/25 and `campc test camp-service.campbuild` 16/16; stable checked-error/API diagnostics and consumer invalid-source status path covered |
 | B6.6 | `7a589e8` | Pre-computation query probes, separate input/result fingerprints, real semantic reuse, exact invalidation traces, and validated disposable cache records | Intel macOS: `campc test camp-workspace.campbuild` 15/15 and `campc test camp-service.campbuild` 16/16; 64 real-source and 96 graph-model deterministic edits matched clean analysis after every edit |
 | B6.7 | `f74d721` | Memory-tiered semantic partition caches, deterministic bounded scheduling, reconstructible eviction, cancellation, and partition-local diagnostics | Intel macOS: workspace 18/18 and service 16/16; 128 MiB compilation-only policy peaked at 42.5 MiB RSS in 0.29 s; one/four-worker results matched and ThreadSanitizer reported no race |
+| B6.8 | `d599ec9` | Versioned Camp-owned `camp.api` semantic metadata and separate `camp.wir-map` WIR associations, emitted as complete metadata-only or executable WIR | Intel macOS: camp-metadata 7/7 twice, camp-semantics 25/25, and wstn-metadata 14/14; target condition, source snapshot, mapped lookup, corruption, and generated-helper exclusion coverage |
 
 Canonical plan checkboxes and commits carrying `Beta-Stage` trailers remain the
 authoritative stage-completion record.
