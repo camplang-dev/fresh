@@ -5,14 +5,8 @@ public inline uint WIR_RUNTIME_DEFAULT_MEMORY_SIZE = 4194304;
 /// Specifies the largest interpreter frame stack accepted by this runtime build.
 /// @remarks The explicit limit bounds memory use and is independent of the host
 /// call stack. A smaller per-execution limit may be selected with
-/// [WirRuntimeOptions.maxCallDepth].
+/// the `maxCallDepth` option.
 public inline uint WIR_RUNTIME_MAX_FRAME_COUNT = 1024;
-
-public struct WirRuntimeOptions
-{
-	uint entryFunctionId;
-	uint maxCallDepth;
-}
 
 public struct WirRuntimeTrap
 {
@@ -33,8 +27,15 @@ public struct WirRuntimeResult
 	uint longjmpPc;
 	byte longjmpRegister;
 	long longjmpValue;
+	WirRuntimeStopReason stopReason;
+	ulong executedInstructions;
+	ulong allocatedBytes;
+	uint frameDepth;
 
-	public bool succeeded() => !this.trapped;
+	/// Reports whether execution returned normally.
+	public bool succeeded() => !this.trapped && this.stopReason != CANCELLED
+		&& this.stopReason != INSTRUCTION_LIMIT && this.stopReason != ALLOCATION_LIMIT
+		&& this.stopReason != FRAME_LIMIT && this.stopReason != DEADLINE_EXCEEDED;
 }
 
 public struct WirNativeImportCall
@@ -169,6 +170,16 @@ public struct WirRuntimeContext
 	uint objectCount;
 	fixed WirRuntimeJumpBuffer[16] jumpBuffers;
 	uint jumpBufferCount;
+	ulong maxInstructions;
+	ulong maxAllocationBytes;
+	uint instructionCheckInterval;
+	ulong executedInstructions;
+	nuint cancellationAddress;
+	WirRuntimeDeadlineProbe deadlineProbe;
+	WirFunctionId activeFunction;
+	uint activePc;
+	uint activeFrameDepth;
+	uint peakFrameDepth;
 	fixed long[256] globalAddresses;
 	fixed long[256] rodataAddresses;
 }
@@ -283,7 +294,9 @@ public struct WirRuntime
 			delete runtimeContextStorage;
 			return result;
 		}
+		configureRuntimeExecutionControl(&runtimeContextStorage[0], options);
 		result.returnValue = executeFunction(&runtimeContextStorage[0], image, module, null, (WirFunctionId)entry, maxDepth, null, 0, &result);
+		finishRuntimeExecutionResult(&runtimeContextStorage[0], &result, 0);
 		delete runtimeMemory;
 		delete runtimeContextStorage;
 		return result;
@@ -310,7 +323,9 @@ public struct WirRuntime
 			delete runtimeContextStorage;
 			return result;
 		}
+		configureRuntimeExecutionControl(&runtimeContextStorage[0], options);
 		result.returnValue = executeFunctionWithHost(&runtimeContextStorage[0], image, module, null, host, (WirFunctionId)entry, maxDepth, null, 0, &result);
+		finishRuntimeExecutionResult(&runtimeContextStorage[0], &result, 0);
 		delete runtimeMemory;
 		delete runtimeContextStorage;
 		return result;
@@ -588,7 +603,10 @@ WirRuntimeResult runWirRuntimeModuleCore(WirRuntimeModule* module, WirRuntimeOpt
 	}
 	uint entry = options.entryFunctionId == 0 ? 1 : options.entryFunctionId;
 	uint maxDepth = options.maxCallDepth == 0 ? 64 : options.maxCallDepth;
+	configureRuntimeExecutionControl(&module.context, options);
 	result.returnValue = executeFunctionCore(&module.context, module.image, &module.bound, module, host, (WirFunctionId)entry, maxDepth, null, 0, &result);
+	finishRuntimeExecutionResult(&module.context, &result, module.stackDepth);
+	clearRuntimeExecutionControl(&module.context);
 	return result;
 }
 
@@ -660,16 +678,23 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 	long finalValue = 0;
 	while (frameCount > 0 && !result.trapped)
 	{
+		context.activeFrameDepth = frameCount;
+		if (context.peakFrameDepth < frameCount)
+			context.peakFrameDepth = frameCount;
 		WirRuntimeExecutionFrame* frame = &frames[frameCount - 1];
 		WirRuntimeFrameTransition transition = default;
 		executeRuntimeFrame(context, image, module, loaded, host, frame, &transition, result);
 		if (result.trapped)
+		{
+			result.frameDepth = frameCount;
 			break;
+		}
 		if (transition.kind == CALL)
 		{
 			if (frameCount >= frameLimit)
 			{
 				trapRuntime(result, image, RUNTIME_FRAME_LIMIT, frame.function.id, frame.pc == 0 ? 0 : frame.pc - 1);
+				result.frameDepth = frameCount;
 				break;
 			}
 			if (!initializeRuntimeExecutionFrame(
@@ -753,6 +778,8 @@ bool initializeRuntimeExecutionFrame(
 		trapRuntime(result, image, RUNTIME_TRAP, functionId, 0);
 		return false;
 	}
+	context.activeFunction = frame.function.id;
+	context.activePc = 0;
 	frame.returnRegister = returnRegister;
 	for (byte argument = 0; argument < incomingCount; argument++)
 	{
@@ -802,6 +829,13 @@ long executeRuntimeFrame(
 	uint pc = frame.pc;
 	while (pc < function.codeCount && !result.trapped)
 	{
+		context.activeFunction = function.id;
+		context.activePc = pc;
+		if (shouldStopRuntimeExecution(context, result, function.id, pc))
+		{
+			frame.pc = pc;
+			return 0;
+		}
 		if (shouldStopRuntimeDebug(loaded, function.id, pc))
 		{
 			trapRuntime(result, image, RUNTIME_TRAP, function.id, pc);
@@ -809,6 +843,7 @@ long executeRuntimeFrame(
 		}
 		WirInstruction instruction = code.instructionAt(function.codeFirst + pc);
 		byte opcode = instruction.opcode();
+		context.executedInstructions++;
 		countRuntimeInstruction(loaded);
 		if (opcode == (byte)WirOpcode.NOP)
 			pc++;
@@ -2230,6 +2265,18 @@ void allocateLocalObjects(WirRuntimeContext* context, WirImageView image, WirBou
 long allocateRuntimeObject(WirRuntimeContext* context, ulong size, bool immutable, WirRuntimeResult* result)
 {
 	ulong alignedOffset = (context.memoryUsed + 7) & ~(ulong)7;
+	if (context.maxAllocationBytes != 0
+		&& (alignedOffset > context.maxAllocationBytes
+			|| size > context.maxAllocationBytes - alignedOffset))
+	{
+		stopRuntimeExecution(
+			context,
+			result,
+			ALLOCATION_LIMIT,
+			context.activeFunction,
+			context.activePc);
+		return 0;
+	}
 	if (alignedOffset < context.memoryUsed
 		|| alignedOffset > context.memory.length
 		|| size > (ulong)context.memory.length - alignedOffset
@@ -3055,6 +3102,7 @@ public bool findWirDebugLine(WirImageView image, WirFunctionId function, uint pc
 void trapRuntime(WirRuntimeResult* result, WirImageView image, WirDiagnosticCode code, WirFunctionId function, uint pc)
 {
 	result.trapped = true;
+	result.stopReason = code == RUNTIME_FRAME_LIMIT ? FRAME_LIMIT : TRAP;
 	result.trap.code = code;
 	result.trap.function = function;
 	result.trap.pc = pc;
@@ -3064,6 +3112,7 @@ void trapRuntime(WirRuntimeResult* result, WirImageView image, WirDiagnosticCode
 void trapRuntimeNoDebug(WirRuntimeResult* result, WirDiagnosticCode code, WirFunctionId function, uint pc)
 {
 	result.trapped = true;
+	result.stopReason = code == RUNTIME_FRAME_LIMIT ? FRAME_LIMIT : TRAP;
 	result.trap = { code, function, pc, 0, 0 };
 }
 

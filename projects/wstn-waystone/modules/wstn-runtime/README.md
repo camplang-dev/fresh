@@ -21,6 +21,11 @@ The interpreter executes WIR calls with an explicit bounded frame array rather
 than recursive host-language calls. Maintained module tests enumerate the
 released opcode surface and its invalid-input behavior.
 
+Compiler and embedder requests can use cooperative cancellation, instruction,
+allocation, and frame limits, plus an optional host deadline probe. These are
+request-control facilities, not hostile-code isolation; see
+[`../../docs/runtime/execution-control.md`](../../docs/runtime/execution-control.md).
+
 Native imports can be dispatched through an immutable target context. The
 marshalling shapes, stable failures, callback behavior, and the explicit warning
 that native calls run with host-process authority are documented in
