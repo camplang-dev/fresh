@@ -12,6 +12,7 @@
 | B6.2 | `aa82be1` | Source-bound Camp type identity, aliases, target layouts, conditional members, storage/copy rules, and source-located diagnostics | 6 focused Camp `@test`s on macOS; target behavior previously qualified on macOS, Windows, and Linux |
 | B6.3 | `b003449` | Callable signatures, selector overloads, generic inference, conversions, property validation, and source-linked ABI expansion | `campc test` for target (2/2), semantics (10/10), and expansion (1/1) on macOS, Windows, and Linux with bootstrap `f187d15` |
 | B6.4 | `f6609ab` | Demand-bound bodies, flow/lifetime diagnostics, target-materialized inline constants, and symbolic availability proof | Intel macOS: `campc test` syntax 28/28 and semantics 22/22; exact-span negative fixtures and all committed target contexts passed |
+| B6.5 | `c457ef5` | Checked errors, callable error-contract preservation, API-shape diagnostics, and no-throw invalid-program service behavior | Intel macOS: `campc test camp-semantics.campbuild` 25/25 and `campc test camp-service.campbuild` 16/16; stable checked-error/API diagnostics and consumer invalid-source status path covered |
 
 Canonical plan checkboxes and commits carrying `Beta-Stage` trailers remain the
 authoritative stage-completion record.
