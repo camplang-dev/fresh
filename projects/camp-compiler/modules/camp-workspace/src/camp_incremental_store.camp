@@ -7,7 +7,7 @@ inline ulong INCREMENTAL_HASH_PRIME = 1099511628211;
 struct IncrementalCacheEntry
 {
 	IncrementalQueryKey key;
-	ulong contentFingerprint;
+	ulong inputFingerprint;
 	ulong dependencyFingerprint;
 	ulong resultFingerprint;
 	uint dependencyStart;
@@ -39,6 +39,20 @@ internal escaped class IncrementalStore
 	uint discardCount;
 	ulong resultFingerprint;
 	bool initialized;
+	IncrementalCacheEntry[] pendingEntries;
+	IncrementalQueryKey[] pendingDependencies;
+	IncrementalQueryTrace[] pendingTraces;
+	uint pendingEntryCount;
+	uint pendingDependencyCount;
+	uint expectedEntryCount;
+	uint expectedDependencyCount;
+	uint pendingReusedCount;
+	uint pendingRecomputedCount;
+	ulong pendingResultFingerprint;
+	IncrementalGenerationId pendingGeneration;
+	IncrementalInvalidationReason pendingReason;
+	bool transactionActive;
+	bool awaitingResult;
 
 	IncrementalStore(
 		uint maximumQueries,
@@ -63,6 +77,9 @@ internal escaped class IncrementalStore
 	{
 		within (this.allocator)
 		{
+			delete this.pendingEntries;
+			delete this.pendingDependencies;
+			delete this.pendingTraces;
 			delete this.entries;
 			delete this.dependencies;
 			delete this.traces;
@@ -101,121 +118,139 @@ internal escaped class IncrementalStore
 		return index == uint.MAX ? 0 : this.entries[index].resultFingerprint;
 	}
 
-	/// Atomically publishes one deterministic topologically ordered query plan.
-	internal IncrementalUpdateResult update(
-		IncrementalQueryInput[] queries,
+	/// Begins an atomic deterministic topologically ordered query transaction.
+	internal OperationStatus beginUpdate(uint queryCount, uint dependencyCount)
+	{
+		if (this.transactionActive)
+			return OperationStatus.INVALID_ARGUMENT;
+		if (!this.initialized || queryCount > this.maximumQueries
+			|| dependencyCount > this.maximumDependencies
+			|| (uint)this.generation == uint.MAX)
+			return OperationStatus.RESOURCE_LIMIT;
+
+		this.pendingEntries = within (this.allocator)
+			new IncrementalCacheEntry[this.maximumQueries] {};
+		this.pendingDependencies = within (this.allocator)
+			new IncrementalQueryKey[this.maximumDependencies] {};
+		this.pendingTraces = within (this.allocator)
+			new IncrementalQueryTrace[this.maximumQueries] {};
+		if (this.pendingEntries.elements == null
+			|| this.pendingDependencies.elements == null
+			|| this.pendingTraces.elements == null)
+		{
+			this.releasePendingUpdate();
+			return OperationStatus.RESOURCE_LIMIT;
+		}
+
+		this.expectedEntryCount = queryCount;
+		this.expectedDependencyCount = dependencyCount;
+		this.pendingEntryCount = 0;
+		this.pendingDependencyCount = 0;
+		this.pendingReusedCount = 0;
+		this.pendingRecomputedCount = 0;
+		this.pendingResultFingerprint = INCREMENTAL_HASH_OFFSET;
+		this.pendingGeneration = (IncrementalGenerationId)((uint)this.generation + 1);
+		this.pendingReason = IncrementalInvalidationReason.NONE;
+		this.awaitingResult = false;
+		this.transactionActive = true;
+		return OperationStatus.OK;
+	}
+
+	/// Determines reuse before the caller performs the query computation.
+	internal IncrementalQueryProbeResult probe(
+		IncrementalQueryInput query,
 		IncrementalQueryKey[] queryDependencies)
 	{
-		if (!this.initialized || queries.length > this.maximumQueries
-			|| queryDependencies.length > this.maximumDependencies)
-			return makeIncrementalUpdateResult(OperationStatus.RESOURCE_LIMIT);
-		if ((uint)this.generation == uint.MAX)
-			return makeIncrementalUpdateResult(OperationStatus.RESOURCE_LIMIT);
+		if (!this.transactionActive || this.awaitingResult
+			|| this.pendingEntryCount == this.expectedEntryCount
+			|| query.getDependencyStart() != this.pendingDependencyCount
+			|| query.getDependencyCount() != queryDependencies.length
+			|| this.pendingDependencyCount + queryDependencies.length
+				> this.expectedDependencyCount
+			|| !validIncrementalQueryInput(query, this.expectedDependencyCount)
+			|| findIncrementalCacheEntry(
+				this.pendingEntries[..this.pendingEntryCount], query.getKey()) != uint.MAX)
+			return this.failProbe(OperationStatus.INVALID_ARGUMENT);
 
-		IncrementalCacheEntry[] nextEntries = within (this.allocator)
-			new IncrementalCacheEntry[this.maximumQueries] {};
-		IncrementalQueryKey[] nextDependencies = within (this.allocator)
-			new IncrementalQueryKey[this.maximumDependencies] {};
-		IncrementalQueryTrace[] nextTraces = within (this.allocator)
-			new IncrementalQueryTrace[this.maximumQueries] {};
-		if (nextEntries.elements == null || nextDependencies.elements == null
-			|| nextTraces.elements == null)
-		{
-			within (this.allocator)
-			{
-				delete nextEntries;
-				delete nextDependencies;
-				delete nextTraces;
-			}
-			return makeIncrementalUpdateResult(OperationStatus.RESOURCE_LIMIT);
-		}
-
-		IncrementalGenerationId nextGeneration =
-			(IncrementalGenerationId)((uint)this.generation + 1);
+		ulong dependencyFingerprint = INCREMENTAL_HASH_OFFSET;
 		for (uint dependencyIndex = 0;
 			dependencyIndex < queryDependencies.length; dependencyIndex++)
-			nextDependencies[dependencyIndex] = queryDependencies[dependencyIndex];
-		uint reused = 0;
-		uint recomputed = 0;
-		uint expectedDependencyStart = 0;
-		ulong aggregate = INCREMENTAL_HASH_OFFSET;
-		for (uint queryIndex = 0; queryIndex < queries.length; queryIndex++)
 		{
-			IncrementalQueryInput query = queries[queryIndex];
-			if (!validIncrementalQueryInput(query, queryDependencies.length)
-				|| query.getDependencyStart() != expectedDependencyStart
-				|| findIncrementalCacheEntry(nextEntries[..queryIndex], query.getKey())
-					!= uint.MAX)
-			{
-				releaseIncrementalUpdateArrays(
-					nextEntries, nextDependencies, nextTraces, this.allocator);
-				return makeIncrementalUpdateResult(OperationStatus.INVALID_ARGUMENT);
-			}
-			expectedDependencyStart += query.getDependencyCount();
-
-			ulong dependencyFingerprint = INCREMENTAL_HASH_OFFSET;
-			for (uint dependencyIndex = 0;
-				dependencyIndex < query.getDependencyCount(); dependencyIndex++)
-			{
-				IncrementalQueryKey dependency = queryDependencies[
-					query.getDependencyStart() + dependencyIndex];
-				uint resolved = findIncrementalCacheEntry(
-					nextEntries[..queryIndex], dependency);
-				if (resolved == uint.MAX)
-				{
-					releaseIncrementalUpdateArrays(
-						nextEntries, nextDependencies, nextTraces, this.allocator);
-					return makeIncrementalUpdateResult(OperationStatus.INVALID_ARGUMENT);
-				}
-				dependencyFingerprint = updateIncrementalHashULong(
-					dependencyFingerprint, nextEntries[resolved].resultFingerprint);
-			}
-
-			ulong result = incrementalQueryResultFingerprint(
-				this.cacheVersion, query.getKey(), query.getContentFingerprint());
-			uint previous = findIncrementalCacheEntry(
-				this.entries[..this.entryCount], query.getKey());
-			bool reuse = previous != uint.MAX
-				&& this.entries[previous].contentFingerprint
-					== query.getContentFingerprint()
-				&& this.entries[previous].dependencyFingerprint == dependencyFingerprint
-				&& this.entries[previous].resultFingerprint == result;
-			IncrementalInvalidationReason reason = IncrementalInvalidationReason.NONE;
-			if (reuse)
-				reused++;
-			else
-			{
-				recomputed++;
-				reason = incrementalInvalidationReason(
-					query, previous, dependencyFingerprint, this.entries[..this.entryCount]);
-				if (previous == uint.MAX)
-					reason = this.discardReason(query.getKey(), reason);
-			}
-
-			nextEntries[queryIndex] = {
-				query.getKey(),
-				query.getContentFingerprint(),
+			IncrementalQueryKey dependency = queryDependencies[dependencyIndex];
+			uint resolved = findIncrementalCacheEntry(
+				this.pendingEntries[..this.pendingEntryCount], dependency);
+			if (resolved == uint.MAX)
+				return this.failProbe(OperationStatus.INVALID_ARGUMENT);
+			this.pendingDependencies[this.pendingDependencyCount++] = dependency;
+			dependencyFingerprint = updateIncrementalHashULong(
 				dependencyFingerprint,
-				result,
-				query.getDependencyStart(),
-				query.getDependencyCount(),
-			};
-			IncrementalQueryDisposition disposition = IncrementalQueryDisposition.RECOMPUTED;
-			if (reuse)
-				disposition = IncrementalQueryDisposition.REUSED;
-			nextTraces[queryIndex] = makeIncrementalQueryTrace(
-				query.getKey(),
-				disposition,
-				reason,
-				nextGeneration,
-				result,
-				query.getDependencyCount());
-			aggregate = updateIncrementalHashULong(aggregate, result);
+				this.pendingEntries[resolved].resultFingerprint);
 		}
-		if (expectedDependencyStart != (uint)queryDependencies.length)
+
+		uint previous = findIncrementalCacheEntry(
+			this.entries[..this.entryCount], query.getKey());
+		bool reuse = previous != uint.MAX
+			&& this.entries[previous].inputFingerprint == query.getInputFingerprint()
+			&& this.entries[previous].dependencyFingerprint == dependencyFingerprint;
+		this.pendingReason = IncrementalInvalidationReason.NONE;
+		if (!reuse)
 		{
-			releaseIncrementalUpdateArrays(
-				nextEntries, nextDependencies, nextTraces, this.allocator);
+			this.pendingReason = incrementalInvalidationReason(
+				query, previous, dependencyFingerprint, this.entries[..this.entryCount]);
+			if (previous == uint.MAX)
+				this.pendingReason = this.discardReason(query.getKey(), this.pendingReason);
+		}
+		this.pendingEntries[this.pendingEntryCount] = {
+			query.getKey(),
+			query.getInputFingerprint(),
+			dependencyFingerprint,
+			0,
+			query.getDependencyStart(),
+			query.getDependencyCount(),
+		};
+		if (!reuse)
+		{
+			this.awaitingResult = true;
+			return makeIncrementalQueryProbeResult(
+				OperationStatus.OK,
+				IncrementalQueryDisposition.RECOMPUTED,
+				this.pendingReason);
+		}
+
+		ulong result = this.entries[previous].resultFingerprint;
+		this.finishPendingQuery(IncrementalQueryDisposition.REUSED, result);
+		return makeIncrementalQueryProbeResult(
+			OperationStatus.OK,
+			IncrementalQueryDisposition.REUSED,
+			IncrementalInvalidationReason.NONE,
+			result);
+	}
+
+	/// Records the deterministic output identity of the probed cache miss.
+	internal OperationStatus recordResult(ulong resultFingerprint)
+	{
+		if (!this.transactionActive || !this.awaitingResult || resultFingerprint == 0)
+		{
+			this.releasePendingUpdate();
+			return OperationStatus.INVALID_ARGUMENT;
+		}
+		this.finishPendingQuery(IncrementalQueryDisposition.RECOMPUTED, resultFingerprint);
+		return OperationStatus.OK;
+	}
+
+	internal void cancelUpdate()
+	{
+		this.releasePendingUpdate();
+	}
+
+	/// Publishes a complete transaction and leaves incomplete transactions unpublished.
+	internal IncrementalUpdateResult commitUpdate()
+	{
+		if (!this.transactionActive || this.awaitingResult
+			|| this.pendingEntryCount != this.expectedEntryCount
+			|| this.pendingDependencyCount != this.expectedDependencyCount)
+		{
+			this.releasePendingUpdate();
 			return makeIncrementalUpdateResult(OperationStatus.INVALID_ARGUMENT);
 		}
 
@@ -225,14 +260,17 @@ internal escaped class IncrementalStore
 			delete this.dependencies;
 			delete this.traces;
 		}
-		this.entries = nextEntries;
-		this.entryCount = (uint)queries.length;
-		this.dependencies = nextDependencies;
-		this.dependencyCount = (uint)queryDependencies.length;
-		this.traces = nextTraces;
-		this.traceCount = (uint)queries.length;
-		this.generation = nextGeneration;
-		this.resultFingerprint = aggregate;
+		this.entries = this.pendingEntries;
+		this.entryCount = this.pendingEntryCount;
+		this.dependencies = this.pendingDependencies;
+		this.dependencyCount = this.pendingDependencyCount;
+		this.traces = this.pendingTraces;
+		this.traceCount = this.pendingEntryCount;
+		this.generation = this.pendingGeneration;
+		this.resultFingerprint = this.pendingResultFingerprint;
+		uint reused = this.pendingReusedCount;
+		uint recomputed = this.pendingRecomputedCount;
+		this.clearPendingUpdate();
 		this.discardCount = 0;
 		return makeIncrementalUpdateResult(
 			OperationStatus.OK,
@@ -240,6 +278,65 @@ internal escaped class IncrementalStore
 			this.resultFingerprint,
 			reused,
 			recomputed);
+	}
+
+	IncrementalQueryProbeResult failProbe(OperationStatus status)
+	{
+		this.releasePendingUpdate();
+		return makeIncrementalQueryProbeResult(status);
+	}
+
+	void finishPendingQuery(
+		IncrementalQueryDisposition disposition,
+		ulong resultFingerprint)
+	{
+		IncrementalCacheEntry* entry = &this.pendingEntries[this.pendingEntryCount];
+		entry.resultFingerprint = resultFingerprint;
+		this.pendingTraces[this.pendingEntryCount] = makeIncrementalQueryTrace(
+			entry.key,
+			disposition,
+			this.pendingReason,
+			this.pendingGeneration,
+			resultFingerprint,
+			entry.dependencyCount);
+		if (disposition == IncrementalQueryDisposition.REUSED)
+			this.pendingReusedCount++;
+		else
+			this.pendingRecomputedCount++;
+		this.pendingResultFingerprint = updateIncrementalHashULong(
+			this.pendingResultFingerprint, resultFingerprint);
+		this.pendingEntryCount++;
+		this.pendingReason = IncrementalInvalidationReason.NONE;
+		this.awaitingResult = false;
+	}
+
+	void clearPendingUpdate()
+	{
+		this.pendingEntries = default;
+		this.pendingDependencies = default;
+		this.pendingTraces = default;
+		this.pendingEntryCount = 0;
+		this.pendingDependencyCount = 0;
+		this.expectedEntryCount = 0;
+		this.expectedDependencyCount = 0;
+		this.pendingReusedCount = 0;
+		this.pendingRecomputedCount = 0;
+		this.pendingResultFingerprint = 0;
+		this.pendingGeneration = (IncrementalGenerationId)0;
+		this.pendingReason = IncrementalInvalidationReason.NONE;
+		this.transactionActive = false;
+		this.awaitingResult = false;
+	}
+
+	void releasePendingUpdate()
+	{
+		within (this.allocator)
+		{
+			delete this.pendingEntries;
+			delete this.pendingDependencies;
+			delete this.pendingTraces;
+		}
+		this.clearPendingUpdate();
 	}
 
 	internal OperationStatus copyPersistentEntry(
@@ -260,7 +357,7 @@ internal escaped class IncrementalStore
 		writeIncrementalUInt(destination, 12, entry.key.getOwner());
 		writeIncrementalUInt(destination, 16, entry.key.getSubject());
 		writeIncrementalUInt(destination, 20, 0);
-		writeIncrementalULong(destination, 24, entry.contentFingerprint);
+		writeIncrementalULong(destination, 24, entry.inputFingerprint);
 		writeIncrementalULong(destination, 32, entry.dependencyFingerprint);
 		writeIncrementalULong(destination, 40, entry.resultFingerprint);
 		writeIncrementalULong(destination, 48,
@@ -292,12 +389,11 @@ internal escaped class IncrementalStore
 			return makeIncrementalCacheLoadResult(OperationStatus.INCOMPATIBLE,
 				IncrementalCacheLoadCode.VERSION_INCOMPATIBLE, key);
 		}
-		ulong content = readIncrementalULong(source, 24);
+		ulong input = readIncrementalULong(source, 24);
 		ulong dependency = readIncrementalULong(source, 32);
 		ulong result = readIncrementalULong(source, 40);
 		if (readIncrementalULong(source, 48) != incrementalHashBytes(source[..48])
-			|| result != incrementalQueryResultFingerprint(
-				this.cacheVersion, key, content))
+			|| input == 0 || result == 0)
 		{
 			this.recordDiscard(key, IncrementalInvalidationReason.CACHE_CORRUPT);
 			return makeIncrementalCacheLoadResult(OperationStatus.FAILED,
@@ -311,7 +407,7 @@ internal escaped class IncrementalStore
 					IncrementalCacheLoadCode.CAPACITY_EXCEEDED, key);
 			index = this.entryCount++;
 		}
-		this.entries[index] = { key, content, dependency, result };
+		this.entries[index] = { key, input, dependency, result };
 		return makeIncrementalCacheLoadResult(OperationStatus.OK,
 			IncrementalCacheLoadCode.LOADED, key);
 	}
@@ -359,7 +455,7 @@ bool validIncrementalQueryInput(
 	nuint dependencyLength)
 {
 	return validIncrementalQueryKey(query.getKey())
-		&& query.getContentFingerprint() != 0
+		&& query.getInputFingerprint() != 0
 		&& query.getDependencyStart() <= dependencyLength
 		&& query.getDependencyCount()
 			<= dependencyLength - query.getDependencyStart();
@@ -392,7 +488,7 @@ IncrementalInvalidationReason incrementalInvalidationReason(
 {
 	if (previous == uint.MAX)
 		return IncrementalInvalidationReason.CACHE_MISS;
-	if (entries[previous].contentFingerprint != query.getContentFingerprint())
+	if (entries[previous].inputFingerprint != query.getInputFingerprint())
 		return incrementalContentInvalidationReason(query.getKey().getKind());
 	if (entries[previous].dependencyFingerprint != dependencyFingerprint)
 		return IncrementalInvalidationReason.DEPENDENCY_CHANGED;
@@ -420,31 +516,6 @@ IncrementalInvalidationReason incrementalContentInvalidationReason(
 		case PROJECT_API: return IncrementalInvalidationReason.PROJECT_API_CHANGED;
 		default: return IncrementalInvalidationReason.DEPENDENCY_CHANGED;
 	}
-}
-
-ulong incrementalQueryResultFingerprint(
-	uint cacheVersion,
-	IncrementalQueryKey key,
-	ulong contentFingerprint)
-{
-	// Dependencies gate reuse separately. Equal recomputed output therefore keeps
-	// a stable identity and lets downstream queries remain cached.
-	ulong hash = updateIncrementalHashUInt(INCREMENTAL_HASH_OFFSET, cacheVersion);
-	hash = updateIncrementalHashUInt(hash, (uint)key.getKind());
-	hash = updateIncrementalHashUInt(hash, key.getOwner());
-	hash = updateIncrementalHashUInt(hash, key.getSubject());
-	hash = updateIncrementalHashULong(hash, contentFingerprint);
-	return hash == 0 ? 1 : hash;
-}
-
-ulong updateIncrementalHashUInt(ulong hash, uint value)
-{
-	for (uint byteIndex = 0; byteIndex < 4; byteIndex++)
-	{
-		hash ^= (ulong)(byte)(value >> (byteIndex * 8));
-		hash *= INCREMENTAL_HASH_PRIME;
-	}
-	return hash;
 }
 
 ulong updateIncrementalHashULong(ulong hash, ulong value)
@@ -494,18 +565,4 @@ ulong readIncrementalULong(const byte[] source, uint offset)
 	for (uint index = 0; index < 8; index++)
 		value |= (ulong)source[offset + index] << (index * 8);
 	return value;
-}
-
-void releaseIncrementalUpdateArrays(
-	IncrementalCacheEntry[] entries,
-	IncrementalQueryKey[] dependencies,
-	IncrementalQueryTrace[] traces,
-	Allocator* allocator)
-{
-	within (allocator)
-	{
-		delete entries;
-		delete dependencies;
-		delete traces;
-	}
 }
