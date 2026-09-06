@@ -33,7 +33,7 @@ that same test with the host C toolchain's thread sanitizer enabled for compile
 and link, then runs `campc test camp-workspace.campbuild --filter
 '*incrementalAnalysisOneAndManyWorkers*'`. This native instrumentation cannot be
 expressed as a Camp assertion. B6.7 requires one supported POSIX implementation
-host; B6.15 owns the platform matrix and is the revisit point for a first-class
+host; B6.16 owns the platform matrix and is the revisit point for a first-class
 portable sanitizer option.
 
 Peak resident-set qualification is the narrow external measurement exception:
@@ -41,5 +41,5 @@ the OS measures the generated cache-profile `@test` process because querying
 process RSS from the test would add platform APIs and perturb the result. Run the
 generated test executable under the host's peak-RSS tool after `campc test
 camp-workspace.campbuild --filter '*incrementalAnalysisCacheProfiles*'`. B6.7
-requires the implementation host; B6.15 owns the larger corpus and platform
+requires the implementation host; B6.16 owns the larger corpus and platform
 qualification, at which point this invocation should be revisited.
