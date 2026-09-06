@@ -208,3 +208,25 @@ row = metadata.findTable(0x43415049, 0x1004).row(index.rowIdAt(first))
 
 The returned table, index, and row are borrowed views over the verified image.
 No declaration collection is allocated by this operation.
+
+## Compatibility, conformance, and JSON
+
+A Camp dependency reader verifies the WIR container, both required schema sets,
+the supported major versions, known column shapes, reference closure, and the
+complete-interface marker before returning a queryable reader. Compatible
+unknown tables and columns remain part of the immutable metadata section and
+are ignored by readers that do not understand them. A package loader performs
+lock, content-hash, language/runtime capability, and dependency-closure checks
+before it exposes this reader.
+
+API conformance joins public declarations by the two-part logical key. It
+reports deterministic added, removed, changed-symbol, changed-signature,
+changed-condition, and changed-documentation records. Conditions and docs are
+policy-controlled; semantic string content is compared independently of string
+pool numbering.
+
+The Camp-oriented JSON writer is an explicit transactional streaming operation
+over verified metadata. It produces stable declaration keys and caller-facing
+names and enforces row and byte bounds. Generic inspection uses Waystone's
+schema-neutral JSON writer instead, including set/table selection and bounded
+reference expansion. Neither JSON representation is a compiler input.

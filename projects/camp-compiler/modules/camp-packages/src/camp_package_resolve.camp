@@ -1,0 +1,336 @@
+namespace Camp;
+
+inline uint PACKAGE_MAX_DEPENDENCIES = 96;
+
+struct PackageDependencyRecord
+{
+	PackageDependencyDescriptor descriptor;
+	escaped byte[] ownedWir;
+}
+
+/// Owns one read-only dependency resolution and lazy-import telemetry.
+public escaped class PackageResolution
+{
+	fixed PackageDependencyRecord[PACKAGE_MAX_DEPENDENCIES] dependencies;
+	uint dependencyCount;
+	uint importedDeclarationCount;
+	uint restoreActionCount;
+	uint generatedJsonCount;
+	uint generatedHeaderCount;
+
+	PackageResolution(within this.allocator) { }
+	public ~PackageResolution()
+	{
+		within (this.allocator)
+			for (uint index = 0; index < this.dependencyCount; index++)
+			{
+				delete this.dependencies[index].descriptor.identity;
+				delete this.dependencies[index].descriptor.version;
+				delete this.dependencies[index].descriptor.sourceBuildPath;
+				delete this.dependencies[index].ownedWir;
+			}
+	}
+
+	public uint getDependencyCount() => this.dependencyCount;
+	public PackageDependencyDescriptor getDependency(uint index) =>
+		index < this.dependencyCount ? this.dependencies[index].descriptor : default;
+	public uint getImportedDeclarationCount() => this.importedDeclarationCount;
+	public uint getRestoreActionCount() => this.restoreActionCount;
+	public uint getGeneratedJsonCount() => this.generatedJsonCount;
+	public uint getGeneratedHeaderCount() => this.generatedHeaderCount;
+
+	/// Imports one public declaration on demand by stable key.
+	public bool findDeclaration(
+		uint dependencyIndex,
+		PackageDeclarationKey key,
+		out PackageDeclarationView declaration,
+		PackageLookupTelemetry* telemetry)
+	{
+		declaration = default;
+		if (dependencyIndex >= this.dependencyCount
+			|| this.dependencies[dependencyIndex].descriptor.kind != WIR)
+			return false;
+		CampMetadataReadResult opened = readCampMetadata(
+			this.dependencies[dependencyIndex].ownedWir);
+		if (!opened.succeeded()) return false;
+		CampMetadataReader metadata = opened.getReader();
+		CampMetadataDeclarationView metadataDeclaration;
+		CampMetadataLookupTelemetry metadataTelemetry = default;
+		if (!metadata.findDeclaration(
+			{ key.module, key.declaration }, out metadataDeclaration, &metadataTelemetry)
+			|| !metadataDeclaration.participatesIn(CampMetadataView.PUBLIC))
+			return false;
+		const byte[] name;
+		if (!metadataDeclaration.getName(out name)) return false;
+		declaration = { key, metadataDeclaration.getKind(),
+			metadataDeclaration.getVisibility(), metadataDeclaration.getFlags(), name };
+		telemetry.comparisons = metadataTelemetry.getComparisons();
+		telemetry.allocations = metadataTelemetry.getAllocations();
+		this.importedDeclarationCount++;
+		return true;
+	}
+}
+
+/// Resolves direct source-project references and locked WIR package inputs.
+/// @remarks This operation is immutable and performs no discovery, acquisition,
+/// restore, lock mutation, JSON generation, or API-header generation.
+public PackageResolveResult resolvePackageDependencies(
+	BuildGraph* build,
+	uint moduleIndex,
+	const char[] lockText,
+	PackageArtifactInput[] artifacts,
+	PackageCompatibility compatibility,
+	within allocator)
+{
+	if (build == null || moduleIndex >= build.getModuleCount())
+		return packageFailure(INVALID_ARGUMENT, PackageDiagnosticCode.RESOURCE_LIMIT,
+			moduleIndex, 0);
+	PackageResolution* resolution = new PackageResolution();
+	if (resolution == null)
+		return packageFailure(RESOURCE_LIMIT, PackageDiagnosticCode.RESOURCE_LIMIT,
+			moduleIndex, 0);
+	for (uint referenceIndex = 0;
+		referenceIndex < build.getReferenceCount(moduleIndex); referenceIndex++)
+	{
+		if (resolution.dependencyCount == resolution.dependencies.length)
+		{
+			delete resolution;
+			return packageFailure(RESOURCE_LIMIT, PackageDiagnosticCode.RESOURCE_LIMIT,
+				moduleIndex, referenceIndex);
+		}
+		string sourcePath = build.getReference(moduleIndex, referenceIndex);
+		within (resolution.allocator)
+		{
+			string identityCopy = copyPackageText(sourcePath);
+			string pathCopy = copyPackageText(sourcePath);
+			if (identityCopy == null || pathCopy == null)
+			{
+				delete identityCopy;
+				delete pathCopy;
+				delete resolution;
+				return packageFailure(RESOURCE_LIMIT, PackageDiagnosticCode.RESOURCE_LIMIT,
+					moduleIndex, referenceIndex);
+			}
+			resolution.dependencies[resolution.dependencyCount++].descriptor = {
+				PackageArtifactKind.SOURCE_PROJECT, identityCopy, null, pathCopy, 0 };
+		}
+	}
+	for (uint directiveIndex = 0;
+		directiveIndex < build.getDirectiveCount(moduleIndex); directiveIndex++)
+	{
+		BuildDirectiveDescriptor directive = build.getDirective(moduleIndex, directiveIndex);
+		if (directive.kind != BuildDirectiveKind.PACKAGE_REFERENCE)
+			continue;
+		const char[] name;
+		const char[] requestedVersion;
+		if (!splitPackageReference(directive.value, out name, out requestedVersion))
+		{
+			delete resolution;
+			return packageFailure(INVALID_ARGUMENT, MALFORMED_REFERENCE,
+				moduleIndex, directiveIndex);
+		}
+		PackageLockView lock;
+		PackageLockFindStatus lockStatus = findPackageLock(lockText, name, out lock);
+		if (lockStatus != FOUND)
+		{
+			delete resolution;
+			PackageDiagnosticCode lockCode = PackageDiagnosticCode.LOCK_MALFORMED;
+			if (lockStatus == MISSING)
+				lockCode = PackageDiagnosticCode.LOCK_MISSING;
+			return packageFailure(INCOMPATIBLE, lockCode, moduleIndex, directiveIndex);
+		}
+		const char[] lockedIdentity = lockText[
+			lock.identityStart..lock.identityStart + lock.identityLength];
+		const char[] lockedVersion = lockText[
+			lock.versionStart..lock.versionStart + lock.versionLength];
+		const char[] lockedHash = lockText[
+			lock.sha256Start..lock.sha256Start + lock.sha256Length];
+		PackageArtifactInput artifact;
+		if (!findPackageArtifact(artifacts, lockedIdentity, lockedVersion, out artifact))
+		{
+			delete resolution;
+			return packageFailure(NOT_FOUND, ARTIFACT_MISSING,
+				moduleIndex, directiveIndex);
+		}
+		PackageResolveResult added = addPackageArtifact(resolution, artifact, name,
+			requestedVersion, lockedIdentity, lockedVersion, lockedHash,
+			compatibility, moduleIndex, directiveIndex);
+		if (!added.succeeded())
+		{
+			delete resolution;
+			return added;
+		}
+	}
+	PackageDiagnosticCode dependencyStatus = validatePackageDependencyClosure(resolution);
+	if (dependencyStatus != PackageDiagnosticCode.NONE)
+	{
+		delete resolution;
+		return packageFailure(INCOMPATIBLE, dependencyStatus, moduleIndex, 0);
+	}
+	return { OK, resolution };
+}
+
+PackageDiagnosticCode validatePackageDependencyClosure(PackageResolution* resolution)
+{
+	for (uint dependencyIndex = 0; dependencyIndex < resolution.dependencyCount;
+		dependencyIndex++)
+	{
+		PackageDependencyRecord* record = &resolution.dependencies[dependencyIndex];
+		if (record.descriptor.kind != WIR) continue;
+		CampMetadataReadResult opened = readCampMetadata(record.ownedWir);
+		if (!opened.succeeded()) return METADATA_INVALID;
+		CampMetadataReader metadata = opened.getReader();
+		for (uint rowId = 1; rowId <= metadata.getDependencyCount(); rowId++)
+		{
+			CampMetadataDependencyView requirement;
+			const byte[] identity;
+			const byte[] versionRange;
+			if (!metadata.dependencyAt(rowId, out requirement)
+				|| !requirement.getIdentity(out identity)
+				|| !requirement.getVersionRange(out versionRange)
+				|| !findResolvedPackageRequirement(resolution, identity, versionRange,
+					requirement.getApiFingerprint()))
+				return DEPENDENCY_MISMATCH;
+		}
+	}
+	return PackageDiagnosticCode.NONE;
+}
+
+bool findResolvedPackageRequirement(
+	PackageResolution* resolution,
+	const byte[] identity,
+	const byte[] versionRange,
+	ulong apiFingerprint)
+{
+	for (uint index = 0; index < resolution.dependencyCount; index++)
+	{
+		PackageDependencyDescriptor candidate = resolution.dependencies[index].descriptor;
+		if (candidate.kind != WIR || !packageUtf8Equals(identity, candidate.identity)
+			|| !packageVersionBytesMatch(versionRange, candidate.version)) continue;
+		return apiFingerprint == 0 || apiFingerprint == candidate.semanticFingerprint;
+	}
+	return false;
+}
+
+bool packageVersionBytesMatch(const byte[] request, const char[] selected)
+{
+	if (request.length == 1 && request[0] == (byte)'*') return true;
+	if (request.length > selected.length) return false;
+	for (nuint index = 0; index < request.length; index++)
+		if (request[index] != (byte)selected[index]) return false;
+	return request.length == selected.length || selected[request.length] == '.';
+}
+
+bool splitPackageReference(
+	const char[] value,
+	out const char[] name,
+	out const char[] version)
+{
+	name = value;
+	version = "*";
+	for (nuint index = 0; index < value.length; index++)
+		if (value[index] == '@')
+		{
+			if (index == 0 || index + 1 == value.length) return false;
+			name = value[..index];
+			version = value[index + 1..];
+			return true;
+		}
+	return name.length != 0;
+}
+
+bool findPackageArtifact(
+	PackageArtifactInput[] artifacts,
+	const char[] identity,
+	const char[] version,
+	out PackageArtifactInput found)
+{
+	found = default;
+	for (nuint index = 0; index < artifacts.length; index++)
+		if (packageTextEquals(artifacts[index].identity, identity)
+			&& packageTextEquals(artifacts[index].version, version))
+		{
+			found = artifacts[index];
+			return true;
+		}
+	return false;
+}
+
+PackageResolveResult addPackageArtifact(
+	PackageResolution* resolution,
+	PackageArtifactInput artifact,
+	const char[] requestedName,
+	const char[] requestedVersion,
+	const char[] lockedIdentity,
+	const char[] lockedVersion,
+	const char[] lockedHash,
+	PackageCompatibility compatibility,
+	uint moduleIndex,
+	uint directiveIndex)
+{
+	if (!packageTextEquals(lockedIdentity, requestedName)
+		|| !packageTextEquals(artifact.identity, lockedIdentity))
+		return packageFailure(INCOMPATIBLE, IDENTITY_MISMATCH, moduleIndex, directiveIndex);
+	if (!packageVersionMatches(requestedVersion, lockedVersion)
+		|| !packageTextEquals(artifact.version, lockedVersion))
+		return packageFailure(INCOMPATIBLE, VERSION_MISMATCH, moduleIndex, directiveIndex);
+	if (!packageTextEquals(artifact.language, "camp"))
+		return packageFailure(INCOMPATIBLE, LANGUAGE_MISMATCH, moduleIndex, directiveIndex);
+	if (artifact.kind != WIR || !artifact.runtimeComplete)
+		return packageFailure(INCOMPATIBLE, RUNTIME_INCOMPLETE, moduleIndex, directiveIndex);
+	CampMetadataReadResult opened = readCampMetadata(artifact.wir, true);
+	if (!opened.succeeded())
+	{
+		PackageResolveResult failed = packageFailure(INCOMPATIBLE, METADATA_INVALID,
+			moduleIndex, directiveIndex);
+		failed.diagnostic.metadataDiagnostic =
+			(uint)opened.getStatus().getDiagnostic().getCode();
+		return failed;
+	}
+	CampMetadataReader metadata = opened.getReader();
+	const byte[] metadataIdentity;
+	const byte[] metadataVersion;
+	if (!metadata.getIdentity(out metadataIdentity)
+		|| !packageUtf8Equals(metadataIdentity, lockedIdentity))
+		return packageFailure(INCOMPATIBLE, IDENTITY_MISMATCH, moduleIndex, directiveIndex);
+	if (!metadata.getVersion(out metadataVersion)
+		|| !packageUtf8Equals(metadataVersion, lockedVersion))
+		return packageFailure(INCOMPATIBLE, VERSION_MISMATCH, moduleIndex, directiveIndex);
+	if (!packageHashMatches(lockedHash, &metadata))
+		return packageFailure(INCOMPATIBLE, HASH_MISMATCH, moduleIndex, directiveIndex);
+	if ((metadata.getLanguageCapabilities() & ~compatibility.languageCapabilities) != 0)
+		return packageFailure(INCOMPATIBLE, LANGUAGE_CAPABILITY_MISMATCH,
+			moduleIndex, directiveIndex);
+	if ((metadata.getRuntimeCapabilities() & ~compatibility.runtimeCapabilities) != 0)
+		return packageFailure(INCOMPATIBLE, RUNTIME_CAPABILITY_MISMATCH,
+			moduleIndex, directiveIndex);
+	if (resolution.dependencyCount == resolution.dependencies.length)
+		return packageFailure(RESOURCE_LIMIT, PackageDiagnosticCode.RESOURCE_LIMIT,
+			moduleIndex, directiveIndex);
+	PackageDependencyRecord* stored =
+		&resolution.dependencies[resolution.dependencyCount++];
+	within (resolution.allocator)
+	{
+		stored.descriptor.identity = copyPackageText(artifact.identity);
+		stored.descriptor.version = copyPackageText(artifact.version);
+		byte[] copiedWir = new byte[artifact.wir.length];
+		if (stored.descriptor.identity == null || stored.descriptor.version == null
+			|| copiedWir.elements == null)
+			return packageFailure(RESOURCE_LIMIT, PackageDiagnosticCode.RESOURCE_LIMIT,
+				moduleIndex, directiveIndex);
+		for (nuint byteIndex = 0; byteIndex < artifact.wir.length; byteIndex++)
+			copiedWir[byteIndex] = artifact.wir[byteIndex];
+		stored.ownedWir = (escaped byte[])copiedWir;
+	}
+	stored.descriptor.kind = WIR;
+	stored.descriptor.semanticFingerprint = metadata.getSemanticFingerprint();
+	return { OK, resolution };
+}
+
+PackageResolveResult packageFailure(
+	OperationStatus status,
+	PackageDiagnosticCode code,
+	uint moduleIndex,
+	uint directiveIndex) => {
+	status, null, { code, moduleIndex, directiveIndex },
+};

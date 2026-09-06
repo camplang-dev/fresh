@@ -5,6 +5,12 @@ schemas. It projects bound Camp declarations into deterministic Waystone
 metadata tables, validates Camp relationships above Waystone's structural
 verification, and queries verified tables through borrowed mapped views.
 
+Its compiler-facing boundary opens complete interfaces before declaration
+queries, emits normalized metadata-only companions, compares APIs by stable
+declaration key, and streams a Camp-oriented JSON projection only when asked.
+Storage-level table selection and bounded reference expansion remain generic
+Waystone operations.
+
 Waystone remains schema-neutral. This module depends on its generic metadata
 and WIR writer APIs but does not add Camp concepts to Waystone. Complete
 metadata-only interface WIR contains both schema sets without invented code.

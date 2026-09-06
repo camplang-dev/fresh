@@ -1,0 +1,37 @@
+# Package dependencies
+
+A Camp module can consume another beta module directly:
+
+```text
+--project-reference ../text/text.campbuild:static
+```
+
+It can consume a restored package by identity and version request:
+
+```text
+--use textlib@1.2
+```
+
+The portable `packages.ini` lock selects the exact artifact:
+
+```ini
+[textlib]
+identity=textlib
+version=1.2.0
+sha256=<64 lowercase or uppercase hexadecimal digits>
+```
+
+Ordinary build and editor operations are read-only. They do not discover,
+download, restore, rewrite a lock, generate JSON, or generate an API header.
+Those mutations belong to explicit package commands.
+
+Before a WIR dependency contributes any declaration, the compiler verifies its
+WIR content hash, lock identity and version, Camp metadata schema, language and
+runtime capabilities, complete-interface marker, and embedded dependency
+closure. A metadata-only WIR is the normal portable interface companion; an
+executable artifact is not accepted as a dependency when its Camp runtime or
+interface metadata is incomplete.
+
+Unknown compatible metadata remains available to generic Waystone tooling and
+is ignored by Camp readers that do not understand it. Unsupported major schema
+versions and invalid references are errors.

@@ -36,9 +36,11 @@ exposes distinct source and expanded-ABI declaration views, flattened ABI
 components, and source-linked generated-helper origins. `camp-metadata` emits
 the versioned `camp.api` semantic superset and separate `camp.wir-map`
 associations as ordinary language-neutral Waystone metadata tables, and reads
-them through verified mapped views. Later WIR and front-end modules are
-introduced only in the segment where each gains a real implementation
-responsibility.
+them through verified mapped views. `camp-packages` resolves direct
+source-project references and locked WIR dependencies without restore side
+effects, validates compatibility before import, and exposes public declarations
+lazily by stable key. Later WIR and front-end modules are introduced only in
+the segment where each gains a real implementation responsibility.
 `camp-cli` is the initial `campc` executable: a thin client of
 the public service API that projects syntax and diagnostics as text or JSON.
 For a `.campbuild` input it uses the public build-model query to discover the
