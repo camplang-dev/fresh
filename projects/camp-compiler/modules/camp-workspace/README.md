@@ -20,3 +20,26 @@ Traces report the exact reason for each reuse or recomputation across file,
 semantic, configuration, target, package, portable-artifact, and materialized
 result shards. Persistent records are versioned, checksummed, and disposable;
 invalid records are reported and recomputed from source truth.
+
+Analysis caches use three bounded policies. Compilation-only analysis retains
+one recent semantic partition with one worker and enables no LSP caches. Basic
+IDE and full-service analysis retain progressively larger recent sets and use
+bounded worker counts. A cache result borrows its immutable snapshot only until
+the next cache mutation; eviction discards reconstructible state, and re-query
+must reproduce its canonical semantic and diagnostic bytes.
+
+The concurrent analysis test remains a Camp `@test`. Race qualification rebuilds
+that same test with the host C toolchain's thread sanitizer enabled for compile
+and link, then runs `campc test camp-workspace.campbuild --filter
+'*incrementalAnalysisOneAndManyWorkers*'`. This native instrumentation cannot be
+expressed as a Camp assertion. B6.7 requires one supported POSIX implementation
+host; B6.15 owns the platform matrix and is the revisit point for a first-class
+portable sanitizer option.
+
+Peak resident-set qualification is the narrow external measurement exception:
+the OS measures the generated cache-profile `@test` process because querying
+process RSS from the test would add platform APIs and perturb the result. Run the
+generated test executable under the host's peak-RSS tool after `campc test
+camp-workspace.campbuild --filter '*incrementalAnalysisCacheProfiles*'`. B6.7
+requires the implementation host; B6.15 owns the larger corpus and platform
+qualification, at which point this invocation should be revisited.

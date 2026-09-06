@@ -1,0 +1,314 @@
+namespace Camp;
+
+internal inline nuint INCREMENTAL_MIB = 1024 * 1024;
+inline uint INCREMENTAL_MAXIMUM_WORKERS = 8;
+
+internal struct IncrementalAnalysisCachePolicy
+{
+	ServiceProfile profile;
+	nuint memoryBudget;
+	uint workerCount;
+	uint retainedPartitionLimit;
+	bool lspCaches;
+
+	internal ServiceProfile getProfile() => this.profile;
+	internal nuint getMemoryBudget() => this.memoryBudget;
+	internal uint getWorkerCount() => this.workerCount;
+	internal uint getRetainedPartitionLimit() => this.retainedPartitionLimit;
+	internal bool getLspCaches() => this.lspCaches;
+}
+
+internal struct IncrementalAnalysisCacheResult
+{
+	OperationStatus status;
+	escaped IncrementalSemanticSnapshot* snapshot;
+	bool reused;
+
+	internal bool succeeded() => this.status == OperationStatus.OK
+		&& this.snapshot != null;
+	internal OperationStatus getStatus() => this.status;
+	internal escaped IncrementalSemanticSnapshot* getSnapshot() => this.snapshot;
+	internal bool getReused() => this.reused;
+}
+
+internal struct IncrementalAnalysisCacheEntry
+{
+	uint partition;
+	escaped IncrementalSemanticCoordinator* coordinator;
+	ulong lastUse;
+	nuint residentBytes;
+}
+
+internal IncrementalAnalysisCachePolicy selectIncrementalAnalysisCachePolicy(
+	ServiceProfile profile,
+	nuint memoryBudget = 0,
+	uint workerCount = 0)
+{
+	IncrementalAnalysisCachePolicy policy = default;
+	policy.profile = profile;
+	if (profile == ServiceProfile.IDE_BASIC)
+	{
+		policy.memoryBudget = 512 * INCREMENTAL_MIB;
+		policy.workerCount = 2;
+		policy.retainedPartitionLimit = 8;
+		policy.lspCaches = true;
+	}
+	else if (profile == ServiceProfile.TOOLING_FULL)
+	{
+		policy.memoryBudget = 1024 * INCREMENTAL_MIB;
+		policy.workerCount = 4;
+		policy.retainedPartitionLimit = 32;
+		policy.lspCaches = true;
+	}
+	else
+	{
+		policy.profile = ServiceProfile.BATCH_LEGACY;
+		policy.memoryBudget = 256 * INCREMENTAL_MIB;
+		policy.workerCount = 1;
+		policy.retainedPartitionLimit = 1;
+	}
+	if (memoryBudget != 0)
+		policy.memoryBudget = memoryBudget;
+	if (workerCount != 0)
+		policy.workerCount = workerCount > INCREMENTAL_MAXIMUM_WORKERS
+			? INCREMENTAL_MAXIMUM_WORKERS : workerCount;
+	return policy;
+}
+
+/// Retains a policy-bounded recent set of independently reconstructible semantic partitions.
+/// Returned snapshots are borrowed until the next cache mutation.
+internal escaped class IncrementalAnalysisCache
+{
+	IncrementalAnalysisCachePolicy policy;
+	IncrementalAnalysisCacheEntry[] entries;
+	uint entryCount;
+	ulong useClock;
+	nuint currentBytes;
+	nuint peakBytes;
+	uint evictionCount;
+	bool initialized;
+
+	IncrementalAnalysisCache(
+		IncrementalAnalysisCachePolicy policy,
+		uint maximumPartitions,
+		within this.allocator)
+	{
+		this.policy = policy;
+		this.entries = new IncrementalAnalysisCacheEntry[maximumPartitions] {};
+		this.initialized = maximumPartitions != 0 && policy.memoryBudget != 0
+			&& policy.workerCount != 0 && this.entries.elements != null;
+	}
+
+	internal ~IncrementalAnalysisCache()
+	{
+		within (this.allocator)
+		{
+			for (uint index = 0; index < this.entryCount; index++)
+				if (this.entries[index].coordinator != null)
+					delete this.entries[index].coordinator;
+			delete this.entries;
+		}
+	}
+
+	internal static IncrementalAnalysisCache* begin(
+		IncrementalAnalysisCachePolicy policy,
+		uint maximumPartitions,
+		within allocator)
+	{
+		IncrementalAnalysisCache* cache = new IncrementalAnalysisCache(
+			policy, maximumPartitions);
+		if (cache == null || !cache.initialized)
+		{
+			if (cache != null)
+				delete cache;
+			return null;
+		}
+		return cache;
+	}
+
+	internal IncrementalAnalysisCachePolicy getPolicy() => this.policy;
+	internal nuint getCurrentBytes() => this.currentBytes;
+	internal nuint getPeakBytes() => this.peakBytes;
+	internal uint getEvictionCount() => this.evictionCount;
+	internal uint getResidentPartitionCount()
+	{
+		uint count = 0;
+		for (uint index = 0; index < this.entryCount; index++)
+			if (this.entries[index].residentBytes != 0)
+				count++;
+		return count;
+	}
+
+	internal IncrementalAnalysisCacheResult analyzeBody(
+		uint partition,
+		ulong inputFingerprint,
+		SemanticTypeSystem* types,
+		SemanticSignatureSet* signatures,
+		SymbolIndexInput[] inputs,
+		SymbolIndex* symbols,
+		SemanticSignatureId body,
+		ResolvedTarget* target = null)
+	{
+		uint entryIndex = this.findOrCreateEntry(partition);
+		if (entryIndex == uint.MAX)
+			return { OperationStatus.RESOURCE_LIMIT };
+		IncrementalAnalysisCacheEntry* entry = &this.entries[entryIndex];
+		nuint previousBytes = entry.residentBytes;
+		IncrementalSemanticQueryResult analyzed = entry.coordinator.analyzeBody(
+			inputFingerprint, types, signatures, inputs, symbols, body, target);
+		if (!analyzed.succeeded())
+			return { analyzed.getStatus() };
+		entry.residentBytes = entry.coordinator.getResidentBytes();
+		this.currentBytes -= previousBytes;
+		this.currentBytes += entry.residentBytes;
+		this.useClock++;
+		entry.lastUse = this.useClock;
+		if (!this.enforcePolicy(entryIndex))
+		{
+			this.evictEntry(entryIndex);
+			return { OperationStatus.RESOURCE_LIMIT };
+		}
+		if (this.currentBytes > this.peakBytes)
+			this.peakBytes = this.currentBytes;
+		return { OperationStatus.OK, analyzed.getSnapshot(), analyzed.getReused() };
+	}
+
+	internal bool evictPartition(uint partition)
+	{
+		uint index = this.findEntry(partition);
+		return index == uint.MAX || this.evictEntry(index);
+	}
+
+	internal void trim()
+	{
+		for (uint index = 0; index < this.entryCount; index++)
+			this.evictEntry(index);
+	}
+
+	uint findEntry(uint partition)
+	{
+		for (uint index = 0; index < this.entryCount; index++)
+			if (this.entries[index].partition == partition)
+				return index;
+		return uint.MAX;
+	}
+
+	uint findOrCreateEntry(uint partition)
+	{
+		uint found = this.findEntry(partition);
+		if (found != uint.MAX)
+			return found;
+		if (this.entryCount == this.entries.length)
+		{
+			uint candidate = uint.MAX;
+			ulong oldest = ulong.MAX;
+			for (uint index = 0; index < this.entryCount; index++)
+			{
+				if (this.entries[index].residentBytes == 0)
+				{
+					candidate = index;
+					break;
+				}
+				else if (this.entries[index].lastUse < oldest)
+				{
+					candidate = index;
+					oldest = this.entries[index].lastUse;
+				}
+			}
+			if (candidate == uint.MAX || !this.evictEntry(candidate))
+				return uint.MAX;
+			this.entries[candidate].partition = partition;
+			this.entries[candidate].lastUse = 0;
+			return candidate;
+		}
+		IncrementalSemanticCoordinator* coordinator = within (this.allocator)
+			IncrementalSemanticCoordinator.begin();
+		if (coordinator == null)
+			return uint.MAX;
+		uint index = this.entryCount++;
+		this.entries[index] = { partition, coordinator };
+		return index;
+	}
+
+	bool enforcePolicy(uint retainedIndex)
+	{
+		while (this.currentBytes > this.policy.memoryBudget
+			|| this.getResidentPartitionCount() > this.policy.retainedPartitionLimit)
+		{
+			uint candidate = uint.MAX;
+			ulong oldest = ulong.MAX;
+			for (uint index = 0; index < this.entryCount; index++)
+				if (index != retainedIndex && this.entries[index].residentBytes != 0
+					&& this.entries[index].lastUse < oldest)
+				{
+					candidate = index;
+					oldest = this.entries[index].lastUse;
+				}
+			if (candidate == uint.MAX)
+				return this.currentBytes <= this.policy.memoryBudget
+					&& this.getResidentPartitionCount()
+						<= this.policy.retainedPartitionLimit;
+			if (!this.evictEntry(candidate))
+				return false;
+		}
+		return true;
+	}
+
+	bool evictEntry(uint index)
+	{
+		IncrementalAnalysisCacheEntry* entry = &this.entries[index];
+		if (entry.residentBytes == 0)
+			return true;
+		if (!entry.coordinator.evictCachedResult())
+			return false;
+		this.currentBytes -= entry.residentBytes;
+		entry.residentBytes = 0;
+		this.evictionCount++;
+		return true;
+	}
+}
+
+/// Assigns independent partitions deterministically to a bounded caller-owned worker set.
+internal escaped class IncrementalAnalysisSchedule
+{
+	uint partitionCount;
+	uint workerLimit;
+	nuint nextPartition;
+
+	IncrementalAnalysisSchedule(uint partitionCount, uint workerLimit, within this.allocator)
+	{
+		this.partitionCount = partitionCount;
+		this.workerLimit = workerLimit == 0 ? 1 : workerLimit;
+		if (this.workerLimit > INCREMENTAL_MAXIMUM_WORKERS)
+			this.workerLimit = INCREMENTAL_MAXIMUM_WORKERS;
+	}
+
+	internal static IncrementalAnalysisSchedule* begin(
+		uint partitionCount,
+		uint workerLimit,
+		within allocator) => new IncrementalAnalysisSchedule(partitionCount, workerLimit);
+
+	internal uint getWorkerLimit() => this.workerLimit;
+
+	internal OperationStatus claim(
+		out uint partition,
+		CancellationToken* cancellation = null)
+	{
+		partition = 0;
+		if (cancellation != null && cancellation.getCancelled())
+			return OperationStatus.CANCELLED;
+		nuint observed = this.nextPartition;
+		while (observed < this.partitionCount)
+		{
+			nuint actual = atomicCompareExchange(
+				&this.nextPartition, observed, observed + 1);
+			if (actual == observed)
+			{
+				partition = (uint)observed;
+				return OperationStatus.OK;
+			}
+			observed = actual;
+		}
+		return OperationStatus.NOT_FOUND;
+	}
+}

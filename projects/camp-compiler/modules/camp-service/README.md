@@ -19,6 +19,9 @@ conservative default. Allocation failure, invalid source, and resource limits
 are routine status/diagnostic results in this initial API; B5.2 documents no
 checked exceptional failure. Later service integrations may add checked errors
 only for exceptional inability to establish or use an external service.
+Compilation-only service policy uses one worker, retains one document, and
+enables no LSP or debugger caches. Basic IDE and full tooling policies enable
+LSP caches with progressively larger bounded retention and worker counts.
 
 `Workspace.parseMemory()` and `Workspace.parseFile()` return an independently
 owned full-fidelity syntax tree and ordered `CompilerDiagnosticSet`.

@@ -80,6 +80,39 @@ void assertIncrementalSemanticMatchesClean(
 		== cleanResult.getSnapshot().getFingerprint());
 }
 
+IncrementalAnalysisCacheResult analyzeIncrementalCacheTestSource(
+	IncrementalAnalysisCache* cache,
+	uint partition,
+	const char[] source,
+	ulong inputFingerprint,
+	const char[] bodyName,
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	SyntaxTreeCreateResult parsed = parse(source);
+	assert(parsed.succeeded() && parsed.tree.getDiagnosticCount() == 0);
+	SyntaxTree* tree = parsed.tree finally delete;
+	uint documentValue = 900;
+	documentValue += partition;
+	fixed SymbolIndexInput[1] inputs = [
+		{ (DocumentId)documentValue, "src/cache_partition.camp", tree },
+	];
+	SymbolIndexBuildResult indexed = SymbolIndex.build(inputs[..]);
+	assert(indexed.succeeded());
+	SymbolIndex* symbols = indexed.index finally delete;
+	SemanticTypeSystem* types = SemanticTypeSystem.begin() finally delete;
+	assert(types != null && bindSemanticTypes(types, inputs[..], symbols).succeeded());
+	SemanticSignatureSet* signatures = SemanticSignatureSet.begin() finally delete;
+	assert(signatures != null
+		&& bindSemanticSignatures(signatures, types, inputs[..], symbols).succeeded());
+	SemanticSignatureDescriptor body = incrementalSemanticTestSignature(
+		signatures, bodyName);
+	IncrementalAnalysisCacheResult result = cache.analyzeBody(
+		partition, inputFingerprint, types, signatures, inputs[..], symbols, body.id);
+	assert(result.succeeded());
+	return result;
+}
+
 @test
 void incrementalSemanticQueriesAvoidUnneededBodyBinding(
 	within Allocator* allocator,
@@ -192,4 +225,263 @@ void incrementalSemanticRandomEditsMatchCleanAnalysis(
 		}
 	}
 	assert(coveredEdits == 7);
+}
+
+@test
+void incrementalAnalysisCacheProfilesBoundAndReconstructSemanticPartitions(
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	IncrementalAnalysisCachePolicy batchPolicy = selectIncrementalAnalysisCachePolicy(
+		BATCH_LEGACY, 256 * INCREMENTAL_MIB);
+	IncrementalAnalysisCachePolicy basicPolicy = selectIncrementalAnalysisCachePolicy(
+		IDE_BASIC, 256 * INCREMENTAL_MIB);
+	assert(batchPolicy.getWorkerCount() == 1 && !batchPolicy.getLspCaches()
+		&& batchPolicy.getRetainedPartitionLimit() == 1);
+	assert(basicPolicy.getWorkerCount() == 2 && basicPolicy.getLspCaches()
+		&& basicPolicy.getRetainedPartitionLimit() > 1);
+
+	IncrementalAnalysisCache* batch = IncrementalAnalysisCache.begin(batchPolicy, 64)
+		finally delete;
+	IncrementalAnalysisCache* basic = IncrementalAnalysisCache.begin(basicPolicy, 64)
+		finally delete;
+	assert(batch != null && basic != null);
+	for (uint partition = 1; partition <= 64; partition++)
+	{
+		analyzeIncrementalCacheTestSource(batch, partition,
+			incrementalSemanticBaselineSource(), 5000 + partition, "edited");
+		analyzeIncrementalCacheTestSource(basic, partition,
+			incrementalSemanticBaselineSource(), 5000 + partition, "edited");
+	}
+	assert(batch.getCurrentBytes() < basic.getCurrentBytes());
+	assert(batch.getPeakBytes() < basic.getPeakBytes());
+	assert(batch.getCurrentBytes() < batchPolicy.getMemoryBudget()
+		&& batch.getPeakBytes() < batchPolicy.getMemoryBudget());
+	assert(batch.getResidentPartitionCount() == 1
+		&& basic.getResidentPartitionCount() == basicPolicy.getRetainedPartitionLimit());
+	assert(batch.getEvictionCount() == 63 && basic.getEvictionCount() == 56);
+
+	IncrementalAnalysisCacheResult first = analyzeIncrementalCacheTestSource(
+		basic, 64, incrementalSemanticBaselineSource(), 5064, "edited");
+	IncrementalSemanticCoordinator* cleanCoordinator =
+		IncrementalSemanticCoordinator.begin() finally delete;
+	assert(cleanCoordinator != null);
+	IncrementalSemanticQueryResult clean = analyzeIncrementalSemanticTestSource(
+		cleanCoordinator, incrementalSemanticBaselineSource(), 5064, "edited");
+	assert(first.getSnapshot().equivalentTo(clean.getSnapshot()));
+	uint canonicalByteCount = first.getSnapshot().getCanonicalByteCount();
+	byte[] beforeEviction = new byte[canonicalByteCount] finally delete;
+	uint beforeRequired = 0;
+	assert(first.getSnapshot().copyCanonicalBytes(beforeEviction, out beforeRequired)
+		== OperationStatus.OK && beforeRequired == canonicalByteCount);
+	assert(basic.evictPartition(64));
+	IncrementalAnalysisCacheResult reconstructed = analyzeIncrementalCacheTestSource(
+		basic, 64, incrementalSemanticBaselineSource(), 5064, "edited");
+	assert(!reconstructed.getReused());
+	assert(reconstructed.getSnapshot().equivalentTo(clean.getSnapshot()));
+	assert(reconstructed.getSnapshot().getFingerprint()
+		== clean.getSnapshot().getFingerprint());
+	byte[] afterEviction = new byte[canonicalByteCount] finally delete;
+	uint afterRequired = 0;
+	assert(reconstructed.getSnapshot().copyCanonicalBytes(afterEviction, out afterRequired)
+		== OperationStatus.OK && afterRequired == canonicalByteCount);
+	for (uint byteIndex = 0; byteIndex < canonicalByteCount; byteIndex++)
+		assert(beforeEviction[byteIndex] == afterEviction[byteIndex]);
+
+	IncrementalAnalysisCachePolicy constrained = selectIncrementalAnalysisCachePolicy(
+		BATCH_LEGACY, 128 * INCREMENTAL_MIB);
+	IncrementalAnalysisCache* small = IncrementalAnalysisCache.begin(constrained, 8)
+		finally delete;
+	assert(small != null);
+	for (uint smallPartition = 1; smallPartition <= 8; smallPartition++)
+		analyzeIncrementalCacheTestSource(small, smallPartition,
+			incrementalSemanticBaselineSource(), 6000 + smallPartition, "edited");
+	analyzeIncrementalCacheTestSource(
+		small, 9, incrementalSemanticBaselineSource(), 6009, "edited");
+	assert(small.getCurrentBytes() < constrained.getMemoryBudget()
+		&& small.getPeakBytes() < constrained.getMemoryBudget());
+	batch.trim();
+	assert(batch.getCurrentBytes() == 0 && batch.getResidentPartitionCount() == 0);
+}
+
+@test
+void incrementalAnalysisOfOnePartitionReturnsDiagnosticsWithoutAllBodies(
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	const char[] source = "namespace PartitionFixture; int requested() { return missing; } int bodyA() => 1; int bodyB() => 2; int bodyC() => 3; int bodyD() => 4;";
+	IncrementalAnalysisCachePolicy policy = selectIncrementalAnalysisCachePolicy(
+		BATCH_LEGACY, 128 * INCREMENTAL_MIB);
+	IncrementalAnalysisCache* cache = IncrementalAnalysisCache.begin(policy, 1)
+		finally delete;
+	assert(cache != null);
+	IncrementalAnalysisCacheResult result = analyzeIncrementalCacheTestSource(
+		cache, 1, source, 7001, "requested");
+	assert(result.getSnapshot().getBodyCount() == 1);
+	assert(result.getSnapshot().getDiagnosticCount() != 0);
+	assert(result.getSnapshot().getDemandCount() == 1);
+}
+
+namespace global
+{
+	requires (SUBSYSTEM_POSIX)
+	{
+		extern int pthread_create(
+			nint* thread,
+			void* attributes,
+			fn void*(void*) start,
+			void* argument);
+		extern int pthread_join(nint thread, void** result);
+	}
+}
+
+requires (SUBSYSTEM_POSIX)
+{
+	struct IncrementalAnalysisWorkerState
+	{
+		IncrementalAnalysisSchedule* schedule;
+		SemanticTypeSystem* types;
+		SemanticSignatureSet* signatures;
+		SymbolIndexInput input;
+		SymbolIndex* symbols;
+		ulong* outputs;
+		Allocator* allocator;
+		IncrementalSemanticSnapshot* sharedSnapshot;
+		ulong sharedFingerprint;
+		bool passed;
+	}
+
+	void runIncrementalAnalysisWorker(IncrementalAnalysisWorkerState* state)
+	{
+		state.passed = true;
+		uint partition = 0;
+		while (state.schedule.claim(out partition) == OperationStatus.OK)
+		{
+			if (state.sharedSnapshot.getFingerprint() != state.sharedFingerprint
+				|| state.sharedSnapshot.getCanonicalByteCount() == 0)
+			{
+				state.passed = false;
+				return;
+			}
+			if (partition >= state.signatures.getSignatureCount())
+			{
+				state.passed = false;
+				return;
+			}
+			SemanticBodyAnalysis* analysis = within (state.allocator)
+				SemanticBodyAnalysis.begin();
+			if (analysis == null)
+			{
+				state.passed = false;
+				return;
+			}
+			SemanticSignatureDescriptor signature =
+				state.signatures.getSignatureAt(partition);
+			fixed SymbolIndexInput[1] inputs = [ state.input ];
+			SemanticBodyBindResult bound = bindSemanticBody(
+				analysis,
+				state.types,
+				state.signatures,
+				inputs[..],
+				state.symbols,
+				signature.id);
+			if (!bound.succeeded())
+			{
+				within (state.allocator) delete analysis;
+				state.passed = false;
+				return;
+			}
+			IncrementalSemanticSnapshot* snapshot = within (state.allocator)
+				IncrementalSemanticSnapshot.capture(analysis);
+			within (state.allocator) delete analysis;
+			if (snapshot == null)
+			{
+				state.passed = false;
+				return;
+			}
+			state.outputs[partition] = snapshot.getFingerprint();
+			within (state.allocator) delete snapshot;
+		}
+	}
+
+	void* incrementalAnalysisWorkerThread(void* argument)
+	{
+		runIncrementalAnalysisWorker((IncrementalAnalysisWorkerState*)argument);
+		return null;
+	}
+
+	@test
+	void incrementalAnalysisOneAndManyWorkersProduceIdenticalResults(
+		within Allocator* allocator,
+		thrown Assertion*)
+	{
+		const char[] source = "namespace WorkerFixture; int bodyA() => 1; int bodyB() => 2; int bodyC() => 3; int bodyD() => 4;";
+		SyntaxTreeCreateResult parsed = parse(source);
+		assert(parsed.succeeded() && parsed.tree.getDiagnosticCount() == 0);
+		SyntaxTree* tree = parsed.tree finally delete;
+		fixed SymbolIndexInput[1] inputs = [
+			{ (DocumentId)980, "src/worker_fixture.camp", tree },
+		];
+		SymbolIndexBuildResult indexed = SymbolIndex.build(inputs[..]);
+		assert(indexed.succeeded());
+		SymbolIndex* symbols = indexed.index finally delete;
+		SemanticTypeSystem* types = SemanticTypeSystem.begin() finally delete;
+		assert(types != null && bindSemanticTypes(types, inputs[..], symbols).succeeded());
+		SemanticSignatureSet* signatures = SemanticSignatureSet.begin() finally delete;
+		assert(signatures != null
+			&& bindSemanticSignatures(signatures, types, inputs[..], symbols).succeeded());
+		assert(signatures.getSignatureCount() == 4);
+		SemanticBodyAnalysis* sharedAnalysis = SemanticBodyAnalysis.begin() finally delete;
+		assert(sharedAnalysis != null);
+		SemanticSignatureDescriptor sharedBody = signatures.getSignatureAt(0);
+		assert(bindSemanticBody(
+			sharedAnalysis, types, signatures, inputs[..], symbols, sharedBody.id).succeeded());
+		IncrementalSemanticSnapshot* sharedSnapshot =
+			IncrementalSemanticSnapshot.capture(sharedAnalysis) finally delete;
+		assert(sharedSnapshot != null);
+		ulong sharedFingerprint = sharedSnapshot.getFingerprint();
+
+		fixed ulong[4] singleOutputs = default;
+		IncrementalAnalysisSchedule* single = IncrementalAnalysisSchedule.begin(4, 1)
+			finally delete;
+		IncrementalAnalysisWorkerState singleState = {
+			single, types, signatures, inputs[0], symbols, &singleOutputs[0], HeapAllocator,
+			sharedSnapshot, sharedFingerprint,
+		};
+		runIncrementalAnalysisWorker(&singleState);
+		assert(singleState.passed && single.getWorkerLimit() == 1);
+
+		fixed ulong[4] parallelOutputs = default;
+		IncrementalAnalysisSchedule* parallel = IncrementalAnalysisSchedule.begin(4, 4)
+			finally delete;
+		fixed IncrementalAnalysisWorkerState[4] states = default;
+		fixed nint[4] threads = default;
+		for (uint index = 0; index < 4; index++)
+		{
+			states[index] = {
+				parallel, types, signatures, inputs[0], symbols, &parallelOutputs[0],
+				HeapAllocator, sharedSnapshot, sharedFingerprint,
+			};
+			int createResult = global::pthread_create(
+				&threads[index], null, incrementalAnalysisWorkerThread, &states[index]);
+			assert(createResult == 0);
+		}
+		for (uint joinIndex = 0; joinIndex < 4; joinIndex++)
+		{
+			int joinResult = global::pthread_join(threads[joinIndex], null);
+			assert(joinResult == 0);
+			assert(states[joinIndex].passed);
+		}
+		assert(parallel.getWorkerLimit() == 4);
+		for (uint outputIndex = 0; outputIndex < 4; outputIndex++)
+			assert(singleOutputs[outputIndex] == parallelOutputs[outputIndex]);
+
+		CancellationToken* cancellation = CancellationToken.begin() finally delete;
+		cancellation.requestCancellation();
+		IncrementalAnalysisSchedule* cancelled = IncrementalAnalysisSchedule.begin(4, 2)
+			finally delete;
+		uint cancelledPartition = uint.MAX;
+		assert(cancelled.claim(out cancelledPartition, cancellation)
+			== OperationStatus.CANCELLED);
+	}
 }
