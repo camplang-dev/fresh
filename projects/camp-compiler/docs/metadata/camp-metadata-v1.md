@@ -1,0 +1,210 @@
+# Camp metadata schemas version 1
+
+Camp packages store two independently versioned producer schemas in Waystone's
+language-neutral `METADATA_TABLES` section. `camp.api` describes normalized Camp
+source and API semantics without depending on executable WIR IDs.
+`camp.wir-map` associates those stable semantics with generic WIR entities and
+source/debug roles. Waystone verifies and preserves the physical tables without
+interpreting either Camp schema.
+
+The numeric set IDs are `0x43415049` (`camp.api`) and `0x434D4150`
+(`camp.wir-map`). Both schemas begin at version 1.0. Table IDs `0x1001` through
+`0x1012` belong to `camp.api`; `0x2001` through `0x2003` belong to
+`camp.wir-map`. Row IDs are physical one-based WIR metadata references only and
+must not be persisted as Camp declaration identity.
+
+## Compatibility
+
+A major version change is required to remove a table or column, reuse a numeric
+ID, change a column's physical type/reference target/nullability, reinterpret an
+existing enum value or flag, weaken interface completeness, or change normalized
+semantic meaning. A minor version may add a table, nullable/defaulted column,
+enum value, flag, or index. Readers ignore compatible additions they do not use
+and preserve the complete metadata section when performing a semantic
+round-trip. Unknown required major versions are rejected before declaration
+import.
+
+The `camp.api` set is required, preservable, documentation-bearing, and marked
+as a complete dependency interface. `camp.wir-map` is preservable and may be
+empty in a metadata-only native interface companion. A runtime-stripped image
+must omit the complete-interface flag and is not a Camp dependency.
+
+Every `REF32` below is a typed reference to the named table. A nullable
+reference uses the physical null bitmap and zero storage. `STRING32` values are
+normalized UTF-8. Flags and enum-valued `U32` columns use the stable values from
+the corresponding Camp schema enum; unknown values introduced by a compatible
+minor version are retained and ignored unless required for the requested view.
+Within each table, column IDs are one-based in the exact order listed below.
+Index IDs are likewise one-based within their table.
+
+## Stable declaration identity
+
+`CampDeclarationKey` is the pair `(key_module, key_declaration)`. Each component
+is a nonzero FNV-1a 64-bit hash using offset `14695981039346656037`, prime
+`1099511628211`, UTF-8 text bytes, a single `0xFF` separator byte, and
+little-endian four-byte enum values.
+
+The module component hashes `"camp.module"`, a separator, and the canonical
+module identity. The declaration component begins with `"camp.declaration"`
+and appends, from outermost to innermost, a separator, the declaration-kind
+value, a separator, and the source name for every component in the owner chain.
+An overload then appends a separator and its normalized callable selector. If
+the declaration or any owner is file-private, it finally appends a separator
+and the normalized logical source path. A computed zero component is stored as
+one.
+
+Module versions, source positions, physical row IDs, emission order, and WIR
+entity IDs do not participate. Moving a public declaration between files or
+re-emitting it therefore preserves its key. Moving a file-private declaration
+changes its key because the logical file is part of that declaration's scope.
+
+## Version-1 numeric vocabulary
+
+The following values are part of the schema contract. Names within one cell are
+listed in ascending numeric order beginning at zero unless an explicit value is
+shown.
+
+| Use | Stable values |
+|---|---|
+| Declaration kind | `NONE`, `NAMESPACE`, `IMPORT`, `ALIAS`, `STRUCT`, `CLASS`, `INTERFACE`, `ENUM`, `NEWTYPE`, `PARAMS_TYPE`, `MEMBER`, `OVERLOAD`, `ENUM_VALUE`, `GENERIC_PARAMETER`, `EXPORT_PROJECTION` |
+| Visibility | `FILE_PRIVATE`, `INTERNAL`, `PUBLIC`, `EXPORT` |
+| Type kind | `NONE`, `ERROR`, `VOID`, `PRIMITIVE`, `POINTER`, `ARRAY`, `FIXED_ARRAY`, `FUNCTION`, `RAW_FUNCTION_POINTER`, `DELEGATE`, `ONCE`, `ASYNC`, `ITERATOR`, `OPTIONAL`, `PARAMS`, `MATERIALIZED`, `THROWN`, `STRUCT`, `CLASS`, `INTERFACE`, `ENUM`, `GENERIC_PARAMETER`, `GENERIC_INSTANCE`, `ALIAS`, `QUALIFIED` |
+| Primitive kind | `NONE`, `SBYTE`, `BYTE`, `SHORT`, `USHORT`, `INT`, `UINT`, `LONG`, `ULONG`, `NINT`, `NUINT`, `FLOAT`, `DOUBLE`, `BOOL`, `CHAR`, `WCHAR`, `UCHAR`, `ACHAR`, `UNTYPED` |
+| Callable kind | `NONE`, `FUNCTION`, `METHOD`, `CONSTRUCTOR`, `DESTRUCTOR` |
+| Parameter kind | `VALUE`, `THIS`, `WITHIN`, `SIZEOF`, `TYPENAMEOF`, `VTABLEOF` |
+| Source capture | `NONE`, `CALLER_SOURCE_LINE`, `CALLER_SOURCE_FILE`, `CALLER_PROPERTY_NAME`, `CALLER_FUNCTION_NAME`, `CALLER_QUALIFIED_NAME`, `SOURCE_OF` |
+| Property kind | `NONE`, `GETTER`, `SETTER`, `INDEXER_GETTER`, `INDEXER_SETTER` |
+| Generic constraint | `NONE`, `ANY`, `COPYABLE`, `INTEGER`, `NATURAL`, `INTERFACE` |
+| Layout status | `UNKNOWN`, `AVAILABLE`, `UNSIZED`, `INVALID` |
+| Relationship kind | `BASE_TYPE`, `INTERFACE`, `IMPLEMENTED_SLOT`, `EXTENSION_TARGET`, `ALIAS_CHOICE`, `SOURCE_REFERENCE` |
+| Value kind | `FIELD`, `STATIC_FIELD`, `INLINE_CONSTANT`, `ENUM_VALUE`, `LATE_CONSTANT` |
+| Type-component role | `STRUCTURAL`, `GENERIC_ARGUMENT`, `CALLABLE_PARAMETER` |
+| Projection kind | `DECLARATION`, `MEMBER`, `BASE_TYPE`, `INTERFACE` |
+| Attribute argument | `NONE`, `POSITIONAL`, `NAMED`, `SYMBOL` |
+| Test skip state | `NONE`, `SKIPPED`, `DISABLED` |
+| Condition kind | `TRUE`, `FALSE`, `ATOM`, `NOT`, `AND`, `OR` |
+| Condition role | `AVAILABILITY`, `DECLARED_DEFAULT`, `CONFIGURED_VALUE`, `ABSTRACT_REQUIREMENT` |
+| Documentation kind | `SUMMARY`, `REMARKS`, `RETURNS`, `PARAMETER`, `TYPE_PARAMETER`, `EXCEPTION`, `EXAMPLE`, `CATEGORY`, `OVERLOAD`, `DEPRECATION`, `SEE`, `SYMBOL_LINK`, `PLACEHOLDER` |
+| Owner kind | `DECLARATION`, `CALLABLE`, `PARAMETER`, `GENERIC` |
+| WIR role | `IMPLEMENTATION_FUNCTION`, `LIFECYCLE_OPERATION`, `INTERFACE_TABLE`, `INTERFACE_SLOT`, `LOGICAL_EXPORT`, `GLOBAL_STORAGE`, `ABI_COMPONENT`, `TEST_ENTRY`, `COVERAGE_REGION`, `SEQUENCE_POINT`, `EVALUATOR_ROOT`, `STATE_MACHINE_PIECE` |
+| WIR origin kind | `SOURCE_DECLARATION`, `ABI_EXPANSION`, `GENERATED_EXPANSION`, `LOWERING` |
+| Debug role | `SEQUENCE_POINT`, `LEXICAL_SCOPE`, `VARIABLE` |
+
+Stable bit sets are: type qualifiers `CONST=1`, `VOLATILE=2`; declaration flags
+`GENERATED=1`, `STATIC=2`, `EXTERN=4`, `TEST=8`, `ABSTRACT=16`, `VIRTUAL=32`,
+`SEALED=64`, `ESCAPED=128`, `SHADOW=256`; callable flags `STATIC=1`, `EXTERN=2`,
+`ASYNC=4`, `ITERATOR=8`, `TEST=16`, `ABSTRACT=32`, `VIRTUAL=64`, `OVERRIDE=128`,
+`SEALED=256`, `PREP_RESULT=512`; parameter flags `IN=1`, `OUT=2`, `THROWN=4`,
+`UPON=8`, `PREP=16`, `OVERLOAD=32`; type flags `FIXED_STORAGE=1`,
+`ESCAPED_STORAGE=2`; and participation flags `SOURCE=1`, `EXPANDED_ABI=2`,
+`PUBLIC=4`, `INTERNAL=8`, `ALL=16`, `TEST=32`, `DOCUMENTATION=64`.
+
+## `camp.api` tables
+
+| ID | Table | Columns |
+|---|---|---|
+| `0x1001` | `module` | `identity STRING32`, `version STRING32`, `flags U32`, `language_capabilities U32`, `runtime_capabilities U32`, `semantic_fingerprint U64`, `source_interface_complete BOOL` |
+| `0x1002` | `dependency` | `identity STRING32`, `version_range STRING32`, `api_fingerprint U64`, `flags U32` |
+| `0x1003` | `file` | `logical_id U32`, `path STRING32`, `namespace STRING32`, `default_condition REF32? -> condition`, `flags U32` |
+| `0x1004` | `declaration` | `key_module U64`, `key_declaration U64`, `owner REF32? -> declaration`, `file REF32 -> file`, `kind U32`, `visibility U32`, `flags U32`, `availability REF32? -> condition`, `name STRING32`, `source_start U32`, `source_length U32`, `participation U32` |
+| `0x1005` | `type` | `declaration REF32? -> declaration`, `kind U32`, `primitive U32`, `qualifiers U32`, `related_type REF32? -> type`, `element_count U32`, `component_start U32`, `component_count U32`, `generic_arity U32`, `flags U32`, `name STRING32`, `type_spec STRING32`, `call_spec STRING32`, `source_spelling STRING32` |
+| `0x1006` | `type_component` | `owner REF32 -> type`, `ordinal U32`, `type REF32 -> type`, `role U32` |
+| `0x1007` | `relationship` | `source_declaration REF32? -> declaration`, `source_type REF32? -> type`, `target_declaration REF32? -> declaration`, `target_type REF32? -> type`, `kind U32`, `visibility U32`, `availability REF32? -> condition`, `ordinal U32`, `flags U32` |
+| `0x1008` | `value` | `declaration REF32? -> declaration`, `owner_type REF32? -> type`, `type REF32 -> type`, `kind U32`, `flags U32`, `name STRING32`, `source_value STRING32`, `evaluated_bits U64`, `availability REF32? -> condition`, `ordinal U32` |
+| `0x1009` | `callable` | `declaration REF32 -> declaration`, `owner REF32? -> declaration`, `kind U32`, `flags U32`, `result_type REF32 -> type`, `parameter_count U32`, `generic_count U32`, `property_kind U32`, `overload_ordinal I32`, `source_name STRING32`, `invoker_name STRING32`, `callable_name STRING32`, `property_name STRING32`, `call_spec STRING32` |
+| `0x100A` | `parameter` | `callable REF32 -> callable`, `ordinal U32`, `kind U32`, `flags U32`, `type REF32? -> type`, `capability_type REF32? -> type`, `name STRING32`, `default_value STRING32`, `source_capture U32`, `source_capture_argument STRING32`, `source_start U32`, `source_length U32` |
+| `0x100B` | `generic` | `owner_kind U32`, `owner_declaration REF32? -> declaration`, `owner_callable REF32? -> callable`, `ordinal U32`, `type REF32 -> type`, `constraint U32`, `interface_type REF32? -> type`, `representation U32`, `name STRING32`, `flags U32` |
+| `0x100C` | `projection` | `source REF32 -> declaration`, `projected_owner REF32? -> declaration`, `kind U32`, `flags U32`, `name STRING32`, `availability REF32? -> condition`, `ordinal U32` |
+| `0x100D` | `condition` | `kind U32`, `left REF32? -> condition`, `right REF32? -> condition`, `atom STRING32`, `role U32`, `scope U32`, `provenance STRING32`, `documentation STRING32`, `flags U32` |
+| `0x100E` | `attribute` | `owner_kind U32`, `owner_declaration REF32? -> declaration`, `owner_callable REF32? -> callable`, `owner_parameter REF32? -> parameter`, `ordinal U32`, `name STRING32`, `argument_kind U32`, `argument_name STRING32`, `argument_type REF32? -> type`, `value STRING32`, `symbol REF32? -> declaration`, `flags U32` |
+| `0x100F` | `documentation` | `owner_kind U32`, `owner_declaration REF32? -> declaration`, `owner_callable REF32? -> callable`, `owner_parameter REF32? -> parameter`, `owner_generic REF32? -> generic`, `kind U32`, `ordinal U32`, `name STRING32`, `text STRING32`, `target REF32? -> declaration`, `flags U32` |
+| `0x1010` | `external_reference` | `module_key U64`, `declaration_key U64`, `kind U32`, `name STRING32`, `type_closure_root REF32? -> type`, `availability REF32? -> condition`, `flags U32` |
+| `0x1011` | `test` | `declaration REF32 -> declaration`, `callable REF32 -> callable`, `name STRING32`, `summary STRING32`, `skip_state U32`, `runner_valid BOOL`, `body_present BOOL`, `source_start U32`, `source_length U32` |
+| `0x1012` | `layout` | `type REF32 -> type`, `availability REF32? -> condition`, `status U32`, `byte_size U64`, `byte_alignment U32`, `field_count U32`, `flags U32` |
+
+`type.component_start` is a zero-based offset into `type_component`; all actual
+metadata row references remain one-based. The selected range must contain rows
+whose `owner` and `ordinal` agree with the enclosing type and range position.
+
+The `declaration` table has a required unique index named `by_logical_key` over
+`(key_module, key_declaration)`. Its leading key is a stable prehash, but equality
+always compares both 64-bit components. Additional owner/name and specialized
+indexes may be added compatibly.
+
+`participation` derives source, expanded-ABI, public, internal, all, test, and
+documentation views from this one superset. Compiler-generated thunks, state
+machines, and helpers never receive declaration rows. Their association with a
+source declaration exists only in `camp.wir-map`.
+
+| Requested view | Required participation bit |
+|---|---|
+| Source declarations | `SOURCE` |
+| Expanded source ABI | `EXPANDED_ABI` |
+| Public package API | `PUBLIC` |
+| Same-module API | `INTERNAL` |
+| Complete analysis model | `ALL` |
+| Test discovery | `TEST` |
+| Documentation | `DOCUMENTATION` |
+
+Consumers filter the same declaration rows and then follow typed references to
+the shared type/member/condition/documentation records. They do not decode a
+second view-specific model.
+
+## `camp.wir-map` tables
+
+| ID | Table | Columns |
+|---|---|---|
+| `0x2001` | `entity` | `declaration REF32 -> declaration`, `role U32`, `availability REF32? -> condition`, `wir_type WIR_REF32?`, `wir_function WIR_REF32?`, `wir_global WIR_REF32?`, `wir_import WIR_REF32?`, `wir_export WIR_REF32?`, `origin REF32? -> origin`, `ordinal U32`, `flags U32` |
+| `0x2002` | `origin` | `declaration REF32? -> declaration`, `parent REF32? -> origin`, `kind U32`, `file REF32? -> file`, `source_start U32`, `source_length U32`, `code_version U32`, `flags U32` |
+| `0x2003` | `debug_location` | `entity REF32 -> entity`, `origin REF32? -> origin`, `portable_pc U32`, `source_start U32`, `source_length U32`, `scope U32`, `variable U32`, `role U32`, `flags U32` |
+
+Each `entity` row sets exactly one nullable WIR-entity column. The column's
+physical domain supplies Waystone's ordinary structural range validation.
+Camp additionally validates the declared role, source association, origin chain,
+and availability relationship.
+
+## Representative WIRS shape
+
+WIRS represents metadata as exact physical records, so the hexadecimal bytes,
+not comments, are authoritative. This abridged shape shows the records a
+disassembler emits for the two Camp sets; omitted table, column, row, string,
+and index records follow the same form.
+
+```wirs
+metadata begin
+metadata-set 1 offset <offset> hex <camp.api set record>
+metadata-table 4100 owner 1 offset <offset> hex <declaration table record>
+metadata-column 1 owner 4100 type <U64> offset <offset> hex <key_module column>
+metadata-column 2 owner 4100 type <U64> offset <offset> hex <key_declaration column>
+metadata-row 4100 owner 1 offset <offset> hex <declaration row bytes>
+metadata-index 1 owner 4100 offset <offset> hex <by_logical_key index>
+metadata-set 2 offset <offset> hex <camp.wir-map set record>
+metadata-table 8193 owner 2 offset <offset> hex <entity table record>
+metadata end
+```
+
+This is a structural excerpt, not directly assemblable input: canonical WIRS
+contains concrete offsets and complete lowercase hexadecimal records. Decimal
+4100 and 8193 are table IDs `0x1004` and `0x2001`.
+
+## Representative mapped lookup
+
+A dependency reader locates set `0x43415049`, table `0x1004`, and index 1. It
+constructs a two-component key from the stable declaration key and calls the
+generic sorted index's allocation-free `equalRange`. The resulting row is read
+in place from the verified WIR bytes; the lookup does not parse JSON, generated
+headers, or materialize every declaration.
+
+In pseudocode:
+
+```text
+metadata = verifyAndMapWir(image)
+index = metadata.findIndex(0x1004, 1)
+key = [U64(key_module), U64(key_declaration)]
+(first, count) = index.equalRange(metadata, key)
+require count == 1
+row = metadata.findTable(0x43415049, 0x1004).row(index.rowIdAt(first))
+```
+
+The returned table, index, and row are borrowed views over the verified image.
+No declaration collection is allocated by this operation.

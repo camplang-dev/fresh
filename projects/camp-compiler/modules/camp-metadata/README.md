@@ -1,0 +1,15 @@
+# Camp Metadata
+
+`camp-metadata` owns the versioned `camp.api` and `camp.wir-map` semantic
+schemas. It projects bound Camp declarations into deterministic Waystone
+metadata tables, validates Camp relationships above Waystone's structural
+verification, and queries verified tables through borrowed mapped views.
+
+Waystone remains schema-neutral. This module depends on its generic metadata
+and WIR writer APIs but does not add Camp concepts to Waystone. Complete
+metadata-only interface WIR contains both schema sets without invented code.
+Executable/package WIR supplies ordinary Waystone sections alongside the same
+metadata section.
+
+The normative version-1 schema and compatibility rules are documented in
+[`../../docs/metadata/camp-metadata-v1.md`](../../docs/metadata/camp-metadata-v1.md).
