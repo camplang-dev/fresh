@@ -1,0 +1,643 @@
+namespace Camp;
+
+struct ConstantExpressionState
+{
+	SemanticConstantSet* constants;
+	SemanticTypeSystem* types;
+	SymbolIndex* symbols;
+	ResolvedTarget* target;
+	SemanticConstantRecord* owner;
+	const char[] source;
+	uint cursor;
+	uint end;
+	bool failed;
+	SemanticBodyDiagnosticCode failureCode;
+	TextSpan failureSpan;
+}
+
+/// Evaluates inline constants against one selected target layout.
+/// @remarks Every initializer is analyzed independently and may refer to other
+/// inline constants regardless of declaration order. Target-dependent
+/// sizeof values are materialized through the selected target façade.
+public SemanticConstantBindResult bindSemanticConstants(
+	SemanticConstantSet* constants,
+	SemanticTypeSystem* types,
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	ResolvedTarget* target = null)
+{
+	if (constants == null || types == null || symbols == null)
+		return constantFailure(SemanticBodyDiagnosticCode.INVALID_CONSTANT, default);
+	for (uint symbolIndex = 0; symbolIndex < symbols.getSymbolCount(); symbolIndex++)
+	{
+		SymbolDescriptor symbol = symbols.getSymbol(symbolIndex);
+		if (symbol.kind != SymbolKind.MEMBER)
+			continue;
+		SyntaxTree* tree = constantSourceTree(inputs, symbol.document);
+		SyntaxNodeDescriptor declaration = constantContainingDeclaration(tree, symbol.span);
+		if (declaration.id == (SyntaxId)0 || !bodyNodeHasToken(tree, declaration, "inline"))
+			continue;
+		SyntaxNodeDescriptor expression = constantInitializerExpression(tree, declaration);
+		SemanticConstantDescriptor descriptor = default;
+		descriptor.symbol = symbol.id;
+		descriptor.document = symbol.document;
+		descriptor.declarationSpan = declaration.span;
+		descriptor.expressionSpan = expression.span;
+		SyntaxNodeDescriptor typeNode = bodyFirstTypeDescendant(tree, declaration);
+		if (typeNode.id != (SyntaxId)0)
+		{
+			SemanticTypeCreateResult boundType = semanticBindTypeNode(types, symbols,
+				tree, typeNode, symbol.owner, symbol.document, target, 0);
+			if (boundType.succeeded())
+				descriptor.type = boundType.type;
+		}
+		if (!storeConstantText(descriptor.nameCharacters, &descriptor.nameLength, symbol.name)
+			|| constants.appendRecord({ descriptor, tree }) == null)
+			return constantFailure(SemanticBodyDiagnosticCode.RESOURCE_LIMIT,
+				{ symbol.document, symbol.span });
+	}
+	for (uint index = 0; index < constants.getConstantCount(); index++)
+	{
+		SemanticBodyDiagnostic diagnostic = default;
+		if (!evaluateConstantRecord(
+			constants, types, symbols, target, index, out diagnostic))
+		{
+			constants.appendDiagnostic(diagnostic);
+			return { OperationStatus.FAILED, diagnostic };
+		}
+	}
+	return { OperationStatus.OK, default };
+}
+
+bool evaluateConstantRecord(
+	SemanticConstantSet* constants,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	ResolvedTarget* target,
+	uint index,
+	out SemanticBodyDiagnostic diagnostic)
+{
+	diagnostic = default;
+	if (index >= constants.getConstantCount())
+		return false;
+	SemanticConstantRecord* record = constants.getMutableConstant(index);
+	if (record.state == 2)
+		return true;
+	if (record.state == 1)
+	{
+		diagnostic = makeConstantDiagnostic(SemanticBodyDiagnosticCode.CONSTANT_CYCLE,
+			record.descriptor.document, record.descriptor.expressionSpan);
+		return false;
+	}
+	if (record.descriptor.expressionSpan.length == 0)
+	{
+		diagnostic = makeConstantDiagnostic(SemanticBodyDiagnosticCode.INVALID_CONSTANT,
+			record.descriptor.document, record.descriptor.declarationSpan);
+		return false;
+	}
+	record.state = 1;
+	fixed char[1024] source = default;
+	uint required = 0;
+	if (record.descriptor.expressionSpan.length > source.length
+		|| record.tree.copySource(record.descriptor.expressionSpan, source, out required)
+			!= OperationStatus.OK)
+	{
+		diagnostic = makeConstantDiagnostic(SemanticBodyDiagnosticCode.RESOURCE_LIMIT,
+			record.descriptor.document, record.descriptor.expressionSpan);
+		return false;
+	}
+	ConstantExpressionState state = {
+		constants,
+		types,
+		symbols,
+		target,
+		record,
+		source[..required],
+		0,
+		required,
+	};
+	long value = parseConstantConditional(&state);
+	skipConstantWhitespace(&state);
+	if (state.failed || state.cursor != state.end)
+	{
+		TextSpan span = state.failureSpan.length == 0
+			? record.descriptor.expressionSpan : {
+				record.descriptor.expressionSpan.start + state.failureSpan.start,
+				state.failureSpan.length,
+			};
+		SemanticBodyDiagnosticCode code = state.failureCode
+			== SemanticBodyDiagnosticCode.NONE
+			? SemanticBodyDiagnosticCode.INVALID_CONSTANT : state.failureCode;
+		diagnostic = makeConstantDiagnostic(code,
+			record.descriptor.document, span);
+		return false;
+	}
+	record.descriptor.kind = SemanticConstantKind.INTEGER;
+	record.descriptor.integerValue = value;
+	if (!constantValueFitsType(state.types, record.descriptor.type,
+		value, state.target))
+	{
+		diagnostic = makeConstantDiagnostic(
+			SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW,
+			record.descriptor.document,
+			record.descriptor.expressionSpan);
+		return false;
+	}
+	SemanticTypeDescriptor declared = constantValueType(
+		state.types, record.descriptor.type, state.target);
+	if (declared.kind == SemanticTypeKind.PRIMITIVE
+		&& declared.primitive == SemanticPrimitiveKind.BOOL)
+	{
+		record.descriptor.kind = SemanticConstantKind.BOOLEAN;
+		record.descriptor.booleanValue = value != 0;
+	}
+	record.state = 2;
+	return true;
+}
+
+SemanticTypeDescriptor constantValueType(
+	SemanticTypeSystem* types,
+	SemanticTypeId type,
+	ResolvedTarget* target)
+{
+	if (type.isNone())
+		return default;
+	SemanticTypeCreateResult canonical = types.canonicalType(type, target);
+	SemanticTypeDescriptor result = types.getType(
+		canonical.succeeded() ? canonical.type : type);
+	if (result.kind == SemanticTypeKind.ENUM)
+		result = types.getType(result.relatedType);
+	return result;
+}
+
+bool constantValueFitsType(
+	SemanticTypeSystem* types,
+	SemanticTypeId type,
+	long value,
+	ResolvedTarget* target)
+{
+	SemanticTypeDescriptor declared = constantValueType(types, type, target);
+	if (declared.kind != SemanticTypeKind.PRIMITIVE)
+		return true;
+	if (declared.primitive == SemanticPrimitiveKind.BOOL)
+		return value == 0 || value == 1;
+	uint width = semanticPrimitiveWidth(declared.primitive);
+	SemanticTypeLayout layout = getSemanticTypeLayout(types, type, target);
+	if (layout.available())
+		width = (uint)layout.byteSize;
+	if (width == 0 || width >= 8)
+		return !constantUnsignedPrimitive(declared.primitive) || value >= 0;
+	long maximum = width == 1 ? 0xff
+		: width == 2 ? 0xffff : 0xffffffff;
+	if (constantUnsignedPrimitive(declared.primitive))
+		return value >= 0 && value <= maximum;
+	maximum >>= 1;
+	return value >= -maximum - 1 && value <= maximum;
+}
+
+bool constantUnsignedPrimitive(SemanticPrimitiveKind primitive) =>
+	primitive == SemanticPrimitiveKind.BYTE
+	|| primitive == SemanticPrimitiveKind.USHORT
+	|| primitive == SemanticPrimitiveKind.UINT
+	|| primitive == SemanticPrimitiveKind.ULONG
+	|| primitive == SemanticPrimitiveKind.NUINT
+	|| primitive == SemanticPrimitiveKind.CHAR
+	|| primitive == SemanticPrimitiveKind.WCHAR
+	|| primitive == SemanticPrimitiveKind.UCHAR
+	|| primitive == SemanticPrimitiveKind.ACHAR;
+
+long parseConstantConditional(ConstantExpressionState* state)
+{
+	long condition = parseConstantBinary(state, 1);
+	skipConstantWhitespace(state);
+	if (!takeConstantText(state, "?"))
+		return condition;
+	long whenTrue = parseConstantConditional(state);
+	if (!takeConstantText(state, ":"))
+	{
+		failConstant(state, state.cursor, 1);
+		return 0;
+	}
+	long whenFalse = parseConstantConditional(state);
+	return condition != 0 ? whenTrue : whenFalse;
+}
+
+long parseConstantBinary(ConstantExpressionState* state, uint minimumPrecedence)
+{
+	long left = parseConstantUnary(state);
+	while (!state.failed)
+	{
+		skipConstantWhitespace(state);
+		fixed char[3] operation = default;
+		uint length = peekConstantOperator(state, operation);
+		uint precedence = constantPrecedence(operation[..length]);
+		if (precedence < minimumPrecedence)
+			break;
+		state.cursor += length;
+		long right = parseConstantBinary(state, precedence + 1);
+		left = applyConstantBinary(state, operation[..length], left, right);
+	}
+	return left;
+}
+
+long parseConstantUnary(ConstantExpressionState* state)
+{
+	skipConstantWhitespace(state);
+	if (takeConstantText(state, "+"))
+		return parseConstantUnary(state);
+	if (takeConstantText(state, "-"))
+	{
+		long operand = parseConstantUnary(state);
+		if (operand == long.MIN)
+		{
+			failConstantWithCode(state, SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW,
+				0, state.end);
+			return 0;
+		}
+		return -operand;
+	}
+	if (takeConstantText(state, "!"))
+		return parseConstantUnary(state) == 0 ? 1 : 0;
+	if (takeConstantText(state, "~"))
+		return ~parseConstantUnary(state);
+	return parseConstantPrimary(state);
+}
+
+long parseConstantPrimary(ConstantExpressionState* state)
+{
+	skipConstantWhitespace(state);
+	if (takeConstantText(state, "("))
+	{
+		long value = parseConstantConditional(state);
+		if (!takeConstantText(state, ")"))
+			failConstant(state, state.cursor, 1);
+		return value;
+	}
+	if (takeConstantWord(state, "true"))
+		return 1;
+	if (takeConstantWord(state, "false") || takeConstantWord(state, "null"))
+		return 0;
+	if (takeConstantWord(state, "sizeof"))
+		return parseConstantSizeof(state);
+	if (state.cursor < state.end && state.source[state.cursor] >= '0'
+		&& state.source[state.cursor] <= '9')
+		return parseConstantInteger(state);
+	fixed char[SEMANTIC_CONSTANT_TEXT_CAPACITY] name = default;
+	uint start = state.cursor;
+	uint length = takeConstantIdentifier(state, name);
+	if (length != 0)
+	{
+		for (uint index = 0; index < state.constants.getConstantCount(); index++)
+		{
+			SemanticConstantRecord* dependency = state.constants.getMutableConstant(index);
+			if (constantTextEquals(dependency.descriptor.getName(),
+				name[..length]))
+			{
+				SemanticBodyDiagnostic diagnostic = default;
+				if (!evaluateConstantRecord(state.constants, state.types,
+					state.symbols, state.target, index, out diagnostic))
+				{
+					failConstantWithCode(state, diagnostic.code, start, length);
+					return 0;
+				}
+				return dependency.descriptor.integerValue;
+			}
+		}
+	}
+	failConstant(state, start, length == 0 ? 1 : length);
+	return 0;
+}
+
+long parseConstantSizeof(ConstantExpressionState* state)
+{
+	if (!takeConstantText(state, "("))
+	{
+		failConstant(state, state.cursor, 1);
+		return 0;
+	}
+	fixed char[SEMANTIC_CONSTANT_TEXT_CAPACITY] name = default;
+	uint length = takeConstantIdentifier(state, name);
+	if (length == 0 || !takeConstantText(state, ")"))
+	{
+		failConstant(state, state.cursor, 1);
+		return 0;
+	}
+	SemanticPrimitiveKind primitive = bodyPrimitive(name[..length]);
+	SemanticTypeId type = primitive == SemanticPrimitiveKind.NONE
+		? (SemanticTypeId)0 : state.types.getPrimitive(primitive);
+	if (type.isNone())
+	{
+		SymbolLookupResult lookup = state.symbols.lookup(
+			(SymbolId)0, name[..length], state.owner.descriptor.document);
+		if (lookup.succeeded())
+			type = state.types.findBySymbol(lookup.symbol.id);
+	}
+	if (type.isNone() || state.target == null)
+	{
+		failConstant(state, state.cursor - length - 1, length);
+		return 0;
+	}
+	SemanticTypeLayout layout = getSemanticTypeLayout(
+		state.types, type, state.target);
+	if (!layout.available())
+	{
+		failConstant(state, state.cursor - length - 1, length);
+		return 0;
+	}
+	return (long)layout.byteSize;
+}
+
+long parseConstantInteger(ConstantExpressionState* state)
+{
+	uint radix = 10;
+	if (state.cursor + 2 <= state.end && state.source[state.cursor] == '0'
+		&& (state.source[state.cursor + 1] == 'x' || state.source[state.cursor + 1] == 'X'))
+	{
+		radix = 16;
+		state.cursor += 2;
+	}
+	long value = 0;
+	uint digits = 0;
+	while (state.cursor < state.end)
+	{
+		char character = state.source[state.cursor];
+		uint digit = character >= '0' && character <= '9'
+			? (uint)(character - '0')
+			: character >= 'a' && character <= 'f'
+				? (uint)(character - 'a') + 10
+				: character >= 'A' && character <= 'F'
+					? (uint)(character - 'A') + 10 : uint.MAX;
+		if (digit >= radix)
+			break;
+		if (value > (long.MAX - (long)digit) / (long)radix)
+		{
+			failConstantWithCode(state,
+				SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW,
+				0, state.end);
+			return 0;
+		}
+		value = value * (long)radix + (long)digit;
+		state.cursor++;
+		digits++;
+	}
+	if (digits == 0)
+		failConstant(state, state.cursor, 1);
+	while (state.cursor < state.end && (state.source[state.cursor] == 'u'
+		|| state.source[state.cursor] == 'U' || state.source[state.cursor] == 'l'
+		|| state.source[state.cursor] == 'L'))
+		state.cursor++;
+	return value;
+}
+
+uint peekConstantOperator(ConstantExpressionState* state, char[] destination)
+{
+	const char[] operators = "|| && == != <= >= << >> + - * / % < > & ^ |";
+	uint start = 0;
+	for (nuint index = 0; index <= operators.length; index++)
+	{
+		if (index != operators.length && operators[index] != ' ')
+			continue;
+		const char[] candidate = operators[start..index];
+		if (constantStartsWith(state, candidate))
+		{
+			for (nuint offset = 0; offset < candidate.length; offset++)
+				destination[offset] = candidate[offset];
+			return (uint)candidate.length;
+		}
+		start = (uint)index + 1;
+	}
+	return 0;
+}
+
+uint constantPrecedence(const char[] operation)
+{
+	if (constantTextEquals(operation, "||")) return 1;
+	if (constantTextEquals(operation, "&&")) return 2;
+	if (constantTextEquals(operation, "|")) return 3;
+	if (constantTextEquals(operation, "^")) return 4;
+	if (constantTextEquals(operation, "&")) return 5;
+	if (constantTextEquals(operation, "==") || constantTextEquals(operation, "!=")) return 6;
+	if (constantTextEquals(operation, "<") || constantTextEquals(operation, "<=")
+		|| constantTextEquals(operation, ">") || constantTextEquals(operation, ">=")) return 7;
+	if (constantTextEquals(operation, "<<") || constantTextEquals(operation, ">>")) return 8;
+	if (constantTextEquals(operation, "+") || constantTextEquals(operation, "-")) return 9;
+	if (constantTextEquals(operation, "*") || constantTextEquals(operation, "/")
+		|| constantTextEquals(operation, "%")) return 10;
+	return 0;
+}
+
+long applyConstantBinary(
+	ConstantExpressionState* state,
+	const char[] operation,
+	long left,
+	long right)
+{
+	if (constantTextEquals(operation, "+"))
+	{
+		if (right > 0 && left > long.MAX - right
+			|| right < 0 && left < long.MIN - right)
+			return constantOverflow(state);
+		return left + right;
+	}
+	if (constantTextEquals(operation, "-"))
+	{
+		if (right > 0 && left < long.MIN + right
+			|| right < 0 && left > long.MAX + right)
+			return constantOverflow(state);
+		return left - right;
+	}
+	if (constantTextEquals(operation, "*"))
+	{
+		if (left > 0 && (right > 0 && left > long.MAX / right
+				|| right < 0 && right < long.MIN / left)
+			|| left < 0 && (right > 0 && left < long.MIN / right
+				|| right < 0 && left < long.MAX / right))
+			return constantOverflow(state);
+		return left * right;
+	}
+	if (constantTextEquals(operation, "/") || constantTextEquals(operation, "%"))
+	{
+		if (right == 0)
+		{
+			failConstant(state, 0, state.end);
+			return 0;
+		}
+		if (left == long.MIN && right == -1)
+			return constantOverflow(state);
+		return constantTextEquals(operation, "/") ? left / right : left % right;
+	}
+	if (constantTextEquals(operation, "<<")
+		|| constantTextEquals(operation, ">>"))
+	{
+		if (right < 0 || right >= 64)
+		{
+			failConstant(state, 0, state.end);
+			return 0;
+		}
+		return constantTextEquals(operation, "<<")
+			? left << (uint)right : left >> (uint)right;
+	}
+	if (constantTextEquals(operation, "&")) return left & right;
+	if (constantTextEquals(operation, "^")) return left ^ right;
+	if (constantTextEquals(operation, "|")) return left | right;
+	if (constantTextEquals(operation, "==")) return left == right ? 1 : 0;
+	if (constantTextEquals(operation, "!=")) return left != right ? 1 : 0;
+	if (constantTextEquals(operation, "<")) return left < right ? 1 : 0;
+	if (constantTextEquals(operation, "<=")) return left <= right ? 1 : 0;
+	if (constantTextEquals(operation, ">")) return left > right ? 1 : 0;
+	if (constantTextEquals(operation, ">=")) return left >= right ? 1 : 0;
+	if (constantTextEquals(operation, "&&")) return left != 0 && right != 0 ? 1 : 0;
+	if (constantTextEquals(operation, "||")) return left != 0 || right != 0 ? 1 : 0;
+	failConstant(state, state.cursor, 1);
+	return 0;
+}
+
+long constantOverflow(ConstantExpressionState* state)
+{
+	failConstantWithCode(state, SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW,
+		0, state.end);
+	return 0;
+}
+
+void skipConstantWhitespace(ConstantExpressionState* state)
+{
+	while (state.cursor < state.end && (state.source[state.cursor] == ' '
+		|| state.source[state.cursor] == '\t' || state.source[state.cursor] == '\r'
+		|| state.source[state.cursor] == '\n'))
+		state.cursor++;
+}
+
+bool takeConstantText(ConstantExpressionState* state, const char[] value)
+{
+	skipConstantWhitespace(state);
+	if (!constantStartsWith(state, value))
+		return false;
+	state.cursor += (uint)value.length;
+	return true;
+}
+
+bool takeConstantWord(ConstantExpressionState* state, const char[] value)
+{
+	skipConstantWhitespace(state);
+	if (!constantStartsWith(state, value))
+		return false;
+	uint after = state.cursor + (uint)value.length;
+	if (after < state.end && constantIdentifierPart(state.source[after]))
+		return false;
+	state.cursor = after;
+	return true;
+}
+
+bool constantStartsWith(ConstantExpressionState* state, const char[] value)
+{
+	if (value.length > state.end - state.cursor)
+		return false;
+	for (nuint index = 0; index < value.length; index++)
+		if (state.source[state.cursor + index] != value[index])
+			return false;
+	return true;
+}
+
+uint takeConstantIdentifier(ConstantExpressionState* state, char[] destination)
+{
+	skipConstantWhitespace(state);
+	uint start = state.cursor;
+	while (state.cursor < state.end && constantIdentifierPart(state.source[state.cursor]))
+	{
+		if (state.cursor - start == destination.length)
+		{
+			failConstant(state, start, state.cursor - start);
+			return 0;
+		}
+		destination[state.cursor - start] = state.source[state.cursor];
+		state.cursor++;
+	}
+	return state.cursor - start;
+}
+
+bool constantIdentifierPart(char value) =>
+	(value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z')
+	|| (value >= '0' && value <= '9') || value == '_';
+
+void failConstant(ConstantExpressionState* state, uint start, uint length)
+{
+	state.failed = true;
+	state.failureSpan = { start, length };
+}
+
+void failConstantWithCode(
+	ConstantExpressionState* state,
+	SemanticBodyDiagnosticCode code,
+	uint start,
+	uint length)
+{
+	state.failureCode = code;
+	failConstant(state, start, length);
+}
+
+SyntaxTree* constantSourceTree(SymbolIndexInput[] inputs, DocumentId document)
+{
+	for (nuint index = 0; index < inputs.length; index++)
+		if (inputs[index].document == document)
+			return inputs[index].tree;
+	return null;
+}
+
+SyntaxNodeDescriptor constantContainingDeclaration(SyntaxTree* tree, TextSpan span)
+{
+	SyntaxNodeDescriptor result = default;
+	if (tree == null)
+		return result;
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(index, out node) || node.kind != SyntaxNodeKind.MEMBER_DECLARATION
+			|| !bodySpanContains(node.span, span))
+			continue;
+		if (result.id == (SyntaxId)0 || node.span.length < result.span.length)
+			result = node;
+	}
+	return result;
+}
+
+SyntaxNodeDescriptor constantInitializerExpression(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor declaration)
+{
+	SyntaxNodeDescriptor assignment = bodyDescendantNode(
+		tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0);
+	if (assignment.id == (SyntaxId)0)
+		return default;
+	for (uint index = 0; index < assignment.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(assignment.id, index, out child)
+			&& child.kind == SyntaxChildKind.NODE && bodyIsExpressionKind(child.node.kind))
+			return child.node;
+	}
+	return default;
+}
+
+bool storeConstantText(char[] destination, uint* length, const char[] source)
+{
+	if (length == null || source.length > destination.length)
+		return false;
+	for (nuint index = 0; index < source.length; index++)
+		destination[index] = source[index];
+	*length = (uint)source.length;
+	return true;
+}
+
+SemanticBodyDiagnostic makeConstantDiagnostic(
+	SemanticBodyDiagnosticCode code,
+	DocumentId document,
+	TextSpan span) => { code, default, { document, span } };
+
+SemanticConstantBindResult constantFailure(
+	SemanticBodyDiagnosticCode code,
+	SourceLocation location)
+{
+	OperationStatus status = code == SemanticBodyDiagnosticCode.RESOURCE_LIMIT
+		? OperationStatus.RESOURCE_LIMIT : OperationStatus.FAILED;
+	return { status, { code, default, location } };
+}

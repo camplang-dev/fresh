@@ -1,0 +1,453 @@
+namespace Camp;
+
+struct AvailabilityProofState
+{
+	SemanticAvailabilityAnalysis* analysis;
+	SymbolIndexInput[] inputs;
+	SymbolIndex* symbols;
+	SyntaxConfigurationValue[] atoms;
+	SyntaxTree* tree;
+	ConditionalProjection* projection;
+	DocumentId document;
+	const char[] source;
+	bool failed;
+	bool resourceFailed;
+}
+
+/// Proves declaration and use-site availability over every supplied flag state.
+/// @remarks Configuration values define the complete flag vocabulary; their
+/// selected values do not constrain symbolic proof. Flags are independent.
+/// Each document and every inactive alternative remain fully parsed.
+public SemanticAvailabilityResult analyzeSemanticAvailability(
+	SemanticAvailabilityAnalysis* analysis,
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SyntaxConfigurationValue[] atoms,
+	within Allocator* allocator)
+{
+	if (analysis == null || symbols == null
+		|| atoms.length > SEMANTIC_AVAILABILITY_MAX_ATOMS)
+		return availabilityFailure(SemanticBodyDiagnosticCode.RESOURCE_LIMIT, default);
+	for (nuint inputIndex = 0; inputIndex < inputs.length; inputIndex++)
+	{
+		SyntaxTree* tree = inputs[inputIndex].tree;
+		char[] source = new char[tree.getSourceLength()];
+		if (source.elements == null)
+			return availabilityFailure(SemanticBodyDiagnosticCode.RESOURCE_LIMIT,
+				{ inputs[inputIndex].document, default });
+		uint required = 0;
+		if (tree.copySource({ 0, tree.getSourceLength() }, source, out required)
+			!= OperationStatus.OK)
+		{
+			delete source;
+			return availabilityFailure(SemanticBodyDiagnosticCode.RESOURCE_LIMIT,
+				{ inputs[inputIndex].document, default });
+		}
+		ConditionalProjectionCreateResult projected = projectConditionalSource(
+			source, atoms);
+		if (!projected.succeeded())
+		{
+			SemanticBodyDiagnostic diagnostic = makeAvailabilityDiagnostic(
+				SemanticBodyDiagnosticCode.UNGUARDED_EXTENSION_USE,
+				inputs[inputIndex].document,
+				projected.diagnostic.span);
+			analysis.appendDiagnostic(diagnostic);
+			delete source;
+			return { OperationStatus.FAILED, diagnostic };
+		}
+		ConditionalProjection* projection = projected.projection;
+		for (uint diagnosticIndex = 0;
+			diagnosticIndex < projection.getDiagnosticCount(); diagnosticIndex++)
+		{
+			ConditionalDiagnostic sourceDiagnostic = projection.getDiagnostic(diagnosticIndex);
+			SemanticBodyDiagnostic diagnostic = makeAvailabilityDiagnostic(
+				SemanticBodyDiagnosticCode.UNGUARDED_EXTENSION_USE,
+				inputs[inputIndex].document,
+				sourceDiagnostic.span);
+			if (!analysis.appendDiagnostic(diagnostic))
+			{
+				delete projection;
+				delete source;
+				return availabilityFailure(SemanticBodyDiagnosticCode.RESOURCE_LIMIT,
+					{ inputs[inputIndex].document, sourceDiagnostic.span });
+			}
+		}
+		AvailabilityProofState state = {
+			analysis,
+			inputs,
+			symbols,
+			atoms,
+			tree,
+			projection,
+			inputs[inputIndex].document,
+			source,
+		};
+		proveAvailabilityDeclarations(&state);
+		proveAvailabilityAliases(&state);
+		proveAvailabilityUses(&state);
+		delete projection;
+		delete source;
+		if (state.resourceFailed)
+			return availabilityFailure(SemanticBodyDiagnosticCode.RESOURCE_LIMIT,
+				{ state.document, default });
+	}
+	if (analysis.getDiagnosticCount() != 0)
+		return { OperationStatus.FAILED, analysis.getDiagnostic(0) };
+	return { OperationStatus.OK, default };
+}
+
+void proveAvailabilityDeclarations(AvailabilityProofState* state)
+{
+	for (uint index = 0; index < state.symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor symbol = state.symbols.getSymbol(index);
+		if (symbol.document != state.document)
+			continue;
+		AvailabilityRegionSet requirements = availabilityRegionsAt(
+			state.projection, symbol.span);
+		if (!availabilitySatisfiable(state, requirements))
+			reportAvailability(state,
+				SemanticBodyDiagnosticCode.AVAILABILITY_CONTRADICTION,
+				symbol.nameSpan,
+				default);
+		if (symbol.visibility == SymbolVisibility.EXPORT
+			&& requirements.count != 0
+			&& !availabilityTautology(state, requirements))
+			reportAvailability(state,
+				SemanticBodyDiagnosticCode.INVALID_CONDITIONAL_EXPORT,
+				symbol.nameSpan,
+				default);
+		if (symbol.kind == SymbolKind.MEMBER && (uint)symbol.owner != 0)
+		{
+			SymbolDescriptor owner = availabilitySymbol(state.symbols, symbol.owner);
+			if (owner.kind == SymbolKind.INTERFACE)
+			{
+				AvailabilityRegionSet ownerRequirements = availabilityRegionsAt(
+					state.projection, owner.span);
+				if (!availabilityEquivalent(state, requirements, ownerRequirements))
+					reportAvailability(state,
+						SemanticBodyDiagnosticCode.INVALID_CONDITIONAL_INTERFACE,
+						symbol.nameSpan,
+						{ state.document, owner.nameSpan });
+			}
+		}
+	}
+}
+
+void proveAvailabilityAliases(AvailabilityProofState* state)
+{
+	for (uint nodeIndex = 0; nodeIndex < state.tree.getNodeCount(); nodeIndex++)
+	{
+		SyntaxNodeDescriptor alias = default;
+		if (!state.tree.getNode(nodeIndex, out alias)
+			|| alias.kind != SyntaxNodeKind.ALIAS_DECLARATION)
+			continue;
+		fixed SyntaxNodeDescriptor[32] choices = default;
+		uint choiceCount = 0;
+		for (uint candidateIndex = 0;
+			candidateIndex < state.tree.getNodeCount() && choiceCount < choices.length;
+			candidateIndex++)
+		{
+			SyntaxNodeDescriptor candidate = default;
+			if (state.tree.getNode(candidateIndex, out candidate)
+				&& candidate.kind == SyntaxNodeKind.ALIAS_TARGET_CANDIDATE
+				&& bodySpanContains(alias.span, candidate.span))
+				choices[choiceCount++] = candidate;
+		}
+		if (choiceCount < 2)
+			continue;
+		uint combinations = 1 << (uint)state.atoms.length;
+		bool overlap = false;
+		bool missing = false;
+		for (uint assignment = 0; assignment < combinations; assignment++)
+		{
+			uint active = 0;
+			bool fallback = false;
+			for (uint choice = 0; choice < choiceCount; choice++)
+			{
+				uint formula = availabilityChoiceFormula(state.projection, choices[choice]);
+				if (formula == 0)
+					fallback = true;
+				else if (availabilityEvaluateFormula(state, formula, assignment))
+					active++;
+			}
+			if (active == 0 && fallback)
+				active = 1;
+			overlap = overlap || active > 1;
+			missing = missing || active == 0;
+		}
+		if (overlap)
+			reportAvailability(state, SemanticBodyDiagnosticCode.AVAILABILITY_OVERLAP,
+				alias.span, default);
+		if (missing)
+			reportAvailability(state,
+				SemanticBodyDiagnosticCode.AVAILABILITY_NOT_EXHAUSTIVE,
+				alias.span,
+				default);
+	}
+}
+
+uint availabilityChoiceFormula(
+	ConditionalProjection* projection,
+	SyntaxNodeDescriptor choice)
+{
+	for (uint index = 0; index < projection.getConfiguredExpressionCount(); index++)
+	{
+		ConfiguredExpressionDescriptor expression = projection.getConfiguredExpression(index);
+		if (bodySpanContains(choice.span, expression.span))
+			return expression.formula;
+	}
+	return 0;
+}
+
+void proveAvailabilityUses(
+	AvailabilityProofState* state,
+	within Allocator* allocator)
+{
+	LexedDocument* document = state.tree.getLexedDocument();
+	for (uint tokenIndex = 0; tokenIndex < document.getTokenCount(); tokenIndex++)
+	{
+		SyntaxToken token = default;
+		if (!document.getToken(tokenIndex, out token)
+			|| token.kind != SyntaxTokenKind.IDENTIFIER
+			|| !availabilityInsideBody(state.tree, token.span))
+			continue;
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+		uint required = 0;
+		if (token.span.length > name.length
+			|| state.tree.copySource(token.span, name, out required) != OperationStatus.OK)
+			continue;
+		SymbolLookupResult lookup = state.symbols.lookup(
+			(SymbolId)0, name[..required], state.document);
+		if (!lookup.succeeded() || lookup.symbol.document == state.document
+				&& lookup.symbol.span.start <= token.span.start
+				&& token.span.start < lookup.symbol.span.start + lookup.symbol.span.length)
+			continue;
+		AvailabilityRegionSet useRequirements = availabilityRegionsAt(
+			state.projection, token.span);
+		if (lookup.symbol.document != state.document)
+		{
+			if (!availabilityImpliesAcrossDocuments(
+				state, useRequirements, lookup.symbol))
+				reportAvailability(state,
+					SemanticBodyDiagnosticCode.AVAILABILITY_UNGUARDED_USE,
+					token.span,
+					{ lookup.symbol.document, lookup.symbol.nameSpan });
+		}
+		else
+		{
+			AvailabilityRegionSet declarationRequirements = availabilityRegionsAt(
+				state.projection, lookup.symbol.span);
+			if (!availabilityImplies(state, useRequirements, declarationRequirements))
+				reportAvailability(state,
+					SemanticBodyDiagnosticCode.AVAILABILITY_UNGUARDED_USE,
+					token.span,
+					{ lookup.symbol.document, lookup.symbol.nameSpan });
+		}
+	}
+}
+
+AvailabilityRegionSet availabilityRegionsAt(
+	ConditionalProjection* projection,
+	TextSpan span)
+{
+	AvailabilityRegionSet result = default;
+	for (uint index = 0; index < projection.getRegionCount(); index++)
+	{
+		ConditionalRegionDescriptor region = projection.getRegion(index);
+		if (!bodySpanContains(region.contentSpan, span) || result.count == result.formulas.length)
+			continue;
+		result.formulas[result.count++] = region.formula;
+	}
+	return result;
+}
+
+bool availabilitySatisfiable(
+	AvailabilityProofState* state,
+	AvailabilityRegionSet requirements)
+{
+	uint combinations = 1 << (uint)state.atoms.length;
+	for (uint assignment = 0; assignment < combinations; assignment++)
+		if (availabilityEvaluateSet(state, requirements, assignment))
+			return true;
+	return false;
+}
+
+bool availabilityTautology(
+	AvailabilityProofState* state,
+	AvailabilityRegionSet requirements)
+{
+	uint combinations = 1 << (uint)state.atoms.length;
+	for (uint assignment = 0; assignment < combinations; assignment++)
+		if (!availabilityEvaluateSet(state, requirements, assignment))
+			return false;
+	return true;
+}
+
+bool availabilityEquivalent(
+	AvailabilityProofState* state,
+	AvailabilityRegionSet left,
+	AvailabilityRegionSet right)
+{
+	return availabilityImplies(state, left, right)
+		&& availabilityImplies(state, right, left);
+}
+
+bool availabilityImplies(
+	AvailabilityProofState* state,
+	AvailabilityRegionSet context,
+	AvailabilityRegionSet declaration)
+{
+	uint combinations = 1 << (uint)state.atoms.length;
+	for (uint assignment = 0; assignment < combinations; assignment++)
+		if (availabilityEvaluateSet(state, context, assignment)
+			&& !availabilityEvaluateSet(state, declaration, assignment))
+			return false;
+	return true;
+}
+
+bool availabilityEvaluateSet(
+	AvailabilityProofState* state,
+	AvailabilityRegionSet requirements,
+	uint assignment)
+{
+	for (uint index = 0; index < requirements.count; index++)
+		if (!availabilityEvaluateFormula(state, requirements.formulas[index], assignment))
+			return false;
+	return true;
+}
+
+bool availabilityEvaluateFormula(
+	AvailabilityProofState* state,
+	uint formula,
+	uint assignment)
+{
+	ConditionalFormulaDescriptor node = state.projection.getFormula(formula);
+	if (node.kind == ConditionalFormulaKind.TRUE) return true;
+	if (node.kind == ConditionalFormulaKind.FALSE) return false;
+	if (node.kind == ConditionalFormulaKind.ATOM)
+	{
+		const char[] name = state.source[node.atomSpan.start
+			..node.atomSpan.start + node.atomSpan.length];
+		for (uint index = 0; index < state.atoms.length; index++)
+			if (constantTextEquals(state.atoms[index].name, name))
+				return (assignment & (1 << index)) != 0;
+		return false;
+	}
+	if (node.kind == ConditionalFormulaKind.NOT)
+		return !availabilityEvaluateFormula(state, node.first, assignment);
+	if (node.kind == ConditionalFormulaKind.AND)
+		return availabilityEvaluateFormula(state, node.first, assignment)
+			&& availabilityEvaluateFormula(state, node.second, assignment);
+	if (node.kind == ConditionalFormulaKind.OR)
+		return availabilityEvaluateFormula(state, node.first, assignment)
+			|| availabilityEvaluateFormula(state, node.second, assignment);
+	return availabilityEvaluateFormula(state, node.first, assignment)
+		!= availabilityEvaluateFormula(state, node.second, assignment);
+}
+
+bool availabilityInsideBody(SyntaxTree* tree, TextSpan span)
+{
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (tree.getNode(index, out node)
+			&& (node.kind == SyntaxNodeKind.BLOCK_METHOD_BODY
+				|| node.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY)
+			&& bodySpanContains(node.span, span))
+			return true;
+	}
+	return false;
+}
+
+SymbolDescriptor availabilitySymbol(SymbolIndex* symbols, SymbolId id)
+{
+	uint raw = (uint)id;
+	return raw == 0 ? default : symbols.getSymbol(raw - 1);
+}
+
+bool availabilityImpliesAcrossDocuments(
+	AvailabilityProofState* state,
+	AvailabilityRegionSet context,
+	SymbolDescriptor declaration,
+	within Allocator* allocator)
+{
+	SyntaxTree* tree = bodySourceTree(state.inputs, declaration.document);
+	if (tree == null)
+		return false;
+	char[] source = new char[tree.getSourceLength()];
+	if (source.elements == null)
+	{
+		state.resourceFailed = true;
+		return false;
+	}
+	uint required = 0;
+	if (tree.copySource({ 0, tree.getSourceLength() }, source, out required)
+		!= OperationStatus.OK)
+	{
+		delete source;
+		state.resourceFailed = true;
+		return false;
+	}
+	ConditionalProjectionCreateResult projected = projectConditionalSource(
+		source, state.atoms);
+	if (!projected.succeeded())
+	{
+		delete source;
+		state.resourceFailed = projected.status == OperationStatus.RESOURCE_LIMIT;
+		return false;
+	}
+	ConditionalProjection* projection = projected.projection;
+	AvailabilityRegionSet requirements = availabilityRegionsAt(
+		projection, declaration.span);
+	AvailabilityProofState declarationState = {
+		state.analysis,
+		state.inputs,
+		state.symbols,
+		state.atoms,
+		tree,
+		projection,
+		declaration.document,
+		source,
+	};
+	uint combinations = 1 << (uint)state.atoms.length;
+	bool result = true;
+	for (uint assignment = 0; assignment < combinations; assignment++)
+		if (availabilityEvaluateSet(state, context, assignment)
+			&& !availabilityEvaluateSet(&declarationState, requirements, assignment))
+		{
+			result = false;
+			break;
+		}
+	delete projection;
+	delete source;
+	return result;
+}
+
+void reportAvailability(
+	AvailabilityProofState* state,
+	SemanticBodyDiagnosticCode code,
+	TextSpan span,
+	SourceLocation related)
+{
+	SemanticBodyDiagnostic diagnostic = makeAvailabilityDiagnostic(
+		code, state.document, span);
+	diagnostic.related = related;
+	if (!state.analysis.appendDiagnostic(diagnostic))
+		state.resourceFailed = true;
+	state.failed = true;
+}
+
+SemanticBodyDiagnostic makeAvailabilityDiagnostic(
+	SemanticBodyDiagnosticCode code,
+	DocumentId document,
+	TextSpan span) => { code, default, { document, span } };
+
+SemanticAvailabilityResult availabilityFailure(
+	SemanticBodyDiagnosticCode code,
+	SourceLocation location)
+{
+	OperationStatus status = code == SemanticBodyDiagnosticCode.RESOURCE_LIMIT
+		? OperationStatus.RESOURCE_LIMIT : OperationStatus.FAILED;
+	return { status, { code, default, location } };
+}

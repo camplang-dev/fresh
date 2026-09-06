@@ -1,11 +1,12 @@
 # camp-semantics
 
 `camp-semantics` owns bound Camp types, callable signatures, overload selection,
-source conversion classification, property validation, and target-materialized
-aggregate layouts. The module keeps source identity separate from physical
-layout: aliases canonicalize through active target facts, while scalar layout,
-type specs, call specs, and target-owned conversion policy come only from the
-narrow `camp-target` façade.
+source conversion classification, property validation, target-materialized
+aggregate layouts, independently requested body analysis, inline constants,
+and symbolic availability proof. The module keeps source identity separate from
+physical layout: aliases canonicalize through active target facts, while scalar
+layout, type specs, call specs, and target-owned conversion policy come only
+from the narrow `camp-target` façade.
 
 `bindSemanticTypes()` consumes parsed module documents together with their
 declaration index. It binds nominal identity, generic parameters, field types,
@@ -16,6 +17,12 @@ Signature binding retains declared parameter order, defaults and source-capture
 forms, generic capabilities, attributes, async/iterator contracts, overload
 identity, and property metadata.
 
-Later semantic stages add bodies, flow, and lifetime analysis on top of this
-declaration model. Concrete Waystone types and callbacks are deliberately not
-exposed here.
+`bindSemanticBody()` binds one callable and the source bodies it directly
+demands, retaining compact expression, flow, lifetime, diagnostic, and trace
+results in `SemanticBodyAnalysis`. `bindSemanticConstants()` evaluates inline
+constant dependencies against the selected target layout.
+`analyzeSemanticAvailability()` symbolically proves declaration requirements
+and configured-flow guards over the supplied flag vocabulary, including source
+alternatives that are inactive in the selected build.
+
+Concrete Waystone types and callbacks are deliberately not exposed here.

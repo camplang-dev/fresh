@@ -1,0 +1,1624 @@
+namespace Camp;
+
+struct SemanticBodyBindState
+{
+	SemanticBodyAnalysis* analysis;
+	SemanticTypeSystem* types;
+	SemanticSignatureSet* signatures;
+	SymbolIndexInput[] inputs;
+	SymbolIndex* symbols;
+	ResolvedTarget* target;
+	SemanticSignatureDescriptor signature;
+	SyntaxTree* tree;
+	SyntaxNodeDescriptor body;
+	SemanticBodyRecord* record;
+	fixed SemanticLocalRecord[SEMANTIC_LOCAL_CAPACITY] locals;
+	uint localCount;
+	bool failed;
+	bool resourceFailed;
+}
+
+/// Binds one requested body and only the callable bodies it directly depends on.
+/// @remarks Results are appended to [analysis]. Repeated requests reuse an
+/// existing summary. Syntax trees and declaration owners remain borrowed.
+/// - analysis: Destination for compact summaries, diagnostics, and demand trace.
+/// - types: Bound semantic types for the containing module.
+/// - signatures: Bound callable signatures for the containing module.
+/// - inputs: Parsed source documents used to locate requested bodies.
+/// - symbols: Declaration index used for source-name resolution.
+/// - body: Callable whose body should be analyzed.
+/// - target: Optional selected target for conversions and layout queries.
+/// @returns The requested body summary and operation status.
+public SemanticBodyBindResult bindSemanticBody(
+	SemanticBodyAnalysis* analysis,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticSignatureId body,
+	ResolvedTarget* target = null)
+{
+	if (analysis == null || types == null || signatures == null || symbols == null
+		|| body.isNone())
+		return bodyFailure(SemanticBodyDiagnosticCode.BODY_NOT_FOUND, body, default);
+	if (analysis.hasBody(body))
+	{
+		for (uint index = 0; index < analysis.getBodyCount(); index++)
+			if (analysis.getBody(index).body == body)
+				return { OperationStatus.OK, analysis.getBody(index), default };
+	}
+	if (!analysis.appendDemand({ body, SemanticBodyDemandKind.REQUESTED, default }))
+		return bodyFailure(SemanticBodyDiagnosticCode.RESOURCE_LIMIT, body, default);
+	return bindSemanticBodyCore(analysis, types, signatures, inputs, symbols,
+		body, target, default);
+}
+
+SemanticBodyBindResult bindSemanticBodyCore(
+	SemanticBodyAnalysis* analysis,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticSignatureId body,
+	ResolvedTarget* target,
+	SemanticSignatureId requestedBy)
+{
+	if (analysis.hasBody(body))
+	{
+		for (uint index = 0; index < analysis.getBodyCount(); index++)
+			if (analysis.getBody(index).body == body)
+				return { OperationStatus.OK, analysis.getBody(index), default };
+	}
+	SemanticSignatureDescriptor signature = signatures.getSignature(body);
+	SyntaxTree* tree = bodySourceTree(inputs, signature.document);
+	SyntaxNodeDescriptor bodyNode = findSemanticBodyNode(tree, signature.span);
+	if (tree == null || bodyNode.id == (SyntaxId)0)
+		return bodyFailure(SemanticBodyDiagnosticCode.BODY_NOT_FOUND, body,
+			{ signature.document, signature.span });
+	SemanticBodySummary summary = default;
+	summary.body = body;
+	summary.syntax = bodyNode.id;
+	summary.asyncBody = ((uint)signature.flags & (uint)SemanticCallableFlags.ASYNC) != 0;
+	summary.iteratorBody = ((uint)signature.flags & (uint)SemanticCallableFlags.ITERATOR) != 0;
+	SemanticBodyRecord* record = analysis.appendBody(summary);
+	if (record == null)
+		return bodyFailure(SemanticBodyDiagnosticCode.RESOURCE_LIMIT, body,
+			{ signature.document, bodyNode.span });
+	SemanticBodyBindState state = {
+		analysis,
+		types,
+		signatures,
+		inputs,
+		symbols,
+		target,
+		signature,
+		tree,
+		bodyNode,
+		record,
+	};
+	seedSemanticParameters(&state);
+	collectSemanticBodyLocals(&state);
+	bindSemanticBodyNodes(&state);
+	validateSemanticConstructorFields(&state);
+	bindSemanticBodyDependencies(&state);
+	record.summary.localCount = state.localCount;
+	record.summary.reachableExit = bodyCanReachEnd(state.tree, bodyNode);
+	if (state.resourceFailed)
+		return bodyFailure(SemanticBodyDiagnosticCode.RESOURCE_LIMIT, body,
+			{ signature.document, bodyNode.span });
+	OperationStatus status = state.failed ? OperationStatus.FAILED : OperationStatus.OK;
+	SemanticBodyDiagnostic diagnostic = default;
+	if (state.failed && analysis.getDiagnosticCount() != 0)
+		diagnostic = analysis.getDiagnostic(analysis.getDiagnosticCount() - 1);
+	return { status, record.summary, diagnostic };
+}
+
+SyntaxNodeDescriptor findSemanticBodyNode(SyntaxTree* tree, TextSpan declaration)
+{
+	if (tree == null)
+		return default;
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(index, out node)
+			|| (node.kind != SyntaxNodeKind.BLOCK_METHOD_BODY
+				&& node.kind != SyntaxNodeKind.EXPRESSION_METHOD_BODY)
+			|| !bodySpanContains(declaration, node.span))
+			continue;
+		return node;
+	}
+	return default;
+}
+
+void seedSemanticParameters(SemanticBodyBindState* state)
+{
+	for (uint ordinal = 0; ordinal < state.signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(
+			state.signature.id, ordinal);
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] inferredName = default;
+		const char[] name = parameter.getName();
+		uint inferredLength = 0;
+		if (name.length == 0 && parameter.kind == SemanticParameterKind.WITHIN)
+		{
+			SyntaxNodeDescriptor parameterNode = bodyNodeAtSpan(
+				state.tree, parameter.span, SyntaxNodeKind.WITHIN_PARAMETER);
+			inferredLength = bodyLastIdentifier(state.tree, parameterNode, inferredName);
+			name = inferredName[..inferredLength];
+		}
+		if (name.length == 0 || state.localCount == SEMANTIC_LOCAL_CAPACITY)
+			continue;
+		SemanticLocalRecord* local = &state.locals[state.localCount++];
+		storeSignatureText(local.nameCharacters, &local.nameLength, name);
+		local.type = parameter.type;
+		local.declarationSpan = parameter.span;
+		local.assigned = true;
+		local.writable = ((uint)parameter.flags & (uint)SemanticParameterFlags.IN) == 0;
+		local.firstAssignmentStart = 0;
+	}
+}
+
+SyntaxNodeDescriptor bodyNodeAtSpan(
+	SyntaxTree* tree,
+	TextSpan span,
+	SyntaxNodeKind kind)
+{
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (tree.getNode(index, out node) && node.kind == kind
+			&& node.span.start == span.start && node.span.length == span.length)
+			return node;
+	}
+	return default;
+}
+
+void bindSemanticBodyNodes(SemanticBodyBindState* state)
+{
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node) || node.id == state.body.id
+			|| !bodySpanContains(state.body.span, node.span))
+			continue;
+		uint rawKind = (uint)node.kind;
+		SemanticBoundExpressionDescriptor expression = default;
+		if (rawKind < 128)
+			state.record.syntaxKindCounts[rawKind]++;
+		if (bodyIsExpressionKind(node.kind))
+		{
+			state.record.summary.boundExpressionCount++;
+			expression = describeSemanticExpression(
+				state.types, state.signatures, state.symbols, state.tree, node,
+				state.locals[..state.localCount], state.signature, state.target);
+			expression.body = state.signature.id;
+			if (!state.analysis.appendExpression(expression))
+				state.resourceFailed = true;
+			if (node.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION
+				&& expression.type.isNone()
+				&& expression.category == SemanticValueCategory.VALUE
+				&& !bodyNodeHasToken(state.tree, node, "configured")
+				&& !bodyInsideConfiguredExpression(state.tree, node)
+				&& !bodyInsideKeywordStatement(state.tree, node, "goto")
+				&& !bodyNodeHasToken(state.tree, node, "_")
+				&& !bodyNodeHasToken(state.tree, node, "new"))
+				reportBodyDiagnostic(state,
+					SemanticBodyDiagnosticCode.UNRESOLVED_NAME, node.span);
+		}
+		if (bodyIsStatementKind(node.kind))
+			state.record.summary.boundStatementCount++;
+		if (node.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
+			validateSemanticAssignment(state, node);
+		else if (node.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+			validateSemanticBooleanExpression(state,
+				bodyFirstDirectNode(state.tree, node));
+		else if ((node.kind == SyntaxNodeKind.UNARY_EXPRESSION
+				|| node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION)
+			&& (bodyNodeHasToken(state.tree, node, "++")
+				|| bodyNodeHasToken(state.tree, node, "--")))
+			validateSemanticUpdate(state, node);
+		else if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+			&& bodyDescendantNode(state.tree, node,
+				SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0)
+			validateSemanticCall(state, node);
+		else if (node.kind == SyntaxNodeKind.SYMBOLOF_EXPRESSION)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_EXPRESSION, node.span);
+		else if (node.kind == SyntaxNodeKind.DEFAULT_EXPRESSION
+			&& bodyDefaultHasNoTarget(state.tree, node))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_EXPRESSION, node.span);
+		else if ((node.kind == SyntaxNodeKind.CAST_EXPRESSION
+				|| node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
+			&& expression.type.isNone())
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_EXPRESSION, node.span);
+		else if (node.kind == SyntaxNodeKind.SIZEOF_EXPRESSION)
+			validateSemanticSizeof(state, node);
+		else if (node.kind == SyntaxNodeKind.VTABLEOF_EXPRESSION)
+			validateSemanticVtableof(state, node);
+		else if (node.kind == SyntaxNodeKind.ARRAY_EXPRESSION)
+			validateSemanticArrayElements(state, node);
+		else if (node.kind == SyntaxNodeKind.INITIALIZER_LIST)
+			validateSemanticInitializerShape(state, node);
+		else if (node.kind == SyntaxNodeKind.UNARY_EXPRESSION
+			&& bodyNodeHasToken(state.tree, node, "await")
+			&& !state.record.summary.asyncBody)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_AWAIT, node.span);
+		else if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT)
+			validateSemanticKeyword(state, node);
+	}
+	validateSemanticReachability(state);
+	validateSemanticLocalReads(state);
+}
+
+void validateSemanticVtableof(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression)
+{
+	SyntaxNodeDescriptor concreteNode = bodyNthTypeDescendant(
+		state.tree, expression, 0);
+	SyntaxNodeDescriptor interfaceNode = bodyNthTypeDescendant(
+		state.tree, expression, 1);
+	SemanticTypeCreateResult concrete = semanticBindTypeNode(state.types,
+		state.symbols, state.tree, concreteNode, state.signature.symbol,
+		state.signature.document, state.target, 0);
+	SemanticTypeCreateResult interfaceType = semanticBindTypeNode(state.types,
+		state.symbols, state.tree, interfaceNode, state.signature.symbol,
+		state.signature.document, state.target, 0);
+	if (!concrete.succeeded() || !interfaceType.succeeded()
+		|| state.types.getType(interfaceType.type).kind != SemanticTypeKind.INTERFACE
+		|| !state.types.implementsInterface(concrete.type, interfaceType.type))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_EXPRESSION,
+			expression.span);
+}
+
+void validateSemanticSizeof(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression)
+{
+	SyntaxNodeDescriptor typeNode = bodyFirstTypeDescendant(state.tree, expression);
+	SemanticTypeCreateResult bound = semanticBindTypeNode(state.types, state.symbols,
+		state.tree, typeNode, state.signature.symbol, state.signature.document,
+		state.target, 0);
+	if (!bound.succeeded() || state.types.getType(bound.type).kind == SemanticTypeKind.VOID)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_EXPRESSION,
+			typeNode.id == (SyntaxId)0 ? expression.span : typeNode.span);
+}
+
+void validateSemanticArrayElements(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor array)
+{
+	SemanticTypeId elementType = (SemanticTypeId)0;
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node)
+			|| node.kind != SyntaxNodeKind.LITERAL_EXPRESSION
+			|| !bodySpanContains(array.span, node.span))
+			continue;
+		SemanticTypeId current = bodyLiteralType(state, node);
+		if (elementType.isNone())
+			elementType = current;
+		else if (!current.isNone() && current != elementType)
+		{
+			reportBodyConversion(state, node.span, current, elementType);
+			return;
+		}
+	}
+}
+
+void validateSemanticInitializerShape(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor initializer)
+{
+	bool named = false;
+	bool positional = false;
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor item = default;
+		if (!state.tree.getNode(index, out item)
+			|| item.kind != SyntaxNodeKind.INITIALIZER_ITEM
+			|| !bodySpanContains(initializer.span, item.span))
+			continue;
+		if (bodyDescendantNode(state.tree, item,
+			SyntaxNodeKind.INITIALIZER_TARGET, 0).id != (SyntaxId)0)
+			named = true;
+		else
+			positional = true;
+	}
+	if (named && positional)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_EXPRESSION,
+			initializer.span);
+}
+
+void collectSemanticBodyLocals(SemanticBodyBindState* state)
+{
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node)
+			|| !bodySpanContains(state.body.span, node.span))
+			continue;
+		if (node.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
+			bindSemanticLocal(state, node);
+		else if (node.kind == SyntaxNodeKind.DECLARATION_TARGET
+			&& state.tree.getParent(node.id).kind != SyntaxNodeKind.DECLARATION_STATEMENT)
+			bindSemanticControlLocal(state, node);
+		else if (node.kind == SyntaxNodeKind.LAMBDA_PARAMETER)
+			bindSemanticControlLocal(state, node);
+	}
+}
+
+void bindSemanticLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor declaration)
+{
+	SyntaxNodeDescriptor target = bodyDirectNode(
+		state.tree, declaration, SyntaxNodeKind.DECLARATION_TARGET, 0);
+	if (target.id == (SyntaxId)0 || state.localCount == SEMANTIC_LOCAL_CAPACITY)
+	{
+		state.resourceFailed = target.id != (SyntaxId)0;
+		return;
+	}
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint nameLength = bodyLastIdentifier(state.tree, target, name);
+	if (nameLength == 0)
+		return;
+	SemanticLocalRecord* local = &state.locals[state.localCount++];
+	storeSignatureText(local.nameCharacters, &local.nameLength, name[..nameLength]);
+	local.type = bodyDeclarationType(state, target);
+	local.declarationSpan = target.span;
+	local.assigned = bodyDirectNode(
+		state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0).id != (SyntaxId)0;
+	local.writable = !bodyNodeHasToken(state.tree, target, "const");
+	local.firstAssignmentStart = local.assigned ? declaration.span.start : uint.MAX;
+	local.scopedStorage = bodyNodeHasToken(state.tree, declaration, "fixed")
+		|| bodyNodeHasToken(state.tree, declaration, "stackalloc");
+	if (local.type.isNone() && local.assigned)
+	{
+		SyntaxNodeDescriptor assignment = bodyDirectNode(
+			state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0);
+		SyntaxNodeDescriptor initializer = bodyFirstExpressionDescendant(
+			state.tree, assignment);
+		if (initializer.id != (SyntaxId)0)
+			local.type = describeSemanticExpression(state.types, state.signatures,
+				state.symbols, state.tree, initializer,
+				state.locals[..state.localCount], state.signature, state.target).type;
+	}
+	if (local.assigned)
+		validateSemanticLocalInitializer(state, declaration, local.type);
+}
+
+void bindSemanticControlLocal(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor target)
+{
+	for (uint index = 0; index < state.localCount; index++)
+		if (bodySpanContains(state.locals[index].declarationSpan, target.span))
+			return;
+	if (state.localCount == SEMANTIC_LOCAL_CAPACITY)
+	{
+		state.resourceFailed = true;
+		return;
+	}
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, target, name);
+	if (length == 0)
+		return;
+	SemanticLocalRecord* local = &state.locals[state.localCount++];
+	storeSignatureText(local.nameCharacters, &local.nameLength, name[..length]);
+	local.type = bodyDeclarationType(state, target);
+	local.declarationSpan = target.span;
+	local.assigned = true;
+	local.writable = true;
+	local.firstAssignmentStart = 0;
+}
+
+SemanticTypeId bodyDeclarationType(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor target)
+{
+	if (bodyNodeHasToken(state.tree, target, "auto"))
+		return (SemanticTypeId)0;
+	SyntaxNodeDescriptor typeNode = bodyFirstTypeDescendant(state.tree, target);
+	if (typeNode.id == (SyntaxId)0)
+		return (SemanticTypeId)0;
+	SemanticTypeCreateResult bound = semanticBindTypeNode(state.types, state.symbols,
+		state.tree, typeNode, state.signature.symbol, state.signature.document,
+		state.target, 0);
+	return bound.succeeded() ? bound.type : (SemanticTypeId)0;
+}
+
+void validateSemanticLocalInitializer(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor declaration,
+	SemanticTypeId destination)
+{
+	if (destination.isNone())
+		return;
+	SyntaxNodeDescriptor literal = bodyDescendantNode(
+		state.tree, declaration, SyntaxNodeKind.LITERAL_EXPRESSION, 0);
+	if (literal.id == (SyntaxId)0)
+		return;
+	SemanticTypeId source = bodyLiteralType(state, literal);
+	if (source.isNone())
+		return;
+	SemanticConversionResult conversion = classifySemanticConversion(
+		state.types, source, destination, state.target);
+	if (!conversion.isImplicit())
+		reportBodyConversion(state, literal.span, source, destination);
+}
+
+void validateSemanticAssignment(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor assignment)
+{
+	SyntaxNodeDescriptor left = bodyFirstDirectNode(state.tree, assignment);
+	SemanticBoundExpressionDescriptor boundLeft = left.id == (SyntaxId)0
+		? default : describeSemanticExpression(
+			state.types, state.signatures, state.symbols, state.tree, left,
+			state.locals[..state.localCount], state.signature, state.target);
+	if (left.id == (SyntaxId)0
+		|| boundLeft.category != SemanticValueCategory.LVALUE
+		|| !boundLeft.writable)
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_LVALUE,
+			left.id == (SyntaxId)0 ? assignment.span : left.span);
+		return;
+	}
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, left, name);
+	for (uint index = 0; index < state.localCount; index++)
+		if (bodyTextEquals(state.locals[index].name(), name[..length]))
+		{
+			if (!state.locals[index].writable)
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_LVALUE, left.span);
+			state.locals[index].assigned = true;
+			if (state.locals[index].firstAssignmentStart == uint.MAX)
+				state.locals[index].firstAssignmentStart = left.span.start;
+			break;
+		}
+	SyntaxNodeDescriptor right = bodyNthDirectExpression(state.tree, assignment, 1);
+	if (right.id == (SyntaxId)0)
+		return;
+	SemanticBoundExpressionDescriptor boundRight = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, right,
+		state.locals[..state.localCount], state.signature, state.target);
+	if (!boundLeft.type.isNone() && !boundRight.type.isNone()
+		&& !classifySemanticConversion(state.types, boundRight.type,
+			boundLeft.type, state.target).isImplicit())
+		reportBodyConversion(state, right.span, boundRight.type, boundLeft.type);
+}
+
+void validateSemanticUpdate(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor update)
+{
+	SyntaxNodeDescriptor operand = update.kind == SyntaxNodeKind.UNARY_EXPRESSION
+		? bodyLastDirectExpression(state.tree, update)
+		: bodyFirstDirectNode(state.tree, update);
+	SemanticBoundExpressionDescriptor bound = operand.id == (SyntaxId)0
+		? default : describeSemanticExpression(
+			state.types, state.signatures, state.symbols, state.tree, operand,
+			state.locals[..state.localCount], state.signature, state.target);
+	if (operand.id == (SyntaxId)0
+		|| bound.category != SemanticValueCategory.LVALUE || !bound.writable)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_LVALUE,
+			operand.id == (SyntaxId)0 ? update.span : operand.span);
+}
+
+void validateSemanticCall(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor call)
+{
+	SyntaxNodeDescriptor primary = bodyFirstDirectNode(state.tree, call);
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, primary, name);
+	SemanticSignatureDescriptor selected = default;
+	uint matches = 0;
+	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+		if (bodyTextEquals(candidate.getSourceName(), name[..length]))
+		{
+			selected = candidate;
+			matches++;
+		}
+	}
+	if (matches != 1)
+		return;
+	SyntaxNodeDescriptor postfix = bodyDescendantNode(
+		state.tree, call, SyntaxNodeKind.CALL_POSTFIX, 0);
+	uint supplied = bodyDescendantCount(state.tree, postfix, SyntaxNodeKind.ARGUMENT);
+	uint required = 0;
+	uint accepted = 0;
+	for (uint ordinal = 0; ordinal < selected.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(
+			selected.id, ordinal);
+		if (parameter.kind != SemanticParameterKind.VALUE)
+			continue;
+		accepted++;
+		if (!parameter.hasDefault())
+			required++;
+	}
+	if (supplied < required || supplied > accepted)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_EXPRESSION,
+			postfix.span);
+}
+
+void validateSemanticKeyword(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement)
+{
+	fixed char[16] keyword = default;
+	uint length = bodyFirstToken(state.tree, statement, keyword);
+	const char[] text = keyword[..length];
+	if (bodyTextEquals(text, "await") && !state.record.summary.asyncBody)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_AWAIT, statement.span);
+	if (bodyTextEquals(text, "yield") && !state.record.summary.iteratorBody)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_YIELD, statement.span);
+	if ((bodyTextEquals(text, "break") || bodyTextEquals(text, "continue"))
+		&& !bodyHasControlAncestor(state.tree, statement,
+			bodyTextEquals(text, "continue")))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CONTROL_FLOW,
+			statement.span);
+	if (bodyTextEquals(text, "return"))
+	{
+		bool hasExpression = bodyHasExpressionDescendant(state.tree, statement);
+		bool voidResult = state.types.getType(state.signature.resultType).kind
+			== SemanticTypeKind.VOID;
+		if (hasExpression == voidResult || state.record.summary.iteratorBody && hasExpression)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_RETURN,
+				statement.span);
+		validateSemanticEscapingExpression(state, statement);
+		if (hasExpression && !voidResult && !state.record.summary.iteratorBody)
+			validateSemanticResultConversion(state, statement, state.signature.resultType);
+	}
+	if (bodyTextEquals(text, "yield") && state.record.summary.iteratorBody)
+	{
+		validateSemanticEscapingExpression(state, statement);
+		validateSemanticResultConversion(state, statement, state.signature.resultType);
+	}
+	if (bodyTextEquals(text, "if") || bodyTextEquals(text, "while")
+		|| bodyTextEquals(text, "do") || bodyTextEquals(text, "for"))
+		validateSemanticBooleanCondition(state, statement);
+	if (bodyTextEquals(text, "goto") && !bodyHasLabel(state, statement))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CONTROL_FLOW,
+			statement.span);
+	if (bodyTextEquals(text, "delete") && bodyNodeHasToken(state.tree, statement, "&"))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_LIFETIME,
+			statement.span);
+}
+
+void validateSemanticResultConversion(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement,
+	SemanticTypeId destination)
+{
+	SyntaxNodeDescriptor expression = bodyFirstExpressionDescendant(state.tree, statement);
+	if (expression.id == (SyntaxId)0)
+		return;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, expression,
+		state.locals[..state.localCount], state.signature, state.target);
+	if (!bound.type.isNone() && !destination.isNone()
+		&& !classifySemanticConversion(state.types, bound.type,
+			destination, state.target).isImplicit())
+		reportBodyConversion(state, expression.span, bound.type, destination);
+}
+
+void validateSemanticBooleanCondition(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement)
+{
+	SyntaxNodeDescriptor condition = bodyDescendantNode(
+		state.tree, statement, SyntaxNodeKind.CONDITION_CLAUSE, 0);
+	if (condition.id == (SyntaxId)0)
+		condition = bodyDescendantNode(
+			state.tree, statement, SyntaxNodeKind.CLAUSE_CONDITION, 0);
+	if (condition.id == (SyntaxId)0)
+		condition = bodyDescendantNode(
+			state.tree, statement, SyntaxNodeKind.ITERATION_CONDITION, 0);
+	SyntaxNodeDescriptor expression = condition.id == (SyntaxId)0
+		? default : bodyFirstExpressionDescendant(state.tree, condition);
+	validateSemanticBooleanExpression(state, expression);
+}
+
+void validateSemanticBooleanExpression(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression)
+{
+	if (expression.id == (SyntaxId)0)
+		return;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, expression,
+		state.locals[..state.localCount], state.signature, state.target);
+	SemanticTypeId boolType = state.types.getPrimitive(SemanticPrimitiveKind.BOOL);
+	if (!bound.type.isNone() && bound.type != boolType)
+		reportBodyConversion(state, expression.span, bound.type, boolType);
+}
+
+void validateSemanticEscapingExpression(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement)
+{
+	SyntaxNodeDescriptor expression = bodyFirstExpressionDescendant(state.tree, statement);
+	if (expression.id == (SyntaxId)0)
+		return;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, expression, name);
+	for (uint index = 0; index < state.localCount; index++)
+		if (state.locals[index].scopedStorage
+			&& bodyTextEquals(state.locals[index].name(), name[..length]))
+		{
+			reportBodyDiagnostic(state,
+				SemanticBodyDiagnosticCode.INVALID_LIFETIME, expression.span);
+			return;
+		}
+}
+
+bool bodyHasLabel(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement)
+{
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] target = default;
+	uint targetLength = bodyLastIdentifier(state.tree, statement, target);
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node)
+			|| node.kind != SyntaxNodeKind.LABEL_STATEMENT
+			|| !bodySpanContains(state.body.span, node.span))
+			continue;
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] label = default;
+		uint labelLength = bodyFirstIdentifier(state.tree, node, label);
+		if (bodyTextEquals(target[..targetLength], label[..labelLength]))
+			return true;
+	}
+	return false;
+}
+
+void validateSemanticReachability(SemanticBodyBindState* state)
+{
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor container = default;
+		if (!state.tree.getNode(index, out container)
+			|| (container.kind != SyntaxNodeKind.BLOCK_METHOD_BODY
+				&& container.kind != SyntaxNodeKind.BLOCK_STATEMENT)
+			|| !bodySpanContains(state.body.span, container.span))
+			continue;
+		bool terminated = false;
+		for (uint childIndex = 0; childIndex < container.childCount; childIndex++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (!state.tree.getChild(container.id, childIndex, out child)
+				|| child.kind != SyntaxChildKind.NODE
+				|| !bodyIsStatementKind(child.node.kind))
+				continue;
+			if (child.node.kind == SyntaxNodeKind.LABEL_STATEMENT
+				|| child.node.kind == SyntaxNodeKind.CASE_STATEMENT
+				|| child.node.kind == SyntaxNodeKind.DEFAULT_STATEMENT)
+				terminated = false;
+			else if (terminated)
+				reportBodyDiagnostic(state,
+					SemanticBodyDiagnosticCode.UNREACHABLE_CODE, child.node.span);
+			if (bodyStatementTerminates(state.tree, child.node))
+				terminated = true;
+		}
+	}
+}
+
+void validateSemanticConstructorFields(SemanticBodyBindState* state)
+{
+	if (state.signature.kind != SemanticCallableKind.CONSTRUCTOR)
+		return;
+	SemanticTypeId owner = state.types.findBySymbol(state.signature.owner);
+	if (owner.isNone() || bodyNodeHasWholeThisAssignment(state.tree, state.body))
+		return;
+	for (uint fieldIndex = 0; fieldIndex < state.types.getFieldCount(); fieldIndex++)
+	{
+		SemanticFieldDescriptor field = state.types.getField(fieldIndex);
+		if (field.owner == owner
+			&& !bodyHasThisFieldAssignment(state.tree, state.body, field.name()))
+		{
+			reportBodyDiagnostic(state,
+				SemanticBodyDiagnosticCode.USE_BEFORE_ASSIGNMENT,
+				state.body.span);
+			return;
+		}
+	}
+}
+
+void validateSemanticLocalReads(SemanticBodyBindState* state)
+{
+	LexedDocument* document = state.tree.getLexedDocument();
+	for (uint localIndex = 0; localIndex < state.localCount; localIndex++)
+	{
+		SemanticLocalRecord local = state.locals[localIndex];
+		if (local.firstAssignmentStart == 0
+			|| local.firstAssignmentStart == local.declarationSpan.start)
+			continue;
+		for (uint tokenIndex = 0; tokenIndex < document.getTokenCount(); tokenIndex++)
+		{
+			SyntaxToken token = default;
+			if (!document.getToken(tokenIndex, out token)
+				|| token.span.start < local.declarationSpan.start + local.declarationSpan.length
+				|| token.span.start >= state.body.span.start + state.body.span.length
+				|| !bodyTokenEquals(state.tree, token, local.name()))
+				continue;
+			if (bodyTokenIsMemberName(state.tree, document, tokenIndex)
+				|| bodyTokenIsSimpleAssignmentDestination(
+					state.tree, document, tokenIndex))
+				continue;
+			if (bodyLocalHasDominatingAssignment(
+				state.tree, state.body, document, local, token.span))
+				continue;
+			reportBodyDiagnostic(state,
+				SemanticBodyDiagnosticCode.USE_BEFORE_ASSIGNMENT, token.span);
+			break;
+		}
+	}
+}
+
+bool bodyLocalHasDominatingAssignment(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor body,
+	LexedDocument* document,
+	SemanticLocalRecord local,
+	TextSpan read)
+{
+	for (uint index = 0; index < document.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!document.getToken(index, out token)
+			|| token.span.start <= local.declarationSpan.start
+			|| token.span.start >= read.start
+			|| !bodyTokenEquals(tree, token, local.name())
+			|| bodyTokenIsMemberName(tree, document, index)
+			|| !bodyTokenIsSimpleAssignmentDestination(tree, document, index))
+			continue;
+		if (bodyAssignmentDominates(tree, body, token.span, read))
+			return true;
+	}
+	return bodyConditionalBranchesAssign(tree, body, document, local, read);
+}
+
+bool bodyAssignmentDominates(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor body,
+	TextSpan assignment,
+	TextSpan read)
+{
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(index, out node)
+			|| node.kind != SyntaxNodeKind.KEYWORD_STATEMENT
+			|| !bodySpanContains(body.span, node.span)
+			|| !bodySpanContains(node.span, assignment)
+			|| !bodyKeywordIsConditional(tree, node))
+			continue;
+		if (!bodySpanContains(node.span, read))
+			return false;
+	}
+	return true;
+}
+
+bool bodyConditionalBranchesAssign(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor body,
+	LexedDocument* document,
+	SemanticLocalRecord local,
+	TextSpan read)
+{
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor conditional = default;
+		if (!tree.getNode(index, out conditional)
+			|| conditional.kind != SyntaxNodeKind.KEYWORD_STATEMENT
+			|| conditional.span.start >= read.start
+			|| !bodySpanContains(body.span, conditional.span)
+			|| !bodyKeywordEquals(tree, conditional, "if"))
+			continue;
+		SyntaxNodeDescriptor alternative = bodyNextSiblingStatement(tree, conditional);
+		if (alternative.id == (SyntaxId)0 || alternative.span.start >= read.start
+			|| !bodyKeywordEquals(tree, alternative, "else"))
+			continue;
+		if (bodyBranchAssignsLocal(tree, document, conditional, local)
+			&& bodyBranchAssignsLocal(tree, document, alternative, local))
+			return true;
+	}
+	return false;
+}
+
+bool bodyBranchAssignsLocal(
+	SyntaxTree* tree,
+	LexedDocument* document,
+	SyntaxNodeDescriptor branch,
+	SemanticLocalRecord local)
+{
+	TextSpan end = { branch.span.start + branch.span.length - 1, 1 };
+	for (uint index = 0; index < document.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!document.getToken(index, out token)
+			|| !bodySpanContains(branch.span, token.span)
+			|| !bodyTokenEquals(tree, token, local.name())
+			|| bodyTokenIsMemberName(tree, document, index)
+			|| !bodyTokenIsSimpleAssignmentDestination(tree, document, index))
+			continue;
+		if (bodyAssignmentDominates(tree, branch, token.span, end))
+			return true;
+	}
+	return false;
+}
+
+SyntaxNodeDescriptor bodyNextSiblingStatement(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor statement)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(statement.id);
+	bool found = false;
+	for (uint index = 0; index < parent.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(parent.id, index, out child)
+			|| child.kind != SyntaxChildKind.NODE
+			|| !bodyIsStatementKind(child.node.kind))
+			continue;
+		if (found)
+			return child.node;
+		found = child.node.id == statement.id;
+	}
+	return default;
+}
+
+bool bodyKeywordIsConditional(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor statement) =>
+	bodyKeywordEquals(tree, statement, "if")
+	|| bodyKeywordEquals(tree, statement, "else")
+	|| bodyKeywordEquals(tree, statement, "while")
+	|| bodyKeywordEquals(tree, statement, "for")
+	|| bodyKeywordEquals(tree, statement, "foreach")
+	|| bodyKeywordEquals(tree, statement, "switch")
+	|| bodyKeywordEquals(tree, statement, "catch");
+
+bool bodyKeywordEquals(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor statement,
+	const char[] expected)
+{
+	fixed char[16] keyword = default;
+	uint length = bodyFirstToken(tree, statement, keyword);
+	return bodyTextEquals(keyword[..length], expected);
+}
+
+void bindSemanticBodyDependencies(SemanticBodyBindState* state)
+{
+	for (uint signatureIndex = 0;
+		signatureIndex < state.signatures.getSignatureCount(); signatureIndex++)
+	{
+		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(signatureIndex);
+		if (candidate.id == state.signature.id || candidate.getSourceName().length == 0
+			|| !bodyReferencesSignature(state, candidate))
+			continue;
+		SyntaxTree* dependencyTree = bodySourceTree(state.inputs, candidate.document);
+		if (findSemanticBodyNode(dependencyTree, candidate.span).id == (SyntaxId)0)
+			continue;
+		if (!state.analysis.hasBody(candidate.id))
+		{
+			if (!state.analysis.appendDemand({ candidate.id,
+				SemanticBodyDemandKind.DECLARED_DEPENDENCY, state.signature.id }))
+			{
+				state.resourceFailed = true;
+				return;
+			}
+			bindSemanticBodyCore(state.analysis, state.types, state.signatures,
+				state.inputs, state.symbols, candidate.id, state.target, state.signature.id);
+			state.record.summary.dependencyCount++;
+		}
+	}
+}
+
+bool bodyReferencesSignature(
+	SemanticBodyBindState* state,
+	SemanticSignatureDescriptor candidate)
+{
+	if (bodyContainsCall(state.tree, state.body, candidate.getSourceName()))
+		return true;
+	if (candidate.kind == SemanticCallableKind.CONSTRUCTOR
+		&& bodyContainsConstruction(state, candidate.owner))
+		return true;
+	return candidate.propertyKind != SemanticPropertyKind.NONE
+		&& bodyContainsPropertyAccess(state, candidate);
+}
+
+bool bodyContainsConstruction(
+	SemanticBodyBindState* state,
+	SymbolId owner)
+{
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node)
+			|| node.kind != SyntaxNodeKind.CONSTRUCTION_EXPRESSION
+			|| !bodySpanContains(state.body.span, node.span))
+			continue;
+		SyntaxNodeDescriptor typeNode = bodyFirstTypeDescendant(state.tree, node);
+		SemanticTypeCreateResult type = semanticBindTypeNode(state.types, state.symbols,
+			state.tree, typeNode, state.signature.symbol, state.signature.document,
+			state.target, 0);
+		if (type.succeeded() && state.types.getType(type.type).symbol == owner)
+			return true;
+	}
+	return false;
+}
+
+bool bodyContainsPropertyAccess(
+	SemanticBodyBindState* state,
+	SemanticSignatureDescriptor candidate)
+{
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node)
+			|| node.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+			|| !bodySpanContains(state.body.span, node.span))
+			continue;
+		SyntaxNodeDescriptor member = bodyDescendantNode(
+			state.tree, node, SyntaxNodeKind.MEMBER_POSTFIX, 0);
+		SyntaxNodeDescriptor nameless = bodyDescendantNode(
+			state.tree, node, SyntaxNodeKind.NAMELESS_INDEXER_POSTFIX, 0);
+		if (member.id == (SyntaxId)0 && nameless.id == (SyntaxId)0)
+			continue;
+		SyntaxNodeDescriptor primary = bodyFirstDirectNode(state.tree, node);
+		SemanticBoundExpressionDescriptor receiver = describeSemanticExpression(
+			state.types, state.signatures, state.symbols, state.tree, primary,
+			state.locals[..state.localCount], state.signature, state.target);
+		SemanticTypeDescriptor receiverType = state.types.getType(receiver.type);
+		if (receiverType.kind == SemanticTypeKind.POINTER)
+			receiverType = state.types.getType(receiverType.relatedType);
+		if (receiverType.symbol != candidate.owner)
+			continue;
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] propertyName = default;
+		uint propertyLength = member.id == (SyntaxId)0 ? 0
+			: bodyLastIdentifier(state.tree, member, propertyName);
+		if (!semanticPropertyNameMatches(candidate, propertyName[..propertyLength]))
+			continue;
+		bool write = bodyPostfixIsWriteTarget(state.tree, node);
+		if (semanticPropertyDirectionMatches(candidate.propertyKind, write))
+			return true;
+	}
+	return false;
+}
+
+bool bodyPostfixIsWriteTarget(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor postfix)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(postfix.id);
+	while (parent.id != (SyntaxId)0 && bodyIsExpressionKind(parent.kind))
+	{
+		if (parent.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
+		{
+			SyntaxNodeDescriptor left = bodyFirstDirectNode(tree, parent);
+			return left.id == postfix.id || bodySpanContains(left.span, postfix.span);
+		}
+		parent = tree.getParent(parent.id);
+	}
+	return false;
+}
+
+bool bodyContainsCall(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor body,
+	const char[] name)
+{
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(index, out node)
+			|| node.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+			|| !bodySpanContains(body.span, node.span)
+			|| bodyDescendantNode(tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id
+				== (SyntaxId)0)
+			continue;
+		SyntaxNodeDescriptor first = bodyFirstDirectNode(tree, node);
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] called = default;
+		uint length = bodyLastIdentifier(tree, first, called);
+		if (bodyTextEquals(called[..length], name))
+			return true;
+	}
+	return false;
+}
+
+void reportBodyDiagnostic(
+	SemanticBodyBindState* state,
+	SemanticBodyDiagnosticCode code,
+	TextSpan span)
+{
+	if (!state.analysis.appendDiagnostic({
+		code,
+		state.signature.id,
+		{ state.signature.document, span },
+	}))
+		state.resourceFailed = true;
+	state.failed = true;
+}
+
+void reportBodyConversion(
+	SemanticBodyBindState* state,
+	TextSpan span,
+	SemanticTypeId source,
+	SemanticTypeId destination)
+{
+	SemanticBodyDiagnostic diagnostic = default;
+	diagnostic.code = SemanticBodyDiagnosticCode.INVALID_CONVERSION;
+	diagnostic.body = state.signature.id;
+	diagnostic.location = { state.signature.document, span };
+	diagnostic.sourceType = source;
+	diagnostic.destinationType = destination;
+	if (!state.analysis.appendDiagnostic(diagnostic))
+		state.resourceFailed = true;
+	state.failed = true;
+}
+
+SemanticBodyBindResult bodyFailure(
+	SemanticBodyDiagnosticCode code,
+	SemanticSignatureId body,
+	SourceLocation location)
+{
+	SemanticBodyDiagnostic diagnostic = { code, body, location };
+	OperationStatus status = code == SemanticBodyDiagnosticCode.RESOURCE_LIMIT
+		? OperationStatus.RESOURCE_LIMIT : OperationStatus.FAILED;
+	return {
+		status,
+		default,
+		diagnostic,
+	};
+}
+
+internal SyntaxTree* bodySourceTree(SymbolIndexInput[] inputs, DocumentId document)
+{
+	for (nuint index = 0; index < inputs.length; index++)
+		if (inputs[index].document == document)
+			return inputs[index].tree;
+	return null;
+}
+
+internal bool bodyIsExpressionKind(SyntaxNodeKind kind) =>
+	(uint)kind >= (uint)SyntaxNodeKind.COMMA_EXPRESSION
+	&& (uint)kind <= (uint)SyntaxNodeKind.LAMBDA_EXPRESSION;
+
+bool bodyIsStatementKind(SyntaxNodeKind kind) =>
+	(uint)kind >= (uint)SyntaxNodeKind.BLOCK_STATEMENT
+	&& (uint)kind <= (uint)SyntaxNodeKind.EXPRESSION_STATEMENT;
+
+internal bool bodySpanContains(TextSpan outer, TextSpan inner) =>
+	inner.start >= outer.start
+	&& inner.start + inner.length <= outer.start + outer.length;
+
+SyntaxNodeDescriptor bodyDirectNode(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor parent,
+	SyntaxNodeKind kind,
+	uint ordinal)
+{
+	uint found = 0;
+	for (uint index = 0; index < parent.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(parent.id, index, out child)
+			|| child.kind != SyntaxChildKind.NODE || child.node.kind != kind)
+			continue;
+		if (found++ == ordinal)
+			return child.node;
+	}
+	return default;
+}
+
+internal SyntaxNodeDescriptor bodyFirstDirectNode(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor parent)
+{
+	for (uint index = 0; index < parent.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(parent.id, index, out child)
+			&& child.kind == SyntaxChildKind.NODE)
+			return child.node;
+	}
+	return default;
+}
+
+internal SyntaxNodeDescriptor bodyDescendantNode(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor parent,
+	SyntaxNodeKind kind,
+	uint ordinal)
+{
+	uint found = 0;
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(index, out node) || node.id == parent.id
+			|| node.kind != kind || !bodySpanContains(parent.span, node.span))
+			continue;
+		if (found++ == ordinal)
+			return node;
+	}
+	return default;
+}
+
+uint bodyFirstIdentifier(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	char[] destination)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		if (token.kind == SyntaxTokenKind.IDENTIFIER)
+		{
+			uint required = 0;
+			return tree.copySource(token.span, destination, out required)
+				== OperationStatus.OK ? required : 0;
+		}
+	}
+	return 0;
+}
+
+internal uint bodyLastIdentifier(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	char[] destination)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	SyntaxToken selected = default;
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		if (token.kind == SyntaxTokenKind.IDENTIFIER)
+			selected = token;
+	}
+	uint required = 0;
+	if (selected.span.length != 0)
+		return tree.copySource(selected.span, destination, out required)
+			== OperationStatus.OK ? required : 0;
+	if (node.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION
+		&& node.span.length <= destination.length
+		&& tree.copySource(node.span, destination, out required) == OperationStatus.OK)
+		return required;
+	return 0;
+}
+
+uint bodyFirstToken(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	char[] destination)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		uint required = 0;
+		return tree.copySource(token.span, destination, out required)
+			== OperationStatus.OK ? required : 0;
+	}
+	return 0;
+}
+
+internal bool bodyNodeHasToken(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	const char[] expected)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		if (bodyTokenEquals(tree, token, expected))
+			return true;
+	}
+	return false;
+}
+
+bool bodyTokenEquals(
+	SyntaxTree* tree,
+	SyntaxToken token,
+	const char[] expected)
+{
+	if (token.span.length != expected.length)
+		return false;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] text = default;
+	uint required = 0;
+	return expected.length <= text.length
+		&& tree.copySource(token.span, text, out required) == OperationStatus.OK
+		&& bodyTextEquals(text[..required], expected);
+}
+
+internal bool bodyTextEquals(const char[] left, const char[] right)
+{
+	if (left.length != right.length)
+		return false;
+	for (nuint index = 0; index < left.length; index++)
+		if (left[index] != right[index])
+			return false;
+	return true;
+}
+
+internal SemanticPrimitiveKind bodyPrimitive(const char[] name)
+{
+	if (bodyTextEquals(name, "sbyte")) return SemanticPrimitiveKind.SBYTE;
+	if (bodyTextEquals(name, "byte")) return SemanticPrimitiveKind.BYTE;
+	if (bodyTextEquals(name, "short")) return SemanticPrimitiveKind.SHORT;
+	if (bodyTextEquals(name, "ushort")) return SemanticPrimitiveKind.USHORT;
+	if (bodyTextEquals(name, "int")) return SemanticPrimitiveKind.INT;
+	if (bodyTextEquals(name, "uint")) return SemanticPrimitiveKind.UINT;
+	if (bodyTextEquals(name, "long")) return SemanticPrimitiveKind.LONG;
+	if (bodyTextEquals(name, "ulong")) return SemanticPrimitiveKind.ULONG;
+	if (bodyTextEquals(name, "nint")) return SemanticPrimitiveKind.NINT;
+	if (bodyTextEquals(name, "nuint")) return SemanticPrimitiveKind.NUINT;
+	if (bodyTextEquals(name, "float")) return SemanticPrimitiveKind.FLOAT;
+	if (bodyTextEquals(name, "double")) return SemanticPrimitiveKind.DOUBLE;
+	if (bodyTextEquals(name, "bool")) return SemanticPrimitiveKind.BOOL;
+	if (bodyTextEquals(name, "char")) return SemanticPrimitiveKind.CHAR;
+	if (bodyTextEquals(name, "wchar")) return SemanticPrimitiveKind.WCHAR;
+	if (bodyTextEquals(name, "uchar")) return SemanticPrimitiveKind.UCHAR;
+	if (bodyTextEquals(name, "achar")) return SemanticPrimitiveKind.ACHAR;
+	return SemanticPrimitiveKind.NONE;
+}
+
+SemanticTypeId bodyLiteralType(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor literal)
+{
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] text = default;
+	uint length = bodyFirstToken(state.tree, literal, text);
+	if (length == 0)
+		return (SemanticTypeId)0;
+	const char[] value = text[..length];
+	if (bodyTextEquals(value, "true") || bodyTextEquals(value, "false"))
+		return state.types.getPrimitive(SemanticPrimitiveKind.BOOL);
+	SyntaxToken token = default;
+	for (uint index = 0; index < state.tree.getLexedDocument().getTokenCount(); index++)
+		if (state.tree.getLexedDocument().getToken(index, out token)
+			&& token.span.start == literal.span.start)
+			break;
+	if (token.kind == SyntaxTokenKind.NUMBER_LITERAL)
+		return state.types.getPrimitive(bodyNodeHasToken(state.tree, literal, ".")
+			? SemanticPrimitiveKind.DOUBLE : SemanticPrimitiveKind.INT);
+	if (token.kind == SyntaxTokenKind.STRING_LITERAL)
+		return value[0] == '\''
+			? state.types.getPrimitive(SemanticPrimitiveKind.CHAR)
+			: state.types.array(state.types.getPrimitive(SemanticPrimitiveKind.CHAR)).type;
+	return (SemanticTypeId)0;
+}
+
+bool bodyHasExpressionDescendant(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor candidate = default;
+		if (tree.getNode(index, out candidate) && candidate.id != node.id
+			&& bodySpanContains(node.span, candidate.span)
+			&& bodyIsExpressionKind(candidate.kind))
+			return true;
+	}
+	return false;
+}
+
+bool bodyHasControlAncestor(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	bool loopOnly)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(node.id);
+	while (parent.id != (SyntaxId)0)
+	{
+		if (parent.kind == SyntaxNodeKind.KEYWORD_STATEMENT)
+		{
+			fixed char[16] keyword = default;
+			uint length = bodyFirstToken(tree, parent, keyword);
+			if (bodyTextEquals(keyword[..length], "while")
+				|| bodyTextEquals(keyword[..length], "do")
+				|| bodyTextEquals(keyword[..length], "for")
+				|| bodyTextEquals(keyword[..length], "foreach")
+				|| (!loopOnly && bodyTextEquals(keyword[..length], "switch")))
+				return true;
+		}
+		parent = tree.getParent(parent.id);
+	}
+	return false;
+}
+
+bool bodyStatementTerminates(SyntaxTree* tree, SyntaxNodeDescriptor statement)
+{
+	if (statement.kind == SyntaxNodeKind.BLOCK_STATEMENT
+		|| statement.kind == SyntaxNodeKind.BLOCK_METHOD_BODY)
+	{
+		SyntaxNodeDescriptor last = default;
+		for (uint index = 0; index < statement.childCount; index++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (tree.getChild(statement.id, index, out child)
+				&& child.kind == SyntaxChildKind.NODE
+				&& bodyIsStatementKind(child.node.kind))
+				last = child.node;
+		}
+		return last.id != (SyntaxId)0 && bodyStatementTerminates(tree, last);
+	}
+	if (statement.kind != SyntaxNodeKind.KEYWORD_STATEMENT)
+		return false;
+	fixed char[16] keyword = default;
+	uint length = bodyFirstToken(tree, statement, keyword);
+	return bodyTextEquals(keyword[..length], "return")
+		|| bodyTextEquals(keyword[..length], "throw")
+		|| (bodyTextEquals(keyword[..length], "yield")
+			&& bodyNodeHasToken(tree, statement, "break"));
+}
+
+bool bodyCanReachEnd(SyntaxTree* tree, SyntaxNodeDescriptor body)
+{
+	if (body.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY)
+		return false;
+	return !bodyStatementTerminates(tree, body);
+}
+
+bool bodyNodeHasWholeThisAssignment(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor body)
+{
+	LexedDocument* document = tree.getLexedDocument();
+	for (uint index = 0; index + 2 < document.getTokenCount(); index++)
+	{
+		SyntaxToken first = default;
+		SyntaxToken second = default;
+		SyntaxToken third = default;
+		if (!document.getToken(index, out first)
+			|| first.span.start < body.span.start
+			|| first.span.start >= body.span.start + body.span.length
+			|| !document.getToken(index + 1, out second)
+			|| !document.getToken(index + 2, out third))
+			continue;
+		if (bodyTokenEquals(tree, first, "*")
+			&& bodyTokenEquals(tree, second, "this")
+			&& bodyTokenEquals(tree, third, "="))
+			return true;
+	}
+	return false;
+}
+
+bool bodyHasThisFieldAssignment(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor body,
+	const char[] field)
+{
+	LexedDocument* document = tree.getLexedDocument();
+	for (uint index = 0; index + 3 < document.getTokenCount(); index++)
+	{
+		SyntaxToken receiver = default;
+		SyntaxToken dot = default;
+		SyntaxToken name = default;
+		SyntaxToken assignment = default;
+		if (!document.getToken(index, out receiver)
+			|| receiver.span.start < body.span.start
+			|| receiver.span.start >= body.span.start + body.span.length
+			|| !document.getToken(index + 1, out dot)
+			|| !document.getToken(index + 2, out name)
+			|| !document.getToken(index + 3, out assignment))
+			continue;
+		if (bodyTokenEquals(tree, receiver, "this")
+			&& bodyTokenEquals(tree, dot, ".")
+			&& bodyTokenEquals(tree, name, field)
+			&& bodyTokenEquals(tree, assignment, "="))
+			return true;
+	}
+	return false;
+}
+
+bool bodyTokenIsSimpleAssignmentDestination(
+	SyntaxTree* tree,
+	LexedDocument* document,
+	uint tokenIndex)
+{
+	SyntaxToken next = default;
+	return document.getToken(tokenIndex + 1, out next)
+		&& bodyTokenEquals(tree, next, "=");
+}
+
+bool bodyTokenIsMemberName(
+	SyntaxTree* tree,
+	LexedDocument* document,
+	uint tokenIndex)
+{
+	if (tokenIndex == 0)
+		return false;
+	SyntaxToken previous = default;
+	return document.getToken(tokenIndex - 1, out previous)
+		&& (bodyTokenEquals(tree, previous, ".")
+			|| bodyTokenEquals(tree, previous, "::"));
+}
+
+SyntaxNodeDescriptor bodyFirstExpressionDescendant(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor parent)
+{
+	SyntaxNodeDescriptor result = default;
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(index, out node) || node.id == parent.id
+			|| !bodyIsExpressionKind(node.kind)
+			|| !bodySpanContains(parent.span, node.span))
+			continue;
+		if (result.id == (SyntaxId)0 || node.span.start < result.span.start
+			|| node.span.start == result.span.start && node.span.length > result.span.length)
+			result = node;
+	}
+	return result;
+}
+
+bool bodyDefaultHasNoTarget(SyntaxTree* tree, SyntaxNodeDescriptor expression)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(expression.id);
+	while (parent.id != (SyntaxId)0)
+	{
+		if (parent.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
+			return bodyNodeHasToken(tree, parent, "auto");
+		if (bodyIsStatementKind(parent.kind))
+			break;
+		parent = tree.getParent(parent.id);
+	}
+	return false;
+}
+
+bool bodyInsideConfiguredExpression(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor expression)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(expression.id);
+	while (parent.id != (SyntaxId)0)
+	{
+		if (parent.kind == SyntaxNodeKind.POSTFIX_EXPRESSION)
+		{
+			SyntaxNodeDescriptor primary = bodyFirstDirectNode(tree, parent);
+			if (bodyNodeHasToken(tree, primary, "configured"))
+				return true;
+		}
+		if (bodyIsStatementKind(parent.kind)
+			|| parent.kind == SyntaxNodeKind.BLOCK_METHOD_BODY)
+			break;
+		parent = tree.getParent(parent.id);
+	}
+	return false;
+}
+
+bool bodyInsideKeywordStatement(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor expression,
+	const char[] keyword)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(expression.id);
+	while (parent.id != (SyntaxId)0)
+	{
+		if (parent.kind == SyntaxNodeKind.KEYWORD_STATEMENT)
+		{
+			fixed char[16] text = default;
+			uint length = bodyFirstToken(tree, parent, text);
+			return bodyTextEquals(text[..length], keyword);
+		}
+		if (parent.kind == SyntaxNodeKind.BLOCK_METHOD_BODY)
+			break;
+		parent = tree.getParent(parent.id);
+	}
+	return false;
+}
+
+SyntaxNodeDescriptor bodyNthDirectExpression(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor parent,
+	uint ordinal)
+{
+	uint found = 0;
+	for (uint index = 0; index < parent.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(parent.id, index, out child)
+			|| child.kind != SyntaxChildKind.NODE
+			|| !bodyIsExpressionKind(child.node.kind))
+			continue;
+		if (found++ == ordinal)
+			return child.node;
+	}
+	return default;
+}
+
+SyntaxNodeDescriptor bodyLastDirectExpression(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor parent)
+{
+	SyntaxNodeDescriptor result = default;
+	for (uint index = 0; index < parent.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(parent.id, index, out child)
+			&& child.kind == SyntaxChildKind.NODE
+			&& bodyIsExpressionKind(child.node.kind))
+			result = child.node;
+	}
+	return result;
+}
+
+uint bodyDescendantCount(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor parent,
+	SyntaxNodeKind kind)
+{
+	uint result = 0;
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (tree.getNode(index, out node) && node.id != parent.id
+			&& node.kind == kind && bodySpanContains(parent.span, node.span))
+			result++;
+	}
+	return result;
+}
+
+internal SyntaxNodeDescriptor bodyFirstTypeDescendant(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor parent)
+	=> bodyNthTypeDescendant(tree, parent, 0);
+
+SyntaxNodeDescriptor bodyNthTypeDescendant(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor parent,
+	uint ordinal)
+{
+	uint found = 0;
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (tree.getNode(index, out node) && node.id != parent.id
+			&& bodySpanContains(parent.span, node.span)
+			&& bodyIsTypeKind(node.kind))
+		{
+			bool nested = false;
+			SyntaxNodeDescriptor ancestor = tree.getParent(node.id);
+			while (ancestor.id != (SyntaxId)0 && ancestor.id != parent.id)
+			{
+				if (bodyIsTypeKind(ancestor.kind))
+				{
+					nested = true;
+					break;
+				}
+				ancestor = tree.getParent(ancestor.id);
+			}
+			if (!nested && found++ == ordinal)
+				return node;
+		}
+	}
+	return default;
+}
+
+bool bodyIsTypeKind(SyntaxNodeKind kind) =>
+	(uint)kind >= (uint)SyntaxNodeKind.QUALIFIED_NAME_TYPE
+	&& (uint)kind <= (uint)SyntaxNodeKind.PREP_RETURN_TYPE;
