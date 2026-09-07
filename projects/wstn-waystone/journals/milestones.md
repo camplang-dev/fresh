@@ -8,6 +8,7 @@
 | B6.11 | `9e18465` | Cooperative cancellation; instruction, allocation, and frame limits; optional deadline polling | macOS, Windows, Linux |
 | B6.12 | `aad5087` | Exact breakpoints and stepping, cooperative pause, reload resolution, and stop-scoped leases | macOS, Windows, Linux |
 | B6.13 | `7e423cf` | Stop-scoped physical inspector snapshots, bounded value/raw-memory views, and read-only WIR evaluation validation | macOS |
+| B6.14 | `3c13d15` | Compatible stable-slot replacement with retained old frames and bounded runtime event observation | macOS |
 
 Canonical plan checkboxes and commits carrying `Beta-Stage` trailers remain the
 authoritative stage-completion record.
