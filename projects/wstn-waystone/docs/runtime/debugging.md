@@ -56,3 +56,39 @@ Continue, stepping, reload, completion, and close invalidate the lease and all
 views derived from it. Use `WirRuntimeRetainedView` only when the execution
 storage itself must outlive the `WirExecution` facade; retaining storage does
 not extend a stop lease.
+
+## Physical inspection API preview
+
+The physical-inspection API surface is currently a preview with stub
+implementations. `createPauseSnapshot()` and the owned inspection/evaluation
+objects currently report `NOT_IMPLEMENTED`; callers must not treat a null owner
+as a successful empty result.
+
+`WirRuntimePauseSnapshot` is the language-neutral physical boundary. It pages
+threads, frames, physical scopes, and values into caller buffers. Frame records
+carry the exact WIR instruction, immutable function version, and portable source
+span. Scope kinds distinguish arguments, registers, locals, globals, and
+runtime objects without inventing producer-language names or logical frames.
+
+All thread, frame, scope, value, and raw-memory views carry the execution and
+stop identity. Operations using them return `STALE_STOP` after resume, reload,
+completion, or close. `WirRuntimeValueSummary` is deliberately different: it is
+an ordinary copied observation containing no pointer or live view and remains
+readable after resume.
+
+Value expansion is controlled by `WirRuntimeInspectionOptions`. Depth,
+element, byte, and cycle-reference limits produce explicit fields in
+`WirRuntimeInspectionTruncation`; paging or a short caller buffer is never used
+as a silent truncation signal. Raw memory defaults to `DENY` and can be read
+only through an authorized `WirRuntimeMemoryView` and the snapshot's bounded
+`copyRawBytes()` operation. Numeric target addresses are descriptive facts, not
+native pointers.
+
+Producer-language debuggers may lower a bound expression to a WIR evaluation
+image and pass stop-scoped inputs through `WirRuntimeEvaluationProgram`. V1 has
+one mode, `READ_ONLY_V1`. Validation rejects calls, writes, atomics, allocation,
+native imports, lifetime-changing operations, and unsupported instructions
+before execution and returns structured diagnostics. Consequently, no v1
+inspection or evaluation operation calls user or native code. Any future mode
+that permits side effects requires a new explicit policy rather than changing
+the meaning of v1.
