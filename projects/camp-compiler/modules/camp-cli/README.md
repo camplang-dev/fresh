@@ -24,14 +24,15 @@ code/severity/message and primary/related locations to either result shape.
 `parse` accepts `--target TARGET`, repeated `--waystone-extension PATH`,
 `--budget BYTES`, `-d`/`--declare NAME=EXPRESSION`, and
 `-c`/`--configure NAME=EXPRESSION`. A target request selects the public
-conditional-source projection; all extensions are supplied before service
-creation. The CLI uses GNU option spelling on every host so command lines are
-portable between macOS, Windows, and Linux.
+conditional-source projection and is retained by the service for semantic and
+metadata queries in the same invocation; all extensions are supplied before
+service creation. The CLI uses GNU option spelling on every host so command
+lines are portable between macOS, Windows, and Linux.
 
-The module depends directly on the `camp-service`/`camp-build` façade,
-`ext-argparser`, and `ext-json`. Its platform-local directory adapter is private
-to this executable module. It does not reference Waystone modules; the service
-remains the target boundary.
+Direct static references: `camp-core`, `camp-syntax`, `camp-build`,
+`camp-target`, `camp-service`, `ext-argparser`, and `ext-json`. Its
+platform-local directory adapter is private to this executable module. It does
+not reference Waystone modules; the service remains the target boundary.
 
 ## Semantic and metadata queries
 

@@ -33,3 +33,7 @@ and configured-flow guards over the supplied flag vocabulary, including source
 alternatives that are inactive in the selected build.
 
 Concrete Waystone types and callbacks are deliberately not exposed here.
+
+Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`, and
+`camp-target`. The module never owns a target catalog; callers supply an
+immutable selected target only when target materialization is required.

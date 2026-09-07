@@ -13,6 +13,10 @@ the snapshot, rather than a raw view, when bytes must outlive the current call.
 Each service creates and owns one frozen target catalog. Workspaces and
 snapshots retain that service root, so a published snapshot keeps its target
 vocabulary and catalog fingerprint after the service façade is deleted.
+`CompilerServiceOptions.targetSelection` may additionally select one immutable
+target context. The service owns that context for the lifetime of its retained
+root; `SolutionSnapshot.getSelectedTarget()` only borrows it. That selection is
+used by semantic analysis as well as syntax projection and metadata queries.
 
 All configured memory budgets are finite. Zero selects the selected profile's
 conservative default. Allocation failure, invalid source, and resource limits
@@ -48,3 +52,7 @@ Its JSON view is streamed only when the caller supplies a sink. Static
 The generated-C ABI fixture lives in [tests/c_abi](tests/c_abi/README.md). It
 is the narrow documented exception to the normal Camp `@test` rule because it
 must compile and execute an actual C caller against generated Camp exports.
+
+Direct static references: `camp-core`, `camp-syntax`, `camp-build`,
+`camp-target`, `camp-workspace`, `camp-symbols`, `camp-semantics`, and
+`camp-metadata`.

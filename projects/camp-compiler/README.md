@@ -15,6 +15,27 @@ During beta development, modules reference other beta modules directly through
 their `.campbuild` files. The alpha compiler is an external bootstrap
 executable only; it is never a source or package dependency.
 
+## Direct module graph
+
+The direct static references are intentionally explicit; a consumer does not
+repeat a dependency's transitive references.
+
+| Module | Direct references |
+| --- | --- |
+| `camp-core` | — |
+| `camp-syntax` | camp-core |
+| `camp-build` | camp-core, ext-argparser |
+| `camp-target-waystone` | camp-core, wstn-core, wstn-target |
+| `camp-target` | camp-core, camp-target-waystone |
+| `camp-symbols` | camp-core, camp-syntax |
+| `camp-semantics` | camp-core, camp-syntax, camp-symbols, camp-target |
+| `camp-expansion` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics |
+| `camp-metadata` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-expansion, wstn-core, wstn-read, wstn-write, wstn-metadata |
+| `camp-packages` | camp-core, camp-build, camp-metadata, wstn-core |
+| `camp-workspace` | camp-core, camp-build, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-packages, camp-metadata |
+| `camp-service` | camp-core, camp-syntax, camp-build, camp-target, camp-workspace, camp-symbols, camp-semantics, camp-metadata |
+| `camp-cli` | camp-core, camp-syntax, camp-build, camp-target, camp-service, ext-argparser, ext-json |
+
 The `camp-core` module provides stable IDs, source spans/locations, shared
 statuses, service profiles, and exported API conventions. `camp-build` parses
 closed beta `.campbuild` document sets into deterministic module graphs and

@@ -19,3 +19,7 @@ metadata section.
 
 The normative version-1 schema and compatibility rules are documented in
 [`../../docs/metadata/camp-metadata-v1.md`](../../docs/metadata/camp-metadata-v1.md).
+
+Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,
+`camp-target`, `camp-semantics`, `camp-expansion`, `wstn-core`, `wstn-read`,
+`wstn-write`, and `wstn-metadata`.
