@@ -86,7 +86,6 @@ public struct WirRuntimeProfile
 public struct WirRuntimeFunction
 {
 	WirFunctionId id;
-	WirFunctionId currentId;
 	uint codeFirst;
 	uint codeCount;
 	byte registerCount;
@@ -158,6 +157,7 @@ public struct WirRuntimeContext
 
 internal struct WirRuntimeExecutionFrame
 {
+	WirRuntimeFunctionVersion version;
 	WirRuntimeFunction function;
 	uint pc;
 	byte returnRegister;
@@ -214,6 +214,21 @@ public fixed struct WirRuntimeModule
 	WirRuntimeContext context;
 	fixed WirRuntimeFunction[256] functions;
 	uint functionCount;
+	// Slots stay stable for the lifetime of this runtime module. Their versions
+	// select immutable code from either this image or a retained replacement.
+	fixed WirRuntimeFunctionSlot[256] slots;
+	uint slotCount;
+	WirRuntimeModuleId moduleId;
+	WirRuntimeModuleGenerationId generationId;
+	uint nextFunctionVersionId;
+	nuint activeExecutionSegments;
+	nuint replacementWriter;
+	fixed WirRuntimeEvent[WIR_RUNTIME_EVENT_CAPACITY] events;
+	uint eventFirst;
+	uint eventCount;
+	uint nextEventId;
+	uint droppedEventCount;
+	bool eventIdSaturated;
 	fixed WirRuntimeCallsite[512] callsites;
 	uint callsiteCount;
 	fixed WirRuntimeSwitchCase[128] switches;
@@ -449,25 +464,6 @@ public void enableWirRuntimeChecks(WirRuntimeModule* module, bool checkedRegiste
 {
 	module.checkedRegisterInitialization = checkedRegisters;
 	module.checkedMemoryShadowing = checkedMemory;
-}
-
-public bool replaceWirRuntimeFunction(WirRuntimeModule* module, WirFunctionId stableFunction, WirFunctionId replacementFunction)
-{
-	WirRuntimeFunction replacement;
-	if (!findRuntimeFunctionInModule(module, replacementFunction, out replacement))
-		return false;
-	for (uint i = 0; i < module.functionCount; i++)
-	{
-		if (module.functions[i].id.raw() == stableFunction.raw())
-		{
-			module.functions[i].currentId = replacementFunction;
-			module.functions[i].codeFirst = replacement.codeFirst;
-			module.functions[i].codeCount = replacement.codeCount;
-			module.functions[i].registerCount = replacement.registerCount;
-			return true;
-		}
-	}
-	return false;
 }
 
 public WirRuntimeProfile getWirRuntimeProfile(WirRuntimeModule* module)
@@ -709,6 +705,7 @@ void finishRuntimeDebugExecution(
 	debug.stoppedColumn = debug.runtimeResult.trap.column;
 	debug.stoppedFrameDepth = debug.runtimeResult.frameDepth;
 	completeRuntimeDebugController(debug, reason);
+	releaseRuntimeExecutionFrames(debug.frames, debug.frameCount);
 	delete debug.frames;
 	debug.frames = default;
 	debug.frameCount = 0;
@@ -724,6 +721,8 @@ void initializeRuntimeModule(WirRuntimeModule* module, escaped WirRuntimeModuleS
 	loadRuntimeCallsiteCache(module, diagnostics);
 	loadRuntimeSwitchCache(module, diagnostics);
 	loadRuntimeDebugLineCache(module, diagnostics);
+	initializeRuntimeGenerationSlots(module, (WirRuntimeModuleId)1);
+	module.nextEventId = 1;
 	initializeRuntimeContext(&module.context, image, &module.bound, storage.memory, null);
 	module.loaded = !diagnostics.hasErrors();
 }
@@ -737,6 +736,7 @@ public void disposeWirRuntimeModule(WirRuntimeModule* module)
 {
 	if (module == null || module.storage == null)
 		return;
+	disposeRuntimeGenerationSlots(module);
 	module.storage.destroy();
 	*module = default;
 }
@@ -790,6 +790,7 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		frameLimit,
 		result,
 		null);
+	releaseRuntimeExecutionFrames(frames, frameCount);
 	delete frames;
 	return finalValue;
 }
@@ -871,6 +872,7 @@ long resumeRuntimeExecutionFrames(
 					resumed = true;
 					break;
 				}
+				releaseRuntimeExecutionFrame(candidate);
 				popRuntimeFrame(loaded);
 				(*frameCount)--;
 			}
@@ -886,6 +888,7 @@ long resumeRuntimeExecutionFrames(
 
 		byte returnRegister = frame.returnRegister;
 		long returnValue = transition.returnValue;
+		releaseRuntimeExecutionFrame(frame);
 		popRuntimeFrame(loaded);
 		(*frameCount)--;
 		if (*frameCount == 0)
@@ -915,7 +918,17 @@ bool initializeRuntimeExecutionFrame(
 {
 	*frame = default;
 
-	if (!findRuntimeFunctionForExecution(image, loaded, functionId, out frame.function))
+	if (loaded != null)
+	{
+		if (!findRuntimeFunctionVersion(loaded, functionId, out frame.version)
+			|| !retainRuntimeFunctionVersionSource(frame.version))
+		{
+			trapRuntime(result, image, RUNTIME_TRAP, functionId, 0);
+			return false;
+		}
+		frame.function = frame.version.definition;
+	}
+	else if (!findRuntimeFunctionForExecution(image, null, functionId, out frame.function))
 	{
 		trapRuntime(result, image, RUNTIME_TRAP, functionId, 0);
 		return false;
@@ -931,10 +944,16 @@ bool initializeRuntimeExecutionFrame(
 	}
 	allocateLocalObjects(context, image, module, functionId, frame.localAddresses, result);
 	if (result.trapped)
+	{
+		releaseRuntimeExecutionFrame(frame);
 		return false;
+	}
 	copyAggregateParameters(context, image, module, functionId, frame.registers, result);
 	if (result.trapped)
+	{
+		releaseRuntimeExecutionFrame(frame);
 		return false;
+	}
 	pushRuntimeFrame(loaded, frame.function.id);
 	return true;
 }
@@ -951,6 +970,12 @@ long executeRuntimeFrame(
 	WirRuntimeDebugController* debug,
 	within allocator)
 {
+	WirRuntimeModule* sourceModule = getRuntimeFunctionVersionModule(loaded, frame.version);
+	if (sourceModule != null)
+	{
+		image = sourceModule.image;
+		module = &sourceModule.bound;
+	}
 	WirRuntimeFunction function = frame.function;
 	WirFunctionId functionId = function.id;
 
@@ -3072,7 +3097,7 @@ void loadRuntimeFunctionCache(WirRuntimeModule* module, WirDiagnosticList* diagn
 		}
 		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
 		WirFunctionId id = (WirFunctionId)readRuntimeU32(bytes, offset);
-		module.functions[module.functionCount] = { id, id, readRuntimeU32(bytes, offset + 12), readRuntimeU32(bytes, offset + 16), bytes[offset + 20] };
+		module.functions[module.functionCount] = { id, readRuntimeU32(bytes, offset + 12), readRuntimeU32(bytes, offset + 16), bytes[offset + 20] };
 		module.functionCount++;
 	}
 }
@@ -3150,17 +3175,11 @@ bool findRuntimeFunctionForExecution(WirImageView image, WirRuntimeModule* modul
 internal bool findRuntimeFunctionInModule(WirRuntimeModule* module, WirFunctionId id, out WirRuntimeFunction function)
 {
 	function = default;
-	module.profile.functionLookups++;
-	for (uint i = 0; i < module.functionCount; i++)
-	{
-		if (module.functions[i].id.raw() == id.raw())
-		{
-			function = module.functions[i];
-			function.id = module.functions[i].currentId;
-			return true;
-		}
-	}
-	return false;
+	WirRuntimeFunctionVersion version;
+	if (!findRuntimeFunctionVersion(module, id, out version))
+		return false;
+	function = version.definition;
+	return true;
 }
 
 bool findRuntimeCallsiteForExecution(WirImageView image, WirRuntimeModule* module, WirCallsiteId callsite, out byte firstArgumentRegister, out byte argumentCount)
@@ -3348,7 +3367,7 @@ bool findRuntimeFunction(WirImageView image, WirFunctionId id, out WirRuntimeFun
 		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
 		if (readRuntimeU32(bytes, offset) == id.raw())
 		{
-			function = { id, id, readRuntimeU32(bytes, offset + 12), readRuntimeU32(bytes, offset + 16), bytes[offset + 20] };
+			function = { id, readRuntimeU32(bytes, offset + 12), readRuntimeU32(bytes, offset + 16), bytes[offset + 20] };
 			return true;
 		}
 	}

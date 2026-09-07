@@ -12,8 +12,8 @@ authors, target authors, and embedders.
   [consuming](api/reader.md), [producing](api/writer.md), and
   [validating](api/verifier.md) WIR.
 - Runtime — module [loading](runtime/loader.md),
-  [debugging](runtime/debugging.md), ownership, execution control, and native
-  FFI.
+  [debugging](runtime/debugging.md), [compatible replacement and events](runtime/replacement-and-events.md),
+  ownership, execution control, and native FFI.
 - [Targets](targets/builtin-targets.md) — built-in support, catalog lifecycle,
   extension ABI, specifications, conversions, and materialization.
 - [C99 support](c99/support.md) — the supported source-language subset.

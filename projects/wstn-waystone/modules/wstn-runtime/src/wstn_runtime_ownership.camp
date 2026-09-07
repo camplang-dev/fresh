@@ -84,12 +84,14 @@ escaped class WirRuntimeRootStorage
 	uint liveExecutionCount;
 	uint liveRetainedViewCount;
 	uint nextExecutionId;
+	uint nextModuleId;
 	ulong retainedCacheBytes;
 
 	WirRuntimeRootStorage(within this.allocator)
 	{
 		this.referenceCount = 1;
 		this.nextExecutionId = 1;
+		this.nextModuleId = 1;
 		wirRuntimeAuditRoots++;
 	}
 
@@ -140,7 +142,7 @@ escaped class WirRuntimeRootStorage
 	};
 }
 
-escaped class WirLoadedModuleStorage
+internal escaped class WirLoadedModuleStorage
 {
 	nuint referenceCount;
 	WirRuntimeRootStorage* runtime;
@@ -171,6 +173,9 @@ escaped class WirLoadedModuleStorage
 		if (!loadedResult[0].succeeded())
 			return;
 		this.runtimeModule[0] = loadedResult[0].module;
+		initializeRuntimeGenerationSlots(
+			&this.runtimeModule[0],
+			(WirRuntimeModuleId)this.runtime.nextModuleId++);
 		this.loaded = true;
 		this.runtime.liveModuleCount++;
 		this.runtime.loadCount++;
@@ -195,7 +200,7 @@ escaped class WirLoadedModuleStorage
 		this.runtime.release();
 	}
 
-	bool tryRetain()
+	internal bool tryRetain()
 	{
 		nuint observed = this.referenceCount;
 		while (true)
@@ -210,7 +215,7 @@ escaped class WirLoadedModuleStorage
 		return false;
 	}
 
-	void release()
+	internal void release()
 	{
 		nuint observed = this.referenceCount;
 		while (observed != 0)
@@ -227,6 +232,18 @@ escaped class WirLoadedModuleStorage
 		}
 	}
 }
+
+internal WirRuntimeModule* getLoadedRuntimeModule(WirLoadedModuleStorage* storage)
+{
+	if (storage == null || !storage.loaded)
+		return null;
+	return &storage.runtimeModule[0];
+}
+
+internal bool loadedModulesShareRuntime(
+	WirLoadedModuleStorage* left,
+	WirLoadedModuleStorage* right) => left != null && right != null
+	&& left.runtime == right.runtime;
 
 internal escaped class WirExecutionStorage
 {
@@ -438,6 +455,75 @@ public escaped class WirLoadedModule
 		this.storage = null;
 	}
 
+	/// Returns the stable identity of this loaded module.
+	public WirRuntimeModuleId getModuleId()
+	{
+		WirRuntimeModule* module = getLoadedRuntimeModule(this.storage);
+		return module == null ? (WirRuntimeModuleId)0 : module.moduleId;
+	}
+
+	/// Returns the generation selected for future function calls.
+	public WirRuntimeModuleGenerationId getGenerationId()
+	{
+		WirRuntimeModule* module = getLoadedRuntimeModule(this.storage);
+		return module == null ? (WirRuntimeModuleGenerationId)0 : module.generationId;
+	}
+
+	/// Replaces one compatible function without recreating this runtime module.
+	/// @remarks The candidate must be loaded by the same [WirRuntimeInstance].
+	/// Running execution segments return BUSY; paused frames retain their
+	/// existing version and source mappings.
+	/// - candidate: The verified candidate module containing the replacement body.
+	/// - function: The stable function identity to replace.
+	/// - issues: Receives bounded incompatibility details when restart is required.
+	public WirRuntimeReplacementResult replaceFunction(
+		WirLoadedModule* candidate,
+		WirFunctionId function,
+		WirRuntimeReplacementIssue[] issues)
+	{
+		if (candidate == null)
+			return replaceLoadedRuntimeModule((escaped)this.storage, (escaped)null, function, false, issues);
+		return replaceLoadedRuntimeModule(
+			(escaped)this.storage,
+			(escaped)candidate.storage,
+			function,
+			false,
+			issues);
+	}
+
+	/// Replaces every compatible function atomically within this module.
+	/// @remarks Global state, layouts, imports, exports, and materialized
+	/// signatures must be unchanged. Otherwise the result is RESTART_REQUIRED
+	/// and this module remains runnable under its previous generation.
+	/// - candidate: The verified candidate module containing replacement bodies.
+	/// - issues: Receives bounded incompatibility details when restart is required.
+	public WirRuntimeReplacementResult replaceModule(
+		WirLoadedModule* candidate,
+		WirRuntimeReplacementIssue[] issues)
+	{
+		if (candidate == null)
+			return replaceLoadedRuntimeModule((escaped)this.storage, (escaped)null, default, true, issues);
+		return replaceLoadedRuntimeModule(
+			(escaped)this.storage,
+			(escaped)candidate.storage,
+			default,
+			true,
+			issues);
+	}
+
+	/// Copies retained lifecycle events after one event cursor.
+	/// @remarks The module retains only the fixed event capacity. A page marked
+	/// as a gap reports that older events were dropped before this
+	/// request; [destination] remains caller-owned.
+	/// - after: The last event already observed, or zero to begin at the oldest retained event.
+	/// - destination: Receives events in increasing event-ID order.
+	public WirRuntimeEventPage copyEvents(
+		WirRuntimeEventId after,
+		WirRuntimeEvent[] destination)
+	{
+		return copyRuntimeEvents(getLoadedRuntimeModule(this.storage), after, destination);
+	}
+
 	/// Creates an independently owned facade for the same loaded module.
 	/// - shared: Receives the new facade on success.
 	public WirRuntimeOwnershipStatus share(out WirLoadedModule* shared)
@@ -462,11 +548,27 @@ public escaped class WirLoadedModule
 	{
 		if (this.storage == null)
 			return closedRuntimeResult();
+		WirRuntimeModule* module = getLoadedRuntimeModule(this.storage);
+		if (module == null)
+			return closedRuntimeResult();
+		if (!tryBeginRuntimeExecutionSegment(module))
+			return busyRuntimeExecutionResult();
 		this.storage.runtime.callCount++;
+		recordRuntimeEvent(module, EXECUTION_STARTED, 0, default, 0, default,
+			(WirFunctionId)options.entryFunctionId, default);
+		WirRuntimeResult result = default;
 		within (this.storage.allocator)
 		{
-			return runWirRuntimeModule(&this.storage.runtimeModule[0], options);
+			result = runWirRuntimeModule(module, options);
 		}
+		endRuntimeExecutionSegment(module);
+		WirRuntimeEventKind eventKind = result.trapped ? TRAPPED : COMPLETED;
+		WirFunctionId completedFunction = result.trap.function.raw() == 0
+			? (WirFunctionId)(options.entryFunctionId == 0 ? 1 : options.entryFunctionId)
+			: result.trap.function;
+		recordRuntimeEvent(module, eventKind, 0, default,
+			(uint)result.stopReason, result.trap, completedFunction, default);
+		return result;
 	}
 
 	/// Creates an independently owned execution facade.
@@ -559,10 +661,22 @@ public escaped class WirExecution
 			return closedRuntimeResult();
 		this.storage.module.runtime.callCount++;
 		WirRuntimeResult result = default;
+		WirRuntimeModule* module = getLoadedRuntimeModule(this.storage.module);
+		if (!tryBeginRuntimeExecutionSegment(module))
+			return busyRuntimeExecutionResult();
+		recordRuntimeEvent(module, EXECUTION_STARTED, this.storage.id, default, 0,
+			default, (WirFunctionId)options.entryFunctionId, default);
 		within (this.storage.allocator)
 		{
-			result = runWirRuntimeModule(&this.storage.module.runtimeModule[0], options);
+			result = runWirRuntimeModule(module, options);
 		}
+		endRuntimeExecutionSegment(module);
+		WirRuntimeEventKind eventKind = result.trapped ? TRAPPED : COMPLETED;
+		WirFunctionId completedFunction = result.trap.function.raw() == 0
+			? (WirFunctionId)(options.entryFunctionId == 0 ? 1 : options.entryFunctionId)
+			: result.trap.function;
+		recordRuntimeEvent(module, eventKind, this.storage.id,
+			default, (uint)result.stopReason, result.trap, completedFunction, default);
 		this.storage.lastResult = result;
 		this.storage.hasLastResult = true;
 		return result;
@@ -652,17 +766,33 @@ public escaped class WirExecution
 	{
 		if (this.storage == null)
 			return { .status = CLOSED };
+		WirRuntimeModule* module = getLoadedRuntimeModule(this.storage.module);
+		if (!tryBeginRuntimeExecutionSegment(module))
+			return { .status = ALREADY_RUNNING };
 		this.storage.module.runtime.callCount++;
 		WirRuntimeDebugStatus status;
 		within (this.storage.allocator)
 		{
 			status = startWirRuntimeDebugExecution(
-				&this.storage.module.runtimeModule[0],
+				module,
 				&this.storage.debug,
 				options,
 				host);
 		}
-		return runtimeDebugResult(&this.storage.debug, this.storage.id, status);
+		endRuntimeExecutionSegment(module);
+		WirRuntimeDebugResult result = runtimeDebugResult(&this.storage.debug, this.storage.id, status);
+		if (result.getPaused())
+		{
+			recordRuntimeEvent(module, PAUSED, this.storage.id, result.lease.stopId,
+				(uint)result.stopReason, default, result.function, default);
+		}
+		else
+		{
+			WirRuntimeEventKind eventKind = result.runtime.trapped ? TRAPPED : COMPLETED;
+			recordRuntimeEvent(module, eventKind, this.storage.id, default,
+				(uint)result.runtime.stopReason, result.runtime.trap, result.runtime.trap.function, default);
+		}
+		return result;
 	}
 
 	/// Continues a paused execution until its next stop.
@@ -691,16 +821,32 @@ public escaped class WirExecution
 	{
 		if (this.storage == null)
 			return { .status = CLOSED };
+		WirRuntimeModule* module = getLoadedRuntimeModule(this.storage.module);
+		if (!tryBeginRuntimeExecutionSegment(module))
+			return { .status = ALREADY_RUNNING };
 		WirRuntimeDebugStatus status;
 		within (this.storage.allocator)
 		{
 			status = continueWirRuntimeDebugExecution(
-				&this.storage.module.runtimeModule[0],
+				module,
 				&this.storage.debug,
 				mode,
 				host);
 		}
-		return runtimeDebugResult(&this.storage.debug, this.storage.id, status);
+		endRuntimeExecutionSegment(module);
+		WirRuntimeDebugResult result = runtimeDebugResult(&this.storage.debug, this.storage.id, status);
+		if (result.getPaused())
+		{
+			recordRuntimeEvent(module, PAUSED, this.storage.id, result.lease.stopId,
+				(uint)result.stopReason, default, result.function, default);
+		}
+		else
+		{
+			WirRuntimeEventKind eventKind = result.runtime.trapped ? TRAPPED : COMPLETED;
+			recordRuntimeEvent(module, eventKind, this.storage.id, default,
+				(uint)result.runtime.stopReason, result.runtime.trap, result.runtime.trap.function, default);
+		}
+		return result;
 	}
 
 	/// Requests a cooperative pause at the next interpreter safe point.
@@ -858,6 +1004,40 @@ internal uint getRuntimeInspectionExecutionId(WirExecutionStorage* storage) =>
 internal WirRuntimeModule* getRuntimeInspectionModule(WirExecutionStorage* storage) =>
 	storage == null ? null : &storage.module.runtimeModule[0];
 
+internal WirRuntimeModule* getRuntimeInspectionVersionModule(
+	WirExecutionStorage* storage,
+	WirFunctionId function,
+	WirRuntimeFunctionVersionId version)
+{
+	WirRuntimeModule* stableModule = getRuntimeInspectionModule(storage);
+	if (storage == null)
+		return stableModule;
+	for (uint index = 0; index < storage.debug.frameCount; index++)
+	{
+		WirRuntimeExecutionFrame frame = storage.debug.frames[index];
+		if (frame.function.id.raw() == function.raw() && frame.version.id == version)
+			return getRuntimeFunctionVersionModule(stableModule, frame.version);
+	}
+	return stableModule;
+}
+
+internal WirRuntimeModuleGenerationId getRuntimeInspectionVersionGeneration(
+	WirExecutionStorage* storage,
+	WirFunctionId function,
+	WirRuntimeFunctionVersionId version)
+{
+	WirRuntimeModule* stableModule = getRuntimeInspectionModule(storage);
+	if (storage == null)
+		return stableModule == null ? (WirRuntimeModuleGenerationId)0 : stableModule.generationId;
+	for (uint index = 0; index < storage.debug.frameCount; index++)
+	{
+		WirRuntimeExecutionFrame frame = storage.debug.frames[index];
+		if (frame.function.id.raw() == function.raw() && frame.version.id == version)
+			return frame.version.generation;
+	}
+	return stableModule == null ? (WirRuntimeModuleGenerationId)0 : stableModule.generationId;
+}
+
 internal uint getRuntimeInspectionFrameCount(WirExecutionStorage* storage) =>
 	storage == null ? 0 : storage.debug.frameCount;
 
@@ -865,19 +1045,19 @@ internal bool readRuntimeInspectionFrame(
 	WirExecutionStorage* storage,
 	uint logicalFrame,
 	out WirFunctionId function,
-	out WirFunctionId version,
+	out WirRuntimeFunctionVersionId version,
 	out uint pc,
 	out byte registerCount)
 {
 	function = (WirFunctionId)0;
-	version = (WirFunctionId)0;
+	version = (WirRuntimeFunctionVersionId)0;
 	pc = 0;
 	registerCount = 0;
 	if (storage == null || logicalFrame >= storage.debug.frameCount)
 		return false;
 	WirRuntimeExecutionFrame frame = storage.debug.frames[storage.debug.frameCount - logicalFrame - 1];
 	function = frame.function.id;
-	version = frame.function.currentId;
+	version = frame.version.id;
 	pc = frame.pc;
 	registerCount = frame.function.registerCount;
 	return true;
