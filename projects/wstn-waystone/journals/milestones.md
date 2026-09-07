@@ -6,7 +6,7 @@
 | B3 gate | `d5220e1` | Immutable target catalogs, extension vocabulary, target binding, materialization, and combined Waystone library | macOS, Windows, Linux |
 | B4 gate | `eebaaa9` | Persistent interpreter/runtime and complete released WIRS command workflow | macOS, Windows, Linux |
 | B6.11 | `9e18465` | Cooperative cancellation; instruction, allocation, and frame limits; optional deadline polling | macOS, Windows, Linux |
-| B6.12 | `Beta-Stage: B6.12` | Exact breakpoints and stepping, cooperative pause, reload resolution, and stop-scoped leases | macOS, Windows, Linux |
+| B6.12 | `aad5087` | Exact breakpoints and stepping, cooperative pause, reload resolution, and stop-scoped leases | macOS, Windows, Linux |
 
 Canonical plan checkboxes and commits carrying `Beta-Stage` trailers remain the
 authoritative stage-completion record.
