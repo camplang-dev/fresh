@@ -26,6 +26,11 @@ allocation, and frame limits, plus an optional host deadline probe. These are
 request-control facilities, not hostile-code isolation; see
 [`../../docs/runtime/execution-control.md`](../../docs/runtime/execution-control.md).
 
+`WirExecution` also supports exact source, instruction, and function
+breakpoints; cooperative pause; and step-in, step-over, and step-out. Paused
+views are guarded by stop leases. See
+[`../../docs/runtime/debugging.md`](../../docs/runtime/debugging.md).
+
 Native imports can be dispatched through an immutable target context. The
 marshalling shapes, stable failures, callback behavior, and the explicit warning
 that native calls run with host-process authority are documented in

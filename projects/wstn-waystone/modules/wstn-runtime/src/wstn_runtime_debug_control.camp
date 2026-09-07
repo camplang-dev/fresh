@@ -1,0 +1,571 @@
+namespace Wstn;
+
+/// Specifies the maximum breakpoints retained by one debugger execution.
+public inline uint WIR_RUNTIME_MAX_BREAKPOINT_COUNT = 64;
+
+inline nuint WIR_DEBUG_STATE_IDLE = 0;
+internal inline nuint WIR_DEBUG_STATE_RUNNING = 1;
+internal inline nuint WIR_DEBUG_STATE_PAUSED = 2;
+inline nuint WIR_DEBUG_STATE_COMPLETED = 3;
+
+/// Identifies one debugger breakpoint within an execution.
+public newtype WirRuntimeBreakpointId: uint;
+
+/// Identifies one paused stop within an execution.
+public newtype WirRuntimeStopId: uint;
+
+/// Selects how a debugger breakpoint is resolved.
+public enum WirRuntimeBreakpointKind: byte
+{
+	SOURCE,
+	INSTRUCTION,
+	FUNCTION,
+}
+
+/// Reports whether a debugger breakpoint has an executable location.
+public enum WirRuntimeBreakpointStatus: byte
+{
+	PENDING,
+	BOUND,
+	UNBOUND,
+	LIMIT_REACHED,
+}
+
+/// Describes one debugger breakpoint and its current resolution.
+/// @remarks Source breakpoints bind only to exact active mappings. A source
+/// absent from the current module remains [PENDING]; a known source line with
+/// no executable mapping is [UNBOUND].
+public struct WirRuntimeBreakpoint
+{
+	WirRuntimeBreakpointId id;
+	WirRuntimeBreakpointKind kind;
+	WirRuntimeBreakpointStatus status;
+	WirSourceFileId sourceFile;
+	uint line;
+	uint column;
+	WirFunctionId function;
+	uint pc;
+}
+
+/// Reports whether a debugger command was accepted.
+public enum WirRuntimeDebugStatus: byte
+{
+	OK,
+	CLOSED,
+	INVALID_MODULE,
+	ALLOCATION_FAILED,
+	REFERENCE_LIMIT,
+	NOT_PAUSED,
+	ALREADY_RUNNING,
+}
+
+/// Classifies why a debugger execution stopped.
+public enum WirRuntimeDebugStopReason: byte
+{
+	NONE = 0,
+	BREAKPOINT = 1,
+	STEP = 2,
+	TRAP = 3,
+	RETURNED = 4,
+	PAUSE_REQUEST = 5,
+	STEP_IN = 6,
+	STEP_OVER = 7,
+	STEP_OUT = 8,
+	CANCELLED = 9,
+	DEADLINE_EXCEEDED = 10,
+	INSTRUCTION_LIMIT = 11,
+	ALLOCATION_LIMIT = 12,
+	FRAME_LIMIT = 13,
+}
+
+/// Selects the legacy one-shot debugger behavior.
+public struct WirRuntimeDebugOptions
+{
+	bool step;
+	WirFunctionId breakpointFunction;
+	uint breakpointPc;
+	bool hasBreakpoint;
+}
+
+/// Identifies one stop-scoped view generation.
+/// @remarks The lease is valid only while its execution remains paused at this
+/// stop. Continue, stepping, reload, completion, and close invalidate it.
+public struct WirRuntimeStopLease
+{
+	uint executionId;
+	WirRuntimeStopId stopId;
+
+	/// Reports whether this value identifies a debugger stop.
+	public bool getValid() => this.executionId != 0 && (uint)this.stopId != 0;
+}
+
+/// Describes the result of one debugger start, continue, or step command.
+/// @remarks A paused result carries a stop lease and exact pre-instruction
+/// location. Terminal runtime outcomes use one corresponding debugger stop
+/// reason and carry no valid lease.
+public struct WirRuntimeDebugResult
+{
+	WirRuntimeDebugStatus status;
+	WirRuntimeDebugStopReason stopReason;
+	WirRuntimeResult runtime;
+	WirRuntimeStopLease lease;
+	WirSourceFileId sourceFile;
+	WirFunctionId function;
+	uint pc;
+	uint line;
+	uint column;
+	uint frameDepth;
+
+	/// Reports whether execution returned normally.
+	public bool succeeded() => this.status == OK
+		&& this.stopReason == RETURNED
+		&& this.runtime.succeeded();
+
+	/// Reports whether execution is paused with a current stop lease.
+	public bool getPaused() => this.status == OK && this.lease.getValid();
+}
+
+internal enum WirRuntimeStepMode: byte
+{
+	NONE,
+	IN,
+	OVER,
+	OUT,
+}
+
+internal struct WirRuntimeDebugController
+{
+	fixed WirRuntimeBreakpoint[WIR_RUNTIME_MAX_BREAKPOINT_COUNT] breakpoints;
+	uint breakpointCount;
+	uint nextBreakpointId;
+	WirRuntimeExecutionFrame[] frames;
+	uint frameCount;
+	uint frameLimit;
+	long finalValue;
+	WirRuntimeResult runtimeResult;
+	nuint runState;
+	nuint pauseRequested;
+	uint stopGeneration;
+	WirRuntimeDebugStopReason stopReason;
+	WirSourceFileId stoppedSourceFile;
+	WirFunctionId stoppedFunction;
+	uint stoppedPc;
+	uint stoppedLine;
+	uint stoppedColumn;
+	uint stoppedFrameDepth;
+	WirRuntimeStepMode stepMode;
+	uint stepDepth;
+	bool skipCurrent;
+	WirFunctionId skipFunction;
+	uint skipPc;
+	uint skipDepth;
+}
+
+internal void initializeRuntimeDebugController(WirRuntimeDebugController* controller)
+{
+	*controller = default;
+	controller.nextBreakpointId = 1;
+}
+
+internal void disposeRuntimeDebugController(
+	WirRuntimeDebugController* controller,
+	within allocator)
+{
+	delete controller.frames;
+	controller.frames = default;
+	controller.frameCount = 0;
+	nuint state = readRuntimeDebugState(controller);
+	atomicCompareExchange(
+		&controller.runState,
+		state,
+		WIR_DEBUG_STATE_IDLE);
+	controller.pauseRequested = 0;
+	controller.stopGeneration++;
+}
+
+internal bool resetRuntimeDebugController(
+	WirRuntimeDebugController* controller,
+	within allocator)
+{
+	if (readRuntimeDebugState(controller) == WIR_DEBUG_STATE_RUNNING)
+		return false;
+	disposeRuntimeDebugController(controller);
+	controller.runtimeResult = default;
+	controller.stopReason = NONE;
+	controller.skipCurrent = false;
+	controller.stepMode = NONE;
+	return true;
+}
+
+internal nuint readRuntimeDebugState(WirRuntimeDebugController* controller) =>
+	atomicCompareExchange(&controller.runState, 0, 0);
+
+internal bool prepareRuntimeDebugStart(
+	WirRuntimeDebugController* controller,
+	within allocator)
+{
+	nuint state = readRuntimeDebugState(controller);
+	if (state == WIR_DEBUG_STATE_RUNNING || state == WIR_DEBUG_STATE_PAUSED)
+		return false;
+	delete controller.frames;
+	controller.frames = default;
+	controller.frameCount = 0;
+	controller.frameLimit = 0;
+	controller.finalValue = 0;
+	controller.runtimeResult = default;
+	controller.pauseRequested = 0;
+	controller.stopReason = NONE;
+	controller.stoppedSourceFile = (WirSourceFileId)0;
+	controller.stoppedFunction = (WirFunctionId)0;
+	controller.stoppedPc = 0;
+	controller.stoppedLine = 0;
+	controller.stoppedColumn = 0;
+	controller.stoppedFrameDepth = 0;
+	controller.stepMode = NONE;
+	controller.skipCurrent = false;
+	return atomicCompareExchange(
+		&controller.runState,
+		state,
+		WIR_DEBUG_STATE_RUNNING) == state;
+}
+
+internal bool prepareRuntimeDebugResume(
+	WirRuntimeDebugController* controller,
+	WirRuntimeStepMode mode)
+{
+	controller.pauseRequested = 0;
+	controller.stepMode = mode;
+	controller.stepDepth = controller.frameCount;
+	controller.skipCurrent = true;
+	controller.skipFunction = controller.stoppedFunction;
+	controller.skipPc = controller.stoppedPc;
+	controller.skipDepth = controller.stoppedFrameDepth;
+	controller.stopReason = NONE;
+	return atomicCompareExchange(
+		&controller.runState,
+		WIR_DEBUG_STATE_PAUSED,
+		WIR_DEBUG_STATE_RUNNING) == WIR_DEBUG_STATE_PAUSED;
+}
+
+internal void completeRuntimeDebugController(
+	WirRuntimeDebugController* controller,
+	WirRuntimeDebugStopReason reason)
+{
+	controller.stopReason = reason;
+	controller.stepMode = NONE;
+	controller.skipCurrent = false;
+	atomicCompareExchange(&controller.pauseRequested, 1, 0);
+	atomicCompareExchange(
+		&controller.runState,
+		WIR_DEBUG_STATE_RUNNING,
+		WIR_DEBUG_STATE_COMPLETED);
+}
+
+internal bool shouldStopRuntimeDebugController(
+	WirRuntimeDebugController* controller,
+	WirRuntimeModule* module,
+	WirFunctionId function,
+	uint pc,
+	uint frameDepth)
+{
+	if (atomicCompareExchange(&controller.pauseRequested, 1, 0) == 1)
+	{
+		recordRuntimeDebugStop(
+			controller,
+			module,
+			PAUSE_REQUEST,
+			function,
+			pc,
+			frameDepth);
+		return true;
+	}
+
+	if (controller.skipCurrent
+		&& controller.skipFunction.raw() == function.raw()
+		&& controller.skipPc == pc
+		&& controller.skipDepth == frameDepth)
+	{
+		controller.skipCurrent = false;
+		return false;
+	}
+	controller.skipCurrent = false;
+
+	for (uint index = 0; index < controller.breakpointCount; index++)
+	{
+		WirRuntimeBreakpoint breakpoint = controller.breakpoints[index];
+		if (breakpoint.status == BOUND
+			&& breakpoint.function.raw() == function.raw()
+			&& breakpoint.pc == pc)
+		{
+			recordRuntimeDebugStop(
+				controller,
+				module,
+				BREAKPOINT,
+				function,
+				pc,
+				frameDepth);
+			return true;
+		}
+	}
+
+	bool step = controller.stepMode == IN
+		|| (controller.stepMode == OVER && frameDepth <= controller.stepDepth)
+		|| (controller.stepMode == OUT && frameDepth < controller.stepDepth);
+	if (!step)
+		return false;
+	WirRuntimeDebugStopReason reason = controller.stepMode == IN
+		? STEP_IN
+		: controller.stepMode == OVER ? STEP_OVER : STEP_OUT;
+	recordRuntimeDebugStop(controller, module, reason, function, pc, frameDepth);
+	return true;
+}
+
+void recordRuntimeDebugStop(
+	WirRuntimeDebugController* controller,
+	WirRuntimeModule* module,
+	WirRuntimeDebugStopReason reason,
+	WirFunctionId function,
+	uint pc,
+	uint frameDepth)
+{
+	controller.stopGeneration++;
+	if (controller.stopGeneration == 0)
+		controller.stopGeneration = 1;
+	controller.stopReason = reason;
+	controller.stoppedFunction = function;
+	controller.stoppedPc = pc;
+	controller.stoppedFrameDepth = frameDepth;
+	findRuntimeDebugLocationInModule(
+		module,
+		function,
+		pc,
+		out controller.stoppedSourceFile,
+		out controller.stoppedLine,
+		out controller.stoppedColumn);
+	controller.stepMode = NONE;
+	atomicCompareExchange(
+		&controller.runState,
+		WIR_DEBUG_STATE_RUNNING,
+		WIR_DEBUG_STATE_PAUSED);
+}
+
+internal bool requestRuntimeDebugPause(WirRuntimeDebugController* controller)
+{
+	if (readRuntimeDebugState(controller) != WIR_DEBUG_STATE_RUNNING)
+		return false;
+	if (atomicCompareExchange(&controller.pauseRequested, 0, 1) != 0)
+		return false;
+	if (readRuntimeDebugState(controller) == WIR_DEBUG_STATE_RUNNING)
+		return true;
+	atomicCompareExchange(&controller.pauseRequested, 1, 0);
+	return false;
+}
+
+internal bool getRuntimeDebugPausePending(WirRuntimeDebugController* controller) =>
+	atomicCompareExchange(&controller.pauseRequested, 0, 0) != 0;
+
+internal WirRuntimeStopLease currentRuntimeStopLease(
+	WirRuntimeDebugController* controller,
+	uint executionId)
+{
+	if (readRuntimeDebugState(controller) != WIR_DEBUG_STATE_PAUSED)
+		return default;
+	return { executionId, (WirRuntimeStopId)controller.stopGeneration };
+}
+
+internal bool validateRuntimeStopLease(
+	WirRuntimeDebugController* controller,
+	uint executionId,
+	WirRuntimeStopLease lease)
+{
+	return readRuntimeDebugState(controller) == WIR_DEBUG_STATE_PAUSED
+		&& lease.executionId == executionId
+		&& (uint)lease.stopId == controller.stopGeneration
+		&& lease.getValid();
+}
+
+internal WirRuntimeDebugResult runtimeDebugResult(
+	WirRuntimeDebugController* controller,
+	uint executionId,
+	WirRuntimeDebugStatus status)
+{
+	WirRuntimeDebugResult result = default;
+	result.status = status;
+	result.stopReason = controller.stopReason;
+	result.runtime = controller.runtimeResult;
+	result.lease = currentRuntimeStopLease(controller, executionId);
+	result.sourceFile = controller.stoppedSourceFile;
+	result.function = controller.stoppedFunction;
+	result.pc = controller.stoppedPc;
+	result.line = controller.stoppedLine;
+	result.column = controller.stoppedColumn;
+	result.frameDepth = controller.stoppedFrameDepth;
+	return result;
+}
+
+internal WirRuntimeBreakpoint addRuntimeSourceBreakpoint(
+	WirRuntimeDebugController* controller,
+	WirRuntimeModule* module,
+	WirSourceFileId sourceFile,
+	uint line)
+{
+	WirRuntimeBreakpoint breakpoint = {
+		.kind = SOURCE,
+		.sourceFile = sourceFile,
+		.line = line,
+	};
+	return addRuntimeBreakpoint(controller, module, breakpoint);
+}
+
+internal WirRuntimeBreakpoint addRuntimeInstructionBreakpoint(
+	WirRuntimeDebugController* controller,
+	WirRuntimeModule* module,
+	WirFunctionId function,
+	uint pc)
+{
+	WirRuntimeBreakpoint breakpoint = {
+		.kind = INSTRUCTION,
+		.function = function,
+		.pc = pc,
+	};
+	return addRuntimeBreakpoint(controller, module, breakpoint);
+}
+
+internal WirRuntimeBreakpoint addRuntimeFunctionBreakpoint(
+	WirRuntimeDebugController* controller,
+	WirRuntimeModule* module,
+	WirFunctionId function)
+{
+	WirRuntimeBreakpoint breakpoint = {
+		.kind = FUNCTION,
+		.function = function,
+	};
+	return addRuntimeBreakpoint(controller, module, breakpoint);
+}
+
+WirRuntimeBreakpoint addRuntimeBreakpoint(
+	WirRuntimeDebugController* controller,
+	WirRuntimeModule* module,
+	WirRuntimeBreakpoint breakpoint)
+{
+	if (controller.breakpointCount >= controller.breakpoints.length)
+	{
+		breakpoint.status = LIMIT_REACHED;
+		return breakpoint;
+	}
+	breakpoint.id = (WirRuntimeBreakpointId)controller.nextBreakpointId++;
+	resolveRuntimeBreakpoint(module, &breakpoint);
+	controller.breakpoints[controller.breakpointCount] = breakpoint;
+	controller.breakpointCount++;
+	return breakpoint;
+}
+
+internal bool removeRuntimeBreakpoint(
+	WirRuntimeDebugController* controller,
+	WirRuntimeBreakpointId id)
+{
+	for (uint index = 0; index < controller.breakpointCount; index++)
+	{
+		if ((uint)controller.breakpoints[index].id != (uint)id)
+			continue;
+		for (uint move = index + 1; move < controller.breakpointCount; move++)
+			controller.breakpoints[move - 1] = controller.breakpoints[move];
+		controller.breakpointCount--;
+		return true;
+	}
+	return false;
+}
+
+internal bool getRuntimeBreakpoint(
+	WirRuntimeDebugController* controller,
+	WirRuntimeBreakpointId id,
+	out WirRuntimeBreakpoint breakpoint)
+{
+	for (uint index = 0; index < controller.breakpointCount; index++)
+	{
+		if ((uint)controller.breakpoints[index].id == (uint)id)
+		{
+			breakpoint = controller.breakpoints[index];
+			return true;
+		}
+	}
+	breakpoint = default;
+	return false;
+}
+
+internal void resolveRuntimeBreakpoints(
+	WirRuntimeDebugController* controller,
+	WirRuntimeModule* module)
+{
+	for (uint index = 0; index < controller.breakpointCount; index++)
+		resolveRuntimeBreakpoint(module, &controller.breakpoints[index]);
+}
+
+void resolveRuntimeBreakpoint(
+	WirRuntimeModule* module,
+	WirRuntimeBreakpoint* breakpoint)
+{
+	breakpoint.status = UNBOUND;
+	breakpoint.column = 0;
+	if (breakpoint.kind == FUNCTION || breakpoint.kind == INSTRUCTION)
+	{
+		WirRuntimeFunction function;
+		if (!findRuntimeFunctionInModule(module, breakpoint.function, out function))
+			return;
+		uint pc = breakpoint.kind == FUNCTION ? 0 : breakpoint.pc;
+		if (pc >= function.codeCount)
+			return;
+		breakpoint.pc = pc;
+		breakpoint.status = BOUND;
+		return;
+	}
+
+	bool sourceSeen = false;
+	bool found = false;
+	for (uint index = 0; index < module.debugLineCount; index++)
+	{
+		WirRuntimeDebugLine line = module.debugLines[index];
+		if ((uint)line.sourceFile != (uint)breakpoint.sourceFile)
+			continue;
+		sourceSeen = true;
+		if (line.line != breakpoint.line || !runtimeDebugLineIsExecutable(module, line))
+			continue;
+		if (!found
+			|| line.function.raw() < breakpoint.function.raw()
+			|| (line.function.raw() == breakpoint.function.raw() && line.pc < breakpoint.pc))
+		{
+			breakpoint.function = line.function;
+			breakpoint.pc = line.pc;
+			breakpoint.column = line.column;
+			found = true;
+		}
+	}
+	breakpoint.status = found ? BOUND : sourceSeen ? UNBOUND : PENDING;
+}
+
+bool runtimeDebugLineIsExecutable(
+	WirRuntimeModule* module,
+	WirRuntimeDebugLine line)
+{
+	WirRuntimeFunction function;
+	return findRuntimeFunctionInModule(module, line.function, out function)
+		&& line.pc < function.codeCount;
+}
+
+internal WirRuntimeDebugStopReason runtimeDebugTerminalReason(
+	WirRuntimeResult result)
+{
+	if (result.stopReason == COMPLETED)
+		return RETURNED;
+	if (result.stopReason == CANCELLED)
+		return CANCELLED;
+	if (result.stopReason == DEADLINE_EXCEEDED)
+		return DEADLINE_EXCEEDED;
+	if (result.stopReason == INSTRUCTION_LIMIT)
+		return INSTRUCTION_LIMIT;
+	if (result.stopReason == ALLOCATION_LIMIT)
+		return ALLOCATION_LIMIT;
+	if (result.stopReason == FRAME_LIMIT)
+		return FRAME_LIMIT;
+	return TRAP;
+}

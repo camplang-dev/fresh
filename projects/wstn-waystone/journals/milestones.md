@@ -6,6 +6,7 @@
 | B3 gate | `d5220e1` | Immutable target catalogs, extension vocabulary, target binding, materialization, and combined Waystone library | macOS, Windows, Linux |
 | B4 gate | `eebaaa9` | Persistent interpreter/runtime and complete released WIRS command workflow | macOS, Windows, Linux |
 | B6.11 | `9e18465` | Cooperative cancellation; instruction, allocation, and frame limits; optional deadline polling | macOS, Windows, Linux |
+| B6.12 | `Beta-Stage: B6.12` | Exact breakpoints and stepping, cooperative pause, reload resolution, and stop-scoped leases | macOS, Windows, Linux |
 
 Canonical plan checkboxes and commits carrying `Beta-Stage` trailers remain the
 authoritative stage-completion record.
@@ -16,3 +17,10 @@ On each host, `campc test wstn-runtime.campbuild --filter '*B611*'
 macOS (`clang-macos-x64`), Windows (`msvc-windows-x64`), and WSL Linux
 (`gcc-linux-x64`). The focused suite intentionally excludes the unrelated
 10,000-call persistent-runtime fixture; the complete runtime gate remains B6.15.
+
+B6.12 qualification used bootstrap `d40b4d2c64188694e46079bf735ce5cbe1402551`.
+The complete macOS runtime suite passed 63/63, and the six focused B6.12 Camp
+`@test`s passed on macOS (`clang-macos-x64`), Windows (`msvc-windows-x64`), and
+WSL Linux (`gcc-linux-x64`). The focused set covers exact mapped stops, nested
+and recursive stepping, reload resolution, native-call pause safety, and 1,000
+pause/continue cycles; the macOS `wstn-tool` downstream build also passed.

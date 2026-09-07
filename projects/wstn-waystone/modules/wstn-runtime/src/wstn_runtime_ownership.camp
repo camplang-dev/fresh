@@ -62,22 +62,25 @@ public struct WirRuntimeRetainedViewCreateResult
 	public bool succeeded() => this.status == OK && this.view != null;
 }
 
-/// Identifies a thread borrowed from one execution.
-/// @remarks This value does not retain its execution. Later debugger stages add
-/// stop-generation validation to borrowed views.
+/// Identifies a thread borrowed from one paused execution.
+/// @remarks This value does not retain its execution and expires when its stop
+/// lease expires.
 public struct WirRuntimeThreadView
 {
 	uint executionId;
 	uint threadId;
+	WirRuntimeStopId stopId;
 }
 
-/// Identifies a value borrowed from one execution.
+/// Identifies a value borrowed from one paused execution.
 /// @remarks This value does not retain its execution. Create a
-/// [WirRuntimeRetainedView] only when independent lifetime is required.
+/// [WirRuntimeRetainedView] only when independent lifetime is required. The
+/// borrowed identity expires when its stop lease expires.
 public struct WirRuntimeValueView
 {
 	uint executionId;
 	uint valueId;
+	WirRuntimeStopId stopId;
 }
 
 uint wirRuntimeAuditRoots;
@@ -253,18 +256,24 @@ escaped class WirExecutionStorage
 	uint id;
 	WirRuntimeResult lastResult;
 	bool hasLastResult;
+	WirRuntimeDebugController debug;
 
 	WirExecutionStorage(escaped WirLoadedModuleStorage* module, within this.allocator)
 	{
 		this.referenceCount = 1;
 		this.module = module;
 		this.id = module.runtime.nextExecutionId++;
+		initializeRuntimeDebugController(&this.debug);
 		module.runtime.liveExecutionCount++;
 		wirRuntimeAuditExecutions++;
 	}
 
 	~WirExecutionStorage()
 	{
+		within (this.allocator)
+		{
+			disposeRuntimeDebugController(&this.debug);
+		}
 		this.module.runtime.liveExecutionCount--;
 		wirRuntimeAuditExecutions--;
 		this.module.release();
@@ -590,6 +599,186 @@ public escaped class WirExecution
 		? default
 		: this.storage.lastResult;
 
+	/// Adds a source breakpoint resolved only against an exact active mapping.
+	/// - sourceFile: The WIR source-file identity.
+	/// - line: The exact one-based source line.
+	public WirRuntimeBreakpoint addSourceBreakpoint(
+		WirSourceFileId sourceFile,
+		uint line)
+	{
+		if (this.storage == null)
+			return { .status = UNBOUND };
+		return addRuntimeSourceBreakpoint(
+			&this.storage.debug,
+			&this.storage.module.runtimeModule[0],
+			sourceFile,
+			line);
+	}
+
+	/// Adds a breakpoint at one exact function instruction.
+	/// - function: The function identity in the current module.
+	/// - pc: The zero-based instruction identity within [function].
+	public WirRuntimeBreakpoint addInstructionBreakpoint(
+		WirFunctionId function,
+		uint pc)
+	{
+		if (this.storage == null)
+			return { .status = UNBOUND };
+		return addRuntimeInstructionBreakpoint(
+			&this.storage.debug,
+			&this.storage.module.runtimeModule[0],
+			function,
+			pc);
+	}
+
+	/// Adds a breakpoint at a function's first instruction.
+	/// - function: The function identity in the current module.
+	public WirRuntimeBreakpoint addFunctionBreakpoint(WirFunctionId function)
+	{
+		if (this.storage == null)
+			return { .status = UNBOUND };
+		return addRuntimeFunctionBreakpoint(
+			&this.storage.debug,
+			&this.storage.module.runtimeModule[0],
+			function);
+	}
+
+	/// Removes one breakpoint from this execution.
+	public bool removeBreakpoint(WirRuntimeBreakpointId id) => this.storage != null
+		&& removeRuntimeBreakpoint(&this.storage.debug, id);
+
+	/// Finds one breakpoint and its current resolution.
+	public bool findBreakpoint(
+		WirRuntimeBreakpointId id,
+		out WirRuntimeBreakpoint breakpoint)
+	{
+		if (this.storage == null)
+		{
+			breakpoint = default;
+			return false;
+		}
+		return getRuntimeBreakpoint(&this.storage.debug, id, out breakpoint);
+	}
+
+	/// Starts a debugger execution and runs until its first stop.
+	/// @remarks A stopped execution retains its frames until a continue, step,
+	/// reload, completion, or close operation. [host] is borrowed only for this
+	/// synchronous run segment; pass it again when a later segment needs native
+	/// imports.
+	/// - options: The entry and bounded-execution controls.
+	/// - host: Optional native-import host for this run segment.
+	public WirRuntimeDebugResult startDebug(
+		WirRuntimeOptions options,
+		WirRuntimeHost* host = null)
+	{
+		if (this.storage == null)
+			return { .status = CLOSED };
+		this.storage.module.runtime.callCount++;
+		WirRuntimeDebugStatus status;
+		within (this.storage.allocator)
+		{
+			status = startWirRuntimeDebugExecution(
+				&this.storage.module.runtimeModule[0],
+				&this.storage.debug,
+				options,
+				host);
+		}
+		return runtimeDebugResult(&this.storage.debug, this.storage.id, status);
+	}
+
+	/// Continues a paused execution until its next stop.
+	/// - host: Optional native-import host for this run segment.
+	public WirRuntimeDebugResult continueDebug(WirRuntimeHost* host = null) =>
+		this.resumeDebug(NONE, host);
+
+	/// Executes into the next called function or instruction and pauses.
+	/// - host: Optional native-import host for this run segment.
+	public WirRuntimeDebugResult stepIn(WirRuntimeHost* host = null) =>
+		this.resumeDebug(IN, host);
+
+	/// Executes over calls and pauses in the current frame's next instruction.
+	/// - host: Optional native-import host for this run segment.
+	public WirRuntimeDebugResult stepOver(WirRuntimeHost* host = null) =>
+		this.resumeDebug(OVER, host);
+
+	/// Executes until the current frame returns and pauses in its caller.
+	/// - host: Optional native-import host for this run segment.
+	public WirRuntimeDebugResult stepOut(WirRuntimeHost* host = null) =>
+		this.resumeDebug(OUT, host);
+
+	WirRuntimeDebugResult resumeDebug(
+		WirRuntimeStepMode mode,
+		WirRuntimeHost* host)
+	{
+		if (this.storage == null)
+			return { .status = CLOSED };
+		WirRuntimeDebugStatus status;
+		within (this.storage.allocator)
+		{
+			status = continueWirRuntimeDebugExecution(
+				&this.storage.module.runtimeModule[0],
+				&this.storage.debug,
+				mode,
+				host);
+		}
+		return runtimeDebugResult(&this.storage.debug, this.storage.id, status);
+	}
+
+	/// Requests a cooperative pause at the next interpreter safe point.
+	/// @returns True only when this call publishes a new pending request.
+	public bool requestPause() => this.storage != null
+		&& requestRuntimeDebugPause(&this.storage.debug);
+
+	/// Reports whether a published pause request is awaiting a safe point.
+	public bool getPausePending() => this.storage != null
+		&& getRuntimeDebugPausePending(&this.storage.debug);
+
+	/// Reports whether an interpreter segment is currently running.
+	public bool getDebugRunning() => this.storage != null
+		&& readRuntimeDebugState(&this.storage.debug) == WIR_DEBUG_STATE_RUNNING;
+
+	/// Reports whether this execution is paused at a debugger stop.
+	public bool getDebugPaused() => this.storage != null
+		&& readRuntimeDebugState(&this.storage.debug) == WIR_DEBUG_STATE_PAUSED;
+
+	/// Returns the current stop lease, or an invalid lease while not paused.
+	public WirRuntimeStopLease getStopLease() => this.storage == null
+		? default
+		: currentRuntimeStopLease(&this.storage.debug, this.storage.id);
+
+	/// Reports whether [lease] still identifies this execution's current stop.
+	public bool validateStopLease(WirRuntimeStopLease lease) => this.storage != null
+		&& validateRuntimeStopLease(&this.storage.debug, this.storage.id, lease);
+
+	/// Switches this debugger execution to a separately loaded module.
+	/// @remarks Reload invalidates the current stop and re-resolves every retained
+	/// breakpoint against exact mappings in [module]. It is rejected while an
+	/// execution segment is running.
+	/// - module: The loaded module generation to retain.
+	public WirRuntimeDebugStatus reloadDebugModule(WirLoadedModule* module)
+	{
+		if (this.storage == null)
+			return CLOSED;
+		if (module == null || module.storage == null)
+			return INVALID_MODULE;
+		if (module.storage.runtime != this.storage.module.runtime)
+			return INVALID_MODULE;
+		if (readRuntimeDebugState(&this.storage.debug) == WIR_DEBUG_STATE_RUNNING)
+			return ALREADY_RUNNING;
+		if (!module.storage.tryRetain())
+			return REFERENCE_LIMIT;
+		within (this.storage.allocator)
+		{
+			resetRuntimeDebugController(&this.storage.debug);
+		}
+		this.storage.module.release();
+		this.storage.module = module.storage;
+		resolveRuntimeBreakpoints(
+			&this.storage.debug,
+			&this.storage.module.runtimeModule[0]);
+		return OK;
+	}
+
 	/// Creates a view that may outlive this execution facade.
 	public WirRuntimeRetainedViewCreateResult retainView()
 	{
@@ -613,7 +802,10 @@ public escaped class WirExecution
 	{
 		if (this.storage == null)
 			return default;
-		return { this.storage.id, 1 };
+		WirRuntimeStopLease lease = this.getStopLease();
+		if (!lease.getValid())
+			return default;
+		return { this.storage.id, 1, lease.stopId };
 	}
 
 	/// Returns a borrowed value identity for later stop-scoped inspection.
@@ -622,8 +814,26 @@ public escaped class WirExecution
 	{
 		if (this.storage == null)
 			return default;
-		return { this.storage.id, valueId };
+		WirRuntimeStopLease lease = this.getStopLease();
+		if (!lease.getValid())
+			return default;
+		return { this.storage.id, valueId, lease.stopId };
 	}
+
+	/// Reports whether [view] belongs to the current paused stop.
+	public bool validateThread(WirRuntimeThreadView view) => this.storage != null
+		&& view.threadId == 1
+		&& validateRuntimeStopLease(
+			&this.storage.debug,
+			this.storage.id,
+			{ view.executionId, view.stopId });
+
+	/// Reports whether [view] belongs to the current paused stop.
+	public bool validateValue(WirRuntimeValueView view) => this.storage != null
+		&& validateRuntimeStopLease(
+			&this.storage.debug,
+			this.storage.id,
+			{ view.executionId, view.stopId });
 }
 
 /// Retains execution state for independent inspection ownership.

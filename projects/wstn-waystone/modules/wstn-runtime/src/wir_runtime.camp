@@ -74,15 +74,6 @@ struct WirRuntimeNativeCallbackState
 
 void* activeWirRuntimeNativeCallback;
 
-public enum WirRuntimeDebugStopReason: byte
-{
-	NONE = 0,
-	BREAKPOINT = 1,
-	STEP = 2,
-	TRAP = 3,
-	RETURNED = 4,
-}
-
 public struct WirRuntimeProfile
 {
 	uint executedInstructions;
@@ -90,26 +81,6 @@ public struct WirRuntimeProfile
 	uint callsiteLookups;
 	uint switchLookups;
 	uint debugLineLookups;
-}
-
-public struct WirRuntimeDebugOptions
-{
-	bool step;
-	WirFunctionId breakpointFunction;
-	uint breakpointPc;
-	bool hasBreakpoint;
-}
-
-public struct WirRuntimeDebugResult
-{
-	WirRuntimeDebugStopReason stopReason;
-	WirRuntimeResult runtime;
-	WirFunctionId function;
-	uint pc;
-	uint line;
-	uint column;
-
-	public bool succeeded() => this.stopReason == RETURNED && this.runtime.succeeded();
 }
 
 public struct WirRuntimeFunction
@@ -140,6 +111,7 @@ public struct WirRuntimeDebugLine
 {
 	WirFunctionId function;
 	uint pc;
+	WirSourceFileId sourceFile;
 	uint line;
 	uint column;
 }
@@ -184,7 +156,7 @@ public struct WirRuntimeContext
 	fixed long[256] rodataAddresses;
 }
 
-struct WirRuntimeExecutionFrame
+internal struct WirRuntimeExecutionFrame
 {
 	WirRuntimeFunction function;
 	uint pc;
@@ -440,11 +412,18 @@ public WirRuntimeDebugResult debugWirRuntimeModule(WirRuntimeModule* module, Wir
 	module.breakpointPc = debug.breakpointPc;
 	WirRuntimeResult runtime = runWirRuntimeModule(module, options);
 	WirRuntimeDebugResult result = default;
+	result.status = OK;
 	result.runtime = runtime;
 	result.stopReason = module.stopReason;
 	result.function = module.stoppedFunction;
 	result.pc = module.stoppedPc;
-	findRuntimeDebugLineInModule(module, result.function, result.pc, out result.line, out result.column);
+	findRuntimeDebugLocationInModule(
+		module,
+		result.function,
+		result.pc,
+		out result.sourceFile,
+		out result.line,
+		out result.column);
 	if (!runtime.succeeded() && result.stopReason == NONE)
 		result.stopReason = TRAP;
 	if (runtime.succeeded() && result.stopReason == NONE)
@@ -610,6 +589,131 @@ WirRuntimeResult runWirRuntimeModuleCore(WirRuntimeModule* module, WirRuntimeOpt
 	return result;
 }
 
+internal WirRuntimeDebugStatus startWirRuntimeDebugExecution(
+	WirRuntimeModule* module,
+	WirRuntimeDebugController* debug,
+	WirRuntimeOptions options,
+	WirRuntimeHost* host,
+	within allocator)
+{
+	if (!module.loaded)
+		return INVALID_MODULE;
+	if (module.bound.rodataAddressSpace == PROGRAM
+		&& !module.bound.runtimeSupportsNonFlatPointers)
+		return INVALID_MODULE;
+	if (!prepareRuntimeDebugStart(debug))
+		return ALREADY_RUNNING;
+
+	module.stopReason = NONE;
+	module.stoppedFunction = (WirFunctionId)0;
+	module.stoppedPc = 0;
+	module.stackDepth = 0;
+	uint entry = options.entryFunctionId == 0 ? 1 : options.entryFunctionId;
+	debug.frameLimit = options.maxCallDepth == 0 ? 64 : options.maxCallDepth;
+	if (debug.frameLimit > WIR_RUNTIME_MAX_FRAME_COUNT)
+		debug.frameLimit = WIR_RUNTIME_MAX_FRAME_COUNT;
+	if (debug.frameLimit == 0)
+	{
+		trapRuntime(
+			&debug.runtimeResult,
+			module.image,
+			RUNTIME_FRAME_LIMIT,
+			(WirFunctionId)entry,
+			0);
+		finishRuntimeDebugExecution(module, debug);
+		return OK;
+	}
+
+	debug.frames = new WirRuntimeExecutionFrame[debug.frameLimit];
+	configureRuntimeExecutionControl(&module.context, options);
+	if (!initializeRuntimeExecutionFrame(
+		&debug.frames[0],
+		&module.context,
+		module.image,
+		&module.bound,
+		module,
+		(WirFunctionId)entry,
+		null,
+		0,
+		0,
+		&debug.runtimeResult))
+	{
+		finishRuntimeDebugExecution(module, debug);
+		return OK;
+	}
+	debug.frameCount = 1;
+	resumeWirRuntimeDebugExecution(module, debug, host);
+	return OK;
+}
+
+internal WirRuntimeDebugStatus continueWirRuntimeDebugExecution(
+	WirRuntimeModule* module,
+	WirRuntimeDebugController* debug,
+	WirRuntimeStepMode mode,
+	WirRuntimeHost* host,
+	within allocator)
+{
+	if (!module.loaded)
+		return INVALID_MODULE;
+	if (!prepareRuntimeDebugResume(debug, mode))
+		return readRuntimeDebugState(debug) == WIR_DEBUG_STATE_RUNNING
+			? ALREADY_RUNNING
+			: NOT_PAUSED;
+	resumeWirRuntimeDebugExecution(module, debug, host);
+	return OK;
+}
+
+void resumeWirRuntimeDebugExecution(
+	WirRuntimeModule* module,
+	WirRuntimeDebugController* debug,
+	WirRuntimeHost* host,
+	within allocator)
+{
+	debug.finalValue = resumeRuntimeExecutionFrames(
+		&module.context,
+		module.image,
+		&module.bound,
+		module,
+		host,
+		debug.frames,
+		&debug.frameCount,
+		debug.frameLimit,
+		&debug.runtimeResult,
+		debug);
+	if (readRuntimeDebugState(debug) == WIR_DEBUG_STATE_PAUSED)
+	{
+		debug.runtimeResult.executedInstructions = module.context.executedInstructions;
+		debug.runtimeResult.allocatedBytes = module.context.memoryUsed;
+		debug.runtimeResult.frameDepth = debug.frameCount;
+		return;
+	}
+	debug.runtimeResult.returnValue = debug.finalValue;
+	finishRuntimeDebugExecution(module, debug);
+}
+
+void finishRuntimeDebugExecution(
+	WirRuntimeModule* module,
+	WirRuntimeDebugController* debug,
+	within allocator)
+{
+	finishRuntimeExecutionResult(
+		&module.context,
+		&debug.runtimeResult,
+		module.stackDepth);
+	clearRuntimeExecutionControl(&module.context);
+	WirRuntimeDebugStopReason reason = runtimeDebugTerminalReason(debug.runtimeResult);
+	debug.stoppedSourceFile = (WirSourceFileId)0;
+	debug.stoppedFunction = debug.runtimeResult.trap.function;
+	debug.stoppedPc = debug.runtimeResult.trap.pc;
+	debug.stoppedLine = debug.runtimeResult.trap.line;
+	debug.stoppedColumn = debug.runtimeResult.trap.column;
+	debug.stoppedFrameDepth = debug.runtimeResult.frameDepth;
+	completeRuntimeDebugController(debug, reason);
+	delete debug.frames;
+	debug.frames = default;
+	debug.frameCount = 0;
+}
+
 void initializeRuntimeModule(WirRuntimeModule* module, escaped WirRuntimeModuleStorage* storage, unscoped WirImageView image, WirBoundModule bound, WirDiagnosticList* diagnostics)
 {
 	*module = default;
@@ -675,30 +779,69 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 	}
 
 	uint frameCount = 1;
+	long finalValue = resumeRuntimeExecutionFrames(
+		context,
+		image,
+		module,
+		loaded,
+		host,
+		frames,
+		&frameCount,
+		frameLimit,
+		result,
+		null);
+	delete frames;
+	return finalValue;
+}
+
+long resumeRuntimeExecutionFrames(
+	WirRuntimeContext* context,
+	WirImageView image,
+	WirBoundModule* module,
+	WirRuntimeModule* loaded,
+	WirRuntimeHost* host,
+	WirRuntimeExecutionFrame[] frames,
+	uint* frameCount,
+	uint frameLimit,
+	WirRuntimeResult* result,
+	WirRuntimeDebugController* debug,
+	within allocator)
+{
 	long finalValue = 0;
-	while (frameCount > 0 && !result.trapped)
+	while (*frameCount > 0 && !result.trapped)
 	{
-		context.activeFrameDepth = frameCount;
-		if (context.peakFrameDepth < frameCount)
-			context.peakFrameDepth = frameCount;
-		WirRuntimeExecutionFrame* frame = &frames[frameCount - 1];
+		context.activeFrameDepth = *frameCount;
+		if (context.peakFrameDepth < *frameCount)
+			context.peakFrameDepth = *frameCount;
+		WirRuntimeExecutionFrame* frame = &frames[*frameCount - 1];
 		WirRuntimeFrameTransition transition = default;
-		executeRuntimeFrame(context, image, module, loaded, host, frame, &transition, result);
+		executeRuntimeFrame(
+			context,
+			image,
+			module,
+			loaded,
+			host,
+			frame,
+			&transition,
+			result,
+			debug);
+		if (debug != null && readRuntimeDebugState(debug) == WIR_DEBUG_STATE_PAUSED)
+			break;
 		if (result.trapped)
 		{
-			result.frameDepth = frameCount;
+			result.frameDepth = *frameCount;
 			break;
 		}
 		if (transition.kind == CALL)
 		{
-			if (frameCount >= frameLimit)
+			if (*frameCount >= frameLimit)
 			{
 				trapRuntime(result, image, RUNTIME_FRAME_LIMIT, frame.function.id, frame.pc == 0 ? 0 : frame.pc - 1);
-				result.frameDepth = frameCount;
+				result.frameDepth = *frameCount;
 				break;
 			}
 			if (!initializeRuntimeExecutionFrame(
-				&frames[frameCount],
+				&frames[*frameCount],
 				context,
 				image,
 				module,
@@ -709,15 +852,15 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 				transition.returnRegister,
 				result))
 				break;
-			frameCount++;
+			(*frameCount)++;
 			continue;
 		}
 		if (transition.kind == LONGJMP)
 		{
 			bool resumed = false;
-			while (frameCount > 0)
+			while (*frameCount > 0)
 			{
-				WirRuntimeExecutionFrame* candidate = &frames[frameCount - 1];
+				WirRuntimeExecutionFrame* candidate = &frames[*frameCount - 1];
 				if (resumeRuntimeLongjmpInFrame(
 					result,
 					candidate.function.id,
@@ -729,7 +872,7 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 					break;
 				}
 				popRuntimeFrame(loaded);
-				frameCount--;
+				(*frameCount)--;
 			}
 			if (!resumed)
 				trapRuntime(result, image, RUNTIME_TRAP, frame.function.id, frame.pc);
@@ -744,18 +887,17 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		byte returnRegister = frame.returnRegister;
 		long returnValue = transition.returnValue;
 		popRuntimeFrame(loaded);
-		frameCount--;
-		if (frameCount == 0)
+		(*frameCount)--;
+		if (*frameCount == 0)
 		{
 			finalValue = returnValue;
 			break;
 		}
-		WirRuntimeExecutionFrame* caller = &frames[frameCount - 1];
+		WirRuntimeExecutionFrame* caller = &frames[*frameCount - 1];
 		caller.registers[returnRegister] = returnValue;
 		caller.floatRegisters[returnRegister] = runtimeBitsToDouble((ulong)returnValue);
 		caller.registerInitialized[returnRegister] = true;
 	}
-	delete frames;
 	return finalValue;
 }
 
@@ -806,6 +948,7 @@ long executeRuntimeFrame(
 	WirRuntimeExecutionFrame* frame,
 	WirRuntimeFrameTransition* transition,
 	WirRuntimeResult* result,
+	WirRuntimeDebugController* debug,
 	within allocator)
 {
 	WirRuntimeFunction function = frame.function;
@@ -832,6 +975,16 @@ long executeRuntimeFrame(
 		context.activeFunction = function.id;
 		context.activePc = pc;
 		if (shouldStopRuntimeExecution(context, result, function.id, pc))
+		{
+			frame.pc = pc;
+			return 0;
+		}
+		if (debug != null && shouldStopRuntimeDebugController(
+			debug,
+			loaded,
+			function.id,
+			pc,
+			context.activeFrameDepth))
 		{
 			frame.pc = pc;
 			return 0;
@@ -2976,7 +3129,13 @@ void loadRuntimeDebugLineCache(WirRuntimeModule* module, WirDiagnosticList* diag
 			return;
 		}
 		nuint offset = i * WIR_DEBUG_LINE_RECORD_SIZE;
-		module.debugLines[module.debugLineCount] = { (WirFunctionId)readRuntimeU32(bytes, offset), readRuntimeU32(bytes, offset + 4), readRuntimeU32(bytes, offset + 12), readRuntimeU32(bytes, offset + 16) };
+		module.debugLines[module.debugLineCount] = {
+			(WirFunctionId)readRuntimeU32(bytes, offset),
+			readRuntimeU32(bytes, offset + 4),
+			(WirSourceFileId)readRuntimeU32(bytes, offset + 8),
+			readRuntimeU32(bytes, offset + 12),
+			readRuntimeU32(bytes, offset + 16),
+		};
 		module.debugLineCount++;
 	}
 }
@@ -2988,7 +3147,7 @@ bool findRuntimeFunctionForExecution(WirImageView image, WirRuntimeModule* modul
 	return findRuntimeFunction(image, id, out function);
 }
 
-bool findRuntimeFunctionInModule(WirRuntimeModule* module, WirFunctionId id, out WirRuntimeFunction function)
+internal bool findRuntimeFunctionInModule(WirRuntimeModule* module, WirFunctionId id, out WirRuntimeFunction function)
 {
 	function = default;
 	module.profile.functionLookups++;
@@ -3042,16 +3201,40 @@ int findSwitchBranchForExecution(WirImageView image, WirRuntimeModule* module, W
 
 bool findRuntimeDebugLineInModule(WirRuntimeModule* module, WirFunctionId function, uint pc, out uint line, out uint column)
 {
+	WirSourceFileId sourceFile;
+	return findRuntimeDebugLocationInModule(
+		module,
+		function,
+		pc,
+		out sourceFile,
+		out line,
+		out column);
+}
+
+internal bool findRuntimeDebugLocationInModule(
+	WirRuntimeModule* module,
+	WirFunctionId function,
+	uint pc,
+	out WirSourceFileId sourceFile,
+	out uint line,
+	out uint column)
+{
+	sourceFile = (WirSourceFileId)0;
 	line = 0;
 	column = 0;
 	module.profile.debugLineLookups++;
 	bool found = false;
+	uint bestPc = 0;
 	for (uint i = 0; i < module.debugLineCount; i++)
 	{
-		if (module.debugLines[i].function.raw() == function.raw() && module.debugLines[i].pc <= pc)
+		if (module.debugLines[i].function.raw() == function.raw()
+			&& module.debugLines[i].pc <= pc
+			&& (!found || module.debugLines[i].pc >= bestPc))
 		{
+			sourceFile = module.debugLines[i].sourceFile;
 			line = module.debugLines[i].line;
 			column = module.debugLines[i].column;
+			bestPc = module.debugLines[i].pc;
 			found = true;
 		}
 	}
