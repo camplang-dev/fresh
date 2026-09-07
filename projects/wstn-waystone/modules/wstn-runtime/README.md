@@ -31,6 +31,20 @@ breakpoints; cooperative pause; and step-in, step-over, and step-out. Paused
 views are guarded by stop leases. See
 [`../../docs/runtime/debugging.md`](../../docs/runtime/debugging.md).
 
+One loaded module has one mutable interpreter context, so only one call or
+debugger run segment owns it at a time. A competing call or replacement returns
+its structured busy outcome; a paused debugger frame is not a running segment.
+
+```text
+execution facade -> execution storage -> loaded module -> runtime instance
+                                              ^
+stable slot / active frame -> immutable version -> generation owner -> candidate module
+```
+
+`WIR_RUNTIME_IMPLEMENTATION_VERSION` identifies this interpreter contract for
+embedder reports. It is intentionally separate from WIR container and target
+extension ABI versions.
+
 Native imports can be dispatched through an immutable target context. The
 marshalling shapes, stable failures, callback behavior, and the explicit warning
 that native calls run with host-process authority are documented in

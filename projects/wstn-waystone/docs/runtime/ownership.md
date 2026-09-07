@@ -22,6 +22,17 @@ Retaining edges only point toward a parent:
 retained view -> execution -> loaded module -> runtime generation
 ```
 
+Compatible replacement adds one acyclic retained edge for each changed
+generation:
+
+```text
+stable slot / active frame -> immutable function version -> generation owner -> candidate module storage
+```
+
+All changed slots and active frames retain the same generation owner. Closing a
+candidate facade therefore cannot invalidate an old frame, and a module with
+many changed functions does not retain candidate storage once per slot.
+
 There are no owning back edges, so a public ownership cycle cannot be formed.
 `share()` is used only when consumers require independent module ownership.
 
@@ -47,3 +58,6 @@ The retained-cache estimate consists of the owned image and v1 four-megabyte
 runtime arena per module. Repeated calls do not reload, reverify, rebind, or
 allocate another arena. `WirRuntimeOwnershipSnapshot` exposes cumulative load
 and call counts, live descendants, and the retained-cache estimate.
+
+`WIR_RUNTIME_IMPLEMENTATION_VERSION` identifies the persistent interpreter
+contract used for a report. It is not a WIR container or target ABI version.

@@ -22,6 +22,13 @@ its original function version, instruction bytes, and source mapping. When that
 frame later performs a direct WIR call, the callee resolves its stable slot and
 therefore may enter the newer generation.
 
+The interpreter has one mutable execution context. Calls and debugger run
+segments acquire that single owner before touching it; a second run and a
+replacement request receive their structured busy result. Replacement acquires
+its transaction owner before compatibility preflight and retains it through
+commit or rejection, so its checked slot snapshot cannot be invalidated by a
+second replacement.
+
 The candidate is fully checked before a slot changes. A replacement requires
 identical selected target and materialization facts, bound type/field layouts,
 global contracts and initializers, rodata, imports, exports, function set, and
@@ -40,8 +47,9 @@ compatible replacement.
 ## Event retrieval
 
 Each loaded module retains a fixed ring of 256 `WirRuntimeEvent` records. Events
-identify the module, generation, function/version when available, execution
-thread identity, stop/trap reason, and a WIR code location. The current event
+ identify the module, generation, function/version when available, execution
+thread identity, typed execution and debugger reasons, trap data, and a WIR
+code location. The current event
 kinds cover execution start, normal completion, traps, cancellation/resource
 stops, successful replacement, and rejected replacement.
 
@@ -55,6 +63,12 @@ When the ring is full, Waystone replaces the oldest event and increments the
 dropped-event count. Event IDs never wrap: after the 32-bit ID space is
 exhausted, the event stream becomes saturated and further omitted events are
 counted explicitly.
+
+Event records are copied under the runtime's event-access transition, so a
+reader never receives a partially written record. Provenance comes from the
+immutable function version entered by the event's execution, never from a later
+lookup of the current stable slot. This preserves old generation/source identity
+across a successful replacement.
 
 ## Lifetime
 

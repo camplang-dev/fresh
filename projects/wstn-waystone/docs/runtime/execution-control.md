@@ -18,7 +18,8 @@ security boundary for hostile WIR or native code.
 
 Every call returns `WirRuntimeResult`. `stopReason` distinguishes normal
 completion, cancellation, deadline expiry, instruction/allocation/frame limits,
-and ordinary interpreter traps. A stopped result also retains its instruction
+ordinary interpreter traps, and `BUSY` when another segment owns the loaded
+module's single mutable interpreter context. A stopped result also retains its instruction
 count, allocated-byte count, active frame depth, and function/instruction
 location in `trap`; callers can inspect those fields without re-running the
 module.

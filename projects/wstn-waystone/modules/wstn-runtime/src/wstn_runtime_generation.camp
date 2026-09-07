@@ -1,5 +1,9 @@
 namespace Wstn;
 
+/// Identifies the behavior contract of this persistent interpreter runtime.
+/// @remarks This is separate from WIR container and target-extension ABI versions.
+public inline uint WIR_RUNTIME_IMPLEMENTATION_VERSION = 1;
+
 /// Identifies one loaded runtime module for its complete lifetime.
 public newtype WirRuntimeModuleId: uint;
 
@@ -15,9 +19,71 @@ internal struct WirRuntimeFunctionVersion
 	WirRuntimeModuleGenerationId generation;
 	WirFunctionId function;
 	WirRuntimeFunction definition;
-	// A null source denotes the module that owns the stable slot. A non-null
-	// source is retained by the slot or an active frame before it is observed.
-	escaped WirLoadedModuleStorage* source;
+	// A null source denotes the original module. Replacement versions retain a
+	// shared generation owner, never one full candidate-module retain per slot.
+	escaped WirRuntimeGenerationStorage* source;
+}
+
+internal escaped class WirRuntimeGenerationStorage
+{
+	nuint referenceCount;
+	WirLoadedModuleStorage* module;
+
+	WirRuntimeGenerationStorage(escaped WirLoadedModuleStorage* module, within this.allocator)
+	{
+		this.referenceCount = 1;
+		this.module = null;
+		if (module == null || !module.tryRetain())
+			this.referenceCount = 0;
+		else
+			this.module = module;
+	}
+
+	~WirRuntimeGenerationStorage()
+	{
+		if (this.module != null)
+			this.module.release();
+	}
+
+	internal bool tryRetain()
+	{
+		nuint observed = this.referenceCount;
+		while (observed != 0)
+		{
+			if (observed == nuint.MAX)
+				return false;
+			nuint actual = atomicCompareExchange(&this.referenceCount, observed, observed + 1);
+			if (actual == observed)
+				return true;
+			observed = actual;
+		}
+		return false;
+	}
+
+	internal bool getValid() => this.module != null && this.referenceCount != 0;
+
+	internal void release()
+	{
+		nuint observed = this.referenceCount;
+		while (observed != 0)
+		{
+			nuint replacement = observed - 1;
+			if (atomicCompareExchange(&this.referenceCount, observed, replacement) == observed)
+			{
+				if (replacement == 0)
+					within (this.allocator) delete this;
+				return;
+			}
+			observed = this.referenceCount;
+		}
+	}
+}
+
+internal WirRuntimeGenerationStorage* createRuntimeGenerationStorage(
+	escaped WirLoadedModuleStorage* module,
+	within allocator)
+{
+	return new WirRuntimeGenerationStorage(module);
 }
 
 internal struct WirRuntimeFunctionSlot
@@ -78,23 +144,12 @@ internal bool tryBeginRuntimeExecutionSegment(WirRuntimeModule* module)
 {
 	if (module == null)
 		return false;
-	while (true)
-	{
-		if (atomicCompareExchange(&module.replacementWriter, 0, 0) != 0)
-			return false;
-		nuint observed = module.activeExecutionSegments;
-		if (observed == nuint.MAX)
-			return false;
-		if (atomicCompareExchange(
-			&module.activeExecutionSegments,
-			observed,
-			observed + 1) != observed)
-			continue;
-		if (atomicCompareExchange(&module.replacementWriter, 0, 0) == 0)
-			return true;
-		endRuntimeExecutionSegment(module);
+	if (atomicCompareExchange(&module.replacementWriter, 0, 0) != 0
+		|| atomicCompareExchange(&module.executionOwner, 0, 1) != 0)
 		return false;
-	}
+	if (atomicCompareExchange(&module.replacementWriter, 0, 0) == 0)
+		return true;
+	atomicCompareExchange(&module.executionOwner, 1, 0);
 	return false;
 }
 
@@ -102,25 +157,14 @@ internal void endRuntimeExecutionSegment(WirRuntimeModule* module)
 {
 	if (module == null)
 		return;
-	while (true)
-	{
-		nuint observed = module.activeExecutionSegments;
-		if (observed == 0)
-			return;
-		if (atomicCompareExchange(
-			&module.activeExecutionSegments,
-			observed,
-			observed - 1) == observed)
-			return;
-	}
+	atomicCompareExchange(&module.executionOwner, 1, 0);
 }
 
 internal bool tryBeginRuntimeReplacement(WirRuntimeModule* module)
 {
-	if (module == null
-		|| atomicCompareExchange(&module.replacementWriter, 0, 1) != 0)
+	if (module == null || atomicCompareExchange(&module.replacementWriter, 0, 1) != 0)
 		return false;
-	if (atomicCompareExchange(&module.activeExecutionSegments, 0, 0) == 0)
+	if (atomicCompareExchange(&module.executionOwner, 0, 0) == 0)
 		return true;
 	atomicCompareExchange(&module.replacementWriter, 1, 0);
 	return false;
@@ -136,6 +180,7 @@ internal WirRuntimeResult busyRuntimeExecutionResult()
 {
 	WirRuntimeResult result = default;
 	result.trapped = true;
+	result.stopReason = BUSY;
 	result.trap.code = RUNTIME_TRAP;
 	return result;
 }
@@ -173,5 +218,5 @@ internal WirRuntimeModule* getRuntimeFunctionVersionModule(
 {
 	if (version.source == null)
 		return stableModule;
-	return getLoadedRuntimeModule(version.source);
+	return getLoadedRuntimeModule(version.source.module);
 }

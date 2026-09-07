@@ -38,6 +38,7 @@ waystone metadata-json [--set ID] [--table ID] [--expand]
 	                   [--max-bytes N]
                        [-o FILE] INPUT.wir
 waystone run [--entry FUNCTION] [--target host] INPUT.wir
+waystone debug [--entry FUNCTION] [--target host] INPUT.wir
 waystone package-exe -o FILE INPUT.wir
 waystone package-lib -o FILE INPUT.wir
 waystone targets [--extension FILE]
@@ -57,3 +58,11 @@ Target listing and inspection use the stable version-1 line formats defined in
 `target-materialization.md`. Materialized images are explicitly nonportable and
 carry machine-queryable provenance and fingerprints. `materialize` follows the
 same atomic no-clobber rule as the other file-producing commands.
+
+`debug` is the deliberately small debugger frontend: it loads and verifies the
+image, creates one debugger execution, and runs it to its deterministic terminal
+result or first configured stop. It reports the numeric stop reason, function
+and instruction, source-file identity with line and column, and a trap code when
+one occurred. The callable result retains the same debugger data. This is not an
+interactive production debugger: native imports cannot be paused while
+executing, and WIR execution is not sandboxed.

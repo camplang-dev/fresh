@@ -55,7 +55,7 @@ public struct WirRuntimeReplacementResult
 	public bool getSucceeded() => this.status == OK || this.status == NO_CHANGE;
 }
 
-internal void appendRuntimeReplacementIssue(
+void appendRuntimeReplacementIssue(
 	WirRuntimeReplacementResult* result,
 	WirRuntimeReplacementIssue[] issues,
 	WirRuntimeReplacementIssueKind kind,
@@ -156,6 +156,71 @@ bool runtimeReplacementFunctionSetMatches(
 	{
 		WirRuntimeFunction ignored;
 		if (!findRuntimeFunctionInModule(right, left.functions[index].id, out ignored))
+			return false;
+	}
+	return true;
+}
+
+bool runtimeReplacementFunctionMatches(
+	WirRuntimeModule* current,
+	WirRuntimeModule* candidate,
+	WirRuntimeFunction previous,
+	WirRuntimeFunction replacement)
+{
+	if (previous.registerCount != replacement.registerCount
+		|| previous.codeCount != replacement.codeCount)
+		return false;
+	WirSectionView currentCode;
+	WirSectionView candidateCode;
+	if (!current.image.findSection(CODE, out currentCode)
+		|| !candidate.image.findSection(CODE, out candidateCode))
+		return false;
+	WirCodeView currentView = current.image.codeView(currentCode);
+	WirCodeView candidateView = candidate.image.codeView(candidateCode);
+	for (uint pc = 0; pc < previous.codeCount; pc++)
+	{
+		if (currentView.instructionAt(previous.codeFirst + pc)
+			!= candidateView.instructionAt(replacement.codeFirst + pc))
+			return false;
+	}
+	for (uint index = 0; index < current.debugLineCount; index++)
+	{
+		WirRuntimeDebugLine line = current.debugLines[index];
+		if (line.function.raw() != previous.id.raw())
+			continue;
+		bool found = false;
+		for (uint candidateIndex = 0; candidateIndex < candidate.debugLineCount; candidateIndex++)
+		{
+			WirRuntimeDebugLine other = candidate.debugLines[candidateIndex];
+			if (other.function.raw() == line.function.raw() && other.pc == line.pc
+				&& other.sourceFile.raw() == line.sourceFile.raw()
+				&& other.line == line.line && other.column == line.column)
+			{
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			return false;
+	}
+	for (uint candidateIndex = 0; candidateIndex < candidate.debugLineCount; candidateIndex++)
+	{
+		WirRuntimeDebugLine line = candidate.debugLines[candidateIndex];
+		if (line.function.raw() != replacement.id.raw())
+			continue;
+		bool found = false;
+		for (uint currentIndex = 0; currentIndex < current.debugLineCount; currentIndex++)
+		{
+			WirRuntimeDebugLine other = current.debugLines[currentIndex];
+			if (other.function.raw() == line.function.raw() && other.pc == line.pc
+				&& other.sourceFile.raw() == line.sourceFile.raw()
+				&& other.line == line.line && other.column == line.column)
+			{
+				found = true;
+				break;
+			}
+		}
+		if (!found)
 			return false;
 	}
 	return true;
@@ -278,18 +343,19 @@ internal WirRuntimeReplacementResult replaceLoadedRuntimeModule(
 		result.status = INVALID_CANDIDATE;
 		return result;
 	}
+	// Own the entire preflight/commit transaction. The candidate is immutable,
+	// but the stable slots are not, so preflight cannot precede this transition.
+	if (!tryBeginRuntimeReplacement(current))
+	{
+		result.status = BUSY;
+		return result;
+	}
 	if (runtimeReplacementHasIssues(current, candidate, &result, issues))
 	{
 		result.status = RESTART_REQUIRED;
-		recordRuntimeEvent(
-			current,
-			REPLACEMENT_REJECTED,
-			0,
-			default,
-			0,
-			default,
-			function,
-			default);
+		recordRuntimeEvent(current, REPLACEMENT_REJECTED, 0, default, NONE, NONE,
+			default, default);
+		endRuntimeReplacement(current);
 		return result;
 	}
 	if (!replaceAll)
@@ -299,79 +365,96 @@ internal WirRuntimeReplacementResult replaceLoadedRuntimeModule(
 		{
 			appendRuntimeReplacementIssue(&result, issues, FUNCTION_NOT_FOUND, function);
 			result.status = RESTART_REQUIRED;
+			recordRuntimeEvent(current, REPLACEMENT_REJECTED, 0, default, NONE, NONE,
+				default, default);
+			endRuntimeReplacement(current);
 			return result;
 		}
 	}
-	if (!tryBeginRuntimeReplacement(current))
-	{
-		result.status = BUSY;
-		return result;
-	}
-
-	uint changeCount = replaceAll ? current.slotCount : 1;
-	if ((uint)current.generationId == uint.MAX)
-	{
-		result.status = GENERATION_LIMIT;
-		endRuntimeReplacement(current);
-		return result;
-	}
-	if (current.nextFunctionVersionId > uint.MAX - changeCount)
-	{
-		result.status = VERSION_LIMIT;
-		endRuntimeReplacement(current);
-		return result;
-	}
 
 	fixed WirRuntimeFunction[256] stagedDefinitions = default;
+	fixed uint[256] stagedSlots = default;
 	uint stagedCount = 0;
 	for (uint index = 0; index < current.slotCount; index++)
 	{
 		if (!replaceAll && current.slots[index].function.raw() != function.raw())
 			continue;
 		WirRuntimeFunction definition;
-		if (!findRuntimeFunctionInModule(candidate, current.slots[index].function, out definition)
-			|| !candidateStorage.tryRetain())
+		if (!findRuntimeFunctionInModule(candidate, current.slots[index].function, out definition))
 		{
-			for (uint releaseIndex = 0; releaseIndex < stagedCount; releaseIndex++)
-				candidateStorage.release();
+			result.status = RESTART_REQUIRED;
+			endRuntimeReplacement(current);
+			return result;
+		}
+		if (!runtimeReplacementFunctionMatches(
+			current,
+			candidate,
+			current.slots[index].current.definition,
+			definition))
+		{
+			stagedSlots[stagedCount] = index;
+			stagedDefinitions[stagedCount++] = definition;
+		}
+	}
+	if (stagedCount == 0)
+	{
+		result.status = NO_CHANGE;
+		endRuntimeReplacement(current);
+		return result;
+	}
+	if ((uint)current.generationId == uint.MAX)
+	{
+		result.status = GENERATION_LIMIT;
+		endRuntimeReplacement(current);
+		return result;
+	}
+	if (current.nextFunctionVersionId > uint.MAX - stagedCount)
+	{
+		result.status = VERSION_LIMIT;
+		endRuntimeReplacement(current);
+		return result;
+	}
+
+	WirRuntimeGenerationStorage* source = createRuntimeGenerationStorage(candidateStorage);
+	if (source == null || !source.getValid())
+	{
+		if (source != null)
+			source.release();
+		result.status = REFERENCE_LIMIT;
+		endRuntimeReplacement(current);
+		return result;
+	}
+	for (uint stagedIndex = 0; stagedIndex < stagedCount; stagedIndex++)
+	{
+		if (!source.tryRetain())
+		{
+			for (uint releaseIndex = 0; releaseIndex < stagedIndex; releaseIndex++)
+				source.release();
+			source.release();
 			result.status = REFERENCE_LIMIT;
 			endRuntimeReplacement(current);
 			return result;
 		}
-		stagedDefinitions[stagedCount] = definition;
-		stagedCount++;
-	}
-
-	uint stagedIndex = 0;
-	for (uint slotIndex = 0; slotIndex < current.slotCount; slotIndex++)
-	{
-		if (!replaceAll && current.slots[slotIndex].function.raw() != function.raw())
-			continue;
+		uint slotIndex = stagedSlots[stagedIndex];
 		WirRuntimeFunctionVersion previous = current.slots[slotIndex].current;
 		current.slots[slotIndex].current = {
 			(WirRuntimeFunctionVersionId)(current.nextFunctionVersionId + stagedIndex),
 			(WirRuntimeModuleGenerationId)((uint)current.generationId + 1),
 			current.slots[slotIndex].function,
 			stagedDefinitions[stagedIndex],
-			(escaped)candidateStorage,
+			(escaped)source,
 		};
-		stagedIndex++;
 		releaseRuntimeFunctionVersionSource(previous);
 	}
+	// Drop the transaction's creation retain. The changed slots now own the
+	// generation and active frames retain that same owner when they execute.
+	source.release();
 	current.nextFunctionVersionId += stagedCount;
 	current.generationId = (WirRuntimeModuleGenerationId)((uint)current.generationId + 1);
 	result.status = OK;
 	result.generation = current.generationId;
 	result.replacedFunctionCount = stagedCount;
-	recordRuntimeEvent(
-		current,
-		REPLACED,
-		0,
-		default,
-		0,
-		default,
-		function,
-		default);
+	recordRuntimeEvent(current, REPLACED, 0, default, NONE, NONE, default, default);
 	endRuntimeReplacement(current);
 	return result;
 }
