@@ -49,3 +49,23 @@ Native imports can be dispatched through an immutable target context. The
 marshalling shapes, stable failures, callback behavior, and the explicit warning
 that native calls run with host-process authority are documented in
 [`../../docs/runtime/native-ffi.md`](../../docs/runtime/native-ffi.md).
+
+## Long stress and sanitizer qualification
+
+`B615PersistentRuntimeStress` remains a Camp `@test` in this module. It is
+enabled explicitly with `--configure B615_STRESS` and is excluded from ordinary
+test runs. The test owns all load, call, replacement, debug, lifetime, and
+steady-state memory assertions.
+
+An optional sanitizer run has one external-boundary exception: the current
+bootstrap compiler has no native sanitizer option or portable extra C/linker
+flags. Qualification can therefore run the same `@test` on the implementation
+host with an ignored temporary `CAMP_HOME` whose copied macOS target definition
+adds AddressSanitizer and UndefinedBehaviorSanitizer compile/link flags. No alpha
+target or compiler file is changed. The bootstrap harness timeout is shorter
+than this test's required duration, so `campc test --list` first builds and
+validates the single-test selection, then qualification invokes that generated
+Camp test executable directly with its event-file argument. Runtime maintainers
+own this exception; replace it with an ordinary configurable-timeout
+`campc test --sanitize ...` invocation when the compiler exposes the required
+sanitizer and test-timeout surfaces.
