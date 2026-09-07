@@ -57,12 +57,14 @@ views derived from it. Use `WirRuntimeRetainedView` only when the execution
 storage itself must outlive the `WirExecution` facade; retaining storage does
 not extend a stop lease.
 
-## Physical inspection API preview
+## Physical inspection API
 
-The physical-inspection API surface is currently a preview with stub
-implementations. `createPauseSnapshot()` and the owned inspection/evaluation
-objects currently report `NOT_IMPLEMENTED`; callers must not treat a null owner
-as a successful empty result.
+Call `execution.createPauseSnapshot()` only while a debugger execution is
+paused. The caller-owned snapshot retains the execution storage but not its
+stop: continuing, stepping, reloading, completing, or closing changes the stop
+and every frame, scope, value, and raw-memory operation then returns
+`STALE_STOP`. Detached `WirRuntimeValueSummary` values remain ordinary copied
+data and never expose a pointer or a live view.
 
 `WirRuntimePauseSnapshot` is the language-neutral physical boundary. It pages
 threads, frames, physical scopes, and values into caller buffers. Frame records

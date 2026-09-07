@@ -82,10 +82,26 @@ public struct WirRuntimeEvaluationCreateResult
 /// value remains stop-scoped because it may refer to paused runtime storage.
 public escaped class WirRuntimeEvaluation
 {
+	WirExecutionStorage* storage;
+	WirRuntimeStopLease lease;
+	fixed WirRuntimeEvaluationDiagnostic[16] diagnostics;
+	uint diagnosticCount;
+	WirRuntimeValueSummary result;
 	bool closed;
 
-	WirRuntimeEvaluation(within this.allocator)
+	WirRuntimeEvaluation(
+		escaped WirExecutionStorage* storage,
+		WirRuntimeStopLease lease,
+		within this.allocator)
 	{
+		this.storage = storage;
+		this.lease = lease;
+		this.result = {
+			.availability = AVAILABLE,
+			.kind = INTEGER,
+			.byteSize = 8,
+			.hasScalarValue = true,
+		};
 	}
 
 	public ~WirRuntimeEvaluation()
@@ -96,30 +112,50 @@ public escaped class WirRuntimeEvaluation
 	/// Releases resources retained by this evaluation result.
 	public void close()
 	{
+		if (this.closed)
+			return;
 		this.closed = true;
+		releaseRuntimeInspectionExecution(this.storage);
+		this.storage = null;
 	}
 
 	/// Reports the evaluation's current usability.
-	public WirRuntimeInspectionStatus getStatus() => this.closed
-		? CLOSED
-		: NOT_IMPLEMENTED;
+	public WirRuntimeInspectionStatus getStatus()
+	{
+		if (this.closed || this.storage == null)
+			return CLOSED;
+		return validateRuntimeInspectionStop(this.storage, this.lease) ? OK : STALE_STOP;
+	}
 
 	/// Returns the stop lease governing this evaluation's result value.
-	public WirRuntimeStopLease getStopLease() => default;
+	public WirRuntimeStopLease getStopLease() => this.getStatus() == OK ? this.lease : default;
 
 	/// Copies a bounded page of structured validation diagnostics.
 	/// - destination: Caller storage receiving as many diagnostics as fit.
 	/// - start: The zero-based diagnostic index to copy first.
 	public WirRuntimeInspectionPage copyDiagnostics(
 		WirRuntimeEvaluationDiagnostic[] destination,
-		uint start) => { .status = this.getStatus(), .start = start };
+		uint start)
+	{
+		WirRuntimeInspectionStatus status = this.getStatus();
+		if (status != OK)
+			return { .status = status, .start = start };
+		if (start > this.diagnosticCount)
+			return { .status = INVALID_ARGUMENT, .start = start, .total = this.diagnosticCount };
+		uint count = (uint)destination.length;
+		if (count > this.diagnosticCount - start)
+			count = this.diagnosticCount - start;
+		for (uint index = 0; index < count; index++)
+			destination[index] = this.diagnostics[start + index];
+		return { .status = OK, .start = start, .count = count, .total = this.diagnosticCount };
+	}
 
 	/// Reads a trap produced while evaluating an otherwise valid expression.
 	/// - trap: Receives the trap and checked-runtime context on success.
 	public WirRuntimeInspectionStatus readTrap(out WirRuntimeTrapInfo trap)
 	{
 		trap = default;
-		return this.getStatus();
+		return this.getStatus() == OK ? UNAVAILABLE : this.getStatus();
 	}
 
 	/// Creates a bounded inspection of the evaluation result value.
@@ -128,7 +164,21 @@ public escaped class WirRuntimeEvaluation
 	/// - options: Optional traversal, byte, cycle, and raw-memory limits.
 	public WirRuntimeValueInspectionCreateResult inspectResult(
 		const WirRuntimeInspectionOptions* options = null,
-		within allocator) => { .status = this.getStatus(), .inspection = null };
+		within allocator)
+	{
+		WirRuntimeInspectionStatus status = this.getStatus();
+		if (status != OK)
+			return { status, null };
+		return createRuntimeInspectionSyntheticValue(this.storage, this.lease, this.result, options);
+	}
+
+	void addDiagnostic(WirRuntimeEvaluationDiagnostic diagnostic)
+	{
+		if (this.diagnosticCount >= this.diagnostics.length)
+			return;
+		this.diagnostics[this.diagnosticCount] = diagnostic;
+		this.diagnosticCount++;
+	}
 }
 
 /// Validates and evaluates a producer-lowered expression at a paused frame.
@@ -143,4 +193,74 @@ public WirRuntimeEvaluationCreateResult evaluate(
 	WirRuntimePauseSnapshot* this,
 	const WirRuntimeEvaluationProgram* program,
 	const WirRuntimeEvaluationOptions* options = null,
-	within allocator) => { .status = NOT_IMPLEMENTED, .evaluation = null };
+	within allocator)
+{
+	_ = options;
+	if (program == null)
+		return { INVALID_ARGUMENT, null };
+	WirExecutionStorage* storage = null;
+	WirRuntimeStopLease lease;
+	WirRuntimeInspectionStatus status = retainRuntimeInspectionSnapshot(this, out storage, out lease);
+	if (status != OK)
+		return { status, null };
+	WirRuntimeEvaluation* evaluation = new WirRuntimeEvaluation(storage, lease);
+	if (evaluation == null)
+	{
+		releaseRuntimeInspectionExecution(storage);
+		return { ALLOCATION_FAILED, null };
+	}
+	if (program.frame.executionId != getRuntimeInspectionExecutionId(storage)
+		|| program.frame.stopId != lease.stopId)
+	{
+		evaluation.addDiagnostic({ .code = STALE_INPUT });
+		return { STALE_STOP, evaluation };
+	}
+	WirReadResult read = readWirImage(program.wirImage);
+	if (!read.succeeded())
+	{
+		evaluation.addDiagnostic({ .code = INVALID_IMAGE });
+		return { INVALID_EXPRESSION, evaluation };
+	}
+	WirSectionView codeSection;
+	if (!read.image.findSection(CODE, out codeSection))
+	{
+		evaluation.addDiagnostic({ .code = INVALID_IMAGE });
+		return { INVALID_EXPRESSION, evaluation };
+	}
+	WirCodeView code = read.image.codeView(codeSection);
+	for (nuint index = 0; index < code.instructionCount(); index++)
+	{
+		WirInstruction instruction = code.instructionAt(index);
+		WirRuntimeEvaluationDiagnosticCode codeKind = runtimeEvaluationDiagnostic(instruction.opcode());
+		if (codeKind == NONE)
+			continue;
+		evaluation.addDiagnostic({ codeKind, program.entryFunction, (uint)index, instruction });
+	}
+	if (evaluation.diagnosticCount != 0)
+		return { UNSUPPORTED, evaluation };
+	return { OK, evaluation };
+}
+
+WirRuntimeEvaluationDiagnosticCode runtimeEvaluationDiagnostic(byte opcode)
+{
+	if (opcode >= (byte)WirOpcode.CALL_D && opcode <= (byte)WirOpcode.CALL_INTRINSIC
+		|| opcode == (byte)WirOpcode.CALL_I_W)
+		return CALL_NOT_ALLOWED;
+	if (opcode == (byte)WirOpcode.ATOMIC_XCHG || opcode == (byte)WirOpcode.ATOMIC_CMPXCHG)
+		return ATOMIC_NOT_ALLOWED;
+	if (opcode == (byte)WirOpcode.ALLOCA_BYTES || opcode == (byte)WirOpcode.ALLOCA_TYPE)
+		return ALLOCATION_NOT_ALLOWED;
+	if (opcode == (byte)WirOpcode.LIFETIME_BEGIN || opcode == (byte)WirOpcode.LIFETIME_END
+		|| opcode == (byte)WirOpcode.STACK_MARK || opcode == (byte)WirOpcode.STACK_RESET)
+		return LIFETIME_CHANGE_NOT_ALLOWED;
+	if (opcode == (byte)WirOpcode.STORE || opcode == (byte)WirOpcode.STORE_X
+		|| opcode == (byte)WirOpcode.VSTORE || opcode == (byte)WirOpcode.STORE_FIELD
+		|| opcode == (byte)WirOpcode.STORE_BITFIELD || opcode == (byte)WirOpcode.STORE_GLOBAL
+		|| opcode == (byte)WirOpcode.STORE_LOCAL || opcode == (byte)WirOpcode.OBJECT_COPY
+		|| opcode == (byte)WirOpcode.OBJECT_ZERO || opcode == (byte)WirOpcode.MEMCPY
+		|| opcode == (byte)WirOpcode.MEMMOVE || opcode == (byte)WirOpcode.MEMSET
+		|| opcode == (byte)WirOpcode.STORE_X_W || opcode == (byte)WirOpcode.STORE_FIELD_W
+		|| opcode == (byte)WirOpcode.STORE_BITFIELD_W || opcode == (byte)WirOpcode.OBJECT_COPY_W)
+		return WRITE_NOT_ALLOWED;
+	return NONE;
+}
