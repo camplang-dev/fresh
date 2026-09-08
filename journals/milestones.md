@@ -20,6 +20,7 @@
 | B6.10 | `822a2db` | Snapshot-bound semantic analysis, metadata buffer projection, source/WIR API comparison, bounded cache totals, and streamed dependency traces through the compiler service and thin CLI | Intel macOS: `campc test` camp-service 17/17, camp-cli 13/13, camp-metadata 13/13, and camp-symbols 6/6 with bootstrap `be1a79d`; focused API/CLI parity covers summaries, diagnostics, WIR, bounded JSON, conformance, cache, and trace |
 | B6 gate | `2248693` | Complete target-aware semantic, incremental, metadata/package, runtime/debug, and compiler-service midpoint | Compiler modules: macOS/Linux 144/144, Windows 142/142 (two POSIX-only); 1,472 target-aware clean/incremental edits; alpha corpus two equal and one reviewed checked-error difference; 3.10 s/35.0 MB cache-profile baseline |
 | B7.1 | `fa3005d` | Authored-plus-expanded semantic graph with real Camp-addressable generated declarations, canonical names/collisions, compiled-package reconstruction, and stable incremental expansion identity | Intel macOS: 10/10 closure-focused Camp `@test`s passed across symbols, expansion, metadata, packages, and service; bootstrap `f6feb41` |
+| B7.2 | `1a66a82` | Compact provenance-preserving lowering IR and the first verified, materialized, in-memory scalar WIR execution slice | Intel macOS: camp-lowering 7/7 and camp-wir 3/3 maintained Camp `@test`s; canonical `twice(21)` returned 42; bootstrap `fa083148` |
 
 Canonical plan checkboxes and commits carrying `Beta-Stage` trailers remain the
 authoritative stage-completion record.
