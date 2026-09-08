@@ -59,3 +59,18 @@ operation used by direct clients.
 The commands use these exit codes: `0` for a completed conforming operation,
 `1` for invalid input, I/O, or semantic diagnostics, `2` for command misuse, and
 `3` when `api compare` completed successfully but found API differences.
+
+## Alpha differential fixtures
+
+`tests/alpha-differential/` is the deliberately small behavior-oracle corpus
+used at the B6 gate. It is not an `@test`: alpha is a separate bootstrap
+executable and beta's Camp test runner must not own, modify, or build it. The
+portable paired invocation is `ALPHA_CAMPC dump declarations FIXTURE.camp
+--nostdlib` and `campc metadata json FIXTURE.camp`; compare the public
+declaration set. For `unchecked-throw.camp`, pair alpha's command with `campc
+analyze FIXTURE.camp --result-format json`. Its difference is reviewed in the
+B6.5 checked-error criterion: alpha accepts the source, while beta deliberately
+reports a semantic diagnostic. Compiler maintainers own this exception and must
+replace it with a self-hosted differential runner once that runner can invoke a
+pinned external behavior oracle without adding host scripts. The fixtures are
+not included by the module's `tests/*.camp` build glob.

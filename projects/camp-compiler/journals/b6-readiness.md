@@ -16,13 +16,16 @@ metadata-only artifacts.
 
 On Intel macOS at beta `3707818` with bootstrap
 `d67399ec95a07501e76259b05fd73994ba271e9a`, the B6 cache-profile workload
-completed successfully in 3.10 s with 35.0 MB maximum RSS. The workload drives
-64 independently reconstructible semantic partitions (five bodies each) under
-both policies: compilation-only/BATCH retains one partition and evicts 63;
-basic-IDE retains eight and evicts 56. Both use a 256 MiB test budget, remain
-below that charged-byte limit, and the BATCH cache trims to zero live bytes.
-Allocation tracking recorded 9,445 allocations and frees, 2,428,444,254 bytes
-of cumulative allocation traffic, and zero live allocations. Re-measure when a
-semantic cache representation, profile policy, or retained-result ownership
-changes. `/usr/bin/time -l` is used only for the OS-owned RSS measurement;
-the behavioral workload remains the maintained Camp `@test`.
+completed successfully in 3.10 s with 35.0 MB maximum RSS. The maintained
+`incrementalAnalysisCacheProfilesBoundAndReconstructSemanticPartitions` test
+drives 64 independently reconstructible semantic partitions (five bodies each)
+under the configured default policies: compilation-only/BATCH has a 256 MiB
+budget, retains one partition, and evicts 63; basic-IDE has a 512 MiB budget,
+retains eight and evicts 56. Its latest default-policy run completed in 152.966
+ms, kept both caches below their charged-byte budgets, and trimmed BATCH to zero
+live cache bytes. Allocation tracking recorded 9,445 allocations and frees,
+2,428,444,254 bytes of cumulative allocation traffic, and zero live
+allocations. Re-measure when a semantic cache representation, profile policy,
+or retained-result ownership changes. `/usr/bin/time -l` is used only for the
+OS-owned RSS measurement; the behavioral workload remains the maintained Camp
+`@test`.
