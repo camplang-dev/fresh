@@ -8,8 +8,9 @@ source/debug roles. Waystone verifies and preserves the physical tables without
 interpreting either Camp schema.
 
 The numeric set IDs are `0x43415049` (`camp.api`) and `0x434D4150`
-(`camp.wir-map`). Both schemas begin at version 1.0. Table IDs `0x1001` through
-`0x1012` belong to `camp.api`; `0x2001` through `0x2003` belong to
+(`camp.wir-map`). `camp.api` version 1.1 adds explicit generated-declaration
+reconstruction contracts. Table IDs `0x1001` through `0x1013` belong to
+`camp.api`; `0x2001` through `0x2003` belong to
 `camp.wir-map`. Row IDs are physical one-based WIR metadata references only and
 must not be persisted as Camp declaration identity.
 
@@ -82,7 +83,7 @@ shown.
 | Projection kind | `DECLARATION`, `MEMBER`, `BASE_TYPE`, `INTERFACE` |
 | Attribute argument | `NONE`, `POSITIONAL`, `NAMED`, `SYMBOL` |
 | Test skip state | `NONE`, `SKIPPED`, `DISABLED` |
-| Condition kind | `TRUE`, `FALSE`, `ATOM`, `NOT`, `AND`, `OR` |
+| Condition kind | `TRUE`, `FALSE`, `ATOM`, `NOT`, `AND`, `OR`, `XOR` |
 | Condition role | `AVAILABILITY`, `DECLARED_DEFAULT`, `CONFIGURED_VALUE`, `ABSTRACT_REQUIREMENT` |
 | Documentation kind | `SUMMARY`, `REMARKS`, `RETURNS`, `PARAMETER`, `TYPE_PARAMETER`, `EXCEPTION`, `EXAMPLE`, `CATEGORY`, `OVERLOAD`, `DEPRECATION`, `SEE`, `SYMBOL_LINK`, `PLACEHOLDER` |
 | Owner kind | `DECLARATION`, `CALLABLE`, `PARAMETER`, `GENERIC` |
@@ -121,6 +122,7 @@ Stable bit sets are: type qualifiers `CONST=1`, `VOLATILE=2`; declaration flags
 | `0x1010` | `external_reference` | `module_key U64`, `declaration_key U64`, `kind U32`, `name STRING32`, `type_closure_root REF32? -> type`, `availability REF32? -> condition`, `flags U32` |
 | `0x1011` | `test` | `declaration REF32 -> declaration`, `callable REF32 -> callable`, `name STRING32`, `summary STRING32`, `skip_state U32`, `runner_valid BOOL`, `body_present BOOL`, `source_start U32`, `source_length U32` |
 | `0x1012` | `layout` | `type REF32 -> type`, `availability REF32? -> condition`, `status U32`, `byte_size U64`, `byte_alignment U32`, `field_count U32`, `flags U32` |
+| `0x1013` | `expansion` | `declaration REF32 -> declaration`, `source_origin REF32 -> declaration`, `origin U32`, `addressability U32`, `view U32`, `serialization U32`, `collision_domains U32`, `availability REF32? -> condition`, `recipe_version U32`, `native_name STRING32` |
 
 `type.component_start` is a zero-based offset into `type_component`; all actual
 metadata row references remain one-based. The selected range must contain rows
@@ -131,14 +133,15 @@ The `declaration` table has a required unique index named `by_logical_key` over
 always compares both 64-bit components. Additional owner/name and specialized
 indexes may be added compatibly.
 
-`participation` derives source, expanded-ABI, public, internal, all, test, and
-documentation views from this one superset. Compiler-generated thunks, state
-machines, and helpers never receive declaration rows. Their association with a
-source declaration exists only in `camp.wir-map`.
+`participation` derives source, expanded-Camp, expanded-ABI, public, internal,
+all, test, and documentation views from this one superset. Compiler-created
+declarations that Camp can name or call receive declaration rows; implementation
+artifacts remain associated with their cause only in `camp.wir-map`.
 
 | Requested view | Required participation bit |
 |---|---|
 | Source declarations | `SOURCE` |
+| Expanded Camp declarations | `EXPANDED_CAMP` |
 | Expanded source ABI | `EXPANDED_ABI` |
 | Public package API | `PUBLIC` |
 | Same-module API | `INTERNAL` |
@@ -149,6 +152,14 @@ source declaration exists only in `camp.wir-map`.
 Consumers filter the same declaration rows and then follow typed references to
 the shared type/member/condition/documentation records. They do not decode a
 second view-specific model.
+
+Each declaration with the `GENERATED` flag has exactly one `expansion` row;
+authored declarations have none. The row preserves the originating declaration,
+independent Camp/ABI addressability, semantic view, serialization recipe,
+collision domains, normalized availability, and canonical native/callable name.
+Consumers must use these serialized facts rather than reconstructing generated
+names locally. A generated row is ordinary Camp lookup material only when its
+`addressability` contains `CAMP_LOOKUP`.
 
 ## `camp.wir-map` tables
 

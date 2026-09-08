@@ -8,6 +8,12 @@ verification, and queries verified tables through borrowed mapped views.
 Its compiler-facing boundary opens complete interfaces before declaration
 queries, emits normalized metadata-only companions, compares APIs by stable
 declaration key, and streams a Camp-oriented JSON projection only when asked.
+Compiler-created declarations that Camp can name are emitted as ordinary
+declaration rows with explicit origin, addressability, reconstruction, and
+collision contracts; readers never infer those contracts from generated names.
+Normalized availability predicate rows are preserved by the standalone
+dependency-interface emitter as well as source projection, so compiled
+consumers evaluate the same configuration surface as source consumers.
 Storage-level table selection and bounded reference expansion remain generic
 Waystone operations.
 

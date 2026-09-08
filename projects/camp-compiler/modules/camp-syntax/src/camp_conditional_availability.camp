@@ -1,0 +1,379 @@
+namespace Camp;
+
+inline uint CONDITIONAL_AVAILABILITY_INITIAL_CAPACITY = 16;
+inline uint CONDITIONAL_AVAILABILITY_MAX_NODES = 4096;
+
+struct ConditionalAvailabilityNode
+{
+	ConditionalFormulaKind kind;
+	uint first;
+	uint second;
+	string atom;
+}
+
+/// Describes one canonical declaration-availability formula node.
+/// @remarks Node IDs are one-based in the owning table; child ID zero means
+/// the unconditional `true` requirement. Atom text is borrowed from the table.
+public struct ConditionalAvailabilityFormulaDescriptor
+{
+	ConditionalFormulaKind kind;
+	uint first;
+	uint second;
+	string atom;
+
+	/// Returns the formula operation represented by this node.
+	public ConditionalFormulaKind getKind() => this.kind;
+	/// Returns the first child formula ID, or zero for `true`.
+	public uint getFirst() => this.first;
+	/// Returns the second child formula ID, or zero when the operation is unary.
+	public uint getSecond() => this.second;
+	/// Returns the borrowed atom name for an atom node, otherwise an empty string.
+	public const char[] getAtom()
+	{
+		if (this.atom == null)
+			return "";
+		return this.atom;
+	}
+}
+
+/// Owns canonical configuration formulas used to describe declaration availability.
+/// @remarks Formula ID zero is the unconditional `true` requirement. The table
+/// preserves symbolic requirements independently from a selected build target.
+public escaped class ConditionalAvailabilityTable
+{
+	escaped ConditionalAvailabilityNode[] nodes;
+	uint nodeCount;
+
+	ConditionalAvailabilityTable(within this.allocator)
+	{
+	}
+
+	public ~ConditionalAvailabilityTable()
+	{
+		within (this.allocator)
+		{
+			for (uint index = 0; index < this.nodeCount; index++)
+				delete this.nodes[index].atom;
+			delete this.nodes;
+		}
+	}
+
+	/// Returns the number of non-implicit canonical formula nodes.
+	public uint getFormulaCount() => this.nodeCount;
+
+	/// Returns a table-local formula node, or the default descriptor when absent.
+	public ConditionalAvailabilityFormulaDescriptor getFormula(uint id)
+	{
+		ConditionalAvailabilityNode node = this.getNode(id);
+		return { node.kind, node.first, node.second, node.atom };
+	}
+
+	/// Imports every `requires` region enclosing [span] into one canonical formula.
+	/// @returns Zero for an unconditional declaration or a nonzero table-local ID.
+	public uint importRequirement(
+		ConditionalProjection* projection,
+		const char[] source,
+		TextSpan span)
+	{
+		if (projection == null)
+			return 0;
+		uint result = 0;
+		for (uint index = 0; index < projection.getRegionCount(); index++)
+		{
+			ConditionalRegionDescriptor region = projection.getRegion(index);
+			if ((region.kind != ConditionalRegionKind.FILE
+				&& region.kind != ConditionalRegionKind.DECLARATION
+				&& region.kind != ConditionalRegionKind.BLOCK)
+				|| !conditionalAvailabilityContains(region.contentSpan, span))
+				continue;
+			uint imported = this.importFormula(projection, source, region.formula);
+			if (region.formula != 0 && imported == uint.MAX)
+				return uint.MAX;
+			result = this.conjoin(result, imported);
+			if (result == uint.MAX)
+				return uint.MAX;
+		}
+		return result;
+	}
+
+	/// Returns a canonical formula equivalent to `left && right`.
+	/// @remarks This is used by declaration expansion when an emitted symbol
+	/// depends on both its source declaration and an implemented interface.
+	public uint conjoin(uint left, uint right)
+	{
+		if (left == uint.MAX || right == uint.MAX)
+			return uint.MAX;
+		if (left == 0)
+			return right;
+		if (right == 0)
+			return left;
+		if (this.getNode(left).kind == ConditionalFormulaKind.FALSE)
+			return left;
+		if (this.getNode(right).kind == ConditionalFormulaKind.FALSE)
+			return right;
+		if (left == right)
+			return left;
+		return this.appendNode({ ConditionalFormulaKind.AND, left, right, null });
+	}
+
+	/// Reports whether a formula is selected by [values].
+	/// @remarks An atom omitted from [values] is false, matching conditional
+	/// projection's closed configuration selection.
+	public bool isSelected(uint requirement, SyntaxConfigurationValue[] values)
+	{
+		return requirement == 0 || this.evaluate(requirement, values);
+	}
+
+	/// Reports whether two symbolic requirements can be selected together.
+	/// @remarks This exact bounded check protects duplicate diagnostics from
+	/// treating mutually exclusive declaration variants as collisions.
+	public bool mayOverlap(uint left, uint right)
+	{
+		if (left == uint.MAX || right == uint.MAX)
+			return true;
+		fixed string[16] atoms = default;
+		uint atomCount = 0;
+		if (!this.collectAtoms(left, atoms[..], &atomCount)
+			|| !this.collectAtoms(right, atoms[..], &atomCount))
+			return true;
+		uint assignments = (uint)1 << atomCount;
+		fixed SyntaxConfigurationValue[16] values = default;
+		for (uint assignment = 0; assignment < assignments; assignment++)
+		{
+			for (uint atom = 0; atom < atomCount; atom++)
+				values[atom] = { atoms[atom], (assignment & ((uint)1 << atom)) != 0 };
+			if (this.isSelected(left, values[..atomCount])
+				&& this.isSelected(right, values[..atomCount]))
+				return true;
+		}
+		return false;
+	}
+
+	/// Copies this table into a new owner for a derived immutable symbol snapshot.
+	public ConditionalAvailabilityTable* copy(within allocator)
+	{
+		ConditionalAvailabilityTable* result = new ConditionalAvailabilityTable();
+		if (result == null)
+			return null;
+		for (uint index = 0; index < this.nodeCount; index++)
+		{
+			ConditionalAvailabilityNode node = this.nodes[index];
+			node.atom = node.atom == null ? null : within (allocator)
+				conditionalAvailabilityCopyText(node.atom);
+			if ((this.nodes[index].atom != null && node.atom == null)
+				|| result.appendNode(node) == uint.MAX)
+			{
+				within (allocator) delete node.atom;
+				delete result;
+				return null;
+			}
+			within (allocator) delete node.atom;
+		}
+		return result;
+	}
+
+	uint importFormula(
+		ConditionalProjection* projection,
+		const char[] source,
+		uint formula)
+	{
+		if (formula == 0)
+			return 0;
+		ConditionalFormulaDescriptor sourceNode = projection.getFormula(formula);
+		if (sourceNode.kind == ConditionalFormulaKind.TRUE)
+			return 0;
+		if (sourceNode.kind == ConditionalFormulaKind.FALSE)
+			return this.appendNode({ ConditionalFormulaKind.FALSE, 0, 0, null });
+		uint first = this.importFormula(projection, source, sourceNode.first);
+		uint second = this.importFormula(projection, source, sourceNode.second);
+		if (first == uint.MAX || second == uint.MAX)
+			return uint.MAX;
+		if (sourceNode.kind == ConditionalFormulaKind.ATOM)
+		{
+			if (sourceNode.atomSpan.start > source.length
+				|| sourceNode.atomSpan.length > source.length - sourceNode.atomSpan.start)
+				return uint.MAX;
+			string atom = within (this.allocator) conditionalAvailabilityCopyText(
+				source[sourceNode.atomSpan.start..sourceNode.atomSpan.start + sourceNode.atomSpan.length]);
+			if (atom == null)
+				return uint.MAX;
+			uint result = this.appendNode({ ConditionalFormulaKind.ATOM, 0, 0, atom });
+			within (this.allocator) delete atom;
+			return result;
+		}
+		if (sourceNode.kind == ConditionalFormulaKind.NOT)
+			return this.negate(first);
+		if (sourceNode.kind == ConditionalFormulaKind.AND)
+			return this.conjoin(first, second);
+		return this.appendNode({ sourceNode.kind, first, second, null });
+	}
+
+	uint negate(uint value)
+	{
+		if (value == uint.MAX)
+			return uint.MAX;
+		if (value == 0)
+			return this.appendNode({ ConditionalFormulaKind.FALSE, 0, 0, null });
+		ConditionalAvailabilityNode node = this.getNode(value);
+		if (node.kind == ConditionalFormulaKind.FALSE)
+			return 0;
+		if (node.kind == ConditionalFormulaKind.NOT)
+			return node.first;
+		return this.appendNode({ ConditionalFormulaKind.NOT, value, 0, null });
+	}
+
+	uint appendNode(ConditionalAvailabilityNode node)
+	{
+		if (node.kind == ConditionalFormulaKind.AND
+			|| node.kind == ConditionalFormulaKind.OR
+			|| node.kind == ConditionalFormulaKind.XOR)
+		{
+			if (node.first > node.second)
+			{
+				uint swap = node.first;
+				node.first = node.second;
+				node.second = swap;
+			}
+		}
+		for (uint index = 0; index < this.nodeCount; index++)
+			if (conditionalAvailabilityEqual(this.nodes[index], node))
+				return index + 1;
+		if (this.nodeCount == CONDITIONAL_AVAILABILITY_MAX_NODES
+			|| !this.ensureCapacity())
+			return uint.MAX;
+		string atom = node.atom == null ? null : within (this.allocator)
+			conditionalAvailabilityCopyText(node.atom);
+		if (node.atom != null && atom == null)
+			return uint.MAX;
+		node.atom = atom;
+		this.nodes[this.nodeCount++] = node;
+		return this.nodeCount;
+	}
+
+	ConditionalAvailabilityNode getNode(uint id) => id != 0 && id <= this.nodeCount
+		? this.nodes[id - 1] : default;
+
+	bool evaluate(uint id, SyntaxConfigurationValue[] values)
+	{
+		ConditionalAvailabilityNode node = this.getNode(id);
+		if (node.kind == ConditionalFormulaKind.FALSE)
+			return false;
+		if (node.kind == ConditionalFormulaKind.ATOM)
+			return conditionalAvailabilityValue(node.atom, values);
+		if (node.kind == ConditionalFormulaKind.NOT)
+			return !this.evaluate(node.first, values);
+		if (node.kind == ConditionalFormulaKind.AND)
+			return this.evaluate(node.first, values) && this.evaluate(node.second, values);
+		if (node.kind == ConditionalFormulaKind.OR)
+			return this.evaluate(node.first, values) || this.evaluate(node.second, values);
+		return node.kind == ConditionalFormulaKind.XOR
+			&& this.evaluate(node.first, values) != this.evaluate(node.second, values);
+	}
+
+	bool collectAtoms(uint id, string[] atoms, uint* count)
+	{
+		if (id == 0)
+			return true;
+		ConditionalAvailabilityNode node = this.getNode(id);
+		if (node.kind == ConditionalFormulaKind.ATOM)
+		{
+			for (uint index = 0; index < *count; index++)
+				if (conditionalAvailabilityTextEquals(atoms[index], node.atom))
+					return true;
+			if (*count == atoms.length)
+				return false;
+			atoms[(*count)++] = node.atom;
+			return true;
+		}
+		return node.kind == ConditionalFormulaKind.FALSE
+			|| (this.collectAtoms(node.first, atoms, count)
+				&& this.collectAtoms(node.second, atoms, count));
+	}
+
+	bool ensureCapacity()
+	{
+		if (this.nodeCount < this.nodes.length)
+			return true;
+		uint capacity = this.nodes.length == 0
+			? CONDITIONAL_AVAILABILITY_INITIAL_CAPACITY : (uint)this.nodes.length * 2;
+		ConditionalAvailabilityNode[] expanded = within (this.allocator)
+			new ConditionalAvailabilityNode[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.nodeCount; index++)
+			expanded[index] = this.nodes[index];
+		within (this.allocator) delete this.nodes;
+		this.nodes = (escaped ConditionalAvailabilityNode[])expanded;
+		return true;
+	}
+}
+
+bool conditionalAvailabilityContains(TextSpan outer, TextSpan inner)
+{
+	if (inner.start < outer.start)
+		return false;
+	uint offset = inner.start - outer.start;
+	return offset <= outer.length && inner.length <= outer.length - offset;
+}
+
+bool conditionalAvailabilityEqual(
+	ConditionalAvailabilityNode left,
+	ConditionalAvailabilityNode right) => left.kind == right.kind
+	&& left.first == right.first && left.second == right.second
+	&& conditionalAvailabilityTextEquals(left.atom, right.atom);
+
+bool conditionalAvailabilityTextEquals(const char[] left, const char[] right)
+{
+	if (left.length != right.length)
+		return false;
+	for (nuint index = 0; index < left.length; index++)
+		if (left[index] != right[index])
+			return false;
+	return true;
+}
+
+bool conditionalAvailabilityValue(const char[] atom, SyntaxConfigurationValue[] values)
+{
+	for (nuint index = 0; index < values.length; index++)
+		if (conditionalAvailabilityTextEquals(atom, values[index].name))
+			return values[index].enabled;
+	return false;
+}
+
+escaped string conditionalAvailabilityCopyText(const char[] source, within allocator)
+{
+	char[] copy = new char[source.length + 1];
+	if (copy.elements == null)
+		return null;
+	for (nuint index = 0; index < source.length; index++)
+		copy[index] = source[index];
+	copy[source.length] = '\0';
+	return (string)copy.elements;
+}
+
+/// Projects conditional source while treating every source identifier as a known atom.
+/// @remarks This structural helper is for declaration graph construction; it
+/// deliberately does not choose an active target configuration.
+public escaped ConditionalProjectionCreateResult projectConditionalAvailabilitySource(
+	const char[] source,
+	within Allocator* allocator)
+{
+	LexedDocumentCreateResult lexed = lex(source);
+	if (!lexed.succeeded())
+		return { lexed.status, null, makeConditionalDiagnostic(ConditionalDiagnosticCode.RESOURCE_LIMIT, default) };
+	SyntaxConfigurationValue[] values = new SyntaxConfigurationValue[lexed.document.getTokenCount()] finally delete;
+	if (lexed.document.getTokenCount() != 0 && values.elements == null)
+	{
+		delete lexed.document;
+		return { OperationStatus.RESOURCE_LIMIT, null, makeConditionalDiagnostic(ConditionalDiagnosticCode.RESOURCE_LIMIT, default) };
+	}
+	uint count = 0;
+	for (uint index = 0; index < lexed.document.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (lexed.document.getToken(index, out token) && token.kind == SyntaxTokenKind.IDENTIFIER)
+			values[count++] = { source[token.span.start..token.span.start + token.span.length], false };
+	}
+	delete lexed.document;
+	return projectConditionalSource(source, values[..count]);
+}
