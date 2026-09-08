@@ -30,6 +30,8 @@ repeat a dependency's transitive references.
 | `camp-symbols` | camp-core, camp-syntax |
 | `camp-semantics` | camp-core, camp-syntax, camp-symbols, camp-target |
 | `camp-expansion` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics |
+| `camp-lowering` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics |
+| `camp-wir` | camp-core, camp-syntax, camp-symbols, camp-semantics, camp-lowering, camp-target, wstn-core, wstn-bind, wstn-emit, wstn-materialize, wstn-read, wstn-runtime, wstn-target, wstn-target-flat64, wstn-verify |
 | `camp-metadata` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-expansion, wstn-core, wstn-read, wstn-write, wstn-metadata |
 | `camp-packages` | camp-core, camp-build, camp-metadata, wstn-core |
 | `camp-workspace` | camp-core, camp-build, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-packages, camp-metadata |
@@ -54,7 +56,12 @@ binding. `camp-semantics` binds nominal symbols and canonical structural type
 identities, validates callable contracts, overloads, generic inference,
 conversions, properties, and conditional target layouts. `camp-expansion`
 exposes distinct source and expanded-ABI declaration views, flattened ABI
-components, and source-linked generated-helper origins. `camp-metadata` emits
+components, and source-linked generated-helper origins. `camp-lowering` owns
+immutable target-agnostic per-body lowering records, compact provenance, and
+structural verification. `camp-wir` emits verified portable WIR for executable
+lowering fragments, retains instruction provenance, materializes the selected
+host graph, and executes it through Waystone's in-memory interpreter.
+`camp-metadata` emits
 the versioned `camp.api` semantic superset and separate `camp.wir-map`
 associations as ordinary language-neutral Waystone metadata tables, and reads
 them through verified mapped views. `camp-packages` resolves direct

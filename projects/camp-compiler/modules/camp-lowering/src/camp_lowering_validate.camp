@@ -1,0 +1,347 @@
+namespace Camp;
+
+/// Validates an immutable lowering fragment before it can cross a WIR boundary.
+/// Validation is deliberately complete: a later WIR consumer may trust record
+/// ranges, ownership, origin chains, and scalar representations without
+/// recovering from partially committed lowering state.
+public LoweringValidationResult validateLoweringFragment(LoweringFragment* fragment)
+{
+	if (fragment == null || fragment.getId() == (LoweringFragmentId)0
+		|| fragment.getBodyCount() == 0 || fragment.getBlockCount() == 0
+		|| fragment.getOriginCount() == 0)
+		return loweringValidationFailure(INVALID_FRAGMENT, 0);
+	LoweringValidationResult result = validateLoweringOrigins(fragment);
+	if (!result.succeeded()) return result;
+	result = validateLoweringBodiesAndBlocks(fragment);
+	if (!result.succeeded()) return result;
+	result = validateLoweringValuesAndLocals(fragment);
+	if (!result.succeeded()) return result;
+	result = validateLoweringInstructionsAndOperands(fragment);
+	if (!result.succeeded()) return result;
+	result = validateLoweringRegions(fragment);
+	if (!result.succeeded()) return result;
+	return validateLoweringDemands(fragment);
+}
+
+LoweringValidationResult validateLoweringOrigins(LoweringFragment* fragment)
+{
+	for (uint originIndex = 0; originIndex < fragment.getOriginCount(); originIndex++)
+	{
+		LoweringOriginDescriptor origin = fragment.getOrigin(originIndex);
+		if ((uint)origin.getId() != originIndex + 1)
+			return loweringValidationFailure(INVALID_ID, originIndex + 1);
+		if ((uint)origin.getParent() > originIndex)
+			return loweringValidationFailure(ORIGIN_CYCLE, originIndex + 1);
+		SourceLocation location = origin.getLocation();
+		if ((uint)origin.getCauseSymbol() == 0 || (uint)origin.getSemanticSyntax() == 0
+			|| (uint)location.document == 0)
+		{
+			if (origin.getParent() == (LoweringOriginId)0)
+				return loweringValidationFailure(MISSING_SEMANTIC_ROOT, originIndex + 1);
+			return loweringValidationFailure(INVALID_ORIGIN, originIndex + 1);
+		}
+		if (origin.getParent() != (LoweringOriginId)0
+			&& (uint)origin.getParent() >= originIndex + 1)
+			return loweringValidationFailure(ORIGIN_CYCLE, originIndex + 1);
+	}
+	return { OK, NONE, 0 };
+}
+
+LoweringValidationResult validateLoweringBodiesAndBlocks(LoweringFragment* fragment)
+{
+	uint expectedBlock = 1;
+	for (uint bodyIndex = 0; bodyIndex < fragment.getBodyCount(); bodyIndex++)
+	{
+		LoweringBodyDescriptor body = fragment.getBody(bodyIndex);
+		if ((uint)body.getId() != bodyIndex + 1 || body.getFragment() != fragment.getId()
+			|| body.getSemanticBody().isNone() || (uint)body.getCauseSymbol() == 0
+			|| !loweringOriginExists(fragment, body.getRootOrigin())
+			|| body.getFirstBlock() != expectedBlock || body.getBlockCount() == 0
+			|| body.getBlockCount() > fragment.getBlockCount() - body.getFirstBlock() + 1
+			|| !isValidLoweringScalarType(body.getResultScalar())
+			|| (!body.getResultType().isNone()
+				&& body.getResultScalar().getKind() == LoweringScalarKind.NONE))
+			return loweringValidationFailure(INVALID_BODY, bodyIndex + 1);
+		LoweringOriginDescriptor root = fragment.getOrigin((uint)body.getRootOrigin() - 1);
+		if (root.getParent() != (LoweringOriginId)0
+			|| root.getCauseSymbol() != body.getCauseSymbol())
+			return loweringValidationFailure(INVALID_BODY, bodyIndex + 1);
+		expectedBlock += body.getBlockCount();
+	}
+	if (expectedBlock != fragment.getBlockCount() + 1)
+		return loweringValidationFailure(INVALID_BODY, fragment.getBodyCount());
+	uint expectedInstruction = 1;
+	for (uint blockIndex = 0; blockIndex < fragment.getBlockCount(); blockIndex++)
+	{
+		LoweringBlockDescriptor block = fragment.getBlock(blockIndex);
+		if ((uint)block.getId() != blockIndex + 1
+			|| !loweringBodyExists(fragment, block.getBody())
+			|| block.getInstructionCount() == 0
+			|| block.getFirstInstruction() != (LoweringInstructionId)expectedInstruction
+			|| block.getInstructionCount() > fragment.getInstructionCount() - expectedInstruction + 1)
+			return loweringValidationFailure(INVALID_CFG, blockIndex + 1);
+		LoweringInstructionDescriptor terminal = fragment.getInstruction(
+			expectedInstruction + block.getInstructionCount() - 2);
+		if (!isLoweringTerminator(terminal.getOpcode()))
+			return loweringValidationFailure(MISSING_TERMINATOR, blockIndex + 1);
+		uint successors = 0;
+		for (uint instructionOffset = 0; instructionOffset < block.getInstructionCount(); instructionOffset++)
+		{
+			LoweringInstructionDescriptor instruction = fragment.getInstruction(
+				expectedInstruction - 1 + instructionOffset);
+			if (instruction.getBlock() != block.getId())
+				return loweringValidationFailure(INVALID_CFG, (uint)instruction.getId());
+			if (isLoweringTerminator(instruction.getOpcode()))
+			{
+				if (instructionOffset + 1 != block.getInstructionCount())
+					return loweringValidationFailure(INVALID_CFG, (uint)instruction.getId());
+				for (uint operandOffset = 0; operandOffset < instruction.getOperandCount(); operandOffset++)
+				{
+					LoweringOperandDescriptor operand = fragment.getOperand(
+						(uint)instruction.getFirstOperand() - 1 + operandOffset);
+					if (operand.getKind() == LoweringOperandKind.BLOCK)
+					{
+						if (!loweringBlockExists(fragment, (LoweringBlockId)operand.getValue())
+							|| fragment.getBlock(operand.getValue() - 1).getBody() != block.getBody())
+							return loweringValidationFailure(INVALID_CFG, (uint)instruction.getId());
+						successors++;
+					}
+				}
+			}
+		}
+		if (successors != block.getSuccessorCount())
+			return loweringValidationFailure(EDGE_MISMATCH, blockIndex + 1);
+		expectedInstruction += block.getInstructionCount();
+	}
+	if (expectedInstruction != fragment.getInstructionCount() + 1)
+		return loweringValidationFailure(INVALID_CFG, fragment.getBlockCount());
+	for (uint targetBlockIndex = 0;
+		targetBlockIndex < fragment.getBlockCount();
+		targetBlockIndex++)
+	{
+		uint predecessors = 0;
+		for (uint instructionIndex = 0; instructionIndex < fragment.getInstructionCount(); instructionIndex++)
+		{
+			LoweringInstructionDescriptor instruction = fragment.getInstruction(instructionIndex);
+			if (!isLoweringTerminator(instruction.getOpcode())) continue;
+			for (uint operandIndex = 0; operandIndex < instruction.getOperandCount(); operandIndex++)
+				if (fragment.getOperand((uint)instruction.getFirstOperand() - 1 + operandIndex).getKind()
+					== LoweringOperandKind.BLOCK
+					&& fragment.getOperand((uint)instruction.getFirstOperand() - 1 + operandIndex).getValue()
+						== targetBlockIndex + 1)
+					predecessors++;
+		}
+		if (predecessors != fragment.getBlock(targetBlockIndex).getPredecessorCount())
+			return loweringValidationFailure(EDGE_MISMATCH, targetBlockIndex + 1);
+	}
+	return { OK, NONE, 0 };
+}
+
+LoweringValidationResult validateLoweringValuesAndLocals(LoweringFragment* fragment)
+{
+	for (uint valueIndex = 0; valueIndex < fragment.getValueCount(); valueIndex++)
+	{
+		LoweringValueDescriptor value = fragment.getValue(valueIndex);
+		if ((uint)value.getId() != valueIndex + 1 || value.getType().isNone()
+			|| !isValidLoweringScalarType(value.getScalar())
+			|| (requiresLoweringScalar(value.getCategory())
+				&& value.getScalar().getKind() == LoweringScalarKind.NONE)
+			|| !loweringInstructionExists(fragment, value.getDefinition())
+			|| !loweringOriginExists(fragment, value.getOrigin()))
+			return loweringValidationFailure(INVALID_REFERENCE, valueIndex + 1);
+		if (fragment.getInstruction((uint)value.getDefinition() - 1).getResult() != value.getId())
+			return loweringValidationFailure(INVALID_REFERENCE, valueIndex + 1);
+	}
+	for (uint localIndex = 0; localIndex < fragment.getLocalCount(); localIndex++)
+	{
+		LoweringLocalDescriptor local = fragment.getLocal(localIndex);
+		if ((uint)local.getId() != localIndex + 1 || local.getType().isNone()
+			|| !loweringBodyExists(fragment, local.getBody())
+			|| !isValidLoweringScalarType(local.getScalar())
+			|| local.getScalar().getKind() == LoweringScalarKind.NONE
+			|| !loweringOriginExists(fragment, local.getOrigin())
+			|| (local.getCategory() != LoweringValueCategory.PARAMETER
+				&& local.getCategory() != LoweringValueCategory.LOCAL))
+			return loweringValidationFailure(INVALID_REFERENCE, localIndex + 1);
+	}
+	return { OK, NONE, 0 };
+}
+
+LoweringValidationResult validateLoweringInstructionsAndOperands(LoweringFragment* fragment)
+{
+	for (uint operandIndex = 0; operandIndex < fragment.getOperandCount(); operandIndex++)
+	{
+		LoweringOperandDescriptor operand = fragment.getOperand(operandIndex);
+		if ((uint)operand.getId() != operandIndex + 1 || !isLoweringOperandKind(operand.getKind()))
+			return loweringValidationFailure(INVALID_OPERAND, operandIndex + 1);
+	}
+	for (uint instructionIndex = 0; instructionIndex < fragment.getInstructionCount(); instructionIndex++)
+	{
+		LoweringInstructionDescriptor instruction = fragment.getInstruction(instructionIndex);
+		if ((uint)instruction.getId() != instructionIndex + 1
+			|| !isLoweringOpcode(instruction.getOpcode())
+			|| !loweringBlockExists(fragment, instruction.getBlock())
+			|| !loweringOriginExists(fragment, instruction.getOrigin()))
+			return loweringValidationFailure(INVALID_ID, instructionIndex + 1);
+		if (((uint)instruction.getFlags() & (uint)LoweringInstructionFlags.SUPPORTED) == 0)
+			return loweringValidationFailure(UNSUPPORTED_OPERATION, instructionIndex + 1);
+		if (!loweringOperandRangeExists(fragment, instruction.getFirstOperand(),
+			instruction.getOperandCount()))
+			return loweringValidationFailure(INVALID_OPERAND, instructionIndex + 1);
+		if (instruction.getResult() != (LoweringValueId)0
+			&& !loweringValueExists(fragment, instruction.getResult()))
+			return loweringValidationFailure(INVALID_REFERENCE, instructionIndex + 1);
+		if ((instruction.getOpcode() == LoweringOpcode.UNARY
+			|| instruction.getOpcode() == LoweringOpcode.BINARY
+			|| instruction.getOpcode() == LoweringOpcode.COMPARE)
+			&& instruction.getOperation() == LoweringOperationKind.NONE)
+			return loweringValidationFailure(INVALID_OPCODE, instructionIndex + 1);
+		if (instruction.getOpcode() != LoweringOpcode.UNARY
+			&& instruction.getOpcode() != LoweringOpcode.BINARY
+			&& instruction.getOpcode() != LoweringOpcode.COMPARE
+			&& instruction.getOperation() != LoweringOperationKind.NONE)
+			return loweringValidationFailure(INVALID_OPCODE, instructionIndex + 1);
+		for (uint operandOffset = 0; operandOffset < instruction.getOperandCount(); operandOffset++)
+		{
+			LoweringOperandDescriptor operand = fragment.getOperand(
+				(uint)instruction.getFirstOperand() - 1 + operandOffset);
+			if (!isValidLoweringOperandReference(fragment, operand))
+				return loweringValidationFailure(INVALID_OPERAND, instructionIndex + 1);
+			if (operand.getKind() == LoweringOperandKind.VALUE)
+			{
+				LoweringValueDescriptor value = fragment.getValue(operand.getValue() - 1);
+				if (value.getDefinition() >= instruction.getId())
+					return loweringValidationFailure(USE_BEFORE_DEFINITION, instructionIndex + 1);
+			}
+		}
+	}
+	return { OK, NONE, 0 };
+}
+
+LoweringValidationResult validateLoweringRegions(LoweringFragment* fragment)
+{
+	for (uint cleanupIndex = 0; cleanupIndex < fragment.getCleanupCount(); cleanupIndex++)
+	{
+		LoweringCleanupRegionDescriptor cleanup = fragment.getCleanup(cleanupIndex);
+		if ((uint)cleanup.getId() != cleanupIndex + 1
+			|| (uint)cleanup.getParent() > cleanupIndex
+			|| (cleanup.getKind() != LoweringRegionKind.FINALLY
+				&& cleanup.getKind() != LoweringRegionKind.USING
+				&& cleanup.getKind() != LoweringRegionKind.DEFER)
+			|| !loweringBlockExists(fragment, cleanup.getEntry())
+			|| !loweringBlockExists(fragment, cleanup.getContinuation())
+			|| cleanup.getEntry() == cleanup.getContinuation()
+			|| fragment.getBlock((uint)cleanup.getEntry() - 1).getBody()
+				!= fragment.getBlock((uint)cleanup.getContinuation() - 1).getBody()
+			|| !loweringOriginExists(fragment, cleanup.getOrigin()))
+			return loweringValidationFailure(INVALID_CLEANUP, cleanupIndex + 1);
+	}
+	for (uint exceptionIndex = 0; exceptionIndex < fragment.getExceptionCount(); exceptionIndex++)
+	{
+		LoweringExceptionRegionDescriptor exception = fragment.getException(exceptionIndex);
+		if ((uint)exception.getId() != exceptionIndex + 1
+			|| (uint)exception.getParent() > exceptionIndex
+			|| (exception.getKind() != LoweringRegionKind.CATCH
+				&& exception.getKind() != LoweringRegionKind.FILTER
+				&& exception.getKind() != LoweringRegionKind.FAULT)
+			|| !loweringBlockExists(fragment, exception.getProtectedEntry())
+			|| !loweringBlockExists(fragment, exception.getHandler())
+			|| !loweringBlockExists(fragment, exception.getContinuation())
+			|| exception.getProtectedEntry() == exception.getHandler()
+			|| exception.getProtectedEntry() == exception.getContinuation()
+			|| exception.getHandler() == exception.getContinuation()
+			|| fragment.getBlock((uint)exception.getProtectedEntry() - 1).getBody()
+				!= fragment.getBlock((uint)exception.getHandler() - 1).getBody()
+			|| fragment.getBlock((uint)exception.getProtectedEntry() - 1).getBody()
+				!= fragment.getBlock((uint)exception.getContinuation() - 1).getBody()
+			|| !loweringOriginExists(fragment, exception.getOrigin()))
+			return loweringValidationFailure(INVALID_EXCEPTION, exceptionIndex + 1);
+	}
+	return { OK, NONE, 0 };
+}
+
+LoweringValidationResult validateLoweringDemands(LoweringFragment* fragment)
+{
+	for (uint demandIndex = 0; demandIndex < fragment.getDemandCount(); demandIndex++)
+	{
+		LoweringDemandDescriptor demand = fragment.getDemand(demandIndex);
+		if ((uint)demand.getId() != demandIndex + 1 || demand.getBody().isNone()
+			|| (uint)demand.getCauseSymbol() == 0 || demand.getKind() == LoweringDemandKind.NONE
+			|| !loweringSemanticBodyExists(fragment, demand.getBody())
+			|| (!demand.getRequestedBy().isNone()
+				&& !loweringSemanticBodyExists(fragment, demand.getRequestedBy())))
+			return loweringValidationFailure(INVALID_REFERENCE, demandIndex + 1);
+	}
+	return { OK, NONE, 0 };
+}
+
+bool loweringBodyExists(LoweringFragment* fragment, LoweringBodyId value) =>
+	(uint)value != 0 && (uint)value <= fragment.getBodyCount();
+bool loweringBlockExists(LoweringFragment* fragment, LoweringBlockId value) =>
+	(uint)value != 0 && (uint)value <= fragment.getBlockCount();
+bool loweringValueExists(LoweringFragment* fragment, LoweringValueId value) =>
+	(uint)value != 0 && (uint)value <= fragment.getValueCount();
+bool loweringInstructionExists(LoweringFragment* fragment, LoweringInstructionId value) =>
+	(uint)value != 0 && (uint)value <= fragment.getInstructionCount();
+bool loweringOriginExists(LoweringFragment* fragment, LoweringOriginId value) =>
+	(uint)value != 0 && (uint)value <= fragment.getOriginCount();
+bool loweringSemanticBodyExists(LoweringFragment* fragment, SemanticSignatureId value)
+{
+	for (uint index = 0; index < fragment.getBodyCount(); index++)
+		if (fragment.getBody(index).getSemanticBody() == value) return true;
+	return false;
+}
+bool loweringOperandRangeExists(LoweringFragment* fragment,
+	LoweringOperandId first, uint count)
+{
+	if (count == 0) return first == (LoweringOperandId)0;
+	return (uint)first != 0 && (uint)first <= fragment.getOperandCount()
+		&& count <= fragment.getOperandCount() - (uint)first + 1;
+}
+bool isValidLoweringOperandReference(LoweringFragment* fragment,
+	LoweringOperandDescriptor operand)
+{
+	if (operand.getKind() == LoweringOperandKind.VALUE)
+		return loweringValueExists(fragment, (LoweringValueId)operand.getValue());
+	if (operand.getKind() == LoweringOperandKind.LOCAL)
+		return operand.getValue() != 0 && operand.getValue() <= fragment.getLocalCount();
+	if (operand.getKind() == LoweringOperandKind.BLOCK)
+		return loweringBlockExists(fragment, (LoweringBlockId)operand.getValue());
+	if (operand.getKind() == LoweringOperandKind.BOOLEAN)
+		return operand.getImmediate() <= 1;
+	if (operand.getKind() == LoweringOperandKind.CLEANUP_REGION)
+		return operand.getValue() != 0 && operand.getValue() <= fragment.getCleanupCount();
+	if (operand.getKind() == LoweringOperandKind.EXCEPTION_REGION)
+		return operand.getValue() != 0 && operand.getValue() <= fragment.getExceptionCount();
+	if (operand.getKind() == LoweringOperandKind.SYMBOL || operand.getKind() == LoweringOperandKind.TYPE
+		|| operand.getKind() == LoweringOperandKind.CAPABILITY)
+		return operand.getValue() != 0;
+	return operand.getKind() != LoweringOperandKind.NONE;
+}
+bool isLoweringTerminator(LoweringOpcode opcode) => opcode == LoweringOpcode.BRANCH
+	|| opcode == LoweringOpcode.BRANCH_CONDITIONAL || opcode == LoweringOpcode.SWITCH
+	|| opcode == LoweringOpcode.RETURN || opcode == LoweringOpcode.THROW
+	|| opcode == LoweringOpcode.RETHROW || opcode == LoweringOpcode.YIELD;
+bool isLoweringOpcode(LoweringOpcode opcode) => opcode != LoweringOpcode.NONE
+	&& (uint)opcode <= (uint)LoweringOpcode.INTRINSIC;
+bool isLoweringOperandKind(LoweringOperandKind kind) => kind != LoweringOperandKind.NONE
+	&& (uint)kind <= (uint)LoweringOperandKind.CAPABILITY;
+bool isValidLoweringScalarType(LoweringScalarType value)
+{
+	if (value.getKind() == LoweringScalarKind.NONE) return true;
+	if (value.getKind() == LoweringScalarKind.VOID)
+		return value.getBitWidth() == 0 && value.getNativeWidth() == false;
+	if (value.getKind() == LoweringScalarKind.BOOL)
+		return value.getBitWidth() == 1 && value.getNativeWidth() == false;
+	if (value.getKind() != LoweringScalarKind.SIGNED_INTEGER
+		&& value.getKind() != LoweringScalarKind.UNSIGNED_INTEGER) return false;
+	if (value.getNativeWidth()) return value.getBitWidth() == 0;
+	return value.getBitWidth() == 8 || value.getBitWidth() == 16
+		|| value.getBitWidth() == 32 || value.getBitWidth() == 64;
+}
+bool requiresLoweringScalar(LoweringValueCategory category) =>
+	category == LoweringValueCategory.VOID || category == LoweringValueCategory.SCALAR
+	|| category == LoweringValueCategory.PARAMETER || category == LoweringValueCategory.LOCAL
+	|| category == LoweringValueCategory.CALL_RESULT || category == LoweringValueCategory.CONVERSION;
+LoweringValidationResult loweringValidationFailure(LoweringDiagnosticCode code,
+	uint record) => { FAILED, code, record };

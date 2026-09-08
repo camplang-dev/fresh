@@ -1,0 +1,669 @@
+namespace Camp;
+
+struct SemanticExecutableBindState
+{
+	SemanticExecutableBody* executable;
+	SemanticBodyAnalysis* analysis;
+	SemanticSignatureSet* signatures;
+	SyntaxTree* tree;
+	SemanticSignatureDescriptor signature;
+	DocumentId document;
+	bool failed;
+}
+
+/// Binds one callable body and projects its already-bound scalar semantics into
+/// immutable lowering-ready records. The projection never performs a second
+/// source-name or type-resolution pass.
+/// - analysis: Destination for the existing semantic bind and its bound records.
+/// - types: Existing semantic type system consumed by the semantic bind.
+/// - signatures: Existing semantic callable signatures.
+/// - inputs: Parsed source documents for the selected callable.
+/// - symbols: Existing declaration index consumed by the semantic bind.
+/// - body: The requested callable body.
+/// - allocator: Owns the returned immutable executable body.
+/// - target: Optional target facts used only by the existing semantic bind.
+/// @returns An immutable executable-body projection or the semantic diagnostic.
+public SemanticExecutableBindResult bindSemanticExecutableBody(
+	SemanticBodyAnalysis* analysis,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticSignatureId body,
+	within allocator,
+	ResolvedTarget* target = null)
+{
+	if (analysis == null || types == null || signatures == null || symbols == null
+		|| body.isNone())
+		return semanticExecutableFailure(OperationStatus.INVALID_ARGUMENT, default);
+	SemanticBodyBindResult semantic = bindSemanticBody(analysis, types, signatures,
+		inputs, symbols, body, target);
+	if (!semantic.succeeded())
+		return semanticExecutableFailure(semantic.status, semantic.diagnostic);
+	SemanticSignatureDescriptor signature = signatures.getSignature(body);
+	SyntaxTree* tree = bodySourceTree(inputs, signature.document);
+	SyntaxNodeDescriptor bodyNode = findSemanticBodyNode(tree, signature.span);
+	if (tree == null || bodyNode.id == (SyntaxId)0)
+		return semanticExecutableFailure(OperationStatus.NOT_FOUND,
+			{ SemanticBodyDiagnosticCode.BODY_NOT_FOUND, body,
+				{ signature.document, signature.span } });
+	SemanticExecutableBody* executable = within (allocator)
+		SemanticExecutableBody.begin(body, signature.symbol);
+	if (executable == null)
+		return semanticExecutableFailure(OperationStatus.RESOURCE_LIMIT,
+			{ SemanticBodyDiagnosticCode.RESOURCE_LIMIT, body,
+				{ signature.document, bodyNode.span } });
+	SemanticExecutableBindState state = {
+		executable,
+		analysis,
+		signatures,
+		tree,
+		signature,
+		signature.document,
+	};
+	semanticExecutableSeedParameters(&state);
+	SemanticExecutableBlockId root = semanticExecutableAppendBlock(&state,
+		(SemanticExecutableBlockId)0, bodyNode.id, bodyNode.span);
+	semanticExecutableLowerBlock(&state, bodyNode, root);
+	if (state.failed)
+	{
+		delete executable;
+		return semanticExecutableFailure(OperationStatus.RESOURCE_LIMIT,
+			{ SemanticBodyDiagnosticCode.RESOURCE_LIMIT, body,
+				{ signature.document, bodyNode.span } });
+	}
+	return { OperationStatus.OK, executable, default };
+}
+
+SemanticExecutableBindResult semanticExecutableFailure(
+	OperationStatus status,
+	SemanticBodyDiagnostic diagnostic) => { status, null, diagnostic };
+
+void semanticExecutableSeedParameters(SemanticExecutableBindState* state)
+{
+	for (uint ordinal = 0; ordinal < state.signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(
+			state.signature.id, ordinal);
+		if (parameter.getName().length == 0)
+			continue;
+		SyntaxNodeDescriptor syntax = semanticExecutableFindParameterNode(state.tree,
+			parameter.getSpan());
+		SemanticExecutableLocalDescriptor local = makeSemanticExecutableLocal(
+			parameter.getType(), syntax.id, { state.document, parameter.getSpan() },
+			parameter.getSpan().start, uint.MAX, true, parameter.getName());
+		if (local.getName().length == 0 || semanticExecutableAppendLocal(state, local).isNone())
+			state.failed = true;
+	}
+}
+
+SyntaxNodeDescriptor semanticExecutableFindParameterNode(SyntaxTree* tree, TextSpan span)
+{
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor candidate = default;
+		if (!tree.getNode(index, out candidate) || candidate.span.start != span.start
+			|| candidate.span.length != span.length)
+			continue;
+		if (candidate.kind == SyntaxNodeKind.VALUE_PARAMETER
+			|| candidate.kind == SyntaxNodeKind.THIS_PARAMETER
+			|| candidate.kind == SyntaxNodeKind.WITHIN_PARAMETER
+			|| candidate.kind == SyntaxNodeKind.SIZEOF_PARAMETER
+			|| candidate.kind == SyntaxNodeKind.TYPENAMEOF_PARAMETER
+			|| candidate.kind == SyntaxNodeKind.VTABLEOF_PARAMETER)
+			return candidate;
+	}
+	return default;
+}
+
+void semanticExecutableLowerBlock(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor syntax,
+	SemanticExecutableBlockId block)
+{
+	for (uint index = 0; index < syntax.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(syntax.id, index, out child)
+			|| child.kind != SyntaxChildKind.NODE)
+			continue;
+		if (child.node.kind == SyntaxNodeKind.BLOCK_STATEMENT)
+		{
+			SemanticExecutableBlockId nested = semanticExecutableAppendBlock(state,
+				block, child.node.id, child.node.span);
+			semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+				SemanticExecutableStatementKind.BLOCK, block, nested,
+				(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0,
+				(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0,
+				child.node.id, { state.document, child.node.span }));
+			semanticExecutableLowerBlock(state, child.node, nested);
+		}
+		else if (semanticExecutableIsKeyword(state.tree, child.node, "else"))
+			continue;
+		else if (bodyIsStatementKind(child.node.kind))
+			semanticExecutableLowerStatement(state, child.node, block);
+	}
+}
+
+void semanticExecutableLowerStatement(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor statement,
+	SemanticExecutableBlockId block)
+{
+	if (statement.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
+	{
+		SemanticExecutableLocalId local = semanticExecutableAppendDeclaredLocal(state,
+			statement);
+		SyntaxNodeDescriptor assignment = bodyDirectNode(state.tree, statement,
+			SyntaxNodeKind.ASSIGNMENT, 0);
+		SemanticExecutableValueId initializer = assignment.id == (SyntaxId)0
+			? (SemanticExecutableValueId)0
+			: semanticExecutableLowerExpression(state,
+				semanticExecutableLastExpression(state.tree, assignment));
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.LOCAL_DECLARATION, block,
+			(SemanticExecutableBlockId)0, (SemanticExecutableBlockId)0, initializer,
+			local, state.signature.symbol, (SymbolId)0, statement.id,
+			{ state.document, statement.span }));
+		return;
+	}
+	if (statement.kind == SyntaxNodeKind.EXPRESSION_STATEMENT)
+	{
+		SyntaxNodeDescriptor expression = bodyFirstDirectNode(state.tree, statement);
+		SemanticExecutableValueId value = semanticExecutableLowerExpression(state, expression);
+		SemanticExecutableValueDescriptor descriptor = semanticExecutableValue(state, value);
+		SemanticExecutableStatementKind kind = descriptor.getKind()
+			== SemanticExecutableValueKind.ASSIGNMENT
+			? SemanticExecutableStatementKind.STORE : SemanticExecutableStatementKind.EXPRESSION;
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(kind,
+			block, (SemanticExecutableBlockId)0, (SemanticExecutableBlockId)0, value,
+			descriptor.getLocal(), state.signature.symbol,
+			descriptor.getReferencedSymbol(), statement.id,
+			{ state.document, statement.span }));
+		return;
+	}
+	if (statement.kind == SyntaxNodeKind.KEYWORD_STATEMENT)
+	{
+		semanticExecutableLowerKeyword(state, statement, block);
+		return;
+	}
+	if (statement.kind == SyntaxNodeKind.BLOCK_STATEMENT)
+	{
+		SemanticExecutableBlockId nested = semanticExecutableAppendBlock(state, block,
+			statement.id, statement.span);
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.BLOCK, block, nested,
+			(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0,
+			(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0,
+			statement.id, { state.document, statement.span }));
+		semanticExecutableLowerBlock(state, statement, nested);
+		return;
+	}
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.UNSUPPORTED, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0,
+		(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0,
+		statement.id, { state.document, statement.span }));
+}
+
+void semanticExecutableLowerKeyword(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor statement,
+	SemanticExecutableBlockId block)
+{
+	fixed char[16] text = default;
+	uint length = bodyFirstToken(state.tree, statement, text);
+	const char[] keyword = text[..length];
+	if (bodyTextEquals(keyword, "return"))
+	{
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.RETURN, block, (SemanticExecutableBlockId)0,
+			(SemanticExecutableBlockId)0, semanticExecutableLowerExpression(state,
+				semanticExecutableFirstExpression(state.tree, statement)),
+			(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0,
+			statement.id, { state.document, statement.span }));
+		return;
+	}
+	if (bodyTextEquals(keyword, "if") || bodyTextEquals(keyword, "while"))
+	{
+		SyntaxNodeDescriptor condition = bodyDescendantNode(state.tree, statement,
+			SyntaxNodeKind.CONDITION_CLAUSE, 0);
+		if (condition.id == (SyntaxId)0)
+			condition = bodyDescendantNode(state.tree, statement,
+				SyntaxNodeKind.CLAUSE_CONDITION, 0);
+		SyntaxNodeDescriptor nestedSyntax = bodyDirectNode(state.tree, statement,
+			SyntaxNodeKind.BLOCK_STATEMENT, 0);
+		SemanticExecutableBlockId nested = nestedSyntax.id == (SyntaxId)0
+			? (SemanticExecutableBlockId)0 : semanticExecutableAppendBlock(state, block,
+				nestedSyntax.id, nestedSyntax.span);
+		SyntaxNodeDescriptor alternateSyntax = default;
+		if (bodyTextEquals(keyword, "if"))
+		{
+			SyntaxNodeDescriptor alternate = semanticExecutableNextStatement(state.tree,
+				statement);
+			if (semanticExecutableIsKeyword(state.tree, alternate, "else"))
+				alternateSyntax = bodyDirectNode(state.tree, alternate,
+					SyntaxNodeKind.BLOCK_STATEMENT, 0);
+		}
+		SemanticExecutableBlockId alternateBlock = alternateSyntax.id == (SyntaxId)0
+			? (SemanticExecutableBlockId)0 : semanticExecutableAppendBlock(state, block,
+				alternateSyntax.id, alternateSyntax.span);
+		SemanticExecutableStatementKind kind = bodyTextEquals(keyword, "if")
+			? SemanticExecutableStatementKind.IF : SemanticExecutableStatementKind.WHILE;
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(kind,
+			block, nested, alternateBlock,
+			semanticExecutableLowerExpression(state,
+				semanticExecutableFirstExpression(state.tree, condition)),
+			(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0,
+			statement.id, { state.document, statement.span }));
+		if (!nested.isNone())
+			semanticExecutableLowerBlock(state, nestedSyntax, nested);
+		if (!alternateBlock.isNone())
+			semanticExecutableLowerBlock(state, alternateSyntax, alternateBlock);
+		return;
+	}
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.UNSUPPORTED, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0,
+		(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0,
+		statement.id, { state.document, statement.span }));
+}
+
+SemanticExecutableValueId semanticExecutableLowerExpression(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor expression)
+{
+	if (expression.id == (SyntaxId)0)
+		return (SemanticExecutableValueId)0;
+	SemanticBoundExpressionDescriptor bound = semanticExecutableBound(state, expression.id);
+	SemanticExecutableValueDescriptor result = makeSemanticExecutableValue(
+		bound.type, state.signature.symbol, bound.referencedSymbol,
+		expression.id,
+		{ state.document, expression.span });
+	if (expression.kind == SyntaxNodeKind.LITERAL_EXPRESSION)
+		return semanticExecutableLowerLiteral(state, expression, result);
+	if (expression.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+	{
+		SemanticExecutableLocalId local = semanticExecutableFindLocal(state, expression);
+		setSemanticExecutableValueLocal(&result, local);
+		SemanticExecutableValueKind kind = local.isNone()
+			? SemanticExecutableValueKind.UNSUPPORTED : SemanticExecutableValueKind.LOAD;
+		setSemanticExecutableValueKind(&result, kind);
+		return semanticExecutableAppendValue(state, result);
+	}
+	if (expression.kind == SyntaxNodeKind.BINARY_EXPRESSION)
+	{
+		SemanticExecutableOperator operation = semanticExecutableOperator(state.tree, expression);
+		setSemanticExecutableValueOperator(&result, operation);
+		SemanticExecutableValueKind kind = semanticExecutableIsComparison(operation)
+			? SemanticExecutableValueKind.COMPARISON : SemanticExecutableValueKind.BINARY;
+		setSemanticExecutableValueKind(&result, kind);
+		return semanticExecutableAppendOperation(state, result, expression);
+	}
+	if (expression.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
+	{
+		setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.ASSIGNMENT);
+		setSemanticExecutableValueOperator(&result,
+			semanticExecutableOperator(state.tree, expression));
+		SyntaxNodeDescriptor left = bodyFirstDirectNode(state.tree, expression);
+		setSemanticExecutableValueLocal(&result, semanticExecutableFindLocal(state, left));
+		return semanticExecutableAppendOperation(state, result, expression);
+	}
+	if (expression.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+		&& bodyDescendantNode(state.tree, expression,
+			SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0)
+	{
+		setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.DIRECT_CALL);
+		setSemanticExecutableValueSignature(&result,
+			state.signatures.findBySymbol(result.getReferencedSymbol()));
+		return semanticExecutableAppendCall(state, result, expression);
+	}
+	if (expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		return semanticExecutableLowerExpression(state,
+			semanticExecutableFirstExpression(state.tree, expression));
+	setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.UNSUPPORTED);
+	return semanticExecutableAppendValue(state, result);
+}
+
+SemanticExecutableValueId semanticExecutableLowerLiteral(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor literal,
+	SemanticExecutableValueDescriptor result)
+{
+	fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] text = default;
+	uint length = bodyFirstToken(state.tree, literal, text);
+	if (bodyTextEquals(text[..length], "true") || bodyTextEquals(text[..length], "false"))
+	{
+		setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.BOOL_LITERAL);
+		setSemanticExecutableBooleanLiteral(&result,
+			bodyTextEquals(text[..length], "true"));
+	}
+	else
+	{
+		long integer = 0;
+		if (semanticExecutableParseInteger(text[..length], out integer))
+		{
+			setSemanticExecutableValueKind(&result,
+				SemanticExecutableValueKind.INTEGER_LITERAL);
+			setSemanticExecutableIntegerLiteral(&result, integer);
+		}
+		else
+			setSemanticExecutableValueKind(&result,
+				SemanticExecutableValueKind.UNSUPPORTED);
+	}
+	return semanticExecutableAppendValue(state, result);
+}
+
+SemanticExecutableValueId semanticExecutableAppendOperation(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor result,
+	SyntaxNodeDescriptor expression)
+{
+	uint operandStart = state.executable.getOperandCount();
+	uint operandCount = 0;
+	while (semanticExecutableOperationOperand(state.tree, expression,
+		operandCount).id != (SyntaxId)0)
+		operandCount++;
+	setSemanticExecutableValueOperands(&result, operandStart, operandCount);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
+	for (uint ordinal = 0; ordinal < operandCount; ordinal++)
+		semanticExecutableAppendOperand(state, { id,
+			semanticExecutableLowerExpression(state,
+				semanticExecutableOperationOperand(state.tree, expression, ordinal)) });
+	return id;
+}
+
+SemanticExecutableValueId semanticExecutableAppendCall(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor result,
+	SyntaxNodeDescriptor expression)
+{
+	uint argumentStart = state.executable.getArgumentCount();
+	SyntaxNodeDescriptor call = bodyDescendantNode(state.tree, expression,
+		SyntaxNodeKind.CALL_POSTFIX, 0);
+	SyntaxNodeDescriptor arguments = bodyDirectNode(state.tree, call,
+		SyntaxNodeKind.ARGUMENT_LIST, 0);
+	uint argumentCount = 0;
+	for (uint index = 0; index < arguments.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (state.tree.getChild(arguments.id, index, out child)
+			&& child.kind == SyntaxChildKind.NODE && child.node.kind == SyntaxNodeKind.ARGUMENT)
+			argumentCount++;
+	}
+	setSemanticExecutableValueArguments(&result, argumentStart, argumentCount);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
+	uint ordinal = 0;
+	for (uint argumentIndex = 0; argumentIndex < arguments.childCount; argumentIndex++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(arguments.id, argumentIndex, out child)
+			|| child.kind != SyntaxChildKind.NODE || child.node.kind != SyntaxNodeKind.ARGUMENT)
+			continue;
+		semanticExecutableAppendArgument(state, { id,
+			semanticExecutableLowerExpression(state,
+				semanticExecutableFirstExpression(state.tree, child.node)), ordinal++ });
+	}
+	return id;
+}
+
+SyntaxNodeDescriptor semanticExecutableOperationOperand(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor operation,
+	uint ordinal)
+{
+	uint found = 0;
+	for (uint index = 0; index < operation.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(operation.id, index, out child)
+			|| child.kind != SyntaxChildKind.NODE)
+			continue;
+		SyntaxNodeDescriptor operand = child.node;
+		if (operand.kind == SyntaxNodeKind.BINARY_EXPRESSION_PART)
+			operand = semanticExecutableFirstExpression(tree, operand);
+		if (!bodyIsExpressionKind(operand.kind))
+			continue;
+		if (found++ == ordinal)
+			return operand;
+	}
+	return default;
+}
+
+bool semanticExecutableIsKeyword(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor statement,
+	const char[] keyword)
+{
+	if (statement.id == (SyntaxId)0 || statement.kind != SyntaxNodeKind.KEYWORD_STATEMENT)
+		return false;
+	fixed char[16] text = default;
+	uint length = bodyFirstToken(tree, statement, text);
+	return bodyTextEquals(text[..length], keyword);
+}
+
+SyntaxNodeDescriptor semanticExecutableNextStatement(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor statement)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(statement.id);
+	bool found = false;
+	for (uint index = 0; index < parent.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(parent.id, index, out child)
+			|| child.kind != SyntaxChildKind.NODE || !bodyIsStatementKind(child.node.kind))
+			continue;
+		if (found) return child.node;
+		found = child.node.id == statement.id;
+	}
+	return default;
+}
+
+SemanticExecutableLocalId semanticExecutableAppendDeclaredLocal(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor declaration)
+{
+	SyntaxNodeDescriptor target = bodyDirectNode(state.tree, declaration,
+		SyntaxNodeKind.DECLARATION_TARGET, 0);
+	if (target.id == (SyntaxId)0)
+		return (SemanticExecutableLocalId)0;
+	SemanticTypeId type = (SemanticTypeId)0;
+	SyntaxNodeDescriptor assignment = bodyDirectNode(state.tree, declaration,
+		SyntaxNodeKind.ASSIGNMENT, 0);
+	if (assignment.id != (SyntaxId)0)
+		type = semanticExecutableBound(state,
+			semanticExecutableLastExpression(state.tree, assignment).id).type;
+	fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, target, name);
+	if (length == 0)
+	{
+		state.failed = true;
+		return (SemanticExecutableLocalId)0;
+	}
+	SemanticExecutableLocalDescriptor local = makeSemanticExecutableLocal(type,
+		target.id, { state.document, target.span }, target.span.start,
+		semanticExecutableScopeEnd(state.tree, target), false, name[..length]);
+	return semanticExecutableAppendLocal(state, local);
+}
+
+SemanticExecutableLocalId semanticExecutableFindLocal(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor name)
+{
+	if (name.id == (SyntaxId)0)
+		return (SemanticExecutableLocalId)0;
+	fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] text = default;
+	uint length = bodyLastIdentifier(state.tree, name, text);
+	SemanticExecutableLocalId result = (SemanticExecutableLocalId)0;
+	uint latest = 0;
+	for (uint index = 0; index < state.executable.getLocalCount(); index++)
+	{
+		SemanticExecutableLocalDescriptor local = state.executable.getLocal(index);
+		if (local.getDeclarationStart() <= name.span.start && local.getScopeEnd() > name.span.start
+			&& local.getDeclarationStart() >= latest
+			&& bodyTextEquals(local.getName(), text[..length]))
+		{
+			result = local.getId();
+			latest = local.getDeclarationStart();
+		}
+	}
+	return result;
+}
+
+uint semanticExecutableScopeEnd(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(node.id);
+	while (parent.id != (SyntaxId)0)
+	{
+		if (parent.kind == SyntaxNodeKind.BLOCK_STATEMENT
+			|| parent.kind == SyntaxNodeKind.BLOCK_METHOD_BODY
+			|| parent.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY)
+			return parent.span.start + parent.span.length;
+		parent = tree.getParent(parent.id);
+	}
+	return uint.MAX;
+}
+
+SemanticExecutableBlockId semanticExecutableAppendBlock(
+	SemanticExecutableBindState* state,
+	SemanticExecutableBlockId parent,
+	SyntaxId syntax,
+	TextSpan span)
+{
+	SemanticExecutableBlockDescriptor block = makeSemanticExecutableBlock(parent,
+		syntax, { state.document, span }, state.executable.getStatementCount());
+	SemanticExecutableBlockId result = state.executable.appendBlock(block);
+	if (result.isNone()) state.failed = true;
+	return result;
+}
+
+void semanticExecutableAppendStatement(
+	SemanticExecutableBindState* state,
+	SemanticExecutableStatementDescriptor statement)
+{
+	if (state.executable.appendStatement(statement).isNone())
+		state.failed = true;
+}
+
+SemanticExecutableValueId semanticExecutableAppendValue(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor value)
+{
+	SemanticExecutableValueId result = state.executable.appendValue(value);
+	if (result.isNone()) state.failed = true;
+	return result;
+}
+
+SemanticExecutableLocalId semanticExecutableAppendLocal(
+	SemanticExecutableBindState* state,
+	SemanticExecutableLocalDescriptor local)
+{
+	SemanticExecutableLocalId result = state.executable.appendLocal(local);
+	if (result.isNone()) state.failed = true;
+	return result;
+}
+
+void semanticExecutableAppendOperand(
+	SemanticExecutableBindState* state,
+	SemanticExecutableOperandDescriptor operand)
+{
+	if (!state.executable.appendOperand(operand)) state.failed = true;
+}
+
+void semanticExecutableAppendArgument(
+	SemanticExecutableBindState* state,
+	SemanticExecutableArgumentDescriptor argument)
+{
+	if (!state.executable.appendArgument(argument)) state.failed = true;
+}
+
+SemanticExecutableValueDescriptor semanticExecutableValue(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueId id) => id.isNone()
+	? default : state.executable.getValue((uint)id - 1);
+
+SemanticBoundExpressionDescriptor semanticExecutableBound(
+	SemanticExecutableBindState* state,
+	SyntaxId syntax)
+{
+	for (uint index = 0; index < state.analysis.getExpressionCount(); index++)
+	{
+		SemanticBoundExpressionDescriptor value = state.analysis.getExpression(index);
+		if (value.body == state.signature.id && value.syntax == syntax)
+			return value;
+	}
+	return default;
+}
+
+SyntaxNodeDescriptor semanticExecutableFirstExpression(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node)
+{
+	for (uint index = 0; index < node.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(node.id, index, out child) && child.kind == SyntaxChildKind.NODE
+			&& bodyIsExpressionKind(child.node.kind))
+			return child.node;
+	}
+	return default;
+}
+
+SyntaxNodeDescriptor semanticExecutableLastExpression(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor result = default;
+	for (uint index = 0; index < node.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(node.id, index, out child) && child.kind == SyntaxChildKind.NODE
+			&& bodyIsExpressionKind(child.node.kind))
+			result = child.node;
+	}
+	return result;
+}
+
+SemanticExecutableOperator semanticExecutableOperator(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node)
+{
+	if (bodyNodeHasToken(tree, node, "+=")) return SemanticExecutableOperator.ADD_ASSIGN;
+	if (bodyNodeHasToken(tree, node, "-=")) return SemanticExecutableOperator.SUBTRACT_ASSIGN;
+	if (bodyNodeHasToken(tree, node, "*=")) return SemanticExecutableOperator.MULTIPLY_ASSIGN;
+	if (bodyNodeHasToken(tree, node, "/=")) return SemanticExecutableOperator.DIVIDE_ASSIGN;
+	if (bodyNodeHasToken(tree, node, "%=")) return SemanticExecutableOperator.REMAINDER_ASSIGN;
+	if (bodyNodeHasToken(tree, node, "==")) return SemanticExecutableOperator.EQUAL;
+	if (bodyNodeHasToken(tree, node, "!=")) return SemanticExecutableOperator.NOT_EQUAL;
+	if (bodyNodeHasToken(tree, node, "<=")) return SemanticExecutableOperator.LESS_EQUAL;
+	if (bodyNodeHasToken(tree, node, ">=")) return SemanticExecutableOperator.GREATER_EQUAL;
+	if (bodyNodeHasToken(tree, node, "&&")) return SemanticExecutableOperator.LOGICAL_AND;
+	if (bodyNodeHasToken(tree, node, "||")) return SemanticExecutableOperator.LOGICAL_OR;
+	if (bodyNodeHasToken(tree, node, "+")) return SemanticExecutableOperator.ADD;
+	if (bodyNodeHasToken(tree, node, "-")) return SemanticExecutableOperator.SUBTRACT;
+	if (bodyNodeHasToken(tree, node, "*")) return SemanticExecutableOperator.MULTIPLY;
+	if (bodyNodeHasToken(tree, node, "/")) return SemanticExecutableOperator.DIVIDE;
+	if (bodyNodeHasToken(tree, node, "%")) return SemanticExecutableOperator.REMAINDER;
+	if (bodyNodeHasToken(tree, node, "<")) return SemanticExecutableOperator.LESS;
+	if (bodyNodeHasToken(tree, node, ">")) return SemanticExecutableOperator.GREATER;
+	return SemanticExecutableOperator.ASSIGN;
+}
+
+bool semanticExecutableIsComparison(SemanticExecutableOperator value) =>
+	value == SemanticExecutableOperator.EQUAL || value == SemanticExecutableOperator.NOT_EQUAL
+	|| value == SemanticExecutableOperator.LESS || value == SemanticExecutableOperator.LESS_EQUAL
+	|| value == SemanticExecutableOperator.GREATER || value == SemanticExecutableOperator.GREATER_EQUAL
+	|| value == SemanticExecutableOperator.LOGICAL_AND || value == SemanticExecutableOperator.LOGICAL_OR;
+
+bool semanticExecutableParseInteger(const char[] text, out long value)
+{
+	value = 0;
+	if (text.length == 0) return false;
+	for (nuint index = 0; index < text.length; index++)
+	{
+		if (text[index] < '0' || text[index] > '9') return false;
+		value = value * 10 + (text[index] - '0');
+	}
+	return true;
+}

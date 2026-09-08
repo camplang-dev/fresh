@@ -7,8 +7,10 @@ without copying Waystone behavior or backend tables.
 
 The module owns no target definitions, layout rules, ABI rules, or extension
 loading policy. Those remain in `wstn-target`. Compiler frontend modules consume
-the copied atom spellings through this façade and do not reference Waystone
-types directly.
+the copied target descriptors through this façade. When a compiler-owned bridge
+needs the selected Waystone context, `borrowResolvedTargetWaystoneContext`
+returns a non-owning opaque `nuint` that is valid only while the resolved target
+remains live.
 
 `beginTargetCatalogFixtureForTest` is a portable compiler-internal test seam.
 It is production-compiled because a static dependent test module cannot import

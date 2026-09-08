@@ -1,0 +1,785 @@
+namespace Camp;
+
+internal inline uint CAMP_WIR_MAX_FUNCTIONS = 255;
+internal inline uint CAMP_WIR_MAX_REGISTERS = 255;
+internal inline uint CAMP_WIR_MAX_CALL_ARGUMENTS = 16;
+
+/// Bounds one emission transaction. Smaller limits prove atomic capacity
+/// failure in maintained tests; callers cannot raise the fixed hard caps.
+internal struct CampWirEmissionLimits
+{
+	uint maxFunctions;
+	uint maxRegisters;
+	uint maxCallArguments;
+}
+
+internal CampWirEmissionLimits defaultCampWirEmissionLimits() => {
+	CAMP_WIR_MAX_FUNCTIONS,
+	CAMP_WIR_MAX_REGISTERS,
+	CAMP_WIR_MAX_CALL_ARGUMENTS,
+};
+
+CampWirEmissionLimits normalizeCampWirEmissionLimits(CampWirEmissionLimits value)
+{
+	CampWirEmissionLimits defaults = defaultCampWirEmissionLimits();
+	if (value.maxFunctions == 0 || value.maxFunctions > defaults.maxFunctions)
+		value.maxFunctions = defaults.maxFunctions;
+	if (value.maxRegisters == 0 || value.maxRegisters > defaults.maxRegisters)
+		value.maxRegisters = defaults.maxRegisters;
+	if (value.maxCallArguments == 0 || value.maxCallArguments > defaults.maxCallArguments)
+		value.maxCallArguments = defaults.maxCallArguments;
+	return value;
+}
+
+struct CampWirBodyEmission
+{
+	LoweringBodyDescriptor body;
+	CampWirFunctionId function;
+	uint codeStart;
+	byte parameterCount;
+	byte registerCount;
+	byte callScratchFirst;
+	uint mapStart;
+}
+
+struct CampWirBranchPatch
+{
+	uint codeOffset;
+	LoweringBlockId target;
+	bool conditional;
+	byte conditionRegister;
+}
+
+/// Emits a verified portable Waystone WIR module for a completed lowering fragment.
+/// @remarks The B7.2 scalar convention is deliberately compact: constants carry one
+/// immediate operand; loads and stores name a local; binary operations carry left
+/// then right values; direct calls carry a symbol then ordered values; conditional
+/// branches carry condition, false target, then true target.
+internal escaped CampWirLoweringResult emitCampWir(
+	LoweringFragment* fragment,
+	LoweringBodyId entryBody = default,
+	CampWirEmissionLimits limits = default,
+	within allocator)
+{
+	limits = normalizeCampWirEmissionLimits(limits);
+	LoweringValidationResult validation = validateLoweringFragment(fragment);
+	if (!validation.succeeded())
+		return campWirFailure(INVALID_LOWERING, validation.record, default, default);
+	if (fragment.getBodyCount() == 0 || fragment.getBodyCount() > limits.maxFunctions)
+		return campWirFailure(FUNCTION_CAPACITY_EXCEEDED, 0, default, default);
+	if (entryBody == (LoweringBodyId)0)
+		entryBody = fragment.getBody(0).getId();
+	if ((uint)entryBody == 0 || (uint)entryBody > fragment.getBodyCount())
+		return campWirFailure(INVALID_LOWERING, 0, default, default);
+
+	byte[] valueRegisters = new byte[fragment.getValueCount()] finally delete;
+	bool[] valueAssigned = new bool[fragment.getValueCount()] finally delete;
+	ushort[] localSlots = new ushort[fragment.getLocalCount()] finally delete;
+	uint[] blockCodeOffsets = new uint[fragment.getBlockCount()] finally delete;
+	CampWirFunctionId[] bodyFunctions = new CampWirFunctionId[fragment.getBodyCount()] finally delete;
+	CampWirBodyEmission[] bodies = new CampWirBodyEmission[fragment.getBodyCount()] finally delete;
+	bool[] bodyReturnsVoid = new bool[fragment.getBodyCount()] finally delete;
+	CampWirInstructionMap[] maps = new CampWirInstructionMap[
+		fragment.getInstructionCount() * (CAMP_WIR_MAX_CALL_ARGUMENTS + 2)] finally delete;
+	CampWirFunctionMap[] functions = new CampWirFunctionMap[fragment.getBodyCount()] finally delete;
+	CampWirCallDependency[] dependencies = new CampWirCallDependency[
+		fragment.getInstructionCount()] finally delete;
+	CampWirBranchPatch[] patches = new CampWirBranchPatch[
+		fragment.getInstructionCount() * 2] finally delete;
+	if ((fragment.getValueCount() != 0 && (valueRegisters.elements == null
+		|| valueAssigned.elements == null))
+		|| (fragment.getLocalCount() != 0 && localSlots.elements == null)
+		|| blockCodeOffsets.elements == null || bodyFunctions.elements == null
+		|| bodies.elements == null || bodyReturnsVoid.elements == null
+		|| maps.elements == null || functions.elements == null || dependencies.elements == null
+		|| patches.elements == null)
+		return campWirFailure(EMISSION_FAILED, 0, default, default);
+
+	for (uint bodyIndex = 0; bodyIndex < fragment.getBodyCount(); bodyIndex++)
+	{
+		bodies[bodyIndex].body = fragment.getBody(bodyIndex);
+		CampWirDiagnostic preparation = campWirPrepareBody(fragment, &bodies[bodyIndex],
+			valueRegisters, valueAssigned, localSlots, limits);
+		if (!preparation.succeeded())
+			return makeCampWirLoweringResult(OperationStatus.FAILED,
+				(escaped CampWirModule*)null, preparation);
+		if (!campWirBodyReturnKind(fragment, bodies[bodyIndex].body, out bodyReturnsVoid[bodyIndex]))
+			return campWirFailure(INVALID_LOWERING, 0,
+				bodies[bodyIndex].body.getCauseSymbol(),
+				campWirRootLocation(fragment, bodies[bodyIndex].body));
+		bool declaredVoid = bodies[bodyIndex].body.getResultScalar().getKind()
+			== LoweringScalarKind.VOID;
+		if (bodyReturnsVoid[bodyIndex] != declaredVoid)
+			return campWirFailure(INVALID_LOWERING, 0,
+				bodies[bodyIndex].body.getCauseSymbol(),
+				campWirRootLocation(fragment, bodies[bodyIndex].body));
+	}
+
+	Wstn::WirEmitter* emitter = new Wstn::WirEmitter() finally delete;
+	emitter.beginModule({ true });
+	Wstn::WirTypeId integerType = emitter.addPrimitiveType(C_INT);
+	Wstn::WirTypeId voidType = emitter.addPrimitiveType(VOID);
+	Wstn::WirTypeId[] functionReturnTypes = new Wstn::WirTypeId[fragment.getBodyCount()] finally delete;
+	if (integerType == (Wstn::WirTypeId)0 || voidType == (Wstn::WirTypeId)0
+		|| functionReturnTypes.elements == null)
+		return campWirFailure(EMISSION_FAILED, 0, default, default);
+
+	for (uint prototypeBodyIndex = 0; prototypeBodyIndex < fragment.getBodyCount(); prototypeBodyIndex++)
+	{
+		CampWirBodyEmission body = bodies[prototypeBodyIndex];
+		Wstn::WirTypeId returnType = bodyReturnsVoid[prototypeBodyIndex] ? voidType : integerType;
+		Wstn::WirFunctionId function = emitter.addFunctionPrototype(
+			emitter.addString("camp.body"), returnType, body.parameterCount);
+		if (function == (Wstn::WirFunctionId)0)
+			return campWirFailure(FUNCTION_CAPACITY_EXCEEDED, 0, body.body.getCauseSymbol(),
+				campWirRootLocation(fragment, body.body));
+		fixed Wstn::WirTypeId[CAMP_WIR_MAX_CALL_ARGUMENTS] parameterTypes = default;
+		for (uint parameter = 0; parameter < body.parameterCount; parameter++)
+			parameterTypes[parameter] = integerType;
+		emitter.setFunctionSignature(function, returnType,
+			parameterTypes[..body.parameterCount], 0);
+		bodyFunctions[prototypeBodyIndex] = (CampWirFunctionId)function.raw();
+		functionReturnTypes[prototypeBodyIndex] = returnType;
+		functions[prototypeBodyIndex] = makeCampWirFunctionMap((CampWirFunctionId)function.raw(),
+			body.body.getId(), body.body.getCauseSymbol(), campWirRootLocation(fragment, body.body));
+	}
+
+	uint mapCount = 0;
+	uint dependencyCount = 0;
+	uint patchCount = 0;
+	for (uint emissionBodyIndex = 0; emissionBodyIndex < fragment.getBodyCount(); emissionBodyIndex++)
+	{
+		CampWirBodyEmission body = bodies[emissionBodyIndex];
+		body.function = bodyFunctions[emissionBodyIndex];
+		Wstn::WirFunctionId function = (Wstn::WirFunctionId)(uint)body.function;
+		emitter.beginFunction(function, body.registerCount, body.parameterCount);
+		for (byte register = 0; register < body.registerCount; register++)
+			emitter.setRegisterType(register, integerType);
+		campWirAddBodyLocals(fragment, body.body.getId(), function, integerType,
+			localSlots, emitter);
+		body.codeStart = emitter.codeOffset();
+		uint bodyPatchStart = patchCount;
+
+		for (uint blockOffset = 0; blockOffset < body.body.getBlockCount(); blockOffset++)
+		{
+			LoweringBlockDescriptor block = fragment.getBlock(
+				body.body.getFirstBlock() - 1 + blockOffset);
+			blockCodeOffsets[(uint)block.getId() - 1] = emitter.codeOffset();
+			for (uint instructionOffset = 0;
+				instructionOffset < block.getInstructionCount(); instructionOffset++)
+			{
+				LoweringInstructionDescriptor instruction = fragment.getInstruction(
+					(uint)block.getFirstInstruction() - 1 + instructionOffset);
+				CampWirDiagnostic emitted = campWirEmitInstruction(
+					fragment, instruction, body, valueRegisters, valueAssigned, localSlots,
+					bodyFunctions, functionReturnTypes, integerType, emitter, maps, &mapCount, dependencies,
+					&dependencyCount, patches, &patchCount, limits);
+				if (!emitted.succeeded())
+					return makeCampWirLoweringResult(OperationStatus.FAILED,
+						(escaped CampWirModule*)null, emitted);
+			}
+		}
+		CampWirDiagnostic patched = campWirPatchBodyBranches(fragment, body, blockCodeOffsets,
+			patches, bodyPatchStart, patchCount, emitter);
+		if (!patched.succeeded())
+			return makeCampWirLoweringResult(OperationStatus.FAILED,
+				(escaped CampWirModule*)null, patched);
+		emitter.finishFunction();
+	}
+
+	Wstn::WirEmitResult emitted = emitter.finish();
+	if (!emitted.succeeded())
+	{
+		emitted.release();
+		return campWirFailure(VERIFICATION_FAILED, 0, default, default);
+	}
+	CampWirLoweringResult published = campWirPublishVerifiedModule(emitted.getBytes(),
+		(const CampWirInstructionMap[])maps[..mapCount], emitter.codeOffset(),
+		(const CampWirFunctionMap[])functions[..fragment.getBodyCount()],
+		(const CampWirCallDependency[])dependencies[..dependencyCount], bodyFunctions[(uint)entryBody - 1]);
+	emitted.release();
+	return published;
+}
+
+/// Verifies and atomically publishes a Camp-owned WIR image and provenance map.
+/// Any malformed candidate fails before a module can be observed.
+internal escaped CampWirLoweringResult campWirPublishVerifiedModule(
+	const byte[] candidate,
+	const CampWirInstructionMap[] maps,
+	uint emittedInstructionCount,
+	const CampWirFunctionMap[] functions,
+	const CampWirCallDependency[] dependencies,
+	CampWirFunctionId entry,
+	within allocator)
+{
+	Wstn::WirVerifyResult verified = Wstn::verifyWirImage(candidate);
+	if (!verified.succeeded())
+		return campWirFailure(VERIFICATION_FAILED, 0, default, default);
+	byte[] image = new byte[candidate.length];
+	if (image.elements == null)
+		return campWirFailure(EMISSION_FAILED, 0, default, default);
+	for (uint imageIndex = 0; imageIndex < image.length; imageIndex++)
+		image[imageIndex] = candidate[imageIndex];
+
+	CampWirModule* module = new CampWirModule();
+	if (module == null)
+	{
+		delete image;
+		return campWirFailure(EMISSION_FAILED, 0, default, default);
+	}
+	if (!module.complete((escaped byte[])image, maps, emittedInstructionCount,
+		functions, dependencies, entry))
+	{
+		delete module;
+		delete image;
+		return campWirFailure(EMISSION_FAILED, 0, default, default);
+	}
+	return makeCampWirLoweringResult(OperationStatus.OK, module, default);
+}
+
+CampWirDiagnostic campWirPrepareBody(
+	LoweringFragment* fragment,
+	CampWirBodyEmission* body,
+	byte[] valueRegisters,
+	bool[] valueAssigned,
+	ushort[] localSlots,
+	CampWirEmissionLimits limits)
+{
+	if (!campWirSupportsBodyResultScalar(body.body.getResultScalar()))
+		return campWirDiagnostic(UNSUPPORTED_LOWERING, (LoweringInstructionId)0,
+			body.body.getCauseSymbol(), campWirRootLocation(fragment, body.body));
+	uint parameterCount = 0;
+	for (uint localIndex = 0; localIndex < fragment.getLocalCount(); localIndex++)
+	{
+		LoweringLocalDescriptor local = fragment.getLocal(localIndex);
+		if (local.getBody() != body.body.getId()
+			|| local.getCategory() != LoweringValueCategory.PARAMETER)
+			continue;
+		if (local.getOrdinal() >= limits.maxRegisters)
+			return campWirDiagnostic(REGISTER_CAPACITY_EXCEEDED, (LoweringInstructionId)0,
+				local.getSemanticSymbol(), campWirOriginLocation(fragment, local.getOrigin()));
+		if (local.getOrdinal() + 1 > parameterCount)
+			parameterCount = local.getOrdinal() + 1;
+		localSlots[localIndex] = (ushort)(local.getOrdinal() + 1);
+	}
+	uint nextRegister = parameterCount;
+	uint maximumCallArguments = 0;
+	for (uint blockOffset = 0; blockOffset < body.body.getBlockCount(); blockOffset++)
+	{
+		LoweringBlockDescriptor block = fragment.getBlock(
+			body.body.getFirstBlock() - 1 + blockOffset);
+		for (uint instructionOffset = 0; instructionOffset < block.getInstructionCount();
+			instructionOffset++)
+		{
+			LoweringInstructionDescriptor instruction = fragment.getInstruction(
+				(uint)block.getFirstInstruction() - 1 + instructionOffset);
+			if (instruction.getOpcode() == LoweringOpcode.PARAMETER)
+			{
+				LoweringOperandDescriptor localOperand = campWirOperand(fragment, instruction, 0);
+				if (localOperand.getKind() != LoweringOperandKind.LOCAL
+					|| localOperand.getValue() == 0
+					|| localOperand.getValue() > fragment.getLocalCount())
+					return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+				LoweringLocalDescriptor local = fragment.getLocal(localOperand.getValue() - 1);
+				if (local.getCategory() != LoweringValueCategory.PARAMETER
+					|| !campWirSupportsValueScalar(local.getScalar())
+					|| instruction.getResult() == (LoweringValueId)0
+					|| (uint)instruction.getResult() > fragment.getValueCount())
+					return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+				valueRegisters[(uint)instruction.getResult() - 1] = (byte)local.getOrdinal();
+				valueAssigned[(uint)instruction.getResult() - 1] = true;
+				continue;
+			}
+			if (instruction.getResult() != (LoweringValueId)0)
+			{
+				if (!campWirSupportsValueScalar(fragment.getValue(
+					(uint)instruction.getResult() - 1).getScalar()))
+					return campWirInstructionDiagnostic(fragment, instruction,
+						UNSUPPORTED_LOWERING);
+				if (nextRegister >= limits.maxRegisters)
+					return campWirInstructionDiagnostic(fragment, instruction,
+						REGISTER_CAPACITY_EXCEEDED);
+				valueRegisters[(uint)instruction.getResult() - 1] = (byte)nextRegister++;
+				valueAssigned[(uint)instruction.getResult() - 1] = true;
+			}
+			if (instruction.getOpcode() == LoweringOpcode.CALL_DIRECT
+				&& instruction.getOperandCount() > 0
+				&& instruction.getOperandCount() - 1 > maximumCallArguments)
+				maximumCallArguments = instruction.getOperandCount() - 1;
+		}
+	}
+	if (parameterCount > limits.maxCallArguments
+		|| maximumCallArguments > limits.maxCallArguments
+		|| nextRegister + maximumCallArguments > limits.maxRegisters)
+		return campWirDiagnostic(REGISTER_CAPACITY_EXCEEDED, (LoweringInstructionId)0, body.body.getCauseSymbol(),
+			campWirRootLocation(fragment, body.body));
+	body.parameterCount = (byte)parameterCount;
+	body.callScratchFirst = (byte)nextRegister;
+	body.registerCount = (byte)(nextRegister + maximumCallArguments);
+	if (body.registerCount == 0)
+		body.registerCount = 1;
+	return default;
+}
+
+void campWirAddBodyLocals(
+	LoweringFragment* fragment,
+	LoweringBodyId body,
+	Wstn::WirFunctionId function,
+	Wstn::WirTypeId integerType,
+	ushort[] localSlots,
+	Wstn::WirEmitter* emitter)
+{
+	for (uint localIndex = 0; localIndex < fragment.getLocalCount(); localIndex++)
+	{
+		LoweringLocalDescriptor local = fragment.getLocal(localIndex);
+		if (local.getBody() != body || local.getCategory() == LoweringValueCategory.PARAMETER)
+			continue;
+		Wstn::WirLocalObjectId slot = emitter.addLocalObject(function, integerType, 0);
+		localSlots[localIndex] = (ushort)slot.raw();
+	}
+}
+
+CampWirDiagnostic campWirEmitInstruction(
+	LoweringFragment* fragment,
+	LoweringInstructionDescriptor instruction,
+	CampWirBodyEmission body,
+	byte[] valueRegisters,
+	bool[] valueAssigned,
+	ushort[] localSlots,
+	CampWirFunctionId[] bodyFunctions,
+	Wstn::WirTypeId[] functionReturnTypes,
+	Wstn::WirTypeId integerType,
+	Wstn::WirEmitter* emitter,
+	CampWirInstructionMap[] maps,
+	uint* mapCount,
+	CampWirCallDependency[] dependencies,
+	uint* dependencyCount,
+	CampWirBranchPatch[] patches,
+	uint* patchCount,
+	CampWirEmissionLimits limits)
+{
+	byte result = 0;
+	if (instruction.getResult() != (LoweringValueId)0)
+	{
+		if ((uint)instruction.getResult() > valueRegisters.length
+			|| !valueAssigned[(uint)instruction.getResult() - 1])
+			return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+		result = valueRegisters[(uint)instruction.getResult() - 1];
+	}
+	uint pc = emitter.codeOffset() - body.codeStart;
+	Wstn::WirInstruction output = default;
+	if (instruction.getOpcode() == LoweringOpcode.PARAMETER)
+	{
+		LoweringOperandDescriptor local = campWirOperand(fragment, instruction, 0);
+		output = Wstn::makeWirABC(MOV, result,
+			(byte)fragment.getLocal(local.getValue() - 1).getOrdinal(), 0);
+	}
+	else if (instruction.getOpcode() == LoweringOpcode.LOCAL)
+		output = Wstn::makeWirABC(NOP, 0, 0, 0);
+	else if (instruction.getOpcode() == LoweringOpcode.CONSTANT)
+	{
+		LoweringOperandDescriptor constant = campWirOperand(fragment, instruction, 0);
+		long value = constant.getKind() == LoweringOperandKind.BOOLEAN
+			? (constant.getImmediate() == 0 ? 0 : 1) : (long)constant.getImmediate();
+		if ((constant.getKind() != LoweringOperandKind.SIGNED_INTEGER
+			&& constant.getKind() != LoweringOperandKind.UNSIGNED_INTEGER
+			&& constant.getKind() != LoweringOperandKind.BOOLEAN)
+			|| value < -32768 || value > 32767)
+			return campWirInstructionDiagnostic(fragment, instruction, UNSUPPORTED_LOWERING);
+		output = Wstn::makeWirAsBx(LDI16, result, (short)value);
+	}
+	else if (instruction.getOpcode() == LoweringOpcode.LOAD)
+	{
+		LoweringOperandDescriptor localOperand = campWirOperand(fragment, instruction, 0);
+		if (!campWirIsLocal(fragment, localOperand))
+			return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+		LoweringLocalDescriptor local = fragment.getLocal(localOperand.getValue() - 1);
+		output = local.getCategory() == LoweringValueCategory.PARAMETER
+			? Wstn::makeWirABC(MOV, result, (byte)local.getOrdinal(), 0)
+			: Wstn::makeWirABx(LOAD_LOCAL, result,
+				localSlots[localOperand.getValue() - 1]);
+	}
+	else if (instruction.getOpcode() == LoweringOpcode.STORE)
+	{
+		LoweringOperandDescriptor localOperand = campWirOperand(fragment, instruction, 0);
+		LoweringOperandDescriptor valueOperand = campWirOperand(fragment, instruction, 1);
+		if (!campWirIsLocal(fragment, localOperand)
+			|| !campWirValueRegister(fragment, valueOperand, valueRegisters, valueAssigned,
+				out result))
+			return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+		LoweringLocalDescriptor local = fragment.getLocal(localOperand.getValue() - 1);
+		output = local.getCategory() == LoweringValueCategory.PARAMETER
+			? Wstn::makeWirABC(MOV, (byte)local.getOrdinal(), result, 0)
+			: Wstn::makeWirABx(STORE_LOCAL, result,
+				localSlots[localOperand.getValue() - 1]);
+	}
+	else if (instruction.getOpcode() == LoweringOpcode.BINARY
+		|| instruction.getOpcode() == LoweringOpcode.COMPARE
+		|| instruction.getOpcode() == LoweringOpcode.UNARY)
+	{
+		if (!campWirEmitScalarOperation(fragment, instruction, result, valueRegisters,
+			valueAssigned, out output))
+			return campWirInstructionDiagnostic(fragment, instruction, UNSUPPORTED_LOWERING);
+	}
+	else if (instruction.getOpcode() == LoweringOpcode.BRANCH)
+	{
+		LoweringOperandDescriptor target = campWirOperand(fragment, instruction, 0);
+		if (target.getKind() != LoweringOperandKind.BLOCK)
+			return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+		output = Wstn::makeWirAx(JMP, 0);
+		patches[*patchCount] = { emitter.codeOffset(), (LoweringBlockId)target.getValue(), false, 0 };
+		(*patchCount)++;
+	}
+	else if (instruction.getOpcode() == LoweringOpcode.BRANCH_CONDITIONAL)
+	{
+		LoweringOperandDescriptor condition = campWirOperand(fragment, instruction, 0);
+		LoweringOperandDescriptor falseTarget = campWirOperand(fragment, instruction, 1);
+		LoweringOperandDescriptor trueTarget = campWirOperand(fragment, instruction, 2);
+		if (!campWirValueRegister(fragment, condition, valueRegisters, valueAssigned,
+				out result) || falseTarget.getKind() != LoweringOperandKind.BLOCK
+			|| trueTarget.getKind() != LoweringOperandKind.BLOCK)
+			return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+		output = Wstn::makeWirAsBx(BR_ZERO, result, 0);
+		patches[*patchCount] = { emitter.codeOffset(), (LoweringBlockId)falseTarget.getValue(), true, result };
+		(*patchCount)++;
+		emitter.emit(output);
+		campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
+		pc++;
+		output = Wstn::makeWirAx(JMP, 0);
+		patches[*patchCount] = { emitter.codeOffset(), (LoweringBlockId)trueTarget.getValue(), false, 0 };
+		(*patchCount)++;
+	}
+	else if (instruction.getOpcode() == LoweringOpcode.RETURN)
+	{
+		if (instruction.getOperandCount() == 0)
+			output = Wstn::makeWirABC(RET_VOID, 0, 0, 0);
+		else if (campWirValueRegister(fragment, campWirOperand(fragment, instruction, 0),
+			valueRegisters, valueAssigned, out result))
+			output = Wstn::makeWirABC(RET, result, 0, 0);
+		else
+			return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+	}
+	else if (instruction.getOpcode() == LoweringOpcode.CALL_DIRECT)
+	{
+		CampWirDiagnostic call = campWirEmitDirectCall(fragment, instruction, body,
+			valueRegisters, valueAssigned, bodyFunctions, functionReturnTypes, integerType, emitter, out output,
+			maps, mapCount, dependencies, dependencyCount, limits);
+		if (!call.succeeded())
+			return call;
+	}
+	else
+		return campWirInstructionDiagnostic(fragment, instruction, UNSUPPORTED_LOWERING);
+
+	emitter.emit(output);
+	campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
+	return default;
+}
+
+CampWirDiagnostic campWirEmitDirectCall(
+	LoweringFragment* fragment,
+	LoweringInstructionDescriptor instruction,
+	CampWirBodyEmission body,
+	byte[] valueRegisters,
+	bool[] valueAssigned,
+	CampWirFunctionId[] bodyFunctions,
+	Wstn::WirTypeId[] functionReturnTypes,
+	Wstn::WirTypeId integerType,
+	Wstn::WirEmitter* emitter,
+	out Wstn::WirInstruction output,
+	CampWirInstructionMap[] maps,
+	uint* mapCount,
+	CampWirCallDependency[] dependencies,
+	uint* dependencyCount,
+	CampWirEmissionLimits limits)
+{
+	output = default;
+	if (instruction.getOperandCount() == 0)
+		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+	LoweringOperandDescriptor symbolOperand = campWirOperand(fragment, instruction, 0);
+	if (symbolOperand.getKind() != LoweringOperandKind.SYMBOL)
+		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+	CampWirFunctionId callee = campWirFindFunction(fragment, symbolOperand.getValue(),
+		bodyFunctions);
+	if (callee == (CampWirFunctionId)0 || (uint)callee > limits.maxFunctions)
+		return campWirInstructionDiagnostic(fragment, instruction, UNSUPPORTED_LOWERING);
+	Wstn::WirTypeId returnType = functionReturnTypes[(uint)callee - 1];
+	if (returnType == integerType && instruction.getResult() == (LoweringValueId)0)
+		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+	if (returnType != integerType && instruction.getResult() != (LoweringValueId)0)
+		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+	uint argumentCount = instruction.getOperandCount() - 1;
+	if (argumentCount > limits.maxCallArguments)
+		return campWirInstructionDiagnostic(fragment, instruction, REGISTER_CAPACITY_EXCEEDED);
+	for (uint argument = 0; argument < argumentCount; argument++)
+	{
+		byte source = 0;
+		if (!campWirValueRegister(fragment, campWirOperand(fragment, instruction,
+			argument + 1), valueRegisters, valueAssigned, out source))
+			return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+		uint pc = emitter.codeOffset() - body.codeStart;
+		Wstn::WirInstruction move = Wstn::makeWirABC(MOV,
+			(byte)(body.callScratchFirst + argument), source, 0);
+		emitter.emit(move);
+		campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
+	}
+	Wstn::WirCallsiteId callsite = emitter.addCallsite((Wstn::WirFunctionId)(uint)body.function,
+		body.callScratchFirst, (byte)argumentCount, returnType);
+	if (callsite == (Wstn::WirCallsiteId)0 || callsite.raw() > 255)
+		return campWirInstructionDiagnostic(fragment, instruction, EMISSION_FAILED);
+	uint result = (uint)instruction.getResult();
+	if (result != 0 && (result > valueRegisters.length || !valueAssigned[result - 1]))
+		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+	if (*dependencyCount >= dependencies.length)
+		return campWirInstructionDiagnostic(fragment, instruction, EMISSION_FAILED);
+	dependencies[*dependencyCount] = makeCampWirCallDependency(body.function, callee);
+	(*dependencyCount)++;
+	byte resultRegister = result == 0 ? (byte)0 : valueRegisters[result - 1];
+	output = Wstn::makeWirABC(CALL_D, resultRegister,
+		(byte)(uint)callee, (byte)callsite.raw());
+	return default;
+}
+
+bool campWirEmitScalarOperation(
+	LoweringFragment* fragment,
+	LoweringInstructionDescriptor instruction,
+	byte result,
+	byte[] valueRegisters,
+	bool[] valueAssigned,
+	out Wstn::WirInstruction output)
+{
+	output = default;
+	byte left = 0;
+	byte right = 0;
+	if (instruction.getOpcode() == LoweringOpcode.UNARY)
+	{
+		if (!campWirValueRegister(fragment, campWirOperand(fragment, instruction, 0),
+			valueRegisters, valueAssigned, out left))
+			return false;
+		if (instruction.getOperation() == LoweringOperationKind.IDENTITY)
+			output = Wstn::makeWirABC(MOV, result, left, 0);
+		else if (instruction.getOperation() == LoweringOperationKind.NEGATE)
+			output = Wstn::makeWirABC(NEG_S, result, left, 0);
+		else if (instruction.getOperation() == LoweringOperationKind.BITWISE_NOT)
+			output = Wstn::makeWirABC(NOT, result, left, 0);
+		else
+			return false;
+		return true;
+	}
+	if (!campWirValueRegister(fragment, campWirOperand(fragment, instruction, 0),
+		valueRegisters, valueAssigned, out left)
+		|| !campWirValueRegister(fragment, campWirOperand(fragment, instruction, 1),
+			valueRegisters, valueAssigned, out right))
+		return false;
+	LoweringOperationKind operation = instruction.getOperation();
+	if (operation == LoweringOperationKind.ADD)
+		output = Wstn::makeWirABC(ADD_S, result, left, right);
+	else if (operation == LoweringOperationKind.SUBTRACT)
+		output = Wstn::makeWirABC(SUB_S, result, left, right);
+	else if (operation == LoweringOperationKind.MULTIPLY)
+		output = Wstn::makeWirABC(MUL_S, result, left, right);
+	else if (operation == LoweringOperationKind.DIVIDE)
+		output = Wstn::makeWirABC(DIV_S, result, left, right);
+	else if (operation == LoweringOperationKind.REMAINDER)
+		output = Wstn::makeWirABC(REM_S, result, left, right);
+	else if (operation == LoweringOperationKind.SHIFT_LEFT)
+		output = Wstn::makeWirABC(SHL_S, result, left, right);
+	else if (operation == LoweringOperationKind.SHIFT_RIGHT)
+		output = Wstn::makeWirABC(SHR_S, result, left, right);
+	else if (operation == LoweringOperationKind.BITWISE_AND
+		|| operation == LoweringOperationKind.LOGICAL_AND)
+		output = Wstn::makeWirABC(AND, result, left, right);
+	else if (operation == LoweringOperationKind.BITWISE_OR
+		|| operation == LoweringOperationKind.LOGICAL_OR)
+		output = Wstn::makeWirABC(OR, result, left, right);
+	else if (operation == LoweringOperationKind.BITWISE_XOR)
+		output = Wstn::makeWirABC(XOR, result, left, right);
+	else if (operation == LoweringOperationKind.EQUAL)
+		output = Wstn::makeWirABC(CMP_EQ, result, left, right);
+	else if (operation == LoweringOperationKind.NOT_EQUAL)
+		output = Wstn::makeWirABC(CMP_NE, result, left, right);
+	else if (operation == LoweringOperationKind.LESS)
+		output = Wstn::makeWirABC(CMP_LT_S, result, left, right);
+	else if (operation == LoweringOperationKind.LESS_OR_EQUAL)
+		output = Wstn::makeWirABC(CMP_LE_S, result, left, right);
+	else if (operation == LoweringOperationKind.GREATER)
+		output = Wstn::makeWirABC(CMP_LT_S, result, right, left);
+	else if (operation == LoweringOperationKind.GREATER_OR_EQUAL)
+		output = Wstn::makeWirABC(CMP_LE_S, result, right, left);
+	else
+		return false;
+	return true;
+}
+
+CampWirDiagnostic campWirPatchBodyBranches(
+	LoweringFragment* fragment,
+	CampWirBodyEmission body,
+	uint[] blockCodeOffsets,
+	CampWirBranchPatch[] patches,
+	uint patchStart,
+	uint patchCount,
+	Wstn::WirEmitter* emitter)
+{
+	for (uint patchIndex = patchStart; patchIndex < patchCount; patchIndex++)
+	{
+		CampWirBranchPatch patch = patches[patchIndex];
+		if ((uint)patch.target == 0 || (uint)patch.target > fragment.getBlockCount())
+			return campWirDiagnostic(INVALID_LOWERING, (LoweringInstructionId)0, body.body.getCauseSymbol(),
+				campWirRootLocation(fragment, body.body));
+		LoweringBlockDescriptor target = fragment.getBlock((uint)patch.target - 1);
+		if (target.getBody() != body.body.getId())
+			return campWirDiagnostic(INVALID_LOWERING, (LoweringInstructionId)0, body.body.getCauseSymbol(),
+				campWirRootLocation(fragment, body.body));
+		int displacement = (int)blockCodeOffsets[(uint)patch.target - 1]
+			- (int)patch.codeOffset - 1;
+		if (patch.conditional)
+		{
+			if (displacement < -32768 || displacement > 32767)
+				return campWirDiagnostic(EMISSION_FAILED, (LoweringInstructionId)0, body.body.getCauseSymbol(),
+					campWirRootLocation(fragment, body.body));
+			Wstn::WirInstruction branch = Wstn::makeWirAsBx(BR_ZERO,
+				patch.conditionRegister, (short)displacement);
+			emitter.replaceInstruction(patch.codeOffset, branch);
+		}
+		else
+		{
+			if (displacement < -8388608 || displacement > 8388607)
+				return campWirDiagnostic(EMISSION_FAILED, (LoweringInstructionId)0, body.body.getCauseSymbol(),
+					campWirRootLocation(fragment, body.body));
+			Wstn::WirInstruction branch = Wstn::makeWirAx(JMP, (uint)displacement);
+			emitter.replaceInstruction(patch.codeOffset, branch);
+		}
+	}
+	return default;
+}
+
+LoweringOperandDescriptor campWirOperand(
+	LoweringFragment* fragment,
+	LoweringInstructionDescriptor instruction,
+	uint ordinal)
+{
+	if (ordinal >= instruction.getOperandCount())
+		return default;
+	return fragment.getOperand((uint)instruction.getFirstOperand() - 1 + ordinal);
+}
+
+bool campWirIsLocal(LoweringFragment* fragment, LoweringOperandDescriptor operand) =>
+	operand.getKind() == LoweringOperandKind.LOCAL && operand.getValue() != 0
+	&& operand.getValue() <= fragment.getLocalCount()
+	&& campWirSupportsValueScalar(fragment.getLocal(operand.getValue() - 1).getScalar());
+
+bool campWirValueRegister(
+	LoweringFragment* fragment,
+	LoweringOperandDescriptor operand,
+	byte[] valueRegisters,
+	bool[] valueAssigned,
+	out byte targetRegister)
+{
+	targetRegister = 0;
+	if (operand.getKind() != LoweringOperandKind.VALUE || operand.getValue() == 0
+		|| operand.getValue() > fragment.getValueCount()
+		|| !valueAssigned[operand.getValue() - 1]
+		|| !campWirSupportsValueScalar(fragment.getValue(operand.getValue() - 1).getScalar()))
+		return false;
+	targetRegister = valueRegisters[operand.getValue() - 1];
+	return true;
+}
+
+CampWirFunctionId campWirFindFunction(
+	LoweringFragment* fragment,
+	uint symbol,
+	CampWirFunctionId[] functions)
+{
+	for (uint bodyIndex = 0; bodyIndex < fragment.getBodyCount(); bodyIndex++)
+		if ((uint)fragment.getBody(bodyIndex).getCauseSymbol() == symbol)
+			return functions[bodyIndex];
+	return (CampWirFunctionId)0;
+}
+
+void campWirAppendMap(
+	LoweringFragment* fragment,
+	LoweringInstructionDescriptor instruction,
+	CampWirFunctionId function,
+	uint pc,
+	CampWirInstructionMap[] maps,
+	uint* count)
+{
+	if (*count >= maps.length)
+		return;
+	LoweringOriginDescriptor origin = fragment.getOrigin((uint)instruction.getOrigin() - 1);
+	maps[*count] = makeCampWirInstructionMap(instruction.getId(), function,
+		(CampWirProgramCounter)pc, origin.getCauseSymbol(), origin.getLocation());
+	(*count)++;
+}
+
+CampWirDiagnostic campWirInstructionDiagnostic(
+	LoweringFragment* fragment,
+	LoweringInstructionDescriptor instruction,
+	CampWirDiagnosticCode code)
+{
+	LoweringOriginDescriptor origin = fragment.getOrigin((uint)instruction.getOrigin() - 1);
+	return campWirDiagnostic(code, instruction.getId(), origin.getCauseSymbol(),
+		origin.getLocation());
+}
+
+internal CampWirDiagnostic campWirDiagnostic(
+	CampWirDiagnosticCode code,
+	LoweringInstructionId instruction,
+	SymbolId symbol,
+	SourceLocation location) => makeCampWirDiagnostic(code, instruction, symbol, location);
+
+escaped CampWirLoweringResult campWirFailure(
+	CampWirDiagnosticCode code,
+	uint instruction,
+	SymbolId symbol,
+	SourceLocation location) => makeCampWirLoweringResult(OperationStatus.FAILED,
+	(escaped CampWirModule*)null,
+	makeCampWirDiagnostic(code, (LoweringInstructionId)instruction, symbol, location));
+
+SourceLocation campWirRootLocation(
+	LoweringFragment* fragment,
+	LoweringBodyDescriptor body) => campWirOriginLocation(fragment, body.getRootOrigin());
+
+SourceLocation campWirOriginLocation(
+	LoweringFragment* fragment,
+	LoweringOriginId origin) => (uint)origin == 0 ? default
+	: fragment.getOrigin((uint)origin - 1).getLocation();
+
+/// The B7.2 portable representation has one integer register type.  It can
+/// faithfully carry Camp's explicit BOOL and 32-bit `int`, but never infers a
+/// representation for native-width, unsigned, aggregate, or pointer values.
+bool campWirSupportsValueScalar(LoweringScalarType scalar) =>
+	(scalar.getKind() == LoweringScalarKind.BOOL && scalar.getBitWidth() == 1
+		&& !scalar.getNativeWidth())
+	|| (scalar.getKind() == LoweringScalarKind.SIGNED_INTEGER
+		&& scalar.getBitWidth() == 32 && !scalar.getNativeWidth());
+
+bool campWirSupportsBodyResultScalar(LoweringScalarType scalar) =>
+	scalar.getKind() == LoweringScalarKind.VOID
+	|| campWirSupportsValueScalar(scalar);
+
+bool campWirBodyReturnKind(
+	LoweringFragment* fragment,
+	LoweringBodyDescriptor body,
+	out bool returnsVoid)
+{
+	returnsVoid = false;
+	bool found = false;
+	for (uint blockOffset = 0; blockOffset < body.getBlockCount(); blockOffset++)
+	{
+		LoweringBlockDescriptor block = fragment.getBlock(body.getFirstBlock() - 1 + blockOffset);
+		for (uint instructionOffset = 0; instructionOffset < block.getInstructionCount();
+			instructionOffset++)
+		{
+			LoweringInstructionDescriptor instruction = fragment.getInstruction(
+				(uint)block.getFirstInstruction() - 1 + instructionOffset);
+			if (instruction.getOpcode() != LoweringOpcode.RETURN)
+				continue;
+			bool currentVoid = instruction.getOperandCount() == 0;
+			if (instruction.getOperandCount() > 1 || (found && currentVoid != returnsVoid))
+				return false;
+			returnsVoid = currentVoid;
+			found = true;
+		}
+	}
+	return found;
+}
