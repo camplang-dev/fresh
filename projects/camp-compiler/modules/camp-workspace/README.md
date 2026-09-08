@@ -37,14 +37,16 @@ The concurrent analysis test remains a Camp `@test`. Race qualification rebuilds
 that same test with the host C toolchain's thread sanitizer enabled for compile
 and link, then runs `campc test camp-workspace.campbuild --filter
 '*incrementalAnalysisOneAndManyWorkers*'`. This native instrumentation cannot be
-expressed as a Camp assertion. B6.7 requires one supported POSIX implementation
-host; B6.16 owns the platform matrix and is the revisit point for a first-class
-portable sanitizer option.
+expressed as a Camp assertion. Compiler maintainers own this narrow external
+qualification; its B6.7 result is recorded in the compiler milestone journal,
+and B6.16's review found no concurrent-cache change that invalidates it.
+Revisit the exception when Camp can configure a portable sanitizer option.
 
 Peak resident-set qualification is the narrow external measurement exception:
 the OS measures the generated cache-profile `@test` process because querying
 process RSS from the test would add platform APIs and perturb the result. Run the
 generated test executable under the host's peak-RSS tool after `campc test
-camp-workspace.campbuild --filter '*incrementalAnalysisCacheProfiles*'`. B6.7
-requires the implementation host; B6.16 owns the larger corpus and platform
-qualification, at which point this invocation should be revisited.
+camp-workspace.campbuild --filter '*incrementalAnalysisCacheProfiles*'`.
+Compiler maintainers own this narrow external observation; the B6.16 baseline
+is recorded in the compiler readiness journal. Revisit the exception when a
+portable test API can report unperturbed process RSS.
