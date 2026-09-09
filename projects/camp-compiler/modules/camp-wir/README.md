@@ -5,8 +5,9 @@ Waystone WIR. It retains Camp-owned instruction provenance alongside the
 portable image, can select a host materialization through the narrow target
 boundary, and runs the verified image in Waystone's in-memory interpreter.
 
-The module owns no source binding or CLI surface.  Its initial B7.2 scalar
-subset is intentionally internal while the compiler service API is completed.
+The module owns no source binding or CLI surface. Its B7.3 public seam is limited
+to emitting/copying a verified module and creating a persistent execution
+session for `camp-service`; emission records and provenance remain internal.
 It accepts only explicit `VOID`, `BOOL(1)`, and non-native
 `SIGNED_INTEGER(32)` lowering records; no semantic type ID is guessed. The
 initial Waystone interpreter representation uses `C_INT` registers, with
@@ -38,9 +39,9 @@ after the map count equals the emitted instruction count.
 `camp-syntax` → `camp-symbols` → `camp-semantics` → `camp-lowering` →
 `camp-wir` → Waystone WIR. `camp-target` separately owns the selected target
 context; `camp-wir` borrows its opaque context only for host materialization.
-The portable verified image remains Camp-owned and is passed directly to
-Waystone's in-memory interpreter. No C compiler, subprocess, WIRS parser, or
-serialize/re-read loop participates in B7.2 execution.
+The portable verified image remains Camp-owned and is passed directly to a
+persistent Waystone in-memory interpreter session. No C compiler, subprocess,
+WIRS parser, or serialize/re-read loop participates in execution.
 
 Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,
 `camp-semantics`, `camp-lowering`, `camp-target`,

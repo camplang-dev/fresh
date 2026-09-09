@@ -8,6 +8,9 @@ details inside this boundary. It can lend a target context as a borrowed opaque
 exposes the raw `TargetContext` type. `camp-target` owns the compiler-facing
 façade.
 
+The bridge also forwards Waystone's built-in host target name so `camp-target`
+can resolve it without owning a second platform mapping.
+
 The bridge loads built-ins followed by requested extensions, then freezes the
 catalog. Its test-only fixture registers a compact extension in Camp so
 extension vocabulary tests run through `@test` on every host without a shell

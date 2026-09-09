@@ -49,10 +49,27 @@ Its JSON view is streamed only when the caller supplies a sink. Static
 `CompilerService.openMetadata()` validates and copies caller WIR bytes, while
 `compareMetadata()` compares two such artifacts by stable declaration key.
 
+`CompilerService.compile()` is the B7.3 project path. Its caller supplies an
+already loaded `BuildGraph`, the exact closed `BuildModelInput` universe that
+produced it, the root `.campbuild` path, and any `-d`/`-c` definitions. It does
+not scan files or restore packages. The returned `Compilation` owns every
+graph-selected syntax tree and the symbol/type/signature/body/lowering state
+that produced its `PackageWirArtifact`. The artifact is verified portable WIR;
+`copyWir()` is all-or-nothing and its identity records graph, semantic,
+configuration, selected-target, and entry identities. B7.3 supports only a
+root `int main()` and the scalar lowering subset. Unsupported operations return
+structured source diagnostics and publish neither an artifact nor a session.
+
+`Compilation.createSession()` creates the same in-memory persistent Waystone
+execution path used by later callers. This initial subset has no program stream
+writes: `ExecutionSession.run()` returns one terminal completion, cancellation,
+or failure event with the scalar program exit code. The service does not invent
+stream events or run an external Waystone process.
+
 The generated-C ABI fixture lives in [tests/c_abi](tests/c_abi/README.md). It
 is the narrow documented exception to the normal Camp `@test` rule because it
 must compile and execute an actual C caller against generated Camp exports.
 
 Direct static references: `camp-core`, `camp-syntax`, `camp-build`,
-`camp-target`, `camp-workspace`, `camp-symbols`, `camp-semantics`, and
-`camp-metadata`.
+`camp-target`, `camp-workspace`, `camp-symbols`, `camp-semantics`,
+`camp-expansion`, `camp-metadata`, `camp-lowering`, and `camp-wir`.

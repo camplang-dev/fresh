@@ -2,8 +2,44 @@
 
 `camp-cli` builds the initial `campc` executable. It is a thin Camp client of
 the exported `camp-service` API: it creates a finite `BATCH_LEGACY` service,
-opens a workspace, parses a file, and projects only public syntax-tree and
-diagnostic queries.
+opens a workspace, and projects syntax, compilation, and diagnostic queries.
+
+## Build and run
+
+```sh
+campc build -o OUTPUT.wir PROJECT.campbuild
+campc run PROJECT.campbuild
+```
+
+`build` loads the closed static project graph through the existing build-model
+loader, compiles the initial scalar subset, and writes verified portable WIR by
+first writing a sibling temporary file and then replacing the requested output.
+Compilation or writing failure preserves any previous output and removes the
+temporary file it created. A pre-existing sibling temporary file causes a safe
+failure and is never removed as though this invocation owned it. `build` never
+restores packages.
+
+`run` sends the same in-memory project result to the compiler service, selects
+the requested target or host target, creates one persistent in-memory Waystone
+execution session, and runs `int main()`. It does not serialize and reread the
+portable artifact, invoke a C compiler, or launch a Waystone process. The first
+supported subset is scalar `int main()` with scalar direct calls, local values,
+arithmetic/comparison, `if`, `while`, and return. Unsupported operations and
+entry signatures produce structured compiler diagnostics before an artifact or
+session is published.
+
+At this milestone programs have no output-capable lowered operation, so a
+successful `run` produces empty program stdout and stderr. Compiler diagnostics
+and command failures are written to stderr. A completed `int main()` result is
+the process exit status (`42` for the canonical program); compiler or runtime
+failure is `1`, and command misuse is `2`.
+
+Both commands accept `--target TARGET`, repeatable `--waystone-extension PATH`,
+`-d`/`--declare NAME=EXPRESSION`, `-c`/`--configure NAME=EXPRESSION`, and
+`--budget BYTES`. They use the same Ext argument parser as the existing CLI and
+the same `parseBuildArguments` syntax parser as `.campbuild` and `#build`
+directives. Request cancellation is injected through the CLI adapter/service
+boundary; it is not a separate user-facing command-line option.
 
 ## Parse
 
@@ -59,6 +95,19 @@ operation used by direct clients.
 The commands use these exit codes: `0` for a completed conforming operation,
 `1` for invalid input, I/O, or semantic diagnostics, `2` for command misuse, and
 `3` when `api compare` completed successfully but found API differences.
+
+## External command-boundary smoke
+
+The maintained `camp-cli` behavior suite is Camp `@test` coverage over
+`runCampCliArgs`, where it can directly prove command planning, argument parsing,
+diagnostics, output ownership, atomic writes, host selection, and result mapping.
+One external executable smoke remains necessary to prove the OS boundary that
+`@test` cannot own: delivery of OS argument vectors to exported `main`, process
+exit status, and separate stdout/stderr streams. Its platform-neutral invocation
+is the installed `campc build -o OUTPUT.wir PROJECT.campbuild` followed by
+`campc run PROJECT.campbuild`; compiler maintainers own it. Revisit and remove
+this exception when the Camp test runner can launch an installed executable with
+controlled OS arguments and captured streams without a host script.
 
 ## Alpha differential fixtures
 

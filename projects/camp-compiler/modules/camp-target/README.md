@@ -12,6 +12,10 @@ needs the selected Waystone context, `borrowResolvedTargetWaystoneContext`
 returns a non-owning opaque `nuint` that is valid only while the resolved target
 remains live.
 
+`TargetCatalog.resolveHostTarget()` resolves Waystone's host mapping through
+that same frozen catalog. The compiler does not duplicate platform target names;
+an unsupported host remains a normal target-resolution failure.
+
 `beginTargetCatalogFixtureForTest` is a portable compiler-internal test seam.
 It is production-compiled because a static dependent test module cannot import
 an API guarded by `requires (TEST_MODULE)`; it registers no host image or
