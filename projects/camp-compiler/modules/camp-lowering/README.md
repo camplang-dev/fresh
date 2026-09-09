@@ -43,6 +43,7 @@ The current WIR bridge is deliberately narrower than this representation:
 | address and dereference | `ADDRESS_OF [LOCAL|VALUE]`, pointer-form `LOAD [VALUE]` |
 | direct/accessor call | `CALL_DIRECT [resolved SYMBOL, receiver/value arguments...]` |
 | raw function-pointer call | `CALL_INDIRECT [callee VALUE, arguments...]` |
+| named raw function value | `FUNCTION_ADDRESS [resolved SYMBOL]` |
 | field/element/range access | `FIELD_LOAD` / `ELEMENT_LOAD` through resolved field or accessor data |
 | structured control | `BRANCH`, `BRANCH_CONDITIONAL`, `RETURN` |
 
@@ -52,3 +53,7 @@ with `UNSUPPORTED_OPERATION` before a fragment is published until the WIR
 backend selects a verified wide arithmetic sequence. Aggregates, object access,
 and indirect dispatch retain their semantic categories in the model but require
 the corresponding semantic executable projection and WIR emission support.
+
+Target conversion plans are retained on their `CONVERT` instruction. A plan
+marked representation-preserving may be copied by a target bridge; a plan that
+needs runtime conversion remains unsupported until that bridge exists.
