@@ -8,25 +8,46 @@ boundary, and runs the verified image in Waystone's in-memory interpreter.
 The module owns no source binding or CLI surface. Its B7.3 public seam is limited
 to emitting/copying a verified module and creating a persistent execution
 session for `camp-service`; emission records and provenance remain internal.
-It accepts only explicit `VOID`, `BOOL(1)`, and non-native
-`SIGNED_INTEGER(32)` lowering records; no semantic type ID is guessed. The
-initial Waystone interpreter representation uses `C_INT` registers, with
-boolean values normalized to zero or one, until B7.4 introduces
-width-sensitive scalar rules.
+It consumes explicit lowering representations rather than guessing from a
+semantic type ID. The portable scalar table covers `VOID`, `BOOL(1)`, signed
+and unsigned 8/16/32/64-bit integers, native signed/unsigned integers,
+32/64-bit floating point, and the current opaque `void*` pointer carrier.
+Local address and raw-pointer load/store use explicit lowering operands;
+aggregate layout, field/element/range layout, and storage-duration operations
+remain lowering-owned work while their completed descriptors arrive in B7.4.
 
-## B7.2 sequences
+## Core sequences
 
-The current scalar mapping is deliberately small and exact:
+The implemented representation-driven mapping is deliberately explicit:
 
 | Camp lowering sequence | WIR sequence |
 | --- | --- |
 | `PARAMETER` | `MOV` from the parameter register |
-| integer or boolean `CONSTANT` | `LDI16` |
+| small integer or boolean `CONSTANT` | `LDI16` |
+| wider representable integer `CONSTANT` | typed constant record, then `LOAD_BC` |
 | `LOAD` / `STORE` local | `LOAD_LOCAL` / `STORE_LOCAL` (or `MOV` for parameters) |
-| signed arithmetic or comparison | matching `*_S` arithmetic or `CMP_*` instruction |
+| `COPY` | typed `MOV` after exact representation validation |
+| `CONVERT` | `MOV`, `SEXT`, `ZEXT`, `TRUNC`, `BITCAST`, `ITOF_*`, `FTOI_*`, `FEXT`, or `FTRUNC` selected from source and destination representations |
+| pointer conversion | `PTR_CONVERT`, `PTR_TO_INT`, or `INT_TO_PTR` |
+| `ADDRESS_OF` local / pointer-form `LOAD` or `STORE` | `ADDR_LOCAL` / `LOAD` / `STORE` |
+| signed, unsigned, or floating arithmetic/comparison | matching signed, unsigned, or floating WIR operation |
 | `CALL_DIRECT` | argument `MOV` instructions, then `CALL_D` |
+| `CALL_INDIRECT` | argument `MOV` instructions, then `CALL_I` |
 | conditional branch | `BR_ZERO` then `JMP` |
 | scalar / void return | `RET` / `RET_VOID` |
+
+Each direct call receives its own contiguous scratch span. That avoids changing
+the WIR register type of a reused argument slot when calls with different
+representations appear in one function; the bounded 255-register profile turns
+an excessive sequence into an atomic capacity diagnostic.
+
+`int64` and `uint64` are opaque transport representations in this slice:
+copying, storing, passing, and returning them is emitted as typed transport.
+Reachable wide arithmetic is rejected by lowering before emission, independent
+of whether the selected target exposes `HAS_INT64`. The current lowering
+records do not yet supply aggregate shape, field/element stride, or callable
+carrier records. `camp-wir` rejects an operation whose representation is not
+explicit rather than inventing an accessor or target conversion rule.
 
 Every generated WIR instruction—including direct-call argument moves and both
 conditional branch instructions—has exactly one `CampWirInstructionMap` with
