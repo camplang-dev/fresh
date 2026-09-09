@@ -15,11 +15,40 @@ product format.
 Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,
 `camp-target`, and `camp-semantics`.
 
-## B7.2 scalar slice
+## B7.4 core representation slice
 
-The first executable lowering slice carries an explicit portable scalar
-representation on every scalar local, value, and callable result. It currently
-accepts only `void`, `bool`, and signed 32-bit Camp `int`; other primitives and
-all non-scalar semantic types fail with `UNSUPPORTED_OPERATION` before fragment
-publication. This boundary prevents a later WIR bridge from silently treating
-an arbitrary semantic type as a host `int`.
+Every lowered scalar local, value, and callable result carries an explicit
+Camp-owned representation. `void`, `bool`, signed and unsigned fixed-width
+integers, native-width integers, and `float`/`double` map to the corresponding
+portable scalar kind and width. Pointer carriers retain their semantic type and
+use the selected target data layout when one is available; unresolved portable
+requests retain an explicit native-width representation instead of guessing a
+host width.
+
+Target-owned type specifications are resolved only through `ResolvedTarget`.
+Lowering never recognizes a third-party type-spec or call-spec spelling itself.
+It retains the selected type representation key and semantic-selected call or
+conversion plan key in Camp-owned records, so later WIR materialization can
+consume those facts without duplicating target rules.
+
+The current WIR bridge is deliberately narrower than this representation:
+
+| Semantic operation | Lowering sequence |
+| --- | --- |
+| parameter/local | `PARAMETER` / local slot, then `LOAD` or `STORE` |
+| scalar literal | `CONSTANT` |
+| copy/pass/return | `LOAD`, direct-call value operands, `RETURN` |
+| scalar arithmetic/comparison | `BINARY` or `COMPARE` with semantic operation selector |
+| unary, cast, conditional | `UNARY`, `CONVERT`, `SELECT` with ordered value operands |
+| address and dereference | `ADDRESS_OF [LOCAL|VALUE]`, pointer-form `LOAD [VALUE]` |
+| direct/accessor call | `CALL_DIRECT [resolved SYMBOL, receiver/value arguments...]` |
+| raw function-pointer call | `CALL_INDIRECT [callee VALUE, arguments...]` |
+| field/element/range access | `FIELD_LOAD` / `ELEMENT_LOAD` through resolved field or accessor data |
+| structured control | `BRANCH`, `BRANCH_CONDITIONAL`, `RETURN` |
+
+`long` and `ulong` are valid opaque 64-bit transport values for copy, pass, and
+return even when `HAS_INT64` is absent. Reachable 64-bit arithmetic is rejected
+with `UNSUPPORTED_OPERATION` before a fragment is published until the WIR
+backend selects a verified wide arithmetic sequence. Aggregates, object access,
+and indirect dispatch retain their semantic categories in the model but require
+the corresponding semantic executable projection and WIR emission support.
