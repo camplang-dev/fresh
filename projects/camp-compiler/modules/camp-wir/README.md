@@ -12,9 +12,9 @@ It consumes explicit lowering representations rather than guessing from a
 semantic type ID. The portable scalar table covers `VOID`, `BOOL(1)`, signed
 and unsigned 8/16/32/64-bit integers, native signed/unsigned integers,
 32/64-bit floating point, and the current opaque `void*` pointer carrier.
-Local address and raw-pointer load/store use explicit lowering operands;
-aggregate layout, field/element/range layout, and storage-duration operations
-remain lowering-owned work while their completed descriptors arrive in B7.4.
+Local address and raw-pointer load/store use explicit lowering operands. Target
+layout remains lowering-owned; its completed aggregate and storage descriptors
+select the WIR object type or backing byte array without inventing a Camp name.
 
 ## Core sequences
 
@@ -30,6 +30,12 @@ The implemented representation-driven mapping is deliberately explicit:
 | `CONVERT` | `MOV`, `SEXT`, `ZEXT`, `TRUNC`, `BITCAST`, `ITOF_*`, `FTOI_*`, `FEXT`, or `FTRUNC` selected from source and destination representations |
 | pointer conversion | `PTR_CONVERT`, `PTR_TO_INT`, or `INT_TO_PTR` |
 | `ADDRESS_OF` local / pointer-form `LOAD` or `STORE` | `ADDR_LOCAL` / `LOAD` / `STORE` |
+| `FIELD_LOAD` / `FIELD_STORE` | `LOAD_FIELD` / `STORE_FIELD` through the selected field record |
+| `ELEMENT_LOAD` / `ELEMENT_STORE` | stride calculation, byte-address addition, then `LOAD` / `STORE` |
+| `ALLOCATE` | `ALLOCA_TYPE` of the selected aggregate or implementation-only backing array |
+| `CONSTRUCT` | resolved initializer call, then the allocated storage pointer |
+| `DESTROY` | resolved destructor call |
+| `FREE` | `LIFETIME_END` on the owned runtime object |
 | signed, unsigned, or floating arithmetic/comparison | matching signed, unsigned, or floating WIR operation |
 | `CALL_DIRECT` | argument `MOV` instructions, then `CALL_D` |
 | `CALL_INDIRECT` | argument `MOV` instructions, then `CALL_I` |
@@ -44,10 +50,11 @@ an excessive sequence into an atomic capacity diagnostic.
 `int64` and `uint64` are opaque transport representations in this slice:
 copying, storing, passing, and returning them is emitted as typed transport.
 Reachable wide arithmetic is rejected by lowering before emission, independent
-of whether the selected target exposes `HAS_INT64`. The current lowering
-records do not yet supply aggregate shape, field/element stride, or callable
-carrier records. `camp-wir` rejects an operation whose representation is not
-explicit rather than inventing an accessor or target conversion rule.
+of whether the selected target exposes `HAS_INT64`. `camp-wir` rejects an
+operation whose representation is not explicit rather than inventing an
+accessor or target conversion rule. `LIFETIME_END` closes a runtime object to
+all subsequent accesses; it preserves Waystone's bounded allocation accounting
+without treating a raw address as a host allocation handle.
 
 Every generated WIR instruction—including direct-call argument moves and both
 conditional branch instructions—has exactly one `CampWirInstructionMap` with

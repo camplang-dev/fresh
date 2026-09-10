@@ -15,7 +15,7 @@ product format.
 Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,
 `camp-target`, and `camp-semantics`.
 
-## B7.4 core representation slice
+## Core and aggregate representation
 
 Every lowered scalar local, value, and callable result carries an explicit
 Camp-owned representation. `void`, `bool`, signed and unsigned fixed-width
@@ -44,15 +44,24 @@ The current WIR bridge is deliberately narrower than this representation:
 | direct/accessor call | `CALL_DIRECT [resolved SYMBOL, receiver/value arguments...]` |
 | raw function-pointer call | `CALL_INDIRECT [callee VALUE, arguments...]` |
 | named raw function value | `FUNCTION_ADDRESS [resolved SYMBOL]` |
-| field/element/range access | `FIELD_LOAD` / `ELEMENT_LOAD` through resolved field or accessor data |
+| field/element/range access | `FIELD_LOAD` / `FIELD_STORE` or `ELEMENT_LOAD` / `ELEMENT_STORE` through resolved field or accessor data |
+| construction | `ALLOCATE`, then `CONSTRUCT [resolved lifecycle SYMBOL, storage, arguments...]` |
+| destruction | `DESTROY [resolved lifecycle SYMBOL, storage]`, then `FREE` |
+| omitted prep result | captured operands, sizing `CALL_DIRECT`, `ALLOCATE`, then write `CALL_DIRECT` through the same resolved symbol |
 | structured control | `BRANCH`, `BRANCH_CONDITIONAL`, `RETURN` |
 
 `long` and `ulong` are valid opaque 64-bit transport values for copy, pass, and
 return even when `HAS_INT64` is absent. Reachable 64-bit arithmetic is rejected
 with `UNSUPPORTED_OPERATION` before a fragment is published until the WIR
-backend selects a verified wide arithmetic sequence. Aggregates, object access,
-and indirect dispatch retain their semantic categories in the model but require
-the corresponding semantic executable projection and WIR emission support.
+backend selects a verified wide arithmetic sequence.
+
+Aggregate storage descriptors carry target-selected size, alignment, aggregate
+identity when applicable, and `FIXED`, `ESCAPED`, and ownership facts. They are
+implementation records only: authored and B7.1-expanded lifecycle declarations
+remain the only Camp-addressable identities. Local lowering records allocation
+ownership, emits `FREE` after an explicit `delete`, and releases remaining
+automatic owned storage before a normal return. This makes no implicit copy for
+fixed storage and retains the complete provenance needed by `camp.wir-map`.
 
 Target conversion plans are retained on their `CONVERT` instruction. A plan
 marked representation-preserving may be copied by a target bridge; a plan that
