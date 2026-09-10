@@ -252,7 +252,7 @@ Completed stages retain their historical estimate columns:
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
 | [x] | B7.5 | Lower aggregate/object storage, layouts, preparation, and lifecycle | 7 | 8 | 3 | 9 |
-| [ ] | B7.6 | Lower interfaces, dispatch, callable values, expansions, and runtime types | 7 | 9 | 3 | 9 |
+| [x] | B7.6 | Lower interfaces, dispatch, callable values, expansions, and runtime types | 7 | 9 | 3 | 9 |
 | [ ] | B7.7 | Lower generics, capabilities, specialization, and sharing | 8 | 10 | 3 | 10 |
 | [ ] | B7.8 | Lower checked errors and all exceptional/control-transfer cleanup | 6 | 9 | 4 | 9 |
 | [ ] | B7.9 | Lower lambdas and closures | 6 | 8 | 2 | 8 |

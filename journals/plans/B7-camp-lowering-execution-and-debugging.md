@@ -305,15 +305,15 @@ Tests:
 
 Completion criteria:
 
-- [ ] Interface/virtual dispatch and conversion return exact results for value
+- [x] Interface/virtual dispatch and conversion return exact results for value
   and reference receivers and use target-provided layouts/callspecs.
-- [ ] Delegates preserve context lifetime, checked-error shape, and exact direct/
+- [x] Delegates preserve context lifetime, checked-error shape, and exact direct/
   indirect invocation behavior.
-- [ ] Direct generated calls and their language sugar resolve the same B7.1
+- [x] Direct generated calls and their language sugar resolve the same B7.1
   `SymbolId`; hidden adapters remain absent from Camp lookup.
-- [ ] Runtime type operations and every hidden thunk retain deterministic source,
+- [x] Runtime type operations and every hidden thunk retain deterministic source,
   semantic, expansion, and implementation provenance.
-- [ ] A commit with trailer `Beta-Stage: B7.6` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B7.6` is reachable from `HEAD`.
 
 ## B7.7 — Generics and capabilities
 
