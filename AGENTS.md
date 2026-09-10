@@ -4,11 +4,13 @@ These instructions apply to all work under `beta/`.
 
 ## Authority and scope
 
-- Treat `../1-self-hosting-program-plan.md`,
-  `../2-waystone-product-plan.md`, and
-  `../3-camp-compiler-architecture-plan.md` as the canonical architecture.
-- Follow the numbered `../B0-*.md` and `../B1-*.md` through `../B11-*.md`
-  implementation plans in order. Historical plans do not override them.
+- Treat `journals/plans/1-self-hosting-program-plan.md`,
+  `journals/plans/2-waystone-product-plan.md`, and
+  `journals/plans/3-camp-compiler-architecture-plan.md` as the canonical
+  architecture.
+- Follow the tracked `journals/plans/B0-*.md` and `journals/plans/B1-*.md`
+  through `journals/plans/B11-*.md` implementation plans in order. Historical
+  plans do not override them.
 - Keep implementation changes inside `beta/`. Do not modify the alpha compiler,
   alpha standard library/packages, or playground as part of beta work.
 - Alpha may be invoked only as a pinned external bootstrap tool or behavior
@@ -83,6 +85,10 @@ These instructions apply to all work under `beta/`.
   with the scheduled cross-platform insurance required by the plans.
 - Finish each stage with at least one commit carrying the exact trailer
   `Beta-Stage: Bn.s`. Do not combine unfinished stages in that commit.
+- Canonical B-plan changes are beta repository changes. Commit each plan update
+  with the implementation it governs; a reviewed planning-only decision may
+  use its own commit. Do not keep an external or uncommitted canonical plan
+  copy.
 - Check a stage criterion only after verification. Check the stage in B0 only
   after every criterion in the segment file is checked.
 - At every segment gate, run the required debt/refactoring review and implement

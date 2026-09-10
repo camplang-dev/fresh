@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$planRoot = (Resolve-Path (Join-Path $repoRoot '..')).Path
+$planRoot = (Resolve-Path (Join-Path $repoRoot 'journals/plans')).Path
 
 function FailPlan([string] $Code, [string] $Message) {
 	[Console]::Error.WriteLine("$Code $Message")

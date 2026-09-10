@@ -4,21 +4,23 @@ This repository is the isolated development line for the self-hosting Camp
 compiler, its directly integrated Waystone product, the beta standard library,
 and compiler-sponsored Ext packages.
 
-The canonical architecture is maintained in the parent planning documents:
+The canonical architecture is tracked in `journals/plans/`:
 
-- `../1-self-hosting-program-plan.md`
-- `../2-waystone-product-plan.md`
-- `../3-camp-compiler-architecture-plan.md`
+- `journals/plans/1-self-hosting-program-plan.md`
+- `journals/plans/2-waystone-product-plan.md`
+- `journals/plans/3-camp-compiler-architecture-plan.md`
 
-Implementation follows `../B0-self-hosting-implementation-index.md` and
-the numbered `../B1-*.md` through `../B11-*.md` segment plans. The `beta/`
-repository is intentionally independent from the alpha development tree.
+Implementation follows `journals/plans/B0-self-hosting-implementation-index.md`
+and the numbered `journals/plans/B1-*.md` through `journals/plans/B11-*.md`
+segment plans. Update canonical plans in the same beta commit as the work they
+govern, except for a reviewed planning-only commit. The `beta/` repository is
+intentionally independent from the alpha development tree.
 
 ## Layout
 
 - `docs/` — user-facing documentation suitable for publication.
 - `journals/` — curated maintainer decisions, milestones, open items,
-  provenance, and standards.
+  provenance, standards, and canonical plans.
 - `projects/` — independently buildable Camp, Waystone, standard-library, and
   sponsored Ext projects.
 - `tools/` — repository validation, build, and test orchestration.

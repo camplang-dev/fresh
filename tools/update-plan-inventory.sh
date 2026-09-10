@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-plan_root="$(CDPATH= cd -- "$repo_root/.." && pwd)"
+plan_root="$repo_root/journals/plans"
 
 for required_file in \
 	1-self-hosting-program-plan.md \
