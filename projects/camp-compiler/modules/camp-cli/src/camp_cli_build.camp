@@ -4,6 +4,7 @@ namespace Camp;
 
 inline uint CAMP_CLI_MAX_BUILD_DOCUMENTS = 1024;
 inline uint CAMP_CLI_MAX_BUILD_DEPTH = 32;
+inline uint CAMP_CLI_ARGUMENT_PATH_CAPACITY = 512;
 
 struct CampCliBuildRoot
 {
@@ -11,6 +12,64 @@ struct CampCliBuildRoot
 	escaped string logicalUniversePath;
 	escaped string physicalInitialDirectory;
 	escaped string logicalInitialDirectory;
+}
+
+/// Tracks the active `@` expansion chain while one build document is flattened.
+/// Path text is copied into bounded storage so cycle checks do not borrow a
+/// recursive caller's temporary path allocation.
+struct CampCliArgumentFileStack
+{
+	fixed char[16384] pathText;
+	fixed uint[CAMP_CLI_MAX_BUILD_DEPTH] pathLengths;
+	uint count;
+}
+
+struct CampCliArgumentFileFrame
+{
+	escaped string physicalPath;
+	escaped string logicalPath;
+	escaped string text;
+	uint textLength;
+	uint lineStart;
+}
+
+bool campCliArgumentFileStackContains(
+	CampCliArgumentFileStack* stack,
+	const char[] physicalPath)
+{
+	if (stack == null)
+		return false;
+	for (uint index = 0; index < stack.count; index++)
+	{
+		uint length = stack.pathLengths[index];
+		if (length != physicalPath.length)
+			continue;
+		bool equal = true;
+		uint start = index * CAMP_CLI_ARGUMENT_PATH_CAPACITY;
+		for (uint character = 0; character < length; character++)
+			if (stack.pathText[start + character] != physicalPath[character])
+			{
+				equal = false;
+				break;
+			}
+		if (equal)
+			return true;
+	}
+	return false;
+}
+
+bool campCliArgumentFileStackPush(CampCliArgumentFileStack* stack, const char[] physicalPath)
+{
+	if (stack == null || stack.count == stack.pathLengths.length
+		|| physicalPath.length == 0 || physicalPath.length > CAMP_CLI_ARGUMENT_PATH_CAPACITY
+		|| campCliArgumentFileStackContains(stack, physicalPath))
+		return false;
+	uint start = stack.count * CAMP_CLI_ARGUMENT_PATH_CAPACITY;
+	for (uint character = 0; character < physicalPath.length; character++)
+		stack.pathText[start + character] = physicalPath[character];
+	stack.pathLengths[stack.count] = (uint)physicalPath.length;
+	stack.count++;
+	return true;
 }
 
 internal escaped class CampCliBuildUniverse
@@ -444,19 +503,241 @@ escaped string parseCampCliSourcePattern(
 	return (string)token.elements;
 }
 
+bool parseCampCliArgumentFileReference(
+	const char[] line,
+	uint lineOffset,
+	out BuildArgumentFileParseResult reference,
+	within allocator)
+{
+	reference = default;
+	uint start = 0;
+	while (start < line.length && (line[start] == ' ' || line[start] == '\t' || line[start] == '\r'))
+		start++;
+	if (start == line.length || line[start] != '@')
+		return false;
+	uint end = start;
+	bool quoted = false;
+	while (end < line.length)
+	{
+		char value = line[end];
+		if (value == '"')
+			quoted = !quoted;
+		else if (!quoted && (value == ' ' || value == '\t' || value == '\r' || value == '#'))
+			break;
+		end++;
+	}
+	if (quoted)
+		return false;
+	while (end < line.length && (line[end] == ' ' || line[end] == '\t' || line[end] == '\r'))
+		end++;
+	if (end < line.length && line[end] != '#')
+		return false;
+	BuildArgument argument = { line[start..end], { lineOffset + start, end - start } };
+	reference = parseBuildArgumentFile(argument);
+	return true;
+}
+
+bool evaluateCampCliTargetArgumentFile(
+	BuildArgumentFileParseResult reference,
+	ResolvedConfiguration* targetConfiguration,
+	ConfigurationAtomValueInput[] targetValues,
+	out bool selected)
+{
+	selected = false;
+	if (reference.status != OK)
+		return false;
+	if (!reference.hasCondition())
+	{
+		selected = true;
+		return true;
+	}
+	if (targetConfiguration == null)
+		return false;
+	return targetConfiguration.evaluateExpression(reference.targetCondition, targetValues,
+		out selected);
+}
+
+bool appendCampCliBuildText(List<char>* output, const char[] text)
+{
+	if (output == null)
+		return false;
+	for (nuint index = 0; index < text.length; index++)
+		output.add(text[index]);
+	return true;
+}
+
+/// Appends one selected `@` argument-file tree to an already-owned token stream.
+/// @remarks The pre-pass intentionally evaluates only selected-target facts. It
+/// performs no I/O for an inactive edge and keeps response-file contents out of
+/// the build-model document universe: `@` contributes arguments to its includer,
+/// not a second project module. An explicit frame stack avoids making a bootstrap
+/// runtime call-frame part of argument-file recursion or cycle handling.
+IoError appendExpandedCampCliBuildArguments(
+	string physicalBuildPath,
+	string logicalBuildPath,
+	ResolvedConfiguration* targetConfiguration,
+	ConfigurationAtomValueInput[] targetValues,
+	CampCliArgumentFileStack* stack,
+	List<char>* output,
+	within allocator)
+{
+	if (output == null)
+		return NO_MEMORY;
+	fixed CampCliArgumentFileFrame[CAMP_CLI_MAX_BUILD_DEPTH] frames = default;
+	uint depth = 0;
+	IoError error = default;
+	uint initialStackCount = stack == null ? 0 : stack.count;
+	string rootPhysicalPath = copyCampCliText(physicalBuildPath);
+	string rootLogicalPath = copyCampCliText(logicalBuildPath);
+	uint rootLength = 0;
+	string rootText = rootPhysicalPath == null ? null
+		: readCampCliBuildText(rootPhysicalPath, out rootLength, out error);
+	if (rootPhysicalPath == null || rootLogicalPath == null || rootText == null ||
+		!campCliArgumentFileStackPush(stack, rootPhysicalPath))
+	{
+		delete rootPhysicalPath;
+		delete rootLogicalPath;
+		delete rootText;
+		return error == default ? (rootText == null ? IO : PATH_TOO_LONG) : error;
+	}
+	frames[depth++] = { rootPhysicalPath, rootLogicalPath, rootText, rootLength, 0 };
+	while (depth != 0)
+	{
+		CampCliArgumentFileFrame* frame = &frames[depth - 1];
+		if (frame.lineStart >= frame.textLength)
+		{
+			delete frame.physicalPath;
+			delete frame.logicalPath;
+			delete frame.text;
+			*frame = default;
+			depth--;
+			stack.count--;
+			continue;
+		}
+		uint lineStart = frame.lineStart;
+		uint lineEnd = lineStart;
+		while (lineEnd < frame.textLength && frame.text[lineEnd] != '\n')
+			lineEnd++;
+		const char[] textView = { frame.text, frame.textLength };
+		const char[] line = textView[frame.lineStart..lineEnd];
+		frame.lineStart = lineEnd + 1;
+		BuildArgumentFileParseResult response = default;
+		if (!parseCampCliArgumentFileReference(line, lineStart, out response))
+		{
+			if (!appendCampCliBuildText(output, line))
+			{
+				error = NO_MEMORY;
+				break;
+			}
+			output.add('\n');
+			continue;
+		}
+		bool selected = false;
+		if (!evaluateCampCliTargetArgumentFile(response, targetConfiguration, targetValues, out selected))
+		{
+			error = IO;
+			break;
+		}
+		if (!selected)
+			continue;
+		if (depth == frames.length)
+		{
+			error = PATH_TOO_LONG;
+			break;
+		}
+		string physicalDirectory = campCliParentPath(frame.physicalPath) finally delete;
+		string logicalDirectory = campCliParentPath(frame.logicalPath) finally delete;
+		string childPhysicalPath = physicalDirectory == null ? null
+			: campCliJoinPath(physicalDirectory, response.path);
+		string childLogicalPath = logicalDirectory == null ? null
+			: campCliJoinPath(logicalDirectory, response.path);
+		if (childPhysicalPath == null || childLogicalPath == null ||
+			!campCliArgumentFileStackPush(stack, childPhysicalPath))
+		{
+			delete childPhysicalPath;
+			delete childLogicalPath;
+			error = childPhysicalPath == null || childLogicalPath == null ? NO_MEMORY : PATH_TOO_LONG;
+			break;
+		}
+		uint childLength = 0;
+		string childText = readCampCliBuildText(childPhysicalPath, out childLength, out error);
+		if (childText == null)
+		{
+			delete childPhysicalPath;
+			delete childLogicalPath;
+			stack.count--;
+			if (error == default)
+				error = IO;
+			break;
+		}
+		frames[depth++] = { childPhysicalPath, childLogicalPath, childText, childLength, 0 };
+	}
+	for (uint index = 0; index < depth; index++)
+	{
+		delete frames[index].physicalPath;
+		delete frames[index].logicalPath;
+		delete frames[index].text;
+	}
+	if (stack != null)
+		stack.count = initialStackCount;
+	return error;
+}
+
+/// Expands selected `@` argument files into a single build-document token stream.
+bool expandCampCliBuildArguments(
+	string physicalBuildPath,
+	string logicalBuildPath,
+	ResolvedConfiguration* targetConfiguration,
+	ConfigurationAtomValueInput[] targetValues,
+	CampCliArgumentFileStack* stack,
+	out string flattenedText,
+	out uint flattenedLength,
+	out IoError error,
+	within allocator)
+{
+	flattenedText = null;
+	flattenedLength = 0;
+	List<char>* output = new List<char>() finally delete;
+	if (output == null)
+	{
+		error = NO_MEMORY;
+		return false;
+	}
+	error = appendExpandedCampCliBuildArguments(physicalBuildPath, logicalBuildPath,
+		targetConfiguration, targetValues, stack, output);
+	if (error != default)
+		return false;
+	char[] flattened = new char[output.Length + 1];
+	if (flattened.elements == null)
+	{
+		error = NO_MEMORY;
+		return false;
+	}
+	for (nuint index = 0; index < output.Length; index++)
+		flattened[index] = output.getItem(index);
+	flattened[output.Length] = '\0';
+	flattenedText = (string)flattened.elements;
+	flattenedLength = (uint)output.Length;
+	return true;
+}
+
 bool collectCampCliBuildDocument(
 	CampCliBuildUniverse* universe,
 	string physicalBuildPath,
 	string logicalBuildPath,
+	ResolvedConfiguration* targetConfiguration,
+	ConfigurationAtomValueInput[] targetValues,
 	out IoError error,
 	within allocator)
 {
 	error = default;
 	if (universe.containsLogicalPath(logicalBuildPath))
 		return true;
+	CampCliArgumentFileStack stack = default;
 	uint textLength = 0;
-	string text = readCampCliBuildText(physicalBuildPath, out textLength, out error);
-	if (text == null)
+	string text = null;
+	if (!expandCampCliBuildArguments(physicalBuildPath, logicalBuildPath,
+		targetConfiguration, targetValues, &stack, out text, out textLength, out error))
 		return false;
 	if (!universe.append(physicalBuildPath, logicalBuildPath, text, textLength))
 	{
@@ -537,6 +818,8 @@ bool collectCampCliReferencedModules(
 	CampCliBuildUniverse* universe,
 	CampCliBuildRoot* root,
 	BuildGraph* graph,
+	ResolvedConfiguration* targetConfiguration,
+	ConfigurationAtomValueInput[] targetValues,
 	out bool added,
 	out IoError error,
 	within allocator)
@@ -548,6 +831,19 @@ bool collectCampCliReferencedModules(
 			referenceIndex < graph.getReferenceCount(moduleIndex);
 			referenceIndex++)
 		{
+			string condition = graph.getReferenceCondition(moduleIndex, referenceIndex);
+			if (condition != null)
+			{
+				bool selected = false;
+				if (targetConfiguration == null || !targetConfiguration.evaluateExpression(
+					condition, targetValues, out selected))
+				{
+					error = IO;
+					return false;
+				}
+				if (!selected)
+					continue;
+			}
 			string reference = graph.getReference(moduleIndex, referenceIndex);
 			if (reference == null || universe.containsLogicalPath(reference))
 				continue;
@@ -561,6 +857,8 @@ bool collectCampCliReferencedModules(
 				universe,
 				physicalBuildPath,
 				reference,
+				targetConfiguration,
+				targetValues,
 				out error);
 			delete physicalBuildPath;
 			if (!collected)
@@ -568,6 +866,40 @@ bool collectCampCliReferencedModules(
 			if (universe.getDocumentCount() != previousCount)
 				added = true;
 		}
+	return true;
+}
+
+bool collectCampCliConfigurationDefinitions(
+	BuildGraph* graph,
+	ConfigurationDefinitionInput[] destination,
+	out uint count)
+{
+	count = 0;
+	if (graph == null)
+		return false;
+	for (uint moduleIndex = 0; moduleIndex < graph.getModuleCount(); moduleIndex++)
+	{
+		BuildModuleDescriptor module = graph.getModule(moduleIndex);
+		for (uint directiveIndex = 0;
+			directiveIndex < graph.getDirectiveCount(moduleIndex);
+			directiveIndex++)
+		{
+			BuildDirectiveDescriptor directive = graph.getDirective(moduleIndex, directiveIndex);
+			if (directive.kind != DEFINE && directive.kind != CONFIGURE)
+				continue;
+			if (count == destination.length)
+				return false;
+			ConfigurationDefinitionInput definition = default;
+			definition.kind = directive.kind == DEFINE
+				? ConfigurationDefinitionKind.DECLARE
+				: ConfigurationDefinitionKind.CONFIGURE;
+			definition.value = directive.value;
+			definition.scope = module.id;
+			definition.location = directive.location;
+			definition.provenance = ConfigurationProvenance.BUILD_DIRECTIVE;
+			destination[count++] = definition;
+		}
+	}
 	return true;
 }
 
@@ -588,21 +920,37 @@ BuildModelLoadResult loadCampCliCollectedBuildModel(
 	return workspace.loadBuildModel(inputs[..universe.count], logicalUniversePath);
 }
 
+internal ResolvedTargetCreateResult resolveCampCliBuildTarget(
+	CompilerService* service,
+	CampCliOptions* options,
+	within Allocator* allocator)
+{
+	if (service == null || options == null || service.getTargetCatalog() == null)
+		return { FAILED, null, default };
+	TargetCatalog* catalog = service.getTargetCatalog();
+	return options.target.length == 0
+		? catalog.resolveHostTarget()
+		: catalog.resolveTarget(options.target, default);
+}
+
 internal BuildModelLoadResult loadCampCliBuildModel(
 	Workspace* workspace,
 	const char[] input,
 	out CampCliBuildUniverse* universe,
+	ResolvedTarget* target = null,
+	TargetCatalog* catalog = null,
+	CampCliOptions* options = null,
 	within allocator)
 {
 	universe = null;
 	if (workspace == null || !campCliTextEndsWith(input, ".campbuild"))
-		return { INVALID_ARGUMENT, null, null, default };
+		return { FAILED, null, null, default };
 	CampCliBuildRoot root = findCampCliBuildRoot(input);
 	if (root.physicalUniversePath == null || root.logicalUniversePath == null ||
 		root.physicalInitialDirectory == null || root.logicalInitialDirectory == null)
 	{
 		disposeCampCliBuildRoot(&root);
-		return { FAILED, null, null, default };
+		return { INVALID_ARGUMENT, null, null, default };
 	}
 	CampCliBuildUniverse* collected = new CampCliBuildUniverse();
 	if (collected == null)
@@ -630,15 +978,72 @@ internal BuildModelLoadResult loadCampCliBuildModel(
 		delete collected;
 		return { RESOURCE_LIMIT, null, null, default };
 	}
+	ResolvedConfiguration* targetConfiguration = null;
+	fixed ConfigurationAtomValueInput[128] targetValues = default;
+	fixed ConfigurationImportedAtomInput[128] importedAtoms = default;
+	fixed char[8192] targetFactNames = default;
+	uint targetValueCount = 0;
+	if (target != null && catalog != null)
+	{
+		if (catalog.getFactCount() > targetValues.length)
+		{
+			delete physicalBuildPath;
+			delete logicalBuildPath;
+			disposeCampCliBuildRoot(&root);
+			delete collected;
+			return { RESOURCE_LIMIT, null, null, default };
+		}
+		for (uint factIndex = 0; factIndex < catalog.getFactCount(); factIndex++)
+		{
+			TargetFactDescriptor fact = default;
+			if (!catalog.getFact(factIndex, out fact))
+			{
+				delete physicalBuildPath;
+				delete logicalBuildPath;
+				disposeCampCliBuildRoot(&root);
+				delete collected;
+				return { FAILED, null, null, default };
+			}
+			if (fact.name.length == 0 || fact.name.length > TARGET_NAME_CAPACITY)
+			{
+				delete physicalBuildPath;
+				delete logicalBuildPath;
+				disposeCampCliBuildRoot(&root);
+				delete collected;
+				return { FAILED, null, null, default };
+			}
+			uint nameStart = factIndex * TARGET_NAME_CAPACITY;
+			for (uint nameIndex = 0; nameIndex < fact.name.length; nameIndex++)
+				targetFactNames[nameStart + nameIndex] = fact.name.characters[nameIndex];
+			const char[] name = targetFactNames[nameStart..nameStart + fact.name.length];
+			importedAtoms[factIndex] = { name };
+			targetValues[factIndex] = { name, target.isFactEnabled(name) };
+			targetValueCount++;
+		}
+		ConfigurationResolveResult resolved = resolveConfiguration(default,
+			importedAtoms[..targetValueCount]);
+		if (!resolved.succeeded())
+		{
+			delete physicalBuildPath;
+			delete logicalBuildPath;
+			disposeCampCliBuildRoot(&root);
+			delete collected;
+			return { resolved.status, null, null, default };
+		}
+		targetConfiguration = resolved.configuration;
+	}
 	bool initialCollected = collectCampCliBuildDocument(
 		collected,
 		physicalBuildPath,
 		logicalBuildPath,
+		targetConfiguration,
+		targetValues[..targetValueCount],
 		out error);
 	delete physicalBuildPath;
 	delete logicalBuildPath;
 	if (!initialCollected)
 	{
+		delete targetConfiguration;
 		disposeCampCliBuildRoot(&root);
 		delete collected;
 		return { FAILED, null, null, default };
@@ -653,11 +1058,65 @@ internal BuildModelLoadResult loadCampCliBuildModel(
 			reachedClosure = true;
 			break;
 		}
-		bool added = false;
-		if (!collectCampCliReferencedModules(collected, &root, loaded.graph, out added, out error))
+		fixed ConfigurationDefinitionInput[CAMP_CLI_MAX_DEFINITIONS] definitions = default;
+		uint definitionCount = 0;
+		if (options != null)
+		{
+			if (options.definitionCount > definitions.length)
+			{
+				delete loaded.graph;
+				delete loaded.diagnostics;
+				delete targetConfiguration;
+				disposeCampCliBuildRoot(&root);
+				delete collected;
+				return { RESOURCE_LIMIT, null, null, default };
+			}
+			for (uint definitionIndex = 0;
+				definitionIndex < options.definitionCount;
+				definitionIndex++)
+			{
+				definitions[definitionCount++] = {
+					options.definitions[definitionIndex].kind,
+					options.definitions[definitionIndex].value,
+					default,
+					default,
+					default,
+					ConfigurationProvenance.COMMAND_LINE,
+				};
+			}
+		}
+		uint buildDefinitionCount = 0;
+		if (!collectCampCliConfigurationDefinitions(loaded.graph,
+			definitions[definitionCount..], out buildDefinitionCount))
 		{
 			delete loaded.graph;
 			delete loaded.diagnostics;
+			delete targetConfiguration;
+			disposeCampCliBuildRoot(&root);
+			delete collected;
+			return { RESOURCE_LIMIT, null, null, default };
+		}
+		definitionCount += buildDefinitionCount;
+		ConfigurationResolveResult resolved = resolveConfiguration(definitions[..definitionCount],
+			importedAtoms[..targetValueCount]);
+		if (!resolved.succeeded())
+		{
+			delete loaded.graph;
+			delete loaded.diagnostics;
+			delete targetConfiguration;
+			disposeCampCliBuildRoot(&root);
+			delete collected;
+			return { resolved.status, null, null, default };
+		}
+		ResolvedConfiguration* finalConfiguration = resolved.configuration;
+		bool added = false;
+		if (!collectCampCliReferencedModules(collected, &root, loaded.graph,
+			finalConfiguration, targetValues[..targetValueCount], out added, out error))
+		{
+			delete finalConfiguration;
+			delete loaded.graph;
+			delete loaded.diagnostics;
+			delete targetConfiguration;
 			disposeCampCliBuildRoot(&root);
 			delete collected;
 			OperationStatus status = error == NO_MEMORY
@@ -667,14 +1126,17 @@ internal BuildModelLoadResult loadCampCliBuildModel(
 		}
 		if (!added)
 		{
+			delete finalConfiguration;
 			reachedClosure = true;
 			break;
 		}
+		delete finalConfiguration;
 		delete loaded.graph;
 		delete loaded.diagnostics;
 		loaded = default;
 	}
 	disposeCampCliBuildRoot(&root);
+	delete targetConfiguration;
 	if (!reachedClosure)
 	{
 		delete collected;
@@ -740,7 +1202,15 @@ internal CampCliResult runCampCliBuildParse(
 {
 	CampCliResult result = default;
 	CampCliBuildUniverse* universe = null;
-	BuildModelLoadResult loaded = loadCampCliBuildModel(workspace, options.input, out universe);
+	ResolvedTargetCreateResult targetResult = resolveCampCliBuildTarget(service, options);
+	if (!targetResult.succeeded())
+	{
+		writeCampCliFailure(writers.error, "target selection", targetResult.status);
+		return { 1, targetResult.status };
+	}
+	ResolvedTarget* target = targetResult.getTarget() finally delete;
+	BuildModelLoadResult loaded = loadCampCliBuildModel(workspace, options.input, out universe,
+		target, service.getTargetCatalog(), options);
 	if (!loaded.succeeded())
 	{
 		if (options.resultFormat == JSON)

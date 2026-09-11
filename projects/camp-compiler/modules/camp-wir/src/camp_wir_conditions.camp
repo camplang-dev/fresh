@@ -1,0 +1,276 @@
+namespace Camp;
+
+bool campWirConditionTextEquals(const char[] left, const char[] right)
+{
+	if (left.length != right.length)
+		return false;
+	for (uint index = 0; index < left.length; index++)
+		if (left[index] != right[index])
+			return false;
+	return true;
+}
+
+bool campWirFindConditionFact(
+	CampWirConditionFactInput[] facts,
+	uint factCount,
+	const char[] name,
+	out Wstn::WirFactId fact)
+{
+	fact = (Wstn::WirFactId)0;
+	for (uint index = 0; index < factCount; index++)
+		if (campWirConditionTextEquals(facts[index].text, name))
+		{
+			fact = (Wstn::WirFactId)(index + 1);
+			return true;
+		}
+	if (factCount == facts.length)
+		return false;
+	facts[factCount] = { name };
+	fact = (Wstn::WirFactId)(factCount + 1);
+	return true;
+}
+
+bool campWirBuildAvailabilityPredicate(
+	SymbolIndex* symbols,
+	Wstn::WirPredicateBuilder* builder,
+	CampWirConditionFactInput[] facts,
+	uint* factCount,
+	uint formulaIndex,
+	out Wstn::WirPredicateId predicate)
+{
+	predicate = (Wstn::WirPredicateId)0;
+	if (formulaIndex == 0)
+		return true;
+	if (symbols == null || builder == null
+		|| formulaIndex > symbols.getAvailabilityFormulaCount())
+		return false;
+	ConditionalAvailabilityFormulaDescriptor formula = symbols.getAvailabilityFormula(formulaIndex);
+	if (formula.getKind() == ConditionalFormulaKind.TRUE)
+		predicate = builder.constant(true);
+	else if (formula.getKind() == ConditionalFormulaKind.FALSE)
+		predicate = builder.constant(false);
+	else if (formula.getKind() == ConditionalFormulaKind.ATOM)
+	{
+		Wstn::WirFactId fact = default;
+		if (!campWirFindConditionFact(facts, *factCount, formula.getAtom(), out fact))
+			return false;
+		if (fact.raw() == *factCount + 1)
+			(*factCount)++;
+		predicate = builder.fact(fact);
+	}
+	else
+	{
+		if (formula.getFirst() == 0 || formula.getFirst() >= formulaIndex)
+			return false;
+		Wstn::WirPredicateId first = default;
+		if (!campWirBuildAvailabilityPredicate(symbols, builder, facts,
+			factCount, formula.getFirst(), out first))
+			return false;
+		if (formula.getKind() == ConditionalFormulaKind.NOT)
+			predicate = builder.negate(first);
+		else
+		{
+			if (formula.getSecond() == 0 || formula.getSecond() >= formulaIndex)
+				return false;
+			Wstn::WirPredicateId second = default;
+			if (!campWirBuildAvailabilityPredicate(symbols, builder, facts,
+				factCount, formula.getSecond(), out second))
+				return false;
+			if (formula.getKind() == ConditionalFormulaKind.AND)
+				predicate = builder.both(first, second);
+			else if (formula.getKind() == ConditionalFormulaKind.OR)
+				predicate = builder.either(first, second);
+			else if (formula.getKind() == ConditionalFormulaKind.XOR)
+				predicate = builder.both(builder.either(first, second),
+					builder.negate(builder.both(first, second)));
+			else
+				return false;
+		}
+	}
+	if (predicate.isImplicitTrue())
+		return false;
+	return true;
+}
+
+bool campWirAttachAvailability(CampWirModule* module, SymbolIndex* symbols,
+	within Allocator* allocator)
+{
+	if (module == null || symbols == null
+		|| module.getFunctionCount() > Wstn::WIR_MATERIALIZATION_RECORD_CAPACITY
+		|| symbols.getAvailabilityFormulaCount() > 4096)
+		return false;
+	fixed CampWirConditionFactInput[CAMP_WIR_MAX_CONDITION_FACTS] facts = default;
+	uint factCount = 0;
+	Wstn::WirPredicateBuilder predicateBuilder = default;
+	Wstn::WirConditionBuilder conditionBuilder = default;
+	for (uint functionIndex = 0; functionIndex < module.getFunctionCount(); functionIndex++)
+	{
+		CampWirFunctionMap function = module.getFunction(functionIndex);
+		uint availability = symbols.getAvailability(function.getCauseSymbol());
+		if (availability == 0)
+			continue;
+		Wstn::WirPredicateId predicate = default;
+		if (!campWirBuildAvailabilityPredicate(symbols, &predicateBuilder, facts[..],
+			&factCount, availability, out predicate))
+			return false;
+		// The symbol table may intern an explicit `true` formula for generated
+		// declarations. It is equivalent to no condition and must not make WIR
+		// emission fail merely because Waystone represents it implicitly.
+		if (predicate.isImplicitTrue())
+			continue;
+		if (!conditionBuilder.add((Wstn::WirConditionEntityKind)CAMP_WIR_FUNCTION_CONDITION_KIND, 0,
+			(uint)function.getFunction(), predicate))
+			return false;
+	}
+	// Instruction maps are the portable source/debug roots for the selected
+	// function. Attach the same predicate so host materialization never retains
+	// a mapping for code it pruned.
+	for (uint mapIndex = 0; mapIndex < module.getInstructionMapCount(); mapIndex++)
+	{
+		CampWirInstructionMap map = module.getInstructionMap(mapIndex);
+		uint availability = 0;
+		for (uint functionIndex = 0; functionIndex < module.getFunctionCount(); functionIndex++)
+		{
+			CampWirFunctionMap function = module.getFunction(functionIndex);
+			if (function.getFunction() == map.getFunction())
+			{
+				availability = symbols.getAvailability(function.getCauseSymbol());
+				break;
+			}
+		}
+		if (availability == 0)
+			continue;
+		Wstn::WirPredicateId predicate = default;
+		if (!campWirBuildAvailabilityPredicate(symbols, &predicateBuilder, facts[..],
+			&factCount, availability, out predicate))
+			return false;
+		if (predicate.isImplicitTrue())
+			continue;
+		if (!conditionBuilder.add((Wstn::WirConditionEntityKind)CAMP_WIR_DEBUG_ROOT_CONDITION_KIND, 0,
+			mapIndex + 1, predicate))
+			return false;
+	}
+	Wstn::WirPredicateWriteResult predicateWrite = predicateBuilder.write();
+	Wstn::WirConditionWriteResult conditionWrite = conditionBuilder.write();
+	if (!predicateWrite.succeeded() || !conditionWrite.succeeded())
+	{
+		delete conditionWrite.bytes;
+		delete predicateWrite.bytes;
+		return false;
+	}
+	bool completed = module.completeConditions(predicateWrite.bytes, predicateWrite.nodeCount,
+		conditionWrite.bytes, conditionWrite.recordCount, facts[..factCount])
+		&& campWirPackConditionSections(module, predicateWrite.bytes, predicateWrite.nodeCount,
+			conditionWrite.bytes, conditionWrite.recordCount, facts[..factCount]);
+	delete conditionWrite.bytes;
+	delete predicateWrite.bytes;
+	return completed;
+}
+
+void campWirWriteConditionU32(byte[] bytes, uint offset, uint value)
+{
+	bytes[offset] = (byte)value;
+	bytes[offset + 1] = (byte)(value >> 8);
+	bytes[offset + 2] = (byte)(value >> 16);
+	bytes[offset + 3] = (byte)(value >> 24);
+}
+
+bool campWirPackConditionSections(
+	CampWirModule* module,
+	const byte[] predicates,
+	uint predicateCount,
+	const byte[] conditions,
+	uint conditionCount,
+	CampWirConditionFactInput[] facts,
+	within Allocator* allocator)
+{
+	if (module == null)
+		return false;
+	if (predicates.length == 0 && conditions.length == 0 && facts.length == 0)
+		return true;
+	Wstn::WirReadResult read = Wstn::readWirImage(module.getImage());
+	if (!read.succeeded() || read.image.sectionCount() > 29)
+		return false;
+	fixed Wstn::WirSectionData[32] sections = default;
+	uint sectionCount = 0;
+	for (uint sourceIndex = 0; sourceIndex < read.image.sectionCount(); sourceIndex++)
+	{
+		Wstn::WirSectionView source = read.image.sectionAt(sourceIndex);
+		if (source.rawKind() == 28 || source.rawKind() == 29 || source.rawKind() == 30)
+			return false;
+		sections[sectionCount++] = {
+			source.kind(),
+			source.flags(),
+			source.payload(),
+			source.entryCount(),
+			source.entrySize(),
+			source.alignment(),
+		};
+	}
+	fixed byte[9216] factBytes = default;
+	uint factLength = 0;
+	for (uint factIndex = 0; factIndex < facts.length; factIndex++)
+	{
+		if (facts[factIndex].text.length > uint.MAX - 4
+			|| factLength > factBytes.length - 4 - facts[factIndex].text.length)
+			return false;
+		campWirWriteConditionU32(factBytes, factLength, (uint)facts[factIndex].text.length);
+		factLength += 4;
+		for (uint characterIndex = 0; characterIndex < facts[factIndex].text.length;
+			characterIndex++)
+			factBytes[factLength + characterIndex] = (byte)facts[factIndex].text[characterIndex];
+		factLength += (uint)facts[factIndex].text.length;
+	}
+	sections[sectionCount++] = {
+		(Wstn::WirSectionKind)28,
+		2,
+		predicates,
+		predicateCount,
+		Wstn::WIR_PREDICATE_RECORD_SIZE,
+		4,
+	};
+	sections[sectionCount++] = {
+		(Wstn::WirSectionKind)29,
+		2,
+		conditions,
+		conditionCount,
+		Wstn::WIR_CONDITION_RECORD_SIZE,
+		4,
+	};
+	sections[sectionCount++] = {
+		(Wstn::WirSectionKind)30,
+		2,
+		factBytes[..factLength],
+		(uint)facts.length,
+		0,
+		4,
+	};
+	Wstn::WirWriter writer = default;
+	byte[] image = writer.write(sections[..sectionCount]);
+	Wstn::WirVerifyResult verified = Wstn::verifyWirImage(image);
+	if (!verified.succeeded())
+	{
+		delete image;
+		return false;
+	}
+	return module.replaceImage((escaped byte[])image);
+}
+
+/// Emits verified portable WIR and retains symbolic source availability for host binding.
+/// @remarks The returned WIR module owns only bounded encoded condition state.
+public escaped CampWirLoweringResult emitCampWirWithAvailability(
+	LoweringFragment* fragment,
+	SymbolIndex* symbols,
+	LoweringBodyId entryBody = default,
+	within allocator)
+{
+	CampWirLoweringResult emitted = emitCampWir(fragment, entryBody);
+	if (!emitted.succeeded())
+		return emitted;
+	if (!campWirAttachAvailability(emitted.getModule(), symbols))
+	{
+		delete emitted.getModule();
+		return campWirFailure(CampWirDiagnosticCode.EMISSION_FAILED, 0, default, default);
+	}
+	return emitted;
+}

@@ -20,3 +20,14 @@ imported Waystone facts.
 `--project-reference PATH:static` contributes a direct source-module edge.
 `--use PACKAGE@VERSION` is preserved as a package request for the read-only
 package resolver; the build model does not restore or mutate package state.
+
+Every named build argument except `-d`/`--declare` may use a
+`{CONFIGURATION_EXPRESSION}` suffix. The model retains that expression and only
+evaluates it after every declaration and configuration has resolved; a false
+selection must be discarded before source globbing or provider work. The early
+argument-file grammar is `@path.campbuild` or
+`@{TARGET_EXPRESSION}path.campbuild`; its predicate is limited to already
+selected target facts. `--import`/`-i`, `--link`/`-l`, `--framework`/`-f`,
+`--reference`/`-r`, `--use`, and `--include` have stable parsed directive
+records, but their provider operations remain explicitly owned by B7.8, B9,
+and B10.

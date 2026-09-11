@@ -371,26 +371,26 @@ Tests:
 
 Completion criteria:
 
-- [ ] One compilation emits a package WIR containing every conditional branch/
+- [x] One compilation emits a package WIR containing every conditional branch/
   declaration/import required by the committed target matrix.
-- [ ] Host materialization prunes inactive code and imports while preserving
+- [x] Host materialization prunes inactive code and imports while preserving
   exact debug mappings for active code.
-- [ ] Package WIR never embeds one selected pointer layout or OS/SYSABI choice as
+- [x] Package WIR never embeds one selected pointer layout or OS/SYSABI choice as
   universal metadata.
-- [ ] Recompiling is unnecessary when binding the same package WIR to any
+- [x] Recompiling is unnecessary when binding the same package WIR to any
   supported configuration fixture.
-- [ ] Addressable expanded declarations and collision results have the same
+- [x] Addressable expanded declarations and collision results have the same
   availability predicates in source, `camp.api`, package WIR, and host views.
-- [ ] CLI, `.campbuild`, and `#build` inputs share the committed conditional
+- [x] CLI, `.campbuild`, and `#build` inputs share the committed conditional
   argument grammar; `--declare`/`-d` rejects a condition suffix, and every
   inactive ordinary argument is discarded before any path or provider work.
-- [ ] `@{TARGET_EXPRESSION}file` selection is completed before declaration or
+- [x] `@{TARGET_EXPRESSION}file` selection is completed before declaration or
   configuration collection, accepts only selected-target facts, and reports
   deterministic missing-file/unknown-fact/recursive/cyclic diagnostics.
-- [ ] Every declaration and configuration is evaluated by dependency order
+- [x] Every declaration and configuration is evaluated by dependency order
   before other option predicates; source order cannot change the result and a
   dependency cycle is a compiler error.
-- [ ] The five dependency option families and long-only `--include` have stable
+- [x] The five dependency option families and long-only `--include` have stable
   parsed records/help marked incomplete, with exact name/default/positional
   contracts and explicit stage-owned unsupported diagnostics for unimplemented
   behavior.

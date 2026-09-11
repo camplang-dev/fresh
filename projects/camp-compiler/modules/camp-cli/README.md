@@ -36,10 +36,15 @@ failure is `1`, and command misuse is `2`.
 
 Both commands accept `--target TARGET`, repeatable `--waystone-extension PATH`,
 `-d`/`--declare NAME=EXPRESSION`, `-c`/`--configure NAME=EXPRESSION`, and
-`--budget BYTES`. They use the same Ext argument parser as the existing CLI and
-the same `parseBuildArguments` syntax parser as `.campbuild` and `#build`
-directives. Request cancellation is injected through the CLI adapter/service
-boundary; it is not a separate user-facing command-line option.
+`--budget BYTES`. The build-argument grammar also reserves
+`--import`/`-i`, `--link`/`-l`, `--framework`/`-f`, `--reference`/`-r`,
+`--use`, and `--include`; each currently gives an explicit owning-stage
+diagnostic rather than being ignored. In build files, named options may carry
+`{CONFIGURATION_EXPRESSION}` (except `--declare`); quote compound expressions.
+Argument-file edges in `.campbuild` processing use `@path.campbuild` or
+`@{TARGET_EXPRESSION}path.campbuild` and are evaluated before project flags.
+Request cancellation is injected through the CLI adapter/service boundary; it
+is not a separate user-facing command-line option.
 
 ## Parse
 
