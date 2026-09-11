@@ -394,7 +394,7 @@ Completion criteria:
   parsed records/help marked incomplete, with exact name/default/positional
   contracts and explicit stage-owned unsupported diagnostics for unimplemented
   behavior.
-- [ ] A commit with trailer `Beta-Stage: B7.7` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B7.7` is reachable from `HEAD`.
 
 ## B7.8 — Ordinary externs and generic FFI lowering
 
