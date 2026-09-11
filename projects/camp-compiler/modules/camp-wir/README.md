@@ -22,9 +22,13 @@ interpreter provider metadata only and has no AOT-linker meaning. Native calls
 execute with ordinary host-process authority, not within a sandbox.
 
 The portable record carries the native entrypoint, scalar signature, callsite,
-and calling convention. It deliberately carries no resolved library handle or
-physical path. The execution-session input supplies final-configuration-selected
-providers, caches their bindings, and reports missing library, missing symbol,
+calling convention, and the symbolic selected call-spec plus its opaque plan
+identity. At materialization the target context reselects that call-spec and
+routes through the extension provider retained by the rule; a mismatched plan
+is rejected rather than falling back to a default ABI bridge. The record
+deliberately carries no resolved library handle or physical path. The
+execution-session input supplies final-configuration-selected providers, caches
+their bindings, and reports missing library, missing symbol,
 ambiguous unqualified provider, unsupported call, and invocation failures
 separately. `--link`, `--framework`, and AOT import/link configuration remain
 outside this interpreted B7.8 path.
@@ -79,9 +83,10 @@ after the map count equals the emitted instruction count.
 
 `camp-syntax` → `camp-symbols` → `camp-semantics` → `camp-lowering` →
 `camp-wir` → Waystone WIR. `camp-target` separately owns the selected target
-context; `camp-wir` borrows its opaque context only for host materialization.
-The portable verified image remains Camp-owned and is passed directly to a
-persistent Waystone in-memory interpreter session. No C compiler, subprocess,
+context; a persistent execution session takes ownership of the resolved target
+when supplied by its owning compilation. The portable verified image remains
+Camp-owned and is passed directly to a persistent Waystone in-memory
+interpreter session. No C compiler, subprocess,
 WIRS parser, or serialize/re-read loop participates in execution.
 
 Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,

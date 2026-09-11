@@ -66,6 +66,13 @@ writes: `ExecutionSession.run()` returns one terminal completion, cancellation,
 or failure event with the scalar program exit code. The service does not invent
 stream events or run an external Waystone process.
 
+The returned `ExecutionSession` remains valid after its originating
+`Compilation` is deleted. Creation transfers the compilation-owned resolved
+target to the WIR session (or retains the service target path when applicable),
+and the session releases that state exactly once during teardown. A live
+session also retains the service core it needs, so deleting the service facade
+does not leave a borrowed target context behind.
+
 `CompilationOptions.nativeImports` is a session-only list of already selected
 logical-provider names and physical libraries. It is retained by the completed
 compilation and opened atomically when a session is created; handles and symbol

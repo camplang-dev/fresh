@@ -5,6 +5,11 @@
 from the bound WIR function signature, translates WIR addresses to temporary
 host pointers, and sends a typed `TargetFfiInvokeRequest` to the target that
 owns library lookup, calling-convention selection, and invocation.
+When a portable native import retains a symbolic call-spec and its selected
+plan key, the runtime reselects that rule in the current target context,
+validates the key, and invokes `TargetContext.invokeFfi(rule, ...)`. That keeps
+the extension provider selected by the rule authoritative instead of silently
+using the selected target's default ABI path.
 
 This is direct native execution, not a sandbox. A library function called by
 interpreted WIR runs in the Waystone host process with that process's full
