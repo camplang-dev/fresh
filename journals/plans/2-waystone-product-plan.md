@@ -883,16 +883,24 @@ after an uncooperative call returns.
 
 ### 10.2 Native ABI bridges
 
-Logical imports specify library role, function, calling convention, and typed
-signature. Target/runtime layers own loading, relocation, ABI classification,
-and thunk selection. Callbacks/exports are modeled by WIR ABI bridge descriptors,
-not source-language naked helper functions.
+Logical native imports specify the function, calling convention, typed
+signature, and an optional interpreter-provider role. Target/runtime layers own
+loading, relocation, ABI classification, and thunk selection. An unqualified
+import binds only when exactly one active explicit shared-library provider
+exports its symbol; zero or multiple providers are deterministic diagnostics.
+The optional provider role disambiguates interpreter binding and has no native
+linker meaning. Callbacks/exports are modeled by WIR ABI bridge descriptors, not
+source-language naked helper functions.
 
-Generic interpreter artifacts may use a fixed prebuilt thunk catalog. Packaged
-outputs use artifact-specific generated assembly/object stubs. AOT lowers the
-same bridge descriptors directly. Supported and unsupported scalar, pointer,
-floating, aggregate, variadic, and callback shapes are explicit in target
-capabilities and diagnosed before execution/package export.
+Generic interpreter artifacts may use a fixed prebuilt thunk catalog and cache
+validated library/symbol bindings for the runtime session. Packaged outputs use
+artifact-specific generated assembly/object stubs. AOT lowers the same bridge
+descriptors directly; a dynamic shared-library input may produce a target-owned
+import artifact or loader bridge without requiring a separately supplied import
+library, while raw native linker inputs participate without provider metadata.
+Supported and unsupported scalar, pointer, floating, aggregate, variadic, and
+callback shapes are explicit in target capabilities and diagnosed before
+execution/package export.
 
 ### 10.3 Stable embedding/runtime ABI
 

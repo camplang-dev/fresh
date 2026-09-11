@@ -253,14 +253,14 @@ Completed stages retain their historical estimate columns:
 |---|---|---|---:|---:|---:|---:|
 | [x] | B7.5 | Lower aggregate/object storage, layouts, preparation, and lifecycle | 7 | 8 | 3 | 9 |
 | [x] | B7.6 | Lower interfaces, dispatch, callable values, expansions, and runtime types | 7 | 9 | 3 | 9 |
-| [ ] | B7.7 | Lower generics, capabilities, specialization, and sharing | 8 | 10 | 3 | 10 |
-| [ ] | B7.8 | Lower checked errors and all exceptional/control-transfer cleanup | 6 | 9 | 4 | 9 |
-| [ ] | B7.9 | Lower lambdas and closures | 6 | 8 | 2 | 8 |
-| [ ] | B7.10 | Lower synchronous iterators and generators | 7 | 9 | 3 | 9 |
-| [ ] | B7.11 | Lower async methods and async generators | 9 | 10 | 4 | 10 |
-| [ ] | B7.12 | Emit deterministic conditional target-agnostic WIR | 7 | 8 | 4 | 10 |
-| [ ] | B7.13 | Lower ordinary externs and generic FFI | 5 | 7 | 3 | 9 |
-| [ ] | B7.14 | Complete compile/materialize/build/run API and CLI with real Hello World | 6 | 7 | 5 | 9 |
+| [ ] | B7.7 | Emit conditional WIR and add conditional build arguments plus incomplete dependency/native CLI options | 8 | 9 | 4 | 10 |
+| [ ] | B7.8 | Lower ordinary externs and generic FFI; implement interpreted shared-library imports | 6 | 8 | 3 | 9 |
+| [ ] | B7.9 | Complete the working compile/materialize/build/run slice with real Hello World | 6 | 7 | 5 | 9 |
+| [ ] | B7.10 | Lower generics, capabilities, specialization, and sharing | 8 | 10 | 3 | 10 |
+| [ ] | B7.11 | Lower checked errors and all exceptional/control-transfer cleanup | 6 | 9 | 4 | 9 |
+| [ ] | B7.12 | Lower lambdas and closures | 6 | 8 | 2 | 8 |
+| [ ] | B7.13 | Lower synchronous iterators and generators | 7 | 9 | 3 | 9 |
+| [ ] | B7.14 | Lower async methods and async generators | 9 | 10 | 4 | 10 |
 | [ ] | B7.15 | Close the complete-language execution and portable-WIR gate | 3 | 8 | 9 | 10 |
 
 - [ ] **B7 segment gate complete**

@@ -439,14 +439,39 @@ Both build switches accept Boolean formulas:
 `-d` declares a module-owned flag with a symbolic default. `-c` configures a
 configurable flag with a symbolic expression under the existing configuration
 precedence rules. Existing bare and Boolean-literal forms remain valid.
-`.campbuild` uses these exact command-line forms; a future `#build` directive may
-expose the same semantics without changing the model.
-Declarations and configurations are collected before resolution, so expression
-references are order-independent within their build scope. The compiler
-diagnoses unknown names, cycles, conflicting declarations/configurations, and
-any attempt to declare or configure a Waystone fact. Normalized formulas retain
-name, documentation, scope, and provenance in `camp.api` and remain symbolic in
-portable WIR rather than taking producer-host values.
+`.campbuild` and `#build` use the same argument grammar and semantics as the CLI.
+
+Argument-file expansion deliberately precedes project configuration. `@file`
+is shorthand for an unconditional argument file;
+`@{TARGET_EXPRESSION}file` selects an argument file using only facts from the
+already selected/frozen Waystone target. Quoted expression text is accepted
+inside the braces. Such an expression cannot reference a flag declared or
+configured by its own or another argument file. Missing inputs, unknown or
+non-target facts, recursive inclusion, and cycles retain complete include
+provenance and are diagnostics.
+
+After the selected argument-file graph is flattened, the compiler collects all
+`--declare` and `--configure` occurrences before resolving any other argument.
+`--declare`/`-d` is the sole named option that cannot carry a conditional
+suffix. Declaration defaults, configuration formulas, and conditional
+`--configure` occurrences form one dependency graph; evaluation follows
+dependency order, never positional order, and unknown names, conflicts, and
+cycles are diagnostics. Every other named argument may carry
+`{CONFIGURATION_EXPRESSION}` and is selected only after the final configuration
+is known. An inactive argument causes no path/glob, package, metadata,
+extension, native-library, linker, or artifact work.
+
+Representative spellings are:
+
+```text
+@{OS_MACOSX}extra-macos.campbuild
+--include{OS_MACOSX} src/maconly/*.camp
+--import{"OS_WINDOWS && ARCH_X64"} cairo=cairo64.dll
+```
+
+Normalized formulas retain name, documentation, scope, and provenance in
+`camp.api` and remain symbolic in portable WIR rather than taking producer-host
+values.
 
 The standard library may declare semantic convenience flags from imported
 facts, for example:
@@ -1640,10 +1665,39 @@ Basic `build` and `run` ship as soon as the first executable Camp-to-WIR scalar
 slice is complete in B7.3. At that milestone, `build` writes a verified
 target-agnostic package WIR atomically and `run` materializes and interprets an
 `int main()` project in memory. Unsupported language operations receive stable
-source diagnostics. Subsequent B7 stages widen language, arguments, extern,
-event, and debugging coverage through the same commands and service APIs; they
-do not replace the early implementation. There is no separate installed
-`build-wir` command.
+source diagnostics. B7.7 adds conditional argument and artifact contracts,
+B7.8 adds interpreted native imports, and B7.9 turns the accumulated core into
+a practical working compiler with real Hello World. B7.10–B7.14 then widen the
+same commands and service APIs for the advanced language families rather than
+replacing the implementation. There is no separate installed `build-wir`
+command.
+
+The shared build-argument surface reserves these dependency/input forms:
+
+| Option | Contract |
+|---|---|
+| `--import`, `-i` | Native shared-library input for interpretation and, eventually, dynamic AOT. Accepts optional `name=value`; otherwise the logical name is the physical basename through its first dot. |
+| `--link`, `-l` | Unnamed raw native linker input used only by AOT. It does not accept `name=value` and ignores `@import` metadata. |
+| `--framework`, `-f` | macOS framework input used by interpretation and AOT. |
+| `--reference`, `-r` | Direct `.wir` or `.campbuild` reference, distinguished by file kind. |
+| `--use` | Package dependency. |
+| `--include` | Long-only named form of an otherwise positional source/path input, principally for conditional inclusion. |
+
+B7.7 freezes the parser/model/help records and conditional evaluation while
+marking backend behavior incomplete. B7.8 activates interpreted `--import`;
+B9 activates compiled-WIR/project/package reference behavior; B10 activates AOT
+imports, raw links, and framework publication. An option accepted before its
+owning stage returns a stable incomplete-feature diagnostic rather than being
+ignored. The build-operation predicate that will express interpreter-only
+imports remains unnamed until the AOT request model is frozen.
+
+For interpretation, ordinary externs search the active explicit shared-library
+providers and bind only when exactly one exports the requested native symbol.
+Optional `@import("logical-name")` metadata selects one named provider when
+necessary. It is interpreter-binding metadata only: the native linker ignores
+it, and static-library collisions retain ordinary linker semantics. AOT for a
+plain `--import` eventually generates a target-owned dynamic import artifact or
+loader bridge so a separate user-supplied import library is not required.
 
 Beta defines no general `--dump` mode or `dump` command and has no compatibility
 contract with the alpha compiler's internal dumps. Compiler-private syntax,

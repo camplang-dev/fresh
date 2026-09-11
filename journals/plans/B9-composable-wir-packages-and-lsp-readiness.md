@@ -62,6 +62,9 @@ Completion criteria:
 
 Work:
 
+- Activate the B7.7 `--reference`/`-r` placeholder for direct `.campbuild` and
+  `.wir` inputs, selecting the form by file kind and preserving one dependency
+  graph/API contract rather than separate user-facing reference options.
 - Allow `.campbuild` static project references to consume a verified portable
   `.wir` output instead of rebuilding dependency source when selected by the
   build graph and artifact policy.
@@ -77,6 +80,8 @@ Completion criteria:
 
 - [ ] Source and WIR forms expose structurally equivalent public semantic models
   and execute identical results under the same configuration.
+- [ ] `--reference` accepts `.campbuild` and `.wir` inputs with identical
+  conditional-argument, provenance, cache-key, and diagnostic behavior.
 - [ ] A source edit invalidates only the required producer/consumer artifacts;
   unchanged compiled references are reused with an observable reason.
 - [ ] Corrupt, stale, incompatible, missing, and wrong-role project artifacts
@@ -90,6 +95,8 @@ Work:
 - Extend the B6 package service so a lock-addressed package selects verified
   portable WIR, optional source, and manifest components without implicit
   restore during compilation or editor queries.
+- Activate the B7.7 `--use` placeholder over that same lock-addressed package
+  service, including final-configuration conditional selection.
 - Demand-load public indexes before bodies/docs/inactive alternatives.
 
 Tests:

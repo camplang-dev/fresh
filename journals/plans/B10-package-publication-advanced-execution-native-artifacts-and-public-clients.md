@@ -182,6 +182,13 @@ Work:
 - Freeze logical AOT request, target-selected plan, legalization result,
   relocatable object, archive/shared/executable plans, tool descriptions,
   diagnostics, progress, cancellation, artifact sinks, and extension ownership.
+- Activate the AOT contracts behind B7.7's `--import`, `--link`, and
+  `--framework` placeholders. A plain shared-library import applies to dynamic
+  AOT without requiring a separately supplied import library; `--link` remains
+  unnamed raw linker input and interpreter `@import` metadata is ignored.
+- Freeze and name the build-operation predicate that can exclude an import from
+  AOT. Preserve the B7 placeholder's explicitly unnamed/TBD status until this
+  request model is frozen.
 
 Tests:
 
@@ -230,6 +237,10 @@ Work:
 - Implement extension-owned x86/x64 COFF sections, symbols, relocations,
   imports/exports, COMDAT/dead-strip behavior, unwind/debug data as selected,
   response files, MSVC/LLVM-compatible tool planning, and subsystem handling.
+- Complete Windows AOT behavior for `--import` and `--link`. A selected DLL
+  import generates the required COFF import artifact or typed loader bridge and
+  deployment record without requiring the user to provide an import `.lib`;
+  each `--link` value is passed as an unnamed raw linker input.
 
 Tests:
 
@@ -242,6 +253,8 @@ Completion criteria:
   validation on Windows x86/x64.
 - [ ] Executable/static/shared artifacts run/call correctly with exact import,
   export, relocation, initialization, and supported unwind behavior.
+- [ ] A DLL-only `--import` fixture builds and runs without a user-supplied
+  import library, while an explicit raw `.lib` fixture links through `--link`.
 - [ ] Failures/cancellation are diagnostic, deterministic, and atomic.
 - [ ] A commit with trailer `Beta-Stage: B10.9` is reachable from `HEAD`.
 
@@ -252,6 +265,9 @@ Work:
 - Implement extension-owned x86/x64 ELF sections, symbols, relocations, PIC,
   visibility, dynamic/static linking, glibc/musl selection, dead stripping,
   unwind/debug data as selected, and deterministic tool plans.
+- Complete Linux AOT behavior for selected shared-library `--import` values and
+  raw `--link` inputs, including runtime lookup/deployment metadata and exact
+  loader search policy.
 
 Tests:
 
@@ -264,6 +280,8 @@ Completion criteria:
   validation for every enabled Linux architecture/SYSABI lane.
 - [ ] Executable/static/shared results match interpreter behavior and exact
   symbol/relocation/visibility/initialization expectations.
+- [ ] Shared-library imports and raw archive/shared-link inputs obey their
+  distinct CLI contracts without interpreting `@import` as linker metadata.
 - [ ] Unsupported combinations fail before publication with actionable target
   and tool provenance.
 - [ ] A commit with trailer `Beta-Stage: B10.10` is reachable from `HEAD`.
@@ -275,6 +293,9 @@ Work:
 - Implement extension-owned x64/arm64 Mach-O sections, symbols, relocations,
   visibility, dead stripping, unwind/debug data as selected, SDK/tool discovery,
   and deterministic executable/static/shared link plans.
+- Complete macOS dynamic-library `--import`, raw `--link`, and `--framework`
+  behavior. Framework providers participate in interpreted symbol resolution
+  and native framework link/deployment planning.
 
 Tests:
 
@@ -287,6 +308,8 @@ Completion criteria:
   validation on x64 and arm64.
 - [ ] Executable/static/shared results match interpreter and exact symbol,
   relocation, initialization, and supported unwind behavior.
+- [ ] Selected dylib and framework fixtures bind under interpretation and AOT;
+  framework lookup, link identity, and deployment behavior are deterministic.
 - [ ] SDK/tool/architecture failures occur before publication with complete
   provenance.
 - [ ] A commit with trailer `Beta-Stage: B10.11` is reachable from `HEAD`.
@@ -439,6 +462,10 @@ Work:
   streams, threading/cancellation, compatibility, and caller docs. Complete the
   Camp CLI for all approved commands, text/JSON streams, response files, exit
   codes, budgets, profiles, and cancellation as a thin client.
+- Remove every B7.7 incomplete marker for an option whose owning stage is
+  complete, and verify final help for conditional arguments, argument-file
+  pre-pass rules, imports, links, frameworks, references, packages, and source
+  includes.
 
 Tests:
 

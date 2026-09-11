@@ -48,12 +48,17 @@ and makes no sandbox promise.
   run outside `@test` only with a recorded justification explaining why command
   parsing, process exit status, or OS stream behavior cannot be exercised through
   the ordinary Camp test surface.
+- After the working compiler slice in B7.9, every remaining language-lowering
+  stage proves its feature primarily at the lowest owning layer and adds only a
+  small representative `campc build`/`run` integration fixture. The CLI is not
+  revalidated through a broad suite after every feature.
 
 ## Reorganization map
 
-Completed B7.1–B7.4 remain unchanged. The former unfinished B7.5 is split into
-seven independently executable lowering stages. Former test execution moves to
-B8; coverage and Camp debugging move to B10.
+Completed B7.1–B7.6 remain unchanged. The remaining stages prioritize a working
+compiler: conditional project inputs, native imports, and the build/run/Hello
+World vertical slice precede advanced language families. Former test execution
+moves to B8; coverage and Camp debugging move to B10.
 
 | Revised stage | Relationship to the former plan |
 |---|---|
@@ -61,10 +66,11 @@ B8; coverage and Camp debugging move to B10.
 | B7.2 | Former B7.1 plus the minimum executable scalar WIR slice |
 | B7.3 | New basic `campc build`/`run` vertical slice, deliberately between former B7.1 and B7.2 |
 | B7.4 | Completion of former B7.2 core lowering |
-| B7.5–B7.11 | Split object/lifecycle, dispatch, generic, error, closure, iterator, and async lowering |
-| B7.12 | Former conditional target-agnostic WIR stage |
-| B7.13 | Ordinary extern/FFI portion of the former extern/atomic stage; atomics move to B8 |
-| B7.14 | Former complete compile/materialize/run stage plus the real Hello World slice |
+| B7.5–B7.6 | Completed object/lifecycle, dispatch, callable, expansion, and runtime-type lowering |
+| B7.7 | Former B7.12 conditional target-agnostic WIR stage plus the conditional build-argument grammar and incomplete native/dependency CLI placeholders |
+| B7.8 | Former B7.13 ordinary extern/FFI stage plus interpreted `--import`; atomics move to B8 |
+| B7.9 | Former B7.14 build/run stage, narrowed to a working B7.1–B7.8 compiler slice and real Hello World |
+| B7.10–B7.14 | Former B7.7–B7.11 generic, error, closure, iterator, and async lowering, each integrated into the working compiler |
 | B7.15 | Complete-language execution and portable-WIR gate |
 
 ## B7.1 — Visible declaration expansion and semantic-graph conformance
@@ -315,129 +321,7 @@ Completion criteria:
   semantic, expansion, and implementation provenance.
 - [x] A commit with trailer `Beta-Stage: B7.6` is reachable from `HEAD`.
 
-## B7.7 — Generics and capabilities
-
-Work:
-
-- Lower generic functions/types, capability transport, reference/value
-  instantiations, erased layout facts, interface constraints, specialization/
-  sharing identity, and generic expanded declarations.
-
-Tests:
-
-- Execute nested generic/interface/delegate/object combinations, constraints,
-  rejected capabilities, cross-module identity, and deterministic repetition.
-
-Completion criteria:
-
-- [ ] Reference and value instantiations execute exact results with every
-  required capability and no inferred undeclared capability.
-- [ ] Specialization/sharing follows one documented deterministic identity rule
-  across source and compiled metadata consumers.
-- [ ] Generic interface calls, layouts, lifecycle, and checked-error channels
-  agree with non-generic equivalents.
-- [ ] Resource limits reject expansion explosions before partial WIR publication.
-- [ ] A commit with trailer `Beta-Stage: B7.7` is reachable from `HEAD`.
-
-## B7.8 — Checked errors and exceptional cleanup
-
-Work:
-
-- Lower checked throw/catch/finally, postpone, returns/breaks/continues through
-  cleanup regions, construction failure, and nested exceptional control using
-  one cleanup/unwind representation reused by later state machines.
-
-Tests:
-
-- Execute every normal and exceptional edge in nested object, loop, call,
-  construction, catch/rethrow, finally, and postpone fixtures.
-
-Completion criteria:
-
-- [ ] Every expected cleanup executes exactly once on success and all exceptional
-  and control-transfer paths.
-- [ ] Checked error values/signatures and catch selection preserve B6 semantics
-  through WIR verification and execution.
-- [ ] Return/break/continue and construction failure cannot bypass, duplicate, or
-  reorder required cleanup.
-- [ ] Cleanup/unwind records are deterministic, bounded, and suitable for reuse
-  by closure, iterator, and async lowering.
-- [ ] A commit with trailer `Beta-Stage: B7.8` is reachable from `HEAD`.
-
-## B7.9 — Lambdas and closures
-
-Work:
-
-- Lower noncapturing and capturing lambdas, delegate/once targets, capture modes,
-  owned hidden contexts, nested closures, receiver capture, checked errors, and
-  context destruction using B7.6 callable representations and B7.8 cleanup.
-
-Tests:
-
-- Execute capture-by-value/reference/lifetime, nested/escaping/once, receiver,
-  error, destruction, and forbidden stack/suspension escape cases.
-
-Completion criteria:
-
-- [ ] Every supported capture mode executes exact values and retains/releases
-  context storage at the specified lifetime.
-- [ ] Noncapturing/capturing and delegate/once forms use the correct callable
-  representation with no unsafe implicit conversion.
-- [ ] Lambda context/adapter declarations remain hidden from Camp lookup and map
-  to their semantic cause in `camp.wir-map`.
-- [ ] Error/unwind and destruction paths release captured ownership exactly once.
-- [ ] A commit with trailer `Beta-Stage: B7.9` is reachable from `HEAD`.
-
-## B7.10 — Synchronous iterators and generators
-
-Work:
-
-- Lower `struct iter`/`class iter`, generator suspension/state, visible generated
-  iterator classes/methods, `foreach`, direct iterator calls, owned contexts,
-  completion, and cleanup.
-
-Tests:
-
-- Execute direct and sugared iteration, nested loops, early exit, errors,
-  destruction, value/reference yields, generics, and exhaustion/repeat behavior.
-
-Completion criteria:
-
-- [ ] Direct generated iterator calls and `foreach` use the same B7.1 symbols
-  and return the same ordered values.
-- [ ] Suspension, resumption, completion, early exit, and exceptional paths
-  preserve state and execute cleanup exactly once.
-- [ ] Visible iterator declarations remain addressable while hidden state fields/
-  frames remain implementation-only with complete origin mappings.
-- [ ] Iterator contexts obey scoped/escaped/generic ownership and allocation
-  limits without retaining dead activations.
-- [ ] A commit with trailer `Beta-Stage: B7.10` is reachable from `HEAD`.
-
-## B7.11 — Async methods and async generators
-
-Work:
-
-- Lower async methods/generators to explicit owned state machines and resumers,
-  including await/yield suspension, success/failure, cancellation, nested async
-  calls, async iteration, cleanup, and logical call-chain provenance.
-
-Tests:
-
-- Execute immediate/deferred completion, multiple suspension points, errors,
-  cancellation, nested calls, async iteration, captured ownership, and teardown.
-
-Completion criteria:
-
-- [ ] Async methods and generators produce exact results across every committed
-  suspension/resumption/completion/failure/cancellation fixture.
-- [ ] Owned contexts and captured values survive only required suspensions and
-  execute cleanup exactly once on every terminal path.
-- [ ] Async resumers/frames remain hidden implementation artifacts while logical
-  call chains and source regions remain complete for later debugger/coverage use.
-- [ ] No scoped/stack-backed value illegally crosses a suspension or yield.
-- [ ] A commit with trailer `Beta-Stage: B7.11` is reachable from `HEAD`.
-
-## B7.12 — Conditional and target-agnostic WIR emission
+## B7.7 — Conditional WIR and build-argument grammar
 
 Work:
 
@@ -446,11 +330,44 @@ Work:
   host-run profiles.
 - Keep redistributable WIR target agnostic; make host WIR lightly optimized,
   debuggable, and temporary/in-memory.
+- Use one argument grammar for the CLI, `.campbuild`, and `#build` inputs. Accept
+  a `{CONFIGURATION_EXPRESSION}` suffix on every named argument except
+  `--declare`/`-d`; collect and fully evaluate declarations and configurations
+  before selecting any other conditional argument.
+- Expand argument files in an earlier pre-pass. Keep `@path.campbuild` as the
+  unconditional shorthand and add `@{TARGET_EXPRESSION}path.campbuild` (with
+  quoted expression text where needed). Argument-file predicates may reference
+  only facts from the already selected Waystone target, never flags declared or
+  configured by the argument graph being expanded. Detect missing inputs,
+  recursion, and cycles with complete include provenance.
+- After the argument-file graph is flattened, collect every `--declare` and
+  `--configure`, evaluate configuration formulas by dependency order rather
+  than position, and diagnose unknown names, conflicting values, and cycles.
+  Then evaluate all remaining argument predicates against that final
+  configuration. Do not resolve paths, expand globs, load packages/libraries,
+  or perform any other work for inactive arguments.
+- Add parser/model/help placeholders for `--import`/`-i`, `--link`/`-l`,
+  `--framework`/`-f`, `--reference`/`-r`, `--use`, and long-only `--include`.
+  `--include` represents source/path inputs that would otherwise be positional.
+  Placeholder operations must report their owning future stage and must never
+  be silently ignored or advertised as complete.
+- Preserve these option contracts in the placeholder model: `--import` accepts
+  optional `name=value` and otherwise derives its name from the physical file's
+  basename through the first dot; `--link` is an unnamed raw AOT linker input;
+  `--framework` is a macOS framework input for interpretation and AOT;
+  `--reference` accepts a `.wir` or `.campbuild` input selected by file kind;
+  and `--use` selects a package. The eventual build-operation predicate used to
+  limit an import to non-AOT use remains deliberately unnamed/TBD in this stage.
 
 Tests:
 
 - Compile one conditional source once, bind/run it on multiple targets, compare
   retained package metadata and pruned host modules.
+- Parse CLI, `.campbuild`, `#build`, nested argument-file, quoted compound
+  predicate, source-include, inactive-missing-input, option-placeholder,
+  configuration-order, conflict, unknown-name, recursion, and cycle fixtures.
+- Prove that response-file predicates see target facts only, while ordinary
+  option predicates see the completed order-independent configuration.
 
 Completion criteria:
 
@@ -464,44 +381,92 @@ Completion criteria:
   supported configuration fixture.
 - [ ] Addressable expanded declarations and collision results have the same
   availability predicates in source, `camp.api`, package WIR, and host views.
-- [ ] A commit with trailer `Beta-Stage: B7.12` is reachable from `HEAD`.
+- [ ] CLI, `.campbuild`, and `#build` inputs share the committed conditional
+  argument grammar; `--declare`/`-d` rejects a condition suffix, and every
+  inactive ordinary argument is discarded before any path or provider work.
+- [ ] `@{TARGET_EXPRESSION}file` selection is completed before declaration or
+  configuration collection, accepts only selected-target facts, and reports
+  deterministic missing-file/unknown-fact/recursive/cyclic diagnostics.
+- [ ] Every declaration and configuration is evaluated by dependency order
+  before other option predicates; source order cannot change the result and a
+  dependency cycle is a compiler error.
+- [ ] The five dependency option families and long-only `--include` have stable
+  parsed records/help marked incomplete, with exact name/default/positional
+  contracts and explicit stage-owned unsupported diagnostics for unimplemented
+  behavior.
+- [ ] A commit with trailer `Beta-Stage: B7.7` is reachable from `HEAD`.
 
-## B7.13 — Ordinary externs and generic FFI lowering
+## B7.8 — Ordinary externs and generic FFI lowering
 
 Work:
 
 - Lower ordinary extern declarations through Waystone callspecs, target-selected
-  types/specs/conversions, imports, callbacks, return/error shapes, and
-  configuration requirements. Atomic intrinsic recognition moves to B8 with its
-  real stdlib callers.
+  types/specs/conversions, imports, callbacks, ordinary return/native-failure
+  shapes, and configuration requirements. Atomic intrinsic recognition moves to
+  B8 with its real stdlib callers.
+- Implement the interpreted half of `--import`/`-i`. Resolve only active shared
+  libraries selected by the final B7.7 argument configuration, load them
+  through the selected host target, and cache validated library/symbol bindings
+  for the runtime session. An import without `name=` uses the basename through
+  its first dot as its logical name.
+- Keep ordinary extern declarations unqualified by default. Bind an unqualified
+  native symbol when exactly one active imported shared library exports it;
+  diagnose zero or multiple providers. Add optional `@import("name")` metadata
+  solely to disambiguate interpreter binding. It does not rename a Camp/native
+  symbol and is ignored by the native AOT linker.
+- Preserve the AOT half of `--import`, `--link`, and `--framework` as explicit
+  incomplete placeholders for B10. A default `--import` is specified to apply to
+  both interpretation and eventual dynamic AOT; AOT must eventually generate
+  the target-owned import artifact/loader bridge without requiring a separate
+  user-supplied import library. `--link` remains an unnamed raw linker input.
+- Bound this stage to language machinery already complete in B7.1–B7.7.
+  B7.10 adds generic wrappers around externs, B7.11 adds checked-error and
+  cleanup integration, B7.12 adds captured callback contexts, and B7.13/B7.14
+  add iterator/async composition; each later stage must retain the same FFI
+  and import contracts.
 
 Tests:
 
 - Cover active/inactive externs, callbacks, selected ABI conversions, wrong
   signatures/specs/capabilities, native failures, and host-authority behavior.
+- Cover unnamed/named shared-library imports, unique resolution, absent and
+  duplicate symbols, `@import` disambiguation, basename defaulting, session
+  binding reuse, inactive libraries, and accurate AOT-placeholder diagnostics.
+- Run the native-loading/FFI fixtures on Windows, Linux, and macOS because this
+  stage activates platform-specific host dynamic-library behavior.
 
 Completion criteria:
 
 - [ ] Ordinary `@symbol` externs remain external calls, use extension-provided
   conversions/callspecs, and do not gain source aliases from native spellings.
-- [ ] Active extern/callback fixtures marshal arguments, results, checked errors,
-  and lifetimes exactly under their selected ABI.
+- [ ] Active extern and B7.6-supported callback fixtures marshal arguments,
+  results, ABI conversions, and lifetimes exactly under their selected ABI.
+- [ ] `--import` loads only selected host shared libraries, binds each active
+  extern to one unique provider (or its explicit `@import` provider), and reuses
+  the validated binding without repeated library/symbol discovery.
+- [ ] Interpreter diagnostics distinguish missing library, missing symbol,
+  ambiguous provider, unsupported callspec/signature, and invocation failure;
+  `@import` has no native-linker meaning.
 - [ ] Inactive guarded imports remain in portable WIR without requiring host
   resolution; wrong active shapes fail before publication/session mutation.
 - [ ] Native calls are documented/tested as host-authority operations with no
   compiler sandbox or forced-suspension claim.
-- [ ] A commit with trailer `Beta-Stage: B7.13` is reachable from `HEAD`.
+- [ ] A commit with trailer `Beta-Stage: B7.8` is reachable from `HEAD`.
 
-## B7.14 — Complete compile, materialize, build, and run API/CLI
+## B7.9 — Working compiler, build/run API/CLI, and real Hello World
 
 Work:
 
 - Complete cancellable compile results, verified WIR artifacts,
   materialization, persistent runtime sessions, arguments/results/traps/events,
-  and streamed output through natural Camp exports.
+  and streamed output through natural Camp exports for the language surface
+  implemented through B7.8.
 - Use allocators/buffers/streams for large artifacts and ordinary owning escaped
   facades over selectively shared internal immutable cores.
-- Extend the already-shipped `campc build`/`run` path to the complete B7
+- Keep this compiler/service surface deliberately pre-freeze: later B7 stages
+  extend it without replacing the path, while production API/CLI stability
+  remains owned by B10.
+- Extend the already-shipped `campc build`/`run` path across the B7.1–B7.8
   lowering surface, program arguments, retained artifacts, traps, cancellation,
   and output streaming without introducing a second implementation path.
 - Land the smallest surviving slice of the final stdlib required for UTF-8
@@ -510,7 +475,9 @@ Work:
 Tests:
 
 - Exercise compile/build/run repeatedly, invalid source/target, trap, cancel,
-  arguments, output streams, retained artifacts, and a real Hello World.
+  arguments, output streams, retained artifacts, and a real Hello World. Verify
+  explicit unsupported-feature diagnostics for the remaining B7 language
+  families without requiring their implementation.
 
 Completion criteria:
 
@@ -520,8 +487,9 @@ Completion criteria:
   method returns them through stack storage.
 - [ ] Cancelling compile or run returns a documented status and leaves the prior
   snapshot/session usable.
-- [ ] Cooperative execution returns completed, trapped, yielded, paused, and
-  cancelled events in their exact committed fixtures.
+- [ ] Cooperative execution returns completed, trapped, paused, and cancelled
+  events in their exact committed fixtures; later iterator/async stages add
+  their language-specific yielded and suspended paths.
 - [ ] Direct native file/console calls execute with host authority and API/docs
   contain no sandbox or managed-runtime characterization.
 - [ ] Ordinary run passes in-memory fragments directly to materialization
@@ -530,8 +498,148 @@ Completion criteria:
   session substitutions.
 - [ ] `campc build`/`run` remain thin clients of those same APIs and preserve the
   command, artifact, diagnostics, and exit-code contract introduced in B7.3.
+- [ ] Valid programs within the B7.1–B7.8 surface build and run normally;
+  remaining generic/error/closure/iterator/async operations receive stable
+  unsupported-feature diagnostics and publish no partial artifact.
 - [ ] A real beta program using `Console.writeLine("HELLO WORLD")` prints exactly
   that line plus the platform newline and returns zero through the interpreter.
+- [ ] A commit with trailer `Beta-Stage: B7.9` is reachable from `HEAD`.
+
+## B7.10 — Generics and capabilities
+
+Work:
+
+- Lower generic functions/types, capability transport, reference/value
+  instantiations, erased layout facts, interface constraints, specialization/
+  sharing identity, and generic expanded declarations. Preserve B7.7
+  predicates and compose generic wrappers with B7.8 extern/import lowering.
+
+Tests:
+
+- Execute nested generic/interface/delegate/object combinations, constraints,
+  rejected capabilities, cross-module identity, deterministic repetition, and
+  one representative build/run fixture through the B7.9 working compiler.
+
+Completion criteria:
+
+- [ ] Reference and value instantiations execute exact results with every
+  required capability and no inferred undeclared capability.
+- [ ] Specialization/sharing follows one documented deterministic identity rule
+  across source and compiled metadata consumers.
+- [ ] Generic interface calls, layouts, lifecycle, and wrappers around B7.8
+  extern imports agree with non-generic equivalents; checked-error composition
+  is completed in B7.11.
+- [ ] Generic declarations/instantiations retain exact B7.7 availability in
+  portable WIR and selected host views.
+- [ ] Resource limits reject expansion explosions before partial WIR publication.
+- [ ] A commit with trailer `Beta-Stage: B7.10` is reachable from `HEAD`.
+
+## B7.11 — Checked errors and exceptional cleanup
+
+Work:
+
+- Lower checked throw/catch/finally, postpone, returns/breaks/continues through
+  cleanup regions, construction failure, and nested exceptional control using
+  one cleanup/unwind representation reused by later state machines. Complete
+  checked-error signatures, propagation, and cleanup across B7.8 extern/callback
+  boundaries and generic wrappers from B7.10.
+
+Tests:
+
+- Execute every normal and exceptional edge in nested object, loop, call,
+  construction, catch/rethrow, finally, postpone, extern/callback, and generic
+  fixtures, plus one representative build/run case through B7.9.
+
+Completion criteria:
+
+- [ ] Every expected cleanup executes exactly once on success and all exceptional
+  and control-transfer paths.
+- [ ] Checked error values/signatures and catch selection preserve B6 semantics
+  through WIR verification and execution.
+- [ ] Return/break/continue and construction failure cannot bypass, duplicate, or
+  reorder required cleanup.
+- [ ] Cleanup/unwind records are deterministic, bounded, and suitable for reuse
+  by closure, iterator, and async lowering.
+- [ ] A commit with trailer `Beta-Stage: B7.11` is reachable from `HEAD`.
+
+## B7.12 — Lambdas and closures
+
+Work:
+
+- Lower noncapturing and capturing lambdas, delegate/once targets, capture modes,
+  owned hidden contexts, nested closures, receiver capture, checked errors, and
+  context destruction using B7.6 callable representations and B7.11 cleanup.
+- Complete captured native callback contexts over B7.8 FFI/import lowering,
+  including exact ownership and teardown after native return.
+
+Tests:
+
+- Execute capture-by-value/reference/lifetime, nested/escaping/once, receiver,
+  error, destruction, native callback, forbidden stack/suspension escape, and
+  one representative build/run case through B7.9.
+
+Completion criteria:
+
+- [ ] Every supported capture mode executes exact values and retains/releases
+  context storage at the specified lifetime.
+- [ ] Noncapturing/capturing and delegate/once forms use the correct callable
+  representation with no unsafe implicit conversion.
+- [ ] Lambda context/adapter declarations remain hidden from Camp lookup and map
+  to their semantic cause in `camp.wir-map`.
+- [ ] Error/unwind and destruction paths release captured ownership exactly once.
+- [ ] A commit with trailer `Beta-Stage: B7.12` is reachable from `HEAD`.
+
+## B7.13 — Synchronous iterators and generators
+
+Work:
+
+- Lower `struct iter`/`class iter`, generator suspension/state, visible generated
+  iterator classes/methods, `foreach`, direct iterator calls, owned contexts,
+  completion, and cleanup while preserving B7.7 predicates and B7.8 native-call
+  behavior.
+
+Tests:
+
+- Execute direct and sugared iteration, nested loops, early exit, errors,
+  destruction, value/reference yields, generics, native calls, exhaustion/
+  repeat behavior, and one representative build/run case through B7.9.
+
+Completion criteria:
+
+- [ ] Direct generated iterator calls and `foreach` use the same B7.1 symbols
+  and return the same ordered values.
+- [ ] Suspension, resumption, completion, early exit, and exceptional paths
+  preserve state and execute cleanup exactly once.
+- [ ] Visible iterator declarations remain addressable while hidden state fields/
+  frames remain implementation-only with complete origin mappings.
+- [ ] Iterator contexts obey scoped/escaped/generic ownership and allocation
+  limits without retaining dead activations.
+- [ ] A commit with trailer `Beta-Stage: B7.13` is reachable from `HEAD`.
+
+## B7.14 — Async methods and async generators
+
+Work:
+
+- Lower async methods/generators to explicit owned state machines and resumers,
+  including await/yield suspension, success/failure, cancellation, nested async
+  calls, async iteration, cleanup, logical call-chain provenance, and native
+  calls before/between/after suspension under the B7.8 import contract.
+
+Tests:
+
+- Execute immediate/deferred completion, multiple suspension points, errors,
+  cancellation, nested calls, async iteration, captured ownership, native
+  calls, teardown, and one representative build/run case through B7.9.
+
+Completion criteria:
+
+- [ ] Async methods and generators produce exact results across every committed
+  suspension/resumption/completion/failure/cancellation fixture.
+- [ ] Owned contexts and captured values survive only required suspensions and
+  execute cleanup exactly once on every terminal path.
+- [ ] Async resumers/frames remain hidden implementation artifacts while logical
+  call chains and source regions remain complete for later debugger/coverage use.
+- [ ] No scoped/stack-backed value illegally crosses a suspension or yield.
 - [ ] A commit with trailer `Beta-Stage: B7.14` is reachable from `HEAD`.
 
 ## B7.15 — Complete-language execution and portable-WIR gate
@@ -575,8 +683,10 @@ Completion criteria:
 ## Segment gate and hands-on result
 
 B8 may start only after all B7 criteria and its B0 box are checked. Basic
-`campc build` and `campc run` remain available from B7.3; B7.15 completes their
-language/runtime coverage without replacing those command paths. This program:
+`campc build` and `campc run` remain available from B7.3, B7.9 makes them useful
+for the accumulated core/native surface and real Hello World, and B7.15
+completes their language/runtime coverage without replacing those command
+paths. This program:
 
 ```camp
 export int main()
