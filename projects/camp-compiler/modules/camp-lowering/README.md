@@ -66,3 +66,7 @@ fixed storage and retains the complete provenance needed by `camp.wir-map`.
 Target conversion plans are retained on their `CONVERT` instruction. A plan
 marked representation-preserving may be copied by a target bridge; a plan that
 needs runtime conversion remains unsupported until that bridge exists.
+
+Ordinary extern calls lower as `CALL_EXTERN`. Their resolved native spelling and
+selected target call plan remain lowering data, not Camp lookup aliases.
+`@import("logical-name")` is retained only as an interpreter-provider selector.

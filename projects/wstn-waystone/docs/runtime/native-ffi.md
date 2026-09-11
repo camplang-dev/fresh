@@ -47,6 +47,7 @@ reports these stable and distinguishable diagnostics:
 | --- | --- |
 | Library cannot be opened | `NATIVE_LIBRARY_NOT_FOUND` |
 | Entrypoint cannot be resolved | `NATIVE_SYMBOL_NOT_FOUND` |
+| More than one active unqualified provider exports the entrypoint | `NATIVE_PROVIDER_AMBIGUOUS` |
 | Calling convention is unavailable | `UNSUPPORTED_CALLING_CONVENTION` |
 | No thunk supports the bound shape | `UNSUPPORTED_NATIVE_SIGNATURE` |
 | Invocation or interpreted callback fails | `NATIVE_INVOCATION_FAILED` |
@@ -60,6 +61,12 @@ ownership and arbitrary callback signatures are outside the v1 bridge.
 
 Callers that want target-owned native invocation create and retain a
 `TargetContext`, then place its pointer in `WirRuntimeHost.targetContext`.
+For interpreter provider routing they additionally retain one
+`TargetNativeImportSession` in `WirRuntimeHost.nativeImportSession`; it owns
+the selected library handles and cached bindings for the complete execution
+session. An explicit `@import("name")` resolves only that provider; without one,
+the session probes active providers and rejects ambiguity. Provider paths and
+handles are host authority, never portable WIR or AOT-link metadata.
 `WirNativeImportResolver` remains available for application-defined services
 and for older hosts; it is consulted when no target context is supplied. The
 target context must outlive the synchronous runtime call.

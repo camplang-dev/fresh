@@ -16,6 +16,13 @@ Trusted shared libraries use the fixed-width revision-1 transport ABI, after
 which their records enter the same copied registration path as built-ins.
 Accepted images are intentionally never unloaded.
 
+`TargetNativeImportSession` is the interpreter-only provider owner. It opens
+the final selected libraries atomically, closes them with the session, and
+caches explicit and unqualified symbol bindings. An unqualified symbol is valid
+only when exactly one active provider exports it; absent provider, absent symbol,
+and ambiguity are separate target outcomes. No provider handle or host path is
+part of portable WIR or an AOT link contract.
+
 See `../../docs/targets/catalog-lifecycle.md` for ownership and thread-safety
 rules and `../../docs/targets/extension-abi-v1.md` for the native handshake.
 Generated tests, fixture libraries, and binaries remain in ignored `bin/`.

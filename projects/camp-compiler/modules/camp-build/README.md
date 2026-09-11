@@ -29,5 +29,7 @@ argument-file grammar is `@path.campbuild` or
 `@{TARGET_EXPRESSION}path.campbuild`; its predicate is limited to already
 selected target facts. `--import`/`-i`, `--link`/`-l`, `--framework`/`-f`,
 `--reference`/`-r`, `--use`, and `--include` have stable parsed directive
-records, but their provider operations remain explicitly owned by B7.8, B9,
-and B10.
+records. B7.8 consumes a selected `--import` only for interpreted shared-library
+provider routing after final configuration evaluation; an inactive directive
+causes no provider/path work. `--link` and `--framework` remain B10 AOT
+placeholders, while references and package use remain B9 work.

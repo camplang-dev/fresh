@@ -437,21 +437,21 @@ Tests:
 
 Completion criteria:
 
-- [ ] Ordinary `@symbol` externs remain external calls, use extension-provided
+- [x] Ordinary `@symbol` externs remain external calls, use extension-provided
   conversions/callspecs, and do not gain source aliases from native spellings.
-- [ ] Active extern and B7.6-supported callback fixtures marshal arguments,
+- [x] Active extern and B7.6-supported callback fixtures marshal arguments,
   results, ABI conversions, and lifetimes exactly under their selected ABI.
-- [ ] `--import` loads only selected host shared libraries, binds each active
+- [x] `--import` loads only selected host shared libraries, binds each active
   extern to one unique provider (or its explicit `@import` provider), and reuses
   the validated binding without repeated library/symbol discovery.
-- [ ] Interpreter diagnostics distinguish missing library, missing symbol,
+- [x] Interpreter diagnostics distinguish missing library, missing symbol,
   ambiguous provider, unsupported callspec/signature, and invocation failure;
   `@import` has no native-linker meaning.
-- [ ] Inactive guarded imports remain in portable WIR without requiring host
+- [x] Inactive guarded imports remain in portable WIR without requiring host
   resolution; wrong active shapes fail before publication/session mutation.
-- [ ] Native calls are documented/tested as host-authority operations with no
+- [x] Native calls are documented/tested as host-authority operations with no
   compiler sandbox or forced-suspension claim.
-- [ ] A commit with trailer `Beta-Stage: B7.8` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B7.8` is reachable from `HEAD`.
 
 ## B7.9 — Working compiler, build/run API/CLI, and real Hello World
 

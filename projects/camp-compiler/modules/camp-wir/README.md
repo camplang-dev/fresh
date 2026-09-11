@@ -16,6 +16,19 @@ Local address and raw-pointer load/store use explicit lowering operands. Target
 layout remains lowering-owned; its completed aggregate and storage descriptors
 select the WIR object type or backing byte array without inventing a Camp name.
 
+`CALL_EXTERN` emits a WIR native-import declaration and verified callsite. The
+foreign spelling remains distinct from the Camp name; `@import("name")` is
+interpreter provider metadata only and has no AOT-linker meaning. Native calls
+execute with ordinary host-process authority, not within a sandbox.
+
+The portable record carries the native entrypoint, scalar signature, callsite,
+and calling convention. It deliberately carries no resolved library handle or
+physical path. The execution-session input supplies final-configuration-selected
+providers, caches their bindings, and reports missing library, missing symbol,
+ambiguous unqualified provider, unsupported call, and invocation failures
+separately. `--link`, `--framework`, and AOT import/link configuration remain
+outside this interpreted B7.8 path.
+
 ## Core sequences
 
 The implemented representation-driven mapping is deliberately explicit:

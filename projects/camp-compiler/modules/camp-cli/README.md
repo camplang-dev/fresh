@@ -35,9 +35,15 @@ the process exit status (`42` for the canonical program); compiler or runtime
 failure is `1`, and command misuse is `2`.
 
 Both commands accept `--target TARGET`, repeatable `--waystone-extension PATH`,
-`-d`/`--declare NAME=EXPRESSION`, `-c`/`--configure NAME=EXPRESSION`, and
-`--budget BYTES`. The build-argument grammar also reserves
-`--import`/`-i`, `--link`/`-l`, `--framework`/`-f`, `--reference`/`-r`,
+repeatable `--import [NAME=]LIBRARY`, `-d`/`--declare NAME=EXPRESSION`,
+`-c`/`--configure NAME=EXPRESSION`, and `--budget BYTES`. `--import` supplies
+an interpreter-only provider: an omitted name is the basename through its first
+dot, and a build-file import is selected only after its final configuration
+predicate is true. Providers are opened once per execution session; a foreign
+`@import("name")` selects a provider, while an unqualified foreign symbol must
+exist in exactly one active provider. `--import` does not encode a linker
+dependency in portable WIR and has no AOT meaning. The build-argument grammar
+also reserves `--link`/`-l`, `--framework`/`-f`, `--reference`/`-r`,
 `--use`, and `--include`; each currently gives an explicit owning-stage
 diagnostic rather than being ignored. In build files, named options may carry
 `{CONFIGURATION_EXPRESSION}` (except `--declare`); quote compound expressions.

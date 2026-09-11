@@ -66,6 +66,13 @@ writes: `ExecutionSession.run()` returns one terminal completion, cancellation,
 or failure event with the scalar program exit code. The service does not invent
 stream events or run an external Waystone process.
 
+`CompilationOptions.nativeImports` is a session-only list of already selected
+logical-provider names and physical libraries. It is retained by the completed
+compilation and opened atomically when a session is created; handles and symbol
+bindings are cached for that session and never serialized into `PackageWirArtifact`.
+Native library, native symbol, ambiguous provider, unsupported native call, and
+native invocation failures retain distinct `CompilerDiagnosticCode` values.
+
 The generated-C ABI fixture lives in [tests/c_abi](tests/c_abi/README.md). It
 is the narrow documented exception to the normal Camp `@test` rule because it
 must compile and execute an actual C caller against generated Camp exports.
