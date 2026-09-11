@@ -53,6 +53,11 @@ These instructions apply to all work under `beta/`.
 
 - Work on one numbered stage at a time. Read its full completion criteria before
   editing.
+- At stage start, develop a working checklist from the completion criteria that
+  identifies the initial test matrix and every required artifact or measurement.
+- Read and keep the bootstrap repository's `tests/OutstandingBugs.md` in
+  context while writing beta code and while testing beta code. Apply documented
+  workarounds and constraints before diagnosing a new bootstrap issue.
 - Treat token and execution efficiency as an ongoing project constraint. Prefer
   bounded stage requests, batch related edits before testing, preserve valid
   cumulative evidence, and avoid exploratory work outside the active stage.
