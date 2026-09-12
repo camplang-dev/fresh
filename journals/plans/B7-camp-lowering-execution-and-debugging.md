@@ -481,27 +481,27 @@ Tests:
 
 Completion criteria:
 
-- [x] A Camp client and CLI compile and run the same memory source with identical
+- [ ] A Camp client and CLI compile and run the same memory source with identical
   result/diagnostic/trap records.
-- [x] Large WIR and output are streamed or allocator-owned; no public `prep`
+- [ ] Large WIR and output are streamed or allocator-owned; no public `prep`
   method returns them through stack storage.
-- [x] Cancelling compile or run returns a documented status and leaves the prior
+- [ ] Cancelling compile or run returns a documented status and leaves the prior
   snapshot/session usable.
-- [x] Cooperative execution returns completed, trapped, paused, and cancelled
+- [ ] Cooperative execution returns completed, trapped, paused, and cancelled
   events in their exact committed fixtures; later iterator/async stages add
   their language-specific yielded and suspended paths.
-- [x] Direct native file/console calls execute with host authority and API/docs
+- [ ] Direct native file/console calls execute with host authority and API/docs
   contain no sandbox or managed-runtime characterization.
-- [x] Ordinary run passes in-memory fragments directly to materialization
+- [ ] Ordinary run passes in-memory fragments directly to materialization
   and runtime APIs with no Waystone subprocess, WIRS conversion, or mandatory
   serialize/reread round trip; role-mismatch fixtures reject package/module/
   session substitutions.
-- [x] `campc build`/`run` remain thin clients of those same APIs and preserve the
+- [ ] `campc build`/`run` remain thin clients of those same APIs and preserve the
   command, artifact, diagnostics, and exit-code contract introduced in B7.3.
-- [x] Valid programs within the B7.1–B7.8 surface build and run normally;
+- [ ] Valid programs within the B7.1–B7.8 surface build and run normally;
   remaining generic/error/closure/iterator/async operations receive stable
   unsupported-feature diagnostics and publish no partial artifact.
-- [x] A real beta program using `Console.writeLine("HELLO WORLD")` prints exactly
+- [ ] A real beta program using `Console.writeLine("HELLO WORLD")` prints exactly
   that line plus the platform newline and returns zero through the interpreter.
 - [x] A commit with trailer `Beta-Stage: B7.9` is reachable from `HEAD`.
 
