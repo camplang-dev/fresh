@@ -55,6 +55,11 @@ Argument-file edges in `.campbuild` processing use `@path.campbuild` or
 Request cancellation is injected through the CLI adapter/service boundary; it
 is not a separate user-facing command-line option.
 
+`run` additionally accepts repeatable `--arg INT` for the B7.9 scalar entry
+contract `int main(int)`. A zero-parameter `int main()` accepts no `--arg`;
+other entry shapes remain structured unsupported-entry diagnostics until their
+own language/runtime stages.
+
 ## Parse
 
 ```sh
