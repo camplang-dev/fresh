@@ -5,9 +5,10 @@
 from the bound WIR function signature, translates WIR addresses to temporary
 host pointers, and sends a typed `TargetFfiInvokeRequest` to the target that
 owns library lookup, calling-convention selection, and invocation.
-When a portable native import retains a symbolic call-spec and its selected
-plan key, the runtime reselects that rule in the current target context,
-validates the key, and invokes `TargetContext.invokeFfi(rule, ...)`. That keeps
+When a portable native import retains a symbolic call-spec, the runtime
+reselects that rule in the current target context and invokes
+`TargetContext.invokeFfi(rule, ...)`. The concrete runtime plan key remains a
+full-width target-owned `uint`; it is never packed into portable WIR. That keeps
 the extension provider selected by the rule authoritative instead of silently
 using the selected target's default ABI path.
 

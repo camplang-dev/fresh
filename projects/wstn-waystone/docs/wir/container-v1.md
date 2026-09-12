@@ -63,6 +63,14 @@ its vector with the zero-based `reg_type_first` entry index at byte offset 24
 and the register count at byte offset 20. This permits exact independent type
 vectors for every function and retains the container-wide 32-bit ID model.
 
+An `IMPORTS` record is 32 bytes. Its final three `u32` string IDs at offsets
+20, 24, and 28 name the library, module/call-spec, and entry point. For a native
+library import, flag bit 1 means the offset-24 field is a symbolic call-spec
+name. The selected target context re-queries that name when invoking the import;
+no concrete invocation-plan key is stored in the record or packed into flags,
+so target-owned plan keys retain their complete unsigned 32-bit width. For a
+WIR-module import, the same offset-24 field keeps its ordinary module name.
+
 | Case | Reader result |
 |---|---|
 | current version, valid directory/checksum | accept |
