@@ -85,8 +85,10 @@ after the map count equals the emitted instruction count.
 `camp-wir` → Waystone WIR. `camp-target` separately owns the selected target
 context; a persistent execution session takes ownership of the resolved target
 when supplied by its owning compilation. The portable verified image remains
-Camp-owned and is passed directly to a persistent Waystone in-memory
-interpreter session. No C compiler, subprocess,
+Camp-owned and is passed directly, with selected final facts, to a persistent
+Waystone in-memory interpreter session. Inactive guarded imports remain
+portable but are excluded by Waystone before selected-host validation or
+resolution. No C compiler, subprocess,
 WIRS parser, or serialize/re-read loop participates in execution.
 
 Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,

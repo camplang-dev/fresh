@@ -21,18 +21,21 @@ restores packages.
 
 `run` sends the same in-memory project result to the compiler service, selects
 the requested target or host target, creates one persistent in-memory Waystone
-execution session, and runs `int main()`. It does not serialize and reread the
+execution session, starts it, and resumes the same session through paused
+events until `int main()` completes. It does not serialize and reread the
 portable artifact, invoke a C compiler, or launch a Waystone process. The first
 supported subset is scalar `int main()` with scalar direct calls, local values,
 arithmetic/comparison, `if`, `while`, and return. Unsupported operations and
 entry signatures produce structured compiler diagnostics before an artifact or
 session is published.
 
-At this milestone programs have no output-capable lowered operation, so a
-successful `run` produces empty program stdout and stderr. Compiler diagnostics
-and command failures are written to stderr. A completed `int main()` result is
-the process exit status (`42` for the canonical program); compiler or runtime
-failure is `1`, and command misuse is `2`.
+`Std::Console.writeLine(char[])` is available through the minimal beta
+standard-library slice and writes through the selected ordinary host-native
+provider; program output is streamed to process stdout rather than retained in
+a CLI result. Compiler diagnostics and command failures are written to stderr.
+A completed `int main()` result is the process exit status (`42` for the
+canonical program); compiler or runtime failure is `1`, and command misuse is
+`2`.
 
 Both commands accept `--target TARGET`, repeatable `--waystone-extension PATH`,
 repeatable `--import [NAME=]LIBRARY`, `-d`/`--declare NAME=EXPRESSION`,

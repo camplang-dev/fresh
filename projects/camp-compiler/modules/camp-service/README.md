@@ -61,10 +61,13 @@ root `int main()` and the scalar lowering subset. Unsupported operations return
 structured source diagnostics and publish neither an artifact nor a session.
 
 `Compilation.createSession()` creates the same in-memory persistent Waystone
-execution path used by later callers. This initial subset has no program stream
-writes: `ExecutionSession.run()` returns one terminal completion, cancellation,
-or failure event with the scalar program exit code. The service does not invent
-stream events or run an external Waystone process.
+execution path used by later callers. `ExecutionSession.run()` returns a scalar
+terminal result, while `start()` and `resume()` expose completed, paused,
+trapped, and cancelled cooperative events over the same retained module and
+frames. Program output is not accumulated in a result: `Std::Console` uses the
+selected host-native import directly, so the host stream observes it
+incrementally. The service does not invent stream events or run an external
+Waystone process.
 
 The returned `ExecutionSession` remains valid after its originating
 `Compilation` is deleted. Creation transfers the compilation-owned resolved
@@ -79,6 +82,8 @@ compilation and opened atomically when a session is created; handles and symbol
 bindings are cached for that session and never serialized into `PackageWirArtifact`.
 Native library, native symbol, ambiguous provider, unsupported native call, and
 native invocation failures retain distinct `CompilerDiagnosticCode` values.
+Final target facts are supplied to Waystone's transactional load operation, so
+inactive guarded imports remain portable without host validation or resolution.
 
 The generated-C ABI fixture lives in [tests/c_abi](tests/c_abi/README.md). It
 is the narrow documented exception to the normal Camp `@test` rule because it

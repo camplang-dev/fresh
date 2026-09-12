@@ -14,3 +14,9 @@ alpha at build time.
 tests. Existing C source is retained as an explicitly tracked migration input;
 the B8 standard-library work eliminates it in favor of Camp implementations,
 intrinsics, and private header-faithful bindings.
+
+`std-console.campbuild` is the B7.9 executable slice: it exposes the durable
+`Std::Console.writeLine(char[])` spelling through a selected `c` provider so a
+beta program can print UTF-8 text through the ordinary host-native WIR path.
+It deliberately contains no broad stream, file, UTF, environment, or atomics
+surface; B8 extends this same standard-library location and API.
