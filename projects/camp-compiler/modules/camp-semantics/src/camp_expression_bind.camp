@@ -112,15 +112,15 @@ internal SemanticBoundExpressionDescriptor describeSemanticExpression(
 			operand, locals, body, target);
 		result.syntax = node.id;
 		result.span = node.span;
-		if (bodyNodeHasToken(tree, node, "!"))
+		if (expressionHasUnaryPrefix(tree, node, "!"))
 			result.type = types.getPrimitive(SemanticPrimitiveKind.BOOL);
-		if (bodyNodeHasToken(tree, node, "&") && !result.type.isNone())
+		if (expressionHasUnaryPrefix(tree, node, "&") && !result.type.isNone())
 		{
 			result.type = types.pointer(result.type).type;
 			result.category = SemanticValueCategory.VALUE;
 			result.writable = false;
 		}
-		if (bodyNodeHasToken(tree, node, "*"))
+		if (expressionHasUnaryPrefix(tree, node, "*"))
 		{
 			SemanticTypeDescriptor pointer = types.getType(result.type);
 			result.type = pointer.kind == SemanticTypeKind.POINTER
@@ -136,6 +136,23 @@ internal SemanticBoundExpressionDescriptor describeSemanticExpression(
 	if (result.category == SemanticValueCategory.NONE)
 		result.category = SemanticValueCategory.VALUE;
 	return result;
+}
+
+bool expressionHasUnaryPrefix(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor expression,
+	const char[] expected)
+{
+	for (uint childIndex = 0; childIndex < expression.childCount; childIndex++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(expression.id, childIndex, out child)
+			&& child.kind == SyntaxChildKind.NODE
+			&& child.node.kind == SyntaxNodeKind.UNARY_PREFIX
+			&& expressionNodeHasOperatorToken(tree, child.node, expected))
+			return true;
+	}
+	return false;
 }
 
 void bindSemanticNameExpression(
@@ -208,10 +225,19 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 	SyntaxNodeDescriptor primary = bodyFirstDirectNode(tree, node);
 	SemanticBoundExpressionDescriptor result = describeSemanticExpression(
 		types, signatures, symbols, tree, primary, locals, body, target);
-	SemanticTypeDescriptor receiver = types.getType(result.type);
+	SemanticTypeId receiverType = result.type;
+	SemanticTypeDescriptor receiver = types.getType(receiverType);
 	if (receiver.kind == SemanticTypeKind.POINTER)
-		receiver = types.getType(receiver.relatedType);
+	{
+		receiverType = receiver.relatedType;
+		receiver = types.getType(receiverType);
+	}
+	SemanticTypeId receiverDeclarationType = receiverType;
+	if (receiver.kind == SemanticTypeKind.GENERIC_INSTANCE)
+		receiverDeclarationType = receiver.relatedType;
 	SymbolId receiverSymbol = receiver.symbol;
+	if (receiver.kind == SemanticTypeKind.GENERIC_INSTANCE)
+		receiverSymbol = types.getType(receiverDeclarationType).symbol;
 	// A static class is an API grouping declaration rather than a value type.
 	// Its member lookup therefore starts from the declared grouping symbol.
 	if ((uint)receiverSymbol == 0)
@@ -229,16 +255,28 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 			result.type = callable.relatedType;
 		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
 		uint length = bodyLastIdentifier(tree, primary, name);
-		for (uint index = 0; index < signatures.getSignatureCount(); index++)
+		fixed SemanticTypeId[32] arguments = default;
+		fixed SemanticTypeId[32] explicitTypes = default;
+		uint argumentCount = expressionCallArgumentTypes(types, signatures, symbols,
+			tree, node, locals, body, target, arguments[..]);
+		uint explicitCount = expressionGenericPostfixTypes(types, symbols, tree,
+			node, body, target, explicitTypes[..]);
+		SemanticOverloadResult selected = resolveSemanticOverloadWithTypeArguments(
+			signatures, types, (SymbolId)0, name[..length], arguments[..argumentCount],
+			explicitTypes[..explicitCount], target);
+		if (selected.succeeded())
 		{
-			SemanticSignatureDescriptor called = signatures.getSignatureAt(index);
-			if (bodyTextEquals(called.getSourceName(), name[..length]))
-			{
-				result.referencedSymbol = called.symbol;
-				result.type = called.getKind() == SemanticCallableKind.CONSTRUCTOR
-					? types.findBySymbol(called.getOwner()) : called.resultType;
-				break;
-			}
+			SemanticSignatureDescriptor called = signatures.getSignature(selected.signature);
+			result.referencedSymbol = called.getSymbol();
+			result.selectedSignature = selected.signature;
+			result.genericTypeArgumentCount = selected.inferredTypeCount;
+			for (uint genericIndex = 0; genericIndex < selected.inferredTypeCount;
+				genericIndex++)
+				result.genericTypeArguments[genericIndex] = selected.inferredTypes[genericIndex];
+			result.type = called.getKind() == SemanticCallableKind.CONSTRUCTOR
+				? types.findBySymbol(called.getOwner()) : substituteSemanticParameterType(
+					signatures, types, called, called.getResultType(),
+					selected.inferredTypes[..selected.inferredTypeCount], target);
 		}
 		result.category = SemanticValueCategory.VALUE;
 		result.writable = false;
@@ -293,14 +331,16 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 			for (uint fieldIndex = 0; fieldIndex < types.getFieldCount(); fieldIndex++)
 			{
 				SemanticFieldDescriptor field = types.getField(fieldIndex);
-				if (field.owner == receiver.id
+				if (field.owner == receiverDeclarationType
 					&& bodyTextEquals(field.name(), memberName[..memberLength]))
 				{
+					result.referencedSymbol = field.symbol;
 					SymbolLookupResult fieldSymbol = symbols.lookup(receiverSymbol,
 						memberName[..memberLength], body.document);
 					if (fieldSymbol.succeeded())
 						result.referencedSymbol = fieldSymbol.symbol.id;
-					result.type = field.type;
+					result.type = types.substituteGenericInstanceType(receiverType,
+						field.type, target);
 					found = true;
 					break;
 				}
@@ -618,6 +658,70 @@ bool expressionNumberTokenHasDecimal(SyntaxTree* tree, SyntaxToken token)
 
 SemanticTypeId expressionTextType(SemanticTypeSystem* types) =>
 	types.array(types.getPrimitive(SemanticPrimitiveKind.CHAR)).type;
+
+/// Collects direct call arguments in source order for overload selection. Nested
+/// calls are bound through their own expression records and never leak their
+/// argument types into this call's generic inference.
+uint expressionCallArgumentTypes(
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor postfix,
+	SemanticLocalRecord[] locals,
+	SemanticSignatureDescriptor body,
+	ResolvedTarget* target,
+	SemanticTypeId[] destination)
+{
+	SyntaxNodeDescriptor call = bodyDescendantNode(tree, postfix,
+		SyntaxNodeKind.CALL_POSTFIX, 0);
+	SyntaxNodeDescriptor list = bodyDirectNode(tree, call, SyntaxNodeKind.ARGUMENT_LIST, 0);
+	uint count = 0;
+	for (uint index = 0; index < list.childCount && count < destination.length; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(list.id, index, out child)
+			|| child.kind != SyntaxChildKind.NODE || child.node.kind != SyntaxNodeKind.ARGUMENT)
+			continue;
+		SyntaxNodeDescriptor expression = expressionFirstDescendant(tree, child.node);
+		if (expression.id != (SyntaxId)0)
+			destination[count++] = describeSemanticExpression(types, signatures, symbols,
+				tree, expression, locals, body, target).type;
+	}
+	return count;
+}
+
+/// Binds explicit call-site type arguments once at the semantic boundary.
+/// These canonical semantic types are retained with the selected call rather
+/// than reparsed or re-inferred by executable lowering.
+uint expressionGenericPostfixTypes(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor postfix,
+	SemanticSignatureDescriptor body,
+	ResolvedTarget* target,
+	SemanticTypeId[] destination)
+{
+	SyntaxNodeDescriptor generic = bodyDescendantNode(tree, postfix,
+		SyntaxNodeKind.GENERIC_POSTFIX, 0);
+	if (generic.id == (SyntaxId)0)
+		return 0;
+	SyntaxNodeDescriptor list = bodyDirectNode(tree, generic, SyntaxNodeKind.TYPE_LIST, 0);
+	uint count = 0;
+	for (uint index = 0; index < list.childCount && count < destination.length; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(list.id, index, out child) || child.kind != SyntaxChildKind.NODE)
+			continue;
+		SemanticTypeCreateResult bound = semanticBindTypeNode(types, symbols, tree,
+			child.node, body.getSymbol(), body.getDocument(), target, 0);
+		if (!bound.succeeded())
+			return 0;
+		destination[count++] = bound.type;
+	}
+	return count;
+}
 
 SyntaxNodeDescriptor expressionFirstChildExpression(
 	SyntaxTree* tree,

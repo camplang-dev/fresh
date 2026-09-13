@@ -11,11 +11,19 @@ struct ScalarLoweringState
 	ResolvedTarget* target;
 	SymbolIndexInput[] inputs;
 	SymbolIndex* symbols;
-	fixed SemanticSignatureId[LOWERING_MAX_BODIES] demanded;
+	fixed ScalarGenericDemand[LOWERING_MAX_BODIES] demanded;
 	uint demandCount;
+	uint demandLimit;
 	bool failed;
 	LoweringDiagnosticCode diagnostic;
 	SemanticSignatureId failedBody;
+}
+
+/// Keys one lowering request by its checked declaration. Generic call-site
+/// substitutions remain source facts, but never select another WIR body.
+struct ScalarGenericDemand
+{
+	SemanticSignatureId body;
 }
 
 
@@ -29,6 +37,10 @@ struct ScalarBodyState
 	LoweringLocalId[] locals;
 	LoweringValueId[] values;
 	LoweringValueId[] ownedAllocations;
+	fixed LoweringValueId[32] capabilityValues;
+	fixed SemanticTypeId[32] capabilityTypes;
+	fixed SemanticParameterKind[32] capabilityKinds;
+	uint capabilityCount;
 }
 
 /// Lowers exactly [root] and its reachable direct-call dependencies into one
@@ -44,6 +56,7 @@ public SemanticLoweringResult lowerSemanticScalarBody(
 	ResolvedTarget* target = null,
 	uint workerCount = 1,
 	AbiExpansion* expansion = null,
+	uint demandLimit = 128,
 	within allocator)
 {
 	if (analysis == null || types == null || signatures == null || symbols == null
@@ -52,6 +65,8 @@ public SemanticLoweringResult lowerSemanticScalarBody(
 	LoweringBuilder* builder = beginLoweringBuilder() finally delete;
 	if (builder == null)
 		return { RESOURCE_LIMIT, null, CAPACITY_EXCEEDED, root };
+	uint effectiveDemandLimit = demandLimit == 0 || demandLimit > LOWERING_MAX_BODIES
+		? LOWERING_MAX_BODIES : demandLimit;
 	ScalarLoweringState state = {
 		.builder = builder,
 		.allocator = allocator,
@@ -62,6 +77,7 @@ public SemanticLoweringResult lowerSemanticScalarBody(
 		.target = target,
 		.inputs = inputs,
 		.symbols = symbols,
+		.demandLimit = effectiveDemandLimit,
 	};
 	// Worker count is intentionally absent from the fragment.  Body requests are
 	// normalized by signature identity before this single transaction is committed.
@@ -144,6 +160,12 @@ void scalarPrepareAggregateLayouts(ScalarLoweringState* state, SemanticTypeId ty
 {
 	if (state.target == null || type.isNone()) return;
 	SemanticTypeDescriptor descriptor = state.types.getType(type);
+	SemanticTypeId declaredType = type;
+	if (descriptor.getKind() == SemanticTypeKind.GENERIC_INSTANCE)
+	{
+		declaredType = descriptor.relatedType;
+		descriptor = state.types.getType(declaredType);
+	}
 	LoweringStorageKind storageKind = scalarStorageKind(descriptor.getKind());
 	if (storageKind == LoweringStorageKind.NONE) return;
 	for (uint storageIndex = 0; storageIndex < state.builder.getStorageCount(); storageIndex++)
@@ -187,12 +209,15 @@ void scalarPrepareAggregateLayouts(ScalarLoweringState* state, SemanticTypeId ty
 			for (uint fieldIndex = 0; fieldIndex < state.types.getFieldCount(); fieldIndex++)
 			{
 				SemanticFieldDescriptor field = state.types.getField(fieldIndex);
-				if (field.getOwner() != type) continue;
+				if (field.getOwner() != declaredType) continue;
 				SemanticFieldLayout fieldLayout = getSemanticFieldLayout(state.types, type, ordinal++, state.target);
 				if (!fieldLayout.active || (uint)field.getSymbol() == 0) continue;
 				LoweringScalarType scalar = default;
-					if (!scalarClassifyType(state, field.getType(), out scalar)) { scalarFail(state, UNSUPPORTED_OPERATION, (SemanticSignatureId)0); return; }
-				if ((uint)state.builder.appendField(aggregate, field.getSymbol(), field.getType(), scalar,
+				SemanticTypeId fieldType = scalarSpecializeDeclaredGenericType(state,
+					type, field.getType());
+				if (fieldType.isNone() || !scalarClassifyType(state, fieldType, out scalar))
+					{ scalarFail(state, UNSUPPORTED_OPERATION, (SemanticSignatureId)0); return; }
+				if ((uint)state.builder.appendField(aggregate, field.getSymbol(), fieldType, scalar,
 					virtualShift + fieldLayout.byteOffset, fieldLayout.layout.byteSize, fieldLayout.layout.byteAlignment,
 					fieldLayout.layout.byteSize) == 0) { scalarFail(state, CAPACITY_EXCEEDED, (SemanticSignatureId)0); return; }
 			}
@@ -223,12 +248,13 @@ void lowerScalarDemand(ScalarLoweringState* state, SemanticSignatureId body,
 {
 	if (state == null || state.failed || scalarAlreadyDemanded(state, body))
 		return;
-	if (state.demandCount == state.demanded.length)
+	if (state.demandCount == state.demandLimit)
 	{
 		scalarFail(state, CAPACITY_EXCEEDED, body);
 		return;
 	}
-	state.demanded[state.demandCount++] = body;
+	ScalarGenericDemand* demand = &state.demanded[state.demandCount++];
+	demand.body = body;
 	if (scalarLowerExpandedWrapper(state, body, kind, requestedBy))
 		return;
 	if (state.failed)
@@ -317,11 +343,15 @@ void lowerScalarDemand(ScalarLoweringState* state, SemanticSignatureId body,
 				SemanticSignatureDescriptor selected = state.signatures.getSignature(
 					value.getSelectedSignature());
 				if (((uint)selected.getFlags() & (uint)SemanticCallableFlags.EXTERN) == 0)
+				{
 					dependencies[dependencyCount++] = value.getSelectedSignature();
+					dependencyCount = scalarVtableCapabilityDependencies(state, value,
+						selected, dependencies, dependencyCount);
+				}
 			}
 			if (value.getKind() == SemanticExecutableValueKind.CONVERSION
 				&& scalarIsInterfacePointer(state, value.getType()))
-				dependencyCount = scalarInterfaceConversionDependencies(state, executable,
+				dependencyCount = scalarInterfaceConversionDependencies(&local, executable,
 					value, dependencies, dependencyCount);
 			if (value.getKind() == SemanticExecutableValueKind.CONSTRUCTION)
 				dependencyCount = scalarConstructionVirtualDependencies(state, value,
@@ -676,7 +706,8 @@ void lowerScalarBody(ScalarBodyState* state)
 	for (uint localIndex = 0; localIndex < state.executable.getLocalCount(); localIndex++)
 	{
 		SemanticExecutableLocalDescriptor local = state.executable.getLocal(localIndex);
-		scalarPrepareAggregateLayouts(state.shared, local.getType());
+		SemanticTypeId localType = scalarBodyType(state, local.getType());
+		scalarPrepareAggregateLayouts(state.shared, localType);
 		if (state.shared.failed)
 			return;
 		LoweringOriginId origin = scalarOrigin(state, local.getSyntax(), local.getLocation(),
@@ -684,12 +715,12 @@ void lowerScalarBody(ScalarBodyState* state)
 		LoweringValueCategory category = local.isParameter()
 			? LoweringValueCategory.PARAMETER : LoweringValueCategory.LOCAL;
 		LoweringScalarType scalar = default;
-		if (!scalarClassifyType(state.shared, local.getType(), out scalar))
+		if (!scalarClassifyType(state.shared, localType, out scalar))
 		{
 			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
 			return;
 		}
-		state.locals[localIndex] = state.shared.builder.appendLocal(state.body, local.getType(), scalar,
+		state.locals[localIndex] = state.shared.builder.appendLocal(state.body, localType, scalar,
 			(SymbolId)0, category, origin, localIndex);
 		if ((uint)state.locals[localIndex] == 0) scalarFail(state.shared, CAPACITY_EXCEEDED,
 			state.executable.getOwner());
@@ -698,12 +729,285 @@ void lowerScalarBody(ScalarBodyState* state)
 			LoweringOperandId operand = state.shared.builder.appendOperand(
 				LoweringOperandKind.LOCAL, (uint)state.locals[localIndex]);
 			scalarEmitUnmappedValue(state, state.statementBlocks[0], LoweringOpcode.PARAMETER,
-				local.getType(), LoweringValueCategory.PARAMETER, origin, operand, 1);
+				localType, LoweringValueCategory.PARAMETER, origin, operand, 1);
 		}
 	}
+	scalarSeedCapabilityParameters(state);
+	if (state.shared.failed)
+		return;
 	for (uint statementIndex = 0; statementIndex < state.executable.getStatementCount() && !state.shared.failed;
 		statementIndex++)
 		lowerScalarStatement(state, statementIndex);
+}
+
+void scalarSeedCapabilityParameters(ScalarBodyState* state)
+{
+	SemanticSignatureDescriptor signature = state.shared.signatures.getSignature(
+		state.executable.getOwner());
+	uint parameterCount = 0;
+	for (uint localIndex = 0; localIndex < state.executable.getLocalCount(); localIndex++)
+		if (state.executable.getLocal(localIndex).isParameter())
+			parameterCount++;
+	for (uint ordinal = 0; ordinal < signature.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.shared.signatures.getParameter(
+			signature.getId(), ordinal);
+		SemanticParameterKind kind = parameter.getKind();
+		if (kind != SemanticParameterKind.SIZEOF
+			&& kind != SemanticParameterKind.TYPENAMEOF
+			&& kind != SemanticParameterKind.VTABLEOF)
+			continue;
+		if (state.capabilityCount == state.capabilityValues.length)
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return;
+		}
+		SemanticTypeId type = scalarCapabilityValueType(state.shared, parameter);
+		LoweringScalarType scalar = default;
+		if (type.isNone() || !scalarClassifyType(state.shared, type, out scalar))
+		{
+			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+			return;
+		}
+		LoweringLocalId local = state.shared.builder.appendLocal(state.body, type, scalar,
+			(SymbolId)0, LoweringValueCategory.PARAMETER, state.rootOrigin,
+			parameterCount + state.capabilityCount);
+		LoweringOperandId operand = state.shared.builder.appendOperand(
+			LoweringOperandKind.LOCAL, (uint)local);
+		LoweringInstructionId instruction = state.shared.builder.appendInstruction(
+			state.statementBlocks[0], LoweringOpcode.PARAMETER, LoweringOperationKind.NONE,
+			(LoweringValueId)0, operand, 1, state.rootOrigin);
+		LoweringValueId value = state.shared.builder.appendValue(type, scalar,
+			LoweringValueCategory.CAPABILITY, instruction, state.rootOrigin);
+		if ((uint)local == 0 || (uint)operand == 0 || (uint)instruction == 0
+			|| (uint)value == 0)
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return;
+		}
+		state.shared.builder.setInstructionResult(instruction, value);
+		uint index = state.capabilityCount++;
+		state.capabilityValues[index] = value;
+		state.capabilityKinds[index] = kind;
+		state.capabilityTypes[index] = kind == SemanticParameterKind.VTABLEOF
+			? parameter.getType() : parameter.getCapabilityType();
+	}
+}
+
+SemanticTypeId scalarCapabilityValueType(ScalarLoweringState* state,
+	SemanticParameterDescriptor parameter)
+{
+	if (parameter.getKind() == SemanticParameterKind.SIZEOF)
+		return state.types.getPrimitive(SemanticPrimitiveKind.NUINT);
+	if (parameter.getKind() == SemanticParameterKind.TYPENAMEOF)
+		return parameter.getType();
+	if (parameter.getKind() == SemanticParameterKind.VTABLEOF)
+		return parameter.getCapabilityType();
+	return (SemanticTypeId)0;
+}
+
+LoweringValueId scalarCapabilityValue(ScalarBodyState* state,
+	SemanticParameterKind kind, SemanticTypeId capabilityType)
+{
+	for (uint index = 0; index < state.capabilityCount; index++)
+		if (state.capabilityKinds[index] == kind
+			&& state.capabilityTypes[index] == capabilityType)
+			return state.capabilityValues[index];
+	return (LoweringValueId)0;
+}
+
+uint scalarAppendCallCapabilities(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor call,
+	SemanticSignatureDescriptor selected,
+	LoweringBlockId block,
+	LoweringValueId[] arguments,
+	uint argumentCount)
+{
+	for (uint ordinal = 0; ordinal < selected.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.shared.signatures.getParameter(
+			selected.getId(), ordinal);
+		if (parameter.getKind() != SemanticParameterKind.SIZEOF
+			&& parameter.getKind() != SemanticParameterKind.TYPENAMEOF
+			&& parameter.getKind() != SemanticParameterKind.VTABLEOF)
+			continue;
+		if (argumentCount == arguments.length)
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return argumentCount;
+		}
+		SemanticTypeId capabilityType = scalarCallCapabilityType(state, call, selected,
+			parameter.getKind() == SemanticParameterKind.VTABLEOF
+				? parameter.getType() : parameter.getCapabilityType());
+		LoweringValueId capability = parameter.getKind() == SemanticParameterKind.SIZEOF
+			? scalarLowerSizeCapability(state, capabilityType, block)
+			: parameter.getKind() == SemanticParameterKind.TYPENAMEOF
+				? scalarLowerTypeNameCapability(state, capabilityType,
+					parameter.getType(), block)
+				: scalarLowerVtableCapability(state, capabilityType,
+					parameter.getCapabilityType(), block);
+		if ((uint)capability == 0)
+			return argumentCount;
+		arguments[argumentCount++] = capability;
+	}
+	return argumentCount;
+}
+
+SemanticTypeId scalarCallCapabilityType(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor call,
+	SemanticSignatureDescriptor selected,
+	SemanticTypeId declaredType)
+{
+	for (uint ordinal = 0; ordinal < selected.getGenericParameterCount(); ordinal++)
+	{
+		SemanticCallableGenericParameter parameter = state.shared.signatures.getGenericParameter(
+			selected.getId(), ordinal);
+		if (parameter.getType() != declaredType)
+			continue;
+		return ordinal < call.getGenericTypeArgumentCount()
+			? call.getGenericTypeArgument(ordinal) : (SemanticTypeId)0;
+	}
+	return declaredType;
+}
+
+LoweringValueId scalarLowerSizeCapability(ScalarBodyState* state,
+	SemanticTypeId capabilityType,
+	LoweringBlockId block)
+{
+	if (capabilityType.isNone())
+	{
+		scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	if (state.shared.types.getType(capabilityType).getKind()
+		== SemanticTypeKind.GENERIC_PARAMETER)
+	{
+		LoweringValueId forwarded = scalarCapabilityValue(state,
+			SemanticParameterKind.SIZEOF, capabilityType);
+		if ((uint)forwarded != 0)
+			return forwarded;
+		scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	SemanticTypeLayout layout = getSemanticTypeLayout(state.shared.types,
+		capabilityType, state.shared.target);
+	if (!layout.available())
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	LoweringOperandId size = state.shared.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, layout.byteSize);
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+		state.shared.types.getPrimitive(SemanticPrimitiveKind.NUINT),
+		LoweringValueCategory.CAPABILITY, state.rootOrigin, size, 1);
+}
+
+/// Materializes the bootstrap-compatible `typenameof` contribution of a
+/// concrete type as the normal UTF-8 array carrier consumed by erased bodies.
+LoweringValueId scalarLowerTypeNameCapability(ScalarBodyState* state,
+	SemanticTypeId capabilityType,
+	SemanticTypeId textType,
+	LoweringBlockId block)
+{
+	if (capabilityType.isNone())
+	{
+		scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	if (state.shared.types.getType(capabilityType).getKind()
+		== SemanticTypeKind.GENERIC_PARAMETER)
+	{
+		LoweringValueId forwarded = scalarCapabilityValue(state,
+			SemanticParameterKind.TYPENAMEOF, capabilityType);
+		if ((uint)forwarded != 0)
+			return forwarded;
+		scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	fixed char[512] characters = default;
+	uint length = 0;
+	if (state.shared.types.copyTypeName(capabilityType, characters, out length)
+		!= OperationStatus.OK || length == 0 || length + 1 > characters.length)
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	SemanticTypeId charType = state.shared.types.getPrimitive(SemanticPrimitiveKind.CHAR);
+	scalarPrepareAggregateLayouts(state.shared, textType);
+	if (state.shared.failed)
+		return (LoweringValueId)0;
+	ulong stride = scalarElementStride(state.shared, textType);
+	if (stride == 0)
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	LoweringOperandId allocation = state.shared.builder.appendOperand(
+		LoweringOperandKind.TYPE, (uint)textType);
+	state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, length + 1);
+	state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, stride);
+	LoweringValueId text = scalarEmitUnmappedValue(state, block, LoweringOpcode.ALLOCATE,
+		textType, LoweringValueCategory.CAPABILITY, state.rootOrigin, allocation, 3);
+	if ((uint)text == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	for (uint index = 0; index <= length; index++)
+	{
+		long character = index == length ? 0 : (long)characters[index];
+		LoweringOperandId literal = state.shared.builder.appendOperand(
+			LoweringOperandKind.SIGNED_INTEGER, 0, (ulong)character);
+		LoweringValueId element = scalarEmitUnmappedValue(state, block,
+			LoweringOpcode.CONSTANT, charType, LoweringValueCategory.SCALAR,
+			state.rootOrigin, literal, 1);
+		LoweringOperandId store = state.shared.builder.appendOperand(
+			LoweringOperandKind.VALUE, (uint)text);
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, index);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)element);
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, stride);
+		scalarEmitVoid(state, block, LoweringOpcode.ELEMENT_STORE, state.rootOrigin,
+			store, 4);
+		if (state.shared.failed)
+			return (LoweringValueId)0;
+	}
+	return text;
+}
+
+LoweringValueId scalarLowerVtableCapability(ScalarBodyState* state,
+	SemanticTypeId concreteType,
+	SemanticTypeId interfaceType,
+	LoweringBlockId block)
+{
+	if (concreteType.isNone() || interfaceType.isNone())
+	{
+		scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	if (state.shared.types.getType(concreteType).getKind()
+		== SemanticTypeKind.GENERIC_PARAMETER)
+	{
+		LoweringValueId forwarded = scalarCapabilityValue(state,
+			SemanticParameterKind.VTABLEOF, concreteType);
+		if ((uint)forwarded != 0)
+			return forwarded;
+		scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	if (scalarInterfaceSlotCount(state.shared, interfaceType) != 1)
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	SymbolId method = scalarInterfaceMethodAt(state.shared, interfaceType, 0);
+	SymbolId implementation = scalarConcreteMethod(state.shared, concreteType, method);
+	if ((uint)implementation == 0)
+	{
+		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	LoweringOperandId operand = state.shared.builder.appendOperand(
+		LoweringOperandKind.SYMBOL, (uint)implementation);
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.FUNCTION_ADDRESS,
+		interfaceType, LoweringValueCategory.CAPABILITY, state.rootOrigin, operand, 1);
 }
 
 void lowerScalarStatement(ScalarBodyState* state, uint index)
@@ -891,8 +1195,19 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 			origin, (LoweringOperandId)0, 0, index);
 	if (value.getKind() == SemanticExecutableValueKind.SIZEOF)
 	{
+		SemanticTypeId storageType = scalarBodyType(state, value.getStorageType());
+		if (state.shared.types.getType(storageType).getKind()
+			== SemanticTypeKind.GENERIC_PARAMETER)
+		{
+			LoweringValueId capability = scalarCapabilityValue(state,
+				SemanticParameterKind.SIZEOF, storageType);
+			if ((uint)capability != 0)
+				return capability;
+			scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+			return (LoweringValueId)0;
+		}
 		SemanticTypeLayout layout = getSemanticTypeLayout(state.shared.types,
-			value.getStorageType(), state.shared.target);
+			storageType, state.shared.target);
 		if (!layout.available())
 		{
 			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
@@ -904,6 +1219,9 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 			LoweringOperationKind.NONE, value.getType(), LoweringValueCategory.SCALAR,
 			origin, size, 1, index);
 	}
+	if (value.getKind() == SemanticExecutableValueKind.TYPENAMEOF)
+		return scalarLowerTypeNameCapability(state,
+			scalarBodyType(state, value.getStorageType()), value.getType(), block);
 	if (value.getKind() == SemanticExecutableValueKind.CONVERSION
 		&& scalarIsInterfacePointer(state.shared, value.getType()))
 		return scalarLowerInterfaceConversion(state, value, block, origin, index);
@@ -1072,8 +1390,9 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 				if (targetValue.getKind() == SemanticExecutableValueKind.FIELD_ACCESS)
 				{
 					LoweringValueId receiver = scalarFirstValueOperand(state, targetValue, block);
-					LoweringFieldId field = scalarField(state.shared,
-						targetValue.getReferencedSymbol());
+					LoweringFieldId field = scalarFieldForOwner(state.shared,
+						targetValue.getReferencedSymbol(), scalarReceiverAggregateType(
+							state, targetValue));
 					if ((uint)receiver == 0 || (uint)field == 0)
 					{
 						scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
@@ -1151,12 +1470,18 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 			if (argument.getCall() != id) continue;
 			arguments[argumentCount++] = scalarLowerValue(state, argument.getValue(), block);
 		}
+		SemanticSignatureDescriptor selected = state.shared.signatures.getSignature(
+			value.getSelectedSignature());
+		argumentCount = scalarAppendCallCapabilities(state, value, selected, block,
+			arguments[..], argumentCount);
+		if (state.shared.failed)
+			return (LoweringValueId)0;
 		LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
 			(uint)selectedSymbol);
 		for (uint argumentIndex = 0; argumentIndex < argumentCount; argumentIndex++)
 			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)arguments[argumentIndex]);
 		LoweringScalarType resultScalar = default;
-		if (!scalarClassifyType(state.shared, value.getType(), out resultScalar))
+		if (!scalarClassifyType(state.shared, scalarBodyType(state, value.getType()), out resultScalar))
 		{
 			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
 			return (LoweringValueId)0;
@@ -1200,15 +1525,10 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 		LoweringOperandId first = scalarEmitCallOperands(state, value, block, true);
 		if (state.shared.failed)
 			return (LoweringValueId)0;
-			if (value.getKind() == SemanticExecutableValueKind.FIELD_ACCESS)
+		if (value.getKind() == SemanticExecutableValueKind.FIELD_ACCESS)
 		{
-			for (uint semanticField = 0; semanticField < state.shared.types.getFieldCount(); semanticField++)
-			{
-				SemanticFieldDescriptor candidate = state.shared.types.getField(semanticField);
-				if (candidate.getSymbol() == value.getReferencedSymbol())
-					scalarPrepareAggregateLayouts(state.shared, candidate.getOwner());
-			}
-			LoweringFieldId field = state.shared.builder.findField(value.getReferencedSymbol());
+			LoweringFieldId field = scalarFieldForOwner(state.shared,
+				value.getReferencedSymbol(), scalarReceiverAggregateType(state, value));
 			if ((uint)field == 0) { scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner()); return (LoweringValueId)0; }
 				state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
 			}
@@ -1373,6 +1693,7 @@ LoweringValueId scalarLowerArrayLiteral(
 	state.values[semanticIndex] = array;
 	return array;
 }
+
 
 LoweringValueId scalarLowerPreparedCall(
 	ScalarBodyState* state,
@@ -1542,6 +1863,22 @@ LoweringFieldId scalarField(ScalarLoweringState* state, SymbolId symbol)
 	return state.builder.findField(symbol);
 }
 
+LoweringFieldId scalarFieldForOwner(ScalarLoweringState* state, SymbolId symbol,
+	SemanticTypeId owner)
+{
+	if (state == null || owner.isNone())
+		return (LoweringFieldId)0;
+	scalarPrepareAggregateLayouts(state, owner);
+	return state.builder.findFieldForOwner(symbol, owner);
+}
+
+SemanticTypeId scalarSpecializeDeclaredGenericType(ScalarLoweringState* state,
+	SemanticTypeId instance, SemanticTypeId type)
+{
+	return state == null ? type : state.types.substituteGenericInstanceType(
+		instance, type, state.target);
+}
+
 LoweringValueId scalarFirstValueOperand(ScalarBodyState* state,
 	SemanticExecutableValueDescriptor value, LoweringBlockId block)
 {
@@ -1564,6 +1901,16 @@ SemanticTypeId scalarFirstSemanticOperandType(ScalarBodyState* state,
 			return state.executable.getValue((uint)operand.getValue() - 1).getType();
 	}
 	return (SemanticTypeId)0;
+}
+
+SemanticTypeId scalarReceiverAggregateType(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value)
+{
+	SemanticTypeId receiver = scalarFirstSemanticOperandType(state, value);
+	SemanticTypeDescriptor descriptor = state.shared.types.getType(receiver);
+	if (descriptor.getKind() == SemanticTypeKind.POINTER)
+		receiver = descriptor.relatedType;
+	return receiver;
 }
 
 ulong scalarElementStride(ScalarLoweringState* state, SemanticTypeId containerType)
@@ -1605,6 +1952,7 @@ LoweringValueId scalarEmitValue(ScalarBodyState* state, LoweringBlockId block,
 	uint count, uint semanticIndex, uint targetPlanKey = 0,
 	LoweringInstructionFlags flags = LoweringInstructionFlags.SUPPORTED)
 {
+	type = scalarBodyType(state, type);
 	LoweringInstructionId instruction = state.shared.builder.appendInstruction(block, opcode,
 		operation, (LoweringValueId)0, first, count, origin,
 		flags, targetPlanKey);
@@ -1630,6 +1978,7 @@ LoweringValueId scalarEmitUnmappedValue(ScalarBodyState* state, LoweringBlockId 
 	LoweringOriginId origin, LoweringOperandId first, uint count,
 	LoweringOperationKind operation = LoweringOperationKind.NONE)
 {
+	type = scalarBodyType(state, type);
 	LoweringInstructionId instruction = state.shared.builder.appendInstruction(block, opcode,
 		operation, (LoweringValueId)0, first, count, origin);
 	LoweringScalarType scalar = default;
@@ -2308,19 +2657,23 @@ LoweringValueId scalarLowerVirtualCall(
 }
 
 uint scalarInterfaceConversionDependencies(
-	ScalarLoweringState* state,
+	ScalarBodyState* body,
 	SemanticExecutableBody* executable,
 	SemanticExecutableValueDescriptor value,
 	SemanticSignatureId[] dependencies,
 	uint dependencyCount)
 {
+	ScalarLoweringState* state = body == null ? null : body.shared;
+	if (state == null)
+		return dependencyCount;
 	SemanticTypeId sourceType = (SemanticTypeId)0;
 	for (uint operandIndex = 0; operandIndex < executable.getOperandCount(); operandIndex++)
 	{
 		SemanticExecutableOperandDescriptor operand = executable.getOperand(operandIndex);
 		if (operand.getOwner() == value.getId() && !operand.getValue().isNone())
 		{
-			sourceType = executable.getValue((uint)operand.getValue() - 1).getType();
+			sourceType = scalarBodyType(body,
+				executable.getValue((uint)operand.getValue() - 1).getType());
 			break;
 		}
 	}
@@ -2357,6 +2710,55 @@ uint scalarInterfaceConversionDependencies(
 			dependencies[dependencyCount++] = signature;
 	}
 	return dependencyCount;
+}
+
+uint scalarVtableCapabilityDependencies(ScalarLoweringState* state,
+	SemanticExecutableValueDescriptor call,
+	SemanticSignatureDescriptor selected,
+	SemanticSignatureId[] dependencies,
+	uint dependencyCount)
+{
+	for (uint ordinal = 0; ordinal < selected.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(
+			selected.getId(), ordinal);
+		if (parameter.getKind() != SemanticParameterKind.VTABLEOF)
+			continue;
+		SemanticTypeId concrete = scalarCallCapabilityTypeForDependency(state,
+			call, selected, parameter.getType());
+		if (concrete.isNone() || state.types.getType(concrete).getKind()
+			== SemanticTypeKind.GENERIC_PARAMETER)
+			continue;
+		uint slots = scalarInterfaceSlotCount(state, parameter.getCapabilityType());
+		for (uint slot = 0; slot < slots && dependencyCount < dependencies.length; slot++)
+		{
+			SymbolId method = scalarInterfaceMethodAt(state, parameter.getCapabilityType(), slot);
+			SemanticSignatureId implementation = state.signatures.findBySymbol(
+				scalarConcreteMethod(state, concrete, method));
+			if (implementation.isNone())
+				continue;
+			bool present = false;
+			for (uint existing = 0; existing < dependencyCount; existing++)
+				if (dependencies[existing] == implementation)
+					present = true;
+			if (!present)
+				dependencies[dependencyCount++] = implementation;
+		}
+	}
+	return dependencyCount;
+}
+
+SemanticTypeId scalarCallCapabilityTypeForDependency(ScalarLoweringState* state,
+	SemanticExecutableValueDescriptor call,
+	SemanticSignatureDescriptor selected,
+	SemanticTypeId declaredType)
+{
+	for (uint ordinal = 0; ordinal < selected.getGenericParameterCount(); ordinal++)
+		if (state.signatures.getGenericParameter(selected.getId(), ordinal).getType()
+			== declaredType)
+			return ordinal < call.getGenericTypeArgumentCount()
+				? call.getGenericTypeArgument(ordinal) : (SemanticTypeId)0;
+	return declaredType;
 }
 
 uint scalarConstructionVirtualDependencies(
@@ -2446,18 +2848,19 @@ LoweringValueId scalarLowerInterfaceConversion(
 		return (LoweringValueId)0;
 	}
 	SemanticExecutableValueDescriptor source = state.executable.getValue((uint)sourceId - 1);
+	SemanticTypeId sourceType = scalarBodyType(state, source.getType());
 	SemanticTypeId concreteType = (SemanticTypeId)0;
 	LoweringValueId data = (LoweringValueId)0;
 	LoweringScalarType pointer = scalarTargetPointer(state.shared, LoweringScalarKind.POINTER);
-	if (source.getType() != (SemanticTypeId)0
-		&& state.shared.types.getType(source.getType()).getKind() == SemanticTypeKind.POINTER)
+	if (!sourceType.isNone()
+		&& state.shared.types.getType(sourceType).getKind() == SemanticTypeKind.POINTER)
 	{
-		concreteType = state.shared.types.getType(source.getType()).relatedType;
+		concreteType = state.shared.types.getType(sourceType).relatedType;
 		data = scalarLowerValue(state, sourceId, block);
 	}
 	else
 	{
-		concreteType = source.getType();
+		concreteType = sourceType;
 		LoweringOperandId address = scalarAddressOperand(state, sourceId, block);
 		LoweringInstructionId instruction = state.shared.builder.appendInstruction(block,
 			LoweringOpcode.ADDRESS_OF, LoweringOperationKind.NONE, (LoweringValueId)0,
@@ -2473,7 +2876,10 @@ LoweringValueId scalarLowerInterfaceConversion(
 	}
 	SemanticSignatureId accessor = state.shared.signatures.findBySymbol(
 		value.getReferencedSymbol());
-	if (state.shared.types.getType(concreteType).getKind() == SemanticTypeKind.CLASS
+	SemanticTypeDescriptor concreteDescriptor = state.shared.types.getType(concreteType);
+	if (concreteDescriptor.getKind() == SemanticTypeKind.GENERIC_INSTANCE)
+		concreteDescriptor = state.shared.types.getType(concreteDescriptor.relatedType);
+	if (concreteDescriptor.getKind() == SemanticTypeKind.CLASS
 		&& !accessor.isNone())
 	{
 		LoweringOperandId first = state.shared.builder.appendOperand(
@@ -2515,32 +2921,47 @@ LoweringValueId scalarLowerInterfaceConversion(
 	state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)dataField);
 	scalarEmitVoid(state, block, LoweringOpcode.FIELD_STORE, origin, storeDataFirst, 3);
 	uint slotCount = scalarInterfaceSlotCount(state.shared, interfaceType);
+	LoweringValueId suppliedVtable = state.shared.types.getType(concreteType).getKind()
+		== SemanticTypeKind.GENERIC_PARAMETER
+		? scalarCapabilityValue(state, SemanticParameterKind.VTABLEOF, concreteType)
+		: (LoweringValueId)0;
+	if (state.shared.types.getType(concreteType).getKind()
+		== SemanticTypeKind.GENERIC_PARAMETER && (uint)suppliedVtable == 0)
+	{
+		scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
 	for (uint slot = 0; slot < slotCount; slot++)
 	{
-		SymbolId interfaceMethod = scalarInterfaceMethodAt(state.shared, interfaceType, slot);
-		SymbolId concreteMethod = scalarConcreteMethod(state.shared, concreteType,
-			interfaceMethod);
-		if ((uint)concreteMethod == 0)
+		LoweringOriginId implementationOrigin = origin;
+		LoweringValueId function = suppliedVtable;
+		if ((uint)function == 0)
 		{
-			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
-			return (LoweringValueId)0;
+			SymbolId interfaceMethod = scalarInterfaceMethodAt(state.shared, interfaceType, slot);
+			SymbolId concreteMethod = scalarConcreteMethod(state.shared, concreteType,
+				interfaceMethod);
+			if ((uint)concreteMethod == 0)
+			{
+				scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+				return (LoweringValueId)0;
+			}
+			implementationOrigin = scalarImplementationOrigin(state.shared,
+				origin, state.shared.types.getType(concreteType).symbol,
+				AbiHelperKind.INTERFACE_THUNK);
+			LoweringOperandId functionOperand = state.shared.builder.appendOperand(
+				LoweringOperandKind.SYMBOL, (uint)concreteMethod);
+			LoweringInstructionId functionInstruction = state.shared.builder.appendInstruction(block,
+				LoweringOpcode.FUNCTION_ADDRESS, LoweringOperationKind.NONE, (LoweringValueId)0,
+				functionOperand, 1, implementationOrigin);
+			function = state.shared.builder.appendValue(interfaceType, pointer,
+				LoweringValueCategory.ADDRESS, functionInstruction, implementationOrigin);
+			if ((uint)functionInstruction == 0 || (uint)function == 0)
+			{
+				scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+				return (LoweringValueId)0;
+			}
+			state.shared.builder.setInstructionResult(functionInstruction, function);
 		}
-		LoweringOriginId implementationOrigin = scalarImplementationOrigin(state.shared,
-			origin, state.shared.types.getType(concreteType).symbol,
-			AbiHelperKind.INTERFACE_THUNK);
-		LoweringOperandId functionOperand = state.shared.builder.appendOperand(
-			LoweringOperandKind.SYMBOL, (uint)concreteMethod);
-		LoweringInstructionId functionInstruction = state.shared.builder.appendInstruction(block,
-			LoweringOpcode.FUNCTION_ADDRESS, LoweringOperationKind.NONE, (LoweringValueId)0,
-			functionOperand, 1, implementationOrigin);
-		LoweringValueId function = state.shared.builder.appendValue(interfaceType, pointer,
-			LoweringValueCategory.ADDRESS, functionInstruction, implementationOrigin);
-		if ((uint)functionInstruction == 0 || (uint)function == 0)
-		{
-			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
-			return (LoweringValueId)0;
-		}
-		state.shared.builder.setInstructionResult(functionInstruction, function);
 		LoweringFieldId slotField = (LoweringFieldId)(layout.getFirstField() + 1 + slot);
 		LoweringOperandId storeFunctionFirst = state.shared.builder.appendOperand(
 			LoweringOperandKind.VALUE, (uint)carrier);
@@ -2977,7 +3398,10 @@ bool scalarClassifyType(ScalarLoweringState* state, SemanticTypeId type,
 	result = default;
 	if (state == null || type.isNone()) return false;
 	SemanticTypeDescriptor semantic = state.types.getType(type);
-	LoweringStorageKind storageKind = scalarStorageKind(semantic.getKind());
+	SemanticTypeDescriptor storageDescriptor = semantic;
+	if (storageDescriptor.getKind() == SemanticTypeKind.GENERIC_INSTANCE)
+		storageDescriptor = state.types.getType(storageDescriptor.relatedType);
+	LoweringStorageKind storageKind = scalarStorageKind(storageDescriptor.getKind());
 	if (storageKind != LoweringStorageKind.NONE)
 	{
 		scalarPrepareAggregateLayouts(state, type);
@@ -3022,6 +3446,23 @@ bool scalarClassifyType(ScalarLoweringState* state, SemanticTypeId type,
 				layout.getPointerByteSize() * 8)
 			: makeLoweringScalarType(LoweringScalarKind.POINTER, 0, true);
 		result = withLoweringTargetRepresentation(result, targetRepresentationKey);
+		return true;
+	}
+	if (semantic.getKind() == SemanticTypeKind.GENERIC_PARAMETER)
+	{
+		SemanticGenericConstraint constraint = (SemanticGenericConstraint)semantic.componentStart;
+		if (constraint == SemanticGenericConstraint.INTEGER
+			|| constraint == SemanticGenericConstraint.NATURAL)
+		{
+			SemanticPrimitiveKind carrier = semantic.getPrimitive();
+			if (carrier == SemanticPrimitiveKind.NONE)
+				carrier = constraint == SemanticGenericConstraint.INTEGER
+					? SemanticPrimitiveKind.NINT : SemanticPrimitiveKind.NUINT;
+			return scalarClassifyType(state, state.types.getPrimitive(carrier), out result);
+		}
+		// `any`, `copyable`, and interface constraints are transported through
+		// one erased address ABI. Concrete arguments are never consulted here.
+		result = scalarTargetPointer(state, LoweringScalarKind.POINTER);
 		return true;
 	}
 	if (semantic.getKind() != SemanticTypeKind.PRIMITIVE) return false;
@@ -3083,7 +3524,7 @@ bool scalarOperationSupported(ScalarBodyState* state,
 	SemanticExecutableValueDescriptor value)
 {
 	LoweringScalarType scalar = default;
-	if (!scalarClassifyType(state.shared, value.getType(), out scalar))
+	if (!scalarClassifyType(state.shared, scalarBodyType(state, value.getType()), out scalar))
 		return false;
 	// A 64-bit Camp value is an opaque transport value until the WIR backend has
 	// a selected wide arithmetic implementation.  Copying, passing, and returning
@@ -3099,8 +3540,16 @@ bool scalarOperationSupported(ScalarBodyState* state,
 bool scalarAlreadyDemanded(ScalarLoweringState* state, SemanticSignatureId body)
 {
 	for (uint index = 0; index < state.demandCount; index++)
-		if (state.demanded[index] == body) return true;
+	{
+		ScalarGenericDemand demand = state.demanded[index];
+		if (demand.body == body) return true;
+	}
 	return false;
+}
+
+SemanticTypeId scalarBodyType(ScalarBodyState* state, SemanticTypeId type)
+{
+	return type;
 }
 
 void scalarFail(ScalarLoweringState* state, LoweringDiagnosticCode code,

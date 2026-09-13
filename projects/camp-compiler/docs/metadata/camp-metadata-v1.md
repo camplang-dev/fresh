@@ -30,6 +30,20 @@ as a complete dependency interface. `camp.wir-map` is preservable and may be
 empty in a metadata-only native interface companion. A runtime-stripped image
 must omit the complete-interface flag and is not a Camp dependency.
 
+## Generic callable erasure
+
+Camp generic callables have one WIR implementation for each declared callable
+or compiler-defined implementation role. A representation constraint selects
+that role's declared carrier; erased `any`, `copyable`, and interface forms
+receive runtime facts only through their declared capability operands. Concrete
+type arguments remain source/API facts for generic rows, constraints,
+diagnostics, and structured `GENERIC_INSTANCE` type applications, but they do
+not create callable rows, WIR bodies, or implementation-selection metadata.
+
+Accordingly, this schema intentionally has no ordinary call-site-instantiation
+or callable-implementation-sharing table. `camp.wir-map` associates the
+generic declaration or implementation role directly with its single WIR body.
+
 Every `REF32` below is a typed reference to the named table. A nullable
 reference uses the physical null bitmap and zero storage. `STRING32` values are
 normalized UTF-8. Flags and enum-valued `U32` columns use the stable values from

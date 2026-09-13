@@ -529,22 +529,22 @@ Tests:
 
 Completion criteria:
 
-- [ ] Reference and value instantiations execute exact results with every
+- [x] Reference and value instantiations execute exact results with every
   required capability and no inferred undeclared capability.
-- [ ] One documented deterministic erasure rule is used across source and
+- [x] One documented deterministic erasure rule is used across source and
   compiled metadata consumers: each generic declaration/implementation role has
   one erased or declared-representation-carrier WIR implementation, concrete type
   arguments do not mint callable implementations, and exact source type
   applications remain available to checking and tooling.
-- [ ] Generic interface calls, layouts, lifecycle, and wrappers around B7.8
+- [x] Generic interface calls, layouts, lifecycle, and wrappers around B7.8
   extern imports agree with non-generic equivalents; checked-error composition
   is completed in B7.11.
-- [ ] Generic declarations and source type applications retain exact B7.7
+- [x] Generic declarations and source type applications retain exact B7.7
   availability in portable WIR and selected host views without creating
   per-instantiation callable bodies.
-- [ ] Resource limits reject recursive generic substitution or semantic-expansion
+- [x] Resource limits reject recursive generic substitution or semantic-expansion
   explosions before partial WIR publication.
-- [ ] A commit with trailer `Beta-Stage: B7.10` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B7.10` is reachable from `HEAD`.
 
 ## B7.11 — Checked errors and exceptional cleanup
 
