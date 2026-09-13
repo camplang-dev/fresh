@@ -517,6 +517,11 @@ Work:
   expanded declarations, and static-storage identity where required, but do not
   create callable implementations per type argument. Preserve B7.7 predicates
   and compose generic wrappers with B7.8 extern/import lowering.
+- An erased `any`, `copyable`, or interface `T` uses an explicit storage
+  transport form (`in`, `out`, pointer, or view); ordinary by-value transport is
+  reserved for declared representation carriers. `copyable` grants copy
+  permission, while `sizeof(T)` is requested only by operations that need
+  runtime bytes or stride.
 
 Tests:
 
@@ -544,7 +549,7 @@ Completion criteria:
   per-instantiation callable bodies.
 - [x] Resource limits reject recursive generic substitution or semantic-expansion
   explosions before partial WIR publication.
-- [x] A commit with trailer `Beta-Stage: B7.10` is reachable from `HEAD`.
+- [ ] A commit with trailer `Beta-Stage: B7.10` is reachable from `HEAD`.
 
 ## B7.11 — Checked errors and exceptional cleanup
 
@@ -581,6 +586,8 @@ Work:
 - Lower noncapturing and capturing lambdas, delegate/once targets, capture modes,
   owned hidden contexts, nested closures, receiver capture, checked errors, and
   context destruction using B7.6 callable representations and B7.11 cleanup.
+- Retain every generic capability required after capture in generated closure
+  state; B7.10 only owns noncapturing/non-suspending capability transport.
 - Complete captured native callback contexts over B7.8 FFI/import lowering,
   including exact ownership and teardown after native return.
 
@@ -609,6 +616,8 @@ Work:
   iterator classes/methods, `foreach`, direct iterator calls, owned contexts,
   completion, and cleanup while preserving B7.7 predicates and B7.8 native-call
   behavior.
+- Retain generic capabilities in iterator state. `stackalloc T` storage needed
+  after resume is allocated on the resumed path and is unassigned after `yield`.
 
 Tests:
 
@@ -636,6 +645,8 @@ Work:
   including await/yield suspension, success/failure, cancellation, nested async
   calls, async iteration, cleanup, logical call-chain provenance, and native
   calls before/between/after suspension under the B7.8 import contract.
+- Retain generic capabilities in async state and enforce erased-local lifetime
+  and definite-assignment rules across `await`.
 
 Tests:
 

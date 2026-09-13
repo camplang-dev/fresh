@@ -44,6 +44,19 @@ Accordingly, this schema intentionally has no ordinary call-site-instantiation
 or callable-implementation-sharing table. `camp.wir-map` associates the
 generic declaration or implementation role directly with its single WIR body.
 
+An erased `any`, `copyable`, or interface parameter is transported only by an
+explicit storage form (`in`, `out`, pointer, or view); an ordinary by-value
+`T` parameter is not legalized by either `copyable` or `sizeof(T)`. `copyable`
+permits an operation to copy and `sizeof(T)` supplies bytes/stride only where
+that operation needs them. Capability parameter rows use stable generated names:
+`sizeof_T`, `typenameof_T`, and `vtableof_T_Interface`, constructed with the
+same type-name contribution convention used by overload symbols.
+
+Representation-constrained generic calls retain their source argument identity
+but lower through the declaration's carrier. Equal-or-smaller compatible
+primitive, enum-underlying, and value-newtype representations reuse that one
+body; pointer representations are confined to the native-size carriers.
+
 Every `REF32` below is a typed reference to the named table. A nullable
 reference uses the physical null bitmap and zero storage. `STRING32` values are
 normalized UTF-8. Flags and enum-valued `U32` columns use the stable values from
