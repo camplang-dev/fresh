@@ -549,7 +549,7 @@ Completion criteria:
   per-instantiation callable bodies.
 - [x] Resource limits reject recursive generic substitution or semantic-expansion
   explosions before partial WIR publication.
-- [ ] A commit with trailer `Beta-Stage: B7.10` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B7.10` is reachable from `HEAD`.
 
 ## B7.11 — Checked errors and exceptional cleanup
 
