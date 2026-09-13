@@ -56,18 +56,20 @@ not scan files or restore packages. The returned `Compilation` owns every
 graph-selected syntax tree and the symbol/type/signature/body/lowering state
 that produced its `PackageWirArtifact`. The artifact is verified portable WIR;
 `copyWir()` is all-or-nothing and its identity records graph, semantic,
-configuration, selected-target, and entry identities. B7.3 supports only a
-root `int main()` and the scalar lowering subset. Unsupported operations return
-structured source diagnostics and publish neither an artifact nor a session.
+configuration, selected-target, and entry identities. The B7.9 entry contract
+supports `int main()` and `int main(int)`, with caller-provided scalar arguments
+in declaration order. Unsupported operations return structured source
+diagnostics and publish neither an artifact nor a session.
 
 `Compilation.createSession()` creates the same in-memory persistent Waystone
 execution path used by later callers. `ExecutionSession.run()` returns a scalar
-terminal result, while `start()` and `resume()` expose completed, paused,
-trapped, and cancelled cooperative events over the same retained module and
-frames. Program output is not accumulated in a result: `Std::Console` uses the
-selected host-native import directly, so the host stream observes it
-incrementally. The service does not invent stream events or run an external
-Waystone process.
+terminal result, while `start()` and `resumeWithBudget()` expose completed,
+paused, trapped, and cancelled cooperative events over the same retained module
+and frames. A zero resume budget continues to the next normal debugger stop; a
+positive budget retains a cooperative paused boundary. Program output is not
+accumulated in a result: `Console` uses the selected host-native import
+directly, so the ordinary host stream observes it incrementally. The service
+does not invent stream events or run an external Waystone process.
 
 The returned `ExecutionSession` remains valid after its originating
 `Compilation` is deleted. Creation transfers the compilation-owned resolved

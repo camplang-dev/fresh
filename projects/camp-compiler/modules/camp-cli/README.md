@@ -29,7 +29,7 @@ arithmetic/comparison, `if`, `while`, and return. Unsupported operations and
 entry signatures produce structured compiler diagnostics before an artifact or
 session is published.
 
-`Std::Console.writeLine(char[])` is available through the minimal beta
+`Console.writeLine(char[])` is available through the minimal beta
 standard-library slice and writes through the selected ordinary host-native
 provider; program output is streamed to process stdout rather than retained in
 a CLI result. Compiler diagnostics and command failures are written to stderr.
