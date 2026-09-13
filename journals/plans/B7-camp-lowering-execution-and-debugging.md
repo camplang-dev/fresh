@@ -682,6 +682,9 @@ Tests:
   deterministic target-agnostic package checks, source/API expanded-graph
   equivalence, persistent-session/low-memory tests, and only the targeted three-
   host interpreter/console/FFI smokes whose behavior is host-specific.
+- [ ] Add the execution-matrix row for `T*` over complete expanded substitutions
+  and materialized erased generic results; until it is implemented and observed,
+  B7.10 does not claim that result/storage shape.
 
 Completion criteria:
 
