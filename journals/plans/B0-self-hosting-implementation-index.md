@@ -256,7 +256,7 @@ Completed stages retain their historical estimate columns:
 | [x] | B7.7 | Emit conditional WIR and add conditional build arguments plus incomplete dependency/native CLI options | 8 | 9 | 4 | 10 |
 | [x] | B7.8 | Lower ordinary externs and generic FFI; implement interpreted shared-library imports | 6 | 8 | 3 | 9 |
 | [x] | B7.9 | Complete the working compile/materialize/build/run slice with real Hello World | 6 | 7 | 5 | 9 |
-| [ ] | B7.10 | Lower generics, capabilities, specialization, and sharing | 8 | 10 | 3 | 10 |
+| [ ] | B7.10 | Lower erased generics, capabilities, and representation-carrier bodies | 8 | 10 | 3 | 10 |
 | [ ] | B7.11 | Lower checked errors and all exceptional/control-transfer cleanup | 6 | 9 | 4 | 9 |
 | [ ] | B7.12 | Lower lambdas and closures | 6 | 8 | 2 | 8 |
 | [ ] | B7.13 | Lower synchronous iterators and generators | 7 | 9 | 3 | 9 |

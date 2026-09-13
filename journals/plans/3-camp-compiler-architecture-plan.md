@@ -714,6 +714,18 @@ to several WIR entities and predicates. ABI-only and implementation-only
 artifacts map to the semantic declaration/operation that caused them without
 receiving a fabricated Camp lookup identity.
 
+Camp generic callables are erased rather than monomorphized. Each generic
+declaration and implementation role maps to one WIR implementation under its
+declared contract: a representation generic uses the constraint's underlying
+carrier, while `any`, `copyable`, and interface-constrained generics use erased
+storage plus explicitly transported capabilities. Concrete type arguments remain
+structured source/API/debug facts for checking, diagnostics, LSP, and debugger
+presentation; they do not mint callable WIR identities, select executable bodies,
+or become interpreter-visible generic types. `sizeof`, `typenameof`, and
+`vtableof` reach execution only as ordinary declared capability operands.
+Constructed generic type and static-storage identities remain distinct where the
+language requires them, but they do not imply callable-body specialization.
+
 Keeping this separate permits API/documentation tools to read `camp.api` alone,
 keeps source metadata independent of WIR identity, and allows native/interface
 companions to replace mappings without rewriting declarations.

@@ -509,29 +509,41 @@ Completion criteria:
 
 Work:
 
-- Lower generic functions/types, capability transport, reference/value
-  instantiations, erased layout facts, interface constraints, specialization/
-  sharing identity, and generic expanded declarations. Preserve B7.7
-  predicates and compose generic wrappers with B7.8 extern/import lowering.
+- Lower generic functions/types with one implementation per generic declaration
+  and implementation role. Representation generics use the declared constraint's
+  underlying carrier; `any`, `copyable`, and interface-constrained generics use
+  erased storage and explicit capability transport. Preserve exact source type
+  applications for checking, diagnostics, API/LSP/debug metadata, generic
+  expanded declarations, and static-storage identity where required, but do not
+  create callable implementations per type argument. Preserve B7.7 predicates
+  and compose generic wrappers with B7.8 extern/import lowering.
 
 Tests:
 
 - Execute nested generic/interface/delegate/object combinations, constraints,
-  rejected capabilities, cross-module identity, deterministic repetition, and
-  one representative build/run fixture through the B7.9 working compiler.
+  rejected capabilities, cross-module source/type identity, deterministic
+  repetition, and one representative build/run fixture through the B7.9 working
+  compiler. Prove that multiple legal type arguments reuse the declaration's one
+  erased or representation-carrier WIR implementation while passing distinct
+  runtime capability values where required.
 
 Completion criteria:
 
 - [ ] Reference and value instantiations execute exact results with every
   required capability and no inferred undeclared capability.
-- [ ] Specialization/sharing follows one documented deterministic identity rule
-  across source and compiled metadata consumers.
+- [ ] One documented deterministic erasure rule is used across source and
+  compiled metadata consumers: each generic declaration/implementation role has
+  one erased or declared-representation-carrier WIR implementation, concrete type
+  arguments do not mint callable implementations, and exact source type
+  applications remain available to checking and tooling.
 - [ ] Generic interface calls, layouts, lifecycle, and wrappers around B7.8
   extern imports agree with non-generic equivalents; checked-error composition
   is completed in B7.11.
-- [ ] Generic declarations/instantiations retain exact B7.7 availability in
-  portable WIR and selected host views.
-- [ ] Resource limits reject expansion explosions before partial WIR publication.
+- [ ] Generic declarations and source type applications retain exact B7.7
+  availability in portable WIR and selected host views without creating
+  per-instantiation callable bodies.
+- [ ] Resource limits reject recursive generic substitution or semantic-expansion
+  explosions before partial WIR publication.
 - [ ] A commit with trailer `Beta-Stage: B7.10` is reachable from `HEAD`.
 
 ## B7.11 — Checked errors and exceptional cleanup
