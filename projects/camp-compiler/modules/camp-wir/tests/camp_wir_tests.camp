@@ -17,6 +17,245 @@ SemanticSignatureId wirFindSignature(SemanticSignatureSet* signatures,
 }
 
 @test
+void wirEmitsErasedGenericInterfaceLifecycleStorage(
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	const char[] source = "interface IManaged { IManaged(); ~IManaged(); int getState(); } sealed class ManagedClass: IManaged { int state; ManagedClass() { this.state = 17; } ~ManagedClass() {} int getState(): IManaged { return this.state; } } struct ManagedStruct: IManaged { int state; ManagedStruct() { this.state = 26; } ~ManagedStruct() {} int getState(): IManaged { return this.state; } } int cycle<T: implements IManaged>(sizeof(T), vtableof(T: IManaged)) { T* value = stackalloc T(); IManaged* managed = value; int state = managed.getState(); delete value; return state; } int main() { return cycle<ManagedClass>() + cycle<ManagedStruct>(); }";
+	SyntaxTreeCreateResult parsed = parse(source);
+	assert(parsed.succeeded() && parsed.tree.getDiagnosticCount() == 0);
+	SyntaxTree* tree = parsed.tree finally delete;
+	fixed SymbolIndexInput[1] inputs = [ { (DocumentId)799, "src/generic_lifecycle_wir.camp", tree } ];
+	SymbolIndexBuildResult indexed = SymbolIndex.build(inputs[..]);
+	assert(indexed.succeeded());
+	SymbolIndex* symbols = indexed.index finally delete;
+	TargetCatalogCreateResult catalogResult = TargetCatalog.begin(default);
+	assert(catalogResult.succeeded());
+	TargetCatalog* catalog = catalogResult.getCatalog() finally delete;
+	ResolvedTargetCreateResult targetResult = catalog.resolveHostTarget();
+	assert(targetResult.succeeded());
+	ResolvedTarget* target = targetResult.getTarget() finally delete;
+	SemanticTypeSystem* types = SemanticTypeSystem.begin() finally delete;
+	assert(bindSemanticTypes(types, inputs[..], symbols, target).succeeded());
+	SymbolLookupResult classSymbol = symbols.lookup((SymbolId)0, "ManagedClass", (DocumentId)799);
+	SymbolLookupResult structSymbol = symbols.lookup((SymbolId)0, "ManagedStruct", (DocumentId)799);
+	assert(classSymbol.succeeded() && structSymbol.succeeded());
+	assert(getSemanticTypeLayout(types, types.findBySymbol(classSymbol.symbol.id), target).available()
+		&& getSemanticTypeLayout(types, types.findBySymbol(structSymbol.symbol.id), target).available());
+	SemanticSignatureSet* signatures = SemanticSignatureSet.begin() finally delete;
+	assert(bindSemanticSignatures(signatures, types, inputs[..], symbols, target).succeeded());
+	SemanticSignatureId managedConstructor = (SemanticSignatureId)0;
+	SemanticSignatureId managedDestructor = (SemanticSignatureId)0;
+	for (uint interfaceSignatureIndex = 0; interfaceSignatureIndex < signatures.getSignatureCount(); interfaceSignatureIndex++)
+	{
+		SemanticSignatureDescriptor candidate = signatures.getSignatureAt(interfaceSignatureIndex);
+		if (candidate.getOwner() != classSymbol.symbol.id)
+			continue;
+		if (candidate.getKind() == SemanticCallableKind.CONSTRUCTOR)
+			managedConstructor = candidate.getId();
+		else if (candidate.getKind() == SemanticCallableKind.DESTRUCTOR)
+			managedDestructor = candidate.getId();
+	}
+	SymbolLookupResult interfaceSymbol = symbols.lookup((SymbolId)0, "IManaged", (DocumentId)799);
+	assert(interfaceSymbol.succeeded());
+	for (uint lifecycleSignatureIndex = 0; lifecycleSignatureIndex < signatures.getSignatureCount(); lifecycleSignatureIndex++)
+	{
+		SemanticSignatureDescriptor candidate = signatures.getSignatureAt(lifecycleSignatureIndex);
+		if (candidate.getOwner() != interfaceSymbol.symbol.id)
+			continue;
+		if (candidate.getKind() == SemanticCallableKind.CONSTRUCTOR)
+			assert(signatures.findInterfaceImplementation(types,
+				types.findBySymbol(classSymbol.symbol.id), candidate.getId()) == managedConstructor);
+		else if (candidate.getKind() == SemanticCallableKind.DESTRUCTOR)
+			assert(signatures.findInterfaceImplementation(types,
+				types.findBySymbol(classSymbol.symbol.id), candidate.getId()) == managedDestructor);
+		if (candidate.getKind() == SemanticCallableKind.CONSTRUCTOR)
+			assert(!signatures.findInterfaceImplementation(types,
+				types.findBySymbol(structSymbol.symbol.id), candidate.getId()).isNone());
+		else if (candidate.getKind() == SemanticCallableKind.DESTRUCTOR)
+			assert(!signatures.findInterfaceImplementation(types,
+				types.findBySymbol(structSymbol.symbol.id), candidate.getId()).isNone());
+	}
+	AbiExpansionBuildResult expanded = buildAbiExpansion(signatures, types, inputs[..], symbols);
+	assert(expanded.succeeded());
+	AbiExpansion* expansion = expanded.expansion finally delete;
+	SemanticBodyAnalysis* analysis = SemanticBodyAnalysis.begin() finally delete;
+	SemanticExecutableBindResult cycleBound = bindSemanticExecutableBody(analysis, types,
+		signatures, inputs[..], symbols, wirFindSignature(signatures, "cycle"), target);
+	assert(cycleBound.succeeded());
+	SemanticExecutableBody* cycleExecutable = cycleBound.getExecutable() finally delete;
+	uint semanticConstructions = 0;
+	uint erasedConstructions = 0;
+	uint selectedConstructions = 0;
+	for (uint valueIndex = 0; valueIndex < cycleExecutable.getValueCount(); valueIndex++)
+	{
+		SemanticExecutableValueDescriptor executableValue = cycleExecutable.getValue(valueIndex);
+		if (executableValue.getKind() != SemanticExecutableValueKind.CONSTRUCTION)
+			continue;
+		semanticConstructions++;
+		selectedConstructions += executableValue.getSelectedSignature().isNone() ? 0 : 1;
+		SemanticTypeDescriptor storage = types.getType(executableValue.getStorageType());
+		if (storage.getKind() == SemanticTypeKind.GENERIC_INSTANCE)
+			storage = types.getType(storage.relatedType);
+		erasedConstructions += storage.getKind() == SemanticTypeKind.GENERIC_PARAMETER ? 1 : 0;
+	}
+	assert(semanticConstructions == 1);
+	assert(erasedConstructions == 1);
+	assert(selectedConstructions == 1);
+	SemanticLoweringResult lowered = lowerSemanticScalarBody(analysis, types, signatures,
+		inputs[..], symbols, wirFindSignature(signatures, "main"), target, expansion: expansion);
+	assert(lowered.succeeded());
+	LoweringFragment* fragment = lowered.getFragment() finally delete;
+	uint cycleIndirectCalls = 0;
+	uint destroyAdjacentIndirectCalls = 0;
+	uint lifecycleWithinCalls = 0;
+	uint cycleInterfaceCalls = 0;
+	uint cycleAllocations = 0;
+	uint cycleFrees = 0;
+	for (uint instructionIndex = 0; instructionIndex < fragment.getInstructionCount();
+		instructionIndex++)
+	{
+		LoweringOpcode opcode = fragment.getInstruction(instructionIndex).getOpcode();
+		LoweringInstructionDescriptor instruction = fragment.getInstruction(instructionIndex);
+		cycleIndirectCalls += opcode == LoweringOpcode.CALL_INDIRECT ? 1 : 0;
+		lifecycleWithinCalls += opcode == LoweringOpcode.CALL_INDIRECT
+			&& instruction.getOperandCount() == 3 ? 1 : 0;
+		if (opcode == LoweringOpcode.CALL_INDIRECT
+			&& instructionIndex + 1 < fragment.getInstructionCount())
+			destroyAdjacentIndirectCalls += fragment.getInstruction(instructionIndex + 1).getOpcode()
+				== LoweringOpcode.DESTROY ? 1 : 0;
+		cycleInterfaceCalls += opcode == LoweringOpcode.CALL_INTERFACE ? 1 : 0;
+		cycleAllocations += opcode == LoweringOpcode.ALLOCATE ? 1 : 0;
+		cycleFrees += opcode == LoweringOpcode.FREE ? 1 : 0;
+	}
+	assert(cycleAllocations == 4);
+	assert(cycleFrees == 2);
+	assert(destroyAdjacentIndirectCalls == 1);
+	assert(cycleIndirectCalls == 2);
+	assert(lifecycleWithinCalls == 0);
+	assert(cycleInterfaceCalls == 1);
+	CampWirLoweringResult emitted = emitCampWir(fragment);
+	assert(emitted.succeeded());
+	CampWirModule* module = emitted.getModule() finally delete;
+	assert(module.getImageByteCount() != 0);
+	Wstn::WirTarget runtimeTarget = Wstn::makeWirFlat64Target();
+	Wstn::WirRuntimeOptions runtimeOptions = Wstn::createWirRuntimeOptions(
+		(uint)module.getEntryFunction(), 16);
+	Wstn::WirRuntimeResult executed = Wstn::runWirImage(module.getImage(),
+		runtimeTarget, runtimeOptions);
+	assert(executed.succeeded() && executed.getReturnValue() == 43);
+}
+
+@test
+void wirPreservesRetainedAllocatorLifecycleShape(
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	const char[] source = "interface IRetained { IRetained(within allocator); ~IRetained(); } sealed class RetainedClass: IRetained { RetainedClass(within allocator) {} ~RetainedClass() {} } int cycle<T: implements IRetained>(within allocator, sizeof(T), vtableof(T: IRetained)) { T* value = stackalloc T(); delete value; return 43; } int main(within allocator) { return cycle<RetainedClass>(); }";
+	SyntaxTreeCreateResult parsed = parse(source);
+	assert(parsed.succeeded() && parsed.tree.getDiagnosticCount() == 0);
+	SyntaxTree* tree = parsed.tree finally delete;
+	fixed SymbolIndexInput[1] inputs = [ { (DocumentId)800,
+		"src/generic_retained_lifecycle_wir.camp", tree } ];
+	SymbolIndexBuildResult indexed = SymbolIndex.build(inputs[..]);
+	assert(indexed.succeeded());
+	SymbolIndex* symbols = indexed.index finally delete;
+	TargetCatalogCreateResult catalogResult = TargetCatalog.begin(default);
+	assert(catalogResult.succeeded());
+	TargetCatalog* catalog = catalogResult.getCatalog() finally delete;
+	ResolvedTargetCreateResult targetResult = catalog.resolveTarget("windows-x64", default);
+	assert(targetResult.succeeded());
+	ResolvedTarget* target = targetResult.getTarget() finally delete;
+	SemanticTypeSystem* types = SemanticTypeSystem.begin() finally delete;
+	assert(bindSemanticTypes(types, inputs[..], symbols, target).succeeded());
+	SemanticSignatureSet* signatures = SemanticSignatureSet.begin() finally delete;
+	assert(bindSemanticSignatures(signatures, types, inputs[..], symbols, target).succeeded());
+	AbiExpansionBuildResult expanded = buildAbiExpansion(signatures, types, inputs[..], symbols);
+	assert(expanded.succeeded());
+	AbiExpansion* expansion = expanded.expansion finally delete;
+	SemanticBodyAnalysis* analysis = SemanticBodyAnalysis.begin() finally delete;
+	SemanticLoweringResult lowered = lowerSemanticScalarBody(analysis, types, signatures,
+		inputs[..], symbols, wirFindSignature(signatures, "main"), target, expansion: expansion);
+	assert(lowered.succeeded());
+	LoweringFragment* fragment = lowered.getFragment() finally delete;
+	uint constructorCalls = 0;
+	uint destructorCalls = 0;
+	uint indirectCalls = 0;
+	for (uint instructionIndex = 0; instructionIndex < fragment.getInstructionCount();
+		instructionIndex++)
+	{
+		LoweringInstructionDescriptor instruction = fragment.getInstruction(instructionIndex);
+		if (instruction.getOpcode() != LoweringOpcode.CALL_INDIRECT)
+			continue;
+		indirectCalls++;
+		bool followedByDestroy = instructionIndex + 1 < fragment.getInstructionCount()
+			&& fragment.getInstruction(instructionIndex + 1).getOpcode()
+				== LoweringOpcode.DESTROY;
+		constructorCalls += !followedByDestroy && instruction.getOperandCount() == 3 ? 1 : 0;
+		destructorCalls += followedByDestroy && instruction.getOperandCount() == 2 ? 1 : 0;
+	}
+	assert(indirectCalls == 2 && constructorCalls == 1 && destructorCalls == 1);
+	CampWirLoweringResult emitted = emitCampWir(fragment);
+	assert(emitted.succeeded());
+	CampWirModule* module = emitted.getModule() finally delete;
+	assert(module.getImageByteCount() != 0);
+}
+
+@test
+void wirPreservesWithinAllocatorLifecycleShapeForStructAndSealedClass(
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	const char[] source = "interface IManaged { IManaged(within allocator); ~IManaged(within allocator); } sealed class ManagedClass: IManaged { ManagedClass(within allocator) {} ~ManagedClass(within allocator) {} } struct ManagedStruct: IManaged { ManagedStruct(within allocator) {} ~ManagedStruct(within allocator) {} } int cycle<T: implements IManaged>(within allocator, sizeof(T), vtableof(T: IManaged)) { T* value = stackalloc T(); delete value; return 21; } int main(within allocator) { return cycle<ManagedClass>() + cycle<ManagedStruct>() + 1; }";
+	SyntaxTreeCreateResult parsed = parse(source);
+	assert(parsed.succeeded() && parsed.tree.getDiagnosticCount() == 0);
+	SyntaxTree* tree = parsed.tree finally delete;
+	fixed SymbolIndexInput[1] inputs = [ { (DocumentId)801,
+		"src/generic_within_lifecycle_wir.camp", tree } ];
+	SymbolIndexBuildResult indexed = SymbolIndex.build(inputs[..]);
+	assert(indexed.succeeded());
+	SymbolIndex* symbols = indexed.index finally delete;
+	TargetCatalogCreateResult catalogResult = TargetCatalog.begin(default);
+	assert(catalogResult.succeeded());
+	TargetCatalog* catalog = catalogResult.getCatalog() finally delete;
+	ResolvedTargetCreateResult targetResult = catalog.resolveHostTarget();
+	assert(targetResult.succeeded());
+	ResolvedTarget* target = targetResult.getTarget() finally delete;
+	SemanticTypeSystem* types = SemanticTypeSystem.begin() finally delete;
+	assert(bindSemanticTypes(types, inputs[..], symbols, target).succeeded());
+	SemanticSignatureSet* signatures = SemanticSignatureSet.begin() finally delete;
+	assert(bindSemanticSignatures(signatures, types, inputs[..], symbols, target).succeeded());
+	AbiExpansionBuildResult expanded = buildAbiExpansion(signatures, types, inputs[..], symbols);
+	assert(expanded.succeeded());
+	AbiExpansion* expansion = expanded.expansion finally delete;
+	SemanticBodyAnalysis* analysis = SemanticBodyAnalysis.begin() finally delete;
+	SemanticLoweringResult lowered = lowerSemanticScalarBody(analysis, types, signatures,
+		inputs[..], symbols, wirFindSignature(signatures, "main"), target, expansion: expansion);
+	assert(lowered.succeeded());
+	LoweringFragment* fragment = lowered.getFragment() finally delete;
+	uint indirectCalls = 0;
+	uint withinCalls = 0;
+	uint destructorCalls = 0;
+	for (uint instructionIndex = 0; instructionIndex < fragment.getInstructionCount();
+		instructionIndex++)
+	{
+		LoweringInstructionDescriptor instruction = fragment.getInstruction(instructionIndex);
+		if (instruction.getOpcode() != LoweringOpcode.CALL_INDIRECT)
+			continue;
+		indirectCalls++;
+		withinCalls += instruction.getOperandCount() == 3 ? 1 : 0;
+		destructorCalls += instructionIndex + 1 < fragment.getInstructionCount()
+			&& fragment.getInstruction(instructionIndex + 1).getOpcode()
+				== LoweringOpcode.DESTROY ? 1 : 0;
+	}
+	assert(indirectCalls == 2 && withinCalls == 2 && destructorCalls == 1);
+	CampWirLoweringResult emitted = emitCampWir(fragment);
+	assert(emitted.succeeded());
+	CampWirModule* module = emitted.getModule() finally delete;
+	assert(module.getImageByteCount() != 0);
+}
+
+@test
 void wirEmissionRetainsExternAsNativeImport(within Allocator* allocator, thrown Assertion*)
 {
 	const char[] source = "@import(\"math\") @symbol(\"native_abs\") extern _cdecl int absolute(int value); int main() { return absolute(-7); }";
