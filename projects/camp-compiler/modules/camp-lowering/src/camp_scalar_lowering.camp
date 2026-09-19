@@ -41,6 +41,8 @@ struct ScalarBodyState
 	LoweringValueId[] values;
 	LoweringValueId[] arrayLengths;
 	LoweringValueId[] ownedAllocations;
+	LoweringLocalId returnLengthParameter;
+	LoweringValueId returnLengthAddress;
 	fixed LoweringValueId[32] capabilityValues;
 	fixed SemanticTypeId[32] capabilityTypes;
 	fixed SemanticTypeId[32] capabilityInterfaceTypes;
@@ -482,6 +484,10 @@ bool scalarLowerExpandedWrapper(ScalarLoweringState* state,
 		return true;
 	}
 	fixed LoweringValueId[128] parameters = default;
+	// Keep the second physical carrier alongside its logical source parameter.
+	// Generated create wrappers forward to the source constructor below, so they
+	// must preserve an ordinary array view rather than silently dropping length.
+	fixed LoweringValueId[128] parameterLengths = default;
 	if (signature.getParameterCount() > parameters.length)
 	{
 		scalarFail(state, CAPACITY_EXCEEDED, body);
@@ -517,7 +523,8 @@ bool scalarLowerExpandedWrapper(ScalarLoweringState* state,
 		}
 		state.builder.setInstructionResult(instruction, value);
 		parameters[parameterIndex] = value;
-		if (scalarIsOrdinaryArray(state, parameter.getType()))
+		if (scalarExpandedWrapperParameterIsOrdinaryArray(state, signature, sourceBody,
+			parameterIndex))
 		{
 			SemanticTypeId lengthType = scalarArrayLengthType(state);
 			LoweringScalarType lengthScalar = default;
@@ -544,6 +551,7 @@ bool scalarLowerExpandedWrapper(ScalarLoweringState* state,
 				return true;
 			}
 			state.builder.setInstructionResult(lengthInstruction, length);
+			parameterLengths[parameterIndex] = length;
 		}
 	}
 	SemanticTypeId storageType = state.types.findBySymbol(signature.getOwner());
@@ -659,11 +667,22 @@ bool scalarLowerExpandedWrapper(ScalarLoweringState* state,
 			LoweringOperandId first = state.builder.appendOperand(LoweringOperandKind.SYMBOL,
 				(uint)contract.getSourceOrigin());
 			state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)allocation);
+			uint constructionOperandCount = 2;
 			for (uint parameterIndex = 0; parameterIndex < signature.getParameterCount(); parameterIndex++)
+			{
 				state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)parameters[parameterIndex]);
+				if (scalarExpandedWrapperParameterIsOrdinaryArray(state, signature,
+					sourceBody, parameterIndex))
+				{
+					state.builder.appendOperand(LoweringOperandKind.VALUE,
+						(uint)parameterLengths[parameterIndex]);
+					constructionOperandCount++;
+				}
+				constructionOperandCount++;
+			}
 			LoweringInstructionId construction = state.builder.appendInstruction(block,
 				LoweringOpcode.CONSTRUCT, LoweringOperationKind.NONE, (LoweringValueId)0,
-				first, signature.getParameterCount() + 2, origin);
+				first, constructionOperandCount, origin);
 			LoweringValueId constructed = state.builder.appendValue(resultType, resultScalar,
 				LoweringValueCategory.OBJECT, construction, origin);
 			if ((uint)first == 0 || (uint)construction == 0 || (uint)constructed == 0)
@@ -706,6 +725,36 @@ bool scalarLowerExpandedWrapper(ScalarLoweringState* state,
 		within (state.allocator)
 			lowerScalarDemand(state, sourceBody, LoweringDemandKind.DECLARED_DEPENDENCY, body);
 	return true;
+}
+
+bool scalarExpandedWrapperParameterIsOrdinaryArray(ScalarLoweringState* state,
+	SemanticSignatureDescriptor wrapper, SemanticSignatureId sourceBody,
+	uint parameterIndex)
+{
+	if (state == null || parameterIndex >= wrapper.getParameterCount())
+		return false;
+	SemanticParameterDescriptor parameter = state.signatures.getParameter(wrapper.getId(),
+		parameterIndex);
+	SemanticSignatureDescriptor source = sourceBody.isNone() ? default
+		: state.signatures.getSignature(sourceBody);
+	// An ABI-expanded façade can retain the logical array type on its elements
+	// component. The differing physical arity is the authoritative signal that
+	// the companion length already has its own parameter and must not be split a
+	// second time.
+	if (!sourceBody.isNone()
+		&& wrapper.getParameterCount() != source.getParameterCount())
+		return false;
+	if (scalarIsOrdinaryArray(state, parameter.getType()))
+		return true;
+	// Declaration expansion may already expose the two physical parameter
+	// components. In that case each physical component is forwarded as-is. Only
+	// a one-for-one generated façade over the authored signature needs local
+	// array re-expansion here.
+	if (sourceBody.isNone())
+		return false;
+	return parameterIndex < source.getParameterCount()
+		&& scalarIsOrdinaryArray(state,
+			state.signatures.getParameter(source.getId(), parameterIndex).getType());
 }
 
 SymbolId scalarExpansionHelperSymbol(ScalarLoweringState* state, SymbolId owner,
@@ -803,7 +852,7 @@ void lowerScalarBody(ScalarBodyState* state)
 			return;
 		}
 	}
-	// Lowering-local ordinals are physical callable positions.  Source identity
+	// Lowering-local ordinals are physical callable positions. Source identity
 	// remains in the semantic signature and ABI expansion component mapping.
 	uint parameterOrdinal = 0;
 	for (uint localIndex = 0; localIndex < state.executable.getLocalCount(); localIndex++)
@@ -845,6 +894,12 @@ void lowerScalarBody(ScalarBodyState* state)
 					local.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
 				return;
 			}
+			// An `out T[]` receives addresses for both physical components.  The
+			// elements carrier is already pointer-shaped; the sibling length carrier
+			// must likewise be a pointer rather than a by-value `nuint`.
+			if (local.isParameter() && scalarParameterHasFlag(state, local,
+				SemanticParameterFlags.OUT))
+				lengthScalar = scalarTargetPointer(state.shared, LoweringScalarKind.POINTER);
 			state.arrayLengthLocals[localIndex] = state.shared.builder.appendLocal(state.body,
 				lengthType, lengthScalar, (SymbolId)0, category, origin,
 				local.isParameter() ? parameterOrdinal++ : localIndex);
@@ -864,6 +919,9 @@ void lowerScalarBody(ScalarBodyState* state)
 		}
 	}
 	scalarSeedCapabilityParameters(state);
+	if (state.shared.failed)
+		return;
+	scalarSeedArrayReturnLengthParameter(state);
 	if (state.shared.failed)
 		return;
 	scalarPersistConstructorCapabilities(state, state.statementBlocks[0]);
@@ -938,6 +996,86 @@ void scalarSeedCapabilityParameters(ScalarBodyState* state)
 		state.capabilityInterfaceTypes[index] = kind == SemanticParameterKind.VTABLEOF
 			? parameter.getCapabilityType() : (SemanticTypeId)0;
 	}
+}
+
+bool scalarSignatureReturnsOrdinaryArray(ScalarLoweringState* state,
+	SemanticSignatureDescriptor signature)
+{
+	if (state == null || ((uint)signature.getFlags()
+		& (uint)SemanticCallableFlags.PREP_RESULT) != 0)
+		return false;
+	if (scalarIsOrdinaryArray(state, signature.getResultType()))
+		return true;
+	// A function address can select the declaration-expansion façade whose
+	// scalar result is already its elements pointer.  Recover the authored
+	// signature before deciding whether the private length-result carrier is
+	// required, otherwise an indirect call targets a two-parameter façade while
+	// its callsite correctly supplies the third result address.
+	SymbolDescriptor symbol = scalarFindSymbol(state, signature.getSymbol());
+	SymbolDeclarationContract contract = symbol.getContract();
+	if (contract.getOrigin() != SymbolOriginKind.DECLARATION_EXPANSION)
+		return false;
+	SemanticSignatureId source = state.signatures.findBySymbol(contract.getSourceOrigin());
+	return !source.isNone() && scalarIsOrdinaryArray(state,
+		state.signatures.getSignature(source).getResultType());
+}
+
+bool scalarValueReturnsOrdinaryArray(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value)
+{
+	if (state == null)
+		return false;
+	if (scalarIsOrdinaryArray(state.shared, value.getType()))
+		return true;
+	return !value.getSelectedSignature().isNone()
+		&& scalarSignatureReturnsOrdinaryArray(state.shared,
+			state.shared.signatures.getSignature(value.getSelectedSignature()));
+}
+
+// WIR has one scalar return register. Keep the pointer in that established
+// return channel and carry an ordinary view's companion length through a
+// lowering-private trailing address parameter. The public semantic signature
+// and ABI result components remain the one logical array result.
+void scalarSeedArrayReturnLengthParameter(ScalarBodyState* state)
+{
+	if (state == null) return;
+	SemanticSignatureDescriptor signature = state.shared.signatures.getSignature(
+		state.executable.getOwner());
+	if (!scalarSignatureReturnsOrdinaryArray(state.shared, signature))
+		return;
+	SemanticTypeId lengthType = scalarArrayLengthType(state.shared);
+	LoweringScalarType pointer = scalarTargetPointer(state.shared, LoweringScalarKind.POINTER);
+	if (lengthType.isNone() || pointer.getKind() == LoweringScalarKind.NONE)
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()),
+			LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return;
+	}
+	uint ordinal = 0;
+	for (uint localIndex = 0; localIndex < state.shared.builder.getLocalCount(); localIndex++)
+	{
+		LoweringLocalDescriptor local = state.shared.builder.getLocal(localIndex);
+		if (local.getBody() == state.body && local.getCategory()
+			== LoweringValueCategory.PARAMETER && local.getOrdinal() >= ordinal)
+			ordinal = local.getOrdinal() + 1;
+	}
+	state.returnLengthParameter = state.shared.builder.appendLocal(state.body, lengthType,
+		pointer, (SymbolId)0, LoweringValueCategory.PARAMETER, state.rootOrigin, ordinal);
+	LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)state.returnLengthParameter);
+	LoweringInstructionId instruction = state.shared.builder.appendInstruction(
+		state.statementBlocks[0], LoweringOpcode.PARAMETER, LoweringOperationKind.NONE,
+		(LoweringValueId)0, operand, 1, state.rootOrigin);
+	state.returnLengthAddress = state.shared.builder.appendValue(lengthType, pointer,
+		LoweringValueCategory.ADDRESS, instruction, state.rootOrigin);
+	if ((uint)state.returnLengthParameter == 0 || (uint)operand == 0
+		|| (uint)instruction == 0 || (uint)state.returnLengthAddress == 0)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return;
+	}
+	state.shared.builder.setInstructionResult(instruction, state.returnLengthAddress);
 }
 
 void scalarPersistConstructorCapabilities(ScalarBodyState* state, LoweringBlockId block)
@@ -1477,6 +1615,27 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 	{
 		LoweringValueId value = scalarLowerValue(state, statement.getValue(), block);
 		if ((uint)value == 0 && !statement.getValue().isNone()) return;
+		SemanticSignatureDescriptor signature = state.shared.signatures.getSignature(
+			state.executable.getOwner());
+		if (!statement.getValue().isNone()
+			&& scalarSignatureReturnsOrdinaryArray(state.shared, signature))
+		{
+			LoweringValueId length = scalarArrayValueLength(state, statement.getValue(), block);
+			if ((uint)length == 0 || (uint)state.returnLengthAddress == 0)
+			{
+				scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+				return;
+			}
+			LoweringOperandId lengthStore = state.shared.builder.appendOperand(
+				LoweringOperandKind.VALUE, (uint)state.returnLengthAddress);
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)length);
+			scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, lengthStore, 2);
+			if (state.shared.failed) return;
+			// Returning a locally-owned view transfers its element allocation to the
+			// caller.  Do this before the ordinary return cleanup so a branch return
+			// cannot free the very pointer it is about to expose.
+			scalarTransferReturnedArrayOwnership(state, statement.getValue());
+		}
 		scalarReleaseOwnedLocals(state, block, origin);
 		if (state.shared.failed) return;
 		LoweringOperandId operand = (uint)value == 0 ? (LoweringOperandId)0
@@ -2005,6 +2164,42 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 		SemanticTypeId assignedLocalType = (uint)local == 0 ? (SemanticTypeId)0
 			: scalarBodyType(state, assignedLocal.getType());
 		if ((uint)local != 0 && assignedLocal.isParameter()
+			&& scalarIsOrdinaryArray(state.shared, assignedLocalType)
+			&& scalarParameterHasFlag(state, assignedLocal, SemanticParameterFlags.OUT))
+		{
+			LoweringValueId destination = scalarLowerValue(state, target, block);
+			LoweringLocalId lengthLocal = scalarArrayLengthLocal(state, value.getLocal());
+			LoweringOperandId lengthLocalOperand = state.shared.builder.appendOperand(
+				LoweringOperandKind.LOCAL, (uint)lengthLocal);
+			LoweringInstructionId lengthLoad = state.shared.builder.appendInstruction(block,
+				LoweringOpcode.LOAD, LoweringOperationKind.NONE, (LoweringValueId)0,
+				lengthLocalOperand, 1, origin);
+			LoweringValueId lengthDestination = state.shared.builder.appendValue(
+				scalarArrayLengthType(state.shared),
+				scalarTargetPointer(state.shared, LoweringScalarKind.POINTER),
+				LoweringValueCategory.ADDRESS, lengthLoad, origin);
+			LoweringValueId length = scalarArrayValueLength(state, source, block);
+			if ((uint)destination == 0 || (uint)lengthLocal == 0
+				|| (uint)lengthLocalOperand == 0 || (uint)lengthLoad == 0
+				|| (uint)lengthDestination == 0 || (uint)length == 0)
+			{
+				scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+				return (LoweringValueId)0;
+			}
+			state.shared.builder.setInstructionResult(lengthLoad, lengthDestination);
+			LoweringOperandId elementsStore = state.shared.builder.appendOperand(
+				LoweringOperandKind.VALUE, (uint)destination);
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)assigned);
+			scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, elementsStore, 2);
+			LoweringOperandId lengthStore = state.shared.builder.appendOperand(
+				LoweringOperandKind.VALUE, (uint)lengthDestination);
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)length);
+			scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, lengthStore, 2);
+			state.values[index] = assigned;
+			state.arrayLengths[index] = length;
+			return assigned;
+		}
+		if ((uint)local != 0 && assignedLocal.isParameter()
 			&& scalarIsErasedGenericType(state.shared, assignedLocalType)
 			&& scalarParameterHasFlag(state, assignedLocal, SemanticParameterFlags.OUT))
 		{
@@ -2144,8 +2339,12 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 			INVALID_REFERENCE, state.executable.getOwner()); return (LoweringValueId)0; }
 		SemanticSignatureDescriptor selected = state.shared.signatures.getSignature(
 			value.getSelectedSignature());
+		bool externResult = scalarSelectedCallIsExtern(state, value);
+		bool arrayResult = !externResult && scalarSignatureReturnsOrdinaryArray(
+			state.shared, selected);
 		fixed LoweringValueId[128] arguments = default;
 		uint argumentCount = 0;
+		LoweringLocalId resultLengthLocal = (LoweringLocalId)0;
 			for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
 			{
 				SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
@@ -2173,6 +2372,9 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 			arguments[..], argumentCount);
 		if (state.shared.failed)
 			return (LoweringValueId)0;
+		if (arrayResult && !scalarAppendArrayResultLengthAddress(state, block, origin,
+			arguments[..], &argumentCount, out resultLengthLocal))
+			return (LoweringValueId)0;
 		LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
 			(uint)selectedSymbol);
 		for (uint argumentIndex = 0; argumentIndex < argumentCount; argumentIndex++)
@@ -2184,7 +2386,7 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 			scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
 			return (LoweringValueId)0;
 		}
-		bool externCall = scalarSelectedCallIsExtern(state, value);
+		bool externCall = externResult;
 		CallSpecResult callSpec = value.getSelectedCallSpec();
 		LoweringOpcode callOpcode = externCall ? LoweringOpcode.CALL_EXTERN
 			: LoweringOpcode.CALL_DIRECT;
@@ -2203,20 +2405,48 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 		if (externCall && (uint)result != 0)
 			scalarAttachNativeImport(state, state.shared.builder.getValue((uint)result - 1).getDefinition(),
 				selectedSymbol, value.getSelectedSignature(), callSpec);
+		if ((uint)result != 0 && arrayResult)
+		{
+			state.arrayLengths[index] = scalarLoadArrayResultLength(state, block, origin,
+				resultLengthLocal);
+			if ((uint)state.arrayLengths[index] == 0 || state.shared.failed)
+				return (LoweringValueId)0;
+		}
 		return result;
 	}
 	if (value.getKind() == SemanticExecutableValueKind.INDIRECT_CALL)
 	{
 		if (scalarIndirectCallUsesContext(state, value))
 			return scalarLowerCallableCall(state, value, block, origin, index);
+		bool arrayResult = scalarValueReturnsOrdinaryArray(state, value);
+		LoweringLocalId resultLengthLocal = (LoweringLocalId)0;
+		LoweringValueId resultLengthAddress = arrayResult
+			? scalarCreateArrayResultLengthAddress(state, block, origin, out resultLengthLocal)
+			: (LoweringValueId)0;
+		if (arrayResult && ((uint)resultLengthAddress == 0 || state.shared.failed))
+			return (LoweringValueId)0;
 		uint operandCount = 0;
 		LoweringOperandId first = scalarEmitCallOperands(state, value, block, true, true,
 			&operandCount);
 		if (state.shared.failed)
 			return (LoweringValueId)0;
-		return scalarEmitValue(state, block, LoweringOpcode.CALL_INDIRECT,
+		if (arrayResult)
+		{
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+				(uint)resultLengthAddress);
+			operandCount++;
+		}
+		LoweringValueId result = scalarEmitValue(state, block, LoweringOpcode.CALL_INDIRECT,
 			LoweringOperationKind.NONE, value.getType(), LoweringValueCategory.CALL_RESULT,
 			origin, first, operandCount, index);
+		if ((uint)result != 0 && arrayResult)
+		{
+			state.arrayLengths[index] = scalarLoadArrayResultLength(state, block, origin,
+				resultLengthLocal);
+			if ((uint)state.arrayLengths[index] == 0 || state.shared.failed)
+				return (LoweringValueId)0;
+		}
+		return result;
 	}
 		if (value.getKind() == SemanticExecutableValueKind.FIELD_ACCESS
 		|| value.getKind() == SemanticExecutableValueKind.ELEMENT_ACCESS
@@ -2302,6 +2532,8 @@ LoweringValueId scalarLowerConstruction(
 	{
 		fixed LoweringValueId[128] arguments = default;
 		uint argumentCount = 0;
+		SemanticSignatureDescriptor selectedSignature = state.shared.signatures.getSignature(
+			value.getSelectedSignature());
 		if (value.getArgumentCount() > arguments.length)
 		{
 			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
@@ -2312,10 +2544,10 @@ LoweringValueId scalarLowerConstruction(
 		{
 			SemanticExecutableArgumentDescriptor argument = state.executable.getArgument(argumentIndex);
 			if (argument.getCall() != value.getId()) continue;
-			arguments[argumentCount++] = scalarLowerValue(state, argument.getValue(), block);
+			if (!scalarAppendExpandedConstructionArgument(state, value, selectedSignature,
+				argument, block, origin, arguments[..], &argumentCount))
+				return (LoweringValueId)0;
 		}
-		SemanticSignatureDescriptor selectedSignature = state.shared.signatures.getSignature(
-			value.getSelectedSignature());
 		argumentCount = scalarAppendCallCapabilities(state, value, selectedSignature, block,
 			arguments[..], argumentCount);
 		if (state.shared.failed)
@@ -2471,9 +2703,10 @@ LoweringValueId scalarLowerConstruction(
 	{
 		SemanticExecutableArgumentDescriptor argument = state.executable.getArgument(argumentIndex);
 		if (argument.getCall() != value.getId()) continue;
-		arguments[argumentCount++] = scalarLowerConstructionArgument(state, value,
+		if (!scalarAppendExpandedConstructionArgument(state, value,
 			state.shared.signatures.getSignature(value.getSelectedSignature()), argument,
-			block, origin);
+			block, origin, arguments[..], &argumentCount))
+			return (LoweringValueId)0;
 	}
 	SemanticSignatureDescriptor selectedSignature = state.shared.signatures.getSignature(
 		value.getSelectedSignature());
@@ -2651,18 +2884,28 @@ LoweringValueId scalarLowerPreparedCall(
 	{
 		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
 		if (operand.getOwner() == value.getId())
-			captured[capturedCount++] = scalarLowerValue(state, operand.getValue(), block);
+			if (!scalarAppendExpandedValue(state, operand.getValue(), block,
+				captured[..], &capturedCount))
+				return (LoweringValueId)0;
 	}
 	for (uint argumentIndex = 0; argumentIndex < state.executable.getArgumentCount(); argumentIndex++)
 	{
 		SemanticExecutableArgumentDescriptor argument = state.executable.getArgument(argumentIndex);
 		if (argument.getCall() == value.getId())
-			captured[capturedCount++] = scalarLowerValue(state, argument.getValue(), block);
+			if (!scalarAppendExpandedValue(state, argument.getValue(), block,
+				captured[..], &capturedCount))
+				return (LoweringValueId)0;
 	}
 	LoweringValueId defaultBuffer = scalarEmitUnmappedValue(state, block,
 		LoweringOpcode.CONSTANT, prepType, LoweringValueCategory.DEFAULT_VALUE, origin,
 		(LoweringOperandId)0, 0);
-	if ((uint)defaultBuffer == 0 || state.shared.failed)
+	bool prepIsArray = scalarIsOrdinaryArray(state.shared, prepType);
+	LoweringValueId defaultBufferLength = prepIsArray
+		? scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT, countType,
+			LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0)
+		: (LoweringValueId)0;
+	if ((uint)defaultBuffer == 0 || (prepIsArray && (uint)defaultBufferLength == 0)
+		|| state.shared.failed)
 		return (LoweringValueId)0;
 	LoweringOperandId sizingFirst = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
 		(uint)selected);
@@ -2670,9 +2913,13 @@ LoweringValueId scalarLowerPreparedCall(
 		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
 			(uint)captured[sizingIndex]);
 	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)defaultBuffer);
+	if (prepIsArray)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)defaultBufferLength);
 	LoweringInstructionId sizing = state.shared.builder.appendInstruction(block,
 		LoweringOpcode.CALL_DIRECT, LoweringOperationKind.NONE, (LoweringValueId)0,
-		sizingFirst, capturedCount + 2, origin, LoweringInstructionFlags.SUPPORTED,
+		sizingFirst, capturedCount + 2 + (prepIsArray ? 1 : 0), origin,
+		LoweringInstructionFlags.SUPPORTED,
 		value.getSelectedCallSpec().runtimePlanKey);
 	LoweringValueId required = sizing == (LoweringInstructionId)0 ? (LoweringValueId)0
 		: state.shared.builder.appendValue(countType, requiredScalar,
@@ -2694,8 +2941,11 @@ LoweringValueId scalarLowerPreparedCall(
 		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
 			(uint)captured[writeIndex]);
 	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)storage);
+	if (prepIsArray)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)required);
 	if ((uint)state.shared.builder.appendInstruction(block, LoweringOpcode.CALL_DIRECT,
-		LoweringOperationKind.NONE, (LoweringValueId)0, writeFirst, capturedCount + 2,
+		LoweringOperationKind.NONE, (LoweringValueId)0, writeFirst,
+		capturedCount + 2 + (prepIsArray ? 1 : 0),
 		origin, LoweringInstructionFlags.SUPPORTED,
 		value.getSelectedCallSpec().runtimePlanKey) == 0)
 	{
@@ -2703,6 +2953,8 @@ LoweringValueId scalarLowerPreparedCall(
 		return (LoweringValueId)0;
 	}
 	state.values[semanticIndex] = storage;
+	if (scalarIsOrdinaryArray(state.shared, value.getType()))
+		state.arrayLengths[semanticIndex] = required;
 	return storage;
 }
 
@@ -2761,6 +3013,34 @@ void scalarReleaseOwnedLocals(ScalarBodyState* state, LoweringBlockId block,
 		state.ownedAllocations[localIndex] = (LoweringValueId)0;
 		if (state.shared.failed)
 			return;
+	}
+}
+
+void scalarTransferReturnedArrayOwnership(ScalarBodyState* state,
+	SemanticExecutableValueId returned)
+{
+	if (state == null || returned.isNone())
+		return;
+	// A representation-preserving conversion may sit between the return and a
+	// local load. Follow only that transparent path; arbitrary expressions own
+	// no source local to transfer at this layer.
+	for (uint depth = 0; depth < state.executable.getValueCount() && !returned.isNone(); depth++)
+	{
+		uint valueIndex = (uint)returned - 1;
+		if (valueIndex >= state.executable.getValueCount())
+			return;
+		SemanticExecutableValueDescriptor value = state.executable.getValue(valueIndex);
+		if (value.getKind() == SemanticExecutableValueKind.LOAD)
+		{
+			SemanticExecutableLocalId local = value.getLocal();
+			uint localIndex = (uint)local - 1;
+			if (!local.isNone() && localIndex < state.ownedAllocations.length)
+				state.ownedAllocations[localIndex] = (LoweringValueId)0;
+			return;
+		}
+		if (value.getKind() != SemanticExecutableValueKind.CONVERSION)
+			return;
+		returned = scalarFirstSemanticOperand(state.executable, value.getId());
 	}
 }
 
@@ -3056,6 +3336,84 @@ bool scalarAppendExpandedValue(ScalarBodyState* state, SemanticExecutableValueId
 	return true;
 }
 
+bool scalarAppendOutArrayArgument(ScalarBodyState* state,
+	SemanticExecutableValueId value, LoweringBlockId block, LoweringOriginId origin,
+	LoweringValueId[] destination, uint* count)
+{
+	if (state == null || count == null || *count + 1 >= destination.length
+		|| value.isNone() || (uint)value > state.executable.getValueCount())
+		return false;
+	SemanticExecutableValueDescriptor source = state.executable.getValue((uint)value - 1);
+	if (source.getKind() != SemanticExecutableValueKind.LOAD)
+		return false;
+	LoweringLocalId elementsLocal = scalarLocal(state, source.getLocal());
+	LoweringLocalId lengthLocal = scalarArrayLengthLocal(state, source.getLocal());
+	if ((uint)elementsLocal == 0 || (uint)lengthLocal == 0)
+		return false;
+	LoweringOperandId elementsOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)elementsLocal);
+	LoweringInstructionId elementsInstruction = state.shared.builder.appendInstruction(block,
+		LoweringOpcode.ADDRESS_OF, LoweringOperationKind.NONE, (LoweringValueId)0,
+		elementsOperand, 1, origin);
+	LoweringValueId elementsAddress = state.shared.builder.appendValue(source.getType(),
+		scalarTargetPointer(state.shared, LoweringScalarKind.POINTER),
+		LoweringValueCategory.ADDRESS, elementsInstruction, origin);
+	SemanticTypeId lengthType = scalarArrayLengthType(state.shared);
+	LoweringOperandId lengthOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)lengthLocal);
+	LoweringInstructionId lengthInstruction = state.shared.builder.appendInstruction(block,
+		LoweringOpcode.ADDRESS_OF, LoweringOperationKind.NONE, (LoweringValueId)0,
+		lengthOperand, 1, origin);
+	LoweringValueId lengthAddress = state.shared.builder.appendValue(lengthType,
+		scalarTargetPointer(state.shared, LoweringScalarKind.POINTER),
+		LoweringValueCategory.ADDRESS, lengthInstruction, origin);
+	if ((uint)elementsOperand == 0 || (uint)elementsInstruction == 0
+		|| (uint)elementsAddress == 0 || (uint)lengthOperand == 0
+		|| (uint)lengthInstruction == 0 || (uint)lengthAddress == 0)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return false;
+	}
+	state.shared.builder.setInstructionResult(elementsInstruction, elementsAddress);
+	state.shared.builder.setInstructionResult(lengthInstruction, lengthAddress);
+	destination[(*count)++] = elementsAddress;
+	destination[(*count)++] = lengthAddress;
+	return true;
+}
+
+bool scalarAppendExpandedConstructionArgument(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor construction, SemanticSignatureDescriptor selected,
+	SemanticExecutableArgumentDescriptor argument, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId[] destination, uint* count)
+{
+	if (state == null || count == null || *count >= destination.length)
+		return false;
+	LoweringValueId primary = scalarLowerConstructionArgument(state, construction,
+		selected, argument, block, origin);
+	if ((uint)primary == 0 || state.shared.failed)
+		return false;
+	destination[(*count)++] = primary;
+	SemanticExecutableValueDescriptor source = state.executable.getValue(
+		(uint)argument.getValue() - 1);
+	bool ordinaryArray = scalarIsOrdinaryArray(state.shared, source.getType());
+	if (!ordinaryArray && argument.getOrdinal() < selected.getParameterCount())
+		ordinaryArray = scalarIsOrdinaryArray(state.shared,
+			state.shared.signatures.getParameter(selected.getId(),
+				argument.getOrdinal()).getType());
+	if (!ordinaryArray)
+		return true;
+	if (*count >= destination.length)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return false;
+	}
+	LoweringValueId length = scalarArrayValueLength(state, argument.getValue(), block);
+	if ((uint)length == 0 || state.shared.failed)
+		return false;
+	destination[(*count)++] = length;
+	return true;
+}
+
 bool scalarAppendExpandedCallArgument(ScalarBodyState* state,
 	SemanticExecutableValueDescriptor call, SemanticSignatureDescriptor selected,
 	SemanticExecutableArgumentDescriptor argument, LoweringBlockId block,
@@ -3063,6 +3421,15 @@ bool scalarAppendExpandedCallArgument(ScalarBodyState* state,
 {
 	if (state == null || count == null || *count >= destination.length)
 		return false;
+	if (argument.getOrdinal() < selected.getParameterCount())
+	{
+		SemanticParameterDescriptor parameter = state.shared.signatures.getParameter(
+			selected.getId(), argument.getOrdinal());
+		if (scalarIsOrdinaryArray(state.shared, parameter.getType())
+			&& ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.OUT) != 0)
+			return scalarAppendOutArrayArgument(state, argument.getValue(), block, origin,
+				destination, count);
+	}
 	LoweringValueId primary = scalarLowerCallArgument(state, call, selected, argument,
 		block, origin);
 	if ((uint)primary == 0 || state.shared.failed)
@@ -3082,6 +3449,63 @@ bool scalarAppendExpandedCallArgument(ScalarBodyState* state,
 		return false;
 	destination[(*count)++] = length;
 	return true;
+}
+
+bool scalarAppendArrayResultLengthAddress(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId[] destination, uint* count,
+	out LoweringLocalId local)
+{
+	local = (LoweringLocalId)0;
+	if (state == null || count == null || *count >= destination.length)
+		return false;
+	LoweringValueId address = scalarCreateArrayResultLengthAddress(state, block, origin,
+		out local);
+	if ((uint)address == 0)
+		return false;
+	destination[(*count)++] = address;
+	return true;
+}
+
+LoweringValueId scalarCreateArrayResultLengthAddress(ScalarBodyState* state,
+	LoweringBlockId block, LoweringOriginId origin, out LoweringLocalId local)
+{
+	local = (LoweringLocalId)0;
+	if (state == null)
+		return (LoweringValueId)0;
+	SemanticTypeId lengthType = scalarArrayLengthType(state.shared);
+	LoweringScalarType lengthScalar = default;
+	if (lengthType.isNone() || !scalarClassifyType(state.shared, lengthType, out lengthScalar))
+		return (LoweringValueId)0;
+	local = state.shared.builder.appendLocal(state.body, lengthType, lengthScalar,
+		(SymbolId)0, LoweringValueCategory.LOCAL, origin,
+		state.executable.getLocalCount() + state.shared.builder.getLocalCount());
+	LoweringOperandId localOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)local);
+	LoweringInstructionId instruction = state.shared.builder.appendInstruction(block,
+		LoweringOpcode.ADDRESS_OF, LoweringOperationKind.NONE, (LoweringValueId)0,
+		localOperand, 1, origin);
+	LoweringValueId address = state.shared.builder.appendValue(lengthType,
+		scalarTargetPointer(state.shared, LoweringScalarKind.POINTER),
+		LoweringValueCategory.ADDRESS, instruction, origin);
+	if ((uint)local == 0 || (uint)localOperand == 0 || (uint)instruction == 0
+		|| (uint)address == 0)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	state.shared.builder.setInstructionResult(instruction, address);
+	return address;
+}
+
+LoweringValueId scalarLoadArrayResultLength(ScalarBodyState* state,
+	LoweringBlockId block, LoweringOriginId origin, LoweringLocalId local)
+{
+	if (state == null || (uint)local == 0)
+		return (LoweringValueId)0;
+	LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)local);
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD,
+		scalarArrayLengthType(state.shared), LoweringValueCategory.LOCAL, origin, operand, 1);
 }
 
 LoweringOperandId scalarEmitCallOperands(ScalarBodyState* state,
@@ -3378,10 +3802,20 @@ SemanticTypeId scalarArrayLengthType(ScalarLoweringState* state) => state == nul
 bool scalarIsOrdinaryArray(ScalarLoweringState* state, SemanticTypeId type)
 {
 	if (state == null || type.isNone()) return false;
-	SemanticTypeDescriptor descriptor = state.types.getType(type);
-	if (descriptor.getKind() == SemanticTypeKind.GENERIC_INSTANCE)
-		descriptor = state.types.getType(descriptor.relatedType);
-	return descriptor.getKind() == SemanticTypeKind.ARRAY;
+	// `struct(T[])` is a local-only materialized carrier, not a distinct view
+	// representation.  Once it is introduced inside a generic body it must
+	// re-expand to the same elements/length pair as the array it contains.
+	for (uint depth = 0; depth < 8 && !type.isNone(); depth++)
+	{
+		SemanticTypeDescriptor descriptor = state.types.getType(type);
+		if (descriptor.getKind() == SemanticTypeKind.ARRAY)
+			return true;
+		if (descriptor.getKind() != SemanticTypeKind.GENERIC_INSTANCE
+			&& descriptor.getKind() != SemanticTypeKind.MATERIALIZED)
+			return false;
+		type = descriptor.relatedType;
+	}
+	return false;
 }
 
 LoweringFieldId scalarArrayLengthField(ScalarLoweringState* state,
@@ -4586,16 +5020,34 @@ LoweringValueId scalarLowerCallableCall(
 	}
 	if (state.shared.failed)
 		return (LoweringValueId)0;
+	bool arrayResult = scalarValueReturnsOrdinaryArray(state, value);
+	LoweringLocalId resultLengthLocal = (LoweringLocalId)0;
+	LoweringValueId resultLengthAddress = arrayResult
+		? scalarCreateArrayResultLengthAddress(state, block, origin, out resultLengthLocal)
+		: (LoweringValueId)0;
+	if (arrayResult && ((uint)resultLengthAddress == 0 || state.shared.failed))
+		return (LoweringValueId)0;
 	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
 		(uint)function);
 	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)context);
 	for (uint argumentIndex = 0; argumentIndex < argumentCount; argumentIndex++)
 		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
 			(uint)arguments[argumentIndex]);
-	return scalarEmitValue(state, block, LoweringOpcode.CALL_DELEGATE,
+	if (arrayResult)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)resultLengthAddress);
+	LoweringValueId result = scalarEmitValue(state, block, LoweringOpcode.CALL_DELEGATE,
 		LoweringOperationKind.NONE, value.getType(), LoweringValueCategory.CALL_RESULT,
-		origin, first, argumentCount + 2, semanticIndex,
+		origin, first, argumentCount + 2 + (arrayResult ? 1 : 0), semanticIndex,
 		scalarCallableRuntimePlan(state.shared, callableType));
+	if ((uint)result != 0 && arrayResult)
+	{
+		state.arrayLengths[semanticIndex] = scalarLoadArrayResultLength(state, block, origin,
+			resultLengthLocal);
+		if ((uint)state.arrayLengths[semanticIndex] == 0 || state.shared.failed)
+			return (LoweringValueId)0;
+	}
+	return result;
 }
 
 uint scalarCallableRuntimePlan(ScalarLoweringState* state, SemanticTypeId type)
@@ -4829,6 +5281,8 @@ bool scalarClassifyType(ScalarLoweringState* state, SemanticTypeId type,
 		return true;
 	}
 	if (semantic.getKind() == SemanticTypeKind.GENERIC_INSTANCE)
+		return scalarClassifyType(state, semantic.relatedType, out result);
+	if (semantic.getKind() == SemanticTypeKind.MATERIALIZED)
 		return scalarClassifyType(state, semantic.relatedType, out result);
 	if (semantic.getKind() == SemanticTypeKind.NEWTYPE)
 		return scalarClassifyType(state, semantic.relatedType, out result);
