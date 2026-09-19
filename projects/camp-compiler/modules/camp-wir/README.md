@@ -49,6 +49,7 @@ The implemented representation-driven mapping is deliberately explicit:
 | `ADDRESS_OF` local / pointer-form `LOAD` or `STORE` | `ADDR_LOCAL` / `LOAD` / `STORE` |
 | `FIELD_LOAD` / `FIELD_STORE` | `LOAD_FIELD` / `STORE_FIELD` through the selected field record |
 | `ELEMENT_LOAD` / `ELEMENT_STORE` | stride calculation, byte-address addition, then `LOAD` / `STORE` |
+| `ARRAY_SLICE` | stride calculation and byte-address addition, producing the adjusted view pointer while lowering retains the paired count carrier |
 | `ALLOCATE` | `ALLOCA_TYPE` of the selected aggregate or implementation-only backing array |
 | `CONSTRUCT` | resolved initializer call, then the allocated storage pointer |
 | `DESTROY` | resolved destructor call |
@@ -64,14 +65,14 @@ the WIR register type of a reused argument slot when calls with different
 representations appear in one function; the bounded 255-register profile turns
 an excessive sequence into an atomic capacity diagnostic.
 
-`int64` and `uint64` are opaque transport representations in this slice:
-copying, storing, passing, and returning them is emitted as typed transport.
-Reachable wide arithmetic is rejected by lowering before emission, independent
-of whether the selected target exposes `HAS_INT64`. `camp-wir` rejects an
-operation whose representation is not explicit rather than inventing an
-accessor or target conversion rule. `LIFETIME_END` closes a runtime object to
-all subsequent accesses; it preserves Waystone's bounded allocation accounting
-without treating a raw address as a host allocation handle.
+`int64` and `uint64` are opaque transport representations when the selected
+target lacks `HAS_INT64`; lowering rejects their arithmetic before emission. On
+a target that advertises the capability, `camp-wir` emits the existing verified
+WIR scalar operations. `camp-wir` still rejects an operation whose
+representation is not explicit rather than inventing an accessor or target
+conversion rule. `LIFETIME_END` closes a runtime object to all subsequent
+accesses; it preserves Waystone's bounded allocation accounting without treating
+a raw address as a host allocation handle.
 
 Every generated WIR instruction—including direct-call argument moves and both
 conditional branch instructions—has exactly one `CampWirInstructionMap` with

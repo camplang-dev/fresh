@@ -44,16 +44,18 @@ The current WIR bridge is deliberately narrower than this representation:
 | direct/accessor call | `CALL_DIRECT [resolved SYMBOL, receiver/value arguments...]` |
 | raw function-pointer call | `CALL_INDIRECT [callee VALUE, arguments...]` |
 | named raw function value | `FUNCTION_ADDRESS [resolved SYMBOL]` |
-| field/element/range access | `FIELD_LOAD` / `FIELD_STORE` or `ELEMENT_LOAD` / `ELEMENT_STORE` through resolved field or accessor data |
+| field/element access | `FIELD_LOAD` / `FIELD_STORE` or `ELEMENT_LOAD` / `ELEMENT_STORE` through resolved field or accessor data |
+| built-in array range | `ARRAY_SLICE [elements, start, count, stride]`, with `count` retained as the resulting view's length carrier |
 | construction | `ALLOCATE`, then `CONSTRUCT [resolved lifecycle SYMBOL, storage, arguments...]` |
 | destruction | `DESTROY [resolved lifecycle SYMBOL, storage]`, then `FREE` |
 | omitted prep result | captured operands, sizing `CALL_DIRECT`, `ALLOCATE`, then write `CALL_DIRECT` through the same resolved symbol |
 | structured control | `BRANCH`, `BRANCH_CONDITIONAL`, `RETURN` |
 
 `long` and `ulong` are valid opaque 64-bit transport values for copy, pass, and
-return even when `HAS_INT64` is absent. Reachable 64-bit arithmetic is rejected
-with `UNSUPPORTED_OPERATION` before a fragment is published until the WIR
-backend selects a verified wide arithmetic sequence.
+return even when `HAS_INT64` is absent. Reachable 64-bit arithmetic is emitted
+only when the selected target advertises `HAS_INT64`; otherwise lowering rejects
+it with `UNSUPPORTED_OPERATION`. This also keeps `nuint` range normalization
+correct on 64-bit targets without assuming a capability on smaller targets.
 
 Aggregate storage descriptors carry target-selected size, alignment, aggregate
 identity when applicable, and `FIXED`, `ESCAPED`, and ownership facts. They are
