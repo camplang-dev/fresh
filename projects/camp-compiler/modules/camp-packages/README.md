@@ -11,6 +11,11 @@ surface from `camp.api`, including inactive, inaccessible, ABI-only, and
 ambiguous-name outcomes. Package views retain origin, addressability,
 collision-domain, and recipe facts for dependency diagnostics and binding.
 
+Receiver and owner-qualified static extensions are queried by their serialized
+target type and member name rather than as unqualified declarations. This
+preserves extension visibility, availability, and ambiguity outcomes while
+keeping ordinary source-name lookup free of extension-only members.
+
 Discovery, acquisition, restore, and lock mutation remain explicit host actions;
 this module does not perform them as a side effect of build or editor queries.
 

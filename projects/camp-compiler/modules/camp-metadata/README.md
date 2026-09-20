@@ -17,6 +17,12 @@ consumers evaluate the same configuration surface as source consumers.
 Storage-level table selection and bounded reference expansion remain generic
 Waystone operations.
 
+Receiver extensions and owner-qualified static extensions retain their lexical
+declaration ownership while recording the addressed receiver or static-owner
+type through `EXTENSION_TARGET` relationships. The callable `THIS` parameter
+and `STATIC` flag preserve the selected form, and serialized attributes retain
+native-symbol overrides for package reconstruction.
+
 Waystone remains schema-neutral. This module depends on its generic metadata
 and WIR writer APIs but does not add Camp concepts to Waystone. Complete
 metadata-only interface WIR contains both schema sets without invented code.

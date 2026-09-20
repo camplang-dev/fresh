@@ -69,6 +69,12 @@ source-project references and locked WIR dependencies without restore side
 effects, validates compatibility before import, and exposes public declarations
 lazily by stable key. Later WIR and front-end modules are introduced only in
 the segment where each gains a real implementation responsibility.
+
+The semantic and metadata pipeline preserves top-level receiver extensions and
+owner-qualified static extensions through source analysis, executable binding,
+lowering, WIR execution, metadata, package lookup, and incremental workspace
+queries. Receiver extensions remain member-shaped only; package reconstruction
+queries them by target type and member name rather than as free declarations.
 `camp-cli` is the initial `campc` executable: a thin client of
 the public service API that projects syntax and diagnostics as text or JSON.
 For a `.campbuild` input it uses the public build-model query to discover the
