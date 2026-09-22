@@ -696,13 +696,13 @@ Tests:
 
 Completion criteria:
 
-- [ ] A valid `LOG` image using `REG_SIGNED` round-trips through WIRS and
+- [x] A valid `LOG` image using `REG_SIGNED` round-trips through WIRS and
   verifies.
-- [ ] Invalid forms (bad kind, bad register class, nonzero `C` where
+- [x] Invalid forms (bad kind, bad register class, nonzero `C` where
   required zero) are rejected precisely.
-- [ ] Format/feature version behavior is explicit and covered by a
+- [x] Format/feature version behavior is explicit and covered by a
   compatibility fixture.
-- [ ] Existing released opcodes remain stable; no regression in opcode
+- [x] Existing released opcodes remain stable; no regression in opcode
   classification tests.
 - [ ] A commit with trailer `Beta-Stage: B7.15` is reachable from `HEAD`.
 
