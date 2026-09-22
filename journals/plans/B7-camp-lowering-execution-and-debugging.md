@@ -704,7 +704,7 @@ Completion criteria:
   compatibility fixture.
 - [x] Existing released opcodes remain stable; no regression in opcode
   classification tests.
-- [ ] A commit with trailer `Beta-Stage: B7.15` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B7.15` is reachable from `HEAD`.
 
 ## B7.16 — Waystone `LOG` verifier/WIRS for the remaining six kinds
 
@@ -725,9 +725,9 @@ Tests:
 
 Completion criteria:
 
-- [ ] Every kind's verifier acceptance/rejection and WIRS round trip is
+- [x] Every kind's verifier acceptance/rejection and WIRS round trip is
   proven, including malformed-kind/operand fixtures.
-- [ ] Target-width natural-integer register validation is covered for
+- [x] Target-width natural-integer register validation is covered for
   `UTF8_ARRAY` and `HEX_ARRAY`.
 - [ ] A commit with trailer `Beta-Stage: B7.16` is reachable from `HEAD`.
 
