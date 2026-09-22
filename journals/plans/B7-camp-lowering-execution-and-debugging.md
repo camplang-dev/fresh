@@ -897,8 +897,8 @@ Tests:
 
 Completion criteria:
 
-- [ ] Every declaration-acceptance/rejection case above passes.
-- [ ] A commit with trailer `Beta-Stage: B7.20` is reachable from `HEAD`.
+- [x] Every declaration-acceptance/rejection case above passes.
+- [x] A commit with trailer `Beta-Stage: B7.20` is reachable from `HEAD`.
 
 ## B7.21 — Beta lowering and WIR emission for the logging intrinsics
 

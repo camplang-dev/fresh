@@ -614,15 +614,15 @@ types; see Section 14.8.
 
 Logging intrinsic completion criteria:
 
-- [ ] **LOGC.1** Recognition matches the effective native symbol after
+- [x] **LOGC.1** Recognition matches the effective native symbol after
   ordinary binding/overload resolution, accepts the preferred spelling and
   `@symbol` aliases, and validates every exact scalar and memory signature
   in the frozen identity table.
-- [ ] **LOGC.2** Every malformed case (wrong return type, parameter
+- [x] **LOGC.2** Every malformed case (wrong return type, parameter
   count/name/type/qualifier, `@import`, nondefault call spec, non-extern or
   bodied declaration) on a matching identity is a semantic diagnostic, never
   a fallback external call.
-- [ ] **LOGC.3** A nonmatching declaration or ordinary source name follows
+- [x] **LOGC.3** A nonmatching declaration or ordinary source name follows
   completely ordinary Camp collision/lookup rules; no source identifier is
   globally reserved by this feature.
 - [ ] **LOGC.4** Explicit `LoweringOpcode.LOG` records carry correct
