@@ -860,12 +860,13 @@ Completion criteria:
 - [x] Package/AOT behavior is implemented or an explicitly planned
   unreleased boundary is documented and enforced.
 - [x] A targeted Windows check confirms exact-byte stderr writing.
-- [ ] Waystone's `LOG` seven-kind matrix and CLI stderr behavior close on
-  macOS, Windows, and Linux. (macOS closes this phase per the handoff's
-  targeted-testing policy; a Windows primitive-level smoke check confirms
-  exact-byte stderr writing specifically. Linux is not separately exercised
-  in this phase -- the handoff reserves the one required full
-  three-platform run for Phase 11. See the progress report.)
+- [x] Waystone's `LOG` seven-kind matrix and CLI stderr behavior close on
+  macOS, Windows, and Linux. Closed in the logging handoff's Phase 11
+  cross-project conformance gate: `wstn-core`/`wstn-verify`/`wstn-wirs`/
+  `wstn-runtime`/`wstn-cli`/`wstn-pack`/`wstn-aot` pass identically on
+  macOS, Windows/MSVC, and Linux/WSL, and a hand-built `.wir` exercising
+  `REG_BOOL`/`REG_SIGNED`/`REG_UNSIGNED`/`REG_HEX` produces byte-identical
+  `waystone run` stderr on all three platforms. See the progress report.
 - [x] A commit with trailer `Beta-Stage: B7.19` is reachable from `HEAD`.
 
 ## B7.20 — Beta semantic recognition of the logging intrinsic family
