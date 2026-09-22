@@ -61,6 +61,20 @@ public struct WirNativeImportCall
 /// Resolves and invokes one native import for a runtime host.
 public newtype delegate bool WirNativeImportResolver(WirNativeImportCall* call);
 
+/// Receives one completed `LOG` display line.
+/// @remarks `value` is borrowed to the callback only for its duration.
+/// Callbacks are synchronous and ordered; callbacks from different `LOG`
+/// instructions never interleave within one execution. Returning `false`
+/// abandons the remaining display lines of the current `LOG` without a trap;
+/// later `LOG` instructions remain eligible. A sink shared across concurrent
+/// sessions owns any required external synchronization. A sink must not
+/// re-enter the same execution while its own callback is active; existing
+/// execution-ownership/busy protection rejects such an attempt. A callback
+/// must not mutate guest memory underlying a borrowed view. See the WIR
+/// specification (`docs/wir/specification-draft-0.2.md` section 31.3.5) for
+/// the complete contract.
+public newtype delegate bool WirLogSink(const char[] value);
+
 /// Supplies optional native-import and target-context services for one run.
 public struct WirRuntimeHost
 {
@@ -69,6 +83,8 @@ public struct WirRuntimeHost
 	TargetContext* targetContext;
 	/// Retains selected provider handles and symbol bindings for this session.
 	TargetNativeImportSession* nativeImportSession;
+	/// Receives `LOG` display lines; a missing sink silently discards them.
+	WirLogSink logSink;
 }
 
 struct WirRuntimeNativeCallbackState
@@ -174,6 +190,9 @@ public struct WirRuntimeContext
 	uint peakFrameDepth;
 	fixed long[256] globalAddresses;
 	fixed long[256] rodataAddresses;
+	/// Normalized per-`LOG` source input limit; see
+	/// `tryNormalizeWirLogInputLimit` in `wstn_runtime_execution_control.camp`.
+	ulong logInputLimit;
 }
 
 internal struct WirRuntimeExecutionFrame
@@ -310,7 +329,13 @@ public struct WirRuntime
 			delete runtimeContextStorage;
 			return result;
 		}
-		configureRuntimeExecutionControl(&runtimeContextStorage[0], options);
+		if (!configureRuntimeExecutionControl(&runtimeContextStorage[0], options))
+		{
+			trapRuntimeNoDebug(&result, RESOURCE_LIMIT, (WirFunctionId)entry, 0);
+			delete runtimeMemory;
+			delete runtimeContextStorage;
+			return result;
+		}
 		result.returnValue = executeFunction(&runtimeContextStorage[0], image, module, null, (WirFunctionId)entry, maxDepth, null, 0, &result);
 		finishRuntimeExecutionResult(&runtimeContextStorage[0], &result, 0);
 		delete runtimeMemory;
@@ -340,7 +365,13 @@ public struct WirRuntime
 			delete runtimeContextStorage;
 			return result;
 		}
-		configureRuntimeExecutionControl(&runtimeContextStorage[0], options);
+		if (!configureRuntimeExecutionControl(&runtimeContextStorage[0], options))
+		{
+			trapRuntimeNoDebug(&result, RESOURCE_LIMIT, (WirFunctionId)entry, 0);
+			delete runtimeMemory;
+			delete runtimeContextStorage;
+			return result;
+		}
 		result.returnValue = executeFunctionWithHost(&runtimeContextStorage[0], image, module, null, host, (WirFunctionId)entry, maxDepth, null, 0, &result);
 		finishRuntimeExecutionResult(&runtimeContextStorage[0], &result, 0);
 		delete runtimeMemory;
@@ -632,7 +663,13 @@ WirRuntimeResult runWirRuntimeModuleCore(WirRuntimeModule* module, WirRuntimeOpt
 	}
 	uint entry = options.entryFunctionId == 0 ? 1 : options.entryFunctionId;
 	uint maxDepth = options.maxCallDepth == 0 ? 64 : options.maxCallDepth;
-	configureRuntimeExecutionControl(&module.context, options);
+	if (!configureRuntimeExecutionControl(&module.context, options))
+	{
+		trapRuntime(&result, module.image, RESOURCE_LIMIT, (WirFunctionId)entry, 0);
+		finishRuntimeExecutionResult(&module.context, &result, module.stackDepth);
+		clearRuntimeExecutionControl(&module.context);
+		return result;
+	}
 	if (options.argumentCount > options.arguments.length)
 	{
 		trapRuntime(&result, module.image, RUNTIME_TRAP, (WirFunctionId)entry, 0);
@@ -663,6 +700,9 @@ internal WirRuntimeDebugStatus startWirRuntimeDebugExecution(
 	if (!prepareRuntimeDebugStart(debug))
 		return ALREADY_RUNNING;
 	if (options.argumentCount > options.arguments.length)
+		return INVALID_MODULE;
+	ulong normalizedLogLimitPreflight = 0;
+	if (!tryNormalizeWirLogInputLimit(options.logInputLimit, out normalizedLogLimitPreflight))
 		return INVALID_MODULE;
 
 	module.stopReason = NONE;
@@ -1860,6 +1900,17 @@ long executeRuntimeFrame(
 			trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 			return 0;
 		}
+		else if (opcode == (byte)WirOpcode.LOG)
+		{
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+				return 0;
+			byte logKindValue = instruction.b();
+			bool loggedCounted = logKindValue == (byte)WirLogKind.UTF8_ARRAY || logKindValue == (byte)WirLogKind.HEX_ARRAY;
+			if (loggedCounted && isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+				return 0;
+			executeRuntimeLog(context, image, module, functionId, registers, instruction, host);
+			pc++;
+		}
 		else
 		{
 			trapRuntime(result, image, RUNTIME_UNSUPPORTED_INSTRUCTION, functionId, pc);
@@ -2763,6 +2814,162 @@ internal long executeRuntimeAtomic(
 			context.memory[(nuint)(memoryOffset + writeIndex)] = (byte)((ulong)value >> (int)(writeIndex * 8));
 	atomicExchange(&context.atomicLock, (nuint)0);
 	return previous;
+}
+
+/// Executes one `LOG` instruction best-effort: renders its canonical text and
+/// offers it to the host sink.
+/// @remarks Never traps. A missing sink, an unsupported/not-yet-implemented
+/// kind, an inaccessible guest range, or any other detectable failure simply
+/// abandons this log and lets execution continue, per the WIR specification
+/// (`docs/wir/specification-draft-0.2.md` section 31.3.3). `UTF8_ARRAY` and
+/// `HEX_ARRAY` rendering lands in Stage B7.18 (Waystone plan Section 10.6);
+/// until then they are treated the same as a missing sink.
+void executeRuntimeLog(
+	WirRuntimeContext* context,
+	WirImageView image,
+	WirBoundModule* module,
+	WirFunctionId function,
+	long[] registers,
+	WirInstruction instruction,
+	WirRuntimeHost* host,
+	within allocator)
+{
+	if (host == null || host.logSink == default)
+		return;
+	byte kindValue = instruction.b();
+	if (kindValue < (byte)WirLogKind.REG_BOOL || kindValue > (byte)WirLogKind.HEX_ARRAY)
+		return;
+	WirLogKind kind = (WirLogKind)kindValue;
+	WirLogSink sink = host.logSink;
+	long value = registers[instruction.a()];
+
+	if (kind == UTF8_Z)
+	{
+		executeRuntimeLogUtf8Z(context, sink, value, context.logInputLimit);
+		return;
+	}
+	if (kind == UTF8_ARRAY || kind == HEX_ARRAY)
+		return;
+
+	WirBoundType valueType;
+	if (!boundTypeForRuntimeRegister(image, module, function, instruction.a(), out valueType))
+		return;
+	ulong byteWidth = valueType.byteSize;
+	if (byteWidth == 0 || byteWidth > 8)
+		return;
+
+	if (kind == REG_BOOL)
+	{
+		ulong masked = (ulong)value & runtimeIntegerMask(byteWidth);
+		sink(masked != 0 ? "true" : "false");
+	}
+	else if (kind == REG_SIGNED)
+	{
+		long signedValue = runtimeSignExtend(value, byteWidth);
+		sink(signedValue.toString());
+	}
+	else if (kind == REG_UNSIGNED)
+	{
+		ulong unsignedValue = (ulong)value & runtimeIntegerMask(byteWidth);
+		sink(unsignedValue.toString());
+	}
+	else if (kind == REG_HEX)
+	{
+		ulong bits = (ulong)value & runtimeIntegerMask(byteWidth);
+		invokeRuntimeLogHex(sink, bits, byteWidth);
+	}
+}
+
+/// Resolves the bound (materialized) type of one register in [function].
+bool boundTypeForRuntimeRegister(
+	WirImageView image,
+	WirBoundModule* module,
+	WirFunctionId function,
+	byte registerIndex,
+	out WirBoundType type)
+{
+	type = default;
+	WirSectionView functions;
+	WirSectionView registerTypes;
+	if (!image.findSection(FUNCTIONS, out functions) || !image.findSection(REG_TYPES, out registerTypes))
+		return false;
+	const byte[] functionBytes = functions.payload();
+	for (uint index = 0; index < functions.entryCount(); index++)
+	{
+		nuint offset = index * WIR_FUNCTION_RECORD_SIZE;
+		if (readRuntimeU32(functionBytes, offset) != function.raw() || registerIndex >= functionBytes[offset + 20])
+			continue;
+		uint first = readRuntimeU32(functionBytes, offset + 24);
+		WirTypeId typeId = (WirTypeId)readRuntimeU32(
+			registerTypes.payload(),
+			((nuint)first + registerIndex) * WIR_REG_TYPE_RECORD_SIZE);
+		return findBoundTypeRef(module, typeId, out type);
+	}
+	return false;
+}
+
+/// Renders `bits` as exactly `byteWidth * 2` uppercase hex digits and offers
+/// them to [sink] in one callback.
+void invokeRuntimeLogHex(WirLogSink sink, ulong bits, ulong byteWidth)
+{
+	nuint digitCount = (nuint)byteWidth * 2;
+	fixed char[16] buffer = default;
+	for (nuint index = 0; index < digitCount; index++)
+	{
+		nuint shift = (digitCount - 1 - index) * 4;
+		byte nibble = (byte)((bits >> (int)shift) & (ulong)0xF);
+		buffer[index] = nibble < 10 ? (char)('0' + nibble) : (char)('A' + (nibble - 10));
+	}
+	sink(buffer[0..digitCount]);
+}
+
+/// Renders one `UTF8_Z` value per the `L`/`L+1` scan-and-ellipsis algorithm
+/// (WIR specification section 31.3.4) and offers it to [sink].
+/// @remarks An inaccessible guest range abandons this log without a trap,
+/// exactly like [readRuntimeByteChecked] would trap, except here execution
+/// continues; this deliberately does not reuse the trapping checked-read
+/// helpers.
+void executeRuntimeLogUtf8Z(
+	WirRuntimeContext* context,
+	WirLogSink sink,
+	long address,
+	ulong limit,
+	within allocator)
+{
+	if (address == 0)
+	{
+		sink("<NULL>");
+		return;
+	}
+	char[] buffer = new char[(nuint)limit + 3] finally delete;
+	ulong collected = 0;
+	bool terminatorFound = false;
+	ulong scanLimit = limit + 1;
+	for (ulong index = 0; index < scanLimit; index++)
+	{
+		ulong memoryOffset = 0;
+		if (!runtimeAddressRange(context, address + (long)index, 1, out memoryOffset))
+			return;
+		byte value = context.memory[(nuint)memoryOffset];
+		if (value == 0)
+		{
+			terminatorFound = true;
+			break;
+		}
+		if (index < limit)
+		{
+			buffer[(nuint)collected] = (char)value;
+			collected++;
+		}
+	}
+	if (!terminatorFound)
+	{
+		buffer[(nuint)collected] = '.';
+		buffer[(nuint)collected + 1] = '.';
+		buffer[(nuint)collected + 2] = '.';
+		collected += 3;
+	}
+	sink(buffer[0..(nuint)collected]);
 }
 
 uint runtimeObjectIndex(long address)

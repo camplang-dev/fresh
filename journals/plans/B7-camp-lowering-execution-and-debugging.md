@@ -729,7 +729,7 @@ Completion criteria:
   proven, including malformed-kind/operand fixtures.
 - [x] Target-width natural-integer register validation is covered for
   `UTF8_ARRAY` and `HEX_ARRAY`.
-- [ ] A commit with trailer `Beta-Stage: B7.16` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B7.16` is reachable from `HEAD`.
 
 ## B7.17 — Waystone `LOG` runtime: checked memory and core rendering
 
@@ -775,13 +775,13 @@ Tests:
 
 Completion criteria:
 
-- [ ] Every scalar kind and `UTF8_Z` render exactly per specification,
+- [x] Every scalar kind and `UTF8_Z` render exactly per specification,
   proven at the named boundary cases.
-- [ ] The full best-effort matrix is proven; a missing sink discards
+- [x] The full best-effort matrix is proven; a missing sink discards
   silently and a `false` return abandons only the current `LOG`.
-- [ ] Limit normalization is proven at the named boundary values with
+- [x] Limit normalization is proven at the named boundary values with
   checked arithmetic throughout.
-- [ ] Re-entrant sink rejection is proven by a targeted test.
+- [x] Re-entrant sink rejection is proven by a targeted test.
 - [ ] A commit with trailer `Beta-Stage: B7.17` is reachable from `HEAD`.
 
 ## B7.18 — Waystone `LOG` runtime: remaining kinds and execution-path threading
