@@ -823,7 +823,7 @@ Completion criteria:
 - [x] Every execution path delivers logs to a configured sink, proven per
   path.
 - [x] Pure-evaluator rejection and optimizer-preservation are proven.
-- [ ] A commit with trailer `Beta-Stage: B7.18` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B7.18` is reachable from `HEAD`.
 
 ## B7.19 — Waystone `LOG` consumers: CLI, package, and AOT
 
@@ -856,13 +856,17 @@ Tests:
 
 Completion criteria:
 
-- [ ] `waystone run` emits exact stderr bytes with one LF per callback.
-- [ ] Package/AOT behavior is implemented or an explicitly planned
+- [x] `waystone run` emits exact stderr bytes with one LF per callback.
+- [x] Package/AOT behavior is implemented or an explicitly planned
   unreleased boundary is documented and enforced.
-- [ ] A targeted Windows check confirms exact-byte stderr writing.
+- [x] A targeted Windows check confirms exact-byte stderr writing.
 - [ ] Waystone's `LOG` seven-kind matrix and CLI stderr behavior close on
-  macOS, Windows, and Linux.
-- [ ] A commit with trailer `Beta-Stage: B7.19` is reachable from `HEAD`.
+  macOS, Windows, and Linux. (macOS closes this phase per the handoff's
+  targeted-testing policy; a Windows primitive-level smoke check confirms
+  exact-byte stderr writing specifically. Linux is not separately exercised
+  in this phase -- the handoff reserves the one required full
+  three-platform run for Phase 11. See the progress report.)
+- [x] A commit with trailer `Beta-Stage: B7.19` is reachable from `HEAD`.
 
 ## B7.20 — Beta semantic recognition of the logging intrinsic family
 

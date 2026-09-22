@@ -6,6 +6,8 @@ namespace Wstn;
 extern nint wirCliStandardInput();
 @symbol("camp_io_stdout")
 extern nint wirCliStandardOutput();
+@symbol("camp_io_stderr")
+extern nint wirCliStandardError();
 @symbol("camp_io_file_read")
 extern nint wirCliReadFile(nint handle, void* buffer, nuint length, out IoError error);
 @symbol("camp_io_file_write")
@@ -42,6 +44,7 @@ public struct WirCliOptions
 	uint maxDepth;
 	uint maxRows;
 	ulong maxBytes;
+	uint logLimit;
 	bool expandReferences;
 	bool pretty;
 	string targetName;
@@ -132,6 +135,8 @@ public WirCliOptions parseWirCliArgs(string[] args, within allocator)
 				options.entryFunctionId = entry;
 			if (step.match({ .modes = ["run", "debug"], .longFlag = "target", .name = "TARGET" }, out const char[] runTarget))
 				options.targetName = copyWirCliText(runTarget);
+			if (step.match({ .modes = ["run", "debug"], .longFlag = "log-limit", .name = "BYTES" }, out uint logLimit))
+				options.logLimit = logLimit;
 			if (step.match({ .modes = ["assemble", "disassemble", "package-exe", "package-lib"], .flag = "o", .longFlag = "output", .name = "FILE", .required = true }, out const char[] outputFile))
 				options.outputFile = copyWirCliText(outputFile);
 			if (step.match({ .modes = ["inspect-metadata", "metadata-json"], .flag = "o", .longFlag = "output", .name = "FILE" }, out const char[] metadataOutputFile))
@@ -221,7 +226,7 @@ public WirCliResult runWirCliArgs(string[] args, within allocator)
 	if (result.options.command == RUN)
 	{
 		if (validateWirCliRunTarget(&result) && validateWirCliCallbackCatalog(bytes, &result))
-			result.runtime = runWirImage(bytes, makeWirFlat64Target(), { resolveWirCliEntryFunction(bytes, result.options.entryFunctionId), 64 });
+			runWirCliRun(bytes, null, &result);
 	}
 	else if (result.options.command == DEBUG)
 		debugWirCliBytes(bytes, &result.options, null, &result);
@@ -282,7 +287,7 @@ public WirCliResult runWirCliArgsWithHost(string[] args, WirRuntimeHost host, wi
 	if (result.options.command == RUN)
 	{
 		if (validateWirCliRunTarget(&result) && validateWirCliCallbackCatalog(bytes, &result))
-			result.runtime = runWirImageWithHost(bytes, makeWirFlat64Target(), { resolveWirCliEntryFunction(bytes, result.options.entryFunctionId), 64 }, host);
+			runWirCliRun(bytes, &host, &result);
 	}
 	else if (result.options.command == DEBUG)
 		debugWirCliBytes(bytes, &result.options, &host, &result);
@@ -307,10 +312,30 @@ public WirCliResult runWirCliArgsWithHost(string[] args, WirRuntimeHost host, wi
 	return result;
 }
 
+/// Runs a `.wir` image for the `run` command, installing the CLI's
+/// exact-code-unit stderr `LOG` sink regardless of whether the caller
+/// supplied a native-import host.
+void runWirCliRun(
+	const byte[] bytes,
+	WirRuntimeHost* callerHost,
+	WirCliResult* result,
+	within allocator)
+{
+	WirCliStderrLogSink* sink = new WirCliStderrLogSink(wirCliStandardError()) finally delete;
+	WirRuntimeHost host = callerHost == null ? default : *callerHost;
+	host.logSink = sink.write;
+	WirRuntimeOptions runtimeOptions = {
+		.entryFunctionId = resolveWirCliEntryFunction(bytes, result.options.entryFunctionId),
+		.maxCallDepth = 64,
+		.logInputLimit = (ulong)result.options.logLimit,
+	};
+	result.runtime = runWirImageWithHost(bytes, makeWirFlat64Target(), runtimeOptions, host);
+}
+
 void debugWirCliBytes(
 	const byte[] bytes,
 	WirCliOptions* options,
-	WirRuntimeHost* host,
+	WirRuntimeHost* callerHost,
 	WirCliResult* result,
 	within allocator)
 {
@@ -344,15 +369,55 @@ void debugWirCliBytes(
 	}
 	finally delete execution.execution;
 	WirRuntimeOptions runtimeOptions = {
-		resolveWirCliEntryFunction(bytes, options.entryFunctionId),
-		64,
+		.entryFunctionId = resolveWirCliEntryFunction(bytes, options.entryFunctionId),
+		.maxCallDepth = 64,
+		.logInputLimit = (ulong)options.logLimit,
 	};
-	result.debug = host == null
-		? execution.execution.startDebug(runtimeOptions)
-		: execution.execution.startDebug(runtimeOptions, host);
+	WirCliStderrLogSink* sink = new WirCliStderrLogSink(wirCliStandardError()) finally delete;
+	WirRuntimeHost host = callerHost == null ? default : *callerHost;
+	host.logSink = sink.write;
+	result.debug = execution.execution.startDebug(runtimeOptions, &host);
 	result.runtime = result.debug.runtime;
 	if (result.debug.status != OK)
 		trapWirCli(result, RUNTIME_TRAP);
+}
+
+/// Writes `LOG` display lines to the process's standard error stream as
+/// exact code units, followed by exactly one ASCII LF per callback.
+/// @remarks Uses the same raw-handle write primitive as standard input/
+/// output, never a text-mode stream API, so no platform performs newline
+/// translation on the bytes this sink writes (see the WIR specification,
+/// section 31.3.5, and proposal section 12's Windows text-mode risk).
+internal class WirCliStderrLogSink
+{
+	nint handle;
+
+	WirCliStderrLogSink(nint handle)
+	{
+		this.handle = handle;
+	}
+
+	bool write(const char[] value) : WirLogSink
+	{
+		fixed byte[4096] buffer = default;
+		nuint offset = 0;
+		while (offset < value.length)
+		{
+			nuint chunk = value.length - offset;
+			if (chunk > buffer.length)
+				chunk = buffer.length;
+			for (nuint index = 0; index < chunk; index++)
+				buffer[index] = (byte)value[offset + index];
+			IoError error = default;
+			if (!writeWirCliExactBytes(this.handle, buffer[..chunk], out error))
+				return false;
+			offset += chunk;
+		}
+		fixed byte[1] lineFeed = default;
+		lineFeed[0] = (byte)10;
+		IoError lineFeedError = default;
+		return writeWirCliExactBytes(this.handle, lineFeed[..], out lineFeedError);
+	}
 }
 
 void verifyWirCliBytes(const byte[] bytes, WirCliResult* result)
@@ -1108,12 +1173,20 @@ bool readWirCliStandardInput(out byte[] input, out IoError error, within allocat
 
 bool writeWirCliStandardOutput(const byte[] bytes, out IoError error)
 {
+	return writeWirCliExactBytes(wirCliStandardOutput(), bytes, out error);
+}
+
+/// Writes every byte of `bytes` to `handle` with no text-mode translation,
+/// retrying short writes until the buffer is fully written or an error
+/// occurs.
+bool writeWirCliExactBytes(nint handle, const byte[] bytes, out IoError error)
+{
 	error = default;
 	nuint offset = 0;
 	while (offset < bytes.length)
 	{
 		nint written = wirCliWriteFile(
-			wirCliStandardOutput(),
+			handle,
 			(const void*)&bytes.elements[offset],
 			bytes.length - offset,
 			out error);
