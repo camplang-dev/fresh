@@ -108,6 +108,182 @@ internal void writeCampCliCompilationDiagnostics(
 	}
 }
 
+/// Writes one `LOG` display line to the CLI's error destination exactly,
+/// followed by exactly one ASCII LF, preserving Camp `char` code units
+/// rather than decoding/normalizing them. `CharWriter`'s stderr instance
+/// already writes through the same exact-byte native primitive Waystone's
+/// own CLI sink uses (`camp_io_file_write`/`camp_io_stderr`) -- no
+/// additional platform-specific handling is needed here.
+class CampCliLogSink
+{
+	CharWriter error;
+
+	CampCliLogSink(CharWriter error)
+	{
+		this.error = (unscoped(this))error;
+	}
+
+	bool write(const char[] value) : ExecutionLogSink
+	{
+		this.error.write(value);
+		this.error.write('\n');
+		return true;
+	}
+
+	/// `campc run FILE.wir` executes directly through the Waystone runtime
+	/// (`Wstn::WirRuntimeHost.logSink`), rather than through `ExecutionSession`,
+	/// so this sink also answers to `Wstn::WirLogSink` -- same body, second
+	/// delegate binding.
+	bool writeWstn(const char[] value) : Wstn::WirLogSink => this.write(value);
+}
+
+ExecutionOptions campCliMakeExecutionOptions(CampCliLogSink* sink, ulong logLimit) =>
+	{ sink.write, logLimit };
+
+/// Reads one `.wir` file's complete raw bytes.
+internal escaped byte[] readCampCliWirBytes(string path, out IoError resultError, within allocator)
+{
+	resultError = default;
+	IoError openError = default;
+	FileHandle handle = FileHandle.open(path, READ, OPEN_EXISTING, SHARE_READ, catch openError);
+	if (openError != default)
+	{
+		resultError = openError;
+		return default;
+	}
+	ulong length = handle.getLength(catch resultError);
+	if (resultError != default || length > uint.MAX)
+	{
+		if (resultError == default)
+			resultError = PATH_TOO_LONG;
+		handle.close();
+		return default;
+	}
+	byte[] bytes = new byte[(nuint)length];
+	if (length != 0 && bytes.elements == null)
+	{
+		resultError = NO_MEMORY;
+		handle.close();
+		return default;
+	}
+	nuint read = 0;
+	handle.read(bytes, out read, catch resultError);
+	handle.close();
+	if (resultError != default || read != bytes.length)
+	{
+		if (resultError == default)
+			resultError = IO;
+		delete bytes;
+		return default;
+	}
+	return bytes;
+}
+
+/// `campc run FILE.wir`: a thin artifact-execution path -- verify, then
+/// execute directly through the Waystone runtime with the same CLI log
+/// sink `campc run PROJECT` installs. This does not reimplement the
+/// Waystone runtime or recreate `campc run PROJECT`'s Camp-level entry
+/// discovery: it always selects the host interpretation target and
+/// Waystone's own default entry function (function 1) unless the image
+/// names one `main`.
+internal CampCliResult runCampCliWirFileCommand(
+	CampCliOptions* options,
+	CampCliWriters writers,
+	CancellationToken* cancellation = null,
+	within allocator)
+{
+	if (options.target.length != 0 && !campCliTextEquals(options.target, "host"))
+	{
+		writers.error.write("campc: run FILE.wir only supports the host target");
+		writers.error.newLine();
+		return { 2, INVALID_ARGUMENT };
+	}
+	string inputPath = copyCampCliText(options.input) finally delete;
+	IoError readError = default;
+	byte[] bytes = readCampCliWirBytes(inputPath, out readError) finally delete;
+	if (bytes.elements == null)
+	{
+		writeCampCliFailure(writers.error, "wir input", FAILED);
+		return { 1, FAILED };
+	}
+	Wstn::WirVerifyResult verified = Wstn::verifyWirImage(bytes);
+	if (!verified.succeeded())
+	{
+		writers.error.write("campc: wir verification failed");
+		writers.error.newLine();
+		return { 1, FAILED };
+	}
+	CampCliLogSink* logSink = new CampCliLogSink(writers.error) finally delete;
+	Wstn::WirRuntimeHost host = default;
+	host.logSink = logSink.writeWstn;
+	Wstn::WirRuntimeOptions runtimeOptions = Wstn::createWirRuntimeOptions(
+		campCliResolveWirEntryFunction(bytes), 0);
+	runtimeOptions.logInputLimit = options.logLimit;
+	Wstn::WirTarget runtimeTarget = Wstn::makeWirFlat64Target();
+	Wstn::WirRuntimeResult executed = Wstn::runWirImageWithHost(bytes, runtimeTarget,
+		runtimeOptions, host);
+	if (!executed.succeeded())
+	{
+		writers.error.write("campc: execution trapped with diagnostic ");
+		writers.error.write((uint)executed.getTrap().code);
+		writers.error.newLine();
+		return { 1, FAILED };
+	}
+	return { (int)executed.getReturnValue(), OK };
+}
+
+/// Finds a function named `main`, or returns 1 (Waystone's own default
+/// entry) when none exists.
+uint campCliResolveWirEntryFunction(const byte[] bytes)
+{
+	Wstn::WirReadResult read = Wstn::readWirImage(bytes);
+	if (!read.succeeded())
+		return 1;
+	Wstn::WirSectionKind functionsKind = Wstn::WirSectionKind.FUNCTIONS;
+	Wstn::WirSectionView functionSection = default;
+	if (!read.image.findSection(functionsKind, out functionSection))
+		return 1;
+	Wstn::WirSectionKind stringsKind = Wstn::WirSectionKind.STRINGS;
+	Wstn::WirSectionView stringSection = default;
+	if (!read.image.findSection(stringsKind, out stringSection))
+		return 1;
+	const byte[] functionBytes = functionSection.payload();
+	for (uint index = 0; index < functionSection.entryCount(); index++)
+	{
+		nuint offset = (nuint)index * Wstn::WIR_FUNCTION_RECORD_SIZE;
+		uint nameId = campCliReadU32(functionBytes, offset + 4);
+		if (nameId != 0 && campCliWirStringEquals(stringSection, nameId, "main"))
+			return campCliReadU32(functionBytes, offset);
+	}
+	return 1;
+}
+
+bool campCliWirStringEquals(Wstn::WirSectionView stringSection, uint id, const char[] expected)
+{
+	const byte[] bytes = stringSection.payload();
+	nuint offset = 0;
+	for (uint index = 1; index <= stringSection.entryCount(); index++)
+	{
+		uint length = campCliReadU32(bytes, offset);
+		offset += 4;
+		if (index == id)
+		{
+			if (length != expected.length)
+				return false;
+			for (uint character = 0; character < length; character++)
+				if ((char)bytes[offset + character] != expected[character])
+					return false;
+			return true;
+		}
+		offset += length;
+	}
+	return false;
+}
+
+uint campCliReadU32(const byte[] bytes, nuint offset) =>
+	(uint)bytes[offset] | ((uint)bytes[offset + 1] << 8)
+		| ((uint)bytes[offset + 2] << 16) | ((uint)bytes[offset + 3] << 24);
+
 internal CampCliResult runCampCliCompilationCommand(
 	CompilerService* service,
 	Workspace* workspace,
@@ -211,7 +387,9 @@ internal CampCliResult runCampCliCompilationCommand(
 		}
 		return { 0, OK, 0, identity, true };
 	}
-	ExecutionSessionCreateResult created = compilation.createSession(cancellation);
+	CampCliLogSink* logSink = new CampCliLogSink(writers.error) finally delete;
+	ExecutionOptions logOptions = campCliMakeExecutionOptions(logSink, options.logLimit);
+	ExecutionSessionCreateResult created = compilation.createSession(cancellation, logOptions);
 	if (!created.succeeded())
 	{
 		writeCampCliFailure(writers.error, "execution session", created.status);

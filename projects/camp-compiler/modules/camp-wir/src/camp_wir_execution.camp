@@ -104,6 +104,59 @@ internal CampWirMaterializationResult materializeCampWir(
 	return result;
 }
 
+/// Receives one completed `LOG` display line without exposing Waystone types
+/// through `camp-service`. Mirrors `Wstn::WirLogSink`'s contract exactly:
+/// `value` is borrowed only for the callback's duration, callbacks are
+/// synchronous and ordered, a sink must not re-enter the same execution
+/// while its own callback is active, and returning `false` abandons the
+/// remaining display lines of the current `LOG` without a trap.
+public newtype delegate bool ExecutionLogSink(const char[] value);
+
+/// Supplies the log capture policy for one execution session, mirroring the
+/// Waystone host sink contract (`WirRuntimeOptions.logInputLimit`) without
+/// exposing Waystone types. `logInputLimit` uses the same zero-default/
+/// round-to-24/~1 MiB-maximum normalization as `WirRuntimeOptions.logInputLimit`;
+/// this type does not renormalize it, the Waystone runtime does.
+public struct ExecutionOptions
+{
+	ExecutionLogSink logSink;
+	ulong logInputLimit;
+}
+
+/// Creates the Waystone-facing sink adapter only when a real sink was
+/// supplied. Deliberately isolated in its own small function rather than
+/// an inline `if (options.logSink == default) ... else new ...` at the
+/// call site inside `createCampWirExecution`: an inline check there was
+/// empirically unreliable in this bootstrap self-hosting compiler --
+/// evaluating the same `!= default` delegate comparison, or emitting the
+/// `new` guarded by it, directly inside that much larger function body
+/// caused `CampWirLogSinkAdapter` to be constructed even when no sink was
+/// ever supplied (verified with a construction counter before landing this
+/// fix), leaking the allocation. Isolating the check-and-construct pair in
+/// its own small function resolved it. See the Phase 9 progress report for
+/// the full investigation; this is a discovered compiler sharp edge, not
+/// something specific to logging worth chasing further here.
+CampWirLogSinkAdapter* campWirMakeLogSinkAdapter(ExecutionOptions options, within allocator)
+{
+	if (options.logSink == default)
+		return null;
+	return new CampWirLogSinkAdapter(options.logSink);
+}
+
+/// Bridges one `ExecutionLogSink` to `Wstn::WirLogSink` at the one place a
+/// Waystone type actually needs it -- this class is not exported.
+class CampWirLogSinkAdapter
+{
+	ExecutionLogSink sink;
+
+	CampWirLogSinkAdapter(ExecutionLogSink sink)
+	{
+		this.sink = (unscoped(this))sink;
+	}
+
+	bool invoke(const char[] value) : Wstn::WirLogSink => this.sink(value);
+}
+
 /// Owns one persistent Waystone interpreter session for a verified image.
 /// @remarks The selected target context is materialized before the runtime is
 /// created. B7.2 still uses Waystone's documented Flat64 interpreter carrier;
@@ -118,6 +171,8 @@ public escaped class CampWirExecutionSession
 	escaped ResolvedTarget* ownedTarget;
 	escaped Wstn::TargetContext* targetContext;
 	Wstn::TargetNativeImportSession* nativeImports;
+	CampWirLogSinkAdapter* logSinkAdapter;
+	ulong logInputLimit;
 
 	CampWirExecutionSession(
 		CampWirFunctionId entryFunction,
@@ -127,6 +182,8 @@ public escaped class CampWirExecutionSession
 		escaped ResolvedTarget* ownedTarget,
 		escaped Wstn::TargetContext* targetContext,
 		escaped Wstn::TargetNativeImportSession* nativeImports,
+		escaped CampWirLogSinkAdapter* logSinkAdapter,
+		ulong logInputLimit,
 		within this.allocator)
 	{
 		this.ownerAllocator = this.allocator;
@@ -137,6 +194,8 @@ public escaped class CampWirExecutionSession
 		this.ownedTarget = ownedTarget;
 		this.targetContext = targetContext;
 		this.nativeImports = nativeImports;
+		this.logSinkAdapter = logSinkAdapter;
+		this.logInputLimit = logInputLimit;
 	}
 
 	public ~CampWirExecutionSession()
@@ -148,7 +207,22 @@ public escaped class CampWirExecutionSession
 			delete this.loaded;
 			delete this.runtime;
 			delete this.ownedTarget;
+			delete this.logSinkAdapter;
 		}
+	}
+
+	public bool debugHasLogSinkAdapter() => this.logSinkAdapter != null;
+
+	/// Builds the host for one execution/debug segment. Always host-bearing --
+	/// never a separate hostless branch -- so a session with a log sink but no
+	/// target context or native imports still delivers `LOG` output; this is
+	/// the one place that guarantees a configured sink is never silently
+	/// dropped by an accidentally-hostless call.
+	void campWirSessionHost(out Wstn::WirRuntimeHost host)
+	{
+		host = { .targetContext = this.targetContext, .nativeImportSession = this.nativeImports };
+		if (this.logSinkAdapter != null)
+			host.logSink = this.logSinkAdapter.invoke;
 	}
 
 	/// Runs the module entry through its retained Waystone execution object.
@@ -172,13 +246,13 @@ public escaped class CampWirExecutionSession
 				campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default));
 		Wstn::WirRuntimeOptions options = Wstn::createWirRuntimeOptions(
 			(uint)this.entryFunction, 0);
+		options.logInputLimit = this.logInputLimit;
 		if (!campWirApplyEntryArguments(&options, arguments))
 			return makeCampWirExecutionResult(INVALID_ARGUMENT, 0,
 				campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default));
-		Wstn::WirRuntimeResult result = this.targetContext == null
-			? this.execution.call(options)
-			: this.execution.callWithHost(options, { .targetContext = this.targetContext,
-				.nativeImportSession = this.nativeImports });
+		Wstn::WirRuntimeHost host;
+		this.campWirSessionHost(out host);
+		Wstn::WirRuntimeResult result = this.execution.callWithHost(options, host);
 		if (!result.succeeded())
 			return makeCampWirExecutionResult(OperationStatus.FAILED, result.getReturnValue(),
 				campWirRuntimeDiagnostic(result.getTrap().code));
@@ -210,14 +284,13 @@ public escaped class CampWirExecutionSession
 				campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default));
 		Wstn::WirRuntimeOptions options = Wstn::createWirRuntimeOptions(
 			(uint)this.entryFunction, 0);
+		options.logInputLimit = this.logInputLimit;
 		if (!campWirApplyEntryArguments(&options, arguments))
 			return makeCampWirExecutionEvent(INVALID_ARGUMENT, TRAPPED, 0,
 				campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default));
-		Wstn::WirRuntimeHost host = { .targetContext = this.targetContext,
-			.nativeImportSession = this.nativeImports };
-		Wstn::WirRuntimeDebugResult result = this.targetContext == null
-			? this.execution.startDebug(options)
-			: this.execution.startDebug(options, &host);
+		Wstn::WirRuntimeHost host;
+		this.campWirSessionHost(out host);
+		Wstn::WirRuntimeDebugResult result = this.execution.startDebug(options, &host);
 		return campWirDebugEvent(result);
 	}
 
@@ -242,13 +315,11 @@ public escaped class CampWirExecutionSession
 		if (cancellation != null && cancellation.getCancelled())
 			return makeCampWirExecutionEvent(CANCELLED, CANCELLED, 0,
 				campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default));
-		Wstn::WirRuntimeHost host = { .targetContext = this.targetContext,
-			.nativeImportSession = this.nativeImports };
+		Wstn::WirRuntimeHost host;
+		this.campWirSessionHost(out host);
 		if (instructionBudget == 0)
 		{
-			Wstn::WirRuntimeDebugResult result = this.targetContext == null
-				? this.execution.continueDebug()
-				: this.execution.continueDebug(&host);
+			Wstn::WirRuntimeDebugResult result = this.execution.continueDebug(&host);
 			return campWirDebugEvent(result);
 		}
 		for (uint step = 0; step < instructionBudget; step++)
@@ -256,9 +327,7 @@ public escaped class CampWirExecutionSession
 			if (cancellation != null && cancellation.getCancelled())
 				return makeCampWirExecutionEvent(CANCELLED, CANCELLED, 0,
 					campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default));
-			Wstn::WirRuntimeDebugResult result = this.targetContext == null
-				? this.execution.stepIn()
-				: this.execution.stepIn(&host);
+			Wstn::WirRuntimeDebugResult result = this.execution.stepIn(&host);
 			CampWirExecutionEvent event = campWirDebugEvent(result);
 			if (event.getKind() != CampWirExecutionEventKind.PAUSED)
 				return event;
@@ -300,6 +369,7 @@ public escaped CampWirExecutionCreateResult createCampWirExecution(
 	CancellationToken* cancellation = null,
 	CampWirNativeImportProvider[] imports = default,
 	escaped ResolvedTarget* ownedTarget = null,
+	ExecutionOptions logOptions = default,
 	within allocator)
 {
 	if (cancellation != null && cancellation.getCancelled())
@@ -362,16 +432,19 @@ public escaped CampWirExecutionCreateResult createCampWirExecution(
 			return { FAILED, null, campWirTargetImportDiagnostic(providerStatus) };
 		}
 	}
+	CampWirLogSinkAdapter* logSinkAdapter = campWirMakeLogSinkAdapter(logOptions);
 	CampWirExecutionSession* session = new CampWirExecutionSession(
 		module.getEntryFunction(), runtime, loaded, executionResult.execution,
 		ownedTarget,
-		(escaped Wstn::TargetContext*)borrowResolvedTargetWaystoneContext(target), nativeImports);
+		(escaped Wstn::TargetContext*)borrowResolvedTargetWaystoneContext(target), nativeImports,
+		logSinkAdapter, logOptions.logInputLimit);
 	if (session == null)
 	{
 		delete executionResult.execution;
 		delete nativeImports;
 		delete loaded;
 		delete runtime;
+		delete logSinkAdapter;
 		return { RESOURCE_LIMIT, null,
 			campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default) };
 	}

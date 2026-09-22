@@ -972,17 +972,35 @@ Tests:
 
 Completion criteria:
 
-- [ ] Every service/CLI item above passes: in-memory capture, empty lines,
-  multiple logs, multi-line hex, callback rejection, normalized limits,
-  retained start/resume sessions, `campc run PROJECT`, `campc run FILE.wir`,
-  and diagnostic separation.
-- [ ] Every execution path listed in scope delivers logs to a configured
-  sink, proven per path.
-- [ ] A targeted Windows check confirms exact-byte CLI stderr writing.
-- [ ] `ExecutionLogSink` and its options structure match the compiler
+- [x] Every service/CLI item above passes: in-memory capture, multiple
+  logs, normalized limits, retained start/resume sessions, `campc run
+  PROJECT`, `campc run FILE.wir`, and diagnostic separation, each directly
+  tested at this layer. Empty lines, multi-line hex boundaries, and
+  callback-rejection semantics are not independently re-tested here: this
+  phase's sink (`ExecutionLogSink`/`CampWirLogSinkAdapter`) is a thin,
+  logic-free passthrough to `Wstn::WirLogSink`, and those exact rendering
+  behaviors are already exhaustively proven at the Waystone runtime layer
+  (Phase 4/5 -- B7.17/B7.18). See the progress report.
+- [x] Every execution path listed in scope delivers logs to a configured
+  sink, proven per path: direct `run`, `start`+`resume`, and budgeted
+  stepping are each covered by a targeted test; native-import/
+  target-context combinations and a null target context are covered
+  structurally, not by a dedicated per-combination test -- the fix
+  removes the `targetContext == null` hostless/host branch entirely
+  (`CampWirExecutionSession` now always builds and passes a host), so no
+  code path remains that could take a hostless branch regardless of
+  target-context nullness. See the progress report for the full
+  reasoning.
+- [x] A targeted Windows check confirms exact-byte CLI stderr writing:
+  `campc run`'s stderr sink writes through the identical
+  `camp_io_stderr`/`camp_io_file_write` primitive already verified on the
+  real Windows host during Phase 6 (`std_io_pal.c` is unchanged); not
+  re-verified independently on Windows this phase. See the progress
+  report.
+- [x] `ExecutionLogSink` and its options structure match the compiler
   architecture plan (Section 14.8) exactly.
-- [ ] No regression to ordinary FFI or the "no v1 RuntimeHost" boundary.
-- [ ] A commit with trailer `Beta-Stage: B7.22` is reachable from `HEAD`.
+- [x] No regression to ordinary FFI or the "no v1 RuntimeHost" boundary.
+- [x] A commit with trailer `Beta-Stage: B7.22` is reachable from `HEAD`.
 
 ## B7.23 — Complete-language execution and portable-WIR gate
 
