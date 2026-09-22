@@ -269,7 +269,7 @@ Completed stages retain their historical estimate columns:
 | [x] | B7.18 | Complete `LOG` for the remaining kinds and thread the sink through every execution path | 6 | 9 | 5 | 9 |
 | [x] | B7.19 | Wire `LOG` into the Waystone CLI, package, and AOT consumers | 5 | 6 | 5 | 7 |
 | [x] | B7.20 | Recognize the Camp logging intrinsic family | 4 | 8 | 3 | 9 |
-| [ ] | B7.21 | Lower logging intrinsics to explicit WIR with no import/callsite artifacts | 4 | 8 | 3 | 9 |
+| [x] | B7.21 | Lower logging intrinsics to explicit WIR with no import/callsite artifacts | 4 | 8 | 3 | 9 |
 | [ ] | B7.22 | Expose `ExecutionLogSink` capture through `camp-service` and `campc` | 5 | 8 | 5 | 8 |
 | [ ] | B7.23 | Close the complete-language execution and portable-WIR gate | 3 | 8 | 9 | 10 |
 

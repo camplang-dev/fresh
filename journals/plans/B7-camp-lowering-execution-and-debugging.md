@@ -930,10 +930,10 @@ Tests:
 
 Completion criteria:
 
-- [ ] Explicit lowering `LOG` records exist with correct side-effect flags.
-- [ ] Emitted WIR contains `LOG` and provably no call/import artifacts.
-- [ ] Ordinary extern behavior is unchanged.
-- [ ] A commit with trailer `Beta-Stage: B7.21` is reachable from `HEAD`.
+- [x] Explicit lowering `LOG` records exist with correct side-effect flags.
+- [x] Emitted WIR contains `LOG` and provably no call/import artifacts.
+- [x] Ordinary extern behavior is unchanged.
+- [x] A commit with trailer `Beta-Stage: B7.21` is reachable from `HEAD`.
 
 ## B7.22 — Beta service capture and CLI for logging
 

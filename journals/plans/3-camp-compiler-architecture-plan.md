@@ -625,13 +625,13 @@ Logging intrinsic completion criteria:
 - [x] **LOGC.3** A nonmatching declaration or ordinary source name follows
   completely ordinary Camp collision/lookup rules; no source identifier is
   globally reserved by this feature.
-- [ ] **LOGC.4** Explicit `LoweringOpcode.LOG` records carry correct
+- [x] **LOGC.4** Explicit `LoweringOpcode.LOG` records carry correct
   side-effect flags and are provable by a lowering-layer snapshot/
   validation test; array declarations evaluate each argument exactly once
   in source order.
-- [ ] **LOGC.5** Emitted WIR contains the `LOG` ABC instruction and provably
+- [x] **LOGC.5** Emitted WIR contains the `LOG` ABC instruction and provably
   no import, provider, callsite, or helper-function artifact.
-- [ ] **LOGC.6** A regression test proves ordinary non-intrinsic `extern`
+- [x] **LOGC.6** A regression test proves ordinary non-intrinsic `extern`
   declarations, including one that shares a name prefix without matching
   the exact signature, still lower as ordinary external calls.
 
