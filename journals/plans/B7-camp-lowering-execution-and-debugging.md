@@ -782,7 +782,7 @@ Completion criteria:
 - [x] Limit normalization is proven at the named boundary values with
   checked arithmetic throughout.
 - [x] Re-entrant sink rejection is proven by a targeted test.
-- [ ] A commit with trailer `Beta-Stage: B7.17` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B7.17` is reachable from `HEAD`.
 
 ## B7.18 — Waystone `LOG` runtime: remaining kinds and execution-path threading
 
@@ -819,10 +819,10 @@ Tests:
 
 Completion criteria:
 
-- [ ] `UTF8_ARRAY` and `HEX_ARRAY` boundary cases pass.
-- [ ] Every execution path delivers logs to a configured sink, proven per
+- [x] `UTF8_ARRAY` and `HEX_ARRAY` boundary cases pass.
+- [x] Every execution path delivers logs to a configured sink, proven per
   path.
-- [ ] Pure-evaluator rejection and optimizer-preservation are proven.
+- [x] Pure-evaluator rejection and optimizer-preservation are proven.
 - [ ] A commit with trailer `Beta-Stage: B7.18` is reachable from `HEAD`.
 
 ## B7.19 — Waystone `LOG` consumers: CLI, package, and AOT

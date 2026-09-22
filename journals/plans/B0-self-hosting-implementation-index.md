@@ -266,7 +266,7 @@ Completed stages retain their historical estimate columns:
 | [x] | B7.15 | Add the `LOG` opcode, `WirLogKind`, and verifier/WIRS for one scalar kind end to end | 4 | 8 | 3 | 10 |
 | [x] | B7.16 | Extend `LOG` verifier/WIRS coverage to the remaining six kinds | 6 | 6 | 3 | 8 |
 | [x] | B7.17 | Implement checked-memory `LOG` rendering, the host sink, and best-effort failure semantics | 6 | 10 | 4 | 10 |
-| [ ] | B7.18 | Complete `LOG` for the remaining kinds and thread the sink through every execution path | 6 | 9 | 5 | 9 |
+| [x] | B7.18 | Complete `LOG` for the remaining kinds and thread the sink through every execution path | 6 | 9 | 5 | 9 |
 | [ ] | B7.19 | Wire `LOG` into the Waystone CLI, package, and AOT consumers | 5 | 6 | 5 | 7 |
 | [ ] | B7.20 | Recognize the Camp logging intrinsic family | 4 | 8 | 3 | 9 |
 | [ ] | B7.21 | Lower logging intrinsics to explicit WIR with no import/callsite artifacts | 4 | 8 | 3 | 9 |

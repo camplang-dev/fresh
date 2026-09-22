@@ -494,13 +494,22 @@ public WirRuntimeResult runWirRuntimeModuleWithHost(WirRuntimeModule* module, Wi
 }
 
 /// Runs one loaded module with the legacy one-shot debugger controls.
-public WirRuntimeDebugResult debugWirRuntimeModule(WirRuntimeModule* module, WirRuntimeOptions options, WirRuntimeDebugOptions debug, within allocator)
+/// - host: Optional native-import/log host for this run; omitting it takes
+/// the same hostless path as [runWirRuntimeModule].
+public WirRuntimeDebugResult debugWirRuntimeModule(
+	WirRuntimeModule* module,
+	WirRuntimeOptions options,
+	WirRuntimeDebugOptions debug,
+	WirRuntimeHost* host = null,
+	within allocator)
 {
 	module.debugStep = debug.step;
 	module.hasBreakpoint = debug.hasBreakpoint;
 	module.breakpointFunction = debug.breakpointFunction;
 	module.breakpointPc = debug.breakpointPc;
-	WirRuntimeResult runtime = runWirRuntimeModule(module, options);
+	WirRuntimeResult runtime = host == null
+		? runWirRuntimeModule(module, options)
+		: runWirRuntimeModuleWithHost(module, options, *host);
 	WirRuntimeDebugResult result = default;
 	result.status = OK;
 	result.runtime = runtime;
@@ -2818,12 +2827,10 @@ internal long executeRuntimeAtomic(
 
 /// Executes one `LOG` instruction best-effort: renders its canonical text and
 /// offers it to the host sink.
-/// @remarks Never traps. A missing sink, an unsupported/not-yet-implemented
-/// kind, an inaccessible guest range, or any other detectable failure simply
-/// abandons this log and lets execution continue, per the WIR specification
-/// (`docs/wir/specification-draft-0.2.md` section 31.3.3). `UTF8_ARRAY` and
-/// `HEX_ARRAY` rendering lands in Stage B7.18 (Waystone plan Section 10.6);
-/// until then they are treated the same as a missing sink.
+/// @remarks Never traps. A missing sink, an inaccessible guest range, or any
+/// other detectable failure simply abandons this log and lets execution
+/// continue, per the WIR specification
+/// (`docs/wir/specification-draft-0.2.md` section 31.3.3).
 void executeRuntimeLog(
 	WirRuntimeContext* context,
 	WirImageView image,
@@ -2848,8 +2855,16 @@ void executeRuntimeLog(
 		executeRuntimeLogUtf8Z(context, sink, value, context.logInputLimit);
 		return;
 	}
-	if (kind == UTF8_ARRAY || kind == HEX_ARRAY)
+	if (kind == UTF8_ARRAY)
+	{
+		executeRuntimeLogUtf8Array(context, sink, value, (ulong)registers[instruction.c()], context.logInputLimit);
 		return;
+	}
+	if (kind == HEX_ARRAY)
+	{
+		executeRuntimeLogHexArray(context, sink, value, (ulong)registers[instruction.c()], context.logInputLimit);
+		return;
+	}
 
 	WirBoundType valueType;
 	if (!boundTypeForRuntimeRegister(image, module, function, instruction.a(), out valueType))
@@ -2970,6 +2985,150 @@ void executeRuntimeLogUtf8Z(
 		collected += 3;
 	}
 	sink(buffer[0..(nuint)collected]);
+}
+
+/// Offers `<NULL[length]>` to [sink] for a null counted-array pointer with a
+/// nonzero declared length.
+void invokeRuntimeLogNullWithLength(WirLogSink sink, ulong length)
+{
+	fixed char[32] buffer = default;
+	nuint written = 0;
+	const char[] prefix = "<NULL[";
+	for (nuint index = 0; index < prefix.length; index++)
+	{
+		buffer[written] = prefix[index];
+		written++;
+	}
+	char[] digits = length.toString();
+	for (nuint digitIndex = 0; digitIndex < digits.length; digitIndex++)
+	{
+		buffer[written] = digits[digitIndex];
+		written++;
+	}
+	buffer[written] = ']';
+	written++;
+	buffer[written] = '>';
+	written++;
+	sink(buffer[0..written]);
+}
+
+/// Renders one `UTF8_ARRAY` value per the WIR specification
+/// (section 31.3.4) and offers it to [sink].
+/// @remarks An inaccessible guest range abandons this log without a trap;
+/// execution continues normally.
+void executeRuntimeLogUtf8Array(
+	WirRuntimeContext* context,
+	WirLogSink sink,
+	long address,
+	ulong length,
+	ulong limit,
+	within allocator)
+{
+	if (length == 0)
+	{
+		sink("");
+		return;
+	}
+	if (address == 0)
+	{
+		invokeRuntimeLogNullWithLength(sink, length);
+		return;
+	}
+	ulong consider = length < limit ? length : limit;
+	char[] buffer = new char[(nuint)(consider * 5) + 3] finally delete;
+	nuint written = 0;
+	for (ulong index = 0; index < consider; index++)
+	{
+		ulong memoryOffset = 0;
+		if (!runtimeAddressRange(context, address + (long)index, 1, out memoryOffset))
+			return;
+		byte value = context.memory[(nuint)memoryOffset];
+		if (value == 0)
+		{
+			buffer[written] = '<'; written++;
+			buffer[written] = 'N'; written++;
+			buffer[written] = 'U'; written++;
+			buffer[written] = 'L'; written++;
+			buffer[written] = '>'; written++;
+		}
+		else
+		{
+			buffer[written] = (char)value;
+			written++;
+		}
+	}
+	if (length > limit)
+	{
+		buffer[written] = '.'; written++;
+		buffer[written] = '.'; written++;
+		buffer[written] = '.'; written++;
+	}
+	sink(buffer[0..written]);
+}
+
+/// Renders one `HEX_ARRAY` value as consecutive 24-byte display lines per the
+/// WIR specification (section 31.3.4), offering one callback per line to
+/// [sink].
+/// @remarks An inaccessible guest range abandons the remaining (incomplete)
+/// line and every later line without a trap; already-sent complete lines
+/// remain sent, matching "abandons the current log" for a log that has
+/// already produced some display-line callbacks.
+void executeRuntimeLogHexArray(
+	WirRuntimeContext* context,
+	WirLogSink sink,
+	long address,
+	ulong length,
+	ulong limit,
+	within allocator)
+{
+	if (length == 0)
+	{
+		sink("");
+		return;
+	}
+	if (address == 0)
+	{
+		invokeRuntimeLogNullWithLength(sink, length);
+		return;
+	}
+	ulong consider = length < limit ? length : limit;
+	bool truncated = length > limit;
+	fixed char[74] lineBuffer = default;
+	nuint lineLength = 0;
+	ulong lineByteCount = 0;
+	for (ulong index = 0; index < consider; index++)
+	{
+		ulong memoryOffset = 0;
+		if (!runtimeAddressRange(context, address + (long)index, 1, out memoryOffset))
+			return;
+		byte value = context.memory[(nuint)memoryOffset];
+		if (lineByteCount > 0)
+		{
+			lineBuffer[lineLength] = ' ';
+			lineLength++;
+		}
+		byte high = (byte)(value >> 4);
+		byte low = (byte)(value & (byte)0xF);
+		lineBuffer[lineLength] = high < 10 ? (char)('0' + high) : (char)('A' + (high - 10));
+		lineLength++;
+		lineBuffer[lineLength] = low < 10 ? (char)('0' + low) : (char)('A' + (low - 10));
+		lineLength++;
+		lineByteCount++;
+		bool isFinalConsideredByte = index == consider - 1;
+		if (lineByteCount == 24 || isFinalConsideredByte)
+		{
+			if (isFinalConsideredByte && truncated)
+			{
+				lineBuffer[lineLength] = '.'; lineLength++;
+				lineBuffer[lineLength] = '.'; lineLength++;
+				lineBuffer[lineLength] = '.'; lineLength++;
+			}
+			if (!sink(lineBuffer[0..lineLength]))
+				return;
+			lineLength = 0;
+			lineByteCount = 0;
+		}
+	}
 }
 
 uint runtimeObjectIndex(long address)
