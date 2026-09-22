@@ -71,7 +71,8 @@ moves to B8; coverage and Camp debugging move to B10.
 | B7.8 | Former B7.13 ordinary extern/FFI stage plus interpreted `--import`; atomics move to B8 |
 | B7.9 | Former B7.14 build/run stage, narrowed to a working B7.1–B7.8 compiler slice and real Hello World |
 | B7.10–B7.14 | Former B7.7–B7.11 generic, error, closure, iterator, and async lowering, each integrated into the working compiler |
-| B7.15 | Complete-language execution and portable-WIR gate |
+| B7.15–B7.22 | New: the Waystone `LOG` opcode/runtime/consumers and the Camp logging-intrinsic recognition/lowering/service surface, authorized by the waystone-logging proposal after B7.1–B7.14 were already planned; assigned here because B7 was the active segment when the proposal was authorized, not because the feature is language-lowering work in the sense of B7.1–B7.14 |
+| B7.23 | Former B7.15: complete-language execution and portable-WIR gate |
 
 ## B7.1 — Visible declaration expansion and semantic-graph conformance
 
@@ -665,7 +666,321 @@ Completion criteria:
 - [ ] No scoped/stack-backed value illegally crosses a suspension or yield.
 - [ ] A commit with trailer `Beta-Stage: B7.14` is reachable from `HEAD`.
 
-## B7.15 — Complete-language execution and portable-WIR gate
+## B7.15 — Waystone `LOG` opcode, `WirLogKind`, and verifier/WIRS for one kind
+
+Canonical reference: WIR specification §31.3; Waystone plan Section 10.6.
+
+Work:
+
+- Add `WirOpcode.LOG = 0xA3`, the complete seven-value `WirLogKind` enum (all
+  seven values, though only `REG_SIGNED` is exercised end to end this
+  stage), the ABC instruction form, opcode classification/instruction
+  traits, `WirFeature.LOGGING = 6`, and the format 0.1→0.2 minor bump to
+  `wstn-core`, plus compatibility fixtures for the new opcode's
+  presence/absence.
+- Implement `wstn-verify` acceptance/rejection for `REG_SIGNED`, including
+  that `B` is validated as an immediate and `C` as conditional, and that
+  generic ABC register validation does not accidentally treat the kind as a
+  register or ignore the counted length.
+- Implement `wstn-wirs` canonical spelling, parser, assembler,
+  disassembler, and a round trip for `REG_SIGNED`, plus malformed-input
+  diagnostics.
+
+Tests:
+
+- Round-trip a valid `LOG` image using `REG_SIGNED` through WIRS and verify
+  it; reject bad kind, bad register class, and a nonzero `C` where zero is
+  required.
+- Prove format/feature version behavior with a compatibility fixture and
+  that existing released opcodes remain stable in classification tests.
+
+Completion criteria:
+
+- [ ] A valid `LOG` image using `REG_SIGNED` round-trips through WIRS and
+  verifies.
+- [ ] Invalid forms (bad kind, bad register class, nonzero `C` where
+  required zero) are rejected precisely.
+- [ ] Format/feature version behavior is explicit and covered by a
+  compatibility fixture.
+- [ ] Existing released opcodes remain stable; no regression in opcode
+  classification tests.
+- [ ] A commit with trailer `Beta-Stage: B7.15` is reachable from `HEAD`.
+
+## B7.16 — Waystone `LOG` verifier/WIRS for the remaining six kinds
+
+Canonical reference: WIR specification §31.3; Waystone plan Section 10.6.
+
+Work:
+
+- Extend B7.15's proven pattern to `REG_BOOL`, `REG_UNSIGNED`, `REG_HEX`,
+  `UTF8_Z`, `UTF8_ARRAY`, and `HEX_ARRAY` in `wstn-verify` and `wstn-wirs`:
+  register-class/memory-pointer/counted-length verifier rules, WIRS round
+  trips, and malformed-kind/operand fixtures for each.
+
+Tests:
+
+- Cover every bullet under WIR specification §31.3.2's verifier rules and a
+  WIRS round trip for all seven kinds, including target-width natural
+  integer register validation for the counted kinds.
+
+Completion criteria:
+
+- [ ] Every kind's verifier acceptance/rejection and WIRS round trip is
+  proven, including malformed-kind/operand fixtures.
+- [ ] Target-width natural-integer register validation is covered for
+  `UTF8_ARRAY` and `HEX_ARRAY`.
+- [ ] A commit with trailer `Beta-Stage: B7.16` is reachable from `HEAD`.
+
+## B7.17 — Waystone `LOG` runtime: checked memory and core rendering
+
+Canonical reference: WIR specification §31.3.3-§31.3.6; Waystone plan
+Section 10.6.
+
+Work:
+
+- Implement checked guest-pointer-to-host-range translation in
+  `wstn-runtime`, bounded by the display policy's actual inspection range,
+  never a general unchecked read.
+- Add the `WirLogSink`/`WirRuntimeHost.logSink` field and its lifetime/
+  concurrency contract, including the re-entrancy rule: a sink must not
+  re-enter the same execution while its own callback is active, wired into
+  the runtime's existing execution-ownership/busy protection rather than a
+  parallel check, and a callback may not mutate guest memory underlying a
+  borrowed view.
+- Implement canonical rendering for `REG_BOOL`/`REG_SIGNED`/`REG_UNSIGNED`/
+  `REG_HEX` and `UTF8_Z` (the `L`/`L+1` scan-and-ellipsis algorithm,
+  including the exact boundary case where a terminator at position `L+1`
+  means an exact `L`-unit string with no ellipsis).
+- Implement the complete best-effort failure matrix: no sink installed,
+  sink returns `false`, display limit truncates, scratch allocation fails,
+  `UTF8_Z` null pointer, counted-array null/zero-length — none may become a
+  deliberate Waystone trap.
+- Implement `WirRuntimeOptions.logInputLimit` normalization (zero → default
+  480, round up to nearest 24, reject above the ~1 MiB maximum) with
+  checked arithmetic throughout.
+
+Tests:
+
+- Prove every scalar kind and `UTF8_Z` render exactly, at the boundary
+  cases in WIR specification §31.3.4 (0/1/479/480/481 code units for
+  `UTF8_Z`, exact padded hex at every width, signed min/max, unsigned max).
+- Prove the full best-effort matrix traps nothing, that a missing sink
+  silently discards, that a `false` return abandons only the current
+  `LOG`'s remaining lines while later `LOG`s still reach the sink.
+- Prove limit normalization at 0, 1, 24, 25, 480, the maximum, and
+  one-over-maximum.
+- Prove a sink callback attempting to re-enter the same execution is
+  rejected by existing ownership/busy protection with a targeted test, not
+  merely a comment.
+
+Completion criteria:
+
+- [ ] Every scalar kind and `UTF8_Z` render exactly per specification,
+  proven at the named boundary cases.
+- [ ] The full best-effort matrix is proven; a missing sink discards
+  silently and a `false` return abandons only the current `LOG`.
+- [ ] Limit normalization is proven at the named boundary values with
+  checked arithmetic throughout.
+- [ ] Re-entrant sink rejection is proven by a targeted test.
+- [ ] A commit with trailer `Beta-Stage: B7.17` is reachable from `HEAD`.
+
+## B7.18 — Waystone `LOG` runtime: remaining kinds and execution-path threading
+
+Canonical reference: WIR specification §31.3.4; Waystone plan Section 10.6;
+compiler architecture plan Section 12.2's "no v1 RuntimeHost" boundary.
+
+Work:
+
+- Implement `UTF8_ARRAY` rendering (`<NUL>` byte replacement,
+  `<NULL[length]>`, ellipsis when declared length exceeds `L`) and
+  `HEX_ARRAY` rendering (24-byte display lines, one callback per line, exact
+  spacing/uppercase digits, final-line ellipsis, no separate ellipsis-only
+  line).
+- Thread the sink and normalized limit through every execution path: direct
+  `run`, persistent `start` followed by any number of `resume` calls,
+  budgeted stepping, every native-import/target-context combination
+  including sessions whose target context is null, and native callback
+  re-entry where the target supports it.
+- Audit existing hostless-Waystone-API call sites so host selection
+  considers the log sink independently; a session with a sink configured
+  must never silently take a branch that ignores it.
+- Reject `LOG` in the pure/side-effect-free expression evaluator.
+- Preserve `LOG` in materialization/reachability/optimization as an
+  observable side effect: never deleted, reordered across other effects,
+  duplicated, or speculated, with source/debug mappings intact.
+
+Tests:
+
+- Prove `UTF8_ARRAY` and `HEX_ARRAY` boundary cases (0/1/23/24/25/479/480/
+  481 bytes for `HEX_ARRAY`; the analogous set for `UTF8_ARRAY`).
+- Prove every execution path listed above delivers logs to a configured
+  sink with a targeted test per path, not just direct run.
+- Prove the pure-evaluator rejection and optimizer-preservation behavior.
+
+Completion criteria:
+
+- [ ] `UTF8_ARRAY` and `HEX_ARRAY` boundary cases pass.
+- [ ] Every execution path delivers logs to a configured sink, proven per
+  path.
+- [ ] Pure-evaluator rejection and optimizer-preservation are proven.
+- [ ] A commit with trailer `Beta-Stage: B7.18` is reachable from `HEAD`.
+
+## B7.19 — Waystone `LOG` consumers: CLI, package, and AOT
+
+Canonical reference: Waystone plan Section 10.6.
+
+Work:
+
+- `wstn-cli`/`wstn-tool`: install an exact-code-unit stderr sink for `run`
+  and any debug execution command, writing one LF after every callback; add
+  `--log-limit BYTES`; keep diagnostic text separate from logged data.
+- `wstn-pack`/`wstn-aot`: lower `LOG` to a private formatter/sink helper;
+  interpreted executable packages default to stderr; embedding APIs offer a
+  host sink, and omitting one deliberately discards logs under the public
+  contract; update the `wir_pack` generated interpreter's own opcode
+  dispatch explicitly.
+- Public docs/headers: ownership, borrowing, ordering, limits, concurrency,
+  best-effort failure behavior, and the explicit absence of UTF
+  decoding/validation.
+
+Tests:
+
+- Verify `waystone run` emits exact stderr bytes with one LF per
+  display-line callback, against the exact-code-unit requirement (not
+  text-mode line translation).
+- Verify package/AOT behavior implements `LOG` or documents/enforces an
+  explicitly planned unreleased boundary; no consumer treats `LOG` as an
+  unknown no-op.
+- Add a targeted Windows smoke check proving the CLI stderr sink does not go
+  through a text-mode write that could translate LF bytes.
+
+Completion criteria:
+
+- [ ] `waystone run` emits exact stderr bytes with one LF per callback.
+- [ ] Package/AOT behavior is implemented or an explicitly planned
+  unreleased boundary is documented and enforced.
+- [ ] A targeted Windows check confirms exact-byte stderr writing.
+- [ ] Waystone's `LOG` seven-kind matrix and CLI stderr behavior close on
+  macOS, Windows, and Linux.
+- [ ] A commit with trailer `Beta-Stage: B7.19` is reachable from `HEAD`.
+
+## B7.20 — Beta semantic recognition of the logging intrinsic family
+
+Canonical reference: compiler architecture plan Section 8.5.
+
+Work:
+
+- Add one shared intrinsic-contract table in the lowest practical semantic
+  layer, consulted by both declaration validation and call lowering.
+- Match `SymbolDescriptor.getNativeName()` — never raw syntax text —
+  against the exact identity tables (compiler plan Section 8.5; Waystone
+  plan Section 10.6).
+- Validate exact return type, parameter count, parameter names, parameter
+  types, qualifiers, and reject `@import`/nondefault call-spec on a
+  matching identity.
+- Diagnose a matching identity with a malformed declaration; it must never
+  silently fall back to an external call.
+- Preserve the explicit non-goal: a nonmatching declaration or ordinary
+  source name follows completely ordinary Camp rules, with no globally
+  reserved identifier and no special-cased collision diagnostic.
+
+Tests:
+
+- Cover the preferred spelling and `@symbol` aliases, effective-symbol
+  matching after ordinary namespace rules, every exact scalar and memory
+  signature, every malformed-declaration case, ordinary source collisions,
+  and nonmatching-declaration ordinary behavior.
+
+Completion criteria:
+
+- [ ] Every declaration-acceptance/rejection case above passes.
+- [ ] A commit with trailer `Beta-Stage: B7.20` is reachable from `HEAD`.
+
+## B7.21 — Beta lowering and WIR emission for the logging intrinsics
+
+Canonical reference: compiler architecture plan Section 8.5.
+
+Work:
+
+- Add `LoweringOpcode.LOG` and a compact `LoweringLogKind` mirroring the WIR
+  kinds; do not overload the existing generic `LoweringOpcode.INTRINSIC`,
+  and do not create a `CALL_EXTERN` only to rewrite it later.
+- Carry value/pointer plus optional length as ordinary value operands.
+- Validate array declarations in source form, then use the compiler's
+  ordinary ABI expansion for pointer+length, evaluating each argument
+  exactly once in ordinary Camp order.
+- `camp-wir`: map `LoweringOpcode.LOG` directly to the Waystone ABC
+  instruction, emitting no function declaration, import, provider,
+  callsite, callback thunk, or call-base scratch; ensure portable-WIR
+  dependency collection treats the operation as self-contained and
+  effectful.
+
+Tests:
+
+- Prove explicit lowering `LOG` records exist with correct side-effect
+  flags via a lowering-layer snapshot/validation test.
+- Prove emitted WIR contains `LOG` and provably no call/import artifacts (an
+  absence assertion, not just a presence assertion).
+- Prove a regression test that a nonmatching `extern` declaration still
+  lowers as an ordinary external call.
+
+Completion criteria:
+
+- [ ] Explicit lowering `LOG` records exist with correct side-effect flags.
+- [ ] Emitted WIR contains `LOG` and provably no call/import artifacts.
+- [ ] Ordinary extern behavior is unchanged.
+- [ ] A commit with trailer `Beta-Stage: B7.21` is reachable from `HEAD`.
+
+## B7.22 — Beta service capture and CLI for logging
+
+Canonical reference: compiler architecture plan Sections 12.2, 14.8, 16.1.
+
+Work:
+
+- Add the `ExecutionLogSink` delegate and `ExecutionOptions` carrying the
+  sink and `logInputLimit`, exposed without leaking Waystone types through
+  `camp-service`.
+- Thread the sink through `CampWirExecutionSession`'s every path: direct
+  `run`/`runWithArguments`, `start`+any number of `resume` calls, budgeted
+  stepping, native-import/target-context combinations, and sessions with a
+  null target context.
+- Keep logs out of `ExecutionResult`; a capture host wanting CLI-equivalent
+  output appends each callback plus LF itself.
+- `campc run PROJECT`: install a sink backed by the CLI's error
+  destination, writing each callback exactly plus one LF, preserving Camp
+  `char` code units rather than decoding/normalizing them.
+- Add `campc run FILE.wir` as a thin artifact-execution path (verify,
+  select/materialize for the requested/host target, execute through
+  `camp-wir`) that does not reimplement the Waystone runtime.
+- Add `--log-limit BYTES`, and keep compiler diagnostics separate from
+  successful log bytes (no `campc:` decoration on log output).
+
+Tests:
+
+- Cover in-memory capture, empty lines, multiple logs, multi-line hex,
+  callback rejection, normalized limits, and retained start/resume
+  sessions.
+- Cover `campc run PROJECT`, `campc run FILE.wir`, and diagnostic
+  separation.
+- Add a targeted Windows check confirming `campc run`'s CLI stderr sink
+  writes exact bytes with no text-mode LF translation.
+- Prove no regression to ordinary FFI or the "no v1 RuntimeHost" boundary.
+
+Completion criteria:
+
+- [ ] Every service/CLI item above passes: in-memory capture, empty lines,
+  multiple logs, multi-line hex, callback rejection, normalized limits,
+  retained start/resume sessions, `campc run PROJECT`, `campc run FILE.wir`,
+  and diagnostic separation.
+- [ ] Every execution path listed in scope delivers logs to a configured
+  sink, proven per path.
+- [ ] A targeted Windows check confirms exact-byte CLI stderr writing.
+- [ ] `ExecutionLogSink` and its options structure match the compiler
+  architecture plan (Section 14.8) exactly.
+- [ ] No regression to ordinary FFI or the "no v1 RuntimeHost" boundary.
+- [ ] A commit with trailer `Beta-Stage: B7.22` is reachable from `HEAD`.
+
+## B7.23 — Complete-language execution and portable-WIR gate
 
 Work:
 
@@ -704,13 +1019,13 @@ Completion criteria:
   examples compile in CI.
 - [ ] The B7 debt register has no gate blocker and records expansion, interpreter,
   mapping, incremental, CLI startup/build/run, and memory baselines.
-- [ ] A commit with trailer `Beta-Stage: B7.15` is reachable from `HEAD`.
+- [ ] A commit with trailer `Beta-Stage: B7.23` is reachable from `HEAD`.
 
 ## Segment gate and hands-on result
 
 B8 may start only after all B7 criteria and its B0 box are checked. Basic
 `campc build` and `campc run` remain available from B7.3, B7.9 makes them useful
-for the accumulated core/native surface and real Hello World, and B7.15
+for the accumulated core/native surface and real Hello World, and B7.23
 completes their language/runtime coverage without replacing those command
 paths. This program:
 

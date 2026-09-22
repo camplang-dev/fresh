@@ -562,6 +562,79 @@ Completion criteria:
   for `HAS_INT64=false`, while unsupported ordinary 64-bit operations require
   availability proof or produce a selected-target diagnostic.
 
+### 8.5 Logging intrinsic recognition and lowering
+
+Camp recognizes a fixed family of `extern` declarations whose effective
+native symbol (`SymbolDescriptor.getNativeName()` — never raw syntax text)
+begins with `__intrinsic_log_`, using the same five-step contract as the
+atomic intrinsic bridge (Section 17.4): ordinary binding/overload selection
+first; require a body-less `extern`; compare the effective native symbol
+against an exact identity; validate exact return type, parameter count,
+names, types, and qualifiers, and reject `@import`/a nondefault call spec on
+a match; diagnose a matching identity with a malformed declaration as a
+semantic error, never a fallback external call; and leave a nonmatching
+declaration or ordinary source name to completely ordinary Camp rules — no
+source identifier is globally reserved and no special-cased collision
+diagnostic exists. One shared intrinsic-contract table in the lowest
+practical semantic layer is consulted by both declaration validation and
+call lowering so they cannot drift apart.
+
+The exact scalar (`__intrinsic_log_bool`, `__intrinsic_log_i8` through
+`__intrinsic_log_nuint`, and their `__intrinsic_log_hex_*` counterparts),
+text (`__intrinsic_log_string`), and byte (`__intrinsic_log_utf8_array`,
+`__intrinsic_log_hex_array`, each with an array-parameter and an explicit
+pointer-plus-`nuint`-length overload) identities are frozen by the logging
+proposal and the companion Waystone plan (Section 10.6); this plan does not
+duplicate that table and treats it as authoritative.
+
+Portable lowering represents the operation explicitly rather than
+overloading the generic `LoweringOpcode.INTRINSIC` with a hidden string
+convention, and never creates a `LoweringOpcode.CALL_EXTERN` only to rewrite
+it later:
+
+- `LoweringOpcode.LOG` carries value/pointer plus an optional length as
+  ordinary value operands;
+- a compact `LoweringLogKind` mirrors the language-neutral WIR `WirLogKind`
+  values; and
+- an array-shaped declaration is validated in source form, then uses the
+  compiler's ordinary ABI expansion to obtain the pointer and `nuint`
+  length, evaluating each argument exactly once in ordinary Camp order.
+
+`camp-wir` maps `LoweringOpcode.LOG` directly to the Waystone `LOG` ABC
+instruction (`A` the assigned value/pointer register, `B` the immediate
+`WirLogKind`, `C` the assigned length register or zero). It emits no
+function declaration, import, provider, callsite, callback thunk, or
+call-base scratch, and portable-WIR dependency collection treats the
+operation as self-contained and effectful — the same no-import-artifact
+guarantee the atomic intrinsic bridge already provides for
+`ATOMIC.XCHG`/`ATOMIC.CMPXCHG`.
+
+`camp-service` exposes the same capture mechanism without leaking Waystone
+types; see Section 14.8.
+
+Logging intrinsic completion criteria:
+
+- [ ] **LOGC.1** Recognition matches the effective native symbol after
+  ordinary binding/overload resolution, accepts the preferred spelling and
+  `@symbol` aliases, and validates every exact scalar and memory signature
+  in the frozen identity table.
+- [ ] **LOGC.2** Every malformed case (wrong return type, parameter
+  count/name/type/qualifier, `@import`, nondefault call spec, non-extern or
+  bodied declaration) on a matching identity is a semantic diagnostic, never
+  a fallback external call.
+- [ ] **LOGC.3** A nonmatching declaration or ordinary source name follows
+  completely ordinary Camp collision/lookup rules; no source identifier is
+  globally reserved by this feature.
+- [ ] **LOGC.4** Explicit `LoweringOpcode.LOG` records carry correct
+  side-effect flags and are provable by a lowering-layer snapshot/
+  validation test; array declarations evaluate each argument exactly once
+  in source order.
+- [ ] **LOGC.5** Emitted WIR contains the `LOG` ABC instruction and provably
+  no import, provider, callsite, or helper-function artifact.
+- [ ] **LOGC.6** A regression test proves ordinary non-intrinsic `extern`
+  declarations, including one that shares a name prefix without matching
+  the exact signature, still lower as ordinary external calls.
+
 ## 9. Incremental compilation
 
 ### 9.1 Query graph
@@ -948,6 +1021,15 @@ cooperates.
 cannot intercept calls made by interpreted code. Untrusted code requires an
 external process/OS sandbox. Deterministic simulation, record/replay, and import
 substitution are separate post-v1 architectures.
+
+This boundary admits one narrow, specified exception. `LOG` (Waystone plan
+Section 10.6) is a single core WIR observation operation with a bounded
+display-line sink, recognized from a fixed Camp intrinsic identity family
+(Section 8.5) and exposed to `camp-service` as `ExecutionLogSink` (Section
+14.8). It does not authorize a general runtime-host, standard-I/O
+interception, or syscall-observation architecture: ordinary file, console,
+environment, time, and other native `extern` calls remain outside compiler
+observation exactly as described above.
 
 ### 12.3 Async and iterators
 
@@ -1410,6 +1492,37 @@ pointer. Session resume invalidates it. Test and coverage classes similarly
 offer cooperative resume, borrowed result arrays, document/region paging, hit
 counts, and allocator-owned merge.
 
+`ExecutionSession` additionally accepts an options structure carrying a
+Camp-facing line sink and its normalized input limit, mirroring the Waystone
+host sink contract (Waystone plan Section 10.6) without exposing Waystone
+types:
+
+```camp
+export newtype delegate bool ExecutionLogSink(const char[] value);
+
+export struct ExecutionOptions {
+    ExecutionLogSink logSink;
+    ulong logInputLimit;
+}
+```
+
+The session retains only the delegate value under Camp's normal delegate
+lifetime rules; callback character views remain borrowed only for the
+callback's duration, exactly like `WirLogSink`. `logInputLimit` uses the
+same zero-default/round-to-24/~1 MiB-maximum normalization as
+`WirRuntimeOptions.logInputLimit`. `CampWirExecutionSession` threads the
+sink through direct `run`/`runWithArguments`, `start` followed by any number
+of `resume` calls, budgeted stepping, every native-import/target-context
+combination, and sessions whose target context is otherwise null — after
+logging, host selection considers the log sink independently, so a session
+with a sink configured never silently takes a hostless branch.
+`ExecutionResult` stays a bounded terminal status/exit-code/diagnostic
+value; a capture host wanting CLI-equivalent output appends each callback
+value plus LF itself. Missing/rejecting log sinks, null logging inputs,
+truncation, and logging scratch allocation failure never become service
+execution diagnostics; ordinary verification, source evaluation, and target
+memory faults keep their existing diagnostic behavior.
+
 ### 14.9 API freeze criteria
 
 - [ ] **API.1** Every public type used by an exported signature is directly
@@ -1702,6 +1815,19 @@ imports, raw links, and framework publication. An option accepted before its
 owning stage returns a stable incomplete-feature diagnostic rather than being
 ignored. The build-operation predicate that will express interpreter-only
 imports remains unnamed until the AOT request model is frozen.
+
+`campc run PROJECT` installs a sink backed by the CLI's error destination: it
+writes each callback value exactly, with no prefix, then one ASCII LF,
+preserving Camp `char` code units rather than decoding or normalizing them
+(log data need not be valid UTF-8). `campc run FILE.wir` is a thin
+Camp-facing artifact execution path — verify, select/materialize for the
+requested or host target, execute through `camp-wir` — using the same sink
+and limits; it does not compile source and does not reimplement the Waystone
+runtime. `--log-limit BYTES` selects the per-log input limit using the
+rounding/default/maximum rules in the Waystone plan (Section 10.6); the
+`camp-service` session option (Section 14.8) remains the authoritative
+programmatic control. Compiler diagnostics remain on stderr as diagnostics
+only; successful log bytes receive no `campc:` decoration.
 
 For interpretation, ordinary externs search the active explicit shared-library
 providers and bind only when exactly one exports the requested native symbol.

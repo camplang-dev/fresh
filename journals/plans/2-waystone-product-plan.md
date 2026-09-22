@@ -986,6 +986,98 @@ Atomic completion criteria:
 - [ ] **ATOM.4** Atomic WIR contains no import/call/helper identity in its
   portable surface, and private AOT helpers never become package/runtime ABI.
 
+### 10.6 LOG opcode and host sink
+
+Waystone reserves `WirOpcode.LOG = 0xA3`, the seven-value `WirLogKind` enum,
+and `WirFeature.LOGGING = 6` as a narrow, permanent core exception to the
+general `CALL.INTRINSIC` host-service guidance (WIR specification §30.5;
+compiler architecture plan Section 12.2): `LOG` must keep working while
+import/provider discovery, callsite descriptors, and calling conventions are
+themselves the systems under test. It is a normal observable effect, never
+debug-only metadata, and materialization/reachability/optimization must not
+delete, reorder across another observable operation, duplicate, or speculate
+it.
+
+The complete normative encoding, static verification, runtime memory/
+best-effort behavior, canonical rendering algorithm for all seven kinds,
+input-limit normalization, and host sink contract are specified in the WIR
+specification (`docs/wir/specification-draft-0.2.md` §31.3) and are not
+restated here. Every kind and named boundary case has one frozen input/
+expected-output vector in the shared cross-implementation specification at
+`/Users/andrew/Projects/camplang/waystone-logging-conformance-vectors.md`,
+which Waystone, beta, and bootstrap tests all target so the three
+implementations are reconciled continuously rather than only at the final
+conformance gate. This plan records ownership and cross-cutting obligations
+only:
+
+- `wstn-core` owns the opcode, `WirLogKind` enum, format/feature version, and
+  compatibility fixtures proving `LOG`'s presence/absence round-trips under
+  format 0.1/0.2.
+- `wstn-verify` owns conditional ABC validation: `B` is an immediate kind,
+  `C` is conditional on `B`, and generic register validation must not
+  mistake either for an unconditional register operand.
+- `wstn-wirs` owns canonical spelling, parser, assembler, disassembler, and
+  round trips for all seven kinds plus malformed-input diagnostics.
+- `wstn-runtime` owns checked guest-pointer translation bounded by the
+  display policy, the `WirLogSink`/`WirRuntimeHost.logSink` field and its
+  re-entrancy rule (wired into the runtime's existing execution-ownership/
+  busy protection, not a parallel mechanism),
+  `WirRuntimeOptions.logInputLimit` normalization, and the best-effort
+  failure matrix across direct run, persistent start/resume, stepping, and
+  native-callback re-entry.
+- `wstn-cli`/`wstn-tool` own an exact-code-unit stderr sink for `waystone
+  run` and debug execution commands, writing one LF after every callback,
+  and `--log-limit BYTES`.
+- `wstn-pack`/`wstn-aot` own lowering `LOG` to a private formatter/sink
+  helper; interpreted executable packages default to stderr, embedding APIs
+  offer a host sink, and omitting one deliberately discards logs under the
+  public contract. The `wir_pack` generated interpreter's own opcode
+  dispatch must be updated explicitly — it is a separate consumer from the
+  in-process interpreter.
+- materialization/reachability/optimization preserve `LOG` as specified
+  above and retain its source/debug mappings.
+- expression evaluation rejects `LOG` in the pure/side-effect-free evaluator
+  unless a later, separately authorized product decision defines an
+  explicit effectful evaluation mode.
+- public docs/headers document ownership, borrowing, ordering, limits,
+  concurrency, best-effort failure behavior, and the explicit absence of UTF
+  decoding/validation.
+
+Logging completion criteria:
+
+- [ ] **LOG.1** `wstn-core` opcode/kind/feature numbers and format-version
+  behavior match the WIR specification exactly and are covered by
+  compatibility fixtures; existing released opcodes remain stable.
+- [ ] **LOG.2** `wstn-verify` accepts every valid kind/register/memory
+  combination and precisely rejects every invalid `B`, invalid `C`, wrong
+  register class, and wrong pointer/address-space combination named in the
+  specification.
+- [ ] **LOG.3** `wstn-wirs` round-trips all seven kinds and diagnoses
+  malformed kind/operand input.
+- [ ] **LOG.4** `wstn-runtime` renders every kind exactly per the
+  specification's boundary cases (bool zero/nonzero; signed/unsigned
+  min/max; padded hex at every width; `UTF8_Z`/`UTF8_ARRAY`/`HEX_ARRAY` at
+  their named boundary lengths; null/empty/`<NULL>`/`<NULL[length]>`/
+  `<NUL>`/ellipsis cases) and proves the complete best-effort failure matrix
+  traps nothing.
+- [ ] **LOG.5** The sink and normalized limit reach every execution path:
+  direct run, `start`/any number of `resume` calls, budgeted stepping,
+  every native-import/target-context combination including a null target
+  context, and native callback re-entry where the target supports it; a
+  sink attempting to re-enter the same execution is rejected by existing
+  ownership/busy protection.
+- [ ] **LOG.6** `LOG` survives materialization/reachability/optimization as
+  an observable effect with intact source/debug mappings, and is rejected
+  in the pure/side-effect-free expression evaluator.
+- [ ] **LOG.7** `waystone run` and debug execution commands emit exact
+  stderr bytes with exactly one LF per display-line callback; `--log-limit`
+  normalizes per the specification.
+- [ ] **LOG.8** `wstn-pack`/`wstn-aot`, including the `wir_pack` generated
+  interpreter's own dispatch, implement `LOG` consistently with the
+  interpreter; no released consumer treats `LOG` as an unknown no-op.
+- [ ] **LOG.9** The seven-kind matrix and CLI stderr behavior close on
+  macOS, Windows, and Linux with byte-identical results.
+
 Completion criteria:
 
 - [ ] **RUN.1** Persistent runtime API runs repeated entries/sessions without

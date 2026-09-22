@@ -79,7 +79,7 @@ dependency role; this map does not authorize empty scaffolding.
 | B4 | `wstn-runtime`, `wstn-wirs`, `wstn-cli` |
 | B5 | `camp-core`, `camp-syntax`, `camp-build`, `camp-workspace`, initial `camp-service`, `camp-cli` |
 | B6 | `camp-symbols`, `camp-semantics`, `camp-expansion`, `camp-metadata`, `camp-packages`, `camp-workspace`; `wstn-runtime`, `wstn-debug` readiness |
-| B7 | `camp-symbols`, `camp-expansion`, `camp-semantics`, `camp-metadata`, `camp-lowering`, `camp-wir`, `camp-service`, `camp-cli`; minimum surviving stdlib console/string slice |
+| B7 | `camp-symbols`, `camp-expansion`, `camp-semantics`, `camp-metadata`, `camp-lowering`, `camp-wir`, `camp-service`, `camp-cli`; minimum surviving stdlib console/string slice; `LOG`-opcode additions to `wstn-core`, `wstn-verify`, `wstn-wirs`, `wstn-runtime`, `wstn-cli`, `wstn-tool`, `wstn-pack`, `wstn-aot` (Stages B7.15-B7.19) |
 | B8 | `camp-test`, `camp-service`, `camp-cli`, `std-lib` |
 | B9 | `camp-packages`, `camp-workspace`, `camp-wir`, `camp-service`, `camp-cli`, `camp-lsp`, `ext-ansiterm`, `ext-argparser`, `ext-json` |
 | B10 | package publication services; `camp-debug`, `camp-dap`, `wstn-aot`, `wstn-object`, `wstn-pack`, concrete target packages, `camp-publish`, static Waystone runtime artifacts, and foreign-client samples |
@@ -105,6 +105,7 @@ is the authority for closure.
 | Waystone `COND.*`, `TGT.*` | B3 |
 | Waystone `RUN.*` | foundation B4, completed before lowering in B6 |
 | Waystone `ATOM.*` | B4, stdlib consumption B8, AOT conformance B10 |
+| Waystone `LOG.*` | B7 (Stages B7.15-B7.19) |
 | Waystone `AOT.*` | B10 |
 | Waystone `TOOL.*` | B2, semantic WIRS/CLI B4, polished/frozen B11.1 and release smoke B11.6 |
 | Waystone `C99.*` | B11.1 |
@@ -114,6 +115,7 @@ is the authority for closure.
 | Compiler `SEM.*`, `INC.*` | B6 |
 | Compiler `META-C.*` | B6, native companions/mismatch checks B9 |
 | Compiler `WIR-C.*`, `EXEC.*` | B7, stdlib/test execution B8, composed WIR B9 |
+| Compiler `LOGC.*` | B7 (Stages B7.20-B7.22) |
 | Compiler `DBG.*` | B6 Waystone substrate, Camp projection/DAP B10 |
 | Compiler `API.*`, `FFI.*` | foundations B5–B9, freeze/foreign clients B10 |
 | Compiler `FRONT.*` | CLI foundations B7–B9, LSP B9, remaining clients B10 |
@@ -261,7 +263,15 @@ Completed stages retain their historical estimate columns:
 | [ ] | B7.12 | Lower lambdas and closures | 6 | 8 | 2 | 8 |
 | [ ] | B7.13 | Lower synchronous iterators and generators | 7 | 9 | 3 | 9 |
 | [ ] | B7.14 | Lower async methods and async generators | 9 | 10 | 4 | 10 |
-| [ ] | B7.15 | Close the complete-language execution and portable-WIR gate | 3 | 8 | 9 | 10 |
+| [ ] | B7.15 | Add the `LOG` opcode, `WirLogKind`, and verifier/WIRS for one scalar kind end to end | 4 | 8 | 3 | 10 |
+| [ ] | B7.16 | Extend `LOG` verifier/WIRS coverage to the remaining six kinds | 6 | 6 | 3 | 8 |
+| [ ] | B7.17 | Implement checked-memory `LOG` rendering, the host sink, and best-effort failure semantics | 6 | 10 | 4 | 10 |
+| [ ] | B7.18 | Complete `LOG` for the remaining kinds and thread the sink through every execution path | 6 | 9 | 5 | 9 |
+| [ ] | B7.19 | Wire `LOG` into the Waystone CLI, package, and AOT consumers | 5 | 6 | 5 | 7 |
+| [ ] | B7.20 | Recognize the Camp logging intrinsic family | 4 | 8 | 3 | 9 |
+| [ ] | B7.21 | Lower logging intrinsics to explicit WIR with no import/callsite artifacts | 4 | 8 | 3 | 9 |
+| [ ] | B7.22 | Expose `ExecutionLogSink` capture through `camp-service` and `campc` | 5 | 8 | 5 | 8 |
+| [ ] | B7.23 | Close the complete-language execution and portable-WIR gate | 3 | 8 | 9 | 10 |
 
 - [ ] **B7 segment gate complete**
 

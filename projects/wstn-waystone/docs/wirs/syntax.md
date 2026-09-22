@@ -450,16 +450,16 @@ The released instruction families and their normative operand meanings are:
 
 | Family | Opcodes | Reference |
 |---|---|---|
-| Core and stack | `NOP` through `ASSUME` | [WIR specification §21.1](../wir/specification-draft-0.1.md#211-core-opcodes) |
-| Memory, objects, atomics | `LOAD` through `ATOMIC.CMPXCHG` | [§21.2](../wir/specification-draft-0.1.md#212-memory-and-object-opcodes) |
-| Integer and Boolean | `ADD.S` through `TOBOOL` | [§21.3](../wir/specification-draft-0.1.md#213-integer-and-boolean-opcodes) |
-| Floating point | `FADD` through `FCMP.LE` | [§21.4](../wir/specification-draft-0.1.md#214-floating-opcodes) |
-| Conversions | `SEXT` through `INT.TO.PTR` | [§21.5](../wir/specification-draft-0.1.md#215-conversion-opcodes) |
-| Pointers | `PADD` through `PTR.CANON` | [§21.6](../wir/specification-draft-0.1.md#216-pointer-opcodes) |
-| Control flow | `JMP` through `UNREACHABLE` | [§21.7](../wir/specification-draft-0.1.md#217-control-flow-opcodes) |
-| Calls and returns | `CALL.D` through `RET.OBJECT` | [§21.8](../wir/specification-draft-0.1.md#218-call-and-return-opcodes) |
-| Debug and lifetime | `DEBUG.TRAP`, `LIFETIME.BEGIN`, `LIFETIME.END` | [§21.9](../wir/specification-draft-0.1.md#219-debug-and-lifetime-opcodes) |
-| Wide encodings | `LOAD.X.W` through `CALL.I.W` | [Appendix A](../wir/specification-draft-0.1.md#appendix-a-compact-opcode-reference) |
+| Core and stack | `NOP` through `ASSUME` | [WIR specification §21.1](../wir/specification-draft-0.2.md#211-core-opcodes) |
+| Memory, objects, atomics | `LOAD` through `ATOMIC.CMPXCHG` | [§21.2](../wir/specification-draft-0.2.md#212-memory-and-object-opcodes) |
+| Integer and Boolean | `ADD.S` through `TOBOOL` | [§21.3](../wir/specification-draft-0.2.md#213-integer-and-boolean-opcodes) |
+| Floating point | `FADD` through `FCMP.LE` | [§21.4](../wir/specification-draft-0.2.md#214-floating-opcodes) |
+| Conversions | `SEXT` through `INT.TO.PTR` | [§21.5](../wir/specification-draft-0.2.md#215-conversion-opcodes) |
+| Pointers | `PADD` through `PTR.CANON` | [§21.6](../wir/specification-draft-0.2.md#216-pointer-opcodes) |
+| Control flow | `JMP` through `UNREACHABLE` | [§21.7](../wir/specification-draft-0.2.md#217-control-flow-opcodes) |
+| Calls and returns | `CALL.D` through `RET.OBJECT` | [§21.8](../wir/specification-draft-0.2.md#218-call-and-return-opcodes) |
+| Debug and lifetime | `DEBUG.TRAP`, `LIFETIME.BEGIN`, `LIFETIME.END` | [§21.9](../wir/specification-draft-0.2.md#219-debug-and-lifetime-opcodes) |
+| Wide encodings | `LOAD.X.W` through `CALL.I.W` | [Appendix A](../wir/specification-draft-0.2.md#appendix-a-compact-opcode-reference) |
 
 The disassembler's `INST <mnemonic> <format>` form is canonical for every
 released opcode not listed among the compact forms above. The mnemonic table is

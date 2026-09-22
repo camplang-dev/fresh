@@ -2,7 +2,7 @@
 title: "Waystone IR: An Immutable, Interpretable, and AOT-Compilable MIR for C99"
 subtitle: "Draft Implementer's Specification"
 author: "Design draft prepared from the Waystone IR design discussion"
-date: "Draft 0.1 - August 2026"
+date: "Draft 0.2 - September 2026"
 lang: en-CA
 toc: true
 toc-depth: 3
@@ -1293,7 +1293,9 @@ Before target binding, a verifier must check at least:
 - legal uses of aggregate and scalar returns;
 - local-object and lifetime references;
 - switch target ranges;
-- import/export type consistency; and
+- import/export type consistency;
+- `LOG` kind/register-class/memory-pointer/counted-length validation
+  (Section 31.3.2); and
 - mandatory feature and extension declarations.
 
 A verifier must not trust debug metadata to establish semantic correctness.
@@ -1404,6 +1406,7 @@ The following allocation is normative for draft version 1. Unlisted values are r
 | `80-8C` | control flow and traps |
 | `90-97` | calls and returns |
 | `A0-A2` | debug and lifetime events |
+| `A3` | observable logging |
 | `A8-B1` | wide descriptor forms |
 | `F0-FE` | future standardized portable instructions |
 | `FF` | invalid opcode |
@@ -1597,6 +1600,19 @@ The following allocation is normative for draft version 1. Unlisted values are r
 | `B1` | `CALL.I.W` | ABx |
 
 A wide descriptor contains the register operands not present in the instruction and a 16- or 32-bit global reference. Wide forms have identical semantics to their compact counterparts.
+
+## 21.11 Logging opcode
+
+| Opcode | Mnemonic | Format |
+|---:|---|---|
+| `A3` | `LOG` | ABC |
+
+`LOG` is a normal observable effect present in every build, not a debug-only
+construct. It is numbered adjacent to the debug/lifetime range only because
+`A3` is the next unused opcode after `LIFETIME.END`. Its full semantics are
+specified in Section 31.3, deliberately placed alongside the debug/lifetime
+opcodes for numeric proximity, not because it shares their optional/strippable
+nature.
 
 # 22. General instruction rules
 
@@ -2414,6 +2430,261 @@ LIFETIME.END   #local_object
 Mark the beginning and end of an addressable local object's semantic lifetime. They support debugger availability, checked use-after-lifetime diagnostics, stack-slot reuse, and AOT lifetime intrinsics.
 
 They do not allocate or free the fixed local object by themselves. Dynamic objects use the stack-mark/reset operations.
+
+## 31.3 `LOG` - observable log line
+
+```text
+LOG rA, #kind, rC
+```
+
+Unlike `DEBUG.TRAP` and the lifetime markers above, `LOG` is an ordinary
+observable effect present in every build, release or debug. It is placed in
+this section only because opcode `A3` is numerically adjacent to the debug
+and lifetime range (Section 21.11); it is not debug metadata, must never be
+stripped, and must not be deleted, reordered across another observable
+operation, duplicated, or speculated by an optimizer or AOT materializer.
+
+`LOG` formats bounded host-observable text from a guest value or guest memory
+and offers each completed display line to a host-supplied line sink. It is a
+dedicated core opcode rather than a `CALL.INTRINSIC` (Section 30.5) because it
+must keep working precisely while the systems `CALL.INTRINSIC` depends on —
+import/provider discovery and binding, function and callsite descriptors,
+argument-register call-base layout, call dispatch, calling conventions and
+ABI marshaling, symbol lookup and dynamic-library availability, and the
+standard library's own console implementation — are themselves the thing
+being tested. `CALL.INTRINSIC` remains the correct home for ordinary
+host-service and math intrinsics; `LOG` is a narrow, permanent core
+exception to that general guidance, not a precedent for adding further core
+opcodes to bypass `CALL.INTRINSIC`. `LOG` does not eliminate dependence on
+register assignment, memory access, target binding, or the interpreter
+itself — those are unavoidable and precisely the layers this primitive is
+intended to observe.
+
+### Operand roles
+
+- `A` is the value register for scalar kinds, or the guest data-pointer
+  register for memory kinds.
+- `B` is the immediate `WirLogKind` value (Section 31.3.1). It is an
+  immediate, never a register; generic ABC register-operand validation must
+  not treat it as one.
+- `C` is the byte/code-unit-length register for the two counted memory kinds
+  (`UTF8_ARRAY`, `HEX_ARRAY`) and must be exactly zero for every other kind,
+  including `UTF8_Z`. The verifier and binder treat `C` as conditional on
+  `B`, not as an unconditional register operand, and must not ignore the
+  counted length when it is required.
+
+### 31.3.1 `WirLogKind`
+
+`WirLogKind` is a public byte enum defined in `wstn-core`. Its values are
+frozen and, like the `LOG` opcode number itself, must never be renumbered
+after release:
+
+| Value | Name | Required rendering |
+|---:|---|---|
+| 0 | `NONE` | Invalid/reserved; the verifier rejects a `LOG` naming it. |
+| 1 | `REG_BOOL` | Any integer-width register: zero renders ASCII `false`, nonzero renders ASCII `true`. |
+| 2 | `REG_SIGNED` | Signed integer register, signed decimal ASCII. |
+| 3 | `REG_UNSIGNED` | Unsigned integer register, unsigned decimal ASCII. |
+| 4 | `REG_HEX` | Integer or Boolean register, uppercase hexadecimal, no `0x` prefix, exactly `ceil(bitWidth / 4)` digits with leading zeroes; a signed input uses its declared-width bit pattern. |
+| 5 | `UTF8_Z` | `A` points to zero-terminated UTF-8 code units; a null pointer renders `<NULL>`. See 31.3.4. |
+| 6 | `UTF8_ARRAY` | `A` points to `C` code units; embedded zero bytes render as ASCII `<NUL>`. See 31.3.4. |
+| 7 | `HEX_ARRAY` | `A` points to `C` bytes, rendered as uppercase hexadecimal display lines. See 31.3.4. |
+
+`REG_CHAR` is deliberately absent: a single textual byte uses `UTF8_ARRAY`
+and a null-terminated string uses `UTF8_Z`. Floating point, pointers,
+`achar`/`astring`, `wchar`/`wstring`, objects, enums, and a dedicated newline
+operation are deferred; none is implied by this opcode or by the `LOG`
+intrinsic namespace generally.
+
+Despite their names, `UTF8_Z` and `UTF8_ARRAY` express producer intent only.
+`LOG` never decodes, validates, repairs, or normalizes UTF-8; a "code unit"
+is one source byte throughout this section. All scalar, marker, ellipsis,
+and hexadecimal rendering is ASCII. `LOG` never appends a newline to a
+callback value (Section 31.3.5 covers the sink convention that appends one).
+
+Decimal zero renders as exactly `0`. A signed negative value has one leading
+`-`; a positive value has no sign and no other leading zeroes. Before scalar
+rendering, the runtime normalizes the register to its selected bound width:
+signed decimal sign-extends that width, while unsigned, Boolean, and hex
+forms ignore bits outside it. This includes target-sized `nint`/`nuint`
+values, which render at their bound target width, never a fixed host width.
+
+### 31.3.2 Static verification
+
+The verifier rejects a `LOG` instruction unless all of the following hold:
+
+- `B` is a known nonzero `WirLogKind` (1-7); `NONE` (0) and any value above 7
+  are rejected.
+- `A` names an existing register of the class required by `B`: `REG_SIGNED`
+  requires a signed integral type; `REG_UNSIGNED` requires an unsigned
+  integral type; `REG_BOOL` and `REG_HEX` accept Boolean or integral types;
+  `UTF8_Z`, `UTF8_ARRAY`, and `HEX_ARRAY` require a data-pointer register
+  with a compatible byte/character pointee and address space (const
+  qualification may already be erased from physical WIR).
+- `C` is exactly zero for every kind except `UTF8_ARRAY` and `HEX_ARRAY`.
+- `C` names an existing unsigned natural-width integer register for
+  `UTF8_ARRAY` and `HEX_ARRAY`.
+
+Portable natural-width values remain target-dependent; rendering always uses
+the selected bound register width, never a fixed host C type width.
+
+### 31.3.3 Runtime memory behaviour and best-effort failure
+
+Guest pointers are virtual addresses, not host pointers. Before the sink
+receives rendered data, the checked interpreter validates and translates
+only the bounded source range that the display policy in Section 31.3.4 will
+actually inspect — never an unchecked full-range read.
+
+`LOG` is best effort. A valid, verified `LOG` must never deliberately turn
+any of the following into a Waystone runtime trap:
+
+- no sink is installed;
+- the sink returns `false`;
+- the configured display limit truncates the value;
+- a scratch allocation fails;
+- `UTF8_Z` receives a null pointer; or
+- a counted array (`UTF8_ARRAY`/`HEX_ARRAY`) receives a null pointer or zero
+  length.
+
+A missing sink silently discards the log. Allocation failure or a checked
+interpreter-detected inaccessible non-null range abandons the current log and
+continues execution normally. A sink returning `false` abandons only the
+remaining display lines of the *current* `LOG`; later `LOG` instructions are
+still offered to the sink. This is not a promise that arbitrary native
+pointer values are safe outside the checked interpreter: bootstrap-generated
+C and native/AOT execution cannot portably validate every non-null pointer
+before reading it, and a source expression evaluated before `LOG` begins may
+trap under its own ordinary rules. A malformed `LOG` instruction remains a
+verifier error, never an executable bad-input case.
+
+### 31.3.4 Canonical line rendering
+
+Let `L` be the normalized per-log input limit (Section 31.3.6). A scalar kind
+(`REG_BOOL`, `REG_SIGNED`, `REG_UNSIGNED`, `REG_HEX`) produces exactly one
+sink callback containing its canonical text, unaffected by `L`.
+
+`UTF8_Z` (`A` points to a zero-terminated run):
+
+1. A null pointer produces one callback containing `<NULL>`.
+2. Otherwise scan at most `L + 1` code units looking for a zero byte.
+3. If a zero occurs among those code units, the callback contains all
+   preceding code units, capped at `L`, with no ellipsis — a terminator
+   found in the `(L + 1)`th inspected position therefore represents an exact
+   `L`-unit string with no truncation marker.
+4. If no zero occurs in the `L + 1` inspected code units, the callback
+   contains the first `L` code units followed immediately by `...`.
+
+At the default `L = 480` this inspects at most 481 code units and displays
+at most 480 source code units plus an ellipsis. No decoder is involved at
+any step.
+
+`UTF8_ARRAY` (`A` points to `C` code units):
+
+1. `C == 0` produces one callback with an empty value; the pointer is
+   ignored, even if null.
+2. A null pointer with `C != 0` produces one callback containing
+   `<NULL[length]>`, where `length` is `C` in unsigned decimal.
+3. Otherwise, consider at most the first `L` source code units. Copy
+   nonzero code units verbatim and replace every zero byte with the five
+   ASCII code units `<NUL>`.
+4. If `C` (the declared length) exceeds `L`, append `...` immediately after
+   the rendered first `L` source code units; otherwise append nothing.
+
+`HEX_ARRAY` (`A` points to `C` bytes):
+
+1. `C == 0` produces one empty callback and ignores the pointer, even if
+   null.
+2. A null pointer with `C != 0` produces one callback containing
+   `<NULL[length]>`.
+3. Otherwise, consider at most the first `L` source bytes and render them
+   in consecutive display lines of at most 24 bytes each. Each byte is
+   exactly two uppercase hexadecimal digits; adjacent byte values have
+   exactly one ASCII space between them, with no leading or trailing space.
+4. Each display line is one sink callback. If `C` exceeds `L`, append `...`
+   directly onto the final displayed line; no separate ellipsis-only line is
+   ever emitted.
+
+At the default limit, `HEX_ARRAY` emits at most 20 lines; a full 24-byte
+line is 71 characters, and a truncated final full line is 74 characters,
+before the stderr sink convention (Section 31.3.5) appends its LF. All
+scalar and hexadecimal conversion is locale-independent.
+
+Public display-line boundaries — one callback for a scalar/UTF kind, one
+callback per (at most) 24-byte `HEX_ARRAY` group — are observable behavior
+that every conforming consumer must reproduce identically. Internal
+native-write or scratch-buffer chunking below that boundary is not public
+behavior.
+
+### 31.3.5 Host sink contract
+
+```camp
+public newtype delegate bool WirLogSink(const char[] value);
+
+public struct WirRuntimeHost
+{
+	WirNativeImportResolver nativeImportResolver;
+	TargetContext* targetContext;
+	TargetNativeImportSession* nativeImportSession;
+	WirLogSink logSink;
+}
+```
+
+The exact field order is an ordinary ABI/compatibility decision, not part of
+this freeze. The semantic contract is:
+
+- `value` is borrowed to the callback only for its duration.
+- Callbacks are synchronous and ordered; callbacks from different `LOG`
+  instructions never interleave within one execution.
+- `LOG` never appends a newline to `value`; a newline byte already present
+  in UTF input remains ordinary data.
+- The standard stderr sink writes `value` verbatim and then writes exactly
+  one ASCII LF after every callback — including an empty callback, which
+  therefore prints a blank line. This LF is a sink convention, not a WIR
+  newline operation.
+- Returning `false` abandons the remaining lines of the current `LOG`
+  without a trap; later `LOG` instructions remain eligible.
+- A missing sink silently discards the log.
+- A host sharing one sink across concurrent sessions owns any required
+  external synchronization.
+- A sink must not re-enter the same execution while its own callback is
+  active. Existing execution-ownership/busy protection must reject such an
+  attempt; a callback must not mutate guest memory underlying a borrowed
+  view.
+
+### 31.3.6 Input limit
+
+`WirRuntimeOptions` carries `ulong logInputLimit`, in source bytes/code units
+per `LOG`. Zero selects the default of 480. A positive value is rounded up
+to the next multiple of 24. The implementation maximum is 1,048,584 bytes —
+the smallest multiple of 24 at least 1 MiB — and a larger requested value is
+rejected wherever runtime options or CLI arguments are validated.
+
+The limit bounds how much *source* input is considered, not the size of the
+rendered value: hexadecimal expansion, `<NUL>` replacement,
+`<NULL[length]>`, and `...` may make a rendered callback larger than `L`
+bytes. `UTF8_Z` alone may inspect one additional code unit (`L + 1`) to
+distinguish an exact-limit string from a truncated one; scalar kinds are
+unaffected by the limit entirely. Every size calculation in this section
+uses checked arithmetic. A configuration whose bounded scratch space cannot
+be allocated may cause that one log to be silently omitted (Section 31.3.3);
+it never causes a deliberate trap.
+
+### 31.3.7 Feature and format version
+
+Any module containing `LOG` declares required `WirFeature.LOGGING = 6` — the
+next unused `WirFeature` value after `CONDITIONS = 5`. This document's own
+format minor advances from 0.1 to 0.2; the major version is unchanged. A
+consumer that does not recognize `WirFeature.LOGGING` rejects the image
+before binding or execution, exactly like any other unknown required
+feature; an existing 0.1 image without `LOG` retains its current meaning
+under 0.2 consumers. A producer derives the feature from actual retained
+`LOG` instructions rather than requiring it in every module.
+
+The shared cross-implementation conformance vectors for every kind and
+named boundary case above are frozen separately at
+`/Users/andrew/Projects/camplang/waystone-logging-conformance-vectors.md`,
+used identically by Waystone, the beta Camp compiler, and the bootstrap
+compiler.
 
 # 32. Reserved and future instructions
 
@@ -3544,6 +3815,8 @@ error: unsupported pointer conversion for target avr5
 
 The header major version changes for incompatible container or instruction semantics. Minor versions may add optional sections, optional feature bits, or reserved opcodes whose absence does not change existing meaning.
 
+Draft 0.2 advances the minor version from 0.1 for exactly this reason: it adds the `LOG` opcode (Section 31.3), the `WirLogKind` enum, and required `WirFeature.LOGGING = 6`, none of which change the meaning of a module that does not use them.
+
 ## 48.2 Feature declarations
 
 Modules declare required and optional features. A consumer must reject an unknown required feature before executing or compiling the module.
@@ -3735,6 +4008,7 @@ Profile real C workloads before adding opcodes. Evaluate computed goto, target-s
 | `80-8C` | control | branches, switch, traps |
 | `90-97` | calls | direct/indirect/intrinsic, returns |
 | `A0-A2` | debug/lifetime | debug trap and object lifetime |
+| `A3` | `LOG` | observable bounded log line to host sink |
 | `A8-B1` | wide forms | large descriptor fallback |
 
 # Appendix B. Constant-expression node reference
