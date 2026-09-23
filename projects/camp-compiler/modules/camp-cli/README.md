@@ -85,9 +85,10 @@ service creation. The CLI uses GNU option spelling on every host so command
 lines are portable between macOS, Windows, and Linux.
 
 Direct static references: `camp-core`, `camp-syntax`, `camp-build`,
-`camp-target`, `camp-service`, `ext-argparser`, and `ext-json`. Its
-platform-local directory adapter is private to this executable module. It does
-not reference Waystone modules; the service remains the target boundary.
+`camp-target`, `camp-service`, `ext-argparser`, and `ext-json`. Build-source
+discovery uses the standard library's directory iteration and no-follow
+directory probe; the module has no native source of its own. It does not
+reference Waystone modules; the service remains the target boundary.
 
 ## Semantic and metadata queries
 
