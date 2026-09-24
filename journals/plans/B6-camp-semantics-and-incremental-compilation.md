@@ -524,6 +524,8 @@ projects/camp-compiler/bin/campc api compare projects/camp-compiler/modules/camp
 projects/wstn-waystone/bin/waystone debug tmp/debug-sample.wir
 ```
 
+NOTE: The alpha-differential directory was removed after stage completion.
+
 The source and WIR public models compare equal, and opt-in cache and trace
 surfaces expose bounded totals without changing the semantic result. The B6 CLI
 accepts one source file for semantic operations; project-wide `.campbuild`

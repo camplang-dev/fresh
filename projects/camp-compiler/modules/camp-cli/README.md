@@ -128,18 +128,3 @@ is the installed `campc build -o OUTPUT.wir PROJECT.campbuild` followed by
 `campc run PROJECT.campbuild`; compiler maintainers own it. Revisit and remove
 this exception when the Camp test runner can launch an installed executable with
 controlled OS arguments and captured streams without a host script.
-
-## Alpha differential fixtures
-
-`tests/alpha-differential/` is the deliberately small behavior-oracle corpus
-used at the B6 gate. It is not an `@test`: alpha is a separate bootstrap
-executable and beta's Camp test runner must not own, modify, or build it. The
-portable paired invocation is `ALPHA_CAMPC dump declarations FIXTURE.camp
---nostdlib` and `campc metadata json FIXTURE.camp`; compare the public
-declaration set. For `unchecked-throw.camp`, pair alpha's command with `campc
-analyze FIXTURE.camp --result-format json`. Its difference is reviewed in the
-B6.5 checked-error criterion: alpha accepts the source, while beta deliberately
-reports a semantic diagnostic. Compiler maintainers own this exception and must
-replace it with a self-hosted differential runner once that runner can invoke a
-pinned external behavior oracle without adding host scripts. The fixtures are
-not included by the module's `tests/*.camp` build glob.
