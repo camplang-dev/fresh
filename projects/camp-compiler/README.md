@@ -85,6 +85,12 @@ During bootstrap, `camp-core` does not promise a stable native ABI. Native
 compatibility coverage is deferred until a public ABI is deliberately
 versioned; module behavior is covered through Camp `@test` suites.
 
+`camp-test-support` is not part of the ordinary dependency graph above: it is
+a real tested project, but its `src/*.camp` files are consumed by direct
+source inclusion under the narrow exception in `beta/AGENTS.md`, never through
+a `--project-reference`. See its own README and
+[`../../journals/standards/factorytest-golden-testing.md`](../../journals/standards/factorytest-golden-testing.md).
+
 ## Canonical allocator syntax
 
 The beta compiler accepts `within` on parameter declarations and as an

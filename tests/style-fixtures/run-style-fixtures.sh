@@ -6,6 +6,11 @@ validator="$repo_root/tools/validate-style.sh"
 
 "$validator" "$repo_root/tests/style-fixtures/valid"
 
+# tests/assets/*.camp holds factorytest golden fixture sources, not maintained
+# style-checked source; a malformed filename there must not fail the style
+# validator (factorytest-golden-testing.md).
+"$validator" "$repo_root/tests/style-fixtures/exempt-tests-assets"
+
 for fixture in invalid-namespace invalid-filename invalid-indentation invalid-docs; do
 
 	if "$validator" "$repo_root/tests/style-fixtures/$fixture" >/dev/null 2>&1; then

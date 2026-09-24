@@ -14,6 +14,36 @@ validate_edges() {
 	fi
 }
 
+# Rejects every cross-module Camp source inclusion under $1 except the one
+# approved guarded factorytest golden shared-support exception
+# (beta/AGENTS.md): "../camp-test-support/src/*.camp". This does not check
+# that the referenced files exist or are guarded; see the unguarded-shared-
+# test-support check in the main body for that.
+check_cross_module_source_inclusion() {
+	local scan_root="$1"
+	local cross_module_source_file="$repo_root/tmp/cross-module-source.txt"
+	: > "$cross_module_source_file"
+	rg -n '^\.\./.*\.camp$' "$scan_root" --glob '*.campbuild' > "$cross_module_source_file" 2>/dev/null || true
+	while IFS=: read -r source_build_file _source_line source_pattern; do
+		[ -z "$source_build_file" ] && continue
+		if [ "$source_pattern" != '../camp-test-support/src/*.camp' ]; then
+			echo "STRUCT110 cross-module-source-inclusion ${source_build_file#$repo_root/}" >&2
+			exit 1
+		fi
+	done < "$cross_module_source_file"
+}
+
+if [ "${1:-}" = "--source-inclusion-only" ]; then
+	scan_root="${2:?missing source-inclusion fixture root}"
+	if [ ! -d "$scan_root" ]; then
+		echo "STRUCT100 missing-manifest" >&2
+		exit 1
+	fi
+	check_cross_module_source_inclusion "$scan_root"
+	echo "structure validation: passed"
+	exit 0
+fi
+
 if [ "${1:-}" = "--graph-only" ]; then
 	manifest="${2:?missing graph fixture}"
 	if [ ! -f "$manifest" ]; then
@@ -124,9 +154,18 @@ done < "$module_file"
 
 validate_edges
 
-if rg -n '^\.\./.*\.camp$' "$repo_root/projects" --glob '*.campbuild' >/dev/null; then
-	echo "STRUCT110 cross-module-source-inclusion" >&2
-	exit 1
+check_cross_module_source_inclusion "$repo_root/projects"
+
+support_src_dir="$repo_root/projects/camp-compiler/modules/camp-test-support/src"
+if [ -d "$support_src_dir" ]; then
+	for support_file in "$support_src_dir"/*.camp; do
+		[ -e "$support_file" ] || continue
+		first_declaration="$(awk 'NF && $1 !~ /^\/\// { print; exit }' "$support_file")"
+		if [ "$first_declaration" != 'requires (TEST_MODULE);' ]; then
+			echo "STRUCT112 unguarded-shared-test-support ${support_file#$repo_root/}" >&2
+			exit 1
+		fi
+	done
 fi
 
 echo "structure validation: passed"
