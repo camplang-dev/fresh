@@ -81,6 +81,11 @@ These instructions apply to all work under `beta/`.
   the required platform coverage), and give an owner plus removal or revisit
   trigger. Do not add a platform-specific test script where a portable test
   path is available.
+- Discovery-driven golden fixtures follow
+  `journals/standards/factorytest-golden-testing.md`. Each `@factorytest` child
+  reported under a module's parent `@test` is a maintained Camp test; its
+  `tests/assets/` source and expected files are fixture inputs, not test-module
+  sources, and do not begin with `requires (TEST_MODULE);`.
 - Treat a required full-suite result as cumulative across the gated change. A
   downstream-only correction invalidates and reruns that module and its affected
   downstream tests, not already-passing upstream modules whose inputs did not
@@ -118,6 +123,12 @@ These instructions apply to all work under `beta/`.
   that module's source files to the consuming build. Sharing source files
   between modules is exceptional and requires a documented architectural
   justification plus an explicit validation-policy exception.
+- The only approved exception is golden-test support: a compiler module may add
+  exactly `../camp-test-support/src/*.camp` to its `.campbuild`. Every such file
+  begins with `requires (TEST_MODULE);`, consumers never include the support
+  project's `tests/*.camp`, and structure validation allowlists only this
+  pattern. Direct inclusion does not make the support project's references
+  transitive, so shared support uses only dependencies every consumer has.
 - Never use alpha's legacy `call(..., within allocator)` argument form; apply
   allocation context as `within (allocator) call(...)`. The beta compiler must
   reject `within` as an argument modifier.
