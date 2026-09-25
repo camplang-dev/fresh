@@ -72,13 +72,18 @@ the transitive static-reference modules, loads that closed document universe
 through `Workspace.loadBuildModel`, and reports every selected Camp source using
 the same syntax projection. Native source directives remain part of the build
 model but are not parsed as Camp documents. JSON wraps the Camp source documents
-with bounded project/module/source counts. It does not expose parser tables or
-other compiler internals. `--diagnostics` adds stable diagnostic
-code/severity/message and primary/related locations to either result shape.
+with bounded project/module/source counts. Each document's `syntax` property is
+the canonical recursive node/token hierarchy from `camp-syntax`'s own CST JSON
+projector (`camp_syntax_json.camp`) — the same projector the factorytest golden
+`cst` fixtures use — never a second, CLI-owned serializer. It does not expose
+parser tables or other compiler internals. `--diagnostics` adds stable
+diagnostic code/severity/message and primary/related locations to either result
+shape.
 
 `parse` accepts `--target TARGET`, repeated `--waystone-extension PATH`,
-`--budget BYTES`, `-d`/`--declare NAME=EXPRESSION`, and
-`-c`/`--configure NAME=EXPRESSION`. A target request selects the public
+`--budget BYTES`, `-d`/`--declare NAME=EXPRESSION`,
+`-c`/`--configure NAME=EXPRESSION`, and `--syntax-detail minimal|verbose`
+(default `verbose`) to select the JSON `syntax` property's detail level. A target request selects the public
 conditional-source projection and is retained by the service for semantic and
 metadata queries in the same invocation; all extensions are supplied before
 service creation. The CLI uses GNU option spelling on every host so command
