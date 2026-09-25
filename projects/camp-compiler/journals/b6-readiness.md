@@ -17,7 +17,7 @@ metadata-only artifacts.
 On Intel macOS at beta `3707818` with bootstrap
 `d67399ec95a07501e76259b05fd73994ba271e9a`, the B6 cache-profile workload
 completed successfully in 3.10 s with 35.0 MB maximum RSS. The maintained
-`incrementalAnalysisCacheProfilesBoundAndReconstructSemanticPartitions` test
+`workspaceSemanticPartitionCache` test
 drives 64 independently reconstructible semantic partitions (five bodies each)
 under the configured default policies: compilation-only/BATCH has a 256 MiB
 budget, retains one partition, and evicts 63; basic-IDE has a 512 MiB budget,
