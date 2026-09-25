@@ -36,7 +36,7 @@ query input, so a cache entry cannot cross selected target configurations.
 The concurrent analysis test remains a Camp `@test`. Race qualification rebuilds
 that same test with the host C toolchain's thread sanitizer enabled for compile
 and link, then runs `campc test camp-workspace.campbuild --filter
-'*incrementalAnalysisOneAndManyWorkers*'`. This native instrumentation cannot be
+'*workspaceSemanticWorkerParity*'`. This native instrumentation cannot be
 expressed as a Camp assertion. Compiler maintainers own this narrow external
 qualification; its B6.7 result is recorded in the compiler milestone journal,
 and B6.16's review found no concurrent-cache change that invalidates it.
