@@ -71,10 +71,11 @@ infrastructure failures.
 
 ## Discovery
 
-Discovery uses `FileSystem.iterateDirectory`, accepts only immediate `.camp`
-files, ignores `.actual.*` files, copies every accepted name into owned storage
-before advancing the iterator, and sorts names bytewise. Native enumeration
-order and locale ordering are never used.
+Discovery uses `FileSystem.iterateDirectory`, accepts only immediate `NAME.camp`
+and `NAME.skip.camp` files, ignores `.actual.*` files, copies canonical stems
+into owned storage before advancing the iterator, and sorts them bytewise.
+Active and skipped sources with the same stem are an infrastructure failure;
+an expected file is non-orphaned when either source form exists.
 
 The parent passes only the cheap stem and paths to each factory call. Factory
 call arguments are evaluated even when a child is filtered out or skipped, so
@@ -90,14 +91,18 @@ campc test <module>.campbuild --filter '<parent>/<stem>'
 The first source line selects exactly one mode:
 
 ```camp
-// @golden tokens
-// @golden cst
-// @golden output
-// @golden errors
+//!expected tokens
+//!expected cst
+//!expected output
+//!expected errors
 ```
 
-The directive is a harness comment, not Camp syntax. A missing, repeated,
-unknown, or misplaced directive is an infrastructure failure.
+The preamble is a harness comment, not Camp syntax, and must be line 1. A
+missing, repeated, unknown, or misplaced preamble is an infrastructure failure.
+Every fixture puts a plain `// Purpose:` comment immediately after it. A
+skipped `NAME.skip.camp` fixture retains the canonical `NAME` for filtering,
+display, and adjacent outputs, but is routed to a dedicated `@skip @factorytest`
+without opening, parsing, projecting, compiling, executing, or comparing source.
 
 | Mode | Expected | Actual |
 |---|---|---|

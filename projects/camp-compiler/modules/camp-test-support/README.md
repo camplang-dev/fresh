@@ -48,7 +48,7 @@ depend on `camp-syntax`, `camp-service`, or any other compiler module.
 camp-test-support.campbuild
 src/
   camp_factorytest_discovery.camp   discovery, name/lane/number validation, sorting
-  camp_factorytest_directive.camp   mode enum, "// @golden MODE" parsing, path composition
+  camp_factorytest_directive.camp   mode enum, `//!expected MODE` parsing, path composition
   camp_factorytest_text.camp        CRLF/CR normalization, file load/write/delete
   camp_factorytest_compare.camp     expected/actual comparison and lifecycle
 tests/
