@@ -182,6 +182,34 @@ ERRORLEVEL n
 A program that logs nothing and returns 42 produces only `ERRORLEVEL 42`. The
 expected file records logical log records, not terminal newline behavior.
 
+### Service fixture controls
+
+The service harness recognizes these exact line-leading comments when a
+fixture needs an execution condition that ordinary source cannot select:
+
+```camp
+// Golden target: windows-x64
+// Golden run: no arguments => ENTRY_INVALID
+// Golden run: argument 41
+// Golden lowering demand limit: 1
+```
+
+`Golden target` applies only to `output` fixtures. Each nonempty target name
+adds one compile-and-run scenario in source order; without the control, the
+harness uses its default target. `Golden run` also applies only to `output`
+fixtures. Each line adds one invocation in source order and supports only the
+two forms above: the exact missing-argument rejection, or one signed scalar
+argument. Without the control, the harness invokes `main` once without
+arguments.
+
+`Golden lowering demand limit` applies only to `errors` fixtures. It may occur
+at most once and must contain a positive `uint`; the harness supplies that
+bound to lowering and still requires atomic compilation failure with no
+published partial compilation. These controls are fixture inputs, not Camp
+syntax or new golden modes. Empty or malformed recognized controls, a repeated
+demand-limit control, and out-of-range numeric values are infrastructure
+failures rather than expected output.
+
 ## Errors mode
 
 An `errors` fixture must fail compilation. It includes a plausible `main` when
