@@ -207,7 +207,7 @@ Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optio
 
 ### 04-2. Representation validity additions
 
-- [ ] **04-2-01-recursiveValueLayout** (E) — Accept pointer recursion while rejecting recursive inline value layout. Addition preserving SEM058. GAP: the only observed rejection is a generic `SEMANTIC_INVALID` message that post-08 policy and STRUCT116 forbid for a new golden; the native/CLI path does not even catch this until the emitted C struct fails with an incomplete type.
+- [x] **04-2-01-recursiveValueLayout** (E, PASSING) — Accept pointer recursion while rejecting recursive inline value layout. Addition preserving SEM058.
 - [ ] **04-2-02-materializedParameterRejected** (E) — Reject materialized expanded types in parameter positions forbidden by the language contract. Addition preserving SEM056.
 - [x] **04-2-03-aggregateFieldMutation** (O, PASSING) — Independent aggregate fields preserve assigned values through subsequent reads and local aliases. Addition preserving LOW033,SEM066.
 
@@ -665,7 +665,7 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 
 ### 17-1. Core contracts
 
-- [ ] **17-1-01-constructorSelection** (O) — Source constructor overload/default binding is preserved through expanded argument lowering. GAP: the in-process execution engine's constructor lowering ignores an omitted trailing default argument (logs the zero payload instead of the declared default), reproducing even for an all-scalar constructor with no expanded parameter involved.
+- [x] **17-1-01-constructorSelection** (O, PASSING) — Source constructor overload/default binding is preserved through expanded argument lowering.
 - [ ] **17-1-02-constructorMissingArgument** (E) — Missing required arguments are diagnosed before allocation/lowering.
 - [ ] **17-1-03-lifecycleDeclarationPlacement** (E) — Reject out-of-scope lifecycle declarations and unsupported ordinary callable ascription.
 - [ ] **17-1-04-destructorReturnRejected** (E) — Destructors cannot return values.
