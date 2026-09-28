@@ -66,6 +66,31 @@ supports `int main()` and `int main(int)`, with caller-provided scalar arguments
 in declaration order. Unsupported operations return structured source
 diagnostics and publish neither an artifact nor a session.
 
+`CompilerService.compileBuildRequest()` accepts a closed `BuildModelInput`
+universe and a logical root `.campbuild` path, or command-line-style build
+tokens in `ProjectCompilationRequest.arguments` with a logical path for their
+transient root. It creates and loads the workspace graph before compilation.
+Every referenced build, response, and source document must be supplied in
+memory; the service does not fall back to host files. `@` files are expanded
+recursively, with target-fact conditions checked before reading an active
+edge. Relative source and project-reference paths are rebased from the file
+that declared them. Request input views need to stay alive only through the
+call. A successful `Compilation` and any returned diagnostic set own their
+state independently of those views. Unsupported tokens and failed expansion
+return a diagnostic result. Response-file failures identify the original
+input document and byte span, with informational diagnostics for every
+root-to-failure include site. The diagnostic set owns those document paths;
+`getDocumentPath()` resolves its one-based document IDs after request inputs
+have been released.
+
+The shared artifact exposes `CompilerService.begin()` and `compileRequest()`
+with `Compilation.createDefaultSession()` or `createLoggedSession()` and
+`ExecutionSession.runRequest()`. A log callback target remains caller-owned
+until its session is deleted. The external Camp test project in
+[`tests/shared_consumer`](tests/shared_consumer/README.md) compiles transient
+source, observes output and diagnostics, and runs against a native shared
+service reference. `camp-cli` continues to link the service statically.
+
 `Compilation.createSession()` creates the same in-memory persistent Waystone
 execution path used by later callers. `ExecutionSession.run()` returns a scalar
 terminal result, while `start()` and `resumeWithBudget()` expose completed,

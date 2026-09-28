@@ -60,7 +60,7 @@ export struct CompilerServiceCreateResult
 	ServiceDiagnostic diagnostic;
 
 	/// Reports whether [service] was created.
-	public bool succeeded() => this.status == OK && this.service != null;
+	export bool succeeded() => this.status == OK && this.service != null;
 }
 
 /// Contains a workspace creation result.
@@ -351,7 +351,7 @@ export escaped class CompilerService
 
 	internal escaped CompilerServiceCore* borrowCompilationCore() => this.core;
 
-	public ~CompilerService()
+	export ~CompilerService()
 	{
 		this.close();
 	}
@@ -359,7 +359,7 @@ export escaped class CompilerService
 	/// Creates a compiler service using a finite effective budget.
 	/// @remarks Zero [CompilerServiceOptions.memoryBudget] selects the profile
 	/// default. Allocation and budget failures are returned, not thrown.
-	public static CompilerServiceCreateResult begin(
+	export static CompilerServiceCreateResult begin(
 		CompilerServiceOptions options,
 		within allocator)
 	{
@@ -484,6 +484,159 @@ export escaped class CompilerService
 		CompilationOptions options,
 		CancellationToken* cancellation = null,
 		within Allocator* allocator) => compileProject(this, options, cancellation);
+
+	/// Compiles a supplied root `.campbuild` and its closed transient universe.
+	/// @remarks The service creates a workspace, loads the graph, and passes the
+	/// same supplied documents to compilation. It does not access host files.
+	/// Build diagnostics are returned through the compilation result.
+	public CompilationResult compileBuildRequest(
+		ProjectCompilationRequest request,
+		CancellationToken* cancellation = null,
+		within Allocator* allocator)
+	{
+		if (this.core == null)
+			return { FAILED, null, null };
+		fixed BuildModelInput[1024] selectedInputs = default;
+		BuildModelInput[] inputs = request.inputs;
+		string requestText = null;
+		if (request.arguments.length != 0)
+		{
+			BuildRequestTextResult rendered = renderBuildRequestText(request.arguments);
+			if (!rendered.succeeded())
+				return { rendered.status, null,
+					createBuildRequestArgumentDiagnostics(rendered.failedArgument) };
+			requestText = rendered.text;
+			if (request.inputs.length >= selectedInputs.length)
+			{
+				delete requestText;
+				return { RESOURCE_LIMIT, null, null };
+			}
+			for (nuint index = 0; index < request.inputs.length; index++)
+				selectedInputs[index] = request.inputs[index];
+			selectedInputs[request.inputs.length] = {
+				request.rootBuildPath, { requestText, rendered.length } };
+			inputs = selectedInputs[..request.inputs.length + 1];
+		}
+		WorkspaceCreateResult created = this.createWorkspace();
+		if (!created.succeeded())
+		{
+			delete requestText;
+			return { created.status, null, null };
+		}
+		Workspace* workspace = created.workspace finally delete;
+		TargetCatalog* catalog = this.getTargetCatalog();
+		ResolvedTarget* selectedTarget = this.core.selectedTargetForCompilation();
+		ResolvedTarget* ownedTarget = null;
+		if (request.target.name.length != 0)
+		{
+			ResolvedTargetCreateResult selected = catalog.resolveTarget(request.target.name,
+				request.target.variants);
+			if (!selected.succeeded())
+			{
+				delete requestText;
+				return { selected.status, null, createBuildRequestTargetDiagnostics() };
+			}
+			ownedTarget = selected.target;
+			selectedTarget = ownedTarget;
+		}
+		else if (selectedTarget == null)
+		{
+			ResolvedTargetCreateResult host = catalog.resolveHostTarget();
+			if (!host.succeeded())
+			{
+				delete requestText;
+				return { host.status, null, createBuildRequestTargetDiagnostics() };
+			}
+			ownedTarget = host.target;
+			selectedTarget = ownedTarget;
+		}
+		fixed ConfigurationAtomValueInput[128] targetValues = default;
+		fixed ConfigurationImportedAtomInput[128] importedAtoms = default;
+		fixed char[8192] targetFactNames = default;
+		uint targetValueCount = 0;
+		if (catalog.getFactCount() > targetValues.length)
+		{
+			delete ownedTarget;
+			delete requestText;
+			return { RESOURCE_LIMIT, null, null };
+		}
+		for (uint factIndex = 0; factIndex < catalog.getFactCount(); factIndex++)
+		{
+			TargetFactDescriptor fact = default;
+			if (!catalog.getFact(factIndex, out fact)
+				|| fact.name.length == 0 || fact.name.length > TARGET_NAME_CAPACITY)
+			{
+				delete ownedTarget;
+				delete requestText;
+				return { FAILED, null, null };
+			}
+			uint start = factIndex * TARGET_NAME_CAPACITY;
+			for (uint nameIndex = 0; nameIndex < fact.name.length; nameIndex++)
+				targetFactNames[start + nameIndex] = fact.name.characters[nameIndex];
+			const char[] name = targetFactNames[start..start + fact.name.length];
+			importedAtoms[factIndex] = { name };
+			targetValues[factIndex] = { name, selectedTarget.isFactEnabled(name) };
+			targetValueCount++;
+		}
+		ConfigurationResolveResult resolved = resolveConfiguration(default,
+			importedAtoms[..targetValueCount]);
+		if (!resolved.succeeded())
+		{
+			delete ownedTarget;
+			delete requestText;
+			return { resolved.status, null, null };
+		}
+		ResolvedConfiguration* targetConfiguration = resolved.configuration;
+		BuildRequestUniverseResult expanded = expandBuildRequestUniverse(inputs,
+			request.rootBuildPath, targetConfiguration, targetValues[..targetValueCount]);
+		delete targetConfiguration;
+		delete ownedTarget;
+		if (!expanded.succeeded())
+		{
+			CompilerDiagnosticSet* diagnostics =
+				createBuildRequestExpansionDiagnostics(expanded, inputs);
+			delete expanded.trace;
+			delete requestText;
+			return { expanded.status, null, (escaped)diagnostics };
+		}
+		BuildRequestUniverse* universe = expanded.universe finally delete;
+		BuildModelInput[] expandedInputs = universe.getInputs();
+		string normalizedRootPath = normalizeBuildPath(request.rootBuildPath);
+		if (normalizedRootPath == null)
+		{
+			delete requestText;
+			return { INVALID_ARGUMENT, null,
+				createBuildRequestArgumentDiagnostics(0) };
+		}
+		BuildModelLoadResult loaded = workspace.loadBuildModel(expandedInputs,
+			request.betaRoot, cancellation);
+		if (!loaded.succeeded())
+		{
+			delete loaded.graph;
+			delete normalizedRootPath;
+			delete requestText;
+			return { loaded.status, null, loaded.diagnostics };
+		}
+		CompilationResult result = this.compile({
+			loaded.graph,
+			expandedInputs,
+			normalizedRootPath,
+			request.definitions,
+			request.target,
+			request.nativeImports,
+			request.loweringDemandLimit,
+		}, cancellation);
+		delete loaded.diagnostics;
+		delete loaded.graph;
+		delete normalizedRootPath;
+		delete requestText;
+		return result;
+	}
+
+	/// Compiles a transient closed project through the shared-library API.
+	/// @remarks The caller's allocation context owns returned results.
+	export CompilationResult compileRequest(ProjectCompilationRequest request,
+		within allocator) => this.compileBuildRequest(request);
 }
 
 /// Owns one mutable workspace publication lineage.

@@ -1,0 +1,625 @@
+using Ext;
+
+namespace Camp;
+
+inline uint BUILD_REQUEST_MAX_INPUTS = 1024;
+inline uint BUILD_REQUEST_MAX_DEPTH = 32;
+
+/// Holds build documents after response-file expansion, borrowing input paths
+/// and source texts while owning each flattened build document.
+export escaped class BuildRequestUniverse
+{
+	fixed BuildModelInput[BUILD_REQUEST_MAX_INPUTS] inputs;
+	fixed string[BUILD_REQUEST_MAX_INPUTS] ownedTexts;
+	fixed string[BUILD_REQUEST_MAX_INPUTS] ownedPaths;
+	uint count;
+
+	BuildRequestUniverse(within this.allocator) {}
+
+	public ~BuildRequestUniverse()
+	{
+		within (this.allocator)
+			for (uint index = 0; index < this.count; index++)
+			{
+				delete this.ownedTexts[index];
+				delete this.ownedPaths[index];
+			}
+	}
+
+	/// Returns the closed expanded universe while this owner remains alive.
+	public BuildModelInput[] getInputs() => this.inputs[..this.count];
+
+	internal bool append(BuildModelInput input, string ownedText = null)
+	{
+		if (this.count == this.inputs.length)
+			return false;
+		string path = within (this.allocator) normalizeBuildPath(input.path);
+		if (path == null)
+			return false;
+		this.inputs[this.count] = { path, input.text };
+		this.ownedTexts[this.count] = ownedText;
+		this.ownedPaths[this.count] = path;
+		this.count++;
+		return true;
+	}
+}
+
+/// Classifies a response-file expansion failure without relying on host I/O.
+export enum BuildRequestFailureKind
+{
+	NONE,
+	MALFORMED_REFERENCE,
+	INVALID_TARGET_CONDITION,
+	MISSING_INPUT,
+	INCLUDE_CYCLE,
+	INCLUDE_DEPTH_LIMIT,
+	INVALID_PATH,
+	OUTPUT_LIMIT,
+}
+
+/// Locates one include edge in the caller's original closed input universe.
+export struct BuildRequestIncludeSite
+{
+	uint inputIndex;
+	TextSpan span;
+}
+
+/// Owns the copied include edges in a failed expansion result.
+export escaped class BuildRequestFailureTrace
+{
+	fixed BuildRequestIncludeSite[BUILD_REQUEST_MAX_DEPTH] includes;
+	uint count;
+
+	BuildRequestFailureTrace(within this.allocator) {}
+
+	/// Returns one root-to-leaf inclusion site by zero-based index.
+	public bool getSite(uint index, out BuildRequestIncludeSite site)
+	{
+		site = default;
+		if (index >= this.count)
+			return false;
+		site = this.includes[index];
+		return true;
+	}
+
+	/// Returns the number of inclusion edges leading to the failed directive.
+	public uint getCount() => this.count;
+}
+
+/// Reports a failed expansion with the complete root-to-failure include chain.
+/// @remarks [failedInput] and each include site's [inputIndex] index the
+/// caller's original BuildModelInput array; [failureSpan] and site spans
+/// locate the relevant directive within those original documents. The caller
+/// owns [trace] on failure and must delete it after collecting diagnostics.
+export struct BuildRequestUniverseResult
+{
+	OperationStatus status;
+	escaped BuildRequestUniverse* universe;
+	uint failedInput;
+	TextSpan failureSpan;
+	BuildRequestFailureKind failureKind;
+	escaped BuildRequestFailureTrace* trace;
+
+	/// Reports whether a complete expanded universe was produced.
+	public bool succeeded() => this.status == OK && this.universe != null;
+}
+
+int findBuildRequestInput(BuildModelInput[] inputs, const char[] path, within allocator)
+{
+	for (uint index = 0; index < inputs.length; index++)
+	{
+		string normalized = normalizeBuildPath(inputs[index].path);
+		bool matches = normalized != null && buildTextEquals(normalized, path);
+		delete normalized;
+		if (matches)
+			return (int)index;
+	}
+	return -1;
+}
+
+bool appendBuildRequestText(List<char>* output, const char[] text)
+{
+	if (output == null)
+		return false;
+	for (nuint index = 0; index < text.length; index++)
+		output.add(text[index]);
+	return true;
+}
+
+/// Expresses a normalized logical path from the directory of a build file.
+internal escaped string relativeBuildRequestPath(
+	const char[] rootBuildPath,
+	const char[] resolvedPath,
+	within allocator)
+{
+	uint rootDirectoryEnd = 0;
+	for (uint rootIndex = 0; rootIndex < rootBuildPath.length; rootIndex++)
+		if (rootBuildPath[rootIndex] == '/')
+			rootDirectoryEnd = rootIndex + 1;
+	uint rootCursor = 0;
+	uint targetCursor = 0;
+	while (rootCursor < rootDirectoryEnd && targetCursor < resolvedPath.length)
+	{
+		uint rootSegmentEnd = rootCursor;
+		while (rootSegmentEnd < rootDirectoryEnd && rootBuildPath[rootSegmentEnd] != '/')
+			rootSegmentEnd++;
+		uint targetSegmentEnd = targetCursor;
+		while (targetSegmentEnd < resolvedPath.length && resolvedPath[targetSegmentEnd] != '/')
+			targetSegmentEnd++;
+		if (!buildTextEquals(rootBuildPath[rootCursor..rootSegmentEnd],
+			resolvedPath[targetCursor..targetSegmentEnd]))
+			break;
+		rootCursor = rootSegmentEnd + 1;
+		targetCursor = targetSegmentEnd < resolvedPath.length
+			? targetSegmentEnd + 1 : targetSegmentEnd;
+	}
+	uint parentCount = 0;
+	for (uint parentIndex = rootCursor; parentIndex < rootDirectoryEnd; parentIndex++)
+		if (rootBuildPath[parentIndex] == '/')
+			parentCount++;
+	const char[] suffix = resolvedPath[targetCursor..];
+	nuint length = parentCount * 3 + suffix.length;
+	if (length == 0)
+		return copyBuildText(".");
+	char[] relative = new char[length + 1];
+	if (relative.elements == null)
+		return null;
+	nuint output = 0;
+	for (uint prefix = 0; prefix < parentCount; prefix++)
+	{
+		relative[output++] = '.';
+		relative[output++] = '.';
+		relative[output++] = '/';
+	}
+	for (nuint character = 0; character < suffix.length; character++)
+		relative[output++] = suffix[character];
+	relative[output] = '\0';
+	return (string)relative.elements;
+}
+
+bool buildRequestPathDirective(BuildDirectiveKind kind) =>
+	kind == SOURCE_SET || kind == SOURCEFILE_ROOT || kind == OUTPUT_DIRECTORY
+		|| kind == PROJECT_REFERENCE || kind == PUBLICATION_DIRECTORY
+		|| kind == WAYSTONE_EXTENSION || kind == WIR_REFERENCE || kind == INCLUDE;
+
+bool appendRebasedBuildRequestLine(
+	List<char>* output,
+	const char[] line,
+	const char[] originBuildPath,
+	const char[] rootBuildPath,
+	within allocator)
+{
+	string normalizedOrigin = normalizeBuildPath(originBuildPath);
+	if (normalizedOrigin == null)
+		return false;
+	if (buildTextEquals(normalizedOrigin, rootBuildPath))
+	{
+		delete normalizedOrigin;
+		return appendBuildRequestText(output, line) && appendBuildRequestText(output, "\n");
+	}
+	BuildTokenStore tokens = default;
+	if (!tokenizeBuildLine(line, 0, (uint)line.length, out tokens))
+	{
+		delete normalizedOrigin;
+		return appendBuildRequestText(output, line) && appendBuildRequestText(output, "\n");
+	}
+	fixed BuildArgument[4] arguments = default;
+	for (uint tokenIndex = 0; tokenIndex < tokens.count; tokenIndex++)
+		arguments[tokenIndex] = { tokens.values[tokenIndex], tokens.spans[tokenIndex] };
+	BuildArgumentParseResult parsed = tokens.count == 0 ? default
+		: parseBuildArguments(arguments[..tokens.count]);
+	if (!parsed.succeeded() || !buildRequestPathDirective(parsed.kind)
+		|| tokens.count > 2)
+	{
+		disposeBuildTokenStore(&tokens);
+		delete normalizedOrigin;
+		return appendBuildRequestText(output, line) && appendBuildRequestText(output, "\n");
+	}
+	const char[] path = parsed.value;
+	const char[] linkSuffix = default;
+	if (parsed.kind == PROJECT_REFERENCE)
+	{
+		uint separator = uint.MAX;
+		for (uint suffixIndex = 0; suffixIndex < path.length; suffixIndex++)
+			if (path[suffixIndex] == ':')
+				separator = suffixIndex;
+		if (separator == uint.MAX)
+		{
+			disposeBuildTokenStore(&tokens);
+			delete normalizedOrigin;
+			return false;
+		}
+		linkSuffix = path[separator..];
+		path = path[..separator];
+	}
+	string resolvedPath = joinBuildPath(normalizedOrigin, path);
+	delete normalizedOrigin;
+	if (resolvedPath == null)
+	{
+		disposeBuildTokenStore(&tokens);
+		return false;
+	}
+	string relativePath = relativeBuildRequestPath(rootBuildPath, resolvedPath);
+	delete resolvedPath;
+	if (relativePath == null)
+	{
+		disposeBuildTokenStore(&tokens);
+		return false;
+	}
+	string rebasedValue = relativePath;
+	if (linkSuffix.length != 0)
+	{
+		char[] combined = new char[relativePath.Length + linkSuffix.length + 1];
+		if (combined.elements == null)
+		{
+			delete relativePath;
+			disposeBuildTokenStore(&tokens);
+			return false;
+		}
+		for (nuint valueIndex = 0; valueIndex < relativePath.Length; valueIndex++)
+			combined[valueIndex] = relativePath[valueIndex];
+		for (nuint suffixCharacter = 0; suffixCharacter < linkSuffix.length; suffixCharacter++)
+			combined[relativePath.Length + suffixCharacter] = linkSuffix[suffixCharacter];
+		combined[relativePath.Length + linkSuffix.length] = '\0';
+		rebasedValue = (string)combined.elements;
+		delete relativePath;
+	}
+	fixed string[2] renderedTokens = default;
+	uint renderedCount = tokens.count;
+	if (tokens.count == 1)
+		renderedTokens[0] = rebasedValue;
+	else
+	{
+		renderedTokens[0] = tokens.values[0];
+		renderedTokens[1] = rebasedValue;
+	}
+	BuildRequestTextResult rendered = renderBuildRequestText(renderedTokens[..renderedCount]);
+	bool appended = rendered.succeeded()
+		&& appendBuildRequestText(output, { rendered.text, rendered.length });
+	delete rendered.text;
+	delete rebasedValue;
+	disposeBuildTokenStore(&tokens);
+	return appended;
+}
+
+bool expandBuildRequestDocument(
+	BuildModelInput[] inputs,
+	uint inputIndex,
+	const char[] rootBuildPath,
+	ResolvedConfiguration* targetConfiguration,
+	ConfigurationAtomValueInput[] targetValues,
+	uint[] stack,
+	BuildRequestIncludeSite[] includes,
+	uint depth,
+	List<char>* output,
+	out uint failedInput,
+	out TextSpan failureSpan,
+	out BuildRequestFailureKind failureKind,
+	out uint includeCount,
+	within allocator)
+{
+	failedInput = inputIndex;
+	failureSpan = default;
+	failureKind = INVALID_PATH;
+	includeCount = depth;
+	if (depth == stack.length)
+	{
+		failureKind = INCLUDE_DEPTH_LIMIT;
+		return false;
+	}
+	for (uint ancestor = 0; ancestor < depth; ancestor++)
+		if (stack[ancestor] == inputIndex)
+		{
+			failureKind = INCLUDE_CYCLE;
+			return false;
+		}
+	stack[depth] = inputIndex;
+	const char[] text = inputs[inputIndex].text;
+	uint lineStart = 0;
+	while (lineStart < text.length)
+	{
+		uint lineEnd = lineStart;
+		while (lineEnd < text.length && text[lineEnd] != '\n')
+			lineEnd++;
+		const char[] line = text[lineStart..lineEnd];
+		BuildArgumentFileParseResult reference = default;
+		if (parseBuildArgumentFileLine(line, lineStart, out reference))
+		{
+			if (reference.status != OK)
+			{
+				failureSpan = { lineStart, lineEnd - lineStart };
+				failureKind = MALFORMED_REFERENCE;
+				return false;
+			}
+			bool selected = true;
+			if (reference.hasCondition()
+				&& (targetConfiguration == null
+					|| !targetConfiguration.evaluateExpression(reference.targetCondition,
+						targetValues, out selected)))
+			{
+				failureSpan = reference.conditionSpan;
+				failureKind = INVALID_TARGET_CONDITION;
+				return false;
+			}
+			if (selected)
+			{
+				string normalizedOrigin = normalizeBuildPath(inputs[inputIndex].path);
+				string resolvedPath = normalizedOrigin == null ? null
+					: joinBuildPath(normalizedOrigin, reference.path);
+				delete normalizedOrigin;
+				if (resolvedPath == null)
+				{
+					failureSpan = reference.pathSpan;
+					return false;
+				}
+				int childIndex = findBuildRequestInput(inputs, resolvedPath);
+				delete resolvedPath;
+				if (childIndex < 0)
+				{
+					if (!reference.optional)
+					{
+						failureSpan = reference.pathSpan;
+						failureKind = MISSING_INPUT;
+						return false;
+					}
+				}
+				else
+				{
+					for (uint ancestor = 0; ancestor <= depth; ancestor++)
+						if (stack[ancestor] == (uint)childIndex)
+						{
+							failureSpan = reference.pathSpan;
+							failureKind = INCLUDE_CYCLE;
+							return false;
+						}
+					if (depth + 1 == stack.length)
+					{
+						failureSpan = reference.pathSpan;
+						failureKind = INCLUDE_DEPTH_LIMIT;
+						return false;
+					}
+					includes[depth] = { inputIndex, reference.pathSpan };
+					if (!expandBuildRequestDocument(inputs, (uint)childIndex,
+						rootBuildPath, targetConfiguration, targetValues, stack, includes,
+						depth + 1, output, out failedInput, out failureSpan,
+						out failureKind, out includeCount))
+						return false;
+				}
+			}
+		}
+		else
+		{
+			uint first = 0;
+			while (first < line.length && (line[first] == ' '
+				|| line[first] == '\t' || line[first] == '\r'))
+				first++;
+			if (first < line.length && line[first] == '@')
+			{
+				failureSpan = { lineStart + first, lineEnd - lineStart - first };
+				failureKind = MALFORMED_REFERENCE;
+				return false;
+			}
+			if (!appendRebasedBuildRequestLine(output, line,
+				inputs[inputIndex].path, rootBuildPath))
+			{
+				failureSpan = { lineStart, lineEnd - lineStart };
+				failureKind = OUTPUT_LIMIT;
+				return false;
+			}
+		}
+		lineStart = lineEnd + 1;
+	}
+	return true;
+}
+
+/// Expands every supplied build module from in-memory response files.
+/// @remarks Source documents remain borrowed. Referenced response documents
+/// are omitted as modules. Missing required files and cycles fail closed.
+public BuildRequestUniverseResult expandBuildRequestUniverse(
+	BuildModelInput[] inputs,
+	const char[] rootBuildPath,
+	ResolvedConfiguration* targetConfiguration = null,
+	ConfigurationAtomValueInput[] targetValues = default,
+	within Allocator* allocator)
+{
+	if (inputs.length == 0 || inputs.length > BUILD_REQUEST_MAX_INPUTS)
+		return { INVALID_ARGUMENT, null, 0 };
+	string normalizedRoot = normalizeBuildPath(rootBuildPath) finally delete;
+	if (normalizedRoot == null)
+		return { INVALID_ARGUMENT, null, 0 };
+	int rootIndex = findBuildRequestInput(inputs, normalizedRoot);
+	if (rootIndex < 0)
+		return { INVALID_ARGUMENT, null, 0 };
+	fixed bool[BUILD_REQUEST_MAX_INPUTS] responseInputs = default;
+	for (uint scanIndex = 0; scanIndex < inputs.length; scanIndex++)
+	{
+		if (!buildTextEndsWith(inputs[scanIndex].path, ".campbuild"))
+			continue;
+		const char[] inputText = inputs[scanIndex].text;
+		uint lineStart = 0;
+		while (lineStart < inputText.length)
+		{
+			uint lineEnd = lineStart;
+			while (lineEnd < inputText.length && inputText[lineEnd] != '\n')
+				lineEnd++;
+			BuildArgumentFileParseResult reference = default;
+			if (parseBuildArgumentFileLine(inputText[lineStart..lineEnd], lineStart,
+				out reference) && reference.status == OK)
+			{
+				string normalizedOrigin = normalizeBuildPath(inputs[scanIndex].path);
+				string resolvedPath = normalizedOrigin == null ? null
+					: joinBuildPath(normalizedOrigin, reference.path);
+				delete normalizedOrigin;
+				if (resolvedPath != null)
+				{
+					int referencedIndex = findBuildRequestInput(inputs, resolvedPath);
+					if (referencedIndex >= 0)
+						responseInputs[(uint)referencedIndex] = true;
+				}
+				delete resolvedPath;
+			}
+			lineStart = lineEnd + 1;
+		}
+	}
+	// A cycle can name the root as a response input; it is still the root
+	// module, so let recursive expansion report the actual include cycle.
+	responseInputs[(uint)rootIndex] = false;
+	BuildRequestUniverse* universe = new BuildRequestUniverse();
+	if (universe == null)
+		return { RESOURCE_LIMIT, null, 0 };
+	for (uint inputIndex = 0; inputIndex < inputs.length; inputIndex++)
+	{
+		if (responseInputs[inputIndex])
+			continue;
+		if (!buildTextEndsWith(inputs[inputIndex].path, ".campbuild"))
+		{
+			if (!universe.append(inputs[inputIndex]))
+			{
+				delete universe;
+				return { RESOURCE_LIMIT, null, inputIndex };
+			}
+			continue;
+		}
+		List<char>* output = new List<char>() finally delete;
+		if (output == null)
+		{
+			delete universe;
+			return { RESOURCE_LIMIT, null, inputIndex };
+		}
+		fixed uint[BUILD_REQUEST_MAX_DEPTH] stack = default;
+		fixed BuildRequestIncludeSite[BUILD_REQUEST_MAX_DEPTH] includes = default;
+		uint failedInput = inputIndex;
+		TextSpan failureSpan = default;
+		BuildRequestFailureKind failureKind = NONE;
+		uint includeCount = 0;
+		string moduleRootPath = normalizeBuildPath(inputs[inputIndex].path);
+		bool expanded = moduleRootPath != null
+			&& expandBuildRequestDocument(inputs, inputIndex, moduleRootPath, targetConfiguration,
+				targetValues, stack[..], includes[..], 0, output, out failedInput,
+				out failureSpan, out failureKind, out includeCount);
+		delete moduleRootPath;
+		if (!expanded)
+		{
+			delete universe;
+			BuildRequestFailureTrace* trace = new BuildRequestFailureTrace();
+			if (trace == null)
+				return { RESOURCE_LIMIT, null, failedInput, failureSpan, OUTPUT_LIMIT };
+			trace.count = includeCount;
+			for (uint includeIndex = 0; includeIndex < includeCount; includeIndex++)
+				trace.includes[includeIndex] = includes[includeIndex];
+			return { INVALID_ARGUMENT, null, failedInput, failureSpan, failureKind, trace };
+		}
+		char[] flattened = new char[output.Length + 1];
+		if (flattened.elements == null)
+		{
+			delete universe;
+			return { RESOURCE_LIMIT, null, inputIndex };
+		}
+		for (nuint character = 0; character < output.Length; character++)
+			flattened[character] = output.getItem(character);
+		flattened[output.Length] = '\0';
+		string ownedText = (string)flattened.elements;
+		if (!universe.append({ inputs[inputIndex].path, { ownedText, output.Length } }, ownedText))
+		{
+			delete ownedText;
+			delete universe;
+			return { RESOURCE_LIMIT, null, inputIndex };
+		}
+	}
+	return { OK, universe, 0 };
+}
+
+/// Contains an owned build document rendered from command-line-style tokens.
+export struct BuildRequestTextResult
+{
+	OperationStatus status;
+	escaped string text;
+	uint length;
+	uint failedArgument;
+
+	/// Reports whether all arguments were recognized by the production parser.
+	public bool succeeded() => this.status == OK && this.text != null;
+}
+
+/// Renders build-option tokens into a transient `.campbuild` document.
+/// @remarks Each directive is classified by the production argument parser. The
+/// caller owns the returned text. The document can be loaded with closed inputs.
+public BuildRequestTextResult renderBuildRequestText(
+	string[] tokens,
+	within Allocator* allocator)
+{
+	if (tokens.length == 0 || tokens.length > 256)
+		return { INVALID_ARGUMENT, null, 0, 0 };
+	nuint capacity = 1;
+	for (nuint capacityIndex = 0; capacityIndex < tokens.length; capacityIndex++)
+	{
+		const char[] token = tokens[capacityIndex];
+		if (token.length == 0 || token.length > 4096 || capacity > 1048576 - token.length * 2 - 3)
+			return { RESOURCE_LIMIT, null, 0, (uint)capacityIndex };
+		capacity += token.length * 2 + 3;
+	}
+	char[] output = new char[capacity];
+	if (output.elements == null)
+		return { RESOURCE_LIMIT, null, 0, 0 };
+	nuint length = 0;
+	for (uint index = 0; index < tokens.length;)
+	{
+		fixed BuildArgument[2] arguments = default;
+		const char[] first = tokens[index];
+		if (first[0] == '@')
+		{
+			BuildArgumentFileParseResult reference = parseBuildArgumentFile(
+				{ first, { 0, (uint)first.length } });
+			if (reference.status != OK)
+			{
+				delete output;
+				return { INVALID_ARGUMENT, null, 0, index };
+			}
+			for (nuint character = 0; character < first.length; character++)
+				output[length++] = first[character];
+			output[length++] = '\n';
+			index++;
+			continue;
+		}
+		arguments[0] = { first, { 0, (uint)first.length } };
+		BuildArgumentParseResult parsed = parseBuildArguments(arguments[..1]);
+		uint count = 1;
+		if (!parsed.succeeded() && index + 1 < tokens.length)
+		{
+			const char[] second = tokens[index + 1];
+			arguments[1] = { second, { (uint)first.length + 1, (uint)second.length } };
+			parsed = parseBuildArguments(arguments[..2]);
+			count = 2;
+		}
+		if (!parsed.succeeded())
+		{
+			delete output;
+			return { INVALID_ARGUMENT, null, 0, index };
+		}
+		for (uint part = 0; part < count; part++)
+		{
+			if (part != 0)
+				output[length++] = ' ';
+			const char[] token = tokens[index + part];
+			bool quote = false;
+			for (nuint scanIndex = 0; scanIndex < token.length; scanIndex++)
+				if (token[scanIndex] == ' ' || token[scanIndex] == '\t'
+					|| token[scanIndex] == '#' || token[scanIndex] == '"')
+					quote = true;
+			if (quote)
+				output[length++] = '"';
+			for (nuint character = 0; character < token.length; character++)
+			{
+				if (quote && (token[character] == '"' || token[character] == '\\'))
+					output[length++] = '\\';
+				output[length++] = token[character];
+			}
+			if (quote)
+				output[length++] = '"';
+		}
+		output[length++] = '\n';
+		index += count;
+	}
+	output[length] = '\0';
+	return { OK, (string)output.elements, (uint)length, 0 };
+}

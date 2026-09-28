@@ -110,12 +110,15 @@ while IFS= read -r build_path; do
 	fi
 
 	printf '%s\t%s\n' "$module" "$build_path" >> "$module_file"
+# External boundary fixtures are executable test projects, not modules in the
+# compiler dependency manifest. Their own build commands verify their links.
 done < <(find "$repo_root/projects" -type f -name '*.campbuild' \
 	-not -path '*/bin/*' \
 	-not -path '*/pub/*' \
 	-not -path '*/cache/*' \
 	-not -path '*/tmp/*' \
-	-not -path '*/tests/c_abi/*' | sort)
+	-not -path '*/tests/c_abi/*' \
+	-not -path '*/tests/shared_consumer/*' | sort)
 
 while IFS=$'\t' read -r module build_path; do
 	[ "$module" = "module" ] && continue

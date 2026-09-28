@@ -123,6 +123,10 @@ These instructions apply to all work under `beta/`.
   that module's source files to the consuming build. Sharing source files
   between modules is exceptional and requires a documented architectural
   justification plus an explicit validation-policy exception.
+- The `camp-service/tests/shared_consumer/` project is an external Camp test
+  consumer of the service's native shared artifact. Its `:shared` reference is
+  confined to that test project; it is excluded from the production module
+  graph by structure validation. Production compiler modules keep static links.
 - The only approved exception is golden-test support: a compiler module may add
   exactly `../camp-test-support/src/*.camp` to its `.campbuild`. Every such file
   begins with `requires (TEST_MODULE);`, consumers never include the support

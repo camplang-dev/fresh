@@ -202,6 +202,19 @@ open-document overlays, edits, and atomic publication. Workspace mutation is
 serialized. Published snapshots are immutable and may be queried concurrently
 only when the profile/budget reserves the required working sets.
 
+The current closed-project service path also accepts a logical root build file
+or build-option tokens with all build, response, and source documents supplied
+in memory. The build layer classifies the same directives used by the CLI and
+expands selected response files before graph loading; active relative paths
+are based on the declaring file. The service compiles the resulting workspace
+graph without host-file fallback. A small exported native shared API exposes
+this path, diagnostics, sessions, and log delivery to external Camp consumers;
+the CLI's own service dependency remains static.
+Response-file failures retain their source span, owned logical document paths,
+and an ordered informational diagnostic for each include edge leading to the
+failure; callers can resolve those one-based document IDs after releasing the
+request inputs.
+
 ### 6.2 Snapshot graph
 
 ```text
