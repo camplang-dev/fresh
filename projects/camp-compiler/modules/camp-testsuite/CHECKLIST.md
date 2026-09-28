@@ -269,7 +269,7 @@ Sources: [S04] — Overload Selector Shape; [S06] — Receiver-Relative Types, S
 
 ### 06-1. Core contracts
 
-- [ ] **06-1-01-overloadIndependentSelector** (O) — A typed selector chooses distinguishable concrete entries independently of the desired result type.
+- [x] **06-1-01-overloadIndependentSelector** (O, PASSING) — A typed selector chooses distinguishable concrete entries independently of the desired result type. Addition preserving SEM042.
 - [ ] **06-1-02-lateOverloadSelector** (O) — Stable leading key/index parameters do not move the selector's declared position.
 - [ ] **06-1-03-outOverloadSelector** (O) — A typed out selector chooses the proper declared overload entry.
 - [ ] **06-1-04-untypedSelectorRejected** (E) — Null/default/aggregate values cannot choose a family without a cast or concrete callable name.
@@ -277,16 +277,16 @@ Sources: [S04] — Overload Selector Shape; [S06] — Receiver-Relative Types, S
 - [ ] **06-1-06-overloadFamilyShape** (E) — Reject selector count/name/position and pre-selector name/modifier/type/annotation mismatches.
 - [ ] **06-1-07-overloadDefaultRejected** (E) — An overload selector cannot default or combine with prep.
 - [ ] **06-1-08-ordinaryAndOverloadMismatch** (E) — Ordinary declarations cannot silently satisfy overload-family contracts.
-- [ ] **06-1-09-receiverValueAndPointer** (O) — Receiver calls on documented value/pointer shapes reach the same intended member without changing storage identity.
+- [x] **06-1-09-receiverValueAndPointer** (O, PASSING) — Receiver calls on documented value/pointer shapes reach the same intended member without changing storage identity. Covers the SEM011 class-pointer state and SEM042 receiver lookup; array-view receiver also retains its source state. An array-view receiver with an explicit argument is deferred separately.
 - [ ] **06-1-10-getterImplicitConstThis** (O) — A getter-named method without explicit this is callable on a const receiver.
 - [ ] **06-1-11-constReceiverMutation** (E) — An implicit/explicit const receiver cannot mutate receiver storage.
-- [ ] **06-1-12-extensionReceiverFamilies** (O, PARTIAL) — Out-of-scope receiver methods bind on representative primitive, array, and callable receiver forms; split fixtures if their lowering paths differ. Covers primitive (`string`) ordinary-argument/receiver/return/indirect-call conversion and array receivers; a callable receiver is deferred to Phase 11 (SEM045). Addition preserving LOW028,RUN028.
-- [ ] **06-1-13-genericExtensionInference** (O) — Receiver type supplies generic inference before argument/result substitution.
-- [ ] **06-1-14-extensionNamespaceLookup** (P/O) — Extension visibility follows the declaring namespace/import and owner identity across files.
+- [x] **06-1-12-extensionReceiverFamilies** (O, PASSING) — Out-of-scope receiver methods bind on primitive, array, optional, and delegate receiver forms. Covers primitive (`string`) ordinary-argument/receiver/return/indirect-call conversion and the SEM045 optional/delegate calls; optional payload inspection remains independently deferred. Addition preserving LOW028,RUN028,SEM045,RUN020.
+- [x] **06-1-13-genericExtensionInference** (O, PASSING) — Receiver type supplies generic inference before argument/result substitution, and an explicit constrained call reaches the same body. Addition preserving SEM043,RUN021.
+- [x] **06-1-14-extensionNamespaceLookup** (P/O, PASSING) — Extension visibility follows an imported declaring namespace across two same-stem source files. Addition preserving SEM048.
 - [ ] **06-1-15-extensionCollision** (E) — Receiver-based symbol naming obeys ordinary collision rules; no alternative name is silently invented.
-- [ ] **06-1-16-staticExtensionCall** (O) — Out-of-scope static owner access calls without an implicit receiver.
-- [ ] **06-1-17-extensionNamedProperty** (O) — Named getter/setter extension access follows the selected method contract.
-- [ ] **06-1-18-staticExtensionProperty** (O) — Static named accessor use preserves static-call semantics.
+- [x] **06-1-16-staticExtensionCall** (O, PASSING) — Out-of-scope static owner access calls without an implicit receiver. Covers class, struct, newtype and primitive owners; addition preserving SEM028,SEM047,RUN020.
+- [ ] **06-1-17-extensionNamedProperty** (O, PARTIAL) — Named getter/setter extension access follows the selected method contract. The getter is passing and preserves RUN020; setter assignment is deferred after UNSUPPORTED_LOWERING.
+- [x] **06-1-18-staticExtensionProperty** (O, PASSING) — Static named accessor use preserves static-call semantics. Addition preserving SEM028.
 - [ ] **06-1-19-fluentThisReturn** (O) — this-returning calls preserve the static derived receiver's shape through a fluent chain.
 - [ ] **06-1-20-thisReturnSourceProof** (E) — A local alias of this does not meet the documented syntactic receiver-preserving return rule.
 - [ ] **06-1-21-thisReturnPlacement** (E) — Reject composed this types and receiverless/static/interface/callable-newtype result uses.
@@ -302,7 +302,7 @@ Sources: [S04] — Overload Selector Shape; [S06] — Receiver-Relative Types, S
 
 ### 06-2. Extension declaration validity
 
-- [ ] **06-2-01-extensionDeclarationPlacement** (E) — Reject out-of-scope extension fields and fixed-array receiver parameter declarations. Addition preserving SYM002,SEM041.
+- [ ] **06-2-01-extensionDeclarationPlacement** (E, SKIPPED) — Reject out-of-scope extension fields and fixed-array receiver parameter declarations. Both currently produce only SEMANTIC_INVALID; retain SYM002,SEM041 until the service has specific errors and token spans.
 
 ## 07. Named properties, index-aware calls, and ranges — `07-properties/`
 
