@@ -30,7 +30,7 @@ Sources: [S01] — Source Files, Prelude, Namespace Context, Analysis Scopes, De
 
 ### 01-1. Source and lookup
 
-- [ ] **01-1-01-filePreludeBoundary** (C) — Preserve prelude directives, file metadata, and ordinary declarations in their correct syntactic positions.
+- [x] **01-1-01-filePreludeBoundary** (C, PASSING) — Preserve prelude directives, file metadata, and ordinary declarations in their correct syntactic positions.
 - [ ] **01-1-02-legacyPreprocessorRejected** (E) — Reject legacy conditional directives and source-local define mutation with migration diagnostics.
 - [ ] **01-1-03-namespaceReplacement** (O) — A namespace block replaces the file namespace; a global block remains root.
 - [ ] **01-1-04-namespaceBlockRestrictions** (E) — Reject nested namespace blocks and prelude-only declarations inside a namespace block.
@@ -71,11 +71,11 @@ Sources: [S01] — Source Files, Prelude, Namespace Context, Analysis Scopes, De
 
 ### 01-4. Grammar and recovery additions
 
-- [ ] **01-4-01-declarationGrammar** (C) — Preserve namespace, alias, enum, newtype, projection, attribute, and aggregate declaration boundaries. Addition preserving SYN002,SYN012.
+- [x] **01-4-01-declarationGrammar** (C, PASSING) — Preserve namespace, alias, enum, newtype, projection, attribute, and aggregate declaration boundaries. Addition preserving SYN002,SYN012.
 - [x] **01-4-02-typeParameterGrammar** (C, PASSING) — Preserve type wrappers and parameter modifiers, including receiver and capability argument syntax. Addition preserving SYN013.
-- [ ] **01-4-03-statementGrammar** (C) — Preserve ordinary statement nesting, labels, blocks, loops, and jump syntax without requiring execution. Addition preserving SYN014.
-- [ ] **01-4-04-expressionGrammar** (C) — Preserve precedence, postfix access, named/output arguments, initializer and cast expression boundaries. Addition preserving SYN015.
-- [ ] **01-4-05-recoveryGrammar** (C) — Recover malformed declarations, functions, and expressions while retaining subsequent syntax boundaries. Addition preserving SYN007,SYN016.
+- [x] **01-4-03-statementGrammar** (C, PASSING) — Preserve ordinary statement nesting, labels, blocks, loops, and jump syntax without requiring execution. Addition preserving SYN014.
+- [x] **01-4-04-expressionGrammar** (C, PASSING) — Preserve precedence, postfix access, named/output arguments, initializer and cast expression boundaries. Addition preserving SYN015.
+- [x] **01-4-05-recoveryGrammar** (C, PASSING) — Recover malformed declarations, functions, and expressions while retaining subsequent syntax boundaries. Addition preserving SYN007,SYN016.
 
 ## 02. Availability and target-dependent language rules — `02-availability/`
 
@@ -333,7 +333,7 @@ Sources: [S14] — all Caller-Prepared Array Results subsections; [S03] — Prep
 
 ### 08-1. Core contracts
 
-- [ ] **08-1-01-prepContextualGrammar** (C) — prep is a modifier only with a complete following type/name; other uses remain ordinary identifiers.
+- [x] **08-1-01-prepContextualGrammar** (C, PASSING) — prep is a modifier only with a complete following type/name; other uses remain ordinary identifiers.
 - [ ] **08-1-02-prepReturnSpelling** (O) — Return-position prep and explicit prep parameter spelling expose equivalent buffer/length behavior.
 - [ ] **08-1-03-prepReturnBufferCollision** (E) — Synthetic buffer placement does not silently collide with an existing parameter/component.
 - [ ] **08-1-04-prepInvalidShape** (E) — Reject non-mutable/non-array or non-copyable element slots and return/length-type mismatch.
@@ -371,7 +371,7 @@ Sources: [S14] — every Interpolated Strings subsection; [S05] — Prepared/Exp
 ### 09-1. Core contracts
 
 - [x] **09-1-01-interpolationLexicalBoundaries** (T, PASSING) — Adjacent dollar/quote, escapes, doubled braces, and balanced nested hole tokens preserve segment boundaries.
-- [ ] **09-1-02-interpolationMalformedHole** (E) — Empty/trivia-only holes, unmatched braces, unterminated forms, and physical newlines are rejected.
+- [x] **09-1-02-interpolationMalformedHole** (E, PASSING) — Empty/trivia-only holes, unmatched braces, unterminated forms, and physical newlines are rejected.
 - [ ] **09-1-03-interpolationNoFormatSuffix** (E) — C#-style format/alignment suffixes do not gain undocumented syntax.
 - [ ] **09-1-04-constantTextInterpolation** (O) — Text/character/inline-string holes fold to literal-equivalent text and target behavior.
 - [ ] **09-1-05-numericHoleNotConstantText** (E) — An inline text initializer cannot execute a runtime numeric/user formatter during constant evaluation.
@@ -399,7 +399,7 @@ Sources: [S14] — every Interpolated Strings subsection; [S05] — Prepared/Exp
 
 ### 09-2. Interpolation syntax
 
-- [ ] **09-2-01-interpolationSyntaxSegments** (C) — Preserve literal segments and embedded expressions as distinct interpolation syntax children. Addition preserving SYN008.
+- [x] **09-2-01-interpolationSyntaxSegments** (C, PASSING) — Preserve literal segments and embedded expressions as distinct interpolation syntax children. Addition preserving SYN008.
 
 ## 10. Conversion categories and raw fences — `10-conversions/`
 
@@ -701,8 +701,8 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 ### 17-2. Source helpers and allocator syntax
 
 - [ ] **17-2-01-lifecycleSourceHelpers** (O) — Source-visible generated create/destroy helpers agree with construction/deletion syntax on distinct owned instances. Addition preserving EXP012,EXP015,LOW035.
-- [ ] **17-2-02-withinContextGrammar** (C) — Distinguish within parameters, expression contexts, and block contexts in source syntax. Addition preserving SYN006.
-- [ ] **17-2-03-legacyWithinArgumentRejected** (E) — Reject passing within as a call argument and identify the supported allocator-context form. Addition preserving ERR002.
+- [x] **17-2-02-withinContextGrammar** (C, PASSING) — Distinguish within parameters, expression contexts, and block contexts in source syntax. Addition preserving SYN006.
+- [x] **17-2-03-legacyWithinArgumentRejected** (E, PASSING) — Reject passing within as a call argument and identify the supported allocator-context form. Addition preserving ERR002.
 - [ ] **17-2-04-allocationNullSkipsConstructor** (O) — A failing custom allocator prevents constructor execution and does not produce a spurious release. Addition preserving EXP008.
 - [ ] **17-2-05-storageModifierPlacement** (E) — Reject storage modifiers applied to declaration kinds that do not permit them. Addition preserving SEM057.
 
@@ -806,7 +806,7 @@ Sources: [S10] — Cleanup, Destruction; [S14] — Goto; [L09] — try/catch, fi
 
 ### 20-2. Syntax-only coverage
 
-- [ ] **20-2-01-cleanupStatementGrammar** (C) — Preserve try, catch, finally, and throw syntax independently of deferred execution support. Addition preserving SYN014.
+- [x] **20-2-01-cleanupStatementGrammar** (C, PASSING) — Preserve try, catch, finally, and throw syntax independently of deferred execution support. Addition preserving SYN014.
 
 ## 21. Deferred: lambdas and owned callable contexts — `21-lambdas/`
 
@@ -832,7 +832,7 @@ Sources: [S07] — Lambdas through Context Deletion; [S04] — lambda constof re
 
 ### 21-2. Syntax-only coverage
 
-- [ ] **21-2-01-lambdaExpressionGrammar** (C) — Preserve expression/block lambda parameter and body syntax independently of deferred capture lowering. Addition preserving SYN015.
+- [x] **21-2-01-lambdaExpressionGrammar** (C, PASSING) — Preserve expression/block lambda parameter and body syntax independently of deferred capture lowering. Addition preserving SYN015.
 
 ## 22. Deferred: async, await, resumers, and postpone — `22-async/`
 
@@ -873,7 +873,7 @@ Sources: [S08] — every normative section; [S07] — Async Callable Values; [S0
 
 ### 22-2. Syntax-only coverage
 
-- [ ] **22-2-01-asyncExpressionGrammar** (C) — Preserve async type and await expression syntax independently of deferred execution support. Addition preserving SYN013,SYN015.
+- [x] **22-2-01-asyncExpressionGrammar** (C, PASSING) — Preserve async type and await expression syntax independently of deferred execution support. Addition preserving SYN013,SYN015.
 
 ## 23. Deferred: iterator types, generators, and iterator foreach — `23-iterators/`
 
@@ -918,7 +918,7 @@ Sources: [S02] — iterator shape expansion; [S05] — generator lifetime facts;
 - [ ] **23-2-01-iteratorGeneratedCollision** (E; DEFERRED) — An authored declaration colliding with a source-visible generated iterator helper is diagnosed. Addition preserving EXP006.
 - [ ] **23-2-02-iteratorGeneratedSourceCalls** (O; DEFERRED) — Source-visible iterator state/next helpers support the documented direct and sugared calls. Addition preserving EXP003.
 - [ ] **23-2-03-iteratorGeneratedAvailability** (O; DEFERRED) — Generated iterator declarations inherit source availability for direct calls. Addition preserving EXP004.
-- [ ] **23-2-04-iteratorDeclarationGrammar** (C) — Preserve iterator type flavors and yield/yield-break syntax independently of deferred execution support. Addition preserving SYN013,SYN014.
+- [x] **23-2-04-iteratorDeclarationGrammar** (C, PASSING) — Preserve iterator type flavors and yield/yield-break syntax independently of deferred execution support. Addition preserving SYN013,SYN014.
 
 ## 24. Attributes, diagnostics, API contracts, and non-language boundaries — `24-attributes/`
 
