@@ -83,6 +83,12 @@ root-to-failure include site. The diagnostic set owns those document paths;
 `getDocumentPath()` resolves its one-based document IDs after request inputs
 have been released.
 
+`getBuildRequestRootTarget()` reads an unconditional `--target` on a supplied
+root through the production build model and returns an owned copy (or null
+for an absent or invalid/ambiguous target). Shared consumers can pass that
+selection in `ProjectCompilationRequest.target` without linking a second
+build-model library; ordinary compilation still reports build diagnostics.
+
 Closed-request compilation diagnostics also retain normalized graph document
 paths. Shared consumers can use `formatGoldenLine()` with a chosen display
 path and the matching supplied source text to obtain the canonical

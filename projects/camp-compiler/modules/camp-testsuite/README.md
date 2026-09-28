@@ -23,6 +23,15 @@ build collection chooses which sources to compile. Project token/CST
 projection is not currently supported. Expected/actual files sit beside the
 source or root and follow the existing no-blind-blessing lifecycle.
 
+An executable project root may use the ordinary `--target` build argument;
+the suite reads it through the production build model and forwards that target
+to the service request. For cases needing several explicit target executions,
+add same-stem `ID-name-variant.campbuild` helpers. Each variant is an ordinary
+build root with its own `--target` and source list, not a separate Checklist
+child. The suite runs the canonical root first, then variant helpers in sorted
+filename order, and prefixes each transcript with `TARGET target-name` before
+comparison. All variants draw from the same closed helper-source universe.
+
 The module links `camp-service` as a native shared project. Its harness source
 under `src/camp_testsuite_*.camp` is a separate compilation from the older
 `camp-test-support` module, which remains unchanged during migration. No

@@ -40,7 +40,7 @@ Sources: [S01] — Source Files, Prelude, Namespace Context, Analysis Scopes, De
 - [ ] **01-1-08-importForms** (O) — Ordinary, aliased, and selective imports expose precisely their documented source names.
 - [ ] **01-1-09-ambiguousImport** (E) — Conflicting imported names require disambiguation.
 - [ ] **01-1-10-forwardDeclarationLookup** (O) — A call or type reference resolves declarations collected later in the source.
-- [ ] **01-1-11-duplicateDeclarations** (E) — Duplicate source identities fail at the owning declaration rather than producing ambiguous lowering.
+- [x] **01-1-11-duplicateDeclarations** (E, PASSING) — Duplicate source identities fail at the owning declaration rather than producing ambiguous lowering.
 - [ ] **01-1-12-visibilityAcrossFiles** (P/O) — Internal declarations work across module files while public declarations work for the intended consumer.
 - [ ] **01-1-13-privateVisibilityBoundary** (P/E) — File-private and module-internal declarations remain inaccessible beyond their documented boundaries.
 - [ ] **01-1-14-exportProjectionSelection** (P/O) — A consumer calls only selected projected members through their projected names.
@@ -67,7 +67,7 @@ Sources: [S01] — Source Files, Prelude, Namespace Context, Analysis Scopes, De
 - [x] **01-3-03-lexicalLiteralForms** (T, PASSING) — Preserve numeric, escaped, raw-string, and character token spellings and boundaries. Addition preserving SYN009,SYN010.
 - [x] **01-3-04-lexicalUnterminatedRecovery** (T, PASSING) — Keep unterminated literal tokens and recoverable following source visible without inventing successful compilation. Addition preserving SYN011.
 - [x] **01-3-05-lexicalUtf8Spans** (T, PASSING) — Preserve multibyte character/string token text; assert byte spans through minimal CST only where needed. Addition preserving SYN022.
-- [ ] **01-3-06-inactiveLexicalSource** (T) — Tokenize unavailable source without erasing malformed punctuation from the lexical stream. Addition preserving SYN020.
+- [x] **01-3-06-inactiveLexicalSource** (T, PASSING) — Tokenize unavailable source without erasing malformed punctuation from the lexical stream. Addition preserving SYN020.
 
 ### 01-4. Grammar and recovery additions
 
@@ -85,34 +85,34 @@ Sources: [S14] — Configuration Queries; [S11] — Availability Requirements; [
 
 - [ ] **02-1-01-configuredBooleanGrammar** (O) — Declared flags, constants, negation, conjunction, disjunction, XOR, and parentheses yield the documented bool values.
 - [ ] **02-1-02-configuredInvalidQuery** (E) — Unknown flags, wrong arity, type arguments, and bare flag identifiers are rejected by the configuration-query rules.
-- [ ] **02-1-03-cumulativeRequirements** (O) — File, enclosing-group, and declaration requirements combine by conjunction.
+- [x] **02-1-03-cumulativeRequirements** (O, PASSING) — File, enclosing-group, and declaration requirements combine by conjunction.
 - [ ] **02-1-04-guardedAndProof** (O) — The left configured condition makes a gated call available in the right operand and guarded body.
 - [ ] **02-1-05-guardedOrProof** (O) — Each disjunct may use its own guarded declaration.
 - [ ] **02-1-06-orDoesNotProveOneArm** (E) — The body of a disjunction cannot assume one particular flag is true.
-- [ ] **02-1-07-negativeBranchProof** (O) — Direct configured conditions supply negated proof to else and conditional-expression false arms.
-- [ ] **02-1-08-nestedRequirementProof** (O) — Nested guards combine with declaration requirements to prove a narrower available branch.
+- [x] **02-1-07-negativeBranchProof** (O, PASSING) — Direct configured conditions supply negated proof to else and conditional-expression false arms.
+- [x] **02-1-08-nestedRequirementProof** (O, PASSING) — Nested guards combine with declaration requirements to prove a narrower available branch.
 - [ ] **02-1-09-flagsNotExclusive** (E) — Reject an else branch that assumes OS/configuration exclusivity without a sufficient enclosing requirement.
 - [ ] **02-1-10-noPostIfNegativeProof** (E) — A terminating if without else does not create the unsupported negative availability inference.
 - [ ] **02-1-11-requirementDefiniteReturn** (O) — Requirement-covered terminating branches satisfy return analysis for every available configuration.
-- [ ] **02-1-12-unavailableReference** (E) — A reference whose current context cannot prove availability is diagnosed at the use.
+- [x] **02-1-12-unavailableReference** (E, PASSING) — A reference whose current context cannot prove availability is diagnosed at the use.
 - [ ] **02-1-13-inactiveNativeReference** (O) — A selected target executes the active branch without resolving/emitting the inactive foreign dependency.
-- [ ] **02-1-14-conditionalAliasOrder** (O) — Ordered matching alias cases choose the first applicable target and otherwise use the documented fallback.
+- [x] **02-1-14-conditionalAliasOrder** (O, PASSING) — Ordered matching alias cases choose the first applicable target and otherwise use the documented fallback.
 - [ ] **02-1-15-gatedSlotConformance** (O) — Gated interface/virtual slots and implementations participate under the matching requirement.
 - [ ] **02-1-16-implementationTooNarrow** (E) — An implementation cannot be less available than its slot or omit requirements needed by signature types.
 - [ ] **02-1-17-knownUnavailableSpecifier** (E) — Distinguish unknown specs from known specs whose requirements are unproven.
 - [ ] **02-1-18-guardedTargetSpecifier** (O) — Known call/type specs are accepted under their requirements, including parsing on another selected target.
-- [ ] **02-1-19-targetNaturalWidths** (O) — The same source observes the selected target's natural-integer and pointer-domain widths rather than host widths.
+- [x] **02-1-19-targetNaturalWidths** (O, PASSING) — The same source observes the selected target's natural-integer and pointer-domain widths rather than host widths.
 - [ ] **02-1-20-unsupportedPrimitive** (E) — A target that disallows a primitive diagnoses its source use before emission.
 - [ ] **02-1-21-specifierCarrierPlacement** (E) — Reject callspec on raw fn*, specs on untyped, and specs on unsupported carrier positions.
 - [ ] **02-1-22-targetConversionPolicies** (E) — Distinct documented target policies select the required conversion category; use separate target executions, not host-OS assumptions.
 
 ### 02-2. Requirement syntax and declaration variants
 
-- [ ] **02-2-01-requirementSyntax** (C) — Preserve requirement precedence and nested declaration/member/body regions without claiming active-region execution. Addition preserving SYN017,SYN018,SYN019.
-- [ ] **02-2-02-conditionalAliasSyntax** (C) — Preserve ordered target-conditioned alias alternatives and configured initializer expressions. Addition preserving SYN021.
-- [ ] **02-2-03-inactiveRequirementSyntaxError** (E) — Reject malformed requirement grammar even within unavailable declarations. Addition preserving ERR007.
-- [ ] **02-2-04-unknownRequirementFlag** (E) — Reject unknown requirement flags at their source use. Addition preserving SEM009.
-- [ ] **02-2-05-conditionalDeclarationCollision** (E) — Reject overlapping declaration variants with identical source identities. Addition preserving SYM004.
+- [x] **02-2-01-requirementSyntax** (C, PASSING) — Preserve requirement precedence and nested declaration/member/body regions without claiming active-region execution. Addition preserving SYN017,SYN018,SYN019.
+- [x] **02-2-02-conditionalAliasSyntax** (C, PASSING) — Preserve ordered target-conditioned alias alternatives and configured initializer expressions. Addition preserving SYN021.
+- [x] **02-2-03-inactiveRequirementSyntaxError** (E, PASSING) — Reject malformed requirement grammar even within unavailable declarations. Addition preserving ERR007.
+- [x] **02-2-04-unknownRequirementFlag** (E, PASSING) — Reject unknown requirement flags at their source use. Addition preserving SEM009.
+- [x] **02-2-05-conditionalDeclarationCollision** (E, PASSING) — Reject overlapping declaration variants with identical source identities. Addition preserving SYM004.
 - [ ] **02-2-06-conditionalDeclarationSelection** (O) — Execute the selected same-name declaration under distinct configurations without binding an inactive variant. Addition preserving SYM003,SYM006.
 
 ## 03. Literals, scalar expressions, constants, and nominal values — `03-values/`
@@ -522,7 +522,7 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 
 ### 13-1. Core contracts
 
-- [ ] **13-1-01-genericExplicitAndInferredCalls** (O) — Explicit and inferred type arguments produce the same documented source behavior.
+- [x] **13-1-01-genericExplicitAndInferredCalls** (O, PASSING) — Explicit and inferred type arguments produce the same documented source behavior.
 - [ ] **13-1-02-genericScopeOwnership** (E) — Containing type parameters are visible to members, while unrelated function parameters do not leak into other declarations.
 - [ ] **13-1-03-representationCarrierGeneric** (O) — A representation-known integral/pointer constraint permits only its documented carrier operations.
 - [ ] **13-1-04-anyBorrowTransport** (O) — any values can pass through permitted reference/storage surfaces without a value copy.
