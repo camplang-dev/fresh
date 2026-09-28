@@ -203,7 +203,7 @@ Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optio
 
 - [ ] **04-2-01-recursiveValueLayout** (E) — Accept pointer recursion while rejecting recursive inline value layout. Addition preserving SEM058.
 - [ ] **04-2-02-materializedParameterRejected** (E) — Reject materialized expanded types in parameter positions forbidden by the language contract. Addition preserving SEM056.
-- [ ] **04-2-03-aggregateFieldMutation** (O) — Independent aggregate fields preserve assigned values through subsequent reads and local aliases. Addition preserving LOW033,SEM066.
+- [x] **04-2-03-aggregateFieldMutation** (O, PASSING) — Independent aggregate fields preserve assigned values through subsequent reads and local aliases. Addition preserving LOW033,SEM066.
 
 ## 05. Calls, named arguments, defaults, output slots, and discards — `05-calls/`
 
@@ -215,7 +215,7 @@ Sources: [S02] — Source/ABI Surface, Thrown Slots, Expanded Returns; [S07] —
 - [ ] **05-1-02-mixedArgumentBinding** (O) — Positional plus named arguments bind once and omitted defaults fill only unprovided slots.
 - [ ] **05-1-03-unknownNamedArgument** (E) — An unknown argument name is rejected at the name.
 - [ ] **05-1-04-duplicateNamedArgument** (E) — Repetition and positional-plus-named duplication of one slot are rejected.
-- [ ] **05-1-05-missingRequiredArgument** (E) — A missing required ordinary argument is diagnosed without invented storage/defaults.
+- [x] **05-1-05-missingRequiredArgument** (E, PASSING) — A missing required ordinary argument is diagnosed without invented storage/defaults.
 - [ ] **05-1-06-functionAnonymousArgNames** (O) — Unnamed fn parameters use arg0-based indices even when other parameters have explicit names.
 - [ ] **05-1-07-delegateAnonymousArgNames** (O) — Context-bearing callable parameters start at arg1; hidden context is not a source argument.
 - [ ] **05-1-08-callableAssignedNameCollision** (E) — Compiler-assigned argX/context names collide deterministically with explicit names/components rather than being renamed.
@@ -704,7 +704,7 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 - [x] **17-2-02-withinContextGrammar** (C, PASSING) — Distinguish within parameters, expression contexts, and block contexts in source syntax. Addition preserving SYN006.
 - [x] **17-2-03-legacyWithinArgumentRejected** (E, PASSING) — Reject passing within as a call argument and identify the supported allocator-context form. Addition preserving ERR002.
 - [ ] **17-2-04-allocationNullSkipsConstructor** (O) — A failing custom allocator prevents constructor execution and does not produce a spurious release. Addition preserving EXP008.
-- [ ] **17-2-05-storageModifierPlacement** (E) — Reject storage modifiers applied to declaration kinds that do not permit them. Addition preserving SEM057.
+- [x] **17-2-05-storageModifierPlacement** (E, PASSING) — Reject storage modifiers applied to declaration kinds that do not permit them. Addition preserving SEM057.
 
 ## 18. Shadow classes — `18-shadow/`
 
@@ -748,8 +748,8 @@ Sources: [S01] — Flow Analysis; [S14] — Conditions, Discard, Labels/Goto; [S
 
 - [ ] **19-1-01-blockLocalScope** (O) — Nested local scopes select the intended variables and preserve outer values.
 - [ ] **19-1-02-emptyAndExpressionStatements** (O) — Empty statements have no effect; expression statements retain their side effects.
-- [ ] **19-1-03-ifElseSelection** (O) — True/false and nested else branches execute only the selected statements.
-- [ ] **19-1-04-whilePretest** (O) — Zero iterations and repeated condition evaluation follow pre-test loop semantics.
+- [x] **19-1-03-ifElseSelection** (O, PASSING) — True/false and nested else branches execute only the selected statements.
+- [x] **19-1-04-whilePretest** (O, PASSING) — Zero iterations and repeated condition evaluation follow pre-test loop semantics.
 - [ ] **19-1-05-doWhilePosttest** (O) — The body executes before the first condition, including initially false conditions.
 - [ ] **19-1-06-forEvaluationOrder** (O) — Initialization, condition, body, and increment occur in the documented loop order.
 - [ ] **19-1-07-forLocalScope** (E) — A loop-initializer local is not visible outside its scope.
@@ -762,7 +762,7 @@ Sources: [S01] — Flow Analysis; [S14] — Conditions, Discard, Labels/Goto; [S
 - [ ] **19-1-14-switchFallthrough** (O) — Deliberate fallthrough and explicit break have distinguishable behavior.
 - [ ] **19-1-15-invalidSwitchCase** (E) — Invalid/duplicate case labels fail under the documented case rules.
 - [ ] **19-1-16-voidReturn** (O) — Early return from void suppresses subsequent work without a value.
-- [ ] **19-1-17-valueReturn** (O) — The selected return value is evaluated once and propagated to the caller.
+- [x] **19-1-17-valueReturn** (O, PASSING) — The selected return value is evaluated once and propagated to the caller.
 - [ ] **19-1-18-returnContractRejected** (E) — Wrong value type/void form or a missing required return path is diagnosed.
 - [ ] **19-1-19-gotoForwardBackward** (O) — Visible same-function labels support forward/backward jumps with the expected visit sequence.
 - [ ] **19-1-20-invalidGotoTarget** (E) — Missing/duplicate labels or unavailable function-local targets are diagnosed.
@@ -1011,7 +1011,7 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 ### 24-7. Executable and intrinsic language contracts
 
 - [ ] **24-7-01-executableEntryMissing** (E) — An executable project with no valid entry receives an entry diagnostic; a library does not require main. Addition preserving ERR003.
-- [ ] **24-7-02-executableEntrySignature** (E) — An executable entry with an unsupported result/signature is rejected without depending on a beta status enum. Addition preserving ERR004,ERR006.
+- [x] **24-7-02-executableEntrySignature** (E, PASSING) — An executable entry with an unsupported result/signature is rejected without depending on a beta status enum. Addition preserving ERR004,ERR006.
 - [ ] **24-7-03-logRecordOrdering** (O) — Distinct intrinsic log records preserve call order before an observable nonzero result. Addition preserving RUN002.
 - [ ] **24-7-04-logScalarRendering** (O) — Declared boolean, signed, unsigned, and hexadecimal intrinsics render representative values canonically. Addition preserving SEM038,LOW023,LOW025.
 - [ ] **24-7-05-logTextRendering** (O) — String and counted UTF-8 intrinsic calls render their respective inputs and preserve record boundaries. Addition preserving RUN003,LOW022,LOW024,LOW029.

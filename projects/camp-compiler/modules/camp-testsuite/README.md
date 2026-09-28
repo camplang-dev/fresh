@@ -25,7 +25,7 @@ source or root and follow the existing no-blind-blessing lifecycle.
 
 An executable project root may use the ordinary `--target` build argument;
 the suite reads it through the production build model and forwards that target
-to the service request. For cases needing several explicit target executions,
+to the service request. For output or error cases needing several explicit target executions,
 add same-stem `ID-name-variant.campbuild` helpers. Each variant is an ordinary
 build root with its own `--target` and source list, not a separate Checklist
 child. The suite runs the canonical root first, then variant helpers in sorted
