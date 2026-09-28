@@ -1,0 +1,1082 @@
+# Camp testsuite — permanent numbered inventory
+
+This inventory is copied from the frozen BETA-012 Checklist and remains with the suite after the handoff is retired. IDs and purposes are permanent.
+
+Semantic-source links point to the sibling `dev/docs/` checkout when the
+repositories share a workspace. In a beta-only checkout, use the documented
+dev revision below to locate those sources.
+
+State convention: an unchecked in-scope entry with no `GAP:` note is an unimplemented skipped placeholder; a checked entry with `PASSING` is an active, verified child; an unchecked entry with `GAP:` is a documented compiler or specification gap and stays skipped. `EXCLUDED` entries are reserved but never receive suite fixtures. The phase progress ledger records migration evidence and old-fixture disposition.
+
+# BETA-012 — Frozen semantic golden checklist
+
+This is the self-contained, ID-assigned task snapshot of the Semantic Golden Checklist, based on `beta-basic-feature-audit.md` as read on 2026-09-28. The source documentation baseline is dev `1d8161566ec8620fc36113381f6b2748f072b2a2`; existing-fixture evidence is beta `cdd94fcf9266ac0620de64fcdbaf693755cf246b`. The root audit is not modified by this packet.
+
+## Contract and numbering
+
+- 736 reserved entries: 688 original entries plus 48 narrowly scoped additions needed to replace existing fixtures faithfully. 706 are language/syntax placeholder candidates; 30 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite.
+- Group/section/test identifiers are permanent, not recalculated from future document order. Append within a section; never recycle or renumber. Existing unsectioned groups use section 1. File pattern is `##-#-##-camelCaseName[.skip].camp`.
+- Initial implementation creates every in-scope entry as a skipped, code-free placeholder with `// Purpose:`, no expected output. Optional `//!expected` mode is only a hint; do not force a future project test into a single-source shape.
+- Only IDs referenced by the migration matrix may be activated in this handoff. All other placeholders remain future work. A referenced ID still requires its full purpose, then any additional facts needed to replace old rows; adjacency in this document does not authorize extra tests.
+- O = executable output and exit status; E = expected compile diagnostics; T = token text; C = minimal source-oriented CST; P/O or P/E = same evidence across files/projects; W = warning/output transcript; R = deferred runtime failure. A = excluded artifact/API evidence. No AST, semantic, lowering, metadata or WIR snapshots in this suite.
+- Named syntax-only additions in groups 20–23 may run without implementing their deferred runtime behavior. Original runtime entries in those groups stay deferred unless an explicitly mapped bounded diagnostic can be implemented without broad feature work.
+- Test purposes are specifications to implement, not support claims. Verify semantics before authoring. Do not interpret a stale accepted/rejected old fixture as normative. The conflict register at the end remains binding.
+- Additions are marked with old-fixture provenance. Their source-visible contracts use the group's semantic sources and existing approved compiler intrinsic/test standard where applicable; provenance is not a claim that an old fixture was adequate. Break unrelated failure boundaries apart; do not copy legacy dense syntax bags verbatim.
+- Golden files go under `beta/projects/camp-compiler/modules/camp-testsuite/goldens/<group-folder>/`. Non-language checks stay with API owners, not in suite tests disguised as integration coverage.
+
+## 01. Source structure, lookup, visibility, and static containers — `01-structure/`
+
+Sources: [S01] — Source Files, Prelude, Namespace Context, Analysis Scopes, Declaration Collection/Validation; [S11] — API Header Model, Filtering, Symbol Names; [S14] — Static Class Member Access. Selective imports and projection surface syntax: [L10].
+
+### 01-1. Source and lookup
+
+- [ ] **01-1-01-filePreludeBoundary** (C) — Preserve prelude directives, file metadata, and ordinary declarations in their correct syntactic positions.
+- [ ] **01-1-02-legacyPreprocessorRejected** (E) — Reject legacy conditional directives and source-local define mutation with migration diagnostics.
+- [ ] **01-1-03-namespaceReplacement** (O) — A namespace block replaces the file namespace; a global block remains root.
+- [ ] **01-1-04-namespaceBlockRestrictions** (E) — Reject nested namespace blocks and prelude-only declarations inside a namespace block.
+- [ ] **01-1-05-qualifiedLookup** (O) — Qualified and global-qualified names reach the intended declaration without a using import.
+- [ ] **01-1-06-lexicalLookupPriority** (O) — Local/parameter/member lookup respects the documented scope order rather than choosing an outer same-name declaration.
+- [ ] **01-1-07-namespaceTypeIdentity** (E) — Same simple type names in different namespaces are distinct resolved types.
+- [ ] **01-1-08-importForms** (O) — Ordinary, aliased, and selective imports expose precisely their documented source names.
+- [ ] **01-1-09-ambiguousImport** (E) — Conflicting imported names require disambiguation.
+- [ ] **01-1-10-forwardDeclarationLookup** (O) — A call or type reference resolves declarations collected later in the source.
+- [ ] **01-1-11-duplicateDeclarations** (E) — Duplicate source identities fail at the owning declaration rather than producing ambiguous lowering.
+- [ ] **01-1-12-visibilityAcrossFiles** (P/O) — Internal declarations work across module files while public declarations work for the intended consumer.
+- [ ] **01-1-13-privateVisibilityBoundary** (P/E) — File-private and module-internal declarations remain inaccessible beyond their documented boundaries.
+- [ ] **01-1-14-exportProjectionSelection** (P/O) — A consumer calls only selected projected members through their projected names.
+- [ ] **01-1-15-projectionDoesNotAliasSource** (E) — Export renaming does not introduce the projected name into producer source lookup.
+- [ ] **01-1-16-projectionDependencies** (E) — Reject missing exported signature types, duplicate projections, and invalid projection entries; variants share projection validation.
+- [ ] **01-1-17-projectedInterfaceView** (P/O) — A projected class exposes exactly the selected interface/base relationships to a consumer.
+- [ ] **01-1-18-ordinaryAliases** (O) — Type and declaration aliases resolve to their original semantic target without creating a new nominal type.
+- [ ] **01-1-19-aliasCycleRejected** (E) — Reject cyclic declaration aliases when resolving the alias rather than silently accepting unusable declarations. Addition preserving SYM005.
+
+### 01-2. Static containers
+
+- [ ] **01-2-01-staticContainerAccess** (O) — Qualified static functions, fields, constants, and named properties work without a receiver.
+- [ ] **01-2-02-staticFunctionReference** (O) — A static-container method reference invokes as a function without synthetic context.
+- [ ] **01-2-03-staticSiblingQualification** (E) — A static member body cannot obtain sibling members through an implicit instance/member scope.
+- [ ] **01-2-04-externalStaticMember** (O) — A namespace-qualified out-of-scope static-container member binds to the correct owner.
+- [ ] **01-2-05-staticContainerIsNotType** (E) — Reject container use in value/type positions, including construction, pointer, generic argument, sizeof, typenameof, and vtableof.
+- [ ] **01-2-06-staticContainerDeclarationRules** (E) — Reject container visibility/generics/inheritance/lifecycle and non-static or virtual instance members.
+- [ ] **01-2-07-staticThisRejected** (E) — Static methods in either static containers or ordinary types cannot declare this.
+
+### 01-3. Lexical coverage additions
+
+- [ ] **01-3-01-lexicalTrivia** (T) — Preserve whitespace, line/block/doc comments, and trailing trivia as distinct lexical items. Addition preserving SYN001,SYN003.
+- [ ] **01-3-02-lexicalKeywordsAndMarkers** (T) — Distinguish keywords, identifiers, attribute markers, and punctuation without requiring valid declarations. Addition preserving SYN004,SYN010.
+- [ ] **01-3-03-lexicalLiteralForms** (T) — Preserve numeric, escaped, raw-string, and character token spellings and boundaries. Addition preserving SYN009,SYN010.
+- [ ] **01-3-04-lexicalUnterminatedRecovery** (T) — Keep unterminated literal tokens and recoverable following source visible without inventing successful compilation. Addition preserving SYN011.
+- [ ] **01-3-05-lexicalUtf8Spans** (T) — Preserve multibyte character/string token text; assert byte spans through minimal CST only where needed. Addition preserving SYN022.
+- [ ] **01-3-06-inactiveLexicalSource** (T) — Tokenize unavailable source without erasing malformed punctuation from the lexical stream. Addition preserving SYN020.
+
+### 01-4. Grammar and recovery additions
+
+- [ ] **01-4-01-declarationGrammar** (C) — Preserve namespace, alias, enum, newtype, projection, attribute, and aggregate declaration boundaries. Addition preserving SYN002,SYN012.
+- [ ] **01-4-02-typeParameterGrammar** (C) — Preserve type wrappers and parameter modifiers, including receiver and capability argument syntax. Addition preserving SYN013.
+- [ ] **01-4-03-statementGrammar** (C) — Preserve ordinary statement nesting, labels, blocks, loops, and jump syntax without requiring execution. Addition preserving SYN014.
+- [ ] **01-4-04-expressionGrammar** (C) — Preserve precedence, postfix access, named/output arguments, initializer and cast expression boundaries. Addition preserving SYN015.
+- [ ] **01-4-05-recoveryGrammar** (C) — Recover malformed declarations, functions, and expressions while retaining subsequent syntax boundaries. Addition preserving SYN007,SYN016.
+
+## 02. Availability and target-dependent language rules — `02-availability/`
+
+Sources: [S14] — Configuration Queries; [S11] — Availability Requirements; [S12] — Configuration Flags, Type/Call Specs, Requirement-Aware Emission, Natural Integers. Conditional alias syntax: [L10].
+
+### 02-1. Core contracts
+
+- [ ] **02-1-01-configuredBooleanGrammar** (O) — Declared flags, constants, negation, conjunction, disjunction, XOR, and parentheses yield the documented bool values.
+- [ ] **02-1-02-configuredInvalidQuery** (E) — Unknown flags, wrong arity, type arguments, and bare flag identifiers are rejected by the configuration-query rules.
+- [ ] **02-1-03-cumulativeRequirements** (O) — File, enclosing-group, and declaration requirements combine by conjunction.
+- [ ] **02-1-04-guardedAndProof** (O) — The left configured condition makes a gated call available in the right operand and guarded body.
+- [ ] **02-1-05-guardedOrProof** (O) — Each disjunct may use its own guarded declaration.
+- [ ] **02-1-06-orDoesNotProveOneArm** (E) — The body of a disjunction cannot assume one particular flag is true.
+- [ ] **02-1-07-negativeBranchProof** (O) — Direct configured conditions supply negated proof to else and conditional-expression false arms.
+- [ ] **02-1-08-nestedRequirementProof** (O) — Nested guards combine with declaration requirements to prove a narrower available branch.
+- [ ] **02-1-09-flagsNotExclusive** (E) — Reject an else branch that assumes OS/configuration exclusivity without a sufficient enclosing requirement.
+- [ ] **02-1-10-noPostIfNegativeProof** (E) — A terminating if without else does not create the unsupported negative availability inference.
+- [ ] **02-1-11-requirementDefiniteReturn** (O) — Requirement-covered terminating branches satisfy return analysis for every available configuration.
+- [ ] **02-1-12-unavailableReference** (E) — A reference whose current context cannot prove availability is diagnosed at the use.
+- [ ] **02-1-13-inactiveNativeReference** (O) — A selected target executes the active branch without resolving/emitting the inactive foreign dependency.
+- [ ] **02-1-14-conditionalAliasOrder** (O) — Ordered matching alias cases choose the first applicable target and otherwise use the documented fallback.
+- [ ] **02-1-15-gatedSlotConformance** (O) — Gated interface/virtual slots and implementations participate under the matching requirement.
+- [ ] **02-1-16-implementationTooNarrow** (E) — An implementation cannot be less available than its slot or omit requirements needed by signature types.
+- [ ] **02-1-17-knownUnavailableSpecifier** (E) — Distinguish unknown specs from known specs whose requirements are unproven.
+- [ ] **02-1-18-guardedTargetSpecifier** (O) — Known call/type specs are accepted under their requirements, including parsing on another selected target.
+- [ ] **02-1-19-targetNaturalWidths** (O) — The same source observes the selected target's natural-integer and pointer-domain widths rather than host widths.
+- [ ] **02-1-20-unsupportedPrimitive** (E) — A target that disallows a primitive diagnoses its source use before emission.
+- [ ] **02-1-21-specifierCarrierPlacement** (E) — Reject callspec on raw fn*, specs on untyped, and specs on unsupported carrier positions.
+- [ ] **02-1-22-targetConversionPolicies** (E) — Distinct documented target policies select the required conversion category; use separate target executions, not host-OS assumptions.
+
+### 02-2. Requirement syntax and declaration variants
+
+- [ ] **02-2-01-requirementSyntax** (C) — Preserve requirement precedence and nested declaration/member/body regions without claiming active-region execution. Addition preserving SYN017,SYN018,SYN019.
+- [ ] **02-2-02-conditionalAliasSyntax** (C) — Preserve ordered target-conditioned alias alternatives and configured initializer expressions. Addition preserving SYN021.
+- [ ] **02-2-03-inactiveRequirementSyntaxError** (E) — Reject malformed requirement grammar even within unavailable declarations. Addition preserving ERR007.
+- [ ] **02-2-04-unknownRequirementFlag** (E) — Reject unknown requirement flags at their source use. Addition preserving SEM009.
+- [ ] **02-2-05-conditionalDeclarationCollision** (E) — Reject overlapping declaration variants with identical source identities. Addition preserving SYM004.
+- [ ] **02-2-06-conditionalDeclarationSelection** (O) — Execute the selected same-name declaration under distinct configurations without binding an inactive variant. Addition preserving SYM003,SYM006.
+
+## 03. Literals, scalar expressions, constants, and nominal values — `03-values/`
+
+Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, Enum Metadata; [S12] — Primitive C Spelling; [S10] — Fixed Structs. Basic scalar/operator syntax not exhaustively specified in supplements: [L04], [L11], [L18].
+
+### 03-1. Scalars and expressions
+
+- [ ] **03-1-01-integerLiteralTargets** (O) — Literal target typing preserves signed/unsigned boundary values and fixed versus natural widths.
+- [ ] **03-1-02-integerLiteralOverflow** (E) — A literal outside its target range is rejected without truncation.
+- [ ] **03-1-03-floatingExpressions** (O) — Float/double arithmetic and comparison produce discriminating values; log comparisons if no floating logging intrinsic exists.
+- [ ] **03-1-04-numericArithmetic** (O) — Runtime operands exercise unary and arithmetic operators independently of constant folding.
+- [ ] **03-1-05-integerBitOperations** (O) — Bitwise operations and shifts preserve selected-width/signedness semantics.
+- [ ] **03-1-06-numericComparisons** (O) — Equality and ordering produce booleans, including a signedness-sensitive case.
+- [ ] **03-1-07-shortCircuitAnd** (O) — False left operand suppresses the right-hand side effect.
+- [ ] **03-1-08-shortCircuitOr** (O) — True left operand suppresses the right-hand side effect.
+- [ ] **03-1-09-conditionalExpression** (O) — Exactly one arm evaluates and common/target result typing preserves its value.
+- [ ] **03-1-10-nullCoalescing** (O) — Present/non-null versus absent/null operands choose the documented result without evaluating an unused fallback.
+- [ ] **03-1-11-operatorPrecedence** (O) — Mixed precedence and explicit parentheses give different, predictable results.
+- [ ] **03-1-12-assignmentExpressionValue** (O) — Assignment returns the assigned value while evaluating the target once.
+- [ ] **03-1-13-compoundAssignment** (O) — Read/modify/write through an indexed or pointer lvalue evaluates its address once.
+- [ ] **03-1-14-prefixPostfixValue** (O) — Prefix and postfix updates yield their distinct old/new values.
+- [ ] **03-1-15-readonlyAssignmentRejected** (E) — Reject mutation of const storage and getter-only targets.
+- [ ] **03-1-16-typedDefaultAndNull** (O) — Destination typing selects scalar defaults, null pointers, and empty optionals correctly.
+- [ ] **03-1-17-autoInferenceIsStatic** (E) — An inferred local keeps its type and rejects a later incompatible assignment.
+- [ ] **03-1-18-boolConditionsOnly** (E) — Non-boolean integer, pointer, enum, optional, and raw-carrier conditions are rejected by the same truth-value rule.
+- [ ] **03-1-19-pointerAliasMutation** (O) — Address-of and dereference designate the same local storage before and after an ordinary write. Addition preserving SEM014.
+
+### 03-2. Character and text literals
+
+- [ ] **03-2-01-characterScalarInference** (O) — ASCII, BMP non-surrogate, and supplementary literals infer char, wchar, and uchar respectively.
+- [ ] **03-2-02-characterTargetWidening** (O) — A valid explicit wider character target preserves the code point.
+- [ ] **03-2-03-characterTargetFit** (E) — Non-ASCII char/achar and supplementary wchar literal targets are rejected.
+- [ ] **03-2-04-invalidCharacterScalar** (E) — Empty, multiple-scalar, malformed escape, and surrogate literals fail scalar validation.
+- [ ] **03-2-05-nonAsciiCharacterValue** (O) — BMP/supplementary values retain their numeric value across compilation, independent of native character-literal spelling.
+- [ ] **03-2-06-literalTextFamilies** (O) — string/astring/wstring and compatible counted literal views preserve the documented code units and termination.
+- [ ] **03-2-07-literalStorageConstness** (E) — Literal storage cannot become a mutable character view implicitly.
+
+### 03-3. Constants, enums, and newtypes
+
+- [ ] **03-3-01-inlineConstantGraph** (O) — Earlier constants, casts, parentheses, and supported integer operators evaluate to the expected typed constant.
+- [ ] **03-3-02-invalidInlineInitializer** (E) — Reject ordinary runtime function calls and unsupported constant initializer/type forms.
+- [ ] **03-3-03-inlineConstantFailure** (E) — Diagnose invalid constant dependencies/cycles and arithmetic overflow where documented; do not silently emit a value.
+- [ ] **03-3-04-enumValuesAndUnderlyingType** (O) — Default uint and explicit integral underlying types preserve computed enum values.
+- [ ] **03-3-05-targetTypedEnumLookup** (O) — Unqualified enum members bind from the expected enum type; explicit qualification disambiguates.
+- [ ] **03-3-06-enumNominalBoundary** (E) — Equal underlying representation does not make distinct enum types implicitly interchangeable.
+- [ ] **03-3-07-valueNewtypeRoundTrip** (O) — Explicit carrier conversion preserves a newtype value and its receiver method dispatch.
+- [ ] **03-3-08-newtypeNominalBoundary** (E) — Distinct newtypes do not become interchangeable merely because their carrier is identical.
+
+### 03-4. Lexical rejection additions
+
+- [ ] **03-4-01-malformedNumericLiteral** (E) — Reject malformed hexadecimal spelling as a lexical error, not a numeric range error. Addition preserving ERR009.
+
+## 04. Arrays, optionals, grouped values, and expanded storage — `04-storage/`
+
+Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optionals, Grouped Params, struct(T), Expanded Returns, Generic Forms; [S03] — Prepared Result Boundary; [S10] — initialization. Text/view distinctions: [L04].
+
+### 04-1. Core contracts
+
+- [ ] **04-1-01-arrayViewComponents** (O) — elements and length describe the same backing storage; copying the view aliases elements without copying them.
+- [ ] **04-1-02-arrayParameterTransport** (O) — A passed array retains both components and modifications affect the intended backing array.
+- [ ] **04-1-03-arrayReturnTransport** (O) — Returning a valid-lived view preserves pointer, length, and contents.
+- [ ] **04-1-04-arrayFieldTransport** (O) — Store/reload a view through an aggregate field after the producing call returns.
+- [ ] **04-1-05-arrayNamedComponents** (O) — Whole-value and documented visible component named arguments map to the correct source/ABI slots.
+- [ ] **04-1-06-expandedArgumentDuplicate** (E) — Supplying a whole expanded parameter and one of its components does not bypass duplicate-slot checking.
+- [ ] **04-1-07-expandedDefaults** (O) — Omitted/default array or optional arguments initialize every component consistently.
+- [ ] **04-1-08-expandedNameCollision** (E) — User names colliding with generated length/specified/context components identify the owning source binding.
+- [ ] **04-1-09-fixedStorageIsInline** (O) — Local and field fixed arrays retain independent inline elements and known length.
+- [ ] **04-1-10-fixedArrayViewReceiver** (O) — A fixed array supplies a compatible ordinary array receiver/view without becoming a legal fixed-array parameter.
+- [ ] **04-1-11-fixedPointerDereference** (O) — Dereferencing a fixed-array pointer permits indexing, slicing, and view conversion of the storage object.
+- [ ] **04-1-12-fixedPointerNotView** (E) — Those operations cannot implicitly treat an undereferenced fixed-array pointer as an array view.
+- [ ] **04-1-13-fixedArrayInitializerRules** (E) — Reject unsupported fixed-array initialization and direct fixed-array parameter forms.
+- [ ] **04-1-14-optionalStateTransport** (O) — Empty/present optionals preserve payload and specified bit across a call and return.
+- [ ] **04-1-15-optionalExpandedPayload** (O) — An optional whose payload needs materialized storage preserves the complete payload.
+- [ ] **04-1-16-optionalShapeConversion** (E) — A cast cannot reinterpret only the payload while losing the specified bit.
+- [ ] **04-1-17-groupedParamsTransport** (O) — A documented params/grouped value passes and returns its components in source order.
+- [ ] **04-1-18-materializedArrayAddress** (O) — struct(array-type) exposes logical fields and permits a pointer to the whole stored value.
+- [ ] **04-1-19-materializedExpandedElement** (O) — An array of materialized expanded values distinguishes adjacent elements and all their components.
+- [ ] **04-1-20-expandedGenericStorage** (O) — Substituting an expanded type for erased T makes T* address its whole materialized storage.
+- [ ] **04-1-21-expandedCarrierSpec** (O) — A target spec on an array decorates its carrier components, unlike a spec on pointer elements.
+- [ ] **04-1-22-arrayElementConversionNoTunnel** (E) — A permitted pointer-domain value conversion does not rewrite the element type of an array.
+- [ ] **04-1-23-terminatedVsCountedText** (O) — A counted view includes an embedded zero and suffix while a primitive string view ends at the terminator.
+- [ ] **04-1-24-arrayLiteralStorageLifetime** (E) — An array literal/view cannot escape the lifetime of its backing storage.
+- [ ] **04-1-25-allocatedArrayInitialization** (O) — Explicit initialized allocation produces the required elements; do not read unspecified uninitialized bytes.
+- [ ] **04-1-26-expandedReturnLifetime** (E) — Returning an expanded value checks the logical value's lifetime, not merely its scalar components.
+
+### 04-2. Representation validity additions
+
+- [ ] **04-2-01-recursiveValueLayout** (E) — Accept pointer recursion while rejecting recursive inline value layout. Addition preserving SEM058.
+- [ ] **04-2-02-materializedParameterRejected** (E) — Reject materialized expanded types in parameter positions forbidden by the language contract. Addition preserving SEM056.
+- [ ] **04-2-03-aggregateFieldMutation** (O) — Independent aggregate fields preserve assigned values through subsequent reads and local aliases. Addition preserving LOW033,SEM066.
+
+## 05. Calls, named arguments, defaults, output slots, and discards — `05-calls/`
+
+Sources: [S02] — Source/ABI Surface, Thrown Slots, Expanded Returns; [S07] — Anonymous Parameter Names, Defaults and Source Capture, Thunks; [S14] — Source Capture, Omitted out, Intentional Discard, Aggregate Arguments. Call syntax overview: [L06], [L18].
+
+### 05-1. Ordinary argument binding
+
+- [ ] **05-1-01-namedArgumentReordering** (O) — Reordered named arguments reach the declared slots while written expressions evaluate in source order.
+- [ ] **05-1-02-mixedArgumentBinding** (O) — Positional plus named arguments bind once and omitted defaults fill only unprovided slots.
+- [ ] **05-1-03-unknownNamedArgument** (E) — An unknown argument name is rejected at the name.
+- [ ] **05-1-04-duplicateNamedArgument** (E) — Repetition and positional-plus-named duplication of one slot are rejected.
+- [ ] **05-1-05-missingRequiredArgument** (E) — A missing required ordinary argument is diagnosed without invented storage/defaults.
+- [ ] **05-1-06-functionAnonymousArgNames** (O) — Unnamed fn parameters use arg0-based indices even when other parameters have explicit names.
+- [ ] **05-1-07-delegateAnonymousArgNames** (O) — Context-bearing callable parameters start at arg1; hidden context is not a source argument.
+- [ ] **05-1-08-callableAssignedNameCollision** (E) — Compiler-assigned argX/context names collide deterministically with explicit names/components rather than being renamed.
+- [ ] **05-1-09-hiddenContextArgumentRejected** (E) — A delegate caller cannot supply the compiler-owned context slot by name.
+- [ ] **05-1-10-defaultUsesStaticSurface** (O) — Calling the same implementation through concrete, interface, and callable-newtype surfaces uses each surface's own defaults.
+- [ ] **05-1-11-defaultThunkForwarding** (O) — A callable adapter preserves ordinary defaults plus out/thrown/within slots and generic substitutions.
+- [ ] **05-1-12-aggregateInArgument** (O) — An aggregate initializer passed to in T materializes valid temporary storage.
+- [ ] **05-1-13-aggregateConstPointerArgument** (O) — A const T* argument receives a temporary containing the initialized fields.
+- [ ] **05-1-14-aggregateMutablePointerRejected** (E) — An aggregate initializer cannot satisfy a mutable T* parameter.
+
+### 05-2. Source-capture defaults
+
+- [ ] **05-2-01-callerFileAndLine** (O) — A call captures its mapped source file and one-based source-statement line.
+- [ ] **05-2-02-callerFunctionNames** (O) — Function/qualified names preserve namespace, owner, and concrete overload identity.
+- [ ] **05-2-03-callerLifecycleNames** (O) — Constructor/destructor bodies report create/destroy, not lowered helper names.
+- [ ] **05-2-04-callerPropertyName** (O) — Recognized getter/setter bodies supply the property name without accessor prefix.
+- [ ] **05-2-05-callerPropertyOutsideAccessor** (E) — Omitting that default outside a recognized accessor fails; explicit ordinary arguments remain legal.
+- [ ] **05-2-06-sourceOfArgumentText** (O) — Captured caller text removes comments and normalizes whitespace without changing literals or merging tokens.
+- [ ] **05-2-07-sourceOfOmittedArgument** (O) — Capturing another omitted/defaulted argument yields the empty string.
+- [ ] **05-2-08-captureBeforeRewriting** (O) — Capture of a range/property/expanded argument uses written source, not lowered temporaries or component names.
+- [ ] **05-2-09-captureThroughBoundCallable** (O) — A bound delegate/newtype invocation captures its invocation site without a hidden-context index shift.
+- [ ] **05-2-10-captureThroughInterface** (O) — Interface dispatch receives already-inserted caller defaults; the thunk does not recapture its own location.
+- [ ] **05-2-11-captureInConsumer** (P/O) — Imported API defaults remain deferred until the downstream call.
+- [ ] **05-2-12-invalidCaptureIntrinsic** (E) — Reject invalid selectors, wrong arity, arbitrary sourceof expressions, and missing parameter anchors.
+- [ ] **05-2-13-callerNameOutsideDefaults** (O) — The contextual name caller follows ordinary lookup outside the intrinsic default-expression shape.
+
+### 05-3. out and discard
+
+- [ ] **05-3-01-explicitOutStorage** (O) — Calls write caller-provided out storage with the declared converted value.
+- [ ] **05-3-02-outDeclarationBinding** (O) — Omitted trailing out slots synthesize storage for an immediate declaration result.
+- [ ] **05-3-03-outDeconstructionBinding** (O) — Deconstruction binds multiple results in declared order.
+- [ ] **05-3-04-outImmediateComponent** (O) — Supported immediate member/component selection reads the corresponding synthesized result.
+- [ ] **05-3-05-outResultNotTuple** (E) — Unsupported storage/passing of omitted-out results is rejected instead of creating a general tuple type.
+- [ ] **05-3-06-outBindingAmbiguity** (E) — Ambiguous overload/generic inference does not guess a result shape.
+- [ ] **05-3-07-outProducedConstLifetime** (E) — An explicit/omitted result cannot lose substituted constness or lifetime requirements.
+- [ ] **05-3-08-discardExpressionSideEffect** (O) — Assigning an expression to _ still evaluates the expression exactly once.
+- [ ] **05-3-09-discardOutIsolation** (O) — Multiple out discards use independent storage and do not alias a retained result.
+- [ ] **05-3-10-discardCatchAndDeconstruction** (O) — Ignored error/result slots do not overwrite the non-discarded slots.
+- [ ] **05-3-11-discardReadRejected** (E) — Reading _ or declaring it as an ordinary reusable local is rejected.
+- [ ] **05-3-12-discardStillTypeChecks** (E) — A discard does not suppress an invalid call/slot type.
+
+## 06. Overloads, receivers, extensions, and receiver-relative types — `06-extensions/`
+
+Sources: [S04] — Overload Selector Shape; [S06] — Receiver-Relative Types, Static Members; [S07] — Method References; [S11] — Symbol Names; [S14] — Accessors/Overload Selection. Source selector forms: [L06].
+
+### 06-1. Core contracts
+
+- [ ] **06-1-01-overloadIndependentSelector** (O) — A typed selector chooses distinguishable concrete entries independently of the desired result type.
+- [ ] **06-1-02-lateOverloadSelector** (O) — Stable leading key/index parameters do not move the selector's declared position.
+- [ ] **06-1-03-outOverloadSelector** (O) — A typed out selector chooses the proper declared overload entry.
+- [ ] **06-1-04-untypedSelectorRejected** (E) — Null/default/aggregate values cannot choose a family without a cast or concrete callable name.
+- [ ] **06-1-05-concreteOverloadName** (O) — Explicit concrete callable selection resolves otherwise target-typed selector values.
+- [ ] **06-1-06-overloadFamilyShape** (E) — Reject selector count/name/position and pre-selector name/modifier/type/annotation mismatches.
+- [ ] **06-1-07-overloadDefaultRejected** (E) — An overload selector cannot default or combine with prep.
+- [ ] **06-1-08-ordinaryAndOverloadMismatch** (E) — Ordinary declarations cannot silently satisfy overload-family contracts.
+- [ ] **06-1-09-receiverValueAndPointer** (O) — Receiver calls on documented value/pointer shapes reach the same intended member without changing storage identity.
+- [ ] **06-1-10-getterImplicitConstThis** (O) — A getter-named method without explicit this is callable on a const receiver.
+- [ ] **06-1-11-constReceiverMutation** (E) — An implicit/explicit const receiver cannot mutate receiver storage.
+- [ ] **06-1-12-extensionReceiverFamilies** (O) — Out-of-scope receiver methods bind on representative primitive, array, and callable receiver forms; split fixtures if their lowering paths differ.
+- [ ] **06-1-13-genericExtensionInference** (O) — Receiver type supplies generic inference before argument/result substitution.
+- [ ] **06-1-14-extensionNamespaceLookup** (P/O) — Extension visibility follows the declaring namespace/import and owner identity across files.
+- [ ] **06-1-15-extensionCollision** (E) — Receiver-based symbol naming obeys ordinary collision rules; no alternative name is silently invented.
+- [ ] **06-1-16-staticExtensionCall** (O) — Out-of-scope static owner access calls without an implicit receiver.
+- [ ] **06-1-17-extensionNamedProperty** (O) — Named getter/setter extension access follows the selected method contract.
+- [ ] **06-1-18-staticExtensionProperty** (O) — Static named accessor use preserves static-call semantics.
+- [ ] **06-1-19-fluentThisReturn** (O) — this-returning calls preserve the static derived receiver's shape through a fluent chain.
+- [ ] **06-1-20-thisReturnSourceProof** (E) — A local alias of this does not meet the documented syntactic receiver-preserving return rule.
+- [ ] **06-1-21-thisReturnPlacement** (E) — Reject composed this types and receiverless/static/interface/callable-newtype result uses.
+- [ ] **06-1-22-boundThisReturnReference** (O) — A bound method reference resolves its result from the actual receiver; an unbound surface retains the effective ABI receiver type.
+- [ ] **06-1-23-classTypeInstanceRebinding** (O) — classtype parameters/results rebind to the statically known instance receiver class.
+- [ ] **06-1-24-classTypeStaticRebinding** (O) — A static call through a derived type rebinds classtype to that named owner.
+- [ ] **06-1-25-sealedClassTypeExactness** (O) — In a sealed class classtype denotes exactly the enclosing class.
+- [ ] **06-1-26-classTypeStorageRejected** (E) — Reject classtype fields/globals/aliases and non-class declaration positions.
+- [ ] **06-1-27-classTypeVirtualInputsRejected** (E) — Virtual signatures permit classtype only in direct result/out positions, not inputs or nested callable shapes.
+- [ ] **06-1-28-classTypeWidening** (O) — A classtype value widens to the enclosing class; source this is the documented safe producer.
+- [ ] **06-1-29-classTypeNarrowingRejected** (E) — Arbitrary enclosing-class values do not implicitly become classtype.
+- [ ] **06-1-30-classTypeNameDefault** (O) — typenameof(classtype) in a supported default passes the statically selected call-owner name.
+
+### 06-2. Extension declaration validity
+
+- [ ] **06-2-01-extensionDeclarationPlacement** (E) — Reject out-of-scope extension fields and fixed-array receiver parameter declarations. Addition preserving SYM002,SEM041.
+
+## 07. Named properties, index-aware calls, and ranges — `07-properties/`
+
+Sources: [S14] — Property Accessor Binding, Property Assignment, Index-Aware/Range-Aware Parameters; [S04] — Parameter Equality and Selector Shape.
+
+### 07-1. Core contracts
+
+- [ ] **07-1-01-namedPropertyReadWrite** (O) — Getter/setter sugar has the same observable behavior as explicit method calls.
+- [ ] **07-1-02-fieldPrecedesAccessor** (O) — A real selected field/member is not replaced by an accessor rewrite.
+- [ ] **07-1-03-indexedNamedProperty** (O) — Leading index arguments and final ordinary setter value retain their source roles.
+- [ ] **07-1-04-expandedSetterValue** (O) — An array/delegate assigned value remains one source value despite trailing ABI components.
+- [ ] **07-1-05-setterExpressionResult** (O) — Expression-form assignment returns the assigned value after invoking the setter.
+- [ ] **07-1-06-setterEvaluationOnce** (O) — Receiver, indexes, and value side effects each occur once in written order.
+- [ ] **07-1-07-setterLateSelector** (O) — Indexed/range arguments are expanded before a late value selector is matched.
+- [ ] **07-1-08-setterConcreteOverload** (O) — Concrete accessor names accept target-typed values that cannot select a family.
+- [ ] **07-1-09-invalidAccessorShape** (E) — A void getter or incompatible setter fails the source accessor contract.
+- [ ] **07-1-10-accessorContractForwarding** (O) — A named accessor forwards relevant within/out/thrown slots through the normal callable rules.
+- [ ] **07-1-11-indexFromEnd** (O) — @index lowers ^n using the receiver length and passes the resulting index.
+- [ ] **07-1-12-indexLengthSources** (O) — Fixed length, length field, Length property, and getLength method each supply the documented length surface.
+- [ ] **07-1-13-indexMissingLength** (E) — From-end use without accessible length is diagnosed at the source syntax.
+- [ ] **07-1-14-indexAnnotationType** (E) — @index is rejected on a non-integral parameter.
+- [ ] **07-1-15-rangeOmittedBounds** (O) — Missing start/end and ^ endpoints produce the intended start/count.
+- [ ] **07-1-16-rangeClamping** (O) — Boundaries clamp to [0,length] before count computation.
+- [ ] **07-1-17-reversedRangeIsEmpty** (O) — End-before-start produces zero count instead of unsigned wraparound.
+- [ ] **07-1-18-rangePairIsNotBoundary** (O) — Direct index,count arguments remain distinct from boundary-range syntax.
+- [ ] **07-1-19-rangeDefaultCount** (O) — The paired count's from-end default is applied relative to the same receiver length.
+- [ ] **07-1-20-rangeDeclarationRejected** (E) — Reject missing/non-integral count partners and unsupported from-end defaults.
+- [ ] **07-1-21-rangeArgumentRejected** (E) — Range syntax cannot target an ordinary unannotated parameter.
+- [ ] **07-1-22-genericRangeNeedsStride** (E) — @range/@index do not supply sizeof(T) for erased element addressing.
+
+## 08. Prepared results — `08-prep/`
+
+Sources: [S14] — all Caller-Prepared Array Results subsections; [S03] — Prepared Result Conversion Boundary; [S04] — Overload/Prep Compatibility; [S06] — Generic Prepared Arrays; [S07] — Prep-Bearing Invocation; [S09] — Prepared Dispatch; [S12] — Prepared Result Emission.
+
+### 08-1. Core contracts
+
+- [ ] **08-1-01-prepContextualGrammar** (C) — prep is a modifier only with a complete following type/name; other uses remain ordinary identifiers.
+- [ ] **08-1-02-prepReturnSpelling** (O) — Return-position prep and explicit prep parameter spelling expose equivalent buffer/length behavior.
+- [ ] **08-1-03-prepReturnBufferCollision** (E) — Synthetic buffer placement does not silently collide with an existing parameter/component.
+- [ ] **08-1-04-prepInvalidShape** (E) — Reject non-mutable/non-array or non-copyable element slots and return/length-type mismatch.
+- [ ] **08-1-05-prepDuplicateModifier** (E) — Reject duplicate prep slots and incompatible parameter modifiers.
+- [ ] **08-1-06-prepFollowingRequiredSlot** (E) — A required ordinary/out parameter or selector cannot follow prep.
+- [ ] **08-1-07-prepOnceRejected** (E) — A once signature cannot promise a potentially repeated prep invocation.
+- [ ] **08-1-08-prepExplicitBuffer** (O) — Positional/named explicit buffers produce a full scalar call without implicit allocation.
+- [ ] **08-1-09-prepWrittenDefaultIsFull** (O) — Written default supplies the prep slot; omission alone selects transformed mode.
+- [ ] **08-1-10-prepLaterNamedOption** (O) — Supplying a later option by name leaves prep omitted and produces the array result.
+- [ ] **08-1-11-prepDeclaredDefaultOmission** (O) — Omission transforms even when the declared prep slot has an ordinary default.
+- [ ] **08-1-12-prepAutoArrayType** (O) — auto receives the substituted mutable array and preserves elements/length.
+- [ ] **08-1-13-prepTargetConversions** (O) — Array-to-const-view/string/fixed target conversions occur after mode selection and preserve logical length/termination.
+- [ ] **08-1-14-prepCaptureOnce** (O) — Receiver, selector, written arguments, and capability/allocator expressions are captured once for the protocol.
+- [ ] **08-1-15-prepShortAndZeroBuffers** (O) — A contract-correct fixture writes only the fitting prefix and reports required length for empty/short buffers.
+- [ ] **08-1-16-prepMeasureLength** (O) — Immediate length yields the required size without asserting an optimizer-specific write-call count.
+- [ ] **08-1-17-prepExplicitMeasureCall** (O) — Explicit buffer: default is one ordinary sizing invocation.
+- [ ] **08-1-18-prepIndirectInvocation** (O) — fn/delegate/newtype calls preserve the declared prep slot and transform at invocation.
+- [ ] **08-1-19-prepDynamicDispatch** (O) — Interface/virtual sizing and writing use the same dynamic implementation and captured receiver.
+- [ ] **08-1-20-prepNonPrepView** (O) — Calling through an ordinary-array view stays an ordinary call even when its implementation promises prep.
+- [ ] **08-1-21-prepCompatibilityDirection** (E) — Ordinary array contract cannot implicitly satisfy prep; stronger prep-to-ordinary compatibility remains allowed.
+- [ ] **08-1-22-prepOverloadBeforeTransform** (O) — Independent selector chooses the entry before result targets/prep omission are considered.
+- [ ] **08-1-23-prepErrorForwarding** (O) — An explicit catch/propagated error slot remains effective across prepared invocation; no write follows sizing failure.
+- [ ] **08-1-24-prepMissingOtherSlot** (E) — Transformation cannot invent a required non-prep argument or allocator.
+- [ ] **08-1-25-prepAllocatedOwner** (O) — (new) uses the chosen allocator, exposes the full result, and frees it through the matching path.
+- [ ] **08-1-26-prepOwnerLosingChain** (E) — Reject (new) on an appended member/index/slice/method chain or a non-transformed operand.
+- [ ] **08-1-27-prepScopedEscape** (E) — A scoped prepared result cannot escape by return, retained field, conditional join, or loop-carried storage.
+- [ ] **08-1-28-prepArithmeticOverflow** (R; DEFERRED) — Required length, element-size multiplication, and terminator addition fail before allocation/write.
+- [ ] **08-1-29-prepPropertyRejected** (E) — A named property-like prep accessor requires explicit method-call syntax.
+- [ ] **08-1-30-prepImportedContract** (P/O) — A downstream consumer retains prep behavior through the serialized declaration without a synthetic overload.
+
+## 09. Interpolated text — `09-interpolation/`
+
+Sources: [S14] — every Interpolated Strings subsection; [S05] — Prepared/Expression Lifetimes; [S10] — stackalloc/allocation.
+
+### 09-1. Core contracts
+
+- [ ] **09-1-01-interpolationLexicalBoundaries** (T) — Adjacent dollar/quote, escapes, doubled braces, and balanced nested hole tokens preserve segment boundaries.
+- [ ] **09-1-02-interpolationMalformedHole** (E) — Empty/trivia-only holes, unmatched braces, unterminated forms, and physical newlines are rejected.
+- [ ] **09-1-03-interpolationNoFormatSuffix** (E) — C#-style format/alignment suffixes do not gain undocumented syntax.
+- [ ] **09-1-04-constantTextInterpolation** (O) — Text/character/inline-string holes fold to literal-equivalent text and target behavior.
+- [ ] **09-1-05-numericHoleNotConstantText** (E) — An inline text initializer cannot execute a runtime numeric/user formatter during constant evaluation.
+- [ ] **09-1-06-runtimeInterpolationTargets** (O) — String has a terminator; counted text has required length; auto selects string.
+- [ ] **09-1-07-fixedInterpolationPrefix** (O) — Fixed storage is zero-filled, truncates safely, and never writes a terminator beyond capacity.
+- [ ] **09-1-08-interpolationTargetRejected** (E) — Unsupported result targets and formatter-delegate targets are rejected.
+- [ ] **09-1-09-interpolationBareFormatter** (O) — A bare non-text value selects its unique eligible prepared toString.
+- [ ] **09-1-10-interpolationExplicitFormatter** (O) — Explicit prepared calls with options or alternate names produce their chosen text.
+- [ ] **09-1-11-interpolationDirectTextHole** (O) — Ordinary non-prep expressions returning supported text/characters are embedded directly.
+- [ ] **09-1-12-ordinaryToStringNotImplicit** (E) — A non-prep toString is not silently selected for a bare non-text hole.
+- [ ] **09-1-13-formatterLookupDispatch** (O) — Extension/inherited/interface/virtual formatter selection preserves ordinary dispatch.
+- [ ] **09-1-14-formatterMissingOrAmbiguous** (E) — Missing and competing eligible formatters report the hole and candidates.
+- [ ] **09-1-15-formatterShapeRejected** (E) — Wrong buffer/result/thrown/callable shape cannot participate in prepared formatting.
+- [ ] **09-1-16-formatterReceiverRejected** (E) — Incompatible receiver constness/lifetime is diagnosed at the hole.
+- [ ] **09-1-17-interpolationHoleOrder** (O) — Dynamic holes and explicit formatting arguments evaluate once, left to right.
+- [ ] **09-1-18-interpolationHoleError** (O) — An error from an earlier hole prevents evaluation of later holes and result production.
+- [ ] **09-1-19-formatterDirectDestination** (O) — Bare and explicit prepared holes write into the final destination; sentinel/allocator observations detect unnecessary owning intermediate storage where observable.
+- [ ] **09-1-20-emptyFormatterContribution** (O) — A zero-length formatter contributes no content and does not corrupt adjacent segments.
+- [ ] **09-1-21-allocatedInterpolation** (O) — new interpolation uses the selected allocator and matching deletion.
+- [ ] **09-1-22-interpolationAllocationRejected** (E) — Reject missing explicit allocation context and new applied to a fixed target.
+- [ ] **09-1-23-interpolationScopedEscape** (E) — Implicit scoped or explicit stackalloc interpolation cannot escape its storage lifetime.
+- [ ] **09-1-24-interpolationOverflow** (R; DEFERRED) — Runtime size accumulation fails before allocation or writing; known unrepresentable totals belong in an E counterpart.
+- [ ] **09-1-25-interpolationOverloadType** (O) — Interpolation selects according to its concrete result type, not a formatter callable shape.
+- [ ] **09-1-26-textConcatenationRejected** (E) — Textual plus and plus-assignment are rejected while ordinary numeric addition remains valid.
+
+### 09-2. Interpolation syntax
+
+- [ ] **09-2-01-interpolationSyntaxSegments** (C) — Preserve literal segments and embedded expressions as distinct interpolation syntax children. Addition preserving SYN008.
+
+## 10. Conversion categories and raw fences — `10-conversions/`
+
+Sources: [S03] in full; [S12] — Conversion Policy Tables. Each entry tests the classifier's required source action, not merely whether some cast eventually compiles. Accepted unsafe/fenced examples use valid backing objects and compatible actual functions; never execute a deliberately invalid reinterpretation.
+
+### 10-1. Categories and compound boundaries
+
+- [ ] **10-1-01-implicitConversion** (O) — An ordinary permitted assignment/call conversion preserves the value without a cast.
+- [ ] **10-1-02-explicitConversionRequired** (E) — A documented explicit-only conversion is rejected when the cast is omitted.
+- [ ] **10-1-03-explicitConversionAccepted** (O) — The matching ordinary cast crosses that boundary correctly.
+- [ ] **10-1-04-unsafeConversionRequired** (E) — A directly related protected-contract change cannot use only an ordinary cast.
+- [ ] **10-1-05-unsafeConversionAccepted** (O) — Explicit unsafe syntax permits the documented related conversion on valid storage.
+- [ ] **10-1-06-rawFenceRequired** (E) — An unrelated pointer-family conversion is rejected even with a direct unsafe cast where a fence is required.
+- [ ] **10-1-07-rawFenceRecovery** (O) — Matching-depth raw erasure and recovery permit the documented reinterpretation.
+- [ ] **10-1-08-reconstructionRequired** (E) — A whole-value cast cannot change a multi-component shape.
+- [ ] **10-1-09-expandedReconstruction** (O) — Explicitly rebuilding the documented components preserves target and context/payload.
+- [ ] **10-1-10-forbiddenTargetConversion** (E) — Neither unsafe syntax nor an inadequate raw fence bypasses a target-forbidden conversion.
+- [ ] **10-1-11-conversionNoTypeRewrite** (E) — A direct carrier conversion does not tunnel through arrays, optionals, callable parameters, or constructed generic arguments.
+- [ ] **10-1-12-unnecessaryUnsafeWarning** (W) — An accepted ordinary explicit conversion retains the documented unnecessary-unsafe warning where applicable.
+
+### 10-2. Carrier-specific contracts
+
+- [ ] **10-2-01-voidFenceKeepsDepth** (O) — A same-depth data pointer round trip through void preserves the intended address.
+- [ ] **10-2-02-voidFenceKeepsQualifiers** (E) — A void fence does not implicitly remove const/volatile.
+- [ ] **10-2-03-voidFenceDepthChange** (E) — Recovery to a different physical depth requires the documented unsafe step.
+- [ ] **10-2-04-voidIsNotFunctionFence** (E) — A data pointer fence is not a portable function-pointer carrier.
+- [ ] **10-2-05-fnFenceErasesSignature** (O) — fn* erases and recovers concrete signature/newtype/callspec facts; invoke only a correctly recovered actual signature.
+- [ ] **10-2-06-rawFnNotCallable** (E) — fn* cannot be invoked until recovered to a concrete fn type.
+- [ ] **10-2-07-fnFenceKeepsDomain** (E) — Signature erasure does not bypass target-defined function-pointer domain restrictions.
+- [ ] **10-2-08-naturalPointerRoundTrip** (O) — Explicit nint/nuint erasure and recovery preserve data-pointer bits on the selected target.
+- [ ] **10-2-09-naturalCarrierErasesQualifiers** (O) — Recovery uses written qualifiers/lifetime after scalar erasure without an extra unsafe marker solely for them.
+- [ ] **10-2-10-functionNaturalCarrierRejected** (E) — Function pointers do not gain portable nint/nuint conversion.
+- [ ] **10-2-11-untypedScalarRecovery** (O) — Representable scalar/data/function carriers recover explicitly from untyped.
+- [ ] **10-2-12-untypedErasesShapeFacts** (O) — Recovery does not demand a second unsafe marker solely for erased depth/domain/qualifier/signature facts.
+- [ ] **10-2-13-untypedPointerIsNotFence** (E) — untyped* remains a pointer to untyped storage and cannot substitute for the universal scalar fence.
+- [ ] **10-2-14-qualifierAddition** (O) — Adding const/volatile is permitted when the remaining conversion is valid.
+- [ ] **10-2-15-typedQualifierRemoval** (E) — Removing const/volatile from typed or void/fn-based recovery requires unsafe.
+- [ ] **10-2-16-physicalPointerDepth** (E) — Direct one-level/two-level pointer conversion cannot silently change depth.
+- [ ] **10-2-17-withinPointerFamilyCast** (O) — Documented primitive/newtype and struct pointer-family casts obey ordinary explicit rules.
+- [ ] **10-2-18-crossPointerFamilyFence** (E) — Moving between unrelated data-pointer families requires the matching raw fence.
+
+### 10-3. Hierarchy, interface, callable, and lifetime casts
+
+- [ ] **10-3-01-classUpcast** (O) — Exact constructed derived-to-base conversion is implicit and preserves object behavior.
+- [ ] **10-3-02-classDowncastUnsafe** (O) — A related unsafe downcast/common-base cast preserves a valid actual derived object.
+- [ ] **10-3-03-unrelatedClassFence** (E) — Unrelated class types do not gain a direct hierarchy conversion.
+- [ ] **10-3-04-constructedClassInvariant** (E) — Value convertibility of type arguments does not rewrite constructed class identity.
+- [ ] **10-3-05-classToInterfaceCarrier** (O) — Conversion produces the correct interface slot pointer, including a base-owned implementation.
+- [ ] **10-3-06-structToInterfaceAddress** (O) — Lvalue and pointer conversions reference original struct storage rather than the pointer variable or a copied temporary.
+- [ ] **10-3-07-constInterfaceSourceRejected** (E) — Const class/struct sources and struct rvalues do not implicitly produce a v1 interface pointer.
+- [ ] **10-3-08-interfaceWidening** (O) — Exact base-interface widening preserves the inherited contract.
+- [ ] **10-3-09-interfacePhysicalDepth** (E) — Raw interface casts account for the built-in slot indirection rather than textual star count alone.
+- [ ] **10-3-10-interfaceSideCastPolicy** (E) — Narrowing/unrelated interfaces obey the documented unsafe/fence rule rather than an invented checked cast.
+- [ ] **10-3-11-callableSignatureCast** (E) — Concrete callable casts cannot silently change kind, signature, callspec, target spec, or hidden context shape.
+- [ ] **10-3-12-delegateWholeRawCast** (E) — A delegate/once pair cannot be cast wholesale to fn*, an integer, or untyped.
+- [ ] **10-3-13-dataLifetimeCast** (O) — A documented explicit lifetime assertion changes analysis facts without a runtime value conversion.
+- [ ] **10-3-14-callableLifetimeCast** (E) — Changing concrete callable lifetime relationships needs unsafe or a sufficient raw function fence.
+
+## 11. Dependent constness and signature compatibility — `11-constness/`
+
+Sources: [S04] in full, excluding deferred lambda target typing; [S07] — Shape Expansion/Newtypes; [S09] — slot contracts.
+
+### 11-1. Core contracts
+
+- [ ] **11-1-01-constOfAnchorBinding** (O) — Parameter and receiver anchors resolve to the intended signature slots.
+- [ ] **11-1-02-constOfInvalidAnchor** (E) — Reject unresolved anchors and this anchors on receiverless declarations.
+- [ ] **11-1-03-constOfInputEquality** (O) — Matching mutable/mutable and const/const actual pairs are accepted.
+- [ ] **11-1-04-constOfInputMismatch** (E) — Both mismatched directions fail equality before ordinary widening can hide the mismatch.
+- [ ] **11-1-05-constOfCalleeView** (E) — A callee cannot treat a dependent-const slot as unconditionally mutable.
+- [ ] **11-1-06-constOfSafeStorageEdges** (O) — Mutable-to-dependent and dependent-to-ordinary-const storage preserve safe widening.
+- [ ] **11-1-07-constOfUnsafeStorageEdges** (E) — Ordinary-const-to-dependent and dependent-to-mutable storage do not implicitly narrow.
+- [ ] **11-1-08-constOfAnchorIdentity** (E) — Different bound anchors cannot be interchanged solely because their source types match.
+- [ ] **11-1-09-constOfCommonType** (E) — A conditional joining dependent and ordinary const infers the safe const result and rejects mutation.
+- [ ] **11-1-10-constOfReturnSubstitution** (O) — Mutable and const callers receive the correspondingly substituted return type.
+- [ ] **11-1-11-constOfExplicitOut** (E) — A const-produced out result cannot write into a mutable target; safe widening remains accepted.
+- [ ] **11-1-12-constOfOmittedOut** (E) — Omitted-out inference preserves substituted constness instead of an unresolved or mutable result.
+- [ ] **11-1-13-callableOutputCovariance** (O) — A permitted more precise dependent result satisfies a wider const result contract.
+- [ ] **11-1-14-callableInputContravariance** (O) — A candidate accepting ordinary const satisfies a target's narrower dependent-input relation.
+- [ ] **11-1-15-callableVarianceReverseRejected** (E) — Reverse input/output directions are rejected.
+- [ ] **11-1-16-positionalAnchorCorrespondence** (O) — Renaming corresponding callable parameters does not change their anchor relationship.
+- [ ] **11-1-17-thrownNotVariantOut** (E) — A thrown slot cannot use ordinary output covariance rules.
+- [ ] **11-1-18-interfaceConstOfAscription** (O) — Interface implementation and default targets use the permitted callable compatibility relation.
+- [ ] **11-1-19-virtualConstOfExactness** (E) — Virtual overrides cannot widen/narrow const versus constof even where ordinary callable variance would allow it.
+- [ ] **11-1-20-boundCallableConstOfThis** (O) — Bound receiver constness determines a callable-this dependent result.
+- [ ] **11-1-21-overloadShapeCompatibility** (E) — Ascription/conformance/override cannot relocate or rename the selector or alter pre-selector shape.
+
+## 12. Lifetimes and retained state — `12-lifetimes/`
+
+Sources: [S05] in full; [S03] — lifetime erasure; [S06] — Generic Boundaries; [S10] — Allocator Lifetime.
+
+### 12-1. Core contracts
+
+- [ ] **12-1-01-localSlotEscapedValue** (O) — A local containing an escaped literal/function pointer does not lose the value's escaped fact solely because its slot is local.
+- [ ] **12-1-02-scopedGlobalAssignment** (E) — A local pointer/view cannot enter global or static escaped storage.
+- [ ] **12-1-03-lifetimeNullDefault** (O) — Null/default members do not introduce spurious scoped retention.
+- [ ] **12-1-04-unknownNotEscaped** (E) — An unproven pointer-bearing result cannot satisfy escaped storage.
+- [ ] **12-1-05-parameterLifetimeDefault** (E) — Unannotated pointer-bearing parameters retain their scoped input relationship.
+- [ ] **12-1-06-receiverReturnLifetime** (E) — An ordinary pointer-bearing method result remains tied to its receiver.
+- [ ] **12-1-07-lifetimeAnchorSubstitution** (O) — A result explicitly tied to an argument remains usable for that argument's valid lifetime.
+- [ ] **12-1-08-invalidLifetimeAnchor** (E) — Missing/circular/ineligible within or thrown anchors fail at the annotation.
+- [ ] **12-1-09-fieldLifetimeAnnotations** (E) — Reject non-escaped field lifetime annotations and invalid annotations on non-pointer-bearing fields.
+- [ ] **12-1-10-escapedClassFieldRetention** (E) — Escaped-class fields cannot retain scoped data even without explicit escaped on each field.
+- [ ] **12-1-11-scopedStructLocalCopy** (O) — A pointer-bearing struct can be copied within the safe local lifetime.
+- [ ] **12-1-12-constructorRetainedAnchors** (E) — Constructor/initializer retention combines anchors and cannot turn a local pointer into a safe heap-retained field.
+- [ ] **12-1-13-sliceLifetimePropagation** (E) — Indexing/slicing/member access preserves the backing storage lifetime.
+- [ ] **12-1-14-addressOfInLifetime** (E) — Taking an in parameter's address does not make the referred storage escaped.
+- [ ] **12-1-15-stackallocDerivedEscape** (E) — Slices, casts, and locals derived from stackalloc preserve its restricted origin.
+- [ ] **12-1-16-allocationLifetimeContract** (E) — A new result whose allocator return lifetime is unsafe/unknown cannot be assumed escaped.
+- [ ] **12-1-17-outLifetimeWrite** (E) — A callee's produced out relation must fit the caller's destination storage.
+- [ ] **12-1-18-structInterfaceTemporaryEscape** (E) — A scoped indirect interface carrier cannot escape merely because its vtable is static.
+- [ ] **12-1-19-classInterfaceReceiverLifetime** (E) — Stored class interface slots remain bounded by the class receiver's lifetime.
+- [ ] **12-1-20-boundMethodContextEscape** (E) — A bound method reference cannot retain a receiver beyond its valid lifetime.
+- [ ] **12-1-21-erasedValueLifetime** (E) — Erasure under any does not bypass pointer-bearing return/retention rules.
+- [ ] **12-1-22-deleteLifetimeCompatibility** (E) — Deletion cannot pass a scoped value to an incompatible escaped free surface.
+- [ ] **12-1-23-allocatorRetentionLifetime** (E) — An allocator needed by later cleanup must outlive its retained owner.
+
+## 13. Generics, capabilities, and materialized results — `13-generics/`
+
+Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boundaries; [S09] — vtableof; [S10] — Generic Construction. Disputed by-value/name-field details are explicitly held in §25.
+
+### 13-1. Core contracts
+
+- [ ] **13-1-01-genericExplicitAndInferredCalls** (O) — Explicit and inferred type arguments produce the same documented source behavior.
+- [ ] **13-1-02-genericScopeOwnership** (E) — Containing type parameters are visible to members, while unrelated function parameters do not leak into other declarations.
+- [ ] **13-1-03-representationCarrierGeneric** (O) — A representation-known integral/pointer constraint permits only its documented carrier operations.
+- [ ] **13-1-04-anyBorrowTransport** (O) — any values can pass through permitted reference/storage surfaces without a value copy.
+- [ ] **13-1-05-anyCopyRejected** (E) — any does not permit value copy/assignment/return solely because a concrete caller happens to be copyable.
+- [ ] **13-1-06-anyDefaultFillRejected** (E) — any does not imply default fill or arbitrary layout.
+- [ ] **13-1-07-copyableWithoutSizeDeclaration** (O) — A copyable constraint is valid alone when the body performs no size-requiring operation.
+- [ ] **13-1-08-copyableNeedsStride** (E) — Copy permission alone does not permit erased array indexing/copy without stride.
+- [ ] **13-1-09-sizeDoesNotGrantCopy** (E) — sizeof alone does not grant any values copy semantics.
+- [ ] **13-1-10-copyableTypeEligibility** (E) — Direct class/fixed-struct/fixed-array arguments fail copyable while pointers to them remain eligible.
+- [ ] **13-1-11-erasedByValueParameterRejected** (E) — An erased copyable T cannot be an ordinary by-value parameter; adding sizeof does not legalize that signature (approved rule; documentation conflict in §25).
+- [ ] **13-1-12-erasedDirectFieldRejected** (E) — Both any and copyable reject direct runtime-sized T instance fields.
+- [ ] **13-1-13-erasedStackLocalCopy** (O) — Explicit stackalloc T plus required size permits a local copy/assignment.
+- [ ] **13-1-14-erasedImplicitLocalRejected** (E) — Ordinary T and auto locals cannot silently allocate erased stack storage.
+- [ ] **13-1-15-genericArrayAddressStride** (O) — Index and element-address calculations use runtime stride for a multi-byte element type.
+- [ ] **13-1-16-genericArraySliceStride** (O) — Slicing adjusts both pointer and length using the same stride.
+- [ ] **13-1-17-genericArrayConstMutation** (E) — A const T[] cannot be mutated even with size/copy capabilities.
+- [ ] **13-1-18-genericArrayAllocationFill** (O) — Permitted allocation/default-fill/copy uses the supplied element size without overwriting adjacent storage.
+- [ ] **13-1-19-genericArrayForeachStorage** (O) — Non-generator foreach with stackalloc T produces successive values through correctly sized local storage.
+- [ ] **13-1-20-sizeArgumentForwarding** (O) — Implicit concrete sizeof and explicit forwarded sizeof give the same behavior through nested generic calls.
+- [ ] **13-1-21-storedSizeCapability** (O) — An instance method performs size-dependent work after the constructor's supplied size context has returned.
+- [ ] **13-1-22-concreteVtableCapability** (O) — vtableof of a valid concrete implementer dispatches through the intended interface.
+- [ ] **13-1-23-genericVtableCapability** (O) — A constrained generic call forwards the correct vtable through another helper.
+- [ ] **13-1-24-storedVtableCapability** (O) — An instance method dispatches after construction using the retained capability.
+- [ ] **13-1-25-invalidVtableRequest** (E) — Reject non-interface targets, nonimplementing concrete types, and insufficient generic implements constraints.
+- [ ] **13-1-26-vtableDoesNotSupplyStride** (E) — Interface dispatch capability cannot substitute for sizeof during array addressing.
+- [ ] **13-1-27-genericInterfaceLifecycle** (O) — Generic construction/destruction uses explicit interface lifecycle capabilities and the matching allocator path.
+- [ ] **13-1-28-missingGenericLifecycle** (E) — No assumed constructor/destructor/default-fill behavior is invented for an erased type.
+- [ ] **13-1-29-materializedGenericReturn** (O) — Returning an expanded T preserves every component and valid result lifetime through caller storage.
+- [ ] **13-1-30-genericReturnSlotOrdering** (O) — Result storage, ordinary arguments, within, size, and vtable slots arrive at the correct logical positions.
+- [ ] **13-1-31-genericStaticLookup** (O) — Constructed owner/type arguments determine the intended static member.
+- [ ] **13-1-32-genericStaticInferenceFailure** (E) — Out-of-scope static access cannot borrow unrelated ambient type parameters.
+- [ ] **13-1-33-genericCallableSubstitution** (O) — Generic callable parameters/results/receiver and hidden slots use consistent substitution.
+- [ ] **13-1-34-genericCallableNominality** (E) — Equal erased callable shapes do not erase callable-newtype identity.
+- [ ] **13-1-35-typeNameTypeOperand** (O) — Supported concrete/alias/qualified/composed type operands produce source type names independent of symbol overrides.
+- [ ] **13-1-36-typeNameValueOperandRejected** (E) — Variables, fields, methods, enum values, and component expressions are not type operands.
+- [ ] **13-1-37-typeNameNotOtherCapability** (E) — A type-name value does not prove size, copyability, or interface dispatch.
+- [ ] **13-1-38-typeNameExactExpression** (E, held for §25 resolution; DEFERRED) — Freeze missing-name-capability expectations for composed erased type expressions only after reconciling the conflicting typenameof contract.
+
+### 13-2. Generic storage and recursion
+
+- [ ] **13-2-01-genericCarrierFields** (O) — Construct carrier-constrained generic aggregates and preserve field values across independent instances and cleanup. Addition preserving LOW002,LOW006,RUN005.
+- [ ] **13-2-02-genericRecursiveCalls** (O) — Recursive generic calls preserve borrowed arguments, termination, and returned values without specialization assumptions. Addition preserving LOW036.
+
+## 14. Callable values and explicit ascription — `14-callables/`
+
+Sources: [S07] — Callable Shape, Direct Functions, Delegates, Once, Callable Newtypes, Method References, Defaults/Thunks; [S04] — Compatibility; [S02] — delegate expansion.
+
+### 14-1. Core contracts
+
+- [ ] **14-1-01-directFunctionValue** (O) — A fn reference invokes the selected function without hidden context.
+- [ ] **14-1-02-delegateTargetAndContext** (O) — Copying/passing/returning a delegate preserves both target and context.
+- [ ] **14-1-03-boundReceiverReference** (O) — A bound method reference uses its captured receiver, not a later receiver expression.
+- [ ] **14-1-04-expandedReceiverReference** (O) — Binding a method to an optional/delegate-like receiver preserves every materialized receiver component.
+- [ ] **14-1-05-expandedReceiverEscapeRejected** (E) — Escaped delegate targets cannot receive implicit stack materialization of an expanded receiver.
+- [ ] **14-1-06-explicitCallableThis** (O) — A callable this contract governs constness and receiver invocation correctly.
+- [ ] **14-1-07-callableThisMismatch** (E) — A mutable/scoped method cannot satisfy incompatible const/escaped callable-this requirements.
+- [ ] **14-1-08-virtualMethodReference** (O) — A bound virtual reference preserves dynamic dispatch even when a concrete method is visible.
+- [ ] **14-1-09-interfaceMethodReference** (O) — A bound interface reference invokes its selected vtable slot with the correct instance context.
+- [ ] **14-1-10-freeFnAscription** (O) — A receiverless declaration ascribed to a fn newtype is a valid value of that nominal callable type.
+- [ ] **14-1-11-methodDelegateAscription** (O) — A receiver-bearing declaration ascribed to a delegate-like newtype retains its bound receiver contract.
+- [ ] **14-1-12-ascriptionReceiverMismatch** (E) — Receiver-bearing fn ascription and receiverless delegate-like ascription are rejected.
+- [ ] **14-1-13-ascriptionSignatureMismatch** (E) — Return/parameter/modifier mismatch fails at the ascription rather than generating an adapter with different semantics.
+- [ ] **14-1-14-ascriptionCallingSpecs** (E) — Call/target spec mismatches cannot be hidden by nominal ascription.
+- [ ] **14-1-15-ascriptionNamedDefaults** (O) — Calls through an ascribed newtype use that surface's parameter names/defaults.
+- [ ] **14-1-16-callableNewtypeNominalBoundary** (E) — Structurally equal distinct callable newtypes require the documented nominal crossing rule.
+- [ ] **14-1-17-borrowedOnceContext** (O) — Invoking an imported/borrowed once value does not arbitrarily delete its context.
+- [ ] **14-1-18-callableExpandedParameters** (O) — Indirect calls transport array/optional/delegate arguments in the same logical order as direct calls.
+
+## 15. Interfaces, ascription, slot precedence, and conformance — `15-interfaces/`
+
+Sources: [S09] in full; [S04] — Callable Compatibility; [S07] — Callable Ascription; [S10] — Interface Lifecycle.
+
+### 15-1. Core contracts
+
+- [ ] **15-1-01-interfaceSlotSourceShape** (O) — Source-visible vtable field access type-checks against the declared slot and executes it.
+- [ ] **15-1-02-interfaceInstanceVsTable** (E) — A vtable capability cannot be used as an instance pointer or vice versa.
+- [ ] **15-1-03-explicitInterfaceAscription** (O) — A marked class method and a marked struct method satisfy and execute the intended interface slots.
+- [ ] **15-1-04-missingInterfaceMarker** (E) — A same-name compatible method without the required explicit marker does not silently implement a slot.
+- [ ] **15-1-05-missingRequiredSlot** (E) — An implementer missing a required slot is rejected.
+- [ ] **15-1-06-ambiguousInterfaceMarker** (E) — An ambiguous implementation marker identifies the competing contracts.
+- [ ] **15-1-07-interfaceReceiverMismatch** (E) — A receiver incompatible with the slot's constness or instance contract cannot implement it.
+- [ ] **15-1-08-interfaceReturnMismatch** (E) — An incompatible logical return cannot satisfy the interface slot.
+- [ ] **15-1-09-interfaceOutputMismatch** (E) — Missing or incompatible out/result slots cannot satisfy the interface signature.
+- [ ] **15-1-10-interfaceErrorMismatch** (E) — A different thrown contract cannot silently satisfy the interface slot.
+- [ ] **15-1-11-interfaceAllocatorMismatch** (E) — Missing or incompatible within parameters cannot satisfy a requiring slot.
+- [ ] **15-1-12-interfaceLifetimeMismatch** (E) — Conformance cannot weaken the slot's parameter/result lifetime guarantees.
+- [ ] **15-1-13-interfaceCallSpecMismatch** (E) — A target/calling-convention mismatch is rejected rather than hidden in a dispatch thunk.
+- [ ] **15-1-14-interfaceOverloadAscription** (O) — Concrete overload entries implement the correct interface family slots without selector movement.
+- [ ] **15-1-15-defaultSlotFunction** (O) — A free/static/out-of-scope compatible function supplies an omitted defaulted slot.
+- [ ] **15-1-16-implementationBeatsDefault** (O) — A marked concrete implementation overrides the default initializer.
+- [ ] **15-1-17-invalidDefaultSlotTarget** (E) — Reject incompatible/ambiguous/default targets that are bodies, lambdas, delegates, or otherwise invalid slot initializers.
+- [ ] **15-1-18-optionalNullSlot** (O) — An omitted optional slot remains null and can be tested through the source method-reference surface without invoking it.
+- [ ] **15-1-19-optionalConcreteSlot** (O) — A permitted concrete optional implementation is invoked when present.
+- [ ] **15-1-20-optionalDerivedIntroduction** (E) — A derived class cannot introduce an optional slot omitted in its inherited class implementation.
+- [ ] **15-1-21-interfaceDiamondInheritance** (O) — A shared base slot in a diamond remains a single consistent inherited contract.
+- [ ] **15-1-22-interfaceInheritanceConflict** (E) — Reject non-interface bases, incompatible inherited signatures, and ordinary/overload category changes.
+- [ ] **15-1-23-inheritedDefaultReceiver** (O) — A default target inherited through another interface retains its declaring receiver contract.
+- [ ] **15-1-24-structInterfaceMutation** (O) — An interface thunk recovers and mutates original addressable struct storage.
+- [ ] **15-1-25-inheritedClassInterface** (O) — A derived class reuses its base-owned implementation and slot storage.
+- [ ] **15-1-26-classAndVirtualInterface** (O) — A class participating in both systems dispatches through the correct independent interface and virtual contracts.
+- [ ] **15-1-27-interfaceConstructor** (O) — Construction through a valid struct/sealed-class interface contract initializes the concrete value.
+- [ ] **15-1-28-openClassConstructorInterface** (E) — A constructor-bearing interface rejects a non-sealed class implementer.
+- [ ] **15-1-29-interfaceDestructorContract** (E) — Parameterless and within destructor slots are exact, distinct contracts.
+- [ ] **15-1-30-interfaceLifecycleInitializer** (E) — Constructors/destructors cannot use ordinary default/optional vtable initializers.
+- [ ] **15-1-31-interfaceDestroyRetainedOwner** (O) — Interface destruction of a retained-allocator class runs its destructor and frees the complete object with the retained allocator.
+- [ ] **15-1-32-interfaceDestroyExplicitOwner** (O) — An ordinary explicit-within lifecycle receives the caller's allocator and matches the declared interface contract.
+- [ ] **15-1-33-externInterfaceBoundary** (E) — Interface participation cannot invent Camp fields/lifecycle for an extern class lacking a supporting extern surface.
+
+## 16. Abstract and virtual class hierarchies — `16-hierarchies/`
+
+Sources: [S09] — Virtual Class Dispatch, Class Conformance; [S10] — Destructors, Base Initialization, Interface/Virtual Lifecycle; [S04] — Exact Overrides; [S06] — classtype.
+
+### 16-1. Core contracts
+
+- [ ] **16-1-01-abstractBaseConcreteOverride** (O) — A concrete derived class supplies an abstract slot and dispatches through a base reference.
+- [ ] **16-1-02-abstractInstantiationRejected** (E) — Reject instantiation of a class whose abstract contract remains unimplemented.
+- [ ] **16-1-03-closestVirtualImplementation** (O) — Root/middle/leaf objects choose the closest implementation through the same base call.
+- [ ] **16-1-04-inheritedVirtualWithoutOverride** (O) — A derived class inherits the existing implementation without inventing a new semantic target.
+- [ ] **16-1-05-overrideRequiresSlot** (E) — Override/sealed methods require an inherited virtual/abstract slot.
+- [ ] **16-1-06-sealedOverrideStopsReplacement** (E) — A later derived method cannot override a sealed slot.
+- [ ] **16-1-07-virtualSignatureExactness** (E) — Parameter modifiers/types, call specs, selector shape, and constof relationships retain the exact slot contract.
+- [ ] **16-1-08-constructionSetsDynamicVtable** (O) — Selected construction and new initialize the correct dynamic dispatch state before documented observable use.
+- [ ] **16-1-09-baseBeforeDerivedInitialization** (O) — Base state is initialized before derived construction uses it.
+- [ ] **16-1-10-virtualDestructorOrder** (O) — Deleting through a base pointer invokes the derived destruction chain in the documented order.
+- [ ] **16-1-11-missingRootDestructorSlot** (E) — A derived destructor cannot introduce destruction that the hierarchy root vtable cannot represent.
+- [ ] **16-1-12-destructorOverrideMarker** (E) — A derived virtual destructor must use override/sealed as required.
+- [ ] **16-1-13-abstractDestructorRequirement** (E) — A concrete derived class must implement the inherited abstract destructor.
+- [ ] **16-1-14-nullVirtualDelete** (O) — Deleting null avoids both vtable access and destructor/free calls.
+- [ ] **16-1-15-mixedExternInheritance** (E) — Ordinary/extern inheritance cannot cross the prohibited ownership/layout boundary.
+
+## 17. Construction, storage, deletion, and allocators — `17-lifecycle/`
+
+Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregate Arguments/Trailing Initializers.
+
+### 17-1. Core contracts
+
+- [ ] **17-1-01-constructorSelection** (O) — Source constructor overload/default binding is preserved through expanded argument lowering.
+- [ ] **17-1-02-constructorMissingArgument** (E) — Missing required arguments are diagnosed before allocation/lowering.
+- [ ] **17-1-03-lifecycleDeclarationPlacement** (E) — Reject out-of-scope lifecycle declarations and unsupported ordinary callable ascription.
+- [ ] **17-1-04-destructorReturnRejected** (E) — Destructors cannot return values.
+- [ ] **17-1-05-generatedDefaultConstruction** (O) — Permitted default construction initializes source fields and needed interface/virtual state.
+- [ ] **17-1-06-structDefiniteAssignment** (E) — Every required struct field must be initialized before constructor completion.
+- [ ] **17-1-07-fixedStructNoCopy** (E) — A fixed struct cannot gain implicit value copying or by-value transport.
+- [ ] **17-1-08-copyableStructFieldRestriction** (E) — An ordinary copyable struct cannot contain a direct class/fixed-struct field.
+- [ ] **17-1-09-selectedConstructionNoAllocation** (O) — Constructing into a declared/assigned destination uses that storage without allocator traffic.
+- [ ] **17-1-10-stackallocInstanceDelete** (O) — Deletion runs the stack-allocated instance's destructor without freeing stack storage.
+- [ ] **17-1-11-stackallocArrayStorage** (O) — Dynamic stack array accesses preserve length and neighboring sentinels.
+- [ ] **17-1-12-positionalInitializerOrder** (O) — Positional entries follow declaration order and omitted fields receive their permitted defaults.
+- [ ] **17-1-13-namedInitializerMapping** (O) — Named entries select the intended fields regardless of declaration position.
+- [ ] **17-1-14-mixedInitializerRejected** (E) — Reject mixed named/positional or invalid duplicate/member initializer forms under the documented rules.
+- [ ] **17-1-15-trailingInitializerOrder** (O) — Constructor arguments run once, construction completes once, then initializer writes occur in source order.
+- [ ] **17-1-16-initializerSetterCall** (O) — Property/indexed targets invoke their setter; expanded components remain part of the one constructed value.
+- [ ] **17-1-17-noncopyableFinalDestination** (O) — A fixed/non-copyable object is initialized in final storage without an intermediate copy.
+- [ ] **17-1-18-newAllocationSequence** (O) — A logging allocator and constructor distinguish allocation/default initialization from user construction.
+- [ ] **17-1-19-constructorFailureRelease** (O) — A failing constructor releases only initialized/owned resources and does not return a usable object.
+- [ ] **17-1-20-ordinaryDeleteOrder** (O) — Destruction precedes exactly one deallocation through the matching owner path.
+- [ ] **17-1-21-nullDeleteNoop** (O) — Null pointer deletion calls neither destructor nor free.
+- [ ] **17-1-22-arrayDeleteOwnership** (O) — Array deletion frees the backing allocation once, independently of copied borrowed views.
+- [ ] **17-1-23-withinExpressionContext** (O) — An explicit within expression selects the allocator for its wrapped operation.
+- [ ] **17-1-24-withinBlockRestoration** (O) — Nested within blocks restore the outer context after exit.
+- [ ] **17-1-25-withinImplicitForwarding** (O) — A within parameter forwards through allocating helpers under the permitted policy.
+- [ ] **17-1-26-explicitWithinMissing** (E) — Explicit policy does not silently insert a fallback allocator.
+- [ ] **17-1-27-withinDefaultOptIn** (O) — Explicit within(default) selects default behavior despite an enclosing custom context.
+- [ ] **17-1-28-withinParameterRules** (E) — Reject parameter defaults and within used as a call-argument modifier.
+- [ ] **17-1-29-retainedAllocatorInitialized** (O) — this.allocator is set before the constructor body for selected, stack, and heap construction.
+- [ ] **17-1-30-retainedAllocatorDelete** (O) — Later owning destroy/delete uses the retained allocator rather than the current caller context.
+- [ ] **17-1-31-retainedDerivedAllocation** (O) — A derived class forwards the root allocator and frees the full object pointer once.
+- [ ] **17-1-32-retainedAllocatorPlacement** (E) — Reject retained declarations outside one lifecycle-root class constructor, including shadow/extern/derived cases.
+- [ ] **17-1-33-retainedAllocatorCollision** (E) — Existing allocator fields and duplicate retained parameters do not silently change generated storage.
+- [ ] **17-1-34-retainedAllocatorAssignment** (E or W) — Source assignment to the provenance field is diagnosed; severity must follow the resolved permitted policy.
+- [ ] **17-1-35-lifecycleAllocatorPairing** (E) — Retained parameterless destruction and ordinary within destruction cannot be mismatched.
+- [ ] **17-1-36-externLifecycleRequired** (E) — Extern allocation/deletion requires explicit constructor/create and destructor surfaces.
+- [ ] **17-1-37-externInstanceFieldsRejected** (E) — An extern class cannot gain ordinary Camp instance fields or non-extern lifecycle bodies.
+- [ ] **17-1-38-legacyInitRejected** (E) — Removed init syntax receives the documented storage-choice migration diagnostic.
+
+### 17-2. Source helpers and allocator syntax
+
+- [ ] **17-2-01-lifecycleSourceHelpers** (O) — Source-visible generated create/destroy helpers agree with construction/deletion syntax on distinct owned instances. Addition preserving EXP012,EXP015,LOW035.
+- [ ] **17-2-02-withinContextGrammar** (C) — Distinguish within parameters, expression contexts, and block contexts in source syntax. Addition preserving SYN006.
+- [ ] **17-2-03-legacyWithinArgumentRejected** (E) — Reject passing within as a call argument and identify the supported allocator-context form. Addition preserving ERR002.
+- [ ] **17-2-04-allocationNullSkipsConstructor** (O) — A failing custom allocator prevents constructor execution and does not produce a spurious release. Addition preserving EXP008.
+- [ ] **17-2-05-storageModifierPlacement** (E) — Reject storage modifiers applied to declaration kinds that do not permit them. Addition preserving SEM057.
+
+## 18. Shadow classes — `18-shadow/`
+
+Sources: [S15] in full. These tests exercise the shadow object model independently of ordinary class allocation. Use source-defined hooks when possible; external provider tests are P entries.
+
+### 18-1. Core contracts
+
+- [ ] **18-1-01-shadowBaseIdentity** (O) — A shadow pointer/upcast preserves the non-shadow base object identity.
+- [ ] **18-1-02-shadowDeclarationRules** (E) — Reject missing base, sealed shadow, shadow destructor, and a visibly virtual/abstract first non-shadow base.
+- [ ] **18-1-03-shadowHookSelection** (O) — Ordinary and visible out-of-scope hooks are selected through normal lookup.
+- [ ] **18-1-04-shadowHookShape** (E) — Getter constness/escaped result and setter mutable receiver/single escaped argument obey the exact hook contract.
+- [ ] **18-1-05-shadowHookAmbiguity** (E) — Missing or multiple usable hooks fail at the source hook/base surface.
+- [ ] **18-1-06-shadowInstallBeforeBody** (O) — Base creation and zeroed shadow installation happen before the shadow constructor observes its fields.
+- [ ] **18-1-07-shadowExpandedConstructorArgs** (O) — An expanded argument does not cause lowering to rediscover the wrong constructor by ABI argument count.
+- [ ] **18-1-08-shadowConstructorArity** (E) — Missing/wrong source arguments are not silently forwarded to base creation.
+- [ ] **18-1-09-shadowDirectStorageRejected** (E) — Selected construction and stackalloc cannot directly construct shadow objects.
+- [ ] **18-1-10-shadowFieldAccess** (O) — Field read/write goes through shadow data while this remains the base object pointer.
+- [ ] **18-1-11-shadowConstFieldWrite** (E) — A const receiver produces a const shadow-data view.
+- [ ] **18-1-12-shadowInheritedPrefix** (O) — Base and derived shadow methods observe inherited/appended fields in one most-derived allocation.
+- [ ] **18-1-13-shadowSingleAllocation** (O) — A logging allocator/hook proves derived initialization creates one base object and one shadow block, without helper replacement.
+- [ ] **18-1-14-shadowInterfaceReceiver** (O) — Interface thunks recover the original base/shadow receiver from a slot in shadow data.
+- [ ] **18-1-15-shadowVirtualDispatch** (O) — Shadow virtual methods use shadow vtable state independently of the non-shadow base layout.
+- [ ] **18-1-16-deleteShadowOnly** (O) — delete shadow frees its data but does not destroy the base object or clear the hook automatically.
+- [ ] **18-1-17-deleteShadowSelectedAllocator** (O) — Explicit stored allocator selection supplies the matching free path; no implicit retention is invented.
+- [ ] **18-1-18-deleteShadowScope** (E) — Reject deletion from static/non-shadow/out-of-scope helper or nested callable contexts.
+- [ ] **18-1-19-shadowFieldAfterDelete** (E) — An obvious same-body field access after delete shadow is rejected.
+- [ ] **18-1-20-shadowNameCollisionWarning** (W) — A local named shadow does not change deletion meaning and receives the documented warning.
+- [ ] **18-1-21-shadowCleanupMissingWarning** (W) — No reachable declaration-scope delete shadow produces a warning, not an error.
+- [ ] **18-1-22-shadowAllocatorMismatchWarning** (W) — Default deletion after a custom within constructor receives the documented warning.
+- [ ] **18-1-23-shadowInterfaceInvalidation** (A; EXCLUDED — owning-module evidence) — Preserve the specified invalidation contract; do not execute a dangling interface pointer as an O test or require unpromised runtime detection.
+- [ ] **18-1-24-shadowExternBaseCreation** (P/O) — A native/external base create path is used without injecting Camp layout.
+- [ ] **18-1-25-shadowExportedHooks** (P/O) — A downstream shadow class derives through the exported owner hook surface.
+- [ ] **18-1-26-shadowApiWithoutHooks** (P/E) — An API that erases shadow because hooks are unexported cannot be used for shadow inheritance.
+- [ ] **18-1-27-shadowUncheckedDowncast** (E) — A raw base pointer is not implicitly proven to be a shadow instance merely because hooks exist.
+
+## 19. Ordinary statements and explicit error channels — `19-statements/`
+
+Sources: [S01] — Flow Analysis; [S14] — Conditions, Discard, Labels/Goto; [S02] — Thrown Slots; [S05] — Returns. Basic statement/error rules omitted from detailed supplements are sourced explicitly to [L18] and [L09].
+
+### 19-1. Core contracts
+
+- [ ] **19-1-01-blockLocalScope** (O) — Nested local scopes select the intended variables and preserve outer values.
+- [ ] **19-1-02-emptyAndExpressionStatements** (O) — Empty statements have no effect; expression statements retain their side effects.
+- [ ] **19-1-03-ifElseSelection** (O) — True/false and nested else branches execute only the selected statements.
+- [ ] **19-1-04-whilePretest** (O) — Zero iterations and repeated condition evaluation follow pre-test loop semantics.
+- [ ] **19-1-05-doWhilePosttest** (O) — The body executes before the first condition, including initially false conditions.
+- [ ] **19-1-06-forEvaluationOrder** (O) — Initialization, condition, body, and increment occur in the documented loop order.
+- [ ] **19-1-07-forLocalScope** (E) — A loop-initializer local is not visible outside its scope.
+- [ ] **19-1-08-forOmittedClauses** (O) — Grammar-permitted omitted clauses still allow termination via a source break.
+- [ ] **19-1-09-foreachArrayOrder** (O) — Empty/nonempty arrays iterate in index order with explicit or inferred element type.
+- [ ] **19-1-10-breakNearestTarget** (O) — Nested loop/switch breaks leave the nearest applicable construct.
+- [ ] **19-1-11-continueNearestLoop** (O) — Continue inside nested control reaches the correct loop continuation, including the for increment.
+- [ ] **19-1-12-invalidLoopTransfer** (E) — Break/continue outside an eligible construct are rejected.
+- [ ] **19-1-13-switchSelectedCase** (O) — Integral/enum selection reaches the intended case or default.
+- [ ] **19-1-14-switchFallthrough** (O) — Deliberate fallthrough and explicit break have distinguishable behavior.
+- [ ] **19-1-15-invalidSwitchCase** (E) — Invalid/duplicate case labels fail under the documented case rules.
+- [ ] **19-1-16-voidReturn** (O) — Early return from void suppresses subsequent work without a value.
+- [ ] **19-1-17-valueReturn** (O) — The selected return value is evaluated once and propagated to the caller.
+- [ ] **19-1-18-returnContractRejected** (E) — Wrong value type/void form or a missing required return path is diagnosed.
+- [ ] **19-1-19-gotoForwardBackward** (O) — Visible same-function labels support forward/backward jumps with the expected visit sequence.
+- [ ] **19-1-20-invalidGotoTarget** (E) — Missing/duplicate labels or unavailable function-local targets are diagnosed.
+- [ ] **19-1-21-throwWritesError** (O) — Throw sets the compatible caller-provided slot and exits the throwing path.
+- [ ] **19-1-22-successDefaultsError** (O) — Successful calls produce the default error value rather than leaving stale error state.
+- [ ] **19-1-23-directCatchArgument** (O) — Existing and call-site-declared catch targets receive the error for ordinary source inspection.
+- [ ] **19-1-24-errorPropagation** (O) — An uncaught compatible error passes through a caller's thrown channel.
+- [ ] **19-1-25-unhandledErrorRejected** (E) — A throwing call with no catch or compatible propagation destination is rejected.
+- [ ] **19-1-26-thrownTypeMismatch** (E) — Incompatible error types do not become ordinary covariant output conversions.
+- [ ] **19-1-27-statusReturnErrorForm** (O) — thrown(E) returns status and fills out success results through the documented source handling path.
+- [ ] **19-1-28-implicitErrorSlotName** (O) — The documented implicit error name and explicit names bind consistently after expansion.
+
+### 19-2. Local assignment diagnostics
+
+- [ ] **19-2-01-localDefiniteAssignment** (E) — Reject a local read before definite assignment without substituting an unrelated semantic error. Addition preserving SEM016.
+
+## 20. Deferred: structured error handling and cleanup control flow — `20-cleanup/`
+
+Sources: [S10] — Cleanup, Destruction; [S14] — Goto; [L09] — try/catch, finally, expression cleanup. These tests remain deferred with the known unfinished flow-control family. Direct error-slot calls remain in §19.
+
+### 20-1. Core contracts
+
+- [ ] **20-1-01-trySuccessPath** (O; DEFERRED) — Successful calls continue within the try body without entering its catch.
+- [ ] **20-1-02-tryErrorTransfer** (O; DEFERRED) — A failing call skips subsequent try statements and supplies its error to the handler.
+- [ ] **20-1-03-catchScope** (E; DEFERRED) — A catch-local error variable is unavailable after its handler.
+- [ ] **20-1-04-catchTranslation** (O; DEFERRED) — A handler can translate the received error into the caller's declared error type.
+- [ ] **20-1-05-nestedErrorHandling** (O; DEFERRED) — Nested handlers and outward propagation select the intended enclosing error destination.
+- [ ] **20-1-06-finallyFallthrough** (O; DEFERRED) — Normal exit runs registered cleanup exactly once.
+- [ ] **20-1-07-finallyReturn** (O; DEFERRED) — Return preserves the selected result while executing required cleanup.
+- [ ] **20-1-08-finallyBreak** (O; DEFERRED) — Break cleans exited scopes without destroying resources belonging to the enclosing loop owner.
+- [ ] **20-1-09-finallyContinue** (O; DEFERRED) — Continue cleans iteration-local resources and still reaches the next iteration.
+- [ ] **20-1-10-finallyCaughtError** (O; DEFERRED) — Transfer to a catch cleans only scopes exited by that transfer.
+- [ ] **20-1-11-finallyPropagatedError** (O; DEFERRED) — Outward error propagation executes registered cleanup before leaving.
+- [ ] **20-1-12-bareFinallyScope** (O; DEFERRED) — A standalone finally registration belongs to its documented enclosing scope.
+- [ ] **20-1-13-cleanupRegistrationOrder** (O; DEFERRED) — Nested resources are cleaned in the documented order on exit.
+- [ ] **20-1-14-finallyDeleteAcquisition** (O; DEFERRED) — Expression cleanup retains the acquired resource once rather than reevaluating acquisition.
+- [ ] **20-1-15-finallyPartialInitialization** (O; DEFERRED) — Only successfully initialized resources acquire cleanup obligations.
+- [ ] **20-1-16-cleanupArgumentTiming** (O; DEFERRED) — Cleanup-method arguments observe values at cleanup time where the specification requires that timing.
+- [ ] **20-1-17-invalidCleanupMethod** (E; DEFERRED) — A cleanup method with an incompatible receiver or arguments is rejected.
+- [ ] **20-1-18-gotoCleanupBypass** (O; DEFERRED) — Goto follows the documented cleanup-bypass rule rather than silently behaving like structured exit.
+
+### 20-2. Syntax-only coverage
+
+- [ ] **20-2-01-cleanupStatementGrammar** (C) — Preserve try, catch, finally, and throw syntax independently of deferred execution support. Addition preserving SYN014.
+
+## 21. Deferred: lambdas and owned callable contexts — `21-lambdas/`
+
+Sources: [S07] — Lambdas through Context Deletion; [S04] — lambda constof restrictions; [S05] — capture lifetimes. Ordinary functions, method references, and ascription remain in §14.
+
+### 21-1. Core contracts
+
+- [ ] **21-1-01-captureFreeLambda** (O; DEFERRED) — A capture-free lambda converts to its compatible function target and executes.
+- [ ] **21-1-02-capturingLambdaNeedsContext** (E; DEFERRED) — A capturing lambda cannot satisfy a context-free function shape.
+- [ ] **21-1-03-scopedLambdaCapture** (O; DEFERRED) — A scoped capture refers to original local storage and observes subsequent mutation.
+- [ ] **21-1-04-escapedLambdaCapture** (O; DEFERRED) — An escaped capture preserves its permitted captured value after the producing scope exits.
+- [ ] **21-1-05-lambdaParameterCapture** (O; DEFERRED) — A captured parameter follows the same storage and lifetime rules as the corresponding local.
+- [ ] **21-1-06-lambdaReceiverCapture** (O; DEFERRED) — Captured this continues to designate the source receiver.
+- [ ] **21-1-07-expandedLambdaCapture** (O; DEFERRED) — Capturing an expanded value preserves all its components through later invocation.
+- [ ] **21-1-08-lambdaCaptureEscape** (E; DEFERRED) — An escaped context cannot retain a pointer whose proven lifetime is too short.
+- [ ] **21-1-09-lambdaTargetInference** (E; DEFERRED) — A lambda lacking the required target shape receives a diagnostic instead of an invented signature.
+- [ ] **21-1-10-lambdaConstofScope** (E; DEFERRED) — Lambda constof anchors obey their own signature restrictions rather than capturing outer anchor identities.
+- [ ] **21-1-11-lambdaAllocatorRetention** (O; DEFERRED) — A logging allocator proves escaped context release uses the allocator retained at creation.
+- [ ] **21-1-12-ownedDelegateDeletion** (O; DEFERRED) — Deleting an owned delegate releases its context once without invoking its target.
+- [ ] **21-1-13-onceVoidCleanup** (O; DEFERRED) — An owning once callable releases its context after its void body finishes.
+- [ ] **21-1-14-onceResultCleanup** (O; DEFERRED) — A result-bearing once callable preserves the result before releasing its context.
+- [ ] **21-1-15-contextDeletionSyntax** (E; DEFERRED) — Unsupported context-deletion syntax is rejected rather than accepted as an ownership operation.
+
+### 21-2. Syntax-only coverage
+
+- [ ] **21-2-01-lambdaExpressionGrammar** (C) — Preserve expression/block lambda parameter and body syntax independently of deferred capture lowering. Addition preserving SYN015.
+
+## 22. Deferred: async, await, resumers, and postpone — `22-async/`
+
+Sources: [S08] — every normative section; [S07] — Async Callable Values; [S05] — suspension lifetime facts.
+
+### 22-1. Core contracts
+
+- [ ] **22-1-01-asyncCompletionResult** (O; DEFERRED) — Completion carries the single logical source result and preserves its expanded components.
+- [ ] **22-1-02-asyncCompletionError** (O; DEFERRED) — Async error completion reaches the declared error destination without fabricating a successful result.
+- [ ] **22-1-03-asyncInvalidOutputs** (E; DEFERRED) — Unsupported ordinary out parameters or multiple logical result shapes are rejected.
+- [ ] **22-1-04-awaitOutsideAsync** (E; DEFERRED) — Await is rejected outside its permitted async context.
+- [ ] **22-1-05-awaitedCallContinuation** (O; DEFERRED) — Code after await runs only when completion resumes the method.
+- [ ] **22-1-06-inlineAsyncCompletion** (O; DEFERRED) — Inline completion sees initialized frame state and resumes exactly once.
+- [ ] **22-1-07-delayedAsyncCompletion** (O; DEFERRED) — Deferred completion restores live locals and follows the correct continuation.
+- [ ] **22-1-08-asyncFrameAllocator** (O; DEFERRED) — A custom allocator proves frame allocation and final release use the selected retained allocator.
+- [ ] **22-1-09-asyncSuspendedLifetime** (E; DEFERRED) — Borrowed values that cannot survive suspension are rejected.
+- [ ] **22-1-10-asyncPrepLifetime** (E; DEFERRED) — A prepared temporary cannot be retained across suspension beyond its permitted lifetime.
+- [ ] **22-1-11-noawaitBodyRestriction** (E; DEFERRED) — A noawait async body cannot contain an await site.
+- [ ] **22-1-12-noawaitPlacement** (E; DEFERRED) — The noawait marker is rejected outside its documented declaration positions.
+- [ ] **22-1-13-noawaitNoResumer** (O; DEFERRED) — A noawait body does not require or invoke a resumer merely because its surface is async.
+- [ ] **22-1-14-awaitwithParameter** (O; DEFERRED) — The designated ordinary parameter supplies the resumer object.
+- [ ] **22-1-15-awaitwithInvalidPlacement** (E; DEFERRED) — Invalid parameter kinds and multiple designated resumer parameters are rejected.
+- [ ] **22-1-16-receiverResumerDefault** (O; DEFERRED) — A supported receiver supplies the default resumer when no explicit designation overrides it.
+- [ ] **22-1-17-freeAsyncResumerRequired** (E; DEFERRED) — An awaiting free function without a suitable explicit resumer is rejected.
+- [ ] **22-1-18-resumeAsyncOrdinaryShape** (O; DEFERRED) — A compatible ordinary resumeAsync receives and invokes the escaped once continuation.
+- [ ] **22-1-19-resumeAsyncAsyncShape** (O; DEFERRED) — The supported async-void resumer shape schedules the continuation through its documented path.
+- [ ] **22-1-20-resumerSignatureRejected** (E; DEFERRED) — Incorrect result, thrown, callback, or lifetime shape fails resumer validation.
+- [ ] **22-1-21-resumerAmbiguity** (E; DEFERRED) — Ambiguous applicable resumer methods produce a diagnostic.
+- [ ] **22-1-22-resumerExtensionLookup** (O; DEFERRED) — An eligible extension resumer participates in the documented selection path.
+- [ ] **22-1-23-manualAsyncCompletion** (O; DEFERRED) — A manual async call uses its explicit completion callback without implicit await/resumer handling.
+- [ ] **22-1-24-tailAwaitResult** (O; DEFERRED) — An eligible tail-await result is delivered correctly through the caller's completion.
+- [ ] **22-1-25-tailAwaitCleanup** (O; DEFERRED) — Pending cleanup or incompatible context prevents forwarding from bypassing required work.
+- [ ] **22-1-26-postponeCaptureOnce** (O; DEFERRED) — Receiver and supplied arguments are evaluated when postponing, once, not when invoking.
+- [ ] **22-1-27-postponeDefaultArguments** (O; DEFERRED) — Omitted defaults are bound in the documented canonical parameter order.
+- [ ] **22-1-28-postponeContextRelease** (O; DEFERRED) — Invocation of the postponed once callable releases owned context after use.
+- [ ] **22-1-29-postponeAwaitwithArgument** (O; DEFERRED) — An awaitwith-marked parameter remains an ordinary captured argument in the postponed call.
+- [ ] **22-1-30-postponeUnsupportedNamedForm** (E; DEFERRED) — The explicitly unsupported named-argument form is diagnosed rather than silently reordered.
+
+### 22-2. Syntax-only coverage
+
+- [ ] **22-2-01-asyncExpressionGrammar** (C) — Preserve async type and await expression syntax independently of deferred execution support. Addition preserving SYN013,SYN015.
+
+## 23. Deferred: iterator types, generators, and iterator foreach — `23-iterators/`
+
+Sources: [S02] — iterator shape expansion; [S05] — generator lifetime facts; [S06] — generic stack storage and capability persistence; [S07] — iterator callable context. [L14] fills the generator/protocol surface not fully enumerated in those supplements. Conflicting generic guide examples are listed in §25.
+
+### 23-1. Core contracts
+
+- [ ] **23-1-01-iteratorTypeShape** (E; DEFERRED) — Reject missing/multiple yielded types, misplaced or repeated thrown slots, and in-shaped yields.
+- [ ] **23-1-02-plainIteratorReturn** (O; DEFERRED) — Returning an iterator from an ordinary function does not turn that function into a generator.
+- [ ] **23-1-03-generatorNeedsYield** (E; DEFERRED) — A generator requires a yield or yield break statement.
+- [ ] **23-1-04-generatorReturnRejected** (E; DEFERRED) — A generator cannot use ordinary return to terminate or yield a value.
+- [ ] **23-1-05-generatorParameterKinds** (E; DEFERRED) — Retained generator parameters cannot be in, out, or trailing thrown parameters.
+- [ ] **23-1-06-generatorLazyBody** (O; DEFERRED) — Creating generator state captures arguments and defaults without executing its body.
+- [ ] **23-1-07-generatorYieldSequence** (O; DEFERRED) — Successive advances resume after each yield and produce the intended values.
+- [ ] **23-1-08-generatorYieldBreak** (O; DEFERRED) — Yield break terminates without producing another value.
+- [ ] **23-1-09-generatorYieldType** (E; DEFERRED) — A yielded expression must match its declared logical yielded type.
+- [ ] **23-1-10-generatorCallerView** (O; DEFERRED) — A yielded view tied to permitted caller storage remains valid during consumption.
+- [ ] **23-1-11-generatorLocalViewRejected** (E; DEFERRED) — A yielded span into unpromised generator-local storage is rejected.
+- [ ] **23-1-12-generatorRetainedReceiver** (O; DEFERRED) — Instance generator this remains the original receiver across yields.
+- [ ] **23-1-13-structIteratorLifetime** (E; DEFERRED) — Caller-owned state cannot outlive the scoped values it retains.
+- [ ] **23-1-14-classIteratorLifetime** (E; DEFERRED) — Heap-state generators reject scoped retained parameters or receivers.
+- [ ] **23-1-15-structIteratorStorage** (O; DEFERRED) — Caller-owned generated state supports manual next and in-place cleanup without heap allocation.
+- [ ] **23-1-16-classIteratorAllocation** (O; DEFERRED) — A custom allocator observes allocation and destruction of opaque generator state.
+- [ ] **23-1-17-iteratorCurrentStorage** (O; DEFERRED) — Manual next writes the caller's current slot and returns whether it produced a value.
+- [ ] **23-1-18-iteratorCallableCleanup** (O; DEFERRED) — Calling the iterator value with a null current slot follows the low-level cleanup path.
+- [ ] **23-1-19-iteratorForeachContinue** (O; DEFERRED) — Continue advances once without repeating the previous item.
+- [ ] **23-1-20-iteratorNormalCleanup** (O; DEFERRED) — Exhausting an iterator runs its registered cleanup once.
+- [ ] **23-1-21-iteratorBreakCleanup** (O; DEFERRED) — Early break performs iterator cleanup without consuming remaining elements.
+- [ ] **23-1-22-iteratorReturnCleanup** (O; DEFERRED) — Returning from a consuming function performs its required iterator cleanup.
+- [ ] **23-1-23-iteratorFailureCleanup** (O; DEFERRED) — Failure during advance propagates through the thrown slot and cleans state once.
+- [ ] **23-1-24-iteratorLocalCatch** (O; DEFERRED) — A local handler receives an advance-time error rather than a fabricated construction-time error.
+- [ ] **23-1-25-iteratorExpandedYield** (O; DEFERRED) — Array or another permitted expanded yield preserves all current-value components.
+- [ ] **23-1-26-iteratorNominalContract** (O; DEFERRED) — A named iterator callable contract invokes and cleans its compatible implementation.
+- [ ] **23-1-27-rawFunctionNotIterator** (E; DEFERRED) — A similar raw function shape does not implicitly acquire iterator protocol semantics.
+- [ ] **23-1-28-genericIteratorStackStorage** (O; DEFERRED) — Erased copyable current values use explicit sized stack storage where required.
+- [ ] **23-1-29-genericIteratorMissingStorage** (E; DEFERRED) — A generic local requiring explicit storage cannot rely on an ordinary implicit-size declaration.
+- [ ] **23-1-30-genericIteratorCapabilities** (O; DEFERRED) — Saved sizeof/vtableof capabilities still drive copy/dispatch correctly after suspension.
+- [ ] **23-1-31-genericIteratorReinitialization** (E; DEFERRED) — Stack-backed erased storage invalidated by suspension is not reused before required reinitialization.
+
+### 23-2. Generated declarations and syntax
+
+- [ ] **23-2-01-iteratorGeneratedCollision** (E; DEFERRED) — An authored declaration colliding with a source-visible generated iterator helper is diagnosed. Addition preserving EXP006.
+- [ ] **23-2-02-iteratorGeneratedSourceCalls** (O; DEFERRED) — Source-visible iterator state/next helpers support the documented direct and sugared calls. Addition preserving EXP003.
+- [ ] **23-2-03-iteratorGeneratedAvailability** (O; DEFERRED) — Generated iterator declarations inherit source availability for direct calls. Addition preserving EXP004.
+- [ ] **23-2-04-iteratorDeclarationGrammar** (C) — Preserve iterator type flavors and yield/yield-break syntax independently of deferred execution support. Addition preserving SYN013,SYN014.
+
+## 24. Attributes, diagnostics, API contracts, and non-language boundaries — `24-attributes/`
+
+Sources: [S11] — Symbol Names, Symbol Collisions, Attributes, API Headers; [S12] — C Reserved Identifiers and Symbol Emission; [L19] — attribute surface.
+
+Sources: [S11] — API Header Model through API Versus ABI Inspection; relevant originating semantic section supplies the behavioral rule.
+
+Sources: [S11] — Metadata View Model, Metadata IDs, Doc Comment Translation, Property Metadata, Stubs, Type/Function Object Details, Capability Parameters.
+
+Sources: [S13] — all diagnostic sections; [S01] — collection, validation, diagnostics. Do not snapshot incidental internal IDs or machine-specific paths.
+
+Sources: [S01] — Test Declarations, factory expansion and skip semantics; [S11] — Test Attributes; [S13] — Test And Coverage Diagnostics. These concern compiling Camp test programs, not the test implementation of an unrelated language feature.
+
+Sources: [S12] — Target Definition Resolution through Objective-C Capability Boundary; [S01] — pipeline phase contracts. Source-language capability checks are already in §2.
+
+### 24-1. Symbol identity and source attributes
+
+- [ ] **24-1-01-symbolAttributePlacement** (E) — A symbol override is accepted only on its documented declaration kinds.
+- [ ] **24-1-02-symbolIdentityCollision** (E) — Distinct declarations resolving to the same external symbol receive the ordinary collision diagnostic.
+- [ ] **24-1-03-symbolofMetadataUse** (P/O) — A permitted metadata symbol reference resolves the intended declaration for a consumer.
+- [ ] **24-1-04-symbolofRuntimeRejected** (E) — A metadata-only symbol expression cannot be used as an ordinary runtime value.
+- [ ] **24-1-05-symbolofUnresolvedTarget** (E) — An unresolved symbol reference identifies its source operand in the diagnostic.
+- [ ] **24-1-06-nativeSymbolSpelling** (A; EXCLUDED — owning-module evidence) — Check documented namespace/type/receiver prefixes and explicit overrides in emitted native identities.
+- [ ] **24-1-07-generatedSymbolDerivation** (A; EXCLUDED — owning-module evidence) — Generated lifecycle and expansion helper identities follow their documented owning-symbol rules.
+- [ ] **24-1-08-nativeReservedNames** (A; EXCLUDED — owning-module evidence) — Reserved C identifiers are handled by the documented native naming policy without semantic collisions.
+- [ ] **24-1-09-attributeArgumentValidation** (E) — Attribute arguments requiring constants or specific declaration operands reject incompatible expressions.
+
+### 24-2. Producer/consumer contracts
+
+- [ ] **24-2-01-apiNamespaceReconstruction** (P/O) — Imported public declarations reconstruct qualified source lookup without inheriting producer using directives.
+- [ ] **24-2-02-apiGenericCapabilities** (P/O) — An imported generic declaration retains carrier and capability obligations through a concrete call.
+- [ ] **24-2-03-apiCallableContracts** (P/O) — Imported callable defaults, lifetime anchors, and constof relationships preserve source-call behavior.
+- [ ] **24-2-04-apiInterfaceDispatch** (P/O) — Consumer interface dispatch uses producer slot declarations, inheritance, and defaults correctly.
+- [ ] **24-2-05-apiRetainedAllocator** (P/O) — A consumer destroys a producer-created retaining class without supplying or accessing its private allocator.
+- [ ] **24-2-06-apiInlineConstants** (P/O) — Imported constants participate in source constant evaluation rather than requiring a runtime definition.
+- [ ] **24-2-07-apiEnumIdentity** (P/O) — Imported enums retain their values, underlying type, and nominal source identity.
+- [ ] **24-2-08-apiAsyncSurface** (P/O, deferred; DEFERRED) — Consumers see the async source signature while callable completion behavior matches its expanded ABI.
+- [ ] **24-2-09-apiGeneratedVisibility** (P/E) — Hidden helpers and generated bookkeeping do not become unintended callable public source declarations.
+
+### 24-3. Metadata and documentation artifacts
+
+- [ ] **24-3-01-metadataViewFiltering** (A; EXCLUDED — owning-module evidence) — Export/public/all views include documented declarations and required referenced-type stubs.
+- [ ] **24-3-02-metadataSourceAbiSeparation** (A; EXCLUDED — owning-module evidence) — Source signatures and physical ABI expansion remain distinguishable and internally linked.
+- [ ] **24-3-03-metadataStableIdentity** (A; EXCLUDED — owning-module evidence) — Semantic IDs and origin links survive the documented serialization/consumption boundary.
+- [ ] **24-3-04-metadataRequirements** (A; EXCLUDED — owning-module evidence) — Availability predicates and inherited requirements survive metadata export without changing meaning.
+- [ ] **24-3-05-metadataPropertyFamily** (A; EXCLUDED — owning-module evidence) — Concrete property overloads and accessor relationships are represented without synthetic prep overloads.
+- [ ] **24-3-06-metadataTypeDetails** (A; EXCLUDED — owning-module evidence) — Type records retain base/interface, member, generic, visibility, and source-shape facts required by consumers.
+- [ ] **24-3-07-metadataCallableDetails** (A; EXCLUDED — owning-module evidence) — Function records preserve modifiers, defaults, result/output shape, and capability parameter identities.
+- [ ] **24-3-08-docCommentTranslation** (A; EXCLUDED — owning-module evidence) — Supported documentation constructs and parameter/return links translate to the documented metadata fields.
+- [ ] **24-3-09-docCategoryInheritance** (A; EXCLUDED — owning-module evidence) — File/type/member category and extension documentation rules retain their specified precedence.
+- [ ] **24-3-10-docOverloadWarnings** (W; EXCLUDED — owning-module evidence) — Ambiguous or misplaced overload documentation yields the documented warning without changing program meaning.
+
+### 24-4. Diagnostic precision and recovery
+
+- [ ] **24-4-01-unknownNameRange** (E) — An unknown reference identifies the relevant source name with the documented diagnostic family.
+- [ ] **24-4-02-invalidMemberRange** (E) — A missing member or selected overload identifies the member/call surface rather than an unrelated enclosing declaration.
+- [ ] **24-4-03-missingTokenRecovery** (E) — A missing delimiter reports its insertion boundary and preserves useful following diagnostics.
+- [ ] **24-4-04-malformedDeclarationRecovery** (E) — Recovery reaches an independent subsequent declaration without cascading fabricated errors.
+- [ ] **24-4-05-primaryErrorSuppression** (E) — A failed binding does not produce misleading downstream conversion or lowering errors.
+- [ ] **24-4-06-expandedSourceRange** (E) — A failure in generated expansion points back to the authored declaration or expression.
+- [ ] **24-4-07-warningDoesNotFailProgram** (W) — A documented warning is emitted while the valid executable retains its normal behavior.
+- [ ] **24-4-08-diagnosticStableFields** (A; EXCLUDED — owning-module evidence) — Severity, code, primary range, and related locations retain their documented API representation.
+- [ ] **24-4-09-lspDiagnosticMapping** (A; EXCLUDED — owning-module evidence) — Editor diagnostic coordinates and severity map correctly from compiler diagnostics.
+
+### 24-5. Test attributes and test-build semantics
+
+- [ ] **24-5-01-testAttributePlacement** (E) — Test-only markers reject unsupported declaration placement.
+- [ ] **24-5-02-testFunctionNotCallable** (E) — A test declaration cannot be called or captured as an ordinary source function.
+- [ ] **24-5-03-testonlyProductionIsolation** (P/E) — Production code cannot depend on declarations omitted from production by test-only rules.
+- [ ] **24-5-04-testModuleOwnership** (A; EXCLUDED — owning-module evidence) — Test discovery assigns imported and local test declarations to the correct owning module.
+- [ ] **24-5-05-factoryChildNames** (A; EXCLUDED — owning-module evidence) — Factory-generated children use their testname values and retain independent identities.
+- [ ] **24-5-06-factoryDeclarationPlacement** (E) — A factory marker on a member, local function, or other unsupported declaration is rejected; signature validity remains a runner concern.
+- [ ] **24-5-07-skipBodySuppression** (A; EXCLUDED — owning-module evidence) — Skip retains required factory/argument processing while suppressing the skipped test body.
+- [ ] **24-5-08-factoryParentRules** (A; EXCLUDED — owning-module evidence) — Parent/factory nesting and result-reporting follow the documented parent-child contract.
+- [ ] **24-5-09-testnameParameterRules** (E) — testname rejects unsupported parameter types/positions and duplicate designated parameters.
+- [ ] **24-5-10-factoryIndirectInvocation** (A; EXCLUDED — owning-module evidence) — A test-mode factory call through an ordinary callable retains child reporting and runtime parent rules.
+- [ ] **24-5-11-factoryFailedChildContinuation** (A; EXCLUDED — owning-module evidence) — A failed child marks its parent failed but does not prevent later child calls or parent cleanup.
+- [ ] **24-5-12-testRunnerSignatureDiagnostic** (A; EXCLUDED — owning-module evidence) — Runner-only signature constraints remain runner diagnostics rather than invented ordinary compiler restrictions.
+
+### 24-6. Target and backend infrastructure
+
+- [ ] **24-6-01-targetDefinitionResolution** (A; EXCLUDED — owning-module evidence) — Base and variant definitions merge through the documented chain and reject invalid/ambiguous selection.
+- [ ] **24-6-02-targetConfigurationIsolation** (A; EXCLUDED — owning-module evidence) — Target/configuration choices do not mutate another compilation's capability environment.
+- [ ] **24-6-03-invalidProgramNoEmission** (A; EXCLUDED — owning-module evidence) — Emission does not proceed with an invalid semantic model or publish partial successful output.
+- [ ] **24-6-04-nativeExpandedAbi** (A; EXCLUDED — owning-module evidence) — The native backend emits the specified physical parameter/return/field shapes without changing source semantics.
+- [ ] **24-6-05-nativeHeadersAndLinkage** (A; EXCLUDED — owning-module evidence) — Headers and shared/static/executable linkage expose only their documented symbols and dependency requirements.
+- [ ] **24-6-06-nativePrimitiveSpelling** (A; EXCLUDED — owning-module evidence) — Natural-width types and supported primitive spellings agree with the selected native target.
+- [ ] **24-6-07-instrumentationPreservesMeaning** (A; EXCLUDED — owning-module evidence) — Optional instrumentation preserves evaluation and control-flow semantics; no coverage execution is requested by this audit.
+
+### 24-7. Executable and intrinsic language contracts
+
+- [ ] **24-7-01-executableEntryMissing** (E) — An executable project with no valid entry receives an entry diagnostic; a library does not require main. Addition preserving ERR003.
+- [ ] **24-7-02-executableEntrySignature** (E) — An executable entry with an unsupported result/signature is rejected without depending on a beta status enum. Addition preserving ERR004,ERR006.
+- [ ] **24-7-03-logRecordOrdering** (O) — Distinct intrinsic log records preserve call order before an observable nonzero result. Addition preserving RUN002.
+- [ ] **24-7-04-logScalarRendering** (O) — Declared boolean, signed, unsigned, and hexadecimal intrinsics render representative values canonically. Addition preserving SEM038,LOW023,LOW025.
+- [ ] **24-7-05-logTextRendering** (O) — String and counted UTF-8 intrinsic calls render their respective inputs and preserve record boundaries. Addition preserving RUN003,LOW022,LOW024,LOW029.
+- [ ] **24-7-06-logDeclarationRejected** (E) — An extern matching a reserved log symbol but declaring an invalid signature is rejected. Addition preserving SEM039.
+- [ ] **24-7-07-logSymbolMatching** (O) — Explicit symbol aliases bind intrinsics while nonmatching symbols remain ordinary functions. Addition preserving SEM040,SEM063.
+- [ ] **24-7-08-externWrapperCall** (O) — A generic wrapper calls a named native function with correct argument/result transport; use real explicit provider inputs. Addition preserving RUN006.
+
+## 25. Specification conflicts, review boundaries, and source coverage
+
+Resolve these before approving expected files for the disputed case. A compiler's current output is not a resolution.
+
+1. **Nameless property accessors:** the semantic material still discusses them; the approved beta decision removed them. Test named properties (§7); do not reintroduce nameless accessors from stale documentation. Track/update the specification separately.
+2. **Erased copyable by-value parameters:** the generic guide includes a by-value choose example that conflicts with the approved restriction. Keep the constraint-validity, direct-parameter rejection, explicit-storage, and sizeof-operation distinctions in §13. Do not “repair” the signature merely by adding sizeof.
+3. **Generic iterator guide examples:** [L14] contains implicit generic locals/foreach variables that conflict with its explicit stackalloc example and stricter erased-storage rules in [S06]. Derive fixtures from the storage/capability rules, not those inconsistent examples.
+4. **typenameof persistence:** [S06] describes stored type-name fields, while the approved direction treats typenameof as an intrinsic usable in defaults, not an automatic sizeof/vtableof-style stored capability. Its basic expression behavior can be tested; automatic generated-field expectations need explicit reconciliation.
+5. **Once reuse enforcement:** ownership and cleanup semantics are documented, but a one-use contract does not by itself establish a compile-time use-after-call diagnostic. Do not invent one without a normative enforcement rule.
+6. **Permitted diagnostic alternatives:** where a supplement permits either warning or error (for example allocator misuse), settle the intended beta diagnostic policy before freezing a severity-specific golden.
+7. **Backend versus language contract:** bootstrap-specific C emission and metadata representation details are not authority to impose that implementation architecture on beta. Source-visible behavior and consumer contracts remain the parity goal.
+
+### Completeness cross-reference
+
+This map accounts for every semantic supplement, including non-language infrastructure sections. It is a documentation-derived requirements inventory, not a claim that these fixtures exist, pass, or exhaust every possible interaction. During implementation, compare each fixture against its cited normative subsection; additional independently meaningful interactions may justify another small test.
+
+| Semantic source | Primary checklist sections | Remaining boundaries accounted for |
+|---|---|---|
+| S01 binding/analysis/lowering | 1–2, 5–7, 19, 24 | test attributes, diagnostics, phase/backend invariants |
+| S02 expanded forms/ABI | 4–9, 13–17, 23 | consumer and native ABI checks in 24 |
+| S03 conversions/raw carriers/fences | 10 | callable/lifetime distinctions in 11–14 |
+| S04 constof/signature compatibility | 6, 11, 14–16 | lambdas deferred in 21 |
+| S05 lifetime/flow facts | 4, 8–9, 12–13, 17–18 | suspension and capture in 21–23 |
+| S06 generics/capabilities | 13, 15, 17 | suspension persistence in 23; conflicts above |
+| S07 callable lowering/contexts | 5–6, 8, 14–16 | owned lambdas/async/iterators in 21–23 |
+| S08 async/resumption | 22 | imported surface in 24; intentionally deferred |
+| S09 interfaces/vtables | 15–17 | callable/constof/lifetime constraints in 11–14 |
+| S10 construction/destruction | 12, 15–18, 20 | async/generator ownership in 22–23 |
+| S11 metadata/API/symbols | 1–2, 6–8, 13, 18, 24 | artifact-only evidence explicitly identified |
+| S12 targets/C emission | 2–4, 10, 24 | native-only infrastructure separated from WIR |
+| S13 diagnostics/ranges | rejection fixtures throughout, 24 | LSP/runner/driver representation separately identified |
+| S14 core expressions/statements/access | 3–9, 16, 19–20 | nameless accessor conflict recorded above |
+| S15 shadow/foreign extension | 18 | allocator/interface/lifetime interactions in 12, 15, 17 |
+
+The guide was used only to index/fill source-surface descriptions: basic values/operators, import spelling, ordinary control flow, cleanup syntax, iterator protocol, and attributes. Standard-library APIs, project-file configuration, and unspecified language extensions are not additional language features inferred from guide examples.
+
+### Sources
+
+[L04]: ../../../../../dev/docs/language/04-everyday-types-values-text-arrays-and-optionals.md
+[L06]: ../../../../../dev/docs/language/06-functions-methods-and-callables.md
+[L09]: ../../../../../dev/docs/language/09-errors-cleanup-and-ownership-flow.md
+[L10]: ../../../../../dev/docs/language/10-names-imports-visibility-and-symbols.md
+[L11]: ../../../../../dev/docs/language/11-enums-newtypes-and-inline-constants.md
+[L14]: ../../../../../dev/docs/language/14-iterators-foreach-and-generated-sequences.md
+[L18]: ../../../../../dev/docs/language/18-expressions-statements-and-operators-reference.md
+[L19]: ../../../../../dev/docs/language/19-attributes-documentation-comments-and-metadata-hints.md
+[S01]: ../../../../../dev/docs/semantics/01-binding-analysis-and-lowering-pipeline.md
+[S02]: ../../../../../dev/docs/semantics/02-expanded-forms-and-abi-shapes.md
+[S03]: ../../../../../dev/docs/semantics/03-conversions-raw-carriers-and-fence-casts.md
+[S04]: ../../../../../dev/docs/semantics/04-constof-and-signature-compatibility.md
+[S05]: ../../../../../dev/docs/semantics/05-lifetime-analysis-and-flow-facts.md
+[S06]: ../../../../../dev/docs/semantics/06-generics-erasure-and-capabilities.md
+[S07]: ../../../../../dev/docs/semantics/07-callable-lowering-and-context-ownership.md
+[S08]: ../../../../../dev/docs/semantics/08-async-resumption-lowering.md
+[S09]: ../../../../../dev/docs/semantics/09-interface-vtables-and-dynamic-dispatch.md
+[S10]: ../../../../../dev/docs/semantics/10-construction-destruction-and-allocation.md
+[S11]: ../../../../../dev/docs/semantics/11-metadata-api-surface-and-symbols.md
+[S12]: ../../../../../dev/docs/semantics/12-target-capabilities-and-c-emission.md
+[S13]: ../../../../../dev/docs/semantics/13-diagnostics-source-ranges-and-error-quality.md
+[S14]: ../../../../../dev/docs/semantics/14-core-expression-statement-and-access-semantics.md
+[S15]: ../../../../../dev/docs/semantics/15-shadow-classes-and-foreign-extension.md

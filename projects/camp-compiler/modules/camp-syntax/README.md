@@ -50,6 +50,10 @@ reasons:
 - The projector is infrastructure for `campc parse` and the golden harness,
   not a new piece of camp-syntax's advertised third-party embedding surface.
 
+`writeSyntaxTokenText` is also artifact-internal `public`. The old syntax
+goldens and the service's syntax projection call this one formatter, so token
+escaping and trivia ordering cannot drift between them.
+
 ## Golden fixtures
 
 Run the module suite through the Camp test runner with

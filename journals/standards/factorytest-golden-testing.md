@@ -2,6 +2,12 @@
 
 Status: required for discovery-based golden fixtures in beta compiler modules
 
+The existing module-local harness described below remains in force while its
+goldens coexist with the independent language suite. The numbered
+`camp-testsuite` variant is described at the end; its own
+`projects/camp-compiler/modules/camp-testsuite/CHECKLIST.md` is the durable ID
+and purpose inventory.
+
 Golden fixtures are Camp `@test` coverage. One ordinary parent `@test` per
 owning module discovers fixture files and calls one `@factorytest` per fixture.
 Each call reports an independently filterable child result named by the fixture
@@ -141,8 +147,8 @@ end-of-file token and its trivia. Each record is one line:
 
 Only LF (`\n`), CR (`\r`), backtick (`` \` ``), and backslash (`\\`) are
 escaped. Every other byte is written verbatim. Indexes, IDs, spans, trivia
-offsets, and numeric enum values are not written. The token formatter is test
-support owned by `camp-syntax`, not public compiler API.
+offsets, and numeric enum values are not written. The single token formatter
+is artifact-internal to `camp-syntax`, not an exported compiler ABI.
 
 ## CST JSON
 
@@ -233,3 +239,31 @@ written.
 through other Camp compilers. They must not depend on Waystone APIs, beta
 service types, compiler-module packages, or internal generated names unless the
 fixture deliberately tests a beta integration boundary and says so.
+
+## Independent numbered language suite
+
+`camp-testsuite` is a separate test-only module. Its suite-owned support is
+not included by other modules, and it references `camp-service:shared` only.
+During migration the module-local support and goldens above remain intact.
+The suite's 24 `goldens/<numbered-group>/` directories use the permanent
+`##-#-##-lowerCamelCase` IDs in its Checklist, not the old lane prefixes.
+Each group has one parent `@test` and discovers immediate active/skipped roots
+only. A root is `.camp`, `.skip.camp`, `.campbuild`, or `.skip.campbuild`;
+same-stem project helper `.camp` files are supplied to the closed build
+universe but are not children. Malformed or duplicate IDs/stems, simultaneous
+active/skipped forms, orphan expectations/helpers, and ambiguous standalone
+and project roots fail discovery. Skips do not open source or require expected
+files. Expected/actual naming and the no-blind-blessing lifecycle stay as
+described above.
+
+An active `.camp` starts with the same `//!expected` directive and supports
+all four modes. An active project root starts with a normal build-file comment
+`# //!expected output` or `# //!expected errors`, then uses ordinary build
+arguments to select explicitly named same-stem local sources. The harness
+supplies only its own root and local helper text in memory, never host-file
+fallback; production build collection resolves arguments and source selection.
+Project token/CST projection is not supported. Target and configuration
+selection belong in ordinary build arguments, not old `// Golden ...` controls.
+The suite uses the shared service's token/CST projection, compilation,
+diagnostics and execution APIs; no second syntax library is linked into it.
+Warnings precede a fixed `OUTPUT` line and normal output in one transcript.

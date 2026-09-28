@@ -1,0 +1,388 @@
+requires (TEST_MODULE);
+
+namespace Camp;
+
+/// Maximum stem length accepted by testsuite golden discovery, comfortably
+/// above the roughly 40-character naming guideline in the golden testing
+/// standard.
+internal inline uint TESTSUITE_GOLDEN_MAX_STEM_LENGTH = 96;
+
+/// Maximum number of fixture stems discovered in one directory.
+internal inline uint TESTSUITE_GOLDEN_MAX_ASSET_COUNT = 4096;
+
+/// Copies one discovered fixture stem, such as "01-3-01-lexicalTrivia".
+/// @remarks Stems are copied into fixed inline storage so discovery never
+/// retains a directory-iterator name past one iteration, and so the
+/// discovered list needs only one allocation regardless of fixture count.
+internal struct TestsuiteGoldenStem
+{
+	fixed char[TESTSUITE_GOLDEN_MAX_STEM_LENGTH] text;
+	uint length;
+	bool skipped;
+	bool project;
+
+	/// Returns this stem's text as a view of its own copied storage.
+	internal const char[] span() => this.text[..this.length];
+}
+
+/// Classifies why [discoverTestsuiteGoldenAssets] could not produce a usable
+/// stem list.
+internal enum TestsuiteGoldenDiscoveryStatus
+{
+	OK,
+	MALFORMED_NAME,
+	DUPLICATE_ID,
+	DUPLICATE_STEM,
+	ORPHAN_EXPECTED,
+	ORPHAN_HELPER,
+	RESOURCE_LIMIT,
+	ALLOCATION_FAILED,
+	IO_ERROR,
+}
+
+/// Contains one call to [discoverTestsuiteGoldenAssets].
+internal struct TestsuiteGoldenDiscoveryResult
+{
+	TestsuiteGoldenDiscoveryStatus status;
+	escaped TestsuiteGoldenStem[] stems;
+	uint count;
+	escaped string message;
+
+	/// Reports whether discovery produced a usable, validated stem list.
+	internal bool succeeded() => this.status == OK;
+}
+
+internal bool testsuiteGoldenNameEndsWith(const char[] name, const char[] suffix)
+{
+	if (suffix.length > name.length)
+		return false;
+	return name[(name.length - suffix.length)..].compareTo(suffix) == 0;
+}
+
+/// Returns the byte offset of the first occurrence of [needle] in [text], or
+/// -1 when absent.
+internal nint testsuiteGoldenFindFirst(const char[] text, const char[] needle)
+{
+	if (needle.length == 0 || needle.length > text.length)
+		return -1;
+	for (nuint start = 0; start + needle.length <= text.length; start++)
+		if (text[start..(start + needle.length)].compareTo(needle) == 0)
+			return (nint)start;
+	return -1;
+}
+
+bool tryMakeTestsuiteGoldenStem(const char[] text, out TestsuiteGoldenStem stem)
+{
+	stem = default;
+	if (text.length == 0 || text.length > TESTSUITE_GOLDEN_MAX_STEM_LENGTH)
+		return false;
+	for (uint index = 0; index < text.length; index++)
+		stem.text[index] = text[index];
+	stem.length = (uint)text.length;
+	return true;
+}
+
+int testsuiteGoldenStemCompare(in TestsuiteGoldenStem left, in TestsuiteGoldenStem right)
+{
+	return (int)left.span().compareTo(right.span());
+}
+
+/// Reports whether [stem] follows `##-#-##-lowerCamelCase`.
+internal bool tryParseTestsuiteGoldenStemId(
+	const char[] stem,
+	out uint group,
+	out uint section,
+	out uint number)
+{
+	group = 0;
+	section = 0;
+	number = 0;
+	if (stem.length < 9 || stem[2] != '-' || stem[4] != '-'
+		|| stem[7] != '-')
+		return false;
+	for (uint index = 0; index < 7; index++)
+	{
+		if (index == 2 || index == 4)
+			continue;
+		char value = stem[index];
+		if (value < '0' || value > '9')
+			return false;
+	}
+	group = (uint)(stem[0] - '0') * 10 + (uint)(stem[1] - '0');
+	section = (uint)(stem[3] - '0');
+	number = (uint)(stem[5] - '0') * 10 + (uint)(stem[6] - '0');
+	if (group == 0 || group > 24 || section == 0 || number == 0)
+		return false;
+	if (stem[8] < 'a' || stem[8] > 'z')
+		return false;
+	for (uint scan = 8; scan < stem.length; scan++)
+	{
+		char value = stem[scan];
+		bool isLower = value >= 'a' && value <= 'z';
+		bool isUpper = value >= 'A' && value <= 'Z';
+		bool isDigit = value >= '0' && value <= '9';
+		if (!isLower && !isUpper && !isDigit)
+			return false;
+	}
+	return true;
+}
+
+/// Recognizes a project helper and returns its canonical root fixture stem.
+internal bool tryGetTestsuiteGoldenHelperRoot(
+	const char[] text,
+	out const char[] root)
+{
+	root = default;
+	for (uint index = 8; index < text.length; index++)
+	{
+		if (text[index] != '-')
+			continue;
+		uint group = 0;
+		uint section = 0;
+		uint number = 0;
+		const char[] candidate = text[..index];
+		if (!tryParseTestsuiteGoldenStemId(candidate, out group, out section, out number))
+			return false;
+		const char[] helperName = text[(index + 1)..];
+		if (helperName.length == 0 || helperName[0] < 'a' || helperName[0] > 'z')
+			return false;
+		for (uint character = 1; character < helperName.length; character++)
+		{
+			char value = helperName[character];
+			bool lower = value >= 'a' && value <= 'z';
+			bool upper = value >= 'A' && value <= 'Z';
+			bool digit = value >= '0' && value <= '9';
+			if (!lower && !upper && !digit)
+				return false;
+		}
+		root = candidate;
+		return true;
+	}
+	return false;
+}
+
+/// Enumerates, validates, and deterministically sorts the immediate active and
+/// skipped fixture stems in [directory].
+/// @remarks Uses the standard library's directory iterator and copies every
+/// accepted name into owned storage before the iterator advances, then sorts
+/// stems using bytewise ordering so results never depend on native
+/// enumeration order.
+/// Rejects malformed names, duplicate permanent IDs/stems, orphan expected
+/// files, and helpers without a project root. `.actual.*` files are ignored.
+/// - directory: One numbered feature group directory.
+/// - expectedGroup: One-based group number, or zero for synthetic unit cases.
+internal TestsuiteGoldenDiscoveryResult discoverTestsuiteGoldenAssets(
+	string directory,
+	uint expectedGroup = 0,
+	within Allocator* allocator)
+{
+	// BUG-173 (bootstrap): a `finally` cleanup registered before a later
+	// try/catch whose catch returns double-frees the cleaned-up pointer.
+	// This function's directory-enumeration catch below has exactly that
+	// shape, so cleanup uses a single-exit `goto done;` instead of `finally`.
+	List<TestsuiteGoldenStem>* sourceStems = new List<TestsuiteGoldenStem>();
+	List<TestsuiteGoldenStem>* expectedStems = new List<TestsuiteGoldenStem>();
+	List<TestsuiteGoldenStem>* helperRoots = new List<TestsuiteGoldenStem>();
+	TestsuiteGoldenDiscoveryResult result = default;
+	if (sourceStems == null || expectedStems == null || helperRoots == null)
+	{
+		result = { ALLOCATION_FAILED, default, 0, "golden discovery allocation failed" };
+		goto done;
+	}
+
+	try
+	{
+		foreach (string name in FileSystem.iterateDirectory(directory))
+		{
+			const char[] nameSpan = name;
+			if (testsuiteGoldenFindFirst(nameSpan, ".actual.") >= 0)
+				continue;
+			bool skipped = false;
+			bool project = false;
+			uint sourceSuffixLength = 0;
+			if (testsuiteGoldenNameEndsWith(nameSpan, ".skip.campbuild"))
+			{
+				skipped = true;
+				project = true;
+				sourceSuffixLength = 15;
+			}
+			else if (testsuiteGoldenNameEndsWith(nameSpan, ".skip.camp"))
+			{
+				skipped = true;
+				sourceSuffixLength = 10;
+			}
+			else if (testsuiteGoldenNameEndsWith(nameSpan, ".campbuild"))
+			{
+				project = true;
+				sourceSuffixLength = 10;
+			}
+			else if (testsuiteGoldenNameEndsWith(nameSpan, ".camp"))
+				sourceSuffixLength = 5;
+			if (sourceSuffixLength != 0)
+			{
+				const char[] baseName = nameSpan[..(nameSpan.length - sourceSuffixLength)];
+				const char[] helperRoot = default;
+				if (!project && !skipped
+					&& tryGetTestsuiteGoldenHelperRoot(baseName, out helperRoot))
+				{
+					TestsuiteGoldenStem helper = default;
+					if (!tryMakeTestsuiteGoldenStem(helperRoot, out helper)
+						|| helperRoots.getLength() >= TESTSUITE_GOLDEN_MAX_ASSET_COUNT)
+					{
+						result = { RESOURCE_LIMIT, default, 0,
+							"golden helper inventory exceeded its capacity" };
+						goto done;
+					}
+					helperRoots.add(helper);
+					continue;
+				}
+				TestsuiteGoldenStem stem = default;
+				if (!tryMakeTestsuiteGoldenStem(baseName, out stem))
+				{
+					result = { MALFORMED_NAME, default, 0,
+						within (default) new $"golden fixture name too long or empty: \"{nameSpan}\"" };
+					goto done;
+				}
+				stem.skipped = skipped;
+				stem.project = project;
+				if (sourceStems.getLength() >= TESTSUITE_GOLDEN_MAX_ASSET_COUNT)
+				{
+					result = { RESOURCE_LIMIT, default, 0, "golden discovery exceeded the maximum fixture count" };
+					goto done;
+				}
+				sourceStems.add(stem);
+				continue;
+			}
+			nint expectedMarker = testsuiteGoldenFindFirst(nameSpan, ".expected.");
+			if (expectedMarker >= 0)
+			{
+				TestsuiteGoldenStem stem = default;
+				if (!tryMakeTestsuiteGoldenStem(nameSpan[..(nuint)expectedMarker], out stem))
+				{
+					result = { MALFORMED_NAME, default, 0,
+						within (default) new $"golden expected-file name too long or empty: \"{nameSpan}\"" };
+					goto done;
+				}
+				if (expectedStems.getLength() >= TESTSUITE_GOLDEN_MAX_ASSET_COUNT)
+				{
+					result = { RESOURCE_LIMIT, default, 0, "golden discovery exceeded the maximum fixture count" };
+					goto done;
+				}
+				expectedStems.add(stem);
+			}
+		}
+	}
+	catch (IoError error)
+	{
+		result = { IO_ERROR, default, 0,
+			within (default) new $"unable to enumerate golden fixture directory \"{directory}\": {(uint)error}" };
+		goto done;
+	}
+
+	sourceStems.sort(testsuiteGoldenStemCompare);
+	expectedStems.sort(testsuiteGoldenStemCompare);
+	helperRoots.sort(testsuiteGoldenStemCompare);
+
+	uint sourceCount = (uint)sourceStems.getLength();
+	for (uint sourceIndex = 0; sourceIndex < sourceCount; sourceIndex++)
+	{
+		TestsuiteGoldenStem stem = sourceStems.getItem(sourceIndex);
+		uint group = 0;
+		uint section = 0;
+		uint number = 0;
+		if (!tryParseTestsuiteGoldenStemId(stem.span(), out group, out section,
+			out number) || (expectedGroup != 0 && group != expectedGroup))
+		{
+			result = { MALFORMED_NAME, default, 0,
+				within (default) new $"golden fixture name does not match its numbered group: \"{stem.span()}\"" };
+			goto done;
+		}
+		if (sourceIndex != 0)
+		{
+			TestsuiteGoldenStem previousStem = sourceStems.getItem(sourceIndex - 1);
+			if (stem.span().compareTo(previousStem.span()) == 0)
+			{
+				result = { DUPLICATE_STEM, default, 0,
+					within (default) new $"active and skipped golden fixtures share the same stem: \"{stem.span()}\"" };
+				goto done;
+			}
+			uint previousGroup = 0;
+			uint previousSection = 0;
+			uint previousNumber = 0;
+			tryParseTestsuiteGoldenStemId(previousStem.span(), out previousGroup,
+				out previousSection, out previousNumber);
+			if (group == previousGroup && section == previousSection
+				&& number == previousNumber)
+			{
+				result = { DUPLICATE_ID, default, 0,
+					within (default) new $"duplicate permanent golden ID: \"{previousStem.span()}\" and \"{stem.span()}\"" };
+				goto done;
+			}
+		}
+	}
+
+	uint expectedCount = (uint)expectedStems.getLength();
+	uint sourceCursor = 0;
+	for (uint expectedIndex = 0; expectedIndex < expectedCount; expectedIndex++)
+	{
+		TestsuiteGoldenStem expectedStem = expectedStems.getItem(expectedIndex);
+		while (sourceCursor < sourceCount)
+		{
+			// Bootstrap cannot chain a call directly onto a list's
+			// aggregate-returning getItem(); bind it to a local first.
+			TestsuiteGoldenStem candidate = sourceStems.getItem(sourceCursor);
+			if (candidate.span().compareTo(expectedStem.span()) >= 0)
+				break;
+			sourceCursor++;
+		}
+		bool hasSource = false;
+		if (sourceCursor < sourceCount)
+		{
+			TestsuiteGoldenStem candidate = sourceStems.getItem(sourceCursor);
+			hasSource = candidate.span().compareTo(expectedStem.span()) == 0;
+		}
+		if (!hasSource)
+		{
+			result = { ORPHAN_EXPECTED, default, 0,
+				within (default) new $"expected file has no matching golden fixture source: \"{expectedStem.span()}\"" };
+			goto done;
+		}
+	}
+
+	uint helperCursor = 0;
+	for (uint helperIndex = 0; helperIndex < helperRoots.getLength(); helperIndex++)
+	{
+		TestsuiteGoldenStem helper = helperRoots.getItem(helperIndex);
+		while (helperCursor < sourceCount)
+		{
+			TestsuiteGoldenStem candidate = sourceStems.getItem(helperCursor);
+			if (candidate.span().compareTo(helper.span()) >= 0)
+				break;
+			helperCursor++;
+		}
+		bool hasProjectRoot = false;
+		if (helperCursor < sourceCount)
+		{
+			TestsuiteGoldenStem candidate = sourceStems.getItem(helperCursor);
+			hasProjectRoot = candidate.project
+				&& candidate.span().compareTo(helper.span()) == 0;
+		}
+		if (!hasProjectRoot)
+		{
+			result = { ORPHAN_HELPER, default, 0,
+				within (default) new $"helper source has no matching project root: \"{helper.span()}\"" };
+			goto done;
+		}
+	}
+
+	{
+		TestsuiteGoldenStem[] stems = sourceStems.takeBuffer();
+		result = { OK, (escaped TestsuiteGoldenStem[])stems, sourceCount, default };
+	}
+
+done:
+	delete sourceStems;
+	delete expectedStems;
+	delete helperRoots;
+	return result;
+}

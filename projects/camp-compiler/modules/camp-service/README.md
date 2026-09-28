@@ -83,6 +83,11 @@ root-to-failure include site. The diagnostic set owns those document paths;
 `getDocumentPath()` resolves its one-based document IDs after request inputs
 have been released.
 
+Closed-request compilation diagnostics also retain normalized graph document
+paths. Shared consumers can use `formatGoldenLine()` with a chosen display
+path and the matching supplied source text to obtain the canonical
+source-range diagnostic transcript.
+
 The shared artifact exposes `CompilerService.begin()` and `compileRequest()`
 with `Compilation.createDefaultSession()` or `createLoggedSession()` and
 `ExecutionSession.runRequest()`. A log callback target remains caller-owned
@@ -90,6 +95,13 @@ until its session is deleted. The external Camp test project in
 [`tests/shared_consumer`](tests/shared_consumer/README.md) compiles transient
 source, observes output and diagnostics, and runs against a native shared
 service reference. `camp-cli` continues to link the service statically.
+
+`CompilerService.projectSyntax()` returns token records or the minimal CST
+JSON projection without requiring semantic compilation. It runs in the
+service's own statically linked syntax instance, so a shared consumer does
+not link a second syntax library. The returned byte array belongs to the
+caller's allocation context. The independent `camp-testsuite` uses this
+narrow projection while the older syntax goldens coexist.
 
 `Compilation.createSession()` creates the same in-memory persistent Waystone
 execution path used by later callers. `ExecutionSession.run()` returns a scalar
