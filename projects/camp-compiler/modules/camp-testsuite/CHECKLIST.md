@@ -14,7 +14,7 @@ This is the self-contained, ID-assigned task snapshot of the Semantic Golden Che
 
 ## Contract and numbering
 
-- 736 reserved entries: 688 original entries plus 48 narrowly scoped additions needed to replace existing fixtures faithfully. 706 are language/syntax placeholder candidates; 30 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite.
+- 737 reserved entries: 688 original entries plus 49 narrowly scoped additions needed to replace existing fixtures faithfully. 707 are language/syntax candidates; 30 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite.
 - Group/section/test identifiers are permanent, not recalculated from future document order. Append within a section; never recycle or renumber. Existing unsectioned groups use section 1. File pattern is `##-#-##-camelCaseName[.skip].camp`.
 - Initial implementation creates every in-scope entry as a skipped, code-free placeholder with `// Purpose:`, no expected output. Optional `//!expected` mode is only a hint; do not force a future project test into a single-source shape.
 - Only IDs referenced by the migration matrix may be activated in this handoff. All other placeholders remain future work. A referenced ID still requires its full purpose, then any additional facts needed to replace old rows; adjacency in this document does not authorize extra tests.
@@ -23,6 +23,8 @@ This is the self-contained, ID-assigned task snapshot of the Semantic Golden Che
 - Test purposes are specifications to implement, not support claims. Verify semantics before authoring. Do not interpret a stale accepted/rejected old fixture as normative. The conflict register at the end remains binding.
 - Additions are marked with old-fixture provenance. Their source-visible contracts use the group's semantic sources and existing approved compiler intrinsic/test standard where applicable; provenance is not a claim that an old fixture was adequate. Break unrelated failure boundaries apart; do not copy legacy dense syntax bags verbatim.
 - Golden files go under `beta/projects/camp-compiler/modules/camp-testsuite/goldens/<group-folder>/`. Non-language checks stay with API owners, not in suite tests disguised as integration coverage.
+- Language goldens are target-neutral: no `--target`, target variant, host-OS branch, or Waystone fact as a substitute for a Camp configuration test. Use custom `-d` facts in one `.campbuild` when configuration is required. A case that actually requires a selected target is deferred.
+- One golden ID represents one independently compiled case. A project golden has at most one root `.campbuild`; additional cases receive distinct permanent IDs, not same-stem variant build files.
 
 ## 01. Source structure, lookup, visibility, and static containers — `01-structure/`
 
@@ -96,12 +98,12 @@ Sources: [S14] — Configuration Queries; [S11] — Availability Requirements; [
 - [ ] **02-1-11-requirementDefiniteReturn** (O) — Requirement-covered terminating branches satisfy return analysis for every available configuration.
 - [x] **02-1-12-unavailableReference** (E, PASSING) — A reference whose current context cannot prove availability is diagnosed at the use.
 - [ ] **02-1-13-inactiveNativeReference** (O) — A selected target executes the active branch without resolving/emitting the inactive foreign dependency.
-- [x] **02-1-14-conditionalAliasOrder** (O, PASSING) — Ordered matching alias cases choose the first applicable target and otherwise use the documented fallback.
+- [x] **02-1-14-conditionalAliasOrder** (O, PASSING) — Ordered matching alias cases choose the first applicable declared configuration and otherwise use the documented fallback.
 - [ ] **02-1-15-gatedSlotConformance** (O) — Gated interface/virtual slots and implementations participate under the matching requirement.
 - [ ] **02-1-16-implementationTooNarrow** (E) — An implementation cannot be less available than its slot or omit requirements needed by signature types.
 - [ ] **02-1-17-knownUnavailableSpecifier** (E) — Distinguish unknown specs from known specs whose requirements are unproven.
 - [ ] **02-1-18-guardedTargetSpecifier** (O) — Known call/type specs are accepted under their requirements, including parsing on another selected target.
-- [x] **02-1-19-targetNaturalWidths** (O, PASSING) — The same source observes the selected target's natural-integer and pointer-domain widths rather than host widths.
+- [ ] **02-1-19-targetNaturalWidths** (O; GAP: requires target selection, deferred by language-golden policy) — The same source observes selected-target natural-integer and pointer-domain widths rather than host widths.
 - [ ] **02-1-20-unsupportedPrimitive** (E) — A target that disallows a primitive diagnoses its source use before emission.
 - [ ] **02-1-21-specifierCarrierPlacement** (E) — Reject callspec on raw fn*, specs on untyped, and specs on unsupported carrier positions.
 - [ ] **02-1-22-targetConversionPolicies** (E) — Distinct documented target policies select the required conversion category; use separate target executions, not host-OS assumptions.
@@ -121,7 +123,7 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 
 ### 03-1. Scalars and expressions
 
-- [x] **03-1-01-integerLiteralTargets** (O, PASSING) — Literal target typing preserves signed/unsigned boundary values and fixed versus natural widths.
+- [x] **03-1-01-integerLiteralTargets** (O, PASSING) — Literal target typing preserves signed/unsigned boundary values and fixed integer widths without selecting a target.
 - [ ] **03-1-02-integerLiteralOverflow** (E) — A literal outside its target range is rejected without truncation.
 - [x] **03-1-03-floatingExpressions** (O, PASSING) — Float/double arithmetic and comparison produce discriminating values; log comparisons if no floating logging intrinsic exists.
 - [x] **03-1-04-numericArithmetic** (O, PASSING) — Runtime operands exercise unary and arithmetic operators independently of constant folding.
@@ -1011,13 +1013,14 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 ### 24-7. Executable and intrinsic language contracts
 
 - [ ] **24-7-01-executableEntryMissing** (E) — An executable project with no valid entry receives an entry diagnostic; a library does not require main. Addition preserving ERR003.
-- [x] **24-7-02-executableEntrySignature** (E, PASSING) — An executable entry with an unsupported result/signature is rejected without depending on a beta status enum. Addition preserving ERR004,ERR006.
+- [x] **24-7-02-executableEntrySignature** (E, PASSING) — An exported executable entry with a void result is rejected without depending on a beta status enum. Addition preserving ERR006.
 - [ ] **24-7-03-logRecordOrdering** (O) — Distinct intrinsic log records preserve call order before an observable nonzero result. Addition preserving RUN002.
 - [x] **24-7-04-logScalarRendering** (O, PASSING) — Declared boolean, signed, unsigned, and hexadecimal intrinsics render representative values canonically. Addition preserving SEM038,LOW023,LOW025.
 - [ ] **24-7-05-logTextRendering** (O) — String and counted UTF-8 intrinsic calls render their respective inputs and preserve record boundaries. Addition preserving RUN003,LOW022,LOW024,LOW029.
 - [ ] **24-7-06-logDeclarationRejected** (E) — An extern matching a reserved log symbol but declaring an invalid signature is rejected. Addition preserving SEM039.
 - [ ] **24-7-07-logSymbolMatching** (O) — Explicit symbol aliases bind intrinsics while nonmatching symbols remain ordinary functions. Addition preserving SEM040,SEM063.
 - [ ] **24-7-08-externWrapperCall** (O) — A generic wrapper calls a named native function with correct argument/result transport; use real explicit provider inputs. Addition preserving RUN006.
+- [x] **24-7-09-unexportedEntrySignature** (E, PASSING) — An unexported executable entry with a void result is rejected in its own golden. Addition preserving ERR004.
 
 ## 25. Specification conflicts, review boundaries, and source coverage
 

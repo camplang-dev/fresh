@@ -180,4 +180,23 @@ if [ -d "$support_src_dir" ]; then
 	done
 fi
 
+golden_dir="$repo_root/projects/camp-compiler/modules/camp-testsuite/goldens"
+if [ -d "$golden_dir" ]; then
+	if rg -n --glob '*.campbuild' -e '^[[:space:]]*(--target|--variant|-t)([[:space:]={]|$)' "$golden_dir"; then
+		echo "STRUCT113 target-selected-language-golden" >&2
+		exit 1
+	fi
+	if rg -n --glob '*.camp' --glob '*.campbuild' -e '\b(OS_[A-Z0-9_]+|SYSABI_[A-Z0-9_]+|ARCH_[A-Z0-9_]+|HAS_INT64|HAS_ATOMIC|UNICODE)\b' "$golden_dir"; then
+		echo "STRUCT114 waystone-fact-in-language-golden" >&2
+		exit 1
+	fi
+	while IFS= read -r build_path; do
+		build_name="${build_path##*/}"
+		if [[ "$build_name" =~ ^[0-9]{2}-[0-9]-[0-9]{2}-[a-z][A-Za-z0-9]*-[a-z][A-Za-z0-9]*\.campbuild$ ]]; then
+			echo "STRUCT115 multiple-build-roots-for-golden $build_name" >&2
+			exit 1
+		fi
+	done < <(rg --files --glob '*.campbuild' "$golden_dir")
+fi
+
 echo "structure validation: passed"

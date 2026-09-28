@@ -11,7 +11,7 @@ Each group has one parent `@test`; canonical children use the stable
 `##-#-##-lowerCamelCase` stem. `.skip.camp` and `.skip.campbuild` children
 report a fixed skip reason without opening the source, and require no expected
 file. The parent rejects malformed or duplicate IDs, orphan expectations and
-project helpers, and ambiguous standalone/project roots before running any
+project helpers, multiple build roots for one ID, and ambiguous standalone/project roots before running any
 active child. Discovery and helper input order are deterministic.
 
 An active standalone `.camp` begins with `//!expected output|errors|tokens|cst`.
@@ -23,16 +23,16 @@ build collection chooses which sources to compile. Project token/CST
 projection is not currently supported. Expected/actual files sit beside the
 source or root and follow the existing no-blind-blessing lifecycle.
 
-An executable project root may use the ordinary `--target` build argument;
-the suite reads it through the production build model and forwards that target
-to the service request. For output or error cases needing several explicit target executions,
-add same-stem `ID-name-variant.campbuild` helpers. Each variant is an ordinary
-build root with its own `--target` and source list, not a separate Checklist
-child. The suite runs the canonical root first, then variant helpers in sorted
-filename order, and prefixes each transcript with `TARGET target-name` before
-comparison. All variants draw from the same closed helper-source universe.
+Language goldens do not select targets or use Waystone facts as stand-ins for
+Camp configuration. Use one project root with, for example,
+`-d DECLARED_TRUE=true` and `-d DECLARED_FALSE=false` when a fixture needs
+custom facts; current beta build syntax uses `true`/`false`, not numeric
+`1`/`0`. A case that requires a specific target or target layout remains
+skipped. Give independently compiled
+cases separate permanent golden IDs rather than sibling `.campbuild` variants.
 
-The module links `camp-service` as a native shared project. Its harness source
+The module links `camp-service` as a native shared project and `camp-build`
+statically for production build-model inspection. Its harness source
 under `src/camp_testsuite_*.camp` is a separate compilation from the older
 `camp-test-support` module, which remains unchanged during migration. No
 production module references this suite.
