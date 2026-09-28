@@ -178,10 +178,10 @@ Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optio
 
 ### 04-1. Core contracts
 
-- [ ] **04-1-01-arrayViewComponents** (O) — elements and length describe the same backing storage; copying the view aliases elements without copying them.
-- [ ] **04-1-02-arrayParameterTransport** (O) — A passed array retains both components and modifications affect the intended backing array.
-- [ ] **04-1-03-arrayReturnTransport** (O) — Returning a valid-lived view preserves pointer, length, and contents.
-- [ ] **04-1-04-arrayFieldTransport** (O) — Store/reload a view through an aggregate field after the producing call returns.
+- [x] **04-1-01-arrayViewComponents** (O, PASSING) — elements and length describe the same backing storage; copying the view aliases elements without copying them.
+- [x] **04-1-02-arrayParameterTransport** (O, PASSING) — A passed array retains both components and modifications affect the intended backing array.
+- [x] **04-1-03-arrayReturnTransport** (O, PASSING) — Returning a valid-lived view preserves pointer, length, and contents.
+- [x] **04-1-04-arrayFieldTransport** (O, PASSING) — Store/reload a view through an aggregate field after the producing call returns.
 - [ ] **04-1-05-arrayNamedComponents** (O) — Whole-value and documented visible component named arguments map to the correct source/ABI slots.
 - [ ] **04-1-06-expandedArgumentDuplicate** (E) — Supplying a whole expanded parameter and one of its components does not bypass duplicate-slot checking.
 - [ ] **04-1-07-expandedDefaults** (O) — Omitted/default array or optional arguments initialize every component consistently.
@@ -191,7 +191,7 @@ Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optio
 - [ ] **04-1-11-fixedPointerDereference** (O) — Dereferencing a fixed-array pointer permits indexing, slicing, and view conversion of the storage object.
 - [ ] **04-1-12-fixedPointerNotView** (E) — Those operations cannot implicitly treat an undereferenced fixed-array pointer as an array view.
 - [ ] **04-1-13-fixedArrayInitializerRules** (E) — Reject unsupported fixed-array initialization and direct fixed-array parameter forms.
-- [ ] **04-1-14-optionalStateTransport** (O) — Empty/present optionals preserve payload and specified bit across a call and return.
+- [ ] **04-1-14-optionalStateTransport** (O) — Empty/present optionals preserve payload and specified bit across a call and return. GAP: `.specified`/`.value` accessors and optional-to-null comparison fail shared-service semantic analysis despite compiling natively, and `empty ?? -1` compiles in-process but silently returns the zero payload instead of the fallback.
 - [ ] **04-1-15-optionalExpandedPayload** (O) — An optional whose payload needs materialized storage preserves the complete payload.
 - [ ] **04-1-16-optionalShapeConversion** (E) — A cast cannot reinterpret only the payload while losing the specified bit.
 - [ ] **04-1-17-groupedParamsTransport** (O) — A documented params/grouped value passes and returns its components in source order.
@@ -207,7 +207,7 @@ Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optio
 
 ### 04-2. Representation validity additions
 
-- [ ] **04-2-01-recursiveValueLayout** (E) — Accept pointer recursion while rejecting recursive inline value layout. Addition preserving SEM058.
+- [ ] **04-2-01-recursiveValueLayout** (E) — Accept pointer recursion while rejecting recursive inline value layout. Addition preserving SEM058. GAP: the only observed rejection is a generic `SEMANTIC_INVALID` message that post-08 policy and STRUCT116 forbid for a new golden; the native/CLI path does not even catch this until the emitted C struct fails with an incomplete type.
 - [ ] **04-2-02-materializedParameterRejected** (E) — Reject materialized expanded types in parameter positions forbidden by the language contract. Addition preserving SEM056.
 - [x] **04-2-03-aggregateFieldMutation** (O, PASSING) — Independent aggregate fields preserve assigned values through subsequent reads and local aliases. Addition preserving LOW033,SEM066.
 
@@ -595,7 +595,7 @@ Sources: [S07] — Callable Shape, Direct Functions, Delegates, Once, Callable N
 - [ ] **14-1-15-ascriptionNamedDefaults** (O) — Calls through an ascribed newtype use that surface's parameter names/defaults.
 - [ ] **14-1-16-callableNewtypeNominalBoundary** (E) — Structurally equal distinct callable newtypes require the documented nominal crossing rule.
 - [ ] **14-1-17-borrowedOnceContext** (O) — Invoking an imported/borrowed once value does not arbitrarily delete its context.
-- [ ] **14-1-18-callableExpandedParameters** (O) — Indirect calls transport array/optional/delegate arguments in the same logical order as direct calls.
+- [x] **14-1-18-callableExpandedParameters** (O, PASSING) — Indirect calls transport array/optional/delegate arguments in the same logical order as direct calls.
 
 ## 15. Interfaces, ascription, slot precedence, and conformance — `15-interfaces/`
 
@@ -665,7 +665,7 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 
 ### 17-1. Core contracts
 
-- [ ] **17-1-01-constructorSelection** (O) — Source constructor overload/default binding is preserved through expanded argument lowering.
+- [ ] **17-1-01-constructorSelection** (O) — Source constructor overload/default binding is preserved through expanded argument lowering. GAP: the in-process execution engine's constructor lowering ignores an omitted trailing default argument (logs the zero payload instead of the declared default), reproducing even for an all-scalar constructor with no expanded parameter involved.
 - [ ] **17-1-02-constructorMissingArgument** (E) — Missing required arguments are diagnosed before allocation/lowering.
 - [ ] **17-1-03-lifecycleDeclarationPlacement** (E) — Reject out-of-scope lifecycle declarations and unsupported ordinary callable ascription.
 - [ ] **17-1-04-destructorReturnRejected** (E) — Destructors cannot return values.
