@@ -226,7 +226,7 @@ Sources: [S02] — Source/ABI Surface, Thrown Slots, Expanded Returns; [S07] —
 - [ ] **05-1-07-delegateAnonymousArgNames** (O) — Context-bearing callable parameters start at arg1; hidden context is not a source argument.
 - [ ] **05-1-08-callableAssignedNameCollision** (E) — Compiler-assigned argX/context names collide deterministically with explicit names/components rather than being renamed.
 - [ ] **05-1-09-hiddenContextArgumentRejected** (E) — A delegate caller cannot supply the compiler-owned context slot by name.
-- [ ] **05-1-10-defaultUsesStaticSurface** (O) — Calling the same implementation through concrete, interface, and callable-newtype surfaces uses each surface's own defaults.
+- [ ] **05-1-10-defaultUsesStaticSurface** (O, PARTIAL) — Calling the same implementation through concrete, interface, and callable-newtype surfaces uses each surface's own defaults. Covers concrete and interface surfaces (struct implementer; a class implementer's own-default method call crashes at runtime — see progress ledger). GAP: callable-newtype ascription (`fn(...) : Name` on a function declaration) fails semantic analysis outright, so the newtype surface is untested. Addition preserving SEM064.
 - [ ] **05-1-11-defaultThunkForwarding** (O) — A callable adapter preserves ordinary defaults plus out/thrown/within slots and generic substitutions.
 - [ ] **05-1-12-aggregateInArgument** (O) — An aggregate initializer passed to in T materializes valid temporary storage.
 - [ ] **05-1-13-aggregateConstPointerArgument** (O) — A const T* argument receives a temporary containing the initialized fields.
@@ -453,7 +453,7 @@ Sources: [S03] in full; [S12] — Conversion Policy Tables. Each entry tests the
 - [ ] **10-3-02-classDowncastUnsafe** (O) — A related unsafe downcast/common-base cast preserves a valid actual derived object.
 - [ ] **10-3-03-unrelatedClassFence** (E) — Unrelated class types do not gain a direct hierarchy conversion.
 - [ ] **10-3-04-constructedClassInvariant** (E) — Value convertibility of type arguments does not rewrite constructed class identity.
-- [ ] **10-3-05-classToInterfaceCarrier** (O) — Conversion produces the correct interface slot pointer, including a base-owned implementation.
+- [ ] **10-3-05-classToInterfaceCarrier** (O, PARTIAL) — Conversion produces the correct interface slot pointer, including a base-owned implementation. Covers a direct implementer. GAP: a subclass with no override of its own, converting to an interface implemented only by its base class, fails semantic analysis outright — the "base-owned implementation" half is unverified (see progress ledger). Addition preserving LOW030 (direct-implementer part).
 - [ ] **10-3-06-structToInterfaceAddress** (O) — Lvalue and pointer conversions reference original struct storage rather than the pointer variable or a copied temporary.
 - [ ] **10-3-07-constInterfaceSourceRejected** (E) — Const class/struct sources and struct rvalues do not implicitly produce a v1 interface pointer.
 - [ ] **10-3-08-interfaceWidening** (O) — Exact base-interface widening preserves the inherited contract.
@@ -578,13 +578,13 @@ Sources: [S07] — Callable Shape, Direct Functions, Delegates, Once, Callable N
 
 ### 14-1. Core contracts
 
-- [ ] **14-1-01-directFunctionValue** (O) — A fn reference invokes the selected function without hidden context.
-- [ ] **14-1-02-delegateTargetAndContext** (O) — Copying/passing/returning a delegate preserves both target and context.
-- [ ] **14-1-03-boundReceiverReference** (O) — A bound method reference uses its captured receiver, not a later receiver expression.
-- [ ] **14-1-04-expandedReceiverReference** (O) — Binding a method to an optional/delegate-like receiver preserves every materialized receiver component.
+- [x] **14-1-01-directFunctionValue** (O, PASSING) — A fn reference invokes the selected function without hidden context. Addition preserving SEM029,RUN015.
+- [x] **14-1-02-delegateTargetAndContext** (O, PASSING) — Copying/passing/returning a delegate preserves both target and context. Addition preserving RUN023,LOW030 (delegate-target part).
+- [x] **14-1-03-boundReceiverReference** (O, PASSING) — A bound method reference uses its captured receiver, not a later receiver expression. Addition preserving SEM046,RUN019,RUN022,LOW030 (bound-extension-delegate part).
+- [x] **14-1-04-expandedReceiverReference** (O, PASSING) — Binding a method to an optional/delegate-like receiver preserves every materialized receiver component. Addition preserving SEM031.
 - [ ] **14-1-05-expandedReceiverEscapeRejected** (E) — Escaped delegate targets cannot receive implicit stack materialization of an expanded receiver.
 - [ ] **14-1-06-explicitCallableThis** (O) — A callable this contract governs constness and receiver invocation correctly.
-- [ ] **14-1-07-callableThisMismatch** (E) — A mutable/scoped method cannot satisfy incompatible const/escaped callable-this requirements.
+- [ ] **14-1-07-callableThisMismatch** (E) — A mutable/scoped method cannot satisfy incompatible const/escaped callable-this requirements. GAP: correctly rejected, but only with generic `SEMANTIC_INVALID`; post-08 policy forbids a new golden asserting that, and no cause-specific diagnostic exists yet for this case. SEM032 remains in the legacy suite.
 - [ ] **14-1-08-virtualMethodReference** (O) — A bound virtual reference preserves dynamic dispatch even when a concrete method is visible.
 - [ ] **14-1-09-interfaceMethodReference** (O) — A bound interface reference invokes its selected vtable slot with the correct instance context.
 - [ ] **14-1-10-freeFnAscription** (O) — A receiverless declaration ascribed to a fn newtype is a valid value of that nominal callable type.
@@ -594,7 +594,7 @@ Sources: [S07] — Callable Shape, Direct Functions, Delegates, Once, Callable N
 - [ ] **14-1-14-ascriptionCallingSpecs** (E) — Call/target spec mismatches cannot be hidden by nominal ascription.
 - [ ] **14-1-15-ascriptionNamedDefaults** (O) — Calls through an ascribed newtype use that surface's parameter names/defaults.
 - [ ] **14-1-16-callableNewtypeNominalBoundary** (E) — Structurally equal distinct callable newtypes require the documented nominal crossing rule.
-- [ ] **14-1-17-borrowedOnceContext** (O) — Invoking an imported/borrowed once value does not arbitrarily delete its context.
+- [x] **14-1-17-borrowedOnceContext** (O, PASSING) — Invoking an imported/borrowed once value does not arbitrarily delete its context. Addition preserving SEM030 (once part).
 - [x] **14-1-18-callableExpandedParameters** (O, PASSING) — Indirect calls transport array/optional/delegate arguments in the same logical order as direct calls.
 
 ## 15. Interfaces, ascription, slot precedence, and conformance — `15-interfaces/`
@@ -645,7 +645,7 @@ Sources: [S09] — Virtual Class Dispatch, Class Conformance; [S10] — Destruct
 
 - [ ] **16-1-01-abstractBaseConcreteOverride** (O) — A concrete derived class supplies an abstract slot and dispatches through a base reference.
 - [ ] **16-1-02-abstractInstantiationRejected** (E) — Reject instantiation of a class whose abstract contract remains unimplemented.
-- [ ] **16-1-03-closestVirtualImplementation** (O) — Root/middle/leaf objects choose the closest implementation through the same base call.
+- [x] **16-1-03-closestVirtualImplementation** (O, PASSING) — Root/middle/leaf objects choose the closest implementation through the same base call. Uses the current `virtual class`/`override` syntax (the old LOW030 source predated it, declaring `virtual`/`override` on methods without a `virtual class` receiver). Addition preserving LOW030 (virtual-dispatch part).
 - [ ] **16-1-04-inheritedVirtualWithoutOverride** (O) — A derived class inherits the existing implementation without inventing a new semantic target.
 - [ ] **16-1-05-overrideRequiresSlot** (E) — Override/sealed methods require an inherited virtual/abstract slot.
 - [ ] **16-1-06-sealedOverrideStopsReplacement** (E) — A later derived method cannot override a sealed slot.
