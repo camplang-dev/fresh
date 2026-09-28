@@ -6,7 +6,7 @@ Semantic-source links point to the sibling `dev/docs/` checkout when the
 repositories share a workspace. In a beta-only checkout, use the documented
 dev revision below to locate those sources.
 
-State convention: an unchecked in-scope entry with no `GAP:` note is an unimplemented skipped placeholder; a checked entry with `PASSING` is an active, verified child; an unchecked entry with `GAP:` is a documented compiler or specification gap and stays skipped. `EXCLUDED` entries are reserved but never receive suite fixtures. The phase progress ledger records migration evidence and old-fixture disposition.
+State convention: an unchecked in-scope entry with no `GAP:` note is an unimplemented skipped placeholder; a checked entry with `PASSING` is an active, verified child; an unchecked entry with `GAP:` is a documented compiler or specification gap. A `PARTIAL` entry has an active passing child but remains unchecked because its full purpose is not yet met. `EXCLUDED` entries are reserved but never receive suite fixtures. The phase progress ledger records migration evidence and old-fixture disposition.
 
 # BETA-012 — Frozen semantic golden checklist
 
@@ -14,10 +14,10 @@ This is the self-contained, ID-assigned task snapshot of the Semantic Golden Che
 
 ## Contract and numbering
 
-- 737 reserved entries: 688 original entries plus 49 narrowly scoped additions needed to replace existing fixtures faithfully. 707 are language/syntax candidates; 30 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite.
+- 741 reserved entries: 688 original entries plus 53 narrowly scoped additions needed to replace existing fixtures faithfully. 711 are language/syntax candidates; 30 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite.
 - Group/section/test identifiers are permanent, not recalculated from future document order. Append within a section; never recycle or renumber. Existing unsectioned groups use section 1. File pattern is `##-#-##-camelCaseName[.skip].camp`.
 - Initial implementation creates every in-scope entry as a skipped, code-free placeholder with `// Purpose:`, no expected output. Optional `//!expected` mode is only a hint; do not force a future project test into a single-source shape.
-- Only IDs referenced by the migration matrix may be activated in this handoff. All other placeholders remain future work. A referenced ID still requires its full purpose, then any additional facts needed to replace old rows; adjacency in this document does not authorize extra tests.
+- Only IDs referenced by the migration matrix, plus separately compiled case splits needed to fulfill those mapped purposes, may be activated in this handoff. All other placeholders remain future work. A referenced ID still requires its full purpose, then any additional facts needed to replace old rows; adjacency in this document does not authorize extra tests.
 - O = executable output and exit status; E = expected compile diagnostics; T = token text; C = minimal source-oriented CST; P/O or P/E = same evidence across files/projects; W = warning/output transcript; R = deferred runtime failure. A = excluded artifact/API evidence. No AST, semantic, lowering, metadata or WIR snapshots in this suite.
 - Named syntax-only additions in groups 20–23 may run without implementing their deferred runtime behavior. Original runtime entries in those groups stay deferred unless an explicitly mapped bounded diagnostic can be implemented without broad feature work.
 - Test purposes are specifications to implement, not support claims. Verify semantics before authoring. Do not interpret a stale accepted/rejected old fixture as normative. The conflict register at the end remains binding.
@@ -145,19 +145,23 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 
 ### 03-2. Character and text literals
 
-- [ ] **03-2-01-characterScalarInference** (O) — ASCII, BMP non-surrogate, and supplementary literals infer char, wchar, and uchar respectively.
-- [ ] **03-2-02-characterTargetWidening** (O) — A valid explicit wider character target preserves the code point.
-- [ ] **03-2-03-characterTargetFit** (E) — Non-ASCII char/achar and supplementary wchar literal targets are rejected.
+- [x] **03-2-01-characterScalarInference** (O, PASSING) — ASCII, BMP non-surrogate, and supplementary literals infer char, wchar, and uchar respectively.
+- [x] **03-2-02-characterTargetWidening** (O, PASSING) — A valid explicit wider character target preserves the code point.
+- [x] **03-2-03-characterTargetFit** (E, PASSING with 03-2-08/09) — Non-ASCII char/achar and supplementary wchar literal targets are rejected.
 - [ ] **03-2-04-invalidCharacterScalar** (E) — Empty, multiple-scalar, malformed escape, and surrogate literals fail scalar validation.
 - [x] **03-2-05-nonAsciiCharacterValue** (O, PASSING) — BMP/supplementary values retain their numeric value across compilation, independent of native character-literal spelling.
-- [ ] **03-2-06-literalTextFamilies** (O) — string/astring/wstring and compatible counted literal views preserve the documented code units and termination.
-- [ ] **03-2-07-literalStorageConstness** (E) — Literal storage cannot become a mutable character view implicitly.
+- [ ] **03-2-06-literalTextFamilies** (O; PARTIAL, GAP: astring/wstring code-unit content is not yet observed) — string/astring/wstring and compatible counted literal views preserve the documented code units and termination.
+- [x] **03-2-07-literalStorageConstness** (E, PASSING) — Literal storage cannot become a mutable character view implicitly.
+- [x] **03-2-08-characterAcharTargetFit** (E, PASSING; Phase 08 SEM018 split) — A non-ASCII character literal cannot initialize `achar`.
+- [x] **03-2-09-characterWcharTargetFit** (E, PASSING; Phase 08 SEM018 split) — A supplementary character literal cannot initialize `wchar`.
 
 ### 03-3. Constants, enums, and newtypes
 
-- [ ] **03-3-01-inlineConstantGraph** (O) — Earlier constants, casts, parentheses, and supported integer operators evaluate to the expected typed constant.
-- [ ] **03-3-02-invalidInlineInitializer** (E) — Reject ordinary runtime function calls and unsupported constant initializer/type forms.
-- [ ] **03-3-03-inlineConstantFailure** (E) — Diagnose invalid constant dependencies/cycles and arithmetic overflow where documented; do not silently emit a value.
+- [ ] **03-3-01-inlineConstantGraph** (O; PARTIAL, GAP: inline initializer cast is rejected) — Earlier constants, casts, parentheses, and supported integer operators evaluate to the expected typed constant.
+- [ ] **03-3-02-invalidInlineInitializer** (E; PARTIAL, GAP: unsupported constant type forms are not yet isolated) — Reject ordinary runtime function calls and unsupported constant initializer/type forms.
+- [x] **03-3-03-inlineConstantFailure** (E, PASSING with 03-3-10) — Diagnose invalid constant dependencies/cycles and arithmetic overflow where documented; do not silently emit a value.
+- [x] **03-3-09-inlineDivisionByZero** (E, PASSING; Phase 08 SEM036 split) — Reject division by zero in an inline initializer.
+- [x] **03-3-10-inlineArithmeticOverflow** (E, PASSING; Phase 08 SEM037 split) — Reject overflow in a typed inline integer expression.
 - [ ] **03-3-04-enumValuesAndUnderlyingType** (O) — Default uint and explicit integral underlying types preserve computed enum values.
 - [ ] **03-3-05-targetTypedEnumLookup** (O) — Unqualified enum members bind from the expected enum type; explicit qualification disambiguates.
 - [ ] **03-3-06-enumNominalBoundary** (E) — Equal underlying representation does not make distinct enum types implicitly interchangeable.
@@ -196,7 +200,7 @@ Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optio
 - [ ] **04-1-20-expandedGenericStorage** (O) — Substituting an expanded type for erased T makes T* address its whole materialized storage.
 - [ ] **04-1-21-expandedCarrierSpec** (O) — A target spec on an array decorates its carrier components, unlike a spec on pointer elements.
 - [ ] **04-1-22-arrayElementConversionNoTunnel** (E) — A permitted pointer-domain value conversion does not rewrite the element type of an array.
-- [ ] **04-1-23-terminatedVsCountedText** (O) — A counted view includes an embedded zero and suffix while a primitive string view ends at the terminator.
+- [x] **04-1-23-terminatedVsCountedText** (O, PASSING) — A counted view includes an embedded zero and suffix while a primitive string view ends at the terminator.
 - [ ] **04-1-24-arrayLiteralStorageLifetime** (E) — An array literal/view cannot escape the lifetime of its backing storage.
 - [ ] **04-1-25-allocatedArrayInitialization** (O) — Explicit initialized allocation produces the required elements; do not read unspecified uninitialized bytes.
 - [ ] **04-1-26-expandedReturnLifetime** (E) — Returning an expanded value checks the logical value's lifetime, not merely its scalar components.
@@ -409,9 +413,9 @@ Sources: [S03] in full; [S12] — Conversion Policy Tables. Each entry tests the
 
 ### 10-1. Categories and compound boundaries
 
-- [ ] **10-1-01-implicitConversion** (O) — An ordinary permitted assignment/call conversion preserves the value without a cast.
+- [x] **10-1-01-implicitConversion** (O, PASSING) — An ordinary permitted assignment/call conversion preserves the value without a cast.
 - [ ] **10-1-02-explicitConversionRequired** (E) — A documented explicit-only conversion is rejected when the cast is omitted.
-- [ ] **10-1-03-explicitConversionAccepted** (O) — The matching ordinary cast crosses that boundary correctly.
+- [x] **10-1-03-explicitConversionAccepted** (O, PASSING) — The matching ordinary cast crosses that boundary correctly.
 - [ ] **10-1-04-unsafeConversionRequired** (E) — A directly related protected-contract change cannot use only an ordinary cast.
 - [ ] **10-1-05-unsafeConversionAccepted** (O) — Explicit unsafe syntax permits the documented related conversion on valid storage.
 - [ ] **10-1-06-rawFenceRequired** (E) — An unrelated pointer-family conversion is rejected even with a direct unsafe cast where a fence is required.
@@ -665,7 +669,7 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 - [ ] **17-1-02-constructorMissingArgument** (E) — Missing required arguments are diagnosed before allocation/lowering.
 - [ ] **17-1-03-lifecycleDeclarationPlacement** (E) — Reject out-of-scope lifecycle declarations and unsupported ordinary callable ascription.
 - [ ] **17-1-04-destructorReturnRejected** (E) — Destructors cannot return values.
-- [ ] **17-1-05-generatedDefaultConstruction** (O) — Permitted default construction initializes source fields and needed interface/virtual state.
+- [ ] **17-1-05-generatedDefaultConstruction** (O; PARTIAL, GAP: generated class field default read through an interface returned an uninitialized value) — Permitted default construction initializes source fields and needed interface/virtual state.
 - [ ] **17-1-06-structDefiniteAssignment** (E) — Every required struct field must be initialized before constructor completion.
 - [ ] **17-1-07-fixedStructNoCopy** (E) — A fixed struct cannot gain implicit value copying or by-value transport.
 - [ ] **17-1-08-copyableStructFieldRestriction** (E) — An ordinary copyable struct cannot contain a direct class/fixed-struct field.
@@ -680,7 +684,7 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 - [ ] **17-1-17-noncopyableFinalDestination** (O) — A fixed/non-copyable object is initialized in final storage without an intermediate copy.
 - [ ] **17-1-18-newAllocationSequence** (O) — A logging allocator and constructor distinguish allocation/default initialization from user construction.
 - [ ] **17-1-19-constructorFailureRelease** (O) — A failing constructor releases only initialized/owned resources and does not return a usable object.
-- [ ] **17-1-20-ordinaryDeleteOrder** (O) — Destruction precedes exactly one deallocation through the matching owner path.
+- [x] **17-1-20-ordinaryDeleteOrder** (O, PASSING) — Destruction precedes exactly one deallocation through the matching owner path.
 - [ ] **17-1-21-nullDeleteNoop** (O) — Null pointer deletion calls neither destructor nor free.
 - [ ] **17-1-22-arrayDeleteOwnership** (O) — Array deletion frees the backing allocation once, independently of copied borrowed views.
 - [ ] **17-1-23-withinExpressionContext** (O) — An explicit within expression selects the allocator for its wrapped operation.
@@ -1016,7 +1020,7 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 - [x] **24-7-02-executableEntrySignature** (E, PASSING) — An exported executable entry with a void result is rejected without depending on a beta status enum. Addition preserving ERR006.
 - [ ] **24-7-03-logRecordOrdering** (O) — Distinct intrinsic log records preserve call order before an observable nonzero result. Addition preserving RUN002.
 - [x] **24-7-04-logScalarRendering** (O, PASSING) — Declared boolean, signed, unsigned, and hexadecimal intrinsics render representative values canonically. Addition preserving SEM038,LOW023,LOW025.
-- [ ] **24-7-05-logTextRendering** (O) — String and counted UTF-8 intrinsic calls render their respective inputs and preserve record boundaries. Addition preserving RUN003,LOW022,LOW024,LOW029.
+- [x] **24-7-05-logTextRendering** (O, PASSING) — String and counted UTF-8 intrinsic calls render their respective inputs and preserve record boundaries. Addition preserving RUN003,LOW022,LOW024,LOW029.
 - [ ] **24-7-06-logDeclarationRejected** (E) — An extern matching a reserved log symbol but declaring an invalid signature is rejected. Addition preserving SEM039.
 - [ ] **24-7-07-logSymbolMatching** (O) — Explicit symbol aliases bind intrinsics while nonmatching symbols remain ordinary functions. Addition preserving SEM040,SEM063.
 - [ ] **24-7-08-externWrapperCall** (O) — A generic wrapper calls a named native function with correct argument/result transport; use real explicit provider inputs. Addition preserving RUN006.
