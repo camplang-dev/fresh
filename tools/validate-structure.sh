@@ -197,6 +197,24 @@ if [ -d "$golden_dir" ]; then
 			exit 1
 		fi
 	done < <(rg --files --glob '*.campbuild' "$golden_dir")
+	# Existing generic transcripts are grandfathered only until their own
+	# diagnostics are migrated. New error goldens must assert a useful cause
+	# and a precise source span, never the fallback SEMANTIC_INVALID code.
+	while IFS= read -r expected_path; do
+		case "${expected_path##*/}" in
+			02-2-04-unknownRequirementFlag.expected.txt|\
+			03-3-02-invalidInlineInitializer.expected.txt|\
+			03-3-03-inlineConstantFailure.expected.txt|\
+			03-3-09-inlineDivisionByZero.expected.txt|\
+			03-3-10-inlineArithmeticOverflow.expected.txt|\
+			05-1-05-missingRequiredArgument.expected.txt|\
+			17-2-05-storageModifierPlacement.expected.txt) ;;
+			*)
+				echo "STRUCT116 generic-semantic-golden ${expected_path#$repo_root/}" >&2
+				exit 1
+				;;
+		esac
+	done < <(rg -l -F '[SEMANTIC_INVALID]' --glob '*.expected.txt' "$golden_dir" || true)
 fi
 
 echo "structure validation: passed"

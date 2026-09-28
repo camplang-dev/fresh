@@ -749,6 +749,67 @@ bool collectCompilationSymbolDiagnostics(
 	return true;
 }
 
+// The declaration index retains tentative name collisions for lifecycle
+// spelling, explicit overloads, and receiver-qualified static extensions;
+// those are not duplicate source declarations.
+bool compilationSymbolIsDestructor(
+	SymbolDescriptor symbol,
+	SymbolIndexInput[] inputs)
+{
+	if (symbol.kind != SymbolKind.MEMBER || symbol.nameSpan.start == 0)
+		return false;
+	for (uint inputIndex = 0; inputIndex < inputs.length; inputIndex++)
+	{
+		if (inputs[inputIndex].document != symbol.document)
+			continue;
+		fixed char[1] preceding = default;
+		uint required = 0;
+		return inputs[inputIndex].tree.copySource(
+			{ symbol.nameSpan.start - 1, 1 }, preceding[..], out required) == OK
+			&& preceding[0] == '~';
+	}
+	return false;
+}
+
+bool compilationDuplicateIsLifecyclePair(
+	SymbolIndex* symbols,
+	SymbolDiagnostic diagnostic,
+	SymbolIndexInput[] inputs)
+{
+	if ((uint)diagnostic.symbol == 0 || (uint)diagnostic.relatedSymbol == 0)
+		return false;
+	SymbolDescriptor first = symbols.getSymbol((uint)diagnostic.symbol - 1);
+	SymbolDescriptor second = symbols.getSymbol((uint)diagnostic.relatedSymbol - 1);
+	return first.kind == SymbolKind.MEMBER && second.kind == SymbolKind.MEMBER
+		&& first.owner == second.owner
+		&& compilationSymbolIsDestructor(first, inputs)
+			!= compilationSymbolIsDestructor(second, inputs);
+}
+
+bool compilationDuplicateIsDistinctStaticExtension(
+	SymbolIndex* symbols,
+	SymbolDiagnostic diagnostic)
+{
+	if ((uint)diagnostic.symbol == 0 || (uint)diagnostic.relatedSymbol == 0)
+		return false;
+	SymbolDescriptor first = symbols.getSymbol((uint)diagnostic.symbol - 1);
+	SymbolDescriptor second = symbols.getSymbol((uint)diagnostic.relatedSymbol - 1);
+	return first.declarationForm == SymbolDeclarationForm.OUT_OF_SCOPE_STATIC_MEMBER
+		&& second.declarationForm == SymbolDeclarationForm.OUT_OF_SCOPE_STATIC_MEMBER
+		&& first.nativeName.compareTo(second.nativeName) != 0;
+}
+
+bool compilationDuplicateIsOverloadFamily(
+	SymbolIndex* symbols,
+	SymbolDiagnostic diagnostic)
+{
+	if ((uint)diagnostic.symbol == 0 || (uint)diagnostic.relatedSymbol == 0)
+		return false;
+	SymbolDescriptor first = symbols.getSymbol((uint)diagnostic.symbol - 1);
+	SymbolDescriptor second = symbols.getSymbol((uint)diagnostic.relatedSymbol - 1);
+	return first.kind == SymbolKind.OVERLOAD && second.kind == SymbolKind.OVERLOAD;
+}
+
 DocumentId compilationFindDocument(BuildGraph* graph, const char[] path, uint inputCount)
 {
 	for (uint raw = 1; raw <= inputCount; raw++)
@@ -1117,6 +1178,32 @@ internal CompilationResult compileProject(
 	if (!indexed.succeeded())
 		goto semanticFailed;
 	SymbolIndex* symbols = indexed.index;
+	bool duplicateDeclaration = false;
+	for (uint diagnosticIndex = 0; diagnosticIndex < symbols.getDiagnosticCount();
+		diagnosticIndex++)
+	{
+		SymbolDiagnostic diagnostic = symbols.getDiagnostic(diagnosticIndex);
+		if (diagnostic.code != SymbolDiagnosticCode.DUPLICATE_NAME
+			|| compilationDuplicateIsLifecyclePair(symbols, diagnostic,
+				compilation.inputs[..compilation.treeCount])
+			|| compilationDuplicateIsDistinctStaticExtension(symbols, diagnostic)
+			|| compilationDuplicateIsOverloadFamily(symbols, diagnostic))
+			continue;
+		duplicateDeclaration = true;
+		if (!appendCompilationDiagnostic(diagnostics,
+			SEMANTIC_DUPLICATE_DECLARATION,
+			CompilerDiagnosticMessage.DUPLICATE_DECLARATION,
+			diagnostic.location, diagnostic.related))
+		{
+			delete symbols;
+			goto resourceFailed;
+		}
+	}
+	if (duplicateDeclaration)
+	{
+		delete symbols;
+		goto failed;
+	}
 	fixed ConfigurationAtomValueInput[CONDITIONAL_SERVICE_MAX_IMPORTED_ATOMS] importedValues = default;
 	fixed SyntaxConfigurationValue[CONDITIONAL_SERVICE_MAX_VALUES] availabilityValues = default;
 	uint availabilityValueCount = 0;
@@ -1208,9 +1295,20 @@ internal CompilationResult compileProject(
 			goto resourceFailed;
 		for (uint diagnosticIndex = 0;
 			diagnosticIndex < availability.getDiagnosticCount(); diagnosticIndex++)
-			appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID,
-				CompilerDiagnosticMessage.SEMANTIC_INVALID,
-				availability.getDiagnostic(diagnosticIndex).location);
+		{
+			SemanticBodyDiagnostic diagnostic = availability.getDiagnostic(diagnosticIndex);
+			bool unguarded = diagnostic.code
+				== SemanticBodyDiagnosticCode.AVAILABILITY_UNGUARDED_USE;
+			if (unguarded)
+				appendCompilationDiagnostic(diagnostics,
+					SEMANTIC_UNAVAILABLE_REFERENCE,
+					CompilerDiagnosticMessage.UNAVAILABLE_REFERENCE,
+					diagnostic.location);
+			else
+				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID,
+					CompilerDiagnosticMessage.SEMANTIC_INVALID,
+					diagnostic.location);
+		}
 		if (availability.getDiagnosticCount() == 0)
 			appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID,
 				CompilerDiagnosticMessage.SEMANTIC_INVALID,
@@ -1278,7 +1376,7 @@ internal CompilationResult compileProject(
 			delete symbols;
 			goto resourceFailed;
 		}
-		bool unhandledThrownError = false;
+		bool reportedBodyError = false;
 		for (uint diagnosticIndex = 0; diagnosticIndex < body.getDiagnosticCount();
 			diagnosticIndex++)
 		{
@@ -1288,10 +1386,37 @@ internal CompilationResult compileProject(
 				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID,
 					CompilerDiagnosticMessage.SEMANTIC_INVALID,
 					diagnostic.location, diagnostic.related);
-				unhandledThrownError = true;
+				reportedBodyError = true;
+			}
+			else if (diagnostic.code
+				== SemanticBodyDiagnosticCode.CHARACTER_LITERAL_OUT_OF_RANGE)
+			{
+				SemanticTypeDescriptor targetType =
+					compilation.types.getType(diagnostic.destinationType);
+				bool bmp = targetType.getPrimitive() == SemanticPrimitiveKind.WCHAR;
+				if (bmp)
+					appendCompilationDiagnostic(diagnostics,
+						SEMANTIC_CHAR_LITERAL_REQUIRES_BMP,
+						CompilerDiagnosticMessage.CHAR_LITERAL_REQUIRES_BMP,
+						diagnostic.location);
+				else
+					appendCompilationDiagnostic(diagnostics,
+						SEMANTIC_CHAR_LITERAL_REQUIRES_ASCII,
+						CompilerDiagnosticMessage.CHAR_LITERAL_REQUIRES_ASCII,
+						diagnostic.location);
+				reportedBodyError = true;
+			}
+			else if (diagnostic.code
+				== SemanticBodyDiagnosticCode.MUTABLE_STRING_LITERAL_VIEW)
+			{
+				appendCompilationDiagnostic(diagnostics,
+					SEMANTIC_MUTABLE_STRING_LITERAL_VIEW,
+					CompilerDiagnosticMessage.MUTABLE_STRING_LITERAL_VIEW,
+					diagnostic.location);
+				reportedBodyError = true;
 			}
 		}
-		if (unhandledThrownError)
+		if (reportedBodyError)
 		{
 			delete body;
 			delete symbols;

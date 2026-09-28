@@ -30,6 +30,12 @@ custom facts; current beta build syntax uses `true`/`false`, not numeric
 `1`/`0`. A case that requires a specific target or target layout remains
 skipped. Give independently compiled
 cases separate permanent golden IDs rather than sibling `.campbuild` variants.
+New error goldens must assert a cause-specific, helpful diagnostic and exact
+offending-token coverage; `SEMANTIC_INVALID` is not an acceptable new expected
+result. `validate-structure.sh` enforces this, with a fixed allowlist for
+pre-existing transcripts pending diagnostic migration. Multiple related
+invalid literals may share one golden when the single source deliberately
+tests the same rule family.
 
 The module links `camp-service` as a native shared project and `camp-build`
 statically for production build-model inspection. Its harness source

@@ -114,8 +114,8 @@ Sources: [S14] — Configuration Queries; [S11] — Availability Requirements; [
 - [x] **02-2-02-conditionalAliasSyntax** (C, PASSING) — Preserve ordered target-conditioned alias alternatives and configured initializer expressions. Addition preserving SYN021.
 - [x] **02-2-03-inactiveRequirementSyntaxError** (E, PASSING) — Reject malformed requirement grammar even within unavailable declarations. Addition preserving ERR007.
 - [x] **02-2-04-unknownRequirementFlag** (E, PASSING) — Reject unknown requirement flags at their source use. Addition preserving SEM009.
-- [x] **02-2-05-conditionalDeclarationCollision** (E, PASSING) — Reject overlapping declaration variants with identical source identities. Addition preserving SYM004.
-- [ ] **02-2-06-conditionalDeclarationSelection** (O) — Execute the selected same-name declaration under distinct configurations without binding an inactive variant. Addition preserving SYM003,SYM006.
+- [x] **02-2-05-conditionalDeclarationCollision** (E, PASSING) — Reject duplicate identifiers even under mutually exclusive `requires` guards; use `configured()` for variant behavior. Addition preserving SYM004.
+- [ ] **02-2-06-conditionalDeclarationSelection** (O, RESERVED) — Former same-name declaration-selection scenario is incompatible with the duplicate-identifier rule; keep skipped pending a distinct-name rewrite.
 
 ## 03. Literals, scalar expressions, constants, and nominal values — `03-values/`
 
@@ -147,13 +147,13 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 
 - [x] **03-2-01-characterScalarInference** (O, PASSING) — ASCII, BMP non-surrogate, and supplementary literals infer char, wchar, and uchar respectively.
 - [x] **03-2-02-characterTargetWidening** (O, PASSING) — A valid explicit wider character target preserves the code point.
-- [x] **03-2-03-characterTargetFit** (E, PASSING with 03-2-08/09) — Non-ASCII char/achar and supplementary wchar literal targets are rejected.
+- [x] **03-2-03-characterTargetFit** (E, PASSING) — One golden rejects non-ASCII char/achar and supplementary wchar literal targets with three precise diagnostics.
 - [ ] **03-2-04-invalidCharacterScalar** (E) — Empty, multiple-scalar, malformed escape, and surrogate literals fail scalar validation.
 - [x] **03-2-05-nonAsciiCharacterValue** (O, PASSING) — BMP/supplementary values retain their numeric value across compilation, independent of native character-literal spelling.
 - [ ] **03-2-06-literalTextFamilies** (O; PARTIAL, GAP: astring/wstring code-unit content is not yet observed) — string/astring/wstring and compatible counted literal views preserve the documented code units and termination.
 - [x] **03-2-07-literalStorageConstness** (E, PASSING) — Literal storage cannot become a mutable character view implicitly.
-- [x] **03-2-08-characterAcharTargetFit** (E, PASSING; Phase 08 SEM018 split) — A non-ASCII character literal cannot initialize `achar`.
-- [x] **03-2-09-characterWcharTargetFit** (E, PASSING; Phase 08 SEM018 split) — A supplementary character literal cannot initialize `wchar`.
+- [ ] **03-2-08-characterAcharTargetFit** (E, RESERVED; intentionally skipped) — Covered by 03-2-03.
+- [ ] **03-2-09-characterWcharTargetFit** (E, RESERVED; intentionally skipped) — Covered by 03-2-03.
 
 ### 03-3. Constants, enums, and newtypes
 
