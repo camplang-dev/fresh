@@ -302,7 +302,7 @@ Sources: [S04] — Overload Selector Shape; [S06] — Receiver-Relative Types, S
 
 ### 06-2. Extension declaration validity
 
-- [ ] **06-2-01-extensionDeclarationPlacement** (E, SKIPPED) — Reject out-of-scope extension fields and fixed-array receiver parameter declarations. Both currently produce only SEMANTIC_INVALID; retain SYM002,SEM041 until the service has specific errors and token spans.
+- [x] **06-2-01-extensionDeclarationPlacement** (E, PASSING) — One source reports both an invalid out-of-scope instance field and a fixed-array receiver parameter with distinct messages and precise owner/type spans. Addition preserving SYM002,SEM041.
 
 ## 07. Named properties, index-aware calls, and ranges — `07-properties/`
 
