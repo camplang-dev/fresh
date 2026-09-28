@@ -191,7 +191,7 @@ Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optio
 - [ ] **04-1-11-fixedPointerDereference** (O) — Dereferencing a fixed-array pointer permits indexing, slicing, and view conversion of the storage object.
 - [ ] **04-1-12-fixedPointerNotView** (E) — Those operations cannot implicitly treat an undereferenced fixed-array pointer as an array view.
 - [ ] **04-1-13-fixedArrayInitializerRules** (E) — Reject unsupported fixed-array initialization and direct fixed-array parameter forms.
-- [ ] **04-1-14-optionalStateTransport** (O) — Empty/present optionals preserve payload and specified bit across a call and return. GAP: `.specified`/`.value` accessors and optional-to-null comparison fail shared-service semantic analysis despite compiling natively, and `empty ?? -1` compiles in-process but silently returns the zero payload instead of the fallback.
+- [ ] **04-1-14-optionalStateTransport** (O) — Empty/present optionals preserve payload and specified bit across a call and return. GAP: `.specified`/`.value` accessors fail shared-service semantic analysis despite compiling natively. No other documented syntax reads an optional's payload or specified bit; `??` is not a supported Camp operator and must not be used.
 - [ ] **04-1-15-optionalExpandedPayload** (O) — An optional whose payload needs materialized storage preserves the complete payload.
 - [ ] **04-1-16-optionalShapeConversion** (E) — A cast cannot reinterpret only the payload while losing the specified bit.
 - [ ] **04-1-17-groupedParamsTransport** (O) — A documented params/grouped value passes and returns its components in source order.
