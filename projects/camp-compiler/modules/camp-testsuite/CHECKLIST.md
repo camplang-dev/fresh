@@ -121,10 +121,10 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 
 ### 03-1. Scalars and expressions
 
-- [ ] **03-1-01-integerLiteralTargets** (O) — Literal target typing preserves signed/unsigned boundary values and fixed versus natural widths.
+- [x] **03-1-01-integerLiteralTargets** (O, PASSING) — Literal target typing preserves signed/unsigned boundary values and fixed versus natural widths.
 - [ ] **03-1-02-integerLiteralOverflow** (E) — A literal outside its target range is rejected without truncation.
-- [ ] **03-1-03-floatingExpressions** (O) — Float/double arithmetic and comparison produce discriminating values; log comparisons if no floating logging intrinsic exists.
-- [ ] **03-1-04-numericArithmetic** (O) — Runtime operands exercise unary and arithmetic operators independently of constant folding.
+- [x] **03-1-03-floatingExpressions** (O, PASSING) — Float/double arithmetic and comparison produce discriminating values; log comparisons if no floating logging intrinsic exists.
+- [x] **03-1-04-numericArithmetic** (O, PASSING) — Runtime operands exercise unary and arithmetic operators independently of constant folding.
 - [ ] **03-1-05-integerBitOperations** (O) — Bitwise operations and shifts preserve selected-width/signedness semantics.
 - [ ] **03-1-06-numericComparisons** (O) — Equality and ordering produce booleans, including a signedness-sensitive case.
 - [ ] **03-1-07-shortCircuitAnd** (O) — False left operand suppresses the right-hand side effect.
@@ -139,7 +139,7 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 - [ ] **03-1-16-typedDefaultAndNull** (O) — Destination typing selects scalar defaults, null pointers, and empty optionals correctly.
 - [ ] **03-1-17-autoInferenceIsStatic** (E) — An inferred local keeps its type and rejects a later incompatible assignment.
 - [ ] **03-1-18-boolConditionsOnly** (E) — Non-boolean integer, pointer, enum, optional, and raw-carrier conditions are rejected by the same truth-value rule.
-- [ ] **03-1-19-pointerAliasMutation** (O) — Address-of and dereference designate the same local storage before and after an ordinary write. Addition preserving SEM014.
+- [x] **03-1-19-pointerAliasMutation** (O, PASSING) — Address-of and dereference designate the same local storage before and after an ordinary write. Addition preserving SEM014.
 
 ### 03-2. Character and text literals
 
@@ -1013,7 +1013,7 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 - [ ] **24-7-01-executableEntryMissing** (E) — An executable project with no valid entry receives an entry diagnostic; a library does not require main. Addition preserving ERR003.
 - [x] **24-7-02-executableEntrySignature** (E, PASSING) — An executable entry with an unsupported result/signature is rejected without depending on a beta status enum. Addition preserving ERR004,ERR006.
 - [ ] **24-7-03-logRecordOrdering** (O) — Distinct intrinsic log records preserve call order before an observable nonzero result. Addition preserving RUN002.
-- [ ] **24-7-04-logScalarRendering** (O) — Declared boolean, signed, unsigned, and hexadecimal intrinsics render representative values canonically. Addition preserving SEM038,LOW023,LOW025.
+- [x] **24-7-04-logScalarRendering** (O, PASSING) — Declared boolean, signed, unsigned, and hexadecimal intrinsics render representative values canonically. Addition preserving SEM038,LOW023,LOW025.
 - [ ] **24-7-05-logTextRendering** (O) — String and counted UTF-8 intrinsic calls render their respective inputs and preserve record boundaries. Addition preserving RUN003,LOW022,LOW024,LOW029.
 - [ ] **24-7-06-logDeclarationRejected** (E) — An extern matching a reserved log symbol but declaring an invalid signature is rejected. Addition preserving SEM039.
 - [ ] **24-7-07-logSymbolMatching** (O) — Explicit symbol aliases bind intrinsics while nonmatching symbols remain ordinary functions. Addition preserving SEM040,SEM063.
