@@ -150,7 +150,7 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 - [x] **03-2-03-characterTargetFit** (E, PASSING) — One golden rejects non-ASCII char/achar and supplementary wchar literal targets with three precise diagnostics.
 - [ ] **03-2-04-invalidCharacterScalar** (E) — Empty, multiple-scalar, malformed escape, and surrogate literals fail scalar validation.
 - [x] **03-2-05-nonAsciiCharacterValue** (O, PASSING) — BMP/supplementary values retain their numeric value across compilation, independent of native character-literal spelling.
-- [ ] **03-2-06-literalTextFamilies** (O; PARTIAL, GAP: astring/wstring code-unit content is not yet observed) — string/astring/wstring and compatible counted literal views preserve the documented code units and termination.
+- [ ] **03-2-06-literalTextFamilies** (O; PARTIAL, GAP: astring/wstring code-unit content is not yet observed) — string/astring/wstring and compatible counted literal views preserve the documented code units and termination. Addition preserving RUN029.
 - [x] **03-2-07-literalStorageConstness** (E, PASSING) — Literal storage cannot become a mutable character view implicitly.
 - [ ] **03-2-08-characterAcharTargetFit** (E, RESERVED; intentionally skipped) — Covered by 03-2-03.
 - [ ] **03-2-09-characterWcharTargetFit** (E, RESERVED; intentionally skipped) — Covered by 03-2-03.
@@ -178,16 +178,16 @@ Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optio
 
 ### 04-1. Core contracts
 
-- [x] **04-1-01-arrayViewComponents** (O, PASSING) — elements and length describe the same backing storage; copying the view aliases elements without copying them.
-- [x] **04-1-02-arrayParameterTransport** (O, PASSING) — A passed array retains both components and modifications affect the intended backing array.
-- [x] **04-1-03-arrayReturnTransport** (O, PASSING) — Returning a valid-lived view preserves pointer, length, and contents.
+- [x] **04-1-01-arrayViewComponents** (O, PASSING) — elements and length describe the same backing storage; copying the view aliases elements without copying them. Addition preserving SEM023.
+- [x] **04-1-02-arrayParameterTransport** (O, PASSING) — A passed array retains both components and modifications affect the intended backing array. Addition preserving RUN033,SEM023.
+- [x] **04-1-03-arrayReturnTransport** (O, PASSING) — Returning a valid-lived view preserves pointer, length, and contents. Addition preserving RUN031.
 - [x] **04-1-04-arrayFieldTransport** (O, PASSING) — Store/reload a view through an aggregate field after the producing call returns.
 - [ ] **04-1-05-arrayNamedComponents** (O) — Whole-value and documented visible component named arguments map to the correct source/ABI slots.
 - [ ] **04-1-06-expandedArgumentDuplicate** (E) — Supplying a whole expanded parameter and one of its components does not bypass duplicate-slot checking.
 - [ ] **04-1-07-expandedDefaults** (O) — Omitted/default array or optional arguments initialize every component consistently.
 - [ ] **04-1-08-expandedNameCollision** (E) — User names colliding with generated length/specified/context components identify the owning source binding.
-- [ ] **04-1-09-fixedStorageIsInline** (O) — Local and field fixed arrays retain independent inline elements and known length.
-- [ ] **04-1-10-fixedArrayViewReceiver** (O) — A fixed array supplies a compatible ordinary array receiver/view without becoming a legal fixed-array parameter.
+- [ ] **04-1-09-fixedStorageIsInline** (O, PARTIAL) — Local and field fixed arrays retain independent inline elements and known length. GAP: fixed-array struct fields report `.length` as 0 and their element storage/addressing fails or crashes in shared-service semantic analysis; only bare local fixed arrays are verified. Addition preserving SEM023.
+- [x] **04-1-10-fixedArrayViewReceiver** (O, PASSING) — A fixed array supplies a compatible ordinary array receiver/view without becoming a legal fixed-array parameter. Addition preserving RUN026.
 - [ ] **04-1-11-fixedPointerDereference** (O) — Dereferencing a fixed-array pointer permits indexing, slicing, and view conversion of the storage object.
 - [ ] **04-1-12-fixedPointerNotView** (E) — Those operations cannot implicitly treat an undereferenced fixed-array pointer as an array view.
 - [ ] **04-1-13-fixedArrayInitializerRules** (E) — Reject unsupported fixed-array initialization and direct fixed-array parameter forms.
@@ -200,7 +200,7 @@ Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optio
 - [ ] **04-1-20-expandedGenericStorage** (O) — Substituting an expanded type for erased T makes T* address its whole materialized storage.
 - [ ] **04-1-21-expandedCarrierSpec** (O) — A target spec on an array decorates its carrier components, unlike a spec on pointer elements.
 - [ ] **04-1-22-arrayElementConversionNoTunnel** (E) — A permitted pointer-domain value conversion does not rewrite the element type of an array.
-- [x] **04-1-23-terminatedVsCountedText** (O, PASSING) — A counted view includes an embedded zero and suffix while a primitive string view ends at the terminator.
+- [x] **04-1-23-terminatedVsCountedText** (O, PASSING) — A counted view includes an embedded zero and suffix while a primitive string view ends at the terminator. Addition preserving SEM034.
 - [ ] **04-1-24-arrayLiteralStorageLifetime** (E) — An array literal/view cannot escape the lifetime of its backing storage.
 - [ ] **04-1-25-allocatedArrayInitialization** (O) — Explicit initialized allocation produces the required elements; do not read unspecified uninitialized bytes.
 - [ ] **04-1-26-expandedReturnLifetime** (E) — Returning an expanded value checks the logical value's lifetime, not merely its scalar components.
@@ -250,7 +250,7 @@ Sources: [S02] — Source/ABI Surface, Thrown Slots, Expanded Returns; [S07] —
 
 ### 05-3. out and discard
 
-- [ ] **05-3-01-explicitOutStorage** (O) — Calls write caller-provided out storage with the declared converted value.
+- [x] **05-3-01-explicitOutStorage** (O, PASSING) — Calls write caller-provided out storage with the declared converted value. Addition preserving RUN033.
 - [ ] **05-3-02-outDeclarationBinding** (O) — Omitted trailing out slots synthesize storage for an immediate declaration result.
 - [ ] **05-3-03-outDeconstructionBinding** (O) — Deconstruction binds multiple results in declared order.
 - [ ] **05-3-04-outImmediateComponent** (O) — Supported immediate member/component selection reads the corresponding synthesized result.
@@ -280,7 +280,7 @@ Sources: [S04] — Overload Selector Shape; [S06] — Receiver-Relative Types, S
 - [ ] **06-1-09-receiverValueAndPointer** (O) — Receiver calls on documented value/pointer shapes reach the same intended member without changing storage identity.
 - [ ] **06-1-10-getterImplicitConstThis** (O) — A getter-named method without explicit this is callable on a const receiver.
 - [ ] **06-1-11-constReceiverMutation** (E) — An implicit/explicit const receiver cannot mutate receiver storage.
-- [ ] **06-1-12-extensionReceiverFamilies** (O) — Out-of-scope receiver methods bind on representative primitive, array, and callable receiver forms; split fixtures if their lowering paths differ.
+- [ ] **06-1-12-extensionReceiverFamilies** (O, PARTIAL) — Out-of-scope receiver methods bind on representative primitive, array, and callable receiver forms; split fixtures if their lowering paths differ. Covers primitive (astring range view) and array receivers; a callable receiver is deferred to Phase 11 (SEM045). GAP: converting a `string`-typed value (parameter, return, or local initializer, as opposed to a literal or an in-place range/index result) to `const char[]` fails shared-service semantic analysis outright, though the native backend lowers it correctly; LOW028/LOW029/RUN028 remain deferred pending this. Addition preserving LOW028.
 - [ ] **06-1-13-genericExtensionInference** (O) — Receiver type supplies generic inference before argument/result substitution.
 - [ ] **06-1-14-extensionNamespaceLookup** (P/O) — Extension visibility follows the declaring namespace/import and owner identity across files.
 - [ ] **06-1-15-extensionCollision** (E) — Receiver-based symbol naming obeys ordinary collision rules; no alternative name is silently invented.
@@ -320,13 +320,13 @@ Sources: [S14] — Property Accessor Binding, Property Assignment, Index-Aware/R
 - [ ] **07-1-08-setterConcreteOverload** (O) — Concrete accessor names accept target-typed values that cannot select a family.
 - [ ] **07-1-09-invalidAccessorShape** (E) — A void getter or incompatible setter fails the source accessor contract.
 - [ ] **07-1-10-accessorContractForwarding** (O) — A named accessor forwards relevant within/out/thrown slots through the normal callable rules.
-- [ ] **07-1-11-indexFromEnd** (O) — @index lowers ^n using the receiver length and passes the resulting index.
+- [x] **07-1-11-indexFromEnd** (O, PASSING) — @index lowers ^n using the receiver length and passes the resulting index. Addition preserving RUN025,RUN029.
 - [ ] **07-1-12-indexLengthSources** (O) — Fixed length, length field, Length property, and getLength method each supply the documented length surface.
 - [ ] **07-1-13-indexMissingLength** (E) — From-end use without accessible length is diagnosed at the source syntax.
 - [ ] **07-1-14-indexAnnotationType** (E) — @index is rejected on a non-integral parameter.
-- [ ] **07-1-15-rangeOmittedBounds** (O) — Missing start/end and ^ endpoints produce the intended start/count.
-- [ ] **07-1-16-rangeClamping** (O) — Boundaries clamp to [0,length] before count computation.
-- [ ] **07-1-17-reversedRangeIsEmpty** (O) — End-before-start produces zero count instead of unsigned wraparound.
+- [x] **07-1-15-rangeOmittedBounds** (O, PASSING) — Missing start/end and ^ endpoints produce the intended start/count. Addition preserving LOW027,RUN026.
+- [x] **07-1-16-rangeClamping** (O, PASSING) — Boundaries clamp to [0,length] before count computation. Addition preserving LOW027,RUN025,RUN029.
+- [x] **07-1-17-reversedRangeIsEmpty** (O, PASSING) — End-before-start produces zero count instead of unsigned wraparound. Addition preserving RUN025.
 - [ ] **07-1-18-rangePairIsNotBoundary** (O) — Direct index,count arguments remain distinct from boundary-range syntax.
 - [ ] **07-1-19-rangeDefaultCount** (O) — The paired count's from-end default is applied relative to the same receiver length.
 - [ ] **07-1-20-rangeDeclarationRejected** (E) — Reject missing/non-integral count partners and unsupported from-end defaults.
@@ -556,7 +556,7 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 - [ ] **13-1-26-vtableDoesNotSupplyStride** (E) — Interface dispatch capability cannot substitute for sizeof during array addressing.
 - [ ] **13-1-27-genericInterfaceLifecycle** (O) — Generic construction/destruction uses explicit interface lifecycle capabilities and the matching allocator path.
 - [ ] **13-1-28-missingGenericLifecycle** (E) — No assumed constructor/destructor/default-fill behavior is invented for an erased type.
-- [ ] **13-1-29-materializedGenericReturn** (O) — Returning an expanded T preserves every component and valid result lifetime through caller storage.
+- [x] **13-1-29-materializedGenericReturn** (O, PASSING) — Returning an expanded T preserves every component and valid result lifetime through caller storage. Addition preserving RUN031.
 - [ ] **13-1-30-genericReturnSlotOrdering** (O) — Result storage, ordinary arguments, within, size, and vtable slots arrive at the correct logical positions.
 - [ ] **13-1-31-genericStaticLookup** (O) — Constructed owner/type arguments determine the intended static member.
 - [ ] **13-1-32-genericStaticInferenceFailure** (E) — Out-of-scope static access cannot borrow unrelated ambient type parameters.
@@ -1020,7 +1020,7 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 - [x] **24-7-02-executableEntrySignature** (E, PASSING) — An exported executable entry with a void result is rejected without depending on a beta status enum. Addition preserving ERR006.
 - [ ] **24-7-03-logRecordOrdering** (O) — Distinct intrinsic log records preserve call order before an observable nonzero result. Addition preserving RUN002.
 - [x] **24-7-04-logScalarRendering** (O, PASSING) — Declared boolean, signed, unsigned, and hexadecimal intrinsics render representative values canonically. Addition preserving SEM038,LOW023,LOW025.
-- [x] **24-7-05-logTextRendering** (O, PASSING) — String and counted UTF-8 intrinsic calls render their respective inputs and preserve record boundaries. Addition preserving RUN003,LOW022,LOW024,LOW029.
+- [x] **24-7-05-logTextRendering** (O, PASSING) — String and counted UTF-8 intrinsic calls render their respective inputs and preserve record boundaries. Addition preserving RUN003,LOW022,LOW024. Corrected: LOW029 was listed here in error; this fixture only passes string literals to the `const char[]` extern parameter, not a `string`-typed variable, so it does not preserve LOW029's claim. See Phase 10 notes.
 - [ ] **24-7-06-logDeclarationRejected** (E) — An extern matching a reserved log symbol but declaring an invalid signature is rejected. Addition preserving SEM039.
 - [ ] **24-7-07-logSymbolMatching** (O) — Explicit symbol aliases bind intrinsics while nonmatching symbols remain ordinary functions. Addition preserving SEM040,SEM063.
 - [ ] **24-7-08-externWrapperCall** (O) — A generic wrapper calls a named native function with correct argument/result transport; use real explicit provider inputs. Addition preserving RUN006.
