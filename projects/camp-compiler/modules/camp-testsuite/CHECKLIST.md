@@ -62,17 +62,17 @@ Sources: [S01] — Source Files, Prelude, Namespace Context, Analysis Scopes, De
 
 ### 01-3. Lexical coverage additions
 
-- [ ] **01-3-01-lexicalTrivia** (T) — Preserve whitespace, line/block/doc comments, and trailing trivia as distinct lexical items. Addition preserving SYN001,SYN003.
-- [ ] **01-3-02-lexicalKeywordsAndMarkers** (T) — Distinguish keywords, identifiers, attribute markers, and punctuation without requiring valid declarations. Addition preserving SYN004,SYN010.
-- [ ] **01-3-03-lexicalLiteralForms** (T) — Preserve numeric, escaped, raw-string, and character token spellings and boundaries. Addition preserving SYN009,SYN010.
-- [ ] **01-3-04-lexicalUnterminatedRecovery** (T) — Keep unterminated literal tokens and recoverable following source visible without inventing successful compilation. Addition preserving SYN011.
-- [ ] **01-3-05-lexicalUtf8Spans** (T) — Preserve multibyte character/string token text; assert byte spans through minimal CST only where needed. Addition preserving SYN022.
+- [x] **01-3-01-lexicalTrivia** (T, PASSING) — Preserve whitespace, line/block/doc comments, and trailing trivia as distinct lexical items. Addition preserving SYN001,SYN003.
+- [x] **01-3-02-lexicalKeywordsAndMarkers** (T, PASSING) — Distinguish keywords, identifiers, attribute markers, and punctuation without requiring valid declarations. Addition preserving SYN004,SYN010.
+- [x] **01-3-03-lexicalLiteralForms** (T, PASSING) — Preserve numeric, escaped, raw-string, and character token spellings and boundaries. Addition preserving SYN009,SYN010.
+- [x] **01-3-04-lexicalUnterminatedRecovery** (T, PASSING) — Keep unterminated literal tokens and recoverable following source visible without inventing successful compilation. Addition preserving SYN011.
+- [x] **01-3-05-lexicalUtf8Spans** (T, PASSING) — Preserve multibyte character/string token text; assert byte spans through minimal CST only where needed. Addition preserving SYN022.
 - [ ] **01-3-06-inactiveLexicalSource** (T) — Tokenize unavailable source without erasing malformed punctuation from the lexical stream. Addition preserving SYN020.
 
 ### 01-4. Grammar and recovery additions
 
 - [ ] **01-4-01-declarationGrammar** (C) — Preserve namespace, alias, enum, newtype, projection, attribute, and aggregate declaration boundaries. Addition preserving SYN002,SYN012.
-- [ ] **01-4-02-typeParameterGrammar** (C) — Preserve type wrappers and parameter modifiers, including receiver and capability argument syntax. Addition preserving SYN013.
+- [x] **01-4-02-typeParameterGrammar** (C, PASSING) — Preserve type wrappers and parameter modifiers, including receiver and capability argument syntax. Addition preserving SYN013.
 - [ ] **01-4-03-statementGrammar** (C) — Preserve ordinary statement nesting, labels, blocks, loops, and jump syntax without requiring execution. Addition preserving SYN014.
 - [ ] **01-4-04-expressionGrammar** (C) — Preserve precedence, postfix access, named/output arguments, initializer and cast expression boundaries. Addition preserving SYN015.
 - [ ] **01-4-05-recoveryGrammar** (C) — Recover malformed declarations, functions, and expressions while retaining subsequent syntax boundaries. Addition preserving SYN007,SYN016.
@@ -147,7 +147,7 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 - [ ] **03-2-02-characterTargetWidening** (O) — A valid explicit wider character target preserves the code point.
 - [ ] **03-2-03-characterTargetFit** (E) — Non-ASCII char/achar and supplementary wchar literal targets are rejected.
 - [ ] **03-2-04-invalidCharacterScalar** (E) — Empty, multiple-scalar, malformed escape, and surrogate literals fail scalar validation.
-- [ ] **03-2-05-nonAsciiCharacterValue** (O) — BMP/supplementary values retain their numeric value across compilation, independent of native character-literal spelling.
+- [x] **03-2-05-nonAsciiCharacterValue** (O, PASSING) — BMP/supplementary values retain their numeric value across compilation, independent of native character-literal spelling.
 - [ ] **03-2-06-literalTextFamilies** (O) — string/astring/wstring and compatible counted literal views preserve the documented code units and termination.
 - [ ] **03-2-07-literalStorageConstness** (E) — Literal storage cannot become a mutable character view implicitly.
 
@@ -164,7 +164,7 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 
 ### 03-4. Lexical rejection additions
 
-- [ ] **03-4-01-malformedNumericLiteral** (E) — Reject malformed hexadecimal spelling as a lexical error, not a numeric range error. Addition preserving ERR009.
+- [x] **03-4-01-malformedNumericLiteral** (E, PASSING) — Reject malformed hexadecimal spelling as a lexical error, not a numeric range error. Addition preserving ERR009.
 
 ## 04. Arrays, optionals, grouped values, and expanded storage — `04-storage/`
 
@@ -370,7 +370,7 @@ Sources: [S14] — every Interpolated Strings subsection; [S05] — Prepared/Exp
 
 ### 09-1. Core contracts
 
-- [ ] **09-1-01-interpolationLexicalBoundaries** (T) — Adjacent dollar/quote, escapes, doubled braces, and balanced nested hole tokens preserve segment boundaries.
+- [x] **09-1-01-interpolationLexicalBoundaries** (T, PASSING) — Adjacent dollar/quote, escapes, doubled braces, and balanced nested hole tokens preserve segment boundaries.
 - [ ] **09-1-02-interpolationMalformedHole** (E) — Empty/trivia-only holes, unmatched braces, unterminated forms, and physical newlines are rejected.
 - [ ] **09-1-03-interpolationNoFormatSuffix** (E) — C#-style format/alignment suffixes do not gain undocumented syntax.
 - [ ] **09-1-04-constantTextInterpolation** (O) — Text/character/inline-string holes fold to literal-equivalent text and target behavior.
@@ -975,8 +975,8 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 
 - [ ] **24-4-01-unknownNameRange** (E) — An unknown reference identifies the relevant source name with the documented diagnostic family.
 - [ ] **24-4-02-invalidMemberRange** (E) — A missing member or selected overload identifies the member/call surface rather than an unrelated enclosing declaration.
-- [ ] **24-4-03-missingTokenRecovery** (E) — A missing delimiter reports its insertion boundary and preserves useful following diagnostics.
-- [ ] **24-4-04-malformedDeclarationRecovery** (E) — Recovery reaches an independent subsequent declaration without cascading fabricated errors.
+- [x] **24-4-03-missingTokenRecovery** (E, PASSING) — A missing delimiter reports its insertion boundary and preserves useful following diagnostics.
+- [x] **24-4-04-malformedDeclarationRecovery** (E, PASSING) — Recovery reaches an independent subsequent declaration without cascading fabricated errors.
 - [ ] **24-4-05-primaryErrorSuppression** (E) — A failed binding does not produce misleading downstream conversion or lowering errors.
 - [ ] **24-4-06-expandedSourceRange** (E) — A failure in generated expansion points back to the authored declaration or expression.
 - [ ] **24-4-07-warningDoesNotFailProgram** (W) — A documented warning is emitted while the valid executable retains its normal behavior.
