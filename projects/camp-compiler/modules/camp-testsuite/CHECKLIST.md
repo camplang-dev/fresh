@@ -631,7 +631,7 @@ Sources: [S09] in full; [S04] — Callable Compatibility; [S07] — Callable Asc
 - [ ] **15-1-25-inheritedClassInterface** (O) — A derived class reuses its base-owned implementation and slot storage.
 - [ ] **15-1-26-classAndVirtualInterface** (O) — A class participating in both systems dispatches through the correct independent interface and virtual contracts.
 - [x] **15-1-27-interfaceConstructor** (O, PASSING) — Construction through a valid struct/sealed-class interface contract initializes the concrete value.
-- [ ] **15-1-28-openClassConstructorInterface** (E) — A constructor-bearing interface rejects a non-sealed class implementer.
+- [x] **15-1-28-openClassConstructorInterface** (E, PASSING) — A constructor-bearing interface rejects a non-sealed class implementer. New `UNSEALED_INTERFACE_CONSTRUCTOR` semantic diagnostic; retires SEM072.
 - [ ] **15-1-29-interfaceDestructorContract** (E) — Parameterless and within destructor slots are exact, distinct contracts.
 - [ ] **15-1-30-interfaceLifecycleInitializer** (E) — Constructors/destructors cannot use ordinary default/optional vtable initializers.
 - [x] **15-1-31-interfaceDestroyRetainedOwner** (O, PASSING) — Interface destruction of a retained-allocator class runs its destructor and frees the complete object with the retained allocator. Addition preserving EXP017.
@@ -780,7 +780,7 @@ Sources: [S01] — Flow Analysis; [S14] — Conditions, Discard, Labels/Goto; [S
 - [ ] **19-1-24-errorPropagation** (O) — An uncaught compatible error passes through a caller's thrown channel.
 - [x] **19-1-25-unhandledErrorRejected** (E, PASSING) — A throwing call with no catch or compatible propagation destination is rejected. Addition preserving SEM004.
 - [ ] **19-1-26-thrownTypeMismatch** (E) — Incompatible error types do not become ordinary covariant output conversions.
-- [ ] **19-1-27-statusReturnErrorForm** (O) — thrown(E) returns status and fills out success results through the documented source handling path.
+- [x] **19-1-27-statusReturnErrorForm** (O, RETIRED) — Retired per user direction; the status-write and success-default facts it restated are already the combined scope of 19-1-21-throwWritesError and 19-1-22-successDefaultsError.
 - [ ] **19-1-28-implicitErrorSlotName** (O) — The documented implicit error name and explicit names bind consistently after expansion.
 
 ### 19-2. Local assignment diagnostics
