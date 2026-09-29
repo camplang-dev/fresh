@@ -554,7 +554,7 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 - [x] **13-1-24-storedVtableCapability** (O, PASSING) — An instance method dispatches after construction using the retained capability.
 - [ ] **13-1-25-invalidVtableRequest** (E) — Reject non-interface targets, nonimplementing concrete types, and insufficient generic implements constraints.
 - [ ] **13-1-26-vtableDoesNotSupplyStride** (E) — Interface dispatch capability cannot substitute for sizeof during array addressing.
-- [ ] **13-1-27-genericInterfaceLifecycle** (O) — Generic construction/destruction uses explicit interface lifecycle capabilities and the matching allocator path.
+- [x] **13-1-27-genericInterfaceLifecycle** (O, PASSING) — Generic construction/destruction uses explicit interface lifecycle capabilities and the matching allocator path. Addition preserving EXP002,EXP016.
 - [ ] **13-1-28-missingGenericLifecycle** (E) — No assumed constructor/destructor/default-fill behavior is invented for an erased type.
 - [x] **13-1-29-materializedGenericReturn** (O, PASSING) — Returning an expanded T preserves every component and valid result lifetime through caller storage. Addition preserving RUN031.
 - [ ] **13-1-30-genericReturnSlotOrdering** (O) — Result storage, ordinary arguments, within, size, and vtable slots arrive at the correct logical positions.
@@ -612,7 +612,7 @@ Sources: [S09] in full; [S04] — Callable Compatibility; [S07] — Callable Asc
 - [ ] **15-1-07-interfaceReceiverMismatch** (E) — A receiver incompatible with the slot's constness or instance contract cannot implement it.
 - [ ] **15-1-08-interfaceReturnMismatch** (E) — An incompatible logical return cannot satisfy the interface slot.
 - [ ] **15-1-09-interfaceOutputMismatch** (E) — Missing or incompatible out/result slots cannot satisfy the interface signature.
-- [ ] **15-1-10-interfaceErrorMismatch** (E) — A different thrown contract cannot silently satisfy the interface slot.
+- [x] **15-1-10-interfaceErrorMismatch** (E, PASSING) — A different thrown contract cannot silently satisfy the interface slot. Addition preserving SEM005.
 - [ ] **15-1-11-interfaceAllocatorMismatch** (E) — Missing or incompatible within parameters cannot satisfy a requiring slot.
 - [ ] **15-1-12-interfaceLifetimeMismatch** (E) — Conformance cannot weaken the slot's parameter/result lifetime guarantees.
 - [ ] **15-1-13-interfaceCallSpecMismatch** (E) — A target/calling-convention mismatch is rejected rather than hidden in a dispatch thunk.
@@ -629,12 +629,12 @@ Sources: [S09] in full; [S04] — Callable Compatibility; [S07] — Callable Asc
 - [x] **15-1-24-structInterfaceMutation** (O, PASSING) — An interface thunk recovers and mutates original addressable struct storage.
 - [ ] **15-1-25-inheritedClassInterface** (O) — A derived class reuses its base-owned implementation and slot storage.
 - [ ] **15-1-26-classAndVirtualInterface** (O) — A class participating in both systems dispatches through the correct independent interface and virtual contracts.
-- [ ] **15-1-27-interfaceConstructor** (O) — Construction through a valid struct/sealed-class interface contract initializes the concrete value.
+- [x] **15-1-27-interfaceConstructor** (O, PASSING) — Construction through a valid struct/sealed-class interface contract initializes the concrete value.
 - [ ] **15-1-28-openClassConstructorInterface** (E) — A constructor-bearing interface rejects a non-sealed class implementer.
 - [ ] **15-1-29-interfaceDestructorContract** (E) — Parameterless and within destructor slots are exact, distinct contracts.
 - [ ] **15-1-30-interfaceLifecycleInitializer** (E) — Constructors/destructors cannot use ordinary default/optional vtable initializers.
-- [ ] **15-1-31-interfaceDestroyRetainedOwner** (O) — Interface destruction of a retained-allocator class runs its destructor and frees the complete object with the retained allocator.
-- [ ] **15-1-32-interfaceDestroyExplicitOwner** (O) — An ordinary explicit-within lifecycle receives the caller's allocator and matches the declared interface contract.
+- [x] **15-1-31-interfaceDestroyRetainedOwner** (O, PASSING) — Interface destruction of a retained-allocator class runs its destructor and frees the complete object with the retained allocator. Addition preserving EXP017.
+- [x] **15-1-32-interfaceDestroyExplicitOwner** (O, PASSING) — An ordinary explicit-within lifecycle receives the caller's allocator and matches the declared interface contract. Addition preserving EXP018.
 - [ ] **15-1-33-externInterfaceBoundary** (E) — Interface participation cannot invent Camp fields/lifecycle for an extern class lacking a supporting extern surface.
 
 ## 16. Abstract and virtual class hierarchies — `16-hierarchies/`
@@ -674,7 +674,7 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 - [ ] **17-1-07-fixedStructNoCopy** (E) — A fixed struct cannot gain implicit value copying or by-value transport.
 - [ ] **17-1-08-copyableStructFieldRestriction** (E) — An ordinary copyable struct cannot contain a direct class/fixed-struct field.
 - [ ] **17-1-09-selectedConstructionNoAllocation** (O) — Constructing into a declared/assigned destination uses that storage without allocator traffic.
-- [ ] **17-1-10-stackallocInstanceDelete** (O) — Deletion runs the stack-allocated instance's destructor without freeing stack storage.
+- [x] **17-1-10-stackallocInstanceDelete** (O, PASSING) — Deletion runs the stack-allocated instance's destructor without freeing stack storage.
 - [ ] **17-1-11-stackallocArrayStorage** (O) — Dynamic stack array accesses preserve length and neighboring sentinels.
 - [ ] **17-1-12-positionalInitializerOrder** (O) — Positional entries follow declaration order and omitted fields receive their permitted defaults.
 - [ ] **17-1-13-namedInitializerMapping** (O) — Named entries select the intended fields regardless of declaration position.
@@ -682,7 +682,7 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 - [ ] **17-1-15-trailingInitializerOrder** (O) — Constructor arguments run once, construction completes once, then initializer writes occur in source order.
 - [ ] **17-1-16-initializerSetterCall** (O) — Property/indexed targets invoke their setter; expanded components remain part of the one constructed value.
 - [ ] **17-1-17-noncopyableFinalDestination** (O) — A fixed/non-copyable object is initialized in final storage without an intermediate copy.
-- [ ] **17-1-18-newAllocationSequence** (O) — A logging allocator and constructor distinguish allocation/default initialization from user construction.
+- [x] **17-1-18-newAllocationSequence** (O, PASSING) — A logging allocator and constructor distinguish allocation/default initialization from user construction.
 - [ ] **17-1-19-constructorFailureRelease** (O) — A failing constructor releases only initialized/owned resources and does not return a usable object.
 - [x] **17-1-20-ordinaryDeleteOrder** (O, PASSING) — Destruction precedes exactly one deallocation through the matching owner path.
 - [ ] **17-1-21-nullDeleteNoop** (O) — Null pointer deletion calls neither destructor nor free.
@@ -693,8 +693,8 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 - [ ] **17-1-26-explicitWithinMissing** (E) — Explicit policy does not silently insert a fallback allocator.
 - [ ] **17-1-27-withinDefaultOptIn** (O) — Explicit within(default) selects default behavior despite an enclosing custom context.
 - [ ] **17-1-28-withinParameterRules** (E) — Reject parameter defaults and within used as a call-argument modifier.
-- [ ] **17-1-29-retainedAllocatorInitialized** (O) — this.allocator is set before the constructor body for selected, stack, and heap construction.
-- [ ] **17-1-30-retainedAllocatorDelete** (O) — Later owning destroy/delete uses the retained allocator rather than the current caller context.
+- [x] **17-1-29-retainedAllocatorInitialized** (O, PASSING) — this.allocator is set before the constructor body for selected, stack, and heap construction. Addition preserving EXP008.
+- [x] **17-1-30-retainedAllocatorDelete** (O, PASSING) — Later owning destroy/delete uses the retained allocator rather than the current caller context. Addition preserving EXP008.
 - [ ] **17-1-31-retainedDerivedAllocation** (O) — A derived class forwards the root allocator and frees the full object pointer once.
 - [ ] **17-1-32-retainedAllocatorPlacement** (E) — Reject retained declarations outside one lifecycle-root class constructor, including shadow/extern/derived cases.
 - [ ] **17-1-33-retainedAllocatorCollision** (E) — Existing allocator fields and duplicate retained parameters do not silently change generated storage.
@@ -706,10 +706,10 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 
 ### 17-2. Source helpers and allocator syntax
 
-- [ ] **17-2-01-lifecycleSourceHelpers** (O) — Source-visible generated create/destroy helpers agree with construction/deletion syntax on distinct owned instances. Addition preserving EXP012,EXP015,LOW035.
+- [x] **17-2-01-lifecycleSourceHelpers** (O, PASSING) — Source-visible generated create/destroy helpers agree with construction/deletion syntax on distinct owned instances. Addition preserving EXP012,EXP015,LOW035.
 - [x] **17-2-02-withinContextGrammar** (C, PASSING) — Distinguish within parameters, expression contexts, and block contexts in source syntax. Addition preserving SYN006.
 - [x] **17-2-03-legacyWithinArgumentRejected** (E, PASSING) — Reject passing within as a call argument and identify the supported allocator-context form. Addition preserving ERR002.
-- [ ] **17-2-04-allocationNullSkipsConstructor** (O) — A failing custom allocator prevents constructor execution and does not produce a spurious release. Addition preserving EXP008.
+- [x] **17-2-04-allocationNullSkipsConstructor** (O, PASSING) — A failing custom allocator prevents constructor execution and does not produce a spurious release. Addition preserving EXP008.
 - [x] **17-2-05-storageModifierPlacement** (E, PASSING) — Reject storage modifiers applied to declaration kinds that do not permit them. Addition preserving SEM057.
 
 ## 18. Shadow classes — `18-shadow/`
@@ -776,7 +776,7 @@ Sources: [S01] — Flow Analysis; [S14] — Conditions, Discard, Labels/Goto; [S
 - [ ] **19-1-22-successDefaultsError** (O) — Successful calls produce the default error value rather than leaving stale error state.
 - [ ] **19-1-23-directCatchArgument** (O) — Existing and call-site-declared catch targets receive the error for ordinary source inspection.
 - [ ] **19-1-24-errorPropagation** (O) — An uncaught compatible error passes through a caller's thrown channel.
-- [ ] **19-1-25-unhandledErrorRejected** (E) — A throwing call with no catch or compatible propagation destination is rejected.
+- [x] **19-1-25-unhandledErrorRejected** (E, PASSING) — A throwing call with no catch or compatible propagation destination is rejected. Addition preserving SEM004.
 - [ ] **19-1-26-thrownTypeMismatch** (E) — Incompatible error types do not become ordinary covariant output conversions.
 - [ ] **19-1-27-statusReturnErrorForm** (O) — thrown(E) returns status and fills out success results through the documented source handling path.
 - [ ] **19-1-28-implicitErrorSlotName** (O) — The documented implicit error name and explicit names bind consistently after expansion.
@@ -921,7 +921,7 @@ Sources: [S02] — iterator shape expansion; [S05] — generator lifetime facts;
 
 ### 23-2. Generated declarations and syntax
 
-- [ ] **23-2-01-iteratorGeneratedCollision** (E; DEFERRED) — An authored declaration colliding with a source-visible generated iterator helper is diagnosed. Addition preserving EXP006.
+- [x] **23-2-01-iteratorGeneratedCollision** (E, PASSING) — An authored declaration colliding with a source-visible generated iterator helper is diagnosed. Addition preserving EXP006.
 - [ ] **23-2-02-iteratorGeneratedSourceCalls** (O; DEFERRED) — Source-visible iterator state/next helpers support the documented direct and sugared calls. Addition preserving EXP003.
 - [ ] **23-2-03-iteratorGeneratedAvailability** (O; DEFERRED) — Generated iterator declarations inherit source availability for direct calls. Addition preserving EXP004.
 - [x] **23-2-04-iteratorDeclarationGrammar** (C, PASSING) — Preserve iterator type flavors and yield/yield-break syntax independently of deferred execution support. Addition preserving SYN013,SYN014.
