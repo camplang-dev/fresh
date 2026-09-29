@@ -42,7 +42,7 @@ Sources: [S01] — Source Files, Prelude, Namespace Context, Analysis Scopes, De
 - [ ] **01-1-08-importForms** (O) — Ordinary, aliased, and selective imports expose precisely their documented source names. The old SYM007 fixture was retired because it declared but never used its alias; useful alias/import resolution remains unproved and outside BETA-013.
 - [ ] **01-1-09-ambiguousImport** (E) — Conflicting imported names require disambiguation.
 - [ ] **01-1-10-forwardDeclarationLookup** (O) — A call or type reference resolves declarations collected later in the source.
-- [x] **01-1-11-duplicateDeclarations** (E, PASSING) — Duplicate source identities fail at the owning declaration rather than producing ambiguous lowering.
+- [x] **01-1-11-duplicateDeclarations** (E, PASSING) — Duplicate source identities fail at the owning declaration rather than producing ambiguous lowering. Extended with a cross-kind (class vs. function) duplicate pair, retiring SYM003's unconditional case.
 - [ ] **01-1-12-visibilityAcrossFiles** (P/O) — Internal declarations work across module files while public declarations work for the intended consumer.
 - [ ] **01-1-13-privateVisibilityBoundary** (P/E) — File-private and module-internal declarations remain inaccessible beyond their documented boundaries.
 - [ ] **01-1-14-exportProjectionSelection** (P/O) — A consumer calls only selected projected members through their projected names.
@@ -97,8 +97,8 @@ Sources: [S14] — Configuration Queries; [S11] — Availability Requirements; [
 - [ ] **02-1-10-noPostIfNegativeProof** (E) — A terminating if without else does not create the unsupported negative availability inference.
 - [ ] **02-1-11-requirementDefiniteReturn** (O) — Requirement-covered terminating branches satisfy return analysis for every available configuration.
 - [x] **02-1-12-unavailableReference** (E, PASSING) — A reference whose current context cannot prove availability is diagnosed at the use.
-- [ ] **02-1-13-inactiveNativeReference** (O) — A selected target executes the active branch without resolving/emitting the inactive foreign dependency.
-- [x] **02-1-14-conditionalAliasOrder** (O, PASSING) — Ordered matching alias cases choose the first applicable declared configuration and otherwise use the documented fallback.
+- [x] **02-1-13-inactiveNativeReference** (O, PASSING) — A selected target executes the active branch without resolving/emitting the inactive foreign dependency. Activated with a build-declared `DECLARED_FALSE` fact rather than a real platform fact; retires LOW031 (and LOW026, whose only obligation here this already satisfies).
+- [x] **02-1-14-conditionalAliasOrder** (O, PASSING) — Ordered matching alias cases choose the first applicable declared configuration and otherwise use the documented fallback. Extended with a `NativeWord` alias used as an actual parameter/return type (not just inside `sizeof`), retiring SEM059 with a build-declared `ALIAS_TRUE` fact instead of a real target fact.
 - [ ] **02-1-15-gatedSlotConformance** (O, PARTIAL) — Gated interface/virtual slots and implementations participate under the matching requirement. The active custom-fact golden covers guarded containing types, lifecycle, conversion, generic dispatch, and virtual override. GAP: individually gated interface/virtual members fail semantic binding; keep this purpose unchecked.
 - [ ] **02-1-16-implementationTooNarrow** (E) — An implementation cannot be less available than its slot or omit requirements needed by signature types.
 - [ ] **02-1-17-knownUnavailableSpecifier** (E) — Distinguish unknown specs from known specs whose requirements are unproven.
@@ -114,8 +114,8 @@ Sources: [S14] — Configuration Queries; [S11] — Availability Requirements; [
 - [x] **02-2-02-conditionalAliasSyntax** (C, PASSING) — Preserve ordered target-conditioned alias alternatives and configured initializer expressions. Addition preserving SYN021.
 - [x] **02-2-03-inactiveRequirementSyntaxError** (E, PASSING) — Reject malformed requirement grammar even within unavailable declarations. Addition preserving ERR007.
 - [x] **02-2-04-unknownRequirementFlag** (E, PASSING) — Reject unknown requirement flags at their source use. Addition preserving SEM009.
-- [x] **02-2-05-conditionalDeclarationCollision** (E, PASSING) — Reject duplicate identifiers even under mutually exclusive `requires` guards; use `configured()` for variant behavior. Addition preserving SYM004.
-- [ ] **02-2-06-conditionalDeclarationSelection** (O, RESERVED) — Former same-name declaration-selection scenario is incompatible with the duplicate-identifier rule; keep skipped pending a distinct-name rewrite.
+- [x] **02-2-05-conditionalDeclarationCollision** (E, PASSING) — Reject duplicate identifiers even under mutually exclusive `requires` guards; use `configured()` for variant behavior. Addition preserving SYM004. Extended with a cross-kind (class vs. function) guarded pair, retiring SYM003's guarded case.
+- [x] **02-2-06-conditionalDeclarationSelection** (O, PASSING) — Distinct-named declarations, including a generic overload, are selected under disjoint `requires` guards and remain independently callable. Activated with a build-declared `DECLARED_TRUE` fact rather than real Windows/non-Windows target facts, retiring SEM074 without needing two golden-target builds.
 
 ## 03. Literals, scalar expressions, constants, and nominal values — `03-values/`
 
@@ -157,7 +157,7 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 
 ### 03-3. Constants, enums, and newtypes
 
-- [x] **03-3-01-inlineConstantGraph** (O, PASSING) — Earlier constants, casts, parentheses, and supported integer operators evaluate to the expected typed constant. Implemented `(TypeName)` cast parsing/truncation in the inline constant evaluator (`camp_constant_bind.camp`), previously unsupported.
+- [x] **03-3-01-inlineConstantGraph** (O, PASSING) — Earlier constants, casts, parentheses, and supported integer operators evaluate to the expected typed constant. Implemented `(TypeName)` cast parsing/truncation in the inline constant evaluator (`camp_constant_bind.camp`), previously unsupported. Extended with `sizeof(uint)`-initialized and multiplication-dependent inline constants, retiring SEM035 without its former target-selected alias (both arms resolved to the same width, so the alias added nothing; SEM035's `02-1-19` natural-width obligation was dropped as not genuinely required).
 - [x] **03-3-02-invalidInlineInitializer** (E, PASSING) — Reject ordinary runtime function calls as an inline constant initializer. The unsupported constant *type* form (float/double) is isolated separately at `03-3-11-unsupportedConstantTypeForm`, since only one diagnostic surfaces per compile and the two forms need independent proof.
 - [x] **03-3-03-inlineConstantFailure** (E, PASSING with 03-3-10) — Diagnose invalid constant dependencies/cycles and arithmetic overflow where documented; do not silently emit a value.
 - [x] **03-3-09-inlineDivisionByZero** (E, PASSING; Phase 08 SEM036 split) — Reject division by zero in an inline initializer.
