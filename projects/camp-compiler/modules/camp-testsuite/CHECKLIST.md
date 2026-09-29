@@ -548,10 +548,10 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 - [ ] **13-1-18-genericArrayAllocationFill** (O) — Permitted allocation/default-fill/copy uses the supplied element size without overwriting adjacent storage.
 - [ ] **13-1-19-genericArrayForeachStorage** (O) — Non-generator foreach with stackalloc T produces successive values through correctly sized local storage.
 - [x] **13-1-20-sizeArgumentForwarding** (O, PASSING) — Implicit concrete sizeof and explicit forwarded sizeof give the same behavior through nested generic calls. Addition preserving LOW008, SEM001's size fact.
-- [ ] **13-1-21-storedSizeCapability** (O) — An instance method performs size-dependent work after the constructor's supplied size context has returned.
+- [x] **13-1-21-storedSizeCapability** (O, PASSING) — An instance method performs size-dependent work after the constructor's supplied size context has returned.
 - [ ] **13-1-22-concreteVtableCapability** (O) — vtableof of a valid concrete implementer dispatches through the intended interface.
-- [ ] **13-1-23-genericVtableCapability** (O) — A constrained generic call forwards the correct vtable through another helper.
-- [ ] **13-1-24-storedVtableCapability** (O) — An instance method dispatches after construction using the retained capability.
+- [x] **13-1-23-genericVtableCapability** (O, PASSING) — A constrained generic call forwards the correct vtable through another helper.
+- [x] **13-1-24-storedVtableCapability** (O, PASSING) — An instance method dispatches after construction using the retained capability.
 - [ ] **13-1-25-invalidVtableRequest** (E) — Reject non-interface targets, nonimplementing concrete types, and insufficient generic implements constraints.
 - [ ] **13-1-26-vtableDoesNotSupplyStride** (E) — Interface dispatch capability cannot substitute for sizeof during array addressing.
 - [ ] **13-1-27-genericInterfaceLifecycle** (O) — Generic construction/destruction uses explicit interface lifecycle capabilities and the matching allocator path.
@@ -1021,8 +1021,8 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 - [ ] **24-7-03-logRecordOrdering** (O) — Distinct intrinsic log records preserve call order before an observable nonzero result. Addition preserving RUN002.
 - [x] **24-7-04-logScalarRendering** (O, PASSING) — Declared boolean, signed, unsigned, and hexadecimal intrinsics render representative values canonically. Addition preserving SEM038,LOW023,LOW025.
 - [x] **24-7-05-logTextRendering** (O, PASSING) — String and counted UTF-8 intrinsic calls render their respective inputs and preserve record boundaries. Addition preserving RUN003,LOW022,LOW024,LOW029. Extended with a `string`-typed variable (not just a literal) logged through both intrinsics, using a manually declared `getLength(overload string this)` extension (there is no standard library yet, so this length surface must be supplied by the fixture itself, the same requirement `^n` indexing already has).
-- [ ] **24-7-06-logDeclarationRejected** (E) — An extern matching a reserved log symbol but declaring an invalid signature is rejected. Addition preserving SEM039.
-- [ ] **24-7-07-logSymbolMatching** (O) — Explicit symbol aliases bind intrinsics while nonmatching symbols remain ordinary functions. Addition preserving SEM040,SEM063.
+- [x] **24-7-06-logDeclarationRejected** (E, PASSING) — An extern matching a reserved log symbol but declaring an invalid signature is rejected. Addition preserving SEM039.
+- [x] **24-7-07-logSymbolMatching** (O, PASSING) — Explicit symbol aliases bind intrinsics while nonmatching symbols remain ordinary functions. Addition preserving SEM040,SEM063.
 - [ ] **24-7-08-externWrapperCall** (O) — A generic wrapper calls a named native function with correct argument/result transport; use real explicit provider inputs. Addition preserving RUN006.
 - [ ] **24-7-09-unexportedEntrySignature** (E; ARTIFACT GAP — active transcript is not completed language coverage) — An unexported executable entry with a void result is rejected in its own golden. Addition preserving ERR004.
 
