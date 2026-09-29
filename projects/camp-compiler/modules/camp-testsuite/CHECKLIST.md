@@ -670,7 +670,7 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 - [ ] **17-1-02-constructorMissingArgument** (E) — Missing required arguments are diagnosed before allocation/lowering.
 - [ ] **17-1-03-lifecycleDeclarationPlacement** (E) — Reject out-of-scope lifecycle declarations and unsupported ordinary callable ascription.
 - [ ] **17-1-04-destructorReturnRejected** (E) — Destructors cannot return values.
-- [ ] **17-1-05-generatedDefaultConstruction** (O; PARTIAL, GAP: generated class field default read through an interface returned an uninitialized value) — Permitted default construction initializes source fields and needed interface/virtual state.
+- [x] **17-1-05-generatedDefaultConstruction** (O, PASSING) — Permitted default construction initializes source fields and needed interface/virtual state.
 - [ ] **17-1-06-structDefiniteAssignment** (E) — Every required struct field must be initialized before constructor completion.
 - [ ] **17-1-07-fixedStructNoCopy** (E) — A fixed struct cannot gain implicit value copying or by-value transport.
 - [ ] **17-1-08-copyableStructFieldRestriction** (E) — An ordinary copyable struct cannot contain a direct class/fixed-struct field.
@@ -704,6 +704,7 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 - [ ] **17-1-36-externLifecycleRequired** (E) — Extern allocation/deletion requires explicit constructor/create and destructor surfaces.
 - [ ] **17-1-37-externInstanceFieldsRejected** (E) — An extern class cannot gain ordinary Camp instance fields or non-extern lifecycle bodies.
 - [ ] **17-1-38-legacyInitRejected** (E) — Removed init syntax receives the documented storage-choice migration diagnostic.
+- [x] **17-1-39-secondAliasDelete** (O, PASSING) — Deleting a second local alias of a heap object runs its destructor and releases the allocation once. Addition resolving the Phase 18 alias-deletion finding.
 
 ### 17-2. Source helpers and allocator syntax
 
