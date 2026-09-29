@@ -99,7 +99,7 @@ Sources: [S14] — Configuration Queries; [S11] — Availability Requirements; [
 - [x] **02-1-12-unavailableReference** (E, PASSING) — A reference whose current context cannot prove availability is diagnosed at the use.
 - [ ] **02-1-13-inactiveNativeReference** (O) — A selected target executes the active branch without resolving/emitting the inactive foreign dependency.
 - [x] **02-1-14-conditionalAliasOrder** (O, PASSING) — Ordered matching alias cases choose the first applicable declared configuration and otherwise use the documented fallback.
-- [ ] **02-1-15-gatedSlotConformance** (O) — Gated interface/virtual slots and implementations participate under the matching requirement.
+- [ ] **02-1-15-gatedSlotConformance** (O, PARTIAL) — Gated interface/virtual slots and implementations participate under the matching requirement. The active custom-fact golden covers guarded containing types, lifecycle, conversion, generic dispatch, and virtual override. GAP: individually gated interface/virtual members fail semantic binding; keep this purpose unchecked.
 - [ ] **02-1-16-implementationTooNarrow** (E) — An implementation cannot be less available than its slot or omit requirements needed by signature types.
 - [ ] **02-1-17-knownUnavailableSpecifier** (E) — Distinguish unknown specs from known specs whose requirements are unproven.
 - [ ] **02-1-18-guardedTargetSpecifier** (O) — Known call/type specs are accepted under their requirements, including parsing on another selected target.
@@ -454,7 +454,7 @@ Sources: [S03] in full; [S12] — Conversion Policy Tables. Each entry tests the
 - [ ] **10-3-03-unrelatedClassFence** (E) — Unrelated class types do not gain a direct hierarchy conversion.
 - [ ] **10-3-04-constructedClassInvariant** (E) — Value convertibility of type arguments does not rewrite constructed class identity.
 - [ ] **10-3-05-classToInterfaceCarrier** (O, PARTIAL) — Conversion produces the correct interface slot pointer, including a base-owned implementation. Covers a direct implementer. GAP: a subclass with no override of its own, converting to an interface implemented only by its base class, fails semantic analysis outright — the "base-owned implementation" half is unverified (see progress ledger). Addition preserving LOW030 (direct-implementer part).
-- [ ] **10-3-06-structToInterfaceAddress** (O) — Lvalue and pointer conversions reference original struct storage rather than the pointer variable or a copied temporary.
+- [x] **10-3-06-structToInterfaceAddress** (O, PASSING) — Lvalue and pointer conversions reference original struct storage rather than the pointer variable or a copied temporary.
 - [ ] **10-3-07-constInterfaceSourceRejected** (E) — Const class/struct sources and struct rvalues do not implicitly produce a v1 interface pointer.
 - [ ] **10-3-08-interfaceWidening** (O) — Exact base-interface widening preserves the inherited contract.
 - [ ] **10-3-09-interfacePhysicalDepth** (E) — Raw interface casts account for the built-in slot indirection rather than textual star count alone.
@@ -603,7 +603,7 @@ Sources: [S09] in full; [S04] — Callable Compatibility; [S07] — Callable Asc
 
 ### 15-1. Core contracts
 
-- [ ] **15-1-01-interfaceSlotSourceShape** (O) — Source-visible vtable field access type-checks against the declared slot and executes it.
+- [ ] **15-1-01-interfaceSlotSourceShape** (O, deferred) — Source-visible vtable field access type-checks against the declared slot and executes it. A direct call of the field returns values from the wrong receiver storage; EXP009 remains active until this is fixed.
 - [ ] **15-1-02-interfaceInstanceVsTable** (E) — A vtable capability cannot be used as an instance pointer or vice versa.
 - [ ] **15-1-03-explicitInterfaceAscription** (O) — A marked class method and a marked struct method satisfy and execute the intended interface slots.
 - [ ] **15-1-04-missingInterfaceMarker** (E) — A same-name compatible method without the required explicit marker does not silently implement a slot.
@@ -626,7 +626,7 @@ Sources: [S09] in full; [S04] — Callable Compatibility; [S07] — Callable Asc
 - [ ] **15-1-21-interfaceDiamondInheritance** (O) — A shared base slot in a diamond remains a single consistent inherited contract.
 - [ ] **15-1-22-interfaceInheritanceConflict** (E) — Reject non-interface bases, incompatible inherited signatures, and ordinary/overload category changes.
 - [ ] **15-1-23-inheritedDefaultReceiver** (O) — A default target inherited through another interface retains its declaring receiver contract.
-- [ ] **15-1-24-structInterfaceMutation** (O) — An interface thunk recovers and mutates original addressable struct storage.
+- [x] **15-1-24-structInterfaceMutation** (O, PASSING) — An interface thunk recovers and mutates original addressable struct storage.
 - [ ] **15-1-25-inheritedClassInterface** (O) — A derived class reuses its base-owned implementation and slot storage.
 - [ ] **15-1-26-classAndVirtualInterface** (O) — A class participating in both systems dispatches through the correct independent interface and virtual contracts.
 - [ ] **15-1-27-interfaceConstructor** (O) — Construction through a valid struct/sealed-class interface contract initializes the concrete value.
@@ -1018,9 +1018,9 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 
 - [ ] **24-7-01-executableEntryMissing** (E) — An executable project with no valid entry receives an entry diagnostic; a library does not require main. Addition preserving ERR003.
 - [ ] **24-7-02-executableEntrySignature** (E; ARTIFACT GAP — active transcript is not completed language coverage) — An exported executable entry with a void result is rejected without depending on a beta status enum. Addition preserving ERR006.
-- [ ] **24-7-03-logRecordOrdering** (O) — Distinct intrinsic log records preserve call order before an observable nonzero result. Addition preserving RUN002.
+- [x] **24-7-03-logRecordOrdering** (O, PASSING) — Distinct intrinsic log records preserve call order before an observable nonzero result. Addition preserving RUN002.
 - [x] **24-7-04-logScalarRendering** (O, PASSING) — Declared boolean, signed, unsigned, and hexadecimal intrinsics render representative values canonically. Addition preserving SEM038,LOW023,LOW025.
-- [x] **24-7-05-logTextRendering** (O, PASSING) — String and counted UTF-8 intrinsic calls render their respective inputs and preserve record boundaries. Addition preserving RUN003,LOW022,LOW024,LOW029. Extended with a `string`-typed variable (not just a literal) logged through both intrinsics, using a manually declared `getLength(overload string this)` extension (there is no standard library yet, so this length surface must be supplied by the fixture itself, the same requirement `^n` indexing already has).
+- [x] **24-7-05-logTextRendering** (O, PASSING) — String and counted UTF-8 intrinsic calls render their respective inputs and preserve record boundaries. Addition preserving RUN003,LOW022,LOW024,LOW029. Covers a `string`-typed variable through both intrinsics and a mutable `char[]` array through the counted intrinsic. The fixture supplies `getLength(overload string this)` because the suite has no standard library.
 - [x] **24-7-06-logDeclarationRejected** (E, PASSING) — An extern matching a reserved log symbol but declaring an invalid signature is rejected. Addition preserving SEM039.
 - [x] **24-7-07-logSymbolMatching** (O, PASSING) — Explicit symbol aliases bind intrinsics while nonmatching symbols remain ordinary functions. Addition preserving SEM040,SEM063.
 - [ ] **24-7-08-externWrapperCall** (O) — A generic wrapper calls a named native function with correct argument/result transport; use real explicit provider inputs. Addition preserving RUN006.
