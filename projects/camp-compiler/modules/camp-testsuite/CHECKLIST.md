@@ -150,17 +150,18 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 - [x] **03-2-03-characterTargetFit** (E, PASSING) — One golden rejects non-ASCII char/achar and supplementary wchar literal targets with three precise diagnostics.
 - [ ] **03-2-04-invalidCharacterScalar** (E) — Empty, multiple-scalar, malformed escape, and surrogate literals fail scalar validation.
 - [x] **03-2-05-nonAsciiCharacterValue** (O, PASSING) — BMP/supplementary values retain their numeric value across compilation, independent of native character-literal spelling.
-- [ ] **03-2-06-literalTextFamilies** (O; PARTIAL, GAP: astring/wstring code-unit content is not yet observed) — string/astring/wstring and compatible counted literal views preserve the documented code units and termination. Addition preserving RUN029.
+- [x] **03-2-06-literalTextFamilies** (O, PASSING) — string/astring/wstring and compatible counted literal views preserve the documented code units and termination, including per-element astring/wstring code-unit content. Addition preserving RUN029.
 - [x] **03-2-07-literalStorageConstness** (E, PASSING) — Literal storage cannot become a mutable character view implicitly.
 - [ ] **03-2-08-characterAcharTargetFit** (E, RESERVED; intentionally skipped) — Covered by 03-2-03. Consolidated into passing `03-2-03`; this reserved skipped ID needs no duplicate implementation.
 - [ ] **03-2-09-characterWcharTargetFit** (E, RESERVED; intentionally skipped) — Covered by 03-2-03. Consolidated into passing `03-2-03`; this reserved skipped ID needs no duplicate implementation.
 
 ### 03-3. Constants, enums, and newtypes
 
-- [ ] **03-3-01-inlineConstantGraph** (O; PARTIAL, GAP: inline initializer cast is rejected) — Earlier constants, casts, parentheses, and supported integer operators evaluate to the expected typed constant.
-- [ ] **03-3-02-invalidInlineInitializer** (E; PARTIAL, GAP: unsupported constant type forms are not yet isolated) — Reject ordinary runtime function calls and unsupported constant initializer/type forms.
+- [x] **03-3-01-inlineConstantGraph** (O, PASSING) — Earlier constants, casts, parentheses, and supported integer operators evaluate to the expected typed constant. Implemented `(TypeName)` cast parsing/truncation in the inline constant evaluator (`camp_constant_bind.camp`), previously unsupported.
+- [x] **03-3-02-invalidInlineInitializer** (E, PASSING) — Reject ordinary runtime function calls as an inline constant initializer. The unsupported constant *type* form (float/double) is isolated separately at `03-3-11-unsupportedConstantTypeForm`, since only one diagnostic surfaces per compile and the two forms need independent proof.
 - [x] **03-3-03-inlineConstantFailure** (E, PASSING with 03-3-10) — Diagnose invalid constant dependencies/cycles and arithmetic overflow where documented; do not silently emit a value.
 - [x] **03-3-09-inlineDivisionByZero** (E, PASSING; Phase 08 SEM036 split) — Reject division by zero in an inline initializer.
+- [x] **03-3-11-unsupportedConstantTypeForm** (E, PASSING) — An inline constant declaring a type the evaluator cannot fold (float/double) is rejected with a cause-specific diagnostic (`SEMANTIC_UNSUPPORTED_CONSTANT_TYPE`), distinct from `03-3-02`'s unsupported-expression-form case. New addition: the constant evaluator previously accepted `inline float X = 3;` silently, misinterpreting the value as if the declared type were an integer of the same width -- confirmed via `constantValueFitsType`'s width-only range check, which does not distinguish float/double from same-width integers.
 - [x] **03-3-10-inlineArithmeticOverflow** (E, PASSING; Phase 08 SEM037 split) — Reject overflow in a typed inline integer expression.
 - [ ] **03-3-04-enumValuesAndUnderlyingType** (O) — Default uint and explicit integral underlying types preserve computed enum values.
 - [ ] **03-3-05-targetTypedEnumLookup** (O) — Unqualified enum members bind from the expected enum type; explicit qualification disambiguates.
@@ -580,11 +581,11 @@ Sources: [S07] — Callable Shape, Direct Functions, Delegates, Once, Callable N
 
 - [x] **14-1-01-directFunctionValue** (O, PASSING) — A fn reference invokes the selected function without hidden context. Addition preserving SEM029,RUN015.
 - [x] **14-1-02-delegateTargetAndContext** (O, PASSING) — Copying/passing/returning a delegate preserves both target and context. Addition preserving RUN023,LOW030 (delegate-target part).
-- [x] **14-1-03-boundReceiverReference** (O, PASSING) — A bound method reference uses its captured receiver, not a later receiver expression. Addition preserving SEM046,RUN019,RUN022,LOW030 (bound-extension-delegate part).
+- [x] **14-1-03-boundReceiverReference** (O, PASSING) — A bound method reference uses its captured receiver, not a later receiver expression. Addition preserving SEM046,RUN019,RUN022,LOW030 (bound-extension-delegate part). New finding in Phase 20I, outside this ID's own stated purpose: a property *getter* method (one matching the `get`+Capitalized accessor-naming convention) cannot be bound as a method reference/delegate value, while an identically-shaped ordinary (non-getter-named) method can -- confirmed the property-sugar call and the direct call both work, only the unevaluated *reference* to the getter fails. Unmapped; no existing Checklist ID claims 'accessor as bound reference' specifically. See BETA-013 progress for the isolated repro.
 - [x] **14-1-04-expandedReceiverReference** (O, PASSING) — Binding a method to an optional/delegate-like receiver preserves every materialized receiver component. Addition preserving SEM031.
 - [ ] **14-1-05-expandedReceiverEscapeRejected** (E) — Escaped delegate targets cannot receive implicit stack materialization of an expanded receiver.
 - [ ] **14-1-06-explicitCallableThis** (O) — A callable this contract governs constness and receiver invocation correctly.
-- [ ] **14-1-07-callableThisMismatch** (E; PARTIAL) — A mutable/scoped method cannot satisfy incompatible const/escaped callable-this requirements. The committed golden verifies receiver-bound-to-context-free rejection with a cause-specific diagnostic and preserves SEM032. The report does not establish the broader const/escaped obligations; verify or complete those before checking this full purpose.
+- [ ] **14-1-07-callableThisMismatch** (E; PARTIAL) — A mutable/scoped method cannot satisfy incompatible const/escaped callable-this requirements. The committed golden verifies receiver-bound-to-context-free rejection with a cause-specific diagnostic and preserves SEM032. Investigated in Phase 20I: the const dimension IS enforced -- both an ordinary call and a bound-reference conversion through a `const` receiver into a mutating method are correctly rejected (verified) -- but only with a generic whole-function SEMANTIC_INVALID, not a cause-specific diagnostic (the rejection lives in the same no-diagnostic-field executable-bind pass already tracked for SEM002/SEM003/SEM069/SEM070; adding a new golden here would violate the no-generic-SEMANTIC_INVALID policy for new error goldens). The escaped/lifetime dimension remains unverified. Stays partial pending that broader diagnostic-field plumbing.
 - [ ] **14-1-08-virtualMethodReference** (O) — A bound virtual reference preserves dynamic dispatch even when a concrete method is visible.
 - [ ] **14-1-09-interfaceMethodReference** (O) — A bound interface reference invokes its selected vtable slot with the correct instance context.
 - [ ] **14-1-10-freeFnAscription** (O) — A receiverless declaration ascribed to a fn newtype is a valid value of that nominal callable type.
@@ -595,7 +596,7 @@ Sources: [S07] — Callable Shape, Direct Functions, Delegates, Once, Callable N
 - [ ] **14-1-15-ascriptionNamedDefaults** (O) — Calls through an ascribed newtype use that surface's parameter names/defaults.
 - [ ] **14-1-16-callableNewtypeNominalBoundary** (E) — Structurally equal distinct callable newtypes require the documented nominal crossing rule.
 - [x] **14-1-17-borrowedOnceContext** (O, PASSING) — Invoking an imported/borrowed once value does not arbitrarily delete its context. Addition preserving SEM030 (once part).
-- [x] **14-1-18-callableExpandedParameters** (O, PASSING) — Indirect calls transport array/optional/delegate arguments in the same logical order as direct calls.
+- [x] **14-1-18-callableExpandedParameters** (O, PASSING) — Indirect calls transport array/optional/delegate arguments in the same logical order as direct calls. Investigated in Phase 20I: the optional argument's *payload* is transported but not independently observed (the golden proves order/count, not content) because reading an optional's payload at all (`.specified`/`.value`) currently fails semantic analysis -- the same gap tracked at `04-1-14-optionalStateTransport` (Phase 20E). Full payload-content proof here is blocked on that gap, not a deficiency of this golden's own order/count purpose.
 
 ## 15. Interfaces, ascription, slot precedence, and conformance — `15-interfaces/`
 
@@ -979,7 +980,7 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 
 ### 24-4. Diagnostic precision and recovery
 
-- [ ] **24-4-01-unknownNameRange** (E) — An unknown reference identifies the relevant source name with the documented diagnostic family.
+- [x] **24-4-01-unknownNameRange** (E, PASSING) — An unknown reference identifies the relevant source name with the documented diagnostic family. Wired the already-computed `SemanticBodyDiagnosticCode.UNRESOLVED_NAME` (previously dropped by the service's body-diagnostic dispatch loop, falling back to a whole-function generic SEMANTIC_INVALID) through to a new cause-specific `SEMANTIC_UNRESOLVED_NAME` diagnostic naming the precise identifier span. Retires ERR005.
 - [ ] **24-4-02-invalidMemberRange** (E) — A missing member or selected overload identifies the member/call surface rather than an unrelated enclosing declaration.
 - [x] **24-4-03-missingTokenRecovery** (E, PASSING) — A missing delimiter reports its insertion boundary and preserves useful following diagnostics.
 - [x] **24-4-04-malformedDeclarationRecovery** (E, PASSING) — Recovery reaches an independent subsequent declaration without cascading fabricated errors.
