@@ -298,7 +298,7 @@ Sources: [S04] — Overload Selector Shape; [S06] — Receiver-Relative Types, S
 - [ ] **06-1-27-classTypeVirtualInputsRejected** (E) — Virtual signatures permit classtype only in direct result/out positions, not inputs or nested callable shapes.
 - [ ] **06-1-28-classTypeWidening** (O) — A classtype value widens to the enclosing class; source this is the documented safe producer.
 - [ ] **06-1-29-classTypeNarrowingRejected** (E) — Arbitrary enclosing-class values do not implicitly become classtype.
-- [ ] **06-1-30-classTypeNameDefault** (O) — typenameof(classtype) in a supported default passes the statically selected call-owner name.
+- [ ] **06-1-30-classTypeNameDefault** (O, held for a newly found method-call-argument typenameof lowering crash; see BETA-013 progress) — typenameof(classtype) in a supported default passes the statically selected call-owner name.
 
 ### 06-2. Extension declaration validity
 
@@ -562,10 +562,10 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 - [ ] **13-1-32-genericStaticInferenceFailure** (E) — Out-of-scope static access cannot borrow unrelated ambient type parameters.
 - [ ] **13-1-33-genericCallableSubstitution** (O) — Generic callable parameters/results/receiver and hidden slots use consistent substitution.
 - [ ] **13-1-34-genericCallableNominality** (E) — Equal erased callable shapes do not erase callable-newtype identity.
-- [ ] **13-1-35-typeNameTypeOperand** (O, held for §25 typenameof reconciliation plus a newly found typenameof binding/lowering gap; see BETA-013 progress) — Supported concrete/alias/qualified/composed type operands produce source type names independent of symbol overrides.
-- [ ] **13-1-36-typeNameValueOperandRejected** (E) — Variables, fields, methods, enum values, and component expressions are not type operands.
-- [ ] **13-1-37-typeNameNotOtherCapability** (E) — A type-name value does not prove size, copyability, or interface dispatch.
-- [ ] **13-1-38-typeNameExactExpression** (E, held for §25 resolution; DEFERRED) — Freeze missing-name-capability expectations for composed erased type expressions only after reconciling the conflicting typenameof contract.
+- [x] **13-1-35-typeNameTypeOperand** (O, PASSING) — Supported concrete/alias/composed type operands produce source type names independent of symbol overrides; a declared typenameof(T) capability parameter forwards through a generic call and persists as a class field. Addition preserving LOW009,SEM001,EXP013,EXP014.
+- [x] **13-1-36-typeNameValueOperandRejected** (E, PASSING) — Variables, fields, methods, enum values, and component expressions are not type operands.
+- [ ] **13-1-37-typeNameNotOtherCapability** (E, held for the executable-bind missing-sizeof-capability diagnostic gap; see BETA-013 progress) — A type-name value does not prove size, copyability, or interface dispatch.
+- [ ] **13-1-38-typeNameExactExpression** (E, held for composed erased-operand capability-naming semantics; DEFERRED) — Freeze missing-name-capability expectations for composed erased type expressions (e.g. T[]) once their capability-naming rule is specified.
 
 ### 13-2. Generic storage and recursion
 
