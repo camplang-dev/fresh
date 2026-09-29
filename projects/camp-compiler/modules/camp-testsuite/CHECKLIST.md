@@ -764,7 +764,7 @@ Sources: [S01] — Flow Analysis; [S14] — Conditions, Discard, Labels/Goto; [S
 - [ ] **19-1-10-breakNearestTarget** (O) — Nested loop/switch breaks leave the nearest applicable construct.
 - [ ] **19-1-11-continueNearestLoop** (O) — Continue inside nested control reaches the correct loop continuation, including the for increment.
 - [ ] **19-1-12-invalidLoopTransfer** (E) — Break/continue outside an eligible construct are rejected.
-- [ ] **19-1-13-switchSelectedCase** (O, deferred — switch statements are unimplemented; LOW032 retained, see BETA-013 progress) — Integral/enum selection reaches the intended case or default.
+- [ ] **19-1-13-switchSelectedCase** (O, DEFERRED; switch statements are an explicitly out-of-scope language feature for BETA-013 — LOW032 retired without replacement, see BETA-013 progress) — Integral/enum selection reaches the intended case or default.
 - [ ] **19-1-14-switchFallthrough** (O) — Deliberate fallthrough and explicit break have distinguishable behavior.
 - [ ] **19-1-15-invalidSwitchCase** (E) — Invalid/duplicate case labels fail under the documented case rules.
 - [ ] **19-1-16-voidReturn** (O) — Early return from void suppresses subsequent work without a value.
@@ -922,8 +922,8 @@ Sources: [S02] — iterator shape expansion; [S05] — generator lifetime facts;
 ### 23-2. Generated declarations and syntax
 
 - [x] **23-2-01-iteratorGeneratedCollision** (E, PASSING) — An authored declaration colliding with a source-visible generated iterator helper is diagnosed. Addition preserving EXP006.
-- [ ] **23-2-02-iteratorGeneratedSourceCalls** (O; DEFERRED) — Source-visible iterator state/next helpers support the documented direct and sugared calls. Addition preserving EXP003.
-- [ ] **23-2-03-iteratorGeneratedAvailability** (O; DEFERRED) — Generated iterator declarations inherit source availability for direct calls. Addition preserving EXP004.
+- [ ] **23-2-02-iteratorGeneratedSourceCalls** (O; DEFERRED; iterators/generators are an explicitly out-of-scope language feature for BETA-013 — EXP003 retired without replacement, see BETA-013 progress) — Source-visible iterator state/next helpers support the documented direct and sugared calls.
+- [ ] **23-2-03-iteratorGeneratedAvailability** (O; DEFERRED; iterators/generators are an explicitly out-of-scope language feature for BETA-013 — EXP004 retired without replacement, see BETA-013 progress) — Generated iterator declarations inherit source availability for direct calls.
 - [x] **23-2-04-iteratorDeclarationGrammar** (C, PASSING) — Preserve iterator type flavors and yield/yield-break syntax independently of deferred execution support. Addition preserving SYN013,SYN014.
 
 ## 24. Attributes, diagnostics, API contracts, and non-language boundaries — `24-attributes/`
