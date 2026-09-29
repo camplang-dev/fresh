@@ -1,22 +1,22 @@
 # Camp testsuite — permanent numbered inventory
 
-This inventory is copied from the frozen BETA-012 Checklist and remains with the suite after the handoff is retired. IDs and purposes are permanent.
+This permanent inventory retains all stable IDs and purposes. Completion state incorporates BETA-012 through Phase 12 and its corrections; BETA-013 continues Phase 13 onward.
 
 Semantic-source links point to the sibling `dev/docs/` checkout when the
 repositories share a workspace. In a beta-only checkout, use the documented
 dev revision below to locate those sources.
 
-State convention: an unchecked in-scope entry with no `GAP:` note is an unimplemented skipped placeholder; a checked entry with `PASSING` is an active, verified child; an unchecked entry with `GAP:` is a documented compiler or specification gap. A `PARTIAL` entry has an active passing child but remains unchecked because its full purpose is not yet met. `EXCLUDED` entries are reserved but never receive suite fixtures. The phase progress ledger records migration evidence and old-fixture disposition.
+State convention: unless explicitly marked PARTIAL, ARTIFACT GAP, consolidated, or obsolete, an unchecked in-scope entry with no `GAP:` note is an unimplemented skipped placeholder; a checked entry with `PASSING` is an active, verified child; an unchecked entry with `GAP:` is a documented compiler or specification gap. A `PARTIAL` entry has an active passing child but remains unchecked because its full purpose is not yet met. `EXCLUDED` entries are reserved but never receive suite fixtures. The BETA-013 matrix records migration disposition; its concise progress report records new work. Checked items reflect reported verification and committed changes, not a fresh orchestrator test run.
 
-# BETA-012 — Frozen semantic golden checklist
+# Semantic golden checklist — migration status
 
-This is the self-contained, ID-assigned task snapshot of the Semantic Golden Checklist, based on `beta-basic-feature-audit.md` as read on 2026-09-28. The source documentation baseline is dev `1d8161566ec8620fc36113381f6b2748f072b2a2`; existing-fixture evidence is beta `cdd94fcf9266ac0620de64fcdbaf693755cf246b`. The root audit is not modified by this packet.
+This is the complete ID-assigned Semantic Golden Checklist, originating in `beta-basic-feature-audit.md` as read on 2026-09-28. The source documentation baseline is dev `1d8161566ec8620fc36113381f6b2748f072b2a2`; existing-fixture evidence is beta `cdd94fcf9266ac0620de64fcdbaf693755cf246b`. The root audit is not modified by this packet.
 
 ## Contract and numbering
 
 - 741 reserved entries: 688 original entries plus 53 narrowly scoped additions needed to replace existing fixtures faithfully. 711 are language/syntax candidates; 30 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite.
 - Group/section/test identifiers are permanent, not recalculated from future document order. Append within a section; never recycle or renumber. Existing unsectioned groups use section 1. File pattern is `##-#-##-camelCaseName[.skip].camp`.
-- Initial implementation creates every in-scope entry as a skipped, code-free placeholder with `// Purpose:`, no expected output. Optional `//!expected` mode is only a hint; do not force a future project test into a single-source shape.
+- Initial placeholder creation is complete; do not recreate or reset existing fixtures. Unimplemented entries retain skipped, code-free placeholders with `// Purpose:` and no required expected output. Optional `//!expected` mode is only a hint; do not force a future project test into a single-source shape.
 - Only IDs referenced by the migration matrix, plus separately compiled case splits needed to fulfill those mapped purposes, may be activated in this handoff. All other placeholders remain future work. A referenced ID still requires its full purpose, then any additional facts needed to replace old rows; adjacency in this document does not authorize extra tests.
 - O = executable output and exit status; E = expected compile diagnostics; T = token text; C = minimal source-oriented CST; P/O or P/E = same evidence across files/projects; W = warning/output transcript; R = deferred runtime failure. A = excluded artifact/API evidence. No AST, semantic, lowering, metadata or WIR snapshots in this suite.
 - Named syntax-only additions in groups 20–23 may run without implementing their deferred runtime behavior. Original runtime entries in those groups stay deferred unless an explicitly mapped bounded diagnostic can be implemented without broad feature work.
@@ -132,7 +132,7 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 - [ ] **03-1-07-shortCircuitAnd** (O) — False left operand suppresses the right-hand side effect.
 - [ ] **03-1-08-shortCircuitOr** (O) — True left operand suppresses the right-hand side effect.
 - [ ] **03-1-09-conditionalExpression** (O) — Exactly one arm evaluates and common/target result typing preserves its value.
-- [ ] **03-1-10-nullCoalescing** (O) — Present/non-null versus absent/null operands choose the documented result without evaluating an unused fallback.
+- [ ] **03-1-10-nullCoalescing** (RESERVED; obsolete unsupported-language entry) — Preserve the ID without activating it. This operator was removed from the language/compiler; this is not an outstanding implementation requirement.
 - [ ] **03-1-11-operatorPrecedence** (O) — Mixed precedence and explicit parentheses give different, predictable results.
 - [ ] **03-1-12-assignmentExpressionValue** (O) — Assignment returns the assigned value while evaluating the target once.
 - [ ] **03-1-13-compoundAssignment** (O) — Read/modify/write through an indexed or pointer lvalue evaluates its address once.
@@ -152,8 +152,8 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 - [x] **03-2-05-nonAsciiCharacterValue** (O, PASSING) — BMP/supplementary values retain their numeric value across compilation, independent of native character-literal spelling.
 - [ ] **03-2-06-literalTextFamilies** (O; PARTIAL, GAP: astring/wstring code-unit content is not yet observed) — string/astring/wstring and compatible counted literal views preserve the documented code units and termination. Addition preserving RUN029.
 - [x] **03-2-07-literalStorageConstness** (E, PASSING) — Literal storage cannot become a mutable character view implicitly.
-- [ ] **03-2-08-characterAcharTargetFit** (E, RESERVED; intentionally skipped) — Covered by 03-2-03.
-- [ ] **03-2-09-characterWcharTargetFit** (E, RESERVED; intentionally skipped) — Covered by 03-2-03.
+- [ ] **03-2-08-characterAcharTargetFit** (E, RESERVED; intentionally skipped) — Covered by 03-2-03. Consolidated into passing `03-2-03`; this reserved skipped ID needs no duplicate implementation.
+- [ ] **03-2-09-characterWcharTargetFit** (E, RESERVED; intentionally skipped) — Covered by 03-2-03. Consolidated into passing `03-2-03`; this reserved skipped ID needs no duplicate implementation.
 
 ### 03-3. Constants, enums, and newtypes
 
@@ -270,7 +270,7 @@ Sources: [S04] — Overload Selector Shape; [S06] — Receiver-Relative Types, S
 ### 06-1. Core contracts
 
 - [x] **06-1-01-overloadIndependentSelector** (O, PASSING) — A typed selector chooses distinguishable concrete entries independently of the desired result type. Addition preserving SEM042.
-- [ ] **06-1-02-lateOverloadSelector** (O) — Stable leading key/index parameters do not move the selector's declared position.
+- [x] **06-1-02-lateOverloadSelector** (O, PASSING) — Stable leading key/index parameters do not move the selector's declared position. Addition preserving SEM050.
 - [ ] **06-1-03-outOverloadSelector** (O) — A typed out selector chooses the proper declared overload entry.
 - [ ] **06-1-04-untypedSelectorRejected** (E) — Null/default/aggregate values cannot choose a family without a cast or concrete callable name.
 - [ ] **06-1-05-concreteOverloadName** (O) — Explicit concrete callable selection resolves otherwise target-typed selector values.
@@ -312,23 +312,23 @@ Sources: [S14] — Property Accessor Binding, Property Assignment, Index-Aware/R
 
 - [ ] **07-1-01-namedPropertyReadWrite** (O) — Getter/setter sugar has the same observable behavior as explicit method calls.
 - [ ] **07-1-02-fieldPrecedesAccessor** (O) — A real selected field/member is not replaced by an accessor rewrite.
-- [ ] **07-1-03-indexedNamedProperty** (O) — Leading index arguments and final ordinary setter value retain their source roles.
+- [x] **07-1-03-indexedNamedProperty** (O, PASSING) — Leading index arguments and final ordinary setter value retain their source roles. Addition preserving SEM012.
 - [ ] **07-1-04-expandedSetterValue** (O) — An array/delegate assigned value remains one source value despite trailing ABI components.
 - [ ] **07-1-05-setterExpressionResult** (O) — Expression-form assignment returns the assigned value after invoking the setter.
-- [ ] **07-1-06-setterEvaluationOnce** (O) — Receiver, indexes, and value side effects each occur once in written order.
-- [ ] **07-1-07-setterLateSelector** (O) — Indexed/range arguments are expanded before a late value selector is matched.
+- [ ] **07-1-06-setterEvaluationOnce** (O, PARTIAL) — Receiver, indexes, and value side effects each occur once in written order. A call-expression indexed-setter receiver fails service compilation; index/value side effects and getter-skip are proved with a plain-variable receiver.
+- [x] **07-1-07-setterLateSelector** (O, PASSING) — Indexed/range arguments are expanded before a late value selector is matched. Addition preserving SEM049.
 - [ ] **07-1-08-setterConcreteOverload** (O) — Concrete accessor names accept target-typed values that cannot select a family.
-- [ ] **07-1-09-invalidAccessorShape** (E) — A void getter or incompatible setter fails the source accessor contract.
+- [x] **07-1-09-invalidAccessorShape** (E, PASSING) — A void getter or incompatible setter fails the source accessor contract. Addition preserving SEM052.
 - [ ] **07-1-10-accessorContractForwarding** (O) — A named accessor forwards relevant within/out/thrown slots through the normal callable rules.
 - [x] **07-1-11-indexFromEnd** (O, PASSING) — @index lowers ^n using the receiver length and passes the resulting index. Addition preserving RUN025,RUN029.
-- [ ] **07-1-12-indexLengthSources** (O) — Fixed length, length field, Length property, and getLength method each supply the documented length surface.
+- [ ] **07-1-12-indexLengthSources** (O, PARTIAL) — Fixed length, length field, Length property, and getLength method each supply the documented length surface. The length field and getLength method surfaces are proved; a local fixed-array receiver's own from-end indexing fails service compilation, so the fixed-length surface is not yet exercised here.
 - [ ] **07-1-13-indexMissingLength** (E) — From-end use without accessible length is diagnosed at the source syntax.
-- [ ] **07-1-14-indexAnnotationType** (E) — @index is rejected on a non-integral parameter.
+- [x] **07-1-14-indexAnnotationType** (E, PASSING) — @index is rejected on a non-integral parameter. Addition preserving SEM054.
 - [x] **07-1-15-rangeOmittedBounds** (O, PASSING) — Missing start/end and ^ endpoints produce the intended start/count. Addition preserving LOW027,RUN026.
 - [x] **07-1-16-rangeClamping** (O, PASSING) — Boundaries clamp to [0,length] before count computation. Addition preserving LOW027,RUN025,RUN029.
 - [x] **07-1-17-reversedRangeIsEmpty** (O, PASSING) — End-before-start produces zero count instead of unsigned wraparound. Addition preserving RUN025.
 - [ ] **07-1-18-rangePairIsNotBoundary** (O) — Direct index,count arguments remain distinct from boundary-range syntax.
-- [ ] **07-1-19-rangeDefaultCount** (O) — The paired count's from-end default is applied relative to the same receiver length.
+- [x] **07-1-19-rangeDefaultCount** (O, PASSING) — The paired count's from-end default is applied relative to the same receiver length. Addition preserving SEM033.
 - [ ] **07-1-20-rangeDeclarationRejected** (E) — Reject missing/non-integral count partners and unsupported from-end defaults.
 - [ ] **07-1-21-rangeArgumentRejected** (E) — Range syntax cannot target an ordinary unannotated parameter.
 - [ ] **07-1-22-genericRangeNeedsStride** (E) — @range/@index do not supply sizeof(T) for erased element addressing.
@@ -340,23 +340,23 @@ Sources: [S14] — all Caller-Prepared Array Results subsections; [S03] — Prep
 ### 08-1. Core contracts
 
 - [x] **08-1-01-prepContextualGrammar** (C, PASSING) — prep is a modifier only with a complete following type/name; other uses remain ordinary identifiers.
-- [ ] **08-1-02-prepReturnSpelling** (O) — Return-position prep and explicit prep parameter spelling expose equivalent buffer/length behavior.
+- [ ] **08-1-02-prepReturnSpelling** (O, PARTIAL) — Return-position prep and explicit prep parameter spelling expose equivalent buffer/length behavior. The documented `prep T[] name(...)` return-position spelling fails service compilation with a whole-function SEMANTIC_INVALID; only the explicit prep-parameter spelling is proved.
 - [ ] **08-1-03-prepReturnBufferCollision** (E) — Synthetic buffer placement does not silently collide with an existing parameter/component.
 - [ ] **08-1-04-prepInvalidShape** (E) — Reject non-mutable/non-array or non-copyable element slots and return/length-type mismatch.
 - [ ] **08-1-05-prepDuplicateModifier** (E) — Reject duplicate prep slots and incompatible parameter modifiers.
 - [ ] **08-1-06-prepFollowingRequiredSlot** (E) — A required ordinary/out parameter or selector cannot follow prep.
 - [ ] **08-1-07-prepOnceRejected** (E) — A once signature cannot promise a potentially repeated prep invocation.
 - [ ] **08-1-08-prepExplicitBuffer** (O) — Positional/named explicit buffers produce a full scalar call without implicit allocation.
-- [ ] **08-1-09-prepWrittenDefaultIsFull** (O) — Written default supplies the prep slot; omission alone selects transformed mode.
+- [x] **08-1-09-prepWrittenDefaultIsFull** (O, PASSING) — Written default supplies the prep slot; omission alone selects transformed mode. Addition preserving LOW012.
 - [ ] **08-1-10-prepLaterNamedOption** (O) — Supplying a later option by name leaves prep omitted and produces the array result.
-- [ ] **08-1-11-prepDeclaredDefaultOmission** (O) — Omission transforms even when the declared prep slot has an ordinary default.
+- [x] **08-1-11-prepDeclaredDefaultOmission** (O, PASSING) — Omission transforms even when the declared prep slot has an ordinary default. Addition preserving RUN013,RUN034.
 - [ ] **08-1-12-prepAutoArrayType** (O) — auto receives the substituted mutable array and preserves elements/length.
 - [ ] **08-1-13-prepTargetConversions** (O) — Array-to-const-view/string/fixed target conversions occur after mode selection and preserve logical length/termination.
-- [ ] **08-1-14-prepCaptureOnce** (O) — Receiver, selector, written arguments, and capability/allocator expressions are captured once for the protocol.
+- [x] **08-1-14-prepCaptureOnce** (O, PASSING) — Receiver, selector, written arguments, and capability/allocator expressions are captured once for the protocol. Addition preserving LOW012.
 - [ ] **08-1-15-prepShortAndZeroBuffers** (O) — A contract-correct fixture writes only the fitting prefix and reports required length for empty/short buffers.
-- [ ] **08-1-16-prepMeasureLength** (O) — Immediate length yields the required size without asserting an optimizer-specific write-call count.
+- [x] **08-1-16-prepMeasureLength** (O, PASSING) — Immediate length yields the required size without asserting an optimizer-specific write-call count. Chaining `.length` directly onto the transformed call fails service compilation; the length is bound to a variable first.
 - [ ] **08-1-17-prepExplicitMeasureCall** (O) — Explicit buffer: default is one ordinary sizing invocation.
-- [ ] **08-1-18-prepIndirectInvocation** (O) — fn/delegate/newtype calls preserve the declared prep slot and transform at invocation.
+- [ ] **08-1-18-prepIndirectInvocation** (O, PARTIAL) — fn/delegate/newtype calls preserve the declared prep slot and transform at invocation. Omitting the prep slot through an `fn` reference call fails service compilation; only the explicit-buffer call through the callable value is proved.
 - [ ] **08-1-19-prepDynamicDispatch** (O) — Interface/virtual sizing and writing use the same dynamic implementation and captured receiver.
 - [ ] **08-1-20-prepNonPrepView** (O) — Calling through an ordinary-array view stays an ordinary call even when its implementation promises prep.
 - [ ] **08-1-21-prepCompatibilityDirection** (E) — Ordinary array contract cannot implicitly satisfy prep; stronger prep-to-ordinary compatibility remains allowed.
@@ -367,7 +367,7 @@ Sources: [S14] — all Caller-Prepared Array Results subsections; [S03] — Prep
 - [ ] **08-1-26-prepOwnerLosingChain** (E) — Reject (new) on an appended member/index/slice/method chain or a non-transformed operand.
 - [ ] **08-1-27-prepScopedEscape** (E) — A scoped prepared result cannot escape by return, retained field, conditional join, or loop-carried storage.
 - [ ] **08-1-28-prepArithmeticOverflow** (R; DEFERRED) — Required length, element-size multiplication, and terminator addition fail before allocation/write.
-- [ ] **08-1-29-prepPropertyRejected** (E) — A named property-like prep accessor requires explicit method-call syntax.
+- [x] **08-1-29-prepPropertyRejected** (E, PASSING) — A named property-like prep accessor requires explicit method-call syntax. Addition preserving SEM013.
 - [ ] **08-1-30-prepImportedContract** (P/O) — A downstream consumer retains prep behavior through the serialized declaration without a synthetic overload.
 
 ## 09. Interpolated text — `09-interpolation/`
@@ -528,7 +528,7 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 
 ### 13-1. Core contracts
 
-- [x] **13-1-01-genericExplicitAndInferredCalls** (O, PASSING) — Explicit and inferred type arguments produce the same documented source behavior.
+- [x] **13-1-01-genericExplicitAndInferredCalls** (O, PASSING) — Explicit and inferred type arguments produce the same documented source behavior. Addition preserving SEM050 (trailing generic inference over an explicit-selector overload family).
 - [ ] **13-1-02-genericScopeOwnership** (E) — Containing type parameters are visible to members, while unrelated function parameters do not leak into other declarations.
 - [ ] **13-1-03-representationCarrierGeneric** (O) — A representation-known integral/pointer constraint permits only its documented carrier operations.
 - [ ] **13-1-04-anyBorrowTransport** (O) — any values can pass through permitted reference/storage surfaces without a value copy.
@@ -584,7 +584,7 @@ Sources: [S07] — Callable Shape, Direct Functions, Delegates, Once, Callable N
 - [x] **14-1-04-expandedReceiverReference** (O, PASSING) — Binding a method to an optional/delegate-like receiver preserves every materialized receiver component. Addition preserving SEM031.
 - [ ] **14-1-05-expandedReceiverEscapeRejected** (E) — Escaped delegate targets cannot receive implicit stack materialization of an expanded receiver.
 - [ ] **14-1-06-explicitCallableThis** (O) — A callable this contract governs constness and receiver invocation correctly.
-- [x] **14-1-07-callableThisMismatch** (E, PASSING) — A mutable/scoped method cannot satisfy incompatible const/escaped callable-this requirements. Reports the new cause-specific `SEMANTIC_CALLABLE_RECEIVER_MISMATCH` (added end to end: `SemanticBodyDiagnosticCode.CALLABLE_RECEIVER_MISMATCH`, service enum/message/name, and the service-layer mapping) for a receiver-bound method reference assigned to a context-free `fn`. Addition preserving SEM032.
+- [ ] **14-1-07-callableThisMismatch** (E; PARTIAL) — A mutable/scoped method cannot satisfy incompatible const/escaped callable-this requirements. The committed golden verifies receiver-bound-to-context-free rejection with a cause-specific diagnostic and preserves SEM032. The report does not establish the broader const/escaped obligations; verify or complete those before checking this full purpose.
 - [ ] **14-1-08-virtualMethodReference** (O) — A bound virtual reference preserves dynamic dispatch even when a concrete method is visible.
 - [ ] **14-1-09-interfaceMethodReference** (O) — A bound interface reference invokes its selected vtable slot with the correct instance context.
 - [ ] **14-1-10-freeFnAscription** (O) — A receiverless declaration ascribed to a fn newtype is a valid value of that nominal callable type.
@@ -1017,26 +1017,25 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 ### 24-7. Executable and intrinsic language contracts
 
 - [ ] **24-7-01-executableEntryMissing** (E) — An executable project with no valid entry receives an entry diagnostic; a library does not require main. Addition preserving ERR003.
-- [x] **24-7-02-executableEntrySignature** (E, PASSING) — An exported executable entry with a void result is rejected without depending on a beta status enum. Addition preserving ERR006.
+- [ ] **24-7-02-executableEntrySignature** (E; ARTIFACT GAP — active transcript is not completed language coverage) — An exported executable entry with a void result is rejected without depending on a beta status enum. Addition preserving ERR006.
 - [ ] **24-7-03-logRecordOrdering** (O) — Distinct intrinsic log records preserve call order before an observable nonzero result. Addition preserving RUN002.
 - [x] **24-7-04-logScalarRendering** (O, PASSING) — Declared boolean, signed, unsigned, and hexadecimal intrinsics render representative values canonically. Addition preserving SEM038,LOW023,LOW025.
 - [x] **24-7-05-logTextRendering** (O, PASSING) — String and counted UTF-8 intrinsic calls render their respective inputs and preserve record boundaries. Addition preserving RUN003,LOW022,LOW024,LOW029. Extended with a `string`-typed variable (not just a literal) logged through both intrinsics, using a manually declared `getLength(overload string this)` extension (there is no standard library yet, so this length surface must be supplied by the fixture itself, the same requirement `^n` indexing already has).
 - [ ] **24-7-06-logDeclarationRejected** (E) — An extern matching a reserved log symbol but declaring an invalid signature is rejected. Addition preserving SEM039.
 - [ ] **24-7-07-logSymbolMatching** (O) — Explicit symbol aliases bind intrinsics while nonmatching symbols remain ordinary functions. Addition preserving SEM040,SEM063.
 - [ ] **24-7-08-externWrapperCall** (O) — A generic wrapper calls a named native function with correct argument/result transport; use real explicit provider inputs. Addition preserving RUN006.
-- [x] **24-7-09-unexportedEntrySignature** (E, PASSING) — An unexported executable entry with a void result is rejected in its own golden. Addition preserving ERR004.
+- [ ] **24-7-09-unexportedEntrySignature** (E; ARTIFACT GAP — active transcript is not completed language coverage) — An unexported executable entry with a void result is rejected in its own golden. Addition preserving ERR004.
 
 ## 25. Specification conflicts, review boundaries, and source coverage
 
 Resolve these before approving expected files for the disputed case. A compiler's current output is not a resolution.
 
-1. **Nameless property accessors:** the semantic material still discusses them; the approved beta decision removed them. Test named properties (§7); do not reintroduce nameless accessors from stale documentation. Track/update the specification separately.
-2. **Erased copyable by-value parameters:** the generic guide includes a by-value choose example that conflicts with the approved restriction. Keep the constraint-validity, direct-parameter rejection, explicit-storage, and sizeof-operation distinctions in §13. Do not “repair” the signature merely by adding sizeof.
-3. **Generic iterator guide examples:** [L14] contains implicit generic locals/foreach variables that conflict with its explicit stackalloc example and stricter erased-storage rules in [S06]. Derive fixtures from the storage/capability rules, not those inconsistent examples.
-4. **typenameof persistence:** [S06] describes stored type-name fields, while the approved direction treats typenameof as an intrinsic usable in defaults, not an automatic sizeof/vtableof-style stored capability. Its basic expression behavior can be tested; automatic generated-field expectations need explicit reconciliation.
-5. **Once reuse enforcement:** ownership and cleanup semantics are documented, but a one-use contract does not by itself establish a compile-time use-after-call diagnostic. Do not invent one without a normative enforcement rule.
-6. **Permitted diagnostic alternatives:** where a supplement permits either warning or error (for example allocator misuse), settle the intended beta diagnostic policy before freezing a severity-specific golden.
-7. **Backend versus language contract:** bootstrap-specific C emission and metadata representation details are not authority to impose that implementation architecture on beta. Source-visible behavior and consumer contracts remain the parity goal.
+1. **Erased copyable by-value parameters:** the generic guide includes a by-value choose example that conflicts with the approved restriction. Keep the constraint-validity, direct-parameter rejection, explicit-storage, and sizeof-operation distinctions in §13. Do not “repair” the signature merely by adding sizeof.
+2. **Generic iterator guide examples:** [L14] contains implicit generic locals/foreach variables that conflict with its explicit stackalloc example and stricter erased-storage rules in [S06]. Derive fixtures from the storage/capability rules, not those inconsistent examples.
+3. **typenameof persistence:** [S06] describes stored type-name fields, while the approved direction treats typenameof as an intrinsic usable in defaults, not an automatic sizeof/vtableof-style stored capability. Its basic expression behavior can be tested; automatic generated-field expectations need explicit reconciliation.
+4. **Once reuse enforcement:** ownership and cleanup semantics are documented, but a one-use contract does not by itself establish a compile-time use-after-call diagnostic. Do not invent one without a normative enforcement rule.
+5. **Permitted diagnostic alternatives:** where a supplement permits either warning or error (for example allocator misuse), settle the intended beta diagnostic policy before freezing a severity-specific golden.
+6. **Backend versus language contract:** bootstrap-specific C emission and metadata representation details are not authority to impose that implementation architecture on beta. Source-visible behavior and consumer contracts remain the parity goal.
 
 ### Completeness cross-reference
 
@@ -1057,7 +1056,7 @@ This map accounts for every semantic supplement, including non-language infrastr
 | S11 metadata/API/symbols | 1–2, 6–8, 13, 18, 24 | artifact-only evidence explicitly identified |
 | S12 targets/C emission | 2–4, 10, 24 | native-only infrastructure separated from WIR |
 | S13 diagnostics/ranges | rejection fixtures throughout, 24 | LSP/runner/driver representation separately identified |
-| S14 core expressions/statements/access | 3–9, 16, 19–20 | nameless accessor conflict recorded above |
+| S14 core expressions/statements/access | 3–9, 16, 19–20 | source-visible access and flow contracts |
 | S15 shadow/foreign extension | 18 | allocator/interface/lifetime interactions in 12, 15, 17 |
 
 The guide was used only to index/fill source-surface descriptions: basic values/operators, import spelling, ordinary control flow, cleanup syntax, iterator protocol, and attributes. Standard-library APIs, project-file configuration, and unspecified language extensions are not additional language features inferred from guide examples.
