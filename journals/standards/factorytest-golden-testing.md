@@ -2,11 +2,13 @@
 
 Status: required for discovery-based golden fixtures in beta compiler modules
 
-The existing module-local harness described below remains in force while its
-goldens coexist with the independent language suite. The numbered
-`camp-testsuite` variant is described at the end; its own
-`projects/camp-compiler/modules/camp-testsuite/CHECKLIST.md` is the durable ID
-and purpose inventory.
+The existing module-local harness described below remains in force for
+`camp-syntax`'s own `tokens`/`cst` fixtures, a separate and permanent concern
+from the independent language suite. `camp-service`'s module-local `output`/
+`errors` fixtures were fully migrated into that suite and their runner
+retired (BETA-013). The numbered `camp-testsuite` variant is described at the
+end; its own `projects/camp-compiler/modules/camp-testsuite/CHECKLIST.md` is
+the durable ID and purpose inventory.
 
 Golden fixtures are Camp `@test` coverage. One ordinary parent `@test` per
 owning module discovers fixture files and calls one `@factorytest` per fixture.
@@ -244,7 +246,10 @@ fixture deliberately tests a beta integration boundary and says so.
 
 `camp-testsuite` is a separate test-only module. Its suite-owned support is
 not included by other modules, and it references `camp-service:shared` only.
-During migration the module-local support and goldens above remain intact.
+`camp-service`'s module-local `output`/`errors` support and goldens described
+above were fully retired once this suite proved their replacement;
+`camp-syntax`'s own module-local `tokens`/`cst` goldens remain intact as a
+distinct, permanent concern, not something this suite subsumes.
 The suite's 24 `goldens/<numbered-group>/` directories use the permanent
 `##-#-##-lowerCamelCase` IDs in its Checklist, not the old lane prefixes.
 Each group has one parent `@test` and discovers immediate active/skipped roots

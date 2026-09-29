@@ -1,9 +1,11 @@
 # Camp Service
 
-`camp-service` owns `output` and `errors` factorytest fixtures in `tests/assets/`.
-Active sources use the line-1 `//!expected MODE` preamble; a `NAME.skip.camp`
-fixture is reported as skipped without opening or executing its source. See
-`journals/standards/factorytest-golden-testing.md` for the shared contract.
+`camp-service` no longer owns any module-local factorytest fixtures; its
+former `output`/`errors` goldens in `tests/assets/` were fully migrated into
+the independent `camp-testsuite` language suite and the module-local runner
+retired. See `journals/standards/factorytest-golden-testing.md` for the
+shared contract and `camp-testsuite/README.md` for the suite that now owns
+this coverage.
 
 `camp-service` owns the exported compiler-as-a-service façade. Its service,
 workspace, and solution-snapshot objects are ordinary owning escaped classes.

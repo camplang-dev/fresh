@@ -38,10 +38,13 @@ invalid literals may share one golden when the single source deliberately
 tests the same rule family.
 
 The module links `camp-service` as a native shared project and `camp-build`
-statically for production build-model inspection. Its harness source
-under `src/camp_testsuite_*.camp` is a separate compilation from the older
-`camp-test-support` module, which remains unchanged during migration. No
-production module references this suite.
+statically for production build-model inspection. Its harness source under
+`src/camp_testsuite_*.camp` is a separate compilation from the older
+`camp-test-support` module. `camp-service`'s own asset-based `output`/`errors`
+golden fixtures and their discovery runner were fully migrated here and
+retired; `camp-test-support` itself is unchanged and remains in use only by
+`camp-syntax`'s separate `tokens`/`cst` golden mode. No production module
+references this suite.
 
 Run its tests from the beta repository root with:
 

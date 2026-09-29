@@ -130,8 +130,10 @@ These instructions apply to all work under `beta/`.
 - `camp-testsuite` is an independent test-only module and may reference only
   `camp-service` as a shared project. It owns `src/camp_testsuite_*.camp`
   harness implementation and numbered `goldens/` fixtures; production modules
-  do not reference it. The old support and goldens coexist until migration
-  proves their replacement.
+  do not reference it. `camp-service`'s old asset-based `output`/`errors`
+  golden fixtures and their runner were fully migrated and retired
+  (BETA-013); `camp-syntax` still owns a separate, out-of-scope `tokens`/`cst`
+  golden mode through its own asset-based fixtures.
 - The only approved exception is golden-test support: a compiler module may add
   exactly `../camp-test-support/src/*.camp` to its `.campbuild`. Every such file
   begins with `requires (TEST_MODULE);`, consumers never include the support

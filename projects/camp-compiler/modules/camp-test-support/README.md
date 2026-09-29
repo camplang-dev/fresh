@@ -5,8 +5,12 @@ factorytest golden fixtures: deterministic immediate-file discovery, fixture
 name and directive validation, mode/extension selection, UTF-8/LF-normalized
 file loading and writing, and the expected/actual comparison lifecycle. It
 knows nothing about tokens, CST, compiled output, or diagnostics; that
-representation-specific work belongs to the owning module (`camp-syntax` for
-token/CST goldens, `camp-service` for output/error goldens).
+representation-specific work belongs to the owning module. `camp-syntax` is
+its current consumer, for its own module-local token/CST goldens.
+`camp-service`'s former module-local output/error goldens were fully migrated
+into the independent `camp-testsuite` language suite and their runner
+retired; `camp-testsuite` implements its own discovery/comparison harness
+(`src/camp_testsuite_*.camp`) rather than consuming this project.
 
 See `beta/journals/standards/factorytest-golden-testing.md` for the complete
 fixture, mode, directive, and expected/actual lifecycle contracts this project
