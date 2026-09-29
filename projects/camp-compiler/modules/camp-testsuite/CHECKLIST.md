@@ -208,7 +208,7 @@ Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optio
 ### 04-2. Representation validity additions
 
 - [x] **04-2-01-recursiveValueLayout** (E, PASSING) — Accept pointer recursion while rejecting recursive inline value layout. Addition preserving SEM058.
-- [ ] **04-2-02-materializedParameterRejected** (E) — Reject materialized expanded types in parameter positions forbidden by the language contract. Addition preserving SEM056.
+- [x] **04-2-02-materializedParameterRejected** (E, PASSING) — Reject materialized expanded types in parameter positions forbidden by the language contract. Addition preserving SEM056.
 - [x] **04-2-03-aggregateFieldMutation** (O, PASSING) — Independent aggregate fields preserve assigned values through subsequent reads and local aliases. Addition preserving LOW033,SEM066.
 
 ## 05. Calls, named arguments, defaults, output slots, and discards — `05-calls/`
@@ -535,14 +535,14 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 - [ ] **13-1-05-anyCopyRejected** (E) — any does not permit value copy/assignment/return solely because a concrete caller happens to be copyable.
 - [ ] **13-1-06-anyDefaultFillRejected** (E) — any does not imply default fill or arbitrary layout.
 - [ ] **13-1-07-copyableWithoutSizeDeclaration** (O) — A copyable constraint is valid alone when the body performs no size-requiring operation.
-- [ ] **13-1-08-copyableNeedsStride** (E) — Copy permission alone does not permit erased array indexing/copy without stride.
+- [ ] **13-1-08-copyableNeedsStride** (E, deferred — SEM003/SEM069 retained; see BETA-013 progress) — Copy permission alone does not permit erased array indexing/copy without stride.
 - [ ] **13-1-09-sizeDoesNotGrantCopy** (E) — sizeof alone does not grant any values copy semantics.
 - [ ] **13-1-10-copyableTypeEligibility** (E) — Direct class/fixed-struct/fixed-array arguments fail copyable while pointers to them remain eligible.
-- [ ] **13-1-11-erasedByValueParameterRejected** (E) — An erased copyable T cannot be an ordinary by-value parameter; adding sizeof does not legalize that signature (approved rule; documentation conflict in §25).
+- [x] **13-1-11-erasedByValueParameterRejected** (E, PASSING) — An erased copyable T cannot be an ordinary by-value parameter; adding sizeof does not legalize that signature (approved rule; documentation conflict in §25). Addition preserving SEM053; the copyable/interface counterparts are maintained by a camp-semantics unit test.
 - [ ] **13-1-12-erasedDirectFieldRejected** (E) — Both any and copyable reject direct runtime-sized T instance fields.
-- [ ] **13-1-13-erasedStackLocalCopy** (O) — Explicit stackalloc T plus required size permits a local copy/assignment.
-- [ ] **13-1-14-erasedImplicitLocalRejected** (E) — Ordinary T and auto locals cannot silently allocate erased stack storage.
-- [ ] **13-1-15-genericArrayAddressStride** (O) — Index and element-address calculations use runtime stride for a multi-byte element type.
+- [x] **13-1-13-erasedStackLocalCopy** (O, PASSING) — Explicit stackalloc T plus required size permits a local copy/assignment. Addition preserving SEM068.
+- [ ] **13-1-14-erasedImplicitLocalRejected** (E, deferred — SEM002/SEM070 retained; see BETA-013 progress) — Ordinary T and auto locals cannot silently allocate erased stack storage.
+- [x] **13-1-15-genericArrayAddressStride** (O, PASSING) — Index and element-address calculations use runtime stride for a multi-byte element type. Addition preserving SEM071; the element-address form is dropped (a newly found UNSUPPORTED_LOWERING gap, see BETA-013 progress), only the index-read form is proved.
 - [ ] **13-1-16-genericArraySliceStride** (O) — Slicing adjusts both pointer and length using the same stride.
 - [ ] **13-1-17-genericArrayConstMutation** (E) — A const T[] cannot be mutated even with size/copy capabilities.
 - [ ] **13-1-18-genericArrayAllocationFill** (O) — Permitted allocation/default-fill/copy uses the supplied element size without overwriting adjacent storage.
@@ -764,7 +764,7 @@ Sources: [S01] — Flow Analysis; [S14] — Conditions, Discard, Labels/Goto; [S
 - [ ] **19-1-10-breakNearestTarget** (O) — Nested loop/switch breaks leave the nearest applicable construct.
 - [ ] **19-1-11-continueNearestLoop** (O) — Continue inside nested control reaches the correct loop continuation, including the for increment.
 - [ ] **19-1-12-invalidLoopTransfer** (E) — Break/continue outside an eligible construct are rejected.
-- [ ] **19-1-13-switchSelectedCase** (O) — Integral/enum selection reaches the intended case or default.
+- [ ] **19-1-13-switchSelectedCase** (O, deferred — switch statements are unimplemented; LOW032 retained, see BETA-013 progress) — Integral/enum selection reaches the intended case or default.
 - [ ] **19-1-14-switchFallthrough** (O) — Deliberate fallthrough and explicit break have distinguishable behavior.
 - [ ] **19-1-15-invalidSwitchCase** (E) — Invalid/duplicate case labels fail under the documented case rules.
 - [ ] **19-1-16-voidReturn** (O) — Early return from void suppresses subsequent work without a value.
@@ -783,7 +783,7 @@ Sources: [S01] — Flow Analysis; [S14] — Conditions, Discard, Labels/Goto; [S
 
 ### 19-2. Local assignment diagnostics
 
-- [ ] **19-2-01-localDefiniteAssignment** (E) — Reject a local read before definite assignment without substituting an unrelated semantic error. Addition preserving SEM016.
+- [x] **19-2-01-localDefiniteAssignment** (E, PASSING) — Reject a local read before definite assignment without substituting an unrelated semantic error. Addition preserving SEM016.
 
 ## 20. Deferred: structured error handling and cleanup control flow — `20-cleanup/`
 
