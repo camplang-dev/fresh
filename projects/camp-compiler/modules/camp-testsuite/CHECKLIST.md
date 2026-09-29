@@ -125,7 +125,7 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 
 - [x] **03-1-01-integerLiteralTargets** (O, PASSING) — Literal target typing preserves signed/unsigned boundary values and fixed integer widths without selecting a target.
 - [ ] **03-1-02-integerLiteralOverflow** (E) — A literal outside its target range is rejected without truncation.
-- [x] **03-1-03-floatingExpressions** (O, PASSING) — Float/double arithmetic and comparison produce discriminating values; log comparisons if no floating logging intrinsic exists.
+- [x] **03-1-03-floatingExpressions** (O, PASSING) — Float/double arithmetic and comparison produce discriminating values; log comparisons if no floating logging intrinsic exists. Already fully covers RUN009's content (float multiply, widen to double, add, `(int)` conversion) plus comparisons; RUN009 retired with no changes needed here.
 - [x] **03-1-04-numericArithmetic** (O, PASSING) — Runtime operands exercise unary and arithmetic operators independently of constant folding.
 - [x] **03-1-05-integerBitOperations** (O, PASSING) — Bitwise operations and shifts preserve selected-width/signedness semantics. The active golden observes signed `-8 >> 1` as `-4`, unsigned `8 >> 1` as `4`, and combined bitwise results.
 - [ ] **03-1-06-numericComparisons** (O) — Equality and ordering produce booleans, including a signedness-sensitive case.
@@ -192,7 +192,7 @@ Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optio
 - [ ] **04-1-11-fixedPointerDereference** (O) — Dereferencing a fixed-array pointer permits indexing, slicing, and view conversion of the storage object.
 - [ ] **04-1-12-fixedPointerNotView** (E) — Those operations cannot implicitly treat an undereferenced fixed-array pointer as an array view.
 - [ ] **04-1-13-fixedArrayInitializerRules** (E) — Reject unsupported fixed-array initialization and direct fixed-array parameter forms.
-- [ ] **04-1-14-optionalStateTransport** (O) — Empty/present optionals preserve payload and specified bit across a call and return. GAP, confirmed in Phase 20E as a genuinely missing feature, not a diagnostic gap: `.specified`/`.value` have no synthetic-member semantic binding (unlike array's `.length`/`.elements`) and no lowering support for reading OPTIONAL storage. `??` is not a supported Camp operator and must not be used.
+- [ ] **04-1-14-optionalStateTransport** (O) — Empty/present optionals preserve payload and specified bit across a call and return. GAP, confirmed in Phase 20E as a genuinely missing feature, not a diagnostic gap: `.specified`/`.value` have no synthetic-member semantic binding (unlike array's `.length`/`.elements`) and no lowering support for reading OPTIONAL storage. `??` is not a supported Camp operator and must not be used. LOW011/RUN012 retired with no replacement: their optional facts were never actually observed (a dead local), and real optional-state observation is deferred to this ID once `.specified`/`.value` exist.
 - [ ] **04-1-15-optionalExpandedPayload** (O) — An optional whose payload needs materialized storage preserves the complete payload.
 - [ ] **04-1-16-optionalShapeConversion** (E) — A cast cannot reinterpret only the payload while losing the specified bit.
 - [ ] **04-1-17-groupedParamsTransport** (O) — A documented params/grouped value passes and returns its components in source order.
@@ -604,7 +604,7 @@ Sources: [S09] in full; [S04] — Callable Compatibility; [S07] — Callable Asc
 
 ### 15-1. Core contracts
 
-- [ ] **15-1-01-interfaceSlotSourceShape** (O, deferred) — Source-visible vtable field access type-checks against the declared slot and executes it. A direct call of the field returns values from the wrong receiver storage; EXP009 remains active until this is fixed.
+- [x] **15-1-01-interfaceSlotSourceShape** (O, PASSING) — Source-visible vtable field access type-checks against the declared slot and executes it. Root-caused the "wrong receiver" symptom: it was a fixture bug, not a compiler defect — a raw `vtableof(T: Interface).method` slot's function-pointer type takes the concrete/erased receiver (`T*`), not the wrapped interface reference (`Interface*`); calling it with the interface reference reads unrelated memory as `this`. Confirmed by direct probe: `fn ReturnType(Interface*, ...)` gives garbage, `fn ReturnType(T*, ...)` gives correct results for both a class and a struct receiver. Retires EXP009 and RUN017 (the latter's own scenario, ordinary — not raw-slot — interface dispatch, was already fully proven by `10-3-05`).
 - [ ] **15-1-02-interfaceInstanceVsTable** (E) — A vtable capability cannot be used as an instance pointer or vice versa.
 - [ ] **15-1-03-explicitInterfaceAscription** (O) — A marked class method and a marked struct method satisfy and execute the intended interface slots.
 - [ ] **15-1-04-missingInterfaceMarker** (E) — A same-name compatible method without the required explicit marker does not silently implement a slot.
@@ -614,7 +614,7 @@ Sources: [S09] in full; [S04] — Callable Compatibility; [S07] — Callable Asc
 - [ ] **15-1-08-interfaceReturnMismatch** (E) — An incompatible logical return cannot satisfy the interface slot.
 - [ ] **15-1-09-interfaceOutputMismatch** (E) — Missing or incompatible out/result slots cannot satisfy the interface signature.
 - [x] **15-1-10-interfaceErrorMismatch** (E, PASSING) — A different thrown contract cannot silently satisfy the interface slot. Addition preserving SEM005.
-- [ ] **15-1-11-interfaceAllocatorMismatch** (E) — Missing or incompatible within parameters cannot satisfy a requiring slot.
+- [x] **15-1-11-interfaceAllocatorMismatch** (E, PASSING) — Missing or incompatible within parameters cannot satisfy a requiring slot. Added the cause-specific `SEMANTIC_INTERFACE_ALLOCATOR_MISMATCH` diagnostic (`validateSemanticInterfaceImplementations` in `camp_signature_bind.camp`, previously a generic `INVALID_SIGNATURE`), with a related-location pointer back to the interface's own declared signature. Retires SEM051.
 - [ ] **15-1-12-interfaceLifetimeMismatch** (E) — Conformance cannot weaken the slot's parameter/result lifetime guarantees.
 - [ ] **15-1-13-interfaceCallSpecMismatch** (E) — A target/calling-convention mismatch is rejected rather than hidden in a dispatch thunk.
 - [ ] **15-1-14-interfaceOverloadAscription** (O) — Concrete overload entries implement the correct interface family slots without selector movement.
@@ -1018,15 +1018,15 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 
 ### 24-7. Executable and intrinsic language contracts
 
-- [ ] **24-7-01-executableEntryMissing** (E) — An executable project with no valid entry receives an entry diagnostic; a library does not require main. Addition preserving ERR003.
-- [ ] **24-7-02-executableEntrySignature** (E; ARTIFACT GAP — active transcript is not completed language coverage) — An exported executable entry with a void result is rejected without depending on a beta status enum. Addition preserving ERR006.
+- [ ] **24-7-01-executableEntryMissing** (E; SKIPPED — no artifact-mode selection in beta yet) — An executable project with no valid entry receives an entry diagnostic; a library does not require main. ERR003 retired with no replacement: the beta compiler cannot yet select executable vs. library output mode at all, so this cannot be exercised target-neutrally; not ready to test until that capability exists.
+- [ ] **24-7-02-executableEntrySignature** (E; SKIPPED — no artifact-mode selection in beta yet) — An exported executable entry with a void result is rejected without depending on a beta status enum. Changed from active (artifact-gap-annotated) to skip, and ERR006 retired with no replacement: the beta compiler cannot yet select executable vs. library output mode at all, so this cannot be exercised target-neutrally; not ready to test until that capability exists.
 - [x] **24-7-03-logRecordOrdering** (O, PASSING) — Distinct intrinsic log records preserve call order before an observable nonzero result. Addition preserving RUN002.
 - [x] **24-7-04-logScalarRendering** (O, PASSING) — Declared boolean, signed, unsigned, and hexadecimal intrinsics render representative values canonically. Addition preserving SEM038,LOW023,LOW025.
 - [x] **24-7-05-logTextRendering** (O, PASSING) — String and counted UTF-8 intrinsic calls render their respective inputs and preserve record boundaries. Addition preserving RUN003,LOW022,LOW024,LOW029. Covers a `string`-typed variable through both intrinsics and a mutable `char[]` array through the counted intrinsic. The fixture supplies `getLength(overload string this)` because the suite has no standard library.
 - [x] **24-7-06-logDeclarationRejected** (E, PASSING) — An extern matching a reserved log symbol but declaring an invalid signature is rejected. Addition preserving SEM039.
 - [x] **24-7-07-logSymbolMatching** (O, PASSING) — Explicit symbol aliases bind intrinsics while nonmatching symbols remain ordinary functions. Addition preserving SEM040,SEM063.
 - [ ] **24-7-08-externWrapperCall** (O) — A generic wrapper calls a named native function with correct argument/result transport; use real explicit provider inputs. RUN006 retired with no replacement: generics are erased in Camp, so calling an extern through one is no different from any other call site — not a distinct test surface. RUN006 itself was also invalid as written: `T: integer` is not a real constraint (the beta self-hosted binder accepts it as an undocumented, spec-disagreeing alias — see the new outstanding finding), and it implicitly converted the erased `T` argument to `int` without a cast, which the reference compiler correctly rejects.
-- [ ] **24-7-09-unexportedEntrySignature** (E; ARTIFACT GAP — active transcript is not completed language coverage) — An unexported executable entry with a void result is rejected in its own golden. Addition preserving ERR004.
+- [ ] **24-7-09-unexportedEntrySignature** (E; SKIPPED — no artifact-mode selection in beta yet) — An unexported executable entry with a void result is rejected in its own golden. Changed from active (artifact-gap-annotated) to skip, and ERR004 retired with no replacement: the beta compiler cannot yet select executable vs. library output mode at all, so this cannot be exercised target-neutrally; not ready to test until that capability exists.
 
 ## 25. Specification conflicts, review boundaries, and source coverage
 
