@@ -570,7 +570,7 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 
 ### 13-2. Generic storage and recursion
 
-- [x] **13-2-01-genericCarrierFields** (O, PASSING) — Construct carrier-constrained generic aggregates and preserve field values across independent instances and cleanup. Addition preserving LOW002,LOW006,RUN005.
+- [x] **13-2-01-genericCarrierFields** (O, PASSING) — Construct carrier-constrained generic aggregates and preserve field values across independent instances and cleanup. Addition preserving LOW002,LOW006,RUN005. `Slot<T: integer>` corrected to `Slot<T: int>`: `integer` was an undocumented, invalid constraint the beta binder wrongly accepted as an alias (removed from `camp_type_bind.camp`/`camp_signature_bind.camp`); `int` is the only concrete type this golden ever instantiates it with.
 - [x] **13-2-02-genericRecursiveCalls** (O, PASSING) — Recursive generic calls preserve borrowed arguments, termination, and returned values without specialization assumptions. Addition preserving LOW036.
 
 ## 14. Callable values and explicit ascription — `14-callables/`
@@ -708,7 +708,7 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 
 ### 17-2. Source helpers and allocator syntax
 
-- [x] **17-2-01-lifecycleSourceHelpers** (O, PASSING) — Source-visible generated create/destroy helpers agree with construction/deletion syntax on distinct owned instances. Addition preserving EXP012,EXP015,LOW035.
+- [x] **17-2-01-lifecycleSourceHelpers** (O, PASSING) — Source-visible generated create/destroy helpers agree with construction/deletion syntax on distinct owned instances. Addition preserving EXP012,EXP015,LOW035. `Box<T: integer>` corrected to `Box<T: int>` for the same reason as `13-2-01`.
 - [x] **17-2-02-withinContextGrammar** (C, PASSING) — Distinguish within parameters, expression contexts, and block contexts in source syntax. Addition preserving SYN006.
 - [x] **17-2-03-legacyWithinArgumentRejected** (E, PASSING) — Reject passing within as a call argument and identify the supported allocator-context form. Addition preserving ERR002.
 - [x] **17-2-04-allocationNullSkipsConstructor** (O, PASSING) — A failing custom allocator prevents constructor execution and does not produce a spurious release. Addition preserving EXP008.
