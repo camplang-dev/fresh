@@ -530,8 +530,8 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 
 - [x] **13-1-01-genericExplicitAndInferredCalls** (O, PASSING) — Explicit and inferred type arguments produce the same documented source behavior. Addition preserving SEM050 (trailing generic inference over an explicit-selector overload family).
 - [ ] **13-1-02-genericScopeOwnership** (E) — Containing type parameters are visible to members, while unrelated function parameters do not leak into other declarations.
-- [ ] **13-1-03-representationCarrierGeneric** (O) — A representation-known integral/pointer constraint permits only its documented carrier operations.
-- [ ] **13-1-04-anyBorrowTransport** (O) — any values can pass through permitted reference/storage surfaces without a value copy.
+- [x] **13-1-03-representationCarrierGeneric** (O, PASSING) — A representation-known integral/pointer constraint permits only its documented carrier operations. Addition preserving LOW007, SEM060, SEM065.
+- [x] **13-1-04-anyBorrowTransport** (O, PASSING) — any values can pass through permitted reference/storage surfaces without a value copy. Addition preserving SEM025.
 - [ ] **13-1-05-anyCopyRejected** (E) — any does not permit value copy/assignment/return solely because a concrete caller happens to be copyable.
 - [ ] **13-1-06-anyDefaultFillRejected** (E) — any does not imply default fill or arbitrary layout.
 - [ ] **13-1-07-copyableWithoutSizeDeclaration** (O) — A copyable constraint is valid alone when the body performs no size-requiring operation.
@@ -547,7 +547,7 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 - [ ] **13-1-17-genericArrayConstMutation** (E) — A const T[] cannot be mutated even with size/copy capabilities.
 - [ ] **13-1-18-genericArrayAllocationFill** (O) — Permitted allocation/default-fill/copy uses the supplied element size without overwriting adjacent storage.
 - [ ] **13-1-19-genericArrayForeachStorage** (O) — Non-generator foreach with stackalloc T produces successive values through correctly sized local storage.
-- [ ] **13-1-20-sizeArgumentForwarding** (O) — Implicit concrete sizeof and explicit forwarded sizeof give the same behavior through nested generic calls.
+- [x] **13-1-20-sizeArgumentForwarding** (O, PASSING) — Implicit concrete sizeof and explicit forwarded sizeof give the same behavior through nested generic calls. Addition preserving LOW008, SEM001's size fact.
 - [ ] **13-1-21-storedSizeCapability** (O) — An instance method performs size-dependent work after the constructor's supplied size context has returned.
 - [ ] **13-1-22-concreteVtableCapability** (O) — vtableof of a valid concrete implementer dispatches through the intended interface.
 - [ ] **13-1-23-genericVtableCapability** (O) — A constrained generic call forwards the correct vtable through another helper.
@@ -562,15 +562,15 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 - [ ] **13-1-32-genericStaticInferenceFailure** (E) — Out-of-scope static access cannot borrow unrelated ambient type parameters.
 - [ ] **13-1-33-genericCallableSubstitution** (O) — Generic callable parameters/results/receiver and hidden slots use consistent substitution.
 - [ ] **13-1-34-genericCallableNominality** (E) — Equal erased callable shapes do not erase callable-newtype identity.
-- [ ] **13-1-35-typeNameTypeOperand** (O) — Supported concrete/alias/qualified/composed type operands produce source type names independent of symbol overrides.
+- [ ] **13-1-35-typeNameTypeOperand** (O, held for §25 typenameof reconciliation plus a newly found typenameof binding/lowering gap; see BETA-013 progress) — Supported concrete/alias/qualified/composed type operands produce source type names independent of symbol overrides.
 - [ ] **13-1-36-typeNameValueOperandRejected** (E) — Variables, fields, methods, enum values, and component expressions are not type operands.
 - [ ] **13-1-37-typeNameNotOtherCapability** (E) — A type-name value does not prove size, copyability, or interface dispatch.
 - [ ] **13-1-38-typeNameExactExpression** (E, held for §25 resolution; DEFERRED) — Freeze missing-name-capability expectations for composed erased type expressions only after reconciling the conflicting typenameof contract.
 
 ### 13-2. Generic storage and recursion
 
-- [ ] **13-2-01-genericCarrierFields** (O) — Construct carrier-constrained generic aggregates and preserve field values across independent instances and cleanup. Addition preserving LOW002,LOW006,RUN005.
-- [ ] **13-2-02-genericRecursiveCalls** (O) — Recursive generic calls preserve borrowed arguments, termination, and returned values without specialization assumptions. Addition preserving LOW036.
+- [x] **13-2-01-genericCarrierFields** (O, PASSING) — Construct carrier-constrained generic aggregates and preserve field values across independent instances and cleanup. Addition preserving LOW002,LOW006,RUN005.
+- [x] **13-2-02-genericRecursiveCalls** (O, PASSING) — Recursive generic calls preserve borrowed arguments, termination, and returned values without specialization assumptions. Addition preserving LOW036.
 
 ## 14. Callable values and explicit ascription — `14-callables/`
 
