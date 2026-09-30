@@ -16,6 +16,47 @@ These instructions apply to all work under `beta/`.
 - Alpha may be invoked only as a pinned external bootstrap tool or behavior
   oracle where the active stage permits it.
 
+## Beta issue tracking
+
+- Track beta issues with `tix` from the parent camplang workspace root. Its
+  central `tickets/` directory is intentionally outside beta and unversioned.
+  Ticket management is permitted outside the implementation boundary. Do not
+  create repo-local or remote ticket stores.
+- Follow the ticket workflow in the workspace's
+  `handoffs/beta-handoff-onboarding.md`, including direct assignments,
+  preparation, commits, testing, and review. `fix ticket <id>` authorizes a
+  scoped fix, verification, and commit, but no push; `prepare to fix` waits for
+  a start instruction. Numbered-stage requirements still apply where relevant.
+- Every beta ticket has tag `beta`; compiler tickets also use `camp` and/or
+  `waystone` as applicable. Other tags require prior user approval; suggest
+  new tags instead of inventing them.
+- Search existing tickets before recommending a new one. Creating tickets
+  requires approval unless autonomous creation was explicitly authorized.
+  Assigned tickets may be updated with status, notes, acceptance checkboxes,
+  and dependencies without another approval; do not silently change scope.
+- Keep concise timestamped ticket notes for decisions, blockers, and results.
+  Implementation agents submit verified committed work as `review`; the user
+  or orchestrator accepts it as `done`. Do not delete/archive tickets without
+  instruction. Use `on-hold` and a next-action note for blocked work.
+- Canonical plans remain authoritative for architecture and numbered stages.
+  Tickets track actionable issues; avoid parallel issue-status records in
+  journals. Bootstrap defects continue under the existing
+  `dev/tests/OutstandingBugs.md` protocol, including its standing authorization
+  to record confirmed bugs. A separate beta blocker ticket requires approval.
+- Language-feature tickets must reference camp-testsuite golden IDs or the
+  appropriate Checklist section. Fixes/additions normally activate a skipped
+  golden, expand an existing purpose, repair a failing golden, or add an
+  approved new golden. Prefer coherent expansion before proposing a new ID;
+  obtain approval for new goldens unless already authorized. Existing reserved
+  placeholders may be activated within the assigned scope without a new gate.
+- Use source-visible goldens for observable language syntax, semantics,
+  expansion and lowering behavior. API/internal-contract tests remain at their
+  owners; they are not a substitute for adequate language golden evidence.
+  Preserve original facts, stable IDs and logical failure boundaries. Update
+  purpose comments and the suite Checklist, review changed expected outputs,
+  and record golden IDs/results in the ticket completion note. Follow the full
+  language-ticket policy in the beta onboarding document.
+
 ## Local and sensitive information
 
 - Store host names, connection commands, credentials, private paths, and other
@@ -46,8 +87,10 @@ These instructions apply to all work under `beta/`.
 - Keep `journals/milestones.md` brief. Stage checkboxes and `Beta-Stage` commit
   trailers are the completion record; a separate evidence file or closure
   ledger is not required.
-- Keep only unresolved items in `journals/open-items.md`. Remove an item when it
-  is resolved instead of preserving its resolution as an audit trail.
+- Track new actionable issues in tix under its approval policy. Retain existing
+  `journals/open-items.md` entries until resolved or explicitly migrated; remove
+  resolved entries instead of preserving an audit trail. Do not duplicate a
+  ticket's status there.
 
 ## Work protocol
 
@@ -167,8 +210,9 @@ These instructions apply to all work under `beta/`.
 
 - A passing test without a required platform, artifact, measurement, or
   compatibility result does not close a criterion.
-- Do not mark deferred work complete. Keep a concrete unresolved item in
-  `journals/open-items.md` only when it needs an owner, consequence, and revisit
-  trigger beyond what the canonical plans already say.
+- Do not mark deferred work complete. When an unresolved issue needs tracking
+  beyond the canonical plans, recommend a tix ticket with its consequence and
+  next action; create it only when authorized. Until approval, report the
+  finding in the assigned ticket or required handoff response.
 - Do not weaken a criterion to match the implementation. Update the plan only
   through an explicit reviewed planning decision.
