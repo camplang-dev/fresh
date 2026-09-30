@@ -22,6 +22,12 @@ These instructions apply to all work under `beta/`.
   central `tickets/` directory is intentionally outside beta and unversioned.
   Ticket management is permitted outside the implementation boundary. Do not
   create repo-local or remote ticket stores.
+- Make all ticket changes through tix commands, never direct ticket-file
+  edits. Use `tix edit` for body changes without a dedicated command; command
+  failures do not authorize bypassing tix. Criteria use the exact heading
+  `## Acceptance Criteria`. `tix check <id> <number>` toggles one 1-based
+  checkbox per invocation; inspect current state before changing it and
+  verify afterward. See onboarding for command usage and error handling.
 - Follow the ticket workflow in the workspace's
   `handoffs/beta-handoff-onboarding.md`, including direct assignments,
   preparation, commits, testing, and review. `fix ticket <id>` authorizes a
