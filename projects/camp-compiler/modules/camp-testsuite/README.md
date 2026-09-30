@@ -39,11 +39,13 @@ tests the same rule family.
 
 The module links `camp-service` as a native shared project and `camp-build`
 statically for production build-model inspection. Its harness source under
-`src/camp_testsuite_*.camp` is a separate compilation from the older
-`camp-test-support` module. `camp-service`'s own asset-based `output`/`errors`
-golden fixtures and their discovery runner were fully migrated here and
-retired; `camp-test-support` itself is unchanged and remains in use only by
-`camp-syntax`'s separate `tokens`/`cst` golden mode. No production module
+`src/camp_testsuite_*.camp` is an independent implementation, not a consumer
+of the now-removed `camp-test-support` module: `camp-service`'s and
+`camp-syntax`'s own former asset-based module-local golden fixtures and
+discovery runners were both fully migrated/retired before this suite took
+over their coverage, leaving `camp-test-support` with no remaining consumer
+(BETA-013 removed it; see `journals/standards/factorytest-golden-testing.md`
+to reinstate the pattern if a future module needs it). No production module
 references this suite.
 
 Run its tests from the beta repository root with:

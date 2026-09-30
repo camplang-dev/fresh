@@ -2,13 +2,18 @@
 
 Status: required for discovery-based golden fixtures in beta compiler modules
 
-The existing module-local harness described below remains in force for
-`camp-syntax`'s own `tokens`/`cst` fixtures, a separate and permanent concern
-from the independent language suite. `camp-service`'s module-local `output`/
-`errors` fixtures were fully migrated into that suite and their runner
-retired (BETA-013). The numbered `camp-testsuite` variant is described at the
-end; its own `projects/camp-compiler/modules/camp-testsuite/CHECKLIST.md` is
-the durable ID and purpose inventory.
+The module-local harness described below is not currently used by any
+module: `camp-service`'s module-local `output`/`errors` fixtures and
+`camp-syntax`'s module-local `tokens`/`cst` fixtures were both fully
+migrated away (the latter before BETA-013 began; the former during it), and
+both modules' discovery runners and their `camp-test-support` build
+inclusion were retired once confirmed dead (BETA-013's 20M), which removed
+`camp-test-support` itself as it had no remaining consumer. This section's
+contract remains the standard for a module that adopts this pattern again;
+retrieve `camp-test-support` from Git history to reinstate it. The numbered
+`camp-testsuite` variant is described at the end; its own
+`projects/camp-compiler/modules/camp-testsuite/CHECKLIST.md` is the durable
+ID and purpose inventory.
 
 Golden fixtures are Camp `@test` coverage. One ordinary parent `@test` per
 owning module discovers fixture files and calls one `@factorytest` per fixture.
@@ -41,9 +46,13 @@ passes.
 
 ## Shared support and ownership
 
-`projects/camp-compiler/modules/camp-test-support` owns representation-neutral
-support: discovery, naming, directive parsing, file loading and normalization,
-expected/actual comparison, and cleanup. It is a real project with its own tests.
+A `projects/camp-compiler/modules/camp-test-support` project, when it exists,
+owns representation-neutral support: discovery, naming, directive parsing,
+file loading and normalization, expected/actual comparison, and cleanup. It
+is a real project with its own tests. No such project currently exists in
+the repository (BETA-013 removed it once both its consumers retired); this
+section describes the contract to recreate one, sourced from Git history,
+if a module needs this pattern again.
 
 Its `src/*.camp` files begin with `requires (TEST_MODULE);`. A participating
 module adds exactly `../camp-test-support/src/*.camp` to its `.campbuild`; that
@@ -246,10 +255,12 @@ fixture deliberately tests a beta integration boundary and says so.
 
 `camp-testsuite` is a separate test-only module. Its suite-owned support is
 not included by other modules, and it references `camp-service:shared` only.
-`camp-service`'s module-local `output`/`errors` support and goldens described
-above were fully retired once this suite proved their replacement;
-`camp-syntax`'s own module-local `tokens`/`cst` goldens remain intact as a
-distinct, permanent concern, not something this suite subsumes.
+Both `camp-service`'s module-local `output`/`errors` and `camp-syntax`'s
+module-local `tokens`/`cst` support and goldens described above are fully
+retired; this suite does not implement token/CST projection for its own
+goldens, so that representation-specific proof is not currently exercised by
+any golden fixture anywhere in the repository (ordinary unit tests in
+`camp-syntax` still cover lexing/parsing directly).
 The suite's 24 `goldens/<numbered-group>/` directories use the permanent
 `##-#-##-lowerCamelCase` IDs in its Checklist, not the old lane prefixes.
 Each group has one parent `@test` and discovers immediate active/skipped roots

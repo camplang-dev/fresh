@@ -4,10 +4,16 @@
 full-fidelity syntax tree. It depends on `camp-core` and, for its CST JSON
 projector, a static reference to `ext-json`.
 
-`camp-syntax` also directly includes `camp-test-support`'s guarded
-`src/*.camp` files (see `beta/AGENTS.md`) to build and run the `tokens`/`cst`
-factorytest golden fixtures under `tests/assets/`; see
-`journals/standards/factorytest-golden-testing.md` for the complete contract.
+`camp-syntax` no longer owns any module-local `tokens`/`cst` factorytest
+fixtures; its `tests/assets/` fixtures were already migrated away before
+BETA-013 (its last `SYN`-prefixed fixtures were removed alongside new
+camp-testsuite entries in the same pre-BETA-013 commit), leaving the
+directory empty. Its former `camp-test-support` build inclusion and
+discovery-based runner sat unused until BETA-013's 20M confirmed no
+fixture or other consumer needed them and retired both. See
+`journals/standards/factorytest-golden-testing.md` for the shared
+discovery/comparison contract those fixtures once used, and for how to
+reinstate a module-local `tokens`/`cst` lane if a future need arises.
 
 The lexer accepts a borrowed UTF-8 `const char[]` view and returns compact
 32-bit span records. Token text remains in the caller's source view; callers

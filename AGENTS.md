@@ -130,16 +130,20 @@ These instructions apply to all work under `beta/`.
 - `camp-testsuite` is an independent test-only module and may reference only
   `camp-service` as a shared project. It owns `src/camp_testsuite_*.camp`
   harness implementation and numbered `goldens/` fixtures; production modules
-  do not reference it. `camp-service`'s old asset-based `output`/`errors`
-  golden fixtures and their runner were fully migrated and retired
-  (BETA-013); `camp-syntax` still owns a separate, out-of-scope `tokens`/`cst`
-  golden mode through its own asset-based fixtures.
-- The only approved exception is golden-test support: a compiler module may add
-  exactly `../camp-test-support/src/*.camp` to its `.campbuild`. Every such file
-  begins with `requires (TEST_MODULE);`, consumers never include the support
-  project's `tests/*.camp`, and structure validation allowlists only this
-  pattern. Direct inclusion does not make the support project's references
-  transitive, so shared support uses only dependencies every consumer has.
+  do not reference it. `camp-service`'s and `camp-syntax`'s old asset-based
+  module-local golden fixtures and runners are both fully retired (BETA-013);
+  neither owns any module-local golden fixtures any more.
+- The one approved exception for a module wanting discovery-based golden
+  fixtures of its own is golden-test support: it may add a guarded,
+  representation-neutral `camp-test-support` project's `src/*.camp` (every
+  file beginning `requires (TEST_MODULE);`) directly into its own
+  `.campbuild`, never its `tests/*.camp`, with structure validation
+  allowlisting only that exact inclusion pattern so direct inclusion never
+  becomes transitive. No module currently exercises this exception (both
+  former consumers are retired, so the `camp-test-support` project itself was
+  removed); see `journals/standards/factorytest-golden-testing.md` for the
+  full contract and retrieve the project from Git history to reinstate it if
+  a module needs it again.
 - Never use alpha's legacy `call(..., within allocator)` argument form; apply
   allocation context as `within (allocator) call(...)`. The beta compiler must
   reject `within` as an argument modifier.
