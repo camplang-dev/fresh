@@ -670,7 +670,7 @@ Sources: [S10] in full; [S05] — Construction and Retention; [S14] — Aggregat
 - [ ] **17-1-02-constructorMissingArgument** (E) — Missing required arguments are diagnosed before allocation/lowering.
 - [ ] **17-1-03-lifecycleDeclarationPlacement** (E) — Reject out-of-scope lifecycle declarations and unsupported ordinary callable ascription.
 - [ ] **17-1-04-destructorReturnRejected** (E) — Destructors cannot return values.
-- [x] **17-1-05-generatedDefaultConstruction** (O, PASSING) — Permitted default construction initializes source fields and needed interface/virtual state.
+- [x] **17-1-05-generatedDefaultConstruction** (O, PASSING) — Permitted default construction initializes source fields and needed interface/virtual state. A struct holding another struct by value, two levels deep, default-constructs its nested fields inline and independently per instance (ticket 6be0); nested struct fields are stored inline in the lowered aggregate.
 - [ ] **17-1-06-structDefiniteAssignment** (E) — Every required struct field must be initialized before constructor completion.
 - [ ] **17-1-07-fixedStructNoCopy** (E) — A fixed struct cannot gain implicit value copying or by-value transport.
 - [ ] **17-1-08-copyableStructFieldRestriction** (E) — An ordinary copyable struct cannot contain a direct class/fixed-struct field.
