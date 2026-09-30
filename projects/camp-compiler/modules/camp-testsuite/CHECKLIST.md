@@ -634,8 +634,8 @@ Sources: [S09] in full; [S04] — Callable Compatibility; [S07] — Callable Asc
 - [x] **15-1-28-openClassConstructorInterface** (E, PASSING) — A constructor-bearing interface rejects a non-sealed class implementer. New `UNSEALED_INTERFACE_CONSTRUCTOR` semantic diagnostic; retires SEM072.
 - [ ] **15-1-29-interfaceDestructorContract** (E) — Parameterless and within destructor slots are exact, distinct contracts.
 - [ ] **15-1-30-interfaceLifecycleInitializer** (E) — Constructors/destructors cannot use ordinary default/optional vtable initializers.
-- [x] **15-1-31-interfaceDestroyRetainedOwner** (O, PASSING) — Interface destruction of a retained-allocator class runs its destructor and frees the complete object with the retained allocator. Addition preserving EXP017.
-- [x] **15-1-32-interfaceDestroyExplicitOwner** (O, PASSING) — An ordinary explicit-within lifecycle receives the caller's allocator and matches the declared interface contract. Addition preserving EXP018.
+- [x] **15-1-31-interfaceDestroyRetainedOwner** (O, PASSING) — Interface destruction of a retained-allocator class runs its destructor and frees the complete object with the retained allocator. Addition preserving EXP017. Ticket 2482: the same holds when the object is deleted through an interface-typed local (`IRetained* view = item; delete view;`), which calls the interface's destroy slot and frees the carried object, not the interface carrier.
+- [x] **15-1-32-interfaceDestroyExplicitOwner** (O, PASSING) — An ordinary explicit-within lifecycle receives the caller's allocator and matches the declared interface contract. Addition preserving EXP018. Ticket 2482: a heap object deleted through an interface-typed local (`IManaged* view = item; delete view;`) runs one destructor with the caller's allocator and is released once through the tracking allocator.
 - [ ] **15-1-33-externInterfaceBoundary** (E) — Interface participation cannot invent Camp fields/lifecycle for an extern class lacking a supporting extern surface.
 
 ## 16. Abstract and virtual class hierarchies — `16-hierarchies/`
