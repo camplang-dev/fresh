@@ -14,7 +14,7 @@ This is the complete ID-assigned Semantic Golden Checklist, originating in `beta
 
 ## Contract and numbering
 
-- 742 reserved entries: 688 original entries plus 54 narrowly scoped additions needed to replace existing fixtures faithfully. 712 are language/syntax candidates; 30 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite.
+- 746 reserved entries: 688 original entries plus 58 narrowly scoped additions needed to replace existing fixtures faithfully. 716 are language/syntax candidates; 30 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite.
 - Group/section/test identifiers are permanent, not recalculated from future document order. Append within a section; never recycle or renumber. Existing unsectioned groups use section 1. File pattern is `##-#-##-camelCaseName[.skip].camp`.
 - Initial placeholder creation is complete; do not recreate or reset existing fixtures. Unimplemented entries retain skipped, code-free placeholders with `// Purpose:` and no required expected output. Optional `//!expected` mode is only a hint; do not force a future project test into a single-source shape.
 - Only IDs referenced by the migration matrix, plus separately compiled case splits needed to fulfill those mapped purposes, may be activated in this handoff. All other placeholders remain future work. A referenced ID still requires its full purpose, then any additional facts needed to replace old rows; adjacency in this document does not authorize extra tests.
@@ -52,6 +52,8 @@ Sources: [S01] — Source Files, Prelude, Namespace Context, Analysis Scopes, De
 - [ ] **01-1-18-ordinaryAliases** (O) — Type and declaration aliases resolve to their original semantic target without creating a new nominal type.
 - [x] **01-1-19-aliasCycleRejected** (E, PASSING) — Reject cyclic declaration aliases when resolving the alias rather than silently accepting unusable declarations. A used cycle (`Left value = 0;` over `alias Left = Right; alias Right = Left;`) now reports `SEMANTIC_ALIAS_CYCLE` at the local's type; an unused cycle stays lazy and unreported. Only local declarations report the cause-specific diagnostic (ticket 5cb8); a parameter of a cyclic alias type still reports a generic invalid-parameter failure and a field is not checked. SYM005 was retired because its duplicate declaration failed before its alias cycle could be exercised; duplicate rejection is already covered by `01-1-11`.
 - [ ] **01-1-20-missingFunctionBody** (E) — Reject a function or method declared without a body unless it is extern or abstract. GAP: the compiler currently accepts a bodiless function (`void f(int v);`) and a bodiless class method silently, so the placeholder stays skipped until it rejects them.
+- [x] **01-1-21-reservedWordAsName** (E, PASSING) — Reject every reserved word (Camp keyword or C99/C11 keyword) as a declared name: type, alias, function, method, field, parameter, local, label, foreach variable, lambda parameter, generic parameter, enum value, destructured name. Contextual words (`prep`, `shadow`, `caller`, `sourceof`, `copyable`, `implements`, `any`) are not reserved. Expression uses of `base` stay parseable for the future `base(...)`/`base.member` forms. Word list: `~/Projects/camplang/reserved-words.md`.
+- [x] **01-1-22-contextualWordsAsNames** (O, PASSING) — Contextual words (`prep`, `shadow`, `caller`, `sourceof`, `copyable`, `implements`, `any`, and the `caller` selectors) work as ordinary type, field, function, parameter and local names, including in a file that also uses them as generic constraints.
 
 ### 01-2. Static containers
 
@@ -660,6 +662,8 @@ Sources: [S09] — Virtual Class Dispatch, Class Conformance; [S10] — Destruct
 - [ ] **16-1-13-abstractDestructorRequirement** (E) — A concrete derived class must implement the inherited abstract destructor.
 - [ ] **16-1-14-nullVirtualDelete** (O) — Deleting null avoids both vtable access and destructor/free calls.
 - [ ] **16-1-15-mixedExternInheritance** (E) — Ordinary/extern inheritance cannot cross the prohibited ownership/layout boundary.
+- [ ] **16-1-16-baseConstructorCall** (O) — A derived constructor's `base(...)` call runs the selected base constructor before the derived body. GAP: beta rejects `base(...)` as an unresolved name; the feature is not implemented.
+- [ ] **16-1-17-baseMethodCall** (O) — `base.method(...)` in an override calls the base implementation, not the override itself. GAP: beta rejects `base.method()` as an unresolved name; the feature is not implemented.
 
 ## 17. Construction, storage, deletion, and allocators — `17-lifecycle/`
 
