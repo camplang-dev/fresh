@@ -329,7 +329,7 @@ Sources: [S14] — Property Accessor Binding, Property Assignment, Index-Aware/R
 - [x] **07-1-16-rangeClamping** (O, PASSING) — Boundaries clamp to [0,length] before count computation. Addition preserving LOW027,RUN025,RUN029.
 - [x] **07-1-17-reversedRangeIsEmpty** (O, PASSING) — End-before-start produces zero count instead of unsigned wraparound. Addition preserving RUN025.
 - [ ] **07-1-18-rangePairIsNotBoundary** (O) — Direct index,count arguments remain distinct from boundary-range syntax.
-- [x] **07-1-19-rangeDefaultCount** (O, PASSING) — The paired count's from-end default is applied relative to the same receiver length. Addition preserving SEM033.
+- [x] **07-1-19-rangeDefaultCount** (O, PASSING) — The paired count's from-end default is applied relative to the same receiver length. Addition preserving SEM033. Also proves (ticket 38ab) that omitting the count on an ordinary call (`slice(2)`, `slice()`, a `^1` default) applies the from-end default against the receiver length, equal to the open-ended range.
 - [ ] **07-1-20-rangeDeclarationRejected** (E) — Reject missing/non-integral count partners and unsupported from-end defaults.
 - [ ] **07-1-21-rangeArgumentRejected** (E) — Range syntax cannot target an ordinary unannotated parameter.
 - [ ] **07-1-22-genericRangeNeedsStride** (E) — @range/@index do not supply sizeof(T) for erased element addressing.
