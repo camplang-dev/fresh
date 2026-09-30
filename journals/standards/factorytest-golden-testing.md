@@ -116,8 +116,45 @@ The first source line selects exactly one mode:
 
 The preamble is a harness comment, not Camp syntax, and must be line 1. A
 missing, repeated, unknown, or misplaced preamble is an infrastructure failure.
-Every fixture puts a plain `// Purpose:` comment immediately after it. A
-skipped `NAME.skip.camp` fixture retains the canonical `NAME` for filtering,
+An active fixture puts this plain-comment header immediately after the
+directive. `Regressions` and `Incomplete` are omitted when empty:
+
+```camp
+// Purpose: Ensures the selected behavior.
+// Regressions:
+// - short case added later
+// Incomplete:
+// - known shortfall within the purpose
+```
+
+`Purpose` is a stable, one-line, verb-first statement of what the golden is
+for (`Ensures ...` for output, `Rejects ...` for errors); read the code before
+writing it and synchronize the Checklist purpose if scope changes. Adding a
+case or fixing a bug does not itself change the Purpose. `Regressions` lists
+later-added cases in a few words each, without folding them into Purpose.
+`Incomplete` lists known shortfalls within that Purpose in plain language;
+remove resolved bullets. It is not a to-do list or a place for unrelated
+work. A passing golden can have `Incomplete` bullets without losing its
+PASSING Checklist state; explicit PARTIAL/GAP Checklist decisions remain
+separate. Replace old `Partial:` or `Covered here:` prose with these sections;
+keep `Addition preserving ...` provenance in the Checklist. Put subtle
+semantic explanations beside the relevant code rather than in the header.
+Code must exercise its stated Purpose and avoid unrelated errors. If the
+compiler does not yet support the intended case, retain a skipped placeholder
+and document the GAP in the Checklist; new IDs still require user approval.
+Skipped placeholders keep only a one-line verb-first `// Purpose:` comment.
+
+Changing headers in `errors` fixtures shifts expected diagnostic line numbers,
+including related locations. Update them by hand and rerun the affected
+golden; project goldens with a `.campbuild` root are unaffected when their
+diagnostics refer to other source files. `tokens` and `cst` goldens include
+header comments in expected output, so regenerate and review expected output
+when changing those headers. Never overwrite expected output with an
+unreviewed actual file; read any expected file fully before opening it for a
+scripted write. The 2026-09-30 audit applied this header format to all active
+goldens except the 22 token/CST fixtures.
+
+A skipped `NAME.skip.camp` fixture retains the canonical `NAME` for filtering,
 display, and adjacent outputs, but is routed to a dedicated `@skip @factorytest`
 without opening, parsing, projecting, compiling, executing, or comparing source.
 

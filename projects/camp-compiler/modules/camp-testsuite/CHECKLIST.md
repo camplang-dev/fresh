@@ -17,6 +17,15 @@ This is the complete ID-assigned Semantic Golden Checklist, originating in `beta
 - 746 reserved entries: 688 original entries plus 58 narrowly scoped additions needed to replace existing fixtures faithfully. 716 are language/syntax candidates; 30 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite.
 - Group/section/test identifiers are permanent, not recalculated from future document order. Append within a section; never recycle or renumber. Existing unsectioned groups use section 1. File pattern is `##-#-##-camelCaseName[.skip].camp`.
 - Initial placeholder creation is complete; do not recreate or reset existing fixtures. Unimplemented entries retain skipped, code-free placeholders with `// Purpose:` and no required expected output. Optional `//!expected` mode is only a hint; do not force a future project test into a single-source shape.
+- Active golden headers follow `handoffs/beta-handoff-onboarding.md` and
+  `journals/standards/factorytest-golden-testing.md`: stable verb-first
+  `// Purpose:`, optional brief `// Regressions:` and `// Incomplete:` bullet
+  lists, and one-line Purpose only for skipped placeholders. Read code before
+  setting Purpose; keep it synchronized with this inventory when scope changes.
+  A PASSING entry may have Incomplete bullets without a status downgrade;
+  retain explicit PARTIAL/GAP decisions for unmet Checklist contracts. The
+  2026-09-30 audit left 22 token/CST golden headers unchanged because they
+  are part of expected output.
 - Only IDs referenced by the migration matrix, plus separately compiled case splits needed to fulfill those mapped purposes, may be activated in this handoff. All other placeholders remain future work. A referenced ID still requires its full purpose, then any additional facts needed to replace old rows; adjacency in this document does not authorize extra tests.
 - O = executable output and exit status; E = expected compile diagnostics; T = token text; C = minimal source-oriented CST; P/O or P/E = same evidence across files/projects; W = warning/output transcript; R = deferred runtime failure. A = excluded artifact/API evidence. No AST, semantic, lowering, metadata or WIR snapshots in this suite.
 - Named syntax-only additions in groups 20–23 may run without implementing their deferred runtime behavior. Original runtime entries in those groups stay deferred unless an explicitly mapped bounded diagnostic can be implemented without broad feature work.
