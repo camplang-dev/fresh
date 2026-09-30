@@ -316,7 +316,7 @@ Sources: [S14] — Property Accessor Binding, Property Assignment, Index-Aware/R
 - [x] **07-1-03-indexedNamedProperty** (O, PASSING) — Leading index arguments and final ordinary setter value retain their source roles. Addition preserving SEM012.
 - [ ] **07-1-04-expandedSetterValue** (O) — An array/delegate assigned value remains one source value despite trailing ABI components.
 - [ ] **07-1-05-setterExpressionResult** (O) — Expression-form assignment returns the assigned value after invoking the setter.
-- [ ] **07-1-06-setterEvaluationOnce** (O, PARTIAL) — Receiver, indexes, and value side effects each occur once in written order. A call-expression indexed-setter receiver fails service compilation; index/value side effects and getter-skip are proved with a plain-variable receiver.
+- [x] **07-1-06-setterEvaluationOnce** (O, PASSING) — Receiver, indexes, and value side effects each occur once in written order. Proved with a plain-variable receiver and with a call-expression receiver (`pick(box).Item[index()] = supply()`, order 1 2 3), with getter-skip (ticket e471).
 - [x] **07-1-07-setterLateSelector** (O, PASSING) — Indexed/range arguments are expanded before a late value selector is matched. Addition preserving SEM049.
 - [ ] **07-1-08-setterConcreteOverload** (O) — Concrete accessor names accept target-typed values that cannot select a family.
 - [x] **07-1-09-invalidAccessorShape** (E, PASSING) — A void getter or incompatible setter fails the source accessor contract. Addition preserving SEM052.
