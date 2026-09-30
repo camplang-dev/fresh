@@ -37,6 +37,11 @@ and verifier. It owns conditional graph selection, profiles, fragments,
 provenance, and cache identity; see
 [docs/targets/materialization.md](docs/targets/materialization.md).
 
+`modules/wstn-intrinsic-shim` is a standalone native library implementing the
+logging intrinsic symbols (`__intrinsic_log_*`) on standard output for native
+Camp consumers. It depends only on the standard library; see its
+[README](modules/wstn-intrinsic-shim/README.md).
+
 ## Initial command-line surface
 
 Build `modules/wstn-tool/wstn-tool.campbuild` to produce `bin/waystone`. The
