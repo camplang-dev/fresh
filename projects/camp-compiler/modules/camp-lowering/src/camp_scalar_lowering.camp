@@ -2221,6 +2221,51 @@ LoweringValueId scalarLowerInterfaceDestroy(
 	return data;
 }
 
+/// Destroys a heap object through the allocation context of the enclosing
+/// `within` statement when the generated `destroy` would otherwise release it
+/// through the default path: it takes no `within` parameter and the class has
+/// no retained allocator. Runs the source destructor, then frees through the
+/// context. Returns false, emitting nothing, when `destroy` should be used.
+bool scalarDestroyThroughContext(
+	ScalarBodyState* state,
+	SemanticExecutableStatementDescriptor statement,
+	SymbolId destroy,
+	LoweringValueId target,
+	LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	SemanticSignatureId wrapperId = state.shared.signatures.findBySymbol(destroy);
+	if (wrapperId.isNone())
+		return false;
+	SemanticSignatureDescriptor wrapper = state.shared.signatures.getSignature(wrapperId);
+	for (uint ordinal = 0; ordinal < wrapper.getParameterCount(); ordinal++)
+		if (state.shared.signatures.getParameter(wrapper.getId(), ordinal).getKind()
+			== SemanticParameterKind.WITHIN)
+			return false;
+	SymbolId destructor = scalarFindSymbol(state.shared, wrapper.getSymbol())
+		.getContract().getSourceOrigin();
+	SemanticSignatureId destructorId = state.shared.signatures.findBySymbol(destructor);
+	if (destructorId.isNone()
+		|| state.shared.signatures.getSignature(destructorId).getKind()
+			!= SemanticCallableKind.DESTRUCTOR)
+		return false;
+	SemanticTypeId owner = state.shared.types.findBySymbol(wrapper.getOwner());
+	if (owner.isNone() || (uint)scalarRetainedAllocatorField(state.shared, owner) != 0)
+		return false;
+	LoweringValueId context = scalarLowerValue(state, statement.getWithinValue(), block);
+	if ((uint)context == 0 || state.shared.failed)
+		return false;
+	SemanticTypeId contextType = scalarBodyType(state, state.executable.getValue(
+		(uint)statement.getWithinValue() - 1).getType());
+	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
+		(uint)destructor);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)target);
+	scalarEmitVoid(state, block, LoweringOpcode.DESTROY, origin, first, 2);
+	scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(), block, origin,
+		context, contextType, "free", target);
+	return !state.shared.failed;
+}
+
 void lowerScalarStatement(ScalarBodyState* state, uint index)
 {
 	SemanticExecutableStatementDescriptor statement = state.executable.getStatement(index);
@@ -2355,7 +2400,16 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 			|| (uint)statement.getLocal() > state.ownedAllocations.length
 			|| (uint)state.ownedAllocations[(uint)statement.getLocal() - 1] != 0;
 		bool destroyOwnsRelease = scalarDestroyUsesExpandedWrapper(state.shared, destroy);
-		if ((uint)destroy != 0)
+		bool releasedThroughContext = destroyOwnsRelease && callerOwnsRelease
+			&& !genericInterfaceLifecycle && !statement.getWithinValue().isNone()
+			&& scalarDestroyThroughContext(state, statement, destroy, target, block, origin);
+		if (state.shared.failed)
+			return;
+		if (releasedThroughContext)
+		{
+			// The destructor ran and the object was released through the context.
+		}
+		else if ((uint)destroy != 0)
 		{
 			LoweringOperandId first = state.shared.builder.appendOperand(
 				LoweringOperandKind.SYMBOL, (uint)destroy);
@@ -2364,12 +2418,25 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 		}
 		else
 			scalarEmitVoid(state, block, LoweringOpcode.DESTROY, origin, targetOperand, 1);
-		if (!destroyOwnsRelease && callerOwnsRelease)
+		if (!releasedThroughContext && !destroyOwnsRelease && callerOwnsRelease)
 		{
+			LoweringValueId releaseContext = (LoweringValueId)0;
+			SemanticTypeId releaseType = (SemanticTypeId)0;
+			if (!genericInterfaceLifecycle && !statement.getWithinValue().isNone())
+			{
+				releaseContext = scalarLowerValue(state, statement.getWithinValue(), block);
+				if ((uint)releaseContext == 0 || state.shared.failed)
+					return;
+				releaseType = scalarBodyType(state, state.executable.getValue(
+					(uint)statement.getWithinValue() - 1).getType());
+			}
 			if (genericInterfaceLifecycle && (uint)genericAllocator != 0
 				&& !genericAllocatorType.isNone())
 				scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(),
 					block, origin, genericAllocator, genericAllocatorType, "free", target);
+			else if ((uint)releaseContext != 0 && !releaseType.isNone())
+				scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(),
+					block, origin, releaseContext, releaseType, "free", target);
 			else
 				scalarEmitVoid(state, block, LoweringOpcode.FREE, origin, targetOperand, 1);
 		}
@@ -3583,6 +3650,83 @@ LoweringValueId scalarLowerElementAddress(ScalarBodyState* state,
 		origin, first, operandCount + 1, index);
 }
 
+/// Allocates the object storage of a heap construction through the allocation
+/// context it runs in. A failed allocation is not checked here, so a null
+/// result still reaches the constructor call.
+LoweringValueId scalarAllocateThroughContext(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	SemanticTypeId storageType,
+	LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	ulong byteSize = 0;
+	for (uint aggregateIndex = 0;
+		aggregateIndex < state.shared.builder.getAggregateCount(); aggregateIndex++)
+		if (state.shared.builder.getAggregate(aggregateIndex).getType() == storageType)
+		{
+			byteSize = state.shared.builder.getAggregate(aggregateIndex).getByteSize();
+			break;
+		}
+	if (byteSize == 0)
+		return (LoweringValueId)0;
+	LoweringValueId context = scalarLowerValue(state, value.getWithinContext(), block);
+	if ((uint)context == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	SemanticTypeId contextType = scalarBodyType(state, state.executable.getValue(
+		(uint)value.getWithinContext() - 1).getType());
+	LoweringOperandId sizeOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, byteSize);
+	LoweringValueId size = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+		state.shared.types.getPrimitive(SemanticPrimitiveKind.NUINT),
+		LoweringValueCategory.CAPABILITY, origin, sizeOperand, 1);
+	if ((uint)size == 0)
+		return (LoweringValueId)0;
+	return scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(), block,
+		origin, context, contextType, "alloc", size, value.getType());
+}
+
+/// Lowers a heap construction in an explicit allocation context for a class
+/// whose generated `create` takes no `within` parameter: allocate through the
+/// context, build the dispatch table, then run the source constructor.
+LoweringValueId scalarConstructThroughContext(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	SemanticTypeId storageType,
+	SymbolId constructor,
+	SemanticSignatureId constructorSignature,
+	LoweringValueId[] arguments,
+	uint argumentCount,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	scalarPrepareAggregateLayouts(state.shared, storageType);
+	if (state.shared.failed)
+		return (LoweringValueId)0;
+	SemanticTypeId physicalStorageType = scalarAggregateStorageType(state.shared, storageType);
+	LoweringValueId allocation = scalarAllocateThroughContext(state, value,
+		physicalStorageType, block, origin);
+	if ((uint)allocation == 0)
+	{
+		if (!state.shared.failed)
+			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	if (!scalarBuildVirtualDispatchTable(state, block, origin, physicalStorageType, allocation))
+		return (LoweringValueId)0;
+	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
+		(uint)constructor);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)allocation);
+	for (uint emittedIndex = 0; emittedIndex < argumentCount; emittedIndex++)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)arguments[emittedIndex]);
+	return scalarEmitValue(state, block, LoweringOpcode.CONSTRUCT, LoweringOperationKind.NONE,
+		value.getType(), scalarStorageValueCategory(state.shared, storageType), origin, first,
+		argumentCount + 2, semanticIndex,
+		state.shared.signatures.getSignature(constructorSignature).getCallSpec().runtimePlanKey);
+}
+
 LoweringValueId scalarLowerConstruction(
 	ScalarBodyState* state,
 	SemanticExecutableValueDescriptor value,
@@ -3623,6 +3767,23 @@ LoweringValueId scalarLowerConstruction(
 		if (state.shared.failed)
 			return (LoweringValueId)0;
 		SymbolId selected = scalarSelectedSymbol(state, value);
+		if (value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
+			&& !value.getWithinContext().isNone())
+		{
+			// The generated `create` has no `within` parameter, so it would allocate
+			// through the default path. Allocate through the construction's context and
+			// run the source constructor directly, as `create` does after allocating.
+			SymbolId constructor = scalarFindSymbol(state.shared, selectedSignature.getSymbol())
+				.getContract().getSourceOrigin();
+			SemanticSignatureId constructorSignature = state.shared.signatures.findBySymbol(
+				constructor);
+			if (!constructorSignature.isNone()
+				&& state.shared.signatures.getSignature(constructorSignature).getKind()
+					== SemanticCallableKind.CONSTRUCTOR)
+				return scalarConstructThroughContext(state, value, storageType, constructor,
+					constructorSignature, arguments[..], argumentCount, block, origin,
+					semanticIndex);
+		}
 		LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
 			(uint)selected);
 		for (uint emittedIndex = 0; emittedIndex < argumentCount; emittedIndex++)
