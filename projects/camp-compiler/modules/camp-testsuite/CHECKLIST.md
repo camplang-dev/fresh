@@ -639,7 +639,7 @@ Sources: [S09] in full; [S04] — Callable Compatibility; [S07] — Callable Asc
 - [ ] **15-1-21-interfaceDiamondInheritance** (O) — A shared base slot in a diamond remains a single consistent inherited contract.
 - [ ] **15-1-22-interfaceInheritanceConflict** (E) — Reject non-interface bases, incompatible inherited signatures, and ordinary/overload category changes.
 - [ ] **15-1-23-inheritedDefaultReceiver** (O) — A default target inherited through another interface retains its declaring receiver contract.
-- [x] **15-1-24-structInterfaceMutation** (O, PASSING) — An interface thunk recovers and mutates original addressable struct storage.
+- [x] **15-1-24-structInterfaceMutation** (O, PASSING) — An interface thunk recovers and mutates original addressable struct storage. Ticket dba9: a void interface method called as a statement (`view.clear()`) also runs through the thunk and mutates the struct.
 - [ ] **15-1-25-inheritedClassInterface** (O) — A derived class reuses its base-owned implementation and slot storage.
 - [ ] **15-1-26-classAndVirtualInterface** (O) — A class participating in both systems dispatches through the correct independent interface and virtual contracts.
 - [x] **15-1-27-interfaceConstructor** (O, PASSING) — Construction through a valid struct/sealed-class interface contract initializes the concrete value. The interface constructor declares `within allocator` (interface constructors require it); construction uses `within (allocator)`.
@@ -659,7 +659,7 @@ Sources: [S09] — Virtual Class Dispatch, Class Conformance; [S10] — Destruct
 - [ ] **16-1-01-abstractBaseConcreteOverride** (O) — A concrete derived class supplies an abstract slot and dispatches through a base reference.
 - [ ] **16-1-02-abstractInstantiationRejected** (E) — Reject instantiation of a class whose abstract contract remains unimplemented.
 - [x] **16-1-03-closestVirtualImplementation** (O, PASSING) — Root/middle/leaf objects choose the closest implementation through the same base call. Uses the current `virtual class`/`override` syntax (the old LOW030 source predated it, declaring `virtual`/`override` on methods without a `virtual class` receiver). Addition preserving LOW030 (virtual-dispatch part).
-- [ ] **16-1-04-inheritedVirtualWithoutOverride** (O) — A derived class inherits the existing implementation without inventing a new semantic target.
+- [x] **16-1-04-inheritedVirtualWithoutOverride** (O, PASSING) — A derived class inherits the existing implementation without inventing a new semantic target. Tickets 04e5, dba9: a sealed derived class that overrides nothing dispatches an inherited virtual method (including a void virtual call statement) through both the derived and the base pointer, and calls an inherited ordinary method. Inherited field access through the derived pointer is not covered: the bootstrap rejects it (`Member 'n' could not be found on type 'Derived*'`), although beta accepts it (ticket 900d).
 - [ ] **16-1-05-overrideRequiresSlot** (E) — Override/sealed methods require an inherited virtual/abstract slot.
 - [ ] **16-1-06-sealedOverrideStopsReplacement** (E) — A later derived method cannot override a sealed slot.
 - [ ] **16-1-07-virtualSignatureExactness** (E) — Parameter modifiers/types, call specs, selector shape, and constof relationships retain the exact slot contract.
