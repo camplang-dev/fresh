@@ -354,8 +354,8 @@ Sources: [S14] — all Caller-Prepared Array Results subsections; [S03] — Prep
 ### 08-1. Core contracts
 
 - [x] **08-1-01-prepContextualGrammar** (C, PASSING) — prep is a modifier only with a complete following type/name; other uses remain ordinary identifiers.
-- [ ] **08-1-02-prepReturnSpelling** (O, PARTIAL) — Return-position prep and explicit prep parameter spelling expose equivalent buffer/length behavior. The documented `prep T[] name(...)` return-position spelling fails service compilation with a whole-function SEMANTIC_INVALID; only the explicit prep-parameter spelling is proved.
-- [ ] **08-1-03-prepReturnBufferCollision** (E) — Synthetic buffer placement does not silently collide with an existing parameter/component.
+- [x] **08-1-02-prepReturnSpelling** (O, PASSING) — Return-position prep and explicit prep parameter spelling expose equivalent buffer/length behavior. `prep T[] name(...)` desugars to a scalar length return plus a synthesized `prep T[] buffer = default` parameter placed before compiler-supplied slots; the golden compares both spellings for omitted-buffer and explicit `buffer: default` calls (ticket 96d7). Return-position prep on a non-array type keeps its earlier signature-only handling.
+- [x] **08-1-03-prepReturnBufferCollision** (E, PASSING) — Synthetic buffer placement does not silently collide with an existing parameter/component. A parameter named `buffer` on a return-position prep declaration reports `SEMANTIC_PREP_BUFFER_NAME_COLLISION` at that parameter; the bootstrap rejects the same declaration. `08-1-29` now uses the valid single-spelling form.
 - [ ] **08-1-04-prepInvalidShape** (E) — Reject non-mutable/non-array or non-copyable element slots and return/length-type mismatch.
 - [ ] **08-1-05-prepDuplicateModifier** (E) — Reject duplicate prep slots and incompatible parameter modifiers.
 - [ ] **08-1-06-prepFollowingRequiredSlot** (E) — A required ordinary/out parameter or selector cannot follow prep.
