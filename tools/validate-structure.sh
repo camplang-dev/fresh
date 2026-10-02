@@ -203,7 +203,6 @@ if [ -d "$golden_dir" ]; then
 	while IFS= read -r expected_path; do
 		case "${expected_path##*/}" in
 			02-2-04-unknownRequirementFlag.expected.txt|\
-			03-3-02-inlineConstantRejections.expected.txt|\
 			05-1-05-missingRequiredArgument.expected.txt|\
 			17-2-05-storageModifierPlacement.expected.txt) ;;
 			*)
