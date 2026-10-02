@@ -223,6 +223,7 @@ Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optio
 - [x] **04-2-01-recursiveValueLayout** (E, PASSING) — Accept pointer recursion while rejecting recursive inline value layout. Addition preserving SEM058.
 - [x] **04-2-02-materializedParameterRejected** (E, PASSING) — Reject materialized expanded types in parameter positions forbidden by the language contract. Addition preserving SEM056.
 - [x] **04-2-03-aggregateFieldMutation** (O, PASSING) — Independent aggregate fields preserve assigned values through subsequent reads and local aliases. Addition preserving LOW033,SEM066.
+- [x] **04-2-04-constPointerFieldRead** (O, PASSING) — A field and a getter-named method are readable through a pointer to const, for a struct and a class receiver. Ticket 1a2e; writes through the same pointer are rejected by 06-1-11.
 
 ## 05. Calls, named arguments, defaults, output slots, and discards — `05-calls/`
 
