@@ -2665,6 +2665,22 @@ bool scalarConditionalArmsAreEager(ScalarBodyState* state,
 		&& scalarValueIsSpeculable(state, whenFalse, 0);
 }
 
+/// A logical operator whose right operand is speculable keeps the eager form;
+/// any other right operand runs only when the left does not decide the result.
+bool scalarLogicalRightIsEager(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor logical)
+{
+	uint position = 0;
+	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
+		if (operand.getOwner() != logical.getId()) continue;
+		if (position == 1) return scalarValueIsSpeculable(state, operand.getValue(), 0);
+		position++;
+	}
+	return true;
+}
+
 /// Stores an arm's value (and array length) into the conditional's result locals.
 bool scalarStoreConditionalArm(ScalarBodyState* state, SemanticExecutableValueId arm,
 	LoweringBlockId armBlock, LoweringOriginId origin, LoweringLocalId resultLocal,
@@ -2799,6 +2815,95 @@ LoweringValueId scalarLowerConditional(ScalarBodyState* state,
 			LoweringValueCategory.LOCAL, origin, lengthOperand, 1);
 	}
 	return result;
+}
+
+/// Lowers `left && right` / `left || right` as control flow so that the right
+/// operand executes only when the left does not decide the result. The result
+/// local starts as the left value and the right block overwrites it.
+LoweringValueId scalarLowerLogical(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value, LoweringBlockId block, LoweringOriginId origin,
+	uint index)
+{
+	SemanticExecutableValueId left = (SemanticExecutableValueId)0;
+	SemanticExecutableValueId right = (SemanticExecutableValueId)0;
+	uint position = 0;
+	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
+		if (operand.getOwner() != value.getId()) continue;
+		if (position == 0) left = operand.getValue();
+		else if (position == 1) right = operand.getValue();
+		position++;
+	}
+	SemanticTypeId resultType = scalarBodyType(state, value.getType());
+	LoweringScalarType resultScalar = default;
+	if (position != 2 || !scalarClassifyType(state.shared, resultType, out resultScalar))
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			value.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (LoweringValueId)0;
+	}
+	LoweringValueId leftValue = scalarLowerValue(state, left, block);
+	if ((uint)leftValue == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+
+	LoweringLocalId resultLocal = state.shared.builder.appendLocal(state.body, resultType,
+		resultScalar, (SymbolId)0, LoweringValueCategory.LOCAL, origin,
+		state.executable.getLocalCount() + state.shared.builder.getLocalCount());
+	LoweringBlockId rightBlock = state.shared.builder.appendBlock(state.body, 0, 0);
+	LoweringBlockId joinBlock = state.shared.builder.appendBlock(state.body, 0, 0);
+	if ((uint)resultLocal == 0 || (uint)rightBlock == 0 || (uint)joinBlock == 0)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	// A body's blocks are one contiguous run; another body created while lowering
+	// the left operand would interleave with the blocks just appended.
+	LoweringBodyDescriptor bodyDescriptor = state.shared.builder.getBody((uint)state.body - 1);
+	if (bodyDescriptor.getFirstBlock() + bodyDescriptor.getBlockCount() - 1
+		!= state.shared.builder.getBlockCount())
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			value.getLocation());
+		return (LoweringValueId)0;
+	}
+
+	LoweringOperandId seedLocal = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)resultLocal);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)leftValue);
+	scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, seedLocal, 2);
+
+	bool isAnd = value.getOperator() == SemanticExecutableOperator.LOGICAL_AND;
+	LoweringBlockId whenTrue = isAnd ? rightBlock : joinBlock;
+	LoweringBlockId whenFalse = isAnd ? joinBlock : rightBlock;
+	LoweringOperandId conditionOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.VALUE, (uint)leftValue);
+	state.shared.builder.appendOperand(LoweringOperandKind.BLOCK, (uint)whenFalse);
+	state.shared.builder.appendOperand(LoweringOperandKind.BLOCK, (uint)whenTrue);
+	scalarEmitVoid(state, block, LoweringOpcode.BRANCH_CONDITIONAL, origin, conditionOperand, 3);
+	state.shared.builder.setBlockEdges(block,
+		state.shared.builder.getBlock((uint)block - 1).getPredecessorCount(), 2);
+	state.shared.builder.addBlockPredecessor(whenTrue);
+	state.shared.builder.addBlockPredecessor(whenFalse);
+	// The rest of the statement now continues in the join block.
+	state.shared.builder.setBlockContinuation(block, joinBlock);
+
+	LoweringValueId rightValue = scalarLowerValue(state, right, rightBlock);
+	if ((uint)rightValue == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId storeLocal = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)resultLocal);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)rightValue);
+	scalarEmitVoid(state, rightBlock, LoweringOpcode.STORE, origin, storeLocal, 2);
+	scalarEmitBranch(state, rightBlock, joinBlock, origin);
+	if (state.shared.failed)
+		return (LoweringValueId)0;
+
+	LoweringOperandId resultOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)resultLocal);
+	return scalarEmitValue(state, joinBlock, LoweringOpcode.LOAD,
+		LoweringOperationKind.NONE, value.getType(), LoweringValueCategory.LOCAL, origin,
+		resultOperand, 1, index);
 }
 
 LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValueId id,
@@ -2954,6 +3059,12 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 	if (value.getKind() == SemanticExecutableValueKind.CONDITIONAL
 		&& !scalarConditionalArmsAreEager(state, value))
 		return scalarLowerConditional(state, value, block, origin, index);
+	if (value.getKind() == SemanticExecutableValueKind.COMPARISON
+		&& (value.getOperator() == SemanticExecutableOperator.LOGICAL_AND
+			|| value.getOperator() == SemanticExecutableOperator.LOGICAL_OR)
+		&& scalarOperationSupported(state, value)
+		&& !scalarLogicalRightIsEager(state, value))
+		return scalarLowerLogical(state, value, block, origin, index);
 	if (value.getKind() == SemanticExecutableValueKind.UNARY
 		|| value.getKind() == SemanticExecutableValueKind.ADDRESS_OF
 		|| value.getKind() == SemanticExecutableValueKind.DEREFERENCE
