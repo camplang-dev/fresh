@@ -13,6 +13,7 @@ struct ScalarLoweringState
 	SyntaxConfigurationValue[] configurationValues;
 	SymbolIndexInput[] inputs;
 	SymbolIndex* symbols;
+	LoweringFailureSet* failures;
 	fixed ScalarGenericDemand[LOWERING_MAX_BODIES] demanded;
 	uint demandCount;
 	uint demandLimit;
@@ -70,6 +71,7 @@ public SemanticLoweringResult lowerSemanticScalarBody(
 	uint demandLimit = 128,
 	SemanticConstantSet* constants = null,
 	SyntaxConfigurationValue[] configurationValues = default,
+	LoweringFailureSet* failures = null,
 	within allocator)
 {
 	if (analysis == null || types == null || signatures == null || symbols == null
@@ -92,6 +94,7 @@ public SemanticLoweringResult lowerSemanticScalarBody(
 		.configurationValues = configurationValues,
 		.inputs = inputs,
 		.symbols = symbols,
+		.failures = failures,
 		.demandLimit = effectiveDemandLimit,
 	};
 	// Worker count is intentionally absent from the fragment.  Body requests are
@@ -99,8 +102,8 @@ public SemanticLoweringResult lowerSemanticScalarBody(
 	if (workerCount == 0)
 		workerCount = 1;
 	lowerScalarDemand(&state, root, LoweringDemandKind.REQUESTED, (SemanticSignatureId)0);
-	if (state.failed)
-		return { FAILED, null, state.diagnostic, state.failedBody, 0, state.failedLocation, state.failedDetail };
+	if (state.failed || scalarHasRecordedFailures(&state))
+		return scalarFailureResult(&state);
 	LoweringCommitResult commit = builder.commit();
 	if (!commit.succeeded())
 		return { commit.getStatus(), null, commit.getValidation().getCode(), root,
@@ -125,6 +128,7 @@ public SemanticLoweringResult lowerSemanticScalarModule(
 	AbiExpansion* expansion = null,
 	SemanticConstantSet* constants = null,
 	SyntaxConfigurationValue[] configurationValues = default,
+	LoweringFailureSet* failures = null,
 	within allocator)
 {
 	if (analysis == null || types == null || signatures == null || symbols == null)
@@ -144,6 +148,7 @@ public SemanticLoweringResult lowerSemanticScalarModule(
 		.configurationValues = configurationValues,
 		.inputs = inputs,
 		.symbols = symbols,
+		.failures = failures,
 		.demandLimit = LOWERING_MAX_BODIES,
 	};
 	if (workerCount == 0)
@@ -168,8 +173,8 @@ public SemanticLoweringResult lowerSemanticScalarModule(
 	}
 	if (requestedCount == 0)
 		return { INVALID_ARGUMENT, null, INVALID_BODY, default };
-	if (state.failed)
-		return { FAILED, null, state.diagnostic, state.failedBody, 0, state.failedLocation, state.failedDetail };
+	if (state.failed || scalarHasRecordedFailures(&state))
+		return scalarFailureResult(&state);
 	LoweringCommitResult commit = builder.commit();
 	if (!commit.succeeded())
 		return { commit.getStatus(), null, commit.getValidation().getCode(), default,
@@ -342,7 +347,62 @@ LoweringStorageKind scalarStorageKind(SemanticTypeKind kind)
 	return LoweringStorageKind.NONE;
 }
 
+/// Lowers one demanded body and, when the caller supplied a failure set, records
+/// a recoverable failure of that body and carries on with the remaining demands.
 void lowerScalarDemand(ScalarLoweringState* state, SemanticSignatureId body,
+	LoweringDemandKind kind, SemanticSignatureId requestedBy, within allocator)
+{
+	lowerScalarDemandBody(state, body, kind, requestedBy);
+	scalarRecoverBodyFailure(state);
+}
+
+/// Reports whether a failure concerns only the body being lowered, so other
+/// bodies are still independent of it. Resource and structural failures end lowering.
+bool scalarFailureIsBodyLocal(LoweringDiagnosticCode code) =>
+	code == LoweringDiagnosticCode.UNSUPPORTED_OPERATION
+	|| code == LoweringDiagnosticCode.INVALID_BODY
+	|| code == LoweringDiagnosticCode.ERASED_LOCAL_REQUIRES_STACKALLOC
+	|| code == LoweringDiagnosticCode.MISSING_SIZE_CAPABILITY;
+
+/// Moves a body-local failure into the failure set and clears it, so lowering
+/// continues with the next demanded body.
+void scalarRecoverBodyFailure(ScalarLoweringState* state)
+{
+	if (state == null || !state.failed || state.failures == null
+		|| !scalarFailureIsBodyLocal(state.diagnostic))
+		return;
+	if (!state.failures.appendFailure({ state.diagnostic, state.failedBody,
+		state.failedLocation, state.failedDetail }))
+		return;
+	state.failed = false;
+	state.diagnostic = LoweringDiagnosticCode.NONE;
+	state.failedBody = (SemanticSignatureId)0;
+	state.failedLocation = default;
+	state.failedDetail = LoweringDiagnosticDetail.NONE;
+}
+
+bool scalarHasRecordedFailures(ScalarLoweringState* state) =>
+	state.failures != null && state.failures.getFailureCount() != 0;
+
+/// Builds the failed result. The first failure stays in the result fields for
+/// callers that read only one; a fatal failure that ended lowering after
+/// recorded ones joins the set so it holds every failure.
+SemanticLoweringResult scalarFailureResult(ScalarLoweringState* state)
+{
+	if (state.failed && state.failures != null)
+		state.failures.appendFailure({ state.diagnostic, state.failedBody,
+			state.failedLocation, state.failedDetail });
+	if (scalarHasRecordedFailures(state))
+	{
+		LoweringFailure first = state.failures.getFailure(0);
+		return { FAILED, null, first.getCode(), first.getBody(), 0, first.getLocation(),
+			first.getDetail() };
+	}
+	return { FAILED, null, state.diagnostic, state.failedBody, 0, state.failedLocation,
+		state.failedDetail };
+}
+
+void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 	LoweringDemandKind kind, SemanticSignatureId requestedBy, within allocator)
 {
 	if (state == null || state.failed || scalarAlreadyDemanded(state, body))
@@ -3494,7 +3554,8 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 					}
 					state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)storedElement);
 					if (!scalarAppendElementStride(state,
-						scalarFirstSemanticOperandType(state, targetValue), block))
+						scalarFirstSemanticOperandType(state, targetValue), block,
+						targetValue.getLocation()))
 						return (LoweringValueId)0;
 					scalarEmitVoid(state, block, LoweringOpcode.ELEMENT_STORE, origin,
 						elementFirst, 4);
@@ -3784,7 +3845,7 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 			|| value.getKind() == SemanticExecutableValueKind.RANGE_ACCESS)
 		{
 			if (!scalarAppendElementStride(state,
-				scalarFirstSemanticOperandType(state, value), block))
+				scalarFirstSemanticOperandType(state, value), block, value.getLocation()))
 				return (LoweringValueId)0;
 		}
 		if (value.getKind() == SemanticExecutableValueKind.RANGE_ACCESS)
@@ -3846,7 +3907,8 @@ LoweringValueId scalarLowerElementAddress(ScalarBodyState* state,
 		&operandCount);
 	if (state.shared.failed)
 		return (LoweringValueId)0;
-	if (!scalarAppendElementStride(state, scalarFirstSemanticOperandType(state, element), block))
+	if (!scalarAppendElementStride(state, scalarFirstSemanticOperandType(state, element), block,
+		element.getLocation()))
 		return (LoweringValueId)0;
 	return scalarEmitValue(state, block, LoweringOpcode.ELEMENT_LOAD,
 		LoweringOperationKind.NONE, addressOf.getType(), LoweringValueCategory.ADDRESS,
@@ -4719,10 +4781,13 @@ ulong scalarElementStride(ScalarLoweringState* state, SemanticTypeId containerTy
 }
 
 bool scalarAppendElementStride(ScalarBodyState* state, SemanticTypeId containerType,
-	LoweringBlockId block)
+	LoweringBlockId block, SourceLocation location = default)
 {
 	if (state == null || containerType.isNone())
 		return false;
+	// Prefer the offending expression's location over the whole declaration.
+	SourceLocation failureLocation = (uint)location.document != 0 ? location
+		: scalarSignatureLocation(state.shared.signatures, state.executable.getOwner());
 	SemanticTypeDescriptor container = state.shared.types.getType(containerType);
 	SemanticPrimitiveKind stringElement = scalarPrimitiveStringElementType(
 		state.shared.types, containerType);
@@ -4734,7 +4799,7 @@ bool scalarAppendElementStride(ScalarBodyState* state, SemanticTypeId containerT
 	if (element.isNone())
 	{
 		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
-			scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()));
+			failureLocation);
 		return false;
 	}
 	ulong stride = scalarElementStride(state.shared, containerType);
@@ -4753,11 +4818,11 @@ bool scalarAppendElementStride(ScalarBodyState* state, SemanticTypeId containerT
 			return true;
 		}
 		scalarFail(state.shared, MISSING_SIZE_CAPABILITY, state.executable.getOwner(),
-				scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()));
+				failureLocation);
 		return false;
 	}
 	scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
-			scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()));
+			failureLocation);
 	return false;
 }
 
