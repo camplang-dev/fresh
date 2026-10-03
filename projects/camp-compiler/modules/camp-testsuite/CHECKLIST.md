@@ -432,7 +432,7 @@ Sources: [S03] in full; [S12] — Conversion Policy Tables. Each entry tests the
 ### 10-1. Categories and compound boundaries
 
 - [x] **10-1-01-implicitConversion** (O, PASSING) — An ordinary permitted assignment/call conversion preserves the value without a cast.
-- [ ] **10-1-02-explicitConversionRequired** (E) — A documented explicit-only conversion is rejected when the cast is omitted.
+- [x] **10-1-02-explicitConversionRequired** (E, PASSING) — A documented explicit-only conversion is rejected when the cast is omitted. Ticket 93c2: `long` to `int` narrowing without a cast reports `SEMANTIC_INVALID_CONVERSION` in a declaration, an assignment, a return and an argument, and a representation generic `T: nint` needs a cast from `T` to `int` at a return and an argument and from `int` to `T` at a return; the errors in non-entry functions are reported (they were dropped). The bootstrap reports the same seven conversions.
 - [x] **10-1-03-explicitConversionAccepted** (O, PASSING) — The matching ordinary cast crosses that boundary correctly.
 - [ ] **10-1-04-unsafeConversionRequired** (E) — A directly related protected-contract change cannot use only an ordinary cast.
 - [ ] **10-1-05-unsafeConversionAccepted** (O) — Explicit unsafe syntax permits the documented related conversion on valid storage.
@@ -548,7 +548,7 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 
 - [x] **13-1-01-genericExplicitAndInferredCalls** (O, PASSING) — Explicit and inferred type arguments produce the same documented source behavior. Addition preserving SEM050 (trailing generic inference over an explicit-selector overload family).
 - [ ] **13-1-02-genericScopeOwnership** (E) — Containing type parameters are visible to members, while unrelated function parameters do not leak into other declarations.
-- [x] **13-1-03-representationCarrierGeneric** (O, PASSING) — A representation-known integral/pointer constraint permits only its documented carrier operations. Addition preserving LOW007, SEM060, SEM065.
+- [x] **13-1-03-representationCarrierGeneric** (O, PASSING) — A representation-known integral/pointer constraint permits only its documented carrier operations. Addition preserving LOW007, SEM060, SEM065. Ticket 93c2: an explicit cast passes a `T: nint` value as an `int` argument; 10-1-02 rejects the uncast flows. A cast from `int` to `T` is not covered: the bootstrap rejects it as an invalid cast while beta does not validate casts.
 - [x] **13-1-04-anyBorrowTransport** (O, PASSING) — any values can pass through permitted reference/storage surfaces without a value copy. Addition preserving SEM025.
 - [ ] **13-1-05-anyCopyRejected** (E) — any does not permit value copy/assignment/return solely because a concrete caller happens to be copyable.
 - [ ] **13-1-06-anyDefaultFillRejected** (E) — any does not imply default fill or arbitrary layout.

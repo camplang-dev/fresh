@@ -690,6 +690,11 @@ void validateSemanticInitializerValue(
 {
 	if (destination.isNone())
 		return;
+	// Literal fitting and aggregate checks apply to the type an alias selects.
+	SemanticTypeCreateResult canonicalDestination = state.types.canonicalType(destination,
+		state.target);
+	if (canonicalDestination.succeeded())
+		destination = canonicalDestination.type;
 	if (initializer.kind == SyntaxNodeKind.INITIALIZER_LIST)
 	{
 		SemanticTypeDescriptor pointer = state.types.getType(destination);
@@ -751,12 +756,33 @@ void validateSemanticInitializerValue(
 		source = destination;
 	if (source.isNone())
 		return;
-	SemanticConversionResult conversion = classifySemanticConversion(
-		state.types, source, destination, state.target);
-	if (!conversion.isImplicit()
-		&& !bodyExpressionEstablishesConversion(state.tree, initializer)
-		&& !bodyExpressionConvertsCallable(state.types, state.signatures, bound, destination))
+	bound.type = source;
+	if (!bodyValueCopyConverts(state, initializer, bound, destination))
 		reportBodyConversion(state, initializer.span, source, destination);
+}
+
+/// Reports whether [expression], bound as [bound], may initialize or be copied into a
+/// value of [destination] without a written conversion. A value copy drops the source's
+/// top-level qualifiers. An expression whose own binding already failed, or a type that
+/// does not resolve, has been diagnosed elsewhere and is not reported again.
+bool bodyValueCopyConverts(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticBoundExpressionDescriptor bound,
+	SemanticTypeId destination)
+{
+	if (bound.type.isNone() || destination.isNone() || bound.constReceiverMismatch
+		|| !state.types.canonicalType(bound.type, state.target).succeeded()
+		|| !state.types.canonicalType(destination, state.target).succeeded())
+		return true;
+	SemanticTypeId source = bound.type;
+	SemanticTypeDescriptor sourceType = state.types.getType(source);
+	if (sourceType.getKind() == SemanticTypeKind.QUALIFIED)
+		source = sourceType.relatedType;
+	return classifySemanticConversion(state.types, source, destination,
+			state.target).isImplicit()
+		|| bodyExpressionEstablishesConversion(state.tree, expression)
+		|| bodyExpressionConvertsCallable(state.types, state.signatures, bound, destination);
 }
 
 bool bodyExpressionEstablishesConversion(
@@ -916,12 +942,7 @@ void validateSemanticAssignment(
 		reportBodyCallableReceiverMismatch(state, right.span, boundRight.type, assignmentType);
 		return;
 	}
-	if (!assignmentType.isNone() && !boundRight.type.isNone()
-		&& !classifySemanticConversion(state.types, boundRight.type,
-			assignmentType, state.target).isImplicit()
-		&& !bodyExpressionEstablishesConversion(state.tree, right)
-		&& !bodyExpressionConvertsCallable(state.types, state.signatures, boundRight,
-			assignmentType))
+	if (!bodyValueCopyConverts(state, right, boundRight, assignmentType))
 		reportBodyConversion(state, right.span, boundRight.type, assignmentType);
 }
 
@@ -1057,7 +1078,7 @@ void validateSemanticCall(
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_EXPRESSION,
 			postfix.span);
 	else
-		validateSemanticAggregateArguments(state, selected, postfix);
+		validateSemanticCallArguments(state, selected, postfix, flattenedIdentity);
 	SemanticParameterDescriptor error = bodyFirstThrownParameter(
 		state.signatures, selected);
 	if (error.owner.isNone() || bodyNodeHasToken(state.tree, postfix, "catch")
@@ -1072,15 +1093,21 @@ void validateSemanticCall(
 		related);
 }
 
-/// Checks each brace-initializer argument of a call against the type of the parameter it
-/// supplies.
-void validateSemanticAggregateArguments(
+/// Checks each positional argument of a call against the type of the parameter it
+/// supplies: a brace initializer against the parameter's aggregate and any other value
+/// as an implicit value conversion. Arguments from the first named one on are not
+/// mapped by position here. A generic callee's parameter types depend on inference, and
+/// `out` and `params` slots are not value copies, so those arguments are only checked
+/// when they are brace initializers.
+void validateSemanticCallArguments(
 	SemanticBodyBindState* state,
 	SemanticSignatureDescriptor selected,
-	SyntaxNodeDescriptor postfix)
+	SyntaxNodeDescriptor postfix,
+	bool flattenedIdentity)
 {
 	SyntaxNodeDescriptor arguments = bodyDescendantNode(state.tree, postfix,
 		SyntaxNodeKind.ARGUMENT_LIST, 0);
+	bool generic = selected.getGenericParameterCount() != 0;
 	uint supplied = 0;
 	for (uint index = 0; index < arguments.childCount; index++)
 	{
@@ -1090,25 +1117,50 @@ void validateSemanticAggregateArguments(
 			|| child.node.kind != SyntaxNodeKind.ARGUMENT
 			|| bodyNodeHasToken(state.tree, child.node, "catch"))
 			continue;
+		if (bodyArgumentIsNamed(state.tree, child.node))
+			return;
 		SyntaxNodeDescriptor expression = bodyFirstExpressionDescendant(state.tree, child.node);
 		uint valueOrdinal = 0;
-		for (uint ordinal = 0; ordinal < selected.parameterCount
-			&& expression.kind == SyntaxNodeKind.INITIALIZER_LIST; ordinal++)
+		for (uint ordinal = 0; ordinal < selected.parameterCount; ordinal++)
 		{
 			SemanticParameterDescriptor parameter = state.signatures.getParameter(
 				selected.id, ordinal);
-			if (parameter.kind != SemanticParameterKind.VALUE
+			if ((parameter.kind != SemanticParameterKind.VALUE
+					&& !(flattenedIdentity && parameter.kind == SemanticParameterKind.THIS))
 				|| ((uint)parameter.flags & (uint)SemanticParameterFlags.THROWN) != 0)
 				continue;
-			if (valueOrdinal++ == supplied)
-			{
+			if (valueOrdinal++ != supplied)
+				continue;
+			// A flattened receiver slot follows receiver rules, not value conversion.
+			bool valueCopy = !generic && parameter.kind == SemanticParameterKind.VALUE
+				&& ((uint)parameter.flags & (uint)SemanticParameterFlags.OUT) == 0
+				&& state.types.getType(parameter.type).getKind() != SemanticTypeKind.PARAMS
+				&& !bodyNodeHasToken(state.tree, child.node, "out");
+			if (expression.kind == SyntaxNodeKind.INITIALIZER_LIST || valueCopy)
 				validateSemanticInitializerValue(state, expression, parameter.type, default,
 					true);
-				break;
-			}
+			break;
 		}
 		supplied++;
 	}
+}
+
+/// Reports whether [argument] is written `name: value`.
+bool bodyArgumentIsNamed(SyntaxTree* tree, SyntaxNodeDescriptor argument)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	uint seen = 0;
+	for (uint index = 0; index < lexical.getTokenCount() && seen < 2; index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < argument.span.start)
+			continue;
+		if (token.span.start >= argument.span.start + argument.span.length)
+			return false;
+		if (seen++ == 1)
+			return bodyTokenEquals(tree, token, ":");
+	}
+	return false;
 }
 
 uint bodyCallValueArgumentCount(
@@ -1428,12 +1480,7 @@ void validateSemanticResultConversion(
 		reportBodyCallableReceiverMismatch(state, expression.span, bound.type, destination);
 		return;
 	}
-	if (!bound.type.isNone() && !destination.isNone()
-		&& !classifySemanticConversion(state.types, bound.type,
-			destination, state.target).isImplicit()
-		&& !bodyExpressionEstablishesConversion(state.tree, expression)
-		&& !bodyExpressionConvertsCallable(state.types, state.signatures, bound,
-			destination))
+	if (!bodyValueCopyConverts(state, expression, bound, destination))
 		reportBodyConversion(state, expression.span, bound.type, destination);
 }
 
@@ -2004,12 +2051,7 @@ SemanticTypeDescriptor bodyPointedClass(
 /// context (a context-free `fn`, rather than a delegate-like `delegate`/
 /// `once` target). This is a narrower, cause-specific sibling of
 /// [reportBodyConversion]'s general fallback, kept separate so the service
-/// layer can surface it distinctly without also surfacing every other
-/// ordinary type-mismatch case reported through the general path (some of
-/// which -- prep-array conversions in particular -- are not yet reliably
-/// classified and would regress if newly surfaced). A delegate-like target
-/// whose receiver shape is merely const/escaped-incompatible still falls
-/// through to the general path below, unchanged.
+/// layer can name this cause instead of reporting a general conversion error.
 void reportBodyCallableReceiverMismatch(
 	SemanticBodyBindState* state,
 	TextSpan span,
