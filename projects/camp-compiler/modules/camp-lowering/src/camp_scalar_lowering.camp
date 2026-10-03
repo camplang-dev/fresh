@@ -4058,6 +4058,8 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 	}
 	if (value.getKind() == SemanticExecutableValueKind.INDIRECT_CALL)
 	{
+		if (value.getCallMode() == SemanticExecutableCallMode.PREP_TRANSFORMED)
+			return scalarLowerPreparedCall(state, value, block, origin, index);
 		if (scalarIndirectCallUsesContext(state, value))
 			return scalarLowerCallableCall(state, value, block, origin, index);
 		bool arrayResult = scalarValueReturnsCompanion(state, value);
@@ -5022,6 +5024,11 @@ LoweringValueId scalarLowerStringLiteral(
 	return pointer;
 }
 
+/// Lowers a call that omits its prep slot into the caller-prepared protocol: a
+/// sizing call with an empty buffer, scoped storage of the required length, and a
+/// writing call. The target, receiver and written arguments are evaluated once and
+/// shared by both calls, whether the target is a declaration, an `fn` value or a
+/// delegate.
 LoweringValueId scalarLowerPreparedCall(
 	ScalarBodyState* state,
 	SemanticExecutableValueDescriptor value,
@@ -5029,31 +5036,37 @@ LoweringValueId scalarLowerPreparedCall(
 	LoweringOriginId origin,
 	uint semanticIndex)
 {
-	SymbolId selected = scalarSelectedSymbol(state, value);
-	if ((uint)selected == 0 || value.getSelectedSignature().isNone()
+	bool indirect = value.getKind() == SemanticExecutableValueKind.INDIRECT_CALL;
+	SymbolId selected = indirect ? (SymbolId)0 : scalarSelectedSymbol(state, value);
+	if ((!indirect && ((uint)selected == 0 || value.getSelectedSignature().isNone()))
 		|| value.getOperandCount() + value.getArgumentCount() > 127)
 	{
 		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
 		return (LoweringValueId)0;
 	}
-	SemanticSignatureDescriptor signature = state.shared.signatures.getSignature(
-		value.getSelectedSignature());
-	SemanticTypeId prepType = (SemanticTypeId)0;
+	// A declaration names its prep slot; a callable value's call omits exactly that
+	// slot, so its expression type is the prep slot's type.
+	SemanticTypeId prepType = indirect ? value.getType() : (SemanticTypeId)0;
 	uint prepValueOrdinal = uint.MAX;
-	uint valueOrdinal = 0;
-	for (uint parameterIndex = 0; parameterIndex < signature.getParameterCount(); parameterIndex++)
+	if (!indirect)
 	{
-		SemanticParameterDescriptor parameter = state.shared.signatures.getParameter(
-			signature.getId(), parameterIndex);
-		if (parameter.getKind() != SemanticParameterKind.VALUE)
-			continue;
-		if (((uint)parameter.getFlags() & (uint)SemanticParameterFlags.PREP) != 0)
+		SemanticSignatureDescriptor signature = state.shared.signatures.getSignature(
+			value.getSelectedSignature());
+		uint valueOrdinal = 0;
+		for (uint parameterIndex = 0; parameterIndex < signature.getParameterCount(); parameterIndex++)
 		{
-			prepType = parameter.getType();
-			prepValueOrdinal = valueOrdinal;
-			break;
+			SemanticParameterDescriptor parameter = state.shared.signatures.getParameter(
+				signature.getId(), parameterIndex);
+			if (parameter.getKind() != SemanticParameterKind.VALUE)
+				continue;
+			if (((uint)parameter.getFlags() & (uint)SemanticParameterFlags.PREP) != 0)
+			{
+				prepType = parameter.getType();
+				prepValueOrdinal = valueOrdinal;
+				break;
+			}
+			valueOrdinal++;
 		}
-		valueOrdinal++;
 	}
 	if (prepType.isNone())
 	{
@@ -5068,9 +5081,44 @@ LoweringValueId scalarLowerPreparedCall(
 			scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
 		return (LoweringValueId)0;
 	}
+	// The leading operands of both protocol calls: the declaration's symbol, the
+	// `fn` value, or the delegate's function and context.
+	LoweringOpcode callOpcode = LoweringOpcode.CALL_DIRECT;
+	uint planKey = value.getSelectedCallSpec().runtimePlanKey;
+	LoweringValueId target = (LoweringValueId)0;
+	LoweringValueId context = (LoweringValueId)0;
+	if (indirect)
+	{
+		SemanticExecutableValueId callableId = scalarFirstSemanticOperand(state.executable,
+			value.getId());
+		if (callableId.isNone())
+		{
+			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+			return (LoweringValueId)0;
+		}
+		SemanticTypeId callableType = state.executable.getValue((uint)callableId - 1).getType();
+		if (scalarIsContextCallable(state.shared, callableType))
+		{
+			if (!scalarLoadCallableTarget(state, value, callableId, block, origin, out target,
+				out context))
+				return (LoweringValueId)0;
+			callOpcode = LoweringOpcode.CALL_DELEGATE;
+			planKey = scalarCallableRuntimePlan(state.shared, callableType);
+		}
+		else
+		{
+			target = scalarLowerValue(state, callableId, block);
+			callOpcode = LoweringOpcode.CALL_INDIRECT;
+			planKey = 0;
+		}
+		if ((uint)target == 0 || state.shared.failed)
+			return (LoweringValueId)0;
+	}
 	fixed LoweringValueId[128] captured = default;
 	uint capturedCount = 0;
-	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	// An indirect call's only operand is its callee, already captured as the target.
+	for (uint operandIndex = 0; !indirect && operandIndex < state.executable.getOperandCount();
+		operandIndex++)
 	{
 		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
 		if (operand.getOwner() == value.getId())
@@ -5100,25 +5148,9 @@ LoweringValueId scalarLowerPreparedCall(
 	if ((uint)defaultBuffer == 0 || (prepIsArray && (uint)defaultBufferLength == 0)
 		|| state.shared.failed)
 		return (LoweringValueId)0;
-	LoweringOperandId sizingFirst = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
-		(uint)selected);
-	for (uint sizingIndex = 0; sizingIndex < capturedCount; sizingIndex++)
-		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
-			(uint)captured[sizingIndex]);
-	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)defaultBuffer);
-	if (prepIsArray)
-		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
-			(uint)defaultBufferLength);
-	LoweringInstructionId sizing = state.shared.builder.appendInstruction(block,
-		LoweringOpcode.CALL_DIRECT, LoweringOperationKind.NONE, (LoweringValueId)0,
-		sizingFirst, capturedCount + 2 + (prepIsArray ? 1 : 0), origin,
-		LoweringInstructionFlags.SUPPORTED,
-		value.getSelectedCallSpec().runtimePlanKey);
-	LoweringValueId required = sizing == (LoweringInstructionId)0 ? (LoweringValueId)0
-		: state.shared.builder.appendValue(countType, requiredScalar,
-			LoweringValueCategory.CALL_RESULT, sizing, origin);
-	if ((uint)required != 0)
-		state.shared.builder.setInstructionResult(sizing, required);
+	LoweringValueId required = scalarEmitPreparedProtocolCall(state, block, origin,
+		callOpcode, planKey, selected, target, context, captured[..capturedCount],
+		defaultBuffer, defaultBufferLength, countType, requiredScalar);
 	if ((uint)required == 0 || state.shared.failed)
 		return (LoweringValueId)0;
 	LoweringOperandId allocationType = state.shared.builder.appendOperand(LoweringOperandKind.TYPE,
@@ -5128,27 +5160,67 @@ LoweringValueId scalarLowerPreparedCall(
 		value.getType(), LoweringValueCategory.ARRAY, origin, allocationType, 2);
 	if ((uint)storage == 0 || state.shared.failed)
 		return (LoweringValueId)0;
-	LoweringOperandId writeFirst = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
-		(uint)selected);
-	for (uint writeIndex = 0; writeIndex < capturedCount; writeIndex++)
-		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
-			(uint)captured[writeIndex]);
-	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)storage);
-	if (prepIsArray)
-		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)required);
-	if ((uint)state.shared.builder.appendInstruction(block, LoweringOpcode.CALL_DIRECT,
-		LoweringOperationKind.NONE, (LoweringValueId)0, writeFirst,
-		capturedCount + 2 + (prepIsArray ? 1 : 0),
-		origin, LoweringInstructionFlags.SUPPORTED,
-		value.getSelectedCallSpec().runtimePlanKey) == 0)
-	{
-		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+	LoweringValueId storageLength = prepIsArray ? required : (LoweringValueId)0;
+	if ((uint)scalarEmitPreparedProtocolCall(state, block, origin, callOpcode, planKey,
+		selected, target, context, captured[..capturedCount], storage, storageLength,
+		countType, requiredScalar) == 0)
 		return (LoweringValueId)0;
-	}
 	state.values[semanticIndex] = storage;
 	if (scalarIsOrdinaryArray(state.shared, value.getType()))
 		state.companions[semanticIndex] = required;
 	return storage;
+}
+
+/// Emits one call of the prepared-result protocol with [buffer] (and [bufferLength]
+/// when the prep slot is an array) after the captured arguments, and returns its
+/// required-length result.
+LoweringValueId scalarEmitPreparedProtocolCall(
+	ScalarBodyState* state,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	LoweringOpcode opcode,
+	uint planKey,
+	SymbolId selected,
+	LoweringValueId target,
+	LoweringValueId context,
+	LoweringValueId[] captured,
+	LoweringValueId buffer,
+	LoweringValueId bufferLength,
+	SemanticTypeId countType,
+	LoweringScalarType requiredScalar)
+{
+	LoweringOperandId first = opcode == LoweringOpcode.CALL_DIRECT
+		? state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL, (uint)selected)
+		: state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)target);
+	uint count = 1;
+	if ((uint)context != 0)
+	{
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)context);
+		count++;
+	}
+	for (uint capturedIndex = 0; capturedIndex < captured.length; capturedIndex++)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)captured[capturedIndex]);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)buffer);
+	count += (uint)captured.length + 1;
+	if ((uint)bufferLength != 0)
+	{
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)bufferLength);
+		count++;
+	}
+	LoweringInstructionId call = state.shared.builder.appendInstruction(block, opcode,
+		LoweringOperationKind.NONE, (LoweringValueId)0, first, count, origin,
+		LoweringInstructionFlags.SUPPORTED, planKey);
+	LoweringValueId result = call == (LoweringInstructionId)0 ? (LoweringValueId)0
+		: state.shared.builder.appendValue(countType, requiredScalar,
+			LoweringValueCategory.CALL_RESULT, call, origin);
+	if ((uint)result == 0)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	state.shared.builder.setInstructionResult(call, result);
+	return result;
 }
 
 SemanticTypeId scalarBodyResultType(ScalarLoweringState* state,
@@ -8020,6 +8092,43 @@ bool scalarIndirectCallUsesContext(ScalarBodyState* state,
 			state.executable.getValue((uint)callable - 1).getType());
 }
 
+/// Lowers a delegate-like callable value once and loads its function and context.
+bool scalarLoadCallableTarget(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	SemanticExecutableValueId callableId,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	out LoweringValueId function,
+	out LoweringValueId context)
+{
+	function = (LoweringValueId)0;
+	context = (LoweringValueId)0;
+	SemanticTypeId callableType = state.executable.getValue((uint)callableId - 1).getType();
+	if (!scalarPrepareCallableCarrier(state.shared, callableType, value.getCauseSymbol()))
+		return false;
+	LoweringValueId carrier = scalarLowerValue(state, callableId, block);
+	LoweringAggregateId aggregate = scalarCallableAggregate(state.shared, callableType);
+	if ((uint)carrier == 0 || (uint)aggregate == 0 || state.shared.failed)
+		return false;
+	LoweringAggregateDescriptor shape = state.shared.builder.getAggregate((uint)aggregate - 1);
+	LoweringOperandId callLoad = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)carrier);
+	state.shared.builder.appendOperand(LoweringOperandKind.FIELD,
+		(uint)shape.getFirstField());
+	function = scalarEmitUnmappedValue(state, block,
+		LoweringOpcode.FIELD_LOAD, callableType, LoweringValueCategory.ADDRESS,
+		origin, callLoad, 2);
+	LoweringOperandId contextLoad = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)carrier);
+	state.shared.builder.appendOperand(LoweringOperandKind.FIELD,
+		(uint)(shape.getFirstField() + 1));
+	context = scalarEmitUnmappedValue(state, block,
+		LoweringOpcode.FIELD_LOAD, callableType, LoweringValueCategory.ADDRESS,
+		origin, contextLoad, 2);
+	return (uint)function != 0 && (uint)context != 0 && !state.shared.failed;
+}
+
 LoweringValueId scalarLowerCallableCall(
 	ScalarBodyState* state,
 	SemanticExecutableValueDescriptor value,
@@ -8030,25 +8139,11 @@ LoweringValueId scalarLowerCallableCall(
 	SemanticExecutableValueId callableId = scalarFirstSemanticOperand(state.executable,
 		value.getId());
 	SemanticTypeId callableType = state.executable.getValue((uint)callableId - 1).getType();
-	if (!scalarPrepareCallableCarrier(state.shared, callableType, value.getCauseSymbol()))
+	LoweringValueId function = (LoweringValueId)0;
+	LoweringValueId context = (LoweringValueId)0;
+	if (!scalarLoadCallableTarget(state, value, callableId, block, origin, out function,
+		out context))
 		return (LoweringValueId)0;
-	LoweringValueId carrier = scalarLowerValue(state, callableId, block);
-	LoweringAggregateId aggregate = scalarCallableAggregate(state.shared, callableType);
-	LoweringAggregateDescriptor shape = state.shared.builder.getAggregate((uint)aggregate - 1);
-	LoweringOperandId callLoad = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
-		(uint)carrier);
-	state.shared.builder.appendOperand(LoweringOperandKind.FIELD,
-		(uint)shape.getFirstField());
-	LoweringValueId function = scalarEmitUnmappedValue(state, block,
-		LoweringOpcode.FIELD_LOAD, callableType, LoweringValueCategory.ADDRESS,
-		origin, callLoad, 2);
-	LoweringOperandId contextLoad = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
-		(uint)carrier);
-	state.shared.builder.appendOperand(LoweringOperandKind.FIELD,
-		(uint)(shape.getFirstField() + 1));
-	LoweringValueId context = scalarEmitUnmappedValue(state, block,
-		LoweringOpcode.FIELD_LOAD, callableType, LoweringValueCategory.ADDRESS,
-		origin, contextLoad, 2);
 	fixed LoweringValueId[128] arguments = default;
 	uint argumentCount = 0;
 	for (uint index = 0; index < state.executable.getArgumentCount(); index++)
