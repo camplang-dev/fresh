@@ -154,7 +154,7 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 - [ ] **03-1-16-typedDefaultAndNull** (O, PARTIAL) — Destination typing selects scalar defaults, null pointers, and empty optionals correctly. The active golden proves scalar default initialization (retiring LOW015's default case), null and default pointers, and pointer comparison against `null` in either operand position. GAP: optional-default lowering remains unsupported and is tracked separately (ticket 2da5).
 - [ ] **03-1-17-autoInferenceIsStatic** (E) — An inferred local keeps its type and rejects a later incompatible assignment.
 - [ ] **03-1-18-boolConditionsOnly** (E) — Non-boolean integer, pointer, enum, optional, and raw-carrier conditions are rejected by the same truth-value rule.
-- [x] **03-1-19-pointerAliasMutation** (O, PASSING) — Address-of and dereference designate the same local storage before and after an ordinary write. Addition preserving SEM014.
+- [x] **03-1-19-pointerAliasMutation** (O, PASSING) — Address-of and dereference designate the same local storage before and after an ordinary write, and chained dereferences in one expression (`**p`, `***p`, `-**p`) read, assign and compound-assign through each pointer level in expression bodies, block bodies and `main`. Output matches the bootstrap (ticket 38f7). Addition preserving SEM014.
 
 ### 03-2. Character and text literals
 
@@ -246,7 +246,7 @@ Sources: [S02] — Source/ABI Surface, Thrown Slots, Expanded Returns; [S07] —
 - [ ] **05-1-12-aggregateInArgument** (O) — An aggregate initializer passed to in T materializes valid temporary storage.
 - [ ] **05-1-13-aggregateConstPointerArgument** (O) — A const T* argument receives a temporary containing the initialized fields.
 - [ ] **05-1-14-aggregateMutablePointerRejected** (E) — An aggregate initializer cannot satisfy a mutable T* parameter.
-- [x] **05-1-15-inParameterForms** (O, PASSING) — `in` parameters of ordinary copyable, array, pointer and generic types receive the caller's value: `in int`, `in bool`, a struct, `int[]`, `int*`, `int**`, struct and class pointers, `any` and `copyable` T with `sizeof(T)`, a defaulted `in` parameter, and `in` on public and exported functions. Output matches the bootstrap (ticket f861). Pointer arguments are passed from locals because of bootstrap BUG-204 (`&x` passed directly to an `in` pointer crashes the bootstrap). Not covered because of unrelated beta gaps: an enum `in` parameter (enum member access does not lower), `in const int*` (a const pointer parameter does not lower), and `in` mixed with a scalar `out` (beta loses the scalar out value).
+- [x] **05-1-15-inParameterForms** (O, PASSING) — `in` parameters of ordinary copyable, array, pointer and generic types receive the caller's value: `in int`, `in bool`, a struct, `int[]`, `int*`, `int**`, struct and class pointers, `any` and `copyable` T with `sizeof(T)`, a defaulted `in` parameter, and `in` on public and exported functions. Output matches the bootstrap (ticket f861). Pointer arguments are passed from locals because of bootstrap BUG-204 (`&x` passed directly to an `in` pointer crashes the bootstrap). Not covered because of unrelated beta gaps: an enum `in` parameter (enum member access does not lower) and `in const int*` (a const pointer parameter does not lower). An `in` parameter alongside a separate scalar `out` parameter and a direct `**value` read are covered (tickets 4e80, 38f7).
 
 ### 05-2. Source-capture defaults
 
@@ -266,7 +266,7 @@ Sources: [S02] — Source/ABI Surface, Thrown Slots, Expanded Returns; [S07] —
 
 ### 05-3. out and discard
 
-- [x] **05-3-01-explicitOutStorage** (O, PASSING) — Calls write caller-provided out storage with the declared converted value. Addition preserving RUN033.
+- [x] **05-3-01-explicitOutStorage** (O, PASSING) — Calls write caller-provided out storage with the declared converted value: an array slot, and scalar slots read after the call and later in the same expression, forwarded through another `out` parameter, written by compound assignment and increment, read back in the callee, reached through `out *pointer`, and written through virtual and interface dispatch (ticket 4e80). The non-dispatch cases match the bootstrap; the virtual and interface cases diverge because of bootstrap BUG-205 (a virtual method cannot assign its `out` parameter) and BUG-206 (an interface thunk drops the `out` address). Not covered: a conversion to the declared type, and `out` to a field or element (beta reports it as unsupported). Addition preserving RUN033.
 - [ ] **05-3-02-outDeclarationBinding** (O) — Omitted trailing out slots synthesize storage for an immediate declaration result.
 - [ ] **05-3-03-outDeconstructionBinding** (O) — Deconstruction binds multiple results in declared order.
 - [ ] **05-3-04-outImmediateComponent** (O) — Supported immediate member/component selection reads the corresponding synthesized result.
