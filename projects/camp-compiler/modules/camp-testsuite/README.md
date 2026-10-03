@@ -53,9 +53,3 @@ Run its tests from the beta repository root with:
 ```sh
 ../dev/bin/campc test projects/camp-compiler/modules/camp-testsuite/camp-testsuite.campbuild
 ```
-
-On Linux, the shared-service dependency currently needs the isolated PIC
-target documented in
-[`camp-service/tests/shared_consumer`](../camp-service/tests/shared_consumer/README.md)
-because of bootstrap BUG-175. The built-in GCC target is not fixed by this
-suite.
