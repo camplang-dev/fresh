@@ -3219,6 +3219,9 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 		return scalarEmitValue(state, block, LoweringOpcode.CONSTANT, LoweringOperationKind.NONE,
 			value.getType(), LoweringValueCategory.SCALAR, origin, operand, 1, index);
 	}
+	if (value.getKind() == SemanticExecutableValueKind.DEFAULT_VALUE
+		&& scalarHasInlineStorage(state.shared, scalarBodyType(state, value.getType())))
+		return scalarLowerInlineDefault(state, value, block, origin, index);
 	if (value.getKind() == SemanticExecutableValueKind.DEFAULT_VALUE)
 	{
 		LoweringValueId result = scalarEmitValue(state, block, LoweringOpcode.CONSTANT,
@@ -3397,8 +3400,8 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 			if (addressed.getKind() == SemanticExecutableValueKind.FIELD_ACCESS
 				&& (state.shared.types.getType(scalarBodyType(state, addressed.getType()))
 					.getKind() == SemanticTypeKind.FIXED_ARRAY
-					|| state.shared.types.getType(scalarBodyType(state, addressed.getType()))
-						.getKind() == SemanticTypeKind.STRUCT))
+					|| scalarHasInlineStorage(state.shared,
+						scalarBodyType(state, addressed.getType()))))
 			{
 				LoweringValueId storage = scalarLowerValue(state, addressed.getId(), block);
 				state.values[index] = storage;
@@ -3431,10 +3434,11 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 				value.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
 			return (LoweringValueId)0;
 		}
-		// An erased generic value travels as its address, so dereferencing `T*` yields
-		// the same address; consumers copy it by the runtime size.
+		// An erased generic value or by-value struct travels as its address, so
+		// dereferencing a pointer to one yields the same address; consumers copy it.
 		if (value.getKind() == SemanticExecutableValueKind.DEREFERENCE
-			&& scalarIsErasedGenericType(state.shared, scalarBodyType(state, value.getType())))
+			&& (scalarIsErasedGenericType(state.shared, scalarBodyType(state, value.getType()))
+				|| scalarHasInlineStorage(state.shared, scalarBodyType(state, value.getType()))))
 		{
 			LoweringValueId erased = scalarFirstValueOperand(state, value, block);
 			if ((uint)erased == 0 || state.shared.failed)
@@ -4554,14 +4558,9 @@ LoweringValueId scalarLowerAggregate(
 	scalarPrepareAggregateLayouts(state.shared, structType);
 	if (state.shared.failed)
 		return (LoweringValueId)0;
-	LoweringValueId zero = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
-		structType, LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0);
-	if ((uint)zero == 0 || state.shared.failed)
+	scalarZeroStorageTemporary(state, block, origin, local, structType);
+	if (state.shared.failed)
 		return (LoweringValueId)0;
-	LoweringOperandId zeroTarget = state.shared.builder.appendOperand(
-		LoweringOperandKind.LOCAL, (uint)local);
-	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)zero);
-	scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, zeroTarget, 2);
 	for (uint argumentIndex = 0; argumentIndex < state.executable.getArgumentCount();
 		argumentIndex++)
 	{
@@ -4591,22 +4590,112 @@ LoweringValueId scalarLowerAggregate(
 			fieldDescriptor.getType());
 		if ((uint)stored == 0 || state.shared.failed)
 			return (LoweringValueId)0;
-		LoweringOperandId receiverLocal = state.shared.builder.appendOperand(
-			LoweringOperandKind.LOCAL, (uint)local);
-		LoweringValueId receiver = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD,
-			structType, LoweringValueCategory.LOCAL, origin, receiverLocal, 1);
-		if ((uint)receiver == 0 || state.shared.failed)
+		scalarStoreStorageField(state, block, origin, local, structType, loweredField, stored);
+		if (state.shared.failed)
 			return (LoweringValueId)0;
-		LoweringOperandId receiverOperand = state.shared.builder.appendOperand(
-			LoweringOperandKind.VALUE, (uint)receiver);
-		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)stored);
-		state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)loweredField);
-		scalarEmitVoid(state, block, LoweringOpcode.FIELD_STORE, origin, receiverOperand, 3);
 	}
 	LoweringOperandId result = state.shared.builder.appendOperand(
 		LoweringOperandKind.LOCAL, (uint)local);
 	return scalarEmitValue(state, block, LoweringOpcode.LOAD, LoweringOperationKind.NONE,
 		structType, LoweringValueCategory.LOCAL, origin, result, 1, semanticIndex);
+}
+
+/// Returns [type] without its aliases and qualifiers.
+SemanticTypeId scalarUnqualifiedType(ScalarLoweringState* state, SemanticTypeId type)
+{
+	SemanticTypeDescriptor descriptor = state.types.getType(type);
+	if (descriptor.getKind() == SemanticTypeKind.ALIAS)
+	{
+		SemanticTypeCreateResult canonical = state.types.canonicalType(type, state.target);
+		if (!canonical.succeeded())
+			return type;
+		type = canonical.type;
+		descriptor = state.types.getType(type);
+	}
+	return descriptor.getKind() == SemanticTypeKind.QUALIFIED ? descriptor.relatedType : type;
+}
+
+/// Reports whether a value of [type] is a by-value struct, which is held inline in its local
+/// and travels as the address of that storage.
+bool scalarHasInlineStorage(ScalarLoweringState* state, SemanticTypeId type)
+{
+	if (type.isNone())
+		return false;
+	SemanticTypeId storage = scalarAggregateStorageType(state, scalarUnqualifiedType(state,
+		type));
+	return state.types.getType(storage).getKind() == SemanticTypeKind.STRUCT;
+}
+
+/// Appends a compiler-created local of the inline-storage [type].
+LoweringLocalId scalarAppendStorageTemporary(ScalarBodyState* state, SemanticTypeId type,
+	LoweringOriginId origin)
+{
+	LoweringScalarType scalar = default;
+	if (!scalarClassifyType(state.shared, type, out scalar) || state.shared.failed)
+		return (LoweringLocalId)0;
+	LoweringLocalId local = state.shared.builder.appendLocal(state.body, type, scalar,
+		(SymbolId)0, LoweringValueCategory.LOCAL, origin,
+		state.executable.getLocalCount() + state.shared.builder.getLocalCount());
+	if ((uint)local == 0)
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+	return local;
+}
+
+/// Zeroes the inline-storage [local].
+void scalarZeroStorageTemporary(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringLocalId local, SemanticTypeId type)
+{
+	LoweringValueId zero = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT, type,
+		LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0);
+	if ((uint)zero == 0 || state.shared.failed)
+		return;
+	LoweringOperandId target = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)local);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)zero);
+	scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, target, 2);
+}
+
+/// Lowers `default` of a by-value struct used as a value rather than stored straight into a
+/// local: it is zeroed in a compiler-created local whose address is the value, since such a
+/// value always travels as the address of its storage.
+LoweringValueId scalarLowerInlineDefault(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	SemanticTypeId type = scalarAggregateStorageType(state.shared,
+		scalarUnqualifiedType(state.shared, scalarBodyType(state, value.getType())));
+	scalarPrepareAggregateLayouts(state.shared, type);
+	LoweringLocalId local = scalarAppendStorageTemporary(state, type, origin);
+	if ((uint)local == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	scalarZeroStorageTemporary(state, block, origin, local, type);
+	if (state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId result = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)local);
+	return scalarEmitValue(state, block, LoweringOpcode.LOAD, LoweringOperationKind.NONE,
+		type, LoweringValueCategory.LOCAL, origin, result, 1, semanticIndex);
+}
+
+/// Stores [component] into field [field] of the inline-storage [local].
+void scalarStoreStorageField(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringLocalId local, SemanticTypeId type, LoweringFieldId field,
+	LoweringValueId component)
+{
+	LoweringOperandId receiverLocal = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)local);
+	LoweringValueId receiver = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD, type,
+		LoweringValueCategory.LOCAL, origin, receiverLocal, 1);
+	if ((uint)receiver == 0 || state.shared.failed)
+		return;
+	LoweringOperandId receiverOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.VALUE, (uint)receiver);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)component);
+	state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
+	scalarEmitVoid(state, block, LoweringOpcode.FIELD_STORE, origin, receiverOperand, 3);
 }
 
 LoweringValueId scalarLowerArrayLiteral(
