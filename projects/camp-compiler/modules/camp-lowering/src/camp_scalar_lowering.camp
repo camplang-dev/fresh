@@ -2528,6 +2528,28 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 					state.allocationAliases[localIndex] = (LoweringValueId)0;
 			}
 	}
+	if (statement.getKind() == SemanticExecutableStatementKind.SWITCH)
+	{
+		scalarLowerSwitch(state, index, block, next, origin);
+		return;
+	}
+	if (statement.getKind() == SemanticExecutableStatementKind.BREAK)
+	{
+		bool enclosed = false;
+		LoweringBlockId target = scalarBreakTarget(state, statement.getBlock(), out enclosed);
+		if (!enclosed)
+		{
+			// Semantic analysis owns the diagnostic for a break outside any loop or switch.
+			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+				statement.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_SYNTAX);
+			return;
+		}
+		if ((uint)target == 0)
+			scalarEmitVoid(state, block, LoweringOpcode.RETURN, origin);
+		else
+			scalarEmitBranch(state, block, target, origin);
+		return;
+	}
 	if (statement.getKind() == SemanticExecutableStatementKind.IF
 		|| statement.getKind() == SemanticExecutableStatementKind.WHILE)
 	{
@@ -2660,6 +2682,120 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 		scalarEmitVoid(state, block, LoweringOpcode.RETURN, origin);
 	else
 		scalarEmitBranch(state, block, next, origin);
+}
+
+/// Dispatches a switch: the selector is compared with each `case` label in
+/// source order, and the first match jumps to that label's position in the
+/// body. A selector matching no label jumps to `default`, or past the switch.
+/// A label does not end its section, so control falls through to the next one.
+void scalarLowerSwitch(ScalarBodyState* state, uint index, LoweringBlockId block,
+	LoweringBlockId next, LoweringOriginId origin)
+{
+	SemanticExecutableStatementDescriptor statement = state.executable.getStatement(index);
+	LoweringValueId selector = scalarLowerValue(state, statement.getValue(), block);
+	if ((uint)selector == 0 || state.shared.failed)
+		return;
+	SemanticExecutableBlockId body = statement.getChildBlock();
+	uint count = state.executable.getStatementCount();
+	LoweringBlockId miss = next;
+	uint lastCase = 0;
+	for (uint scanIndex = index + 1; scanIndex < count; scanIndex++)
+	{
+		SemanticExecutableStatementDescriptor scanned = state.executable.getStatement(scanIndex);
+		if (scanned.getBlock() != body)
+			continue;
+		if (scanned.getKind() == SemanticExecutableStatementKind.DEFAULT)
+			miss = state.statementBlocks[scanIndex];
+		else if (scanned.getKind() == SemanticExecutableStatementKind.CASE)
+			lastCase = scanIndex;
+	}
+	if ((uint)miss == 0)
+	{
+		// The switch ends the function, so a selector matching nothing returns.
+		miss = state.shared.builder.appendBlock(state.body, 0, 0);
+		if ((uint)miss == 0)
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return;
+		}
+		scalarEmitVoid(state, miss, LoweringOpcode.RETURN, origin);
+	}
+	SemanticTypeId boolType = state.shared.types.getPrimitive(SemanticPrimitiveKind.BOOL);
+	LoweringBlockId test = block;
+	for (uint labelIndex = index + 1; labelIndex <= lastCase && lastCase != 0; labelIndex++)
+	{
+		SemanticExecutableStatementDescriptor label = state.executable.getStatement(labelIndex);
+		if (label.getBlock() != body || label.getKind() != SemanticExecutableStatementKind.CASE)
+			continue;
+		LoweringValueId value = scalarLowerValue(state, label.getValue(), test);
+		if ((uint)value == 0 || state.shared.failed)
+			return;
+		LoweringOperandId compareFirst = state.shared.builder.appendOperand(
+			LoweringOperandKind.VALUE, (uint)selector);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)value);
+		LoweringValueId matched = scalarEmitUnmappedValue(state, test, LoweringOpcode.COMPARE,
+			boolType, LoweringValueCategory.SCALAR, origin, compareFirst, 2,
+			LoweringOperationKind.EQUAL);
+		if ((uint)matched == 0 || state.shared.failed)
+			return;
+		LoweringBlockId otherwise = miss;
+		if (labelIndex != lastCase)
+		{
+			otherwise = state.shared.builder.appendBlock(state.body, 0, 0);
+			if ((uint)otherwise == 0)
+			{
+				scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+				return;
+			}
+		}
+		LoweringBlockId hit = state.statementBlocks[labelIndex];
+		LoweringOperandId conditionOperand = state.shared.builder.appendOperand(
+			LoweringOperandKind.VALUE, (uint)matched);
+		state.shared.builder.appendOperand(LoweringOperandKind.BLOCK, (uint)otherwise);
+		state.shared.builder.appendOperand(LoweringOperandKind.BLOCK, (uint)hit);
+		scalarEmitVoid(state, test, LoweringOpcode.BRANCH_CONDITIONAL, origin,
+			conditionOperand, 3);
+		state.shared.builder.setBlockEdges(test,
+			state.shared.builder.getBlock((uint)test - 1).getPredecessorCount(), 2);
+		state.shared.builder.addBlockPredecessor(hit);
+		state.shared.builder.addBlockPredecessor(otherwise);
+		test = otherwise;
+	}
+	if (lastCase == 0)
+		scalarEmitBranch(state, block, miss, origin);
+}
+
+/// Returns the block a `break` continues at: past the nearest enclosing loop or
+/// switch. Zero means the break ends the function body; [enclosed] is false
+/// when no loop or switch encloses it at all.
+LoweringBlockId scalarBreakTarget(ScalarBodyState* state, SemanticExecutableBlockId semanticBlock,
+	out bool enclosed)
+{
+	enclosed = false;
+	while (!semanticBlock.isNone())
+	{
+		bool found = false;
+		for (uint index = 0; index < state.executable.getStatementCount(); index++)
+		{
+			SemanticExecutableStatementDescriptor owner = state.executable.getStatement(index);
+			if (owner.getChildBlock() != semanticBlock && owner.getAlternateBlock() != semanticBlock)
+				continue;
+			if (owner.getChildBlock() == semanticBlock
+				&& (owner.getKind() == SemanticExecutableStatementKind.WHILE
+					|| owner.getKind() == SemanticExecutableStatementKind.SWITCH))
+			{
+				enclosed = true;
+				LoweringBlockId after = scalarNextStatementBlock(state, owner.getBlock(), index);
+				return (uint)after == 0 ? scalarOuterContinuation(state, owner.getBlock()) : after;
+			}
+			semanticBlock = owner.getBlock();
+			found = true;
+			break;
+		}
+		if (!found)
+			break;
+	}
+	return (LoweringBlockId)0;
 }
 
 /// Reports whether evaluating [id] can neither change state nor trap, so computing

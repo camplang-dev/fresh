@@ -780,11 +780,11 @@ Sources: [S01] — Flow Analysis; [S14] — Conditions, Discard, Labels/Goto; [S
 - [ ] **19-1-07-forLocalScope** (E) — A loop-initializer local is not visible outside its scope.
 - [ ] **19-1-08-forOmittedClauses** (O) — Grammar-permitted omitted clauses still allow termination via a source break.
 - [ ] **19-1-09-foreachArrayOrder** (O) — Empty/nonempty arrays iterate in index order with explicit or inferred element type.
-- [ ] **19-1-10-breakNearestTarget** (O) — Nested loop/switch breaks leave the nearest applicable construct.
+- [x] **19-1-10-breakNearestTarget** (O, PASSING) — Nested loop/switch breaks leave the nearest applicable construct: a `while` inside a case, a switch inside a `while` (the loop continues), and a switch inside a switch. Output matches the bootstrap (ticket 6f25). `for`, `do` and `foreach` loops are not covered because beta does not lower them yet.
 - [ ] **19-1-11-continueNearestLoop** (O) — Continue inside nested control reaches the correct loop continuation, including the for increment.
 - [ ] **19-1-12-invalidLoopTransfer** (E) — Break/continue outside an eligible construct are rejected.
-- [ ] **19-1-13-switchSelectedCase** (O, DEFERRED; switch statements are an explicitly out-of-scope language feature for BETA-013 — LOW032 retired without replacement, see BETA-013 progress) — Integral/enum selection reaches the intended case or default.
-- [ ] **19-1-14-switchFallthrough** (O) — Deliberate fallthrough and explicit break have distinguishable behavior.
+- [x] **19-1-13-switchSelectedCase** (O, PASSING) — Integral/enum selection reaches the intended case or default: `int`, `byte`, `char`, `long`, enum and value-newtype selectors, grouped labels, a constant-expression label, no matching label without a default, an empty body, and a selector evaluated exactly once. Output matches the bootstrap (ticket 6f25). Not covered: unqualified enum labels (beta cannot infer the target type yet, see 03-3-05), and invalid selectors or labels (19-1-15).
+- [x] **19-1-14-switchFallthrough** (O, PASSING) — Deliberate fallthrough and explicit break have distinguishable behavior: a section without `break` runs into the next, `default` takes part in fallthrough at the end or in the middle, and a local declared in a section is usable there. Output matches the bootstrap (ticket 6f25).
 - [ ] **19-1-15-invalidSwitchCase** (E) — Invalid/duplicate case labels fail under the documented case rules.
 - [ ] **19-1-16-voidReturn** (O) — Early return from void suppresses subsequent work without a value.
 - [x] **19-1-17-valueReturn** (O, PASSING) — The selected return value is evaluated once and propagated to the caller.
