@@ -1,0 +1,451 @@
+namespace Camp;
+
+internal inline uint SEMANTIC_NAME_PATH_CAPACITY = 256;
+internal inline uint SEMANTIC_IMPORT_CAPACITY = 32;
+internal inline uint SEMANTIC_IMPORT_ALIAS_CAPACITY = 64;
+
+/// A name as written in source: an optional namespace qualifier and the name itself.
+internal struct SemanticNameReference
+{
+	fixed char[SEMANTIC_NAME_PATH_CAPACITY] textCharacters;
+	uint textLength;
+	uint nameStart;
+	bool rooted;
+
+	/// Returns the namespace path before the final name, without the trailing separator.
+	internal const char[] getQualifier() => this.nameStart < 2 ? this.textCharacters[..0]
+		: this.textCharacters[..this.nameStart - 2];
+	/// Returns the final name.
+	internal const char[] getName() => this.textCharacters[this.nameStart..this.textLength];
+	/// Reports whether a namespace qualifier precedes the name.
+	internal bool isQualified() => this.nameStart != 0;
+}
+
+/// One `using` declaration of a source file, resolved against the symbol index.
+internal struct SemanticImport
+{
+	SyntaxNodeDescriptor declaration;
+	SymbolId target;
+	bool aliased;
+	bool selective;
+	fixed char[SEMANTIC_IMPORT_ALIAS_CAPACITY] aliasCharacters;
+	uint aliasLength;
+
+	/// Returns the local name an aliased import gives its namespace.
+	internal const char[] getAlias() => this.aliasCharacters[..this.aliasLength];
+}
+
+/// Where a name is looked up from: the file, its imports, and the lexical namespace.
+/// @remarks Imports are read lazily, because most names resolve without them.
+internal struct SemanticNameScope
+{
+	SymbolId lexicalOwner;
+	DocumentId document;
+	fixed SemanticImport[SEMANTIC_IMPORT_CAPACITY] imports;
+	uint importCount;
+	bool explicitRootStd;
+	bool importsCollected;
+	/// The namespace a qualifier names, when [qualified] is set and it resolved.
+	SymbolId qualifierNamespace;
+	bool qualified;
+	bool rooted;
+}
+
+/// Reads the identifiers of [node] as a possibly qualified name.
+/// @remarks The scan stops at the first token that is neither an identifier nor `::`, so a
+/// generic argument list does not become part of the name. A leading `global::` marks the
+/// name as rooted and is not part of the path.
+internal bool semanticReadNameReference(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	SemanticNameReference* reference)
+{
+	*reference = default;
+	LexedDocument* lexical = tree.getLexedDocument();
+	bool expectSegment = true;
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		// The lexer may deliver `::` as one token or as two adjacent colons.
+		bool separator = false;
+		if (token.kind != SyntaxTokenKind.IDENTIFIER && token.span.length <= 2)
+		{
+			fixed char[2] punctuation = default;
+			uint punctuationLength = 0;
+			if (tree.copySource(token.span, punctuation[..], out punctuationLength)
+				== OperationStatus.OK)
+			{
+				if (punctuationLength == 2)
+					separator = punctuation[0] == ':' && punctuation[1] == ':';
+				else if (punctuationLength == 1 && punctuation[0] == ':')
+				{
+					SyntaxToken following = default;
+					fixed char[2] followingText = default;
+					uint followingLength = 0;
+					separator = lexical.getToken(index + 1, out following)
+						&& following.span.start == token.span.start + 1
+						&& following.span.length == 1
+						&& tree.copySource(following.span, followingText[..], out followingLength)
+							== OperationStatus.OK && followingText[0] == ':';
+					if (separator)
+						index++;
+				}
+			}
+		}
+		if (separator && !expectSegment)
+		{
+			if (reference.textLength + 2 > SEMANTIC_NAME_PATH_CAPACITY)
+				return false;
+			reference.textCharacters[reference.textLength++] = ':';
+			reference.textCharacters[reference.textLength++] = ':';
+			reference.nameStart = reference.textLength;
+			expectSegment = true;
+			continue;
+		}
+		if (token.kind != SyntaxTokenKind.IDENTIFIER || !expectSegment)
+			break;
+		uint required = 0;
+		if (reference.textLength + token.span.length > SEMANTIC_NAME_PATH_CAPACITY
+			|| tree.copySource(token.span,
+				reference.textCharacters[reference.textLength..], out required)
+				!= OperationStatus.OK)
+			return false;
+		reference.textLength += required;
+		expectSegment = false;
+	}
+	if (expectSegment || reference.textLength == 0)
+		return false;
+	// `global::name` names a root declaration; `global::A::name` is the path `A::name`.
+	if (reference.nameStart >= 8 && semanticTextEquals(reference.textCharacters[..8], "global::"))
+	{
+		reference.rooted = true;
+		for (uint shift = 8; shift < reference.textLength; shift++)
+			reference.textCharacters[shift - 8] = reference.textCharacters[shift];
+		reference.textLength -= 8;
+		reference.nameStart -= 8;
+	}
+	return true;
+}
+
+/// Finds the namespace declared at [path], a `::` separated path counted from the root.
+internal SymbolId semanticFindNamespace(SymbolIndex* symbols, const char[] path)
+{
+	SymbolId owner = (SymbolId)0;
+	uint segmentStart = 0;
+	for (uint index = 0; index <= path.length; index++)
+	{
+		bool separator = index + 1 < path.length && path[index] == ':' && path[index + 1] == ':';
+		if (index != path.length && !separator)
+			continue;
+		if (index == segmentStart)
+			return (SymbolId)0;
+		// Namespaces are not ordinary lookup targets, so scan for the declaring symbol.
+		SymbolId child = (SymbolId)0;
+		for (uint symbolIndex = 0; (uint)child == 0 && symbolIndex < symbols.getSymbolCount();
+			symbolIndex++)
+		{
+			SymbolDescriptor candidate = symbols.getSymbol(symbolIndex);
+			if (candidate.kind == SymbolKind.NAMESPACE && candidate.owner == owner
+				&& semanticTextEquals(candidate.getName(), path[segmentStart..index]))
+				child = candidate.id;
+		}
+		if ((uint)child == 0)
+			return (SymbolId)0;
+		owner = child;
+		if (separator)
+			index++;
+		segmentStart = index + 1;
+	}
+	return owner;
+}
+
+/// Starts a lookup scope for a reference made from [lexicalOwner] in [document].
+internal void semanticBeginNameScope(
+	SemanticNameScope* scope,
+	SymbolId lexicalOwner,
+	DocumentId document)
+{
+	scope.lexicalOwner = lexicalOwner;
+	scope.document = document;
+	scope.importCount = 0;
+	scope.explicitRootStd = false;
+	scope.importsCollected = false;
+	scope.qualifierNamespace = (SymbolId)0;
+	scope.qualified = false;
+	scope.rooted = false;
+}
+
+/// Reads the `using` declarations of the scope's file the first time they are needed.
+internal void semanticCollectImports(
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SemanticNameScope* scope)
+{
+	if (scope.importsCollected)
+		return;
+	scope.importsCollected = true;
+	for (uint index = 0; index < tree.getNodeCount() && scope.importCount < SEMANTIC_IMPORT_CAPACITY;
+		index++)
+	{
+		SyntaxNodeDescriptor declaration = default;
+		if (!tree.getNode(index, out declaration)
+			|| declaration.kind != SyntaxNodeKind.USING_DECLARATION)
+			continue;
+		SyntaxNodeDescriptor path = bodyDirectNode(tree, declaration,
+			SyntaxNodeKind.QUALIFIED_NAME, 0);
+		SemanticNameReference reference = default;
+		if (path.id == (SyntaxId)0 || !semanticReadNameReference(tree, path, &reference))
+			continue;
+		const char[] text = reference.textCharacters[..reference.textLength];
+		if (semanticTextEquals(text, "Std"))
+			scope.explicitRootStd = true;
+		SemanticImport entry = default;
+		entry.declaration = declaration;
+		entry.target = semanticFindNamespace(symbols, text);
+		entry.aliased = bodyNodeHasToken(tree, declaration, "as");
+		entry.selective = bodyNodeHasToken(tree, declaration, "{");
+		if (entry.aliased)
+			entry.aliasLength = bodyLastIdentifier(tree, declaration, entry.aliasCharacters[..]);
+		scope.imports[scope.importCount++] = entry;
+	}
+}
+
+/// Reports whether the braces of selective import [entry] list [name].
+internal bool semanticImportSelects(
+	SyntaxTree* tree,
+	SemanticImport entry,
+	const char[] name)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	bool inside = false;
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < entry.declaration.span.start)
+			continue;
+		if (token.span.start >= entry.declaration.span.start + entry.declaration.span.length)
+			break;
+		fixed char[SEMANTIC_IMPORT_ALIAS_CAPACITY] text = default;
+		uint length = 0;
+		if (token.span.length > SEMANTIC_IMPORT_ALIAS_CAPACITY
+			|| tree.copySource(token.span, text[..], out length) != OperationStatus.OK)
+			continue;
+		if (token.kind != SyntaxTokenKind.IDENTIFIER && length == 1 && text[0] == '{')
+			inside = true;
+		else if (token.kind != SyntaxTokenKind.IDENTIFIER && length == 1 && text[0] == '}')
+			inside = false;
+		else if (inside && token.kind == SyntaxTokenKind.IDENTIFIER
+			&& semanticTextEquals(text[..length], name))
+			return true;
+	}
+	return false;
+}
+
+/// Resolves the qualifier of [reference] to a namespace and records it on [scope].
+/// @remarks A qualifier is an import alias of this file or a full namespace path from the
+/// root. The scope stays qualified even when the qualifier names no namespace, so that
+/// nothing else answers for a name the source tried to pin to a namespace.
+internal void semanticResolveQualifier(
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SemanticNameScope* scope,
+	SemanticNameReference* reference)
+{
+	scope.qualified = reference.isQualified();
+	scope.rooted = reference.rooted;
+	scope.qualifierNamespace = (SymbolId)0;
+	if (!scope.qualified)
+		return;
+	const char[] qualifier = reference.getQualifier();
+	semanticCollectImports(symbols, tree, scope);
+	for (uint index = 0; index < scope.importCount; index++)
+		if (scope.imports[index].aliased && !scope.imports[index].selective
+			&& semanticTextEquals(scope.imports[index].getAlias(), qualifier))
+		{
+			scope.qualifierNamespace = scope.imports[index].target;
+			return;
+		}
+	scope.qualifierNamespace = semanticFindNamespace(symbols, qualifier);
+}
+
+/// Reports whether [declaringNamespace] is the root `Std` namespace.
+bool semanticIsStdNamespace(SymbolIndex* symbols, SymbolId declaringNamespace)
+{
+	if ((uint)declaringNamespace == 0)
+		return false;
+	SymbolDescriptor candidate = symbols.getSymbol((uint)declaringNamespace - 1);
+	return (uint)candidate.owner == 0 && semanticTextEquals(candidate.getName(), "Std");
+}
+
+/// Reports whether [name] declared directly in [declaringNamespace] is visible by simple name.
+/// @remarks A declaration is visible when it sits in the root namespace, in the same file as
+/// the reference, in the reference's own namespace or an enclosing one, in a namespace the
+/// file imports (wholly, or by selecting the name), or in `Std` unless the file imports `Std`
+/// explicitly.
+internal bool semanticNamespaceNameVisible(
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SemanticNameScope* scope,
+	SymbolId declaringNamespace,
+	DocumentId declarationDocument,
+	const char[] name)
+{
+	if ((uint)declaringNamespace == 0 || declarationDocument == scope.document)
+		return true;
+	for (SymbolId enclosing = scope.lexicalOwner; (uint)enclosing != 0;
+		enclosing = symbols.getSymbol((uint)enclosing - 1).owner)
+		if (enclosing == declaringNamespace)
+			return true;
+	semanticCollectImports(symbols, tree, scope);
+	for (uint index = 0; index < scope.importCount; index++)
+		if (!scope.imports[index].aliased && scope.imports[index].target == declaringNamespace
+			&& (!scope.imports[index].selective
+				|| semanticImportSelects(tree, scope.imports[index], name)))
+			return true;
+	return semanticIsStdNamespace(symbols, declaringNamespace) && !scope.explicitRootStd;
+}
+
+/// Layer value of a callable that cannot be named from the scope.
+internal inline uint SEMANTIC_LAYER_INVISIBLE = 0xffffffff;
+
+/// Ranks how closely [candidate] is scoped to the reference: lower layers shadow higher ones.
+/// @remarks A qualified reference names only callables of the qualifier's namespace (layer 0).
+/// An unqualified one sees, innermost first, the enclosing namespaces, then the root namespace,
+/// then everything the file imports or declares itself. Callables owned by a type are named
+/// only when [allowMembers] is set, for the lenient name binding that precedes overload
+/// selection; they rank with the root namespace.
+/// @returns The layer, or [SEMANTIC_LAYER_INVISIBLE] when the callable cannot be named here.
+internal uint semanticCallableLayer(
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SemanticNameScope* scope,
+	SemanticSignatureDescriptor candidate,
+	bool allowMembers)
+{
+	SymbolId owner = candidate.getOwner();
+	bool namespaced = (uint)owner != 0
+		&& symbols.getSymbol((uint)owner - 1).kind == SymbolKind.NAMESPACE;
+	if (scope.qualified)
+		return namespaced && (uint)scope.qualifierNamespace != 0
+			&& owner == scope.qualifierNamespace ? 0 : SEMANTIC_LAYER_INVISIBLE;
+	if (scope.rooted)
+		return (uint)owner == 0 ? 0 : SEMANTIC_LAYER_INVISIBLE;
+	if (!namespaced && (uint)owner != 0 && !allowMembers)
+		return SEMANTIC_LAYER_INVISIBLE;
+	uint depth = 0;
+	uint matchedDepth = SEMANTIC_LAYER_INVISIBLE;
+	for (SymbolId enclosing = scope.lexicalOwner; (uint)enclosing != 0;
+		enclosing = symbols.getSymbol((uint)enclosing - 1).owner)
+		if (symbols.getSymbol((uint)enclosing - 1).kind == SymbolKind.NAMESPACE)
+		{
+			if (enclosing == owner)
+				matchedDepth = depth;
+			depth++;
+		}
+	if (!namespaced)
+		return depth;
+	if (matchedDepth != SEMANTIC_LAYER_INVISIBLE)
+		return matchedDepth;
+	return semanticNamespaceNameVisible(symbols, tree, scope, owner, candidate.getDocument(),
+		candidate.getSourceName()) ? depth + 1 : SEMANTIC_LAYER_INVISIBLE;
+}
+
+/// Looks up [name] directly in [owner], ignoring the symbols that `using` declarations leave
+/// in the index: they name an import, never a declaration.
+SymbolLookupResult semanticLookupDeclared(
+	SymbolIndex* symbols,
+	SymbolId owner,
+	const char[] name,
+	DocumentId document)
+{
+	SymbolLookupResult found = symbols.lookup(owner, name, document);
+	if (found.succeeded() && found.symbol.kind == SymbolKind.IMPORT)
+		return { OperationStatus.NOT_FOUND };
+	return found;
+}
+
+/// Looks up [name] as an ordinary declaration visible from [scope].
+/// @remarks A qualified reference looks inside the qualifier's namespace only. Otherwise the
+/// enclosing namespaces are searched from the innermost outward and then the imports; two
+/// different declarations found through imports are ambiguous.
+internal SymbolLookupResult semanticLookupVisibleName(
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SemanticNameScope* scope,
+	const char[] name)
+{
+	if (scope.qualified)
+	{
+		if ((uint)scope.qualifierNamespace == 0)
+			return { OperationStatus.NOT_FOUND };
+		return semanticLookupDeclared(symbols, scope.qualifierNamespace, name, scope.document);
+	}
+	if (scope.rooted)
+		return semanticLookupDeclared(symbols, (SymbolId)0, name, scope.document);
+	SymbolId enclosing = scope.lexicalOwner;
+	while ((uint)enclosing != 0)
+	{
+		SymbolDescriptor owner = symbols.getSymbol((uint)enclosing - 1);
+		if (owner.kind == SymbolKind.NAMESPACE)
+		{
+			SymbolLookupResult found = semanticLookupDeclared(symbols, enclosing, name, scope.document);
+			if (found.succeeded())
+				return found;
+		}
+		enclosing = owner.owner;
+	}
+	SymbolLookupResult root = semanticLookupDeclared(symbols, (SymbolId)0, name, scope.document);
+	if (root.succeeded())
+		return root;
+	semanticCollectImports(symbols, tree, scope);
+	SymbolLookupResult imported = default;
+	for (uint index = 0; index < scope.importCount; index++)
+	{
+		if (scope.imports[index].aliased || (uint)scope.imports[index].target == 0
+			|| scope.imports[index].selective
+				&& !semanticImportSelects(tree, scope.imports[index], name))
+			continue;
+		SymbolLookupResult found = semanticLookupDeclared(symbols, scope.imports[index].target, name,
+			scope.document);
+		if (!found.succeeded())
+			continue;
+		if (imported.succeeded() && imported.symbol.id != found.symbol.id)
+			return { OperationStatus.FAILED, default,
+				{ SymbolDiagnosticCode.AMBIGUOUS_NAME, default, default, imported.symbol.id } };
+		imported = found;
+	}
+	if (imported.succeeded())
+		return imported;
+	if (!scope.explicitRootStd)
+	{
+		SymbolId standard = semanticFindNamespace(symbols, "Std");
+		if ((uint)standard != 0)
+			return semanticLookupDeclared(symbols, standard, name, scope.document);
+	}
+	return root;
+}
+
+/// Finds a declaration named [name] in a namespace that is not visible from [scope].
+/// @remarks Used to tell a missing name from a name the file forgot to import.
+internal SymbolDescriptor semanticFindHiddenDeclaration(
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SemanticNameScope* scope,
+	const char[] name)
+{
+	for (uint index = 0; index < symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor candidate = symbols.getSymbol(index);
+		if ((uint)candidate.owner == 0 || !semanticTextEquals(candidate.getName(), name)
+			|| candidate.kind == SymbolKind.NAMESPACE
+			|| symbols.getSymbol((uint)candidate.owner - 1).kind != SymbolKind.NAMESPACE)
+			continue;
+		if (!semanticNamespaceNameVisible(symbols, tree, scope, candidate.owner, candidate.document, name))
+			return candidate;
+	}
+	return default;
+}
