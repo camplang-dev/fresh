@@ -442,9 +442,11 @@ CampWirDiagnostic campWirPrepareBody(
 		{
 			LoweringInstructionDescriptor scratchInstruction = fragment.getInstruction(
 				(uint)scratchBlock.getFirstInstruction() - 1 + scratchInstructionOffset);
-			if (scratchInstruction.getOpcode() == LoweringOpcode.STORE
+			if ((scratchInstruction.getOpcode() == LoweringOpcode.STORE
 				&& campWirInstructionStoresAggregateLocal(fragment, scratchInstruction)
 				&& !campWirInstructionStoresDefault(fragment, scratchInstruction))
+				|| (scratchInstruction.getOpcode() == LoweringOpcode.FIELD_STORE
+				&& campWirInstructionStoresAggregateField(fragment, scratchInstruction)))
 			{
 				if (nextCallScratch == limits.maxRegisters)
 					return campWirInstructionDiagnostic(fragment, scratchInstruction,
@@ -611,10 +613,15 @@ CampWirDiagnostic campWirEmitInstruction(
 				emitter.setRegisterType(destination, primitiveTypes.nativeDataPointer);
 				Wstn::WirInstruction address = Wstn::makeWirABx(
 					ADDR_LOCAL, destination, localSlots[localOperand.getValue() - 1]);
+				byte copyType = campWirStorageCopyType(storageTypes,
+					campWirStorageIndexForType(fragment, local.getType()));
+				if (copyType == 0)
+					return campWirInstructionDiagnostic(fragment, instruction,
+						UNSUPPORTED_LOWERING);
 				emitter.emit(address);
 				campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
 				pc++;
-				output = Wstn::makeWirABC(OBJECT_COPY, destination, result, 0);
+				output = Wstn::makeWirABC(OBJECT_COPY, destination, result, copyType);
 			}
 			else
 				output = Wstn::makeWirABx(STORE_LOCAL, result,
@@ -675,6 +682,31 @@ CampWirDiagnostic campWirEmitInstruction(
 			valueRegisters, valueAssigned, fieldTypes, out output);
 		if (!field.succeeded())
 			return field;
+	}
+	else if (instruction.getOpcode() == LoweringOpcode.FIELD_STORE
+		&& campWirInstructionStoresAggregateField(fragment, instruction))
+	{
+		// An inline aggregate field receives a copy of the stored object: address the
+		// field, then copy the value's bytes into it.
+		byte destination = aggregateScratchStarts[(uint)instruction.getId() - 1];
+		byte value = 0;
+		if (destination == 0 || !campWirValueRegister(fragment,
+			campWirOperand(fragment, instruction, 1), valueRegisters, valueAssigned, out value))
+			return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+		byte copyType = campWirStorageCopyType(storageTypes,
+			campWirStoredFieldStorageIndex(fragment, instruction));
+		if (copyType == 0)
+			return campWirInstructionDiagnostic(fragment, instruction, UNSUPPORTED_LOWERING);
+		Wstn::WirInstruction address = default;
+		CampWirDiagnostic field = campWirEmitFieldAddress(fragment, instruction, destination,
+			valueRegisters, valueAssigned, fieldTypes, out address, 2);
+		if (!field.succeeded())
+			return field;
+		emitter.setRegisterType(destination, primitiveTypes.nativeDataPointer);
+		emitter.emit(address);
+		campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
+		pc++;
+		output = Wstn::makeWirABC(OBJECT_COPY, destination, value, copyType);
 	}
 	else if (instruction.getOpcode() == LoweringOpcode.FIELD_STORE)
 	{
@@ -967,6 +999,48 @@ bool campWirInstructionStoresAggregateLocal(
 	LoweringOperandDescriptor local = campWirOperand(fragment, instruction, 0);
 	return campWirIsLocal(fragment, local)
 		&& campWirLocalHasStorage(fragment, fragment.getLocal(local.getValue() - 1));
+}
+
+/// Returns the 1-based inline storage index of [field], or zero when the field holds a
+/// scalar. A field is inline only when it spans its type's whole storage: a callable
+/// carrier's pointer-sized components carry the carrier's own type.
+uint campWirFieldStorageIndex(LoweringFragment* fragment, LoweringFieldDescriptor field)
+{
+	uint storage = campWirStorageIndexForType(fragment, field.getType());
+	return storage != 0 && fragment.getStorage(storage - 1).getByteSize() == field.getByteSize()
+		? storage : 0;
+}
+
+/// Returns the 1-based inline storage index of a FIELD_STORE's field, or zero when the
+/// store writes a scalar.
+uint campWirStoredFieldStorageIndex(
+	LoweringFragment* fragment,
+	LoweringInstructionDescriptor instruction)
+{
+	if (instruction.getOperandCount() != 3)
+		return 0;
+	LoweringOperandDescriptor fieldOperand = campWirOperand(fragment, instruction, 2);
+	if (fieldOperand.getKind() != LoweringOperandKind.FIELD)
+		return 0;
+	for (uint fieldIndex = 0; fieldIndex < fragment.getFieldCount(); fieldIndex++)
+		if (fragment.getField(fieldIndex).getId() == (LoweringFieldId)fieldOperand.getValue())
+			return campWirFieldStorageIndex(fragment, fragment.getField(fieldIndex));
+	return 0;
+}
+
+bool campWirInstructionStoresAggregateField(
+	LoweringFragment* fragment,
+	LoweringInstructionDescriptor instruction) =>
+	campWirStoredFieldStorageIndex(fragment, instruction) != 0;
+
+/// Returns the OBJECT_COPY descriptor for the 1-based inline [storage], or zero when
+/// there is none or its WIR type does not fit the 8-bit descriptor.
+byte campWirStorageCopyType(Wstn::WirTypeId[] storageTypes, uint storage)
+{
+	if (storage == 0 || storage > storageTypes.length
+		|| storageTypes[storage - 1].raw() > 255)
+		return 0;
+	return (byte)storageTypes[storage - 1].raw();
 }
 
 bool campWirInstructionStoresDefault(
@@ -1848,19 +1922,12 @@ bool campWirAddAggregateTypes(
 			|| (uint)field.getAggregate() > aggregateTypes.length)
 			return false;
 		Wstn::WirTypeId type = campWirResolveScalarType(field.getScalar(), primitiveTypes);
-		for (uint storageIndex = 0; storageIndex < fragment.getStorageCount(); storageIndex++)
-		{
-			LoweringStorageDescriptor storage = fragment.getStorage(storageIndex);
-			// A fixed-array or by-value struct field is inline storage of its own
-			// byte size, not a pointer.
-			if (storage.getType() == field.getType()
-				&& (storage.getKind() == LoweringStorageKind.FIXED_ARRAY
-					|| storage.getKind() == LoweringStorageKind.VALUE))
-			{
-				type = campWirAddByteArrayType(emitter, primitiveTypes, storage.getByteSize());
-				break;
-			}
-		}
+		// A fixed-array or by-value struct field is inline storage of its own byte
+		// size, not a pointer.
+		uint storage = campWirFieldStorageIndex(fragment, field);
+		if (storage != 0)
+			type = campWirAddByteArrayType(emitter, primitiveTypes,
+				fragment.getStorage(storage - 1).getByteSize());
 		if (type == (Wstn::WirTypeId)0)
 			return false;
 		fieldTypes[fieldIndex] = emitter.addField(
@@ -2022,12 +2089,13 @@ CampWirDiagnostic campWirEmitFieldAddress(
 	byte[] valueRegisters,
 	bool[] valueAssigned,
 	Wstn::WirFieldId[] fieldTypes,
-	out Wstn::WirInstruction output)
+	out Wstn::WirInstruction output,
+	uint fieldOrdinal = 1)
 {
 	output = default;
 	byte receiver = 0;
 	LoweringOperandDescriptor receiverOperand = campWirOperand(fragment, instruction, 0);
-	LoweringOperandDescriptor fieldOperand = campWirOperand(fragment, instruction, 1);
+	LoweringOperandDescriptor fieldOperand = campWirOperand(fragment, instruction, fieldOrdinal);
 	if (!campWirValueRegister(fragment, receiverOperand, valueRegisters, valueAssigned,
 		out receiver) || fieldOperand.getKind() != LoweringOperandKind.FIELD)
 		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
