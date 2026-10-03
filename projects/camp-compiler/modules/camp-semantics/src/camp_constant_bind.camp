@@ -30,9 +30,22 @@ public SemanticConstantBindResult bindSemanticConstants(
 {
 	if (constants == null || types == null || symbols == null)
 		return constantFailure(SemanticBodyDiagnosticCode.INVALID_CONSTANT, default);
+	SymbolId lastEnum = default;
+	uint lastEnumValue = 0;
 	for (uint symbolIndex = 0; symbolIndex < symbols.getSymbolCount(); symbolIndex++)
 	{
 		SymbolDescriptor symbol = symbols.getSymbol(symbolIndex);
+		if (symbol.kind == SymbolKind.ENUM_VALUE)
+		{
+			// An enum value without an initializer follows its predecessor.
+			uint previous = symbol.owner == lastEnum ? lastEnumValue : 0;
+			if (!appendEnumValueConstant(constants, types, inputs, symbol, previous))
+				return constantFailure(SemanticBodyDiagnosticCode.RESOURCE_LIMIT,
+					{ symbol.document, symbol.span });
+			lastEnum = symbol.owner;
+			lastEnumValue = constants.getConstantCount();
+			continue;
+		}
 		if (symbol.kind != SymbolKind.MEMBER)
 			continue;
 		SyntaxTree* tree = constantSourceTree(inputs, symbol.document);
@@ -102,6 +115,49 @@ SemanticTypeId constantStaticFieldType(SemanticTypeSystem* types, SymbolId symbo
 	return default;
 }
 
+/// Records one enum value as a constant of its enum type; [previous] is the
+/// one-based record of the value declared before it in the same enum.
+bool appendEnumValueConstant(
+	SemanticConstantSet* constants,
+	SemanticTypeSystem* types,
+	SymbolIndexInput[] inputs,
+	SymbolDescriptor symbol,
+	uint previous)
+{
+	SyntaxTree* tree = constantSourceTree(inputs, symbol.document);
+	SemanticConstantDescriptor descriptor = default;
+	descriptor.symbol = symbol.id;
+	descriptor.type = types.findBySymbol(symbol.owner);
+	descriptor.document = symbol.document;
+	descriptor.declarationSpan = symbol.span;
+	descriptor.expressionSpan = constantEnumValueExpression(tree, symbol.span).span;
+	return storeConstantText(descriptor.nameCharacters, &descriptor.nameLength, symbol.name)
+		&& constants.appendRecord({ descriptor, tree, 0, symbol.owner, previous }) != null;
+}
+
+/// Returns the initializer of the enum value declared at [span], or none.
+SyntaxNodeDescriptor constantEnumValueExpression(SyntaxTree* tree, TextSpan span)
+{
+	if (tree == null)
+		return default;
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(index, out node) || node.kind != SyntaxNodeKind.ENUM_VALUE
+			|| node.span.start != span.start || node.span.length != span.length)
+			continue;
+		for (uint childIndex = 0; childIndex < node.childCount; childIndex++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (tree.getChild(node.id, childIndex, out child)
+				&& child.kind == SyntaxChildKind.NODE && bodyIsExpressionKind(child.node.kind))
+				return child.node;
+		}
+		return default;
+	}
+	return default;
+}
+
 bool evaluateConstantRecord(
 	SemanticConstantSet* constants,
 	SemanticTypeSystem* types,
@@ -142,6 +198,9 @@ bool evaluateConstantRecordCore(
 			record.descriptor.document, record.descriptor.expressionSpan);
 		return false;
 	}
+	if ((uint)record.enumOwner != 0 && record.descriptor.expressionSpan.length == 0)
+		return evaluateImplicitEnumValue(constants, types, symbols, target, record,
+			out diagnostic);
 	if (record.descriptor.expressionSpan.length == 0)
 	{
 		diagnostic = makeConstantDiagnostic(SemanticBodyDiagnosticCode.INVALID_CONSTANT,
@@ -196,19 +255,62 @@ bool evaluateConstantRecordCore(
 			record.descriptor.document, span);
 		return false;
 	}
+	return storeConstantValue(types, target, record, value,
+		record.descriptor.expressionSpan, out diagnostic);
+}
+
+/// Numbers an enum value without an initializer one past its predecessor,
+/// or zero when it is the first value.
+bool evaluateImplicitEnumValue(
+	SemanticConstantSet* constants,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	ResolvedTarget* target,
+	SemanticConstantRecord* record,
+	out SemanticBodyDiagnostic diagnostic)
+{
+	diagnostic = default;
+	long value = 0;
+	if (record.previous != 0)
+	{
+		// A predecessor that already failed reports nothing again here.
+		if (!evaluateConstantRecord(constants, types, symbols, target,
+			record.previous - 1, out diagnostic))
+			return false;
+		long prior = constants.getMutableConstant(record.previous - 1).descriptor.integerValue;
+		if (prior == long.MAX)
+		{
+			diagnostic = makeConstantDiagnostic(SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW,
+				record.descriptor.document, record.descriptor.declarationSpan);
+			return false;
+		}
+		value = prior + 1;
+	}
+	return storeConstantValue(types, target, record, value,
+		record.descriptor.declarationSpan, out diagnostic);
+}
+
+bool storeConstantValue(
+	SemanticTypeSystem* types,
+	ResolvedTarget* target,
+	SemanticConstantRecord* record,
+	long value,
+	TextSpan span,
+	out SemanticBodyDiagnostic diagnostic)
+{
+	diagnostic = default;
 	record.descriptor.kind = SemanticConstantKind.INTEGER;
 	record.descriptor.integerValue = value;
-	if (!constantValueFitsType(state.types, record.descriptor.type,
-		value, state.target))
+	if (!constantValueFitsType(types, record.descriptor.type, value, target))
 	{
 		diagnostic = makeConstantDiagnostic(
 			SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW,
 			record.descriptor.document,
-			record.descriptor.expressionSpan);
+			span);
 		return false;
 	}
 	SemanticTypeDescriptor declared = constantValueType(
-		state.types, record.descriptor.type, state.target);
+		types, record.descriptor.type, target);
 	if (declared.kind == SemanticTypeKind.PRIMITIVE
 		&& declared.primitive == SemanticPrimitiveKind.BOOL)
 	{
@@ -354,29 +456,42 @@ long parseConstantPrimary(ConstantExpressionState* state)
 	fixed char[SEMANTIC_CONSTANT_TEXT_CAPACITY] name = default;
 	uint start = state.cursor;
 	uint length = takeConstantIdentifier(state, name);
-	if (length != 0)
+	uint index = length == 0 ? uint.MAX
+		: findConstantDependency(state.constants, state.owner.enumOwner, name[..length]);
+	if (index != uint.MAX)
 	{
-		for (uint index = 0; index < state.constants.getConstantCount(); index++)
+		SemanticBodyDiagnostic diagnostic = default;
+		if (!evaluateConstantRecord(state.constants, state.types,
+			state.symbols, state.target, index, out diagnostic))
 		{
-			SemanticConstantRecord* dependency = state.constants.getMutableConstant(index);
-			if (!dependency.descriptor.field && constantTextEquals(dependency.descriptor.getName(),
-				name[..length]))
-			{
-				SemanticBodyDiagnostic diagnostic = default;
-				if (!evaluateConstantRecord(state.constants, state.types,
-					state.symbols, state.target, index, out diagnostic))
-				{
-					if (diagnostic.code == SemanticBodyDiagnosticCode.NONE)
-						state.dependencyFailed = true;
-					failConstantWithCode(state, diagnostic.code, start, length);
-					return 0;
-				}
-				return dependency.descriptor.integerValue;
-			}
+			if (diagnostic.code == SemanticBodyDiagnosticCode.NONE)
+				state.dependencyFailed = true;
+			failConstantWithCode(state, diagnostic.code, start, length);
+			return 0;
 		}
+		return state.constants.getMutableConstant(index).descriptor.integerValue;
 	}
 	failConstant(state, start, length == 0 ? 1 : length);
 	return 0;
+}
+
+/// Finds the constant an unqualified initializer name refers to: a sibling value
+/// of the same enum first, then an inline constant. Returns uint.MAX when absent.
+uint findConstantDependency(
+	SemanticConstantSet* constants,
+	SymbolId enumOwner,
+	const char[] name)
+{
+	for (uint pass = (uint)enumOwner == 0 ? 1 : 0; pass < 2; pass++)
+		for (uint index = 0; index < constants.getConstantCount(); index++)
+		{
+			SemanticConstantRecord* candidate = constants.getMutableConstant(index);
+			if (!candidate.descriptor.field
+				&& candidate.enumOwner == (pass == 0 ? enumOwner : (SymbolId)0)
+				&& constantTextEquals(candidate.descriptor.getName(), name))
+				return index;
+		}
+	return uint.MAX;
 }
 
 /// Attempts to consume a `(TypeName)` cast prefix at the current cursor,
