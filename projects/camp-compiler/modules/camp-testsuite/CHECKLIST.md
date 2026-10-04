@@ -90,7 +90,7 @@ Sources: [S01] — Source Files, Prelude, Namespace Context, Analysis Scopes, De
 - [x] **01-4-01-declarationGrammar** (C, PASSING) — Preserve namespace, alias, enum, newtype, projection, attribute, and aggregate declaration boundaries. Addition preserving SYN002,SYN012.
 - [x] **01-4-02-typeParameterGrammar** (C, PASSING) — Preserve type wrappers and parameter modifiers, including receiver and capability argument syntax. Addition preserving SYN013.
 - [x] **01-4-03-statementGrammar** (C, PASSING) — Preserve ordinary statement nesting, labels, blocks, loops, and jump syntax without requiring execution. Addition preserving SYN014.
-- [x] **01-4-04-expressionGrammar** (C, PASSING) — Preserve precedence, postfix access, named/output arguments, initializer and cast expression boundaries. Addition preserving SYN015.
+- [x] **01-4-04-expressionGrammar** (C, PASSING) — Preserve precedence, postfix access, named/output arguments, initializer and cast expression boundaries. Addition preserving SYN015. A postfix chain nests one step per node: a member with the generic arguments and call or index that directly follow it, or a lone call, index, or increment; the golden's `target.member<int>(...)[index]` is a postfix whose primary is the call.
 - [x] **01-4-05-recoveryGrammar** (C, PASSING) — Recover malformed declarations, functions, and expressions while retaining subsequent syntax boundaries. Addition preserving SYN007,SYN016.
 
 ## 02. Availability and target-dependent language rules — `02-availability/`
@@ -156,6 +156,10 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 - [ ] **03-1-17-autoInferenceIsStatic** (E) — An inferred local keeps its type and rejects a later incompatible assignment.
 - [ ] **03-1-18-boolConditionsOnly** (E) — Non-boolean integer, pointer, enum, optional, and raw-carrier conditions are rejected by the same truth-value rule.
 - [x] **03-1-19-pointerAliasMutation** (O, PASSING) — Address-of and dereference designate the same local storage before and after an ordinary write, and chained dereferences in one expression (`**p`, `***p`, `-**p`) read, assign and compound-assign through each pointer level in expression bodies, block bodies and `main`. Output matches the bootstrap (ticket 38f7). Addition preserving SEM014.
+- [x] **03-1-20-postfixIndexMemberChains** (O, PASSING) — A chain that indexes a value and then reads, writes, or calls a member of the element resolves step by step: a local array of structs, a field array of structs, an index between two members, and compound assignment through them. Added for ticket 78ae; the increment form is not covered because `++`/`--` lower only for locals.
+- [x] **03-1-21-postfixCallResultChains** (O, PASSING) — A chain continues from a method or function call result with a member, a method call, or an index, including calls returning a struct, a class pointer, or an array view. Added for ticket 78ae.
+- [x] **03-1-22-postfixNestedOperands** (O, PASSING) — Calls and indexes nested inside the call arguments and index operands of a longer chain evaluate and bind independently of the outer chain. Added for ticket 78ae.
+- [x] **03-1-23-postfixChainAssignment** (O, PASSING) — Assignment and compound assignment through a member whose receiver is produced by a call or an index earlier in the chain. Added for ticket 78ae.
 
 ### 03-2. Character and text literals
 
