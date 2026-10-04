@@ -350,6 +350,7 @@ Sources: [S14] — Property Accessor Binding, Property Assignment, Index-Aware/R
 - [ ] **07-1-20-rangeDeclarationRejected** (E) — Reject missing/non-integral count partners and unsupported from-end defaults.
 - [ ] **07-1-21-rangeArgumentRejected** (E) — Range syntax cannot target an ordinary unannotated parameter.
 - [ ] **07-1-22-genericRangeNeedsStride** (E) — @range/@index do not supply sizeof(T) for erased element addressing.
+- [x] **07-1-23-setterOnlyProperty** (O, PASSING) — A setter with no same-name getter is a valid property surface: plain, indexed, and extension-form assignment each call the setter. Added for ticket 4bf1; previously a getter had to be added to bind the setter.
 
 ## 08. Prepared results — `08-prep/`
 
