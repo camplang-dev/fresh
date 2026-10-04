@@ -96,16 +96,16 @@ Sources: [S14] — Configuration Queries; [S11] — Availability Requirements; [
 
 ### 02-1. Core contracts
 
-- [ ] **02-1-01-configuredBooleanGrammar** (O) — Declared flags, constants, negation, conjunction, disjunction, XOR, and parentheses yield the documented bool values.
+- [x] **02-1-01-configuredBooleanGrammar** (O, PASSING) — Declared flags, `true`/`false`, negation, conjunction, disjunction, XOR and parentheses yield the documented bool values. Seventeen `configured(...)` queries over a build-declared true flag and false flag print the same values in the bootstrap and beta; every mixed expression is parenthesized because the documents do not state operator precedence.
 - [ ] **02-1-02-configuredInvalidQuery** (E) — Unknown flags, wrong arity, type arguments, and bare flag identifiers are rejected by the configuration-query rules.
 - [x] **02-1-03-cumulativeRequirements** (O, PASSING) — File, enclosing-group, and declaration requirements combine by conjunction.
 - [ ] **02-1-04-guardedAndProof** (O) — The left configured condition makes a gated call available in the right operand and guarded body.
 - [ ] **02-1-05-guardedOrProof** (O) — Each disjunct may use its own guarded declaration.
-- [ ] **02-1-06-orDoesNotProveOneArm** (E) — The body of a disjunction cannot assume one particular flag is true.
+- [x] **02-1-06-orDoesNotProveOneArm** (E, PASSING) — The body of a disjunction cannot assume one particular flag is true. `if (configured(ONLY_F) || configured(ONLY_G))` proves neither flag, so both gated calls in its body report `SEMANTIC_UNAVAILABLE_REFERENCE`; nested `if (configured(ONLY_F)) { ... }` guards inside the same body are accepted. Both flags are build-declared false so the bootstrap and beta report the same two lines.
 - [x] **02-1-07-negativeBranchProof** (O, PASSING) — Direct configured conditions supply negated proof to else and conditional-expression false arms.
 - [x] **02-1-08-nestedRequirementProof** (O, PASSING) — Nested guards combine with declaration requirements to prove a narrower available branch.
-- [ ] **02-1-09-flagsNotExclusive** (E) — Reject an else branch that assumes OS/configuration exclusivity without a sufficient enclosing requirement.
-- [ ] **02-1-10-noPostIfNegativeProof** (E) — A terminating if without else does not create the unsupported negative availability inference.
+- [x] **02-1-09-flagsNotExclusive** (E, PASSING) — Reject an else branch that assumes OS/configuration exclusivity without a sufficient enclosing requirement. Under `requires (FLAG_A || FLAG_B)` the else of `configured(FLAG_A)` proves `FLAG_B` and the call is accepted; under `requires (FLAG_A || FLAG_B || FLAG_C)` the same else proves nothing and is rejected, as is an else of an unrelated `configured(FLAG_C)` that calls an `FLAG_A`-only function. Beta gained proof for unbraced `if`/`else` bodies and `else if` chains in this change (it only understood braced bodies); the bootstrap rejects the same two lines.
+- [x] **02-1-10-noPostIfNegativeProof** (E, PASSING) — A terminating if without else does not create the unsupported negative availability inference. `if (configured(ALWAYS_ON)) return 1; return whenOff();` and `if (!configured(ALWAYS_ON)) return 1; return whenOff();` each report the call to a `requires (!ALWAYS_ON)` function; an explicit `else` and a `configured(!ALWAYS_ON)` guard are accepted. The flag is build-declared true so the gated function needs a proof the bootstrap and beta must both reject.
 - [ ] **02-1-11-requirementDefiniteReturn** (O) — Requirement-covered terminating branches satisfy return analysis for every available configuration.
 - [x] **02-1-12-unavailableReference** (E, PASSING) — A reference whose current context cannot prove availability is diagnosed at the use.
 - [x] **02-1-13-inactiveNativeReference** (O, PASSING) — A selected target executes the active branch without resolving/emitting the inactive foreign dependency. Activated with a build-declared `DECLARED_FALSE` fact rather than a real platform fact; retires LOW031 (and LOW026, whose only obligation here this already satisfies).
