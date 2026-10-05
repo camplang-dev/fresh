@@ -266,6 +266,10 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 		}
 		if (bodyIsStatementKind(node.kind))
 			state.record.summary.boundStatementCount++;
+		if (node.kind == SyntaxNodeKind.BINARY_EXPRESSION)
+			validateSemanticBinaryOperands(state, node);
+		else if (node.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+			validateSemanticUnaryOperand(state, node);
 		if (node.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
 			validateSemanticAssignment(state, node);
 		else if (node.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
@@ -696,7 +700,8 @@ void validateSemanticCharacterLiteral(
 		return;
 	uint scalar = 0;
 	if (!semanticDecodeCharacterLiteral(text[..length], out scalar))
-		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_EXPRESSION, literal.span);
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CHARACTER_LITERAL,
+			literal.span);
 }
 
 /// Rejects a string literal that does not decode to a sequence of valid,
@@ -1247,8 +1252,9 @@ bool bodyCharacterLiteralFitsTarget(
 	fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] text = default;
 	uint length = bodyFirstToken(state.tree, initializer, text);
 	uint scalar = 0;
-	return semanticDecodeCharacterLiteral(text[..length], out scalar)
-		&& semanticCharacterFitsTarget(destinationType.getPrimitive(), scalar);
+	// A literal that is not one valid scalar is reported as such, not as a target mismatch.
+	return !semanticDecodeCharacterLiteral(text[..length], out scalar)
+		|| semanticCharacterFitsTarget(destinationType.getPrimitive(), scalar);
 }
 
 /// Reports whether target-typing a string literal [initializer] as
@@ -1484,6 +1490,162 @@ SemanticTypeId bodyAssignmentPropertyTargetType(SemanticBodyBindState* state,
 	return boundLeft.type;
 }
 
+/// Reports whether [type] is `bool`, ignoring qualifiers.
+bool bodyTypeIsBool(SemanticTypeSystem* types, SemanticTypeId type)
+{
+	if (type.isNone())
+		return false;
+	SemanticTypeDescriptor descriptor = types.getType(type);
+	if (descriptor.getKind() == SemanticTypeKind.QUALIFIED)
+		descriptor = types.getType(descriptor.relatedType);
+	return descriptor.getKind() == SemanticTypeKind.PRIMITIVE
+		&& descriptor.getPrimitive() == SemanticPrimitiveKind.BOOL;
+}
+
+/// Checks the operands of each operator in a binary expression chain, applying precedence the
+/// way the executable binder does. `bool` is a separate type: logical operators take only
+/// `bool`, and arithmetic, bitwise, shift, equality and ordering operators do not mix it with
+/// numbers.
+void validateSemanticBinaryOperands(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression)
+{
+	uint partCount = 0;
+	while (semanticExecutableBinaryPart(state.tree, expression, partCount).id != (SyntaxId)0)
+		partCount++;
+	uint operatorIndex = 0;
+	validateSemanticBinaryTree(state, expression, partCount, &operatorIndex, 1);
+}
+
+/// Validates the operators of [expression] from [operatorIndex] on that bind at least as tightly
+/// as [minimumPrecedence] and returns the type of the combined operand, or none when unknown.
+SemanticTypeId validateSemanticBinaryTree(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	uint partCount,
+	uint* operatorIndex,
+	uint minimumPrecedence)
+{
+	SyntaxNodeDescriptor first = semanticExecutableOperationOperand(
+		state.tree, expression, *operatorIndex);
+	uint leftStart = first.span.start;
+	SemanticTypeId left = first.id == (SyntaxId)0 ? (SemanticTypeId)0
+		: describeSemanticExpression(state.types, state.signatures, state.symbols,
+			state.tree, first, state.locals[..state.localCount], state.signature,
+			state.target, state.constants).type;
+	SemanticTypeId boolType = state.types.getPrimitive(SemanticPrimitiveKind.BOOL);
+	while (*operatorIndex < partCount)
+	{
+		SyntaxNodeDescriptor part = semanticExecutableBinaryPart(state.tree,
+			expression, *operatorIndex);
+		SemanticExecutableOperator operation = semanticExecutableOperator(state.tree, part);
+		uint precedence = semanticExecutableOperatorPrecedence(operation);
+		if (precedence < minimumPrecedence)
+			break;
+		(*operatorIndex)++;
+		SemanticTypeId right = validateSemanticBinaryTree(state, expression, partCount,
+			operatorIndex, precedence + 1);
+		TextSpan leftSpan = { leftStart, part.span.start - leftStart };
+		bool leftBool = bodyTypeIsBool(state.types, left);
+		bool rightBool = bodyTypeIsBool(state.types, right);
+		if (operation == SemanticExecutableOperator.LOGICAL_AND
+			|| operation == SemanticExecutableOperator.LOGICAL_OR)
+		{
+			if (!left.isNone() && !leftBool)
+				reportBodyConversion(state, leftSpan, left, boolType);
+			if (!right.isNone() && !rightBool)
+				reportBodyConversion(state, part.span, right, boolType);
+			left = boolType;
+		}
+		else if (semanticExecutableIsComparison(operation))
+		{
+			if (!left.isNone() && !right.isNone() && leftBool != rightBool
+				&& state.types.getType(left).getKind() == SemanticTypeKind.PRIMITIVE
+				&& state.types.getType(right).getKind() == SemanticTypeKind.PRIMITIVE)
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_OPERATOR_OPERAND,
+					part.span);
+			else if (bodyNominalComparisonMismatch(state, left, right))
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_COMPARISON,
+					part.span);
+			left = boolType;
+		}
+		else
+		{
+			if (leftBool || rightBool)
+			{
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_OPERATOR_OPERAND,
+					part.span);
+				left = (SemanticTypeId)0;
+			}
+			else if (left.isNone())
+				left = right;
+		}
+	}
+	return left;
+}
+
+/// Reports whether a comparison joins [left] and [right] where at least one is an enum or a
+/// newtype and the two are not the same type. Distinct enums and newtypes stay distinct even
+/// when they share a representation with each other or with an integer.
+bool bodyNominalComparisonMismatch(
+	SemanticBodyBindState* state,
+	SemanticTypeId left,
+	SemanticTypeId right)
+{
+	if (left.isNone() || right.isNone())
+		return false;
+	SemanticTypeCreateResult canonicalLeft = state.types.canonicalType(left, state.target);
+	SemanticTypeCreateResult canonicalRight = state.types.canonicalType(right, state.target);
+	if (!canonicalLeft.succeeded() || !canonicalRight.succeeded())
+		return false;
+	SemanticTypeId leftId = canonicalLeft.type;
+	SemanticTypeId rightId = canonicalRight.type;
+	SemanticTypeDescriptor leftType = state.types.getType(leftId);
+	SemanticTypeDescriptor rightType = state.types.getType(rightId);
+	if (leftType.getKind() == SemanticTypeKind.QUALIFIED)
+	{
+		leftId = leftType.relatedType;
+		leftType = state.types.getType(leftId);
+	}
+	if (rightType.getKind() == SemanticTypeKind.QUALIFIED)
+	{
+		rightId = rightType.relatedType;
+		rightType = state.types.getType(rightId);
+	}
+	bool nominal = leftType.getKind() == SemanticTypeKind.ENUM
+		|| leftType.getKind() == SemanticTypeKind.NEWTYPE
+		|| rightType.getKind() == SemanticTypeKind.ENUM
+		|| rightType.getKind() == SemanticTypeKind.NEWTYPE;
+	return nominal && leftId != rightId;
+}
+
+/// Checks the operand of a prefix `!`, `-`, `+` or `~`: `!` takes only a `bool` and the others
+/// take only numbers.
+void validateSemanticUnaryOperand(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor unary)
+{
+	bool logicalNot = expressionHasUnaryPrefix(state.tree, unary, "!");
+	if (!logicalNot && !expressionHasUnaryPrefix(state.tree, unary, "-")
+		&& !expressionHasUnaryPrefix(state.tree, unary, "+")
+		&& !expressionHasUnaryPrefix(state.tree, unary, "~"))
+		return;
+	SyntaxNodeDescriptor operand = expressionLastChildExpression(state.tree, unary);
+	if (operand.id == (SyntaxId)0)
+		return;
+	SemanticTypeId type = describeSemanticExpression(state.types, state.signatures,
+		state.symbols, state.tree, operand, state.locals[..state.localCount],
+		state.signature, state.target, state.constants).type;
+	if (type.isNone())
+		return;
+	if (logicalNot && !bodyTypeIsBool(state.types, type))
+		reportBodyConversion(state, operand.span, type,
+			state.types.getPrimitive(SemanticPrimitiveKind.BOOL));
+	else if (!logicalNot && bodyTypeIsBool(state.types, type))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_OPERATOR_OPERAND,
+			operand.span);
+}
+
 void validateSemanticUpdate(
 	SemanticBodyBindState* state,
 	SyntaxNodeDescriptor update)
@@ -1499,6 +1661,9 @@ void validateSemanticUpdate(
 		|| bound.category != SemanticValueCategory.LVALUE || !bound.writable)
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_LVALUE,
 			operand.id == (SyntaxId)0 ? update.span : operand.span);
+	else if (bodyTypeIsBool(state.types, bound.type))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_OPERATOR_OPERAND,
+			operand.span);
 }
 
 void validateSemanticCall(
