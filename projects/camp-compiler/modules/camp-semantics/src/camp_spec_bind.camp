@@ -54,7 +54,7 @@ internal bool semanticIsDefaultCallSpec(const char[] name) => semanticTextEquals
 internal bool semanticIsDefaultTypeSpec(const char[] name) => semanticTextEquals(name, "_targettype");
 
 /// Reports whether [name] is spelled like a call or type specifier.
-internal bool semanticSpelledAsSpec(const char[] name) => name.length >= 2 && name[0] == '_';
+internal bool semanticSpelledAsSpec(const char[] name) => syntaxIsSpecShaped(name);
 
 /// Finds the specifier alias that [name] denotes from [owner] in [document].
 internal SemanticTypeId semanticLookupSpecAlias(
@@ -163,8 +163,8 @@ internal bool semanticSpecTolerated(
 }
 
 /// Resolves [spelled] and records it in [set].
-/// @remarks Conflicting specifiers on one carrier are rejected before a compiler-defined
-/// default is treated as omission. Repeating the same specifier is accepted.
+/// @remarks A second call specifier on one declaration or callable, or a second type specifier on
+/// one carrier, is rejected even when it repeats the first; a compiler-defined default still counts.
 internal SemanticSpecError semanticAddSpec(
 	SemanticTypeSystem* types,
 	SymbolIndex* symbols,
@@ -187,8 +187,8 @@ internal SemanticSpecError semanticAddSpec(
 		return SemanticSpecError.TYPE_ON_CALLABLE;
 	if (resolved.isCall())
 	{
-		if (set.hasCall && !semanticTextEquals(set.call.getName(), resolved.getName()))
-			return SemanticSpecError.CONFLICT;
+		if (set.hasCall)
+			return SemanticSpecError.DUPLICATE;
 		if (resolved.unavailable)
 		{
 			if (!semanticSpecTolerated(types, symbols, owner))
@@ -199,8 +199,8 @@ internal SemanticSpecError semanticAddSpec(
 		set.call = resolved;
 		return SemanticSpecError.NONE;
 	}
-	if (set.hasType && !semanticTextEquals(set.type.getName(), resolved.getName()))
-		return SemanticSpecError.CONFLICT;
+	if (set.hasType)
+		return SemanticSpecError.DUPLICATE;
 	if (resolved.unavailable)
 	{
 		if (!semanticSpecTolerated(types, symbols, owner))
@@ -228,7 +228,8 @@ internal uint semanticSpecTokenText(SyntaxTree* tree, SyntaxNodeDescriptor node,
 	return 0;
 }
 
-/// Resolves every specifier of a nested `TARGET_SPEC_TYPE` chain into [set].
+/// Resolves every specifier of a nested `TARGET_SPEC_TYPE` chain into [set], in source order.
+/// @remarks [errorSpan] receives the offending occurrence and [firstSpan] the first one written.
 /// @returns The carrier type node beneath the chain.
 internal SyntaxNodeDescriptor semanticCollectCarrierSpecs(
 	SemanticTypeSystem* types,
@@ -239,19 +240,72 @@ internal SyntaxNodeDescriptor semanticCollectCarrierSpecs(
 	DocumentId document,
 	ResolvedTarget* target,
 	SemanticSpecSet* set,
-	SemanticSpecError* error)
+	SemanticSpecError* error,
+	TextSpan* errorSpan,
+	TextSpan* firstSpan)
 {
+	fixed SyntaxNodeDescriptor[8] chain = default;
+	uint count = 0;
 	SyntaxNodeDescriptor current = node;
 	while (current.kind == SyntaxNodeKind.TARGET_SPEC_TYPE)
 	{
-		fixed char[SEMANTIC_TYPE_NAME_CAPACITY] spelled = default;
-		uint length = semanticSpecTokenText(tree, current, spelled);
-		if (*error == SemanticSpecError.NONE)
-			*error = length == 0 ? SemanticSpecError.UNKNOWN : semanticAddSpec(types, symbols, tree,
-				owner, document, target, set, spelled[..length], false, true);
+		if (count < chain.length)
+			chain[count++] = semanticDirectNode(tree, current, SyntaxNodeKind.SPECIFIER, 0);
 		current = semanticFirstTypeNode(tree, current);
 	}
+	// The outermost wrapper is the last occurrence written.
+	for (uint index = count; index != 0; index--)
+	{
+		SyntaxNodeDescriptor occurrence = chain[index - 1];
+		if (index == count)
+			*firstSpan = occurrence.span;
+		if (*error != SemanticSpecError.NONE)
+			continue;
+		fixed char[SEMANTIC_TYPE_NAME_CAPACITY] spelled = default;
+		uint length = semanticSpecTokenText(tree, occurrence, spelled);
+		*error = length == 0 ? SemanticSpecError.UNKNOWN : semanticAddSpec(types, symbols, tree,
+			owner, document, target, set, spelled[..length], false, true);
+		if (*error == SemanticSpecError.UNKNOWN && index == 1
+			&& semanticEndsNamelessParameter(tree, node))
+			*error = SemanticSpecError.UNKNOWN_PARAMETER;
+		if (*error != SemanticSpecError.NONE)
+			*errorSpan = occurrence.span;
+	}
 	return current;
+}
+
+/// Builds a type failure for a specifier error located at [span].
+internal SemanticTypeCreateResult semanticSpecTypeFailure(
+	SemanticSpecError error,
+	DocumentId document,
+	TextSpan span)
+{
+	SemanticTypeCreateResult failure = semanticTypeFailure(SemanticDiagnosticCode.SPEC_ERROR,
+		default, (uint)error);
+	failure.diagnostic.location = { document, span };
+	return failure;
+}
+
+/// Reports whether the written carrier [node] may take a typespec, regardless of the type it names.
+internal bool semanticWrittenCarrierAcceptsTypespec(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor carrier = node;
+	while (carrier.kind == SyntaxNodeKind.DECLARATOR_TYPE)
+		carrier = semanticFirstTypeNode(tree, carrier);
+	if (carrier.kind == SyntaxNodeKind.POINTER_TYPE || carrier.kind == SyntaxNodeKind.OPTIONAL_TYPE
+		|| carrier.kind == SyntaxNodeKind.CALLABLE_TYPE
+		|| carrier.kind == SyntaxNodeKind.RAW_FUNCTION_POINTER_TYPE)
+		return true;
+	if (carrier.kind == SyntaxNodeKind.ARRAY_TYPE)
+		return semanticArrayIsUnsized(tree, carrier);
+	if (carrier.kind != SyntaxNodeKind.QUALIFIED_NAME_TYPE)
+		return false;
+	fixed char[SEMANTIC_TYPE_NAME_CAPACITY] spelled = default;
+	uint length = semanticLastIdentifierText(tree, carrier, spelled);
+	const char[] name = spelled[..length];
+	return semanticTextEquals(name, "nint") || semanticTextEquals(name, "nuint")
+		|| semanticTextEquals(name, "string") || semanticTextEquals(name, "wstring")
+		|| semanticTextEquals(name, "astring");
 }
 
 /// Binds a carrier written with trailing specifiers, such as `byte* _far`.
@@ -267,10 +321,17 @@ internal SemanticTypeCreateResult semanticBindSpecifiedCarrier(
 {
 	SemanticSpecSet set = default;
 	SemanticSpecError error = SemanticSpecError.NONE;
+	TextSpan errorSpan = default;
+	TextSpan firstSpan = default;
 	SyntaxNodeDescriptor carrier = semanticCollectCarrierSpecs(types, symbols, tree, node,
-		owner, document, target, &set, &error);
+		owner, document, target, &set, &error, &errorSpan, &firstSpan);
 	if (error != SemanticSpecError.NONE)
-		return semanticTypeFailure(SemanticDiagnosticCode.SPEC_ERROR, default, (uint)error);
+		return semanticSpecTypeFailure(error, document, errorSpan);
+	if (!semanticWrittenCarrierAcceptsTypespec(tree, carrier))
+		return semanticSpecTypeFailure(SemanticSpecError.TYPE_ON_CARRIER, document, firstSpan);
+	if (carrier.kind == SyntaxNodeKind.CALLABLE_TYPE)
+		return semanticBindCallableType(types, symbols, tree, carrier, owner, document, target,
+			depth + 1, &set);
 	SemanticTypeCreateResult bound = semanticBindTypeNode(types, symbols, tree, carrier,
 		owner, document, target, depth + 1);
 	if (!bound.succeeded())
@@ -282,17 +343,24 @@ internal SemanticTypeCreateResult semanticBindSpecifiedCarrier(
 		if (spec.length == 0)
 			return bound;
 		if (value.specLength != 0 && !semanticTextEquals(value.typeSpec(), spec))
-			return semanticTypeFailure(SemanticDiagnosticCode.SPEC_ERROR, bound.type,
-				(uint)SemanticSpecError.CONFLICT);
-		return types.pointer(value.relatedType, value.qualifiers, spec, target);
+			return semanticSpecTypeFailure(SemanticSpecError.CONFLICT, document, firstSpan);
+		// A qualified pointee, as in `const int* _far`, passes its qualifiers to the specified pointer.
+		SemanticTypeId pointee = value.relatedType;
+		SemanticTypeQualifier qualifiers = value.qualifiers;
+		SemanticTypeDescriptor pointeeType = types.getType(pointee);
+		if (pointeeType.kind == SemanticTypeKind.QUALIFIED)
+		{
+			pointee = pointeeType.relatedType;
+			qualifiers = pointeeType.qualifiers;
+		}
+		return types.pointer(pointee, qualifiers, spec, target);
 	}
 	if (value.kind == SemanticTypeKind.RAW_FUNCTION_POINTER)
 	{
 		if (spec.length == 0)
 			return bound;
 		if (value.specLength != 0 && !semanticTextEquals(value.typeSpec(), spec))
-			return semanticTypeFailure(SemanticDiagnosticCode.SPEC_ERROR, bound.type,
-				(uint)SemanticSpecError.CONFLICT);
+			return semanticSpecTypeFailure(SemanticSpecError.CONFLICT, document, firstSpan);
 		return types.rawFunctionPointer(spec, target);
 	}
 	// A natural integer, string, counted view or optional is a pointer-carrying carrier. Its default marker is
@@ -307,17 +375,17 @@ internal SemanticTypeCreateResult semanticBindSpecifiedCarrier(
 			|| value.kind == SemanticTypeKind.ARRAY
 			|| value.kind == SemanticTypeKind.OPTIONAL))
 		return bound;
-	return semanticTypeFailure(SemanticDiagnosticCode.SPEC_ERROR, bound.type,
-		(uint)SemanticSpecError.TYPE_ON_CARRIER);
+	return semanticSpecTypeFailure(SemanticSpecError.TYPE_ON_CARRIER, document, firstSpan);
 }
 
-/// Binds the specifiers written inside a concrete callable type.
+/// Binds the specifiers written on a concrete callable type: the callspecs after its keyword and the
+/// typespec [trailing] that followed its parameter list.
 internal SemanticTypeBindResult semanticBindCallableSpecs(
 	SemanticTypeSystem* types,
 	SymbolIndex* symbols,
 	SyntaxTree* tree,
 	SyntaxNodeDescriptor callable,
-	SyntaxNodeDescriptor result,
+	SemanticSpecSet* trailing,
 	SymbolId owner,
 	DocumentId document,
 	ResolvedTarget* target,
@@ -327,27 +395,23 @@ internal SemanticTypeBindResult semanticBindCallableSpecs(
 	uint* callSpecLength)
 {
 	SemanticSpecSet set = default;
-	LexedDocument* lexical = tree.getLexedDocument();
-	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	for (uint ordinal = 0; ordinal < callable.childCount; ordinal++)
 	{
-		SyntaxToken token = default;
-		lexical.getToken(index, out token);
-		if (token.span.start < callable.span.start
-			|| token.span.start + token.span.length > callable.span.start + callable.span.length
-			|| token.span.start >= result.span.start
-			|| token.kind != SyntaxTokenKind.IDENTIFIER
-			|| token.span.length < 2)
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(callable.id, ordinal, out child) || child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.SPECIFIER)
 			continue;
 		fixed char[SEMANTIC_TYPE_NAME_CAPACITY] name = default;
-		uint required = 0;
-		if (token.span.length > name.length
-			|| tree.copySource(token.span, name, out required) != OperationStatus.OK
-			|| name[0] != '_')
-			continue;
-		SemanticSpecError error = semanticAddSpec(types, symbols, tree, owner, document,
-			target, &set, name[..required], true, true);
+		uint length = semanticSpecTokenText(tree, child.node, name);
+		SemanticSpecError error = length == 0 ? SemanticSpecError.UNKNOWN : semanticAddSpec(types,
+			symbols, tree, owner, document, target, &set, name[..length], true, false);
 		if (error != SemanticSpecError.NONE)
-			return semanticSpecFailure(default, error, document, callable.span);
+			return semanticSpecFailure(default, error, document, child.node.span);
+	}
+	if (trailing != null && trailing.hasType)
+	{
+		set.hasType = true;
+		set.type = trailing.type;
 	}
 	const char[] effectiveType = set.type.effectiveName();
 	const char[] effectiveCall = set.call.effectiveName();
@@ -420,15 +484,75 @@ internal SemanticTypeBindResult semanticBindSpecAlias(
 				error = SemanticSpecError.NOT_PROVEN;
 		}
 		if (error != SemanticSpecError.NONE)
-			return semanticSpecFailure(aliasType, error, symbol.document, child.node.span);
+			return semanticSpecFailure(aliasType, error, symbol.document, symbol.nameSpan);
 		uint spellingLength = targetAlias.isNone() ? length : 0;
 		if (types.addSpecAliasChoice(aliasType, targetAlias, spelled[..spellingLength],
 			requirement[..requirementLength]) != OperationStatus.OK)
 			return semanticSpecFailure(aliasType, SemanticSpecError.UNKNOWN, symbol.document,
-				child.node.span, SemanticDiagnosticCode.RESOURCE_LIMIT);
+				symbol.nameSpan, SemanticDiagnosticCode.RESOURCE_LIMIT);
 	}
 	if (fallbackCount != 1)
 		return semanticSpecFailure(aliasType, SemanticSpecError.ALIAS_NO_FALLBACK, symbol.document,
-			declaration.span);
+			symbol.nameSpan);
 	return { OperationStatus.OK };
+}
+
+/// Reports whether the array type [node] is written `T[]`, with no length expression.
+internal bool semanticArrayIsUnsized(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	SyntaxToken last = default;
+	SyntaxToken beforeLast = default;
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		beforeLast = last;
+		last = token;
+	}
+	return beforeLast.span.length == 1 && last.span.length == 1
+		&& signatureSourceCharacter(tree, beforeLast.span.start) == '['
+		&& signatureSourceCharacter(tree, last.span.start) == ']';
+}
+
+/// Reports whether [name] is spelled like a specifier and the target declares it, on any platform.
+/// @remarks An ordinary declaration may not take such a name even when the target leaves the
+/// specifier unavailable here. The language-defined markers are reserved words already.
+internal bool semanticNameIsKnownSpec(const char[] name, ResolvedTarget* target)
+{
+	if (target == null || !syntaxIsSpecShaped(name))
+		return false;
+	CallSpecResult call = target.queryCallSpec({ name, true });
+	TypeSpecResult type = target.queryTypeSpec({ name, true });
+	return call.status != TypeSpecStatus.UNKNOWN || type.status != TypeSpecStatus.UNKNOWN;
+}
+
+/// Selects the located span of a specifier failure, or [fallback] when it carries none.
+internal TextSpan semanticSpecErrorSpan(SourceLocation location, TextSpan fallback)
+{
+	return location.span.length != 0 ? location.span : fallback;
+}
+
+/// Reports whether [typeNode] is the whole type of a parameter that declares no name, so a final
+/// spec-shaped word was read as its typespec.
+internal bool semanticEndsNamelessParameter(SyntaxTree* tree, SyntaxNodeDescriptor typeNode)
+{
+	SyntaxNodeDescriptor parameter = tree.getParent(typeNode.id);
+	if (parameter.kind != SyntaxNodeKind.VALUE_PARAMETER)
+		return false;
+	LexedDocument* lexical = tree.getLexedDocument();
+	uint typeEnd = typeNode.span.start + typeNode.span.length;
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < typeEnd)
+			continue;
+		if (token.span.start >= parameter.span.start + parameter.span.length)
+			break;
+		return token.kind != SyntaxTokenKind.IDENTIFIER;
+	}
+	return true;
 }
