@@ -114,6 +114,7 @@ SemanticBodyBindResult bindSemanticBodyCore(
 	bindSemanticBodyDependencies(&state);
 	record.summary.localCount = state.localCount;
 	record.summary.reachableExit = bodyCanReachEnd(state.tree, bodyNode);
+	validateSemanticReturnsValue(&state);
 	if (state.resourceFailed)
 		return bodyFailure(SemanticBodyDiagnosticCode.RESOURCE_LIMIT, body,
 			{ signature.document, bodyNode.span });
@@ -250,8 +251,14 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 				&& !bodyInsideKeywordStatement(state.tree, node, "goto")
 				&& !bodyNodeHasToken(state.tree, node, "_")
 				&& !bodyNodeHasToken(state.tree, node, "new"))
-				reportBodyNameFailure(state, node.span, expression.hiddenDeclaration,
-					expression.ambiguousDeclaration);
+			{
+				if (bodyNodeNamesConfigurationFlag(state, node))
+					reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.BARE_CONFIGURATION_FLAG,
+						node.span);
+				else
+					reportBodyNameFailure(state, node.span, expression.hiddenDeclaration,
+						expression.ambiguousDeclaration);
+			}
 		}
 		if (bodyIsStatementKind(node.kind))
 			state.record.summary.boundStatementCount++;
@@ -265,6 +272,9 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 			&& (bodyNodeHasToken(state.tree, node, "++")
 				|| bodyNodeHasToken(state.tree, node, "--")))
 			validateSemanticUpdate(state, node);
+		else if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+			&& bodyNodeHasToken(state.tree, bodyFirstDirectNode(state.tree, node), "configured"))
+			validateSemanticConfiguredQuery(state, node);
 		else if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
 			&& bodyDirectNode(state.tree, node,
 				SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0)
@@ -306,6 +316,228 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 	}
 	validateSemanticReachability(state);
 	validateSemanticLocalReads(state);
+}
+
+/// Reports a value-returning callable whose body can reach its end, unless its requirement
+/// cases are all covered by terminating `if (configured(...))` branches.
+void validateSemanticReturnsValue(SemanticBodyBindState* state)
+{
+	if (state.signature.resultType.isNone()
+		|| state.body.kind != SyntaxNodeKind.BLOCK_METHOD_BODY
+		|| !bodyListSurelyCompletes(state.tree, state.body)
+		|| state.types.getType(state.signature.resultType).getKind() == SemanticTypeKind.VOID
+		|| state.record.summary.asyncBody || state.record.summary.iteratorBody
+		|| state.signature.kind == SemanticCallableKind.CONSTRUCTOR
+		|| state.signature.kind == SemanticCallableKind.DESTRUCTOR)
+		return;
+	TextSpan span = state.signature.span;
+	TextSpan declaration = state.signature.span;
+	if ((uint)state.signature.symbol != 0 && (uint)state.signature.symbol <= state.symbols.getSymbolCount())
+	{
+		SymbolDescriptor symbol = state.symbols.getSymbol((uint)state.signature.symbol - 1);
+		span = symbol.nameSpan;
+		declaration = symbol.span;
+	}
+	fixed SyntaxConfigurationValue[SEMANTIC_CONFIGURATION_VALUE_CAPACITY] atoms = default;
+	uint atomCount = state.types.copyConfigurationValues(atoms);
+	if (availabilityRequirementCoversReturn(state.tree, declaration, state.body.span,
+		atoms[..atomCount]))
+		return;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.MISSING_RETURN, span);
+}
+
+/// Reports whether control surely reaches the end of every statement in [container].
+/// @remarks Deliberately conservative: loops, switches, try statements, labels and anything
+/// unrecognized answer false, so only a clearly missing return is reported. An `if` chain
+/// is a run of sibling statements (`if`, then each `else`, whose `else if` nests the next `if`).
+bool bodyListSurelyCompletes(SyntaxTree* tree, SyntaxNodeDescriptor container)
+{
+	bool inChain = false;
+	bool chainCompletes = false;
+	bool finalElse = false;
+	for (uint index = 0; index <= container.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		bool present = index < container.childCount
+			&& tree.getChild(container.id, index, out child) && child.kind == SyntaxChildKind.NODE
+			&& bodyIsStatementKind(child.node.kind);
+		if (index < container.childCount && !present)
+		{
+			// A non-statement node here (a `requires` scope) is not analyzed.
+			if (child.kind == SyntaxChildKind.NODE)
+				return false;
+			continue;
+		}
+		if (present && inChain && bodyKeywordIs(tree, child.node, "else"))
+		{
+			SyntaxNodeDescriptor branch = bodyGuardedStatement(tree, child.node);
+			bool elseIf = bodyKeywordIs(tree, branch, "if");
+			finalElse = !elseIf;
+			chainCompletes = chainCompletes
+				|| bodyStatementSurelyCompletes(tree, elseIf ? bodyGuardedStatement(tree, branch) : branch);
+			continue;
+		}
+		if (inChain && finalElse && !chainCompletes)
+			return false;
+		inChain = false;
+		if (!present)
+			break;
+		if (bodyKeywordIs(tree, child.node, "if"))
+		{
+			inChain = true;
+			finalElse = false;
+			chainCompletes = bodyStatementSurelyCompletes(tree, bodyGuardedStatement(tree, child.node));
+		}
+		else if (!bodyStatementSurelyCompletes(tree, child.node))
+			return false;
+	}
+	return true;
+}
+
+bool bodyStatementSurelyCompletes(SyntaxTree* tree, SyntaxNodeDescriptor statement)
+{
+	if (statement.id == (SyntaxId)0)
+		return true;
+	if (statement.kind == SyntaxNodeKind.BLOCK_STATEMENT
+		|| statement.kind == SyntaxNodeKind.BLOCK_METHOD_BODY)
+		return bodyListSurelyCompletes(tree, statement);
+	return statement.kind == SyntaxNodeKind.EMPTY_STATEMENT
+		|| statement.kind == SyntaxNodeKind.DECLARATION_STATEMENT
+		|| statement.kind == SyntaxNodeKind.EXPRESSION_STATEMENT;
+}
+
+/// Returns the statement a keyword statement (`if`, `else`) guards: its last statement child.
+SyntaxNodeDescriptor bodyGuardedStatement(SyntaxTree* tree, SyntaxNodeDescriptor keywordStatement)
+{
+	SyntaxNodeDescriptor guarded = default;
+	for (uint index = 0; index < keywordStatement.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(keywordStatement.id, index, out child) && child.kind == SyntaxChildKind.NODE
+			&& bodyIsStatementKind(child.node.kind))
+			guarded = child.node;
+	}
+	return guarded;
+}
+
+bool bodyKeywordIs(SyntaxTree* tree, SyntaxNodeDescriptor statement, const char[] keyword)
+{
+	if (statement.kind != SyntaxNodeKind.KEYWORD_STATEMENT)
+		return false;
+	fixed char[16] text = default;
+	uint length = bodyFirstToken(tree, statement, text);
+	return bodyTextEquals(text[..length], keyword);
+}
+
+bool bodyNodeNamesConfigurationFlag(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	fixed char[SEMANTIC_TYPE_NAME_CAPACITY] text = default;
+	uint required = 0;
+	return state.tree.copySource(node.span, text, out required) == OperationStatus.OK
+		&& required <= text.length && state.types.hasConfigurationFlag(text[..required]);
+}
+
+/// Validates one `configured(EXPR)` query: a single argument built only from `!`, `&&`,
+/// `||`, `^`, parentheses, `true`, `false` and declared flag names.
+void validateSemanticConfiguredQuery(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	LexedDocument* lexical = state.tree.getLexedDocument();
+	bool seen = false;
+	uint level = 0;
+	uint arguments = 0;
+	bool hasContent = false;
+	bool malformed = false;
+	TextSpan malformedSpan = node.span;
+	TextSpan openSpan = node.span;
+	bool unknown = false;
+	TextSpan unknownSpan = default;
+	TextSpan keywordSpan = node.span;
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		if (!seen)
+		{
+			seen = bodyTokenEquals(state.tree, token, "configured");
+			keywordSpan = token.span;
+			continue;
+		}
+		if (level == 0)
+		{
+			// Type arguments turn `configured` into an ordinary (unknown) generic callee.
+			if (bodyTokenEquals(state.tree, token, "<"))
+			{
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.UNRESOLVED_NAME, keywordSpan);
+				return;
+			}
+			if (bodyTokenEquals(state.tree, token, "("))
+			{
+				level = 1;
+				arguments = 0;
+				openSpan = token.span;
+				continue;
+			}
+			break;
+		}
+		if (bodyTokenEquals(state.tree, token, "("))
+		{
+			level++;
+			continue;
+		}
+		if (bodyTokenEquals(state.tree, token, ")"))
+		{
+			if (--level == 0)
+				break;
+			continue;
+		}
+		if (level == 1 && bodyTokenEquals(state.tree, token, ","))
+		{
+			arguments++;
+			continue;
+		}
+		if (!hasContent)
+		{
+			hasContent = true;
+			arguments = 1;
+		}
+		if (token.kind == SyntaxTokenKind.IDENTIFIER)
+		{
+			fixed char[SEMANTIC_TYPE_NAME_CAPACITY] text = default;
+			uint required = 0;
+			if (state.tree.copySource(token.span, text, out required) != OperationStatus.OK
+				|| required > text.length)
+			{
+				if (!malformed) malformedSpan = token.span;
+				malformed = true;
+			}
+			else if (!bodyTextEquals(text[..required], "true")
+				&& !bodyTextEquals(text[..required], "false")
+				&& !state.types.hasConfigurationFlag(text[..required])
+				&& !unknown)
+			{
+				unknown = true;
+				unknownSpan = token.span;
+			}
+		}
+		else if (!(bodyTokenEquals(state.tree, token, "!")
+			|| bodyTokenEquals(state.tree, token, "&")
+			|| bodyTokenEquals(state.tree, token, "|")
+			|| bodyTokenEquals(state.tree, token, "^")))
+		{
+			if (!malformed) malformedSpan = token.span;
+			malformed = true;
+		}
+	}
+	if (arguments != 1)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CONFIGURED_QUERY_ARITY, openSpan);
+	else if (malformed)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CONFIGURED_QUERY_EXPRESSION,
+			malformedSpan);
+	else if (unknown)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.UNKNOWN_CONFIGURATION_FLAG, unknownSpan);
 }
 
 bool bodyExpressionUsesPrepProperty(
@@ -2453,7 +2685,7 @@ internal bool bodyNodeHasToken(
 	return false;
 }
 
-bool bodyTokenEquals(
+internal bool bodyTokenEquals(
 	SyntaxTree* tree,
 	SyntaxToken token,
 	const char[] expected)
@@ -2553,7 +2785,7 @@ bool bodyHasControlAncestor(
 	return false;
 }
 
-bool bodyStatementTerminates(SyntaxTree* tree, SyntaxNodeDescriptor statement)
+internal bool bodyStatementTerminates(SyntaxTree* tree, SyntaxNodeDescriptor statement)
 {
 	if (statement.kind == SyntaxNodeKind.BLOCK_STATEMENT
 		|| statement.kind == SyntaxNodeKind.BLOCK_METHOD_BODY)

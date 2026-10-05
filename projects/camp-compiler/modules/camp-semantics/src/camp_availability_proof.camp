@@ -60,6 +60,9 @@ public SemanticAvailabilityResult analyzeSemanticAvailability(
 			diagnosticIndex < projection.getDiagnosticCount(); diagnosticIndex++)
 		{
 			ConditionalDiagnostic sourceDiagnostic = projection.getDiagnostic(diagnosticIndex);
+			// A malformed body query is reported by body binding with a specific cause.
+			if (sourceDiagnostic.code == ConditionalDiagnosticCode.CONFIGURED_QUERY)
+				continue;
 			SemanticBodyDiagnostic diagnostic = makeAvailabilityDiagnostic(
 				SemanticBodyDiagnosticCode.UNGUARDED_EXTENSION_USE,
 				inputs[inputIndex].document,
@@ -428,4 +431,157 @@ SemanticAvailabilityResult availabilityFailure(
 	OperationStatus status = code == SemanticBodyDiagnosticCode.RESOURCE_LIMIT
 		? OperationStatus.RESOURCE_LIMIT : OperationStatus.FAILED;
 	return { status, { code, default, location } };
+}
+
+/// Reports whether terminating `if (configured(P))` branches cover every case of the
+/// requirement that applies at [declaration], so a missing trailing return is unreachable.
+/// @remarks A requirement with a single case (no top-level `||` after distribution) is never
+/// covered. A branch counts only when its condition is exactly one `configured(P)` query and
+/// its body terminates. Coverage is the union of the branch proofs over the requirement.
+internal bool availabilityRequirementCoversReturn(
+	SyntaxTree* tree,
+	TextSpan declaration,
+	TextSpan body,
+	SyntaxConfigurationValue[] allAtoms)
+{
+	// Only flags this file names matter, which keeps the truth table small.
+	fixed SyntaxConfigurationValue[SEMANTIC_AVAILABILITY_MAX_ATOMS] named = default;
+	uint namedCount = 0;
+	LexedDocument* lexical = tree.getLexedDocument();
+	for (uint atomIndex = 0; atomIndex < allAtoms.length; atomIndex++)
+		for (uint tokenIndex = 0; tokenIndex < lexical.getTokenCount(); tokenIndex++)
+		{
+			SyntaxToken token = default;
+			if (lexical.getToken(tokenIndex, out token) && token.kind == SyntaxTokenKind.IDENTIFIER
+				&& bodyTokenEquals(tree, token, allAtoms[atomIndex].name))
+			{
+				if (namedCount == named.length)
+					return false;
+				named[namedCount++] = allAtoms[atomIndex];
+				break;
+			}
+		}
+	SyntaxConfigurationValue[] atoms = named[..namedCount];
+	if (atoms.length == 0)
+		return false;
+	char[] source = within (default) new char[tree.getSourceLength()];
+	uint required = 0;
+	if (source.elements == null || tree.copySource(
+		{ 0, tree.getSourceLength() }, source, out required) != OperationStatus.OK)
+	{
+		within (default) delete source;
+		return false;
+	}
+	ConditionalProjectionCreateResult projected = within (default) projectConditionalSource(
+		source, atoms);
+	if (!projected.succeeded())
+	{
+		within (default) delete source;
+		return false;
+	}
+	ConditionalProjection* projection = projected.projection;
+	AvailabilityProofState state = { null, default, null, atoms, tree, projection, default, source };
+	AvailabilityRegionSet requirements = availabilityRegionsAt(projection, declaration);
+	uint cases = 1;
+	for (uint index = 0; index < requirements.count && cases <= 64; index++)
+		cases *= availabilityCaseCount(projection, requirements.formulas[index]);
+	bool covered = false;
+	if (cases > 1)
+	{
+		AvailabilityRegionSet branches = default;
+		for (uint index = 0; index < projection.getRegionCount(); index++)
+		{
+			ConditionalRegionDescriptor region = projection.getRegion(index);
+			if (region.kind == ConditionalRegionKind.CONFIGURED_THEN
+				&& bodySpanContains(body, region.contentSpan)
+				&& branches.count < branches.formulas.length
+				&& availabilityPureIfQuery(tree, region.guardSpan)
+				&& availabilityStatementTerminatesAt(tree, region.contentSpan))
+				branches.formulas[branches.count++] = region.formula;
+		}
+		covered = true;
+		uint combinations = 1 << (uint)atoms.length;
+		for (uint assignment = 0; assignment < combinations && covered; assignment++)
+		{
+			if (!availabilityEvaluateSet(&state, requirements, assignment))
+				continue;
+			bool handled = false;
+			for (uint index = 0; index < branches.count && !handled; index++)
+				handled = availabilityEvaluateFormula(&state, branches.formulas[index], assignment);
+			covered = handled;
+		}
+	}
+	within (default) delete projection;
+	within (default) delete source;
+	return covered;
+}
+
+uint availabilityCaseCount(ConditionalProjection* projection, uint formula)
+{
+	ConditionalFormulaDescriptor node = projection.getFormula(formula);
+	if (node.kind == ConditionalFormulaKind.OR)
+		return availabilityCaseCount(projection, node.first)
+			+ availabilityCaseCount(projection, node.second);
+	if (node.kind == ConditionalFormulaKind.AND)
+		return availabilityCaseCount(projection, node.first)
+			* availabilityCaseCount(projection, node.second);
+	return 1;
+}
+
+/// Reports whether [guard] is exactly `if (configured(...))` and nothing else.
+bool availabilityPureIfQuery(SyntaxTree* tree, TextSpan guard)
+{
+	LexedDocument* document = tree.getLexedDocument();
+	for (uint index = 0; index + 3 < document.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!document.getToken(index, out token) || token.span.start != guard.start)
+			continue;
+		SyntaxToken keyword = default;
+		SyntaxToken open = default;
+		SyntaxToken query = default;
+		SyntaxToken queryOpen = default;
+		if (!bodyTokenEquals(tree, token, "if") || !document.getToken(index + 1, out open)
+			|| !bodyTokenEquals(tree, open, "(") || !document.getToken(index + 2, out query)
+			|| !bodyTokenEquals(tree, query, "configured")
+			|| !document.getToken(index + 3, out queryOpen)
+			|| !bodyTokenEquals(tree, queryOpen, "("))
+			return false;
+		uint depth = 0;
+		for (uint scan = index + 3; scan < document.getTokenCount(); scan++)
+		{
+			SyntaxToken current = default;
+			document.getToken(scan, out current);
+			if (bodyTokenEquals(tree, current, "("))
+				depth++;
+			else if (bodyTokenEquals(tree, current, ")") && --depth == 0)
+			{
+				// The query closes, then the `if` head closes at the end of the guard.
+				SyntaxToken head = default;
+				return document.getToken(scan + 1, out head) && bodyTokenEquals(tree, head, ")")
+					&& head.span.start + head.span.length == guard.start + guard.length;
+			}
+		}
+		return false;
+	}
+	return false;
+}
+
+/// Reports whether the guarded statement at [span] terminates; a braced body's span is the
+/// interior of its block, so the closest enclosing block stands for it.
+bool availabilityStatementTerminatesAt(SyntaxTree* tree, TextSpan span)
+{
+	SyntaxNodeDescriptor block = default;
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(index, out node) || !bodyIsStatementKind(node.kind))
+			continue;
+		if (node.span.start == span.start && node.span.length == span.length)
+			return bodyStatementTerminates(tree, node);
+		if (node.kind == SyntaxNodeKind.BLOCK_STATEMENT && node.span.start < span.start
+			&& bodySpanContains(node.span, span) && node.span.start > block.span.start)
+			block = node;
+	}
+	return block.id != (SyntaxId)0 && bodyStatementTerminates(tree, block);
 }
