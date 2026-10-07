@@ -369,11 +369,10 @@ SemanticTypeBindResult semanticBindField(
 		if (!fieldType.succeeded())
 			return semanticSourceFailure(fieldType.diagnostic, symbol.document, typeNode.span);
 	}
-	// An explicitly-spelled struct(T) is a generic-erasure carrier, never a
-	// declaration's own directly-written API-surface type: a field that
-	// needs an expanded form can and should expand as usual.
-	if (semanticTypeIsMaterialized(types, fieldType.type))
-		return semanticSourceFailure({ SemanticDiagnosticCode.INVALID_TYPE, fieldType.type },
+	// A field holds a `void<V>*`, never the erased storage itself.
+	if (semanticValidateErasedPlacement(types, fieldType.type,
+		SemanticErasedPlacement.VALUE) != SemanticDiagnosticCode.NONE)
+		return semanticSourceFailure({ SemanticDiagnosticCode.ERASED_BY_VALUE, fieldType.type },
 			symbol.document, typeNode.span);
 	// Generics are erased, so a static field has one slot for every instantiation and
 	// cannot be typed by a type parameter of its container.
@@ -499,22 +498,34 @@ internal SemanticTypeCreateResult semanticBindTypeNode(
 			types, symbols, tree, node, owner, document, target, depth);
 		if (!related.succeeded())
 			return related;
-		SemanticTypeQualifier qualifiers = SemanticTypeQualifier.NONE;
-		SyntaxNodeDescriptor declarator = semanticDirectNode(tree, node,
-			SyntaxNodeKind.TYPE_DECLARATOR, 0);
-		if (semanticNodeHasToken(tree, declarator, "const"))
-			qualifiers = (SemanticTypeQualifier)((uint)qualifiers | (uint)SemanticTypeQualifier.CONST);
-		if (semanticNodeHasToken(tree, declarator, "volatile"))
-			qualifiers = (SemanticTypeQualifier)((uint)qualifiers | (uint)SemanticTypeQualifier.VOLATILE);
+		SemanticTypeQualifier qualifiers = semanticDeclaratorQualifiers(tree, node);
 		return qualifiers == SemanticTypeQualifier.NONE ? related : types.qualify(related.type, qualifiers);
 	}
 	if (node.kind == SyntaxNodeKind.GENERIC_TYPE)
 	{
 		SyntaxNodeDescriptor definitionNode = semanticFirstTypeNode(tree, node);
+		if (definitionNode.kind == SyntaxNodeKind.DECLARATOR_TYPE)
+		{
+			// `const void<V>` qualifies the erased storage, not the generic definition.
+			SemanticTypeCreateResult qualifiedBase = semanticBindChildType(
+				types, symbols, tree, definitionNode, owner, document, target, depth + 1);
+			if (qualifiedBase.succeeded() && qualifiedBase.type == types.getVoid())
+			{
+				SemanticTypeCreateResult erased = semanticBindErasedType(types, symbols, tree,
+					node, owner, document, target, depth);
+				SemanticTypeQualifier erasedQualifiers = semanticDeclaratorQualifiers(tree,
+					definitionNode);
+				return erased.succeeded() && erasedQualifiers != SemanticTypeQualifier.NONE
+					? types.qualify(erased.type, erasedQualifiers) : erased;
+			}
+		}
 		SemanticTypeCreateResult definition = semanticBindTypeNode(
 			types, symbols, tree, definitionNode, owner, document, target, depth + 1);
 		if (!definition.succeeded())
 			return definition;
+		if (definition.type == types.getVoid())
+			return semanticBindErasedType(types, symbols, tree, node, owner, document, target,
+				depth);
 		fixed SemanticTypeId[32] arguments = default;
 		uint count = 0;
 		SyntaxNodeDescriptor list = semanticDirectNode(tree, node, SyntaxNodeKind.TYPE_LIST, 0);
@@ -528,6 +539,10 @@ internal SemanticTypeCreateResult semanticBindTypeNode(
 				types, symbols, tree, child.node, owner, document, target, depth + 1);
 			if (!argument.succeeded())
 				return argument;
+			SemanticTypeCreateResult argumentPlacement = semanticLocatedErasedPlacement(types,
+				argument.type, SemanticErasedPlacement.VALUE, document, child.node.span);
+			if (!argumentPlacement.succeeded())
+				return argumentPlacement;
 			arguments[count++] = argument.type;
 		}
 		return types.genericInstance(definition.type, arguments[..count], target);
@@ -537,10 +552,12 @@ internal SemanticTypeCreateResult semanticBindTypeNode(
 			depth, null);
 	if (node.kind == SyntaxNodeKind.RAW_FUNCTION_POINTER_TYPE)
 		return types.rawFunctionPointer("", target);
+	if (node.kind == SyntaxNodeKind.STRUCT_TYPE)
+		return semanticLocatedTypeFailure(SemanticDiagnosticCode.STRUCT_TYPE_REPLACED, default,
+			document, node.span);
 	if (node.kind == SyntaxNodeKind.ITERATOR_TYPE
 		|| node.kind == SyntaxNodeKind.OPTIONAL_TYPE
 		|| node.kind == SyntaxNodeKind.PARAMS_TYPE
-		|| node.kind == SyntaxNodeKind.STRUCT_TYPE
 		|| node.kind == SyntaxNodeKind.THROWN_TYPE
 		|| node.kind == SyntaxNodeKind.ATTRIBUTED_TYPE
 		|| node.kind == SyntaxNodeKind.PREP_RETURN_TYPE)
@@ -554,7 +571,6 @@ internal SemanticTypeCreateResult semanticBindTypeNode(
 			? SemanticTypeKind.ITERATOR
 			: node.kind == SyntaxNodeKind.OPTIONAL_TYPE ? SemanticTypeKind.OPTIONAL
 			: node.kind == SyntaxNodeKind.PARAMS_TYPE ? SemanticTypeKind.PARAMS
-			: node.kind == SyntaxNodeKind.STRUCT_TYPE ? SemanticTypeKind.MATERIALIZED
 			: SemanticTypeKind.THROWN;
 		return types.wrapper(wrapperKind, related.type);
 	}
@@ -576,6 +592,73 @@ internal SemanticTypeCreateResult semanticBindTypeNode(
 	return semanticTypeFailure(SemanticDiagnosticCode.INVALID_TYPE, default);
 }
 
+/// Returns a type-binding failure located at [span] of [document].
+internal SemanticTypeCreateResult semanticLocatedTypeFailure(
+	SemanticDiagnosticCode code,
+	SemanticTypeId type,
+	DocumentId document,
+	TextSpan span)
+{
+	SemanticTypeCreateResult failure = semanticTypeFailure(code, type);
+	failure.diagnostic.location = { document, span };
+	return failure;
+}
+
+/// Checks that each `void<V>` in [type], written at [span], sits where [placement] permits.
+/// @returns [type], or the located placement failure.
+internal SemanticTypeCreateResult semanticLocatedErasedPlacement(
+	SemanticTypeSystem* types,
+	SemanticTypeId type,
+	SemanticErasedPlacement placement,
+	DocumentId document,
+	TextSpan span)
+{
+	SemanticDiagnosticCode code = semanticValidateErasedPlacement(types, type, placement);
+	if (code != SemanticDiagnosticCode.NONE)
+		return semanticLocatedTypeFailure(code, type, document, span);
+	return { OperationStatus.OK, type, default };
+}
+
+/// Reads the `const` and `volatile` written on the DECLARATOR_TYPE [node].
+SemanticTypeQualifier semanticDeclaratorQualifiers(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	SemanticTypeQualifier qualifiers = SemanticTypeQualifier.NONE;
+	SyntaxNodeDescriptor declarator = semanticDirectNode(tree, node,
+		SyntaxNodeKind.TYPE_DECLARATOR, 0);
+	if (semanticNodeHasToken(tree, declarator, "const"))
+		qualifiers = (SemanticTypeQualifier)((uint)qualifiers | (uint)SemanticTypeQualifier.CONST);
+	if (semanticNodeHasToken(tree, declarator, "volatile"))
+		qualifiers = (SemanticTypeQualifier)((uint)qualifiers | (uint)SemanticTypeQualifier.VOLATILE);
+	return qualifiers;
+}
+
+/// Binds `void<V>`: one object of storage that holds a `V`.
+SemanticTypeCreateResult semanticBindErasedType(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	SymbolId owner,
+	DocumentId document,
+	ResolvedTarget* target,
+	uint depth)
+{
+	SyntaxNodeDescriptor list = semanticDirectNode(tree, node, SyntaxNodeKind.TYPE_LIST, 0);
+	SyntaxNodeDescriptor payloadNode = semanticFirstTypeNode(tree, list);
+	if (payloadNode.id == (SyntaxId)0)
+		return semanticLocatedTypeFailure(SemanticDiagnosticCode.INVALID_ERASED_ARGUMENT,
+			default, document, node.span);
+	SemanticTypeCreateResult payload = semanticBindTypeNode(
+		types, symbols, tree, payloadNode, owner, document, target, depth + 1);
+	if (!payload.succeeded())
+		return payload;
+	SemanticTypeKind payloadKind = types.getType(payload.type).getKind();
+	if (payloadKind == SemanticTypeKind.VOID || payloadKind == SemanticTypeKind.ERASED)
+		return semanticLocatedTypeFailure(SemanticDiagnosticCode.INVALID_ERASED_ARGUMENT,
+			payload.type, document, node.span);
+	return types.wrapper(SemanticTypeKind.ERASED, payload.type);
+}
+
 /// Binds a concrete callable type, with [trailing] the typespec written after its parameter list.
 internal SemanticTypeCreateResult semanticBindCallableType(
 	SemanticTypeSystem* types,
@@ -593,6 +676,10 @@ internal SemanticTypeCreateResult semanticBindCallableType(
 		types, symbols, tree, resultNode, owner, document, target, depth + 1);
 	if (!result.succeeded())
 		return result;
+	SemanticTypeCreateResult resultPlacement = semanticLocatedErasedPlacement(types, result.type,
+		SemanticErasedPlacement.RESULT, document, resultNode.span);
+	if (!resultPlacement.succeeded())
+		return resultPlacement;
 	fixed SemanticTypeId[32] parameters = default;
 	uint count = 0;
 	uint prepSlot = 0;
@@ -663,6 +750,14 @@ SemanticTypeBindResult semanticBindParameterTypes(
 			types, symbols, tree, typeNode, owner, document, target, depth);
 		if (!bound.succeeded())
 			return { bound.status, bound.diagnostic };
+		// An `in` or `out` parameter takes erased storage directly; any other holds a copy.
+		SemanticErasedPlacement placement = semanticParameterHasModifier(tree, child.node,
+			typeNode, "in") || semanticParameterHasModifier(tree, child.node, typeNode, "out")
+			? SemanticErasedPlacement.REFERENCE_PARAMETER : SemanticErasedPlacement.VALUE;
+		SemanticTypeCreateResult placed = semanticLocatedErasedPlacement(types, bound.type,
+			placement, document, typeNode.span);
+		if (!placed.succeeded())
+			return { placed.status, placed.diagnostic };
 		parameters[(*count)++] = bound.type;
 		if (*prepSlot == 0 && semanticParameterHasModifier(tree, child.node, typeNode, "prep"))
 			*prepSlot = *count;
@@ -1242,11 +1337,19 @@ internal SemanticTypeBindResult semanticSourceFailure(
 	DocumentId document,
 	TextSpan span)
 {
-	// A specifier error is already located at the offending occurrence.
-	if (diagnostic.code != SemanticDiagnosticCode.SPEC_ERROR || diagnostic.location.span.length == 0)
+	// A specifier or erased-type error is already located at the offending occurrence.
+	if (!semanticDiagnosticIsLocated(diagnostic.code) || diagnostic.location.span.length == 0)
 		diagnostic.location = { document, span };
 	return { OperationStatus.INVALID_ARGUMENT, diagnostic };
 }
+
+/// Reports whether a type failure with [code] carries the location of its own cause.
+internal bool semanticDiagnosticIsLocated(SemanticDiagnosticCode code) =>
+	code == SemanticDiagnosticCode.SPEC_ERROR
+		|| code == SemanticDiagnosticCode.STRUCT_TYPE_REPLACED
+		|| code == SemanticDiagnosticCode.INVALID_ERASED_ARGUMENT
+		|| code == SemanticDiagnosticCode.ERASED_BY_VALUE
+		|| code == SemanticDiagnosticCode.ERASED_BARE_RESULT;
 
 /// Reports whether a symbol of [kind] is named by an ordinary source identifier.
 bool semanticDeclaresOrdinaryName(SymbolKind kind) => kind == SymbolKind.STRUCT

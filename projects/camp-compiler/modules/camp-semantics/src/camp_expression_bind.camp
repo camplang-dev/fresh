@@ -91,7 +91,10 @@ internal SemanticBoundExpressionDescriptor describeSemanticExpression(
 				result.type = describeSemanticExpression(types, signatures, symbols,
 					tree, operand, locals, body, target, constants).type;
 		}
-		if (node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION
+		if (node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION && !result.type.isNone()
+			&& expressionConstructionAllocatesArray(tree, node))
+			result.type = types.array(result.type).type;
+		else if (node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION
 			&& (bodyNodeHasToken(tree, node, "new")
 				|| bodyNodeHasToken(tree, node, "stackalloc"))
 			&& !result.type.isNone())
@@ -171,7 +174,9 @@ internal SemanticBoundExpressionDescriptor describeSemanticExpression(
 			result.type = semanticPromoteNarrowOperand(types, result.type);
 		if (expressionHasUnaryPrefix(tree, node, "&") && !result.type.isNone())
 		{
-			result.type = types.pointer(result.type).type;
+			result.type = types.pointer(result.storageType.isNone()
+				? result.type : result.storageType).type;
+			result.storageType = (SemanticTypeId)0;
 			result.category = SemanticValueCategory.VALUE;
 			result.writable = false;
 		}
@@ -183,6 +188,8 @@ internal SemanticBoundExpressionDescriptor describeSemanticExpression(
 				pointer = types.getType(pointer.relatedType);
 			result.type = pointer.kind == SemanticTypeKind.POINTER
 				? pointer.relatedType : (SemanticTypeId)0;
+			result.storageType = (SemanticTypeId)0;
+			expressionReadErasedStorage(types, &result);
 			result.category = SemanticValueCategory.LVALUE;
 			result.writable = pointer.kind != SemanticTypeKind.POINTER
 				|| !semanticTypeIsConstQualified(types, pointer.relatedType);
@@ -195,6 +202,33 @@ internal SemanticBoundExpressionDescriptor describeSemanticExpression(
 	if (result.category == SemanticValueCategory.NONE)
 		result.category = SemanticValueCategory.VALUE;
 	return result;
+}
+
+/// Reads erased storage: an expression of type `void<V>` has type `V`, and remembers the
+/// storage so that its address is a `void<V>*`.
+void expressionReadErasedStorage(
+	SemanticTypeSystem* types,
+	SemanticBoundExpressionDescriptor* result)
+{
+	if (result.type.isNone())
+		return;
+	SemanticTypeDescriptor descriptor = types.getType(result.type);
+	SemanticTypeId qualified = (SemanticTypeId)0;
+	if (descriptor.kind == SemanticTypeKind.QUALIFIED
+		&& types.getType(descriptor.relatedType).kind == SemanticTypeKind.ERASED)
+	{
+		// A const erased value is read as a const payload.
+		qualified = result.type;
+		SemanticTypeCreateResult payload = types.qualify(
+			types.getType(descriptor.relatedType).relatedType, descriptor.qualifiers);
+		result.storageType = qualified;
+		result.type = payload.succeeded() ? payload.type : (SemanticTypeId)0;
+		return;
+	}
+	if (descriptor.kind != SemanticTypeKind.ERASED)
+		return;
+	result.storageType = result.type;
+	result.type = descriptor.relatedType;
 }
 
 /// Applies a built-in element or range index to the value described by [result].
@@ -247,6 +281,8 @@ void expressionApplyElementIndex(
 		// only decides whether the element can be assigned.
 		result.type = element.kind == SemanticTypeKind.QUALIFIED
 			? element.relatedType : container.relatedType;
+		result.storageType = (SemanticTypeId)0;
+		expressionReadErasedStorage(types, result);
 		result.category = SemanticValueCategory.LVALUE;
 		result.writable = !semanticHasQualifier(element.qualifiers,
 			SemanticTypeQualifier.CONST);
@@ -341,6 +377,7 @@ void bindSemanticNameExpression(
 			name[..length]))
 		{
 			result.type = locals[localIndex].type;
+			expressionReadErasedStorage(types, result);
 			result.category = SemanticValueCategory.LVALUE;
 			result.writable = locals[localIndex].writable;
 			return;
@@ -501,6 +538,8 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 	SyntaxNodeDescriptor primary = bodyFirstDirectNode(tree, node);
 	SemanticBoundExpressionDescriptor result = describeSemanticExpression(
 		types, signatures, symbols, tree, primary, locals, body, target, constants);
+	// Each postfix step produces a new value, so the primary's storage is not its own.
+	result.storageType = (SemanticTypeId)0;
 	// A postfix chain nests one step per node, so a primary that is itself a
 	// postfix node produced a value; the accessor or callee it selected belongs to
 	// that inner node and must not read as this step's own selection.
@@ -535,6 +574,19 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 		constReceiver = semanticHasQualifier(receiver.qualifiers, SemanticTypeQualifier.CONST);
 		receiverType = receiver.relatedType;
 		receiver = types.getType(receiverType);
+		// A pointer to erased storage exposes the members of the value it holds.
+		if (receiver.kind == SemanticTypeKind.ERASED)
+		{
+			receiverType = receiver.relatedType;
+			receiver = types.getType(receiverType);
+		}
+		else if (receiver.kind == SemanticTypeKind.QUALIFIED
+			&& types.getType(receiver.relatedType).kind == SemanticTypeKind.ERASED)
+		{
+			constReceiver = true;
+			receiverType = types.getType(receiver.relatedType).relatedType;
+			receiver = types.getType(receiverType);
+		}
 	}
 	// A const receiver keeps its qualifier in the receiver argument type, which
 	// the method's `this` parameter must accept; member lookup itself uses the
@@ -1604,4 +1656,18 @@ internal SyntaxNodeDescriptor expressionLastChildExpression(
 			result = child.node;
 	}
 	return result;
+}
+
+/// Reports whether the construction [node] allocates an array, as in `stackalloc T[n]`: its own
+/// tokens, outside the constructed type and arguments, include `[`.
+internal bool expressionConstructionAllocatesArray(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	for (uint index = 0; index < node.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(node.id, index, out child) && child.kind == SyntaxChildKind.TOKEN
+			&& bodyTokenEquals(tree, child.token, "["))
+			return true;
+	}
+	return false;
 }
