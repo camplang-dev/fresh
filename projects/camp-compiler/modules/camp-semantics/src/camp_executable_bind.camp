@@ -702,7 +702,9 @@ SemanticTypeId semanticExecutableReturnType(SemanticExecutableBindState* state)
 	if (state != null && ((uint)state.signature.flags
 		& (uint)SemanticCallableFlags.PREP_RESULT) != 0)
 		return state.types.getPrimitive(SemanticPrimitiveKind.NUINT);
-	return state == null ? (SemanticTypeId)0 : state.signature.getResultType();
+	// A written `void<V>` or `void<V>?` result returns a `V` or a `V?`.
+	return state == null ? (SemanticTypeId)0
+		: semanticCallResultType(state.types, state.signature.getResultType());
 }
 
 SemanticExecutableValueId semanticExecutableLowerExpression(
@@ -1044,7 +1046,8 @@ SemanticExecutableValueId semanticExecutableLowerExpression(
 			&& (state.signatures.getSignature(method).getKind() == SemanticCallableKind.METHOD
 				|| state.signatures.getSignature(method).getDeclarationForm()
 					== SemanticCallableDeclarationForm.TOP_LEVEL_RECEIVER)
-			&& semanticExecutableCallableTarget(state.types, bound.type, contextType))
+			&& semanticExecutableCallableTarget(state.types, bound.type, contextType,
+				state.target))
 		{
 			setSemanticExecutableValueType(&result, contextType);
 			setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.BOUND_METHOD);
@@ -1183,13 +1186,15 @@ bool semanticExecutableSelectedConfigured(
 bool semanticExecutableCallableTarget(
 	SemanticTypeSystem* types,
 	SemanticTypeId source,
-	SemanticTypeId destination)
+	SemanticTypeId destination,
+	ResolvedTarget* target)
 {
 	if (types == null || source.isNone() || destination.isNone())
 		return false;
 	SemanticTypeKind kind = types.getType(destination).getKind();
 	return (kind == SemanticTypeKind.DELEGATE || kind == SemanticTypeKind.ONCE)
-		&& types.callableShapesMatch(source, destination);
+		&& (types.callableShapesMatch(source, destination)
+			|| semanticCallableShapesCompatible(types, source, destination, target));
 }
 
 bool semanticExecutableSignatureCallableTarget(
@@ -1200,22 +1205,12 @@ bool semanticExecutableSignatureCallableTarget(
 	if (state == null || signature.isNone() || destination.isNone())
 		return false;
 	SemanticTypeDescriptor target = state.types.getType(destination);
-	if ((target.getKind() != SemanticTypeKind.FUNCTION
-			&& target.getKind() != SemanticTypeKind.DELEGATE
-			&& target.getKind() != SemanticTypeKind.ONCE)
-		|| target.relatedType != state.signatures.getSignature(signature).getResultType()
-		|| target.componentCount != state.signatures.getSignature(signature).getParameterCount()
-		|| target.getCallSpecName().compareTo(
-			state.signatures.getSignature(signature).getCallSpecName()) != 0)
+	if (target.getKind() != SemanticTypeKind.FUNCTION
+		&& target.getKind() != SemanticTypeKind.DELEGATE
+		&& target.getKind() != SemanticTypeKind.ONCE)
 		return false;
-	for (uint parameter = 0; parameter < target.componentCount; parameter++)
-		if (state.types.getComponent(target.componentStart + parameter)
-			!= state.signatures.getParameter(signature, parameter).getType())
-			return false;
-	// A prep target relies on the function honouring the caller-prepared protocol.
-	return target.getPrepSlot() == 0
-		|| ((uint)state.signatures.getParameter(signature, target.getPrepSlot() - 1).getFlags()
-			& (uint)SemanticParameterFlags.PREP) != 0;
+	return semanticSignatureFillsCallable(state.types, state.signatures, signature,
+		destination, state.target);
 }
 
 /// Folds a named compile-time constant into a literal of its declared type.
@@ -2281,7 +2276,9 @@ uint semanticExecutableTrailingDefaultCount(SemanticExecutableBindState* state,
 			signature, parameterOrdinal);
 		if (!parameter.hasDefault() && !semanticExecutableForwardsThrown(state, parameter))
 		{
-			state.failed = true;
+			// An omitted trailing `out` is produced by the call rather than supplied.
+			if (!semanticExecutableOmitsTrailingOut(state, signature, supplied + count))
+				state.failed = true;
 			break;
 		}
 		count++;
@@ -3312,7 +3309,8 @@ SemanticExecutableValueId semanticExecutableConvertValue(
 	bool callableReconstruction = sourceKind == SemanticTypeKind.FUNCTION
 		&& (destinationKind == SemanticTypeKind.DELEGATE
 			|| destinationKind == SemanticTypeKind.ONCE)
-		&& state.types.callableShapesMatch(sourceValue.getType(), destination);
+		&& semanticCallableShapesCompatible(state.types, sourceValue.getType(), destination,
+			state.target);
 	if (!conversion.isImplicit() && !callableReconstruction) return source;
 	SymbolId selected = semanticExecutableInterfaceAccessor(state,
 		sourceValue.getType(), destination);
@@ -3438,6 +3436,8 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 	uint argumentCount = sourceArgumentCount + (rangeOrdinal == uint.MAX ? 0 : 1);
 	argumentCount += semanticExecutableTrailingDefaultCount(state,
 		result.getSelectedSignature(), argumentCount);
+	if (semanticExecutableOmitsTrailingOut(state, result.getSelectedSignature(), argumentCount))
+		setSemanticExecutableValueCallMode(&result, SemanticExecutableCallMode.OMITTED_OUT_RESULT);
 	uint withinOrdinal = uint.MAX;
 	if (!withinContext.isNone() && !result.getSelectedSignature().isNone())
 	{
@@ -4056,3 +4056,28 @@ bool semanticExecutableParseFloating(const char[] text, out ulong bits)
 // Character-literal decoding lives in camp_character_literal.camp as the one
 // shared decoded-scalar path used by type inference, body-analysis
 // diagnostics, and this executable lowering.
+
+/// Reports whether a call supplying [argumentCount] arguments to the `void` [signature]
+/// omits exactly its last value parameter, an `out` one, whose value the call then produces.
+bool semanticExecutableOmitsTrailingOut(SemanticExecutableBindState* state,
+	SemanticSignatureId signature, uint argumentCount)
+{
+	if (signature.isNone())
+		return false;
+	SemanticSignatureDescriptor declared = state.signatures.getSignature(signature);
+	if (state.types.getType(declared.getResultType()).getKind() != SemanticTypeKind.VOID)
+		return false;
+	uint values = 0;
+	uint lastFlags = 0;
+	for (uint index = 0; index < declared.getParameterCount(); index++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(signature, index);
+		if (parameter.getKind() != SemanticParameterKind.VALUE)
+			continue;
+		values++;
+		lastFlags = (uint)parameter.getFlags();
+	}
+	return values == argumentCount + 1 && (lastFlags & (uint)SemanticParameterFlags.OUT) != 0
+		&& (lastFlags & (uint)SemanticParameterFlags.IN) == 0;
+}
+

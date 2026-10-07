@@ -1157,7 +1157,7 @@ void validateSemanticInitializerValue(
 		return;
 	bound.type = source;
 	if (!bodyValueCopyConverts(state, initializer, bound, destination))
-		reportBodyConversion(state, initializer.span, source, destination);
+		reportBodyCopyFailure(state, initializer.span, bound, destination);
 }
 
 /// Reports whether [expression] is an integer literal, optionally written with a minus
@@ -1233,6 +1233,8 @@ bool bodyValueCopyConverts(
 		|| !state.types.canonicalType(bound.type, state.target).succeeded()
 		|| !state.types.canonicalType(destination, state.target).succeeded())
 		return true;
+	if (bodyGenericCallUnresolved(state, expression, bound))
+		return true;
 	SemanticTypeId source = bound.type;
 	SemanticTypeDescriptor sourceType = state.types.getType(source);
 	if (sourceType.getKind() == SemanticTypeKind.QUALIFIED)
@@ -1240,7 +1242,28 @@ bool bodyValueCopyConverts(
 	return classifySemanticConversion(state.types, source, destination,
 			state.target).isImplicit()
 		|| bodyExpressionEstablishesConversion(state.tree, expression)
-		|| bodyExpressionConvertsCallable(state.types, state.signatures, bound, destination);
+		|| bodyExpressionConvertsCallable(state.types, state.signatures, bound, destination,
+			state.target);
+}
+
+/// Reports whether [expression] calls a generic function that did not resolve, so its
+/// result is still the declared generic type. Its arguments carry the diagnostic.
+bool bodyGenericCallUnresolved(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticBoundExpressionDescriptor bound)
+{
+	if (!bound.getSelectedSignature().isNone()
+		|| expression.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| bodyDirectNode(state.tree, expression, SyntaxNodeKind.CALL_POSTFIX, 0).id
+			== (SyntaxId)0)
+		return false;
+	SemanticTypeDescriptor result = state.types.getType(bound.type);
+	if (result.getKind() == SemanticTypeKind.OPTIONAL)
+		result = state.types.getType(result.relatedType);
+	return result.getKind() == SemanticTypeKind.GENERIC_PARAMETER
+		&& result.symbol != (SymbolId)0
+		&& state.symbols.getSymbol((uint)result.symbol - 1).owner != state.signature.symbol;
 }
 
 bool bodyExpressionEstablishesConversion(
@@ -1255,15 +1278,31 @@ bool bodyExpressionConvertsCallable(
 	SemanticTypeSystem* types,
 	SemanticSignatureSet* signatures,
 	SemanticBoundExpressionDescriptor expression,
-	SemanticTypeId destination)
+	SemanticTypeId destination,
+	ResolvedTarget* target = null)
 {
 	if (expression.category != SemanticValueCategory.CALLABLE || destination.isNone())
 		return false;
 	SemanticTypeKind kind = types.getType(destination).getKind();
 	if (bodyExtensionReferenceRequiresContext(signatures, expression))
 		return bodyExtensionReferenceCanTarget(types, signatures, expression, destination);
-	return kind == SemanticTypeKind.FUNCTION || kind == SemanticTypeKind.DELEGATE
-		|| kind == SemanticTypeKind.ONCE || kind == SemanticTypeKind.ASYNC;
+	if (kind == SemanticTypeKind.ASYNC)
+		return true;
+	if (kind != SemanticTypeKind.FUNCTION && kind != SemanticTypeKind.DELEGATE
+		&& kind != SemanticTypeKind.ONCE)
+		return false;
+	// A named function fills the target only when the calling shapes are compatible (§5). A
+	// method reference carries its own shape; bound to a receiver, it fills a delegate or
+	// `once` under the same rule. A slot read into an `fn` keeps its own receiver rules.
+	if (semanticCallableTypeKind(types.getType(expression.type).getKind()))
+		return kind == SemanticTypeKind.FUNCTION
+			|| types.callableShapesMatch(expression.type, destination)
+			|| semanticCallableShapesCompatible(types, expression.type, destination, target);
+	SemanticSignatureId signature = expression.getSelectedSignature();
+	if (signature.isNone() && (uint)expression.referencedSymbol != 0)
+		signature = signatures.findBySymbol(expression.referencedSymbol);
+	return signature.isNone()
+		|| semanticSignatureFillsCallable(types, signatures, signature, destination, target);
 }
 
 bool bodyExtensionReferenceRequiresContext(
@@ -1285,7 +1324,8 @@ bool bodyExtensionReferenceCanTarget(
 		return false;
 	SemanticTypeKind kind = types.getType(destination).getKind();
 	return (kind == SemanticTypeKind.DELEGATE || kind == SemanticTypeKind.ONCE)
-		&& types.callableShapesMatch(expression.type, destination);
+		&& (types.callableShapesMatch(expression.type, destination)
+			|| semanticCallableShapesCompatible(types, expression.type, destination));
 }
 
 bool bodySemanticTypeIsNumeric(SemanticTypeSystem* types, SemanticTypeId type)
@@ -1419,7 +1459,7 @@ void validateSemanticAssignment(
 		return;
 	}
 	if (!bodyValueCopyConverts(state, right, boundRight, assignmentType))
-		reportBodyConversion(state, right.span, boundRight.type, assignmentType);
+		reportBodyCopyFailure(state, right.span, boundRight, assignmentType);
 }
 
 /// Reports whether [destination] is an ordinary or fixed-size array type.
@@ -1841,11 +1881,16 @@ void validateSemanticCall(
 		if (!parameter.hasDefault())
 			required++;
 	}
-	if (supplied < required || supplied > accepted)
+	// A declaration's initializer may omit one trailing `out` of a void callee, whose
+	// value the call then produces.
+	bool omitsTrailingOut = supplied + 1 == required && !flattenedIdentity
+		&& bodyLastValueParameterIsOut(state, selected)
+		&& bodyIsDeclarationInitializer(state.tree, call);
+	if ((supplied < required && !omitsTrailingOut) || supplied > accepted)
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_EXPRESSION,
 			postfix.span);
 	else
-		validateSemanticCallArguments(state, selected, postfix, flattenedIdentity);
+		validateSemanticCallArguments(state, selected, postfix, flattenedIdentity, call);
 	SemanticParameterDescriptor error = bodyFirstThrownParameter(
 		state.signatures, selected);
 	if (error.owner.isNone() || bodyNodeHasToken(state.tree, postfix, "catch")
@@ -1870,11 +1915,36 @@ void validateSemanticCallArguments(
 	SemanticBodyBindState* state,
 	SemanticSignatureDescriptor selected,
 	SyntaxNodeDescriptor postfix,
-	bool flattenedIdentity)
+	bool flattenedIdentity,
+	SyntaxNodeDescriptor call = default)
 {
 	SyntaxNodeDescriptor arguments = bodyDescendantNode(state.tree, postfix,
 		SyntaxNodeKind.ARGUMENT_LIST, 0);
 	bool generic = selected.getGenericParameterCount() != 0;
+	// A named callable passed to a generic callee is checked against the parameter's
+	// substituted callable type once the call's type arguments are known.
+	fixed SemanticTypeId[32] typeArguments = default;
+	bool substituted = false;
+	if (generic && call.id != (SyntaxId)0)
+	{
+		SemanticBoundExpressionDescriptor boundCall = describeSemanticExpression(state.types,
+			state.signatures, state.symbols, state.tree, call,
+			state.locals[..state.localCount], state.signature, state.target,
+			state.constants);
+		substituted = boundCall.getSelectedSignature() == selected.id
+			&& selected.getGenericParameterCount() <= typeArguments.length;
+		for (uint genericIndex = 0; substituted
+			&& genericIndex < selected.getGenericParameterCount(); genericIndex++)
+		{
+			typeArguments[genericIndex] = boundCall.getGenericTypeArgument(genericIndex);
+			substituted = !typeArguments[genericIndex].isNone();
+		}
+		// A call that did not resolve still names its type arguments explicitly.
+		if (!substituted)
+			substituted = expressionGenericPostfixTypes(state.types, state.symbols, state.tree,
+				call, state.signature, state.target, typeArguments[..])
+				== selected.getGenericParameterCount();
+	}
 	uint supplied = 0;
 	for (uint index = 0; index < arguments.childCount; index++)
 	{
@@ -1906,6 +1976,21 @@ void validateSemanticCallArguments(
 			if (expression.kind == SyntaxNodeKind.INITIALIZER_LIST || valueCopy)
 				validateSemanticInitializerValue(state, expression, parameter.type, default,
 					true);
+			else if (substituted && parameter.kind == SemanticParameterKind.VALUE
+				&& ((uint)parameter.flags & (uint)SemanticParameterFlags.OUT) == 0)
+			{
+				SemanticTypeId callable = substituteSemanticParameterType(state.signatures,
+					state.types, selected, parameter.type,
+					typeArguments[..selected.getGenericParameterCount()], state.target);
+				if (!callable.isNone()
+					&& semanticCallableTypeKind(state.types.getType(callable).getKind())
+					&& describeSemanticExpression(state.types, state.signatures,
+						state.symbols, state.tree, expression,
+						state.locals[..state.localCount], state.signature, state.target,
+						state.constants).category == SemanticValueCategory.CALLABLE)
+					validateSemanticInitializerValue(state, expression, callable, default,
+						true);
+			}
 			break;
 		}
 		supplied++;
@@ -2254,7 +2339,7 @@ void validateSemanticResultConversion(
 		return;
 	}
 	if (!bodyValueCopyConverts(state, expression, bound, destination))
-		reportBodyConversion(state, expression.span, bound.type, destination);
+		reportBodyCopyFailure(state, expression.span, bound, destination);
 }
 
 void validateSemanticBooleanCondition(
@@ -2781,6 +2866,26 @@ void reportBodyRelatedDiagnostic(
 	if (!state.analysis.appendDiagnostic(diagnostic))
 		state.resourceFailed = true;
 	state.failed = true;
+}
+
+/// Reports a value copy that does not convert: a callable whose calling shape does not
+/// match a callable target gets its own diagnostic (proposal 024 §5).
+void reportBodyCopyFailure(
+	SemanticBodyBindState* state,
+	TextSpan span,
+	SemanticBoundExpressionDescriptor bound,
+	SemanticTypeId destination)
+{
+	SemanticTypeKind kind = state.types.getType(destination).getKind();
+	if ((kind == SemanticTypeKind.FUNCTION || kind == SemanticTypeKind.DELEGATE
+			|| kind == SemanticTypeKind.ONCE)
+		&& (bound.category == SemanticValueCategory.CALLABLE
+			|| semanticCallableTypeKind(state.types.getType(bound.type).getKind())
+				&& !semanticCallableShapesCompatible(state.types, bound.type, destination,
+					state.target)))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CALLABLE_SHAPE_MISMATCH, span);
+	else
+		reportBodyConversion(state, span, bound.type, destination);
 }
 
 void reportBodyConversion(
@@ -3470,3 +3575,36 @@ SyntaxNodeDescriptor bodyNthTypeDescendant(
 bool bodyIsTypeKind(SyntaxNodeKind kind) =>
 	(uint)kind >= (uint)SyntaxNodeKind.QUALIFIED_NAME_TYPE
 	&& (uint)kind <= (uint)SyntaxNodeKind.PREP_RETURN_TYPE;
+
+/// Reports whether the void [selected]'s last value parameter is a defaultless `out`.
+bool bodyLastValueParameterIsOut(SemanticBodyBindState* state,
+	SemanticSignatureDescriptor selected)
+{
+	if (state.types.getType(selected.resultType).getKind() != SemanticTypeKind.VOID)
+		return false;
+	SemanticParameterDescriptor last = default;
+	bool found = false;
+	for (uint ordinal = 0; ordinal < selected.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(selected.id,
+			ordinal);
+		if (parameter.kind != SemanticParameterKind.VALUE
+			|| ((uint)parameter.flags & (uint)SemanticParameterFlags.THROWN) != 0)
+			continue;
+		last = parameter;
+		found = true;
+	}
+	return found && !last.hasDefault()
+		&& ((uint)last.flags & (uint)SemanticParameterFlags.OUT) != 0
+		&& ((uint)last.flags & (uint)SemanticParameterFlags.IN) == 0;
+}
+
+/// Reports whether [expression] is the whole initializer of a local declaration.
+bool bodyIsDeclarationInitializer(SyntaxTree* tree, SyntaxNodeDescriptor expression)
+{
+	SyntaxNodeDescriptor assignment = tree.getParent(expression.id);
+	return assignment.kind == SyntaxNodeKind.ASSIGNMENT
+		&& tree.getParent(assignment.id).kind == SyntaxNodeKind.DECLARATION_STATEMENT
+		&& semanticExecutableLastExpression(tree, assignment).id == expression.id;
+}
+

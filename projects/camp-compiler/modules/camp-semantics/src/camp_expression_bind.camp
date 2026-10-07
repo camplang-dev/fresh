@@ -717,6 +717,16 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 		SemanticOverloadResult selected = resolveSemanticNamedCall(signatures, types,
 			symbols, tree, primary, body, name[..length], arguments[..argumentCount],
 			explicitTypes[..explicitCount], target);
+		// A call omitting one trailing `out` of a void declaration binds that output.
+		SemanticTypeId omittedOut = (SemanticTypeId)0;
+		if (!selected.succeeded() && namesCallable && argumentCount < arguments.length)
+		{
+			SemanticOverloadResult omitted = expressionOmittedOutCall(signatures, types,
+				symbols, tree, primary, body, name[..length], arguments[..],
+				argumentCount, explicitTypes[..explicitCount], target, out omittedOut);
+			if (omitted.succeeded())
+				selected = omitted;
+		}
 		if (!selected.succeeded() && namesCallable
 			&& (selected.diagnostic.code == SemanticSignatureDiagnosticCode.AMBIGUOUS_CALL
 				|| semanticNamedCallRejectsArguments(signatures, types, symbols, tree,
@@ -740,6 +750,8 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 					substituteSemanticParameterType(signatures, types, called,
 						called.getResultType(),
 						selected.inferredTypes[..selected.inferredTypeCount], target));
+			if (!omittedOut.isNone())
+				result.type = omittedOut;
 		}
 		result.category = SemanticValueCategory.VALUE;
 		result.writable = false;
@@ -985,6 +997,8 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 					SemanticSignatureDescriptor method = signatures.getSignature(reference.signature);
 					fixed SemanticTypeId[32] parameters = default;
 					uint parameterCount = 0;
+					uint inParameters = 0;
+					uint outParameters = 0;
 					if (!rawVtableInterface.isNone())
 					{
 						SemanticTypeCreateResult receiverPointer = types.pointer(rawVtableInterface);
@@ -998,6 +1012,10 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 						if (declared.getKind() != SemanticParameterKind.VALUE
 							|| parameterCount == parameters.length)
 							continue;
+						if (((uint)declared.getFlags() & (uint)SemanticParameterFlags.IN) != 0)
+							inParameters |= (uint)1 << parameterCount;
+						if (((uint)declared.getFlags() & (uint)SemanticParameterFlags.OUT) != 0)
+							outParameters |= (uint)1 << parameterCount;
 						parameters[parameterCount++] = substituteSemanticParameterType(
 							signatures, types, method, declared.getType(),
 							reference.inferredTypes[..reference.inferredTypeCount], target);
@@ -1005,8 +1023,9 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 					SemanticTypeId returned = substituteSemanticParameterType(signatures, types,
 						method, method.getResultType(),
 						reference.inferredTypes[..reference.inferredTypeCount], target);
-					SemanticTypeCreateResult callable = types.function(returned,
-						parameters[..parameterCount]);
+					SemanticTypeCreateResult callable = types.callable(SemanticTypeKind.FUNCTION,
+						returned, parameters[..parameterCount], default, default, null, 0,
+						inParameters, outParameters);
 					if (callable.succeeded())
 					{
 						result.referencedSymbol = method.getSymbol();
@@ -1274,8 +1293,19 @@ internal uint expressionIndexerArgumentTypes(
 			continue;
 		SyntaxNodeDescriptor expression = expressionFirstDescendant(tree, candidate);
 		if (expression.id == (SyntaxId)0) continue;
-		SemanticTypeId type = describeSemanticExpression(types, signatures, symbols,
-			tree, expression, locals, body, target, constants).type;
+		SemanticBoundExpressionDescriptor described = describeSemanticExpression(types,
+			signatures, symbols, tree, expression, locals, body, target, constants);
+		SemanticTypeId type = described.type;
+		// A function named as an argument has its callable shape, not its result type.
+		if (described.category == SemanticValueCategory.CALLABLE
+			&& !semanticCallableTypeKind(types.getType(type).kind)
+			&& (uint)described.referencedSymbol != 0)
+		{
+			SemanticTypeId shape = semanticSignatureCallableShape(types, signatures,
+				signatures.findBySymbol(described.referencedSymbol), default, target);
+			if (!shape.isNone())
+				type = shape;
+		}
 		if (expression.kind == SyntaxNodeKind.RANGE_EXPRESSION)
 		{
 			SemanticTypeId boundary = type.isNone()
@@ -1604,8 +1634,19 @@ uint expressionCallArgumentTypes(
 			continue;
 		SyntaxNodeDescriptor expression = expressionFirstDescendant(tree, child.node);
 		if (expression.id == (SyntaxId)0) continue;
-		SemanticTypeId type = describeSemanticExpression(types, signatures, symbols,
-			tree, expression, locals, body, target, constants).type;
+		SemanticBoundExpressionDescriptor described = describeSemanticExpression(types,
+			signatures, symbols, tree, expression, locals, body, target, constants);
+		SemanticTypeId type = described.type;
+		// A function named as an argument has its callable shape, not its result type.
+		if (described.category == SemanticValueCategory.CALLABLE
+			&& !semanticCallableTypeKind(types.getType(type).kind)
+			&& (uint)described.referencedSymbol != 0)
+		{
+			SemanticTypeId shape = semanticSignatureCallableShape(types, signatures,
+				signatures.findBySymbol(described.referencedSymbol), default, target);
+			if (!shape.isNone())
+				type = shape;
+		}
 		if (expression.kind == SyntaxNodeKind.RANGE_EXPRESSION)
 		{
 			SemanticTypeId boundary = type.isNone()
@@ -1621,7 +1662,7 @@ uint expressionCallArgumentTypes(
 /// Binds explicit call-site type arguments once at the semantic boundary.
 /// These canonical semantic types are retained with the selected call rather
 /// than reparsed or re-inferred by executable lowering.
-uint expressionGenericPostfixTypes(
+internal uint expressionGenericPostfixTypes(
 	SemanticTypeSystem* types,
 	SymbolIndex* symbols,
 	SyntaxTree* tree,
@@ -1713,3 +1754,63 @@ internal bool expressionConstructionAllocatesArray(SyntaxTree* tree, SyntaxNodeD
 	}
 	return false;
 }
+
+/// Resolves a call that omits one trailing `out` parameter of a `void` declaration, so the
+/// call produces that output. Exactly one output type must explain the omission.
+SemanticOverloadResult expressionOmittedOutCall(
+	SemanticSignatureSet* signatures,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor primary,
+	SemanticSignatureDescriptor body,
+	const char[] name,
+	SemanticTypeId[] arguments,
+	uint argumentCount,
+	SemanticTypeId[] explicitTypes,
+	ResolvedTarget* target,
+	out SemanticTypeId output)
+{
+	output = (SemanticTypeId)0;
+	SemanticOverloadResult found = default;
+	for (uint index = 0; index < signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = signatures.getSignatureAt(index);
+		if (candidate.getSourceName().compareTo(name) != 0
+			|| candidate.genericParameterCount != 0
+			|| types.getType(candidate.resultType).kind != SemanticTypeKind.VOID)
+			continue;
+		uint values = 0;
+		SemanticParameterDescriptor last = default;
+		for (uint parameter = 0; parameter < candidate.parameterCount; parameter++)
+		{
+			SemanticParameterDescriptor declared = signatures.getParameter(candidate.id,
+				parameter);
+			if (declared.kind != SemanticParameterKind.VALUE)
+				continue;
+			values++;
+			last = declared;
+		}
+		if (values != argumentCount + 1
+			|| ((uint)last.flags & (uint)SemanticParameterFlags.OUT) == 0
+			|| ((uint)last.flags & (uint)SemanticParameterFlags.IN) != 0
+			|| semanticTypeIsExpandable(types, last.type, target)
+			|| semanticTypeIsErased(types, last.type))
+			continue;
+		arguments[argumentCount] = last.type;
+		SemanticOverloadResult resolved = resolveSemanticNamedCall(signatures, types, symbols,
+			tree, primary, body, name, arguments[..argumentCount + 1], explicitTypes, target);
+		arguments[argumentCount] = (SemanticTypeId)0;
+		if (!resolved.succeeded() || resolved.signature != candidate.id)
+			continue;
+		if (found.succeeded() && found.signature != resolved.signature)
+		{
+			output = (SemanticTypeId)0;
+			return default;
+		}
+		found = resolved;
+		output = last.type;
+	}
+	return found;
+}
+
