@@ -92,9 +92,9 @@ selection in `ProjectCompilationRequest.target` without linking a second
 build-model library; ordinary compilation still reports build diagnostics.
 
 Closed-request compilation diagnostics also retain normalized graph document
-paths. Shared consumers can use `formatGoldenLine()` with a chosen display
-path and the matching supplied source text to obtain the canonical
-source-range diagnostic transcript.
+paths. Shared consumers can use `formatGoldenLine()` with a `GoldenDiagnosticDocument`
+holding a chosen display path and the matching supplied source text to obtain
+the canonical source-range diagnostic transcript.
 
 The shared artifact exposes `CompilerService.begin()` and `compileRequest()`
 with `Compilation.createDefaultSession()` or `createLoggedSession()` and
