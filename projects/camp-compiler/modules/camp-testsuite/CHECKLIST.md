@@ -14,7 +14,7 @@ This is the complete ID-assigned Semantic Golden Checklist, originating in `beta
 
 ## Contract and numbering
 
-- 746 reserved entries: 688 original entries plus 58 narrowly scoped additions needed to replace existing fixtures faithfully. 716 are language/syntax candidates; 30 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite.
+- 747 reserved entries: 688 original entries plus 59 narrowly scoped additions needed to replace existing fixtures faithfully. 717 are language/syntax candidates; 30 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite.
 - Group/section/test identifiers are permanent, not recalculated from future document order. Append within a section; never recycle or renumber. Existing unsectioned groups use section 1. File pattern is `##-#-##-camelCaseName[.skip].camp`.
 - Initial placeholder creation is complete; do not recreate or reset existing fixtures. Unimplemented entries retain skipped, code-free placeholders with `// Purpose:` and no required expected output. Optional `//!expected` mode is only a hint; do not force a future project test into a single-source shape.
 - Active golden headers follow `handoffs/beta-handoff-onboarding.md` and
@@ -221,6 +221,7 @@ Sources: [S02] in full, especially Component Naming, Arrays, Fixed Arrays, Optio
 - [ ] **04-1-24-arrayLiteralStorageLifetime** (E) — An array literal/view cannot escape the lifetime of its backing storage.
 - [ ] **04-1-25-allocatedArrayInitialization** (O) — Explicit initialized allocation produces the required elements; do not read unspecified uninitialized bytes.
 - [ ] **04-1-26-expandedReturnLifetime** (E) — Returning an expanded value checks the logical value's lifetime, not merely its scalar components.
+- [x] **04-1-27-distributiveComponentAddress** (O, PASSING) — A pointer to an ordinary array or optional addresses every component and rebuilds, reads and replaces the logical value. Covers `&` of locals and struct fields, dereference as a view or optional (`.length`, indexing through a local, `.specified`/`.value`), writes through the pointer that replace both components, parameters of pointer-to-array and pointer-to-optional type (including `const` pointees and a second pointer level), and `default` stored through an optional pointer. Addition for BETA-015 Phase 1; indexing a dereferenced array pointer directly is not covered because the bootstrap miscompiles it (BUG-256), and mutable-to-const pointee conversion has no documented rule.
 
 ### 04-2. Representation validity additions
 
