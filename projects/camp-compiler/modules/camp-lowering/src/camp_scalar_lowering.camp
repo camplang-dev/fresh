@@ -289,6 +289,11 @@ void scalarPrepareNestedStructAggregates(ScalarLoweringState* state, SemanticTyp
 		if (!fieldType.isNone() && fieldType != type
 			&& state.types.getType(fieldType).getKind() == SemanticTypeKind.STRUCT)
 			scalarPrepareAggregateLayouts(state, fieldType);
+		// An optional field's inline payload storage is described first as well.
+		SemanticTypeId payloadStorage = scalarOptionalPayloadStorage(state, fieldType,
+			field.getSymbol());
+		if (!payloadStorage.isNone() && payloadStorage != type)
+			scalarPrepareAggregateLayouts(state, payloadStorage);
 	}
 }
 
@@ -343,9 +348,16 @@ bool scalarAppendAggregateFields(ScalarLoweringState* state, LoweringAggregateId
 			SemanticTypeId flagType = scalarCompanionType(state, fieldType);
 			SemanticTypeLayout payloadLayout = getSemanticTypeLayout(state.types, payloadType,
 				state.target);
+			// An inline payload's field is typed as that storage, so it is copied whole.
+			SemanticTypeId payloadStorage = scalarOptionalPayloadStorage(state, fieldType,
+				field.getSymbol());
+			if (state.failed)
+				return false;
+			SemanticTypeId payloadFieldType = payloadStorage.isNone() ? fieldType
+				: payloadStorage;
 			LoweringScalarType flagScalar = default;
 			if (!payloadLayout.available() || !scalarClassifyType(state, flagType, out flagScalar)
-				|| (uint)state.builder.appendField(aggregate, field.getSymbol(), fieldType,
+				|| (uint)state.builder.appendField(aggregate, field.getSymbol(), payloadFieldType,
 					scalar, virtualShift + fieldLayout.byteOffset, payloadLayout.byteSize,
 					payloadLayout.byteAlignment, payloadLayout.byteSize) == 0
 				|| (uint)state.builder.appendField(aggregate, field.getSymbol(), flagType,
@@ -1509,14 +1521,16 @@ void lowerScalarBody(ScalarBodyState* state)
 			return;
 		}
 		uint ordinal = local.isParameter() ? parameterOrdinal++ : localIndex;
-		// A local optional with a by-value struct payload owns that payload's inline storage.
+		// A local optional with an inline payload owns that payload's storage.
 		SemanticTypeId storedType = localType;
-		if (!local.isParameter() && scalarIsOptional(state.shared, localType))
+		if (!local.isParameter())
 		{
-			SemanticTypeId payload = state.shared.types.getType(
-				scalarUnqualifiedType(state.shared, localType)).relatedType;
-			if (scalarHasInlineStorage(state.shared, payload))
-				storedType = payload;
+			SemanticTypeId payloadStorage = scalarOptionalPayloadStorage(state.shared, localType,
+				state.executable.getOwnerSymbol());
+			if (state.shared.failed)
+				return;
+			if (!payloadStorage.isNone())
+				storedType = payloadStorage;
 		}
 		state.locals[localIndex] = state.shared.builder.appendLocal(state.body, storedType, scalar,
 			(SymbolId)0, category, origin, ordinal);
@@ -3394,6 +3408,26 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 		if (!scalarExpandedErasedStorage(state.shared, defaultType).isNone())
 			defaultType = state.shared.types.getType(scalarUnqualifiedType(state.shared,
 				defaultType)).relatedType;
+		// An inline payload is zeroed in its own storage, whose address is the payload.
+		SemanticTypeId payloadStorage = scalarOptionalPayloadStorage(state.shared, defaultType,
+			state.executable.getOwnerSymbol());
+		if (state.shared.failed)
+			return (LoweringValueId)0;
+		if (!payloadStorage.isNone())
+		{
+			LoweringLocalId local = scalarAppendStorageTemporary(state, payloadStorage, origin);
+			if ((uint)local == 0 || state.shared.failed)
+				return (LoweringValueId)0;
+			scalarZeroStorageTemporary(state, block, origin, local, payloadStorage);
+			LoweringOperandId storage = state.shared.builder.appendOperand(
+				LoweringOperandKind.LOCAL, (uint)local);
+			LoweringValueId payload = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD,
+				payloadStorage, LoweringValueCategory.LOCAL, origin, storage, 1);
+			LoweringValueId absent = scalarEmitUnmappedValue(state, block,
+				LoweringOpcode.CONSTANT, state.shared.types.getPrimitive(SemanticPrimitiveKind.BOOL),
+				LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0);
+			return scalarSetOptionalComponents(state, index, payload, absent);
+		}
 		LoweringValueId result = scalarEmitValue(state, block, LoweringOpcode.CONSTANT,
 			LoweringOperationKind.NONE, defaultType, LoweringValueCategory.DEFAULT_VALUE,
 			origin, (LoweringOperandId)0, 0, index);
@@ -3655,6 +3689,33 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 					return (LoweringValueId)0;
 				return scalarLoadErasedComponents(state, pointer, erasedPointee, block, origin,
 					index);
+			}
+		}
+		if (value.getKind() == SemanticExecutableValueKind.DEREFERENCE
+			&& scalarIsOptional(state.shared, scalarBodyType(state, value.getType())))
+		{
+			// An optional's inline payload is the storage its first pointer addresses.
+			SemanticTypeId payloadStorage = scalarOptionalPayloadStorage(state.shared,
+				scalarBodyType(state, value.getType()), state.executable.getOwnerSymbol());
+			if (state.shared.failed)
+				return (LoweringValueId)0;
+			if (!payloadStorage.isNone())
+			{
+				SemanticExecutableValueId pointerId = scalarFirstSemanticOperand(state.executable,
+					value.getId());
+				LoweringValueId payload = scalarLowerValue(state, pointerId, block);
+				LoweringValueId flagPointer = scalarCompanionValue(state, pointerId, block);
+				if ((uint)payload == 0 || (uint)flagPointer == 0 || state.shared.failed)
+				{
+					scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+					return (LoweringValueId)0;
+				}
+				LoweringOperandId flagOperand = state.shared.builder.appendOperand(
+					LoweringOperandKind.VALUE, (uint)flagPointer);
+				LoweringValueId flag = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD,
+					state.shared.types.getPrimitive(SemanticPrimitiveKind.BOOL),
+					LoweringValueCategory.LVALUE, origin, flagOperand, 1);
+				return scalarSetOptionalComponents(state, index, payload, flag);
 			}
 		}
 		// An erased generic value or by-value struct travels as its address, so
@@ -4136,10 +4197,29 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 				state.companions[index] = erasedCompanion;
 				return assigned;
 			}
-			LoweringOperandId pointerOperand = state.shared.builder.appendOperand(
-				LoweringOperandKind.VALUE, (uint)pointer);
-			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)assigned);
-			scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, pointerOperand, 2);
+			SemanticTypeId pointeePayload = scalarOptionalPayloadStorage(state.shared, storedType,
+				state.executable.getOwnerSymbol());
+			if (state.shared.failed)
+				return (LoweringValueId)0;
+			if (!pointeePayload.isNone())
+			{
+				// An inline payload is copied into the storage the pointer addresses.
+				LoweringValueId payloadSize = scalarStorageSizeValue(state, pointeePayload, block,
+					origin);
+				if ((uint)pointer == 0 || (uint)assigned == 0 || (uint)payloadSize == 0)
+				{
+					scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+					return (LoweringValueId)0;
+				}
+				scalarEmitDynamicCopy(state, block, origin, pointer, assigned, payloadSize);
+			}
+			else
+			{
+				LoweringOperandId pointerOperand = state.shared.builder.appendOperand(
+					LoweringOperandKind.VALUE, (uint)pointer);
+				state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)assigned);
+				scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, pointerOperand, 2);
+			}
 			if (scalarHasCompanion(state.shared, storedType))
 			{
 				// The pointee's other components are stored through the companion pointer.
@@ -4405,9 +4485,18 @@ LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecutableValue
 					LoweringOperationKind.NONE, value.getType(), LoweringValueCategory.ADDRESS,
 					origin, first, operandCount + 1, index);
 			LoweringFieldDescriptor fieldDescriptor = state.shared.builder.getField((uint)field - 1);
-			LoweringValueId loaded = scalarEmitUnmappedValue(state, block,
-				LoweringOpcode.FIELD_LOAD, fieldDescriptor.getType(), LoweringValueCategory.FIELD,
-				origin, first, operandCount + 1);
+			// An optional's inline payload is read as the address of the storage holding it.
+			bool inlinePayload = scalarIsOptional(state.shared, value.getType())
+				&& scalarIsInlineComponentStorage(state.shared, fieldDescriptor.getType());
+			LoweringOpcode opcode = LoweringOpcode.FIELD_LOAD;
+			LoweringValueCategory category = LoweringValueCategory.FIELD;
+			if (inlinePayload)
+			{
+				opcode = LoweringOpcode.ADDRESS_OF;
+				category = LoweringValueCategory.ADDRESS;
+			}
+			LoweringValueId loaded = scalarEmitUnmappedValue(state, block, opcode,
+				fieldDescriptor.getType(), category, origin, first, operandCount + 1);
 			if ((uint)loaded == 0 || state.shared.failed)
 				return (LoweringValueId)0;
 			LoweringValueId result = scalarConvertUnmappedValue(state, block, origin,
@@ -5184,17 +5273,106 @@ LoweringValueId scalarLowerOptionalWrap(
 	LoweringOriginId origin,
 	uint semanticIndex)
 {
-	SemanticTypeId type = scalarUnqualifiedType(state.shared,
-		scalarBodyType(state, value.getType()));
-	LoweringValueId source = scalarFirstValueOperand(state, value, block);
-	LoweringValueId payload = scalarConvertUnmappedValue(state, block, origin, source,
-		state.shared.types.getType(type).relatedType);
+	SemanticExecutableValueId operand = scalarFirstSemanticOperand(state.executable, value.getId());
+	SemanticTypeId sourceType = scalarBodyType(state,
+		state.executable.getValue((uint)operand - 1).getType());
+	LoweringValueId source = scalarLowerValue(state, operand, block);
+	LoweringValueId sourceCompanion = scalarHasCompanion(state.shared, sourceType)
+		? scalarCompanionValue(state, operand, block) : (LoweringValueId)0;
+	LoweringValueId payload = (LoweringValueId)0;
+	LoweringValueId specified = (LoweringValueId)0;
+	if ((uint)source == 0 || state.shared.failed
+		|| !scalarConvertComponents(state, block, origin, sourceType, source, sourceCompanion,
+			scalarBodyType(state, value.getType()), out payload, out specified))
+		return (LoweringValueId)0;
+	return scalarSetOptionalComponents(state, semanticIndex, payload, specified);
+}
+
+/// Returns how many optional layers [type] has.
+uint scalarOptionalDepth(ScalarLoweringState* state, SemanticTypeId type)
+{
+	uint depth = 0;
+	for (SemanticTypeId current = scalarUnqualifiedType(state, type);
+		depth < 16 && scalarIsOptional(state, current); depth++)
+		current = scalarUnqualifiedType(state, state.types.getType(current).relatedType);
+	return depth;
+}
+
+/// Converts the value [primary] and [companion] of [sourceType] to [targetType]. Each optional
+/// layer that [targetType] adds wraps the converted value as a present payload, one layer at
+/// a time; an optional of the same depth converts its payload and keeps its specified bit.
+bool scalarConvertComponents(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, SemanticTypeId sourceType, LoweringValueId primary,
+	LoweringValueId companion, SemanticTypeId targetType, out LoweringValueId resultPrimary,
+	out LoweringValueId resultCompanion)
+{
+	resultPrimary = (LoweringValueId)0;
+	resultCompanion = (LoweringValueId)0;
+	uint sourceDepth = scalarOptionalDepth(state.shared, sourceType);
+	uint targetDepth = scalarOptionalDepth(state.shared, targetType);
+	if (targetDepth == 0 || sourceDepth > targetDepth)
+	{
+		resultPrimary = scalarConvertUnmappedValue(state, block, origin, primary, targetType);
+		resultCompanion = companion;
+		return (uint)resultPrimary != 0 && !state.shared.failed;
+	}
+	SemanticTypeId target = scalarUnqualifiedType(state.shared, targetType);
+	SemanticTypeId targetPayload = state.shared.types.getType(target).relatedType;
+	bool packed = scalarOptionalPayloadIsPacked(state.shared, target);
+	if (sourceDepth == targetDepth)
+	{
+		SemanticTypeId sourcePayload = state.shared.types.getType(
+			scalarUnqualifiedType(state.shared, sourceType)).relatedType;
+		resultCompanion = companion;
+		if (!packed)
+		{
+			resultPrimary = scalarConvertUnmappedValue(state, block, origin, primary,
+				targetPayload);
+			return (uint)resultPrimary != 0 && !state.shared.failed;
+		}
+		// A packed payload is shared storage; only a representation-identical one converts.
+		if (scalarUnqualifiedType(state.shared, sourcePayload)
+			!= scalarUnqualifiedType(state.shared, targetPayload))
+		{
+			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+				scalarOriginLocation(state, origin), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+			return false;
+		}
+		resultPrimary = primary;
+		return true;
+	}
+	LoweringValueId payload = (LoweringValueId)0;
+	LoweringValueId payloadCompanion = (LoweringValueId)0;
+	if (!scalarConvertComponents(state, block, origin, sourceType, primary, companion,
+		targetPayload, out payload, out payloadCompanion))
+		return false;
+	if (packed)
+	{
+		SemanticTypeId storage = scalarOptionalPayloadStorage(state.shared, target,
+			state.executable.getOwnerSymbol());
+		if (storage.isNone() || state.shared.failed)
+			return false;
+		payload = scalarPackErasedComponents(state, payload, payloadCompanion, storage, block,
+			origin);
+		if ((uint)payload == 0)
+			return false;
+	}
 	LoweringOperandId trueOperand = state.shared.builder.appendOperand(
 		LoweringOperandKind.BOOLEAN, 0, 1);
-	LoweringValueId specified = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+	resultCompanion = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
 		state.shared.types.getPrimitive(SemanticPrimitiveKind.BOOL),
 		LoweringValueCategory.SCALAR, origin, trueOperand, 1);
-	return scalarSetOptionalComponents(state, semanticIndex, payload, specified);
+	resultPrimary = payload;
+	return (uint)resultCompanion != 0 && !state.shared.failed;
+}
+
+/// Returns the source location of [origin], or the owning signature's location.
+SourceLocation scalarOriginLocation(ScalarBodyState* state, LoweringOriginId origin)
+{
+	SourceLocation location = (uint)origin == 0 ? default
+		: state.shared.builder.getOrigin((uint)origin - 1).getLocation();
+	return (uint)location.document != 0 ? location
+		: scalarSignatureLocation(state.shared.signatures, state.executable.getOwner());
 }
 
 /// Lowers a conversion from one optional to another: the payload converts and the specified
@@ -5206,14 +5384,17 @@ LoweringValueId scalarLowerOptionalConversion(
 	LoweringOriginId origin,
 	uint semanticIndex)
 {
-	SemanticTypeId type = scalarUnqualifiedType(state.shared,
-		scalarBodyType(state, value.getType()));
 	SemanticExecutableValueId operand = scalarFirstSemanticOperand(state.executable, value.getId());
 	LoweringValueId source = scalarLowerValue(state, operand, block);
 	LoweringValueId specified = scalarCompanionValue(state, operand, block);
-	LoweringValueId payload = scalarConvertUnmappedValue(state, block, origin, source,
-		state.shared.types.getType(type).relatedType);
-	return scalarSetOptionalComponents(state, semanticIndex, payload, specified);
+	LoweringValueId payload = (LoweringValueId)0;
+	LoweringValueId resultSpecified = (LoweringValueId)0;
+	if ((uint)source == 0 || (uint)specified == 0 || state.shared.failed
+		|| !scalarConvertComponents(state, block, origin, scalarBodyType(state,
+			state.executable.getValue((uint)operand - 1).getType()), source, specified,
+			scalarBodyType(state, value.getType()), out payload, out resultSpecified))
+		return (LoweringValueId)0;
+	return scalarSetOptionalComponents(state, semanticIndex, payload, resultSpecified);
 }
 
 /// Lowers a read of an optional's specified bit or payload, which are its two components.
@@ -5233,6 +5414,18 @@ LoweringValueId scalarLowerOptionalComponent(
 		return (LoweringValueId)0;
 	}
 	LoweringValueId payload = scalarLowerValue(state, operand, block);
+	SemanticTypeId optionalType = scalarBodyType(state,
+		state.executable.getValue((uint)operand - 1).getType());
+	if (value.getKind() == SemanticExecutableValueKind.OPTIONAL_VALUE
+		&& scalarOptionalPayloadIsPacked(state.shared, optionalType))
+	{
+		// A packed payload is read back out of its storage as its own components.
+		SemanticTypeId storage = scalarOptionalPayloadStorage(state.shared, optionalType,
+			state.executable.getOwnerSymbol());
+		if ((uint)payload == 0 || storage.isNone() || state.shared.failed)
+			return (LoweringValueId)0;
+		return scalarLoadErasedComponents(state, payload, storage, block, origin, semanticIndex);
+	}
 	LoweringValueId component = value.getKind() == SemanticExecutableValueKind.OPTIONAL_SPECIFIED
 		? scalarCompanionValue(state, operand, block) : payload;
 	if ((uint)component == 0 || state.shared.failed)
@@ -6683,6 +6876,21 @@ void scalarEmitDynamicCopy(ScalarBodyState* state, LoweringBlockId block,
 	scalarEmitVoid(state, block, LoweringOpcode.COPY, origin, first, 3);
 }
 
+/// Returns the byte size of the inline [storage] as a `nuint` constant, or the none value.
+LoweringValueId scalarStorageSizeValue(ScalarBodyState* state, SemanticTypeId storage,
+	LoweringBlockId block, LoweringOriginId origin)
+{
+	SemanticTypeLayout layout = getSemanticTypeLayout(state.shared.types, storage,
+		state.shared.target);
+	if (!layout.available())
+		return (LoweringValueId)0;
+	LoweringOperandId operand = state.shared.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, layout.byteSize);
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+		state.shared.types.getPrimitive(SemanticPrimitiveKind.NUINT),
+		LoweringValueCategory.CAPABILITY, origin, operand, 1);
+}
+
 /// Reports whether an erased value of [type] may be copied by its runtime size,
 /// failing at [location] with the cause when it may not: `T: any` is never
 /// copyable, and a copyable `T` still needs its `sizeof(T)` capability.
@@ -7136,10 +7344,13 @@ LoweringFieldId scalarCompanionField(ScalarLoweringState* state,
 		return (LoweringFieldId)0;
 	LoweringFieldDescriptor pointer = state.builder.getField((uint)pointerField - 1);
 	LoweringFieldDescriptor length = state.builder.getField((uint)pointerField);
+	// An optional field's inline payload is typed as its storage; its companion is the flag.
+	SemanticTypeId companionType = scalarIsInlineComponentStorage(state, pointer.getType())
+		? state.types.getPrimitive(SemanticPrimitiveKind.BOOL)
+		: scalarCompanionType(state, pointer.getType());
 	return length.getAggregate() == pointer.getAggregate()
 		&& length.getSymbol() == pointer.getSymbol()
-		&& length.getType() == scalarCompanionType(state, pointer.getType()) ? length.getId()
-		: (LoweringFieldId)0;
+		&& length.getType() == companionType ? length.getId() : (LoweringFieldId)0;
 }
 
 LoweringValueId scalarCompanionValue(ScalarBodyState* state,
@@ -8476,6 +8687,45 @@ SemanticTypeId scalarPrepareReceiverContext(ScalarLoweringState* state,
 	return scalarPrepareErasedStorage(state, contextType.type, provenance);
 }
 
+/// Returns the inline storage that holds the payload of the optional [type] in place, or the
+/// none type when the payload is a scalar or [type] is not an optional.
+/// @remarks A by-value struct or callable payload is its own storage. An array or optional
+/// payload is held as one `void<P>` object of its components, so an optional's payload is
+/// always one value: the address of that storage.
+SemanticTypeId scalarOptionalPayloadStorage(ScalarLoweringState* state, SemanticTypeId type,
+	SymbolId provenance)
+{
+	if (!scalarIsOptional(state, type))
+		return (SemanticTypeId)0;
+	SemanticTypeId payload = scalarUnqualifiedType(state,
+		state.types.getType(scalarUnqualifiedType(state, type)).relatedType);
+	if (scalarHasInlineStorage(state, payload))
+		return payload;
+	if (scalarIsContextCallable(state, payload))
+		return scalarPrepareCallableCarrier(state, payload, provenance) ? payload
+			: (SemanticTypeId)0;
+	if (scalarIsOrdinaryArray(state, payload) || scalarIsOptional(state, payload))
+		return scalarPrepareReceiverContext(state, payload, provenance);
+	return (SemanticTypeId)0;
+}
+
+/// Reports whether [type] is inline storage that a value carries as its address: a by-value
+/// struct, a callable carrier or a `void<P>` object of components.
+bool scalarIsInlineComponentStorage(ScalarLoweringState* state, SemanticTypeId type) =>
+	scalarHasInlineStorage(state, type) || scalarIsContextCallable(state, type)
+		|| !scalarExpandedErasedStorage(state, type).isNone();
+
+/// Reports whether the payload of the optional [type] is an array or optional held in a
+/// `void<P>` object, so its components are packed into and unpacked from that storage.
+bool scalarOptionalPayloadIsPacked(ScalarLoweringState* state, SemanticTypeId type)
+{
+	if (!scalarIsOptional(state, type))
+		return false;
+	SemanticTypeId payload = scalarUnqualifiedType(state,
+		state.types.getType(scalarUnqualifiedType(state, type)).relatedType);
+	return scalarIsOrdinaryArray(state, payload) || scalarIsOptional(state, payload);
+}
+
 /// Returns the erased storage type [type] names when it holds an expanded array or optional,
 /// and the none type otherwise.
 /// @remarks Such storage is one object of component fields. Erased storage of any other
@@ -8538,16 +8788,37 @@ SemanticTypeId scalarPrepareErasedStorage(ScalarLoweringState* state,
 			LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
 		return (SemanticTypeId)0;
 	}
+	// An optional's inline payload is held in place, so its first field is that storage.
+	SemanticTypeId payloadType = receiverType;
 	uint payloadSize = scalarComponentByteSize(state, payload);
+	uint payloadAlignment = payloadSize;
+	SemanticTypeId payloadStorage = scalarOptionalPayloadStorage(state, receiverType,
+		provenance);
+	if (state.failed)
+		return (SemanticTypeId)0;
+	if (!payloadStorage.isNone())
+	{
+		SemanticTypeLayout payloadLayout = getSemanticTypeLayout(state.types, payloadStorage,
+			state.target);
+		if (!payloadLayout.available())
+		{
+			scalarFail(state, UNSUPPORTED_OPERATION, (SemanticSignatureId)0, default,
+				LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+			return (SemanticTypeId)0;
+		}
+		payloadType = payloadStorage;
+		payloadSize = (uint)payloadLayout.byteSize;
+		payloadAlignment = payloadLayout.byteAlignment;
+	}
 	uint companionSize = scalarComponentByteSize(state, companion);
-	uint alignment = payloadSize > companionSize ? payloadSize : companionSize;
+	uint alignment = payloadAlignment > companionSize ? payloadAlignment : companionSize;
 	ulong companionOffset = scalarAlignOffset(payloadSize, companionSize);
 	ulong byteSize = scalarAlignOffset(companionOffset + companionSize, alignment);
 	LoweringAggregateId aggregate = state.builder.appendAggregate(contextType.type, provenance,
 		byteSize, alignment);
 	if ((uint)aggregate == 0
-		|| (uint)state.builder.appendField(aggregate, provenance, receiverType, payload, 0,
-			payloadSize, payloadSize, payloadSize) == 0
+		|| (uint)state.builder.appendField(aggregate, provenance, payloadType, payload, 0,
+			payloadSize, payloadAlignment, payloadSize) == 0
 		|| (uint)state.builder.appendField(aggregate, provenance, companionType, companion,
 			companionOffset, companionSize, companionSize, companionSize) == 0
 		|| (uint)state.builder.appendStorage(contextType.type, LoweringStorageKind.VALUE,
@@ -8591,12 +8862,20 @@ LoweringValueId scalarLoadErasedComponents(ScalarBodyState* state, LoweringValue
 	for (uint component = 0; component < 2; component++)
 	{
 		LoweringFieldId field = (LoweringFieldId)(shape.getFirstField() + component);
+		SemanticTypeId fieldType = state.shared.builder.getField((uint)field - 1).getType();
 		LoweringOperandId first = state.shared.builder.appendOperand(
 			LoweringOperandKind.VALUE, (uint)address);
 		state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
-		LoweringValueId loaded = scalarEmitUnmappedValue(state, block, LoweringOpcode.FIELD_LOAD,
-			state.shared.builder.getField((uint)field - 1).getType(), LoweringValueCategory.FIELD,
-			origin, first, 2);
+		// An inline payload is read as the address of the field that holds it.
+		LoweringOpcode opcode = LoweringOpcode.FIELD_LOAD;
+		LoweringValueCategory category = LoweringValueCategory.FIELD;
+		if (component == 0 && scalarIsInlineComponentStorage(state.shared, fieldType))
+		{
+			opcode = LoweringOpcode.ADDRESS_OF;
+			category = LoweringValueCategory.ADDRESS;
+		}
+		LoweringValueId loaded = scalarEmitUnmappedValue(state, block, opcode, fieldType,
+			category, origin, first, 2);
 		if ((uint)loaded == 0 || state.shared.failed)
 			return (LoweringValueId)0;
 		if (component == 0)
@@ -8636,6 +8915,24 @@ bool scalarStoreErasedComponents(ScalarBodyState* state, LoweringValueId address
 			return false;
 	}
 	return true;
+}
+
+/// Packs the components of a `V` into a compiler-created local of the erased [storage] and
+/// returns that local's address, which carries the value as one component.
+LoweringValueId scalarPackErasedComponents(ScalarBodyState* state, LoweringValueId primary,
+	LoweringValueId companion, SemanticTypeId storage, LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	LoweringLocalId local = scalarAppendStorageTemporary(state, storage, origin);
+	if ((uint)local == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)local);
+	LoweringValueId address = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD, storage,
+		LoweringValueCategory.LOCAL, origin, operand, 1);
+	if (!scalarStoreErasedComponents(state, address, storage, primary, companion, block, origin))
+		return (LoweringValueId)0;
+	return address;
 }
 
 /// Reports whether [method] can be reached through a receiver adapter: its receiver is
@@ -9143,6 +9440,15 @@ bool scalarClassifyType(ScalarLoweringState* state, SemanticTypeId type,
 	// Its storage descriptor still records the erased `void<T?>` shape.
 	if (semantic.getKind() == SemanticTypeKind.OPTIONAL)
 	{
+		// A callable, array or optional payload is held inline and travels as its address.
+		SemanticTypeId payloadType = scalarUnqualifiedType(state, semantic.relatedType);
+		if (scalarIsContextCallable(state, payloadType)
+			|| scalarIsOrdinaryArray(state, payloadType) || scalarIsOptional(state, payloadType))
+		{
+			result = scalarTargetPointer(state, LoweringScalarKind.POINTER);
+			scalarPrepareAggregateLayouts(state, type);
+			return !state.failed;
+		}
 		if (!(scalarIsScalarOutType(state, semantic.relatedType)
 				|| state.types.getType(semantic.relatedType).getKind() == SemanticTypeKind.STRUCT)
 			|| scalarIsContextCallable(state, semantic.relatedType)
