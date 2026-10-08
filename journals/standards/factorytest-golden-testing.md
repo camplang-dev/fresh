@@ -302,8 +302,10 @@ The suite's 24 `goldens/<numbered-group>/` directories use the permanent
 `##-#-##-lowerCamelCase` IDs in its Checklist, not the old lane prefixes.
 Each group has one parent `@test` and discovers immediate active/skipped roots
 only. A root is `.camp`, `.skip.camp`, `.campbuild`, or `.skip.campbuild`;
-same-stem project helper `.camp` files are supplied to the closed build
-universe but are not children. Malformed or duplicate IDs/stems, simultaneous
+same-stem project helper `.camp` and `.campbuild` files are supplied to the
+closed build universe but are not children. Every helper build must be reachable
+through normal project references from the one root. Helpers are ordered by
+logical path; the input bound remains one root plus 64 helpers. Malformed or duplicate IDs/stems, simultaneous
 active/skipped forms, orphan expectations/helpers, and ambiguous standalone
 and project roots fail discovery. Skips do not open source or require expected
 files. Expected/actual naming and the no-blind-blessing lifecycle stay as
@@ -315,8 +317,9 @@ all four modes. An active project root starts with a normal build-file comment
 arguments to select explicitly named same-stem local sources. The harness
 supplies only its own root and local helper text in memory, never host-file
 fallback; production build collection resolves arguments and source selection.
-Project token/CST projection is not supported. Target and configuration
-selection belong in ordinary build arguments, not old `// Golden ...` controls.
+Project token/CST projection is not supported. Language roots and helper builds
+cannot select a target or variant. Configuration flags use ordinary build
+arguments, not old `// Golden ...` controls.
 The suite uses the shared service's token/CST projection, compilation,
 diagnostics and execution APIs; no second syntax library is linked into it.
 Warnings precede a fixed `OUTPUT` line and normal output in one transcript.

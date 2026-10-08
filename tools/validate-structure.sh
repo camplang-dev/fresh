@@ -192,9 +192,17 @@ if [ -d "$golden_dir" ]; then
 	fi
 	while IFS= read -r build_path; do
 		build_name="${build_path##*/}"
-		if [[ "$build_name" =~ ^[0-9]{2}-[0-9]-[0-9]{2}-[a-z][A-Za-z0-9]*-[a-z][A-Za-z0-9]*\.campbuild$ ]]; then
-			echo "STRUCT115 multiple-build-roots-for-golden $build_name" >&2
-			exit 1
+		if [[ "$build_name" =~ ^([0-9]{2}-[0-9]-[0-9]{2}-[a-z][A-Za-z0-9]*)-[a-z][A-Za-z0-9]*\.campbuild$ ]]; then
+			root_stem="${BASH_REMATCH[1]}"
+			family_dir="$(dirname "$build_path")"
+			# The harness checks root reachability in its closed build graph. Here
+			# require the one root and an explicit same-family helper reference.
+			if [ ! -f "$family_dir/$root_stem.campbuild" ] \
+				|| ! rg -q -- "^[[:space:]]*--project-reference[[:space:]]+(\\./)?${build_name//./\\.}(:static|:shared)?[[:space:]]*$" \
+					"$family_dir/$root_stem"*.campbuild; then
+				echo "STRUCT115 orphan-build-helper-for-golden $build_name" >&2
+				exit 1
+			fi
 		fi
 	done < <(rg --files --glob '*.campbuild' "$golden_dir")
 	# Existing generic transcripts are grandfathered only until their own

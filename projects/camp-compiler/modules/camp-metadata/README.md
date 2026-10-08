@@ -11,6 +11,12 @@ declaration key, and streams a Camp-oriented JSON projection only when asked.
 Compiler-created declarations that Camp can name are emitted as ordinary
 declaration rows with explicit origin, addressability, reconstruction, and
 collision contracts; readers never infer those contracts from generated names.
+The canonical image retains erased annotations. `projectCampMetadataType` and
+`projectCampMetadataCallable` derive viewer-specific contracts without changing
+that image; inaccessible annotations yield opaque pointer/storage components.
+Callable projections place erased-result storage before supplied capabilities.
+API schema 1.2 preserves callable `in`/`out` component modes, and rejects those
+roles if an image claims an older schema.
 Normalized availability predicate rows are preserved by the standalone
 dependency-interface emitter as well as source projection, so compiled
 consumers evaluate the same configuration surface as source consumers.

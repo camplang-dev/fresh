@@ -14,6 +14,20 @@ reconstruction contracts. Table IDs `0x1001` through `0x1013` belong to
 `camp.wir-map`. Row IDs are physical one-based WIR metadata references only and
 must not be persisted as Camp declaration identity.
 
+Version 1.2 adds `CALLABLE_IN_PARAMETER` (3) and `CALLABLE_OUT_PARAMETER` (4)
+to `type_component.role`, retaining ordinary callable parameters at 2. These
+roles are valid only on callable types and require a producer schema of at
+least 1.2. The physical table layout is unchanged. Compatible future minor
+versions remain readable when their known contracts validate.
+
+Erased annotations remain in the canonical type closure and WIR mappings.
+Viewer queries derive public boundary components; inaccessible annotations do
+not become private declaration identities in those components. Pointer depth,
+pointee constness, array lengths and reference modes remain part of the
+contract. An erased optional result returns a specified bit and receives a
+writable payload pointer after source arguments and before supplied slots.
+Package callable queries use the same projection as metadata queries.
+
 ## Compatibility
 
 A major version change is required to remove a table or column, reuse a numeric

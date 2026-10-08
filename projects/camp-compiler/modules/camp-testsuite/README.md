@@ -53,3 +53,9 @@ Run its tests from the beta repository root with:
 ```sh
 ../dev/bin/campc test projects/camp-compiler/modules/camp-testsuite/camp-testsuite.campbuild
 ```
+
+A project golden may supply same-stem `.camp` and `.campbuild` helpers. Helper
+builds must be reachable through ordinary project references from the single
+golden root; they do not become additional test children. The harness sorts
+helpers and supplies a bounded in-memory input graph with no filesystem
+fallback. Target and variant selection is forbidden in both roots and helpers.

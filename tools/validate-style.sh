@@ -11,9 +11,8 @@ fi
 
 status=0
 
-# tests/assets/*.camp holds factorytest golden fixture sources, not maintained
-# beta Camp source; the golden testing standard, not this style guide, governs
-# their names and shape (factorytest-golden-testing.md).
+# Factorytest fixture sources use the golden testing standard's names and
+# shape (factorytest-golden-testing.md), rather than maintained-source names.
 while IFS= read -r -d '' source_file; do
 
 	base_name="$(basename "$source_file")"
@@ -53,6 +52,7 @@ done < <(find "$input_root" -type f -name '*.camp' \
 	-not -path '*/cache/*' \
 	-not -path '*/pub/*' \
 	-not -path '*/tmp/*' \
+	-not -path '*/modules/camp-testsuite/goldens/*' \
 	-not -path '*/tests/assets/*' -print0 | sort -z)
 
 exit "$status"
