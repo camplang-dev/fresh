@@ -1,0 +1,369 @@
+namespace Camp;
+
+/// Counts independently addressable pointer leaves; other values retain their local shape.
+internal uint scalarPointerLeafCount(ScalarLoweringState* state, SemanticTypeId type) =>
+	scalarIsExpandedPointer(state, type)
+		? semanticExpandedLeafCount(state.types, type, state.target) : 1;
+
+/// Recovers a tracked pointer's middle leaves when an erased-storage operation has its
+/// lowered primary value. Source identities remain in the executable graph.
+internal LoweringValueId scalarPointerLeafFromPrimary(ScalarBodyState* state, LoweringValueId primary,
+	uint leaf, LoweringBlockId block)
+{
+	for (uint index = 0; index < state.values.length; index++)
+		if (state.values[index] == primary
+			&& scalarPointerLeafCount(state.shared, state.executable.getValue(index).getType()) > leaf)
+			return scalarPointerLeafValue(state, (SemanticExecutableValueId)(index + 1), leaf, block);
+	scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+	return (LoweringValueId)0;
+}
+
+/// Reads or addresses a leaf of one inline payload object. Recursion stays within that
+/// object's declared fields and never assumes adjacency between ordinary component locals.
+internal LoweringValueId scalarInlineLeaf(ScalarBodyState* state, SemanticTypeId type,
+	LoweringValueId storage, uint leaf, bool addressOf, LoweringBlockId block,
+	LoweringOriginId origin, uint depth = 0)
+{
+	if (depth >= 16 || (uint)storage == 0) return (LoweringValueId)0;
+	type = scalarUnqualifiedType(state.shared, type);
+	uint count = semanticExpandedLeafCount(state.shared.types, type, state.shared.target);
+	if (count == 1)
+	{
+		if (addressOf || scalarIsInlineComponentStorage(state.shared, type)) return storage;
+		return scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD, type,
+			LoweringValueCategory.LVALUE, origin, state.shared.builder.appendOperand(
+				LoweringOperandKind.VALUE, (uint)storage), 1);
+	}
+	SemanticTypeId objectType = scalarIsContextCallable(state.shared, type) ? type
+		: scalarPrepareReceiverContext(state.shared, type, state.executable.getOwnerSymbol());
+	LoweringAggregateId aggregate = scalarIsContextCallable(state.shared, type)
+		? scalarCallableAggregate(state.shared, type) : scalarMaterializedAggregate(state.shared, objectType);
+	if ((uint)aggregate == 0 || leaf >= count) return (LoweringValueId)0;
+	LoweringAggregateDescriptor shape = state.shared.builder.getAggregate((uint)aggregate - 1);
+	uint component = leaf;
+	bool nested = scalarIsOptional(state.shared, type) && leaf + 1 < count && count > 2;
+	if (scalarIsOptional(state.shared, type)) component = leaf + 1 == count ? 1 : 0;
+	LoweringFieldId field = (LoweringFieldId)(shape.getFirstField() + component);
+	SemanticTypeId fieldType = state.shared.builder.getField((uint)field - 1).getType();
+	bool inlineField = !scalarIsContextCallable(state.shared, type)
+		&& scalarIsInlineComponentStorage(state.shared, fieldType);
+	LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)storage);
+	state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
+	LoweringValueId result = scalarEmitUnmappedValue(state, block,
+		(addressOf || nested || inlineField
+			? LoweringOpcode.ADDRESS_OF : LoweringOpcode.FIELD_LOAD), fieldType,
+		(addressOf || nested ? LoweringValueCategory.ADDRESS : LoweringValueCategory.FIELD), origin, operand, 2);
+	return nested ? scalarInlineLeaf(state, state.shared.types.getType(type).relatedType,
+		result, leaf, addressOf, block, origin, depth + 1) : result;
+}
+
+/// Resolves a distributive pointer leaf, retaining its independent address at every depth.
+internal LoweringValueId scalarPointerLeafValue(ScalarBodyState* state, SemanticExecutableValueId id,
+	uint leaf, LoweringBlockId block)
+{
+	if (id.isNone() || (uint)id > state.executable.getValueCount()) return (LoweringValueId)0;
+	uint index = (uint)id - 1;
+	SemanticExecutableValueDescriptor source = state.executable.getValue(index);
+	SemanticTypeId type = scalarBodyType(state, source.getType());
+	uint count = scalarPointerLeafCount(state.shared, type);
+	LoweringValueId primary = scalarLowerValue(state, id, block);
+	if (leaf == 0) return primary;
+	if (leaf + 1 == count) return scalarCompanionValue(state, id, block);
+	if (leaf >= count || count > 32 || state.shared.failed) return (LoweringValueId)0;
+	LoweringValueId cached = state.pointerValues[index * 32 + leaf];
+	if ((uint)cached != 0) return cached;
+	LoweringOriginId origin = scalarOrigin(state, source.getSyntax(), source.getLocation(), state.executable.getOwnerSymbol());
+	SemanticTypeId leafType = semanticExpandedLeafType(state.shared.types, type, leaf, state.shared.target);
+	if (source.getKind() == SemanticExecutableValueKind.LOAD)
+	{
+		LoweringLocalId local = state.pointerLocals[((uint)source.getLocal() - 1) * 32 + leaf];
+		if ((uint)local != 0)
+			cached = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD, leafType,
+				LoweringValueCategory.LOCAL, origin, state.shared.builder.appendOperand(
+					LoweringOperandKind.LOCAL, (uint)local), 1);
+	}
+	else if (source.getKind() == SemanticExecutableValueKind.FIELD_ACCESS
+		&& !scalarIsStaticField(state.shared, source.getReferencedSymbol()))
+	{
+		LoweringFieldId field = scalarFieldForOwner(state.shared, source.getReferencedSymbol(), scalarReceiverAggregateType(state, source));
+		LoweringValueId receiver = scalarFirstValueOperand(state, source, block);
+		LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)receiver);
+		state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field + leaf);
+		cached = scalarEmitUnmappedValue(state, block, LoweringOpcode.FIELD_LOAD, leafType,
+			LoweringValueCategory.FIELD, origin, operand, 2);
+	}
+	else if (source.getKind() == SemanticExecutableValueKind.ADDRESS_OF)
+	{
+		SemanticExecutableValueDescriptor addressed = scalarFirstSemanticOperandValue(state, source);
+		SemanticTypeId addressedType = scalarBodyType(state, addressed.getType());
+		if (addressed.getKind() == SemanticExecutableValueKind.DEREFERENCE)
+			cached = scalarPointerLeafValue(state, scalarFirstSemanticOperand(state.executable, addressed.getId()), leaf, block);
+		else if (scalarIsOptional(state.shared, addressedType))
+			cached = scalarInlineLeaf(state, state.shared.types.getType(scalarUnqualifiedType(state.shared, addressedType)).relatedType,
+				primary, leaf, true, block, origin);
+		else if (addressed.getKind() == SemanticExecutableValueKind.LOAD)
+		{
+			LoweringLocalId local = state.pointerLocals[((uint)addressed.getLocal() - 1) * 32 + leaf];
+			if ((uint)local != 0)
+				cached = scalarEmitAddressOf(state, block, origin, state.shared.builder.appendOperand(
+					LoweringOperandKind.LOCAL, (uint)local), leafType);
+		}
+		else if (addressed.getKind() == SemanticExecutableValueKind.FIELD_ACCESS)
+		{
+			LoweringFieldId field = scalarFieldForOwner(state.shared, addressed.getReferencedSymbol(), scalarReceiverAggregateType(state, addressed));
+			LoweringValueId receiver = scalarFirstValueOperand(state, addressed, block);
+			LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)receiver);
+			state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field + leaf);
+			cached = scalarEmitUnmappedValue(state, block, LoweringOpcode.ADDRESS_OF, leafType,
+				LoweringValueCategory.ADDRESS, origin, operand, 2);
+		}
+	}
+	else if (source.getKind() == SemanticExecutableValueKind.DEREFERENCE)
+	{
+		LoweringValueId address = scalarPointerLeafValue(state, scalarFirstSemanticOperand(state.executable, id), leaf, block);
+		cached = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD, leafType,
+			LoweringValueCategory.LVALUE, origin, state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)address), 1);
+	}
+	else if (source.getKind() == SemanticExecutableValueKind.CONVERSION)
+		cached = scalarPointerLeafValue(state, scalarFirstSemanticOperand(state.executable, id), leaf, block);
+	else if (source.getKind() == SemanticExecutableValueKind.ASSIGNMENT)
+		cached = scalarPointerLeafValue(state, scalarSemanticOperandAt(state.executable, id, source.getOperandCount() - 1), leaf, block);
+	else if (source.getKind() == SemanticExecutableValueKind.DEFAULT_VALUE || source.getKind() == SemanticExecutableValueKind.NULL_LITERAL)
+		cached = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT, leafType,
+			LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0);
+	if ((uint)cached == 0) scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner(), source.getLocation());
+	state.pointerValues[index * 32 + leaf] = cached;
+	return cached;
+}
+
+/// Reads a leaf from an ordinary value's existing local representation.
+internal LoweringValueId scalarLogicalLeafValue(ScalarBodyState* state, SemanticExecutableValueId id,
+	uint leaf, LoweringBlockId block, LoweringOriginId origin)
+{
+	SemanticTypeId type = scalarBodyType(state, state.executable.getValue((uint)id - 1).getType());
+	if (scalarIsExpandedPointer(state.shared, type)) return scalarPointerLeafValue(state, id, leaf, block);
+	uint count = semanticExpandedLeafCount(state.shared.types, type, state.shared.target);
+	LoweringValueId primary = scalarLowerValue(state, id, block);
+	if (count == 1) return primary;
+	if (scalarIsContextCallable(state.shared, type)) return scalarInlineLeaf(state, type, primary, leaf, false, block, origin);
+	if (leaf + 1 == count) return scalarCompanionValue(state, id, block);
+	if (scalarIsOptional(state.shared, type) && count > 2)
+		return scalarInlineLeaf(state, state.shared.types.getType(scalarUnqualifiedType(state.shared, type)).relatedType,
+			primary, leaf, false, block, origin);
+	return primary;
+}
+
+/// Builds the inline object holding a logical value from independent ABI leaves.
+internal LoweringValueId scalarPackLogicalLeaves(ScalarBodyState* state, SemanticTypeId type,
+	LoweringValueId[] leaves, uint first, LoweringBlockId block, LoweringOriginId origin, uint depth = 0)
+{
+	uint count = semanticExpandedLeafCount(state.shared.types, type, state.shared.target);
+	if (count == 1) return first < leaves.length ? leaves[first] : (LoweringValueId)0;
+	if (depth >= 16 || count > leaves.length - first) return (LoweringValueId)0;
+	if (scalarIsContextCallable(state.shared, type)
+		&& !scalarPrepareCallableCarrier(state.shared, type, state.executable.getOwnerSymbol())) return (LoweringValueId)0;
+	SemanticTypeId storage = scalarIsContextCallable(state.shared, type) ? type
+		: scalarPrepareReceiverContext(state.shared, type, state.executable.getOwnerSymbol());
+	LoweringAggregateId aggregate = scalarIsContextCallable(state.shared, type)
+		? scalarCallableAggregate(state.shared, type) : scalarMaterializedAggregate(state.shared, storage);
+	if (scalarIsContextCallable(state.shared, type))
+	{
+		LoweringValueId carrier = scalarEmitUnmappedValue(state, block, LoweringOpcode.ALLOCATE,
+			type, LoweringValueCategory.DELEGATE, origin,
+			state.shared.builder.appendOperand(LoweringOperandKind.TYPE, (uint)type), 1);
+		if ((uint)aggregate == 0 || (uint)carrier == 0) return (LoweringValueId)0;
+		LoweringAggregateDescriptor callableShape = state.shared.builder.getAggregate((uint)aggregate - 1);
+		for (uint callableComponent = 0; callableComponent < 2; callableComponent++)
+		{
+			LoweringOperandId store = state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)carrier);
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)leaves[first + callableComponent]);
+			state.shared.builder.appendOperand(LoweringOperandKind.FIELD, callableShape.getFirstField() + callableComponent);
+			scalarEmitVoid(state, block, LoweringOpcode.FIELD_STORE, origin, store, 3);
+		}
+		return carrier;
+	}
+	LoweringLocalId local = scalarAppendStorageTemporary(state, storage, origin);
+	if ((uint)aggregate == 0 || (uint)local == 0) return (LoweringValueId)0;
+	LoweringAggregateDescriptor shape = state.shared.builder.getAggregate((uint)aggregate - 1);
+	uint fields = scalarIsExpandedPointer(state.shared, type) ? count : 2;
+	for (uint component = 0; component < fields; component++)
+	{
+		LoweringValueId value = leaves[first + component];
+		if (scalarIsOptional(state.shared, type))
+			value = component == 1 ? leaves[first + count - 1]
+				: scalarPackLogicalLeaves(state, state.shared.types.getType(scalarUnqualifiedType(state.shared, type)).relatedType,
+					leaves, first, block, origin, depth + 1);
+		scalarStoreStorageField(state, block, origin, local, storage,
+			(LoweringFieldId)(shape.getFirstField() + component), value);
+	}
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD, storage,
+		LoweringValueCategory.LOCAL, origin, state.shared.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)local), 1);
+}
+
+/// Rebuilds the local representation from the flat boundary result.
+internal LoweringValueId scalarReadBoundaryResult(ScalarBodyState* state, SemanticTypeId type,
+	LoweringValueId primary, LoweringLocalId[] middle, LoweringLocalId last,
+	LoweringBlockId block, LoweringOriginId origin, uint index)
+{
+	uint count = semanticExpandedLeafCount(state.shared.types, type, state.shared.target);
+	if (count < 2 || count > 32) return (LoweringValueId)0;
+	fixed LoweringValueId[32] leaves = default;
+	leaves[0] = primary;
+	for (uint leaf = 1; leaf < count; leaf++)
+		leaves[leaf] = scalarLoadResultCompanion(state, block, origin, leaf + 1 == count ? last : middle[leaf]);
+	if (scalarIsContextCallable(state.shared, type))
+		primary = scalarPackLogicalLeaves(state, type, leaves[..count], 0, block, origin);
+	else if (scalarIsOptional(state.shared, type) && count > 2)
+		primary = scalarPackLogicalLeaves(state, state.shared.types.getType(scalarUnqualifiedType(state.shared, type)).relatedType,
+			leaves[..count - 1], 0, block, origin);
+	else if (scalarIsExpandedPointer(state.shared, type))
+		for (uint pointerLeaf = 1; pointerLeaf + 1 < count; pointerLeaf++)
+			state.pointerValues[index * 32 + pointerLeaf] = leaves[pointerLeaf];
+	state.values[index] = primary;
+	state.companions[index] = leaves[count - 1];
+	return primary;
+}
+
+/// Receives flat optional/callable parameters and reconstructs their private local shape.
+internal bool scalarSeedBoundaryParameter(ScalarBodyState* state,
+	SemanticExecutableLocalDescriptor semanticLocal, uint localIndex, SemanticTypeId type,
+	LoweringOriginId origin, uint* ordinal)
+{
+	uint count = semanticExpandedLeafCount(state.shared.types, type, state.shared.target);
+	if (count < 2 || count > 32) return false;
+	fixed LoweringValueId[32] leaves = default;
+	LoweringBlockId block = state.statementBlocks[0];
+	for (uint leaf = 0; leaf < count; leaf++)
+	{
+		SemanticTypeId leafType = semanticExpandedLeafType(state.shared.types, type, leaf, state.shared.target);
+		LoweringScalarType scalar = default;
+		if (!scalarClassifyType(state.shared, leafType, out scalar)) return false;
+		LoweringLocalId local = state.shared.builder.appendLocal(state.body, leafType, scalar,
+			(SymbolId)0, LoweringValueCategory.PARAMETER, origin, (*ordinal)++);
+		leaves[leaf] = scalarEmitUnmappedValue(state, block, LoweringOpcode.PARAMETER, leafType,
+			LoweringValueCategory.PARAMETER, origin,
+			state.shared.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)local), 1);
+	}
+	LoweringValueId primary = scalarIsOptional(state.shared, type)
+		? scalarPackLogicalLeaves(state, state.shared.types.getType(scalarUnqualifiedType(state.shared, type)).relatedType,
+			leaves[..count - 1], 0, block, origin)
+		: scalarPackLogicalLeaves(state, type, leaves[..count], 0, block, origin);
+	LoweringScalarType carrier = default;
+	if ((uint)primary == 0 || !scalarClassifyType(state.shared, type, out carrier)) return false;
+	state.locals[localIndex] = state.shared.builder.appendLocal(state.body, type, carrier,
+		(SymbolId)0, LoweringValueCategory.LOCAL, origin, localIndex);
+	LoweringOperandId store = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)state.locals[localIndex]);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)primary);
+	scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, store, 2);
+	if (scalarIsOptional(state.shared, type))
+	{
+		SemanticTypeId flag = state.shared.types.getPrimitive(SemanticPrimitiveKind.BOOL);
+		LoweringScalarType flagScalar = default;
+		if (!scalarClassifyType(state.shared, flag, out flagScalar)) return false;
+		state.companionLocals[localIndex] = state.shared.builder.appendLocal(state.body, flag, flagScalar,
+			(SymbolId)0, LoweringValueCategory.LOCAL, origin, localIndex);
+		LoweringOperandId specified = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+			(uint)state.companionLocals[localIndex]);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)leaves[count - 1]);
+		scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, specified, 2);
+	}
+	return !state.shared.failed;
+}
+
+/// Stores the middle pointer leaves into their independent local slots.
+internal bool scalarStorePointerLocals(ScalarBodyState* state, SemanticExecutableLocalId local,
+	SemanticExecutableValueId source, LoweringBlockId block, LoweringOriginId origin)
+{
+	SemanticTypeId type = scalarBodyType(state, state.executable.getLocal((uint)local - 1).getType());
+	uint count = scalarPointerLeafCount(state.shared, type);
+	for (uint leaf = 1; leaf + 1 < count; leaf++)
+	{
+		LoweringValueId value = scalarPointerLeafValue(state, source, leaf, block);
+		LoweringLocalId target = state.pointerLocals[((uint)local - 1) * 32 + leaf];
+		if ((uint)value == 0 || (uint)target == 0) return false;
+		LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)target);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)value);
+		scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, operand, 2);
+	}
+	return !state.shared.failed;
+}
+
+/// Appends all middle pointer leaves before the common final companion.
+internal bool scalarAppendPointerLeaves(ScalarBodyState* state, SemanticExecutableValueId source,
+	LoweringBlockId block, LoweringValueId[] destination, uint* count)
+{
+	SemanticTypeId type = scalarBodyType(state, state.executable.getValue((uint)source - 1).getType());
+	uint leaves = scalarPointerLeafCount(state.shared, type);
+	if (leaves > 32 || leaves > 1 && leaves - 2 > destination.length - *count) return false;
+	for (uint leaf = 1; leaf + 1 < leaves; leaf++)
+	{
+		LoweringValueId value = scalarPointerLeafValue(state, source, leaf, block);
+		if ((uint)value == 0) return false;
+		destination[(*count)++] = value;
+	}
+	return !state.shared.failed;
+}
+
+/// Reconstructs a dereferenced value from all independent component addresses.
+internal LoweringValueId scalarLoadDistributiveValue(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value, LoweringBlockId block, LoweringOriginId origin, uint index)
+{
+	SemanticExecutableValueId pointer = scalarFirstSemanticOperand(state.executable, value.getId());
+	SemanticTypeId pointerType = scalarBodyType(state, state.executable.getValue((uint)pointer - 1).getType());
+	SemanticTypeId type = scalarBodyType(state, value.getType());
+	uint count = scalarPointerLeafCount(state.shared, pointerType);
+	fixed LoweringValueId[32] leaves = default;
+	if (count > leaves.length) return (LoweringValueId)0;
+	for (uint leaf = 0; leaf < count; leaf++)
+	{
+		LoweringValueId address = scalarPointerLeafValue(state, pointer, leaf, block);
+		SemanticTypeId leafType = semanticExpandedLeafType(state.shared.types, type, leaf, state.shared.target);
+		leaves[leaf] = scalarIsInlineComponentStorage(state.shared, leafType) ? address
+			: scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD, leafType,
+				LoweringValueCategory.LVALUE, origin, state.shared.builder.appendOperand(
+					LoweringOperandKind.VALUE, (uint)address), 1);
+		if ((uint)leaves[leaf] == 0 || state.shared.failed) return (LoweringValueId)0;
+	}
+	if (scalarIsExpandedPointer(state.shared, type))
+	{
+		state.values[index] = leaves[0];
+		state.companions[index] = leaves[count - 1];
+		for (uint leaf = 1; leaf + 1 < count; leaf++) state.pointerValues[index * 32 + leaf] = leaves[leaf];
+		return leaves[0];
+	}
+	LoweringValueId storage = scalarPackLogicalLeaves(state, type, leaves[..count], 0, block, origin);
+	if (scalarIsContextCallable(state.shared, type))
+	{
+		state.values[index] = storage;
+		state.companions[index] = leaves[count - 1];
+		return storage;
+	}
+	return scalarLoadErasedComponents(state, storage, scalarPrepareReceiverContext(state.shared, type,
+		state.executable.getOwnerSymbol()), block, origin, index);
+}
+
+/// Writes each leaf through its own address, so aliasing during the call sees every write.
+internal bool scalarStoreDistributiveValue(ScalarBodyState* state, SemanticExecutableValueId pointer,
+	SemanticExecutableValueId source, LoweringBlockId block, LoweringOriginId origin)
+{
+	SemanticTypeId pointerType = scalarBodyType(state, state.executable.getValue((uint)pointer - 1).getType());
+	SemanticTypeId type = state.shared.types.getType(scalarUnqualifiedType(state.shared, pointerType)).relatedType;
+	uint count = scalarPointerLeafCount(state.shared, pointerType);
+	for (uint leaf = 0; leaf < count; leaf++)
+	{
+		LoweringValueId address = scalarPointerLeafValue(state, pointer, leaf, block);
+		LoweringValueId value = scalarLogicalLeafValue(state, source, leaf, block, origin);
+		SemanticTypeId leafType = semanticExpandedLeafType(state.shared.types, type, leaf, state.shared.target);
+		if ((uint)address == 0 || (uint)value == 0) return false;
+		if (scalarIsInlineComponentStorage(state.shared, leafType))
+			scalarEmitDynamicCopy(state, block, origin, address, value, scalarStorageSizeValue(state, leafType, block, origin));
+		else
+		{
+			LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)address);
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)value);
+			scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, operand, 2);
+		}
+	}
+	return !state.shared.failed;
+}

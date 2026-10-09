@@ -25,6 +25,19 @@ use the selected target data layout when one is available; unresolved portable
 requests retain an explicit native-width representation instead of guessing a
 host width.
 
+Recursive distributive pointers retain one independent address per expanded
+leaf. Optional payloads may use a private inline object locally, while calls
+flatten their scalar leaves and reconstruct that object on entry or return.
+Ordinary expandable arguments passed to erased references use whole-object
+snapshots; output snapshots copy back after the call. Existing erased objects
+keep their direct write timing. These storage choices preserve the semantic
+source type and do not create adjacent-address assumptions for ordinary locals.
+
+A known receiverless function converted to a delegate uses a private context
+adapter. The adapter receives the leading context slot, including a null context,
+and forwards the declaration's physical parameters and result-storage slots.
+This gives invocation and the exposed `.call` / `.context` pair the same ABI.
+
 Target-owned type specifications are resolved only through `ResolvedTarget`.
 Lowering never recognizes a third-party type-spec or call-spec spelling itself.
 It retains the selected type representation key and semantic-selected call or

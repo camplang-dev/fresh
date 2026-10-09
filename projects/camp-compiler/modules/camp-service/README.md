@@ -128,6 +128,10 @@ and the session releases that state exactly once during teardown. A live
 session also retains the service core it needs, so deleting the service facade
 does not leave a borrowed target context behind.
 
+Shared consumers can read an execution result's event and diagnostic through
+the exported getters. The testsuite includes these terminal facts beside any
+captured program output when execution fails.
+
 `CompilationOptions.nativeImports` is a session-only list of already selected
 logical-provider names and physical libraries. It is retained by the completed
 compilation and opened atomically when a session is created; handles and symbol

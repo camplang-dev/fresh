@@ -14,7 +14,11 @@ collision contracts; readers never infer those contracts from generated names.
 The canonical image retains erased annotations. `projectCampMetadataType` and
 `projectCampMetadataCallable` derive viewer-specific contracts without changing
 that image; inaccessible annotations yield opaque pointer/storage components.
-Callable projections place erased-result storage before supplied capabilities.
+Callable projections flatten recursive optional and distributive pointer leaves.
+The first result leaf is the return carrier; subsequent leaves use output storage
+before supplied capabilities. Erased results keep their whole-object storage
+contract. Callable newtypes retain nominal source identity while their physical
+view exposes function and context components.
 API schema 1.2 preserves callable `in`/`out` component modes, and rejects those
 roles if an image claims an older schema.
 Normalized availability predicate rows are preserved by the standalone

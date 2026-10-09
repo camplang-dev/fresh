@@ -34,6 +34,14 @@ alternatives that are inactive in the selected build.
 
 Concrete Waystone types and callbacks are deliberately not exposed here.
 
+Expanded leaf queries describe the complete physical shape of arrays, nested
+optionals, callable carriers and distributive pointers. Written erased storage
+retains its annotation and one-object identity. Callable newtype ascriptions
+retain nominal identity while the shared comparison checks compatible reference
+and trailing-out forms. Overrides preserve exact inherited parameter contracts.
+Reference snapshots and copy-back intent are explicit executable-body facts;
+lowering consumes them without reinterpreting source syntax.
+
 Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`, and
 `camp-target`. The module never owns a target catalog; callers supply an
 immutable selected target only when target materialization is required.
