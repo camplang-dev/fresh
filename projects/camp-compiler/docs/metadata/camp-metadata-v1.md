@@ -24,8 +24,12 @@ Erased annotations remain in the canonical type closure and WIR mappings.
 Viewer queries derive public boundary components; inaccessible annotations do
 not become private declaration identities in those components. Pointer depth,
 pointee constness, array lengths and reference modes remain part of the
-contract. An erased optional result returns a specified bit and receives a
-writable payload pointer after source arguments and before supplied slots.
+contract. A viewer without visibility of V sees a hidden `void<V>` result as a
+void result plus a trailing `void*` result-storage argument supplied after the
+visible arguments, a hidden `void<V>` parameter as `void*` or `const void*`, and
+a hidden integer carrier `C<V>` as its plain integer `C`. Visible annotations
+stay `C<V>` and `void<V>`. Optionals hold a single layer; there is no erased
+optional.
 Package callable queries use the same projection as metadata queries.
 
 ## Compatibility
