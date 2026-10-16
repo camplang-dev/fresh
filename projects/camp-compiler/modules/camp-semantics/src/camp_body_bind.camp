@@ -252,9 +252,11 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 			else if (expression.callFailure == SemanticSignatureDiagnosticCode.NO_APPLICABLE_CALL)
 				reportBodySubjectDiagnostic(state, SemanticBodyDiagnosticCode.NO_APPLICABLE_CALL,
 					expression.callFailureSpan, expression.referencedSymbol);
-			if (bodyCallWitnessNotImplemented(state, expression))
-				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.WITNESS_NOT_IMPLEMENTED,
-					node.span);
+			if (node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
+				validateSemanticErasedConstruction(state, node, expression);
+			if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+				|| node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
+				validateSemanticCallCapabilities(state, node, expression);
 			if (bodyExpressionUsesPrepProperty(state, node, expression))
 				reportBodyDiagnostic(state,
 					SemanticBodyDiagnosticCode.PREP_PROPERTY_REQUIRES_EXPLICIT_CALL,
@@ -618,6 +620,17 @@ void validateSemanticVtableof(
 	SemanticTypeCreateResult interfaceType = semanticBindTypeNode(state.types,
 		state.symbols, state.tree, interfaceNode, state.signature.symbol,
 		state.signature.document, state.target, 0);
+	// A witness for a type parameter is evidence only where the caller holds that evidence.
+	if (concrete.succeeded() && interfaceType.succeeded()
+		&& state.types.getType(interfaceType.type).kind == SemanticTypeKind.INTERFACE
+		&& state.types.getType(concrete.type).kind == SemanticTypeKind.GENERIC_PARAMETER)
+	{
+		if (!semanticCallerHoldsCapability(state, SemanticParameterKind.VTABLEOF, concrete.type,
+			interfaceType.type))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.MISSING_WITNESS_CAPABILITY,
+				expression.span);
+		return;
+	}
 	if (!concrete.succeeded() || !interfaceType.succeeded()
 		|| state.types.getType(interfaceType.type).kind != SemanticTypeKind.INTERFACE
 		|| !state.types.implementsInterface(concrete.type, interfaceType.type))
@@ -2006,6 +2019,9 @@ void validateSemanticCall(
 	SyntaxNodeDescriptor postfix = bodyDirectNode(
 		state.tree, call, SyntaxNodeKind.CALL_POSTFIX, 0);
 	uint supplied = bodyCallValueArgumentCount(state.tree, postfix);
+	supplied -= semanticCapabilityMaskCount(semanticWrittenCapabilityMask(state.tree,
+		state.signatures, selected,
+		bodyDescendantNode(state.tree, postfix, SyntaxNodeKind.ARGUMENT_LIST, 0)));
 	uint required = 0;
 	uint accepted = 0;
 	for (uint ordinal = 0; ordinal < selected.parameterCount; ordinal++)
@@ -2110,13 +2126,20 @@ void validateSemanticCallArguments(
 				== selected.getGenericParameterCount();
 	}
 	uint supplied = 0;
+	uint capabilityMask = semanticWrittenCapabilityMask(state.tree, state.signatures, selected,
+		arguments);
+	uint argumentPosition = 0;
 	for (uint index = 0; index < arguments.childCount; index++)
 	{
 		SyntaxChildDescriptor child = default;
 		if (!state.tree.getChild(arguments.id, index, out child)
 			|| child.kind != SyntaxChildKind.NODE
-			|| child.node.kind != SyntaxNodeKind.ARGUMENT
-			|| bodyNodeHasToken(state.tree, child.node, "catch"))
+			|| child.node.kind != SyntaxNodeKind.ARGUMENT)
+			continue;
+		bool capabilityArgument = argumentPosition < 32
+			&& ((capabilityMask >> argumentPosition) & 1) != 0;
+		argumentPosition++;
+		if (capabilityArgument || bodyNodeHasToken(state.tree, child.node, "catch"))
 			continue;
 		if (bodyArgumentIsNamed(state.tree, child.node))
 			return;
@@ -2212,7 +2235,7 @@ void validateSemanticCarrierArgument(
 }
 
 /// Reports whether [argument] is written `name: value`.
-bool bodyArgumentIsNamed(SyntaxTree* tree, SyntaxNodeDescriptor argument)
+internal bool bodyArgumentIsNamed(SyntaxTree* tree, SyntaxNodeDescriptor argument)
 {
 	LexedDocument* lexical = tree.getLexedDocument();
 	uint seen = 0;
@@ -3669,7 +3692,7 @@ bool bodyTokenIsMemberName(
 			|| bodyTokenEquals(tree, previous, "::"));
 }
 
-SyntaxNodeDescriptor bodyFirstExpressionDescendant(
+internal SyntaxNodeDescriptor bodyFirstExpressionDescendant(
 	SyntaxTree* tree,
 	SyntaxNodeDescriptor parent)
 {
@@ -3865,4 +3888,390 @@ bool bodyIsDeclarationInitializer(SyntaxTree* tree, SyntaxNodeDescriptor express
 	return assignment.kind == SyntaxNodeKind.ASSIGNMENT
 		&& tree.getParent(assignment.id).kind == SyntaxNodeKind.DECLARATION_STATEMENT
 		&& semanticExecutableLastExpression(tree, assignment).id == expression.id;
+}
+
+/// Checks the capability slots of the call or construction [node] against the operand each slot
+/// names after substitution: a written expression or evidence name must be the evidence for exactly
+/// that operand, an omitted slot forwarded from the caller's own type parameter needs the caller's
+/// evidence for that parameter, and a concrete operand must meet the slot's obligation (a copyable
+/// argument for `sizeof`, a direct implementing class or struct for `vtableof`) whether or not the
+/// callee reads the slot.
+internal void validateSemanticCallCapabilities(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SemanticBoundExpressionDescriptor expression)
+{
+	SemanticSignatureDescriptor selected = default;
+	SyntaxNodeDescriptor arguments = default;
+	SemanticTypeId instance = (SemanticTypeId)0;
+	if (node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
+	{
+		SemanticTypeId constructed = expression.type;
+		if (!constructed.isNone()
+			&& state.types.getType(constructed).getKind() == SemanticTypeKind.POINTER)
+			constructed = state.types.getType(constructed).relatedType;
+		if (constructed.isNone())
+			return;
+		SemanticTypeDescriptor descriptor = state.types.getType(constructed);
+		bool generic = descriptor.getKind() == SemanticTypeKind.GENERIC_INSTANCE;
+		SymbolId owner = state.types.getType(generic ? descriptor.relatedType : constructed).symbol;
+		if ((uint)owner == 0)
+			return;
+		for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+		{
+			SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+			if (candidate.getOwner() == owner && candidate.getKind() == SemanticCallableKind.CONSTRUCTOR
+				&& ((uint)candidate.getFlags() & (uint)SemanticCallableFlags.GENERATED) == 0)
+			{
+				selected = candidate;
+				break;
+			}
+		}
+		if (selected.getId().isNone())
+			return;
+		if (generic)
+			instance = constructed;
+		arguments = bodyDescendantNode(state.tree, node, SyntaxNodeKind.ARGUMENT_LIST, 0);
+	}
+	else
+	{
+		if (expression.selectedSignature.isNone())
+			return;
+		selected = state.signatures.getSignature(expression.selectedSignature);
+		SyntaxNodeDescriptor call = bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0);
+		if (call.id == (SyntaxId)0)
+			return;
+		arguments = bodyDirectNode(state.tree, call, SyntaxNodeKind.ARGUMENT_LIST, 0);
+		if (selected.getKind() == SemanticCallableKind.CONSTRUCTOR
+			&& !expression.type.isNone()
+			&& state.types.getType(expression.type).getKind() == SemanticTypeKind.GENERIC_INSTANCE)
+			instance = expression.type;
+	}
+	uint mask = semanticWrittenCapabilityMask(state.tree, state.signatures, selected, arguments);
+	uint sizeSeen = 0;
+	uint nameSeen = 0;
+	uint witnessSeen = 0;
+	for (uint ordinal = 0; ordinal < selected.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(
+			selected.getId(), ordinal);
+		SemanticParameterKind kind = parameter.getKind();
+		if (kind != SemanticParameterKind.SIZEOF && kind != SemanticParameterKind.TYPENAMEOF
+			&& kind != SemanticParameterKind.VTABLEOF)
+			continue;
+		uint nth = witnessSeen++;
+		if (kind == SemanticParameterKind.SIZEOF)
+		{
+			witnessSeen--;
+			nth = sizeSeen++;
+		}
+		else if (kind == SemanticParameterKind.TYPENAMEOF)
+		{
+			witnessSeen--;
+			nth = nameSeen++;
+		}
+		SemanticTypeId declaredOperand = kind == SemanticParameterKind.VTABLEOF
+			? parameter.getType() : parameter.getCapabilityType();
+		SemanticTypeId operand = semanticCapabilityOperand(state, expression, selected, instance,
+			declaredOperand);
+		SemanticTypeId interfaceType = (SemanticTypeId)0;
+		if (kind == SemanticParameterKind.VTABLEOF)
+			interfaceType = semanticCapabilityOperand(state, expression, selected, instance,
+				parameter.getCapabilityType());
+		if (operand.isNone())
+			continue;
+		SyntaxNodeDescriptor written = semanticWrittenCapabilityArgument(state.tree, arguments,
+			mask, kind, nth);
+		bool supplied = written.id != (SyntaxId)0;
+		if (supplied && !semanticWrittenCapabilityMatches(state, written, kind, operand, interfaceType))
+		{
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CAPABILITY_OPERAND_MISMATCH,
+				written.span);
+			continue;
+		}
+		if (!supplied)
+			semanticValidateForwardedCapability(state, node.span, kind, operand, interfaceType);
+		semanticValidateCapabilityObligation(state, node.span, kind, operand, interfaceType);
+	}
+}
+
+/// Returns the operand a capability slot names at this call: a method generic parameter becomes
+/// the call's type argument, a parameter of the constructed owner becomes the instance's
+/// argument, and a composed operand has each parameter in it substituted.
+SemanticTypeId semanticCapabilityOperand(
+	SemanticBodyBindState* state,
+	SemanticBoundExpressionDescriptor expression,
+	SemanticSignatureDescriptor selected,
+	SemanticTypeId instance,
+	SemanticTypeId declared)
+{
+	if (declared.isNone())
+		return declared;
+	if (selected.getGenericParameterCount() != 0)
+	{
+		if (expression.genericTypeArgumentCount < selected.getGenericParameterCount())
+			return semanticDeclaresCallableGeneric(state, selected, declared)
+				? (SemanticTypeId)0 : declared;
+		return substituteSemanticParameterType(state.signatures, state.types, selected, declared,
+			expression.genericTypeArguments[..expression.genericTypeArgumentCount], state.target);
+	}
+	if (!instance.isNone())
+		return state.types.substituteGenericInstanceType(instance, declared, state.target);
+	return declared;
+}
+
+bool semanticDeclaresCallableGeneric(
+	SemanticBodyBindState* state,
+	SemanticSignatureDescriptor selected,
+	SemanticTypeId declared)
+{
+	for (uint ordinal = 0; ordinal < selected.getGenericParameterCount(); ordinal++)
+		if (state.signatures.getGenericParameter(selected.getId(), ordinal).getType() == declared)
+			return true;
+	return false;
+}
+
+/// Reports whether [parameter] is a type parameter the body itself is generic over: its own, or
+/// one of the type that declares it. The unsubstituted parameter of another callee is not.
+bool semanticCallerOwnsParameter(SemanticBodyBindState* state, SemanticTypeId parameter)
+{
+	for (uint ordinal = 0; ordinal < state.signature.getGenericParameterCount(); ordinal++)
+		if (state.signatures.getGenericParameter(state.signature.id, ordinal).getType() == parameter)
+			return true;
+	SemanticTypeId owner = state.types.findBySymbol(state.signature.owner);
+	return !owner.isNone() && state.types.getType(parameter).relatedType == owner;
+}
+
+/// Reports whether the caller holds a capability of [kind] for exactly [operand]: a parameter it
+/// declares, or one a constructor of its generic class retained. A witness for a derived
+/// interface satisfies a request for an interface it inherits.
+internal bool semanticCallerHoldsCapability(
+	SemanticBodyBindState* state,
+	SemanticParameterKind kind,
+	SemanticTypeId operand,
+	SemanticTypeId interfaceType)
+{
+	if (semanticSignatureHoldsCapability(state, state.signature, kind, operand, interfaceType))
+		return true;
+	SemanticTypeId owner = state.types.findBySymbol(state.signature.owner);
+	if (owner.isNone() || state.types.getType(owner).getKind() != SemanticTypeKind.CLASS
+		|| ((uint)state.signature.getFlags() & (uint)SemanticCallableFlags.STATIC) != 0)
+		return false;
+	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+		if (candidate.getOwner() == state.signature.owner
+			&& candidate.getKind() == SemanticCallableKind.CONSTRUCTOR
+			&& semanticSignatureHoldsCapability(state, candidate, kind, operand, interfaceType))
+			return true;
+	}
+	return false;
+}
+
+bool semanticSignatureHoldsCapability(
+	SemanticBodyBindState* state,
+	SemanticSignatureDescriptor signature,
+	SemanticParameterKind kind,
+	SemanticTypeId operand,
+	SemanticTypeId interfaceType)
+{
+	SemanticTypeId exact = semanticUnqualifiedType(state.types, operand);
+	for (uint ordinal = 0; ordinal < signature.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor held = state.signatures.getParameter(signature.getId(), ordinal);
+		if (held.getKind() != kind)
+			continue;
+		if (kind == SemanticParameterKind.VTABLEOF)
+		{
+			if (semanticUnqualifiedType(state.types, held.getType()) == exact
+				&& semanticWitnessSatisfies(state.types, held.getCapabilityType(), interfaceType))
+				return true;
+		}
+		else if (semanticUnqualifiedType(state.types, held.getCapabilityType()) == exact)
+			return true;
+	}
+	return false;
+}
+
+/// Reports whether the written capability argument [argument] is the evidence for [operand]
+/// (and, for a witness, supplies [interfaceType]).
+bool semanticWrittenCapabilityMatches(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor argument,
+	SemanticParameterKind kind,
+	SemanticTypeId operand,
+	SemanticTypeId interfaceType)
+{
+	SyntaxNodeDescriptor expression = bodyFirstExpressionDescendant(state.tree, argument);
+	SemanticTypeId evidence = (SemanticTypeId)0;
+	SemanticTypeId evidenceInterface = (SemanticTypeId)0;
+	if (expression.kind == SyntaxNodeKind.SIZEOF_EXPRESSION
+		|| expression.kind == SyntaxNodeKind.TYPENAMEOF_EXPRESSION
+		|| expression.kind == SyntaxNodeKind.VTABLEOF_EXPRESSION)
+	{
+		SemanticTypeCreateResult first = semanticBindTypeNode(state.types, state.symbols,
+			state.tree, bodyNthTypeDescendant(state.tree, expression, 0), state.signature.symbol,
+			state.signature.document, state.target, 0);
+		if (!first.succeeded())
+			return true;
+		evidence = first.type;
+		if (kind == SemanticParameterKind.VTABLEOF)
+		{
+			SemanticTypeCreateResult second = semanticBindTypeNode(state.types, state.symbols,
+				state.tree, bodyNthTypeDescendant(state.tree, expression, 1),
+				state.signature.symbol, state.signature.document, state.target, 0);
+			if (!second.succeeded())
+				return true;
+			evidenceInterface = second.type;
+		}
+	}
+	else
+	{
+		SemanticParameterDescriptor held = semanticNamedCapability(state, expression, kind);
+		if (held.getKind() != kind)
+			return false;
+		evidence = kind == SemanticParameterKind.VTABLEOF ? held.getType() : held.getCapabilityType();
+		evidenceInterface = kind == SemanticParameterKind.VTABLEOF
+			? held.getCapabilityType() : (SemanticTypeId)0;
+	}
+	if (semanticUnqualifiedType(state.types, evidence) != semanticUnqualifiedType(state.types, operand))
+		return false;
+	return kind != SemanticParameterKind.VTABLEOF
+		|| semanticWitnessSatisfies(state.types, evidenceInterface, interfaceType);
+}
+
+/// Finds the capability parameter of the caller, or of a constructor of its class, that a
+/// written evidence name such as `sizeof_T` refers to.
+SemanticParameterDescriptor semanticNamedCapability(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticParameterKind kind)
+{
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyFirstIdentifier(state.tree, expression, name);
+	for (uint ordinal = 0; ordinal < state.signature.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor held = state.signatures.getParameter(
+			state.signature.getId(), ordinal);
+		if (held.getKind() == kind && bodyTextEquals(held.getName(), name[..length]))
+			return held;
+	}
+	return default;
+}
+
+/// Rejects a call that forwards the caller's own type parameter to a capability slot when the
+/// caller holds no evidence for exactly that operand.
+void semanticValidateForwardedCapability(
+	SemanticBodyBindState* state,
+	TextSpan span,
+	SemanticParameterKind kind,
+	SemanticTypeId operand,
+	SemanticTypeId interfaceType)
+{
+	SemanticTypeId parameter = semanticAbstractOperandParameter(state.types, operand);
+	if (parameter.isNone() || !semanticCallerOwnsParameter(state, parameter))
+		return;
+	if (kind == SemanticParameterKind.SIZEOF)
+	{
+		// Only a void-represented parameter needs size evidence; a represented one is its carrier.
+		if (state.types.getType(operand).getKind() != SemanticTypeKind.GENERIC_PARAMETER
+			|| (SemanticGenericConstraint)state.types.getType(parameter).componentStart
+				!= SemanticGenericConstraint.VOID)
+			return;
+	}
+	else if (kind == SemanticParameterKind.VTABLEOF
+		&& state.types.getType(operand).getKind() != SemanticTypeKind.GENERIC_PARAMETER)
+		return;
+	if (semanticCallerHoldsCapability(state, kind, operand, interfaceType))
+		return;
+	SemanticBodyDiagnosticCode missing = SemanticBodyDiagnosticCode.MISSING_WITNESS_CAPABILITY;
+	if (kind == SemanticParameterKind.SIZEOF)
+		missing = SemanticBodyDiagnosticCode.MISSING_SIZE_CAPABILITY;
+	else if (kind == SemanticParameterKind.TYPENAMEOF)
+		missing = SemanticBodyDiagnosticCode.MISSING_TYPENAME_CAPABILITY;
+	reportBodyDiagnostic(state, missing, span);
+}
+
+/// Rejects a concrete operand that cannot satisfy its slot: a `sizeof` operand that is not
+/// copyable, or a `vtableof` operand that is not a direct class or struct implementing the
+/// interface. An abstract operand is checked through the caller's evidence instead.
+void semanticValidateCapabilityObligation(
+	SemanticBodyBindState* state,
+	TextSpan span,
+	SemanticParameterKind kind,
+	SemanticTypeId operand,
+	SemanticTypeId interfaceType)
+{
+	SemanticTypeKind operandKind = state.types.getType(operand).getKind();
+	if (operandKind == SemanticTypeKind.GENERIC_PARAMETER || operandKind == SemanticTypeKind.CARRIER
+		|| operandKind == SemanticTypeKind.ERASED
+		|| !semanticAbstractOperandParameter(state.types, operand).isNone())
+		return;
+	if (kind == SemanticParameterKind.SIZEOF)
+	{
+		if (!state.types.isCopyable(operand, state.target))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NONCOPYABLE_SIZE_ARGUMENT, span);
+		return;
+	}
+	if (kind != SemanticParameterKind.VTABLEOF)
+		return;
+	bool direct = operandKind == SemanticTypeKind.CLASS || operandKind == SemanticTypeKind.STRUCT
+		|| operandKind == SemanticTypeKind.GENERIC_INSTANCE;
+	if (!direct || !state.types.implementsInterface(operand, interfaceType))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.WITNESS_NOT_IMPLEMENTED, span);
+}
+
+
+/// Checks `new T(arguments)` on an erased type parameter: the construction runs the constructor
+/// slot of a lifecycle witness for `T` that accepts exactly the written arguments. No
+/// constructor is invented for an erased type. A construction with no arguments is left to the
+/// lowering, which reports one that has neither a witness nor a size to allocate.
+internal void validateSemanticErasedConstruction(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SemanticBoundExpressionDescriptor expression)
+{
+	if (!bodyNodeHasToken(state.tree, node, "new")
+		|| expressionConstructionAllocatesArray(state.tree, node))
+		return;
+	SemanticTypeId constructed = expression.type;
+	if (!constructed.isNone()
+		&& state.types.getType(constructed).getKind() == SemanticTypeKind.POINTER)
+		constructed = state.types.getType(constructed).relatedType;
+	if (constructed.isNone() || !semanticIsErasedTypeParameter(state.types, constructed))
+		return;
+	SyntaxNodeDescriptor arguments = bodyDescendantNode(state.tree, node,
+		SyntaxNodeKind.ARGUMENT_LIST, 0);
+	uint written = 0;
+	for (uint index = 0; arguments.id != (SyntaxId)0 && index < arguments.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (state.tree.getChild(arguments.id, index, out child)
+			&& child.kind == SyntaxChildKind.NODE && child.node.kind == SyntaxNodeKind.ARGUMENT
+			&& semanticArgumentCapabilityKind(state.tree, child.node) == SemanticParameterKind.VALUE)
+			written++;
+	}
+	if (written == 0)
+		return;
+	SemanticTypeId interfaceType = semanticWitnessInterface(state.types, state.signatures,
+		state.signature, constructed);
+	if (!interfaceType.isNone())
+	{
+		SymbolId owner = state.types.getType(interfaceType).symbol;
+		for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+		{
+			SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+			if (candidate.getOwner() != owner || candidate.getKind() != SemanticCallableKind.CONSTRUCTOR
+				|| ((uint)candidate.getFlags() & (uint)SemanticCallableFlags.GENERATED) != 0)
+				continue;
+			uint accepted = 0;
+			for (uint ordinal = 0; ordinal < candidate.getParameterCount(); ordinal++)
+				if (state.signatures.getParameter(candidate.getId(), ordinal).getKind()
+					== SemanticParameterKind.VALUE)
+					accepted++;
+			if (accepted == written)
+				return;
+		}
+	}
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.MISSING_WITNESS_CAPABILITY, node.span);
 }
