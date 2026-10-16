@@ -52,8 +52,9 @@ must omit the complete-interface flag and is not a Camp dependency.
 
 Camp generic callables have one WIR implementation for each declared callable
 or compiler-defined implementation role. A representation constraint selects
-that role's declared carrier; erased `any`, `copyable`, and interface forms
-receive runtime facts only through their declared capability operands. Concrete
+that role's declared carrier; a void-represented parameter (the default when no
+representation is written) receives runtime facts only through its declared
+capability operands. Concrete
 type arguments remain source/API facts for generic rows, constraints,
 diagnostics, and structured `GENERIC_INSTANCE` type applications, but they do
 not create callable rows, WIR bodies, or implementation-selection metadata.
@@ -62,11 +63,11 @@ Accordingly, this schema intentionally has no ordinary call-site-instantiation
 or callable-implementation-sharing table. `camp.wir-map` associates the
 generic declaration or implementation role directly with its single WIR body.
 
-An erased `any`, `copyable`, or interface parameter is transported only by an
-explicit storage form (`in`, `out`, pointer, or view); an ordinary by-value
-`T` parameter is not legalized by either `copyable` or `sizeof(T)`. `copyable`
-permits an operation to copy and `sizeof(T)` supplies bytes/stride only where
-that operation needs them. Capability parameter rows use stable generated names:
+A void-represented `T` parameter is never an ordinary by-value input, even when
+`sizeof(T)` or a `vtableof` witness is declared; it is transported only by an
+explicit storage form (`in`, `out`, pointer, or view). `sizeof(T)` is a checked
+copy obligation and supplies bytes/stride where an operation needs them.
+Capability parameter rows use stable generated names:
 `sizeof_T`, `typenameof_T`, and `vtableof_T_Interface`, constructed with the
 same type-name contribution convention used by overload symbols.
 
@@ -120,7 +121,7 @@ shown.
 | Parameter kind | `VALUE`, `THIS`, `WITHIN`, `SIZEOF`, `TYPENAMEOF`, `VTABLEOF` |
 | Source capture | `NONE`, `CALLER_SOURCE_LINE`, `CALLER_SOURCE_FILE`, `CALLER_PROPERTY_NAME`, `CALLER_FUNCTION_NAME`, `CALLER_QUALIFIED_NAME`, `SOURCE_OF` |
 | Property kind | `NONE`, `GETTER`, `SETTER`, `INDEXER_GETTER`, `INDEXER_SETTER` |
-| Generic constraint | `NONE`, `ANY`, `COPYABLE`, `INTEGER`, `NATURAL`, `INTERFACE` |
+| Generic constraint (representation) | `NONE`, `VOID` (1), `INTEGER` (3), `NATURAL` (4); values 2 and 5 are retired |
 | Layout status | `UNKNOWN`, `AVAILABLE`, `UNSIZED`, `INVALID` |
 | Relationship kind | `BASE_TYPE`, `INTERFACE`, `IMPLEMENTED_SLOT`, `EXTENSION_TARGET`, `ALIAS_CHOICE`, `SOURCE_REFERENCE` |
 | Value kind | `FIELD`, `STATIC_FIELD`, `INLINE_CONSTANT`, `ENUM_VALUE`, `LATE_CONSTANT` |
