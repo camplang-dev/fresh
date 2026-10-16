@@ -53,6 +53,8 @@ internal struct ScalarBodyState
 	LoweringValueId[] pointerValues;
 	LoweringValueId[] ownedAllocations;
 	LoweringValueId[] allocationAliases;
+	// The operand of a whole-carrier comparison that reads its carrier without decoding it.
+	SemanticExecutableValueId rawCarrierTarget;
 	LoweringLocalId returnCompanionParameter;
 	LoweringValueId returnCompanionAddress;
 	fixed LoweringValueId[32] returnPointerAddresses;
@@ -2313,6 +2315,12 @@ uint scalarAppendCallCapabilities(ScalarBodyState* state,
 		SemanticTypeId capabilityType = scalarCallCapabilityType(state, call, selected,
 			parameter.getKind() == SemanticParameterKind.VTABLEOF
 				? parameter.getType() : parameter.getCapabilityType());
+		// The size of a represented `T` is the size of its carrier, not of the carried `A`.
+		SemanticTypeId sizedCarrier = parameter.getKind() == SemanticParameterKind.SIZEOF
+			? scalarCallCarrierType(state, call, selected, parameter.getCapabilityType())
+			: (SemanticTypeId)0;
+		if (!sizedCarrier.isNone())
+			capabilityType = sizedCarrier;
 		LoweringValueId capability = parameter.getKind() == SemanticParameterKind.SIZEOF
 			? scalarLowerSizeCapability(state, capabilityType, block, call.getLocation())
 			: parameter.getKind() == SemanticParameterKind.TYPENAMEOF
@@ -2328,6 +2336,68 @@ uint scalarAppendCallCapabilities(ScalarBodyState* state,
 		arguments[argumentCount++] = capability;
 	}
 	return argumentCount;
+}
+
+/// Returns the carrier `R<A>` that the call [call] of [selected] substitutes for the bare
+/// representation generic [declared], or none when [declared] is not such a parameter or the
+/// call's argument is itself an enclosing parameter that already holds its own representation.
+/// @remarks The parameter belongs either to the callee or to the constructed type the call is
+/// made on, so a method of `Box<float>` reads and writes its `T` as `nint<float>`.
+SemanticTypeId scalarCallCarrierType(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor call, SemanticSignatureDescriptor selected,
+	SemanticTypeId declared)
+{
+	if (declared.isNone()
+		|| state.shared.types.getType(declared).getKind() != SemanticTypeKind.GENERIC_PARAMETER)
+		return (SemanticTypeId)0;
+	uint count = call.getGenericTypeArgumentCount();
+	fixed SemanticTypeId[32] inferred = default;
+	if (count != 0 && count <= inferred.length)
+	{
+		for (uint ordinal = 0; ordinal < count; ordinal++)
+			inferred[ordinal] = call.getGenericTypeArgument(ordinal);
+		SemanticTypeId substituted = substituteSemanticParameterType(state.shared.signatures,
+			state.shared.types, selected, declared, inferred[..count], state.shared.target, true);
+		if (!scalarCarrierPayload(state.shared, substituted).isNone())
+			return substituted;
+	}
+	return scalarInstanceCarrierType(state, scalarCallInstanceType(state, call), declared);
+}
+
+/// Returns the carrier `R<A>` that the constructed type [instance] gives its bare representation
+/// generic [declared], or none.
+SemanticTypeId scalarInstanceCarrierType(ScalarBodyState* state, SemanticTypeId instance,
+	SemanticTypeId declared)
+{
+	if (instance.isNone() || declared.isNone()
+		|| state.shared.types.getType(declared).getKind() != SemanticTypeKind.GENERIC_PARAMETER
+		|| state.shared.types.getType(instance).getKind() != SemanticTypeKind.GENERIC_INSTANCE)
+		return (SemanticTypeId)0;
+	SemanticTypeId substituted = state.shared.types.substituteGenericInstanceType(instance,
+		declared, state.shared.target, true);
+	return scalarCarrierPayload(state.shared, substituted).isNone()
+		? (SemanticTypeId)0 : substituted;
+}
+
+/// Returns the constructed generic type [call] is made on: the type a construction creates or
+/// its receiver's type, or none.
+SemanticTypeId scalarCallInstanceType(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor call)
+{
+	SemanticTypeId storage = call.getStorageType();
+	if (!storage.isNone()
+		&& state.shared.types.getType(storage).getKind() == SemanticTypeKind.GENERIC_INSTANCE)
+		return storage;
+	SemanticExecutableValueId receiver = scalarFirstSemanticOperand(state.executable, call.getId());
+	if (receiver.isNone())
+		return (SemanticTypeId)0;
+	SemanticTypeId receiverType = scalarUnqualifiedType(state.shared, scalarBodyType(state,
+		state.executable.getValue((uint)receiver - 1).getType()));
+	SemanticTypeDescriptor descriptor = state.shared.types.getType(receiverType);
+	if (descriptor.getKind() == SemanticTypeKind.POINTER)
+		receiverType = descriptor.relatedType;
+	return state.shared.types.getType(receiverType).getKind() == SemanticTypeKind.GENERIC_INSTANCE
+		? receiverType : (SemanticTypeId)0;
 }
 
 SemanticTypeId scalarCallCapabilityType(ScalarBodyState* state,
@@ -3683,8 +3753,20 @@ internal LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecut
 			return scalarLoadErasedComponents(state, storageAddress, erasedLocal, block,
 				origin, index);
 		}
-		LoweringValueId result = scalarEmitValue(state, block, LoweringOpcode.LOAD, LoweringOperationKind.NONE,
-			value.getType(), LoweringValueCategory.LOCAL, origin, operand, 1, index);
+		SemanticTypeId carrierLocal = scalarCarrierStorageFor(state.shared, scalarBodyType(state,
+			state.executable.getLocal((uint)value.getLocal() - 1).getType()), value.getType());
+		LoweringValueId result = (LoweringValueId)0;
+		if (!carrierLocal.isNone())
+		{
+			// The local holds the carrier; the read decodes it to the payload the expression sees.
+			LoweringValueId stored = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD,
+				carrierLocal, LoweringValueCategory.LOCAL, origin, operand, 1);
+			result = scalarFinishCarrierRead(state, block, origin, id, stored, value.getType(),
+				index);
+		}
+		else
+			result = scalarEmitValue(state, block, LoweringOpcode.LOAD, LoweringOperationKind.NONE,
+				value.getType(), LoweringValueCategory.LOCAL, origin, operand, 1, index);
 		if (scalarHasCompanion(state.shared, value.getType()))
 		{
 			LoweringLocalId lengthLocal = scalarCompanionLocal(state, value.getLocal());
@@ -4060,6 +4142,22 @@ internal LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecut
 			return (LoweringValueId)0;
 		}
 		if (value.getKind() == SemanticExecutableValueKind.CONVERSION
+			&& value.getOperandCount() == 1
+			&& (!scalarCarrierPayload(state.shared, scalarBodyType(state, value.getType())).isNone()
+				|| !scalarCarrierPayload(state.shared, scalarBodyType(state,
+					scalarFirstSemanticOperandType(state, value))).isNone()))
+		{
+			LoweringValueId carried = scalarFirstValueOperand(state, value, block);
+			if ((uint)carried == 0 || state.shared.failed)
+				return (LoweringValueId)0;
+			LoweringValueId converted = scalarConvertCarrierValue(state, block, origin, carried,
+				scalarBodyType(state, scalarFirstSemanticOperandType(state, value)),
+				scalarBodyType(state, value.getType()));
+			if ((uint)converted != 0)
+				state.values[index] = converted;
+			return converted;
+		}
+		if (value.getKind() == SemanticExecutableValueKind.CONVERSION
 			&& scalarIsExpandedPointer(state.shared, scalarBodyType(state, value.getType())))
 		{
 			SemanticTypeId erasedSource = scalarPointeeErasedStorage(state.shared,
@@ -4135,6 +4233,21 @@ internal LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecut
 			: scalarEmitValueOperands(state, value, block);
 		if (state.shared.failed)
 			return (LoweringValueId)0;
+		if (value.getKind() == SemanticExecutableValueKind.DEREFERENCE)
+		{
+			SemanticTypeId carrierPointee = scalarCarrierStorageFor(state.shared,
+				scalarContainerElementType(state.shared, scalarBodyType(state,
+					scalarFirstSemanticOperandType(state, value))), value.getType());
+			if (!carrierPointee.isNone())
+			{
+				// A pointee that holds a carrier is read at the carrier's width and decoded.
+				LoweringValueId stored = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD,
+					carrierPointee, LoweringValueCategory.LVALUE, origin, first,
+					value.getOperandCount());
+				return scalarFinishCarrierRead(state, block, origin, id, stored, value.getType(),
+					index);
+			}
+		}
 		LoweringOpcode opcode = value.getKind() == SemanticExecutableValueKind.UNARY
 			? LoweringOpcode.UNARY
 			: value.getKind() == SemanticExecutableValueKind.ADDRESS_OF
@@ -4186,6 +4299,33 @@ internal LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecut
 			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
 				scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()));
 			return (LoweringValueId)0;
+		}
+		if (value.getKind() == SemanticExecutableValueKind.COMPARISON
+			&& !value.getStorageType().isNone() && value.getOperandCount() == 2)
+		{
+			// A comparison of two values of one carrier compares every carrier bit.
+			SemanticExecutableValueId rawLeft = scalarFirstSemanticOperand(state.executable, id);
+			SemanticExecutableValueId rawRight = (SemanticExecutableValueId)0;
+			uint rawPosition = 0;
+			for (uint rawIndex = 0; rawIndex < state.executable.getOperandCount(); rawIndex++)
+			{
+				SemanticExecutableOperandDescriptor rawOperand = state.executable.getOperand(rawIndex);
+				if (rawOperand.getOwner() != id) continue;
+				if (rawPosition++ == 1) rawRight = rawOperand.getValue();
+			}
+			SemanticTypeId rawCarrier = scalarBodyType(state, value.getStorageType());
+			LoweringValueId leftBits = scalarLowerRawCarrierOperand(state, rawLeft, rawCarrier,
+				block, origin);
+			LoweringValueId rightBits = scalarLowerRawCarrierOperand(state, rawRight, rawCarrier,
+				block, origin);
+			if ((uint)leftBits == 0 || (uint)rightBits == 0 || state.shared.failed)
+				return (LoweringValueId)0;
+			LoweringOperandId rawFirst = state.shared.builder.appendOperand(
+				LoweringOperandKind.VALUE, (uint)leftBits);
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)rightBits);
+			return scalarEmitValue(state, block, LoweringOpcode.COMPARE,
+				scalarOperation(value.getOperator()), value.getType(), LoweringValueCategory.SCALAR,
+				origin, rawFirst, 2, index);
 		}
 		LoweringOperandId first = scalarEmitValueOperands(state, value, block);
 		LoweringOpcode opcode = value.getKind() == SemanticExecutableValueKind.BINARY
@@ -4624,8 +4764,11 @@ internal LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecut
 				{
 					// Convert before appending operands: a conversion instruction appends its own
 					// operands and would otherwise split the contiguous ELEMENT_STORE operand run.
+					SemanticTypeId elementStorage = scalarContainerElementType(state.shared,
+						scalarBodyType(state, scalarFirstSemanticOperandType(state, targetValue)));
 					LoweringValueId storedElement = scalarConvertUnmappedValue(state, block, origin,
-						assigned, targetValue.getType());
+						assigned, scalarCarrierPayload(state.shared, elementStorage).isNone()
+							? targetValue.getType() : elementStorage);
 					if ((uint)storedElement == 0 || state.shared.failed)
 						return (LoweringValueId)0;
 					LoweringValueId elementStride = scalarPreloadElementStride(state,
@@ -4728,9 +4871,14 @@ internal LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecut
 			}
 			else
 			{
+				LoweringValueId storedValue = scalarEncodeForStorage(state, block, origin, assigned,
+					scalarContainerElementType(state.shared, scalarBodyType(state,
+						scalarFirstSemanticOperandType(state, targetValue))));
+				if ((uint)storedValue == 0 || state.shared.failed)
+					return (LoweringValueId)0;
 				LoweringOperandId pointerOperand = state.shared.builder.appendOperand(
 					LoweringOperandKind.VALUE, (uint)pointer);
-				state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)assigned);
+				state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)storedValue);
 				scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, pointerOperand, 2);
 			}
 			if (scalarHasCompanion(state.shared, storedType))
@@ -4802,9 +4950,13 @@ internal LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecut
 				scalarOperation(value.getOperator()), value.getType(), LoweringValueCategory.SCALAR,
 				origin, first, 2, index);
 		}
+		LoweringValueId assignedStorage = scalarEncodeForStorage(state, block, origin, assigned,
+			assignedLocalType);
+		if ((uint)assignedStorage == 0 || state.shared.failed)
+			return (LoweringValueId)0;
 		LoweringOperandId localOperand = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
 			(uint)local);
-		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)assigned);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)assignedStorage);
 		scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, localOperand, 2);
 		if (value.getOperator() == SemanticExecutableOperator.ASSIGN
 			&& !value.getLocal().isNone()
@@ -4828,8 +4980,16 @@ internal LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecut
 			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)length);
 			scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, lengthOperand, 2);
 		}
-		LoweringValueId result = scalarEmitValue(state, block, LoweringOpcode.LOAD, LoweringOperationKind.NONE,
-			value.getType(), LoweringValueCategory.LOCAL, origin, localOperand, 1, index);
+		LoweringValueId result = (LoweringValueId)0;
+		if (!scalarCarrierStorageFor(state.shared, assignedLocalType, value.getType()).isNone())
+		{
+			result = scalarConvertUnmappedValue(state, block, origin, assignedStorage, value.getType());
+			if ((uint)result != 0)
+				state.values[index] = result;
+		}
+		else
+			result = scalarEmitValue(state, block, LoweringOpcode.LOAD, LoweringOperationKind.NONE,
+				value.getType(), LoweringValueCategory.LOCAL, origin, localOperand, 1, index);
 		if (scalarHasCompanion(state.shared, assignedLocalType))
 		{
 			LoweringLocalId lengthLocal = scalarCompanionLocal(state, value.getLocal());
@@ -4992,11 +5152,25 @@ internal LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecut
 			scalarCopyBackErasedArguments(state, block, origin, copyBackStart);
 			return (LoweringValueId)0;
 		}
+		SemanticTypeId carrierResult = arrayResult ? (SemanticTypeId)0
+			: scalarCallCarrierType(state, value, selected, selected.getResultType());
 		LoweringValueId result = scalarEmitValue(state, block, callOpcode,
 			LoweringOperationKind.NONE, (arrayResult ? semanticExpandedLeafType(state.shared.types,
-				scalarSignatureCompanionResult(state.shared, selected), 0, state.shared.target) : value.getType()), LoweringValueCategory.CALL_RESULT,
+				scalarSignatureCompanionResult(state.shared, selected), 0, state.shared.target)
+				: carrierResult.isNone() ? value.getType() : carrierResult), LoweringValueCategory.CALL_RESULT,
 			origin, first, argumentCount + 1, index,
 			value.getSelectedCallSpec().runtimePlanKey);
+		if ((uint)result != 0 && !carrierResult.isNone())
+		{
+			// The callee returns the carrier; the call's value is its payload view.
+			LoweringValueId decoded = scalarConvertUnmappedValue(state, block, origin, result,
+				value.getType());
+			if ((uint)decoded == 0 || state.shared.failed)
+				return (LoweringValueId)0;
+			scalarCopyBackErasedArguments(state, block, origin, copyBackStart);
+			state.values[index] = decoded;
+			return decoded;
+		}
 		if (!scalarCopyBackErasedArguments(state, block, origin, copyBackStart))
 			return (LoweringValueId)0;
 		if (externCall && (uint)result != 0)
@@ -5085,8 +5259,10 @@ internal LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecut
 				fieldDescriptor.getType(), category, origin, first, operandCount + 1);
 			if ((uint)loaded == 0 || state.shared.failed)
 				return (LoweringValueId)0;
-			LoweringValueId result = scalarConvertUnmappedValue(state, block, origin,
-				loaded, value.getType());
+			LoweringValueId result = state.rawCarrierTarget == id
+				&& !scalarCarrierStorageFor(state.shared, fieldDescriptor.getType(),
+					value.getType()).isNone()
+				? loaded : scalarConvertUnmappedValue(state, block, origin, loaded, value.getType());
 			if ((uint)result != 0 && scalarHasCompanion(state.shared, value.getType()))
 			{
 				LoweringFieldId lengthField = scalarCompanionField(state.shared, field);
@@ -5171,6 +5347,17 @@ internal LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecut
 				? (scalarIsErasedGenericType(state.shared, value.getType()) || aggregateElement
 					? LoweringValueCategory.ADDRESS : LoweringValueCategory.ELEMENT)
 				: LoweringValueCategory.ARRAY;
+		SemanticTypeId carrierElement = value.getKind() == SemanticExecutableValueKind.ELEMENT_ACCESS
+			? scalarCarrierStorageFor(state.shared, scalarContainerElementType(state.shared,
+				scalarBodyType(state, scalarFirstSemanticOperandType(state, value))), value.getType())
+			: (SemanticTypeId)0;
+		if (!carrierElement.isNone())
+		{
+			// An element of carrier storage is read at the carrier's width and decoded.
+			LoweringValueId stored = scalarEmitUnmappedValue(state, block, opcode, carrierElement,
+				category, origin, first, value.getOperandCount() + value.getArgumentCount() + 1);
+			return scalarFinishCarrierRead(state, block, origin, id, stored, value.getType(), index);
+		}
 		return scalarEmitValue(state, block, opcode, LoweringOperationKind.NONE,
 			value.getType(), category, origin, first, value.getOperandCount()
 				+ value.getArgumentCount()
@@ -6950,10 +7137,192 @@ LoweringValueId scalarConvertUnmappedValue(ScalarBodyState* state,
 {
 	if ((uint)source == 0 || destinationType.isNone())
 		return (LoweringValueId)0;
+	SemanticTypeId sourceType = state.shared.builder.getValue((uint)source - 1).getType();
+	if (!scalarCarrierPayload(state.shared, sourceType).isNone()
+		|| !scalarCarrierPayload(state.shared, destinationType).isNone())
+		return scalarConvertCarrierValue(state, block, origin, source, sourceType, destinationType);
+	return scalarEmitPlainConversion(state, block, origin, source, destinationType);
+}
+
+/// Emits one numeric or width conversion of [source] to [destinationType].
+LoweringValueId scalarEmitPlainConversion(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId source, SemanticTypeId destinationType,
+	LoweringInstructionFlags flags = LoweringInstructionFlags.SUPPORTED)
+{
 	LoweringOperandId operand = state.shared.builder.appendOperand(
 		LoweringOperandKind.VALUE, (uint)source);
 	return scalarEmitUnmappedValue(state, block, LoweringOpcode.CONVERT,
-		destinationType, LoweringValueCategory.CONVERSION, origin, operand, 1);
+		destinationType, LoweringValueCategory.CONVERSION, origin, operand, 1,
+		LoweringOperationKind.NONE, flags);
+}
+
+/// Returns the carried `V` when [type] is, ignoring qualifiers, an integer carrier `C<V>`.
+SemanticTypeId scalarCarrierPayload(ScalarLoweringState* state, SemanticTypeId type)
+{
+	if (type.isNone())
+		return (SemanticTypeId)0;
+	SemanticTypeDescriptor descriptor = state.types.getType(scalarUnqualifiedType(state, type));
+	return descriptor.getKind() == SemanticTypeKind.CARRIER
+		? descriptor.relatedType : (SemanticTypeId)0;
+}
+
+/// Returns the unsigned integer that holds the bits of a floating payload of [bitWidth].
+SemanticTypeId scalarFloatBitsType(ScalarLoweringState* state, uint bitWidth) =>
+	state.types.getPrimitive(bitWidth == 64 ? SemanticPrimitiveKind.ULONG
+		: SemanticPrimitiveKind.UINT);
+
+/// Reads the carried payload out of the carrier value [carrier].
+/// @remarks A floating payload keeps its exact bits: the carrier is narrowed to the payload's
+/// width and reinterpreted, never numerically converted. Every other payload narrows through
+/// the ordinary integer or pointer conversion, which keeps its signedness.
+LoweringValueId scalarDecodeCarrierValue(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId carrier, SemanticTypeId payload)
+{
+	LoweringScalarType payloadScalar = default;
+	if (!scalarClassifyType(state.shared, payload, out payloadScalar))
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()),
+			LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (LoweringValueId)0;
+	}
+	if (payloadScalar.getKind() != LoweringScalarKind.FLOATING_POINT)
+		return scalarEmitPlainConversion(state, block, origin, carrier, payload);
+	LoweringValueId bits = scalarEmitPlainConversion(state, block, origin, carrier,
+		scalarFloatBitsType(state.shared, payloadScalar.getBitWidth()));
+	if ((uint)bits == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	return scalarEmitPlainConversion(state, block, origin, bits, payload,
+		(LoweringInstructionFlags)((uint)LoweringInstructionFlags.SUPPORTED
+			| (uint)LoweringInstructionFlags.REPRESENTATION_PRESERVING));
+}
+
+/// Stores the payload [value] in a carrier of type [carrierType] with every carrier bit defined.
+/// @remarks Signed payloads sign-extend and unsigned, boolean and character payloads zero-extend,
+/// which the integer conversion already does from the payload's own signedness. A floating
+/// payload reinterprets its bits as an unsigned integer first, so the unused high bits are zero.
+LoweringValueId scalarEncodeCarrierValue(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId value, SemanticTypeId payload,
+	SemanticTypeId carrierType)
+{
+	LoweringScalarType payloadScalar = default;
+	if (!scalarClassifyType(state.shared, payload, out payloadScalar))
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()),
+			LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (LoweringValueId)0;
+	}
+	if (payloadScalar.getKind() != LoweringScalarKind.FLOATING_POINT)
+		return scalarEmitPlainConversion(state, block, origin, value, carrierType);
+	LoweringValueId bits = scalarEmitPlainConversion(state, block, origin, value,
+		scalarFloatBitsType(state.shared, payloadScalar.getBitWidth()),
+		(LoweringInstructionFlags)((uint)LoweringInstructionFlags.SUPPORTED
+			| (uint)LoweringInstructionFlags.REPRESENTATION_PRESERVING));
+	if ((uint)bits == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	return scalarEmitPlainConversion(state, block, origin, bits, carrierType);
+}
+
+/// Returns the element type that indexing a container of [containerType] reads and writes, or
+/// none when [containerType] is not an array, fixed array or pointer.
+SemanticTypeId scalarContainerElementType(ScalarLoweringState* state, SemanticTypeId containerType)
+{
+	if (containerType.isNone())
+		return (SemanticTypeId)0;
+	SemanticTypeDescriptor container = state.types.getType(
+		scalarUnqualifiedType(state, containerType));
+	SemanticTypeKind kind = container.getKind();
+	return kind == SemanticTypeKind.ARRAY || kind == SemanticTypeKind.FIXED_ARRAY
+		|| kind == SemanticTypeKind.POINTER ? container.relatedType : (SemanticTypeId)0;
+}
+
+/// Returns the carrier of [storageType] when storage of that type holds an integer carrier that
+/// [viewType] reads as its payload, or none when storage and view share one representation.
+SemanticTypeId scalarCarrierStorageFor(ScalarLoweringState* state, SemanticTypeId storageType,
+	SemanticTypeId viewType)
+{
+	if (storageType.isNone() || viewType.isNone() || storageType == viewType
+		|| scalarCarrierPayload(state, storageType).isNone())
+		return (SemanticTypeId)0;
+	return storageType;
+}
+
+/// Finishes a read of carrier storage: the stored carrier [stored] is decoded to [viewType],
+/// except for the operand of a whole-carrier comparison, which keeps every carrier bit.
+LoweringValueId scalarFinishCarrierRead(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, SemanticExecutableValueId id, LoweringValueId stored,
+	SemanticTypeId viewType, uint index)
+{
+	LoweringValueId result = state.rawCarrierTarget == id ? stored
+		: scalarConvertUnmappedValue(state, block, origin, stored, viewType);
+	if ((uint)result != 0)
+		state.values[index] = result;
+	return result;
+}
+
+/// Lowers [operand] as the carrier [carrier] with every bit kept, for a whole-carrier comparison.
+/// @remarks A read of carrier storage is not decoded. `default` is the zero carrier, and any
+/// other value is encoded into the carrier.
+LoweringValueId scalarLowerRawCarrierOperand(ScalarBodyState* state,
+	SemanticExecutableValueId operand, SemanticTypeId carrier, LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	SemanticExecutableValueDescriptor descriptor = state.executable.getValue((uint)operand - 1);
+	if (descriptor.getKind() == SemanticExecutableValueKind.DEFAULT_VALUE)
+		return scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT, carrier,
+			LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0);
+	state.rawCarrierTarget = operand;
+	LoweringValueId raw = scalarLowerValue(state, operand, block);
+	state.rawCarrierTarget = (SemanticExecutableValueId)0;
+	if ((uint)raw == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	if (state.shared.builder.getValue((uint)raw - 1).getType() == carrier)
+		return raw;
+	return scalarEncodeForStorage(state, block, origin, raw, carrier);
+}
+
+/// Returns [value] encoded for carrier storage of [storageType] when [storageType] holds a
+/// carrier, and [value] unchanged for every other storage.
+LoweringValueId scalarEncodeForStorage(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId value, SemanticTypeId storageType)
+{
+	if ((uint)value == 0 || storageType.isNone()
+		|| scalarCarrierPayload(state.shared, storageType).isNone())
+		return value;
+	return scalarConvertUnmappedValue(state, block, origin, value, storageType);
+}
+
+/// Converts [source] to [destinationType] when either side is an integer carrier.
+/// @remarks The source carrier is decoded to its payload, the payload converts to the
+/// destination's payload (or to the destination itself) like any other conversion, and the
+/// result is encoded into the destination carrier. A conversion between the same carrier type
+/// copies every bit unchanged.
+LoweringValueId scalarConvertCarrierValue(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId source, SemanticTypeId sourceType,
+	SemanticTypeId destinationType)
+{
+	if (scalarUnqualifiedType(state.shared, sourceType)
+		== scalarUnqualifiedType(state.shared, destinationType))
+		return source;
+	SemanticTypeId sourcePayload = scalarCarrierPayload(state.shared, sourceType);
+	SemanticTypeId destinationPayload = scalarCarrierPayload(state.shared, destinationType);
+	LoweringValueId current = source;
+	SemanticTypeId currentType = sourceType;
+	if (!sourcePayload.isNone())
+	{
+		current = scalarDecodeCarrierValue(state, block, origin, source, sourcePayload);
+		currentType = sourcePayload;
+	}
+	if ((uint)current == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	SemanticTypeId view = destinationPayload.isNone() ? destinationType : destinationPayload;
+	if (scalarUnqualifiedType(state.shared, currentType) != scalarUnqualifiedType(state.shared, view))
+		current = scalarEmitPlainConversion(state, block, origin, current, view);
+	if ((uint)current == 0 || state.shared.failed || destinationPayload.isNone())
+		return current;
+	return scalarEncodeCarrierValue(state, block, origin, current, destinationPayload,
+		destinationType);
 }
 
 LoweringValueId scalarEmitValue(ScalarBodyState* state, LoweringBlockId block,
@@ -7004,11 +7373,12 @@ LoweringValueId scalarEmitCallResult(ScalarBodyState* state, LoweringBlockId blo
 internal LoweringValueId scalarEmitUnmappedValue(ScalarBodyState* state, LoweringBlockId block,
 	LoweringOpcode opcode, SemanticTypeId type, LoweringValueCategory category,
 	LoweringOriginId origin, LoweringOperandId first, uint count,
-	LoweringOperationKind operation = LoweringOperationKind.NONE)
+	LoweringOperationKind operation = LoweringOperationKind.NONE,
+	LoweringInstructionFlags flags = LoweringInstructionFlags.SUPPORTED)
 {
 	type = scalarBodyType(state, type);
 	LoweringInstructionId instruction = state.shared.builder.appendInstruction(block, opcode,
-		operation, (LoweringValueId)0, first, count, origin);
+		operation, (LoweringValueId)0, first, count, origin, flags);
 	LoweringScalarType scalar = default;
 	if (!scalarClassifyType(state.shared, type, out scalar))
 	{
@@ -7443,8 +7813,19 @@ bool scalarAppendExpandedCallArgument(ScalarBodyState* state,
 				? scalarAppendExpandedValue(state, argument.getValue(), block, destination, count)
 				: scalarAppendOutArrayArgument(state, argument.getValue(), block, origin, destination, count);
 		if (scalarIsScalarReferenceParameterDescriptor(state.shared, parameter))
+		{
+			// An `in` of a represented `T` reads carrier storage, so any other value is encoded
+			// into a temporary carrier first.
+			SemanticTypeId inputCarrier = ((uint)parameter.getFlags()
+				& (uint)SemanticParameterFlags.OUT) == 0
+				? scalarCallCarrierType(state, call, selected, parameter.getType())
+				: (SemanticTypeId)0;
+			if (!inputCarrier.isNone())
+				return scalarAppendCarrierInputArgument(state, inputCarrier, argument.getValue(),
+					block, origin, destination, count);
 			return scalarAppendReferenceSlotArgument(state, parameter, argument.getValue(),
 				block, origin, destination, count);
+		}
 	}
 	LoweringValueId primary = scalarLowerCallArgument(state, call, selected, argument,
 		block, origin);
@@ -8095,6 +8476,38 @@ bool scalarAppendOutSlotArgument(ScalarBodyState* state,
 
 /// Appends the address for a scalar `in` or `out` slot. An `in` argument that names no
 /// storage of its own, or names a by-value parameter, is passed through a temporary.
+/// Appends the address of a carrier of type [carrier] that holds [value] for an `in` parameter
+/// of a represented `T`. A forwarded reference passes its own address; any other value is
+/// copied, or encoded, into a temporary carrier so the callee reads exactly one carrier.
+bool scalarAppendCarrierInputArgument(ScalarBodyState* state, SemanticTypeId carrier,
+	SemanticExecutableValueId value, LoweringBlockId block, LoweringOriginId origin,
+	LoweringValueId[] destination, uint* count)
+{
+	if (state == null || count == null || *count >= destination.length || value.isNone())
+		return false;
+	SemanticExecutableValueDescriptor source = state.executable.getValue((uint)value - 1);
+	if (source.getKind() == SemanticExecutableValueKind.DEREFERENCE
+		|| (source.getKind() == SemanticExecutableValueKind.LOAD
+			&& scalarIsScalarReferenceLocal(state, source.getLocal())))
+		return scalarAppendOutSlotArgument(state, value, block, origin, destination, count);
+	LoweringValueId raw = scalarLowerRawCarrierOperand(state, value, carrier, block, origin);
+	if ((uint)raw == 0 || state.shared.failed)
+		return false;
+	LoweringLocalId temporary = scalarAppendStorageTemporary(state, carrier, origin);
+	if ((uint)temporary == 0 || state.shared.failed)
+		return false;
+	LoweringOperandId target = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)temporary);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)raw);
+	scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, target, 2);
+	LoweringValueId address = scalarEmitAddressOf(state, block, origin,
+		state.shared.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)temporary), carrier);
+	if ((uint)address == 0 || state.shared.failed)
+		return false;
+	destination[(*count)++] = address;
+	return true;
+}
+
 bool scalarAppendReferenceSlotArgument(ScalarBodyState* state,
 	SemanticParameterDescriptor parameter, SemanticExecutableValueId value,
 	LoweringBlockId block, LoweringOriginId origin, LoweringValueId[] destination, uint* count) =>
@@ -8229,6 +8642,10 @@ LoweringValueId scalarLowerCallArgument(ScalarBodyState* state,
 		if ((uint)value == 0 || parameter.getKind() != SemanticParameterKind.VALUE
 			|| scalarIsErasedGenericType(state.shared, parameter.getType()))
 			return value;
+		// A represented parameter receives the argument encoded as the carrier `R<A>`.
+		SemanticTypeId carrier = scalarCallCarrierType(state, call, selected, parameter.getType());
+		if (!carrier.isNone())
+			return scalarConvertUnmappedValue(state, block, origin, value, carrier);
 		// An implicitly-convertible argument whose own type still differs from
 		// the parameter's (e.g. an `int` literal passed where an `unsigned`
 		// parameter is declared) reaches here unconverted: binding accepts the
@@ -8478,7 +8895,11 @@ LoweringValueId scalarLowerConstructionArgument(ScalarBodyState* state,
 		construction.getStorageType(), parameter.getType(), state.shared.target);
 	if (carrier == parameter.getType())
 		return value;
-	return scalarConvertUnmappedValue(state, block, origin, value, carrier);
+	// A represented parameter takes the argument encoded as the carrier `R<A>`.
+	SemanticTypeId encoded = scalarInstanceCarrierType(state, construction.getStorageType(),
+		parameter.getType());
+	return scalarConvertUnmappedValue(state, block, origin, value,
+		encoded.isNone() ? carrier : encoded);
 }
 
 bool scalarSelectedCallIsExtern(ScalarBodyState* state,
