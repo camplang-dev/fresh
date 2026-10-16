@@ -439,7 +439,7 @@ bool scalarFailureIsBodyLocal(LoweringDiagnosticCode code) =>
 	|| code == LoweringDiagnosticCode.ERASED_LOCAL_REQUIRES_STACKALLOC
 	|| code == LoweringDiagnosticCode.MISSING_SIZE_CAPABILITY
 	|| code == LoweringDiagnosticCode.MISSING_VTABLE_CAPABILITY
-	|| code == LoweringDiagnosticCode.NONCOPYING_ERASED_COPY;
+	|| code == LoweringDiagnosticCode.NONCOPYABLE_SIZE_ARGUMENT;
 
 /// Moves a body-local failure into the failure set and clears it, so lowering
 /// continues with the next demanded body.
@@ -2314,7 +2314,7 @@ uint scalarAppendCallCapabilities(ScalarBodyState* state,
 			parameter.getKind() == SemanticParameterKind.VTABLEOF
 				? parameter.getType() : parameter.getCapabilityType());
 		LoweringValueId capability = parameter.getKind() == SemanticParameterKind.SIZEOF
-			? scalarLowerSizeCapability(state, capabilityType, block)
+			? scalarLowerSizeCapability(state, capabilityType, block, call.getLocation())
 			: parameter.getKind() == SemanticParameterKind.TYPENAMEOF
 				? scalarLowerTypeNameCapability(state, capabilityType,
 					parameter.getType(), block)
@@ -2356,9 +2356,12 @@ SemanticTypeId scalarCallCapabilityType(ScalarBodyState* state,
 	return declaredType;
 }
 
+/// Supplies a `sizeof` capability for [capabilityType]. The capability is a checked copy
+/// obligation: a concrete operand must be copyable, whether or not the callee reads the slot.
 LoweringValueId scalarLowerSizeCapability(ScalarBodyState* state,
 	SemanticTypeId capabilityType,
-	LoweringBlockId block)
+	LoweringBlockId block,
+	SourceLocation location = default)
 {
 	if (capabilityType.isNone())
 	{
@@ -2375,8 +2378,24 @@ LoweringValueId scalarLowerSizeCapability(ScalarBodyState* state,
 		scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
 		return (LoweringValueId)0;
 	}
+	if (!state.shared.types.isCopyable(capabilityType, state.shared.target))
+	{
+		scalarFail(state.shared, NONCOPYABLE_SIZE_ARGUMENT, state.executable.getOwner(),
+			(uint)location.document != 0 ? location
+				: scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()));
+		return (LoweringValueId)0;
+	}
+	return scalarEmitSizeConstant(state, capabilityType, block);
+}
+
+/// Emits the byte size of the concrete [type] as a `nuint` constant, without the copy
+/// obligation of a `sizeof` capability argument.
+LoweringValueId scalarEmitSizeConstant(ScalarBodyState* state,
+	SemanticTypeId type,
+	LoweringBlockId block)
+{
 	SemanticTypeLayout layout = getSemanticTypeLayout(state.shared.types,
-		capabilityType, state.shared.target);
+		type, state.shared.target);
 	if (!layout.available())
 	{
 		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
@@ -2388,6 +2407,63 @@ LoweringValueId scalarLowerSizeCapability(ScalarBodyState* state,
 	return scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
 		state.shared.types.getPrimitive(SemanticPrimitiveKind.NUINT),
 		LoweringValueCategory.CAPABILITY, state.rootOrigin, size, 1);
+}
+
+/// Reports whether [interfaceType] declares a lifecycle constructor, whose witness carries the
+/// implementer's allocation size in its receiver field.
+bool scalarInterfaceDeclaresConstructor(ScalarLoweringState* state, SemanticTypeId interfaceType)
+{
+	SymbolId owner = state.types.getType(interfaceType).symbol;
+	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+		if (candidate.getOwner() == owner
+			&& candidate.getKind() == SemanticCallableKind.CONSTRUCTOR
+			&& ((uint)candidate.getFlags() & (uint)SemanticCallableFlags.GENERATED) == 0)
+			return true;
+	}
+	return false;
+}
+
+/// Reads the allocation size of a witness-only construction of the void-represented
+/// [storageType] from its lifecycle witness. Returns zero when no lifecycle witness is available.
+LoweringValueId scalarWitnessAllocationSize(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	SemanticTypeId storageType,
+	LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	SemanticSignatureId lifecycle = value.getSelectedSignature();
+	if (lifecycle.isNone())
+		return (LoweringValueId)0;
+	SemanticSignatureDescriptor contract = state.shared.signatures.getSignature(lifecycle);
+	SymbolDescriptor generated = scalarFindSymbol(state.shared, contract.getSymbol());
+	if (generated.getContract().getOrigin() == SymbolOriginKind.DECLARATION_EXPANSION)
+	{
+		SemanticSignatureId source = state.shared.signatures.findBySymbol(
+			generated.getContract().getSourceOrigin());
+		if (!source.isNone())
+			contract = state.shared.signatures.getSignature(source);
+	}
+	SemanticTypeId interfaceType = state.shared.types.findBySymbol(contract.getOwner());
+	if (contract.getKind() != SemanticCallableKind.CONSTRUCTOR || interfaceType.isNone()
+		|| state.shared.types.getType(interfaceType).getKind() != SemanticTypeKind.INTERFACE)
+		return (LoweringValueId)0;
+	LoweringValueId witness = scalarCapabilityValue(state, SemanticParameterKind.VTABLEOF,
+		storageType, interfaceType, block);
+	if ((uint)witness == 0 || scalarInterfaceSlotCount(state.shared, interfaceType) < 2
+		|| !scalarPrepareInterfaceCarrier(state.shared, interfaceType))
+		return (LoweringValueId)0;
+	LoweringAggregateId aggregate = scalarInterfaceCarrierAggregate(state.shared, interfaceType);
+	if ((uint)aggregate == 0)
+		return (LoweringValueId)0;
+	LoweringAggregateDescriptor layout = state.shared.builder.getAggregate((uint)aggregate - 1);
+	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)witness);
+	state.shared.builder.appendOperand(LoweringOperandKind.FIELD, layout.getFirstField());
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.FIELD_LOAD,
+		state.shared.types.getPrimitive(SemanticPrimitiveKind.NUINT),
+		LoweringValueCategory.CAPABILITY, origin, first, 2);
 }
 
 /// Materializes the bootstrap-compatible `typenameof` contribution of a
@@ -2516,6 +2592,21 @@ LoweringValueId scalarLowerVtableCapability(ScalarBodyState* state,
 		interfaceType, LoweringValueCategory.CAPABILITY, state.rootOrigin, type, 1);
 	if ((uint)carrier == 0 || state.shared.failed)
 		return (LoweringValueId)0;
+	// A witness has no receiver, so a lifecycle witness keeps the implementer's allocation
+	// size in the receiver field: the allocation of a witness-only construction reads it.
+	if (scalarInterfaceDeclaresConstructor(state.shared, interfaceType))
+	{
+		LoweringValueId witnessSize = scalarEmitSizeConstant(state, concreteType, block);
+		if ((uint)witnessSize == 0 || state.shared.failed)
+			return (LoweringValueId)0;
+		LoweringOperandId sizeStore = state.shared.builder.appendOperand(
+			LoweringOperandKind.VALUE, (uint)carrier);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)witnessSize);
+		state.shared.builder.appendOperand(LoweringOperandKind.FIELD, layout.getFirstField());
+		scalarEmitVoid(state, block, LoweringOpcode.FIELD_STORE, state.rootOrigin, sizeStore, 3);
+		if (state.shared.failed)
+			return (LoweringValueId)0;
+	}
 	for (uint slot = 0; slot < slotCount; slot++)
 	{
 		SymbolId requirement = scalarInterfaceMethodAt(state.shared, interfaceType, slot);
@@ -3883,6 +3974,17 @@ internal LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecut
 				if (scalarHasCompanion(state.shared, value.getType()))
 					state.companions[index] = scalarCompanionValue(state, pointer, block);
 				return primary;
+			}
+			// A void-represented local is explicit storage that its slot already addresses, so
+			// the address of the local is the storage address.
+			if (addressed.getKind() == SemanticExecutableValueKind.LOAD
+				&& !addressed.getLocal().isNone()
+				&& scalarIsErasedGenericType(state.shared, scalarBodyType(state,
+					addressed.getType())))
+			{
+				LoweringValueId storage = scalarLowerValue(state, addressed.getId(), block);
+				state.values[index] = storage;
+				return storage;
 			}
 			SemanticTypeId addressedStorage = scalarAddressedErasedStorage(state, addressed);
 			if (!addressedStorage.isNone()
@@ -5302,8 +5404,11 @@ LoweringValueId scalarLowerConstruction(
 			LoweringValueId size = scalarCapabilityValue(state,
 				SemanticParameterKind.SIZEOF, storageType, (SemanticTypeId)0, block);
 			if ((uint)size == 0)
+				size = scalarWitnessAllocationSize(state, value, storageType, block, origin);
+			if ((uint)size == 0)
 			{
-				scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+				if (!state.shared.failed)
+					scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
 				return (LoweringValueId)0;
 			}
 			SemanticSignatureId lifecycle = value.getSelectedSignature();
@@ -7776,16 +7881,12 @@ internal LoweringValueId scalarStorageSizeValue(ScalarBodyState* state, Semantic
 }
 
 /// Reports whether an erased value of [type] may be copied by its runtime size,
-/// failing at [location] with the cause when it may not: `T: any` is never
-/// copyable, and a copyable `T` still needs its `sizeof(T)` capability.
+/// failing at [location] with the cause when it may not: copying needs the
+/// checked `sizeof(T)` capability.
 bool scalarErasedCopyAllowed(ScalarBodyState* state, SemanticTypeId type,
 	LoweringValueId size, SourceLocation location)
 {
-	SemanticTypeDescriptor descriptor = state.shared.types.getType(type);
-	if (descriptor.getKind() == SemanticTypeKind.GENERIC_PARAMETER
-		&& (SemanticGenericConstraint)descriptor.componentStart == SemanticGenericConstraint.ANY)
-		scalarFail(state.shared, NONCOPYING_ERASED_COPY, state.executable.getOwner(), location);
-	else if ((uint)size == 0)
+	if ((uint)size == 0)
 		scalarFail(state.shared, MISSING_SIZE_CAPABILITY, state.executable.getOwner(), location);
 	return !state.shared.failed;
 }
@@ -7801,8 +7902,7 @@ bool scalarIsErasedGenericType(ScalarLoweringState* state, SemanticTypeId type)
 		return false;
 	SemanticGenericConstraint constraint = (SemanticGenericConstraint)
 		state.types.getType(type).componentStart;
-	return constraint != SemanticGenericConstraint.INTEGER
-		&& constraint != SemanticGenericConstraint.NATURAL;
+	return constraint == SemanticGenericConstraint.VOID;
 }
 
 bool scalarParameterHasFlag(ScalarBodyState* state,
@@ -9272,34 +9372,41 @@ uint scalarConstructionGenericInterfaceDependencies(
 	if (declaration.isNone()
 		|| state.types.getType(declaration).getKind() != SemanticTypeKind.CLASS)
 		return dependencyCount;
-	for (uint typeIndex = 0; typeIndex < state.types.getTypeCount(); typeIndex++)
+	SymbolId classSymbol = state.types.getType(declaration).symbol;
+	for (uint constructorIndex = 0; constructorIndex < state.signatures.getSignatureCount();
+		constructorIndex++)
 	{
-		SemanticTypeDescriptor parameter = state.types.getType((SemanticTypeId)(typeIndex + 1));
-		if (parameter.getKind() != SemanticTypeKind.GENERIC_PARAMETER
-			|| parameter.relatedType != declaration
-			|| (SemanticGenericConstraint)parameter.componentStart
-				!= SemanticGenericConstraint.INTERFACE)
+		SemanticSignatureDescriptor constructor = state.signatures.getSignatureAt(constructorIndex);
+		if (constructor.getOwner() != classSymbol
+			|| constructor.getKind() != SemanticCallableKind.CONSTRUCTOR)
 			continue;
-		SemanticTypeId concrete = state.types.substituteGenericInstanceType(instance,
-			parameter.id, state.target);
-		if (concrete.isNone() || state.types.getType(concrete).getKind()
-			== SemanticTypeKind.GENERIC_PARAMETER)
-			continue;
-		SemanticTypeId interfaceType = (SemanticTypeId)parameter.componentCount;
-		uint slots = scalarInterfaceSlotCount(state, interfaceType);
-		for (uint slot = 0; slot < slots && dependencyCount < dependencies.length; slot++)
+		for (uint ordinal = 0; ordinal < constructor.getParameterCount(); ordinal++)
 		{
-			SymbolId method = scalarInterfaceMethodAt(state, interfaceType, slot);
-			SemanticSignatureId implementation = state.signatures.findBySymbol(
-				scalarConcreteMethod(state, concrete, method));
-			if (implementation.isNone())
+			SemanticParameterDescriptor witness = state.signatures.getParameter(
+				constructor.getId(), ordinal);
+			if (witness.getKind() != SemanticParameterKind.VTABLEOF)
 				continue;
-			bool present = false;
-			for (uint existing = 0; existing < dependencyCount; existing++)
-				if (dependencies[existing] == implementation)
-					present = true;
-			if (!present)
-				dependencies[dependencyCount++] = implementation;
+			SemanticTypeId concrete = state.types.substituteGenericInstanceType(instance,
+				witness.getType(), state.target);
+			if (concrete.isNone() || state.types.getType(concrete).getKind()
+				== SemanticTypeKind.GENERIC_PARAMETER)
+				continue;
+			SemanticTypeId interfaceType = witness.getCapabilityType();
+			uint slots = scalarInterfaceSlotCount(state, interfaceType);
+			for (uint slot = 0; slot < slots && dependencyCount < dependencies.length; slot++)
+			{
+				SymbolId method = scalarInterfaceMethodAt(state, interfaceType, slot);
+				SemanticSignatureId implementation = state.signatures.findBySymbol(
+					scalarConcreteMethod(state, concrete, method));
+				if (implementation.isNone())
+					continue;
+				bool present = false;
+				for (uint existing = 0; existing < dependencyCount; existing++)
+					if (dependencies[existing] == implementation)
+						present = true;
+				if (!present)
+					dependencies[dependencyCount++] = implementation;
+			}
 		}
 	}
 	return dependencyCount;
@@ -11037,14 +11144,11 @@ internal bool scalarClassifyType(ScalarLoweringState* state, SemanticTypeId type
 		if (constraint == SemanticGenericConstraint.INTEGER
 			|| constraint == SemanticGenericConstraint.NATURAL)
 		{
-			SemanticPrimitiveKind carrier = semantic.getPrimitive();
-			if (carrier == SemanticPrimitiveKind.NONE)
-				carrier = constraint == SemanticGenericConstraint.INTEGER
-					? SemanticPrimitiveKind.NINT : SemanticPrimitiveKind.NUINT;
-			return scalarClassifyType(state, state.types.getPrimitive(carrier), out result);
+			return scalarClassifyType(state,
+				state.types.getPrimitive(semantic.getPrimitive()), out result);
 		}
-		// `any`, `copyable`, and interface constraints are transported through
-		// one erased address ABI. Concrete arguments are never consulted here.
+		// Void representation is transported through one erased address ABI. Concrete
+		// arguments are never consulted here.
 		result = scalarTargetPointer(state, LoweringScalarKind.POINTER);
 		return true;
 	}

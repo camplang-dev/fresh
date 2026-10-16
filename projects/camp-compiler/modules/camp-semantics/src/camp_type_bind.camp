@@ -37,6 +37,8 @@ public SemanticTypeBindResult bindSemanticTypes(
 				symbol.document, symbol.span)))
 			return semanticFirstFailure(types);
 	}
+	fixed SemanticPendingRepresentation[64] pendingParameters = default;
+	uint pendingCount = 0;
 	for (uint parameterIndex = 0; parameterIndex < symbols.getSymbolCount(); parameterIndex++)
 	{
 		SymbolDescriptor parameter = symbols.getSymbol(parameterIndex);
@@ -48,36 +50,37 @@ public SemanticTypeBindResult bindSemanticTypes(
 		SyntaxTree* tree = semanticSourceTree(inputs, parameter.document);
 		SyntaxNodeDescriptor node = semanticSourceNode(tree, parameter.span,
 			SyntaxNodeKind.GENERIC_PARAMETER);
-		if (!semanticGenericConstraintSpelledValidly(tree, node))
+		SemanticGenericRepresentation selected = semanticBindGenericRepresentation(types, symbols,
+			tree, node, parameter.owner, parameter.document, target);
+		bool deferred = selected.state == SemanticGenericRepresentationState.DEFERRED
+			&& pendingCount < pendingParameters.length;
+		if (selected.state == SemanticGenericRepresentationState.DEFERRED && !deferred)
+			selected.state = SemanticGenericRepresentationState.INVALID;
+		// An invalid representation still adds the parameter as void so the declaration keeps
+		// its arity. An alias spelling is settled once every alias is bound.
+		SemanticGenericConstraint declared = SemanticGenericConstraint.VOID;
+		SemanticPrimitiveKind primitive = SemanticPrimitiveKind.NONE;
+		if (selected.state == SemanticGenericRepresentationState.RESOLVED)
 		{
-			if (semanticRecordFailure(types, semanticSourceFailure(
-				{ SemanticDiagnosticCode.INVALID_GENERIC_CONSTRAINT },
-				parameter.document, semanticFirstTypeNode(tree, node).span)))
-				return semanticFirstFailure(types);
-			continue;
+			declared = selected.constraint;
+			primitive = selected.primitive;
 		}
-		SemanticGenericConstraint constraint = semanticGenericConstraint(tree, node);
-		SemanticPrimitiveKind representation = semanticGenericRepresentation(tree, node);
-		SemanticTypeId interfaceType = (SemanticTypeId)0;
-		if (constraint == SemanticGenericConstraint.INTERFACE)
-		{
-			SemanticTypeCreateResult boundInterface = semanticBindTypeNode(types, symbols,
-				tree, semanticFirstTypeNode(tree, node), parameter.owner,
-				parameter.document, target, 0);
-			if (!boundInterface.succeeded())
-			{
-				if (semanticRecordFailure(types, semanticSourceFailure(boundInterface.diagnostic,
-					parameter.document, parameter.span)))
-					return semanticFirstFailure(types);
-				continue;
-			}
-			interfaceType = boundInterface.type;
-		}
-		SemanticTypeCreateResult added = types.addGenericParameterWithRepresentation(owner, parameter.name, constraint,
-			interfaceType, representation);
+		else if (deferred)
+			declared = SemanticGenericConstraint.NONE;
+		SemanticTypeCreateResult added = types.addGenericParameter(owner, parameter.name,
+			declared, primitive);
 		if (!added.succeeded()
 			&& semanticRecordFailure(types, semanticSourceFailure(added.diagnostic,
 				parameter.document, parameter.span)))
+			return semanticFirstFailure(types);
+		if (deferred && added.succeeded())
+			pendingParameters[pendingCount++] = { parameter.id, added.type };
+		SemanticDiagnostic invalid = { selected.explicitVoid
+			? SemanticDiagnosticCode.EXPLICIT_VOID_REPRESENTATION
+			: SemanticDiagnosticCode.INVALID_GENERIC_CONSTRAINT };
+		if (selected.state == SemanticGenericRepresentationState.INVALID
+			&& semanticRecordFailure(types, semanticSourceFailure(invalid,
+				parameter.document, semanticFirstTypeNode(tree, node).span)))
 			return semanticFirstFailure(types);
 	}
 	// A callable newtype's underlying signature may name the newtype's own generic parameters.
@@ -119,6 +122,30 @@ public SemanticTypeBindResult bindSemanticTypes(
 		if (semanticRecordFailure(types, semanticSpecFailure(aliasType,
 			SemanticSpecError.ALIAS_CYCLE, symbol.document, symbol.nameSpan)))
 			return semanticFirstFailure(types);
+	}
+	// A representation spelled through an alias is settled now that every alias has its targets.
+	for (uint pendingIndex = 0; pendingIndex < pendingCount; pendingIndex++)
+	{
+		SymbolDescriptor parameter = semanticSymbolById(symbols, pendingParameters[pendingIndex].symbol);
+		SyntaxTree* tree = semanticSourceTree(inputs, parameter.document);
+		SyntaxNodeDescriptor node = semanticSourceNode(tree, parameter.span,
+			SyntaxNodeKind.GENERIC_PARAMETER);
+		SemanticGenericRepresentation settled = semanticBindGenericRepresentation(types, symbols,
+			tree, node, parameter.owner, parameter.document, target, true);
+		if (settled.state == SemanticGenericRepresentationState.RESOLVED)
+			types.setGenericParameterRepresentation(pendingParameters[pendingIndex].type,
+				settled.constraint, settled.primitive);
+		else
+		{
+			types.setGenericParameterRepresentation(pendingParameters[pendingIndex].type,
+				SemanticGenericConstraint.VOID, SemanticPrimitiveKind.NONE);
+			SemanticDiagnostic invalid = { settled.explicitVoid
+				? SemanticDiagnosticCode.EXPLICIT_VOID_REPRESENTATION
+				: SemanticDiagnosticCode.INVALID_GENERIC_CONSTRAINT };
+			if (semanticRecordFailure(types, semanticSourceFailure(invalid,
+				parameter.document, semanticFirstTypeNode(tree, node).span)))
+				return semanticFirstFailure(types);
+		}
 	}
 	for (uint declarationIndex = 0; declarationIndex < symbols.getSymbolCount(); declarationIndex++)
 	{
@@ -381,6 +408,10 @@ SemanticTypeBindResult semanticBindField(
 		&& semanticTypeUsesGenericParameterOf(types, fieldType.type, owner, 0))
 		return semanticSourceFailure({ SemanticDiagnosticCode.STATIC_MEMBER_GENERIC_PARAMETER,
 			fieldType.type }, symbol.document, typeNode.span);
+	// A void-represented type parameter is storage of unspecified size and has no field slot.
+	if (semanticIsErasedTypeParameter(types, fieldType.type))
+		return semanticSourceFailure({ SemanticDiagnosticCode.VOID_PARAMETER_FIELD, fieldType.type },
+			symbol.document, typeNode.span);
 	OperationStatus added = types.addFieldCore(owner, symbol.id, symbol.name, fieldType.type,
 		requirement[..requirementLength], outOfScopeStatic || topLevelVariable
 			|| semanticNodeHasDirectToken(tree, member, "static"),
@@ -687,10 +718,13 @@ SemanticTypeCreateResult semanticBindErasedType(
 	if (!payload.succeeded())
 		return payload;
 	SemanticTypeKind payloadKind = types.getType(payload.type).getKind();
-	if (payloadKind == SemanticTypeKind.VOID || payloadKind == SemanticTypeKind.ERASED
-		|| semanticIsErasedTypeParameter(types, payload.type))
+	if (payloadKind == SemanticTypeKind.VOID || payloadKind == SemanticTypeKind.ERASED)
 		return semanticLocatedTypeFailure(SemanticDiagnosticCode.INVALID_ERASED_ARGUMENT,
 			payload.type, document, node.span);
+	// A void-represented type parameter is already unspecified-size storage, so `void<T>`
+	// forwards it without a second erased wrapper.
+	if (semanticIsErasedTypeParameter(types, payload.type))
+		return payload;
 	return types.wrapper(SemanticTypeKind.ERASED, payload.type);
 }
 
@@ -769,6 +803,11 @@ internal SemanticTypeCreateResult semanticBindCallableType(
 		&inParameters, &outParameters);
 	if (!parameterResult.succeeded())
 		return { parameterResult.status, default, parameterResult.diagnostic };
+	SemanticTypeCreateResult referenceSizes = semanticValidateCallableTypeReferenceSizes(types,
+		symbols, tree, list, owner, document, target, parameters[..count], inParameters | outParameters,
+		depth + 1);
+	if (!referenceSizes.succeeded())
+		return referenceSizes;
 	// Return-position `prep T[]` is the scalar length result plus a trailing
 	// `prep T[]` slot, as it is on a declaration.
 	SemanticTypeId resultType = result.type;
@@ -806,6 +845,57 @@ internal SemanticTypeCreateResult semanticBindCallableType(
 		typeSpec[..typeSpecLength], callSpec[..callSpecLength], target, prepSlot, inParameters,
 		outParameters);
 
+}
+
+/// Requires every `in` or `out` parameter of a callable type that names a void-represented type
+/// parameter to be covered by a `sizeof` capability of the same callable type.
+SemanticTypeCreateResult semanticValidateCallableTypeReferenceSizes(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor list,
+	SymbolId owner,
+	DocumentId document,
+	ResolvedTarget* target,
+	SemanticTypeId[] parameters,
+	uint referenceMask,
+	uint depth)
+{
+	if (referenceMask == 0)
+		return { OperationStatus.OK, types.getVoid(), default };
+	fixed SemanticTypeId[16] sized = default;
+	uint sizedCount = 0;
+	for (uint ordinal = 0; ordinal < list.childCount; ordinal++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(list.id, ordinal, out child) || child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.SIZEOF_PARAMETER || sizedCount >= sized.length)
+			continue;
+		SemanticTypeCreateResult capability = semanticBindTypeNode(types, symbols, tree,
+			semanticFirstTypeNode(tree, child.node), owner, document, target, depth);
+		if (capability.succeeded())
+			sized[sizedCount++] = capability.type;
+	}
+	uint parameterIndex = 0;
+	for (uint nodeIndex = 0; nodeIndex < list.childCount && parameterIndex < parameters.length;
+		nodeIndex++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(list.id, nodeIndex, out child) || child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.VALUE_PARAMETER)
+			continue;
+		uint current = parameterIndex++;
+		if (((referenceMask >> current) & 1) == 0
+			|| !semanticIsErasedTypeParameter(types, parameters[current]))
+			continue;
+		bool covered = false;
+		for (uint sizedIndex = 0; sizedIndex < sizedCount; sizedIndex++)
+			covered = covered || sized[sizedIndex] == semanticUnqualifiedType(types, parameters[current]);
+		if (!covered)
+			return semanticLocatedTypeFailure(SemanticDiagnosticCode.REFERENCE_REQUIRES_SIZE,
+				parameters[current], document, child.node.span);
+	}
+	return { OperationStatus.OK, types.getVoid(), default };
 }
 
 SemanticTypeBindResult semanticBindParameterTypes(
@@ -1134,55 +1224,72 @@ SemanticTypeBindResult semanticBindNewtypeCarriers(
 	return { OperationStatus.OK, default };
 }
 
-/// Reports whether a generic parameter spells a documented constraint: none at
-/// all, `any`, `copyable`, an integer or natural carrier, or `implements` an
-/// interface. Any other spelling would otherwise fall through to the natural carrier.
-internal bool semanticGenericConstraintSpelledValidly(
+/// Records an alias-spelled generic representation that settles after alias binding.
+internal struct SemanticPendingRepresentation
+{
+	SymbolId symbol;
+	SemanticTypeId type;
+}
+
+/// Classifies the outcome of resolving a generic parameter's declared representation.
+internal enum SemanticGenericRepresentationState
+{
+	/// The representation is known.
+	RESOLVED,
+	/// The spelling names an alias that has no target yet.
+	DEFERRED,
+	/// The spelling is not omission or one of the nine integer representations.
+	INVALID,
+}
+
+/// Describes the representation a generic parameter declares.
+internal struct SemanticGenericRepresentation
+{
+	SemanticGenericRepresentationState state;
+	SemanticGenericConstraint constraint;
+	SemanticPrimitiveKind primitive;
+	/// The spelling is the no-value `void`, which has its own diagnostic.
+	bool explicitVoid;
+}
+
+/// Resolves the representation a generic parameter declares: void when omitted, otherwise one
+/// of the nine integer representations after aliases resolve. Explicit `void`, the retired
+/// `any`, `copyable` and `implements` spellings, pointers and every other type are invalid.
+/// @remarks While [settled] is false, an alias without a target defers instead of failing.
+internal SemanticGenericRepresentation semanticBindGenericRepresentation(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
 	SyntaxTree* tree,
-	SyntaxNodeDescriptor node)
+	SyntaxNodeDescriptor node,
+	SymbolId scope,
+	DocumentId document,
+	ResolvedTarget* target,
+	bool settled = false)
 {
+	SemanticGenericRepresentation invalid = { SemanticGenericRepresentationState.INVALID };
 	if (!semanticNodeHasToken(tree, node, ":"))
-		return true;
-	return semanticNodeHasToken(tree, node, "implements")
-		|| semanticNodeHasToken(tree, node, "copyable")
-		|| semanticNodeHasToken(tree, node, "any")
-		|| semanticNodeHasToken(tree, node, "byte")
-		|| semanticNodeHasToken(tree, node, "ushort")
-		|| semanticNodeHasToken(tree, node, "short")
-		|| semanticNodeHasToken(tree, node, "uint")
-		|| semanticNodeHasToken(tree, node, "int")
-		|| semanticNodeHasToken(tree, node, "ulong")
-		|| semanticNodeHasToken(tree, node, "long")
-		|| semanticNodeHasToken(tree, node, "nint")
-		|| semanticNodeHasToken(tree, node, "nuint");
-}
-
-SemanticGenericConstraint semanticGenericConstraint(SyntaxTree* tree, SyntaxNodeDescriptor node)
-{
-	if (semanticNodeHasToken(tree, node, "implements")) return SemanticGenericConstraint.INTERFACE;
-	if (semanticNodeHasToken(tree, node, "copyable")) return SemanticGenericConstraint.COPYABLE;
-	if (semanticNodeHasToken(tree, node, "any")) return SemanticGenericConstraint.ANY;
-	if (semanticNodeHasToken(tree, node, "byte")
-		|| semanticNodeHasToken(tree, node, "ushort")
-		|| semanticNodeHasToken(tree, node, "short")
-		|| semanticNodeHasToken(tree, node, "uint")
-		|| semanticNodeHasToken(tree, node, "int")
-		|| semanticNodeHasToken(tree, node, "ulong")
-		|| semanticNodeHasToken(tree, node, "long")) return SemanticGenericConstraint.INTEGER;
-	return SemanticGenericConstraint.NATURAL;
-}
-
-SemanticPrimitiveKind semanticGenericRepresentation(SyntaxTree* tree, SyntaxNodeDescriptor node)
-{
-	if (semanticNodeHasToken(tree, node, "byte")) return SemanticPrimitiveKind.BYTE;
-	if (semanticNodeHasToken(tree, node, "ushort")) return SemanticPrimitiveKind.USHORT;
-	if (semanticNodeHasToken(tree, node, "short")) return SemanticPrimitiveKind.SHORT;
-	if (semanticNodeHasToken(tree, node, "uint")) return SemanticPrimitiveKind.UINT;
-	if (semanticNodeHasToken(tree, node, "int")) return SemanticPrimitiveKind.INT;
-	if (semanticNodeHasToken(tree, node, "ulong")) return SemanticPrimitiveKind.ULONG;
-	if (semanticNodeHasToken(tree, node, "long")) return SemanticPrimitiveKind.LONG;
-	if (semanticNodeHasToken(tree, node, "nuint")) return SemanticPrimitiveKind.NUINT;
-	return SemanticPrimitiveKind.NINT;
+		return { SemanticGenericRepresentationState.RESOLVED, SemanticGenericConstraint.VOID };
+	SyntaxNodeDescriptor typeNode = semanticFirstTypeNode(tree, node);
+	if (typeNode.id == (SyntaxId)0 || semanticNodeHasToken(tree, node, "implements"))
+		return invalid;
+	SemanticTypeCreateResult bound = semanticBindTypeNode(types, symbols, tree, typeNode, scope,
+		document, target, 0);
+	if (!bound.succeeded())
+		return invalid;
+	SemanticTypeCreateResult canonical = types.canonicalType(bound.type, target);
+	if (!canonical.succeeded())
+		return !settled && canonical.diagnostic.code == SemanticDiagnosticCode.ALIAS_CONFIGURATION_MISSING
+			? { SemanticGenericRepresentationState.DEFERRED }
+			: invalid;
+	SemanticTypeDescriptor representation = types.getType(canonical.type);
+	if (representation.kind == SemanticTypeKind.VOID)
+		return { SemanticGenericRepresentationState.INVALID, SemanticGenericConstraint.NONE,
+			SemanticPrimitiveKind.NONE, true };
+	SemanticGenericConstraint constraint = representation.kind == SemanticTypeKind.PRIMITIVE
+		? semanticCarrierConstraint(representation.primitive) : SemanticGenericConstraint.NONE;
+	if (constraint == SemanticGenericConstraint.NONE)
+		return invalid;
+	return { SemanticGenericRepresentationState.RESOLVED, constraint, representation.primitive };
 }
 
 bool semanticSourceDeclaresType(SymbolKind kind) => kind == SymbolKind.ALIAS
