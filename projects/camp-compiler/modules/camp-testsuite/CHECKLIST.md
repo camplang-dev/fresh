@@ -579,7 +579,7 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 
 - [x] **13-1-01-genericExplicitAndInferredCalls** (O, PASSING) — Explicit and inferred type arguments produce the same documented source behavior. Addition preserving SEM050 (trailing generic inference over an explicit-selector overload family).
 - [ ] **13-1-02-genericScopeOwnership** (E) — Containing type parameters are visible to members, while unrelated function parameters do not leak into other declarations.
-- [x] **13-1-03-representationCarrierGeneric** (O, PASSING) — A representation-known integral/pointer constraint permits only its documented carrier operations. Addition preserving LOW007, SEM060, SEM065. Ticket 93c2: an explicit cast passes a `T: nint` value as an `int` argument; 10-1-02 rejects the uncast flows. A cast from `int` to `T` is not covered: the bootstrap rejects it as an invalid cast while beta does not validate casts.
+- [x] **13-1-03-representationCarrierGeneric** (O, PASSING) — A represented (`T: R`) integral/pointer parameter permits only its documented carrier operations. Addition preserving LOW007, SEM060, SEM065. Ticket 93c2: an explicit cast passes a `T: nint` value as an `int` argument; 10-1-02 rejects the uncast flows. A cast from `int` to `T` is not covered: the bootstrap rejects it as an invalid cast while beta does not validate casts.
 - [x] **13-1-04-voidBorrowTransport** (O, PASSING) — Ensures a void-represented parameter passes through a pointer without a value copy, with no capability declared. Addition preserving SEM025.
 - [x] **13-1-05-voidCopyNeedsSize** (E, PASSING) — A void-represented value is not copied, assigned or returned without a sizeof(T) capability, even when every concrete caller happens to be copyable; the same operations with sizeof(T) declared are accepted.
 - [x] **13-1-06-voidDefaultFillNeedsSize** (E, PASSING) — A void-represented type parameter implies neither default fill nor arbitrary layout: a `default` result or a default store through a pointer is rejected without a sizeof(T) capability and accepted with it.
@@ -635,7 +635,7 @@ Sources: [S06] in full; [S02] — Generic Expanded Forms; [S05] — Generic Boun
 
 ### 13-2. Generic storage and recursion
 
-- [x] **13-2-01-genericCarrierFields** (O, PASSING) — Construct carrier-constrained generic aggregates and preserve field values across independent instances and cleanup. Addition preserving LOW002,LOW006,RUN005. `Slot<T: integer>` corrected to `Slot<T: int>`: `integer` was an undocumented, invalid constraint the beta binder wrongly accepted as an alias (removed from `camp_type_bind.camp`/`camp_signature_bind.camp`); `int` is the only concrete type this golden ever instantiates it with.
+- [x] **13-2-01-genericCarrierFields** (O, PASSING) — Construct generic aggregates over a represented parameter and preserve field values across independent instances and cleanup. Addition preserving LOW002,LOW006,RUN005. `Slot<T: integer>` corrected to `Slot<T: int>`: `integer` was an undocumented, invalid constraint the beta binder wrongly accepted as an alias (removed from `camp_type_bind.camp`/`camp_signature_bind.camp`); `int` is the only concrete type this golden ever instantiates it with.
 - [x] **13-2-02-genericRecursiveCalls** (O, PASSING) — Recursive generic calls preserve borrowed arguments, termination, and returned values without specialization assumptions. Addition preserving LOW036.
 
 ## 14. Callable values and explicit ascription — `14-callables/`
