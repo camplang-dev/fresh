@@ -1380,6 +1380,14 @@ SemanticExecutableValueId semanticExecutableLowerConstruction(
 		: semanticWrittenCapabilityMask(state.tree, state.signatures,
 			state.signatures.getSignature(constructor), arguments);
 	argumentCount -= semanticCapabilityMaskCount(capabilityMask);
+	SemanticArgumentBinding binding = default;
+	if (!constructor.isNone())
+		semanticBindSignatureArguments(state.signatures, constructor, state.tree, arguments,
+			capabilityMask, &binding);
+	bool bindsByName = binding.named && !binding.failed;
+	fixed SemanticExecutableValueId[SEMANTIC_ARGUMENT_BINDING_CAPACITY] byName = default;
+	if (bindsByName)
+		argumentCount = binding.slotCount;
 	uint explicitArgumentCount = argumentCount;
 	argumentCount += semanticExecutableTrailingDefaultCount(state, constructor, argumentCount);
 	uint withinOrdinal = uint.MAX;
@@ -1407,10 +1415,39 @@ SemanticExecutableValueId semanticExecutableLowerConstruction(
 	SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
 	if (!target.isNone())
 		semanticExecutableAppendOperand(state, { id, target });
-	semanticExecutableAppendArguments(state, id, arguments, capabilityMask);
 	uint ordinal = explicitArgumentCount;
+	if (bindsByName)
+	{
+		// Arguments are lowered as written and passed in parameter order.
+		uint writtenIndex = 0;
+		uint position = 0;
+		for (uint index = 0; index < arguments.childCount; index++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (!state.tree.getChild(arguments.id, index, out child)
+				|| child.kind != SyntaxChildKind.NODE
+				|| child.node.kind != SyntaxNodeKind.ARGUMENT)
+				continue;
+			bool skipped = position < 32 && ((capabilityMask >> position) & 1) != 0;
+			position++;
+			if (skipped)
+				continue;
+			SemanticExecutableValueId lowered = semanticExecutableLowerExpression(state,
+				semanticExecutableFirstExpression(state.tree, child.node));
+			byName[binding.getSlot(writtenIndex++)] = lowered;
+		}
+		ordinal = 0;
+	}
+	else
+		semanticExecutableAppendArguments(state, id, arguments, capabilityMask);
 	while (ordinal < argumentCount)
 	{
+		if (bindsByName && !byName[ordinal].isNone())
+		{
+			semanticExecutableAppendArgument(state, { id, byName[ordinal], ordinal });
+			ordinal++;
+			continue;
+		}
 		SemanticExecutableValueId defaultArgument = semanticExecutableAppendDefaultArgument(
 			state, constructor, ordinal, expression);
 		if (defaultArgument.isNone())
@@ -2131,7 +2168,22 @@ SemanticExecutableValueId semanticExecutableAppendIndirectCall(
 		callable = state.types.getType(memberValue.getType());
 	}
 	semanticExecutableAppendOperand(state, { id, callee });
+	// Named arguments fill the callable's `argX` slots; they are lowered as written and
+	// passed in slot order.
+	SemanticArgumentBinding binding = default;
+	if (semanticCallableTypeKind(callable.getKind()))
+	{
+		fixed SyntaxNodeDescriptor[SEMANTIC_ARGUMENT_BINDING_CAPACITY] written = default;
+		uint writtenCount = semanticCollectArguments(state.tree, arguments, 0, written[..]);
+		SemanticArgumentNames names = semanticCallableArgumentNames(state.types, callable);
+		semanticBindArguments(state.tree, written[..], writtenCount, &names,
+			SEMANTIC_ARGUMENT_BINDING_CAPACITY, &binding);
+	}
+	bool bindsByName = binding.named && !binding.failed
+		&& binding.slotCount == argumentCount;
+	fixed SemanticExecutableValueId[SEMANTIC_ARGUMENT_BINDING_CAPACITY] byName = default;
 	uint ordinal = 0;
+	uint writtenIndex = 0;
 	for (uint index = 0; index < arguments.childCount; index++)
 	{
 		SyntaxChildDescriptor child = default;
@@ -2139,15 +2191,22 @@ SemanticExecutableValueId semanticExecutableAppendIndirectCall(
 			|| child.kind != SyntaxChildKind.NODE
 			|| child.node.kind != SyntaxNodeKind.ARGUMENT)
 			continue;
+		uint slot = bindsByName ? binding.getSlot(writtenIndex) : ordinal;
+		writtenIndex++;
 		SemanticTypeId context = semanticCallableTypeKind(callable.getKind())
-			&& ordinal < callable.componentCount
-			? state.types.getComponent(callable.componentStart + ordinal)
+			&& slot < callable.componentCount
+			? state.types.getComponent(callable.componentStart + slot)
 			: (SemanticTypeId)0;
 		SemanticExecutableValueId argument = semanticExecutableLowerExpression(state,
 			semanticExecutableFirstExpression(state.tree, child.node), context);
 		argument = semanticExecutableConvertValue(state, argument, context);
-		semanticExecutableAppendArgument(state, { id, argument, ordinal++ });
+		if (bindsByName)
+			byName[slot] = argument;
+		else
+			semanticExecutableAppendArgument(state, { id, argument, ordinal++ });
 	}
+	for (uint slot = 0; bindsByName && slot < argumentCount; slot++)
+		semanticExecutableAppendArgument(state, { id, byName[slot], slot });
 	return id;
 }
 
@@ -2659,7 +2718,13 @@ uint semanticExecutableAppendCapturedArgument(
 		SyntaxNodeKind.ARGUMENT_LIST, 0);
 	if (arguments.id == (SyntaxId)0)
 		return length;
-	SyntaxNodeDescriptor written = semanticExecutableArgumentAt(state.tree, arguments, wanted);
+	SemanticArgumentBinding binding = default;
+	semanticBindSignatureArguments(state.signatures, callee, state.tree, arguments, 0, &binding);
+	uint writtenIndex = binding.named && !binding.failed ? binding.getWritten(wanted) : wanted;
+	if (writtenIndex == uint.MAX)
+		return length;
+	SyntaxNodeDescriptor written = semanticExecutableArgumentAt(state.tree, arguments,
+		writtenIndex);
 	if (written.id == (SyntaxId)0)
 		return length;
 	TextSpan span = semanticExecutableFirstExpression(state.tree, written).span;
@@ -3923,9 +3988,17 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 			state.signatures.getSignature(result.getSelectedSignature()), arguments);
 	uint sourceArgumentCount = semanticExecutableArgumentCount(state.tree, arguments)
 		- semanticCapabilityMaskCount(capabilityMask);
+	// Named arguments fill the slot of their parameter; the other arguments fill the free
+	// slots from the left.
+	SemanticArgumentBinding binding = default;
+	if (!result.getSelectedSignature().isNone())
+		semanticBindSignatureArguments(state.signatures, result.getSelectedSignature(),
+			state.tree, arguments, capabilityMask, &binding);
+	bool bindsByName = binding.named && !binding.failed && !opaque;
+	fixed SemanticExecutableValueId[SEMANTIC_ARGUMENT_BINDING_CAPACITY] byName = default;
 	uint rangeOrdinal = uint.MAX;
 	SyntaxNodeDescriptor range = default;
-	if (!result.getSelectedSignature().isNone())
+	if (!result.getSelectedSignature().isNone() && !bindsByName)
 	{
 		for (uint ordinal = 0; ordinal < sourceArgumentCount; ordinal++)
 		{
@@ -3943,7 +4016,8 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 			}
 		}
 	}
-	uint argumentCount = sourceArgumentCount + (rangeOrdinal == uint.MAX ? 0 : 1);
+	uint argumentCount = bindsByName ? binding.slotCount
+		: sourceArgumentCount + (rangeOrdinal == uint.MAX ? 0 : 1);
 	argumentCount += semanticExecutableTrailingDefaultCount(state,
 		result.getSelectedSignature(), argumentCount);
 	if (semanticExecutableOmitsTrailingOut(state, result.getSelectedSignature(), argumentCount))
@@ -3977,6 +4051,7 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 	}
 	uint ordinal = 0;
 	uint argumentPosition = 0;
+	uint writtenIndex = 0;
 	SemanticExecutableValueId previousArgument = (SemanticExecutableValueId)0;
 	for (uint argumentIndex = 0; argumentIndex < arguments.childCount; argumentIndex++)
 	{
@@ -3989,6 +4064,9 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 		argumentPosition++;
 		if (capabilityArgument)
 			continue;
+		if (bindsByName)
+			ordinal = binding.getSlot(writtenIndex);
+		writtenIndex++;
 		SyntaxNodeDescriptor syntax = semanticExecutableFirstExpression(state.tree, child.node);
 		if (ordinal == rangeOrdinal)
 		{
@@ -4066,10 +4144,21 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 		}
 		if (argument.isNone()) return (SemanticExecutableValueId)0;
 		previousArgument = argument;
-		semanticExecutableAppendArgument(state, { id, argument, ordinal++ });
+		if (bindsByName)
+			byName[ordinal] = argument;
+		else
+			semanticExecutableAppendArgument(state, { id, argument, ordinal++ });
 	}
+	if (bindsByName)
+		ordinal = 0;
 	while (ordinal < argumentCount)
 	{
+		if (bindsByName && !byName[ordinal].isNone())
+		{
+			semanticExecutableAppendArgument(state, { id, byName[ordinal], ordinal });
+			ordinal++;
+			continue;
+		}
 		// An omitted count paired with a range-aware start defaults to a
 		// from-end offset (`count = ^0`), measured from the receiver's length just
 		// as the open-ended range `start..` does.

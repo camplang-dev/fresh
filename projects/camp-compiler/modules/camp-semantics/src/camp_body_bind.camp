@@ -259,6 +259,8 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 				&& bodyOmitsUnavailablePropertyCapture(state, node, expression))
 				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CALLER_PROPERTY_UNAVAILABLE,
 					bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).span);
+			if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION)
+				validateSemanticNamedArguments(state, node, expression);
 			if (bodyDiscardIsRead(state.tree, node))
 				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.DISCARD_READ, node.span);
 			if (node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
@@ -2253,10 +2255,13 @@ void validateSemanticCallArguments(
 				call, state.signature, state.target, typeArguments[..])
 				== selected.getGenericParameterCount();
 	}
-	uint supplied = 0;
 	uint capabilityMask = semanticWrittenCapabilityMask(state.tree, state.signatures, selected,
 		arguments);
+	SemanticArgumentBinding binding = default;
+	semanticBindSignatureArguments(state.signatures, selected.id, state.tree, arguments,
+		capabilityMask, &binding, flattenedIdentity);
 	uint argumentPosition = 0;
+	uint writtenIndex = 0;
 	for (uint index = 0; index < arguments.childCount; index++)
 	{
 		SyntaxChildDescriptor child = default;
@@ -2267,10 +2272,11 @@ void validateSemanticCallArguments(
 		bool capabilityArgument = argumentPosition < 32
 			&& ((capabilityMask >> argumentPosition) & 1) != 0;
 		argumentPosition++;
-		if (capabilityArgument || bodyNodeHasToken(state.tree, child.node, "catch"))
+		if (capabilityArgument)
 			continue;
-		if (bodyArgumentIsNamed(state.tree, child.node))
-			return;
+		uint supplied = binding.getSlot(writtenIndex++);
+		if (bodyNodeHasToken(state.tree, child.node, "catch") || supplied >= SEMANTIC_ARGUMENT_BINDING_CAPACITY)
+			continue;
 		SyntaxNodeDescriptor expression = bodyFirstExpressionDescendant(state.tree, child.node);
 		uint valueOrdinal = 0;
 		for (uint ordinal = 0; ordinal < selected.parameterCount; ordinal++)
@@ -2320,7 +2326,6 @@ void validateSemanticCallArguments(
 					|| bodyNodeHasToken(state.tree, child.node, "out"));
 			break;
 		}
-		supplied++;
 	}
 }
 
@@ -3649,6 +3654,99 @@ internal uint bodyFirstToken(
 			== OperationStatus.OK ? required : 0;
 	}
 	return 0;
+}
+
+/// Finds the one declared callable a call that resolved to nothing names, so its arguments can
+/// still be checked by name. A name shared by several callables, or by none, finds nothing.
+SemanticSignatureId bodyUniqueNamedCallee(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor member = bodyDirectNode(state.tree, node, SyntaxNodeKind.MEMBER_POSTFIX, 0);
+	SyntaxNodeDescriptor named = member.id != (SyntaxId)0 ? member
+		: bodyFirstDirectNode(state.tree, node);
+	if (named.id == (SyntaxId)0)
+		return (SemanticSignatureId)0;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, named, name);
+	SemanticSignatureId found = (SemanticSignatureId)0;
+	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+		if (candidate.getInvokerName().compareTo(name[..length]) != 0)
+			continue;
+		if (!found.isNone())
+			return (SemanticSignatureId)0;
+		found = candidate.getId();
+	}
+	return found;
+}
+
+/// Reports each `name: value` argument of the call [node] that names no parameter of the callee
+/// or fills a slot another argument already fills, at the argument's name. The callee is the
+/// selected declaration, or the fn or delegate value the call goes through.
+void validateSemanticNamedArguments(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SemanticBoundExpressionDescriptor expression)
+{
+	SyntaxNodeDescriptor call = bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0);
+	if (call.id == (SyntaxId)0
+		|| bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 1).id != (SyntaxId)0)
+		return;
+	SyntaxNodeDescriptor list = bodyDirectNode(state.tree, call, SyntaxNodeKind.ARGUMENT_LIST, 0);
+	if (list.id == (SyntaxId)0)
+		return;
+	SemanticArgumentNames names = default;
+	uint skipMask = 0;
+	SemanticSignatureId declared = expression.selectedSignature;
+	if (declared.isNone())
+		declared = bodyUniqueNamedCallee(state, node);
+	if (!declared.isNone())
+	{
+		names = semanticSignatureArgumentNames(state.signatures, declared);
+		skipMask = semanticWrittenCapabilityMask(state.tree, state.signatures,
+			state.signatures.getSignature(declared), list);
+	}
+	else
+	{
+		SyntaxNodeDescriptor primary = bodyFirstDirectNode(state.tree, node);
+		if (primary.id == (SyntaxId)0)
+			return;
+		SemanticBoundExpressionDescriptor callee = describeSemanticExpression(state.types,
+			state.signatures, state.symbols, state.tree, primary,
+			state.locals[..state.localCount], state.signature, state.target, state.constants);
+		if (callee.type.isNone() || callee.category == SemanticValueCategory.CALLABLE)
+			return;
+		SemanticTypeDescriptor callable = state.types.getType(
+			semanticCallableCarrier(state.types, callee.type));
+		if (callable.kind != SemanticTypeKind.FUNCTION && callable.kind != SemanticTypeKind.DELEGATE
+			&& callable.kind != SemanticTypeKind.ONCE)
+			return;
+		names = semanticCallableArgumentNames(state.types, callable);
+	}
+	fixed SyntaxNodeDescriptor[SEMANTIC_ARGUMENT_BINDING_CAPACITY] arguments = default;
+	uint count = semanticCollectArguments(state.tree, list, skipMask, arguments[..]);
+	SemanticArgumentBinding binding = default;
+	semanticBindArguments(state.tree, arguments[..], count, &names,
+		SEMANTIC_ARGUMENT_BINDING_CAPACITY, &binding);
+	if (!binding.failed)
+		return;
+	for (uint index = 0; index < binding.count; index++)
+	{
+		uint slot = binding.getSlot(index);
+		if (slot != SEMANTIC_ARGUMENT_UNKNOWN_NAME && slot != SEMANTIC_ARGUMENT_DUPLICATE)
+			continue;
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] text = default;
+		uint length = bodyFirstIdentifier(state.tree, arguments[index], text);
+		TextSpan span = default;
+		span.start = arguments[index].span.start;
+		span.length = length;
+		SemanticBodyDiagnosticCode code = SemanticBodyDiagnosticCode.NAMED_ARGUMENT_DUPLICATE;
+		if (slot == SEMANTIC_ARGUMENT_UNKNOWN_NAME)
+			code = SemanticBodyDiagnosticCode.NAMED_ARGUMENT_UNKNOWN;
+		reportBodyDiagnostic(state, code, span);
+	}
 }
 
 /// Reports whether the call [node] omits a `caller(propertyname)` default while the
