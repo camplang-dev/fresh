@@ -268,6 +268,9 @@ void semanticExecutableLowerStatement(
 	if (statement.kind == SyntaxNodeKind.EXPRESSION_STATEMENT)
 	{
 		SyntaxNodeDescriptor expression = bodyFirstDirectNode(state.tree, statement);
+		// `_ = value;` evaluates the value once and keeps nothing.
+		if (semanticExecutableIsDiscardAssignment(state, expression))
+			expression = semanticExecutableLastExpression(state.tree, expression);
 		SemanticExecutableValueId value = semanticExecutableLowerExpression(state, expression);
 		SemanticExecutableValueDescriptor descriptor = semanticExecutableValue(state, value);
 		SemanticExecutableStatementKind kind = descriptor.getKind()
@@ -2457,6 +2460,239 @@ SemanticExecutableLocalId semanticExecutableCallerThrownLocal(
 	return (SemanticExecutableLocalId)0;
 }
 
+/// Reports whether [expression] is a plain assignment whose target is the discard `_`.
+bool semanticExecutableIsDiscardAssignment(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor expression)
+{
+	if (expression.kind != SyntaxNodeKind.ASSIGNMENT_EXPRESSION
+		|| semanticExecutableOperator(state.tree, expression) != SemanticExecutableOperator.ASSIGN)
+		return false;
+	return semanticExecutableIsDiscardName(state, bodyFirstDirectNode(state.tree, expression));
+}
+
+/// Reports whether [node] is exactly the write-only discard name `_`.
+bool semanticExecutableIsDiscardName(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor node)
+{
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, node, name);
+	return length == 1 && name[0] == '_' && node.span.length == 1;
+}
+
+/// Supplies a source-capture default (`caller(...)` or `sourceof(...)`) as a literal.
+/// @remarks Line and name captures describe the function containing the call; `sourceof`
+/// captures the text the caller wrote for the named parameter, empty when it was omitted.
+/// A capture that does not apply here (`propertyname` outside an accessor, or `sourcefile`,
+/// which needs the compiler request's path policy) supplies nothing, so the caller must pass the argument itself.
+SemanticExecutableValueId semanticExecutableAppendSourceCapture(
+	SemanticExecutableBindState* state,
+	SemanticSignatureId callee,
+	SemanticParameterDescriptor parameter,
+	SyntaxNodeDescriptor call,
+	SemanticExecutableValueDescriptor value)
+{
+	if (parameter.sourceCapture == SemanticSourceCaptureKind.CALLER_SOURCE_LINE)
+	{
+		if (state.types.getType(parameter.getType()).getKind() != SemanticTypeKind.PRIMITIVE)
+			return (SemanticExecutableValueId)0;
+		uint line = 1;
+		for (uint offset = 0; offset < call.span.start; offset++)
+			if (signatureSourceCharacter(state.tree, offset) == '\n')
+				line++;
+		setSemanticExecutableValueKind(&value, SemanticExecutableValueKind.INTEGER_LITERAL);
+		setSemanticExecutableIntegerLiteral(&value, (long)line);
+		return semanticExecutableAppendValue(state, value);
+	}
+	fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] literal = default;
+	uint length = 0;
+	literal[length++] = '"';
+	if (parameter.sourceCapture == SemanticSourceCaptureKind.SOURCE_OF)
+	{
+		length = semanticExecutableAppendCapturedArgument(state, callee, parameter, call,
+			literal, length);
+		if (length == uint.MAX)
+			return (SemanticExecutableValueId)0;
+	}
+	else if (parameter.sourceCapture == SemanticSourceCaptureKind.CALLER_PROPERTY_NAME)
+	{
+		const char[] property = state.signature.getPropertyName();
+		if (state.signature.getPropertyKind() == SemanticPropertyKind.NONE
+			|| property.length == 0 || length + property.length + 2 > literal.length)
+			return (SemanticExecutableValueId)0;
+		for (nuint index = 0; index < property.length; index++)
+			literal[length++] = property[index];
+	}
+	else if (parameter.sourceCapture == SemanticSourceCaptureKind.CALLER_FUNCTION_NAME
+		|| parameter.sourceCapture == SemanticSourceCaptureKind.CALLER_QUALIFIED_NAME)
+	{
+		if (parameter.sourceCapture == SemanticSourceCaptureKind.CALLER_QUALIFIED_NAME)
+			length = semanticExecutableAppendQualifier(state, literal, length);
+		SemanticCallableKind kind = state.signature.getKind();
+		const char[] name = kind == SemanticCallableKind.CONSTRUCTOR ? "create"
+			: kind == SemanticCallableKind.DESTRUCTOR ? "destroy"
+			: state.signature.getSourceName();
+		if (length == uint.MAX || length + name.length + 2 > literal.length)
+			return (SemanticExecutableValueId)0;
+		for (nuint index = 0; index < name.length; index++)
+			literal[length++] = name[index];
+	}
+	else
+		return (SemanticExecutableValueId)0;
+	literal[length++] = '"';
+	return semanticExecutableLowerStringLiteral(state, call, value, literal[..length]);
+}
+
+/// Appends the namespace and type path that qualifies the current function: each namespace
+/// followed by `::`, then each enclosing type followed by `.`. Returns the new length, or
+/// uint.MAX when the path does not fit.
+uint semanticExecutableAppendQualifier(
+	SemanticExecutableBindState* state,
+	char[] destination,
+	uint length)
+{
+	fixed SymbolId[16] chain = default;
+	uint depth = 0;
+	SymbolId owner = state.signature.getOwner();
+	while ((uint)owner != 0 && depth < chain.length)
+	{
+		chain[depth++] = owner;
+		owner = state.symbols.getSymbol((uint)owner - 1).owner;
+	}
+	// Namespaces first, outermost to innermost, then types.
+	for (uint pass = 0; pass < 2; pass++)
+		for (uint index = depth; index > 0; index--)
+		{
+			SymbolDescriptor symbol = state.symbols.getSymbol((uint)chain[index - 1] - 1);
+			bool namespaceSymbol = symbol.kind == SymbolKind.NAMESPACE;
+			if (namespaceSymbol != (pass == 0))
+				continue;
+			const char[] name = symbol.getName();
+			if (name.length == 0 || length + name.length + 4 > destination.length)
+				return uint.MAX;
+			for (nuint character = 0; character < name.length; character++)
+				destination[length++] = name[character];
+			if (namespaceSymbol)
+			{
+				destination[length++] = ':';
+				destination[length++] = ':';
+			}
+			else
+				destination[length++] = '.';
+		}
+	return length;
+}
+
+/// Reports whether the trivia in [start, end) between two captured tokens becomes one space:
+/// whitespace outside any comment does, and so does a comment between two tokens that would
+/// otherwise merge into one identifier or number. Comments themselves are dropped.
+bool semanticExecutableGapSeparates(SyntaxTree* tree, uint start, uint end)
+{
+	bool whitespace = false;
+	uint offset = start;
+	while (offset < end)
+	{
+		char character = signatureSourceCharacter(tree, offset);
+		char next = offset + 1 < end ? signatureSourceCharacter(tree, offset + 1) : '\0';
+		if (character == '/' && next == '*')
+		{
+			offset += 2;
+			while (offset < end && !(signatureSourceCharacter(tree, offset) == '*'
+				&& offset + 1 < end && signatureSourceCharacter(tree, offset + 1) == '/'))
+				offset++;
+			offset += 2;
+		}
+		else if (character == '/' && next == '/')
+		{
+			while (offset < end && signatureSourceCharacter(tree, offset) != '\n')
+				offset++;
+		}
+		else
+		{
+			if (character <= ' ')
+				whitespace = true;
+			offset++;
+		}
+	}
+	if (whitespace)
+		return true;
+	char before = start > 0 ? signatureSourceCharacter(tree, start - 1) : '\0';
+	char after = signatureSourceCharacter(tree, end);
+	return semanticExecutableWordCharacter(before) && semanticExecutableWordCharacter(after);
+}
+
+bool semanticExecutableWordCharacter(char character) =>
+	character == '_' || character >= '0' && character <= '9'
+	|| character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z';
+
+/// Appends the escaped, whitespace-normalized text of the argument the caller wrote for the
+/// [callee] parameter that [parameter]'s `sourceof(...)` names; an omitted argument appends
+/// nothing. Any gap between two tokens (space, newline or comment) becomes one space.
+/// Returns the new length, or uint.MAX when the text does not fit.
+uint semanticExecutableAppendCapturedArgument(
+	SemanticExecutableBindState* state,
+	SemanticSignatureId callee,
+	SemanticParameterDescriptor parameter,
+	SyntaxNodeDescriptor call,
+	char[] destination,
+	uint length)
+{
+	SemanticSignatureDescriptor declared = state.signatures.getSignature(callee);
+	uint wanted = uint.MAX;
+	uint valueOrdinal = 0;
+	for (uint index = 0; index < declared.getParameterCount(); index++)
+	{
+		SemanticParameterDescriptor candidate = state.signatures.getParameter(callee, index);
+		if (candidate.getKind() != SemanticParameterKind.VALUE)
+			continue;
+		if (candidate.getName().compareTo(parameter.getSourceCaptureArgument()) == 0)
+		{
+			wanted = valueOrdinal;
+			break;
+		}
+		valueOrdinal++;
+	}
+	if (wanted == uint.MAX)
+		return uint.MAX;
+	SyntaxNodeDescriptor arguments = bodyDirectNode(state.tree, call,
+		SyntaxNodeKind.ARGUMENT_LIST, 0);
+	if (arguments.id == (SyntaxId)0)
+		return length;
+	SyntaxNodeDescriptor written = semanticExecutableArgumentAt(state.tree, arguments, wanted);
+	if (written.id == (SyntaxId)0)
+		return length;
+	TextSpan span = semanticExecutableFirstExpression(state.tree, written).span;
+	LexedDocument* lexical = state.tree.getLexedDocument();
+	uint previousEnd = uint.MAX;
+	for (uint tokenIndex = 0; tokenIndex < lexical.getTokenCount(); tokenIndex++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(tokenIndex, out token) || token.span.start < span.start)
+			continue;
+		if (token.span.start + token.span.length > span.start + span.length)
+			break;
+		if (previousEnd != uint.MAX && previousEnd < token.span.start
+			&& semanticExecutableGapSeparates(state.tree, previousEnd, token.span.start))
+		{
+			if (length + 3 > destination.length)
+				return uint.MAX;
+			destination[length++] = ' ';
+		}
+		previousEnd = token.span.start + token.span.length;
+		for (uint offset = 0; offset < token.span.length; offset++)
+		{
+			char character = signatureSourceCharacter(state.tree, token.span.start + offset);
+			if (length + 4 > destination.length)
+				return uint.MAX;
+			if (character == '"' || character == '\\')
+				destination[length++] = '\\';
+			destination[length++] = character;
+		}
+	}
+	return length;
+}
+
 SemanticExecutableValueId semanticExecutableAppendDefaultArgument(
 	SemanticExecutableBindState* state, SemanticSignatureId signature,
 	uint valueOrdinal, SyntaxNodeDescriptor call)
@@ -2478,6 +2714,8 @@ SemanticExecutableValueId semanticExecutableAppendDefaultArgument(
 		setSemanticExecutableValueKind(&value, SemanticExecutableValueKind.TYPENAMEOF);
 		setSemanticExecutableValueStorageType(&value, classType);
 	}
+	else if (parameter.sourceCapture != SemanticSourceCaptureKind.NONE)
+		return semanticExecutableAppendSourceCapture(state, signature, parameter, call, value);
 	else if (source.compareTo("true") == 0 || source.compareTo("false") == 0)
 	{
 		if (type != state.types.getPrimitive(SemanticPrimitiveKind.BOOL))
@@ -3789,8 +4027,15 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 		{
 			context = state.types.getType(reference).relatedType;
 		}
-		SemanticExecutableValueId argument = semanticExecutableLowerExpression(state, syntax,
-			context);
+		// An `out _` argument passes fresh hidden storage that nothing reads back.
+		SemanticExecutableValueId argument = parameterOrdinal != uint.MAX && !opaque
+			&& reference.isNone() && !context.isNone()
+			&& semanticExecutableSignatureHasParameterFlag(state, result.getSelectedSignature(),
+				ordinal, SemanticParameterFlags.OUT)
+			&& semanticExecutableIsDiscardName(state, syntax)
+			? semanticExecutableLoadWithinLocal(state,
+				semanticExecutableAppendConstructionTemporary(state, context, syntax), syntax)
+			: semanticExecutableLowerExpression(state, syntax, context);
 		if (semanticExecutableIsFromEnd(state.tree, syntax)
 			&& semanticExecutableSignatureHasParameterFlag(state, result.getSelectedSignature(),
 				ordinal, SemanticParameterFlags.INDEX))
