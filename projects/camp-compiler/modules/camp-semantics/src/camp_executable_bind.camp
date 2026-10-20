@@ -32,6 +32,13 @@ struct SemanticExecutableBindState
 	fixed SemanticTypeId[16] handlerTypes;
 	fixed SemanticExecutableLocalId[16] handlerLocals;
 	uint handlerCount;
+	/// The `finally` expressions whose cleanup the statement being lowered registers. Each holds
+	/// its value in a hidden local and records in a second one that the value was produced.
+	fixed SyntaxId[32] cleanupNodes;
+	fixed SemanticExecutableLocalId[32] cleanupValues;
+	fixed SemanticExecutableLocalId[32] cleanupFlags;
+	fixed bool[32] cleanupEvaluated;
+	uint cleanupCount;
 }
 
 /// Binds one callable body and projects its already-bound scalar semantics into
@@ -258,7 +265,24 @@ void semanticExecutableLowerBlockFrom(
 			|| semanticExecutableIsKeyword(state.tree, child.node, "finally"))
 			continue;
 		else if (bodyIsStatementKind(child.node.kind))
+		{
+			// A `finally` expression registers cleanup for the rest of the block, so the statement
+			// holding it and the statements after it become the body of a protected region.
+			uint cleanupFirst = 0;
+			uint cleanupTotal = 0;
+			uint blockEnd = syntax.span.start + syntax.span.length;
+			SemanticExecutableBlockId protectedBlock = semanticExecutableBeginCleanups(state,
+				child.node, block, { child.node.span.start, blockEnd - child.node.span.start },
+				out cleanupFirst, out cleanupTotal);
+			if (cleanupTotal != 0)
+			{
+				semanticExecutableLowerStatement(state, child.node, protectedBlock);
+				semanticExecutableLowerBlockFrom(state, syntax, protectedBlock, index + 1);
+				semanticExecutableFinishCleanups(state, block, cleanupFirst, cleanupTotal);
+				return;
+			}
 			semanticExecutableLowerStatement(state, child.node, block);
+		}
 	}
 }
 
@@ -267,6 +291,7 @@ void semanticExecutableLowerStatement(
 	SyntaxNodeDescriptor statement,
 	SemanticExecutableBlockId block)
 {
+	semanticExecutableEvaluateCleanups(state, statement, block);
 	if (statement.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
 	{
 		SemanticExecutableLocalId local = semanticExecutableAppendDeclaredLocal(state,
@@ -964,6 +989,206 @@ void semanticExecutableLowerBareFinally(
 	semanticExecutableLowerFinallyBody(state, statement, block);
 }
 
+/// Returns the index of the cleanup registered for the `finally` expression [node], or
+/// uint.MAX when none is.
+uint semanticExecutableFindCleanup(SemanticExecutableBindState* state, SyntaxId node)
+{
+	for (uint index = 0; index < state.cleanupCount; index++)
+		if (state.cleanupNodes[index] == node)
+			return index;
+	return uint.MAX;
+}
+
+/// Reports whether the `finally` expression [node] belongs to [statement] itself rather than to a
+/// lambda inside it or, when [stopAtStatement] is set, to a statement nested in it. A block is
+/// always a boundary, because it keeps the cleanup it registers.
+bool semanticExecutableCleanupBelongsTo(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor node,
+	SyntaxNodeDescriptor statement,
+	bool stopAtStatement)
+{
+	SyntaxNodeDescriptor parent = state.tree.getParent(node.id);
+	while (parent.id != (SyntaxId)0 && parent.id != statement.id)
+	{
+		if (parent.kind == SyntaxNodeKind.LAMBDA_EXPRESSION
+			|| parent.kind == SyntaxNodeKind.BLOCK_STATEMENT
+			|| (stopAtStatement && bodyIsStatementKind(parent.kind)))
+			return false;
+		parent = state.tree.getParent(parent.id);
+	}
+	return parent.id == statement.id;
+}
+
+/// Starts the protected region of the cleanup that the `finally` expressions of [statement], a
+/// statement of a block, register for the rest of that block. Each registration gets a hidden
+/// local for the value and a flag recording that the value was produced, so a statement that
+/// fails before producing it leaves nothing to clean. The region is a `try` in [block] whose body
+/// is the returned block, where the caller lowers [statement] and everything the cleanup covers;
+/// [span] is that body's source range. [count] is zero, and no block is returned, when the
+/// statement registers no cleanup.
+SemanticExecutableBlockId semanticExecutableBeginCleanups(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor statement,
+	SemanticExecutableBlockId block,
+	TextSpan span,
+	out uint first,
+	out uint count)
+{
+	first = state.cleanupCount;
+	count = 0;
+	SemanticTypeId flagType = state.types.getPrimitive(SemanticPrimitiveKind.BOOL);
+	for (uint index = 0; index < state.tree.getNodeCount() && state.cleanupCount < 32; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node)
+			|| node.kind != SyntaxNodeKind.FINALLY_EXPRESSION
+			|| !bodySpanContains(statement.span, node.span)
+			|| semanticExecutableFindCleanup(state, node.id) != uint.MAX
+			|| !semanticExecutableCleanupBelongsTo(state, node, statement, false))
+			continue;
+		SyntaxNodeDescriptor operand = semanticExecutableFirstExpression(state.tree, node);
+		SemanticTypeId valueType = semanticExecutableBound(state, operand.id).type;
+		if (operand.id == (SyntaxId)0 || valueType.isNone())
+			continue;
+		uint scopeEnd = semanticExecutableScopeEnd(state.tree, node);
+		SemanticExecutableLocalId value = semanticExecutableAppendLocal(state,
+			makeSemanticExecutableLocal(valueType, node.id, { state.document, node.span },
+				node.span.start, scopeEnd, false, "_cleanupValue"));
+		SemanticExecutableLocalId flag = semanticExecutableAppendLocal(state,
+			makeSemanticExecutableLocal(flagType, node.id, { state.document, node.span },
+				node.span.start, scopeEnd, false, "_cleanupActive"));
+		if (value.isNone() || flag.isNone())
+			return (SemanticExecutableBlockId)0;
+		state.cleanupNodes[state.cleanupCount] = node.id;
+		state.cleanupValues[state.cleanupCount] = value;
+		state.cleanupFlags[state.cleanupCount] = flag;
+		state.cleanupEvaluated[state.cleanupCount] = false;
+		state.cleanupCount++;
+		count++;
+	}
+	if (count == 0)
+		return (SemanticExecutableBlockId)0;
+	for (uint ordinal = 0; ordinal < count; ordinal++)
+		semanticExecutableAppendFlagDeclaration(state, block, state.cleanupFlags[first + ordinal],
+			false, statement);
+	SemanticExecutableBlockId protectedBlock = semanticExecutableAppendBlock(state, block,
+		statement.id, span);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.TRY, block, protectedBlock, (SemanticExecutableBlockId)0,
+		(SemanticExecutableValueId)0, (SemanticExecutableLocalId)0, state.signature.symbol,
+		(SymbolId)0, statement.id, { state.document, statement.span }));
+	return protectedBlock;
+}
+
+/// Evaluates into [block], ahead of [statement], the operands of the `finally` expressions the
+/// statement holds directly. Each is stored in its hidden local and flagged as produced, and the
+/// statement then reads the local, so the cleanup refers to the value it registered.
+void semanticExecutableEvaluateCleanups(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor statement,
+	SemanticExecutableBlockId block)
+{
+	for (uint slot = 0; slot < state.cleanupCount; slot++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (state.cleanupEvaluated[slot] || !state.tree.findNode(state.cleanupNodes[slot], out node)
+			|| !bodySpanContains(statement.span, node.span)
+			|| !semanticExecutableCleanupBelongsTo(state, node, statement, true))
+			continue;
+		state.cleanupEvaluated[slot] = true;
+		SyntaxNodeDescriptor operand = semanticExecutableFirstExpression(state.tree, node);
+		SemanticExecutableLocalId value = state.cleanupValues[slot];
+		SemanticTypeId valueType = state.executable.getLocal((uint)value - 1).getType();
+		SemanticExecutableValueId initializer = semanticExecutableConvertValue(state,
+			semanticExecutableLowerExpression(state, operand, valueType, value), valueType);
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.LOCAL_DECLARATION, block,
+			(SemanticExecutableBlockId)0, (SemanticExecutableBlockId)0, initializer, value,
+			state.signature.symbol, (SymbolId)0, node.id, { state.document, node.span }));
+		SemanticExecutableValueId set = semanticExecutableAppendLocalAssignment(state,
+			state.cleanupFlags[slot], semanticExecutableAppendBoolean(state, true, node), node);
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.STORE, block, (SemanticExecutableBlockId)0,
+			(SemanticExecutableBlockId)0, set, state.cleanupFlags[slot], state.signature.symbol,
+			(SymbolId)0, node.id, { state.document, node.span }));
+	}
+}
+
+/// Appends the `finally` of the region [semanticExecutableBeginCleanups] opened in [block]. Its
+/// body runs the registered cleanups newest first, each only if its value was produced.
+void semanticExecutableFinishCleanups(
+	SemanticExecutableBindState* state,
+	SemanticExecutableBlockId block,
+	uint first,
+	uint count)
+{
+	SyntaxNodeDescriptor anchor = default;
+	state.tree.findNode(state.cleanupNodes[first], out anchor);
+	SemanticExecutableBlockId body = semanticExecutableAppendBlock(state, block, anchor.id,
+		anchor.span);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.FINALLY, block, body, (SemanticExecutableBlockId)0,
+		(SemanticExecutableValueId)0, (SemanticExecutableLocalId)0, state.signature.symbol,
+		(SymbolId)0, anchor.id, { state.document, anchor.span }));
+	for (uint ordinal = count; ordinal > 0; ordinal--)
+	{
+		uint slot = first + ordinal - 1;
+		SyntaxNodeDescriptor node = default;
+		state.tree.findNode(state.cleanupNodes[slot], out node);
+		SemanticExecutableBlockId run = semanticExecutableAppendBlock(state, body, node.id,
+			node.span);
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.IF, body, run, (SemanticExecutableBlockId)0,
+			semanticExecutableLoadWithinLocal(state, state.cleanupFlags[slot], node),
+			(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0, node.id,
+			{ state.document, node.span }));
+		SyntaxNodeDescriptor method = bodyFinallyMethodCleanup(state.tree, node);
+		if (method.id != (SyntaxId)0)
+		{
+			semanticExecutableLowerExpressionStatement(state, method, node, run);
+			continue;
+		}
+		SemanticExecutableLocalId value = state.cleanupValues[slot];
+		SemanticExecutableValueId target = semanticExecutableLoadWithinLocal(state, value, node);
+		SymbolId destroy = semanticExecutableFindLifecycleDestroy(state,
+			semanticExecutableValue(state, target).getType());
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.DESTROY, run, (SemanticExecutableBlockId)0,
+			(SemanticExecutableBlockId)0, target, value, state.signature.symbol, destroy,
+			node.id, { state.document, node.span },
+			semanticExecutableCurrentWithinValue(state, node)));
+	}
+}
+
+/// Declares the hidden flag [local] with the initial value [initial].
+void semanticExecutableAppendFlagDeclaration(
+	SemanticExecutableBindState* state,
+	SemanticExecutableBlockId block,
+	SemanticExecutableLocalId local,
+	bool initial,
+	SyntaxNodeDescriptor at)
+{
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.LOCAL_DECLARATION, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, semanticExecutableAppendBoolean(state, initial, at), local,
+		state.signature.symbol, (SymbolId)0, at.id, { state.document, at.span }));
+}
+
+/// Appends the boolean constant [value].
+SemanticExecutableValueId semanticExecutableAppendBoolean(
+	SemanticExecutableBindState* state,
+	bool value,
+	SyntaxNodeDescriptor at)
+{
+	SemanticExecutableValueDescriptor result = makeSemanticExecutableValue(
+		state.types.getPrimitive(SemanticPrimitiveKind.BOOL), state.signature.symbol,
+		(SymbolId)0, at.id, { state.document, at.span });
+	setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.BOOL_LITERAL);
+	setSemanticExecutableBooleanLiteral(&result, value);
+	return semanticExecutableAppendValue(state, result);
+}
+
 /// Finds the label of [body] a `goto` statement names, or none when no such label exists.
 SyntaxNodeDescriptor semanticExecutableFindLabel(
 	SemanticExecutableBindState* state,
@@ -1396,6 +1621,32 @@ SemanticExecutableValueId semanticExecutableLowerExpression(
 		}
 		if (result.getKind() == SemanticExecutableValueKind.LOAD)
 			return semanticExecutableLoadLocal(state, result);
+		return semanticExecutableAppendValue(state, result);
+	}
+	if (expression.kind == SyntaxNodeKind.FINALLY_EXPRESSION
+		|| expression.kind == SyntaxNodeKind.CLEANUP_RECEIVER)
+	{
+		// The statement holding the cleanup evaluated the operand into a hidden local, which this
+		// reads; outside such a statement the operand is the whole value.
+		SyntaxNodeDescriptor owner = expression.kind == SyntaxNodeKind.CLEANUP_RECEIVER
+			? state.tree.getParent(state.tree.getParent(expression.id).id) : expression;
+		uint registered = semanticExecutableFindCleanup(state, owner.id);
+		if (registered == uint.MAX)
+		{
+			if (expression.kind == SyntaxNodeKind.CLEANUP_RECEIVER)
+			{
+				setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.UNSUPPORTED);
+				return semanticExecutableAppendValue(state, result);
+			}
+			return semanticExecutableLowerExpression(state,
+				semanticExecutableFirstExpression(state.tree, expression), contextType,
+				constructionDestination, constructionTarget, withinContext);
+		}
+		SemanticExecutableLocalId local = state.cleanupValues[registered];
+		setSemanticExecutableValueType(&result, state.executable.getLocal((uint)local - 1).getType());
+		setSemanticExecutableValueLocal(&result, local);
+		setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.LOAD);
+		setSemanticExecutableValueStorageIntent(&result, SemanticExecutableStorageIntent.READ);
 		return semanticExecutableAppendValue(state, result);
 	}
 	if (expression.kind == SyntaxNodeKind.BINARY_EXPRESSION)
