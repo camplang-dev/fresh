@@ -1,0 +1,345 @@
+namespace Camp;
+
+internal inline uint SCALAR_INTERPOLATION_SEGMENTS = 32;
+internal inline uint SCALAR_INTERPOLATION_POOL = 256;
+
+/// What one evaluated interpolation segment contributes.
+internal enum ScalarInterpolationSegmentKind
+{
+	/// Counted text copied as it is: a run of literal text or a character view.
+	COPY,
+	/// One character.
+	CHARACTER,
+	/// A caller-prepared formatter that is asked for its size, then writes its own text.
+	FORMATTER,
+}
+
+/// One interpolation segment, evaluated once and used by both the sizing and the writing pass.
+internal struct ScalarInterpolationSegment
+{
+	ScalarInterpolationSegmentKind kind;
+	/// COPY: the source elements. CHARACTER: the character value.
+	LoweringValueId source;
+	/// COPY: the number of elements. FORMATTER: the size the formatter reported.
+	LoweringValueId length;
+	ScalarPreparedCapture capture;
+}
+
+/// Returns a `nuint` constant of [value].
+LoweringValueId scalarInterpolationConstant(
+	ScalarBodyState* state,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	ulong value)
+{
+	LoweringOperandId operand = state.shared.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, value);
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+		scalarArrayLengthType(state.shared), LoweringValueCategory.SCALAR, origin, operand, 1);
+}
+
+/// Returns [left] plus [right] as a `nuint`.
+LoweringValueId scalarInterpolationAdd(
+	ScalarBodyState* state,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	LoweringValueId left,
+	LoweringValueId right)
+{
+	LoweringOperandId operands = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)left);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)right);
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.BINARY,
+		scalarArrayLengthType(state.shared), LoweringValueCategory.SCALAR, origin, operands, 2,
+		LoweringOperationKind.ADD);
+}
+
+/// Returns the address of the element [offset] places into the text at [text].
+LoweringValueId scalarInterpolationAddress(
+	ScalarBodyState* state,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	LoweringValueId text,
+	LoweringValueId offset)
+{
+	SemanticTypeCreateResult pointer = state.shared.types.expansionPointer(
+		state.shared.types.getPrimitive(SemanticPrimitiveKind.CHAR));
+	if (!pointer.succeeded())
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	LoweringOperandId operands = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)text);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)offset);
+	state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, 1);
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.ELEMENT_LOAD, pointer.type,
+		LoweringValueCategory.ADDRESS, origin, operands, 3);
+}
+
+/// Stores the character [character] at element [offset] of the text at [text].
+void scalarInterpolationStore(
+	ScalarBodyState* state,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	LoweringValueId text,
+	LoweringValueId offset,
+	LoweringValueId character)
+{
+	LoweringOperandId operands = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)text);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)offset);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)character);
+	state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, 1);
+	scalarEmitVoid(state, block, LoweringOpcode.ELEMENT_STORE, origin, operands, 4);
+}
+
+/// Lowers an interpolated string. Every segment is evaluated once, in source order. A first
+/// pass adds up the length each segment contributes, asking each formatter for its size; the
+/// text is then allocated, and a second pass writes each segment's text after the previous
+/// one, formatters writing into their own slice of the final storage.
+internal LoweringValueId scalarLowerInterpolation(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	SemanticTypeId target = scalarBodyType(state, value.getType());
+	SemanticTypeKind targetKind = state.shared.types.getType(target).getKind();
+	bool fixedTarget = targetKind == SemanticTypeKind.FIXED_ARRAY;
+	bool counted = targetKind == SemanticTypeKind.ARRAY || fixedTarget;
+	if (!counted && targetKind != SemanticTypeKind.PRIMITIVE)
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			value.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (LoweringValueId)0;
+	}
+	SemanticTypeId countType = state.shared.types.getPrimitive(SemanticPrimitiveKind.NUINT);
+	LoweringScalarType requiredScalar = default;
+	if (countType.isNone() || !scalarClassifyType(state.shared, countType, out requiredScalar))
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			value.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (LoweringValueId)0;
+	}
+	fixed ScalarInterpolationSegment[SCALAR_INTERPOLATION_SEGMENTS] segments = default;
+	fixed LoweringValueId[SCALAR_INTERPOLATION_POOL] pool = default;
+	uint segmentCount = 0;
+	uint poolCount = 0;
+	// Evaluate each segment once, in order.
+	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
+		if (operand.getOwner() != value.getId())
+			continue;
+		if (segmentCount >= segments.length)
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return (LoweringValueId)0;
+		}
+		SemanticExecutableValueId segmentId = operand.getValue();
+		SemanticExecutableValueDescriptor segment = state.executable.getValue((uint)segmentId - 1);
+		if (segment.getKind() == SemanticExecutableValueKind.STRING_LITERAL)
+		{
+			if (segment.getIntegerValue() == 0)
+				continue;
+			segments[segmentCount].kind = ScalarInterpolationSegmentKind.COPY;
+			segments[segmentCount].source = scalarLowerValue(state, segmentId, block);
+			segments[segmentCount].length = scalarInterpolationConstant(state, block, origin,
+				(ulong)segment.getIntegerValue());
+		}
+		else if ((segment.getKind() == SemanticExecutableValueKind.DIRECT_CALL
+				|| segment.getKind() == SemanticExecutableValueKind.INDIRECT_CALL)
+			&& segment.getCallMode() == SemanticExecutableCallMode.PREP_TRANSFORMED)
+		{
+			segments[segmentCount].kind = ScalarInterpolationSegmentKind.FORMATTER;
+			if (!scalarCapturePreparedCall(state, segment, block, origin, pool[..], &poolCount,
+				&segments[segmentCount].capture))
+				return (LoweringValueId)0;
+		}
+		else if (semanticInterpolationIsCharacter(state.shared.types, segment.getType()))
+		{
+			segments[segmentCount].kind = ScalarInterpolationSegmentKind.CHARACTER;
+			segments[segmentCount].source = scalarLowerValue(state, segmentId, block);
+			segments[segmentCount].length = scalarInterpolationConstant(state, block, origin, 1);
+		}
+		else if (semanticInterpolationIsCountedText(state.shared.types, segment.getType()))
+		{
+			segments[segmentCount].kind = ScalarInterpolationSegmentKind.COPY;
+			segments[segmentCount].source = scalarLowerValue(state, segmentId, block);
+			segments[segmentCount].length = scalarCompanionValue(state, segmentId, block);
+		}
+		else
+		{
+			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+				segment.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_SYNTAX);
+			return (LoweringValueId)0;
+		}
+		if (state.shared.failed
+			|| (segments[segmentCount].kind != ScalarInterpolationSegmentKind.FORMATTER
+				&& ((uint)segments[segmentCount].source == 0
+					|| (uint)segments[segmentCount].length == 0)))
+			return (LoweringValueId)0;
+		segmentCount++;
+	}
+	// Size pass: the total is the sum of every segment's contribution.
+	LoweringValueId total = scalarInterpolationConstant(state, block, origin, 0);
+	for (uint segmentIndex = 0; segmentIndex < segmentCount && (uint)total != 0; segmentIndex++)
+	{
+		if (segments[segmentIndex].kind == ScalarInterpolationSegmentKind.FORMATTER)
+		{
+			ScalarPreparedCapture capture = segments[segmentIndex].capture;
+			LoweringValueId emptyBuffer = scalarEmitUnmappedValue(state, block,
+				LoweringOpcode.CONSTANT, capture.prepType, LoweringValueCategory.DEFAULT_VALUE,
+				origin, (LoweringOperandId)0, 0);
+			LoweringValueId emptyLength = scalarEmitUnmappedValue(state, block,
+				LoweringOpcode.CONSTANT, countType, LoweringValueCategory.DEFAULT_VALUE, origin,
+				(LoweringOperandId)0, 0);
+			if ((uint)emptyBuffer == 0 || (uint)emptyLength == 0 || state.shared.failed)
+				return (LoweringValueId)0;
+			segments[segmentIndex].length = scalarEmitPreparedProtocolCall(state, block, origin,
+				capture.callOpcode, capture.planKey, capture.selected, capture.target,
+				capture.context,
+				pool[capture.capturedStart..capture.capturedStart + capture.capturedCount],
+				capture.bufferPosition, emptyBuffer, emptyLength, countType, requiredScalar);
+			if ((uint)segments[segmentIndex].length == 0 || state.shared.failed)
+				return (LoweringValueId)0;
+		}
+		total = scalarInterpolationAdd(state, block, origin, total, segments[segmentIndex].length);
+	}
+	if ((uint)total == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	// A primitive string reserves one more element for its terminator.
+	LoweringValueId storageSize = total;
+	if (!counted)
+		storageSize = scalarInterpolationAdd(state, block, origin, total,
+			scalarInterpolationConstant(state, block, origin, 1));
+	if ((uint)storageSize == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringValueId storage = fixedTarget
+		? scalarInterpolationScratch(state, block, origin, storageSize)
+		: scalarAllocatePreparedStorage(state, value, storageSize, false,
+			block, origin, counted ? LoweringValueCategory.ARRAY : LoweringValueCategory.SCALAR);
+	if ((uint)storage == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	// Write pass: each segment lands after the one before it.
+	LoweringValueId offset = scalarInterpolationConstant(state, block, origin, 0);
+	for (uint segmentIndex = 0; segmentIndex < segmentCount && (uint)offset != 0; segmentIndex++)
+	{
+		ScalarInterpolationSegment segment = segments[segmentIndex];
+		if (segment.kind == ScalarInterpolationSegmentKind.CHARACTER)
+			scalarInterpolationStore(state, block, origin, storage, offset, segment.source);
+		else
+		{
+			LoweringValueId destination = scalarInterpolationAddress(state, block, origin, storage,
+				offset);
+			if ((uint)destination == 0 || state.shared.failed)
+				return (LoweringValueId)0;
+			if (segment.kind == ScalarInterpolationSegmentKind.COPY)
+				scalarEmitDynamicCopy(state, block, origin, destination, segment.source,
+					segment.length);
+			else if ((uint)scalarEmitPreparedProtocolCall(state, block, origin,
+				segment.capture.callOpcode, segment.capture.planKey, segment.capture.selected,
+				segment.capture.target, segment.capture.context,
+				pool[segment.capture.capturedStart
+					..segment.capture.capturedStart + segment.capture.capturedCount],
+				segment.capture.bufferPosition, destination, segment.length, countType,
+				requiredScalar) == 0)
+				return (LoweringValueId)0;
+		}
+		offset = scalarInterpolationAdd(state, block, origin, offset, segment.length);
+	}
+	if ((uint)offset == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	if (!counted)
+	{
+		LoweringOperandId terminatorOperand = state.shared.builder.appendOperand(
+			LoweringOperandKind.UNSIGNED_INTEGER, 0, 0);
+		LoweringValueId terminator = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+			state.shared.types.getPrimitive(SemanticPrimitiveKind.CHAR),
+			LoweringValueCategory.SCALAR, origin, terminatorOperand, 1);
+		if ((uint)terminator == 0 || state.shared.failed)
+			return (LoweringValueId)0;
+		scalarInterpolationStore(state, block, origin, storage, offset, terminator);
+	}
+	if (fixedTarget)
+		return scalarInterpolationFixedResult(state, value, target, storage, total, block, origin,
+			semanticIndex);
+	state.values[semanticIndex] = storage;
+	if (counted)
+		state.companions[semanticIndex] = total;
+	return storage;
+}
+
+/// Allocates scoped scratch text of [size] elements, which a fixed target is cut from.
+LoweringValueId scalarInterpolationScratch(
+	ScalarBodyState* state,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	LoweringValueId size)
+{
+	SemanticTypeId text = state.shared.types.getPrimitive(SemanticPrimitiveKind.STRING);
+	LoweringOperandId allocationType = state.shared.builder.appendOperand(
+		LoweringOperandKind.TYPE, (uint)text);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)size);
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.ALLOCATE, text,
+		LoweringValueCategory.SCALAR, origin, allocationType, 2);
+}
+
+/// Produces the zero-filled fixed `char[N]` holding the first N elements of the [total]
+/// elements written at [text]; a shorter text leaves the rest zero and a longer one is cut.
+LoweringValueId scalarInterpolationFixedResult(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	SemanticTypeId type,
+	LoweringValueId text,
+	LoweringValueId total,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	LoweringValueId capacity = scalarInterpolationConstant(state, block, origin,
+		state.shared.types.getType(type).elementCount);
+	LoweringLocalId local = scalarAppendStorageTemporary(state, type, origin);
+	if ((uint)capacity == 0 || (uint)local == 0 || state.shared.failed)
+	{
+		if (!state.shared.failed)
+			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+				value.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (LoweringValueId)0;
+	}
+	scalarZeroStorageTemporary(state, block, origin, local, type);
+	if (state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId address = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)local);
+	LoweringValueId array = scalarEmitValue(state, block, LoweringOpcode.LOAD,
+		LoweringOperationKind.NONE, type, LoweringValueCategory.LOCAL, origin, address, 1,
+		semanticIndex);
+	if ((uint)array == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	// The count to copy is the smaller of the text written and the capacity.
+	SemanticTypeId boolType = state.shared.types.getPrimitive(SemanticPrimitiveKind.BOOL);
+	LoweringOperandId compare = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)total);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)capacity);
+	LoweringValueId fits = scalarEmitUnmappedValue(state, block, LoweringOpcode.COMPARE,
+		boolType, LoweringValueCategory.SCALAR, origin, compare, 2, LoweringOperationKind.LESS);
+	if ((uint)fits == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId choice = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)fits);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)total);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)capacity);
+	LoweringValueId count = scalarEmitUnmappedValue(state, block, LoweringOpcode.SELECT,
+		scalarArrayLengthType(state.shared), LoweringValueCategory.SCALAR, origin, choice, 3);
+	LoweringValueId start = scalarInterpolationConstant(state, block, origin, 0);
+	if ((uint)count == 0 || (uint)start == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringValueId destination = scalarInterpolationAddress(state, block, origin, array, start);
+	if ((uint)destination == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	scalarEmitDynamicCopy(state, block, origin, destination, text, count);
+	return array;
+}

@@ -322,6 +322,8 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 			validateSemanticUnaryOperand(state, node);
 			validateSemanticNewPrepared(state, node);
 		}
+		if (node.kind == SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION)
+			validateSemanticInterpolation(state, node);
 		if (node.kind == SyntaxNodeKind.CAST_EXPRESSION && !expression.type.isNone())
 			validateSemanticOptionalCast(state, node, expression.type);
 		if (node.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
@@ -503,7 +505,7 @@ bool bodyNodeNamesConfigurationFlag(SemanticBodyBindState* state, SyntaxNodeDesc
 /// `||`, `^`, parentheses, `true`, `false` and declared flag names.
 void validateSemanticConfiguredQuery(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 {
-	LexedDocument* lexical = state.tree.getLexedDocument();
+	LexedDocument* lexical = state.tree.getLexedDocumentAt(node.span.start);
 	bool seen = false;
 	uint level = 0;
 	uint arguments = 0;
@@ -1294,6 +1296,18 @@ void validateSemanticInitializerValue(
 		state.symbols, state.tree, initializer, state.locals[..state.localCount],
 		state.signature, state.target, state.constants);
 	SemanticTypeId source = bound.type;
+	if (initializer.kind == SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION)
+	{
+		TextSpan literalSpan = bodyInterpolationLiteralSpan(state.tree, initializer);
+		if (!semanticInterpolationTargetValid(state.types, destination))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INTERPOLATION_TARGET,
+				literalSpan);
+		else if (state.types.getType(destination).getKind() == SemanticTypeKind.FIXED_ARRAY
+			&& bodyNodeHasToken(state.tree, initializer, "new"))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INTERPOLATION_NEW_FIXED,
+				literalSpan);
+		return;
+	}
 	if (bodyIntegerLiteralOutOfRange(state, initializer, destination))
 	{
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INTEGER_LITERAL_OUT_OF_RANGE,
@@ -1685,6 +1699,13 @@ void validateSemanticAssignment(
 			left.id == (SyntaxId)0 ? assignment.span : left.span);
 		return;
 	}
+	if (bodyTypeIsText(state, boundLeft.type)
+		&& expressionNodeHasOperatorToken(state.tree, assignment, "+="))
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.TEXT_COMPOSITION,
+			assignment.span);
+		return;
+	}
 	if (bodyTypeIsNewtype(state, boundLeft.type) && bodyAssignmentIsCompound(state, assignment))
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_NEWTYPE_OPERATION,
 			left.span);
@@ -2030,7 +2051,14 @@ SemanticTypeId validateSemanticBinaryTree(
 		}
 		else
 		{
-			if (representedOperand)
+			if (operation == SemanticExecutableOperator.ADD
+				&& (bodyTypeIsText(state, left) || bodyTypeIsText(state, right)))
+			{
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.TEXT_COMPOSITION,
+					part.span);
+				left = (SemanticTypeId)0;
+			}
+			else if (representedOperand)
 			{
 				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CARRIER_OPERATION,
 					part.span);
@@ -2057,6 +2085,11 @@ SemanticTypeId validateSemanticBinaryTree(
 		*identityResult = leftIdentity;
 	return left;
 }
+
+/// Reports whether [type] is `string` or a counted view of `char`, text that `+` does not compose.
+bool bodyTypeIsText(SemanticBodyBindState* state, SemanticTypeId type) =>
+	semanticInterpolationIsString(state.types, type)
+	|| semanticInterpolationIsCountedText(state.types, type);
 
 /// Reports whether [type] is a type parameter represented by an integer (`T: int`, `T: nint`),
 /// whichever declaration it belongs to.
@@ -2206,6 +2239,78 @@ void validateSemanticUnaryOperand(
 	else if (!logicalNot && bodyTypeIsNewtype(state, type))
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_NEWTYPE_OPERATION,
 			operand.span);
+}
+
+/// Returns the span of the `$"..."` literal inside [node], without a leading `new` or `stackalloc`.
+TextSpan bodyInterpolationLiteralSpan(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	LexedDocument* lexical = tree.getLexedDocumentAt(node.span.start);
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		if (token.kind == SyntaxTokenKind.INTERPOLATED_STRING_LITERAL)
+			return token.span;
+	}
+	return node.span;
+}
+
+/// Returns the span a diagnostic about [hole] points at: the last postfix part of a chained
+/// expression such as a call, or the whole expression.
+TextSpan bodyInterpolationHoleSpan(SyntaxTree* tree, SyntaxNodeDescriptor hole)
+{
+	TextSpan result = hole.span;
+	if (hole.kind != SyntaxNodeKind.POSTFIX_EXPRESSION)
+		return result;
+	for (uint childIndex = 0; childIndex < hole.childCount; childIndex++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(hole.id, childIndex, out child) && child.kind == SyntaxChildKind.NODE
+			&& (child.node.kind == SyntaxNodeKind.CALL_POSTFIX
+				|| child.node.kind == SyntaxNodeKind.MEMBER_POSTFIX
+				|| child.node.kind == SyntaxNodeKind.INDEX_POSTFIX))
+			result = child.node.span;
+	}
+	return result;
+}
+
+/// Checks each hole of an interpolated string: text and characters embed directly, a prepared
+/// call formats itself, and any other value needs exactly one eligible bare `toString` formatter.
+void validateSemanticInterpolation(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor interpolation)
+{
+	for (uint childIndex = 0; childIndex < interpolation.childCount; childIndex++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(interpolation.id, childIndex, out child)
+			|| child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION_SEGMENT)
+			continue;
+		SyntaxNodeDescriptor hole = semanticExecutableFirstExpression(state.tree, child.node);
+		if (hole.id == (SyntaxId)0)
+			continue;
+		SemanticBoundExpressionDescriptor bound = describeSemanticExpression(state.types,
+			state.signatures, state.symbols, state.tree, hole, state.locals[..state.localCount],
+			state.signature, state.target, state.constants);
+		if (bound.type.isNone() || bodyIsTransformedPrepCall(state, hole)
+			|| semanticInterpolationIsCharacter(state.types, bound.type)
+			|| semanticInterpolationIsCountedText(state.types, bound.type)
+			|| semanticInterpolationIsString(state.types, bound.type))
+			continue;
+		uint formatters = semanticInterpolationCountFormatters(state.types, state.signatures,
+			state.symbols, state.signature.document, state.target, state.signature.owner,
+			bound.type);
+		if (formatters == 0)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INTERPOLATION_FORMAT,
+				bodyInterpolationHoleSpan(state.tree, hole));
+		else if (formatters > 1)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INTERPOLATION_AMBIGUOUS_FORMAT,
+				hole.span);
+	}
 }
 
 /// Reports whether [node] is a call that omits its prep argument, so it is a transformed call.
@@ -2737,7 +2842,7 @@ void validateSemanticCarrierArgument(
 /// starts with an identifier and a colon too, so the colon must not be followed by another.
 internal bool bodyArgumentIsNamed(SyntaxTree* tree, SyntaxNodeDescriptor argument)
 {
-	LexedDocument* lexical = tree.getLexedDocument();
+	LexedDocument* lexical = tree.getLexedDocumentAt(argument.span.start);
 	uint seen = 0;
 	for (uint index = 0; index < lexical.getTokenCount() && seen < 3; index++)
 	{
@@ -3975,7 +4080,7 @@ internal uint bodyFirstIdentifier(
 	SyntaxNodeDescriptor node,
 	char[] destination)
 {
-	LexedDocument* lexical = tree.getLexedDocument();
+	LexedDocument* lexical = tree.getLexedDocumentAt(node.span.start);
 	for (uint index = 0; index < lexical.getTokenCount(); index++)
 	{
 		SyntaxToken token = default;
@@ -3998,7 +4103,7 @@ internal uint bodyLastIdentifier(
 	SyntaxNodeDescriptor node,
 	char[] destination)
 {
-	LexedDocument* lexical = tree.getLexedDocument();
+	LexedDocument* lexical = tree.getLexedDocumentAt(node.span.start);
 	SyntaxToken selected = default;
 	for (uint index = 0; index < lexical.getTokenCount(); index++)
 	{
@@ -4025,7 +4130,7 @@ internal TextSpan bodyLastIdentifierSpan(
 	SyntaxTree* tree,
 	SyntaxNodeDescriptor node)
 {
-	LexedDocument* lexical = tree.getLexedDocument();
+	LexedDocument* lexical = tree.getLexedDocumentAt(node.span.start);
 	TextSpan result = node.span;
 	for (uint index = 0; index < lexical.getTokenCount(); index++)
 	{
@@ -4045,7 +4150,7 @@ internal uint bodyFirstToken(
 	SyntaxNodeDescriptor node,
 	char[] destination)
 {
-	LexedDocument* lexical = tree.getLexedDocument();
+	LexedDocument* lexical = tree.getLexedDocumentAt(node.span.start);
 	for (uint index = 0; index < lexical.getTokenCount(); index++)
 	{
 		SyntaxToken token = default;
@@ -4241,7 +4346,7 @@ internal bool bodyNodeHasToken(
 	SyntaxNodeDescriptor node,
 	const char[] expected)
 {
-	LexedDocument* lexical = tree.getLexedDocument();
+	LexedDocument* lexical = tree.getLexedDocumentAt(node.span.start);
 	for (uint index = 0; index < lexical.getTokenCount(); index++)
 	{
 		SyntaxToken token = default;

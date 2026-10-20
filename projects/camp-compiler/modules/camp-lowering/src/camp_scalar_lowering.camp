@@ -4207,6 +4207,8 @@ internal LoweringValueId scalarLowerValue(ScalarBodyState* state, SemanticExecut
 		return scalarLowerConstruction(state, value, block, origin, index);
 	if (value.getKind() == SemanticExecutableValueKind.ARRAY_ALLOCATION)
 		return scalarLowerArrayAllocation(state, value, block, origin, index);
+	if (value.getKind() == SemanticExecutableValueKind.INTERPOLATION)
+		return scalarLowerInterpolation(state, value, block, origin, index);
 	if (value.getKind() == SemanticExecutableValueKind.ARRAY_LITERAL)
 		return scalarLowerArrayLiteral(state, value, block, origin, index);
 	if (value.getKind() == SemanticExecutableValueKind.AGGREGATE)
@@ -6337,7 +6339,7 @@ internal LoweringLocalId scalarAppendStorageTemporary(ScalarBodyState* state, Se
 }
 
 /// Zeroes the inline-storage [local].
-void scalarZeroStorageTemporary(ScalarBodyState* state, LoweringBlockId block,
+internal void scalarZeroStorageTemporary(ScalarBodyState* state, LoweringBlockId block,
 	LoweringOriginId origin, LoweringLocalId local, SemanticTypeId type)
 {
 	LoweringValueId zero = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT, type,
@@ -6970,17 +6972,35 @@ LoweringValueId scalarLowerStringLiteral(
 	return pointer;
 }
 
-/// Lowers a call that omits its prep slot into the caller-prepared protocol: a
-/// sizing call with an empty buffer, scoped storage of the required length, and a
-/// writing call. The target, receiver and written arguments are evaluated once and
-/// shared by both calls, whether the target is a declaration, an `fn` value or a
-/// delegate.
-LoweringValueId scalarLowerPreparedCall(
+/// The evaluated pieces of a prepared call that its sizing and writing calls share: the
+/// target, receiver and written arguments captured once, and the position the protocol buffer
+/// takes among them.
+internal struct ScalarPreparedCapture
+{
+	bool indirect;
+	SymbolId selected;
+	SemanticTypeId prepType;
+	bool prepIsArray;
+	LoweringOpcode callOpcode;
+	uint planKey;
+	LoweringValueId target;
+	LoweringValueId context;
+	uint capturedStart;
+	uint capturedCount;
+	uint bufferPosition;
+}
+
+/// Evaluates the target, receiver and written arguments of a call that omits its prep slot,
+/// appending the captured values to [pool] from [poolCount], and describes the call in
+/// [capture]. Returns false once lowering has failed.
+internal bool scalarCapturePreparedCall(
 	ScalarBodyState* state,
 	SemanticExecutableValueDescriptor value,
 	LoweringBlockId block,
 	LoweringOriginId origin,
-	uint semanticIndex)
+	LoweringValueId[] pool,
+	uint* poolCount,
+	ScalarPreparedCapture* capture)
 {
 	bool indirect = value.getKind() == SemanticExecutableValueKind.INDIRECT_CALL;
 	SymbolId selected = indirect ? (SymbolId)0 : scalarSelectedSymbol(state, value);
@@ -6988,7 +7008,7 @@ LoweringValueId scalarLowerPreparedCall(
 		|| value.getOperandCount() + value.getArgumentCount() > 127)
 	{
 		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
-		return (LoweringValueId)0;
+		return false;
 	}
 	// A declaration names its prep slot; a callable value's call omits exactly that
 	// slot, so its expression type is the prep slot's type.
@@ -7017,15 +7037,7 @@ LoweringValueId scalarLowerPreparedCall(
 	if (prepType.isNone())
 	{
 		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
-		return (LoweringValueId)0;
-	}
-	SemanticTypeId countType = state.shared.types.getPrimitive(SemanticPrimitiveKind.NUINT);
-	LoweringScalarType requiredScalar = default;
-	if (countType.isNone() || !scalarClassifyType(state.shared, countType, out requiredScalar))
-	{
-		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
-			scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
-		return (LoweringValueId)0;
+		return false;
 	}
 	// The leading operands of both protocol calls: the declaration's symbol, the
 	// `fn` value, or the delegate's function and context.
@@ -7040,14 +7052,14 @@ LoweringValueId scalarLowerPreparedCall(
 		if (callableId.isNone())
 		{
 			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
-			return (LoweringValueId)0;
+			return false;
 		}
 		SemanticTypeId callableType = state.executable.getValue((uint)callableId - 1).getType();
 		if (scalarIsContextCallable(state.shared, callableType))
 		{
 			if (!scalarLoadCallableTarget(state, value, callableId, block, origin, out target,
 				out context))
-				return (LoweringValueId)0;
+				return false;
 			callOpcode = LoweringOpcode.CALL_DELEGATE;
 			planKey = scalarCallableRuntimePlan(state.shared, callableType);
 		}
@@ -7058,9 +7070,9 @@ LoweringValueId scalarLowerPreparedCall(
 			planKey = 0;
 		}
 		if ((uint)target == 0 || state.shared.failed)
-			return (LoweringValueId)0;
+			return false;
 	}
-	fixed LoweringValueId[128] captured = default;
+	uint start = *poolCount;
 	uint capturedCount = 0;
 	// The protocol buffer takes the prep slot's place among the captured arguments, so a
 	// slot written after it (a later named option) keeps its position.
@@ -7072,8 +7084,8 @@ LoweringValueId scalarLowerPreparedCall(
 		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
 		if (operand.getOwner() == value.getId())
 			if (!scalarAppendExpandedValue(state, operand.getValue(), block,
-				captured[..], &capturedCount))
-				return (LoweringValueId)0;
+				pool[start..], &capturedCount))
+				return false;
 	}
 	for (uint argumentIndex = 0; argumentIndex < state.executable.getArgumentCount(); argumentIndex++)
 	{
@@ -7085,8 +7097,8 @@ LoweringValueId scalarLowerPreparedCall(
 		if (argument.getOrdinal() == prepValueOrdinal)
 			bufferPosition = capturedCount;
 		else if (!scalarAppendExpandedValue(state, argument.getValue(), block,
-			captured[..], &capturedCount))
-			return (LoweringValueId)0;
+			pool[start..], &capturedCount))
+			return false;
 	}
 	if (bufferPosition > capturedCount)
 		bufferPosition = capturedCount;
@@ -7098,40 +7110,82 @@ LoweringValueId scalarLowerPreparedCall(
 		if (capturedCount == 0)
 		{
 			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
-			return (LoweringValueId)0;
+			return false;
 		}
 		target = scalarLoadVirtualFunction(state, state.shared.signatures.getSignature(
-			value.getSelectedSignature()), selected, captured[0], block, origin);
+			value.getSelectedSignature()), selected, pool[start], block, origin);
 		if ((uint)target == 0 || state.shared.failed)
-			return (LoweringValueId)0;
+			return false;
 		callOpcode = LoweringOpcode.CALL_VIRTUAL;
 		planKey = state.shared.signatures.getSignature(
 			value.getSelectedSignature()).getCallSpec().runtimePlanKey;
 	}
+	*poolCount = start + capturedCount;
+	capture.indirect = indirect;
+	capture.selected = selected;
+	capture.prepType = prepType;
+	capture.prepIsArray = scalarIsOrdinaryArray(state.shared, prepType);
+	capture.callOpcode = callOpcode;
+	capture.planKey = planKey;
+	capture.target = target;
+	capture.context = context;
+	capture.capturedStart = start;
+	capture.capturedCount = capturedCount;
+	capture.bufferPosition = bufferPosition;
+	return true;
+}
+
+/// Lowers a call that omits its prep slot into the caller-prepared protocol: a
+/// sizing call with an empty buffer, scoped storage of the required length, and a
+/// writing call. The target, receiver and written arguments are evaluated once and
+/// shared by both calls, whether the target is a declaration, an `fn` value or a
+/// delegate.
+LoweringValueId scalarLowerPreparedCall(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	SemanticTypeId countType = state.shared.types.getPrimitive(SemanticPrimitiveKind.NUINT);
+	LoweringScalarType requiredScalar = default;
+	if (countType.isNone() || !scalarClassifyType(state.shared, countType, out requiredScalar))
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (LoweringValueId)0;
+	}
+	fixed LoweringValueId[128] captured = default;
+	uint capturedCount = 0;
+	ScalarPreparedCapture capture = default;
+	if (!scalarCapturePreparedCall(state, value, block, origin, captured[..], &capturedCount,
+		&capture))
+		return (LoweringValueId)0;
 	LoweringValueId defaultBuffer = scalarEmitUnmappedValue(state, block,
-		LoweringOpcode.CONSTANT, prepType, LoweringValueCategory.DEFAULT_VALUE, origin,
+		LoweringOpcode.CONSTANT, capture.prepType, LoweringValueCategory.DEFAULT_VALUE, origin,
 		(LoweringOperandId)0, 0);
-	bool prepIsArray = scalarIsOrdinaryArray(state.shared, prepType);
-	LoweringValueId defaultBufferLength = prepIsArray
+	LoweringValueId defaultBufferLength = capture.prepIsArray
 		? scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT, countType,
 			LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0)
 		: (LoweringValueId)0;
-	if ((uint)defaultBuffer == 0 || (prepIsArray && (uint)defaultBufferLength == 0)
+	if ((uint)defaultBuffer == 0 || (capture.prepIsArray && (uint)defaultBufferLength == 0)
 		|| state.shared.failed)
 		return (LoweringValueId)0;
 	LoweringValueId required = scalarEmitPreparedProtocolCall(state, block, origin,
-		callOpcode, planKey, selected, target, context, captured[..capturedCount],
-		bufferPosition, defaultBuffer, defaultBufferLength, countType, requiredScalar);
+		capture.callOpcode, capture.planKey, capture.selected, capture.target, capture.context,
+		captured[capture.capturedStart..capture.capturedStart + capture.capturedCount],
+		capture.bufferPosition, defaultBuffer, defaultBufferLength, countType, requiredScalar);
 	if ((uint)required == 0 || state.shared.failed)
 		return (LoweringValueId)0;
-	LoweringValueId storage = scalarAllocatePreparedStorage(state, value, required, prepIsArray,
-		block, origin);
+	LoweringValueId storage = scalarAllocatePreparedStorage(state, value, required,
+		capture.prepIsArray, block, origin);
 	if ((uint)storage == 0 || state.shared.failed)
 		return (LoweringValueId)0;
-	LoweringValueId storageLength = prepIsArray ? required : (LoweringValueId)0;
-	if ((uint)scalarEmitPreparedProtocolCall(state, block, origin, callOpcode, planKey,
-		selected, target, context, captured[..capturedCount], bufferPosition, storage,
-		storageLength, countType, requiredScalar) == 0)
+	LoweringValueId storageLength = capture.prepIsArray ? required : (LoweringValueId)0;
+	if ((uint)scalarEmitPreparedProtocolCall(state, block, origin, capture.callOpcode,
+		capture.planKey, capture.selected, capture.target, capture.context,
+		captured[capture.capturedStart..capture.capturedStart + capture.capturedCount],
+		capture.bufferPosition, storage, storageLength, countType, requiredScalar) == 0)
 		return (LoweringValueId)0;
 	state.values[semanticIndex] = storage;
 	if (scalarIsOrdinaryArray(state.shared, value.getType()))
@@ -7142,13 +7196,14 @@ LoweringValueId scalarLowerPreparedCall(
 /// Allocates the storage of a prepared result holding [required] elements: scoped storage
 /// for a plain transformed call, or an allocation through the current allocation context
 /// when `(new)` wraps the call.
-LoweringValueId scalarAllocatePreparedStorage(
+internal LoweringValueId scalarAllocatePreparedStorage(
 	ScalarBodyState* state,
 	SemanticExecutableValueDescriptor value,
 	LoweringValueId required,
 	bool prepIsArray,
 	LoweringBlockId block,
-	LoweringOriginId origin)
+	LoweringOriginId origin,
+	LoweringValueCategory category = LoweringValueCategory.ARRAY)
 {
 	bool heap = value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP;
 	LoweringValueId size = required;
@@ -7231,13 +7286,13 @@ LoweringValueId scalarAllocatePreparedStorage(
 		(uint)value.getType());
 	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)size);
 	return scalarEmitUnmappedValue(state, block, LoweringOpcode.ALLOCATE, value.getType(),
-		LoweringValueCategory.ARRAY, origin, allocationType, 2);
+		category, origin, allocationType, 2);
 }
 
 /// Emits one call of the prepared-result protocol with [buffer] (and [bufferLength]
 /// when the prep slot is an array) after the captured arguments, and returns its
 /// required-length result.
-LoweringValueId scalarEmitPreparedProtocolCall(
+internal LoweringValueId scalarEmitPreparedProtocolCall(
 	ScalarBodyState* state,
 	LoweringBlockId block,
 	LoweringOriginId origin,
@@ -7351,6 +7406,7 @@ bool scalarIsContextAllocation(SemanticExecutableValueDescriptor value)
 	return value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
 		&& !value.getWithinContext().isNone()
 		&& (value.getKind() == SemanticExecutableValueKind.ARRAY_ALLOCATION
+			|| value.getKind() == SemanticExecutableValueKind.INTERPOLATION
 			|| value.getCallMode() == SemanticExecutableCallMode.PREP_TRANSFORMED);
 }
 
@@ -8035,7 +8091,7 @@ LoweringValueId scalarConvertCarrierValue(ScalarBodyState* state, LoweringBlockI
 		destinationType);
 }
 
-LoweringValueId scalarEmitValue(ScalarBodyState* state, LoweringBlockId block,
+internal LoweringValueId scalarEmitValue(ScalarBodyState* state, LoweringBlockId block,
 	LoweringOpcode opcode, LoweringOperationKind operation, SemanticTypeId type,
 	LoweringValueCategory category, LoweringOriginId origin, LoweringOperandId first,
 	uint count, uint semanticIndex, uint targetPlanKey = 0,
@@ -9776,7 +9832,7 @@ LoweringLocalId scalarCompanionLocal(ScalarBodyState* state,
 	|| (uint)local > state.executable.getLocalCount() ? (LoweringLocalId)0
 	: state.companionLocals[(uint)local - 1];
 
-SemanticTypeId scalarArrayLengthType(ScalarLoweringState* state) => state == null
+internal SemanticTypeId scalarArrayLengthType(ScalarLoweringState* state) => state == null
 	? (SemanticTypeId)0 : state.types.getPrimitive(SemanticPrimitiveKind.NUINT);
 
 /// Reports whether a value of [type] is expanded into two components, the second carried as

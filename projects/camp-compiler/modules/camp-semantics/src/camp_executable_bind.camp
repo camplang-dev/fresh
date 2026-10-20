@@ -343,7 +343,7 @@ internal void semanticExecutableForClauses(
 	condition = default;
 	increment = default;
 	uint semicolon = uint.MAX;
-	LexedDocument* lexical = tree.getLexedDocument();
+	LexedDocument* lexical = tree.getLexedDocumentAt(header.span.start);
 	for (uint tokenIndex = 0; tokenIndex < lexical.getTokenCount(); tokenIndex++)
 	{
 		SyntaxToken token = default;
@@ -906,6 +906,9 @@ SemanticExecutableValueId semanticExecutableLowerExpression(
 		{ state.document, expression.span });
 	if (expression.kind == SyntaxNodeKind.LITERAL_EXPRESSION)
 		return semanticExecutableLowerLiteral(state, expression, result);
+	if (expression.kind == SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION)
+		return semanticExecutableLowerInterpolation(state, result, expression, contextType,
+			withinContext);
 	if (expression.kind == SyntaxNodeKind.THIS_EXPRESSION)
 	{
 		SemanticExecutableLocalId receiver = semanticExecutableFindReceiver(state);
@@ -2931,7 +2934,7 @@ uint semanticExecutableAppendCapturedArgument(
 	if (written.id == (SyntaxId)0)
 		return length;
 	TextSpan span = semanticExecutableFirstExpression(state.tree, written).span;
-	LexedDocument* lexical = state.tree.getLexedDocument();
+	LexedDocument* lexical = state.tree.getLexedDocumentAt(span.start);
 	uint previousEnd = uint.MAX;
 	for (uint tokenIndex = 0; tokenIndex < lexical.getTokenCount(); tokenIndex++)
 	{
@@ -5202,4 +5205,189 @@ bool semanticExecutableOmitsTrailingOut(SemanticExecutableBindState* state,
 	}
 	return values == argumentCount + 1 && (lastFlags & (uint)SemanticParameterFlags.OUT) != 0
 		&& (lastFlags & (uint)SemanticParameterFlags.IN) == 0;
+}
+
+/// Finds the one prepared `toString` formatter that a bare hole of [holeType] selects by
+/// ordinary member lookup, or none when there is none or several.
+internal SemanticSignatureId semanticInterpolationFindFormatter(
+	SemanticExecutableBindState* state,
+	SemanticTypeId holeType)
+{
+	SemanticSignatureId selected = (SemanticSignatureId)0;
+	uint count = semanticInterpolationCountFormatters(state.types, state.signatures,
+		state.symbols, state.signature.document, state.target, state.signature.owner, holeType,
+		&selected);
+	return count == 1 ? selected : (SemanticSignatureId)0;
+}
+
+/// Lowers `$"..."` into one INTERPOLATION value. Its operands are the segments in source
+/// order: a string literal for each run of text, and for each hole a character, a counted
+/// character view, or a transformed prepared call that sizes and writes its own text.
+SemanticExecutableValueId semanticExecutableLowerInterpolation(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor result,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId contextType,
+	SemanticExecutableValueId withinContext)
+{
+	setSemanticExecutableValueType(&result, semanticInterpolationResultType(state.types,
+		contextType));
+	setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.INTERPOLATION);
+	setSemanticExecutableValueStorageType(&result,
+		state.types.getPrimitive(SemanticPrimitiveKind.CHAR));
+	if (bodyNodeHasToken(state.tree, expression, "new"))
+	{
+		setSemanticExecutableValueStorageDuration(&result, SemanticExecutableStorageDuration.HEAP);
+		setSemanticExecutableValueWithinContext(&result, withinContext.isNone()
+			? semanticExecutableCurrentWithinValue(state, expression) : withinContext);
+	}
+	else if (bodyNodeHasToken(state.tree, expression, "stackalloc"))
+		setSemanticExecutableValueStorageDuration(&result,
+			SemanticExecutableStorageDuration.STACK);
+	uint segments = 0;
+	for (uint childIndex = 0; childIndex < expression.childCount; childIndex++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (state.tree.getChild(expression.id, childIndex, out child)
+			&& child.kind == SyntaxChildKind.NODE
+			&& (child.node.kind == SyntaxNodeKind.INTERPOLATED_STRING_TEXT_SEGMENT
+				|| child.node.kind == SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION_SEGMENT))
+			segments++;
+	}
+	setSemanticExecutableValueOperands(&result, state.executable.getOperandCount(), segments);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
+	for (uint childIndex = 0; childIndex < expression.childCount; childIndex++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(expression.id, childIndex, out child)
+			|| child.kind != SyntaxChildKind.NODE)
+			continue;
+		SemanticExecutableValueId segment = (SemanticExecutableValueId)0;
+		if (child.node.kind == SyntaxNodeKind.INTERPOLATED_STRING_TEXT_SEGMENT)
+			segment = semanticExecutableLowerInterpolationText(state, child.node);
+		else if (child.node.kind == SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION_SEGMENT)
+			segment = semanticExecutableLowerInterpolationHole(state, child.node);
+		else
+			continue;
+		if (segment.isNone())
+			return (SemanticExecutableValueId)0;
+		semanticExecutableAppendOperand(state, { id, segment });
+	}
+	return id;
+}
+
+/// Lowers one run of literal text as a string literal, resolving `{{` and `}}` to the braces
+/// they stand for. The run's own escapes decode as they do in an ordinary string.
+SemanticExecutableValueId semanticExecutableLowerInterpolationText(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor segment)
+{
+	fixed char[512] raw = default;
+	fixed char[514] quoted = default;
+	uint required = 0;
+	if (state.tree.copySource(segment.span, raw, out required) != OperationStatus.OK
+		|| required > raw.length)
+	{
+		state.failed = true;
+		return (SemanticExecutableValueId)0;
+	}
+	uint length = 0;
+	quoted[length++] = '"';
+	for (uint index = 0; index < required; index++)
+	{
+		if ((raw[index] == '{' || raw[index] == '}') && index + 1 < required
+			&& raw[index + 1] == raw[index])
+			index++;
+		quoted[length++] = raw[index];
+	}
+	quoted[length++] = '"';
+	SemanticExecutableValueDescriptor literal = makeSemanticExecutableValue(
+		state.types.getPrimitive(SemanticPrimitiveKind.STRING), state.signature.symbol,
+		(SymbolId)0, segment.id, { state.document, segment.span });
+	return semanticExecutableLowerStringLiteral(state, segment, literal, quoted[..length]);
+}
+
+/// Lowers one hole to the value its text comes from, selecting the bare-hole `toString`
+/// formatter when the expression is neither text nor an explicit prepared call.
+SemanticExecutableValueId semanticExecutableLowerInterpolationHole(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor segment)
+{
+	SyntaxNodeDescriptor hole = semanticExecutableFirstExpression(state.tree, segment);
+	if (hole.id == (SyntaxId)0)
+		return (SemanticExecutableValueId)0;
+	SemanticTypeId holeType = semanticExecutableBound(state, hole.id).type;
+	SemanticTypeDescriptor holeDescriptor = state.types.getType(holeType);
+	// A string literal is embedded as the constant view of its text.
+	if (hole.kind == SyntaxNodeKind.LITERAL_EXPRESSION
+		&& holeDescriptor.getKind() == SemanticTypeKind.PRIMITIVE
+		&& holeDescriptor.getPrimitive() == SemanticPrimitiveKind.STRING)
+		return semanticExecutableLowerExpression(state, hole,
+			semanticInterpolationConstantView(state.types));
+	SemanticExecutableValueId value = semanticExecutableLowerExpression(state, hole);
+	if (value.isNone())
+		return value;
+	SemanticExecutableValueDescriptor lowered = semanticExecutableValue(state, value);
+	if ((lowered.getKind() == SemanticExecutableValueKind.DIRECT_CALL
+			|| lowered.getKind() == SemanticExecutableValueKind.INDIRECT_CALL)
+		&& lowered.getCallMode() == SemanticExecutableCallMode.PREP_TRANSFORMED)
+		return value;
+	if (semanticInterpolationIsCharacter(state.types, lowered.getType())
+		|| semanticInterpolationIsCountedText(state.types, lowered.getType()))
+		return value;
+	SemanticSignatureId formatter = semanticInterpolationFindFormatter(state, lowered.getType());
+	if (formatter.isNone())
+	{
+		SemanticExecutableValueDescriptor unsupported = makeSemanticExecutableValue(
+			lowered.getType(), state.signature.symbol, (SymbolId)0, hole.id,
+			{ state.document, hole.span });
+		setSemanticExecutableValueKind(&unsupported, SemanticExecutableValueKind.UNSUPPORTED);
+		return semanticExecutableAppendValue(state, unsupported);
+	}
+	return semanticExecutableAppendFormatterCall(state, value, formatter, hole);
+}
+
+/// Appends the call of the prepared [formatter] on [receiver] with its prep slot omitted, as
+/// `receiver.toString()` would bind.
+SemanticExecutableValueId semanticExecutableAppendFormatterCall(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueId receiver,
+	SemanticSignatureId formatter,
+	SyntaxNodeDescriptor hole)
+{
+	SemanticSignatureDescriptor signature = state.signatures.getSignature(formatter);
+	SemanticTypeId prepType = (SemanticTypeId)0;
+	for (uint ordinal = 0; ordinal < signature.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(signature.getId(), ordinal);
+		if (((uint)parameter.getFlags() & (uint)SemanticParameterFlags.PREP) != 0)
+			prepType = parameter.getType();
+	}
+	SemanticExecutableValueDescriptor call = makeSemanticExecutableValue(prepType,
+		state.signature.symbol, signature.getSymbol(), hole.id, { state.document, hole.span });
+	setSemanticExecutableValueKind(&call, SemanticExecutableValueKind.DIRECT_CALL);
+	semanticExecutableSelectSignature(state, &call, formatter);
+	setSemanticExecutableValueCallMode(&call, SemanticExecutableCallMode.PREP_TRANSFORMED);
+	bool hasReceiver = semanticExecutableSignatureHasThis(state.signatures, formatter);
+	setSemanticExecutableValueOperands(&call, state.executable.getOperandCount(),
+		hasReceiver ? 1 : 0);
+	uint argumentCount = semanticExecutableTrailingDefaultCount(state, formatter, 0);
+	setSemanticExecutableValueArguments(&call, state.executable.getArgumentCount(), argumentCount);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, call);
+	if (hasReceiver)
+	{
+		SemanticExecutableValueId converted = semanticExecutableConvertReceiver(state, call, receiver);
+		if (converted.isNone())
+			return (SemanticExecutableValueId)0;
+		semanticExecutableAppendOperand(state, { id, converted });
+	}
+	for (uint ordinal = 0; ordinal < argumentCount; ordinal++)
+	{
+		SemanticExecutableValueId argument = semanticExecutableAppendDefaultArgument(state,
+			formatter, ordinal, hole);
+		if (argument.isNone())
+			return (SemanticExecutableValueId)0;
+		semanticExecutableAppendArgument(state, { id, argument, ordinal });
+	}
+	return id;
 }
