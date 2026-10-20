@@ -7045,6 +7045,9 @@ LoweringValueId scalarLowerPreparedCall(
 	}
 	fixed LoweringValueId[128] captured = default;
 	uint capturedCount = 0;
+	// The protocol buffer takes the prep slot's place among the captured arguments, so a
+	// slot written after it (a later named option) keeps its position.
+	uint bufferPosition = uint.MAX;
 	// An indirect call's only operand is its callee, already captured as the target.
 	for (uint operandIndex = 0; !indirect && operandIndex < state.executable.getOperandCount();
 		operandIndex++)
@@ -7060,11 +7063,33 @@ LoweringValueId scalarLowerPreparedCall(
 		SemanticExecutableArgumentDescriptor argument = state.executable.getArgument(argumentIndex);
 		// Default insertion retains the omitted prep slot; this transform supplies
 		// its own sizing and write buffers instead of forwarding that default.
-		if (argument.getCall() == value.getId()
-			&& argument.getOrdinal() != prepValueOrdinal)
-			if (!scalarAppendExpandedValue(state, argument.getValue(), block,
-				captured[..], &capturedCount))
-				return (LoweringValueId)0;
+		if (argument.getCall() != value.getId())
+			continue;
+		if (argument.getOrdinal() == prepValueOrdinal)
+			bufferPosition = capturedCount;
+		else if (!scalarAppendExpandedValue(state, argument.getValue(), block,
+			captured[..], &capturedCount))
+			return (LoweringValueId)0;
+	}
+	if (bufferPosition > capturedCount)
+		bufferPosition = capturedCount;
+	// A virtual method dispatches both protocol calls through the receiver's vtable slot,
+	// captured once with the receiver.
+	if (!indirect && value.getKind() == SemanticExecutableValueKind.DIRECT_CALL
+		&& scalarVirtualDispatch(state.shared, value))
+	{
+		if (capturedCount == 0)
+		{
+			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+			return (LoweringValueId)0;
+		}
+		target = scalarLoadVirtualFunction(state, state.shared.signatures.getSignature(
+			value.getSelectedSignature()), selected, captured[0], block, origin);
+		if ((uint)target == 0 || state.shared.failed)
+			return (LoweringValueId)0;
+		callOpcode = LoweringOpcode.CALL_VIRTUAL;
+		planKey = state.shared.signatures.getSignature(
+			value.getSelectedSignature()).getCallSpec().runtimePlanKey;
 	}
 	LoweringValueId defaultBuffer = scalarEmitUnmappedValue(state, block,
 		LoweringOpcode.CONSTANT, prepType, LoweringValueCategory.DEFAULT_VALUE, origin,
@@ -7079,7 +7104,7 @@ LoweringValueId scalarLowerPreparedCall(
 		return (LoweringValueId)0;
 	LoweringValueId required = scalarEmitPreparedProtocolCall(state, block, origin,
 		callOpcode, planKey, selected, target, context, captured[..capturedCount],
-		defaultBuffer, defaultBufferLength, countType, requiredScalar);
+		bufferPosition, defaultBuffer, defaultBufferLength, countType, requiredScalar);
 	if ((uint)required == 0 || state.shared.failed)
 		return (LoweringValueId)0;
 	LoweringOperandId allocationType = state.shared.builder.appendOperand(LoweringOperandKind.TYPE,
@@ -7091,8 +7116,8 @@ LoweringValueId scalarLowerPreparedCall(
 		return (LoweringValueId)0;
 	LoweringValueId storageLength = prepIsArray ? required : (LoweringValueId)0;
 	if ((uint)scalarEmitPreparedProtocolCall(state, block, origin, callOpcode, planKey,
-		selected, target, context, captured[..capturedCount], storage, storageLength,
-		countType, requiredScalar) == 0)
+		selected, target, context, captured[..capturedCount], bufferPosition, storage,
+		storageLength, countType, requiredScalar) == 0)
 		return (LoweringValueId)0;
 	state.values[semanticIndex] = storage;
 	if (scalarIsOrdinaryArray(state.shared, value.getType()))
@@ -7113,6 +7138,7 @@ LoweringValueId scalarEmitPreparedProtocolCall(
 	LoweringValueId target,
 	LoweringValueId context,
 	LoweringValueId[] captured,
+	uint bufferPosition,
 	LoweringValueId buffer,
 	LoweringValueId bufferLength,
 	SemanticTypeId countType,
@@ -7127,14 +7153,22 @@ LoweringValueId scalarEmitPreparedProtocolCall(
 		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)context);
 		count++;
 	}
-	for (uint capturedIndex = 0; capturedIndex < captured.length; capturedIndex++)
+	for (uint capturedIndex = 0; capturedIndex <= captured.length; capturedIndex++)
+	{
+		if (capturedIndex == bufferPosition)
+		{
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)buffer);
+			count++;
+			if ((uint)bufferLength != 0)
+			{
+				state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)bufferLength);
+				count++;
+			}
+		}
+		if (capturedIndex == captured.length)
+			break;
 		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
 			(uint)captured[capturedIndex]);
-	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)buffer);
-	count += (uint)captured.length + 1;
-	if ((uint)bufferLength != 0)
-	{
-		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)bufferLength);
 		count++;
 	}
 	LoweringInstructionId call = state.shared.builder.appendInstruction(block, opcode,
@@ -10166,21 +10200,15 @@ bool scalarBuildVirtualDispatchTable(ScalarBodyState* state, LoweringBlockId blo
 	scalarBuildVirtualDispatchTableCore(state.shared, state.executable.getOwner(), block,
 		origin, storageType, allocation);
 
-LoweringValueId scalarLowerVirtualCall(
+/// Loads the function pointer a virtual call dispatches to from [receiver]'s vtable slot.
+LoweringValueId scalarLoadVirtualFunction(
 	ScalarBodyState* state,
-	SemanticExecutableValueDescriptor value,
+	SemanticSignatureDescriptor signature,
+	SymbolId selectedSymbol,
+	LoweringValueId receiver,
 	LoweringBlockId block,
-	LoweringOriginId origin,
-	uint semanticIndex)
+	LoweringOriginId origin)
 {
-	SymbolId selectedSymbol = scalarSelectedSymbol(state, value);
-	if ((uint)selectedSymbol == 0 || value.getSelectedSignature().isNone())
-	{
-		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
-		return (LoweringValueId)0;
-	}
-	SemanticSignatureDescriptor signature = state.shared.signatures.getSignature(
-		value.getSelectedSignature());
 	SemanticTypeId classType = state.shared.types.findBySymbol(signature.getOwner());
 	if (classType.isNone())
 	{
@@ -10192,12 +10220,6 @@ LoweringValueId scalarLowerVirtualCall(
 		return (LoweringValueId)0;
 	uint slot = scalarVirtualSlotIndex(state.shared, classType, selectedSymbol);
 	if (slot == uint.MAX)
-	{
-		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
-		return (LoweringValueId)0;
-	}
-	LoweringValueId receiver = scalarFirstValueOperand(state, value, block);
-	if ((uint)receiver == 0)
 	{
 		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
 		return (LoweringValueId)0;
@@ -10219,8 +10241,33 @@ LoweringValueId scalarLowerVirtualCall(
 	LoweringOperandId functionFirst = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
 		(uint)receiver);
 	state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)slotField);
-	LoweringValueId function = scalarEmitUnmappedValue(state, block, LoweringOpcode.FIELD_LOAD,
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.FIELD_LOAD,
 		classType, LoweringValueCategory.ADDRESS, origin, functionFirst, 2);
+}
+
+LoweringValueId scalarLowerVirtualCall(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	SymbolId selectedSymbol = scalarSelectedSymbol(state, value);
+	if ((uint)selectedSymbol == 0 || value.getSelectedSignature().isNone())
+	{
+		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	SemanticSignatureDescriptor signature = state.shared.signatures.getSignature(
+		value.getSelectedSignature());
+	LoweringValueId receiver = scalarFirstValueOperand(state, value, block);
+	if ((uint)receiver == 0)
+	{
+		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	LoweringValueId function = scalarLoadVirtualFunction(state, signature, selectedSymbol,
+		receiver, block, origin);
 	if ((uint)function == 0 || state.shared.failed)
 		return (LoweringValueId)0;
 	fixed LoweringValueId[128] arguments = default;
