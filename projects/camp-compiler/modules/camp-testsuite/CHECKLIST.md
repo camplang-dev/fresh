@@ -421,7 +421,7 @@ Sources: [S14] — all Caller-Prepared Array Results subsections; [S03] — Prep
 - [ ] **08-1-27-prepScopedEscape** (E) — A scoped prepared result cannot escape by return, retained field, conditional join, or loop-carried storage. Held: beta has no lifetime analysis yet (the return and loop diagnostics belong to it), and the bootstrap accepts a retained field (BUG-316).
 - [ ] **08-1-28-prepArithmeticOverflow** (R; DEFERRED) — Required length, element-size multiplication, and terminator addition fail before allocation/write.
 - [x] **08-1-29-prepPropertyRejected** (E, PASSING) — A named property-like prep accessor requires explicit method-call syntax. Addition preserving SEM013.
-- [ ] **08-1-30-prepImportedContract** (P/O) — A downstream consumer retains prep behavior through the serialized declaration without a synthetic overload. Held: needs a two-module fixture that consumes a serialized declaration.
+- [x] **08-1-30-prepImportedContract** (P/O, PASSING) — A downstream consumer retains prep behavior through the serialized declaration without a synthetic overload. Two-module fixture: the producer exports a defaulted prep function, a defaultless one and one with a later option; the consumer transforms, supplies the buffer, passes `buffer: default`, names the later option, and calls through an ordinary array view. Not covered: prep methods and interface prep slots across the module boundary.
 
 ## 09. Interpolated text — `09-interpolation/`
 
