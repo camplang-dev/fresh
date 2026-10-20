@@ -196,6 +196,7 @@ void seedSemanticParameters(SemanticBodyBindState* state)
 		local.assigned = true;
 		local.writable = ((uint)parameter.flags & (uint)SemanticParameterFlags.IN) == 0;
 		local.firstAssignmentStart = 0;
+		local.classtypeShaped = ((uint)parameter.flags & (uint)SemanticParameterFlags.CLASSTYPE) != 0;
 	}
 }
 
@@ -679,6 +680,13 @@ void validateSemanticTypenameof(
 	SyntaxNodeDescriptor typeNode = bodyFirstTypeDescendant(state.tree, expression);
 	if (reportBodyStaticClassType(state, typeNode))
 		return;
+	// `typenameof(classtype)` is a call-site default, not a runtime expression.
+	if (typeNode.id != (SyntaxId)0 && semanticTypeNodeNamesClasstype(state.tree, typeNode))
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.TYPENAMEOF_CLASSTYPE_PLACEMENT,
+			expression.span);
+		return;
+	}
 	SemanticTypeCreateResult bound = semanticBindTypeNode(state.types, state.symbols,
 		state.tree, typeNode, state.signature.symbol, state.signature.document,
 		state.target, 0);
@@ -974,6 +982,8 @@ void bindSemanticLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor declar
 	local.firstAssignmentStart = local.assigned ? declaration.span.start : uint.MAX;
 	local.scopedStorage = bodyNodeHasToken(state.tree, declaration, "fixed")
 		|| bodyNodeHasToken(state.tree, declaration, "stackalloc");
+	local.classtypeShaped = semanticTypeNodeIsClasstypePointer(state.tree,
+		bodyFirstTypeDescendant(state.tree, target));
 	// Inline array storage in a local is opted into with `fixed`.
 	if (!local.scopedStorage && !local.type.isNone()
 		&& state.types.getType(local.type).getKind() == SemanticTypeKind.FIXED_ARRAY)
@@ -1020,8 +1030,71 @@ void bindSemanticLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor declar
 	}
 	if (local.type.isNone() && bodyNodeHasToken(state.tree, target, "auto"))
 		validateSemanticAutoInitializer(state, declaration, target);
+	if (local.assigned && local.classtypeShaped)
+	{
+		SyntaxNodeDescriptor assignment = bodyDirectNode(
+			state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0);
+		if (bodyReportClasstypeNarrowing(state, bodyFirstExpressionDescendant(state.tree, assignment)))
+			return;
+	}
 	if (local.assigned)
 		validateSemanticLocalInitializer(state, declaration, local.type);
+}
+
+/// Reports a value that is not class-relative where `classtype` is required: `this`, `null`,
+/// `default`, an explicit `classtype` cast, a `classtype`-typed local or parameter and a call
+/// that returns `classtype` or `this` are the values a `classtype` slot accepts without a cast.
+/// A pointer to the enclosing class from anywhere else may name a shallower class, so it needs
+/// the cast. Returns true when the narrowing was reported.
+bool bodyReportClasstypeNarrowing(SemanticBodyBindState* state, SyntaxNodeDescriptor expression)
+{
+	if (expression.id == (SyntaxId)0 || bodyClasstypeShaped(state, expression))
+		return false;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, expression,
+		state.locals[..state.localCount], state.signature, state.target, state.constants);
+	SemanticTypeDescriptor pointee = bodyPointedClass(state.types,
+		state.types.getType(semanticUnqualifiedType(state.types, bound.type)));
+	SemanticTypeId enclosing = state.types.findBySymbol(state.signature.owner);
+	if (pointee.getKind() != SemanticTypeKind.CLASS || enclosing.isNone()
+		|| pointee.symbol != state.types.getType(enclosing).symbol)
+		return false;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CLASSTYPE_NARROWING, expression.span);
+	return true;
+}
+
+bool bodyClasstypeShaped(SemanticBodyBindState* state, SyntaxNodeDescriptor expression)
+{
+	if (expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		return bodyClasstypeShaped(state, bodyFirstExpressionDescendant(state.tree, expression));
+	if (expression.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+		return bodyClasstypeShaped(state, expressionNthChildExpression(state.tree, expression, 1))
+			&& bodyClasstypeShaped(state, expressionNthChildExpression(state.tree, expression, 2));
+	if (expression.kind == SyntaxNodeKind.THIS_EXPRESSION
+		|| expression.kind == SyntaxNodeKind.DEFAULT_EXPRESSION
+		|| bodyExpressionIsNullLiteral(state.tree, expression))
+		return true;
+	if (expression.kind == SyntaxNodeKind.CAST_EXPRESSION)
+		return semanticTypeNodeNamesClasstype(state.tree,
+			bodyFirstTypeDescendant(state.tree, expression));
+	if (expression.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+	{
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+		uint length = bodyLastIdentifier(state.tree, expression, name);
+		nuint found = expressionFindLocal(state.locals[..state.localCount], name[..length],
+			expression.span.start);
+		return found < state.localCount && state.locals[found].classtypeShaped;
+	}
+	if (expression.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| bodyDirectNode(state.tree, expression, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0)
+		return false;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, expression,
+		state.locals[..state.localCount], state.signature, state.target, state.constants);
+	return !bound.getSelectedSignature().isNone()
+		&& ((uint)state.signatures.getSignature(bound.getSelectedSignature()).getFlags()
+			& ((uint)SemanticCallableFlags.RETURNS_CLASSTYPE
+				| (uint)SemanticCallableFlags.RETURNS_THIS)) != 0;
 }
 
 /// Reports an `auto` local that has no initializer, or whose initializer (`null`, `default` or a
@@ -1628,6 +1701,10 @@ void validateSemanticAssignment(
 	}
 	SyntaxNodeDescriptor right = bodyNthDirectExpression(state.tree, assignment, 1);
 	if (right.id == (SyntaxId)0)
+		return;
+	if (assigned < state.localCount && state.locals[assigned].classtypeShaped
+		&& !bodyAssignmentIsCompound(state, assignment)
+		&& bodyReportClasstypeNarrowing(state, right))
 		return;
 	SemanticBoundExpressionDescriptor boundRight = describeSemanticExpression(
 		state.types, state.signatures, state.symbols, state.tree, right,
@@ -3000,6 +3077,9 @@ void validateSemanticResultConversion(
 			expression.span);
 		return;
 	}
+	if (((uint)state.signature.getFlags() & (uint)SemanticCallableFlags.RETURNS_CLASSTYPE) != 0
+		&& bodyReportClasstypeNarrowing(state, expression))
+		return;
 	if (validateSemanticConditionalArms(state, expression, destination))
 		return;
 	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
