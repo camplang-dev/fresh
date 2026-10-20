@@ -25,6 +25,13 @@ struct SemanticExecutableBindState
 	SemanticExecutableLocalId ambientWithin;
 	/// The call a `(new)` prefix wraps; its prepared result is allocated, not scoped.
 	SyntaxId heapPrepCall;
+	/// The `catch` handlers of the `try` statements being lowered, outermost first. Within one
+	/// `try` they are stored last-declared first, so the search from the end meets the innermost
+	/// `try` and then its handlers in source order.
+	fixed SyntaxId[16] handlerKeys;
+	fixed SemanticTypeId[16] handlerTypes;
+	fixed SemanticExecutableLocalId[16] handlerLocals;
+	uint handlerCount;
 }
 
 /// Binds one callable body and projects its already-bound scalar semantics into
@@ -231,7 +238,8 @@ void semanticExecutableLowerBlock(
 				child.node.id, { state.document, child.node.span }));
 			semanticExecutableLowerBlock(state, child.node, nested);
 		}
-		else if (semanticExecutableIsKeyword(state.tree, child.node, "else"))
+		else if (semanticExecutableIsKeyword(state.tree, child.node, "else")
+			|| semanticExecutableIsKeyword(state.tree, child.node, "catch"))
 			continue;
 		else if (bodyIsStatementKind(child.node.kind))
 			semanticExecutableLowerStatement(state, child.node, block);
@@ -509,6 +517,11 @@ void semanticExecutableLowerKeyword(
 		semanticExecutableLowerThrow(state, statement, block);
 		return;
 	}
+	if (bodyTextEquals(keyword, "try"))
+	{
+		semanticExecutableLowerTry(state, statement, block);
+		return;
+	}
 	if (bodyTextEquals(keyword, "goto"))
 	{
 		// A label is visible throughout its function, so the first one with the written name is
@@ -610,8 +623,10 @@ void semanticExecutableLowerKeyword(
 SemanticExecutableLocalId semanticExecutablePropagatedThrown(
 	SemanticExecutableBindState* state,
 	SemanticExecutableValueDescriptor call,
-	SyntaxNodeDescriptor arguments)
+	SyntaxNodeDescriptor arguments,
+	out uint exitKey)
 {
+	exitKey = uint.MAX;
 	if (call.getSelectedSignature().isNone())
 		return (SemanticExecutableLocalId)0;
 	SemanticSignatureDescriptor callee = state.signatures.getSignature(call.getSelectedSignature());
@@ -631,7 +646,7 @@ SemanticExecutableLocalId semanticExecutablePropagatedThrown(
 			&& child.kind == SyntaxChildKind.NODE && bodyArgumentIsCatch(state.tree, child.node))
 			return (SemanticExecutableLocalId)0;
 	}
-	return semanticExecutableCallerThrownLocal(state, error.getType());
+	return semanticExecutableErrorSlotFor(state, error.getType(), out exitKey);
 }
 
 /// Appends `slot != default`, which holds when the `thrown` slot [local] carries an error.
@@ -722,7 +737,12 @@ void semanticExecutableLowerThrow(
 {
 	SyntaxNodeDescriptor expression = semanticExecutableFirstExpression(state.tree, statement);
 	SemanticTypeId errorType = semanticExecutableBound(state, expression.id).type;
-	SemanticExecutableLocalId slot = semanticExecutableThrownLocalFor(state, errorType);
+	// A `throw` inside a `try` goes to the innermost handler that accepts the error.
+	uint handlerKey = 0;
+	SemanticExecutableLocalId slot = semanticExecutableHandlerFor(state, errorType, true,
+		out handlerKey);
+	if (slot.isNone())
+		slot = semanticExecutableThrownLocalFor(state, errorType);
 	SemanticExecutableStatementKind kind = SemanticExecutableStatementKind.UNSUPPORTED;
 	SemanticExecutableValueId assignment = (SemanticExecutableValueId)0;
 	if (!slot.isNone())
@@ -739,7 +759,123 @@ void semanticExecutableLowerThrow(
 	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(kind, block,
 		(SemanticExecutableBlockId)0, (SemanticExecutableBlockId)0, assignment, slot,
 		state.signature.symbol, (SymbolId)0, statement.id,
-		{ state.document, statement.span }));
+		{ state.document, statement.span }, (SemanticExecutableValueId)0,
+		(SyntaxId)handlerKey));
+}
+
+/// Finds the handler of the innermost enclosing `try` that receives an error of [errorType]: one
+/// whose catch type is that type, or, for a `throw`, one the thrown value converts to. [key]
+/// receives the syntax identity of the handler's `catch` statement, which names its entry.
+SemanticExecutableLocalId semanticExecutableHandlerFor(
+	SemanticExecutableBindState* state,
+	SemanticTypeId errorType,
+	bool convertible,
+	out uint key)
+{
+	key = 0;
+	if (errorType.isNone())
+		return (SemanticExecutableLocalId)0;
+	for (uint handler = state.handlerCount; handler > 0; handler--)
+	{
+		SemanticTypeId handlerType = state.handlerTypes[handler - 1];
+		if (handlerType == errorType || (convertible && classifySemanticConversion(state.types,
+			errorType, handlerType, state.target).isImplicit()))
+		{
+			key = (uint)state.handlerKeys[handler - 1];
+			return state.handlerLocals[handler - 1];
+		}
+	}
+	return (SemanticExecutableLocalId)0;
+}
+
+/// Finds where a call that does not name its own `catch` argument leaves an error of
+/// [errorType]: the handler of an enclosing `try`, else the caller's own `thrown` slot. [key] is
+/// the exit the error check takes, `uint.MAX` for leaving the body.
+SemanticExecutableLocalId semanticExecutableErrorSlotFor(
+	SemanticExecutableBindState* state,
+	SemanticTypeId errorType,
+	out uint key)
+{
+	SemanticExecutableLocalId handler = semanticExecutableHandlerFor(state, errorType, false,
+		out key);
+	if (!handler.isNone())
+		return handler;
+	key = uint.MAX;
+	return semanticExecutableCallerThrownLocal(state, errorType);
+}
+
+/// Lowers `try { ... }` with the `catch (T name) { ... }` statements that follow it. Calls and
+/// `throw` statements in the body that produce an error a catch accepts store it in that catch's
+/// variable and transfer to its handler, which is entered no other way.
+void semanticExecutableLowerTry(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor statement,
+	SemanticExecutableBlockId block)
+{
+	SyntaxNodeDescriptor bodySyntax = bodyDirectNode(state.tree, statement,
+		SyntaxNodeKind.BLOCK_STATEMENT, 0);
+	fixed SyntaxNodeDescriptor[8] catches = default;
+	fixed SemanticExecutableLocalId[8] locals = default;
+	uint catchCount = 0;
+	SyntaxNodeDescriptor current = semanticExecutableNextStatement(state.tree, statement);
+	while (catchCount < 8 && semanticExecutableIsKeyword(state.tree, current, "catch"))
+	{
+		catches[catchCount] = current;
+		SyntaxNodeDescriptor header = bodyDirectNode(state.tree, current,
+			SyntaxNodeKind.CLAUSE_CONDITION, 0);
+		locals[catchCount] = semanticExecutableAppendDeclaredLocal(state, header);
+		if (locals[catchCount].isNone() || state.handlerCount + catchCount >= 16)
+		{
+			state.failed = true;
+			return;
+		}
+		// The variable starts as the default error, so a body that completes leaves it unset.
+		SemanticTypeId handlerType = state.executable.getLocal((uint)locals[catchCount] - 1).getType();
+		SemanticExecutableValueDescriptor zero = makeSemanticExecutableValue(handlerType,
+			state.signature.symbol, (SymbolId)0, current.id, { state.document, current.span });
+		setSemanticExecutableValueKind(&zero, SemanticExecutableValueKind.DEFAULT_VALUE);
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.LOCAL_DECLARATION, block,
+			(SemanticExecutableBlockId)0, (SemanticExecutableBlockId)0,
+			semanticExecutableAppendValue(state, zero), locals[catchCount],
+			state.signature.symbol, (SymbolId)0, header.id, { state.document, header.span }));
+		catchCount++;
+		current = semanticExecutableNextStatement(state.tree, current);
+	}
+	uint outerCount = state.handlerCount;
+	for (uint handler = catchCount; handler > 0; handler--)
+	{
+		state.handlerKeys[state.handlerCount] = catches[handler - 1].id;
+		state.handlerTypes[state.handlerCount] = state.executable.getLocal(
+			(uint)locals[handler - 1] - 1).getType();
+		state.handlerLocals[state.handlerCount] = locals[handler - 1];
+		state.handlerCount++;
+	}
+	SemanticExecutableBlockId body = bodySyntax.id == (SyntaxId)0
+		? (SemanticExecutableBlockId)0 : semanticExecutableAppendBlock(state, block,
+			bodySyntax.id, bodySyntax.span);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.TRY, block, body, (SemanticExecutableBlockId)0,
+		(SemanticExecutableValueId)0, (SemanticExecutableLocalId)0, state.signature.symbol,
+		(SymbolId)0, statement.id, { state.document, statement.span }));
+	if (!body.isNone())
+		semanticExecutableLowerBlock(state, bodySyntax, body);
+	state.handlerCount = outerCount;
+	for (uint index = 0; index < catchCount; index++)
+	{
+		SyntaxNodeDescriptor handlerSyntax = bodyDirectNode(state.tree, catches[index],
+			SyntaxNodeKind.BLOCK_STATEMENT, 0);
+		SemanticExecutableBlockId handlerBlock = handlerSyntax.id == (SyntaxId)0
+			? (SemanticExecutableBlockId)0 : semanticExecutableAppendBlock(state, block,
+				handlerSyntax.id, handlerSyntax.span);
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.CATCH, block, handlerBlock,
+			(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0, locals[index],
+			state.signature.symbol, (SymbolId)0, catches[index].id,
+			{ state.document, catches[index].span }));
+		if (!handlerBlock.isNone())
+			semanticExecutableLowerBlock(state, handlerSyntax, handlerBlock);
+	}
 }
 
 /// Finds the label of [body] a `goto` statement names, or none when no such label exists.
@@ -2902,8 +3038,9 @@ uint semanticExecutableTrailingDefaultCount(SemanticExecutableBindState* state,
 bool semanticExecutableForwardsThrown(SemanticExecutableBindState* state,
 	SemanticParameterDescriptor parameter)
 {
+	uint key = 0;
 	return ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.THROWN) != 0
-		&& !semanticExecutableCallerThrownLocal(state, parameter.getType()).isNone();
+		&& !semanticExecutableErrorSlotFor(state, parameter.getType(), out key).isNone();
 }
 
 /// Finds the local of the caller's own `thrown` parameter that carries
@@ -4628,11 +4765,12 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 		setSemanticExecutableValueWithinContext(&result, withinContext);
 	// An error the call does not catch passes through the caller's own `thrown` slot, so once the
 	// call completes a non-default error leaves the body.
+	uint propagatedExit = uint.MAX;
 	SemanticExecutableLocalId propagated = semanticExecutablePropagatedThrown(state, result,
-		arguments);
+		arguments, out propagatedExit);
 	if (!propagated.isNone())
 		setSemanticExecutableValueErrorCheck(&result,
-			semanticExecutableAppendErrorCheck(state, propagated, expression), uint.MAX);
+			semanticExecutableAppendErrorCheck(state, propagated, expression), propagatedExit);
 	SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
 	SemanticExecutableValueId receiver = (SemanticExecutableValueId)0;
 	if (operandCount == 1)
@@ -4820,6 +4958,7 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 			semanticExecutableAppendArgument(state, { id, count, ordinal++ });
 			continue;
 		}
+		uint omittedKey = 0;
 		uint omittedOrdinal = semanticExecutableValueParameterOrdinal(state,
 			result.getSelectedSignature(), ordinal);
 		SemanticParameterDescriptor omitted = omittedOrdinal == uint.MAX ? default
@@ -4827,7 +4966,7 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 		SemanticExecutableValueId argument = omittedOrdinal != uint.MAX && !omitted.hasDefault()
 			&& semanticExecutableForwardsThrown(state, omitted)
 			? semanticExecutableLoadWithinLocal(state,
-				semanticExecutableCallerThrownLocal(state, omitted.getType()), call)
+				semanticExecutableErrorSlotFor(state, omitted.getType(), out omittedKey), call)
 			: semanticExecutableAppendDefaultArgument(
 				state, result.getSelectedSignature(), ordinal, call,
 				semanticExecutableBound(state, expression.id).getCallOwnerType());
