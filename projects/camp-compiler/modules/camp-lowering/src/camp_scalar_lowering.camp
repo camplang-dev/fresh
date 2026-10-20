@@ -79,6 +79,38 @@ internal struct ScalarBodyState
 	fixed SemanticTypeId[32] capabilityInterfaceTypes;
 	fixed SemanticParameterKind[32] capabilityKinds;
 	uint capabilityCount;
+	// The statement being lowered, which locates the exits an expression produces.
+	uint currentStatement;
+	// The `try` statements with a `finally`, in lowering order. Each has a hidden selector local
+	// that tells the end of the `finally` body where to go, and a dispatch block that acts on it.
+	fixed uint[16] finallyTries;
+	fixed LoweringLocalId[16] finallySelectors;
+	fixed LoweringBlockId[16] finallyDispatch;
+	fixed uint[16] finallyNextCodes;
+	uint finallyCount;
+	// Exits that pass through a `finally` body: the body they wait for, the selector value that
+	// names them, and what happens once that body completes.
+	fixed uint[64] exitSlots;
+	fixed uint[64] exitCodes;
+	fixed uint[64] exitKinds;
+	fixed LoweringBlockId[64] exitTargets;
+	fixed uint[64] exitNextSlots;
+	fixed uint[64] exitNextCodes;
+	uint exitCount;
+	LoweringLocalId returnValueLocal;
+}
+
+/// What an exit does once every `finally` body it passes through has completed.
+internal enum ScalarExitKind
+{
+	/// Branches to a block.
+	JUMP,
+	/// Returns, with the value held in the return-value local when the body has a result.
+	RETURN,
+	/// Returns without the success write, leaving the error already stored in the thrown slot.
+	RETURN_ERROR,
+	/// Enters the next enclosing `finally` body.
+	ENTER,
 }
 
 /// Lowers exactly [root] and its reachable direct-call dependencies into one
@@ -2994,10 +3026,340 @@ bool scalarDestroyThroughContext(
 	return !state.shared.failed;
 }
 
+/// Returns the index of the FINALLY statement that belongs to the TRY statement [tryIndex], or
+/// `uint.MAX` when the `try` has none: it follows the `try` and its handlers in their block.
+uint scalarTryFinally(ScalarBodyState* state, uint tryIndex)
+{
+	SemanticExecutableBlockId block = state.executable.getStatement(tryIndex).getBlock();
+	for (uint index = tryIndex + 1; index < state.executable.getStatementCount(); index++)
+	{
+		SemanticExecutableStatementDescriptor candidate = state.executable.getStatement(index);
+		if (candidate.getBlock() != block
+			|| candidate.getKind() == SemanticExecutableStatementKind.CATCH)
+			continue;
+		return candidate.getKind() == SemanticExecutableStatementKind.FINALLY ? index : uint.MAX;
+	}
+	return uint.MAX;
+}
+
+/// Returns the TRY statement whose handler is the CATCH statement [catchIndex].
+uint scalarPrecedingTry(ScalarBodyState* state, uint catchIndex)
+{
+	SemanticExecutableBlockId block = state.executable.getStatement(catchIndex).getBlock();
+	for (uint index = catchIndex; index > 0; index--)
+	{
+		SemanticExecutableStatementDescriptor candidate = state.executable.getStatement(index - 1);
+		if (candidate.getBlock() == block
+			&& candidate.getKind() == SemanticExecutableStatementKind.TRY)
+			return index - 1;
+	}
+	return uint.MAX;
+}
+
+/// Returns the statement that owns the child or alternate block [block], or `uint.MAX`.
+uint scalarBlockOwner(ScalarBodyState* state, SemanticExecutableBlockId block)
+{
+	for (uint index = 0; index < state.executable.getStatementCount(); index++)
+	{
+		SemanticExecutableStatementDescriptor owner = state.executable.getStatement(index);
+		if (owner.getChildBlock() == block || owner.getAlternateBlock() == block)
+			return index;
+	}
+	return uint.MAX;
+}
+
+/// Returns the slot of the TRY statement [tryIndex] among the tries with a `finally`, or
+/// `uint.MAX` when it has none.
+uint scalarFinallySlot(ScalarBodyState* state, uint tryIndex)
+{
+	for (uint slot = 0; slot < state.finallyCount; slot++)
+		if (state.finallyTries[slot] == tryIndex)
+			return slot;
+	return uint.MAX;
+}
+
+/// Returns the slot whose `try` the FINALLY statement [finallyIndex] belongs to.
+uint scalarFinallySlotOfFinally(ScalarBodyState* state, uint finallyIndex)
+{
+	for (uint slot = 0; slot < state.finallyCount; slot++)
+		if (scalarTryFinally(state, state.finallyTries[slot]) == finallyIndex)
+			return slot;
+	return uint.MAX;
+}
+
+/// Where control enters the `finally` body of [slot]: its first block, or the dispatch block
+/// when the body is empty.
+LoweringBlockId scalarFinallyEntry(ScalarBodyState* state, uint slot)
+{
+	uint finallyIndex = scalarTryFinally(state, state.finallyTries[slot]);
+	LoweringBlockId body = finallyIndex == uint.MAX ? (LoweringBlockId)0
+		: scalarFirstBlockForSemanticBlock(state,
+			state.executable.getStatement(finallyIndex).getChildBlock());
+	return (uint)body == 0 ? state.finallyDispatch[slot] : body;
+}
+
+/// Gives the TRY statement [tryIndex] a slot when it has a `finally`: the selector local, set to
+/// zero here, and the dispatch block that acts on it after the `finally` body.
+uint scalarOpenFinally(ScalarBodyState* state, LoweringBlockId block, LoweringOriginId origin,
+	uint tryIndex)
+{
+	if (scalarTryFinally(state, tryIndex) == uint.MAX)
+		return uint.MAX;
+	if (state.finallyCount == state.finallyTries.length)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return uint.MAX;
+	}
+	SemanticTypeId selectorType = state.shared.types.getPrimitive(SemanticPrimitiveKind.UINT);
+	LoweringLocalId selector = scalarAppendStorageTemporary(state, selectorType, origin);
+	LoweringBlockId dispatch = state.shared.builder.appendBlock(state.body, 0, 0);
+	if ((uint)selector == 0 || (uint)dispatch == 0 || state.shared.failed)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return uint.MAX;
+	}
+	uint slot = state.finallyCount++;
+	state.finallyTries[slot] = tryIndex;
+	state.finallySelectors[slot] = selector;
+	state.finallyDispatch[slot] = dispatch;
+	state.finallyNextCodes[slot] = 0;
+	scalarEmitSelectorStore(state, block, origin, slot, 0);
+	return slot;
+}
+
+void scalarEmitSelectorStore(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, uint slot, uint code)
+{
+	SemanticTypeId selectorType = state.shared.types.getPrimitive(SemanticPrimitiveKind.UINT);
+	LoweringOperandId constant = state.shared.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, code);
+	LoweringValueId value = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+		selectorType, LoweringValueCategory.SCALAR, origin, constant, 1);
+	if ((uint)value == 0 || state.shared.failed)
+		return;
+	LoweringOperandId target = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)state.finallySelectors[slot]);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)value);
+	scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, target, 2);
+}
+
+/// Collects, innermost first, the slots of the `try` statements with a `finally` that control
+/// leaves when it goes from [fromStatement] out to the statement [stopStatement], which is not
+/// itself left (`uint.MAX` leaves the body). A `finally` body is left by an exit from the `try`
+/// body or any of its handlers.
+uint scalarCrossedFinallies(ScalarBodyState* state, uint fromStatement, uint stopStatement,
+	uint[] slots)
+{
+	uint count = 0;
+	SemanticExecutableBlockId block = state.executable.getStatement(fromStatement).getBlock();
+	while (!block.isNone())
+	{
+		uint owner = scalarBlockOwner(state, block);
+		if (owner == uint.MAX || owner == stopStatement)
+			break;
+		SemanticExecutableStatementDescriptor statement = state.executable.getStatement(owner);
+		uint protectedTry = statement.getKind() == SemanticExecutableStatementKind.TRY ? owner
+			: statement.getKind() == SemanticExecutableStatementKind.CATCH
+				? scalarPrecedingTry(state, owner) : uint.MAX;
+		uint slot = protectedTry == uint.MAX ? uint.MAX : scalarFinallySlot(state, protectedTry);
+		if (slot != uint.MAX)
+		{
+			if (count == slots.length)
+			{
+				scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+				return count;
+			}
+			slots[count++] = slot;
+		}
+		block = statement.getBlock();
+	}
+	return count;
+}
+
+uint scalarRegisterExit(ScalarBodyState* state, uint slot, ScalarExitKind kind,
+	LoweringBlockId target, uint nextSlot, uint nextCode)
+{
+	if (state.exitCount == state.exitSlots.length)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return 0;
+	}
+	uint code = ++state.finallyNextCodes[slot];
+	uint index = state.exitCount++;
+	state.exitSlots[index] = slot;
+	state.exitCodes[index] = code;
+	state.exitKinds[index] = (uint)kind;
+	state.exitTargets[index] = target;
+	state.exitNextSlots[index] = nextSlot;
+	state.exitNextCodes[index] = nextCode;
+	return code;
+}
+
+/// Carries out an exit's final action in [block].
+void scalarEmitExitAction(ScalarBodyState* state, LoweringBlockId block, LoweringOriginId origin,
+	ScalarExitKind kind, LoweringBlockId target)
+{
+	if (kind == ScalarExitKind.JUMP)
+	{
+		if ((uint)target == 0)
+			scalarEmitVoid(state, block, LoweringOpcode.RETURN, origin);
+		else
+			scalarEmitBranch(state, block, target, origin);
+		return;
+	}
+	if (kind == ScalarExitKind.RETURN_ERROR)
+	{
+		scalarReleaseOwnedLocals(state, block, origin);
+		if (state.shared.failed) return;
+		scalarEmitImplicitReturn(state, block, origin, false);
+		return;
+	}
+	LoweringValueId value = (LoweringValueId)0;
+	if ((uint)state.returnValueLocal != 0)
+		value = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD,
+			state.shared.signatures.getSignature(state.executable.getOwner()).getResultType(),
+			LoweringValueCategory.LOCAL, origin, state.shared.builder.appendOperand(
+				LoweringOperandKind.LOCAL, (uint)state.returnValueLocal), 1);
+	if (state.shared.failed) return;
+	scalarReleaseOwnedLocals(state, block, origin);
+	if (state.shared.failed) return;
+	scalarEmitThrownSuccess(state, block, origin);
+	if (state.shared.failed) return;
+	LoweringOperandId operand = (uint)value == 0 ? (LoweringOperandId)0
+		: state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)value);
+	scalarEmitVoid(state, block, LoweringOpcode.RETURN, origin, operand,
+		(uint)value == 0 ? 0 : 1);
+}
+
+/// Leaves for [kind] and [target] from the statement [fromStatement], running the `finally`
+/// bodies of the tries it exits on the way, up to but not including the statement
+/// [stopStatement]. A `goto` never comes here: it is a plain branch and skips them.
+void scalarEmitExit(ScalarBodyState* state, LoweringBlockId block, LoweringOriginId origin,
+	uint fromStatement, uint stopStatement, ScalarExitKind kind, LoweringBlockId target)
+{
+	fixed uint[16] slots = default;
+	uint count = scalarCrossedFinallies(state, fromStatement, stopStatement, slots[..]);
+	if (state.shared.failed) return;
+	if (count == 0)
+	{
+		scalarEmitExitAction(state, block, origin, kind, target);
+		return;
+	}
+	uint nextSlot = uint.MAX;
+	uint nextCode = 0;
+	for (uint position = count; position > 0; position--)
+	{
+		uint slot = slots[position - 1];
+		uint code = position == count
+			? scalarRegisterExit(state, slot, kind, target, uint.MAX, 0)
+			: scalarRegisterExit(state, slot, ScalarExitKind.ENTER, (LoweringBlockId)0,
+				nextSlot, nextCode);
+		if (state.shared.failed) return;
+		nextSlot = slot;
+		nextCode = code;
+	}
+	scalarEmitSelectorStore(state, block, origin, nextSlot, nextCode);
+	if (state.shared.failed) return;
+	scalarEmitBranch(state, block, scalarFinallyEntry(state, nextSlot), origin);
+}
+
+/// Emits the dispatch that ends the `finally` body of [slot]: a selector of zero is a normal
+/// completion and continues at [after]; any other value is an exit waiting for the body.
+void scalarEmitFinallyDispatch(ScalarBodyState* state, uint slot, LoweringBlockId after,
+	LoweringOriginId origin)
+{
+	SemanticTypeId selectorType = state.shared.types.getPrimitive(SemanticPrimitiveKind.UINT);
+	SemanticTypeId boolType = state.shared.types.getPrimitive(SemanticPrimitiveKind.BOOL);
+	LoweringBlockId current = state.finallyDispatch[slot];
+	LoweringValueId selector = scalarEmitUnmappedValue(state, current, LoweringOpcode.LOAD,
+		selectorType, LoweringValueCategory.LOCAL, origin, state.shared.builder.appendOperand(
+			LoweringOperandKind.LOCAL, (uint)state.finallySelectors[slot]), 1);
+	if ((uint)selector == 0 || state.shared.failed)
+		return;
+	for (uint exit = 0; exit < state.exitCount; exit++)
+	{
+		if (state.exitSlots[exit] != slot)
+			continue;
+		LoweringBlockId action = state.shared.builder.appendBlock(state.body, 0, 0);
+		LoweringBlockId nextTest = state.shared.builder.appendBlock(state.body, 0, 0);
+		if ((uint)action == 0 || (uint)nextTest == 0)
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return;
+		}
+		LoweringOperandId constant = state.shared.builder.appendOperand(
+			LoweringOperandKind.UNSIGNED_INTEGER, 0, state.exitCodes[exit]);
+		LoweringValueId code = scalarEmitUnmappedValue(state, current, LoweringOpcode.CONSTANT,
+			selectorType, LoweringValueCategory.SCALAR, origin, constant, 1);
+		if ((uint)code == 0 || state.shared.failed)
+			return;
+		LoweringOperandId compare = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)selector);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)code);
+		LoweringValueId matches = scalarEmitUnmappedValue(state, current, LoweringOpcode.COMPARE,
+			boolType, LoweringValueCategory.SCALAR, origin, compare, 2,
+			LoweringOperationKind.EQUAL);
+		if ((uint)matches == 0 || state.shared.failed)
+			return;
+		scalarEmitErrorBranch(state, current, matches, nextTest, action, origin);
+		ScalarExitKind kind = (ScalarExitKind)state.exitKinds[exit];
+		if (kind == ScalarExitKind.ENTER)
+		{
+			uint nextSlot = state.exitNextSlots[exit];
+			scalarEmitSelectorStore(state, action, origin, nextSlot, state.exitNextCodes[exit]);
+			if (state.shared.failed) return;
+			scalarEmitBranch(state, action, scalarFinallyEntry(state, nextSlot), origin);
+		}
+		else
+			scalarEmitExitAction(state, action, origin, kind, state.exitTargets[exit]);
+		if (state.shared.failed) return;
+		current = nextTest;
+	}
+	if ((uint)after == 0)
+		scalarEmitImplicitReturn(state, current, origin);
+	else
+		scalarEmitBranch(state, current, after, origin);
+}
+
+/// Returns the CATCH statement whose `catch` syntax has the identity [key], or `uint.MAX`.
+uint scalarCatchStatement(ScalarBodyState* state, uint key)
+{
+	for (uint index = 0; index < state.executable.getStatementCount(); index++)
+	{
+		SemanticExecutableStatementDescriptor candidate = state.executable.getStatement(index);
+		if (candidate.getKind() == SemanticExecutableStatementKind.CATCH
+			&& (uint)candidate.getSyntax() == key)
+			return index;
+	}
+	return uint.MAX;
+}
+
+/// Returns the statement that owns the loop or switch a `break` or `continue` at the block
+/// [semanticBlock] leaves, or `uint.MAX`.
+uint scalarJumpOwner(ScalarBodyState* state, SemanticExecutableBlockId semanticBlock,
+	bool isContinue)
+{
+	while (!semanticBlock.isNone())
+	{
+		uint index = scalarBlockOwner(state, semanticBlock);
+		if (index == uint.MAX)
+			break;
+		SemanticExecutableStatementDescriptor owner = state.executable.getStatement(index);
+		if (owner.getChildBlock() == semanticBlock
+			&& (owner.getKind() == SemanticExecutableStatementKind.WHILE
+				|| owner.getKind() == SemanticExecutableStatementKind.FOR
+				|| (!isContinue && owner.getKind() == SemanticExecutableStatementKind.SWITCH)))
+			return index;
+		semanticBlock = owner.getBlock();
+	}
+	return uint.MAX;
+}
+
 void lowerScalarStatement(ScalarBodyState* state, uint index)
 {
 	SemanticExecutableStatementDescriptor statement = state.executable.getStatement(index);
 	LoweringBlockId block = state.statementBlocks[index];
+	state.currentStatement = index;
 	LoweringBlockId next = scalarNextStatementBlock(state, statement.getBlock(), index);
 	if ((uint)next == 0)
 		next = scalarOuterContinuation(state, statement.getBlock());
@@ -3015,6 +3377,39 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 		// caller a pointer where it expects the concrete value.
 		SemanticSignatureDescriptor returning = state.shared.signatures.getSignature(
 			state.executable.getOwner());
+		// A return that leaves a `try` with a `finally` keeps its result in a local while the
+		// `finally` bodies run.
+		fixed uint[16] crossed = default;
+		if (scalarCrossedFinallies(state, index, uint.MAX, crossed[..]) != 0)
+		{
+			if (state.shared.failed) return;
+			SemanticTypeId resultType = returning.getResultType();
+			bool hasResult = !statement.getValue().isNone();
+			if (hasResult && (scalarHasCompanion(state.shared, resultType)
+				|| scalarHasInlineStorage(state.shared, resultType)
+				|| !scalarErasedResultType(state.shared, returning).isNone()
+				|| scalarSignatureReturnsCompanion(state.shared, returning)))
+			{
+				scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+					statement.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+				return;
+			}
+			if (hasResult)
+			{
+				LoweringValueId result = scalarLowerValue(state, statement.getValue(), block);
+				if ((uint)result == 0 || state.shared.failed) return;
+				if ((uint)state.returnValueLocal == 0)
+					state.returnValueLocal = scalarAppendStorageTemporary(state, resultType, origin);
+				if ((uint)state.returnValueLocal == 0 || state.shared.failed) return;
+				LoweringOperandId slot = state.shared.builder.appendOperand(
+					LoweringOperandKind.LOCAL, (uint)state.returnValueLocal);
+				state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)result);
+				scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, slot, 2);
+			}
+			scalarEmitExit(state, block, origin, index, uint.MAX, ScalarExitKind.RETURN,
+				(LoweringBlockId)0);
+			return;
+		}
 		SemanticTypeId erasedResult = scalarErasedResultType(state.shared, returning);
 		if (!statement.getValue().isNone() && !erasedResult.isNone())
 		{
@@ -3227,10 +3622,8 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 				statement.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_SYNTAX);
 			return;
 		}
-		if ((uint)target == 0)
-			scalarEmitVoid(state, block, LoweringOpcode.RETURN, origin);
-		else
-			scalarEmitBranch(state, block, target, origin);
+		uint breakOwner = scalarJumpOwner(state, statement.getBlock(), false);
+		scalarEmitExit(state, block, origin, index, breakOwner, ScalarExitKind.JUMP, target);
 		return;
 	}
 	if (statement.getKind() == SemanticExecutableStatementKind.THROW)
@@ -3241,13 +3634,16 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 		// Inside a `try`, the error is in a handler's variable and control moves to the handler.
 		if ((uint)statement.getTargetSyntax() != 0)
 		{
-			scalarEmitBranch(state, block, scalarLabelBlock(state, (uint)statement.getTargetSyntax()),
-				origin);
+			uint handler = scalarCatchStatement(state, (uint)statement.getTargetSyntax());
+			uint handlerTry = handler == uint.MAX ? uint.MAX : scalarPrecedingTry(state, handler);
+			LoweringBlockId handlerBlock = scalarLabelBlock(state,
+				(uint)statement.getTargetSyntax());
+			scalarEmitExit(state, block, origin, index, handlerTry, ScalarExitKind.JUMP,
+				handlerBlock);
 			return;
 		}
-		scalarReleaseOwnedLocals(state, block, origin);
-		if (state.shared.failed) return;
-		scalarEmitImplicitReturn(state, block, origin, false);
+		scalarEmitExit(state, block, origin, index, uint.MAX, ScalarExitKind.RETURN_ERROR,
+			(LoweringBlockId)0);
 		return;
 	}
 	if (statement.getKind() == SemanticExecutableStatementKind.GOTO)
@@ -3276,7 +3672,8 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 				statement.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_SYNTAX);
 			return;
 		}
-		scalarEmitBranch(state, block, target, origin);
+		uint continueOwner = scalarJumpOwner(state, statement.getBlock(), true);
+		scalarEmitExit(state, block, origin, index, continueOwner, ScalarExitKind.JUMP, target);
 		return;
 	}
 	if (statement.getKind() == SemanticExecutableStatementKind.FOR
@@ -3327,12 +3724,42 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 	state.shared.builder.addBlockPredecessor(alternate);
 	return;
 }
+	if (statement.getKind() == SemanticExecutableStatementKind.FINALLY)
+	{
+		uint slot = scalarFinallySlotOfFinally(state, index);
+		if (slot == uint.MAX)
+		{
+			scalarFail(state.shared, INVALID_CFG, state.executable.getOwner());
+			return;
+		}
+		// The body runs when an exit or the end of the `try` enters it; its end dispatches.
+		scalarEmitBranch(state, block, scalarFinallyEntry(state, slot), origin);
+		if ((uint)next == 0)
+			next = scalarImplicitExitBlock(state, origin);
+		scalarEmitFinallyDispatch(state, slot, next, origin);
+		return;
+	}
 	if (statement.getKind() == SemanticExecutableStatementKind.BLOCK
 		|| statement.getKind() == SemanticExecutableStatementKind.TRY
 		|| statement.getKind() == SemanticExecutableStatementKind.CATCH)
 	{
 		LoweringBlockId child = scalarFirstBlockForSemanticBlock(state,
 			statement.getChildBlock());
+		if (statement.getKind() == SemanticExecutableStatementKind.TRY)
+		{
+			uint slot = scalarOpenFinally(state, block, origin, index);
+			if (state.shared.failed) return;
+			if ((uint)child == 0 && slot != uint.MAX)
+				child = scalarFinallyEntry(state, slot);
+		}
+		else if (statement.getKind() == SemanticExecutableStatementKind.CATCH
+			&& (uint)child == 0)
+		{
+			uint protectedTry = scalarPrecedingTry(state, index);
+			uint slot = protectedTry == uint.MAX ? uint.MAX : scalarFinallySlot(state, protectedTry);
+			if (slot != uint.MAX)
+				child = scalarFinallyEntry(state, slot);
+		}
 		if ((uint)child == 0)
 			child = next;
 		if ((uint)child == 0)
@@ -4111,13 +4538,19 @@ void scalarEmitErrorCheck(ScalarBodyState* state, SemanticExecutableValueDescrip
 	if (call.getErrorExit() == uint.MAX)
 	{
 		// The error is already in the caller's slot, so the body leaves without a success write.
-		scalarReleaseOwnedLocals(state, exit, origin);
-		if (state.shared.failed) return;
-		scalarEmitImplicitReturn(state, exit, origin, false);
+		scalarEmitExit(state, exit, origin, state.currentStatement, uint.MAX,
+			ScalarExitKind.RETURN_ERROR, (LoweringBlockId)0);
 		if (state.shared.failed) return;
 	}
 	else
-		scalarEmitBranch(state, exit, scalarLabelBlock(state, call.getErrorExit()), origin);
+	{
+		uint handler = scalarCatchStatement(state, call.getErrorExit());
+		uint handlerTry = handler == uint.MAX ? uint.MAX : scalarPrecedingTry(state, handler);
+		LoweringBlockId handlerBlock = scalarLabelBlock(state, call.getErrorExit());
+		scalarEmitExit(state, exit, origin, state.currentStatement, handlerTry,
+			ScalarExitKind.JUMP, handlerBlock);
+		if (state.shared.failed) return;
+	}
 	LoweringOperandId conditionOperand = state.shared.builder.appendOperand(
 		LoweringOperandKind.VALUE, (uint)failed);
 	state.shared.builder.appendOperand(LoweringOperandKind.BLOCK, (uint)join);
@@ -10054,7 +10487,8 @@ LoweringBlockId scalarNextStatementBlock(ScalarBodyState* state,
 	for (uint index = current + 1; index < state.executable.getStatementCount(); index++)
 		// A handler is entered only by an error transfer, never by falling through to it.
 		if (state.executable.getStatement(index).getBlock() == semanticBlock
-			&& state.executable.getStatement(index).getKind() != SemanticExecutableStatementKind.CATCH)
+			&& state.executable.getStatement(index).getKind() != SemanticExecutableStatementKind.CATCH
+			&& state.executable.getStatement(index).getKind() != SemanticExecutableStatementKind.FINALLY)
 			return state.statementBlocks[index];
 	return (LoweringBlockId)0;
 }
@@ -10082,6 +10516,22 @@ LoweringBlockId scalarOuterContinuation(ScalarBodyState* state,
 				|| owner.getKind() == SemanticExecutableStatementKind.FOR)
 			&& owner.getChildBlock() == semanticBlock)
 			return scalarLoopContinuation(state, index);
+		// The end of a `try` body or handler runs its `finally` body, which then moves on.
+		if (owner.getKind() == SemanticExecutableStatementKind.TRY
+			|| owner.getKind() == SemanticExecutableStatementKind.CATCH)
+		{
+			uint protectedTry = owner.getKind() == SemanticExecutableStatementKind.TRY
+				? index : scalarPrecedingTry(state, index);
+			uint slot = scalarFinallySlot(state, protectedTry);
+			if (slot != uint.MAX)
+				return scalarFinallyEntry(state, slot);
+		}
+		if (owner.getKind() == SemanticExecutableStatementKind.FINALLY)
+		{
+			uint slot = scalarFinallySlotOfFinally(state, index);
+			if (slot != uint.MAX)
+				return state.finallyDispatch[slot];
+		}
 		// The increment of a `for` leads back to its header.
 		if (owner.getKind() == SemanticExecutableStatementKind.FOR
 			&& owner.getAlternateBlock() == semanticBlock)

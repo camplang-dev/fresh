@@ -414,7 +414,7 @@ Sources: [S14] — all Caller-Prepared Array Results subsections; [S03] — Prep
 - [x] **08-1-20-prepNonPrepView** (O, PASSING) — A prep function viewed through an ordinary-array `fn` stays an ordinary call; the ordinary-to-prep direction is rejected by 08-1-21.
 - [x] **08-1-21-prepCompatibilityDirection** (E, PASSING) — An ordinary array callable cannot implicitly satisfy a prep callable target; the stronger prep-to-ordinary direction stays accepted.
 - [x] **08-1-22-prepOverloadBeforeTransform** (O, PASSING) — The independent selector chooses the entry before prep omission is considered; each entry transforms on its own.
-- [ ] **08-1-23-prepErrorForwarding** (O) — An explicit catch/propagated error slot remains effective across prepared invocation; no write follows sizing failure. Held: the bootstrap now builds both forms (BUG-314 and BUG-315 fixed; `tmp/p17/e23.camp` prints 300, 1, 7, 1), but beta does not lower `throw`, `catch` arguments or `thrown` propagation at all (group 19, 19-1-21 to 19-1-28), so the prepared form cannot be tried yet (ticket 0e01).
+- [x] **08-1-23-prepErrorForwarding** (O, PASSING) — An explicit catch/propagated error slot remains effective across prepared invocation; no write follows sizing failure. Covers a `catch` target and a propagated `thrown` slot, each with a successful and a failing sizing call, and checks the write call count. A `catch` argument now binds to the `thrown` parameter rather than a positional slot, so an omitted `prep` slot before it takes its default; the prepared protocol calls pass `thrown` and `out` parameters by address; empty scoped prepared storage takes the minimum allocation heap storage already used. A sizing failure is detected before the flow splits and the storage is allocated from a zero length. The failing call passes a literal `-1`: a runtime negative `int` compares as non-negative in beta (`int n = -5; n < 0` is false; `tmp/p21/probe/cmp1.camp` prints 2 4 6 8 10 where the bootstrap prints 1 3 5 7 9), so the group avoids runtime negatives until that is fixed.
 - [x] **08-1-24-prepMissingOtherSlot** (E, PASSING) — A transformed call cannot invent a required non-prep argument. Not covered: allocator and required `out` slots.
 - [x] **08-1-25-prepAllocatedOwner** (O, PASSING) — (new) uses the chosen allocator, exposes the full result, and frees it through the matching path. Covers the default path with `delete`, `finally delete`, a wider-than-byte element (`prep int[]`), and `within (allocator) (new)` allocation. Also proves `delete` of a `within`-allocated array reaches the allocator's `free` (ticket 845b, fixed).
 - [x] **08-1-26-prepOwnerLosingChain** (E, PASSING) — Reject (new) on an appended member/index/slice/method chain or a non-transformed operand (`SEMANTIC_NEW_PREP_CHAIN`, `SEMANTIC_NEW_PREP_OPERAND`). Not covered: an appended method call (the fixture has no receiver method on an array).
@@ -873,16 +873,16 @@ Sources: [S01] — Flow Analysis; [S14] — Conditions, Discard, Labels/Goto; [S
 - [ ] **19-1-16-voidReturn** (O) — Early return from void suppresses subsequent work without a value.
 - [x] **19-1-17-valueReturn** (O, PASSING) — The selected return value is evaluated once and propagated to the caller.
 - [ ] **19-1-18-returnContractRejected** (E) — Wrong value type/void form or a missing required return path is diagnosed.
-- [ ] **19-1-19-gotoForwardBackward** (O) — Visible same-function labels support forward/backward jumps with the expected visit sequence.
-- [ ] **19-1-20-invalidGotoTarget** (E) — Missing/duplicate labels or unavailable function-local targets are diagnosed.
-- [ ] **19-1-21-throwWritesError** (O) — Throw sets the compatible caller-provided slot and exits the throwing path.
-- [ ] **19-1-22-successDefaultsError** (O) — Successful calls produce the default error value rather than leaving stale error state.
-- [ ] **19-1-23-directCatchArgument** (O) — Existing and call-site-declared catch targets receive the error for ordinary source inspection.
-- [ ] **19-1-24-errorPropagation** (O, GAP) — An uncaught compatible error passes through a caller's thrown channel. GAP: lowering does not support `throw` (`UNSUPPORTED_LOWERING`, "Unsupported method body syntax"), so the golden cannot observe an error passing through yet. Forwarding through the caller's own `thrown` parameter (`int propagated(int v, thrown int error) { return parse(v); }`) now lowers and runs like the bootstrap (tix 435f); the thrown slot is still passed by value, as for `catch` arguments, until `throw` lowering gives it write semantics. The accepted forms (propagated `thrown`, generic forward, `catch` argument, try/catch) stay in `camp_api_semantics_tests.camp` until then.
+- [x] **19-1-19-gotoForwardBackward** (O, PASSING) — Visible same-function labels support forward/backward jumps with the expected visit sequence. A source `goto` is a plain branch: it is never wrapped with the cleanup of the `try`/`finally` regions it leaves (20-1-18).
+- [x] **19-1-20-invalidGotoTarget** (E, PASSING) — Missing/duplicate labels or unavailable function-local targets are diagnosed. Adds `SEMANTIC_DUPLICATE_LABEL`; a missing label is `INVALID_CONTROL_FLOW` at the label name. `out`, `thrown` and `escaped` are reserved words, so they cannot be labels (the bootstrap accepts `out:`).
+- [x] **19-1-21-throwWritesError** (O, PASSING) — Throw sets the compatible caller-provided slot and exits the throwing path. A `thrown` parameter is a pointer to the caller's slot, as `out` is; `throw` stores through it, releases owned locals and returns the default result without the success write.
+- [x] **19-1-22-successDefaultsError** (O, PASSING) — Successful calls produce the default error value rather than leaving stale error state. Every normal return path writes the default error, except in a body that assigns its own `thrown` slot or passes it as a `catch` target: the bootstrap leaves that slot to the body (an undocumented rule that 19-1-28 depends on; raised with the owner).
+- [x] **19-1-23-directCatchArgument** (O, PASSING) — Existing and call-site-declared catch targets receive the error for ordinary source inspection. `catch T name` declares the target at the call; a nested call inside a catching call's arguments no longer makes the outer call look like it catches. Not covered: `out T name` call-site declarations do not work in beta yet.
+- [x] **19-1-24-errorPropagation** (O, PASSING) — An uncaught compatible error passes through a caller's thrown channel. A call with no `catch` argument in a body with a compatible `thrown` parameter forwards the caller's slot and leaves the body when the slot is non-default. Not covered: propagation from a `while` condition, because the bootstrap clears the error there (BUG-320).
 - [x] **19-1-25-unhandledErrorRejected** (E, PASSING) — A throwing call with no catch or compatible propagation destination is rejected. Addition preserving SEM004. A direct `throw` in a function with no thrown channel is rejected alongside the call, with its related pointer.
-- [ ] **19-1-26-thrownTypeMismatch** (E) — Incompatible error types do not become ordinary covariant output conversions.
+- [x] **19-1-26-thrownTypeMismatch** (E, PASSING) — Incompatible error types do not become ordinary covariant output conversions. Question for the owner: the bootstrap checks a `catch` target against the thrown type in the opposite direction from `out`: it rejects `catch long x` for `thrown int` but accepts `catch int x` for `thrown long`, which writes eight bytes through an `int*`. Beta requires the slot type to equal the target type or convert to it.
 - [x] **19-1-27-statusReturnErrorForm** (O, RETIRED) — Retired per user direction; the status-write and success-default facts it restated are already the combined scope of 19-1-21-throwWritesError and 19-1-22-successDefaultsError.
-- [ ] **19-1-28-implicitErrorSlotName** (O) — The documented implicit error name and explicit names bind consistently after expansion.
+- [x] **19-1-28-implicitErrorSlotName** (O, PASSING) — The documented implicit error name and explicit names bind consistently after expansion. An unnamed `thrown T` parameter is named `error`.
 
 ### 19-2. Local assignment diagnostics
 
@@ -894,24 +894,24 @@ Sources: [S10] — Cleanup, Destruction; [S14] — Goto; [L09] — try/catch, fi
 
 ### 20-1. Core contracts
 
-- [ ] **20-1-01-trySuccessPath** (O; DEFERRED) — Successful calls continue within the try body without entering its catch.
-- [ ] **20-1-02-tryErrorTransfer** (O; DEFERRED) — A failing call skips subsequent try statements and supplies its error to the handler.
-- [ ] **20-1-03-catchScope** (E; DEFERRED) — A catch-local error variable is unavailable after its handler.
-- [ ] **20-1-04-catchTranslation** (O; DEFERRED) — A handler can translate the received error into the caller's declared error type.
-- [ ] **20-1-05-nestedErrorHandling** (O; DEFERRED) — Nested handlers and outward propagation select the intended enclosing error destination.
-- [ ] **20-1-06-finallyFallthrough** (O; DEFERRED) — Normal exit runs registered cleanup exactly once.
-- [ ] **20-1-07-finallyReturn** (O; DEFERRED) — Return preserves the selected result while executing required cleanup.
-- [ ] **20-1-08-finallyBreak** (O; DEFERRED) — Break cleans exited scopes without destroying resources belonging to the enclosing loop owner.
-- [ ] **20-1-09-finallyContinue** (O; DEFERRED) — Continue cleans iteration-local resources and still reaches the next iteration.
-- [ ] **20-1-10-finallyCaughtError** (O; DEFERRED) — Transfer to a catch cleans only scopes exited by that transfer.
-- [ ] **20-1-11-finallyPropagatedError** (O; DEFERRED) — Outward error propagation executes registered cleanup before leaving.
-- [ ] **20-1-12-bareFinallyScope** (O; DEFERRED) — A standalone finally registration belongs to its documented enclosing scope.
-- [ ] **20-1-13-cleanupRegistrationOrder** (O; DEFERRED) — Nested resources are cleaned in the documented order on exit.
+- [x] **20-1-01-trySuccessPath** (O, PASSING) — Successful calls continue within the try body without entering its catch. `try` and its `catch` statements are sibling keyword statements; the executable body keeps a TRY statement followed by one CATCH statement per handler, entered only by an error transfer.
+- [x] **20-1-02-tryErrorTransfer** (O, PASSING) — A failing call skips subsequent try statements and supplies its error to the handler. A call whose thrown type equals a catch type stores through that catch variable and branches to its handler; a `throw` goes to the first handler whose type the value converts to. Not covered: a call whose thrown type only converts to the catch type (it would need a temporary and a conversion); it is diagnosed as unhandled unless a handler has exactly its type.
+- [ ] **20-1-03-catchScope** (E; HELD) — A catch-local error variable is unavailable after its handler. Held: the bootstrap does not diagnose the use after the handler; the C compiler rejects it (BUG-321). Beta already scopes the variable to its catch statement.
+- [x] **20-1-04-catchTranslation** (O, PASSING) — A handler can translate the received error into the caller's declared error type.
+- [x] **20-1-05-nestedErrorHandling** (O, PASSING) — Nested handlers and outward propagation select the intended enclosing error destination. Avoids two throwing calls of different thrown types in one expression (BUG-322).
+- [x] **20-1-06-finallyFallthrough** (O, PASSING) — Normal exit runs registered cleanup exactly once. A `try` with a `finally` gets a hidden selector local and a dispatch block; the end of the `finally` body continues normally when the selector is zero, and otherwise performs the exit that is waiting for it.
+- [x] **20-1-07-finallyReturn** (O, PASSING) — Return preserves the selected result while executing required cleanup. The result is stored in a hidden local before the `finally` bodies run. Only scalar results are supported through a `finally`; array, optional and erased results fail with `UNSUPPORTED_LOWERING`.
+- [x] **20-1-08-finallyBreak** (O, PASSING) — Break cleans exited scopes without destroying resources belonging to the enclosing loop owner.
+- [x] **20-1-09-finallyContinue** (O, PASSING) — Continue cleans iteration-local resources and still reaches the next iteration.
+- [ ] **20-1-10-finallyCaughtError** (O; HELD) — Transfer to a catch cleans only scopes exited by that transfer. Held: the bootstrap skips the `finally` of a `try` nested in the protected body when an error transfers to the outer catch (BUG-323). Beta runs it, as the language reference says; `tmp/p21/try/f10.camp` is the program.
+- [x] **20-1-11-finallyPropagatedError** (O, PASSING) — Outward error propagation executes registered cleanup before leaving.
+- [x] **20-1-12-bareFinallyScope** (O, PASSING) — A standalone finally registration belongs to its documented enclosing scope. A standalone `finally` is lowered as a `try` over the rest of its block; a `finally` after a `try`/`catch` run is that `try`'s own.
+- [x] **20-1-13-cleanupRegistrationOrder** (O, PASSING) — Nested resources are cleaned in the documented order on exit.
 - [ ] **20-1-14-finallyDeleteAcquisition** (O; DEFERRED) — Expression cleanup retains the acquired resource once rather than reevaluating acquisition.
 - [ ] **20-1-15-finallyPartialInitialization** (O; DEFERRED) — Only successfully initialized resources acquire cleanup obligations.
 - [ ] **20-1-16-cleanupArgumentTiming** (O; DEFERRED) — Cleanup-method arguments observe values at cleanup time where the specification requires that timing.
 - [ ] **20-1-17-invalidCleanupMethod** (E; DEFERRED) — A cleanup method with an incompatible receiver or arguments is rejected.
-- [ ] **20-1-18-gotoCleanupBypass** (O; DEFERRED) — Goto follows the documented cleanup-bypass rule rather than silently behaving like structured exit.
+- [x] **20-1-18-gotoCleanupBypass** (O, PASSING) — Goto follows the documented cleanup-bypass rule rather than silently behaving like structured exit.
 
 ### 20-2. Syntax-only coverage
 
