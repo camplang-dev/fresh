@@ -162,6 +162,7 @@ Sources: [S14] — Character Literals, Conditions; [S11] — Inline Constants, E
 - [x] **03-1-21-postfixCallResultChains** (O, PASSING) — A chain continues from a method or function call result with a member, a method call, or an index, including calls returning a struct, a class pointer, or an array view. Added for ticket 78ae.
 - [x] **03-1-22-postfixNestedOperands** (O, PASSING) — Calls and indexes nested inside the call arguments and index operands of a longer chain evaluate and bind independently of the outer chain. Added for ticket 78ae.
 - [x] **03-1-23-postfixChainAssignment** (O, PASSING) — Assignment and compound assignment through a member whose receiver is produced by a call or an index earlier in the chain. Added for ticket 78ae.
+- [x] **03-1-24-signedNarrowOperations** (O, PASSING) — Negative `sbyte`, `short`, `int` and `long` operands compare, divide, take remainders, shift right and convert to floating point as signed values (for example `-100 / 7` is `-14`, `-30000 >> 2` is `-7500`). Output equals the bootstrap. Added with the runtime fix that extends each register by its static width (previously a narrow negative value compared and divided as a large unsigned number). Not covered: a floating value outside the target integer range; beta wraps it and the bootstrap saturates.
 
 ### 03-2. Character and text literals
 
@@ -916,6 +917,7 @@ Sources: [S10] — Cleanup, Destruction; [S14] — Goto; [L09] — try/catch, fi
 ### 20-2. Syntax-only coverage
 
 - [x] **20-2-01-cleanupStatementGrammar** (C, PASSING) — Preserve try, catch, finally, and throw syntax independently of deferred execution support. Addition preserving SYN014.
+- [x] **20-2-02-finallyExpressionGrammar** (C, PASSING) — Preserve the expression form of `finally`: a value followed by `finally delete`, and a value followed by `finally` with a method call and arguments, each as a `FINALLY_EXPRESSION` (the method form carries a `CLEANUP_RECEIVER` before the call). Added with the expression-cleanup work.
 
 ## 21. Deferred: lambdas and owned callable contexts — `21-lambdas/`
 

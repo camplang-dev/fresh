@@ -40,6 +40,12 @@ These instructions apply to all work under `beta/`.
   requires approval unless autonomous creation was explicitly authorized.
   Assigned tickets may be updated with status, notes, acceptance checkboxes,
   and dependencies without another approval; do not silently change scope.
+- Fence every code example, repro, command, diagnostic text and identifier
+  list in a ticket with backticks: inline code in single backticks, anything
+  longer than a line in a fenced block (use a language tag such as `camp`),
+  formatted over several lines rather than squeezed onto one. Never escape
+  characters such as `*` inside a fence. Put the text in a file and pass it to
+  tix rather than relying on shell quoting; check the result with `tix show`.
 - Keep concise timestamped ticket notes for decisions, blockers, and results.
   Implementation agents submit verified committed work as `review`; the user
   or orchestrator accepts it as `done`. Do not delete/archive tickets without
