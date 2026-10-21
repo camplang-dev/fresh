@@ -1844,7 +1844,8 @@ void scalarLowerErasedReturn(ScalarBodyState* state,
 	SemanticExecutableStatementDescriptor statement,
 	SemanticTypeId erased,
 	LoweringBlockId block,
-	LoweringOriginId origin)
+	LoweringOriginId origin,
+	uint exitAfter = 0)
 {
 	// A written `void<V>` has the static size of `V`'s storage; an erased generic, its
 	// runtime size.
@@ -1904,6 +1905,14 @@ void scalarLowerErasedReturn(ScalarBodyState* state,
 	if (state.shared.failed)
 	{
 		scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+		return;
+	}
+	// A return leaving a `try` with a `finally` writes its result now and leaves through the
+	// `finally` bodies, which then release and return.
+	if (exitAfter != 0)
+	{
+		scalarEmitExit(state, block, origin, exitAfter - 1, uint.MAX, ScalarExitKind.RETURN,
+			(LoweringBlockId)0);
 		return;
 	}
 	scalarReleaseOwnedLocals(state, block, origin);
@@ -3200,6 +3209,49 @@ uint scalarRegisterExit(ScalarBodyState* state, uint slot, ScalarExitKind kind,
 	return code;
 }
 
+/// Returns the type a `return` itself carries: the whole result, or the first component of a
+/// result that travels as several.
+SemanticTypeId scalarReturnValueType(ScalarBodyState* state, SemanticSignatureDescriptor signature) =>
+	scalarSignatureReturnsCompanion(state.shared, signature)
+		? semanticExpandedLeafType(state.shared.types, signature.getResultType(), 0,
+			state.shared.target)
+		: signature.getResultType();
+
+/// Writes the companion components of a returned logical value through the caller's result
+/// addresses and hands the owned allocation to the caller, and returns the first component,
+/// which is all the `return` itself carries.
+LoweringValueId scalarStoreReturnCompanions(ScalarBodyState* state,
+	SemanticExecutableStatementDescriptor statement, SemanticSignatureDescriptor signature,
+	LoweringBlockId block, LoweringOriginId origin)
+{
+	uint pointerCount = semanticExpandedLeafCount(state.shared.types, signature.getResultType(), state.shared.target);
+	for (uint leaf = 1; leaf + 1 < pointerCount; leaf++)
+	{
+		LoweringValueId component = scalarLogicalLeafValue(state, statement.getValue(), leaf, block, origin);
+		LoweringOperandId store = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)state.returnPointerAddresses[leaf]);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)component);
+		scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, store, 2);
+	}
+	LoweringValueId value = scalarLogicalLeafValue(state, statement.getValue(), 0, block, origin);
+	LoweringValueId length = scalarLogicalLeafValue(state, statement.getValue(), pointerCount - 1, block, origin);
+	if ((uint)length == 0 || (uint)state.returnCompanionAddress == 0)
+	{
+		scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	LoweringOperandId lengthStore = state.shared.builder.appendOperand(
+		LoweringOperandKind.VALUE, (uint)state.returnCompanionAddress);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)length);
+	scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, lengthStore, 2);
+	if (state.shared.failed) return (LoweringValueId)0;
+	// Returning a locally-owned view transfers its element allocation to the
+	// caller.  Do this before the ordinary return cleanup so a branch return
+	// cannot free the very pointer it is about to expose.
+	scalarTransferReturnedArrayOwnership(state, statement.getValue());
+	return value;
+}
+
 /// Carries out an exit's final action in [block].
 void scalarEmitExitAction(ScalarBodyState* state, LoweringBlockId block, LoweringOriginId origin,
 	ScalarExitKind kind, LoweringBlockId target)
@@ -3222,7 +3274,8 @@ void scalarEmitExitAction(ScalarBodyState* state, LoweringBlockId block, Lowerin
 	LoweringValueId value = (LoweringValueId)0;
 	if ((uint)state.returnValueLocal != 0)
 		value = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD,
-			state.shared.signatures.getSignature(state.executable.getOwner()).getResultType(),
+			scalarReturnValueType(state, state.shared.signatures.getSignature(
+				state.executable.getOwner())),
 			LoweringValueCategory.LOCAL, origin, state.shared.builder.appendOperand(
 				LoweringOperandKind.LOCAL, (uint)state.returnValueLocal), 1);
 	if (state.shared.failed) return;
@@ -3390,21 +3443,24 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 			if (state.shared.failed) return;
 			SemanticTypeId resultType = returning.getResultType();
 			bool hasResult = !statement.getValue().isNone();
-			if (hasResult && (scalarHasCompanion(state.shared, resultType)
-				|| scalarHasInlineStorage(state.shared, resultType)
-				|| !scalarErasedResultType(state.shared, returning).isNone()
-				|| scalarSignatureReturnsCompanion(state.shared, returning)))
+			SemanticTypeId erasedThrough = scalarErasedResultType(state.shared, returning);
+			if (hasResult && !erasedThrough.isNone())
 			{
-				scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
-					statement.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+				scalarLowerErasedReturn(state, statement, erasedThrough, block, origin, index + 1);
 				return;
 			}
 			if (hasResult)
 			{
-				LoweringValueId result = scalarLowerValue(state, statement.getValue(), block);
+				// A logical result's other components are written through the caller's result
+				// addresses now; only its first component waits for the `finally` bodies.
+				bool companion = scalarSignatureReturnsCompanion(state.shared, returning);
+				LoweringValueId result = companion
+					? scalarStoreReturnCompanions(state, statement, returning, block, origin)
+					: scalarLowerValue(state, statement.getValue(), block);
 				if ((uint)result == 0 || state.shared.failed) return;
 				if ((uint)state.returnValueLocal == 0)
-					state.returnValueLocal = scalarAppendStorageTemporary(state, resultType, origin);
+					state.returnValueLocal = scalarAppendStorageTemporary(state,
+						scalarReturnValueType(state, returning), origin);
 				if ((uint)state.returnValueLocal == 0 || state.shared.failed) return;
 				LoweringOperandId slot = state.shared.builder.appendOperand(
 					LoweringOperandKind.LOCAL, (uint)state.returnValueLocal);
@@ -3428,31 +3484,8 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 		if (!statement.getValue().isNone()
 			&& scalarSignatureReturnsCompanion(state.shared, signature))
 		{
-			uint pointerCount = semanticExpandedLeafCount(state.shared.types, signature.getResultType(), state.shared.target);
-			for (uint leaf = 1; leaf + 1 < pointerCount; leaf++)
-			{
-				LoweringValueId component = scalarLogicalLeafValue(state, statement.getValue(), leaf, block, origin);
-				LoweringOperandId store = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
-					(uint)state.returnPointerAddresses[leaf]);
-				state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)component);
-				scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, store, 2);
-			}
-			value = scalarLogicalLeafValue(state, statement.getValue(), 0, block, origin);
-			LoweringValueId length = scalarLogicalLeafValue(state, statement.getValue(), pointerCount - 1, block, origin);
-			if ((uint)length == 0 || (uint)state.returnCompanionAddress == 0)
-			{
-				scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
-				return;
-			}
-			LoweringOperandId lengthStore = state.shared.builder.appendOperand(
-				LoweringOperandKind.VALUE, (uint)state.returnCompanionAddress);
-			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)length);
-			scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, lengthStore, 2);
-			if (state.shared.failed) return;
-			// Returning a locally-owned view transfers its element allocation to the
-			// caller.  Do this before the ordinary return cleanup so a branch return
-			// cannot free the very pointer it is about to expose.
-			scalarTransferReturnedArrayOwnership(state, statement.getValue());
+			value = scalarStoreReturnCompanions(state, statement, signature, block, origin);
+			if ((uint)value == 0 || state.shared.failed) return;
 		}
 		scalarReleaseOwnedLocals(state, block, origin);
 		if (state.shared.failed) return;
@@ -3934,14 +3967,33 @@ void scalarEmitImplicitReturn(ScalarBodyState* state, LoweringBlockId block, Low
 	SemanticTypeId result = signature.getResultType();
 	if (result.isNone()
 		|| state.shared.types.getType(result).getKind() == SemanticTypeKind.VOID
-		|| scalarHasInlineStorage(state.shared, result)
-		|| scalarHasCompanion(state.shared, result))
+		|| !scalarErasedResultType(state.shared, signature).isNone()
+		|| (scalarHasCompanion(state.shared, result)
+			&& !scalarSignatureReturnsCompanion(state.shared, signature)))
 	{
 		scalarEmitVoid(state, block, LoweringOpcode.RETURN, origin);
 		return;
 	}
-	LoweringValueId zero = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT, result,
-		LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0);
+	// A result that travels as storage or as several components still returns one value, so a
+	// path without a result returns the default of that value, as every other return does.
+	if (scalarHasInlineStorage(state.shared, result))
+	{
+		LoweringLocalId storage = scalarAppendStorageTemporary(state, result, origin);
+		if ((uint)storage == 0 || state.shared.failed) return;
+		scalarZeroStorageTemporary(state, block, origin, storage, result);
+		if (state.shared.failed) return;
+		LoweringValueId address = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD, result,
+			LoweringValueCategory.LOCAL, origin, state.shared.builder.appendOperand(
+				LoweringOperandKind.LOCAL, (uint)storage), 1);
+		if ((uint)address == 0 || state.shared.failed) return;
+		LoweringOperandId addressOperand = state.shared.builder.appendOperand(
+			LoweringOperandKind.VALUE, (uint)address);
+		scalarEmitVoid(state, block, LoweringOpcode.RETURN, origin, addressOperand, 1);
+		return;
+	}
+	LoweringValueId zero = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+		scalarReturnValueType(state, signature), LoweringValueCategory.DEFAULT_VALUE, origin,
+		(LoweringOperandId)0, 0);
 	if ((uint)zero == 0 || state.shared.failed)
 		return;
 	LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
