@@ -41,6 +41,11 @@ struct SemanticExecutableBindState
 	fixed SemanticExecutableLocalId[32] cleanupFlags;
 	fixed bool[32] cleanupEvaluated;
 	uint cleanupCount;
+	/// The call initializing a deconstruction `auto (result, first, second)` and the locals its
+	/// names declare, the result first; the call writes the others through its omitted `out`s.
+	SyntaxId deconstructionCall;
+	fixed SemanticExecutableLocalId[16] deconstructionLocals;
+	uint deconstructionCount;
 }
 
 /// Binds one callable body and projects its already-bound scalar semantics into
@@ -312,6 +317,15 @@ void semanticExecutableLowerStatement(
 	semanticExecutableEvaluateCleanups(state, statement, block);
 	if (statement.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
 	{
+		fixed TextSpan[16] deconstructed = default;
+		uint deconstructedCount = bodyDeconstructionNames(state.tree, bodyDirectNode(state.tree,
+			statement, SyntaxNodeKind.DECLARATION_TARGET, 0), deconstructed[..]);
+		if (deconstructedCount != 0)
+		{
+			semanticExecutableLowerDeconstruction(state, statement, block,
+				deconstructed[..deconstructedCount]);
+			return;
+		}
 		SemanticExecutableLocalId local = semanticExecutableAppendDeclaredLocal(state,
 			statement);
 			SyntaxNodeDescriptor assignment = bodyDirectNode(state.tree, statement,
@@ -379,6 +393,72 @@ void semanticExecutableLowerStatement(
 		(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0,
 		(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0,
 		statement.id, { state.document, statement.span }));
+}
+
+/// Lowers `auto (result, first, second) = call(...)`: the names after the first are declared as
+/// the storage the call writes through its omitted trailing `out` parameters, and the first
+/// takes the call's result.
+void semanticExecutableLowerDeconstruction(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor statement,
+	SemanticExecutableBlockId block,
+	TextSpan[] names)
+{
+	SyntaxNodeDescriptor target = bodyDirectNode(state.tree, statement,
+		SyntaxNodeKind.DECLARATION_TARGET, 0);
+	SyntaxNodeDescriptor assignment = bodyDirectNode(state.tree, statement,
+		SyntaxNodeKind.ASSIGNMENT, 0);
+	SyntaxNodeDescriptor call = assignment.id == (SyntaxId)0 ? default
+		: semanticExecutableLastExpression(state.tree, assignment);
+	SemanticBoundExpressionDescriptor bound = call.id == (SyntaxId)0 ? default
+		: semanticExecutableBound(state, call.id);
+	if (names.length < 2 || bound.getSelectedSignature().isNone()
+		|| names.length > state.deconstructionLocals.length)
+	{
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.UNSUPPORTED, block, (SemanticExecutableBlockId)0,
+			(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0,
+			(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0,
+			statement.id, { state.document, statement.span }));
+		return;
+	}
+	SemanticSignatureDescriptor selected = state.signatures.getSignature(
+		bound.getSelectedSignature());
+	for (uint index = 0; index < names.length; index++)
+	{
+		SemanticTypeId type = index == 0 ? bound.type
+			: bodyDeconstructionOutType(state.signatures, selected, (uint)names.length - 1, index - 1);
+		fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] name = default;
+		uint required = 0;
+		if (state.tree.copySource(names[index], name, out required) != OperationStatus.OK
+			|| required == 0)
+		{
+			state.failed = true;
+			return;
+		}
+		SemanticExecutableLocalId local = semanticExecutableAppendLocal(state,
+			makeSemanticExecutableLocal(type, target.id, { state.document, names[index] },
+				names[index].start, semanticExecutableScopeEnd(state.tree, target), false,
+				name[..required]));
+		if (local.isNone())
+			return;
+		state.deconstructionLocals[index] = local;
+	}
+	SemanticExecutableLocalId result = state.deconstructionLocals[0];
+	SemanticTypeId resultType = state.executable.getLocal((uint)result - 1).getType();
+	state.deconstructionCall = call.id;
+	state.deconstructionCount = (uint)names.length;
+	SemanticExecutableValueId initializer = semanticExecutableLowerExpression(state, call,
+		resultType, result);
+	state.deconstructionCall = (SyntaxId)0;
+	state.deconstructionCount = 0;
+	if (!initializer.isNone())
+		initializer = semanticExecutableConvertValue(state, initializer, resultType);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.LOCAL_DECLARATION, block,
+		(SemanticExecutableBlockId)0, (SemanticExecutableBlockId)0, initializer,
+		result, state.signature.symbol, (SymbolId)0, statement.id,
+		{ state.document, statement.span }));
 }
 
 /// Lowers [expression] as a statement of [block]; [statement] is the syntax it stands for.
@@ -5339,6 +5419,11 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 		? semanticExecutableThrownOrdinal(state, result.getSelectedSignature()) : uint.MAX;
 	if (catchThrownOrdinal != uint.MAX && argumentCount <= catchThrownOrdinal)
 		argumentCount = catchThrownOrdinal + 1;
+	// The `out` values a deconstruction's call omits are the storage of the names after the first.
+	uint deconstructionBase = state.deconstructionCall == expression.id && !bindsByName
+		? argumentCount : uint.MAX;
+	if (deconstructionBase != uint.MAX)
+		argumentCount += state.deconstructionCount - 1;
 	argumentCount += semanticExecutableTrailingDefaultCount(state,
 		result.getSelectedSignature(), argumentCount);
 	if (semanticExecutableOmitsTrailingOut(state, result.getSelectedSignature(), argumentCount))
@@ -5491,13 +5576,16 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 		{
 			context = state.types.getType(reference).relatedType;
 		}
-		// An `out _` argument passes fresh hidden storage that nothing reads back.
+		// An `out _` or `catch _` argument passes fresh hidden storage that nothing reads back.
 		SemanticExecutableValueId argument = declaredLoad;
 		if (declaredLoad.isNone())
 			argument = parameterOrdinal != uint.MAX && !opaque
 				&& reference.isNone() && !context.isNone()
-				&& semanticExecutableSignatureHasParameterFlag(state, result.getSelectedSignature(),
+				&& (semanticExecutableSignatureHasParameterFlag(state, result.getSelectedSignature(),
 					ordinal, SemanticParameterFlags.OUT)
+					|| bodyArgumentIsCatch(state.tree, child.node)
+					&& semanticExecutableSignatureHasParameterFlag(state,
+						result.getSelectedSignature(), ordinal, SemanticParameterFlags.THROWN))
 				&& semanticExecutableIsDiscardName(state, syntax)
 				? semanticExecutableLoadWithinLocal(state,
 					semanticExecutableAppendConstructionTemporary(state, context, syntax), syntax)
@@ -5590,6 +5678,14 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 				semanticExecutableRangeCount(state, start, end, call), ordinal);
 			if (count.isNone()) return (SemanticExecutableValueId)0;
 			semanticExecutableAppendArgument(state, { id, count, ordinal++ });
+			continue;
+		}
+		if (deconstructionBase != uint.MAX && ordinal >= deconstructionBase)
+		{
+			SemanticExecutableValueId storage = semanticExecutableLoadWithinLocal(state,
+				state.deconstructionLocals[ordinal - deconstructionBase + 1], call);
+			previousArgument = storage;
+			semanticExecutableAppendArgument(state, { id, storage, ordinal++ });
 			continue;
 		}
 		uint omittedKey = 0;
