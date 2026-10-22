@@ -1,6 +1,6 @@
 namespace Camp;
 
-struct SemanticBodyBindState
+internal struct SemanticBodyBindState
 {
 	SemanticBodyAnalysis* analysis;
 	SemanticTypeSystem* types;
@@ -192,7 +192,8 @@ void seedSemanticParameters(SemanticBodyBindState* state)
 			continue;
 		SemanticLocalRecord* local = &state.locals[state.localCount++];
 		storeSignatureText(local.nameCharacters, &local.nameLength, name);
-		local.type = parameter.type;
+		// The body sees a `constof` slot as the const view every caller can supply.
+		local.type = semanticConstofView(state.types, parameter.type, state.target);
 		local.declarationSpan = parameter.span;
 		local.scopeEnd = uint.MAX;
 		local.assigned = true;
@@ -1541,6 +1542,16 @@ void validateSemanticLocalInitializer(
 	validateSemanticInitializerValue(state, initializer, destination, declaration);
 }
 
+/// Tells whether [declaration] declares its local with `auto`.
+bool bodyDeclaresAuto(SemanticBodyBindState* state, SyntaxNodeDescriptor declaration)
+{
+	if (declaration.id == (SyntaxId)0)
+		return false;
+	SyntaxNodeDescriptor target = bodyDirectNode(
+		state.tree, declaration, SyntaxNodeKind.DECLARATION_TARGET, 0);
+	return target.id != (SyntaxId)0 && bodyNodeHasToken(state.tree, target, "auto");
+}
+
 /// Checks that [initializer], written where a value of type [destination] is required, can
 /// supply one. A struct brace initializer is checked field by field instead.
 /// [declaration] is the declaration being initialized, when there is one.
@@ -1549,9 +1560,15 @@ void validateSemanticInitializerValue(
 	SyntaxNodeDescriptor initializer,
 	SemanticTypeId destination,
 	SyntaxNodeDescriptor declaration = default,
-	bool callArgument = false)
+	bool callArgument = false,
+	bool constofExempt = false)
 {
 	if (destination.isNone())
+		return;
+	// An `auto` local takes the type of its initializer, so there is no declared slot to follow.
+	constofExempt = constofExempt || bodyDeclaresAuto(state, declaration);
+	if (!callArgument && !constofExempt
+		&& validateSemanticConstofStore(state, initializer, destination))
 		return;
 	// Literal fitting and aggregate checks apply to the type an alias selects.
 	SemanticTypeCreateResult canonicalDestination = state.types.canonicalType(destination,
@@ -1567,7 +1584,8 @@ void validateSemanticInitializerValue(
 			initializer.span);
 		return;
 	}
-	if (validateSemanticConditionalArms(state, initializer, destination, callArgument))
+	if (validateSemanticConditionalArms(state, initializer, destination, callArgument,
+		constofExempt))
 		return;
 	if (bodyFixedArrayLiteralHandled(state, initializer, destination))
 		return;
@@ -1665,7 +1683,8 @@ bool validateSemanticConditionalArms(
 	SemanticBodyBindState* state,
 	SyntaxNodeDescriptor expression,
 	SemanticTypeId destination,
-	bool callArgument = false)
+	bool callArgument = false,
+	bool constofExempt = false)
 {
 	if (expression.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION)
 		return false;
@@ -1673,7 +1692,8 @@ bool validateSemanticConditionalArms(
 	{
 		SyntaxNodeDescriptor value = expressionNthChildExpression(state.tree, expression, arm);
 		if (value.id != (SyntaxId)0)
-			validateSemanticInitializerValue(state, value, destination, default, callArgument);
+			validateSemanticInitializerValue(state, value, destination, default, callArgument,
+				constofExempt);
 	}
 	return true;
 }
@@ -2060,6 +2080,9 @@ void validateSemanticAssignment(
 			? boundLeft.type : assignmentType);
 		return;
 	}
+	if (!bodyAssignmentIsCompound(state, assignment) && validateSemanticConstofStore(state, right,
+		assignmentType.isNone() ? boundLeft.type : assignmentType))
+		return;
 	if (bodyExtensionReferenceRequiresContext(state.signatures, boundRight)
 		&& !bodyExtensionReferenceCanTarget(state.types, state.signatures, boundRight,
 			assignmentType))
@@ -3140,6 +3163,12 @@ void validateSemanticCallArguments(
 	SemanticArgumentBinding binding = default;
 	semanticBindSignatureArguments(state.signatures, selected.id, state.tree, arguments,
 		capabilityMask, &binding, flattenedIdentity);
+	// A `constof` slot follows the constness the caller gives its anchor at this call.
+	bool constofCall = semanticSignatureUsesConstof(state.types, state.signatures, selected);
+	SemanticConstofFacts constofFacts = default;
+	if (constofCall)
+		constofFacts = bodyConstofArgumentFacts(state, selected, arguments, capabilityMask,
+			&binding, flattenedIdentity);
 	uint argumentPosition = 0;
 	uint writtenIndex = 0;
 	for (uint index = 0; index < arguments.childCount; index++)
@@ -3178,6 +3207,26 @@ void validateSemanticCallArguments(
 				continue;
 			if (valueOrdinal++ != supplied)
 				continue;
+			// The argument is held to the parameter type the caller's anchors substitute.
+			SemanticTypeId parameterType = parameter.type;
+			bool dependentParameter = constofCall
+				&& semanticTypeHasConstof(state.types, parameter.type);
+			if (dependentParameter)
+			{
+				bool outputArgument = ((uint)parameter.flags & (uint)SemanticParameterFlags.OUT) != 0
+					|| bodyNodeHasToken(state.tree, child.node, "out");
+				if (!outputArgument && semanticConstofArgumentMismatch(state.types, parameter.type,
+					describeSemanticExpression(state.types, state.signatures, state.symbols,
+						state.tree, expression, state.locals[..state.localCount], state.signature,
+						state.target, state.constants).type, &constofFacts))
+				{
+					reportBodyDiagnostic(state,
+						SemanticBodyDiagnosticCode.CONSTOF_ARGUMENT_MISMATCH, expression.span);
+					break;
+				}
+				parameterType = semanticConstofSubstitute(state.types, parameter.type,
+					&constofFacts, state.target);
+			}
 			// A flattened receiver slot follows receiver rules, not value conversion.
 			bool valueCopy = !generic && parameter.kind == SemanticParameterKind.VALUE
 				&& ((uint)parameter.flags & (uint)SemanticParameterFlags.OUT) == 0
@@ -3189,12 +3238,12 @@ void validateSemanticCallArguments(
 				&& bodyReportClasstypeNarrowing(state, expression))
 				break;
 			if (expression.kind == SyntaxNodeKind.INITIALIZER_LIST || valueCopy)
-				validateSemanticInitializerValue(state, expression, parameter.type, default,
+				validateSemanticInitializerValue(state, expression, parameterType, default,
 					true);
 			else if (!generic && parameter.kind == SemanticParameterKind.VALUE
 				&& (((uint)parameter.flags & (uint)SemanticParameterFlags.OUT) != 0
 					|| bodyNodeHasToken(state.tree, child.node, "out")))
-				validateSemanticOutArgument(state, expression, parameter.type);
+				validateSemanticOutArgument(state, expression, parameterType, dependentParameter);
 			else if (substituted && parameter.kind == SemanticParameterKind.VALUE
 				&& ((uint)parameter.flags & (uint)SemanticParameterFlags.OUT) == 0)
 			{
@@ -3233,7 +3282,8 @@ void validateSemanticCallArguments(
 void validateSemanticOutArgument(
 	SemanticBodyBindState* state,
 	SyntaxNodeDescriptor expression,
-	SemanticTypeId slot)
+	SemanticTypeId slot,
+	bool dependent = false)
 {
 	if (bodyDiscardName(state.tree, expression))
 		return;
@@ -3244,13 +3294,74 @@ void validateSemanticOutArgument(
 	if (storage.category != SemanticValueCategory.LVALUE || storage.type.isNone())
 		return;
 	SemanticTypeId storageType = semanticUnqualifiedType(state.types, storage.type);
-	if (!bodyOutComparable(state.types, slotType) || !bodyOutComparable(state.types, storageType))
+	// A dependent-const slot is a pointer or array whose constness is what the check is about.
+	if (!dependent && (!bodyOutComparable(state.types, slotType)
+		|| !bodyOutComparable(state.types, storageType)))
 		return;
 	SemanticBoundExpressionDescriptor produced = default;
 	produced.type = slotType;
 	produced.category = SemanticValueCategory.VALUE;
 	if (!bodyValueCopyConverts(state, expression, produced, storageType))
 		reportBodyCopyFailure(state, expression.span, produced, storageType);
+}
+
+/// Collects the constness each written argument of a call to [selected] gives the anchor of the
+/// parameter it supplies.
+SemanticConstofFacts bodyConstofArgumentFacts(
+	SemanticBodyBindState* state,
+	SemanticSignatureDescriptor selected,
+	SyntaxNodeDescriptor arguments,
+	uint capabilityMask,
+	SemanticArgumentBinding* binding,
+	bool flattenedIdentity)
+{
+	SemanticConstofFacts facts = default;
+	uint argumentPosition = 0;
+	uint writtenIndex = 0;
+	for (uint index = 0; index < arguments.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(arguments.id, index, out child)
+			|| child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.ARGUMENT)
+			continue;
+		bool capabilityArgument = argumentPosition < 32
+			&& ((capabilityMask >> argumentPosition) & 1) != 0;
+		argumentPosition++;
+		if (capabilityArgument)
+			continue;
+		uint supplied = binding.getSlot(writtenIndex++);
+		if (bodyArgumentIsCatch(state.tree, child.node)
+			|| supplied >= SEMANTIC_ARGUMENT_BINDING_CAPACITY)
+			continue;
+		SyntaxNodeDescriptor expression = bodyFirstExpressionDescendant(state.tree, child.node);
+		uint valueOrdinal = 0;
+		for (uint ordinal = 0; ordinal < selected.parameterCount; ordinal++)
+		{
+			SemanticParameterDescriptor parameter = state.signatures.getParameter(
+				selected.id, ordinal);
+			if ((parameter.kind != SemanticParameterKind.VALUE
+					&& !(flattenedIdentity && parameter.kind == SemanticParameterKind.THIS))
+				|| ((uint)parameter.flags & (uint)SemanticParameterFlags.THROWN) != 0)
+				continue;
+			if (valueOrdinal++ != supplied)
+				continue;
+			if (expression.id != (SyntaxId)0)
+			{
+				semanticConstofRecordFact(state.types, &facts, ordinal + 1, parameter.type,
+					describeSemanticExpression(state.types, state.signatures, state.symbols,
+						state.tree, expression, state.locals[..state.localCount],
+						state.signature, state.target, state.constants).type);
+				if (parameter.kind == SemanticParameterKind.THIS)
+					semanticConstofRecordFact(state.types, &facts, SEMANTIC_CONSTOF_THIS_ANCHOR,
+						parameter.type, describeSemanticExpression(state.types, state.signatures,
+							state.symbols, state.tree, expression, state.locals[..state.localCount],
+							state.signature, state.target, state.constants).type);
+			}
+			break;
+		}
+	}
+	return facts;
 }
 
 /// Checks that the storage a `catch` target names can hold the error slot's value: the slot's
@@ -3845,6 +3956,8 @@ void validateSemanticResultConversion(
 		validateSemanticInitializerValue(state, expression, destination);
 		return;
 	}
+	if (validateSemanticConstofStore(state, expression, destination))
+		return;
 	if (((uint)state.signature.getFlags() & (uint)SemanticCallableFlags.RETURNS_THIS) != 0
 		&& !bodyReturnsReceiver(state, expression))
 	{
@@ -4399,7 +4512,7 @@ bool bodyCallWitnessNotImplemented(
 	return false;
 }
 
-void reportBodyDiagnostic(
+internal void reportBodyDiagnostic(
 	SemanticBodyBindState* state,
 	SemanticBodyDiagnosticCode code,
 	TextSpan span)

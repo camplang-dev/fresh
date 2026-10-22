@@ -1,0 +1,671 @@
+namespace Camp;
+
+/// Most parameters a declaration binds a `constof` anchor over.
+internal inline uint SEMANTIC_CONSTOF_ANCHOR_CAPACITY = 34;
+
+/// The caller's constness at each anchor of one call: indexed by anchor ordinal, with the
+/// receiver at `SEMANTIC_CONSTOF_THIS_ANCHOR`. A zero entry is an anchor the call does not supply.
+internal struct SemanticConstofFacts
+{
+	fixed byte[SEMANTIC_CONSTOF_ANCHOR_CAPACITY] state;
+
+	/// Records the anchor [ordinal] as const or mutable at the call.
+	internal void set(uint ordinal, bool isConst)
+	{
+		if (ordinal != 0 && ordinal < SEMANTIC_CONSTOF_ANCHOR_CAPACITY)
+			this.state[ordinal] = isConst ? (byte)2 : (byte)1;
+	}
+
+	/// Reports whether the call supplies the anchor [ordinal].
+	internal bool known(uint ordinal) =>
+		ordinal != 0 && ordinal < SEMANTIC_CONSTOF_ANCHOR_CAPACITY && this.state[ordinal] != 0;
+
+	/// Reports whether the anchor [ordinal] is const at the call; an unknown anchor reads mutable.
+	internal bool isConst(uint ordinal) =>
+		ordinal != 0 && ordinal < SEMANTIC_CONSTOF_ANCHOR_CAPACITY && this.state[ordinal] == 2;
+}
+
+/// Where a `constof` anchor was found among the parameters of its declaration.
+internal struct SemanticConstofAnchor
+{
+	/// The anchor's 1-based parameter position, or `SEMANTIC_CONSTOF_THIS_ANCHOR`; zero when unresolved.
+	uint ordinal;
+	/// The anchor's parameter node, unset for an implicit receiver.
+	SyntaxNodeDescriptor parameter;
+}
+
+/// Finds the nearest node around a node that owns a parameter list: the declaration or callable
+/// type whose parameters a `constof` written there can name.
+internal SyntaxNodeDescriptor semanticConstofOwner(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor walk = tree.getParent(node.id);
+	for (uint depth = 0; depth < 64 && (uint)walk.id != 0; depth++)
+	{
+		if (semanticDirectNode(tree, walk, SyntaxNodeKind.PARAMETER_LIST, 0).id != (SyntaxId)0)
+			return walk;
+		walk = tree.getParent(walk.id);
+	}
+	return default;
+}
+
+/// Reports whether [owner] is an instance method: a declaration written inside a type
+/// declaration that is not `static`.
+bool semanticConstofOwnerIsMethod(SyntaxTree* tree, SyntaxNodeDescriptor owner)
+{
+	if (semanticNodeHasDirectToken(tree, owner, "static"))
+		return false;
+	SyntaxNodeDescriptor walk = tree.getParent(owner.id);
+	for (uint depth = 0; depth < 8 && (uint)walk.id != 0; depth++)
+	{
+		if (walk.kind == SyntaxNodeKind.TYPE_DECLARATION)
+			return true;
+		if (walk.kind == SyntaxNodeKind.MEMBER_DECLARATION)
+			return false;
+		walk = tree.getParent(walk.id);
+	}
+	return false;
+}
+
+/// Reads the anchor name written inside the `constof(...)` declarator [declarator], and the span
+/// of the identifier.
+internal uint semanticConstofWrittenAnchor(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor declarator,
+	char[] name,
+	out TextSpan span)
+{
+	span = declarator.span;
+	SyntaxNodeDescriptor list = semanticDirectNode(tree, declarator,
+		SyntaxNodeKind.IDENTIFIER_LIST, 0);
+	if ((uint)list.id == 0)
+		return 0;
+	LexedDocument* lexical = tree.getLexedDocument();
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < list.span.start)
+			continue;
+		if (token.span.start >= list.span.start + list.span.length)
+			break;
+		uint required = 0;
+		if (tree.copySource(token.span, name, out required) != OperationStatus.OK)
+			return 0;
+		span = token.span;
+		return required;
+	}
+	return 0;
+}
+
+/// Finds the parameter or receiver named [name] among the parameters of [owner].
+internal SemanticConstofAnchor semanticConstofFindAnchor(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor owner,
+	const char[] name)
+{
+	SemanticConstofAnchor anchor = default;
+	SyntaxNodeDescriptor list = semanticDirectNode(tree, owner, SyntaxNodeKind.PARAMETER_LIST, 0);
+	bool receiver = semanticTextEquals(name, "this");
+	uint position = 0;
+	for (uint ordinal = 0; ordinal < list.childCount; ordinal++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(list.id, ordinal, out child) || child.kind != SyntaxChildKind.NODE
+			|| !signatureIsParameterKind(child.node.kind))
+			continue;
+		position++;
+		bool thisParameter = child.node.kind == SyntaxNodeKind.THIS_PARAMETER
+			|| child.node.kind == SyntaxNodeKind.EXPLICIT_THIS_PARAMETER;
+		if (receiver)
+		{
+			if (thisParameter)
+			{
+				anchor.ordinal = SEMANTIC_CONSTOF_THIS_ANCHOR;
+				anchor.parameter = child.node;
+				return anchor;
+			}
+			continue;
+		}
+		if (child.node.kind != SyntaxNodeKind.VALUE_PARAMETER)
+			continue;
+		SyntaxNodeDescriptor typeNode = signatureFirstTypeNode(tree, child.node, 0);
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] parameterName = default;
+		uint length = signatureParameterName(tree, child.node, typeNode, parameterName);
+		if (length != 0 && semanticTextEquals(parameterName[..length], name))
+		{
+			anchor.ordinal = position;
+			anchor.parameter = child.node;
+			return anchor;
+		}
+	}
+	// A method's implicit receiver is an anchor without a parameter node.
+	if (receiver && semanticConstofOwnerIsMethod(tree, owner))
+		anchor.ordinal = SEMANTIC_CONSTOF_THIS_ANCHOR;
+	return anchor;
+}
+
+/// Counts the ordinary const slots of [type]: const views that are not `constof`, plus the
+/// text types, which are const by definition.
+uint semanticConstofSlotCount(SemanticTypeSystem* types, SemanticTypeId type, uint depth)
+{
+	if (type.isNone() || depth > 16)
+		return 0;
+	SemanticTypeDescriptor descriptor = types.getType(type);
+	if (descriptor.kind == SemanticTypeKind.PRIMITIVE)
+		return descriptor.primitive == SemanticPrimitiveKind.STRING
+			|| descriptor.primitive == SemanticPrimitiveKind.ASTRING
+			|| descriptor.primitive == SemanticPrimitiveKind.WSTRING ? 1 : 0;
+	uint count = 0;
+	if (descriptor.kind == SemanticTypeKind.QUALIFIED)
+		count = semanticHasQualifier(descriptor.qualifiers, SemanticTypeQualifier.CONST)
+			&& descriptor.elementCount == 0 ? 1 : 0;
+	if (descriptor.kind == SemanticTypeKind.POINTER
+		|| descriptor.kind == SemanticTypeKind.ARRAY
+		|| descriptor.kind == SemanticTypeKind.FIXED_ARRAY
+		|| descriptor.kind == SemanticTypeKind.OPTIONAL
+		|| descriptor.kind == SemanticTypeKind.QUALIFIED
+		|| descriptor.kind == SemanticTypeKind.THROWN)
+		return count + semanticConstofSlotCount(types, descriptor.relatedType, depth + 1);
+	if (semanticCallableTypeKind(descriptor.kind))
+	{
+		count = semanticConstofSlotCount(types, descriptor.relatedType, depth + 1);
+		for (uint index = 0; index < descriptor.componentCount; index++)
+			count += semanticConstofSlotCount(types,
+				types.getComponent(descriptor.componentStart + index), depth + 1);
+		return count;
+	}
+	if (descriptor.kind == SemanticTypeKind.GENERIC_INSTANCE)
+		for (uint index = 0; index < descriptor.componentCount; index++)
+			count += semanticConstofSlotCount(types,
+				types.getComponent(descriptor.componentStart + index), depth + 1);
+	return count;
+}
+
+/// Resolves the anchor of the `constof` written in the TYPE_DECLARATOR [declarator]. The failure
+/// is located at the anchor name written.
+internal SemanticTypeCreateResult semanticBindConstofAnchor(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor declarator,
+	SymbolId owner,
+	DocumentId document,
+	ResolvedTarget* target,
+	uint depth,
+	out uint ordinal)
+{
+	ordinal = 0;
+	fixed char[SEMANTIC_TYPE_NAME_CAPACITY] name = default;
+	TextSpan written = default;
+	uint length = semanticConstofWrittenAnchor(tree, declarator, name, out written);
+	SyntaxNodeDescriptor scope = semanticConstofOwner(tree, declarator);
+	SemanticConstofAnchor anchor = length == 0 || (uint)scope.id == 0 ? default
+		: semanticConstofFindAnchor(tree, scope, name[..length]);
+	if (anchor.ordinal == 0)
+		return semanticLocatedTypeFailure(SemanticDiagnosticCode.UNRESOLVED_CONSTOF_ANCHOR,
+			default, document, written);
+	ordinal = anchor.ordinal;
+	if ((uint)anchor.parameter.id == 0)
+		return { OperationStatus.OK, default, default };
+	// An output or compiler slot cannot be an anchor, nor can one that depends on `constof`.
+	SyntaxNodeDescriptor anchorType = signatureFirstTypeNode(tree, anchor.parameter, 0);
+	if (anchor.parameter.kind == SyntaxNodeKind.VALUE_PARAMETER
+		&& (signatureNodeHasToken(tree, anchor.parameter, "out")
+			|| signatureNodeHasToken(tree, anchor.parameter, "thrown")
+			|| semanticNodeHasToken(tree, anchorType, "constof")))
+		return semanticLocatedTypeFailure(SemanticDiagnosticCode.INVALID_CONSTOF_ANCHOR,
+			default, document, written);
+	if (anchor.parameter.kind == SyntaxNodeKind.THIS_PARAMETER)
+		return { OperationStatus.OK, default, default };
+	SemanticTypeCreateResult bound = semanticBindTypeNode(types, symbols, tree, anchorType, owner,
+		document, target, depth + 1);
+	if (bound.succeeded() && semanticConstofSlotCount(types, bound.type, 0) != 1)
+		return semanticLocatedTypeFailure(SemanticDiagnosticCode.INVALID_CONSTOF_ANCHOR,
+			default, document, written);
+	return { OperationStatus.OK, default, default };
+}
+
+/// Reports whether [type] has a `constof` slot anywhere in its shape. A nested callable type
+/// binds its own anchors, so it is not searched.
+internal bool semanticTypeHasConstof(SemanticTypeSystem* types, SemanticTypeId type, uint depth = 0)
+{
+	if (type.isNone() || depth > 16)
+		return false;
+	SemanticTypeDescriptor descriptor = types.getType(type);
+	if (descriptor.kind == SemanticTypeKind.QUALIFIED && descriptor.elementCount != 0)
+		return true;
+	if (descriptor.kind == SemanticTypeKind.QUALIFIED
+		|| descriptor.kind == SemanticTypeKind.POINTER
+		|| descriptor.kind == SemanticTypeKind.ARRAY
+		|| descriptor.kind == SemanticTypeKind.FIXED_ARRAY
+		|| descriptor.kind == SemanticTypeKind.OPTIONAL
+		|| descriptor.kind == SemanticTypeKind.THROWN)
+		return semanticTypeHasConstof(types, descriptor.relatedType, depth + 1);
+	return false;
+}
+
+/// Reports whether any parameter or the result of [signature] has a `constof` slot.
+internal bool semanticSignatureUsesConstof(
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor signature)
+{
+	if (semanticTypeHasConstof(types, signature.getResultType()))
+		return true;
+	for (uint ordinal = 0; ordinal < signature.getParameterCount(); ordinal++)
+		if (semanticTypeHasConstof(types, signatures.getParameter(signature.getId(), ordinal).getType()))
+			return true;
+	return false;
+}
+
+/// Reports whether [type] is a text type, which is const by definition.
+bool semanticConstofIsText(SemanticTypeSystem* types, SemanticTypeId type)
+{
+	SemanticTypeDescriptor descriptor = types.getType(semanticUnqualifiedType(types, type));
+	return descriptor.kind == SemanticTypeKind.PRIMITIVE
+		&& (descriptor.primitive == SemanticPrimitiveKind.STRING
+			|| descriptor.primitive == SemanticPrimitiveKind.ASTRING
+			|| descriptor.primitive == SemanticPrimitiveKind.WSTRING);
+}
+
+/// Finds the constness of the slot an anchor reads: walks the anchor parameter's declared type
+/// [declared] and the argument's type [actual] together to the anchor's one ordinary const slot,
+/// and reports whether the argument's slot is const. Returns false when the shapes do not line up.
+internal bool semanticConstofActualSlot(
+	SemanticTypeSystem* types,
+	SemanticTypeId declared,
+	SemanticTypeId actual,
+	out bool isConst,
+	uint depth = 0)
+{
+	isConst = false;
+	if (declared.isNone() || actual.isNone() || depth > 16)
+		return false;
+	SemanticTypeDescriptor from = types.getType(declared);
+	if (from.kind == SemanticTypeKind.PRIMITIVE && semanticConstofIsText(types, declared))
+	{
+		isConst = true;
+		return true;
+	}
+	if (from.kind == SemanticTypeKind.QUALIFIED)
+	{
+		if (semanticHasQualifier(from.qualifiers, SemanticTypeQualifier.CONST) && from.elementCount == 0)
+		{
+			SemanticTypeDescriptor view = types.getType(actual);
+			isConst = semanticConstofIsText(types, actual)
+				|| (view.kind == SemanticTypeKind.QUALIFIED
+					&& semanticHasQualifier(view.qualifiers, SemanticTypeQualifier.CONST));
+			return true;
+		}
+		return semanticConstofActualSlot(types, from.relatedType,
+			semanticUnqualifiedType(types, actual), out isConst, depth + 1);
+	}
+	SemanticTypeDescriptor to = types.getType(semanticUnqualifiedType(types, actual));
+	if (from.kind == to.kind && (from.kind == SemanticTypeKind.POINTER
+		|| from.kind == SemanticTypeKind.ARRAY || from.kind == SemanticTypeKind.FIXED_ARRAY
+		|| from.kind == SemanticTypeKind.OPTIONAL))
+		return semanticConstofActualSlot(types, from.relatedType, to.relatedType, out isConst,
+			depth + 1);
+	// A text argument supplies the const slot of a character array parameter.
+	if (semanticConstofIsText(types, actual) && from.kind == SemanticTypeKind.ARRAY)
+		return semanticConstofActualSlot(types, from.relatedType, actual, out isConst, depth + 1);
+	return false;
+}
+
+/// Records the constness [actual] gives to the anchor [ordinal] declared with type [declared].
+internal void semanticConstofRecordFact(
+	SemanticTypeSystem* types,
+	SemanticConstofFacts* facts,
+	uint ordinal,
+	SemanticTypeId declared,
+	SemanticTypeId actual)
+{
+	bool isConst = false;
+	if (semanticConstofActualSlot(types, declared, actual, out isConst))
+		facts.set(ordinal, isConst);
+}
+
+/// Rebuilds [type] with each `constof` slot replaced by the caller's constness from [facts]:
+/// const where the anchor is const at the call, and mutable otherwise.
+internal SemanticTypeId semanticConstofSubstitute(
+	SemanticTypeSystem* types,
+	SemanticTypeId type,
+	SemanticConstofFacts* facts,
+	ResolvedTarget* target,
+	uint depth = 0)
+{
+	if (type.isNone() || depth > 16 || !semanticTypeHasConstof(types, type))
+		return type;
+	SemanticTypeDescriptor descriptor = types.getType(type);
+	SemanticTypeId inner = semanticConstofSubstitute(types, descriptor.relatedType, facts, target,
+		depth + 1);
+	if (descriptor.kind == SemanticTypeKind.QUALIFIED)
+	{
+		if (descriptor.elementCount == 0)
+			return types.qualify(inner, descriptor.qualifiers, 0).type;
+		SemanticTypeQualifier kept = (SemanticTypeQualifier)((uint)descriptor.qualifiers
+			& ~(uint)SemanticTypeQualifier.CONST);
+		if (facts.isConst(descriptor.elementCount))
+			kept = (SemanticTypeQualifier)((uint)kept | (uint)SemanticTypeQualifier.CONST);
+		return kept == SemanticTypeQualifier.NONE ? inner : types.qualify(inner, kept, 0).type;
+	}
+	if (descriptor.kind == SemanticTypeKind.POINTER)
+		return types.pointer(inner, descriptor.qualifiers, descriptor.typeSpec(), target).type;
+	if (descriptor.kind == SemanticTypeKind.ARRAY)
+		return types.array(inner).type;
+	if (descriptor.kind == SemanticTypeKind.FIXED_ARRAY)
+		return types.fixedArray(inner, descriptor.elementCount).type;
+	return types.wrapper(descriptor.kind, inner).type;
+}
+
+/// Returns the view of [type] a body sees: each `constof` slot is a plain const slot, because the
+/// body cannot assume the mutable view some callers pass.
+internal SemanticTypeId semanticConstofView(
+	SemanticTypeSystem* types,
+	SemanticTypeId type,
+	ResolvedTarget* target)
+{
+	if (!semanticTypeHasConstof(types, type))
+		return type;
+	SemanticConstofFacts facts = default;
+	for (uint ordinal = 1; ordinal < SEMANTIC_CONSTOF_ANCHOR_CAPACITY; ordinal++)
+		facts.set(ordinal, true);
+	return semanticConstofSubstitute(types, type, &facts, target);
+}
+
+/// Reports whether a `constof` slot of the parameter type [declared] holds a different
+/// constness than its anchor has at the call, walking the argument's type [actual] in step.
+internal bool semanticConstofArgumentMismatch(
+	SemanticTypeSystem* types,
+	SemanticTypeId declared,
+	SemanticTypeId actual,
+	SemanticConstofFacts* facts,
+	uint depth = 0)
+{
+	if (declared.isNone() || actual.isNone() || depth > 16)
+		return false;
+	SemanticTypeDescriptor from = types.getType(declared);
+	if (from.kind == SemanticTypeKind.QUALIFIED)
+	{
+		SemanticTypeDescriptor view = types.getType(actual);
+		if (from.elementCount != 0 && facts.known(from.elementCount)
+			&& facts.isConst(from.elementCount) != (semanticConstofIsText(types, actual)
+				|| (view.kind == SemanticTypeKind.QUALIFIED
+					&& semanticHasQualifier(view.qualifiers, SemanticTypeQualifier.CONST))))
+			return true;
+		return semanticConstofArgumentMismatch(types, from.relatedType,
+			semanticUnqualifiedType(types, actual), facts, depth + 1);
+	}
+	SemanticTypeDescriptor to = types.getType(semanticUnqualifiedType(types, actual));
+	if (from.kind == to.kind && (from.kind == SemanticTypeKind.POINTER
+		|| from.kind == SemanticTypeKind.ARRAY || from.kind == SemanticTypeKind.FIXED_ARRAY
+		|| from.kind == SemanticTypeKind.OPTIONAL))
+		return semanticConstofArgumentMismatch(types, from.relatedType, to.relatedType, facts,
+			depth + 1);
+	return false;
+}
+
+/// Collects the caller's constness at each anchor of a call to [callee] from the written value
+/// arguments [arguments] (in parameter order) and the receiver argument [receiver].
+internal SemanticConstofFacts semanticConstofCallFacts(
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor callee,
+	SemanticTypeId[] arguments,
+	SemanticTypeId receiver)
+{
+	SemanticConstofFacts facts = default;
+	uint position = 0;
+	for (uint ordinal = 0; ordinal < callee.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(callee.getId(), ordinal);
+		if (parameter.getKind() == SemanticParameterKind.THIS)
+		{
+			if (!receiver.isNone())
+			{
+				semanticConstofRecordFact(types, &facts, ordinal + 1, parameter.getType(), receiver);
+				semanticConstofRecordFact(types, &facts, SEMANTIC_CONSTOF_THIS_ANCHOR,
+					parameter.getType(), receiver);
+			}
+			continue;
+		}
+		if (parameter.getKind() != SemanticParameterKind.VALUE
+			|| ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.THROWN) != 0)
+			continue;
+		if (position < arguments.length)
+			semanticConstofRecordFact(types, &facts, ordinal + 1, parameter.getType(),
+				arguments[position]);
+		position++;
+	}
+	return facts;
+}
+
+/// Reports whether [type] has a `constof` slot following the anchor [anchor].
+bool semanticTypeUsesConstofAnchor(
+	SemanticTypeSystem* types,
+	SemanticTypeId type,
+	uint anchor,
+	uint depth = 0)
+{
+	if (type.isNone() || depth > 16)
+		return false;
+	SemanticTypeDescriptor descriptor = types.getType(type);
+	if (descriptor.kind == SemanticTypeKind.QUALIFIED && descriptor.elementCount == anchor)
+		return true;
+	if (descriptor.kind == SemanticTypeKind.QUALIFIED
+		|| descriptor.kind == SemanticTypeKind.POINTER
+		|| descriptor.kind == SemanticTypeKind.ARRAY
+		|| descriptor.kind == SemanticTypeKind.FIXED_ARRAY
+		|| descriptor.kind == SemanticTypeKind.OPTIONAL
+		|| descriptor.kind == SemanticTypeKind.THROWN)
+		return semanticTypeUsesConstofAnchor(types, descriptor.relatedType, anchor, depth + 1);
+	return false;
+}
+
+/// Reports whether the `constof` slot of [destination] that follows [anchor] is a slot the value
+/// [actual] holds mutable, so storing it into the dependent slot is safe whatever the anchor is.
+bool semanticConstofSlotHeldMutable(
+	SemanticTypeSystem* types,
+	SemanticTypeId destination,
+	SemanticTypeId actual,
+	uint anchor,
+	uint depth = 0)
+{
+	if (destination.isNone() || actual.isNone() || depth > 16)
+		return false;
+	SemanticTypeDescriptor to = types.getType(destination);
+	if (to.kind == SemanticTypeKind.QUALIFIED)
+	{
+		SemanticTypeDescriptor view = types.getType(actual);
+		if (to.elementCount == anchor && !(view.kind == SemanticTypeKind.QUALIFIED
+			&& semanticHasQualifier(view.qualifiers, SemanticTypeQualifier.CONST)))
+			return true;
+		return semanticConstofSlotHeldMutable(types, to.relatedType,
+			semanticUnqualifiedType(types, actual), anchor, depth + 1);
+	}
+	SemanticTypeDescriptor from = types.getType(semanticUnqualifiedType(types, actual));
+	if (to.kind == from.kind && (to.kind == SemanticTypeKind.POINTER
+		|| to.kind == SemanticTypeKind.ARRAY || to.kind == SemanticTypeKind.FIXED_ARRAY
+		|| to.kind == SemanticTypeKind.OPTIONAL))
+		return semanticConstofSlotHeldMutable(types, to.relatedType, from.relatedType, anchor,
+			depth + 1);
+	return false;
+}
+
+/// Finds the 1-based position of the parameter of the running body named [name], or zero.
+uint semanticConstofParameterPosition(SemanticBodyBindState* state, const char[] name)
+{
+	for (uint ordinal = 0; ordinal < state.signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(
+			state.signature.id, ordinal);
+		if (parameter.getKind() == SemanticParameterKind.THIS && semanticTextEquals(name, "this"))
+			return ordinal + 1;
+		if (parameter.getName().length != 0 && semanticTextEquals(parameter.getName(), name))
+			return ordinal + 1;
+	}
+	return 0;
+}
+
+/// Reports whether the anchor [anchor] of the running body is the parameter at [position].
+bool semanticConstofIsAnchorParameter(SemanticBodyBindState* state, uint anchor, uint position)
+{
+	if (position == 0)
+		return false;
+	if (anchor == position)
+		return true;
+	return anchor == SEMANTIC_CONSTOF_THIS_ANCHOR && state.signatures.getParameter(
+		state.signature.id, position - 1).getKind() == SemanticParameterKind.THIS;
+}
+
+/// Reports whether [expression] is derived from the anchor [anchor] of the running body: it
+/// reads the anchor itself, a local declared to follow it, a member, element or address of
+/// either, an explicit `constof` cast to it, or a call whose dependent result follows it.
+bool semanticConstofExpressionDerived(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	uint anchor,
+	uint depth = 0)
+{
+	if (expression.id == (SyntaxId)0 || depth > 32)
+		return false;
+	if (expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		return semanticConstofExpressionDerived(state,
+			bodyFirstExpressionDescendant(state.tree, expression), anchor, depth + 1);
+	if (expression.kind == SyntaxNodeKind.THIS_EXPRESSION)
+		return anchor == SEMANTIC_CONSTOF_THIS_ANCHOR
+			|| semanticConstofIsAnchorParameter(state, anchor,
+				semanticConstofParameterPosition(state, "this"));
+	if (expression.kind == SyntaxNodeKind.CAST_EXPRESSION)
+	{
+		SemanticTypeId cast = expressionExplicitType(state.types, state.symbols, state.tree,
+			expression, state.signature, state.target);
+		if (semanticTypeUsesConstofAnchor(state.types, cast, anchor))
+			return true;
+		return semanticConstofExpressionDerived(state, expressionLastChildExpression(
+			state.tree, expression), anchor, depth + 1);
+	}
+	if (expression.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+		return (expressionHasUnaryPrefix(state.tree, expression, "&")
+				|| expressionHasUnaryPrefix(state.tree, expression, "*"))
+			&& semanticConstofExpressionDerived(state, expressionLastChildExpression(
+				state.tree, expression), anchor, depth + 1);
+	if (expression.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
+		return semanticConstofExpressionDerived(state, expressionLastChildExpression(
+			state.tree, expression), anchor, depth + 1);
+	if (expression.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+	{
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+		uint length = bodyFirstIdentifier(state.tree, expression, name);
+		if (length == 0)
+			return false;
+		nuint found = expressionFindLocal(state.locals[..state.localCount], name[..length],
+			expression.span.start);
+		if (found >= state.localCount)
+			return false;
+		SemanticLocalRecord local = state.locals[found];
+		// A parameter is derived only when it is the anchor itself; a local, when it was declared
+		// to follow it.
+		if (local.scopeEnd == uint.MAX)
+			return semanticConstofIsAnchorParameter(state, anchor,
+				semanticConstofParameterPosition(state, name[..length]));
+		return semanticTypeUsesConstofAnchor(state.types, local.type, anchor);
+	}
+	if (expression.kind != SyntaxNodeKind.POSTFIX_EXPRESSION)
+		return false;
+	SyntaxNodeDescriptor primary = bodyFirstDirectNode(state.tree, expression);
+	SyntaxNodeDescriptor call = bodyDirectNode(state.tree, expression,
+		SyntaxNodeKind.CALL_POSTFIX, 0);
+	if (call.id == (SyntaxId)0)
+		return semanticConstofExpressionDerived(state, primary, anchor, depth + 1);
+	// A call is derived through the anchors its result follows.
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(state.types,
+		state.signatures, state.symbols, state.tree, expression,
+		state.locals[..state.localCount], state.signature, state.target, state.constants);
+	if (bound.getSelectedSignature().isNone())
+		return false;
+	SemanticSignatureDescriptor callee = state.signatures.getSignature(bound.getSelectedSignature());
+	bool method = bodyDirectNode(state.tree, expression, SyntaxNodeKind.MEMBER_POSTFIX, 0).id
+		!= (SyntaxId)0;
+	for (uint calleeAnchor = 1; calleeAnchor < SEMANTIC_CONSTOF_ANCHOR_CAPACITY; calleeAnchor++)
+	{
+		if (!semanticTypeUsesConstofAnchor(state.types, callee.getResultType(), calleeAnchor))
+			continue;
+		if (calleeAnchor == SEMANTIC_CONSTOF_THIS_ANCHOR)
+		{
+			if (method && semanticConstofExpressionDerived(state, primary, anchor, depth + 1))
+				return true;
+			continue;
+		}
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(callee.getId(),
+			calleeAnchor - 1);
+		if (parameter.getKind() == SemanticParameterKind.THIS)
+		{
+			if (method && semanticConstofExpressionDerived(state, primary, anchor, depth + 1))
+				return true;
+			continue;
+		}
+		SyntaxNodeDescriptor argument = semanticConstofCallArgument(state, call, callee,
+			calleeAnchor - 1);
+		if (argument.id != (SyntaxId)0
+			&& semanticConstofExpressionDerived(state, argument, anchor, depth + 1))
+			return true;
+	}
+	return false;
+}
+
+/// Finds the written value argument of [call] that supplies the parameter at [ordinal] of [callee].
+SyntaxNodeDescriptor semanticConstofCallArgument(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor call,
+	SemanticSignatureDescriptor callee,
+	uint ordinal)
+{
+	uint position = 0;
+	for (uint index = 0; index < ordinal; index++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(callee.getId(), index);
+		if (parameter.getKind() == SemanticParameterKind.VALUE
+			&& ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.THROWN) == 0)
+			position++;
+	}
+	SyntaxNodeDescriptor list = bodyDescendantNode(state.tree, call,
+		SyntaxNodeKind.ARGUMENT_LIST, 0);
+	uint seen = 0;
+	for (uint index = 0; index < list.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(list.id, index, out child) || child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.ARGUMENT || bodyArgumentIsCatch(state.tree, child.node))
+			continue;
+		if (seen++ == position)
+			return bodyFirstExpressionDescendant(state.tree, child.node);
+	}
+	return default;
+}
+
+/// Checks a value stored into the dependent-const type [destination]: each `constof` anchor must
+/// be satisfied by a value held mutable in that slot, or one derived from the anchor. Returns
+/// whether a diagnostic was reported.
+internal bool validateSemanticConstofStore(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination)
+{
+	if (expression.id == (SyntaxId)0 || !semanticTypeHasConstof(state.types, destination))
+		return false;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(state.types,
+		state.signatures, state.symbols, state.tree, expression,
+		state.locals[..state.localCount], state.signature, state.target, state.constants);
+	for (uint anchor = 1; anchor < SEMANTIC_CONSTOF_ANCHOR_CAPACITY; anchor++)
+	{
+		if (!semanticTypeUsesConstofAnchor(state.types, destination, anchor))
+			continue;
+		if (semanticConstofSlotHeldMutable(state.types, destination, bound.type, anchor)
+			|| semanticConstofExpressionDerived(state, expression, anchor))
+			continue;
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CONSTOF_NOT_DERIVED,
+			expression.span);
+		return true;
+	}
+	return false;
+}
