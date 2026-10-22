@@ -486,24 +486,24 @@ Sources: [S03] in full; [S12] — Conversion Policy Tables. Each entry tests the
 
 ### 10-2. Carrier-specific contracts
 
-- [ ] **10-2-01-voidFenceKeepsDepth** (O) — A same-depth data pointer round trip through void preserves the intended address.
-- [ ] **10-2-02-voidFenceKeepsQualifiers** (E) — A void fence does not implicitly remove const/volatile.
-- [ ] **10-2-03-voidFenceDepthChange** (E) — Recovery to a different physical depth requires the documented unsafe step.
-- [ ] **10-2-04-voidIsNotFunctionFence** (E) — A data pointer fence is not a portable function-pointer carrier.
-- [ ] **10-2-05-fnFenceErasesSignature** (O) — fn* erases and recovers concrete signature/newtype/callspec facts; invoke only a correctly recovered actual signature.
-- [ ] **10-2-06-rawFnNotCallable** (E) — fn* cannot be invoked until recovered to a concrete fn type.
+- [x] **10-2-01-voidFenceKeepsDepth** (O, PASSING) — A same-depth data pointer round trip through void preserves the intended address.
+- [x] **10-2-02-voidFenceKeepsQualifiers** (E, PASSING) — A void fence does not implicitly remove const/volatile.
+- [x] **10-2-03-voidFenceDepthChange** (E, PASSING) — Recovery to a different physical depth requires the documented unsafe step.
+- [x] **10-2-04-voidIsNotFunctionFence** (E, PASSING) — A data pointer fence is not a portable function-pointer carrier.
+- [x] **10-2-05-fnFenceErasesSignature** (O, PASSING) — fn* erases and recovers concrete signature/newtype/callspec facts; invoke only a correctly recovered actual signature.
+- [x] **10-2-06-rawFnNotCallable** (E, PASSING) — fn* cannot be invoked until recovered to a concrete fn type.
 - [ ] **10-2-07-fnFenceKeepsDomain** (E) — Signature erasure does not bypass target-defined function-pointer domain restrictions.
-- [ ] **10-2-08-naturalPointerRoundTrip** (O) — Explicit nint/nuint erasure and recovery preserve data-pointer bits on the selected target.
-- [ ] **10-2-09-naturalCarrierErasesQualifiers** (O) — Recovery uses written qualifiers/lifetime after scalar erasure without an extra unsafe marker solely for them.
-- [ ] **10-2-10-functionNaturalCarrierRejected** (E) — Function pointers do not gain portable nint/nuint conversion.
-- [ ] **10-2-11-untypedScalarRecovery** (O) — Representable scalar/data/function carriers recover explicitly from untyped.
-- [ ] **10-2-12-untypedErasesShapeFacts** (O) — Recovery does not demand a second unsafe marker solely for erased depth/domain/qualifier/signature facts.
-- [ ] **10-2-13-untypedPointerIsNotFence** (E) — untyped* remains a pointer to untyped storage and cannot substitute for the universal scalar fence.
-- [ ] **10-2-14-qualifierAddition** (O) — Adding const/volatile is permitted when the remaining conversion is valid.
-- [ ] **10-2-15-typedQualifierRemoval** (E) — Removing const/volatile from typed or void/fn-based recovery requires unsafe.
-- [ ] **10-2-16-physicalPointerDepth** (E) — Direct one-level/two-level pointer conversion cannot silently change depth.
-- [ ] **10-2-17-withinPointerFamilyCast** (O) — Documented primitive/newtype and struct pointer-family casts obey ordinary explicit rules.
-- [ ] **10-2-18-crossPointerFamilyFence** (E) — Moving between unrelated data-pointer families requires the matching raw fence.
+- [x] **10-2-08-naturalPointerRoundTrip** (O, PASSING) — Explicit nint/nuint erasure and recovery preserve data-pointer bits on the selected target.
+- [x] **10-2-09-naturalCarrierErasesQualifiers** (O, PASSING) — Recovery uses written qualifiers/lifetime after scalar erasure without an extra unsafe marker solely for them.
+- [x] **10-2-10-functionNaturalCarrierRejected** (E, PASSING) — Function pointers do not gain portable nint/nuint conversion.
+- [x] **10-2-11-untypedScalarRecovery** (O, PASSING) — Representable scalar/data/function carriers recover explicitly from untyped.
+- [x] **10-2-12-untypedErasesShapeFacts** (O, PASSING) — Recovery does not demand a second unsafe marker solely for erased depth/domain/qualifier/signature facts.
+- [x] **10-2-13-untypedPointerIsNotFence** (E, PASSING) — untyped* remains a pointer to untyped storage and cannot substitute for the universal scalar fence.
+- [x] **10-2-14-qualifierAddition** (O, PASSING) — Adding const/volatile is permitted when the remaining conversion is valid.
+- [x] **10-2-15-typedQualifierRemoval** (E, PASSING) — Removing const/volatile from typed or void/fn-based recovery requires unsafe.
+- [x] **10-2-16-physicalPointerDepth** (E, PASSING) — Direct one-level/two-level pointer conversion cannot silently change depth.
+- [x] **10-2-17-withinPointerFamilyCast** (O, PASSING) — Documented primitive/newtype and struct pointer-family casts obey ordinary explicit rules.
+- [x] **10-2-18-crossPointerFamilyFence** (E, PASSING) — Moving between unrelated data-pointer families requires the matching raw fence.
 
 ### 10-3. Hierarchy, interface, callable, and lifetime casts
 
