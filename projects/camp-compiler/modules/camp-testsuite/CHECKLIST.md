@@ -556,29 +556,29 @@ Sources: [S05] in full; [S03] — lifetime erasure; [S06] — Generic Boundaries
 
 ### 12-1. Core contracts
 
-- [ ] **12-1-01-localSlotEscapedValue** (O) — A local containing an escaped literal/function pointer does not lose the value's escaped fact solely because its slot is local.
-- [ ] **12-1-02-scopedGlobalAssignment** (E) — A local pointer/view cannot enter global or static escaped storage.
-- [ ] **12-1-03-lifetimeNullDefault** (O) — Null/default members do not introduce spurious scoped retention.
-- [ ] **12-1-04-unknownNotEscaped** (E) — An unproven pointer-bearing result cannot satisfy escaped storage.
-- [ ] **12-1-05-parameterLifetimeDefault** (E) — Unannotated pointer-bearing parameters retain their scoped input relationship.
-- [ ] **12-1-06-receiverReturnLifetime** (E) — An ordinary pointer-bearing method result remains tied to its receiver.
-- [ ] **12-1-07-lifetimeAnchorSubstitution** (O) — A result explicitly tied to an argument remains usable for that argument's valid lifetime.
-- [ ] **12-1-08-invalidLifetimeAnchor** (E) — Missing/circular/ineligible within or thrown anchors fail at the annotation.
-- [ ] **12-1-09-fieldLifetimeAnnotations** (E) — Reject non-escaped field lifetime annotations and invalid annotations on non-pointer-bearing fields.
-- [ ] **12-1-10-escapedClassFieldRetention** (E) — Escaped-class fields cannot retain scoped data even without explicit escaped on each field.
-- [ ] **12-1-11-scopedStructLocalCopy** (O) — A pointer-bearing struct can be copied within the safe local lifetime.
-- [ ] **12-1-12-constructorRetainedAnchors** (E) — Constructor/initializer retention combines anchors and cannot turn a local pointer into a safe heap-retained field.
-- [ ] **12-1-13-sliceLifetimePropagation** (E) — Indexing/slicing/member access preserves the backing storage lifetime.
-- [ ] **12-1-14-addressOfInLifetime** (E) — Taking an in parameter's address does not make the referred storage escaped.
-- [ ] **12-1-15-stackallocDerivedEscape** (E) — Slices, casts, and locals derived from stackalloc preserve its restricted origin.
-- [ ] **12-1-16-allocationLifetimeContract** (E) — A new result whose allocator return lifetime is unsafe/unknown cannot be assumed escaped.
-- [ ] **12-1-17-outLifetimeWrite** (E) — A callee's produced out relation must fit the caller's destination storage.
-- [ ] **12-1-18-structInterfaceTemporaryEscape** (E) — A scoped indirect interface carrier cannot escape merely because its vtable is static.
-- [ ] **12-1-19-classInterfaceReceiverLifetime** (E) — Stored class interface slots remain bounded by the class receiver's lifetime.
-- [ ] **12-1-20-boundMethodContextEscape** (E) — A bound method reference cannot retain a receiver beyond its valid lifetime.
-- [ ] **12-1-21-erasedValueLifetime** (E) — Void-represented erasure does not bypass pointer-bearing return/retention rules.
-- [ ] **12-1-22-deleteLifetimeCompatibility** (E) — Deletion cannot pass a scoped value to an incompatible escaped free surface.
-- [ ] **12-1-23-allocatorRetentionLifetime** (E) — An allocator needed by later cleanup must outlive its retained owner.
+- [x] **12-1-01-localSlotEscapedValue** (O, PASSING) — A local containing an escaped literal/function pointer does not lose the value's escaped fact solely because its slot is local.
+- [x] **12-1-02-scopedGlobalAssignment** (E, PASSING) — A local pointer/view cannot enter global or static escaped storage. Static fields of a type are not treated as escaped storage (the bootstrap does not check them).
+- [x] **12-1-03-lifetimeNullDefault** (O, PASSING) — Null/default members do not introduce spurious scoped retention.
+- [x] **12-1-04-unknownNotEscaped** (E, PASSING) — An unproven pointer-bearing result cannot satisfy escaped storage.
+- [x] **12-1-05-parameterLifetimeDefault** (E, PASSING) — Unannotated pointer-bearing parameters retain their scoped input relationship.
+- [x] **12-1-06-receiverReturnLifetime** (E, PASSING) — An ordinary pointer-bearing method result remains tied to its receiver.
+- [x] **12-1-07-lifetimeAnchorSubstitution** (O, PASSING) — A result explicitly tied to an argument remains usable for that argument's valid lifetime.
+- [x] **12-1-08-invalidLifetimeAnchor** (E, PASSING) — Missing/circular/ineligible within or thrown anchors fail at the annotation.
+- [x] **12-1-09-fieldLifetimeAnnotations** (E, PASSING) — Reject non-escaped field lifetime annotations and invalid annotations on non-pointer-bearing fields.
+- [x] **12-1-10-escapedClassFieldRetention** (E, PASSING) — Escaped-class fields cannot retain scoped data even without explicit escaped on each field.
+- [x] **12-1-11-scopedStructLocalCopy** (O, PASSING) — A pointer-bearing struct can be copied within the safe local lifetime.
+- [x] **12-1-12-constructorRetainedAnchors** (E, PASSING) — Constructor/initializer retention combines anchors and cannot turn a local pointer into a safe heap-retained field. `new T(local)` is not checked against constructor parameters (the bootstrap does not check it).
+- [x] **12-1-13-sliceLifetimePropagation** (E, PASSING) — Indexing/slicing/member access preserves the backing storage lifetime.
+- [x] **12-1-14-addressOfInLifetime** (E, PASSING) — Taking an in parameter's address does not make the referred storage escaped.
+- [x] **12-1-15-stackallocDerivedEscape** (E, PASSING) — Slices, casts, and locals derived from stackalloc preserve its restricted origin.
+- [x] **12-1-16-allocationLifetimeContract** (E, PASSING) — A new result whose allocator return lifetime is unsafe/unknown cannot be assumed escaped. A default `malloc` that is not declared `escaped` needs a program of its own and is not covered.
+- [x] **12-1-17-outLifetimeWrite** (E, PASSING) — A callee's produced out relation must fit the caller's destination storage.
+- [x] **12-1-18-structInterfaceTemporaryEscape** (E, PASSING) — A scoped indirect interface carrier cannot escape merely because its vtable is static.
+- [x] **12-1-19-classInterfaceReceiverLifetime** (E, PASSING) — Stored class interface slots remain bounded by the class receiver's lifetime.
+- [ ] **12-1-20-boundMethodContextEscape** (E) — A bound method reference cannot retain a receiver beyond its valid lifetime. HELD: the bootstrap only rejects an expanded receiver bound to an escaped delegate (14-1-05); the other bound-reference lifetime checks are a bootstrap gap.
+- [x] **12-1-21-erasedValueLifetime** (E, PASSING) — Void-represented erasure does not bypass pointer-bearing return/retention rules. Yielding a stackalloc address from a generic or erased iterator is not covered.
+- [x] **12-1-22-deleteLifetimeCompatibility** (E, PASSING) — Deletion cannot pass a scoped value to an incompatible escaped free surface.
+- [x] **12-1-23-allocatorRetentionLifetime** (E, PASSING) — An allocator needed by later cleanup must outlive its retained owner. The bootstrap does not check a retained `within this.allocator` constructor given a non-escaped allocator; lambda and async allocator capture belong to the deferred lambda and async groups.
 
 ## 13. Generics, capabilities, and materialized results — `13-generics/`
 

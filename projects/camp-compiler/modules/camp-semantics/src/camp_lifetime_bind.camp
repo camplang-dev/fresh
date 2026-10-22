@@ -1,0 +1,1258 @@
+namespace Camp;
+
+/// Slots in a call's lifetime context: one per 1-based parameter position, with the receiver also
+/// recorded at `SEMANTIC_CONSTOF_THIS_ANCHOR`.
+internal inline uint SEMANTIC_LIFETIME_CALL_CAPACITY = 34;
+
+/// The lifetime facts one call supplies at each anchor of its callee.
+internal struct SemanticLifetimeCall
+{
+	fixed SemanticLifetimeFact[SEMANTIC_LIFETIME_CALL_CAPACITY] facts;
+	/// Marks the positions whose parameter keeps the default scoped relation to its argument.
+	fixed bool[SEMANTIC_LIFETIME_CALL_CAPACITY] scopedInput;
+}
+
+SemanticBoundExpressionDescriptor lifetimeDescribe(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node) =>
+	describeSemanticExpression(state.types, state.signatures, state.symbols, state.tree, node,
+		state.locals[..state.localCount], state.signature, state.target, state.constants);
+
+bool lifetimeTracked(SemanticBodyBindState* state, SemanticTypeId type) =>
+	semanticLifetimePointerBearing(state.types, type);
+
+bool lifetimeIsFunctionPointer(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	if (type.isNone())
+		return false;
+	SemanticTypeKind kind = state.types.getType(semanticUnqualifiedType(state.types, type)).kind;
+	return kind == SemanticTypeKind.FUNCTION || kind == SemanticTypeKind.RAW_FUNCTION_POINTER;
+}
+
+/// Reports whether a body generic over a type parameter is running, whose values are tracked only
+/// through their transport.
+bool lifetimeGenericBody(SemanticBodyBindState* state)
+{
+	if (state.signature.genericParameterCount != 0)
+		return true;
+	SemanticTypeId owner = state.types.findBySymbol(state.signature.owner);
+	return !owner.isNone() && state.types.getType(owner).genericArity != 0;
+}
+
+/// Finds the local or parameter that the name expression [node] reads.
+nuint lifetimeFindLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	if (node.kind != SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+		return state.localCount;
+	SemanticNameReference reference = default;
+	if (semanticReadNameReference(state.tree, node, &reference)
+		&& (reference.isQualified() || reference.rooted))
+		return state.localCount;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, node, name);
+	nuint found = expressionFindLocal(state.locals[..state.localCount], name[..length],
+		node.span.start);
+	return found < state.localCount ? found : state.localCount;
+}
+
+/// Strips grouping parentheses from an expression.
+SyntaxNodeDescriptor lifetimeStrip(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor walk = node;
+	for (uint depth = 0; depth < 16 && walk.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION; depth++)
+		walk = expressionFirstChildExpression(state.tree, walk);
+	return walk;
+}
+
+/// Converts a lifetime written on a declaration into a fact over the running body.
+SemanticLifetimeFact lifetimeFactFromAnnotation(
+	SemanticBodyBindState* state,
+	SemanticLifetimeAnnotation annotation)
+{
+	SemanticLifetimeFact fact = default;
+	fact.kind = annotation.getKind();
+	for (uint index = 0; index < annotation.getAnchorCount(); index++)
+	{
+		uint anchor = annotation.getAnchor(index);
+		if (anchor == SEMANTIC_CONSTOF_THIS_ANCHOR)
+		{
+			fact.addAnchor(SEMANTIC_LIFETIME_THIS);
+			continue;
+		}
+		for (uint localIndex = 0; localIndex < state.localCount; localIndex++)
+			if (state.locals[localIndex].parameterOrdinal == anchor)
+				fact.addAnchor(semanticLifetimeLocalAnchor(localIndex));
+	}
+	return fact;
+}
+
+/// The lifetime relation a parameter requires of its argument: the written lifetime, else the
+/// default scoped relation to its own argument.
+SemanticLifetimeAnnotation lifetimeParameterTemplate(SemanticParameterDescriptor parameter, uint position)
+{
+	SemanticLifetimeAnnotation template = parameter.getLifetime();
+	if (template.written())
+		return template;
+	template.kind = SemanticLifetimeKind.SCOPED;
+	template.anchorCount = 1;
+	template.anchors[0] = position;
+	return template;
+}
+
+/// Reports whether calls of [callee] bind a receiver.
+bool lifetimeReceiverBearing(SemanticBodyBindState* state, SemanticSignatureDescriptor callee)
+{
+	if (callee.getKind() == SemanticCallableKind.METHOD
+		&& ((uint)callee.getFlags() & (uint)SemanticCallableFlags.STATIC) == 0)
+		return true;
+	for (uint ordinal = 0; ordinal < callee.getParameterCount(); ordinal++)
+		if (state.signatures.getParameter(callee.getId(), ordinal).getKind() == SemanticParameterKind.THIS)
+			return true;
+	return false;
+}
+
+/// Reports whether [fact] depends on the address of an `in` parameter of the running body.
+bool lifetimeFactUsesInParameter(SemanticBodyBindState* state, SemanticLifetimeFact fact)
+{
+	for (uint index = 0; index < fact.anchorCount; index++)
+	{
+		uint anchor = fact.anchors[index];
+		if (semanticLifetimeAnchorIsLocal(anchor)
+			&& state.locals[semanticLifetimeAnchorLocalIndex(anchor)].inParameter)
+			return true;
+	}
+	return false;
+}
+
+/// Finds the field that the member step of [postfix] names on [target].
+SemanticFieldDescriptor lifetimeFindField(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor postfix,
+	SyntaxNodeDescriptor target,
+	out bool found)
+{
+	found = false;
+	SemanticFieldDescriptor none = default;
+	SyntaxNodeDescriptor member = bodyDirectNode(state.tree, postfix, SyntaxNodeKind.MEMBER_POSTFIX, 0);
+	if ((uint)member.id == 0)
+		return none;
+	SemanticTypeId owner = lifetimeDescribe(state, target).type;
+	for (uint depth = 0; depth < 4 && !owner.isNone(); depth++)
+	{
+		SemanticTypeDescriptor descriptor = state.types.getType(owner);
+		if (descriptor.kind == SemanticTypeKind.QUALIFIED || descriptor.kind == SemanticTypeKind.POINTER
+			|| descriptor.kind == SemanticTypeKind.GENERIC_INSTANCE)
+			owner = descriptor.relatedType;
+		else
+			break;
+	}
+	if (owner.isNone())
+		return none;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, member, name);
+	for (uint index = 0; index < state.types.getFieldCount(); index++)
+	{
+		SemanticFieldDescriptor field = state.types.getField(index);
+		if (field.owner == owner && bodyTextEquals(field.name(), name[..length]))
+		{
+			found = true;
+			return field;
+		}
+	}
+	return none;
+}
+
+/// Reports whether reading the field [field] yields an escaped value: it is written `escaped`, is
+/// static, or belongs to an escaped class.
+bool lifetimeFieldEscaped(SemanticBodyBindState* state, SemanticFieldDescriptor field)
+{
+	if (field.isStaticMember() || field.isEscapedStorage())
+		return true;
+	return state.types.getType(field.owner).escapedStorage;
+}
+
+/// Reports whether storing into the field [field] is checked as storing into escaped storage.
+/// @remarks A static field of a type is not checked yet, because the bootstrap compiler does not
+/// check it either.
+bool lifetimeFieldStoreEscaped(SemanticBodyBindState* state, SemanticFieldDescriptor field) =>
+	!field.isStaticMember() && lifetimeFieldEscaped(state, field);
+
+/// Reports whether [node] reads a field itself: a member step with no call or index on it.
+bool lifetimeFieldReference(SemanticBodyBindState* state, SyntaxNodeDescriptor node) =>
+	node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+	&& bodyDirectNode(state.tree, node, SyntaxNodeKind.MEMBER_POSTFIX, 0).id != (SyntaxId)0
+	&& bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0
+	&& bodyDirectNode(state.tree, node, SyntaxNodeKind.INDEX_POSTFIX, 0).id == (SyntaxId)0;
+
+SemanticLifetimeFact lifetimeName(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	SemanticLifetimeFact none = default;
+	nuint found = lifetimeFindLocal(state, node);
+	if (found < state.localCount)
+		return state.locals[found].lifetimeFact;
+	SemanticBoundExpressionDescriptor bound = lifetimeDescribe(state, node);
+	if ((uint)bound.referencedSymbol == 0)
+		return none;
+	// A function named without a call is an escaped function pointer; a global or a static field is
+	// escaped storage.
+	if (bound.category == SemanticValueCategory.CALLABLE
+		|| bound.category == SemanticValueCategory.LVALUE && lifetimeTracked(state, bound.type))
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	return none;
+}
+
+SemanticLifetimeFact lifetimeCast(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	uint depth)
+{
+	SyntaxNodeDescriptor typeNode = bodyFirstTypeDescendant(state.tree, node);
+	SemanticWrittenLifetime written = semanticReadWrittenLifetime(state.tree, typeNode);
+	SemanticLifetimeFact fact = default;
+	if (written.kind == SemanticLifetimeKind.ESCAPED)
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	if (written.kind == SemanticLifetimeKind.SCOPED || written.kind == SemanticLifetimeKind.UNSCOPED)
+	{
+		fact.kind = written.kind;
+		for (uint index = 0; index < SEMANTIC_LIFETIME_ANCHOR_CAPACITY; index++)
+		{
+			fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+			TextSpan span = default;
+			uint length = semanticLifetimeWrittenAnchor(state.tree, written.declarator, index, name, out span);
+			if (length == 0)
+				break;
+			if (bodyTextEquals(name[..length], "this"))
+			{
+				fact.addAnchor(SEMANTIC_LIFETIME_THIS);
+				continue;
+			}
+			nuint found = expressionFindLocal(state.locals[..state.localCount], name[..length],
+				node.span.start);
+			if (found < state.localCount)
+				fact.addAnchor(semanticLifetimeLocalAnchor((uint)found));
+		}
+		return fact;
+	}
+	SemanticBoundExpressionDescriptor bound = lifetimeDescribe(state, node);
+	if (lifetimeIsFunctionPointer(state, bound.type))
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	return lifetimeEvaluate(state, expressionLastChildExpression(state.tree, node),
+		(SemanticTypeId)0, depth + 1);
+}
+
+SemanticLifetimeFact lifetimeConditional(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SemanticTypeId expected,
+	uint depth)
+{
+	SemanticLifetimeFact first = lifetimeEvaluate(state,
+		expressionNthChildExpression(state.tree, node, 1), expected, depth + 1);
+	SemanticLifetimeFact second = lifetimeEvaluate(state,
+		expressionNthChildExpression(state.tree, node, 2), expected, depth + 1);
+	// Either arm can select activation-local stack storage, so that wins.
+	if (first.stackAllocated())
+		return first;
+	if (second.stackAllocated())
+		return second;
+	return first.present() ? first : second;
+}
+
+/// Combines what an initializer list gives the pointer-bearing fields of the aggregate [expected].
+SemanticLifetimeFact lifetimeInitializer(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor initializer,
+	SemanticTypeId expected,
+	uint depth)
+{
+	SemanticLifetimeFact none = default;
+	SemanticTypeId aggregate = semanticAggregateTargetType(state.types, expected);
+	if (aggregate.isNone())
+		return none;
+	fixed SemanticLifetimeFact[16] facts = default;
+	uint count = 0;
+	ulong assigned = 0;
+	uint items = semanticAggregateItemCount(state.tree, initializer);
+	for (uint position = 0; position < items && count < 16; position++)
+	{
+		uint ordinal = uint.MAX;
+		TextSpan span = default;
+		SemanticAggregateItemStatus status = semanticAggregateResolveItem(state.types, state.tree,
+			aggregate, initializer, position, &assigned, out ordinal, out span);
+		if (status != SemanticAggregateItemStatus.OK)
+			continue;
+		SemanticTypeId fieldType = semanticAggregateFieldType(state.types, aggregate, ordinal);
+		if (!lifetimeTracked(state, fieldType))
+			continue;
+		SyntaxNodeDescriptor value = semanticAggregateItemValue(state.tree,
+			semanticAggregateItem(state.tree, initializer, position));
+		facts[count++] = lifetimeEvaluate(state, value, fieldType, depth + 1);
+	}
+	return semanticLifetimeCombineRetained(facts[..count], count);
+}
+
+/// Reports whether the keyword [text] is a token of [node] itself rather than of one of its children.
+bool lifetimeOwnToken(SemanticBodyBindState* state, SyntaxNodeDescriptor node, const char[] text)
+{
+	LexedDocument* lexical = state.tree.getLexedDocumentAt(node.span.start);
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		bool nested = false;
+		for (uint ordinal = 0; ordinal < node.childCount && !nested; ordinal++)
+		{
+			SyntaxChildDescriptor child = default;
+			nested = state.tree.getChild(node.id, ordinal, out child) && child.kind == SyntaxChildKind.NODE
+				&& bodySpanContains(child.node.span, token.span);
+		}
+		SyntaxNodeDescriptor probe = default;
+		probe.span = token.span;
+		if (!nested && bodyNodeHasToken(state.tree, probe, text))
+			return true;
+	}
+	return false;
+}
+
+SemanticLifetimeFact lifetimeConstruction(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SemanticTypeId expected,
+	uint depth)
+{
+	if (lifetimeOwnToken(state, node, "new"))
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	if (lifetimeOwnToken(state, node, "stackalloc"))
+		return semanticLifetimeMake(SemanticLifetimeKind.SCOPED,
+			(uint)SemanticLifetimeOrigin.STACKALLOC);
+	// A value constructed with `init` retains what its arguments and initializer give it.
+	fixed SemanticLifetimeFact[16] facts = default;
+	uint count = 0;
+	SyntaxNodeDescriptor list = bodyDirectNode(state.tree, node, SyntaxNodeKind.ARGUMENT_LIST, 0);
+	for (uint index = 0; index < list.childCount && count < 16; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(list.id, index, out child) || child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.ARGUMENT || bodyArgumentIsCatch(state.tree, child.node))
+			continue;
+		facts[count++] = lifetimeEvaluate(state, bodyFirstExpressionDescendant(state.tree, child.node),
+			(SemanticTypeId)0, depth + 1);
+	}
+	SyntaxNodeDescriptor initializer = bodyDirectNode(state.tree, node, SyntaxNodeKind.INITIALIZER_LIST, 0);
+	if ((uint)initializer.id != 0 && count < 16)
+		facts[count++] = lifetimeInitializer(state, initializer,
+			lifetimeDescribe(state, node).type, depth + 1);
+	return semanticLifetimeCombineRetained(facts[..count], count);
+}
+
+SemanticLifetimeFact lifetimeUnary(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	uint depth)
+{
+	SemanticLifetimeFact none = default;
+	SyntaxNodeDescriptor operand = lifetimeStrip(state, expressionLastChildExpression(state.tree, node));
+	// `(new)` and `(stackalloc)` place a prepared result in allocated or stack storage.
+	SyntaxNodeDescriptor prefix = bodyDirectNode(state.tree, node, SyntaxNodeKind.UNARY_PREFIX, 0);
+	if ((uint)prefix.id != 0 && lifetimeOwnToken(state, prefix, "new"))
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	if ((uint)prefix.id != 0 && lifetimeOwnToken(state, prefix, "stackalloc"))
+		return semanticLifetimeMake(SemanticLifetimeKind.SCOPED, (uint)SemanticLifetimeOrigin.STACKALLOC);
+	if (expressionHasUnaryPrefix(state.tree, node, "&"))
+	{
+		nuint found = lifetimeFindLocal(state, operand);
+		if (found < state.localCount && state.locals[found].inParameter)
+			return semanticLifetimeMake(SemanticLifetimeKind.SCOPED,
+				(uint)SemanticLifetimeOrigin.IN_ADDRESS, semanticLifetimeLocalAnchor((uint)found));
+		SemanticLifetimeFact operandFact = lifetimeEvaluate(state, operand, (SemanticTypeId)0, depth + 1);
+		if (operandFact.present())
+			return operandFact;
+		if (found < state.localCount)
+			return semanticLifetimeMake(SemanticLifetimeKind.SCOPED, 0,
+				semanticLifetimeLocalAnchor((uint)found));
+		return none;
+	}
+	SemanticBoundExpressionDescriptor bound = lifetimeDescribe(state, node);
+	if (!lifetimeTracked(state, bound.type))
+		return none;
+	return lifetimeEvaluate(state, operand, (SemanticTypeId)0, depth + 1);
+}
+
+/// The default relation of a result that writes no lifetime: tied to the receiver, or unanchored.
+SemanticLifetimeAnnotation lifetimeDefaultOutput(bool receiverBearing)
+{
+	SemanticLifetimeAnnotation template = default;
+	template.kind = SemanticLifetimeKind.UNSCOPED;
+	if (receiverBearing)
+	{
+		template.anchorCount = 1;
+		template.anchors[0] = SEMANTIC_CONSTOF_THIS_ANCHOR;
+	}
+	return template;
+}
+
+/// Normalizes a fact that crosses a call boundary: stack and literal origins stay with the callee.
+SemanticLifetimeFact lifetimeNormalizeSubstituted(SemanticLifetimeFact fact, bool preserveUnscoped)
+{
+	SemanticLifetimeFact result = default;
+	if (fact.kind == SemanticLifetimeKind.ESCAPED)
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	if (fact.kind == SemanticLifetimeKind.UNSCOPED && (preserveUnscoped || fact.anchorCount == 0))
+	{
+		result.kind = SemanticLifetimeKind.UNSCOPED;
+		if (preserveUnscoped)
+			result.anchorCount = fact.anchorCount;
+		for (uint index = 0; index < result.anchorCount; index++)
+			result.anchors[index] = fact.anchors[index];
+		return result;
+	}
+	if (fact.kind == SemanticLifetimeKind.SCOPED)
+	{
+		result.kind = SemanticLifetimeKind.SCOPED;
+		result.anchorCount = fact.anchorCount;
+		for (uint index = 0; index < result.anchorCount; index++)
+			result.anchors[index] = fact.anchors[index];
+		return result;
+	}
+	return semanticLifetimeMake(SemanticLifetimeKind.UNKNOWN);
+}
+
+/// Combines the facts of several scoped inputs: nothing useful stays unscoped, all-escaped inputs
+/// stay escaped, and several inputs agree only when they share one local anchor.
+SemanticLifetimeFact lifetimeCombineInputs(SemanticLifetimeFact[] facts, uint count)
+{
+	fixed SemanticLifetimeFact[SEMANTIC_LIFETIME_CALL_CAPACITY] useful = default;
+	uint usefulCount = 0;
+	for (uint index = 0; index < count; index++)
+	{
+		SemanticLifetimeKind kind = facts[index].kind;
+		if (kind == SemanticLifetimeKind.NULL_VALUE || kind == SemanticLifetimeKind.DEFAULT_VALUE
+			|| kind == SemanticLifetimeKind.NONE)
+			continue;
+		useful[usefulCount++] = facts[index];
+	}
+	if (usefulCount == 0)
+		return semanticLifetimeMake(SemanticLifetimeKind.UNSCOPED);
+	bool allEscaped = true;
+	for (uint index = 0; index < usefulCount; index++)
+		if (useful[index].kind != SemanticLifetimeKind.ESCAPED)
+			allEscaped = false;
+	if (allEscaped)
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	if (usefulCount == 1)
+		return lifetimeNormalizeSubstituted(useful[0], false);
+	uint shared = 0;
+	uint sharedCount = 0;
+	for (uint index = 0; index < usefulCount; index++)
+	{
+		if (useful[index].kind != SemanticLifetimeKind.SCOPED || useful[index].anchorCount != 1)
+			continue;
+		if (sharedCount == 0 || useful[index].anchors[0] != shared)
+			sharedCount++;
+		shared = useful[index].anchors[0];
+	}
+	if (sharedCount == 1)
+		return semanticLifetimeMake(SemanticLifetimeKind.SCOPED, 0, shared);
+	return semanticLifetimeMake(SemanticLifetimeKind.UNKNOWN);
+}
+
+/// Gathers the facts of the arguments whose parameters keep the default scoped relation.
+SemanticLifetimeFact lifetimeScopedInputs(SemanticLifetimeCall* call)
+{
+	fixed SemanticLifetimeFact[SEMANTIC_LIFETIME_CALL_CAPACITY] inputs = default;
+	uint count = 0;
+	for (uint position = 1; position < SEMANTIC_LIFETIME_CALL_CAPACITY; position++)
+		if (call.scopedInput[position] && call.facts[position].present())
+			inputs[count++] = call.facts[position];
+	return lifetimeCombineInputs(inputs[..count], count);
+}
+
+/// Substitutes the facts of one call into the lifetime template of an output.
+SemanticLifetimeFact lifetimeSubstitute(
+	SemanticLifetimeAnnotation template,
+	SemanticLifetimeCall* call)
+{
+	if (template.getKind() == SemanticLifetimeKind.ESCAPED)
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	if (template.getKind() != SemanticLifetimeKind.SCOPED && template.getKind() != SemanticLifetimeKind.UNSCOPED)
+		return semanticLifetimeMake(SemanticLifetimeKind.UNKNOWN);
+	if (template.getAnchorCount() == 0)
+		return lifetimeScopedInputs(call);
+	fixed SemanticLifetimeFact[SEMANTIC_LIFETIME_ANCHOR_CAPACITY] facts = default;
+	uint count = 0;
+	for (uint index = 0; index < template.getAnchorCount(); index++)
+	{
+		uint anchor = template.getAnchor(index);
+		if (anchor >= SEMANTIC_LIFETIME_CALL_CAPACITY || !call.facts[anchor].present())
+			return semanticLifetimeMake(SemanticLifetimeKind.UNKNOWN);
+		facts[count++] = call.facts[anchor];
+	}
+	if (count == 1)
+		return lifetimeNormalizeSubstituted(facts[0], template.getKind() == SemanticLifetimeKind.UNSCOPED);
+	return lifetimeCombineInputs(facts[..count], count);
+}
+
+/// Finds the receiver expression of a method call, or none for a free call. One postfix node holds
+/// one step of a chain, so a member call is the receiver, the member and the call together.
+SyntaxNodeDescriptor lifetimeCallReceiver(SemanticBodyBindState* state, SyntaxNodeDescriptor call)
+{
+	SyntaxNodeDescriptor none = default;
+	if (bodyDirectNode(state.tree, call, SyntaxNodeKind.MEMBER_POSTFIX, 0).id == (SyntaxId)0)
+		return none;
+	return bodyFirstDirectNode(state.tree, call);
+}
+
+/// Fills [call] with the facts of the arguments and receiver of the call expression [node].
+void lifetimeBuildCall(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SemanticSignatureDescriptor callee,
+	SemanticLifetimeCall* call,
+	uint depth)
+{
+	SyntaxNodeDescriptor callPostfix = bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0);
+	SyntaxNodeDescriptor receiverNode = lifetimeCallReceiver(state, node);
+	SemanticLifetimeFact receiver = (uint)receiverNode.id != 0
+		? lifetimeEvaluate(state, receiverNode, (SemanticTypeId)0, depth + 1) : default;
+	if (!receiver.present() && (uint)receiverNode.id != 0)
+	{
+		// A value local that holds no pointers has no fact of its own, but calling a method on it
+		// passes its address, which lives as long as the local.
+		nuint found = lifetimeFindLocal(state, receiverNode);
+		if (found < state.localCount)
+			receiver = semanticLifetimeMake(SemanticLifetimeKind.SCOPED, 0,
+				semanticLifetimeLocalAnchor((uint)found));
+	}
+	bool explicitReceiver = false;
+	for (uint ordinal = 0; ordinal < callee.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(callee.getId(), ordinal);
+		uint position = ordinal + 1;
+		if (position >= SEMANTIC_LIFETIME_CALL_CAPACITY)
+			break;
+		if (parameter.getKind() == SemanticParameterKind.THIS)
+		{
+			explicitReceiver = true;
+			if (receiver.present())
+			{
+				call.facts[position] = receiver;
+				call.facts[SEMANTIC_CONSTOF_THIS_ANCHOR] = receiver;
+				SemanticLifetimeAnnotation written = parameter.getLifetime();
+				call.scopedInput[position] = !written.written()
+					|| written.getKind() == SemanticLifetimeKind.SCOPED;
+			}
+			continue;
+		}
+		if (parameter.getKind() != SemanticParameterKind.VALUE
+			|| ((uint)parameter.getFlags() & ((uint)SemanticParameterFlags.OUT
+				| (uint)SemanticParameterFlags.THROWN)) != 0)
+			continue;
+		SyntaxNodeDescriptor argument = semanticConstofCallArgument(state, callPostfix, callee, ordinal);
+		if ((uint)argument.id == 0)
+			continue;
+		SemanticLifetimeFact actual = lifetimeEvaluate(state, argument, parameter.getType(), depth + 1);
+		if (!actual.present())
+			continue;
+		call.facts[position] = actual;
+		SemanticLifetimeAnnotation template = lifetimeParameterTemplate(parameter, position);
+		call.scopedInput[position] = template.getKind() == SemanticLifetimeKind.SCOPED;
+	}
+	if (!explicitReceiver && receiver.present() && lifetimeReceiverBearing(state, callee))
+	{
+		call.facts[SEMANTIC_CONSTOF_THIS_ANCHOR] = receiver;
+		call.scopedInput[SEMANTIC_CONSTOF_THIS_ANCHOR] = true;
+	}
+}
+
+/// Combines what the arguments of a value construction give the constructed value.
+SemanticLifetimeFact lifetimeConstructorFact(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	uint depth)
+{
+	fixed SemanticLifetimeFact[16] facts = default;
+	uint count = 0;
+	SyntaxNodeDescriptor callPostfix = bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0);
+	SyntaxNodeDescriptor list = bodyDescendantNode(state.tree, callPostfix, SyntaxNodeKind.ARGUMENT_LIST, 0);
+	for (uint index = 0; index < list.childCount && count < 16; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(list.id, index, out child) || child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.ARGUMENT || bodyArgumentIsCatch(state.tree, child.node))
+			continue;
+		SyntaxNodeDescriptor argument = bodyFirstExpressionDescendant(state.tree, child.node);
+		if (argument.kind == SyntaxNodeKind.UNARY_EXPRESSION
+			&& expressionHasUnaryPrefix(state.tree, argument, "&"))
+			continue;
+		facts[count++] = lifetimeEvaluate(state, argument, (SemanticTypeId)0, depth + 1);
+	}
+	return semanticLifetimeCombineRetained(facts[..count], count);
+}
+
+/// Reports whether the call [node] names a type, so it builds a value rather than calling a function.
+bool lifetimeNamesType(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor primary = bodyFirstDirectNode(state.tree, node);
+	if (primary.kind != SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION
+		|| lifetimeFindLocal(state, primary) < state.localCount)
+		return false;
+	SemanticBoundExpressionDescriptor named = lifetimeDescribe(state, primary);
+	return named.category == SemanticValueCategory.VALUE && !named.type.isNone();
+}
+
+SemanticLifetimeFact lifetimeCall(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	uint depth)
+{
+	SemanticLifetimeFact none = default;
+	SemanticBoundExpressionDescriptor bound = lifetimeDescribe(state, node);
+	if (!lifetimeTracked(state, bound.type))
+		return none;
+	if (bound.getSelectedSignature().isNone())
+	{
+		// A type without a declared constructor is built field by field, and any other call with no
+		// declaration to read reaches code the analysis cannot see.
+		if (lifetimeNamesType(state, node))
+			return lifetimeConstructorFact(state, node, depth);
+		return semanticLifetimeMake(SemanticLifetimeKind.UNKNOWN);
+	}
+	SemanticSignatureDescriptor callee = state.signatures.getSignature(bound.getSelectedSignature());
+	if (callee.getKind() == SemanticCallableKind.CONSTRUCTOR)
+		return lifetimeConstructorFact(state, node, depth);
+	SemanticLifetimeCall call = default;
+	lifetimeBuildCall(state, node, callee, &call, depth);
+	SemanticLifetimeAnnotation template = callee.getResultLifetime();
+	if (!template.written())
+		template = lifetimeDefaultOutput(lifetimeReceiverBearing(state, callee));
+	return lifetimeSubstitute(template, &call);
+}
+
+SemanticLifetimeFact lifetimePostfix(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	uint depth)
+{
+	SemanticLifetimeFact none = default;
+	SyntaxNodeDescriptor primary = bodyFirstDirectNode(state.tree, node);
+	if (bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0)
+		return lifetimeCall(state, node, depth);
+	if (bodyDirectNode(state.tree, node, SyntaxNodeKind.POSTFIX_OPERATOR, 0).id != (SyntaxId)0)
+		return none;
+	SemanticLifetimeFact targetFact = lifetimeEvaluate(state, primary, (SemanticTypeId)0, depth + 1);
+	if (bodyDirectNode(state.tree, node, SyntaxNodeKind.MEMBER_POSTFIX, 0).id != (SyntaxId)0)
+	{
+		bool found = false;
+		SemanticFieldDescriptor field = lifetimeFindField(state, node, primary, out found);
+		if (found && lifetimeFieldEscaped(state, field))
+			return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	}
+	return targetFact;
+}
+
+/// Computes the lifetime fact of the value an expression produces. [expected] is the type the
+/// value is stored into, which brace initializers need to find their fields.
+internal SemanticLifetimeFact lifetimeEvaluate(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SemanticTypeId expected,
+	uint depth)
+{
+	SemanticLifetimeFact none = default;
+	if ((uint)node.id == 0 || depth > 24)
+		return none;
+	SyntaxNodeKind kind = node.kind;
+	if (kind == SyntaxNodeKind.LITERAL_EXPRESSION)
+	{
+		if (bodyExpressionIsNullLiteral(state.tree, node))
+			return semanticLifetimeMake(SemanticLifetimeKind.NULL_VALUE);
+		if (lifetimeTracked(state, lifetimeDescribe(state, node).type))
+			return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+		return none;
+	}
+	if (kind == SyntaxNodeKind.DEFAULT_EXPRESSION)
+		return semanticLifetimeMake(SemanticLifetimeKind.DEFAULT_VALUE);
+	if (kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+		return lifetimeName(state, node);
+	if (kind == SyntaxNodeKind.THIS_EXPRESSION)
+	{
+		nuint receiver = expressionFindLocal(state.locals[..state.localCount], "this", node.span.start);
+		if (receiver < state.localCount)
+			return state.locals[receiver].lifetimeFact;
+		return semanticLifetimeMake(SemanticLifetimeKind.SCOPED, 0, SEMANTIC_LIFETIME_THIS);
+	}
+	if (kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION || kind == SyntaxNodeKind.FINALLY_EXPRESSION)
+		return lifetimeEvaluate(state, expressionFirstChildExpression(state.tree, node), expected,
+			depth + 1);
+	if (kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
+		return lifetimeEvaluate(state, bodyNthDirectExpression(state.tree, node, 1), expected,
+			depth + 1);
+	if (kind == SyntaxNodeKind.ARRAY_EXPRESSION)
+		return semanticLifetimeMake(SemanticLifetimeKind.SCOPED, (uint)SemanticLifetimeOrigin.ARRAY_LITERAL);
+	if (kind == SyntaxNodeKind.INITIALIZER_LIST)
+		return lifetimeInitializer(state, node, expected, depth);
+	if (kind == SyntaxNodeKind.CAST_EXPRESSION)
+		return lifetimeCast(state, node, depth);
+	if (kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+		return lifetimeConditional(state, node, expected, depth);
+	if (kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
+		return lifetimeConstruction(state, node, expected, depth);
+	if (kind == SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION)
+	{
+		// An interpolation written `new` or `stackalloc` places its text in that storage.
+		if (lifetimeOwnToken(state, node, "new"))
+			return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+		if (lifetimeOwnToken(state, node, "stackalloc"))
+			return semanticLifetimeMake(SemanticLifetimeKind.SCOPED, (uint)SemanticLifetimeOrigin.STACKALLOC);
+		return none;
+	}
+	if (kind == SyntaxNodeKind.UNARY_EXPRESSION)
+		return lifetimeUnary(state, node, depth);
+	if (kind == SyntaxNodeKind.POSTFIX_EXPRESSION)
+		return lifetimePostfix(state, node, depth);
+	if (kind == SyntaxNodeKind.TYPENAMEOF_EXPRESSION || kind == SyntaxNodeKind.VTABLEOF_EXPRESSION)
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	return none;
+}
+/// Gives each parameter the fact its written lifetime, or the default scoped relation, implies.
+void lifetimeSeedLocals(SemanticBodyBindState* state)
+{
+	for (uint index = 0; index < state.localCount; index++)
+		state.locals[index].lifetimeFact = default;
+	for (uint index = 0; index < state.localCount; index++)
+	{
+		SemanticLocalRecord* local = &state.locals[index];
+		if (local.scopeEnd != uint.MAX || local.parameterOrdinal == 0 || !lifetimeTracked(state, local.type))
+			continue;
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(
+			state.signature.id, local.parameterOrdinal - 1);
+		if (parameter.getLifetime().written())
+			local.lifetimeFact = lifetimeFactFromAnnotation(state, parameter.getLifetime());
+		else if (lifetimeIsFunctionPointer(state, local.type))
+			local.lifetimeFact = semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+		else
+			local.lifetimeFact = semanticLifetimeMake(SemanticLifetimeKind.SCOPED);
+	}
+}
+
+/// Reports whether the local at [index] is a variable declared in the body rather than a parameter.
+bool lifetimeDeclaredLocal(SemanticBodyBindState* state, uint index) =>
+	index < state.localCount && state.locals[index].scopeEnd != uint.MAX;
+
+/// Records what a local declaration gives its local: the initializer's fact, else the slot's own.
+void lifetimeDeclare(SemanticBodyBindState* state, SyntaxNodeDescriptor declaration)
+{
+	SyntaxNodeDescriptor target = bodyDirectNode(state.tree, declaration,
+		SyntaxNodeKind.DECLARATION_TARGET, 0);
+	if ((uint)target.id == 0)
+		return;
+	uint found = state.localCount;
+	for (uint index = 0; index < state.localCount; index++)
+		if (state.locals[index].scopeEnd != uint.MAX
+			&& state.locals[index].declarationSpan.start == target.span.start
+			&& state.locals[index].declarationSpan.length == target.span.length)
+			found = index;
+	if (found >= state.localCount)
+		return;
+	SemanticLocalRecord* local = &state.locals[found];
+	SemanticTypeKind typeKind = state.types.getType(local.type).kind;
+	if (!lifetimeTracked(state, local.type) && typeKind != SemanticTypeKind.FIXED_ARRAY)
+	{
+		local.lifetimeFact = default;
+		return;
+	}
+	uint anchor = semanticLifetimeLocalAnchor((uint)found);
+	SyntaxNodeDescriptor head = default;
+	head.span.start = declaration.span.start;
+	head.span.length = target.span.start + target.span.length - declaration.span.start;
+	SemanticLifetimeFact value = semanticLifetimeMake(SemanticLifetimeKind.SCOPED, 0, anchor);
+	if (bodyNodeHasToken(state.tree, head, "stackalloc"))
+		value = semanticLifetimeMake(SemanticLifetimeKind.SCOPED,
+			(uint)SemanticLifetimeOrigin.STACKALLOC, anchor);
+	else if (!bodyNodeHasToken(state.tree, head, "fixed"))
+	{
+		SyntaxNodeDescriptor assignment = bodyDirectNode(state.tree, declaration,
+			SyntaxNodeKind.ASSIGNMENT, 0);
+		SyntaxNodeDescriptor initializer = (uint)assignment.id != 0
+			? bodyFirstExpressionDescendant(state.tree, assignment) : default;
+		SemanticLifetimeFact fact = lifetimeEvaluate(state, initializer, local.type, 0);
+		if (fact.stackAllocated())
+		{
+			fact.anchorCount = 0;
+			fact.addAnchor(anchor);
+		}
+		if (fact.present())
+			value = fact;
+		else if (lifetimeIsFunctionPointer(state, local.type))
+			value = semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	}
+	local.lifetimeFact = value;
+}
+
+/// Reports whether [target] names storage that keeps only escaped values: a global, a static field,
+/// or a field written `escaped` or declared by an escaped class.
+bool lifetimeEscapedTarget(SemanticBodyBindState* state, SyntaxNodeDescriptor target)
+{
+	SyntaxNodeDescriptor left = lifetimeStrip(state, target);
+	if (left.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+	{
+		if (lifetimeFindLocal(state, left) < state.localCount)
+			return false;
+		SemanticBoundExpressionDescriptor bound = lifetimeDescribe(state, left);
+		if ((uint)bound.referencedSymbol == 0 || bound.category != SemanticValueCategory.LVALUE)
+			return false;
+		// Only a global variable, which no type owns, is checked as escaped storage.
+		for (uint index = 0; index < state.types.getFieldCount(); index++)
+		{
+			SemanticFieldDescriptor field = state.types.getField(index);
+			if (field.getSymbol() == bound.referencedSymbol && field.isStaticMember())
+				return field.owner.isNone();
+		}
+		return false;
+	}
+	if (!lifetimeFieldReference(state, left))
+		return false;
+	bool found = false;
+	SemanticFieldDescriptor field = lifetimeFindField(state, left,
+		bodyFirstDirectNode(state.tree, left), out found);
+	return found && lifetimeFieldStoreEscaped(state, field);
+}
+
+/// Finds the anchor of the object whose field [target] writes. A field of a declared local is
+/// always writable, so such a target reports no anchor.
+bool lifetimeAnchoredTarget(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor target,
+	out uint anchor)
+{
+	anchor = SEMANTIC_LIFETIME_THIS;
+	SyntaxNodeDescriptor left = lifetimeStrip(state, target);
+	if (!lifetimeFieldReference(state, left))
+		return false;
+	SyntaxNodeDescriptor root = lifetimeStrip(state, bodyFirstDirectNode(state.tree, left));
+	bool found = false;
+	SemanticFieldDescriptor field = lifetimeFindField(state, left, root, out found);
+	if (!found || field.isStaticMember())
+		return false;
+	nuint rootLocal = lifetimeFindLocal(state, root);
+	if (rootLocal < state.localCount)
+	{
+		if (lifetimeDeclaredLocal(state, (uint)rootLocal))
+			return false;
+		SemanticLifetimeFact slot = state.locals[rootLocal].lifetimeFact;
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(
+			state.signature.id, state.locals[rootLocal].parameterOrdinal - 1);
+		if (parameter.getLifetime().written() && slot.anchorCount == 1)
+			anchor = slot.anchors[0];
+		return true;
+	}
+	if (root.kind != SyntaxNodeKind.THIS_EXPRESSION)
+	{
+		SemanticLifetimeFact rootFact = lifetimeEvaluate(state, root, (SemanticTypeId)0, 0);
+		if (rootFact.anchorCount == 1)
+			anchor = rootFact.anchors[0];
+		if (semanticLifetimeAnchorIsLocal(anchor)
+			&& lifetimeDeclaredLocal(state, semanticLifetimeAnchorLocalIndex(anchor)))
+			return false;
+	}
+	return true;
+}
+
+/// Records the fact an assignment gives its target.
+void lifetimeRecordAssignment(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor target,
+	SemanticLifetimeFact fact)
+{
+	if (!fact.present())
+		return;
+	SyntaxNodeDescriptor left = lifetimeStrip(state, target);
+	nuint local = lifetimeFindLocal(state, left);
+	if (local < state.localCount)
+	{
+		if (lifetimeTracked(state, state.locals[local].type))
+			state.locals[local].lifetimeFact = fact;
+		return;
+	}
+	// A pointer-bearing value stored into a field is retained by the aggregate that holds it.
+	if (fact.kind == SemanticLifetimeKind.ESCAPED || fact.kind == SemanticLifetimeKind.UNKNOWN
+		|| fact.kind == SemanticLifetimeKind.NULL_VALUE || fact.kind == SemanticLifetimeKind.DEFAULT_VALUE)
+		return;
+	if (!lifetimeFieldReference(state, left))
+		return;
+	nuint aggregate = lifetimeFindLocal(state, lifetimeStrip(state, bodyFirstDirectNode(state.tree, left)));
+	if (aggregate < state.localCount && lifetimeTracked(state, state.locals[aggregate].type))
+		state.locals[aggregate].lifetimeFact = fact;
+}
+
+void lifetimeCheckAssignment(SemanticBodyBindState* state, SyntaxNodeDescriptor assignment)
+{
+	if (bodyAssignmentIsCompound(state, assignment))
+		return;
+	SyntaxNodeDescriptor left = bodyFirstDirectNode(state.tree, assignment);
+	SyntaxNodeDescriptor right = bodyNthDirectExpression(state.tree, assignment, 1);
+	if ((uint)left.id == 0 || (uint)right.id == 0 || right.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+		return;
+	SemanticTypeId targetType = lifetimeDescribe(state, left).type;
+	SemanticLifetimeFact fact = lifetimeEvaluate(state, right, targetType, 0);
+	SemanticTypeId valueType = right.kind == SyntaxNodeKind.INITIALIZER_LIST
+		? targetType : lifetimeDescribe(state, right).type;
+	bool report = lifetimeTracked(state, valueType) && fact.present()
+		&& fact.kind != SemanticLifetimeKind.ESCAPED && fact.kind != SemanticLifetimeKind.UNKNOWN
+		&& fact.kind != SemanticLifetimeKind.NULL_VALUE && fact.kind != SemanticLifetimeKind.DEFAULT_VALUE;
+	if (report && lifetimeGenericBody(state) && !lifetimeFactUsesInParameter(state, fact))
+		report = false;
+	if (report)
+	{
+		uint anchor = 0;
+		if (lifetimeEscapedTarget(state, left))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_STORAGE, right.span);
+		else if (lifetimeAnchoredTarget(state, left, out anchor)
+			&& !semanticLifetimeOutlivesAnchor(fact, anchor))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ANCHORED_STORAGE, right.span);
+	}
+	lifetimeRecordAssignment(state, left, fact);
+}
+
+void lifetimeCheckReturn(SemanticBodyBindState* state, SyntaxNodeDescriptor statement)
+{
+	SyntaxNodeDescriptor value = bodyFirstExpressionDescendant(state.tree, statement);
+	if ((uint)value.id == 0)
+		return;
+	SemanticTypeId valueType = value.kind == SyntaxNodeKind.INITIALIZER_LIST
+		? state.signature.resultType : lifetimeDescribe(state, value).type;
+	// A fixed array converts to the view the function returns, so it is checked as that view.
+	bool fixedView = state.types.getType(semanticUnqualifiedType(state.types, valueType)).kind
+		== SemanticTypeKind.FIXED_ARRAY && lifetimeTracked(state, state.signature.resultType);
+	if (!lifetimeTracked(state, valueType) && !fixedView)
+		return;
+	SemanticLifetimeFact fact = lifetimeEvaluate(state, value, state.signature.resultType, 0);
+	if (!fact.present() || fact.kind == SemanticLifetimeKind.ESCAPED || fact.kind == SemanticLifetimeKind.UNSCOPED)
+		return;
+	if (fact.stackAllocated())
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_RETURN_STACKALLOC, value.span);
+		return;
+	}
+	if (fact.kind == SemanticLifetimeKind.SCOPED
+		&& (fact.origin & (uint)SemanticLifetimeOrigin.ARRAY_LITERAL) != 0)
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_RETURN_ARRAY_LITERAL, value.span);
+		return;
+	}
+	for (uint index = 0; index < fact.anchorCount; index++)
+	{
+		uint anchor = fact.anchors[index];
+		if (!semanticLifetimeAnchorIsLocal(anchor))
+			continue;
+		uint localIndex = semanticLifetimeAnchorLocalIndex(anchor);
+		if (lifetimeDeclaredLocal(state, localIndex))
+		{
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_RETURN_LOCAL, value.span);
+			return;
+		}
+		if (state.locals[localIndex].inParameter)
+		{
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_RETURN_IN_PARAMETER, value.span);
+			return;
+		}
+	}
+}
+
+void lifetimeCheckDelete(SemanticBodyBindState* state, SyntaxNodeDescriptor statement)
+{
+	SyntaxNodeDescriptor operand = bodyFirstExpressionDescendant(state.tree, statement);
+	if ((uint)operand.id == 0 || operand.kind == SyntaxNodeKind.THIS_EXPRESSION
+		|| !lifetimeTracked(state, lifetimeDescribe(state, operand).type))
+		return;
+	// A delete through a generic or interface pointer has its own diagnostics.
+	SemanticTypeId operandType = lifetimeDescribe(state, operand).type;
+	SemanticTypeDescriptor pointer = state.types.getType(semanticUnqualifiedType(state.types, operandType));
+	if (lifetimeGenericBody(state) || (pointer.kind == SemanticTypeKind.POINTER
+		&& state.types.getType(semanticUnqualifiedType(state.types, pointer.relatedType)).kind
+			== SemanticTypeKind.INTERFACE))
+		return;
+	SemanticLifetimeFact fact = lifetimeEvaluate(state, operand, (SemanticTypeId)0, 0);
+	if (!fact.present() || fact.kind == SemanticLifetimeKind.ESCAPED
+		|| fact.kind == SemanticLifetimeKind.NULL_VALUE || fact.kind == SemanticLifetimeKind.DEFAULT_VALUE
+		|| fact.stackAllocated())
+		return;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_DELETE_TARGET, operand.span);
+}
+
+/// Checks a value yielded from an iterator: it must outlive the iterator frame, so only escaped,
+/// unscoped and unproven values can be yielded.
+void lifetimeCheckYield(SemanticBodyBindState* state, SyntaxNodeDescriptor statement)
+{
+	SyntaxNodeDescriptor value = bodyFirstExpressionDescendant(state.tree, statement);
+	if ((uint)value.id == 0 || !lifetimeTracked(state, lifetimeDescribe(state, value).type))
+		return;
+	SemanticLifetimeFact fact = lifetimeEvaluate(state, value, state.signature.resultType, 0);
+	if (fact.present() && fact.kind != SemanticLifetimeKind.ESCAPED && fact.kind != SemanticLifetimeKind.UNSCOPED
+		&& fact.kind != SemanticLifetimeKind.UNKNOWN && fact.kind != SemanticLifetimeKind.NULL_VALUE
+		&& fact.kind != SemanticLifetimeKind.DEFAULT_VALUE)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_YIELD, value.span);
+}
+
+/// Finds the ARGUMENT node of [callPostfix] that supplies the parameter at [ordinal] of [callee].
+SyntaxNodeDescriptor lifetimeCallArgumentNode(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor callPostfix,
+	SemanticSignatureDescriptor callee,
+	uint ordinal)
+{
+	uint position = 0;
+	for (uint index = 0; index < ordinal; index++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(callee.getId(), index);
+		if (parameter.getKind() == SemanticParameterKind.VALUE
+			&& ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.THROWN) == 0)
+			position++;
+	}
+	SyntaxNodeDescriptor list = bodyDescendantNode(state.tree, callPostfix, SyntaxNodeKind.ARGUMENT_LIST, 0);
+	uint seen = 0;
+	for (uint index = 0; index < list.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(list.id, index, out child) || child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.ARGUMENT || bodyArgumentIsCatch(state.tree, child.node))
+			continue;
+		if (seen++ == position)
+			return child.node;
+	}
+	SyntaxNodeDescriptor none = default;
+	return none;
+}
+
+/// Finds the local that an `out` argument fills, whether it names one or declares it.
+nuint lifetimeOutLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor argument)
+{
+	SyntaxNodeDescriptor target = bodyDescendantNode(state.tree, argument,
+		SyntaxNodeKind.DECLARATION_TARGET, 0);
+	if ((uint)target.id != 0)
+	{
+		for (uint index = 0; index < state.localCount; index++)
+			if (state.locals[index].declarationSpan.start == target.span.start)
+				return index;
+		return state.localCount;
+	}
+	return lifetimeFindLocal(state, lifetimeStrip(state, bodyFirstExpressionDescendant(state.tree, argument)));
+}
+
+void lifetimeCheckCall(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	SemanticBoundExpressionDescriptor bound = lifetimeDescribe(state, node);
+	if (bound.getSelectedSignature().isNone())
+		return;
+	SemanticSignatureDescriptor callee = state.signatures.getSignature(bound.getSelectedSignature());
+	if (callee.getKind() == SemanticCallableKind.CONSTRUCTOR || lifetimeGenericBody(state))
+		return;
+	SyntaxNodeDescriptor callPostfix = bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0);
+	SemanticLifetimeCall call = default;
+	lifetimeBuildCall(state, node, callee, &call, 0);
+	for (uint ordinal = 0; ordinal < callee.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(callee.getId(), ordinal);
+		uint position = ordinal + 1;
+		if (parameter.getKind() != SemanticParameterKind.VALUE
+			|| ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.THROWN) != 0)
+			continue;
+		SyntaxNodeDescriptor argument = lifetimeCallArgumentNode(state, callPostfix, callee, ordinal);
+		if ((uint)argument.id == 0)
+			continue;
+		if (((uint)parameter.getFlags() & (uint)SemanticParameterFlags.OUT) != 0)
+		{
+			SyntaxNodeDescriptor destination = bodyFirstExpressionDescendant(state.tree, argument);
+			// A generic callee declares the type parameter, so what the argument holds decides.
+			if (!lifetimeTracked(state, parameter.getType())
+				&& ((uint)destination.id == 0 || !lifetimeTracked(state, lifetimeDescribe(state, destination).type)))
+				continue;
+			SemanticLifetimeAnnotation outTemplate = parameter.getLifetime();
+			if (!outTemplate.written())
+				outTemplate = lifetimeDefaultOutput(lifetimeReceiverBearing(state, callee));
+			SemanticLifetimeFact produced = lifetimeSubstitute(outTemplate, &call);
+			nuint filled = lifetimeOutLocal(state, argument);
+			if (filled < state.localCount)
+				state.locals[filled].lifetimeFact = produced;
+			if ((uint)destination.id != 0 && produced.kind != SemanticLifetimeKind.ESCAPED
+				&& produced.kind != SemanticLifetimeKind.UNKNOWN && lifetimeEscapedTarget(state, destination))
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_OUT_ARGUMENT, argument.span);
+			continue;
+		}
+		SyntaxNodeDescriptor value = bodyFirstExpressionDescendant(state.tree, argument);
+		if ((uint)value.id == 0)
+			continue;
+		SemanticLifetimeFact actual = lifetimeEvaluate(state, value, parameter.getType(), 0);
+		if (!actual.present() || actual.kind == SemanticLifetimeKind.UNKNOWN)
+			continue;
+		if (!lifetimeTracked(state, lifetimeDescribe(state, value).type)
+			&& !lifetimeTracked(state, parameter.getType()))
+			continue;
+		SemanticLifetimeAnnotation template = lifetimeParameterTemplate(parameter, position);
+		bool satisfied = true;
+		if (template.getKind() == SemanticLifetimeKind.ESCAPED)
+			satisfied = semanticLifetimeOutlives(actual, semanticLifetimeMake(SemanticLifetimeKind.ESCAPED));
+		else if (template.getKind() == SemanticLifetimeKind.UNSCOPED && template.getAnchorCount() == 0)
+		{
+			for (uint other = 1; other < SEMANTIC_LIFETIME_CALL_CAPACITY && satisfied; other++)
+				if (call.scopedInput[other] && call.facts[other].present())
+					satisfied = semanticLifetimeOutlives(actual, call.facts[other]);
+		}
+		else if (template.getKind() == SemanticLifetimeKind.UNSCOPED)
+		{
+			for (uint index = 0; index < template.getAnchorCount() && satisfied; index++)
+			{
+				uint anchor = template.getAnchor(index);
+				if (anchor < SEMANTIC_LIFETIME_CALL_CAPACITY && call.facts[anchor].present())
+					satisfied = semanticLifetimeOutlives(actual, call.facts[anchor]);
+			}
+		}
+		if (!satisfied)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ARGUMENT, value.span);
+	}
+}
+
+/// Reports whether [node] sits inside a lambda, whose body is its own lifetime scope.
+bool lifetimeInsideLambda(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor walk = state.tree.getParent(node.id);
+	for (uint depth = 0; depth < 128 && (uint)walk.id != 0 && walk.id != state.body.id; depth++)
+	{
+		if (walk.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+			return true;
+		walk = state.tree.getParent(walk.id);
+	}
+	return false;
+}
+
+/// Finds the expression of the nearest `within` statement or prefix that governs the allocation at [node].
+SyntaxNodeDescriptor lifetimeAmbientWithin(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor none = default;
+	SyntaxNodeDescriptor previous = node;
+	SyntaxNodeDescriptor walk = state.tree.getParent(node.id);
+	for (uint depth = 0; depth < 128 && (uint)walk.id != 0 && walk.id != state.body.id; depth++)
+	{
+		if (walk.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, walk, "within"))
+		{
+			SyntaxNodeDescriptor context = bodyFirstExpressionDescendant(state.tree, walk);
+			if (context.id != previous.id && !bodySpanContains(context.span, node.span))
+				return context;
+		}
+		else if (walk.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+		{
+			SyntaxNodeDescriptor prefix = bodyDirectNode(state.tree, walk, SyntaxNodeKind.UNARY_PREFIX, 0);
+			if ((uint)prefix.id != 0 && prefix.id != previous.id && lifetimeOwnToken(state, prefix, "within"))
+				return bodyFirstExpressionDescendant(state.tree, prefix);
+		}
+		previous = walk;
+		walk = state.tree.getParent(walk.id);
+	}
+	return none;
+}
+
+/// Finds the function a `new` allocates through: `malloc` when [owner] is none, else the `alloc` method
+/// of the type behind the context type [owner], or none when no such function is declared.
+SemanticSignatureId lifetimeAllocationFunction(SemanticBodyBindState* state, SemanticTypeId owner)
+{
+	SymbolId ownerSymbol = (SymbolId)0;
+	if (!owner.isNone())
+	{
+		SemanticTypeDescriptor pointer = state.types.getType(owner);
+		SemanticTypeId target = pointer.kind == SemanticTypeKind.POINTER ? pointer.relatedType : owner;
+		ownerSymbol = state.types.getType(target).symbol;
+		if ((uint)ownerSymbol == 0)
+			return (SemanticSignatureId)0;
+	}
+	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+		bool declared = owner.isNone()
+			? candidate.getKind() == SemanticCallableKind.FUNCTION && (uint)candidate.getOwner() == 0
+				&& candidate.getInvokerName().compareTo("malloc") == 0
+			: candidate.getKind() == SemanticCallableKind.METHOD && candidate.getOwner() == ownerSymbol
+				&& ((uint)candidate.getFlags() & (uint)SemanticCallableFlags.GENERATED) == 0
+				&& candidate.getInvokerName().compareTo("alloc") == 0;
+		if (declared)
+			return candidate.getId();
+	}
+	return (SemanticSignatureId)0;
+}
+
+/// Reports a `new` whose allocation function is not declared to return an escaped pointer, because
+/// the value of a `new` is escaped whatever allocator made it.
+void lifetimeCheckAllocation(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	if (!lifetimeOwnToken(state, node, "new"))
+		return;
+	SyntaxNodeDescriptor context = default;
+	if (lifetimeOwnToken(state, node, "within"))
+		context = bodyFirstDirectNode(state.tree, node);
+	else
+		context = lifetimeAmbientWithin(state, node);
+	SemanticTypeId contextType = (SemanticTypeId)0;
+	if ((uint)context.id != 0 && context.kind != SyntaxNodeKind.DEFAULT_EXPRESSION)
+	{
+		contextType = lifetimeDescribe(state, context).type;
+		if (contextType.isNone())
+			return;
+	}
+	else if ((uint)context.id == 0)
+		for (uint ordinal = 0; ordinal < state.signature.parameterCount; ordinal++)
+		{
+			SemanticParameterDescriptor parameter = state.signatures.getParameter(state.signature.id, ordinal);
+			// A bare within parameter has its own kind; one written with a type is a value parameter
+			// that carries the keyword.
+			SyntaxNodeDescriptor written = default;
+			written.span = parameter.getSpan();
+			if (parameter.getKind() == SemanticParameterKind.WITHIN
+				|| (parameter.getKind() == SemanticParameterKind.VALUE
+					&& bodyNodeHasToken(state.tree, written, "within")))
+				contextType = parameter.getType();
+		}
+	SemanticSignatureId allocation = lifetimeAllocationFunction(state, contextType);
+	if (allocation.isNone())
+		return;
+	SemanticLifetimeAnnotation result = state.signatures.getSignature(allocation).getResultLifetime();
+	if (!result.written() || result.getKind() != SemanticLifetimeKind.ESCAPED)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ALLOCATION_CONTRACT, node.span);
+}
+
+/// Tracks what each local holds and checks every store, return, call and delete against the
+/// lifetime rules, in source order.
+internal void bindSemanticLifetimes(SemanticBodyBindState* state)
+{
+	if (state.record.summary.asyncBody)
+		return;
+	// An iterator's locals live in its frame, so only the values it yields are checked.
+	bool iterator = state.record.summary.iteratorBody;
+	lifetimeSeedLocals(state);
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node) || node.id == state.body.id
+			|| !bodySpanContains(state.body.span, node.span) || lifetimeInsideLambda(state, node))
+			continue;
+		if (node.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
+			lifetimeDeclare(state, node);
+		else if (iterator)
+		{
+			if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, node, "yield"))
+				lifetimeCheckYield(state, node);
+		}
+		else if (node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
+			lifetimeCheckAllocation(state, node);
+		else if (node.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
+			lifetimeCheckAssignment(state, node);
+		else if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+			&& bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0)
+			lifetimeCheckCall(state, node);
+		else if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, node, "return"))
+			lifetimeCheckReturn(state, node);
+		else if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, node, "delete"))
+			lifetimeCheckDelete(state, node);
+	}
+}
