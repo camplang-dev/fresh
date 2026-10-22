@@ -492,7 +492,7 @@ Sources: [S03] in full; [S12] — Conversion Policy Tables. Each entry tests the
 - [x] **10-2-04-voidIsNotFunctionFence** (E, PASSING) — A data pointer fence is not a portable function-pointer carrier.
 - [x] **10-2-05-fnFenceErasesSignature** (O, PASSING) — fn* erases and recovers concrete signature/newtype/callspec facts; invoke only a correctly recovered actual signature.
 - [x] **10-2-06-rawFnNotCallable** (E, PASSING) — fn* cannot be invoked until recovered to a concrete fn type.
-- [ ] **10-2-07-fnFenceKeepsDomain** (E) — Signature erasure does not bypass target-defined function-pointer domain restrictions.
+- [x] **10-2-07-fnFenceKeepsDomain** (O, PASSING) — Signature erasure does not bypass target-defined function-pointer domain restrictions. Exercised with the compiler-defined `_targettype` domain, which exists on every target; no golden depends on `_near`, `_far` or another platform-specific specifier.
 - [x] **10-2-08-naturalPointerRoundTrip** (O, PASSING) — Explicit nint/nuint erasure and recovery preserve data-pointer bits on the selected target.
 - [x] **10-2-09-naturalCarrierErasesQualifiers** (O, PASSING) — Recovery uses written qualifiers/lifetime after scalar erasure without an extra unsafe marker solely for them.
 - [x] **10-2-10-functionNaturalCarrierRejected** (E, PASSING) — Function pointers do not gain portable nint/nuint conversion.
