@@ -470,13 +470,13 @@ Sources: [S03] in full; [S12] — Conversion Policy Tables. Each entry tests the
 - [x] **10-1-01-implicitConversion** (O, PASSING) — An ordinary permitted assignment/call conversion preserves the value without a cast.
 - [x] **10-1-02-explicitConversionRequired** (E, PASSING) — A documented explicit-only conversion is rejected when the cast is omitted. Ticket 93c2: `long` to `int` narrowing without a cast reports `SEMANTIC_INVALID_CONVERSION` in a declaration, an assignment, a return, an expression body and an argument, and a representation generic `T: nint` needs a cast from `T` to `int` at a return and an argument and from `int` to `T` at a return; the errors in non-entry functions are reported (they were dropped). The bootstrap reports the same eight conversions. An expression body (`int narrowExpression(long wide) => wide;`) is checked against the result type like a return (beta used to skip it).
 - [x] **10-1-03-explicitConversionAccepted** (O, PASSING) — The matching ordinary cast crosses that boundary correctly.
-- [ ] **10-1-04-unsafeConversionRequired** (E) — A directly related protected-contract change cannot use only an ordinary cast.
-- [ ] **10-1-05-unsafeConversionAccepted** (O) — Explicit unsafe syntax permits the documented related conversion on valid storage.
-- [ ] **10-1-06-rawFenceRequired** (E) — An unrelated pointer-family conversion is rejected even with a direct unsafe cast where a fence is required.
-- [ ] **10-1-07-rawFenceRecovery** (O) — Matching-depth raw erasure and recovery permit the documented reinterpretation.
-- [ ] **10-1-08-reconstructionRequired** (E) — A whole-value cast cannot change a multi-component shape.
-- [ ] **10-1-09-expandedReconstruction** (O) — Explicitly rebuilding the documented components preserves target and context/payload.
-- [ ] **10-1-10-forbiddenTargetConversion** (E) — Neither unsafe syntax nor an inadequate raw fence bypasses a target-forbidden conversion.
+- [x] **10-1-04-unsafeConversionRequired** (E, PASSING) — A directly related protected-contract change cannot use only an ordinary cast.
+- [x] **10-1-05-unsafeConversionAccepted** (O, PASSING) — Explicit unsafe syntax permits the documented related conversion on valid storage.
+- [x] **10-1-06-rawFenceRequired** (E, PASSING) — An unrelated pointer-family conversion is rejected even with a direct unsafe cast where a fence is required.
+- [x] **10-1-07-rawFenceRecovery** (O, PASSING) — Matching-depth raw erasure and recovery permit the documented reinterpretation.
+- [x] **10-1-08-reconstructionRequired** (E, PASSING) — A whole-value cast cannot change a multi-component shape.
+- [x] **10-1-09-expandedReconstruction** (O, PASSING) — Explicitly rebuilding the documented components preserves target and context/payload.
+- [x] **10-1-10-forbiddenTargetConversion** (E, PASSING) — Neither unsafe syntax nor an inadequate raw fence bypasses a target-forbidden conversion.
 - [x] **10-1-11-conversionNoTypeRewrite** (E, PASSING) — A direct carrier conversion does not tunnel through arrays, optionals, callable parameters, or constructed generic arguments, and an integer carrier does not convert to or from its carried type behind a pointer, array or generic argument. Activated for BETA-016 Phase 1; its callable-mismatch hints still describe the trailing-`out` rule and are re-blessed in Phase 3.
 - [ ] **10-1-12-unnecessaryUnsafeWarning** (W) — An accepted ordinary explicit conversion retains the documented unnecessary-unsafe warning where applicable.
 - [x] **10-1-13-integerCarrierConversionView** (O, PASSING) — A top-level carrier converts, selects overloads and receives methods as the `V` it carries (conversion view, proposal 025 §7), widens and narrows as `V`, and converts as its stored integer under an explicit cast, including a pointer cast to `long*`. Addition for BETA-016 Phase 1; no existing golden covers carriers in the conversion view.
