@@ -589,7 +589,7 @@ Sources: [S05] in full; [S03] — lifetime erasure; [S06] — Generic Boundaries
 - [x] **12-1-31-lifetimeCastAnchors** (E, PASSING) — A lifetime cast names a local variable or `this` as its anchor, and an `unscoped` cast needs one. Annotations on local variable types are covered by 12-1-34.
 - [x] **12-1-32-resultOwnMemoryLifetime** (E, PASSING) — A result that points into the receiver's own memory or a pointer parameter's memory must say `scoped(...)`; the default result means data the owner retains.
 - [x] **12-1-33-retentionAnnotationLifetime** (E, PASSING) — `unscoped(destination)` on an input, a receiver or an out value decides which inputs a destination may keep, including element stores, method receivers, default out values and fields of out struct parameters.
-- [x] **12-1-34-localLifetimeAnnotation** (E, PASSING) — A local variable's lifetime is inferred, so `scoped`, `escaped` and `unscoped(...)` are rejected on the type of a local, an `auto` local and a `for` initializer; a lifetime cast on the value is the explicit proof. Annotated `foreach` variables are currently accepted by both compilers and are not covered pending an owner ruling.
+- [x] **12-1-34-localLifetimeAnnotation** (E, PASSING) — A local variable's lifetime is inferred, so `scoped`, `escaped` and `unscoped(...)` are rejected on the type of a local, an `auto` local, a `for` initializer, a `foreach` variable, an `out` declaration and both `catch` declarations (BUG-362); a lifetime cast on the value is the explicit proof.
 
 ## 13. Generics, capabilities, and materialized results — `13-generics/`
 
