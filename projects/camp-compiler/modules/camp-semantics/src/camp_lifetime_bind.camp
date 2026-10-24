@@ -998,7 +998,12 @@ void lifetimeDeclare(SemanticBodyBindState* state, SyntaxNodeDescriptor declarat
 			fact.anchorCount = 0;
 			fact.addAnchor(anchor);
 		}
-		if (fact.present())
+		uint owner = 0;
+		if ((uint)initializer.id != 0 && lifetimePointsIntoOwn(state, initializer, 0, out owner)
+			&& owner != SEMANTIC_CONSTOF_THIS_ANCHOR)
+			value = semanticLifetimeMake(SemanticLifetimeKind.SCOPED, (uint)SemanticLifetimeOrigin.OWN_MEMORY,
+				lifetimeOwnerFactAnchor(state, owner));
+		else if (fact.present())
 			value = fact;
 		else if (lifetimeEscapedByType(state, local.type))
 			value = semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
@@ -1160,7 +1165,240 @@ void lifetimeCheckAssignment(SemanticBodyBindState* state, SyntaxNodeDescriptor 
 		else if (lifetimeOuterLocalTarget(state, left, fact))
 			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ANCHORED_STORAGE, right.span);
 	}
+	uint owner = 0;
+	if (lifetimeFindLocal(state, lifetimeStrip(state, left)) < state.localCount && lifetimeTracked(state, valueType)
+		&& lifetimePointsIntoOwn(state, right, 0, out owner) && owner != SEMANTIC_CONSTOF_THIS_ANCHOR)
+		fact = semanticLifetimeMake(SemanticLifetimeKind.SCOPED, (uint)SemanticLifetimeOrigin.OWN_MEMORY,
+			lifetimeOwnerFactAnchor(state, owner));
 	lifetimeRecordAssignment(state, left, fact);
+}
+
+/// Reports whether [type], with its qualifiers removed, is of [kind].
+bool lifetimeTypeIs(SemanticBodyBindState* state, SemanticTypeId type, SemanticTypeKind kind) =>
+	!type.isNone() && state.types.getType(semanticUnqualifiedType(state.types, type)).kind == kind;
+
+/// Reports whether the local at [index] is the receiver or a pointer parameter whose pointee a result
+/// could point into, and names it by its signature anchor: `SEMANTIC_CONSTOF_THIS_ANCHOR` or the
+/// parameter's position.
+bool lifetimeOwnerLocal(SemanticBodyBindState* state, uint index, out uint owner)
+{
+	owner = 0;
+	SemanticLocalRecord* local = &state.locals[index];
+	if (local.scopeEnd != uint.MAX || local.inParameter || local.classtypeShaped
+		|| !lifetimeTypeIs(state, local.type, SemanticTypeKind.POINTER)
+		|| lifetimeEscapedPointer(state, local.type))
+		return false;
+	if (bodyTextEquals(local.name(), "this"))
+	{
+		owner = SEMANTIC_CONSTOF_THIS_ANCHOR;
+		return true;
+	}
+	if (local.parameterOrdinal == 0
+		|| state.signatures.getParameter(state.signature.id, local.parameterOrdinal - 1).getLifetime().written())
+		return false;
+	owner = local.parameterOrdinal;
+	return true;
+}
+
+/// Reports whether [pointer] points at a class or at a struct that can retain pointers, whose own
+/// memory a result must then be told apart from what it retains.
+bool lifetimeRetainingPointee(SemanticBodyBindState* state, SemanticTypeId pointer)
+{
+	SemanticTypeId pointee = state.types.getType(semanticUnqualifiedType(state.types, pointer)).relatedType;
+	return lifetimeTypeIs(state, pointee, SemanticTypeKind.CLASS)
+		|| lifetimeTypeIs(state, pointee, SemanticTypeKind.GENERIC_INSTANCE)
+		|| lifetimeTypeIs(state, pointee, SemanticTypeKind.STRUCT) && lifetimeTracked(state, pointee);
+}
+
+/// The fact anchor of the receiver or parameter that [owner] names.
+uint lifetimeOwnerFactAnchor(SemanticBodyBindState* state, uint owner)
+{
+	if (owner == SEMANTIC_CONSTOF_THIS_ANCHOR)
+		return SEMANTIC_LIFETIME_THIS;
+	for (uint index = 0; index < state.localCount; index++)
+		if (state.locals[index].scopeEnd == uint.MAX && state.locals[index].parameterOrdinal == owner)
+			return semanticLifetimeLocalAnchor(index);
+	return 0;
+}
+
+/// Reports whether the receiver of the running method owns memory a result could point into, and
+/// names it by its signature anchor. An implicit receiver has no local, and an escaped class's
+/// receiver is escaped.
+bool lifetimeRunningReceiver(SemanticBodyBindState* state, uint position, out uint owner)
+{
+	owner = 0;
+	nuint receiver = expressionFindLocal(state.locals[..state.localCount], "this", position);
+	if (receiver < state.localCount)
+		return lifetimeOwnerLocal(state, (uint)receiver, out owner);
+	SemanticTypeId ownerType = state.types.findBySymbol(state.signature.owner);
+	if (ownerType.isNone() || state.types.isEscapedType(ownerType)
+		|| ((uint)state.signature.getFlags() & (uint)SemanticCallableFlags.STATIC) != 0)
+		return false;
+	owner = SEMANTIC_CONSTOF_THIS_ANCHOR;
+	return true;
+}
+
+/// Reports whether the name expression [node] reads a pointer to a pointer parameter's memory: the
+/// parameter itself, or a local that copied it. A local that copied the receiver is not followed.
+bool lifetimeNamePointsIntoOwn(SemanticBodyBindState* state, SyntaxNodeDescriptor node, bool viaBase, out uint owner)
+{
+	owner = 0;
+	nuint found = lifetimeFindLocal(state, node);
+	if (found >= state.localCount)
+		return false;
+	SemanticLocalRecord* local = &state.locals[found];
+	if (local.scopeEnd == uint.MAX)
+		return lifetimeOwnerLocal(state, (uint)found, out owner)
+			&& (viaBase || lifetimeRetainingPointee(state, local.type));
+	SemanticLifetimeFact fact = local.lifetimeFact;
+	if (fact.kind != SemanticLifetimeKind.SCOPED || (fact.origin & (uint)SemanticLifetimeOrigin.OWN_MEMORY) == 0
+		|| fact.anchorCount != 1)
+		return false;
+	return semanticLifetimeAnchorIsLocal(fact.anchors[0])
+		&& lifetimeOwnerLocal(state, semanticLifetimeAnchorLocalIndex(fact.anchors[0]), out owner);
+}
+
+/// Reports whether [expression] names storage that lives inside the receiver's or a pointer
+/// parameter's memory: a field of it, or an element of such an array, reached through inline
+/// fields only.
+bool lifetimeInsideOwn(SemanticBodyBindState* state, SyntaxNodeDescriptor expression, uint depth, out uint owner)
+{
+	owner = 0;
+	if ((uint)expression.id == 0 || depth > 16)
+		return false;
+	SyntaxNodeDescriptor node = lifetimeStrip(state, expression);
+	if (node.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0
+		|| bodyDirectNode(state.tree, node, SyntaxNodeKind.POSTFIX_OPERATOR, 0).id != (SyntaxId)0)
+		return false;
+	SyntaxNodeDescriptor primary = bodyFirstDirectNode(state.tree, node);
+	SemanticTypeId baseType = lifetimeDescribe(state, primary).type;
+	if (bodyDirectNode(state.tree, node, SyntaxNodeKind.MEMBER_POSTFIX, 0).id != (SyntaxId)0)
+	{
+		bool found = false;
+		SemanticFieldDescriptor field = lifetimeFindField(state, node, primary, out found);
+		if (!found || field.isStaticMember())
+			return false;
+		if (lifetimeTypeIs(state, baseType, SemanticTypeKind.POINTER))
+			return lifetimePointsIntoOwn(state, primary, depth + 1, out owner, true);
+		return lifetimeInsideOwn(state, primary, depth + 1, out owner);
+	}
+	SyntaxNodeDescriptor index = bodyDirectNode(state.tree, node, SyntaxNodeKind.INDEX_POSTFIX, 0);
+	if ((uint)index.id == 0
+		|| bodyDescendantNode(state.tree, index, SyntaxNodeKind.RANGE_EXPRESSION, 0).id != (SyntaxId)0)
+		return false;
+	if (lifetimeTypeIs(state, baseType, SemanticTypeKind.FIXED_ARRAY))
+		return lifetimeInsideOwn(state, primary, depth + 1, out owner);
+	return lifetimePointsIntoOwn(state, primary, depth + 1, out owner, true);
+}
+
+/// Reports whether a call with a `scoped(...)` result takes it from memory inside the receiver or a
+/// pointer parameter, because the receiver or argument the result is tied to lives there.
+bool lifetimeCallPointsIntoOwn(SemanticBodyBindState* state, SyntaxNodeDescriptor node, uint depth, out uint owner)
+{
+	owner = 0;
+	SemanticBoundExpressionDescriptor bound = lifetimeDescribe(state, node);
+	if (bound.getSelectedSignature().isNone())
+		return false;
+	SemanticSignatureDescriptor callee = state.signatures.getSignature(bound.getSelectedSignature());
+	SemanticLifetimeAnnotation template = callee.getResultLifetime();
+	if (callee.getKind() == SemanticCallableKind.CONSTRUCTOR || !template.written()
+		|| template.getKind() != SemanticLifetimeKind.SCOPED)
+		return false;
+	SyntaxNodeDescriptor callPostfix = bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0);
+	for (uint index = 0; index < template.getAnchorCount(); index++)
+	{
+		uint anchor = template.getAnchor(index);
+		if (anchor == SEMANTIC_CONSTOF_THIS_ANCHOR)
+		{
+			SyntaxNodeDescriptor receiver = lifetimeCallReceiver(state, node);
+			if ((uint)receiver.id == 0)
+			{
+				// A method called by name inside a method acts on the running receiver.
+				if (lifetimeReceiverBearing(state, callee) && lifetimeRunningReceiver(state, node.span.start, out owner))
+					return true;
+				continue;
+			}
+			if (lifetimeTypeIs(state, lifetimeDescribe(state, receiver).type, SemanticTypeKind.POINTER)
+				? lifetimePointsIntoOwn(state, receiver, depth + 1, out owner, true)
+				: lifetimeInsideOwn(state, receiver, depth + 1, out owner))
+				return true;
+			continue;
+		}
+		if (anchor == 0 || anchor >= SEMANTIC_LIFETIME_CALL_CAPACITY || anchor > callee.getParameterCount())
+			continue;
+		SyntaxNodeDescriptor argument = semanticConstofCallArgument(state, callPostfix, callee, anchor - 1);
+		if ((uint)argument.id != 0 && lifetimePointsIntoOwn(state, argument, depth + 1, out owner))
+			return true;
+	}
+	return false;
+}
+
+/// Reports whether the value of [expression] points into memory inside the receiver or a pointer
+/// parameter: the receiver or parameter itself, the address of one of its fields, a slice of its
+/// inline fixed storage, or a `scoped(...)` result taken from them. Data they retain does not
+/// count. [owner] names the receiver or parameter by its signature anchor.
+bool lifetimePointsIntoOwn(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	uint depth,
+	out uint owner,
+	bool viaBase = false)
+{
+	owner = 0;
+	if ((uint)expression.id == 0 || depth > 16)
+		return false;
+	SyntaxNodeDescriptor node = lifetimeStrip(state, expression);
+	SyntaxNodeKind kind = node.kind;
+	if (kind == SyntaxNodeKind.THIS_EXPRESSION)
+	{
+		return lifetimeRunningReceiver(state, node.span.start, out owner);
+	}
+	if (kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+		return lifetimeNamePointsIntoOwn(state, node, viaBase, out owner);
+	if (kind == SyntaxNodeKind.CAST_EXPRESSION)
+		return lifetimePointsIntoOwn(state, expressionLastChildExpression(state.tree, node), depth + 1, out owner, viaBase);
+	if (kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+		return lifetimePointsIntoOwn(state, expressionNthChildExpression(state.tree, node, 1), depth + 1, out owner, viaBase)
+			|| lifetimePointsIntoOwn(state, expressionNthChildExpression(state.tree, node, 2), depth + 1, out owner, viaBase);
+	if (kind == SyntaxNodeKind.UNARY_EXPRESSION)
+		return expressionHasUnaryPrefix(state.tree, node, "&")
+			&& lifetimeInsideOwn(state, expressionLastChildExpression(state.tree, node), depth + 1, out owner);
+	if (kind != SyntaxNodeKind.POSTFIX_EXPRESSION)
+		return false;
+	if (bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0)
+		return lifetimeCallPointsIntoOwn(state, node, depth, out owner);
+	if (bodyDirectNode(state.tree, node, SyntaxNodeKind.POSTFIX_OPERATOR, 0).id != (SyntaxId)0)
+		return false;
+	SyntaxNodeDescriptor primary = bodyFirstDirectNode(state.tree, node);
+	if (bodyDirectNode(state.tree, node, SyntaxNodeKind.MEMBER_POSTFIX, 0).id != (SyntaxId)0)
+	{
+		// A fixed inline field is storage of its container, so a view of it is the container's memory.
+		bool found = false;
+		SemanticFieldDescriptor field = lifetimeFindField(state, node, primary, out found);
+		return found && lifetimeTypeIs(state, field.getType(), SemanticTypeKind.FIXED_ARRAY)
+			&& lifetimeInsideOwn(state, node, depth + 1, out owner);
+	}
+	SyntaxNodeDescriptor index = bodyDirectNode(state.tree, node, SyntaxNodeKind.INDEX_POSTFIX, 0);
+	if ((uint)index.id == 0
+		|| bodyDescendantNode(state.tree, index, SyntaxNodeKind.RANGE_EXPRESSION, 0).id == (SyntaxId)0)
+		return false;
+	// A slice keeps the memory its source views.
+	return lifetimeTypeIs(state, lifetimeDescribe(state, primary).type, SemanticTypeKind.FIXED_ARRAY)
+		? lifetimeInsideOwn(state, primary, depth + 1, out owner)
+		: lifetimePointsIntoOwn(state, primary, depth + 1, out owner, true);
+}
+
+/// Reports whether the written result lifetime is `scoped(...)` naming [owner].
+bool lifetimeResultNamesOwner(SemanticBodyBindState* state, uint owner)
+{
+	SemanticLifetimeAnnotation written = state.signature.resultLifetime;
+	if (!written.written() || written.getKind() != SemanticLifetimeKind.SCOPED)
+		return false;
+	for (uint index = 0; index < written.getAnchorCount(); index++)
+		if (written.getAnchor(index) == owner)
+			return true;
+	return false;
 }
 
 void lifetimeCheckReturn(SemanticBodyBindState* state, SyntaxNodeDescriptor statement)
@@ -1178,6 +1416,19 @@ void lifetimeCheckReturn(SemanticBodyBindState* state, SyntaxNodeDescriptor stat
 			lifetimeEvaluate(state, value, state.signature.resultType, 0));
 	if (!lifetimeTracked(state, valueType) && !fixedView)
 		return;
+	uint owner = 0;
+	// A result written `this` or `classtype*` names the receiver itself and keeps its lifetime.
+	uint namedReceiver = (uint)SemanticCallableFlags.RETURNS_THIS | (uint)SemanticCallableFlags.RETURNS_CLASSTYPE;
+	if (((uint)state.signature.getFlags() & namedReceiver) == 0
+		&& lifetimeTracked(state, state.signature.resultType) && !lifetimeEscapedByType(state, state.signature.resultType)
+		&& lifetimePointsIntoOwn(state, value, 0, out owner) && !lifetimeResultNamesOwner(state, owner))
+	{
+		SemanticBodyDiagnosticCode memoryCode = SemanticBodyDiagnosticCode.LIFETIME_RESULT_PARAMETER_MEMORY;
+		if (owner == SEMANTIC_CONSTOF_THIS_ANCHOR)
+			memoryCode = SemanticBodyDiagnosticCode.LIFETIME_RESULT_RECEIVER_MEMORY;
+		reportBodyDiagnostic(state, memoryCode, value.span);
+		return;
+	}
 	SemanticLifetimeFact fact = lifetimeEvaluate(state, value, state.signature.resultType, 0);
 	if (state.signature.resultLifetime.getKind() == SemanticLifetimeKind.ESCAPED
 		&& lifetimeIsDelegate(state, state.signature.resultType) && fact.present()
@@ -1704,4 +1955,7 @@ internal void bindSemanticLifetimes(SemanticBodyBindState* state)
 		else if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, node, "delete"))
 			lifetimeCheckDelete(state, node);
 	}
+	// An expression body returns its expression, so it is checked as a return.
+	if (!iterator && state.body.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY)
+		lifetimeCheckReturn(state, state.body);
 }
