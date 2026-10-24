@@ -234,13 +234,31 @@ SemanticLifetimeFact lifetimeName(SemanticBodyBindState* state, SyntaxNodeDescri
 	return none;
 }
 
+/// Reads the lifetime a cast writes: a lifetime-only cast `(escaped)` or `(unscoped(owner))` holds the
+/// declarator itself, and a cast to a type holds it inside the type.
+SemanticWrittenLifetime lifetimeCastWritten(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	SemanticWrittenLifetime written = default;
+	SyntaxNodeDescriptor declarator = bodyDirectNode(state.tree, node, SyntaxNodeKind.TYPE_DECLARATOR, 0);
+	if ((uint)declarator.id != 0)
+	{
+		written.kind = semanticLifetimeKeyword(state.tree, declarator);
+		if (written.kind != SemanticLifetimeKind.NONE)
+		{
+			written.declarator = declarator;
+			return written;
+		}
+	}
+	SyntaxNodeDescriptor typeNode = bodyFirstTypeDescendant(state.tree, node);
+	return (uint)typeNode.id == 0 ? written : semanticReadWrittenLifetime(state.tree, typeNode);
+}
+
 SemanticLifetimeFact lifetimeCast(
 	SemanticBodyBindState* state,
 	SyntaxNodeDescriptor node,
 	uint depth)
 {
-	SyntaxNodeDescriptor typeNode = bodyFirstTypeDescendant(state.tree, node);
-	SemanticWrittenLifetime written = semanticReadWrittenLifetime(state.tree, typeNode);
+	SemanticWrittenLifetime written = lifetimeCastWritten(state, node);
 	SemanticLifetimeFact fact = default;
 	if (written.kind == SemanticLifetimeKind.ESCAPED)
 		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
@@ -962,9 +980,50 @@ void lifetimeCheckEscapedConversion(
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_CONVERSION, value.span);
 }
 
+/// Reports a lifetime annotation written on the type of a local variable, which a lifetime cast replaces.
+void lifetimeCheckLocalAnnotation(SemanticBodyBindState* state, SyntaxNodeDescriptor declaration)
+{
+	SyntaxNodeDescriptor typeNode = bodyFirstTypeDescendant(state.tree, declaration);
+	if ((uint)typeNode.id == 0 || semanticReadWrittenLifetime(state.tree, typeNode).kind == SemanticLifetimeKind.NONE)
+		return;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_LOCAL_ANNOTATION,
+		signatureTypeSpanAfterLifetime(state.tree, typeNode));
+}
+
+/// Reports a lifetime cast whose anchor names neither `this` nor a local variable in scope.
+void lifetimeCheckCastAnchors(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	SemanticWrittenLifetime written = lifetimeCastWritten(state, node);
+	if (written.kind != SemanticLifetimeKind.SCOPED && written.kind != SemanticLifetimeKind.UNSCOPED)
+		return;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] first = default;
+	TextSpan firstSpan = default;
+	if (written.kind == SemanticLifetimeKind.UNSCOPED
+		&& semanticLifetimeWrittenAnchor(state.tree, written.declarator, 0, first, out firstSpan) == 0)
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_CAST_UNSCOPED_ANCHOR, node.span);
+		return;
+	}
+	for (uint index = 0; index < SEMANTIC_LIFETIME_ANCHOR_CAPACITY; index++)
+	{
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+		TextSpan span = default;
+		uint length = semanticLifetimeWrittenAnchor(state.tree, written.declarator, index, name, out span);
+		if (length == 0)
+			break;
+		if (!bodyTextEquals(name[..length], "this")
+			&& expressionFindLocal(state.locals[..state.localCount], name[..length], node.span.start) >= state.localCount)
+		{
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_CAST_ANCHOR, node.span);
+			return;
+		}
+	}
+}
+
 /// Records what a local declaration gives its local: the initializer's fact, else the slot's own.
 void lifetimeDeclare(SemanticBodyBindState* state, SyntaxNodeDescriptor declaration)
 {
+	lifetimeCheckLocalAnnotation(state, declaration);
 	SyntaxNodeDescriptor target = bodyDirectNode(state.tree, declaration,
 		SyntaxNodeKind.DECLARATION_TARGET, 0);
 	if ((uint)target.id == 0)
@@ -1801,6 +1860,40 @@ bool lifetimeLocalOutlives(
 	return true;
 }
 
+/// Reports whether [node] sits inside a loop statement of the running body.
+bool lifetimeInsideLoop(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor walk = state.tree.getParent(node.id);
+	for (uint depth = 0; depth < 128 && (uint)walk.id != 0 && walk.id != state.body.id; depth++)
+	{
+		if (walk.kind == SyntaxNodeKind.KEYWORD_STATEMENT && (bodyKeywordEquals(state.tree, walk, "for")
+			|| bodyKeywordEquals(state.tree, walk, "while") || bodyKeywordEquals(state.tree, walk, "do")
+			|| bodyKeywordEquals(state.tree, walk, "foreach")))
+			return true;
+		walk = state.tree.getParent(walk.id);
+	}
+	return false;
+}
+
+/// Reports an interpolated string with holes inside a loop that leaves the stack storage of its text implicit.
+void lifetimeCheckInterpolationLoop(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	if (lifetimeOwnToken(state, node, "new") || lifetimeOwnToken(state, node, "stackalloc"))
+		return;
+	bool hole = false;
+	for (uint index = 0; index < node.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (state.tree.getChild(node.id, index, out child) && child.kind == SyntaxChildKind.NODE
+			&& child.node.kind == SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION_SEGMENT)
+			hole = true;
+	}
+	SyntaxNodeDescriptor parent = state.tree.getParent(node.id);
+	if (hole && lifetimeInsideLoop(state, node)
+		&& !((uint)parent.id != 0 && parent.kind == SyntaxNodeKind.UNARY_EXPRESSION))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_INTERPOLATION_IN_LOOP, node.span);
+}
+
 /// Reports a transformed prep call inside a loop that leaves the stack storage of its result implicit.
 void lifetimeCheckPrepLoop(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 {
@@ -2234,6 +2327,10 @@ internal void bindSemanticLifetimes(SemanticBodyBindState* state)
 			if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, node, "yield"))
 				lifetimeCheckYield(state, node);
 		}
+		else if (node.kind == SyntaxNodeKind.CAST_EXPRESSION)
+			lifetimeCheckCastAnchors(state, node);
+		else if (node.kind == SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION)
+			lifetimeCheckInterpolationLoop(state, node);
 		else if (node.kind == SyntaxNodeKind.UNARY_EXPRESSION)
 			lifetimeCheckTableAddress(state, node);
 		else if (node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
