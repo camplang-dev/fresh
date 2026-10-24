@@ -582,8 +582,8 @@ Sources: [S05] in full; [S03] — lifetime erasure; [S06] — Generic Boundaries
 - [x] **12-1-24-anchoredArgumentProvenance** (E, PASSING) — An argument for an `unscoped(anchor)` parameter is judged against the anchor argument by provenance, not by parameter names.
 - [x] **12-1-25-genericMemberLifetime** (E, PASSING) — Members of generic types are checked like other members.
 - [x] **12-1-26-localScopeOutlives** (E, PASSING) — A pointer to an inner local cannot be stored in an outer local, and a local receiver keeps only inputs from its own or an outer scope.
-- [ ] **12-1-27-escapedTypeLifetime** (E, PENDING 658d) — Pointers to escaped classes and interfaces are escaped by type, conversions to an escaped interface pointer need an escaped source, instances of escaped classes are not declared in a frame, and a by-value escaped interface is an escaped vtable pointer. Expected output is the bootstrap's (no ranges or codes yet); beta does not enforce these rules until ticket 658d lands.
-- [ ] **12-1-28-escapedTypeStructure** (E, PENDING 658d) — Escapedness is fixed at the class root, escaped interfaces are inherited only by escaped interfaces, only escaped classes hold escaped classes by value, and `scoped`/`unscoped(anchor)` on a pointer to an escaped type is rejected. Expected output is the bootstrap's; pending ticket 658d.
+- [x] **12-1-27-escapedTypeLifetime** (E, PASSING) — Pointers to escaped classes and interfaces are escaped by type, conversions to an escaped interface pointer need an escaped source, instances of escaped classes are not declared in a frame, and a by-value escaped interface is an escaped vtable pointer.
+- [x] **12-1-28-escapedTypeStructure** (E, PASSING) — Escapedness is fixed at the class root, escaped interfaces are inherited only by escaped interfaces, only escaped classes hold escaped classes by value, and `scoped`/`unscoped(anchor)` on a pointer to an escaped type is rejected.
 
 ## 13. Generics, capabilities, and materialized results — `13-generics/`
 
