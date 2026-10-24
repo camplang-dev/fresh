@@ -29,6 +29,21 @@ bool lifetimeIsFunctionPointer(SemanticBodyBindState* state, SemanticTypeId type
 	return kind == SemanticTypeKind.FUNCTION || kind == SemanticTypeKind.RAW_FUNCTION_POINTER;
 }
 
+/// Reports whether [type] is a pointer to an `escaped class` or `escaped interface`: the lifetime is
+/// on the type, so every value of it is escaped without annotation.
+bool lifetimeEscapedPointer(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	if (type.isNone())
+		return false;
+	SemanticTypeDescriptor pointer = state.types.getType(semanticUnqualifiedType(state.types, type));
+	return pointer.kind == SemanticTypeKind.POINTER
+		&& state.types.isEscapedType(semanticUnqualifiedType(state.types, pointer.relatedType));
+}
+
+/// Reports whether values of [type] carry an escaped fact without annotation.
+bool lifetimeEscapedByType(SemanticBodyBindState* state, SemanticTypeId type) =>
+	lifetimeIsFunctionPointer(state, type) || lifetimeEscapedPointer(state, type);
+
 /// Reports whether a body generic over a type parameter is running, whose values are tracked only
 /// through their transport.
 bool lifetimeGenericBody(SemanticBodyBindState* state)
@@ -756,6 +771,21 @@ internal SemanticLifetimeFact lifetimeEvaluate(
 	SemanticTypeId expected,
 	uint depth)
 {
+	SemanticLifetimeFact fact = lifetimeEvaluateValue(state, node, expected, depth);
+	// A pointer to an escaped type is escaped wherever it appears, so a scoped or unscoped fact
+	// derived from its arguments or receiver does not apply to it.
+	if ((fact.kind == SemanticLifetimeKind.SCOPED || fact.kind == SemanticLifetimeKind.UNSCOPED)
+		&& lifetimeEscapedPointer(state, lifetimeDescribe(state, node).type))
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	return fact;
+}
+
+SemanticLifetimeFact lifetimeEvaluateValue(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SemanticTypeId expected,
+	uint depth)
+{
 	SemanticLifetimeFact none = default;
 	if ((uint)node.id == 0 || depth > 24)
 		return none;
@@ -828,7 +858,7 @@ void lifetimeSeedLocals(SemanticBodyBindState* state)
 			state.signature.id, local.parameterOrdinal - 1);
 		if (parameter.getLifetime().written())
 			local.lifetimeFact = lifetimeFactFromAnnotation(state, parameter.getLifetime());
-		else if (lifetimeIsFunctionPointer(state, local.type))
+		else if (lifetimeEscapedByType(state, local.type))
 			local.lifetimeFact = semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
 		else
 			local.lifetimeFact = semanticLifetimeMake(SemanticLifetimeKind.SCOPED, 0,
@@ -839,6 +869,60 @@ void lifetimeSeedLocals(SemanticBodyBindState* state)
 /// Reports whether the local at [index] is a variable declared in the body rather than a parameter.
 bool lifetimeDeclaredLocal(SemanticBodyBindState* state, uint index) =>
 	index < state.localCount && state.locals[index].scopeEnd != uint.MAX;
+
+/// Reports whether [type] is an `escaped class` held by value, directly or as the element of fixed
+/// storage: an instance that must not be declared in an activation frame.
+bool lifetimeEscapedInstance(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	for (uint depth = 0; depth < 4 && !type.isNone(); depth++)
+	{
+		type = semanticUnqualifiedType(state.types, type);
+		SemanticTypeDescriptor descriptor = state.types.getType(type);
+		if (descriptor.kind == SemanticTypeKind.FIXED_ARRAY)
+		{
+			type = descriptor.relatedType;
+			continue;
+		}
+		return descriptor.kind == SemanticTypeKind.CLASS && state.types.isEscapedType(type);
+	}
+	return false;
+}
+
+/// Reports whether [type] is an `escaped interface` held by value, which is an escaped vtable pointer.
+bool lifetimeEscapedTable(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	if (type.isNone())
+		return false;
+	type = semanticUnqualifiedType(state.types, type);
+	return state.types.getType(type).kind == SemanticTypeKind.INTERFACE && state.types.isEscapedType(type);
+}
+
+/// Reports a conversion that produces a pointer to an escaped type from [value] when its source is
+/// not escaped: a pointer or struct tied to a local or parameter cannot become an escaped pointer.
+void lifetimeCheckEscapedConversion(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor value,
+	SemanticTypeId valueType,
+	SemanticTypeId targetType,
+	SemanticLifetimeFact fact)
+{
+	if ((uint)value.id == 0 || valueType.isNone() || !lifetimeEscapedPointer(state, targetType)
+		|| lifetimeEscapedPointer(state, valueType))
+		return;
+	if (fact.kind == SemanticLifetimeKind.ESCAPED || fact.kind == SemanticLifetimeKind.UNKNOWN
+		|| fact.kind == SemanticLifetimeKind.NULL_VALUE || fact.kind == SemanticLifetimeKind.DEFAULT_VALUE)
+		return;
+	bool rejected = fact.kind == SemanticLifetimeKind.SCOPED || fact.kind == SemanticLifetimeKind.UNSCOPED;
+	// A struct value carries no lifetime fact: it converts only while its storage is global or static.
+	if (!rejected && !lifetimeTracked(state, valueType))
+	{
+		SyntaxNodeDescriptor source = lifetimeStrip(state, value);
+		rejected = source.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION
+			&& lifetimeFindLocal(state, source) < state.localCount;
+	}
+	if (rejected)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_CONVERSION, value.span);
+}
 
 /// Records what a local declaration gives its local: the initializer's fact, else the slot's own.
 void lifetimeDeclare(SemanticBodyBindState* state, SyntaxNodeDescriptor declaration)
@@ -856,10 +940,42 @@ void lifetimeDeclare(SemanticBodyBindState* state, SyntaxNodeDescriptor declarat
 	if (found >= state.localCount)
 		return;
 	SemanticLocalRecord* local = &state.locals[found];
+	if (lifetimeEscapedInstance(state, local.type))
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_FRAME_STORAGE, target.span);
+		local.lifetimeFact = default;
+		return;
+	}
+	if (lifetimeEscapedTable(state, local.type))
+	{
+		// A local escaped interface value copies an existing vtable pointer or holds `default`; an
+		// inline vtable initializer would put the vtable itself in the frame.
+		SyntaxNodeDescriptor tableAssignment = bodyDirectNode(state.tree, declaration,
+			SyntaxNodeKind.ASSIGNMENT, 0);
+		SyntaxNodeDescriptor tableInitializer = (uint)tableAssignment.id != 0
+			? bodyFirstExpressionDescendant(state.tree, tableAssignment) : default;
+		if ((uint)tableInitializer.id != 0 && tableInitializer.kind == SyntaxNodeKind.INITIALIZER_LIST)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_INLINE_VTABLE,
+				tableInitializer.span);
+		local.lifetimeFact = default;
+		return;
+	}
 	SemanticTypeKind typeKind = state.types.getType(local.type).kind;
 	if (!lifetimeTracked(state, local.type) && typeKind != SemanticTypeKind.FIXED_ARRAY)
 	{
 		local.lifetimeFact = default;
+		return;
+	}
+	if (lifetimeEscapedPointer(state, local.type))
+	{
+		SyntaxNodeDescriptor assignment = bodyDirectNode(state.tree, declaration,
+			SyntaxNodeKind.ASSIGNMENT, 0);
+		SyntaxNodeDescriptor initializer = (uint)assignment.id != 0
+			? bodyFirstExpressionDescendant(state.tree, assignment) : default;
+		if ((uint)initializer.id != 0 && initializer.kind != SyntaxNodeKind.INITIALIZER_LIST)
+			lifetimeCheckEscapedConversion(state, initializer, lifetimeDescribe(state, initializer).type,
+				local.type, lifetimeEvaluate(state, initializer, local.type, 0));
+		local.lifetimeFact = semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
 		return;
 	}
 	uint anchor = semanticLifetimeLocalAnchor((uint)found);
@@ -884,7 +1000,7 @@ void lifetimeDeclare(SemanticBodyBindState* state, SyntaxNodeDescriptor declarat
 		}
 		if (fact.present())
 			value = fact;
-		else if (lifetimeIsFunctionPointer(state, local.type))
+		else if (lifetimeEscapedByType(state, local.type))
 			value = semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
 	}
 	local.lifetimeFact = value;
@@ -1024,6 +1140,8 @@ void lifetimeCheckAssignment(SemanticBodyBindState* state, SyntaxNodeDescriptor 
 	SemanticLifetimeFact fact = lifetimeEvaluate(state, right, targetType, 0);
 	SemanticTypeId valueType = right.kind == SyntaxNodeKind.INITIALIZER_LIST
 		? targetType : lifetimeDescribe(state, right).type;
+	if (right.kind != SyntaxNodeKind.INITIALIZER_LIST)
+		lifetimeCheckEscapedConversion(state, right, valueType, targetType, fact);
 	bool report = lifetimeTracked(state, valueType) && fact.present()
 		&& (targetType.isNone() || lifetimeTracked(state, targetType))
 		&& fact.kind != SemanticLifetimeKind.ESCAPED && fact.kind != SemanticLifetimeKind.UNKNOWN
@@ -1055,6 +1173,9 @@ void lifetimeCheckReturn(SemanticBodyBindState* state, SyntaxNodeDescriptor stat
 	// A fixed array converts to the view the function returns, so it is checked as that view.
 	bool fixedView = state.types.getType(semanticUnqualifiedType(state.types, valueType)).kind
 		== SemanticTypeKind.FIXED_ARRAY && lifetimeTracked(state, state.signature.resultType);
+	if (value.kind != SyntaxNodeKind.INITIALIZER_LIST && lifetimeEscapedPointer(state, state.signature.resultType))
+		lifetimeCheckEscapedConversion(state, value, valueType, state.signature.resultType,
+			lifetimeEvaluate(state, value, state.signature.resultType, 0));
 	if (!lifetimeTracked(state, valueType) && !fixedView)
 		return;
 	SemanticLifetimeFact fact = lifetimeEvaluate(state, value, state.signature.resultType, 0);
@@ -1485,6 +1606,15 @@ void lifetimeCheckHeapConstruction(SemanticBodyBindState* state, SyntaxNodeDescr
 /// the value of a `new` is escaped whatever allocator made it.
 void lifetimeCheckAllocation(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 {
+	if (lifetimeOwnToken(state, node, "stackalloc"))
+	{
+		SemanticTypeId made = lifetimeDescribe(state, node).type;
+		SemanticTypeDescriptor pointer = state.types.getType(semanticUnqualifiedType(state.types, made));
+		SemanticTypeId instance = pointer.kind == SemanticTypeKind.POINTER ? pointer.relatedType : made;
+		if (lifetimeEscapedInstance(state, instance) || lifetimeEscapedTable(state, instance))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_STACKALLOC, node.span);
+		return;
+	}
 	if (!lifetimeOwnToken(state, node, "new"))
 		return;
 	lifetimeCheckHeapConstruction(state, node);
@@ -1521,6 +1651,20 @@ void lifetimeCheckAllocation(SemanticBodyBindState* state, SyntaxNodeDescriptor 
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ALLOCATION_CONTRACT, node.span);
 }
 
+/// Reports taking the address of a local escaped interface value: the address would expose the frame
+/// slot that holds the vtable pointer.
+void lifetimeCheckTableAddress(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	if (!expressionHasUnaryPrefix(state.tree, node, "&"))
+		return;
+	SyntaxNodeDescriptor operand = lifetimeStrip(state, expressionLastChildExpression(state.tree, node));
+	if (operand.kind != SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+		return;
+	nuint found = lifetimeFindLocal(state, operand);
+	if (found < state.localCount && lifetimeEscapedTable(state, state.locals[found].type))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_VTABLE_ADDRESS, node.span);
+}
+
 /// Tracks what each local holds and checks every store, return, call and delete against the
 /// lifetime rules, in source order.
 internal void bindSemanticLifetimes(SemanticBodyBindState* state)
@@ -1543,6 +1687,8 @@ internal void bindSemanticLifetimes(SemanticBodyBindState* state)
 			if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, node, "yield"))
 				lifetimeCheckYield(state, node);
 		}
+		else if (node.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+			lifetimeCheckTableAddress(state, node);
 		else if (node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
 			lifetimeCheckAllocation(state, node);
 		else if (node.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
