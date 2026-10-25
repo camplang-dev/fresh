@@ -146,6 +146,7 @@ public SemanticSignatureBindResult bindSemanticSignatures(
 		validateSemanticOverloadFamilies(signatures, types, symbols);
 		validateSemanticExportSurface(inputs, symbols, types, signatures, target);
 		validateSemanticInterfaceImplementations(types, symbols, signatures);
+		validateSemanticOptionalSlotIntroduction(inputs, types, symbols, signatures);
 		validateSemanticReferenceSizes(types, signatures);
 		validateSemanticWitnessMultiplicity(types, signatures);
 		for (uint index = 0; index < signatures.getSignatureCount(); index++)
@@ -809,8 +810,102 @@ SemanticSignatureBindResult bindOneSemanticSignature(
 		signatures, types, tree, member, symbol, &signature);
 	if (!intrinsic.succeeded())
 		return intrinsic;
+	SemanticSignatureBindResult slotInitializer = signatureBindSlotInitializer(
+		signatures, symbols, tree, member, symbol, &signature);
+	if (!slotInitializer.succeeded())
+		return slotInitializer;
 	signatures.updateSignature(signature);
 	return { OperationStatus.OK };
+}
+
+/// Binds the initializer of an interface method: `= null` and `= default` make the slot optional,
+/// and a free function makes it defaulted, supplying the slot an implementer omits.
+SemanticSignatureBindResult signatureBindSlotInitializer(
+	SemanticSignatureSet* signatures,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor member,
+	SymbolDescriptor symbol,
+	SemanticSignatureDescriptor* signature)
+{
+	SyntaxNodeDescriptor assignment = signatureDirectNode(tree, member, SyntaxNodeKind.ASSIGNMENT, 0);
+	if ((uint)assignment.id == 0
+		|| signatureSymbolById(symbols, symbol.owner).kind != SymbolKind.INTERFACE)
+		return { OperationStatus.OK };
+	SyntaxNodeDescriptor expression = default;
+	for (uint ordinal = 0; ordinal < assignment.childCount; ordinal++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(assignment.id, ordinal, out child) && child.kind == SyntaxChildKind.NODE)
+		{
+			expression = child.node;
+			break;
+		}
+	}
+	if ((uint)expression.id == 0)
+		return { OperationStatus.OK };
+	SyntaxToken first = signatureFirstToken(tree, expression);
+	if (first.span.length == expression.span.length
+		&& (signatureTokenEquals(tree, first, "null") || signatureTokenEquals(tree, first, "default")))
+	{
+		signature.flags = (SemanticCallableFlags)((uint)signature.flags
+			| (uint)SemanticCallableFlags.OPTIONAL_SLOT);
+		return { OperationStatus.OK };
+	}
+	SemanticNameReference reference = default;
+	if (expression.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION
+		&& semanticReadNameReference(tree, expression, &reference))
+	{
+		SemanticNameScope scope = default;
+		semanticBeginNameScope(&scope, symbol.owner, symbol.document);
+		semanticResolveQualifier(symbols, tree, &scope, &reference);
+		SymbolLookupResult found = semanticLookupVisibleName(symbols, tree, &scope,
+			reference.getName());
+		SemanticSignatureId target = found.succeeded()
+			? signatures.findBySymbol(found.symbol.id) : (SemanticSignatureId)0;
+		if (!target.isNone()
+			&& signatures.getSignature(target).getKind() == SemanticCallableKind.FUNCTION)
+		{
+			signature.flags = (SemanticCallableFlags)((uint)signature.flags
+				| (uint)SemanticCallableFlags.DEFAULTED_SLOT);
+			signature.slotDefault = found.symbol.id;
+			return { OperationStatus.OK };
+		}
+	}
+	// `Type.method` names a static method of a type.
+	char[] text = stackalloc char[expression.span.length];
+	uint required = 0;
+	uint dot = uint.MAX;
+	if (tree.copySource(expression.span, text, out required) == OperationStatus.OK)
+		for (uint offset = 0; offset < expression.span.length && dot == uint.MAX; offset++)
+			if (text[offset] == '.')
+				dot = offset;
+	if (dot != uint.MAX && dot > 0 && dot + 1 < expression.span.length)
+	{
+		SemanticNameScope scope = default;
+		semanticBeginNameScope(&scope, symbol.owner, symbol.document);
+		SymbolLookupResult owner = semanticLookupVisibleName(symbols, tree, &scope, text[..dot]);
+		if (owner.succeeded() && (owner.symbol.kind == SymbolKind.STRUCT
+			|| owner.symbol.kind == SymbolKind.CLASS))
+		{
+			SymbolLookupResult method = symbols.lookup(owner.symbol.id, text[dot + 1..],
+				symbol.document);
+			SemanticSignatureId target = method.succeeded()
+				? signatures.findBySymbol(method.symbol.id) : (SemanticSignatureId)0;
+			if (!target.isNone()
+				&& signatures.getSignature(target).getKind() == SemanticCallableKind.METHOD
+				&& ((uint)signatures.getSignature(target).getFlags()
+					& (uint)SemanticCallableFlags.STATIC) != 0)
+			{
+				signature.flags = (SemanticCallableFlags)((uint)signature.flags
+					| (uint)SemanticCallableFlags.DEFAULTED_SLOT);
+				signature.slotDefault = method.symbol.id;
+				return { OperationStatus.OK };
+			}
+		}
+	}
+	return signatureSourceFailure(SemanticSignatureDiagnosticCode.INVALID_SLOT_INITIALIZER,
+		symbol.document, expression.span);
 }
 
 // Camp intrinsic declaration contract (logging family). Follows the same
@@ -2363,6 +2458,80 @@ SemanticSignatureBindResult validateSemanticInterfaceImplementations(
 		: signatureFirstFailure(signatures);
 }
 
+/// Reports whether the method declaration [member] ends its parameter list with an interface
+/// marker (`: Interface` or `: Interface.slot`).
+bool signatureHasInterfaceMarker(SyntaxTree* tree, SyntaxNodeDescriptor member)
+{
+	SyntaxNodeDescriptor parameters = signatureDirectNode(tree, member, SyntaxNodeKind.PARAMETER_LIST, 0);
+	if ((uint)parameters.id == 0)
+		return false;
+	uint start = parameters.span.start + parameters.span.length;
+	uint end = member.span.start + member.span.length;
+	SyntaxNodeDescriptor block = signatureDirectNode(tree, member, SyntaxNodeKind.BLOCK_METHOD_BODY, 0);
+	SyntaxNodeDescriptor expression = signatureDirectNode(tree, member, SyntaxNodeKind.EXPRESSION_METHOD_BODY, 0);
+	if ((uint)block.id != 0)
+		end = block.span.start;
+	else if ((uint)expression.id != 0)
+		end = expression.span.start;
+	LexedDocument* lexical = tree.getLexedDocument();
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < start)
+			continue;
+		if (token.span.start >= end)
+			break;
+		if (signatureTokenEquals(tree, token, ":"))
+			return true;
+	}
+	return false;
+}
+
+/// Rejects a method of a derived class that implements an optional interface member its base
+/// class left empty: the base's slot is fixed by the base's own implementations, and a derived
+/// class cannot fill it afterwards.
+SemanticSignatureBindResult validateSemanticOptionalSlotIntroduction(
+	SymbolIndexInput[] inputs,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures)
+{
+	for (uint index = 0; index < signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor method = signatures.getSignatureAt(index);
+		SemanticTypeId owner = types.findBySymbol(method.owner);
+		if (method.getKind() != SemanticCallableKind.METHOD || owner.isNone()
+			|| types.getType(owner).kind != SemanticTypeKind.CLASS)
+			continue;
+		SemanticTypeId baseClass = types.getBaseClass(owner);
+		if (baseClass.isNone())
+			continue;
+		SyntaxTree* tree = signatureSourceTree(inputs, method.document);
+		SyntaxNodeDescriptor member = signatureSourceNode(tree, method.span,
+			SyntaxNodeKind.MEMBER_DECLARATION);
+		if ((uint)member.id == 0 || !signatureHasInterfaceMarker(tree, member))
+			continue;
+		for (uint requiredIndex = 0; requiredIndex < signatures.getSignatureCount(); requiredIndex++)
+		{
+			SemanticSignatureDescriptor required = signatures.getSignatureAt(requiredIndex);
+			SemanticTypeId interfaceType = types.findBySymbol(required.owner);
+			if (!required.isOptionalSlot() || interfaceType.isNone()
+				|| types.getType(interfaceType).kind != SemanticTypeKind.INTERFACE
+				|| required.getSourceName().compareTo(method.getSourceName()) != 0
+				|| !types.implementsInterface(baseClass, interfaceType)
+				|| !signatures.findInterfaceImplementation(types, baseClass, required.getId()).isNone()
+				|| !semanticInterfaceContractShapeMatches(types, signatures, method, required))
+				continue;
+			if (signatureRecordFailure(signatures, signatureDescriptorFailureRelated(
+				SemanticSignatureDiagnosticCode.OPTIONAL_SLOT_INTRODUCED_BY_DERIVED, method,
+				signatureSymbolById(symbols, method.symbol).nameSpan, { required.document, required.span })))
+				return signatureFirstFailure(signatures);
+		}
+	}
+	return signatures.getDiagnosticCount() == 0 ? { OperationStatus.OK }
+		: signatureFirstFailure(signatures);
+}
+
 /// Reports whether [signature] is written `escaped this`.
 bool signatureWritesEscapedReceiver(SemanticSignatureSet* signatures, SemanticSignatureDescriptor signature)
 {
@@ -2483,6 +2652,8 @@ SemanticSignatureBindResult validateSemanticInterfaceMethod(
 		return signatureDescriptorFailureRelated(mismatchCode,
 			candidate, candidate.span, { required.document, required.span });
 	}
+	if (required.isOptionalSlot())
+		return { OperationStatus.OK };
 	SymbolDescriptor concreteSymbol = signatureSymbolById(symbols, concrete.symbol);
 	return signatureSourceFailureRelated(
 		SemanticSignatureDiagnosticCode.INTERFACE_MEMBER_NOT_IMPLEMENTED,
