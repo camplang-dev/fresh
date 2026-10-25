@@ -401,6 +401,7 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 	}
 	validateSemanticReachability(state);
 	validateSemanticLocalReads(state);
+	validateSemanticSuspendedStackalloc(state);
 }
 
 /// Reports a value-returning callable whose body can reach its end, unless its requirement
@@ -1279,6 +1280,7 @@ void bindSemanticLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor declar
 	local.firstAssignmentStart = local.assigned ? declaration.span.start : uint.MAX;
 	local.scopedStorage = bodyNodeHasToken(state.tree, declaration, "fixed")
 		|| bodyNodeHasToken(state.tree, declaration, "stackalloc");
+	local.stackallocStorage = bodyNodeHasToken(state.tree, declaration, "stackalloc");
 	local.classtypeShaped = semanticTypeNodeIsClasstypePointer(state.tree,
 		bodyFirstTypeDescendant(state.tree, target));
 	// Inline array storage in a local is opted into with `fixed`.
@@ -4181,6 +4183,131 @@ void validateSemanticLocalReads(SemanticBodyBindState* state)
 			break;
 		}
 	}
+}
+
+/// Reports each named `stackalloc` local of an iterator or async body that is read after a suspension
+/// without being assigned again. Such a local lives in storage that is not kept across a `yield` or
+/// `await`, so it is unassigned after each one; a `stackalloc` array or pointer is the author's to keep.
+void validateSemanticSuspendedStackalloc(SemanticBodyBindState* state)
+{
+	if (!state.record.summary.iteratorBody && !state.record.summary.asyncBody)
+		return;
+	LexedDocument* document = state.tree.getLexedDocument();
+	for (uint localIndex = 0; localIndex < state.localCount; localIndex++)
+	{
+		SemanticLocalRecord local = state.locals[localIndex];
+		if (!local.stackallocStorage || local.type.isNone())
+			continue;
+		SemanticTypeKind kind = state.types.getType(local.type).getKind();
+		if (kind == SemanticTypeKind.POINTER || kind == SemanticTypeKind.ARRAY)
+			continue;
+		for (uint tokenIndex = 0; tokenIndex < document.getTokenCount(); tokenIndex++)
+		{
+			SyntaxToken token = default;
+			if (!document.getToken(tokenIndex, out token)
+				|| token.span.start < local.declarationSpan.start + local.declarationSpan.length
+				|| token.span.start >= state.body.span.start + state.body.span.length
+				|| !bodyTokenEquals(state.tree, token, local.name())
+				|| bodyTokenIsMemberName(state.tree, document, tokenIndex)
+				|| bodyTokenIsSimpleAssignmentDestination(state.tree, document, tokenIndex))
+				continue;
+			if (!bodyStackallocReadSuspended(state, document, local, token.span))
+				continue;
+			reportBodyDiagnostic(state,
+				SemanticBodyDiagnosticCode.STACKALLOC_UNASSIGNED_AFTER_SUSPENSION, token.span);
+			break;
+		}
+	}
+}
+
+/// Reports whether the read of [local] at [read] can follow a suspension with no assignment in
+/// between: a `yield` or `await` statement ends before the read and no assignment that dominates
+/// the read comes after it, or the read sits in a loop that suspends and no assignment earlier in
+/// the loop dominates it.
+bool bodyStackallocReadSuspended(
+	SemanticBodyBindState* state,
+	LexedDocument* document,
+	SemanticLocalRecord local,
+	TextSpan read)
+{
+	uint lastSuspension = 0;
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node)
+			|| node.kind != SyntaxNodeKind.KEYWORD_STATEMENT
+			|| !bodySpanContains(state.body.span, node.span)
+			|| node.span.start < local.declarationSpan.start
+			|| (!bodyKeywordEquals(state.tree, node, "yield")
+				&& !bodyKeywordEquals(state.tree, node, "await"))
+			|| node.span.start + node.span.length > read.start)
+			continue;
+		uint end = node.span.start + node.span.length;
+		if (end > lastSuspension)
+			lastSuspension = end;
+	}
+	uint lastAssignment = local.declarationSpan.start;
+	for (uint index = 0; index < document.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!document.getToken(index, out token)
+			|| token.span.start <= local.declarationSpan.start
+			|| token.span.start >= read.start
+			|| !bodyTokenEquals(state.tree, token, local.name())
+			|| bodyTokenIsMemberName(state.tree, document, index)
+			|| !bodyTokenIsSimpleAssignmentDestination(state.tree, document, index)
+			|| !bodyAssignmentDominates(state.tree, state.body, token.span, read))
+			continue;
+		if (token.span.start > lastAssignment)
+			lastAssignment = token.span.start;
+	}
+	if (lastSuspension > lastAssignment)
+		return true;
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor loop = default;
+		if (!state.tree.getNode(index, out loop)
+			|| loop.kind != SyntaxNodeKind.KEYWORD_STATEMENT
+			|| !bodySpanContains(loop.span, read)
+			|| loop.span.start < local.declarationSpan.start
+			|| (!bodyKeywordEquals(state.tree, loop, "while")
+				&& !bodyKeywordEquals(state.tree, loop, "do")
+				&& !bodyKeywordEquals(state.tree, loop, "for")
+				&& !bodyKeywordEquals(state.tree, loop, "foreach"))
+			|| !bodyLoopSuspends(state, loop))
+			continue;
+		bool assignedInLoop = false;
+		for (uint tokenIndex = 0; tokenIndex < document.getTokenCount() && !assignedInLoop; tokenIndex++)
+		{
+			SyntaxToken token = default;
+			assignedInLoop = document.getToken(tokenIndex, out token)
+				&& bodySpanContains(loop.span, token.span)
+				&& token.span.start < read.start
+				&& bodyTokenEquals(state.tree, token, local.name())
+				&& !bodyTokenIsMemberName(state.tree, document, tokenIndex)
+				&& bodyTokenIsSimpleAssignmentDestination(state.tree, document, tokenIndex)
+				&& bodyAssignmentDominates(state.tree, state.body, token.span, read);
+		}
+		if (!assignedInLoop)
+			return true;
+	}
+	return false;
+}
+
+/// Reports whether the loop [loop] contains a `yield` or `await` statement.
+bool bodyLoopSuspends(SemanticBodyBindState* state, SyntaxNodeDescriptor loop)
+{
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (state.tree.getNode(index, out node)
+			&& node.kind == SyntaxNodeKind.KEYWORD_STATEMENT
+			&& bodySpanContains(loop.span, node.span)
+			&& (bodyKeywordEquals(state.tree, node, "yield")
+				|| bodyKeywordEquals(state.tree, node, "await")))
+			return true;
+	}
+	return false;
 }
 
 bool bodyLocalHasDominatingAssignment(
