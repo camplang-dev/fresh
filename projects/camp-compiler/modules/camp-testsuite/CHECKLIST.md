@@ -898,7 +898,7 @@ Sources: [S01] — Flow Analysis; [S14] — Conditions, Discard, Labels/Goto; [S
 
 ### 19-2. Local assignment diagnostics
 
-- [x] **19-2-01-localDefiniteAssignment** (E, PASSING) — Reject a local read before definite assignment without substituting an unrelated semantic error. Addition preserving SEM016.
+- [x] **19-2-01-localDefiniteAssignment** (E, PASSING) — Reject a local read before definite assignment without substituting an unrelated semantic error. Addition preserving SEM016. Also: an `out` argument (free or receiver call) assigns its local, a slice of a `fixed` buffer is not a read of an unassigned local, and real reads before or beside them are still reported.
 
 ## 20. Deferred: structured error handling and cleanup control flow — `20-cleanup/`
 
