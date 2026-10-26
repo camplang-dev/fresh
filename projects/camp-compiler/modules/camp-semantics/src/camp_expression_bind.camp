@@ -70,7 +70,19 @@ internal SemanticBoundExpressionDescriptor describeSemanticExpression(
 		result.constant = true;
 	}
 	else if (node.kind == SyntaxNodeKind.VTABLEOF_EXPRESSION)
+	{
 		result.type = types.pointer(types.getVoid()).type;
+		SemanticTypeCreateResult witnessed = semanticBindTypeNode(types, symbols, tree,
+			bodyNthTypeDescendant(tree, node, 0), body.symbol, body.document, target, 0);
+		SemanticTypeCreateResult witnessedInterface = semanticBindTypeNode(types, symbols, tree,
+			bodyNthTypeDescendant(tree, node, 1), body.symbol, body.document, target, 0);
+		if (witnessed.succeeded() && witnessedInterface.succeeded()
+			&& !types.interfaceDefinition(witnessedInterface.type).isNone())
+		{
+			result.witnessType = witnessed.type;
+			result.witnessInterface = witnessedInterface.type;
+		}
+	}
 	else if (node.kind == SyntaxNodeKind.CAST_EXPRESSION
 		|| node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
 	{
@@ -623,6 +635,10 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 		types, signatures, symbols, tree, primary, locals, body, target, constants);
 	// Each postfix step produces a new value, so the primary's storage is not its own.
 	result.storageType = (SemanticTypeId)0;
+	result.slotInterface = (SemanticTypeId)0;
+	result.slotReceiverType = (SemanticTypeId)0;
+	result.slotReceiverMismatchSpan = default;
+	result.witnessSlotType = (SemanticTypeId)0;
 	// A postfix chain nests one step per node, so a primary that is itself a
 	// postfix node produced a value; the accessor or callee it selected belongs to
 	// that inner node and must not read as this step's own selection.
@@ -633,6 +649,16 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 	}
 	SemanticTypeId rawVtableInterface = expressionVtableCapabilityInterface(
 		signatures, tree, primary, body);
+	SemanticTypeId witnessSource = rawVtableInterface.isNone() ? (SemanticTypeId)0
+		: expressionVtableCapabilityInterface(signatures, tree, primary, body, true);
+	// A `vtableof(T: I)` expression is the witness of that pair, as its capability parameter is.
+	if (rawVtableInterface.isNone() && primary.kind == SyntaxNodeKind.VTABLEOF_EXPRESSION)
+	{
+		rawVtableInterface = result.witnessInterface;
+		witnessSource = result.witnessType;
+	}
+	result.witnessType = (SemanticTypeId)0;
+	result.witnessInterface = (SemanticTypeId)0;
 	if (!rawVtableInterface.isNone())
 	{
 		SemanticTypeCreateResult pointer = types.pointer(rawVtableInterface);
@@ -910,14 +936,26 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 				memberName[..memberLength]);
 			uint explicitCount = expressionGenericPostfixTypes(types, symbols, tree,
 				node, body, target, explicitTypes[..]);
+			// A slot of an interface table or of a `vtableof` witness is unbound: its receiver is
+			// the first argument, and the member is looked up by the arguments that follow it.
+			bool slotCall = !staticOwner && (!rawVtableInterface.isNone()
+				|| (!pointerReceiver && !types.interfaceDefinition(receiverType).isNone()));
+			uint slotFirst = slotCall && argumentCount != 0 ? 1 : 0;
+			if (slotCall)
+			{
+				SemanticTypeId slotOwner = rawVtableInterface.isNone() ? receiverType
+					: witnessSource;
+				expressionBindSlotReceiver(types, tree, node, &result,
+					arguments[..argumentCount], slotOwner, receiverType);
+			}
 			SemanticOverloadResult selected = staticOwner
 				? resolveSemanticStaticOverload(signatures, types, receiverSymbol,
 					receiverType, memberName[..memberLength], arguments[..argumentCount],
 					explicitTypes[..explicitCount], body.document, target)
 				: resolveSemanticReceiverOverload(signatures, types, receiverSymbol,
 					receiverArgumentType, memberName[..memberLength],
-					arguments[..argumentCount], explicitTypes[..explicitCount], body.document,
-					target, body.owner, symbols, memberInstance);
+					arguments[slotFirst..argumentCount], explicitTypes[..explicitCount],
+					body.document, target, body.owner, symbols, memberInstance);
 			// A method declared on a base class is a member of every derived
 			// receiver; the nearest declaring class wins.
 			SemanticTypeId declaringClass = receiverDeclarationType;
@@ -982,6 +1020,9 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 				for (uint genericIndex = 0; genericIndex < selected.inferredTypeCount;
 					genericIndex++)
 					result.genericTypeArguments[genericIndex] = selected.inferredTypes[genericIndex];
+				if (slotCall && !rawVtableInterface.isNone())
+					expressionBindWitnessSlotType(types, signatures, &result, called, selected,
+						witnessSource, receiverType, target);
 				SemanticTypeId returned = substituteSemanticParameterType(signatures, types,
 					called, called.getResultType(),
 					selected.inferredTypes[..selected.inferredTypeCount], target);
@@ -1179,9 +1220,7 @@ SemanticBoundExpressionDescriptor expressionPostfixType(
 					uint outParameters = 0;
 					if (!rawVtableInterface.isNone())
 					{
-						SemanticTypeId source = expressionVtableCapabilityInterface(
-							signatures, tree, primary, body, true);
-						SemanticTypeCreateResult receiverPointer = types.pointer(source);
+						SemanticTypeCreateResult receiverPointer = types.pointer(witnessSource);
 						if (receiverPointer.succeeded())
 							parameters[parameterCount++] = receiverPointer.type;
 					}
@@ -1398,6 +1437,71 @@ bool expressionRequiresMutableReceiver(
 		return ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.CONST_RECEIVER) == 0;
 	}
 	return true;
+}
+
+/// Records what a call of an unbound slot needs: the interface it reads the slot from, the
+/// receiver type its first argument must have, and the argument that has another type. [owner]
+/// is the type the receiver points to: the witnessed type, or the interface table's own type.
+void expressionBindSlotReceiver(
+	SemanticTypeSystem* types,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	SemanticBoundExpressionDescriptor* result,
+	SemanticTypeId[] arguments,
+	SemanticTypeId owner,
+	SemanticTypeId interfaceType)
+{
+	SemanticTypeCreateResult receiverPointer = types.pointer(owner);
+	if (!receiverPointer.succeeded())
+		return;
+	result.slotInterface = interfaceType;
+	result.slotReceiverType = receiverPointer.type;
+	if (arguments.length != 0 && !arguments[0].isNone()
+		&& semanticUnqualifiedType(types, arguments[0])
+			!= semanticUnqualifiedType(types, receiverPointer.type))
+		result.slotReceiverMismatchSpan = expressionCallArgumentSpan(tree, node, 0);
+}
+
+/// Records the function type of the witness slot [method] that a call reads and then calls: the
+/// witnessed type's pointer, then the slot's own parameters.
+void expressionBindWitnessSlotType(
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticBoundExpressionDescriptor* result,
+	SemanticSignatureDescriptor method,
+	SemanticOverloadResult selected,
+	SemanticTypeId witnessed,
+	SemanticTypeId receiverType,
+	ResolvedTarget* target)
+{
+	SemanticTypeCreateResult receiverPointer = types.pointer(witnessed);
+	if (!receiverPointer.succeeded())
+		return;
+	fixed SemanticTypeId[32] parameters = default;
+	uint parameterCount = 0;
+	uint inParameters = 0;
+	uint outParameters = 0;
+	parameters[parameterCount++] = receiverPointer.type;
+	for (uint parameter = 0; parameter < method.getParameterCount(); parameter++)
+	{
+		SemanticParameterDescriptor declared = signatures.getParameter(method.getId(), parameter);
+		if (declared.getKind() != SemanticParameterKind.VALUE || parameterCount == parameters.length)
+			continue;
+		if (((uint)declared.getFlags() & (uint)SemanticParameterFlags.IN) != 0)
+			inParameters |= (uint)1 << parameterCount;
+		if (((uint)declared.getFlags() & (uint)SemanticParameterFlags.OUT) != 0)
+			outParameters |= (uint)1 << parameterCount;
+		parameters[parameterCount++] = types.substituteGenericInstanceType(receiverType,
+			substituteSemanticParameterType(signatures, types, method, declared.getType(),
+				selected.inferredTypes[..selected.inferredTypeCount], target, true), target, true);
+	}
+	SemanticTypeId returned = types.substituteGenericInstanceType(receiverType,
+		substituteSemanticParameterType(signatures, types, method, method.getResultType(),
+			selected.inferredTypes[..selected.inferredTypeCount], target, true), target, true);
+	SemanticTypeCreateResult callable = types.callable(SemanticTypeKind.FUNCTION, returned,
+		parameters[..parameterCount], default, default, null, 0, inParameters, outParameters);
+	if (callable.succeeded())
+		result.witnessSlotType = callable.type;
 }
 
 SemanticTypeId expressionVtableCapabilityInterface(
