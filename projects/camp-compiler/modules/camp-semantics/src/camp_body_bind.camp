@@ -118,6 +118,7 @@ SemanticBodyBindResult bindSemanticBodyCore(
 		&& state.types.getType(signature.resultType).kind != SemanticTypeKind.VOID)
 		validateSemanticResultConversion(&state, bodyNode, signature.resultType);
 	validateSemanticConstructorFields(&state);
+	validateSemanticBaseUse(&state);
 	bindSemanticBodyDependencies(&state);
 	record.summary.localCount = state.localCount;
 	record.summary.reachableExit = bodyCanReachEnd(state.tree, bodyNode);
@@ -4947,6 +4948,166 @@ internal bool bodyIsExpressionKind(SyntaxNodeKind kind) =>
 internal bool bodyIsStatementKind(SyntaxNodeKind kind) =>
 	(uint)kind >= (uint)SyntaxNodeKind.BLOCK_STATEMENT
 	&& (uint)kind <= (uint)SyntaxNodeKind.EXPRESSION_STATEMENT;
+
+/// Reports whether [node] is the bare name `base`.
+internal bool bodyIsBaseName(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	if (node.kind != SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+		return false;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(tree, node, name);
+	return bodyTextEquals(name[..length], "base") && node.span.length == length;
+}
+
+/// Reports whether [node] is the call `base(args)`: a call of the bare name `base`.
+internal bool bodyIsBaseCall(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	if (node.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| bodyDirectNode(tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0
+		|| bodyDirectNode(tree, node, SyntaxNodeKind.MEMBER_POSTFIX, 0).id != (SyntaxId)0)
+		return false;
+	return bodyIsBaseName(tree, bodyFirstDirectNode(tree, node));
+}
+
+/// Reports whether [node] is a call `base.name(args)`.
+internal bool bodyIsBaseMemberCall(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	if (node.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| bodyDirectNode(tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0
+		|| bodyDirectNode(tree, node, SyntaxNodeKind.MEMBER_POSTFIX, 0).id == (SyntaxId)0)
+		return false;
+	return bodyIsBaseName(tree, bodyFirstDirectNode(tree, node));
+}
+
+/// Finds the base class constructor a constructor of [owner] runs when it does not call
+/// `base(...)`: the parameterless constructor of the nearest base class that declares constructors.
+/// [ancestor] is that class. Returns no signature when no base class declares constructors, and
+/// sets [unusable] when one does but none takes no source arguments.
+internal SemanticSignatureId bodyImplicitBaseConstructor(
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticTypeId owner,
+	ResolvedTarget* target,
+	out SemanticTypeId ancestor,
+	out bool unusable)
+{
+	fixed SemanticTypeId[1] noArguments = default;
+	unusable = false;
+	ancestor = types.getBaseClass(owner);
+	for (uint depth = 0; !ancestor.isNone() && depth < 32; depth++)
+	{
+		if (types.getType(ancestor).kind != SemanticTypeKind.CLASS)
+			break;
+		if (bodyDeclaresConstructor(signatures, types.getType(ancestor).symbol))
+		{
+			SemanticOverloadResult selected = resolveSemanticConstructor(signatures, types,
+				types.getType(ancestor).symbol, noArguments[..0], target);
+			unusable = !selected.succeeded();
+			return selected.succeeded() ? selected.signature : (SemanticSignatureId)0;
+		}
+		ancestor = types.getBaseClass(ancestor);
+	}
+	ancestor = (SemanticTypeId)0;
+	return (SemanticSignatureId)0;
+}
+
+/// Checks the base class initialization of a constructor and the base implementations the
+/// body calls. `base(...)` must be the first action of the constructor; without it the base class
+/// needs a constructor that takes no arguments; and `base.method()` needs an implementation.
+void validateSemanticBaseUse(SemanticBodyBindState* state)
+{
+	SemanticTypeId owner = state.types.findBySymbol(state.signature.owner);
+	if (owner.isNone() || state.types.getType(owner).kind != SemanticTypeKind.CLASS)
+		return;
+	if (state.signature.kind == SemanticCallableKind.CONSTRUCTOR)
+	{
+		SyntaxNodeDescriptor first = bodyFirstDirectNode(state.tree, state.body);
+		SyntaxNodeDescriptor firstAction = first.kind == SyntaxNodeKind.EXPRESSION_STATEMENT
+			? bodyFirstDirectNode(state.tree, first) : default;
+		bool hasBaseCall = false;
+		for (uint index = 0; index < state.tree.getNodeCount(); index++)
+		{
+			SyntaxNodeDescriptor node = default;
+			if (!state.tree.getNode(index, out node) || node.id == state.body.id
+				|| !bodySpanContains(state.body.span, node.span)
+				|| !bodyIsBaseCall(state.tree, node))
+				continue;
+			hasBaseCall = true;
+			if (node.id != firstAction.id)
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.BASE_CALL_PLACEMENT,
+					node.span);
+		}
+		SemanticTypeId ancestor;
+		bool unusable;
+		bodyImplicitBaseConstructor(state.types, state.signatures, owner, state.target,
+			out ancestor, out unusable);
+		if (!hasBaseCall && unusable)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.BASE_CONSTRUCTOR_REQUIRED,
+				state.body.span);
+	}
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node) || node.id == state.body.id
+			|| !bodySpanContains(state.body.span, node.span)
+			|| !bodyIsBaseMemberCall(state.tree, node))
+			continue;
+		SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
+			state.types, state.signatures, state.symbols, state.tree, node,
+			state.locals[..state.localCount], state.signature, state.target, state.constants);
+		if (bound.getSelectedSignature().isNone())
+			continue;
+		if (bodyBaseImplementation(state.types, state.signatures, state.types.getBaseClass(owner),
+			bound.getSelectedSignature()).isNone())
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.BASE_IMPLEMENTATION_MISSING,
+				bodyLastIdentifierSpan(state.tree, bodyDirectNode(state.tree, node,
+					SyntaxNodeKind.MEMBER_POSTFIX, 0)));
+	}
+}
+
+/// Finds the nearest implementation of [required] at or above the class [baseClass], skipping
+/// abstract declarations.
+internal SemanticSignatureId bodyBaseImplementation(
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticTypeId baseClass,
+	SemanticSignatureId required)
+{
+	for (SemanticTypeId current = baseClass; !current.isNone(); current = types.getBaseClass(current))
+	{
+		SemanticSignatureId found = signatures.findVirtualImplementation(types, current, required);
+		if (!found.isNone() && ((uint)signatures.getSignature(found).getFlags()
+			& (uint)SemanticCallableFlags.ABSTRACT) == 0)
+			return found;
+	}
+	return (SemanticSignatureId)0;
+}
+
+/// Reports whether the body [body] contains a `base(args)` call.
+internal bool bodyContainsBaseCall(SyntaxTree* tree, SyntaxNodeDescriptor body)
+{
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (tree.getNode(index, out node) && node.id != body.id
+			&& bodySpanContains(body.span, node.span) && bodyIsBaseCall(tree, node))
+			return true;
+	}
+	return false;
+}
+
+/// Reports whether the class [owner] declares a constructor of its own.
+internal bool bodyDeclaresConstructor(SemanticSignatureSet* signatures, SymbolId owner)
+{
+	for (uint index = 0; index < signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = signatures.getSignatureAt(index);
+		if (candidate.getOwner() == owner && candidate.getKind() == SemanticCallableKind.CONSTRUCTOR
+			&& ((uint)candidate.getFlags() & (uint)SemanticCallableFlags.GENERATED) == 0)
+			return true;
+	}
+	return false;
+}
 
 internal bool bodySpanContains(TextSpan outer, TextSpan inner) =>
 	inner.start >= outer.start
