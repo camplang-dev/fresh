@@ -22,6 +22,11 @@ internal struct ScalarLoweringState
 	fixed SemanticSignatureId[LOWERING_MAX_BODIES] receiverAdapters;
 	uint receiverAdapterCount;
 	uint receiverAdaptersLowered;
+	// Virtual and abstract methods whose slot is dispatched by this fragment, each needing one
+	// dispatch stub. Entries before dispatchStubsLowered already have their stub body.
+	fixed SemanticSignatureId[LOWERING_MAX_BODIES] dispatchStubs;
+	uint dispatchStubCount;
+	uint dispatchStubsLowered;
 	bool failed;
 	LoweringDiagnosticCode diagnostic;
 	SemanticSignatureId failedBody;
@@ -60,6 +65,10 @@ internal struct ScalarBodyState
 	LoweringValueId[] hoistedAllocations;
 	// The operand of a whole-carrier comparison that reads its carrier without decoding it.
 	SemanticExecutableValueId rawCarrierTarget;
+	// The body being lowered is the dispatch stub of its method: only the prologue that
+	// declares the method's physical parameters runs, then the stub forwards through the slot.
+	bool dispatchStub;
+	uint dispatchFirstInstruction;
 	LoweringLocalId returnCompanionParameter;
 	LoweringValueId returnCompanionAddress;
 	fixed LoweringValueId[32] returnPointerAddresses;
@@ -473,6 +482,13 @@ void lowerScalarDemand(ScalarLoweringState* state, SemanticSignatureId body,
 		scalarLowerReceiverAdapter(state, method);
 		scalarRecoverBodyFailure(state);
 	}
+	while (state != null && !state.failed && state.dispatchStubsLowered < state.dispatchStubCount)
+	{
+		SemanticSignatureId method = state.dispatchStubs[state.dispatchStubsLowered++];
+		lowerScalarDemandBody(state, method, LoweringDemandKind.DECLARED_DEPENDENCY, method,
+			dispatchStub: true);
+		scalarRecoverBodyFailure(state);
+	}
 }
 
 /// Reports whether a failure concerns only the body being lowered, so other
@@ -526,25 +542,29 @@ SemanticLoweringResult scalarFailureResult(ScalarLoweringState* state)
 }
 
 void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
-	LoweringDemandKind kind, SemanticSignatureId requestedBy, within allocator)
+	LoweringDemandKind kind, SemanticSignatureId requestedBy, bool dispatchStub = false,
+	within allocator)
 {
-	if (state == null || state.failed || scalarAlreadyDemanded(state, body))
+	if (state == null || state.failed || (!dispatchStub && scalarAlreadyDemanded(state, body)))
 		return;
-	if (state.demandCount == state.demandLimit)
+	if (!dispatchStub)
 	{
-		scalarFail(state, CAPACITY_EXCEEDED, body);
-		return;
+		if (state.demandCount == state.demandLimit)
+		{
+			scalarFail(state, CAPACITY_EXCEEDED, body);
+			return;
+		}
+		ScalarGenericDemand* demand = &state.demanded[state.demandCount++];
+		demand.body = body;
+		if (scalarLowerExpandedWrapper(state, body, kind, requestedBy))
+			return;
+		if (state.failed)
+			return;
 	}
-	ScalarGenericDemand* demand = &state.demanded[state.demandCount++];
-	demand.body = body;
-	if (scalarLowerExpandedWrapper(state, body, kind, requestedBy))
-		return;
-	if (state.failed)
-		return;
 	SemanticExecutableBindResult bound = bindSemanticExecutableBody(state.analysis,
 		state.types, state.signatures, state.inputs, state.symbols, body,
 		target: state.target, constants: state.constants,
-		configurationValues: state.configurationValues);
+		configurationValues: state.configurationValues, parametersOnly: dispatchStub);
 	if (!bound.succeeded())
 	{
 		if (bound.diagnostic.code == SemanticBodyDiagnosticCode.ERASED_LOCAL_REQUIRES_STACKALLOC)
@@ -590,9 +610,10 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 			return;
 		}
 		LoweringBodyId loweredBody = state.builder.appendBody(body, signature.symbol, rootOrigin,
-			resultType, resultScalar);
-		if ((uint)loweredBody == 0 || (uint)state.builder.appendDemand(body,
-			signature.symbol, kind, requestedBy) == 0)
+			resultType, resultScalar, dispatchStub ? LoweringBodyKind.DISPATCH_STUB
+				: LoweringBodyKind.SOURCE);
+		if ((uint)loweredBody == 0 || (!dispatchStub && (uint)state.builder.appendDemand(body,
+			signature.symbol, kind, requestedBy) == 0))
 		{
 			scalarFail(state, CAPACITY_EXCEEDED, body);
 			return;
@@ -658,9 +679,9 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 				.companions = companions, .ownedAllocations = ownedAllocations,
 				.pointerLocals = pointerLocals, .pointerValues = pointerValues,
 				.allocationAliases = allocationAliases, .contextAllocations = contextAllocations,
-				.hoistedAllocations = hoistedAllocations };
+				.hoistedAllocations = hoistedAllocations, .dispatchStub = dispatchStub };
 		lowerScalarBody(&local);
-		if (state.failed)
+		if (state.failed || dispatchStub)
 			return;
 		for (uint index = 0; index < executable.getValueCount(); index++)
 		{
@@ -1687,13 +1708,17 @@ bool scalarDestroyUsesExpandedWrapper(ScalarLoweringState* state, SymbolId symbo
 
 void lowerScalarBody(ScalarBodyState* state)
 {
-	for (uint blockIndex = 0; blockIndex < state.executable.getStatementCount(); blockIndex++)
+	// A dispatch stub has no statements of its own: it keeps the method's parameter
+	// declarations and forwards them through the slot in its one block.
+	uint statementBlockCount = state.dispatchStub ? 0 : state.executable.getStatementCount();
+	state.dispatchFirstInstruction = state.shared.builder.getInstructionCount();
+	for (uint blockIndex = 0; blockIndex < statementBlockCount; blockIndex++)
 	{
 		state.statementBlocks[blockIndex] = state.shared.builder.appendBlock(state.body, 0, 0);
 		if ((uint)state.statementBlocks[blockIndex] == 0) scalarFail(state.shared,
 			CAPACITY_EXCEEDED, state.executable.getOwner());
 	}
-	if (state.executable.getStatementCount() == 0)
+	if (statementBlockCount == 0)
 	{
 		state.statementBlocks[0] = state.shared.builder.appendBlock(state.body, 0, 0);
 		if ((uint)state.statementBlocks[0] == 0)
@@ -1708,6 +1733,8 @@ void lowerScalarBody(ScalarBodyState* state)
 	for (uint localIndex = 0; localIndex < state.executable.getLocalCount(); localIndex++)
 	{
 		SemanticExecutableLocalDescriptor local = state.executable.getLocal(localIndex);
+		if (state.dispatchStub && !local.isParameter())
+			continue;
 		SemanticTypeId localType = scalarBodyType(state, local.getType());
 		SemanticTypeId erasedLocal = scalarExpandedErasedStorage(state.shared, localType);
 		if (!erasedLocal.isNone() && scalarPrepareErasedStorage(state.shared, erasedLocal,
@@ -1844,6 +1871,11 @@ void lowerScalarBody(ScalarBodyState* state)
 	scalarPersistConstructorCapabilities(state, state.statementBlocks[0]);
 	if (state.shared.failed)
 		return;
+	if (state.dispatchStub)
+	{
+		scalarEmitDispatchStubBody(state);
+		return;
+	}
 	scalarHoistErasedLocalStorage(state);
 	if (state.shared.failed)
 		return;
@@ -7884,6 +7916,8 @@ internal struct ScalarPreparedCapture
 {
 	bool indirect;
 	SymbolId selected;
+	// How [selected] names its callee: a body's symbol, or a virtual method's dispatch stub.
+	LoweringOperandKind selectedKind;
 	SemanticTypeId prepType;
 	bool prepIsArray;
 	LoweringOpcode callOpcode;
@@ -7947,6 +7981,7 @@ internal bool scalarCapturePreparedCall(
 	// The leading operands of both protocol calls: the declaration's symbol, the
 	// `fn` value, or the delegate's function and context.
 	LoweringOpcode callOpcode = LoweringOpcode.CALL_DIRECT;
+	LoweringOperandKind selectedKind = LoweringOperandKind.SYMBOL;
 	uint planKey = value.getSelectedCallSpec().runtimePlanKey;
 	LoweringValueId target = (LoweringValueId)0;
 	LoweringValueId context = (LoweringValueId)0;
@@ -8015,27 +8050,26 @@ internal bool scalarCapturePreparedCall(
 	}
 	if (bufferPosition > capturedCount)
 		bufferPosition = capturedCount;
-	// A virtual method dispatches both protocol calls through the receiver's vtable slot,
-	// captured once with the receiver.
+	// A virtual method sends both protocol calls through its dispatch stub, so they select the
+	// same implementation.
 	if (!indirect && value.getKind() == SemanticExecutableValueKind.DIRECT_CALL
 		&& scalarVirtualDispatch(state.shared, value))
 	{
-		if (capturedCount == 0)
+		SemanticSignatureId stub = scalarDispatchRoot(state.shared, value.getSelectedSignature());
+		if (stub.isNone() || !scalarRequestDispatchStub(state.shared, stub))
 		{
 			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
 			return false;
 		}
-		target = scalarLoadVirtualFunction(state, state.shared.signatures.getSignature(
-			value.getSelectedSignature()), selected, pool[start], block, origin);
-		if ((uint)target == 0 || state.shared.failed)
-			return false;
-		callOpcode = LoweringOpcode.CALL_VIRTUAL;
+		selected = state.shared.signatures.getSignature(stub).getSymbol();
+		selectedKind = LoweringOperandKind.STUB;
 		planKey = state.shared.signatures.getSignature(
 			value.getSelectedSignature()).getCallSpec().runtimePlanKey;
 	}
 	*poolCount = start + capturedCount;
 	capture.indirect = indirect;
 	capture.selected = selected;
+	capture.selectedKind = selectedKind;
 	capture.prepType = prepType;
 	capture.prepIsArray = scalarIsOrdinaryArray(state.shared, prepType);
 	capture.callOpcode = callOpcode;
@@ -8087,7 +8121,8 @@ LoweringValueId scalarLowerPreparedCall(
 	LoweringValueId required = scalarEmitPreparedProtocolCall(state, block, origin,
 		capture.callOpcode, capture.planKey, capture.selected, capture.target, capture.context,
 		captured[capture.capturedStart..capture.capturedStart + capture.capturedCount],
-		capture.bufferPosition, defaultBuffer, defaultBufferLength, countType, requiredScalar);
+		capture.bufferPosition, defaultBuffer, defaultBufferLength, countType, requiredScalar,
+		capture.selectedKind);
 	if ((uint)required == 0 || state.shared.failed)
 		return (LoweringValueId)0;
 	// An error from the sizing call stops the protocol: a propagated error leaves the body, and a
@@ -8148,7 +8183,8 @@ LoweringValueId scalarLowerPreparedCall(
 	if ((uint)scalarEmitPreparedProtocolCall(state, writeBlock, origin, capture.callOpcode,
 		capture.planKey, capture.selected, capture.target, capture.context,
 		captured[capture.capturedStart..capture.capturedStart + capture.capturedCount],
-		capture.bufferPosition, storage, storageLength, countType, requiredScalar) == 0)
+		capture.bufferPosition, storage, storageLength, countType, requiredScalar,
+		capture.selectedKind) == 0)
 		return (LoweringValueId)0;
 	if (skipsWrite)
 	{
@@ -8289,10 +8325,11 @@ internal LoweringValueId scalarEmitPreparedProtocolCall(
 	LoweringValueId buffer,
 	LoweringValueId bufferLength,
 	SemanticTypeId countType,
-	LoweringScalarType requiredScalar)
+	LoweringScalarType requiredScalar,
+	LoweringOperandKind selectedKind)
 {
 	LoweringOperandId first = opcode == LoweringOpcode.CALL_DIRECT
-		? state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL, (uint)selected)
+		? state.shared.builder.appendOperand(selectedKind, (uint)selected)
 		: state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)target);
 	uint count = 1;
 	if ((uint)context != 0)
@@ -11583,15 +11620,13 @@ LoweringValueId scalarLowerVirtualCall(
 	SemanticSignatureDescriptor signature = state.shared.signatures.getSignature(
 		value.getSelectedSignature());
 	LoweringValueId receiver = scalarFirstValueOperand(state, value, block);
-	if ((uint)receiver == 0)
+	// A virtual call is an ordinary call of the method's dispatch stub; only the stub reads a slot.
+	SemanticSignatureId stub = scalarDispatchRoot(state.shared, value.getSelectedSignature());
+	if ((uint)receiver == 0 || stub.isNone() || !scalarRequestDispatchStub(state.shared, stub))
 	{
 		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
 		return (LoweringValueId)0;
 	}
-	LoweringValueId function = scalarLoadVirtualFunction(state, signature, selectedSymbol,
-		receiver, block, origin);
-	if ((uint)function == 0 || state.shared.failed)
-		return (LoweringValueId)0;
 	fixed LoweringValueId[128] arguments = default;
 	uint argumentCount = 0;
 	for (uint executableArgumentIndex = 0;
@@ -11606,14 +11641,114 @@ LoweringValueId scalarLowerVirtualCall(
 	}
 	if (state.shared.failed)
 		return (LoweringValueId)0;
-	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
-		(uint)function);
+	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.STUB,
+		(uint)state.shared.signatures.getSignature(stub).getSymbol());
 	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)receiver);
 	for (uint argumentIndex = 0; argumentIndex < argumentCount; argumentIndex++)
 		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
 			(uint)arguments[argumentIndex]);
-	return scalarEmitCallResult(state, block, LoweringOpcode.CALL_VIRTUAL, value.getType(),
+	return scalarEmitCallResult(state, block, LoweringOpcode.CALL_DIRECT, value.getType(),
 		origin, first, argumentCount + 2, semanticIndex, signature.getCallSpec().runtimePlanKey);
+}
+
+/// Finds the method whose slot a call of [selected] dispatches: the declaration that introduced
+/// the slot, which owns the dispatch stub for every override of it.
+SemanticSignatureId scalarDispatchRoot(ScalarLoweringState* state, SemanticSignatureId selected)
+{
+	if (selected.isNone())
+		return (SemanticSignatureId)0;
+	SemanticSignatureDescriptor signature = state.signatures.getSignature(selected);
+	SemanticTypeId classType = state.types.findBySymbol(signature.getOwner());
+	if (classType.isNone())
+		return (SemanticSignatureId)0;
+	scalarPrepareAggregateLayouts(state, classType);
+	uint slot = scalarVirtualSlotIndex(state, classType, signature.getSymbol());
+	if (slot == uint.MAX)
+		return (SemanticSignatureId)0;
+	return state.signatures.findBySymbol(scalarVirtualMethodAt(state, classType, slot));
+}
+
+/// Records that this fragment needs a dispatch stub for [method], once.
+bool scalarRequestDispatchStub(ScalarLoweringState* state, SemanticSignatureId method)
+{
+	for (uint index = 0; index < state.dispatchStubCount; index++)
+		if (state.dispatchStubs[index] == method)
+			return true;
+	if (state.dispatchStubCount == state.dispatchStubs.length)
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, method);
+		return false;
+	}
+	state.dispatchStubs[state.dispatchStubCount++] = method;
+	return true;
+}
+
+/// Completes a dispatch stub. It forwards each physical parameter its method declares to the
+/// implementation in the receiver's slot. This is the only place a virtual class method is
+/// dispatched; every call and every delegate binding goes through the stub.
+void scalarEmitDispatchStubBody(ScalarBodyState* state)
+{
+	ScalarLoweringState* shared = state.shared;
+	SemanticSignatureId method = state.executable.getOwner();
+	SemanticSignatureDescriptor signature = shared.signatures.getSignature(method);
+	LoweringBlockId block = state.statementBlocks[0];
+	LoweringOriginId origin = state.rootOrigin;
+	fixed LoweringValueId[128] parameters = default;
+	fixed uint[128] ordinals = default;
+	uint count = 0;
+	for (uint index = state.dispatchFirstInstruction; index < shared.builder.getInstructionCount();
+		index++)
+	{
+		LoweringInstructionDescriptor instruction = shared.builder.getInstruction(index);
+		if (instruction.getOpcode() != LoweringOpcode.PARAMETER
+			|| (uint)instruction.getResult() == 0)
+			continue;
+		if (count == parameters.length)
+		{
+			scalarFail(shared, CAPACITY_EXCEEDED, method);
+			return;
+		}
+		LoweringOperandDescriptor local = shared.builder.getOperand(
+			(uint)instruction.getFirstOperand() - 1);
+		uint ordinal = shared.builder.getLocal(local.getValue() - 1).getOrdinal();
+		uint position = count++;
+		while (position > 0 && ordinals[position - 1] > ordinal)
+		{
+			ordinals[position] = ordinals[position - 1];
+			parameters[position] = parameters[position - 1];
+			position--;
+		}
+		ordinals[position] = ordinal;
+		parameters[position] = instruction.getResult();
+	}
+	if (count == 0 || shared.failed)
+	{
+		scalarFail(shared, INVALID_BODY, method);
+		return;
+	}
+	LoweringValueId function = scalarLoadVirtualFunction(state, signature, signature.getSymbol(),
+		parameters[0], block, origin);
+	if ((uint)function == 0 || shared.failed)
+		return;
+	LoweringOperandId first = shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)function);
+	for (uint index = 0; index < count; index++)
+		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)parameters[index]);
+	SemanticTypeId resultType = scalarBodyResultType(shared, signature);
+	uint planKey = signature.getCallSpec().runtimePlanKey;
+	if (shared.types.getType(resultType).getKind() == SemanticTypeKind.VOID)
+	{
+		if (scalarAppendWrapperVoid(shared, method, block, origin, LoweringOpcode.CALL_VIRTUAL,
+			first, count + 1, planKey))
+			scalarAppendWrapperVoid(shared, method, block, origin, LoweringOpcode.RETURN);
+		return;
+	}
+	LoweringValueId result = scalarAppendWrapperValue(shared, method, block, origin,
+		LoweringOpcode.CALL_VIRTUAL, LoweringOperationKind.NONE, resultType,
+		LoweringValueCategory.CALL_RESULT, first, count + 1, planKey);
+	if ((uint)result != 0)
+		scalarAppendWrapperVoid(shared, method, block, origin, LoweringOpcode.RETURN,
+			shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)result), 1);
 }
 
 uint scalarInterfaceConversionDependencies(
@@ -12657,13 +12792,21 @@ LoweringValueId scalarLowerBoundMethod(
 		if ((uint)slotFunction == 0 || state.shared.failed)
 			return (LoweringValueId)0;
 	}
-	// A reference to a virtual method binds the implementation in the receiver's vtable slot, so
-	// the delegate keeps the dynamic dispatch of a direct call.
+	// A reference to a virtual method binds the method's dispatch stub, so the delegate keeps the
+	// dynamic dispatch of a direct call.
 	else if (receiverType.getKind() == SemanticTypeKind.POINTER
 		&& scalarVirtualDispatch(state.shared, value))
 	{
-		slotFunction = scalarLoadVirtualFunction(state, method, scalarSelectedSymbol(state, value),
-			context, block, origin);
+		SemanticSignatureId stub = scalarDispatchRoot(state.shared, value.getSelectedSignature());
+		if (stub.isNone() || !scalarRequestDispatchStub(state.shared, stub))
+		{
+			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+			return (LoweringValueId)0;
+		}
+		slotFunction = scalarEmitUnmappedValue(state, block, LoweringOpcode.FUNCTION_ADDRESS,
+			value.getType(), LoweringValueCategory.ADDRESS, origin,
+			state.shared.builder.appendOperand(LoweringOperandKind.STUB,
+				(uint)state.shared.signatures.getSignature(stub).getSymbol()), 1);
 		if ((uint)slotFunction == 0 || state.shared.failed)
 			return (LoweringValueId)0;
 	}
