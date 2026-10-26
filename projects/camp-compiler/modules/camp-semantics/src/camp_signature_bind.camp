@@ -149,6 +149,7 @@ public SemanticSignatureBindResult bindSemanticSignatures(
 		bindSemanticInterfaceMarkers(inputs, types, symbols, signatures);
 		validateSemanticSlotDefaults(types, signatures);
 		validateSemanticInterfaceImplementations(types, symbols, signatures);
+		validateSemanticVirtualHierarchy(inputs, types, symbols, signatures);
 		validateSemanticOptionalSlotIntroduction(types, symbols, signatures);
 		validateSemanticReferenceSizes(types, signatures);
 		validateSemanticWitnessMultiplicity(types, signatures);
@@ -2244,6 +2245,180 @@ SemanticSignatureBindResult validateSemanticInterfaceInheritance(
 				reported = true;
 				break;
 			}
+		}
+	}
+	return signatures.getDiagnosticCount() == 0 ? { OperationStatus.OK }
+		: signatureFirstFailure(signatures);
+}
+
+/// Returns whether the class [classSymbol] is declared with the modifier [text].
+bool signatureClassHasModifier(SymbolIndexInput[] inputs, SymbolIndex* symbols,
+	SymbolId classSymbol, const char[] text)
+{
+	SymbolDescriptor symbol = signatureSymbolById(symbols, classSymbol);
+	SyntaxTree* tree = signatureSourceTree(inputs, symbol.document);
+	if (tree == null)
+		return false;
+	return semanticNodeHasDirectToken(tree, signatureSourceNode(tree, symbol.span,
+		SyntaxNodeKind.TYPE_DECLARATION), text);
+}
+
+/// Returns the signature of the destructor the class [classType] declares, or none.
+SemanticSignatureId signatureDeclaredDestructor(SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures, SemanticTypeId classType)
+{
+	SymbolId owner = types.getType(classType).symbol;
+	for (uint index = 0; index < signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = signatures.getSignatureAt(index);
+		if (candidate.owner == owner && candidate.kind == SemanticCallableKind.DESTRUCTOR
+			&& ((uint)candidate.flags & (uint)SemanticCallableFlags.GENERATED) == 0)
+			return candidate.id;
+	}
+	return (SemanticSignatureId)0;
+}
+
+/// Reports `override` and `sealed` methods that match no inherited virtual or abstract method,
+/// and the destructor rules of a virtual hierarchy: a derived class declares a destructor only
+/// when the root declares a virtual or abstract one, implements an inherited virtual destructor
+/// with `override` or `sealed`, and a concrete class implements an abstract destructor.
+SemanticSignatureBindResult validateSemanticVirtualHierarchy(
+	SymbolIndexInput[] inputs,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures)
+{
+	uint slotFlags = (uint)SemanticCallableFlags.VIRTUAL | (uint)SemanticCallableFlags.ABSTRACT
+		| (uint)SemanticCallableFlags.OVERRIDE | (uint)SemanticCallableFlags.SEALED;
+	uint implementFlags = (uint)SemanticCallableFlags.OVERRIDE | (uint)SemanticCallableFlags.SEALED;
+	for (uint index = 0; index < signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor member = signatures.getSignatureAt(index);
+		SemanticTypeId owner = types.findBySymbol(member.owner);
+		if (owner.isNone() || types.getType(owner).kind != SemanticTypeKind.CLASS
+			|| ((uint)member.flags & (uint)SemanticCallableFlags.GENERATED) != 0)
+			continue;
+		TextSpan nameSpan = signatureSymbolById(symbols, member.symbol).nameSpan;
+		if (member.kind == SemanticCallableKind.METHOD && ((uint)member.flags & implementFlags) != 0)
+		{
+			bool matched = false;
+			for (uint ancestorIndex = 0; ancestorIndex < signatures.getSignatureCount() && !matched;
+				ancestorIndex++)
+			{
+				SemanticSignatureDescriptor inherited = signatures.getSignatureAt(ancestorIndex);
+				matched = inherited.owner != member.owner
+					&& inherited.kind == SemanticCallableKind.METHOD
+					&& ((uint)inherited.flags & slotFlags) != 0
+					&& inherited.getSourceName().compareTo(member.getSourceName()) == 0
+					&& types.isDerivedFrom(owner, types.findBySymbol(inherited.owner));
+			}
+			SemanticSignatureDiagnosticCode missingCode =
+				((uint)member.flags & (uint)SemanticCallableFlags.OVERRIDE) != 0
+					? SemanticSignatureDiagnosticCode.OVERRIDE_WITHOUT_SLOT
+					: SemanticSignatureDiagnosticCode.SEALED_WITHOUT_SLOT;
+			if (!matched && signatureRecordFailure(signatures,
+				signatureDescriptorFailure(missingCode, member, nameSpan)))
+				return signatureFirstFailure(signatures);
+			continue;
+		}
+		if (member.kind != SemanticCallableKind.DESTRUCTOR || types.getBaseClass(owner).isNone())
+			continue;
+		// The nearest inherited destructor, and the root of the hierarchy.
+		SemanticSignatureId inheritedId = (SemanticSignatureId)0;
+		SemanticTypeId root = owner;
+		for (SemanticTypeId ancestor = types.getBaseClass(owner); !ancestor.isNone();
+			ancestor = types.getBaseClass(ancestor))
+		{
+			SemanticTypeId definition = semanticEscapedDefinition(types, ancestor);
+			root = definition;
+			if (inheritedId.isNone())
+				inheritedId = signatureDeclaredDestructor(types, signatures, definition);
+		}
+		SemanticSignatureId rootId = signatureDeclaredDestructor(types, signatures, root);
+		bool rootSlot = !rootId.isNone() && ((uint)signatures.getSignature(rootId).flags
+			& ((uint)SemanticCallableFlags.VIRTUAL | (uint)SemanticCallableFlags.ABSTRACT)) != 0;
+		bool virtualRoot = signatureClassHasModifier(inputs, symbols, types.getType(root).symbol,
+			"virtual") || signatureClassHasModifier(inputs, symbols, types.getType(root).symbol,
+			"abstract");
+		SemanticSignatureDiagnosticCode code = SemanticSignatureDiagnosticCode.NONE;
+		if (virtualRoot && !rootSlot)
+			code = SemanticSignatureDiagnosticCode.DESTRUCTOR_NOT_IN_ROOT_SLOT;
+		else if (!inheritedId.isNone() && ((uint)signatures.getSignature(inheritedId).flags & slotFlags) != 0
+			&& ((uint)member.flags & implementFlags) == 0)
+			code = SemanticSignatureDiagnosticCode.DESTRUCTOR_NEEDS_OVERRIDE;
+		if (code != SemanticSignatureDiagnosticCode.NONE && signatureRecordFailure(signatures,
+			signatureDescriptorFailure(code, member, nameSpan)))
+			return signatureFirstFailure(signatures);
+	}
+	// A concrete class that declares no destructor still has to implement an abstract one.
+	for (uint typeIndex = 0; typeIndex < types.getTypeCount(); typeIndex++)
+	{
+		SemanticTypeDescriptor candidate = types.getType((SemanticTypeId)(typeIndex + 1));
+		if (candidate.kind != SemanticTypeKind.CLASS || (uint)candidate.symbol == 0
+			|| types.getBaseClass(candidate.id).isNone()
+			|| !signatureDeclaredDestructor(types, signatures, candidate.id).isNone()
+			|| signatureClassHasModifier(inputs, symbols, candidate.symbol, "abstract"))
+			continue;
+		for (SemanticTypeId ancestor = types.getBaseClass(candidate.id); !ancestor.isNone();
+			ancestor = types.getBaseClass(ancestor))
+		{
+			SemanticSignatureId inheritedId = signatureDeclaredDestructor(types, signatures,
+				semanticEscapedDefinition(types, ancestor));
+			if (inheritedId.isNone())
+				continue;
+			if (((uint)signatures.getSignature(inheritedId).flags
+				& (uint)SemanticCallableFlags.ABSTRACT) != 0)
+			{
+				SymbolDescriptor symbol = signatureSymbolById(symbols, candidate.symbol);
+				if (signatureRecordFailure(signatures, signatureSourceFailure(
+					SemanticSignatureDiagnosticCode.ABSTRACT_DESTRUCTOR_UNIMPLEMENTED,
+					symbol.document, symbol.nameSpan)))
+					return signatureFirstFailure(signatures);
+			}
+			break;
+		}
+	}
+	// A concrete class has to implement every abstract method it inherits.
+	for (uint typeIndex = 0; typeIndex < types.getTypeCount(); typeIndex++)
+	{
+		SemanticTypeDescriptor candidate = types.getType((SemanticTypeId)(typeIndex + 1));
+		if (candidate.kind != SemanticTypeKind.CLASS || (uint)candidate.symbol == 0
+			|| types.getBaseClass(candidate.id).isNone()
+			|| signatureClassHasModifier(inputs, symbols, candidate.symbol, "abstract"))
+			continue;
+		bool unimplemented = false;
+		for (uint abstractIndex = 0; abstractIndex < signatures.getSignatureCount() && !unimplemented;
+			abstractIndex++)
+		{
+			SemanticSignatureDescriptor required = signatures.getSignatureAt(abstractIndex);
+			SemanticTypeId declaring = types.findBySymbol(required.owner);
+			if (required.kind != SemanticCallableKind.METHOD
+				|| ((uint)required.flags & (uint)SemanticCallableFlags.ABSTRACT) == 0
+				|| declaring.isNone() || declaring == candidate.id
+				|| !types.isDerivedFrom(candidate.id, declaring))
+				continue;
+			bool implemented = false;
+			for (uint implIndex = 0; implIndex < signatures.getSignatureCount() && !implemented;
+				implIndex++)
+			{
+				SemanticSignatureDescriptor implementation = signatures.getSignatureAt(implIndex);
+				SemanticTypeId implementer = types.findBySymbol(implementation.owner);
+				implemented = implementation.kind == SemanticCallableKind.METHOD
+					&& ((uint)implementation.flags & implementFlags) != 0
+					&& implementation.owner != required.owner && !implementer.isNone()
+					&& implementation.getSourceName().compareTo(required.getSourceName()) == 0
+					&& types.isDerivedFrom(candidate.id, implementer)
+					&& types.isDerivedFrom(implementer, declaring);
+			}
+			unimplemented = !implemented;
+		}
+		if (unimplemented)
+		{
+			SymbolDescriptor symbol = signatureSymbolById(symbols, candidate.symbol);
+			if (signatureRecordFailure(signatures, signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.ABSTRACT_MEMBER_UNIMPLEMENTED,
+				symbol.document, symbol.nameSpan)))
+				return signatureFirstFailure(signatures);
 		}
 	}
 	return signatures.getDiagnosticCount() == 0 ? { OperationStatus.OK }
