@@ -745,7 +745,8 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 				}
 			}
 			if (value.getKind() == SemanticExecutableValueKind.CONSTRUCTION
-				&& scalarSelectedIsDefaultInitializer(state, value))
+				&& (value.getSelectedSignature().isNone()
+					|| scalarSelectedIsDefaultInitializer(state, value)))
 			{
 				// A class without constructors runs the constructor of its base class part.
 				SemanticSignatureId inherited = state.signatures.findBySymbol(
@@ -764,6 +765,29 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 				&& scalarIsInterfacePointer(state, value.getType()))
 				dependencyCount = scalarInterfaceConversionDependencies(&local, executable,
 					value, dependencies, dependencyCount);
+			if (value.getKind() == SemanticExecutableValueKind.CONSTRUCTION
+				&& (value.getSelectedSignature().isNone()
+					|| scalarSelectedIsDefaultInitializer(state, value)))
+			{
+				// A class without constructors supplies the capabilities its base class
+				// constructor takes, so that constructor is run from this body.
+				SemanticTypeId capabilityAncestor;
+				SemanticSignatureId capabilityBase = scalarCapabilityBaseConstructor(state,
+					value.getStorageType(), out capabilityAncestor);
+				if (!capabilityBase.isNone())
+				{
+					if (dependencyCount == dependencies.length)
+					{
+						scalarFail(state, CAPACITY_EXCEEDED, body);
+						return;
+					}
+					dependencies[dependencyCount++] = capabilityBase;
+					dependencyCount = scalarVtableCapabilityDependencies(state,
+						semanticExecutableAncestorConstruction(value, capabilityAncestor),
+						state.signatures.getSignature(capabilityBase), capabilityAncestor,
+						dependencies, dependencyCount);
+				}
+			}
 			if (value.getKind() == SemanticExecutableValueKind.CONSTRUCTION)
 			{
 				dependencyCount = scalarConstructionVirtualDependencies(state, value,
@@ -6787,6 +6811,8 @@ bool scalarSelectedIsDefaultInitializer(
 /// the constructor that takes no arguments of the nearest base class that declares constructors.
 SymbolId scalarInheritedConstructor(ScalarLoweringState* state, SemanticTypeId classType)
 {
+	if (state.types.getType(classType).getKind() == SemanticTypeKind.GENERIC_INSTANCE)
+		classType = state.types.getType(classType).relatedType;
 	if (state.types.getType(classType).getKind() != SemanticTypeKind.CLASS)
 		return (SymbolId)0;
 	SemanticTypeId ancestor = state.types.getBaseClassDefinition(classType);
@@ -6829,6 +6855,64 @@ void scalarRunInheritedConstructor(
 	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)allocation);
 	scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTRUCT, allocationType,
 		LoweringValueCategory.ADDRESS, origin, first, 2);
+}
+
+/// Finds the base class constructor that a class without a constructor of its own runs for its
+/// base class part when that constructor takes only capabilities, which the construction supplies
+/// from the concrete types of the class. [ancestor] is the construction of the base class that
+/// declares it, as [classType] holds it.
+SemanticSignatureId scalarCapabilityBaseConstructor(
+	ScalarLoweringState* state,
+	SemanticTypeId classType,
+	out SemanticTypeId ancestor)
+{
+	ancestor = (SemanticTypeId)0;
+	SemanticTypeId definition = classType;
+	if (state.types.getType(classType).getKind() == SemanticTypeKind.GENERIC_INSTANCE)
+		definition = state.types.getType(classType).relatedType;
+	if (state.types.getType(definition).getKind() != SemanticTypeKind.CLASS)
+		return (SemanticSignatureId)0;
+	SemanticImplicitBaseConstruction inherited = semanticImplicitBaseConstruction(state.types,
+		state.signatures, definition, state.target);
+	if (inherited.getConstructor().isNone() || !inherited.takesOnlyCapabilities())
+		return (SemanticSignatureId)0;
+	ancestor = inherited.getAncestor();
+	if (definition != classType && state.types.getType(ancestor).getKind()
+		== SemanticTypeKind.GENERIC_INSTANCE)
+		ancestor = state.types.substituteGenericInstanceType(classType, ancestor, state.target);
+	return inherited.getConstructor();
+}
+
+/// Runs, on the new object of the class without a constructor that [construction] creates, the
+/// base class constructor that takes only capabilities, supplying each from the concrete types
+/// the class derives from. A base constructor that takes nothing runs inside the generated
+/// creation instead.
+void scalarRunCapabilityBaseConstructor(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor construction,
+	LoweringValueId allocation,
+	LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	SemanticTypeId ancestor;
+	SemanticSignatureId constructor = scalarCapabilityBaseConstructor(state.shared,
+		construction.getStorageType(), out ancestor);
+	if (constructor.isNone() || (uint)allocation == 0)
+		return;
+	SemanticSignatureDescriptor selected = state.shared.signatures.getSignature(constructor);
+	fixed LoweringValueId[32] capabilities = default;
+	uint count = scalarAppendCallCapabilities(state,
+		semanticExecutableAncestorConstruction(construction, ancestor), selected, block,
+		capabilities[..], 0);
+	if (state.shared.failed)
+		return;
+	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
+		(uint)selected.getSymbol());
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)allocation);
+	for (uint index = 0; index < count; index++)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)capabilities[index]);
+	scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTRUCT, construction.getType(),
+		LoweringValueCategory.ADDRESS, origin, first, count + 2);
 }
 
 LoweringValueId scalarLowerConstruction(
@@ -6894,10 +6978,13 @@ LoweringValueId scalarLowerConstruction(
 		for (uint emittedIndex = 0; emittedIndex < argumentCount; emittedIndex++)
 			state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
 				(uint)arguments[emittedIndex]);
-		return scalarEmitValue(state, block, LoweringOpcode.CALL_DIRECT,
+		LoweringValueId created = scalarEmitValue(state, block, LoweringOpcode.CALL_DIRECT,
 			LoweringOperationKind.NONE, value.getType(), LoweringValueCategory.CALL_RESULT,
 			origin, first, argumentCount + 1, semanticIndex,
 			value.getSelectedCallSpec().runtimePlanKey);
+		if ((uint)created != 0 && scalarSelectedIsDefaultInitializer(state.shared, value))
+			scalarRunCapabilityBaseConstructor(state, value, created, block, origin);
+		return state.shared.failed ? (LoweringValueId)0 : created;
 	}
 	bool erasedStorage = state.shared.types.getType(storageType).getKind()
 		== SemanticTypeKind.GENERIC_PARAMETER;
@@ -7139,6 +7226,7 @@ LoweringValueId scalarLowerConstruction(
 	if (value.getSelectedSignature().isNone() || scalarConstructsDefaultInContext(state, value))
 	{
 		scalarRunInheritedConstructor(state, storageType, value.getType(), allocation, block, origin);
+		scalarRunCapabilityBaseConstructor(state, value, allocation, block, origin);
 		if (state.shared.failed)
 			return (LoweringValueId)0;
 		state.values[semanticIndex] = allocation;
@@ -7153,6 +7241,7 @@ LoweringValueId scalarLowerConstruction(
 	if (scalarSelectedIsDefaultInitializer(state.shared, value))
 	{
 		scalarRunInheritedConstructor(state, storageType, value.getType(), allocation, block, origin);
+		scalarRunCapabilityBaseConstructor(state, value, allocation, block, origin);
 		if (state.shared.failed)
 			return (LoweringValueId)0;
 	}
