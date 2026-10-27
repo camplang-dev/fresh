@@ -243,7 +243,7 @@ Owner rulings, 2026-10-27 (also matrix section 6, rulings 10–12):
   withdrawn the same day.)
 - **12. The bootstrap is always fixed before beta.** No beta-first goldens.
 
-Open: the `Pointer<T>: Box<T*>` row for 16-2-07 waits for the BUG-404 fix. Found while writing the step 7 golden and not filed (owner agreement needed): a method call straight through a constructed-interface field of a generic class (`Holder<T> { Get<T>* source; T* run() { return this.source.get(); } }`) emits invalid C in the bootstrap (`(*((Get **)(this->source))).get(...)`); copying the field to a local first works (`beta/tmp/p58/h1.camp`, `h5.camp`). Beta builds it.
+Open: the `Pointer<T>: Box<T*>` row for 16-2-07 waits for the BUG-404 fix. Found while writing the step 7 golden and filed as BUG-405 on 2026-10-27: a method call straight through a constructed-interface field of a generic class (`Holder<T> { Get<T>* source; T* run() { return this.source.get(); } }`) emits invalid C in the bootstrap (`(*((Get **)(this->source))).get(...)`); copying the field to a local first works (`beta/tmp/p58/h1.camp`, `h5.camp`). Beta builds it.
 
 The retained free without `within` (section 1) is resolved by the BUG-399 fix,
 and step 6 was done without a ticket at the owner's instruction.
