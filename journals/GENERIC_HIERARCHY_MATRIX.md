@@ -149,6 +149,16 @@ declaration-stage failure suppresses body diagnostics.
 9. **Dropped.** Generics and virtuality are separate features; the existing
    cross-artifact rule applies unchanged.
 
+Later rulings (2026-10-27, after the probe findings):
+
+10. **Finding I.** A derived class of a retained-allocator root declares a
+    parameterless destructor (`override ~Sub()`), overriding the root's
+    parameterless slot; the `within`-destructor pairing does not apply there.
+11. **`sizeof(T)`** returns the size of `T`, never of its carrier (`T: int`
+    constructed with `short` gives 2). This conflicts with golden 04-1-35,
+    which asserts the carrier size; see the plan, section 4.
+12. **The bootstrap is always fixed before beta.** No beta-first golden rows.
+
 Open readings I will follow unless corrected: ruling 4's example names; ruling
 8's "go through the witness explicitly" (I do not see how a derived method names
 a witness it did not receive, so no positive test is planned for it).
@@ -182,8 +192,13 @@ Fill in per golden as work proceeds: `Bootstrap` = passes / bug BUG-nnn;
 ## 8. Probe findings (2026-10-27, bootstrap `3c8d9238`, owner AFK)
 
 Probes live in `beta/tmp/p50/` (`g01`..`g16` are the golden drafts; `m*`, `n*`,
-`r*`, `s*`, `t*`, `u*`, `v*`, `q*` are minimal repros). Nothing below has been
-filed: bootstrap bugs need owner agreement. Each is a candidate with a repro.
+`r*`, `s*`, `t*`, `u*`, `v*`, `q*` are minimal repros). Filed 2026-10-27 after
+re-checking each repro on the release build `dev/bin/campc`: A BUG-390, B
+BUG-391, C BUG-392, D BUG-393, E BUG-394, F BUG-395, G BUG-396, H BUG-397, K
+BUG-398, I BUG-399 (after ruling 10). Ruling 11 added BUG-400: `sizeof(T)` of a
+represented `T` reports the carrier size, so the value quoted under E is itself
+wrong. J is not a bug. The beta plan is
+[GENERIC_HIERARCHY_PLAN.md](GENERIC_HIERARCHY_PLAN.md).
 
 | # | Finding | Repro | Effect on the matrix |
 |---|---|---|---|
