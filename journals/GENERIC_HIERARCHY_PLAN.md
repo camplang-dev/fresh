@@ -39,8 +39,8 @@ Gaps found while probing, outside A–K but blocking their goldens:
   deleting through the root pointer works. The bootstrap is correct here, so
   this is not blocked. Cause: `semanticExecutableFindLifecycleDestroy`
   (`camp_executable_bind.camp`) looks only at the static class.
-- **Step 2 probes found three bootstrap problems** (candidates; filing needs
-  owner agreement; probes in `beta/tmp/p53/bugs/`, beta handles all three):
+- **Step 2 probes found three bootstrap problems**, filed 2026-10-27 (L is
+  BUG-401, M BUG-402, N BUG-403; probes in `beta/tmp/p53/bugs/`, beta handles all three):
   - **L. Stack overflow.** A derived generic class that names its type
     parameter like its base and overrides a method whose signature mentions it
     (`sealed class Tagged<T>: Box<T> { override T* peek() ... }`) overflows the
@@ -251,7 +251,6 @@ Open:
 
 1. **Retained free without `within`** (section 1): file as a bootstrap bug?
 2. **A ticket for step 6.**
-3. **Whether to file L, M and N** (section 1 gaps).
 
 ## 5. Risk
 
