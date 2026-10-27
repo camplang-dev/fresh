@@ -28,7 +28,7 @@ dropped.
 | F | Base and derived both retain one capability; derived ctor omits evidence the base needs | BUG-395 | Retention works. The omission fails unlocated instead of reporting the missing capability | d948 (step 4) |
 | G | Explicit evidence in `base(...)` by generated name for a differently named parameter | BUG-396 | works | none |
 | H | `sealed` interface implementer stored in a heap field | BUG-397 | works | golden row only (group 12) |
-| I | Derived class of a retained-allocator root, with a destructor | BUG-399 | `override ~Sub()` is rejected ("must declare a within parameter"); `override ~Sub(within allocator)` fails at run time; with no derived destructor, the root destructor does not run (gap X) | step 6, no ticket yet |
+| I | Derived class of a retained-allocator root, with a destructor | BUG-399 | fixed in step 6: `override ~Sub()` is accepted and frees once through the retained allocator whichever class the pointer names; `override ~Sub(within allocator)` is `OVERRIDE_SHAPE_MISMATCH`; the pairing check applies to root classes only | none |
 | J | N into V forwarding is valid | not a bug | done | none |
 | K | Interface marker on an override is a diagnostic | BUG-398 | done (`MARKER_REIMPLEMENTS_INTERFACE`); the bootstrap now agrees, so the 16-2-15 marker row is on both | none |
 
@@ -59,7 +59,7 @@ Gaps found while probing, outside A–K but blocking their goldens:
 - **3d71 masks results.** A generic constructor that leaves a field unassigned
   fails unlocated, which made several first-round probes look like E or F. The
   bootstrap accepts the generic form, so this is not blocked.
-- **Retained allocator free without `within`** (observation, not filed). A
+- **Retained allocator free without `within`** (resolved by the BUG-399 fix; both compilers free through the retained allocator). A
   plain retained-allocator root (`Retained(within this.allocator)`) built with
   `within (a) new Retained()` and deleted outside any `within` block is freed
   through its retained allocator by beta. The bootstrap does not call the
@@ -218,7 +218,7 @@ before beta work on it starts.
 | 3 | f0c8 | — | Inherited destructor on `delete`: `semanticExecutableFindLifecycleDestroy` resolves the nearest class in the `resolveBaseClass` chain that declares a destructor (every class has a default `destroy` helper, so the walk keys on the destructor). **Done** | 16-2-01 `part4()` |
 | 4 | d948 | BUG-394, BUG-395 | §2.2: `semanticCapabilityEvidence`; `validateSemanticSizeof` reports `MISSING_SIZE_CAPABILITY`; a core for `validateSemanticCallCapabilities` that `validateSemanticBaseUse` also runs for a declared constructor's implicit base initializer; `scalarLowerSizeCapability` as the single size producer; consider 2677 (left open: a separate language question). **Done** | 16-2-09 integer-represented rows, the 16-2-07 integer-represented base row, the 16-2-17 cap rows; groups 13, 16 |
 | 5 | 6ac7 (depends on d948) | BUG-393, BUG-395 | §2.3: `semanticImplicitBaseConstruction` (public, `camp_body_bind.camp`) decides once; `validateSemanticBaseConstructors` rejects a capability the class's own parameter would have to supply (`semanticImplicitBaseLacksEvidence`); the lowering runs a capability-only base constructor at the construction of a constructor-less class (`scalarRunCapabilityBaseConstructor`) and `scalarInheritedConstructor` follows a generic class's definition. **Done, with one deviation:** `scalarInheritedConstructor` and `scalarRunInheritedConstructor` stay for the zero-parameter base constructor, which the generated `create` runs for every caller (including a witness `new T()`); a `BASE_INITIALIZER` value on the construction was not used because the construction is an expression with no statement to attach it to, and the wrapper has no body state to lower typename and witness capabilities. A base constructor with `within` or defaulted parameters is still not run for a class without a constructor. | 16-2-07, 16-2-08 activated; 16-2-16 cap-only rows; 16-2-01 `part5()` |
-| 6 | none yet | BUG-399 | Ruling 10: the destructor-pairing check ("must declare a within parameter…") applies to root classes only, and a derived destructor must match the root's (no destructor under a non-virtual root; override with or without `within` as the root's virtual destructor has it); a `within` destructor overriding a parameterless slot is `OVERRIDE_SHAPE_MISMATCH` through the step 2 relation | 16-2-11 destructor row, 16-2-17 error row |
+| 6 | none (done without one, at the owner's instruction) | BUG-399 | Ruling 10. `validateSemanticClassLifecycle` applies the destructor and constructor within pairing to root classes only; `validateSemanticVirtualHierarchy` reports `OVERRIDE_SHAPE_MISMATCH` for a derived destructor whose `within` presence differs from the root destructor's, and `DESTRUCTOR_NOT_IN_ROOT_SLOT` for any derived destructor whose root declares no virtual or abstract destructor (the bootstrap does the same for a root that is not a virtual class; the message no longer says "virtual hierarchy"); `semanticExecutableFindLifecycleDestroy` returns the `destroy` helper of the nearest class in the chain that holds a retained allocator, so a delete through any class of such a chain frees once through the retained field (`semanticExecutableClassRetainsAllocator`). **Done** | 16-2-11 retained-destructor rows; 16-1-11 non-virtual root rows; 16-1-12 `within` shape rows (the plan named 16-2-17, but a declaration-stage error there would hide that golden's body-stage errors) |
 | 7 | — | BUG-391, BUG-392, BUG-397 | Beta already passes these | B row in 16-2-01, C rows in 16-2-06 and 16-2-14, H in a group 12 golden (ID to approve) |
 
 ## 4. Rulings and open items
@@ -243,10 +243,8 @@ Owner rulings, 2026-10-27 (also matrix section 6, rulings 10–12):
   withdrawn the same day.)
 - **12. The bootstrap is always fixed before beta.** No beta-first goldens.
 
-Open:
-
-1. **Retained free without `within`** (section 1): file as a bootstrap bug?
-2. **A ticket for step 6.**
+Open: none. The retained free without `within` (section 1) is resolved by the
+BUG-399 fix, and step 6 was done without a ticket at the owner's instruction.
 
 ## 5. Risk
 
