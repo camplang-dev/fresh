@@ -190,18 +190,23 @@ before beta work on it starts.
 | 3 | f0c8 | — | Inherited destructor on `delete`: `semanticExecutableFindLifecycleDestroy` resolves the nearest class in the `resolveBaseClass` chain that has a destroy helper | 16-2-01 P6 extended |
 | 4 | d948 | BUG-394, BUG-395 | §2.2: `semanticCapabilityEvidence`; `validateSemanticSizeof` reports `MISSING_SIZE_CAPABILITY`; a core for `validateSemanticCallCapabilities` that `validateSemanticBaseUse` also runs for a declared constructor's implicit base initializer; `scalarLowerSizeCapability` as the single size producer; consider 2677 | 16-2-09 integer-represented rows, the 16-2-07 integer-represented base row, the 16-2-17 cap rows; groups 13, 16 |
 | 5 | 6ac7 (depends on d948) | BUG-393, BUG-395 | §2.3: `semanticImplicitBaseConstruction`; base initializer for constructor-less constructions; delete the lowering copies | activate 16-2-07, 16-2-08; 16-2-16 cap-only rows |
-| 6 | none yet | BUG-399 | Ruling 10: the destructor-pairing check ("must declare a within parameter…") accepts a parameterless override under a retained root; a `within` destructor overriding a parameterless slot is `OVERRIDE_SHAPE_MISMATCH` through the step 2 relation | 16-2-11 destructor row, 16-2-17 error row |
+| 6 | none yet | BUG-399 | Ruling 10: the destructor-pairing check ("must declare a within parameter…") applies to root classes only, and a derived destructor must match the root's (no destructor under a non-virtual root; override with or without `within` as the root's virtual destructor has it); a `within` destructor overriding a parameterless slot is `OVERRIDE_SHAPE_MISMATCH` through the step 2 relation | 16-2-11 destructor row, 16-2-17 error row |
 | 7 | — | BUG-391, BUG-392, BUG-397 | Beta already passes these | B row in 16-2-01, C rows in 16-2-06 and 16-2-14, H in a group 12 golden (ID to approve) |
 
 ## 4. Rulings and open items
 
 Owner rulings, 2026-10-27 (also matrix section 6, rulings 10–12):
 
-- **10. Finding I.** A derived class of a retained-allocator root declares a
-  parameterless destructor (`override ~Sub()`), overriding the root's
-  parameterless slot. Doc 10's pairing of a `within` constructor with a
-  `within` destructor does not apply under a retained root; the doc update is
-  the docs owner's.
+- **10. Finding I.** Doc 10's required pairing of a non-`this` `within`
+  constructor with a `within` destructor applies to root classes only. The
+  destructor of a derived class follows the root's destructor:
+  - root destructor non-virtual: the derived class declares no destructor;
+  - root destructor virtual with `within`: a derived destructor, if any, is an
+    override with `within`;
+  - root destructor virtual without `within` (the retained-allocator root): a
+    derived destructor, if any, is an override without `within`
+    (`override ~Sub()`).
+  The doc update is the docs owner's.
 - **11. `sizeof(T)` of an integer-represented `T`** is the representation's
   storage width, per semantics 06 and accepted proposal 026 §6.1: `T: int`
   gives 4 for `byte` and `short`. Both compilers already do this for the

@@ -151,9 +151,13 @@ declaration-stage failure suppresses body diagnostics.
 
 Later rulings (2026-10-27, after the probe findings):
 
-10. **Finding I.** A derived class of a retained-allocator root declares a
-    parameterless destructor (`override ~Sub()`), overriding the root's
-    parameterless slot; the `within`-destructor pairing does not apply there.
+10. **Finding I.** Doc 10's required pairing of a non-`this` `within`
+    constructor with a `within` destructor applies to root classes only. A
+    derived class's destructor follows the root's: non-virtual root
+    destructor, no derived destructor; virtual root destructor with `within`,
+    a derived destructor (if any) is an override with `within`; virtual root
+    destructor without `within` (retained allocator), an override without
+    `within` (`override ~Sub()`).
 11. **`sizeof(T)` of an integer-represented `T`** is the representation's
     storage width, as semantics 06 ("for R<A> it describes R's storage width")
     and accepted proposal 026 §6.1 say: `T: int` gives 4 for `byte` and
