@@ -226,23 +226,24 @@ regression run is checked):
 - Forwarding an integer-carried parameter into a void parameter is accepted
   (finding J).
 
-Beta gaps found and not fixed (no tickets created):
+Beta gaps found and not fixed (tickets filed 2026-10-27):
 
 1. A generic class constructor that leaves a field unassigned fails lowering
    (`USE_BEFORE_ASSIGNMENT`); non-generic classes are fine. The goldens assign
-   every field.
+   every field. Ticket 3d71.
 2. `delete` through an alias pointer (`Base* b = derivedPtr; delete b;`) frees
-   nothing through the allocator context.
+   nothing through the allocator context. Ticket e92f (related: 845b).
 3. `Counter* c = new Ticker();` (a construction assigned directly to an
    interface-typed local) crashes the output at run time; assigning through a
-   class-typed local works. Reproduces with a pre-session beta binary.
+   class-typed local works. Reproduces with a pre-session beta binary. Ticket 0bcc (not 9a4c, which was
+   the field-assignment form).
 4. A function needing more than 255 virtual registers fails
-   (16-2-02 is split into helpers).
+   (16-2-02 is split into helpers). Existing tickets: 2309, b7f1.
 5. A ctor-less derived class of a base whose constructor takes only compiler
    supplied arguments is accepted for a forwarded `T` (ruling 3 says the
    derived class needs an explicit constructor) and, for a concrete
-   construction, retains no value (`sizeof` reads 0, should be 16).
+   construction, retains no value (`sizeof` reads 0, should be 16). Ticket 6ac7.
 6. `base(300)` into a `byte` parameter and `base(x)` with a wider `int` are
-   accepted (the bootstrap accepts both too).
+   accepted (the bootstrap accepts both too, so no ticket).
 7. Generic parameter constraint failures in a function body (not a
-   declaration) are still `SEMANTIC_INVALID`.
+   declaration) are still `SEMANTIC_INVALID`. Ticket f1a8.
