@@ -244,6 +244,9 @@ Beta gaps found and not fixed (tickets filed 2026-10-27):
    derived class needs an explicit constructor) and, for a concrete
    construction, retains no value (`sizeof` reads 0, should be 16). Ticket 6ac7.
 6. `base(300)` into a `byte` parameter and `base(x)` with a wider `int` are
-   accepted (the bootstrap accepts both too, so no ticket).
+   accepted. Owner ruling: the literal in `base(...)` needs the ordinary out-of-range
+   diagnostic. Bootstrap BUG-389 (the carried generic parameter case; plain
+   parameters are diagnosed) and beta ticket 7270 (constructor calls and `base(...)`
+   in general). `base(x)` with a wider `int` variable is accepted by both.
 7. Generic parameter constraint failures in a function body (not a
    declaration) are still `SEMANTIC_INVALID`. Ticket f1a8.
