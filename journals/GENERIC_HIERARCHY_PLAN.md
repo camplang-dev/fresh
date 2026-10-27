@@ -1,6 +1,6 @@
 # Generic hierarchies — implementation plan for findings A–K
 
-Status: rulings recorded 2026-10-27 (section 4). Nothing here is implemented.
+Status: rulings recorded 2026-10-27 (section 4). Steps 2 to 7 are done; every row has a golden.
 This plans the beta work needed for beta to behave as the owner rulings require
 in every situation that probe findings A–K (matrix section 8) describe.
 **The bootstrap is always fixed first**: each beta step starts only once the
@@ -21,13 +21,13 @@ dropped.
 | # | Situation | Bootstrap bug | Beta today | Beta work |
 |---|---|---|---|---|
 | A | `T` in a virtual or abstract signature; overrides through a construction (`override int* get()` of `Box<int>`, `override int<byte> next(int<byte>)` of `Num<byte>`) | BUG-390 | done in step 2 (9817): `m5`, `n1`, `n2` build and dispatch through the base construction; T-typed rows are in 16-2-01, 16-2-02, 16-2-04 and 16-2-15 | none |
-| B | `*this.held` on an inherited `T*` of a concrete base | BUG-391 | works | golden row only |
-| C | Re-listing an interface the base implements, or one whose base interface the base implements | BUG-392 | works | golden rows only |
+| B | `*this.held` on an inherited `T*` of a concrete base | BUG-391 | works | golden row in 16-2-01 (done, step 7) |
+| C | Re-listing an interface the base implements, or one whose base interface the base implements | BUG-392 | works | golden rows in 16-2-06 and 16-2-14 (done, step 7) |
 | D | Base capability matched by type argument, not by parameter name; concrete constructions | BUG-393 | Differently named parameters and concrete constructions with `base(...)` work. A ctor-less derived class of a concrete cap-only base runs no base constructor (`sizeof` reads 0; a witness base crashes), and a ctor-less forwarded derived class is accepted | 6ac7 (step 5) |
 | E | `sizeof(T)` of an integer-represented `T` without a declaration (ruling 6) | BUG-394 | Undeclared: fails unlocated as an expression, in a generic function and for a base-ctor slot. Declared: prints the representation width (4 for `short` under `T: int`), which is correct (ruling 11) | d948 (step 4) |
 | F | Base and derived both retain one capability; derived ctor omits evidence the base needs | BUG-395 | Retention works. The omission fails unlocated instead of reporting the missing capability | d948 (step 4) |
 | G | Explicit evidence in `base(...)` by generated name for a differently named parameter | BUG-396 | works | none |
-| H | `sealed` interface implementer stored in a heap field | BUG-397 | works | golden row only (group 12) |
+| H | `sealed` interface implementer stored in a heap field | BUG-397 | works | golden 12-1-35 (done, step 7) |
 | I | Derived class of a retained-allocator root, with a destructor | BUG-399 | fixed in step 6: `override ~Sub()` is accepted and frees once through the retained allocator whichever class the pointer names; `override ~Sub(within allocator)` is `OVERRIDE_SHAPE_MISMATCH`; the pairing check applies to root classes only | none |
 | J | N into V forwarding is valid | not a bug | done | none |
 | K | Interface marker on an override is a diagnostic | BUG-398 | done (`MARKER_REIMPLEMENTS_INTERFACE`); the bootstrap now agrees, so the 16-2-15 marker row is on both | none |
@@ -219,7 +219,7 @@ before beta work on it starts.
 | 4 | d948 | BUG-394, BUG-395 | §2.2: `semanticCapabilityEvidence`; `validateSemanticSizeof` reports `MISSING_SIZE_CAPABILITY`; a core for `validateSemanticCallCapabilities` that `validateSemanticBaseUse` also runs for a declared constructor's implicit base initializer; `scalarLowerSizeCapability` as the single size producer; consider 2677 (left open: a separate language question). **Done** | 16-2-09 integer-represented rows, the 16-2-07 integer-represented base row, the 16-2-17 cap rows; groups 13, 16 |
 | 5 | 6ac7 (depends on d948) | BUG-393, BUG-395 | §2.3: `semanticImplicitBaseConstruction` (public, `camp_body_bind.camp`) decides once; `validateSemanticBaseConstructors` rejects a capability the class's own parameter would have to supply (`semanticImplicitBaseLacksEvidence`); the lowering runs a capability-only base constructor at the construction of a constructor-less class (`scalarRunCapabilityBaseConstructor`) and `scalarInheritedConstructor` follows a generic class's definition. **Done, with one deviation:** `scalarInheritedConstructor` and `scalarRunInheritedConstructor` stay for the zero-parameter base constructor, which the generated `create` runs for every caller (including a witness `new T()`); a `BASE_INITIALIZER` value on the construction was not used because the construction is an expression with no statement to attach it to, and the wrapper has no body state to lower typename and witness capabilities. A base constructor with `within` or defaulted parameters is still not run for a class without a constructor. | 16-2-07, 16-2-08 activated; 16-2-16 cap-only rows; 16-2-01 `part5()` |
 | 6 | none (done without one, at the owner's instruction) | BUG-399 | Ruling 10. `validateSemanticClassLifecycle` applies the destructor and constructor within pairing to root classes only; `validateSemanticVirtualHierarchy` reports `OVERRIDE_SHAPE_MISMATCH` for a derived destructor whose `within` presence differs from the root destructor's, and `DESTRUCTOR_NOT_IN_ROOT_SLOT` for any derived destructor whose root declares no virtual or abstract destructor (the bootstrap does the same for a root that is not a virtual class; the message no longer says "virtual hierarchy"); `semanticExecutableFindLifecycleDestroy` returns the `destroy` helper of the nearest class in the chain that holds a retained allocator, so a delete through any class of such a chain frees once through the retained field (`semanticExecutableClassRetainsAllocator`). **Done** | 16-2-11 retained-destructor rows; 16-1-11 non-virtual root rows; 16-1-12 `within` shape rows (the plan named 16-2-17, but a declaration-stage error there would hide that golden's body-stage errors) |
-| 7 | — | BUG-391, BUG-392, BUG-397 | Beta already passes these | B row in 16-2-01, C rows in 16-2-06 and 16-2-14, H in a group 12 golden (ID to approve) |
+| 7 | — | BUG-391, BUG-392, BUG-397 | Beta already passed these. **Done** (no beta change; the owner approved the new group 12 ID) | B: `readHeld()` in 16-2-01 (in since BUG-402); C: re-list rows in 16-2-06 (`CountRelists`, `Relists<T>`, `DerEcho<T>`) and accepted controls in 16-2-14 (`DerivedRelist`, `DerivedRelistViaInterface`); H: new 12-1-35 sealedImplementerHeapField |
 
 ## 4. Rulings and open items
 
@@ -243,8 +243,10 @@ Owner rulings, 2026-10-27 (also matrix section 6, rulings 10–12):
   withdrawn the same day.)
 - **12. The bootstrap is always fixed before beta.** No beta-first goldens.
 
-Open: none. The retained free without `within` (section 1) is resolved by the
-BUG-399 fix, and step 6 was done without a ticket at the owner's instruction.
+Open: the `Pointer<T>: Box<T*>` row for 16-2-07 waits for the BUG-404 fix. Found while writing the step 7 golden and not filed (owner agreement needed): a method call straight through a constructed-interface field of a generic class (`Holder<T> { Get<T>* source; T* run() { return this.source.get(); } }`) emits invalid C in the bootstrap (`(*((Get **)(this->source))).get(...)`); copying the field to a local first works (`beta/tmp/p58/h1.camp`, `h5.camp`). Beta builds it.
+
+The retained free without `within` (section 1) is resolved by the BUG-399 fix,
+and step 6 was done without a ticket at the owner's instruction.
 
 ## 5. Risk
 
