@@ -154,9 +154,13 @@ Later rulings (2026-10-27, after the probe findings):
 10. **Finding I.** A derived class of a retained-allocator root declares a
     parameterless destructor (`override ~Sub()`), overriding the root's
     parameterless slot; the `within`-destructor pairing does not apply there.
-11. **`sizeof(T)`** returns the size of `T`, never of its carrier (`T: int`
-    constructed with `short` gives 2). This conflicts with golden 04-1-35,
-    which asserts the carrier size; see the plan, section 4.
+11. **`sizeof(T)` of an integer-represented `T`** is the representation's
+    storage width, as semantics 06 ("for R<A> it describes R's storage width")
+    and accepted proposal 026 §6.1 say: `T: int` gives 4 for `byte` and
+    `short`. Indexing, copying and allocation use the same size, and golden
+    04-1-35 checks it. Ruling 6's undeclared `sizeof(T)` is therefore that
+    constant. (An earlier reading, the size of the type argument, was
+    withdrawn the same day.)
 12. **The bootstrap is always fixed before beta.** No beta-first golden rows.
 
 Open readings I will follow unless corrected: ruling 4's example names; ruling
@@ -195,9 +199,8 @@ Probes live in `beta/tmp/p50/` (`g01`..`g16` are the golden drafts; `m*`, `n*`,
 `r*`, `s*`, `t*`, `u*`, `v*`, `q*` are minimal repros). Filed 2026-10-27 after
 re-checking each repro on the release build `dev/bin/campc`: A BUG-390, B
 BUG-391, C BUG-392, D BUG-393, E BUG-394, F BUG-395, G BUG-396, H BUG-397, K
-BUG-398, I BUG-399 (after ruling 10). Ruling 11 added BUG-400: `sizeof(T)` of a
-represented `T` reports the carrier size, so the value quoted under E is itself
-wrong. J is not a bug. The beta plan is
+BUG-398, I BUG-399 (after ruling 10). The carrier size quoted under E is
+correct (ruling 11). J is not a bug. The beta plan is
 [GENERIC_HIERARCHY_PLAN.md](GENERIC_HIERARCHY_PLAN.md).
 
 | # | Finding | Repro | Effect on the matrix |

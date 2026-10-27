@@ -5,7 +5,7 @@ This plans the beta work needed for beta to behave as the owner rulings require
 in every situation that probe findings A–K (matrix section 8) describe.
 **The bootstrap is always fixed first**: each beta step starts only once the
 bootstrap bugs it lists are fixed, and every golden runs on the bootstrap
-first. The bootstrap bugs are BUG-389 to BUG-400 in `dev/tests/OutstandingBugs.md`.
+first. The bootstrap bugs are BUG-389 to BUG-399 in `dev/tests/OutstandingBugs.md`.
 Remove this file when every step below is done or recorded in its ticket.
 
 Companion: [GENERIC_HIERARCHY_MATRIX.md](GENERIC_HIERARCHY_MATRIX.md) (rows,
@@ -24,7 +24,7 @@ dropped.
 | B | `*this.held` on an inherited `T*` of a concrete base | BUG-391 | works | golden row only |
 | C | Re-listing an interface the base implements, or one whose base interface the base implements | BUG-392 | works | golden rows only |
 | D | Base capability matched by type argument, not by parameter name; concrete constructions | BUG-393 | Differently named parameters and concrete constructions with `base(...)` work. A ctor-less derived class of a concrete cap-only base runs no base constructor (`sizeof` reads 0; a witness base crashes), and a ctor-less forwarded derived class is accepted | 6ac7 (step 5) |
-| E | `sizeof(T)` of an integer-represented `T` without a declaration (ruling 6), and its value (ruling 11) | BUG-394, BUG-400 | Undeclared: fails unlocated as an expression, in a generic function and for a base-ctor slot. Declared: prints the carrier size (4 for `short`), but ruling 11 says 2 | d948 (step 4) |
+| E | `sizeof(T)` of an integer-represented `T` without a declaration (ruling 6) | BUG-394 | Undeclared: fails unlocated as an expression, in a generic function and for a base-ctor slot. Declared: prints the representation width (4 for `short` under `T: int`), which is correct (ruling 11) | d948 (step 4) |
 | F | Base and derived both retain one capability; derived ctor omits evidence the base needs | BUG-395 | Retention works. The omission fails unlocated instead of reporting the missing capability | d948 (step 4) |
 | G | Explicit evidence in `base(...)` by generated name for a differently named parameter | BUG-396 | works | none |
 | H | `sealed` interface implementer stored in a heap field | BUG-397 | works | golden row only (group 12) |
@@ -121,7 +121,7 @@ evidence at all, so a missing `sizeof` only fails in lowering, unlocated. In
 lowering, the SIZEOF expression (`scalarLowerValue`), call slots
 (`scalarLowerSizeCapability`) and erased allocation size each resolve evidence
 themselves. The call path deliberately sizes a represented `T` by its carrier
-(`sizedCarrier` in `scalarAppendCallCapabilities`), which ruling 11 reverses.
+(`sizedCarrier` in `scalarAppendCallCapabilities`), which is correct (ruling 11).
 
 **Design.** One semantic query in `camp_capability_bind.camp`:
 
@@ -132,28 +132,21 @@ SemanticCapabilityEvidence semanticCapabilityEvidence(types, signatures, holder,
 ```
 
 - `CONSTANT`: a concrete operand that meets its obligation (copyable for
-  `sizeof`, a direct implementer for `vtableof`).
+  `sizeof`, a direct implementer for `vtableof`), or the `sizeof` of an
+  integer-represented parameter, which is the representation's width
+  (ruling 11).
 - `HELD`: the holder callable, or a constructor of its class, declares it,
   including witnesses for derived interfaces as today.
 - `MISSING`: an erased parameter with no held evidence. `typenameof` and
   `vtableof` of an integer-represented parameter fall here.
 - `INVALID_OPERAND`: today's `NONCOPYABLE_SIZE_ARGUMENT` /
   `WITNESS_NOT_IMPLEMENTED`.
-- The undeclared `sizeof` of an integer-represented parameter (ruling 6) is
-  **open** (section 4). With ruling 11 it is the size of the type argument
-  (1 for `byte`, 2 for `short`), not a constant of the erased body. So it
-  needs supplied evidence that the source never declares, most likely a
-  hidden size slot that the compiler adds and retains for each
-  integer-represented parameter.
-
 `holder` is "none" for a constructor-less class (step 5), so only `CONSTANT`
 can succeed there. Every semantic consumer above maps the result to its
 existing diagnostic code. In lowering, `scalarLowerSizeCapability` becomes the
-single size producer: held value, else the persisted class capability, else the
-concrete layout of the type argument (never of its carrier). The SIZEOF
-expression and the erased allocation path call it. Audit every consumer of
-`sizedCarrier` for code that relied on the carrier size as a storage stride.
-Doc 13 says carried values are stored and transported in the carrier.
+single size producer: held value, else the persisted class capability, else
+the representation's width for a represented parameter, else the concrete
+layout. The SIZEOF expression and the erased allocation path call it.
 
 ### 2.3 Two implementations decide what a constructor-less class constructs
 
@@ -195,7 +188,7 @@ before beta work on it starts.
 | 1 | 3d71 | — | Generic-constructor definite-assignment failure. A class field is zero-filled by the construction path, so it is not a use-before-assignment | 3d71 repro; groups 13, 16 |
 | 2 | 9817 | BUG-390 | §2.1: `overriddenMember` and accessor (`camp_signature_types.camp`); `exactOnly` (`camp_erased_type.camp`); new `camp_override_bind.camp` with `bindSemanticOverrides` and `semanticImplementationContracts`; `slotRoot` and the relation-based `findVirtualImplementation` (`camp_signature_set.camp`); remove the eight searches | T-typed rows in 16-2-04 (abstract chain), 16-2-01/02 (P3 overrides), 16-2-15 shape rows; groups 05, 12, 15, 16 |
 | 3 | f0c8 | — | Inherited destructor on `delete`: `semanticExecutableFindLifecycleDestroy` resolves the nearest class in the `resolveBaseClass` chain that has a destroy helper | 16-2-01 P6 extended |
-| 4 | d948 | BUG-394, BUG-395, BUG-400, open question in section 4 | §2.2: `semanticCapabilityEvidence`; `validateSemanticSizeof` reports `MISSING_SIZE_CAPABILITY`; a core for `validateSemanticCallCapabilities` that `validateSemanticBaseUse` also runs for a declared constructor's implicit base initializer; `scalarLowerSizeCapability` as the single size producer; consider 2677 | 16-2-09 integer-represented rows, the 16-2-07 integer-represented base row, the 16-2-17 cap rows; groups 13, 16 |
+| 4 | d948 | BUG-394, BUG-395 | §2.2: `semanticCapabilityEvidence`; `validateSemanticSizeof` reports `MISSING_SIZE_CAPABILITY`; a core for `validateSemanticCallCapabilities` that `validateSemanticBaseUse` also runs for a declared constructor's implicit base initializer; `scalarLowerSizeCapability` as the single size producer; consider 2677 | 16-2-09 integer-represented rows, the 16-2-07 integer-represented base row, the 16-2-17 cap rows; groups 13, 16 |
 | 5 | 6ac7 (depends on d948) | BUG-393, BUG-395 | §2.3: `semanticImplicitBaseConstruction`; base initializer for constructor-less constructions; delete the lowering copies | activate 16-2-07, 16-2-08; 16-2-16 cap-only rows |
 | 6 | none yet | BUG-399 | Ruling 10: the destructor-pairing check ("must declare a within parameter…") accepts a parameterless override under a retained root; a `within` destructor overriding a parameterless slot is `OVERRIDE_SHAPE_MISMATCH` through the step 2 relation | 16-2-11 destructor row, 16-2-17 error row |
 | 7 | — | BUG-391, BUG-392, BUG-397 | Beta already passes these | B row in 16-2-01, C rows in 16-2-06 and 16-2-14, H in a group 12 golden (ID to approve) |
@@ -209,29 +202,21 @@ Owner rulings, 2026-10-27 (also matrix section 6, rulings 10–12):
   parameterless slot. Doc 10's pairing of a `within` constructor with a
   `within` destructor does not apply under a retained root; the doc update is
   the docs owner's.
-- **11. `sizeof(T)`** is the size of `T`, never of its carrier: `T: int`
-  constructed with `short` gives 2. Both compilers currently give 4
-  (BUG-400; beta ticket d948).
+- **11. `sizeof(T)` of an integer-represented `T`** is the representation's
+  storage width, per semantics 06 and accepted proposal 026 §6.1: `T: int`
+  gives 4 for `byte` and `short`. Both compilers already do this for the
+  declared form, and golden 04-1-35 checks it. Ruling 6's undeclared form is
+  the same constant. (A reading as the size of the type argument was
+  withdrawn the same day.)
 - **12. The bootstrap is always fixed before beta.** No beta-first goldens.
 
 Open:
 
-0. **Ruling 11 conflicts with golden 04-1-35** (BETA-017). Its Regressions
-   line lists "sizeof(T) reporting the size of the payload instead of the
-   carrier" as a bug, and lines 273–280 assert `encSize<short>` of
-   `T: long` equals `sizeof(long)`. Both compilers pass it today. BUG-400 was
-   filed before this was found. If ruling 11 stands, 04-1-35 and this
-   session's 16-2-09 (`Carried<byte>` prints `4`, commented "the carrier
-   size") must change; otherwise BUG-400 and d948's `sizeof` criterion are
-   wrong. Neither golden has been changed.
-1. **How an undeclared `sizeof(T)` of an integer-represented `T` gets its
-   value** (rulings 6 and 11 together; step 4). Is it a hidden size slot added
-   and retained for each integer-represented parameter, or something else?
-2. **Golden 16-2-15 already contains a beta-only row:** the marker on an
+1. **Golden 16-2-15 already contains a beta-only row:** the marker on an
    override, which BUG-398 says the bootstrap accepts. Under ruling 12 it
    should come out until BUG-398 is fixed. Not changed yet.
-3. **Retained free without `within`** (section 1): file as a bootstrap bug?
-4. **A ticket for step 6.**
+2. **Retained free without `within`** (section 1): file as a bootstrap bug?
+3. **A ticket for step 6.**
 
 ## 5. Risk
 
@@ -239,6 +224,4 @@ Step 2 touches every override in the suite and the lowering's slot lookup. It
 is the largest change, but also the one that removes the most duplicate code.
 Run groups 05, 12, 13, 15 and 16 and the full macOS regress before committing.
 Steps 4 and 5 change diagnostics that existing error goldens assert, so review
-each changed `.actual.txt` rather than blessing it. Step 4's change to the size
-of a represented `T` can change existing goldens that print `sizeof(T)` for a
-represented parameter; review each one against ruling 11.
+each changed `.actual.txt` rather than blessing it.
