@@ -20,7 +20,7 @@ dropped.
 
 | # | Situation | Bootstrap bug | Beta today | Beta work |
 |---|---|---|---|---|
-| A | `T` in a virtual or abstract signature; overrides through a construction (`override int* get()` of `Box<int>`, `override int<byte> next(int<byte>)` of `Num<byte>`) | BUG-390 | m3 works (no override). m5 and n1 are rejected with `OVERRIDE_SHAPE_MISMATCH`; n2 (abstract) fails unlocated | 9817 (step 2) |
+| A | `T` in a virtual or abstract signature; overrides through a construction (`override int* get()` of `Box<int>`, `override int<byte> next(int<byte>)` of `Num<byte>`) | BUG-390 | done in step 2 (9817): `m5`, `n1`, `n2` build and dispatch through the base construction; T-typed rows are in 16-2-01, 16-2-02, 16-2-04 and 16-2-15 | none |
 | B | `*this.held` on an inherited `T*` of a concrete base | BUG-391 | works | golden row only |
 | C | Re-listing an interface the base implements, or one whose base interface the base implements | BUG-392 | works | golden rows only |
 | D | Base capability matched by type argument, not by parameter name; concrete constructions | BUG-393 | Differently named parameters and concrete constructions with `base(...)` work. A ctor-less derived class of a concrete cap-only base runs no base constructor (`sizeof` reads 0; a witness base crashes), and a ctor-less forwarded derived class is accepted | 6ac7 (step 5) |
@@ -30,7 +30,7 @@ dropped.
 | H | `sealed` interface implementer stored in a heap field | BUG-397 | works | golden row only (group 12) |
 | I | Derived class of a retained-allocator root, with a destructor | BUG-399 | `override ~Sub()` is rejected ("must declare a within parameter"); `override ~Sub(within allocator)` fails at run time; with no derived destructor, the root destructor does not run (gap X) | step 6, no ticket yet |
 | J | N into V forwarding is valid | not a bug | done | none |
-| K | Interface marker on an override is a diagnostic | BUG-398 | done (`MARKER_REIMPLEMENTS_INTERFACE`) | none; see section 4 note on 16-2-15 |
+| K | Interface marker on an override is a diagnostic | BUG-398 | done (`MARKER_REIMPLEMENTS_INTERFACE`); the bootstrap now agrees, so the 16-2-15 marker row is on both | none |
 
 Gaps found while probing, outside A–K but blocking their goldens:
 
@@ -39,6 +39,27 @@ Gaps found while probing, outside A–K but blocking their goldens:
   deleting through the root pointer works. The bootstrap is correct here, so
   this is not blocked. Cause: `semanticExecutableFindLifecycleDestroy`
   (`camp_executable_bind.camp`) looks only at the static class.
+- **Step 2 probes found three bootstrap problems** (candidates; filing needs
+  owner agreement; probes in `beta/tmp/p53/bugs/`, beta handles all three):
+  - **L. Stack overflow.** A derived generic class that names its type
+    parameter like its base and overrides a method whose signature mentions it
+    (`sealed class Tagged<T>: Box<T> { override T* peek() ... }`) overflows the
+    compiler's stack. Also `Held<T>: Box<T*>` and `Same<A, B>: Duo<A, B>`.
+    Inheriting the method without overriding it, or using other names
+    (`Tagged<U>: Box<U>`), works. (`L.camp`)
+  - **M. Inherited integer-carried field.** Reading `this.value` of an
+    integer-carried base field (`T value` with `T: int`) from a derived class,
+    even a non-generic one (`ByteNum: Num<byte>`), emits C that returns a
+    `void*` from an `int` function. (`M.camp`)
+  - **N. `base.method(...)` through a generic intermediate.** In
+    `Leaf<V>: Mid<V>`, `Mid<U>: Box<U*>`, where `Mid` overrides a T-typed
+    `check(U** p)`, the call `base.check(p)` fails with `Argument cannot convert
+    'V**' to 'void<U*>*' because type arguments for '_check_generic_abi' cannot
+    be inferred`; the integer-carried form fails the same way. With a
+    non-generic intermediate it works. (`N3.camp`, `N4.camp`)
+  The new golden rows avoid all three (distinct parameter names, no reads of an
+  inherited carried field, no T-typed `base` calls through a generic
+  intermediate).
 - **3d71 masks results.** A generic constructor that leaves a field unassigned
   fails unlocated, which made several first-round probes look like E or F. The
   bootstrap accepts the generic form, so this is not blocked.
@@ -102,6 +123,17 @@ already is for interface markers:
   construction-aware interface lookup (`findInterfaceImplementation`). The four
   contract validators, the sealed check and the abstract-implemented check use
   it and stop matching by name.
+
+"Exact" means identical to the inherited member's spelling after substitution
+(`substituteGenericInstanceType` with `written`): a void-represented parameter
+becomes its argument as the source writes it (`int*` for `T*` of `Box<int>`), an
+integer-carried one its carrier (`int<byte>`). `void<int>` for such a `T` is
+rejected, as the bootstrap does, and so is an explicit `void<P>` written for a
+`P` in a non-generic base (16-1-07). The conversion view of interface
+implementations is not used. The callspec is aligned before matching
+(`semanticWithContractCallSpec`), because an omitted callspec inherits it.
+Because the contract validators read `markedMember` and `overriddenMember`, the
+marker pass now runs before `bindSemanticOverrides` and `inheritSemanticCallSpecs`.
 
 Lowering needs no new mechanism. The vtable stores pointer-sized function
 addresses (`scalarLowerVtableInit`), and an erased `T*` and a substituted
@@ -186,7 +218,7 @@ before beta work on it starts.
 | Step | Ticket | Waits for | Work | Goldens |
 |---|---|---|---|---|
 | 1 | 3d71 | — | Generic-constructor definite-assignment failure. A class field is zero-filled by the construction path, so it is not a use-before-assignment | 3d71 repro; groups 13, 16 |
-| 2 | 9817 | BUG-390 | §2.1: `overriddenMember` and accessor (`camp_signature_types.camp`); `exactOnly` (`camp_erased_type.camp`); new `camp_override_bind.camp` with `bindSemanticOverrides` and `semanticImplementationContracts`; `slotRoot` and the relation-based `findVirtualImplementation` (`camp_signature_set.camp`); remove the eight searches | T-typed rows in 16-2-04 (abstract chain), 16-2-01/02 (P3 overrides), 16-2-15 shape rows; groups 05, 12, 15, 16 |
+| 2 | 9817 | BUG-390 | §2.1: `overriddenMember` and accessor (`camp_signature_types.camp`); `exactOnly` and the `written` substitution (`camp_erased_type.camp`, `camp_type_system.camp`); new `camp_override_bind.camp` with `bindSemanticOverrides` and `semanticImplementationContracts`; `slotRoot` and the relation-based `findVirtualImplementation` (`camp_signature_set.camp`); remove the eight searches | T-typed rows in 16-2-04 (abstract chain), 16-2-01/02 (P3 overrides), 16-2-15 shape rows; groups 05, 12, 15, 16 |
 | 3 | f0c8 | — | Inherited destructor on `delete`: `semanticExecutableFindLifecycleDestroy` resolves the nearest class in the `resolveBaseClass` chain that has a destroy helper | 16-2-01 P6 extended |
 | 4 | d948 | BUG-394, BUG-395 | §2.2: `semanticCapabilityEvidence`; `validateSemanticSizeof` reports `MISSING_SIZE_CAPABILITY`; a core for `validateSemanticCallCapabilities` that `validateSemanticBaseUse` also runs for a declared constructor's implicit base initializer; `scalarLowerSizeCapability` as the single size producer; consider 2677 | 16-2-09 integer-represented rows, the 16-2-07 integer-represented base row, the 16-2-17 cap rows; groups 13, 16 |
 | 5 | 6ac7 (depends on d948) | BUG-393, BUG-395 | §2.3: `semanticImplicitBaseConstruction`; base initializer for constructor-less constructions; delete the lowering copies | activate 16-2-07, 16-2-08; 16-2-16 cap-only rows |
@@ -217,11 +249,9 @@ Owner rulings, 2026-10-27 (also matrix section 6, rulings 10–12):
 
 Open:
 
-1. **Golden 16-2-15 already contains a beta-only row:** the marker on an
-   override, which BUG-398 says the bootstrap accepts. Under ruling 12 it
-   should come out until BUG-398 is fixed. Not changed yet.
-2. **Retained free without `within`** (section 1): file as a bootstrap bug?
-3. **A ticket for step 6.**
+1. **Retained free without `within`** (section 1): file as a bootstrap bug?
+2. **A ticket for step 6.**
+3. **Whether to file L, M and N** (section 1 gaps).
 
 ## 5. Risk
 
