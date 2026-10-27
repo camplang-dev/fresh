@@ -22,11 +22,21 @@ internal struct ScalarLoweringState
 	fixed SemanticSignatureId[LOWERING_MAX_BODIES] receiverAdapters;
 	uint receiverAdapterCount;
 	uint receiverAdaptersLowered;
-	// Virtual and abstract methods whose slot is dispatched by this fragment, each needing one
-	// dispatch stub. Entries before dispatchStubsLowered already have their stub body.
-	fixed SemanticSignatureId[LOWERING_MAX_BODIES] dispatchStubs;
-	uint dispatchStubCount;
-	uint dispatchStubsLowered;
+	// Virtual methods whose code is reached through a vtable or a non-virtual `base` call, each
+	// needing one implementation body. Entries before implementationsLowered already have it.
+	fixed SemanticSignatureId[LOWERING_MAX_BODIES] implementations;
+	uint implementationCount;
+	uint implementationsLowered;
+	// The class vtables this fragment points objects at, each a global the initializer fills.
+	fixed SemanticTypeId[256] vtableClasses;
+	fixed LoweringGlobalId[256] vtableGlobals;
+	uint vtableCount;
+	// Whether any class declares a virtual method; if so every root body calls the vtable
+	// initializer first. The initializer is named by the cause of the first root.
+	bool virtualsKnown;
+	bool anyVirtual;
+	SymbolId initializerSymbol;
+	SemanticSignatureId initializerBody;
 	bool failed;
 	LoweringDiagnosticCode diagnostic;
 	SemanticSignatureId failedBody;
@@ -68,6 +78,8 @@ internal struct ScalarBodyState
 	// The body being lowered is the dispatch stub of its method: only the prologue that
 	// declares the method's physical parameters runs, then the stub forwards through the slot.
 	bool dispatchStub;
+	// The body is a root of the fragment and so starts by running the vtable initializer.
+	bool rootInit;
 	uint dispatchFirstInstruction;
 	LoweringLocalId returnCompanionParameter;
 	LoweringValueId returnCompanionAddress;
@@ -175,6 +187,7 @@ public SemanticLoweringResult lowerSemanticScalarBody(
 	if (workerCount == 0)
 		workerCount = 1;
 	lowerScalarDemand(&state, root, LoweringDemandKind.REQUESTED, (SemanticSignatureId)0);
+	scalarLowerVtableInit(&state);
 	if (state.failed || scalarHasRecordedFailures(&state))
 		return scalarFailureResult(&state);
 	LoweringCommitResult commit = builder.commit();
@@ -246,6 +259,7 @@ public SemanticLoweringResult lowerSemanticScalarModule(
 	}
 	if (requestedCount == 0)
 		return { INVALID_ARGUMENT, null, INVALID_BODY, default };
+	scalarLowerVtableInit(&state);
 	if (state.failed || scalarHasRecordedFailures(&state))
 		return scalarFailureResult(&state);
 	LoweringCommitResult commit = builder.commit();
@@ -285,7 +299,8 @@ void scalarPrepareAggregateLayouts(ScalarLoweringState* state, SemanticTypeId ty
 		uint virtualSlotCount = 0;
 		if (descriptor.getKind() == SemanticTypeKind.CLASS)
 			virtualSlotCount = scalarVirtualSlotCount(state, declaredType);
-		ulong virtualShift = (ulong)pointerSize * virtualSlotCount;
+		// A class that has virtual methods starts with one pointer to its vtable.
+		ulong virtualShift = virtualSlotCount != 0 ? (ulong)pointerSize : 0;
 		ulong byteSize = layout.byteSize + virtualShift;
 		// An instance-field-free class is padded to one byte by the semantic layout, but
 		// that byte is not a field; the slot pointers alone are the storage.
@@ -309,17 +324,12 @@ void scalarPrepareAggregateLayouts(ScalarLoweringState* state, SemanticTypeId ty
 			if ((uint)aggregate == 0) { scalarFail(state, CAPACITY_EXCEEDED, (SemanticSignatureId)0); return; }
 			LoweringScalarType pointer = makeLoweringScalarType(LoweringScalarKind.POINTER,
 				pointerSize * 8);
-			for (uint slot = 0; slot < virtualSlotCount; slot++)
+			if (virtualSlotCount != 0 && (uint)state.builder.appendField(aggregate,
+				descriptor.symbol, declaredType, pointer, 0, pointerSize, pointerAlignment,
+				pointerSize) == 0)
 			{
-				SymbolId method = scalarVirtualMethodAt(state, declaredType, slot);
-				if ((uint)method == 0
-					|| (uint)state.builder.appendField(aggregate, method, declaredType, pointer,
-						(ulong)pointerSize * slot, pointerSize, pointerAlignment,
-						pointerSize) == 0)
-				{
-					scalarFail(state, CAPACITY_EXCEEDED, (SemanticSignatureId)0);
-					return;
-				}
+				scalarFail(state, CAPACITY_EXCEEDED, (SemanticSignatureId)0);
+				return;
 			}
 			if (!scalarAppendAggregateFields(state, aggregate, type, virtualShift, pointerSize,
 				pointerAlignment))
@@ -471,7 +481,7 @@ LoweringStorageKind scalarStorageKind(SemanticTypeKind kind)
 void lowerScalarDemand(ScalarLoweringState* state, SemanticSignatureId body,
 	LoweringDemandKind kind, SemanticSignatureId requestedBy, within allocator)
 {
-	lowerScalarDemandBody(state, body, kind, requestedBy);
+	lowerScalarDemandBody(state, scalarDemandTarget(state, body), kind, requestedBy);
 	scalarRecoverBodyFailure(state);
 	// A body's blocks stay contiguous, so the receiver adapters it requested are only
 	// lowered once it is complete.
@@ -482,11 +492,11 @@ void lowerScalarDemand(ScalarLoweringState* state, SemanticSignatureId body,
 		scalarLowerReceiverAdapter(state, method);
 		scalarRecoverBodyFailure(state);
 	}
-	while (state != null && !state.failed && state.dispatchStubsLowered < state.dispatchStubCount)
+	while (state != null && !state.failed && state.implementationsLowered < state.implementationCount)
 	{
-		SemanticSignatureId method = state.dispatchStubs[state.dispatchStubsLowered++];
+		SemanticSignatureId method = state.implementations[state.implementationsLowered++];
 		lowerScalarDemandBody(state, method, LoweringDemandKind.DECLARED_DEPENDENCY, method,
-			dispatchStub: true);
+			implementation: true);
 		scalarRecoverBodyFailure(state);
 	}
 }
@@ -542,12 +552,14 @@ SemanticLoweringResult scalarFailureResult(ScalarLoweringState* state)
 }
 
 void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
-	LoweringDemandKind kind, SemanticSignatureId requestedBy, bool dispatchStub = false,
+	LoweringDemandKind kind, SemanticSignatureId requestedBy, bool implementation = false,
 	within allocator)
 {
-	if (state == null || state.failed || (!dispatchStub && scalarAlreadyDemanded(state, body)))
+	if (state == null || state.failed || (!implementation && scalarAlreadyDemanded(state, body)))
 		return;
-	if (!dispatchStub)
+	// A virtual method's own body is its dispatch stub; its code is the implementation body.
+	bool dispatchStub = !implementation && scalarIsDispatchRoot(state, body);
+	if (!implementation)
 	{
 		if (state.demandCount == state.demandLimit)
 		{
@@ -610,9 +622,9 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 			return;
 		}
 		LoweringBodyId loweredBody = state.builder.appendBody(body, signature.symbol, rootOrigin,
-			resultType, resultScalar, dispatchStub ? LoweringBodyKind.DISPATCH_STUB
+			resultType, resultScalar, implementation ? LoweringBodyKind.VIRTUAL_IMPLEMENTATION
 				: LoweringBodyKind.SOURCE);
-		if ((uint)loweredBody == 0 || (!dispatchStub && (uint)state.builder.appendDemand(body,
+		if ((uint)loweredBody == 0 || (!implementation && (uint)state.builder.appendDemand(body,
 			signature.symbol, kind, requestedBy) == 0))
 		{
 			scalarFail(state, CAPACITY_EXCEEDED, body);
@@ -679,7 +691,9 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 				.companions = companions, .ownedAllocations = ownedAllocations,
 				.pointerLocals = pointerLocals, .pointerValues = pointerValues,
 				.allocationAliases = allocationAliases, .contextAllocations = contextAllocations,
-				.hoistedAllocations = hoistedAllocations, .dispatchStub = dispatchStub };
+				.hoistedAllocations = hoistedAllocations, .dispatchStub = dispatchStub,
+				.rootInit = kind == LoweringDemandKind.REQUESTED && !implementation
+					&& !dispatchStub && scalarNeedsVtableInit(state, body) };
 		lowerScalarBody(&local);
 		if (state.failed || dispatchStub)
 			return;
@@ -698,17 +712,30 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 			{
 				SemanticSignatureDescriptor selected = state.signatures.getSignature(
 					value.getSelectedSignature());
+				SemanticSignatureId target = value.getSelectedSignature();
+				// A virtual method is reached through its own body, the dispatch stub of the
+				// declaration that introduced its slot; a non-virtual `base` call runs the
+				// implementation instead.
+				bool virtualMethod = selected.getKind() == SemanticCallableKind.METHOD
+					&& scalarSignatureIsVirtual(selected);
+				bool stubTarget = virtualMethod
+					&& value.getCallMode() != SemanticExecutableCallMode.NON_VIRTUAL;
+				if (stubTarget)
+					target = scalarDispatchRoot(state, target);
+				else if (virtualMethod && !scalarRequestImplementation(state, target))
+					return;
 				// An abstract method has no body to lower; its implementations are demanded
 				// where the dynamic type is constructed.
-				if (((uint)selected.getFlags() & ((uint)SemanticCallableFlags.EXTERN
-					| (uint)SemanticCallableFlags.ABSTRACT)) == 0)
+				bool bodyless = ((uint)selected.getFlags() & ((uint)SemanticCallableFlags.EXTERN
+					| (uint)SemanticCallableFlags.ABSTRACT)) != 0;
+				if (stubTarget ? !target.isNone() : !virtualMethod && !bodyless)
 				{
 					if (dependencyCount == dependencies.length)
 					{
 						scalarFail(state, CAPACITY_EXCEEDED, body);
 						return;
 					}
-					dependencies[dependencyCount++] = value.getSelectedSignature();
+					dependencies[dependencyCount++] = target;
 					dependencyCount = scalarVtableCapabilityDependencies(state, value,
 						selected, dependencies, dependencyCount);
 				}
@@ -1171,7 +1198,7 @@ bool scalarLowerExpandedWrapper(ScalarLoweringState* state,
 					return true;
 				}
 				LoweringOperandId functionOperand = state.builder.appendOperand(
-					LoweringOperandKind.SYMBOL, (uint)implementation);
+					LoweringOperandKind.SYMBOL, (uint)scalarStubSymbol(state, implementation));
 				LoweringInstructionId functionInstruction = state.builder.appendInstruction(block,
 					LoweringOpcode.FUNCTION_ADDRESS, LoweringOperationKind.NONE,
 					(LoweringValueId)0, functionOperand, 1, implementationOrigin);
@@ -1876,6 +1903,17 @@ void lowerScalarBody(ScalarBodyState* state)
 		scalarEmitDispatchStubBody(state);
 		return;
 	}
+	// A root runs the vtable initializer first: WIR has no static function-address data, so
+	// the class tables are stored once at the start of the program.
+	if (state.rootInit)
+	{
+		LoweringOperandId initializer = state.shared.builder.appendOperand(
+			LoweringOperandKind.INITIALIZER, (uint)state.shared.initializerSymbol);
+		scalarEmitVoid(state, state.statementBlocks[0], LoweringOpcode.CALL_DIRECT,
+			state.rootOrigin, initializer, 1);
+		if (state.shared.failed)
+			return;
+	}
 	scalarHoistErasedLocalStorage(state);
 	if (state.shared.failed)
 		return;
@@ -2396,7 +2434,7 @@ LoweringFieldId scalarPersistedCapabilityField(
 				if (aggregate.getType() != owner)
 					continue;
 				return (LoweringFieldId)(aggregate.getFirstField()
-					+ scalarVirtualSlotCount(state, owner) + ordinal);
+					+ (scalarVirtualSlotCount(state, owner) != 0 ? 1 : 0) + ordinal);
 			}
 			return (LoweringFieldId)0;
 		}
@@ -3023,7 +3061,7 @@ LoweringValueId scalarLowerVtableCapability(ScalarBodyState* state,
 			return (LoweringValueId)0;
 		}
 		LoweringOperandId operand = state.shared.builder.appendOperand(
-			LoweringOperandKind.SYMBOL, (uint)implementation);
+			LoweringOperandKind.SYMBOL, (uint)scalarStubSymbol(state.shared, implementation));
 		return scalarEmitUnmappedValue(state, block, LoweringOpcode.FUNCTION_ADDRESS,
 			interfaceType, LoweringValueCategory.CAPABILITY, state.rootOrigin, operand, 1);
 	}
@@ -3067,7 +3105,8 @@ LoweringValueId scalarLowerVtableCapability(ScalarBodyState* state,
 			return (LoweringValueId)0;
 		}
 		LoweringOperandId functionOperand = emptySlot ? (LoweringOperandId)0
-			: state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL, (uint)implementation);
+			: state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
+				(uint)scalarStubSymbol(state.shared, implementation));
 		LoweringValueId function = emptySlot
 			? scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT, interfaceType,
 				LoweringValueCategory.DEFAULT_VALUE, state.rootOrigin, (LoweringOperandId)0, 0)
@@ -4913,7 +4952,7 @@ LoweringValueId scalarLowerValueCore(ScalarBodyState* state, SemanticExecutableV
 		if (scalarIsContextCallable(state.shared, value.getType()))
 			return scalarLowerDirectCallable(state, value, block, origin, index);
 		LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
-			(uint)value.getReferencedSymbol());
+			(uint)scalarCalleeSymbol(state, value, value.getReferencedSymbol()));
 		return scalarEmitValue(state, block, LoweringOpcode.FUNCTION_ADDRESS,
 			LoweringOperationKind.NONE, value.getType(), LoweringValueCategory.ADDRESS,
 			origin, operand, 1, index, value.getSelectedCallSpec().runtimePlanKey);
@@ -6196,10 +6235,6 @@ LoweringValueId scalarLowerValueCore(ScalarBodyState* state, SemanticExecutableV
 		if (value.getKind() == SemanticExecutableValueKind.DIRECT_CALL
 			&& scalarInterfaceDispatch(state.shared, value))
 			return scalarLowerInterfaceCall(state, value, block, origin, index);
-		if (value.getKind() == SemanticExecutableValueKind.DIRECT_CALL
-			&& value.getCallMode() != SemanticExecutableCallMode.NON_VIRTUAL
-			&& scalarVirtualDispatch(state.shared, value))
-			return scalarLowerVirtualCall(state, value, block, origin, index);
 		SymbolId selectedSymbol = scalarSelectedSymbol(state, value);
 		if ((uint)selectedSymbol == 0) { scalarFail(state.shared,
 			INVALID_REFERENCE, state.executable.getOwner()); return (LoweringValueId)0; }
@@ -6295,8 +6330,20 @@ LoweringValueId scalarLowerValueCore(ScalarBodyState* state, SemanticExecutableV
 			out intrinsicLog))
 			return scalarLowerIntrinsicLogCall(state, block, origin, intrinsicLog, arguments[..],
 				argumentCount);
-		LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
-			(uint)selectedSymbol);
+		// A virtual method is called through its own body, the dispatch stub of the declaration
+		// that introduced its slot; only a non-virtual `base` call names the implementation.
+		LoweringOperandKind calleeKind = LoweringOperandKind.SYMBOL;
+		SymbolId calleeSymbol = selectedSymbol;
+		if (value.getKind() == SemanticExecutableValueKind.DIRECT_CALL
+			&& scalarIsVirtualClassMethod(state.shared, selected))
+		{
+			if (value.getCallMode() == SemanticExecutableCallMode.NON_VIRTUAL)
+				calleeKind = LoweringOperandKind.IMPLEMENTATION;
+			else
+				calleeSymbol = scalarCalleeSymbol(state, value, selectedSymbol);
+		}
+		LoweringOperandId first = state.shared.builder.appendOperand(calleeKind,
+			(uint)calleeSymbol);
 		for (uint argumentIndex = 0; argumentIndex < argumentCount; argumentIndex++)
 			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)arguments[argumentIndex]);
 		if (!erasedResult.isNone())
@@ -8050,21 +8097,16 @@ internal bool scalarCapturePreparedCall(
 	}
 	if (bufferPosition > capturedCount)
 		bufferPosition = capturedCount;
-	// A virtual method sends both protocol calls through its dispatch stub, so they select the
-	// same implementation.
+	// A virtual method is called through its own body, the dispatch stub, so both protocol calls
+	// select the same implementation.
 	if (!indirect && value.getKind() == SemanticExecutableValueKind.DIRECT_CALL
-		&& scalarVirtualDispatch(state.shared, value))
+		&& scalarIsVirtualClassMethod(state.shared, state.shared.signatures.getSignature(
+			value.getSelectedSignature())))
 	{
-		SemanticSignatureId stub = scalarDispatchRoot(state.shared, value.getSelectedSignature());
-		if (stub.isNone() || !scalarRequestDispatchStub(state.shared, stub))
-		{
-			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
-			return false;
-		}
-		selected = state.shared.signatures.getSignature(stub).getSymbol();
-		selectedKind = LoweringOperandKind.STUB;
-		planKey = state.shared.signatures.getSignature(
-			value.getSelectedSignature()).getCallSpec().runtimePlanKey;
+		if (value.getCallMode() == SemanticExecutableCallMode.NON_VIRTUAL)
+			selectedKind = LoweringOperandKind.IMPLEMENTATION;
+		else
+			selected = scalarCalleeSymbol(state, value, selected);
 	}
 	*poolCount = start + capturedCount;
 	capture.indirect = indirect;
@@ -11492,167 +11534,40 @@ bool scalarVirtualDispatch(ScalarLoweringState* state,
 		value.getSelectedSignature()));
 }
 
-/// Fills the class's inline virtual-slot fields with concrete method addresses.
-bool scalarBuildVirtualDispatchTableCore(ScalarLoweringState* shared,
-	SemanticSignatureId failedBody, LoweringBlockId block, LoweringOriginId origin,
-	SemanticTypeId storageType, LoweringValueId allocation)
+/// Reports whether [signature] is a virtual, abstract or sealed method of a class.
+bool scalarIsVirtualClassMethod(ScalarLoweringState* state, SemanticSignatureDescriptor signature)
 {
-	uint slotCount = scalarVirtualSlotCount(shared, storageType);
-	if (slotCount == 0)
-		return true;
-	LoweringAggregateId aggregate = (LoweringAggregateId)0;
-	for (uint index = 0; index < shared.builder.getAggregateCount(); index++)
-		if (shared.builder.getAggregate(index).getType() == storageType)
-		{
-			aggregate = shared.builder.getAggregate(index).getId();
-			break;
-		}
-	if ((uint)aggregate == 0)
-	{
-		scalarFail(shared, INVALID_REFERENCE, failedBody);
+	if (signature.getKind() != SemanticCallableKind.METHOD || !scalarSignatureIsVirtual(signature))
 		return false;
-	}
-	LoweringAggregateDescriptor layout = shared.builder.getAggregate((uint)aggregate - 1);
-	LoweringScalarType pointer = scalarTargetPointer(shared, LoweringScalarKind.POINTER);
-	for (uint slot = 0; slot < slotCount; slot++)
-	{
-		SymbolId virtualMethod = scalarVirtualMethodAt(shared, storageType, slot);
-		SymbolId concrete = scalarVirtualImplementation(shared, storageType, virtualMethod);
-		if ((uint)concrete == 0)
-		{
-			scalarFail(shared, UNSUPPORTED_OPERATION, failedBody,
-				scalarSignatureLocation(shared.signatures, failedBody));
-			return false;
-		}
-		LoweringOriginId implementationOrigin = scalarImplementationOrigin(shared,
-			origin, concrete, AbiHelperKind.VIRTUAL_THUNK);
-		LoweringOperandId functionOperand = shared.builder.appendOperand(
-			LoweringOperandKind.SYMBOL, (uint)concrete);
-		LoweringInstructionId functionInstruction = shared.builder.appendInstruction(block,
-			LoweringOpcode.FUNCTION_ADDRESS, LoweringOperationKind.NONE, (LoweringValueId)0,
-			functionOperand, 1, implementationOrigin);
-		LoweringValueId function = shared.builder.appendValue(storageType, pointer,
-			LoweringValueCategory.ADDRESS, functionInstruction, implementationOrigin);
-		if ((uint)functionInstruction == 0 || (uint)function == 0)
-		{
-			scalarFail(shared, CAPACITY_EXCEEDED, failedBody);
-			return false;
-		}
-		shared.builder.setInstructionResult(functionInstruction, function);
-		LoweringFieldId slotField = (LoweringFieldId)(layout.getFirstField() + slot);
-		LoweringOperandId first = shared.builder.appendOperand(LoweringOperandKind.VALUE,
-			(uint)allocation);
-		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)function);
-		shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)slotField);
-		if ((uint)shared.builder.appendInstruction(block, LoweringOpcode.FIELD_STORE,
-			LoweringOperationKind.NONE, (LoweringValueId)0, first, 3,
-			implementationOrigin) == 0)
-			scalarFail(shared, CAPACITY_EXCEEDED, failedBody);
-		if (shared.failed)
-			return false;
-	}
-	return true;
+	SemanticTypeId owner = state.types.findBySymbol(signature.getOwner());
+	return !owner.isNone() && state.types.getType(owner).getKind() == SemanticTypeKind.CLASS;
 }
 
-bool scalarBuildVirtualDispatchTable(ScalarBodyState* state, LoweringBlockId block,
-	LoweringOriginId origin, SemanticTypeId storageType, LoweringValueId allocation) =>
-	scalarBuildVirtualDispatchTableCore(state.shared, state.executable.getOwner(), block,
-		origin, storageType, allocation);
-
-/// Loads the function pointer a virtual call dispatches to from [receiver]'s vtable slot.
-LoweringValueId scalarLoadVirtualFunction(
-	ScalarBodyState* state,
-	SemanticSignatureDescriptor signature,
-	SymbolId selectedSymbol,
-	LoweringValueId receiver,
-	LoweringBlockId block,
-	LoweringOriginId origin)
+/// Reports whether [body] introduces a virtual slot. Its own body is the dispatch stub, the
+/// method as callers see it; overrides have only an implementation.
+bool scalarIsDispatchRoot(ScalarLoweringState* state, SemanticSignatureId body)
 {
-	SemanticTypeId classType = state.shared.types.findBySymbol(signature.getOwner());
-	if (classType.isNone())
-	{
-		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
-		return (LoweringValueId)0;
-	}
-	scalarPrepareAggregateLayouts(state.shared, classType);
-	if (state.shared.failed)
-		return (LoweringValueId)0;
-	uint slot = scalarVirtualSlotIndex(state.shared, classType, selectedSymbol);
-	if (slot == uint.MAX)
-	{
-		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
-		return (LoweringValueId)0;
-	}
-	LoweringAggregateId aggregate = (LoweringAggregateId)0;
-	for (uint index = 0; index < state.shared.builder.getAggregateCount(); index++)
-		if (state.shared.builder.getAggregate(index).getType() == classType)
-		{
-			aggregate = state.shared.builder.getAggregate(index).getId();
-			break;
-		}
-	if ((uint)aggregate == 0)
-	{
-		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
-		return (LoweringValueId)0;
-	}
-	LoweringAggregateDescriptor layout = state.shared.builder.getAggregate((uint)aggregate - 1);
-	LoweringFieldId slotField = (LoweringFieldId)(layout.getFirstField() + slot);
-	LoweringOperandId functionFirst = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
-		(uint)receiver);
-	state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)slotField);
-	return scalarEmitUnmappedValue(state, block, LoweringOpcode.FIELD_LOAD,
-		classType, LoweringValueCategory.ADDRESS, origin, functionFirst, 2);
+	SemanticSignatureDescriptor signature = state.signatures.getSignature(body);
+	return scalarIsVirtualClassMethod(state, signature)
+		&& ((uint)signature.getFlags() & (uint)SemanticCallableFlags.OVERRIDE) == 0;
 }
 
-LoweringValueId scalarLowerVirtualCall(
-	ScalarBodyState* state,
-	SemanticExecutableValueDescriptor value,
-	LoweringBlockId block,
-	LoweringOriginId origin,
-	uint semanticIndex)
+/// Names the declaration a demand for [body] is satisfied by: an override has no body a caller
+/// could reach, so a demand for it asks for the stub of the declaration that introduced its slot.
+SemanticSignatureId scalarDemandTarget(ScalarLoweringState* state, SemanticSignatureId body)
 {
-	SymbolId selectedSymbol = scalarSelectedSymbol(state, value);
-	if ((uint)selectedSymbol == 0 || value.getSelectedSignature().isNone())
-	{
-		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
-		return (LoweringValueId)0;
-	}
-	SemanticSignatureDescriptor signature = state.shared.signatures.getSignature(
-		value.getSelectedSignature());
-	LoweringValueId receiver = scalarFirstValueOperand(state, value, block);
-	// A virtual call is an ordinary call of the method's dispatch stub; only the stub reads a slot.
-	SemanticSignatureId stub = scalarDispatchRoot(state.shared, value.getSelectedSignature());
-	if ((uint)receiver == 0 || stub.isNone() || !scalarRequestDispatchStub(state.shared, stub))
-	{
-		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
-		return (LoweringValueId)0;
-	}
-	fixed LoweringValueId[128] arguments = default;
-	uint argumentCount = 0;
-	for (uint executableArgumentIndex = 0;
-		executableArgumentIndex < state.executable.getArgumentCount(); executableArgumentIndex++)
-	{
-		SemanticExecutableArgumentDescriptor argument = state.executable.getArgument(
-			executableArgumentIndex);
-		if (argument.getCall() != value.getId()) continue;
-		if (!scalarAppendDispatchArgument(state, value, signature, argument, block, origin,
-			arguments[..], &argumentCount))
-			return (LoweringValueId)0;
-	}
-	if (state.shared.failed)
-		return (LoweringValueId)0;
-	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.STUB,
-		(uint)state.shared.signatures.getSignature(stub).getSymbol());
-	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)receiver);
-	for (uint argumentIndex = 0; argumentIndex < argumentCount; argumentIndex++)
-		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
-			(uint)arguments[argumentIndex]);
-	return scalarEmitCallResult(state, block, LoweringOpcode.CALL_DIRECT, value.getType(),
-		origin, first, argumentCount + 2, semanticIndex, signature.getCallSpec().runtimePlanKey);
+	if (state == null || body.isNone())
+		return body;
+	SemanticSignatureDescriptor signature = state.signatures.getSignature(body);
+	if (!scalarIsVirtualClassMethod(state, signature)
+		|| ((uint)signature.getFlags() & (uint)SemanticCallableFlags.OVERRIDE) == 0)
+		return body;
+	SemanticSignatureId root = scalarDispatchRoot(state, body);
+	return root.isNone() ? body : root;
 }
 
 /// Finds the method whose slot a call of [selected] dispatches: the declaration that introduced
-/// the slot, which owns the dispatch stub for every override of it.
+/// the slot, whose body is the stub every override is reached through.
 SemanticSignatureId scalarDispatchRoot(ScalarLoweringState* state, SemanticSignatureId selected)
 {
 	if (selected.isNone())
@@ -11668,24 +11583,202 @@ SemanticSignatureId scalarDispatchRoot(ScalarLoweringState* state, SemanticSigna
 	return state.signatures.findBySymbol(scalarVirtualMethodAt(state, classType, slot));
 }
 
-/// Records that this fragment needs a dispatch stub for [method], once.
-bool scalarRequestDispatchStub(ScalarLoweringState* state, SemanticSignatureId method)
+/// The symbol a caller names for the method [value] selects: a virtual method is always reached
+/// through the stub of the declaration that introduced its slot.
+SymbolId scalarCalleeSymbol(ScalarBodyState* state, SemanticExecutableValueDescriptor value,
+	SymbolId selected)
 {
-	for (uint index = 0; index < state.dispatchStubCount; index++)
-		if (state.dispatchStubs[index] == method)
+	if (value.getSelectedSignature().isNone() || (uint)selected == 0
+		|| !scalarIsVirtualClassMethod(state.shared,
+			state.shared.signatures.getSignature(value.getSelectedSignature())))
+		return selected;
+	SemanticSignatureId root = scalarDispatchRoot(state.shared, value.getSelectedSignature());
+	return root.isNone() ? selected : state.shared.signatures.getSignature(root).getSymbol();
+}
+
+/// The symbol whose body an address or interface slot of [method] must hold: a virtual method
+/// is its dispatch stub, so the address keeps dynamic dispatch.
+SymbolId scalarStubSymbol(ScalarLoweringState* state, SymbolId method)
+{
+	SemanticSignatureId id = state.signatures.findBySymbol(method);
+	if (id.isNone() || !scalarIsVirtualClassMethod(state, state.signatures.getSignature(id)))
+		return method;
+	SemanticSignatureId root = scalarDispatchRoot(state, id);
+	return root.isNone() ? method : state.signatures.getSignature(root).getSymbol();
+}
+
+/// Records that this fragment needs the implementation body of [method], once.
+bool scalarRequestImplementation(ScalarLoweringState* state, SemanticSignatureId method)
+{
+	if (method.isNone())
+		return true;
+	for (uint index = 0; index < state.implementationCount; index++)
+		if (state.implementations[index] == method)
 			return true;
-	if (state.dispatchStubCount == state.dispatchStubs.length)
+	if (state.implementationCount == state.implementations.length)
 	{
 		scalarFail(state, CAPACITY_EXCEEDED, method);
 		return false;
 	}
-	state.dispatchStubs[state.dispatchStubCount++] = method;
+	state.implementations[state.implementationCount++] = method;
 	return true;
 }
 
-/// Completes a dispatch stub. It forwards each physical parameter its method declares to the
-/// implementation in the receiver's slot. This is the only place a virtual class method is
-/// dispatched; every call and every delegate binding goes through the stub.
+/// Reports whether a root body must run the vtable initializer, and names the initializer after
+/// the first root that does. Only programs with a virtual method have vtables.
+bool scalarNeedsVtableInit(ScalarLoweringState* state, SemanticSignatureId root)
+{
+	if (!state.virtualsKnown)
+	{
+		state.virtualsKnown = true;
+		for (uint index = 0; index < state.signatures.getSignatureCount() && !state.anyVirtual;
+			index++)
+			state.anyVirtual = scalarIsVirtualClassMethod(state, state.signatures.getSignatureAt(index));
+	}
+	if (!state.anyVirtual)
+		return false;
+	if ((uint)state.initializerSymbol == 0)
+	{
+		state.initializerSymbol = state.signatures.getSignature(root).getSymbol();
+		state.initializerBody = root;
+	}
+	return true;
+}
+
+/// Finds the `_vt` field, the first field of every class that has virtual methods.
+LoweringFieldId scalarVtableField(ScalarLoweringState* state, SemanticTypeId classType)
+{
+	for (uint index = 0; index < state.builder.getAggregateCount(); index++)
+		if (state.builder.getAggregate(index).getType() == classType)
+			return (LoweringFieldId)state.builder.getAggregate(index).getFirstField();
+	return (LoweringFieldId)0;
+}
+
+/// Finds or creates the global that holds the vtable of [classType]: one pointer per virtual
+/// slot, stored by the vtable initializer.
+LoweringGlobalId scalarVtableGlobal(ScalarLoweringState* state, SemanticTypeId classType,
+	SemanticSignatureId failedBody)
+{
+	for (uint index = 0; index < state.vtableCount; index++)
+		if (state.vtableClasses[index] == classType)
+			return state.vtableGlobals[index];
+	if (state.vtableCount == state.vtableClasses.length)
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, failedBody);
+		return (LoweringGlobalId)0;
+	}
+	TargetDataLayout dataLayout = state.target.getDataLayout();
+	uint slots = scalarVirtualSlotCount(state, classType);
+	LoweringGlobalId global = state.builder.appendGlobal(state.types.getType(classType).symbol,
+		classType, makeLoweringScalarType(LoweringScalarKind.POINTER, 0, true),
+		(ulong)dataLayout.getPointerByteSize() * slots, dataLayout.getPointerByteAlignment(),
+		false, 0, true);
+	if ((uint)global == 0)
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, failedBody);
+		return (LoweringGlobalId)0;
+	}
+	state.vtableClasses[state.vtableCount] = classType;
+	state.vtableGlobals[state.vtableCount++] = global;
+	return global;
+}
+
+/// Points a freshly allocated object of [storageType] at its class's vtable: one field store.
+/// The implementations the vtable names are requested here, where the class is constructed.
+bool scalarBuildVirtualDispatchTableCore(ScalarLoweringState* shared,
+	SemanticSignatureId failedBody, LoweringBlockId block, LoweringOriginId origin,
+	SemanticTypeId storageType, LoweringValueId allocation)
+{
+	uint slotCount = scalarVirtualSlotCount(shared, storageType);
+	if (slotCount == 0)
+		return true;
+	scalarPrepareAggregateLayouts(shared, storageType);
+	LoweringFieldId vtableField = scalarVtableField(shared, storageType);
+	LoweringGlobalId global = scalarVtableGlobal(shared, storageType, failedBody);
+	if ((uint)vtableField == 0 || (uint)global == 0 || shared.failed)
+	{
+		if (!shared.failed)
+			scalarFail(shared, INVALID_REFERENCE, failedBody);
+		return false;
+	}
+	for (uint slot = 0; slot < slotCount; slot++)
+	{
+		SymbolId concrete = scalarVirtualImplementation(shared, storageType,
+			scalarVirtualMethodAt(shared, storageType, slot));
+		if ((uint)concrete == 0)
+		{
+			scalarFail(shared, UNSUPPORTED_OPERATION, failedBody,
+				scalarSignatureLocation(shared.signatures, failedBody));
+			return false;
+		}
+		if (!scalarRequestImplementation(shared, shared.signatures.findBySymbol(concrete)))
+			return false;
+	}
+	LoweringValueId address = scalarAppendWrapperValue(shared, failedBody, block, origin,
+		LoweringOpcode.ADDRESS_OF, LoweringOperationKind.NONE, storageType,
+		LoweringValueCategory.ADDRESS, shared.builder.appendOperand(LoweringOperandKind.GLOBAL,
+		(uint)global), 1);
+	if ((uint)address == 0)
+		return false;
+	LoweringOperandId first = shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)allocation);
+	shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)address);
+	shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)vtableField);
+	return scalarAppendWrapperVoid(shared, failedBody, block, origin, LoweringOpcode.FIELD_STORE,
+		first, 3);
+}
+
+bool scalarBuildVirtualDispatchTable(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, SemanticTypeId storageType, LoweringValueId allocation) =>
+	scalarBuildVirtualDispatchTableCore(state.shared, state.executable.getOwner(), block,
+		origin, storageType, allocation);
+
+/// Loads the implementation a virtual call dispatches to: the receiver's `_vt` field, then the
+/// pointer in the method's slot of that table. Only a dispatch stub does this.
+LoweringValueId scalarLoadVirtualFunction(
+	ScalarBodyState* state,
+	SemanticSignatureDescriptor signature,
+	LoweringValueId receiver,
+	LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	SemanticTypeId classType = state.shared.types.findBySymbol(signature.getOwner());
+	if (classType.isNone())
+	{
+		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	scalarPrepareAggregateLayouts(state.shared, classType);
+	if (state.shared.failed)
+		return (LoweringValueId)0;
+	uint slot = scalarVirtualSlotIndex(state.shared, classType, signature.getSymbol());
+	LoweringFieldId vtableField = scalarVtableField(state.shared, classType);
+	if (slot == uint.MAX || (uint)vtableField == 0)
+	{
+		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	LoweringOperandId fieldFirst = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)receiver);
+	state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)vtableField);
+	LoweringValueId vtable = scalarEmitUnmappedValue(state, block, LoweringOpcode.FIELD_LOAD,
+		classType, LoweringValueCategory.ADDRESS, origin, fieldFirst, 2);
+	if ((uint)vtable == 0)
+		return (LoweringValueId)0;
+	LoweringOperandId slotFirst = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)vtable);
+	state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, slot);
+	state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0,
+		state.shared.target.getDataLayout().getPointerByteSize());
+	// The slot's contents are loaded; an ADDRESS-category element load would yield its address.
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.ELEMENT_LOAD, classType,
+		LoweringValueCategory.SCALAR, origin, slotFirst, 3);
+}
+
+/// Completes the body of a virtual method that introduces a slot. The body is the dispatch stub:
+/// it keeps the declaration's parameters, so callers and delegate bindings name the method
+/// itself, and forwards each of them to the implementation in the receiver's slot. This is the
+/// only place a virtual class method is dispatched.
 void scalarEmitDispatchStubBody(ScalarBodyState* state)
 {
 	ScalarLoweringState* shared = state.shared;
@@ -11726,8 +11819,8 @@ void scalarEmitDispatchStubBody(ScalarBodyState* state)
 		scalarFail(shared, INVALID_BODY, method);
 		return;
 	}
-	LoweringValueId function = scalarLoadVirtualFunction(state, signature, signature.getSymbol(),
-		parameters[0], block, origin);
+	LoweringValueId function = scalarLoadVirtualFunction(state, signature, parameters[0], block,
+		origin);
 	if ((uint)function == 0 || shared.failed)
 		return;
 	LoweringOperandId first = shared.builder.appendOperand(LoweringOperandKind.VALUE,
@@ -11749,6 +11842,65 @@ void scalarEmitDispatchStubBody(ScalarBodyState* state)
 	if ((uint)result != 0)
 		scalarAppendWrapperVoid(shared, method, block, origin, LoweringOpcode.RETURN,
 			shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)result), 1);
+}
+
+/// Lowers the fragment's vtable initializer: it stores the address of each implementation into
+/// the vtable global of every class the fragment constructs. WIR has no static function-address
+/// data, so each root body calls it first.
+void scalarLowerVtableInit(ScalarLoweringState* state)
+{
+	if (state.failed || (uint)state.initializerSymbol == 0)
+		return;
+	SemanticSignatureId body = state.initializerBody;
+	SemanticSignatureDescriptor root = state.signatures.getSignature(body);
+	SemanticTypeId resultType = state.types.getVoid();
+	LoweringScalarType resultScalar = default;
+	if (!scalarClassifyType(state, resultType, out resultScalar))
+	{
+		scalarFail(state, UNSUPPORTED_OPERATION, body);
+		return;
+	}
+	SourceLocation location = { root.getDocument(), root.getSpan() };
+	LoweringOriginId origin = state.builder.appendOrigin((LoweringOriginId)0,
+		state.initializerSymbol, (SyntaxId)(uint)body, location);
+	LoweringBodyId lowered = state.builder.appendBody(body, state.initializerSymbol, origin,
+		resultType, resultScalar, LoweringBodyKind.VTABLE_INIT);
+	LoweringBlockId block = state.builder.appendBlock(lowered, 0, 0);
+	if ((uint)origin == 0 || (uint)lowered == 0 || (uint)block == 0)
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, body);
+		return;
+	}
+	uint pointerSize = state.target.getDataLayout().getPointerByteSize();
+	for (uint index = 0; index < state.vtableCount && !state.failed; index++)
+	{
+		SemanticTypeId classType = state.vtableClasses[index];
+		LoweringValueId table = scalarAppendWrapperValue(state, body, block, origin,
+			LoweringOpcode.ADDRESS_OF, LoweringOperationKind.NONE, classType,
+			LoweringValueCategory.ADDRESS, state.builder.appendOperand(LoweringOperandKind.GLOBAL,
+			(uint)state.vtableGlobals[index]), 1);
+		uint slots = scalarVirtualSlotCount(state, classType);
+		for (uint slot = 0; slot < slots && (uint)table != 0 && !state.failed; slot++)
+		{
+			SymbolId concrete = scalarVirtualImplementation(state, classType,
+				scalarVirtualMethodAt(state, classType, slot));
+			LoweringValueId function = scalarAppendWrapperValue(state, body, block, origin,
+				LoweringOpcode.FUNCTION_ADDRESS, LoweringOperationKind.NONE, classType,
+				LoweringValueCategory.ADDRESS, state.builder.appendOperand(
+				LoweringOperandKind.IMPLEMENTATION, (uint)concrete), 1);
+			if ((uint)function == 0)
+				return;
+			LoweringOperandId first = state.builder.appendOperand(LoweringOperandKind.VALUE,
+				(uint)table);
+			state.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, slot);
+			state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)function);
+			state.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, pointerSize);
+			if (!scalarAppendWrapperVoid(state, body, block, origin, LoweringOpcode.ELEMENT_STORE,
+				first, 4))
+				return;
+		}
+	}
+	scalarAppendWrapperVoid(state, body, block, origin, LoweringOpcode.RETURN);
 }
 
 uint scalarInterfaceConversionDependencies(
@@ -11882,18 +12034,10 @@ uint scalarConstructionVirtualDependencies(
 		SymbolId concrete = scalarVirtualImplementation(state, storageType, method);
 		if ((uint)concrete == 0)
 			continue;
-		SemanticSignatureId signature = state.signatures.findBySymbol(concrete);
-		if (signature.isNone() || dependencyCount >= dependencies.length)
-			continue;
-		bool already = false;
-		for (uint existing = 0; existing < dependencyCount; existing++)
-			if (dependencies[existing] == signature)
-			{
-				already = true;
-				break;
-			}
-		if (!already)
-			dependencies[dependencyCount++] = signature;
+		// The implementations a constructed class's vtable names are lowered as implementation
+		// bodies; they are not callable bodies of their own.
+		if (!scalarRequestImplementation(state, state.signatures.findBySymbol(concrete)))
+			return dependencyCount;
 	}
 	return dependencyCount;
 }
@@ -12200,7 +12344,7 @@ LoweringValueId scalarLowerInterfaceConversion(
 				origin, state.shared.types.getType(concreteType).symbol,
 				AbiHelperKind.INTERFACE_THUNK);
 			LoweringOperandId functionOperand = state.shared.builder.appendOperand(
-				LoweringOperandKind.SYMBOL, (uint)concreteMethod);
+				LoweringOperandKind.SYMBOL, (uint)scalarStubSymbol(state.shared, concreteMethod));
 			LoweringInstructionId functionInstruction = state.shared.builder.appendInstruction(block,
 				LoweringOpcode.FUNCTION_ADDRESS, LoweringOperationKind.NONE, (LoweringValueId)0,
 				functionOperand, 1, implementationOrigin);
@@ -12792,30 +12936,15 @@ LoweringValueId scalarLowerBoundMethod(
 		if ((uint)slotFunction == 0 || state.shared.failed)
 			return (LoweringValueId)0;
 	}
-	// A reference to a virtual method binds the method's dispatch stub, so the delegate keeps the
-	// dynamic dispatch of a direct call.
-	else if (receiverType.getKind() == SemanticTypeKind.POINTER
-		&& scalarVirtualDispatch(state.shared, value))
-	{
-		SemanticSignatureId stub = scalarDispatchRoot(state.shared, value.getSelectedSignature());
-		if (stub.isNone() || !scalarRequestDispatchStub(state.shared, stub))
-		{
-			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
-			return (LoweringValueId)0;
-		}
-		slotFunction = scalarEmitUnmappedValue(state, block, LoweringOpcode.FUNCTION_ADDRESS,
-			value.getType(), LoweringValueCategory.ADDRESS, origin,
-			state.shared.builder.appendOperand(LoweringOperandKind.STUB,
-				(uint)state.shared.signatures.getSignature(stub).getSymbol()), 1);
-		if ((uint)slotFunction == 0 || state.shared.failed)
-			return (LoweringValueId)0;
-	}
 	// An expanded receiver reaches its method through this fragment's receiver adapter.
 	LoweringOpcode functionOpcode = scalarHasCompanion(state.shared, receiverValue.getType())
 		|| scalarIsContextCallable(state.shared, receiverValue.getType())
 		? LoweringOpcode.RECEIVER_ADAPTER_ADDRESS : LoweringOpcode.FUNCTION_ADDRESS;
+	// A reference to a virtual method binds the method itself, the dispatch stub, so the delegate
+	// keeps the dynamic dispatch of a direct call.
 	LoweringOperandId functionOperand = state.shared.builder.appendOperand(
-		LoweringOperandKind.SYMBOL, (uint)value.getReferencedSymbol());
+		LoweringOperandKind.SYMBOL, (uint)scalarCalleeSymbol(state, value,
+			value.getReferencedSymbol()));
 	LoweringValueId function = (uint)slotFunction != 0 ? slotFunction
 		: scalarEmitUnmappedValue(state, block, functionOpcode,
 			value.getType(), LoweringValueCategory.ADDRESS, origin, functionOperand, 1);
