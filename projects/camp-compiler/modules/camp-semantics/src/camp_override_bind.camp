@@ -1,0 +1,219 @@
+namespace Camp;
+
+/// A member that an implementation answers to, with the construction of the member's owner
+/// through which the member's types are read.
+internal struct SemanticImplementationContract
+{
+	SemanticSignatureId member;
+	/// The construction of the member's owner as the implementing class holds it, or none when the
+	/// owner is not generic.
+	SemanticTypeId construction;
+	/// Whether [member] is an inherited slot, which the implementation has to match exactly, rather
+	/// than an interface member.
+	bool isOverride;
+}
+
+/// Binds every `override` and `sealed` method to the inherited slot member it implements, and
+/// reports the ones that implement nothing: a method with no slot of that name, a slot of that
+/// name whose contract differs, or a slot that is sealed.
+/// @remarks The relation is stored as `overriddenMember`, the nearest such member. Each ancestor is
+/// read through the construction the class holds of it, so `int*` implements `T*` of
+/// `Box<int>` and `int<byte>` implements `T` of `Num<byte>` (ruling 4). The callspec is left out
+/// of the match; it is checked afterwards against the stored relation.
+internal SemanticSignatureBindResult bindSemanticOverrides(
+	SymbolIndexInput[] inputs,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures)
+{
+	uint slotFlags = (uint)SemanticCallableFlags.VIRTUAL | (uint)SemanticCallableFlags.ABSTRACT
+		| (uint)SemanticCallableFlags.OVERRIDE | (uint)SemanticCallableFlags.SEALED;
+	uint implementFlags = (uint)SemanticCallableFlags.OVERRIDE | (uint)SemanticCallableFlags.SEALED;
+	for (uint index = 0; index < signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor method = signatures.getSignatureAt(index);
+		SemanticTypeId owner = types.findBySymbol(method.owner);
+		if (method.kind != SemanticCallableKind.METHOD || ((uint)method.flags & implementFlags) == 0
+			|| ((uint)method.flags & (uint)SemanticCallableFlags.GENERATED) != 0 || owner.isNone()
+			|| types.getType(owner).kind != SemanticTypeKind.CLASS)
+			continue;
+		SemanticSignatureId matched = (SemanticSignatureId)0;
+		SemanticSignatureId nearMiss = (SemanticSignatureId)0;
+		SemanticTypeId missConstruction = (SemanticTypeId)0;
+		bool named = false;
+		// The nearest ancestor level that declares a slot member of this method's exact callable
+		// decides: it is either implemented or the contract differs.
+		SemanticTypeId ancestor = types.resolveBaseClass(owner);
+		for (uint depth = 0; depth <= types.getClassRelationCount() && !ancestor.isNone()
+			&& matched.isNone() && nearMiss.isNone(); depth++)
+		{
+			SymbolId ancestorSymbol = types.getType(semanticEscapedDefinition(types, ancestor)).symbol;
+			SemanticTypeId construction = types.getType(ancestor).kind == SemanticTypeKind.GENERIC_INSTANCE
+				? ancestor : (SemanticTypeId)0;
+			for (uint candidateIndex = 0; candidateIndex < signatures.getSignatureCount(); candidateIndex++)
+			{
+				SemanticSignatureDescriptor candidate = signatures.getSignatureAt(candidateIndex);
+				if (candidate.owner != ancestorSymbol || candidate.kind != SemanticCallableKind.METHOD
+					|| ((uint)candidate.flags & slotFlags) == 0
+					|| candidate.getSourceName().compareTo(method.getSourceName()) != 0)
+					continue;
+				named = true;
+				if (candidate.getCallableName().compareTo(method.getCallableName()) != 0)
+					continue;
+				if (semanticConstructedContractMatches(types, signatures,
+					semanticWithContractCallSpec(method, candidate), candidate, construction, null, true))
+					matched = candidate.id;
+				else if (nearMiss.isNone())
+				{
+					nearMiss = candidate.id;
+					missConstruction = construction;
+				}
+			}
+			ancestor = types.resolveBaseClass(ancestor);
+		}
+		SyntaxTree* tree = signatureSourceTree(inputs, method.document);
+		TextSpan nameSpan = signatureSymbolById(symbols, method.symbol).nameSpan;
+		if (!matched.isNone())
+		{
+			method.overriddenMember = matched;
+			signatures.updateSignature(method);
+			if (((uint)signatures.getSignature(matched).flags & (uint)SemanticCallableFlags.SEALED) != 0
+				&& signatureRecordFailure(signatures, signatureDescriptorFailure(
+					SemanticSignatureDiagnosticCode.SEALED_METHOD_OVERRIDDEN, method, nameSpan)))
+				return signatureFirstFailure(signatures);
+		}
+		else if (!nearMiss.isNone())
+		{
+			SemanticSignatureDescriptor required = signatures.getSignature(nearMiss);
+			SyntaxNodeDescriptor member = signatureSourceNode(tree, method.span,
+				SyntaxNodeKind.MEMBER_DECLARATION);
+			TextSpan cause = semanticContractMismatchSpan(types, signatures, method, required,
+				missConstruction, null, signatureFirstTypeNode(tree, member, 0).span);
+			if (signatureRecordFailure(signatures, signatureDescriptorFailureRelated(
+				SemanticSignatureDiagnosticCode.OVERRIDE_SHAPE_MISMATCH, method, cause,
+				{ required.document, required.span })))
+				return signatureFirstFailure(signatures);
+		}
+		else if (!named)
+		{
+			SemanticSignatureDiagnosticCode missingCode =
+				((uint)method.flags & (uint)SemanticCallableFlags.OVERRIDE) != 0
+					? SemanticSignatureDiagnosticCode.OVERRIDE_WITHOUT_SLOT
+					: SemanticSignatureDiagnosticCode.SEALED_WITHOUT_SLOT;
+			if (signatureRecordFailure(signatures, signatureDescriptorFailure(missingCode, method, nameSpan)))
+				return signatureFirstFailure(signatures);
+		}
+	}
+	return signatures.getDiagnosticCount() == 0 ? { OperationStatus.OK }
+		: signatureFirstFailure(signatures);
+}
+
+/// Returns the construction of the ancestor class declared by [ancestorSymbol] as the class
+/// [derived] holds it, or none when that ancestor is not generic or not an ancestor.
+internal SemanticTypeId semanticBaseConstruction(
+	SemanticTypeSystem* types,
+	SemanticTypeId derived,
+	SymbolId ancestorSymbol)
+{
+	SemanticTypeId current = types.resolveBaseClass(derived);
+	for (uint depth = 0; depth <= types.getClassRelationCount() && !current.isNone(); depth++)
+	{
+		if (types.getType(semanticEscapedDefinition(types, current)).symbol == ancestorSymbol)
+			return types.getType(current).kind == SemanticTypeKind.GENERIC_INSTANCE
+				? current : (SemanticTypeId)0;
+		current = types.resolveBaseClass(current);
+	}
+	return (SemanticTypeId)0;
+}
+
+/// Returns the construction of the interface that owns [required] which [implementation]'s
+/// marker selects, or none when that interface is not generic. A marker that names the interface
+/// without arguments selects the construction its class lists.
+SemanticTypeId semanticInterfaceConstruction(
+	SemanticTypeSystem* types,
+	SemanticSignatureDescriptor implementation,
+	SemanticSignatureDescriptor required)
+{
+	SemanticTypeId interfaceType = types.findBySymbol(required.owner);
+	SemanticTypeId owner = types.findBySymbol(implementation.owner);
+	if (interfaceType.isNone() || owner.isNone() || implementation.markerType.isNone())
+		return (SemanticTypeId)0;
+	SemanticTypeId declared = (SemanticTypeId)0;
+	if (types.getType(implementation.markerType).kind == SemanticTypeKind.GENERIC_INSTANCE)
+		declared = types.interfaceAncestor(implementation.markerType, interfaceType);
+	for (uint index = 0; declared.isNone() && index < types.getInterfaceRelationCount(); index++)
+	{
+		SemanticTypeRelation relation = types.getInterfaceRelation(index);
+		if (relation.getSource() == owner)
+			declared = types.interfaceAncestor(relation.getTarget(), interfaceType);
+	}
+	return !declared.isNone() && types.getType(declared).kind == SemanticTypeKind.GENERIC_INSTANCE
+		? declared : (SemanticTypeId)0;
+}
+
+/// Fills [destination] with the members [implementation] answers to and returns their count: the
+/// inherited slot it overrides, and the interface member its marker selects. The contract
+/// validators read these instead of matching candidates by name.
+internal uint semanticImplementationContracts(
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor implementation,
+	SemanticImplementationContract[] destination)
+{
+	uint count = 0;
+	SemanticTypeId owner = types.findBySymbol(implementation.owner);
+	if (owner.isNone() || destination.length < 2)
+		return 0;
+	if (!implementation.overriddenMember.isNone())
+	{
+		SemanticSignatureDescriptor slot = signatures.getSignature(implementation.overriddenMember);
+		destination[count].member = slot.id;
+		destination[count].construction = semanticBaseConstruction(types, owner, slot.owner);
+		destination[count].isOverride = true;
+		count++;
+	}
+	if (!implementation.markedMember.isNone())
+	{
+		SemanticSignatureDescriptor required = signatures.getSignature(implementation.markedMember);
+		destination[count].member = required.id;
+		destination[count].construction = semanticInterfaceConstruction(types, implementation, required);
+		destination[count].isOverride = false;
+		count++;
+	}
+	return count;
+}
+
+/// Reports whether [implementation] implements the member of [contract]: exactly, for an
+/// override, and under the interface compatibility rules for an interface member.
+internal bool semanticImplementationMatches(
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor implementation,
+	SemanticImplementationContract contract)
+{
+	SemanticSignatureDescriptor required = signatures.getSignature(contract.member);
+	if (contract.isOverride)
+		return semanticConstructedContractMatches(types, signatures, implementation, required,
+			contract.construction, null, true);
+	if (!contract.construction.isNone())
+		return semanticConstructedContractMatches(types, signatures, implementation, required,
+			contract.construction, null);
+	return semanticInterfaceContractShapeMatches(types, signatures, implementation, required)
+		|| (required.genericParameterCount != 0 && semanticConstructedContractMatches(types,
+			signatures, implementation, required, (SemanticTypeId)0, null));
+}
+
+/// Returns [implementation] with the callspec of [required], so that matching it against
+/// [required] leaves the calling convention out. The convention is checked, or inherited, once the
+/// relation is known.
+internal SemanticSignatureDescriptor semanticWithContractCallSpec(
+	SemanticSignatureDescriptor implementation,
+	SemanticSignatureDescriptor required)
+{
+	SemanticSignatureDescriptor comparable = implementation;
+	comparable.callSpec = required.callSpec;
+	comparable.callSpecNameLength = required.callSpecNameLength;
+	for (uint character = 0; character < required.callSpecNameLength; character++)
+		comparable.callSpecNameCharacters[character] = required.callSpecNameCharacters[character];
+	return comparable;
+}
