@@ -243,7 +243,7 @@ Owner rulings, 2026-10-27 (also matrix section 6, rulings 10–12):
   withdrawn the same day.)
 - **12. The bootstrap is always fixed before beta.** No beta-first goldens.
 
-Open: the `Pointer<T>: Box<T*>` row for 16-2-07 waits for the BUG-404 fix. Found while writing the step 7 golden and filed as BUG-405 on 2026-10-27: a method call straight through a constructed-interface field of a generic class (`Holder<T> { Get<T>* source; T* run() { return this.source.get(); } }`) emits invalid C in the bootstrap (`(*((Get **)(this->source))).get(...)`); copying the field to a local first works (`beta/tmp/p58/h1.camp`, `h5.camp`). Beta builds it.
+Open: none. BUG-404 (`Pointer<T>: Box<T*>`) and BUG-405 (a method call through a constructed-interface field of a generic class) were fixed in the bootstrap on 2026-10-27; their rows are in 16-2-07 (`Pointer<Wide>` receives the size of a pointer) and 12-1-35 (`GenericCheckHolder<byte>`). Known gaps outside this plan: a base constructor with `within` or defaulted parameters is not run for a constructor-less class; a witness-created `new T()` of a class whose base takes capabilities does not supply them; ticket 2677 (generated evidence names) is left open; ticket 0271 (`within (a) stackalloc T()` must not allocate through the allocator).
 
 The retained free without `within` (section 1) is resolved by the BUG-399 fix,
 and step 6 was done without a ticket at the owner's instruction.
