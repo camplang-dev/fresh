@@ -39,27 +39,23 @@ Gaps found while probing, outside A–K but blocking their goldens:
   deleting through the root pointer works. The bootstrap is correct here, so
   this is not blocked. Cause: `semanticExecutableFindLifecycleDestroy`
   (`camp_executable_bind.camp`) looks only at the static class.
-- **Step 2 probes found three bootstrap problems**, filed 2026-10-27 (L is
-  BUG-401, M BUG-402, N BUG-403; probes in `beta/tmp/p53/bugs/`, beta handles all three):
+- **Step 2 probes found three bootstrap problems**, filed 2026-10-27 as L
+  BUG-401, M BUG-402 and N BUG-403, **all fixed** the same day (probes in
+  `beta/tmp/p53/bugs/`, which now run on the rebuilt bootstrap and print 1, 250,
+  201, 2, 201 and 3):
   - **L. Stack overflow.** A derived generic class that names its type
     parameter like its base and overrides a method whose signature mentions it
-    (`sealed class Tagged<T>: Box<T> { override T* peek() ... }`) overflows the
-    compiler's stack. Also `Held<T>: Box<T*>` and `Same<A, B>: Duo<A, B>`.
-    Inheriting the method without overriding it, or using other names
-    (`Tagged<U>: Box<U>`), works. (`L.camp`)
+    (`sealed class Tagged<T>: Box<T> { override T* peek() ... }`).
   - **M. Inherited integer-carried field.** Reading `this.value` of an
-    integer-carried base field (`T value` with `T: int`) from a derived class,
-    even a non-generic one (`ByteNum: Num<byte>`), emits C that returns a
-    `void*` from an `int` function. (`M.camp`)
-  - **N. `base.method(...)` through a generic intermediate.** In
-    `Leaf<V>: Mid<V>`, `Mid<U>: Box<U*>`, where `Mid` overrides a T-typed
-    `check(U** p)`, the call `base.check(p)` fails with `Argument cannot convert
-    'V**' to 'void<U*>*' because type arguments for '_check_generic_abi' cannot
-    be inferred`; the integer-carried form fails the same way. With a
-    non-generic intermediate it works. (`N3.camp`, `N4.camp`)
-  The new golden rows avoid all three (distinct parameter names, no reads of an
-  inherited carried field, no T-typed `base` calls through a generic
-  intermediate).
+    integer-carried base field from a derived class emitted C that returned a
+    `void*` from an `int` function.
+  - **N. `base.method(...)` through a generic intermediate** that overrides a
+    T-typed member failed type inference.
+  The rows they blocked are in the goldens: 16-2-01 (`Named<T>: Box<T>`,
+  `Wrapped<T>: Box<T*>`, `Twin<A, B>: Duo<A, B>`), 16-2-02 (`got()` reads of the
+  carried field) and 16-2-04 (`ChainV`, `ChainW`, `ChainByte` call `base`
+  through a generic intermediate). The BUG-402 fix also made matrix finding B
+  (`*this.held` of an inherited `T*`) work, so 16-2-01 reads it directly.
 - **3d71 masks results.** A generic constructor that leaves a field unassigned
   fails unlocated, which made several first-round probes look like E or F. The
   bootstrap accepts the generic form, so this is not blocked.
