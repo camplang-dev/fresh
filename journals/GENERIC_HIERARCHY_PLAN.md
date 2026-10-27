@@ -34,7 +34,7 @@ dropped.
 
 Gaps found while probing, outside A–K but blocking their goldens:
 
-- **X. `delete` skips an inherited destructor** (ticket f0c8). Deleting
+- **X. `delete` skips an inherited destructor** (ticket f0c8, fixed in step 3). Deleting
   through the static type of a class that declares no destructor runs nothing;
   deleting through the root pointer works. The bootstrap is correct here, so
   this is not blocked. Cause: `semanticExecutableFindLifecycleDestroy`
@@ -215,7 +215,7 @@ before beta work on it starts.
 |---|---|---|---|---|
 | 1 | 3d71 | — | Generic-constructor definite-assignment failure. A class field is zero-filled by the construction path, so it is not a use-before-assignment | 3d71 repro; groups 13, 16 |
 | 2 | 9817 | BUG-390 | §2.1: `overriddenMember` and accessor (`camp_signature_types.camp`); `exactOnly` and the `written` substitution (`camp_erased_type.camp`, `camp_type_system.camp`); new `camp_override_bind.camp` with `bindSemanticOverrides` and `semanticImplementationContracts`; `slotRoot` and the relation-based `findVirtualImplementation` (`camp_signature_set.camp`); remove the eight searches | T-typed rows in 16-2-04 (abstract chain), 16-2-01/02 (P3 overrides), 16-2-15 shape rows; groups 05, 12, 15, 16 |
-| 3 | f0c8 | — | Inherited destructor on `delete`: `semanticExecutableFindLifecycleDestroy` resolves the nearest class in the `resolveBaseClass` chain that has a destroy helper | 16-2-01 P6 extended |
+| 3 | f0c8 | — | Inherited destructor on `delete`: `semanticExecutableFindLifecycleDestroy` resolves the nearest class in the `resolveBaseClass` chain that declares a destructor (every class has a default `destroy` helper, so the walk keys on the destructor). **Done** | 16-2-01 `part4()` |
 | 4 | d948 | BUG-394, BUG-395 | §2.2: `semanticCapabilityEvidence`; `validateSemanticSizeof` reports `MISSING_SIZE_CAPABILITY`; a core for `validateSemanticCallCapabilities` that `validateSemanticBaseUse` also runs for a declared constructor's implicit base initializer; `scalarLowerSizeCapability` as the single size producer; consider 2677 | 16-2-09 integer-represented rows, the 16-2-07 integer-represented base row, the 16-2-17 cap rows; groups 13, 16 |
 | 5 | 6ac7 (depends on d948) | BUG-393, BUG-395 | §2.3: `semanticImplicitBaseConstruction`; base initializer for constructor-less constructions; delete the lowering copies | activate 16-2-07, 16-2-08; 16-2-16 cap-only rows |
 | 6 | none yet | BUG-399 | Ruling 10: the destructor-pairing check ("must declare a within parameter…") applies to root classes only, and a derived destructor must match the root's (no destructor under a non-virtual root; override with or without `within` as the root's virtual destructor has it); a `within` destructor overriding a parameterless slot is `OVERRIDE_SHAPE_MISMATCH` through the step 2 relation | 16-2-11 destructor row, 16-2-17 error row |
