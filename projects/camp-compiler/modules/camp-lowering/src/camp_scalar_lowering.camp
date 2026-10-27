@@ -81,6 +81,9 @@ internal struct ScalarBodyState
 	// The body is a root of the fragment and so starts by running the vtable initializer.
 	bool rootInit;
 	uint dispatchFirstInstruction;
+	// The block that already ends in the base destructor call of a virtual destructor's
+	// implementation, so a release followed by an implicit return chains once.
+	LoweringBlockId chainedBlock;
 	LoweringLocalId returnCompanionParameter;
 	LoweringValueId returnCompanionAddress;
 	fixed LoweringValueId[32] returnPointerAddresses;
@@ -1536,8 +1539,9 @@ bool scalarLowerExpandedWrapper(ScalarLoweringState* state,
 	}
 	if (!sourceBody.isNone())
 	{
+		// A virtual destructor is reached through its stub, which dispatches on the object.
 		LoweringOperandId first = state.builder.appendOperand(LoweringOperandKind.SYMBOL,
-			(uint)contract.getSourceOrigin());
+			(uint)scalarStubSymbol(state, contract.getSourceOrigin()));
 		state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)parameters[0]);
 		uint destructionOperandCount = 2;
 		for (uint parameterIndex = 1; parameterIndex < signature.getParameterCount();
@@ -1919,6 +1923,9 @@ void lowerScalarBody(ScalarBodyState* state)
 		return;
 	if (state.executable.getStatementCount() == 0)
 	{
+		scalarEmitDestructorChain(state, state.statementBlocks[0], state.rootOrigin);
+		if (state.shared.failed)
+			return;
 		scalarEmitThrownSuccess(state, state.statementBlocks[0], state.rootOrigin);
 		scalarEmitVoid(state, state.statementBlocks[0], LoweringOpcode.RETURN, state.rootOrigin);
 		return;
@@ -3248,7 +3255,7 @@ bool scalarDestroyThroughContext(
 	SemanticTypeId contextType = scalarBodyType(state, state.executable.getValue(
 		(uint)statement.getWithinValue() - 1).getType());
 	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
-		(uint)destructor);
+		(uint)scalarStubSymbol(state.shared, destructor));
 	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)target);
 	scalarEmitVoid(state, block, LoweringOpcode.DESTROY, origin, first, 2);
 	scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(), block, origin,
@@ -3720,6 +3727,30 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 		LoweringValueId target = scalarLowerValue(state, statement.getValue(), block);
 		if ((uint)target == 0)
 			return;
+		// Deleting a null pointer does nothing: no vtable read, destructor or free.
+		SemanticTypeId guardedType = scalarBodyType(state, state.executable.getValue(
+			(uint)statement.getValue() - 1).getType());
+		if (state.shared.types.getType(guardedType).getKind() == SemanticTypeKind.POINTER)
+		{
+			SemanticSignatureId owner = state.executable.getOwner();
+			LoweringBlockId skip = (uint)next == 0 ? scalarImplicitExitBlock(state, origin) : next;
+			LoweringBlockId live = state.shared.builder.appendBlock(state.body, 0, 0);
+			LoweringValueId empty = scalarAppendWrapperValue(state.shared, owner, block, origin,
+				LoweringOpcode.CONSTANT, LoweringOperationKind.NONE, guardedType,
+				LoweringValueCategory.DEFAULT_VALUE, (LoweringOperandId)0, 0);
+			LoweringOperandId compared = state.shared.builder.appendOperand(
+				LoweringOperandKind.VALUE, (uint)target);
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)empty);
+			LoweringValueId present = scalarAppendWrapperValue(state.shared, owner, block, origin,
+				LoweringOpcode.COMPARE, LoweringOperationKind.NOT_EQUAL,
+				state.shared.types.getPrimitive(SemanticPrimitiveKind.BOOL),
+				LoweringValueCategory.SCALAR, compared, 2);
+			if (state.shared.failed || (uint)skip == 0 || (uint)live == 0 || (uint)empty == 0
+				|| (uint)present == 0 || !scalarAppendWrapperConditionalBranch(state.shared, owner,
+					block, present, live, skip, origin))
+				return;
+			block = live;
+		}
 		LoweringOperandId targetOperand = state.shared.builder.appendOperand(
 			LoweringOperandKind.VALUE, (uint)target);
 		SymbolId destroy = statement.getReferencedSymbol();
@@ -4176,6 +4207,9 @@ LoweringBlockId scalarImplicitExitBlock(ScalarBodyState* state, LoweringOriginId
 void scalarEmitImplicitReturn(ScalarBodyState* state, LoweringBlockId block, LoweringOriginId origin,
 	bool success = true)
 {
+	scalarEmitDestructorChain(state, block, origin);
+	if (state.shared.failed)
+		return;
 	if (success)
 		scalarEmitThrownSuccess(state, block, origin);
 	SemanticSignatureDescriptor signature = state.shared.signatures.getSignature(
@@ -8563,6 +8597,65 @@ void scalarReleaseOwnedLocals(ScalarBodyState* state, LoweringBlockId block,
 		if (state.shared.failed)
 			return;
 	}
+	scalarEmitDestructorChain(state, block, origin);
+}
+
+/// Runs the base destructor after the body of a destructor that overrides one, as a `finally`
+/// would: every return of the body ends in this call, the base destructor non-virtually.
+void scalarEmitDestructorChain(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	if (state.chainedBlock == block)
+		return;
+	ScalarLoweringState* shared = state.shared;
+	SemanticSignatureId owner = state.executable.getOwner();
+	SemanticSignatureDescriptor signature = shared.signatures.getSignature(owner);
+	if (signature.getKind() != SemanticCallableKind.DESTRUCTOR
+		|| !scalarIsVirtualClassMethod(shared, signature) || scalarIntroducesSlot(signature))
+		return;
+	state.chainedBlock = block;
+	SemanticSignatureId inherited = (SemanticSignatureId)0;
+	for (SemanticTypeId ancestor = shared.types.getBaseClass(
+			shared.types.findBySymbol(signature.getOwner()));
+		!ancestor.isNone() && inherited.isNone(); ancestor = shared.types.getBaseClass(ancestor))
+		inherited = scalarDeclaredDestructor(shared, ancestor);
+	if (inherited.isNone())
+		return;
+	LoweringValueId receiver = scalarReceiverValue(state);
+	if ((uint)receiver == 0 || !scalarRequestImplementation(shared, inherited))
+	{
+		if (!shared.failed)
+			scalarFail(shared, INVALID_BODY, owner);
+		return;
+	}
+	LoweringOperandId first = shared.builder.appendOperand(LoweringOperandKind.IMPLEMENTATION,
+		(uint)shared.signatures.getSignature(inherited).getSymbol());
+	shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)receiver);
+	scalarEmitVoid(state, block, LoweringOpcode.CALL_DIRECT, origin, first, 2,
+		shared.signatures.getSignature(inherited).getCallSpec().runtimePlanKey);
+}
+
+/// Finds the receiver of the body being lowered: the first declared parameter.
+LoweringValueId scalarReceiverValue(ScalarBodyState* state)
+{
+	LoweringValueId receiver = (LoweringValueId)0;
+	uint best = uint.MAX;
+	for (uint index = state.dispatchFirstInstruction;
+		index < state.shared.builder.getInstructionCount(); index++)
+	{
+		LoweringInstructionDescriptor instruction = state.shared.builder.getInstruction(index);
+		if (instruction.getOpcode() != LoweringOpcode.PARAMETER || (uint)instruction.getResult() == 0)
+			continue;
+		LoweringOperandDescriptor local = state.shared.builder.getOperand(
+			(uint)instruction.getFirstOperand() - 1);
+		uint ordinal = state.shared.builder.getLocal(local.getValue() - 1).getOrdinal();
+		if (ordinal < best)
+		{
+			best = ordinal;
+			receiver = instruction.getResult();
+		}
+	}
+	return receiver;
 }
 
 void scalarTransferReturnedArrayOwnership(ScalarBodyState* state,
@@ -11446,16 +11539,33 @@ SymbolId scalarVirtualImplementation(ScalarLoweringState* state,
 	SemanticTypeId concreteType, SymbolId virtualMethod)
 {
 	SemanticSignatureId required = state.signatures.findBySymbol(virtualMethod);
+	bool destructor = !required.isNone()
+		&& state.signatures.getSignature(required).getKind() == SemanticCallableKind.DESTRUCTOR;
 	// A class that does not override a slot inherits the nearest ancestor's implementation.
 	for (SemanticTypeId candidateType = concreteType; !candidateType.isNone();
 		candidateType = state.types.getBaseClass(candidateType))
 	{
-		SemanticSignatureId implementation = state.signatures.findVirtualImplementation(
-			state.types, candidateType, required);
+		SemanticSignatureId implementation = destructor
+			? scalarDeclaredDestructor(state, candidateType)
+			: state.signatures.findVirtualImplementation(state.types, candidateType, required);
 		if (!implementation.isNone())
 			return state.signatures.getSignature(implementation).getSymbol();
 	}
 	return (SymbolId)0;
+}
+
+/// Finds the destructor [classType] declares, which has no name its overrides share.
+SemanticSignatureId scalarDeclaredDestructor(ScalarLoweringState* state, SemanticTypeId classType)
+{
+	SymbolId owner = state.types.getType(classType).symbol;
+	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+		if (candidate.getOwner() == owner && candidate.getKind() == SemanticCallableKind.DESTRUCTOR
+			&& ((uint)candidate.getFlags() & (uint)SemanticCallableFlags.GENERATED) == 0)
+			return candidate.getId();
+	}
+	return (SemanticSignatureId)0;
 }
 
 bool scalarSignatureIsVirtual(SemanticSignatureDescriptor signature)
@@ -11467,6 +11577,19 @@ bool scalarSignatureIsVirtual(SemanticSignatureDescriptor signature)
 		| (uint)SemanticCallableFlags.SEALED)) != 0;
 }
 
+/// Reports whether [signature] introduces a virtual slot of its class: a virtual or abstract
+/// method that overrides nothing, or the virtual destructor of the root of a hierarchy. A
+/// destructor's override carries `override` or `sealed`.
+bool scalarIntroducesSlot(SemanticSignatureDescriptor signature)
+{
+	uint flags = (uint)signature.getFlags();
+	if (signature.getKind() == SemanticCallableKind.DESTRUCTOR)
+		return (flags & ((uint)SemanticCallableFlags.VIRTUAL | (uint)SemanticCallableFlags.ABSTRACT)) != 0
+			&& (flags & ((uint)SemanticCallableFlags.OVERRIDE | (uint)SemanticCallableFlags.SEALED)) == 0;
+	return signature.getKind() == SemanticCallableKind.METHOD && scalarSignatureIsVirtual(signature)
+		&& (flags & (uint)SemanticCallableFlags.OVERRIDE) == 0;
+}
+
 uint scalarVirtualSlotCount(ScalarLoweringState* state, SemanticTypeId classType)
 {
 	SemanticTypeDescriptor descriptor = state.types.getType(classType);
@@ -11476,11 +11599,7 @@ uint scalarVirtualSlotCount(ScalarLoweringState* state, SemanticTypeId classType
 	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
 	{
 		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
-		if (candidate.getOwner() != owner
-			|| candidate.getKind() != SemanticCallableKind.METHOD)
-			continue;
-		if (scalarSignatureIsVirtual(candidate)
-			&& ((uint)candidate.getFlags() & (uint)SemanticCallableFlags.OVERRIDE) == 0)
+		if (candidate.getOwner() == owner && scalarIntroducesSlot(candidate))
 			count++;
 	}
 	return count;
@@ -11498,12 +11617,7 @@ SymbolId scalarVirtualMethodAt(ScalarLoweringState* state, SemanticTypeId classT
 	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
 	{
 		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
-		if (candidate.getOwner() != owner
-			|| candidate.getKind() != SemanticCallableKind.METHOD)
-			continue;
-		if (!scalarSignatureIsVirtual(candidate))
-			continue;
-		if (((uint)candidate.getFlags() & (uint)SemanticCallableFlags.OVERRIDE) != 0)
+		if (candidate.getOwner() != owner || !scalarIntroducesSlot(candidate))
 			continue;
 		if (seen++ == slot)
 			return candidate.getSymbol();
@@ -11537,7 +11651,9 @@ bool scalarVirtualDispatch(ScalarLoweringState* state,
 /// Reports whether [signature] is a virtual, abstract or sealed method of a class.
 bool scalarIsVirtualClassMethod(ScalarLoweringState* state, SemanticSignatureDescriptor signature)
 {
-	if (signature.getKind() != SemanticCallableKind.METHOD || !scalarSignatureIsVirtual(signature))
+	if ((signature.getKind() != SemanticCallableKind.METHOD
+			&& signature.getKind() != SemanticCallableKind.DESTRUCTOR)
+		|| !scalarSignatureIsVirtual(signature))
 		return false;
 	SemanticTypeId owner = state.types.findBySymbol(signature.getOwner());
 	return !owner.isNone() && state.types.getType(owner).getKind() == SemanticTypeKind.CLASS;
@@ -11548,8 +11664,7 @@ bool scalarIsVirtualClassMethod(ScalarLoweringState* state, SemanticSignatureDes
 bool scalarIsDispatchRoot(ScalarLoweringState* state, SemanticSignatureId body)
 {
 	SemanticSignatureDescriptor signature = state.signatures.getSignature(body);
-	return scalarIsVirtualClassMethod(state, signature)
-		&& ((uint)signature.getFlags() & (uint)SemanticCallableFlags.OVERRIDE) == 0;
+	return scalarIsVirtualClassMethod(state, signature) && scalarIntroducesSlot(signature);
 }
 
 /// Names the declaration a demand for [body] is satisfied by: an override has no body a caller
@@ -11559,8 +11674,7 @@ SemanticSignatureId scalarDemandTarget(ScalarLoweringState* state, SemanticSigna
 	if (state == null || body.isNone())
 		return body;
 	SemanticSignatureDescriptor signature = state.signatures.getSignature(body);
-	if (!scalarIsVirtualClassMethod(state, signature)
-		|| ((uint)signature.getFlags() & (uint)SemanticCallableFlags.OVERRIDE) == 0)
+	if (!scalarIsVirtualClassMethod(state, signature) || scalarIntroducesSlot(signature))
 		return body;
 	SemanticSignatureId root = scalarDispatchRoot(state, body);
 	return root.isNone() ? body : root;
