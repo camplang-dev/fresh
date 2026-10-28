@@ -17,6 +17,8 @@ internal struct SemanticBodyBindState
 	uint localCount;
 	bool failed;
 	bool resourceFailed;
+	/// The within policy of the source file: 0 is not yet read, 1 implicit and 2 explicit.
+	byte withinPolicy;
 }
 
 /// Binds one requested body and only the callable bodies it directly depends on.
@@ -310,7 +312,11 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 			{
 				validateSemanticErasedConstruction(state, node, expression);
 				validateSemanticAbstractConstruction(state, node, expression);
+				validateSemanticNewWithinContext(state, node);
 			}
+			if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+				&& !expression.getSelectedSignature().isNone())
+				validateSemanticCallWithinContext(state, node, expression);
 			if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
 				|| node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
 				validateSemanticCallCapabilities(state, node, expression);
@@ -3754,7 +3760,10 @@ void validateSemanticKeyword(
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CONTROL_FLOW,
 			bodyLastIdentifierSpan(state.tree, statement));
 	if (bodyTextEquals(text, "delete"))
+	{
 		validateSemanticDeleteTarget(state, statement);
+		validateSemanticDeleteWithinContext(state, statement);
+	}
 }
 
 /// Returns the method call that a `finally` expression registers as its cleanup, or none for a
@@ -6223,6 +6232,112 @@ void semanticValidateCapabilityObligation(
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.WITNESS_NOT_IMPLEMENTED, span);
 }
 
+
+/// Reports whether the source file of [state] requires an explicit allocation context. A
+/// `#within explicit` or `#within implicit` directive in its prelude overrides the policy the
+/// request selected.
+internal bool bodyRequiresExplicitWithin(SemanticBodyBindState* state)
+{
+	if (state.withinPolicy == 0)
+	{
+		bool explicitPolicy = state.analysis.defaultsToExplicitWithin();
+		for (uint index = 0; index < state.tree.getNodeCount(); index++)
+		{
+			SyntaxNodeDescriptor directive = default;
+			if (!state.tree.getNode(index, out directive)
+				|| directive.kind != SyntaxNodeKind.PRELUDE_DIRECTIVE
+				|| !signatureSpanContainsText(state.tree, directive.span, "within"))
+				continue;
+			if (signatureSpanContainsText(state.tree, directive.span, "implicit"))
+				explicitPolicy = false;
+			else if (signatureSpanContainsText(state.tree, directive.span, "explicit"))
+				explicitPolicy = true;
+		}
+		state.withinPolicy = explicitPolicy ? 2 : 1;
+	}
+	return state.withinPolicy == 2;
+}
+
+/// Reports whether [node] runs under an allocation context: the callable has a within parameter
+/// to forward, or the node sits inside a `within (...)` statement or expression, `within (default)`
+/// included.
+internal bool bodyHasWithinContext(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	for (uint ordinal = 0; ordinal < state.signature.parameterCount; ordinal++)
+		if (state.signatures.getParameter(state.signature.id, ordinal).getKind()
+			== SemanticParameterKind.WITHIN)
+			return true;
+	SyntaxNodeDescriptor current = node;
+	for (uint depth = 0; depth < 512; depth++)
+	{
+		current = state.tree.getParent(current.id);
+		if (current.id == (SyntaxId)0 || current.id == state.body.id)
+			return false;
+		fixed char[16] keyword = default;
+		uint length = bodyFirstToken(state.tree, current, keyword);
+		if (bodyTextEquals(keyword[..length], "within"))
+			return true;
+	}
+	return false;
+}
+
+/// Reports a `new` that has no allocation context under the explicit within policy.
+void validateSemanticNewWithinContext(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node)
+{
+	fixed char[16] keyword = default;
+	uint length = bodyFirstToken(state.tree, node, keyword);
+	if (!bodyTextEquals(keyword[..length], "new")
+		|| bodyHasWithinContext(state, node) || !bodyRequiresExplicitWithin(state))
+		return;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NEW_REQUIRES_WITHIN,
+		{ node.span.start, 3 });
+}
+
+/// Reports a `delete` that has no allocation context under the explicit within policy.
+void validateSemanticDeleteWithinContext(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement)
+{
+	SyntaxNodeDescriptor operand = bodyFirstExpressionDescendant(state.tree, statement);
+	if (operand.id == (SyntaxId)0 || bodyHasWithinContext(state, statement)
+		|| !bodyRequiresExplicitWithin(state))
+		return;
+	// A stack object is destroyed in place and releases nothing, so its delete needs no context.
+	if (operand.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+	{
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+		uint length = bodyLastIdentifier(state.tree, operand, name);
+		for (uint index = 0; index < state.localCount; index++)
+			if (state.locals[index].stackallocStorage
+				&& state.locals[index].name().compareTo(name[..length]) == 0)
+				return;
+	}
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.DELETE_REQUIRES_WITHIN, operand.span);
+}
+
+/// Reports a call to a function with a within parameter that has no allocation context under the
+/// explicit within policy.
+void validateSemanticCallWithinContext(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SemanticBoundExpressionDescriptor expression)
+{
+	SemanticSignatureDescriptor called = state.signatures.getSignature(
+		expression.getSelectedSignature());
+	bool needsWithin = false;
+	for (uint ordinal = 0; ordinal < called.getParameterCount(); ordinal++)
+		if (state.signatures.getParameter(called.getId(), ordinal).getKind()
+			== SemanticParameterKind.WITHIN)
+			needsWithin = true;
+	SyntaxNodeDescriptor callPostfix = bodyDirectNode(state.tree, node,
+		SyntaxNodeKind.CALL_POSTFIX, 0);
+	if (!needsWithin || callPostfix.id == (SyntaxId)0 || bodyHasWithinContext(state, node)
+		|| !bodyRequiresExplicitWithin(state))
+		return;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CALL_REQUIRES_WITHIN, callPostfix.span);
+}
 
 /// Rejects `new` and `stackalloc` of an abstract class, which has unimplemented methods.
 void validateSemanticAbstractConstruction(
