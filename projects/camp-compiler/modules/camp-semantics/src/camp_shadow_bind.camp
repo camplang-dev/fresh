@@ -177,6 +177,43 @@ bool semanticShadowHookReported(SemanticSignatureId[] reported, SemanticSignatur
 	return false;
 }
 
+/// Reports where a shadow class breaks a declaration rule: it needs a direct base class, cannot be
+/// sealed or declare a destructor, and cannot derive directly from a virtual or abstract class
+/// that is not itself a shadow class.
+SemanticSignatureBindResult validateSemanticShadowDeclaration(
+	SymbolIndexInput[] inputs,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures,
+	SemanticTypeDescriptor shadowClass)
+{
+	SymbolDescriptor symbol = signatureSymbolById(symbols, shadowClass.symbol);
+	SemanticTypeId baseClass = types.getBaseClassDefinition(shadowClass.id);
+	if (types.getBaseClass(shadowClass.id).isNone())
+	{
+		if (signatureRecordFailure(signatures, signatureSourceFailure(
+			SemanticSignatureDiagnosticCode.SHADOW_BASE_MISSING, symbol.document, symbol.nameSpan)))
+			return signatureFirstFailure(signatures);
+	}
+	else if (!baseClass.isNone() && !types.getType(baseClass).shadowStorage
+		&& (uint)types.getType(baseClass).symbol != 0
+		&& (signatureClassHasModifier(inputs, symbols, types.getType(baseClass).symbol, "virtual")
+			|| signatureClassHasModifier(inputs, symbols, types.getType(baseClass).symbol, "abstract"))
+		&& signatureRecordFailure(signatures, signatureSourceFailure(
+			SemanticSignatureDiagnosticCode.SHADOW_VIRTUAL_BASE, symbol.document, symbol.nameSpan)))
+		return signatureFirstFailure(signatures);
+	if (signatureClassHasModifier(inputs, symbols, shadowClass.symbol, "sealed")
+		&& signatureRecordFailure(signatures, signatureSourceFailure(
+			SemanticSignatureDiagnosticCode.SHADOW_SEALED, symbol.document, symbol.nameSpan)))
+		return signatureFirstFailure(signatures);
+	SemanticSignatureId destructor = signatureDeclaredDestructor(types, signatures, shadowClass.id);
+	if (!destructor.isNone() && signatureRecordFailure(signatures, signatureSourceFailure(
+		SemanticSignatureDiagnosticCode.SHADOW_DESTRUCTOR, symbol.document,
+		signatureSymbolById(symbols, signatures.getSignature(destructor).symbol).nameSpan)))
+		return signatureFirstFailure(signatures);
+	return { OperationStatus.OK };
+}
+
 /// Validates the `@getshadow` and `@setshadow` hooks each shadow class selects: exactly one of
 /// each must be visible on the class or its bases, and each must have the contract shape.
 /// @remarks A hook that no shadow class selects is not checked.
@@ -195,6 +232,10 @@ internal SemanticSignatureBindResult validateSemanticShadowHooks(
 			|| (uint)candidate.symbol == 0)
 			continue;
 		SymbolDescriptor symbol = signatureSymbolById(symbols, candidate.symbol);
+		SemanticSignatureBindResult declaration = validateSemanticShadowDeclaration(
+			inputs, types, symbols, signatures, candidate);
+		if (!declaration.succeeded())
+			return declaration;
 		SemanticSignatureId getter = (SemanticSignatureId)0;
 		SemanticSignatureId setter = (SemanticSignatureId)0;
 		uint getters = semanticShadowFindHooks(types, signatures, candidate.id, "getshadow", out getter);
@@ -245,4 +286,168 @@ internal SemanticSignatureBindResult validateSemanticShadowHooks(
 		}
 	}
 	return { OperationStatus.OK };
+}
+
+/// Reports whether a constructor of the class [owner] accepts a `within` allocator.
+bool semanticShadowHasWithinConstructor(
+	SemanticBodyBindState* state,
+	SymbolId owner)
+{
+	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+		SemanticParameterDescriptor written = default;
+		if (candidate.owner == owner && candidate.kind == SemanticCallableKind.CONSTRUCTOR
+			&& signatureDeclaresWithin(bodySourceTree(state.inputs, candidate.document),
+				state.signatures, candidate, out written))
+			return true;
+	}
+	return false;
+}
+
+/// Reports every field of the shadow class `this.name` names after the `delete shadow` [statement], up to
+/// the end of the block that holds it.
+void validateSemanticShadowFieldAfterDelete(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement)
+{
+	SyntaxNodeDescriptor block = state.tree.getParent(statement.id);
+	if (block.id == (SyntaxId)0)
+		return;
+	uint start = statement.span.start + statement.span.length;
+	uint end = block.span.start + block.span.length;
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor member = default;
+		if (!state.tree.getNode(index, out member) || member.kind != SyntaxNodeKind.MEMBER_POSTFIX
+			|| member.span.start < start || member.span.start >= end)
+			continue;
+		SyntaxNodeDescriptor postfix = state.tree.getParent(member.id);
+		if (postfix.id == (SyntaxId)0
+			|| bodyFirstDirectNode(state.tree, postfix).kind != SyntaxNodeKind.THIS_EXPRESSION
+			|| bodyDirectNode(state.tree, postfix, SyntaxNodeKind.MEMBER_POSTFIX, 0).id != member.id)
+			continue;
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+		uint length = bodyLastIdentifier(state.tree, member, name);
+		for (uint symbolIndex = 0; symbolIndex < state.symbols.getSymbolCount(); symbolIndex++)
+		{
+			SymbolDescriptor field = state.symbols.getSymbol(symbolIndex);
+			if (field.kind == SymbolKind.MEMBER && field.owner == state.signature.owner
+				&& state.signatures.findBySymbol(field.id).isNone()
+				&& bodyTextEquals(field.getName(), name[..length]))
+			{
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.SHADOW_FIELD_AFTER_DELETE,
+					bodyLastIdentifierSpan(state.tree, member));
+				break;
+			}
+		}
+	}
+}
+
+/// Checks a `delete shadow` that sits in an instance method of a shadow class: it warns about a
+/// local or parameter of the same name and about a default-allocator delete in a class whose
+/// constructor accepts a `within` allocator, and rejects later use of the freed shadow fields.
+internal void validateSemanticShadowDeleteUse(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement,
+	SyntaxNodeDescriptor operand)
+{
+	for (uint index = 0; index < state.localCount; index++)
+	{
+		SemanticLocalRecord* local = &state.locals[index];
+		if (bodyTextEquals(local.name(), "shadow") && local.declarationSpan.start < operand.span.start
+			&& local.scopeEnd > operand.span.start)
+		{
+			reportBodyWarning(state, SemanticBodyDiagnosticCode.SHADOW_NAME_COLLISION, operand.span);
+			break;
+		}
+	}
+	if (!bodyHasWithinContext(state, operand)
+		&& semanticShadowHasWithinConstructor(state, state.signature.owner))
+		reportBodyWarning(state, SemanticBodyDiagnosticCode.SHADOW_ALLOCATOR_MISMATCH, operand.span);
+	validateSemanticShadowFieldAfterDelete(state, statement);
+}
+
+/// Reports whether the body of [member] contains a `delete shadow` statement.
+bool semanticShadowBodyDeletes(
+	SemanticBodyBindState* state,
+	SemanticSignatureDescriptor member)
+{
+	SyntaxTree* tree = bodySourceTree(state.inputs, member.document);
+	SyntaxNodeDescriptor body = findSemanticBodyNode(tree, member.span, member.getSourceName());
+	if (tree == null || body.id == (SyntaxId)0)
+		return false;
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(index, out node) || node.kind != SyntaxNodeKind.KEYWORD_STATEMENT
+			|| !bodySpanContains(body.span, node.span))
+			continue;
+		fixed char[16] keyword = default;
+		uint length = bodyFirstToken(tree, node, keyword);
+		if (bodyTextEquals(keyword[..length], "delete") && bodyDeletedShadow(tree, node).id != (SyntaxId)0)
+			return true;
+	}
+	return false;
+}
+
+/// Reports whether [member] is an instance method or constructor of the class [owner] with a body.
+bool semanticShadowCleanupCandidate(
+	SemanticBodyBindState* state,
+	SemanticSignatureDescriptor member,
+	SymbolId owner)
+{
+	if (member.owner != owner
+		|| (member.kind != SemanticCallableKind.METHOD && member.kind != SemanticCallableKind.CONSTRUCTOR)
+		|| ((uint)member.flags & ((uint)SemanticCallableFlags.STATIC
+			| (uint)SemanticCallableFlags.GENERATED | (uint)SemanticCallableFlags.EXTERN
+			| (uint)SemanticCallableFlags.ABSTRACT)) != 0)
+		return false;
+	SyntaxTree* tree = bodySourceTree(state.inputs, member.document);
+	return tree != null && findSemanticBodyNode(tree, member.span, member.getSourceName()).id != (SyntaxId)0;
+}
+
+/// Warns about a shadow class that no body of an instance member frees the shadow data in. The warning is
+/// reported once, on the `class` keyword, while binding the first instance body of the class.
+internal void validateSemanticShadowCleanup(SemanticBodyBindState* state)
+{
+	SemanticTypeId owner = state.types.findBySymbol(state.signature.owner);
+	if (owner.isNone() || !state.types.getType(owner).shadowStorage
+		|| state.types.getType(owner).abstractStorage || state.types.getType(owner).externStorage
+		|| !semanticShadowCleanupCandidate(state, state.signature, state.signature.owner))
+		return;
+	bool reporterFound = false;
+	bool deletes = false;
+	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor member = state.signatures.getSignatureAt(index);
+		if (!semanticShadowCleanupCandidate(state, member, state.signature.owner))
+			continue;
+		// The first instance body of the class reports for it.
+		if (!reporterFound && member.id != state.signature.id)
+			return;
+		reporterFound = true;
+		deletes = deletes || semanticShadowBodyDeletes(state, member);
+	}
+	if (deletes)
+		return;
+	SymbolDescriptor symbol = signatureSymbolById(state.symbols, state.signature.owner);
+	SyntaxTree* tree = bodySourceTree(state.inputs, symbol.document);
+	SyntaxNodeDescriptor declaration = bodyNodeAtSpan(tree, symbol.span, SyntaxNodeKind.TYPE_DECLARATION);
+	if (tree == null || declaration.id == (SyntaxId)0)
+		return;
+	LexedDocument* lexical = tree.getLexedDocumentAt(declaration.span.start);
+	for (uint index = 0; index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < declaration.span.start)
+			continue;
+		if (token.span.start >= declaration.span.start + declaration.span.length)
+			break;
+		if (bodyTokenEquals(tree, token, "class"))
+		{
+			reportBodyWarning(state, SemanticBodyDiagnosticCode.SHADOW_CLEANUP_MISSING, token.span);
+			return;
+		}
+	}
 }
