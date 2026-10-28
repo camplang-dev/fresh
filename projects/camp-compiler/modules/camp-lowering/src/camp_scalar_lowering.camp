@@ -3263,6 +3263,62 @@ LoweringValueId scalarLowerInterfaceDestroy(
 	return data;
 }
 
+/// Reports whether the local [local] is declared by a `stackalloc` construction.
+bool scalarLocalIsStackConstructed(ScalarBodyState* state, SemanticExecutableLocalId local)
+{
+	if (local.isNone())
+		return false;
+	for (uint index = 0; index < state.executable.getStatementCount(); index++)
+	{
+		SemanticExecutableStatementDescriptor declaration = state.executable.getStatement(index);
+		if (declaration.getKind() != SemanticExecutableStatementKind.LOCAL_DECLARATION
+			|| declaration.getLocal() != local || declaration.getValue().isNone())
+			continue;
+		SemanticExecutableValueDescriptor initializer = state.executable.getValue(
+			(uint)declaration.getValue() - 1);
+		return initializer.getKind() == SemanticExecutableValueKind.CONSTRUCTION
+			&& initializer.getStorageDuration() == SemanticExecutableStorageDuration.STACK;
+	}
+	return false;
+}
+
+/// Runs the source destructor of a stack object that the generated `destroy` wrapper [destroy]
+/// would also free, handing it the allocation context a within parameter of its own takes.
+/// Returns false, emitting nothing, when the wrapper has no source destructor.
+bool scalarDestroyStackObject(
+	ScalarBodyState* state,
+	SemanticExecutableStatementDescriptor statement,
+	SymbolId destroy,
+	LoweringValueId target,
+	LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	SemanticSignatureId wrapperId = state.shared.signatures.findBySymbol(destroy);
+	if (wrapperId.isNone())
+		return false;
+	SemanticSignatureDescriptor wrapper = state.shared.signatures.getSignature(wrapperId);
+	SymbolId destructor = scalarFindSymbol(state.shared, wrapper.getSymbol())
+		.getContract().getSourceOrigin();
+	SemanticSignatureId destructorId = state.shared.signatures.findBySymbol(destructor);
+	if (destructorId.isNone())
+		return false;
+	SemanticSignatureDescriptor contract = state.shared.signatures.getSignature(destructorId);
+	if (contract.getKind() != SemanticCallableKind.DESTRUCTOR)
+		return false;
+	LoweringValueId withinValue = (LoweringValueId)0;
+	bool hasWithin = scalarLifecycleWithinValue(state, contract, block, origin, out withinValue,
+		statement.getWithinValue());
+	if (state.shared.failed)
+		return false;
+	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
+		(uint)scalarStubSymbol(state.shared, destructor));
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)target);
+	if (hasWithin)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)withinValue);
+	scalarEmitVoid(state, block, LoweringOpcode.DESTROY, origin, first, hasWithin ? 3 : 2);
+	return !state.shared.failed;
+}
+
 /// Destroys a heap object through the allocation context of the enclosing
 /// `within` statement when the generated `destroy` would otherwise release it
 /// through the default path: it takes no `within` parameter and the class has
@@ -3873,6 +3929,7 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 				destroy = (SymbolId)0;
 			}
 		}
+		bool stackDestroyed = false;
 		// An `escaped` parameter hands its object to the callee, which releases it.
 		bool callerOwnsRelease = statement.getLocal().isNone()
 			|| (uint)statement.getLocal() > state.ownedAllocations.length
@@ -3880,6 +3937,18 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 			|| (uint)state.contextAllocations[(uint)statement.getLocal() - 1] != 0
 			|| state.executable.getLocal((uint)statement.getLocal() - 1).isParameter();
 		bool destroyOwnsRelease = scalarDestroyUsesExpandedWrapper(state.shared, destroy);
+		// A stack object lives in the frame: deleting it runs the destructor and releases nothing,
+		// where the generated `destroy` of a class that retains its allocator would free it.
+		if (destroyOwnsRelease && !genericInterfaceLifecycle
+			&& scalarLocalIsStackConstructed(state, statement.getLocal())
+			&& scalarDestroyStackObject(state, statement, destroy, target, block, origin))
+		{
+			if (state.shared.failed)
+				return;
+			destroy = (SymbolId)0;
+			destroyOwnsRelease = false;
+			stackDestroyed = true;
+		}
 		bool releasedThroughContext = destroyOwnsRelease && callerOwnsRelease
 			&& !genericInterfaceLifecycle && !statement.getWithinValue().isNone()
 			&& scalarDestroyThroughContext(state, statement, destroy, target, block, origin);
@@ -3896,7 +3965,7 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)target);
 			scalarEmitVoid(state, block, LoweringOpcode.DESTROY, origin, first, 2);
 		}
-		else
+		else if (!stackDestroyed)
 			scalarEmitVoid(state, block, LoweringOpcode.DESTROY, origin, targetOperand, 1);
 		if (!releasedThroughContext && !destroyOwnsRelease && callerOwnsRelease)
 		{
@@ -4123,7 +4192,10 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 				== SemanticExecutableValueKind.CONSTRUCTION
 				&& initializer.getStorageDuration()
 					== SemanticExecutableStorageDuration.DESTINATION
-				&& initializer.getLocal() == statement.getLocal();
+				&& initializer.getLocal() == statement.getLocal()
+				&& state.shared.types.getType(scalarAggregateStorageType(state.shared,
+					scalarBodyType(state, initializer.getStorageType()))).getKind()
+					!= SemanticTypeKind.CLASS;
 			if (!constructedInPlace)
 			{
 			SemanticExecutableLocalDescriptor semanticLocal = state.executable.getLocal(
@@ -5315,6 +5387,16 @@ LoweringValueId scalarLowerValueCore(ScalarBodyState* state, SemanticExecutableV
 				LoweringValueId storage = scalarLowerValue(state, addressed.getId(), block);
 				state.values[index] = storage;
 				return storage;
+			}
+			// A class local holds the address of its object, which is the address of the local.
+			if (addressed.getKind() == SemanticExecutableValueKind.LOAD
+				&& !addressed.getLocal().isNone()
+				&& state.shared.types.getType(scalarAggregateStorageType(state.shared,
+					scalarBodyType(state, addressed.getType()))).getKind() == SemanticTypeKind.CLASS)
+			{
+				LoweringValueId object = scalarLowerValue(state, addressed.getId(), block);
+				state.values[index] = object;
+				return object;
 			}
 			SemanticTypeId addressedStorage = scalarAddressedErasedStorage(state, addressed);
 			if (!addressedStorage.isNone()
@@ -6749,8 +6831,19 @@ LoweringValueId scalarConstructThroughContext(
 	if (state.shared.failed)
 		return (LoweringValueId)0;
 	SemanticTypeId physicalStorageType = scalarAggregateStorageType(state.shared, storageType);
-	LoweringValueId allocation = scalarAllocateThroughContext(state, value,
-		physicalStorageType, block, origin);
+	LoweringValueId allocation = (LoweringValueId)0;
+	if (value.getStorageDuration() == SemanticExecutableStorageDuration.STACK)
+	{
+		// A stack object lives in the frame; the context is only the capability the constructor
+		// receives, so nothing is allocated through it.
+		LoweringOperandId storage = state.shared.builder.appendOperand(
+			LoweringOperandKind.TYPE, (uint)physicalStorageType);
+		allocation = scalarEmitUnmappedValue(state, block, LoweringOpcode.ALLOCATE,
+			value.getType(), scalarStorageValueCategory(state.shared, physicalStorageType),
+			origin, storage, 1);
+	}
+	else
+		allocation = scalarAllocateThroughContext(state, value, physicalStorageType, block, origin);
 	if ((uint)allocation == 0)
 	{
 		if (!state.shared.failed)
@@ -6956,8 +7049,9 @@ LoweringValueId scalarLowerConstruction(
 		if (state.shared.failed)
 			return (LoweringValueId)0;
 		SymbolId selected = scalarSelectedSymbol(state, value);
-		if (value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
-			&& !value.getWithinContext().isNone())
+		if ((value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
+				&& !value.getWithinContext().isNone())
+			|| value.getStorageDuration() == SemanticExecutableStorageDuration.STACK)
 		{
 			// The generated `create` has no `within` parameter, so it would allocate
 			// through the default path. Allocate through the construction's context and
@@ -6996,8 +7090,11 @@ LoweringValueId scalarLowerConstruction(
 	}
 	SemanticTypeId physicalStorageType = scalarAggregateStorageType(state.shared, storageType);
 	LoweringValueId allocation = (LoweringValueId)0;
+	// A class local holds a pointer to its object, so a class constructed into a declared local
+	// gets frame storage of its own, like a `stackalloc`, and the declaration stores its address.
 	if (value.getStorageDuration() == SemanticExecutableStorageDuration.DESTINATION
-		&& !value.getLocal().isNone())
+		&& !value.getLocal().isNone()
+		&& state.shared.types.getType(physicalStorageType).getKind() != SemanticTypeKind.CLASS)
 	{
 		LoweringLocalId local = scalarLocal(state, value.getLocal());
 		if ((uint)local == 0)
