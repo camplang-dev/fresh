@@ -27,6 +27,9 @@ struct SemanticExecutableBindState
 	bool ambientDefault;
 	/// The call a `(new)` prefix wraps; its prepared result is allocated, not scoped.
 	SyntaxId heapPrepCall;
+	/// The construction of the declaration being lowered; its trailing initializer is applied as
+	/// field stores after the declaration, while one anywhere else is unsupported.
+	SyntaxId trailingInitializerHost;
 	/// The `catch` handlers of the `try` statements being lowered, outermost first. Within one
 	/// `try` they are stored last-declared first, so the search from the end meets the innermost
 	/// `try` and then its handlers in source order.
@@ -501,6 +504,9 @@ void semanticExecutableLowerStatement(
 			statement);
 			SyntaxNodeDescriptor assignment = bodyDirectNode(state.tree, statement,
 				SyntaxNodeKind.ASSIGNMENT, 0);
+			if (assignment.id != (SyntaxId)0)
+				state.trailingInitializerHost = semanticExecutableLastExpression(state.tree,
+					assignment).id;
 			SemanticTypeId initializerContext = local.isNone()
 				? (SemanticTypeId)0
 				: state.executable.getLocal((uint)local - 1).getType();
@@ -509,6 +515,7 @@ void semanticExecutableLowerStatement(
 				: semanticExecutableLowerExpression(state,
 					semanticExecutableLastExpression(state.tree, assignment),
 					initializerContext, local);
+		state.trailingInitializerHost = (SyntaxId)0;
 		if (!local.isNone() && !initializer.isNone())
 			initializer = semanticExecutableConvertValue(state, initializer,
 				state.executable.getLocal((uint)local - 1).getType());
@@ -517,6 +524,9 @@ void semanticExecutableLowerStatement(
 			(SemanticExecutableBlockId)0, (SemanticExecutableBlockId)0, initializer,
 			local, state.signature.symbol, (SymbolId)0, statement.id,
 			{ state.document, statement.span }));
+		if (assignment.id != (SyntaxId)0)
+			semanticExecutableLowerTrailingInitializer(state,
+				semanticExecutableLastExpression(state.tree, assignment), local, block, statement);
 		return;
 	}
 	if (statement.kind == SyntaxNodeKind.EXPRESSION_STATEMENT)
@@ -564,6 +574,90 @@ void semanticExecutableLowerStatement(
 		(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0,
 		(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0,
 		statement.id, { state.document, statement.span }));
+}
+
+/// Lowers the items of a trailing construction initializer, `T(arguments) { .field = value }` or
+/// `new T(arguments) { ... }`, as field stores into the constructed object [local] that follow the
+/// declaration, so each item runs once, in source order, after the constructor. A construction in
+/// any other position, an unknown field or a nested target is left unsupported rather than ignored.
+void semanticExecutableLowerTrailingInitializer(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticExecutableLocalId local,
+	SemanticExecutableBlockId block,
+	SyntaxNodeDescriptor statement)
+{
+	if (local.isNone() || (expression.kind != SyntaxNodeKind.CONSTRUCTION_EXPRESSION
+		&& expression.kind != SyntaxNodeKind.POSTFIX_EXPRESSION))
+		return;
+	SyntaxNodeDescriptor initializer = bodyDirectNode(state.tree, expression,
+		SyntaxNodeKind.INITIALIZER_LIST, 0);
+	if (initializer.id == (SyntaxId)0)
+		return;
+	SemanticTypeId localType = state.executable.getLocal((uint)local - 1).getType();
+	SemanticTypeId ownerType = semanticUnqualifiedType(state.types, localType);
+	SemanticTypeDescriptor held = state.types.getType(ownerType);
+	if (held.getKind() == SemanticTypeKind.POINTER)
+		ownerType = semanticUnqualifiedType(state.types, held.relatedType);
+	uint itemCount = semanticAggregateItemCount(state.tree, initializer);
+	for (uint position = 0; position < itemCount; position++)
+	{
+		SyntaxNodeDescriptor item = semanticAggregateItem(state.tree, initializer, position);
+		SyntaxNodeDescriptor target = bodyDirectNode(state.tree, item,
+			SyntaxNodeKind.INITIALIZER_TARGET, 0);
+		SyntaxNodeDescriptor valueNode = semanticAggregateItemValue(state.tree, item);
+		SemanticFieldDescriptor field = default;
+		bool found = false;
+		if (target.id != (SyntaxId)0 && valueNode.id != (SyntaxId)0
+			&& bodyDirectNode(state.tree, target, SyntaxNodeKind.INITIALIZER_TARGET_PART, 1).id
+				== (SyntaxId)0)
+		{
+			fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] name = default;
+			uint nameLength = bodyLastIdentifier(state.tree, target, name);
+			for (uint index = 0; index < state.types.getFieldCount() && !found; index++)
+			{
+				field = state.types.getField(index);
+				found = field.owner == ownerType && !field.isStaticMember()
+					&& bodyTextEquals(field.name(), name[..nameLength]);
+			}
+		}
+		if (!found)
+		{
+			semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+				SemanticExecutableStatementKind.UNSUPPORTED, block, (SemanticExecutableBlockId)0,
+				(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0,
+				(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0,
+				item.id, { state.document, item.span }));
+			return;
+		}
+		SemanticExecutableValueId source = semanticExecutableLowerExpression(state, valueNode,
+			field.type);
+		if (source.isNone())
+			return;
+		source = semanticExecutableConvertValue(state, source, field.type);
+		SemanticExecutableValueId receiver = semanticExecutableLoadWithinLocal(state, local, item);
+		SemanticExecutableValueDescriptor access = makeSemanticExecutableValue(field.type,
+			state.signature.symbol, field.symbol, item.id, { state.document, item.span });
+		setSemanticExecutableValueKind(&access, SemanticExecutableValueKind.FIELD_ACCESS);
+		setSemanticExecutableValueStorageIntent(&access, SemanticExecutableStorageIntent.READ);
+		setSemanticExecutableValueOperands(&access, state.executable.getOperandCount(), 1);
+		SemanticExecutableValueId accessId = semanticExecutableAppendValue(state, access);
+		semanticExecutableAppendOperand(state, { accessId, receiver });
+		SemanticExecutableValueDescriptor store = makeSemanticExecutableValue(field.type,
+			state.signature.symbol, field.symbol, item.id, { state.document, item.span });
+		setSemanticExecutableValueKind(&store, SemanticExecutableValueKind.ASSIGNMENT);
+		setSemanticExecutableValueStorageIntent(&store, SemanticExecutableStorageIntent.WRITE);
+		setSemanticExecutableValueOperator(&store, SemanticExecutableOperator.ASSIGN);
+		setSemanticExecutableValueOperands(&store, state.executable.getOperandCount(), 2);
+		SemanticExecutableValueId storeId = semanticExecutableAppendValue(state, store);
+		semanticExecutableAppendOperand(state, { storeId, accessId });
+		semanticExecutableAppendOperand(state, { storeId, source });
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.STORE, block, (SemanticExecutableBlockId)0,
+			(SemanticExecutableBlockId)0, storeId, (SemanticExecutableLocalId)0,
+			state.signature.symbol, field.symbol, statement.id,
+			{ state.document, statement.span }));
+	}
 }
 
 /// Lowers [expression] as a statement of [block]; [statement] is the syntax it stands for.
@@ -1964,6 +2058,18 @@ SemanticExecutableValueId semanticExecutableLowerExpression(
 		withinContext = semanticExecutableCurrentWithinValue(state, expression);
 	SemanticBoundExpressionDescriptor bound = semanticExecutableBound(state, expression.id);
 	SemanticTypeId valueType = bound.type;
+	if ((expression.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION
+			|| expression.kind == SyntaxNodeKind.POSTFIX_EXPRESSION)
+		&& expression.id != state.trailingInitializerHost
+		&& bodyDirectNode(state.tree, expression, SyntaxNodeKind.INITIALIZER_LIST, 0).id
+			!= (SyntaxId)0)
+	{
+		SemanticExecutableValueDescriptor unsupported = makeSemanticExecutableValue(
+			valueType, state.signature.symbol, bound.referencedSymbol, expression.id,
+			{ state.document, expression.span });
+		setSemanticExecutableValueKind(&unsupported, SemanticExecutableValueKind.UNSUPPORTED);
+		return semanticExecutableAppendValue(state, unsupported);
+	}
 	if (expression.kind == SyntaxNodeKind.LITERAL_EXPRESSION
 		&& !contextType.isNone()
 		&& ((semanticExecutableTypeIsNumeric(state.types, bound.type)
