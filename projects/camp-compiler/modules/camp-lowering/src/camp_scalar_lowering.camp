@@ -3359,8 +3359,7 @@ bool scalarDestroyThroughContext(
 		(uint)scalarStubSymbol(state.shared, destructor));
 	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)target);
 	scalarEmitVoid(state, block, LoweringOpcode.DESTROY, origin, first, 2);
-	scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(), block, origin,
-		context, contextType, "free", target);
+	scalarFreeThroughNullableContext(state, block, origin, context, contextType, target);
 	return !state.shared.failed;
 }
 
@@ -3984,8 +3983,8 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 				scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(),
 					block, origin, genericAllocator, genericAllocatorType, "free", target);
 			else if ((uint)releaseContext != 0 && !releaseType.isNone())
-				scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(),
-					block, origin, releaseContext, releaseType, "free", target);
+				scalarFreeThroughNullableContext(state, block, origin, releaseContext, releaseType,
+					target);
 			else
 				scalarEmitVoid(state, block, LoweringOpcode.FREE, origin, targetOperand, 1);
 		}
@@ -4274,7 +4273,10 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 					== SemanticExecutableStorageDuration.HEAP
 				&& !statement.getLocal().isNone()
 				&& (uint)statement.getLocal() <= state.ownedAllocations.length)
+			{
 				state.ownedAllocations[(uint)statement.getLocal() - 1] = lowered;
+				scalarSpillOwnedAllocation(state, (uint)statement.getLocal() - 1, block, origin);
+			}
 			else if (!scalarIsErasedGenericType(state.shared, localType)
 				&& !statement.getLocal().isNone()
 				&& (uint)statement.getLocal() <= state.ownedAllocations.length)
@@ -6808,8 +6810,9 @@ LoweringValueId scalarAllocateThroughContext(
 		LoweringValueCategory.CAPABILITY, origin, sizeOperand, 1);
 	if ((uint)size == 0)
 		return (LoweringValueId)0;
-	return scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(), block,
-		origin, context, contextType, "alloc", size, value.getType());
+	return scalarAllocateThroughNullableContext(state, block, origin, context, contextType, size,
+		value.getType(), storageType, scalarStorageValueCategory(state.shared, storageType),
+		false, false, false);
 }
 
 /// Lowers a heap construction in an explicit allocation context for a class
@@ -7178,9 +7181,10 @@ LoweringValueId scalarLowerConstruction(
 					if (state.shared.failed)
 						return (LoweringValueId)0;
 					if (hasWithin && (uint)withinValue != 0 && !allocatorType.isNone())
-						allocation = scalarAppendWrapperAllocatorCall(state.shared,
-							state.executable.getOwner(), block, origin, withinValue,
-							allocatorType, "alloc", size, value.getType());
+						allocation = scalarAllocateThroughNullableContext(state, block, origin,
+							withinValue, allocatorType, size, value.getType(), physicalStorageType,
+							scalarStorageValueCategory(state.shared, physicalStorageType),
+							true, false, false);
 				}
 			}
 			if ((uint)allocation == 0 && state.shared.failed)
@@ -7892,6 +7896,156 @@ LoweringValueId scalarLowerFixedArrayLiteral(
 	return array;
 }
 
+/// Splits [block] on whether the allocation [context] is a real allocator. A call with no `within`
+/// context passes null, which stands for the default allocator. [allocatorBlock] runs for a real
+/// allocator and [defaultBlock] for null; both are to be branched to [joinBlock], where the rest of
+/// the statement continues.
+bool scalarBranchOnAllocator(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId context, SemanticTypeId contextType,
+	out LoweringBlockId allocatorBlock, out LoweringBlockId defaultBlock,
+	out LoweringBlockId joinBlock)
+{
+	allocatorBlock = state.shared.builder.appendBlock(state.body, 0, 0);
+	defaultBlock = state.shared.builder.appendBlock(state.body, 0, 0);
+	joinBlock = state.shared.builder.appendBlock(state.body, 0, 0);
+	if ((uint)allocatorBlock == 0 || (uint)defaultBlock == 0 || (uint)joinBlock == 0)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return false;
+	}
+	// A body's blocks are one contiguous run; another body created while lowering
+	// the context would interleave with the blocks just appended.
+	LoweringBodyDescriptor bodyDescriptor = state.shared.builder.getBody((uint)state.body - 1);
+	if (bodyDescriptor.getFirstBlock() + bodyDescriptor.getBlockCount() - 1
+		!= state.shared.builder.getBlockCount())
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+		return false;
+	}
+	LoweringValueId nullContext = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+		contextType, LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0);
+	LoweringOperandId compared = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)context);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)nullContext);
+	LoweringValueId hasContext = scalarEmitUnmappedValue(state, block, LoweringOpcode.COMPARE,
+		state.shared.types.getPrimitive(SemanticPrimitiveKind.BOOL),
+		LoweringValueCategory.SCALAR, origin, compared, 2, LoweringOperationKind.NOT_EQUAL);
+	if ((uint)nullContext == 0 || (uint)hasContext == 0 || state.shared.failed)
+		return false;
+	LoweringOperandId conditionOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.VALUE, (uint)hasContext);
+	state.shared.builder.appendOperand(LoweringOperandKind.BLOCK, (uint)defaultBlock);
+	state.shared.builder.appendOperand(LoweringOperandKind.BLOCK, (uint)allocatorBlock);
+	scalarEmitVoid(state, block, LoweringOpcode.BRANCH_CONDITIONAL, origin, conditionOperand, 3);
+	state.shared.builder.setBlockEdges(block,
+		state.shared.builder.getBlock((uint)block - 1).getPredecessorCount(), 2);
+	state.shared.builder.addBlockPredecessor(allocatorBlock);
+	state.shared.builder.addBlockPredecessor(defaultBlock);
+	state.shared.builder.setBlockContinuation(block, joinBlock);
+	return true;
+}
+
+/// Allocates [size] bytes through the allocation [context], or by the default allocation when the
+/// context is null. The default arm allocates [defaultStorage], with [size] as a second operand
+/// when [defaultWithSize] and raised to at least one byte when [nonEmpty], and clears [size] bytes
+/// when [zeroDefault]. Returns the allocation as a value of [resultType], or none after a failure.
+LoweringValueId scalarAllocateThroughNullableContext(ScalarBodyState* state,
+	LoweringBlockId block, LoweringOriginId origin, LoweringValueId context,
+	SemanticTypeId contextType, LoweringValueId size, SemanticTypeId resultType,
+	SemanticTypeId defaultStorage, LoweringValueCategory defaultCategory,
+	bool defaultWithSize, bool nonEmpty, bool zeroDefault)
+{
+	// An allocation is held as a raw pointer whatever object type it is declared as.
+	SemanticTypeCreateResult rawPointer = state.shared.types.expansionPointer(
+		state.shared.types.getVoid());
+	if (!rawPointer.succeeded())
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	LoweringScalarType resultScalar = scalarTargetPointer(state.shared, LoweringScalarKind.POINTER);
+	LoweringLocalId resultLocal = state.shared.builder.appendLocal(state.body, rawPointer.type,
+		resultScalar, (SymbolId)0, LoweringValueCategory.LOCAL, origin,
+		state.executable.getLocalCount() + state.shared.builder.getLocalCount());
+	if ((uint)resultLocal == 0)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	LoweringBlockId allocatorBlock = default;
+	LoweringBlockId defaultBlock = default;
+	LoweringBlockId joinBlock = default;
+	if (!scalarBranchOnAllocator(state, block, origin, context, contextType,
+		out allocatorBlock, out defaultBlock, out joinBlock))
+		return (LoweringValueId)0;
+
+	LoweringValueId allocated = scalarAppendWrapperAllocatorCall(state.shared,
+		state.executable.getOwner(), allocatorBlock, origin, context, contextType, "alloc", size,
+		resultType);
+	if ((uint)allocated == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId allocatedStore = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)resultLocal);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)allocated);
+	scalarEmitVoid(state, allocatorBlock, LoweringOpcode.STORE, origin, allocatedStore, 2);
+	scalarEmitBranch(state, allocatorBlock, joinBlock, origin);
+
+	LoweringValueId defaultSize = nonEmpty
+		? scalarNonEmptyAllocationSize(state, defaultBlock, origin, size) : size;
+	if ((uint)defaultSize == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId storage = state.shared.builder.appendOperand(LoweringOperandKind.TYPE,
+		(uint)defaultStorage);
+	if (defaultWithSize)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)defaultSize);
+	LoweringValueId defaultAllocation = scalarEmitUnmappedValue(state, defaultBlock,
+		LoweringOpcode.ALLOCATE, resultType, defaultCategory, origin, storage,
+		defaultWithSize ? 2 : 1);
+	if ((uint)defaultAllocation == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	if (zeroDefault)
+	{
+		scalarEmitDynamicZero(state, defaultBlock, origin, defaultAllocation, size);
+		if (state.shared.failed)
+			return (LoweringValueId)0;
+	}
+	LoweringOperandId defaultStore = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)resultLocal);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)defaultAllocation);
+	scalarEmitVoid(state, defaultBlock, LoweringOpcode.STORE, origin, defaultStore, 2);
+	scalarEmitBranch(state, defaultBlock, joinBlock, origin);
+
+	LoweringOperandId resultOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)resultLocal);
+	// The loaded allocation keeps the category of a default allocation: the code that finishes
+	// constructing an object tells its storage from that.
+	return scalarEmitUnmappedValue(state, joinBlock, LoweringOpcode.LOAD, resultType,
+		defaultCategory, origin, resultOperand, 1);
+}
+
+/// Releases [target] through the allocation [context], or with the default release when the
+/// context is null.
+void scalarFreeThroughNullableContext(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId context, SemanticTypeId contextType,
+	LoweringValueId target)
+{
+	LoweringBlockId allocatorBlock = default;
+	LoweringBlockId defaultBlock = default;
+	LoweringBlockId joinBlock = default;
+	if (!scalarBranchOnAllocator(state, block, origin, context, contextType,
+		out allocatorBlock, out defaultBlock, out joinBlock))
+		return;
+	scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(), allocatorBlock,
+		origin, context, contextType, "free", target);
+	if (state.shared.failed)
+		return;
+	scalarEmitBranch(state, allocatorBlock, joinBlock, origin);
+	LoweringOperandId released = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)target);
+	scalarEmitVoid(state, defaultBlock, LoweringOpcode.FREE, origin, released, 1);
+	scalarEmitBranch(state, defaultBlock, joinBlock, origin);
+}
+
 /// Lowers a `stackalloc` array to stack storage for its element count, which is the array's length.
 /// Returns the size raised to one byte when it is zero: `size + ((size - 1) >> (width - 1))`, where
 /// the subtraction wraps only for zero.
@@ -8032,8 +8186,9 @@ LoweringValueId scalarLowerArrayAllocation(
 					value.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
 				return (LoweringValueId)0;
 			}
-			array = scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(),
-				block, origin, context, contextType, "alloc", size, rawPointer.type);
+			array = scalarAllocateThroughNullableContext(state, block, origin, context,
+				contextType, size, rawPointer.type, value.getType(), LoweringValueCategory.ARRAY,
+				true, true, true);
 		}
 		else
 		{
@@ -8576,8 +8731,8 @@ internal LoweringValueId scalarAllocatePreparedStorage(
 				value.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
 			return (LoweringValueId)0;
 		}
-		return scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(), block,
-			origin, context, contextType, "alloc", size, rawPointer.type);
+		return scalarAllocateThroughNullableContext(state, block, origin, context, contextType,
+			size, rawPointer.type, value.getType(), category, true, true, false);
 	}
 	// A zero-length allocated array still owns a distinct object, so a byte-count allocation
 	// never sees zero; empty scoped storage takes the same minimum.
