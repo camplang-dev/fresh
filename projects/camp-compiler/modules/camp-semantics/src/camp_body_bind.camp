@@ -315,6 +315,7 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 				validateSemanticNewWithinContext(state, node);
 				validateSemanticConstructionArguments(state, node, expression);
 				validateSemanticExternAllocation(state, node, expression);
+				validateSemanticRetainedInitializer(state, node, expression);
 			}
 			if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
 				&& !expression.getSelectedSignature().isNone())
@@ -2041,6 +2042,7 @@ void validateSemanticAssignment(
 			left.id == (SyntaxId)0 ? assignment.span : left.span);
 		return;
 	}
+	validateSemanticRetainedFieldStore(state, left);
 	if (bodyTypeIsText(state, boundLeft.type)
 		&& expressionNodeHasOperatorToken(state.tree, assignment, "+="))
 	{
@@ -4242,15 +4244,84 @@ void validateSemanticReachability(SemanticBodyBindState* state)
 
 /// Reports a struct constructor that leaves a field unassigned. Only a struct is checked: the
 /// allocation and defaulting path of a class initializes its storage before the constructor body
-/// runs, so a class constructor may leave any field to that default.
+/// runs, so a class constructor may leave any field to that default. Every field must be assigned
+/// before the constructor exits and before `this` is passed on (as an argument or as the receiver of
+/// a method call); `*this = ...` assigns every field. The scan follows token order, not control flow.
 void validateSemanticConstructorFields(SemanticBodyBindState* state)
 {
 	if (state.signature.kind != SemanticCallableKind.CONSTRUCTOR)
 		return;
 	SemanticTypeId owner = state.types.findBySymbol(state.signature.owner);
-	if (owner.isNone() || state.types.getType(owner).kind != SemanticTypeKind.STRUCT
-		|| bodyNodeHasWholeThisAssignment(state.tree, state.body))
+	if (owner.isNone() || state.types.getType(owner).kind != SemanticTypeKind.STRUCT)
 		return;
+	uint bodyEnd = state.body.span.start + state.body.span.length;
+	uint wholeStart = bodyEnd;
+	bool escapes = false;
+	TextSpan escapeSpan = default;
+	LexedDocument* document = state.tree.getLexedDocument();
+	for (uint index = 0; index < document.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!document.getToken(index, out token) || token.span.start < state.body.span.start
+			|| token.span.start >= bodyEnd || !bodyTokenEquals(state.tree, token, "this"))
+			continue;
+		SyntaxToken previous = default;
+		SyntaxToken next = default;
+		SyntaxToken member = default;
+		if (index > 0 && document.getToken(index - 1, out previous)
+			&& bodyTokenEquals(state.tree, previous, "*")
+			&& document.getToken(index + 1, out next)
+			&& bodyTokenEquals(state.tree, next, "="))
+		{
+			if (wholeStart == bodyEnd)
+				wholeStart = token.span.start;
+			continue;
+		}
+		bool isMethodReceiver = document.getToken(index + 1, out next)
+			&& bodyTokenEquals(state.tree, next, ".")
+			&& document.getToken(index + 2, out member);
+		if (isMethodReceiver && bodyOwnerHasInstanceField(state, owner, member))
+			continue;
+		if (wholeStart != bodyEnd)
+			break;
+		SyntaxToken paren = default;
+		bool isCall = false;
+		if (isMethodReceiver)
+		{
+			isCall = document.getToken(index + 3, out paren)
+				&& bodyTokenEquals(state.tree, paren, "(");
+			if (isCall)
+				escapeSpan = paren.span;
+		}
+		else
+		{
+			// `this` as an argument: the nearest unclosed `(` must follow a callee name.
+			uint depth = 0;
+			for (uint back = index; back > 0 && !isCall; back--)
+			{
+				SyntaxToken candidate = default;
+				if (!document.getToken(back - 1, out candidate)
+					|| candidate.span.start < state.body.span.start)
+					break;
+				if (bodyTokenEquals(state.tree, candidate, ")"))
+					depth++;
+				else if (bodyTokenEquals(state.tree, candidate, "(") && depth == 0)
+				{
+					SyntaxToken callee = default;
+					isCall = back > 1 && document.getToken(back - 2, out callee)
+						&& callee.kind == SyntaxTokenKind.IDENTIFIER;
+					escapeSpan = candidate.span;
+					break;
+				}
+				else if (bodyTokenEquals(state.tree, candidate, "("))
+					depth--;
+			}
+		}
+		if (!isCall)
+			continue;
+		escapes = true;
+		break;
+	}
 	for (uint fieldIndex = 0; fieldIndex < state.types.getFieldCount(); fieldIndex++)
 	{
 		SemanticFieldDescriptor field = state.types.getField(fieldIndex);
@@ -4259,15 +4330,43 @@ void validateSemanticConstructorFields(SemanticBodyBindState* state)
 			&& state.symbols.getSymbol((uint)field.getSymbol() - 1).getContract().getOrigin()
 				== SymbolOriginKind.DECLARATION_EXPANSION)
 			continue;
-		if (field.owner == owner && !field.isStaticMember()
-			&& !bodyHasThisFieldAssignment(state.tree, state.body, field.name()))
+		if (field.owner != owner || field.isStaticMember())
+			continue;
+		if (escapes)
+		{
+			if (!bodyHasThisFieldAssignment(state.tree, state.body, field.name(),
+				escapeSpan.start))
+			{
+				reportBodyDiagnostic(state,
+					SemanticBodyDiagnosticCode.CONSTRUCTOR_FIELD_UNASSIGNED_AT_ESCAPE, escapeSpan);
+				return;
+			}
+		}
+		else if (wholeStart == bodyEnd
+			&& !bodyHasThisFieldAssignment(state.tree, state.body, field.name(), bodyEnd))
 		{
 			reportBodyDiagnostic(state,
-				SemanticBodyDiagnosticCode.USE_BEFORE_ASSIGNMENT,
+				SemanticBodyDiagnosticCode.CONSTRUCTOR_FIELD_UNASSIGNED_AT_EXIT,
 				state.body.span);
 			return;
 		}
 	}
+}
+
+/// Reports whether [member] names an instance field of the struct [owner].
+bool bodyOwnerHasInstanceField(
+	SemanticBodyBindState* state,
+	SemanticTypeId owner,
+	SyntaxToken member)
+{
+	for (uint fieldIndex = 0; fieldIndex < state.types.getFieldCount(); fieldIndex++)
+	{
+		SemanticFieldDescriptor field = state.types.getField(fieldIndex);
+		if (field.owner == owner && !field.isStaticMember()
+			&& bodyTokenEquals(state.tree, member, field.name()))
+			return true;
+	}
+	return false;
 }
 
 void validateSemanticLocalReads(SemanticBodyBindState* state)
@@ -5759,34 +5858,11 @@ bool bodyCanReachEnd(SyntaxTree* tree, SyntaxNodeDescriptor body)
 	return !bodyStatementTerminates(tree, body);
 }
 
-bool bodyNodeHasWholeThisAssignment(
-	SyntaxTree* tree,
-	SyntaxNodeDescriptor body)
-{
-	LexedDocument* document = tree.getLexedDocument();
-	for (uint index = 0; index + 2 < document.getTokenCount(); index++)
-	{
-		SyntaxToken first = default;
-		SyntaxToken second = default;
-		SyntaxToken third = default;
-		if (!document.getToken(index, out first)
-			|| first.span.start < body.span.start
-			|| first.span.start >= body.span.start + body.span.length
-			|| !document.getToken(index + 1, out second)
-			|| !document.getToken(index + 2, out third))
-			continue;
-		if (bodyTokenEquals(tree, first, "*")
-			&& bodyTokenEquals(tree, second, "this")
-			&& bodyTokenEquals(tree, third, "="))
-			return true;
-	}
-	return false;
-}
-
 bool bodyHasThisFieldAssignment(
 	SyntaxTree* tree,
 	SyntaxNodeDescriptor body,
-	const char[] field)
+	const char[] field,
+	uint before)
 {
 	LexedDocument* document = tree.getLexedDocument();
 	for (uint index = 0; index + 3 < document.getTokenCount(); index++)
@@ -5798,6 +5874,7 @@ bool bodyHasThisFieldAssignment(
 		if (!document.getToken(index, out receiver)
 			|| receiver.span.start < body.span.start
 			|| receiver.span.start >= body.span.start + body.span.length
+			|| receiver.span.start >= before
 			|| !document.getToken(index + 1, out dot)
 			|| !document.getToken(index + 2, out name)
 			|| !document.getToken(index + 3, out assignment))
@@ -6351,6 +6428,90 @@ bool bodyExternClassDeclares(
 			break;
 	}
 	return false;
+}
+
+/// Reports whether [name] names the instance field a retained allocator generates in the class [type].
+bool bodyRetainedAllocatorField(
+	SemanticBodyBindState* state,
+	SemanticTypeId type,
+	SyntaxToken name)
+{
+	for (uint fieldIndex = 0; fieldIndex < state.types.getFieldCount(); fieldIndex++)
+	{
+		SemanticFieldDescriptor field = state.types.getField(fieldIndex);
+		if (field.owner != type || field.isStaticMember() || (uint)field.getSymbol() == 0
+			|| state.symbols == null || (uint)field.getSymbol() > state.symbols.getSymbolCount()
+			|| state.symbols.getSymbol((uint)field.getSymbol() - 1).getContract().getOrigin()
+				!= SymbolOriginKind.DECLARATION_EXPANSION
+			|| !bodyTokenEquals(state.tree, name, field.name()))
+			continue;
+		return state.types.getType(field.type).getKind() == SemanticTypeKind.POINTER;
+	}
+	return false;
+}
+
+/// Warns about an assignment whose destination is `this.` followed by the retained allocator field of
+/// the enclosing class. The warning sits on the field name.
+void validateSemanticRetainedFieldStore(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor left)
+{
+	SemanticTypeId owner = state.types.findBySymbol(state.signature.owner);
+	if (owner.isNone())
+		return;
+	LexedDocument* document = state.tree.getLexedDocument();
+	for (uint index = 0; index + 2 < document.getTokenCount(); index++)
+	{
+		SyntaxToken receiver = default;
+		SyntaxToken dot = default;
+		SyntaxToken name = default;
+		if (!document.getToken(index, out receiver) || receiver.span.start != left.span.start)
+			continue;
+		if (document.getToken(index + 1, out dot) && document.getToken(index + 2, out name)
+			&& bodyTokenEquals(state.tree, receiver, "this")
+			&& bodyTokenEquals(state.tree, dot, ".")
+			&& name.span.start + name.span.length == left.span.start + left.span.length
+			&& bodyRetainedAllocatorField(state, owner, name))
+			reportBodyWarning(state, SemanticBodyDiagnosticCode.RETAINED_ALLOCATOR_ASSIGNED,
+				name.span);
+		return;
+	}
+}
+
+/// Warns about a trailing initializer item `.name = value` of a construction that names the retained
+/// allocator field of the constructed class. The warning sits on the value.
+void validateSemanticRetainedInitializer(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SemanticBoundExpressionDescriptor expression)
+{
+	SemanticTypeId constructed = expression.type;
+	if (constructed.isNone())
+		return;
+	if (state.types.getType(constructed).getKind() == SemanticTypeKind.POINTER)
+		constructed = state.types.getType(constructed).relatedType;
+	if (constructed.isNone() || state.types.getType(constructed).getKind() != SemanticTypeKind.CLASS)
+		return;
+	LexedDocument* document = state.tree.getLexedDocument();
+	for (uint index = 1; index + 3 < document.getTokenCount(); index++)
+	{
+		SyntaxToken opener = default;
+		SyntaxToken dot = default;
+		SyntaxToken name = default;
+		SyntaxToken assignment = default;
+		SyntaxToken value = default;
+		if (!document.getToken(index - 1, out opener) || !document.getToken(index, out dot)
+			|| dot.span.start < node.span.start
+			|| dot.span.start >= node.span.start + node.span.length
+			|| !document.getToken(index + 1, out name) || !document.getToken(index + 2, out assignment)
+			|| !document.getToken(index + 3, out value))
+			continue;
+		if ((bodyTokenEquals(state.tree, opener, "{") || bodyTokenEquals(state.tree, opener, ","))
+			&& bodyTokenEquals(state.tree, dot, ".") && bodyTokenEquals(state.tree, assignment, "=")
+			&& bodyRetainedAllocatorField(state, constructed, name))
+			reportBodyWarning(state, SemanticBodyDiagnosticCode.RETAINED_ALLOCATOR_ASSIGNED,
+				value.span);
+	}
 }
 
 /// Reports a `new` of an extern class that declares no extern constructor or `create` method,
