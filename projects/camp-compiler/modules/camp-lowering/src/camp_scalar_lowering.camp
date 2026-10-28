@@ -384,7 +384,8 @@ bool scalarAppendAggregateFields(ScalarLoweringState* state, LoweringAggregateId
 	SemanticTypeId type, ulong virtualShift, uint pointerSize, uint pointerAlignment)
 {
 	SemanticTypeId declaredType = scalarAggregateStorageType(state, type);
-	if (state.types.getType(declaredType).getKind() == SemanticTypeKind.CLASS)
+	if (state.types.getType(declaredType).getKind() == SemanticTypeKind.CLASS
+		&& semanticClassInheritsBaseFields(state.types, declaredType))
 	{
 		SemanticTypeId baseType = state.types.getBaseClass(declaredType);
 		if (!baseType.isNone()
@@ -1307,6 +1308,12 @@ bool scalarLowerExpandedWrapper(ScalarLoweringState* state,
 		}
 		return true;
 	}
+	if (create && state.types.getType(storageType).shadowStorage)
+	{
+		scalarLowerShadowCreate(state, body, signature, sourceBody, block, origin, storageType,
+			resultType, resultScalar, parameters[..], parameterLengths[..]);
+		return true;
+	}
 	if (create)
 	{
 		scalarPrepareAggregateLayouts(state, storageType);
@@ -1651,6 +1658,163 @@ bool scalarLowerExpandedWrapper(ScalarLoweringState* state,
 	if (!sourceBody.isNone())
 		within (state.allocator)
 			lowerScalarDemand(state, sourceBody, LoweringDemandKind.DECLARED_DEPENDENCY, body);
+	return true;
+}
+
+/// Finds the generated `create` of [classType] that takes the [parameterCount] parameters given.
+SemanticSignatureId scalarGeneratedCreate(ScalarLoweringState* state, SemanticTypeId classType,
+	uint parameterCount)
+{
+	SymbolId owner = state.types.getType(classType).symbol;
+	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+		if (candidate.getOwner() != owner || scalarFindSymbol(state, candidate.getSymbol()).getName().compareTo("create") != 0
+			|| ((uint)candidate.getFlags() & (uint)SemanticCallableFlags.GENERATED) == 0
+			|| ((uint)candidate.getFlags() & (uint)SemanticCallableFlags.STATIC) == 0
+			|| candidate.getParameterCount() != parameterCount)
+			continue;
+		return candidate.getId();
+	}
+	return (SemanticSignatureId)0;
+}
+
+/// Lowers the generated `create` of a shadow class. It creates the first non-shadow base object,
+/// then allocates and zeroes the shadow data and installs it through the `@setshadow` hook, so
+/// the constructor body already finds the data in place.
+bool scalarLowerShadowCreate(ScalarLoweringState* state, SemanticSignatureId body,
+	SemanticSignatureDescriptor signature, SemanticSignatureId sourceBody,
+	LoweringBlockId block, LoweringOriginId origin, SemanticTypeId storageType,
+	SemanticTypeId resultType, LoweringScalarType resultScalar, LoweringValueId[] parameters,
+	LoweringValueId[] parameterLengths)
+{
+	SourceLocation location = { signature.getDocument(), signature.getSpan() };
+	for (uint parameterIndex = 0; parameterIndex < signature.getParameterCount(); parameterIndex++)
+		if (state.signatures.getParameter(signature.getId(), parameterIndex).getKind()
+			== SemanticParameterKind.WITHIN)
+		{
+			scalarFail(state, UNSUPPORTED_OPERATION, body, location);
+			return false;
+		}
+	scalarPrepareAggregateLayouts(state, storageType);
+	if (state.failed)
+		return false;
+	SemanticTypeId baseType = state.types.getBaseClassDefinition(storageType);
+	for (uint depth = 0; !baseType.isNone() && state.types.getType(baseType).shadowStorage
+		&& depth < 32; depth++)
+		baseType = state.types.getBaseClassDefinition(baseType);
+	SemanticSignatureId baseCreate = baseType.isNone() ? (SemanticSignatureId)0
+		: scalarGeneratedCreate(state, baseType, 0);
+	SemanticSignatureId setter = (SemanticSignatureId)0;
+	if (baseCreate.isNone()
+		|| semanticShadowFindHooks(state.types, state.signatures, storageType, "setshadow",
+			out setter) == 0)
+	{
+		scalarFail(state, UNSUPPORTED_OPERATION, body, location);
+		return false;
+	}
+	LoweringOperandId createFirst = state.builder.appendOperand(LoweringOperandKind.SYMBOL,
+		(uint)state.signatures.getSignature(baseCreate).getSymbol());
+	LoweringValueId instance = scalarAppendWrapperValue(state, body, block, origin,
+		LoweringOpcode.CALL_DIRECT, LoweringOperationKind.NONE, resultType,
+		LoweringValueCategory.CALL_RESULT, createFirst, 1,
+		state.signatures.getSignature(baseCreate).getCallSpec().runtimePlanKey);
+	LoweringOperandId storage = state.builder.appendOperand(LoweringOperandKind.TYPE,
+		(uint)storageType);
+	LoweringValueId data = scalarAppendWrapperValue(state, body, block, origin,
+		LoweringOpcode.ALLOCATE, LoweringOperationKind.NONE, resultType,
+		LoweringValueCategory.OBJECT, storage, 1);
+	if ((uint)instance == 0 || (uint)data == 0)
+		return false;
+	ulong dataSize = 0;
+	for (uint aggregateIndex = 0; aggregateIndex < state.builder.getAggregateCount();
+		aggregateIndex++)
+		if (state.builder.getAggregate(aggregateIndex).getType() == storageType)
+		{
+			dataSize = state.builder.getAggregate(aggregateIndex).getByteSize();
+			break;
+		}
+	if (dataSize == 0)
+	{
+		scalarFail(state, INVALID_REFERENCE, body);
+		return false;
+	}
+	LoweringOperandId zeroLiteral = state.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, 0);
+	LoweringValueId zero = scalarAppendWrapperValue(state, body, block, origin,
+		LoweringOpcode.CONSTANT, LoweringOperationKind.NONE,
+		state.types.getPrimitive(SemanticPrimitiveKind.BYTE), LoweringValueCategory.SCALAR,
+		zeroLiteral, 1);
+	LoweringOperandId sizeLiteral = state.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, dataSize);
+	LoweringValueId size = scalarAppendWrapperValue(state, body, block, origin,
+		LoweringOpcode.CONSTANT, LoweringOperationKind.NONE,
+		state.types.getPrimitive(SemanticPrimitiveKind.NUINT), LoweringValueCategory.SCALAR,
+		sizeLiteral, 1);
+	LoweringOperandId zeroFirst = state.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)data);
+	state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)zero);
+	state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)size);
+	if ((uint)zero == 0 || (uint)size == 0
+		|| !scalarAppendWrapperVoid(state, body, block, origin, LoweringOpcode.ZERO_OBJECT,
+			zeroFirst, 3))
+		return false;
+	LoweringOperandId install = state.builder.appendOperand(LoweringOperandKind.SYMBOL,
+		(uint)state.signatures.getSignature(setter).getSymbol());
+	state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)instance);
+	state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)data);
+	if (!scalarAppendWrapperVoid(state, body, block, origin, LoweringOpcode.CALL_DIRECT, install, 3,
+		state.signatures.getSignature(setter).getCallSpec().runtimePlanKey))
+		return false;
+	LoweringValueId constructed = instance;
+	SymbolId inherited = sourceBody.isNone() ? scalarInheritedConstructor(state, storageType)
+		: (SymbolId)0;
+	if (!sourceBody.isNone() || (uint)inherited != 0)
+	{
+		LoweringOperandId first = state.builder.appendOperand(LoweringOperandKind.SYMBOL,
+			sourceBody.isNone() ? (uint)inherited
+				: (uint)state.signatures.getSignature(sourceBody).getSymbol());
+		state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)instance);
+		uint operandCount = 2;
+		for (uint parameterIndex = 0; !sourceBody.isNone()
+			&& parameterIndex < signature.getParameterCount(); parameterIndex++)
+		{
+			state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)parameters[parameterIndex]);
+			if (scalarExpandedWrapperParameterHasCompanion(state, signature, sourceBody,
+				parameterIndex))
+			{
+				state.builder.appendOperand(LoweringOperandKind.VALUE,
+					(uint)parameterLengths[parameterIndex]);
+				operandCount++;
+			}
+			operandCount++;
+		}
+		LoweringInstructionId construction = state.builder.appendInstruction(block,
+			LoweringOpcode.CONSTRUCT, LoweringOperationKind.NONE, (LoweringValueId)0, first,
+			operandCount, origin);
+		constructed = state.builder.appendValue(resultType, resultScalar,
+			LoweringValueCategory.OBJECT, construction, origin);
+		if ((uint)construction == 0 || (uint)constructed == 0)
+		{
+			scalarFail(state, CAPACITY_EXCEEDED, body);
+			return false;
+		}
+		state.builder.setInstructionResult(construction, constructed);
+	}
+	LoweringOperandId returned = state.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)constructed);
+	if (!scalarAppendWrapperVoid(state, body, block, origin, LoweringOpcode.RETURN, returned, 1))
+		return false;
+	within (state.allocator)
+	{
+		lowerScalarDemand(state, baseCreate, LoweringDemandKind.DECLARED_DEPENDENCY, body);
+		lowerScalarDemand(state, setter, LoweringDemandKind.DECLARED_DEPENDENCY, body);
+		if (!sourceBody.isNone())
+			lowerScalarDemand(state, sourceBody, LoweringDemandKind.DECLARED_DEPENDENCY, body);
+		else if ((uint)inherited != 0)
+			lowerScalarDemand(state, state.signatures.findBySymbol(inherited),
+				LoweringDemandKind.DECLARED_DEPENDENCY, body);
+	}
 	return true;
 }
 
@@ -3848,6 +4012,33 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 		scalarEmitVoid(state, block, LoweringOpcode.RETURN, origin, operand,
 			(uint)value == 0 ? 0 : 1);
 		return;
+	}
+	if (statement.getKind() == SemanticExecutableStatementKind.DELETE_SHADOW)
+	{
+		// Only the shadow data is freed: the base object, its destructor and the hook that
+		// still points at the data are left alone.
+		LoweringValueId data = scalarLowerValue(state, statement.getValue(), block);
+		if ((uint)data == 0 || state.shared.failed)
+			return;
+		LoweringValueId releaseContext = (LoweringValueId)0;
+		SemanticTypeId releaseType = (SemanticTypeId)0;
+		if (!statement.getWithinValue().isNone())
+		{
+			releaseContext = scalarLowerValue(state, statement.getWithinValue(), block);
+			if ((uint)releaseContext == 0 || state.shared.failed)
+				return;
+			releaseType = scalarBodyType(state, state.executable.getValue(
+				(uint)statement.getWithinValue() - 1).getType());
+		}
+		if ((uint)releaseContext != 0 && !releaseType.isNone())
+			scalarFreeThroughNullableContext(state, block, origin, releaseContext, releaseType,
+				data);
+		else
+		{
+			LoweringOperandId released = state.shared.builder.appendOperand(
+				LoweringOperandKind.VALUE, (uint)data);
+			scalarEmitVoid(state, block, LoweringOpcode.FREE, origin, released, 1);
+		}
 	}
 	if (statement.getKind() == SemanticExecutableStatementKind.DESTROY)
 	{
@@ -6930,6 +7121,9 @@ SymbolId scalarInheritedConstructor(ScalarLoweringState* state, SemanticTypeId c
 	SemanticTypeId ancestor = state.types.getBaseClassDefinition(classType);
 	for (uint depth = 0; !ancestor.isNone() && depth < 32; depth++)
 	{
+		// The base object of a shadow class was created whole before the shadow constructor runs.
+		if (state.types.getType(classType).shadowStorage && !state.types.getType(ancestor).shadowStorage)
+			return (SymbolId)0;
 		SymbolId owner = state.types.getType(ancestor).symbol;
 		bool declared = false;
 		for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
