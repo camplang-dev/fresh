@@ -4,7 +4,9 @@ Status: rulings recorded 2026-10-28 (section 6, with clarifications C1 to C5
 in 6.1); sections 3 to 5 are the accepted rules. Steps 1 and 2 are done: bugs
 BUG-416 to BUG-427 were filed and fixed, and the sweep rebuilt beta with the
 fixed bootstrap on 2026-10-29. The sweep also found BUG-428 to BUG-431
-(table 7.1), which are not fixed yet. The docs are updated last (step 10).
+(table 7.1), which are not fixed yet. Step 3 (literals and suffixes) is implemented in beta;
+its goldens 03-1-25 to 03-1-27 are drafted and wait for approval to be added. The docs are
+updated last (step 10).
 **The bootstrap is always fixed first**: each beta step starts only once the
 bootstrap bugs it lists are fixed, and every golden runs on the bootstrap first.
 Remove this file when every step below is done or recorded in its ticket.
@@ -452,6 +454,7 @@ filled in when it is filed. Wording follows the owner rulings in section 6.
 | B14 | Found by the sweep: an unsuffixed literal on the left of arithmetic with a `uint` operand is typed `int` (`4 + u`) while `u + 4` is `uint`; the value changes sign silently | 4.1 | BUG-429 |
 | B15 | Found by the sweep: a `byte`, `ushort` or `short` left operand with a `uint` right operand is typed `int` (`b * u`), `short` with `uint` is accepted | 4.1 | BUG-430 |
 | B16 | Found by the sweep, outside the inference rules: `out default` is accepted as an argument and emits invalid C; the documented discard is `_` | language 06 | BUG-431 |
+| B17 | Found in step 3: a malformed numeric suffix (`5uu`, `1.5u`, `5lul`, `1.5l`, `1.5fd`) is accepted or reaches the C compiler | 3.1 | BUG-432 |
 
 Sweep notes, 2026-10-29. The sources needed these kinds of change, none of
 them a beta compiler change: casts on `int` constant expressions assigned to
@@ -483,7 +486,7 @@ Proposed IDs are the next free or reusable ones; names are provisional.
 |---|---|---|---|
 | 03-1-25-literalNaturalTypes | O | `auto` of unsuffixed `int`/`long` boundaries (±2^31, 2^32, `-9223372036854775808`, hexadecimal `0xFFFFFFFF`), `u` (both results), `l`, `ul`, `lu`, upper-case spellings, `f`, `d`, `1f`, `2d`, `0x1f` as an integer, by `typenameof` | 3 |
 | 03-1-26-literalSuffixTargets | O | `long l = 5u`, `ulong u = 5u`, `double d = 1.5f`, `float f = 1.5`, `ulong` from a large `u` literal | 3 |
-| 03-1-27-literalSuffixRejections | E | above `long.MAX` (unsuffixed and `l`), above `ulong.MAX` (`u` and `ul`), `byte b = 5u`, `int i = 5l`, `float f = 1.5d`, `-5u`, malformed or misplaced suffixes, `byte b = 'A'`, floating literals for integer targets (`int h = 1.5;`, argument, return) | 3 |
+| 03-1-27-literalSuffixRejections | E | above `long.MAX` (unsuffixed and `l`), above `ulong.MAX` (`u` and `ul`), `byte b = 5u`, `int i = 5l`, `float f = 1.5d`, `-5u`, floating literals for integer targets (`int h = 1.5;`, argument, return). Malformed or misplaced suffixes (`5uu`, `1.5u`, `5lul`) join once BUG-432 is fixed; `byte b = 'A'` belongs to 10-1-18 (step 4), because the table decides it | 3 |
 | 10-1-17-implicitNumericConversions | O | every allowed pair in 3.2, values preserved | 4 |
 | 10-1-18-implicitNumericRejections | E | every rejected pair: narrowing, sign changes, `double` to `float`, integer to character, `char` to `byte`, `wchar` to `short`, `achar` to and from the other character types | 4 |
 | 03-1-28-conditionalTargetTyping | O | `long r = c ? i : l`, `float f = c ? 1 : 2.5`, arm conversion for arguments and returns | 5 |
