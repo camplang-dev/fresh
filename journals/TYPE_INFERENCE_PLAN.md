@@ -544,7 +544,7 @@ that once for the whole plan.
 | 1 | Owner rulings on section 6; revise sections 3 to 5 (done 2026-10-28) | — |
 | 2 | Bootstrap: file the bugs in 7.1 (done). Sweep (done 2026-10-29): beta rebuilt with the fixed bootstrap; the casts, literal suffixes and renames it needed are in the beta sources; std needed none from beta | 1 |
 | 3 | Beta: literal types and suffixes (3.1); absorbs ticket 4d5f (done 2026-10-29: goldens 03-1-25 to 03-1-27) | 2 (B1, B2, B3, B12) |
-| 4 | Beta: implicit numeric table (3.2) | 2 (B4, sweep) |
+| 4 | Beta: implicit numeric table (3.2). Beta follows the ruled table for all 256 pairs; the table is the one `semanticPrimitiveConvertsImplicitly` function, and arithmetic operand typing keeps its old width rule until step 7. A range expression and a `^n` are `nuint` values whatever integer their bounds are, so the language converts them and the table does not apply; property resolution gains the integer-adaptation retry that calls have | 2 (B4, B21, B22, sweep) |
 | 5 | Beta: expected-type plumbing in the body binder, so a target reaches conditional arms, array elements and initializer lists (4.2). This is the structural change behind steps 6 and 7; ticket 5fd2 recorded its absence. Also literal-shaped expressions for targets, constant folding in natural types with its overflow and shift errors, and named constants as `(T)value` (3.3) | 3, 4, 2 (B19, B20) |
 | 6 | Beta: enum member target typing (5.2) | 5, 2 (B11) |
 | 7 | Beta: best common type for untargeted conditionals and array literals (4.1), operator operands in either order, literal-shaped operands (3.3), nested literals as `E*`, the lifetime match | 5, 2 (B5, B10, B14, B15, B19) |
@@ -583,6 +583,8 @@ filled in when it is filed. Wording follows the owner rulings in section 6.
 | B18 | A built-in configuration flag name (`X64`, `MACOS`, `POSIX`) hides a same-named target enum member, so `return X64;` is rejected; the beta source qualifies it | 6 | BUG-433 |
 | B19 | A literal-shaped expression (3.3) does not take its target or operand type: constant expressions for a `uint`, `nuint` or `ulong` target (`256 * 1024 * 1024`), a constant arm (`f ? 1 : (5 + 45)`), comparisons (`k < (f ? 1 : 2)`, `k < 2 * 3`), a literal-shaped left operand (`(f ? 2 : 3) * k`), floating constants (`float w = 0.1 + 0.2;`). Revised from its first filing with owner permission | 3.3, R1 | BUG-434 |
 | B20 | Overflow in an integer constant expression is not diagnosed and emits C undefined behaviour (`65536 * 65536`, `2147483647 + 1`, `1 << 40`, `PAGE * 1048576`) | 3.3 | BUG-435 |
+| B21 | Found in step 4: a `uchar` does not convert implicitly to `int` or `nint`, as if it were an unsigned 32-bit integer; its range `0..0x10FFFF` fits both | 3.2 | BUG-436 |
+| B22 | Found in step 4: `achar` converts implicitly to and from `char`, `wchar` and `uchar` (`char` to `achar`, and `achar` to `char`, `wchar`, `uchar`) | 3.2, C1 | BUG-437 |
 
 Sweep notes, 2026-10-29. The sources needed these kinds of change, none of
 them a beta compiler change: casts on `int` constant expressions assigned to
@@ -622,6 +624,14 @@ the `? 0u : 1u` sums in `camp_metadata_semantic_validate.camp`, which are
 run-time arithmetic (3.3, "Not covered"), and `(nuint)(...)` around the
 run-time call in `std_path.camp`. The literal-last operand orders can stay.
 
+Known gaps found in step 4, not fixed by it. An `int` variable passed as the
+index of a property indexer (`s.Item[i]` with `@index nuint`) or as a bound of
+a `@range` property argument (`box.Slice[a..b]`) is accepted by beta; the
+bootstrap rejects both ("Argument cannot convert", and "Cannot compare 'int'
+and 'nuint'" at the bound). Beta accepted both before step 4 too. A literal is
+accepted by both. Calls (`s.getItem(i)`, `row.slice(a..b)`) report at the same
+position in both compilers.
+
 Probed and *not* bugs, 2026-10-28: `[[1, 2], [3]]` is already `int*[]` in the
 bootstrap (`typenameof` prints `IntArray` for it; length and indexing are
 right); an `auto` local holding a bound method reference calls correctly (the
@@ -638,8 +648,8 @@ Proposed IDs are the next free or reusable ones; names are provisional.
 | 03-1-25-literalNaturalTypes | O | `auto` of unsuffixed `int`/`long` boundaries (±2^31, 2^32, `-9223372036854775808`, hexadecimal `0xFFFFFFFF`), `u` (both results), `l`, `ul`, `lu`, upper-case spellings, `f`, `d`, `1f`, `2d`, `0x1f` as an integer, by `typenameof` | 3 |
 | 03-1-26-literalSuffixTargets | O | `long l = 5u`, `ulong u = 5u`, `double d = 1.5f`, `float f = 1.5`, `ulong` from a large `u` literal | 3 |
 | 03-1-27-literalSuffixRejections | E | above `long.MAX` (unsuffixed and `l`), above `ulong.MAX` (`u` and `ul`), `byte b = 5u`, `int i = 5l`, `float f = 1.5d`, `-5u`, floating literals for integer targets (`int h = 1.5;`, argument, return). Malformed or misplaced suffixes (`5uu`, `1.5u`, `5lul`) join once BUG-432 is fixed; `byte b = 'A'` belongs to 10-1-18 (step 4), because the table decides it | 3 |
-| 10-1-17-implicitNumericConversions | O | every allowed pair in 3.2, values preserved | 4 |
-| 10-1-18-implicitNumericRejections | E | every rejected pair: narrowing, sign changes, `double` to `float`, integer to character, `char` to `byte`, `wchar` to `short`, `achar` to and from the other character types | 4 |
+| 10-1-17-implicitNumericConversions | O | every allowed pair in 3.2, values preserved, as a count of kept values per source type. Drafted 2026-10-29 and equal on both compilers; `uchar` to `int` and `nint` join once BUG-436 is fixed | 4 |
+| 10-1-18-implicitNumericRejections | E | every rejected pair: narrowing, sign changes, `double` to `float`, integer to character, `char` to `byte`, `wchar` to `short`. Drafted 2026-10-29: 145 declarations, same positions on both compilers. The `achar` pairs with `char`, `wchar` and `uchar` join once BUG-437 is fixed | 4 |
 | 03-1-28-conditionalTargetTyping | O | `long r = c ? i : l`, `float f = c ? 1 : 2.5`, arm conversion for arguments and returns | 5 |
 | 04-1-39-arrayLiteralTargetTyping | O | `float[] f = [1, 2.5]`, `long[]` from mixed literals, a targeted `int*[]` of nested literals | 5 |
 | 03-1-32-literalShapedTargets | O | proposed 2026-10-29, not yet approved: the valid rows of the 3.3 table for every target kind, operands in both orders, `inline uint` from a product, folded `double` constants rounded once to `float` | 5, 7 |
