@@ -455,6 +455,8 @@ filled in when it is filed. Wording follows the owner rulings in section 6.
 | B15 | Found by the sweep: a `byte`, `ushort` or `short` left operand with a `uint` right operand is typed `int` (`b * u`), `short` with `uint` is accepted | 4.1 | BUG-430 |
 | B16 | Found by the sweep, outside the inference rules: `out default` is accepted as an argument and emits invalid C; the documented discard is `_` | language 06 | BUG-431 |
 | B17 | Found in step 3: a malformed numeric suffix (`5uu`, `1.5u`, `5lul`, `1.5l`, `1.5fd`) is accepted or reaches the C compiler | 3.1 | BUG-432 |
+| B18 | A built-in configuration flag name (`X64`, `MACOS`, `POSIX`) hides a same-named target enum member, so `return X64;` is rejected; the beta source qualifies it | 6 | BUG-433 |
+| B19 | A constant expression of integer literals (`256 * 1024 * 1024`) is typed `int` and rejected for a `uint`, `nuint` or `ulong` target; the sweep added `(uint)(...)` and `(nuint)(...)` casts that become redundant when it is fixed (remove them then; keep `1u << n`) | 3.1 | BUG-434 |
 
 Sweep notes, 2026-10-29. The sources needed these kinds of change, none of
 them a beta compiler change: casts on `int` constant expressions assigned to
