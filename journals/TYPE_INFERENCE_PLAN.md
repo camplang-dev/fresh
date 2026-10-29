@@ -1,9 +1,10 @@
 # Type inference — rulings and gap-closing plan
 
 Status: rulings recorded 2026-10-28 (section 6, with clarifications C1 to C5
-in 6.1); sections 3 to 5 are the accepted rules. Steps 1 and 2 are done (bugs
-BUG-416 to BUG-427 filed 2026-10-28; the sweep in step 2 waits for BUG-419's
-fix). The docs are updated last (step 10).
+in 6.1); sections 3 to 5 are the accepted rules. Steps 1 and 2 are done: bugs
+BUG-416 to BUG-427 were filed and fixed, and the sweep rebuilt beta with the
+fixed bootstrap on 2026-10-29. The sweep also found BUG-428 to BUG-431
+(table 7.1), which are not fixed yet. The docs are updated last (step 10).
 **The bootstrap is always fixed first**: each beta step starts only once the
 bootstrap bugs it lists are fixed, and every golden runs on the bootstrap first.
 Remove this file when every step below is done or recorded in its ticket.
@@ -414,12 +415,12 @@ that once for the whole plan.
 | Step | Work | Depends on |
 |---|---|---|
 | 1 | Owner rulings on section 6; revise sections 3 to 5 (done 2026-10-28) | — |
-| 2 | Bootstrap: file the bugs in 7.1 (done). Once B4 (BUG-419) is fixed, sweep: rebuild beta and std with the fixed bootstrap and add any casts that the tightened table (3.2) now needs | 1 |
+| 2 | Bootstrap: file the bugs in 7.1 (done). Sweep (done 2026-10-29): beta rebuilt with the fixed bootstrap; the casts, literal suffixes and renames it needed are in the beta sources; std needed none from beta | 1 |
 | 3 | Beta: literal types and suffixes (3.1); absorbs ticket 4d5f | 2 (B1, B2, B3, B12) |
 | 4 | Beta: implicit numeric table (3.2) | 2 (B4, sweep) |
 | 5 | Beta: expected-type plumbing in the body binder, so a target reaches conditional arms, array elements and initializer lists (4.2). This is the structural change behind steps 6 and 7; ticket 5fd2 recorded its absence | 3, 4 |
 | 6 | Beta: enum member target typing (5.2) | 5, 2 (B11) |
-| 7 | Beta: best common type for untargeted conditionals and array literals (4.1), nested literals as `E*`, the lifetime match | 5, 2 (B5, B10) |
+| 7 | Beta: best common type for untargeted conditionals and array literals (4.1), operator operands in either order, nested literals as `E*`, the lifetime match | 5, 2 (B5, B10, B14, B15) |
 | 8 | Beta: generic inference with bounds and the best common type, located diagnostics, `const T*`, the silent `string` to `const T[]` acceptance (4.3) | 7, 2 (B6, B9) |
 | 9 | Beta: `auto` diagnostics, `catch auto`, and rejecting modifiers on `auto` (5.1) | 7, 2 (B7) |
 | 10 | Docs (dev), last: semantics 03 adds "Implicit Numeric Conversions" (3.2); semantics 14 adds "Numeric Literal Types" (3.1, folding in Integer Literal Target Ranges), "Best Common Type" (4.1, 4.2), extends Local Type Inference (5.1) and generalises Enum Comparisons into "Enum Member Target Typing" (5.2); semantics 04 Common Type Inference points at Best Common Type and keeps the `dependent const` refinement; semantics 06 adds "Type Argument Inference" (4.3); language 04 and 18 gain the suffix table; language 11 and 13 get short examples | 2 to 9 |
@@ -447,6 +448,25 @@ filled in when it is filed. Wording follows the owner rulings in section 6.
 | B10 | A conditional, array literal or generic inference accepts pointer candidates with different lifetimes (`scoped` with `escaped`) | ruling L | BUG-425 |
 | B11 | An enum member named by the target type wins over a same-named local, parameter or function | Q17 | BUG-426 |
 | B12 | A floating literal is accepted for an integer target and truncated (`int h = 1.5;`, `take(6.5)`, `return 2.75;`) | 3.1, C5 | BUG-427 |
+| B13 | Found by the sweep: a static field is visible by its bare name outside its type, so it hides a target-typed enum member (`case INVALID` met `TimeSpan.INVALID`) | Q17 | BUG-428 |
+| B14 | Found by the sweep: an unsuffixed literal on the left of arithmetic with a `uint` operand is typed `int` (`4 + u`) while `u + 4` is `uint`; the value changes sign silently | 4.1 | BUG-429 |
+| B15 | Found by the sweep: a `byte`, `ushort` or `short` left operand with a `uint` right operand is typed `int` (`b * u`), `short` with `uint` is accepted | 4.1 | BUG-430 |
+| B16 | Found by the sweep, outside the inference rules: `out default` is accepted as an argument and emits invalid C; the documented discard is `_` | language 06 | BUG-431 |
+
+Sweep notes, 2026-10-29. The sources needed these kinds of change, none of
+them a beta compiler change: casts on `int` constant expressions assigned to
+`uint`, `nuint` or `ulong` (`(nuint)(1024 * 1024)`); `u` suffixes for shifts and
+conditionals feeding `uint` (`1u << n`, `c ? 1u : 0u`); literal-last operand
+order where BUG-429 or BUG-430 applies; renamed inner locals that shadowed an
+outer local or parameter (the BUG-415 rule); qualified enum members where
+BUG-428 hides them; `out _` for `out default` (BUG-431); and dropping a
+`(unscoped(this))` cast on an escaped-class pointer stored in a field, which the
+BUG-425 fix now rejects. Two questions for the owner come out of it: whether a
+configuration flag named like an enum member (`X64`) should win over the target
+enum member (it does since the BUG-426 fix; the source now qualifies it), and
+whether that `unscoped` cast rejection is intended. The legacy Waystone modules
+(`wstn-wirs`, `wstn-c99`, `wstn-aot` and the tools that reference them) already
+failed on lifetime errors before these fixes and were left alone.
 
 Probed and *not* bugs, 2026-10-28: `[[1, 2], [3]]` is already `int*[]` in the
 bootstrap (`typenameof` prints `IntArray` for it; length and indexing are
