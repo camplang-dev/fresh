@@ -6,11 +6,13 @@ BUG-416 to BUG-427 were filed and fixed, and the sweep rebuilt beta with the
 fixed bootstrap on 2026-10-29. The sweep also found BUG-428 to BUG-431
 (table 7.1), and later BUG-432 to BUG-437; all of BUG-416 to BUG-437 are fixed in
 the bootstrap (release build of 2026-10-29 15:13), and the sweep workarounds that
-they made redundant are reverted in beta. Steps 3 and 4 (literals and suffixes, the
-implicit numeric table) are done: beta implements them and goldens 03-1-25 to
-03-1-27, 10-1-17 and 10-1-18 pass, equal to the bootstrap. The rulings of
+they made redundant are reverted in beta. Steps 3, 4 and 5 (literals and suffixes, the
+implicit numeric table, target typing and constant folding) are done: beta implements
+them and goldens 03-1-25 to 03-1-28, 04-1-39, 10-1-17 and 10-1-18 pass, equal to the
+bootstrap; the golden rows for literal-shaped targets and folding errors (03-1-32 and
+03-1-33) wait for the owner's approval. The rulings of
 2026-10-29 (6.2) added literal-shaped expressions and constant folding (3.3) and
-bugs BUG-433 to BUG-435. Steps 5 to 9 are no longer blocked on a bootstrap bug;
+bugs BUG-433 to BUG-435. Steps 6 to 9 are no longer blocked on a bootstrap bug;
 one new bootstrap bug, BUG-438 (a `const` unsigned operand narrower than the other
 operand), is filed and has one beta workaround (B23). The docs are updated last (step 10), and must cover 3.3 in full.
 **The bootstrap is always fixed first**: each beta step starts only once the
@@ -550,7 +552,7 @@ that once for the whole plan.
 | 2 | Bootstrap: file the bugs in 7.1 (done). Sweep (done 2026-10-29): beta rebuilt with the fixed bootstrap; the casts, literal suffixes and renames it needed are in the beta sources; std needed none from beta | 1 |
 | 3 | Beta: literal types and suffixes (3.1); absorbs ticket 4d5f (done 2026-10-29: goldens 03-1-25 to 03-1-27) | 2 (B1, B2, B3, B12) |
 | 4 | Beta: implicit numeric table (3.2) (done 2026-10-29: goldens 10-1-17 and 10-1-18). Beta follows the ruled table for all 256 pairs; the table is the one `semanticPrimitiveConvertsImplicitly` function, and arithmetic operand typing keeps its old width rule until step 7. A range expression and a `^n` are `nuint` values whatever integer their bounds are, so the language converts them and the table does not apply; property resolution gains the integer-adaptation retry that calls have | 2 (B4, B21, B22, sweep) |
-| 5 | Beta: expected-type plumbing in the body binder, so a target reaches conditional arms, array elements and initializer lists (4.2). This is the structural change behind steps 6 and 7; ticket 5fd2 recorded its absence. Also literal-shaped expressions for targets, constant folding in natural types with its overflow and shift errors, and named constants as `(T)value` (3.3) | 3, 4, 2 (B19, B20) |
+| 5 | Beta: expected-type plumbing in the body binder, so a target reaches conditional arms, array elements and initializer lists (4.2). This is the structural change behind steps 6 and 7; ticket 5fd2 recorded its absence. Also literal-shaped expressions for targets, constant folding in natural types with its overflow and shift errors, and named constants as `(T)value` (3.3) (done 2026-10-29: goldens 03-1-28 and 04-1-39). See 7.2 for how it is built | 3, 4, 2 (B19, B20) |
 | 6 | Beta: enum member target typing (5.2) | 5, 2 (B11) |
 | 7 | Beta: best common type for untargeted conditionals and array literals (4.1), operator operands in either order, literal-shaped operands (3.3), nested literals as `E*`, the lifetime match | 5, 2 (B5, B10, B14, B15, B19) |
 | 8 | Beta: generic inference with bounds and the best common type, located diagnostics, `const T*`, the silent `string` to `const T[]` acceptance (4.3) | 7, 2 (B6, B9) |
@@ -634,6 +636,38 @@ garbage value in an early probe came from an uninitialised field); `const auto`
 is rejected as "Unknown type 'auto'"; and the extra errors after a failed
 `auto` initializer are ordinary cascades.
 
+### 7.2 What step 5 built
+
+- **Folding.** `camp_constant_fold.camp` folds a constant expression from the syntax tree
+  in its natural type: unsuffixed literals (`int`, or `long` beyond `int`), signs and `~`,
+  parentheses, binary operators by precedence, casts to `int`, `uint`, `long` and `ulong`,
+  and named constants (typed `T`, as `(T)value`). `uint` and `ulong` wrap, as C does;
+  `int` and `long` overflow, a shift count outside the left operand's width, and
+  `INT_MIN / -1` are errors at the operator, once per operation (an operation that failed
+  gives no value, so nothing follows from it). A division or remainder by zero is not
+  folded and not reported, as in the bootstrap. A character, a narrow cast and a floating
+  value are not folded.
+- **Literal-shaped.** Only a value built from unsuffixed literals counts; it converts to an
+  integer type that holds its value and to `float` and `double`, and a value outside the
+  type is `INTEGER_CONSTANT_OUT_OF_RANGE`, at the operator that ends the evaluation. A
+  floating one converts to `float` and `double` only. Lowering emits the expression as
+  written and converts the value at the target.
+- **Position.** A conversion that fails for a binary expression is reported at its last
+  operator in precedence order (the bootstrap's position), a parenthesized one at the
+  parenthesis, a conditional at the failing arm.
+- **Targets.** A conditional converts each arm to a numeric target and has that type
+  (parentheses around it are transparent); an array literal assigned to an array is
+  checked element by element, as it is in a declaration; an array literal for `T*[]`
+  converts each nested literal to `T*` as the storage of its elements (lowered like a string
+  literal). The old rule that all literals of an array agree now applies only to an array
+  literal that no target reached (`auto`), until step 7 replaces it.
+- **Found, not fixed.** `1 + 2u` is `int` in beta (arithmetic operand typing is step 7's);
+  `auto a = [1, 2.5]` is an error in beta and `double[]` in the bootstrap (step 7); a
+  conditional followed by `, next` in an argument list, array literal or brace initializer
+  reads `, next` as part of its false arm in both compilers, so it needs parentheses; where a
+  bool operand is rejected beta reports a conversion error beside the operator error, the
+  bootstrap one error.
+
 ## 8. Golden coverage
 
 Proposed IDs are the next free or reusable ones; names are provisional.
@@ -645,8 +679,8 @@ Proposed IDs are the next free or reusable ones; names are provisional.
 | 03-1-27-literalSuffixRejections | E | above `long.MAX` (unsuffixed and `l`), above `ulong.MAX` (`u` and `ul`), `byte b = 5u`, `int i = 5l`, `float f = 1.5d`, `-5u`, floating literals for integer targets (`int h = 1.5;`, argument, return). Malformed or misplaced suffixes (`5uu`, `1.5u`, `5lul`) join once BUG-432 is fixed; `byte b = 'A'` belongs to 10-1-18 (step 4), because the table decides it | 3 |
 | 10-1-17-implicitNumericConversions | O | every allowed pair in 3.2, values preserved, as a count of kept values per source type. Added 2026-10-29, equal on both compilers, `uchar` to `int` and `nint` included now that BUG-436 is fixed | 4 |
 | 10-1-18-implicitNumericRejections | E | every rejected pair: narrowing, sign changes, `double` to `float`, integer to character, `char` to `byte`, `wchar` to `short`, and the `achar` pairs with `char`, `wchar` and `uchar`. Added 2026-10-29: 151 declarations, same positions on both compilers | 4 |
-| 03-1-28-conditionalTargetTyping | O | `long r = c ? i : l`, `float f = c ? 1 : 2.5`, arm conversion for arguments and returns | 5 |
-| 04-1-39-arrayLiteralTargetTyping | O | `float[] f = [1, 2.5]`, `long[]` from mixed literals, a targeted `int*[]` of nested literals | 5 |
+| 03-1-28-conditionalTargetTyping | O | `long r = c ? i : l`, `float f = c ? 1 : 2.5`, arm conversion for arguments and returns. Added 2026-10-29, equal on both compilers: 28 values through a declaration, assignment, compound assignment, result, argument, struct field and array element | 5 |
+| 04-1-39-arrayLiteralTargetTyping | O | `float[] f = [1, 2.5]`, `long[]` from mixed literals, a targeted `int*[]` of nested literals. Added 2026-10-29, equal on both compilers: 11 values | 5 |
 | 03-1-32-literalShapedTargets | O | proposed 2026-10-29, not yet approved: the valid rows of the 3.3 table for every target kind, operands in both orders, `inline uint` from a product, folded `double` constants rounded once to `float` | 5, 7 |
 | 03-1-33-constantFoldingRejections | E | proposed 2026-10-29, not yet approved: the error rows of 3.3 (arm out of range, overflow, oversized shift, run-time sum of literal conditionals, suffixed arms for `byte`, `int` named constant to `nuint`) at their positions | 5, 7 |
 | 03-3-05-targetTypedEnumLookup | O | the placeholder: every context in 5.2, including ties broken by the target, overload selection, an enum candidate in an untargeted `?:`, and a local named like a member | 6 |

@@ -19,6 +19,9 @@ internal struct SemanticBodyBindState
 	bool resourceFailed;
 	/// The within policy of the source file: 0 is not yet read, 1 implicit and 2 explicit.
 	byte withinPolicy;
+	/// Start offsets of array literals that were checked against a target type.
+	fixed uint[64] targetedArrays;
+	uint targetedArrayCount;
 }
 
 /// Binds one requested body and only the callable bodies it directly depends on.
@@ -114,6 +117,7 @@ SemanticBodyBindResult bindSemanticBodyCore(
 	inferSemanticOutAutoLocals(&state);
 	inferSemanticForeachAutoLocals(&state);
 	bindSemanticBodyNodes(&state);
+	validateSemanticUntargetedArrays(&state);
 	validateSemanticShadowCleanup(&state);
 	bindSemanticLifetimes(&state);
 	if (bodyNode.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY
@@ -410,8 +414,6 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 			validateSemanticStringLiteral(state, node);
 			validateSemanticNumericLiteral(state, node);
 		}
-		else if (node.kind == SyntaxNodeKind.ARRAY_EXPRESSION)
-			validateSemanticArrayElements(state, node);
 		else if (node.kind == SyntaxNodeKind.INITIALIZER_LIST)
 			validateSemanticInitializerShape(state, node);
 		else if (node.kind == SyntaxNodeKind.UNARY_EXPRESSION
@@ -1041,6 +1043,32 @@ void validateSemanticStringLiteral(
 			literal.span);
 }
 
+/// Records that the array literal [array] is checked element by element against a target type,
+/// so its elements do not have to agree with each other (plan 4.2).
+void bodyMarkTargetedArray(SemanticBodyBindState* state, SyntaxNodeDescriptor array)
+{
+	if (state.targetedArrayCount < state.targetedArrays.length)
+		state.targetedArrays[state.targetedArrayCount++] = array.span.start;
+}
+
+/// Checks the array literals that no target type reached, once every target has been applied.
+void validateSemanticUntargetedArrays(SemanticBodyBindState* state)
+{
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node) || node.kind != SyntaxNodeKind.ARRAY_EXPRESSION
+			|| !bodySpanContains(state.body.span, node.span))
+			continue;
+		bool targeted = false;
+		for (uint marked = 0; marked < state.targetedArrayCount; marked++)
+			if (state.targetedArrays[marked] == node.span.start)
+				targeted = true;
+		if (!targeted)
+			validateSemanticArrayElements(state, node);
+	}
+}
+
 void validateSemanticArrayElements(
 	SemanticBodyBindState* state,
 	SyntaxNodeDescriptor array)
@@ -1646,12 +1674,21 @@ void validateSemanticInitializerValue(
 			initializer.span);
 		return;
 	}
+	// Parentheses around a conditional leave its arms converting to the target on their own.
+	while (initializer.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION
+		&& expressionFirstChildExpression(state.tree, initializer).kind
+			== SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+		initializer = expressionFirstChildExpression(state.tree, initializer);
 	if (validateSemanticConditionalArms(state, initializer, destination, callArgument,
 		constofExempt))
 		return;
+	if (initializer.kind == SyntaxNodeKind.ARRAY_EXPRESSION)
+		bodyMarkTargetedArray(state, initializer);
 	if (bodyFixedArrayLiteralHandled(state, initializer, destination))
 		return;
 	if (bodyNumericArrayLiteralHandled(state, initializer, destination, callArgument))
+		return;
+	if (bodyPointerArrayLiteralHandled(state, initializer, destination, callArgument))
 		return;
 	if (initializer.kind == SyntaxNodeKind.INITIALIZER_LIST)
 	{
@@ -1689,6 +1726,8 @@ void validateSemanticInitializerValue(
 			initializer.span);
 		return;
 	}
+	if (semanticFoldedConstantHandled(state, initializer, destination))
+		return;
 	if (!callArgument && bodyReportFixedArrayCopy(state, initializer, bound, destination))
 		return;
 	if (!callArgument && bodyReportFixedStructCopy(state, initializer, bound, destination))
@@ -1739,7 +1778,8 @@ void validateSemanticInitializerValue(
 		return;
 	bound.type = source;
 	if (!bodyValueCopyConverts(state, initializer, bound, destination))
-		reportBodyCopyFailure(state, initializer.span, bound, destination);
+		reportBodyCopyFailure(state, semanticFoldDiagnosticSpan(state, initializer), bound,
+			destination);
 }
 
 /// Checks each arm of a conditional expression against [destination] on its own, so
@@ -2156,6 +2196,14 @@ void validateSemanticAssignment(
 		reportBodyCallableReceiverMismatch(state, right.span, boundRight.type, assignmentType);
 		return;
 	}
+	// An array literal assigned to an array converts element by element, as it does to a local.
+	if (right.kind == SyntaxNodeKind.ARRAY_EXPRESSION && !assignmentType.isNone()
+		&& bodyDestinationIsArray(state, assignmentType)
+		&& !bodyAssignmentIsCompound(state, assignment))
+	{
+		validateSemanticInitializerValue(state, right, assignmentType);
+		return;
+	}
 	if (bodyFixedArrayLiteralHandled(state, right, assignmentType))
 		return;
 	if (bodyReportFixedArrayCopy(state, right, boundRight, assignmentType))
@@ -2168,6 +2216,8 @@ void validateSemanticAssignment(
 			right.span);
 		return;
 	}
+	if (!assignmentType.isNone() && semanticFoldedConstantHandled(state, right, assignmentType))
+		return;
 	if (!assignmentType.isNone()
 		&& validateSemanticConditionalArms(state, right, assignmentType))
 		return;
@@ -2178,7 +2228,8 @@ void validateSemanticAssignment(
 		return;
 	}
 	if (!bodyValueCopyConverts(state, right, boundRight, assignmentType))
-		reportBodyCopyFailure(state, right.span, boundRight, assignmentType);
+		reportBodyCopyFailure(state, semanticFoldDiagnosticSpan(state, right), boundRight,
+			assignmentType);
 }
 
 /// Reports whether [destination] is an ordinary or fixed-size array type.
@@ -2243,6 +2294,57 @@ bool bodyNumericArrayLiteralHandled(
 			continue;
 		validateSemanticInitializerValue(state, child.node, array.relatedType, default,
 			callArgument);
+	}
+	return true;
+}
+
+/// Checks an array literal written where an array of pointers is required: an element that is
+/// itself an array literal is the C-style storage of its own elements and converts to the
+/// pointer, each of its elements being checked against the pointee (plan 4.2). Any other element
+/// is checked against the pointer type. Returns whether [expression] is such a literal.
+bool bodyPointerArrayLiteralHandled(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination,
+	bool callArgument)
+{
+	if (expression.kind != SyntaxNodeKind.ARRAY_EXPRESSION || destination.isNone())
+		return false;
+	SemanticTypeDescriptor array = state.types.getType(destination);
+	if (array.getKind() != SemanticTypeKind.ARRAY || array.relatedType.isNone()
+		|| state.types.getType(array.relatedType).getKind() != SemanticTypeKind.POINTER)
+		return false;
+	SemanticTypeId pointee = state.types.getType(array.relatedType).relatedType;
+	SyntaxNodeDescriptor elements = bodyDescendantNode(state.tree, expression,
+		SyntaxNodeKind.EXPRESSION_LIST, 0);
+	if (elements.id == (SyntaxId)0)
+		return false;
+	for (uint index = 0; index < elements.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(elements.id, index, out child)
+			|| child.kind != SyntaxChildKind.NODE || !bodyIsExpressionKind(child.node.kind))
+			continue;
+		if (child.node.kind != SyntaxNodeKind.ARRAY_EXPRESSION)
+		{
+			validateSemanticInitializerValue(state, child.node, array.relatedType, default,
+				callArgument);
+			continue;
+		}
+		bodyMarkTargetedArray(state, child.node);
+		SyntaxNodeDescriptor inner = bodyDescendantNode(state.tree, child.node,
+			SyntaxNodeKind.EXPRESSION_LIST, 0);
+		for (uint innerIndex = 0; inner.id != (SyntaxId)0 && innerIndex < inner.childCount;
+			innerIndex++)
+		{
+			SyntaxChildDescriptor innerChild = default;
+			if (!state.tree.getChild(inner.id, innerIndex, out innerChild)
+				|| innerChild.kind != SyntaxChildKind.NODE
+				|| !bodyIsExpressionKind(innerChild.node.kind))
+				continue;
+			validateSemanticInitializerValue(state, innerChild.node, pointee, default,
+				callArgument);
+		}
 	}
 	return true;
 }
@@ -2418,6 +2520,9 @@ void validateSemanticBinaryOperands(
 		partCount++;
 	uint operatorIndex = 0;
 	validateSemanticBinaryTree(state, expression, partCount, &operatorIndex, 1);
+	// Constant operations that overflow their type, and constant shifts that are too wide, are
+	// reported here, at their operators.
+	semanticFoldBodyExpression(state, expression, true);
 }
 
 /// Validates the operators of [expression] from [operatorIndex] on that bind at least as tightly
@@ -2666,6 +2771,8 @@ void validateSemanticUnaryOperand(
 	SyntaxNodeDescriptor operand = expressionLastChildExpression(state.tree, unary);
 	if (operand.id == (SyntaxId)0)
 		return;
+	if (!logicalNot)
+		semanticFoldBodyExpression(state, unary, true);
 	SemanticTypeId type = describeSemanticExpression(state.types, state.signatures,
 		state.symbols, state.tree, operand, state.locals[..state.localCount],
 		state.signature, state.target, state.constants).type;
@@ -4245,6 +4352,8 @@ void validateSemanticResultConversion(
 			expression.span);
 		return;
 	}
+	if (semanticFoldedConstantHandled(state, expression, destination))
+		return;
 	if (bodyExtensionReferenceRequiresContext(state.signatures, bound)
 		&& !bodyExtensionReferenceCanTarget(state.types, state.signatures, bound,
 			destination))
@@ -4262,7 +4371,8 @@ void validateSemanticResultConversion(
 	if (bodyReportFixedStructCopy(state, expression, bound, destination))
 		return;
 	if (!bodyValueCopyConverts(state, expression, bound, destination))
-		reportBodyCopyFailure(state, expression.span, bound, destination);
+		reportBodyCopyFailure(state, semanticFoldDiagnosticSpan(state, expression), bound,
+			destination);
 }
 
 void validateSemanticBooleanCondition(

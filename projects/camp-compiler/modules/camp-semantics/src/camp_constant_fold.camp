@@ -1,0 +1,586 @@
+namespace Camp;
+
+/// A compile-time number found while folding a body expression (plan 3.3).
+internal struct SemanticFoldedValue
+{
+	/// An integer constant whose [value] is known.
+	bool known;
+	/// Built only from unsuffixed literals and operators, so it converts by its value.
+	bool shaped;
+	/// A floating constant; its value is not tracked.
+	bool floating;
+	/// An operation in the expression overflowed or shifted too far, and was reported.
+	bool failed;
+	/// The type the value is computed in: `int`, `uint`, `long` or `ulong`.
+	SemanticPrimitiveKind type;
+	/// The value as a signed 64-bit number. An unsigned type keeps its bits.
+	long value;
+}
+
+/// Folds [expression] as far as it is a constant expression. With [report] set, an operation
+/// that overflows its type, or a shift whose count is out of range, is reported at its operator.
+/// @remarks Operands fold silently, because a nested operation reports from its own node.
+internal SemanticFoldedValue semanticFoldBodyExpression(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	bool report)
+{
+	if (expression.id == (SyntaxId)0)
+		return default;
+	if (expression.kind == SyntaxNodeKind.LITERAL_EXPRESSION)
+		return foldLiteral(state, expression, false);
+	if (expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		return semanticFoldBodyExpression(state,
+			expressionFirstChildExpression(state.tree, expression), report);
+	if (expression.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+		return foldUnary(state, expression, report);
+	if (expression.kind == SyntaxNodeKind.CAST_EXPRESSION)
+		return foldCast(state, expression);
+	if (expression.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION
+		|| expression.kind == SyntaxNodeKind.POSTFIX_EXPRESSION)
+		return foldNamedConstant(state, expression);
+	if (expression.kind != SyntaxNodeKind.BINARY_EXPRESSION)
+		return default;
+	uint partCount = 0;
+	while (semanticExecutableBinaryPart(state.tree, expression, partCount).id != (SyntaxId)0)
+		partCount++;
+	uint operatorIndex = 0;
+	return foldBinaryTree(state, expression, partCount, &operatorIndex, 1, report);
+}
+
+/// Returns the span a conversion or range failure of [expression] is reported at: the operator
+/// that ends the evaluation of a binary expression, and the expression itself otherwise.
+internal TextSpan semanticFoldDiagnosticSpan(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression)
+{
+	if (expression.kind != SyntaxNodeKind.BINARY_EXPRESSION)
+		return expression.span;
+	uint rootIndex = 0;
+	uint rootPrecedence = 0;
+	for (uint index = 0; ; index++)
+	{
+		SyntaxNodeDescriptor part = semanticExecutableBinaryPart(state.tree, expression, index);
+		if (part.id == (SyntaxId)0)
+			break;
+		uint precedence = semanticExecutableOperatorPrecedence(
+			semanticExecutableOperator(state.tree, part));
+		if (index == 0 || precedence <= rootPrecedence)
+		{
+			rootIndex = index;
+			rootPrecedence = precedence;
+		}
+	}
+	SyntaxNodeDescriptor root = semanticExecutableBinaryPart(state.tree, expression, rootIndex);
+	return root.id == (SyntaxId)0 ? expression.span : foldOperatorSpan(state, root);
+}
+
+/// Reports whether the integer constant [folded] fits the primitive [destination].
+internal bool semanticFoldedValueFits(SemanticFoldedValue folded, SemanticPrimitiveKind destination)
+{
+	bool negative = folded.value < 0;
+	ulong magnitude = negative ? 0ul - (ulong)folded.value : (ulong)folded.value;
+	if (negative && !semanticSignedPrimitive(destination))
+		return false;
+	return semanticIntegerLiteralFits(destination, magnitude, negative);
+}
+
+TextSpan foldOperatorSpan(SemanticBodyBindState* state, SyntaxNodeDescriptor part)
+{
+	SyntaxNodeDescriptor operatorNode = bodyDirectNode(state.tree, part,
+		SyntaxNodeKind.BINARY_OPERATOR, 0);
+	return operatorNode.id == (SyntaxId)0 ? part.span : operatorNode.span;
+}
+
+bool foldFourBytes(SemanticPrimitiveKind type) =>
+	type == SemanticPrimitiveKind.INT || type == SemanticPrimitiveKind.UINT;
+
+bool foldSignedType(SemanticPrimitiveKind type) =>
+	type == SemanticPrimitiveKind.INT || type == SemanticPrimitiveKind.LONG;
+
+bool foldComputedType(SemanticPrimitiveKind type) =>
+	type == SemanticPrimitiveKind.INT || type == SemanticPrimitiveKind.UINT
+		|| type == SemanticPrimitiveKind.LONG || type == SemanticPrimitiveKind.ULONG;
+
+SemanticFoldedValue foldLiteral(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor literal,
+	bool negated)
+{
+	SemanticFoldedValue result = default;
+	fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] text = default;
+	uint length = bodyFirstToken(state.tree, literal, text);
+	if (length == 0 || text[0] < '0' || text[0] > '9')
+		return result;
+	SemanticNumericLiteral parsed = semanticParseNumericLiteral(text[..length]);
+	if (parsed.suffix == SemanticNumericSuffix.INVALID)
+		return result;
+	if (parsed.floating)
+	{
+		result.floating = true;
+		result.shaped = parsed.suffix == SemanticNumericSuffix.NONE;
+		return result;
+	}
+	if (parsed.status != SemanticIntegerLiteralStatus.VALID
+		|| !semanticNumericLiteralInRange(parsed, negated))
+		return result;
+	if (negated && parsed.suffix != SemanticNumericSuffix.NONE
+		&& parsed.suffix != SemanticNumericSuffix.LONG)
+		return result;
+	result.known = true;
+	result.shaped = parsed.suffix == SemanticNumericSuffix.NONE;
+	result.type = semanticNumericLiteralPrimitive(parsed, negated);
+	result.value = negated ? (long)(0ul - parsed.magnitude) : (long)parsed.magnitude;
+	return result;
+}
+
+SemanticFoldedValue foldUnary(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	bool report)
+{
+	SemanticFoldedValue result = default;
+	bool negate = expressionHasUnaryPrefix(state.tree, expression, "-");
+	bool identity = expressionHasUnaryPrefix(state.tree, expression, "+");
+	bool complement = expressionHasUnaryPrefix(state.tree, expression, "~");
+	if (!negate && !identity && !complement)
+		return result;
+	SyntaxNodeDescriptor operand = expressionLastChildExpression(state.tree, expression);
+	// `-2147483648` is an `int` although `2147483648` alone is a `long`.
+	if (negate && operand.kind == SyntaxNodeKind.LITERAL_EXPRESSION)
+		return foldLiteral(state, operand, true);
+	SemanticFoldedValue inner = semanticFoldBodyExpression(state, operand, false);
+	if (inner.floating || inner.failed)
+		return inner;
+	if (!inner.known)
+		return result;
+	result = inner;
+	if (complement)
+	{
+		long inverted = ~inner.value;
+		result.value = foldFourBytes(inner.type) ? foldWrap(inner.type, inverted) : inverted;
+	}
+	else if (negate)
+	{
+		if (!foldSignedType(inner.type))
+			return default;
+		long minimum = inner.type == SemanticPrimitiveKind.INT
+			? (long)-2147483647 - 1 : (long)-9223372036854775807 - 1;
+		if (inner.value == minimum)
+		{
+			if (report)
+				reportBodyDiagnostic(state,
+					SemanticBodyDiagnosticCode.CONSTANT_OPERATION_OVERFLOW,
+					{ expression.span.start, 1 });
+			result.known = false;
+			result.failed = true;
+			return result;
+		}
+		result.value = -inner.value;
+	}
+	return result;
+}
+
+SemanticFoldedValue foldCast(SemanticBodyBindState* state, SyntaxNodeDescriptor expression)
+{
+	SemanticFoldedValue result = default;
+	SemanticTypeId type = expressionExplicitType(state.types, state.symbols, state.tree,
+		expression, state.signature, state.target);
+	if (type.isNone())
+		return result;
+	SemanticTypeCreateResult canonical = state.types.canonicalType(type, state.target);
+	if (!canonical.succeeded())
+		return result;
+	SemanticTypeDescriptor descriptor = state.types.getType(canonical.type);
+	if (descriptor.getKind() != SemanticTypeKind.PRIMITIVE
+		|| !foldComputedType(descriptor.getPrimitive()))
+		return result;
+	SemanticFoldedValue inner = semanticFoldBodyExpression(state,
+		expressionLastChildExpression(state.tree, expression), false);
+	if (inner.failed)
+	{
+		result.failed = true;
+		return result;
+	}
+	if (!inner.known)
+		return result;
+	result.known = true;
+	result.type = descriptor.getPrimitive();
+	result.value = foldWrap(result.type, inner.value);
+	return result;
+}
+
+SemanticFoldedValue foldNamedConstant(SemanticBodyBindState* state, SyntaxNodeDescriptor expression)
+{
+	SemanticFoldedValue result = default;
+	if (state.constants == null)
+		return result;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(state.types,
+		state.signatures, state.symbols, state.tree, expression,
+		state.locals[..state.localCount], state.signature, state.target, state.constants);
+	if (!bound.constant || (uint)bound.referencedSymbol == 0)
+		return result;
+	SemanticConstantDescriptor constant = state.constants.findConstantBySymbol(
+		bound.referencedSymbol);
+	if ((uint)constant.symbol == 0 || constant.kind != SemanticConstantKind.INTEGER)
+		return result;
+	SemanticTypeCreateResult canonical = state.types.canonicalType(constant.type, state.target);
+	if (!canonical.succeeded())
+		return result;
+	SemanticTypeDescriptor descriptor = state.types.getType(canonical.type);
+	if (descriptor.getKind() != SemanticTypeKind.PRIMITIVE
+		|| !foldComputedType(descriptor.getPrimitive()))
+		return result;
+	result.known = true;
+	result.type = descriptor.getPrimitive();
+	result.value = constant.integerValue;
+	return result;
+}
+
+/// Wraps [value] to the width of [type], keeping an `int` sign-extended and a `uint` unsigned.
+long foldWrap(SemanticPrimitiveKind type, long value)
+{
+	if (type == SemanticPrimitiveKind.INT)
+		return (long)(int)(uint)((ulong)value & 0xFFFFFFFFul);
+	if (type == SemanticPrimitiveKind.UINT)
+		return (long)((ulong)value & 0xFFFFFFFFul);
+	return value;
+}
+
+SemanticFoldedValue foldBinaryTree(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	uint partCount,
+	uint* operatorIndex,
+	uint minimumPrecedence,
+	bool report)
+{
+	SemanticFoldedValue left = semanticFoldBodyExpression(state,
+		semanticExecutableOperationOperand(state.tree, expression, *operatorIndex), false);
+	while (*operatorIndex < partCount)
+	{
+		SyntaxNodeDescriptor part = semanticExecutableBinaryPart(state.tree, expression,
+			*operatorIndex);
+		SemanticExecutableOperator operation = semanticExecutableOperator(state.tree, part);
+		uint precedence = semanticExecutableOperatorPrecedence(operation);
+		if (precedence < minimumPrecedence)
+			break;
+		(*operatorIndex)++;
+		SemanticFoldedValue right = foldBinaryTree(state, expression, partCount, operatorIndex,
+			precedence + 1, report);
+		left = foldOperation(state, part, operation, left, right, report);
+	}
+	return left;
+}
+
+/// Picks the type two integer constants are computed in, or none when they have no common type.
+SemanticPrimitiveKind foldCommonType(SemanticFoldedValue left, SemanticFoldedValue right)
+{
+	if (left.type == right.type)
+		return left.type;
+	// A literal-shaped value adapts to the other type when it fits, except that two of them
+	// widen by the implicit table first, as unsuffixed literals do.
+	if (left.shaped && right.shaped)
+	{
+		if (semanticPrimitiveConvertsImplicitly(left.type, right.type))
+			return right.type;
+		if (semanticPrimitiveConvertsImplicitly(right.type, left.type))
+			return left.type;
+	}
+	if (left.shaped && semanticFoldedValueFits(left, right.type))
+		return right.type;
+	if (right.shaped && semanticFoldedValueFits(right, left.type))
+		return left.type;
+	if (semanticPrimitiveConvertsImplicitly(left.type, right.type))
+		return right.type;
+	if (semanticPrimitiveConvertsImplicitly(right.type, left.type))
+		return left.type;
+	return SemanticPrimitiveKind.NONE;
+}
+
+SemanticFoldedValue foldOperation(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor part,
+	SemanticExecutableOperator operation,
+	SemanticFoldedValue left,
+	SemanticFoldedValue right,
+	bool report)
+{
+	SemanticFoldedValue result = default;
+	if (left.failed || right.failed)
+	{
+		result.failed = true;
+		return result;
+	}
+	bool arithmetic = operation == SemanticExecutableOperator.ADD
+		|| operation == SemanticExecutableOperator.SUBTRACT
+		|| operation == SemanticExecutableOperator.MULTIPLY
+		|| operation == SemanticExecutableOperator.DIVIDE;
+	if (left.floating || right.floating)
+	{
+		bool leftShaped = left.shaped && (left.floating || left.known);
+		bool rightShaped = right.shaped && (right.floating || right.known);
+		if (arithmetic && leftShaped && rightShaped)
+		{
+			result.floating = true;
+			result.shaped = true;
+		}
+		return result;
+	}
+	if (!left.known || !right.known)
+		return result;
+	TextSpan span = foldOperatorSpan(state, part);
+	if (operation == SemanticExecutableOperator.SHIFT_LEFT
+		|| operation == SemanticExecutableOperator.SHIFT_RIGHT)
+		return foldShift(state, span, operation, left, right, report);
+	bool remainder = operation == SemanticExecutableOperator.REMAINDER;
+	bool bitwise = operation == SemanticExecutableOperator.BITWISE_AND
+		|| operation == SemanticExecutableOperator.BITWISE_OR
+		|| operation == SemanticExecutableOperator.BITWISE_XOR;
+	if (!arithmetic && !remainder && !bitwise)
+		return result;
+	SemanticPrimitiveKind type = foldCommonType(left, right);
+	if (type == SemanticPrimitiveKind.NONE)
+		return result;
+	long a = left.value;
+	long b = right.value;
+	if ((operation == SemanticExecutableOperator.DIVIDE || remainder) && b == 0)
+		return result;
+	long computed = 0;
+	bool overflow = false;
+	if (bitwise)
+	{
+		if (operation == SemanticExecutableOperator.BITWISE_AND) computed = a & b;
+		else if (operation == SemanticExecutableOperator.BITWISE_OR) computed = a | b;
+		else computed = a ^ b;
+	}
+	else if (!foldSignedType(type))
+		computed = foldUnsigned(type, operation, a, b);
+	else if (type == SemanticPrimitiveKind.INT)
+	{
+		// Both operands are `int`, so the exact result fits a `long`.
+		if (operation == SemanticExecutableOperator.ADD) computed = a + b;
+		else if (operation == SemanticExecutableOperator.SUBTRACT) computed = a - b;
+		else if (operation == SemanticExecutableOperator.MULTIPLY) computed = a * b;
+		else if (operation == SemanticExecutableOperator.DIVIDE) computed = a / b;
+		else computed = b == -1 ? 0 : a % b;
+		overflow = computed < (long)-2147483647 - 1 || computed > 2147483647;
+	}
+	else
+		computed = foldLong(operation, a, b, out overflow);
+	if (overflow)
+	{
+		if (report)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CONSTANT_OPERATION_OVERFLOW,
+				span);
+		result.failed = true;
+		return result;
+	}
+	result.known = true;
+	result.shaped = left.shaped && right.shaped;
+	result.type = type;
+	result.value = computed;
+	return result;
+}
+
+/// Computes an operation on `uint` or `ulong` constants, which wrap as they do in C.
+long foldUnsigned(SemanticPrimitiveKind type, SemanticExecutableOperator operation, long a, long b)
+{
+	ulong x = (ulong)a;
+	ulong y = (ulong)b;
+	ulong computed = 0;
+	if (operation == SemanticExecutableOperator.ADD) computed = x + y;
+	else if (operation == SemanticExecutableOperator.SUBTRACT) computed = x - y;
+	else if (operation == SemanticExecutableOperator.MULTIPLY) computed = x * y;
+	else if (operation == SemanticExecutableOperator.DIVIDE) computed = x / y;
+	else computed = x % y;
+	return foldWrap(type, (long)computed);
+}
+
+/// Computes an operation on `long` constants and reports whether the exact result leaves `long`.
+long foldLong(SemanticExecutableOperator operation, long a, long b, out bool overflow)
+{
+	overflow = false;
+	long minimum = (long)-9223372036854775807 - 1;
+	if (operation == SemanticExecutableOperator.ADD)
+	{
+		long sum = (long)((ulong)a + (ulong)b);
+		overflow = ((a ^ sum) & (b ^ sum)) < 0;
+		return sum;
+	}
+	if (operation == SemanticExecutableOperator.SUBTRACT)
+	{
+		long difference = (long)((ulong)a - (ulong)b);
+		overflow = ((a ^ b) & (a ^ difference)) < 0;
+		return difference;
+	}
+	if (operation == SemanticExecutableOperator.MULTIPLY)
+	{
+		if (a == 0 || b == 0)
+			return 0;
+		bool negative = (a < 0) != (b < 0);
+		ulong magnitudeA = a < 0 ? 0ul - (ulong)a : (ulong)a;
+		ulong magnitudeB = b < 0 ? 0ul - (ulong)b : (ulong)b;
+		if (magnitudeA > 18446744073709551615ul / magnitudeB)
+		{
+			overflow = true;
+			return 0;
+		}
+		ulong product = magnitudeA * magnitudeB;
+		overflow = negative ? product > 9223372036854775808ul : product > 9223372036854775807ul;
+		return negative ? (long)(0ul - product) : (long)product;
+	}
+	if (operation == SemanticExecutableOperator.DIVIDE)
+	{
+		overflow = a == minimum && b == -1;
+		return overflow ? 0 : a / b;
+	}
+	return b == -1 ? 0 : a % b;
+}
+
+SemanticFoldedValue foldShift(
+	SemanticBodyBindState* state,
+	TextSpan span,
+	SemanticExecutableOperator operation,
+	SemanticFoldedValue left,
+	SemanticFoldedValue right,
+	bool report)
+{
+	SemanticFoldedValue result = default;
+	uint width = foldFourBytes(left.type) ? 32 : 64;
+	if (right.value < 0 || right.value >= (long)width)
+	{
+		if (report)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CONSTANT_SHIFT_COUNT_INVALID,
+				span);
+		result.failed = true;
+		return result;
+	}
+	int count = (int)right.value;
+	long computed = 0;
+	if (operation == SemanticExecutableOperator.SHIFT_RIGHT)
+		computed = foldSignedType(left.type) ? left.value >> count
+			: (long)((ulong)left.value >> count);
+	else if (foldSignedType(left.type))
+	{
+		// A signed shift left is the product with a power of two, and overflows with it.
+		bool overflow = false;
+		long minimum = (long)-9223372036854775807 - 1;
+		if (count == 63)
+		{
+			overflow = left.value != 0 && left.value != -1;
+			computed = left.value == 0 ? 0 : minimum;
+		}
+		else
+			computed = foldLong(SemanticExecutableOperator.MULTIPLY, left.value,
+				(long)1 << count, out overflow);
+		if (left.type == SemanticPrimitiveKind.INT)
+			overflow = computed < (long)-2147483647 - 1 || computed > 2147483647;
+		if (overflow)
+		{
+			if (report)
+				reportBodyDiagnostic(state,
+					SemanticBodyDiagnosticCode.CONSTANT_OPERATION_OVERFLOW, span);
+			result.failed = true;
+			return result;
+		}
+	}
+	else
+		computed = foldWrap(left.type, (long)((ulong)left.value << count));
+	result.known = true;
+	result.shaped = left.shaped && right.shaped;
+	result.type = left.type;
+	result.value = computed;
+	return result;
+}
+
+/// Checks the literal-shaped constant [expression] against the primitive [destination] by its
+/// value, as a literal is checked (plan 3.3). Returns whether it settled the expression: it was
+/// accepted, or it was reported out of range, or an operation in it was already reported.
+internal bool semanticFoldedConstantHandled(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination)
+{
+	if (expression.kind != SyntaxNodeKind.BINARY_EXPRESSION
+		&& expression.kind != SyntaxNodeKind.UNARY_EXPRESSION
+		&& expression.kind != SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		return false;
+	// A minus sign on a literal is checked with the literal.
+	if (expression.kind == SyntaxNodeKind.UNARY_EXPRESSION
+		&& expressionLastChildExpression(state.tree, expression).kind
+			== SyntaxNodeKind.LITERAL_EXPRESSION)
+		return false;
+	SemanticFoldedValue folded = semanticFoldBodyExpression(state, expression, false);
+	if (folded.failed)
+		return true;
+	if (!folded.shaped || (!folded.known && !folded.floating))
+		return false;
+	SemanticTypeCreateResult canonical = state.types.canonicalType(destination, state.target);
+	if (!canonical.succeeded())
+		return false;
+	SemanticTypeDescriptor type = state.types.getType(canonical.type);
+	if (type.getKind() == SemanticTypeKind.QUALIFIED)
+		type = state.types.getType(type.relatedType);
+	if (type.getKind() != SemanticTypeKind.PRIMITIVE)
+		return false;
+	SemanticPrimitiveKind primitive = type.getPrimitive();
+	if (semanticFloatingPrimitive(primitive))
+		return true;
+	// A floating constant does not convert to an integer, which the conversion rules report.
+	if (folded.floating || !semanticPrimitiveInteger(primitive)
+		|| semanticPrimitiveCharacter(primitive))
+		return false;
+	if (!semanticFoldedValueFits(folded, primitive))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INTEGER_CONSTANT_OUT_OF_RANGE,
+			semanticFoldDiagnosticSpan(state, expression));
+	return true;
+}
+
+/// Reports whether [expression] is literal-shaped by its syntax alone (plan 3.3): unsuffixed
+/// numeric literals joined by arithmetic, bitwise and shift operators, signs, `~` and parentheses.
+/// A conditional is not included, because each of its arms converts on its own.
+internal bool semanticExpressionIsLiteralShaped(SyntaxTree* tree, SyntaxNodeDescriptor expression)
+{
+	if (expression.id == (SyntaxId)0)
+		return false;
+	if (expression.kind == SyntaxNodeKind.LITERAL_EXPRESSION)
+	{
+		fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] text = default;
+		uint length = bodyFirstToken(tree, expression, text);
+		if (length == 0 || text[0] < '0' || text[0] > '9')
+			return false;
+		SemanticNumericLiteral parsed = semanticParseNumericLiteral(text[..length]);
+		return parsed.suffix == SemanticNumericSuffix.NONE
+			&& (parsed.floating || parsed.status == SemanticIntegerLiteralStatus.VALID);
+	}
+	if (expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		return semanticExpressionIsLiteralShaped(tree, expressionFirstChildExpression(tree, expression));
+	if (expression.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+		return (expressionHasUnaryPrefix(tree, expression, "-")
+				|| expressionHasUnaryPrefix(tree, expression, "+")
+				|| expressionHasUnaryPrefix(tree, expression, "~"))
+			&& semanticExpressionIsLiteralShaped(tree, expressionLastChildExpression(tree, expression));
+	if (expression.kind != SyntaxNodeKind.BINARY_EXPRESSION)
+		return false;
+	for (uint ordinal = 0; ; ordinal++)
+	{
+		SyntaxNodeDescriptor operand = semanticExecutableOperationOperand(tree, expression, ordinal);
+		if (operand.id == (SyntaxId)0)
+			break;
+		if (!semanticExpressionIsLiteralShaped(tree, operand))
+			return false;
+	}
+	for (uint ordinal = 0; ; ordinal++)
+	{
+		SyntaxNodeDescriptor part = semanticExecutableBinaryPart(tree, expression, ordinal);
+		if (part.id == (SyntaxId)0)
+			break;
+		SemanticExecutableOperator operation = semanticExecutableOperator(tree, part);
+		if (semanticExecutableIsComparison(operation)
+			|| operation == SemanticExecutableOperator.LOGICAL_AND
+			|| operation == SemanticExecutableOperator.LOGICAL_OR)
+			return false;
+	}
+	return true;
+}
