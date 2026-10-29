@@ -1,0 +1,463 @@
+# Type inference — rulings and gap-closing plan
+
+Status: rulings recorded 2026-10-28 (section 6, with clarifications C1 to C3
+in 6.1); sections 3 to 5 are the accepted rules. Step 1 is done;
+step 2 (bootstrap bugs) is next. The docs are updated last (step 10).
+**The bootstrap is always fixed first**: each beta step starts only once the
+bootstrap bugs it lists are fixed, and every golden runs on the bootstrap first.
+Remove this file when every step below is done or recorded in its ticket.
+
+Scope: numeric literal typing, implicit numeric conversions, the best common
+type (BCT) algorithm, generic type argument inference, `auto`, and target-typed
+enum members. Lambdas stay deferred (21-1-xx) but must reuse BCT for their
+inferred result once they land.
+
+## 1. What the docs say today
+
+| Topic | Where | Content |
+|---|---|---|
+| `auto` diagnostics | semantics 14, Local Type Inference | CAMP3202 at the initializer, or at `auto` with no initializer; parentheses do not make `null` inferable; void initializers and untargeted `{…}` are diagnosed; no `stackalloc` inference |
+| Integer literal targets | semantics 14, Integer Literal Target Ranges | an integer literal must fit its target, suffixes included; nothing on the untargeted type of a literal or what a suffix means |
+| Character literals | semantics 14, Character Literals | narrowest of `char`, `wchar`, `uchar`; a target may widen |
+| Common type | semantics 04, Common Type Inference | one rule: untargeted `dependent const` with `const` joins to ordinary `const` |
+| Implicit numeric conversions | none | semantics 03 lists conversion *levels* but has no numeric table |
+| Generic inference | semantics 06, language 13 | only side rules (witness constructions fix arguments; callable newtypes infer through carrier slots); no algorithm |
+| Enum members | language 11; semantics 14, Enum Comparisons | `FileKind kind = REGULAR;` and `describeFile(DIRECTORY)` work; qualify when no target is known; qualification breaks ties; comparisons are target-typed from either side |
+
+## 2. Where the compilers stand
+
+Probes are in `beta/tmp/p82/` (`auto*.txt`, `gen.txt`, `enum*.txt`,
+`conv.txt`, `cbt/`). Bootstrap is the release build `dev/bin/campc`.
+
+### 2.1 Literals
+
+| Source | Bootstrap | Beta |
+|---|---|---|
+| `auto a = 2147483648;` | `int`, value `-2147483648` (truncated) | error |
+| `auto a = 5000000000;` | `int`, value `705032704` (truncated) | `long` |
+| `1 + 5000000000` | `int` arithmetic, truncated | `long` |
+| `auto a = 5u;` / `5L` / `5UL` | `int` (suffix ignored) | parse error (ticket 4d5f) |
+| `uint u = 4294967295u;` / `long l = 5000000000L;` | `uint` / `long` (suffix honoured with a target) | parse error |
+| `auto a = 1.5f;` | `double` (suffix ignored) | parse error |
+| `byte b = 'A';` | rejected | accepted |
+
+### 2.2 Implicit numeric conversions (`T t = s;` for every pair)
+
+Neither compiler follows a widening-only rule, and they disagree with each
+other. Highlights (full matrix: `beta/tmp/p82/conv.out`, lines 9 to 22 =
+`sbyte byte short ushort int uint long ulong nint nuint float double char wchar`):
+
+| From | Bootstrap allows, beyond pure widening | Beta allows, beyond pure widening | Beta rejects that bootstrap allows |
+|---|---|---|---|
+| `sbyte` | `byte`, `ushort`, `uint`, `ulong`, `char`, `wchar` | `ushort`, `uint`, `ulong`, `wchar` | `byte`, `char` |
+| `byte` | `sbyte`, `char` | `wchar` | `sbyte`, `char` |
+| `short` | `ushort`, `char`, `wchar` | — | `ushort`, `char`, `wchar` |
+| `ushort` | `short`, `char`, `wchar` | — | `short`, `char`, `wchar` |
+| `int` / `uint` | `uint` / `int` | — | the same-width sign change |
+| `long` / `ulong` | `ulong` / `long` | — | the same-width sign change |
+| `nint` / `nuint` | `long`, `ulong`, each other | — | `long`, `ulong`, each other |
+| `double` | `wchar` (bug) | — | — |
+| `wchar` | `short`, `ushort` | — | `short`, `ushort` |
+
+Both allow every integer to `float` and `double`, `float` to `double`, `int` to
+`nint` and `nuint` (signed to unsigned in the second case), and `char` to
+`short` and wider. Neither allows `int` or wider to a character type; the
+narrower integers convert to `char`/`wchar` in the bootstrap and to `wchar` in
+beta.
+
+### 2.3 Joins (conditional, array literal, generic arguments)
+
+The bootstrap's joins depend on operand order, so there is no existing rule
+to adopt:
+
+| Expression | Bootstrap | Beta |
+|---|---|---|
+| `c ? 1 : 2.5`, `[1, 2.5]` | `double`, `double[]` | error |
+| `c ? i : l` (int, long) | `long` | error (first arm wins) |
+| `c ? u : 0` / `c ? 0 : u` (uint) | `int` / `uint` | error |
+| `c ? u : i` / `c ? i : u` | `int` / `uint` | error |
+| `[u, 2]` / `[2, u]` | `int[]` / `uint[]` | error |
+| `c ? derived : base` (either order) | `Base*` | error |
+| `c ? a : b` (sibling classes) | error | error |
+| `c ? p : cp` (`int*`, `const int*`) | `const int*` | error |
+| `two(l, i)` / `two(i, l)` | `long` / error at `l` | error / error |
+| `two(l, 2)` / `two(2, l)` | `long` / error at `l` | unlocated error |
+| `long r = c ? i : l;` | ok | "WIR emission failed" |
+| `float[] f = [1, 2.5];` | ok | error |
+| `[[1, 2], [3]]` (ruled `int*[]`) | `typenameof` prints `IntArray`; the step 2 probe checks whether the type is wrong or only its name | `int[][]` (wrong) |
+
+### 2.4 Generic inference
+
+Both infer through `T`, `T*`, `T**`, `T[]`, `T*[]`, `T?`, `Box<T>*`, nested
+instances, method- and class-owned parameters, partial explicit arguments, named
+arguments and nested calls. Both reject inference from `null`, `default`, `{…}`,
+the result type, a fixed array to `T[]`, a plain function to a callable
+parameter, `Derived*` to `Base<T>*`, and an implementer to `Reader<T>*`.
+Differences:
+
+- beta has no conflict rule beyond exact equality (see 2.3);
+- `const T*` with an `int*` argument: bootstrap infers `int`, beta fails;
+- `const T[]` with a `string`: beta compiles it silently with no effect,
+  bootstrap rejects;
+- every beta inference failure is an unlocated "semantic analysis failed" at
+  column 1 (`GENERIC_INFERENCE_FAILED` has no body diagnostic); bootstrap reports
+  "type arguments … cannot be inferred" at the called name plus a conversion
+  error at the argument;
+- `tn(default)` infers a bogus `#TARGET` in the bootstrap and `tn(&(void*){1, 2})`
+  emits invalid C.
+
+### 2.5 `auto`
+
+Matching: literals, operators, member chains, pointers, `new`, deref, casts,
+`sizeof`/`length`, qualified enums, `foreach`/`for`/`out auto`, interpolation,
+function references, and the rejections of `auto a;`, `= null`, `= default`,
+`= {…}`, `new int[2][]` and the erased cast. Differences:
+
+| Source | Bootstrap | Beta |
+|---|---|---|
+| `auto a = voidCall();` | error at the call | accepted silently |
+| `auto a = (null);` | error at the initializer | error at `auto` |
+| `auto a = c ? null : null;` / `auto a = [];` | error at the initializer / invalid C | "unsupported type for the lowering target", other positions |
+| `catch auto e` | accepted | unlocated failure |
+| `const auto x = 5;` | "Unknown type 'auto'" | accepted |
+| `auto f = c.get; f()` | prints garbage | correct |
+| failed operand (`$"x{n}"` with an int hole) | operand error plus "cannot be inferred" | operand error only |
+
+### 2.6 Enum members
+
+Beta resolves no unqualified member anywhere: 40 probes covering locals,
+assignment, arguments, returns, both sides of comparisons, `switch` labels,
+array literals, `{…}`, `?:`, defaults, `Kind?`, carriers, flags, named and
+constructor arguments all give `UNRESOLVED_NAME`. The bootstrap accepts all of
+them and uses the target to pick between enums that share a member name. Both
+reject `auto x = SAME`, `(Kind)DEVICE` and `int == DEVICE`. Golden 03-3-05 is
+a skip placeholder; no ticket tracks this.
+
+## 3. Rules — literals and conversions
+
+### 3.1 Numeric literal types
+
+An integer literal's natural type, used wherever no target type applies (`auto`,
+operands, best common type candidates, generic lower bounds):
+
+| Suffix | Natural type |
+|---|---|
+| none | `int` if the value fits `int`, else `long`; above `long.MAX` is an error that suggests `ul` (Q1) |
+| `u` | `uint` if the value fits `uint`, else `ulong`; above `ulong.MAX` is an error |
+| `l` | `long`; above `long.MAX` is an error |
+| `ul` | `ulong`; above `ulong.MAX` is an error |
+
+Suffixes are case-insensitive, and `lu` is the same as `ul` (Q3). Hexadecimal
+literals follow the same table as decimal ones, so `0xFFFFFFFF` is `long` (Q2).
+Unary `-` on a literal checks the signed value as a whole, as today:
+`-2147483648` is `int`, `-2147483649` is `long` and `-9223372036854775808` is
+`long`. Negating a `u` or `ul` literal (`-5u`) is an error (Q6).
+
+A floating literal (digits with a `.`) is `double`. Suffix `f` makes it `float`
+and `d` makes it `double`, and both may follow decimal digits with no `.`
+(`1f`, `2d`) (Q4). They never apply to hexadecimal literals, where `f` and `d`
+are digits (`0x1f` is an integer).
+
+Targets:
+
+- An **unsuffixed** integer literal stays target-typed, as semantics 14 already
+  says: it takes any integral target (and `float`/`double`) whose range holds the
+  value. An unsuffixed floating literal takes a `float` or `double` target.
+- A **suffixed** literal has a fixed type and converts only by the implicit
+  table (3.2), so `long l = 5u;` is valid and `byte b = 5u;`, `int i = 5l;` and
+  `float f = 1.5d;` are errors (Q5).
+- Integer literal targets of character types (`char c = 65;`) are not changed
+  by this plan.
+
+### 3.2 Implicit numeric conversions (C#-based)
+
+| From | Implicitly to |
+|---|---|
+| `sbyte` | `short`, `int`, `long`, `nint`, `float`, `double` |
+| `byte` | `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `nint`, `nuint`, `float`, `double` |
+| `short` | `int`, `long`, `nint`, `float`, `double` |
+| `ushort` | `int`, `uint`, `long`, `ulong`, `nint`, `nuint`, `float`, `double` |
+| `int` | `long`, `nint`, `float`, `double` |
+| `uint` | `long`, `ulong`, `nuint`, `float`, `double` |
+| `long`, `ulong` | `float`, `double` |
+| `nint` | `long`, `float`, `double` |
+| `nuint` | `ulong`, `float`, `double` |
+| `float` | `double` |
+| `double` | none |
+| `char` | `wchar`, `uchar`, `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `nint`, `nuint` |
+| `wchar` | `uchar`, `ushort`, `int`, `uint`, `long`, `ulong`, `nint`, `nuint` |
+| `uchar` | `int`, `uint`, `long`, `ulong`, `nint`, `nuint` |
+| `achar` | `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `nint`, `nuint` |
+
+Principles:
+
+- **Integers.** Signed to unsigned is never implicit, at any width (Q7). A sign
+  change at the same width is never implicit. Unsigned to a strictly wider
+  signed type is implicit.
+- **Floating point.** Every integer converts to `float` and `double`, accepting
+  precision loss as C# does (Q11).
+- **`nint`/`nuint`.** Treated as at least 32 and at most 64 bits, so the table
+  does not depend on the selected target (Q8). The upper bound is what makes
+  `nint` to `long` safe.
+- **Character types.** No integer converts implicitly to a character type
+  (Q9). A character type converts to every wider character type. It converts
+  to an integer type that holds its whole logical range (semantics 14: `char`
+  `0..0x7F`, `wchar` `0..0xFFFF`, `uchar` `0..0x10FFFF`) and is at least 16
+  bits wide. So `char` never converts to `byte` or `sbyte` (Q10), `wchar`
+  converts to `ushort` but not `short`, and `uchar` converts to `int`. `achar`
+  has the same integer rows as `char` and converts implicitly to no other
+  character type, nor they to it (C1).
+- **Everything else** needs a cast. Carriers convert in their conversion view,
+  as semantics 03 already says.
+
+## 4. Rules — best common type
+
+### 4.1 Algorithm
+
+Input: an ordered list of expressions — the arms of a conditional, the elements
+of an array literal, or the lower bounds collected for one type parameter (4.3).
+
+1. Bind each expression without a target. These are **target-only** and give no
+   candidate: `null`, `default`, `{…}`, `[]`, an unqualified enum member, and
+   (later) a lambda.
+2. The **candidates** are the distinct natural types of the other expressions.
+   Literals give their natural type (3.1). Camp has no nested arrays: an array
+   literal nested in an array literal is a pointer to C-style storage of its
+   own elements, so it gives `E*`, where `E` is its elements' best common type.
+3. A candidate **survives** if *every* expression in the list, target-only ones
+   included, converts implicitly to it. This is expression conversion, so
+   an unsuffixed literal converts to any candidate whose range holds it, `null`
+   to any pointer or optional, and an unqualified member to its enum.
+4. The result is the survivor to which every other survivor converts implicitly.
+   It is an error if there is no survivor.
+
+Diagnostics (Q14):
+
+- **No survivor.** Report at the first expression, in source order, that does
+  not convert to the widest candidate, naming both types. The widest candidate
+  is the one to which the most other candidates convert; a tie goes to the
+  earlier one. For example, `[1, 2L, true]` reports at `true` (`bool`, `long`),
+  and `c ? u : i` reports at `i` (`int`, `uint`).
+- **No candidates at all.** For example `c ? null : null` and `[]`: the
+  construct has no type. Under `auto` this is CAMP3202 at the initializer
+  (5.1). In generic inference it is the located pair from 4.3.
+
+Consequences:
+
+- The result does not depend on operand order.
+- The result is always one of the candidate types. Sibling classes do not
+  join to their base, `int` and `uint` have no common type, and `c ? null : null`
+  has none.
+- `int*` with `const int*` gives `const int*`, because only that survives. The
+  semantics 04 rule stays as a refinement: a `dependent const` candidate is
+  replaced by ordinary `const` before algorithm step 3 when no target supplies the
+  dependency.
+- `Derived*` with `Base*` gives `Base*`; `int` with `null` has no survivor;
+  `int*` with `null` gives `int*`; `int?` with `null` gives `int?`.
+- Lifetimes (ruling L): once a common pointer type is found, the lifetime
+  annotations of every candidate must match it exactly. A `scoped` candidate
+  never joins an `escaped` one; the source adds an explicit lifetime cast
+  (`(escaped)p`, `(scoped)q`) to make them agree. The same holds for the exact
+  and lower bounds of generic inference (4.3).
+
+| Expression | Result |
+|---|---|
+| `[1, 2L]`, `c ? i : l` | `long[]`, `long` |
+| `[1, 2.5]`, `c ? 1 : 2.5` | `double[]`, `double` |
+| `[u, 2]`, `[2, u]`, `c ? u : 0` | `uint[]`, `uint[]`, `uint` |
+| `[b, 300]`, `[b, 1]` (byte `b`) | `int[]` (300 does not fit `byte`), `int[]` (`byte` converts to `int`) |
+| `c ? u : i`, `[i, u]` | error |
+| `[[1, 2], [3]]` | `int*[]` (Q20) |
+| `[[1, 2], [3L]]` | error: `int*` and `long*` have no common type |
+| `c ? scopedP : escapedP` | error: lifetimes differ (ruling L) |
+| `c ? Kind.A : B` | `Kind` |
+| `c ? A : B` (unqualified, no target) | error: qualify one arm |
+
+### 4.2 Targets come first
+
+When a target type exists (declaration, assignment, `return`, an argument whose
+parameter type is known, an element of a targeted array), each arm or element
+converts to the target on its own and the best common type is never computed.
+Golden 10-1-15 already rules this for arms. So `long r = c ? i : l;`,
+`float[] f = [1, 2.5];`, `Kind k = c ? A : B;` and `Kind[] ks = [A, B];` are
+valid. The best common type applies only where nothing supplies a target:
+`auto`, operator operands, receivers, and generic lower bounds.
+
+### 4.3 Generic type argument inference
+
+1. Explicit type arguments fix their parameters (leading ones when partial).
+2. Match each parameter type against its argument:
+   - a top-level `T` in an input slot (`in T`, a by-value `T` of an
+     integer-represented `T`) adds the argument *expression* as a **lower bound**;
+   - `T` nested anywhere else (`T*`, `T[]`, `T?`, `Box<T>*`, `T**`) or in an
+     `out T` slot adds an **exact bound** taken from the argument's type.
+     Qualifiers the conversion is allowed to add are stripped first, so `int*`
+     against `const T*` and `int[]` against `const T[]` give `T = int`;
+   - callable parameters give no bound. Nor does matching a class against the
+     base construction it derives from (`Derived*` against `Base<T>*`), or
+     against an interface it implements (`Reader<T>*`) (Q15). Top-level lower
+     bounds still join a derived class with its base (`two(derived, base)`
+     below). Callable newtypes keep the semantics 06 carrier-slot rule.
+3. Fix each parameter. If it has exact bounds, they must all be identical, and
+   that type must also be a survivor of its lower bounds (each lower bound
+   converts to it). Otherwise, if it has lower bounds, it is their best common
+   type. With no bounds at all it cannot be inferred.
+4. Substitute, then check applicability as today (every argument converts).
+   Overload resolution sees an inference failure as "not applicable".
+
+| Call (`two<T>(in T a, in T b)`) | `T` |
+|---|---|
+| `two(l, i)`, `two(i, l)`, `two(2, l)` | `long` |
+| `two(u, 2)` | `uint` |
+| `two(i, u)` | error |
+| `two(p, cp)` | `const int*` |
+| `two(derived, base)` | `Base*` |
+| `two(p, null)` | `int*` |
+| `two(null, null)`, `tn(default)` | error |
+| `tn(c ? 1 : 2L)` | `long` |
+
+Diagnostics: report "type arguments for 'f<T>' cannot be inferred" at the
+called name, plus an error at the first argument that blocks inference, naming
+the conflicting types (Q14). This is the bootstrap's located pair.
+
+## 5. Rules — `auto` and enum members
+
+### 5.1 `auto`
+
+`auto` takes the natural type (3.1, 4.1) of its initializer. The existing
+semantics 14 rules stay. Additions:
+
+- A void initializer is CAMP3202 at the initializer (docs already require it;
+  beta misses it).
+- `(null)`, `c ? null : null` and `[]` report CAMP3202 at the initializer,
+  never "unsupported type".
+- `catch auto e` binds `e` to the error type (Q19).
+- `auto` takes no modifiers (Q18): `const auto x = 5;` is an error, and so is
+  any other modifier on `auto`. A const local is written by casting the
+  initializer to the const type. Beta accepts `const auto` today; the bootstrap
+  rejects it as "Unknown type 'auto'".
+- A failed operand keeps only its own diagnostic; no extra inference error
+  follows it (semantics 14 already says this; the bootstrap cascades).
+
+### 5.2 Enum members
+
+An unqualified identifier that ordinary lookup does not resolve is looked up as
+a member of the target's enum when the target type is an enum, an optional
+or carrier of an enum, or the element type of an enum array (Q17). The
+target is any target from 4.2, both sides of `==`/`!=`, a `switch` label
+(the subject's type), a default argument, a named or constructor argument, and
+the arms and elements of targeted conditionals and array literals. During
+overload resolution each candidate's parameter type is the target, so a member
+that names a value in one candidate's enum only selects that candidate, and one
+present in several is ambiguous. In an untargeted conditional or array literal,
+an enum candidate acts as the target for the unqualified members beside it
+(4.1 step 3), so `c ? Kind.A : B` works. Without any target or enum candidate
+there is no lookup: `auto x = A`, `(Kind)A`, `int == A` and untargeted
+`c ? A : B` are errors that ask for qualification. A step 2 probe checks how
+the bootstrap handles a local named like a member (Q17).
+
+## 6. Owner rulings (2026-10-28)
+
+Every recommendation below was accepted except Q18 and Q20, whose rulings
+replace the recommendation. The owner also added ruling L (lifetimes).
+
+| # | Question | Ruling |
+|---|---|---|
+| Q1 | An unsuffixed literal above `long.MAX`: error, or `ulong` as in C#? | error that suggests `ul` |
+| Q2 | Hexadecimal literals: same table, so `0xFFFFFFFF` is `long`? (C#: `uint`) | same table as decimal |
+| Q3 | Suffix spelling: case, and `lu` as well as `ul`? | case-insensitive; accept both orders |
+| Q4 | `f`/`d` on digits without a `.` (`1f`, `2d`)? | allowed on decimal digits; never on hexadecimal |
+| Q5 | Does a suffix fix the type against a target (`byte b = 5u;` an error)? | yes |
+| Q6 | `-5u`: an error, or `long` as in C#? | error |
+| Q7 | Signed to unsigned never implicit; unsigned to strictly wider signed implicit? | yes (C#) |
+| Q8 | `nint`/`nuint` width for conversion rules: assume at least 32 bits (as both compilers do for `int` to `nint` today), or treat them as target-defined and explicit? | at least 32 bits |
+| Q9 | Character types: the 3.2 rows; no integer converts implicitly to a character type | yes |
+| Q10 | `byte b = 'A';` | error (bootstrap already rejects) |
+| Q11 | Integer to `float`/`double` implicit despite precision loss | yes (C#) |
+| Q12 | The best common type uses expression conversion (literals adapt) for arrays and conditionals alike; C# uses type conversion for arrays, so `new[] {1u, 2}` fails there | expression conversion everywhere |
+| Q13 | Accept that 3.2 tightens existing code: the bootstrap today allows same-width and signed-to-unsigned conversions, so beta and std sources may need casts | yes; step 2 sweeps for them |
+| Q14 | No-common-type diagnostic: one error at the construct naming the two types, or one at the first expression that does not convert? Wording? | at the first expression that does not convert to the widest candidate, naming both types |
+| Q15 | Inference through derived-to-base and interface implementation: keep out of scope? | yes, keep rejecting with a located diagnostic |
+| Q16 | Nested positions give exact bounds (no inference through pointer covariance) | yes |
+| Q17 | When ordinary lookup finds a local or global named like an enum member, which wins? | ordinary lookup; probe the bootstrap first |
+| Q18 | `const auto x = 5;` valid? | **invalid**: `auto` takes no modifiers; for a const value, cast the initializer to the const type |
+| Q19 | `catch auto e` valid? | yes (bootstrap accepts) |
+| Q20 | Type of `[[1, 2], [3]]`? | **`int*[]`**: Camp has no nested arrays; an array literal nested in an array literal is a pointer to C-style `int` storage |
+| L | Lifetimes in a pointer common type | once a common pointer type is found, the lifetime annotations of every candidate must match exactly; `scoped` and `escaped` never mix, and an explicit lifetime cast is the workaround |
+
+### 6.1 Clarifications (consistency review, accepted 2026-10-28)
+
+| # | Point | Ruling |
+|---|---|---|
+| C1 | `achar` is missing from the 3.2 table. Its logical range equals `char`'s (`0..0x7F`), but it is a different encoding | same integer rows as `char`; no implicit conversion between `achar` and the other character types |
+| C2 | `nint` to `long` (in the accepted table) also needs `nint` to be at most 64 bits; Q8 only said at least 32 | at most 64 bits, as 3.2 now states |
+| C3 | The Q14 "widest candidate" needed a definition when candidates are unrelated (`int`, `uint`) | the one most other candidates convert to; ties go to the earlier one (4.1) |
+
+## 7. Steps
+
+Each step is a ticket (created through tix with the owner's approval, tagged
+`beta`, `camp`). Approving this plan approves the golden list in section 8.
+Bugs are filed one at a time in `dev/tests/OutstandingBugs.md`. The docs are
+updated last, so each bug cites the owner ruling in section 6 of this file as
+its rule. The bug fixer does not edit the docs for these bugs; step 10 does
+that once for the whole plan.
+
+| Step | Work | Depends on |
+|---|---|---|
+| 1 | Owner rulings on section 6; revise sections 3 to 5 (done 2026-10-28) | — |
+| 2 | Bootstrap: run the probes behind B9, B12 and Q17, then file the bugs in 7.1. Once B3 is fixed, sweep: rebuild beta and std with the fixed bootstrap and add any casts that the tightened table (3.2) now needs | 1 |
+| 3 | Beta: literal types and suffixes (3.1); absorbs ticket 4d5f | 2 (B1, B2) |
+| 4 | Beta: implicit numeric table (3.2) | 2 (B3, sweep) |
+| 5 | Beta: expected-type plumbing in the body binder, so a target reaches conditional arms, array elements and initializer lists (4.2). This is the structural change behind steps 6 and 7; ticket 5fd2 recorded its absence | 3, 4 |
+| 6 | Beta: enum member target typing (5.2) | 5 |
+| 7 | Beta: best common type for untargeted conditionals and array literals (4.1), nested literals as `E*`, the lifetime match | 5, 2 (B4, B9, B12) |
+| 8 | Beta: generic inference with bounds and the best common type, located diagnostics, `const T*`, the silent `string` to `const T[]` acceptance (4.3) | 7, 2 (B5, B8) |
+| 9 | Beta: `auto` diagnostics, `catch auto`, and rejecting modifiers on `auto` (5.1) | 7, 2 (B6, B11) |
+| 10 | Docs (dev), last: semantics 03 adds "Implicit Numeric Conversions" (3.2); semantics 14 adds "Numeric Literal Types" (3.1, folding in Integer Literal Target Ranges), "Best Common Type" (4.1, 4.2), extends Local Type Inference (5.1) and generalises Enum Comparisons into "Enum Member Target Typing" (5.2); semantics 04 Common Type Inference points at Best Common Type and keeps the `dependent const` refinement; semantics 06 adds "Type Argument Inference" (4.3); language 04 and 18 gain the suffix table; language 11 and 13 get short examples | 2 to 9 |
+
+Every step from 3 to 9 also re-runs the existing goldens it can affect
+(03-1-01, 03-1-02, 03-1-09, 03-1-17, 10-1-01, 10-1-02, 10-1-15, 13-1-01) and
+its new goldens. Runs stay targeted; ask before a full sweep.
+
+### 7.1 Bootstrap bugs to file (step 2)
+
+| # | Bug | Rule |
+|---|---|---|
+| B1 | Unsuffixed literals beyond `int` truncate under `auto` and in arithmetic (`2147483648`, `5000000000`, `1 + 5000000000`) | 3.1 |
+| B2 | Suffixes are ignored without a target (`auto a = 5u;`, `5L`, `5UL`, `1.5f`) | 3.1 |
+| B3 | The implicit numeric table is too permissive (same-width sign changes, signed to unsigned including `int` to `nuint`, `byte` to `sbyte`, integers to `char`/`wchar`); `double` converts to `wchar` | 3.2 |
+| B4 | Conditional and array-literal joins depend on operand order (`c ? u : 0` vs `c ? 0 : u`, `[u, 2]` vs `[2, u]`, `c ? u : i`) | 4.1 |
+| B5 | Generic inference: the first argument fixes `T` (`two(i, l)`, `two(2, l)` rejected) | 4.3 |
+| B6 | `auto a = [];` emits invalid C instead of CAMP3202 | 5.1 |
+| B7 | `int? o = null;` emits invalid C | existing optional rules |
+| B8 | `tn(default)` infers `#TARGET`; `tn(&(void*){1, 2})` emits invalid C | 4.3 |
+| B9 | `[[1, 2], [3]]` must be `int*[]`; file only if the probe shows the bootstrap's type (not just its `typenameof` text) is wrong | 4.1 |
+| B10 | Calling a bound method reference held in an `auto` local prints garbage (`auto f = c.get; f()`) | existing callable rules |
+| B11 | A failed operand also reports "type arguments cannot be inferred"; `auto` at global scope reports a conversion error after "Unknown type 'auto'" | semantics 14 |
+| B12 | Probe first: a pointer common type, or a generic bound, that mixes `scoped` and `escaped` must be rejected; file if the bootstrap accepts it | ruling L |
+| — | `const auto` needs no bug: the bootstrap already rejects it, with a different wording | 5.1 |
+
+## 8. Golden coverage
+
+Proposed IDs are the next free or reusable ones; names are provisional.
+
+| ID | Kind | Covers | Step |
+|---|---|---|---|
+| 03-1-25-literalNaturalTypes | O | `auto` of unsuffixed `int`/`long` boundaries (±2^31, 2^32, `-9223372036854775808`, hexadecimal `0xFFFFFFFF`), `u` (both results), `l`, `ul`, `lu`, upper-case spellings, `f`, `d`, `1f`, `2d`, `0x1f` as an integer, by `typenameof` | 3 |
+| 03-1-26-literalSuffixTargets | O | `long l = 5u`, `ulong u = 5u`, `double d = 1.5f`, `float f = 1.5`, `ulong` from a large `u` literal | 3 |
+| 03-1-27-literalSuffixRejections | E | above `long.MAX` (unsuffixed and `l`), above `ulong.MAX` (`u` and `ul`), `byte b = 5u`, `int i = 5l`, `float f = 1.5d`, `-5u`, malformed or misplaced suffixes, `byte b = 'A'` | 3 |
+| 10-1-17-implicitNumericConversions | O | every allowed pair in 3.2, values preserved | 4 |
+| 10-1-18-implicitNumericRejections | E | every rejected pair: narrowing, sign changes, `double` to `float`, integer to character, `char` to `byte`, `wchar` to `short`, `achar` to and from the other character types | 4 |
+| 03-1-28-conditionalTargetTyping | O | `long r = c ? i : l`, `float f = c ? 1 : 2.5`, arm conversion for arguments and returns | 5 |
+| 04-1-39-arrayLiteralTargetTyping | O | `float[] f = [1, 2.5]`, `long[]` from mixed literals, a targeted `int*[]` of nested literals | 5 |
+| 03-3-05-targetTypedEnumLookup | O | the placeholder: every context in 5.2, including ties broken by the target, overload selection, an enum candidate in an untargeted `?:`, and a local named like a member | 6 |
+| 03-3-03-enumTargetRejections | E | reuses the free ID: no target (`auto`, cast, `int == A`, untargeted `?:`), ambiguous overloads, a member missing from the target enum | 6 |
+| 03-1-29-conditionalCommonType | O | the 4.1 table, both operand orders, pointers, `null` arms, optionals, `dependent const`, lifetime casts that make arms agree | 7 |
+| 03-1-30-conditionalNoCommonType | E | `c ? u : i`, sibling classes, `c ? null : null`, `c ? 1 : true`, unqualified enum arms, `scoped` with `escaped` arms, at the positions 4.1 defines | 7 |
+| 04-1-40-arrayLiteralCommonType | O | `[1, 2L]`, `[1, 2.5]`, `[u, 2]` and `[2, u]`, `[b, 300]`, `[[1, 2], [3]]` as `int*[]`, pointers, lifetime casts that make candidates agree | 7 |
+| 04-1-41-arrayLiteralNoCommonType | E | `[]`, `[null]`, `[1, true]`, `[1, 2L, true]`, `[i, u]`, `[[1, 2], [3L]]`, sibling classes, mixed `scoped` and `escaped` elements | 7 |
+| 13-1-56-inferenceCommonType | O | the 4.3 table in both orders, literal lower bounds, `out T` exact bounds, partial explicit arguments | 8 |
+| 13-1-57-inferenceThroughQualifiers | O | `const T*` from `int*`, `const T[]` from `int[]`, nested instances | 8 |
+| 13-1-58-inferenceConflicts | E | `two(i, u)`, siblings, `null`-only, `default`, exact-bound conflicts (`int*` with `long*`), mixed `scoped` and `escaped` bounds, `string` to `const T[]`, `Derived*` to `Base<T>*`, located name-plus-argument diagnostics | 8 |
+| 03-1-31-autoInitializerRejections | E | void call, `(null)`, `c ? null : null`, `[]` at the initializer; `const auto` and other modifiers on `auto`; no cascade after a failed operand | 9 |
+| 19-1-29-catchAutoBinding | O | `catch auto e` binds the error type | 9 |
