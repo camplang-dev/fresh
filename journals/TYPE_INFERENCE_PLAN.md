@@ -4,10 +4,15 @@ Status: rulings recorded 2026-10-28 (section 6, with clarifications C1 to C5
 in 6.1); sections 3 to 5 are the accepted rules. Steps 1 and 2 are done: bugs
 BUG-416 to BUG-427 were filed and fixed, and the sweep rebuilt beta with the
 fixed bootstrap on 2026-10-29. The sweep also found BUG-428 to BUG-431
-(table 7.1), which are not fixed yet. Step 3 (literals and suffixes) is done:
-beta implements it and goldens 03-1-25 to 03-1-27 pass, equal to the bootstrap. The rulings of
+(table 7.1), and later BUG-432 to BUG-437; all of BUG-416 to BUG-437 are fixed in
+the bootstrap (release build of 2026-10-29 15:13), and the sweep workarounds that
+they made redundant are reverted in beta. Steps 3 and 4 (literals and suffixes, the
+implicit numeric table) are done: beta implements them and goldens 03-1-25 to
+03-1-27, 10-1-17 and 10-1-18 pass, equal to the bootstrap. The rulings of
 2026-10-29 (6.2) added literal-shaped expressions and constant folding (3.3) and
-bugs BUG-433 to BUG-435. The docs are updated last (step 10), and must cover 3.3 in full.
+bugs BUG-433 to BUG-435. Steps 5 to 9 are no longer blocked on a bootstrap bug;
+one new bootstrap bug, BUG-438 (a `const` unsigned operand narrower than the other
+operand), is filed and has one beta workaround (B23). The docs are updated last (step 10), and must cover 3.3 in full.
 **The bootstrap is always fixed first**: each beta step starts only once the
 bootstrap bugs it lists are fixed, and every golden runs on the bootstrap first.
 Remove this file when every step below is done or recorded in its ticket.
@@ -544,7 +549,7 @@ that once for the whole plan.
 | 1 | Owner rulings on section 6; revise sections 3 to 5 (done 2026-10-28) | — |
 | 2 | Bootstrap: file the bugs in 7.1 (done). Sweep (done 2026-10-29): beta rebuilt with the fixed bootstrap; the casts, literal suffixes and renames it needed are in the beta sources; std needed none from beta | 1 |
 | 3 | Beta: literal types and suffixes (3.1); absorbs ticket 4d5f (done 2026-10-29: goldens 03-1-25 to 03-1-27) | 2 (B1, B2, B3, B12) |
-| 4 | Beta: implicit numeric table (3.2). Beta follows the ruled table for all 256 pairs; the table is the one `semanticPrimitiveConvertsImplicitly` function, and arithmetic operand typing keeps its old width rule until step 7. A range expression and a `^n` are `nuint` values whatever integer their bounds are, so the language converts them and the table does not apply; property resolution gains the integer-adaptation retry that calls have | 2 (B4, B21, B22, sweep) |
+| 4 | Beta: implicit numeric table (3.2) (done 2026-10-29: goldens 10-1-17 and 10-1-18). Beta follows the ruled table for all 256 pairs; the table is the one `semanticPrimitiveConvertsImplicitly` function, and arithmetic operand typing keeps its old width rule until step 7. A range expression and a `^n` are `nuint` values whatever integer their bounds are, so the language converts them and the table does not apply; property resolution gains the integer-adaptation retry that calls have | 2 (B4, B21, B22, sweep) |
 | 5 | Beta: expected-type plumbing in the body binder, so a target reaches conditional arms, array elements and initializer lists (4.2). This is the structural change behind steps 6 and 7; ticket 5fd2 recorded its absence. Also literal-shaped expressions for targets, constant folding in natural types with its overflow and shift errors, and named constants as `(T)value` (3.3) | 3, 4, 2 (B19, B20) |
 | 6 | Beta: enum member target typing (5.2) | 5, 2 (B11) |
 | 7 | Beta: best common type for untargeted conditionals and array literals (4.1), operator operands in either order, literal-shaped operands (3.3), nested literals as `E*`, the lifetime match | 5, 2 (B5, B10, B14, B15, B19) |
@@ -585,6 +590,7 @@ filled in when it is filed. Wording follows the owner rulings in section 6.
 | B20 | Overflow in an integer constant expression is not diagnosed and emits C undefined behaviour (`65536 * 65536`, `2147483647 + 1`, `1 << 40`, `PAGE * 1048576`) | 3.3 | BUG-435 |
 | B21 | Found in step 4: a `uchar` does not convert implicitly to `int` or `nint`, as if it were an unsigned 32-bit integer; its range `0..0x10FFFF` fits both | 3.2 | BUG-436 |
 | B22 | Found in step 4: `achar` converts implicitly to and from `char`, `wchar` and `uchar` (`char` to `achar`, and `achar` to `char`, `wchar`, `uchar`) | 3.2, C1 | BUG-437 |
+| B23 | Found while reverting the sweep: an unsigned operand that is `const` and narrower than the other operand has no common type (`u + bytes[i]` with `const byte[] bytes`), while the unqualified `byte` gives `uint`; the signed case is accepted. Beta carries a cast in `readSourceUtf16` (`camp_source_providers.camp`) until it is fixed; remove it then | 4.1 | BUG-438 |
 
 Sweep notes, 2026-10-29. The sources needed these kinds of change, none of
 them a beta compiler change: casts on `int` constant expressions assigned to
@@ -599,30 +605,19 @@ The legacy Waystone modules
 (`wstn-wirs`, `wstn-c99`, `wstn-aot` and the tools that reference them) already
 failed on lifetime errors before these fixes and were left alone.
 
-Sweep follow-ups, kept here until done. Once BUG-434 is fixed and beta builds
-with that bootstrap, remove these redundant casts on constant expressions,
-which commit 213dcaee added:
-
-- `CAMP_CLI_DEFAULT_BUDGET` (`camp_cli_types.camp`) and the seven
-  `CompilerService.begin` budgets in `camp_cli_tests.camp`;
-- `MIB` (`camp_service.camp`) and `budget` in `camp_service_tests.camp`;
-- `LEXER_MAX_SOURCE_BYTES` (`camp_syntax_types.camp`),
-  `LEXER_MEDIUM_CORPUS_PEAK_ALLOCATION_LIMIT` and
-  `PARSER_MEDIUM_CORPUS_ALLOCATION_LIMIT` (camp-syntax tests);
-- `INCREMENTAL_MIB` (`camp_analysis_cache.camp`), and
-  `SOURCE_EDIT_PEAK_ALLOCATION_LIMIT` plus the three `5 * 1024 * 1024` and
-  `7 * 1024 * 1024` offsets in `camp_source_text_tests.camp`;
-- `smallDirect`, `mediumDirect` and `stressDirect` in `wstn_condition_tests.camp`;
-- the five `(nuint)(24 + n)` offsets in `wstn_metadata_tests.camp`;
-- `size` in `wstn_target_catalog.camp`;
-- `exactOnly ? 1u : 2u` in `camp_erased_type.camp`, which becomes `1 : 2`.
-
-Once BUG-429 is fixed, the `(uint)(64 * WIR_CONDITION_RECORD_SIZE)` casts (small,
-medium and stress `Sparse` in `wstn_condition_tests.camp`) are redundant too:
-the constant is `inline uint`, so the product is `uint`. Keep `1u << n` (R4),
-the `? 0u : 1u` sums in `camp_metadata_semantic_validate.camp`, which are
-run-time arithmetic (3.3, "Not covered"), and `(nuint)(...)` around the
-run-time call in `std_path.camp`. The literal-last operand orders can stay.
+Sweep follow-ups, done 2026-10-29 once BUG-428 to BUG-437 were fixed and beta built
+with that bootstrap: the redundant casts on constant expressions (`CAMP_CLI_DEFAULT_BUDGET`,
+`MIB`, the lexer and parser limits, `INCREMENTAL_MIB`, the `smallDirect` family, the
+`(nuint)(24 + n)` offsets, `size` in `wstn_target_catalog.camp`, the
+`(uint)(64 * WIR_CONDITION_RECORD_SIZE)` products), the literal-first operand orders,
+`exactOnly ? 1 : 2`, and the qualified enum members hidden by BUG-428 or BUG-433
+(`INVALID`, `ZERO`, `X64`) are back to their plain forms. Kept on purpose: `1u << n` (R4),
+the `? 0u : 1u` sums in `camp_metadata_semantic_validate.camp` (run-time arithmetic, 3.3),
+the `(nuint)(...)` around the run-time call in `std_path.camp`, `out _` (the documented
+discard), the renamed shadowing locals (BUG-415), the dropped `unscoped(this)` casts
+(BUG-425), and new casts that BUG-429 to BUG-430 now make necessary: `1u << index` in
+`availabilityEvaluateFormula`, `~2047u` and `~255u` masks in
+`camp_metadata_semantic_validate.camp`.
 
 Known gaps found in step 4, not fixed by it. An `int` variable passed as the
 index of a property indexer (`s.Item[i]` with `@index nuint`) or as a bound of
@@ -648,8 +643,8 @@ Proposed IDs are the next free or reusable ones; names are provisional.
 | 03-1-25-literalNaturalTypes | O | `auto` of unsuffixed `int`/`long` boundaries (±2^31, 2^32, `-9223372036854775808`, hexadecimal `0xFFFFFFFF`), `u` (both results), `l`, `ul`, `lu`, upper-case spellings, `f`, `d`, `1f`, `2d`, `0x1f` as an integer, by `typenameof` | 3 |
 | 03-1-26-literalSuffixTargets | O | `long l = 5u`, `ulong u = 5u`, `double d = 1.5f`, `float f = 1.5`, `ulong` from a large `u` literal | 3 |
 | 03-1-27-literalSuffixRejections | E | above `long.MAX` (unsuffixed and `l`), above `ulong.MAX` (`u` and `ul`), `byte b = 5u`, `int i = 5l`, `float f = 1.5d`, `-5u`, floating literals for integer targets (`int h = 1.5;`, argument, return). Malformed or misplaced suffixes (`5uu`, `1.5u`, `5lul`) join once BUG-432 is fixed; `byte b = 'A'` belongs to 10-1-18 (step 4), because the table decides it | 3 |
-| 10-1-17-implicitNumericConversions | O | every allowed pair in 3.2, values preserved, as a count of kept values per source type. Drafted 2026-10-29 and equal on both compilers; `uchar` to `int` and `nint` join once BUG-436 is fixed | 4 |
-| 10-1-18-implicitNumericRejections | E | every rejected pair: narrowing, sign changes, `double` to `float`, integer to character, `char` to `byte`, `wchar` to `short`. Drafted 2026-10-29: 145 declarations, same positions on both compilers. The `achar` pairs with `char`, `wchar` and `uchar` join once BUG-437 is fixed | 4 |
+| 10-1-17-implicitNumericConversions | O | every allowed pair in 3.2, values preserved, as a count of kept values per source type. Added 2026-10-29, equal on both compilers, `uchar` to `int` and `nint` included now that BUG-436 is fixed | 4 |
+| 10-1-18-implicitNumericRejections | E | every rejected pair: narrowing, sign changes, `double` to `float`, integer to character, `char` to `byte`, `wchar` to `short`, and the `achar` pairs with `char`, `wchar` and `uchar`. Added 2026-10-29: 151 declarations, same positions on both compilers | 4 |
 | 03-1-28-conditionalTargetTyping | O | `long r = c ? i : l`, `float f = c ? 1 : 2.5`, arm conversion for arguments and returns | 5 |
 | 04-1-39-arrayLiteralTargetTyping | O | `float[] f = [1, 2.5]`, `long[]` from mixed literals, a targeted `int*[]` of nested literals | 5 |
 | 03-1-32-literalShapedTargets | O | proposed 2026-10-29, not yet approved: the valid rows of the 3.3 table for every target kind, operands in both orders, `inline uint` from a product, folded `double` constants rounded once to `float` | 5, 7 |
