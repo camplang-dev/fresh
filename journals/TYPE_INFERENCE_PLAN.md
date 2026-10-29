@@ -1,8 +1,8 @@
 # Type inference — rulings and gap-closing plan
 
-Status: rulings recorded 2026-10-28 (section 6, with clarifications C1 to C3
+Status: rulings recorded 2026-10-28 (section 6, with clarifications C1 to C5
 in 6.1); sections 3 to 5 are the accepted rules. Steps 1 and 2 are done (bugs
-BUG-416 to BUG-426 filed 2026-10-28; the sweep in step 2 waits for BUG-419's
+BUG-416 to BUG-427 filed 2026-10-28; the sweep in step 2 waits for BUG-419's
 fix). The docs are updated last (step 10).
 **The bootstrap is always fixed first**: each beta step starts only once the
 bootstrap bugs it lists are fixed, and every golden runs on the bootstrap first.
@@ -65,7 +65,7 @@ ruled table, and what beta rejects that the ruled table allows:
 | `wchar` | `short`, `char` | — | `ushort` |
 
 Both accept every integer and character type to `float` and `double` (the
-ruled table lists no such rows for the character types; see C4 in 6.1).
+ruled table includes the character rows too, per C4 in 6.1).
 Neither accepts `int` or wider to a character type. The bootstrap accepts every
 conversion between integer types of at most 16 bits in either direction, and
 between two integer types of equal width in either direction; beta accepts
@@ -188,10 +188,10 @@ Targets:
 | `nuint` | `ulong`, `float`, `double` |
 | `float` | `double` |
 | `double` | none |
-| `char` | `wchar`, `uchar`, `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `nint`, `nuint` |
-| `wchar` | `uchar`, `ushort`, `int`, `uint`, `long`, `ulong`, `nint`, `nuint` |
-| `uchar` | `int`, `uint`, `long`, `ulong`, `nint`, `nuint` |
-| `achar` | `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `nint`, `nuint` |
+| `char` | `wchar`, `uchar`, `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `nint`, `nuint`, `float`, `double` |
+| `wchar` | `uchar`, `ushort`, `int`, `uint`, `long`, `ulong`, `nint`, `nuint`, `float`, `double` |
+| `uchar` | `int`, `uint`, `long`, `ulong`, `nint`, `nuint`, `float`, `double` |
+| `achar` | `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `nint`, `nuint`, `float`, `double` |
 
 Principles:
 
@@ -392,15 +392,15 @@ replace the recommendation. The owner also added ruling L (lifetimes).
 | Q20 | Type of `[[1, 2], [3]]`? | **`int*[]`**: Camp has no nested arrays; an array literal nested in an array literal is a pointer to C-style `int` storage |
 | L | Lifetimes in a pointer common type | once a common pointer type is found, the lifetime annotations of every candidate must match exactly; `scoped` and `escaped` never mix, and an explicit lifetime cast is the workaround |
 
-### 6.1 Clarifications (C1 to C3 accepted 2026-10-28; C4 and C5 are open)
+### 6.1 Clarifications (C1 to C5 accepted 2026-10-28)
 
 | # | Point | Ruling |
 |---|---|---|
 | C1 | `achar` is missing from the 3.2 table. Its logical range equals `char`'s (`0..0x7F`), but it is a different encoding | same integer rows as `char`; no implicit conversion between `achar` and the other character types |
 | C2 | `nint` to `long` (in the accepted table) also needs `nint` to be at most 64 bits; Q8 only said at least 32 | at most 64 bits, as 3.2 now states |
 | C3 | The Q14 "widest candidate" needed a definition when candidates are unrelated (`int`, `uint`) | the one most other candidates convert to; ties go to the earlier one (4.1) |
-| C4 | Both compilers accept `char`, `wchar` and `achar` to `float` and `double`; the 3.2 rows for the character types omit them (C# allows them) | not yet ruled: add `float` and `double` to the `char`, `wchar`, `uchar` and `achar` rows, matching both compilers |
-| C5 | The bootstrap accepts a floating literal for an integer target (`int h = 1.5;` holds `1`, `int g = 1.5f;` holds `1`). 3.1 says an unsuffixed floating literal takes only a `float` or `double` target | not yet ruled: reject, as 3.1 states; then file a bootstrap bug |
+| C4 | Both compilers accept `char`, `wchar` and `achar` to `float` and `double`; the 3.2 rows for the character types omitted them (C# allows them) | accepted: the `char`, `wchar`, `uchar` and `achar` rows of 3.2 include `float` and `double` |
+| C5 | The bootstrap accepts a floating literal for an integer target (`int h = 1.5;` holds `1`). 3.1 says an unsuffixed floating literal takes only a `float` or `double` target | accepted: reject it; filed as BUG-427 |
 
 ## 7. Steps
 
@@ -415,7 +415,7 @@ that once for the whole plan.
 |---|---|---|
 | 1 | Owner rulings on section 6; revise sections 3 to 5 (done 2026-10-28) | — |
 | 2 | Bootstrap: file the bugs in 7.1 (done). Once B4 (BUG-419) is fixed, sweep: rebuild beta and std with the fixed bootstrap and add any casts that the tightened table (3.2) now needs | 1 |
-| 3 | Beta: literal types and suffixes (3.1); absorbs ticket 4d5f | 2 (B1, B2, B3) |
+| 3 | Beta: literal types and suffixes (3.1); absorbs ticket 4d5f | 2 (B1, B2, B3, B12) |
 | 4 | Beta: implicit numeric table (3.2) | 2 (B4, sweep) |
 | 5 | Beta: expected-type plumbing in the body binder, so a target reaches conditional arms, array elements and initializer lists (4.2). This is the structural change behind steps 6 and 7; ticket 5fd2 recorded its absence | 3, 4 |
 | 6 | Beta: enum member target typing (5.2) | 5, 2 (B11) |
@@ -446,6 +446,7 @@ filled in when it is filed. Wording follows the owner rulings in section 6.
 | B9 | `tn(default)` infers a bogus `#TARGET` type instead of failing inference | 4.3 | BUG-424 |
 | B10 | A conditional, array literal or generic inference accepts pointer candidates with different lifetimes (`scoped` with `escaped`) | ruling L | BUG-425 |
 | B11 | An enum member named by the target type wins over a same-named local, parameter or function | Q17 | BUG-426 |
+| B12 | A floating literal is accepted for an integer target and truncated (`int h = 1.5;`, `take(6.5)`, `return 2.75;`) | 3.1, C5 | BUG-427 |
 
 Probed and *not* bugs, 2026-10-28: `[[1, 2], [3]]` is already `int*[]` in the
 bootstrap (`typenameof` prints `IntArray` for it; length and indexing are
@@ -462,7 +463,7 @@ Proposed IDs are the next free or reusable ones; names are provisional.
 |---|---|---|---|
 | 03-1-25-literalNaturalTypes | O | `auto` of unsuffixed `int`/`long` boundaries (±2^31, 2^32, `-9223372036854775808`, hexadecimal `0xFFFFFFFF`), `u` (both results), `l`, `ul`, `lu`, upper-case spellings, `f`, `d`, `1f`, `2d`, `0x1f` as an integer, by `typenameof` | 3 |
 | 03-1-26-literalSuffixTargets | O | `long l = 5u`, `ulong u = 5u`, `double d = 1.5f`, `float f = 1.5`, `ulong` from a large `u` literal | 3 |
-| 03-1-27-literalSuffixRejections | E | above `long.MAX` (unsuffixed and `l`), above `ulong.MAX` (`u` and `ul`), `byte b = 5u`, `int i = 5l`, `float f = 1.5d`, `-5u`, malformed or misplaced suffixes, `byte b = 'A'` | 3 |
+| 03-1-27-literalSuffixRejections | E | above `long.MAX` (unsuffixed and `l`), above `ulong.MAX` (`u` and `ul`), `byte b = 5u`, `int i = 5l`, `float f = 1.5d`, `-5u`, malformed or misplaced suffixes, `byte b = 'A'`, floating literals for integer targets (`int h = 1.5;`, argument, return) | 3 |
 | 10-1-17-implicitNumericConversions | O | every allowed pair in 3.2, values preserved | 4 |
 | 10-1-18-implicitNumericRejections | E | every rejected pair: narrowing, sign changes, `double` to `float`, integer to character, `char` to `byte`, `wchar` to `short`, `achar` to and from the other character types | 4 |
 | 03-1-28-conditionalTargetTyping | O | `long r = c ? i : l`, `float f = c ? 1 : 2.5`, arm conversion for arguments and returns | 5 |
