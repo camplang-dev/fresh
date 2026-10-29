@@ -5,8 +5,9 @@ in 6.1); sections 3 to 5 are the accepted rules. Steps 1 and 2 are done: bugs
 BUG-416 to BUG-427 were filed and fixed, and the sweep rebuilt beta with the
 fixed bootstrap on 2026-10-29. The sweep also found BUG-428 to BUG-431
 (table 7.1), which are not fixed yet. Step 3 (literals and suffixes) is implemented in beta;
-its goldens 03-1-25 to 03-1-27 are drafted and wait for approval to be added. The docs are
-updated last (step 10).
+its goldens 03-1-25 to 03-1-27 are drafted and wait for approval to be added. The rulings of
+2026-10-29 (6.2) added literal-shaped expressions and constant folding (3.3) and
+bugs BUG-433 to BUG-435. The docs are updated last (step 10), and must cover 3.3 in full.
 **The bootstrap is always fixed first**: each beta step starts only once the
 bootstrap bugs it lists are fixed, and every golden runs on the bootstrap first.
 Remove this file when every step below is done or recorded in its ticket.
@@ -217,6 +218,118 @@ Principles:
 - **Everything else** needs a cast. Carriers convert in their conversion view,
   as semantics 03 already says.
 
+### 3.3 Literal-shaped expressions and constant folding (rulings 2026-10-29)
+
+Rulings R1 to R4 (6.2), 2026-10-29. The owner ruled R1 and R4. The rest was
+proposed on the same day: the owner answered its open choices (R2, R3), asked
+for it to be documented in full, and wants `2 + argumentCount + (hasWithin ? 1 : 0)`
+to need no suffix. Step 10 must document all of this precisely; nothing here is
+in the docs yet.
+
+**Principle.** A target type or an operand type decides how a value is
+*converted*, never which type an operation is *computed* in. Camp lowers to C,
+and C computes every operation in its promoted type, so the emitted C must
+compute what Camp means when written as it is.
+
+**Literal-shaped expressions.** An expression is literal-shaped if it is:
+
+- an unsuffixed integer or floating literal;
+- a constant expression built only from unsuffixed literals and operators
+  (`256 * 1024 * 1024`, `5 + 45`, `-(-3)`, `0.1 + 0.2`);
+- a conditional whose two arms are both literal-shaped; the condition can be
+  any `bool` expression (`f ? 1 : 50`, `f ? 1 : (5 + 45)`, `a ? 1 : (b ? 2 : 3)`);
+- one of these in parentheses.
+
+Suffixed literals and named constants are never literal-shaped (see below).
+
+**Conversion.** A literal-shaped integer expression converts implicitly to any
+integer type, and to `float` and `double`, that holds every value it can
+produce. That is the folded value of a constant, or each arm of a conditional,
+recursively. A literal-shaped floating expression converts only to `float` and
+`double` (C5). This is the *expression conversion* that 4.1 step 3 and 4.2 use,
+so it applies:
+
+- to every target in 4.2: declaration, assignment and compound assignment,
+  `return`, argument, initializer field and array element;
+- to operator operands, through the best common type (4.1): with `uint k`,
+  `k < (f ? 1 : 2)`, `k == (f ? 1 : 2)`, `k < 2 * 3` and `(f ? 2 : 3) * k` are
+  `uint`, just as `k + 2` is.
+
+With no target and no typed operand, the expression has its natural type. For a
+constant that is the type it is folded in; for a conditional it is the best
+common type of its arms.
+
+**Folding.** A constant expression is folded in its natural types, as C computes
+it: `int`, or `long` once an operand is `long` (an unsuffixed literal beyond
+`int`, 3.1), and `double` for floating operands. These steps are errors at the
+operation, even when the final target could hold the true result:
+
+- overflow of the type a step is computed in (`uint u = 65536 * 65535;`,
+  `int z = 2147483647 + 1;`, `uint mask = 1 << 31;`);
+- a shift count that is not smaller than the left operand's width
+  (`long y = 1 << 40;`).
+
+Only the final value, or each conditional arm, is range-checked against the
+target. Intermediate values may be negative: `uint x = 5 - 10 + 20;` is `15`.
+
+**Named constants (R2).** `inline T NAME = value;` lowers to
+`#define NAME ((T)value)`, with the value folded (the bootstrap emits
+`#define PAGE ((int)4096)`). Its semantics follow that model: a use of `NAME` is
+`(T)value`, an expression of the fixed type `T`, like a suffixed literal. So,
+with `inline int PAGE = 4096;`:
+
+- `nuint n = PAGE * 4;` and `byte b = PAGE / 32;` are errors (`int` to `nuint`,
+  `int` to `byte`), while `long l = PAGE * 4;` is valid by 3.2;
+- an expression with named constants is still a constant expression for
+  folding, so `PAGE * 1048576` is an overflow error.
+
+The constant's own initializer is a target like any other, so
+`inline uint BUDGET = 256 * 1024 * 1024;` is valid.
+
+**Floating (R3).** These follow the same rules, and C models them directly:
+
+- `float w = 0.1 + 0.2;` and `float h = 0.5 * 3;` are computed in `double` and
+  rounded once at the conversion. Lowered as written, C does the same.
+- `float c = f ? 1.5 : 2.5;` converts each arm. In C the conditional is
+  `double` and converts at the assignment, which gives the same value.
+- An operand stays C-like. With `float a`, `a * 0.1` is `double` by 4.1 (both
+  `float` and `double` survive, and `float` converts to `double`), as it is in C.
+  So `float r = a * 0.1;` is an error; write `0.1f`.
+
+**Lowering to C.** No arithmetic changes type, so C evaluates the emitted
+expression to the value Camp computed. C's own conversion at the target keeps
+that value, because every value has been range-checked. Lowering may emit the
+expression as written; a cast at the conversion point is optional (to keep
+`-Wconversion` quiet). The folding errors are exactly the cases where C would
+have undefined behaviour.
+
+**Not covered (by design).**
+
+- Arithmetic that is not constant stays in its natural type, even when every
+  operand is literal-shaped: `uint z = (f ? 1 : 5) + (g ? 10 : 20);` is `int`
+  and an error. The type of an operation decides wrapping, sign, division and
+  shift results, and C computes it in `int`. One suffix is enough:
+  `(f ? 1u : 5) + (g ? 10 : 20)`, because the second operand then adapts to the
+  first.
+- `1 << n` with a non-constant `n` is `int`, so `uint m = 1 << (uint)n;` is an
+  error, and `1u << n` is the required form (owner ruling R4). `auto m = 1 << n`
+  is `int` and `auto m = 1u << n` is `uint`.
+- A suffixed literal keeps its fixed type: `byte b = f ? 1u : 33u;` is an error
+  (`uint` to `byte`). Write `f ? 1 : 33`.
+
+| Code | Result |
+|---|---|
+| `uint x = 256 * 1024 * 1024;`, `nuint b = 64 * 1024;`, `ulong c = 1 << 20;` | valid |
+| `uint x = f ? 1 : 50;`, `uint x = f ? 1 : (5 + 45);`, `byte b = f ? 1 : 33;` | valid |
+| `byte b = f ? 1 : 300;` / `uint x = f ? -1 : 2;` | error at `300` / at `-1` |
+| `uint u = 65536 * 65535;`, `uint mask = 1 << 31;` / `long y = 1 << 40;` | error at the operator: overflows `int` / shift count too large for `int` |
+| `float w = 0.1 + 0.2;`, `float h = 0.5 * 3;`, `double m = f ? 1 : (0.5 + 1);` | valid; constants computed in `double` |
+| `k < (f ? 1 : 2)`, `k == (f ? 1 : 2)`, `(f ? 2 : 3) * k` (`uint k`) | `uint` |
+| `2 + argumentCount + (hasWithin ? 1 : 0)` (`uint argumentCount`) | `uint`, with no suffix; needs BUG-429 fixed (the bootstrap already accepts `argumentCount + 2 + (hasWithin ? 1 : 0)`) |
+| `uint z = (f ? 1 : 5) + (g ? 10 : 20);` | error: `int` |
+| `uint m = 1 << (uint)n;`, `byte b = f ? 1u : 33u;` | error |
+| `nuint n = PAGE * 4;` (`inline int PAGE`) | error: `int` to `nuint` |
+
 ## 4. Rules — best common type
 
 ### 4.1 Algorithm
@@ -233,7 +346,8 @@ of an array literal, or the lower bounds collected for one type parameter (4.3).
    own elements, so it gives `E*`, where `E` is its elements' best common type.
 3. A candidate **survives** if *every* expression in the list, target-only ones
    included, converts implicitly to it. This is expression conversion, so
-   an unsuffixed literal converts to any candidate whose range holds it, `null`
+   an unsuffixed literal, or any literal-shaped expression (3.3), converts to
+   any candidate whose range holds every value it can produce, `null`
    to any pointer (never to an optional: language 04 reserves `default` for the
    empty optional), `default` to any candidate, and an unqualified member to
    its enum.
@@ -405,6 +519,17 @@ replace the recommendation. The owner also added ruling L (lifetimes).
 | C4 | Both compilers accept `char`, `wchar` and `achar` to `float` and `double`; the 3.2 rows for the character types omitted them (C# allows them) | accepted: the `char`, `wchar`, `uchar` and `achar` rows of 3.2 include `float` and `double` |
 | C5 | The bootstrap accepts a floating literal for an integer target (`int h = 1.5;` holds `1`). 3.1 says an unsuffixed floating literal takes only a `float` or `double` target | accepted: reject it; filed as BUG-427 |
 
+### 6.2 Rulings (2026-10-29)
+
+| # | Point | Ruling |
+|---|---|---|
+| R1 | Should `uint x = 256 * 1024 * 1024;` need a cast? | no: numeric literals are target-typed, and an `int` or `long` natural type applies only where no target is known (`auto`, a generic); a literal or constant literal expression for a known storage type needs no cast. The conditional and operand cases, the folding rules and the exclusions in 3.3 were proposed the same day; the owner answered their open choices (R2, R3) and asked for them to be documented |
+| R2 | Named `inline` constants | they lower to `#define`, and their semantics derive from that model: a use is `(T)value` with fixed type `T` (3.3) |
+| R3 | Floating literal-shaped expressions | the same rules, as long as they model straightforwardly in C (3.3) |
+| R4 | `1 << (uint)n` assigned to `uint` | correct to reject: it is `int`; `1u << n` is the right requirement; `auto` takes `int` or `uint` from the suffix |
+| R5 | Configuration flags outside `requires` and `configured(...)` | never visible as names; a flag named like an enum member must not hide it (BUG-433) |
+| R6 | `(unscoped(this))p` stored in a field, rejected since the BUG-425 fix | left as it is for now; dropping the cast is enough (owner may revisit) |
+
 ## 7. Steps
 
 Each step is a ticket (created through tix with the owner's approval, tagged
@@ -420,12 +545,12 @@ that once for the whole plan.
 | 2 | Bootstrap: file the bugs in 7.1 (done). Sweep (done 2026-10-29): beta rebuilt with the fixed bootstrap; the casts, literal suffixes and renames it needed are in the beta sources; std needed none from beta | 1 |
 | 3 | Beta: literal types and suffixes (3.1); absorbs ticket 4d5f | 2 (B1, B2, B3, B12) |
 | 4 | Beta: implicit numeric table (3.2) | 2 (B4, sweep) |
-| 5 | Beta: expected-type plumbing in the body binder, so a target reaches conditional arms, array elements and initializer lists (4.2). This is the structural change behind steps 6 and 7; ticket 5fd2 recorded its absence | 3, 4 |
+| 5 | Beta: expected-type plumbing in the body binder, so a target reaches conditional arms, array elements and initializer lists (4.2). This is the structural change behind steps 6 and 7; ticket 5fd2 recorded its absence. Also literal-shaped expressions for targets, constant folding in natural types with its overflow and shift errors, and named constants as `(T)value` (3.3) | 3, 4, 2 (B19, B20) |
 | 6 | Beta: enum member target typing (5.2) | 5, 2 (B11) |
-| 7 | Beta: best common type for untargeted conditionals and array literals (4.1), operator operands in either order, nested literals as `E*`, the lifetime match | 5, 2 (B5, B10, B14, B15) |
+| 7 | Beta: best common type for untargeted conditionals and array literals (4.1), operator operands in either order, literal-shaped operands (3.3), nested literals as `E*`, the lifetime match | 5, 2 (B5, B10, B14, B15, B19) |
 | 8 | Beta: generic inference with bounds and the best common type, located diagnostics, `const T*`, the silent `string` to `const T[]` acceptance (4.3) | 7, 2 (B6, B9) |
 | 9 | Beta: `auto` diagnostics, `catch auto`, and rejecting modifiers on `auto` (5.1) | 7, 2 (B7) |
-| 10 | Docs (dev), last: semantics 03 adds "Implicit Numeric Conversions" (3.2); semantics 14 adds "Numeric Literal Types" (3.1, folding in Integer Literal Target Ranges), "Best Common Type" (4.1, 4.2), extends Local Type Inference (5.1) and generalises Enum Comparisons into "Enum Member Target Typing" (5.2); semantics 04 Common Type Inference points at Best Common Type and keeps the `dependent const` refinement; semantics 06 adds "Type Argument Inference" (4.3); language 04 and 18 gain the suffix table; language 11 and 13 get short examples | 2 to 9 |
+| 10 | Docs (dev), last: semantics 03 adds "Implicit Numeric Conversions" (3.2); semantics 14 adds "Numeric Literal Types" (3.1, folding in Integer Literal Target Ranges), "Best Common Type" (4.1, 4.2), adds "Constant Expressions and Literal-Shaped Expressions" (3.3: the principle that a target never changes the type an operation is computed in, the definition, conversion to targets and operands, folding in natural types, the overflow and shift errors, named constants as `(T)value`, floating, the exclusions, and the 3.3 table); extends Local Type Inference (5.1) and generalises Enum Comparisons into "Enum Member Target Typing" (5.2); semantics 04 Common Type Inference points at Best Common Type and keeps the `dependent const` refinement; semantics 06 adds "Type Argument Inference" (4.3); semantics 12 states that emitted C arithmetic is as written, with the conversion at the target (3.3); language 04 and 18 gain the suffix table, and 18 the literal-shaped rule with `1u << n` and `uint mask = 1u << 31`; language 11 describes an inline constant as `(T)value` with an example of what does and does not convert (3.3, R2); language 11 and 13 get short examples | 2 to 9 |
 
 Every step from 3 to 9 also re-runs the existing goldens it can affect
 (03-1-01, 03-1-02, 03-1-09, 03-1-17, 10-1-01, 10-1-02, 10-1-15, 13-1-01) and
@@ -456,7 +581,8 @@ filled in when it is filed. Wording follows the owner rulings in section 6.
 | B16 | Found by the sweep, outside the inference rules: `out default` is accepted as an argument and emits invalid C; the documented discard is `_` | language 06 | BUG-431 |
 | B17 | Found in step 3: a malformed numeric suffix (`5uu`, `1.5u`, `5lul`, `1.5l`, `1.5fd`) is accepted or reaches the C compiler | 3.1 | BUG-432 |
 | B18 | A built-in configuration flag name (`X64`, `MACOS`, `POSIX`) hides a same-named target enum member, so `return X64;` is rejected; the beta source qualifies it | 6 | BUG-433 |
-| B19 | A constant expression of integer literals (`256 * 1024 * 1024`) is typed `int` and rejected for a `uint`, `nuint` or `ulong` target; the sweep added `(uint)(...)` and `(nuint)(...)` casts that become redundant when it is fixed (remove them then; keep `1u << n`) | 3.1 | BUG-434 |
+| B19 | A literal-shaped expression (3.3) does not take its target or operand type: constant expressions for a `uint`, `nuint` or `ulong` target (`256 * 1024 * 1024`), a constant arm (`f ? 1 : (5 + 45)`), comparisons (`k < (f ? 1 : 2)`, `k < 2 * 3`), a literal-shaped left operand (`(f ? 2 : 3) * k`), floating constants (`float w = 0.1 + 0.2;`). Revised from its first filing with owner permission | 3.3, R1 | BUG-434 |
+| B20 | Overflow in an integer constant expression is not diagnosed and emits C undefined behaviour (`65536 * 65536`, `2147483647 + 1`, `1 << 40`, `PAGE * 1048576`) | 3.3 | BUG-435 |
 
 Sweep notes, 2026-10-29. The sources needed these kinds of change, none of
 them a beta compiler change: casts on `int` constant expressions assigned to
@@ -466,12 +592,35 @@ order where BUG-429 or BUG-430 applies; renamed inner locals that shadowed an
 outer local or parameter (the BUG-415 rule); qualified enum members where
 BUG-428 hides them; `out _` for `out default` (BUG-431); and dropping a
 `(unscoped(this))` cast on an escaped-class pointer stored in a field, which the
-BUG-425 fix now rejects. Two questions for the owner come out of it: whether a
-configuration flag named like an enum member (`X64`) should win over the target
-enum member (it does since the BUG-426 fix; the source now qualifies it), and
-whether that `unscoped` cast rejection is intended. The legacy Waystone modules
+BUG-425 fix now rejects. The owner answered the two questions it raised (R5, R6).
+The legacy Waystone modules
 (`wstn-wirs`, `wstn-c99`, `wstn-aot` and the tools that reference them) already
 failed on lifetime errors before these fixes and were left alone.
+
+Sweep follow-ups, kept here until done. Once BUG-434 is fixed and beta builds
+with that bootstrap, remove these redundant casts on constant expressions,
+which commit 213dcaee added:
+
+- `CAMP_CLI_DEFAULT_BUDGET` (`camp_cli_types.camp`) and the seven
+  `CompilerService.begin` budgets in `camp_cli_tests.camp`;
+- `MIB` (`camp_service.camp`) and `budget` in `camp_service_tests.camp`;
+- `LEXER_MAX_SOURCE_BYTES` (`camp_syntax_types.camp`),
+  `LEXER_MEDIUM_CORPUS_PEAK_ALLOCATION_LIMIT` and
+  `PARSER_MEDIUM_CORPUS_ALLOCATION_LIMIT` (camp-syntax tests);
+- `INCREMENTAL_MIB` (`camp_analysis_cache.camp`), and
+  `SOURCE_EDIT_PEAK_ALLOCATION_LIMIT` plus the three `5 * 1024 * 1024` and
+  `7 * 1024 * 1024` offsets in `camp_source_text_tests.camp`;
+- `smallDirect`, `mediumDirect` and `stressDirect` in `wstn_condition_tests.camp`;
+- the five `(nuint)(24 + n)` offsets in `wstn_metadata_tests.camp`;
+- `size` in `wstn_target_catalog.camp`;
+- `exactOnly ? 1u : 2u` in `camp_erased_type.camp`, which becomes `1 : 2`.
+
+Once BUG-429 is fixed, the `(uint)(64 * WIR_CONDITION_RECORD_SIZE)` casts (small,
+medium and stress `Sparse` in `wstn_condition_tests.camp`) are redundant too:
+the constant is `inline uint`, so the product is `uint`. Keep `1u << n` (R4),
+the `? 0u : 1u` sums in `camp_metadata_semantic_validate.camp`, which are
+run-time arithmetic (3.3, "Not covered"), and `(nuint)(...)` around the
+run-time call in `std_path.camp`. The literal-last operand orders can stay.
 
 Probed and *not* bugs, 2026-10-28: `[[1, 2], [3]]` is already `int*[]` in the
 bootstrap (`typenameof` prints `IntArray` for it; length and indexing are
@@ -493,6 +642,8 @@ Proposed IDs are the next free or reusable ones; names are provisional.
 | 10-1-18-implicitNumericRejections | E | every rejected pair: narrowing, sign changes, `double` to `float`, integer to character, `char` to `byte`, `wchar` to `short`, `achar` to and from the other character types | 4 |
 | 03-1-28-conditionalTargetTyping | O | `long r = c ? i : l`, `float f = c ? 1 : 2.5`, arm conversion for arguments and returns | 5 |
 | 04-1-39-arrayLiteralTargetTyping | O | `float[] f = [1, 2.5]`, `long[]` from mixed literals, a targeted `int*[]` of nested literals | 5 |
+| 03-1-32-literalShapedTargets | O | proposed 2026-10-29, not yet approved: the valid rows of the 3.3 table for every target kind, operands in both orders, `inline uint` from a product, folded `double` constants rounded once to `float` | 5, 7 |
+| 03-1-33-constantFoldingRejections | E | proposed 2026-10-29, not yet approved: the error rows of 3.3 (arm out of range, overflow, oversized shift, run-time sum of literal conditionals, suffixed arms for `byte`, `int` named constant to `nuint`) at their positions | 5, 7 |
 | 03-3-05-targetTypedEnumLookup | O | the placeholder: every context in 5.2, including ties broken by the target, overload selection, an enum candidate in an untargeted `?:`, and a local named like a member | 6 |
 | 03-3-03-enumTargetRejections | E | reuses the free ID: no target (`auto`, cast, `int == A`, untargeted `?:`), ambiguous overloads, a member missing from the target enum | 6 |
 | 03-1-29-conditionalCommonType | O | the 4.1 table, both operand orders, pointers, `null` arms, optionals, `dependent const`, lifetime casts that make arms agree | 7 |
