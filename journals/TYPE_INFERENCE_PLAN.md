@@ -4,8 +4,8 @@ Status: rulings recorded 2026-10-28 (section 6, with clarifications C1 to C5
 in 6.1); sections 3 to 5 are the accepted rules. Steps 1 and 2 are done: bugs
 BUG-416 to BUG-427 were filed and fixed, and the sweep rebuilt beta with the
 fixed bootstrap on 2026-10-29. The sweep also found BUG-428 to BUG-431
-(table 7.1), which are not fixed yet. Step 3 (literals and suffixes) is implemented in beta;
-its goldens 03-1-25 to 03-1-27 are drafted and wait for approval to be added. The rulings of
+(table 7.1), which are not fixed yet. Step 3 (literals and suffixes) is done:
+beta implements it and goldens 03-1-25 to 03-1-27 pass, equal to the bootstrap. The rulings of
 2026-10-29 (6.2) added literal-shaped expressions and constant folding (3.3) and
 bugs BUG-433 to BUG-435. The docs are updated last (step 10), and must cover 3.3 in full.
 **The bootstrap is always fixed first**: each beta step starts only once the
@@ -543,7 +543,7 @@ that once for the whole plan.
 |---|---|---|
 | 1 | Owner rulings on section 6; revise sections 3 to 5 (done 2026-10-28) | — |
 | 2 | Bootstrap: file the bugs in 7.1 (done). Sweep (done 2026-10-29): beta rebuilt with the fixed bootstrap; the casts, literal suffixes and renames it needed are in the beta sources; std needed none from beta | 1 |
-| 3 | Beta: literal types and suffixes (3.1); absorbs ticket 4d5f | 2 (B1, B2, B3, B12) |
+| 3 | Beta: literal types and suffixes (3.1); absorbs ticket 4d5f (done 2026-10-29: goldens 03-1-25 to 03-1-27) | 2 (B1, B2, B3, B12) |
 | 4 | Beta: implicit numeric table (3.2) | 2 (B4, sweep) |
 | 5 | Beta: expected-type plumbing in the body binder, so a target reaches conditional arms, array elements and initializer lists (4.2). This is the structural change behind steps 6 and 7; ticket 5fd2 recorded its absence. Also literal-shaped expressions for targets, constant folding in natural types with its overflow and shift errors, and named constants as `(T)value` (3.3) | 3, 4, 2 (B19, B20) |
 | 6 | Beta: enum member target typing (5.2) | 5, 2 (B11) |
