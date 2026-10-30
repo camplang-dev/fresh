@@ -6,15 +6,17 @@ BUG-416 to BUG-427 were filed and fixed, and the sweep rebuilt beta with the
 fixed bootstrap on 2026-10-29. The sweep also found BUG-428 to BUG-431
 (table 7.1), and later BUG-432 to BUG-437; all of BUG-416 to BUG-437 are fixed in
 the bootstrap (release build of 2026-10-29 15:13), and the sweep workarounds that
-they made redundant are reverted in beta. Steps 3 to 8 (literals and suffixes, the
+they made redundant are reverted in beta. Steps 3 to 9 (literals and suffixes, the
 implicit numeric table, target typing and constant folding, enum member target typing, best
-common type with operator operand typing and the lifetime match, generic inference) are
-done: beta implements them and goldens 03-1-25 to 03-1-30, 03-1-32 to 03-1-34, 03-3-03,
-03-3-05, 04-1-39, 04-1-40, 04-1-41, 10-1-17, 10-1-18 and 13-1-56 to 13-1-58 pass, equal to the bootstrap. The rulings of
+common type with operator operand typing and the lifetime match, generic inference, `auto`) are
+done: beta implements them and goldens 03-1-25 to 03-1-34, 03-3-03,
+03-3-05, 04-1-39, 04-1-40, 04-1-41, 10-1-17, 10-1-18, 13-1-56 to 13-1-58 and 19-1-29 pass, equal to the bootstrap. The rulings of
 2026-10-29 (6.2) added literal-shaped expressions and constant folding (3.3) and
-bugs BUG-433 to BUG-435. Step 9 is no longer blocked on a bootstrap bug;
-bootstrap bugs BUG-438 (a `const` unsigned operand narrower than the other
-operand, one beta workaround, B23) and BUG-439 to BUG-443 (found in steps 7 and 8, table 7.1) are filed. The docs are updated last (step 10), and must cover 3.3 in full.
+bugs BUG-433 to BUG-435. Bootstrap bugs BUG-438 to BUG-443 (B23 to B28 in 7.1: found in the sweep and in steps 7 and 8) were
+fixed on 2026-10-30; the rows and the one workaround that waited for them are in, checked against a Debug
+build of the bootstrap at the BUG-443 fix until the Release build is rebuilt. BUG-444 to BUG-446 (B29 to B31:
+found in step 9, `auto` over an array literal of only `null`, of only `default`, and over `[[]]`) are filed, and the rows
+they block are in no golden. The docs are updated last (step 10), and must cover 3.3 in full.
 **The bootstrap is always fixed first**: each beta step starts only once the
 bootstrap bugs it lists are fixed, and every golden runs on the bootstrap first.
 Remove this file when every step below is done or recorded in its ticket.
@@ -556,7 +558,7 @@ that once for the whole plan.
 | 6 | Beta: enum member target typing (5.2) (done 2026-10-29: goldens 03-3-03 and 03-3-05; 7.3 says what it built and what the bootstrap leaves out) | 5, 2 (B11) |
 | 7 | Beta: best common type for untargeted conditionals and array literals (4.1), operator operands in either order, literal-shaped operands (3.3), nested literals as `E*`, the lifetime match (done 2026-10-29: goldens 03-1-29, 03-1-30, 04-1-40, 04-1-41 and the operand rows of 03-1-32 and 03-1-33; 7.4 says what it built and what is left out) | 5, 2 (B5, B10, B14, B15, B19) |
 | 8 | Beta: generic inference with bounds and the best common type, located diagnostics, `const T*`, the silent `string` to `const T[]` acceptance (4.3) (done 2026-10-30: goldens 13-1-56 to 13-1-58; 7.5 says what it built and where it follows the bootstrap rather than the wording of 4.3) | 7, 2 (B6, B9) |
-| 9 | Beta: `auto` diagnostics, `catch auto`, and rejecting modifiers on `auto` (5.1) | 7, 2 (B7) |
+| 9 | Beta: `auto` diagnostics, `catch auto`, and rejecting modifiers on `auto` (5.1) (done 2026-10-30: goldens 03-1-31 and 19-1-29; 7.6 says what it built and what the bootstrap leaves out) | 7, 2 (B7) |
 | 10 | Docs (dev), last: semantics 03 adds "Implicit Numeric Conversions" (3.2); semantics 14 adds "Numeric Literal Types" (3.1, folding in Integer Literal Target Ranges), "Best Common Type" (4.1, 4.2), adds "Constant Expressions and Literal-Shaped Expressions" (3.3: the principle that a target never changes the type an operation is computed in, the definition, conversion to targets and operands, folding in natural types, the overflow and shift errors, named constants as `(T)value`, floating, the exclusions, and the 3.3 table); extends Local Type Inference (5.1) and generalises Enum Comparisons into "Enum Member Target Typing" (5.2); semantics 04 Common Type Inference points at Best Common Type and keeps the `dependent const` refinement; semantics 06 adds "Type Argument Inference" (4.3); semantics 12 states that emitted C arithmetic is as written, with the conversion at the target (3.3); language 04 and 18 gain the suffix table, and 18 the literal-shaped rule with `1u << n` and `uint mask = 1u << 31`; language 11 describes an inline constant as `(T)value` with an example of what does and does not convert (3.3, R2); language 11 and 13 get short examples | 2 to 9 |
 
 Every step from 3 to 9 also re-runs the existing goldens it can affect
@@ -598,6 +600,9 @@ filled in when it is filed. Wording follows the owner rulings in section 6.
 | B26 | Found in step 8, outside the inference rules: `return c ? a : b;` of two `in T` parameters emits invalid C | 4.3 | BUG-441 |
 | B27 | Found in step 8: `null` first beside a pointer for one generic parameter (`two(null, p)`) emits an undeclared `_NULL` type | 4.3 | BUG-442 |
 | B28 | Found in step 8: a generic parameter that only `null` supplies (`one(null)`, `two(null, null)`, `pair(1, null)`) is inferred as `#NULL` and fails in the native compiler; plan 4.3 says it fails inference | 4.3 | BUG-443 |
+| B29 | Found in step 9: an `auto` local initialized with an array literal of only `null` (`[null]`, `[null, null]`, `[null, default]`, `c ? [null] : [null]`) emits invalid C (`_NULL`) instead of reporting that the initializer supplies no type | 5.1 | BUG-444 |
+| B30 | Found in step 9: an `auto` local initialized with an array literal of only `default` (`[default]`, `[default, default]`) is accepted with the internal type `#TARGET[]` | 5.1 | BUG-445 |
+| B31 | Found in step 9: `auto a = [[]];` stops code generation with "C emission does not yet support expression node ArrayExpression" instead of reporting that the initializer supplies no type | 5.1 | BUG-446 |
 
 Sweep notes, 2026-10-29. The sources needed these kinds of change, none of
 them a beta compiler change: casts on `int` constant expressions assigned to
@@ -739,12 +744,12 @@ is rejected as "Unknown type 'auto'"; and the extra errors after a failed
 - **Left out.**
   - The enum candidate in an untargeted join (`c ? Kind.A : B`): the bootstrap still treats the
     unqualified name as unresolved.
-  - `auto` diagnostics for `[]`, `[null]`, `c ? null : null`, `c ? default : default` (step 9).
+  - `auto` diagnostics for `[]`, `[null]`, `c ? null : null`, `c ? default : default` (step 9, done: 7.6).
   - Beta accepts `null` beside an optional (`c ? oi : null`, `[oi, null]`) where the bootstrap
     rejects it; `[[b, d], [d]]` (`Base**` with `Derived**`) is accepted by the bootstrap and
     rejected by beta.
   - Bootstrap emission bugs the goldens avoid: a conditional that mixes a payload and an optional
-    emits `specified = true` on the false path (BUG-439), a struct `default` arm, arrays of
+    emits `specified = true` on the false path (BUG-439, fixed: 03-1-29 has the rows), a struct `default` arm, arrays of
     optionals, `[null, null]` and `[[1, 2], []]`.
 
 ### 7.5 What step 8 built
@@ -781,10 +786,45 @@ is rejected as "Unknown type 'auto'"; and the extra errors after a failed
   top-level parameter: the first that differs is `LIFETIME_COMMON_MISMATCH`.
 - **Left out.** Method, constructor and receiver generic calls take the new inference but still fail
   without a located diagnostic when it fails; the located pair is for named calls. `T?` and the
-  null-to-optional rule (`two(oi, null)`, step 7's gap) are not done. Rows for the values a call
-  receives (the arguments converted to the inferred type) wait for BUG-440, and `two(null, p)`,
-  `one(null)`, `two(null, null)` and `pair(1, null)` wait for BUG-442 and BUG-443: beta accepts the
-  first and reports the others at the name, as 4.3 says.
+  null-to-optional rule (`two(oi, null)`, step 7's gap) are not done. The rows for the values a call
+  receives (the arguments converted to the inferred type, BUG-440), for `two(null, p)` (BUG-442) and
+  for `one(null)`, `two(null, null)` and `pair(1, null)` (BUG-443) are in 13-1-56 and 13-1-58 now that
+  those bugs are fixed: beta accepts the first and reports the others at the name, as 4.3 says.
+
+### 7.6 What step 9 built
+
+- **`auto` with nothing to take.** `bodyExpressionSuppliesNoType` extends the target-only test of 4.1
+  (`expressionIsTargetOnly`) to a whole initializer: `null`, `default`, a brace list, `[]`, and a
+  conditional or array literal whose operands all supply none, through any number of parentheses.
+  Such an initializer is `AUTO_TYPE_NOT_INFERRED` at the initializer, never "unsupported type" and
+  never an unlocated failure; a missing initializer is still reported at `auto`. A void initializer
+  is reported the same way, at the call suffix for a call (the bootstrap reports at the `(`) and at
+  the start of anything else, and the local keeps the type `void`, so a later use is reported as a
+  void value is, as the bootstrap does.
+- **Modifiers.** `bodyReportAutoModifier` reports `AUTO_MODIFIER` (`SEMANTIC_AUTO_MODIFIER`) at the
+  `auto` token when `const`, `fixed` or `stackalloc` precedes it in the declaration, on a local and
+  on a `foreach` variable. The inference error is not added to it. A lifetime annotation before
+  `auto` (`scoped auto p = &v;`) keeps its own diagnostic (12-1-34), and `in auto` and `inline auto`
+  are rejected by the parser in both compilers, at different places for `inline`.
+- **`catch auto`.** `inferSemanticOutAutoLocal` gives `catch auto name` the type of the callee's
+  error slot (`bodyFirstThrownParameter`). The inference of `out auto`, `catch auto` and `foreach`
+  variables now runs while the locals are collected (it used to run after all of them), so the
+  declarations that follow are checked against the inferred type: `give(out auto v); int n = v;` with a
+  `Fault` is reported, which the bootstrap does and beta did not, and `auto b = v;` takes the type of
+  `v`. `bindSemanticArgumentTargets` binds every declaration target of a call before the call is
+  described, so a call that declares two of them still resolves.
+- **Where beta differs from the bootstrap, left out.**
+  - Cascades. The bootstrap reports a second and third error after `const auto x = 5;` (the
+    initializer, and every use) as it does for any unknown type (`Foo x = 5;`); beta reports the type
+    once. No golden uses such a row. The same holds for `out const auto` and `catch const auto`.
+  - A qualifier before an unresolved type outside a local (`void f(const auto a)`, a field, a result
+    type, a global) is reported by beta at the qualifier and by the bootstrap at the type name. This is
+    the case for any unknown type (`const Foo a`), so it is not specific to `auto`.
+  - `(auto)i` and `sizeof(auto)` are accepted or fail without a location in beta and are reported by the
+    bootstrap at `auto`.
+  - Arrays of only `null` or of only `default` and `[[]]` under `auto`: beta reports them at the
+    initializer, as 4.1 says. The bootstrap fails natively for `[null]`, accepts `[default]` as
+    `#TARGET[]`, and stops on `[[]]` (BUG-444 to BUG-446), so no golden has them.
 
 ## 8. Golden coverage
 
@@ -804,12 +844,12 @@ Proposed IDs are the next free or reusable ones; names are provisional.
 | 03-1-33-constantFoldingRejections | E | done 2026-10-29 (the `1 + 2u` rows were added in step 7): the error rows of 3.3 (arm out of range, overflow, oversized shift, run-time sum of literal conditionals, suffixed arms for `byte`, `int` named constant to `nuint`) at their positions | 5, 7 |
 | 03-3-05-targetTypedEnumLookup | O | done 2026-10-29: every context in 5.2 that the bootstrap supports (declaration, assignment, compound assignment, result, argument, constructor argument, default argument, top-level variable initializer, array element, brace initializer item, conditional arm, switch label, optional, flags, both sides of a comparison), ties broken by the target, and a local or parameter named like a member; the enum candidate in an untargeted `?:` waits for step 7 | 6 |
 | 03-3-03-enumTargetRejections | E | done 2026-10-29 (reuses the free ID): no target (`auto`, a cast, an `int` target, `int ==`, an untargeted `?:` or array literal, a name two enums share), a member the target enum lacks, a member of another enum; 25 lines and columns, equal to the bootstrap | 6 |
-| 03-1-29-conditionalCommonType | O | done 2026-10-29: the 4.1 table, both operand orders, pointers, `null` arms, optionals, `dependent const`, lifetime casts that make arms agree | 7 |
+| 03-1-29-conditionalCommonType | O | done 2026-10-29: the 4.1 table, both operand orders, pointers, `null` arms, optionals, `dependent const`, lifetime casts that make arms agree. Added 2026-10-30 (BUG-439 fixed): an integer or `default` beside an optional, specified only when the arm taken was | 7 |
 | 03-1-30-conditionalNoCommonType | E | done 2026-10-29: `c ? u : i`, sibling classes, `c ? null : null`, `c ? 1 : true`, unqualified enum arms, `scoped` with `escaped` arms, at the positions 4.1 defines | 7 |
 | 04-1-40-arrayLiteralCommonType | O | done 2026-10-29: `[1, 2L]`, `[1, 2.5]`, `[u, 2]` and `[2, u]`, `[b, 300]`, `[[1, 2], [3]]` as `int*[]`, pointers, lifetime casts that make candidates agree | 7 |
 | 04-1-41-arrayLiteralNoCommonType | E | done 2026-10-29: `[]`, `[null]`, `[1, true]`, `[1, 2L, true]`, `[i, u]`, `[[1, 2], [3L]]`, sibling classes, mixed `scoped` and `escaped` elements | 7 |
-| 13-1-56-inferenceCommonType | O | done 2026-10-30: the 4.3 table in both orders (`long`, `uint`, `int` for `byte` with `300`, floating, `Base*`, `const int*` joins), literal arguments, conditional and `1 + 2u` arguments, three arguments, `null` beside a pointer, separate parameters, partial explicit arguments, named arguments and `out T`; the value rows wait for BUG-440 and `two(null, p)` for BUG-442 | 8 |
+| 13-1-56-inferenceCommonType | O | done 2026-10-30: the 4.3 table in both orders (`long`, `uint`, `int` for `byte` with `300`, floating, `Base*`, `const int*` joins), literal arguments, conditional and `1 + 2u` arguments, three arguments, `null` beside a pointer, separate parameters, partial explicit arguments, named arguments and `out T`. Added 2026-10-30 (BUG-440, BUG-442 fixed): the values a call receives (14 results, each argument converted to the inferred type) and `two(null, p)` | 8 |
 | 13-1-57-inferenceThroughQualifiers | O | done 2026-10-30: `const T*` from `int*` and `const int*`, `const T[]` from `int[]`, `T[]`, `T**`, `T*[]`, `Pair<T>*`, a second argument for `const T*`, `in T` beside `const T*`; `T?` is not allowed by the bootstrap | 8 |
-| 13-1-58-inferenceConflicts | E | done 2026-10-30: 30 diagnostics equal to the bootstrap: `two(i, u)` and the other sign, width and kind pairs, siblings, a conditional argument, exact-bound conflicts (`int*` with `long*` in both orders, `mix`), an `out` argument, `default`, a brace list, `[]`, a `string` for `const T[]`, `Derived*` for `Gen<T>*`, an implementer for `Reader<T>*`, `scoped` with `escaped`, explicit arguments; `null`-only parameters wait for BUG-443 | 8 |
-| 03-1-31-autoInitializerRejections | E | void call, `(null)`, `c ? null : null`, `[]` at the initializer; `const auto` and other modifiers on `auto`; no cascade after a failed operand | 9 |
-| 19-1-29-catchAutoBinding | O | `catch auto e` binds the error type | 9 |
+| 13-1-58-inferenceConflicts | E | done 2026-10-30: 33 diagnostics equal to the bootstrap: `two(i, u)` and the other sign, width and kind pairs, siblings, a conditional argument, exact-bound conflicts (`int*` with `long*` in both orders, `mix`), an `out` argument, `default`, a brace list, `[]`, a `string` for `const T[]`, `Derived*` for `Gen<T>*`, an implementer for `Reader<T>*`, `scoped` with `escaped`, explicit arguments, and (BUG-443 fixed) `one(null)`, `two(null, null)` and `pair(1, null)` at the name | 8 |
+| 03-1-31-autoInitializerRejections | E | done 2026-10-30: 27 diagnostics at the bootstrap's positions: void calls (function, method, conditional arms), `null`, `(null)`, `default`, `(default)`, conditionals of `null` and `default`, a brace list, `[]`, `([])`, `c ? [] : []`, no initializer; `const`, `fixed` and `stackalloc` before `auto` and `const` on a `foreach` variable; no inference error after a failed operand. `const auto x = 5;` and the `[null]` family are not in it (7.6) | 9 |
+| 19-1-29-catchAutoBinding | O | done 2026-10-30: `catch auto e` binds the error type (`Fault` and `int`), in an initializer, a statement and a loop, and the local is used as that type | 9 |
