@@ -850,11 +850,11 @@ is rejected as "Unknown type 'auto'"; and the extra errors after a failed
   (`.agents/skills/camp-coding/SKILL.md`, outside both repositories) has the same list, the generics
   paragraph and the matching rows of its deviations table.
 - **Where the docs follow the bootstrap and the plan differs.** 4.3 describes exact bounds joined with
-  lower bounds and an `out T` exact bound; the docs state the rules both agree on and record the mixed
-  case as `docs/OutstandingIssues.md` ISSUE-1 (`exchange(small, out wide)` is `int` in the bootstrap).
+  lower bounds and an `out T` exact bound; the docs state the plan's rule, and the bootstrap's difference
+  (`exchange(small, out wide)` is `int`) is BUG-448.
   The bootstrap ranks the widest candidate by `NumericRank` where the plan's C3 counts how many
   candidates convert to it; the docs state C3, and no row of any golden tells them apart.
-- **Found.** `auto kind = ready ? Kind.A : B;` and `[Kind.A, B]` are rejected by the bootstrap although
+- **Found.** BUG-448 above, and `auto kind = ready ? Kind.A : B;` and `[Kind.A, B]` are rejected by the bootstrap although
   5.2 and 4.1 step 3 accept them: BUG-447. Beta rejects them too (7.3); both change when it is fixed,
   with a row in 03-3-03 or 03-1-29.
 
