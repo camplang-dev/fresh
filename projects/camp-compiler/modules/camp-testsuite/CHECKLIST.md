@@ -978,6 +978,7 @@ Sources: [S10] — Cleanup, Destruction; [S14] — Goto; [L09] — try/catch, fi
 - [x] **20-1-16-cleanupArgumentTiming** (O, PASSING) — `value finally method(arguments)` calls the method on a hidden copy of the value when the block exits, with the arguments read at that time: a later assignment to an argument variable is seen, a cleanup in a nested block runs when that block ends, cleanups run newest first, and a `return` value is computed before its cleanups run. Output equals the bootstrap.
 - [x] **20-1-17-invalidCleanupMethod** (E, PASSING) — A cleanup method that returns a value is rejected at the method name with `SEMANTIC_FINALLY_CLEANUP_NOT_VOID`, at the bootstrap's lines and columns; a `void` method on a struct value or a class pointer is accepted. A cleanup naming an unknown member is `SEMANTIC_UNRESOLVED_NAME` at the name, and a wrong argument count or type is `SEMANTIC_NO_APPLICABLE_CALL` at the name or `SEMANTIC_INVALID_CONVERSION` at the argument (lines as the bootstrap; ticket d4e3).
 - [x] **20-1-18-gotoCleanupBypass** (O, PASSING) — Goto follows the documented cleanup-bypass rule rather than silently behaving like structured exit.
+- [x] **20-1-19-finallyDeleteArray** (O, PASSING) — `new int[n] finally delete` frees the array once on fall-through, `return`, `continue` and a `try`/`finally { delete }` return; a return that leaves the `try` does not free an array the `finally` deletes. Output equals the bootstrap.
 
 ### 20-2. Syntax-only coverage
 
