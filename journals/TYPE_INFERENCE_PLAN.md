@@ -15,8 +15,8 @@ done: beta implements them and goldens 03-1-25 to 03-1-34, 03-3-03,
 bugs BUG-433 to BUG-435. Bootstrap bugs BUG-438 to BUG-443 (B23 to B28 in 7.1: found in the sweep and in steps 7 and 8) were
 fixed on 2026-10-30; the rows and the one workaround that waited for them are in, checked against a Debug
 build of the bootstrap at the BUG-443 fix until the Release build is rebuilt. BUG-444 to BUG-446 (B29 to B31:
-found in step 9, `auto` over an array literal of only `null`, of only `default`, and over `[[]]`) are filed, and the rows
-they block are in no golden. The docs are updated last (step 10), and must cover 3.3 in full.
+found in step 9, `auto` over an array literal of only `null`, of only `default`, and over `[[]]`) were fixed on
+2026-10-30, and their rows are in 03-1-31. The docs are updated last (step 10), and must cover 3.3 in full.
 **The bootstrap is always fixed first**: each beta step starts only once the
 bootstrap bugs it lists are fixed, and every golden runs on the bootstrap first.
 Remove this file when every step below is done or recorded in its ticket.
@@ -822,9 +822,14 @@ is rejected as "Unknown type 'auto'"; and the extra errors after a failed
     the case for any unknown type (`const Foo a`), so it is not specific to `auto`.
   - `(auto)i` and `sizeof(auto)` are accepted or fail without a location in beta and are reported by the
     bootstrap at `auto`.
-  - Arrays of only `null` or of only `default` and `[[]]` under `auto`: beta reports them at the
-    initializer, as 4.1 says. The bootstrap fails natively for `[null]`, accepts `[default]` as
-    `#TARGET[]`, and stops on `[[]]` (BUG-444 to BUG-446), so no golden has them.
+  - Arrays of only `null` or of only `default` and `[[]]` under `auto` are reported at the initializer,
+    by both compilers now that BUG-444 to BUG-446 are fixed; 03-1-31 has `[null]`, `[null, null]`,
+    `[default]`, `[[]]` and `[[null]]`. Writing them found a beta bug: the element lookups of an array
+    literal searched for the list as a descendant, and a one-element literal has the same span as its
+    list, so `[[]]` found the enclosing list and recursed until the stack ended. The lookups
+    (`expressionCommonOperand`, the pointer-array check and the array lowering) take the literal's own
+    list now. `return a.length;` over an `int` result is reported by beta at the expression and by the
+    bootstrap at `length`; that difference is older than this plan and no golden has it.
 
 ## 8. Golden coverage
 
