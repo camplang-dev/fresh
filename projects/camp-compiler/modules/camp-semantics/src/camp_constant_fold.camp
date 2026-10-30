@@ -15,6 +15,20 @@ internal struct SemanticFoldedValue
 	SemanticPrimitiveKind type;
 	/// The value as a signed 64-bit number. An unsigned type keeps its bits.
 	long value;
+	/// A conditional whose arms are both literal-shaped integers: [value] is the smallest value it
+	/// can produce and [other] the largest. It converts to any type that holds both, but it is not
+	/// itself a constant, so [known] stays false.
+	bool alternative;
+	/// The largest value of an [alternative].
+	long other;
+}
+
+/// What a fold needs: the syntax tree, and the body being bound when casts, named constants and
+/// diagnostics are wanted. Without a body, only literals fold and nothing is reported.
+internal struct SemanticFoldScope
+{
+	SyntaxTree* tree;
+	SemanticBodyBindState* body;
 }
 
 /// Folds [expression] as far as it is a constant expression. With [report] set, an operation
@@ -25,27 +39,63 @@ internal SemanticFoldedValue semanticFoldBodyExpression(
 	SyntaxNodeDescriptor expression,
 	bool report)
 {
+	SemanticFoldScope scope = { state.tree, state };
+	return foldExpression(&scope, expression, report);
+}
+
+/// Folds [expression] by its literals alone: unsuffixed literals joined by operators, signs,
+/// `~`, parentheses and conditionals of such arms. A cast or a name is unknown, and nothing is
+/// reported, so a binder that has no body state can ask whether an operand is literal-shaped
+/// and what it holds (plan 3.3).
+internal SemanticFoldedValue semanticFoldLiteralShape(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor expression)
+{
+	SemanticFoldScope scope = { tree, null };
+	return foldExpression(&scope, expression, false);
+}
+
+/// Combines the folded operands of the binary operation [part] without reporting anything, for a
+/// binder that walks a chain of operators and needs the value of each partial result.
+internal SemanticFoldedValue semanticFoldCombine(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor part,
+	SemanticExecutableOperator operation,
+	SemanticFoldedValue left,
+	SemanticFoldedValue right)
+{
+	SemanticFoldScope scope = { tree, null };
+	return foldOperation(&scope, part, operation, left, right, false);
+}
+
+SemanticFoldedValue foldExpression(
+	SemanticFoldScope* scope,
+	SyntaxNodeDescriptor expression,
+	bool report)
+{
 	if (expression.id == (SyntaxId)0)
 		return default;
 	if (expression.kind == SyntaxNodeKind.LITERAL_EXPRESSION)
-		return foldLiteral(state, expression, false);
+		return foldLiteral(scope, expression, false);
 	if (expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
-		return semanticFoldBodyExpression(state,
-			expressionFirstChildExpression(state.tree, expression), report);
+		return foldExpression(scope,
+			expressionFirstChildExpression(scope.tree, expression), report);
 	if (expression.kind == SyntaxNodeKind.UNARY_EXPRESSION)
-		return foldUnary(state, expression, report);
+		return foldUnary(scope, expression, report);
+	if (expression.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+		return foldConditional(scope, expression);
 	if (expression.kind == SyntaxNodeKind.CAST_EXPRESSION)
-		return foldCast(state, expression);
+		return foldCast(scope, expression);
 	if (expression.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION
 		|| expression.kind == SyntaxNodeKind.POSTFIX_EXPRESSION)
-		return foldNamedConstant(state, expression);
+		return foldNamedConstant(scope, expression);
 	if (expression.kind != SyntaxNodeKind.BINARY_EXPRESSION)
 		return default;
 	uint partCount = 0;
-	while (semanticExecutableBinaryPart(state.tree, expression, partCount).id != (SyntaxId)0)
+	while (semanticExecutableBinaryPart(scope.tree, expression, partCount).id != (SyntaxId)0)
 		partCount++;
 	uint operatorIndex = 0;
-	return foldBinaryTree(state, expression, partCount, &operatorIndex, 1, report);
+	return foldBinaryTree(scope, expression, partCount, &operatorIndex, 1, report);
 }
 
 /// Returns the span a conversion or range failure of [expression] is reported at: the operator
@@ -72,22 +122,60 @@ internal TextSpan semanticFoldDiagnosticSpan(
 		}
 	}
 	SyntaxNodeDescriptor root = semanticExecutableBinaryPart(state.tree, expression, rootIndex);
-	return root.id == (SyntaxId)0 ? expression.span : foldOperatorSpan(state, root);
+	return root.id == (SyntaxId)0 ? expression.span : foldOperatorSpanOf(state, root);
 }
 
-/// Reports whether the integer constant [folded] fits the primitive [destination].
+/// Folds a conditional of two literal-shaped integer arms into an alternative holding the smallest
+/// and largest value it can produce, so the conditional adapts to a typed operand when it fits.
+SemanticFoldedValue foldConditional(SemanticFoldScope* scope, SyntaxNodeDescriptor expression)
+{
+	SemanticFoldedValue result = default;
+	SemanticFoldedValue whenTrue = foldExpression(scope,
+		expressionNthChildExpression(scope.tree, expression, 1), false);
+	SemanticFoldedValue whenFalse = foldExpression(scope,
+		expressionNthChildExpression(scope.tree, expression, 2), false);
+	if (!whenTrue.shaped || !whenFalse.shaped || whenTrue.floating || whenFalse.floating
+		|| !(whenTrue.known || whenTrue.alternative) || !(whenFalse.known || whenFalse.alternative))
+		return result;
+	long trueLargest = whenTrue.alternative ? whenTrue.other : whenTrue.value;
+	long falseLargest = whenFalse.alternative ? whenFalse.other : whenFalse.value;
+	result.shaped = true;
+	result.alternative = true;
+	result.value = whenTrue.value < whenFalse.value ? whenTrue.value : whenFalse.value;
+	result.other = trueLargest > falseLargest ? trueLargest : falseLargest;
+	return result;
+}
+
+/// Reports whether the integer constant [folded] fits the primitive [destination]; an
+/// alternative fits when both of its values do.
 internal bool semanticFoldedValueFits(SemanticFoldedValue folded, SemanticPrimitiveKind destination)
 {
-	bool negative = folded.value < 0;
+	if (folded.alternative)
+	{
+		SemanticFoldedValue first = folded;
+		first.alternative = false;
+		SemanticFoldedValue second = first;
+		second.value = folded.other;
+		return semanticFoldedValueFits(first, destination)
+			&& semanticFoldedValueFits(second, destination);
+	}
+	// A `ulong` keeps its bits in the signed value, so its top bit is not a sign.
+	bool negative = folded.value < 0 && folded.type != SemanticPrimitiveKind.ULONG;
 	ulong magnitude = negative ? 0ul - (ulong)folded.value : (ulong)folded.value;
 	if (negative && !semanticSignedPrimitive(destination))
 		return false;
 	return semanticIntegerLiteralFits(destination, magnitude, negative);
 }
 
-TextSpan foldOperatorSpan(SemanticBodyBindState* state, SyntaxNodeDescriptor part)
+TextSpan foldOperatorSpanOf(SemanticBodyBindState* state, SyntaxNodeDescriptor part)
 {
-	SyntaxNodeDescriptor operatorNode = bodyDirectNode(state.tree, part,
+	SemanticFoldScope scope = { state.tree, state };
+	return foldOperatorSpan(&scope, part);
+}
+
+TextSpan foldOperatorSpan(SemanticFoldScope* scope, SyntaxNodeDescriptor part)
+{
+	SyntaxNodeDescriptor operatorNode = bodyDirectNode(scope.tree, part,
 		SyntaxNodeKind.BINARY_OPERATOR, 0);
 	return operatorNode.id == (SyntaxId)0 ? part.span : operatorNode.span;
 }
@@ -103,13 +191,13 @@ bool foldComputedType(SemanticPrimitiveKind type) =>
 		|| type == SemanticPrimitiveKind.LONG || type == SemanticPrimitiveKind.ULONG;
 
 SemanticFoldedValue foldLiteral(
-	SemanticBodyBindState* state,
+	SemanticFoldScope* scope,
 	SyntaxNodeDescriptor literal,
 	bool negated)
 {
 	SemanticFoldedValue result = default;
 	fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] text = default;
-	uint length = bodyFirstToken(state.tree, literal, text);
+	uint length = bodyFirstToken(scope.tree, literal, text);
 	if (length == 0 || text[0] < '0' || text[0] > '9')
 		return result;
 	SemanticNumericLiteral parsed = semanticParseNumericLiteral(text[..length]);
@@ -121,35 +209,41 @@ SemanticFoldedValue foldLiteral(
 		result.shaped = parsed.suffix == SemanticNumericSuffix.NONE;
 		return result;
 	}
+	// An unsuffixed literal beyond `long` still converts to `ulong` by its value, as in
+	// `topBits == 0xffffffffffffffff`; it is a `ulong` constant holding those bits.
+	bool beyondLong = parsed.suffix == SemanticNumericSuffix.NONE && !negated
+		&& parsed.status == SemanticIntegerLiteralStatus.VALID
+		&& parsed.magnitude > 9223372036854775807ul;
 	if (parsed.status != SemanticIntegerLiteralStatus.VALID
-		|| !semanticNumericLiteralInRange(parsed, negated))
+		|| (!beyondLong && !semanticNumericLiteralInRange(parsed, negated)))
 		return result;
 	if (negated && parsed.suffix != SemanticNumericSuffix.NONE
 		&& parsed.suffix != SemanticNumericSuffix.LONG)
 		return result;
 	result.known = true;
 	result.shaped = parsed.suffix == SemanticNumericSuffix.NONE;
-	result.type = semanticNumericLiteralPrimitive(parsed, negated);
+	result.type = beyondLong ? SemanticPrimitiveKind.ULONG
+		: semanticNumericLiteralPrimitive(parsed, negated);
 	result.value = negated ? (long)(0ul - parsed.magnitude) : (long)parsed.magnitude;
 	return result;
 }
 
 SemanticFoldedValue foldUnary(
-	SemanticBodyBindState* state,
+	SemanticFoldScope* scope,
 	SyntaxNodeDescriptor expression,
 	bool report)
 {
 	SemanticFoldedValue result = default;
-	bool negate = expressionHasUnaryPrefix(state.tree, expression, "-");
-	bool identity = expressionHasUnaryPrefix(state.tree, expression, "+");
-	bool complement = expressionHasUnaryPrefix(state.tree, expression, "~");
+	bool negate = expressionHasUnaryPrefix(scope.tree, expression, "-");
+	bool identity = expressionHasUnaryPrefix(scope.tree, expression, "+");
+	bool complement = expressionHasUnaryPrefix(scope.tree, expression, "~");
 	if (!negate && !identity && !complement)
 		return result;
-	SyntaxNodeDescriptor operand = expressionLastChildExpression(state.tree, expression);
+	SyntaxNodeDescriptor operand = expressionLastChildExpression(scope.tree, expression);
 	// `-2147483648` is an `int` although `2147483648` alone is a `long`.
 	if (negate && operand.kind == SyntaxNodeKind.LITERAL_EXPRESSION)
-		return foldLiteral(state, operand, true);
-	SemanticFoldedValue inner = semanticFoldBodyExpression(state, operand, false);
+		return foldLiteral(scope, operand, true);
+	SemanticFoldedValue inner = foldExpression(scope, operand, false);
 	if (inner.floating || inner.failed)
 		return inner;
 	if (!inner.known)
@@ -169,7 +263,7 @@ SemanticFoldedValue foldUnary(
 		if (inner.value == minimum)
 		{
 			if (report)
-				reportBodyDiagnostic(state,
+				reportBodyDiagnostic(scope.body,
 					SemanticBodyDiagnosticCode.CONSTANT_OPERATION_OVERFLOW,
 					{ expression.span.start, 1 });
 			result.known = false;
@@ -181,10 +275,13 @@ SemanticFoldedValue foldUnary(
 	return result;
 }
 
-SemanticFoldedValue foldCast(SemanticBodyBindState* state, SyntaxNodeDescriptor expression)
+SemanticFoldedValue foldCast(SemanticFoldScope* scope, SyntaxNodeDescriptor expression)
 {
 	SemanticFoldedValue result = default;
-	SemanticTypeId type = expressionExplicitType(state.types, state.symbols, state.tree,
+	if (scope.body == null)
+		return result;
+	SemanticBodyBindState* state = scope.body;
+	SemanticTypeId type = expressionExplicitType(state.types, state.symbols, scope.tree,
 		expression, state.signature, state.target);
 	if (type.isNone())
 		return result;
@@ -195,8 +292,8 @@ SemanticFoldedValue foldCast(SemanticBodyBindState* state, SyntaxNodeDescriptor 
 	if (descriptor.getKind() != SemanticTypeKind.PRIMITIVE
 		|| !foldComputedType(descriptor.getPrimitive()))
 		return result;
-	SemanticFoldedValue inner = semanticFoldBodyExpression(state,
-		expressionLastChildExpression(state.tree, expression), false);
+	SemanticFoldedValue inner = foldExpression(scope,
+		expressionLastChildExpression(scope.tree, expression), false);
 	if (inner.failed)
 	{
 		result.failed = true;
@@ -210,13 +307,16 @@ SemanticFoldedValue foldCast(SemanticBodyBindState* state, SyntaxNodeDescriptor 
 	return result;
 }
 
-SemanticFoldedValue foldNamedConstant(SemanticBodyBindState* state, SyntaxNodeDescriptor expression)
+SemanticFoldedValue foldNamedConstant(SemanticFoldScope* scope, SyntaxNodeDescriptor expression)
 {
 	SemanticFoldedValue result = default;
+	if (scope.body == null)
+		return result;
+	SemanticBodyBindState* state = scope.body;
 	if (state.constants == null)
 		return result;
 	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(state.types,
-		state.signatures, state.symbols, state.tree, expression,
+		state.signatures, state.symbols, scope.tree, expression,
 		state.locals[..state.localCount], state.signature, state.target, state.constants);
 	if (!bound.constant || (uint)bound.referencedSymbol == 0)
 		return result;
@@ -248,27 +348,27 @@ long foldWrap(SemanticPrimitiveKind type, long value)
 }
 
 SemanticFoldedValue foldBinaryTree(
-	SemanticBodyBindState* state,
+	SemanticFoldScope* scope,
 	SyntaxNodeDescriptor expression,
 	uint partCount,
 	uint* operatorIndex,
 	uint minimumPrecedence,
 	bool report)
 {
-	SemanticFoldedValue left = semanticFoldBodyExpression(state,
-		semanticExecutableOperationOperand(state.tree, expression, *operatorIndex), false);
+	SemanticFoldedValue left = foldExpression(scope,
+		semanticExecutableOperationOperand(scope.tree, expression, *operatorIndex), false);
 	while (*operatorIndex < partCount)
 	{
-		SyntaxNodeDescriptor part = semanticExecutableBinaryPart(state.tree, expression,
+		SyntaxNodeDescriptor part = semanticExecutableBinaryPart(scope.tree, expression,
 			*operatorIndex);
-		SemanticExecutableOperator operation = semanticExecutableOperator(state.tree, part);
+		SemanticExecutableOperator operation = semanticExecutableOperator(scope.tree, part);
 		uint precedence = semanticExecutableOperatorPrecedence(operation);
 		if (precedence < minimumPrecedence)
 			break;
 		(*operatorIndex)++;
-		SemanticFoldedValue right = foldBinaryTree(state, expression, partCount, operatorIndex,
+		SemanticFoldedValue right = foldBinaryTree(scope, expression, partCount, operatorIndex,
 			precedence + 1, report);
-		left = foldOperation(state, part, operation, left, right, report);
+		left = foldOperation(scope, part, operation, left, right, report);
 	}
 	return left;
 }
@@ -299,7 +399,7 @@ SemanticPrimitiveKind foldCommonType(SemanticFoldedValue left, SemanticFoldedVal
 }
 
 SemanticFoldedValue foldOperation(
-	SemanticBodyBindState* state,
+	SemanticFoldScope* scope,
 	SyntaxNodeDescriptor part,
 	SemanticExecutableOperator operation,
 	SemanticFoldedValue left,
@@ -329,10 +429,10 @@ SemanticFoldedValue foldOperation(
 	}
 	if (!left.known || !right.known)
 		return result;
-	TextSpan span = foldOperatorSpan(state, part);
+	TextSpan span = foldOperatorSpan(scope, part);
 	if (operation == SemanticExecutableOperator.SHIFT_LEFT
 		|| operation == SemanticExecutableOperator.SHIFT_RIGHT)
-		return foldShift(state, span, operation, left, right, report);
+		return foldShift(scope, span, operation, left, right, report);
 	bool remainder = operation == SemanticExecutableOperator.REMAINDER;
 	bool bitwise = operation == SemanticExecutableOperator.BITWISE_AND
 		|| operation == SemanticExecutableOperator.BITWISE_OR
@@ -371,7 +471,7 @@ SemanticFoldedValue foldOperation(
 	if (overflow)
 	{
 		if (report)
-			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CONSTANT_OPERATION_OVERFLOW,
+			reportBodyDiagnostic(scope.body, SemanticBodyDiagnosticCode.CONSTANT_OPERATION_OVERFLOW,
 				span);
 		result.failed = true;
 		return result;
@@ -439,7 +539,7 @@ long foldLong(SemanticExecutableOperator operation, long a, long b, out bool ove
 }
 
 SemanticFoldedValue foldShift(
-	SemanticBodyBindState* state,
+	SemanticFoldScope* scope,
 	TextSpan span,
 	SemanticExecutableOperator operation,
 	SemanticFoldedValue left,
@@ -451,7 +551,7 @@ SemanticFoldedValue foldShift(
 	if (right.value < 0 || right.value >= (long)width)
 	{
 		if (report)
-			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CONSTANT_SHIFT_COUNT_INVALID,
+			reportBodyDiagnostic(scope.body, SemanticBodyDiagnosticCode.CONSTANT_SHIFT_COUNT_INVALID,
 				span);
 		result.failed = true;
 		return result;
@@ -479,7 +579,7 @@ SemanticFoldedValue foldShift(
 		if (overflow)
 		{
 			if (report)
-				reportBodyDiagnostic(state,
+				reportBodyDiagnostic(scope.body,
 					SemanticBodyDiagnosticCode.CONSTANT_OPERATION_OVERFLOW, span);
 			result.failed = true;
 			return result;

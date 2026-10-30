@@ -6,12 +6,13 @@ BUG-416 to BUG-427 were filed and fixed, and the sweep rebuilt beta with the
 fixed bootstrap on 2026-10-29. The sweep also found BUG-428 to BUG-431
 (table 7.1), and later BUG-432 to BUG-437; all of BUG-416 to BUG-437 are fixed in
 the bootstrap (release build of 2026-10-29 15:13), and the sweep workarounds that
-they made redundant are reverted in beta. Steps 3, 4, 5 and 6 (literals and suffixes, the
-implicit numeric table, target typing and constant folding, enum member target typing) are
-done: beta implements them and goldens 03-1-25 to 03-1-28, 03-1-32 to 03-1-34, 03-3-03,
-03-3-05, 04-1-39, 10-1-17 and 10-1-18 pass, equal to the bootstrap. The rulings of
+they made redundant are reverted in beta. Steps 3 to 7 (literals and suffixes, the
+implicit numeric table, target typing and constant folding, enum member target typing, best
+common type with operator operand typing and the lifetime match) are
+done: beta implements them and goldens 03-1-25 to 03-1-30, 03-1-32 to 03-1-34, 03-3-03,
+03-3-05, 04-1-39, 04-1-40, 04-1-41, 10-1-17 and 10-1-18 pass, equal to the bootstrap. The rulings of
 2026-10-29 (6.2) added literal-shaped expressions and constant folding (3.3) and
-bugs BUG-433 to BUG-435. Steps 6 to 9 are no longer blocked on a bootstrap bug;
+bugs BUG-433 to BUG-435. Steps 8 and 9 are no longer blocked on a bootstrap bug;
 one new bootstrap bug, BUG-438 (a `const` unsigned operand narrower than the other
 operand), is filed and has one beta workaround (B23). The docs are updated last (step 10), and must cover 3.3 in full.
 **The bootstrap is always fixed first**: each beta step starts only once the
@@ -553,7 +554,7 @@ that once for the whole plan.
 | 4 | Beta: implicit numeric table (3.2) (done 2026-10-29: goldens 10-1-17 and 10-1-18). Beta follows the ruled table for all 256 pairs; the table is the one `semanticPrimitiveConvertsImplicitly` function, and arithmetic operand typing keeps its old width rule until step 7. A range expression and a `^n` are `nuint` values whatever integer their bounds are, so the language converts them and the table does not apply; property resolution gains the integer-adaptation retry that calls have | 2 (B4, B21, B22, sweep) |
 | 5 | Beta: expected-type plumbing in the body binder, so a target reaches conditional arms, array elements and initializer lists (4.2). This is the structural change behind steps 6 and 7; ticket 5fd2 recorded its absence. Also literal-shaped expressions for targets, constant folding in natural types with its overflow and shift errors, and named constants as `(T)value` (3.3) (done 2026-10-29: goldens 03-1-28 and 04-1-39). See 7.2 for how it is built | 3, 4, 2 (B19, B20) |
 | 6 | Beta: enum member target typing (5.2) (done 2026-10-29: goldens 03-3-03 and 03-3-05; 7.3 says what it built and what the bootstrap leaves out) | 5, 2 (B11) |
-| 7 | Beta: best common type for untargeted conditionals and array literals (4.1), operator operands in either order, literal-shaped operands (3.3), nested literals as `E*`, the lifetime match | 5, 2 (B5, B10, B14, B15, B19) |
+| 7 | Beta: best common type for untargeted conditionals and array literals (4.1), operator operands in either order, literal-shaped operands (3.3), nested literals as `E*`, the lifetime match (done 2026-10-29: goldens 03-1-29, 03-1-30, 04-1-40, 04-1-41 and the operand rows of 03-1-32 and 03-1-33; 7.4 says what it built and what is left out) | 5, 2 (B5, B10, B14, B15, B19) |
 | 8 | Beta: generic inference with bounds and the best common type, located diagnostics, `const T*`, the silent `string` to `const T[]` acceptance (4.3) | 7, 2 (B6, B9) |
 | 9 | Beta: `auto` diagnostics, `catch auto`, and rejecting modifiers on `auto` (5.1) | 7, 2 (B7) |
 | 10 | Docs (dev), last: semantics 03 adds "Implicit Numeric Conversions" (3.2); semantics 14 adds "Numeric Literal Types" (3.1, folding in Integer Literal Target Ranges), "Best Common Type" (4.1, 4.2), adds "Constant Expressions and Literal-Shaped Expressions" (3.3: the principle that a target never changes the type an operation is computed in, the definition, conversion to targets and operands, folding in natural types, the overflow and shift errors, named constants as `(T)value`, floating, the exclusions, and the 3.3 table); extends Local Type Inference (5.1) and generalises Enum Comparisons into "Enum Member Target Typing" (5.2); semantics 04 Common Type Inference points at Best Common Type and keeps the `dependent const` refinement; semantics 06 adds "Type Argument Inference" (4.3); semantics 12 states that emitted C arithmetic is as written, with the conversion at the target (3.3); language 04 and 18 gain the suffix table, and 18 the literal-shaped rule with `1u << n` and `uint mask = 1u << 31`; language 11 describes an inline constant as `(T)value` with an example of what does and does not convert (3.3, R2); language 11 and 13 get short examples | 2 to 9 |
@@ -699,6 +700,48 @@ is rejected as "Unknown type 'auto'"; and the extra errors after a failed
   generic call whose argument is an unresolved name (`tn(DEVICE)`), the position differs; that
   is step 8.
 
+### 7.4 What step 7 built
+
+- **One best common type, in the expression binder.** `camp_common_type.camp`
+  (`expressionBestCommonType`) mirrors the bootstrap's `BestExpressionType`: `null`, `default`, a brace
+  list and an empty `[]` offer no candidate; the candidates are the distinct natural types of the
+  other expressions; a candidate survives when every expression converts to it implicitly (or is a
+  literal-shaped integer whose values fit); the result is the first survivor that every survivor
+  converts to. `describeSemanticExpression` uses it for `ARRAY_EXPRESSION` and
+  `CONDITIONAL_EXPRESSION`, so `auto`, arguments and every untargeted use see one type. A nested
+  array literal inside an array literal is `E*`. An operand that is already an error leaves the
+  join silently untyped.
+- **Targets still come first.** Nodes validated against a target are recorded
+  (`bodyMarkTargetedArray`); an `auto` initializer is never recorded (`bodyInAutoInitializer`).
+  `validateSemanticUntargetedArrays` reports `NO_COMMON_TYPE` for the rest, at the operand the
+  bootstrap names: the first expression the widest candidate does not accept, widest meaning the
+  bootstrap's `NumericRank` (non-numbers lowest, a tie to the earlier). This differs from the wording
+  of Q14 but is what the bootstrap reports, and the position is what the goldens check.
+- **Operator operands.** `camp_binary_type.camp` (`semanticBinaryPairType`) types a numeric pair as
+  the bootstrap's `UsualArithmeticConversion`: left to right, then right to left, each followed by
+  promotion, then both promoted; no conversion is `NO_COMMON_TYPE` at the operator. Shifts keep the
+  promoted left type; comparisons do not promote. A literal-shaped integer operand takes the other
+  operand's integer type when its value fits (`1 + 2u` is `uint`, `-1 + 2u` has no common type);
+  characters do not adapt, and a conditional of literal arms counts by the minimum and maximum of
+  its arms (`SemanticFoldedValue.alternative`). The binder, the validator and the lowering share
+  the one function, and the binary tree is walked precedence-climbing so the fold of a
+  subexpression is known at its parent. Folding works without a body (`SemanticFoldScope`).
+- **Lifetimes (ruling L).** `lifetimeCheckCommonPointers` requires the pointer arms or elements of
+  an untargeted join to share one of `SCOPED`, `UNSCOPED`, `ESCAPED`, skipping `NONE`, `UNKNOWN`,
+  `null` and `default`, and reports `LIFETIME_COMMON_MISMATCH` at the first that differs.
+- **Lowering.** Conditional arms convert to the result type when it is numeric or a pointer; a
+  `default` arm takes the result type as its context.
+- **Left out.**
+  - The enum candidate in an untargeted join (`c ? Kind.A : B`): the bootstrap still treats the
+    unqualified name as unresolved.
+  - `auto` diagnostics for `[]`, `[null]`, `c ? null : null`, `c ? default : default` (step 9).
+  - Beta accepts `null` beside an optional (`c ? oi : null`, `[oi, null]`) where the bootstrap
+    rejects it; `[[b, d], [d]]` (`Base**` with `Derived**`) is accepted by the bootstrap and
+    rejected by beta.
+  - Bootstrap emission bugs the goldens avoid: a conditional that mixes a payload and an optional
+    emits `specified = true` on the false path (BUG-439), a struct `default` arm, arrays of
+    optionals, `[null, null]` and `[[1, 2], []]`.
+
 ## 8. Golden coverage
 
 Proposed IDs are the next free or reusable ones; names are provisional.
@@ -712,15 +755,15 @@ Proposed IDs are the next free or reusable ones; names are provisional.
 | 10-1-18-implicitNumericRejections | E | every rejected pair: narrowing, sign changes, `double` to `float`, integer to character, `char` to `byte`, `wchar` to `short`, and the `achar` pairs with `char`, `wchar` and `uchar`. Added 2026-10-29: 151 declarations, same positions on both compilers | 4 |
 | 03-1-28-conditionalTargetTyping | O | `long r = c ? i : l`, `float f = c ? 1 : 2.5`, arm conversion for arguments and returns. Added 2026-10-29, equal on both compilers: 28 values through a declaration, assignment, compound assignment, result, argument, struct field and array element | 5 |
 | 04-1-39-arrayLiteralTargetTyping | O | `float[] f = [1, 2.5]`, `long[]` from mixed literals, a targeted `int*[]` of nested literals. Added 2026-10-29, equal on both compilers: 11 values | 5 |
-| 03-1-32-literalShapedTargets | O | done 2026-10-29: the valid rows of the 3.3 table for every target kind, `inline uint` from a product, folded `double` constants rounded once to `float`; the rows with operands in both orders (`1 + 2u`) join in step 7 | 5, 7 |
+| 03-1-32-literalShapedTargets | O | done 2026-10-29: the valid rows of the 3.3 table for every target kind, `inline uint` from a product, folded `double` constants rounded once to `float`; the operand rows (`1 + 2u`, `2u + 1`, comparisons, widths) were added in step 7 | 5, 7 |
 | 03-1-34-literalSuffixMalformed | E | done 2026-10-29: `5uu`, `1.5u`, `5lul`, `1.5l`, `1.5fd`, `5uf`, `5lll` and upper and mixed case, each at the literal; a valid suffix beside them is not reported | 3 |
-| 03-1-33-constantFoldingRejections | E | done 2026-10-29 (the `1 + 2u` rows join in step 7): the error rows of 3.3 (arm out of range, overflow, oversized shift, run-time sum of literal conditionals, suffixed arms for `byte`, `int` named constant to `nuint`) at their positions | 5, 7 |
+| 03-1-33-constantFoldingRejections | E | done 2026-10-29 (the `1 + 2u` rows were added in step 7): the error rows of 3.3 (arm out of range, overflow, oversized shift, run-time sum of literal conditionals, suffixed arms for `byte`, `int` named constant to `nuint`) at their positions | 5, 7 |
 | 03-3-05-targetTypedEnumLookup | O | done 2026-10-29: every context in 5.2 that the bootstrap supports (declaration, assignment, compound assignment, result, argument, constructor argument, default argument, top-level variable initializer, array element, brace initializer item, conditional arm, switch label, optional, flags, both sides of a comparison), ties broken by the target, and a local or parameter named like a member; the enum candidate in an untargeted `?:` waits for step 7 | 6 |
 | 03-3-03-enumTargetRejections | E | done 2026-10-29 (reuses the free ID): no target (`auto`, a cast, an `int` target, `int ==`, an untargeted `?:` or array literal, a name two enums share), a member the target enum lacks, a member of another enum; 25 lines and columns, equal to the bootstrap | 6 |
-| 03-1-29-conditionalCommonType | O | the 4.1 table, both operand orders, pointers, `null` arms, optionals, `dependent const`, lifetime casts that make arms agree | 7 |
-| 03-1-30-conditionalNoCommonType | E | `c ? u : i`, sibling classes, `c ? null : null`, `c ? 1 : true`, unqualified enum arms, `scoped` with `escaped` arms, at the positions 4.1 defines | 7 |
-| 04-1-40-arrayLiteralCommonType | O | `[1, 2L]`, `[1, 2.5]`, `[u, 2]` and `[2, u]`, `[b, 300]`, `[[1, 2], [3]]` as `int*[]`, pointers, lifetime casts that make candidates agree | 7 |
-| 04-1-41-arrayLiteralNoCommonType | E | `[]`, `[null]`, `[1, true]`, `[1, 2L, true]`, `[i, u]`, `[[1, 2], [3L]]`, sibling classes, mixed `scoped` and `escaped` elements | 7 |
+| 03-1-29-conditionalCommonType | O | done 2026-10-29: the 4.1 table, both operand orders, pointers, `null` arms, optionals, `dependent const`, lifetime casts that make arms agree | 7 |
+| 03-1-30-conditionalNoCommonType | E | done 2026-10-29: `c ? u : i`, sibling classes, `c ? null : null`, `c ? 1 : true`, unqualified enum arms, `scoped` with `escaped` arms, at the positions 4.1 defines | 7 |
+| 04-1-40-arrayLiteralCommonType | O | done 2026-10-29: `[1, 2L]`, `[1, 2.5]`, `[u, 2]` and `[2, u]`, `[b, 300]`, `[[1, 2], [3]]` as `int*[]`, pointers, lifetime casts that make candidates agree | 7 |
+| 04-1-41-arrayLiteralNoCommonType | E | done 2026-10-29: `[]`, `[null]`, `[1, true]`, `[1, 2L, true]`, `[i, u]`, `[[1, 2], [3L]]`, sibling classes, mixed `scoped` and `escaped` elements | 7 |
 | 13-1-56-inferenceCommonType | O | the 4.3 table in both orders, literal lower bounds, `out T` exact bounds, partial explicit arguments | 8 |
 | 13-1-57-inferenceThroughQualifiers | O | `const T*` from `int*`, `const T[]` from `int[]`, nested instances | 8 |
 | 13-1-58-inferenceConflicts | E | `two(i, u)`, siblings, `null`-only, `default`, exact-bound conflicts (`int*` with `long*`), mixed `scoped` and `escaped` bounds, `string` to `const T[]`, `Derived*` to `Base<T>*`, located name-plus-argument diagnostics | 8 |

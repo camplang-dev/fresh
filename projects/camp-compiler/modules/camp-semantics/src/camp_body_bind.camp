@@ -19,9 +19,11 @@ internal struct SemanticBodyBindState
 	bool resourceFailed;
 	/// The within policy of the source file: 0 is not yet read, 1 implicit and 2 explicit.
 	byte withinPolicy;
-	/// Start offsets of array literals that were checked against a target type.
-	fixed uint[64] targetedArrays;
+	/// Start offsets of array literals and conditionals that were checked against a target type.
+	fixed uint[512] targetedArrays;
 	uint targetedArrayCount;
+	/// More were marked than fit, so none is known to be untargeted.
+	bool targetedOverflow;
 }
 
 /// Binds one requested body and only the callable bodies it directly depends on.
@@ -392,7 +394,8 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 		else if (node.kind == SyntaxNodeKind.SYMBOLOF_EXPRESSION)
 			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_EXPRESSION, node.span);
 		else if (node.kind == SyntaxNodeKind.DEFAULT_EXPRESSION
-			&& bodyDefaultHasNoTarget(state.tree, node))
+			&& bodyDefaultHasNoTarget(state.tree, node)
+			&& !bodyDefaultJoinedByCommonType(state, node))
 			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_EXPRESSION, node.span);
 		else if ((node.kind == SyntaxNodeKind.CAST_EXPRESSION
 				|| node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
@@ -1047,51 +1050,72 @@ void validateSemanticStringLiteral(
 /// so its elements do not have to agree with each other (plan 4.2).
 void bodyMarkTargetedArray(SemanticBodyBindState* state, SyntaxNodeDescriptor array)
 {
+	// An `auto` local takes the common type of its initializer, so nothing targets the initializer.
+	if (bodyInAutoInitializer(state, array))
+		return;
 	if (state.targetedArrayCount < state.targetedArrays.length)
 		state.targetedArrays[state.targetedArrayCount++] = array.span.start;
+	else
+		state.targetedOverflow = true;
 }
 
-/// Checks the array literals that no target type reached, once every target has been applied.
+/// Checks the array literals and conditionals that no target type reached, once every target has
+/// been applied: their elements or arms must have a best common type (plan 4.1).
 void validateSemanticUntargetedArrays(SemanticBodyBindState* state)
 {
-	for (uint index = 0; index < state.tree.getNodeCount(); index++)
-	{
-		SyntaxNodeDescriptor node = default;
-		if (!state.tree.getNode(index, out node) || node.kind != SyntaxNodeKind.ARRAY_EXPRESSION
-			|| !bodySpanContains(state.body.span, node.span))
-			continue;
-		bool targeted = false;
-		for (uint marked = 0; marked < state.targetedArrayCount; marked++)
-			if (state.targetedArrays[marked] == node.span.start)
-				targeted = true;
-		if (!targeted)
-			validateSemanticArrayElements(state, node);
-	}
-}
-
-void validateSemanticArrayElements(
-	SemanticBodyBindState* state,
-	SyntaxNodeDescriptor array)
-{
-	SemanticTypeId elementType = (SemanticTypeId)0;
+	if (state.targetedOverflow)
+		return;
 	for (uint index = 0; index < state.tree.getNodeCount(); index++)
 	{
 		SyntaxNodeDescriptor node = default;
 		if (!state.tree.getNode(index, out node)
-			|| node.kind != SyntaxNodeKind.LITERAL_EXPRESSION
-			|| !bodySpanContains(array.span, node.span))
+			|| (node.kind != SyntaxNodeKind.ARRAY_EXPRESSION
+				&& node.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+			|| !bodySpanContains(state.body.span, node.span))
 			continue;
-		SemanticTypeId current = expressionLiteralType(state.types, state.tree, node);
-		if (elementType.isNone())
-			elementType = current;
-		else if (!current.isNone() && current != elementType
-			&& !(bodyIntegerPrimitive(state.types, current)
-				&& bodyIntegerPrimitive(state.types, elementType)))
-		{
-			reportBodyConversion(state, node.span, current, elementType);
-			return;
-		}
+		if (!bodyNodeTargeted(state, node))
+			validateSemanticCommonType(state, node);
 	}
+}
+
+/// Reports whether [node] is the initializer of an `auto` local, or an arm, element or parenthesized
+/// part of one, so that no type is asked of it from outside.
+bool bodyInAutoInitializer(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor parent = state.tree.getParent(node.id);
+	while (parent.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION
+		|| parent.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION
+		|| parent.kind == SyntaxNodeKind.EXPRESSION_LIST
+		|| parent.kind == SyntaxNodeKind.ARRAY_EXPRESSION)
+		parent = state.tree.getParent(parent.id);
+	if (parent.kind != SyntaxNodeKind.ASSIGNMENT)
+		return false;
+	return bodyDeclaresAuto(state, state.tree.getParent(parent.id));
+}
+
+/// Reports whether the array literal or conditional [node] was checked against a target type.
+internal bool bodyNodeTargeted(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	if (state.targetedOverflow)
+		return true;
+	for (uint marked = 0; marked < state.targetedArrayCount; marked++)
+		if (state.targetedArrays[marked] == node.span.start)
+			return true;
+	return false;
+}
+
+/// Reports the expression of the array literal or conditional [node] that has no common type with
+/// the others, when there is none (plan 4.1).
+void validateSemanticCommonType(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node)
+{
+	SemanticCommonTypeResult common = expressionBestCommonType(state.types, state.signatures,
+		state.symbols, state.tree, node, state.locals[..state.localCount], state.signature,
+		state.target, state.constants);
+	if (common.failed)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NO_COMMON_TYPE,
+			expressionCommonOperand(state.tree, node, common.incompatible).span);
 }
 
 void validateSemanticInitializerShape(
@@ -1793,6 +1817,7 @@ bool validateSemanticConditionalArms(
 {
 	if (expression.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION)
 		return false;
+	bodyMarkTargetedArray(state, expression);
 	for (uint arm = 1; arm <= 2; arm++)
 	{
 		SyntaxNodeDescriptor value = expressionNthChildExpression(state.tree, expression, arm);
@@ -2533,11 +2558,13 @@ SemanticTypeId validateSemanticBinaryTree(
 	uint partCount,
 	uint* operatorIndex,
 	uint minimumPrecedence,
-	SemanticTypeId* identityResult = null)
+	SemanticTypeId* identityResult = null,
+	SemanticFoldedValue* foldResult = null)
 {
 	SyntaxNodeDescriptor first = semanticExecutableOperationOperand(
 		state.tree, expression, *operatorIndex);
 	uint leftStart = first.span.start;
+	SemanticFoldedValue leftFold = semanticFoldLiteralShape(state.tree, first);
 	SemanticBoundExpressionDescriptor firstBound = first.id == (SyntaxId)0 ? default
 		: describeSemanticExpression(state.types, state.signatures, state.symbols,
 			state.tree, first, state.locals[..state.localCount], state.signature,
@@ -2556,8 +2583,9 @@ SemanticTypeId validateSemanticBinaryTree(
 			break;
 		(*operatorIndex)++;
 		SemanticTypeId rightIdentity = (SemanticTypeId)0;
+		SemanticFoldedValue rightFold = default;
 		SemanticTypeId right = validateSemanticBinaryTree(state, expression, partCount,
-			operatorIndex, precedence + 1, &rightIdentity);
+			operatorIndex, precedence + 1, &rightIdentity, &rightFold);
 		TextSpan leftSpan = { leftStart, part.span.start - leftStart };
 		bool representedOperand = bodyTypeIsRepresentedParameter(state, left)
 			|| bodyTypeIsRepresentedParameter(state, right);
@@ -2591,6 +2619,15 @@ SemanticTypeId validateSemanticBinaryTree(
 			else if (bodyNominalComparisonMismatch(state, left, right))
 				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_COMPARISON,
 					part.span);
+			else if (!left.isNone() && !right.isNone())
+			{
+				// Two numbers compare when one converts to the other; `int` and `uint` do not.
+				bool noCommonType = false;
+				semanticBinaryPairType(state.types, state.target, operation, left, leftFold, right,
+					rightFold, out noCommonType);
+				if (noCommonType)
+					reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NO_COMMON_TYPE, part.span);
+			}
 			else if (operation != SemanticExecutableOperator.EQUAL
 				&& operation != SemanticExecutableOperator.NOT_EQUAL
 				&& (bodyTypeIsNewtype(state, left) || bodyTypeIsNewtype(state, right)))
@@ -2627,11 +2664,25 @@ SemanticTypeId validateSemanticBinaryTree(
 			}
 			else if (left.isNone())
 				left = right;
+			else if (!right.isNone())
+			{
+				bool noCommonType = false;
+				left = semanticBinaryPairType(state.types, state.target, operation, left, leftFold,
+					right, rightFold, out noCommonType);
+				if (noCommonType)
+				{
+					reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NO_COMMON_TYPE, part.span);
+					left = (SemanticTypeId)0;
+				}
+			}
 		}
 		leftIdentity = (SemanticTypeId)0;
+		leftFold = semanticFoldCombine(state.tree, part, operation, leftFold, rightFold);
 	}
 	if (identityResult != null)
 		*identityResult = leftIdentity;
+	if (foldResult != null)
+		*foldResult = leftFold;
 	return left;
 }
 
@@ -6224,6 +6275,22 @@ internal SyntaxNodeDescriptor bodyFirstExpressionDescendant(
 			result = node;
 	}
 	return result;
+}
+
+/// Reports whether the `default` [expression] is an arm or element that the best common type of its
+/// conditional or array literal gives a type (plan 4.1), so an `auto` local still has one.
+bool bodyDefaultJoinedByCommonType(SemanticBodyBindState* state, SyntaxNodeDescriptor expression)
+{
+	SyntaxNodeDescriptor parent = state.tree.getParent(expression.id);
+	while (parent.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION
+		|| parent.kind == SyntaxNodeKind.EXPRESSION_LIST)
+		parent = state.tree.getParent(parent.id);
+	if (parent.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION
+		&& parent.kind != SyntaxNodeKind.ARRAY_EXPRESSION)
+		return false;
+	return !expressionBestCommonType(state.types, state.signatures, state.symbols, state.tree,
+		parent, state.locals[..state.localCount], state.signature, state.target,
+		state.constants).type.isNone();
 }
 
 bool bodyDefaultHasNoTarget(SyntaxTree* tree, SyntaxNodeDescriptor expression)
