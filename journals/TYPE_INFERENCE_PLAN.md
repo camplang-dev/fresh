@@ -16,7 +16,7 @@ bugs BUG-433 to BUG-435. Bootstrap bugs BUG-438 to BUG-443 (B23 to B28 in 7.1: f
 fixed on 2026-10-30; the rows and the one workaround that waited for them are in, checked against a Debug
 build of the bootstrap at the BUG-443 fix until the Release build is rebuilt. BUG-444 to BUG-446 (B29 to B31:
 found in step 9, `auto` over an array literal of only `null`, of only `default`, and over `[[]]`) were fixed on
-2026-10-30, and their rows are in 03-1-31. The docs are updated last (step 10), and must cover 3.3 in full.
+2026-10-30, and their rows are in 03-1-31. The docs were updated last (step 10, done 2026-10-30: 7.7) and cover 3.3 in full.
 **The bootstrap is always fixed first**: each beta step starts only once the
 bootstrap bugs it lists are fixed, and every golden runs on the bootstrap first.
 Remove this file when every step below is done or recorded in its ticket.
@@ -559,7 +559,7 @@ that once for the whole plan.
 | 7 | Beta: best common type for untargeted conditionals and array literals (4.1), operator operands in either order, literal-shaped operands (3.3), nested literals as `E*`, the lifetime match (done 2026-10-29: goldens 03-1-29, 03-1-30, 04-1-40, 04-1-41 and the operand rows of 03-1-32 and 03-1-33; 7.4 says what it built and what is left out) | 5, 2 (B5, B10, B14, B15, B19) |
 | 8 | Beta: generic inference with bounds and the best common type, located diagnostics, `const T*`, the silent `string` to `const T[]` acceptance (4.3) (done 2026-10-30: goldens 13-1-56 to 13-1-58; 7.5 says what it built and where it follows the bootstrap rather than the wording of 4.3) | 7, 2 (B6, B9) |
 | 9 | Beta: `auto` diagnostics, `catch auto`, and rejecting modifiers on `auto` (5.1) (done 2026-10-30: goldens 03-1-31 and 19-1-29; 7.6 says what it built and what the bootstrap leaves out) | 7, 2 (B7) |
-| 10 | Docs (dev), last: semantics 03 adds "Implicit Numeric Conversions" (3.2); semantics 14 adds "Numeric Literal Types" (3.1, folding in Integer Literal Target Ranges), "Best Common Type" (4.1, 4.2), adds "Constant Expressions and Literal-Shaped Expressions" (3.3: the principle that a target never changes the type an operation is computed in, the definition, conversion to targets and operands, folding in natural types, the overflow and shift errors, named constants as `(T)value`, floating, the exclusions, and the 3.3 table); extends Local Type Inference (5.1) and generalises Enum Comparisons into "Enum Member Target Typing" (5.2); semantics 04 Common Type Inference points at Best Common Type and keeps the `dependent const` refinement; semantics 06 adds "Type Argument Inference" (4.3); semantics 12 states that emitted C arithmetic is as written, with the conversion at the target (3.3); language 04 and 18 gain the suffix table, and 18 the literal-shaped rule with `1u << n` and `uint mask = 1u << 31`; language 11 describes an inline constant as `(T)value` with an example of what does and does not convert (3.3, R2); language 11 and 13 get short examples | 2 to 9 |
+| 10 | Docs (dev), last: semantics 03 adds "Implicit Numeric Conversions" (3.2); semantics 14 adds "Numeric Literal Types" (3.1, folding in Integer Literal Target Ranges), "Best Common Type" (4.1, 4.2), adds "Constant Expressions and Literal-Shaped Expressions" (3.3: the principle that a target never changes the type an operation is computed in, the definition, conversion to targets and operands, folding in natural types, the overflow and shift errors, named constants as `(T)value`, floating, the exclusions, and the 3.3 table); extends Local Type Inference (5.1) and generalises Enum Comparisons into "Enum Member Target Typing" (5.2); semantics 04 Common Type Inference points at Best Common Type and keeps the `dependent const` refinement; semantics 06 adds "Type Argument Inference" (4.3); semantics 12 states that emitted C arithmetic is as written, with the conversion at the target (3.3); language 04 and 18 gain the suffix table, and 18 the literal-shaped rule with `1u << n` and `uint mask = 1u << 31`; language 11 describes an inline constant as `(T)value` with an example of what does and does not convert (3.3, R2); language 11 and 13 get short examples | 2 to 9 (done 2026-10-30: 7.7) |
 
 Every step from 3 to 9 also re-runs the existing goldens it can affect
 (03-1-01, 03-1-02, 03-1-09, 03-1-17, 10-1-01, 10-1-02, 10-1-15, 13-1-01) and
@@ -830,6 +830,33 @@ is rejected as "Unknown type 'auto'"; and the extra errors after a failed
     (`expressionCommonOperand`, the pointer-array check and the array lowering) take the literal's own
     list now. `return a.length;` over an `int` result is reported by beta at the expression and by the
     bootstrap at `length`; that difference is older than this plan and no golden has it.
+
+### 7.7 What step 10 did
+
+- **Semantics.** 03 has the implicit numeric table and its principles (3.2). 14 is reorganised into Local
+  Type Inference (5.1, with the bootstrap fixers' array rules kept), Numeric Literal Types (3.1, with the
+  old Integer Literal Target Ranges folded in), Constant Expressions And Literal-Shaped Expressions
+  (3.3 in full), Numeric Operand Types, Best Common Type (4.1 and 4.2) and Enum Member Target Typing
+  (5.2, replacing Enum Comparisons). 04 Common Type Inference points at Best Common Type and keeps the
+  `dependent const` step. 06 has Type Argument Inference (4.3). 12 has Numeric Expression Emission and
+  the `#define NAME ((T)value)` form. The semantics index lists the new sections.
+- **Language guide.** 04 gains Numeric Literals And Conversions (suffix table, the conversion rules), 18
+  gains the `auto` rules, Literal Expressions And Constants (`1u << n`, `uint mask = 1u << 31`) and Mixed
+  Types In Conditionals And Array Literals, 11 gains the inline constant as `(T)value` and the lookup
+  order for enum members, 13 gains Inferring Type Arguments. Every example was compiled with the
+  bootstrap and with beta, with the same result.
+- **LLM guide and skill.** `camp-llm-coding-guide.md` has a compact Numeric Literals, Conversions, And
+  `auto` list, an inference paragraph under Generics and four anti-pattern rows. The `camp-coding` skill
+  (`.agents/skills/camp-coding/SKILL.md`, outside both repositories) has the same list, the generics
+  paragraph and the matching rows of its deviations table.
+- **Where the docs follow the bootstrap and the plan differs.** 4.3 describes exact bounds joined with
+  lower bounds and an `out T` exact bound; the docs state the rules both agree on and record the mixed
+  case as `docs/OutstandingIssues.md` ISSUE-1 (`exchange(small, out wide)` is `int` in the bootstrap).
+  The bootstrap ranks the widest candidate by `NumericRank` where the plan's C3 counts how many
+  candidates convert to it; the docs state C3, and no row of any golden tells them apart.
+- **Found.** `auto kind = ready ? Kind.A : B;` and `[Kind.A, B]` are rejected by the bootstrap although
+  5.2 and 4.1 step 3 accept them: BUG-447. Beta rejects them too (7.3); both change when it is fixed,
+  with a row in 03-3-03 or 03-1-29.
 
 ## 8. Golden coverage
 
