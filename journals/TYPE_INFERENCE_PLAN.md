@@ -6,15 +6,15 @@ BUG-416 to BUG-427 were filed and fixed, and the sweep rebuilt beta with the
 fixed bootstrap on 2026-10-29. The sweep also found BUG-428 to BUG-431
 (table 7.1), and later BUG-432 to BUG-437; all of BUG-416 to BUG-437 are fixed in
 the bootstrap (release build of 2026-10-29 15:13), and the sweep workarounds that
-they made redundant are reverted in beta. Steps 3 to 7 (literals and suffixes, the
+they made redundant are reverted in beta. Steps 3 to 8 (literals and suffixes, the
 implicit numeric table, target typing and constant folding, enum member target typing, best
-common type with operator operand typing and the lifetime match) are
+common type with operator operand typing and the lifetime match, generic inference) are
 done: beta implements them and goldens 03-1-25 to 03-1-30, 03-1-32 to 03-1-34, 03-3-03,
-03-3-05, 04-1-39, 04-1-40, 04-1-41, 10-1-17 and 10-1-18 pass, equal to the bootstrap. The rulings of
+03-3-05, 04-1-39, 04-1-40, 04-1-41, 10-1-17, 10-1-18 and 13-1-56 to 13-1-58 pass, equal to the bootstrap. The rulings of
 2026-10-29 (6.2) added literal-shaped expressions and constant folding (3.3) and
-bugs BUG-433 to BUG-435. Steps 8 and 9 are no longer blocked on a bootstrap bug;
-one new bootstrap bug, BUG-438 (a `const` unsigned operand narrower than the other
-operand), is filed and has one beta workaround (B23). The docs are updated last (step 10), and must cover 3.3 in full.
+bugs BUG-433 to BUG-435. Step 9 is no longer blocked on a bootstrap bug;
+bootstrap bugs BUG-438 (a `const` unsigned operand narrower than the other
+operand, one beta workaround, B23) and BUG-439 to BUG-443 (found in steps 7 and 8, table 7.1) are filed. The docs are updated last (step 10), and must cover 3.3 in full.
 **The bootstrap is always fixed first**: each beta step starts only once the
 bootstrap bugs it lists are fixed, and every golden runs on the bootstrap first.
 Remove this file when every step below is done or recorded in its ticket.
@@ -555,7 +555,7 @@ that once for the whole plan.
 | 5 | Beta: expected-type plumbing in the body binder, so a target reaches conditional arms, array elements and initializer lists (4.2). This is the structural change behind steps 6 and 7; ticket 5fd2 recorded its absence. Also literal-shaped expressions for targets, constant folding in natural types with its overflow and shift errors, and named constants as `(T)value` (3.3) (done 2026-10-29: goldens 03-1-28 and 04-1-39). See 7.2 for how it is built | 3, 4, 2 (B19, B20) |
 | 6 | Beta: enum member target typing (5.2) (done 2026-10-29: goldens 03-3-03 and 03-3-05; 7.3 says what it built and what the bootstrap leaves out) | 5, 2 (B11) |
 | 7 | Beta: best common type for untargeted conditionals and array literals (4.1), operator operands in either order, literal-shaped operands (3.3), nested literals as `E*`, the lifetime match (done 2026-10-29: goldens 03-1-29, 03-1-30, 04-1-40, 04-1-41 and the operand rows of 03-1-32 and 03-1-33; 7.4 says what it built and what is left out) | 5, 2 (B5, B10, B14, B15, B19) |
-| 8 | Beta: generic inference with bounds and the best common type, located diagnostics, `const T*`, the silent `string` to `const T[]` acceptance (4.3) | 7, 2 (B6, B9) |
+| 8 | Beta: generic inference with bounds and the best common type, located diagnostics, `const T*`, the silent `string` to `const T[]` acceptance (4.3) (done 2026-10-30: goldens 13-1-56 to 13-1-58; 7.5 says what it built and where it follows the bootstrap rather than the wording of 4.3) | 7, 2 (B6, B9) |
 | 9 | Beta: `auto` diagnostics, `catch auto`, and rejecting modifiers on `auto` (5.1) | 7, 2 (B7) |
 | 10 | Docs (dev), last: semantics 03 adds "Implicit Numeric Conversions" (3.2); semantics 14 adds "Numeric Literal Types" (3.1, folding in Integer Literal Target Ranges), "Best Common Type" (4.1, 4.2), adds "Constant Expressions and Literal-Shaped Expressions" (3.3: the principle that a target never changes the type an operation is computed in, the definition, conversion to targets and operands, folding in natural types, the overflow and shift errors, named constants as `(T)value`, floating, the exclusions, and the 3.3 table); extends Local Type Inference (5.1) and generalises Enum Comparisons into "Enum Member Target Typing" (5.2); semantics 04 Common Type Inference points at Best Common Type and keeps the `dependent const` refinement; semantics 06 adds "Type Argument Inference" (4.3); semantics 12 states that emitted C arithmetic is as written, with the conversion at the target (3.3); language 04 and 18 gain the suffix table, and 18 the literal-shaped rule with `1u << n` and `uint mask = 1u << 31`; language 11 describes an inline constant as `(T)value` with an example of what does and does not convert (3.3, R2); language 11 and 13 get short examples | 2 to 9 |
 
@@ -593,6 +593,11 @@ filled in when it is filed. Wording follows the owner rulings in section 6.
 | B21 | Found in step 4: a `uchar` does not convert implicitly to `int` or `nint`, as if it were an unsigned 32-bit integer; its range `0..0x10FFFF` fits both | 3.2 | BUG-436 |
 | B22 | Found in step 4: `achar` converts implicitly to and from `char`, `wchar` and `uchar` (`char` to `achar`, and `achar` to `char`, `wchar`, `uchar`) | 3.2, C1 | BUG-437 |
 | B23 | Found while reverting the sweep: an unsigned operand that is `const` and narrower than the other operand has no common type (`u + bytes[i]` with `const byte[] bytes`), while the unqualified `byte` gives `uint`; the signed case is accepted. Beta carries a cast in `readSourceUtf16` (`camp_source_providers.camp`) until it is fixed; remove it then | 4.1 | BUG-438 |
+| B24 | Found in step 7: a conditional that mixes a payload and an optional, or an optional and `default`, is always specified (`int? e = c ? i : o;`, `auto a = c ? o : default;`) | 4.1 | BUG-439 |
+| B25 | Found in step 8: the arguments of a generic call are not converted to the inferred common type; the second is converted to the first's type and the first is passed as it is (`second(i, l)` reads garbage, `two(b, 300)` passes 44) | 4.3 | BUG-440 |
+| B26 | Found in step 8, outside the inference rules: `return c ? a : b;` of two `in T` parameters emits invalid C | 4.3 | BUG-441 |
+| B27 | Found in step 8: `null` first beside a pointer for one generic parameter (`two(null, p)`) emits an undeclared `_NULL` type | 4.3 | BUG-442 |
+| B28 | Found in step 8: a generic parameter that only `null` supplies (`one(null)`, `two(null, null)`, `pair(1, null)`) is inferred as `#NULL` and fails in the native compiler; plan 4.3 says it fails inference | 4.3 | BUG-443 |
 
 Sweep notes, 2026-10-29. The sources needed these kinds of change, none of
 them a beta compiler change: casts on `int` constant expressions assigned to
@@ -742,6 +747,45 @@ is rejected as "Unknown type 'auto'"; and the extra errors after a failed
     emits `specified = true` on the false path (BUG-439), a struct `default` arm, arrays of
     optionals, `[null, null]` and `[[1, 2], []]`.
 
+### 7.5 What step 8 built
+
+- **The bootstrap's algorithm, not the wording of 4.3.** The bootstrap infers in two passes, and beta
+  does the same. A generic parameter that two or more arguments supply at the top level (`in T a,
+  in T b`, not `out`, not named by an explicit type argument) is the best common type of those
+  arguments (4.1: `semanticCommonArgumentType`, sharing `semanticCommonSurvivor` and
+  `semanticCommonWidest` with the conditional and array code). A literal-shaped argument adapts, as
+  it does in a conditional, because the call keeps the folded value of each argument
+  (`SemanticArgumentFolds`, carried through the named-argument arrangement). Every other position,
+  nested or alone, is matched structurally and the first argument that supplies a parameter fixes
+  it. A later argument that disagrees is not an inference error: it fails the conversion to the
+  substituted parameter and is reported at that argument. So `exact(p, lp)` with `T*` is an error at
+  `lp`, and `two(i, u)` is an error at the name only.
+- **Where 4.3 and the bootstrap differ.** 4.3 describes exact bounds joined with lower bounds, and
+  an `out T` exact bound. The bootstrap has neither: `mixo(i, out l)` for `(in T a, out T b)` gives
+  `T` as `int` and accepts, where 4.3 would give `long`. An `out` argument is checked the other
+  way (the parameter's value converts to the argument: `receive(l, out i)` is an error at `i`). Beta
+  follows the bootstrap; no golden depends on the difference. `T?` cannot be a parameter at all
+  (the bootstrap rejects an optional payload as a type parameter), so no row covers it.
+- **Qualifiers.** A parameter qualifier the argument lacks is dropped before matching, so `int*`
+  and `int[]` give `T` as `int` for `const T*` and `const T[]`.
+- **Located diagnostics.** `validateSemanticGenericInference` runs the same inference leniently over
+  a named generic call that did not resolve (`evaluateSemanticOverloadCandidate` with a
+  `SemanticGenericDiagnosis`), and `validateSemanticGenericArgument` reports from it:
+  `GENERIC_INFERENCE_FAILED` at the called name when a parameter has no type or its arguments have
+  no common type, and an argument conversion error at each argument that does not convert to its
+  parameter, leaving out the arguments of a parameter whose arguments have no common type. A
+  parameter nothing supplies (`default`, a brace list, `[]`, a `string` for `const T[]`, a derived
+  class for `Base<T>*`, an implementer for `Reader<T>*`) gives the name error, and the argument
+  error too where the argument has a type.
+- **Lifetimes.** `lifetimeCheckGenericArguments` applies ruling L to the pointer arguments of one
+  top-level parameter: the first that differs is `LIFETIME_COMMON_MISMATCH`.
+- **Left out.** Method, constructor and receiver generic calls take the new inference but still fail
+  without a located diagnostic when it fails; the located pair is for named calls. `T?` and the
+  null-to-optional rule (`two(oi, null)`, step 7's gap) are not done. Rows for the values a call
+  receives (the arguments converted to the inferred type) wait for BUG-440, and `two(null, p)`,
+  `one(null)`, `two(null, null)` and `pair(1, null)` wait for BUG-442 and BUG-443: beta accepts the
+  first and reports the others at the name, as 4.3 says.
+
 ## 8. Golden coverage
 
 Proposed IDs are the next free or reusable ones; names are provisional.
@@ -764,8 +808,8 @@ Proposed IDs are the next free or reusable ones; names are provisional.
 | 03-1-30-conditionalNoCommonType | E | done 2026-10-29: `c ? u : i`, sibling classes, `c ? null : null`, `c ? 1 : true`, unqualified enum arms, `scoped` with `escaped` arms, at the positions 4.1 defines | 7 |
 | 04-1-40-arrayLiteralCommonType | O | done 2026-10-29: `[1, 2L]`, `[1, 2.5]`, `[u, 2]` and `[2, u]`, `[b, 300]`, `[[1, 2], [3]]` as `int*[]`, pointers, lifetime casts that make candidates agree | 7 |
 | 04-1-41-arrayLiteralNoCommonType | E | done 2026-10-29: `[]`, `[null]`, `[1, true]`, `[1, 2L, true]`, `[i, u]`, `[[1, 2], [3L]]`, sibling classes, mixed `scoped` and `escaped` elements | 7 |
-| 13-1-56-inferenceCommonType | O | the 4.3 table in both orders, literal lower bounds, `out T` exact bounds, partial explicit arguments | 8 |
-| 13-1-57-inferenceThroughQualifiers | O | `const T*` from `int*`, `const T[]` from `int[]`, nested instances | 8 |
-| 13-1-58-inferenceConflicts | E | `two(i, u)`, siblings, `null`-only, `default`, exact-bound conflicts (`int*` with `long*`), mixed `scoped` and `escaped` bounds, `string` to `const T[]`, `Derived*` to `Base<T>*`, located name-plus-argument diagnostics | 8 |
+| 13-1-56-inferenceCommonType | O | done 2026-10-30: the 4.3 table in both orders (`long`, `uint`, `int` for `byte` with `300`, floating, `Base*`, `const int*` joins), literal arguments, conditional and `1 + 2u` arguments, three arguments, `null` beside a pointer, separate parameters, partial explicit arguments, named arguments and `out T`; the value rows wait for BUG-440 and `two(null, p)` for BUG-442 | 8 |
+| 13-1-57-inferenceThroughQualifiers | O | done 2026-10-30: `const T*` from `int*` and `const int*`, `const T[]` from `int[]`, `T[]`, `T**`, `T*[]`, `Pair<T>*`, a second argument for `const T*`, `in T` beside `const T*`; `T?` is not allowed by the bootstrap | 8 |
+| 13-1-58-inferenceConflicts | E | done 2026-10-30: 30 diagnostics equal to the bootstrap: `two(i, u)` and the other sign, width and kind pairs, siblings, a conditional argument, exact-bound conflicts (`int*` with `long*` in both orders, `mix`), an `out` argument, `default`, a brace list, `[]`, a `string` for `const T[]`, `Derived*` for `Gen<T>*`, an implementer for `Reader<T>*`, `scoped` with `escaped`, explicit arguments; `null`-only parameters wait for BUG-443 | 8 |
 | 03-1-31-autoInitializerRejections | E | void call, `(null)`, `c ? null : null`, `[]` at the initializer; `const auto` and other modifiers on `auto`; no cascade after a failed operand | 9 |
 | 19-1-29-catchAutoBinding | O | `catch auto e` binds the error type | 9 |
