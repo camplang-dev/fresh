@@ -1,6 +1,10 @@
 # Type inference — rulings and gap-closing plan
 
-Status: rulings recorded 2026-10-28 (section 6, with clarifications C1 to C5
+**Status: COMPLETED 2026-10-30.** Steps 1 to 10 are done, every bootstrap bug the plan found (BUG-416 to
+BUG-448) is fixed, and beta matches the bootstrap on every row of the goldens in section 8. 7.8 records
+the closing audit. The file stays in place at the owner's direction.
+
+Status before completion: rulings recorded 2026-10-28 (section 6, with clarifications C1 to C5
 in 6.1); sections 3 to 5 are the accepted rules. Steps 1 and 2 are done: bugs
 BUG-416 to BUG-427 were filed and fixed, and the sweep rebuilt beta with the
 fixed bootstrap on 2026-10-29. The sweep also found BUG-428 to BUG-431
@@ -19,7 +23,6 @@ found in step 9, `auto` over an array literal of only `null`, of only `default`,
 2026-10-30, and their rows are in 03-1-31. The docs were updated last (step 10, done 2026-10-30: 7.7) and cover 3.3 in full.
 **The bootstrap is always fixed first**: each beta step starts only once the
 bootstrap bugs it lists are fixed, and every golden runs on the bootstrap first.
-Remove this file when every step below is done or recorded in its ticket.
 
 Scope: numeric literal typing, implicit numeric conversions, the best common
 type (BCT) algorithm, generic type argument inference, `auto`, and target-typed
@@ -603,6 +606,8 @@ filled in when it is filed. Wording follows the owner rulings in section 6.
 | B29 | Found in step 9: an `auto` local initialized with an array literal of only `null` (`[null]`, `[null, null]`, `[null, default]`, `c ? [null] : [null]`) emits invalid C (`_NULL`) instead of reporting that the initializer supplies no type | 5.1 | BUG-444 |
 | B30 | Found in step 9: an `auto` local initialized with an array literal of only `default` (`[default]`, `[default, default]`) is accepted with the internal type `#TARGET[]` | 5.1 | BUG-445 |
 | B31 | Found in step 9: `auto a = [[]];` stops code generation with "C emission does not yet support expression node ArrayExpression" instead of reporting that the initializer supplies no type | 5.1 | BUG-446 |
+| B32 | Found in step 10: an unqualified enum member beside a qualified one in an untargeted conditional or array literal (`auto k = c ? Kind.A : B;`, `[Kind.A, B]`) is reported as an unresolved name | 5.2, 4.1 | BUG-447 |
+| B33 | Found in step 10: a generic argument in an `out` slot does not take part in inferring the parameter it shares with an `in` argument (`exchange(small, out wide)` is `int`) | 4.3 | BUG-448 |
 
 Sweep notes, 2026-10-29. The sources needed these kinds of change, none of
 them a beta compiler change: casts on `int` constant expressions assigned to
@@ -702,9 +707,8 @@ is rejected as "Unknown type 'auto'"; and the extra errors after a failed
 - **Default arguments and variable initializers.** A default argument that names an enum member
   (plain or qualified) lowers to the member's constant, and a top-level variable initializer may
   name one (`Kind current = DEVICE;`). A static field of a type may not, in either compiler.
-- **Left out because the bootstrap leaves it out.** An enum candidate beside an unqualified member
-  in an untargeted conditional or array literal (`auto k = c ? Kind.A : B;`, 4.1 step 3) is
-  rejected by the bootstrap, so beta rejects it too; it joins step 7 once the bootstrap accepts it.
+- **Enum candidate beside an unqualified member.** The bootstrap rejected `auto k = c ? Kind.A : B;`
+  (4.1 step 3) until BUG-447 was fixed; beta accepts it since 7.8.
   Camp has no overloading by parameter type (`Duplicate symbol name`), so the "ambiguous
   overloads" row of the 03-3-03 plan cannot exist. Where the bootstrap and beta report a
   generic call whose argument is an unresolved name (`tn(DEVICE)`), the position differs; that
@@ -742,8 +746,7 @@ is rejected as "Unknown type 'auto'"; and the extra errors after a failed
 - **Lowering.** Conditional arms convert to the result type when it is numeric or a pointer; a
   `default` arm takes the result type as its context.
 - **Left out.**
-  - The enum candidate in an untargeted join (`c ? Kind.A : B`): the bootstrap still treats the
-    unqualified name as unresolved.
+  - The enum candidate in an untargeted join (`c ? Kind.A : B`): done once BUG-447 was fixed (7.8).
   - `auto` diagnostics for `[]`, `[null]`, `c ? null : null`, `c ? default : default` (step 9, done: 7.6).
   - Beta accepts `null` beside an optional (`c ? oi : null`, `[oi, null]`) where the bootstrap
     rejects it; `[[b, d], [d]]` (`Base**` with `Derived**`) is accepted by the bootstrap and
@@ -850,13 +853,48 @@ is rejected as "Unknown type 'auto'"; and the extra errors after a failed
   (`.agents/skills/camp-coding/SKILL.md`, outside both repositories) has the same list, the generics
   paragraph and the matching rows of its deviations table.
 - **Where the docs follow the bootstrap and the plan differs.** 4.3 describes exact bounds joined with
-  lower bounds and an `out T` exact bound; the docs state the plan's rule, and the bootstrap's difference
-  (`exchange(small, out wide)` is `int`) is BUG-448.
+  lower bounds and an `out T` exact bound; the docs stated the plan's rule while the bootstrap differed
+  (`exchange(small, out wide)` was `int`, BUG-448, now fixed and implemented in beta: 7.8).
   The bootstrap ranks the widest candidate by `NumericRank` where the plan's C3 counts how many
   candidates convert to it; the docs state C3, and no row of any golden tells them apart.
-- **Found.** BUG-448 above, and `auto kind = ready ? Kind.A : B;` and `[Kind.A, B]` are rejected by the bootstrap although
-  5.2 and 4.1 step 3 accept them: BUG-447. Beta rejects them too (7.3); both change when it is fixed,
-  with a row in 03-3-03 or 03-1-29.
+- **Found.** BUG-448 above, and `auto kind = ready ? Kind.A : B;` and `[Kind.A, B]` were rejected by the
+  bootstrap although 5.2 and 4.1 step 3 accept them: BUG-447. Both are fixed in the bootstrap and done in
+  beta (7.8).
+
+### 7.8 Closing audit (2026-10-30)
+
+BUG-411, BUG-447 and BUG-448 were fixed in the bootstrap after step 10 (Debug build of 2026-10-30 11:03).
+
+- **BUG-447, enum candidate in an untargeted join.** `expressionNodeTarget` asks, when no target reaches a
+  conditional or an array literal, for an enum operand beside the name: `expressionIndependentEnum` reads
+  each other arm or element with name lookup off, through parentheses and nested conditionals, so the
+  order of the operands does not matter and ordinary declarations still win. Rows: 03-3-05 (`joined`) and
+  03-3-03 (`besideEnum`: a name the enum lacks, a name of another enum, a local that shadows the member).
+  The rows of 03-1-30 and 04-1-41 that were errors only for this reason are gone. Not supported by the
+  bootstrap, so not by beta: an enum operand beside an unqualified member of a *nested* array literal
+  (`[[Kind.A], [B]]`) and a generic argument (`two(Kind.A, B)`).
+- **BUG-448, `out T` exact bound.** `semanticInferCommonParameters` takes the first typed `out T` argument
+  as the exact type of `T` before any best common type is formed (an `out _` discard and `default` supply
+  none); the `in` arguments then have to convert to it. An `out T` slot needs storage of exactly that
+  type (`semanticOutputStorageAccepts`), checked at the `out` argument, including for an explicit type
+  argument. Represented parameters (`T: long`) and carrier storage keep their own rules.
+  Rows: 13-1-56 (the types and the values a call receives) and 13-1-58 (the errors; the old
+  `receive(l, out i)` row now reports at `l`, as the bootstrap does).
+- **Found while writing the rows.** The bootstrap ranks an enum above every number when it picks the widest
+  candidate of a list with no common type, so `c ? k : i`, `c ? i : k` and `[i, k]` are reported at the
+  number; beta had ranked an enum lowest. Fixed in `expressionCommonTypeRank`; rows in 03-1-30.
+- **Not part of this plan.** Beta does not yet report access to a field of a non-shadow base through a
+  shadow class (BUG-411, fixed in the bootstrap): it needs a diagnostic and a new group 18 error golden,
+  which is waiting for the owner's go-ahead. Beta's lowering cannot pass a by-value function parameter as
+  an `out` argument (`void run(int p) { set(out p); }` fails with "Unsupported operation for the current
+  lowering target"; the bootstrap accepts it); the new goldens use locals.
+- **Accepted differences, unchanged.** The bootstrap's `NumericRank` against C3's count of convertible
+  candidates, the cascades after `const auto x = 5;`, and `return g.length;` at a different column; no
+  golden has a row for them.
+- **Docs.** The fixers updated semantics 06 and 14. The language guide (11 and 13), the LLM guide and the
+  `camp-coding` skill state the `out T` rule and the one-qualified-operand enum join.
+- **Checked.** Goldens of groups 03, 04, 05, 08, 09, 11, 12, 13, 14, 17, 18 and 19 pass on macOS. Groups
+  01, 02, 06, 07, 10, 15, 16 and 20 to 24 are left for the Windows and Linux sweep.
 
 ## 8. Golden coverage
 
@@ -874,13 +912,13 @@ Proposed IDs are the next free or reusable ones; names are provisional.
 | 03-1-32-literalShapedTargets | O | done 2026-10-29: the valid rows of the 3.3 table for every target kind, `inline uint` from a product, folded `double` constants rounded once to `float`; the operand rows (`1 + 2u`, `2u + 1`, comparisons, widths) were added in step 7 | 5, 7 |
 | 03-1-34-literalSuffixMalformed | E | done 2026-10-29: `5uu`, `1.5u`, `5lul`, `1.5l`, `1.5fd`, `5uf`, `5lll` and upper and mixed case, each at the literal; a valid suffix beside them is not reported | 3 |
 | 03-1-33-constantFoldingRejections | E | done 2026-10-29 (the `1 + 2u` rows were added in step 7): the error rows of 3.3 (arm out of range, overflow, oversized shift, run-time sum of literal conditionals, suffixed arms for `byte`, `int` named constant to `nuint`) at their positions | 5, 7 |
-| 03-3-05-targetTypedEnumLookup | O | done 2026-10-29: every context in 5.2 that the bootstrap supports (declaration, assignment, compound assignment, result, argument, constructor argument, default argument, top-level variable initializer, array element, brace initializer item, conditional arm, switch label, optional, flags, both sides of a comparison), ties broken by the target, and a local or parameter named like a member; the enum candidate in an untargeted `?:` waits for step 7 | 6 |
-| 03-3-03-enumTargetRejections | E | done 2026-10-29 (reuses the free ID): no target (`auto`, a cast, an `int` target, `int ==`, an untargeted `?:` or array literal, a name two enums share), a member the target enum lacks, a member of another enum; 25 lines and columns, equal to the bootstrap | 6 |
+| 03-3-05-targetTypedEnumLookup | O | done 2026-10-29: every context in 5.2 that the bootstrap supports (declaration, assignment, compound assignment, result, argument, constructor argument, default argument, top-level variable initializer, array element, brace initializer item, conditional arm, switch label, optional, flags, both sides of a comparison), ties broken by the target, and a local or parameter named like a member; the enum candidate in an untargeted `?:` or array literal was added 2026-10-30 (BUG-447 fixed): `joined`, in either order, nested, with a call result | 6 |
+| 03-3-03-enumTargetRejections | E | done 2026-10-29 (reuses the free ID): no target (`auto`, a cast, an `int` target, `int ==`, an untargeted `?:` or array literal, a name two enums share), a member the target enum lacks, a member of another enum; 25 lines and columns, equal to the bootstrap. Added 2026-10-30 (BUG-447 fixed): beside an enum operand, a name it lacks, a name of another enum, and a local that shadows the member | 6 |
 | 03-1-29-conditionalCommonType | O | done 2026-10-29: the 4.1 table, both operand orders, pointers, `null` arms, optionals, `dependent const`, lifetime casts that make arms agree. Added 2026-10-30 (BUG-439 fixed): an integer or `default` beside an optional, specified only when the arm taken was | 7 |
-| 03-1-30-conditionalNoCommonType | E | done 2026-10-29: `c ? u : i`, sibling classes, `c ? null : null`, `c ? 1 : true`, unqualified enum arms, `scoped` with `escaped` arms, at the positions 4.1 defines | 7 |
+| 03-1-30-conditionalNoCommonType | E | done 2026-10-29: `c ? u : i`, sibling classes, `c ? null : null`, `c ? 1 : true`, unqualified enum arms, `scoped` with `escaped` arms, at the positions 4.1 defines. 2026-10-30: the unqualified-member rows are replaced by the enum-with-number and two-enum rows (the enum is the widest candidate) | 7 |
 | 04-1-40-arrayLiteralCommonType | O | done 2026-10-29: `[1, 2L]`, `[1, 2.5]`, `[u, 2]` and `[2, u]`, `[b, 300]`, `[[1, 2], [3]]` as `int*[]`, pointers, lifetime casts that make candidates agree | 7 |
 | 04-1-41-arrayLiteralNoCommonType | E | done 2026-10-29: `[]`, `[null]`, `[1, true]`, `[1, 2L, true]`, `[i, u]`, `[[1, 2], [3L]]`, sibling classes, mixed `scoped` and `escaped` elements | 7 |
-| 13-1-56-inferenceCommonType | O | done 2026-10-30: the 4.3 table in both orders (`long`, `uint`, `int` for `byte` with `300`, floating, `Base*`, `const int*` joins), literal arguments, conditional and `1 + 2u` arguments, three arguments, `null` beside a pointer, separate parameters, partial explicit arguments, named arguments and `out T`. Added 2026-10-30 (BUG-440, BUG-442 fixed): the values a call receives (14 results, each argument converted to the inferred type) and `two(null, p)` | 8 |
+| 13-1-56-inferenceCommonType | O | done 2026-10-30: the 4.3 table in both orders (`long`, `uint`, `int` for `byte` with `300`, floating, `Base*`, `const int*` joins), literal arguments, conditional and `1 + 2u` arguments, three arguments, `null` beside a pointer, separate parameters, partial explicit arguments, named arguments and `out T`. Added 2026-10-30 (BUG-440, BUG-442 fixed): the values a call receives (14 results, each argument converted to the inferred type) and `two(null, p)`. Added 2026-10-30 (BUG-448 fixed): `out T` as an exact bound (`exchange`, `leading`, `both`, `third`, `copy`), 12 types and 4 values | 8 |
 | 13-1-57-inferenceThroughQualifiers | O | done 2026-10-30: `const T*` from `int*` and `const int*`, `const T[]` from `int[]`, `T[]`, `T**`, `T*[]`, `Pair<T>*`, a second argument for `const T*`, `in T` beside `const T*`; `T?` is not allowed by the bootstrap | 8 |
 | 13-1-58-inferenceConflicts | E | done 2026-10-30: 33 diagnostics equal to the bootstrap: `two(i, u)` and the other sign, width and kind pairs, siblings, a conditional argument, exact-bound conflicts (`int*` with `long*` in both orders, `mix`), an `out` argument, `default`, a brace list, `[]`, a `string` for `const T[]`, `Derived*` for `Gen<T>*`, an implementer for `Reader<T>*`, `scoped` with `escaped`, explicit arguments, and (BUG-443 fixed) `one(null)`, `two(null, null)` and `pair(1, null)` at the name | 8 |
 | 03-1-31-autoInitializerRejections | E | done 2026-10-30: 27 diagnostics at the bootstrap's positions: void calls (function, method, conditional arms), `null`, `(null)`, `default`, `(default)`, conditionals of `null` and `default`, a brace list, `[]`, `([])`, `c ? [] : []`, no initializer; `const`, `fixed` and `stackalloc` before `auto` and `const` on a `foreach` variable; no inference error after a failed operand. `const auto x = 5;` and the `[null]` family are not in it (7.6) | 9 |
