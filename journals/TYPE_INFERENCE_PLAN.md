@@ -9,8 +9,8 @@ the bootstrap (release build of 2026-10-29 15:13), and the sweep workarounds tha
 they made redundant are reverted in beta. Steps 3, 4 and 5 (literals and suffixes, the
 implicit numeric table, target typing and constant folding) are done: beta implements
 them and goldens 03-1-25 to 03-1-28, 04-1-39, 10-1-17 and 10-1-18 pass, equal to the
-bootstrap; the golden rows for literal-shaped targets and folding errors (03-1-32 and
-03-1-33) wait for the owner's approval. The rulings of
+bootstrap, and so do 03-1-32, 03-1-33 and 03-1-34 (literal-shaped targets, folding errors,
+malformed suffixes), approved on 2026-10-29. The rulings of
 2026-10-29 (6.2) added literal-shaped expressions and constant folding (3.3) and
 bugs BUG-433 to BUG-435. Steps 6 to 9 are no longer blocked on a bootstrap bug;
 one new bootstrap bug, BUG-438 (a `const` unsigned operand narrower than the other
@@ -676,13 +676,14 @@ Proposed IDs are the next free or reusable ones; names are provisional.
 |---|---|---|---|
 | 03-1-25-literalNaturalTypes | O | `auto` of unsuffixed `int`/`long` boundaries (±2^31, 2^32, `-9223372036854775808`, hexadecimal `0xFFFFFFFF`), `u` (both results), `l`, `ul`, `lu`, upper-case spellings, `f`, `d`, `1f`, `2d`, `0x1f` as an integer, by `typenameof` | 3 |
 | 03-1-26-literalSuffixTargets | O | `long l = 5u`, `ulong u = 5u`, `double d = 1.5f`, `float f = 1.5`, `ulong` from a large `u` literal | 3 |
-| 03-1-27-literalSuffixRejections | E | above `long.MAX` (unsuffixed and `l`), above `ulong.MAX` (`u` and `ul`), `byte b = 5u`, `int i = 5l`, `float f = 1.5d`, `-5u`, floating literals for integer targets (`int h = 1.5;`, argument, return). Malformed or misplaced suffixes (`5uu`, `1.5u`, `5lul`) join once BUG-432 is fixed; `byte b = 'A'` belongs to 10-1-18 (step 4), because the table decides it | 3 |
+| 03-1-27-literalSuffixRejections | E | above `long.MAX` (unsuffixed and `l`), above `ulong.MAX` (`u` and `ul`), `byte b = 5u`, `int i = 5l`, `float f = 1.5d`, `-5u`, floating literals for integer targets (`int h = 1.5;`, argument, return). Malformed or misplaced suffixes (`5uu`, `1.5u`, `5lul`) are in 03-1-34, a file of their own because a parse-time suffix error suppresses every semantic error in its file; `byte b = 'A'` belongs to 10-1-18 (step 4), because the table decides it | 3 |
 | 10-1-17-implicitNumericConversions | O | every allowed pair in 3.2, values preserved, as a count of kept values per source type. Added 2026-10-29, equal on both compilers, `uchar` to `int` and `nint` included now that BUG-436 is fixed | 4 |
 | 10-1-18-implicitNumericRejections | E | every rejected pair: narrowing, sign changes, `double` to `float`, integer to character, `char` to `byte`, `wchar` to `short`, and the `achar` pairs with `char`, `wchar` and `uchar`. Added 2026-10-29: 151 declarations, same positions on both compilers | 4 |
 | 03-1-28-conditionalTargetTyping | O | `long r = c ? i : l`, `float f = c ? 1 : 2.5`, arm conversion for arguments and returns. Added 2026-10-29, equal on both compilers: 28 values through a declaration, assignment, compound assignment, result, argument, struct field and array element | 5 |
 | 04-1-39-arrayLiteralTargetTyping | O | `float[] f = [1, 2.5]`, `long[]` from mixed literals, a targeted `int*[]` of nested literals. Added 2026-10-29, equal on both compilers: 11 values | 5 |
-| 03-1-32-literalShapedTargets | O | proposed 2026-10-29, not yet approved: the valid rows of the 3.3 table for every target kind, operands in both orders, `inline uint` from a product, folded `double` constants rounded once to `float` | 5, 7 |
-| 03-1-33-constantFoldingRejections | E | proposed 2026-10-29, not yet approved: the error rows of 3.3 (arm out of range, overflow, oversized shift, run-time sum of literal conditionals, suffixed arms for `byte`, `int` named constant to `nuint`) at their positions | 5, 7 |
+| 03-1-32-literalShapedTargets | O | done 2026-10-29: the valid rows of the 3.3 table for every target kind, `inline uint` from a product, folded `double` constants rounded once to `float`; the rows with operands in both orders (`1 + 2u`) join in step 7 | 5, 7 |
+| 03-1-34-literalSuffixMalformed | E | done 2026-10-29: `5uu`, `1.5u`, `5lul`, `1.5l`, `1.5fd`, `5uf`, `5lll` and upper and mixed case, each at the literal; a valid suffix beside them is not reported | 3 |
+| 03-1-33-constantFoldingRejections | E | done 2026-10-29 (the `1 + 2u` rows join in step 7): the error rows of 3.3 (arm out of range, overflow, oversized shift, run-time sum of literal conditionals, suffixed arms for `byte`, `int` named constant to `nuint`) at their positions | 5, 7 |
 | 03-3-05-targetTypedEnumLookup | O | the placeholder: every context in 5.2, including ties broken by the target, overload selection, an enum candidate in an untargeted `?:`, and a local named like a member | 6 |
 | 03-3-03-enumTargetRejections | E | reuses the free ID: no target (`auto`, cast, `int == A`, untargeted `?:`), ambiguous overloads, a member missing from the target enum | 6 |
 | 03-1-29-conditionalCommonType | O | the 4.1 table, both operand orders, pointers, `null` arms, optionals, `dependent const`, lifetime casts that make arms agree | 7 |
