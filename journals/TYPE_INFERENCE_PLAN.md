@@ -883,9 +883,9 @@ BUG-411, BUG-447 and BUG-448 were fixed in the bootstrap after step 10 (Debug bu
 - **Found while writing the rows.** The bootstrap ranks an enum above every number when it picks the widest
   candidate of a list with no common type, so `c ? k : i`, `c ? i : k` and `[i, k]` are reported at the
   number; beta had ranked an enum lowest. Fixed in `expressionCommonTypeRank`; rows in 03-1-30.
-- **Not part of this plan.** Beta does not yet report access to a field of a non-shadow base through a
-  shadow class (BUG-411, fixed in the bootstrap): it needs a diagnostic and a new group 18 error golden,
-  which is waiting for the owner's go-ahead. Beta's lowering cannot pass a by-value function parameter as
+- **Not part of this plan.** Beta now reports access to a field of a non-shadow base through a shadow
+  class (BUG-411, fixed in the bootstrap): `SEMANTIC_SHADOW_BASE_FIELD` at the field name, golden
+  18-1-28. Beta's lowering cannot pass a by-value function parameter as
   an `out` argument (`void run(int p) { set(out p); }` fails with "Unsupported operation for the current
   lowering target"; the bootstrap accepts it); the new goldens use locals.
 - **Accepted differences, unchanged.** The bootstrap's `NumericRank` against C3's count of convertible
