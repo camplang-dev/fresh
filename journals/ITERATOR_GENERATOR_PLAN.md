@@ -94,6 +94,12 @@ operation, keeps origin mappings, and reuses beta's `goto`, `finally` and `forea
 - An `iter T` value is a delegate, with expanded components `call` and `context` (phase 6).
 - A lifted local of a plain private type in an exported `struct iter` is an error; use `void<V>` or another carrier
   (phase 9).
+- A concrete yielded type that expands (array, optional, delegate) distributes over several `current` component
+  parameters in the iterator signature (`const char **current, uintptr_t *current_length`; `int *current,
+  bool *current_specified`; a delegate's call and context pair), exactly like any other expanded parameter. Only a
+  generic `T* current` is one erased `void<A>` slot (phase 8). Delegates behave like the other concrete yields even
+  though the bootstrap fails on them (BUG-451).
+- Iterator semantics goldens live in group 23 (iterators).
 - No tix tickets for this work; progress is tracked by phase. Ticket 0d8f (generated calls, availability) is still the
   record for phase 9.
 
@@ -186,6 +192,15 @@ Goldens: 23-1-19, 20, 21, 22 (O). The symbol identity and cleanup-once checks ar
 
 After this phase a program can use `struct iter` end to end.
 
+Done 2026-10-31. A `foreach` over a generator call or a state variable evaluates the source into a hidden state local,
+loops on `next(&state, &current)` into a hidden current slot, declares the loop variable from the slot on each pass
+(`auto` takes the yielded type) and calls `destroy` from a `finally` around the loop, so normal exhaustion, `break`,
+`continue` and `return` all clean up once. A `foreach` variable's scope now ends with its statement, so sequential loops
+may reuse a name as the docs say (this was also rejected for arrays). Goldens 23-1-19 to 22 are active. The generator
+`finally` statement, which would make the cleanup observable, is phase 4: until then 20, 21 and 22 prove it only by the
+generator not being resumed after `break` or `return`, and phase 4 extends them. The symbol-identity and cleanup-once
+`@test`s listed above are not added (language behavior is covered by the goldens); say so if you want them.
+
 ### Phase 4: `try`, `catch` and `finally` in generators
 
 Spike: (f) how a resume label inside a `try` body is entered and left, reusing the existing `TRY`/`FINALLY` lowering.
@@ -247,6 +262,8 @@ a retained `vtableof(T: I)` field is a durable table pointer. A manual consumer 
 Prerequisite: open ticket 80ee (beta accepts a plain `T value` as an erased `foreach` target; the docs require
 `stackalloc T value`) lands first or in this phase, since generic generators use that form.
 
+Concrete array, optional and delegate yields distribute their `current` components (owner ruling above); a delegate yield has no bootstrap oracle (BUG-451), so its expectation comes from the docs.
+
 Goldens: 23-1-25, 28, 30 (O), 23-1-29 (E); expand 23-1-31 with the manual-consumer case, which fits its purpose.
 
 ### Phase 9: Generated calls, availability and close-out
@@ -279,6 +296,7 @@ existing one, or a newly proposed one); phase 9 writes the confirmed ones into `
 | phase 2 | An instance generator's state type is nested in its owner (native `Counter_countsIter`); the bootstrap cannot parse `Counter.countsIter state` as a declaration, so the golden uses `auto`. How the nested state is spelled in source is not documented. | 23-1-12 (owner question) |
 | phase 2 | The generator state may be initialized in place in a fixed struct field (`holder.state = over(values)`), and the stored state's retained views are lifetime-checked against that field's storage. | 23-1-13 |
 | phase 2 | A source struct field may name a generator's state type (`overIter state;`). | 23-1-13 |
+| phase 3 | `foreach` over a state variable iterates a copy (`_foreachIter = s` in the generated C) and destroys the copy: the variable's own state is untouched, so a later `next` starts from the beginning. | 23-1-20 (owner question: copy or in place?) |
 
 ## Evidence gaps to put to the owner as new goldens (not created)
 
@@ -302,4 +320,5 @@ exhausted-repeat (phase 3), yield in `try` and `catch` and the `finally` rejecti
 
 ## Next step
 
-Start phase 1 when the owner says so. Phase 1 needs no approvals: it adds no goldens and no diagnostics.
+Phases 1 to 3 are done. Start phase 4 (`try`, `catch` and `finally` in generators) when the owner says so; it needs approval for
+its new golden IDs and the new diagnostic.
