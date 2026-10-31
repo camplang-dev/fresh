@@ -1,0 +1,257 @@
+# Iterator and generator implementation plan (`struct iter`, `class iter`)
+
+Status: phased 2026-10-31 after owner rulings, not started. Governs plan stage B7.13 ("Synchronous iterators and
+generators") and checklist group 23. Worked one phase at a time; no tickets are created for it.
+Remove this file when B7.13 is checked in `B0-self-hosting-implementation-index.md`; the durable parts then live in the
+code, the goldens and `docs/`.
+
+Authority: `dev/docs/semantics/` is canonical (02 Iterators, 05 Return/Yield and Async And Iterator Frames, 06
+Capabilities, `sizeof(T)` and Generic Arrays And Iterators, 07, 08 retained witnesses, 10 `stackalloc` Locals and Async And
+Iterator Restrictions, 11 Generated Versus Source Declarations), then `dev/docs/language/14` and `18`, B7 (B7.1, B7.13)
+and `camp-visible-expansion-and-lowering-report.md` (2.3, 4.2). Accepted proposals 015, 016, 022, 024, 025 and 026 were
+cross-read; a later proposal supersedes an earlier one, and every rule below that came from a proposal was confirmed in the
+semantics docs (a proposal is not the current language). The bootstrap (`BindableNodeAnalyzer.Expansion.Iterators.cs`)
+is a reference for behavior only; where it differs from the docs, the docs win and the golden follows the docs.
+
+## What the docs fix (the contract)
+
+- **Visible and normative:** the state type `<name>Iter` (struct or class), the factory `<name>`, and the state's
+  `next`, `destroy` and `op_iter` members with their flattened identities (`getItemsIter_next`). Direct calls and
+  `foreach` must resolve the **same** B7.1 symbol (B7.13 criterion 1).
+- **Private and implementation-variable:** the state's fields (state number, parameters, lifted locals, retained
+  receiver, saved capabilities) and the resume labels. They are not Camp lookup targets but must have complete
+  `camp.wir-map` origins (criterion 3). The documented C model (`state`, parameters, locals) is explicitly
+  illustrative, so field order and names are not a language promise. A `struct iter` does expose its layout over the
+  ABI and in exported metadata (language 14, "Choosing"; semantics 11), so keep the order stable once chosen. An
+  exported `struct iter` state field of type `void<Private>*` projects as `void*`; `stackalloc` locals are not part of
+  the exported layout (semantics 11).
+- **Early skeleton, late layout:** the public skeleton exists before body binding (already so in `camp-expansion`); the
+  private layout is completed after body analysis without changing the skeleton identity (visible-expansion report 4.2,
+  B7.1 work list).
+- **Factory:** calling a generator stores its arguments (defaults resolved at the call) in state and does not run the
+  body. The `struct iter` factory constructs its state in the caller's destination (C model:
+  `void range(int first, int last, rangeIter* state)`); copying an existing fixed struct stays illegal (semantics 10).
+  The `class iter` factory allocates through the active `within` allocator and retains it for destruction.
+- **Body:** `yield` writes one current value; `yield break` completes; `return` is invalid (done, 23-1-04). Locals and
+  parameters live in state across yields. Named `stackalloc` locals and `foreach (stackalloc ...)` targets are **not**
+  lifted: storage is allocated on entry to each resume activation and is unassigned after each `yield`
+  (semantics 06, 10, 05). A named `stackalloc` local's type must be `void<V>` or a void-represented `T` with checked
+  `sizeof(T)` in scope; a specified-size type is an error (semantics 10), so non-generic generators use `void<V>`. Pointer and array locals initialized by `stackalloc` may be lifted; their validity after a
+  yield is the author's concern.
+- **Cleanup:** a top-level `finally` statement in the body registers state cleanup. It runs once, on completion, on a
+  thrown error and on `destroy` (early exit). `finally delete` on a heap-backed local keeps its destructor contract on
+  both normal exhaustion and early destruction (semantics 05). `finally delete` on a `struct iter` value destroys it in
+  place (language 14, "Cleanup").
+- **Consumers:** `foreach` over an iterator drives `next` and runs `destroy` on normal exit, `break`, `return` and
+  `throw` (language 18). The source may be a generator call, a state variable or an `iter T` value. An `iter T` value is
+  a callable plus context: `values(&cur)` advances, `values(null)` destroys.
+- **Types:** `iter T`, `iter(T)`, `iter(T, thrown E)`; the docs also write named slots, `iter(int value, thrown E error)`.
+  A thrown slot is not a generator parameter (23-1-05 done). A plain function returning `iter T` is not a generator.
+  `newtype iter nuint ByteReader(byte[] buffer)` names an iterator contract **with a parameter list** (language 14,
+  semantics 07), so an iterator protocol call can carry extra parameters.
+- **Generics:** a generator over a void-represented `T` gets an implicit `sizeof(T)` state field; explicit capability
+  parameters become fields (`_sizeof_T`, `_typenameof_T`, `_vtableof_T_I`), read on every resume (semantics 06). The
+  `next(T* current)` slot of a generic iterator is one erased slot, whole `void<A>` storage when instantiated with an
+  expanded argument. A local of exact erased `T` cannot be lifted: it must be written `stackalloc T name`, which makes
+  it per-resume storage. `sizeof(T)` is a checked copy/layout capability, including when the generator supplies it
+  implicitly: classes, fixed structs and fixed arrays cannot satisfy it (semantics 06). An integer-represented `T: int`
+  supplies its size intrinsically and keeps ordinary lifted locals. A retained `vtableof(T: I)` keeps its
+  target-plus-interface identity as a durable table pointer, never a scoped struct interface carrier (semantics 08).
+
+## Where beta stands
+
+Parsing, signature and body binding, and the yield-lifetime and stackalloc-after-yield checks work. Generator shape
+diagnostics (23-1-02, 03, 04, 05, 09, 27) are done (commit 4d5d414b). Nothing lowers.
+
+| Piece | State today |
+|---|---|
+| Generator identity | `struct iter`, `class iter` or `async iter` prefix (`signatureRegionHasGeneratorPrefix`). Its signature result type is the **yielded** type. |
+| Generated declarations | Expansion declares `fooIter` (empty STRUCT/CLASS, no fields) and `next`, `destroy`, `op_iter` signatures (`camp_expansion_iterators.camp`). They have no bodies. |
+| Call typing | A generator call has the yielded type (`oneIter it = one();` fails). `overIter f()` in a signature does not resolve: expansion types are declared after signature binding. |
+| `iter(T, thrown E)` | Not bound at all (unlocated "semantic analysis failed"). The thrown slot has no place in the type representation. |
+| `iter T` values | Cannot be called (`values(&cur)` fails to type). |
+| `foreach` | Arrays only; every other source lowers to `UNSUPPORTED`. |
+| Executable IR | Has `LABEL`, `GOTO`, `SWITCH`, `TRY`, `FINALLY`, `DESTROY`, but no `YIELD`. |
+
+Bootstrap probes (2026-10-31, `dev/bin/campc` at ce6825d2): a top-level `finally cleanup();` generator works through the
+manual protocol; `yield` inside `try/catch` compiles; `yield` inside `try/finally` **crashes the compiler**
+(`InvalidCastException` in `RewriteIteratorStatement`). No open bootstrap bug mentions iterators.
+
+## Design approach
+
+Beta does not rewrite the source. The transformation belongs to the **executable IR** (`camp-semantics`,
+`camp_executable_bind.camp`), so the generator body becomes the body of the **visible** `next` declaration, `destroy`
+and `op_iter` get bodies, and the factory becomes the body of the generator's own declaration. That keeps one symbol per
+operation, keeps origin mappings, and reuses beta's `goto`, `finally` and `foreach` lowering.
+
+## Owner rulings (2026-10-31)
+
+- `yield` is legal inside a `try` block that is followed by `catch` and/or `finally`, and inside a `catch` block
+  (nothing prevents it; the bootstrap runs it correctly). It is an error inside a `finally` block: a suspended
+  `finally` would have to save the in-flight exit (return, throw, break, continue) in state, and an early `destroy`
+  during it would have to finish the rest of the cleanup.
+- Ordering by the B-plan stage list is ignored for now. The phases below are ordered by dependency and payoff.
+- An `iter T` value is a delegate, with expanded components `call` and `context` (phase 6).
+- A lifted local of a plain private type in an exported `struct iter` is an error; use `void<V>` or another carrier
+  (phase 9).
+- No tix tickets for this work; progress is tracked by phase. Ticket 0d8f (generated calls, availability) is still the
+  record for phase 9.
+
+## Phases
+
+One phase at a time, each bootstrap-first (probe, then golden, then beta), each ending with its groups, module tests
+and structure validation green and a local commit. Placeholders are activated, never added; a new golden ID needs
+approval. Each phase lists spikes to answer first, work, goldens, and unit tests at the owning layer.
+
+Every golden whose behavior the bootstrap cannot show (see the try/finally crash below) takes its expectation from the
+docs, with the owner's confirmation before adoption, per the golden rules.
+
+### Phase 1: Typing foundation for generators
+
+Spikes: (a) late layout: nothing caches struct layout or ABI components before body analysis; lift one `int` local and
+read the state size in a caller. (b) Add a generator-state result type to the signature descriptor (the signature keeps
+the yielded type for body checks) and pre-declare expansion type names before signature binding.
+
+Work: a generator call has the state type; `rangeIter it = range(1, 3);` types; signatures and bodies can mention
+`fooIter`; `it.next(&cur)` binds to the generated `next` symbol. No lowering yet.
+
+Exit: a typing-only probe set (calls, `next` binding, the symbol identity for a direct call) as a camp-semantics
+`@test`; existing group 23 and groups touching call typing stay green. Goldens: none activate yet.
+
+### Phase 2: `struct iter`, manual protocol
+
+Spikes: (c) lifting mechanism: give lifted locals a storage binding to `this + field offset` in lowering instead of
+rewriting each `LOCAL`; compare on `range`. Keep it independent of `iter` so async can reuse it. (d) `goto` into nested
+blocks: a resume jump lands inside loops and `if` blocks without running scope-entry or cleanup code (19-1-19 covers only
+simple labels). (e) Factory destination: reuse the construct-into-destination path for the struct state.
+
+Local classification (decided in the spike, tested here): *lifted into state* are parameters, the retained receiver,
+ordinary locals, pointer and array locals initialized by a `stackalloc` expression (the view is lifted, its backing memory
+lives one resume), and the hidden temporaries of a construct that spans a yield (the index of a `foreach` over an array,
+the state of a `foreach` over an iterator, registered-cleanup flags). *Not lifted* are named `stackalloc` locals and
+`foreach (stackalloc ...)` targets: their storage is one area allocated on entry to every `next` call, before the resume
+dispatch, so no resume jump skips it (hoisted, not per loop pass); their initializer runs where declared; and they are
+unassigned after each yield (the definite-assignment check is done, 23-1-31). The classification is computed once and
+also drives phase 8.
+
+Work: state fields (`__state`, parameters, retained receiver, lifted locals); factory into the caller's destination that
+stores arguments and defaults without running the body; `next` with resume dispatch, `yield`, `yield break`, loops
+containing yields; `destroy`. Named `stackalloc` locals are not lifted and are unassigned after each yield.
+
+Goldens: 23-1-06, 07, 08, 10, 12, 15, 17 (O), and 23-1-13 (E, scoped values retained by a `struct iter`). Approved new
+golden (2026-10-31; ID assigned when written): non-generic `stackalloc` scratch across yields, since no placeholder runs
+it. Spelling per semantics 10: a `stackalloc void<V>` local reassigned after each yield, plus an array local initialized by
+a `stackalloc` expression (`char[] scratch = stackalloc char[16];`) whose view is lifted and reused as scratch.
+
+### Phase 3: `foreach` over iterators
+
+Work: sources are a generator call, a state variable and (later) an `iter T` value. Normal exhaustion, `break`,
+`continue`, `return` and early exit register `destroy`, using the existing cleanup machinery. `foreach` and a direct
+`next` call bind the same symbols.
+
+Goldens: 23-1-19, 20, 21, 22 (O). The symbol identity and cleanup-once checks are lowering-level `@test`s.
+
+After this phase a program can use `struct iter` end to end.
+
+### Phase 4: `try`, `catch` and `finally` in generators
+
+Spike: (f) how a resume label inside a `try` body is entered and left, reusing the existing `TRY`/`FINALLY` lowering.
+
+Work: top-level `finally` statements are cloned into completion and `destroy`, exactly once; `finally delete` on a heap
+local keeps its destructor on exhaustion and on early destroy. `yield` inside a `try` body resumes correctly, a pending
+`finally` runs once on completion or early destroy, and a `catch` sees only errors raised after the resume. A `yield` in
+a `catch` block resumes inside the handler (the catch variable is a lifted local). A `yield` in a `finally` block gets a
+new dedicated diagnostic (new `SEMANTIC_*` code, message, name and mapping in camp-service, with
+a rebuild).
+
+Goldens: extends 23-1-20 and 22; yield in `try` with `catch` and with `finally`, and yield in `catch`, need new IDs
+(approval), as does the `finally` rejection golden. The bootstrap crashes (`InvalidCastException`) on any
+generator with a `try/finally`, so that part has no oracle: record the crash under `dev/tests/OutstandingBugs.md` when
+the golden lands and take the expectation from the docs.
+
+### Phase 5: `class iter`
+
+Work: heap state through the active `within` allocator, retained allocator, `destroy` frees the state, scoped-retention
+rejection, and instance generators on an escaped class.
+
+Goldens: 23-1-16 (O), 23-1-14 (E).
+
+### Phase 6: `iter T` values and type forms
+
+Work: bind `iter(T)` and `iter(T, thrown E)` including named slots, with the shape diagnostics; `op_iter` adapter;
+state-to-iterator conversion; `values(&cur)` and `values(null)`; nominal `newtype iter` contracts, including
+parameter-bearing ones; `foreach` over an `iter T` value.
+
+Spike: (g) reuse the delegate lowering (`CALLABLE_FUNCTION`/`CALLABLE_CONTEXT`) with `op_iter` as the function and the
+state address as the context. An `iter T` value is a delegate (owner ruling 2026-10-31): its expanded components are `call` and
+`context` like every other delegate, with the same ABI bindings as the delegate row of semantics 02 (`values`,
+`values_context`), and the carrier and context stay a bound pair.
+
+Goldens: 23-1-01 (E), 18, 26 (O).
+
+### Phase 7: Thrown iterators
+
+Work: `next` gains the thrown parameter after the current slot; `throw` in a generator runs the pending `finally`
+statements and marks the state finished; `foreach` error flow; a local `catch` receives an advance-time error. Check
+open ticket 8929 (`thrown(E)` status-return form) for overlap before starting.
+
+Goldens: 23-1-23, 24 (O).
+
+### Phase 8: Expanded and generic yields
+
+Work: array and `params` current slots; erased `T` current via `sizeof`; implicit `sizeof(T)` state field for a bare
+void-represented `T`; saved `sizeof`, `typenameof` and `vtableof` capability fields read on every resume (a
+`typenameof(T)` after a yield is valid); `stackalloc T` locals and `foreach (stackalloc T ...)` targets use the phase 2
+classification (allocated from the saved `sizeof(T)` on entry to each resume, unassigned after each yield, never state
+fields); an ordinary or `auto` local of exact erased `T` is rejected with the explicit-`stackalloc T` diagnostic
+(23-1-29); a fixed integer representation (`T: int`) keeps ordinary lifted locals and rejects `stackalloc`; `T* current`
+is one whole `void<A>` slot for expanded arguments, and a generic passthrough preserves the expanded value; the implicit
+`sizeof(T)` is a checked copy obligation at the call (a class, fixed struct or fixed array type argument is rejected);
+a retained `vtableof(T: I)` field is a durable table pointer. A manual consumer inside a generator
+(`stackalloc T current = default; while (values(&current)) { yield current; current = default; }`) must reassign
+`current` after the yield before passing it again (semantics 06, "Manual iterator consumption").
+
+Prerequisite: open ticket 80ee (beta accepts a plain `T value` as an erased `foreach` target; the docs require
+`stackalloc T value`) lands first or in this phase, since generic generators use that form.
+
+Goldens: 23-1-25, 28, 30 (O), 23-1-29 (E); expand 23-1-31 with the manual-consumer case, which fits its purpose.
+
+### Phase 9: Generated calls, availability and close-out
+
+Work: ticket 0d8f (direct and sugared calls, availability inherited from the generator), default native symbols
+derived from the generator's effective native symbol (`<prefix>_<name>Iter_next`, `_destroy`, `_op_iter`; semantics 11),
+metadata and API projection of exported `struct iter` state (generated declarations appear only as exported source API;
+`void<Private>*` fields project as `void*`), `camp.wir-map` origins for the hidden fields, the three-platform check of
+the state layout, one representative `campc build`/`run` fixture, user
+docs/README updates, and the Checklist.
+
+Goldens: 23-2-02, 23-2-03 (O).
+
+Owner ruling (2026-10-31): a lifted local of a plain private type (for example `PrivateService* service`) in an
+exported `struct iter` is an error; it must be written with a representation type such as `void<PrivateService>*` or
+another carrier. This adds a diagnostic at the local's type, with an error golden (new ID, needs approval when the
+phase starts) and a bootstrap probe first.
+
+## Evidence gaps to put to the owner as new goldens (not created)
+
+The B7.13 test list names cases no placeholder covers: nested iterator loops, exhaustion then repeated `next`, native
+calls inside a generator, value versus reference yields, and a direct call versus `foreach` returning the same values.
+Propose each at the phase that needs it, with Checklist section and purpose, and wait for approval. Candidates: nested and
+exhausted-repeat (phase 3), yield in `try` and `catch` and the `finally` rejection (phase 4), native call (phase 9).
+
+## Risks
+
+- `camp_scalar_lowering.camp` is 15k lines with one owner-tracking model (`ownedAllocations`, `allocationAliases`);
+  lifted locals and state destruction add a second storage class there. Open ticket ba66 (owned-array copy-delete double
+  free) is in the same code and can corrupt state destruction in phases 4 and 5.
+- Lifetime analysis assumes locals live in the frame; lifted locals live in the state, so retained scoped values interact
+  with 23-1-13/14.
+- Erased and `stackalloc` semantics are decided in phase 2 (classification) even though the generic cases arrive in
+  phase 8; deciding them late would mean reworking the lifting mechanism.
+- A `struct iter` exposes its layout over the ABI, so a layout change after release is an ABI change.
+- Each new diagnostic is a new `SEMANTIC_*` code and message in `camp-service` and costs one beta rebuild (about 8 minutes).
+- The bootstrap has no working oracle for `try/finally` inside a generator.
+
+## Next step
+
+Start phase 1 when the owner says so. Phase 1 needs no approvals: it adds no goldens and no diagnostics.
