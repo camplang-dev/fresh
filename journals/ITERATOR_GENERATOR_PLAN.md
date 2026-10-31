@@ -217,6 +217,23 @@ Goldens: extends 23-1-20 and 22; yield in `try` with `catch` and with `finally`,
 generator with a `try/finally`, so that part has no oracle: record the crash under `dev/tests/OutstandingBugs.md` when
 the golden lands and take the expectation from the docs.
 
+Done 2026-10-31 (all but the new goldens, which await approval). A generator body now keeps every compiler-made local
+that lives across a `yield` (the hidden locals of `foreach` over arrays and iterators, of a `finally` expression and of a
+`do` loop) in the state: expansion declares a field at a span derived from the statement, and binding lifts the local.
+This also fixed a `yield` inside a `foreach` in a generator (phase 3 left it broken, and phase 2 never lifted these
+locals). `yield` is a new SUSPEND statement and its resume point a RESUME statement: a suspension runs no `finally` body
+and releases nothing, and a resume clears the pending exit of each enclosing `try`. `destroy` is bound from the generator
+body too: it jumps to the resume point of the suspension, sets the state finished and returns, so the `finally` bodies
+around that point run as on any other exit (newest first), and a state that never started or already finished owes
+nothing. A `yield` inside a `finally` block is rejected with `SEMANTIC_YIELD_IN_FINALLY`. A catch variable is filled from
+a local of the activation when the handler is entered, so it can be read after a `yield` in the handler. Goldens 23-1-07,
+15, 20, 21 and 22 are extended (the registered `finally` is observed running once on exhaustion, `break`, `return` and
+`destroy`). `Type name = expression finally delete;` now cleans up the struct variable itself, not a copy of the
+expression, which the iterator `finally delete` pattern needs.
+
+Not done: goldens for `yield` inside `try` (with `catch` and with `finally`), inside `catch`, and the `finally`
+rejection need new IDs (approval). A `yield` inside `within` still keeps its hidden allocator local in the frame.
+
 ### Phase 5: `class iter`
 
 Work: heap state through the active `within` allocator, retained allocator, `destroy` frees the state, scoped-retention
@@ -297,6 +314,8 @@ existing one, or a newly proposed one); phase 9 writes the confirmed ones into `
 | phase 2 | The generator state may be initialized in place in a fixed struct field (`holder.state = over(values)`), and the stored state's retained views are lifetime-checked against that field's storage. | 23-1-13 |
 | phase 2 | A source struct field may name a generator's state type (`overIter state;`). | 23-1-13 |
 | phase 3 | `foreach` over a state variable iterates a copy (`_foreachIter = s` in the generated C) and destroys the copy: the variable's own state is untouched, so a later `next` starts from the beginning. | 23-1-20 (owner question: copy or in place?) |
+| phase 4 | Destroying a state that never started, or one that finished, runs no cleanup; destroying a suspended state runs the cleanups registered so far, newest first. The bootstrap runs every registered cleanup for a state that never started, runs them oldest first (BUG-452) and runs them again when an exhausted state is deleted by `finally delete` (BUG-453). | 23-1-15, 23-1-20 |
+| phase 4 | `Type name = expression finally delete;` for a struct cleans up the variable, not a copy of the initializer (the bootstrap does; beta copied). | 23-1-15 (a plain struct golden may be wanted) |
 
 ## Evidence gaps to put to the owner as new goldens (not created)
 
@@ -320,5 +339,4 @@ exhausted-repeat (phase 3), yield in `try` and `catch` and the `finally` rejecti
 
 ## Next step
 
-Phases 1 to 3 are done. Start phase 4 (`try`, `catch` and `finally` in generators) when the owner says so; it needs approval for
-its new golden IDs and the new diagnostic.
+Phases 1 to 4 are done except the phase 4 goldens that need approved IDs. Start phase 5 (`class iter`) when the owner says so.
