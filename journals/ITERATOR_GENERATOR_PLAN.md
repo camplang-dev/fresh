@@ -1,6 +1,6 @@
 # Iterator and generator implementation plan (`struct iter`, `class iter`)
 
-Status: phased 2026-10-31 after owner rulings, not started. Governs plan stage B7.13 ("Synchronous iterators and
+Status: phased 2026-10-31 after owner rulings; phase 1 done 2026-10-31. Governs plan stage B7.13 ("Synchronous iterators and
 generators") and checklist group 23. Worked one phase at a time; no tickets are created for it.
 Remove this file when B7.13 is checked in `B0-self-hosting-implementation-index.md`; the durable parts then live in the
 code, the goldens and `docs/`.
@@ -66,8 +66,8 @@ diagnostics (23-1-02, 03, 04, 05, 09, 27) are done (commit 4d5d414b). Nothing lo
 | Piece | State today |
 |---|---|
 | Generator identity | `struct iter`, `class iter` or `async iter` prefix (`signatureRegionHasGeneratorPrefix`). Its signature result type is the **yielded** type. |
-| Generated declarations | Expansion declares `fooIter` (empty STRUCT/CLASS, no fields) and `next`, `destroy`, `op_iter` signatures (`camp_expansion_iterators.camp`). They have no bodies. |
-| Call typing | A generator call has the yielded type (`oneIter it = one();` fails). `overIter f()` in a signature does not resolve: expansion types are declared after signature binding. |
+| Generated declarations | `predeclareIteratorStates` declares `fooIter` (empty STRUCT/CLASS, no fields) before signature binding; `buildAbiExpansion` adds the `next(T* current)`, `destroy` and `op_iter` signatures (`camp_expansion_iterators.camp`). They have no bodies, so calling one fails with an unlocated "semantic analysis failed". |
+| Call typing | A generator call has the state type (`generatorCallType` on the signature; a pointer for `class iter`); the signature keeps the yielded type for body checks. Signatures can name `fooIter`. |
 | `iter(T, thrown E)` | Not bound at all (unlocated "semantic analysis failed"). The thrown slot has no place in the type representation. |
 | `iter T` values | Cannot be called (`values(&cur)` fails to type). |
 | `foreach` | Arrays only; every other source lowers to `UNSUPPORTED`. |
@@ -118,9 +118,19 @@ Work: a generator call has the state type; `rangeIter it = range(1, 3);` types; 
 Exit: a typing-only probe set (calls, `next` binding, the symbol identity for a direct call) as a camp-semantics
 `@test`; existing group 23 and groups touching call typing stay green. Goldens: none activate yet.
 
+Done 2026-10-31. Spike (a) moves to phase 2: it needs a lifted field to measure, and nothing reads the state's
+layout until a body lowers. Spike (b): the state type is declared by
+an expansion pre-pass (`predeclareIteratorStates`, called by the service after type binding), so the skeleton exists
+before signatures as report 4.2 orders it; `buildAbiExpansion` reuses it, or declares it itself when a caller skipped
+the pre-pass. `next` now takes `T* current` as the docs and the bootstrap do (null `current` is the destroy call of an
+`iter T` value, which an `out` slot cannot express). `SymbolIndex.withExpansion` now keeps the source index's
+declaration-form diagnostics, which signature binding consults. The test is a camp-expansion `@test`
+(`expansionIteratorPredeclaredStates`): camp-semantics cannot see expansion. Probes: `beta/tmp/p82/s23/p1`.
+
 ### Phase 2: `struct iter`, manual protocol
 
-Spikes: (c) lifting mechanism: give lifted locals a storage binding to `this + field offset` in lowering instead of
+Spikes: (a) late layout, carried from phase 1: confirm nothing caches the state's layout or ABI components before its
+fields are added. (c) lifting mechanism: give lifted locals a storage binding to `this + field offset` in lowering instead of
 rewriting each `LOCAL`; compare on `range`. Keep it independent of `iter` so async can reuse it. (d) `goto` into nested
 blocks: a resume jump lands inside loops and `if` blocks without running scope-entry or cleanup code (19-1-19 covers only
 simple labels). (e) Factory destination: reuse the construct-into-destination path for the struct state.
