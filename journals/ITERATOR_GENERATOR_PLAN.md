@@ -217,7 +217,7 @@ Goldens: extends 23-1-20 and 22; yield in `try` with `catch` and with `finally`,
 generator with a `try/finally`, so that part has no oracle: record the crash under `dev/tests/OutstandingBugs.md` when
 the golden lands and take the expectation from the docs.
 
-Done 2026-10-31 (all but the new goldens, which await approval). A generator body now keeps every compiler-made local
+Done 2026-10-31 . A generator body now keeps every compiler-made local
 that lives across a `yield` (the hidden locals of `foreach` over arrays and iterators, of a `finally` expression and of a
 `do` loop) in the state: expansion declares a field at a span derived from the statement, and binding lifts the local.
 This also fixed a `yield` inside a `foreach` in a generator (phase 3 left it broken, and phase 2 never lifted these
@@ -231,8 +231,15 @@ a local of the activation when the handler is entered, so it can be read after a
 `destroy`). `Type name = expression finally delete;` now cleans up the struct variable itself, not a copy of the
 expression, which the iterator `finally delete` pattern needs.
 
-Not done: goldens for `yield` inside `try` (with `catch` and with `finally`), inside `catch`, and the `finally`
-rejection need new IDs (approval). A `yield` inside `within` still keeps its hidden allocator local in the frame.
+A `within` block's allocator is kept in the state too, so a `yield` inside it resumes with the allocator active and
+`destroy` releases the allocation through it. Goldens: the `try`/`catch` and `within` resumes extend 23-1-07 and the
+struct `finally delete` case extends 20-1-14. Two new goldens were needed because the bootstrap crashes on a generator
+`try`/`finally` (BUG-454) and so cannot be their oracle: 23-1-33 (O, `try`/`finally` around a `yield`, break, newest-first
+and `within` release on `destroy`) and 23-1-34 (E, `SEMANTIC_YIELD_IN_FINALLY`). Both take their expectations from the
+docs and await owner confirmation (they cannot be adopted on a bootstrap match). Bootstrap bugs found: BUG-452, 453, 454
+and 455.
+
+Not done: a `within` *parameter* of a generator is not retained in the state.
 
 ### Phase 5: `class iter`
 
