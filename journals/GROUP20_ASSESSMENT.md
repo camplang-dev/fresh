@@ -10,20 +10,18 @@ Status: group 20 is complete as the checklist defines it. 21 goldens run and pas
 
 ## Open, not filed (ticket creation needs the user's approval)
 
-- Beta double-frees when an owned array is copied and the copy is deleted, with no `finally` involved. Repro (`s20/z1.camp`): `int[] t = new int[n]; int[] a = t; delete a; return 1;` fails with "execution failed with status 10"; the bootstrap prints 1. The same shape with `int[] a = t finally delete;` (`s20/x3.camp`) fails for the same reason. The owned-allocation tracking (`ownedAllocations`/`allocationAliases` in `camp_scalar_lowering.camp`) does not see that `a` and `t` share an allocation. My finally fix does not cover it.
+- Beta double-frees when an owned array is copied and the copy is deleted, with no `finally` involved. Repro (`s20/z1.camp`): `int[] t = new int[n]; int[] a = t; delete a; return 1;` fails with "execution failed with status 10"; the bootstrap prints 1. The same shape with `int[] a = t finally delete;` (`s20/x3.camp`) fails for the same reason. The owned-allocation tracking (`ownedAllocations`/`allocationAliases` in `camp_scalar_lowering.camp`) does not see that `a` and `t` share an allocation. My finally fix does not cover it. Re-probed 2026-10-31 with a beta binary newer than the last lowering change: both repros still fail, so it is not fixed.
 
-## Awaiting the user's rulings
+## Rulings (2026-10-31)
 
-The bootstrap accepts all six silently and beta agrees; the docs do not rule on them. Probe: `s20/e1.camp`. I did not check runtime behavior of any of them.
+Probe: `s20/e1.camp`. Both compilers accepted all six silently; the docs did not rule. Owner rulings, now tracked in tix:
 
-1. Catch type that no call in the `try` throws (unreachable handler).
-2. Duplicate catch type on one `try` (the second handler never runs).
-3. `catch (int n)`: a non-error type is accepted as a handler that never matches; the call is then reported as unhandled, but the catch itself gets no diagnostic.
-4. `return` inside a `finally` body (`try { return 1; } finally { return 2; }`).
-5. `break` inside a `finally` body in a loop.
-6. `finally delete` on a struct value (`Val v = default finally delete;`).
-
-Both compilers do report: a call whose error no catch matches, `throw` with no thrown slot or handler, `try` with no `catch`, and a wrong-typed `catch`.
+1. Catch type no call in the `try` throws: warning, like other unreachable code (ticket baf6).
+2. Duplicate catch type on one `try`: error (ticket 245a).
+3. `catch (int n)`: the same warning as 1, not handled separately (baf6).
+4. `return` inside a `finally` body: forbidden (ticket 7d3f).
+5. `break` inside a `finally` body: forbidden (7d3f).
+6. `finally delete` on a struct value: already specified in the docs; it destroys the value's owned resources and does not free the local storage, so whether it does anything depends on the struct. No work.
 
 ## Not holes
 
