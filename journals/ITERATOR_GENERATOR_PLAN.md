@@ -120,7 +120,7 @@ Exit: a typing-only probe set (calls, `next` binding, the symbol identity for a 
 
 Done 2026-10-31. Spike (a) moves to phase 2: it needs a lifted field to measure, and nothing reads the state's
 layout until a body lowers. Spike (b): the state type is declared by
-an expansion pre-pass (`predeclareIteratorStates`, called by the service after type binding), so the skeleton exists
+an expansion pre-pass (`predeclareIteratorStates`, called by the service before type binding since phase 2, so a source field can name a state too), so the skeleton exists
 before signatures as report 4.2 orders it; `buildAbiExpansion` reuses it, or declares it itself when a caller skipped
 the pre-pass. `next` now takes `T* current` as the docs and the bootstrap do (null `current` is the destroy call of an
 `iter T` value, which an `out` slot cannot express). `SymbolIndex.withExpansion` now keeps the source index's
@@ -144,6 +144,21 @@ dispatch, so no resume jump skips it (hoisted, not per loop pass); their initial
 unassigned after each yield (the definite-assignment check is done, 23-1-31). The classification is computed once and
 also drives phase 8.
 
+Spike outcomes (2026-10-31):
+- (c) Fields are given symbols early: expansion seeds a private field symbol (`ITERATOR_FIELD`, ABI-only, no collision
+  domain) for `__state`, the receiver (`__this`), each parameter and each body DECLARATION_TARGET except a named
+  `stackalloc` one, matched later by name span. `__state`, receiver and parameter fields are typed at expansion; a local's
+  field is typed by `completeIteratorLayouts` (service, after body binding, before lowering), from the generator
+  bound as written (`generatorSource`). The executable binder binds `next` from the generator body with the state
+  pointer and `current` as its parameters; a lifted local's load becomes a FIELD_ACCESS through the state pointer
+  (one hook in `semanticExecutableAppendValue`), so lowering needs no new storage path. Lowering-level storage binding
+  was rejected: locals carry array/optional/pointer companions in many paths.
+- (d) `yield` lowers to `*current = v; __state = k; return true; resume_k:` with `next` opening on
+  `if (__state == k) goto resume_k` and `if (__state != 0) return false`; a GOTO is a plain jump to the label
+  statement's own block, so landing inside loops needs nothing more.
+- (e) The factory returns an AGGREGATE of the state with the receiver and arguments; lowering takes a body's result
+  type from `getCallResultType()` (the state for a generator).
+
 Work: state fields (`__state`, parameters, retained receiver, lifted locals); factory into the caller's destination that
 stores arguments and defaults without running the body; `next` with resume dispatch, `yield`, `yield break`, loops
 containing yields; `destroy`. Named `stackalloc` locals are not lifted and are unassigned after each yield.
@@ -152,6 +167,14 @@ Goldens: 23-1-06, 07, 08, 10, 12, 15, 17 (O), and 23-1-13 (E, scoped values reta
 golden (2026-10-31; ID assigned when written): non-generic `stackalloc` scratch across yields, since no placeholder runs
 it. Spelling per semantics 10: a `stackalloc void<V>` local reassigned after each yield, plus an array local initialized by
 a `stackalloc` expression (`char[] scratch = stackalloc char[16];`) whose view is lifted and reused as scratch.
+
+Done 2026-10-31. Goldens 23-1-06, 07, 08, 10, 12, 13, 15, 17 and the new 23-1-32 (`generatorStackallocScratch`) pass.
+Spike (a): nothing caches a layout (`getSemanticTypeLayout` computes on demand), so a state whose local fields are
+added by `completeIteratorLayouts` lays out correctly in every lowered body. Type binding skips compiler-declared
+(`DECLARATION_EXPANSION`) types, which have no declaration syntax. Known gaps, left to the phases that make them
+observable: the state is not a fixed struct, so beta does not reject copying it or returning it by value (docs: the
+`struct iter` state is fixed); whether `finally delete` of a state calls `destroy` is not observable until a generator has
+cleanup code, so phase 4 checks it.
 
 ### Phase 3: `foreach` over iterators
 
@@ -241,6 +264,21 @@ Owner ruling (2026-10-31): a lifted local of a plain private type (for example `
 exported `struct iter` is an error; it must be written with a representation type such as `void<PrivateService>*` or
 another carrier. This adds a diagnostic at the local's type, with an error golden (new ID, needs approval when the
 phase starts) and a bootstrap probe first.
+
+## Discovered semantics (owner rule, 2026-10-31)
+
+Behavior found while working that the docs do not state. Each needs owner confirmation and a home in a golden (an
+existing one, or a newly proposed one); phase 9 writes the confirmed ones into `dev/docs/semantics/`.
+
+| Found | Behavior (bootstrap unless noted) | Golden home |
+|---|---|---|
+| phase 2 | After exhaustion (`yield break` or falling off the end) every further `next` returns false. | 23-1-08 |
+| phase 2 | A `next` that returns false leaves the caller's current slot unchanged. | 23-1-08, 23-1-17 |
+| phase 2 | After `destroy()`, `next` returns false. | 23-1-15 |
+| phase 2 | An instance generator retains its receiver by address: writes through `this` in the body are visible to the caller, and the caller's writes are visible to the body. | 23-1-12 |
+| phase 2 | An instance generator's state type is nested in its owner (native `Counter_countsIter`); the bootstrap cannot parse `Counter.countsIter state` as a declaration, so the golden uses `auto`. How the nested state is spelled in source is not documented. | 23-1-12 (owner question) |
+| phase 2 | The generator state may be initialized in place in a fixed struct field (`holder.state = over(values)`), and the stored state's retained views are lifetime-checked against that field's storage. | 23-1-13 |
+| phase 2 | A source struct field may name a generator's state type (`overIter state;`). | 23-1-13 |
 
 ## Evidence gaps to put to the owner as new goldens (not created)
 

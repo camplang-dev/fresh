@@ -85,22 +85,281 @@ internal SymbolDescriptor findPredeclaredIteratorState(SymbolIndex* symbols, Sym
 
 internal bool collectIteratorExpansion(
 	CampExpansionSeedSet* seeds,
+	SemanticSignatureSet* signatures,
 	SemanticSignatureDescriptor signature,
 	SymbolIndexInput[] inputs,
 	SymbolIndex* symbols)
 {
 	SymbolDescriptor generator = campExpansionSymbol(symbols, signature.getSymbol());
 	SymbolDescriptor predeclared = findPredeclaredIteratorState(symbols, generator.id);
+	SymbolKind stateKind = semanticGeneratorStateKind(inputs, generator);
 	if ((uint)predeclared.id != 0)
 		return collectIteratorMembers(seeds, predeclared.id, 0, signature, symbols,
-			predeclared.getNativeName());
-	uint stateSeed = appendIteratorStateSeed(seeds, symbols, generator,
-		semanticGeneratorStateKind(inputs, generator), signature.getId());
+			predeclared.getNativeName())
+			&& (stateKind != SymbolKind.STRUCT || collectIteratorFields(seeds, predeclared.id, 0,
+				signatures, signature, inputs, symbols, predeclared.getNativeName()));
+	uint stateSeed = appendIteratorStateSeed(seeds, symbols, generator, stateKind,
+		signature.getId());
 	if (stateSeed == 0)
 		return false;
 	CampExpansionSeed state = seeds.get(stateSeed - 1);
 	return collectIteratorMembers(seeds, (SymbolId)0, stateSeed, signature, symbols,
-		state.nativeName());
+		state.nativeName())
+		&& (stateKind != SymbolKind.STRUCT || collectIteratorFields(seeds, (SymbolId)0,
+			stateSeed, signatures, signature, inputs, symbols, state.nativeName()));
+}
+
+/// Appends the private fields of a `struct iter` state: the state number, the retained receiver
+/// of an instance generator, each parameter, and each local of the body except a named
+/// `stackalloc` one, whose storage lives in one resume activation. The fields are not Camp
+/// lookup targets; a local field is matched to its declaration by its name span.
+bool collectIteratorFields(
+	CampExpansionSeedSet* seeds,
+	SymbolId stateOwner,
+	uint stateSeed,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor signature,
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	const char[] stateNative)
+{
+	uint firstField = seeds.getCount();
+	TextSpan generated = { signature.getSpan().start, 0 };
+	if (!appendIteratorField(seeds, firstField, stateOwner, stateSeed, signature, symbols,
+		stateNative, "__state", generated))
+		return false;
+	if (iteratorRetainsReceiver(signatures, signature, symbols)
+		&& !appendIteratorField(seeds, firstField, stateOwner, stateSeed, signature, symbols,
+			stateNative, "__this", generated))
+		return false;
+	for (uint ordinal = 0; ordinal < signature.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature.getId(), ordinal);
+		if (parameter.getKind() != SemanticParameterKind.VALUE || parameter.getName().length == 0)
+			continue;
+		if (!appendIteratorField(seeds, firstField, stateOwner, stateSeed, signature, symbols,
+			stateNative, parameter.getName(), parameter.getSpan()))
+			return false;
+	}
+	SyntaxTree* tree = null;
+	for (nuint inputIndex = 0; inputIndex < inputs.length; inputIndex++)
+		if (inputs[inputIndex].document == signature.getDocument())
+			tree = inputs[inputIndex].tree;
+	if (tree == null)
+		return true;
+	for (uint index = 0; index < tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor target = default;
+		if (!tree.getNode(index, out target) || target.kind != SyntaxNodeKind.DECLARATION_TARGET
+			|| target.span.start < signature.getSpan().start
+			|| target.span.start + target.span.length
+				> signature.getSpan().start + signature.getSpan().length)
+			continue;
+		fixed char[ABI_NAME_CAPACITY] first = default;
+		fixed char[ABI_NAME_CAPACITY] last = default;
+		uint firstLength = 0;
+		uint lastLength = 0;
+		if (!iteratorTargetTokens(tree, target.span, first, &firstLength, last, &lastLength))
+			return false;
+		if (first[..firstLength].compareTo("stackalloc") == 0)
+			continue;
+		if (!appendIteratorField(seeds, firstField, stateOwner, stateSeed, signature, symbols,
+			stateNative, last[..lastLength], target.span))
+			return false;
+	}
+	return true;
+}
+
+/// Reports whether an instance generator retains its receiver in its state.
+bool iteratorRetainsReceiver(
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor signature,
+	SymbolIndex* symbols)
+{
+	if ((uint)signature.getOwner() == 0
+		|| ((uint)signature.getFlags() & (uint)SemanticCallableFlags.STATIC) != 0
+		|| campExpansionSymbol(symbols, signature.getOwner()).kind == SymbolKind.NAMESPACE)
+		return false;
+	for (uint ordinal = 0; ordinal < signature.getParameterCount(); ordinal++)
+		if (signatures.getParameter(signature.getId(), ordinal).getKind()
+			== SemanticParameterKind.THIS)
+			return false;
+	return true;
+}
+
+/// Copies the first and last token of [span] into [first] and [last].
+bool iteratorTargetTokens(
+	SyntaxTree* tree,
+	TextSpan span,
+	char[] first,
+	uint* firstLength,
+	char[] last,
+	uint* lastLength)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	for (uint tokenIndex = 0; tokenIndex < lexical.getTokenCount(); tokenIndex++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(tokenIndex, out token) || token.span.start < span.start
+			|| token.span.start >= span.start + span.length)
+			continue;
+		if (token.span.length > last.length)
+			return false;
+		uint required = 0;
+		if (tree.copySource(token.span, last[..token.span.length], out required)
+			!= OperationStatus.OK)
+			return false;
+		*lastLength = token.span.length;
+		if (*firstLength == 0)
+		{
+			for (uint position = 0; position < token.span.length; position++)
+				first[position] = last[position];
+			*firstLength = token.span.length;
+		}
+	}
+	return *lastLength != 0;
+}
+
+/// Appends one private state field named [name], or `name_N` when an earlier field of the same
+/// state already has that name.
+bool appendIteratorField(
+	CampExpansionSeedSet* seeds,
+	uint firstField,
+	SymbolId stateOwner,
+	uint stateSeed,
+	SemanticSignatureDescriptor signature,
+	SymbolIndex* symbols,
+	const char[] stateNative,
+	const char[] name,
+	TextSpan nameSpan)
+{
+	fixed char[ABI_NAME_CAPACITY] unique = default;
+	uint uniqueLength = 0;
+	if (!appendAbiName(unique, &uniqueLength, name))
+		return false;
+	uint suffix = 1;
+	while (iteratorFieldNameTaken(seeds, firstField, unique[..uniqueLength]))
+	{
+		uniqueLength = 0;
+		suffix++;
+		if (!appendAbiName(unique, &uniqueLength, name)
+			|| !appendAbiName(unique, &uniqueLength, "_")
+			|| !appendIteratorDecimal(unique, &uniqueLength, suffix))
+			return false;
+	}
+	fixed char[ABI_NAME_CAPACITY] nativeName = default;
+	uint nativeLength = 0;
+	if (!campExpansionNativeMemberName(nativeName, &nativeLength, stateNative,
+		unique[..uniqueLength]))
+		return false;
+	SymbolDeclarationContract contract = campExpansionContract(
+		SymbolOriginKind.DECLARATION_EXPANSION, SymbolAddressability.ABI,
+		SymbolDeclarationView.EXPANDED_ABI, SymbolSerializationKind.VERSIONED_RECONSTRUCTION,
+		SymbolCollisionDomain.NONE, signature.getSymbol(),
+		campExpansionAvailability(symbols, signature.getSymbol()));
+	TextSpan span = nameSpan.length == 0 ? signature.getSpan() : nameSpan;
+	return seeds.append(stateOwner, stateSeed, signature.getDocument(), SymbolKind.MEMBER,
+		SymbolVisibility.FILE_PRIVATE, contract, AbiHelperKind.ITERATOR_FIELD, signature.getId(),
+		span, nameSpan, unique[..uniqueLength], nativeName[..nativeLength]) != 0;
+}
+
+bool iteratorFieldNameTaken(CampExpansionSeedSet* seeds, uint firstField, const char[] name)
+{
+	for (uint index = firstField; index < seeds.getCount(); index++)
+	{
+		CampExpansionSeed seed = seeds.get(index);
+		if (seed.name().compareTo(name) == 0)
+			return true;
+	}
+	return false;
+}
+
+bool appendIteratorDecimal(char[] destination, uint* length, uint value)
+{
+	fixed char[10] digits = default;
+	uint count = 0;
+	do
+	{
+		digits[count++] = (char)('0' + value % 10);
+		value /= 10;
+	}
+	while (value != 0);
+	while (count != 0)
+	{
+		count--;
+		if (!appendAbiName(destination, length, digits[count..count + 1]))
+			return false;
+	}
+	return true;
+}
+
+/// Completes the private layout of each `struct iter` state once bodies are bound: every lifted
+/// local gets its field, typed as the generator body binds it. The early skeleton (the state,
+/// its members and its other fields) keeps its identity.
+public bool completeIteratorLayouts(
+	AbiExpansion* expansion,
+	SemanticBodyAnalysis* analysis,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SymbolIndexInput[] inputs,
+	ResolvedTarget* target = null,
+	SemanticConstantSet* constants = null,
+	SyntaxConfigurationValue[] configurationValues = default,
+	within allocator)
+{
+	if (expansion == null || analysis == null || types == null || signatures == null)
+		return false;
+	SymbolIndex* symbols = expansion.getSemanticSymbols();
+	for (uint index = 0; index < symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor state = symbols.getSymbol(index);
+		if (state.kind != SymbolKind.STRUCT
+			|| state.contract.getOrigin() != SymbolOriginKind.DECLARATION_EXPANSION
+			|| semanticGeneratorStateKind(inputs, campExpansionSymbol(symbols,
+				state.contract.getSourceOrigin())) != SymbolKind.STRUCT)
+			continue;
+		SemanticSignatureId generator = signatures.findBySymbol(state.contract.getSourceOrigin());
+		SemanticTypeId stateType = types.findBySymbol(state.id);
+		if (generator.isNone() || stateType.isNone())
+			return false;
+		SemanticExecutableBindResult bound = bindSemanticExecutableBody(analysis, types,
+			signatures, inputs, symbols, generator, target, constants, configurationValues,
+			generatorSource: true);
+		if (!bound.succeeded())
+			return false;
+		SemanticExecutableBody* executable = bound.getExecutable() finally delete;
+		for (uint fieldIndex = 0; fieldIndex < symbols.getSymbolCount(); fieldIndex++)
+		{
+			SymbolDescriptor field = symbols.getSymbol(fieldIndex);
+			if (field.owner != state.id || field.kind != SymbolKind.MEMBER
+				|| field.contract.getOrigin() != SymbolOriginKind.DECLARATION_EXPANSION
+				|| !signatures.findBySymbol(field.id).isNone()
+				|| iteratorFieldTyped(types, field.id))
+				continue;
+			for (uint localIndex = 0; localIndex < executable.getLocalCount(); localIndex++)
+			{
+				SemanticExecutableLocalDescriptor local = executable.getLocal(localIndex);
+				if (local.isParameter() || local.getLocation().span.start != field.nameSpan.start
+					|| local.getLocation().span.length != field.nameSpan.length)
+					continue;
+				SemanticExpansionFieldInput input = {
+					stateType, local.getType(), field.getName(), default, field.id,
+				};
+				if (types.appendExpansionField(&input) != OperationStatus.OK)
+					return false;
+				break;
+			}
+		}
+	}
+	return true;
+}
+
+bool iteratorFieldTyped(SemanticTypeSystem* types, SymbolId field)
+{
+	for (uint index = 0; index < types.getFieldCount(); index++)
+		if (types.getField(index).getSymbol() == field)
+			return true;
+	return false;
 }
 
 /// Appends the state type seed of [generator] and returns its one-based seed index, or zero.

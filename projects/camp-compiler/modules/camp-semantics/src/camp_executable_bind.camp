@@ -44,6 +44,29 @@ struct SemanticExecutableBindState
 	fixed SemanticExecutableLocalId[32] cleanupFlags;
 	fixed bool[32] cleanupEvaluated;
 	uint cleanupCount;
+	/// The part of a `struct iter` generator this body is, or none for any other body.
+	SemanticGeneratorRole generatorRole;
+	/// The generator's state type and the parameter of `next` or `destroy` that points at it.
+	SemanticTypeId generatorState;
+	SemanticExecutableLocalId generatorIterator;
+	/// The parameter of `next` that points at the caller's current-value storage.
+	SemanticExecutableLocalId generatorCurrent;
+	/// The `yield` statements of the generator body. Resuming after the one at index `i` is
+	/// state `i + 1`; state 0 starts the body and a negative state is finished.
+	fixed SyntaxId[256] yieldSites;
+	uint yieldSiteCount;
+}
+
+/// The part of a `struct iter` generator an executable body is bound as.
+enum SemanticGeneratorRole
+{
+	NONE,
+	/// The generator's own declaration: it stores its arguments in a fresh state and returns it.
+	FACTORY,
+	/// The state's `next`: the generator body, resumed where the state says.
+	NEXT,
+	/// The state's `destroy`: it finishes the state.
+	DESTROY,
 }
 
 /// Binds one callable body and projects its already-bound scalar semantics into
@@ -72,21 +95,31 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 	SemanticConstantSet* constants = null,
 	SyntaxConfigurationValue[] configurationValues = default,
 	bool parametersOnly = false,
+	bool generatorSource = false,
 	within allocator)
 {
 	if (analysis == null || types == null || signatures == null || symbols == null
 		|| body.isNone())
 		return semanticExecutableFailure(OperationStatus.INVALID_ARGUMENT, default);
+	// A `struct iter` generator's declaration is its factory, and its state's `next` and `destroy`
+	// are bound from the generator body; [generatorSource] binds that body as written instead.
+	SemanticSignatureDescriptor requested = signatures.getSignature(body);
+	SemanticSignatureId generator = generatorSource ? (SemanticSignatureId)0
+		: semanticExecutableGeneratorOf(signatures, symbols, inputs, requested);
+	SemanticGeneratorRole role = semanticExecutableGeneratorRole(requested, generator);
+	SemanticSignatureId source = role == SemanticGeneratorRole.NEXT
+		|| role == SemanticGeneratorRole.DESTROY ? generator : body;
 	// A parameters-only bind describes the declaration's physical parameters for a generated
 	// body that has no statements of its own, such as the dispatch stub of an abstract method.
-	if (!parametersOnly)
+	if (!parametersOnly && (role == SemanticGeneratorRole.NONE
+		|| role == SemanticGeneratorRole.NEXT))
 	{
 		SemanticBodyBindResult semantic = bindSemanticBody(analysis, types, signatures,
-			inputs, symbols, body, target, constants);
+			inputs, symbols, source, target, constants);
 		if (!semantic.succeeded())
 			return semanticExecutableFailure(semantic.status, semantic.diagnostic);
 	}
-	SemanticSignatureDescriptor signature = signatures.getSignature(body);
+	SemanticSignatureDescriptor signature = signatures.getSignature(source);
 	SyntaxTree* tree = bodySourceTree(inputs, signature.document);
 	SyntaxNodeDescriptor bodyNode = findSemanticBodyNode(tree, signature.span,
 		signature.getSourceName());
@@ -97,7 +130,7 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 			{ SemanticBodyDiagnosticCode.BODY_NOT_FOUND, body,
 				{ signature.document, signature.span } });
 	SemanticExecutableBody* executable = within (allocator)
-		SemanticExecutableBody.begin(body, signature.symbol);
+		SemanticExecutableBody.begin(body, requested.symbol);
 	if (executable == null)
 		return semanticExecutableFailure(OperationStatus.RESOURCE_LIMIT,
 			{ SemanticBodyDiagnosticCode.RESOURCE_LIMIT, body,
@@ -117,10 +150,26 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 		configurationValues,
 	};
 	finally { delete state.selectedProjection; }
-	semanticExecutableSeedParameters(&state);
+	state.generatorRole = role;
+	if (role == SemanticGeneratorRole.NEXT || role == SemanticGeneratorRole.DESTROY)
+		semanticGeneratorSeedParameters(&state, requested);
+	else
+		semanticExecutableSeedParameters(&state);
 	SemanticExecutableBlockId root = semanticExecutableAppendBlock(&state,
 		(SemanticExecutableBlockId)0, bodyNode.id, bodyNode.span);
-	if (!parametersOnly)
+	if (!parametersOnly && role == SemanticGeneratorRole.FACTORY)
+		semanticGeneratorLowerFactory(&state, requested, bodyNode, root);
+	else if (!parametersOnly && role == SemanticGeneratorRole.DESTROY)
+		semanticGeneratorStoreState(&state, root, -1, bodyNode);
+	else if (!parametersOnly && role == SemanticGeneratorRole.NEXT)
+	{
+		semanticGeneratorLowerResume(&state, bodyNode, root);
+		semanticExecutableLowerBlock(&state, bodyNode, root);
+		// Running off the end of the body finishes the state.
+		semanticGeneratorStoreState(&state, root, -1, bodyNode);
+		semanticGeneratorReturn(&state, root, false, bodyNode);
+	}
+	else if (!parametersOnly)
 	{
 		semanticExecutableAppendImplicitBaseInitializer(&state, bodyNode, root);
 		semanticExecutableLowerBlock(&state, bodyNode, root);
@@ -529,6 +578,14 @@ void semanticExecutableLowerStatement(
 		if (!local.isNone() && !initializer.isNone())
 			initializer = semanticExecutableConvertValue(state, initializer,
 				state.executable.getLocal((uint)local - 1).getType());
+		// A lifted local has no storage of its own: its initializer is stored into its field.
+		if (!local.isNone()
+			&& (uint)state.executable.getLocal((uint)local - 1).getLiftedField() != 0)
+		{
+			if (!initializer.isNone())
+				semanticGeneratorStoreLocal(state, block, local, initializer, statement);
+			return;
+		}
 		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
 			SemanticExecutableStatementKind.LOCAL_DECLARATION, block,
 			(SemanticExecutableBlockId)0, (SemanticExecutableBlockId)0, initializer,
@@ -1038,6 +1095,11 @@ void semanticExecutableLowerKeyword(
 	if (bodyTextEquals(keyword, "try"))
 	{
 		semanticExecutableLowerTry(state, statement, block);
+		return;
+	}
+	if (bodyTextEquals(keyword, "yield") && state.generatorRole == SemanticGeneratorRole.NEXT)
+	{
+		semanticGeneratorLowerYield(state, statement, block);
 		return;
 	}
 	if (bodyTextEquals(keyword, "goto"))
@@ -6446,6 +6508,9 @@ SemanticExecutableLocalId semanticExecutableAppendDeclaredLocal(
 	SemanticExecutableLocalDescriptor local = makeSemanticExecutableLocal(type,
 		target.id, { state.document, target.span }, target.span.start,
 		semanticExecutableScopeEnd(state.tree, target), false, name[..length]);
+	// Expansion gave every generator local except a named `stackalloc` one a state field.
+	if (state.generatorRole == SemanticGeneratorRole.NEXT)
+		local.liftedField = semanticGeneratorField(state, target.span, default);
 	return semanticExecutableAppendLocal(state, local);
 }
 
@@ -6513,7 +6578,9 @@ SemanticExecutableLocalId semanticExecutableFindReceiver(SemanticExecutableBindS
 	for (uint index = 0; index < state.executable.getLocalCount(); index++)
 	{
 		SemanticExecutableLocalDescriptor local = state.executable.getLocal(index);
-		if (local.isParameter() && local.getName().compareTo("this") == 0)
+		// An instance generator's receiver is lifted into its state.
+		if ((local.isParameter() || (uint)local.getLiftedField() != 0)
+			&& local.getName().compareTo("this") == 0)
 			return local.getId();
 	}
 	return (SemanticExecutableLocalId)0;
@@ -6631,6 +6698,19 @@ SemanticExecutableValueId semanticExecutableAppendValue(
 	SemanticExecutableBindState* state,
 	SemanticExecutableValueDescriptor value)
 {
+	// A generator local lifted into the state is read through the state, and an operation on it
+	// reaches it through its operand, which is that read.
+	if (state.generatorRole == SemanticGeneratorRole.NEXT && !value.getLocal().isNone()
+		&& (uint)value.getLocal() <= state.executable.getLocalCount())
+	{
+		SymbolId field = state.executable.getLocal((uint)value.getLocal() - 1).getLiftedField();
+		if ((uint)field != 0)
+		{
+			if (value.getKind() == SemanticExecutableValueKind.LOAD)
+				return semanticGeneratorFieldAccess(state, field, value);
+			setSemanticExecutableValueLocal(&value, (SemanticExecutableLocalId)0);
+		}
+	}
 	SemanticExecutableValueId result = state.executable.appendValue(value);
 	if (result.isNone()) state.failed = true;
 	return result;
@@ -6990,4 +7070,459 @@ SemanticExecutableValueId semanticExecutableAppendFormatterCall(
 		semanticExecutableAppendArgument(state, { id, argument, ordinal });
 	}
 	return id;
+}
+
+/// Returns the `struct iter` generator whose factory, `next` or `destroy` [requested] is, or none.
+SemanticSignatureId semanticExecutableGeneratorOf(
+	SemanticSignatureSet* signatures,
+	SymbolIndex* symbols,
+	SymbolIndexInput[] inputs,
+	SemanticSignatureDescriptor requested)
+{
+	SymbolId generator = requested.symbol;
+	if (((uint)requested.flags & (uint)SemanticCallableFlags.GENERATED) != 0)
+	{
+		if ((uint)requested.owner == 0)
+			return (SemanticSignatureId)0;
+		SymbolDescriptor owner = symbols.getSymbol((uint)requested.owner - 1);
+		if (owner.kind != SymbolKind.STRUCT
+			|| owner.contract.getOrigin() != SymbolOriginKind.DECLARATION_EXPANSION)
+			return (SemanticSignatureId)0;
+		generator = owner.contract.getSourceOrigin();
+	}
+	if ((uint)generator == 0
+		|| semanticGeneratorStateKind(inputs, symbols.getSymbol((uint)generator - 1))
+			!= SymbolKind.STRUCT)
+		return (SemanticSignatureId)0;
+	return signatures.findBySymbol(generator);
+}
+
+SemanticGeneratorRole semanticExecutableGeneratorRole(
+	SemanticSignatureDescriptor requested,
+	SemanticSignatureId generator)
+{
+	if (generator.isNone())
+		return SemanticGeneratorRole.NONE;
+	if (requested.id == generator)
+		return SemanticGeneratorRole.FACTORY;
+	if (bodyTextEquals(requested.getSourceName(), "next"))
+		return SemanticGeneratorRole.NEXT;
+	if (bodyTextEquals(requested.getSourceName(), "destroy"))
+		return SemanticGeneratorRole.DESTROY;
+	return SemanticGeneratorRole.NONE;
+}
+
+/// Returns the private state field expansion declared for the parameter or local at [span], or
+/// the field named [name] when [name] is given.
+SymbolId semanticGeneratorField(
+	SemanticExecutableBindState* state,
+	TextSpan span,
+	const char[] name)
+{
+	SymbolId owner = state.types.getType(state.generatorState).symbol;
+	for (uint index = 0; index < state.symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor field = state.symbols.getSymbol(index);
+		if (field.owner != owner || field.kind != SymbolKind.MEMBER
+			|| field.contract.getOrigin() != SymbolOriginKind.DECLARATION_EXPANSION
+			|| !state.signatures.findBySymbol(field.id).isNone())
+			continue;
+		if (name.length != 0 ? bodyTextEquals(field.getName(), name)
+			: field.nameSpan.start == span.start && field.nameSpan.length == span.length)
+			return field.id;
+	}
+	return (SymbolId)0;
+}
+
+/// Seeds `next` or `destroy`: the state pointer and `next`'s current-value pointer are the
+/// parameters, and the generator's receiver and parameters are locals lifted into the state.
+void semanticGeneratorSeedParameters(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor member)
+{
+	state.generatorState = state.types.findBySymbol(member.owner);
+	SemanticTypeCreateResult iterator = state.types.pointer(state.generatorState,
+		target: state.target);
+	if (!iterator.succeeded())
+	{
+		state.failed = true;
+		return;
+	}
+	state.generatorIterator = semanticExecutableAppendLocal(state, makeSemanticExecutableLocal(
+		iterator.type, state.bodySyntax, { state.document, member.span }, member.span.start,
+		uint.MAX, true, "__iterator"));
+	if (state.generatorRole == SemanticGeneratorRole.NEXT)
+		state.generatorCurrent = semanticExecutableAppendLocal(state,
+			makeSemanticExecutableLocal(state.signatures.getParameter(member.id, 1).getType(),
+				state.bodySyntax, { state.document, member.span }, member.span.start, uint.MAX,
+				true, "__current"));
+	if (state.generatorRole != SemanticGeneratorRole.NEXT)
+		return;
+	SymbolId receiverField = semanticGeneratorField(state, default, "__this");
+	if ((uint)receiverField != 0)
+	{
+		SemanticTypeCreateResult receiver = state.types.pointer(
+			state.types.findBySymbol(state.signature.owner), target: state.target);
+		SemanticExecutableLocalDescriptor local = makeSemanticExecutableLocal(receiver.type,
+			state.bodySyntax, { state.document, state.signature.span },
+			state.signature.span.start, uint.MAX, false, "this");
+		local.liftedField = receiverField;
+		if (!receiver.succeeded() || semanticExecutableAppendLocal(state, local).isNone())
+			state.failed = true;
+	}
+	for (uint ordinal = 0; ordinal < state.signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(
+			state.signature.id, ordinal);
+		SymbolId field = semanticGeneratorField(state, parameter.getSpan(), default);
+		if ((uint)field == 0 || parameter.getName().length == 0)
+			continue;
+		SyntaxNodeDescriptor syntax = semanticExecutableFindParameterNode(state.tree,
+			parameter.getSpan());
+		SyntaxId declared = syntax.id == (SyntaxId)0 ? state.bodySyntax : syntax.id;
+		SemanticExecutableLocalDescriptor local = makeSemanticExecutableLocal(
+			parameter.getType(), declared, { state.document, parameter.getSpan() },
+			parameter.getSpan().start, uint.MAX, false, parameter.getName());
+		local.liftedField = field;
+		if (semanticExecutableAppendLocal(state, local).isNone())
+			state.failed = true;
+	}
+}
+
+/// Appends a read of the parameter [local] of `next` or `destroy`.
+SemanticExecutableValueId semanticGeneratorLoadParameter(
+	SemanticExecutableBindState* state,
+	SemanticExecutableLocalId local,
+	SyntaxNodeDescriptor at)
+{
+	SemanticExecutableValueDescriptor load = makeSemanticExecutableValue(
+		state.executable.getLocal((uint)local - 1).getType(), state.signature.symbol,
+		(SymbolId)0, at.id, { state.document, at.span });
+	setSemanticExecutableValueKind(&load, SemanticExecutableValueKind.LOAD);
+	setSemanticExecutableValueStorageIntent(&load, SemanticExecutableStorageIntent.READ);
+	setSemanticExecutableValueLocal(&load, local);
+	return semanticExecutableAppendValue(state, load);
+}
+
+/// Appends the state field [field] reached through the state pointer, standing for [access]:
+/// its type, intent and source position are those of [access].
+SemanticExecutableValueId semanticGeneratorFieldAccess(
+	SemanticExecutableBindState* state,
+	SymbolId field,
+	SemanticExecutableValueDescriptor access)
+{
+	SyntaxNodeDescriptor at = { .id = access.getSyntax(), .span = access.getLocation().span };
+	SemanticExecutableValueId receiver = semanticGeneratorLoadParameter(state,
+		state.generatorIterator, at);
+	setSemanticExecutableValueKind(&access, SemanticExecutableValueKind.FIELD_ACCESS);
+	setSemanticExecutableValueLocal(&access, (SemanticExecutableLocalId)0);
+	access.referencedSymbol = field;
+	setSemanticExecutableValueOperands(&access, state.executable.getOperandCount(), 1);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, access);
+	semanticExecutableAppendOperand(state, { id, receiver });
+	return id;
+}
+
+/// Appends the state field [name] of type [type] as a store target.
+SemanticExecutableValueId semanticGeneratorNamedField(
+	SemanticExecutableBindState* state,
+	const char[] name,
+	SemanticTypeId type,
+	SyntaxNodeDescriptor at)
+{
+	SymbolId field = semanticGeneratorField(state, default, name);
+	if ((uint)field == 0)
+	{
+		state.failed = true;
+		return (SemanticExecutableValueId)0;
+	}
+	SemanticExecutableValueDescriptor access = makeSemanticExecutableValue(type,
+		state.signature.symbol, field, at.id, { state.document, at.span });
+	setSemanticExecutableValueStorageIntent(&access, SemanticExecutableStorageIntent.READ);
+	return semanticGeneratorFieldAccess(state, field, access);
+}
+
+SemanticExecutableValueId semanticGeneratorLiteral(
+	SemanticExecutableBindState* state,
+	SemanticPrimitiveKind primitive,
+	long integer,
+	SyntaxNodeDescriptor at)
+{
+	SemanticExecutableValueDescriptor literal = makeSemanticExecutableValue(
+		state.types.getPrimitive(primitive), state.signature.symbol, (SymbolId)0, at.id,
+		{ state.document, at.span });
+	if (primitive == SemanticPrimitiveKind.BOOL)
+	{
+		setSemanticExecutableValueKind(&literal, SemanticExecutableValueKind.BOOL_LITERAL);
+		setSemanticExecutableBooleanLiteral(&literal, integer != 0);
+	}
+	else
+	{
+		setSemanticExecutableValueKind(&literal, SemanticExecutableValueKind.INTEGER_LITERAL);
+		setSemanticExecutableIntegerLiteral(&literal, integer);
+	}
+	return semanticExecutableAppendValue(state, literal);
+}
+
+/// Appends the statement `target = source;` to [block].
+void semanticGeneratorAppendStore(
+	SemanticExecutableBindState* state,
+	SemanticExecutableBlockId block,
+	SemanticExecutableValueId target,
+	SemanticExecutableValueId source,
+	SyntaxNodeDescriptor at)
+{
+	if (target.isNone() || source.isNone())
+	{
+		state.failed = true;
+		return;
+	}
+	SemanticExecutableValueDescriptor store = makeSemanticExecutableValue(
+		semanticExecutableValue(state, target).getType(), state.signature.symbol,
+		semanticExecutableValue(state, target).getReferencedSymbol(), at.id,
+		{ state.document, at.span });
+	setSemanticExecutableValueKind(&store, SemanticExecutableValueKind.ASSIGNMENT);
+	setSemanticExecutableValueStorageIntent(&store, SemanticExecutableStorageIntent.WRITE);
+	setSemanticExecutableValueOperator(&store, SemanticExecutableOperator.ASSIGN);
+	setSemanticExecutableValueOperands(&store, state.executable.getOperandCount(), 2);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, store);
+	semanticExecutableAppendOperand(state, { id, target });
+	semanticExecutableAppendOperand(state, { id, source });
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.STORE, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, id, (SemanticExecutableLocalId)0, state.signature.symbol,
+		store.referencedSymbol, at.id, { state.document, at.span }));
+}
+
+/// Stores [initializer] into the state field of the lifted [local].
+void semanticGeneratorStoreLocal(
+	SemanticExecutableBindState* state,
+	SemanticExecutableBlockId block,
+	SemanticExecutableLocalId local,
+	SemanticExecutableValueId initializer,
+	SyntaxNodeDescriptor statement)
+{
+	SemanticExecutableLocalDescriptor declared = state.executable.getLocal((uint)local - 1);
+	SemanticExecutableValueDescriptor access = makeSemanticExecutableValue(declared.getType(),
+		state.signature.symbol, declared.getLiftedField(), statement.id,
+		{ state.document, statement.span });
+	setSemanticExecutableValueStorageIntent(&access, SemanticExecutableStorageIntent.READ);
+	semanticGeneratorAppendStore(state, block,
+		semanticGeneratorFieldAccess(state, declared.getLiftedField(), access), initializer,
+		statement);
+}
+
+/// Appends the statement that sets the state number to [value].
+void semanticGeneratorStoreState(
+	SemanticExecutableBindState* state,
+	SemanticExecutableBlockId block,
+	long value,
+	SyntaxNodeDescriptor at)
+{
+	SemanticTypeId stateNumber = state.types.getPrimitive(SemanticPrimitiveKind.INT);
+	semanticGeneratorAppendStore(state, block,
+		semanticGeneratorNamedField(state, "__state", stateNumber, at),
+		semanticGeneratorLiteral(state, SemanticPrimitiveKind.INT, value, at), at);
+}
+
+void semanticGeneratorReturn(
+	SemanticExecutableBindState* state,
+	SemanticExecutableBlockId block,
+	bool produced,
+	SyntaxNodeDescriptor at)
+{
+	long value = produced ? 1 : 0;
+	SemanticExecutableValueId result = semanticGeneratorLiteral(state, SemanticPrimitiveKind.BOOL,
+		value, at);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.RETURN, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, result, (SemanticExecutableLocalId)0,
+		state.signature.symbol, (SymbolId)0, at.id, { state.document, at.span }));
+}
+
+/// Appends `if (__state <operation> value)` to [block] and returns the block it guards.
+SemanticExecutableBlockId semanticGeneratorStateTest(
+	SemanticExecutableBindState* state,
+	SemanticExecutableBlockId block,
+	SemanticExecutableOperator operation,
+	long value,
+	SyntaxNodeDescriptor at)
+{
+	SemanticTypeId stateNumber = state.types.getPrimitive(SemanticPrimitiveKind.INT);
+	SemanticExecutableValueId current = semanticGeneratorNamedField(state, "__state",
+		stateNumber, at);
+	SemanticExecutableValueId expected = semanticGeneratorLiteral(state,
+		SemanticPrimitiveKind.INT, value, at);
+	SemanticExecutableValueDescriptor test = makeSemanticExecutableValue(
+		state.types.getPrimitive(SemanticPrimitiveKind.BOOL), state.signature.symbol,
+		(SymbolId)0, at.id, { state.document, at.span });
+	setSemanticExecutableValueKind(&test, SemanticExecutableValueKind.COMPARISON);
+	setSemanticExecutableValueOperator(&test, operation);
+	setSemanticExecutableValueOperands(&test, state.executable.getOperandCount(), 2);
+	SemanticExecutableValueId testId = semanticExecutableAppendValue(state, test);
+	semanticExecutableAppendOperand(state, { testId, current });
+	semanticExecutableAppendOperand(state, { testId, expected });
+	SemanticExecutableBlockId guarded = semanticExecutableAppendBlock(state, block, at.id,
+		at.span);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.IF, block, guarded, (SemanticExecutableBlockId)0,
+		testId, (SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0, at.id,
+		{ state.document, at.span }));
+	return guarded;
+}
+
+/// Starts `next`: a state that stopped at a `yield` jumps back to just after it, and a finished
+/// state produces nothing.
+void semanticGeneratorLowerResume(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor body,
+	SemanticExecutableBlockId root)
+{
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node) || node.kind != SyntaxNodeKind.KEYWORD_STATEMENT
+			|| !bodySpanContains(body.span, node.span))
+			continue;
+		fixed char[16] text = default;
+		uint length = bodyFirstToken(state.tree, node, text);
+		if (!bodyTextEquals(text[..length], "yield") || bodyNodeHasToken(state.tree, node, "break"))
+			continue;
+		if (state.yieldSiteCount == state.yieldSites.length)
+		{
+			state.failed = true;
+			return;
+		}
+		state.yieldSites[state.yieldSiteCount++] = node.id;
+	}
+	for (uint site = 0; site < state.yieldSiteCount; site++)
+	{
+		SyntaxNodeDescriptor resumed = default;
+		state.tree.findNode(state.yieldSites[site], out resumed);
+		SemanticExecutableBlockId guarded = semanticGeneratorStateTest(state, root,
+			SemanticExecutableOperator.EQUAL, (long)site + 1, resumed);
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.GOTO, guarded, (SemanticExecutableBlockId)0,
+			(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0,
+			(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0, resumed.id,
+			{ state.document, resumed.span }, (SemanticExecutableValueId)0, resumed.id));
+	}
+	SemanticExecutableBlockId finished = semanticGeneratorStateTest(state, root,
+		SemanticExecutableOperator.NOT_EQUAL, 0, body);
+	semanticGeneratorReturn(state, finished, false, body);
+}
+
+/// Lowers `yield value;`, which stores the value in the caller's slot, records where to resume and
+/// returns true, and `yield break;`, which finishes the state and returns false.
+void semanticGeneratorLowerYield(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor statement,
+	SemanticExecutableBlockId block)
+{
+	if (bodyNodeHasToken(state.tree, statement, "break"))
+	{
+		semanticGeneratorStoreState(state, block, -1, statement);
+		semanticGeneratorReturn(state, block, false, statement);
+		return;
+	}
+	uint site = 0;
+	while (site < state.yieldSiteCount && state.yieldSites[site] != statement.id)
+		site++;
+	if (site == state.yieldSiteCount)
+	{
+		state.failed = true;
+		return;
+	}
+	SemanticTypeId yielded = state.signature.resultType;
+	SemanticExecutableValueId value = semanticExecutableLowerExpression(state,
+		semanticExecutableFirstExpression(state.tree, statement), yielded);
+	value = semanticExecutableConvertValue(state, value, yielded);
+	SemanticExecutableValueId current = semanticGeneratorLoadParameter(state,
+		state.generatorCurrent, statement);
+	SemanticExecutableValueDescriptor slot = makeSemanticExecutableValue(yielded,
+		state.signature.symbol, (SymbolId)0, statement.id, { state.document, statement.span });
+	setSemanticExecutableValueKind(&slot, SemanticExecutableValueKind.DEREFERENCE);
+	setSemanticExecutableValueOperator(&slot, SemanticExecutableOperator.DEREFERENCE);
+	setSemanticExecutableValueUnaryForm(&slot, SemanticExecutableUnaryForm.PREFIX);
+	setSemanticExecutableValueStorageIntent(&slot, SemanticExecutableStorageIntent.READ);
+	setSemanticExecutableValueOperands(&slot, state.executable.getOperandCount(), 1);
+	SemanticExecutableValueId slotId = semanticExecutableAppendValue(state, slot);
+	semanticExecutableAppendOperand(state, { slotId, current });
+	semanticGeneratorAppendStore(state, block, slotId, value, statement);
+	semanticGeneratorStoreState(state, block, (long)site + 1, statement);
+	semanticGeneratorReturn(state, block, true, statement);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.LABEL, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0,
+		(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0, statement.id,
+		{ state.document, statement.span }));
+}
+
+/// Lowers the factory of [generator]: a fresh state holding the receiver and the arguments, which
+/// the body does not run to create.
+void semanticGeneratorLowerFactory(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor generator,
+	SyntaxNodeDescriptor body,
+	SemanticExecutableBlockId root)
+{
+	state.generatorState = generator.getGeneratorCallType();
+	SemanticExecutableLocalId temporary = semanticExecutableAppendConstructionTemporary(
+		state, state.generatorState, body);
+	if (state.generatorState.isNone() || temporary.isNone())
+	{
+		state.failed = true;
+		return;
+	}
+	fixed SemanticExecutableValueId[128] values = default;
+	fixed uint[128] ordinals = default;
+	uint count = 0;
+	uint ordinal = 0;
+	for (uint index = 0; index < state.types.getFieldCount(); index++)
+	{
+		SemanticFieldDescriptor field = state.types.getField(index);
+		if (field.getOwner() != state.generatorState || field.isStaticMember())
+			continue;
+		SymbolDescriptor symbol = state.symbols.getSymbol((uint)field.getSymbol() - 1);
+		SemanticExecutableLocalId source = (SemanticExecutableLocalId)0;
+		if (bodyTextEquals(symbol.getName(), "__this"))
+			source = semanticExecutableFindReceiver(state);
+		for (uint local = 0; source.isNone() && local < state.executable.getLocalCount(); local++)
+		{
+			SemanticExecutableLocalDescriptor parameter = state.executable.getLocal(local);
+			if (parameter.isParameter()
+				&& parameter.getLocation().span.start == symbol.nameSpan.start
+				&& parameter.getLocation().span.length == symbol.nameSpan.length)
+				source = parameter.getId();
+		}
+		if (!source.isNone())
+		{
+			if (count == values.length)
+			{
+				state.failed = true;
+				return;
+			}
+			SemanticExecutableValueDescriptor load = makeSemanticExecutableValue(
+				state.executable.getLocal((uint)source - 1).getType(), state.signature.symbol,
+				(SymbolId)0, body.id, { state.document, body.span });
+			setSemanticExecutableValueKind(&load, SemanticExecutableValueKind.LOAD);
+			setSemanticExecutableValueStorageIntent(&load, SemanticExecutableStorageIntent.READ);
+			setSemanticExecutableValueLocal(&load, source);
+			values[count] = semanticExecutableLoadLocal(state, load);
+			ordinals[count++] = ordinal;
+		}
+		ordinal++;
+	}
+	SemanticExecutableValueDescriptor created = makeSemanticExecutableValue(state.generatorState,
+		state.signature.symbol, (SymbolId)0, body.id, { state.document, body.span });
+	setSemanticExecutableValueKind(&created, SemanticExecutableValueKind.AGGREGATE);
+	setSemanticExecutableValueLocal(&created, temporary);
+	setSemanticExecutableValueArguments(&created, state.executable.getArgumentCount(), count);
+	SemanticExecutableValueId createdId = semanticExecutableAppendValue(state, created);
+	for (uint appended = 0; appended < count; appended++)
+		semanticExecutableAppendArgument(state, { createdId, values[appended], ordinals[appended] });
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.RETURN, root, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, createdId, (SemanticExecutableLocalId)0,
+		state.signature.symbol, (SymbolId)0, body.id, { state.document, body.span }));
 }
