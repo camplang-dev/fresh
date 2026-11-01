@@ -913,6 +913,10 @@ internal SemanticTypeCreateResult semanticBindTypeNode(
 		return semanticLocatedTypeFailure(SemanticDiagnosticCode.STRUCT_TYPE_REPLACED, default,
 			document, node.span);
 	if (node.kind == SyntaxNodeKind.ITERATOR_TYPE
+		&& semanticDirectNode(tree, node, SyntaxNodeKind.PARAMETER_LIST, 0).id != (SyntaxId)0)
+		return semanticBindIteratorSlots(types, symbols, tree, node, owner, document, target,
+			depth);
+	if (node.kind == SyntaxNodeKind.ITERATOR_TYPE
 		|| node.kind == SyntaxNodeKind.OPTIONAL_TYPE
 		|| node.kind == SyntaxNodeKind.PARAMS_TYPE
 		|| node.kind == SyntaxNodeKind.THROWN_TYPE
@@ -1099,6 +1103,60 @@ SemanticTypeCreateResult semanticBindCarrierType(
 		return failure;
 	}
 	return carrierType;
+}
+
+/// Binds the parenthesized iterator form `iter(T)` or `iter(T, thrown E)` of [node]: exactly one
+/// yielded slot, which is not an `in` or `out` parameter, then at most one `thrown` slot.
+/// @remarks A slot may carry a name. The `thrown` slot is not yet part of the iterator type, so a
+/// well-formed `thrown` form is reported as an invalid type until thrown iterators are bound.
+SemanticTypeCreateResult semanticBindIteratorSlots(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	SymbolId owner,
+	DocumentId document,
+	ResolvedTarget* target,
+	uint depth)
+{
+	SyntaxNodeDescriptor list = semanticDirectNode(tree, node, SyntaxNodeKind.PARAMETER_LIST, 0);
+	SemanticTypeId yielded = default;
+	uint yieldedCount = 0;
+	uint thrownCount = 0;
+	for (uint ordinal = 0; ordinal < list.childCount; ordinal++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(list.id, ordinal, out child) || child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.VALUE_PARAMETER)
+			continue;
+		SyntaxNodeDescriptor typeNode = semanticFirstTypeNode(tree, child.node);
+		if (semanticParameterHasModifier(tree, child.node, typeNode, "thrown"))
+		{
+			if (yieldedCount == 0 || thrownCount != 0)
+				return semanticLocatedTypeFailure(SemanticDiagnosticCode.INVALID_ITERATOR_TYPE,
+					default, document, child.node.span);
+			thrownCount++;
+			continue;
+		}
+		if (yieldedCount != 0 || thrownCount != 0
+			|| semanticParameterHasModifier(tree, child.node, typeNode, "in")
+			|| semanticParameterHasModifier(tree, child.node, typeNode, "out"))
+			return semanticLocatedTypeFailure(SemanticDiagnosticCode.INVALID_ITERATOR_TYPE,
+				default, document, child.node.span);
+		SemanticTypeCreateResult bound = semanticBindTypeNode(types, symbols, tree, typeNode,
+			owner, document, target, depth + 1);
+		if (!bound.succeeded())
+			return bound;
+		yielded = bound.type;
+		yieldedCount++;
+	}
+	if (yieldedCount == 0)
+		return semanticLocatedTypeFailure(SemanticDiagnosticCode.INVALID_ITERATOR_TYPE, default,
+			document, node.span);
+	if (thrownCount != 0)
+		return semanticLocatedTypeFailure(SemanticDiagnosticCode.INVALID_TYPE, yielded, document,
+			node.span);
+	return types.wrapper(SemanticTypeKind.ITERATOR, yielded);
 }
 
 /// Binds a concrete callable type, with [trailing] the typespec written after its parameter list.
@@ -1599,7 +1657,7 @@ SemanticTypeId semanticEnumUnderlying(
 	SemanticTypeId underlying = semanticBuiltInNamed(types, name[..length]);
 	if (!valueNewtype)
 		return underlying;
-	if (candidate.kind == SyntaxNodeKind.CALLABLE_TYPE)
+	if (candidate.kind == SyntaxNodeKind.CALLABLE_TYPE || candidate.kind == SyntaxNodeKind.ITERATOR_TYPE)
 		return types.callable(SemanticTypeKind.FUNCTION, types.getVoid(), default).type;
 	uint pointers = 0;
 	bool array = false;
@@ -1663,6 +1721,13 @@ SemanticTypeBindResult semanticBindNewtypeCarriers(
 			types.setNewtypeUnderlying(types.findBySymbol(symbol.id), rebuilt.type);
 			continue;
 		}
+		if (candidate.kind == SyntaxNodeKind.ITERATOR_TYPE)
+		{
+			SemanticTypeBindResult contract = semanticBindIteratorContract(types, symbols, tree,
+				node, candidate, symbol, target);
+			if (!contract.succeeded()) return contract;
+			continue;
+		}
 		if (pointers == 0 || array)
 			continue;
 		SemanticTypeCreateResult bound = semanticBindTypeNode(types, symbols, tree, candidate,
@@ -1671,6 +1736,49 @@ SemanticTypeBindResult semanticBindNewtypeCarriers(
 			return semanticSourceFailure(bound.diagnostic, symbol.document, candidate.span);
 		types.setNewtypeUnderlying(types.findBySymbol(symbol.id), bound.type);
 	}
+	return { OperationStatus.OK, default };
+}
+
+/// Binds `newtype iter T Name(parameters)`: the contract is called as the delegate
+/// `bool(T* current, parameters)`, whose context is the implementation's state, and it remains an
+/// iterator contract that yields `T`.
+SemanticTypeBindResult semanticBindIteratorContract(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	SyntaxNodeDescriptor candidate,
+	SymbolDescriptor symbol,
+	ResolvedTarget* target)
+{
+	SemanticTypeCreateResult iterator = semanticBindTypeNode(types, symbols, tree, candidate,
+		symbol.id, symbol.document, target, 0);
+	if (!iterator.succeeded())
+		return semanticSourceFailure(iterator.diagnostic, symbol.document, candidate.span);
+	SemanticTypeId yielded = types.getType(iterator.type).relatedType;
+	SemanticTypeCreateResult slot = types.pointer(yielded, target: target);
+	if (!slot.succeeded())
+		return semanticSourceFailure(slot.diagnostic, symbol.document, candidate.span);
+	// The current slot leads the declared parameters, which shifts their slot masks by one.
+	fixed SemanticTypeId[32] parameters = default;
+	parameters[0] = slot.type;
+	uint count = 0;
+	uint prep = 0;
+	uint input = 0;
+	uint output = 0;
+	SemanticTypeBindResult bound = semanticBindParameterTypes(types, symbols, tree,
+		semanticDirectNode(tree, node, SyntaxNodeKind.PARAMETER_LIST, 0), symbol.id,
+		symbol.document, target, parameters[1..], &count, &prep, 0, &input, &output);
+	if (!bound.succeeded()) return bound;
+	uint prepSlot = prep == 0 ? 0 : prep + 1;
+	SemanticTypeCreateResult contract = types.callable(SemanticTypeKind.DELEGATE,
+		types.getPrimitive(SemanticPrimitiveKind.BOOL), parameters[..count + 1], "", "", target,
+		prepSlot, input << 1, output << 1);
+	if (!contract.succeeded())
+		return semanticSourceFailure(contract.diagnostic, symbol.document, node.span);
+	SemanticTypeId nominal = types.findBySymbol(symbol.id);
+	types.setNewtypeUnderlying(nominal, contract.type);
+	types.recordIteratorNewtype(nominal, yielded);
 	return { OperationStatus.OK, default };
 }
 
@@ -2025,7 +2133,8 @@ internal bool semanticDiagnosticIsLocated(SemanticDiagnosticCode code) =>
 		|| code == SemanticDiagnosticCode.ERASED_BY_VALUE
 		|| code == SemanticDiagnosticCode.EXPANDABLE_ARRAY_ELEMENT
 		|| code == SemanticDiagnosticCode.NONCOPYABLE_OPTIONAL_PAYLOAD
-		|| code == SemanticDiagnosticCode.INVALID_OPTIONAL_PAYLOAD;
+		|| code == SemanticDiagnosticCode.INVALID_OPTIONAL_PAYLOAD
+		|| code == SemanticDiagnosticCode.INVALID_ITERATOR_TYPE;
 
 /// Reports whether a symbol of [kind] is named by an ordinary source identifier.
 bool semanticDeclaresOrdinaryName(SymbolKind kind) => kind == SymbolKind.STRUCT

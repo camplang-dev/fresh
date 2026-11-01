@@ -268,6 +268,30 @@ retained; the body of a `class iter` cannot allocate through its own `within` pa
 
 ### Phase 6: `iter T` values and type forms
 
+Done. An `iter T` value is the delegate `bool(T* current)` (`semanticCallableCarrier` maps `iter T` to it; expanded
+components are `values` and `values_context`). `values(&current)` advances it and `values(null)` destroys it. A generator
+state converts implicitly to `iter T`: the state's generated `op_iter(this, current)` adapter (`null` current destroys, else
+`next`) is bound to the state like a method reference, so the delegate's context is the state address (a struct state
+value, a pointer for a `class iter`). A raw delegate or function does not convert to or from an iterator. `iter T`
+locals, parameters and results lower as delegates, and `foreach` over an `iter T` value keeps the value in a hidden local,
+advances it with `values(&current)` and destroys it with `values(null)` in the `finally`. `iter(T)` and the named slot
+`iter(T name)` bind; the five invalid shapes of language doc 14 report `SEMANTIC_INVALID_ITERATOR_TYPE` (one code, one
+message, located at the offending slot). `newtype iter T Name` and the parameter-bearing `newtype iter T Name(params)` bind
+as the delegate `bool(T* current, params)`, remain iterator contracts that yield `T` (`iteratorNewtypeYield`) and are
+initialized by a receiver-bearing method that ascribes them; `foreach` over a contract is rejected like the bootstrap.
+Lifetimes: a `struct iter` state converted to an iterator value is scoped to the local that holds it (a temporary state is
+scoped to the activation), so returning it, or storing it in escaped storage, is rejected; a `class iter` state keeps its
+escaped fact. The symbol index named `newtype iter T X` after `iter`; it now finds `X`. Goldens: 23-1-01, 23-1-18 and 23-1-26
+are activated and 23-1-27 gained the contract case. 23-1-18 has no bootstrap oracle for the never-started case (BUG-452).
+
+Not done: the thrown slot (`iter(T, thrown E)` is rejected as an invalid type until phase 7); arguments missing from a call
+of a callable newtype are not diagnosed (the same for delegate newtypes; the bootstrap reports them); a file-level function
+named `destroy` that takes an `iter` parameter and is called with a generator state makes the generator bodies fail to
+resolve their parameters (`tmp/p82/s23/p6/c4.camp`, not yet understood); a contract cannot be initialized from a
+brace-initializer pair or by `contract.call = ...` yet.
+
+Original plan for phase 6:
+
 Work: bind `iter(T)` and `iter(T, thrown E)` including named slots, with the shape diagnostics; `op_iter` adapter;
 state-to-iterator conversion; `values(&cur)` and `values(null)`; nominal `newtype iter` contracts, including
 parameter-bearing ones; `foreach` over an `iter T` value.
@@ -343,6 +367,9 @@ existing one, or a newly proposed one); phase 9 writes the confirmed ones into `
 | phase 5 | A `class iter` factory takes its allocator only from a `within` parameter the generator declares; the state keeps it and `destroy` frees through it, whatever context the destroy is under. Without the parameter the default allocator is used. The bootstrap does the same. | 23-1-16 |
 | phase 5 | A `class iter` call is an escaped pointer, so its state can be deleted; its pointer-bearing arguments, receiver and allocator must be escaped (docs say so; the bootstrap does not check, BUG-456, and types the call `iter T`, BUG-457). | 23-1-14 (owner to confirm the rejection) |
 | phase 5 | `foreach` over a `class iter` pointer destroys and frees the state itself, so the pointer must not be used afterwards. | 23-1-20 |
+| phase 6 | An `iter T` value called with `null` destroys the iterator whether or not it started (a never-started one runs no cleanup), and a finished one is not cleaned twice. | 23-1-18 |
+| phase 6 | A nominal `newtype iter T Name(params)` is called as `Name(&current, params...)`, destroys with `Name(null, params...)`, can only be initialized from a receiver-bearing method that ascribes it, and cannot be enumerated by `foreach` (the bootstrap says the same). | 23-1-26, 23-1-27 |
+| phase 6 | A `struct iter` state converted to an iterator value borrows the state: the value cannot outlive the local (or the activation, for a temporary) that holds it. Not checked by the bootstrap. | none yet (owner to confirm; probes in `tmp/p82/s23/p6/b1.camp`, `b3.camp`) |
 | phase 4 | `Type name = expression finally delete;` for a struct cleans up the variable, not a copy of the initializer (the bootstrap does; beta copied). | 23-1-15 (a plain struct golden may be wanted) |
 
 ## Evidence gaps to put to the owner as new goldens (not created)
@@ -367,4 +394,4 @@ exhausted-repeat (phase 3), yield in `try` and `catch` and the `finally` rejecti
 
 ## Next step
 
-Phases 1 to 5 are done. Phase 6 (`iter T` values and type forms) starts when the owner says so.
+Phases 1 to 6 are done. Phase 7 (thrown iterators) starts when the owner says so.
