@@ -275,8 +275,10 @@ state converts implicitly to `iter T`: the state's generated `op_iter(this, curr
 value, a pointer for a `class iter`). A raw delegate or function does not convert to or from an iterator. `iter T`
 locals, parameters and results lower as delegates, and `foreach` over an `iter T` value keeps the value in a hidden local,
 advances it with `values(&current)` and destroys it with `values(null)` in the `finally`. `iter(T)` and the named slot
-`iter(T name)` bind; the five invalid shapes of language doc 14 report `SEMANTIC_INVALID_ITERATOR_TYPE` (one code, one
-message, located at the offending slot). `newtype iter T Name` and the parameter-bearing `newtype iter T Name(params)` bind
+`iter(T name)` bind; the five invalid shapes of language doc 14 report one of six codes (`SEMANTIC_ITERATOR_EMPTY`, `_YIELD_MULTIPLE`, `_YIELD_AFTER_THROWN`,
+`_THROWN_BEFORE_YIELD`, `_THROWN_MULTIPLE`, `_SLOT_MODIFIER`) with the bootstrap's message text, located at the offending slot.
+The bootstrap has messages only and no codes, and reports a follow-on second diagnostic for three shapes that beta (one
+failure per type) does not. `newtype iter T Name` and the parameter-bearing `newtype iter T Name(params)` bind
 as the delegate `bool(T* current, params)`, remain iterator contracts that yield `T` (`iteratorNewtypeYield`) and are
 initialized by a receiver-bearing method that ascribes them; `foreach` over a contract is rejected like the bootstrap.
 Lifetimes: a `struct iter` state converted to an iterator value is scoped to the local that holds it (a temporary state is
