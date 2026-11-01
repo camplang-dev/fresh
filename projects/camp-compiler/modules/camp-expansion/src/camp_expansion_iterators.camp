@@ -86,6 +86,7 @@ internal SymbolDescriptor findPredeclaredIteratorState(SymbolIndex* symbols, Sym
 internal bool collectIteratorExpansion(
 	CampExpansionSeedSet* seeds,
 	SemanticSignatureSet* signatures,
+	SemanticTypeSystem* types,
 	SemanticSignatureDescriptor signature,
 	SymbolIndexInput[] inputs,
 	SymbolIndex* symbols)
@@ -93,11 +94,14 @@ internal bool collectIteratorExpansion(
 	SymbolDescriptor generator = campExpansionSymbol(symbols, signature.getSymbol());
 	SymbolDescriptor predeclared = findPredeclaredIteratorState(symbols, generator.id);
 	SymbolKind stateKind = semanticGeneratorStateKind(inputs, generator);
+	bool retainsAllocator = stateKind == SymbolKind.CLASS
+		&& iteratorDeclaresWithin(signatures, signature)
+		&& !campExpansionAllocatorPointer(types).isNone();
 	if ((uint)predeclared.id != 0)
 		return collectIteratorMembers(seeds, predeclared.id, 0, signature, symbols,
 			predeclared.getNativeName())
-			&& (stateKind != SymbolKind.STRUCT || collectIteratorFields(seeds, predeclared.id, 0,
-				signatures, signature, inputs, symbols, predeclared.getNativeName()));
+			&& collectIteratorFields(seeds, predeclared.id, 0, signatures, signature, inputs,
+				symbols, predeclared.getNativeName(), stateKind, retainsAllocator);
 	uint stateSeed = appendIteratorStateSeed(seeds, symbols, generator, stateKind,
 		signature.getId());
 	if (stateSeed == 0)
@@ -105,12 +109,23 @@ internal bool collectIteratorExpansion(
 	CampExpansionSeed state = seeds.get(stateSeed - 1);
 	return collectIteratorMembers(seeds, (SymbolId)0, stateSeed, signature, symbols,
 		state.nativeName())
-		&& (stateKind != SymbolKind.STRUCT || collectIteratorFields(seeds, (SymbolId)0,
-			stateSeed, signatures, signature, inputs, symbols, state.nativeName()));
+		&& collectIteratorFields(seeds, (SymbolId)0, stateSeed, signatures, signature, inputs,
+			symbols, state.nativeName(), stateKind, retainsAllocator);
 }
 
-/// Appends the private fields of a `struct iter` state: the state number, the retained receiver
-/// of an instance generator, each parameter, and each local of the body except a named
+/// Reports whether the generator [signature] declares a `within` parameter, the allocator its
+/// `class iter` factory allocates the state through and the state keeps.
+bool iteratorDeclaresWithin(SemanticSignatureSet* signatures, SemanticSignatureDescriptor signature)
+{
+	for (uint ordinal = 0; ordinal < signature.getParameterCount(); ordinal++)
+		if (signatures.getParameter(signature.getId(), ordinal).getKind() == SemanticParameterKind.WITHIN)
+			return true;
+	return false;
+}
+
+/// Appends the private fields of a `struct iter` or `class iter` state: the state number, the
+/// allocator a `class iter` state is released through when [retainsAllocator] (a class state
+/// reserves the field name `allocator` either way), the retained receiver of an instance generator, each parameter, and each local of the body except a named
 /// `stackalloc` one, whose storage lives in one resume activation. The fields are not Camp
 /// lookup targets; a local field is matched to its declaration by its name span.
 bool collectIteratorFields(
@@ -121,12 +136,17 @@ bool collectIteratorFields(
 	SemanticSignatureDescriptor signature,
 	SymbolIndexInput[] inputs,
 	SymbolIndex* symbols,
-	const char[] stateNative)
+	const char[] stateNative,
+	SymbolKind stateKind,
+	bool retainsAllocator)
 {
 	uint firstField = seeds.getCount();
 	TextSpan generated = { signature.getSpan().start, 0 };
 	if (!appendIteratorField(seeds, firstField, stateOwner, stateSeed, signature, symbols,
 		stateNative, "__state", generated))
+		return false;
+	if (retainsAllocator && !appendIteratorAllocator(seeds, stateOwner, stateSeed, signature,
+		symbols, stateNative))
 		return false;
 	if (iteratorRetainsReceiver(signatures, signature, symbols)
 		&& !appendIteratorField(seeds, firstField, stateOwner, stateSeed, signature, symbols,
@@ -138,7 +158,7 @@ bool collectIteratorFields(
 		if (parameter.getKind() != SemanticParameterKind.VALUE || parameter.getName().length == 0)
 			continue;
 		if (!appendIteratorField(seeds, firstField, stateOwner, stateSeed, signature, symbols,
-			stateNative, parameter.getName(), parameter.getSpan()))
+			stateNative, iteratorFieldName(stateKind, parameter.getName()), parameter.getSpan()))
 			return false;
 	}
 	SyntaxTree* tree = null;
@@ -171,10 +191,17 @@ bool collectIteratorFields(
 		if (first[..firstLength].compareTo("stackalloc") == 0)
 			continue;
 		if (!appendIteratorField(seeds, firstField, stateOwner, stateSeed, signature, symbols,
-			stateNative, last[..lastLength], target.span))
+			stateNative, iteratorFieldName(stateKind, last[..lastLength]), target.span))
 			return false;
 	}
 	return true;
+}
+
+/// Returns the field name for a parameter or local called [name]: a `class iter` state keeps the
+/// name `allocator` for the allocator it retains, so a source name that matches is set apart.
+const char[] iteratorFieldName(SymbolKind stateKind, const char[] name)
+{
+	return stateKind == SymbolKind.CLASS && name.compareTo("allocator") == 0 ? "allocator_value" : name;
 }
 
 /// Appends the fields for the locals that binding makes for the statement [node] and that must
@@ -330,6 +357,34 @@ bool appendIteratorField(
 		span, nameSpan, unique[..uniqueLength], nativeName[..nativeLength]) != 0;
 }
 
+/// Appends the allocator field of a `class iter` state. The factory stores the allocation context
+/// it allocated the state through, and `destroy` releases the state through it. The field has the
+/// name and origin of a class's retained allocator, which the lifecycle lowering looks for, but it
+/// is an ABI-only field: source cannot name it.
+bool appendIteratorAllocator(
+	CampExpansionSeedSet* seeds,
+	SymbolId stateOwner,
+	uint stateSeed,
+	SemanticSignatureDescriptor signature,
+	SymbolIndex* symbols,
+	const char[] stateNative)
+{
+	fixed char[ABI_NAME_CAPACITY] nativeName = default;
+	uint nativeLength = 0;
+	if (!campExpansionNativeMemberName(nativeName, &nativeLength, stateNative, "allocator"))
+		return false;
+	SymbolDeclarationContract contract = campExpansionContract(
+		SymbolOriginKind.DECLARATION_EXPANSION, SymbolAddressability.ABI,
+		SymbolDeclarationView.EXPANDED_ABI, SymbolSerializationKind.VERSIONED_RECONSTRUCTION,
+		SymbolCollisionDomain.NONE, signature.getSymbol(),
+		campExpansionAvailability(symbols, signature.getSymbol()));
+	TextSpan generated = { signature.getSpan().start, 0 };
+	return seeds.append(stateOwner, stateSeed, signature.getDocument(), SymbolKind.MEMBER,
+		SymbolVisibility.FILE_PRIVATE, contract, AbiHelperKind.RETAINED_ALLOCATOR,
+		signature.getId(), signature.getSpan(), generated, "allocator",
+		nativeName[..nativeLength]) != 0;
+}
+
 bool iteratorFieldNameTaken(CampExpansionSeedSet* seeds, uint firstField, const char[] name)
 {
 	for (uint index = firstField; index < seeds.getCount(); index++)
@@ -360,7 +415,7 @@ bool appendIteratorDecimal(char[] destination, uint* length, uint value)
 	return true;
 }
 
-/// Completes the private layout of each `struct iter` state once bodies are bound: every lifted
+/// Completes the private layout of each `struct iter` and `class iter` state once bodies are bound: every lifted
 /// local gets its field, typed as the generator body binds it. The early skeleton (the state,
 /// its members and its other fields) keeps its identity.
 public bool completeIteratorLayouts(
@@ -380,10 +435,10 @@ public bool completeIteratorLayouts(
 	for (uint index = 0; index < symbols.getSymbolCount(); index++)
 	{
 		SymbolDescriptor state = symbols.getSymbol(index);
-		if (state.kind != SymbolKind.STRUCT
+		if ((state.kind != SymbolKind.STRUCT && state.kind != SymbolKind.CLASS)
 			|| state.contract.getOrigin() != SymbolOriginKind.DECLARATION_EXPANSION
 			|| semanticGeneratorStateKind(inputs, campExpansionSymbol(symbols,
-				state.contract.getSourceOrigin())) != SymbolKind.STRUCT)
+				state.contract.getSourceOrigin())) != state.kind)
 			continue;
 		SemanticSignatureId generator = signatures.findBySymbol(state.contract.getSourceOrigin());
 		SemanticTypeId stateType = types.findBySymbol(state.id);

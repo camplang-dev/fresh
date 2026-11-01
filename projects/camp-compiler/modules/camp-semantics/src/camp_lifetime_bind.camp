@@ -134,6 +134,23 @@ SemanticLifetimeAnnotation lifetimeParameterTemplate(SemanticParameterDescriptor
 	return template;
 }
 
+/// Reports whether [callee] is the factory of a `class iter` generator, whose heap state keeps its
+/// receiver, its arguments and its allocator, so they must outlive the call.
+bool lifetimeHeapGenerator(SemanticBodyBindState* state, SemanticSignatureDescriptor callee)
+{
+	return !callee.getGeneratorCallType().isNone()
+		&& state.types.getType(callee.getGeneratorCallType()).getKind() == SemanticTypeKind.POINTER;
+}
+
+/// Reports whether [callee] declares a `within` parameter.
+bool lifetimeDeclaresWithin(SemanticBodyBindState* state, SemanticSignatureDescriptor callee)
+{
+	for (uint ordinal = 0; ordinal < callee.getParameterCount(); ordinal++)
+		if (state.signatures.getParameter(callee.getId(), ordinal).getKind() == SemanticParameterKind.WITHIN)
+			return true;
+	return false;
+}
+
 /// Reports whether calls of [callee] bind a receiver.
 bool lifetimeReceiverBearing(SemanticBodyBindState* state, SemanticSignatureDescriptor callee)
 {
@@ -741,6 +758,9 @@ SemanticLifetimeFact lifetimeCall(
 	SemanticSignatureDescriptor callee = state.signatures.getSignature(bound.getSelectedSignature());
 	if (callee.getKind() == SemanticCallableKind.CONSTRUCTOR)
 		return lifetimeConstructorFact(state, node, bound.getSelectedSignature(), depth);
+	// A `class iter` factory allocates its state on the heap, so the state it returns is escaped.
+	if (lifetimeHeapGenerator(state, callee))
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
 	SemanticLifetimeCall call = default;
 	lifetimeBuildCall(state, node, callee, &call, depth);
 	SemanticLifetimeAnnotation template = callee.getResultLifetime();
@@ -2016,6 +2036,7 @@ void lifetimeCheckReceiverRetention(
 /// from a parameter or a local is rejected.
 void lifetimeCheckEscapedReceiver(
 	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
 	SyntaxNodeDescriptor callPostfix,
 	SemanticSignatureDescriptor callee,
 	SemanticLifetimeCall* call)
@@ -2030,13 +2051,22 @@ void lifetimeCheckEscapedReceiver(
 			required = parameter.getLifetime().written()
 				&& parameter.getLifetime().getKind() == SemanticLifetimeKind.ESCAPED;
 	}
+	// An instance `class iter` keeps its receiver in the heap state.
+	bool heapReceiver = lifetimeHeapGenerator(state, callee) && lifetimeReceiverBearing(state, callee);
 	SemanticTypeId owner = state.types.findBySymbol(callee.getOwner());
 	if (!required && !owner.isNone() && state.types.getType(owner).kind == SemanticTypeKind.INTERFACE)
 		required = state.types.isEscapedType(owner);
 	SemanticLifetimeFact receiver = call.facts[SEMANTIC_CONSTOF_THIS_ANCHOR];
-	if (required && receiver.present() && (receiver.kind == SemanticLifetimeKind.SCOPED
-		|| receiver.kind == SemanticLifetimeKind.UNSCOPED))
+	bool scopedReceiver = receiver.present() && (receiver.kind == SemanticLifetimeKind.SCOPED
+		|| receiver.kind == SemanticLifetimeKind.UNSCOPED);
+	if (required && scopedReceiver)
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_RECEIVER_CALL, callPostfix.span);
+	else if (heapReceiver && scopedReceiver)
+	{
+		SyntaxNodeDescriptor holder = lifetimeCallReceiver(state, node);
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_HEAP_GENERATOR,
+			(uint)holder.id != 0 ? holder.span : callPostfix.span);
+	}
 }
 
 void lifetimeCheckCall(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
@@ -2050,7 +2080,15 @@ void lifetimeCheckCall(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 	SyntaxNodeDescriptor callPostfix = bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0);
 	SemanticLifetimeCall call = default;
 	lifetimeBuildCall(state, node, callee, &call, 0);
-	lifetimeCheckEscapedReceiver(state, callPostfix, callee, &call);
+	lifetimeCheckEscapedReceiver(state, node, callPostfix, callee, &call);
+	// A `class iter` that declares a `within` parameter keeps the allocator in its heap state.
+	if (lifetimeHeapGenerator(state, callee) && lifetimeDeclaresWithin(state, callee)
+		&& !lifetimeBenignFact(lifetimeAllocatorFact(state, node)))
+	{
+		SyntaxNodeDescriptor context = lifetimeAmbientWithin(state, node);
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_HEAP_GENERATOR,
+			(uint)context.id != 0 ? context.span : node.span);
+	}
 	for (uint ordinal = 0; ordinal < callee.getParameterCount(); ordinal++)
 	{
 		SemanticParameterDescriptor parameter = state.signatures.getParameter(callee.getId(), ordinal);
@@ -2102,6 +2140,14 @@ void lifetimeCheckCall(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 		if (lifetimeMentionsTypeParameter(state, lifetimeDescribe(state, value).type))
 			continue;
 		SemanticLifetimeAnnotation template = lifetimeParameterTemplate(parameter, position);
+		bool heapArgument = false;
+		// The heap state of a `class iter` keeps each argument beyond the call.
+		if (!parameter.getLifetime().written() && lifetimeHeapGenerator(state, callee))
+		{
+			template.kind = SemanticLifetimeKind.ESCAPED;
+			template.anchorCount = 0;
+			heapArgument = true;
+		}
 		bool satisfied = true;
 		if (template.getKind() == SemanticLifetimeKind.ESCAPED)
 			satisfied = semanticLifetimeOutlives(actual, semanticLifetimeMake(SemanticLifetimeKind.ESCAPED));
@@ -2128,7 +2174,9 @@ void lifetimeCheckCall(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 		{
 			if (template.getKind() == SemanticLifetimeKind.ESCAPED && lifetimeIsDelegate(state, parameter.getType()))
 				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_CALLABLE_CONTEXT, value.span);
-			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ARGUMENT, value.span);
+			SemanticBodyDiagnosticCode code = heapArgument ? SemanticBodyDiagnosticCode.LIFETIME_HEAP_GENERATOR
+				: SemanticBodyDiagnosticCode.LIFETIME_ARGUMENT;
+			reportBodyDiagnostic(state, code, value.span);
 		}
 	}
 }

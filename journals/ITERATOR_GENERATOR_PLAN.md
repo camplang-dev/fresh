@@ -100,6 +100,8 @@ operation, keeps origin mappings, and reuses beta's `goto`, `finally` and `forea
   generic `T* current` is one erased `void<A>` slot (phase 8). Delegates behave like the other concrete yields even
   though the bootstrap fails on them (BUG-451).
 - Iterator semantics goldens live in group 23 (iterators).
+- Every iterator is destroyed with `delete` or with `next(null)` (an `iter T` value called with null). Destruction must be safe whether or not the iterator has started: the `finally` blocks that run depend on where the iterator last yielded, so a state that never started runs none. Any method with the iter pattern that is blessed as an iter signature gets this guarantee, and the call site cannot know whether cleanup is owed. `foreach` always deletes the iterator when the block exits (normally or early); a manual consumer must delete the state or call the delegate with null (2026-10-31).
+- Confirmed (2026-10-31): goldens 23-1-33 and 23-1-34 stand; the `within` allocator is kept in the generator state; the `foreach`-over-a-state-variable copy question stays open.
 - No tix tickets for this work; progress is tracked by phase. Ticket 0d8f (generated calls, availability) is still the
   record for phase 9.
 
@@ -248,6 +250,22 @@ rejection, and instance generators on an escaped class.
 
 Goldens: 23-1-16 (O), 23-1-14 (E).
 
+Done 2026-11-01. A `class iter` state is a class: expansion gives it the same private fields as a struct state, and a
+retained `allocator` field when the generator declares a `within` parameter (a class state reserves that field name, so a
+source name `allocator` becomes `allocator_value`). The factory allocates the state like `new` through its own `within`
+parameter (the default allocator without one; a caller's ambient `within` reaches a callee only through a `within`
+parameter, as for every function), stores the arguments and the allocator, and returns the escaped pointer. `destroy`
+wraps the same resume-and-cleanup body in a `try` whose `finally` frees the state through the retained allocator (default
+free when none), so the free comes after the cleanups. `next` and `destroy` of a state value or pointer, `foreach` over a
+`class iter` call or state pointer (it destroys and frees the state), `delete state` and instance generators on an escaped
+class work. Lifetimes: a `class iter` call is escaped; its pointer-bearing arguments, its receiver and its `within`
+allocator must be escaped, or the call fails with the new `SEMANTIC_LIFETIME_HEAP_GENERATOR`. Goldens: 23-1-14 and 16 are
+activated; the heap cases extend 07, 12, 20, 21 and 22 and match the bootstrap. 23-1-14 has no bootstrap oracle (BUG-456).
+Bootstrap bugs found: BUG-456 (scoped retention accepted), BUG-457 (call result not escaped).
+
+Not done: a `within` parameter of a `struct iter` or a use of the `within` parameter inside a generator body is still not
+retained; the body of a `class iter` cannot allocate through its own `within` parameter after a resume.
+
 ### Phase 6: `iter T` values and type forms
 
 Work: bind `iter(T)` and `iter(T, thrown E)` including named slots, with the shape diagnostics; `op_iter` adapter;
@@ -321,7 +339,10 @@ existing one, or a newly proposed one); phase 9 writes the confirmed ones into `
 | phase 2 | The generator state may be initialized in place in a fixed struct field (`holder.state = over(values)`), and the stored state's retained views are lifetime-checked against that field's storage. | 23-1-13 |
 | phase 2 | A source struct field may name a generator's state type (`overIter state;`). | 23-1-13 |
 | phase 3 | `foreach` over a state variable iterates a copy (`_foreachIter = s` in the generated C) and destroys the copy: the variable's own state is untouched, so a later `next` starts from the beginning. | 23-1-20 (owner question: copy or in place?) |
-| phase 4 | Destroying a state that never started, or one that finished, runs no cleanup; destroying a suspended state runs the cleanups registered so far, newest first. The bootstrap runs every registered cleanup for a state that never started, runs them oldest first (BUG-452) and runs them again when an exhausted state is deleted by `finally delete` (BUG-453). | 23-1-15, 23-1-20 |
+| phase 4 | (Owner-confirmed 2026-10-31.) Destroying a state that never started, or one that finished, runs no cleanup; destroying a suspended state runs the cleanups registered so far, newest first. The bootstrap runs every registered cleanup for a state that never started, runs them oldest first (BUG-452) and runs them again when an exhausted state is deleted by `finally delete` (BUG-453). | 23-1-15, 23-1-20 |
+| phase 5 | A `class iter` factory takes its allocator only from a `within` parameter the generator declares; the state keeps it and `destroy` frees through it, whatever context the destroy is under. Without the parameter the default allocator is used. The bootstrap does the same. | 23-1-16 |
+| phase 5 | A `class iter` call is an escaped pointer, so its state can be deleted; its pointer-bearing arguments, receiver and allocator must be escaped (docs say so; the bootstrap does not check, BUG-456, and types the call `iter T`, BUG-457). | 23-1-14 (owner to confirm the rejection) |
+| phase 5 | `foreach` over a `class iter` pointer destroys and frees the state itself, so the pointer must not be used afterwards. | 23-1-20 |
 | phase 4 | `Type name = expression finally delete;` for a struct cleans up the variable, not a copy of the initializer (the bootstrap does; beta copied). | 23-1-15 (a plain struct golden may be wanted) |
 
 ## Evidence gaps to put to the owner as new goldens (not created)
@@ -346,4 +367,4 @@ exhausted-repeat (phase 3), yield in `try` and `catch` and the `finally` rejecti
 
 ## Next step
 
-Phases 1 to 4 are done except the phase 4 goldens that need approved IDs. Start phase 5 (`class iter`) when the owner says so.
+Phases 1 to 5 are done. Phase 6 (`iter T` values and type forms) starts when the owner says so.
