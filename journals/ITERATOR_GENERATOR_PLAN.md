@@ -503,14 +503,28 @@ Progress (2026-11-02), in a local commit. Done:
   a lowered generator has a cause symbol), `cliBuildRunGeneratorProject` (the build and run fixture).
 - Private-type lifted local (owner ruling 2026-10-31): `SEMANTIC_GENERATOR_LOCAL_UNEXPORTED_TYPE` at the local's type (the
   allocated type for an `auto` local). The bootstrap reports the same five positions (pointer, by-value, cast, `auto`,
-  instance generator) and accepts `void<Private>*`, a `class iter` local and a generator that is not exported. The golden
-  (draft `tmp/p82/s23/p9/draft-23-1-39.camp`, ID 23-1-39) waits for approval.
+  instance generator) and accepts `void<Private>*`, a `class iter` local and a generator that is not exported. Golden
+  23-1-39 (approved 2026-11-02) is installed with the bootstrap's lines and columns.
 - The synthesized destructor of a `class iter` state is not declared next to `destroy()` (one `destroy` row).
 
-Not done, for the owner: the implicit `escaped` of a `class iter` factory and receiver in the exported API and metadata (beta
-metadata has no lifetime or `escaped` marker on parameters or receivers at all, even for a written `escaped`, so it needs a
-schema addition); the three-platform layout check (not run); writing the discovered-semantics rows into `dev/docs/semantics`
-(which rows are confirmed?).
+Close-out after the owner's 2026-11-02 answers:
+- `foreach` over a state variable, field or element now runs in place (`semanticExecutableLowerIteratorForeach`: a source
+  that lowers to a load, field, element or dereference is iterated through its address and destroyed there; a call stays in a
+  hidden local). 23-1-20 gained a `held` state with cleanup and now differs from the bootstrap, which copies (pending bug).
+  `auto` of a `struct iter` call was already always the state in beta (bootstrap differs; pending bug). `foreach (v in &s)`
+  is still rejected in beta, as `foreach` over any pointer to a struct state (the bootstrap accepts it).
+- The nested state spelling `Counter_countsIter` resolves (`SymbolIndex.lookupStateIdentity`, used by the type binder after the
+  ordinary lookup fails), as the bootstrap does; 23-1-12 uses it instead of `auto`. Awaiting owner confirmation; a type
+  that already has that name is not diagnosed in beta (the bootstrap reports "Iterator state type ... is already declared").
+- The confirmed rows are written into `dev/docs/semantics/02` ("Generated State Behavior") and `dev/docs/language/14`
+  (`auto`, `foreach` in place), uncommitted in `dev`. The nominal-contract row, the thrown slot order and the nested spelling
+  are not written.
+
+Waiting for the owner: `@symbol` on a generator (the bootstrap renames only the factory), the nominal `newtype iter` shape,
+the thrown slot order of a parameter-bearing contract, the nested spelling, the implicit `escaped` in the exported API and
+metadata (beta metadata has no `escaped` marker on parameters or receivers at all, so it needs a schema addition, and the
+Api golden kind), an E golden for the unguarded generated-availability rejection (extend 02-1-12 or a new ID), a ticket for the
+256 function-plus-instruction-record cap of a module with `requires`, and the three-platform layout check (not run).
 
 ## Discovered semantics (owner rule, 2026-10-31)
 
@@ -523,20 +537,20 @@ existing one, or a newly proposed one); phase 9 writes the confirmed ones into `
 | phase 2 | A `next` that returns false leaves the caller's current slot unchanged. | 23-1-08, 23-1-17 |
 | phase 2 | After `destroy()`, `next` returns false. | 23-1-15 |
 | phase 2 | An instance generator retains its receiver by address: writes through `this` in the body are visible to the caller, and the caller's writes are visible to the body. | 23-1-12 |
-| phase 2 | An instance generator's state type is nested in its owner (native `Counter_countsIter`); the bootstrap cannot parse `Counter.countsIter state` as a declaration, so the golden uses `auto`. How the nested state is spelled in source is not documented. | 23-1-12 (owner question) |
+| phase 2 | An instance generator's state type is nested in its owner (native `Counter_countsIter`) and is spelled `Counter_countsIter` in source (the bootstrap accepts it, also as `Lib::Counter_countsIter` and as a field type; `Counter.countsIter` and `Counter::countsIter` do not parse as types). Proposed 2026-11-02, awaiting owner confirmation; not yet in the owner docs. | 23-1-12 |
 | phase 2 | The generator state may be initialized in place in a fixed struct field (`holder.state = over(values)`), and the stored state's retained views are lifetime-checked against that field's storage. | 23-1-13 |
 | phase 2 | A source struct field may name a generator's state type (`overIter state;`). | 23-1-13 |
-| phase 3 | `foreach` over a state variable iterates a copy (`_foreachIter = s` in the generated C) and destroys the copy: the variable's own state is untouched, so a later `next` starts from the beginning. | 23-1-20 (owner question: copy or in place?) |
+| phase 3 | (Owner ruling 2026-11-02.) `foreach` over a state variable, field or element iterates that state in place and destroys it; it never copies. The bootstrap copies (pending bug), so 23-1-20 differs from it. `auto` bound to a `struct iter` call is always the state (the bootstrap makes it an `iter T` value unless `finally delete` follows; pending bug). | 23-1-20 |
 | phase 4 | (Owner-confirmed 2026-10-31.) Destroying a state that never started, or one that finished, runs no cleanup; destroying a suspended state runs the cleanups registered so far, newest first. The bootstrap now agrees (BUG-452, 453, 454 and 455 are fixed). | 23-1-15, 23-1-18, 20, 33 |
 | phase 5 | A `class iter` factory takes its allocator only from a `within` parameter the generator declares; the state keeps it and `destroy` frees through it, whatever context the destroy is under. Without the parameter the default allocator is used. The bootstrap does the same. | 23-1-16 |
 | phase 5 | A `class iter` call is an escaped pointer, so its state can be deleted. Its parameters and receiver are implicitly escaped (the state is an `escaped class`), so a scoped argument or receiver is rejected with the ordinary escaped-parameter and escaped-receiver diagnostics, and the same holds in the bootstrap (BUG-456, 457 fixed). A `within` allocator is kept in the state and must be escaped (`SEMANTIC_LIFETIME_HEAP_GENERATOR`); the bootstrap rejects a `within` parameter of a `class iter` at its declaration when the allocator interface is not escaped, so that case has no oracle (the standard library `Allocator` is escaped). | 23-1-14 |
 | phase 5 | `foreach` over a `class iter` pointer destroys and frees the state itself, so the pointer must not be used afterwards. | 23-1-20 |
 | phase 6 | An `iter T` value called with `null` destroys the iterator whether or not it started (a never-started one runs no cleanup), and a finished one is not cleaned twice. | 23-1-18 |
-| phase 6 | A nominal `newtype iter T Name(params)` is called as `Name(&current, params...)`, destroys with `Name(null, params...)`, can only be initialized from a receiver-bearing method that ascribes it, and cannot be enumerated by `foreach` (the bootstrap says the same). | 23-1-26, 23-1-27 |
+| phase 6 | A nominal `newtype iter T Name(params)` is called as `Name(&current, params...)`, destroys with `Name(null, params...)`, can only be initialized from a receiver-bearing method that ascribes it, and cannot be enumerated by `foreach` (the bootstrap says the same). **Undecided (owner, 2026-11-02): the owner expected an iter-returning callable, not an advance call with parameters; the std-lib streams and the bootstrap use the advance form, and `newtype fn iter T Name(params)` is the factory form. Not written to the owner docs.** | 23-1-26, 23-1-27 |
 | phase 6 | A `struct iter` state converted to an iterator value borrows the state: the value cannot outlive the local (or the activation, for a temporary) that holds it. Not checked by the bootstrap. | none yet (owner to confirm; probes in `tmp/p82/s23/p6/b1.camp`, `b3.camp`) |
 | phase 7 | A finished thrown iterator's `next` returns false and leaves the caller's error slot untouched; a `next` that yields or completes (`yield break;`, falling off the end) clears it to the default value, and `destroy()` has no error slot. A consumer must handle the error: `foreach` and a manual `next` without `catch` need an enclosing `try`/`catch` or a `thrown` parameter. | 23-1-23, 23-1-24 |
 | phase 7 | A throw in a generator without a thrown slot is one diagnostic per generator at its name, not one per `throw` (the bootstrap). | 23-1-38 (approved 2026-11-02) |
-| phase 7 | The thrown slot of an `iter(T, thrown E)` value (and of any callable type) is a parameter of the callable, not a result: a call through the value supplies it from a `catch` argument or by propagation. In a nominal iterator contract it sits right after the current slot (`Name(&current, <thrown>, params...)`). | 14-1-18 (callable), 23-1-24 (iterator values); owner to confirm the slot order |
+| phase 7 | The thrown slot of an `iter(T, thrown E)` value (and of any callable type) is a parameter of the callable, not a result: a call through the value supplies it from a `catch` argument or by propagation. In a nominal iterator contract it sits right after the current slot (`Name(&current, <thrown>, params...)`). **The slot order of a parameter-bearing contract is undecided (owner, 2026-11-02): the bootstrap ascribes `(current, thrown, params)` but emits the call with the error pointer last, so no such program compiles (pending bug). Only the first sentence is in the owner docs.** | 14-1-18 (callable), 23-1-24 (iterator values) |
 | phase 8 | A read of a `stackalloc` local after a suspension is reported for every such read, not only the first. A `&local` pass to a manual consumer is a read, not an assignment, and an assignment after the loop's last suspension covers the loop-head read of the next pass. | 23-1-31 |
 | phase 8 | An erased `T` local needs `stackalloc T`: `T value = ...;`, `T value = default;` and `T value;` assigned later all give the explicit-storage diagnostic; the `foreach` target form is `stackalloc T item`. A `T: int` generator keeps ordinary lifted locals. | 23-1-29, 23-1-28 |
 | phase 8 | A `T` instantiated with an optional or array yields through one `void<A>` slot and a passthrough preserves the flag and the length. | 23-1-25 |
