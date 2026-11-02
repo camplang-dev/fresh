@@ -307,6 +307,34 @@ Goldens: 23-1-01 (E), 18, 26 (O).
 
 ### Phase 7: Thrown iterators
 
+**Step 7.0 (first, before thrown iterators): the `class iter` escaped state rules.** Owner request 2026-11-01. The bootstrap
+(dev 76be99c4) lowers a `class iter` to an `escaped class`; semantics 02, 05 and 10 and language 14 list the rules. Beta
+has the argument, receiver, yield and by-value escaped-class-local checks; what is missing, with the golden that drives it
+(each is a skipped fixture with a bootstrap oracle, already in group 23; activate it by moving the `.skip.camp` aside and
+generating the expectation, then compare lines and columns with the bootstrap):
+
+1. A non-`stackalloc` local of a `class iter` is escaped storage: assigning a non-escaped pointer-bearing value to it, at
+   the declaration or later, is an error (an alias of scratch, a view of scratch); a copy of the data is fine. New
+   diagnostic at the assignment. Golden 23-1-35 (E).
+2. A `foreach` whose body yields keeps its source in the state: a `stackalloc` source, an array literal or a call that
+   borrows scratch is an error; a loop with no yield after it may read scratch. New diagnostic at the source. Golden
+   23-1-35.
+3. A yielded array literal in a `class iter` is rejected (the yield check already rejects views of scratch). Golden 23-1-35.
+4. A `stackalloc` pointer or array local in a `class iter` is activation storage of one resume and is unassigned after
+   each `yield` (reading it again without assigning is an error); the capture of a `finally` that a later `yield` can follow
+   spans the suspension, so a `finally` that reads scratch before a later `yield` is an error. This reuses the existing
+   unassigned-after-suspension diagnostic. A `struct iter` keeps its current behavior. Golden 23-1-36 (E), which also
+   carries the yielded `stackalloc` view and the by-value escaped class local.
+5. Runtime: `&local`, `&parameter`, a view of a lifted `fixed` array and `&this.field` of the retained receiver are escaped
+   values in a `class iter` (kept in another local, passed to an `escaped` parameter), a state can be held and deleted
+   inside a `struct iter`, and a heap value assigned after the declaration can be deleted before the generator ends. Beta
+   fails today on the lifted local initialized with `&this.field` in an instance `class iter` ("Unsupported method body
+   syntax" when the generator is used, `tmp/p82/s23/p7/q10.camp`). Golden 23-1-37 (O).
+
+The new diagnostics use the bootstrap's message text, as for the iterator type shapes (the bootstrap has no codes). Not in
+this step: the implicit `escaped` written into the exported API and metadata (phase 9, with the exported state API) and the
+escaped `typenameof` parameter of a generic `class iter` (phase 8, goldens 23-1-28 to 30).
+
 Work: `next` gains the thrown parameter after the current slot; `throw` in a generator runs the pending `finally`
 statements and marks the state finished; `foreach` error flow; a local `catch` receives an advance-time error. Check
 open ticket 8929 (`thrown(E)` status-return form) for overlap before starting.
@@ -314,6 +342,9 @@ open ticket 8929 (`thrown(E)` status-return form) for overlap before starting.
 Goldens: 23-1-23, 24 (O).
 
 ### Phase 8: Expanded and generic yields
+
+Note from the 2026-11-01 bootstrap refresh: the `typenameof` parameter that a generic `class iter` stores in its state is a
+static name and carries an escaped fact, so it stays storable in the escaped state (goldens 23-1-28 to 30).
 
 Work: array and `params` current slots; erased `T` current via `sizeof`; implicit `sizeof(T)` state field for a bare
 void-represented `T`; saved `sizeof`, `typenameof` and `vtableof` capability fields read on every resume (a
@@ -345,6 +376,12 @@ docs/README updates, and the Checklist.
 
 Goldens: 23-2-02, 23-2-03 (O).
 
+Added 2026-11-01: the implicit `escaped` of a `class iter` factory's pointer-bearing parameters and receiver is written into
+the exported API header and metadata as if written (`escaped` on the parameter type, `escaped this` on the receiver), so an
+importer checks callers against it, and the synthesized destructor is not declared next to `destroy()` on an exported
+`class iter` state (it made importing one fail with a duplicate method name). A golden for it is to be proposed with the
+metadata work.
+
 Owner ruling (2026-10-31): a lifted local of a plain private type (for example `PrivateService* service`) in an
 exported `struct iter` is an error; it must be written with a representation type such as `void<PrivateService>*` or
 another carrier. This adds a diagnostic at the local's type, with an error golden (new ID, needs approval when the
@@ -367,7 +404,7 @@ existing one, or a newly proposed one); phase 9 writes the confirmed ones into `
 | phase 3 | `foreach` over a state variable iterates a copy (`_foreachIter = s` in the generated C) and destroys the copy: the variable's own state is untouched, so a later `next` starts from the beginning. | 23-1-20 (owner question: copy or in place?) |
 | phase 4 | (Owner-confirmed 2026-10-31.) Destroying a state that never started, or one that finished, runs no cleanup; destroying a suspended state runs the cleanups registered so far, newest first. The bootstrap now agrees (BUG-452, 453, 454 and 455 are fixed). | 23-1-15, 23-1-18, 20, 33 |
 | phase 5 | A `class iter` factory takes its allocator only from a `within` parameter the generator declares; the state keeps it and `destroy` frees through it, whatever context the destroy is under. Without the parameter the default allocator is used. The bootstrap does the same. | 23-1-16 |
-| phase 5 | A `class iter` call is an escaped pointer, so its state can be deleted. Its parameters and receiver are implicitly escaped (the state is an `escaped class`), so a scoped argument or receiver is rejected with the ordinary escaped-parameter and escaped-receiver diagnostics, and the same holds in the bootstrap (BUG-456, 457 fixed). A `within` allocator is kept in the state and must be escaped (`SEMANTIC_LIFETIME_HEAP_GENERATOR`); the bootstrap rejects a `within` parameter of any `class iter` at its declaration (candidate BUG-463), so that case has no oracle. | 23-1-14 |
+| phase 5 | A `class iter` call is an escaped pointer, so its state can be deleted. Its parameters and receiver are implicitly escaped (the state is an `escaped class`), so a scoped argument or receiver is rejected with the ordinary escaped-parameter and escaped-receiver diagnostics, and the same holds in the bootstrap (BUG-456, 457 fixed). A `within` allocator is kept in the state and must be escaped (`SEMANTIC_LIFETIME_HEAP_GENERATOR`); the bootstrap rejects a `within` parameter of a `class iter` at its declaration when the allocator interface is not escaped, so that case has no oracle (the standard library `Allocator` is escaped). | 23-1-14 |
 | phase 5 | `foreach` over a `class iter` pointer destroys and frees the state itself, so the pointer must not be used afterwards. | 23-1-20 |
 | phase 6 | An `iter T` value called with `null` destroys the iterator whether or not it started (a never-started one runs no cleanup), and a finished one is not cleaned twice. | 23-1-18 |
 | phase 6 | A nominal `newtype iter T Name(params)` is called as `Name(&current, params...)`, destroys with `Name(null, params...)`, can only be initialized from a receiver-bearing method that ascribes it, and cannot be enumerated by `foreach` (the bootstrap says the same). | 23-1-26, 23-1-27 |
@@ -387,9 +424,12 @@ docs (language 14, semantics 02, 05, 10) now list the rules. Beta already has: s
 assigning a non-escaped pointer-bearing value to a `class iter` local, `foreach` with a yield over a non-escaped source
 in a `class iter`, a `finally` capture that a later `yield` can follow, the unassigned-after-suspension check for
 `stackalloc` pointer and array locals in a `class iter`, the implicit `escaped` in exported API and metadata, and
-escaped typenameof parameters. Candidate bootstrap bugs (not filed, `tmp/p82/s23/PENDING_BOOTSTRAP_BUGS.md`): BUG-463
-(`within` parameter of a `class iter`), BUG-464 (slice yield with a generator parameter as range bound), BUG-465 (`yield`
-in `finally` emits invalid C).
+escaped typenameof parameters. Bootstrap bugs filed 2026-11-01: BUG-463 (slice yield rejected when a range bound reads a generator parameter) and BUG-464
+(`yield` in `finally` emits invalid C). A third candidate, that a `class iter` cannot declare a `within` parameter, was
+withdrawn: it happens only when the user's `Allocator` interface is not `escaped`, and the standard library's is; goldens
+16 now use an `escaped interface Allocator` and `escaped class Tracker`, which gives 23-1-16 a bootstrap oracle. 23-1-14
+keeps a non-escaped interface so that a scoped allocator exists, and its allocator cases still have no oracle.
+Step 7.0 of phase 7 lists the remaining class iter rules and their goldens (23-1-35, 36, 37).
 
 ## Evidence gaps to put to the owner as new goldens (not created)
 
