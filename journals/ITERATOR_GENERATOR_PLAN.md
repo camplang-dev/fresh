@@ -486,6 +486,32 @@ exported `struct iter` is an error; it must be written with a representation typ
 another carrier. This adds a diagnostic at the local's type, with an error golden (new ID, needs approval when the
 phase starts) and a bootstrap probe first.
 
+Progress (2026-11-02), in a local commit. Done:
+
+- 23-2-02 (O) and 23-2-03 (O) are active, with bootstrap oracles. 23-2-03 holds one conditioned generator: a beta module with
+  requirements is limited to 256 functions plus instruction maps (the Waystone materialization capacity and the 256-entry
+  condition builder), so two conditioned generators in one module fail with `WIR emission failed` or at execution. Plain
+  `requires` functions hit it too (`tmp/p34/dg/big.camp`); it is not iterator specific.
+- Default native symbols: the state takes the function separator after a namespace (`Lib_rangeIter`, `Lib_rangeIter_next`,
+  `_destroy`, `_op_iter`), matching the bootstrap; a nested generator is `LibOwner_countsIter` as before. The expansion test
+  expectations were edited in place. A `@symbol` on the generator renames the factory only, in the bootstrap (`renamed`
+  factory, `Lib_namedIter_next`); the docs say the helpers derive from the effective native symbol: owner question.
+- Metadata: `metadata emit` and `metadata json` failed for any generator (the `create` helper of the generated state named a
+  generated declaration as its origin). The projection now traces a helper's origin through generated types to the authored
+  declaration (`emitCampSourceMetadataWir`). Tests: `serviceIteratorMetadata` (native names, authored origins, the retained
+  `void<Hidden>*` is `void*` in the public view), `cliMetadataJsonGenerator`, `wirIteratorProvenance` (every instruction of
+  a lowered generator has a cause symbol), `cliBuildRunGeneratorProject` (the build and run fixture).
+- Private-type lifted local (owner ruling 2026-10-31): `SEMANTIC_GENERATOR_LOCAL_UNEXPORTED_TYPE` at the local's type (the
+  allocated type for an `auto` local). The bootstrap reports the same five positions (pointer, by-value, cast, `auto`,
+  instance generator) and accepts `void<Private>*`, a `class iter` local and a generator that is not exported. The golden
+  (draft `tmp/p82/s23/p9/draft-23-1-39.camp`, ID 23-1-39) waits for approval.
+- The synthesized destructor of a `class iter` state is not declared next to `destroy()` (one `destroy` row).
+
+Not done, for the owner: the implicit `escaped` of a `class iter` factory and receiver in the exported API and metadata (beta
+metadata has no lifetime or `escaped` marker on parameters or receivers at all, even for a written `escaped`, so it needs a
+schema addition); the three-platform layout check (not run); writing the discovered-semantics rows into `dev/docs/semantics`
+(which rows are confirmed?).
+
 ## Discovered semantics (owner rule, 2026-10-31)
 
 Behavior found while working that the docs do not state. Each needs owner confirmation and a home in a golden (an
@@ -578,8 +604,8 @@ exhausted-repeat (phase 3), yield in `try` and `catch` and the `finally` rejecti
 
 ## Next step
 
-Phases 1 to 8 are done. The owner decisions on the phase 8 gaps (2026-11-02) are done. Phase 9 (generated calls,
-availability and close-out) starts when the owner says so.
+Phases 1 to 8 are done. Phase 9 (generated calls, availability and close-out) is done except for the items listed in
+its progress note, which wait for the owner.
 
 Other leftovers from phase 7, for the owner: an unreachable statement after `yield break;` or `throw` in a generator fails
 without a location (existing; the goldens avoid it); a manual `state.next(...)` with an uncaught thrown error reports at the

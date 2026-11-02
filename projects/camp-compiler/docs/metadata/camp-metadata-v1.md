@@ -207,6 +207,19 @@ Consumers must use these serialized facts rather than reconstructing generated
 names locally. A generated row is ordinary Camp lookup material only when its
 `addressability` contains `CAMP_LOOKUP`.
 
+The originating declaration of an `expansion` row is always an authored
+declaration. A helper of a generated type, such as the `create` of an iterator
+state, names the declaration that produced the type and not the type itself.
+
+An exported `struct iter` or `class iter` yields the state type `<name>Iter`, its
+`next`, `destroy` and `op_iter` members, and the private state fields, each a
+generated row that originates at the generator and inherits its availability.
+Their default native names extend the generator's native name: `Lib_range`
+produces `Lib_rangeIter`, `Lib_rangeIter_next`, `Lib_rangeIter_destroy` and
+`Lib_rangeIter_op_iter`, and the `counts` generator of `Owner` in namespace `Lib` produces `LibOwner_countsIter`. The state
+fields are ABI-only: a retained `void<Private>*` field is `void*` in a view that
+cannot see `Private`, and a `stackalloc` local is never part of the state.
+
 ## `camp.wir-map` tables
 
 | ID | Table | Columns |
