@@ -305,9 +305,9 @@ state address as the context. An `iter T` value is a delegate (owner ruling 2026
 
 Goldens: 23-1-01 (E), 18, 26 (O).
 
-### Phase 7: Thrown iterators
+### Phase 7: Thrown iterators (done 2026-11-02, except thrown iterator values)
 
-**Step 7.0 (first, before thrown iterators): the `class iter` escaped state rules.** Owner request 2026-11-01. The bootstrap
+**Step 7.0 (done): the `class iter` escaped state rules.** Owner request 2026-11-01. The bootstrap
 (dev 76be99c4) lowers a `class iter` to an `escaped class`; semantics 02, 05 and 10 and language 14 list the rules. Beta
 has the argument, receiver, yield and by-value escaped-class-local checks; what is missing, with the golden that drives it
 (each is a skipped fixture with a bootstrap oracle, already in group 23; activate it by moving the `.skip.camp` aside and
@@ -335,7 +335,29 @@ The new diagnostics use the bootstrap's message text, as for the iterator type s
 this step: the implicit `escaped` written into the exported API and metadata (phase 9, with the exported state API) and the
 escaped `typenameof` parameter of a generic `class iter` (phase 8, goldens 23-1-28 to 30).
 
-Work: `next` gains the thrown parameter after the current slot; `throw` in a generator runs the pending `finally`
+Done in beta: `struct iter(T, thrown E) name(...)` and `class iter(T, thrown E) name(...)` declare the thrown slot in the result
+(`iteratorThrowing` in the type system, `generatorThrownType` on the signature); the generated `next` and `op_iter` gain a
+`thrown E` parameter after `current` (its expansion span is a distinct zero-length span so lowering does not confuse it with
+another parameter); `destroy()` has none. A `throw` in the body (or in a `catch`) runs the pending `finally` statements
+newest first, finishes the state and reaches the caller through the slot; a `try`/`catch` inside the generator catches
+first. `foreach` over a thrown iterator propagates through an enclosing `try`/`catch` or the running function's own `thrown`
+parameter and destroys the iterator once; with neither it is `UNHANDLED_THROWN_ERROR` at the call parenthesis, as in the
+bootstrap. A manual `next(&cur, catch err)` works the same. `yield break;` (also from a `catch`) completes with no thrown
+value. A `throw` in a generator whose iterator type has no thrown slot, and that no `try` of the generator catches, is
+`SEMANTIC_GENERATOR_THROW_WITHOUT_SLOT` once per generator at its name (the bootstrap text); a thrown value that does not
+convert to the declared thrown type is the ordinary conversion error. The parameter flag `THROWN` is now read only from the
+modifiers before a parameter's type (it used to match the `thrown` of a nested `iter(T, thrown E)` or callable type).
+Goldens 23-1-23 and 23-1-24 are installed with bootstrap-identical output; 23-1-01 now accepts `iter(int, thrown ReadError)`
+and its named form.
+
+Not done: a thrown iterator as a value (`iter(T, thrown E) values` called or enumerated through the delegate, and
+`newtype iter(T, thrown E)`). Beta's callable types carry no thrown slot and calling a `fn` or delegate with a `thrown`
+parameter already fails today (`campc: execution failed with status 10`, no diagnostic), with or without iterators
+(`tmp/p82/s23/p7/v3.camp`; the bootstrap runs it, `v1.camp` for the iterator form). It is a general callable-type feature
+(thrown mask on the type, opaque call handling in body binder, executable and lowering, method-reference conversion), so it
+needs its own step. Owner question: do it as part of phase 7, or as a separate callable-types step before phase 8?
+
+Original work list: `next` gains the thrown parameter after the current slot; `throw` in a generator runs the pending `finally`
 statements and marks the state finished; `foreach` error flow; a local `catch` receives an advance-time error. Check
 open ticket 8929 (`thrown(E)` status-return form) for overlap before starting.
 
@@ -412,6 +434,8 @@ existing one, or a newly proposed one); phase 9 writes the confirmed ones into `
 | phase 6 | An `iter T` value called with `null` destroys the iterator whether or not it started (a never-started one runs no cleanup), and a finished one is not cleaned twice. | 23-1-18 |
 | phase 6 | A nominal `newtype iter T Name(params)` is called as `Name(&current, params...)`, destroys with `Name(null, params...)`, can only be initialized from a receiver-bearing method that ascribes it, and cannot be enumerated by `foreach` (the bootstrap says the same). | 23-1-26, 23-1-27 |
 | phase 6 | A `struct iter` state converted to an iterator value borrows the state: the value cannot outlive the local (or the activation, for a temporary) that holds it. Not checked by the bootstrap. | none yet (owner to confirm; probes in `tmp/p82/s23/p6/b1.camp`, `b3.camp`) |
+| phase 7 | A finished thrown iterator's `next` returns false and leaves the caller's error slot untouched; a `next` that yields or completes (`yield break;`, falling off the end) clears it to the default value, and `destroy()` has no error slot. A consumer must handle the error: `foreach` and a manual `next` without `catch` need an enclosing `try`/`catch` or a `thrown` parameter. | 23-1-23, 23-1-24 |
+| phase 7 | A throw in a generator without a thrown slot is one diagnostic per generator at its name, not one per `throw` (the bootstrap). | none yet (draft `tmp/p82/s23/p7/m5.camp`, `n4.camp`; proposed new E golden 23-1-38) |
 | phase 4 | `Type name = expression finally delete;` for a struct cleans up the variable, not a copy of the initializer (the bootstrap does; beta copied). | 23-1-15 (a plain struct golden may be wanted) |
 
 ## Bootstrap changes since BUG-450 (2026-11-01)
@@ -449,7 +473,7 @@ cleanup runs newest first, the caller's current slot is untouched). Where it is 
 class generators, manual `next` and `foreach`, nested loops, inside `try`/`finally` and in a `catch` block), 23-1-20 and
 23-1-33 (cleanup order on a `yield break;`), 23-1-34 (rejected inside a `finally`). Still to cover, with the phase that owns it:
 
-- phase 7: in a thrown iterator `yield break;` completes normally (`next` returns false and writes no thrown value, even from
+- phase 7 (done, 23-1-23 and 23-1-24): in a thrown iterator `yield break;` completes normally (`next` returns false and writes no thrown value, even from
   a `catch` block that handled an error), and a thrown result and `yield break;` leave through the same return, so the
   cleanups run once; goldens 23-1-23 and 23-1-24 carry it.
 - phase 8: `yield break;` in a generic and in an expanded-yield generator (23-1-28..30 and 23-1-25).
@@ -476,4 +500,10 @@ exhausted-repeat (phase 3), yield in `try` and `catch` and the `finally` rejecti
 
 ## Next step
 
-Phases 1 to 6 are done. Phase 7 (thrown iterators) starts when the owner says so.
+Phases 1 to 7 are done (phase 7 except thrown iterator values, see its Not done). Phase 8 (expanded and generic yields) starts
+when the owner says so.
+
+Other leftovers from phase 7, for the owner: an unreachable statement after `yield break;` or `throw` in a generator fails
+without a location (existing; the goldens avoid it); a manual `state.next(...)` with an uncaught thrown error reports at the
+receiver where the bootstrap reports at the call parenthesis; a conversion error on `throw` reports at the start of the
+expression where the bootstrap reports at its last name (same difference as for `return`).

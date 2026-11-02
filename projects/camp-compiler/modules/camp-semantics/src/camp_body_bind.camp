@@ -17,6 +17,8 @@ internal struct SemanticBodyBindState
 	uint localCount;
 	bool failed;
 	bool resourceFailed;
+	/// Set once a generator without a thrown slot has been reported for a `throw` it does not catch.
+	bool generatorThrowReported;
 	/// The within policy of the source file: 0 is not yet read, 1 implicit and 2 explicit.
 	byte withinPolicy;
 	/// Start offsets of array literals and conditionals that were checked against a target type.
@@ -4147,6 +4149,11 @@ bool bodySignatureHandlesThrown(
 	SemanticBodyBindState* state,
 	SemanticTypeId errorType)
 {
+	// A generator reports an error through the thrown slot of its iterator type.
+	SemanticTypeId generatorThrown = state.signature.generatorThrownType;
+	if (!generatorThrown.isNone() && (generatorThrown == errorType || (!errorType.isNone()
+		&& classifySemanticConversion(state.types, errorType, generatorThrown, state.target).isImplicit())))
+		return true;
 	for (uint index = 0; index < state.signature.parameterCount; index++)
 	{
 		SemanticParameterDescriptor parameter = state.signatures.getParameter(
@@ -4262,7 +4269,21 @@ void validateSemanticKeyword(
 			? default : describeSemanticExpression(state.types, state.signatures,
 				state.symbols, state.tree, expression, state.locals[..state.localCount],
 				state.signature, state.target, state.constants);
-		if (expression.id == (SyntaxId)0 || !(bodySignatureHandlesThrown(state, bound.type)
+		if (state.record.summary.generatorBody && expression.id != (SyntaxId)0
+			&& !bodyTryHandlesError(state, statement, bound.type, true))
+		{
+			// A generator reports an error only through the thrown slot of its iterator type.
+			if (state.signature.generatorThrownType.isNone())
+			{
+				if (!state.generatorThrowReported)
+					reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.GENERATOR_THROW_WITHOUT_SLOT,
+						state.symbols.getSymbol((uint)state.signature.symbol - 1).nameSpan);
+				state.generatorThrowReported = true;
+			}
+			else if (!bodySignatureHandlesThrown(state, bound.type))
+				validateSemanticResultConversion(state, statement, state.signature.generatorThrownType);
+		}
+		else if (expression.id == (SyntaxId)0 || !(bodySignatureHandlesThrown(state, bound.type)
 			|| bodyTryHandlesError(state, statement, bound.type, true)))
 		{
 			TextSpan location = statement.span;
@@ -4981,7 +5002,12 @@ void validateSemanticForeachSource(SemanticBodyBindState* state, SyntaxNodeDescr
 	// The heap state of a `class iter` is a pointer that iterates.
 	if (kind == SemanticTypeKind.POINTER && !semanticIteratorYieldType(state.types, state.signatures,
 		state.symbols, sourceType).isNone())
+	{
+		validateSemanticForeachThrown(state, statement, source, sourceType);
 		return;
+	}
+	if (kind == SemanticTypeKind.STRUCT)
+		validateSemanticForeachThrown(state, statement, source, sourceType);
 	// A nominal iterator contract is called, not iterated: its parameters have no source in a loop.
 	if (!state.types.iteratorNewtypeYield(sourceType).isNone())
 	{
@@ -4995,13 +5021,37 @@ void validateSemanticForeachSource(SemanticBodyBindState* state, SyntaxNodeDescr
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.FOREACH_NOT_ITERABLE, source.span);
 }
 
+/// Reports a `foreach` over a thrown iterator whose error neither an enclosing `try` catches nor the
+/// running body passes on through its own `thrown` slot, at the call that makes the iterator when
+/// the source is one.
+void validateSemanticForeachThrown(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement,
+	SyntaxNodeDescriptor source,
+	SemanticTypeId iteratorType)
+{
+	SemanticTypeId thrownType = semanticIteratorThrownType(state.types, state.signatures,
+		state.symbols, iteratorType);
+	if (thrownType.isNone() || bodyTryHandlesError(state, statement, thrownType, true)
+		|| bodySignatureHandlesThrown(state, thrownType))
+		return;
+	SyntaxNodeDescriptor call = bodyDirectNode(state.tree, source, SyntaxNodeKind.CALL_POSTFIX, 0);
+	TextSpan location = source.kind == SyntaxNodeKind.POSTFIX_EXPRESSION && (uint)call.id != 0
+		? call.span : source.span;
+	SourceLocation related = { state.signature.document, state.signature.span };
+	reportBodyRelatedDiagnostic(state, SemanticBodyDiagnosticCode.UNHANDLED_THROWN_ERROR, location,
+		related);
+}
+
 /// Reports each named `stackalloc` local of an iterator or async body that is read after a suspension
 /// without being assigned again. Such a local lives in storage that is not kept across a `yield` or
-/// `await`, so it is unassigned after each one; a `stackalloc` array or pointer is the author's to keep.
+/// `await`, so it is unassigned after each one; a `stackalloc` array or pointer of a `struct iter` is
+/// the author's to keep, while a `class iter` treats it as the storage of one resume too.
 void validateSemanticSuspendedStackalloc(SemanticBodyBindState* state)
 {
 	if (!state.record.summary.iteratorBody && !state.record.summary.asyncBody)
 		return;
+	bool classIterator = lifetimeClassIterator(state);
 	LexedDocument* document = state.tree.getLexedDocument();
 	for (uint localIndex = 0; localIndex < state.localCount; localIndex++)
 	{
@@ -5009,7 +5059,7 @@ void validateSemanticSuspendedStackalloc(SemanticBodyBindState* state)
 		if (!local.stackallocStorage || local.type.isNone())
 			continue;
 		SemanticTypeKind kind = state.types.getType(local.type).getKind();
-		if (kind == SemanticTypeKind.POINTER || kind == SemanticTypeKind.ARRAY)
+		if (!classIterator && (kind == SemanticTypeKind.POINTER || kind == SemanticTypeKind.ARRAY))
 			continue;
 		for (uint tokenIndex = 0; tokenIndex < document.getTokenCount(); tokenIndex++)
 		{
@@ -5021,13 +5071,36 @@ void validateSemanticSuspendedStackalloc(SemanticBodyBindState* state)
 				|| bodyTokenIsMemberName(state.tree, document, tokenIndex)
 				|| bodyTokenIsSimpleAssignmentDestination(state.tree, document, tokenIndex))
 				continue;
-			if (!bodyStackallocReadSuspended(state, document, local, token.span))
+			if (!bodyStackallocReadSuspended(state, document, local, token.span)
+				&& !(classIterator && bodyReadCapturedAcrossYield(state, token.span)))
 				continue;
 			reportBodyDiagnostic(state,
-				SemanticBodyDiagnosticCode.STACKALLOC_UNASSIGNED_AFTER_SUSPENSION, token.span);
+				SemanticBodyDiagnosticCode.STACKALLOC_UNASSIGNED_AFTER_SUSPENSION,
+				bodyReadExpressionSpan(state, token.span));
 			break;
 		}
 	}
+}
+
+/// Reports whether [read] sits in a `finally` statement that a later `yield` of a value can follow. The
+/// statement registers the cleanup with its captured values, so those values must last across the
+/// suspension.
+bool bodyReadCapturedAcrossYield(SemanticBodyBindState* state, TextSpan read)
+{
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor statement = default;
+		if (!state.tree.getNode(index, out statement)
+			|| statement.kind != SyntaxNodeKind.KEYWORD_STATEMENT
+			|| !bodySpanContains(statement.span, read)
+			|| !bodyKeywordEquals(state.tree, statement, "finally"))
+			continue;
+		uint end = statement.span.start + statement.span.length;
+		TextSpan after = { end, state.body.span.start + state.body.span.length - end };
+		if (lifetimeSpanYields(state, after))
+			return true;
+	}
+	return false;
 }
 
 /// Reports whether the read of [local] at [read] can follow a suspension with no assignment in
@@ -5084,7 +5157,8 @@ bool bodyStackallocReadSuspended(
 				&& !bodyKeywordEquals(state.tree, loop, "do")
 				&& !bodyKeywordEquals(state.tree, loop, "for")
 				&& !bodyKeywordEquals(state.tree, loop, "foreach"))
-			|| !bodyLoopSuspends(state, loop))
+			|| !bodyLoopSuspends(state, loop)
+			|| bodyReadInForeachSource(state, loop, read))
 			continue;
 		bool assignedInLoop = false;
 		for (uint tokenIndex = 0; tokenIndex < document.getTokenCount() && !assignedInLoop; tokenIndex++)
@@ -5102,6 +5176,40 @@ bool bodyStackallocReadSuspended(
 			return true;
 	}
 	return false;
+}
+
+/// Reports whether [read] lies in the source of the `foreach` statement [loop], which is evaluated once
+/// before the loop and not again after the loop's suspensions.
+bool bodyReadInForeachSource(SemanticBodyBindState* state, SyntaxNodeDescriptor loop, TextSpan read)
+{
+	if (!bodyKeywordEquals(state.tree, loop, "foreach"))
+		return false;
+	SyntaxNodeDescriptor header = bodyDirectNode(state.tree, loop, SyntaxNodeKind.ITERATION_CONDITION, 0);
+	SyntaxNodeDescriptor source = (uint)header.id == 0 ? default
+		: semanticExecutableLastExpression(state.tree, header);
+	return (uint)source.id != 0 && bodySpanContains(source.span, read);
+}
+
+/// Returns the span a read of a suspended `stackalloc` local is reported at: the whole expression that
+/// holds the read, which for a call starts at its argument list.
+TextSpan bodyReadExpressionSpan(SemanticBodyBindState* state, TextSpan read)
+{
+	SyntaxNodeDescriptor best = default;
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (state.tree.getNode(index, out node) && bodyIsExpressionKind(node.kind)
+			&& node.kind != SyntaxNodeKind.ASSIGNMENT_EXPRESSION && bodySpanContains(node.span, read)
+			&& ((uint)best.id == 0 || node.span.length >= best.span.length)
+			&& bodySpanContains(state.body.span, node.span))
+			best = node;
+	}
+	if ((uint)best.id == 0)
+		return read;
+	SyntaxNodeDescriptor call = bodyDirectNode(state.tree, best, SyntaxNodeKind.CALL_POSTFIX, 0);
+	if (best.kind == SyntaxNodeKind.POSTFIX_EXPRESSION && (uint)call.id != 0)
+		return call.span;
+	return best.span;
 }
 
 /// Reports whether the loop [loop] contains a `yield` or `await` statement.
@@ -6447,7 +6555,7 @@ bool bodyNumberTokenHasDecimal(SyntaxTree* tree, SyntaxToken token)
 	return false;
 }
 
-bool bodyHasExpressionDescendant(SyntaxTree* tree, SyntaxNodeDescriptor node)
+internal bool bodyHasExpressionDescendant(SyntaxTree* tree, SyntaxNodeDescriptor node)
 {
 	for (uint index = 0; index < tree.getNodeCount(); index++)
 	{

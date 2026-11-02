@@ -51,6 +51,9 @@ struct SemanticExecutableBindState
 	SemanticExecutableLocalId generatorIterator;
 	/// The parameter of `next` that points at the caller's current-value storage.
 	SemanticExecutableLocalId generatorCurrent;
+	/// The slot a thrown iterator reports an error through: the `thrown` parameter of `next` and of
+	/// the `op_iter` adapter, and a local that `destroy` discards.
+	SemanticExecutableLocalId generatorThrown;
 	/// The `yield` statements of the generator body. Resuming after the one at index `i` is
 	/// state `i + 1`; state 0 starts the body and a negative state is finished.
 	fixed SyntaxId[256] yieldSites;
@@ -162,6 +165,16 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 		semanticExecutableSeedParameters(&state);
 	SemanticExecutableBlockId root = semanticExecutableAppendBlock(&state,
 		(SemanticExecutableBlockId)0, bodyNode.id, bodyNode.span);
+	if (role == SemanticGeneratorRole.DESTROY && !state.generatorThrown.isNone())
+	{
+		// `destroy` has no `thrown` parameter, so an error the cleanup raises is discarded.
+		SemanticExecutableValueDescriptor none = makeSemanticExecutableValue(
+			state.executable.getLocal((uint)state.generatorThrown - 1).getType(),
+			state.signature.symbol, (SymbolId)0, bodyNode.id, { state.document, bodyNode.span });
+		setSemanticExecutableValueKind(&none, SemanticExecutableValueKind.DEFAULT_VALUE);
+		semanticExecutableAppendLocalDeclaration(&state, root, state.generatorThrown,
+			semanticExecutableAppendValue(&state, none), bodyNode);
+	}
 	if (!parametersOnly && role == SemanticGeneratorRole.FACTORY)
 		semanticGeneratorLowerFactory(&state, requested, bodyNode, root);
 	else if (!parametersOnly && role == SemanticGeneratorRole.ADAPTER)
@@ -1106,11 +1119,46 @@ void semanticExecutableLowerIteratorForeach(
 		next.symbol.id, header.id, { state.document, header.span });
 	setSemanticExecutableValueKind(&call, SemanticExecutableValueKind.DIRECT_CALL);
 	semanticExecutableSelectSignature(state, &call, nextSignature);
+	// The error of a thrown iterator goes where a call without a `catch` argument sends it: to the
+	// handler of an enclosing `try`, else out through the loop's own `thrown` slot.
+	SemanticTypeId thrownType = semanticExecutableCalleeThrownType(state, nextSignature);
+	SemanticExecutableLocalId forwardSlot = (SemanticExecutableLocalId)0;
+	SemanticExecutableValueId adaptStore = (SemanticExecutableValueId)0;
+	if (!thrownType.isNone())
+	{
+		uint exitKey = 0;
+		forwardSlot = semanticExecutableErrorSlotFor(state, thrownType, out exitKey);
+		SemanticExecutableLocalId checked = forwardSlot;
+		if (forwardSlot.isNone())
+		{
+			state.failed = true;
+			return;
+		}
+		SemanticTypeId slotType = state.executable.getLocal((uint)forwardSlot - 1).getType();
+		if (slotType != thrownType)
+		{
+			checked = semanticExecutableAppendConstructionTemporary(state, thrownType, header);
+			if (checked.isNone())
+				return;
+			adaptStore = semanticExecutableAppendLocalAssignment(state, forwardSlot,
+				semanticExecutableConvertValue(state, semanticExecutableLoadWithinLocal(state, checked,
+					header), slotType), header);
+			forwardSlot = checked;
+		}
+		setSemanticExecutableValueErrorCheck(&call,
+			semanticExecutableAppendErrorCheck(state, checked, header), exitKey);
+	}
 	setSemanticExecutableValueOperands(&call, state.executable.getOperandCount(), 1);
-	setSemanticExecutableValueArguments(&call, state.executable.getArgumentCount(), 1);
+	setSemanticExecutableValueArguments(&call, state.executable.getArgumentCount(),
+		thrownType.isNone() ? 1 : 2);
 	SemanticExecutableValueId condition = semanticExecutableAppendValue(state, call);
+	if (!adaptStore.isNone())
+		state.executable.setValueErrorAdapt(condition, adaptStore, true);
 	semanticExecutableAppendOperand(state, { condition, iteratorAddress });
 	semanticExecutableAppendArgument(state, { condition, currentAddress, 0 });
+	if (!thrownType.isNone())
+		semanticExecutableAppendArgument(state, { condition,
+			semanticExecutableLoadWithinLocal(state, forwardSlot, header), 1 });
 	SemanticExecutableBlockId body = semanticExecutableAppendBlock(state, protectedBlock,
 		bodySyntax.id, bodySyntax.span);
 	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
@@ -1527,6 +1575,8 @@ bool semanticExecutableIsThrownLocal(
 {
 	if (local.isNone() || (uint)local > state.executable.getLocalCount())
 		return false;
+	if (local == state.generatorThrown)
+		return true;
 	SemanticExecutableLocalDescriptor descriptor = state.executable.getLocal((uint)local - 1);
 	if (!descriptor.isParameter())
 		return false;
@@ -1548,6 +1598,8 @@ SemanticExecutableLocalId semanticExecutableThrownLocalFor(
 	SemanticExecutableBindState* state,
 	SemanticTypeId errorType)
 {
+	if (!state.generatorThrown.isNone())
+		return semanticGeneratorThrownLocalFor(state, errorType);
 	for (uint ordinal = 0; ordinal < state.signature.getParameterCount(); ordinal++)
 	{
 		SemanticParameterDescriptor parameter = state.signatures.getParameter(
@@ -4583,6 +4635,8 @@ SemanticExecutableLocalId semanticExecutableCallerThrownLocal(
 	SemanticExecutableBindState* state,
 	SemanticTypeId errorType)
 {
+	if (!state.generatorThrown.isNone())
+		return semanticGeneratorThrownLocalFor(state, errorType);
 	for (uint ordinal = 0; ordinal < state.signature.getParameterCount(); ordinal++)
 	{
 		SemanticParameterDescriptor parameter = state.signatures.getParameter(
@@ -7512,6 +7566,7 @@ void semanticGeneratorSeedParameters(
 			makeSemanticExecutableLocal(state.signatures.getParameter(member.id, 1).getType(),
 				state.bodySyntax, { state.document, member.span }, member.span.start, uint.MAX,
 				true, "__current"));
+	semanticGeneratorSeedThrown(state, member);
 	if (!semanticGeneratorHasBody(state))
 		return;
 	SymbolId receiverField = semanticGeneratorField(state, default, "__this");
@@ -7543,6 +7598,40 @@ void semanticGeneratorSeedParameters(
 		if (semanticExecutableAppendLocal(state, local).isNone())
 			state.failed = true;
 	}
+}
+
+/// Returns the thrown slot of the thrown iterator being bound when it accepts an error of
+/// [errorType], else none.
+SemanticExecutableLocalId semanticGeneratorThrownLocalFor(
+	SemanticExecutableBindState* state,
+	SemanticTypeId errorType)
+{
+	SemanticTypeId slotType = state.executable.getLocal((uint)state.generatorThrown - 1).getType();
+	return slotType == errorType || (!errorType.isNone()
+		&& classifySemanticConversion(state.types, errorType, slotType, state.target).isImplicit())
+		? state.generatorThrown : (SemanticExecutableLocalId)0;
+}
+
+/// Seeds the thrown slot of a thrown iterator: the `thrown` parameter of `next` and of the `op_iter`
+/// adapter, and for `destroy`, which has none, a local that discards the error.
+void semanticGeneratorSeedThrown(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor member)
+{
+	SemanticTypeId thrownType = state.signature.generatorThrownType;
+	if (thrownType.isNone() || state.generatorRole == SemanticGeneratorRole.FACTORY)
+		return;
+	bool parameter = state.generatorRole != SemanticGeneratorRole.DESTROY;
+	TextSpan span = { member.span.start + 1, 0 };
+	SemanticExecutableLocalDescriptor local = makeSemanticExecutableLocal(thrownType,
+		state.bodySyntax, { state.document, span }, span.start, uint.MAX, parameter, "__thrown");
+	state.generatorThrown = semanticExecutableAppendLocal(state, local);
+	if (state.generatorThrown.isNone())
+		state.failed = true;
+	// `next` writes the slot itself: a yield or a completion clears it, a `throw` fills it, and a
+	// finished state that is advanced again leaves it as the caller had it.
+	if (parameter)
+		state.executable.markThrownSlotManual();
 }
 
 /// Appends a read of the parameter [local] of `next` or `destroy`.
@@ -7687,8 +7776,25 @@ void semanticGeneratorReturn(
 	SemanticExecutableBindState* state,
 	SemanticExecutableBlockId block,
 	bool produced,
-	SyntaxNodeDescriptor at)
+	SyntaxNodeDescriptor at,
+	bool keepsThrown = false)
 {
+	// Advancing succeeds, with or without a value, so a thrown iterator clears the caller's error
+	// slot, except when it only reports that the state is already finished.
+	if (state.generatorRole == SemanticGeneratorRole.NEXT && !state.generatorThrown.isNone()
+		&& !keepsThrown)
+	{
+		SemanticExecutableValueDescriptor none = makeSemanticExecutableValue(
+			state.executable.getLocal((uint)state.generatorThrown - 1).getType(),
+			state.signature.symbol, (SymbolId)0, at.id, { state.document, at.span });
+		setSemanticExecutableValueKind(&none, SemanticExecutableValueKind.DEFAULT_VALUE);
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.EXPRESSION, block, (SemanticExecutableBlockId)0,
+			(SemanticExecutableBlockId)0, semanticExecutableAppendLocalAssignment(state,
+				state.generatorThrown, semanticExecutableAppendValue(state, none), at),
+			(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0, at.id,
+			{ state.document, at.span }));
+	}
 	long value = produced ? 1 : 0;
 	// `destroy` returns nothing, and `next` returns whether it produced a value. A produced value
 	// suspends the body, so it is the only return that runs no cleanup.
@@ -7777,7 +7883,11 @@ void semanticGeneratorLowerResume(
 		: semanticGeneratorStateTest(state, root, SemanticExecutableOperator.NOT_EQUAL, 0, body);
 	if (state.generatorRole == SemanticGeneratorRole.DESTROY)
 		semanticGeneratorStoreState(state, finished, -1, body);
-	semanticGeneratorReturn(state, finished, false, body);
+	semanticGeneratorReturn(state, finished, false, body, true);
+	// A thrown iterator can leave `next` by an error, which is not a structured completion of the
+	// body, so the state is marked finished as the body starts and each yield records its own.
+	if (state.generatorRole == SemanticGeneratorRole.NEXT && !state.generatorThrown.isNone())
+		semanticGeneratorStoreState(state, root, -1, body);
 }
 
 /// Lowers `yield value;`, which stores the value in the caller's slot, records where to resume and
@@ -7827,6 +7937,8 @@ void semanticGeneratorLowerYield(
 		(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0,
 		(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0, statement.id,
 		{ state.document, statement.span }));
+	if (state.generatorRole == SemanticGeneratorRole.NEXT && !state.generatorThrown.isNone())
+		semanticGeneratorStoreState(state, block, -1, statement);
 	// `destroy` resumes only to leave: the `finally` bodies around the suspension run as it does.
 	if (state.generatorRole == SemanticGeneratorRole.DESTROY)
 	{
@@ -7857,14 +7969,24 @@ SemanticExecutableValueId semanticGeneratorCallMember(
 		state.signature.symbol, found.symbol.id, at.id, { state.document, at.span });
 	setSemanticExecutableValueKind(&call, SemanticExecutableValueKind.DIRECT_CALL);
 	semanticExecutableSelectSignature(state, &call, callee);
+	// The adapter of a thrown iterator hands its own `thrown` slot to `next` and leaves with the
+	// error `next` raises.
+	bool forwardsThrown = passCurrent && !state.generatorThrown.isNone();
 	setSemanticExecutableValueOperands(&call, state.executable.getOperandCount(), 1);
-	setSemanticExecutableValueArguments(&call, state.executable.getArgumentCount(), passCurrent ? 1 : 0);
+	setSemanticExecutableValueArguments(&call, state.executable.getArgumentCount(),
+		forwardsThrown ? 2 : passCurrent ? 1 : 0);
+	if (forwardsThrown)
+		setSemanticExecutableValueErrorCheck(&call,
+			semanticExecutableAppendErrorCheck(state, state.generatorThrown, at), uint.MAX);
 	SemanticExecutableValueId id = semanticExecutableAppendValue(state, call);
 	semanticExecutableAppendOperand(state, { id,
 		semanticGeneratorLoadParameter(state, state.generatorIterator, at) });
 	if (passCurrent)
 		semanticExecutableAppendArgument(state, { id,
 			semanticGeneratorLoadParameter(state, state.generatorCurrent, at), 0 });
+	if (forwardsThrown)
+		semanticExecutableAppendArgument(state, { id,
+			semanticGeneratorLoadParameter(state, state.generatorThrown, at), 1 });
 	return id;
 }
 
