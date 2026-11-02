@@ -339,6 +339,9 @@ Work: `next` gains the thrown parameter after the current slot; `throw` in a gen
 statements and marks the state finished; `foreach` error flow; a local `catch` receives an advance-time error. Check
 open ticket 8929 (`thrown(E)` status-return form) for overlap before starting.
 
+Include `yield break;` (see the `yield break` coverage section): in a thrown iterator it completes without a thrown value, also from a
+`catch` block, and runs each pending cleanup once.
+
 Goldens: 23-1-23, 24 (O).
 
 ### Phase 8: Expanded and generic yields
@@ -430,6 +433,26 @@ withdrawn: it happens only when the user's `Allocator` interface is not `escaped
 16 now use an `escaped interface Allocator` and `escaped class Tracker`, which gives 23-1-16 a bootstrap oracle. 23-1-14
 keeps a non-escaped interface so that a scoped allocator exists, and its allocator cases still have no oracle.
 Step 7.0 of phase 7 lists the remaining class iter rules and their goldens (23-1-35, 36, 37).
+
+**Update 2026-11-01 (dev 149852bf):** BUG-463 and BUG-464 are fixed. 23-1-10 passes a generator parameter as the range
+width again (the literal-width workaround is gone). The bootstrap now rejects `yield` and `yield break;` in a `finally`
+block or `finally` statement, at any nesting depth, with "A yield statement, including 'yield break;', is not allowed inside
+a finally block; the block runs when the iterator finishes or is destroyed." Beta already rejected both at the same lines
+and columns; its message now matches, and 23-1-34 has a bootstrap oracle (it adds `yield break;` in a `finally` block, a
+`class iter` `finally` statement, and accepted `yield break;` positions). Semantics 02 now states the rule.
+
+## `yield break` coverage
+
+`yield break;` is implemented in beta since phase 2 (completion: state finished, `next` returns false, every pending
+cleanup runs newest first, the caller's current slot is untouched). Where it is covered: 23-1-03 (a body with only
+`yield break;` satisfies the needs-a-yield rule), 23-1-04 (`return` is rejected, `yield break;` accepted), 23-1-08 (struct and
+class generators, manual `next` and `foreach`, nested loops, inside `try`/`finally` and in a `catch` block), 23-1-20 and
+23-1-33 (cleanup order on a `yield break;`), 23-1-34 (rejected inside a `finally`). Still to cover, with the phase that owns it:
+
+- phase 7: in a thrown iterator `yield break;` completes normally (`next` returns false and writes no thrown value, even from
+  a `catch` block that handled an error), and a thrown result and `yield break;` leave through the same return, so the
+  cleanups run once; goldens 23-1-23 and 23-1-24 carry it.
+- phase 8: `yield break;` in a generic and in an expanded-yield generator (23-1-28..30 and 23-1-25).
 
 ## Evidence gaps to put to the owner as new goldens (not created)
 
