@@ -376,7 +376,7 @@ open ticket 8929 (`thrown(E)` status-return form) for overlap before starting.
 Include `yield break;` (see the `yield break` coverage section): in a thrown iterator it completes without a thrown value, also from a
 `catch` block, and runs each pending cleanup once.
 
-Goldens: 23-1-23, 24 (O).
+Goldens: 23-1-23, 24 (O), 23-1-38 (E).
 
 ### Phase 8: Expanded and generic yields
 
@@ -447,7 +447,7 @@ existing one, or a newly proposed one); phase 9 writes the confirmed ones into `
 | phase 6 | A nominal `newtype iter T Name(params)` is called as `Name(&current, params...)`, destroys with `Name(null, params...)`, can only be initialized from a receiver-bearing method that ascribes it, and cannot be enumerated by `foreach` (the bootstrap says the same). | 23-1-26, 23-1-27 |
 | phase 6 | A `struct iter` state converted to an iterator value borrows the state: the value cannot outlive the local (or the activation, for a temporary) that holds it. Not checked by the bootstrap. | none yet (owner to confirm; probes in `tmp/p82/s23/p6/b1.camp`, `b3.camp`) |
 | phase 7 | A finished thrown iterator's `next` returns false and leaves the caller's error slot untouched; a `next` that yields or completes (`yield break;`, falling off the end) clears it to the default value, and `destroy()` has no error slot. A consumer must handle the error: `foreach` and a manual `next` without `catch` need an enclosing `try`/`catch` or a `thrown` parameter. | 23-1-23, 23-1-24 |
-| phase 7 | A throw in a generator without a thrown slot is one diagnostic per generator at its name, not one per `throw` (the bootstrap). | none yet (draft `tmp/p82/s23/p7/m5.camp`, `n4.camp`; proposed new E golden 23-1-38) |
+| phase 7 | A throw in a generator without a thrown slot is one diagnostic per generator at its name, not one per `throw` (the bootstrap). | 23-1-38 (approved 2026-11-02) |
 | phase 7 | The thrown slot of an `iter(T, thrown E)` value (and of any callable type) is a parameter of the callable, not a result: a call through the value supplies it from a `catch` argument or by propagation. In a nominal iterator contract it sits right after the current slot (`Name(&current, <thrown>, params...)`). | 14-1-18 (callable), 23-1-24 (iterator values); owner to confirm the slot order |
 | phase 4 | `Type name = expression finally delete;` for a struct cleans up the variable, not a copy of the initializer (the bootstrap does; beta copied). | 23-1-15 (a plain struct golden may be wanted) |
 
