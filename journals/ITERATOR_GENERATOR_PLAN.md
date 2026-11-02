@@ -305,7 +305,7 @@ state address as the context. An `iter T` value is a delegate (owner ruling 2026
 
 Goldens: 23-1-01 (E), 18, 26 (O).
 
-### Phase 7: Thrown iterators (done 2026-11-02, except thrown iterator values)
+### Phase 7: Thrown iterators (done 2026-11-02)
 
 **Step 7.0 (done): the `class iter` escaped state rules.** Owner request 2026-11-01. The bootstrap
 (dev 76be99c4) lowers a `class iter` to an `escaped class`; semantics 02, 05 and 10 and language 14 list the rules. Beta
@@ -350,12 +350,24 @@ modifiers before a parameter's type (it used to match the `thrown` of a nested `
 Goldens 23-1-23 and 23-1-24 are installed with bootstrap-identical output; 23-1-01 now accepts `iter(int, thrown ReadError)`
 and its named form.
 
-Not done: a thrown iterator as a value (`iter(T, thrown E) values` called or enumerated through the delegate, and
-`newtype iter(T, thrown E)`). Beta's callable types carry no thrown slot and calling a `fn` or delegate with a `thrown`
-parameter already fails today (`campc: execution failed with status 10`, no diagnostic), with or without iterators
-(`tmp/p82/s23/p7/v3.camp`; the bootstrap runs it, `v1.camp` for the iterator form). It is a general callable-type feature
-(thrown mask on the type, opaque call handling in body binder, executable and lowering, method-reference conversion), so it
-needs its own step. Owner question: do it as part of phase 7, or as a separate callable-types step before phase 8?
+Thrown iterator values and callable thrown slots (owner request 2026-11-02, finishing phase 7). A `fn`, `delegate` or `once`
+callable type now records which of its parameters is the `thrown` error slot (`thrownParameters` mask on the type
+descriptor, beside `inParameters` and `outParameters`; part of the type's identity, shape matching, display text
+`thrown E` and erased projection). It is set where a callable type is written (`fn int(int, thrown Fault)`), where a
+callable shape is formed from a declaration (a `thrown` parameter of a function or method used as a value), and for the
+iterator carrier. An `iter(T, thrown E)` value is the delegate `bool(T* current, thrown E)`; a nominal
+`newtype iter(T, thrown E) Name(params)` is `Name(&current, <thrown>, params...)`, the slot right after the current one (the
+bootstrap's order; its C emission drops the slot for a contract with later parameters, which no golden uses). A call through
+a callable value does not write the slot positionally: a `catch` argument fills it, and without one the error goes where a
+direct call sends it (enclosing `try` handler, else the running body's own `thrown` parameter), with the same
+`UNHANDLED_THROWN_ERROR` when neither exists, for `fn` and `delegate` calls and for `foreach` over an `iter(T, thrown E)`
+value. `foreach` over a thrown iterator value propagates like the one over a state, and destroying (`values(null, ...)`)
+passes a slot nothing reads. Goldens: 23-1-24 gained consumers of iterator values (`foreach` propagating, caught, a manual
+call with `catch`, struct and class sources), 14-1-18 gained a `fn`/`delegate` thrown slot after expanded arguments
+(catch, propagation, handler, bound method); both are bootstrap-identical. Not done: the metadata projection of a
+callable's thrown slot (the component role has only in/out), so an exported callable type loses it across a package
+boundary; `semanticCallableCallMember` (the raw `.call` member) shifts the mask but is untested. Bootstrap gaps found: a
+call through a `fn` value with a thrown slot and no handler gets no diagnostic (pending bug entry, `p7b/d2.camp`).
 
 Original work list: `next` gains the thrown parameter after the current slot; `throw` in a generator runs the pending `finally`
 statements and marks the state finished; `foreach` error flow; a local `catch` receives an advance-time error. Check
@@ -436,6 +448,7 @@ existing one, or a newly proposed one); phase 9 writes the confirmed ones into `
 | phase 6 | A `struct iter` state converted to an iterator value borrows the state: the value cannot outlive the local (or the activation, for a temporary) that holds it. Not checked by the bootstrap. | none yet (owner to confirm; probes in `tmp/p82/s23/p6/b1.camp`, `b3.camp`) |
 | phase 7 | A finished thrown iterator's `next` returns false and leaves the caller's error slot untouched; a `next` that yields or completes (`yield break;`, falling off the end) clears it to the default value, and `destroy()` has no error slot. A consumer must handle the error: `foreach` and a manual `next` without `catch` need an enclosing `try`/`catch` or a `thrown` parameter. | 23-1-23, 23-1-24 |
 | phase 7 | A throw in a generator without a thrown slot is one diagnostic per generator at its name, not one per `throw` (the bootstrap). | none yet (draft `tmp/p82/s23/p7/m5.camp`, `n4.camp`; proposed new E golden 23-1-38) |
+| phase 7 | The thrown slot of an `iter(T, thrown E)` value (and of any callable type) is a parameter of the callable, not a result: a call through the value supplies it from a `catch` argument or by propagation. In a nominal iterator contract it sits right after the current slot (`Name(&current, <thrown>, params...)`). | 14-1-18 (callable), 23-1-24 (iterator values); owner to confirm the slot order |
 | phase 4 | `Type name = expression finally delete;` for a struct cleans up the variable, not a copy of the initializer (the bootstrap does; beta copied). | 23-1-15 (a plain struct golden may be wanted) |
 
 ## Bootstrap changes since BUG-450 (2026-11-01)
@@ -500,7 +513,7 @@ exhausted-repeat (phase 3), yield in `try` and `catch` and the `finally` rejecti
 
 ## Next step
 
-Phases 1 to 7 are done (phase 7 except thrown iterator values, see its Not done). Phase 8 (expanded and generic yields) starts
+Phases 1 to 7 are done. Phase 8 (expanded and generic yields) starts
 when the owner says so.
 
 Other leftovers from phase 7, for the owner: an unreachable statement after `yield break;` or `throw` in a generator fails
