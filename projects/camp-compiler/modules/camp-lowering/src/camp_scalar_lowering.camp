@@ -450,6 +450,23 @@ bool scalarAppendAggregateFields(ScalarLoweringState* state, LoweringAggregateId
 				return false;
 			}
 		}
+		else if (scalarIsPlainContextCallable(state, fieldType))
+		{
+			// A context callable's context and function are two pointer-sized fields.
+			SemanticTypeId functionType = scalarCompanionType(state, fieldType);
+			LoweringScalarType functionScalar = default;
+			if (functionType.isNone() || !scalarClassifyType(state, functionType, out functionScalar)
+				|| (uint)state.builder.appendField(aggregate, field.getSymbol(), fieldType,
+					scalar, virtualShift + fieldLayout.byteOffset, pointerSize,
+					pointerAlignment, pointerSize) == 0
+				|| (uint)state.builder.appendField(aggregate, field.getSymbol(), functionType,
+					functionScalar, virtualShift + fieldLayout.byteOffset + pointerSize,
+					pointerSize, pointerAlignment, pointerSize) == 0)
+			{
+				scalarFail(state, CAPACITY_EXCEEDED, (SemanticSignatureId)0);
+				return false;
+			}
+		}
 		else if (scalarIsExpandedPointer(state, fieldType))
 		{
 			uint leaves = scalarPointerLeafCount(state, fieldType);
@@ -2034,6 +2051,10 @@ void lowerScalarBody(ScalarBodyState* state)
 		uint ordinal = local.isParameter() ? parameterOrdinal++ : localIndex;
 		// A local optional with an inline payload owns that payload's storage.
 		SemanticTypeId storedType = localType;
+		// A by-value construction of a generic struct is held in the storage of its declaration.
+		if (!local.isParameter() && scalarHasInlineStorage(state.shared, localType))
+			storedType = scalarAggregateStorageType(state.shared, scalarUnqualifiedType(
+				state.shared, localType));
 		if (!local.isParameter())
 		{
 			SemanticTypeId payloadStorage = scalarOptionalPayloadStorage(state.shared, localType,
@@ -2174,6 +2195,15 @@ void scalarHoistErasedLocalStorage(ScalarBodyState* state)
 		state.hoistedAllocations[localIndex] = scalarEmitUnmappedValue(state, entry,
 			LoweringOpcode.ALLOCATE, localType, LoweringValueCategory.LOCAL, origin, operands, 2);
 		if ((uint)state.hoistedAllocations[localIndex] == 0 || state.shared.failed)
+			return;
+		// The local names its storage from entry on, so a resumed body that assigns it before
+		// reaching the declaration still writes to this activation's storage.
+		LoweringOperandId localOperand = state.shared.builder.appendOperand(
+			LoweringOperandKind.LOCAL, (uint)state.locals[localIndex]);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)state.hoistedAllocations[localIndex]);
+		scalarEmitVoid(state, entry, LoweringOpcode.STORE, origin, localOperand, 2);
+		if (state.shared.failed)
 			return;
 	}
 }
@@ -2578,7 +2608,9 @@ LoweringValueId scalarLoadPersistedClassCapability(
 	if (target.getKind() != SemanticTypeKind.GENERIC_PARAMETER)
 		return (LoweringValueId)0;
 	SemanticTypeId owner = target.relatedType;
-	if (owner.isNone() || state.shared.types.getType(owner).getKind() != SemanticTypeKind.CLASS)
+	// A generic class retains its evidence in fields, and so does the state of a generic generator.
+	if (owner.isNone() || (state.shared.types.getType(owner).getKind() != SemanticTypeKind.CLASS
+		&& state.shared.types.iteratorStateYield(owner).isNone()))
 		return (LoweringValueId)0;
 	LoweringFieldId field = scalarPersistedCapabilityField(state.shared, owner,
 		kind, capabilityType, interfaceType);
@@ -2600,7 +2632,9 @@ LoweringValueId scalarThisParameterValue(ScalarBodyState* state, LoweringBlockId
 	for (uint index = 0; index < state.executable.getLocalCount(); index++)
 	{
 		SemanticExecutableLocalDescriptor local = state.executable.getLocal(index);
-		if (!local.isParameter() || local.getName().compareTo("this") != 0)
+		// The generated members of a generator state receive it as `__iterator`.
+		if (!local.isParameter() || (local.getName().compareTo("this") != 0
+			&& local.getName().compareTo("__iterator") != 0))
 			continue;
 		LoweringLocalId lowered = state.locals[index];
 		if ((uint)lowered == 0)
@@ -4508,7 +4542,10 @@ void lowerScalarStatement(ScalarBodyState* state, uint index)
 				}
 				if ((uint)allocation == 0 || state.shared.failed)
 					return;
-				scalarEmitDynamicCopy(state, block, origin, allocation, lowered, size);
+				if (scalarIsDefaultValue(state, statement.getValue()))
+					scalarEmitDynamicZero(state, block, origin, allocation, size);
+				else
+					scalarEmitDynamicCopy(state, block, origin, allocation, lowered, size);
 				if (state.shared.failed)
 					return;
 				lowered = allocation;
@@ -6323,7 +6360,7 @@ LoweringValueId scalarLowerValueCore(ScalarBodyState* state, SemanticExecutableV
 						state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field + leaf);
 						scalarEmitVoid(state, block, LoweringOpcode.FIELD_STORE, origin, leafReceiver, 3);
 					}
-					if (scalarHasCompanion(state.shared, targetValue.getType()))
+					if (scalarFieldHasCompanion(state.shared, targetValue.getType()))
 					{
 						LoweringValueId length = scalarCompanionValue(state, source, block);
 						LoweringFieldId lengthField = scalarCompanionField(state.shared, field);
@@ -6907,7 +6944,7 @@ LoweringValueId scalarLowerValueCore(ScalarBodyState* state, SemanticExecutableV
 				&& !scalarCarrierStorageFor(state.shared, fieldDescriptor.getType(),
 					value.getType()).isNone()
 				? loaded : scalarConvertUnmappedValue(state, block, origin, loaded, value.getType());
-			if ((uint)result != 0 && scalarHasCompanion(state.shared, value.getType()))
+			if ((uint)result != 0 && scalarFieldHasCompanion(state.shared, value.getType()))
 			{
 				LoweringFieldId lengthField = scalarCompanionField(state.shared, field);
 				if ((uint)lengthField == 0)
@@ -7805,6 +7842,9 @@ SemanticFieldDescriptor scalarAggregateField(
 	uint ordinal)
 {
 	uint position = 0;
+	// The fields of a construction of a generic struct are those of its declaration.
+	if (types.getType(structType).getKind() == SemanticTypeKind.GENERIC_INSTANCE)
+		structType = types.getType(structType).relatedType;
 	for (uint index = 0; index < types.getFieldCount(); index++)
 	{
 		SemanticFieldDescriptor field = types.getField(index);
@@ -7833,10 +7873,12 @@ LoweringValueId scalarLowerAggregate(
 		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
 		return (LoweringValueId)0;
 	}
+	// A construction of a generic struct is stored through the layout of its declaration.
+	SemanticTypeId storageType = scalarAggregateStorageType(state.shared, structType);
 	scalarPrepareAggregateLayouts(state.shared, structType);
 	if (state.shared.failed)
 		return (LoweringValueId)0;
-	scalarZeroStorageTemporary(state, block, origin, local, structType);
+	scalarZeroStorageTemporary(state, block, origin, local, storageType);
 	if (state.shared.failed)
 		return (LoweringValueId)0;
 	for (uint argumentIndex = 0; argumentIndex < state.executable.getArgumentCount();
@@ -7847,7 +7889,7 @@ LoweringValueId scalarLowerAggregate(
 		SemanticFieldDescriptor field = scalarAggregateField(state.shared.types, structType,
 			argument.getOrdinal());
 		LoweringFieldId loweredField = scalarFieldForOwner(state.shared, field.getSymbol(),
-			structType);
+			storageType);
 		if ((uint)loweredField == 0)
 		{
 			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
@@ -7862,10 +7904,10 @@ LoweringValueId scalarLowerAggregate(
 			fieldDescriptor.getType());
 		if ((uint)stored == 0 || state.shared.failed)
 			return (LoweringValueId)0;
-		scalarStoreStorageField(state, block, origin, local, structType, loweredField, stored);
+		scalarStoreStorageField(state, block, origin, local, storageType, loweredField, stored);
 		if (state.shared.failed)
 			return (LoweringValueId)0;
-		if (!scalarHasCompanion(state.shared, field.getType()))
+		if (!scalarFieldHasCompanion(state.shared, field.getType()))
 			continue;
 		// An expanded field also holds its companion component in the next field.
 		LoweringFieldId companionField = scalarCompanionField(state.shared, loweredField);
@@ -7875,7 +7917,7 @@ LoweringValueId scalarLowerAggregate(
 			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
 			return (LoweringValueId)0;
 		}
-		scalarStoreStorageField(state, block, origin, local, structType, companionField,
+		scalarStoreStorageField(state, block, origin, local, storageType, companionField,
 			companion);
 		if (state.shared.failed)
 			return (LoweringValueId)0;
@@ -9640,7 +9682,8 @@ LoweringFieldId scalarSharedSymbolField(ScalarLoweringState* state, SemanticType
 			continue;
 		SemanticTypeId beforeType = scalarMaterializeDeclaredGenericType(state, owner,
 			before.getType());
-		if (scalarIsOrdinaryArray(state, beforeType) || scalarIsOptional(state, beforeType))
+		if (scalarIsOrdinaryArray(state, beforeType) || scalarIsOptional(state, beforeType)
+			|| scalarIsPlainContextCallable(state, beforeType))
 			skip += 2;
 		else if (scalarIsExpandedPointer(state, beforeType))
 			skip += scalarPointerLeafCount(state, beforeType);
@@ -11944,6 +11987,11 @@ internal SemanticTypeId scalarArrayLengthType(ScalarLoweringState* state) => sta
 
 /// Reports whether a value of [type] is expanded into two components, the second carried as
 /// its companion: an ordinary array's length or an optional's specified bit.
+/// Reports whether a field of [type] is stored as two component fields: one of the types
+/// `scalarHasCompanion` names, or a context callable's context and function.
+bool scalarFieldHasCompanion(ScalarLoweringState* state, SemanticTypeId type) =>
+	scalarHasCompanion(state, type) || scalarIsPlainContextCallable(state, type);
+
 bool scalarHasCompanion(ScalarLoweringState* state, SemanticTypeId type) =>
 	scalarIsOrdinaryArray(state, type) || scalarIsOptional(state, type)
 		|| scalarIsExpandedPointer(state, type);
@@ -12003,13 +12051,18 @@ LoweringFieldId scalarCompanionField(ScalarLoweringState* state,
 	LoweringFieldDescriptor pointer = state.builder.getField((uint)pointerField - 1);
 	uint leafCount = scalarPointerLeafCount(state, pointer.getType());
 	LoweringFieldDescriptor length = state.builder.getField((uint)pointerField - 1 + (leafCount > 1 ? leafCount - 1 : 1));
-	// An optional field's inline payload is typed as its storage; its companion is the flag.
+	// An optional field's inline payload is typed as its storage; its companion is the flag. A
+	// delegate field is typed as the delegate and its companion is the function, which is also what
+	// the payload of an optional delegate looks like, so either companion is accepted for it.
+	SemanticTypeId flagType = state.types.getPrimitive(SemanticPrimitiveKind.BOOL);
 	SemanticTypeId companionType = scalarIsInlineComponentStorage(state, pointer.getType())
-		? state.types.getPrimitive(SemanticPrimitiveKind.BOOL)
-		: scalarCompanionType(state, pointer.getType());
+		? flagType : scalarCompanionType(state, pointer.getType());
 	return length.getAggregate() == pointer.getAggregate()
 		&& length.getSymbol() == pointer.getSymbol()
-		&& length.getType() == companionType ? length.getId() : (LoweringFieldId)0;
+		&& (length.getType() == companionType
+			|| (scalarIsPlainContextCallable(state, pointer.getType())
+				&& length.getType() == scalarCompanionType(state, pointer.getType())))
+		? length.getId() : (LoweringFieldId)0;
 }
 
 internal LoweringValueId scalarCompanionValue(ScalarBodyState* state,
@@ -13552,6 +13605,11 @@ bool scalarInterfaceDispatch(ScalarLoweringState* state,
 	return !ownerType.isNone()
 		&& state.types.getType(ownerType).getKind() == SemanticTypeKind.INTERFACE;
 }
+
+/// Reports whether [type] is a delegate or once value itself, which is two components (context and
+/// function) and not an optional or array of one, whose companion is its specified bit or length.
+internal bool scalarIsPlainContextCallable(ScalarLoweringState* state, SemanticTypeId type) =>
+	scalarIsContextCallable(state, type) && !scalarHasCompanion(state, type);
 
 internal bool scalarIsContextCallable(ScalarLoweringState* state, SemanticTypeId type)
 {

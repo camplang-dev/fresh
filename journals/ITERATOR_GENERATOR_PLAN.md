@@ -378,7 +378,7 @@ Include `yield break;` (see the `yield break` coverage section): in a thrown ite
 
 Goldens: 23-1-23, 24 (O), 23-1-38 (E).
 
-### Phase 8: Expanded and generic yields
+### Phase 8: Expanded and generic yields (done 2026-11-02, with the gaps listed at its end)
 
 Note from the 2026-11-01 bootstrap refresh: the `typenameof` parameter that a generic `class iter` stores in its state is a
 static name and carries an escaped fact, so it stays storable in the escaped state (goldens 23-1-28 to 30).
@@ -401,6 +401,48 @@ Prerequisite: open ticket 80ee (beta accepts a plain `T value` as an erased `for
 Concrete array, optional and delegate yields distribute their `current` components (owner ruling above); a delegate yield has no bootstrap oracle (BUG-451), so its expectation comes from the docs.
 
 Goldens: 23-1-25, 28, 30 (O), 23-1-29 (E); expand 23-1-31 with the manual-consumer case, which fits its purpose.
+
+**Done.** Goldens 23-1-25, 28, 30 (O) and 23-1-29 (E) are active and 23-1-31 gained the foreach-target and manual-consumer
+cases; every output and every diagnostic position equals the bootstrap (the messages differ, as elsewhere).
+
+- *Generic state.* A generator's state shares the generator's generic parameter types (`adoptExpansionGenericParameters`
+  sets each parameter's `relatedType` to the state), so the call type is `GENERIC_INSTANCE(state, [T...])`, pointer-wrapped
+  for `class iter`, and call sites substitute it (`substituteSemanticParameterType` gained an ITERATOR branch, and an
+  `iter T` argument converts to an `iter U` parameter by component compatibility, which a generic passthrough needs).
+  Lowering stores a construction of a generic struct under its declaration type (`scalarAggregateStorageType`), because the
+  WIR emitter matches storage by exact type and otherwise treated the temporary as a scalar register.
+- *Capabilities.* The factory stores `sizeof`, `typenameof` and `vtableof` evidence in retained state fields
+  (`_sizeof_T`, `_typenameof_T`, `_vtableof_T_I`); the generated `next` reads them through its receiver (named
+  `__iterator`, which `scalarThisParameterValue` now accepts) on every resume, so they are valid after a suspension.
+- *Erased locals.* `stackalloc T` locals and the hidden `foreach` current of erased type are never lifted or state fields
+  (`semanticExecutableAppendHiddenLocal`, `completeIteratorLayouts`); `scalarHoistErasedLocalStorage` allocates them at
+  `next` entry from the saved `sizeof(T)` and binds the local to that storage, and `= default` zeroes it dynamically. An
+  ordinary or `auto`-typed local of exact erased `T` gets `ERASED_LOCAL_REQUIRES_STACKALLOC` with its location, once per
+  instantiated generator (23-1-29 instantiates them).
+- *Expanded and fixed representations.* A `T` instantiated with an optional or array makes `current` one whole `void<A>`
+  slot; the consumer converts from the erased payload (the hidden current is loaded as the payload, not as `void<A>`). A
+  `T: int` yield is the integer carrier (`substituteIteratorYield`), so a `short` instantiation writes two bytes.
+- *Callable fields.* A delegate or `iter` value in a struct or state is two pointer-sized fields (context, function), with
+  `scalarCompanionField` finding the function field; optional and array fields keep their own companion. Generators with
+  `delegate` and `iter` parameters work.
+- *Suspension check.* `foreach (stackalloc T item ...)` targets are `stackallocStorage` locals; every unassigned read is
+  reported (the bootstrap does; beta stopped at the first per local), and an assignment after the loop's last suspension
+  that dominates the loop end makes the loop-head read valid. Passing `&current` to a manual consumer is not an
+  assignment, which is why 23-1-31's `manualNotReassigned` reports both the pass and the yield.
+
+Not done, for the owner:
+
+- A generator that yields a delegate (`delegate T current`, `&delegateLocal`, `out delegate`) still fails in lowering;
+  the delegate part of 23-1-25 is not covered, and the bootstrap has no oracle (BUG-451).
+- Beta rejects `stackalloc T` for `T: int` (the docs require it, semantics 06) with a semantic-phase diagnostic; the
+  bootstrap accepts it. No golden holds it because that diagnostic stops the lowering-phase one in 23-1-29.
+- Beta reports an erased local only when the generator is instantiated, the bootstrap at the declaration. An `auto` local
+  in any generator is a different bootstrap diagnostic ("must have an explicit type") that beta does not give, so `auto` is
+  not in 23-1-29.
+- Beta accepts `.next(&x)` on an `iter T` in a generic body, which the bootstrap rejects, and a call with a `delegate T`
+  parameter fails to resolve silently where the bootstrap reports a diagnostic.
+- General bug found on the way: `sum += shortValue` does not sign-extend the short (23-1-28 writes `sum = sum + s`).
+- A `yield break;` in a generic and in an expanded-yield generator has no golden yet.
 
 ### Phase 9: Generated calls, availability and close-out
 
@@ -449,6 +491,9 @@ existing one, or a newly proposed one); phase 9 writes the confirmed ones into `
 | phase 7 | A finished thrown iterator's `next` returns false and leaves the caller's error slot untouched; a `next` that yields or completes (`yield break;`, falling off the end) clears it to the default value, and `destroy()` has no error slot. A consumer must handle the error: `foreach` and a manual `next` without `catch` need an enclosing `try`/`catch` or a `thrown` parameter. | 23-1-23, 23-1-24 |
 | phase 7 | A throw in a generator without a thrown slot is one diagnostic per generator at its name, not one per `throw` (the bootstrap). | 23-1-38 (approved 2026-11-02) |
 | phase 7 | The thrown slot of an `iter(T, thrown E)` value (and of any callable type) is a parameter of the callable, not a result: a call through the value supplies it from a `catch` argument or by propagation. In a nominal iterator contract it sits right after the current slot (`Name(&current, <thrown>, params...)`). | 14-1-18 (callable), 23-1-24 (iterator values); owner to confirm the slot order |
+| phase 8 | A read of a `stackalloc` local after a suspension is reported for every such read, not only the first. A `&local` pass to a manual consumer is a read, not an assignment, and an assignment after the loop's last suspension covers the loop-head read of the next pass. | 23-1-31 |
+| phase 8 | An erased `T` local needs `stackalloc T`: `T value = ...;`, `T value = default;` and `T value;` assigned later all give the explicit-storage diagnostic; the `foreach` target form is `stackalloc T item`. A `T: int` generator keeps ordinary lifted locals. | 23-1-29, 23-1-28 |
+| phase 8 | A `T` instantiated with an optional or array yields through one `void<A>` slot and a passthrough preserves the flag and the length. | 23-1-25 |
 | phase 4 | `Type name = expression finally delete;` for a struct cleans up the variable, not a copy of the initializer (the bootstrap does; beta copied). | 23-1-15 (a plain struct golden may be wanted) |
 
 ## Bootstrap changes since BUG-450 (2026-11-01)
@@ -513,7 +558,7 @@ exhausted-repeat (phase 3), yield in `try` and `catch` and the `finally` rejecti
 
 ## Next step
 
-Phases 1 to 7 are done. Phase 8 (expanded and generic yields) starts
+Phases 1 to 8 are done. Phase 9 (generated calls, availability and close-out) starts
 when the owner says so.
 
 Other leftovers from phase 7, for the owner: an unreachable statement after `yield break;` or `throw` in a generator fails
