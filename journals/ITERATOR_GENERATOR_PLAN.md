@@ -97,8 +97,8 @@ operation, keeps origin mappings, and reuses beta's `goto`, `finally` and `forea
 - A concrete yielded type that expands (array, optional, delegate) distributes over several `current` component
   parameters in the iterator signature (`const char **current, uintptr_t *current_length`; `int *current,
   bool *current_specified`; a delegate's call and context pair), exactly like any other expanded parameter. Only a
-  generic `T* current` is one erased `void<A>` slot (phase 8). Delegates behave like the other concrete yields even
-  though the bootstrap fails on them (BUG-451).
+  generic `T* current` is one erased `void<A>` slot (phase 8). Delegates behave like the other concrete yields (the bootstrap
+  yield-delegate bug, BUG-451, was fixed in d523c09c).
 - Iterator semantics goldens live in group 23 (iterators).
 - Every iterator is destroyed with `delete` or with `next(null)` (an `iter T` value called with null). Destruction must be safe whether or not the iterator has started: the `finally` blocks that run depend on where the iterator last yielded, so a state that never started runs none. Any method with the iter pattern that is blessed as an iter signature gets this guarantee, and the call site cannot know whether cleanup is owed. `foreach` always deletes the iterator when the block exits (normally or early); a manual consumer must delete the state or call the delegate with null (2026-10-31).
 - Confirmed (2026-10-31): goldens 23-1-33 and 23-1-34 stand; the `within` allocator is kept in the generator state; the `foreach`-over-a-state-variable copy question stays open.
@@ -398,7 +398,7 @@ a retained `vtableof(T: I)` field is a durable table pointer. A manual consumer 
 Prerequisite: open ticket 80ee (beta accepts a plain `T value` as an erased `foreach` target; the docs require
 `stackalloc T value`) lands first or in this phase, since generic generators use that form.
 
-Concrete array, optional and delegate yields distribute their `current` components (owner ruling above); a delegate yield has no bootstrap oracle (BUG-451), so its expectation comes from the docs.
+Concrete array, optional and delegate yields distribute their `current` components (owner ruling above); a delegate yield has a bootstrap oracle since BUG-451 was fixed (`dev/tests/StdRun/generator_yield_delegate_runtime.camp`).
 
 Goldens: 23-1-25, 28, 30 (O), 23-1-29 (E); expand 23-1-31 with the manual-consumer case, which fits its purpose.
 
@@ -430,19 +430,39 @@ cases; every output and every diagnostic position equals the bootstrap (the mess
   that dominates the loop end makes the loop-head read valid. Passing `&current` to a manual consumer is not an
   assignment, which is why 23-1-31's `manualNotReassigned` reports both the pass and the yield.
 
-Not done, for the owner:
+Owner decisions (2026-11-02) on the phase 8 gaps, all done in a local commit (not pushed) except where noted:
 
-- A generator that yields a delegate (`delegate T current`, `&delegateLocal`, `out delegate`) still fails in lowering;
-  the delegate part of 23-1-25 is not covered, and the bootstrap has no oracle (BUG-451).
-- Beta rejects `stackalloc T` for `T: int` (the docs require it, semantics 06) with a semantic-phase diagnostic; the
-  bootstrap accepts it. No golden holds it because that diagnostic stops the lowering-phase one in 23-1-29.
-- Beta reports an erased local only when the generator is instantiated, the bootstrap at the declaration. An `auto` local
-  in any generator is a different bootstrap diagnostic ("must have an explicit type") that beta does not give, so `auto` is
-  not in 23-1-29.
-- Beta accepts `.next(&x)` on an `iter T` in a generic body, which the bootstrap rejects, and a call with a `delegate T`
-  parameter fails to resolve silently where the bootstrap reports a diagnostic.
-- General bug found on the way: `sum += shortValue` does not sign-extend the short (23-1-28 writes `sum = sum + s`).
-- A `yield break;` in a generic and in an expanded-yield generator has no golden yet.
+1. *Delegate yield* (done). The bootstrap fixed BUG-451 in d523c09c; beta failed in lowering with an unlocated error.
+   Three causes: (a) `&c` of a delegate local went through the generic companion path (`scalarFieldHasCompanion` now
+   covers a plain context callable); (b) `scalarInlineLeaf` read the leaves of a callable local that nothing had
+   assigned (the hidden `foreach` current) without preparing its two-field storage; (c) `stackalloc void<delegate> c =
+   default;` read the fields of a null carrier, so the declaration now zeroes the storage. 23-1-25 gained `calls`,
+   `bound`, a manual `next(&delegateLocal)` and a generic `each` and `passthrough` over `delegate int(int)`. Still open
+   (not iterator specific, bootstrap accepts or rejects at the argument): `int?* p = null;`, `int[]* p = null;` and
+   `delegate int()* p = null;` fail unlocated in beta (`= default` works; probes `p8b/y1`..`y3`, `w1`, `x4`); a manual
+   `next(&c)` on a generic state, or a generic call, whose pointer argument is a distributive `int?*` or `delegate*` where
+   the parameter is `void<A>*` is rejected by the bootstrap at the argument and by beta at the call or unlocated (`m1`,
+   `k1`, `k2`).
+2. *`stackalloc T` for `T: int`* (nothing to do). Both compilers already reject it, in the same phase and at the same
+   position; 04-2-17 (`representation<T: int>() { stackalloc T x = default; }`) holds it. The bootstrap reports it only
+   when no earlier-phase error exists, so it cannot share a file with the erased-local errors of 23-1-29.
+3. *Erased locals reported at the declaration* (done). `bindSemanticLocal` reports `ERASED_LOCAL_REQUIRES_STACKALLOC` for
+   an exact erased `T` local without `stackalloc` in every generic body, instantiated or not (a plain generic function
+   too, 13-1-45). The service records it as a deferred body error: later phases still run, so 13-1-08 and 13-1-45 keep
+   their `MISSING_SIZE_CAPABILITY` errors (the diagnostic set drops the duplicate the lowering phase raises), and the
+   build fails after lowering. 23-1-29 no longer instantiates its generators.
+4. *`auto` locals in generators* (owner ruling; beta already conforms). Allowed unless the inferred type needs `stackalloc
+   T`; then the erased-local error at the `auto` token (3,2 in `p8b/u2`). The bootstrap rejects every `auto` local in a
+   generator ("must have an explicit type", `u1`..`u3`): pending BUG-465 in `tmp/p82/s23/PENDING_BOOTSTRAP_BUGS.md`. The
+   golden cases wait for that fix.
+5. *Call resolution* (done). A function, delegate, once, async or iterator value, or a nominal contract over one, has no
+   members other than `.call`, `.context`, `.value`, `.specified`, its own declared members and receiver extensions, so
+   `values.next(&current)` is `SEMANTIC_UNRESOLVED_NAME` at the member (`bodyCallableValueLacksMember`; 23-1-27). A
+   scalar argument to a pointer or callable parameter fixed by explicit type arguments is reported at the argument
+   (13-1-58).
+6. *`sum += shortValue` does not sign-extend* (tix f226). 23-1-28 keeps `sum = sum + s` until it is fixed.
+7. *`yield break;` in generic and expanded-yield generators* (done). 23-1-08 was extended (the ID offered, 23-1-32, was
+   taken) with a generic, an optional and a delegate generator.
 
 ### Phase 9: Generated calls, availability and close-out
 
@@ -558,8 +578,8 @@ exhausted-repeat (phase 3), yield in `try` and `catch` and the `finally` rejecti
 
 ## Next step
 
-Phases 1 to 8 are done. Phase 9 (generated calls, availability and close-out) starts
-when the owner says so.
+Phases 1 to 8 are done. The owner decisions on the phase 8 gaps (2026-11-02) are done. Phase 9 (generated calls,
+availability and close-out) starts when the owner says so.
 
 Other leftovers from phase 7, for the owner: an unreachable statement after `yield break;` or `throw` in a generator fails
 without a location (existing; the goldens avoid it); a manual `state.next(...)` with an uncaught thrown error reports at the
