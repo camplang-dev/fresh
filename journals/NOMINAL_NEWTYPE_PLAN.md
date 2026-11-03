@@ -115,7 +115,8 @@ Done: 28 declarations re-spelled (compiler 2, wstn 25, wir spec doc 1); casts or
 bootstrap now requires explicit acquisition (`camp_wir_execution.camp`, `camp_cli_compile.camp`, the two testsuite
 log captures, one wstn runtime test). Left for phase 1 because beta's own binder still reads them: the source string in
 `camp_metadata_erased_projection_tests.camp`, std-lib streams (phase 4), the goldens. Bootstrap bug: a namespace-qualified
-ascription (`: Wstn::WirLogSink`) does not give the nominal type (recorded in `PENDING_BOOTSTRAP_BUGS.md`). Results:
+ascription (`: Wstn::WirLogSink`) did not give the nominal type (BUG-476, fixed in dev; the two explicit casts in
+`camp_wir_execution.camp` and `camp_cli_compile.camp` were dropped again). Results:
 camp-cli builds; module tests camp-wir 15, camp-service 59, wstn-target 21, wstn-runtime 101 pass; groups 01, 03, 14, 23
 match the pre-change counts (45/49/32/43 passed). wstn-cli, wstn-c99 and wstn-tool do not compile with this bootstrap for
 reasons unrelated to 027 (byte/char comparison, a scoped-lifetime check, long to ulong); not verified against the older bootstrap.

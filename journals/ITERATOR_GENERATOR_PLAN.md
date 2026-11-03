@@ -454,10 +454,10 @@ Owner decisions (2026-11-02) on the phase 8 gaps, all done in a local commit (no
    too, 13-1-45). The service records it as a deferred body error: later phases still run, so 13-1-08 and 13-1-45 keep
    their `MISSING_SIZE_CAPABILITY` errors (the diagnostic set drops the duplicate the lowering phase raises), and the
    build fails after lowering. 23-1-29 no longer instantiates its generators.
-4. *`auto` locals in generators* (owner ruling; beta already conforms). Allowed unless the inferred type needs `stackalloc
-   T`; then the erased-local error at the `auto` token (3,2 in `p8b/u2`). The bootstrap rejects every `auto` local in a
-   generator ("must have an explicit type", `u1`..`u3`): BUG-472 (filed 2026-11-03; the pending placeholder was called BUG-465). The
-   golden cases wait for that fix.
+4. *`auto` locals in generators* (done; BUG-472 fixed in dev). Allowed unless the inferred type needs `stackalloc
+   T`; then the erased-local error at the `auto` token (3,2). 23-1-29 holds the accepted `auto` of a fixed type. The
+   erased `auto` error has no golden: the bootstrap reports it in a later phase, so it disappears when the file has
+   any other erased-local error (probe `p83/auto/e3`), as for item 2.
 5. *Call resolution* (done). A function, delegate, once, async or iterator value, or a nominal wrapper over one, has no
    members other than `.call`, `.context`, `.value`, `.specified`, its own declared members and receiver extensions, so
    `values.next(&current)` is `SEMANTIC_UNRESOLVED_NAME` at the member (`bodyCallableValueLacksMember`; 23-1-27). A
