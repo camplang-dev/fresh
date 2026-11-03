@@ -176,7 +176,7 @@ Original scope:
 - Rewrite goldens 23-1-26/27. Check the pending bootstrap bug list for the delegate factory defect.
 - Exit: group 23 passes.
 
-### Phase 3: nominal, target-directed conversions
+### Phase 3: nominal, target-directed conversions — DONE 2026-11-03
 - Add the unwrap step at fixed destinations only: locals, fields, assignments, arguments, returns,
   conditional arms, array elements. Exclusions: another newtype, pointers, arrays, `out`, optionals.
 - Explicit casts: integer-backed in both directions with the literal range check; pointer-backed keep
@@ -188,6 +188,15 @@ Original scope:
   fail on mixed arguments in either order; fixed targets allow conversion. `default` either side of
   `==`/`!=`.
 - Exit: groups 03, 04, 10, 13, 14, 19 pass; affected goldens updated (03-3-08, 14-1-22).
+- Result: `classifySemanticDestinationConversion` (camp_conversion.camp) adds the value-newtype unwrap and is
+  used only at fixed destinations (copy checks, executable ConvertValue for non-casts, assignment and setter
+  metadata, overload applicability, array-literal elements); `classifySemanticConversion` stays context-free
+  for inference. New `SEMANTIC_INVALID_NEWTYPE_CAST`; casts check the literal range, reject newtype to another
+  newtype, pointer-backed newtype to an integer and a delegate newtype to or from `fn*`. A representation
+  extension is no member of a value newtype, and a common-type failure names the non-nominal operand.
+  Goldens: 03-3-07 and 03-3-08 rewritten from the bootstrap matrix, 14-1-22 renamed ...ExplicitSource,
+  14-1-29/33/37 cast their raw sources. All 22 golden groups and the six compiler module test suites pass.
+  Left: lambda operands of a cast (lambdas are not implemented in beta; m3 probe lines 22 and 27).
 
 ### Phase 4: standard library and packages
 - Apply the bootstrap's `lib/std` delta (std_stream, std_console, std_file, std_list, std tests) to
