@@ -2,22 +2,135 @@ requires (TEST_MODULE);
 
 namespace Std;
 
-@test
-void listCharWriterComposesTextNumbersAndRawBuffers(within Allocator* allocator, thrown Assertion* assertion)
+// Caller-owned endpoint state. The operation delegates below borrow it through
+// their context, so none of these fixtures allocates.
+struct ChunkedBytes
 {
-	auto chars = new List<char>() finally delete;
+	const byte[] data;
+	nuint position;
+	nuint chunk;
+	nuint calls;
+}
+
+struct ChunkedChars
+{
+	const char[] data;
+	nuint position;
+	nuint chunk;
+}
+
+// Accepts at most `chunk` elements per call. `failAfter` makes the call that would
+// pass that many accepted elements report BROKEN_PIPE after accepting the rest.
+struct ChunkedSink
+{
+	char[] storage;
+	nuint used;
+	nuint chunk;
+	nuint calls;
+	nuint failAfter;
+	nuint overReport;
+}
+
+nuint ChunkedBytes_read(void* context, byte* buffer, nuint length, thrown IoError error)
+{
+	ChunkedBytes* source = (ChunkedBytes*)context;
+	source.calls++;
+	nuint count = min(min(length, source.chunk), source.data.length - source.position);
+	for (nuint i = 0; i < count; i++)
+		buffer[i] = source.data[source.position + i];
+	source.position += count;
+	return count;
+}
+
+nuint ChunkedChars_read(void* context, char* buffer, nuint length, thrown IoError error)
+{
+	ChunkedChars* source = (ChunkedChars*)context;
+	nuint count = min(min(length, source.chunk), source.data.length - source.position);
+	for (nuint i = 0; i < count; i++)
+		buffer[i] = source.data[source.position + i];
+	source.position += count;
+	return count;
+}
+
+nuint ChunkedSink_write(void* context, const char* buffer, nuint length, thrown IoError error)
+{
+	ChunkedSink* sink = (ChunkedSink*)context;
+	sink.calls++;
+	nuint count = min(length, sink.chunk);
+	if (sink.failAfter != 0 && sink.used + count >= sink.failAfter)
+	{
+		count = sink.failAfter - sink.used;
+		for (nuint i = 0; i < count; i++)
+			sink.storage[sink.used + i] = buffer[i];
+		sink.used += count;
+		throw BROKEN_PIPE;
+	}
+	for (nuint i = 0; i < count; i++)
+		sink.storage[sink.used + i] = buffer[i];
+	sink.used += count;
+	return count + sink.overReport;
+}
+
+// The two-step copy from the stream contract: one fixed caller buffer, both
+// endpoints borrowed, nothing allocated.
+void copyChars(CharReader reader, CharWriter writer, thrown IoError error)
+{
+	fixed char[4] storage;
+	while (true)
+	{
+		nuint count = reader(storage[..], catch error);
+		if (error != default || count == 0)
+			break;
+		writer.writeAll(storage[..count], catch error);
+		if (error != default)
+			break;
+	}
+}
+
+nuint allocationCalls = 0;
+
+escaped void* countingAlloc(Allocator* allocator, nuint size)
+{
+	allocationCalls++;
+	return malloc(size);
+}
+
+escaped void* countingRealloc(Allocator* allocator, void* ptr, nuint newSize)
+{
+	allocationCalls++;
+	return realloc(ptr, newSize);
+}
+
+void countingFree(Allocator* allocator, void* ptr)
+{
+	free(ptr);
+}
+
+Allocator CountingAllocatorStorage =
+{
+	.alloc = countingAlloc,
+	.realloc = countingRealloc,
+	.free = countingFree
+};
+
+@test
+void listCharWriterComposesTextNumbersAndRawBuffers(within escaped Allocator* allocator, thrown Assertion* assertion)
+{
+	auto chars = within (allocator) new List<char>() finally delete;
 	CharWriter writer = chars.CharWriter;
 	writer.writeCharArray("abc");
 	assert(chars.Length == 3 && chars.Item[0] == 'a' && chars.Item[1] == 'b' && chars.Item[2] == 'c', "List<char> CharWriter should append char arrays");
 	writer.writeChar('d');
 	assert(chars.Length == 4 && chars.Item[3] == 'd', "List<char> CharWriter should append single chars");
 	char[] more = ['e', 'f', 'g'];
-	nuint written = 0;
-	assert(writer(&written, more.elements, more.length), "List<char> CharWriter callable should accept raw buffers");
-	assert(written == 3, "List<char> CharWriter callable should report written length");
-	assert(chars.Length == 7 && chars.Item[4] == 'e' && chars.Item[6] == 'g', "List<char> CharWriter callable should append raw buffers");
+	IoError error = default;
+	nuint written = writer(more, catch error);
+	assert(error == default, "List<char> CharWriter operation should not report an error");
+	assert(written == 3, "List<char> CharWriter operation should report the appended length");
+	assert(chars.Length == 7 && chars.Item[4] == 'e' && chars.Item[6] == 'g', "List<char> CharWriter operation should append raw buffers");
+	assert(writer(more[..0], catch error) == 0 && chars.Length == 7, "An empty buffer should return zero without appending");
 
-	auto output = new List<char>() finally delete;
+	auto output = within (allocator) new List<char>() finally delete;
 	auto streamWriter = output.CharWriter;
 	streamWriter.write("The answer is: ");
 	streamWriter.write(42);
@@ -26,4 +139,154 @@ void listCharWriterComposesTextNumbersAndRawBuffers(within Allocator* allocator,
 	assert(output.Length == 44, "CharWriter helpers should produce the expected number of characters");
 	assert(output.Item[0] == 'T' && output.Item[15] == '4' && output.Item[16] == '2' && output.Item[17] == '\n', "CharWriter helpers should compose text, numbers, and explicit newlines");
 	assert(output.Item[18] == 'B' && output.Item[42] == '?' && output.Item[43] == '\n', "CharWriter writeLine should append the final newline");
+}
+
+@test
+void readerReportsPartialCountsAndZeroOnlyAtEndOfInput(thrown Assertion* assertion)
+{
+	byte[] data = [1, 0, 3, 0, 5];
+	ChunkedBytes source = { data, 0, 2, 0 };
+	ByteReader reader = { ChunkedBytes_read, &source };
+	IoError error = default;
+
+	byte[] large = [9, 9, 9, 9];
+	assert(reader(large, catch error) == 2 && error == default, "A read may return less than the buffer length");
+	assert(large[0] == 1 && large[1] == 0 && large[2] == 9, "A partial read should fill only the reported prefix");
+
+	byte[] small = [9, 9, 9];
+	assert(reader(small[..1], catch error) == 1 && small[0] == 3 && small[1] == 9, "A read should never exceed the buffer it was given");
+	assert(reader(small, catch error) == 2 && small[0] == 0 && small[1] == 5, "Embedded zero bytes are data, not end of input");
+	assert(reader(small, catch error) == 0 && error == default, "A nonempty read that returns zero is end of input");
+	assert(reader(small, catch error) == 0, "End of input should stay reached");
+
+	nuint callsBefore = source.calls;
+	assert(reader(small[..0], catch error) == 0 && error == default, "An empty buffer should return zero");
+	assert(source.position == 5 && source.calls == callsBefore + 1, "An empty read should not consume input");
+}
+
+@test
+void tryReadCharTellsEndOfInputFromNulCharacter(thrown Assertion* assertion)
+{
+	char[] data = ['a', '\0', 'b'];
+	ChunkedChars source = { data, 0, 1 };
+	CharReader reader = { ChunkedChars_read, &source };
+	IoError error = default;
+	char value = 'x';
+
+	assert(reader.tryReadChar(out value, catch error) && value == 'a' && error == default, "tryReadChar should read a character");
+	assert(reader.tryReadChar(out value, catch error) && value == '\0' && error == default, "A NUL character in the stream is data");
+	assert(reader.tryReadChar(out value, catch error) && value == 'b', "tryReadChar should continue after a NUL character");
+	value = 'x';
+	assert(!reader.tryReadChar(out value, catch error) && value == '\0' && error == default, "tryReadChar should return false at end of input");
+	assert(reader.readChar(catch error) == '\0' && error == default, "readChar should report end of input as NUL");
+}
+
+@test
+void writeAllLoopsOverPartialWritesAndRejectsNoProgress(thrown Assertion* assertion)
+{
+	fixed char[64] storage = default;
+	ChunkedSink sink = { storage, 0, 3, 0, 0, 0 };
+	CharWriter writer = { ChunkedSink_write, &sink };
+	IoError error = default;
+
+	writer.writeAll("hello world", catch error);
+	assert(error == default && sink.used == 11 && sink.calls == 4, "writeAll should write the remaining suffix until everything is out");
+	assert(storage[..sink.used].compareTo("hello world") == 0, "writeAll should preserve exact output");
+
+	nuint callsBefore = sink.calls;
+	writer.writeAll("", catch error);
+	assert(error == default && sink.calls == callsBefore, "writeAll of an empty buffer should not call the writer");
+
+	sink.chunk = 0;
+	writer.writeAll("more", catch error);
+	assert(error == IoError.IO && sink.used == 11, "A nonempty write with no progress should be an IO error");
+	error = default;
+
+	sink.chunk = 3;
+	sink.overReport = 5;
+	writer.writeAll("more", catch error);
+	assert(error == IoError.IO, "A reported count beyond the buffer length should be an IO error");
+}
+
+@test
+void writeAllStopsAtWriterErrorAndKeepsEarlierOutput(thrown Assertion* assertion)
+{
+	fixed char[64] storage = default;
+	ChunkedSink sink = { storage, 0, 3, 0, 5, 0 };
+	CharWriter writer = { ChunkedSink_write, &sink };
+	IoError error = default;
+
+	writer.writeAll("abcdefghij", catch error);
+	assert(error == IoError.BROKEN_PIPE, "writeAll should report the writer error");
+	assert(sink.used == 5 && storage[..sink.used].compareTo("abcde") == 0, "Earlier output should not be rolled back");
+	assert(sink.calls == 2, "writeAll should stop calling the writer after an error");
+}
+
+@test
+void copyUsesFixedBuffersWithoutAllocatingOrOwningEndpoints(thrown Assertion* assertion)
+{
+	char[] data = ['t', 'h', 'e', ' ', 'q', 'u', 'i', 'c', 'k', ' ', 'f', 'o', 'x'];
+	ChunkedChars source = { data, 0, 3 };
+	fixed char[64] storage = default;
+	ChunkedSink sink = { storage, 0, 2, 0, 0, 0 };
+	CharReader reader = { ChunkedChars_read, &source };
+	CharWriter writer = { ChunkedSink_write, &sink };
+	IoError error = default;
+	Allocator* counting = &CountingAllocatorStorage;
+
+	allocationCalls = 0;
+	within (counting)
+		copyChars(reader, writer, catch error);
+	assert(error == default, "copy should complete without error");
+	assert(allocationCalls == 0, "Copying between endpoints should not allocate");
+	assert(sink.used == 13 && storage[..sink.used].compareTo("the quick fox") == 0, "copy should preserve exact output across different buffer sizes");
+
+	fixed char[1] extra = default;
+	assert(reader(extra, catch error) == 0 && error == default, "Completing a copy should leave the borrowed reader at end of input");
+	writer.writeAll("!", catch error);
+	assert(error == default && sink.used == 14, "Completing a copy should leave the borrowed writer usable");
+}
+
+@test
+void endpointBindingDoesNotAllocateAndFilesStayOpenForTheirOwner(within escaped Allocator* allocator, thrown Assertion* assertion)
+{
+	IoError error = default;
+	string path = "tmp/camp-stdlib-stream-endpoints.bin";
+	Allocator* counting = &CountingAllocatorStorage;
+	auto chars = within (allocator) new List<char>() finally delete;
+
+	allocationCalls = 0;
+	within (counting)
+	{
+		CharWriter listWriter = chars.CharWriter;
+		CharWriter output = Console.Writer;
+		CharWriter diagnostics = Console.Error;
+		CharReader input = Console.Reader;
+		assert(listWriter.call != default && output.call != default && diagnostics.call != default && input.call != default, "Endpoints should bind to working operations");
+	}
+	assert(allocationCalls == 0, "Binding existing endpoints should not allocate");
+
+	FileHandle file = FileHandle.open(path, FileAccess.WRITE, FileMode.CREATE_OR_TRUNCATE, default, catch error);
+	assert(error == default, "A file should open for writing");
+	ByteWriter writer = file.ByteWriter;
+	byte[] payload = [10, 0, 20, 0, 30];
+	within (counting)
+		writer.writeAll(payload, catch error);
+	assert(error == default && allocationCalls == 0, "Writing through a file endpoint should not allocate");
+	assert(writer(payload[..0], catch error) == 0 && error == default, "An empty write should return zero");
+	file.close();
+
+	file = FileHandle.open(path, FileAccess.READ, FileMode.OPEN_EXISTING, default, catch error);
+	assert(error == default, "A file should open for reading");
+	ByteReader reader = file.ByteReader;
+	byte[] chunk = [9, 9];
+	assert(reader(chunk, catch error) == 2 && chunk[0] == 10 && chunk[1] == 0, "A file endpoint should fill the supplied buffer");
+	byte[] rest = [9, 9, 9, 9, 9, 9];
+	assert(reader(rest, catch error) == 3 && rest[0] == 20 && rest[1] == 0 && rest[2] == 30, "A file read should return what remains, including zero bytes");
+	assert(reader(rest, catch error) == 0 && error == default, "A nonempty file read at the end should return zero");
+	assert(reader(rest[..0], catch error) == 0, "An empty read should return zero");
+	assert(file.getPosition(catch error) == 5 && error == default, "Using the endpoint should not close or reposition the handle beyond reads");
+	file.close();
+	FileSystem.deleteFile(path, catch error);
+	assert(error == default, "The test file should be removed");
 }

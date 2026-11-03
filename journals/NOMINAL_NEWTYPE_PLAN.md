@@ -198,13 +198,21 @@ Original scope:
   14-1-29/33/37 cast their raw sources. All 22 golden groups and the six compiler module test suites pass.
   Left: lambda operands of a cast (lambdas are not implemented in beta; m3 probe lines 22 and 27).
 
-### Phase 4: standard library and packages
+### Phase 4: standard library and packages — DONE 2026-11-03
 - Apply the bootstrap's `lib/std` delta (std_stream, std_console, std_file, std_list, std tests) to
   `projects/std-lib` as a patch; resolve the snapshot differences by hand.
 - Diff the whole public std surface against `dev/lib/std` and reconcile it exactly (owner decision 2).
 - Adapt ext-json, ext-argparser (callbacks, retained writers), and check ext-ansiterm output.
   Update std-lib `std_stream_tests` and package tests; keep write failures from truncating silently.
 - Exit: std-lib, ext-json, ext-argparser test projects pass (macOS, targeted).
+- Result: `projects/std-lib/src` was already byte-identical to `dev/lib/std/src` (phase 1), so the public surface
+  matches exactly. `tests/` is now the bootstrap's 20 test files, each behind beta's `requires (TEST_MODULE);`
+  header (the old copies predated `within escaped` allocators, `tryGetItem`/`take`, `compareTo`, the 027 stream tests);
+  `campc test std-lib.campbuild` with the bootstrap: 29 passed. ext-json 7, ext-argparser 8 and ext-ansiterm 5 tests pass
+  unchanged against it (they only use `CharWriter` through `write`). Left: beta's ext packages are older branches of the
+  `packages` repo (`Ext::Json` namespace, JsonWriter error reporting, argparser partial-writer coverage, ansiterm edits
+  in its working tree), not synced; beta's own CLI has no `test` mode, and the beta CLI cannot build the std-lib project
+  by itself (the golden suite and beta sources use the bootstrap's lib/std), so the std tests run on the bootstrap only.
 
 ### Phase 5: golden coverage, docs and close-out
 - Walk the bootstrap's `nominal_newtype_conversions_invalid`, `nominal_newtype_inference_invalid`,
