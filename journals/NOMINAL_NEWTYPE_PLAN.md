@@ -162,11 +162,11 @@ factory with a thrown input and `catch` set the wrong slot before). 23-1-26 is r
 test (the bootstrap's own `nominal_iterator_factories` shape, split into small functions; output equals the bootstrap); 23-1-27
 keeps its cases minus "a contract is not enumerated". Results: group 23 43/43; groups 11, 12, 13, 14, 15, 17, 05 and module tests
 camp-semantics/lowering/expansion pass.
-Found, not fixed (beta): (1) a local that shares a function's name is not the callee of `name(...)` (semantic call validation
+Found, not fixed (beta): (1) a local that shares a function's name is not the callee of `name(...)` (tix c43f; semantic call validation
 and lowering pick the function; `iter int gen = gen(1); gen(&cur);` works in the bootstrap). (2) A function with more than 255
 registers reports "semantic analysis failed" without a message when the cause is the cap (seen in `main` of a long probe).
 Found, bootstrap: a call through a `delegate int[](int, thrown Err)` with `catch e` leaves `e` unset (the `fn` form sets it);
-probe `tmp/p83/ph2/d1.camp`, not filed.
+probe `tmp/p83/ph2/d1.camp`, filed as BUG-481.
 Original scope:
 - Remove `semanticBindIteratorContract`, `recordIteratorNewtype`, `iteratorNewtypeYield`; bind
   `newtype N: iter T` / `iter(T, thrown E)` as a nominal wrapper of the ITERATOR type.
