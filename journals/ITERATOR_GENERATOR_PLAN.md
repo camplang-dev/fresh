@@ -456,7 +456,7 @@ Owner decisions (2026-11-02) on the phase 8 gaps, all done in a local commit (no
    build fails after lowering. 23-1-29 no longer instantiates its generators.
 4. *`auto` locals in generators* (owner ruling; beta already conforms). Allowed unless the inferred type needs `stackalloc
    T`; then the erased-local error at the `auto` token (3,2 in `p8b/u2`). The bootstrap rejects every `auto` local in a
-   generator ("must have an explicit type", `u1`..`u3`): pending BUG-465 in `tmp/p82/s23/PENDING_BOOTSTRAP_BUGS.md`. The
+   generator ("must have an explicit type", `u1`..`u3`): BUG-472 (filed 2026-11-03; the pending placeholder was called BUG-465). The
    golden cases wait for that fix.
 5. *Call resolution* (done). A function, delegate, once, async or iterator value, or a nominal wrapper over one, has no
    members other than `.call`, `.context`, `.value`, `.specified`, its own declared members and receiver extensions, so
