@@ -214,7 +214,7 @@ Original scope:
   in its working tree), not synced; beta's own CLI has no `test` mode, and the beta CLI cannot build the std-lib project
   by itself (the golden suite and beta sources use the bootstrap's lib/std), so the std tests run on the bootstrap only.
 
-### Phase 5: golden coverage, docs and close-out
+### Phase 5: golden coverage, docs and close-out — DONE 2026-11-03 (one golden question open)
 - Walk the bootstrap's `nominal_newtype_conversions_invalid`, `nominal_newtype_inference_invalid`,
   `callable_newtype_acquisition_invalid`, StdRun `nominal_newtype_conversions`,
   `nominal_iterator_factories` and the std stream tests against the existing goldens. Fold each case
@@ -224,6 +224,18 @@ Original scope:
 - Update `CHECKLIST.md`, `docs/metadata/camp-metadata-v1.md` if the schema changes, this plan, and
   the memory entries.
 - Run affected groups, module tests (`modtests.sh`) and `validate.sh`.
+- Result: the bootstrap's `nominal_newtype_conversions_invalid` was already 03-3-08 (phase 3); its
+  `nominal_newtype_inference_invalid` matrix is now folded into 03-3-08 (same lines as the bootstrap, GroupId stands
+  in for ProductId) and `callable_newtype_acquisition_invalid` rewrote 14-1-16 (retiring its two-newtype crossing, which
+  the matrix covers). The StdRun `nominal_newtype_conversions` runs on beta apart from its lambda rows and the known
+  `{ id, id, default }` delegate-field crash, so its callable rows (bound method, `void*` context, `fn*` round trip) were
+  added to 14-1-22 and the value rows were already 03-3-07; `nominal_iterator_factories` is 23-1-26 (the bootstrap file
+  runs on beta except where its `auto repeated` local hides the generator `repeated`, the shadowing bug of tix c43f). Beta now reports
+  the bootstrap's legacy `newtype fn T Name(...)` spelling once per declaration at the `newtype` keyword
+  (`SYNTAX_LEGACY_CALLABLE_NEWTYPE`, one static message instead of the bootstrap's per-declaration rewrite).
+  Same positions as `callable_newtype_legacy_invalid`. No golden covers that diagnostic yet: a parse error blocks
+  semantic rows, so it needs a file of its own (proposed 14-1-38, awaiting approval). All affected groups
+  (01, 03, 14, 23) and the camp-syntax, camp-service and camp-semantics suites pass.
 
 ## 4. Risks
 

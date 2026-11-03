@@ -1511,7 +1511,7 @@ host sink contract (Waystone plan Section 10.6) without exposing Waystone
 types:
 
 ```camp
-export newtype delegate bool ExecutionLogSink(const char[] value);
+export newtype ExecutionLogSink: delegate bool(const char[] value);
 
 export struct ExecutionOptions {
     ExecutionLogSink logSink;
