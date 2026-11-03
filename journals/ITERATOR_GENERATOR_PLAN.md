@@ -47,8 +47,9 @@ is a reference for behavior only; where it differs from the docs, the docs win a
   a callable plus context: `values(&cur)` advances, `values(null)` destroys.
 - **Types:** `iter T`, `iter(T)`, `iter(T, thrown E)`; the docs also write named slots, `iter(int value, thrown E error)`.
   A thrown slot is not a generator parameter (23-1-05 done). A plain function returning `iter T` is not a generator.
-  `newtype iter nuint ByteReader(byte[] buffer)` names an iterator contract **with a parameter list** (language 14,
-  semantics 07), so an iterator protocol call can carry extra parameters.
+  `newtype iter nuint ByteReader(byte[] buffer)` named an iterator contract **with a parameter list** (language 14,
+  semantics 07). **Superseded by proposal 027 (2026-11-03): that form is removed. A nominal iterator is
+  `newtype Name: iter T;`, a factory is `newtype F: fn iter T(params);`; see "Proposal 027 realignment".**
 - **Generics:** a generator over a void-represented `T` gets an implicit `sizeof(T)` state field; explicit capability
   parameters become fields (`_sizeof_T`, `_typenameof_T`, `_vtableof_T_I`), read on every resume (semantics 06). The
   `next(T* current)` slot of a generic iterator is one erased slot, whole `void<A>` storage when instantiated with an
@@ -278,7 +279,7 @@ advances it with `values(&current)` and destroys it with `values(null)` in the `
 `iter(T name)` bind; the five invalid shapes of language doc 14 report one of six codes (`SEMANTIC_ITERATOR_EMPTY`, `_YIELD_MULTIPLE`, `_YIELD_AFTER_THROWN`,
 `_THROWN_BEFORE_YIELD`, `_THROWN_MULTIPLE`, `_SLOT_MODIFIER`) with the bootstrap's message text, located at the offending slot.
 The bootstrap has messages only and no codes, and reports a follow-on second diagnostic for three shapes that beta (one
-failure per type) does not. `newtype iter T Name` and the parameter-bearing `newtype iter T Name(params)` bind
+failure per type) does not. [Superseded by proposal 027, see the realignment section: the next sentence describes the removed protocol.] `newtype iter T Name` and the parameter-bearing `newtype iter T Name(params)` bind
 as the delegate `bool(T* current, params)`, remain iterator contracts that yield `T` (`iteratorNewtypeYield`) and are
 initialized by a receiver-bearing method that ascribes them; `foreach` over a contract is rejected like the bootstrap.
 Lifetimes: a `struct iter` state converted to an iterator value is scoped to the local that holds it (a temporary state is
@@ -357,7 +358,9 @@ descriptor, beside `inParameters` and `outParameters`; part of the type's identi
 callable shape is formed from a declaration (a `thrown` parameter of a function or method used as a value), and for the
 iterator carrier. An `iter(T, thrown E)` value is the delegate `bool(T* current, thrown E)`; a nominal
 `newtype iter(T, thrown E) Name(params)` is `Name(&current, <thrown>, params...)`, the slot right after the current one (the
-bootstrap's order; its C emission drops the slot for a contract with later parameters, which no golden uses). A call through
+bootstrap's order; its C emission drops the slot for a contract with later parameters, which no golden uses). [Superseded by
+proposal 027: parameter-bearing iterator contracts no longer exist, so the question of their slot order is moot. A nominal
+`newtype N: iter(T, thrown E)` keeps the ordinary iterator protocol, the slot right after the current one.] A call through
 a callable value does not write the slot positionally: a `catch` argument fills it, and without one the error goes where a
 direct call sends it (enclosing `try` handler, else the running body's own `thrown` parameter), with the same
 `UNHANDLED_THROWN_ERROR` when neither exists, for `fn` and `delegate` calls and for `foreach` over an `iter(T, thrown E)`
@@ -455,7 +458,7 @@ Owner decisions (2026-11-02) on the phase 8 gaps, all done in a local commit (no
    T`; then the erased-local error at the `auto` token (3,2 in `p8b/u2`). The bootstrap rejects every `auto` local in a
    generator ("must have an explicit type", `u1`..`u3`): pending BUG-465 in `tmp/p82/s23/PENDING_BOOTSTRAP_BUGS.md`. The
    golden cases wait for that fix.
-5. *Call resolution* (done). A function, delegate, once, async or iterator value, or a nominal contract over one, has no
+5. *Call resolution* (done). A function, delegate, once, async or iterator value, or a nominal wrapper over one, has no
    members other than `.call`, `.context`, `.value`, `.specified`, its own declared members and receiver extensions, so
    `values.next(&current)` is `SEMANTIC_UNRESOLVED_NAME` at the member (`bodyCallableValueLacksMember`; 23-1-27). A
    scalar argument to a pointer or callable parameter fixed by explicit type arguments is reported at the argument
@@ -520,8 +523,8 @@ Close-out after the owner's 2026-11-02 answers:
   (`auto`, `foreach` in place), uncommitted in `dev`. The nominal-contract row, the thrown slot order and the nested spelling
   are not written.
 
-Waiting for the owner: `@symbol` on a generator (the bootstrap renames only the factory), the nominal `newtype iter` shape,
-the thrown slot order of a parameter-bearing contract, the nested spelling, the implicit `escaped` in the exported API and
+Waiting for the owner: `@symbol` on a generator (the bootstrap renames only the factory), the nested spelling (the nominal
+`newtype iter` shape and the thrown slot order of a parameter-bearing contract were settled by proposal 027 on 2026-11-03), the implicit `escaped` in the exported API and
 metadata (beta metadata has no `escaped` marker on parameters or receivers at all, so it needs a schema addition, and the
 Api golden kind), an E golden for the unguarded generated-availability rejection (extend 02-1-12 or a new ID), a ticket for the
 256 function-plus-instruction-record cap of a module with `requires`, and the three-platform layout check (not run).
@@ -546,15 +549,38 @@ existing one, or a newly proposed one); phase 9 writes the confirmed ones into `
 | phase 5 | A `class iter` call is an escaped pointer, so its state can be deleted. Its parameters and receiver are implicitly escaped (the state is an `escaped class`), so a scoped argument or receiver is rejected with the ordinary escaped-parameter and escaped-receiver diagnostics, and the same holds in the bootstrap (BUG-456, 457 fixed). A `within` allocator is kept in the state and must be escaped (`SEMANTIC_LIFETIME_HEAP_GENERATOR`); the bootstrap rejects a `within` parameter of a `class iter` at its declaration when the allocator interface is not escaped, so that case has no oracle (the standard library `Allocator` is escaped). | 23-1-14 |
 | phase 5 | `foreach` over a `class iter` pointer destroys and frees the state itself, so the pointer must not be used afterwards. | 23-1-20 |
 | phase 6 | An `iter T` value called with `null` destroys the iterator whether or not it started (a never-started one runs no cleanup), and a finished one is not cleaned twice. | 23-1-18 |
-| phase 6 | A nominal `newtype iter T Name(params)` is called as `Name(&current, params...)`, destroys with `Name(null, params...)`, can only be initialized from a receiver-bearing method that ascribes it, and cannot be enumerated by `foreach` (the bootstrap says the same). **Undecided (owner, 2026-11-02): the owner expected an iter-returning callable, not an advance call with parameters; the std-lib streams and the bootstrap use the advance form, and `newtype fn iter T Name(params)` is the factory form. Not written to the owner docs.** | 23-1-26, 23-1-27 |
+| phase 6 | A nominal `newtype iter T Name(params)` is called as `Name(&current, params...)`, destroys with `Name(null, params...)`, can only be initialized from a receiver-bearing method that ascribes it, and cannot be enumerated by `foreach` (the bootstrap says the same). **Superseded by proposal 027 (2026-11-03): the parameter-bearing advance protocol is removed. `newtype Name: iter T;` wraps an ordinary iterator (no extra advance inputs, `foreach` accepts it, acquired by explicit cast); a factory is `newtype F: fn iter T(params)` or `delegate iter T(params)`, called with its parameters once and returning an iterator. Streams are operation delegates.** | 23-1-26 (rewritten), 23-1-27 |
 | phase 6 | A `struct iter` state converted to an iterator value borrows the state: the value cannot outlive the local (or the activation, for a temporary) that holds it. Not checked by the bootstrap. | none yet (owner to confirm; probes in `tmp/p82/s23/p6/b1.camp`, `b3.camp`) |
 | phase 7 | A finished thrown iterator's `next` returns false and leaves the caller's error slot untouched; a `next` that yields or completes (`yield break;`, falling off the end) clears it to the default value, and `destroy()` has no error slot. A consumer must handle the error: `foreach` and a manual `next` without `catch` need an enclosing `try`/`catch` or a `thrown` parameter. | 23-1-23, 23-1-24 |
 | phase 7 | A throw in a generator without a thrown slot is one diagnostic per generator at its name, not one per `throw` (the bootstrap). | 23-1-38 (approved 2026-11-02) |
-| phase 7 | The thrown slot of an `iter(T, thrown E)` value (and of any callable type) is a parameter of the callable, not a result: a call through the value supplies it from a `catch` argument or by propagation. In a nominal iterator contract it sits right after the current slot (`Name(&current, <thrown>, params...)`). **The slot order of a parameter-bearing contract is undecided (owner, 2026-11-02): the bootstrap ascribes `(current, thrown, params)` but emits the call with the error pointer last, so no such program compiles (pending bug). Only the first sentence is in the owner docs.** | 14-1-18 (callable), 23-1-24 (iterator values) |
+| phase 7 | The thrown slot of an `iter(T, thrown E)` value (and of any callable type) is a parameter of the callable, not a result: a call through the value supplies it from a `catch` argument or by propagation. In a nominal iterator contract it sits right after the current slot (`Name(&current, <thrown>, params...)`). **The nominal-contract sentence is superseded by proposal 027 (2026-11-03): a parameter-bearing iterator contract no longer exists, so its slot order is moot; a factory's thrown input describes construction-time failure and an iterator's thrown slot advance-time failure. Only the first sentence is in the owner docs.** | 14-1-18 (callable), 23-1-24 (iterator values) |
 | phase 8 | A read of a `stackalloc` local after a suspension is reported for every such read, not only the first. A `&local` pass to a manual consumer is a read, not an assignment, and an assignment after the loop's last suspension covers the loop-head read of the next pass. | 23-1-31 |
 | phase 8 | An erased `T` local needs `stackalloc T`: `T value = ...;`, `T value = default;` and `T value;` assigned later all give the explicit-storage diagnostic; the `foreach` target form is `stackalloc T item`. A `T: int` generator keeps ordinary lifted locals. | 23-1-29, 23-1-28 |
 | phase 8 | A `T` instantiated with an optional or array yields through one `void<A>` slot and a passthrough preserves the flag and the length. | 23-1-25 |
 | phase 4 | `Type name = expression finally delete;` for a struct cleans up the variable, not a copy of the initializer (the bootstrap does; beta copied). | 23-1-15 (a plain struct golden may be wanted) |
+
+## Proposal 027 realignment (2026-11-03)
+
+The bootstrap (DEV-022, commits bcc4fe1b, 3bd0208d, 7443b926, 04d9f00b) changed callable newtype syntax and the
+conversion rules; the full plan is `NOMINAL_NEWTYPE_PLAN.md`. What it means for group 23:
+
+- *Removed.* `newtype iter T Name(params)`: no per-advance inputs, no `Name(&current, params...)` call, no slot-order question,
+  no ascription of a receiver-bearing method to an iterator contract. Beta's `semanticBindIteratorContract`,
+  `recordIteratorNewtype` and `iteratorNewtypeYield` go away.
+- *New.* `newtype Name: iter T;` and `newtype Name: iter(T, thrown E);` wrap an ordinary iterator type and add only nominal
+  identity. `foreach` accepts a named iterator. Factories are `newtype F: fn iter T(params);` and `delegate iter T(params)`,
+  whose inputs are supplied once; `iter T(args)` is not a factory shorthand. Factory and returned-iterator contexts stay
+  distinct. A generator call still gives its concrete state (`auto` is the state); the state converts to the iterator value,
+  and an explicit cast to a nominal iterator adds the identity (acquisition is always a cast).
+- *Goldens.* 23-1-26 (`iteratorNominalContract`) is rewritten in place as the nominal iterator and explicit factory test; its
+  parameter-bearing `Sink` half is retired (streams are operation delegates, tested with the std-lib). 23-1-27 loses the
+  "a nominal contract is not enumerated" case and keeps the raw-function and member-resolution cases (`named.next(...)` is
+  still unresolved). 23-1-24 and the other thrown goldens use no nominal declaration and are unaffected. No new group 23 ID
+  unless a case has no home (owner rule, 2026-11-03: rewrite or retire, no leftovers of the old syntax).
+- *Docs.* The nominal-contract and thrown-slot-order entries above are superseded, not to be written to the owner docs.
+  `@symbol` on a generator and the nested state spelling stay undecided.
+- *Order.* Phase 2 of the newtype plan (nominal iterators and factories) does the group 23 work after the build is restored
+  (phase 0) and the declarations are re-spelled (phase 1).
 
 ## Bootstrap changes since BUG-450 (2026-11-01)
 

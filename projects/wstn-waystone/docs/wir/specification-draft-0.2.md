@@ -2618,7 +2618,7 @@ behavior.
 ### 31.3.5 Host sink contract
 
 ```camp
-public newtype delegate bool WirLogSink(const char[] value);
+public newtype WirLogSink: delegate bool(const char[] value);
 
 public struct WirRuntimeHost
 {
