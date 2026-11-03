@@ -128,7 +128,19 @@ Original scope:
 - Exit: beta builds; a smoke golden group (01, 03) matches the pre-change results except for the
   known legacy-syntax goldens.
 
-### Phase 1: new declaration syntax in beta
+### Phase 1: new declaration syntax in beta — DONE 2026-11-03
+Done: the parser no longer takes the kind-first form or a declaration-level parameter list for `newtype`; the binder binds a
+callable or iterator newtype's underlying type node directly (parameters live in the node), the ascription overload-shape
+check reads that node's list, and `semanticBindIteratorContract` is gone. 35 goldens and the metadata test string re-spelled
+(`respell.py` mis-converted two `fn constof(source) byte*` results; fixed by hand); 06-1-21's column moved to the callable
+node (20,25)-(20,34), as in the bootstrap. beta's std-lib sources were made identical to the bootstrap's `lib/std/src` (13 files,
+which also brought the 027 stream delegates), because the golden suite links them. Results: groups 01, 03, 04, 05, 06, 08, 11,
+12, 13, 14, 15, 17, 18, 19, 20, 24 and module tests camp-metadata/syntax/semantics pass; 23 passes except 23-1-26 and 23-1-27 (phase 2: they
+still declare `newtype iter`). Left: `iteratorNewtypeYield` (now always none) and `recordIteratorNewtype`, std-lib tests (phase 4).
+Found: named arguments through a callable newtype (`f(b: 4, a: 3)` for `Adder: delegate int(int a, int b)`) are accepted by the
+bootstrap and rejected by beta ("names a parameter that the callee does not declare"); beta only names parameters from a written
+callable type, not from the newtype's declaration. Not verified whether the legacy spelling worked; to be decided with phase 3.
+Original scope:
 - Parser: drop the kind-first path for newtypes; confirm `newtype Name<T: ...>: fn _cdecl R(...)
   _near;` (and iter, once, delegate, async forms) parse.
 - Binder: read parameters, defaults, receiver contract, specs from the underlying callable node.
