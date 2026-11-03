@@ -150,7 +150,24 @@ Original scope:
   protocol was used (23-1-26).
 - Exit: all those groups pass with the new spelling and the old conversion rules still in place.
 
-### Phase 2: nominal iterators and factories
+### Phase 2: nominal iterators and factories — DONE 2026-11-03
+Done: `newtype N: iter T` / `iter(T, thrown E)` binds as a wrapper of the ITERATOR type (`semanticNominalIteratorUnderlying`);
+`recordIteratorNewtype`/`iteratorNewtypeYield` are gone. The wrapper has the iterator's yield and call carrier, so it is
+called (`n(&cur)`, `n(null)`) and enumerated by `foreach`. Conversions as the bootstrap: nominal to `iter T` implicit, `iter T`
+or another nominal to a nominal is explicit only, a generator state (struct or class) never converts or casts to a nominal
+(`FORBIDDEN_CAST`), and a state converts implicitly only to a structural `iter`. Generic substitution now descends into
+`iter T` / `iter(T, thrown E)`, so `Repeater<T: int>: fn iter T(T)` constructs. Lowering: a call through a callable value
+whose result has components (array, optional, iterator) now places them before the `thrown` slot, as a direct call does (a
+factory with a thrown input and `catch` set the wrong slot before). 23-1-26 is rewritten as the nominal iterator and factory
+test (the bootstrap's own `nominal_iterator_factories` shape, split into small functions; output equals the bootstrap); 23-1-27
+keeps its cases minus "a contract is not enumerated". Results: group 23 43/43; groups 11, 12, 13, 14, 15, 17, 05 and module tests
+camp-semantics/lowering/expansion pass.
+Found, not fixed (beta): (1) a local that shares a function's name is not the callee of `name(...)` (semantic call validation
+and lowering pick the function; `iter int gen = gen(1); gen(&cur);` works in the bootstrap). (2) A function with more than 255
+registers reports "semantic analysis failed" without a message when the cause is the cap (seen in `main` of a long probe).
+Found, bootstrap: a call through a `delegate int[](int, thrown Err)` with `catch e` leaves `e` unset (the `fn` form sets it);
+probe `tmp/p83/ph2/d1.camp`, not filed.
+Original scope:
 - Remove `semanticBindIteratorContract`, `recordIteratorNewtype`, `iteratorNewtypeYield`; bind
   `newtype N: iter T` / `iter(T, thrown E)` as a nominal wrapper of the ITERATOR type.
 - Foreach, calls, and the generator-state to iterator conversion accept the wrapper; erasure of
