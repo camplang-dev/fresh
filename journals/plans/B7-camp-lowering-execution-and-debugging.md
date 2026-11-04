@@ -628,13 +628,13 @@ Tests:
 
 Completion criteria:
 
-- [ ] Direct generated iterator calls and `foreach` use the same B7.1 symbols
+- [x] Direct generated iterator calls and `foreach` use the same B7.1 symbols
   and return the same ordered values.
-- [ ] Suspension, resumption, completion, early exit, and exceptional paths
+- [x] Suspension, resumption, completion, early exit, and exceptional paths
   preserve state and execute cleanup exactly once.
-- [ ] Visible iterator declarations remain addressable while hidden state fields/
+- [x] Visible iterator declarations remain addressable while hidden state fields/
   frames remain implementation-only with complete origin mappings.
-- [ ] Iterator contexts obey scoped/escaped/generic ownership and allocation
+- [x] Iterator contexts obey scoped/escaped/generic ownership and allocation
   limits without retaining dead activations.
 - [ ] A commit with trailer `Beta-Stage: B7.13` is reachable from `HEAD`.
 

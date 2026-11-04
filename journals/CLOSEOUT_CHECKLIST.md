@@ -76,21 +76,21 @@ unguarded-availability error case extends 02-1-12; one three-platform layout run
 
 ## Block F: tickets that wait on the bootstrap fixes (one rebuild)
 
-- [ ] F1. 4ba8: diagnose `null` to a pointer to an expandable type, with the fixed BUG-483 text and position. Repro
+- [x] F1. 4ba8: diagnose `null` to a pointer to an expandable type, with the fixed BUG-483 text and position. Repro
   `tmp/p85/r8_optptr.camp`; the ticket's three-form repro.
-- [ ] F2. 8f41: `@symbol` on a generator renames the state type and helpers like the fixed BUG-482 does; metadata and
+- [x] F2. 8f41: `@symbol` on a generator renames the state type and helpers like the fixed BUG-482 does; metadata and
   API follow; add the case to an existing group 23 golden (23-2-02 or 23-2-03).
-- [ ] F3. Build, run group 23 and the groups that hold the 4ba8 case; commit; `tix done 4ba8 8f41`.
+- [x] F3. Build, run group 23 and the groups that hold the 4ba8 case; commit; `tix done 4ba8 8f41`.
 - [ ] F4. b71b (256-record cap) stays open: it is a Waystone limit, not part of this close-out. Its note already
   records the group 23 effect (23-2-03 holds one conditioned generator).
 
 ## Block G: verification and B7.13 close-out
 
-- [ ] G1. Module suites camp-syntax, camp-service, camp-semantics (plus any module touched in B to F). Groups 01, 02,
+- [x] G1. Module suites camp-syntax, camp-service, camp-semantics (plus any module touched in B to F). Groups 01, 02,
   03, 14, 23 once more on macOS. Not the whole suite.
 - [ ] G2. One targeted run of group 23 on Windows, then Linux, for the state-layout check (authorized for this step
   only). Record results.
-- [ ] G3. Check the four B7.13 completion criteria in `journals/plans/B7-camp-lowering-execution-and-debugging.md`
+- [x] G3. Check the four B7.13 completion criteria in `journals/plans/B7-camp-lowering-execution-and-debugging.md`
   against the goldens; tick them.
 - [ ] G4. Commit the close-out with the `Beta-Stage: B7.13` trailer (format as in earlier stage commits).
 - [ ] G5. Tick `[ ] B7.13` in `journals/plans/B0-self-hosting-implementation-index.md`.
@@ -130,3 +130,19 @@ unguarded-availability error case extends 02-1-12; one three-platform layout run
   second projection to change.
   Verified by `serviceEscapedAndThrownMetadata` (camp-service) and the metadata, semantics, expansion and symbols suites;
   groups 06, 23 and 24 pass. The Api golden is not written: it waits for the owner (see E2).
+
+## Results, Blocks F and G (2026-11-03)
+
+- F: `null` converting to a pointer to an optional, array or delegate is reported at the literal as
+  SEMANTIC_NULL_EXPANDABLE_POINTER for a declaration, assignment, return and argument, at the bootstrap's positions
+  (4ba8; covered by 04-2-09). A generator's native state type is its effective factory symbol followed by `Iter`, and the
+  helpers extend it (8f41; covered by 23-2-02 at run time and the camp-expansion test `expansionIteratorSymbolOverride`
+  for the names, since no golden kind shows a native name). A native duplicate-symbol diagnostic (the bootstrap reports
+  "Duplicate symbol name" for two `@symbol` declarations that agree) is not implemented in beta, with or without a generator.
+- G1: groups 01, 02, 03, 04, 10, 14, 23 and the camp-syntax, camp-lowering, camp-expansion, camp-metadata, camp-symbols,
+  camp-semantics, camp-service and camp-cli suites pass on macOS. The Block D position change had left
+  `loweringArrayDirectCallModel` expecting the whole call; it now expects the call parentheses.
+- G2: not run. The Windows and WSL bootstraps are v0.13 (04d9f00b and d90806c4); beta's source needs the v0.14 behaviour
+  (the callable newtype conversion of proposal 027, BUG-481..483) and fails to build there. Windows also needs the short
+  `subst` root (`tmp/p87/g23-windows.cmd`) because the semantics archive command line exceeds the Windows limit.
+
