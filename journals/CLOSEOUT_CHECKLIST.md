@@ -59,20 +59,20 @@ unguarded-availability error case extends 02-1-12; one three-platform layout run
 
 ## Block D: diagnostic positions (one rebuild; wide blast radius, so after Blocks B and C)
 
-- [ ] D1. 3874: report a conversion error on a member-access expression at its last name (return, throw, assignment,
+- [x] D1. 3874: report a conversion error on a member-access expression at its last name (return, throw, assignment,
   argument). Repros `tmp/p85/r7b.camp`, `r7c.camp`.
-- [ ] D2. cc46: report an unhandled manual `next` call at the call parenthesis. Repro `tmp/p85/r6_manual.camp`.
-- [ ] D3. Select the groups whose expected files contain conversion diagnostics on member-access expressions
+- [x] D2. cc46: report an unhandled manual `next` call at the call parenthesis. Repro `tmp/p85/r6_manual.camp`.
+- [x] D3. Select the groups whose expected files contain conversion diagnostics on member-access expressions
   (`grep` the `.expected.txt` files), run them, and check every changed position against the bootstrap before
   renaming any `.actual.txt`. Run group 23.
-- [ ] D4. Commit; `tix done 3874 cc46`.
+- [x] D4. Commit; `tix done 3874 cc46`.
 
 ## Block E: metadata (one rebuild; after the bootstrap fixes land)
 
-- [ ] E1. 1e3c: read what the bootstrap's metadata and API output carry for escaped receivers/parameters and thrown
+- [x] E1. 1e3c: read what the bootstrap's metadata and API output carry for escaped receivers/parameters and thrown
   slots; add the markers to beta's schema and API projection to match.
-- [ ] E2. Propose the Api golden (or the existing Api golden to extend) and wait for approval before writing it.
-- [ ] E3. Module suites camp-service and any metadata or API tests; groups with Api goldens. Commit; `tix done 1e3c`.
+- [~] E2. Propose the Api golden (or the existing Api golden to extend) and wait for approval before writing it.
+- [~] E3. Module suites camp-service and any metadata or API tests; groups with Api goldens. Commit; `tix done 1e3c`.
 
 ## Block F: tickets that wait on the bootstrap fixes (one rebuild)
 
@@ -113,3 +113,20 @@ unguarded-availability error case extends 02-1-12; one three-platform layout run
 - Verified on macOS: groups 01, 02, 03, 14, 23 and the camp-syntax, camp-service, camp-semantics, camp-expansion and
   camp-lowering suites pass. Not run: other golden groups, Windows or Linux.
 
+
+## Results, Blocks D and E (2026-11-03)
+
+- D: a failed conversion of a postfix expression is reported at its last member name, call parentheses or index brackets
+  (`bodyConversionReportSpan`), and an unhandled thrown error of a call at the call parenthesis; both match the bootstrap on
+  the repros and on ten expected files, which moved to the bootstrap's positions (03-3-06, 08-1-24, 10-3-07, 11-1-05,
+  13-1-34, 14-1-20, 14-1-28, 15-1-34, 19-1-25, 19-1-26). Groups 01, 03, 04, 05, 08, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20 and
+  23 were run. Four position differences that were already there are filed as tix 6e8d.
+- E: metadata schema 1.3. A callable type's `thrown` slot gets its own component role (`CALLABLE_THROWN_PARAMETER`);
+  a parameter that must be escaped, as written or as a `class iter` factory implies for its pointer-bearing arguments,
+  carries `CAMP_METADATA_PARAMETER_ESCAPED` in its flags; an instance `class iter` factory carries
+  `CAMP_METADATA_CALLABLE_ESCAPED_RECEIVER` in its callable flags. The reader gains `typeComponentRole`. The row validators
+  now accept the flag bits the semantic enums already had (parameter flags up to 2047, callable flags up to 65535).
+  The declared `thrown` parameter was already in the parameter flags. Beta writes no `_api.camp` text, so there is no
+  second projection to change.
+  Verified by `serviceEscapedAndThrownMetadata` (camp-service) and the metadata, semantics, expansion and symbols suites;
+  groups 06, 23 and 24 pass. The Api golden is not written: it waits for the owner (see E2).
