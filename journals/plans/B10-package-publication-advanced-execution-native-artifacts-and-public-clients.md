@@ -373,6 +373,9 @@ Tests:
 
 - Compare API/CLI plans and artifacts, cancellation/failure atomicity,
   reproducible clean builds, installed execution, and explicit bootstrap modes.
+- Import a Camp-built shared library from interpreted code: extern calls with
+  `thrown` slots, and Camp callbacks invoked by native code whose cleanup runs
+  once and whose errors reach the caller's slot.
 
 Completion criteria:
 
@@ -382,6 +385,9 @@ Completion criteria:
   never invokes a C compiler; explicit generated-C bootstrap remains labeled.
 - [ ] Clean builds are reproducible under documented normalization and failed or
   cancelled builds publish no named output.
+- [ ] Extern calls with `thrown` slots and native-invoked callbacks over a
+  Camp-built shared library deliver errors and run cleanup exactly once, in the
+  interpreter and in the native form.
 - [ ] A commit with trailer `Beta-Stage: B10.14` is reachable from `HEAD`.
 
 ## B10.15 — Generated C declarations and static Waystone embedding

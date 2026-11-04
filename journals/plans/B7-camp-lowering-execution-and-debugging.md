@@ -556,29 +556,29 @@ Completion criteria:
 
 Work:
 
-- Lower checked throw/catch/finally, postpone, returns/breaks/continues through
-  cleanup regions, construction failure, and nested exceptional control using
-  one cleanup/unwind representation reused by later state machines. Complete
-  checked-error signatures, propagation, and cleanup across B7.8 extern/callback
-  boundaries and generic wrappers from B7.10.
+- Lower checked throw/catch/finally, returns/breaks/continues through cleanup
+  regions, a failing acquisition before its cleanup is registered, and nested
+  exceptional control using one cleanup/unwind representation reused by later
+  state machines. Complete checked-error signatures, propagation, and cleanup
+  through callable values and generic wrappers from B7.10.
 
 Tests:
 
 - Execute every normal and exceptional edge in nested object, loop, call,
-  construction, catch/rethrow, finally, postpone, extern/callback, and generic
+  catch/rethrow, finally, acquisition-failure, callable-value, and generic
   fixtures, plus one representative build/run case through B7.9.
 
 Completion criteria:
 
-- [ ] Every expected cleanup executes exactly once on success and all exceptional
+- [x] Every expected cleanup executes exactly once on success and all exceptional
   and control-transfer paths.
-- [ ] Checked error values/signatures and catch selection preserve B6 semantics
+- [x] Checked error values/signatures and catch selection preserve B6 semantics
   through WIR verification and execution.
-- [ ] Return/break/continue and construction failure cannot bypass, duplicate, or
-  reorder required cleanup.
-- [ ] Cleanup/unwind records are deterministic, bounded, and suitable for reuse
+- [x] Return/break/continue and a failing acquisition cannot bypass, duplicate,
+  or reorder required cleanup.
+- [x] Cleanup/unwind records are deterministic, bounded, and suitable for reuse
   by closure, iterator, and async lowering.
-- [ ] A commit with trailer `Beta-Stage: B7.11` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B7.11` is reachable from `HEAD`.
 
 ## B7.12 — Lambdas and closures
 
@@ -587,6 +587,7 @@ Work:
 - Lower noncapturing and capturing lambdas, delegate/once targets, capture modes,
   owned hidden contexts, nested closures, receiver capture, checked errors, and
   context destruction using B7.6 callable representations and B7.11 cleanup.
+  Lower `postpone` call capture into once-shaped targets.
 - Retain every generic capability required after capture in generated closure
   state; B7.10 only owns noncapturing/non-suspending capability transport.
 - Complete captured native callback contexts over B7.8 FFI/import lowering,
