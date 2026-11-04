@@ -1,0 +1,115 @@
+# Close-out checklist: proposal 027 follow-ups and group 23 (B7.13)
+
+Prepared 2026-11-03. Order is chosen to share beta rebuilds (about 3 minutes each, `tmp/p82/s9/build.sh 40`) and
+group runs, and to leave the bootstrap-dependent tickets for last. Work stops after each block's commit; nothing
+is pushed. Rules that apply to every step: macOS runs stay narrow (targeted groups and module suites only), new or
+changed expected output is checked against the bootstrap (`tmp/p20/bs2.sh`) before it is renamed to `.expected.txt`,
+ask before adding a golden ID, commit messages carry no Co-Authored-By line, a closed ticket gets `tix done`.
+
+Decisions already taken (owner, 2026-11-03): no golden for the deprecated callable newtype spelling (14-1-38 dropped);
+beta ext packages are not synced with the packages repo yet; `@symbol` on a generator moves the state type and helpers
+too; the `Owner_nameIter` spelling is confirmed; implicit `escaped` and the thrown slot get metadata markers; the
+unguarded-availability error case extends 02-1-12; one three-platform layout run of group 23 happens at close-out.
+
+## Gate 0: owner's bootstrap work (before anything below starts)
+
+- [x] BUG-481 (delegate call, expanded result, `catch` argument) fixed in dev.
+- [x] BUG-482 (`@symbol` on a generator) fixed in dev, with the docs sentence.
+- [x] BUG-483 (`null` to a pointer to an expandable type) fixed in dev, with the docs sentence.
+- [x] Owner question, not a filed bug (filed as tix 287d for review): the bootstrap accepts a non-trailing `thrown` slot (`int f(thrown Err e, int n)`)
+  and then emits C that clang rejects (`f(4, &e)`). Docs only ever say "trailing". Decide: diagnose it, or support it.
+  Repro `tmp/p82/s23/p9/q/t4.camp`. If diagnose or support, a bootstrap bug is filed after the ruling.
+- [x] Release `dev/bin/campc` rebuilt (ask the owner before rebuilding it myself), then `git -C dev log` read so the
+  fixed behaviour is what the later steps compare against.
+
+## Block A: record keeping (no build)
+
+- [x] A1. `journals/NOMINAL_NEWTYPE_PLAN.md`: replace the phase 5 note about the proposed 14-1-38 with "no golden for
+  the deprecated spelling (owner ruling 2026-11-03)"; record that beta packages are intentionally unsynced; point the
+  named-arguments gap at 1b7b and the aggregate-default crash at 792f; keep the lambda rows noted as Incomplete.
+- [x] A2. Memory: `project_nominal_newtype_027.md` and its `MEMORY.md` line (drop 14-1-38 and "ext package sync" as next
+  steps; point to this checklist). `project_group23_iterators.md`: mark the owner rulings of 2026-11-03.
+- [x] A3. `tmp/p82/s23/PENDING_BOOTSTRAP_BUGS.md`: add a closing note (filed as BUG-482 and BUG-483; the rest filed
+  earlier as BUG-471..481; the non-trailing thrown slot is Gate 0).
+- [x] A4. Confirm the dev docs rows for semantics 02 "Generated State Behavior" and language 14 are in dev HEAD (they
+  are: the working tree is clean). Nothing to commit there.
+
+## Block B: callable newtype call binding and aggregate defaults (one rebuild; groups 03, 14)
+
+- [x] B1. 1b7b + 9093: resolve the arguments of a call through a callable newtype against the newtype's declared
+  callable type (names and defaults). Repro `tmp/p85/r1_named.camp`; 9093's repro for defaults.
+- [x] B2. Candidate 14-1-15-ascriptionNamedDefaults (`tmp/p41/cand/`): run through the bootstrap first, install the
+  golden, mark the CHECKLIST.md row (`[ ]` to `[x]`, PASSING).
+- [x] B3. 792f: lower a positional `default` item for a callable field in an aggregate initializer. Repro
+  `tmp/p85/r2_default.camp`; then restore the `Row row = { id, id, default };` row in the 027 conversions probe
+  (`tmp/p84/ph5/conv3.camp`) and run it on beta.
+- [x] B4. Build, run groups `03Values`, `14Callables`, `01Structure`; module suites camp-semantics and camp-lowering
+  (whichever exist for the touched modules). Commit; `tix done 1b7b 9093 792f`.
+
+## Block C: generators (one rebuild; group 23, group 02)
+
+- [x] C1. 5aa4: accept `foreach (v in &s)` over a pointer to a state, in place, destroying the state. Repro
+  `tmp/p85/r3_foreach_ptr.camp`. Extend an existing 23-1-xx foreach golden, not a new ID (ask first if none fits).
+- [x] C2. 31af: diagnose a generator whose state-type name is already declared, at the generator name. Repro
+  `tmp/p85/r4_dup.camp`. Check whether 23-2-01 takes the case; otherwise ask.
+- [x] C3. 07a0: statements after `yield break;` (local plus call) must compile like the bootstrap. Repro
+  `tmp/p85/r5c.camp`. Cover it by extending 23-1-08.
+- [x] C4. Extend 02-1-12-unavailableReference with the unguarded generated-availability error (bootstrap first).
+- [x] C5. Build, run groups `23Iterators`, `02*` availability group; commit; `tix done 5aa4 31af 07a0`.
+
+## Block D: diagnostic positions (one rebuild; wide blast radius, so after Blocks B and C)
+
+- [ ] D1. 3874: report a conversion error on a member-access expression at its last name (return, throw, assignment,
+  argument). Repros `tmp/p85/r7b.camp`, `r7c.camp`.
+- [ ] D2. cc46: report an unhandled manual `next` call at the call parenthesis. Repro `tmp/p85/r6_manual.camp`.
+- [ ] D3. Select the groups whose expected files contain conversion diagnostics on member-access expressions
+  (`grep` the `.expected.txt` files), run them, and check every changed position against the bootstrap before
+  renaming any `.actual.txt`. Run group 23.
+- [ ] D4. Commit; `tix done 3874 cc46`.
+
+## Block E: metadata (one rebuild; after the bootstrap fixes land)
+
+- [ ] E1. 1e3c: read what the bootstrap's metadata and API output carry for escaped receivers/parameters and thrown
+  slots; add the markers to beta's schema and API projection to match.
+- [ ] E2. Propose the Api golden (or the existing Api golden to extend) and wait for approval before writing it.
+- [ ] E3. Module suites camp-service and any metadata or API tests; groups with Api goldens. Commit; `tix done 1e3c`.
+
+## Block F: tickets that wait on the bootstrap fixes (one rebuild)
+
+- [ ] F1. 4ba8: diagnose `null` to a pointer to an expandable type, with the fixed BUG-483 text and position. Repro
+  `tmp/p85/r8_optptr.camp`; the ticket's three-form repro.
+- [ ] F2. 8f41: `@symbol` on a generator renames the state type and helpers like the fixed BUG-482 does; metadata and
+  API follow; add the case to an existing group 23 golden (23-2-02 or 23-2-03).
+- [ ] F3. Build, run group 23 and the groups that hold the 4ba8 case; commit; `tix done 4ba8 8f41`.
+- [ ] F4. b71b (256-record cap) stays open: it is a Waystone limit, not part of this close-out. Its note already
+  records the group 23 effect (23-2-03 holds one conditioned generator).
+
+## Block G: verification and B7.13 close-out
+
+- [ ] G1. Module suites camp-syntax, camp-service, camp-semantics (plus any module touched in B to F). Groups 01, 02,
+  03, 14, 23 once more on macOS. Not the whole suite.
+- [ ] G2. One targeted run of group 23 on Windows, then Linux, for the state-layout check (authorized for this step
+  only). Record results.
+- [ ] G3. Check the four B7.13 completion criteria in `journals/plans/B7-camp-lowering-execution-and-debugging.md`
+  against the goldens; tick them.
+- [ ] G4. Commit the close-out with the `Beta-Stage: B7.13` trailer (format as in earlier stage commits).
+- [ ] G5. Tick `[ ] B7.13` in `journals/plans/B0-self-hosting-implementation-index.md`.
+- [ ] G6. Move `journals/ITERATOR_GENERATOR_PLAN.md` to a tmp folder (move, not delete); update the memory entries
+  for group 23 and the class iterator model.
+- [ ] G7. Ask the owner whether to run the broad Windows then Linux sweep (the other golden groups were not rerun after
+  the phase 5 parser change; macOS stays narrow).
+
+## Results, Blocks A to C (2026-11-03)
+
+- B: name and default binding for a call through a callable newtype value now reads the newtype's own declaration
+  (`semanticNewtypeCallableType`, body and executable bind); omitted trailing arguments are lowered from the declared
+  defaults. A `default` delegate gets its context companion constant (`scalarFieldHasCompanion`), which fixed the aggregate
+  and field store crash (792f). 14-1-15 installed as a name-first golden with named-argument rows; the bootstrap's
+  conversions probe row `{ id, id, default }` runs on beta again.
+- C: `foreach (v in &state)` accepted (5aa4); a generator's state type that collides with an authored declaration is
+  reported at the generator name as SEMANTIC_ITERATOR_STATE_COLLISION (31af); unreachable code is a warning instead of a
+  body failure, which had stopped the state layout from completing (07a0, root cause), and dead statements and yields of a
+  generator are not lowered; 02-1-12 extended with a generator declared in a requires block.
+- Verified on macOS: groups 01, 02, 03, 14, 23 and the camp-syntax, camp-service, camp-semantics, camp-expansion and
+  camp-lowering suites pass. Not run: other golden groups, Windows or Linux.
+

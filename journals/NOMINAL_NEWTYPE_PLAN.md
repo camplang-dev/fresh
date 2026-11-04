@@ -140,6 +140,7 @@ still declare `newtype iter`). Left: `iteratorNewtypeYield` (now always none) an
 Found: named arguments through a callable newtype (`f(b: 4, a: 3)` for `Adder: delegate int(int a, int b)`) are accepted by the
 bootstrap and rejected by beta ("names a parameter that the callee does not declare"); beta only names parameters from a written
 callable type, not from the newtype's declaration. Not verified whether the legacy spelling worked; to be decided with phase 3.
+Tracked as tix 1b7b (fixed together with 9093, defaults through a newtype); the aggregate `{ 5, default }` crash with a callable field is tix 792f.
 Original scope:
 - Parser: drop the kind-first path for newtypes; confirm `newtype Name<T: ...>: fn _cdecl R(...)
   _near;` (and iter, once, delegate, async forms) parse.
@@ -209,7 +210,8 @@ Original scope:
   matches exactly. `tests/` is now the bootstrap's 20 test files, each behind beta's `requires (TEST_MODULE);`
   header (the old copies predated `within escaped` allocators, `tryGetItem`/`take`, `compareTo`, the 027 stream tests);
   `campc test std-lib.campbuild` with the bootstrap: 29 passed. ext-json 7, ext-argparser 8 and ext-ansiterm 5 tests pass
-  unchanged against it (they only use `CharWriter` through `write`). Left: beta's ext packages are older branches of the
+  unchanged against it (they only use `CharWriter` through `write`). Beta's packages intentionally stay unsynced with the
+  packages repo for now (owner, 2026-11-03). Left: beta's ext packages are older branches of the
   `packages` repo (`Ext::Json` namespace, JsonWriter error reporting, argparser partial-writer coverage, ansiterm edits
   in its working tree), not synced; beta's own CLI has no `test` mode, and the beta CLI cannot build the std-lib project
   by itself (the golden suite and beta sources use the bootstrap's lib/std), so the std tests run on the bootstrap only.
@@ -233,8 +235,8 @@ Original scope:
   runs on beta except where its `auto repeated` local hides the generator `repeated`, the shadowing bug of tix c43f). Beta now reports
   the bootstrap's legacy `newtype fn T Name(...)` spelling once per declaration at the `newtype` keyword
   (`SYNTAX_LEGACY_CALLABLE_NEWTYPE`, one static message instead of the bootstrap's per-declaration rewrite).
-  Same positions as `callable_newtype_legacy_invalid`. No golden covers that diagnostic yet: a parse error blocks
-  semantic rows, so it needs a file of its own (proposed 14-1-38, awaiting approval). All affected groups
+  Same positions as `callable_newtype_legacy_invalid`. No golden covers that diagnostic: the owner ruled on
+  2026-11-03 that no golden tests the deprecated spelling (14-1-38 dropped). All affected groups
   (01, 03, 14, 23) and the camp-syntax, camp-service and camp-semantics suites pass.
 
 ## 4. Risks

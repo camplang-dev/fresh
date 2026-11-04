@@ -58,6 +58,10 @@ struct SemanticExecutableBindState
 	/// state `i + 1`; state 0 starts the body and a negative state is finished.
 	fixed SyntaxId[256] yieldSites;
 	uint yieldSiteCount;
+	/// The parsed documents, which hold the declarations of the callable newtypes a call goes through.
+	SymbolIndexInput[] inputs;
+	/// Set when a generator's body is bound as written, only to type the locals its state lifts.
+	bool generatorSource;
 }
 
 /// The part of a `struct iter` generator an executable body is bound as.
@@ -157,6 +161,8 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 		configurationValues,
 	};
 	finally { delete state.selectedProjection; }
+	state.inputs = inputs;
+	state.generatorSource = generatorSource;
 	state.generatorRole = role;
 	if (role == SemanticGeneratorRole.NEXT || role == SemanticGeneratorRole.DESTROY
 		|| role == SemanticGeneratorRole.ADAPTER)
@@ -512,12 +518,27 @@ void semanticExecutableLowerBlockFrom(
 			{ state.document, syntax.span }));
 		return;
 	}
+	// A statement after a `yield break;`, `return` or `throw` of a generator never runs, and a
+	// store of its into the finished state has no block to follow, so it is not lowered.
+	bool generatorBlock = semanticGeneratorHasBody(state) || state.generatorSource;
+	bool afterTerminator = false;
 	for (uint index = first; index < syntax.childCount; index++)
 	{
 		SyntaxChildDescriptor child = default;
 		if (!state.tree.getChild(syntax.id, index, out child)
 			|| child.kind != SyntaxChildKind.NODE)
 			continue;
+		if (generatorBlock && bodyIsStatementKind(child.node.kind))
+		{
+			if (child.node.kind == SyntaxNodeKind.LABEL_STATEMENT
+				|| child.node.kind == SyntaxNodeKind.CASE_STATEMENT
+				|| child.node.kind == SyntaxNodeKind.DEFAULT_STATEMENT)
+				afterTerminator = false;
+			else if (afterTerminator)
+				continue;
+			if (bodyStatementTerminates(state.tree, child.node))
+				afterTerminator = true;
+		}
 		if (semanticExecutableIsBareFinally(state.tree, child.node))
 		{
 			semanticExecutableLowerBareFinally(state, syntax, block, index, child.node);
@@ -947,6 +968,18 @@ void semanticExecutableLowerDoWhile(
 /// Lowers `foreach (T item in array) body` over an array as a counted `for` loop: the array is
 /// evaluated once into a hidden local, and each pass reads the element at a hidden index into
 /// `item` before the body.
+/// Returns the operand of the address-of expression [source], or none for any other expression. A
+/// `foreach` over `&state` iterates the state in place exactly as `foreach` over `state` does.
+internal SyntaxNodeDescriptor semanticForeachAddressedSource(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor source)
+{
+	if (source.kind != SyntaxNodeKind.UNARY_EXPRESSION
+		|| semanticExecutableOperator(tree, source) != SemanticExecutableOperator.ADDRESS_OF)
+		return default;
+	return semanticExecutableLastExpression(tree, source);
+}
+
 void semanticExecutableLowerForeach(
 	SemanticExecutableBindState* state,
 	SyntaxNodeDescriptor statement,
@@ -962,6 +995,17 @@ void semanticExecutableLowerForeach(
 		bodySyntax = bodyLastDirectNode(state.tree, statement);
 	if (bodySyntax.id == header.id)
 		bodySyntax = default;
+	// The address of a generator state iterates that state, so the state itself is the source.
+	SyntaxNodeDescriptor addressed = semanticForeachAddressedSource(state.tree, sourceSyntax);
+	if (addressed.id != (SyntaxId)0)
+	{
+		SemanticTypeId addressedType = semanticUnqualifiedType(state.types,
+			semanticExecutableBound(state, addressed.id).type);
+		if (state.types.getType(addressedType).getKind() != SemanticTypeKind.POINTER
+			&& !semanticIteratorYieldType(state.types, state.signatures, state.symbols,
+				addressedType).isNone())
+			sourceSyntax = addressed;
+	}
 	SemanticTypeId arrayType = sourceSyntax.id == (SyntaxId)0 ? (SemanticTypeId)0
 		: semanticUnqualifiedType(state.types, semanticExecutableBound(state, sourceSyntax.id).type);
 	SemanticTypeDescriptor array = state.types.getType(arrayType);
@@ -4327,6 +4371,25 @@ SemanticExecutableValueId semanticExecutableAppendIndirectCall(
 	uint thrownOrdinal = semanticCallableTypeKind(callable.getKind())
 		? callable.getThrownOrdinal() : uint.MAX;
 	bool forwardsThrown = thrownOrdinal != uint.MAX && !bodyCallHasCatchArgument(state.tree, call);
+	// A call through a callable newtype value takes the parameter names and defaults of the
+	// newtype's own declaration; the trailing parameters it omits are supplied below.
+	SyntaxTree* declaredTree = null;
+	DocumentId declaredDocument = default;
+	SyntaxNodeDescriptor declaredType = default;
+	SemanticTypeId declaredCarrier = promoted
+		? semanticUnqualifiedType(state.types, promotedCallable) : calleeType;
+	if (semanticCallableTypeKind(callable.getKind()) && !readsCallMember)
+		declaredType = semanticNewtypeCallableType(state.types, state.symbols, state.inputs,
+			declaredCarrier, out declaredTree, out declaredDocument);
+	uint writtenArguments = argumentCount;
+	uint defaultedArguments = declaredType.id == (SyntaxId)0 ? 0
+		: semanticNewtypeDefaultCount(state.types, declaredTree, declaredType, declaredDocument,
+			argumentCount, thrownOrdinal);
+	if (defaultedArguments != 0)
+	{
+		argumentCount += defaultedArguments;
+		setSemanticExecutableValueArguments(&result, argumentStart, argumentCount);
+	}
 	SemanticTypeId thrownType = thrownOrdinal == uint.MAX ? (SemanticTypeId)0
 		: state.types.getComponent(callable.componentStart + thrownOrdinal);
 	SemanticExecutableLocalId forwardSlot = (SemanticExecutableLocalId)0;
@@ -4392,13 +4455,19 @@ SemanticExecutableValueId semanticExecutableAppendIndirectCall(
 			if (writtenType.id == (SyntaxId)0)
 				lookup = semanticInitializerNode(state.tree, declaration);
 		}
+		SyntaxTree* namesTree = state.tree;
+		if (writtenType.id == (SyntaxId)0 && declaredType.id != (SyntaxId)0)
+		{
+			writtenType = declaredType;
+			namesTree = declaredTree;
+		}
 		SemanticArgumentNames names = semanticCallableArgumentNames(state.types, callable,
-			state.tree, writtenType);
+			namesTree, writtenType);
 		semanticBindArguments(state.tree, written[..], writtenCount, &names,
 			SEMANTIC_ARGUMENT_BINDING_CAPACITY, &binding);
 	}
 	bool bindsByName = binding.named && !binding.failed
-		&& binding.slotCount == argumentCount;
+		&& binding.slotCount == writtenArguments;
 	fixed SemanticExecutableValueId[SEMANTIC_ARGUMENT_BINDING_CAPACITY] byName = default;
 	uint ordinal = 0;
 	uint writtenIndex = 0;
@@ -4449,12 +4518,48 @@ SemanticExecutableValueId semanticExecutableAppendIndirectCall(
 		else
 			semanticExecutableAppendArgument(state, { id, argument, ordinal++ });
 	}
-	for (uint slot = 0; bindsByName && slot < argumentCount; slot++)
+	for (uint slot = 0; bindsByName && slot < writtenArguments; slot++)
 		semanticExecutableAppendArgument(state, { id, byName[slot], slot });
+	if (defaultedArguments != 0)
+	{
+		uint supplied = bindsByName ? writtenArguments : ordinal;
+		for (uint slot = supplied; slot < supplied + defaultedArguments; slot++)
+		{
+			SemanticExecutableValueId defaulted = semanticExecutableAppendNewtypeDefault(state,
+				declaredTree, declaredType, declaredDocument, slot,
+				state.types.getComponent(callable.componentStart + slot), expression);
+			if (defaulted.isNone())
+			{
+				state.failed = true;
+				return (SemanticExecutableValueId)0;
+			}
+			semanticExecutableAppendArgument(state, { id, defaulted, slot });
+		}
+		ordinal = supplied + defaultedArguments;
+	}
 	if (forwardsThrown && (bindsByName || ordinal == thrownOrdinal))
 		semanticExecutableAppendArgument(state, { id,
 			semanticExecutableLoadWithinLocal(state, forwardSlot, expression), thrownOrdinal });
 	return id;
+}
+
+/// Lowers the default of the parameter at [ordinal] of the callable type [declared].
+SemanticExecutableValueId semanticExecutableAppendNewtypeDefault(
+	SemanticExecutableBindState* state,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor declared,
+	DocumentId document,
+	uint ordinal,
+	SemanticTypeId type,
+	SyntaxNodeDescriptor call)
+{
+	SyntaxNodeDescriptor node = semanticNewtypeParameter(tree, declared, ordinal);
+	SemanticParameterDescriptor parameter = default;
+	if (node.id == (SyntaxId)0
+		|| !semanticNewtypeParameterDefault(state.types, tree, node, document, type, out parameter))
+		return (SemanticExecutableValueId)0;
+	return semanticExecutableAppendDefaultValue(state, (SemanticSignatureId)0, parameter,
+		document, call);
 }
 
 SemanticExecutableValueId semanticExecutableAppendAccess(
@@ -5040,6 +5145,18 @@ SemanticExecutableValueId semanticExecutableAppendDefaultArgument(
 	uint ordinal = semanticExecutableValueParameterOrdinal(state, signature, valueOrdinal);
 	if (ordinal == uint.MAX) return (SemanticExecutableValueId)0;
 	SemanticParameterDescriptor parameter = state.signatures.getParameter(signature, ordinal);
+	return semanticExecutableAppendDefaultValue(state, signature, parameter,
+		state.signatures.getSignature(signature).getDocument(), call, callOwner);
+}
+
+/// Lowers the default of [parameter] where [call] omits it. [signature] is the declared callable
+/// that owns the parameter, or none for a parameter of a callable newtype, which supports no
+/// source capture; [document] is the document that wrote the default.
+SemanticExecutableValueId semanticExecutableAppendDefaultValue(
+	SemanticExecutableBindState* state, SemanticSignatureId signature,
+	SemanticParameterDescriptor parameter, DocumentId document, SyntaxNodeDescriptor call,
+	SemanticTypeId callOwner = (SemanticTypeId)0)
+{
 	const char[] source = parameter.getDefaultValue();
 	SemanticTypeId type = parameter.getType();
 	SemanticExecutableValueDescriptor value = makeSemanticExecutableValue(type,
@@ -5092,7 +5209,7 @@ SemanticExecutableValueId semanticExecutableAppendDefaultArgument(
 			memberStart--;
 		SymbolId enumSymbol = state.types.getType(defaultEnum).symbol;
 		SymbolLookupResult member = state.symbols.lookup(enumSymbol, source[memberStart..],
-			state.signatures.getSignature(signature).getDocument());
+			document);
 		if (!member.succeeded() || member.symbol.kind != SymbolKind.ENUM_VALUE
 			|| member.symbol.owner != enumSymbol || state.constants == null)
 			return (SemanticExecutableValueId)0;
@@ -8011,6 +8128,49 @@ SemanticExecutableBlockId semanticGeneratorStateTest(
 	return guarded;
 }
 
+/// Reports whether [statement] follows a statement that always ends the block holding it, in that
+/// block or in one of the blocks around it, up to [body]. A label, `case` or `default` makes the
+/// statements after it reachable again.
+bool semanticStatementUnreachable(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor statement,
+	SyntaxNodeDescriptor body)
+{
+	SyntaxNodeDescriptor current = statement;
+	while (current.id != (SyntaxId)0 && current.id != body.id)
+	{
+		SyntaxNodeDescriptor parent = tree.getParent(current.id);
+		if (parent.id == (SyntaxId)0)
+			return false;
+		if (parent.kind == SyntaxNodeKind.BLOCK_STATEMENT
+			|| parent.kind == SyntaxNodeKind.BLOCK_METHOD_BODY)
+		{
+			bool terminated = false;
+			for (uint index = 0; index < parent.childCount; index++)
+			{
+				SyntaxChildDescriptor child = default;
+				if (!tree.getChild(parent.id, index, out child) || child.kind != SyntaxChildKind.NODE
+					|| !bodyIsStatementKind(child.node.kind))
+					continue;
+				if (child.node.id == current.id)
+				{
+					if (terminated)
+						return true;
+					break;
+				}
+				if (child.node.kind == SyntaxNodeKind.LABEL_STATEMENT
+					|| child.node.kind == SyntaxNodeKind.CASE_STATEMENT
+					|| child.node.kind == SyntaxNodeKind.DEFAULT_STATEMENT)
+					terminated = false;
+				else if (bodyStatementTerminates(tree, child.node))
+					terminated = true;
+			}
+		}
+		current = parent;
+	}
+	return false;
+}
+
 /// Starts `next`: a state that stopped at a `yield` jumps back to just after it, and a finished
 /// state produces nothing.
 void semanticGeneratorLowerResume(
@@ -8027,6 +8187,9 @@ void semanticGeneratorLowerResume(
 		fixed char[16] text = default;
 		uint length = bodyFirstToken(state.tree, node, text);
 		if (!bodyTextEquals(text[..length], "yield") || bodyNodeHasToken(state.tree, node, "break"))
+			continue;
+		// A `yield` that follows a statement ending its block is never lowered, so it is no site.
+		if (semanticStatementUnreachable(state.tree, node, body))
 			continue;
 		if (state.yieldSiteCount == state.yieldSites.length)
 		{
