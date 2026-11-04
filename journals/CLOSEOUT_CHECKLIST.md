@@ -88,13 +88,13 @@ unguarded-availability error case extends 02-1-12; one three-platform layout run
 
 - [x] G1. Module suites camp-syntax, camp-service, camp-semantics (plus any module touched in B to F). Groups 01, 02,
   03, 14, 23 once more on macOS. Not the whole suite.
-- [ ] G2. One targeted run of group 23 on Windows, then Linux, for the state-layout check (authorized for this step
+- [x] G2. One targeted run of group 23 on Windows, then Linux, for the state-layout check (authorized for this step
   only). Record results.
 - [x] G3. Check the four B7.13 completion criteria in `journals/plans/B7-camp-lowering-execution-and-debugging.md`
   against the goldens; tick them.
-- [ ] G4. Commit the close-out with the `Beta-Stage: B7.13` trailer (format as in earlier stage commits).
-- [ ] G5. Tick `[ ] B7.13` in `journals/plans/B0-self-hosting-implementation-index.md`.
-- [ ] G6. Move `journals/ITERATOR_GENERATOR_PLAN.md` to a tmp folder (move, not delete); update the memory entries
+- [x] G4. Commit the close-out with the `Beta-Stage: B7.13` trailer (format as in earlier stage commits).
+- [x] G5. Tick `[ ] B7.13` in `journals/plans/B0-self-hosting-implementation-index.md`.
+- [x] G6. Move `journals/ITERATOR_GENERATOR_PLAN.md` to a tmp folder (move, not delete); update the memory entries
   for group 23 and the class iterator model.
 - [ ] G7. Ask the owner whether to run the broad Windows then Linux sweep (the other golden groups were not rerun after
   the phase 5 parser change; macOS stays narrow).
@@ -142,7 +142,6 @@ unguarded-availability error case extends 02-1-12; one three-platform layout run
 - G1: groups 01, 02, 03, 04, 10, 14, 23 and the camp-syntax, camp-lowering, camp-expansion, camp-metadata, camp-symbols,
   camp-semantics, camp-service and camp-cli suites pass on macOS. The Block D position change had left
   `loweringArrayDirectCallModel` expecting the whole call; it now expects the call parentheses.
-- G2: not run. The Windows and WSL bootstraps are v0.13 (04d9f00b and d90806c4); beta's source needs the v0.14 behaviour
-  (the callable newtype conversion of proposal 027, BUG-481..483) and fails to build there. Windows also needs the short
-  `subst` root (`tmp/p87/g23-windows.cmd`) because the semantics archive command line exceeds the Windows limit.
-
+- G2: group 23 passes on Windows and on Linux (WSL), 43 of 43 each, with the bootstraps updated to `305e65c1`. The
+  hosts' bootstraps had been v0.13 and could not build beta; Windows needs a short root (`subst`) because the
+  semantics archive command line exceeds the Windows limit.

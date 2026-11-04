@@ -636,7 +636,7 @@ Completion criteria:
   frames remain implementation-only with complete origin mappings.
 - [x] Iterator contexts obey scoped/escaped/generic ownership and allocation
   limits without retaining dead activations.
-- [ ] A commit with trailer `Beta-Stage: B7.13` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B7.13` is reachable from `HEAD`.
 
 ## B7.14 — Async methods and async generators
 
