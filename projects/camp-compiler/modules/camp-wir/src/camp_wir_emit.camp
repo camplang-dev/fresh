@@ -328,6 +328,27 @@ internal escaped CampWirLoweringResult campWirPublishVerifiedModule(
 	return makeCampWirLoweringResult(OperationStatus.OK, module, default);
 }
 
+/// Reports whether an instruction moves its arguments through a call scratch span.
+bool campWirUsesCallScratch(LoweringInstructionDescriptor instruction)
+{
+	LoweringOpcode opcode = instruction.getOpcode();
+	if (opcode != LoweringOpcode.CALL_DIRECT && opcode != LoweringOpcode.CALL_EXTERN
+		&& opcode != LoweringOpcode.CALL_INDIRECT && opcode != LoweringOpcode.CALL_VIRTUAL
+		&& opcode != LoweringOpcode.CALL_INTERFACE && opcode != LoweringOpcode.CALL_DELEGATE
+		&& opcode != LoweringOpcode.CONSTRUCT && opcode != LoweringOpcode.DESTROY)
+		return false;
+	return !(opcode == LoweringOpcode.DESTROY && instruction.getOperandCount() == 1);
+}
+
+// Names the wire register type a scalar resolves to, so equal keys mean equal types.
+uint campWirScalarKey(LoweringScalarType scalar)
+{
+	uint kind = (uint)scalar.getKind();
+	if (scalar.getKind() == LoweringScalarKind.POINTER)
+		return kind;
+	return kind * 4096 + (scalar.getNativeWidth() ? 2048 : 0) + scalar.getBitWidth();
+}
+
 CampWirDiagnostic campWirPrepareBody(
 	LoweringFragment* fragment,
 	CampWirBodyEmission* body,
@@ -336,7 +357,8 @@ CampWirDiagnostic campWirPrepareBody(
 	ushort[] localSlots,
 	byte[] callScratchStarts,
 	byte[] aggregateScratchStarts,
-	CampWirEmissionLimits limits)
+	CampWirEmissionLimits limits,
+	within allocator)
 {
 	if (!campWirSupportsBodyResultScalar(body.body.getResultScalar()))
 		return campWirDiagnostic(UNSUPPORTED_LOWERING, (LoweringInstructionId)0,
@@ -397,6 +419,37 @@ CampWirDiagnostic campWirPrepareBody(
 		}
 	}
 	uint nextCallScratch = nextRegister;
+	// A call span is dead as soon as its call returns, so calls whose argument types match
+	// share one span. Registers are typed for the whole function, which is why only an
+	// identical argument type list may share.
+	uint spanCapacity = 0;
+	uint keyCapacity = 0;
+	for (uint countBlockOffset = 0; countBlockOffset < body.body.getBlockCount();
+		countBlockOffset++)
+	{
+		LoweringBlockDescriptor countBlock = fragment.getBlock(
+			body.body.getFirstBlock() - 1 + countBlockOffset);
+		for (uint countInstructionOffset = 0;
+			countInstructionOffset < countBlock.getInstructionCount(); countInstructionOffset++)
+		{
+			LoweringInstructionDescriptor countInstruction = fragment.getInstruction(
+				(uint)countBlock.getFirstInstruction() - 1 + countInstructionOffset);
+			if (!campWirUsesCallScratch(countInstruction))
+				continue;
+			spanCapacity++;
+			keyCapacity += countInstruction.getOperandCount();
+		}
+	}
+	uint[] spanStarts = new uint[spanCapacity] finally delete;
+	uint[] spanArgumentCounts = new uint[spanCapacity] finally delete;
+	uint[] spanKeyOffsets = new uint[spanCapacity] finally delete;
+	uint[] spanKeys = new uint[keyCapacity] finally delete;
+	if ((spanCapacity != 0 && (spanStarts.elements == null || spanArgumentCounts.elements == null
+		|| spanKeyOffsets.elements == null)) || (keyCapacity != 0 && spanKeys.elements == null))
+		return campWirDiagnostic(EMISSION_FAILED, (LoweringInstructionId)0,
+			body.body.getCauseSymbol(), campWirRootLocation(fragment, body.body));
+	uint spanCount = 0;
+	uint keyCount = 0;
 	for (uint aggregateScratchBlockOffset = 0;
 		aggregateScratchBlockOffset < body.body.getBlockCount(); aggregateScratchBlockOffset++)
 	{
@@ -408,31 +461,63 @@ CampWirDiagnostic campWirPrepareBody(
 		{
 			LoweringInstructionDescriptor scratchInstruction = fragment.getInstruction(
 				(uint)scratchBlock.getFirstInstruction() - 1 + scratchInstructionOffset);
-			if (scratchInstruction.getOpcode() != LoweringOpcode.CALL_DIRECT
-				&& scratchInstruction.getOpcode() != LoweringOpcode.CALL_EXTERN
-				&& scratchInstruction.getOpcode() != LoweringOpcode.CALL_INDIRECT
-				&& scratchInstruction.getOpcode() != LoweringOpcode.CALL_VIRTUAL
-				&& scratchInstruction.getOpcode() != LoweringOpcode.CALL_INTERFACE
-				&& scratchInstruction.getOpcode() != LoweringOpcode.CALL_DELEGATE
-				&& scratchInstruction.getOpcode() != LoweringOpcode.CONSTRUCT
-				&& scratchInstruction.getOpcode() != LoweringOpcode.DESTROY)
-				continue;
-			if (scratchInstruction.getOpcode() == LoweringOpcode.DESTROY
-				&& scratchInstruction.getOperandCount() == 1)
+			if (!campWirUsesCallScratch(scratchInstruction))
 				continue;
 			if (scratchInstruction.getOperandCount() == 0
-				|| scratchInstruction.getOperandCount() - 1 > limits.maxCallArguments
-				|| nextCallScratch + scratchInstruction.getOperandCount()
-					> limits.maxRegisters)
+				|| scratchInstruction.getOperandCount() - 1 > limits.maxCallArguments)
 				return campWirInstructionDiagnostic(fragment, scratchInstruction,
 					REGISTER_CAPACITY_EXCEEDED);
-			callScratchStarts[(uint)scratchInstruction.getId() - 1] = (byte)nextCallScratch;
-			// Every direct-call shape reserves one trailing register for a void or
-			// discarded result. WIR CALL_D always writes its result register, including
-			// for a void target, so reusing register zero would corrupt a live operand.
-			nextCallScratch += scratchInstruction.getOperandCount();
+			uint argumentCount = scratchInstruction.getOperandCount() - 1;
+			bool shareable = true;
+			for (uint argument = 0; argument < argumentCount; argument++)
+			{
+				LoweringOperandDescriptor operand = campWirOperand(fragment, scratchInstruction,
+					argument + 1);
+				uint key = uint.MAX;
+				if (operand.getKind() == LoweringOperandKind.VALUE && operand.getValue() != 0
+					&& operand.getValue() <= fragment.getValueCount())
+					key = campWirScalarKey(fragment.getValue(operand.getValue() - 1).getScalar());
+				spanKeys[keyCount + argument] = key;
+				if (key == uint.MAX)
+					shareable = false;
+			}
+			uint span = spanCount;
+			for (uint candidate = 0; shareable && candidate < spanCount; candidate++)
+			{
+				if (spanArgumentCounts[candidate] != argumentCount)
+					continue;
+				bool same = true;
+				for (uint argument = 0; same && argument < argumentCount; argument++)
+					same = spanKeys[spanKeyOffsets[candidate] + argument]
+						== spanKeys[keyCount + argument];
+				if (same)
+				{
+					span = candidate;
+					break;
+				}
+			}
+			if (span == spanCount)
+			{
+				if (nextCallScratch + scratchInstruction.getOperandCount() > limits.maxRegisters)
+					return campWirInstructionDiagnostic(fragment, scratchInstruction,
+						REGISTER_CAPACITY_EXCEEDED);
+				spanStarts[span] = nextCallScratch;
+				spanArgumentCounts[span] = argumentCount;
+				spanKeyOffsets[span] = keyCount;
+				keyCount += argumentCount;
+				spanCount++;
+				// Every direct-call shape reserves one trailing register for a void or
+				// discarded result. WIR CALL_D always writes its result register, including
+				// for a void target, so reusing register zero would corrupt a live operand.
+				nextCallScratch += scratchInstruction.getOperandCount();
+			}
+			callScratchStarts[(uint)scratchInstruction.getId() - 1] = (byte)spanStarts[span];
 		}
 	}
+	// Every aggregate store addresses its destination through one pointer register that is
+	// dead after the copy, so all of them share it.
+	bool sharedStoreScratchAllocated = false;
+	byte sharedStoreScratch = 0;
 	for (uint scratchBlockOffset = 0;
 		scratchBlockOffset < body.body.getBlockCount(); scratchBlockOffset++)
 	{
@@ -450,11 +535,15 @@ CampWirDiagnostic campWirPrepareBody(
 				|| (scratchInstruction.getOpcode() == LoweringOpcode.FIELD_STORE
 				&& campWirInstructionStoresAggregateField(fragment, scratchInstruction)))
 			{
-				if (nextCallScratch == limits.maxRegisters)
-					return campWirInstructionDiagnostic(fragment, scratchInstruction,
-						REGISTER_CAPACITY_EXCEEDED);
-				aggregateScratchStarts[(uint)scratchInstruction.getId() - 1] =
-					(byte)nextCallScratch++;
+				if (!sharedStoreScratchAllocated)
+				{
+					if (nextCallScratch == limits.maxRegisters)
+						return campWirInstructionDiagnostic(fragment, scratchInstruction,
+							REGISTER_CAPACITY_EXCEEDED);
+					sharedStoreScratch = (byte)nextCallScratch++;
+					sharedStoreScratchAllocated = true;
+				}
+				aggregateScratchStarts[(uint)scratchInstruction.getId() - 1] = sharedStoreScratch;
 				continue;
 			}
 			if (scratchInstruction.getOpcode() != LoweringOpcode.ELEMENT_LOAD
@@ -2433,17 +2522,7 @@ CampWirDiagnostic campWirSetBodyRegisterTypes(
 					return campWirInstructionDiagnostic(fragment, instruction, UNSUPPORTED_LOWERING);
 				emitter.setRegisterType(valueRegisters[result], type);
 			}
-			if (instruction.getOpcode() != LoweringOpcode.CALL_DIRECT
-				&& instruction.getOpcode() != LoweringOpcode.CALL_EXTERN
-				&& instruction.getOpcode() != LoweringOpcode.CALL_INDIRECT
-				&& instruction.getOpcode() != LoweringOpcode.CALL_VIRTUAL
-				&& instruction.getOpcode() != LoweringOpcode.CALL_INTERFACE
-				&& instruction.getOpcode() != LoweringOpcode.CALL_DELEGATE
-				&& instruction.getOpcode() != LoweringOpcode.CONSTRUCT
-				&& instruction.getOpcode() != LoweringOpcode.DESTROY)
-				continue;
-			if (instruction.getOpcode() == LoweringOpcode.DESTROY
-				&& instruction.getOperandCount() == 1)
+			if (!campWirUsesCallScratch(instruction))
 				continue;
 			byte scratch = callScratchStarts[(uint)instruction.getId() - 1];
 			for (uint argument = 1; argument < instruction.getOperandCount(); argument++)
