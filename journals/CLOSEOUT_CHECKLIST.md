@@ -71,8 +71,8 @@ unguarded-availability error case extends 02-1-12; one three-platform layout run
 
 - [x] E1. 1e3c: read what the bootstrap's metadata and API output carry for escaped receivers/parameters and thrown
   slots; add the markers to beta's schema and API projection to match.
-- [~] E2. Propose the Api golden (or the existing Api golden to extend) and wait for approval before writing it.
-- [~] E3. Module suites camp-service and any metadata or API tests; groups with Api goldens. Commit; `tix done 1e3c`.
+- [x] E2. Api golden: owner ruled no golden (2026-11-03); the camp-service module test covers the markers.
+- [x] E3. Module suites camp-service and any metadata or API tests; groups with Api goldens. Commit; `tix done 1e3c`.
 
 ## Block F: tickets that wait on the bootstrap fixes (one rebuild)
 
