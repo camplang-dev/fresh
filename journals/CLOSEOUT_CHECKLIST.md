@@ -96,8 +96,7 @@ unguarded-availability error case extends 02-1-12; one three-platform layout run
 - [x] G5. Tick `[ ] B7.13` in `journals/plans/B0-self-hosting-implementation-index.md`.
 - [x] G6. Move `journals/ITERATOR_GENERATOR_PLAN.md` to a tmp folder (move, not delete); update the memory entries
   for group 23 and the class iterator model.
-- [ ] G7. Ask the owner whether to run the broad Windows then Linux sweep (the other golden groups were not rerun after
-  the phase 5 parser change; macOS stays narrow).
+- [x] G7. Owner asked for the broad Windows then Linux sweep (2026-11-03); done, see the results below. macOS stayed narrow.
 
 ## Results, Blocks A to C (2026-11-03)
 
@@ -145,3 +144,11 @@ unguarded-availability error case extends 02-1-12; one three-platform layout run
 - G2: group 23 passes on Windows and on Linux (WSL), 43 of 43 each, with the bootstraps updated to `305e65c1`. The
   hosts' bootstraps had been v0.13 and could not build beta; Windows needs a short root (`subst`) because the
   semantics archive command line exceeds the Windows limit.
+- G7 (broad sweep, 2026-11-03, bootstrap `305e65c1` on both hosts, beta at 8ef826d4): every beta module suite and std-lib
+  passes on Windows and on Linux (WSL), and every golden group does too. Golden testsuite totals, identical on both hosts:
+  781 passed, 0 failed, 111 skipped (the skips are the incomplete lambda, async and attribute rows). Module counts:
+  camp-core 3, symbols 6, syntax 20, semantics 39, expansion 6, lowering 36, wir 15, metadata 18, packages 6, build 16,
+  target 3, workspace 20, service 60 (59 on Windows: `serviceConcurrentSnapshotReaders` sits under `SUBSYSTEM_POSIX`),
+  cli 29, std-lib 29. The whole `camp-testsuite` module in one run passes on Linux but exceeds the bootstrap harness's
+  fixed 5-minute limit on Windows (all 37 tests report "test harness timed out"), so Windows ran each testsuite test with
+  `--filter`. Nothing differs from the bootstrap by platform.
