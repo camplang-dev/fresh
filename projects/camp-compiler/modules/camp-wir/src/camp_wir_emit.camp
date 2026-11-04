@@ -4,6 +4,18 @@ inline uint CAMP_WIR_MAX_FUNCTIONS = 255;
 inline uint CAMP_WIR_MAX_REGISTERS = 255;
 inline uint CAMP_WIR_MAX_CALL_ARGUMENTS = 16;
 
+// Per-value facts gathered while assigning registers: the register type key, the position of
+// the defining instruction, the last position that reads the value, and one plus the block
+// offset of the definition (zero for a value this body does not define).
+inline uint CAMP_WIR_VALUE_FACT_COUNT = 4;
+inline uint CAMP_WIR_FACT_KEY = 0;
+inline uint CAMP_WIR_FACT_DEFINITION = 1;
+inline uint CAMP_WIR_FACT_LAST_USE = 2;
+inline uint CAMP_WIR_FACT_BLOCK = 3;
+// Register type keys for values that LOG retypes; they may only share with each other.
+inline uint CAMP_WIR_KEY_LOG_POINTER = 0xFFFFFFF0;
+inline uint CAMP_WIR_KEY_LOG_LENGTH = 0xFFFFFFF1;
+
 /// Bounds one emission transaction. Smaller limits prove atomic capacity
 /// failure in maintained tests; callers cannot raise the fixed hard caps.
 internal struct CampWirEmissionLimits
@@ -105,6 +117,7 @@ internal CampWirLoweringResult emitCampWirWithLimits(
 
 	byte[] valueRegisters = new byte[fragment.getValueCount()] finally delete;
 	bool[] valueAssigned = new bool[fragment.getValueCount()] finally delete;
+	uint[] valueFacts = new uint[fragment.getValueCount() * CAMP_WIR_VALUE_FACT_COUNT] finally delete;
 	ushort[] localSlots = new ushort[fragment.getLocalCount()] finally delete;
 	uint[] blockCodeOffsets = new uint[fragment.getBlockCount()] finally delete;
 	CampWirFunctionId[] bodyFunctions = new CampWirFunctionId[fragment.getBodyCount()] finally delete;
@@ -121,7 +134,7 @@ internal CampWirLoweringResult emitCampWirWithLimits(
 	CampWirBranchPatch[] patches = new CampWirBranchPatch[
 		fragment.getInstructionCount() * 2] finally delete;
 	if ((fragment.getValueCount() != 0 && (valueRegisters.elements == null
-		|| valueAssigned.elements == null))
+		|| valueAssigned.elements == null || valueFacts.elements == null))
 		|| (fragment.getLocalCount() != 0 && localSlots.elements == null)
 		|| blockCodeOffsets.elements == null || bodyFunctions.elements == null || nativeFunctions.elements == null
 		|| bodies.elements == null || bodyReturnsVoid.elements == null
@@ -135,7 +148,7 @@ internal CampWirLoweringResult emitCampWirWithLimits(
 	{
 		bodies[bodyIndex].body = fragment.getBody(bodyIndex);
 		CampWirDiagnostic preparation = campWirPrepareBody(fragment, &bodies[bodyIndex],
-			valueRegisters, valueAssigned, localSlots, callScratchStarts,
+			valueRegisters, valueAssigned, valueFacts, localSlots, callScratchStarts,
 			aggregateScratchStarts, limits);
 		if (!preparation.succeeded())
 			return makeCampWirLoweringResult(OperationStatus.FAILED,
@@ -328,6 +341,119 @@ internal escaped CampWirLoweringResult campWirPublishVerifiedModule(
 	return makeCampWirLoweringResult(OperationStatus.OK, module, default);
 }
 
+/// Assigns the registers of a body's computed values, reusing a register once the value it
+/// held has been read for the last time.
+/// @remarks Registers are typed for the whole function, so only values with the same type key
+/// share one. A value read only later in its defining block has a precise last use. Any other
+/// value (read in another block or before its definition, as a loop can) stays live for the
+/// whole body, which is conservative and never wrong. A result never takes a register freed by
+/// its own instruction, so an emitted sequence may write the result before reading operands.
+CampWirDiagnostic campWirAssignValueRegisters(
+	LoweringFragment* fragment,
+	CampWirBodyEmission* body,
+	uint parameterCount,
+	byte[] valueRegisters,
+	bool[] valueAssigned,
+	uint[] valueFacts,
+	CampWirEmissionLimits limits,
+	out uint registerCount,
+	within allocator)
+{
+	registerCount = parameterCount;
+	uint position = 0;
+	for (uint blockOffset = 0; blockOffset < body.body.getBlockCount(); blockOffset++)
+	{
+		LoweringBlockDescriptor block = fragment.getBlock(
+			body.body.getFirstBlock() - 1 + blockOffset);
+		for (uint instructionOffset = 0; instructionOffset < block.getInstructionCount();
+			instructionOffset++)
+		{
+			LoweringInstructionDescriptor instruction = fragment.getInstruction(
+				(uint)block.getFirstInstruction() - 1 + instructionOffset);
+			for (uint operandIndex = 0; operandIndex < instruction.getOperandCount();
+				operandIndex++)
+			{
+				LoweringOperandDescriptor operand = campWirOperand(fragment, instruction,
+					operandIndex);
+				if (operand.getKind() != LoweringOperandKind.VALUE || operand.getValue() == 0
+					|| operand.getValue() > fragment.getValueCount())
+					continue;
+				uint factBase = (operand.getValue() - 1) * CAMP_WIR_VALUE_FACT_COUNT;
+				if (valueFacts[factBase + CAMP_WIR_FACT_BLOCK] == 0)
+					continue;
+				if (valueFacts[factBase + CAMP_WIR_FACT_BLOCK] == blockOffset + 1
+					&& position > valueFacts[factBase + CAMP_WIR_FACT_DEFINITION])
+				{
+					if (position > valueFacts[factBase + CAMP_WIR_FACT_LAST_USE])
+						valueFacts[factBase + CAMP_WIR_FACT_LAST_USE] = position;
+				}
+				else
+					valueFacts[factBase + CAMP_WIR_FACT_LAST_USE] = uint.MAX;
+				if (instruction.getOpcode() != LoweringOpcode.LOG)
+					continue;
+				// LOG retypes its pointer and length registers when it is emitted.
+				LoweringLogKind logKind = (LoweringLogKind)(byte)campWirOperand(fragment,
+					instruction, 1).getImmediate();
+				if (operandIndex == 0 && (logKind == LoweringLogKind.UTF8_Z
+					|| logKind == LoweringLogKind.UTF8_ARRAY
+					|| logKind == LoweringLogKind.HEX_ARRAY))
+					valueFacts[factBase + CAMP_WIR_FACT_KEY] = CAMP_WIR_KEY_LOG_POINTER;
+				else if (operandIndex == 2 && (logKind == LoweringLogKind.UTF8_ARRAY
+					|| logKind == LoweringLogKind.HEX_ARRAY))
+					valueFacts[factBase + CAMP_WIR_FACT_KEY] = CAMP_WIR_KEY_LOG_LENGTH;
+			}
+			position++;
+		}
+	}
+	uint[] registerKeys = new uint[limits.maxRegisters] finally delete;
+	uint[] registerLastUses = new uint[limits.maxRegisters] finally delete;
+	if (limits.maxRegisters != 0 && (registerKeys.elements == null
+		|| registerLastUses.elements == null))
+		return campWirDiagnostic(EMISSION_FAILED, (LoweringInstructionId)0,
+			body.body.getCauseSymbol(), campWirRootLocation(fragment, body.body));
+	position = 0;
+	for (uint blockOffset = 0; blockOffset < body.body.getBlockCount(); blockOffset++)
+	{
+		LoweringBlockDescriptor block = fragment.getBlock(
+			body.body.getFirstBlock() - 1 + blockOffset);
+		for (uint instructionOffset = 0; instructionOffset < block.getInstructionCount();
+			instructionOffset++)
+		{
+			LoweringInstructionDescriptor instruction = fragment.getInstruction(
+				(uint)block.getFirstInstruction() - 1 + instructionOffset);
+			if (instruction.getResult() != (LoweringValueId)0
+				&& instruction.getOpcode() != LoweringOpcode.PARAMETER)
+			{
+				uint factBase = ((uint)instruction.getResult() - 1) * CAMP_WIR_VALUE_FACT_COUNT;
+				uint key = valueFacts[factBase + CAMP_WIR_FACT_KEY];
+				uint lastUse = valueFacts[factBase + CAMP_WIR_FACT_LAST_USE];
+				uint chosen = registerCount;
+				for (uint candidate = parameterCount; candidate < registerCount; candidate++)
+				{
+					if (registerKeys[candidate] == key && registerLastUses[candidate] < position)
+					{
+						chosen = candidate;
+						break;
+					}
+				}
+				if (chosen == registerCount)
+				{
+					if (registerCount >= limits.maxRegisters)
+						return campWirInstructionDiagnostic(fragment, instruction,
+							REGISTER_CAPACITY_EXCEEDED);
+					registerCount++;
+				}
+				registerKeys[chosen] = key;
+				registerLastUses[chosen] = lastUse;
+				valueRegisters[(uint)instruction.getResult() - 1] = (byte)chosen;
+				valueAssigned[(uint)instruction.getResult() - 1] = true;
+			}
+			position++;
+		}
+	}
+	return default;
+}
+
 /// Reports whether an instruction moves its arguments through a call scratch span.
 bool campWirUsesCallScratch(LoweringInstructionDescriptor instruction)
 {
@@ -354,6 +480,7 @@ CampWirDiagnostic campWirPrepareBody(
 	CampWirBodyEmission* body,
 	byte[] valueRegisters,
 	bool[] valueAssigned,
+	uint[] valueFacts,
 	ushort[] localSlots,
 	byte[] callScratchStarts,
 	byte[] aggregateScratchStarts,
@@ -378,6 +505,7 @@ CampWirDiagnostic campWirPrepareBody(
 		localSlots[localIndex] = (ushort)(local.getOrdinal() + 1);
 	}
 	uint nextRegister = parameterCount;
+	uint position = 0;
 	for (uint blockOffset = 0; blockOffset < body.body.getBlockCount(); blockOffset++)
 	{
 		LoweringBlockDescriptor block = fragment.getBlock(
@@ -402,22 +530,29 @@ CampWirDiagnostic campWirPrepareBody(
 					return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
 				valueRegisters[(uint)instruction.getResult() - 1] = (byte)local.getOrdinal();
 				valueAssigned[(uint)instruction.getResult() - 1] = true;
+				position++;
 				continue;
 			}
 			if (instruction.getResult() != (LoweringValueId)0)
 			{
-				if (!campWirSupportsValueScalar(fragment.getValue(
-					(uint)instruction.getResult() - 1).getScalar()))
+				LoweringScalarType resultScalar = fragment.getValue(
+					(uint)instruction.getResult() - 1).getScalar();
+				if (!campWirSupportsValueScalar(resultScalar))
 					return campWirInstructionDiagnostic(fragment, instruction,
 						UNSUPPORTED_LOWERING);
-				if (nextRegister >= limits.maxRegisters)
-					return campWirInstructionDiagnostic(fragment, instruction,
-						REGISTER_CAPACITY_EXCEEDED);
-				valueRegisters[(uint)instruction.getResult() - 1] = (byte)nextRegister++;
-				valueAssigned[(uint)instruction.getResult() - 1] = true;
+				uint factBase = ((uint)instruction.getResult() - 1) * CAMP_WIR_VALUE_FACT_COUNT;
+				valueFacts[factBase + CAMP_WIR_FACT_KEY] = campWirScalarKey(resultScalar);
+				valueFacts[factBase + CAMP_WIR_FACT_DEFINITION] = position;
+				valueFacts[factBase + CAMP_WIR_FACT_LAST_USE] = position;
+				valueFacts[factBase + CAMP_WIR_FACT_BLOCK] = blockOffset + 1;
 			}
+			position++;
 		}
 	}
+	CampWirDiagnostic registerDiagnostic = campWirAssignValueRegisters(fragment, body,
+		parameterCount, valueRegisters, valueAssigned, valueFacts, limits, out nextRegister);
+	if (!registerDiagnostic.succeeded())
+		return registerDiagnostic;
 	uint nextCallScratch = nextRegister;
 	// A call span is dead as soon as its call returns, so calls whose argument types match
 	// share one span. Registers are typed for the whole function, which is why only an
