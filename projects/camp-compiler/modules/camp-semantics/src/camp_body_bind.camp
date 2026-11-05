@@ -2104,6 +2104,8 @@ bool validateSemanticConditionalArms(
 	if (expression.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION)
 		return false;
 	bodyMarkTargetedArray(state, expression);
+	if (bodyFunctionArmsForDelegate(state, expression, destination))
+		return true;
 	for (uint arm = 1; arm <= 2; arm++)
 	{
 		SyntaxNodeDescriptor value = expressionNthChildExpression(state.tree, expression, arm);
@@ -2111,6 +2113,46 @@ bool validateSemanticConditionalArms(
 			validateSemanticInitializerValue(state, value, destination, default, callArgument,
 				constofExempt);
 	}
+	return true;
+}
+
+/// Reports whether [bound] names a function (not a bound method, which is a delegate).
+bool bodyIsFunctionReference(SemanticBodyBindState* state, SemanticBoundExpressionDescriptor bound)
+{
+	if (bound.category != SemanticValueCategory.CALLABLE || (uint)bound.referencedSymbol == 0)
+		return false;
+	SemanticTypeKind kind = state.types.getType(semanticUnqualifiedType(state.types,
+		bound.type)).getKind();
+	return kind != SemanticTypeKind.DELEGATE && kind != SemanticTypeKind.ONCE
+		&& kind != SemanticTypeKind.ASYNC;
+}
+
+/// Reports the arms of a conditional whose two arms both name functions, written where a
+/// `delegate` is required: the conditional has the `fn` type of its arms, which carries no
+/// context to convert to a delegate. Returns whether it reported.
+bool bodyFunctionArmsForDelegate(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination)
+{
+	SemanticTypeCreateResult canonical = state.types.canonicalType(destination, state.target);
+	if (!canonical.succeeded() || state.types.getType(semanticUnqualifiedType(state.types,
+			canonical.type)).getKind() != SemanticTypeKind.DELEGATE)
+		return false;
+	SyntaxNodeDescriptor first = expressionNthChildExpression(state.tree, expression, 1);
+	SyntaxNodeDescriptor second = expressionNthChildExpression(state.tree, expression, 2);
+	if (first.id == (SyntaxId)0 || second.id == (SyntaxId)0)
+		return false;
+	SemanticBoundExpressionDescriptor firstBound = describeSemanticExpression(state.types,
+		state.signatures, state.symbols, state.tree, first, state.locals[..state.localCount],
+		state.signature, state.target, state.constants);
+	SemanticBoundExpressionDescriptor secondBound = describeSemanticExpression(state.types,
+		state.signatures, state.symbols, state.tree, second, state.locals[..state.localCount],
+		state.signature, state.target, state.constants);
+	if (!bodyIsFunctionReference(state, firstBound) || !bodyIsFunctionReference(state, secondBound))
+		return false;
+	reportBodyCopyFailure(state, first.span, firstBound, destination);
+	reportBodyCopyFailure(state, second.span, secondBound, destination);
 	return true;
 }
 
@@ -2596,9 +2638,12 @@ bool bodyNumericArrayLiteralHandled(
 	if (expression.kind != SyntaxNodeKind.ARRAY_EXPRESSION || destination.isNone())
 		return false;
 	SemanticTypeDescriptor array = state.types.getType(destination);
-	if (array.getKind() != SemanticTypeKind.ARRAY || array.relatedType.isNone()
-		|| !bodySemanticTypeIsNumeric(state.types, array.relatedType)
-		|| state.types.getType(array.relatedType).getKind() != SemanticTypeKind.PRIMITIVE)
+	if (array.getKind() != SemanticTypeKind.ARRAY || array.relatedType.isNone())
+		return false;
+	// A `const` element is checked as the plain number type, as an element of a mutable array is.
+	SemanticTypeId elementType = semanticUnqualifiedType(state.types, array.relatedType);
+	if (!bodySemanticTypeIsNumeric(state.types, elementType)
+		|| state.types.getType(elementType).getKind() != SemanticTypeKind.PRIMITIVE)
 		return false;
 	SyntaxNodeDescriptor elements = bodyDirectNode(state.tree, expression,
 		SyntaxNodeKind.EXPRESSION_LIST, 0);
@@ -2610,7 +2655,7 @@ bool bodyNumericArrayLiteralHandled(
 		if (!state.tree.getChild(elements.id, index, out child)
 			|| child.kind != SyntaxChildKind.NODE || !bodyIsExpressionKind(child.node.kind))
 			continue;
-		validateSemanticInitializerValue(state, child.node, array.relatedType, default,
+		validateSemanticInitializerValue(state, child.node, elementType, default,
 			callArgument);
 	}
 	return true;
@@ -2630,7 +2675,8 @@ bool bodyPointerArrayLiteralHandled(
 		return false;
 	SemanticTypeDescriptor array = state.types.getType(destination);
 	if (array.getKind() != SemanticTypeKind.ARRAY || array.relatedType.isNone()
-		|| state.types.getType(array.relatedType).getKind() != SemanticTypeKind.POINTER)
+		|| (state.types.getType(array.relatedType).getKind() != SemanticTypeKind.POINTER
+			&& state.types.getType(array.relatedType).getKind() != SemanticTypeKind.FUNCTION))
 		return false;
 	SemanticTypeId pointee = state.types.getType(array.relatedType).relatedType;
 	SyntaxNodeDescriptor elements = bodyDirectNode(state.tree, expression,
@@ -2712,6 +2758,15 @@ bool bodyReportFixedStructCopy(
 		return false;
 	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.FIXED_STRUCT_COPY, expression.span);
 	return true;
+}
+
+/// Tells whether [type] is the state of a `struct iter` generator held by value, which is a fixed
+/// struct that the compiler generates.
+bool bodyTypeIsStructIteratorState(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	type = semanticUnqualifiedType(state.types, type);
+	return !state.types.iteratorStateYield(type).isNone()
+		&& state.types.getType(type).getKind() == SemanticTypeKind.STRUCT;
 }
 
 /// Tells whether [type], through aliases and qualifiers, is a fixed struct held by value.
@@ -4957,8 +5012,13 @@ internal void validateSemanticResultConversion(
 		&& bodyCharacterLiteralFitsTarget(state, expression, bound.type, destination)
 		&& semanticNumericLiteralTakesTarget(state.types, state.tree, expression, destination))
 		bound.type = destination;
-	if (bodyReportFixedStructCopy(state, expression, bound, destination))
+	// A fixed struct (an iterator state is one) cannot be handed back by value, whatever the
+	// expression is: the caller's storage would hold a copy.
+	if (bodyTypeIsFixedStruct(state, destination) || bodyTypeIsStructIteratorState(state, destination))
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.FIXED_STRUCT_COPY, expression.span);
 		return;
+	}
 	if (!bodyValueCopyConverts(state, expression, bound, destination))
 		reportBodyCopyFailure(state, semanticFoldDiagnosticSpan(state, expression), bound,
 			destination);
