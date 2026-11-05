@@ -260,7 +260,7 @@ Completed stages retain their historical estimate columns:
 | [x] | B7.9 | Complete the working compile/materialize/build/run slice with real Hello World | 6 | 7 | 5 | 9 |
 | [x] | B7.10 | Lower erased generics, capabilities, and representation-carrier bodies | 8 | 10 | 3 | 10 |
 | [x] | B7.11 | Lower checked errors and all exceptional/control-transfer cleanup | 6 | 9 | 4 | 9 |
-| [ ] | B7.12 | Lower lambdas and closures | 6 | 8 | 2 | 8 |
+| [x] | B7.12 | Lower lambdas and closures | 6 | 8 | 2 | 8 |
 | [x] | B7.13 | Lower synchronous iterators and generators | 7 | 9 | 3 | 9 |
 | [ ] | B7.14 | Lower async methods and async generators | 9 | 10 | 4 | 10 |
 | [x] | B7.15 | Add the `LOG` opcode, `WirLogKind`, and verifier/WIRS for one scalar kind end to end | 4 | 8 | 3 | 10 |

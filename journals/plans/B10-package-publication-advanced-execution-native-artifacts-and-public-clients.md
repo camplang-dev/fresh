@@ -368,6 +368,9 @@ Work:
 - Add Camp API/CLI executable/static/shared artifact requests, extension/target
   selection, dependency closure, plans/manifests, atomic sinks, reproducibility,
   and normal static Waystone runtime integration without a C compiler.
+- Complete captured native callback contexts over B7.8 FFI/import lowering and
+  B7.12 lambda contexts, including exact ownership and teardown after native
+  return.
 
 Tests:
 

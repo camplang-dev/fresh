@@ -587,28 +587,25 @@ Work:
 - Lower noncapturing and capturing lambdas, delegate/once targets, capture modes,
   owned hidden contexts, nested closures, receiver capture, checked errors, and
   context destruction using B7.6 callable representations and B7.11 cleanup.
-  Lower `postpone` call capture into once-shaped targets.
 - Retain every generic capability required after capture in generated closure
   state; B7.10 only owns noncapturing/non-suspending capability transport.
-- Complete captured native callback contexts over B7.8 FFI/import lowering,
-  including exact ownership and teardown after native return.
 
 Tests:
 
 - Execute capture-by-value/reference/lifetime, nested/escaping/once, receiver,
-  error, destruction, native callback, forbidden stack/suspension escape, and
-  one representative build/run case through B7.9.
+  error, destruction, forbidden stack/suspension escape, and one representative
+  build/run case through B7.9.
 
 Completion criteria:
 
-- [ ] Every supported capture mode executes exact values and retains/releases
+- [x] Every supported capture mode executes exact values and retains/releases
   context storage at the specified lifetime.
-- [ ] Noncapturing/capturing and delegate/once forms use the correct callable
+- [x] Noncapturing/capturing and delegate/once forms use the correct callable
   representation with no unsafe implicit conversion.
-- [ ] Lambda context/adapter declarations remain hidden from Camp lookup and map
+- [x] Lambda context/adapter declarations remain hidden from Camp lookup and map
   to their semantic cause in `camp.wir-map`.
-- [ ] Error/unwind and destruction paths release captured ownership exactly once.
-- [ ] A commit with trailer `Beta-Stage: B7.12` is reachable from `HEAD`.
+- [x] Error/unwind and destruction paths release captured ownership exactly once.
+- [x] A commit with trailer `Beta-Stage: B7.12` is reachable from `HEAD`.
 
 ## B7.13 — Synchronous iterators and generators
 
@@ -649,6 +646,9 @@ Work:
   calls before/between/after suspension under the B7.8 import contract.
 - Retain generic capabilities in async state and enforce erased-local lifetime
   and definite-assignment rules across `await`.
+- Lower `postpone` call capture into once-shaped targets (golden group 22), and
+  `new delegate` lambdas that fill an `escaped async` callable, using the B7.12
+  lambda machinery.
 
 Tests:
 
