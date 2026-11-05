@@ -1001,13 +1001,18 @@ Sources: [S07] — Lambdas through Context Deletion; [S04] — lambda constof re
 - [ ] **21-1-06-lambdaReceiverCapture** (O; DEFERRED) — Captured this continues to designate the source receiver.
 - [ ] **21-1-07-expandedLambdaCapture** (O; DEFERRED) — Capturing an expanded value preserves all its components through later invocation.
 - [ ] **21-1-08-lambdaCaptureEscape** (E; DEFERRED) — An escaped context cannot retain a pointer whose proven lifetime is too short.
-- [ ] **21-1-09-lambdaTargetInference** (E; DEFERRED) — A lambda lacking the required target shape receives a diagnostic instead of an invented signature.
+- [x] **21-1-09-lambdaTargetInference** (E, PASSING) — A lambda lacking the required target shape receives a diagnostic instead of an invented signature: an `auto` declaration and a lambda called where it is written give an untyped parameter no type, each untyped parameter is reported, and a written parameter type needs no target. Same lines as the bootstrap.
 - [ ] **21-1-10-lambdaConstofScope** (E; DEFERRED) — Lambda constof anchors obey their own signature restrictions rather than capturing outer anchor identities.
 - [ ] **21-1-11-lambdaAllocatorRetention** (O; DEFERRED) — A logging allocator proves escaped context release uses the allocator retained at creation.
 - [ ] **21-1-12-ownedDelegateDeletion** (O; DEFERRED) — Deleting an owned delegate releases its context once without invoking its target.
 - [ ] **21-1-13-onceVoidCleanup** (O; DEFERRED) — An owning once callable releases its context after its void body finishes.
 - [ ] **21-1-14-onceResultCleanup** (O; DEFERRED) — A result-bearing once callable preserves the result before releasing its context.
 - [ ] **21-1-15-contextDeletionSyntax** (E; DEFERRED) — Unsupported context-deletion syntax is rejected rather than accepted as an ownership operation.
+- [x] **21-1-19-lambdaShapeMismatch** (E, PASSING) — A lambda whose parameter count, parameter type or result does not fit the callable type it fills is rejected at the mismatch, in an expression body and in a block body; a value returned from a block body whose target returns void is rejected while an expression body on a void target is a statement; a lambda written where no callable fits is rejected. Same lines as the bootstrap. Addition approved with the lambda plan.
+- [x] **21-1-20-lambdaOverloadRejected** (E, PASSING) — A lambda has no independent type to select an overload by, so an overloaded call needs an explicit cast on it, while a call with one candidate gives the lambda its target. Same line as the bootstrap. Addition approved with the lambda plan.
+- [x] **21-1-24-lambdaControlBoundary** (E, PASSING) — `break`, `continue`, `goto`, `yield` and `await` do not reach past a lambda to the loop, label, iterator or async function around it. Same lines as the bootstrap. Addition approved with the lambda plan.
+- [x] **21-1-25-lambdaNameReuse** (E, PASSING) — A local declared inside a lambda body cannot reuse a name of the enclosing function or of the lambda's own parameters, while sibling lambdas may name their parameters and locals alike. Lambda parameters themselves are not covered: the bootstrap lets a lambda parameter shadow an enclosing name, which awaits the owner's ruling. Addition approved with the lambda plan.
+- [x] **21-1-31-newDelegateTargets** (E, PASSING) — A `new delegate` fills only an escaped delegate slot, an ordinary lambda cannot fill one, and under `#within explicit` a `new delegate` needs an allocation context (a `within` prefix, statement or parameter). Same lines as the bootstrap. Addition approved with the lambda plan.
 
 ### 21-2. Syntax-only coverage
 

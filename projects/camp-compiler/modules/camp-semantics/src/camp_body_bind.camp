@@ -26,6 +26,9 @@ internal struct SemanticBodyBindState
 	uint targetedArrayCount;
 	/// More were marked than fit, so none is known to be untargeted.
 	bool targetedOverflow;
+	/// The lambdas of the body in source order, allocated when the first one is found.
+	SemanticLambdaFrame[] frames;
+	uint frameCount;
 }
 
 /// Binds one requested body and only the callable bodies it directly depends on.
@@ -121,6 +124,7 @@ SemanticBodyBindResult bindSemanticBodyCore(
 		record,
 		locals,
 	};
+	finally { if (state.frames.elements != null) analysis.releaseLambdaFrameStorage((escaped)state.frames); }
 	seedSemanticParameters(&state);
 	collectSemanticBodyLocals(&state);
 	bindSemanticBodyNodes(&state);
@@ -382,6 +386,8 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 		}
 		if (bodyIsStatementKind(node.kind))
 			state.record.summary.boundStatementCount++;
+		if (node.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+			validateSemanticLambdaBody(state, node);
 		if (node.kind == SyntaxNodeKind.LABEL_STATEMENT)
 			validateSemanticLabel(state, node);
 		if (node.kind == SyntaxNodeKind.FINALLY_EXPRESSION)
@@ -447,7 +453,7 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 			validateSemanticInitializerShape(state, node);
 		else if (node.kind == SyntaxNodeKind.UNARY_EXPRESSION
 			&& bodyNodeHasToken(state.tree, node, "await")
-			&& !state.record.summary.asyncBody)
+			&& (!state.record.summary.asyncBody || bodyLambdaFrameAt(state, node.span) != 0))
 			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_AWAIT, node.span);
 		else if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT)
 			validateSemanticKeyword(state, node);
@@ -1428,6 +1434,8 @@ void collectSemanticBodyLocals(SemanticBodyBindState* state)
 			inferSemanticOutAutoLocal(state, node);
 			inferSemanticForeachAutoLocal(state, node);
 		}
+		else if (node.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+			bindSemanticLambdaFrame(state, node);
 		else if (node.kind == SyntaxNodeKind.LAMBDA_PARAMETER)
 			bindSemanticControlLocal(state, node);
 	}
@@ -1452,10 +1460,21 @@ void bodyCheckLocalDeclaration(
 		return;
 	}
 	// A local may not reuse the name of a local or parameter whose scope still holds this
-	// declaration, in the same block or an enclosing one.
+	// declaration, in the same block or an enclosing one. A lambda parameter shadows what encloses
+	// the lambda, and conflicts only with the other parameters of its own lambda.
+	TextSpan lambdaSpan = default;
+	if (target.kind == SyntaxNodeKind.LAMBDA_PARAMETER)
+	{
+		SyntaxNodeDescriptor lambda = state.tree.getParent(target.id);
+		if (lambda.kind == SyntaxNodeKind.LAMBDA_PARAMETER_LIST)
+			lambda = state.tree.getParent(lambda.id);
+		lambdaSpan = lambda.span;
+	}
 	for (uint index = 0; index < state.localCount; index++)
 	{
 		SemanticLocalRecord* earlier = &state.locals[index];
+		if (lambdaSpan.length != 0 && !bodySpanContains(lambdaSpan, earlier.declarationSpan))
+			continue;
 		if (earlier.declarationSpan.start < target.span.start
 			&& earlier.scopeEnd > target.span.start
 			&& bodyTextEquals(earlier.nameCharacters[..earlier.nameLength], name))
@@ -1797,6 +1816,8 @@ void bindSemanticControlLocal(
 	local.assigned = true;
 	local.writable = true;
 	local.firstAssignmentStart = 0;
+	if (target.kind == SyntaxNodeKind.LAMBDA_PARAMETER)
+		bindSemanticLambdaParameter(state, target, local);
 	// A `foreach (stackalloc T item in ...)` target is storage of one resume, assigned by the loop
 	// head on every pass, so a read after a `yield` of the same pass sees it unassigned.
 	local.stackallocStorage = bodyNodeHasToken(state.tree, target, "stackalloc");
@@ -3438,7 +3459,7 @@ void validateSemanticSelectedCall(
 		state.signatures, selected);
 	if (error.owner.isNone() || bodyCallHasCatchArgument(state.tree, postfix)
 		|| bodyTryHandlesError(state, call, error.type, true)
-		|| bodySignatureHandlesThrown(state, error.type))
+		|| bodySignatureHandlesThrown(state, error.type, call.span))
 		return;
 	SourceLocation related = { selected.document, error.span };
 	TextSpan unhandledSpan = bodyLastIdentifierSpan(state.tree, primary);
@@ -3716,7 +3737,7 @@ void validateSemanticCallableValueCall(
 		return;
 	SemanticTypeId thrownType = state.types.getComponent(callable.componentStart + thrownOrdinal);
 	if (bodyTryHandlesError(state, call, thrownType, true)
-		|| bodySignatureHandlesThrown(state, thrownType))
+		|| bodySignatureHandlesThrown(state, thrownType, call.span))
 		return;
 	SourceLocation related = { state.signature.document, state.signature.span };
 	TextSpan unhandledSpan = bodyLastIdentifierSpan(state.tree, primary);
@@ -4371,8 +4392,13 @@ SemanticParameterDescriptor bodyFirstThrownParameter(
 
 bool bodySignatureHandlesThrown(
 	SemanticBodyBindState* state,
-	SemanticTypeId errorType)
+	SemanticTypeId errorType,
+	TextSpan site = default)
 {
+	// A lambda reports an error only through the thrown slot of the callable it fills.
+	uint frame = site.length == 0 ? 0 : bodyLambdaFrameAt(state, site);
+	if (frame != 0)
+		return bodyLambdaHandlesThrown(state, frame, errorType);
 	// A generator reports an error through the thrown slot of its iterator type.
 	SemanticTypeId generatorThrown = state.signature.generatorThrownType;
 	if (!generatorThrown.isNone() && (generatorThrown == errorType || (!errorType.isNone()
@@ -4407,7 +4433,8 @@ bool bodyTryHandlesError(
 		if (!tree.getNode(index, out candidate)
 			|| candidate.kind != SyntaxNodeKind.KEYWORD_STATEMENT
 			|| !bodySpanContains(candidate.span, node.span)
-			|| !bodyKeywordEquals(tree, candidate, "try"))
+			|| !bodyKeywordEquals(tree, candidate, "try")
+			|| !bodyLambdaHoldsTry(state, node, candidate))
 			continue;
 		SyntaxNodeDescriptor parent = tree.getParent(candidate.id);
 		bool afterTry = false;
@@ -4484,11 +4511,13 @@ void validateSemanticKeyword(
 	fixed char[16] keyword = default;
 	uint length = bodyFirstToken(state.tree, statement, keyword);
 	const char[] text = keyword[..length];
+	// A lambda is not the declaration: it is neither async nor an iterator, whatever holds it.
+	uint lambdaFrame = bodyLambdaFrameAt(state, statement.span);
 	if (bodyTextEquals(text, "foreach"))
 		validateSemanticForeachSource(state, statement);
-	if (bodyTextEquals(text, "await") && !state.record.summary.asyncBody)
+	if (bodyTextEquals(text, "await") && (!state.record.summary.asyncBody || lambdaFrame != 0))
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_AWAIT, statement.span);
-	if (bodyTextEquals(text, "yield") && !state.record.summary.iteratorBody)
+	if (bodyTextEquals(text, "yield") && (!state.record.summary.iteratorBody || lambdaFrame != 0))
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_YIELD, statement.span);
 	if (bodyTextEquals(text, "throw"))
 	{
@@ -4497,7 +4526,7 @@ void validateSemanticKeyword(
 			? default : describeSemanticExpression(state.types, state.signatures,
 				state.symbols, state.tree, expression, state.locals[..state.localCount],
 				state.signature, state.target, state.constants);
-		if (state.record.summary.generatorBody && expression.id != (SyntaxId)0
+		if (state.record.summary.generatorBody && lambdaFrame == 0 && expression.id != (SyntaxId)0
 			&& !bodyTryHandlesError(state, statement, bound.type, true))
 		{
 			// A generator reports an error only through the thrown slot of its iterator type.
@@ -4511,7 +4540,8 @@ void validateSemanticKeyword(
 			else if (!bodySignatureHandlesThrown(state, bound.type))
 				validateSemanticResultConversion(state, statement, state.signature.generatorThrownType);
 		}
-		else if (expression.id == (SyntaxId)0 || !(bodySignatureHandlesThrown(state, bound.type)
+		else if (expression.id == (SyntaxId)0 || !(bodySignatureHandlesThrown(state, bound.type,
+				statement.span)
 			|| bodyTryHandlesError(state, statement, bound.type, true)))
 		{
 			// The thrown value is not at fault: the statement has nowhere to send it, so the error is
@@ -4532,7 +4562,9 @@ void validateSemanticKeyword(
 			bodyTextEquals(text, "continue")))
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CONTROL_FLOW,
 			statement.span);
-	if (bodyTextEquals(text, "return"))
+	if (bodyTextEquals(text, "return") && lambdaFrame != 0)
+		validateSemanticLambdaReturn(state, lambdaFrame, statement);
+	else if (bodyTextEquals(text, "return"))
 	{
 		bool hasExpression = bodyHasExpressionDescendant(state.tree, statement);
 		bool voidResult = state.types.getType(state.signature.resultType).kind
@@ -4546,9 +4578,9 @@ void validateSemanticKeyword(
 		if (hasExpression && !voidResult && !state.record.summary.generatorBody)
 			validateSemanticResultConversion(state, statement, state.signature.resultType);
 	}
-	if (bodyTextEquals(text, "yield") && state.record.summary.iteratorBody)
+	if (bodyTextEquals(text, "yield") && state.record.summary.iteratorBody && lambdaFrame == 0)
 		validateSemanticResultConversion(state, statement, state.signature.resultType);
-	if (bodyTextEquals(text, "yield") && state.record.summary.generatorBody
+	if (bodyTextEquals(text, "yield") && state.record.summary.generatorBody && lambdaFrame == 0
 		&& bodyInsideFinallyBlock(state.tree, statement))
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.YIELD_IN_FINALLY, statement.span);
 	// A `do` statement holds no condition: its `while (condition)` is the sibling statement.
@@ -4851,10 +4883,11 @@ bool bodyReturnsReceiver(SemanticBodyBindState* state, SyntaxNodeDescriptor expr
 	return bodyReturnsReceiver(state, bodyFirstDirectNode(state.tree, expression));
 }
 
-void validateSemanticResultConversion(
+internal void validateSemanticResultConversion(
 	SemanticBodyBindState* state,
 	SyntaxNodeDescriptor statement,
-	SemanticTypeId destination)
+	SemanticTypeId destination,
+	bool lambdaResult = false)
 {
 	SyntaxNodeDescriptor expression = bodyFirstExpressionDescendant(state.tree, statement);
 	if (expression.id == (SyntaxId)0)
@@ -4866,14 +4899,14 @@ void validateSemanticResultConversion(
 	}
 	if (validateSemanticConstofStore(state, expression, destination))
 		return;
-	if (((uint)state.signature.getFlags() & (uint)SemanticCallableFlags.RETURNS_THIS) != 0
+	if (!lambdaResult && ((uint)state.signature.getFlags() & (uint)SemanticCallableFlags.RETURNS_THIS) != 0
 		&& !bodyReturnsReceiver(state, expression))
 	{
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.THIS_RESULT_NOT_RECEIVER,
 			expression.span);
 		return;
 	}
-	if (((uint)state.signature.getFlags() & (uint)SemanticCallableFlags.RETURNS_CLASSTYPE) != 0
+	if (!lambdaResult && ((uint)state.signature.getFlags() & (uint)SemanticCallableFlags.RETURNS_CLASSTYPE) != 0
 		&& bodyReportClasstypeNarrowing(state, expression))
 		return;
 	if (validateSemanticConditionalArms(state, expression, destination))
@@ -4973,7 +5006,8 @@ void validateSemanticLabel(
 		if (!state.tree.getNode(index, out earlier)
 			|| earlier.kind != SyntaxNodeKind.LABEL_STATEMENT
 			|| earlier.span.start >= label.span.start
-			|| !bodySpanContains(state.body.span, earlier.span))
+			|| !bodySpanContains(state.body.span, earlier.span)
+			|| bodyLambdaFrameAt(state, earlier.span) != bodyLambdaFrameAt(state, label.span))
 			continue;
 		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] other = default;
 		uint otherLength = bodyFirstIdentifier(state.tree, earlier, other);
@@ -4999,7 +5033,8 @@ bool bodyHasLabel(
 		SyntaxNodeDescriptor node = default;
 		if (!state.tree.getNode(index, out node)
 			|| node.kind != SyntaxNodeKind.LABEL_STATEMENT
-			|| !bodySpanContains(state.body.span, node.span))
+			|| !bodySpanContains(state.body.span, node.span)
+			|| bodyLambdaFrameAt(state, node.span) != bodyLambdaFrameAt(state, statement.span))
 			continue;
 		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] label = default;
 		uint labelLength = bodyFirstIdentifier(state.tree, node, label);
@@ -5297,7 +5332,7 @@ void validateSemanticForeachThrown(
 		? state.types.iteratorThrownType(iteratorType)
 		: semanticIteratorThrownType(state.types, state.signatures, state.symbols, iteratorType);
 	if (thrownType.isNone() || bodyTryHandlesError(state, statement, thrownType, true)
-		|| bodySignatureHandlesThrown(state, thrownType))
+		|| bodySignatureHandlesThrown(state, thrownType, statement.span))
 		return;
 	SyntaxNodeDescriptor call = bodyDirectNode(state.tree, source, SyntaxNodeKind.CALL_POSTFIX, 0);
 	TextSpan location = source.kind == SyntaxNodeKind.POSTFIX_EXPRESSION && (uint)call.id != 0
@@ -6802,7 +6837,7 @@ internal uint bodyFirstToken(
 
 /// Finds the one declared callable a call that resolved to nothing names, so its arguments can
 /// still be checked by name. A name shared by several callables, or by none, finds nothing.
-SemanticSignatureId bodyUniqueNamedCallee(
+internal SemanticSignatureId bodyUniqueNamedCallee(
 	SemanticBodyBindState* state,
 	SyntaxNodeDescriptor node)
 {
@@ -7121,6 +7156,9 @@ bool bodyHasControlAncestor(
 	SyntaxNodeDescriptor parent = tree.getParent(node.id);
 	while (parent.id != (SyntaxId)0)
 	{
+		// A lambda is a function of its own: control does not leave it.
+		if (parent.kind == SyntaxNodeKind.LAMBDA_BODY)
+			return false;
 		if (parent.kind == SyntaxNodeKind.KEYWORD_STATEMENT)
 		{
 			fixed char[16] keyword = default;

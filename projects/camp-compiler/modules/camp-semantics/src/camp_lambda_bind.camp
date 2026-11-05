@@ -1,0 +1,559 @@
+namespace Camp;
+
+internal inline uint SEMANTIC_LAMBDA_FRAME_CAPACITY = 256;
+
+/// The slot a lambda is written in: the declaration, parameter, result or field that will hold it.
+internal struct SemanticLambdaSlot
+{
+	/// The syntax gives the lambda a slot, even when the type of that slot could not be found.
+	bool known;
+	SemanticTypeId type;
+	/// The slot is written `escaped`.
+	bool escapedSlot;
+}
+
+/// One lambda expression of the body being bound, with the callable shape its slot requires.
+/// @remarks Frames are built in source order, so a lambda follows the lambdas it is written in.
+/// Inside a lambda's body the frame stands in for the declaration's own signature: its result
+/// is what `return` converts to, and `break`, `continue`, `goto`, `yield` and `await` do not
+/// reach past it.
+internal struct SemanticLambdaFrame
+{
+	SyntaxId syntax;
+	/// The whole lambda expression.
+	TextSpan span;
+	/// The `LAMBDA_BODY`: everything inside it belongs to the lambda.
+	TextSpan bodySpan;
+	/// The 1-based frame of the lambda this one is written in, zero for one written in the declaration.
+	uint parent;
+	SemanticLambdaSlot slot;
+	/// The callable the slot reads as, with a callable newtype read through to its callable;
+	/// none when the slot is unknown, unresolved or not callable.
+	SemanticTypeId target;
+	/// The result that `return` converts to; none when the target is unknown.
+	SemanticTypeId result;
+	bool resultVoid;
+	bool newDelegate;
+	/// The lambda is written with a `within (allocator)` prefix.
+	bool hasWithin;
+}
+
+/// Finds the innermost lambda whose body holds [span], as a 1-based frame, or zero when [span]
+/// is written in the declaration itself.
+internal uint bodyLambdaFrameAt(SemanticBodyBindState* state, TextSpan span)
+{
+	for (uint index = state.frameCount; index > 0; index--)
+	{
+		TextSpan body = state.frames[index - 1].bodySpan;
+		if (bodySpanContains(body, span) && !(body.start == span.start && body.length == span.length))
+			return index;
+	}
+	return 0;
+}
+
+/// Finds the frame of the lambda expression [syntax], as a 1-based frame, or zero.
+uint bodyLambdaFrameOf(SemanticBodyBindState* state, SyntaxId syntax)
+{
+	for (uint index = state.frameCount; index > 0; index--)
+		if (state.frames[index - 1].syntax == syntax)
+			return index;
+	return 0;
+}
+
+/// Counts the parameters [lambda] writes.
+uint bodyLambdaParameterCount(SemanticBodyBindState* state, SyntaxNodeDescriptor lambda)
+{
+	uint count = 0;
+	for (uint child = 0; child < lambda.childCount; child++)
+	{
+		SyntaxChildDescriptor entry = default;
+		if (!state.tree.getChild(lambda.id, child, out entry) || entry.kind != SyntaxChildKind.NODE)
+			continue;
+		if (entry.node.kind == SyntaxNodeKind.LAMBDA_PARAMETER)
+			count++;
+		else if (entry.node.kind == SyntaxNodeKind.LAMBDA_PARAMETER_LIST)
+			for (uint inner = 0; inner < entry.node.childCount; inner++)
+			{
+				SyntaxChildDescriptor parameter = default;
+				if (state.tree.getChild(entry.node.id, inner, out parameter)
+					&& parameter.kind == SyntaxChildKind.NODE
+					&& parameter.node.kind == SyntaxNodeKind.LAMBDA_PARAMETER)
+					count++;
+			}
+	}
+	return count;
+}
+
+/// Returns the zero-based position of [parameter] among the parameters of its lambda.
+uint bodyLambdaParameterOrdinal(SemanticBodyBindState* state, SyntaxNodeDescriptor parameter)
+{
+	SyntaxNodeDescriptor lambda = state.tree.getParent(parameter.id);
+	if (lambda.kind == SyntaxNodeKind.LAMBDA_PARAMETER_LIST)
+		lambda = state.tree.getParent(lambda.id);
+	uint ordinal = 0;
+	for (uint child = 0; child < lambda.childCount; child++)
+	{
+		SyntaxChildDescriptor entry = default;
+		if (!state.tree.getChild(lambda.id, child, out entry) || entry.kind != SyntaxChildKind.NODE)
+			continue;
+		if (entry.node.id == parameter.id)
+			return ordinal;
+		if (entry.node.kind == SyntaxNodeKind.LAMBDA_PARAMETER)
+			ordinal++;
+		else if (entry.node.kind == SyntaxNodeKind.LAMBDA_PARAMETER_LIST)
+			for (uint inner = 0; inner < entry.node.childCount; inner++)
+			{
+				SyntaxChildDescriptor sibling = default;
+				if (!state.tree.getChild(entry.node.id, inner, out sibling)
+					|| sibling.kind != SyntaxChildKind.NODE
+					|| sibling.node.kind != SyntaxNodeKind.LAMBDA_PARAMETER)
+					continue;
+				if (sibling.node.id == parameter.id)
+					return ordinal;
+				ordinal++;
+			}
+	}
+	return ordinal;
+}
+
+/// Reads the prefix of [lambda]: a `within (allocator)` and a `new delegate`.
+void bodyLambdaReadHeader(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor lambda,
+	SemanticLambdaFrame* frame)
+{
+	uint headerStart = lambda.span.start;
+	uint headerEnd = lambda.span.start + lambda.span.length;
+	for (uint child = 0; child < lambda.childCount; child++)
+	{
+		SyntaxChildDescriptor entry = default;
+		if (!state.tree.getChild(lambda.id, child, out entry) || entry.kind != SyntaxChildKind.NODE)
+			continue;
+		if (entry.node.kind == SyntaxNodeKind.LAMBDA_PARAMETER
+			|| entry.node.kind == SyntaxNodeKind.LAMBDA_PARAMETER_LIST)
+		{
+			headerEnd = entry.node.span.start;
+			break;
+		}
+		if (bodyIsExpressionKind(entry.node.kind))
+		{
+			frame.hasWithin = true;
+			headerStart = entry.node.span.start + entry.node.span.length;
+		}
+	}
+	if (headerEnd <= headerStart)
+		return;
+	SyntaxNodeDescriptor header = lambda;
+	header.span = { headerStart, headerEnd - headerStart };
+	frame.newDelegate = bodyNodeHasToken(state.tree, header, "new");
+}
+
+/// Reads [type] as the callable a lambda can fill: a function, delegate, once or async type, or a
+/// callable newtype of one. Returns none for any other type.
+SemanticTypeId bodyLambdaCallable(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	if (type.isNone())
+		return (SemanticTypeId)0;
+	SemanticTypeId carrier = semanticCallableCarrier(state.types,
+		semanticErasedPayload(state.types, semanticUnqualifiedType(state.types, type)));
+	return semanticCallableTypeKind(state.types.getType(carrier).getKind())
+		? carrier : (SemanticTypeId)0;
+}
+
+/// Reports whether a type that is not callable is a definite wrong target rather than one the
+/// binder could not resolve.
+bool bodyLambdaTargetIsWrong(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	SemanticTypeKind kind = state.types.getType(semanticUnqualifiedType(state.types, type)).getKind();
+	return kind != SemanticTypeKind.NONE && kind != SemanticTypeKind.ERROR
+		&& kind != SemanticTypeKind.GENERIC_PARAMETER && kind != SemanticTypeKind.ALIAS;
+}
+
+/// Finds the local whose declaration is [target].
+nuint bodyFindDeclaredLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor target)
+{
+	for (uint index = 0; index < state.localCount; index++)
+		if (state.locals[index].declarationSpan.start == target.span.start
+			&& state.locals[index].declarationSpan.length == target.span.length)
+			return index;
+	return state.localCount;
+}
+
+/// Finds the slot the call argument [argument] fills: the matching parameter of the callee the
+/// call selects, with the callee's own type arguments applied.
+SemanticLambdaSlot bodyLambdaArgumentSlot(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor argument)
+{
+	SemanticLambdaSlot slot = default;
+	SyntaxNodeDescriptor list = state.tree.getParent(argument.id);
+	SyntaxNodeDescriptor owner = state.tree.getParent(list.id);
+	SyntaxNodeDescriptor call = owner.kind == SyntaxNodeKind.CALL_POSTFIX
+		? state.tree.getParent(owner.id) : owner;
+	if (list.kind != SyntaxNodeKind.ARGUMENT_LIST
+		|| (call.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+			&& call.kind != SyntaxNodeKind.CONSTRUCTION_EXPRESSION))
+		return slot;
+	// An argument fills a slot even when the callee that owns it did not resolve.
+	slot.known = true;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(state.types,
+		state.signatures, state.symbols, state.tree, call, state.locals[..state.localCount],
+		state.signature, state.target, state.constants);
+	SemanticSignatureId selectedId = bound.getSelectedSignature();
+	if (selectedId.isNone())
+		selectedId = bodyUniqueNamedCallee(state, call);
+	if (selectedId.isNone())
+		return slot;
+	SemanticSignatureDescriptor selected = state.signatures.getSignature(selectedId);
+	uint capabilityMask = semanticWrittenCapabilityMask(state.tree, state.signatures, selected,
+		list);
+	SemanticArgumentBinding binding = default;
+	semanticBindSignatureArguments(state.signatures, selected.id, state.tree, list,
+		capabilityMask, &binding, false);
+	uint writtenIndex = 0;
+	uint position = 0;
+	uint supplied = uint.MAX;
+	for (uint child = 0; child < list.childCount; child++)
+	{
+		SyntaxChildDescriptor entry = default;
+		if (!state.tree.getChild(list.id, child, out entry) || entry.kind != SyntaxChildKind.NODE
+			|| entry.node.kind != SyntaxNodeKind.ARGUMENT)
+			continue;
+		bool skipped = position < 32 && ((capabilityMask >> position) & 1) != 0;
+		position++;
+		if (skipped)
+			continue;
+		if (entry.node.id == argument.id)
+			supplied = binding.getSlot(writtenIndex);
+		writtenIndex++;
+	}
+	if (supplied >= SEMANTIC_ARGUMENT_BINDING_CAPACITY)
+		return slot;
+	uint valueOrdinal = 0;
+	for (uint ordinal = 0; ordinal < selected.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(selected.id,
+			ordinal);
+		if (parameter.kind != SemanticParameterKind.VALUE
+			|| ((uint)parameter.flags & (uint)SemanticParameterFlags.THROWN) != 0)
+			continue;
+		if (valueOrdinal++ != supplied)
+			continue;
+		slot.type = parameter.type;
+		slot.escapedSlot = parameter.getLifetime().getKind() == SemanticLifetimeKind.ESCAPED;
+		uint genericCount = selected.getGenericParameterCount();
+		if (genericCount != 0)
+		{
+			fixed SemanticTypeId[32] typeArguments = default;
+			bool resolved = genericCount <= typeArguments.length;
+			for (uint index = 0; resolved && index < genericCount; index++)
+			{
+				typeArguments[index] = bound.getGenericTypeArgument(index);
+				resolved = !typeArguments[index].isNone();
+			}
+			slot.type = resolved ? substituteSemanticParameterType(state.signatures, state.types,
+				selected, parameter.type, typeArguments[..genericCount], state.target)
+				: (SemanticTypeId)0;
+		}
+		break;
+	}
+	return slot;
+}
+
+/// Finds the slot the expression [node] fills, from the syntax that surrounds it.
+SemanticLambdaSlot bodyLambdaSlot(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	SemanticLambdaSlot slot = default;
+	SyntaxNodeDescriptor parent = state.tree.getParent(node.id);
+	if (parent.id == (SyntaxId)0)
+		return slot;
+	if (parent.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		return bodyLambdaSlot(state, parent);
+	if (parent.kind == SyntaxNodeKind.ASSIGNMENT)
+	{
+		SyntaxNodeDescriptor declaration = state.tree.getParent(parent.id);
+		SyntaxNodeDescriptor target = declaration.kind == SyntaxNodeKind.DECLARATION_STATEMENT
+			? bodyDirectNode(state.tree, declaration, SyntaxNodeKind.DECLARATION_TARGET, 0) : default;
+		if (target.id == (SyntaxId)0 || bodyNodeHasToken(state.tree, target, "auto"))
+			return slot;
+		nuint local = bodyFindDeclaredLocal(state, target);
+		slot.known = true;
+		if (local < state.localCount)
+			slot.type = state.locals[local].type;
+		return slot;
+	}
+	if (parent.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
+	{
+		SyntaxNodeDescriptor left = bodyFirstDirectNode(state.tree, parent);
+		if (left.id == (SyntaxId)0 || bodyNthDirectExpression(state.tree, parent, 1).id != node.id
+			|| bodyAssignmentIsCompound(state, parent))
+			return slot;
+		slot.known = true;
+		slot.type = describeSemanticExpression(state.types, state.signatures, state.symbols,
+			state.tree, left, state.locals[..state.localCount], state.signature, state.target,
+			state.constants).type;
+		slot.escapedSlot = lifetimeEscapedTarget(state, left);
+		return slot;
+	}
+	if (parent.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, parent, "return"))
+	{
+		slot.known = true;
+		uint frame = bodyLambdaFrameAt(state, parent.span);
+		if (frame != 0)
+			slot.type = state.frames[frame - 1].result;
+		else
+		{
+			slot.type = state.signature.resultType;
+			slot.escapedSlot = state.signature.getResultLifetime().getKind() == SemanticLifetimeKind.ESCAPED;
+		}
+		return slot;
+	}
+	if (parent.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY && parent.id == state.body.id)
+	{
+		slot.known = true;
+		slot.type = state.signature.resultType;
+		slot.escapedSlot = state.signature.getResultLifetime().getKind() == SemanticLifetimeKind.ESCAPED;
+		return slot;
+	}
+	if (parent.kind == SyntaxNodeKind.LAMBDA_BODY)
+	{
+		// The expression body of a lambda is that lambda's result.
+		SyntaxNodeDescriptor outer = state.tree.getParent(parent.id);
+		uint frame = bodyLambdaFrameOf(state, outer.id);
+		if (frame != 0)
+		{
+			slot.known = true;
+			slot.type = state.frames[frame - 1].result;
+		}
+		return slot;
+	}
+	if (parent.kind == SyntaxNodeKind.ARGUMENT)
+		return bodyLambdaArgumentSlot(state, parent);
+	if (parent.kind == SyntaxNodeKind.CAST_EXPRESSION)
+	{
+		slot.known = true;
+		slot.type = describeSemanticExpression(state.types, state.signatures, state.symbols,
+			state.tree, parent, state.locals[..state.localCount], state.signature, state.target,
+			state.constants).type;
+		return slot;
+	}
+	if (parent.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+	{
+		if (expressionNthChildExpression(state.tree, parent, 1).id == node.id
+			|| expressionNthChildExpression(state.tree, parent, 2).id == node.id)
+			return bodyLambdaSlot(state, parent);
+		return slot;
+	}
+	if (parent.kind == SyntaxNodeKind.EXPRESSION_LIST
+		&& state.tree.getParent(parent.id).kind == SyntaxNodeKind.ARRAY_EXPRESSION)
+	{
+		// An element of an array literal fills the element type of the array the literal fills.
+		SemanticLambdaSlot outer = bodyLambdaSlot(state, state.tree.getParent(parent.id));
+		slot.known = outer.known;
+		if (!outer.type.isNone())
+		{
+			SemanticTypeDescriptor array = state.types.getType(semanticUnqualifiedType(state.types,
+				outer.type));
+			if (array.getKind() == SemanticTypeKind.ARRAY || array.getKind() == SemanticTypeKind.FIXED_ARRAY)
+				slot.type = array.relatedType;
+		}
+		return slot;
+	}
+	if (parent.kind == SyntaxNodeKind.INITIALIZER_ITEM)
+	{
+		SyntaxNodeDescriptor items = state.tree.getParent(parent.id);
+		SyntaxNodeDescriptor initializer = state.tree.getParent(items.id);
+		if (initializer.kind != SyntaxNodeKind.INITIALIZER_LIST)
+			return slot;
+		SemanticLambdaSlot outer = bodyLambdaSlot(state, initializer);
+		slot.known = outer.known;
+		SemanticTypeId structType = outer.type.isNone() ? (SemanticTypeId)0
+			: semanticAggregateTargetType(state.types, outer.type);
+		if (structType.isNone())
+			return slot;
+		ulong assigned = 0;
+		uint count = semanticAggregateItemCount(state.tree, initializer);
+		for (uint position = 0; position < count; position++)
+		{
+			uint ordinal = uint.MAX;
+			TextSpan span = default;
+			SemanticAggregateItemStatus status = semanticAggregateResolveItem(state.types,
+				state.tree, structType, initializer, position, &assigned, out ordinal, out span);
+			if (semanticAggregateItem(state.tree, initializer, position).id != parent.id)
+				continue;
+			if (status == SemanticAggregateItemStatus.OK)
+				slot.type = semanticAggregateFieldType(state.types, structType, ordinal);
+			break;
+		}
+		return slot;
+	}
+	return slot;
+}
+
+/// Reports whether a lambda parameter written as [written] fits the slot type [expected] of its target.
+bool bodyLambdaTypesAgree(SemanticBodyBindState* state, SemanticTypeId written, SemanticTypeId expected)
+{
+	if (written == expected || expected.isNone() || written.isNone())
+		return true;
+	SemanticTypeId left = semanticUnqualifiedType(state.types, semanticErasedPayload(state.types, written));
+	SemanticTypeId right = semanticUnqualifiedType(state.types, semanticErasedPayload(state.types, expected));
+	if (left == right)
+		return true;
+	// A type that still names a generic parameter was not fixed by the call, so it cannot disagree.
+	SemanticTypeKind kind = state.types.getType(right).getKind();
+	return kind == SemanticTypeKind.GENERIC_PARAMETER || kind == SemanticTypeKind.GENERIC_INSTANCE
+		|| state.types.getType(left).getKind() == SemanticTypeKind.GENERIC_PARAMETER;
+}
+
+/// Builds the frame of the lambda expression [lambda]: finds the slot it fills, reads the callable
+/// that slot requires, and reports a slot the lambda cannot fill.
+internal void bindSemanticLambdaFrame(SemanticBodyBindState* state, SyntaxNodeDescriptor lambda)
+{
+	SyntaxNodeDescriptor body = bodyDirectNode(state.tree, lambda, SyntaxNodeKind.LAMBDA_BODY, 0);
+	if (body.id == (SyntaxId)0)
+		return;
+	if (state.frames.elements == null)
+		state.frames = state.analysis.createLambdaFrameStorage();
+	if (state.frames.elements == null || state.frameCount == SEMANTIC_LAMBDA_FRAME_CAPACITY)
+	{
+		state.resourceFailed = true;
+		return;
+	}
+	SemanticLambdaFrame frame = default;
+	frame.syntax = lambda.id;
+	frame.span = lambda.span;
+	frame.bodySpan = body.span;
+	frame.parent = bodyLambdaFrameAt(state, lambda.span);
+	bodyLambdaReadHeader(state, lambda, &frame);
+	frame.slot = bodyLambdaSlot(state, lambda);
+	frame.target = bodyLambdaCallable(state, frame.slot.type);
+	if (frame.target.isNone())
+	{
+		// A slot that is no callable cannot take the lambda, and gives its parameters nothing.
+		if (!frame.slot.type.isNone() && bodyLambdaTargetIsWrong(state, frame.slot.type))
+		{
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CONVERSION, lambda.span);
+			frame.slot.known = false;
+		}
+	}
+	else
+	{
+		SemanticTypeDescriptor callable = state.types.getType(frame.target);
+		SemanticTypeKind kind = callable.getKind();
+		frame.result = semanticErasedPayload(state.types, callable.relatedType);
+		frame.resultVoid = state.types.getType(frame.result).getKind() == SemanticTypeKind.VOID;
+		if (bodyLambdaParameterCount(state, lambda) != callable.componentCount)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_PARAMETER_COUNT, lambda.span);
+		bool contextTarget = kind == SemanticTypeKind.DELEGATE || kind == SemanticTypeKind.ASYNC;
+		if (frame.newDelegate && !(frame.slot.escapedSlot && contextTarget))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_NEW_DELEGATE_TARGET, lambda.span);
+		else if (!frame.newDelegate && frame.slot.escapedSlot && contextTarget)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_ESCAPED_REQUIRES_NEW_DELEGATE,
+				lambda.span);
+	}
+	if (frame.newDelegate && !frame.hasWithin && !bodyHasWithinContext(state, lambda)
+		&& bodyRequiresExplicitWithin(state))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NEW_DELEGATE_REQUIRES_WITHIN,
+			lambda.span);
+	state.frames[state.frameCount++] = frame;
+}
+
+/// Gives the local of the lambda parameter [parameter] the type its target requires, and reports a
+/// parameter that has neither a target nor a written type, or a written type that differs from the
+/// target's.
+internal void bindSemanticLambdaParameter(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor parameter,
+	SemanticLocalRecord* local)
+{
+	SyntaxNodeDescriptor lambda = state.tree.getParent(parameter.id);
+	if (lambda.kind == SyntaxNodeKind.LAMBDA_PARAMETER_LIST)
+		lambda = state.tree.getParent(lambda.id);
+	uint index = bodyLambdaFrameOf(state, lambda.id);
+	if (index == 0)
+		return;
+	SemanticLambdaFrame frame = state.frames[index - 1];
+	bool written = bodyDirectNode(state.tree, parameter, SyntaxNodeKind.VALUE_PARAMETER, 0).id
+		!= (SyntaxId)0;
+	if (!frame.slot.known)
+	{
+		if (!written)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_PARAMETER_UNTYPED,
+				parameter.span);
+		return;
+	}
+	if (frame.target.isNone())
+		return;
+	SemanticTypeDescriptor callable = state.types.getType(frame.target);
+	uint ordinal = bodyLambdaParameterOrdinal(state, parameter);
+	if (ordinal >= callable.componentCount)
+		return;
+	SemanticTypeId expected = semanticErasedPayload(state.types,
+		state.types.getComponent(callable.componentStart + ordinal));
+	if (!written)
+		local.type = expected;
+	else if (!bodyLambdaTypesAgree(state, local.type, expected))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_PARAMETER_TYPE,
+			bodyFirstTypeDescendant(state.tree, parameter).span);
+}
+
+/// Checks the expression body of the lambda [lambda] against the result its target requires. A block
+/// body is checked by its `return` statements, and an expression body on a void target is a statement.
+internal void validateSemanticLambdaBody(SemanticBodyBindState* state, SyntaxNodeDescriptor lambda)
+{
+	uint index = bodyLambdaFrameOf(state, lambda.id);
+	if (index == 0)
+		return;
+	SemanticLambdaFrame frame = state.frames[index - 1];
+	SyntaxNodeDescriptor body = bodyDirectNode(state.tree, lambda, SyntaxNodeKind.LAMBDA_BODY, 0);
+	if (frame.target.isNone() || frame.resultVoid
+		|| bodyDirectNode(state.tree, body, SyntaxNodeKind.BLOCK_METHOD_BODY, 0).id != (SyntaxId)0)
+		return;
+	validateSemanticResultConversion(state, body, frame.result, true);
+}
+
+/// Checks a `return` written inside the lambda [frameIndex] against the result its target requires.
+internal void validateSemanticLambdaReturn(
+	SemanticBodyBindState* state,
+	uint frameIndex,
+	SyntaxNodeDescriptor statement)
+{
+	SemanticLambdaFrame frame = state.frames[frameIndex - 1];
+	if (frame.target.isNone())
+		return;
+	bool hasExpression = bodyHasExpressionDescendant(state.tree, statement);
+	if (hasExpression == frame.resultVoid)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_RETURN, statement.span);
+	else if (hasExpression)
+		validateSemanticResultConversion(state, statement, frame.result, true);
+}
+
+/// Reports whether the callable the lambda [frameIndex] fills has a thrown slot that takes [errorType].
+internal bool bodyLambdaHandlesThrown(SemanticBodyBindState* state, uint frameIndex, SemanticTypeId errorType)
+{
+	SemanticTypeId target = state.frames[frameIndex - 1].target;
+	if (target.isNone())
+		return true;
+	SemanticTypeDescriptor callable = state.types.getType(target);
+	for (uint index = 0; index < callable.componentCount; index++)
+	{
+		if (!callable.isThrownParameter(index))
+			continue;
+		SemanticTypeId slot = state.types.getComponent(callable.componentStart + index);
+		if (slot == errorType || (!errorType.isNone()
+			&& classifySemanticConversion(state.types, errorType, slot, state.target).isImplicit()))
+			return true;
+	}
+	return false;
+}
+
+/// Reports whether the `try` [candidate] can handle an error raised at [node]: a `try` outside the
+/// lambda that holds [node] is not running when the lambda is.
+internal bool bodyLambdaHoldsTry(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SyntaxNodeDescriptor candidate)
+{
+	uint frame = bodyLambdaFrameAt(state, node.span);
+	return frame == 0 || bodySpanContains(state.frames[frame - 1].bodySpan, candidate.span);
+}
