@@ -2178,6 +2178,9 @@ void lowerScalarBody(ScalarBodyState* state)
 	scalarSeedCapabilityParameters(state);
 	if (state.shared.failed)
 		return;
+	scalarSeedCapturedEvidence(state);
+	if (state.shared.failed)
+		return;
 	scalarPersistConstructorCapabilities(state, state.statementBlocks[0]);
 	if (state.shared.failed)
 		return;
@@ -2607,6 +2610,40 @@ void scalarSeedCapabilityParameters(ScalarBodyState* state)
 	}
 }
 
+/// Registers the evidence that the lambda being lowered holds in its context as the evidence of
+/// its body, after what its own target slots give. Each is one slot, after the slots of the
+/// captures that come before it.
+void scalarSeedCapturedEvidence(ScalarBodyState* state)
+{
+	for (uint localIndex = 0; localIndex < state.executable.getLocalCount(); localIndex++)
+	{
+		SemanticExecutableLocalDescriptor local = state.executable.getLocal(localIndex);
+		SemanticParameterKind kind = local.getCaptureEvidence();
+		if (kind == SemanticParameterKind.VALUE)
+			continue;
+		if (state.capabilityCount == state.capabilityValues.length)
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return;
+		}
+		SemanticTypeId type = kind == SemanticParameterKind.SIZEOF
+			? state.shared.types.getPrimitive(SemanticPrimitiveKind.NUINT)
+			: kind == SemanticParameterKind.TYPENAMEOF
+			? state.shared.types.getPrimitive(SemanticPrimitiveKind.STRING)
+			: local.getCaptureEvidenceInterface();
+		LoweringValueId value = scalarLoadContextSlot(state, state.statementBlocks[0], state.rootOrigin,
+			scalarCaptureSlotOf(state, local), type);
+		if ((uint)value == 0 || state.shared.failed)
+			return;
+		uint index = state.capabilityCount++;
+		state.capabilityValues[index] = value;
+		state.capabilityKinds[index] = kind;
+		state.capabilityTypes[index] = local.getCaptureEvidenceOperand();
+		state.capabilityInterfaceTypes[index] = kind == SemanticParameterKind.VTABLEOF
+			? local.getCaptureEvidenceInterface() : (SemanticTypeId)0;
+	}
+}
+
 bool scalarSignatureReturnsCompanion(ScalarLoweringState* state,
 	SemanticSignatureDescriptor signature) =>
 	!scalarSignatureCompanionResult(state, signature).isNone();
@@ -2807,6 +2844,11 @@ LoweringValueId scalarThisParameterValue(ScalarBodyState* state, LoweringBlockId
 	for (uint index = 0; index < state.executable.getLocalCount(); index++)
 	{
 		SemanticExecutableLocalDescriptor local = state.executable.getLocal(index);
+		// A lambda holds the receiver of the declaration around it in its context, in the slot
+		// of its capture, which is read where the evidence is needed.
+		if (local.isCaptureReceiver())
+			return scalarLoadContextSlot(state, block, state.rootOrigin,
+				scalarCaptureSlotOf(state, local), scalarBodyType(state, local.getType()));
 		// The generated members of a generator state receive it as `__iterator`.
 		if (!local.isParameter() || (local.getName().compareTo("this") != 0
 			&& local.getName().compareTo("__iterator") != 0))
@@ -2821,6 +2863,20 @@ LoweringValueId scalarThisParameterValue(ScalarBodyState* state, LoweringBlockId
 			state.rootOrigin, operand, 1);
 	}
 	return (LoweringValueId)0;
+}
+
+/// Returns the first slot of the context that holds the capture [local]: after the allocator an
+/// escaped context starts with, and the slots of the captures that come before it.
+uint scalarCaptureSlotOf(ScalarBodyState* state, SemanticExecutableLocalDescriptor local)
+{
+	uint slot = local.isCaptureByValue() ? 1 : 0;
+	for (uint index = 0; index < state.executable.getLocalCount(); index++)
+	{
+		SemanticExecutableLocalDescriptor earlier = state.executable.getLocal(index);
+		if (earlier.getCapture() != 0 && earlier.getCapture() < local.getCapture())
+			slot += scalarCaptureSlots(state, earlier.getType());
+	}
+	return slot;
 }
 
 LoweringFieldId scalarPersistedCapabilityField(
@@ -14229,6 +14285,8 @@ LoweringValueId scalarLowerCapturingLambda(
 	fixed SemanticTypeId[128] leafTypes = default;
 	// A by-value struct is copied into the context after the slots, since a slot holds one pointer.
 	fixed SemanticTypeId[128] copiedStorage = default;
+	// The slots that hold capability evidence by value, in a scoped context too.
+	fixed bool[128] evidenceSlots = default;
 	uint slotCount = 0;
 	uint copiedUnits = 0;
 	bool heap = value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP;
@@ -14273,7 +14331,12 @@ LoweringValueId scalarLowerCapturingLambda(
 		}
 		SemanticTypeId sourceType = scalarBodyType(state,
 			state.executable.getValue((uint)source - 1).getType());
-		uint taken = scalarCaptureSlots(state, sourceType);
+		SemanticExecutableValueKind sourceKind = state.executable.getValue((uint)source - 1).getKind();
+		// Evidence is one value in one slot, whatever the type of its value expands to.
+		bool evidence = sourceKind == SemanticExecutableValueKind.SIZEOF
+			|| sourceKind == SemanticExecutableValueKind.TYPENAMEOF
+			|| sourceKind == SemanticExecutableValueKind.VTABLEOF;
+		uint taken = evidence ? 1 : scalarCaptureSlots(state, sourceType);
 		if (slotCount + taken > slots.length || taken > 32)
 		{
 			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
@@ -14281,15 +14344,16 @@ LoweringValueId scalarLowerCapturingLambda(
 			return (LoweringValueId)0;
 		}
 		uint first = slotCount;
+		evidenceSlots[first] = evidence;
 		slots[slotCount++] = scalarLowerValue(state, source, block);
 		for (uint leaf = 1; leaf + 1 < taken; leaf++)
 			slots[slotCount++] = scalarPointerLeafValue(state, source, leaf, block);
 		if (taken > 1)
 			slots[slotCount++] = scalarCompanionValue(state, source, block);
 		for (uint leaf = 0; leaf < taken; leaf++)
-			leafTypes[first + leaf] = heap ? scalarCaptureLeafType(state, sourceType, leaf, taken)
-				: voidPointer;
-		if (heap && taken == 1 && scalarHasInlineStorage(state.shared, sourceType))
+			leafTypes[first + leaf] = evidence ? sourceType : heap
+				? scalarCaptureLeafType(state, sourceType, leaf, taken) : voidPointer;
+		if (heap && taken == 1 && !evidence && scalarHasInlineStorage(state.shared, sourceType))
 		{
 			SemanticTypeId storage = scalarAggregateStorageType(state.shared,
 				scalarUnqualifiedType(state.shared, sourceType));
@@ -14364,8 +14428,9 @@ LoweringValueId scalarLowerCapturingLambda(
 	// value that is a pointer is converted the same way, and any other value is stored as it is.
 	for (uint slot = 0; slot < slotCount; slot++)
 	{
-		bool pointerLike = !heap;
-		if (heap)
+		// A scoped slot holds an address, except that of evidence, which is the value itself.
+		bool pointerLike = !heap && !evidenceSlots[slot];
+		if (heap || evidenceSlots[slot])
 		{
 			LoweringScalarType scalar = default;
 			pointerLike = scalarClassifyType(state.shared, leafTypes[slot], out scalar)

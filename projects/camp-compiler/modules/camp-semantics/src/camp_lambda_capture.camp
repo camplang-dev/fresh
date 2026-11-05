@@ -28,6 +28,106 @@ void bodyLambdaAddCapture(SemanticBodyBindState* state, uint frameIndex, uint lo
 		state.frames[frameIndex - 1].capturesThis = true;
 }
 
+/// Reports whether the hidden callable of the lambda of [frameIndex] takes the evidence itself, as
+/// a slot of its target for exactly this operand, so it needs to capture nothing for it.
+bool bodyLambdaHoldsEvidence(
+	SemanticBodyBindState* state,
+	uint frameIndex,
+	SemanticParameterKind kind,
+	SemanticTypeId operand,
+	SemanticTypeId witnessInterface)
+{
+	SemanticSignatureId own = state.frames[frameIndex - 1].signature;
+	return !own.isNone() && semanticSignatureHoldsCapability(state.types, state.signatures,
+		state.signatures.getSignature(own), kind, operand, witnessInterface);
+}
+
+/// Adds the evidence for a capability on [operand] to the captures of [frameIndex], unless that frame
+/// already lists it.
+void bodyLambdaAddEvidenceCapture(
+	SemanticBodyBindState* state,
+	uint frameIndex,
+	SemanticParameterKind kind,
+	SemanticTypeId operand,
+	SemanticTypeId witnessInterface,
+	TextSpan use)
+{
+	for (uint index = 0; index < state.captureCount; index++)
+	{
+		SemanticLambdaCapture held = state.captures[index];
+		if (held.frame == frameIndex && held.evidence == kind && held.evidenceOperand == operand
+			&& held.evidenceInterface == witnessInterface)
+			return;
+	}
+	if (state.captureCount == SEMANTIC_LAMBDA_CAPTURE_CAPACITY)
+	{
+		state.resourceFailed = true;
+		return;
+	}
+	state.captures[state.captureCount++] = { frameIndex, uint.MAX - 1, use, kind, operand,
+		witnessInterface };
+	state.frames[frameIndex - 1].captureCount++;
+}
+
+/// Records that the code at [use], inside the lambda of [frameIndex] or one written in it, needs the
+/// evidence of the declaration for a capability on [operand], and makes that lambda hold it. The
+/// evidence is a capture of the lambda unless the lambda's target gives it a slot for exactly that
+/// operand. A declaration that holds the evidence only through the generic class it belongs to
+/// supplies it through its receiver, so the lambda captures `this` instead.
+void bodyLambdaNeedEvidence(
+	SemanticBodyBindState* state,
+	uint frameIndex,
+	SemanticParameterKind kind,
+	SemanticTypeId operand,
+	SemanticTypeId witnessInterface,
+	TextSpan use)
+{
+	if (semanticCapabilityEvidence(state.types, state.signatures, state.signature, kind, operand,
+		witnessInterface) != SemanticCapabilityEvidence.HELD
+		|| bodyLambdaHoldsEvidence(state, frameIndex, kind, operand, witnessInterface))
+		return;
+	if (semanticSignatureHoldsCapability(state.types, state.signatures, state.signature, kind,
+		operand, witnessInterface))
+		bodyLambdaAddEvidenceCapture(state, frameIndex, kind, operand, witnessInterface, use);
+	else if (((uint)state.signature.flags & (uint)SemanticCallableFlags.STATIC) == 0)
+		bodyLambdaAddCapture(state, frameIndex, uint.MAX, use);
+}
+
+/// Reports whether the evidence of [kind] for [operand] reaches the lambda of [frameIndex] from the
+/// code around it: no lambda between the use and that lambda takes it as a slot of its own.
+bool bodyLambdaEvidenceReaches(
+	SemanticBodyBindState* state,
+	uint frameIndex,
+	TextSpan use,
+	SemanticParameterKind kind,
+	SemanticTypeId operand,
+	SemanticTypeId witnessInterface)
+{
+	for (uint frame = bodyLambdaFrameOfExpression(state, use); frame != 0 && frame != frameIndex;
+		frame = state.frames[frame - 1].parent)
+		if (bodyLambdaHoldsEvidence(state, frame, kind, operand, witnessInterface))
+			return false;
+	return true;
+}
+
+/// Records a use of the declaration's evidence at [use], for every lambda around it that has to hold it.
+internal void bodyLambdaNoteEvidenceUse(
+	SemanticBodyBindState* state,
+	TextSpan use,
+	SemanticParameterKind kind,
+	SemanticTypeId operand,
+	SemanticTypeId witnessInterface)
+{
+	if (state.frameCount == 0 || operand.isNone())
+		return;
+	for (uint frame = bodyLambdaFrameOfExpression(state, use); frame != 0; frame = state.frames[frame - 1].parent)
+	{
+		if (bodyLambdaHoldsEvidence(state, frame, kind, operand, witnessInterface))
+			return;
+		bodyLambdaNeedEvidence(state, frame, kind, operand, witnessInterface, use);
+	}
+}
+
 /// Lists what the lambda of [frameIndex] uses from outside, in the order the uses are written: a
 /// local or parameter declared outside the lambda, and `this`. A lambda written inside the lambda
 /// counts too, since the outer lambda has to supply what the inner one uses. A global or a static
@@ -47,6 +147,14 @@ internal void bodyLambdaComputeCaptures(SemanticBodyBindState* state, uint frame
 	for (uint index = first; index < end; index++)
 	{
 		SyntaxNodeKind kind = state.tree.getNodeKindAt(index);
+		if (kind == SyntaxNodeKind.SIZEOF_EXPRESSION || kind == SyntaxNodeKind.TYPENAMEOF_EXPRESSION
+			|| kind == SyntaxNodeKind.VTABLEOF_EXPRESSION)
+		{
+			SyntaxNodeDescriptor query = default;
+			if (state.tree.getNode(index, out query) && bodySpanContains(frame.bodySpan, query.span))
+				bodyLambdaScanEvidenceQuery(state, frameIndex, query);
+			continue;
+		}
 		if (kind != SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION && kind != SyntaxNodeKind.THIS_EXPRESSION)
 			continue;
 		SyntaxNodeDescriptor node = default;
@@ -72,6 +180,69 @@ internal void bodyLambdaComputeCaptures(SemanticBodyBindState* state, uint frame
 		if (!bodySpanContains(frame.span, state.locals[found].declarationSpan))
 			bodyLambdaAddCapture(state, frameIndex, (uint)found, node.span);
 	}
+}
+
+/// Makes the lambda of [frameIndex] hold the evidence that the written `sizeof`, `typenameof` or
+/// `vtableof` [query], inside it or inside a lambda written in it, asks the declaration for.
+void bodyLambdaScanEvidenceQuery(SemanticBodyBindState* state, uint frameIndex, SyntaxNodeDescriptor query)
+{
+	SemanticParameterKind kind = query.kind == SyntaxNodeKind.SIZEOF_EXPRESSION
+		? SemanticParameterKind.SIZEOF : query.kind == SyntaxNodeKind.TYPENAMEOF_EXPRESSION
+		? SemanticParameterKind.TYPENAMEOF : SemanticParameterKind.VTABLEOF;
+	SemanticTypeCreateResult operand = semanticBindTypeNode(state.types, state.symbols, state.tree,
+		bodyNthTypeDescendant(state.tree, query, 0), state.signature.symbol, state.signature.document,
+		state.target, 0);
+	if (!operand.succeeded())
+		return;
+	SemanticTypeId witnessInterface = (SemanticTypeId)0;
+	if (kind == SemanticParameterKind.VTABLEOF)
+	{
+		SemanticTypeCreateResult interfaceType = semanticBindTypeNode(state.types, state.symbols,
+			state.tree, bodyNthTypeDescendant(state.tree, query, 1), state.signature.symbol,
+			state.signature.document, state.target, 0);
+		if (!interfaceType.succeeded())
+			return;
+		witnessInterface = interfaceType.type;
+	}
+	if (bodyLambdaEvidenceReaches(state, frameIndex, query.span, kind, operand.type, witnessInterface))
+		bodyLambdaNeedEvidence(state, frameIndex, kind, operand.type, witnessInterface, query.span);
+}
+
+/// Notes the evidence that the operation [node], written inside a lambda, asks the declaration for
+/// without writing it: the element size of an index into `T[]` or `T*`, and the witness of a call to
+/// an interface member on a `T`.
+internal void bodyLambdaNoteImplicitEvidence(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	if (state.frameCount == 0 || node.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| bodyLambdaFrameOfExpression(state, node.span) == 0)
+		return;
+	SyntaxNodeDescriptor primary = bodyFirstDirectNode(state.tree, node);
+	if (primary.id == (SyntaxId)0)
+		return;
+	SemanticTypeId receiverType = describeSemanticExpression(state.types, state.signatures,
+		state.symbols, state.tree, primary, state.locals[..state.localCount], state.signature,
+		state.target, state.constants).type;
+	SemanticTypeId parameter = receiverType.isNone() ? (SemanticTypeId)0
+		: semanticAbstractOperandParameter(state.types, receiverType);
+	if (parameter.isNone())
+		return;
+	if (bodyDirectNode(state.tree, node, SyntaxNodeKind.INDEX_POSTFIX, 0).id != (SyntaxId)0)
+	{
+		SemanticTypeDescriptor container = state.types.getType(semanticUnqualifiedType(state.types,
+			receiverType));
+		if ((container.getKind() == SemanticTypeKind.ARRAY || container.getKind() == SemanticTypeKind.POINTER)
+			&& semanticUnqualifiedType(state.types, container.relatedType) == parameter)
+			bodyLambdaNoteEvidenceUse(state, node.span, SemanticParameterKind.SIZEOF, parameter,
+				(SemanticTypeId)0);
+		return;
+	}
+	if (bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0)
+		return;
+	SemanticTypeId interfaceType = semanticWitnessInterface(state.types, state.signatures,
+		state.signature, parameter);
+	if (!interfaceType.isNone())
+		bodyLambdaNoteEvidenceUse(state, node.span, SemanticParameterKind.VTABLEOF, parameter,
+			interfaceType);
 }
 
 /// Reports whether the lambda of [frame] has a parameter named [name].
@@ -102,19 +273,23 @@ void validateSemanticLambdaConstof(
 
 /// Keeps the captures of the lambda of [frameIndex] in the analysis, where the executable of the
 /// lambda and the code that creates it read them.
-void bodyLambdaKeepCaptures(SemanticBodyBindState* state, uint frameIndex)
+void bodyLambdaKeepCaptures(SemanticBodyBindState* state, uint frameIndex, uint firstEntry = 0)
 {
 	SemanticLambdaFrame frame = state.frames[frameIndex - 1];
 	if (frame.signature.isNone() || frame.captureCount == 0)
 		return;
-	for (uint index = 0; index < state.captureCount; index++)
+	for (uint index = firstEntry; index < state.captureCount; index++)
 	{
 		if (state.captures[index].frame != frameIndex)
 			continue;
 		SemanticLambdaCaptureRecord record = default;
 		record.lambda = frame.signature;
-		record.receiver = state.captures[index].local == uint.MAX;
-		if (!record.receiver)
+		record.evidence = state.captures[index].evidence;
+		record.evidenceOperand = state.captures[index].evidenceOperand;
+		record.evidenceInterface = state.captures[index].evidenceInterface;
+		record.receiver = record.evidence == SemanticParameterKind.VALUE
+			&& state.captures[index].local == uint.MAX;
+		if (record.evidence == SemanticParameterKind.VALUE && !record.receiver)
 		{
 			SemanticLocalRecord local = state.locals[state.captures[index].local];
 			record.type = local.type;
@@ -155,10 +330,14 @@ internal void bindSemanticLambdaCaptures(SemanticBodyBindState* state)
 		SemanticLambdaFrame frame = state.frames[frameIndex - 1];
 		if (frame.captureCount != 0 && !frame.target.isNone()
 			&& state.types.getType(frame.target).getKind() == SemanticTypeKind.FUNCTION)
+		{
 			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_CAPTURE_NEEDS_DELEGATE, frame.span);
+			state.frames[frameIndex - 1].needsDelegateReported = true;
+		}
 		bodyLambdaKeepCaptures(state, frameIndex);
 		bodyLambdaKeepInfo(state, frameIndex);
 	}
+	state.keptCaptureCount = state.captureCount;
 	uint first = 0;
 	uint end = 0;
 	state.tree.nodeIndexWindow(state.body.span, out first, out end);
@@ -173,6 +352,27 @@ internal void bindSemanticLambdaCaptures(SemanticBodyBindState* state)
 		if (frameIndex != 0 && semanticNodeHasToken(state.tree, declarator, "constof"))
 			validateSemanticLambdaConstof(state, declarator, frameIndex);
 	}
+}
+
+/// Keeps the evidence that the operations of the body needed from the lambdas around them, which
+/// was found while the body nodes were bound, and reports a lambda written for an `fn` that now
+/// captures. The captures listed before the nodes were bound are kept already.
+internal void bindSemanticLambdaEvidence(SemanticBodyBindState* state)
+{
+	if (state.frameCount == 0 || state.captureCount == state.keptCaptureCount)
+		return;
+	for (uint frameIndex = 1; frameIndex <= state.frameCount; frameIndex++)
+	{
+		SemanticLambdaFrame frame = state.frames[frameIndex - 1];
+		if (frame.captureCount != 0 && !frame.needsDelegateReported && !frame.target.isNone()
+			&& state.types.getType(frame.target).getKind() == SemanticTypeKind.FUNCTION)
+		{
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_CAPTURE_NEEDS_DELEGATE, frame.span);
+			state.frames[frameIndex - 1].needsDelegateReported = true;
+		}
+		bodyLambdaKeepCaptures(state, frameIndex, state.keptCaptureCount);
+	}
+	state.keptCaptureCount = state.captureCount;
 }
 
 /// Finds the name that a write through [target] changes: the variable at the root of a member, an
