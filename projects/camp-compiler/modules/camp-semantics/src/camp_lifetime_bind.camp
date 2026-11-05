@@ -75,7 +75,7 @@ bool lifetimeMentionsTypeParameter(SemanticBodyBindState* state, SemanticTypeId 
 }
 
 /// Finds the local or parameter that the name expression [node] reads.
-nuint lifetimeFindLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+internal nuint lifetimeFindLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 {
 	if (node.kind != SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
 		return state.localCount;
@@ -91,7 +91,7 @@ nuint lifetimeFindLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 }
 
 /// Strips grouping parentheses from an expression.
-SyntaxNodeDescriptor lifetimeStrip(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+internal SyntaxNodeDescriptor lifetimeStrip(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 {
 	SyntaxNodeDescriptor walk = node;
 	for (uint depth = 0; depth < 16 && walk.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION; depth++)
@@ -228,7 +228,7 @@ bool lifetimeFieldStoreEscaped(SemanticBodyBindState* state, SemanticFieldDescri
 	lifetimeFieldEscaped(state, field);
 
 /// Reports whether [node] reads a field itself: a member step with no call or index on it.
-bool lifetimeFieldReference(SemanticBodyBindState* state, SyntaxNodeDescriptor node) =>
+internal bool lifetimeFieldReference(SemanticBodyBindState* state, SyntaxNodeDescriptor node) =>
 	node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
 	&& bodyDirectNode(state.tree, node, SyntaxNodeKind.MEMBER_POSTFIX, 0).id != (SyntaxId)0
 	&& bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0
@@ -951,6 +951,8 @@ SemanticLifetimeFact lifetimeEvaluateValue(
 		return lifetimePostfix(state, node, depth);
 	if (kind == SyntaxNodeKind.TYPENAMEOF_EXPRESSION || kind == SyntaxNodeKind.VTABLEOF_EXPRESSION)
 		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	if (kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+		return lifetimeLambda(state, node);
 	return none;
 }
 /// Gives each parameter the fact its written lifetime, or the default scoped relation, implies.
@@ -1296,6 +1298,10 @@ bool lifetimeOuterLocalTarget(
 			&& lifetimeDeclaredLocal(state, semanticLifetimeAnchorLocalIndex(anchor))
 			&& state.locals[root].scopeEnd > state.locals[semanticLifetimeAnchorLocalIndex(anchor)].scopeEnd)
 			return true;
+		// A capturing scoped lambda lives as long as the block it is written in.
+		if (semanticLifetimeAnchorIsBlock(anchor)
+			&& state.locals[root].scopeEnd > semanticLifetimeAnchorBlockEnd(anchor))
+			return true;
 	}
 	return false;
 }
@@ -1434,11 +1440,13 @@ void lifetimeCheckAssignment(SemanticBodyBindState* state, SyntaxNodeDescriptor 
 		return;
 	SyntaxNodeDescriptor left = bodyFirstDirectNode(state.tree, assignment);
 	SyntaxNodeDescriptor right = bodyNthDirectExpression(state.tree, assignment, 1);
-	if ((uint)left.id == 0 || (uint)right.id == 0 || right.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+	if ((uint)left.id == 0 || (uint)right.id == 0)
 		return;
 	SemanticTypeId targetType = lifetimeDescribe(state, left).type;
 	SemanticLifetimeFact fact = lifetimeEvaluate(state, right, targetType, 0);
+	// An initializer list and a lambda take the type of the slot they fill.
 	SemanticTypeId valueType = right.kind == SyntaxNodeKind.INITIALIZER_LIST
+		|| right.kind == SyntaxNodeKind.LAMBDA_EXPRESSION
 		? targetType : lifetimeDescribe(state, right).type;
 	bool convertedBadly = right.kind != SyntaxNodeKind.INITIALIZER_LIST
 		&& lifetimeCheckEscapedConversion(state, right, valueType, targetType, fact);
@@ -1455,7 +1463,12 @@ void lifetimeCheckAssignment(SemanticBodyBindState* state, SyntaxNodeDescriptor 
 		uint anchor = 0;
 		SemanticLifetimeAnnotation relation = default;
 		uint ownerOfValue = 0;
-		if (lifetimeEscapedTarget(state, left))
+		// A capturing scoped lambda written straight into storage that outlives its frame has its own
+		// wording: the value is the lambda, not a pointer it was derived from.
+		if (right.kind == SyntaxNodeKind.LAMBDA_EXPRESSION && fact.kind == SemanticLifetimeKind.SCOPED
+			&& (lifetimeEscapedTarget(state, left) || lifetimeAnchoredTarget(state, left, out anchor)))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_SCOPED_STORED, right.span);
+		else if (lifetimeEscapedTarget(state, left))
 			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_STORAGE, right.span);
 		else if (lifetimeOutFieldTarget(state, left, out relation))
 		{
@@ -1730,6 +1743,13 @@ void lifetimeCheckReturn(SemanticBodyBindState* state, SyntaxNodeDescriptor stat
 	SyntaxNodeDescriptor value = bodyFirstExpressionDescendant(state.tree, statement);
 	if ((uint)value.id == 0)
 		return;
+	// A lambda that uses what the code around it holds lives in that code's frame.
+	if (lifetimeStrip(state, value).kind == SyntaxNodeKind.LAMBDA_EXPRESSION
+		&& lifetimeEvaluate(state, value, state.signature.resultType, 0).kind == SemanticLifetimeKind.SCOPED)
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_SCOPED_RETURNED, value.span);
+		return;
+	}
 	SemanticTypeId valueType = value.kind == SyntaxNodeKind.INITIALIZER_LIST
 		? state.signature.resultType : lifetimeDescribe(state, value).type;
 	// A fixed array converts to the view the function returns, so it is checked as that view.
@@ -1786,6 +1806,11 @@ void lifetimeCheckReturn(SemanticBodyBindState* state, SyntaxNodeDescriptor stat
 	for (uint index = 0; index < fact.anchorCount; index++)
 	{
 		uint anchor = fact.anchors[index];
+		if (semanticLifetimeAnchorIsBlock(anchor))
+		{
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_RETURN_LOCAL, value.span);
+			return;
+		}
 		if (!semanticLifetimeAnchorIsLocal(anchor))
 			continue;
 		uint localIndex = semanticLifetimeAnchorLocalIndex(anchor);
@@ -1804,7 +1829,7 @@ void lifetimeCheckReturn(SemanticBodyBindState* state, SyntaxNodeDescriptor stat
 
 /// Reports whether the receiver of the running method is escaped: written `escaped this`, a pointer
 /// to an escaped type, or the receiver of an escaped class.
-bool lifetimeRunningReceiverEscaped(SemanticBodyBindState* state)
+internal bool lifetimeRunningReceiverEscaped(SemanticBodyBindState* state)
 {
 	SemanticTypeId owner = state.types.findBySymbol(state.signature.owner);
 	if (!owner.isNone() && lifetimeTypeIs(state, owner, SemanticTypeKind.CLASS) && state.types.isEscapedType(owner))
@@ -2327,16 +2352,169 @@ void lifetimeCheckCall(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 }
 
 /// Reports whether [node] sits inside a lambda, whose body is its own lifetime scope.
-bool lifetimeInsideLambda(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+bool lifetimeInsideLambda(SemanticBodyBindState* state, SyntaxNodeDescriptor node) =>
+	bodyLambdaFrameAt(state, node.span) != 0;
+
+/// Gives a lambda expression its lifetime fact. A lambda that uses nothing from outside, or that fills
+/// an escaped slot, is escaped. One that captures fills a scoped slot, and it lives as long as the
+/// innermost block it is written in: the block's frame holds its context, even when every capture
+/// is declared further out.
+SemanticLifetimeFact lifetimeLambda(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 {
+	SemanticLifetimeFact none = default;
+	uint frameIndex = bodyLambdaFrameOf(state, node.id);
+	if (frameIndex == 0 || state.frames[frameIndex - 1].target.isNone())
+		return none;
+	SemanticLambdaFrame frame = state.frames[frameIndex - 1];
+	// A lambda written for an escaped slot without `new delegate`, or one that captures for an `fn`,
+	// has been reported already.
+	if (frame.captureCount == 0 || bodyLambdaIsEscaped(state, frame) || frame.slot.escapedSlot
+		|| state.types.getType(frame.target).getKind() == SemanticTypeKind.FUNCTION)
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+	return semanticLifetimeMake(SemanticLifetimeKind.SCOPED, 0,
+		semanticLifetimeBlockAnchor(semanticExecutableScopeEnd(state.tree, node)));
+}
+
+/// Reports whether a write is made inside a `within` that is written inside the lambda of [frame],
+/// so the lambda's own allocator is not the one it uses.
+bool lifetimeInnerWithin(SemanticBodyBindState* state, SyntaxNodeDescriptor node, SemanticLambdaFrame frame)
+{
+	SyntaxNodeDescriptor previous = node;
 	SyntaxNodeDescriptor walk = state.tree.getParent(node.id);
-	for (uint depth = 0; depth < 128 && (uint)walk.id != 0 && walk.id != state.body.id; depth++)
+	for (uint depth = 0; depth < 128 && (uint)walk.id != 0 && bodySpanContains(frame.bodySpan, walk.span); depth++)
 	{
-		if (walk.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
-			return true;
+		if (walk.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, walk, "within"))
+		{
+			SyntaxNodeDescriptor context = bodyFirstExpressionDescendant(state.tree, walk);
+			if (context.id != previous.id && !bodySpanContains(context.span, node.span))
+				return true;
+		}
+		else if (walk.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+		{
+			SyntaxNodeDescriptor prefix = bodyDirectNode(state.tree, walk, SyntaxNodeKind.UNARY_PREFIX, 0);
+			if ((uint)prefix.id != 0 && prefix.id != previous.id && lifetimeOwnToken(state, prefix, "within"))
+				return true;
+		}
+		previous = walk;
 		walk = state.tree.getParent(walk.id);
 	}
 	return false;
+}
+
+/// Reports whether the body of the lambda of [frameIndex] allocates, frees or runs a `finally` cleanup
+/// through the allocator that is active where the lambda is written: a `new`, a `finally` expression
+/// or a `delete` of a value, outside any `within` of its own and outside any lambda written inside it.
+/// @remarks `delete delegate` alone does not count, since it frees through the active allocator of
+/// whoever calls it.
+bool lifetimeLambdaUsesAllocator(SemanticBodyBindState* state, uint frameIndex)
+{
+	SemanticLambdaFrame frame = state.frames[frameIndex - 1];
+	uint first = 0;
+	uint end = 0;
+	state.tree.nodeIndexWindow(frame.bodySpan, out first, out end);
+	for (uint index = first; index < end; index++)
+	{
+		SyntaxNodeKind kind = state.tree.getNodeKindAt(index);
+		if (kind != SyntaxNodeKind.CONSTRUCTION_EXPRESSION && kind != SyntaxNodeKind.FINALLY_EXPRESSION
+			&& kind != SyntaxNodeKind.KEYWORD_STATEMENT)
+			continue;
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node) || !bodySpanContains(frame.bodySpan, node.span)
+			|| bodyLambdaFrameAt(state, node.span) != frameIndex)
+			continue;
+		bool uses = false;
+		if (kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
+			uses = lifetimeOwnToken(state, node, "new") && !lifetimeOwnToken(state, node, "within");
+		else if (kind == SyntaxNodeKind.FINALLY_EXPRESSION)
+			uses = true;
+		else
+			uses = bodyKeywordEquals(state.tree, node, "delete") && bodyHasExpressionDescendant(state.tree, node);
+		if (uses && !lifetimeInnerWithin(state, node, frame))
+			return true;
+	}
+	return false;
+}
+
+/// Checks what an escaped lambda keeps. It stores a copy of each capture, so a pointer-bearing capture
+/// must be escaped, `this` must be an escaped receiver, and an allocator it uses for the allocations
+/// of its body must be one that outlives the frame.
+void lifetimeCheckLambda(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	uint frameIndex = bodyLambdaFrameOf(state, node.id);
+	if (frameIndex == 0 || !bodyLambdaIsEscaped(state, state.frames[frameIndex - 1]))
+		return;
+	for (uint index = 0; index < state.captureCount; index++)
+	{
+		SemanticLambdaCapture capture = state.captures[index];
+		if (capture.frame != frameIndex)
+			continue;
+		if (capture.local == uint.MAX)
+		{
+			if (!lifetimeRunningReceiverEscaped(state))
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_ESCAPED_THIS, capture.use);
+			continue;
+		}
+		SemanticLocalRecord* local = &state.locals[capture.local];
+		if (!lifetimeTracked(state, local.type) || lifetimeEscapedByType(state, local.type)
+			|| lifetimeBenignFact(local.lifetimeFact))
+			continue;
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_ESCAPED_CAPTURE, capture.use);
+	}
+	// The allocator that is retained is only an issue for a `new delegate`: an owning `once` is
+	// not checked.
+	if (state.frames[frameIndex - 1].newDelegate && lifetimeLambdaUsesAllocator(state, frameIndex))
+	{
+		SemanticLifetimeFact allocator = lifetimeAllocatorFact(state, node);
+		if (!lifetimeBenignFact(allocator))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_ESCAPED_ALLOCATOR, node.span);
+	}
+}
+
+/// Checks a value a lambda produces, which cannot be tied to storage that ends with the lambda. A
+/// lambda checks only that: its target gives the result no lifetime to compare it with.
+void lifetimeCheckLambdaResult(SemanticBodyBindState* state, uint frameIndex, SyntaxNodeDescriptor value)
+{
+	if (frameIndex == 0 || (uint)value.id == 0 || value.kind == SyntaxNodeKind.INITIALIZER_LIST
+		|| !lifetimeTracked(state, lifetimeDescribe(state, value).type))
+		return;
+	SemanticLambdaFrame frame = state.frames[frameIndex - 1];
+	SemanticLifetimeFact fact = lifetimeEvaluate(state, value, (SemanticTypeId)0, 0);
+	if (!fact.present() || fact.kind == SemanticLifetimeKind.ESCAPED || fact.kind == SemanticLifetimeKind.UNSCOPED)
+		return;
+	if (fact.stackAllocated())
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_RETURN_STACKALLOC, value.span);
+		return;
+	}
+	for (uint index = 0; index < fact.anchorCount; index++)
+	{
+		uint anchor = fact.anchors[index];
+		bool inside = false;
+		if (semanticLifetimeAnchorIsBlock(anchor))
+			inside = semanticLifetimeAnchorBlockEnd(anchor) <= frame.bodySpan.start + frame.bodySpan.length;
+		else if (semanticLifetimeAnchorIsLocal(anchor))
+		{
+			uint localIndex = semanticLifetimeAnchorLocalIndex(anchor);
+			inside = lifetimeDeclaredLocal(state, localIndex)
+				&& bodySpanContains(frame.span, state.locals[localIndex].declarationSpan);
+		}
+		if (inside)
+		{
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_RETURN_LOCAL, value.span);
+			return;
+		}
+	}
+}
+
+/// Checks the value of a lambda written with an expression body, which `return`s it.
+void lifetimeCheckLambdaExpressionBody(SemanticBodyBindState* state, SyntaxNodeDescriptor lambda)
+{
+	SyntaxNodeDescriptor body = bodyDirectNode(state.tree, lambda, SyntaxNodeKind.LAMBDA_BODY, 0);
+	if ((uint)body.id == 0 || bodyDirectNode(state.tree, body, SyntaxNodeKind.BLOCK_METHOD_BODY, 0).id != (SyntaxId)0)
+		return;
+	SyntaxNodeDescriptor holder = bodyDirectNode(state.tree, body, SyntaxNodeKind.EXPRESSION_METHOD_BODY, 0);
+	lifetimeCheckLambdaResult(state, bodyLambdaFrameOf(state, lambda.id),
+		bodyFirstExpressionDescendant(state.tree, holder.id != (SyntaxId)0 ? holder : body));
 }
 
 /// Finds the expression of the nearest `within` statement or prefix that governs the allocation at [node].
@@ -2694,9 +2872,16 @@ internal void bindSemanticLifetimes(SemanticBodyBindState* state)
 	{
 		SyntaxNodeDescriptor node = default;
 		if (!state.tree.getNode(index, out node) || node.id == state.body.id
-			|| !bodySpanContains(state.body.span, node.span) || lifetimeInsideLambda(state, node))
+			|| !bodySpanContains(state.body.span, node.span))
 			continue;
-		if (classIterator)
+		// A lambda body is its own scope, with its own locals and its own results.
+		bool inLambda = state.frameCount != 0 && lifetimeInsideLambda(state, node);
+		if (node.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+		{
+			lifetimeCheckLambda(state, node);
+			lifetimeCheckLambdaExpressionBody(state, node);
+		}
+		if (classIterator && !inLambda)
 			lifetimeCheckClassIteratorNode(state, node);
 		if (node.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
 			lifetimeDeclare(state, node);
@@ -2730,7 +2915,13 @@ internal void bindSemanticLifetimes(SemanticBodyBindState* state)
 			lifetimeCheckGenericArguments(state, node);
 		}
 		else if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, node, "return"))
-			lifetimeCheckReturn(state, node);
+		{
+			if (inLambda)
+				lifetimeCheckLambdaResult(state, bodyLambdaFrameAt(state, node.span),
+					bodyFirstExpressionDescendant(state.tree, node));
+			else
+				lifetimeCheckReturn(state, node);
+		}
 		else if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, node, "delete"))
 			lifetimeCheckDelete(state, node);
 	}
