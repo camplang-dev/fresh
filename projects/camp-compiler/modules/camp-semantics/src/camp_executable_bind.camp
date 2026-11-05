@@ -179,6 +179,8 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 		semanticExecutableSeedParameters(&state);
 	SemanticExecutableBlockId root = semanticExecutableAppendBlock(&state,
 		(SemanticExecutableBlockId)0, bodyNode.id, bodyNode.span);
+	if (lambda && !parametersOnly)
+		semanticExecutableSeedLambdaCaptures(&state, requested, root, bodyNode);
 	if (role == SemanticGeneratorRole.DESTROY && !state.generatorThrown.isNone())
 	{
 		// `destroy` has no `thrown` parameter, so an error the cleanup raises is discarded.
@@ -283,6 +285,76 @@ void semanticExecutableSeedParameters(SemanticExecutableBindState* state)
 			parameter.getSpan().start, uint.MAX, true, name);
 		if (local.getName().length == 0 || semanticExecutableAppendLocal(state, local).isNone())
 			state.failed = true;
+	}
+}
+
+/// Returns the type of the receiver that the lambda being bound is written under: the explicit
+/// `this` parameter of the declaration holding it, or else a pointer to the type that owns it.
+SemanticTypeId semanticExecutableLambdaReceiverType(SemanticExecutableBindState* state)
+{
+	SemanticSignatureDescriptor owner = state.signatures.getSignature(state.analysisBody);
+	for (uint ordinal = 0; ordinal < owner.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(owner.id, ordinal);
+		if (parameter.getKind() != SemanticParameterKind.THIS)
+			continue;
+		SemanticTypeId type = semanticConstofView(state.types, parameter.getType(), state.target);
+		if (((uint)parameter.getFlags() & (uint)SemanticParameterFlags.CONST_RECEIVER) != 0)
+		{
+			SemanticTypeCreateResult constReceiver = state.types.qualify(type, SemanticTypeQualifier.CONST);
+			if (constReceiver.succeeded())
+				type = constReceiver.type;
+		}
+		return type;
+	}
+	if ((uint)owner.owner == 0)
+		return (SemanticTypeId)0;
+	SemanticTypeCreateResult receiver = state.types.pointer(state.types.findBySymbol(owner.owner),
+		target: state.target);
+	return receiver.succeeded() ? receiver.type : (SemanticTypeId)0;
+}
+
+/// Gives the lambda being bound a local for each capture of it, declared at the start of its body
+/// with the value its context holds there: the address of the captured variable, or the captured
+/// receiver. A use of the captured name then finds that local and reads through it.
+void semanticExecutableSeedLambdaCaptures(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor lambda,
+	SemanticExecutableBlockId root,
+	SyntaxNodeDescriptor bodyNode)
+{
+	SemanticLambdaCaptureRecord capture = default;
+	for (uint ordinal = 0; state.analysis.findLambdaCapture(lambda.id, ordinal, out capture); ordinal++)
+	{
+		SemanticTypeId type = capture.receiver ? semanticExecutableLambdaReceiverType(state)
+			: (SemanticTypeId)0;
+		if (!capture.receiver)
+		{
+			SemanticTypeCreateResult pointer = state.types.pointer(capture.type, target: state.target);
+			if (pointer.succeeded())
+				type = pointer.type;
+		}
+		if (type.isNone())
+		{
+			state.failed = true;
+			return;
+		}
+		SemanticExecutableLocalDescriptor local = makeSemanticExecutableLocal(type, state.bodySyntax,
+			{ state.document, capture.receiver ? lambda.span : capture.declarationSpan },
+			lambda.span.start, lambda.span.start + lambda.span.length, false,
+			capture.receiver ? "this" : capture.name());
+		local.capture = ordinal + 1;
+		local.captureReceiver = capture.receiver;
+		SemanticExecutableLocalId id = semanticExecutableAppendLocal(state, local);
+		if (id.isNone())
+			return;
+		SemanticExecutableValueDescriptor held = makeSemanticExecutableValue(type,
+			state.signature.symbol, (SymbolId)0, state.bodySyntax, { state.document, lambda.span });
+		setSemanticExecutableValueKind(&held, SemanticExecutableValueKind.CAPTURE);
+		setSemanticExecutableValueLocal(&held, id);
+		setSemanticExecutableValueStorageIntent(&held, SemanticExecutableStorageIntent.READ);
+		semanticExecutableAppendLocalDeclaration(state, root, id,
+			semanticExecutableAppendValue(state, held), bodyNode);
 	}
 }
 
@@ -2554,6 +2626,9 @@ SemanticTypeId semanticExecutableReferenceLocalType(
 	if (local.isNone() || (uint)local > state.executable.getLocalCount())
 		return (SemanticTypeId)0;
 	SemanticExecutableLocalDescriptor descriptor = state.executable.getLocal((uint)local - 1);
+	// A capture of a variable holds its address, so the variable is read and written through it.
+	if (descriptor.getCapture() != 0)
+		return descriptor.isCaptureReceiver() ? (SemanticTypeId)0 : descriptor.getType();
 	if (!descriptor.isParameter()
 		|| state.types.getType(descriptor.getType()).getKind() != SemanticTypeKind.POINTER)
 		return (SemanticTypeId)0;
@@ -6168,6 +6243,9 @@ SemanticExecutableValueId semanticExecutableAppendOperation(
 				semanticExecutableOperationOperand(state.tree, expression, 0).id).type;
 			constructionDestination = semanticExecutableFindLocal(state,
 				semanticExecutableOperationOperand(state.tree, expression, 0));
+			// A captured variable is written through the address its capture holds.
+			if (!semanticExecutableReferenceLocalType(state, constructionDestination).isNone())
+				constructionDestination = (SemanticExecutableLocalId)0;
 		}
 		// A literal cast to an integer, enum or newtype is typed as that representation, so
 		// `(long)5000000000` keeps the whole value instead of truncating it as an int first.
@@ -7267,7 +7345,7 @@ SemanticExecutableLocalId semanticExecutableFindReceiver(SemanticExecutableBindS
 	{
 		SemanticExecutableLocalDescriptor local = state.executable.getLocal(index);
 		// An instance generator's receiver is lifted into its state.
-		if ((local.isParameter() || (uint)local.getLiftedField() != 0)
+		if ((local.isParameter() || (uint)local.getLiftedField() != 0 || local.getCapture() != 0)
 			&& local.getName().compareTo("this") == 0)
 			return local.getId();
 	}
@@ -8666,7 +8744,91 @@ SemanticExecutableValueId semanticExecutableLowerLambda(
 	setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.LAMBDA);
 	setSemanticExecutableValueStorageIntent(&result, SemanticExecutableStorageIntent.READ);
 	semanticExecutableSelectSignature(state, &result, lambda);
-	setSemanticExecutableValueOperands(&result, state.executable.getOperandCount(), 0);
+	// What the lambda holds on to is evaluated where the lambda is created: the address of each
+	// captured variable, and the receiver itself. The operands are in the order of the captures.
+	uint captured = state.analysis.countLambdaCaptures(lambda);
+	fixed SemanticExecutableValueId[SEMANTIC_LAMBDA_CAPTURE_CAPACITY] sources = default;
+	if (captured > SEMANTIC_LAMBDA_CAPTURE_CAPACITY)
+	{
+		state.failed = true;
+		return (SemanticExecutableValueId)0;
+	}
+	for (uint ordinal = 0; ordinal < captured; ordinal++)
+	{
+		sources[ordinal] = semanticExecutableLowerCaptureSource(state, lambda, ordinal, expression);
+		if (sources[ordinal].isNone())
+		{
+			setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.UNSUPPORTED);
+			return semanticExecutableAppendValue(state, result);
+		}
+	}
+	setSemanticExecutableValueOperands(&result, state.executable.getOperandCount(), captured);
 	setSemanticExecutableValueArguments(&result, state.executable.getArgumentCount(), 0);
-	return semanticExecutableAppendValue(state, result);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
+	for (uint ordinal = 0; ordinal < captured; ordinal++)
+		semanticExecutableAppendOperand(state, { id, sources[ordinal] });
+	return id;
+}
+
+/// Evaluates what the [ordinal]th capture of [lambda] takes from the code around the lambda: the
+/// receiver, or the address of the variable that the capture names.
+SemanticExecutableValueId semanticExecutableLowerCaptureSource(
+	SemanticExecutableBindState* state,
+	SemanticSignatureId lambda,
+	uint ordinal,
+	SyntaxNodeDescriptor expression)
+{
+	SemanticLambdaCaptureRecord capture = default;
+	if (!state.analysis.findLambdaCapture(lambda, ordinal, out capture))
+		return (SemanticExecutableValueId)0;
+	SemanticExecutableLocalId source = capture.receiver ? semanticExecutableFindReceiver(state)
+		: semanticExecutableFindNamedLocal(state, capture.name(), expression.span.start);
+	if (source.isNone())
+		return (SemanticExecutableValueId)0;
+	SemanticExecutableLocalDescriptor local = state.executable.getLocal((uint)source - 1);
+	SemanticExecutableValueDescriptor load = makeSemanticExecutableValue(local.getType(),
+		state.signature.symbol, (SymbolId)0, expression.id, { state.document, expression.span });
+	setSemanticExecutableValueKind(&load, SemanticExecutableValueKind.LOAD);
+	setSemanticExecutableValueLocal(&load, source);
+	setSemanticExecutableValueStorageIntent(&load, SemanticExecutableStorageIntent.READ);
+	SemanticExecutableValueId loaded = capture.receiver ? semanticExecutableAppendValue(state, load)
+		: semanticExecutableLoadLocal(state, load);
+	if (capture.receiver || loaded.isNone())
+		return loaded;
+	// The variable is held by address: a captured variable of an enclosing lambda is already one.
+	SemanticTypeCreateResult pointer = state.types.pointer(
+		semanticExecutableValue(state, loaded).getType(), target: state.target);
+	if (!pointer.succeeded())
+		return (SemanticExecutableValueId)0;
+	SemanticExecutableValueDescriptor address = makeSemanticExecutableValue(pointer.type,
+		state.signature.symbol, (SymbolId)0, expression.id, { state.document, expression.span });
+	setSemanticExecutableValueKind(&address, SemanticExecutableValueKind.ADDRESS_OF);
+	setSemanticExecutableValueOperator(&address, SemanticExecutableOperator.ADDRESS_OF);
+	setSemanticExecutableValueUnaryForm(&address, SemanticExecutableUnaryForm.PREFIX);
+	setSemanticExecutableValueStorageIntent(&address, SemanticExecutableStorageIntent.ADDRESS);
+	setSemanticExecutableValueOperands(&address, state.executable.getOperandCount(), 1);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, address);
+	semanticExecutableAppendOperand(state, { id, loaded });
+	return id;
+}
+
+/// Finds the local called [name] that is in scope at [position].
+SemanticExecutableLocalId semanticExecutableFindNamedLocal(
+	SemanticExecutableBindState* state,
+	const char[] name,
+	uint position)
+{
+	SemanticExecutableLocalId result = (SemanticExecutableLocalId)0;
+	uint latest = 0;
+	for (uint index = 0; index < state.executable.getLocalCount(); index++)
+	{
+		SemanticExecutableLocalDescriptor local = state.executable.getLocal(index);
+		if (local.getDeclarationStart() <= position && local.getScopeEnd() > position
+			&& local.getDeclarationStart() >= latest && bodyTextEquals(local.getName(), name))
+		{
+			result = local.getId();
+			latest = local.getDeclarationStart();
+		}
+	}
+	return result;
 }
