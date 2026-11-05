@@ -65,6 +65,8 @@ struct SemanticExecutableBindState
 	/// The declaration whose body analysis answers for this body: the body itself, or the
 	/// declaration holding a lambda.
 	SemanticSignatureId analysisBody;
+	/// The local that holds the allocator an escaped lambda retains, or none.
+	SemanticExecutableLocalId lambdaAllocator;
 }
 
 /// The part of a `struct iter` generator an executable body is bound as.
@@ -213,7 +215,13 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 	else if (!parametersOnly)
 	{
 		semanticExecutableAppendImplicitBaseInitializer(&state, bodyNode, root);
-		semanticExecutableLowerBlock(&state, bodyNode, root);
+		// An owning `once` releases its own context after its body, on every way the body leaves.
+		bool releases = lambda && semanticExecutableLambdaReleasesContext(&state, requested);
+		SemanticExecutableBlockId protectedBlock = releases
+			? semanticGeneratorBeginRelease(&state, bodyNode, root) : root;
+		semanticExecutableLowerBlock(&state, bodyNode, protectedBlock);
+		if (releases)
+			semanticLambdaEndRelease(&state, bodyNode, root);
 	}
 	if (state.failed)
 	{
@@ -315,20 +323,43 @@ SemanticTypeId semanticExecutableLambdaReceiverType(SemanticExecutableBindState*
 }
 
 /// Gives the lambda being bound a local for each capture of it, declared at the start of its body
-/// with the value its context holds there: the address of the captured variable, or the captured
-/// receiver. A use of the captured name then finds that local and reads through it.
+/// with the value its context holds there. A scoped lambda holds the address of the captured
+/// variable, so its local is a pointer the variable is read and written through. An escaped lambda
+/// holds a copy, so its local is the value itself, and a further local holds the allocator it
+/// retained. In both, the receiver is held by value.
 void semanticExecutableSeedLambdaCaptures(
 	SemanticExecutableBindState* state,
 	SemanticSignatureDescriptor lambda,
 	SemanticExecutableBlockId root,
 	SyntaxNodeDescriptor bodyNode)
 {
+	SemanticLambdaInfoRecord info = default;
+	state.analysis.findLambdaInfo(lambda.id, out info);
+	if (info.heldEscaped && semanticExecutableLambdaHasContext(state, lambda, info))
+	{
+		SemanticTypeId allocatorType = semanticExecutableLambdaAllocatorType(state, lambda);
+		if (!allocatorType.isNone())
+		{
+			SemanticExecutableLocalDescriptor held = makeSemanticExecutableLocal(allocatorType,
+				state.bodySyntax, { state.document, lambda.span }, lambda.span.start,
+				lambda.span.start + lambda.span.length, false, "_allocator");
+			held.captureAllocator = true;
+			SemanticExecutableLocalId id = semanticExecutableAppendLocal(state, held);
+			if (id.isNone())
+				return;
+			state.lambdaAllocator = id;
+			semanticExecutableAppendLocalDeclaration(state, root, id,
+				semanticExecutableAppendCaptureValue(state, allocatorType, id, lambda), bodyNode);
+		}
+	}
 	SemanticLambdaCaptureRecord capture = default;
 	for (uint ordinal = 0; state.analysis.findLambdaCapture(lambda.id, ordinal, out capture); ordinal++)
 	{
 		SemanticTypeId type = capture.receiver ? semanticExecutableLambdaReceiverType(state)
 			: (SemanticTypeId)0;
-		if (!capture.receiver)
+		if (!capture.receiver && info.heldEscaped)
+			type = capture.type;
+		else if (!capture.receiver)
 		{
 			SemanticTypeCreateResult pointer = state.types.pointer(capture.type, target: state.target);
 			if (pointer.succeeded())
@@ -345,17 +376,146 @@ void semanticExecutableSeedLambdaCaptures(
 			capture.receiver ? "this" : capture.name());
 		local.capture = ordinal + 1;
 		local.captureReceiver = capture.receiver;
+		local.captureByValue = info.heldEscaped;
 		SemanticExecutableLocalId id = semanticExecutableAppendLocal(state, local);
 		if (id.isNone())
 			return;
-		SemanticExecutableValueDescriptor held = makeSemanticExecutableValue(type,
-			state.signature.symbol, (SymbolId)0, state.bodySyntax, { state.document, lambda.span });
-		setSemanticExecutableValueKind(&held, SemanticExecutableValueKind.CAPTURE);
-		setSemanticExecutableValueLocal(&held, id);
-		setSemanticExecutableValueStorageIntent(&held, SemanticExecutableStorageIntent.READ);
 		semanticExecutableAppendLocalDeclaration(state, root, id,
-			semanticExecutableAppendValue(state, held), bodyNode);
+			semanticExecutableAppendCaptureValue(state, type, id, lambda), bodyNode);
 	}
+}
+
+/// Appends the value that reads the capture [local] of [lambda] from the lambda's context.
+SemanticExecutableValueId semanticExecutableAppendCaptureValue(
+	SemanticExecutableBindState* state,
+	SemanticTypeId type,
+	SemanticExecutableLocalId local,
+	SemanticSignatureDescriptor lambda)
+{
+	SemanticExecutableValueDescriptor held = makeSemanticExecutableValue(type,
+		state.signature.symbol, (SymbolId)0, state.bodySyntax, { state.document, lambda.span });
+	setSemanticExecutableValueKind(&held, SemanticExecutableValueKind.CAPTURE);
+	setSemanticExecutableValueLocal(&held, local);
+	setSemanticExecutableValueStorageIntent(&held, SemanticExecutableStorageIntent.READ);
+	return semanticExecutableAppendValue(state, held);
+}
+
+/// Reports whether the escaped lambda [lambda] is created with a context: it captures something,
+/// or its body uses the allocator that is active where it is written.
+bool semanticExecutableLambdaHasContext(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor lambda,
+	SemanticLambdaInfoRecord info) =>
+	info.heldEscaped && (info.usesAllocator || state.analysis.countLambdaCaptures(lambda.id) != 0);
+
+/// Finds the expression of the lambda expression of [lambda] in the syntax tree.
+SyntaxNodeDescriptor semanticExecutableFindLambdaNode(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor lambda)
+{
+	uint first = 0;
+	uint end = 0;
+	state.tree.nodeIndexWindow(lambda.span, out first, out end);
+	for (uint index = first; index < end; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (state.tree.getNodeKindAt(index) == SyntaxNodeKind.LAMBDA_EXPRESSION
+			&& state.tree.getNode(index, out node) && node.span.start == lambda.span.start
+			&& node.span.length == lambda.span.length)
+			return node;
+	}
+	return default;
+}
+
+/// Finds the expression of the allocation context that the lambda expression [lambdaNode] is
+/// written under: its own `within (context)` prefix, else the context of the nearest enclosing
+/// `within` statement or prefix. [isDefault] is set for `within (default)`, and the result is empty
+/// when no context is written.
+SyntaxNodeDescriptor semanticExecutableLambdaContextExpression(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor lambdaNode,
+	out bool isDefault)
+{
+	isDefault = false;
+	SyntaxNodeDescriptor none = default;
+	for (uint child = 0; child < lambdaNode.childCount; child++)
+	{
+		SyntaxChildDescriptor entry = default;
+		if (!state.tree.getChild(lambdaNode.id, child, out entry) || entry.kind != SyntaxChildKind.NODE)
+			continue;
+		if (entry.node.kind == SyntaxNodeKind.LAMBDA_PARAMETER
+			|| entry.node.kind == SyntaxNodeKind.LAMBDA_PARAMETER_LIST)
+			break;
+		if (bodyIsExpressionKind(entry.node.kind))
+		{
+			isDefault = entry.node.kind == SyntaxNodeKind.DEFAULT_EXPRESSION;
+			return entry.node;
+		}
+	}
+	SyntaxNodeDescriptor previous = lambdaNode;
+	SyntaxNodeDescriptor walk = state.tree.getParent(lambdaNode.id);
+	for (uint depth = 0; depth < 128 && walk.id != (SyntaxId)0; depth++)
+	{
+		SyntaxNodeDescriptor context = default;
+		if (walk.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, walk, "within"))
+			context = bodyFirstExpressionDescendant(state.tree, walk);
+		else if (walk.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+		{
+			SyntaxNodeDescriptor prefix = bodyDirectNode(state.tree, walk, SyntaxNodeKind.UNARY_PREFIX, 0);
+			if (prefix.id != (SyntaxId)0 && prefix.id != previous.id
+				&& bodyNodeHasToken(state.tree, prefix, "within"))
+				context = bodyFirstExpressionDescendant(state.tree, prefix);
+		}
+		if (context.id != (SyntaxId)0 && context.id != previous.id
+			&& !bodySpanContains(context.span, lambdaNode.span))
+		{
+			isDefault = context.kind == SyntaxNodeKind.DEFAULT_EXPRESSION;
+			return context;
+		}
+		previous = walk;
+		walk = state.tree.getParent(walk.id);
+	}
+	return none;
+}
+
+/// Returns the type a `within (context)` of the type [contextType] is held as: the `Allocator`
+/// carrier a class pointer converts to, else the type itself.
+SemanticTypeId semanticExecutableWithinContextType(
+	SemanticExecutableBindState* state,
+	SemanticTypeId contextType)
+{
+	if (contextType.isNone())
+		return contextType;
+	SemanticTypeId allocatorPointer = semanticExecutableIsInterfacePointer(state.types, contextType)
+		? (SemanticTypeId)0 : semanticExecutableAllocatorPointer(state);
+	return !allocatorPointer.isNone() && classifySemanticConversion(
+		state.types, contextType, allocatorPointer, state.target).isImplicit()
+		? allocatorPointer : contextType;
+}
+
+/// Returns the type of the allocator that the escaped lambda [lambda] retains from where it is
+/// written, or none when it is written under the default allocator.
+SemanticTypeId semanticExecutableLambdaAllocatorType(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor lambda)
+{
+	SyntaxNodeDescriptor lambdaNode = semanticExecutableFindLambdaNode(state, lambda);
+	if (lambdaNode.id == (SyntaxId)0)
+		return (SemanticTypeId)0;
+	bool isDefault = false;
+	SyntaxNodeDescriptor context = semanticExecutableLambdaContextExpression(state, lambdaNode, out isDefault);
+	if (isDefault)
+		return (SemanticTypeId)0;
+	if (context.id != (SyntaxId)0)
+		return semanticExecutableWithinContextType(state, semanticExecutableBound(state, context.id).type);
+	SemanticSignatureDescriptor owner = state.signatures.getSignature(lambda.getLambdaOwner());
+	for (uint ordinal = 0; ordinal < owner.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(owner.id, ordinal);
+		if (parameter.getKind() == SemanticParameterKind.WITHIN)
+			return parameter.getType();
+	}
+	return (SemanticTypeId)0;
 }
 
 void semanticExecutableSeedImplicitReceiver(SemanticExecutableBindState* state)
@@ -1520,6 +1680,13 @@ void semanticExecutableLowerKeyword(
 			semanticExecutableCurrentWithinValue(state, statement)));
 		return;
 	}
+	if (bodyTextEquals(keyword, "delete") && bodyNodeHasToken(state.tree, statement, "delegate")
+		&& !bodyHasExpressionDescendant(state.tree, statement))
+	{
+		// `delete delegate` frees the context of the lambda it is written in.
+		semanticExecutableAppendDeleteContext(state, statement, block);
+		return;
+	}
 	if (bodyTextEquals(keyword, "delete"))
 	{
 		SemanticExecutableValueId value = semanticExecutableLowerExpression(state,
@@ -2590,6 +2757,9 @@ SemanticExecutableValueId semanticExecutableCurrentWithinValue(
 					(SemanticExecutableLocalId)(localIndex + 1), expression);
 		}
 	}
+	// An escaped lambda allocates through the allocator it retained when it was created.
+	if (!state.lambdaAllocator.isNone())
+		return semanticExecutableLoadWithinLocal(state, state.lambdaAllocator, expression);
 	return (SemanticExecutableValueId)0;
 }
 
@@ -2628,7 +2798,8 @@ SemanticTypeId semanticExecutableReferenceLocalType(
 	SemanticExecutableLocalDescriptor descriptor = state.executable.getLocal((uint)local - 1);
 	// A capture of a variable holds its address, so the variable is read and written through it.
 	if (descriptor.getCapture() != 0)
-		return descriptor.isCaptureReceiver() ? (SemanticTypeId)0 : descriptor.getType();
+		return descriptor.isCaptureReceiver() || descriptor.isCaptureByValue() ? (SemanticTypeId)0
+			: descriptor.getType();
 	if (!descriptor.isParameter()
 		|| state.types.getType(descriptor.getType()).getKind() != SemanticTypeKind.POINTER)
 		return (SemanticTypeId)0;
@@ -8687,6 +8858,48 @@ void semanticGeneratorEndRelease(
 		(SymbolId)0, body.id, { state.document, body.span }, context));
 }
 
+/// Reports whether the lambda being bound is an owning `once` that was created with a context,
+/// which it frees once its body has run.
+bool semanticExecutableLambdaReleasesContext(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor lambda)
+{
+	SemanticLambdaInfoRecord info = default;
+	return state.analysis.findLambdaInfo(lambda.id, out info) && info.owning
+		&& semanticExecutableLambdaHasContext(state, lambda, info);
+}
+
+/// Appends a DELETE_CONTEXT statement to [block]: it frees the context the lambda was called with
+/// through the allocator the lambda retained, or by default when it retained none.
+void semanticExecutableAppendDeleteContext(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor at,
+	SemanticExecutableBlockId block)
+{
+	SemanticExecutableValueId context = state.lambdaAllocator.isNone() ? (SemanticExecutableValueId)0
+		: semanticExecutableLoadWithinLocal(state, state.lambdaAllocator, at);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.DELETE_CONTEXT, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0, (SemanticExecutableLocalId)0,
+		state.signature.symbol, (SymbolId)0, at.id, { state.document, at.span }, context));
+}
+
+/// Ends the release started by `semanticGeneratorBeginRelease` for an owning `once`: the `finally` of
+/// its `try` frees the context of the lambda.
+void semanticLambdaEndRelease(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor body,
+	SemanticExecutableBlockId root)
+{
+	SemanticExecutableBlockId cleanup = semanticExecutableAppendBlock(state, root, body.id,
+		body.span);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.FINALLY, root, cleanup, (SemanticExecutableBlockId)0,
+		(SemanticExecutableValueId)0, (SemanticExecutableLocalId)0, state.signature.symbol,
+		(SymbolId)0, body.id, { state.document, body.span }));
+	semanticExecutableAppendDeleteContext(state, body, cleanup);
+}
+
 /// Declares in [root] the local that holds the new heap `class iter` state of [stateType] and
 /// returns it. The state is allocated as `new` does, through the factory's `within` context, so a
 /// factory with no `within` parameter allocates with the default allocator.
@@ -8747,6 +8960,13 @@ SemanticExecutableValueId semanticExecutableLowerLambda(
 	// What the lambda holds on to is evaluated where the lambda is created: the address of each
 	// captured variable, and the receiver itself. The operands are in the order of the captures.
 	uint captured = state.analysis.countLambdaCaptures(lambda);
+	SemanticLambdaInfoRecord info = default;
+	state.analysis.findLambdaInfo(lambda, out info);
+	// An escaped lambda holds copies of what it captures, in a context it allocates.
+	bool held = info.heldEscaped && semanticExecutableLambdaHasContext(state, descriptor, info);
+	SemanticExecutableValueId allocator = (SemanticExecutableValueId)0;
+	if (held)
+		allocator = semanticExecutableLowerLambdaAllocator(state, descriptor, expression);
 	fixed SemanticExecutableValueId[SEMANTIC_LAMBDA_CAPTURE_CAPACITY] sources = default;
 	if (captured > SEMANTIC_LAMBDA_CAPTURE_CAPACITY)
 	{
@@ -8755,7 +8975,8 @@ SemanticExecutableValueId semanticExecutableLowerLambda(
 	}
 	for (uint ordinal = 0; ordinal < captured; ordinal++)
 	{
-		sources[ordinal] = semanticExecutableLowerCaptureSource(state, lambda, ordinal, expression);
+		sources[ordinal] = semanticExecutableLowerCaptureSource(state, lambda, ordinal, expression,
+			info.heldEscaped);
 		if (sources[ordinal].isNone())
 		{
 			setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.UNSUPPORTED);
@@ -8764,6 +8985,11 @@ SemanticExecutableValueId semanticExecutableLowerLambda(
 	}
 	setSemanticExecutableValueOperands(&result, state.executable.getOperandCount(), captured);
 	setSemanticExecutableValueArguments(&result, state.executable.getArgumentCount(), 0);
+	if (held)
+	{
+		setSemanticExecutableValueStorageDuration(&result, SemanticExecutableStorageDuration.HEAP);
+		setSemanticExecutableValueWithinContext(&result, allocator);
+	}
 	SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
 	for (uint ordinal = 0; ordinal < captured; ordinal++)
 		semanticExecutableAppendOperand(state, { id, sources[ordinal] });
@@ -8776,7 +9002,8 @@ SemanticExecutableValueId semanticExecutableLowerCaptureSource(
 	SemanticExecutableBindState* state,
 	SemanticSignatureId lambda,
 	uint ordinal,
-	SyntaxNodeDescriptor expression)
+	SyntaxNodeDescriptor expression,
+	bool byValue)
 {
 	SemanticLambdaCaptureRecord capture = default;
 	if (!state.analysis.findLambdaCapture(lambda, ordinal, out capture))
@@ -8793,7 +9020,7 @@ SemanticExecutableValueId semanticExecutableLowerCaptureSource(
 	setSemanticExecutableValueStorageIntent(&load, SemanticExecutableStorageIntent.READ);
 	SemanticExecutableValueId loaded = capture.receiver ? semanticExecutableAppendValue(state, load)
 		: semanticExecutableLoadLocal(state, load);
-	if (capture.receiver || loaded.isNone())
+	if (capture.receiver || byValue || loaded.isNone())
 		return loaded;
 	// The variable is held by address: a captured variable of an enclosing lambda is already one.
 	SemanticTypeCreateResult pointer = state.types.pointer(
@@ -8810,6 +9037,28 @@ SemanticExecutableValueId semanticExecutableLowerCaptureSource(
 	SemanticExecutableValueId id = semanticExecutableAppendValue(state, address);
 	semanticExecutableAppendOperand(state, { id, loaded });
 	return id;
+}
+
+/// Evaluates where the escaped lambda [lambda] is created the allocator it retains: its own
+/// `within (context)`, else the allocator that is active there. The result is none for the default
+/// allocator.
+SemanticExecutableValueId semanticExecutableLowerLambdaAllocator(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor lambda,
+	SyntaxNodeDescriptor expression)
+{
+	bool isDefault = false;
+	SyntaxNodeDescriptor context = semanticExecutableLambdaContextExpression(state, expression, out isDefault);
+	if (isDefault)
+		return (SemanticExecutableValueId)0;
+	if (context.id == (SyntaxId)0 || !bodySpanContains(expression.span, context.span))
+		return semanticExecutableCurrentWithinValue(state, expression);
+	SemanticTypeId type = semanticExecutableWithinContextType(state,
+		semanticExecutableBound(state, context.id).type);
+	SemanticExecutableValueId value = semanticExecutableLowerExpression(state, context, type);
+	if (value.isNone() || type.isNone())
+		return value;
+	return semanticExecutableConvertValue(state, value, type);
 }
 
 /// Finds the local called [name] that is in scope at [position].
