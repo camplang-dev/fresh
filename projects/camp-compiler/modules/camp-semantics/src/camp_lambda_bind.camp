@@ -36,6 +36,9 @@ internal struct SemanticLambdaFrame
 	bool newDelegate;
 	/// The lambda is written with a `within (allocator)` prefix.
 	bool hasWithin;
+	/// The hidden callable generated for the lambda, or none when its target could not be read
+	/// as a callable the lambda fills.
+	SemanticSignatureId signature;
 }
 
 /// Finds the innermost lambda whose body holds [span], as a 1-based frame, or zero when [span]
@@ -455,7 +458,138 @@ internal void bindSemanticLambdaFrame(SemanticBodyBindState* state, SyntaxNodeDe
 		&& bodyRequiresExplicitWithin(state))
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NEW_DELEGATE_REQUIRES_WITHIN,
 			lambda.span);
+	if (!frame.target.isNone() && !state.failed)
+		frame.signature = bindSemanticLambdaSignature(state, lambda, frame);
 	state.frames[state.frameCount++] = frame;
+}
+
+/// Finds the hidden symbol that expansion declared for the lambda expression written at [span].
+/// @remarks The symbol follows the source symbols of every document, so the search starts after the
+/// last file's range.
+SymbolDescriptor bodyLambdaSymbol(SemanticBodyBindState* state, TextSpan span)
+{
+	uint first = 0;
+	for (uint fileIndex = 0; fileIndex < state.symbols.getFileCount(); fileIndex++)
+	{
+		SymbolFileShard shard = state.symbols.getFile(fileIndex);
+		if (shard.symbolStart + shard.symbolCount > first)
+			first = shard.symbolStart + shard.symbolCount;
+	}
+	for (uint index = first; index < state.symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor candidate = state.symbols.getSymbol(index);
+		if (candidate.contract.getOrigin() == SymbolOriginKind.IMPLEMENTATION_LOWERING
+			&& candidate.document == state.signature.document
+			&& candidate.nameSpan.start == span.start && candidate.nameSpan.length == span.length)
+			return candidate;
+	}
+	return default;
+}
+
+/// Returns the [ordinal]th parameter node of [lambda], or none.
+SyntaxNodeDescriptor bodyLambdaParameterNode(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor lambda,
+	uint ordinal)
+{
+	uint position = 0;
+	for (uint child = 0; child < lambda.childCount; child++)
+	{
+		SyntaxChildDescriptor entry = default;
+		if (!state.tree.getChild(lambda.id, child, out entry) || entry.kind != SyntaxChildKind.NODE)
+			continue;
+		if (entry.node.kind == SyntaxNodeKind.LAMBDA_PARAMETER)
+		{
+			if (position++ == ordinal)
+				return entry.node;
+		}
+		else if (entry.node.kind == SyntaxNodeKind.LAMBDA_PARAMETER_LIST)
+			for (uint inner = 0; inner < entry.node.childCount; inner++)
+			{
+				SyntaxChildDescriptor parameter = default;
+				if (state.tree.getChild(entry.node.id, inner, out parameter)
+					&& parameter.kind == SyntaxChildKind.NODE
+					&& parameter.node.kind == SyntaxNodeKind.LAMBDA_PARAMETER
+					&& position++ == ordinal)
+					return parameter.node;
+			}
+	}
+	return default;
+}
+
+/// Declares the hidden callable of the lambda [lambda], whose parameters and result are the ones its
+/// target requires, and returns it. The callable is found again when another analysis of the same
+/// declaration reaches the lambda.
+/// @remarks A lambda has no signature of its own to write, so this is the one place its shape is
+/// fixed: the target gives every parameter type and the result, the lambda gives the names.
+SemanticSignatureId bindSemanticLambdaSignature(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor lambda,
+	SemanticLambdaFrame frame)
+{
+	SemanticTypeDescriptor callable = state.types.getType(frame.target);
+	SemanticTypeKind kind = callable.getKind();
+	if ((kind != SemanticTypeKind.FUNCTION && kind != SemanticTypeKind.DELEGATE
+		&& kind != SemanticTypeKind.ONCE)
+		|| bodyLambdaParameterCount(state, lambda) != callable.componentCount)
+		return (SemanticSignatureId)0;
+	SemanticSignatureId existing = state.signatures.findLambda(state.signature.document, lambda.span);
+	if (!existing.isNone())
+		return existing;
+	SymbolDescriptor symbol = bodyLambdaSymbol(state, lambda.span);
+	if ((uint)symbol.id == 0)
+		return (SemanticSignatureId)0;
+	SemanticExpansionSignatureInput input = {
+		symbol.id,
+		symbol.owner,
+		symbol.document,
+		SymbolVisibility.FILE_PRIVATE,
+		SemanticCallableKind.FUNCTION,
+		(SemanticCallableFlags)((uint)SemanticCallableFlags.STATIC | (uint)SemanticCallableFlags.LAMBDA),
+		frame.result,
+		symbol.getName(),
+		symbol.getName(),
+		symbol.getNativeName(),
+		lambda.span,
+	};
+	SemanticSignatureId created = state.signatures.appendExpansionSignature(&input);
+	if (created.isNone())
+	{
+		state.resourceFailed = true;
+		return created;
+	}
+	if (!state.signatures.setLambdaShape(created, state.signature.id, frame.target))
+	{
+		state.resourceFailed = true;
+		return (SemanticSignatureId)0;
+	}
+	for (uint ordinal = 0; ordinal < callable.componentCount; ordinal++)
+	{
+		SyntaxNodeDescriptor parameter = bodyLambdaParameterNode(state, lambda, ordinal);
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+		uint length = bodyLastIdentifier(state.tree, parameter, name);
+		uint flags = 0;
+		if (callable.isInParameter(ordinal))
+			flags |= (uint)SemanticParameterFlags.IN;
+		if (callable.isOutParameter(ordinal))
+			flags |= (uint)SemanticParameterFlags.OUT;
+		if (callable.isThrownParameter(ordinal))
+			flags |= (uint)SemanticParameterFlags.THROWN;
+		SemanticExpansionParameterInput slot = {
+			SemanticParameterKind.VALUE,
+			(SemanticParameterFlags)flags,
+			semanticErasedPayload(state.types, state.types.getComponent(callable.componentStart + ordinal)),
+			default,
+			name[..length],
+			parameter.span,
+		};
+		if (!state.signatures.appendExpansionParameter(created, &slot))
+		{
+			state.resourceFailed = true;
+			return (SemanticSignatureId)0;
+		}
+	}
+	return created;
 }
 
 /// Gives the local of the lambda parameter [parameter] the type its target requires, and reports a
@@ -556,4 +690,149 @@ internal bool bodyLambdaHoldsTry(
 {
 	uint frame = bodyLambdaFrameAt(state, node.span);
 	return frame == 0 || bodySpanContains(state.frames[frame - 1].bodySpan, candidate.span);
+}
+
+/// Finds the body a lambda is lowered from: the block or expression body of the lambda expression
+/// written at [span], or its `LAMBDA_BODY` when the body is a bare expression.
+internal SyntaxNodeDescriptor findSemanticLambdaBody(SyntaxTree* tree, TextSpan span)
+{
+	if (tree == null)
+		return default;
+	uint first = 0;
+	uint end = 0;
+	tree.nodeIndexWindow(span, out first, out end);
+	for (uint index = first; index < end; index++)
+	{
+		if (tree.getNodeKindAt(index) != SyntaxNodeKind.LAMBDA_EXPRESSION)
+			continue;
+		SyntaxNodeDescriptor lambda = default;
+		if (!tree.getNode(index, out lambda) || lambda.span.start != span.start
+			|| lambda.span.length != span.length)
+			continue;
+		SyntaxNodeDescriptor body = bodyDirectNode(tree, lambda, SyntaxNodeKind.LAMBDA_BODY, 0);
+		SyntaxNodeDescriptor block = bodyDirectNode(tree, body, SyntaxNodeKind.BLOCK_METHOD_BODY, 0);
+		if (block.id != (SyntaxId)0)
+			return block;
+		SyntaxNodeDescriptor expression = bodyDirectNode(tree, body, SyntaxNodeKind.EXPRESSION_METHOD_BODY, 0);
+		return expression.id != (SyntaxId)0 ? expression : body;
+	}
+	return default;
+}
+
+/// Reports whether [lambda] writes the type of every parameter, so it needs no target to have a type.
+bool bodyLambdaIsSelfTyped(SemanticBodyBindState* state, SyntaxNodeDescriptor lambda)
+{
+	uint count = bodyLambdaParameterCount(state, lambda);
+	for (uint ordinal = 0; ordinal < count; ordinal++)
+		if (bodyDirectNode(state.tree, bodyLambdaParameterNode(state, lambda, ordinal),
+			SyntaxNodeKind.VALUE_PARAMETER, 0).id == (SyntaxId)0)
+			return false;
+	return true;
+}
+
+/// Keeps the `auto` local [localIndex] pending when it is initialized by a lambda that writes every
+/// parameter type. The lambda has no target, so its type comes from its own body, which is only
+/// bound once the walk has passed it.
+internal void bodyLambdaDeferAutoLocal(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor declaration,
+	uint localIndex)
+{
+	SyntaxNodeDescriptor assignment = bodyDirectNode(state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0);
+	SyntaxNodeDescriptor initializer = assignment.id == (SyntaxId)0 ? default
+		: bodyFirstExpressionDescendant(state.tree, assignment);
+	if (initializer.kind != SyntaxNodeKind.LAMBDA_EXPRESSION
+		|| state.pendingLambdaCount == state.pendingLambdaLocals.length
+		|| !bodyLambdaIsSelfTyped(state, initializer))
+		return;
+	state.pendingLambdaLocals[state.pendingLambdaCount] = localIndex;
+	state.pendingLambdaSpans[state.pendingLambdaCount] = initializer.span;
+	state.pendingLambdaCount++;
+}
+
+/// Types the pending `auto` locals whose lambda ends before [position].
+internal void bindSemanticPendingLambdas(SemanticBodyBindState* state, uint position)
+{
+	uint kept = 0;
+	for (uint pending = 0; pending < state.pendingLambdaCount; pending++)
+	{
+		TextSpan span = state.pendingLambdaSpans[pending];
+		if (position != uint.MAX && span.start + span.length > position)
+		{
+			state.pendingLambdaLocals[kept] = state.pendingLambdaLocals[pending];
+			state.pendingLambdaSpans[kept++] = span;
+			continue;
+		}
+		bindSemanticPendingLambda(state, state.pendingLambdaLocals[pending], span);
+	}
+	state.pendingLambdaCount = kept;
+}
+
+/// Gives the `auto` local [localIndex] the function type of the lambda written at [span]: the
+/// parameter types as written, and the result its body produces.
+void bindSemanticPendingLambda(SemanticBodyBindState* state, uint localIndex, TextSpan span)
+{
+	SyntaxNodeDescriptor lambda = bodyNodeAtSpan(state.tree, span, SyntaxNodeKind.LAMBDA_EXPRESSION);
+	uint frameIndex = lambda.id == (SyntaxId)0 ? 0 : bodyLambdaFrameOf(state, lambda.id);
+	if (frameIndex == 0)
+		return;
+	uint count = bodyLambdaParameterCount(state, lambda);
+	fixed SemanticTypeId[32] parameters = default;
+	if (count > parameters.length)
+		return;
+	for (uint ordinal = 0; ordinal < count; ordinal++)
+	{
+		nuint parameterLocal = bodyFindDeclaredLocal(state, bodyLambdaParameterNode(state, lambda, ordinal));
+		if (parameterLocal == state.localCount || state.locals[parameterLocal].type.isNone())
+			return;
+		parameters[ordinal] = state.locals[parameterLocal].type;
+	}
+	SyntaxNodeDescriptor body = bodyDirectNode(state.tree, lambda, SyntaxNodeKind.LAMBDA_BODY, 0);
+	SemanticTypeId result = state.types.getVoid();
+	SyntaxNodeDescriptor block = bodyDirectNode(state.tree, body, SyntaxNodeKind.BLOCK_METHOD_BODY, 0);
+	if (block.id == (SyntaxId)0)
+	{
+		SyntaxNodeDescriptor holder = bodyDirectNode(state.tree, body,
+			SyntaxNodeKind.EXPRESSION_METHOD_BODY, 0);
+		SyntaxNodeDescriptor expression = bodyFirstExpressionDescendant(state.tree,
+			holder.id != (SyntaxId)0 ? holder : body);
+		result = describeSemanticExpression(state.types, state.signatures, state.symbols, state.tree,
+			expression, state.locals[..state.localCount], state.signature, state.target,
+			state.constants).type;
+	}
+	else
+	{
+		// The first `return` that gives a value fixes the result; the others are checked against it.
+		uint first = 0;
+		uint end = 0;
+		state.tree.nodeIndexWindow(block.span, out first, out end);
+		for (uint index = first; index < end; index++)
+		{
+			SyntaxNodeDescriptor statement = default;
+			if (state.tree.getNodeKindAt(index) != SyntaxNodeKind.KEYWORD_STATEMENT
+				|| !state.tree.getNode(index, out statement)
+				|| !bodyNodeHasToken(state.tree, statement, "return")
+				|| bodyLambdaFrameAt(state, statement.span) != frameIndex
+				|| !bodyHasExpressionDescendant(state.tree, statement))
+				continue;
+			result = describeSemanticExpression(state.types, state.signatures, state.symbols, state.tree,
+				bodyFirstExpressionDescendant(state.tree, statement), state.locals[..state.localCount],
+				state.signature, state.target, state.constants).type;
+			break;
+		}
+	}
+	if (result.isNone())
+		return;
+	SemanticTypeCreateResult shape = state.types.callable(SemanticTypeKind.FUNCTION, result,
+		parameters[..count]);
+	if (!shape.succeeded())
+		return;
+	SemanticLambdaFrame frame = state.frames[frameIndex - 1];
+	frame.slot.known = true;
+	frame.target = shape.type;
+	frame.result = result;
+	frame.resultVoid = state.types.getType(result).getKind() == SemanticTypeKind.VOID;
+	frame.signature = bindSemanticLambdaSignature(state, lambda, frame);
+	state.frames[frameIndex - 1] = frame;
+	state.locals[localIndex].type = shape.type;
 }

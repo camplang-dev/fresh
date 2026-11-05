@@ -62,6 +62,9 @@ struct SemanticExecutableBindState
 	SymbolIndexInput[] inputs;
 	/// Set when a generator's body is bound as written, only to type the locals its state lifts.
 	bool generatorSource;
+	/// The declaration whose body analysis answers for this body: the body itself, or the
+	/// declaration holding a lambda.
+	SemanticSignatureId analysisBody;
 }
 
 /// The part of a `struct iter` generator an executable body is bound as.
@@ -114,7 +117,9 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 	// A `struct iter` generator's declaration is its factory, and its state's `next` and `destroy`
 	// are bound from the generator body; [generatorSource] binds that body as written instead.
 	SemanticSignatureDescriptor requested = signatures.getSignature(body);
-	SemanticSignatureId generator = generatorSource ? (SemanticSignatureId)0
+	// A lambda is bound with the declaration that holds it, and its body is the lambda's own.
+	bool lambda = requested.isLambda();
+	SemanticSignatureId generator = generatorSource || lambda ? (SemanticSignatureId)0
 		: semanticExecutableGeneratorOf(signatures, symbols, inputs, requested);
 	SemanticGeneratorRole role = semanticExecutableGeneratorRole(requested, generator);
 	SemanticSignatureId source = role == SemanticGeneratorRole.NEXT
@@ -125,15 +130,16 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 	if (!parametersOnly && (role == SemanticGeneratorRole.NONE
 		|| role == SemanticGeneratorRole.NEXT || role == SemanticGeneratorRole.DESTROY))
 	{
+		SemanticSignatureId analysed = lambda ? requested.getLambdaOwner() : source;
 		SemanticBodyBindResult semantic = bindSemanticBody(analysis, types, signatures,
-			inputs, symbols, source, target, constants);
+			inputs, symbols, analysed, target, constants);
 		if (!semantic.succeeded())
 			return semanticExecutableFailure(semantic.status, semantic.diagnostic);
 	}
 	SemanticSignatureDescriptor signature = signatures.getSignature(source);
 	SyntaxTree* tree = bodySourceTree(inputs, signature.document);
-	SyntaxNodeDescriptor bodyNode = findSemanticBodyNode(tree, signature.span,
-		signature.getSourceName());
+	SyntaxNodeDescriptor bodyNode = lambda ? findSemanticLambdaBody(tree, signature.span)
+		: findSemanticBodyNode(tree, signature.span, signature.getSourceName());
 	if (parametersOnly && tree != null && bodyNode.id == (SyntaxId)0)
 		bodyNode = findSemanticDeclarationNode(tree, signature.span, signature.getSourceName());
 	if (tree == null || bodyNode.id == (SyntaxId)0)
@@ -162,6 +168,8 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 	};
 	finally { delete state.selectedProjection; }
 	state.inputs = inputs;
+	// A generator's `next`, `destroy` and adapter are answered for by the generator's own analysis.
+	state.analysisBody = lambda ? requested.getLambdaOwner() : source;
 	state.generatorSource = generatorSource;
 	state.generatorRole = role;
 	if (role == SemanticGeneratorRole.NEXT || role == SemanticGeneratorRole.DESTROY
@@ -503,7 +511,7 @@ void semanticExecutableLowerBlockFrom(
 	SemanticExecutableBlockId block,
 	uint first)
 {
-	if (syntax.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY)
+	if (syntax.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY || syntax.kind == SyntaxNodeKind.LAMBDA_BODY)
 	{
 		SemanticTypeId resultType = semanticExecutableReturnType(state);
 		// A method that returns nothing evaluates its expression for its effect, as a statement.
@@ -2672,6 +2680,8 @@ SemanticExecutableValueId semanticExecutableLowerExpression(
 		{ state.document, expression.span });
 	if (expression.kind == SyntaxNodeKind.LITERAL_EXPRESSION)
 		return semanticExecutableLowerLiteral(state, expression, result);
+	if (expression.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+		return semanticExecutableLowerLambda(state, result, expression);
 	if (expression.kind == SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION)
 		return semanticExecutableLowerInterpolation(state, result, expression, contextType,
 			withinContext);
@@ -7147,8 +7157,14 @@ SemanticExecutableLocalId semanticExecutableAppendDeclaredLocal(
 	SyntaxNodeDescriptor assignment = bodyDirectNode(state.tree, declaration,
 		SyntaxNodeKind.ASSIGNMENT, 0);
 	if (type.isNone() && assignment.id != (SyntaxId)0)
-		type = semanticExecutableBound(state,
-			semanticExecutableLastExpression(state.tree, assignment).id).type;
+	{
+		SyntaxNodeDescriptor initializer = semanticExecutableLastExpression(state.tree, assignment);
+		type = semanticExecutableBound(state, initializer.id).type;
+		// An `auto` lambda has the callable type its own parameters and body give it.
+		if (type.isNone() && initializer.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+			type = state.signatures.getSignature(state.signatures.findLambda(state.document,
+				initializer.span)).getLambdaTarget();
+	}
 	SemanticTypeDescriptor localType = state.types.getType(type);
 	if (semanticIsErasedTypeParameter(state.types, type))
 	{
@@ -7455,7 +7471,7 @@ SemanticBoundExpressionDescriptor semanticExecutableBound(
 	for (uint index = 0; index < state.analysis.getExpressionCount(); index++)
 	{
 		SemanticBoundExpressionDescriptor value = state.analysis.getExpression(index);
-		if (value.body == state.signature.id && value.syntax == syntax)
+		if (value.body == state.analysisBody && value.syntax == syntax)
 			return value;
 	}
 	return default;
@@ -8629,4 +8645,28 @@ SemanticExecutableLocalId semanticGeneratorAllocateState(
 	semanticExecutableAppendLocalDeclaration(state, root, local,
 		semanticExecutableAppendValue(state, allocation), body);
 	return local;
+}
+
+/// Lowers the lambda expression [expression] of the declaration being bound. The value has the
+/// callable type the lambda fills and selects the lambda's hidden callable.
+SemanticExecutableValueId semanticExecutableLowerLambda(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor result,
+	SyntaxNodeDescriptor expression)
+{
+	SemanticSignatureId lambda = state.signatures.findLambda(state.document, expression.span);
+	if (lambda.isNone())
+	{
+		setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.UNSUPPORTED);
+		return semanticExecutableAppendValue(state, result);
+	}
+	SemanticSignatureDescriptor descriptor = state.signatures.getSignature(lambda);
+	setSemanticExecutableValueType(&result, descriptor.getLambdaTarget());
+	setSemanticExecutableValueReferencedSymbol(&result, descriptor.getSymbol());
+	setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.LAMBDA);
+	setSemanticExecutableValueStorageIntent(&result, SemanticExecutableStorageIntent.READ);
+	semanticExecutableSelectSignature(state, &result, lambda);
+	setSemanticExecutableValueOperands(&result, state.executable.getOperandCount(), 0);
+	setSemanticExecutableValueArguments(&result, state.executable.getArgumentCount(), 0);
+	return semanticExecutableAppendValue(state, result);
 }

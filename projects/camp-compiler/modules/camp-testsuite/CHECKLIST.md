@@ -993,7 +993,7 @@ Sources: [S07] — Lambdas through Context Deletion; [S04] — lambda constof re
 
 ### 21-1. Core contracts
 
-- [ ] **21-1-01-captureFreeLambda** (O; DEFERRED) — A capture-free lambda converts to its compatible function target and executes.
+- [x] **21-1-01-captureFreeLambda** (O, PASSING) — A capture-free lambda converts to its compatible function target and executes: an expression body, a block body and a void expression body, typed by the target or by written parameters, at a declaration, an argument and a return, and called through the returned function. Same output as the bootstrap.
 - [ ] **21-1-02-capturingLambdaNeedsContext** (E; DEFERRED) — A capturing lambda cannot satisfy a context-free function shape.
 - [ ] **21-1-03-scopedLambdaCapture** (O; DEFERRED) — A scoped capture refers to original local storage and observes subsequent mutation.
 - [ ] **21-1-04-escapedLambdaCapture** (O; DEFERRED) — An escaped capture preserves its permitted captured value after the producing scope exits.
@@ -1008,6 +1008,7 @@ Sources: [S07] — Lambdas through Context Deletion; [S04] — lambda constof re
 - [ ] **21-1-13-onceVoidCleanup** (O; DEFERRED) — An owning once callable releases its context after its void body finishes.
 - [ ] **21-1-14-onceResultCleanup** (O; DEFERRED) — A result-bearing once callable preserves the result before releasing its context.
 - [ ] **21-1-15-contextDeletionSyntax** (E; DEFERRED) — Unsupported context-deletion syntax is rejected rather than accepted as an ownership operation.
+- [x] **21-1-18-lambdaAutoInference** (O, PASSING) — An `auto` declaration initialized by a lambda whose parameters are all written takes the function type its parameters and body give it (an expression body, the first returned value of a block body, or void), converts like any function value, and nests. Delegate and escaped delegate inference follow with captures. Same output as the bootstrap. Addition approved with the lambda plan.
 - [x] **21-1-19-lambdaShapeMismatch** (E, PASSING) — A lambda whose parameter count, parameter type or result does not fit the callable type it fills is rejected at the mismatch, in an expression body and in a block body; a value returned from a block body whose target returns void is rejected while an expression body on a void target is a statement; a lambda written where no callable fits is rejected. Same lines as the bootstrap. Addition approved with the lambda plan.
 - [x] **21-1-20-lambdaOverloadRejected** (E, PASSING) — A lambda has no independent type to select an overload by, so an overloaded call needs an explicit cast on it, while a call with one candidate gives the lambda its target. Same line as the bootstrap. Addition approved with the lambda plan.
 - [x] **21-1-24-lambdaControlBoundary** (E, PASSING) — `break`, `continue`, `goto`, `yield` and `await` do not reach past a lambda to the loop, label, iterator or async function around it. Same lines as the bootstrap. Addition approved with the lambda plan.
