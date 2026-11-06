@@ -636,16 +636,22 @@ Completion criteria:
   limits without retaining dead activations.
 - [x] A commit with trailer `Beta-Stage: B7.13` is reachable from `HEAD`.
 
-## B7.14 — Async methods and async generators
+## B7.14 — Async methods and `postpone`
 
 Work:
 
-- Lower async methods/generators to explicit owned state machines and resumers,
-  including await/yield suspension, success/failure, cancellation, nested async
-  calls, async iteration, cleanup, logical call-chain provenance, and native
-  calls before/between/after suspension under the B7.8 import contract.
-- Retain generic capabilities in async state and enforce erased-local lifetime
-  and definite-assignment rules across `await`.
+- Lower async methods to explicit owned frames and resumers, including `await`
+  suspension, success/failure through the completion, nested async calls, tail
+  `await` forwarding, cleanup, logical call-chain provenance, and native calls
+  before/between/after suspension under the B7.8 import contract. The frame
+  follows the same lifted-state and lifetime model as `struct iter` and
+  `class iter` (the shared suspension contract in `journals/ASYNC_PLAN.md`);
+  async has no destroy path.
+- Async generators, cancellation, and async iteration are not current language
+  (`proposals/pending/003`; the language guide's "no task object") and are out
+  of scope. A `yield` in an `async iter` gets a clear not-supported diagnostic.
+- Retain generic capabilities in the async frame and enforce erased-local
+  lifetime and definite-assignment rules across `await`.
 - Lower `postpone` call capture into once-shaped targets (golden group 22), and
   `new delegate` lambdas that fill an `escaped async` callable, using the B7.12
   lambda machinery.
@@ -653,18 +659,18 @@ Work:
 Tests:
 
 - Execute immediate/deferred completion, multiple suspension points, errors,
-  cancellation, nested calls, async iteration, captured ownership, native
-  calls, teardown, and one representative build/run case through B7.9.
+  nested calls, tail forwarding, captured ownership, native calls, teardown,
+  and one representative build/run case through B7.9.
 
 Completion criteria:
 
-- [ ] Async methods and generators produce exact results across every committed
-  suspension/resumption/completion/failure/cancellation fixture.
+- [ ] Async methods produce exact results across every committed
+  suspension/resumption/completion/failure fixture.
 - [ ] Owned contexts and captured values survive only required suspensions and
   execute cleanup exactly once on every terminal path.
 - [ ] Async resumers/frames remain hidden implementation artifacts while logical
   call chains and source regions remain complete for later debugger/coverage use.
-- [ ] No scoped/stack-backed value illegally crosses a suspension or yield.
+- [ ] No scoped/stack-backed value illegally crosses a suspension.
 - [ ] A commit with trailer `Beta-Stage: B7.14` is reachable from `HEAD`.
 
 ## B7.15 — Waystone `LOG` opcode, `WirLogKind`, and verifier/WIRS for one kind
