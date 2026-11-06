@@ -465,7 +465,11 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 			validateSemanticNumericLiteral(state, node);
 		}
 		else if (node.kind == SyntaxNodeKind.INITIALIZER_LIST)
+		{
 			validateSemanticInitializerShape(state, node);
+			validateSemanticUninitializedMarker(state, node);
+			validateSemanticAllocationInitializer(state, node);
+		}
 		else if (node.kind == SyntaxNodeKind.UNARY_EXPRESSION
 			&& bodyNodeHasToken(state.tree, node, "await")
 			&& (!state.record.summary.asyncBody || bodyLambdaFrameAt(state, node.span) != 0))
@@ -1168,7 +1172,7 @@ void validateSemanticUntargetedArrays(SemanticBodyBindState* state)
 	{
 		SyntaxNodeDescriptor node = default;
 		if (!state.tree.getNode(index, out node)
-			|| (node.kind != SyntaxNodeKind.ARRAY_EXPRESSION
+			|| (!braceListIsPositional(state.tree, node)
 				&& node.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION)
 			|| !bodySpanContains(state.body.span, node.span))
 			continue;
@@ -1184,8 +1188,9 @@ bool bodyInAutoInitializer(SemanticBodyBindState* state, SyntaxNodeDescriptor no
 	SyntaxNodeDescriptor parent = state.tree.getParent(node.id);
 	while (parent.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION
 		|| parent.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION
-		|| parent.kind == SyntaxNodeKind.EXPRESSION_LIST
-		|| parent.kind == SyntaxNodeKind.ARRAY_EXPRESSION)
+		|| parent.kind == SyntaxNodeKind.INITIALIZER_ITEM
+		|| parent.kind == SyntaxNodeKind.INITIALIZER_ITEM_LIST
+		|| parent.kind == SyntaxNodeKind.INITIALIZER_LIST)
 		parent = state.tree.getParent(parent.id);
 	if (parent.kind != SyntaxNodeKind.ASSIGNMENT)
 		return false;
@@ -1239,6 +1244,168 @@ void validateSemanticInitializerShape(
 	}
 }
 
+/// Classifies where the `{ ? }` marker [marker] is written and reports the one most specific reason
+/// it is not valid there (semantics 10, Marker validity). The parser has already reported a
+/// malformed marker. The precedence is: storage that is not an array, storage that is defaulted
+/// anyway, assignment to existing storage, then no fresh sized storage.
+void validateSemanticUninitializedMarker(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor marker)
+{
+	if (!braceListIsMarker(state.tree, marker) || braceListIsMalformed(state.tree, marker))
+		return;
+	SyntaxNodeDescriptor parent = state.tree.getParent(marker.id);
+	// A fresh allocation owns the decision: `new T[n] { ? }` and `stackalloc T[n] { ? }`.
+	if (parent.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
+	{
+		if (!expressionConstructionAllocatesArray(state.tree, parent))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.UNINITIALIZED_NON_ARRAY,
+				marker.span);
+		return;
+	}
+	SemanticTypeId destination = expressionNodeTarget(state.types, state.signatures, state.symbols,
+		state.tree, marker, state.locals[..state.localCount], state.signature, state.target,
+		state.constants, default, 0);
+	SemanticTypeKind kind = SemanticTypeKind.NONE;
+	bool aggregateTarget = false;
+	if (!destination.isNone())
+	{
+		SemanticTypeCreateResult canonical = state.types.canonicalType(destination, state.target);
+		SemanticTypeId resolved = canonical.succeeded() ? canonical.type : destination;
+		resolved = semanticStripTopLevelCarrier(state.types, resolved, state.target);
+		SemanticTypeDescriptor descriptor = state.types.getType(semanticUnqualifiedType(state.types,
+			resolved));
+		kind = descriptor.getKind();
+		if (kind == SemanticTypeKind.POINTER)
+			aggregateTarget = !semanticAggregateTargetType(state.types, descriptor.relatedType).isNone();
+	}
+	bool arrayLike = kind == SemanticTypeKind.FIXED_ARRAY || kind == SemanticTypeKind.ARRAY
+		|| (kind == SemanticTypeKind.POINTER && !aggregateTarget);
+	if (!destination.isNone() && !arrayLike)
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.UNINITIALIZED_NON_ARRAY,
+			marker.span);
+		return;
+	}
+	SyntaxNodeDescriptor holder = parent;
+	while (holder.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		holder = state.tree.getParent(holder.id);
+	if (kind == SemanticTypeKind.FIXED_ARRAY && holder.kind == SyntaxNodeKind.INITIALIZER_ITEM)
+	{
+		// An aggregate initializer defaults its inline fixed fields before any item runs.
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.UNINITIALIZED_ALREADY_DEFAULTED,
+			marker.span);
+		return;
+	}
+	if (kind == SemanticTypeKind.FIXED_ARRAY && holder.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.UNINITIALIZED_ASSIGNMENT,
+			marker.span);
+		return;
+	}
+	// A directly declared automatic fixed local is valid.
+	if (kind == SemanticTypeKind.FIXED_ARRAY && holder.kind == SyntaxNodeKind.ASSIGNMENT
+		&& state.tree.getParent(holder.id).kind == SyntaxNodeKind.DECLARATION_STATEMENT)
+		return;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.UNINITIALIZED_STORAGE_REQUIRED,
+		marker.span);
+}
+
+/// Checks the list that initializes an array allocation, `new T[n] { a, b }` or
+/// `stackalloc T[n] { a, b }`: it takes its element type from the allocation, a statically known
+/// excess is reported at the first excess item, and each item converts to the element type.
+void validateSemanticAllocationInitializer(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor list)
+{
+	SyntaxNodeDescriptor construction = state.tree.getParent(list.id);
+	if (list.kind != SyntaxNodeKind.INITIALIZER_LIST
+		|| construction.kind != SyntaxNodeKind.CONSTRUCTION_EXPRESSION
+		|| !expressionConstructionAllocatesArray(state.tree, construction)
+		|| braceListIsMarker(state.tree, list) || braceListIsMalformed(state.tree, list))
+		return;
+	if (braceListHasNamedItem(state.tree, list))
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AGGREGATE_TARGET_REQUIRED, list.span);
+		return;
+	}
+	SemanticTypeId arrayType = describeSemanticExpression(state.types, state.signatures,
+		state.symbols, state.tree, construction, state.locals[..state.localCount],
+		state.signature, state.target, state.constants).type;
+	SemanticTypeDescriptor array = state.types.getType(arrayType);
+	if (arrayType.isNone() || array.getKind() != SemanticTypeKind.ARRAY || array.relatedType.isNone())
+		return;
+	SyntaxNodeDescriptor extent = default;
+	for (uint index = 0; index < construction.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (state.tree.getChild(construction.id, index, out child) && child.kind == SyntaxChildKind.NODE
+			&& bodyIsExpressionKind(child.node.kind) && child.node.kind != SyntaxNodeKind.INITIALIZER_LIST)
+			extent = child.node;
+	}
+	uint count = braceListElementCount(state.tree, list);
+	if (extent.id != (SyntaxId)0)
+	{
+		SemanticFoldedValue fold = semanticFoldBodyExpression(state, extent, false);
+		if (fold.known && fold.value >= 0 && count > (ulong)fold.value)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ARRAY_INITIALIZER_TOO_LONG,
+				braceListElement(state.tree, list, (uint)fold.value).span);
+	}
+	bodyMarkTargetedArray(state, list);
+	bodyValidateListElements(state, list, array.relatedType, false);
+}
+
+/// Checks a list of named components written where an array view is required: `.elements` takes
+/// a pointer to the element type and `.length` a `nuint`. The view neither allocates nor fills
+/// the storage its components describe, and a component may be omitted.
+void validateSemanticViewComponents(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor list,
+	SemanticTypeId elementType)
+{
+	ulong seen = 0;
+	uint count = semanticAggregateItemCount(state.tree, list);
+	for (uint position = 0; position < count; position++)
+	{
+		SyntaxNodeDescriptor item = semanticAggregateItem(state.tree, list, position);
+		SyntaxNodeDescriptor target = bodyDirectNode(state.tree, item,
+			SyntaxNodeKind.INITIALIZER_TARGET, 0);
+		if (target.id == (SyntaxId)0)
+			continue;
+		if (bodyDirectNode(state.tree, target, SyntaxNodeKind.INITIALIZER_TARGET_PART, 1).id
+			!= (SyntaxId)0)
+		{
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_EXPRESSION, target.span);
+			continue;
+		}
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+		uint length = bodyLastIdentifier(state.tree, target, name);
+		uint component = bodyTextEquals(name[..length], "elements") ? 0
+			: bodyTextEquals(name[..length], "length") ? 1 : uint.MAX;
+		if (component == uint.MAX)
+		{
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.VIEW_COMPONENT_UNKNOWN,
+				target.span);
+			continue;
+		}
+		if ((seen & ((ulong)1 << component)) != 0)
+		{
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.DUPLICATE_INITIALIZER_FIELD,
+				target.span);
+			continue;
+		}
+		seen |= (ulong)1 << component;
+		SyntaxNodeDescriptor value = semanticAggregateItemValue(state.tree, item);
+		if (value.id != (SyntaxId)0)
+			validateSemanticInitializerValue(state, value, component == 0
+				? state.types.pointer(elementType).type
+				: state.types.getPrimitive(SemanticPrimitiveKind.NUINT));
+	}
+	// A view is its pointer and its count together; naming only one leaves the other undefined.
+	if (seen != 3)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.VIEW_COMPONENT_MISSING, list.span);
+}
+
 /// Checks a brace initializer written where a value of type [destination] is required: the
 /// destination must be a struct or optional, every item must line up with one of its
 /// instance fields or optional components, and each value must convert to that type.
@@ -1285,7 +1452,9 @@ void validateSemanticAggregate(
 				semanticAggregateItem(state.tree, initializer, position));
 			if (value.id != (SyntaxId)0)
 				validateSemanticInitializerValue(state, value,
-					semanticAggregateFieldType(state.types, structType, ordinal));
+					status == SemanticAggregateItemStatus.INDEXED_ELEMENT
+						? semanticAggregateElementType(state.types, structType, ordinal)
+						: semanticAggregateFieldType(state.types, structType, ordinal));
 		}
 	}
 	// An optional's initializer gives both components; neither defaults. Two items that do
@@ -1731,7 +1900,7 @@ bool bodyExpressionSuppliesNoType(SyntaxTree* tree, SyntaxNodeDescriptor express
 	if (expressionIsTargetOnly(tree, expression))
 		return true;
 	if (expression.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION
-		&& expression.kind != SyntaxNodeKind.ARRAY_EXPRESSION)
+		&& !braceListIsPositional(tree, expression))
 		return false;
 	uint count = expressionCommonOperandCount(tree, expression);
 	for (uint ordinal = 0; ordinal < count; ordinal++)
@@ -1813,8 +1982,33 @@ void validateSemanticAutoInitializer(
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AUTO_TYPE_NOT_INFERRED,
 			target.span);
 	else if (bodyExpressionSuppliesNoType(state.tree, initializer))
-		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AUTO_TYPE_NOT_INFERRED,
-			initializer.span);
+	{
+		SemanticBodyDiagnosticCode code = bodyAutoInferenceCode(state.tree, initializer);
+		if (code != SemanticBodyDiagnosticCode.NONE)
+			reportBodyDiagnostic(state, code, initializer.span);
+	}
+}
+
+/// Chooses the diagnostic for an `auto` initializer that supplies no type. A brace list says why:
+/// an empty one needs an array target, one whose elements are all untyped needs an element
+/// target, and one with named items needs an aggregate target. The marker and a removed bracket
+/// literal are reported once where they are written, so `auto` adds nothing beside them.
+SemanticBodyDiagnosticCode bodyAutoInferenceCode(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor initializer)
+{
+	initializer = expressionStripParentheses(tree, initializer);
+	if (initializer.kind == SyntaxNodeKind.REMOVED_ARRAY_LITERAL)
+		return SemanticBodyDiagnosticCode.NONE;
+	if (initializer.kind != SyntaxNodeKind.INITIALIZER_LIST)
+		return SemanticBodyDiagnosticCode.AUTO_TYPE_NOT_INFERRED;
+	if (braceListIsMarker(tree, initializer) || braceListIsMalformed(tree, initializer))
+		return SemanticBodyDiagnosticCode.NONE;
+	if (braceListHasNamedItem(tree, initializer))
+		return SemanticBodyDiagnosticCode.AGGREGATE_TARGET_REQUIRED;
+	return braceListElementCount(tree, initializer) == 0
+		? SemanticBodyDiagnosticCode.ARRAY_EMPTY_UNTARGETED
+		: SemanticBodyDiagnosticCode.ARRAY_ELEMENT_NOT_INFERRED;
 }
 
 void bindSemanticControlLocal(
@@ -1990,13 +2184,10 @@ void validateSemanticInitializerValue(
 		destination = canonicalDestination.type;
 	// A value stored in `C<V>` is checked as a `V`: literals fit, and enum members resolve, through it.
 	destination = semanticStripTopLevelCarrier(state.types, destination, state.target);
+	// The marker and a malformed list are checked on their own, once, wherever they are written.
 	if (initializer.kind == SyntaxNodeKind.INITIALIZER_LIST
-		&& bodyDestinationIsArray(state, destination))
-	{
-		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ARRAY_BRACE_INITIALIZER,
-			initializer.span);
+		&& (braceListIsMarker(state.tree, initializer) || braceListIsMalformed(state.tree, initializer)))
 		return;
-	}
 	// Parentheses around a conditional leave its arms converting to the target on their own.
 	while (initializer.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION
 		&& expressionFirstChildExpression(state.tree, initializer).kind
@@ -2005,25 +2196,42 @@ void validateSemanticInitializerValue(
 	if (validateSemanticConditionalArms(state, initializer, destination, callArgument,
 		constofExempt))
 		return;
-	if (initializer.kind == SyntaxNodeKind.ARRAY_EXPRESSION)
+	if (braceListIsPositional(state.tree, initializer))
 		bodyMarkTargetedArray(state, initializer);
 	if (bodyFixedArrayLiteralHandled(state, initializer, destination))
 		return;
 	if (bodyNumericArrayLiteralHandled(state, initializer, destination, callArgument))
 		return;
+	if (bodyAggregateArrayLiteralHandled(state, initializer, destination, callArgument))
+		return;
+	if (bodyPointerLiteralHandled(state, initializer, destination, callArgument))
+		return;
 	if (bodyPointerArrayLiteralHandled(state, initializer, destination, callArgument))
 		return;
-	if (initializer.kind == SyntaxNodeKind.INITIALIZER_LIST)
+	if (initializer.kind == SyntaxNodeKind.INITIALIZER_LIST
+		&& !bodyListIsArrayRole(state, initializer, destination))
 	{
 		SemanticTypeDescriptor pointer = state.types.getType(destination);
-		if (pointer.getKind() != SemanticTypeKind.POINTER)
-			validateSemanticAggregate(state, initializer, destination);
-		else if (callArgument && semanticAggregatePointeeIsConst(state.types, pointer)
+		SemanticTypeDescriptor view = state.types.getType(semanticUnqualifiedType(state.types,
+			destination));
+		if (view.getKind() == SemanticTypeKind.ARRAY && braceListHasNamedItem(state.tree, initializer))
+			validateSemanticViewComponents(state, initializer, view.relatedType);
+		else if (pointer.getKind() == SemanticTypeKind.POINTER
 			&& !semanticAggregateTargetType(state.types, pointer.relatedType).isNone())
-			validateSemanticAggregate(state, initializer, pointer.relatedType);
-		else
-			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_AGGREGATE_POINTER,
+		{
+			// A call cannot write through a temporary: only a pointer to const accepts one.
+			if (callArgument && !semanticAggregatePointeeIsConst(state.types, pointer))
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_AGGREGATE_POINTER,
+					initializer.span);
+			else
+				validateSemanticAggregate(state, initializer, pointer.relatedType);
+		}
+		else if (semanticAggregateTargetType(state.types, destination).isNone()
+			&& state.types.interfaceDefinition(destination).isNone())
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AGGREGATE_TARGET_REQUIRED,
 				initializer.span);
+		else
+			validateSemanticAggregate(state, initializer, destination);
 		return;
 	}
 	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
@@ -2572,14 +2780,6 @@ void validateSemanticAssignment(
 		reportBodyCallableReceiverMismatch(state, right.span, boundRight.type, assignmentType);
 		return;
 	}
-	// An array literal assigned to an array converts element by element, as it does to a local.
-	if (right.kind == SyntaxNodeKind.ARRAY_EXPRESSION && !assignmentType.isNone()
-		&& bodyDestinationIsArray(state, assignmentType)
-		&& !bodyAssignmentIsCompound(state, assignment))
-	{
-		validateSemanticInitializerValue(state, right, assignmentType);
-		return;
-	}
 	if (bodyFixedArrayLiteralHandled(state, right, assignmentType))
 		return;
 	if (bodyReportFixedArrayCopy(state, right, boundRight, assignmentType))
@@ -2618,28 +2818,55 @@ bool bodyDestinationIsArray(SemanticBodyBindState* state, SemanticTypeId destina
 	return kind == SemanticTypeKind.FIXED_ARRAY || kind == SemanticTypeKind.ARRAY;
 }
 
-/// Checks an array literal written where a fixed-size array is required: it may supply
-/// fewer elements than the array holds, never more. Returns whether [expression] is
-/// such a literal, in which case it needs no further conversion check.
+/// Reports whether the positional brace list [node] is an array literal where a value of type
+/// [destination] is required: no aggregate target selects it (semantics 14, Brace Lists).
+internal bool bodyListIsArrayRole(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SemanticTypeId destination)
+{
+	return braceListIsArray(state.types, state.tree, node, destination, state.target);
+}
+
+/// Checks a brace list written where a fixed-size array is required: it may supply fewer
+/// elements than the array holds, never more, and each element is checked against the element
+/// type. Returns whether [expression] is such a list, in which case it needs no further check.
 bool bodyFixedArrayLiteralHandled(
 	SemanticBodyBindState* state,
 	SyntaxNodeDescriptor expression,
 	SemanticTypeId destination)
 {
-	if (expression.kind != SyntaxNodeKind.ARRAY_EXPRESSION || destination.isNone())
+	if (destination.isNone() || !bodyListIsArrayRole(state, expression, destination))
 		return false;
 	SemanticTypeCreateResult canonical = state.types.canonicalType(destination, state.target);
 	if (!canonical.succeeded()
 		|| state.types.getType(canonical.type).getKind() != SemanticTypeKind.FIXED_ARRAY)
 		return false;
-	SyntaxNodeDescriptor elements = bodyDirectNode(state.tree, expression,
-		SyntaxNodeKind.EXPRESSION_LIST, 0);
-	if (elements.id != (SyntaxId)0
-		&& semanticExecutableArrayElementCount(state.tree, elements)
-			> state.types.getType(canonical.type).elementCount)
-		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ARRAY_LITERAL_TOO_LONG,
-			expression.span);
+	SemanticTypeDescriptor fixedArray = state.types.getType(canonical.type);
+	uint count = braceListElementCount(state.tree, expression);
+	if (count > fixedArray.elementCount)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ARRAY_INITIALIZER_TOO_LONG,
+			braceListElement(state.tree, expression, fixedArray.elementCount).span);
+	bodyValidateListElements(state, expression, semanticUnqualifiedType(state.types,
+		fixedArray.relatedType), false);
 	return true;
+}
+
+/// Checks each element of the positional brace list [list] against [elementType], an element
+/// that is itself a list receiving that target.
+void bodyValidateListElements(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor list,
+	SemanticTypeId elementType,
+	bool callArgument)
+{
+	uint count = braceListElementCount(state.tree, list);
+	for (uint ordinal = 0; ordinal < count; ordinal++)
+	{
+		SyntaxNodeDescriptor element = braceListElement(state.tree, list, ordinal);
+		if (element.id != (SyntaxId)0)
+			validateSemanticInitializerValue(state, element, elementType, default, callArgument);
+	}
 }
 
 /// Checks an array literal written where an array of numbers is required: each element is
@@ -2651,7 +2878,7 @@ bool bodyNumericArrayLiteralHandled(
 	SemanticTypeId destination,
 	bool callArgument)
 {
-	if (expression.kind != SyntaxNodeKind.ARRAY_EXPRESSION || destination.isNone())
+	if (destination.isNone() || !bodyListIsArrayRole(state, expression, destination))
 		return false;
 	SemanticTypeDescriptor array = state.types.getType(destination);
 	if (array.getKind() != SemanticTypeKind.ARRAY || array.relatedType.isNone())
@@ -2661,19 +2888,47 @@ bool bodyNumericArrayLiteralHandled(
 	if (!bodySemanticTypeIsNumeric(state.types, elementType)
 		|| state.types.getType(elementType).getKind() != SemanticTypeKind.PRIMITIVE)
 		return false;
-	SyntaxNodeDescriptor elements = bodyDirectNode(state.tree, expression,
-		SyntaxNodeKind.EXPRESSION_LIST, 0);
-	if (elements.id == (SyntaxId)0)
+	bodyValidateListElements(state, expression, elementType, callArgument);
+	return true;
+}
+
+/// Checks a brace list written where a pointer to an element type is required: the list is the
+/// scoped storage of its own elements, each checked against the pointee. Returns whether
+/// [expression] is such a list.
+bool bodyPointerLiteralHandled(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination,
+	bool callArgument)
+{
+	if (destination.isNone() || !bodyListIsArrayRole(state, expression, destination))
 		return false;
-	for (uint index = 0; index < elements.childCount; index++)
-	{
-		SyntaxChildDescriptor child = default;
-		if (!state.tree.getChild(elements.id, index, out child)
-			|| child.kind != SyntaxChildKind.NODE || !bodyIsExpressionKind(child.node.kind))
-			continue;
-		validateSemanticInitializerValue(state, child.node, elementType, default,
-			callArgument);
-	}
+	SemanticTypeCreateResult canonical = state.types.canonicalType(destination, state.target);
+	SemanticTypeDescriptor pointer = state.types.getType(semanticUnqualifiedType(state.types,
+		canonical.succeeded() ? canonical.type : destination));
+	if (pointer.getKind() != SemanticTypeKind.POINTER)
+		return false;
+	bodyValidateListElements(state, expression, pointer.relatedType, callArgument);
+	return true;
+}
+
+/// Checks a brace list written where an array of aggregates is required: each element is checked
+/// against the aggregate, so a list of values or a named list builds one record. Returns whether
+/// [expression] is such a list.
+bool bodyAggregateArrayLiteralHandled(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination,
+	bool callArgument)
+{
+	if (destination.isNone() || !bodyListIsArrayRole(state, expression, destination))
+		return false;
+	SemanticTypeDescriptor array = state.types.getType(destination);
+	if (array.getKind() != SemanticTypeKind.ARRAY || array.relatedType.isNone()
+		|| semanticAggregateTargetType(state.types, semanticUnqualifiedType(state.types,
+			array.relatedType)).isNone())
+		return false;
+	bodyValidateListElements(state, expression, array.relatedType, callArgument);
 	return true;
 }
 
@@ -2687,7 +2942,7 @@ bool bodyPointerArrayLiteralHandled(
 	SemanticTypeId destination,
 	bool callArgument)
 {
-	if (expression.kind != SyntaxNodeKind.ARRAY_EXPRESSION || destination.isNone())
+	if (destination.isNone() || !bodyListIsArrayRole(state, expression, destination))
 		return false;
 	SemanticTypeDescriptor array = state.types.getType(destination);
 	if (array.getKind() != SemanticTypeKind.ARRAY || array.relatedType.isNone()
@@ -2695,36 +2950,20 @@ bool bodyPointerArrayLiteralHandled(
 			&& state.types.getType(array.relatedType).getKind() != SemanticTypeKind.FUNCTION))
 		return false;
 	SemanticTypeId pointee = state.types.getType(array.relatedType).relatedType;
-	SyntaxNodeDescriptor elements = bodyDirectNode(state.tree, expression,
-		SyntaxNodeKind.EXPRESSION_LIST, 0);
-	if (elements.id == (SyntaxId)0)
-		return false;
-	for (uint index = 0; index < elements.childCount; index++)
+	uint count = braceListElementCount(state.tree, expression);
+	for (uint index = 0; index < count; index++)
 	{
-		SyntaxChildDescriptor child = default;
-		if (!state.tree.getChild(elements.id, index, out child)
-			|| child.kind != SyntaxChildKind.NODE || !bodyIsExpressionKind(child.node.kind))
+		SyntaxNodeDescriptor element = braceListElement(state.tree, expression, index);
+		if (element.id == (SyntaxId)0)
 			continue;
-		if (child.node.kind != SyntaxNodeKind.ARRAY_EXPRESSION)
+		if (!braceListIsPositional(state.tree, element))
 		{
-			validateSemanticInitializerValue(state, child.node, array.relatedType, default,
+			validateSemanticInitializerValue(state, element, array.relatedType, default,
 				callArgument);
 			continue;
 		}
-		bodyMarkTargetedArray(state, child.node);
-		SyntaxNodeDescriptor inner = bodyDirectNode(state.tree, child.node,
-			SyntaxNodeKind.EXPRESSION_LIST, 0);
-		for (uint innerIndex = 0; inner.id != (SyntaxId)0 && innerIndex < inner.childCount;
-			innerIndex++)
-		{
-			SyntaxChildDescriptor innerChild = default;
-			if (!state.tree.getChild(inner.id, innerIndex, out innerChild)
-				|| innerChild.kind != SyntaxChildKind.NODE
-				|| !bodyIsExpressionKind(innerChild.node.kind))
-				continue;
-			validateSemanticInitializerValue(state, innerChild.node, pointee, default,
-				callArgument);
-		}
+		bodyMarkTargetedArray(state, element);
+		bodyValidateListElements(state, element, pointee, callArgument);
 	}
 	return true;
 }
@@ -4084,7 +4323,8 @@ void validateSemanticCallArguments(
 			if (valueCopy && expression.kind == SyntaxNodeKind.RANGE_EXPRESSION
 				&& ((uint)parameter.flags & (uint)SemanticParameterFlags.RANGE) != 0)
 				validateSemanticRangeBoundaries(state, expression, parameterType);
-			else if (expression.kind == SyntaxNodeKind.INITIALIZER_LIST || valueCopy)
+			else if ((expression.kind == SyntaxNodeKind.INITIALIZER_LIST
+					&& !(generic && braceListIsPositional(state.tree, expression))) || valueCopy)
 				validateSemanticInitializerValue(state, expression, parameterType, default,
 					true);
 			else if (!generic && parameter.kind == SemanticParameterKind.VALUE
@@ -7400,10 +7640,11 @@ bool bodyDefaultJoinedByCommonType(SemanticBodyBindState* state, SyntaxNodeDescr
 {
 	SyntaxNodeDescriptor parent = state.tree.getParent(expression.id);
 	while (parent.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION
-		|| parent.kind == SyntaxNodeKind.EXPRESSION_LIST)
+		|| parent.kind == SyntaxNodeKind.INITIALIZER_ITEM
+		|| parent.kind == SyntaxNodeKind.INITIALIZER_ITEM_LIST)
 		parent = state.tree.getParent(parent.id);
 	if (parent.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION
-		&& parent.kind != SyntaxNodeKind.ARRAY_EXPRESSION)
+		&& !braceListIsPositional(state.tree, parent))
 		return false;
 	return !expressionBestCommonType(state.types, state.signatures, state.symbols, state.tree,
 		parent, state.locals[..state.localCount], state.signature, state.target,
