@@ -886,11 +886,15 @@ void semanticExecutableLowerStatement(
 			SemanticTypeId initializerContext = local.isNone()
 				? (SemanticTypeId)0
 				: state.executable.getLocal((uint)local - 1).getType();
+			// A `{ ? }` marker declares fixed storage and leaves it unfilled: there is no initializer
+			// value to store or default.
+			SyntaxNodeDescriptor initializerNode = assignment.id == (SyntaxId)0
+				? default : semanticExecutableLastExpression(state.tree, assignment);
 			SemanticExecutableValueId initializer = assignment.id == (SyntaxId)0
+				|| braceListIsMarker(state.tree, initializerNode)
 				? (SemanticExecutableValueId)0
-				: semanticExecutableLowerExpression(state,
-					semanticExecutableLastExpression(state.tree, assignment),
-					initializerContext, local);
+				: semanticExecutableLowerExpression(state, initializerNode, initializerContext,
+					local);
 		state.trailingInitializerHost = (SyntaxId)0;
 		if (!local.isNone() && !initializer.isNone())
 			initializer = semanticExecutableConvertValue(state, initializer,
@@ -976,7 +980,9 @@ void semanticExecutableLowerTrailingInitializer(
 		return;
 	SyntaxNodeDescriptor initializer = bodyDirectNode(state.tree, expression,
 		SyntaxNodeKind.INITIALIZER_LIST, 0);
-	if (initializer.id == (SyntaxId)0)
+	// An array allocation's list is the array's own items, lowered with the allocation.
+	if (initializer.id == (SyntaxId)0 || (expression.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION
+		&& expressionConstructionAllocatesArray(state.tree, expression)))
 		return;
 	SemanticTypeId localType = state.executable.getLocal((uint)local - 1).getType();
 	SemanticTypeId ownerType = semanticUnqualifiedType(state.types, localType);
@@ -2924,6 +2930,8 @@ SemanticExecutableValueId semanticExecutableLowerExpression(
 	if ((expression.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION
 			|| expression.kind == SyntaxNodeKind.POSTFIX_EXPRESSION)
 		&& expression.id != state.trailingInitializerHost
+		&& !(expression.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION
+			&& expressionConstructionAllocatesArray(state.tree, expression))
 		&& bodyDirectNode(state.tree, expression, SyntaxNodeKind.INITIALIZER_LIST, 0).id
 			!= (SyntaxId)0)
 	{
@@ -3077,6 +3085,10 @@ SemanticExecutableValueId semanticExecutableLowerExpression(
 			constructionDestination, constructionTarget, withinContext);
 	if (braceListIsArray(state.types, state.tree, expression, contextType, state.target))
 		return semanticExecutableLowerArrayLiteral(state, result, expression);
+	SemanticTypeId viewType = braceListViewTarget(state.types, state.tree, expression, contextType,
+		state.target);
+	if (!viewType.isNone())
+		return semanticExecutableLowerArrayView(state, result, expression, viewType);
 	if (expression.kind == SyntaxNodeKind.SIZEOF_EXPRESSION)
 	{
 		SyntaxNodeDescriptor typeNode = bodyFirstTypeDescendant(state.tree, expression);
@@ -3425,23 +3437,49 @@ SemanticExecutableValueId semanticExecutableLowerAggregate(
 		setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.UNSUPPORTED);
 		return semanticExecutableAppendValue(state, result);
 	}
-	fixed SemanticExecutableValueId[SEMANTIC_AGGREGATE_FIELD_CAPACITY] values = default;
-	fixed uint[SEMANTIC_AGGREGATE_FIELD_CAPACITY] ordinals = default;
+	// An indexed item takes two argument slots: its index, then its element value.
+	fixed SemanticExecutableValueId[SEMANTIC_AGGREGATE_SLOT_CAPACITY] values = default;
+	fixed uint[SEMANTIC_AGGREGATE_SLOT_CAPACITY] ordinals = default;
 	ulong assigned = 0;
+	uint slots = 0;
 	for (uint position = 0; position < count; position++)
 	{
 		uint ordinal = uint.MAX;
 		TextSpan span = default;
-		if (semanticAggregateResolveItem(state.types, state.tree, structType, expression,
-			position, &assigned, out ordinal, out span) != SemanticAggregateItemStatus.OK)
+		SemanticAggregateItemStatus status = semanticAggregateResolveItem(state.types, state.tree,
+			structType, expression, position, &assigned, out ordinal, out span);
+		if (status == SemanticAggregateItemStatus.INDEXED_ELEMENT)
+		{
+			SyntaxNodeDescriptor item = semanticAggregateItem(state.tree, expression, position);
+			SyntaxNodeDescriptor indexNode = semanticAggregateTargetIndex(state.tree,
+				bodyDirectNode(state.tree, item, SyntaxNodeKind.INITIALIZER_TARGET, 0));
+			SemanticTypeId indexType = state.types.getPrimitive(SemanticPrimitiveKind.NUINT);
+			SemanticTypeId elementType = semanticAggregateElementType(state.types, structType,
+				ordinal);
+			if (indexNode.id == (SyntaxId)0 || elementType.isNone())
+			{
+				state.failed = true;
+				setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.UNSUPPORTED);
+				return semanticExecutableAppendValue(state, result);
+			}
+			values[slots] = semanticExecutableConvertValue(state,
+				semanticExecutableLowerExpression(state, indexNode, indexType), indexType);
+			ordinals[slots++] = ordinal | SEMANTIC_AGGREGATE_INDEX_FLAG;
+			values[slots] = semanticExecutableConvertValue(state,
+				semanticExecutableLowerExpression(state, semanticAggregateItemValue(state.tree,
+					item), elementType), elementType);
+			ordinals[slots++] = ordinal | SEMANTIC_AGGREGATE_ELEMENT_FLAG;
+			continue;
+		}
+		if (status != SemanticAggregateItemStatus.OK)
 		{
 			state.failed = true;
 			setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.UNSUPPORTED);
 			return semanticExecutableAppendValue(state, result);
 		}
-		ordinals[position] = ordinal;
+		ordinals[slots] = ordinal;
 		SemanticTypeId fieldType = semanticAggregateFieldType(state.types, structType, ordinal);
-		values[position] = semanticExecutableConvertValue(state,
+		values[slots++] = semanticExecutableConvertValue(state,
 			semanticExecutableLowerExpression(state, semanticAggregateItemValue(state.tree,
 				semanticAggregateItem(state.tree, expression, position)), fieldType),
 			fieldType);
@@ -3456,9 +3494,9 @@ SemanticExecutableValueId semanticExecutableLowerAggregate(
 	setSemanticExecutableValueType(&result, structType);
 	setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.AGGREGATE);
 	setSemanticExecutableValueLocal(&result, temporary);
-	setSemanticExecutableValueArguments(&result, state.executable.getArgumentCount(), count);
+	setSemanticExecutableValueArguments(&result, state.executable.getArgumentCount(), slots);
 	SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
-	for (uint appended = 0; appended < count; appended++)
+	for (uint appended = 0; appended < slots; appended++)
 		semanticExecutableAppendArgument(state, { id, values[appended], ordinals[appended] });
 	return id;
 }
@@ -3580,8 +3618,19 @@ SemanticExecutableValueId semanticExecutableLowerConstruction(
 		if (allocated.getKind() == SemanticTypeKind.ARRAY && !allocated.relatedType.isNone()
 			&& expressionConstructionAllocatesArray(state.tree, expression))
 		{
-			SyntaxNodeDescriptor lengthNode = semanticExecutableLastExpression(state.tree,
-				expression);
+			// The extent is the last expression before a trailing brace list.
+			SyntaxNodeDescriptor lengthNode = default;
+			SyntaxNodeDescriptor initializer = bodyDirectNode(state.tree, expression,
+				SyntaxNodeKind.INITIALIZER_LIST, 0);
+			for (uint childIndex = 0; childIndex < expression.childCount; childIndex++)
+			{
+				SyntaxChildDescriptor child = default;
+				if (state.tree.getChild(expression.id, childIndex, out child)
+					&& child.kind == SyntaxChildKind.NODE
+					&& bodyIsExpressionKind(child.node.kind)
+					&& child.node.kind != SyntaxNodeKind.INITIALIZER_LIST)
+					lengthNode = child.node;
+			}
 			SemanticExecutableValueId length = lengthNode.id == (SyntaxId)0
 				? (SemanticExecutableValueId)0 : semanticExecutableLowerExpression(state,
 					lengthNode, state.types.getPrimitive(SemanticPrimitiveKind.NUINT));
@@ -3594,12 +3643,23 @@ SemanticExecutableValueId semanticExecutableLowerConstruction(
 			setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.ARRAY_ALLOCATION);
 			setSemanticExecutableValueStorageDuration(&result, duration);
 			setSemanticExecutableValueStorageType(&result, allocated.relatedType);
-			setSemanticExecutableValueOperands(&result, state.executable.getOperandCount(), 1);
+			// Operand 0 is the extent; each listed item follows. A `{ ? }` marker leaves the
+			// storage unfilled, recorded as a nonzero integer value.
+			bool marker = initializer.id != (SyntaxId)0
+				&& braceListIsMarker(state.tree, initializer);
+			uint itemCount = initializer.id != (SyntaxId)0 && !marker
+				? braceListElementCount(state.tree, initializer) : 0;
+			setSemanticExecutableValueOperands(&result, state.executable.getOperandCount(),
+				1 + itemCount);
+			setSemanticExecutableIntegerLiteral(&result, marker ? 1 : 0);
 			if (withinContext.isNone() && duration == SemanticExecutableStorageDuration.HEAP)
 				withinContext = semanticExecutableCurrentWithinValue(state, expression);
 			setSemanticExecutableValueWithinContext(&result, withinContext);
 			SemanticExecutableValueId allocation = semanticExecutableAppendValue(state, result);
 			semanticExecutableAppendOperand(state, { allocation, length });
+			if (itemCount != 0)
+				semanticExecutableAppendArrayElements(state, allocation, initializer,
+					allocated.relatedType);
 			return allocation;
 		}
 		SemanticTypeDescriptor pointer = state.types.getType(storageType);
@@ -3939,6 +3999,58 @@ SemanticExecutableValueId semanticExecutableLowerArrayLiteral(
 	SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
 	semanticExecutableAppendArrayElements(state, id, expression, array.relatedType);
 	return id;
+}
+
+/// Lowers `{ .elements = pointer, .length = count }` written for an array view: the two component
+/// values are converted to the element pointer and the length and evaluated once, in written order.
+SemanticExecutableValueId semanticExecutableLowerArrayView(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor result,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId viewType)
+{
+	SemanticTypeId elementType = semanticUnqualifiedType(state.types,
+		state.types.getType(viewType).relatedType);
+	SemanticTypeCreateResult pointer = state.types.pointer(elementType);
+	SemanticTypeId lengthType = state.types.getPrimitive(SemanticPrimitiveKind.NUINT);
+	SemanticExecutableValueId first = (SemanticExecutableValueId)0;
+	SemanticExecutableValueId second = (SemanticExecutableValueId)0;
+	bool lengthFirst = false;
+	uint count = semanticAggregateItemCount(state.tree, expression);
+	for (uint position = 0; position < count && pointer.succeeded(); position++)
+	{
+		SyntaxNodeDescriptor item = semanticAggregateItem(state.tree, expression, position);
+		SyntaxNodeDescriptor target = bodyDirectNode(state.tree, item,
+			SyntaxNodeKind.INITIALIZER_TARGET, 0);
+		SyntaxNodeDescriptor valueNode = semanticAggregateItemValue(state.tree, item);
+		fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] name = default;
+		uint nameLength = bodyLastIdentifier(state.tree, target, name);
+		bool isLength = bodyTextEquals(name[..nameLength], "length");
+		SemanticTypeId componentType = isLength ? lengthType : pointer.type;
+		SemanticExecutableValueId component = semanticExecutableConvertValue(state,
+			semanticExecutableLowerExpression(state, valueNode, componentType), componentType);
+		if (position == 0)
+		{
+			first = component;
+			lengthFirst = isLength;
+		}
+		else
+			second = component;
+	}
+	if (!pointer.succeeded() || count != 2 || first.isNone() || second.isNone())
+	{
+		setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.UNSUPPORTED);
+		return semanticExecutableAppendValue(state, result);
+	}
+	setSemanticExecutableValueType(&result, viewType);
+	setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.ARRAY_VIEW);
+	setSemanticExecutableValueStorageType(&result, elementType);
+	setSemanticExecutableValueOperands(&result, state.executable.getOperandCount(), 2);
+	setSemanticExecutableIntegerLiteral(&result, lengthFirst ? 1 : 0);
+	SemanticExecutableValueId view = semanticExecutableAppendValue(state, result);
+	semanticExecutableAppendOperand(state, { view, first });
+	semanticExecutableAppendOperand(state, { view, second });
+	return view;
 }
 
 void semanticExecutableAppendArrayElements(
