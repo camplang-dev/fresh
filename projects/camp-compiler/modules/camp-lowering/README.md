@@ -59,6 +59,8 @@ The current WIR bridge is deliberately narrower than this representation:
 | named raw function value | `FUNCTION_ADDRESS [resolved SYMBOL]` |
 | field/element access | `FIELD_LOAD` / `FIELD_STORE` or `ELEMENT_LOAD` / `ELEMENT_STORE` through resolved field or accessor data |
 | built-in array range | `ARRAY_SLICE [elements, start, count, stride]`, with `count` retained as the resulting view's length carrier |
+| array allocation | `ARRAY_ALLOCATION [extent, listed items...]`, then overflow and capacity guards, a `ZERO_OBJECT` fill unless the brace list is `{ ? }` or lists every element, and the listed `ELEMENT_STORE`s in source order |
+| array view `{ .elements, .length }` | `ARRAY_VIEW [elements, length]` |
 | construction | `ALLOCATE`, then `CONSTRUCT [resolved lifecycle SYMBOL, storage, arguments...]` |
 | destruction | `DESTROY [resolved lifecycle SYMBOL, storage]`, then `FREE` |
 | omitted prep result | captured operands, sizing `CALL_DIRECT`, `ALLOCATE`, then write `CALL_DIRECT` through the same resolved symbol |
@@ -77,6 +79,15 @@ remain the only Camp-addressable identities. Local lowering records allocation
 ownership, emits `FREE` after an explicit `delete`, and releases remaining
 automatic owned storage before a normal return. This makes no implicit copy for
 fixed storage and retains the complete provenance needed by `camp.wir-map`.
+
+Array storage is zero-filled by default (Proposal 028). A `new`, `stackalloc` or
+`within` allocation checks that its extent does not overflow and that it holds
+every listed item, failing through the ordinary bounds contract before any item
+expression runs. Fixed locals zero first and then store the listed items; the
+`{ ? }` marker removes the fill and leaves the bytes unspecified. A zero byte
+count is raised to one so a zero-length allocation still has an address.
+Static, global and static-field fixed arrays cannot yet take a brace list (see
+ticket 51d5).
 
 Target conversion plans are retained on their `CONVERT` instruction. A plan
 marked representation-preserving may be copied by a target bridge; a plan that

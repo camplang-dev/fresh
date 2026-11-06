@@ -42,6 +42,13 @@ and trailing-out forms. Overrides preserve exact inherited parameter contracts.
 Reference snapshots and copy-back intent are explicit executable-body facts;
 lowering consumes them without reinterpreting source syntax.
 
+A brace list takes its role from the target type: the `{ ? }` marker (uninitialized
+array storage), direct array storage, an aggregate initializer, an array view
+built from `{ .elements, .length }`, or an indexed fixed-field target such as
+`.cells[i] = value`. Bracket array literals are removed. The executable model
+carries the extent, the listed items and the no-fill flag for each allocation, so
+lowering never re-reads the syntax.
+
 Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`, and
 `camp-target`. The module never owns a target catalog; callers supply an
 immutable selected target only when target materialization is required.
