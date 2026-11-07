@@ -1043,7 +1043,7 @@ Sources: [S08] — every normative section; [S07] — Async Callable Values; [S0
 
 ### 22-1. Core contracts
 
-- [ ] **22-1-01-asyncCompletionResult** (O; DEFERRED) — Completion carries the single logical source result and preserves its expanded components.
+- [x] **22-1-01-asyncCompletionResult** (O, PASSING) — Completion carries the single logical source result and preserves its expanded components: void, int, struct, optional, array view and delegate results reach a lambda completion whole, from a branch, a loop, an expression body and a body with a `finally` that runs first. Incomplete: the optional, array and delegate cases have no bootstrap oracle (BUG-521, BUG-522); the error half is 22-1-02.
 - [ ] **22-1-02-asyncCompletionError** (O; DEFERRED) — Async error completion reaches the declared error destination without fabricating a successful result.
 - [x] **22-1-03-asyncInvalidOutputs** (E, PASSING) — Reject an `out` parameter on an async declaration, whether it is extern, a free definition, a method or an interface method, and beside a returned value, while accepting ordinary parameters. Same lines as the bootstrap. Incomplete: the multiple-logical-result half waits for the await shape checks (async plan stage 3).
 - [x] **22-1-04-awaitOutsideAsync** (E, PASSING) — Reject `await` in an ordinary function, a method and a static method, in statement and expression positions, and inside a lambda written in an async function, whether the lambda body is a block or a bare expression; accept `await` directly in an async body. Same lines as the bootstrap, whose message names async lambdas that do not exist.
@@ -1055,7 +1055,7 @@ Sources: [S08] — every normative section; [S07] — Async Callable Values; [S0
 - [ ] **22-1-10-asyncPrepLifetime** (E; DEFERRED) — A prepared temporary cannot be retained across suspension beyond its permitted lifetime.
 - [x] **22-1-11-noawaitBodyRestriction** (E, PASSING) — Reject `await` in a `@noawait` async body, in statement and expression positions, in a free definition and in a method, while accepting a `@noawait` body without one. Same lines as the bootstrap.
 - [x] **22-1-12-noawaitPlacement** (E, PASSING) — Reject `@noawait` on a function that is not async and on an async extern, interface or abstract declaration, which have no body, while accepting it on a concrete async definition. Same lines as the bootstrap, which reports an extern and an interface method twice.
-- [ ] **22-1-13-noawaitNoResumer** (O; DEFERRED) — A noawait body does not require or invoke a resumer merely because its surface is async.
+- [x] **22-1-13-noawaitNoResumer** (O, PASSING) — A noawait body does not require or invoke a resumer merely because its surface is async: a free function, a method of a class with no `resumeAsync`, an expression-bodied method and a void function complete with no resumer, and a `within` function completes under a tracking allocator that sees no allocation. Same output as the bootstrap.
 - [ ] **22-1-14-awaitwithParameter** (O; DEFERRED) — The designated ordinary parameter supplies the resumer object.
 - [x] **22-1-15-awaitwithInvalidPlacement** (E, PASSING) — Reject `@awaitwith` on a parameter of a function that is not async or an extern async declaration, a second `@awaitwith` parameter, and an `out` or `thrown` parameter, while accepting one on an ordinary parameter. Same lines as the bootstrap. Incomplete: `@awaitwith` before a `within` parameter fails to parse in beta though the bootstrap parses it, so that case is left out.
 - [ ] **22-1-16-receiverResumerDefault** (O; DEFERRED) — A supported receiver supplies the default resumer when no explicit designation overrides it.
@@ -1065,7 +1065,7 @@ Sources: [S08] — every normative section; [S07] — Async Callable Values; [S0
 - [x] **22-1-20-resumerSignatureRejected** (E, PASSING) — Reject a resumer with no `resumeAsync`, a continuation that is not escaped, a continuation that returns a value, a `resumeAsync` whose result is not void, one with an extra parameter, and an async `resumeAsync` with a result or a thrown slot (reported where it is declared and where it is used), and a resumer that is not a pointer to a type. Same lines as the bootstrap.
 - [x] **22-1-21-resumerAmbiguity** (E, PASSING) — Reject a resumer type that has both a compatible `resumeAsync` method and a compatible receiver function for it, instead of choosing one; accept a type with only one of them. Same lines as the bootstrap.
 - [ ] **22-1-22-resumerExtensionLookup** (O; DEFERRED) — An eligible extension resumer participates in the documented selection path.
-- [ ] **22-1-23-manualAsyncCompletion** (O; DEFERRED) — A manual async call uses its explicit completion callback without implicit await/resumer handling.
+- [x] **22-1-23-manualAsyncCompletion** (O, PASSING) — A manual async call uses its explicit completion callback without implicit await/resumer handling: a lambda or a `once` value completes a void and a valued function, the resumer's `resumeAsync` is never called, and a noawait function makes a manual call of its own. Same output as the bootstrap. The split function-plus-context spelling is not accepted by beta.
 - [ ] **22-1-24-tailAwaitResult** (O; DEFERRED) — An eligible tail-await result is delivered correctly through the caller's completion.
 - [ ] **22-1-25-tailAwaitCleanup** (O; DEFERRED) — Pending cleanup or incompatible context prevents forwarding from bypassing required work.
 - [ ] **22-1-26-postponeCaptureOnce** (O; DEFERRED) — Receiver and supplied arguments are evaluated when postponing, once, not when invoking.
@@ -1073,6 +1073,7 @@ Sources: [S08] — every normative section; [S07] — Async Callable Values; [S0
 - [ ] **22-1-28-postponeContextRelease** (O; DEFERRED) — Invocation of the postponed once callable releases owned context after use.
 - [ ] **22-1-29-postponeAwaitwithArgument** (O; DEFERRED) — An awaitwith-marked parameter remains an ordinary captured argument in the postponed call.
 - [ ] **22-1-30-postponeUnsupportedNamedForm** (E; DEFERRED) — The explicitly unsupported named-argument form is diagnosed rather than silently reordered.
+- [x] **22-1-31-asyncCallRequiresCompletion** (E, PASSING) — Reject an async call that neither awaits nor passes its completion callback as the final argument: a free function and a method, void and valued, also when the result initializes a local, while accepting the same calls with a lambda completion. Same lines as the bootstrap. Incomplete: the callable-value case waits for the async callable surface (async plan stage 9).
 
 ### 22-2. Syntax-only coverage
 

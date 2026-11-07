@@ -54,6 +54,10 @@ struct SemanticExecutableBindState
 	/// The slot a thrown iterator reports an error through: the `thrown` parameter of `next` and of
 	/// the `op_iter` adapter, and a local that `destroy` discards.
 	SemanticExecutableLocalId generatorThrown;
+	/// For an async body that completes without suspending: the completion callback parameter, and the
+	/// hidden local `return` stores the success value in until the body's `finally` completes with it.
+	SemanticExecutableLocalId asyncComplete;
+	SemanticExecutableLocalId asyncResult;
 	/// The `yield` statements of the generator body. Resuming after the one at index `i` is
 	/// state `i + 1`; state 0 starts the body and a negative state is finished.
 	fixed SyntaxId[256] yieldSites;
@@ -217,11 +221,16 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 		semanticExecutableAppendImplicitBaseInitializer(&state, bodyNode, root);
 		// An owning `once` releases its own context after its body, on every way the body leaves.
 		bool releases = lambda && semanticExecutableLambdaReleasesContext(&state, requested);
-		SemanticExecutableBlockId protectedBlock = releases
+		// An async body with no `await` completes where it ends: the completion is the last act of
+		// the body, after the cleanups of every way it leaves.
+		bool completes = !lambda && semanticAsyncSeedCompletion(&state, bodyNode, root);
+		SemanticExecutableBlockId protectedBlock = releases || completes
 			? semanticGeneratorBeginRelease(&state, bodyNode, root) : root;
 		semanticExecutableLowerBlock(&state, bodyNode, protectedBlock);
 		if (releases)
 			semanticLambdaEndRelease(&state, bodyNode, root);
+		else if (completes)
+			semanticAsyncEndCompletion(&state, bodyNode, root);
 	}
 	if (state.failed)
 	{
@@ -782,6 +791,16 @@ void semanticExecutableLowerBlockFrom(
 		SemanticExecutableValueId value = semanticExecutableLowerExpression(state,
 			semanticExecutableFirstExpression(state.tree, syntax), resultType);
 		value = semanticExecutableConvertValue(state, value, resultType);
+		if (!state.asyncComplete.isNone() && !state.asyncResult.isNone())
+		{
+			// An async expression body stores its value for the completion, like a `return`.
+			semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+				SemanticExecutableStatementKind.EXPRESSION, block, (SemanticExecutableBlockId)0,
+				(SemanticExecutableBlockId)0, semanticExecutableAppendLocalAssignment(state,
+					state.asyncResult, value, syntax), (SemanticExecutableLocalId)0,
+				state.signature.symbol, (SymbolId)0, syntax.id, { state.document, syntax.span }));
+			return;
+		}
 		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
 			SemanticExecutableStatementKind.RETURN, block, (SemanticExecutableBlockId)0,
 			(SemanticExecutableBlockId)0, value, (SemanticExecutableLocalId)0,
@@ -1693,6 +1712,18 @@ void semanticExecutableLowerKeyword(
 		SemanticExecutableValueId value = semanticExecutableLowerExpression(state,
 			semanticExecutableFirstExpression(state.tree, statement), resultType);
 		value = semanticExecutableConvertValue(state, value, resultType);
+		if (!state.asyncComplete.isNone())
+		{
+			// The success value waits in the hidden result local for the completion at the end of the body.
+			if (!state.asyncResult.isNone() && !value.isNone())
+				semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+					SemanticExecutableStatementKind.EXPRESSION, block, (SemanticExecutableBlockId)0,
+					(SemanticExecutableBlockId)0, semanticExecutableAppendLocalAssignment(state,
+						state.asyncResult, value, statement), (SemanticExecutableLocalId)0,
+					state.signature.symbol, (SymbolId)0, statement.id,
+					{ state.document, statement.span }));
+			value = (SemanticExecutableValueId)0;
+		}
 		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
 			SemanticExecutableStatementKind.RETURN, block, (SemanticExecutableBlockId)0,
 			(SemanticExecutableBlockId)0, value,
@@ -4166,6 +4197,9 @@ SemanticExecutableValueId semanticExecutableLowerPostfix(
 			setSemanticExecutableValueKind(&result,
 				SemanticExecutableValueKind.DIRECT_CALL);
 			semanticExecutableSelectSignature(state, &result, signature);
+			// An async call returns nothing: its result goes to the completion callback it is given.
+			if (state.signatures.getSignature(signature).completesThroughCallback())
+				setSemanticExecutableValueType(&result, state.types.getVoid());
 			if (baseCall)
 				setSemanticExecutableValueCallMode(&result, SemanticExecutableCallMode.NON_VIRTUAL);
 			if (bound.getGenericTypeArgumentCount() != 0)
@@ -9377,4 +9411,95 @@ SemanticExecutableLocalId semanticExecutableFindNamedLocal(
 		}
 	}
 	return result;
+}
+
+/// Reports whether the body [body] being bound contains an `await`, which suspends it.
+bool semanticAsyncBodyAwaits(SemanticExecutableBindState* state, SyntaxNodeDescriptor body)
+{
+	uint first = 0;
+	uint end = 0;
+	state.tree.nodeIndexWindow(body.span, out first, out end);
+	for (uint index = first; index < end; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node))
+			continue;
+		if (node.kind == SyntaxNodeKind.UNARY_EXPRESSION && bodyNodeHasToken(state.tree, node, "await"))
+			return true;
+		if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, node, "await"))
+			return true;
+	}
+	return false;
+}
+
+/// Prepares an async body that never suspends to complete where it ends: finds the generated
+/// completion parameter and declares the hidden local that holds the success value. Reports whether
+/// the body completes this way. The body is then wrapped in a `try` whose `finally` is the completion.
+bool semanticAsyncSeedCompletion(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor body,
+	SemanticExecutableBlockId root)
+{
+	if (((uint)state.signature.flags & (uint)SemanticCallableFlags.ASYNC) == 0
+		|| ((uint)state.signature.flags & (uint)SemanticCallableFlags.ITERATOR) != 0
+		|| !state.signature.completesThroughCallback()
+		|| semanticAsyncBodyAwaits(state, body))
+		return false;
+	for (uint index = 0; index < state.executable.getLocalCount(); index++)
+	{
+		SemanticExecutableLocalDescriptor local = state.executable.getLocal(index);
+		if (local.isParameter() && local.getName().compareTo("__complete") == 0)
+			state.asyncComplete = (SemanticExecutableLocalId)(index + 1);
+	}
+	if (state.asyncComplete.isNone())
+		return false;
+	SemanticTypeId resultType = semanticExecutableReturnType(state);
+	if (resultType.isNone() || state.types.getType(resultType).getKind() == SemanticTypeKind.VOID)
+		return true;
+	SemanticExecutableLocalDescriptor declared = makeSemanticExecutableLocal(resultType, body.id,
+		{ state.document, body.span }, body.span.start, uint.MAX, false, "_asyncResult");
+	state.asyncResult = semanticExecutableAppendLocal(state, declared);
+	if (state.asyncResult.isNone())
+	{
+		state.failed = true;
+		return false;
+	}
+	SemanticExecutableValueDescriptor initial = makeSemanticExecutableValue(resultType,
+		state.signature.symbol, (SymbolId)0, body.id, { state.document, body.span });
+	setSemanticExecutableValueKind(&initial, SemanticExecutableValueKind.DEFAULT_VALUE);
+	semanticExecutableAppendLocalDeclaration(state, root, state.asyncResult,
+		semanticExecutableAppendValue(state, initial), body);
+	return true;
+}
+
+/// Ends the completion started by `semanticAsyncSeedCompletion`: the `finally` of the body's `try`
+/// calls the completion callback with the success value, so it runs after every cleanup and on every
+/// way the body leaves.
+void semanticAsyncEndCompletion(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor body,
+	SemanticExecutableBlockId root)
+{
+	SemanticExecutableBlockId cleanup = semanticExecutableAppendBlock(state, root, body.id,
+		body.span);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.FINALLY, root, cleanup, (SemanticExecutableBlockId)0,
+		(SemanticExecutableValueId)0, (SemanticExecutableLocalId)0, state.signature.symbol,
+		(SymbolId)0, body.id, { state.document, body.span }));
+	SemanticExecutableValueDescriptor call = makeSemanticExecutableValue(state.types.getVoid(),
+		state.signature.symbol, (SymbolId)0, body.id, { state.document, body.span });
+	setSemanticExecutableValueKind(&call, SemanticExecutableValueKind.INDIRECT_CALL);
+	setSemanticExecutableValueOperands(&call, state.executable.getOperandCount(), 1);
+	setSemanticExecutableValueArguments(&call, state.executable.getArgumentCount(),
+		state.asyncResult.isNone() ? 0 : 1);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, call);
+	semanticExecutableAppendOperand(state, { id,
+		semanticExecutableLoadWithinLocal(state, state.asyncComplete, body) });
+	if (!state.asyncResult.isNone())
+		semanticExecutableAppendArgument(state, { id,
+			semanticExecutableLoadWithinLocal(state, state.asyncResult, body), 0 });
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.EXPRESSION, cleanup, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, id, (SemanticExecutableLocalId)0, state.signature.symbol,
+		(SymbolId)0, body.id, { state.document, body.span }));
 }
