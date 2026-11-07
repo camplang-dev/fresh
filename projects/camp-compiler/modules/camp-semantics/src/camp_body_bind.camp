@@ -1522,7 +1522,23 @@ void inferSemanticOutAutoLocal(SemanticBodyBindState* state, SyntaxNodeDescripto
 		state.signatures, state.symbols, state.tree, call, state.locals[..state.localCount],
 		state.signature, state.target, state.constants);
 	if (bound.getSelectedSignature().isNone())
+	{
+		// `catch auto name` of an awaited call through a callable value takes the error its completion receives.
+		if (catching && semanticCallIsAwaited(state.tree, call))
+		{
+			SemanticTypeId calleeType = expressionAwaitedValueCalleeType(state.types, state.signatures,
+				state.symbols, state.tree, call, state.locals[..state.localCount], state.signature,
+				state.target, state.constants);
+			SemanticAwaitableShape awaitable = semanticAwaitableShapeOfCallable(state.types, calleeType);
+			if (!calleeType.isNone() && awaitable.problem == SemanticAwaitableProblem.NONE
+				&& !awaitable.thrownType.isNone())
+				for (uint localIndex = 0; localIndex < state.localCount; localIndex++)
+					if (state.locals[localIndex].declarationSpan.start == node.span.start
+						&& state.locals[localIndex].declarationSpan.length == node.span.length)
+						state.locals[localIndex].type = awaitable.thrownType;
+		}
 		return;
+	}
 	SemanticSignatureDescriptor selected = state.signatures.getSignature(
 		bound.getSelectedSignature());
 	// `catch auto name` takes the type of the callee's error slot.
@@ -2612,8 +2628,9 @@ bool bodyExpressionConvertsCallable(
 	SemanticTypeKind kind = types.getType(destination).getKind();
 	if (bodyExtensionReferenceRequiresContext(signatures, expression))
 		return bodyExtensionReferenceCanTarget(types, signatures, expression, destination);
+	// A declared function does not fill an async callable value: only a lambda does.
 	if (kind == SemanticTypeKind.ASYNC)
-		return true;
+		return false;
 	if (kind != SemanticTypeKind.FUNCTION && kind != SemanticTypeKind.DELEGATE
 		&& kind != SemanticTypeKind.ONCE)
 		return false;
@@ -4044,13 +4061,30 @@ void validateSemanticCallableValueCall(
 	SemanticTypeDescriptor callable = state.types.getType(
 		semanticCallableCarrier(state.types, bound.type));
 	if ((callable.kind != SemanticTypeKind.FUNCTION && callable.kind != SemanticTypeKind.DELEGATE
-			&& callable.kind != SemanticTypeKind.ONCE) || callable.prepSlot != 0)
+			&& callable.kind != SemanticTypeKind.ONCE && callable.kind != SemanticTypeKind.ASYNC)
+		|| callable.prepSlot != 0)
 		return;
 	SyntaxNodeDescriptor postfix = bodyDirectNode(
 		state.tree, call, SyntaxNodeKind.CALL_POSTFIX, 0);
 	SyntaxNodeDescriptor arguments = bodyDescendantNode(state.tree, postfix,
 		SyntaxNodeKind.ARGUMENT_LIST, 0);
 	uint supplied = bodyCallValueArgumentCount(state.tree, postfix);
+	// An awaited call supplies its final completion callback, whose shape `await` must be able to fill.
+	bool awaited = semanticCallIsAwaited(state.tree, call);
+	SemanticTypeId awaitedThrown = (SemanticTypeId)0;
+	if (awaited && bodyAwaitSiteIsValid(state, call))
+	{
+		SemanticAwaitableShape awaitable = semanticAwaitableShapeOfCallable(state.types, bound.type);
+		awaitedThrown = awaitable.thrownType;
+		if (awaitable.problem != SemanticAwaitableProblem.NONE)
+		{
+			reportBodyDiagnostic(state, semanticAwaitableDiagnostic(awaitable.problem),
+				state.tree.getParent(call.id).span);
+			return;
+		}
+		bindSemanticAwaitCompletion(state, state.tree.getParent(call.id), awaitable);
+		supplied++;
+	}
 	// A `thrown` slot is filled by the call's `catch` argument or by propagation, not positionally.
 	uint thrownOrdinal = callable.getThrownOrdinal();
 	bool caught = thrownOrdinal != uint.MAX && bodyCallHasCatchArgument(state.tree, postfix);
@@ -4069,6 +4103,13 @@ void validateSemanticCallableValueCall(
 		if (declaredType.id != (SyntaxId)0)
 			omitted = semanticNewtypeDefaultCount(state.types, declaredTree, declaredType,
 				declaredDocument, supplied, thrownOrdinal);
+	}
+	// A call of an async callable value supplies its completion, or is the operand of an `await`.
+	if (supplied + omitted + 1 == required && callable.kind == SemanticTypeKind.ASYNC && !awaited)
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ASYNC_CALL_REQUIRES_COMPLETION,
+			postfix.span);
+		return;
 	}
 	if (supplied + omitted != required)
 	{
@@ -4100,9 +4141,16 @@ void validateSemanticCallableValueCall(
 		validateSemanticInitializerValue(state,
 			bodyFirstExpressionDescendant(state.tree, child.node), parameter, default, true);
 	}
+	// The error an awaited call completes with is handled as the error of an ordinary call is.
+	if (!awaitedThrown.isNone())
+	{
+		thrownOrdinal = 0;
+		caught = bodyCallHasCatchArgument(state.tree, postfix);
+	}
 	if (thrownOrdinal == uint.MAX || caught)
 		return;
-	SemanticTypeId thrownType = state.types.getComponent(callable.componentStart + thrownOrdinal);
+	SemanticTypeId thrownType = awaitedThrown.isNone()
+		? state.types.getComponent(callable.componentStart + thrownOrdinal) : awaitedThrown;
 	if (bodyTryHandlesError(state, call, thrownType, true)
 		|| bodySignatureHandlesThrown(state, thrownType, call.span))
 		return;
@@ -4933,9 +4981,39 @@ void validateSemanticAwaitOperand(
 	SyntaxNodeDescriptor inner = expressionStripParentheses(state.tree, operand);
 	if (inner.id == (SyntaxId)0
 		|| (inner.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
-			&& bodyDirectNode(state.tree, inner, SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0))
+			&& bodyDirectNode(state.tree, inner, SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0)
+		|| validateSemanticAwaitedProperty(state, awaited, inner))
 		return;
 	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AWAIT_NOT_CALL, awaited.span);
+}
+
+/// Accepts [operand] as the operand of the `await` [awaited] when it reads an async property: the
+/// getter completes through the callback the `await` supplies, and its shape is checked as a call's is.
+/// Returns whether [operand] is such a read.
+bool validateSemanticAwaitedProperty(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor awaited,
+	SyntaxNodeDescriptor operand)
+{
+	if (operand.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| bodyDirectNode(state.tree, operand, SyntaxNodeKind.MEMBER_POSTFIX, 0).id == (SyntaxId)0)
+		return false;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(state.types, state.signatures,
+		state.symbols, state.tree, operand, state.locals[..state.localCount], state.signature,
+		state.target, state.constants);
+	if (bound.selectedSignature.isNone())
+		return false;
+	SemanticSignatureDescriptor getter = state.signatures.getSignature(bound.selectedSignature);
+	if (getter.getPropertyKind() == SemanticPropertyKind.NONE || !getter.completesThroughCallback())
+		return false;
+	SemanticAwaitableShape awaitable = semanticAwaitableShape(state.types, state.signatures, getter);
+	if (awaitable.problem != SemanticAwaitableProblem.NONE)
+	{
+		reportBodyDiagnostic(state, semanticAwaitableDiagnostic(awaitable.problem), awaited.span);
+		return true;
+	}
+	bindSemanticAwaitCompletion(state, awaited, awaitable);
+	return true;
 }
 
 /// Reports whether the `await` whose operand is [call] sits where an `await` is allowed: directly in the
