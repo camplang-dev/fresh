@@ -78,6 +78,12 @@ struct SemanticExecutableBindState
 	/// supplies as its last argument.
 	SyntaxId awaitCall;
 	SemanticExecutableValueId awaitCompletion;
+	/// Set when the async function being bound only completes by handing its own completion to an awaited
+	/// call (tail await forwarding), so it runs as an ordinary function with no frame.
+	bool asyncForward;
+	/// The hidden local that becomes 1 once the completion has been handed on, which stops the body's own
+	/// completion from calling it a second time.
+	SemanticExecutableLocalId asyncForwarded;
 }
 
 /// The part of a `struct iter` generator an executable body is bound as.
@@ -194,6 +200,20 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 	// A generator's `next`, `destroy` and adapter are answered for by the generator's own analysis.
 	state.analysisBody = lambda ? requested.getLambdaOwner() : source;
 	state.generatorSource = generatorSource;
+	// An async function whose awaits all forward its completion needs no frame: it runs as an ordinary
+	// function, and its frame members have nothing to do.
+	bool prunedFrame = false;
+	if (!parametersOnly && !lambda && !generatorSource && (role == SemanticGeneratorRole.ASYNC_ENTRY
+		|| role == SemanticGeneratorRole.ASYNC_RESUME || role == SemanticGeneratorRole.ASYNC_COMPLETE)
+		&& semanticAsyncForwardOnly(&state, bodyNode))
+	{
+		prunedFrame = role != SemanticGeneratorRole.ASYNC_ENTRY;
+		if (role == SemanticGeneratorRole.ASYNC_ENTRY)
+		{
+			role = SemanticGeneratorRole.NONE;
+			state.asyncForward = true;
+		}
+	}
 	state.generatorRole = role;
 	if (role == SemanticGeneratorRole.NEXT || role == SemanticGeneratorRole.DESTROY
 		|| role == SemanticGeneratorRole.ADAPTER || role == SemanticGeneratorRole.ASYNC_RESUME)
@@ -220,6 +240,10 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 		semanticGeneratorLowerFactory(&state, requested, bodyNode, root);
 	else if (!parametersOnly && role == SemanticGeneratorRole.ASYNC_ENTRY)
 		semanticAsyncLowerEntry(&state, requested, bodyNode, root);
+	else if (!parametersOnly && prunedFrame)
+	{
+		// Nothing suspends in this function, so its frame is never built and these members stay empty.
+	}
 	else if (!parametersOnly && role == SemanticGeneratorRole.ASYNC_RESUME)
 		semanticAsyncLowerResume(&state, bodyNode, root);
 	else if (!parametersOnly && role == SemanticGeneratorRole.ASYNC_COMPLETE)
@@ -813,6 +837,16 @@ void semanticExecutableLowerBlockFrom(
 	{
 		// An `await` in the expression suspends the body in this block, ahead of the return.
 		state.statementBlock = block;
+		if (state.asyncForward)
+		{
+			SyntaxNodeDescriptor returned = expressionStripParentheses(state.tree,
+				semanticExecutableFirstExpression(state.tree, syntax));
+			if (semanticNodeIsAwait(state.tree, returned))
+			{
+				semanticAsyncLowerForward(state, returned, block, syntax);
+				return;
+			}
+		}
 		SemanticTypeId resultType = semanticExecutableReturnType(state);
 		// A method that returns nothing evaluates its expression for its effect, as a statement.
 		if (state.types.getType(resultType).getKind() == SemanticTypeKind.VOID)
@@ -1753,6 +1787,16 @@ void semanticExecutableLowerKeyword(
 	const char[] keyword = text[..length];
 	if (bodyTextEquals(keyword, "return"))
 	{
+		if (state.asyncForward)
+		{
+			SyntaxNodeDescriptor returned = expressionStripParentheses(state.tree,
+				semanticExecutableFirstExpression(state.tree, statement));
+			if (semanticNodeIsAwait(state.tree, returned))
+			{
+				semanticAsyncLowerForward(state, returned, block, statement);
+				return;
+			}
+		}
 		SemanticTypeId resultType = semanticExecutableReturnType(state);
 		SemanticExecutableValueId value = semanticExecutableLowerExpression(state,
 			semanticExecutableFirstExpression(state.tree, statement), resultType);
@@ -9542,7 +9586,7 @@ bool semanticAsyncSeedCompletion(
 	if (((uint)state.signature.flags & (uint)SemanticCallableFlags.ASYNC) == 0
 		|| ((uint)state.signature.flags & (uint)SemanticCallableFlags.ITERATOR) != 0
 		|| !state.signature.completesThroughCallback()
-		|| semanticAsyncBodyAwaits(state, body))
+		|| (semanticAsyncBodyAwaits(state, body) && !state.asyncForward))
 		return false;
 	for (uint index = 0; index < state.executable.getLocalCount(); index++)
 	{
@@ -9552,6 +9596,13 @@ bool semanticAsyncSeedCompletion(
 	}
 	if (state.asyncComplete.isNone())
 		return false;
+	if (state.asyncForward)
+	{
+		state.asyncForwarded = semanticAsyncDeclareDefault(state, root,
+			state.types.getPrimitive(SemanticPrimitiveKind.INT), "__forwarded", body);
+		if (state.asyncForwarded.isNone())
+			return false;
+	}
 	SemanticTypeId thrownType = state.signature.asyncThrownType;
 	if (!thrownType.isNone())
 	{
@@ -9624,10 +9675,132 @@ void semanticAsyncEndCompletion(
 	if (passesThrown)
 		semanticExecutableAppendArgument(state, { id,
 			semanticExecutableLoadWithinLocal(state, state.generatorThrown, body), argumentOrdinal++ });
+	// A completion that was handed to an awaited call is that call's to make.
+	SemanticExecutableBlockId completing = state.asyncForward
+		? semanticAsyncGuardNotForwarded(state, cleanup, body) : cleanup;
 	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
-		SemanticExecutableStatementKind.EXPRESSION, cleanup, (SemanticExecutableBlockId)0,
+		SemanticExecutableStatementKind.EXPRESSION, completing, (SemanticExecutableBlockId)0,
 		(SemanticExecutableBlockId)0, id, (SemanticExecutableLocalId)0, state.signature.symbol,
 		(SymbolId)0, body.id, { state.document, body.span }));
+}
+
+/// Appends `if (__forwarded == 0)` to [block] and returns the block it guards.
+SemanticExecutableBlockId semanticAsyncGuardNotForwarded(
+	SemanticExecutableBindState* state,
+	SemanticExecutableBlockId block,
+	SyntaxNodeDescriptor at)
+{
+	SemanticExecutableValueDescriptor test = makeSemanticExecutableValue(
+		state.types.getPrimitive(SemanticPrimitiveKind.BOOL), state.signature.symbol,
+		(SymbolId)0, at.id, { state.document, at.span });
+	setSemanticExecutableValueKind(&test, SemanticExecutableValueKind.COMPARISON);
+	setSemanticExecutableValueOperator(&test, SemanticExecutableOperator.EQUAL);
+	setSemanticExecutableValueOperands(&test, state.executable.getOperandCount(), 2);
+	SemanticExecutableValueId testId = semanticExecutableAppendValue(state, test);
+	semanticExecutableAppendOperand(state, { testId,
+		semanticExecutableLoadWithinLocal(state, state.asyncForwarded, at) });
+	semanticExecutableAppendOperand(state, { testId,
+		semanticGeneratorLiteral(state, SemanticPrimitiveKind.INT, 0, at) });
+	SemanticExecutableBlockId guarded = semanticExecutableAppendBlock(state, block, at.id, at.span);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.IF, block, guarded, (SemanticExecutableBlockId)0,
+		testId, (SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0, at.id,
+		{ state.document, at.span }));
+	return guarded;
+}
+
+/// Reports whether every `await` of the async function being bound can hand the function's own completion
+/// to the awaited call (semantics 08, Tail Await Forwarding), so the function never suspends and needs no
+/// frame.
+bool semanticAsyncForwardOnly(SemanticExecutableBindState* state, SyntaxNodeDescriptor body)
+{
+	if (((uint)state.signature.flags & (uint)SemanticCallableFlags.ASYNC) == 0
+		|| ((uint)state.signature.flags & (uint)SemanticCallableFlags.ITERATOR) != 0
+		|| !state.signature.completesThroughCallback())
+		return false;
+	SemanticTypeId completionType = (SemanticTypeId)0;
+	for (uint ordinal = 0; ordinal < state.signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(state.signature.id, ordinal);
+		if (((uint)parameter.getFlags() & (uint)SemanticParameterFlags.GENERATED_COMPLETION) != 0)
+			completionType = parameter.getType();
+	}
+	if (completionType.isNone())
+		return false;
+	bool forwards = false;
+	uint first = 0;
+	uint end = 0;
+	state.tree.nodeIndexWindow(body.span, out first, out end);
+	for (uint index = first; index < end; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node) || !semanticNodeIsAwait(state.tree, node)
+			|| !bodySpanContains(body.span, node.span) || semanticAwaitInsideLambda(state.tree, node, body))
+			continue;
+		if (!semanticAsyncForwardable(state, body, node, completionType))
+			return false;
+		forwards = true;
+	}
+	return forwards;
+}
+
+/// Reports whether the `await` [awaited] can pass the completion of type [completionType] on to its call:
+/// it ends the function with nothing left to clean up, has no `catch` argument, and the callee completes
+/// with exactly the type the function does, so the result, the error and the capability slots all agree.
+bool semanticAsyncForwardable(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor body,
+	SyntaxNodeDescriptor awaited,
+	SemanticTypeId completionType)
+{
+	if (!semanticAwaitIsTail(state.tree, body, awaited))
+		return false;
+	SyntaxNodeDescriptor operand = expressionStripParentheses(state.tree,
+		semanticExecutableLastExpression(state.tree, awaited));
+	if (semanticAsyncCatchArgument(state.tree, operand).id != (SyntaxId)0)
+		return false;
+	SemanticSignatureId callee = semanticExecutableBound(state, operand.id).getSelectedSignature();
+	if (callee.isNone())
+		return false;
+	SemanticAwaitableShape shape = semanticAwaitableShape(state.types, state.signatures,
+		state.signatures.getSignature(callee));
+	return shape.problem == SemanticAwaitableProblem.NONE && shape.callbackType == completionType;
+}
+
+/// Lowers the forwarded tail `await` [awaited] of a function with no frame: the awaited call is made with
+/// the function's own completion, the completion is marked as handed on, and the function returns.
+void semanticAsyncLowerForward(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor awaited,
+	SemanticExecutableBlockId block,
+	SyntaxNodeDescriptor at)
+{
+	SyntaxNodeDescriptor operand = expressionStripParentheses(state.tree,
+		semanticExecutableLastExpression(state.tree, awaited));
+	state.awaitCall = operand.id;
+	state.awaitCompletion = semanticExecutableLoadWithinLocal(state, state.asyncComplete, at);
+	SemanticExecutableValueId call = semanticExecutableLowerExpression(state, operand);
+	state.awaitCall = (SyntaxId)0;
+	state.awaitCompletion = (SemanticExecutableValueId)0;
+	if (call.isNone() || state.failed)
+	{
+		state.failed = true;
+		return;
+	}
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.EXPRESSION, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, call, (SemanticExecutableLocalId)0, state.signature.symbol,
+		(SymbolId)0, awaited.id, { state.document, awaited.span }));
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.EXPRESSION, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, semanticExecutableAppendLocalAssignment(state,
+			state.asyncForwarded, semanticGeneratorLiteral(state, SemanticPrimitiveKind.INT, 1, at), at),
+		(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0, at.id,
+		{ state.document, at.span }));
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.RETURN, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0, (SemanticExecutableLocalId)0,
+		state.signature.symbol, (SymbolId)0, at.id, { state.document, at.span }));
 }
 
 // Lowering of an async function that awaits. Its declaration is the entry, which allocates the frame
