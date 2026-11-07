@@ -249,6 +249,12 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 		// An async body with no `await` completes where it ends: the completion is the last act of
 		// the body, after the cleanups of every way it leaves.
 		bool completes = !lambda && semanticAsyncSeedCompletion(&state, bodyNode, root);
+		// The body of an async function that awaits is typed as written; the error an ordinary call in
+		// it leaves goes to the slot the function completes with.
+		if (!completes && state.generatorSource && semanticAsyncRunsFromFrame(state.signature)
+			&& !state.signature.asyncThrownType.isNone())
+			state.generatorThrown = semanticAsyncDeclareDefault(&state, root,
+				state.signature.asyncThrownType, "__thrown", bodyNode);
 		SemanticExecutableBlockId protectedBlock = releases || completes
 			? semanticGeneratorBeginRelease(&state, bodyNode, root) : root;
 		semanticExecutableLowerBlock(&state, bodyNode, protectedBlock);
@@ -2867,6 +2873,11 @@ SemanticExecutableValueId semanticExecutableCurrentWithinValue(
 					(SemanticExecutableLocalId)(localIndex + 1), expression);
 		}
 	}
+	// The body of an async function that awaits runs from its frame, which kept the allocator the
+	// function was called within; that stays the context after every resume.
+	if (state.generatorRole == SemanticGeneratorRole.ASYNC_RESUME
+		&& (uint)semanticGeneratorField(state, default, "allocator") != 0)
+		return semanticAsyncReadField(state, "allocator", expression);
 	// An escaped lambda allocates through the allocator it retained when it was created.
 	if (!state.lambdaAllocator.isNone())
 		return semanticExecutableLoadWithinLocal(state, state.lambdaAllocator, expression);
@@ -7280,6 +7291,9 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 	uint capabilityMask = result.getSelectedSignature().isNone() ? 0
 		: semanticWrittenCapabilityMask(state.tree, state.signatures,
 			state.signatures.getSignature(result.getSelectedSignature()), arguments);
+	// The `catch` argument of an `await` is not passed to the call: the completion delivers the error.
+	if (state.awaitCall == expression.id)
+		capabilityMask |= semanticAsyncCatchMask(state.tree, arguments);
 	uint sourceArgumentCount = semanticExecutableArgumentCount(state.tree, arguments)
 		- semanticCapabilityMaskCount(capabilityMask);
 	// Named arguments fill the slot of their parameter; the other arguments fill the free
@@ -9912,7 +9926,8 @@ void semanticAsyncLowerComplete(
 		SemanticParameterDescriptor parameter = state.signatures.getParameter(member.id, ordinal);
 		if (parameter.getKind() == SemanticParameterKind.THIS)
 			continue;
-		bool deliversError = ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.THROWN) != 0;
+		bool deliversError = ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.THROWN) != 0
+			|| parameter.getName().compareTo("error") == 0;
 		const char[] stem = deliversError ? "__error_" : "__result_";
 		semanticAsyncNumberedName(name[..], &length, stem, site);
 		SymbolId field = semanticGeneratorField(state, default, name[..length]);
@@ -10167,6 +10182,14 @@ SemanticExecutableValueId semanticAsyncLowerAwait(
 	// A generator-style bind of the body only types its locals, and nothing runs it.
 	if (state.generatorSource)
 	{
+		SemanticSignatureId typed = semanticExecutableBound(state, operand.id).getSelectedSignature();
+		SyntaxNodeDescriptor typedCatch = semanticAsyncCatchArgument(state.tree, operand);
+		if (!typed.isNone() && typedCatch.id != (SyntaxId)0)
+		{
+			SemanticAwaitableShape typedShape = semanticAwaitableShape(state.types, state.signatures,
+				state.signatures.getSignature(typed));
+			semanticExecutableAppendDeclaredLocal(state, typedCatch, typedShape.thrownType);
+		}
 		SemanticExecutableValueDescriptor placeholder = makeSemanticExecutableValue(awaitedType,
 			state.signature.symbol, (SymbolId)0, awaited.id, { state.document, awaited.span });
 		setSemanticExecutableValueKind(&placeholder, SemanticExecutableValueKind.DEFAULT_VALUE);
@@ -10213,10 +10236,112 @@ SemanticExecutableValueId semanticAsyncLowerAwait(
 		SemanticExecutableStatementKind.RESUME, block, (SemanticExecutableBlockId)0,
 		(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0, (SemanticExecutableLocalId)0,
 		state.signature.symbol, (SymbolId)0, awaited.id, { state.document, awaited.span }));
+	if (!shape.thrownType.isNone())
+		semanticAsyncLowerAwaitError(state, block, awaited, operand, shape.thrownType, site);
+	if (state.failed)
+		return (SemanticExecutableValueId)0;
 	if (shape.valueType.isNone() || state.types.getType(shape.valueType).getKind() == SemanticTypeKind.VOID)
 		return (SemanticExecutableValueId)0;
 	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
 	uint length = 0;
 	semanticAsyncNumberedName(name[..], &length, "__result_", site);
 	return semanticAsyncReadField(state, name[..length], awaited);
+}
+
+/// Returns the mask of the argument positions of [arguments] that are written `catch target`.
+uint semanticAsyncCatchMask(SyntaxTree* tree, SyntaxNodeDescriptor arguments)
+{
+	uint mask = 0;
+	uint position = 0;
+	for (uint index = 0; index < arguments.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(arguments.id, index, out child) || child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.ARGUMENT)
+			continue;
+		if (position < 32 && bodyArgumentIsCatch(tree, child.node))
+			mask |= 1u << position;
+		position++;
+	}
+	return mask;
+}
+
+/// Returns the `catch` argument written on the call [operand] of an `await`, or an empty node.
+SyntaxNodeDescriptor semanticAsyncCatchArgument(SyntaxTree* tree, SyntaxNodeDescriptor operand)
+{
+	SyntaxNodeDescriptor call = bodyDirectNode(tree, operand, SyntaxNodeKind.CALL_POSTFIX, 0);
+	SyntaxNodeDescriptor arguments = bodyDirectNode(tree, call, SyntaxNodeKind.ARGUMENT_LIST, 0);
+	for (uint index = 0; index < arguments.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(arguments.id, index, out child) && child.kind == SyntaxChildKind.NODE
+			&& child.node.kind == SyntaxNodeKind.ARGUMENT && bodyArgumentIsCatch(tree, child.node))
+			return child.node;
+	}
+	return default;
+}
+
+/// Delivers the error the awaited call completed with, after the body resumed at its site: a `catch`
+/// argument receives it; otherwise it is thrown into the handler of the enclosing `try`, or out of the
+/// function through its own error slot, as the error of an ordinary call is.
+void semanticAsyncLowerAwaitError(
+	SemanticExecutableBindState* state,
+	SemanticExecutableBlockId block,
+	SyntaxNodeDescriptor awaited,
+	SyntaxNodeDescriptor operand,
+	SemanticTypeId errorType,
+	uint site)
+{
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = 0;
+	semanticAsyncNumberedName(name[..], &length, "__error_", site);
+	SemanticExecutableValueId error = semanticAsyncReadField(state, name[..length], awaited);
+	if (error.isNone())
+	{
+		state.failed = true;
+		return;
+	}
+	SyntaxNodeDescriptor caught = semanticAsyncCatchArgument(state.tree, operand);
+	SemanticExecutableLocalId slot = (SemanticExecutableLocalId)0;
+	uint exitKey = uint.MAX;
+	bool checks = false;
+	if (caught.id != (SyntaxId)0)
+	{
+		SyntaxNodeDescriptor target = semanticExecutableFirstExpression(state.tree, caught);
+		if (bodyDirectNode(state.tree, caught, SyntaxNodeKind.DECLARATION_TARGET, 0).id != (SyntaxId)0)
+			slot = semanticExecutableAppendDeclaredLocal(state, caught, errorType);
+		else if (semanticExecutableIsDiscardName(state, target))
+			return;
+		else
+		{
+			// The target is a local of the function; a local that outlives the await is a frame field, which
+			// the store reaches through the same local.
+			slot = semanticExecutableFindLocal(state, target);
+		}
+	}
+	else
+	{
+		slot = semanticExecutableErrorSlotFor(state, errorType, out exitKey);
+		checks = true;
+	}
+	if (slot.isNone() || state.failed)
+	{
+		state.failed = true;
+		return;
+	}
+	SemanticTypeId slotType = state.executable.getLocal((uint)slot - 1).getType();
+	SemanticExecutableValueId store = semanticExecutableAppendLocalAssignment(state, slot,
+		semanticExecutableConvertValue(state, error, slotType), awaited);
+	if (store.isNone())
+	{
+		state.failed = true;
+		return;
+	}
+	if (checks)
+		state.executable.setValueErrorCheck(store, semanticExecutableAppendErrorCheck(state, slot, awaited),
+			exitKey);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.EXPRESSION, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, store, (SemanticExecutableLocalId)0, state.signature.symbol,
+		(SymbolId)0, awaited.id, { state.document, awaited.span }));
 }
