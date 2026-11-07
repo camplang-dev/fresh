@@ -490,6 +490,7 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 	validateSemanticReachability(state);
 	validateSemanticLocalReads(state);
 	validateSemanticSuspendedStackalloc(state);
+	validateSemanticScopedAcrossAwait(state);
 	validateSemanticGeneratorYield(state);
 }
 
@@ -5819,7 +5820,8 @@ void validateSemanticSuspendedStackalloc(SemanticBodyBindState* state)
 {
 	if (!state.record.summary.iteratorBody && !state.record.summary.asyncBody)
 		return;
-	bool classIterator = lifetimeClassIterator(state);
+	// An async body treats stack storage as the storage of one resume, as a `class iter` does.
+	bool classIterator = lifetimeClassIterator(state) || state.record.summary.asyncBody;
 	LexedDocument* document = state.tree.getLexedDocument();
 	for (uint localIndex = 0; localIndex < state.localCount; localIndex++)
 	{
@@ -5845,6 +5847,37 @@ void validateSemanticSuspendedStackalloc(SemanticBodyBindState* state)
 				continue;
 			reportBodyDiagnostic(state,
 				SemanticBodyDiagnosticCode.STACKALLOC_UNASSIGNED_AFTER_SUSPENSION,
+				bodyReadExpressionSpan(state, token.span));
+		}
+	}
+}
+
+/// Reports each read, after an `await`, of a parameter of a suspending async function that is written
+/// `scoped`. The storage behind such a parameter belongs to the caller and may be gone when the function
+/// resumes, so the value must be consumed before the first suspension that can precede the read.
+void validateSemanticScopedAcrossAwait(SemanticBodyBindState* state)
+{
+	if (!lifetimeSuspendingAsync(state))
+		return;
+	LexedDocument* document = state.tree.getLexedDocument();
+	for (uint localIndex = 0; localIndex < state.localCount; localIndex++)
+	{
+		if (!lifetimeWrittenScopedParameter(state, localIndex))
+			continue;
+		SemanticLocalRecord local = state.locals[localIndex];
+		uint tokenEnd = bodyTokenIndexAtOrAfter(document, state.body.span.start + state.body.span.length);
+		for (uint tokenIndex = bodyTokenIndexAtOrAfter(document, state.body.span.start); tokenIndex < tokenEnd;
+			tokenIndex++)
+		{
+			SyntaxToken token = default;
+			if (!document.getToken(tokenIndex, out token)
+				|| token.span.start < state.body.span.start
+				|| !bodyTokenEquals(state.tree, token, local.name())
+				|| bodyTokenIsMemberName(state.tree, document, tokenIndex)
+				|| bodyTokenIsSimpleAssignmentDestination(state.tree, document, tokenIndex)
+				|| !bodyStackallocReadSuspended(state, document, local, token.span))
+				continue;
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_SCOPED_ACROSS_AWAIT,
 				bodyReadExpressionSpan(state, token.span));
 		}
 	}
@@ -5877,7 +5910,7 @@ bool bodyReadCapturedAcrossYield(SemanticBodyBindState* state, TextSpan read)
 /// between: a `yield` or `await` statement ends before the read and no assignment that dominates
 /// the read comes after it, or the read sits in a loop that suspends and no assignment earlier in
 /// the loop dominates it.
-bool bodyStackallocReadSuspended(
+internal bool bodyStackallocReadSuspended(
 	SemanticBodyBindState* state,
 	LexedDocument* document,
 	SemanticLocalRecord local,
@@ -5891,11 +5924,9 @@ bool bodyStackallocReadSuspended(
 	{
 		SyntaxNodeDescriptor node = default;
 		if (!state.tree.getNode(index, out node)
-			|| node.kind != SyntaxNodeKind.KEYWORD_STATEMENT
 			|| !bodySpanContains(state.body.span, node.span)
 			|| node.span.start < local.declarationSpan.start
-			|| (!bodyKeywordEquals(state.tree, node, "yield")
-				&& !bodyKeywordEquals(state.tree, node, "await"))
+			|| !bodyNodeSuspends(state, node)
 			|| node.span.start + node.span.length > read.start)
 			continue;
 		uint end = node.span.start + node.span.length;
@@ -5971,9 +6002,8 @@ bool bodyLoopAssignsAfterSuspension(
 	{
 		SyntaxNodeDescriptor node = default;
 		if (state.tree.getNode(index, out node)
-			&& node.kind == SyntaxNodeKind.KEYWORD_STATEMENT
 			&& bodySpanContains(loop.span, node.span)
-			&& (bodyKeywordEquals(state.tree, node, "yield") || bodyKeywordEquals(state.tree, node, "await"))
+			&& bodyNodeSuspends(state, node)
 			&& node.span.start + node.span.length > lastSuspension)
 			lastSuspension = node.span.start + node.span.length;
 	}
@@ -6038,13 +6068,21 @@ bool bodyLoopSuspends(SemanticBodyBindState* state, SyntaxNodeDescriptor loop)
 	{
 		SyntaxNodeDescriptor node = default;
 		if (state.tree.getNode(index, out node)
-			&& node.kind == SyntaxNodeKind.KEYWORD_STATEMENT
 			&& bodySpanContains(loop.span, node.span)
-			&& (bodyKeywordEquals(state.tree, node, "yield")
-				|| bodyKeywordEquals(state.tree, node, "await")))
+			&& bodyNodeSuspends(state, node))
 			return true;
 	}
 	return false;
+}
+
+/// Reports whether [node] suspends the running body: a `yield` or `await` statement, or an `await`
+/// written as an expression outside any lambda.
+internal bool bodyNodeSuspends(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT)
+		return bodyKeywordEquals(state.tree, node, "yield") || bodyKeywordEquals(state.tree, node, "await");
+	return node.kind == SyntaxNodeKind.UNARY_EXPRESSION && bodyNodeHasToken(state.tree, node, "await")
+		&& !semanticAwaitInsideLambda(state.tree, node, state.body);
 }
 
 bool bodyLocalHasDominatingAssignment(
@@ -7709,7 +7747,7 @@ bool bodyHasThisFieldAssignment(
 	return false;
 }
 
-bool bodyTokenIsSimpleAssignmentDestination(
+internal bool bodyTokenIsSimpleAssignmentDestination(
 	SyntaxTree* tree,
 	LexedDocument* document,
 	uint tokenIndex)
@@ -7726,7 +7764,7 @@ bool bodyTokenIsSimpleAssignmentDestination(
 		&& (bodyTokenEquals(tree, next, ",") || bodyTokenEquals(tree, next, ")"));
 }
 
-bool bodyTokenIsMemberName(
+internal bool bodyTokenIsMemberName(
 	SyntaxTree* tree,
 	LexedDocument* document,
 	uint tokenIndex)

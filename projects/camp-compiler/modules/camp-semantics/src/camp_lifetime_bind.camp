@@ -142,6 +142,11 @@ bool lifetimeHeapGenerator(SemanticBodyBindState* state, SemanticSignatureDescri
 		&& state.types.getType(callee.getGeneratorCallType()).getKind() == SemanticTypeKind.POINTER;
 }
 
+/// Reports whether [callee] keeps its receiver and arguments in a heap state beyond the call: the factory
+/// of a `class iter` or an async function that awaits.
+bool lifetimeKeepsArguments(SemanticBodyBindState* state, SemanticSignatureDescriptor callee) =>
+	semanticSignatureKeepsArguments(state.types, callee);
+
 /// Reports whether [callee] declares a `within` parameter.
 bool lifetimeDeclaresWithin(SemanticBodyBindState* state, SemanticSignatureDescriptor callee)
 {
@@ -915,6 +920,9 @@ SemanticLifetimeFact lifetimeEvaluateValue(
 		return lifetimeName(state, node);
 	if (kind == SyntaxNodeKind.THIS_EXPRESSION)
 	{
+		// The receiver of a suspending async method is kept in its frame, so it is escaped.
+		if (lifetimeSuspendingAsync(state) && ((uint)state.signature.flags & (uint)SemanticCallableFlags.STATIC) == 0)
+			return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
 		nuint receiver = expressionFindLocal(state.locals[..state.localCount], "this", node.span.start);
 		if (receiver < state.localCount)
 			return state.locals[receiver].lifetimeFact;
@@ -981,8 +989,14 @@ void lifetimeSeedLocals(SemanticBodyBindState* state)
 		SemanticParameterDescriptor parameter = state.signatures.getParameter(
 			state.signature.id, local.parameterOrdinal - 1);
 		if (parameter.getLifetime().written())
+		{
 			local.lifetimeFact = lifetimeFactFromAnnotation(state, parameter.getLifetime());
-		else if (lifetimeEscapedByType(state, local.type))
+			// A view of a parameter written `scoped` stays tied to it, so a copy of the view is too.
+			if (lifetimeSuspendingAsync(state) && local.lifetimeFact.kind == SemanticLifetimeKind.SCOPED
+				&& local.lifetimeFact.anchorCount == 0)
+				local.lifetimeFact.addAnchor(semanticLifetimeLocalAnchor(index));
+		}
+		else if (lifetimeEscapedByType(state, local.type) || lifetimeSuspendingAsync(state))
 			local.lifetimeFact = semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
 		else
 			local.lifetimeFact = semanticLifetimeMake(SemanticLifetimeKind.SCOPED, 0,
@@ -1569,7 +1583,7 @@ bool lifetimeRunningReceiver(SemanticBodyBindState* state, uint position, out ui
 	if (receiver < state.localCount)
 		return lifetimeOwnerLocal(state, (uint)receiver, out owner);
 	SemanticTypeId ownerType = state.types.findBySymbol(state.signature.owner);
-	if (ownerType.isNone() || state.types.isEscapedType(ownerType)
+	if (ownerType.isNone() || state.types.isEscapedType(ownerType) || lifetimeSuspendingAsync(state)
 		|| ((uint)state.signature.getFlags() & (uint)SemanticCallableFlags.STATIC) != 0)
 		return false;
 	owner = SEMANTIC_CONSTOF_THIS_ANCHOR;
@@ -1946,6 +1960,70 @@ bool lifetimeYieldOutlivesFrame(
 internal bool lifetimeClassIterator(SemanticBodyBindState* state) =>
 	state.record.summary.generatorBody && lifetimeHeapGenerator(state, state.signature);
 
+/// Reports whether the running body is an async function that awaits: its parameters, receiver and the
+/// locals that span an `await` live in its heap frame, which the function's caller does not own.
+internal bool lifetimeSuspendingAsync(SemanticBodyBindState* state) =>
+	state.record.summary.asyncBody
+	&& ((uint)state.signature.flags & (uint)SemanticCallableFlags.SUSPENDS) != 0;
+
+/// Reports whether a value with [fact] stays valid as long as the frame of a suspending async function.
+/// The frame keeps what the body names, so as for a `class iter` only a view of `stackalloc` storage or of
+/// an array literal does not, and neither does a view of a parameter written `scoped`: the caller owns
+/// that storage and may release it before the function resumes.
+bool lifetimeAsyncFrameEscaped(
+	SemanticBodyBindState* state,
+	SemanticLifetimeFact fact,
+	SemanticTypeId valueType)
+{
+	if (!lifetimeClassIteratorEscaped(state, fact, valueType))
+		return false;
+	for (uint index = 0; index < fact.anchorCount; index++)
+	{
+		uint anchor = fact.anchors[index];
+		if (!semanticLifetimeAnchorIsLocal(anchor))
+			continue;
+		uint local = semanticLifetimeAnchorLocalIndex(anchor);
+		if (local < state.localCount && lifetimeWrittenScopedParameter(state, local))
+			return false;
+	}
+	return true;
+}
+
+/// Reports whether the local at [index] is a parameter written `scoped`.
+internal bool lifetimeWrittenScopedParameter(SemanticBodyBindState* state, uint index)
+{
+	if (index >= state.localCount || state.locals[index].scopeEnd != uint.MAX
+		|| state.locals[index].parameterOrdinal == 0)
+		return false;
+	SemanticLifetimeAnnotation written = state.signatures.getParameter(state.signature.id,
+		state.locals[index].parameterOrdinal - 1).getLifetime();
+	return written.written() && written.getKind() == SemanticLifetimeKind.SCOPED;
+}
+
+/// Reports whether the local at [index] holds a value that a read after an `await` can see: some read of
+/// its name follows a suspension with no assignment in between.
+bool lifetimeLocalSpansAwait(SemanticBodyBindState* state, uint index)
+{
+	SemanticLocalRecord local = state.locals[index];
+	LexedDocument* document = state.tree.getLexedDocument();
+	uint end = bodyTokenIndexAtOrAfter(document, state.body.span.start + state.body.span.length);
+	for (uint tokenIndex = bodyTokenIndexAtOrAfter(document, local.declarationSpan.start + local.declarationSpan.length);
+		tokenIndex < end; tokenIndex++)
+	{
+		SyntaxToken token = default;
+		if (!document.getToken(tokenIndex, out token)
+			|| token.span.start < local.declarationSpan.start + local.declarationSpan.length
+			|| token.span.start >= state.body.span.start + state.body.span.length
+			|| !bodyTokenEquals(state.tree, token, local.name())
+			|| bodyTokenIsMemberName(state.tree, document, tokenIndex)
+			|| bodyTokenIsSimpleAssignmentDestination(state.tree, document, tokenIndex))
+			continue;
+		if (bodyStackallocReadSuspended(state, document, local, token.span))
+			return true;
+	}
+	return false;
+}
+
 /// Reports whether a value with [fact] stays valid as long as the escaped state of a `class iter`. Its
 /// parameters, receiver and lifted locals are all in that state, so only a view of `stackalloc` storage
 /// or of an array literal, which last one resume at most, does not.
@@ -1988,22 +2066,35 @@ internal bool lifetimeSpanYields(SemanticBodyBindState* state, TextSpan span)
 			&& bodySpanContains(span, node.span) && bodyKeywordEquals(state.tree, node, "yield")
 			&& bodyHasExpressionDescendant(state.tree, node))
 			return true;
+		// An `await` suspends an async body the way a `yield` suspends an iterator.
+		if (state.record.summary.asyncBody && node.id != (SyntaxId)0 && bodySpanContains(span, node.span)
+			&& bodyNodeSuspends(state, node))
+			return true;
 	}
 	return false;
 }
 
 /// Checks the value a `class iter` stores in a local that lives in its escaped state, at the value.
 /// A local initialized by `stackalloc`, which is the stack storage of one resume, takes any value.
+/// In a suspending async function only a local read after an `await` lives in the frame, so only such a
+/// local is checked.
 void lifetimeCheckClassIteratorStore(
 	SemanticBodyBindState* state,
 	uint localIndex,
-	SyntaxNodeDescriptor value)
+	SyntaxNodeDescriptor value,
+	bool suspendingAsync)
 {
 	SemanticLocalRecord local = state.locals[localIndex];
 	if (local.stackallocStorage || local.parameterOrdinal != 0 || (uint)value.id == 0
 		|| !lifetimeTracked(state, local.type))
 		return;
 	SemanticLifetimeFact fact = lifetimeEvaluate(state, value, local.type, 0);
+	if (suspendingAsync)
+	{
+		if (!lifetimeAsyncFrameEscaped(state, fact, local.type) && lifetimeLocalSpansAwait(state, localIndex))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ASYNC_LOCAL, value.span);
+		return;
+	}
 	if (!lifetimeClassIteratorEscaped(state, fact, local.type))
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_CLASS_ITERATOR_LOCAL, value.span);
 }
@@ -2011,7 +2102,10 @@ void lifetimeCheckClassIteratorStore(
 /// Checks the stores and the `foreach` sources of a `class iter` body against its escaped state: a
 /// local declaration or assignment may not keep scratch, and a `foreach` that yields keeps its source
 /// across the yield.
-void lifetimeCheckClassIteratorNode(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+void lifetimeCheckClassIteratorNode(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	bool suspendingAsync = false)
 {
 	if (node.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
 	{
@@ -2023,7 +2117,8 @@ void lifetimeCheckClassIteratorNode(SemanticBodyBindState* state, SyntaxNodeDesc
 			if (state.locals[index].scopeEnd != uint.MAX
 				&& state.locals[index].declarationSpan.start == target.span.start
 				&& state.locals[index].declarationSpan.length == target.span.length)
-				lifetimeCheckClassIteratorStore(state, index, bodyFirstExpressionDescendant(state.tree, assignment));
+				lifetimeCheckClassIteratorStore(state, index, bodyFirstExpressionDescendant(state.tree, assignment),
+					suspendingAsync);
 		return;
 	}
 	if (node.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION && !bodyAssignmentIsCompound(state, node))
@@ -2031,7 +2126,8 @@ void lifetimeCheckClassIteratorNode(SemanticBodyBindState* state, SyntaxNodeDesc
 		SyntaxNodeDescriptor left = bodyFirstDirectNode(state.tree, node);
 		nuint local = (uint)left.id == 0 ? state.localCount : lifetimeFindLocal(state, lifetimeStrip(state, left));
 		if (local < state.localCount)
-			lifetimeCheckClassIteratorStore(state, (uint)local, bodyNthDirectExpression(state.tree, node, 1));
+			lifetimeCheckClassIteratorStore(state, (uint)local, bodyNthDirectExpression(state.tree, node, 1),
+				suspendingAsync);
 		return;
 	}
 	if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, node, "foreach")
@@ -2046,9 +2142,14 @@ void lifetimeCheckClassIteratorNode(SemanticBodyBindState* state, SyntaxNodeDesc
 		SemanticLifetimeFact fact = lifetimeEvaluate(state, source, (SemanticTypeId)0, 0);
 		// A call is reported at its argument list.
 		SyntaxNodeDescriptor call = bodyDirectNode(state.tree, source, SyntaxNodeKind.CALL_POSTFIX, 0);
-		if (!lifetimeClassIteratorEscaped(state, fact, sourceType))
-			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_CLASS_ITERATOR_FOREACH,
-				source.kind == SyntaxNodeKind.POSTFIX_EXPRESSION && (uint)call.id != 0 ? call.span : source.span);
+		bool outlives = suspendingAsync ? lifetimeAsyncFrameEscaped(state, fact, sourceType)
+			: lifetimeClassIteratorEscaped(state, fact, sourceType);
+		TextSpan location = source.kind == SyntaxNodeKind.POSTFIX_EXPRESSION && (uint)call.id != 0
+			? call.span : source.span;
+		if (!outlives && suspendingAsync)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ASYNC_FOREACH, location);
+		else if (!outlives)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_CLASS_ITERATOR_FOREACH, location);
 	}
 }
 
@@ -2250,7 +2351,7 @@ void lifetimeCheckEscapedReceiver(
 				&& parameter.getLifetime().getKind() == SemanticLifetimeKind.ESCAPED;
 	}
 	// An instance `class iter` keeps its receiver in the heap state.
-	bool heapReceiver = lifetimeHeapGenerator(state, callee) && lifetimeReceiverBearing(state, callee);
+	bool heapReceiver = lifetimeKeepsArguments(state, callee) && lifetimeReceiverBearing(state, callee);
 	SemanticTypeId owner = state.types.findBySymbol(callee.getOwner());
 	if (!required && !owner.isNone() && state.types.getType(owner).kind == SemanticTypeKind.INTERFACE)
 		required = state.types.isEscapedType(owner);
@@ -2335,7 +2436,7 @@ void lifetimeCheckCall(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 			continue;
 		SemanticLifetimeAnnotation template = lifetimeParameterTemplate(parameter, position);
 		// The heap state of a `class iter` keeps each argument beyond the call, so its parameters are implicitly escaped.
-		if (!parameter.getLifetime().written() && lifetimeHeapGenerator(state, callee))
+		if (!parameter.getLifetime().written() && lifetimeKeepsArguments(state, callee))
 		{
 			template.kind = SemanticLifetimeKind.ESCAPED;
 			template.anchorCount = 0;
@@ -2391,7 +2492,20 @@ SemanticLifetimeFact lifetimeLambda(SemanticBodyBindState* state, SyntaxNodeDesc
 	if (frame.captureCount == 0 || bodyLambdaIsEscaped(state, frame) || frame.slot.escapedSlot
 		|| state.types.getType(frame.target).getKind() == SemanticTypeKind.FUNCTION)
 		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
-	return semanticLifetimeMake(SemanticLifetimeKind.SCOPED, 0,
+	// A lambda of a suspending async function that borrows the stack storage of one resume cannot be
+	// kept across an `await`; one that captures only what the frame holds can.
+	uint origin = 0;
+	if (lifetimeSuspendingAsync(state))
+		for (uint index = 0; index < state.captureCount; index++)
+		{
+			SemanticLambdaCapture capture = state.captures[index];
+			if (capture.frame == frameIndex && capture.evidence == SemanticParameterKind.VALUE
+				&& capture.local != uint.MAX && capture.local < state.localCount
+				&& (state.locals[capture.local].stackallocStorage
+					|| state.locals[capture.local].lifetimeFact.stackAllocated()))
+				origin = (uint)SemanticLifetimeOrigin.STACKALLOC;
+		}
+	return semanticLifetimeMake(SemanticLifetimeKind.SCOPED, origin,
 		semanticLifetimeBlockAnchor(semanticExecutableScopeEnd(state.tree, node)));
 }
 
@@ -2895,12 +3009,11 @@ void lifetimeCheckGenericArguments(SemanticBodyBindState* state, SyntaxNodeDescr
 
 internal void bindSemanticLifetimes(SemanticBodyBindState* state)
 {
-	if (state.record.summary.asyncBody)
-		return;
 	// An iterator's locals live in its frame, so only the values it yields are checked.
 	bool iterator = state.record.summary.generatorBody;
 	lifetimeSeedLocals(state);
 	bool classIterator = lifetimeClassIterator(state);
+	bool suspendingAsync = lifetimeSuspendingAsync(state);
 	uint window2687First = 0;
 	uint window2687End = 0;
 	state.tree.nodeIndexWindow(state.body.span, out window2687First, out window2687End);
@@ -2917,8 +3030,8 @@ internal void bindSemanticLifetimes(SemanticBodyBindState* state)
 			lifetimeCheckLambda(state, node);
 			lifetimeCheckLambdaExpressionBody(state, node);
 		}
-		if (classIterator && !inLambda)
-			lifetimeCheckClassIteratorNode(state, node);
+		if ((classIterator || suspendingAsync) && !inLambda)
+			lifetimeCheckClassIteratorNode(state, node, suspendingAsync);
 		if (node.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
 			lifetimeDeclare(state, node);
 		else if (node.kind == SyntaxNodeKind.ITERATION_CONDITION || node.kind == SyntaxNodeKind.CLAUSE_CONDITION
