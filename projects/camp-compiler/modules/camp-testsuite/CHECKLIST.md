@@ -1045,25 +1045,25 @@ Sources: [S08] — every normative section; [S07] — Async Callable Values; [S0
 
 - [ ] **22-1-01-asyncCompletionResult** (O; DEFERRED) — Completion carries the single logical source result and preserves its expanded components.
 - [ ] **22-1-02-asyncCompletionError** (O; DEFERRED) — Async error completion reaches the declared error destination without fabricating a successful result.
-- [ ] **22-1-03-asyncInvalidOutputs** (E; DEFERRED) — Unsupported ordinary out parameters or multiple logical result shapes are rejected.
-- [ ] **22-1-04-awaitOutsideAsync** (E; DEFERRED) — Await is rejected outside its permitted async context.
+- [x] **22-1-03-asyncInvalidOutputs** (E, PASSING) — Reject an `out` parameter on an async declaration, whether it is extern, a free definition, a method or an interface method, and beside a returned value, while accepting ordinary parameters. Same lines as the bootstrap. Incomplete: the multiple-logical-result half waits for the await shape checks (async plan stage 3).
+- [x] **22-1-04-awaitOutsideAsync** (E, PASSING) — Reject `await` in an ordinary function, a method and a static method, in statement and expression positions, and inside a lambda written in an async function, whether the lambda body is a block or a bare expression; accept `await` directly in an async body. Same lines as the bootstrap, whose message names async lambdas that do not exist.
 - [ ] **22-1-05-awaitedCallContinuation** (O; DEFERRED) — Code after await runs only when completion resumes the method.
 - [ ] **22-1-06-inlineAsyncCompletion** (O; DEFERRED) — Inline completion sees initialized frame state and resumes exactly once.
 - [ ] **22-1-07-delayedAsyncCompletion** (O; DEFERRED) — Deferred completion restores live locals and follows the correct continuation.
 - [ ] **22-1-08-asyncFrameAllocator** (O; DEFERRED) — A custom allocator proves frame allocation and final release use the selected retained allocator.
 - [ ] **22-1-09-asyncSuspendedLifetime** (E; DEFERRED) — Borrowed values that cannot survive suspension are rejected.
 - [ ] **22-1-10-asyncPrepLifetime** (E; DEFERRED) — A prepared temporary cannot be retained across suspension beyond its permitted lifetime.
-- [ ] **22-1-11-noawaitBodyRestriction** (E; DEFERRED) — A noawait async body cannot contain an await site.
-- [ ] **22-1-12-noawaitPlacement** (E; DEFERRED) — The noawait marker is rejected outside its documented declaration positions.
+- [x] **22-1-11-noawaitBodyRestriction** (E, PASSING) — Reject `await` in a `@noawait` async body, in statement and expression positions, in a free definition and in a method, while accepting a `@noawait` body without one. Same lines as the bootstrap.
+- [x] **22-1-12-noawaitPlacement** (E, PASSING) — Reject `@noawait` on a function that is not async and on an async extern, interface or abstract declaration, which have no body, while accepting it on a concrete async definition. Same lines as the bootstrap, which reports an extern and an interface method twice.
 - [ ] **22-1-13-noawaitNoResumer** (O; DEFERRED) — A noawait body does not require or invoke a resumer merely because its surface is async.
 - [ ] **22-1-14-awaitwithParameter** (O; DEFERRED) — The designated ordinary parameter supplies the resumer object.
-- [ ] **22-1-15-awaitwithInvalidPlacement** (E; DEFERRED) — Invalid parameter kinds and multiple designated resumer parameters are rejected.
+- [x] **22-1-15-awaitwithInvalidPlacement** (E, PASSING) — Reject `@awaitwith` on a parameter of a function that is not async or an extern async declaration, a second `@awaitwith` parameter, and an `out` or `thrown` parameter, while accepting one on an ordinary parameter. Same lines as the bootstrap. Incomplete: `@awaitwith` before a `within` parameter fails to parse in beta though the bootstrap parses it, so that case is left out.
 - [ ] **22-1-16-receiverResumerDefault** (O; DEFERRED) — A supported receiver supplies the default resumer when no explicit designation overrides it.
-- [ ] **22-1-17-freeAsyncResumerRequired** (E; DEFERRED) — An awaiting free function without a suitable explicit resumer is rejected.
+- [x] **22-1-17-freeAsyncResumerRequired** (E, PASSING) — Reject an async definition that can suspend but names no resumer: a free function, a static method, and a body without `await`, reported at the name; a method whose class has no `resumeAsync` is reported at the method. Accept a `@noawait` definition, a receiver that provides `resumeAsync`, and an `@awaitwith` parameter. Same lines as the bootstrap.
 - [ ] **22-1-18-resumeAsyncOrdinaryShape** (O; DEFERRED) — A compatible ordinary resumeAsync receives and invokes the escaped once continuation.
 - [ ] **22-1-19-resumeAsyncAsyncShape** (O; DEFERRED) — The supported async-void resumer shape schedules the continuation through its documented path.
-- [ ] **22-1-20-resumerSignatureRejected** (E; DEFERRED) — Incorrect result, thrown, callback, or lifetime shape fails resumer validation.
-- [ ] **22-1-21-resumerAmbiguity** (E; DEFERRED) — Ambiguous applicable resumer methods produce a diagnostic.
+- [x] **22-1-20-resumerSignatureRejected** (E, PASSING) — Reject a resumer with no `resumeAsync`, a continuation that is not escaped, a continuation that returns a value, a `resumeAsync` whose result is not void, one with an extra parameter, and an async `resumeAsync` with a result or a thrown slot (reported where it is declared and where it is used), and a resumer that is not a pointer to a type. Same lines as the bootstrap.
+- [x] **22-1-21-resumerAmbiguity** (E, PASSING) — Reject a resumer type that has both a compatible `resumeAsync` method and a compatible receiver function for it, instead of choosing one; accept a type with only one of them. Same lines as the bootstrap.
 - [ ] **22-1-22-resumerExtensionLookup** (O; DEFERRED) — An eligible extension resumer participates in the documented selection path.
 - [ ] **22-1-23-manualAsyncCompletion** (O; DEFERRED) — A manual async call uses its explicit completion callback without implicit await/resumer handling.
 - [ ] **22-1-24-tailAwaitResult** (O; DEFERRED) — An eligible tail-await result is delivered correctly through the caller's completion.

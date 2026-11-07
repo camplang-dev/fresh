@@ -1,0 +1,328 @@
+namespace Camp;
+
+/// The most classes a resumer type's base chain is searched through for its `resumeAsync` methods.
+internal inline uint SEMANTIC_RESUMER_CHAIN_CAPACITY = 32;
+
+/// The most `resumeAsync` candidates one resumer type is compared across.
+internal inline uint SEMANTIC_RESUMER_CANDIDATE_CAPACITY = 16;
+
+/// Reports whether parameter [ordinal] of [signature] is written `@awaitwith`.
+internal bool semanticParameterIsAwaitWith(
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor signature,
+	uint ordinal)
+{
+	for (uint index = 0; index < signature.attributeCount; index++)
+	{
+		SemanticAttributeDescriptor attribute = signatures.getAttribute(signature.id, index);
+		if (attribute.parameterAttribute && attribute.parameterOrdinal == ordinal
+			&& attribute.getName().compareTo("awaitwith") == 0)
+			return true;
+	}
+	return false;
+}
+
+/// Reports whether [signature] is a concrete definition with a Camp body, which is the only place
+/// `@noawait` and `@awaitwith` belong. An `extern`, `abstract` or interface declaration has none.
+bool semanticAsyncHasCampBody(
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticSignatureDescriptor signature)
+{
+	if (((uint)signature.flags & ((uint)SemanticCallableFlags.EXTERN
+		| (uint)SemanticCallableFlags.ABSTRACT)) != 0)
+		return false;
+	SymbolDescriptor symbol = signatureSymbolById(symbols, signature.symbol);
+	if ((uint)symbol.owner != 0 && signatureSymbolById(symbols, symbol.owner).kind == SymbolKind.INTERFACE)
+		return false;
+	SyntaxTree* tree = signatureSourceTree(inputs, signature.document);
+	if (tree == null)
+		return false;
+	SyntaxNodeDescriptor member = signatureSourceNode(tree, symbol.span, SyntaxNodeKind.MEMBER_DECLARATION);
+	return (uint)member.id != 0
+		&& ((uint)signatureDirectNode(tree, member, SyntaxNodeKind.BLOCK_METHOD_BODY, 0).id != 0
+			|| (uint)signatureDirectNode(tree, member, SyntaxNodeKind.EXPRESSION_METHOD_BODY, 0).id != 0);
+}
+
+/// Returns the class, struct, interface or newtype that [type] names, looking through qualifiers and
+/// one pointer, or none when it names anything else.
+SemanticTypeId semanticResumerTypeOf(SemanticTypeSystem* types, SemanticTypeId type)
+{
+	type = semanticUnqualifiedType(types, type);
+	if (!type.isNone() && types.getType(type).kind == SemanticTypeKind.POINTER)
+		type = semanticUnqualifiedType(types, types.getType(type).relatedType);
+	if (type.isNone())
+		return type;
+	SemanticTypeKind kind = types.getType(semanticEscapedDefinition(types, type)).kind;
+	return kind == SemanticTypeKind.CLASS || kind == SemanticTypeKind.STRUCT
+		|| kind == SemanticTypeKind.INTERFACE || kind == SemanticTypeKind.NEWTYPE
+		? type : (SemanticTypeId)0;
+}
+
+/// Returns the receiver type [signature] is called through, or none for a function with no receiver:
+/// a static method, a plain function, or a method of no type.
+SemanticTypeId semanticAsyncReceiverType(
+	SemanticTypeSystem* types,
+	SemanticSignatureDescriptor signature)
+{
+	if (signature.declarationForm == SemanticCallableDeclarationForm.TOP_LEVEL_RECEIVER)
+		return semanticResumerTypeOf(types, signature.extensionTarget);
+	if (signature.kind != SemanticCallableKind.METHOD
+		|| signature.declarationForm != SemanticCallableDeclarationForm.ORDINARY_MEMBER
+		|| ((uint)signature.flags & (uint)SemanticCallableFlags.STATIC) != 0
+		|| (uint)signature.owner == 0)
+		return (SemanticTypeId)0;
+	return semanticResumerTypeOf(types, types.findBySymbol(signature.owner));
+}
+
+/// Reports whether the parameter [parameter] of the `resumeAsync` candidate takes a continuation: an
+/// `escaped once void()` or the callable-this spelling `once void(escaped this)`.
+bool semanticResumerContinuationMatches(
+	SymbolIndexInput[] inputs,
+	SemanticTypeSystem* types,
+	SemanticSignatureDescriptor candidate,
+	SemanticParameterDescriptor parameter)
+{
+	SemanticTypeId type = semanticUnqualifiedType(types, parameter.type);
+	if (type.isNone())
+		return false;
+	bool nominal = types.getType(type).kind == SemanticTypeKind.NEWTYPE;
+	if (nominal)
+		type = semanticUnqualifiedType(types, semanticCallableCarrier(types, type));
+	SemanticTypeDescriptor callable = types.getType(type);
+	if (callable.kind != SemanticTypeKind.ONCE || callable.componentCount != 0
+		|| types.getType(callable.relatedType).kind != SemanticTypeKind.VOID)
+		return false;
+	// A callable newtype states its receiver contract in its own declaration.
+	if (nominal || parameter.lifetime.getKind() == SemanticLifetimeKind.ESCAPED)
+		return true;
+	// The callable type keeps no record of a `this` slot, so the written spelling decides.
+	SyntaxTree* tree = signatureSourceTree(inputs, candidate.document);
+	return tree != null && signatureSpanContainsText(tree, parameter.span, "escaped this");
+}
+
+/// Reports whether [candidate] is a `resumeAsync` an async definition may use: a `void` method whose
+/// only parameter is a continuation, or an async `void` method with no parameters.
+bool semanticResumeAsyncCompatible(
+	SymbolIndexInput[] inputs,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor candidate)
+{
+	if (types.getType(candidate.resultType).kind != SemanticTypeKind.VOID)
+		return false;
+	uint ordinary = 0;
+	SemanticParameterDescriptor only = default;
+	for (uint ordinal = 0; ordinal < candidate.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(candidate.id, ordinal);
+		if (parameter.kind == SemanticParameterKind.THIS)
+			continue;
+		only = parameter;
+		ordinary++;
+	}
+	if (((uint)candidate.flags & (uint)SemanticCallableFlags.ASYNC) != 0)
+		return ordinary == 0;
+	return ordinary == 1 && only.kind == SemanticParameterKind.VALUE
+		&& ((uint)only.flags & ((uint)SemanticParameterFlags.OUT | (uint)SemanticParameterFlags.THROWN)) == 0
+		&& semanticResumerContinuationMatches(inputs, types, candidate, only);
+}
+
+/// Finds the compatible `resumeAsync` methods the resumer [resumer] has, whether they are its own, a
+/// base class's or receiver functions that extend it, and returns how many there are. [first]
+/// receives the first of them.
+/// @remarks A method that overrides another counts once, as the override.
+internal uint semanticFindResumeAsync(
+	SymbolIndexInput[] inputs,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SymbolIndex* symbols,
+	SemanticTypeId resumer,
+	DocumentId from,
+	out SemanticSignatureId first)
+{
+	first = (SemanticSignatureId)0;
+	fixed SymbolId[SEMANTIC_RESUMER_CHAIN_CAPACITY] chain = default;
+	uint chainLength = 0;
+	SemanticTypeId walk = semanticEscapedDefinition(types, resumer);
+	for (uint depth = 0; depth < chain.length && !walk.isNone(); depth++)
+	{
+		chain[chainLength++] = types.getType(walk).symbol;
+		walk = types.getBaseClass(walk);
+		if (!walk.isNone())
+			walk = semanticEscapedDefinition(types, walk);
+	}
+	fixed SemanticSignatureId[SEMANTIC_RESUMER_CANDIDATE_CAPACITY] found = default;
+	fixed SemanticSignatureId[SEMANTIC_RESUMER_CANDIDATE_CAPACITY] overrides = default;
+	uint foundCount = 0;
+	for (uint index = 0; index < signatures.getSignatureCount() && foundCount < found.length; index++)
+	{
+		if (!signatures.sourceNameMatchesAt(index, "resumeAsync"))
+			continue;
+		SemanticSignatureDescriptor candidate = signatures.getSignatureAt(index);
+		if (candidate.kind != SemanticCallableKind.METHOD && candidate.kind != SemanticCallableKind.FUNCTION)
+			continue;
+		SymbolId candidateClass = semanticShadowHookClass(types, candidate);
+		bool inChain = false;
+		for (uint link = 0; link < chainLength; link++)
+			inChain = inChain || ((uint)candidateClass != 0 && chain[link] == candidateClass);
+		if (!inChain || !symbols.isVisibleFrom(candidate.symbol, from)
+			|| !semanticResumeAsyncCompatible(inputs, types, signatures, candidate))
+			continue;
+		overrides[foundCount] = candidate.overriddenMember;
+		found[foundCount++] = candidate.id;
+	}
+	uint distinct = 0;
+	for (uint index = 0; index < foundCount; index++)
+	{
+		bool overridden = false;
+		for (uint other = 0; other < foundCount; other++)
+			overridden = overridden || (other != index && overrides[other] == found[index]
+				&& !found[index].isNone());
+		if (overridden)
+			continue;
+		if (distinct == 0)
+			first = found[index];
+		distinct++;
+	}
+	return distinct;
+}
+
+/// Reports where an async declaration breaks a rule of `@noawait`, `@awaitwith`, its parameters or
+/// its resumer, and records the resumer a suspending definition selects.
+/// @remarks Each problem is recorded on its own so the declaration's other problems are reported
+/// beside it. A body that cannot suspend (`@noawait`) needs no resumer.
+internal SemanticSignatureBindResult validateSemanticAsyncDeclaration(
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor signature)
+{
+	if (((uint)signature.flags & (uint)SemanticCallableFlags.GENERATED) != 0)
+		return { OperationStatus.OK };
+	bool isAsync = ((uint)signature.flags & (uint)SemanticCallableFlags.ASYNC) != 0;
+	bool noAwait = ((uint)signature.flags & (uint)SemanticCallableFlags.NOAWAIT) != 0;
+	bool generator = ((uint)signature.flags & (uint)SemanticCallableFlags.ITERATOR) != 0;
+	SymbolDescriptor symbol = signatureSymbolById(symbols, signature.symbol);
+	bool concrete = isAsync && semanticAsyncHasCampBody(inputs, symbols, signature);
+	TextSpan noAwaitSpan = default;
+	uint awaitWithCount = 0;
+	uint awaitWithOrdinal = 0;
+	for (uint index = 0; index < signature.attributeCount; index++)
+	{
+		SemanticAttributeDescriptor attribute = signatures.getAttribute(signature.id, index);
+		if (!attribute.parameterAttribute && attribute.getName().compareTo("noawait") == 0)
+		{
+			noAwaitSpan = attribute.span;
+			SemanticSignatureDiagnosticCode misplaced = !isAsync
+				? SemanticSignatureDiagnosticCode.NOAWAIT_NOT_ASYNC
+				: concrete ? SemanticSignatureDiagnosticCode.NONE
+				: SemanticSignatureDiagnosticCode.NOAWAIT_NOT_CONCRETE;
+			if (misplaced != SemanticSignatureDiagnosticCode.NONE
+				&& signatureRecordFailure(signatures, signatureDescriptorFailure(
+					misplaced, signature, attribute.span)))
+				return signatureFirstFailure(signatures);
+		}
+		if (!attribute.parameterAttribute || attribute.getName().compareTo("awaitwith") != 0)
+			continue;
+		SemanticParameterDescriptor marked = signatures.getParameter(signature.id, attribute.parameterOrdinal);
+		SemanticSignatureDiagnosticCode problem = SemanticSignatureDiagnosticCode.NONE;
+		if (!isAsync)
+			problem = SemanticSignatureDiagnosticCode.AWAITWITH_NOT_ASYNC;
+		else if (!concrete)
+			problem = SemanticSignatureDiagnosticCode.AWAITWITH_NOT_CONCRETE;
+		else if (marked.kind != SemanticParameterKind.VALUE
+			|| ((uint)marked.flags & ((uint)SemanticParameterFlags.OUT | (uint)SemanticParameterFlags.THROWN
+				| (uint)SemanticParameterFlags.OVERLOAD)) != 0)
+			problem = SemanticSignatureDiagnosticCode.AWAITWITH_PARAMETER_KIND;
+		else if (awaitWithCount != 0)
+			problem = SemanticSignatureDiagnosticCode.AWAITWITH_MULTIPLE;
+		if (problem == SemanticSignatureDiagnosticCode.NONE)
+		{
+			awaitWithCount++;
+			awaitWithOrdinal = attribute.parameterOrdinal;
+		}
+		else if (signatureRecordFailure(signatures, signatureDescriptorFailure(
+			problem, signature, attribute.span, attribute.parameterOrdinal)))
+			return signatureFirstFailure(signatures);
+	}
+	if (!isAsync)
+		return { OperationStatus.OK };
+	for (uint ordinal = 0; ordinal < signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature.id, ordinal);
+		TextSpan span = parameter.nameSpan.length != 0 ? parameter.nameSpan : parameter.span;
+		SemanticSignatureDiagnosticCode problem = SemanticSignatureDiagnosticCode.NONE;
+		if (((uint)parameter.flags & (uint)SemanticParameterFlags.OUT) != 0)
+			problem = SemanticSignatureDiagnosticCode.ASYNC_OUT_PARAMETER;
+		else if (parameter.kind == SemanticParameterKind.WITHIN
+			&& parameter.lifetime.getKind() == SemanticLifetimeKind.UNSCOPED)
+			problem = SemanticSignatureDiagnosticCode.ASYNC_UNSCOPED_WITHIN;
+		if (problem != SemanticSignatureDiagnosticCode.NONE
+			&& signatureRecordFailure(signatures, signatureDescriptorFailure(
+				problem, signature, span, ordinal)))
+			return signatureFirstFailure(signatures);
+	}
+	// Only a definition that can suspend needs a resumer; an `async iter` has none of its own.
+	if (!concrete || noAwait || generator)
+		return { OperationStatus.OK };
+	SemanticTypeId resumer = (SemanticTypeId)0;
+	TextSpan span = symbol.nameSpan;
+	// A rejected or repeated marker is already reported; choosing a resumer would only add noise.
+	uint marked = semanticAsyncMarkedParameterCount(signatures, signature);
+	if (marked > 1 || marked != awaitWithCount)
+		return { OperationStatus.OK };
+	if (awaitWithCount == 1)
+	{
+		SemanticParameterDescriptor chosen = signatures.getParameter(signature.id, awaitWithOrdinal);
+		span = chosen.nameSpan.length != 0 ? chosen.nameSpan : chosen.span;
+		resumer = semanticResumerTypeOf(types, chosen.type);
+		if (resumer.isNone())
+			return recordAsyncResumerProblem(signatures, signature, SemanticSignatureDiagnosticCode.ASYNC_RESUMER_TYPE, span);
+	}
+	else
+	{
+		resumer = semanticAsyncReceiverType(types, signature);
+		if (resumer.isNone())
+			return recordAsyncResumerProblem(signatures, signature, SemanticSignatureDiagnosticCode.ASYNC_RESUMER_REQUIRED, span);
+	}
+	SemanticSignatureId selected = (SemanticSignatureId)0;
+	uint compatible = semanticFindResumeAsync(inputs, types, signatures, symbols, resumer,
+		signature.document, out selected);
+	if (compatible == 0)
+		return recordAsyncResumerProblem(signatures, signature,
+			SemanticSignatureDiagnosticCode.ASYNC_RESUMER_MISSING, span);
+	if (compatible > 1)
+		return recordAsyncResumerProblem(signatures, signature,
+			SemanticSignatureDiagnosticCode.ASYNC_RESUMER_AMBIGUOUS, span);
+	SemanticSignatureDescriptor stored = signatures.getSignature(signature.id);
+	stored.asyncResumerParameter = awaitWithCount == 1 ? awaitWithOrdinal + 1 : 0;
+	stored.asyncResumeMember = selected;
+	signatures.updateSignature(stored);
+	return { OperationStatus.OK };
+}
+
+/// Counts the parameters of [signature] written `@awaitwith`, including ones the declaration rules reject.
+uint semanticAsyncMarkedParameterCount(
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor signature)
+{
+	uint count = 0;
+	for (uint ordinal = 0; ordinal < signature.parameterCount; ordinal++)
+		if (semanticParameterIsAwaitWith(signatures, signature, ordinal))
+			count++;
+	return count;
+}
+
+/// Records a resumer problem of [signature] at [span] and returns the first retained failure.
+SemanticSignatureBindResult recordAsyncResumerProblem(
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor signature,
+	SemanticSignatureDiagnosticCode code,
+	TextSpan span)
+{
+	if (signatureRecordFailure(signatures, signatureDescriptorFailure(code, signature, span)))
+		return signatureFirstFailure(signatures);
+	return { OperationStatus.OK };
+}
