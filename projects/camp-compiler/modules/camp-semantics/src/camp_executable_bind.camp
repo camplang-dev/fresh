@@ -84,6 +84,10 @@ struct SemanticExecutableBindState
 	/// The hidden local that becomes 1 once the completion has been handed on, which stops the body's own
 	/// completion from calling it a second time.
 	SemanticExecutableLocalId asyncForwarded;
+	/// While the callable of a `postpone` is bound: the call it runs. Its receiver and the arguments
+	/// written in it are read from the context, and the slots it leaves out are the callable's own
+	/// parameters.
+	SyntaxId postponedCall;
 }
 
 /// The part of a `struct iter` generator an executable body is bound as.
@@ -200,6 +204,8 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 	// A generator's `next`, `destroy` and adapter are answered for by the generator's own analysis.
 	state.analysisBody = lambda ? requested.getLambdaOwner() : source;
 	state.generatorSource = generatorSource;
+	if (lambda && semanticNodeIsPostpone(tree, bodyNode))
+		state.postponedCall = semanticPostponedCall(tree, bodyNode).id;
 	// An async function whose awaits all forward its completion needs no frame: it runs as an ordinary
 	// function, and its frame members have nothing to do.
 	bool prunedFrame = false;
@@ -509,9 +515,11 @@ SyntaxNodeDescriptor semanticExecutableFindLambdaNode(
 	for (uint index = first; index < end; index++)
 	{
 		SyntaxNodeDescriptor node = default;
-		if (state.tree.getNodeKindAt(index) == SyntaxNodeKind.LAMBDA_EXPRESSION
+		SyntaxNodeKind kind = state.tree.getNodeKindAt(index);
+		if ((kind == SyntaxNodeKind.LAMBDA_EXPRESSION || kind == SyntaxNodeKind.UNARY_EXPRESSION)
 			&& state.tree.getNode(index, out node) && node.span.start == lambda.span.start
-			&& node.span.length == lambda.span.length)
+			&& node.span.length == lambda.span.length
+			&& (kind == SyntaxNodeKind.LAMBDA_EXPRESSION || semanticNodeIsPostpone(state.tree, node)))
 			return node;
 	}
 	return default;
@@ -528,7 +536,8 @@ SyntaxNodeDescriptor semanticExecutableLambdaContextExpression(
 {
 	isDefault = false;
 	SyntaxNodeDescriptor none = default;
-	for (uint child = 0; child < lambdaNode.childCount; child++)
+	// The operand of a `postpone` is the call it runs, never a context.
+	for (uint child = 0; child < lambdaNode.childCount && !semanticNodeIsPostpone(state.tree, lambdaNode); child++)
 	{
 		SyntaxChildDescriptor entry = default;
 		if (!state.tree.getChild(lambdaNode.id, child, out entry) || entry.kind != SyntaxChildKind.NODE)
@@ -833,7 +842,8 @@ void semanticExecutableLowerBlockFrom(
 	SemanticExecutableBlockId block,
 	uint first)
 {
-	if (syntax.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY || syntax.kind == SyntaxNodeKind.LAMBDA_BODY)
+	if (syntax.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY || syntax.kind == SyntaxNodeKind.LAMBDA_BODY
+		|| (syntax.kind == SyntaxNodeKind.UNARY_EXPRESSION && state.postponedCall != (SyntaxId)0))
 	{
 		// An `await` in the expression suspends the body in this block, ahead of the return.
 		state.statementBlock = block;
@@ -3095,6 +3105,8 @@ SemanticExecutableValueId semanticExecutableLowerExpression(
 		return semanticExecutableLowerLiteral(state, expression, result);
 	if (expression.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
 		return semanticExecutableLowerLambda(state, result, expression);
+	if (expression.kind == SyntaxNodeKind.UNARY_EXPRESSION && semanticNodeIsPostpone(state.tree, expression))
+		return semanticExecutableLowerPostpone(state, result, expression);
 	if (expression.kind == SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION)
 		return semanticExecutableLowerInterpolation(state, result, expression, contextType,
 			withinContext);
@@ -7397,6 +7409,15 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 		if (completionSlot != uint.MAX && argumentCount <= completionSlot)
 			argumentCount = completionSlot + 1;
 	}
+	// The callable of a `postpone` passes every slot of the call: the written ones come from its
+	// context, and the rest are its own parameters.
+	bool postponedThunk = state.postponedCall == expression.id && !result.getSelectedSignature().isNone();
+	uint postponedFirstOpen = uint.MAX;
+	if (postponedThunk)
+	{
+		postponedFirstOpen = sourceArgumentCount;
+		argumentCount = semanticPostponedSlotCount(state, result.getSelectedSignature());
+	}
 	argumentCount += semanticExecutableTrailingDefaultCount(state,
 		result.getSelectedSignature(), argumentCount);
 	uint withinOrdinal = uint.MAX;
@@ -7454,8 +7475,8 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 	SemanticExecutableValueId receiver = (SemanticExecutableValueId)0;
 	if (operandCount == 1)
 	{
-		receiver = semanticExecutableLowerExpression(state,
-			bodyFirstDirectNode(state.tree, expression));
+		receiver = postponedThunk ? semanticPostponedCaptureLoad(state, 0, expression)
+			: semanticExecutableLowerExpression(state, bodyFirstDirectNode(state.tree, expression));
 		receiver = semanticExecutableConvertReceiver(state, result, receiver);
 		if (receiver.isNone()) return (SemanticExecutableValueId)0;
 		semanticExecutableAppendOperand(state, { id, receiver });
@@ -7560,6 +7581,8 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 				&& semanticExecutableIsDiscardName(state, syntax)
 				? semanticExecutableLoadWithinLocal(state,
 					semanticExecutableAppendConstructionTemporary(state, context, syntax), syntax)
+				: postponedThunk
+				? semanticPostponedCaptureLoad(state, operandCount + ordinal, syntax)
 				: semanticExecutableLowerExpression(state, syntax, context);
 		if (semanticExecutableIsFromEnd(state.tree, syntax)
 			&& semanticExecutableSignatureHasParameterFlag(state, result.getSelectedSignature(),
@@ -7667,6 +7690,8 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 		}
 		SemanticExecutableValueId argument = ordinal == completionSlot
 			? state.awaitCompletion
+			: ordinal >= postponedFirstOpen
+			? semanticPostponedOpenLoad(state, ordinal - postponedFirstOpen, call)
 			: forwardOmitted
 			? semanticExecutableLoadWithinLocal(state, forwardSlot, call)
 			: semanticExecutableAppendDefaultArgument(
@@ -7980,7 +8005,7 @@ SemanticExecutableLocalId semanticExecutableFindReceiver(SemanticExecutableBindS
 	return (SemanticExecutableLocalId)0;
 }
 
-bool semanticExecutableSignatureHasThis(
+internal bool semanticExecutableSignatureHasThis(
 	SemanticSignatureSet* signatures,
 	SemanticSignatureId signature)
 {
@@ -10517,4 +10542,135 @@ void semanticAsyncLowerAwaitError(
 		SemanticExecutableStatementKind.EXPRESSION, block, (SemanticExecutableBlockId)0,
 		(SemanticExecutableBlockId)0, store, (SemanticExecutableLocalId)0, state.signature.symbol,
 		(SymbolId)0, awaited.id, { state.document, awaited.span }));
+}
+
+/// Counts the value slots of the call of [signature], which the callable of a `postpone` passes in full.
+uint semanticPostponedSlotCount(SemanticExecutableBindState* state, SemanticSignatureId signature)
+{
+	uint count = 0;
+	SemanticSignatureDescriptor called = state.signatures.getSignature(signature);
+	for (uint index = 0; index < called.getParameterCount(); index++)
+		if (state.signatures.getParameter(signature, index).getKind() == SemanticParameterKind.VALUE)
+			count++;
+	return count;
+}
+
+/// Reads the [ordinal]th capture of the callable of a `postpone` from its context: the receiver when
+/// the call has one, then the arguments the call writes.
+SemanticExecutableValueId semanticPostponedCaptureLoad(
+	SemanticExecutableBindState* state,
+	uint ordinal,
+	SyntaxNodeDescriptor at)
+{
+	for (uint index = 0; index < state.executable.getLocalCount(); index++)
+	{
+		SemanticExecutableLocalDescriptor local = state.executable.getLocal(index);
+		if (local.getCapture() == ordinal + 1 && !local.isCaptureAllocator()
+			&& local.getCaptureEvidence() == SemanticParameterKind.VALUE)
+			return semanticExecutableLoadWithinLocal(state, local.getId(), at);
+	}
+	state.failed = true;
+	return (SemanticExecutableValueId)0;
+}
+
+/// Reads the [ordinal]th slot that the postponed call leaves open, which is a parameter of its callable.
+SemanticExecutableValueId semanticPostponedOpenLoad(
+	SemanticExecutableBindState* state,
+	uint ordinal,
+	SyntaxNodeDescriptor at)
+{
+	fixed char[16] name = default;
+	uint length = 0;
+	postponeSlotName(name[..], &length, "__open", ordinal);
+	SemanticExecutableLocalId local = semanticExecutableFindNamedLocal(state, name[..length],
+		at.span.start);
+	if (local.isNone())
+	{
+		state.failed = true;
+		return (SemanticExecutableValueId)0;
+	}
+	return semanticExecutableLoadWithinLocal(state, local, at);
+}
+
+/// Lowers the `postpone` expression [expression]: the receiver and the arguments its call writes are
+/// evaluated here, in order, into the context of the owning `once` callable that runs the call.
+SemanticExecutableValueId semanticExecutableLowerPostpone(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor result,
+	SyntaxNodeDescriptor expression)
+{
+	SemanticSignatureId thunk = state.signatures.findLambda(state.document, expression.span);
+	SyntaxNodeDescriptor call = semanticPostponedCall(state.tree, expression);
+	if (thunk.isNone() || call.id == (SyntaxId)0)
+	{
+		setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.UNSUPPORTED);
+		return semanticExecutableAppendValue(state, result);
+	}
+	SemanticSignatureDescriptor descriptor = state.signatures.getSignature(thunk);
+	setSemanticExecutableValueType(&result, descriptor.getLambdaTarget());
+	setSemanticExecutableValueReferencedSymbol(&result, descriptor.getSymbol());
+	setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.LAMBDA);
+	setSemanticExecutableValueStorageIntent(&result, SemanticExecutableStorageIntent.READ);
+	semanticExecutableSelectSignature(state, &result, thunk);
+	uint captured = state.analysis.countLambdaCaptures(thunk);
+	SemanticLambdaInfoRecord info = default;
+	state.analysis.findLambdaInfo(thunk, out info);
+	bool held = info.heldEscaped && semanticExecutableLambdaHasContext(state, descriptor, info);
+	if (captured > SEMANTIC_LAMBDA_CAPTURE_CAPACITY)
+	{
+		state.failed = true;
+		return (SemanticExecutableValueId)0;
+	}
+	// The call as the owning body bound it: its selected callee gives the type of each slot.
+	SemanticBoundExpressionDescriptor bound = semanticExecutableBound(state, call.id);
+	SemanticSignatureId callee = bound.getSelectedSignature();
+	SemanticExecutableValueDescriptor callResult = makeSemanticExecutableValue(bound.type,
+		state.signature.symbol, bound.referencedSymbol, call.id, { state.document, call.span });
+	semanticExecutableSelectSignature(state, &callResult, callee);
+	fixed SemanticExecutableValueId[SEMANTIC_LAMBDA_CAPTURE_CAPACITY] sources = default;
+	uint count = 0;
+	SemanticExecutableValueId receiver = (SemanticExecutableValueId)0;
+	SemanticLambdaCaptureRecord capture = default;
+	if (semanticExecutableSignatureHasThis(state.signatures, callee))
+	{
+		receiver = semanticExecutableLowerExpression(state, bodyFirstDirectNode(state.tree, call));
+		receiver = semanticExecutableConvertReceiver(state, callResult, receiver);
+		if (!receiver.isNone() && state.analysis.findLambdaCapture(thunk, count, out capture))
+			receiver = semanticExecutableConvertValue(state, receiver, capture.type);
+		if (receiver.isNone())
+			return semanticExecutableAppendValue(state, result);
+		sources[count++] = receiver;
+	}
+	uint written = semanticPostponedArgumentCount(state.tree, call);
+	for (uint ordinal = 0; ordinal < written && count < captured; ordinal++)
+	{
+		SyntaxNodeDescriptor syntax = semanticExecutableFirstExpression(state.tree,
+			semanticPostponedArgument(state.tree, call, ordinal));
+		uint parameterOrdinal = semanticExecutableValueParameterOrdinal(state, callee, ordinal);
+		SemanticTypeId context = parameterOrdinal == uint.MAX ? (SemanticTypeId)0
+			: semanticExecutableCallParameterType(state, callResult, receiver, parameterOrdinal);
+		SemanticExecutableValueId argument = semanticExecutableLowerExpression(state, syntax, context);
+		if (!argument.isNone() && !context.isNone())
+			argument = semanticExecutableConvertValue(state, argument, context);
+		if (argument.isNone())
+		{
+			setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.UNSUPPORTED);
+			return semanticExecutableAppendValue(state, result);
+		}
+		sources[count++] = argument;
+	}
+	SemanticExecutableValueId allocator = (SemanticExecutableValueId)0;
+	if (held)
+		allocator = semanticExecutableLowerLambdaAllocator(state, descriptor, expression);
+	setSemanticExecutableValueOperands(&result, state.executable.getOperandCount(), count);
+	setSemanticExecutableValueArguments(&result, state.executable.getArgumentCount(), 0);
+	if (held)
+	{
+		setSemanticExecutableValueStorageDuration(&result, SemanticExecutableStorageDuration.HEAP);
+		setSemanticExecutableValueWithinContext(&result, allocator);
+	}
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
+	for (uint ordinal = 0; ordinal < count; ordinal++)
+		semanticExecutableAppendOperand(state, { id, sources[ordinal] });
+	return id;
 }
