@@ -1074,6 +1074,7 @@ Sources: [S08] — every normative section; [S07] — Async Callable Values; [S0
 - [ ] **22-1-29-postponeAwaitwithArgument** (O; DEFERRED) — An awaitwith-marked parameter remains an ordinary captured argument in the postponed call.
 - [ ] **22-1-30-postponeUnsupportedNamedForm** (E; DEFERRED) — The explicitly unsupported named-argument form is diagnosed rather than silently reordered.
 - [x] **22-1-31-asyncCallRequiresCompletion** (E, PASSING) — Reject an async call that neither awaits nor passes its completion callback as the final argument: a free function and a method, void and valued, also when the result initializes a local, while accepting the same calls with a lambda completion. Same lines as the bootstrap. Incomplete: the callable-value case waits for the async callable surface (async plan stage 9).
+- [x] **22-1-44-asyncUnscopedWithinRejected** (E, PASSING) — Reject an async declaration that retains an unscoped `within` allocator across suspension, in a free function, one that returns a value and a method, while accepting an escaped allocator, one with no written lifetime and the bare `within` form. Same lines as the bootstrap.
 
 ### 22-2. Syntax-only coverage
 
