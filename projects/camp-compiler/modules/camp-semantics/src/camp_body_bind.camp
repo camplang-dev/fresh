@@ -472,8 +472,14 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 		}
 		else if (node.kind == SyntaxNodeKind.UNARY_EXPRESSION
 			&& bodyNodeHasToken(state.tree, node, "await"))
+		{
 			// A bare expression body has the span of its lambda body, so it counts as inside it.
-			validateSemanticAwaitSite(state, node.span, bodyLambdaFrameOfExpression(state, node.span));
+			if (validateSemanticAwaitSite(state, node.span, bodyLambdaFrameOfExpression(state, node.span)))
+			{
+				state.record.summary.awaitSiteCount++;
+				validateSemanticAwaitOperand(state, node, expressionLastChildExpression(state.tree, node));
+			}
+		}
 		else if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT)
 			validateSemanticKeyword(state, node);
 	}
@@ -1516,7 +1522,7 @@ void inferSemanticOutAutoLocal(SemanticBodyBindState* state, SyntaxNodeDescripto
 	// `catch auto name` takes the type of the callee's error slot.
 	if (catching)
 	{
-		SemanticParameterDescriptor errorSlot = bodyFirstThrownParameter(state.signatures, selected);
+		SemanticParameterDescriptor errorSlot = bodyCallErrorSlot(state, call, selected);
 		if (!errorSlot.type.isNone())
 			for (uint localIndex = 0; localIndex < state.localCount; localIndex++)
 				if (state.locals[localIndex].declarationSpan.start == node.span.start
@@ -1746,9 +1752,11 @@ void bindSemanticLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor declar
 			}
 		}
 		// A void value gives `auto` nothing to take; the local keeps the type so that its uses
-		// are reported as they are for any void value. `postpone` and `await` are not modeled yet,
-		// and their operand's type is not the type of the expression.
-		if (local.type == state.types.getVoid() && initializer.kind != SyntaxNodeKind.UNARY_EXPRESSION
+		// are reported as they are for any void value. `postpone` is not modeled yet, and its
+		// operand's type is not the type of the expression.
+		if (local.type == state.types.getVoid()
+			&& (initializer.kind != SyntaxNodeKind.UNARY_EXPRESSION
+				|| bodyNodeHasToken(state.tree, initializer, "await"))
 			&& bodyNodeHasToken(state.tree, target, "auto"))
 			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AUTO_TYPE_NOT_INFERRED,
 				bodyLastCallSpan(state.tree, initializer));
@@ -3749,6 +3757,18 @@ void validateSemanticSelectedCall(
 	// A boundary range supplies a start and a count; whether the callee accepts one is checked
 	// with the arguments.
 	supplied += bodyCallRangeArgumentCount(state.tree, writtenArguments);
+	// An awaited call supplies its final completion callback, whose shape `await` must be able to fill.
+	if (semanticCallIsAwaited(state.tree, call) && bodyAwaitSiteIsValid(state, call))
+	{
+		SemanticAwaitableShape awaitable = semanticAwaitableShape(state.types, state.signatures, selected);
+		if (awaitable.problem != SemanticAwaitableProblem.NONE)
+		{
+			reportBodyDiagnostic(state, semanticAwaitableDiagnostic(awaitable.problem),
+				state.tree.getParent(call.id).span);
+			return;
+		}
+		supplied++;
+	}
 	uint required = 0;
 	uint accepted = 0;
 	for (uint ordinal = 0; ordinal < selected.parameterCount; ordinal++)
@@ -3791,8 +3811,7 @@ void validateSemanticSelectedCall(
 	else
 		validateSemanticCallArguments(state, selected, postfix, flattenedIdentity, call,
 			skippedLeading);
-	SemanticParameterDescriptor error = bodyFirstThrownParameter(
-		state.signatures, selected);
+	SemanticParameterDescriptor error = bodyCallErrorSlot(state, call, selected);
 	if (error.owner.isNone() || bodyCallHasCatchArgument(state.tree, postfix)
 		|| bodyTryHandlesError(state, call, error.type, true)
 		|| bodySignatureHandlesThrown(state, error.type, call.span))
@@ -4272,7 +4291,7 @@ void validateSemanticCallArguments(
 		if (bodyArgumentIsCatch(state.tree, child.node))
 		{
 			// A `catch` target receives the error slot's value as an `out` target does.
-			SemanticParameterDescriptor error = bodyFirstThrownParameter(state.signatures, selected);
+			SemanticParameterDescriptor error = bodyCallErrorSlot(state, call, selected);
 			SyntaxNodeDescriptor target = bodyFirstExpressionDescendant(state.tree, child.node);
 			if (!generic && !error.owner.isNone() && target.id != (SyntaxId)0)
 				validateSemanticCatchTarget(state, target, error.type);
@@ -4718,6 +4737,29 @@ uint bodyCallValueArgumentCount(
 	return count;
 }
 
+/// Returns the error slot of the call [call] of [selected]: the error its completion delivers when the
+/// call is awaited and its callee has one, else the callee's own `thrown` parameter. The slot is
+/// the one a `catch` argument receives and the one an unhandled error is reported for.
+SemanticParameterDescriptor bodyCallErrorSlot(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor call,
+	SemanticSignatureDescriptor selected)
+{
+	if (semanticCallIsAwaited(state.tree, call))
+	{
+		SemanticAwaitableShape awaitable = semanticAwaitableShape(state.types, state.signatures, selected);
+		if (awaitable.problem == SemanticAwaitableProblem.NONE && !awaitable.thrownType.isNone())
+		{
+			SemanticParameterDescriptor slot = default;
+			slot.owner = selected.id;
+			slot.type = awaitable.thrownType;
+			slot.span = selected.span;
+			return slot;
+		}
+	}
+	return bodyFirstThrownParameter(state.signatures, selected);
+}
+
 SemanticParameterDescriptor bodyFirstThrownParameter(
 	SemanticSignatureSet* signatures,
 	SemanticSignatureDescriptor signature)
@@ -4874,9 +4916,29 @@ bool bodyCallIsAwaited(SemanticBodyBindState* state, SyntaxNodeDescriptor call)
 		&& bodyKeywordEquals(state.tree, parent, "await");
 }
 
+/// Reports an `await` whose operand [operand] is not a call.
+void validateSemanticAwaitOperand(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor awaited,
+	SyntaxNodeDescriptor operand)
+{
+	SyntaxNodeDescriptor inner = expressionStripParentheses(state.tree, operand);
+	if (inner.id == (SyntaxId)0
+		|| (inner.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+			&& bodyDirectNode(state.tree, inner, SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0))
+		return;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AWAIT_NOT_CALL, awaited.span);
+}
+
+/// Reports whether the `await` whose operand is [call] sits where an `await` is allowed: directly in the
+/// body of an async definition that can suspend.
+bool bodyAwaitSiteIsValid(SemanticBodyBindState* state, SyntaxNodeDescriptor call) =>
+	state.record.summary.asyncBody && bodyLambdaFrameAt(state, call.span) == 0
+	&& ((uint)state.signature.flags & (uint)SemanticCallableFlags.NOAWAIT) == 0;
+
 /// Reports an `await` written outside an async body, inside a lambda, or in a `@noawait` definition.
 /// [lambdaFrame] is nonzero when the site is inside a lambda.
-void validateSemanticAwaitSite(
+bool validateSemanticAwaitSite(
 	SemanticBodyBindState* state,
 	TextSpan span,
 	uint lambdaFrame)
@@ -4885,6 +4947,9 @@ void validateSemanticAwaitSite(
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_AWAIT, span);
 	else if (((uint)state.signature.flags & (uint)SemanticCallableFlags.NOAWAIT) != 0)
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NOAWAIT_AWAIT, span);
+	else
+		return true;
+	return false;
 }
 
 void validateSemanticKeyword(
@@ -4899,7 +4964,13 @@ void validateSemanticKeyword(
 	if (bodyTextEquals(text, "foreach"))
 		validateSemanticForeachSource(state, statement);
 	if (bodyTextEquals(text, "await"))
-		validateSemanticAwaitSite(state, statement.span, lambdaFrame);
+	{
+		if (validateSemanticAwaitSite(state, statement.span, lambdaFrame))
+		{
+			state.record.summary.awaitSiteCount++;
+			validateSemanticAwaitOperand(state, statement, bodyFirstExpressionDescendant(state.tree, statement));
+		}
+	}
 	if (bodyTextEquals(text, "yield") && (!state.record.summary.iteratorBody || lambdaFrame != 0))
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_YIELD, statement.span);
 	if (bodyTextEquals(text, "delete") && bodyNodeHasToken(state.tree, statement, "delegate")
