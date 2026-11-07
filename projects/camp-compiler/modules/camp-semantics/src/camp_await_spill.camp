@@ -1,0 +1,341 @@
+namespace Camp;
+
+// An `await` may sit anywhere in an expression of an async body. Lowering keeps the order the language gives
+// the expression by storing, in the frame, every value that is computed before a later `await` of the same
+// expression, and by turning the operators that evaluate an operand only on some paths (`&&`, `||`, `?:`)
+// into branches that hold the `await` on the path that evaluates it. This file decides, from syntax alone,
+// which frame fields that takes. Declaration expansion seeds them before bodies are bound, and lowering
+// finds each by its span: an operand is stored in the field at its own span, and the result of a branching
+// operator in the field at the span of its operator token.
+
+/// Reports whether the kind [kind] is an expression whose value an operand position can hold.
+bool semanticAsyncSpillExpressionKind(SyntaxNodeKind kind) =>
+	kind == SyntaxNodeKind.BINARY_EXPRESSION || kind == SyntaxNodeKind.UNARY_EXPRESSION
+	|| kind == SyntaxNodeKind.POSTFIX_EXPRESSION || kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION
+	|| kind == SyntaxNodeKind.CAST_EXPRESSION || kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION
+	|| kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION || kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION
+	|| kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION || kind == SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION;
+
+/// Reports whether [node] lies inside a lambda, whose body is a function of its own.
+internal bool semanticAsyncNodeInLambda(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(node.id);
+	while (parent.id != (SyntaxId)0)
+	{
+		if (parent.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+			return true;
+		parent = tree.getParent(parent.id);
+	}
+	return false;
+}
+
+/// Reports whether [node] holds an `await` that suspends the function it is written in: one not inside a
+/// lambda of [node].
+internal bool semanticAsyncHasAwait(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	uint first = 0;
+	uint end = 0;
+	tree.nodeIndexWindow(node.span, out first, out end);
+	for (uint index = first; index < end; index++)
+	{
+		SyntaxNodeDescriptor inner = default;
+		if (!tree.getNode(index, out inner) || !semanticNodeIsAwait(tree, inner)
+			|| !bodySpanContains(node.span, inner.span))
+			continue;
+		SyntaxNodeDescriptor parent = tree.getParent(inner.id);
+		bool inLambda = false;
+		while (parent.id != (SyntaxId)0 && parent.id != node.id)
+		{
+			if (parent.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+				inLambda = true;
+			parent = tree.getParent(parent.id);
+		}
+		if (!inLambda && node.kind != SyntaxNodeKind.LAMBDA_EXPRESSION)
+			return true;
+	}
+	return false;
+}
+
+/// Returns the node whose evaluation one expression belongs to: the statement that holds it, the clause of a
+/// `for`, `while`, `if` or `switch` header, or an expression body. None when it is not in a statement.
+internal SyntaxNodeDescriptor semanticAsyncSpillRoot(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(node.id);
+	while (parent.id != (SyntaxId)0)
+	{
+		if (parent.kind == SyntaxNodeKind.EXPRESSION_STATEMENT || parent.kind == SyntaxNodeKind.DECLARATION_STATEMENT
+			|| parent.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY || parent.kind == SyntaxNodeKind.CONDITION_CLAUSE
+			|| parent.kind == SyntaxNodeKind.CLAUSE_CONDITION || parent.kind == SyntaxNodeKind.ITERATION_CONDITION)
+			return parent;
+		if (parent.kind == SyntaxNodeKind.KEYWORD_STATEMENT
+			&& (bodyKeywordEquals(tree, parent, "return") || bodyKeywordEquals(tree, parent, "throw")
+				|| bodyKeywordEquals(tree, parent, "await")))
+			return parent;
+		if (parent.kind == SyntaxNodeKind.BLOCK_STATEMENT || parent.kind == SyntaxNodeKind.BLOCK_METHOD_BODY
+			|| parent.kind == SyntaxNodeKind.LAMBDA_EXPRESSION || parent.kind == SyntaxNodeKind.KEYWORD_STATEMENT)
+			return default;
+		parent = tree.getParent(parent.id);
+	}
+	return default;
+}
+
+/// Reports whether an `await` is written within [scope] from the end of [node] to [scopeEnd].
+bool semanticAsyncAwaitFollows(SyntaxTree* tree, SyntaxNodeDescriptor scope, SyntaxNodeDescriptor node, uint scopeEnd)
+{
+	uint first = 0;
+	uint end = 0;
+	tree.nodeIndexWindow(scope.span, out first, out end);
+	uint nodeEnd = node.span.start + node.span.length;
+	for (uint index = first; index < end; index++)
+	{
+		SyntaxNodeDescriptor inner = default;
+		if (!tree.getNode(index, out inner) || !semanticNodeIsAwait(tree, inner)
+			|| !bodySpanContains(scope.span, inner.span) || inner.span.start < nodeEnd || inner.span.start >= scopeEnd
+			|| semanticAsyncNodeInLambda(tree, inner))
+			continue;
+		return true;
+	}
+	return false;
+}
+
+/// Returns the end of the operands that the innermost `&&` or `||` of the binary expression [expression] evaluates only
+/// when its left side lets it and that include operand [operand], or zero when [operand] is evaluated every time.
+uint semanticAsyncRegionEnd(SyntaxTree* tree, SyntaxNodeDescriptor expression, uint operand)
+{
+	uint partCount = 0;
+	while (semanticExecutableBinaryPart(tree, expression, partCount).id != (SyntaxId)0)
+		partCount++;
+	uint regionEnd = 0;
+	for (uint partOrdinal = 0; partOrdinal < partCount && partOrdinal < operand; partOrdinal++)
+	{
+		SyntaxNodeDescriptor part = semanticExecutableBinaryPart(tree, expression, partOrdinal);
+		SemanticExecutableOperator operation = semanticExecutableOperator(tree, part);
+		if (operation != SemanticExecutableOperator.LOGICAL_AND && operation != SemanticExecutableOperator.LOGICAL_OR)
+			continue;
+		uint precedence = semanticExecutableOperatorPrecedence(operation);
+		uint last = partOrdinal;
+		while (last + 1 < partCount)
+		{
+			SyntaxNodeDescriptor next = semanticExecutableBinaryPart(tree, expression, last + 1);
+			if (semanticExecutableOperatorPrecedence(semanticExecutableOperator(tree, next)) <= precedence)
+				break;
+			last++;
+		}
+		if (operand > last + 1)
+			continue;
+		SyntaxNodeDescriptor closing = semanticExecutableOperationOperand(tree, expression, last + 1);
+		regionEnd = closing.span.start + closing.span.length;
+	}
+	return regionEnd;
+}
+
+/// Returns the end of the part of an expression in which an `await` can come between the evaluation of the operand
+/// [node] and the use of its value: the end of the `await` it is an operand of, of the arm of a conditional or the
+/// operands of a short-circuit operator it belongs to, or else of the statement [root].
+uint semanticAsyncOperandScopeEnd(SyntaxTree* tree, SyntaxNodeDescriptor node, SyntaxNodeDescriptor root)
+{
+	SyntaxNodeDescriptor child = node;
+	SyntaxNodeDescriptor parent = tree.getParent(child.id);
+	while (parent.id != (SyntaxId)0 && parent.id != root.id)
+	{
+		if (semanticNodeIsAwait(tree, parent))
+			return parent.span.start + parent.span.length;
+		if (parent.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+		{
+			SyntaxNodeDescriptor thenArm = semanticAsyncConditionalArm(tree, parent, 1);
+			SyntaxNodeDescriptor elseArm = semanticAsyncConditionalArm(tree, parent, 2);
+			if (child.id == thenArm.id || child.id == elseArm.id)
+				return child.span.start + child.span.length;
+		}
+		if (parent.kind == SyntaxNodeKind.BINARY_EXPRESSION)
+		{
+			uint operand = 0;
+			if (child.kind == SyntaxNodeKind.BINARY_EXPRESSION_PART)
+			{
+				uint ordinal = 0;
+				while (semanticExecutableBinaryPart(tree, parent, ordinal).id != (SyntaxId)0
+					&& semanticExecutableBinaryPart(tree, parent, ordinal).id != child.id)
+					ordinal++;
+				operand = ordinal + 1;
+			}
+			uint regionEnd = semanticAsyncRegionEnd(tree, parent, operand);
+			if (regionEnd != 0)
+				return regionEnd;
+		}
+		child = parent;
+		parent = tree.getParent(child.id);
+	}
+	return root.span.start + root.span.length;
+}
+
+/// Reports whether the prefix operator of the unary expression [unary] computes a value from its operand.
+bool semanticAsyncValuePrefix(SyntaxTree* tree, SyntaxNodeDescriptor unary)
+{
+	SyntaxNodeDescriptor prefix = bodyDirectNode(tree, unary, SyntaxNodeKind.UNARY_PREFIX, 0);
+	if (prefix.id == (SyntaxId)0)
+		return false;
+	return bodyNodeHasToken(tree, prefix, "-") || bodyNodeHasToken(tree, prefix, "+")
+		|| bodyNodeHasToken(tree, prefix, "!") || bodyNodeHasToken(tree, prefix, "~");
+}
+
+/// Reports whether [node] is an operand whose value is used after the expression has evaluated more
+/// operands: a binary operand, a call or construction argument that is passed by value, an index, the
+/// operand of a cast or of a value-computing prefix operator.
+bool semanticAsyncOperandPosition(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(node.id);
+	if (parent.kind == SyntaxNodeKind.BINARY_EXPRESSION || parent.kind == SyntaxNodeKind.BINARY_EXPRESSION_PART
+		|| parent.kind == SyntaxNodeKind.CAST_EXPRESSION || parent.kind == SyntaxNodeKind.INDEX_POSTFIX)
+		return true;
+	if (parent.kind == SyntaxNodeKind.ARGUMENT)
+		return !bodyNodeHasToken(tree, parent, "out") && !bodyNodeHasToken(tree, parent, "catch")
+			&& bodyDirectNode(tree, parent, SyntaxNodeKind.DECLARATION_TARGET, 0).id == (SyntaxId)0;
+	if (parent.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+		return semanticAsyncValuePrefix(tree, parent);
+	return semanticAsyncReceiverPosition(tree, parent, node);
+}
+
+/// Reports whether [node] is the receiver of a method call whose value is computed by an expression of its own, as
+/// `make().add(await f())` computes it: the receiver is evaluated before the arguments of the call.
+bool semanticAsyncReceiverPosition(SyntaxTree* tree, SyntaxNodeDescriptor parent, SyntaxNodeDescriptor node)
+{
+	if (parent.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| (node.kind != SyntaxNodeKind.POSTFIX_EXPRESSION && node.kind != SyntaxNodeKind.CONSTRUCTION_EXPRESSION
+			&& node.kind != SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		|| bodyFirstDirectNode(tree, parent).id != node.id)
+		return false;
+	return bodyDirectNode(tree, parent, SyntaxNodeKind.MEMBER_POSTFIX, 0).id != (SyntaxId)0
+		&& bodyDirectNode(tree, parent, SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0;
+}
+
+/// Reports whether the value of the operand [node] must be kept in the frame when it is computed: it is
+/// an operand, and an `await` that its value must outlive is written after it in the same expression.
+internal bool semanticAsyncOperandNeedsSpill(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	if (!semanticAsyncSpillExpressionKind(node.kind) || !semanticAsyncOperandPosition(tree, node)
+		|| semanticAsyncNodeInLambda(tree, node) || semanticAsyncHasAwait(tree, node))
+		return false;
+	SyntaxNodeDescriptor root = semanticAsyncSpillRoot(tree, node);
+	if (root.id == (SyntaxId)0)
+		return false;
+	return semanticAsyncAwaitFollows(tree, root, node, semanticAsyncOperandScopeEnd(tree, node, root));
+}
+
+/// Reports whether the operands of the binary expression [expression] that the part [partOrdinal] applies
+/// its operator to on the right hold an `await`. They are the operands up to the next operator that does
+/// not bind tighter.
+internal bool semanticAsyncRightOperandsAwait(SyntaxTree* tree, SyntaxNodeDescriptor expression, uint partOrdinal)
+{
+	uint partCount = 0;
+	while (semanticExecutableBinaryPart(tree, expression, partCount).id != (SyntaxId)0)
+		partCount++;
+	if (partOrdinal >= partCount)
+		return false;
+	SyntaxNodeDescriptor part = semanticExecutableBinaryPart(tree, expression, partOrdinal);
+	uint precedence = semanticExecutableOperatorPrecedence(semanticExecutableOperator(tree, part));
+	uint last = partOrdinal;
+	while (last + 1 < partCount)
+	{
+		SyntaxNodeDescriptor next = semanticExecutableBinaryPart(tree, expression, last + 1);
+		if (semanticExecutableOperatorPrecedence(semanticExecutableOperator(tree, next)) <= precedence)
+			break;
+		last++;
+	}
+	for (uint operand = partOrdinal + 1; operand <= last + 1; operand++)
+	{
+		SyntaxNodeDescriptor node = semanticExecutableOperationOperand(tree, expression, operand);
+		if (node.id != (SyntaxId)0 && semanticAsyncHasAwait(tree, node))
+			return true;
+	}
+	return false;
+}
+
+/// Returns the span of the operator token of the binary part [part].
+internal TextSpan semanticAsyncOperatorSpan(SyntaxTree* tree, SyntaxNodeDescriptor part)
+{
+	SyntaxNodeDescriptor operatorNode = bodyDirectNode(tree, part, SyntaxNodeKind.BINARY_OPERATOR, 0);
+	return operatorNode.id == (SyntaxId)0 ? part.span : operatorNode.span;
+}
+
+/// Returns the span of the `?` token of the conditional expression [conditional], or an empty span.
+internal TextSpan semanticAsyncQuestionSpan(SyntaxTree* tree, SyntaxNodeDescriptor conditional)
+{
+	for (uint index = 0; index < conditional.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(conditional.id, index, out child) && child.kind == SyntaxChildKind.TOKEN
+			&& bodyTokenEquals(tree, child.token, "?"))
+			return child.token.span;
+	}
+	TextSpan none = default;
+	return none;
+}
+
+/// Reports whether the binary part [partOrdinal] of [expression] branches around an `await`: it is `&&` or `||` and
+/// its right side holds one.
+internal bool semanticAsyncPartBranches(SyntaxTree* tree, SyntaxNodeDescriptor expression, uint partOrdinal)
+{
+	SyntaxNodeDescriptor part = semanticExecutableBinaryPart(tree, expression, partOrdinal);
+	if (part.id == (SyntaxId)0 || semanticAsyncNodeInLambda(tree, part))
+		return false;
+	SemanticExecutableOperator operation = semanticExecutableOperator(tree, part);
+	return (operation == SemanticExecutableOperator.LOGICAL_AND || operation == SemanticExecutableOperator.LOGICAL_OR)
+		&& semanticAsyncRightOperandsAwait(tree, expression, partOrdinal);
+}
+
+/// Reports whether an arm of the conditional expression [conditional] holds an `await`, so the arms run in
+/// branches of their own.
+internal bool semanticAsyncConditionalBranches(SyntaxTree* tree, SyntaxNodeDescriptor conditional)
+{
+	if (conditional.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION || semanticAsyncNodeInLambda(tree, conditional))
+		return false;
+	SyntaxNodeDescriptor thenArm = semanticAsyncConditionalArm(tree, conditional, 1);
+	SyntaxNodeDescriptor elseArm = semanticAsyncConditionalArm(tree, conditional, 2);
+	return (thenArm.id != (SyntaxId)0 && semanticAsyncHasAwait(tree, thenArm))
+		|| (elseArm.id != (SyntaxId)0 && semanticAsyncHasAwait(tree, elseArm));
+}
+
+/// Returns the expression child at [ordinal] of the conditional expression: 0 condition, 1 the `?` arm, 2 the
+/// `:` arm. The tokens between them are not node children.
+internal SyntaxNodeDescriptor semanticAsyncConditionalArm(SyntaxTree* tree, SyntaxNodeDescriptor conditional, uint ordinal)
+{
+	uint found = 0;
+	for (uint index = 0; index < conditional.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(conditional.id, index, out child) || child.kind != SyntaxChildKind.NODE)
+			continue;
+		if (found++ == ordinal)
+			return child.node;
+	}
+	return default;
+}
+
+/// Collects the spans of the frame fields that [node] needs: the span of an operand whose value is kept
+/// across a later `await`, and the span of the operator token of a branching operator, which holds its
+/// result. Returns how many it wrote to [keys].
+public uint semanticAsyncSpillKeys(SyntaxTree* tree, SyntaxNodeDescriptor node, TextSpan[] keys)
+{
+	uint count = 0;
+	if (keys.length == 0)
+		return 0;
+	if (semanticAsyncOperandNeedsSpill(tree, node))
+		keys[count++] = node.span;
+	if (node.kind == SyntaxNodeKind.BINARY_EXPRESSION)
+	{
+		uint ordinal = 0;
+		while (semanticExecutableBinaryPart(tree, node, ordinal).id != (SyntaxId)0)
+		{
+			if (count < keys.length && semanticAsyncPartBranches(tree, node, ordinal))
+				keys[count++] = semanticAsyncOperatorSpan(tree, semanticExecutableBinaryPart(tree, node, ordinal));
+			ordinal++;
+		}
+	}
+	if (count < keys.length && semanticAsyncConditionalBranches(tree, node))
+	{
+		TextSpan question = semanticAsyncQuestionSpan(tree, node);
+		if (question.length != 0)
+			keys[count++] = question;
+	}
+	return count;
+}
