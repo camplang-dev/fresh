@@ -1184,7 +1184,7 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 - [ ] **24-2-05-apiRetainedAllocator** (P/O) — A consumer destroys a producer-created retaining class without supplying or accessing its private allocator.
 - [ ] **24-2-06-apiInlineConstants** (P/O) — Imported constants participate in source constant evaluation rather than requiring a runtime definition.
 - [ ] **24-2-07-apiEnumIdentity** (P/O) — Imported enums retain their values, underlying type, and nominal source identity.
-- [ ] **24-2-08-apiAsyncSurface** (P/O, deferred; DEFERRED) — Consumers see the async source signature while callable completion behavior matches its expanded ABI.
+- [x] **24-2-08-apiAsyncSurface** (O, PASSING) — A project that references a producer of exported async declarations awaits each of them from an async function of its own: a function with a resumer parameter, a method, a function with a `thrown` slot taken by `catch auto`, a `@noawait` function and an escaped async callable value returned by the producer. The consumer sees the source shape only, and the producer's frames and completion parameters are not part of what it can see. Output `3, 14, 42, 142, 142, 1, 142, 7`. No bootstrap oracle: the generated API of an async function with `@awaitwith` is rejected by the bootstrap (BUG-538).
 - [ ] **24-2-09-apiGeneratedVisibility** (P/E) — Hidden helpers and generated bookkeeping do not become unintended callable public source declarations.
 
 ### 24-3. Metadata and documentation artifacts

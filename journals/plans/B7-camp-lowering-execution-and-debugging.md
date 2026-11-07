@@ -664,14 +664,14 @@ Tests:
 
 Completion criteria:
 
-- [ ] Async methods produce exact results across every committed
+- [x] Async methods produce exact results across every committed
   suspension/resumption/completion/failure fixture.
-- [ ] Owned contexts and captured values survive only required suspensions and
+- [x] Owned contexts and captured values survive only required suspensions and
   execute cleanup exactly once on every terminal path.
-- [ ] Async resumers/frames remain hidden implementation artifacts while logical
+- [x] Async resumers/frames remain hidden implementation artifacts while logical
   call chains and source regions remain complete for later debugger/coverage use.
-- [ ] No scoped/stack-backed value illegally crosses a suspension.
-- [ ] A commit with trailer `Beta-Stage: B7.14` is reachable from `HEAD`.
+- [x] No scoped/stack-backed value illegally crosses a suspension.
+- [x] A commit with trailer `Beta-Stage: B7.14` is reachable from `HEAD`.
 
 ## B7.15 — Waystone `LOG` opcode, `WirLogKind`, and verifier/WIRS for one kind
 
