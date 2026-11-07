@@ -29,6 +29,9 @@ internal struct SemanticAwaitableShape
 	/// The error the completion receives, which the `await` rethrows unless it has a `catch` argument,
 	/// or none when the completion reports no error.
 	SemanticTypeId thrownType;
+	/// The callable type the awaited call is given as its completion: the generated completion of an async
+	/// callee, or the final callback of any other. None when the callee cannot be awaited.
+	SemanticTypeId callbackType;
 }
 
 /// Resolves what awaiting a call of [callee] supplies and produces (semantics 08, Await).
@@ -47,6 +50,12 @@ internal SemanticAwaitableShape semanticAwaitableShape(
 		if (!callee.resultType.isNone() && types.getType(callee.resultType).kind != SemanticTypeKind.VOID)
 			shape.valueType = callee.resultType;
 		shape.thrownType = callee.asyncThrownType;
+		for (uint ordinal = 0; ordinal < callee.parameterCount; ordinal++)
+		{
+			SemanticParameterDescriptor generated = signatures.getParameter(callee.id, ordinal);
+			if (((uint)generated.flags & (uint)SemanticParameterFlags.GENERATED_COMPLETION) != 0)
+				shape.callbackType = generated.type;
+		}
 		return shape;
 	}
 	SemanticParameterDescriptor callback = default;
@@ -113,6 +122,8 @@ internal SemanticAwaitableShape semanticAwaitableShape(
 		shape.valueType = default;
 		shape.thrownType = default;
 	}
+	else
+		shape.callbackType = callback.type;
 	return shape;
 }
 
@@ -179,26 +190,232 @@ internal uint semanticAwaitSiteOrdinal(
 	uint ordinal = 1;
 	bool found = false;
 	uint awaitedEnd = awaited.span.start + awaited.span.length;
-	for (uint index = 0; index < tree.getNodeCount(); index++)
+	uint first = 0;
+	uint end = 0;
+	tree.nodeIndexWindow(body.span, out first, out end);
+	for (uint index = first; index < end; index++)
 	{
 		SyntaxNodeDescriptor node = default;
 		if (!tree.getNode(index, out node) || !semanticNodeIsAwait(tree, node)
 			|| node.span.start < body.span.start
-			|| node.span.start + node.span.length > body.span.start + body.span.length)
+			|| node.span.start + node.span.length > body.span.start + body.span.length
+			|| semanticAwaitInsideLambda(tree, node, body))
 			continue;
 		if (node.id == awaited.id)
 		{
 			found = true;
 			continue;
 		}
-		uint end = node.span.start + node.span.length;
-		if (end < awaitedEnd || (end == awaitedEnd && node.span.start > awaited.span.start))
+		uint nodeEnd = node.span.start + node.span.length;
+		if (nodeEnd < awaitedEnd || (nodeEnd == awaitedEnd && node.span.start > awaited.span.start))
 			ordinal++;
 	}
 	return found ? ordinal : 0;
+}
+
+/// Reports whether [node] sits inside a lambda that is itself inside [body]. An `await` there is an
+/// error, so it is no suspension site.
+internal bool semanticAwaitInsideLambda(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	SyntaxNodeDescriptor body)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(node.id);
+	while (parent.id != (SyntaxId)0 && parent.id != body.id)
+	{
+		if (parent.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+			return true;
+		parent = tree.getParent(parent.id);
+	}
+	return false;
+}
+
+/// Reports whether the member declaration [symbol] is an async function whose body awaits, so that it
+/// runs from a frame.
+public bool semanticAsyncSuspends(SymbolIndexInput[] inputs, SymbolDescriptor symbol)
+{
+	fixed TextSpan[1] probe = default;
+	return semanticAsyncAwaitSites(inputs, symbol, probe[..]) != 0;
+}
+
+/// Collects the await sites that suspend the async member declaration [symbol], in the order they
+/// complete (an inner `await` before the one around it), and returns how many there are. [sites]
+/// receives the span of each site, and the 1-based position of a site in it is its state number. A
+/// declaration that is not an async function with a body that awaits has none.
+/// @remarks This reads the declaration syntax only, so declaration expansion can seed the frame of a
+/// suspending body before signatures are bound.
+public uint semanticAsyncAwaitSites(
+	SymbolIndexInput[] inputs,
+	SymbolDescriptor symbol,
+	TextSpan[] sites)
+{
+	if (symbol.kind != SymbolKind.MEMBER)
+		return 0;
+	SyntaxTree* tree = signatureSourceTree(inputs, symbol.document);
+	SyntaxNodeDescriptor member = signatureSourceNode(tree, symbol.span,
+		SyntaxNodeKind.MEMBER_DECLARATION);
+	if (member.id == (SyntaxId)0
+		|| signatureFirstTypeNode(tree, member, 0).kind == SyntaxNodeKind.ITERATOR_TYPE
+		|| !signatureDeclarationHasToken(tree, member, "async")
+		|| signatureDeclarationHasToken(tree, member, "@noawait"))
+		return 0;
+	SyntaxNodeDescriptor body = signatureDirectNode(tree, member, SyntaxNodeKind.BLOCK_METHOD_BODY, 0);
+	if (body.id == (SyntaxId)0)
+		body = signatureDirectNode(tree, member, SyntaxNodeKind.EXPRESSION_METHOD_BODY, 0);
+	if (body.id == (SyntaxId)0)
+		return 0;
+	uint count = 0;
+	uint first = 0;
+	uint end = 0;
+	tree.nodeIndexWindow(body.span, out first, out end);
+	for (uint index = first; index < end; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(index, out node) || !semanticNodeIsAwait(tree, node)
+			|| !bodySpanContains(body.span, node.span) || semanticAwaitInsideLambda(tree, node, body))
+			continue;
+		if (count == sites.length)
+			return count;
+		// Insert by completion order: earlier end first, and the larger start first on a tie.
+		uint position = count;
+		uint nodeEnd = node.span.start + node.span.length;
+		while (position != 0)
+		{
+			TextSpan before = sites[position - 1];
+			uint beforeEnd = before.start + before.length;
+			if (beforeEnd < nodeEnd || (beforeEnd == nodeEnd && before.start > node.span.start))
+				break;
+			sites[position] = before;
+			position--;
+		}
+		sites[position] = node.span;
+		count++;
+	}
+	return count;
 }
 
 /// Reports whether [node] is an `await`, written as an expression or as a statement.
 internal bool semanticNodeIsAwait(SyntaxTree* tree, SyntaxNodeDescriptor node) =>
 	(node.kind == SyntaxNodeKind.UNARY_EXPRESSION && bodyNodeHasToken(tree, node, "await"))
 	|| (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(tree, node, "await"));
+
+/// Returns the hidden completion symbol the frame of the function being bound declared for the await at
+/// [span], or none. Declaration expansion seeds one for each await site of an async function.
+SymbolDescriptor bodyAwaitSymbol(SemanticBodyBindState* state, TextSpan span)
+{
+	uint first = 0;
+	for (uint fileIndex = 0; fileIndex < state.symbols.getFileCount(); fileIndex++)
+	{
+		SymbolFileShard shard = state.symbols.getFile(fileIndex);
+		if (shard.symbolStart + shard.symbolCount > first)
+			first = shard.symbolStart + shard.symbolCount;
+	}
+	for (uint index = first; index < state.symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor candidate = state.symbols.getSymbol(index);
+		if (candidate.contract.getOrigin() == SymbolOriginKind.IMPLEMENTATION_LOWERING
+			&& candidate.document == state.signature.document
+			&& candidate.contract.getSourceOrigin() == state.signature.symbol
+			&& candidate.nameSpan.start == span.start && candidate.nameSpan.length == span.length)
+			return candidate;
+	}
+	return default;
+}
+
+/// Declares the hidden completion of the await [awaited]: a method of the frame of the function being
+/// bound that receives what the awaited operation delivers, which the frame then resumes from. Its
+/// parameters are the frame and then the slots of [shape]'s callback in order, so the callback is filled
+/// by binding the method to the frame. A site whose callback has slots beyond a value and an error is left
+/// without one.
+internal void bindSemanticAwaitCompletion(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor awaited,
+	SemanticAwaitableShape shape)
+{
+	if (shape.callbackType.isNone())
+		return;
+	SymbolDescriptor symbol = bodyAwaitSymbol(state, awaited.span);
+	if ((uint)symbol.id == 0 || !state.signatures.findBySymbol(symbol.id).isNone())
+		return;
+	SemanticTypeId frame = state.types.findBySymbol(symbol.owner);
+	SemanticTypeDescriptor callable = state.types.getType(
+		semanticCallableCarrier(state.types, semanticUnqualifiedType(state.types, shape.callbackType)));
+	if (frame.isNone() || !semanticCallableTypeKind(callable.kind))
+		return;
+	SemanticExpansionSignatureInput input = {
+		symbol.id,
+		symbol.owner,
+		symbol.document,
+		SymbolVisibility.FILE_PRIVATE,
+		SemanticCallableKind.METHOD,
+		SemanticCallableFlags.NONE,
+		state.types.getVoid(),
+		symbol.getName(),
+		symbol.getName(),
+		symbol.getNativeName(),
+		awaited.span,
+	};
+	SemanticSignatureId created = state.signatures.appendExpansionSignature(&input);
+	if (created.isNone())
+	{
+		state.resourceFailed = true;
+		return;
+	}
+	SemanticExpansionParameterInput receiver = {
+		SemanticParameterKind.THIS, SemanticParameterFlags.NONE, state.types.expansionSelfType(frame),
+		default, "this", awaited.span,
+	};
+	bool appended = state.signatures.appendExpansionParameter(created, &receiver);
+	for (uint ordinal = 0; appended && ordinal < callable.componentCount; ordinal++)
+	{
+		if (callable.isWithinParameter(ordinal)
+			|| semanticCallableSlotIsCapability(state.types, callable, ordinal))
+			continue;
+		bool deliversError = callable.isThrownParameter(ordinal);
+		SemanticParameterFlags slotFlags = SemanticParameterFlags.NONE;
+		const char[] slotName = "value";
+		if (deliversError)
+		{
+			slotFlags = SemanticParameterFlags.THROWN;
+			slotName = "error";
+		}
+		SemanticExpansionParameterInput slot = {
+			SemanticParameterKind.VALUE,
+			slotFlags,
+			state.types.getComponent(callable.componentStart + ordinal),
+			default,
+			slotName,
+			awaited.span,
+		};
+		appended = state.signatures.appendExpansionParameter(created, &slot);
+	}
+	if (!appended)
+		state.resourceFailed = true;
+}
+
+/// Reports whether the `await` [awaited] sits where lowering can suspend at it: as the whole
+/// initializer of a declaration, the right side of an assignment statement, the operand of a `return`, or
+/// a statement of its own. An `await` inside a larger expression would have to keep the operands
+/// evaluated before it across the suspension, which lowering does not do yet.
+internal bool semanticAsyncAwaitPositionSupported(SyntaxTree* tree, SyntaxNodeDescriptor awaited)
+{
+	if (awaited.kind == SyntaxNodeKind.KEYWORD_STATEMENT)
+		return true;
+	SyntaxNodeDescriptor child = awaited;
+	SyntaxNodeDescriptor parent = tree.getParent(child.id);
+	while (parent.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+	{
+		child = parent;
+		parent = tree.getParent(child.id);
+	}
+	if (parent.kind == SyntaxNodeKind.ASSIGNMENT)
+		return tree.getParent(parent.id).kind == SyntaxNodeKind.DECLARATION_STATEMENT;
+	if (parent.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
+		return tree.getParent(parent.id).kind == SyntaxNodeKind.EXPRESSION_STATEMENT
+			&& expressionLastChildExpression(tree, parent).id == child.id;
+	if (parent.kind == SyntaxNodeKind.EXPRESSION_STATEMENT || parent.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY)
+		return true;
+	return parent.kind == SyntaxNodeKind.KEYWORD_STATEMENT
+		&& (bodyKeywordEquals(tree, parent, "return") || bodyKeywordEquals(tree, parent, "await"));
+}
+

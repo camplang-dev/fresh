@@ -71,6 +71,13 @@ struct SemanticExecutableBindState
 	SemanticSignatureId analysisBody;
 	/// The local that holds the allocator an escaped lambda retains, or none.
 	SemanticExecutableLocalId lambdaAllocator;
+	/// The block of the statement being lowered. An `await` appends the statements that suspend the
+	/// body here, ahead of the statement that holds it.
+	SemanticExecutableBlockId statementBlock;
+	/// While the call of an `await` is lowered: the syntax of the call and the completion that `await`
+	/// supplies as its last argument.
+	SyntaxId awaitCall;
+	SemanticExecutableValueId awaitCompletion;
 }
 
 /// The part of a `struct iter` generator an executable body is bound as.
@@ -86,6 +93,14 @@ enum SemanticGeneratorRole
 	/// The state's `op_iter`: the call target of the iterator value made from the state, which
 	/// advances the state, or destroys it when the current slot is null.
 	ADAPTER,
+	/// The declaration of an async function that awaits: it allocates the frame and runs the body up to
+	/// its first suspension.
+	ASYNC_ENTRY,
+	/// The `resume` method of the frame: the body of the function, entered at the state the frame holds.
+	ASYNC_RESUME,
+	/// The `complete_N` method of the frame for one await site: it keeps what the awaited operation
+	/// delivered and resumes the frame through the resumer.
+	ASYNC_COMPLETE,
 }
 
 /// Binds one callable body and projects its already-bound scalar semantics into
@@ -127,14 +142,16 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 	bool lambda = requested.isLambda();
 	SemanticSignatureId generator = generatorSource || lambda ? (SemanticSignatureId)0
 		: semanticExecutableGeneratorOf(signatures, symbols, inputs, requested);
-	SemanticGeneratorRole role = semanticExecutableGeneratorRole(requested, generator);
+	SemanticGeneratorRole role = semanticExecutableGeneratorRole(signatures, requested, generator);
 	SemanticSignatureId source = role == SemanticGeneratorRole.NEXT
 		|| role == SemanticGeneratorRole.DESTROY || role == SemanticGeneratorRole.ADAPTER
+		|| role == SemanticGeneratorRole.ASYNC_RESUME || role == SemanticGeneratorRole.ASYNC_COMPLETE
 		? generator : body;
 	// A parameters-only bind describes the declaration's physical parameters for a generated
 	// body that has no statements of its own, such as the dispatch stub of an abstract method.
 	if (!parametersOnly && (role == SemanticGeneratorRole.NONE
-		|| role == SemanticGeneratorRole.NEXT || role == SemanticGeneratorRole.DESTROY))
+		|| role == SemanticGeneratorRole.NEXT || role == SemanticGeneratorRole.DESTROY
+		|| role == SemanticGeneratorRole.ASYNC_ENTRY || role == SemanticGeneratorRole.ASYNC_RESUME))
 	{
 		SemanticSignatureId analysed = lambda ? requested.getLambdaOwner() : source;
 		SemanticBodyBindResult semantic = bindSemanticBody(analysis, types, signatures,
@@ -179,8 +196,10 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 	state.generatorSource = generatorSource;
 	state.generatorRole = role;
 	if (role == SemanticGeneratorRole.NEXT || role == SemanticGeneratorRole.DESTROY
-		|| role == SemanticGeneratorRole.ADAPTER)
+		|| role == SemanticGeneratorRole.ADAPTER || role == SemanticGeneratorRole.ASYNC_RESUME)
 		semanticGeneratorSeedParameters(&state, requested);
+	else if (role == SemanticGeneratorRole.ASYNC_COMPLETE)
+		semanticAsyncSeedCompleteParameters(&state, requested);
 	else
 		semanticExecutableSeedParameters(&state);
 	SemanticExecutableBlockId root = semanticExecutableAppendBlock(&state,
@@ -199,6 +218,12 @@ public SemanticExecutableBindResult bindSemanticExecutableBody(
 	}
 	if (!parametersOnly && role == SemanticGeneratorRole.FACTORY)
 		semanticGeneratorLowerFactory(&state, requested, bodyNode, root);
+	else if (!parametersOnly && role == SemanticGeneratorRole.ASYNC_ENTRY)
+		semanticAsyncLowerEntry(&state, requested, bodyNode, root);
+	else if (!parametersOnly && role == SemanticGeneratorRole.ASYNC_RESUME)
+		semanticAsyncLowerResume(&state, bodyNode, root);
+	else if (!parametersOnly && role == SemanticGeneratorRole.ASYNC_COMPLETE)
+		semanticAsyncLowerComplete(&state, requested, bodyNode, root);
 	else if (!parametersOnly && role == SemanticGeneratorRole.ADAPTER)
 		semanticGeneratorLowerAdapter(&state, bodyNode, root);
 	else if (!parametersOnly && semanticGeneratorHasBody(&state))
@@ -780,6 +805,8 @@ void semanticExecutableLowerBlockFrom(
 {
 	if (syntax.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY || syntax.kind == SyntaxNodeKind.LAMBDA_BODY)
 	{
+		// An `await` in the expression suspends the body in this block, ahead of the return.
+		state.statementBlock = block;
 		SemanticTypeId resultType = semanticExecutableReturnType(state);
 		// A method that returns nothing evaluates its expression for its effect, as a statement.
 		if (state.types.getType(resultType).getKind() == SemanticTypeKind.VOID)
@@ -888,6 +915,18 @@ void semanticExecutableLowerBlockFrom(
 }
 
 void semanticExecutableLowerStatement(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor statement,
+	SemanticExecutableBlockId block)
+{
+	// An `await` in the statement suspends the body in this block, ahead of the statement itself.
+	SemanticExecutableBlockId enclosing = state.statementBlock;
+	state.statementBlock = block;
+	semanticExecutableLowerStatementBody(state, statement, block);
+	state.statementBlock = enclosing;
+}
+
+void semanticExecutableLowerStatementBody(
 	SemanticExecutableBindState* state,
 	SyntaxNodeDescriptor statement,
 	SemanticExecutableBlockId block)
@@ -1795,9 +1834,16 @@ void semanticExecutableLowerKeyword(
 		semanticExecutableLowerTry(state, statement, block);
 		return;
 	}
-	if (bodyTextEquals(keyword, "yield") && semanticGeneratorHasBody(state))
+	if (bodyTextEquals(keyword, "yield") && state.generatorRole != SemanticGeneratorRole.ASYNC_RESUME
+		&& semanticGeneratorHasBody(state))
 	{
 		semanticGeneratorLowerYield(state, statement, block);
+		return;
+	}
+	if (bodyTextEquals(keyword, "await"))
+	{
+		// The value of `await call();` is dropped; the suspension is the effect.
+		semanticAsyncLowerAwait(state, statement);
 		return;
 	}
 	if (bodyTextEquals(keyword, "goto"))
@@ -3192,6 +3238,8 @@ SemanticExecutableValueId semanticExecutableLowerExpression(
 	}
 	if (expression.kind == SyntaxNodeKind.UNARY_EXPRESSION)
 	{
+		if (bodyNodeHasToken(state.tree, expression, "await"))
+			return semanticAsyncLowerAwait(state, expression);
 		SyntaxNodeDescriptor prefix = bodyDirectNode(state.tree, expression,
 			SyntaxNodeKind.UNARY_PREFIX, 0);
 		if (prefix.id != (SyntaxId)0 && bodyNodeHasToken(state.tree, prefix, "within"))
@@ -7270,6 +7318,27 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 		? semanticExecutableThrownOrdinal(state, result.getSelectedSignature()) : uint.MAX;
 	if (catchThrownOrdinal != uint.MAX && argumentCount <= catchThrownOrdinal)
 		argumentCount = catchThrownOrdinal + 1;
+	// The call of an `await` is given the completion of its site as its last value argument.
+	uint completionSlot = uint.MAX;
+	if (state.awaitCall == expression.id && !state.awaitCompletion.isNone()
+		&& !result.getSelectedSignature().isNone())
+	{
+		SemanticSignatureDescriptor awaitedSignature = state.signatures.getSignature(
+			result.getSelectedSignature());
+		uint valueSlot = 0;
+		for (uint parameterIndex = 0; parameterIndex < awaitedSignature.getParameterCount(); parameterIndex++)
+		{
+			SemanticParameterDescriptor candidate = state.signatures.getParameter(
+				awaitedSignature.getId(), parameterIndex);
+			if (candidate.getKind() != SemanticParameterKind.VALUE)
+				continue;
+			if (((uint)candidate.getFlags() & (uint)SemanticParameterFlags.THROWN) == 0)
+				completionSlot = valueSlot;
+			valueSlot++;
+		}
+		if (completionSlot != uint.MAX && argumentCount <= completionSlot)
+			argumentCount = completionSlot + 1;
+	}
 	argumentCount += semanticExecutableTrailingDefaultCount(state,
 		result.getSelectedSignature(), argumentCount);
 	uint withinOrdinal = uint.MAX;
@@ -7538,7 +7607,9 @@ SemanticExecutableValueId semanticExecutableAppendCall(
 			if (forwardSlot.isNone())
 				forwardSlot = semanticExecutableErrorSlotFor(state, omitted.getType(), out omittedKey);
 		}
-		SemanticExecutableValueId argument = forwardOmitted
+		SemanticExecutableValueId argument = ordinal == completionSlot
+			? state.awaitCompletion
+			: forwardOmitted
 			? semanticExecutableLoadWithinLocal(state, forwardSlot, call)
 			: semanticExecutableAppendDefaultArgument(
 				state, result.getSelectedSignature(), ordinal, call,
@@ -8396,11 +8467,23 @@ SemanticSignatureId semanticExecutableGeneratorOf(
 }
 
 SemanticGeneratorRole semanticExecutableGeneratorRole(
+	SemanticSignatureSet* signatures,
 	SemanticSignatureDescriptor requested,
 	SemanticSignatureId generator)
 {
 	if (generator.isNone())
 		return SemanticGeneratorRole.NONE;
+	// The state of an async function that awaits is its frame, not an iterator.
+	if (semanticAsyncRunsFromFrame(signatures.getSignature(generator)))
+	{
+		if (requested.id == generator)
+			return SemanticGeneratorRole.ASYNC_ENTRY;
+		const char[] frameMember = requested.getSourceName();
+		if (bodyTextEquals(frameMember, "resume"))
+			return SemanticGeneratorRole.ASYNC_RESUME;
+		return frameMember.length > 9 && frameMember[..9].compareTo("complete_") == 0
+			? SemanticGeneratorRole.ASYNC_COMPLETE : SemanticGeneratorRole.NONE;
+	}
 	if (requested.id == generator)
 		return SemanticGeneratorRole.FACTORY;
 	if (bodyTextEquals(requested.getSourceName(), "next"))
@@ -8417,7 +8500,8 @@ SemanticGeneratorRole semanticExecutableGeneratorRole(
 bool semanticGeneratorHasBody(SemanticExecutableBindState* state)
 {
 	return state.generatorRole == SemanticGeneratorRole.NEXT
-		|| state.generatorRole == SemanticGeneratorRole.DESTROY;
+		|| state.generatorRole == SemanticGeneratorRole.DESTROY
+		|| state.generatorRole == SemanticGeneratorRole.ASYNC_RESUME;
 }
 
 /// Returns the private state field expansion declared for the parameter or local at [span], or
@@ -8487,6 +8571,7 @@ void semanticGeneratorSeedParameters(
 		SymbolId field = semanticGeneratorField(state, parameter.getSpan(), default);
 		// A capability parameter is evidence a body reads from its state field, not a local.
 		if ((uint)field == 0 || parameter.getName().length == 0
+			|| ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.GENERATED_COMPLETION) != 0
 			|| parameter.getKind() == SemanticParameterKind.SIZEOF
 			|| parameter.getKind() == SemanticParameterKind.TYPENAMEOF
 			|| parameter.getKind() == SemanticParameterKind.VTABLEOF)
@@ -9529,4 +9614,609 @@ void semanticAsyncEndCompletion(
 		SemanticExecutableStatementKind.EXPRESSION, cleanup, (SemanticExecutableBlockId)0,
 		(SemanticExecutableBlockId)0, id, (SemanticExecutableLocalId)0, state.signature.symbol,
 		(SymbolId)0, body.id, { state.document, body.span }));
+}
+
+// Lowering of an async function that awaits. Its declaration is the entry, which allocates the frame
+// (a class state holding what the body keeps across a suspension) and calls `resume`; `resume` is the
+// body, entered at the state the frame holds; each await site has a `complete_N` method of the frame,
+// which the awaited operation is given as its completion and which resumes the frame through the
+// function's resumer. The frame is built from the generator machinery: lifted locals, the state number,
+// `SUSPEND` and `RESUME`.
+
+/// Reports whether [function] is an async function that runs from a frame.
+bool semanticAsyncRunsFromFrame(SemanticSignatureDescriptor function) =>
+	((uint)function.flags & (uint)SemanticCallableFlags.ASYNC) != 0
+	&& ((uint)function.flags & (uint)SemanticCallableFlags.ITERATOR) == 0;
+
+/// Returns the class type of the frame that expansion declared for [function], or none.
+SemanticTypeId semanticAsyncFrameClass(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor function)
+{
+	for (uint index = 0; index < state.symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor candidate = state.symbols.getSymbol(index);
+		if (candidate.kind == SymbolKind.CLASS
+			&& candidate.contract.getOrigin() == SymbolOriginKind.DECLARATION_EXPANSION
+			&& candidate.contract.getSourceOrigin() == function.symbol)
+			return state.types.findBySymbol(candidate.id);
+	}
+	return (SemanticTypeId)0;
+}
+
+/// Returns the signature of the method [name] of the frame class [frame], or none.
+SemanticSignatureId semanticAsyncFrameMethod(
+	SemanticExecutableBindState* state,
+	SemanticTypeId frame,
+	const char[] name)
+{
+	SymbolLookupResult found = state.symbols.lookup(state.types.getType(frame).symbol, name,
+		state.signature.getDocument());
+	return found.succeeded() ? state.signatures.findBySymbol(found.symbol.id) : (SemanticSignatureId)0;
+}
+
+/// Returns the hidden completion method of the frame class [frame] for the await at [span], or none.
+SemanticSignatureId semanticAsyncCompletionMethod(
+	SemanticExecutableBindState* state,
+	SemanticTypeId frame,
+	TextSpan span)
+{
+	SymbolId owner = state.types.getType(frame).symbol;
+	for (uint index = 0; index < state.symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor candidate = state.symbols.getSymbol(index);
+		if (candidate.owner == owner
+			&& candidate.contract.getOrigin() == SymbolOriginKind.IMPLEMENTATION_LOWERING
+			&& candidate.nameSpan.start == span.start && candidate.nameSpan.length == span.length)
+			return state.signatures.findBySymbol(candidate.id);
+	}
+	return (SemanticSignatureId)0;
+}
+
+/// Returns the type of the field [name] of the frame the body being bound belongs to, or none.
+SemanticTypeId semanticAsyncFieldType(SemanticExecutableBindState* state, const char[] name)
+{
+	SymbolId field = semanticGeneratorField(state, default, name);
+	if ((uint)field == 0)
+		return (SemanticTypeId)0;
+	for (uint index = 0; index < state.types.getFieldCount(); index++)
+		if (state.types.getField(index).getSymbol() == field)
+			return state.types.getField(index).getType();
+	return (SemanticTypeId)0;
+}
+
+/// Appends a read of the frame field [name] reached through the frame pointer [holder] (the frame
+/// parameter of the body when none is given). A field the frame does not have fails the binding.
+SemanticExecutableValueId semanticAsyncReadField(
+	SemanticExecutableBindState* state,
+	const char[] name,
+	SyntaxNodeDescriptor at,
+	SemanticExecutableLocalId holder = (SemanticExecutableLocalId)0)
+{
+	SemanticTypeId type = semanticAsyncFieldType(state, name);
+	SymbolId field = semanticGeneratorField(state, default, name);
+	if (type.isNone() || (uint)field == 0)
+	{
+		state.failed = true;
+		return (SemanticExecutableValueId)0;
+	}
+	SemanticExecutableValueDescriptor access = makeSemanticExecutableValue(type,
+		state.signature.symbol, field, at.id, { state.document, at.span });
+	setSemanticExecutableValueStorageIntent(&access, SemanticExecutableStorageIntent.READ);
+	return semanticGeneratorFieldAccess(state, field, access, holder);
+}
+
+/// Appends a name made of [prefix] and the decimal [number].
+void semanticAsyncNumberedName(char[] destination, uint* length, const char[] prefix, uint number)
+{
+	uint written = 0;
+	while (written < prefix.length)
+	{
+		destination[written] = prefix[written];
+		written++;
+	}
+	fixed char[10] digits = default;
+	uint count = 0;
+	do
+	{
+		digits[count++] = (char)('0' + number % 10);
+		number /= 10;
+	}
+	while (number != 0);
+	while (count != 0)
+		destination[written++] = digits[--count];
+	*length = written;
+}
+
+/// Appends the call of the `resume` method of the frame, passing the frame pointer held by [holder].
+SemanticExecutableValueId semanticAsyncCallResume(
+	SemanticExecutableBindState* state,
+	SemanticTypeId frame,
+	SemanticExecutableLocalId holder,
+	SyntaxNodeDescriptor at)
+{
+	SemanticSignatureId resume = semanticAsyncFrameMethod(state, frame, "resume");
+	if (resume.isNone() || holder.isNone())
+	{
+		state.failed = true;
+		return (SemanticExecutableValueId)0;
+	}
+	SemanticExecutableValueDescriptor call = makeSemanticExecutableValue(state.types.getVoid(),
+		state.signature.symbol, state.signatures.getSignature(resume).symbol, at.id,
+		{ state.document, at.span });
+	setSemanticExecutableValueKind(&call, SemanticExecutableValueKind.DIRECT_CALL);
+	semanticExecutableSelectSignature(state, &call, resume);
+	setSemanticExecutableValueOperands(&call, state.executable.getOperandCount(), 1);
+	setSemanticExecutableValueArguments(&call, state.executable.getArgumentCount(), 0);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, call);
+	semanticExecutableAppendOperand(state, { id, semanticGeneratorLoadParameter(state, holder, at) });
+	return id;
+}
+
+/// Appends the callable that binds the method [method] of the frame to the frame pointer held by
+/// [holder], as a value of the callable type [destination]. This is what the frame hands out as its
+/// continuation and as the completion of an awaited operation.
+SemanticExecutableValueId semanticAsyncBindMethod(
+	SemanticExecutableBindState* state,
+	SemanticSignatureId method,
+	SemanticTypeId destination,
+	SemanticExecutableLocalId holder,
+	SyntaxNodeDescriptor at)
+{
+	if (method.isNone() || holder.isNone() || destination.isNone())
+	{
+		state.failed = true;
+		return (SemanticExecutableValueId)0;
+	}
+	SemanticExecutableValueDescriptor bound = makeSemanticExecutableValue(destination,
+		state.signature.symbol, state.signatures.getSignature(method).symbol, at.id,
+		{ state.document, at.span });
+	setSemanticExecutableValueKind(&bound, SemanticExecutableValueKind.BOUND_METHOD);
+	semanticExecutableSelectSignature(state, &bound, method);
+	setSemanticExecutableValueOperands(&bound, state.executable.getOperandCount(), 1);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, bound);
+	semanticExecutableAppendOperand(state, { id, semanticGeneratorLoadParameter(state, holder, at) });
+	return id;
+}
+
+/// Lowers the entry of an async function that awaits: the declaration allocates the frame, stores the
+/// receiver, the arguments and the completion in it, and runs the body up to its first suspension. The
+/// frame is allocated as the factory of a `class iter` allocates its state.
+void semanticAsyncLowerEntry(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor function,
+	SyntaxNodeDescriptor body,
+	SemanticExecutableBlockId root)
+{
+	SemanticTypeId frame = semanticAsyncFrameClass(state, function);
+	SemanticTypeCreateResult pointer = state.types.pointer(frame, target: state.target);
+	if (frame.isNone() || !pointer.succeeded())
+	{
+		state.failed = true;
+		return;
+	}
+	state.generatorState = pointer.type;
+	SemanticExecutableLocalId allocated = semanticAsyncStoreFrame(state, function, frame, body, root);
+	if (state.failed)
+		return;
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.EXPRESSION, root, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, semanticAsyncCallResume(state, frame, allocated, body),
+		(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0, body.id,
+		{ state.document, body.span }));
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.RETURN, root, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0, (SemanticExecutableLocalId)0,
+		state.signature.symbol, (SymbolId)0, body.id, { state.document, body.span }));
+}
+
+/// Allocates the frame of [function] in [root] and stores the receiver, the retained allocator, the
+/// capability evidence and each argument in its fields, as the factory of a `class iter` does. Returns
+/// the local that holds the new frame.
+SemanticExecutableLocalId semanticAsyncStoreFrame(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor function,
+	SemanticTypeId frame,
+	SyntaxNodeDescriptor body,
+	SemanticExecutableBlockId root)
+{
+	SemanticExecutableLocalId allocated = semanticGeneratorAllocateState(state, frame, body, root);
+	if (allocated.isNone())
+		return allocated;
+	for (uint index = 0; index < state.types.getFieldCount(); index++)
+	{
+		SemanticFieldDescriptor field = state.types.getField(index);
+		if (field.getOwner() != frame || field.isStaticMember())
+			continue;
+		SymbolDescriptor symbol = state.symbols.getSymbol((uint)field.getSymbol() - 1);
+		SemanticExecutableLocalId source = (SemanticExecutableLocalId)0;
+		SemanticExecutableValueId stored = (SemanticExecutableValueId)0;
+		if (bodyTextEquals(symbol.getName(), "__this"))
+			source = semanticExecutableFindReceiver(state);
+		else if (symbol.nameSpan.length == 0 && bodyTextEquals(symbol.getName(), "allocator"))
+			stored = semanticExecutableCurrentWithinValue(state, body);
+		else
+			stored = semanticGeneratorCapabilityValue(state, function, symbol, body);
+		for (uint local = 0; source.isNone() && stored.isNone()
+			&& local < state.executable.getLocalCount(); local++)
+		{
+			SemanticExecutableLocalDescriptor parameter = state.executable.getLocal(local);
+			if (parameter.isParameter()
+				&& parameter.getLocation().span.start == symbol.nameSpan.start
+				&& parameter.getLocation().span.length == symbol.nameSpan.length)
+				source = parameter.getId();
+		}
+		if (source.isNone() && stored.isNone())
+			continue;
+		if (stored.isNone())
+		{
+			SemanticExecutableValueDescriptor load = makeSemanticExecutableValue(
+				state.executable.getLocal((uint)source - 1).getType(), state.signature.symbol,
+				(SymbolId)0, body.id, { state.document, body.span });
+			setSemanticExecutableValueKind(&load, SemanticExecutableValueKind.LOAD);
+			setSemanticExecutableValueStorageIntent(&load, SemanticExecutableStorageIntent.READ);
+			setSemanticExecutableValueLocal(&load, source);
+			stored = semanticExecutableLoadLocal(state, load);
+		}
+		SemanticExecutableValueDescriptor access = makeSemanticExecutableValue(
+			semanticExecutableValue(state, stored).getType(), state.signature.symbol, symbol.id,
+			body.id, { state.document, body.span });
+		setSemanticExecutableValueStorageIntent(&access, SemanticExecutableStorageIntent.READ);
+		semanticGeneratorAppendStore(state, root,
+			semanticGeneratorFieldAccess(state, symbol.id, access, allocated), stored, body);
+	}
+	return allocated;
+}
+
+/// Seeds the parameters of an await site's `complete_N`: the frame pointer, then the slots the awaited
+/// operation delivers, in the order of its completion.
+void semanticAsyncSeedCompleteParameters(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor member)
+{
+	state.generatorState = state.types.findBySymbol(member.owner);
+	for (uint ordinal = 0; ordinal < member.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(member.id, ordinal);
+		SemanticExecutableLocalDescriptor local = makeSemanticExecutableLocal(parameter.getType(),
+			state.bodySyntax, { state.document, member.span }, member.span.start, uint.MAX, true,
+			parameter.getKind() == SemanticParameterKind.THIS ? "__iterator" : parameter.getName());
+		SemanticExecutableLocalId id = semanticExecutableAppendLocal(state, local);
+		if (id.isNone())
+		{
+			state.failed = true;
+			return;
+		}
+		if (parameter.getKind() == SemanticParameterKind.THIS)
+			state.generatorIterator = id;
+	}
+}
+
+/// Lowers `complete_N`: it keeps what the awaited operation delivered in the frame and hands the frame
+/// to the resumer of the function, which resumes it. The resumer is the `@awaitwith` argument of the
+/// function or else its receiver, and the continuation it is given is the frame's `resume`.
+void semanticAsyncLowerComplete(
+	SemanticExecutableBindState* state,
+	SemanticSignatureDescriptor member,
+	SyntaxNodeDescriptor body,
+	SemanticExecutableBlockId root)
+{
+	SemanticTypeId frame = state.generatorState;
+	uint site = 0;
+	for (uint digit = 9; digit < member.getSourceName().length; digit++)
+		site = site * 10 + (uint)(member.getSourceName()[digit] - '0');
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = 0;
+	for (uint ordinal = 0; ordinal < member.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(member.id, ordinal);
+		if (parameter.getKind() == SemanticParameterKind.THIS)
+			continue;
+		bool deliversError = ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.THROWN) != 0;
+		const char[] stem = deliversError ? "__error_" : "__result_";
+		semanticAsyncNumberedName(name[..], &length, stem, site);
+		SymbolId field = semanticGeneratorField(state, default, name[..length]);
+		SemanticExecutableLocalId slot = semanticExecutableFindLocalByName(state, parameter.getName());
+		if ((uint)field == 0 || slot.isNone())
+		{
+			state.failed = true;
+			return;
+		}
+		SemanticExecutableValueDescriptor access = makeSemanticExecutableValue(parameter.getType(),
+			state.signature.symbol, field, body.id, { state.document, body.span });
+		setSemanticExecutableValueStorageIntent(&access, SemanticExecutableStorageIntent.READ);
+		semanticGeneratorAppendStore(state, root,
+			semanticGeneratorFieldAccess(state, field, access),
+			semanticGeneratorLoadParameter(state, slot, body), body);
+	}
+	// The resumer calls the continuation, or schedules it, so nothing here touches the frame after.
+	SemanticSignatureId resumeAsync = state.signature.asyncResumeMember;
+	if (resumeAsync.isNone())
+	{
+		state.failed = true;
+		return;
+	}
+	SemanticSignatureDescriptor resumer = state.signatures.getSignature(resumeAsync);
+	SemanticExecutableValueId receiver = semanticAsyncResumerValue(state, body);
+	SemanticParameterDescriptor continuation = default;
+	for (uint ordinal = 0; ordinal < resumer.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(resumer.id, ordinal);
+		if (parameter.getKind() == SemanticParameterKind.VALUE
+			&& ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.THROWN) == 0)
+			continuation = parameter;
+	}
+	if (receiver.isNone() || continuation.getType().isNone())
+	{
+		state.failed = true;
+		return;
+	}
+	SemanticExecutableValueDescriptor call = makeSemanticExecutableValue(state.types.getVoid(),
+		state.signature.symbol, resumer.symbol, body.id, { state.document, body.span });
+	setSemanticExecutableValueKind(&call, SemanticExecutableValueKind.DIRECT_CALL);
+	semanticExecutableSelectSignature(state, &call, resumeAsync);
+	setSemanticExecutableValueOperands(&call, state.executable.getOperandCount(), 1);
+	setSemanticExecutableValueArguments(&call, state.executable.getArgumentCount(), 1);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, call);
+	semanticExecutableAppendOperand(state, { id, receiver });
+	semanticExecutableAppendArgument(state, { id, semanticAsyncBindMethod(state,
+		semanticAsyncFrameMethod(state, frame, "resume"), continuation.getType(),
+		state.generatorIterator, body), 0 });
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.EXPRESSION, root, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, id, (SemanticExecutableLocalId)0, state.signature.symbol,
+		(SymbolId)0, body.id, { state.document, body.span }));
+}
+
+/// Returns the local of the body being bound whose name is [name] and that is a parameter, or none.
+SemanticExecutableLocalId semanticExecutableFindLocalByName(
+	SemanticExecutableBindState* state,
+	const char[] name)
+{
+	for (uint index = 0; index < state.executable.getLocalCount(); index++)
+	{
+		SemanticExecutableLocalDescriptor local = state.executable.getLocal(index);
+		if (local.isParameter() && bodyTextEquals(local.getName(), name))
+			return local.getId();
+	}
+	return (SemanticExecutableLocalId)0;
+}
+
+/// Appends a read of the resumer of the function whose frame is being bound: the argument written
+/// `@awaitwith`, else the receiver, both kept in the frame.
+SemanticExecutableValueId semanticAsyncResumerValue(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor at)
+{
+	uint marked = state.signature.asyncResumerParameter;
+	if (marked == 0)
+		return semanticAsyncReadField(state, "__this", at);
+	SemanticParameterDescriptor parameter = state.signatures.getParameter(state.signature.id, marked - 1);
+	SymbolId field = semanticGeneratorField(state, parameter.getSpan(), default);
+	if ((uint)field == 0)
+	{
+		state.failed = true;
+		return (SemanticExecutableValueId)0;
+	}
+	return semanticAsyncReadField(state, state.symbols.getSymbol((uint)field - 1).getName(), at);
+}
+
+/// Lowers `resume`, the body of the function. It starts by jumping to the await it was suspended at,
+/// runs the body, and completes the function where the body ends or returns: after every cleanup, it
+/// takes the completion out of the frame, frees the frame, and calls the completion last.
+void semanticAsyncLowerResume(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor body,
+	SemanticExecutableBlockId root)
+{
+	SemanticTypeId completionType = (SemanticTypeId)0;
+	for (uint ordinal = 0; ordinal < state.signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(state.signature.id, ordinal);
+		if (((uint)parameter.getFlags() & (uint)SemanticParameterFlags.GENERATED_COMPLETION) != 0)
+			completionType = parameter.getType();
+	}
+	if (completionType.isNone())
+	{
+		state.failed = true;
+		return;
+	}
+	// What the completion will receive waits in locals of this activation until the cleanups are done.
+	SemanticTypeId thrownType = state.signature.asyncThrownType;
+	if (!thrownType.isNone())
+	{
+		state.generatorThrown = semanticAsyncDeclareDefault(state, root, thrownType, "__thrown", body);
+		if (state.generatorThrown.isNone())
+			return;
+	}
+	SemanticTypeId resultType = semanticExecutableReturnType(state);
+	if (!resultType.isNone() && state.types.getType(resultType).getKind() != SemanticTypeKind.VOID)
+	{
+		state.asyncResult = semanticAsyncDeclareDefault(state, root, resultType, "_asyncResult", body);
+		if (state.asyncResult.isNone())
+			return;
+	}
+	state.asyncComplete = semanticAsyncDeclareDefault(state, root, completionType, "__completion", body);
+	if (state.asyncComplete.isNone())
+		return;
+	semanticAsyncLowerDispatch(state, body, root);
+	SemanticExecutableBlockId protectedBlock = semanticGeneratorBeginRelease(state, body, root);
+	semanticExecutableLowerBlock(state, body, protectedBlock);
+	semanticAsyncEndFrame(state, body, root);
+}
+
+/// Declares in [root] a local of [type] that starts at its default value.
+SemanticExecutableLocalId semanticAsyncDeclareDefault(
+	SemanticExecutableBindState* state,
+	SemanticExecutableBlockId root,
+	SemanticTypeId type,
+	const char[] name,
+	SyntaxNodeDescriptor body)
+{
+	SemanticExecutableLocalDescriptor declared = makeSemanticExecutableLocal(type, body.id,
+		{ state.document, body.span }, body.span.start, uint.MAX, false, name);
+	SemanticExecutableLocalId local = semanticExecutableAppendLocal(state, declared);
+	if (local.isNone())
+	{
+		state.failed = true;
+		return local;
+	}
+	SemanticExecutableValueDescriptor initial = makeSemanticExecutableValue(type,
+		state.signature.symbol, (SymbolId)0, body.id, { state.document, body.span });
+	setSemanticExecutableValueKind(&initial, SemanticExecutableValueKind.DEFAULT_VALUE);
+	semanticExecutableAppendLocalDeclaration(state, root, local,
+		semanticExecutableAppendValue(state, initial), body);
+	return local;
+}
+
+/// Jumps to the await site the frame was suspended at: the state number of a site is its position in the
+/// order the sites complete, and state 0 runs the body from its start.
+void semanticAsyncLowerDispatch(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor body,
+	SemanticExecutableBlockId root)
+{
+	uint first = 0;
+	uint end = 0;
+	state.tree.nodeIndexWindow(body.span, out first, out end);
+	for (uint index = first; index < end; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node) || !semanticNodeIsAwait(state.tree, node)
+			|| !bodySpanContains(body.span, node.span) || semanticAwaitInsideLambda(state.tree, node, body))
+			continue;
+		uint site = semanticAwaitSiteOrdinal(state.tree, body, node);
+		SemanticExecutableBlockId guarded = semanticGeneratorStateTest(state, root,
+			SemanticExecutableOperator.EQUAL, (long)site, node);
+		semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+			SemanticExecutableStatementKind.GOTO, guarded, (SemanticExecutableBlockId)0,
+			(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0,
+			(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0, node.id,
+			{ state.document, node.span }, (SemanticExecutableValueId)0, node.id));
+	}
+}
+
+/// Ends `resume`: the `finally` of the body's `try` is where the function completes. The completion is
+/// copied out of the frame, the frame is freed through the allocator it retained, and the completion is
+/// called last, so nothing touches the frame once the caller can observe the result.
+void semanticAsyncEndFrame(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor body,
+	SemanticExecutableBlockId root)
+{
+	SemanticExecutableBlockId cleanup = semanticExecutableAppendBlock(state, root, body.id, body.span);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.FINALLY, root, cleanup, (SemanticExecutableBlockId)0,
+		(SemanticExecutableValueId)0, (SemanticExecutableLocalId)0, state.signature.symbol,
+		(SymbolId)0, body.id, { state.document, body.span }));
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.EXPRESSION, cleanup, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, semanticExecutableAppendLocalAssignment(state,
+			state.asyncComplete, semanticAsyncReadField(state, "__complete", body), body),
+		(SemanticExecutableLocalId)0, state.signature.symbol, (SymbolId)0, body.id,
+		{ state.document, body.span }));
+	SymbolId allocator = semanticGeneratorField(state, default, "allocator");
+	SemanticExecutableValueId context = (SemanticExecutableValueId)0;
+	if ((uint)allocator != 0)
+		context = semanticAsyncReadField(state, "allocator", body);
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.DESTROY, cleanup, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, semanticGeneratorLoadParameter(state,
+			state.generatorIterator, body), (SemanticExecutableLocalId)0, state.signature.symbol,
+		(SymbolId)0, body.id, { state.document, body.span }, context));
+	SemanticExecutableValueDescriptor call = makeSemanticExecutableValue(state.types.getVoid(),
+		state.signature.symbol, (SymbolId)0, body.id, { state.document, body.span });
+	setSemanticExecutableValueKind(&call, SemanticExecutableValueKind.INDIRECT_CALL);
+	setSemanticExecutableValueOperands(&call, state.executable.getOperandCount(), 1);
+	bool passesThrown = !state.signature.asyncThrownType.isNone() && !state.generatorThrown.isNone();
+	uint argumentCount = 0;
+	if (!state.asyncResult.isNone())
+		argumentCount++;
+	if (passesThrown)
+		argumentCount++;
+	setSemanticExecutableValueArguments(&call, state.executable.getArgumentCount(), argumentCount);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, call);
+	semanticExecutableAppendOperand(state, { id,
+		semanticExecutableLoadWithinLocal(state, state.asyncComplete, body) });
+	uint argumentOrdinal = 0;
+	if (!state.asyncResult.isNone())
+		semanticExecutableAppendArgument(state, { id,
+			semanticExecutableLoadWithinLocal(state, state.asyncResult, body), argumentOrdinal++ });
+	if (passesThrown)
+		semanticExecutableAppendArgument(state, { id,
+			semanticExecutableLoadWithinLocal(state, state.generatorThrown, body), argumentOrdinal++ });
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.EXPRESSION, cleanup, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, id, (SemanticExecutableLocalId)0, state.signature.symbol,
+		(SymbolId)0, body.id, { state.document, body.span }));
+}
+
+/// Lowers the await [awaited] of the body being bound. The statements that suspend the body are appended
+/// to the block of the statement being lowered: the site's state number is stored, the awaited call is made
+/// with the site's `complete_N` as its completion, and the body returns; the code after it starts at the
+/// `RESUME` that follows. The value of the await is what the site's `complete_N` left in the frame.
+SemanticExecutableValueId semanticAsyncLowerAwait(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor awaited)
+{
+	SemanticTypeId awaitedType = semanticExecutableBound(state, awaited.id).type;
+	SyntaxNodeDescriptor operand = awaited.kind == SyntaxNodeKind.KEYWORD_STATEMENT
+		? bodyFirstExpressionDescendant(state.tree, awaited)
+		: semanticExecutableLastExpression(state.tree, awaited);
+	operand = expressionStripParentheses(state.tree, operand);
+	// A generator-style bind of the body only types its locals, and nothing runs it.
+	if (state.generatorSource)
+	{
+		SemanticExecutableValueDescriptor placeholder = makeSemanticExecutableValue(awaitedType,
+			state.signature.symbol, (SymbolId)0, awaited.id, { state.document, awaited.span });
+		setSemanticExecutableValueKind(&placeholder, SemanticExecutableValueKind.DEFAULT_VALUE);
+		return semanticExecutableAppendValue(state, placeholder);
+	}
+	SemanticExecutableBlockId block = state.statementBlock;
+	SyntaxNodeDescriptor body = default;
+	state.tree.findNode(state.bodySyntax, out body);
+	SemanticSignatureId callee = semanticExecutableBound(state, operand.id).getSelectedSignature();
+	if (state.generatorRole != SemanticGeneratorRole.ASYNC_RESUME || block.isNone() || callee.isNone()
+		|| !semanticAsyncAwaitPositionSupported(state.tree, awaited))
+	{
+		state.failed = true;
+		return (SemanticExecutableValueId)0;
+	}
+	SemanticAwaitableShape shape = semanticAwaitableShape(state.types, state.signatures,
+		state.signatures.getSignature(callee));
+	uint site = semanticAwaitSiteOrdinal(state.tree, body, awaited);
+	SemanticTypeId frame = state.generatorState;
+	SemanticSignatureId completion = semanticAsyncCompletionMethod(state, frame, awaited.span);
+	if (shape.problem != SemanticAwaitableProblem.NONE || site == 0 || completion.isNone())
+	{
+		state.failed = true;
+		return (SemanticExecutableValueId)0;
+	}
+	semanticGeneratorStoreState(state, block, (long)site, awaited);
+	state.awaitCompletion = semanticAsyncBindMethod(state, completion, shape.callbackType,
+		state.generatorIterator, awaited);
+	state.awaitCall = operand.id;
+	SemanticExecutableValueId call = semanticExecutableLowerExpression(state, operand);
+	state.awaitCall = (SyntaxId)0;
+	state.awaitCompletion = (SemanticExecutableValueId)0;
+	if (call.isNone() || state.failed)
+		return (SemanticExecutableValueId)0;
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.EXPRESSION, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, call, (SemanticExecutableLocalId)0, state.signature.symbol,
+		(SymbolId)0, awaited.id, { state.document, awaited.span }));
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.SUSPEND, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0, (SemanticExecutableLocalId)0,
+		state.signature.symbol, (SymbolId)0, awaited.id, { state.document, awaited.span }));
+	semanticExecutableAppendStatement(state, makeSemanticExecutableStatement(
+		SemanticExecutableStatementKind.RESUME, block, (SemanticExecutableBlockId)0,
+		(SemanticExecutableBlockId)0, (SemanticExecutableValueId)0, (SemanticExecutableLocalId)0,
+		state.signature.symbol, (SymbolId)0, awaited.id, { state.document, awaited.span }));
+	if (shape.valueType.isNone() || state.types.getType(shape.valueType).getKind() == SemanticTypeKind.VOID)
+		return (SemanticExecutableValueId)0;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = 0;
+	semanticAsyncNumberedName(name[..], &length, "__result_", site);
+	return semanticAsyncReadField(state, name[..length], awaited);
 }
