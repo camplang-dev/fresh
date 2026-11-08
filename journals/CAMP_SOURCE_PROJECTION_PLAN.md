@@ -685,3 +685,40 @@ Phase 1 is split so that each part is verified and committed alone:
   and the permanent-ID check.
 - **Pending test change.** The fold test `assertConstantTargetValues` still expects `sizeof` of a
   target-dependent alias to fold to a number; 1b changes that expectation with the rule.
+
+#### 1b–1e — findings and design, recorded before the work starts
+
+Reading the two evaluators for 1b gave these facts and decisions. They refine Section 4.2 and
+change no accepted decision.
+
+- **The declaration evaluator ignores operand types.** `camp_constant_bind.camp` parses source
+  text and computes on `long`, then range-checks the result against the declared type. Names are
+  resolved by text: a sibling enum value first, then any inline constant by name, with no
+  scope. A qualified name such as `Color.RED` works only in a namespace variable of enum type.
+  The body fold (`camp_constant_fold.camp`) is typed and implements the literal-shape rules,
+  but needs a body state to resolve names and casts.
+- **Inline `float` and `double` constants are rejected today** (`UNSUPPORTED_CONSTANT_TYPE`).
+  D12 folds floating values in expressions and defaults. Whether a declaration may be an
+  inline `float` constant is a language question, so 1b folds floating values only where
+  floating expressions already compile (bodies in 1d, defaults in 1c) and leaves the
+  rejection alone. **Owner question:** should `inline float`/`inline double` become valid?
+- **Residual expressions need a tree.** A residual keeps its folded subexpressions, so the
+  evaluator must know each node's folded-ness; the text parser cannot print one. So 1b is a
+  tree-based evaluator over syntax for declarations, defaults and attribute arguments, with
+  name resolution kept from the old evaluator and cast types resolved through
+  `expressionExplicitType`. Residual composition: a node is residual when any operand is, and
+  prints as its folded operands joined by the operator, with minimal parentheses by
+  precedence. A named constant that is residual substitutes its residual text.
+- **Until 1d, bodies keep the target-materialized value.** A residual constant also keeps the
+  value computed for the selected target, so existing body binding and lowering are unchanged
+  until 1d makes lowering emit the residual. This keeps groups 03 and 10 stable in 1b.
+- **Two front-ends, one arithmetic core.** Lowering sees bound executable trees, not syntax.
+  1d adds a fold over bound trees. To keep one evaluator in substance, the typed operations
+  (binary, unary, conditional, cast, shifts, overflow) move into one value module shared by
+  the syntax front-end (declarations, defaults, attribute arguments) and the bound-tree
+  front-end (code). Unifying the two front-ends further is possible later and not required.
+- **D9 in 1b.** Residual overflow is checked by evaluating the residual against every target in
+  the catalog; the `sizeof(NativeWord)` test of `camp_constant_semantics_tests.camp` is
+  replaced by a residual-text assertion.
+- **Existing test to change in 1b.** `assertConstantTargetValues` expects a target-dependent
+  `sizeof` to fold to a number; it must expect `RESIDUAL` text and the materialized value.
