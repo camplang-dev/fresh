@@ -3241,6 +3241,10 @@ SemanticExecutableValueId semanticExecutableLowerExpressionCore(
 				result.getReferencedSymbol());
 			SemanticConstantDescriptor constant = state.constants == null ? default
 				: state.constants.findConstantBySymbol(result.getReferencedSymbol());
+			SemanticExecutableValueId residual = (uint)constant.symbol == 0 ? (SemanticExecutableValueId)0
+				: semanticExecutableAppendResidual(state, constant, result);
+			if (!residual.isNone())
+				return residual;
 			if ((uint)constant.symbol != 0)
 				semanticExecutableSetConstantLiteral(&result, constant);
 			else if (signature.isNone()
@@ -3546,6 +3550,10 @@ SemanticExecutableValueId semanticExecutableLowerExpressionCore(
 			: state.constants.findConstantBySymbol(bound.referencedSymbol);
 		if ((uint)enumValue.symbol != 0)
 		{
+			SemanticExecutableValueId residualEnum = semanticExecutableAppendResidual(state,
+				enumValue, result);
+			if (!residualEnum.isNone())
+				return residualEnum;
 			semanticExecutableSetConstantLiteral(&result, enumValue);
 			return semanticExecutableAppendValue(state, result);
 		}
@@ -6000,6 +6008,10 @@ SemanticExecutableValueId semanticExecutableAppendDefaultValue(
 		return literal;
 	SemanticExecutableValueDescriptor value = makeSemanticExecutableValue(parameter.getType(),
 		state.signature.symbol, (SymbolId)0, call.id, { state.document, call.span });
+	SemanticExecutableValueId residualDefault = semanticExecutableAppendResidual(state,
+		folded.descriptor, value);
+	if (!residualDefault.isNone())
+		return residualDefault;
 	semanticExecutableSetConstantLiteral(&value, folded.descriptor);
 	return semanticExecutableAppendValue(state, value);
 }
@@ -11127,4 +11139,153 @@ void semanticAsyncLowerDoWhile(
 	else
 		semanticExecutableLowerStatement(state, bodySyntax, bodyBlock);
 	state.statementBlock = enclosing;
+}
+
+/// One result on the stack while a residual constant's steps are bound: the value computed so far,
+/// or an integer literal that waits for the type of the operand it combines with.
+struct ResidualOperand
+{
+	SemanticExecutableValueId value;
+	SemanticTypeId type;
+	bool waiting;
+	long literal;
+}
+
+/// Binds the residual constant [constant] as the operations that compute it, so that the target which
+/// runs the body decides its value, not the target which analyzed it. [template] supplies the source
+/// provenance. Returns none when the steps cannot be bound, and the caller then takes the value for
+/// the selected target.
+SemanticExecutableValueId semanticExecutableAppendResidual(
+	SemanticExecutableBindState* state,
+	SemanticConstantDescriptor constant,
+	SemanticExecutableValueDescriptor template)
+{
+	if (!constant.residual || constant.programInvalid || constant.programLength == 0)
+		return (SemanticExecutableValueId)0;
+	fixed ResidualOperand[CONSTANT_PROGRAM_CAPACITY] stack = default;
+	uint depth = 0;
+	for (uint stepIndex = 0; stepIndex < constant.programLength; stepIndex++)
+	{
+		SemanticConstantStep step = constant.program[stepIndex];
+		if (step.kind == SemanticConstantStepKind.LITERAL)
+		{
+			stack[depth++] = { (SemanticExecutableValueId)0, default, true, step.value };
+			continue;
+		}
+		if (step.kind == SemanticConstantStepKind.BOOLEAN)
+		{
+			SemanticTypeId boolType = state.types.getPrimitive(SemanticPrimitiveKind.BOOL);
+			SemanticExecutableValueDescriptor flag = residualValue(state, boolType, template);
+			setSemanticExecutableValueKind(&flag, SemanticExecutableValueKind.BOOL_LITERAL);
+			setSemanticExecutableBooleanLiteral(&flag, step.value != 0);
+			stack[depth++] = { semanticExecutableAppendValue(state, flag), boolType, false, 0 };
+			continue;
+		}
+		if (step.kind == SemanticConstantStepKind.SIZEOF)
+		{
+			SemanticTypeId sizeType = state.types.getPrimitive(SemanticPrimitiveKind.NUINT);
+			SemanticExecutableValueDescriptor size = residualValue(state, sizeType, template);
+			setSemanticExecutableValueKind(&size, SemanticExecutableValueKind.SIZEOF);
+			setSemanticExecutableValueStorageType(&size, step.type);
+			stack[depth++] = { semanticExecutableAppendValue(state, size), sizeType, false, 0 };
+			continue;
+		}
+		uint arity = step.kind == SemanticConstantStepKind.BINARY ? 2u : 1u;
+		if (depth < arity)
+			return (SemanticExecutableValueId)0;
+		ResidualOperand right = stack[depth - 1];
+		ResidualOperand left = arity == 2 ? stack[depth - 2] : right;
+		depth -= arity;
+		if (arity == 2)
+		{
+			// A literal takes the type of the operand it combines with.
+			if (left.waiting && right.waiting)
+				return (SemanticExecutableValueId)0;
+			if (left.waiting)
+				left = residualMaterialize(state, left, right.type, template);
+			else if (right.waiting)
+				right = residualMaterialize(state, right, left.type, template);
+			if (left.value.isNone() || right.value.isNone())
+				return (SemanticExecutableValueId)0;
+		}
+		else if (right.waiting)
+		{
+			// A literal that is converted or negated has no partner; hold it as the widest integer.
+			right = residualMaterialize(state, right,
+				state.types.getPrimitive(SemanticPrimitiveKind.LONG), template);
+			left = right;
+		}
+		SemanticExecutableValueKind kind = SemanticExecutableValueKind.UNARY;
+		SemanticTypeId resultType = right.type;
+		if (step.kind == SemanticConstantStepKind.CONVERSION)
+		{
+			kind = SemanticExecutableValueKind.CONVERSION;
+			resultType = step.type;
+		}
+		else if (step.kind == SemanticConstantStepKind.BINARY)
+		{
+			bool comparison = step.operation == SemanticExecutableOperator.EQUAL
+				|| step.operation == SemanticExecutableOperator.NOT_EQUAL
+				|| step.operation == SemanticExecutableOperator.LESS
+				|| step.operation == SemanticExecutableOperator.LESS_EQUAL
+				|| step.operation == SemanticExecutableOperator.GREATER
+				|| step.operation == SemanticExecutableOperator.GREATER_EQUAL
+				|| step.operation == SemanticExecutableOperator.LOGICAL_AND
+				|| step.operation == SemanticExecutableOperator.LOGICAL_OR;
+			bool shift = step.operation == SemanticExecutableOperator.SHIFT_LEFT
+				|| step.operation == SemanticExecutableOperator.SHIFT_RIGHT;
+			// Operands of different types would need the conversions the binder applies to source.
+			if (left.type != right.type && !shift)
+				return (SemanticExecutableValueId)0;
+			kind = comparison ? SemanticExecutableValueKind.COMPARISON
+				: SemanticExecutableValueKind.BINARY;
+			resultType = comparison ? state.types.getPrimitive(SemanticPrimitiveKind.BOOL)
+				: left.type;
+		}
+		else if (step.operation == SemanticExecutableOperator.LOGICAL_NOT)
+			resultType = state.types.getPrimitive(SemanticPrimitiveKind.BOOL);
+		SemanticExecutableValueDescriptor operation = residualValue(state, resultType, template);
+		setSemanticExecutableValueKind(&operation, kind);
+		if (kind == SemanticExecutableValueKind.CONVERSION)
+			setSemanticExecutableValueConversion(&operation, classifySemanticConversion(
+				state.types, right.type, resultType, state.target));
+		else
+		{
+			setSemanticExecutableValueOperator(&operation, step.operation);
+			if (kind == SemanticExecutableValueKind.UNARY)
+				setSemanticExecutableValueUnaryForm(&operation, SemanticExecutableUnaryForm.PREFIX);
+		}
+		setSemanticExecutableValueOperands(&operation, state.executable.getOperandCount(), arity);
+		SemanticExecutableValueId id = semanticExecutableAppendValue(state, operation);
+		if (arity == 2)
+			semanticExecutableAppendOperand(state, { id, left.value });
+		semanticExecutableAppendOperand(state, { id, right.value });
+		stack[depth++] = { id, resultType, false, 0 };
+	}
+	if (depth != 1 || stack[0].waiting || stack[0].value.isNone() || state.failed)
+		return (SemanticExecutableValueId)0;
+	if (stack[0].type == constant.type)
+		return stack[0].value;
+	return semanticExecutableConvertValue(state, stack[0].value, constant.type, true);
+}
+
+/// Creates a value of [type] that has the provenance of [template].
+SemanticExecutableValueDescriptor residualValue(
+	SemanticExecutableBindState* state,
+	SemanticTypeId type,
+	SemanticExecutableValueDescriptor template) =>
+	makeSemanticExecutableValue(type, template.getCauseSymbol(), (SymbolId)0, template.getSyntax(),
+		template.getLocation());
+
+/// Gives the waiting literal [operand] the type [type].
+ResidualOperand residualMaterialize(
+	SemanticExecutableBindState* state,
+	ResidualOperand operand,
+	SemanticTypeId type,
+	SemanticExecutableValueDescriptor template)
+{
+	SemanticExecutableValueDescriptor literal = residualValue(state, type, template);
+	setSemanticExecutableValueKind(&literal, SemanticExecutableValueKind.INTEGER_LITERAL);
+	setSemanticExecutableIntegerLiteral(&literal, operand.literal);
+	return { semanticExecutableAppendValue(state, literal), type, false, 0 };
 }

@@ -659,7 +659,7 @@ Phase 1 is split so that each part is verified and committed alone:
 | 1a | Metadata value rows from the existing evaluator: every enum member, inline constant and constant static or namespace variable gets a `value` row with its type, folded text and bits. Schema 1.4. Reader view `CampMetadataValueView`. | Done 2026-11-08 |
 | 1b | One value-class evaluator replacing the text-based parser's `long` arithmetic: bool, char, null, `float`/`double` (D12), `ulong` above `long` maximum, target-independent `sizeof` folds (D8), target-dependent facts kept as residual expressions. Declaration, enum and static-field initializers only. | Done 2026-11-08 |
 | 1c | Parameter defaults stored as folded text; call sites lower a constant-expression default as its folded constant. Attribute arguments need no folding (see notes). | Done 2026-11-08 |
-| 1d | Lowering emits folded constants and target-agnostic residuals; owner-module lowering tests; one full macOS golden run. | Not started |
+| 1d | Lowering folds literal-only expressions to one constant and keeps target-dependent sizes and residual constants unbound in portable WIR; owner-module tests; one full macOS golden run. | Done 2026-11-08 |
 | 1e | Conformance compares values. | Not started |
 
 #### 1a — decisions and findings
@@ -816,3 +816,56 @@ and workspace (21) suites pass, as do golden groups 03, 04, 05, 10 and 24 and th
 - **Bootstrap gotcha.** `signatures.getParameter(signature.getId(), i).getDefaultValue().length` emits C that
   passes `&SemanticSignatureDescriptor_getId()` with no receiver (the call result is used as the receiver
   of the nested call). Store the id and the parameter in locals first.
+
+#### 1d — decisions and findings
+
+Done 2026-11-08. The semantics (41), metadata (21), service (66), packages (6), cli (30), lowering (39),
+wir (17) and workspace (21) suites pass. One full macOS golden run: 872 passed, 1 failed, 68 skipped;
+the failure (04-1-35) was fixed and group 04 rerun (59 passed). Groups 03, 05, 10 and 24 and the
+permanent-ID check pass unchanged. No Windows or Linux sweep was run.
+
+- **What "portable" means here.** Lowering has two modes. With a selected target (every `campc build`
+  today, which defaults to the host) native-width types, pointers and `sizeof` get the target's widths in
+  the WIR. With no target, native-width types are explicit (`nativeWidth`) and the WIR is portable.
+  Only the portable mode can keep a size unbound, and only owner-module tests reach it, because the CLI has
+  no portable mode yet (B7.23 owns that). 1d makes the constants half of that gate true.
+- **Folding (`camp_scalar_fold.camp`, camp-lowering).** `scalarFoldConstant` folds unary, binary,
+  comparison, logical, conversion and conditional values whose leaves are integer or boolean literals, and
+  the scalar lowering emits one CONSTANT. It uses the run-time rules: an operation that would overflow,
+  divide by zero or shift out of range does not fold and keeps its run-time form; a narrowing conversion
+  wraps. Folded values are signed immediates, like written literals (an unsigned immediate above `long`
+  maximum is not encodable). Not folded: floating point (bit-exactness against the interpreter and the C
+  targets is unproven), characters (width), and any type whose width a target decides when none is
+  selected. With a selected target, `nint`/`nuint` and `sizeof` of a laid-out type fold too, so
+  `PB = sizeof(nuint) * 8` is still one constant in a target build, as before.
+- **Bound sizes.** New operand kind `LoweringOperandKind.BOUND_SIZEOF` (immediate 1 `nint`, 2 `nuint`, 3 a
+  data pointer). Without a target, `sizeof` of those types lowers to it, and `camp_wir_emit` emits
+  `LOAD.BC` of a `SIZEOF` constant expression over the WIR native types, which Waystone binds per target.
+  The structural size of other types still comes from the selected layout (struct and class layouts are not
+  portable yet; recorded as the remaining B7.23 work). The operand validator accepts the new kind.
+- **Residual constants.** The evaluator now keeps, beside the text, a postfix program for each residual
+  value (`SemanticConstantStep`: literal, boolean, sizeof, unary, binary, conversion; up to 16 steps). A
+  conditional, a floating or null operand, or a longer expression marks the program unusable and a body then
+  takes the selected-target value, as in 1b. A body that names a residual constant (and a residual default)
+  binds the program as ordinary executable values, so `WORD` lowers exactly like `sizeof(nuint) * 3`. A
+  literal takes the type of the operand it combines with; operands of different types decline.
+- **Tests.** Camp-lowering: `loweringFoldsConstantExpressions` (one constant for `2 + 3 * 4`, a folded part
+  plus one operation for `value + (2 + 3 * 4)`, logical and shift and cast and conditional cases),
+  `loweringKeepsTargetSizesBound` (a bound `nuint` or pointer size and only its target-dependent part
+  remain; a residual constant emits the same operations as the written expression; a plain constant is one
+  literal). Camp-wir: `wirPortableSizeBinding` emits a portable module and runs it, and the bound sizes come
+  out as the host's native size. Three existing tests changed because they relied on unfolded operations:
+  the log-intrinsic test (`!false` is now a constant; it uses a parameter), the WIR register-capacity test
+  (it now needs a run-time operand to overflow), and the dispatch test (the object size may arrive folded,
+  signed or unsigned).
+- **Findings.** `isLoweringOperandKind` bounds the valid operand kinds numerically, so a new kind must extend
+  it. A native-width scalar classification exists only without a target, which is what keeps the bound size
+  from firing in a target build. The interpreter evaluates a bound size for the host regardless of the
+  `target` argument it is given, so a test cannot show two targets disagree; the WIR itself holds no size.
+- **D9 still deferred.** Residual overflow is checked against the selected target only. The residual
+  program makes the all-targets check possible later (evaluate the steps against each catalog target), but it
+  needs the catalog in `bindSemanticConstants`; not done.
+- **Remaining for Phase 1.** 1e (conformance compares values). The static-field global initializer of a
+  residual constant still carries the selected-target value (data, not code); a `LOAD.BC`-style initializer
+  needs a constant-expression initializer for globals, which `addLiteralExpr` at the global emission site
+  would have to become.
