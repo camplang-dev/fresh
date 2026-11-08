@@ -29,10 +29,13 @@ Prefer, in order:
 2. `errors`: compile ordinary Camp source whose rejection is the contract, then
    compare canonical compiler diagnostics;
 3. `tokens` or `cst`: only when the lexical stream or concrete syntax shape is
-   itself the contract.
+   itself the contract;
+4. `api`: only when the declared metadata of a module's exported or public
+   surface is itself the contract (see Api mode).
 
-These four modes are the complete set. Do not add AST, semantic, expansion,
-lowering, lowered-Camp, metadata, API, build-graph, or WIR golden modes. Lane
+These five modes are the complete set. Do not add AST, semantic, expansion,
+lowering, lowered-Camp, build-graph, WIR, or metadata-snapshot golden modes
+(`api` prints Camp source, never a table dump). Lane
 prefixes such as `SEM`, `EXP`, or `LOW` state intent and ownership; those cases
 still use `output` or `errors`.
 
@@ -112,6 +115,7 @@ The first source line selects exactly one mode:
 //!expected cst
 //!expected output
 //!expected errors
+//!expected api
 ```
 
 The preamble is a harness comment, not Camp syntax, and must be line 1. A
@@ -164,6 +168,7 @@ without opening, parsing, projecting, compiling, executing, or comparing source.
 | `cst` | `CASE.expected.json` | `CASE.actual.json` |
 | `output` | `CASE.expected.txt` | `CASE.actual.txt` |
 | `errors` | `CASE.expected.txt` | `CASE.actual.txt` |
+| `api` | `CASE.expected.txt` | `CASE.actual.txt` |
 
 An expected file with the wrong extension for its mode is an infrastructure
 failure.
@@ -281,6 +286,33 @@ Paths are fixture-local or absent. Absolute paths, machine names, addresses,
 allocator values, host details, cache facts, and nondeterministic IDs are never
 written.
 
+## Api mode
+
+An `api` fixture compiles ordinary Camp source (a single file, or the root
+module of a project) and compares the **Camp source projection** of the
+module's `camp.api` metadata: its authored `export` declarations, or its
+`export` and `public` declarations, printed as Camp declarations with no bodies.
+The directive is `//!expected api` (default level `public`) or
+`//!expected api export`; in a project root it follows `# ` as for the other
+modes. The projection prints the declarations as written: it contains no
+compiler-generated declarations, no layout and no native names (except an
+authored `@symbol`), and constant values print folded where they can be
+evaluated at build time. Text is the same output as `campc metadata camp`.
+
+Every `api` fixture also runs three self-checks, and a failed check fails the
+fixture with its own message, never as expected output:
+
+1. the projected text analyzes as a standalone module with no diagnostics;
+2. projecting that module again at the same level gives the same text;
+3. `campc api compare` between the original and re-analyzed metadata reports no
+   difference for the printed declarations (the `@awaitwith` and `@noawait`
+   rows, which the projection omits by design, are ignored).
+
+An `api` fixture has no bootstrap oracle; its header says so. It tests the
+metadata, not expansion or lowering: a generated symbol is covered by an
+`output` fixture that uses it, never by an `api` fixture. Do not bless an
+expected file that omits a fact the metadata should carry.
+
 ## Portable fixture source
 
 `output` and `errors` sources are ordinary Camp so they can later run unchanged
@@ -312,8 +344,8 @@ files. Expected/actual naming and the no-blind-blessing lifecycle stay as
 described above.
 
 An active `.camp` starts with the same `//!expected` directive and supports
-all four modes. An active project root starts with a normal build-file comment
-`# //!expected output` or `# //!expected errors`, then uses ordinary build
+all five modes. An active project root starts with a normal build-file comment
+`# //!expected output`, `# //!expected errors` or `# //!expected api`, then uses ordinary build
 arguments to select explicitly named same-stem local sources. The harness
 supplies only its own root and local helper text in memory, never host-file
 fallback; production build collection resolves arguments and source selection.

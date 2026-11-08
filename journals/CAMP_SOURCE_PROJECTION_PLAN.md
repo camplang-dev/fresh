@@ -1,0 +1,651 @@
+# Camp Source Projection: Assessment and Implementation Plan
+
+Status: accepted, 2026-11-08. The intent below is the owner's, and decisions
+D1–D13 are approved (Section 9). Implementation is under way; Section 13
+records the progress. Read Section 12 before starting a phase. Removal trigger: fold the accepted decisions into
+the canonical plans, the semantics documents and the golden standard, then delete
+this file when the last phase closes.
+
+## 1. Intent
+
+A metadata serializer prints a module's `camp.api` metadata as Camp source:
+declarations only, no code. Its purpose is to test the **metadata**: that it is
+accurate and complete. It does not test expansion or lowering.
+
+Owner decisions on the projection (2026-11-08):
+
+- **One form only: the Camp form.** No lowered or expanded output mode.
+- **No compiler-generated declarations.** Generated symbols do not appear.
+- **Expandable constructs stay in Camp form.** Iterators and async functions
+  print as they are written (`struct iter`, `async`). Arrays, optionals,
+  callable values and `thrown` print as source types.
+- **Visibility is the only option:** exported declarations only, or exported
+  and public declarations.
+- **Class layout is not exposed** at either level.
+- **Declarations print in source order. Modifiers and attributes print in one
+  canonical order** (Section 7.3).
+- **Spec-defined generated symbols are tested by use.** When we need to know a
+  generated symbol exists, an ordinary `output` golden accesses it.
+- **Golden rules change only slightly** (Section 6).
+- **D1–D13 are accepted as recommended,** except D3, which the folding decision
+  below replaces, and D8, which is amended because Camp has no `alignof`.
+
+Owner decision on constant values (2026-11-08):
+
+- **Fold every constant value at build time, wherever it can be evaluated:** in
+  metadata and throughout the build.
+  - This covers inline constants, enum values, parameter defaults, attribute
+    arguments, and every constant subexpression in a body.
+  - A value that depends on runtime, or on AOT or materialization facts
+    (configuration flags, layout, architecture), keeps its expression form.
+  - Every part of that expression that can be evaluated at build time is still
+    folded.
+- **Enum members always carry their value in the metadata,** including members
+  whose value is implicit.
+- **Build-wide constant folding is a prerequisite** of this plan.
+
+Further owner rulings (2026-11-08, after the first assessment):
+
+- **`@awaitwith` and `@noawait` are not caller information.** They are
+  implementation-only instructions to the compiler. The projection omits both
+  from the extern declarations it prints (semantics 08 already says API headers
+  omit them; the resumer stays an ordinary parameter). The metadata may keep
+  them as source attributes, and the conformance self-check ignores them
+  (Section 7.6).
+- **P4 is approved:** edit the bootstrap semantics documents (semantics 11, 12
+  and 14) in Phase 0. No bootstrap parity work follows from it unless the
+  bootstrap's API output must match the new folding rule (D13).
+- **BUG-537, BUG-538 and BUG-539 will be fixed in the bootstrap before
+  implementation starts.** BUG-538 is the form G11(c) takes today.
+- **The implementer always uses the Release bootstrap `dev/bin/campc`.** If a
+  newer Release build is needed, the implementer may build it before Phase 1
+  without asking.
+- **G10 is handled as it falls out.** It depends on tickets `72ed` and `3290`
+  (Section 5).
+- **The new printer's file names are the implementer's call,** within the
+  collision note in 7.4.
+
+## 2. Summary
+
+- **The projection meets the testing requirements.** Expected files are Camp
+  declarations, readable without knowing the schema. Because the output is
+  valid Camp, it can check itself. It must re-analyze, project again to the same
+  text, and conform to the original image (Section 7.6).
+- **Constant folding is the first piece of work** (Section 4), and it is
+  substantial. Beta has two separate evaluators, and neither is used to emit
+  folded code. Lowering emits arithmetic on constants as written. The
+  inline-constant evaluator bakes the selected target's `sizeof` into a value,
+  which breaks both the folding rule and B7.23's portable-WIR criterion.
+  Defaults and attribute arguments are stored only as source text. The
+  semantics documents currently say lowering emits constant expressions "as
+  written", so they need amending.
+- **The printer is straightforward. The rest of the work is completing the
+  metadata.** Besides values, the image has no documentation, no constant or
+  global types, no type-level generic constraints, and empty member visibility
+  for exported types (Section 5).
+- **It supports the open B7.23 gate.** That gate requires compiled-package
+  consumers to see what source consumers see, and portable WIR with no
+  selected-target facts. Folding with residual target-dependent expressions,
+  plus complete `camp.api` values, serves both.
+
+## 3. What exists today
+
+This was checked against beta `9870eead` and a Debug `campc` on macOS (built
+before the last three commits; the metadata findings were re-run on it on
+2026-11-08 and still held). The probe inputs are in `beta/tmp/p115/` (ignored).
+Probe with a freshly built beta `campc`. Beta itself is always built with the
+Release bootstrap `dev/bin/campc`.
+
+- **Commands.** `campc metadata emit INPUT --output FILE`, `campc metadata json
+  INPUT` and `campc api compare A B` exist. The input is a single `.camp` file
+  or a metadata `.wir` image. A `.campbuild` is not accepted.
+- **Schema.** `camp.api` 1.3 has 19 tables. Several already have value columns:
+  - `value.source_value` (STRING32) and `value.evaluated_bits` (U64);
+  - `parameter.default_value` (STRING32);
+  - `attribute.value` (STRING32).
+- **Views.** Each declaration row has participation bits. The SOURCE bit marks
+  authored declarations, and the PUBLIC bit marks both `public` and `export`
+  declarations. Generated declarations carry the GENERATED flag. The visibility
+  column separates `export` from `public`.
+- **Reader, JSON projection and conformance.**
+  - `readCampMetadata` gives per-table accessors over the mapped image.
+  - `writeCampMetadataJson`'s sink, options and result shape is the template for
+    the new writer.
+  - `api compare` matches declarations by stable key and reports differences.
+- **Harness.** Four modes: `tokens`, `cst`, `output` and `errors`. A project
+  golden compiles in process through `CompilerService.compileRequest`.
+- **Bootstrap.** It writes an `_api.camp` with `export extern` forms. It is a
+  spelling reference only and not an oracle.
+
+## 4. Prerequisite: build-wide constant folding
+
+### 4.1 What beta does today
+
+| ID | Finding | Evidence |
+|---|---|---|
+| F1 | There are two evaluators. They overlap, and neither is general. | The inline-constant and enum evaluator (`camp-semantics/src/camp_constant_bind.camp`) re-parses initializer source text with its own small parser. It handles integer, boolean, null and text kinds, casts, `sizeof` and references to other constants. The body fold (`camp_constant_fold.camp`) walks syntax trees, but its results feed only literal typing and overflow diagnostics. It does not fold `float` or `double`. |
+| F2 | Lowering does not fold. | WIR code entries: `return 14;` has 2. `return 2 + 3 * 4;` has 6. `int x = 2 + 3 * 4;` has 9. `A + 3 * 4` with `inline int A = 2;` has 6. `(int)E.R + 8` has 5. |
+| F3 | Named constants and enum values are folded within their own definitions, then inlined. Implicit enum values are computed (`evaluateImplicitEnumValue`). Neither reaches the metadata. | `inline int B = 3 * 4;` arrives as 12, and `R = Q + 5` as 6. The metadata VALUE table holds fields only (G2, G3). |
+| F4 | `sizeof` inside an inline constant is evaluated against the selected target and stored as a literal. | `inline nuint PB = sizeof(nuint) * 8;` gives the same WIR as the literal `64` (3 entries). The body form `(int)(sizeof(nuint) * 8)` keeps the `sizeof` (5 entries). The evaluator's own doc says "Target-dependent sizeof values are materialized through the selected target façade." |
+| F5 | Parameter defaults and attribute arguments are kept only as source text. | `parameter.default_value` is `'3'` for `int b = 3`, with no evaluated form. `attribute.value` holds raw argument text. |
+| F6 | The specification says the opposite of the new rule. | `dev/docs/semantics/14` "Lowering": "Lowering emits the expression as written; … C evaluates the emitted expression". `dev/docs/semantics/12`: native emission folds `configured(...)` only at C emission, and an emitter should "consume the analyzer's computed constant value". `dev/docs/semantics/11` "Inline Constants": "The constant evaluator should remain intentionally small". |
+
+### 4.2 Target design
+
+- **One evaluator.** It works over bound expression trees and replaces the
+  text-based evaluator (F1). It computes a value for every expression node it
+  can:
+  - **Fully folded:** kind, type and value. Integer, boolean, character, null,
+    text, and `float` or `double` with IEEE-754 semantics and a single rounding
+    at each conversion, as semantics 14 already specifies.
+  - **Residual:** the expression, with every foldable subexpression replaced by
+    its value.
+- **What is foldable:**
+  - literals and named inline constants;
+  - enum members, explicit and implicit;
+  - unary, binary and conditional operators on foldable operands;
+  - short-circuit operators with a folded left operand;
+  - casts between types whose width is the same on every target;
+  - constant text and interpolation of constant text, where semantics 14
+    already allows it.
+- **What stays residual:**
+  - `sizeof` and layout facts of a type whose size depends on the target (D8);
+  - arithmetic and casts involving `nint`, `nuint` or pointer widths;
+  - `configured(...)` and configuration flags;
+  - anything evaluated at run time.
+
+  A residual expression keeps its folded parts, so `sizeof(nuint) * (4 + 4)`
+  becomes `sizeof(nuint) * 8`.
+- **Diagnostics.** Overflow and shift errors are reported from the same
+  evaluator, as now. For a residual expression whose overflow depends on the
+  target, D9 decides between checking against every target in the catalog at
+  build time and deferring the check to materialization.
+- **Lowering.**
+  - A fully folded expression is emitted as one constant.
+  - A residual expression is emitted with its folded parts as constants and the
+    rest as instructions, or as a WIR constant expression, which Waystone
+    already supports (CONST_EXPR with a SIZEOF kind). Its target-dependent
+    value is then settled at materialization.
+  - The WIR stays target-agnostic. This fixes F4.
+- **Metadata.**
+  - Enum members get VALUE rows, all of them, with the evaluated value.
+  - Inline constants get VALUE rows with their type and either the folded value
+    or the residual expression.
+  - Static fields and globals get VALUE rows with their type.
+  - Parameter defaults and attribute arguments store the folded text.
+  - The representation is decided by D10.
+- **Specification.** Semantics 14 "Lowering", semantics 12 (emission folding)
+  and semantics 11 (constant evaluator scope) must be amended to the new rule
+  (P4).
+
+### 4.3 Evidence
+
+- **`api` goldens show the folded values directly:**
+  - every enum member's value;
+  - a constant written as an expression, such as `B = 3 * 4`, printed as `12`;
+  - a residual such as `sizeof(nuint) * 8`;
+  - a default that refers to a constant, printed as its value;
+  - an attribute argument that is a constant expression.
+- **`output` goldens** keep checking that folded and unfolded paths compute the
+  same results. The existing value, overflow and conversion goldens in groups
+  03 and 10 must keep passing unchanged.
+- **Lowering shape is not visible to a golden.** Owner-module `@test` tests in
+  `camp-lowering` assert it, per the standard's rule for facts no fixture
+  observes:
+  - a folded expression emits one constant;
+  - a residual keeps exactly its target-dependent part;
+  - no selected-target value appears in portable WIR.
+
+## 5. Metadata gaps the projection would expose
+
+| ID | Finding | Evidence | Severity |
+|---|---|---|---|
+| G1 | Documentation is never emitted. Doc comments are lexer trivia only. | `///` on `Point` and `sum` gave 0 documentation rows. | High. It is a feature of its own. |
+| G2 | Enum members have no values in metadata. | `GREEN = 5` and `AB = A \| B` are lost. Closed by Section 4. | High |
+| G3 | Inline constants, static fields and globals have no type and no value. | `export inline int LIMIT = 40;` has neither. Closed by Section 4. | High |
+| G4 | Parameter attributes are recorded on the callable, with no parameter reference. | `@awaitwith` has `owner_parameter = null`. | Medium |
+| G5 | Declaration-level attributes are not emitted. | Attribute rows come only from `signatures.getAttribute`. | Medium |
+| G6 | A static class looks like an ordinary class (no static flag; reads PUBLIC). | `static class Util` has kind 5, flags 0 and visibility 2. | Medium |
+| G7 | Type-level generic parameters have no GENERIC rows. | `struct Box<T>` has none; `pick<T>` has one. | Medium |
+| G8 | A constructor's declaration row is named `public`. | `public Box(int side)` gives declaration name `public`. | Low; a symbol-naming bug. |
+| G9 | Members of an exported type are FILE_PRIVATE and outside the PUBLIC view. | `Point.x`, `Point.y` and `Shape.area` have visibility 0 and participation 17. | High; D2 rules that struct fields print at the struct's level. |
+| G10 | Export projections are never emitted. | The PROJECTION table has 0 rows. Beta accepts only `export Std::X`; every other projection form fails analysis. Tickets `72ed` (implement projections) and `3290` (validation coverage) are open. | Medium. Blocked on `72ed`: close the metadata and printer side only after beta can analyze the form. |
+| G11 | Robustness bugs (a)–(c), below this table. | Exit 139; bare status 10. | Medium for tooling |
+| G12 | The metadata commands do not accept `.campbuild` input. | `openCampCliMetadataInput` handles only `.camp` and `.wir`. | Medium |
+| G13 | Declaration rows are ordered by key hash. | Rows interleave owners. | None; the printer orders by source position. |
+| G14 | Top-level functions are recorded with callable kind METHOD. | `count`, `later` and `main` have kind 2. | Low |
+
+The G11 robustness bugs:
+
+- (a) `metadata emit` and `metadata json` crash on a source with semantic
+  errors.
+- (b) `campc analyze` prints only "status 10", with no diagnostic text, for
+  some errors.
+- (c) An `extern async` declaration with `@awaitwith` gives the same bare
+  status 10 failure. This is now bootstrap BUG-538 (the generated API of an
+  exported async function with a resumer parameter is rejected by its own
+  consumers), to be fixed before implementation. The projection does not print
+  `@awaitwith`, so it does not depend on the fix.
+
+Related observation, not in scope: a package WIR from `campc build` carries no
+`camp.api` set. B7.23 and B6.9 need that; this plan projects from analysis or
+metadata-only images.
+
+Plan-status note: B6.8 is checked, but its emission of complete docs and values
+is not met in current output. The fixes go under B7.23 (D7).
+
+## 6. Rule and specification changes
+
+| ID | Rule today | Where | Amendment |
+|---|---|---|---|
+| P1 | The golden standard bans metadata and API golden modes, among others. | `journals/standards/factorytest-golden-testing.md` | Allow one more mode, `api`: the Camp source projection of a module's export or public declarations, with the self-checks in 7.6. All other bans stay, including lowered-Camp. |
+| P2 | "No … metadata or WIR snapshots"; 24-3 rows are EXCLUDED. | `camp-testsuite/CHECKLIST.md` contract | Add evidence code `M`: a Camp source projection, not a snapshot. Reclassify the Camp-visible 24-3 rows (7.7). 24-3-02 and 24-3-03 stay excluded. |
+| P3 | No textual Camp projection is named. | Architecture plan §10.5 | Name the Camp source projection beside Camp JSON, as a requested projection that is never a dependency input. |
+| P4 | Lowering emits constant expressions as written, emission folds `configured(...)`, and the constant evaluator stays small. | `dev/docs/semantics/14` "Lowering"; `semantics/12` "Requirement-Aware Native Emission" and inline constants; `semantics/11` "Inline Constants" | State the new rule: fold everything foldable at build time, with residual expressions for target, configuration and runtime facts. These are bootstrap repository documents. The edit is approved (D13): make it in Phase 0. |
+
+## 7. Projection design
+
+### 7.1 What is printed
+
+- **Declarations.** A declaration prints when it is authored (SOURCE
+  participation and no GENERATED flag) and visible at the chosen level.
+  - At `export`: `export` declarations and the members they expose.
+  - At `public`: `public` and `export` declarations and the members they
+    expose.
+- **Members of a visible type.**
+  - Fields of a by-value struct: printed at the struct's level (D2).
+  - Interface methods and enum members: always printed.
+  - Class instance fields: never printed. A class is printed as an `extern`
+    class with its visible methods, constructors, destructor, properties and
+    static members.
+  - Static class: printed as a container only when it holds a visible member,
+    with no visibility of its own.
+- **Values** are printed from the metadata's folded values (Section 4):
+  - every enum member as `NAME = value`, implicit members included;
+  - inline constants as their value, or their residual expression;
+  - parameter defaults and attribute arguments as their folded value or
+    residual expression.
+- **Types** are spelled as source spells them, with the visibility projection
+  semantics 11 requires: a hidden `V` in `void<V>` or `C<V>` prints as `void*`
+  or `C`.
+- **Never printed:**
+  - compiler-generated declarations, including the hidden callable generated
+    for a lambda (it has no metadata row), the async completion parameter and
+    async frames, and the state types of iterators;
+  - class layout;
+  - native or ABI names, except an authored `@symbol`;
+  - `internal` and file-private declarations;
+  - bodies.
+
+### 7.2 Output style
+
+- **Header.** No module identity, version, path or fingerprint.
+- **Namespaces.** One namespace prints as a file-level `namespace X;`. Several
+  print as namespace blocks with qualified cross-namespace references.
+- **Order.** Declarations and members print in source order.
+- **Layout.** Tabs and Allman braces, per `camp-coding-style.md`. One blank line
+  between top-level declarations and between members that have doc comments.
+- **Bodies and `extern`.** No bodies. Callables, constructors, destructors and
+  classes print with `extern`, so the text re-parses (D1). Structs, interfaces
+  and enums print in full.
+- **Resumer parameters.** `@awaitwith` and `@noawait` are not printed on an
+  `extern async` declaration (D4). They are implementation-only, and the
+  language rejects `@awaitwith` on an extern declaration. The resumer prints as
+  an ordinary parameter.
+- **Availability.** `requires (EXPR)` on its own line above the declaration,
+  printed from the normalized condition DAG. Each declaration prints its own
+  effective condition. The spelling of the DAG's XOR node must be confirmed
+  against the configuration-expression grammar.
+- **Literals** (D11):
+  - integers: decimal, with a leading `-` when negative and no suffix where the
+    declared type fixes the type;
+  - `true`, `false` and `null`;
+  - characters and text: Camp literals with canonical escapes;
+  - floating: shortest round-trip form, with `f` for `float`.
+
+  Inside a residual expression, a literal keeps the suffix it needs to keep its
+  natural type.
+- **Documentation.** `///` lines above the declaration, before any `requires`.
+  Records print in a fixed order: summary, remarks, type parameters, parameters,
+  returns, exceptions, examples, then the remaining kinds in schema order.
+
+### 7.3 Canonical modifier and attribute order
+
+No style guide fixes a modifier order. Beta's parser accepts most orders but
+enforces three:
+
+- a parameter mode before its lifetime or `const` (`out escaped`, `in const`);
+- `extern` before a result type's `escaped`;
+- `requires` before attributes.
+
+The order below follows those constraints and the dominant usage in beta
+sources: `public static` (139), `public inline` (195), `public override` (24),
+`sealed escaped` (9 to 5) and `extern escaped` (218).
+
+**Declarations**, top to bottom and left to right:
+
+1. `///` documentation lines.
+2. `requires (EXPR)`, on its own line.
+3. Attributes, one per line, sorted by name.
+4. Visibility: `export` or `public`.
+5. `extern`.
+6. `static`.
+7. Inheritance: `abstract`, `virtual`, `override` or `sealed`.
+8. `shadow`.
+9. `inline`.
+10. The kind:
+    - For a type: storage (`fixed`, then `escaped`), then the keyword.
+    - For a callable: `async` if present, then the result type (step 12). A
+      generator's result is `struct iter T` or `class iter T`.
+11. Name, generic parameter list, base list and implementation marker.
+12. Type qualifiers, wherever a type is spelled: lifetime (`escaped`, `scoped`
+    or `unscoped`), then `const` or `constof(...)`, then `volatile`, then the
+    type.
+
+**Parameters**, left to right:
+
+1. Attributes, sorted by name.
+2. One mode: `in`, `out`, `thrown`, `overload` or `prep`.
+3. Type qualifiers, as declaration step 12.
+4. Type, name, then `= default`.
+
+The receiver comes first. A trailing `within allocator` comes last. Parameters
+otherwise keep their source order, which is part of the signature.
+
+Example, after Section 4 and G9 are done: the `public` projection of a variant
+of the `m1.camp` probe.
+
+```camp
+namespace Demo;
+
+/// A point.
+export struct Point
+{
+	int x;
+	int y;
+
+	/// Sums the fields.
+	public extern int sum();
+}
+
+export enum Color: ushort
+{
+	RED = 0,
+	GREEN = 5,
+	BLUE = 6,
+}
+
+export inline int LIMIT = 40;
+
+export inline nuint POINTER_BITS = sizeof(nuint) * 8;
+
+export interface Shape
+{
+	int area();
+}
+
+export extern class Box: Shape
+{
+	public extern Box(int side, int scale = 40);
+
+	public extern int area(): Shape;
+}
+
+export extern class Loop
+{
+	public extern void resumeAsync(escaped once void() continuation);
+}
+
+export extern struct iter int count(int n);
+
+export extern async int later(int value, Loop* loop);
+
+requires (DEBUG)
+@symbol("demo_debug")
+export extern void debugOnly();
+```
+
+Here `BLUE = 6` is an implicit value made explicit. `POINTER_BITS` stays
+residual because `sizeof(nuint)` depends on the target, though a source `(4 + 4)`
+would print as `8`. If the source wrote `int scale = LIMIT`, the default prints
+as `40`.
+
+### 7.4 Components and APIs
+
+   **Name collision:** `camp-metadata/src/camp_metadata_source_project.camp`
+   already exists. It is the emitter, from bound source semantics to a metadata
+   image (`emitCampSourceMetadataWir`), the opposite direction from this plan.
+   Do not extend it, and do not give the new files names that read as
+   variants of it ("source_project", "source_projection"). The names below are
+   the default; the implementer may change them.
+1. **Text writer.** New: `camp-metadata/src/camp_source_text_writer.camp`. It
+   takes token-level calls and owns the rules in 7.2 and 7.3. Keep it
+   `internal`. When a code serializer starts, move it to the lowest module both
+   can reference.
+2. **Metadata walker.** New: `camp_metadata_camp_printer.camp`. It selects
+   declarations by 7.1 and builds the owner tree in source order. It spells
+   types through one recursive type printer, prints conditions from the DAG,
+   and prints values from the folded value representation (D10).
+3. **Public API.**
+   ```camp
+   public CampMetadataSourceResult writeCampMetadataSource(
+       const byte[] imageBytes, CampMetadataTextSink* sink, CampMetadataSourceOptions options)
+   ```
+   - The options hold the visibility level, a documentation switch, and the
+     byte and declaration bounds.
+   - The sink generalizes the JSON sink rather than adding a second interface
+     with the same methods.
+4. **Service.**
+   - Add `CompilerMetadataArtifact.copyCampSource(...)`, mirroring `copyJson`.
+   - Add metadata emission for a project's root module, so goldens and the CLI
+     project a module the way a build sees it.
+5. **CLI.**
+   ```text
+   campc metadata camp INPUT [--visibility export|public] [--no-docs] [--output FILE]
+   ```
+   - It writes to stdout unless `--output` is given.
+   - INPUT can be `.camp`, `.wir` or `.campbuild` (G12).
+   - The default visibility is `public`.
+6. **Error handling.** The metadata commands report diagnostics and fail
+   cleanly on a source with errors (G11).
+
+### 7.5 Harness mode
+
+- **Directive.** `//!expected api` or `//!expected api export`, in a single-file
+  golden or after `# ` in a project root. The default level is `public`.
+- **What is projected.**
+  - A single-file golden projects its own module.
+  - A project golden projects its root module, so a producer whose surface is
+    under test is the root of its own `api` golden.
+- **Expected file.** `<stem>.expected.txt`.
+- **Lifecycle.** Expected and actual handling follows the standard, unchanged.
+
+### 7.6 Self-checks
+
+These run on every `api` golden. A failed check fails the golden with its own
+message.
+
+1. **Re-analysis.** The projected text, analyzed as a standalone module with the
+   same module identity, has no diagnostics.
+2. **Idempotence.** Projecting the re-analyzed module at the same level gives
+   the same text.
+3. **Conformance.** `api compare` between the original image and the
+   re-analyzed image reports no differences for the printed declarations. Value
+   comparison must include folded values, so a wrong or missing value fails
+   here (Phase 1 extends conformance to cover values). The comparison ignores
+   `@awaitwith` and `@noawait` attribute rows, which the projection omits by
+   design (D4), and nothing else.
+
+### 7.7 Golden program and completeness
+
+- **One concern per golden,** with `// Purpose:` and a `// Covers:` line naming
+  the Camp facts shown.
+- **Coverage lint.** A tracked script compares the union of `Covers:` lines
+  against a list kept beside the printer, of every declaration kind, type form,
+  modifier, parameter mode, attribute and value kind (folded and residual). It
+  fails on any entry no golden covers.
+- **Checklist mapping** (existing IDs, after P2):
+
+| ID | Concern | Blocked by |
+|---|---|---|
+| 24-3-01 metadataViewFiltering | `export` versus `public` levels, member visibility, referenced types | G9 |
+| 24-3-02, 24-3-03 | Stay excluded; owner-module unit tests | n/a |
+| 24-3-04 metadataRequirements | `requires` on declarations and members, file-wide and enclosing combination | None |
+| 24-3-05 metadataPropertyFamily | Getter, setter and overload families as written | None |
+| 24-3-06 metadataTypeDetails | Bases, interfaces, members, generics, enum values and underlying type | Section 4, G6, G7, G9 |
+| 24-3-07 metadataCallableDetails | Modifiers, folded defaults, results, `out`, `thrown`, `async`, `iter`, capabilities | Section 4, G4 |
+| 24-3-08..10 | Documentation | G1 |
+
+  New `api` goldens are needed for inline constants (folded and residual),
+  globals, declaration attributes with constant arguments, and export
+  projections. Ask for each ID (D6).
+- **Generated symbols** are covered by `output` goldens that use them, never by
+  `api` goldens.
+- **No bootstrap oracle** for `api` goldens. Each header says so.
+
+## 8. Phases
+
+Each phase ends with targeted macOS runs only. Windows and Linux sweeps are the
+owner's call.
+
+| Phase | Work | Exit criteria | Size |
+|---|---|---|---|
+| 0 | Amendments P1–P4, including the bootstrap semantics edit. Tickets per gap (D7), including the G10 dependency on `72ed`. | Planning commit with the amendments. Tickets created with approval. Approved golden IDs recorded. | S |
+| 1 | **Constant folding (prerequisite).** One tree-based evaluator replacing the text evaluator. Residual expressions for target, configuration and runtime facts. Lowering emits folded constants and target-agnostic residuals, which fixes F4. Metadata VALUE rows for enum members (all), inline constants, static fields and globals. Folded defaults and attribute arguments. Conformance compares values. | Owner-module lowering and metadata tests from 4.3 pass. Existing group 03 and 10 goldens pass unchanged. No selected-target value in portable WIR. | L |
+| 2 | Text writer with the 7.2 and 7.3 rules; metadata walker, type and value printer; both visibility levels; `campc metadata camp` with `.campbuild` input (G12); clean failure on bad source (G11). | The probes print text that analyzes. Owner-module unit tests for ordering, spacing, type and value spelling. | M |
+| 3 | Harness `api` mode with the three self-checks; pilot goldens 24-3-04 and 24-3-05. | The pilots pass. A deliberately broken printer fails a self-check. | M |
+| 4 | Close G4–G10, each with an `api` golden; value goldens for Phase 1. | 24-3-01, 24-3-06, 24-3-07 and the approved value goldens pass. | L |
+| 5 | Doc-comment pipeline (G1). | 24-3-08..10 reclassified and passing. | L |
+| 6 | Coverage lint; checklist, standard, semantics docs and README sync. | The lint passes. Checklist rows and documents match. | S |
+
+Before implementation starts, the bootstrap fixes for BUG-537, BUG-538 and
+BUG-539 must have landed. If the Release `dev/bin/campc` then predates them or
+any other fix the work needs, rebuild it before Phase 1; this is authorized.
+
+Phase 2 does not depend on Phase 1 and can run alongside it. Phase 3's value
+goldens, and every value-bearing golden after it, wait for Phase 1. Phase 5 can
+run alongside Phase 4.
+
+## 9. Decisions
+
+Accepted (2026-11-08):
+
+| ID | Decision |
+|---|---|
+| D1 | Print `extern` forms that re-parse. |
+| D2 | Fields of a by-value struct print at the struct's level; class instance fields never print. |
+| D3 | Replaced by the folding decision: values are folded wherever they can be evaluated at build time, and enum members always carry their value. |
+| D4 | `@awaitwith` is omitted from an `extern async` declaration. |
+| D5 | Attributes are sorted by name. |
+| D6 | Reuse 24-3 IDs as mapped; ask per new ID. |
+| D7 | One tix ticket per gap, under B7.23; creating them needs approval. |
+
+Accepted (2026-11-08, second pass):
+
+| ID | Decision |
+|---|---|
+| D8 | Only `sizeof` operands whose size is the same on every target fold at build time: fixed-width primitives and structs made only of them, if the layout rules are target-independent. Everything else stays residual. Camp has no `alignof`. |
+| D9 | Overflow in a residual expression whose result width depends on the target is checked at build time against every target in the catalog, so errors stay at the source and portable WIR never fails to materialize. |
+| D10 | Reuse `value.source_value`, `parameter.default_value` and `attribute.value` to hold canonical value text: a literal when folded, a residual expression otherwise. Use `value.evaluated_bits` for folded scalars, and a value flag for "folded" versus "residual". Bump `camp.api` to 1.4 and record the column meaning in the compatibility rule. |
+| D11 | Decimal integers, shortest round-trip floats, canonical escapes, with suffixes only where a residual expression needs them (7.2). |
+| D12 | Fold `float` and `double` with IEEE-754 semantics and the single rounding semantics 14 specifies, so build-time and run-time results are bit-identical. |
+| D13 | The semantics edits (P4) are approved. File a bootstrap bug only if its API output must match the new folding rule; its C path already lets the C compiler fold. |
+
+No decisions are open.
+
+## 10. Risks
+
+- **Folding changes code everywhere.** Phase 1 touches every lowering of a
+  constant expression. Run the full macOS goldens once at the end of Phase 1,
+  then only targeted groups afterwards.
+- **Float folding.** It must match interpreter and target results bit for bit.
+  Fold only where the rules of D12 hold.
+- **Moving target.** Early `api` goldens will show missing information. Do not
+  bless an expected file that omits a known fact.
+- **Style churn.** Freeze 7.2 and 7.3 in Phase 2, before more than the pilots
+  exist.
+- **Single-file versus project analysis.** Project through the path the build
+  uses (7.4 item 4).
+
+## 11. Probe reference
+
+- Probe directory (ignored): `beta/tmp/p115/`.
+  - `m1.camp` and `m4.camp`: metadata coverage.
+  - `f_*.camp`: folding. These are `lit`, `expr`, `const`, `constexpr`, `local`,
+    `enum`, `szconst`, `szlit` and `szexpr`; compare the code entry count of
+    section 19 in their `.wirs` disassembly.
+  - `dump.py`: prints rows from `waystone metadata-json` output.
+- Commands, run from `beta/tmp/p115/` (the `_DEBUG` paths are whichever
+  freshly built beta `campc` and `waystone` you use; rebuild first):
+  ```sh
+  ../../projects/camp-compiler/bin/clang-macos-x64_DEBUG/campc metadata emit m1.camp --output m1.wir
+  ../../projects/wstn-waystone/bin/clang-macos-x64_DEBUG/waystone metadata-json m1.wir > m1.raw.json
+  python3 dump.py m1.raw.json
+  ../../projects/camp-compiler/bin/clang-macos-x64_DEBUG/campc build f_szconst.campbuild -o f_szconst.wir
+  ../../projects/wstn-waystone/bin/clang-macos-x64_DEBUG/waystone disassemble f_szconst.wir -o -
+  ```
+
+## 12. Notes for the implementer
+
+Facts found while preparing the plan that are recorded nowhere else.
+
+- **Order of work.** Phase 0 first. Phases 1 and 2 are independent and can
+  overlap. Before Phase 1, confirm the bootstrap fixes for BUG-537, BUG-538
+  and BUG-539 have landed, and rebuild the Release `dev/bin/campc` if it
+  predates them (authorized; ask about nothing else in the bootstrap).
+- **Tickets and approvals.** Creating tickets (D7) and adding new golden IDs
+  (D6) still need approval; the decisions above do not authorize them.
+  Tickets `72ed` and `3290` already cover G10; link them instead of creating
+  new ones.
+- **Row selection.** In the probe, authored declarations have an odd
+  `participation` value and generated ones an even value, which matches the
+  SOURCE bit being the low bit. Generated rows seen in the probe include
+  `create`, `destroy`, `op_initnew`, `op_delete`, the interface thunk and
+  vtable members, `getShape`, and every member of an iterator's state type.
+  The hidden callable of a lambda has no row at all.
+- **Async.** The metadata of an async function lists only its written
+  parameters; the generated completion parameter is not in the PARAMETER table.
+  The callable flags carry an async bit. Beta's `24-2-02` and `24-2-08`
+  goldens already test exported API surfaces through a consuming project in
+  `output` mode. The `api` goldens complement them and do not replace them.
+  Semantics 08 ("Metadata And API") states that API headers omit `@awaitwith`
+  and `@noawait` and that the resumer stays an ordinary parameter.
+- **Probe state.** On the Debug build of 2026-11-07 the findings G8, G9 and
+  G14 were reproduced unchanged, and no metadata change from B7.12 or B7.14
+  alters the plan's claims. `campc metadata emit` still crashes on a source
+  with errors (G11(a)); guard it in Phase 2 before the printer relies on it.
+- **Golden rules.** `api` goldens are platform-independent and have no
+  bootstrap oracle (7.7). Do not bless an expected file that omits a known fact
+  (Section 10).
+- **Verification.** Use targeted macOS runs while iterating. Full-suite and
+  Windows or Linux sweeps are the owner's call, except the single full macOS
+  golden run at the end of Phase 1 (Section 10).
+
+## 13. Progress
+
+### Phase 0 — amendments (2026-11-08)
+
+Done:
+
+- **P1** `journals/standards/factorytest-golden-testing.md`: fifth mode `api`, the
+  new "Api mode" section with the three self-checks, the table row and the
+  directive lists.
+- **P2** `camp-testsuite/CHECKLIST.md`: evidence code `M`; 24-3-01, 04, 05, 06 and 07
+  reclassified from excluded to M, with skipped placeholders created for them
+  (existing reserved IDs, so no new-ID approval was needed). 24-3-02 and 24-3-03
+  stay excluded; 24-3-08..10 stay excluded until Phase 5 (G1). The header
+  counts changed from 736/30 to 741/25.
+- **P3** architecture plan 10.5 names the Camp source projection beside Camp
+  JSON.
+- **P4** dev repository commit `98289342`: semantics 11 (inline constants,
+  enum values, the evaluator), 12 (emission folding, numeric emission, inline
+  constants) and 14 (Lowering) state the build-time folding rule. The bootstrap
+  C emitter keeps writing expressions as written (D13); the text permits that.
+- The Release `dev/bin/campc` was rebuilt on 2026-11-08 after the fixes for
+  BUG-537, 538 and 539 (the binary was dated before them).
+
+Deferred, awaiting approval:
+
+- Tickets per gap (D7), linking `72ed` and `3290` for G10. None created.
+- New `api` golden IDs for inline constants, globals, declaration attributes and
+  export projections (D6). None added.

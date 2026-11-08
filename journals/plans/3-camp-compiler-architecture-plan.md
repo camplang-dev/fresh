@@ -855,6 +855,15 @@ modes. Wrapper generators, documentation tools, API conformance checkers, and
 WIR processors can select schema/table/view/detail policies. Large output writes
 to a stream/artifact sink; it is not returned by `prep`.
 
+A Camp source projection prints a module's exported or public `camp.api`
+declarations as Camp source: declarations only, in source order, with `extern`
+callables and classes, folded constant values and no compiler-generated
+declarations. It sits beside Camp JSON as a requested projection, written
+through a text sink, and is never a dependency input or canonical storage. The
+`campc metadata camp` command and the `api` golden mode use it; the golden mode
+also re-analyzes the projected text, projects it again and compares it with
+`api compare`. The plan is `journals/CAMP_SOURCE_PROJECTION_PLAN.md`.
+
 Completion criteria:
 
 - [ ] **META-C.1** `camp.api` and `camp.wir-map` have versioned schema documents,

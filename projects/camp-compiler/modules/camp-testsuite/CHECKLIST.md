@@ -14,7 +14,7 @@ This is the complete ID-assigned Semantic Golden Checklist, originating in `beta
 
 ## Contract and numbering
 
-- 766 reserved entries: 688 original entries plus 78 narrowly scoped additions. 736 are language/syntax candidates; 30 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite.
+- 766 reserved entries: 688 original entries plus 78 narrowly scoped additions. 741 are language/syntax or Camp-source-projection candidates; 25 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite. Five 24-3 entries (01, 04, 05, 06, 07) were reclassified from excluded to M on 2026-11-08 (see the evidence codes).
 - Group/section/test identifiers are permanent, not recalculated from future document order. Append within a section; never recycle or renumber. Existing unsectioned groups use section 1. File pattern is `##-#-##-camelCaseName[.skip].camp`.
 - Initial placeholder creation is complete; do not recreate or reset existing fixtures. Unimplemented entries retain skipped, code-free placeholders with `// Purpose:` and no required expected output. Optional `//!expected` mode is only a hint; do not force a future project test into a single-source shape.
 - Active golden headers follow `handoffs/beta-handoff-onboarding.md` and
@@ -27,7 +27,7 @@ This is the complete ID-assigned Semantic Golden Checklist, originating in `beta
   2026-09-30 audit left 22 token/CST golden headers unchanged because they
   are part of expected output.
 - Only IDs referenced by the migration matrix, plus separately compiled case splits needed to fulfill those mapped purposes, may be activated in this handoff. All other placeholders remain future work. A referenced ID still requires its full purpose, then any additional facts needed to replace old rows; adjacency in this document does not authorize extra tests.
-- O = executable output and exit status; E = expected compile diagnostics; T = token text; C = minimal source-oriented CST; P/O or P/E = same evidence across files/projects; W = warning/output transcript; R = deferred runtime failure. A = excluded artifact/API evidence. No AST, semantic, lowering, metadata or WIR snapshots in this suite.
+- O = executable output and exit status; E = expected compile diagnostics; T = token text; C = minimal source-oriented CST; P/O or P/E = same evidence across files/projects; W = warning/output transcript; R = deferred runtime failure. M = the Camp source projection of a module's exported or public metadata, in `api` mode, with its self-checks (a projection printed as Camp declarations, not a table or WIR snapshot; no bootstrap oracle). A = excluded artifact/API evidence. No AST, semantic, lowering, metadata-table or WIR snapshots in this suite.
 - Named syntax-only additions in groups 20–23 may run without implementing their deferred runtime behavior. Original runtime entries in those groups stay deferred unless an explicitly mapped bounded diagnostic can be implemented without broad feature work.
 - Test purposes are specifications to implement, not support claims. Verify semantics before authoring. Do not interpret a stale accepted/rejected old fixture as normative. The conflict register at the end remains binding.
 - Additions are marked with old-fixture provenance. Their source-visible contracts use the group's semantic sources and existing approved compiler intrinsic/test standard where applicable; provenance is not a claim that an old fixture was adequate. Break unrelated failure boundaries apart; do not copy legacy dense syntax bags verbatim.
@@ -1189,13 +1189,13 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 
 ### 24-3. Metadata and documentation artifacts
 
-- [ ] **24-3-01-metadataViewFiltering** (A; EXCLUDED — owning-module evidence) — Export/public/all views include documented declarations and required referenced-type stubs.
+- [ ] **24-3-01-metadataViewFiltering** (M) — The `export` and `public` projections include the documented declarations and members of a module, and nothing internal or file-private. Blocked by metadata gap G9 (member visibility).
 - [ ] **24-3-02-metadataSourceAbiSeparation** (A; EXCLUDED — owning-module evidence) — Source signatures and physical ABI expansion remain distinguishable and internally linked.
 - [ ] **24-3-03-metadataStableIdentity** (A; EXCLUDED — owning-module evidence) — Semantic IDs and origin links survive the documented serialization/consumption boundary.
-- [ ] **24-3-04-metadataRequirements** (A; EXCLUDED — owning-module evidence) — Availability predicates and inherited requirements survive metadata export without changing meaning.
-- [ ] **24-3-05-metadataPropertyFamily** (A; EXCLUDED — owning-module evidence) — Concrete property overloads and accessor relationships are represented without synthetic prep overloads.
-- [ ] **24-3-06-metadataTypeDetails** (A; EXCLUDED — owning-module evidence) — Type records retain base/interface, member, generic, visibility, and source-shape facts required by consumers.
-- [ ] **24-3-07-metadataCallableDetails** (A; EXCLUDED — owning-module evidence) — Function records preserve modifiers, defaults, result/output shape, and capability parameter identities.
+- [ ] **24-3-04-metadataRequirements** (M) — The projection prints each declaration's `requires` condition as the combination of its own, its enclosing and its file-wide requirements, with the same meaning.
+- [ ] **24-3-05-metadataPropertyFamily** (M) — The projection prints property getter, setter and overload families as written, with no synthetic `prep` overloads.
+- [ ] **24-3-06-metadataTypeDetails** (M) — The projection prints bases, interfaces, members, type parameters, enum values and underlying types, and storage kinds as written. Blocked by constant folding (plan Section 4) and metadata gaps G6, G7 and G9.
+- [ ] **24-3-07-metadataCallableDetails** (M) — The projection prints callable modifiers, folded parameter defaults, result and `out` shape, `thrown`, `async`, `iter` and capability parameters as written. Blocked by constant folding and metadata gap G4.
 - [ ] **24-3-08-docCommentTranslation** (A; EXCLUDED — owning-module evidence) — Supported documentation constructs and parameter/return links translate to the documented metadata fields.
 - [ ] **24-3-09-docCategoryInheritance** (A; EXCLUDED — owning-module evidence) — File/type/member category and extension documentation rules retain their specified precedence.
 - [ ] **24-3-10-docOverloadWarnings** (W; EXCLUDED — owning-module evidence) — Ambiguous or misplaced overload documentation yields the documented warning without changing program meaning.
