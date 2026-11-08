@@ -896,7 +896,7 @@ Done 2026-11-08. The metadata (22), service (66) and cli (30) suites pass. No go
 
 ### Phase 2 — text writer, walker and CLI (2026-11-08)
 
-Done 2026-11-08. The metadata (27), service (67) and cli (32) suites pass, as do the packages suite and the
+Done 2026-11-08 (commit 3bb1ef2e, local). The metadata (27), service (67) and cli (32) suites pass, as do the packages suite and the
 golden groups 03, 22 and 24. No golden changed. The probes `m1.camp` and `a1.camp` print text that analyzes
 and prints itself again unchanged; `a2.camp` does too apart from the gaps below.
 
