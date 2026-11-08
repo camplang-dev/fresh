@@ -210,8 +210,8 @@ Release bootstrap `dev/bin/campc`.
 | G8 | A constructor's declaration row is named `public`. | `public Box(int side)` gives declaration name `public`. | Low; a symbol-naming bug. |
 | G9 | Members of an exported type are FILE_PRIVATE and outside the PUBLIC view. | `Point.x`, `Point.y` and `Shape.area` have visibility 0 and participation 17. | High; D2 rules that struct fields print at the struct's level. |
 | G10 | Export projections are never emitted. | The PROJECTION table has 0 rows. Beta accepts only `export Std::X`; every other projection form fails analysis. Tickets `72ed` (implement projections) and `3290` (validation coverage) are open. | Medium. Blocked on `72ed`: close the metadata and printer side only after beta can analyze the form. |
-| G11 | Robustness bugs (a)–(c), below this table. | Exit 139; bare status 10. | Medium for tooling |
-| G12 | The metadata commands do not accept `.campbuild` input. | `openCampCliMetadataInput` handles only `.camp` and `.wir`. | Medium |
+| G11 | Robustness bugs (a)–(c), below this table. | Exit 139; bare status 10. | Medium for tooling. (a) and (b) closed in Phase 2. |
+| G12 | The metadata commands do not accept `.campbuild` input. | `openCampCliMetadataInput` handles only `.camp` and `.wir`. | Medium. Closed in Phase 2. |
 | G13 | Declaration rows are ordered by key hash. | Rows interleave owners. | None; the printer orders by source position. |
 | G14 | Top-level functions are recorded with callable kind METHOD. | `count`, `later` and `main` have kind 2. | Low |
 
@@ -893,3 +893,93 @@ Done 2026-11-08. The metadata (22), service (66) and cli (30) suites pass. No go
   difference. The `api` mode self-check compares the original image with the re-analyzed one, and the printed
   level may omit declarations; making the fingerprints independent of image-wide row numbering belongs
   to the Phase 3 harness, with `api compare` restricted to printed declarations.
+
+### Phase 2 — text writer, walker and CLI (2026-11-08)
+
+Done 2026-11-08. The metadata (27), service (67) and cli (32) suites pass, as do the packages suite and the
+golden groups 03, 22 and 24. No golden changed. The probes `m1.camp` and `a1.camp` print text that analyzes
+and prints itself again unchanged; `a2.camp` does too apart from the gaps below.
+
+Where it lives: `camp_source_text_writer.camp` (layout), `camp_metadata_camp_spelling.camp` (types,
+conditions, attributes, parameters), `camp_metadata_camp_printer.camp` (public API, indexes, walk). The public
+function is `writeCampMetadataSource(imageBytes, sink, options, within allocator)`; the service has
+`CompilerMetadataArtifact.copyCampSource`; the CLI has `campc metadata camp`.
+
+#### Decisions
+
+- **One text sink.** `CampMetadataJsonSink` became `CampMetadataTextSink`: the JSON writer and the Camp
+  source writer share the transaction (begin, write, commit, abort), as 7.4 asks.
+- **Options.** `CampMetadataSourceLevel` is `PUBLIC` (the default, value 0) or `EXPORT`. The `documentation`
+  switch is stored and unused until Phase 5.
+- **No allocation in the printer's output path, some in its index.** The printer reads the image through the
+  reader and builds zeroed `uint` arrays: declarations sorted by (owner, file, source position), the children
+  of each owner, and the callable, type, value and parameter rows of each declaration. This is why the
+  public function takes `within allocator`; it frees everything before it returns.
+- **Selection.**
+  - A declaration prints when it is authored (the SOURCE bit, not GENERATED, not a test) and, at the top
+    level, at least as visible as the level.
+  - Members of a printed type follow 7.1: struct fields always (D2, with their own `public` when they have
+    it), class instance fields never, interface methods and enum members always, anything else when it is
+    `public` or `export`.
+  - A namespace prints only when something under it prints. One printed namespace is a file-level
+    `namespace X;`; several are namespace blocks. A type of another namespace is written `Ns::Name`.
+- **Layout (frozen, 7.2).** Tabs; Allman braces; one blank line between top-level declarations; inside a
+  type the callables are separated from each other and from the fields by one blank line, and fields and
+  enum members stay together; no blank line after an opening brace; enum members end in a comma.
+- **Modifiers (frozen, 7.3).** Visibility, `extern`, `static`, `abstract`, `virtual`, `override`, `sealed`,
+  then the kind. Every callable and class prints `extern` except an interface method and an abstract method;
+  structs, interfaces, enums, newtypes, aliases and constants print in full. A constructor and a destructor
+  take the owner's name (G8 is worked around, not fixed). A top-level function with a receiver prints the
+  receiver as an ordinary first parameter, `Buf* this`.
+- **Values are printed as the metadata holds them.** The canonical text of a folded value or the
+  expression of a residual one; an enum always prints its underlying type and every member's value. Nothing
+  recomputes or reformats a value.
+- **Unspelled facts are loud.** A type, condition or attribute the printer cannot spell writes a comment
+  marker, and `CampMetadataSourceResult.getUnspelled()` counts them, so a re-analysis fails instead of
+  silently dropping a fact. The CLI exits `3` when the count is not zero.
+- **Implemented interface marker.** The metadata does not record which interface slot a class method
+  implements (`IMPLEMENTED_SLOT` rows are not emitted), so the projection writes `: Interface` when a method
+  of the class has the name and parameter count of a method of an interface the class has. This is a
+  heuristic until the metadata carries the slot (G15).
+- **`.campbuild` input (G12).**
+  - `CompilationOptions.metadataOnly` stops a project compilation after declaration binding and expansion,
+    so a library without `main` can be analyzed; `Compilation.emitMetadata` emits the metadata of the
+    root module.
+  - The emitter takes `moduleDocuments` and keeps a symbol out of the image when its document is not one
+    of them. Namespaces stay, because modules share them, and the printer skips empty ones.
+- **Clean failure (G11).**
+  - `ServiceDiagnostic` carries the type or signature binding diagnostic code behind an `INVALID_SOURCE`
+    failure, and its location. `analyze` and every metadata command report the status, the code and the byte
+    offset, and exit `1`. The text of a diagnostic stays with `campc build`.
+  - `metadata json`, `emit` and `api compare` crashed on such a source because the CLI registered
+    `finally delete` on a null artifact. That is bootstrap BUG-541 (filed, dev `afaf8758`); the CLI now
+    deletes only a non-null artifact.
+
+#### Findings: metadata the projection cannot yet spell
+
+These extend the table in section 5. Each is Phase 4 work, with the gaps already listed there.
+
+| ID | Finding | Effect on the projection |
+|---|---|---|
+| G15 | No `BASE_TYPE` or `IMPLEMENTED_SLOT` relationship rows are emitted; only interface relations. | A derived class prints without its base class, so an `override` fails to re-analyze. The interface marker is a heuristic. |
+| G16 | A type's `abstract`, `sealed` and `extern` are not recorded; only a callable's flags carry them (G6 is the static case). | `abstract class` and `sealed class` print as plain `extern class`. |
+| G17 | A `class iter` factory looks like a `struct iter` one. | The projection always writes `struct iter`. |
+| G18 | Lifetimes other than the parameter `escaped` bit (`scoped(this)`, `unscoped`, an `escaped` result) are not recorded. | They are not printed. |
+| G19 | A callable type's parameter names are not recorded. | `delegate int(int)` prints without names, which is valid. |
+| G20 | An alias with several configured choices, an interface slot with a default or `null`, and `iter(T, thrown E)` have no spelling yet. | An alias with more than one choice prints `/*alias*/` and counts as unspelled; the others are not printed. |
+| G21 | A type from another module has no declaration row, and the printer writes its bare name. | The projected text of a module that uses another module's types does not analyze standalone; Phase 3 must decide how the self-check supplies those types. |
+
+#### Limits recorded, not fixed
+
+- Beta's `campc` has no implicit standard library, so a real module project such as `ext-json` does not
+  analyze through `metadata camp INPUT.campbuild`; the self-contained projects that goldens use do. A module
+  whose `tests/*.camp` carry `requires (TEST_MODULE);` fails for the same reason (those files are still
+  analyzed). B7.23 owns portable module metadata.
+- Beta tickets per gap and new `api` golden IDs are still awaiting approval; Phase 2 added none.
+
+#### Tests
+
+`camp-metadata`: `metadataCampSourceOrderAndSpacing` (both levels), `metadataCampSourceSpellsTypesAndConditions`,
+`metadataCampSourceIsIdempotent`, `metadataCampSourceBounds`, `metadataCampSourceNamespaceBlocks`.
+`camp-service`: `serviceMetadataCampSource`. `camp-cli`: `cliMetadataCampSource` (source, export level, output
+file, rejected level, `.campbuild`) and `cliMetadataReportsInvalidSource`.

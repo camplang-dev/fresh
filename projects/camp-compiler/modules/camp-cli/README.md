@@ -101,6 +101,7 @@ reference Waystone modules; the service remains the target boundary.
 campc analyze INPUT.camp --result-format json --cache-stats --dependency-trace
 campc metadata emit INPUT.camp --output OUTPUT.wir
 campc metadata json INPUT.camp
+campc metadata camp INPUT [--visibility public|export] [--no-docs] [--output FILE]
 campc api compare BASELINE.wir CANDIDATE.wir
 ```
 
@@ -113,13 +114,25 @@ enabled implicitly. Neither option changes the semantic result.
 versioned `camp.api` and `camp.wir-map` sets. `metadata json` opens the same
 artifact shape from source or WIR and writes its deterministic JSON projection
 only to the requested output stream. `metadata json --max-declarations COUNT`
-and `--max-bytes BYTES` bound that projection. `api compare` accepts source or WIR inputs
+and `--max-bytes BYTES` bound that projection. `metadata camp` prints the same metadata as
+Camp source: the declarations a consumer can see, in source order, as `extern` forms without
+bodies, to standard output or to `--output FILE`. `--visibility export` prints only exported
+declarations and the default prints public and exported ones. Its input is a source file, a
+metadata WIR image, or a `.campbuild` project, whose root module is projected as a build sees it;
+a project is analyzed without selecting an entry, so a library needs no `main`. A fact the
+projection cannot spell is marked in the text with a comment, and the command then exits with `3`.
+`api compare` accepts source or WIR inputs
 and reports bounded stable-key API differences through the same compiler-service
 operation used by direct clients.
 
+When an input source cannot be bound, the metadata commands and `analyze` exit with `1` and report
+the status, the binding diagnostic code and the byte offset where binding stopped. `campc build`
+prints the full diagnostic text.
+
 The commands use these exit codes: `0` for a completed conforming operation,
 `1` for invalid input, I/O, or semantic diagnostics, `2` for command misuse, and
-`3` when `api compare` completed successfully but found API differences.
+`3` when `api compare` completed successfully but found API differences or `metadata camp`
+printed a fact it could not spell.
 
 ## External command-boundary smoke
 

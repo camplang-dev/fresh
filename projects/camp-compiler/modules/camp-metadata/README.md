@@ -7,7 +7,8 @@ verification, and queries verified tables through borrowed mapped views.
 
 Its compiler-facing boundary opens complete interfaces before declaration
 queries, emits normalized metadata-only companions, compares APIs by stable
-declaration key, and streams a Camp-oriented JSON projection only when asked.
+declaration key, and streams a Camp-oriented JSON projection or a Camp source projection only
+when asked.
 Compiler-created declarations that Camp can name are emitted as ordinary
 declaration rows with explicit origin, addressability, reconstruction, and
 collision contracts; readers never infer those contracts from generated names.
@@ -26,6 +27,14 @@ dependency-interface emitter as well as source projection, so compiled
 consumers evaluate the same configuration surface as source consumers.
 Storage-level table selection and bounded reference expansion remain generic
 Waystone operations.
+
+The Camp source projection (`writeCampMetadataSource`) prints the declarations a consumer of the
+interface can see, as Camp source: in source order, without bodies, as `extern` forms that parse
+again. It reads only the verified image. `camp_metadata_camp_printer.camp` selects declarations
+and owns the walk; `camp_metadata_camp_spelling.camp` spells types, conditions, attributes and
+parameters; `camp_source_text_writer.camp` owns the layout: tabs, Allman braces and one blank line
+between declarations. A fact it cannot spell is counted in the result and marked in the text.
+`camp_metadata_source_project.camp` is the opposite direction, from bound source to metadata.
 
 Receiver extensions and owner-qualified static extensions retain their lexical
 declaration ownership while recording the addressed receiver or static-owner

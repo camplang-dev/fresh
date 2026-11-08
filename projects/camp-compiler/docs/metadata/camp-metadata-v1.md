@@ -326,3 +326,7 @@ over verified metadata. It produces stable declaration keys and caller-facing
 names and enforces row and byte bounds. Generic inspection uses Waystone's
 schema-neutral JSON writer instead, including set/table selection and bounded
 reference expansion. Neither JSON representation is a compiler input.
+
+The Camp source projection is a second explicit streaming operation over verified metadata. It
+prints the declarations of the `PUBLIC` view, or only the exported ones, as Camp source that
+parses again. It is a requested projection, never a dependency input.
