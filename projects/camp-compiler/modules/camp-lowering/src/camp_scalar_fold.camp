@@ -1,0 +1,341 @@
+namespace Camp;
+
+/// How an integer or boolean type is held while folding: its width in bits (zero when the type
+/// does not fold) and its signedness. The types whose width depends on the target never fold.
+internal struct ScalarFoldType
+{
+	uint bits;
+	bool isSigned;
+	bool boolean;
+}
+
+/// Classifies [type] for folding.
+internal ScalarFoldType scalarFoldType(ScalarBodyState* state, SemanticTypeId type)
+{
+	ScalarFoldType result = default;
+	SemanticTypeId resolved = scalarUnqualifiedType(state.shared, scalarBodyType(state, type));
+	SemanticTypeDescriptor descriptor = state.shared.types.getType(resolved);
+	if (descriptor.getKind() != SemanticTypeKind.PRIMITIVE)
+		return result;
+	SemanticPrimitiveKind primitive = descriptor.getPrimitive();
+	if (primitive == SemanticPrimitiveKind.BOOL)
+		return { 1, false, true };
+	if (primitive == SemanticPrimitiveKind.SBYTE)
+		return { 8, true, false };
+	if (primitive == SemanticPrimitiveKind.BYTE)
+		return { 8, false, false };
+	if (primitive == SemanticPrimitiveKind.SHORT)
+		return { 16, true, false };
+	if (primitive == SemanticPrimitiveKind.USHORT)
+		return { 16, false, false };
+	if (primitive == SemanticPrimitiveKind.INT)
+		return { 32, true, false };
+	if (primitive == SemanticPrimitiveKind.UINT)
+		return { 32, false, false };
+	if (primitive == SemanticPrimitiveKind.LONG)
+		return { 64, true, false };
+	if (primitive == SemanticPrimitiveKind.ULONG)
+		return { 64, false, false };
+	return result;
+}
+
+/// Wraps [value] to the width and signedness of [type].
+long scalarFoldWrap(long value, ScalarFoldType type)
+{
+	if (type.bits >= 64)
+		return value;
+	long range = 1L << type.bits;
+	long wrapped = value & (range - 1);
+	if (type.isSigned && wrapped >= (range >> 1))
+		wrapped -= range;
+	return wrapped;
+}
+
+/// Reports whether [value], held as a normalized 64-bit number, is representable in [type].
+bool scalarFoldFits(long value, ScalarFoldType type)
+{
+	if (type.boolean)
+		return value == 0 || value == 1;
+	if (type.bits >= 64)
+		return true;
+	return scalarFoldWrap(value, type) == value;
+}
+
+/// Folds the expression [id] to the number it denotes when it is built only from integer and
+/// boolean literals, by the operations a program would run: the result is the normalized 64-bit
+/// value of its type, sign-extended for a signed type and zero-extended for an unsigned one.
+/// @remarks An operation that would overflow, divide by zero or shift out of range does not
+/// fold, so the program keeps its run-time behavior. The types whose width depends on the target,
+/// floating point and characters never fold.
+internal bool scalarFoldConstant(
+	ScalarBodyState* state,
+	SemanticExecutableValueId id,
+	uint depth,
+	out long folded)
+{
+	folded = 0;
+	if (id.isNone() || (uint)id > state.executable.getValueCount() || depth > 32)
+		return false;
+	SemanticExecutableValueDescriptor value = state.executable.getValue((uint)id - 1);
+	SemanticExecutableValueKind kind = value.getKind();
+	ScalarFoldType type = scalarFoldType(state, value.getType());
+	if (kind == SemanticExecutableValueKind.COMPARISON)
+	{
+		if (!type.boolean || !value.getStorageType().isNone())
+			return false;
+	}
+	else if (type.bits == 0)
+		return false;
+	if (kind == SemanticExecutableValueKind.BOOL_LITERAL)
+	{
+		folded = value.getBooleanValue() ? 1 : 0;
+		return type.boolean;
+	}
+	if (kind == SemanticExecutableValueKind.INTEGER_LITERAL)
+	{
+		// A literal written for a narrower type, such as the operand of `(byte)300`, holds the bits
+		// that type keeps.
+		folded = scalarFoldWrap(value.getIntegerValue(), type);
+		return !type.boolean;
+	}
+	if (kind != SemanticExecutableValueKind.UNARY && kind != SemanticExecutableValueKind.BINARY
+		&& kind != SemanticExecutableValueKind.COMPARISON
+		&& kind != SemanticExecutableValueKind.CONVERSION
+		&& kind != SemanticExecutableValueKind.CONDITIONAL)
+		return false;
+	fixed SemanticExecutableValueId[3] operands = default;
+	uint count = 0;
+	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
+		if (operand.getOwner() != id)
+			continue;
+		if (count == 3)
+			return false;
+		operands[count++] = operand.getValue();
+	}
+	if (kind == SemanticExecutableValueKind.CONDITIONAL)
+	{
+		long condition = 0;
+		if (count != 3 || !scalarFoldConstant(state, operands[0], depth + 1, out condition))
+			return false;
+		SemanticExecutableValueId selected = operands[2];
+		if (condition != 0)
+			selected = operands[1];
+		return scalarFoldConstant(state, selected, depth + 1, out folded);
+	}
+	long left = 0;
+	if (count == 0 || !scalarFoldConstant(state, operands[0], depth + 1, out left))
+		return false;
+	SemanticExecutableOperator operation = value.getOperator();
+	if (kind == SemanticExecutableValueKind.CONVERSION)
+	{
+		ScalarFoldType source = scalarFoldType(state,
+			state.executable.getValue((uint)operands[0] - 1).getType());
+		if (count != 1 || type.boolean != source.boolean)
+			return false;
+		folded = type.boolean ? left : scalarFoldWrap(left, type);
+		return true;
+	}
+	if (kind == SemanticExecutableValueKind.UNARY)
+	{
+		if (count != 1)
+			return false;
+		if (operation == SemanticExecutableOperator.IDENTITY)
+			folded = left;
+		else if (operation == SemanticExecutableOperator.LOGICAL_NOT)
+		{
+			if (!type.boolean)
+				return false;
+			folded = left == 0 ? 1 : 0;
+		}
+		else if (operation == SemanticExecutableOperator.BITWISE_NOT)
+			folded = scalarFoldWrap(~left, type);
+		else if (operation == SemanticExecutableOperator.NEGATE)
+		{
+			// The most negative value has no negation in its own type.
+			long mostNegative = type.bits >= 64 ? long.MIN : -scalarFoldMaximum(type) - 1;
+			if (!type.isSigned || left == mostNegative)
+				return false;
+			folded = -left;
+		}
+		else
+			return false;
+		return true;
+	}
+	long right = 0;
+	if (count != 2 || !scalarFoldConstant(state, operands[1], depth + 1, out right))
+		return false;
+	if (kind == SemanticExecutableValueKind.COMPARISON)
+	{
+		ScalarFoldType operand = scalarFoldType(state,
+			state.executable.getValue((uint)operands[0] - 1).getType());
+		bool unsigned64 = operand.bits >= 64 && !operand.isSigned;
+		bool less = unsigned64 ? (ulong)left < (ulong)right : left < right;
+		bool equal = left == right;
+		bool result = false;
+		if (operation == SemanticExecutableOperator.EQUAL)
+			result = equal;
+		else if (operation == SemanticExecutableOperator.NOT_EQUAL)
+			result = !equal;
+		else if (operation == SemanticExecutableOperator.LESS)
+			result = less;
+		else if (operation == SemanticExecutableOperator.LESS_EQUAL)
+			result = less || equal;
+		else if (operation == SemanticExecutableOperator.GREATER)
+			result = !less && !equal;
+		else if (operation == SemanticExecutableOperator.GREATER_EQUAL)
+			result = !less;
+		else if (operation == SemanticExecutableOperator.LOGICAL_AND)
+			result = left != 0 && right != 0;
+		else if (operation == SemanticExecutableOperator.LOGICAL_OR)
+			result = left != 0 || right != 0;
+		else
+			return false;
+		folded = result ? 1 : 0;
+		return true;
+	}
+	if (type.boolean)
+	{
+		if (operation == SemanticExecutableOperator.LOGICAL_AND)
+			folded = left != 0 && right != 0 ? 1 : 0;
+		else if (operation == SemanticExecutableOperator.LOGICAL_OR)
+			folded = left != 0 || right != 0 ? 1 : 0;
+		else if (operation == SemanticExecutableOperator.BITWISE_AND)
+			folded = left & right;
+		else if (operation == SemanticExecutableOperator.BITWISE_OR)
+			folded = left | right;
+		else if (operation == SemanticExecutableOperator.BITWISE_XOR)
+			folded = left ^ right;
+		else
+			return false;
+		return true;
+	}
+	return scalarFoldArithmetic(operation, type, left, right, out folded);
+}
+
+/// Returns the largest value of the signed type [type] narrower than 64 bits.
+long scalarFoldMaximum(ScalarFoldType type) => (1L << (type.bits - 1)) - 1;
+
+/// Applies the integer operation [operation] of type [type] to [left] and [right], and reports
+/// false when the operation overflows or has no result.
+bool scalarFoldArithmetic(
+	SemanticExecutableOperator operation,
+	ScalarFoldType type,
+	long left,
+	long right,
+	out long folded)
+{
+	folded = 0;
+	bool wide = type.bits >= 64;
+	if (operation == SemanticExecutableOperator.BITWISE_AND)
+		folded = left & right;
+	else if (operation == SemanticExecutableOperator.BITWISE_OR)
+		folded = left | right;
+	else if (operation == SemanticExecutableOperator.BITWISE_XOR)
+		folded = left ^ right;
+	else if (operation == SemanticExecutableOperator.SHIFT_LEFT
+		|| operation == SemanticExecutableOperator.SHIFT_RIGHT)
+	{
+		if (right < 0 || right >= type.bits)
+			return false;
+		if (operation == SemanticExecutableOperator.SHIFT_RIGHT)
+			folded = wide && !type.isSigned ? (long)((ulong)left >> (int)right) : left >> (int)right;
+		else if (type.isSigned)
+		{
+			// A shift that loses bits of a signed value does not fold.
+			folded = left << (int)right;
+			if ((folded >> (int)right) != left || !scalarFoldFits(folded, type))
+				return false;
+		}
+		else
+			folded = scalarFoldWrap(left << (int)right, type);
+	}
+	else if (wide && !type.isSigned)
+		return scalarFoldUnsigned64(operation, (ulong)left, (ulong)right, out folded);
+	else if (operation == SemanticExecutableOperator.ADD
+		|| operation == SemanticExecutableOperator.SUBTRACT
+		|| operation == SemanticExecutableOperator.MULTIPLY)
+	{
+		if (wide)
+		{
+			long result = 0;
+			if (operation == SemanticExecutableOperator.ADD)
+			{
+				result = left + right;
+				if (((left ^ result) & (right ^ result)) < 0)
+					return false;
+			}
+			else if (operation == SemanticExecutableOperator.SUBTRACT)
+			{
+				result = left - right;
+				if (((left ^ right) & (left ^ result)) < 0)
+					return false;
+			}
+			else
+			{
+				result = left * right;
+				if (left != 0 && (result / left != right || (left == -1 && right == long.MIN)))
+					return false;
+			}
+			folded = result;
+			return true;
+		}
+		// Operands narrower than 64 bits cannot overflow the 64-bit computation.
+		long narrow = operation == SemanticExecutableOperator.ADD ? left + right
+			: operation == SemanticExecutableOperator.SUBTRACT ? left - right : left * right;
+		if (!scalarFoldFits(narrow, type))
+			return false;
+		folded = narrow;
+	}
+	else if (operation == SemanticExecutableOperator.DIVIDE
+		|| operation == SemanticExecutableOperator.REMAINDER)
+	{
+		if (right == 0 || (type.isSigned && right == -1 && left == (wide ? long.MIN : -scalarFoldMaximum(type) - 1)))
+			return false;
+		folded = operation == SemanticExecutableOperator.DIVIDE ? left / right : left % right;
+	}
+	else
+		return false;
+	return true;
+}
+
+/// Applies an arithmetic operation to two unsigned 64-bit values, or reports that it overflows.
+bool scalarFoldUnsigned64(
+	SemanticExecutableOperator operation,
+	ulong left,
+	ulong right,
+	out long folded)
+{
+	folded = 0;
+	ulong result = 0;
+	if (operation == SemanticExecutableOperator.ADD)
+	{
+		result = left + right;
+		if (result < left)
+			return false;
+	}
+	else if (operation == SemanticExecutableOperator.SUBTRACT)
+	{
+		if (left < right)
+			return false;
+		result = left - right;
+	}
+	else if (operation == SemanticExecutableOperator.MULTIPLY)
+	{
+		result = left * right;
+		if (left != 0 && result / left != right)
+			return false;
+	}
+	else if (operation == SemanticExecutableOperator.DIVIDE
+		|| operation == SemanticExecutableOperator.REMAINDER)
+	{
+		if (right == 0)
+			return false;
+		result = operation == SemanticExecutableOperator.DIVIDE ? left / right : left % right;
+	}
+	else
+		return false;
+	folded = (long)result;
+	return true;
+}
