@@ -658,7 +658,7 @@ Phase 1 is split so that each part is verified and committed alone:
 |---|---|---|
 | 1a | Metadata value rows from the existing evaluator: every enum member, inline constant and constant static or namespace variable gets a `value` row with its type, folded text and bits. Schema 1.4. Reader view `CampMetadataValueView`. | Done 2026-11-08 |
 | 1b | One value-class evaluator replacing the text-based parser's `long` arithmetic: bool, char, null, `float`/`double` (D12), `ulong` above `long` maximum, target-independent `sizeof` folds (D8), target-dependent facts kept as residual expressions. Declaration, enum and static-field initializers only. | Done 2026-11-08 |
-| 1c | Parameter defaults and attribute arguments stored as folded text (G4/G5 interplay). | Not started |
+| 1c | Parameter defaults stored as folded text; call sites lower a constant-expression default as its folded constant. Attribute arguments need no folding (see notes). | Done 2026-11-08 |
 | 1d | Lowering emits folded constants and target-agnostic residuals; owner-module lowering tests; one full macOS golden run. | Not started |
 | 1e | Conformance compares values. | Not started |
 
@@ -777,3 +777,42 @@ Done 2026-11-08. The semantics (41), metadata (20), service (66), packages (6), 
 - **Gotcha recorded.** A mistaken `open(p, 'w').write(f(p))` Python edit truncated two new source
   files mid-session; they were rewritten from context. Read first, then write.
 
+#### 1c — decisions and findings
+
+Done 2026-11-08. The semantics (41), metadata (21), service (66), packages (6), cli (30), lowering (37)
+and workspace (21) suites pass, as do golden groups 03, 04, 05, 10 and 24 and the permanent-ID check.
+
+- **One entry point.** `camp_constant_expression.camp` (camp-semantics) folds standalone expression text
+  with the 1b evaluator: `foldConstantExpression` (value), `foldTypedConstant` (value converted and
+  range-checked against a primitive type), and the public `semanticFoldExpressionText`. It evaluates
+  against a scratch record, so it reports nothing and changes no constant. Names resolve like an inline
+  constant initializer (unqualified inline constants; no scope).
+- **Metadata.** `parameter.default_value` carries the folded text when the default is a constant
+  expression of a primitive type: `LIMIT` is `40`, `1 + 2` is `3`, `3` for a `double` is `3.0`,
+  `sizeof(nuint) * 2` stays a residual expression. An enum member (`Mode.SLOW`), a string, `null`,
+  `default`, a source capture and a literal keep the text as written. The emitter allocates one text slot
+  per parameter that has a default.
+- **Call sites.** Beta lowered only literal defaults, so `int b = LIMIT` and `int c = 1 + 2` reported
+  "Unsupported method body syntax" at the call. The bootstrap accepts them, so this was a beta gap.
+  `semanticExecutableAppendDefaultValue` now tries the literal paths first and, when they decline, folds
+  the default and lowers the constant. The consumer of a compiled package gets the same values from the
+  folded metadata text. Golden 05-1-02 gained four default shapes and seven calls (bootstrap checked first:
+  10409, 10403, 20506, 9, 2, 1, 0); no new ID. The bootstrap's own `inline double` is still rejected, so the
+  golden uses an `int` constant.
+- **Attribute arguments are not folded, by decision.** The attribute argument is the contents of a string
+  literal today (`@category("Value")`), and the language documents literal values, named arguments, arrays
+  and `symbolof(...)`, not constant expressions. Folding would be wrong: `@category("LIMIT")` would print
+  `40`. The plan's "attribute argument that is a constant expression" example does not exist yet; revisit
+  with G5 if the language admits expression arguments. A test asserts that a string argument naming a
+  constant stays as written.
+- **G4/G5 interplay.** Parameter attributes (G4) and declaration attributes (G5) are not emitted yet. When
+  Phase 4 emits them, a non-string argument can go through `semanticFoldExpressionText` with no expected type
+  (the helper already supports that).
+- **Deferred.** An imported default that is a residual (for example `sizeof(NativeWord) * 2`) cannot be
+  re-lowered by a consumer, because the consumer has no constant set and the residual names a producer
+  type; `int x = sizeof(nuint) * 2` has no consumer case today. Intermediate `int` overflow in a default
+  such as `LIMIT * 1000000000` is not modeled (the bootstrap wraps in C `int`, beta folds in `long`); the
+  same limit as 1b.
+- **Bootstrap gotcha.** `signatures.getParameter(signature.getId(), i).getDefaultValue().length` emits C that
+  passes `&SemanticSignatureDescriptor_getId()` with no receiver (the call result is used as the receiver
+  of the nested call). Store the id and the parameter in locals first.

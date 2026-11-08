@@ -35,7 +35,9 @@ constant value and an empty `source_value`. Integers are decimal with a leading
 literal (or its decimal value when it is not printable ASCII), a floating value
 is the shortest decimal that reads back exactly, with an `f` suffix for `float`
 and its IEEE-754 bits in `evaluated_bits`, and a null is `null`. A `RESIDUAL`
-row, such as `sizeof(nuint) * 8`, carries the expression and zero bits. `STATIC_FIELD` rows are
+row, such as `sizeof(nuint) * 8`, carries the expression and zero bits. A `parameter` row's `default_value` uses the same text when the default is a constant
+expression of a primitive type (`LIMIT` is `40`, `1 + 2` is `3`, an integer written for a `double` is
+`3.0`); an enum member, a string, `null`, `default` and a source capture keep the text as written. `STATIC_FIELD` rows are
 written for static fields and for the variables of a namespace, which were
 previously written as `FIELD`. The physical table layout is unchanged, and a
 reader of 1.3 ignores the added meaning.
