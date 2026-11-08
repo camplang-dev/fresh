@@ -986,7 +986,7 @@ file, rejected level, `.campbuild`) and `cliMetadataReportsInvalidSource`.
 
 ### Phase 3 — `api` harness mode and self-checks (2026-11-08)
 
-Done 2026-11-08 (commit pending). Pilots 24-3-04 and 24-3-05 pass; their expected files were read before
+Done 2026-11-08 (commit 78cdb56e, local). Pilots 24-3-04 and 24-3-05 pass; their expected files were read before
 they were accepted. The metadata (31), service (68), cli (33) and packages (6) suites pass, as do the golden
 groups 03, 22 and 24 and the harness tests. No golden other than the two pilots changed. A broken
 projection fails each self-check in `testsuiteApiSelfChecksCatchABrokenProjection`, as the exit criterion asks.
