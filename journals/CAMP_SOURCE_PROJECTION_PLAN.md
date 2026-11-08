@@ -660,7 +660,7 @@ Phase 1 is split so that each part is verified and committed alone:
 | 1b | One value-class evaluator replacing the text-based parser's `long` arithmetic: bool, char, null, `float`/`double` (D12), `ulong` above `long` maximum, target-independent `sizeof` folds (D8), target-dependent facts kept as residual expressions. Declaration, enum and static-field initializers only. | Done 2026-11-08 |
 | 1c | Parameter defaults stored as folded text; call sites lower a constant-expression default as its folded constant. Attribute arguments need no folding (see notes). | Done 2026-11-08 |
 | 1d | Lowering folds literal-only expressions to one constant and keeps target-dependent sizes and residual constants unbound in portable WIR; owner-module tests; one full macOS golden run. | Done 2026-11-08 |
-| 1e | Conformance compares values. | Not started |
+| 1e | Conformance compares values. | Done 2026-11-08 |
 
 #### 1a — decisions and findings
 
@@ -813,9 +813,7 @@ and workspace (21) suites pass, as do golden groups 03, 04, 05, 10 and 24 and th
   type; `int x = sizeof(nuint) * 2` has no consumer case today. Intermediate `int` overflow in a default
   such as `LIMIT * 1000000000` is not modeled (the bootstrap wraps in C `int`, beta folds in `long`); the
   same limit as 1b.
-- **Bootstrap gotcha.** `signatures.getParameter(signature.getId(), i).getDefaultValue().length` emits C that
-  passes `&SemanticSignatureDescriptor_getId()` with no receiver (the call result is used as the receiver
-  of the nested call). Store the id and the parameter in locals first.
+- **Bootstrap gotcha (BUG-540).** A receiver-style call returning a struct, followed by a `scoped(this)` method returning a slice and a read of `length` in one expression (`a.f(b.g()).h().length`), emits C that treats the call as a member access (`a->f(&b->g())`). Filed in the bootstrap as BUG-540; store the struct or the slice in a local first.
 
 #### 1d — decisions and findings
 
@@ -865,7 +863,33 @@ permanent-ID check pass unchanged. No Windows or Linux sweep was run.
 - **D9 still deferred.** Residual overflow is checked against the selected target only. The residual
   program makes the all-targets check possible later (evaluate the steps against each catalog target), but it
   needs the catalog in `bindSemanticConstants`; not done.
-- **Remaining for Phase 1.** 1e (conformance compares values). The static-field global initializer of a
+- **Remaining for Phase 1.** Nothing for the sub-stages; 1e is done below. The static-field global initializer of a
   residual constant still carries the selected-target value (data, not code); a `LOAD.BC`-style initializer
   needs a constant-expression initializer for globals, which `addLiteralExpr` at the global emission site
   would have to become.
+
+#### 1e — decisions and findings
+
+Done 2026-11-08. The metadata (22), service (66) and cli (30) suites pass. No golden changed, so no golden run.
+
+- **Values were already half-compared.** `signatureFingerprint` hashed the raw VALUE rows of a declaration, so a
+  changed constant already surfaced as `CHANGED_SIGNATURE`, but it hashed the row ordinal (a position in the
+  whole image: field count plus constant index) and the owner-type row identifier. Both shift when an
+  unrelated declaration is added or hidden, which the re-analysis self-check will do when the printed
+  level omits members. Parameter defaults are still compared as part of the signature.
+- **New difference kind.** `CampApiDifferenceKind.CHANGED_VALUE`, appended last so existing numeric kinds
+  stay stable (the CLI prints the number). `valueFingerprint` hashes, per value row owned by the declaration:
+  the value type row, the kind, the flags, the name, the canonical value text, the bits of a folded value and
+  the availability condition. A residual value is its expression, because its bits belong to one target
+  (they are zero today). The ordinal and the owner-type row are left out. VALUE rows are no longer part of
+  `signatureFingerprint`, so one change reports once.
+- **Public view only.** Like every comparison here, only declarations that participate in the public view are
+  joined, so a non-public constant is not compared. The test declares its constants public.
+- **Test.** `metadataConformanceComparesValues` compares source-projected images: an explicit enum value that
+  moves the implicit one after it (two differences), a changed inline constant, a changed residual
+  expression, a changed static field (one each), and the same values written another way (none).
+- **Left for Phase 3.** The type row identifier of the value, like the identifiers in the type and
+  parameter rows, is still compared raw, so a re-analysis that numbers type rows differently reports a
+  difference. The `api` mode self-check compares the original image with the re-analyzed one, and the printed
+  level may omit declarations; making the fingerprints independent of image-wide row numbering belongs
+  to the Phase 3 harness, with `api compare` restricted to printed declarations.

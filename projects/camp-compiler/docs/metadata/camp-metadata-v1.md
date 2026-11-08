@@ -313,9 +313,13 @@ before it exposes this reader.
 
 API conformance joins public declarations by the two-part logical key. It
 reports deterministic added, removed, changed-symbol, changed-signature,
-changed-condition, and changed-documentation records. Conditions and docs are
-policy-controlled; semantic string content is compared independently of string
-pool numbering.
+changed-condition, changed-documentation, and changed-value records. Conditions
+and docs are policy-controlled; semantic string content is compared
+independently of string pool numbering. A changed-value record means that a
+declaration's value rows differ in kind, flags, name, canonical value text, or,
+for a folded value, its bits. A residual value is its expression, because its
+bits belong to one target. A folded value written another way, such as `4 * 10`
+for `40`, does not differ.
 
 The Camp-oriented JSON writer is an explicit transactional streaming operation
 over verified metadata. It produces stable declaration keys and caller-facing
