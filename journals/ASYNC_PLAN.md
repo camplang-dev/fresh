@@ -1118,6 +1118,15 @@ The following all ran correctly and are usable oracles:
 - Commands, working rules, golden rules and probe-writing tips are the lambda plan's section 9
   (`beta/tmp/p100/LAMBDA_PLAN.md`); they apply unchanged. The group 22 filter is `testsuite22Async`
   (`camp_testsuite_parent_tests.camp:224`).
+- **Windows stack limit (found by the 2026-11-07 sweep).** Stage 10 first stored the retired `thrown` parameter inside
+  `SemanticSignatureDescriptor`. That descriptor is copied by value all over the semantic passes, and the parameter
+  descriptor carries about 450 characters of text buffers, so on Windows (1 MB main stack) the `camp-wir` module and
+  goldens groups 04, 05, 07, 13 and 23 died with a stack overflow (exit code -1073741571) while macOS and WSL passed.
+  The parameter now lives in `SemanticSignatureSet` (`asyncThrownParameters`, read with
+  `getAsyncThrownParameter(owner)`); the signature keeps only `asyncThrownSlot`. Do not add large by-value members to
+  `SemanticSignatureDescriptor`. `camp-service` has one fewer test on Windows than WSL and `camp-workspace` one fewer;
+  that gap predates this plan.
+
 - Bootstrap probes for this plan are in `beta/tmp/p102` (`common.inc` holds the shared resumer and helpers). The
   beta probe project is `tmp/p102/beta/x.campbuild`.
 - **Calling an async function.** In bootstrap probes, a manual call passes the completion as `complete, null` (a
