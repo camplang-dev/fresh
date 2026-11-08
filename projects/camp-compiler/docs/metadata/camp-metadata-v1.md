@@ -321,6 +321,18 @@ for a folded value, its bits. A residual value is its expression, because its
 bits belong to one target. A folded value written another way, such as `4 * 10`
 for `40`, does not differ.
 
+A fingerprint never contains a row identifier. A type is hashed by its structure and, for a type that
+names a declaration, by that declaration's key; a referenced declaration is hashed by its key; a
+condition by its structure and atoms; the attributes of an owner as a set. The numbering of the rest of
+the image, and source positions, cannot change a declaration's fingerprint, so an image can be compared
+with another that holds more or other declarations. With the source projection policy only the
+declarations the projection prints at its level are compared, and the `extern` flag and the
+`@awaitwith` and `@noawait` attributes, which the printed form omits, are ignored. The compared
+availability is the declaration's own, not that of its relationships.
+
+An attribute written on a parameter is an `attribute` row owned by that parameter (`owner_kind`
+`PARAMETER`, `owner_parameter`), and one written on a callable or declaration is owned by it.
+
 The Camp-oriented JSON writer is an explicit transactional streaming operation
 over verified metadata. It produces stable declaration keys and caller-facing
 names and enforces row and byte bounds. Generic inspection uses Waystone's

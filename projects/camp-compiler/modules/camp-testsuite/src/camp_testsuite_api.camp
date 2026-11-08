@@ -1,0 +1,276 @@
+requires (TEST_MODULE);
+
+namespace Camp;
+
+/// Classifies the outcome of the self-checks that run on every `api` golden.
+internal enum TestsuiteApiCheckStatus
+{
+	OK,
+	/// The projection wrote a marker for a fact it cannot spell.
+	UNSPELLED,
+	/// Check 1: the projected source does not analyze.
+	REANALYSIS,
+	/// Check 2: projecting the re-analyzed module gives different text.
+	IDEMPOTENCE,
+	/// Check 3: `api compare` reports a difference for a printed declaration.
+	CONFORMANCE,
+}
+
+/// Contains one call to [verifyTestsuiteApiProjection].
+internal struct TestsuiteApiCheckResult
+{
+	TestsuiteApiCheckStatus status;
+	escaped string message;
+
+	/// Reports whether every self-check passed.
+	internal bool succeeded() => this.status == OK;
+}
+
+/// Describes the closed input universe of one `api` golden and which inputs hold the root module's own
+/// sources, since the self-checks analyze the projection in place of those sources.
+internal struct TestsuiteApiRequest
+{
+	BuildModelInput[] inputs;
+	const char[] betaRoot;
+	const char[] rootBuildPath;
+	/// The module identity of the original and of the re-analyzed module, so their declaration keys match.
+	const char[] identity;
+	/// The indexes in [inputs] of the root module's source files. The projection replaces the first and
+	/// the others become empty.
+	const uint[] sourceIndexes;
+}
+
+/// Reports whether a golden mode projects a module's `camp.api` metadata as Camp source.
+internal bool testsuiteGoldenModeIsApi(TestsuiteGoldenMode mode) => mode == API || mode == API_EXPORT;
+
+/// Compiles the closed universe, with the root module's sources replaced when [replace] is set, only as
+/// far as its metadata, and emits the metadata of the root module.
+/// @remarks Returns null and fills [diagnostics] when the universe does not compile.
+internal escaped CompilerMetadataArtifact* analyzeTestsuiteApiModule(
+	CompilerService* service,
+	TestsuiteApiRequest request,
+	bool replace,
+	const char[] source,
+	List<char>* diagnostics,
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	fixed BuildModelInput[65] inputs = default;
+	if (request.inputs.length > inputs.length)
+		fail("golden infrastructure failure: too many api inputs");
+	for (uint index = 0; index < request.inputs.length; index++)
+		inputs[index] = request.inputs[index];
+	if (replace)
+	{
+		for (uint position = 0; position < request.sourceIndexes.length; position++)
+		{
+			uint index = request.sourceIndexes[position];
+			const char[] replacement = position == 0 ? source : "";
+			inputs[index] = { request.inputs[index].path, replacement };
+		}
+	}
+	CompilationResult compiled = service.compileRequest({ .inputs = inputs[..request.inputs.length],
+		.betaRoot = request.betaRoot, .rootBuildPath = request.rootBuildPath, .metadataOnly = true });
+	if (!compiled.succeeded())
+	{
+		CompilerDiagnosticSet* failures = compiled.getDiagnostics() finally delete;
+		if (failures != null)
+			writeTestsuiteProjectDiagnostics(failures, inputs[..request.inputs.length], diagnostics);
+		return null;
+	}
+	Compilation* compilation = compiled.getCompilation() finally delete;
+	CompilerMetadataEmitResult emitted = compilation.emitMetadata({ request.identity, "0.0.0" });
+	if (!emitted.succeeded())
+		fail("golden infrastructure failure: unable to emit api metadata");
+	return emitted.getArtifact();
+}
+
+/// Writes the Camp source projection of [artifact] and reports how many facts it could not spell.
+internal escaped char[] copyTestsuiteApiProjection(
+	CompilerMetadataArtifact* artifact,
+	bool exportLevel,
+	out uint unspelled,
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	CompilerMetadataSourceOptions options = { exportLevel, false, 0, 0 };
+	byte[] none = default;
+	uint required = 0;
+	CompilerMetadataSourceResult measured = artifact.copyCampSource(none, out required, options);
+	unspelled = measured.getUnspelled();
+	if (!measured.succeeded() && measured.getStatus() != OperationStatus.BUFFER_TOO_SMALL)
+		fail("golden infrastructure failure: the Camp source projection failed");
+	byte[] bytes = new byte[required] finally delete;
+	char[] text = new char[required];
+	if (required != 0 && (bytes.elements == null || text.elements == null))
+	{
+		delete text;
+		fail("golden infrastructure failure: unable to allocate the projected text");
+	}
+	CompilerMetadataSourceResult written = artifact.copyCampSource(bytes, out required, options);
+	if (!written.succeeded())
+	{
+		delete text;
+		fail("golden infrastructure failure: the Camp source projection did not complete");
+	}
+	for (uint index = 0; index < required; index++)
+		text[index] = (char)bytes[index];
+	return (escaped char[])text;
+}
+
+/// Returns one line of [text], counted from one, without its line end.
+const char[] testsuiteApiLineAt(const char[] text, uint line)
+{
+	uint start = 0;
+	for (uint current = 1; current < line; current++)
+	{
+		while (start < text.length && text[start] != '\n')
+			start++;
+		if (start < text.length)
+			start++;
+	}
+	uint end = start;
+	while (end < text.length && text[end] != '\n')
+		end++;
+	return text[start..end];
+}
+
+const char[] testsuiteApiDifferenceName(uint kind)
+{
+	if (kind == 0)
+		return "added";
+	if (kind == 1)
+		return "removed";
+	if (kind == 2)
+		return "changed symbol";
+	if (kind == 3)
+		return "changed signature";
+	if (kind == 4)
+		return "changed condition";
+	if (kind == 5)
+		return "changed documentation";
+	return "changed value";
+}
+
+/// Runs the three self-checks on [projected], the projection of [original]: the text analyzes in place of
+/// the module's sources, projecting the re-analyzed module gives the same text, and the original and the
+/// re-analyzed metadata agree on every printed declaration.
+/// @remarks The checks stop at the first failure, whose message carries what an author needs to find it.
+internal TestsuiteApiCheckResult verifyTestsuiteApiProjection(
+	CompilerService* service,
+	TestsuiteApiRequest request,
+	CompilerMetadataArtifact* original,
+	const char[] projected,
+	bool exportLevel,
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	List<char>* diagnostics = new List<char>() finally delete;
+	if (diagnostics == null)
+		fail("golden infrastructure failure: unable to allocate api diagnostics");
+	CompilerMetadataArtifact* reanalyzed = analyzeTestsuiteApiModule(service, request, true, projected, diagnostics);
+	if (reanalyzed == null)
+	{
+		char[] details = diagnostics.copyArray() finally delete;
+		return { REANALYSIS, within (default) new
+			$"api self-check 1 (re-analysis) failed: the projected source does not analyze (run `campc metadata camp` to see it):\n{details}" };
+	}
+	finally { delete reanalyzed; }
+	uint unspelled = 0;
+	char[] again = copyTestsuiteApiProjection(reanalyzed, exportLevel, out unspelled) finally delete;
+	if (!testsuiteGoldenTextEquals(projected, again))
+	{
+		TestsuiteGoldenFirstDifference first = locateTestsuiteGoldenFirstDifference(projected, again);
+		const char[] before = testsuiteApiLineAt(projected, first.line);
+		const char[] after = testsuiteApiLineAt(again, first.line);
+		return { IDEMPOTENCE, within (default) new
+			$"api self-check 2 (idempotence) failed at line {first.line}:\n  projected:    {before}\n  re-projected: {after}" };
+	}
+	CompilerApiConformanceOptions options = { true, false, true, exportLevel };
+	CompilerApiConformanceResult compared = CompilerService.compareMetadata(original, reanalyzed, options);
+	if (!compared.succeeded())
+		fail("golden infrastructure failure: api compare could not read the metadata");
+	if (compared.getDifferenceCount() == 0)
+		return { OK, default };
+	List<char>* lines = new List<char>() finally delete;
+	if (lines == null)
+		fail("golden infrastructure failure: unable to allocate api differences");
+	for (uint index = 0; index < compared.getDifferenceCount(); index++)
+	{
+		CompilerApiDifference difference = compared.getDifference(index);
+		string line = new $"  {testsuiteApiDifferenceName(difference.getKind())}: module {difference.getModule()}, declaration {difference.getDeclaration()}\n" finally delete;
+		const char[] lineText = line;
+		lines.addRange(lineText);
+	}
+	char[] differences = lines.copyArray() finally delete;
+	return { CONFORMANCE, within (default) new
+		$"api self-check 3 (conformance) failed: the projection differs from the original on {compared.getDifferenceCount()} printed declaration(s):\n{differences}" };
+}
+
+/// Projects the root module of an `api` golden and runs the self-checks, returning the projected text as
+/// the golden's transcript.
+internal escaped char[] captureTestsuiteApi(
+	CompilerService* service,
+	TestsuiteApiRequest request,
+	TestsuiteGoldenMode mode,
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	bool exportLevel = mode == API_EXPORT;
+	List<char>* diagnostics = new List<char>() finally delete;
+	if (diagnostics == null)
+		fail("golden infrastructure failure: unable to allocate api diagnostics");
+	CompilerMetadataArtifact* original = analyzeTestsuiteApiModule(service, request, false, "", diagnostics);
+	if (original == null)
+	{
+		char[] details = diagnostics.copyArray() finally delete;
+		fail(within (default) new $"golden infrastructure failure: api fixture failed to compile:\n{details}");
+	}
+	finally { delete original; }
+	uint unspelled = 0;
+	char[] text = copyTestsuiteApiProjection(original, exportLevel, out unspelled);
+	if (unspelled != 0)
+	{
+		string message = within (default) new
+			$"api projection could not spell {unspelled} fact(s); the projection so far:\n{text}";
+		delete text;
+		fail(message);
+	}
+	TestsuiteApiCheckResult checks = verifyTestsuiteApiProjection(service, request, original, text, exportLevel);
+	if (!checks.succeeded())
+	{
+		delete text;
+		fail(checks.message);
+	}
+	return text;
+}
+
+/// Finds the inputs that hold the root module's own sources: the `.camp` files its build file names, one per line.
+/// @remarks Returns how many were found, at most [indexes].length.
+internal uint findTestsuiteApiSources(
+	const char[] rootText,
+	const char[] virtualDirectory,
+	BuildModelInput[] inputs,
+	uint[] indexes,
+	within Allocator* allocator)
+{
+	uint count = 0;
+	uint cursor = 0;
+	while (cursor < rootText.length)
+	{
+		uint end = cursor;
+		while (end < rootText.length && rootText[end] != '\n')
+			end++;
+		const char[] line = rootText[cursor..end];
+		cursor = end + 1;
+		if (line.length == 0 || line[0] == '#' || line[0] == '-' || !testsuiteGoldenNameEndsWith(line, ".camp"))
+			continue;
+		string path = new $"{virtualDirectory}/{line}" finally delete;
+		for (uint index = 0; index < inputs.length; index++)
+		{
+			if (path.compareTo(inputs[index].path) == 0 && count < indexes.length)
+				indexes[count++] = index;
+		}
+	}
+	return count;
+}

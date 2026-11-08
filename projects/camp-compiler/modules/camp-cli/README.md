@@ -100,9 +100,9 @@ reference Waystone modules; the service remains the target boundary.
 ```sh
 campc analyze INPUT.camp --result-format json --cache-stats --dependency-trace
 campc metadata emit INPUT.camp --output OUTPUT.wir
-campc metadata json INPUT.camp
-campc metadata camp INPUT [--visibility public|export] [--no-docs] [--output FILE]
-campc api compare BASELINE.wir CANDIDATE.wir
+campc metadata json INPUT.camp [--identity NAME]
+campc metadata camp INPUT [--visibility public|export] [--no-docs] [--identity NAME] [--output FILE]
+campc api compare BASELINE.wir CANDIDATE.wir [--identity NAME] [--conditions] [--source-projection [--visibility public|export]]
 ```
 
 `analyze` publishes one immutable source snapshot and reports its semantic
@@ -123,7 +123,12 @@ a project is analyzed without selecting an entry, so a library needs no `main`. 
 projection cannot spell is marked in the text with a comment, and the command then exits with `3`.
 `api compare` accepts source or WIR inputs
 and reports bounded stable-key API differences through the same compiler-service
-operation used by direct clients.
+operation used by direct clients. A source input names its module by its path, so two
+sources are different modules unless `--identity NAME` gives both the same name; the
+metadata commands accept the option too. `--conditions` also compares availability
+conditions. `--source-projection` compares only the declarations the Camp source projection
+prints at `--visibility`, and ignores what the projection leaves out by design (the `extern`
+form and `@awaitwith` and `@noawait`), so a source can be compared with its own projection.
 
 When an input source cannot be bound, the metadata commands and `analyze` exit with `1` and report
 the status, the binding diagnostic code and the byte offset where binding stopped. `campc build`

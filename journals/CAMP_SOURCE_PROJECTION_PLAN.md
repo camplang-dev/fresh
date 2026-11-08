@@ -967,7 +967,7 @@ These extend the table in section 5. Each is Phase 4 work, with the gaps already
 | G18 | Lifetimes other than the parameter `escaped` bit (`scoped(this)`, `unscoped`, an `escaped` result) are not recorded. | They are not printed. |
 | G19 | A callable type's parameter names are not recorded. | `delegate int(int)` prints without names, which is valid. |
 | G20 | An alias with several configured choices, an interface slot with a default or `null`, and `iter(T, thrown E)` have no spelling yet. | An alias with more than one choice prints `/*alias*/` and counts as unspelled; the others are not printed. |
-| G21 | A type from another module has no declaration row, and the printer writes its bare name. | The projected text of a module that uses another module's types does not analyze standalone; Phase 3 must decide how the self-check supplies those types. |
+| G21 | A type from another module has no declaration row, and the printer writes its bare name. | The projected text of a module that uses another module's types does not analyze standalone; Phase 3 must decide how the self-check supplies those types. Resolved in Phase 3: the re-analysis keeps the referenced modules in the input universe. |
 
 #### Limits recorded, not fixed
 
@@ -983,3 +983,95 @@ These extend the table in section 5. Each is Phase 4 work, with the gaps already
 `metadataCampSourceIsIdempotent`, `metadataCampSourceBounds`, `metadataCampSourceNamespaceBlocks`.
 `camp-service`: `serviceMetadataCampSource`. `camp-cli`: `cliMetadataCampSource` (source, export level, output
 file, rejected level, `.campbuild`) and `cliMetadataReportsInvalidSource`.
+
+### Phase 3 — `api` harness mode and self-checks (2026-11-08)
+
+Done 2026-11-08 (commit pending). Pilots 24-3-04 and 24-3-05 pass; their expected files were read before
+they were accepted. The metadata (31), service (68), cli (33) and packages (6) suites pass, as do the golden
+groups 03, 22 and 24 and the harness tests. No golden other than the two pilots changed. A broken
+projection fails each self-check in `testsuiteApiSelfChecksCatchABrokenProjection`, as the exit criterion asks.
+
+Where it lives: `camp_testsuite_api.camp` (the self-checks and the capture), with the directive modes in
+`camp_testsuite_directive.camp` and `camp_testsuite_project.camp`. The conformance changes are in
+`camp_metadata_conformance.camp`; the printer records which declarations it prints.
+
+#### Decisions
+
+- **Directive.** `//!expected api` and `//!expected api export` (single file), `# //!expected api` and
+  `# //!expected api export` (project root), as 7.5 says. They are two more `TestsuiteGoldenMode` values,
+  `API` and `API_EXPORT`; the expected file is `<stem>.expected.txt`.
+- **What is analyzed.** The module is compiled with `metadataOnly`, so it needs no `main`. A single file
+  projects itself. A project projects its root module; the self-checks replace the first `.camp` its root
+  names with the projection and empty the others, and every other input stays, so the modules it
+  references still resolve (G21: a type of another module is written by its bare name and found in the
+  same referenced module). Both analyses use the module identity `golden-<stem>`, so declaration keys match.
+- **Self-checks (7.6).** Re-analysis, then idempotence, then conformance, stopping at the first failure. A
+  fact the printer cannot spell fails the golden before them. Failure messages are short, because the test
+  runner cuts a message at about three hundred characters: re-analysis shows the diagnostics, idempotence
+  the first differing line, conformance the kind and key of each difference.
+- **Conformance for a projection.** `compareCampMetadataApis` takes `sourceProjection` and `sourceLevel`.
+  It compares only the declarations the projection prints at that level on each side (the printer records
+  the rows it prints), ignores the `extern` bit of declarations and callables, which the printed form
+  always has, and ignores `@awaitwith` and `@noawait` (D4). Conditions are compared; documentation is not,
+  until Phase 5.
+- **Fingerprints hold no row identifiers.** Every fingerprint used one: a callable's result type and a
+  parameter's type, a declaration's owner, the children of a condition, a relationship's ordinal, and the
+  source position of a parameter. Types are now hashed by structure and, for a type that names a
+  declaration, by its key; declarations by key; attributes as a set; conditions by structure and atoms.
+  This also fixes `api compare` of two builds of one module whose unrelated declarations differ, which
+  reported every later signature as changed. Parameter attributes and the generics of types, which no
+  fingerprint covered, are now covered.
+- **Not compared.** The availability of a relationship (such as an interface implementation) was compared
+  only by row identifier, which meant not at all across images; it is now not compared, and the projection
+  does not print it.
+- **Service surface.** The harness links `camp-service` as a shared library, so what it calls is `export`:
+  `Compilation.emitMetadata`, `CompilerMetadataArtifact.copyCampSource` and its destructor, the result
+  accessors, `CompilerService.compareMetadata` and `openMetadata`. `ProjectCompilationRequest` gained
+  `metadataOnly`, and `CompilerApiConformanceOptions` gained `sourceProjection` and `sourceExportOnly`.
+- **CLI.** `--identity NAME` for the metadata commands and `api compare`, and `api compare --conditions
+  --source-projection [--visibility ...]`. They are how an author reproduces a self-check by hand.
+
+#### Findings: defects the self-checks found in earlier work
+
+The pilots passed Phase 2's own tests and failed the self-checks, which is what they are for.
+
+| ID | Finding | Fix |
+|---|---|---|
+| G22 | An attribute written on a parameter (`@index`, `@range`, `@awaitwith`) was emitted as an attribute of the callable. | The emitter attaches it to the parameter row (`owner_kind` `PARAMETER`); the printer already printed parameter attributes inline. A getter or setter with `@index` re-analyzed as a misleading property name. |
+| G23 | A declaration of kind `OVERLOAD` was never printed, so an overload family vanished. | Printed as a member or a top-level callable like any other. |
+| G24 | A `prep` result printed as its expansion (`nuint f(int, prep char[] buffer = default)`). | Printed as written, `prep char[] f(int)`, from the callable's `PREP_RESULT` flag, dropping the generated final parameter. |
+| G25 | A member prints the condition its type already has, so the analyzer requires it twice. | A member prints only what it adds to its type's condition, and none when it adds nothing. |
+| G26 | Conformance fingerprints depended on the numbering of the image. | See the decision above. |
+
+Also found: a `const this` receiver was printed as `this` (now `const this`).
+
+#### Bootstrap bugs found
+
+- BUG-542 (dev `ec10c28c`): a direct `return other(args);` of a call to a function with a `thrown` parameter
+  and an array result passes its arguments in the wrong order and without the result length. The harness
+  assigns the call to a local first.
+- BUG-543 (dev `dce19aa6`): `List<char>.addRange` with a `string` argument omits the array length. The
+  harness copies the string to a `const char[]`.
+- A `stackalloc` sink stored by a brace initializer into an interface-typed field keeps the class pointer
+  without the interface table, and the first call through it jumps to null. Convert it to the interface
+  pointer first (`CampMetadataTextSink* sink = discard;`). Not filed: it follows the explicit conversion
+  rule of BUG-539.
+
+#### Limits recorded, not fixed
+
+- Only the two pilots are `api` goldens. The export level, inline constants, globals, declaration
+  attributes with arguments and the remaining 24-3 IDs wait for Phase 4 and for owner approval of new IDs.
+- The projection still cannot carry the gaps G15–G21 (bases, abstract and sealed classes, static classes,
+  `class iter`, lifetimes beyond `escaped`, callable-type parameter names, multi-choice aliases).
+- Conformance does not compare the availability of a relationship.
+- Windows and Linux were not run, and neither was the full golden suite.
+
+#### Tests
+
+`camp-testsuite`: `testsuiteApiDirectiveModes`, `testsuiteApiStandaloneCapture`, `testsuiteApiProjectCapture`,
+`testsuiteApiForeignTypes`, `testsuiteApiSelfChecksCatchABrokenProjection` (unparsable text, respaced text,
+a retyped, a dropped and an added declaration). `camp-metadata`: `metadataCampSourcePrintsWrittenShapes`,
+`metadataConformanceToProjection` (both levels), `metadataConformanceIgnoresRowNumbering`,
+`metadataParameterAttributesBelongToTheParameter`. `camp-service`: `serviceConformanceOfPrintedDeclarations`
+(an unprinted declaration that owns shared rows, the extern form, a retyped parameter). `camp-cli`:
+`cliApiCompareSourceProjection`. Goldens: 24-3-04 and 24-3-05.

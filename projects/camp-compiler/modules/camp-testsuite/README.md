@@ -14,14 +14,23 @@ file. The parent rejects malformed or duplicate IDs, orphan expectations and
 project helpers, multiple build roots for one ID, and ambiguous standalone/project roots before running any
 active child. Discovery and helper input order are deterministic.
 
-An active standalone `.camp` begins with `//!expected output|errors|tokens|cst`.
+An active standalone `.camp` begins with `//!expected output|errors|tokens|cst|api|api export`.
 An active project root `ID-name.campbuild` begins with
-`# //!expected output|errors`, a normal build-file comment. It explicitly
+`# //!expected output|errors|api|api export`, a normal build-file comment. It explicitly
 names same-stem local helpers such as `ID-name-main.camp`; the harness only
 supplies those local files to the closed in-memory workspace, and production
 build collection chooses which sources to compile. Project token/CST
 projection is not currently supported. Expected/actual files sit beside the
 source or root and follow the existing no-blind-blessing lifecycle.
+
+An `api` golden projects the metadata of its module as Camp source (`api export` projects the
+exported declarations only) and compares the text with the expected file. A standalone source projects
+itself; a project projects its root module, whose named `.camp` sources the self-checks replace, and the
+modules it references stay in the input universe so the types it uses still resolve. The module need not
+have a `main`. Every `api` golden runs three self-checks, which fail it with their own message before the
+expected file is read: the projected text analyzes in place of the module's sources (re-analysis), projects
+to itself (idempotence), and `api compare` of the original with the re-analyzed module finds no difference
+in a printed declaration (conformance). `api` goldens have no bootstrap oracle.
 
 Language goldens do not select targets or use Waystone facts as stand-ins for
 Camp configuration. Use one project root with, for example,

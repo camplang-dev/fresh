@@ -35,6 +35,9 @@ and owns the walk; `camp_metadata_camp_spelling.camp` spells types, conditions, 
 parameters; `camp_source_text_writer.camp` owns the layout: tabs, Allman braces and one blank line
 between declarations. A fact it cannot spell is counted in the result and marked in the text.
 `camp_metadata_source_project.camp` is the opposite direction, from bound source to metadata.
+`compareCampMetadataApis` takes a policy with `sourceProjection` and `sourceLevel`: it then compares only
+the declarations the projection prints, which is how an image is checked against the image of its own
+projection (the printer records the rows it prints for this). Its fingerprints hold no row identifiers.
 
 Receiver extensions and owner-qualified static extensions retain their lexical
 declaration ownership while recording the addressed receiver or static-owner
