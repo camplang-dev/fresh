@@ -276,8 +276,15 @@ bool buildCampSourceIndex(CampSourcePrinter* p, within allocator)
 	for (uint id = 1; id <= valueCount; id++)
 	{
 		Wstn::WirMetadataRowView row;
-		if (p.reader.row(CampApiTableId.VALUE, id, out row) && !row.isNull(0)
-			&& row.u32(4) <= count && p.valueOf[row.u32(4)] == 0)
+		if (!p.reader.row(CampApiTableId.VALUE, id, out row) || row.isNull(0) || row.u32(4) > count)
+			continue;
+		// A member declared `inline` has a field row and an inline-constant row: the constant row has the
+		// value, so it replaces the field row.
+		uint existing = p.valueOf[row.u32(4)];
+		Wstn::WirMetadataRowView existingRow;
+		if (existing == 0 || (row.u32(16) == (uint)CampMetadataValueKind.INLINE_CONSTANT
+			&& p.reader.row(CampApiTableId.VALUE, existing, out existingRow)
+			&& existingRow.u32(16) != (uint)CampMetadataValueKind.INLINE_CONSTANT))
 			p.valueOf[row.u32(4)] = id;
 	}
 	// The emitter writes the parameters of a callable together, in ordinal order.
@@ -374,14 +381,17 @@ bool campSourceAuthored(CampMetadataDeclarationView declaration)
 /// Reports whether a namespace member is printed at the chosen visibility level.
 bool campSourceTopLevelPrintable(CampSourcePrinter* p, uint row, CampMetadataDeclarationView declaration)
 {
+	if (campSourceAuthored(declaration) && campSourceIsStaticClass(declaration))
+		return campSourceHasPrintableMember(p, row, SymbolKind.CLASS);
 	if (!campSourceAuthored(declaration) || declaration.getVisibility() < p.minVisibility)
 		return false;
 	SymbolKind kind = (SymbolKind)declaration.getKind();
 	if (kind == SymbolKind.ALIAS || kind == SymbolKind.STRUCT || kind == SymbolKind.CLASS
 		|| kind == SymbolKind.INTERFACE || kind == SymbolKind.ENUM || kind == SymbolKind.NEWTYPE)
 		return true;
-	return (kind == SymbolKind.MEMBER || kind == SymbolKind.OVERLOAD)
-		&& (p.callableOf[row] != 0 || p.valueOf[row] != 0);
+	// A member with neither a callable nor a value row is a fact the projection cannot spell, and it is
+	// counted as unspelled instead of silently left out.
+	return kind == SymbolKind.MEMBER || kind == SymbolKind.OVERLOAD;
 }
 
 /// Reports whether a namespace holds anything the projection prints.
@@ -503,7 +513,9 @@ void campSourcePrintDeclaration(
 {
 	p.printedRow[row] = 1;
 	SymbolKind kind = (SymbolKind)declaration.getKind();
-	if (kind == SymbolKind.STRUCT || kind == SymbolKind.CLASS || kind == SymbolKind.INTERFACE
+	if (campSourceIsStaticClass(declaration))
+		campSourcePrintStaticClass(p, row, declaration);
+	else if (kind == SymbolKind.STRUCT || kind == SymbolKind.CLASS || kind == SymbolKind.INTERFACE
 		|| kind == SymbolKind.ENUM || kind == SymbolKind.NEWTYPE)
 		campSourcePrintType(p, row, declaration);
 	else if (kind == SymbolKind.ALIAS)
@@ -526,23 +538,34 @@ void campSourcePrintAlias(CampSourcePrinter* p, uint row, CampMetadataDeclaratio
 	p.writer.bytes(campSourceRowText(p, CampApiTableId.DECLARATION, row, 48));
 	p.writer.text(" = ");
 	uint aliasType = p.typeOf[row];
-	uint target = 0;
-	uint choices = 0;
+	bool any = false;
 	uint relationships = p.reader.getRowCount(CampApiTableId.RELATIONSHIP);
 	for (uint id = 1; id <= relationships; id++)
 	{
 		CampMetadataRelationshipView relationship;
-		if (p.reader.relationshipAt(id, out relationship)
-			&& relationship.getKind() == CampMetadataRelationshipKind.ALIAS_CHOICE
-			&& relationship.getSourceType() == aliasType)
+		if (!p.reader.relationshipAt(id, out relationship)
+			|| relationship.getKind() != CampMetadataRelationshipKind.ALIAS_CHOICE
+			|| relationship.getSourceType() != aliasType)
+			continue;
+		if (any)
+			p.writer.text(", ");
+		any = true;
+		// An alternative guarded by a configuration requirement is written `configured(REQUIREMENT): Type`.
+		if (relationship.getAvailability() != 0)
 		{
-			choices++;
-			target = relationship.getTargetType();
+			p.writer.text("configured(");
+			campSourceCondition(p, relationship.getAvailability(), 0);
+			p.writer.text("): ");
 		}
+		if (relationship.getTargetType() == 0)
+		{
+			p.unspelled++;
+			p.writer.text("/*alias*/");
+		}
+		else
+			campSourceType(p, relationship.getTargetType(), 0);
 	}
-	if (choices == 1 && target != 0)
-		campSourceType(p, target, 0);
-	else
+	if (!any)
 	{
 		p.unspelled++;
 		p.writer.text("/*alias*/");
@@ -564,6 +587,8 @@ void campSourcePrintType(CampSourcePrinter* p, uint row, CampMetadataDeclaration
 		p.writer.text("extern ");
 	if ((flags & CAMP_METADATA_DECLARATION_ABSTRACT) != 0)
 		p.writer.text("abstract ");
+	if ((flags & CAMP_METADATA_DECLARATION_VIRTUAL) != 0)
+		p.writer.text("virtual ");
 	if ((flags & CAMP_METADATA_DECLARATION_SEALED) != 0)
 		p.writer.text("sealed ");
 	if ((flags & CAMP_METADATA_DECLARATION_SHADOW) != 0)
@@ -621,6 +646,9 @@ void campSourceBases(CampSourcePrinter* p, uint row)
 			|| (relationship.getKind() != CampMetadataRelationshipKind.BASE_TYPE
 				&& relationship.getKind() != CampMetadataRelationshipKind.INTERFACE))
 			continue;
+		// A base that is not printed at this level cannot be named by the projected text.
+		if (relationship.getTargetDeclaration() != 0 && !campSourceTypePrintedAtLevel(p, relationship.getTargetDeclaration()))
+			continue;
 		if (first)
 			p.writer.text(": ");
 		else
@@ -628,6 +656,13 @@ void campSourceBases(CampSourcePrinter* p, uint row)
 		first = false;
 		campSourceType(p, relationship.getTargetType(), 0);
 	}
+}
+
+/// Reports whether the type declared at [row] is printed at the chosen level.
+bool campSourceTypePrintedAtLevel(CampSourcePrinter* p, uint row)
+{
+	CampMetadataDeclarationView declaration;
+	return p.reader.declarationAt(row, out declaration) && campSourceTopLevelPrintable(p, row, declaration);
 }
 
 /// Writes the generic parameter list of a type, from the generic parameter declarations it owns.
@@ -677,6 +712,34 @@ uint campSourceGenericParameterType(CampSourcePrinter* p, uint declaration, uint
 	return 0;
 }
 
+/// Reports whether a declaration is a `static class` container, which is not a type.
+bool campSourceIsStaticClass(CampMetadataDeclarationView declaration) =>
+	declaration.getKind() == (uint)SymbolKind.CLASS
+		&& (declaration.getFlags() & CAMP_METADATA_DECLARATION_STATIC) != 0;
+
+/// Reports whether a type or container has a member that is printed at the chosen level.
+bool campSourceHasPrintableMember(CampSourcePrinter* p, uint row, SymbolKind kind)
+{
+	for (uint index = 0; index < p.childCount[row]; index++)
+	{
+		uint child = p.order[p.childFirst[row] + index];
+		CampMetadataDeclarationView member;
+		if (p.reader.declarationAt(child, out member) && campSourceMemberPrintable(p, child, member, kind))
+			return true;
+	}
+	return false;
+}
+
+/// Prints `static class Name`, which has no visibility of its own, with the members visible at the level.
+void campSourcePrintStaticClass(CampSourcePrinter* p, uint row, CampMetadataDeclarationView declaration)
+{
+	campSourceOwnRequires(p, row, declaration.getAvailability());
+	campSourceAttributes(p, (uint)CampMetadataOwnerKind.DECLARATION, row, false);
+	p.writer.text("static class ");
+	p.writer.bytes(campSourceRowText(p, CampApiTableId.DECLARATION, row, 48));
+	campSourcePrintBody(p, row, SymbolKind.CLASS, CampSourceContext.CLASS);
+}
+
 /// Prints `;` for a type without printed members, or a braced body listing them.
 void campSourcePrintBody(CampSourcePrinter* p, uint row, SymbolKind kind, CampSourceContext context)
 {
@@ -718,7 +781,7 @@ void campSourcePrintBody(CampSourcePrinter* p, uint row, SymbolKind kind, CampSo
 }
 
 /// Reports whether a member of a printed type is printed: by-value struct fields at the struct's
-/// level, interface methods and enum values always, and other members when they are public.
+/// level, interface methods and enum values always, and other members when they are visible at the level.
 bool campSourceMemberPrintable(CampSourcePrinter* p, uint row, CampMetadataDeclarationView member, SymbolKind ownerKind)
 {
 	if (!campSourceAuthored(member))
@@ -731,7 +794,7 @@ bool campSourceMemberPrintable(CampSourcePrinter* p, uint row, CampMetadataDecla
 	if (ownerKind == SymbolKind.INTERFACE)
 		return p.callableOf[row] != 0;
 	if (p.callableOf[row] == 0 && p.valueOf[row] == 0)
-		return false;
+		return member.getVisibility() >= p.minVisibility;
 	if (p.callableOf[row] == 0)
 	{
 		CampMetadataValueView value;
@@ -741,7 +804,7 @@ bool campSourceMemberPrintable(CampSourcePrinter* p, uint row, CampMetadataDecla
 		if (value.getKind() == CampMetadataValueKind.FIELD)
 			return ownerKind == SymbolKind.STRUCT;
 	}
-	return member.getVisibility() >= (uint)SymbolVisibility.PUBLIC;
+	return member.getVisibility() >= p.minVisibility;
 }
 
 /// Prints `NAME = value,` for one enum member.
@@ -749,6 +812,7 @@ void campSourcePrintEnumValue(CampSourcePrinter* p, uint row, CampMetadataDeclar
 {
 	p.printedRow[row] = 1;
 	campSourceOwnRequires(p, row, member.getAvailability());
+	campSourceAttributes(p, (uint)CampMetadataOwnerKind.DECLARATION, row, false);
 	p.writer.bytes(campSourceRowText(p, CampApiTableId.DECLARATION, row, 48));
 	const byte[] text = campSourceRowText(p, CampApiTableId.VALUE, p.valueOf[row], 28);
 	if (text.length != 0)
@@ -857,8 +921,17 @@ void campSourcePrintCallable(
 		if ((flags & (uint)SemanticCallableFlags.ASYNC) != 0)
 			p.writer.text("async ");
 		if ((flags & (uint)SemanticCallableFlags.ITERATOR) != 0)
-			p.writer.text("struct iter ");
-		if (prepResult)
+		{
+			if ((flags & CAMP_METADATA_CALLABLE_CLASS_ITERATOR) != 0)
+				p.writer.text("class iter");
+			else
+				p.writer.text("struct iter");
+			if (campSourceIteratorThrown(p, row) == 0)
+				p.writer.text(" ");
+		}
+		if ((flags & (uint)SemanticCallableFlags.ITERATOR) != 0 && campSourceIteratorThrown(p, row) != 0)
+			campSourceIteratorResult(p, row, callable);
+		else if (prepResult)
 			campSourcePrepResult(p, callableId);
 		else if ((flags & (uint)SemanticCallableFlags.RETURNS_THIS) != 0)
 			p.writer.text("this");
@@ -871,9 +944,11 @@ void campSourcePrintCallable(
 	}
 	campSourceCallableGenerics(p, callableId);
 	campSourceParameters(p, callableId, prepResult);
-	if (context == CampSourceContext.CLASS && kind == SemanticCallableKind.METHOD
-		&& (flags & (uint)SemanticCallableFlags.STATIC) == 0)
-		campSourceImplementedInterface(p, row, callable);
+	if (context == CampSourceContext.INTERFACE)
+		campSourceSlotDefault(p, row, flags);
+	if ((context == CampSourceContext.CLASS || context == CampSourceContext.STRUCT)
+		&& kind == SemanticCallableKind.METHOD && (flags & (uint)SemanticCallableFlags.STATIC) == 0)
+		campSourceImplementedInterface(p, row);
 	p.writer.text(";");
 	p.writer.endLine();
 }
@@ -910,33 +985,83 @@ void campSourceCallableGenerics(CampSourcePrinter* p, uint callableId)
 		p.writer.text(">");
 }
 
-/// Writes `: Interface` after a class method that implements a method of an interface the class has.
-/// @remarks The metadata does not record which slot a method implements, so the projection matches
-/// the name and parameter count against the interfaces of the class.
-void campSourceImplementedInterface(CampSourcePrinter* p, uint row, CampMetadataCallableView callable)
+/// Returns the type a generator can fail with, or zero.
+uint campSourceIteratorThrown(CampSourcePrinter* p, uint row)
 {
-	uint classRow = p.ownerOf[row];
-	const byte[] name = campSourceRowText(p, CampApiTableId.DECLARATION, row, 48);
 	uint relationships = p.reader.getRowCount(CampApiTableId.RELATIONSHIP);
 	for (uint id = 1; id <= relationships; id++)
 	{
 		CampMetadataRelationshipView relationship;
-		if (!p.reader.relationshipAt(id, out relationship) || relationship.getSourceDeclaration() != classRow
-			|| relationship.getKind() != CampMetadataRelationshipKind.INTERFACE)
+		if (p.reader.relationshipAt(id, out relationship) && relationship.getSourceDeclaration() == row
+			&& relationship.getKind() == CampMetadataRelationshipKind.SOURCE_REFERENCE
+			&& relationship.getTargetDeclaration() == 0)
+			return relationship.getTargetType();
+	}
+	return 0;
+}
+
+/// Writes the rest of the result of a thrown generator after `struct iter` or `class iter`: `(T, thrown E)`.
+void campSourceIteratorResult(CampSourcePrinter* p, uint row, CampMetadataCallableView callable)
+{
+	p.writer.text("(");
+	campSourceType(p, callable.getResultType(), 0);
+	p.writer.text(", thrown ");
+	campSourceType(p, campSourceIteratorThrown(p, row), 0);
+	p.writer.text(")");
+}
+
+/// Writes ` = null` after an interface method an implementer may omit, or ` = function` after one that
+/// runs a function when it is omitted.
+void campSourceSlotDefault(CampSourcePrinter* p, uint row, uint flags)
+{
+	if ((flags & (uint)SemanticCallableFlags.OPTIONAL_SLOT) != 0)
+	{
+		p.writer.text(" = null");
+		return;
+	}
+	if ((flags & (uint)SemanticCallableFlags.DEFAULTED_SLOT) == 0)
+		return;
+	uint relationships = p.reader.getRowCount(CampApiTableId.RELATIONSHIP);
+	for (uint id = 1; id <= relationships; id++)
+	{
+		CampMetadataRelationshipView relationship;
+		if (!p.reader.relationshipAt(id, out relationship) || relationship.getSourceDeclaration() != row
+			|| relationship.getKind() != CampMetadataRelationshipKind.SOURCE_REFERENCE)
 			continue;
-		uint interfaceRow = relationship.getTargetDeclaration();
-		for (uint index = 0; interfaceRow != 0 && index < p.childCount[interfaceRow]; index++)
+		uint target = relationship.getTargetDeclaration();
+		CampMetadataDeclarationView function;
+		if (target != 0 && p.reader.declarationAt(target, out function)
+			&& campSourceTopLevelPrintable(p, target, function))
 		{
-			uint member = p.order[p.childFirst[interfaceRow] + index];
-			CampMetadataCallableView slot;
-			if (p.callableOf[member] != 0 && p.reader.callableAt(p.callableOf[member], out slot)
-				&& slot.getParameterCount() == callable.getParameterCount()
-				&& campSourceBytesCompare(campSourceRowText(p, CampApiTableId.DECLARATION, member, 48), name) == 0)
-			{
-				p.writer.text(": ");
-				campSourceDeclarationName(p, interfaceRow);
-				return;
-			}
+			p.writer.text(" = ");
+			campSourceDeclarationName(p, target);
+			return;
 		}
+	}
+	// The default function is not printed at this level, so the text cannot name it.
+	p.unspelled++;
+}
+
+/// Writes `: Interface` after a method that implements a slot of an interface its type has, and
+/// `: Interface.slot` when the method and the slot have different names.
+void campSourceImplementedInterface(CampSourcePrinter* p, uint row)
+{
+	uint relationships = p.reader.getRowCount(CampApiTableId.RELATIONSHIP);
+	for (uint id = 1; id <= relationships; id++)
+	{
+		CampMetadataRelationshipView relationship;
+		if (!p.reader.relationshipAt(id, out relationship) || relationship.getSourceDeclaration() != row
+			|| relationship.getKind() != CampMetadataRelationshipKind.IMPLEMENTED_SLOT)
+			continue;
+		p.writer.text(": ");
+		campSourceType(p, relationship.getTargetType(), 0);
+		uint slot = relationship.getTargetDeclaration();
+		if (slot != 0 && campSourceBytesCompare(campSourceRowText(p, CampApiTableId.DECLARATION, slot, 48),
+			campSourceRowText(p, CampApiTableId.DECLARATION, row, 48)) != 0)
+		{
+			p.writer.text(".");
+			p.writer.bytes(campSourceRowText(p, CampApiTableId.DECLARATION, slot, 48));
+		}
+		return;
 	}
 }

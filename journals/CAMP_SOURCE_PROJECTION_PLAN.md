@@ -1075,3 +1075,82 @@ a retyped, a dropped and an added declaration). `camp-metadata`: `metadataCampSo
 `metadataParameterAttributesBelongToTheParameter`. `camp-service`: `serviceConformanceOfPrintedDeclarations`
 (an unprinted declaration that owns shared rows, the extern form, a retyped parameter). `camp-cli`:
 `cliApiCompareSourceProjection`. Goldens: 24-3-04 and 24-3-05.
+
+### Phase 4 — closing the metadata gaps (2026-11-08)
+
+The Release bootstrap was rebuilt first (BUG-541 to BUG-543 are fixed); no workaround of those bugs was
+removed in this phase. Gap by gap, with the golden that shows it:
+
+| Gap | Result | Shown by |
+|---|---|---|
+| G4 parameter attributes | Closed in Phase 3 (G22). | 24-3-05 |
+| G5 declaration attributes | Closed: a type, alias, enum member, field or constant owns its attributes (`owner_kind` `DECLARATION`); the printer writes them in name order, enum members included. | 24-3-06 |
+| G6 static class | Closed: `STATIC` on a class declaration marks the container; it prints as `static class Name` with no visibility, only when it holds a member visible at the level. | 24-3-01, 24-3-06 |
+| G7 type generics | Closed (the printer writes them from the `GENERIC_PARAMETER` declarations; a constrained `T: int` too). | 24-3-06 |
+| G8 constructor name | Not fixed; see section 14. The projection names a constructor after its type, so nothing depends on it. | — |
+| G9 member visibility | Closed as a printer rule, not a metadata change: an unmodified member is file-private by the language, so the question was which members the projection shows (decision P4-1). | 24-3-01, 24-3-06 |
+| G10 export projections | Not closed: beta cannot analyze the form (tickets `72ed`, `3290`). | — |
+| G15 bases and slots | Closed: `BASE_TYPE` rows for a base class and a base interface, `IMPLEMENTED_SLOT` rows for a method written with an `: Interface` marker (the printer no longer guesses the interface from names and parameter counts), `: Interface.slot` when the names differ. | 24-3-06 |
+| G16 class flags | Closed: `SEALED`, `ABSTRACT`, `VIRTUAL`, `SHADOW` and `EXTERN` from the semantic type, which gained `virtualStorage`. | 24-3-06 |
+| G17 `class iter` | Closed: callable flag `CLASS_ITERATOR` (65536). | 24-3-07 |
+| G18 lifetimes | Not closed; needs a ruling (section 14). | — |
+| G19 callable type parameter names | Left: the printed form without names is valid. | — |
+| G20 alias choices, slot defaults, thrown iterators | Closed: a configured alias choice keeps its requirement as an `ATOM` condition and prints `configured(...)`; `OPTIONAL_SLOT` prints ` = null`, `DEFAULTED_SLOT` ` = function` through a `SOURCE_REFERENCE` row; `iter(T, thrown E)` keeps E in a `SOURCE_REFERENCE` row. `= default` and `= null` cannot be told apart and print `= null`. | 24-3-06, 24-3-07 |
+
+#### Decisions
+
+- **P4-1: a member prints when its own visibility reaches the level.** At `export` only `export` members
+  print; a `public` member of an exported type no longer does, because it is not on the external boundary
+  (a struct's fields still print as its layout, with the visibility written). This reverses what the
+  Phase 2 test `metadataCampSourceOrderAndSpacing` expected at the `export` level (it listed `public` members);
+  the test was changed. The owner may overrule it.
+- **P4-2: goldens.** The three reserved placeholders were activated, no new ID was added. 24-3-01 is an
+  `api export` golden, 24-3-06 and 24-3-07 are `api`. Attributes with an argument, inline constants inside
+  types and the alias with a configured choice went into 24-3-06 as coherent expansion.
+- **P4-3: schema.** Everything stays in `camp.api` 1.4 (unreleased): new uses of existing relationship kinds
+  and a new callable flag. The validator accepts callable flags up to 17 bits.
+- **P4-4: nothing is dropped silently.** A visible authored member with neither a callable nor a value row
+  counts as unspelled, so an `api` golden fails and names the loss.
+
+#### Findings (G27 to G31)
+
+| ID | Finding | Fix |
+|---|---|---|
+| G27 | A `virtual class` was not recorded, so a class derived from it printed without the modifier the analyzer requires. | `virtualStorage` on the semantic type; `VIRTUAL` on the declaration row. |
+| G28 | A capability parameter printed as its bare type (`widthOf<T>(T)`). | `sizeof(T)`, `typenameof(T)`, `vtableof(T: Interface)`. |
+| G29 | A member written `inline` has a field row and an inline-constant row for one declaration; the printer took the field row, so the constant lost `inline` and its value, and a static class dropped it. | The printer prefers the constant row. The duplicate is left in the metadata (section 14). |
+| G30 | An authored member without a callable or value row vanished from the projection without a trace (an inline text constant). | Counted as unspelled (P4-4). |
+| G31 | Interface-to-interface bases were not recorded. | `BASE_TYPE` rows. |
+
+#### Limits recorded, not fixed
+
+- Text inline constants have no metadata value (Phase 1 "not done"); an `api` golden that has one fails as
+  unspelled.
+- Only the `export`, `public` and `internal` levels exist; the value goldens the plan lists (residual
+  constants, globals, static fields) wait for owner approval of new IDs (D6). A probe shows they print:
+  `export inline nuint WORD_BITS = sizeof(nuint) * 8;`, `export int counter = 5;`, a folded `MASK = 19`.
+- Windows and Linux were not run, and neither was the full golden suite.
+
+#### Tests
+
+`camp-metadata`: `metadataCampSourceOrderAndSpacing` (export level changed). Goldens 24-3-01, 24-3-06 and
+24-3-07 (each runs the three self-checks).
+
+## 14. Beta defects outside this plan
+
+Defects and gaps this work found that the phases do not fix and no existing ticket covers, kept so the
+owner can rule on a `tix` ticket for each. Each has a repro. Existing tickets are named where they apply.
+
+| ID | Defect | Repro | Effect | Suggested ruling |
+|---|---|---|---|---|
+| X1 | `campc analyze` and `campc metadata` report a failed analysis as a bare code, such as `signature diagnostic 145 at offset 280 length 6` or `type diagnostic 40 at offset 121 length 1`, with no message. `campc build` prints text. | `campc analyze` on `export struct Box<T> { T value; }` (code 40). | An author of a probe or an `api` golden maps codes to meanings by reading the enums. | Ticket: print the diagnostic message and line in `analyze` and `metadata`. |
+| X2 | A constructor or destructor declared with a visibility modifier gets that modifier as its declaration name (`public`, `export`). | `export struct Box<T> { T* item; public Box(T* v) { } }`, then `campc metadata json`: a declaration named `public`. | The name is in declaration keys and in `camp.api`. The projection names the constructor after its type, so it is not affected. | Ticket (G8): `symbolNodeDirectName` falls back to the first identifier, which is the modifier. Check what lowering and keys depend on before changing it. |
+| X3 | `camp.api` records no lifetime other than a parameter's `escaped` bit: not an `escaped` result, `scoped(...)`/`unscoped(...)` on a result or parameter, nor their anchors. | `export escaped int[] keep(escaped int[] values) => values;` projects as `int[] keep(escaped int[] values)`. | A consumer of a module's API cannot check these lifetimes, and the projection loses them. | Ruling (G18): where to store them (callable flag bits and parameter flags, or a row). A schema decision. |
+| X4 | An `inline` text constant has no type and no value in `camp.api`, though its declaration exists. | `export inline const char[] TITLE = "camp";` | A consumer cannot use the constant; the projection reports it unspelled. | Ticket: fold string literals (Phase 1 left it undone) and record the value. |
+| X5 | A member written `inline` is recorded twice, as a field row and as an inline-constant row. | `export struct S { int a; public inline int K = 3; }`. | Readers must pick the constant row; the printer does. | Ticket: emit only the constant row. |
+| X6 | Export projections cannot be analyzed (`export X as Y`, member blocks), so the metadata has no projection rows to print. | Tickets `72ed` and `3290`. | G10 stays open. | Existing tickets. |
+| X7 | An interface method written `= default` and one written `= null` are the same optional slot in the semantic model. | `int f() = default;` projects as `= null`. | Harmless: both mean the slot may be omitted. | None unless the distinction matters. |
+| X8 | A callable type's parameter names, and the names inside `iter(int value, thrown Fault error)`, are not recorded. | `export extern struct iter(int, thrown Fault) failing(int limit);` | The projection prints without names, which is valid. | None. |
+| X9 | Top-level functions have callable kind `METHOD` (G14). | `export int top() { }`. | Consumers must tell a function from a method by its owner. | Low; rule when `camp.api` is next revised. |
+| X10 | Beta's `campc` has no implicit standard library, so a real module project such as `ext-json` cannot be projected. | `campc metadata camp ext-json.campbuild`. | The projection is proven only on self-contained projects. | B7.23. |
+| X11 | Conformance (`compareCampMetadataApis`) does not compare the availability of a relationship. | Change the condition of an alias choice. | A changed alias requirement is not reported. | Decide whether `api compare` should report it. |

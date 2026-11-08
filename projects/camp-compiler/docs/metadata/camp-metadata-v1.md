@@ -331,7 +331,26 @@ declarations the projection prints at its level are compared, and the `extern` f
 availability is the declaration's own, not that of its relationships.
 
 An attribute written on a parameter is an `attribute` row owned by that parameter (`owner_kind`
-`PARAMETER`, `owner_parameter`), and one written on a callable or declaration is owned by it.
+`PARAMETER`, `owner_parameter`), and one written on a callable or declaration is owned by it. A
+declaration owns the attributes written on a type, alias, enum member, field or constant.
+
+Relationship rows record these facts of a written declaration, all of them within version 1.4:
+
+- `BASE_TYPE`: `source_type` is a class or interface and `target_type` its base class or base interface,
+  base class first.
+- `INTERFACE`: a concrete type and an interface it lists.
+- `IMPLEMENTED_SLOT`: `source_declaration` is a method written with an `: Interface` marker,
+  `target_declaration` the interface member the marker selects and `target_type` the interface type the
+  marker names.
+- `SOURCE_REFERENCE`: a declaration whose written form names something else. With `target_declaration`, it is
+  the function an interface method runs when an implementer omits it. With only `target_type`, it is the
+  type E of a generator written `iter(T, thrown E)`.
+- `ALIAS_CHOICE`: an alternative of an alias. One guarded by a configuration requirement carries it as
+  `availability`, a condition row of kind `ATOM` whose atom is the whole normalized requirement text.
+
+A class declaration records `SEALED`, `ABSTRACT`, `VIRTUAL`, `SHADOW` and `EXTERN` as written. `STATIC` on a
+class declaration marks a `static class` container, which is not a type. The callable flag `CLASS_ITERATOR`
+(65536) marks a `class iter` factory; a `struct iter` factory has `ITERATOR` alone.
 
 The Camp-oriented JSON writer is an explicit transactional streaming operation
 over verified metadata. It produces stable declaration keys and caller-facing

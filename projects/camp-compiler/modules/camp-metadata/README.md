@@ -33,7 +33,12 @@ interface can see, as Camp source: in source order, without bodies, as `extern` 
 again. It reads only the verified image. `camp_metadata_camp_printer.camp` selects declarations
 and owns the walk; `camp_metadata_camp_spelling.camp` spells types, conditions, attributes and
 parameters; `camp_source_text_writer.camp` owns the layout: tabs, Allman braces and one blank line
-between declarations. A fact it cannot spell is counted in the result and marked in the text.
+between declarations. A fact it cannot spell is counted in the result and marked in the text; a visible
+member that has neither a callable nor a value row counts too, instead of being left out. A member prints
+when its own visibility reaches the chosen level, so the `export` level has only `export` members; a
+struct's fields print as its layout. A `static class` prints as a container with no visibility, and only
+when it holds a visible member. Bases, interface markers, a slot's default function and the thrown type of
+a generator come from relationship rows (see `docs/metadata/camp-metadata-v1.md`).
 `camp_metadata_source_project.camp` is the opposite direction, from bound source to metadata.
 `compareCampMetadataApis` takes a policy with `sourceProjection` and `sourceLevel`: it then compares only
 the declarations the projection prints, which is how an image is checked against the image of its own
