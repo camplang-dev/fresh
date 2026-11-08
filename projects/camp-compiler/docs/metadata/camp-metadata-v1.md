@@ -20,6 +20,22 @@ roles are valid only on callable types and require a producer schema of at
 least 1.2. The physical table layout is unchanged. Compatible future minor
 versions remain readable when their known contracts validate.
 
+Version 1.4 gives meaning to the value columns. A `value` row of kind
+`ENUM_VALUE`, `INLINE_CONSTANT` or `STATIC_FIELD` carries the value of its
+declaration, folded at build time wherever it can be evaluated (semantics 14,
+Lowering): every enum member has a row with its value, implicit members
+included, and an inline constant's expression is evaluated, so `3 * 4` is `12`.
+`source_value` holds the canonical text of the value, `evaluated_bits` its bits
+sign-extended or zero-extended to 64 bits by the type, and `flags` says which
+form the text takes: `FOLDED` (1), a literal, or `RESIDUAL` (2), an expression
+that depends on the target, on configuration or on run time and keeps its
+foldable parts folded. A `FIELD` row, or a row without either flag, has no
+constant value and an empty `source_value`. Integers are decimal with a leading
+`-` when negative, and a boolean is `true` or `false`. `STATIC_FIELD` rows are
+written for static fields and for the variables of a namespace, which were
+previously written as `FIELD`. The physical table layout is unchanged, and a
+reader of 1.3 ignores the added meaning.
+
 Erased annotations remain in the canonical type closure and WIR mappings.
 Viewer queries derive public boundary components; inaccessible annotations do
 not become private declaration identities in those components. Pointer depth,

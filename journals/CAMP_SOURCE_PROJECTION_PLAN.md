@@ -649,3 +649,39 @@ Deferred, awaiting approval:
 - Tickets per gap (D7), linking `72ed` and `3290` for G10. None created.
 - New `api` golden IDs for inline constants, globals, declaration attributes and
   export projections (D6). None added.
+
+### Phase 1 — constant folding, in sub-stages
+
+Phase 1 is split so that each part is verified and committed alone:
+
+| Sub-stage | Work | State |
+|---|---|---|
+| 1a | Metadata value rows from the existing evaluator: every enum member, inline constant and constant static or namespace variable gets a `value` row with its type, folded text and bits. Schema 1.4. Reader view `CampMetadataValueView`. | Done 2026-11-08 |
+| 1b | One typed evaluator replacing the text-based `camp_constant_bind.camp` parser: bool, char, null, text, `float`/`double` (D12), target-independent `sizeof` folds (D8), target-dependent facts stay residual, overflow checked against every catalog target (D9). Removes F4. | Not started |
+| 1c | Parameter defaults and attribute arguments stored as folded text (G4/G5 interplay). | Not started |
+| 1d | Lowering emits folded constants and target-agnostic residuals; owner-module lowering tests; one full macOS golden run. | Not started |
+| 1e | Conformance compares values. | Not started |
+
+#### 1a — decisions and findings
+
+- **Where the values come from.** `SemanticConstantDescriptor` gained `evaluated` and
+  `enumValue`. `semanticFormatConstantText` writes the canonical text (decimal, `-` for
+  negative, unsigned types read as unsigned, `true`/`false`). `emitCampSourceMetadataWir`
+  takes an optional `SemanticConstantSet*`; the service's semantic analysis binds
+  constants and keeps the set. A constant that does not evaluate gets no row, because the
+  build owns constant diagnostics.
+- **Row meaning.** Kinds `ENUM_VALUE` (owner type = the enum), `INLINE_CONSTANT` and
+  `STATIC_FIELD` (new in practice: static fields and namespace variables were `FIELD`)
+  carry `CAMP_METADATA_VALUE_FOLDED` in `flags`. `CAMP_METADATA_VALUE_RESIDUAL` is defined
+  and unused until 1b. `evaluated_bits` is the value sign- or zero-extended to 64 bits.
+  A namespace variable's row now links to its declaration through its own symbol.
+- **Known shortfalls, all 1b work.** An inline constant that uses `sizeof`, a `ulong`
+  literal above `long` maximum (`0xffffffffffffffff`), or any `float`/`double`, `char`,
+  `null` or text initializer still gets no row, because the old evaluator rejects it or
+  needs a selected target. The single-file analysis path binds constants without a target.
+- **Tests.** `metadataConstantValues` (camp-metadata) covers implicit and explicit enum
+  values, a negative enum, expression and boolean constants and a static field. The
+  semantics, metadata, packages, service and cli suites pass, as do golden groups 03 and 24
+  and the permanent-ID check.
+- **Pending test change.** The fold test `assertConstantTargetValues` still expects `sizeof` of a
+  target-dependent alias to fold to a number; 1b changes that expectation with the rule.
