@@ -657,7 +657,7 @@ Phase 1 is split so that each part is verified and committed alone:
 | Sub-stage | Work | State |
 |---|---|---|
 | 1a | Metadata value rows from the existing evaluator: every enum member, inline constant and constant static or namespace variable gets a `value` row with its type, folded text and bits. Schema 1.4. Reader view `CampMetadataValueView`. | Done 2026-11-08 |
-| 1b | One typed evaluator replacing the text-based `camp_constant_bind.camp` parser: bool, char, null, text, `float`/`double` (D12), target-independent `sizeof` folds (D8), target-dependent facts stay residual, overflow checked against every catalog target (D9). Removes F4. | Not started |
+| 1b | One value-class evaluator replacing the text-based parser's `long` arithmetic: bool, char, null, `float`/`double` (D12), `ulong` above `long` maximum, target-independent `sizeof` folds (D8), target-dependent facts kept as residual expressions. Declaration, enum and static-field initializers only. | Done 2026-11-08 |
 | 1c | Parameter defaults and attribute arguments stored as folded text (G4/G5 interplay). | Not started |
 | 1d | Lowering emits folded constants and target-agnostic residuals; owner-module lowering tests; one full macOS golden run. | Not started |
 | 1e | Conformance compares values. | Not started |
@@ -697,11 +697,8 @@ change no accepted decision.
   scope. A qualified name such as `Color.RED` works only in a namespace variable of enum type.
   The body fold (`camp_constant_fold.camp`) is typed and implements the literal-shape rules,
   but needs a body state to resolve names and casts.
-- **Inline `float` and `double` constants are rejected today** (`UNSUPPORTED_CONSTANT_TYPE`).
-  D12 folds floating values in expressions and defaults. Whether a declaration may be an
-  inline `float` constant is a language question, so 1b folds floating values only where
-  floating expressions already compile (bodies in 1d, defaults in 1c) and leaves the
-  rejection alone. **Owner question:** should `inline float`/`inline double` become valid?
+- **Inline `float` and `double` constants were rejected** (`UNSUPPORTED_CONSTANT_TYPE`).
+  **Owner ruling 2026-11-08: they become valid.** 1b implements it; see the 1b notes.
 - **Residual expressions need a tree.** A residual keeps its folded subexpressions, so the
   evaluator must know each node's folded-ness; the text parser cannot print one. So 1b is a
   tree-based evaluator over syntax for declarations, defaults and attribute arguments, with
@@ -722,3 +719,61 @@ change no accepted decision.
   replaced by a residual-text assertion.
 - **Existing test to change in 1b.** `assertConstantTargetValues` expects a target-dependent
   `sizeof` to fold to a number; it must expect `RESIDUAL` text and the materialized value.
+
+#### 1b — decisions and findings
+
+Done 2026-11-08. The semantics (41), metadata (20), service (66), packages (6), cli (30), lowering
+(37) and workspace (21) suites pass, as do golden groups 03, 04, 10 and 24 and the permanent-ID check.
+
+- **Owner ruling.** `inline float` and `inline double` are valid constants (and so are `float` and
+  `double` static fields with constant initializers). Golden 03-3-02 no longer expects the
+  unsupported-type error, and 03-3-01 gained `double`, `float` and `char` constants used in a body
+  (an existing golden's purpose was expanded; no new ID). `UNSUPPORTED_CONSTANT_TYPE` stays defined
+  and unused; its message no longer says floats are unsupported.
+- **Design change from the 1b–1e notes above.** The evaluator stays a recursive-descent parser over
+  the initializer text, but it now returns a `ConstantValue` (kind, bits, `wide` flag for `ulong`
+  above `long` maximum, `double`, residual text and precedence) instead of a `long`. A parser knows
+  precedence while it parses, so it can print a residual with minimal parentheses; the earlier claim
+  that only a syntax tree could do this was wrong. A tree-based front-end is still needed for 1d
+  (lowering sees bound trees). Files: `camp_constant_eval.camp` (values and operators),
+  `camp_constant_format.camp` (canonical text), `camp_constant_bind.camp` (record handling).
+- **Typing is by value class, not by C type.** Integer arithmetic is on `long` with a `wide` flag for
+  unsigned 64-bit values above `long` maximum; the result is range-checked once against the declared
+  type, as before. A `float` result needs both operands single; a mixed operation is `double`.
+  An infinity or NaN result is reported as `CONSTANT_OVERFLOW`, and `%` on floating operands is
+  rejected, because neither has a literal. Intermediate `int` overflow is not modeled (it was not
+  before).
+- **D8 as built.** `sizeof` of a built-in primitive of fixed width folds. `sizeof` of `nint`,
+  `nuint`, an alias, a struct or any other type is residual (`sizeof(NativeWord)`), keeps the
+  selected-target value in `integerValue` and sets `residual`. A cast to `nint` or `nuint` is
+  residual too. A residual constant referenced from another substitutes its text, so
+  `POINTER_BYTES * 2` prints as `sizeof(NativeWord) * 2`.
+- **No target.** With no selected target (the single-file analysis path) a residual has no value:
+  `evaluated` is false, `residual` is true, and the metadata row carries the expression with bits 0.
+  `sizeof` of a named type no longer fails there.
+- **D9 deferred.** Overflow of a residual is checked against the selected target only. Checking
+  every catalog target needs the catalog in `bindSemanticConstants`; each target build still checks
+  its own target. Revisit with 1d, which has the same need.
+- **Canonical text.** Integers in decimal (unsigned types as unsigned); booleans `true`/`false`;
+  `null`; characters `'a'` for printable ASCII and otherwise the decimal scalar; floating values the
+  shortest decimal that parses back to the same bits, written with a digit on each side of the point
+  and an `f` suffix for `float`. Camp floating literals have no exponent, so a very large or small
+  value needs many digits and gets no text when more than 192 characters.
+- **Metadata.** Residual rows carry `CAMP_METADATA_VALUE_RESIDUAL` and no bits; floating rows carry
+  the IEEE-754 bits (32 for `float`, 64 for `double`). The row text slot grew from 24 to 200
+  characters. Lowering of a static field's float initializer and the binder's constant-to-literal
+  step handle `FLOATING` and `CHARACTER` constants.
+- **Descriptor.** `SemanticConstantKind` gained `FLOATING` and `CHARACTER`; the descriptor gained
+  `floatingBits`, `residual`, `residualPrecedence` and the residual text.
+- **Not done.**
+  - Text (string) constants: still `INVALID_CONSTANT`; no row.
+  - The implicit enum value after a residual one is folded from the materialized value rather than
+    kept residual.
+  - Target-dependent arithmetic is detected only through `sizeof` and casts to `nint`/`nuint`,
+    because values carry no C type; `nuint` operands from a literal are not tracked.
+  - The test `semanticsConstantFoldsEveryValueKind` (semantics) and an extended
+    `metadataConstantValues` (metadata) cover the new kinds; `assertConstantTargetValues` now
+    asserts the residual text.
+- **Gotcha recorded.** A mistaken `open(p, 'w').write(f(p))` Python edit truncated two new source
+  files mid-session; they were rewritten from context. Read first, then write.
+

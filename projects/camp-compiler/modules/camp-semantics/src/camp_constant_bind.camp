@@ -1,6 +1,6 @@
 namespace Camp;
 
-struct ConstantExpressionState
+internal struct ConstantExpressionState
 {
 	SemanticConstantSet* constants;
 	SemanticTypeSystem* types;
@@ -106,41 +106,61 @@ public SemanticConstantBindResult bindSemanticConstants(
 /// Writes the canonical text of the evaluated constant [constant] into [destination] and returns
 /// its length, or zero when the constant was not evaluated or the text does not fit.
 /// @remarks An integer is written in decimal with a leading minus sign when it is negative, an
-/// unsigned type reads its bits as unsigned, and a boolean is `true` or `false`.
+/// unsigned type reads its bits as unsigned, a boolean is `true` or `false`, a character is a
+/// character literal when it is printable ASCII, a floating value is the shortest decimal that
+/// reads back exactly, and a constant that depends on the target is its residual expression.
 public uint semanticFormatConstantText(
 	SemanticConstantDescriptor constant,
 	SemanticTypeSystem* types,
 	char[] destination)
 {
-	if (!constant.evaluated || destination.length < 24)
+	if (destination.length < 24)
+		return 0;
+	if (constant.residual)
+	{
+		const char[] residualText = constant.getResidualText();
+		if (residualText.length > destination.length)
+			return 0;
+		for (nuint index = 0; index < residualText.length; index++)
+			destination[index] = residualText[index];
+		return (uint)residualText.length;
+	}
+	if (!constant.evaluated)
 		return 0;
 	if (constant.kind == SemanticConstantKind.BOOLEAN)
+		return constantFormatFolded(constantBooleanValue(constant.booleanValue), destination);
+	SemanticTypeDescriptor declared = constantValueType(types, constant.type, null);
+	if (constant.kind == SemanticConstantKind.NULL_VALUE)
 	{
-		const char[] word = constant.booleanValue ? "true" : "false";
-		for (nuint index = 0; index < word.length; index++)
-			destination[index] = word[index];
-		return (uint)word.length;
+		ConstantValue nothing = default;
+		nothing.kind = ConstantValueKind.NULL_VALUE;
+		return constantFormatFolded(nothing, destination);
+	}
+	if (constant.kind == SemanticConstantKind.CHARACTER)
+		return constantFormatCharacter(constant.integerValue, destination);
+	if (constant.kind == SemanticConstantKind.FLOATING)
+	{
+		bool single = declared.kind == SemanticTypeKind.PRIMITIVE
+			&& declared.primitive == SemanticPrimitiveKind.FLOAT;
+		return constantFormatFloating(constantFloatingOf(constant.floatingBits, single).floating,
+			single, destination);
 	}
 	if (constant.kind != SemanticConstantKind.INTEGER)
 		return 0;
-	SemanticTypeDescriptor declared = constantValueType(types, constant.type, null);
 	bool isUnsigned = declared.kind == SemanticTypeKind.PRIMITIVE
 		&& constantUnsignedPrimitive(declared.primitive);
-	bool negative = !isUnsigned && constant.integerValue < 0;
-	ulong magnitude = negative ? 0ul - (ulong)constant.integerValue : (ulong)constant.integerValue;
-	fixed char[24] digits = default;
-	uint count = 0;
-	do
+	return constantFormatInteger(constant.integerValue, isUnsigned, destination);
+}
+
+/// Decodes the stored bits of a floating constant: 32 bits for `float`, 64 for `double`.
+internal ConstantValue constantFloatingOf(ulong bits, bool single)
+{
+	if (single)
 	{
-		digits[count++] = (char)((uint)'0' + (uint)(magnitude % 10));
-		magnitude /= 10;
-	} while (magnitude != 0);
-	uint length = 0;
-	if (negative)
-		destination[length++] = '-';
-	while (count != 0)
-		destination[length++] = digits[--count];
-	return length;
+		uint narrow = (uint)bits;
+		return constantFloatingValue((double)*(float*)(void*)&narrow, true);
+	}
+	return constantFloatingValue(*(double*)(void*)&bits, false);
 }
 
 /// Returns the declared type of the static field declared by [symbol], or none.
@@ -220,7 +240,7 @@ SyntaxNodeDescriptor constantInitializerList(SyntaxTree* tree, TextSpan span)
 	return default;
 }
 
-bool evaluateConstantRecord(
+internal bool evaluateConstantRecord(
 	SemanticConstantSet* constants,
 	SemanticTypeSystem* types,
 	SymbolIndex* symbols,
@@ -289,14 +309,6 @@ bool evaluateConstantRecordCore(
 		}
 		return false;
 	}
-	if (declaredType.kind == SemanticTypeKind.PRIMITIVE
-		&& (declaredType.primitive == SemanticPrimitiveKind.FLOAT
-			|| declaredType.primitive == SemanticPrimitiveKind.DOUBLE))
-	{
-		diagnostic = makeConstantDiagnostic(SemanticBodyDiagnosticCode.UNSUPPORTED_CONSTANT_TYPE,
-			record.descriptor.document, record.descriptor.declarationSpan);
-		return false;
-	}
 	record.state = 1;
 	fixed char[1024] source = default;
 	uint required = 0;
@@ -318,7 +330,7 @@ bool evaluateConstantRecordCore(
 		0,
 		required,
 	};
-	long value = parseConstantConditional(&state);
+	ConstantValue value = parseConstantConditional(&state);
 	skipConstantWhitespace(&state);
 	if (state.dependencyFailed)
 		return false;
@@ -369,44 +381,91 @@ bool evaluateImplicitEnumValue(
 		}
 		value = prior + 1;
 	}
-	return storeConstantValue(types, target, record, value,
+	return storeConstantValue(types, target, record, constantIntegerValue(value, false),
 		record.descriptor.declarationSpan, out diagnostic);
 }
 
+/// Stores the evaluated [value] as the constant [record], checking it against the declared type.
 bool storeConstantValue(
 	SemanticTypeSystem* types,
 	ResolvedTarget* target,
 	SemanticConstantRecord* record,
-	long value,
+	ConstantValue value,
 	TextSpan span,
 	out SemanticBodyDiagnostic diagnostic)
 {
 	diagnostic = default;
 	record.descriptor.kind = SemanticConstantKind.INTEGER;
-	record.descriptor.integerValue = value;
+	record.descriptor.integerValue = 0;
+	record.descriptor.floatingBits = 0;
+	record.descriptor.booleanValue = false;
 	record.descriptor.evaluated = false;
-	if (!constantValueFitsType(types, record.descriptor.type, value, target))
-	{
-		diagnostic = makeConstantDiagnostic(
-			SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW,
-			record.descriptor.document,
-			span);
-		return false;
-	}
+	record.descriptor.residual = false;
+	record.descriptor.residualLength = 0;
 	SemanticTypeDescriptor declared = constantValueType(
 		types, record.descriptor.type, target);
-	if (declared.kind == SemanticTypeKind.PRIMITIVE
-		&& declared.primitive == SemanticPrimitiveKind.BOOL)
+	bool primitive = declared.kind == SemanticTypeKind.PRIMITIVE;
+	if (primitive && semanticFloatingPrimitive(declared.primitive))
 	{
-		record.descriptor.kind = SemanticConstantKind.BOOLEAN;
-		record.descriptor.booleanValue = value != 0;
+		if (value.kind != ConstantValueKind.INTEGER && value.kind != ConstantValueKind.FLOATING)
+		{
+			diagnostic = makeConstantDiagnostic(SemanticBodyDiagnosticCode.INVALID_CONSTANT,
+				record.descriptor.document, span);
+			return false;
+		}
+		bool single = declared.primitive == SemanticPrimitiveKind.FLOAT;
+		double number = constantAsDouble(value);
+		record.descriptor.kind = SemanticConstantKind.FLOATING;
+		if (single)
+		{
+			float narrow = (float)number;
+			record.descriptor.floatingBits = (ulong)*(uint*)(void*)&narrow;
+		}
+		else
+			record.descriptor.floatingBits = *(ulong*)(void*)&number;
 	}
-	record.descriptor.evaluated = true;
+	else
+	{
+		if (value.kind == ConstantValueKind.FLOATING)
+		{
+			diagnostic = makeConstantDiagnostic(SemanticBodyDiagnosticCode.INVALID_CONSTANT,
+				record.descriptor.document, span);
+			return false;
+		}
+		if (!value.unknown && !constantValueFitsType(types, record.descriptor.type,
+			value.integer, value.wide, target))
+		{
+			diagnostic = makeConstantDiagnostic(
+				SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW,
+				record.descriptor.document,
+				span);
+			return false;
+		}
+		record.descriptor.integerValue = value.integer;
+		if (primitive && declared.primitive == SemanticPrimitiveKind.BOOL)
+		{
+			record.descriptor.kind = SemanticConstantKind.BOOLEAN;
+			record.descriptor.booleanValue = value.integer != 0;
+		}
+		else if (primitive && semanticPrimitiveCharacter(declared.primitive))
+			record.descriptor.kind = SemanticConstantKind.CHARACTER;
+		else if (value.kind == ConstantValueKind.NULL_VALUE)
+			record.descriptor.kind = SemanticConstantKind.NULL_VALUE;
+	}
+	if (value.residual)
+	{
+		record.descriptor.residual = true;
+		record.descriptor.residualPrecedence = value.precedence;
+		for (uint index = 0; index < value.textLength; index++)
+			record.descriptor.residualCharacters[index] = value.text[index];
+		record.descriptor.residualLength = value.textLength;
+	}
+	record.descriptor.evaluated = !value.unknown;
 	record.state = 2;
 	return true;
 }
 
-SemanticTypeDescriptor constantValueType(
+internal SemanticTypeDescriptor constantValueType(
 	SemanticTypeSystem* types,
 	SemanticTypeId type,
 	ResolvedTarget* target)
@@ -421,10 +480,11 @@ SemanticTypeDescriptor constantValueType(
 	return result;
 }
 
-bool constantValueFitsType(
+internal bool constantValueFitsType(
 	SemanticTypeSystem* types,
 	SemanticTypeId type,
 	long value,
+	bool wide,
 	ResolvedTarget* target)
 {
 	SemanticTypeDescriptor declared = constantValueType(types, type, target);
@@ -436,17 +496,21 @@ bool constantValueFitsType(
 	SemanticTypeLayout layout = getSemanticTypeLayout(types, type, target);
 	if (layout.available())
 		width = (uint)layout.byteSize;
+	bool isUnsigned = constantUnsignedPrimitive(declared.primitive);
+	// A value above `long` maximum only fits a full-width unsigned type.
+	if (wide)
+		return isUnsigned && (width == 0 || width >= 8);
 	if (width == 0 || width >= 8)
-		return !constantUnsignedPrimitive(declared.primitive) || value >= 0;
+		return !isUnsigned || value >= 0;
 	long maximum = width == 1 ? 0xff
 		: width == 2 ? 0xffff : 0xffffffff;
-	if (constantUnsignedPrimitive(declared.primitive))
+	if (isUnsigned)
 		return value >= 0 && value <= maximum;
 	maximum >>= 1;
 	return value >= -maximum - 1 && value <= maximum;
 }
 
-bool constantUnsignedPrimitive(SemanticPrimitiveKind primitive) =>
+internal bool constantUnsignedPrimitive(SemanticPrimitiveKind primitive) =>
 	primitive == SemanticPrimitiveKind.BYTE
 	|| primitive == SemanticPrimitiveKind.USHORT
 	|| primitive == SemanticPrimitiveKind.UINT
@@ -454,463 +518,7 @@ bool constantUnsignedPrimitive(SemanticPrimitiveKind primitive) =>
 	|| primitive == SemanticPrimitiveKind.NUINT
 	|| semanticPrimitiveCharacter(primitive);
 
-long parseConstantConditional(ConstantExpressionState* state)
-{
-	long condition = parseConstantBinary(state, 1);
-	skipConstantWhitespace(state);
-	if (!takeConstantText(state, "?"))
-		return condition;
-	long whenTrue = parseConstantConditional(state);
-	if (!takeConstantText(state, ":"))
-	{
-		failConstant(state, state.cursor, 1);
-		return 0;
-	}
-	long whenFalse = parseConstantConditional(state);
-	return condition != 0 ? whenTrue : whenFalse;
-}
-
-long parseConstantBinary(ConstantExpressionState* state, uint minimumPrecedence)
-{
-	long left = parseConstantUnary(state);
-	while (!state.failed)
-	{
-		skipConstantWhitespace(state);
-		fixed char[3] operation = default;
-		uint length = peekConstantOperator(state, operation);
-		uint precedence = constantPrecedence(operation[..length]);
-		if (precedence < minimumPrecedence)
-			break;
-		state.cursor += length;
-		long right = parseConstantBinary(state, precedence + 1);
-		left = applyConstantBinary(state, operation[..length], left, right);
-	}
-	return left;
-}
-
-long parseConstantUnary(ConstantExpressionState* state)
-{
-	skipConstantWhitespace(state);
-	if (takeConstantText(state, "+"))
-		return parseConstantUnary(state);
-	if (takeConstantText(state, "-"))
-	{
-		long operand = parseConstantUnary(state);
-		if (operand == long.MIN)
-		{
-			failConstantWithCode(state, SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW,
-				0, state.end);
-			return 0;
-		}
-		return -operand;
-	}
-	if (takeConstantText(state, "!"))
-		return parseConstantUnary(state) == 0 ? 1 : 0;
-	if (takeConstantText(state, "~"))
-		return ~parseConstantUnary(state);
-	return parseConstantPrimary(state);
-}
-
-long parseConstantPrimary(ConstantExpressionState* state)
-{
-	skipConstantWhitespace(state);
-	if (takeConstantText(state, "("))
-	{
-		SemanticTypeId castType = default;
-		SemanticPrimitiveKind castPrimitive = default;
-		if (tryParseConstantCastType(state, out castType, out castPrimitive))
-		{
-			long operand = parseConstantUnary(state);
-			return constantTruncateToPrimitive(state.types, castType,
-				castPrimitive, operand, state.target);
-		}
-		long value = parseConstantConditional(state);
-		if (!takeConstantText(state, ")"))
-			failConstant(state, state.cursor, 1);
-		return value;
-	}
-	if (takeConstantWord(state, "true"))
-		return 1;
-	if (takeConstantWord(state, "false") || takeConstantWord(state, "null"))
-		return 0;
-	if (takeConstantWord(state, "sizeof"))
-		return parseConstantSizeof(state);
-	if (state.cursor < state.end && state.source[state.cursor] >= '0'
-		&& state.source[state.cursor] <= '9')
-		return parseConstantInteger(state);
-	fixed char[SEMANTIC_CONSTANT_TEXT_CAPACITY] name = default;
-	uint start = state.cursor;
-	uint length = takeConstantIdentifier(state, name);
-	uint index = length == 0 ? uint.MAX
-		: findConstantDependency(state.constants, state.owner.enumOwner, name[..length]);
-	if (index != uint.MAX)
-	{
-		SemanticBodyDiagnostic diagnostic = default;
-		if (!evaluateConstantRecord(state.constants, state.types,
-			state.symbols, state.target, index, out diagnostic))
-		{
-			if (diagnostic.code == SemanticBodyDiagnosticCode.NONE)
-				state.dependencyFailed = true;
-			failConstantWithCode(state, diagnostic.code, start, length);
-			return 0;
-		}
-		return state.constants.getMutableConstant(index).descriptor.integerValue;
-	}
-	long member = 0;
-	if (length != 0 && state.owner.descriptor.field
-		&& parseConstantEnumMember(state, name[..length], &member))
-		return member;
-	failConstant(state, start, length == 0 ? 1 : length);
-	return 0;
-}
-
-/// Reads an enum value in the initializer of a top-level variable: `Kind.DEVICE`, or `DEVICE`
-/// when the variable has an enum type (plan 5.2). Leaves the cursor alone when the name is not one.
-bool parseConstantEnumMember(
-	ConstantExpressionState* state,
-	const char[] first,
-	long* value)
-{
-	uint saved = state.cursor;
-	// Only a top-level variable takes an enum value; a static field of a type does not.
-	SymbolDescriptor field = state.symbols.getSymbol((uint)state.owner.descriptor.symbol - 1);
-	if ((uint)field.owner != 0
-		&& state.symbols.getSymbol((uint)field.owner - 1).kind != SymbolKind.NAMESPACE)
-		return false;
-	fixed char[SEMANTIC_CONSTANT_TEXT_CAPACITY] second = default;
-	uint secondLength = 0;
-	SemanticTypeId enumType = default;
-	skipConstantWhitespace(state);
-	if (state.cursor < state.end && state.source[state.cursor] == '.')
-	{
-		state.cursor++;
-		secondLength = takeConstantIdentifier(state, second);
-		SymbolLookupResult qualifier = state.symbols.lookup((SymbolId)0, first,
-			state.owner.descriptor.document);
-		if (secondLength != 0 && qualifier.succeeded())
-			enumType = state.types.findBySymbol(qualifier.symbol.id);
-		if (state.types.getType(enumType).kind != SemanticTypeKind.ENUM)
-			enumType = default;
-	}
-	else
-		enumType = semanticTargetEnum(state.types, state.owner.descriptor.type, state.target);
-	if (enumType.isNone())
-	{
-		state.cursor = saved;
-		return false;
-	}
-	SymbolId enumSymbol = state.types.getType(enumType).symbol;
-	const char[] memberName = secondLength != 0 ? second[..secondLength] : first;
-	SymbolLookupResult member = state.symbols.lookup(enumSymbol, memberName,
-		state.owner.descriptor.document);
-	if (!member.succeeded() || member.symbol.kind != SymbolKind.ENUM_VALUE
-		|| member.symbol.owner != enumSymbol)
-	{
-		state.cursor = saved;
-		return false;
-	}
-	for (uint index = 0; index < state.constants.getConstantCount(); index++)
-	{
-		if (state.constants.getMutableConstant(index).descriptor.symbol != member.symbol.id)
-			continue;
-		SemanticBodyDiagnostic diagnostic = default;
-		if (!evaluateConstantRecord(state.constants, state.types, state.symbols, state.target,
-			index, out diagnostic))
-		{
-			if (diagnostic.code == SemanticBodyDiagnosticCode.NONE)
-				state.dependencyFailed = true;
-			failConstantWithCode(state, diagnostic.code, saved, 1);
-			return true;
-		}
-		*value = state.constants.getMutableConstant(index).descriptor.integerValue;
-		return true;
-	}
-	state.cursor = saved;
-	return false;
-}
-
-/// Finds the constant an unqualified initializer name refers to: a sibling value
-/// of the same enum first, then an inline constant. Returns uint.MAX when absent.
-uint findConstantDependency(
-	SemanticConstantSet* constants,
-	SymbolId enumOwner,
-	const char[] name)
-{
-	for (uint pass = (uint)enumOwner == 0 ? 1 : 0; pass < 2; pass++)
-		for (uint index = 0; index < constants.getConstantCount(); index++)
-		{
-			SemanticConstantRecord* candidate = constants.getMutableConstant(index);
-			if (!candidate.descriptor.field
-				&& candidate.enumOwner == (pass == 0 ? enumOwner : (SymbolId)0)
-				&& constantTextEquals(candidate.descriptor.getName(), name))
-				return index;
-		}
-	return uint.MAX;
-}
-
-/// Attempts to consume a `(TypeName)` cast prefix at the current cursor,
-/// where `TypeName` names a supported integer primitive. Backtracks fully
-/// (cursor and any partial failure state) and returns false for an ordinary
-/// grouping paren or an unsupported cast target, so the caller falls through
-/// to normal parenthesized-expression parsing unchanged.
-bool tryParseConstantCastType(
-	ConstantExpressionState* state,
-	out SemanticTypeId type,
-	out SemanticPrimitiveKind primitive)
-{
-	type = default;
-	primitive = default;
-	uint savedCursor = state.cursor;
-	bool savedFailed = state.failed;
-	TextSpan savedFailureSpan = state.failureSpan;
-	fixed char[SEMANTIC_CONSTANT_TEXT_CAPACITY] name = default;
-	uint length = takeConstantIdentifier(state, name);
-	if (length != 0 && !state.failed)
-	{
-		SemanticTypeId candidate = semanticBuiltInNamed(state.types, name[..length]);
-		if (!candidate.isNone())
-		{
-			SemanticTypeDescriptor candidateType = state.types.getType(candidate);
-			if (candidateType.kind == SemanticTypeKind.PRIMITIVE
-				&& constantCastablePrimitive(candidateType.primitive)
-				&& takeConstantText(state, ")"))
-			{
-				type = candidate;
-				primitive = candidateType.primitive;
-				return true;
-			}
-		}
-	}
-	state.cursor = savedCursor;
-	state.failed = savedFailed;
-	state.failureSpan = savedFailureSpan;
-	return false;
-}
-
-bool constantCastablePrimitive(SemanticPrimitiveKind primitive) =>
-	primitive == SemanticPrimitiveKind.SBYTE || primitive == SemanticPrimitiveKind.BYTE
-	|| primitive == SemanticPrimitiveKind.SHORT || primitive == SemanticPrimitiveKind.USHORT
-	|| primitive == SemanticPrimitiveKind.INT || primitive == SemanticPrimitiveKind.UINT
-	|| primitive == SemanticPrimitiveKind.LONG || primitive == SemanticPrimitiveKind.ULONG
-	|| primitive == SemanticPrimitiveKind.NINT || primitive == SemanticPrimitiveKind.NUINT;
-
-/// Truncates/sign-extends a computed value to the cast target's width,
-/// matching an ordinary integer cast rather than [constantValueFitsType]'s
-/// range check on the inline constant's own declared type.
-long constantTruncateToPrimitive(
-	SemanticTypeSystem* types,
-	SemanticTypeId type,
-	SemanticPrimitiveKind primitive,
-	long value,
-	ResolvedTarget* target)
-{
-	uint width = semanticPrimitiveWidth(primitive);
-	SemanticTypeLayout layout = getSemanticTypeLayout(types, type, target);
-	if (layout.available())
-		width = (uint)layout.byteSize;
-	if (width == 0 || width >= 8)
-		return value;
-	long mask = (1L << (width * 8)) - 1;
-	long masked = value & mask;
-	if (!constantUnsignedPrimitive(primitive) && (masked & (1L << (width * 8 - 1))) != 0)
-		masked -= mask + 1;
-	return masked;
-}
-
-long parseConstantSizeof(ConstantExpressionState* state)
-{
-	if (!takeConstantText(state, "("))
-	{
-		failConstant(state, state.cursor, 1);
-		return 0;
-	}
-	fixed char[SEMANTIC_CONSTANT_TEXT_CAPACITY] name = default;
-	uint length = takeConstantIdentifier(state, name);
-	if (length == 0 || !takeConstantText(state, ")"))
-	{
-		failConstant(state, state.cursor, 1);
-		return 0;
-	}
-	SemanticPrimitiveKind primitive = bodyPrimitive(name[..length]);
-	SemanticTypeId type = primitive == SemanticPrimitiveKind.NONE
-		? (SemanticTypeId)0 : state.types.getPrimitive(primitive);
-	if (type.isNone())
-	{
-		SymbolLookupResult lookup = state.symbols.lookup(
-			(SymbolId)0, name[..length], state.owner.descriptor.document);
-		if (lookup.succeeded())
-			type = state.types.findBySymbol(lookup.symbol.id);
-	}
-	if (type.isNone() || state.target == null)
-	{
-		failConstant(state, state.cursor - length - 1, length);
-		return 0;
-	}
-	SemanticTypeLayout layout = getSemanticTypeLayout(
-		state.types, type, state.target);
-	if (!layout.available())
-	{
-		failConstant(state, state.cursor - length - 1, length);
-		return 0;
-	}
-	return (long)layout.byteSize;
-}
-
-long parseConstantInteger(ConstantExpressionState* state)
-{
-	uint radix = 10;
-	if (state.cursor + 2 <= state.end && state.source[state.cursor] == '0'
-		&& (state.source[state.cursor + 1] == 'x' || state.source[state.cursor + 1] == 'X'))
-	{
-		radix = 16;
-		state.cursor += 2;
-	}
-	long value = 0;
-	uint digits = 0;
-	while (state.cursor < state.end)
-	{
-		char character = state.source[state.cursor];
-		uint digit = character >= '0' && character <= '9'
-			? (uint)(character - '0')
-			: character >= 'a' && character <= 'f'
-				? (uint)(character - 'a') + 10
-				: character >= 'A' && character <= 'F'
-					? (uint)(character - 'A') + 10 : uint.MAX;
-		if (digit >= radix)
-			break;
-		if (value > (long.MAX - (long)digit) / (long)radix)
-		{
-			failConstantWithCode(state,
-				SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW,
-				0, state.end);
-			return 0;
-		}
-		value = value * (long)radix + (long)digit;
-		state.cursor++;
-		digits++;
-	}
-	if (digits == 0)
-		failConstant(state, state.cursor, 1);
-	while (state.cursor < state.end && (state.source[state.cursor] == 'u'
-		|| state.source[state.cursor] == 'U' || state.source[state.cursor] == 'l'
-		|| state.source[state.cursor] == 'L'))
-		state.cursor++;
-	return value;
-}
-
-uint peekConstantOperator(ConstantExpressionState* state, char[] destination)
-{
-	const char[] operators = "|| && == != <= >= << >> + - * / % < > & ^ |";
-	uint start = 0;
-	for (nuint index = 0; index <= operators.length; index++)
-	{
-		if (index != operators.length && operators[index] != ' ')
-			continue;
-		const char[] candidate = operators[start..index];
-		if (constantStartsWith(state, candidate))
-		{
-			for (nuint offset = 0; offset < candidate.length; offset++)
-				destination[offset] = candidate[offset];
-			return (uint)candidate.length;
-		}
-		start = (uint)index + 1;
-	}
-	return 0;
-}
-
-uint constantPrecedence(const char[] operation)
-{
-	if (constantTextEquals(operation, "||")) return 1;
-	if (constantTextEquals(operation, "&&")) return 2;
-	if (constantTextEquals(operation, "|")) return 3;
-	if (constantTextEquals(operation, "^")) return 4;
-	if (constantTextEquals(operation, "&")) return 5;
-	if (constantTextEquals(operation, "==") || constantTextEquals(operation, "!=")) return 6;
-	if (constantTextEquals(operation, "<") || constantTextEquals(operation, "<=")
-		|| constantTextEquals(operation, ">") || constantTextEquals(operation, ">=")) return 7;
-	if (constantTextEquals(operation, "<<") || constantTextEquals(operation, ">>")) return 8;
-	if (constantTextEquals(operation, "+") || constantTextEquals(operation, "-")) return 9;
-	if (constantTextEquals(operation, "*") || constantTextEquals(operation, "/")
-		|| constantTextEquals(operation, "%")) return 10;
-	return 0;
-}
-
-long applyConstantBinary(
-	ConstantExpressionState* state,
-	const char[] operation,
-	long left,
-	long right)
-{
-	if (constantTextEquals(operation, "+"))
-	{
-		if (right > 0 && left > long.MAX - right
-			|| right < 0 && left < long.MIN - right)
-			return constantOverflow(state);
-		return left + right;
-	}
-	if (constantTextEquals(operation, "-"))
-	{
-		if (right > 0 && left < long.MIN + right
-			|| right < 0 && left > long.MAX + right)
-			return constantOverflow(state);
-		return left - right;
-	}
-	if (constantTextEquals(operation, "*"))
-	{
-		if (left > 0 && (right > 0 && left > long.MAX / right
-				|| right < 0 && right < long.MIN / left)
-			|| left < 0 && (right > 0 && left < long.MIN / right
-				|| right < 0 && left < long.MAX / right))
-			return constantOverflow(state);
-		return left * right;
-	}
-	if (constantTextEquals(operation, "/") || constantTextEquals(operation, "%"))
-	{
-		if (right == 0)
-		{
-			failConstantWithCode(state,
-				SemanticBodyDiagnosticCode.CONSTANT_DIVISION_BY_ZERO, 0, state.end);
-			return 0;
-		}
-		if (left == long.MIN && right == -1)
-			return constantOverflow(state);
-		return constantTextEquals(operation, "/") ? left / right : left % right;
-	}
-	if (constantTextEquals(operation, "<<")
-		|| constantTextEquals(operation, ">>"))
-	{
-		if (right < 0 || right >= 64)
-		{
-			failConstantWithCode(state,
-				SemanticBodyDiagnosticCode.CONSTANT_SHIFT_OUT_OF_RANGE, 0, state.end);
-			return 0;
-		}
-		return constantTextEquals(operation, "<<")
-			? left << (uint)right : left >> (uint)right;
-	}
-	if (constantTextEquals(operation, "&")) return left & right;
-	if (constantTextEquals(operation, "^")) return left ^ right;
-	if (constantTextEquals(operation, "|")) return left | right;
-	if (constantTextEquals(operation, "==")) return left == right ? 1 : 0;
-	if (constantTextEquals(operation, "!=")) return left != right ? 1 : 0;
-	if (constantTextEquals(operation, "<")) return left < right ? 1 : 0;
-	if (constantTextEquals(operation, "<=")) return left <= right ? 1 : 0;
-	if (constantTextEquals(operation, ">")) return left > right ? 1 : 0;
-	if (constantTextEquals(operation, ">=")) return left >= right ? 1 : 0;
-	if (constantTextEquals(operation, "&&")) return left != 0 && right != 0 ? 1 : 0;
-	if (constantTextEquals(operation, "||")) return left != 0 || right != 0 ? 1 : 0;
-	failConstant(state, state.cursor, 1);
-	return 0;
-}
-
-long constantOverflow(ConstantExpressionState* state)
-{
-	failConstantWithCode(state, SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW,
-		0, state.end);
-	return 0;
-}
-
-void skipConstantWhitespace(ConstantExpressionState* state)
+internal void skipConstantWhitespace(ConstantExpressionState* state)
 {
 	while (state.cursor < state.end && (state.source[state.cursor] == ' '
 		|| state.source[state.cursor] == '\t' || state.source[state.cursor] == '\r'
@@ -918,7 +526,7 @@ void skipConstantWhitespace(ConstantExpressionState* state)
 		state.cursor++;
 }
 
-bool takeConstantText(ConstantExpressionState* state, const char[] value)
+internal bool takeConstantText(ConstantExpressionState* state, const char[] value)
 {
 	skipConstantWhitespace(state);
 	if (!constantStartsWith(state, value))
@@ -927,7 +535,7 @@ bool takeConstantText(ConstantExpressionState* state, const char[] value)
 	return true;
 }
 
-bool takeConstantWord(ConstantExpressionState* state, const char[] value)
+internal bool takeConstantWord(ConstantExpressionState* state, const char[] value)
 {
 	skipConstantWhitespace(state);
 	if (!constantStartsWith(state, value))
@@ -939,7 +547,7 @@ bool takeConstantWord(ConstantExpressionState* state, const char[] value)
 	return true;
 }
 
-bool constantStartsWith(ConstantExpressionState* state, const char[] value)
+internal bool constantStartsWith(ConstantExpressionState* state, const char[] value)
 {
 	if (value.length > state.end - state.cursor)
 		return false;
@@ -949,7 +557,7 @@ bool constantStartsWith(ConstantExpressionState* state, const char[] value)
 	return true;
 }
 
-uint takeConstantIdentifier(ConstantExpressionState* state, char[] destination)
+internal uint takeConstantIdentifier(ConstantExpressionState* state, char[] destination)
 {
 	skipConstantWhitespace(state);
 	uint start = state.cursor;
@@ -966,17 +574,17 @@ uint takeConstantIdentifier(ConstantExpressionState* state, char[] destination)
 	return state.cursor - start;
 }
 
-bool constantIdentifierPart(char value) =>
+internal bool constantIdentifierPart(char value) =>
 	(value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z')
 	|| (value >= '0' && value <= '9') || value == '_';
 
-void failConstant(ConstantExpressionState* state, uint start, uint length)
+internal void failConstant(ConstantExpressionState* state, uint start, uint length)
 {
 	state.failed = true;
 	state.failureSpan = { start, length };
 }
 
-void failConstantWithCode(
+internal void failConstantWithCode(
 	ConstantExpressionState* state,
 	SemanticBodyDiagnosticCode code,
 	uint start,
