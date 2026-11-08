@@ -1078,6 +1078,8 @@ a retyped, a dropped and an added declaration). `camp-metadata`: `metadataCampSo
 
 ### Phase 4 — closing the metadata gaps (2026-11-08)
 
+Committed locally as `aac1c650`; nothing is pushed.
+
 The Release bootstrap was rebuilt first (BUG-541 to BUG-543 are fixed); no workaround of those bugs was
 removed in this phase. Gap by gap, with the golden that shows it:
 
