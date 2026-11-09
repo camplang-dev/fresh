@@ -1138,6 +1138,65 @@ removed in this phase. Gap by gap, with the golden that shows it:
 `camp-metadata`: `metadataCampSourceOrderAndSpacing` (export level changed). Goldens 24-3-01, 24-3-06 and
 24-3-07 (each runs the three self-checks).
 
+### Phase 5a — documentation records and `///` printing (2026-11-08)
+
+Phase 5 is committed in stages. 5a translates doc comments and prints them (golden 24-3-08); 5b is the
+category rules (24-3-09) and 5c the overload and category warnings (24-3-10). Nothing of 5b or 5c is done.
+
+#### Decisions
+
+- **P5-1: the translator lives in `camp-semantics`.** `camp_documentation_bind.camp` runs after the
+  declaration attributes bind. Only the semantic layer holds the syntax trees and the lexer trivia, and the
+  metadata emitter has neither source text nor trees. It keeps `SemanticDocumentationDescriptor` records, their
+  links and one growable text pool in `SemanticSignatureSet`; most sources have few comments, so nothing is
+  reserved up front.
+- **P5-2: attachment follows the bootstrap.** A run of `///` lines, or one `/** */` comment (the lexer splits it
+  into one trivia per line), documents the declaration that starts at the next token. An ordinary comment
+  between them detaches it. A comment above `requires (...)` documents the declaration after the requirement;
+  the file-wide `requires (...);` and the block form introduce no declaration, so a comment above them
+  documents nothing. A comment above no declaration is ignored, as in the bootstrap.
+- **P5-3: rows, not attributes.** The semantics document says doc comments "lower to metadata attributes", but
+  `camp.api` has a `documentation` table with the kinds the translation needs, a canonical order is easier to
+  keep in rows, and the attribute text is capped at 96 characters. The rows follow
+  `docs/metadata/camp-metadata-v1.md` "Documentation rows". A parameter or generic parameter child is a
+  `PARAMETER` or `TYPE_PARAMETER` row of the owner with the child's name; a member or enum value child is an
+  ordinary row owned by that member. `[Name]` becomes `%s` plus a `SYMBOL_LINK` row; `PLACEHOLDER` is not used.
+- **P5-4: canonical order.** The emitter writes an owner's rows in one order (summary, remarks, generic
+  parameters, parameters, returns, examples, category, overload, deprecation, see), so the printed order does
+  not depend on the order the author wrote, and re-analysis gives the same rows.
+- **P5-5: three errors, no new golden yet.** `SEMANTIC_UNKNOWN_DOC_ATTRIBUTE`, `SEMANTIC_UNRESOLVED_DOC_TARGET`
+  and `SEMANTIC_UNRESOLVED_DOC_LINK` are errors at the comment, retained like the marker diagnostics (they do
+  not block the later validations), and the rest of the comment still binds. They need an `E` golden; no ID is
+  approved, so none exists.
+- **P5-6: the `api` harness checks documentation.** It prints with documentation and compares it. The
+  documentation fingerprint now hashes the kind, ordinal, flags, name, text and the stable key of a link's
+  target, never a row identifier (the old fingerprint hashed whole rows, which differ between two images).
+- **P5-7: direct attributes are not translated yet.** `@summary("...")` and the like stay `attribute` rows and
+  print as attributes (see 5b). `@category` and `@overload` written in a doc comment become documentation rows
+  until 5b decides how the two spellings meet.
+
+#### Findings
+
+| ID | Finding | Result |
+|---|---|---|
+| G32 | The lexer splits a `/** */` comment into one trivia per line. | The binder groups consecutive block segments and strips the opener, closer and leading `*` per segment. |
+| G33 | A fence opened on a command line (`@example ```camp`) is not tracked as a fence by the reader, so the line that closes it reads as an opener and a later `@command` is read as text. This is the bootstrap's rule too. | The printer writes a fenced block that starts a command on the line after the command. |
+| G34 | The old documentation fingerprint hashed whole rows, so any two images differed. | Replaced (P5-6). |
+
+#### Not done
+
+- Direct documentation attributes are not translated; a direct attribute's text is capped at 96 characters
+  (section 14, X12).
+- No golden shows the three errors.
+- A fence that follows prose on the same line of text (`Example: ```camp`) does not round-trip; no golden has one.
+- Phases 5b and 5c.
+
+#### Tests
+
+Golden 24-3-08 (`api`, three self-checks, documentation compared). `camp-metadata`, `camp-service`, `camp-cli`,
+`camp-packages`, `camp-semantics` and `camp-symbols` suites and goldens groups 03, 15, 16, 22, 23 and 24 pass on macOS.
+Windows, Linux and the full golden suite were not run.
+
 ## 14. Beta defects outside this plan
 
 Defects and gaps this work found that the phases do not fix and no existing ticket covers, kept so the
@@ -1156,3 +1215,5 @@ owner can rule on a `tix` ticket for each. Each has a repro. Existing tickets ar
 | X9 | Top-level functions have callable kind `METHOD` (G14). | `export int top() { }`. | Consumers must tell a function from a method by its owner. | Low; rule when `camp.api` is next revised. |
 | X10 | Beta's `campc` has no implicit standard library, so a real module project such as `ext-json` cannot be projected. | `campc metadata camp ext-json.campbuild`. | The projection is proven only on self-contained projects. | B7.23. |
 | X11 | Conformance (`compareCampMetadataApis`) does not compare the availability of a relationship. | Change the condition of an alias choice. | A changed alias requirement is not reported. | Decide whether `api compare` should report it. |
+| X12 | The text of an attribute argument is capped at 96 characters, and a longer one fails binding with a resource-limit error. | `@summary("` followed by 100 characters and `")` on a declaration. | A documentation attribute written directly cannot hold a long summary; doc comments have no such cap. | Ticket: lift the cap (a text pool, as documentation uses), or translate direct documentation attributes (5b). |
+| X13 | Observed, not diagnosed: in an `api` golden, `requires (!TEST_FALSE)` on its own line above an `export` function fails analysis with the bare `SEMANTIC_INVALID`, while `campc analyze` reports no diagnostic and `public` in the same place passes. | `requires (!TEST_FALSE)` newline `export int gated(int value) { return value; }` in an `api` golden. | An unmapped signature failure gives no cause (see X1). | Diagnose, then ticket if it is a defect. |

@@ -348,6 +348,32 @@ Relationship rows record these facts of a written declaration, all of them withi
 - `ALIAS_CHOICE`: an alternative of an alias. One guarded by a configuration requirement carries it as
   `availability`, a condition row of kind `ATOM` whose atom is the whole normalized requirement text.
 
+### Documentation rows
+
+Doc comments (`///` lines or a `/** */` comment) become `documentation` rows owned by the declaration the
+comment documents: `owner_callable` for a function, method, constructor or destructor, `owner_declaration`
+for any other declaration. A comment documents the declaration that starts at the next token; it may sit above
+a `requires` line, and an ordinary comment between the two detaches it.
+
+- Plain text is the `SUMMARY`. A line `@name text` starts a record of that kind: `@remarks`, `@returns`,
+  `@example`, `@see`, `@deprecated`, `@overload` and `@category` (kinds `REMARKS`, `RETURNS`, `EXAMPLE`, `SEE`,
+  `DEPRECATION`, `OVERLOAD`, `CATEGORY`). Any other `@name` is the error `SEMANTIC_UNKNOWN_DOC_ATTRIBUTE`.
+- A line `- name: text` documents a child. A parameter or generic parameter of the documented callable or type
+  gives a `PARAMETER` or `TYPE_PARAMETER` row of the owner with the child's `name`. A member or enum value of
+  the documented type gives an ordinary row owned by that member, so `- NORTH: @remarks ...` is a `REMARKS`
+  row of `NORTH`. A name that matches none of these is `SEMANTIC_UNRESOLVED_DOC_TARGET`.
+- The `text` is normalized: lines of a paragraph join with a space, a blank line is the paragraph break `\n\n`,
+  the lines of a fenced block keep their line breaks, and the text is trimmed. A link `[Name]` is written `%s`
+  and a percent sign `%%`; code spans and fenced blocks are literal. Each `%s` has a `SYMBOL_LINK` row after
+  its record, in placeholder order: `name` is the link as written and `target` the declaration it names, or
+  null when it names a parameter or generic parameter. A link that
+  names nothing is `SEMANTIC_UNRESOLVED_DOC_LINK`.
+- An owner's rows are in one canonical order, whatever order the comment was written in: summary, remarks,
+  generic parameters, parameters, returns, examples, category, overload, deprecation, then see, each record
+  followed by its link rows. `ordinal` counts the owner's rows from zero.
+
+The text of a direct attribute such as `@summary("...")` is not translated yet: it stays an `attribute` row.
+
 A class declaration records `SEALED`, `ABSTRACT`, `VIRTUAL`, `SHADOW` and `EXTERN` as written. `STATIC` on a
 class declaration marks a `static class` container, which is not a type. The callable flag `CLASS_ITERATOR`
 (65536) marks a `class iter` factory; a `struct iter` factory has `ITERATOR` alone.

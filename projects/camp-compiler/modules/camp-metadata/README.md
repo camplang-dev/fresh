@@ -38,7 +38,10 @@ member that has neither a callable nor a value row counts too, instead of being 
 when its own visibility reaches the chosen level, so the `export` level has only `export` members; a
 struct's fields print as its layout. A `static class` prints as a container with no visibility, and only
 when it holds a visible member. Bases, interface markers, a slot's default function and the thrown type of
-a generator come from relationship rows (see `docs/metadata/camp-metadata-v1.md`).
+a generator come from relationship rows (see `docs/metadata/camp-metadata-v1.md`). Documentation rows print as
+`///` lines above the declaration they belong to, in their canonical order, unless the options turn them off;
+`camp_metadata_source_documentation.camp` builds the rows from the records the semantic layer translated from
+doc comments (`camp_documentation_bind.camp`).
 `camp_metadata_source_project.camp` is the opposite direction, from bound source to metadata.
 `compareCampMetadataApis` takes a policy with `sourceProjection` and `sourceLevel`: it then compares only
 the declarations the projection prints, which is how an image is checked against the image of its own

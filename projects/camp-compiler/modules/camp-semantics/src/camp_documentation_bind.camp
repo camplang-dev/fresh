@@ -1,0 +1,1051 @@
+namespace Camp;
+
+// Translates doc comments into documentation records (Doc Comment Translation in the metadata semantics).
+//
+// A run of `///` lines, or one `/** */` comment, documents the declaration that starts at the next token.
+// Plain text is the summary. A line `@name text` starts a record of that kind, and a line `- child: text`
+// documents a parameter, a generic parameter, a member or an enum value of the declaration. In the text a
+// `[Name]` link becomes `%s` and a percent sign becomes `%%`; code spans and fenced blocks stay literal.
+
+inline uint DOCUMENTATION_NAME_BUCKETS = 4093;
+
+/// One record being read from a comment, before it is bound to a declaration.
+struct DocumentationContext
+{
+	SemanticDocumentationKind kind;
+	bool valid;
+	bool child;
+	uint childStart;
+	uint childLength;
+	uint textStart;
+	uint textLength;
+	uint linkStart;
+	uint linkCount;
+	bool inFence;
+	bool pendingParagraph;
+	bool pendingSpace;
+}
+
+/// One `[name]` link of a context, as a range of the link characters.
+struct DocumentationLinkSpan
+{
+	uint nameStart;
+	uint nameLength;
+}
+
+/// The working storage for reading one comment.
+struct DocumentationParse
+{
+	escaped DocumentationContext[] contexts;
+	uint contextCount;
+	escaped DocumentationLinkSpan[] links;
+	uint linkCount;
+	escaped char[] linkChars;
+	uint linkCharCount;
+	escaped char[] childChars;
+	uint childCharCount;
+	escaped char[] work;
+	uint workLength;
+	uint unknownCount;
+}
+
+/// The lookups the binder makes: declarations by the offset they start at, and declarations by name.
+struct DocumentationIndex
+{
+	escaped uint[] nameHeads;
+	escaped uint[] nameNext;
+	escaped uint[] startTable;
+	uint tableSize;
+}
+
+bool documentationIsSpace(char value) => value == ' ' || value == '\t' || value == '\r' || value == '\n';
+
+bool documentationIsIdentifierStart(char value) =>
+	(value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || value == '_';
+
+bool documentationIsIdentifierPart(char value) =>
+	documentationIsIdentifierStart(value) || (value >= '0' && value <= '9');
+
+bool documentationNameEquals(const char[] left, const char[] right)
+{
+	if (left.length != right.length)
+		return false;
+	for (uint index = 0; index < (uint)left.length; index++)
+		if (left[index] != right[index])
+			return false;
+	return true;
+}
+
+uint documentationNameBucket(const char[] name)
+{
+	uint hash = 7;
+	for (uint index = 0; index < (uint)name.length; index++)
+		hash = (hash * 31 + (uint)name[index]) % DOCUMENTATION_NAME_BUCKETS;
+	return hash;
+}
+
+/// Moves [start] and [end] inward over the white space at both ends of text[start..end].
+void documentationTrim(const char[] text, uint* start, uint* end)
+{
+	while (*start < *end && documentationIsSpace(text[*start]))
+		*start = *start + 1;
+	while (*end > *start && documentationIsSpace(text[*end - 1]))
+		*end = *end - 1;
+}
+
+bool documentationHasPrefix(const char[] text, uint start, uint end, const char[] prefix)
+{
+	if (end - start < (uint)prefix.length)
+		return false;
+	for (uint index = 0; index < (uint)prefix.length; index++)
+		if (text[start + index] != prefix[index])
+			return false;
+	return true;
+}
+
+/// Reports whether a declaration kind can carry a doc comment.
+bool documentationKindDocumentable(SymbolKind kind) =>
+	kind == SymbolKind.ALIAS || kind == SymbolKind.STRUCT || kind == SymbolKind.CLASS
+		|| kind == SymbolKind.INTERFACE || kind == SymbolKind.ENUM || kind == SymbolKind.NEWTYPE
+		|| kind == SymbolKind.PARAMS_TYPE || kind == SymbolKind.MEMBER || kind == SymbolKind.OVERLOAD
+		|| kind == SymbolKind.ENUM_VALUE;
+
+uint documentationStartSlot(DocumentationIndex* index, DocumentId document, uint start) =>
+	(start + (uint)document * 7919) % index.tableSize;
+
+/// Builds the lookups over every authored declaration.
+bool beginDocumentationIndex(SymbolIndex* symbols, DocumentationIndex* index)
+{
+	uint count = symbols.getSymbolCount();
+	index.tableSize = 16;
+	while (index.tableSize < count * 2)
+		index.tableSize *= 2;
+	uint[] heads = default;
+	uint[] next = default;
+	uint[] table = default;
+	within (default)
+	{
+		heads = new uint[DOCUMENTATION_NAME_BUCKETS];
+		next = new uint[count + 1];
+		table = new uint[index.tableSize];
+	}
+	index.nameHeads = (escaped uint[])heads;
+	index.nameNext = (escaped uint[])next;
+	index.startTable = (escaped uint[])table;
+	if (index.nameHeads.elements == null || index.nameNext.elements == null || index.startTable.elements == null)
+		return false;
+	for (uint bucket = 0; bucket < DOCUMENTATION_NAME_BUCKETS; bucket++)
+		index.nameHeads[bucket] = 0;
+	for (uint slot = 0; slot < index.tableSize; slot++)
+		index.startTable[slot] = 0;
+	// Chains run in declaration order, so a name resolves to its first declaration.
+	for (uint position = count; position > 0; position--)
+	{
+		SymbolDescriptor symbol = symbols.getSymbol(position - 1);
+		index.nameNext[position - 1] = 0;
+		if (symbol.kind == SymbolKind.NONE || symbol.kind == SymbolKind.NAMESPACE
+			|| symbol.kind == SymbolKind.IMPORT || symbol.kind == SymbolKind.EXPORT_PROJECTION)
+			continue;
+		uint bucket = documentationNameBucket(symbol.name);
+		index.nameNext[position - 1] = index.nameHeads[bucket];
+		index.nameHeads[bucket] = position;
+	}
+	// Outer declarations come first, so the one that owns a start offset is the outermost.
+	for (uint position = 0; position < count; position++)
+	{
+		SymbolDescriptor symbol = symbols.getSymbol(position);
+		if (!documentationKindDocumentable(symbol.kind)
+			|| symbol.getContract().getOrigin() != SymbolOriginKind.AUTHORED)
+			continue;
+		uint slot = documentationStartSlot(index, symbol.document, symbol.span.start);
+		bool placed = false;
+		while (index.startTable[slot] != 0)
+		{
+			SymbolDescriptor existing = symbols.getSymbol(index.startTable[slot] - 1);
+			if (existing.document == symbol.document && existing.span.start == symbol.span.start)
+			{
+				placed = true;
+				break;
+			}
+			slot = (slot + 1) % index.tableSize;
+		}
+		if (!placed)
+			index.startTable[slot] = position + 1;
+	}
+	return true;
+}
+
+void endDocumentationIndex(DocumentationIndex* index)
+{
+	within (default)
+	{
+		if (index.nameHeads.elements != null)
+			delete index.nameHeads;
+		if (index.nameNext.elements != null)
+			delete index.nameNext;
+		if (index.startTable.elements != null)
+			delete index.startTable;
+	}
+}
+
+/// Returns the one-based index of the declaration that starts at [start] in [document], or zero.
+uint documentationFindStart(SymbolIndex* symbols, DocumentationIndex* index, DocumentId document, uint start)
+{
+	uint slot = documentationStartSlot(index, document, start);
+	while (index.startTable[slot] != 0)
+	{
+		SymbolDescriptor symbol = symbols.getSymbol(index.startTable[slot] - 1);
+		if (symbol.document == document && symbol.span.start == start)
+			return index.startTable[slot];
+		slot = (slot + 1) % index.tableSize;
+	}
+	return 0;
+}
+
+bool documentationMemberKind(SymbolKind kind) =>
+	kind == SymbolKind.MEMBER || kind == SymbolKind.OVERLOAD || kind == SymbolKind.ENUM_VALUE
+		|| kind == SymbolKind.GENERIC_PARAMETER;
+
+/// Finds the child of [owner] called name[start..end]: a member, an enum value or a generic parameter of a type.
+uint documentationFindChild(
+	SymbolIndex* symbols,
+	DocumentationIndex* index,
+	SymbolId owner,
+	const char[] name,
+	uint start,
+	uint end)
+{
+	const char[] wanted = name[start..end];
+	uint position = index.nameHeads[documentationNameBucket(wanted)];
+	while (position != 0)
+	{
+		SymbolDescriptor candidate = symbols.getSymbol(position - 1);
+		if (candidate.owner == owner && documentationMemberKind(candidate.kind)
+			&& documentationNameEquals(candidate.name, wanted))
+			return position;
+		position = index.nameNext[position - 1];
+	}
+	return 0;
+}
+
+/// Reads the simple name of a link: without generic arguments and without the qualifier before a last `.` or `::`.
+void documentationSimpleName(const char[] text, uint* start, uint* end)
+{
+	uint limit = *end;
+	for (uint index = *start; index < *end; index++)
+		if (text[index] == '<')
+		{
+			limit = index;
+			break;
+		}
+	uint first = *start;
+	for (uint index = *start; index < limit; index++)
+		if (text[index] == '.' || text[index] == ':')
+			first = index + 1;
+	*start = first;
+	*end = limit;
+	documentationTrim(text, start, end);
+}
+
+/// Finds the declaration a link names. Reports whether the name resolved at all; [target] stays none when it
+/// names a parameter or generic parameter.
+bool documentationResolveLink(
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures,
+	DocumentationIndex* index,
+	SymbolId owner,
+	SemanticSignatureId signature,
+	DocumentId document,
+	const char[] text,
+	uint start,
+	uint end,
+	SymbolId* target)
+{
+	*target = (SymbolId)0;
+	uint nameStart = start;
+	uint nameEnd = end;
+	documentationSimpleName(text, &nameStart, &nameEnd);
+	if (nameEnd <= nameStart)
+		return false;
+	const char[] name = text[nameStart..nameEnd];
+	if (!signature.isNone())
+	{
+		SemanticSignatureDescriptor callable = signatures.getSignature(signature);
+		for (uint ordinal = 0; ordinal < callable.parameterCount; ordinal++)
+			if (documentationNameEquals(signatures.getParameter(signature, ordinal).getName(), name))
+				return true;
+		for (uint ordinal = 0; ordinal < callable.genericParameterCount; ordinal++)
+		{
+			SymbolDescriptor generic = symbols.getSymbol(
+				(uint)signatures.getGenericParameter(signature, ordinal).getSymbol() - 1);
+			if (documentationNameEquals(generic.name, name))
+				return true;
+		}
+	}
+	// A child of the documented declaration first, then a declaration of the same file, then any.
+	uint best = 0;
+	uint bestRank = 0;
+	uint position = index.nameHeads[documentationNameBucket(name)];
+	while (position != 0)
+	{
+		SymbolDescriptor candidate = symbols.getSymbol(position - 1);
+		if (documentationNameEquals(candidate.name, name))
+		{
+			uint rank = 1;
+			if (candidate.document == document)
+				rank = 2;
+			if (candidate.owner == owner)
+				rank = 3;
+			if (rank > bestRank)
+			{
+				best = position;
+				bestRank = rank;
+			}
+		}
+		position = index.nameNext[position - 1];
+	}
+	if (best == 0)
+		return false;
+	SymbolDescriptor found = symbols.getSymbol(best - 1);
+	*target = found.id;
+	return true;
+}
+
+/// Reads `- name:` at the start of a trimmed line; [rest] is the first character after the colon.
+bool documentationChildTarget(
+	const char[] text,
+	uint start,
+	uint end,
+	uint* nameStart,
+	uint* nameEnd,
+	uint* rest)
+{
+	uint cursor = start;
+	if (cursor >= end || text[cursor] != '-')
+		return false;
+	cursor++;
+	while (cursor < end && documentationIsSpace(text[cursor]))
+		cursor++;
+	if (cursor >= end || !documentationIsIdentifierStart(text[cursor]))
+		return false;
+	*nameStart = cursor;
+	while (cursor < end && documentationIsIdentifierPart(text[cursor]))
+		cursor++;
+	*nameEnd = cursor;
+	while (cursor < end && documentationIsSpace(text[cursor]))
+		cursor++;
+	if (cursor >= end || text[cursor] != ':')
+		return false;
+	*rest = cursor + 1;
+	return true;
+}
+
+/// Reads `@name` followed by the end of the line or white space at the start of a trimmed line.
+bool documentationAttributeMarker(
+	const char[] text,
+	uint start,
+	uint end,
+	uint* nameStart,
+	uint* nameEnd,
+	uint* rest)
+{
+	uint cursor = start;
+	if (cursor >= end || text[cursor] != '@')
+		return false;
+	cursor++;
+	if (cursor >= end || !documentationIsIdentifierStart(text[cursor]))
+		return false;
+	*nameStart = cursor;
+	while (cursor < end && documentationIsIdentifierPart(text[cursor]))
+		cursor++;
+	*nameEnd = cursor;
+	if (cursor < end && !documentationIsSpace(text[cursor]))
+		return false;
+	while (cursor < end && documentationIsSpace(text[cursor]))
+		cursor++;
+	*rest = cursor;
+	return true;
+}
+
+/// Maps a documentation attribute name to its kind; reports false for any other name.
+bool documentationKindOfName(const char[] text, uint start, uint end, SemanticDocumentationKind* kind)
+{
+	const char[] name = text[start..end];
+	if (documentationNameEquals(name, "summary"))
+		*kind = SemanticDocumentationKind.SUMMARY;
+	else if (documentationNameEquals(name, "remarks"))
+		*kind = SemanticDocumentationKind.REMARKS;
+	else if (documentationNameEquals(name, "returns"))
+		*kind = SemanticDocumentationKind.RETURNS;
+	else if (documentationNameEquals(name, "example"))
+		*kind = SemanticDocumentationKind.EXAMPLE;
+	else if (documentationNameEquals(name, "see"))
+		*kind = SemanticDocumentationKind.SEE;
+	else if (documentationNameEquals(name, "deprecated"))
+		*kind = SemanticDocumentationKind.DEPRECATION;
+	else if (documentationNameEquals(name, "overload"))
+		*kind = SemanticDocumentationKind.OVERLOAD;
+	else if (documentationNameEquals(name, "category"))
+		*kind = SemanticDocumentationKind.CATEGORY;
+	else
+		return false;
+	return true;
+}
+
+void documentationAppendWork(DocumentationParse* parse, char value)
+{
+	parse.work[parse.workLength++] = value;
+}
+
+/// Starts a record; text of the next lines belongs to it.
+uint documentationStartContext(DocumentationParse* parse, SemanticDocumentationKind kind, bool valid)
+{
+	DocumentationContext context = default;
+	context.kind = kind;
+	context.valid = valid;
+	context.textStart = parse.workLength;
+	context.linkStart = parse.linkCount;
+	parse.contexts[parse.contextCount] = context;
+	return parse.contextCount++;
+}
+
+/// Adds the text of one line to a record: links become `%s`, a percent sign becomes `%%`, code spans stay literal.
+void documentationTransformText(DocumentationParse* parse, const char[] text, uint start, uint end)
+{
+	bool inCode = false;
+	for (uint index = start; index < end; index++)
+	{
+		char value = text[index];
+		if (value == '`')
+		{
+			inCode = !inCode;
+			documentationAppendWork(parse, value);
+			continue;
+		}
+		if (!inCode && value == '[')
+		{
+			uint close = index + 1;
+			while (close < end && text[close] != ']')
+				close++;
+			if (close < end && close > index + 1)
+			{
+				DocumentationLinkSpan link = { parse.linkCharCount, close - index - 1 };
+				for (uint copy = index + 1; copy < close; copy++)
+					parse.linkChars[parse.linkCharCount++] = text[copy];
+				parse.links[parse.linkCount++] = link;
+				documentationAppendWork(parse, '%');
+				documentationAppendWork(parse, 's');
+				index = close;
+				continue;
+			}
+		}
+		if (value == '%')
+			documentationAppendWork(parse, '%');
+		documentationAppendWork(parse, value);
+	}
+}
+
+/// Adds one line to a record. This is the normalization: blank lines separate paragraphs, other lines join
+/// with a space, and the lines of a fenced block keep their line breaks.
+void documentationAddLine(DocumentationParse* parse, uint contextIndex, const char[] text, uint start, uint end)
+{
+	DocumentationContext context = parse.contexts[contextIndex];
+	uint trimmedStart = start;
+	uint trimmedEnd = end;
+	documentationTrim(text, &trimmedStart, &trimmedEnd);
+	bool fenceLine = documentationHasPrefix(text, trimmedStart, trimmedEnd, "```");
+	if (!context.inFence && trimmedEnd == trimmedStart)
+	{
+		context.pendingParagraph = parse.workLength > context.textStart;
+		context.pendingSpace = false;
+		parse.contexts[contextIndex] = context;
+		return;
+	}
+	if (context.pendingParagraph)
+	{
+		documentationAppendWork(parse, '\n');
+		documentationAppendWork(parse, '\n');
+		context.pendingParagraph = false;
+	}
+	else if (context.pendingSpace && parse.workLength > context.textStart)
+		documentationAppendWork(parse, ' ');
+	if (context.inFence)
+	{
+		for (uint index = start; index < end; index++)
+		{
+			if (text[index] == '%')
+				documentationAppendWork(parse, '%');
+			documentationAppendWork(parse, text[index]);
+		}
+		documentationAppendWork(parse, '\n');
+	}
+	else if (fenceLine)
+	{
+		parse.contexts[contextIndex] = context;
+		documentationTransformText(parse, text, trimmedStart, trimmedEnd);
+		context = parse.contexts[contextIndex];
+		documentationAppendWork(parse, '\n');
+	}
+	else
+	{
+		parse.contexts[contextIndex] = context;
+		documentationTransformText(parse, text, trimmedStart, trimmedEnd);
+		context = parse.contexts[contextIndex];
+	}
+	if (fenceLine)
+		context.inFence = !context.inFence;
+	context.pendingSpace = !context.inFence;
+	parse.contexts[contextIndex] = context;
+}
+
+/// Closes the current record: the text loses its trailing white space and the record learns its extent.
+void documentationFinishContext(DocumentationParse* parse, uint contextIndex)
+{
+	DocumentationContext context = parse.contexts[contextIndex];
+	uint end = parse.workLength;
+	while (end > context.textStart && documentationIsSpace(parse.work[end - 1]))
+		end--;
+	parse.workLength = end;
+	context.textLength = end - context.textStart;
+	context.linkCount = parse.linkCount - context.linkStart;
+	parse.contexts[contextIndex] = context;
+}
+
+/// Reads the lines of one comment into records. [text] holds the lines, each ended by a line break.
+void documentationParseLines(DocumentationParse* parse, const char[] text, uint length)
+{
+	bool inFence = false;
+	bool open = false;
+	uint current = 0;
+	uint lineStart = 0;
+	while (lineStart < length)
+	{
+		uint lineEnd = lineStart;
+		while (lineEnd < length && text[lineEnd] != '\n')
+			lineEnd++;
+		uint trimmedStart = lineStart;
+		uint trimmedEnd = lineEnd;
+		documentationTrim(text, &trimmedStart, &trimmedEnd);
+		bool fenceLine = documentationHasPrefix(text, trimmedStart, trimmedEnd, "```");
+		bool handled = false;
+		if (!inFence)
+		{
+			uint nameStart = 0;
+			uint nameEnd = 0;
+			uint rest = 0;
+			if (documentationChildTarget(text, trimmedStart, trimmedEnd, &nameStart, &nameEnd, &rest))
+			{
+				if (open)
+					documentationFinishContext(parse, current);
+				current = documentationStartContext(parse, SemanticDocumentationKind.SUMMARY, true);
+				open = true;
+				DocumentationContext child = parse.contexts[current];
+				child.child = true;
+				child.childStart = parse.childCharCount;
+				child.childLength = nameEnd - nameStart;
+				for (uint copy = nameStart; copy < nameEnd; copy++)
+					parse.childChars[parse.childCharCount++] = text[copy];
+				parse.contexts[current] = child;
+				uint contentStart = rest;
+				uint contentEnd = trimmedEnd;
+				documentationTrim(text, &contentStart, &contentEnd);
+				uint markerStart = 0;
+				uint markerEnd = 0;
+				uint markerRest = 0;
+				if (documentationAttributeMarker(text, contentStart, contentEnd, &markerStart, &markerEnd,
+					&markerRest))
+				{
+					SemanticDocumentationKind kind = SemanticDocumentationKind.SUMMARY;
+					if (documentationKindOfName(text, markerStart, markerEnd, &kind))
+					{
+						child = parse.contexts[current];
+						child.kind = kind;
+						parse.contexts[current] = child;
+					}
+					else
+					{
+						child = parse.contexts[current];
+						child.valid = false;
+						parse.contexts[current] = child;
+						parse.unknownCount++;
+					}
+					if (markerRest < contentEnd)
+						documentationAddLine(parse, current, text, markerRest, contentEnd);
+				}
+				else if (contentEnd > contentStart)
+					documentationAddLine(parse, current, text, contentStart, contentEnd);
+				handled = true;
+			}
+			else if (documentationAttributeMarker(text, trimmedStart, trimmedEnd, &nameStart, &nameEnd, &rest))
+			{
+				if (open)
+					documentationFinishContext(parse, current);
+				SemanticDocumentationKind kind = SemanticDocumentationKind.SUMMARY;
+				bool known = documentationKindOfName(text, nameStart, nameEnd, &kind);
+				current = documentationStartContext(parse, kind, known);
+				open = true;
+				if (!known)
+					parse.unknownCount++;
+				if (rest < trimmedEnd)
+					documentationAddLine(parse, current, text, rest, trimmedEnd);
+				handled = true;
+			}
+		}
+		if (handled)
+		{
+			if (fenceLine)
+				inFence = !inFence;
+		}
+		else
+		{
+			if (!open)
+			{
+				current = documentationStartContext(parse, SemanticDocumentationKind.SUMMARY, true);
+				open = true;
+			}
+			documentationAddLine(parse, current, text, lineStart, lineEnd);
+			if (fenceLine)
+				inFence = !inFence;
+		}
+		lineStart = lineEnd + 1;
+	}
+	if (open)
+		documentationFinishContext(parse, current);
+}
+
+/// Allocates the working storage for a comment of [length] characters.
+bool beginDocumentationParse(DocumentationParse* parse, uint length)
+{
+	parse.contextCount = 0;
+	parse.linkCount = 0;
+	parse.linkCharCount = 0;
+	parse.childCharCount = 0;
+	parse.workLength = 0;
+	parse.unknownCount = 0;
+	DocumentationContext[] contexts = default;
+	DocumentationLinkSpan[] links = default;
+	char[] linkChars = default;
+	char[] childChars = default;
+	char[] work = default;
+	within (default)
+	{
+		contexts = new DocumentationContext[length + 2];
+		links = new DocumentationLinkSpan[length + 2];
+		linkChars = new char[length + 2];
+		childChars = new char[length + 2];
+		work = new char[length * 5 + 16];
+	}
+	parse.contexts = (escaped DocumentationContext[])contexts;
+	parse.links = (escaped DocumentationLinkSpan[])links;
+	parse.linkChars = (escaped char[])linkChars;
+	parse.childChars = (escaped char[])childChars;
+	parse.work = (escaped char[])work;
+	return parse.contexts.elements != null && parse.links.elements != null && parse.linkChars.elements != null
+		&& parse.childChars.elements != null && parse.work.elements != null;
+}
+
+void endDocumentationParse(DocumentationParse* parse)
+{
+	within (default)
+	{
+		if (parse.contexts.elements != null)
+			delete parse.contexts;
+		if (parse.links.elements != null)
+			delete parse.links;
+		if (parse.linkChars.elements != null)
+			delete parse.linkChars;
+		if (parse.childChars.elements != null)
+			delete parse.childChars;
+		if (parse.work.elements != null)
+			delete parse.work;
+	}
+}
+
+/// Keeps one bound record, with its name and links, in the signature set.
+bool documentationAppendRecord(
+	SemanticSignatureSet* signatures,
+	SymbolIndex* symbols,
+	DocumentationParse* parse,
+	DocumentationContext context,
+	SymbolId symbol,
+	SemanticSignatureId signature,
+	SemanticDocumentationKind kind,
+	bool named,
+	TextSpan span,
+	DocumentationIndex* index,
+	DocumentId document,
+	bool* unresolved)
+{
+	SemanticDocumentationDescriptor record = default;
+	record.symbol = symbol;
+	record.signature = signature;
+	record.kind = kind;
+	record.span = span;
+	if (named)
+	{
+		if (!signatures.appendDocumentationText(parse.childChars[context.childStart..context.childStart
+			+ context.childLength], out record.nameStart))
+			return false;
+		record.nameLength = context.childLength;
+	}
+	if (!signatures.appendDocumentationText(parse.work[context.textStart..context.textStart + context.textLength],
+		out record.textStart))
+		return false;
+	record.textLength = context.textLength;
+	record.linkStart = signatures.getDocumentationLinkCount();
+	for (uint ordinal = 0; ordinal < context.linkCount; ordinal++)
+	{
+		DocumentationLinkSpan span2 = parse.links[context.linkStart + ordinal];
+		const char[] linkText = parse.linkChars[span2.nameStart..span2.nameStart + span2.nameLength];
+		SemanticDocumentationLink link = default;
+		if (!signatures.appendDocumentationText(linkText, out link.textStart))
+			return false;
+		link.textLength = span2.nameLength;
+		SymbolId target = (SymbolId)0;
+		if (!documentationResolveLink(symbols, signatures, index, symbol, signature, document, linkText, 0,
+			(uint)linkText.length, &target))
+			*unresolved = true;
+		link.target = target;
+		if (!signatures.appendDocumentationLink(link))
+			return false;
+		record.linkCount++;
+	}
+	return signatures.appendDocumentation(record);
+}
+
+/// Binds the records of one comment to the declaration at one-based position [targetPosition].
+/// Returns false only when memory ran out.
+bool documentationBindBlock(
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures,
+	DocumentationIndex* index,
+	DocumentationParse* parse,
+	uint targetPosition,
+	TextSpan blockSpan)
+{
+	SymbolDescriptor target = symbols.getSymbol(targetPosition - 1);
+	SemanticSignatureId targetSignature = signatures.findBySymbol(target.id);
+	for (uint occurrence = 0; occurrence < parse.unknownCount; occurrence++)
+		if (signatureRecordFailure(signatures, signatureSourceFailure(
+			SemanticSignatureDiagnosticCode.UNKNOWN_DOC_ATTRIBUTE, target.document, blockSpan)))
+			return false;
+	for (uint contextIndex = 0; contextIndex < parse.contextCount; contextIndex++)
+	{
+		DocumentationContext context = parse.contexts[contextIndex];
+		if (!context.valid)
+			continue;
+		if (context.textLength == 0 && context.kind != SemanticDocumentationKind.DEPRECATION)
+			continue;
+		SymbolId owner = target.id;
+		SemanticSignatureId ownerSignature = targetSignature;
+		SemanticDocumentationKind kind = context.kind;
+		bool named = false;
+		if (context.child)
+		{
+			const char[] childName = parse.childChars[context.childStart..context.childStart + context.childLength];
+			bool found = false;
+			if (!targetSignature.isNone())
+			{
+				SemanticSignatureDescriptor callable = signatures.getSignature(targetSignature);
+				for (uint ordinal = 0; ordinal < callable.parameterCount && !found; ordinal++)
+				{
+					SemanticParameterDescriptor parameter = signatures.getParameter(targetSignature, ordinal);
+					if (documentationNameEquals(parameter.getName(), childName)
+						|| (parameter.kind == SemanticParameterKind.THIS
+							&& documentationNameEquals(childName, "this")))
+					{
+						found = true;
+						named = true;
+						if (kind == SemanticDocumentationKind.SUMMARY)
+							kind = SemanticDocumentationKind.PARAMETER;
+					}
+				}
+				for (uint ordinal = 0; ordinal < callable.genericParameterCount && !found; ordinal++)
+				{
+					SymbolDescriptor generic = symbols.getSymbol(
+						(uint)signatures.getGenericParameter(targetSignature, ordinal).getSymbol() - 1);
+					if (documentationNameEquals(generic.name, childName))
+					{
+						found = true;
+						named = true;
+						if (kind == SemanticDocumentationKind.SUMMARY)
+							kind = SemanticDocumentationKind.TYPE_PARAMETER;
+					}
+				}
+			}
+			if (!found)
+			{
+				uint childPosition = documentationFindChild(symbols, index, target.id, parse.childChars,
+					context.childStart, context.childStart + context.childLength);
+				if (childPosition != 0)
+				{
+					SymbolDescriptor child = symbols.getSymbol(childPosition - 1);
+					found = true;
+					if (child.kind == SymbolKind.GENERIC_PARAMETER)
+					{
+						named = true;
+						if (kind == SemanticDocumentationKind.SUMMARY)
+							kind = SemanticDocumentationKind.TYPE_PARAMETER;
+					}
+					else
+					{
+						owner = child.id;
+						ownerSignature = signatures.findBySymbol(child.id);
+					}
+				}
+			}
+			if (!found)
+			{
+				if (signatureRecordFailure(signatures, signatureSourceFailure(
+					SemanticSignatureDiagnosticCode.UNRESOLVED_DOC_TARGET, target.document, blockSpan)))
+					return false;
+				continue;
+			}
+		}
+		bool unresolved = false;
+		if (!documentationAppendRecord(signatures, symbols, parse, context, owner, ownerSignature, kind, named,
+			blockSpan, index, target.document, &unresolved))
+			return false;
+		if (unresolved && signatureRecordFailure(signatures, signatureSourceFailure(
+			SemanticSignatureDiagnosticCode.UNRESOLVED_DOC_LINK, target.document, blockSpan)))
+			return false;
+	}
+	return true;
+}
+
+/// Appends the lines of one doc comment trivia, without its markers, to [lines] and returns the new length.
+uint documentationAppendCommentLines(
+	SyntaxTrivia trivia,
+	const char[] raw,
+	uint rawLength,
+	char[] lines,
+	uint length)
+{
+	if (trivia.kind == SyntaxTriviaKind.DOCUMENTATION_LINE_COMMENT)
+	{
+		uint start = rawLength >= 3 ? 3 : rawLength;
+		if (start < rawLength && raw[start] == ' ')
+			start++;
+		uint end = rawLength;
+		while (end > start && raw[end - 1] == '\r')
+			end--;
+		for (uint index = start; index < end; index++)
+			lines[length++] = raw[index];
+		lines[length++] = '\n';
+		return length;
+	}
+	// One line of a `/** */` comment: the first segment begins with the opener, the last ends with the closer.
+	uint start = 0;
+	if (rawLength >= 3 && raw[0] == '/' && raw[1] == '*' && raw[2] == '*')
+		start = 3;
+	uint end = rawLength;
+	if (end >= start + 2 && raw[end - 2] == '*' && raw[end - 1] == '/')
+		end -= 2;
+	uint textStart = start;
+	uint textEnd = end;
+	documentationTrim(raw, &textStart, &textEnd);
+	bool star = false;
+	if (textEnd > textStart && raw[textStart] == '*')
+	{
+		textStart++;
+		if (textStart < textEnd && raw[textStart] == ' ')
+			textStart++;
+		star = true;
+	}
+	if (!star && textEnd == textStart)
+		return length;
+	for (uint index = textStart; index < textEnd; index++)
+		lines[length++] = raw[index];
+	lines[length++] = '\n';
+	return length;
+}
+
+/// Reports whether [token] is written exactly as [expected].
+bool documentationTokenIs(SyntaxTree* tree, SyntaxToken token, const char[] expected)
+{
+	fixed char[16] buffer = default;
+	uint required = 0;
+	if (token.span.length != (uint)expected.length || expected.length > buffer.length
+		|| tree.copySource(token.span, buffer, out required) != OperationStatus.OK)
+		return false;
+	for (uint index = 0; index < (uint)expected.length; index++)
+		if (buffer[index] != expected[index])
+			return false;
+	return true;
+}
+
+/// Returns where the declaration begins that a `requires (...)` written at [token] introduces, or zero when the
+/// token does not begin such a requirement. The file-wide form ends with a semicolon, and the block form opens a
+/// brace; neither introduces a single declaration.
+uint documentationRequirementEnd(SyntaxTree* tree, LexedDocument* lexical, SyntaxToken token)
+{
+	if (!documentationTokenIs(tree, token, "requires"))
+		return 0;
+	uint tokenIndex = bodyTokenIndexAtOrAfter(lexical, token.span.start) + 1;
+	SyntaxToken current = default;
+	if (!lexical.getToken(tokenIndex, out current) || !documentationTokenIs(tree, current, "("))
+		return 0;
+	uint depth = 0;
+	while (lexical.getToken(tokenIndex, out current))
+	{
+		if (documentationTokenIs(tree, current, "("))
+			depth++;
+		else if (documentationTokenIs(tree, current, ")"))
+		{
+			depth--;
+			if (depth == 0)
+				break;
+		}
+		tokenIndex++;
+	}
+	if (depth != 0 || !lexical.getToken(tokenIndex + 1, out current))
+		return 0;
+	if (documentationTokenIs(tree, current, ";") || documentationTokenIs(tree, current, "{"))
+		return 0;
+	return current.span.start;
+}
+
+/// Reads and binds the doc comments of one source document. Returns false only when memory ran out.
+bool documentationBindTree(
+	SyntaxTree* tree,
+	DocumentId document,
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures,
+	DocumentationIndex* index)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	uint tokenCount = lexical.getTokenCount();
+	for (uint tokenIndex = 0; tokenIndex < tokenCount; tokenIndex++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(tokenIndex, out token) || token.leadingTriviaCount == 0)
+			continue;
+		// The comment group that ends the leading trivia, with no other comment after it.
+		uint groupFirst = 0;
+		uint groupLast = 0;
+		uint groupCount = 0;
+		for (uint offset = 0; offset < token.leadingTriviaCount; offset++)
+		{
+			SyntaxTrivia trivia = default;
+			if (!lexical.getTrivia(token.leadingTriviaStart + offset, out trivia))
+				continue;
+			if (trivia.kind == SyntaxTriviaKind.WHITESPACE || trivia.kind == SyntaxTriviaKind.NEW_LINE)
+				continue;
+			if (trivia.kind == SyntaxTriviaKind.DOCUMENTATION_LINE_COMMENT
+				|| trivia.kind == SyntaxTriviaKind.DOCUMENTATION_BLOCK_COMMENT)
+			{
+				// The lines of a `///` run, or of a `/** */` comment, which the lexer splits one segment per line.
+				bool extends = groupCount != 0;
+				if (extends)
+				{
+					SyntaxTrivia previous = default;
+					lexical.getTrivia(token.leadingTriviaStart + groupLast, out previous);
+					extends = previous.kind == trivia.kind;
+				}
+				if (!extends)
+				{
+					groupFirst = offset;
+					groupCount = 0;
+				}
+				groupLast = offset;
+				groupCount++;
+			}
+			else
+				groupCount = 0;
+		}
+		if (groupCount == 0)
+			continue;
+		uint targetPosition = documentationFindStart(symbols, index, document, token.span.start);
+		if (targetPosition == 0)
+		{
+			// A comment above `requires (...)` documents the declaration the requirement introduces.
+			uint declarationStart = documentationRequirementEnd(tree, lexical, token);
+			if (declarationStart != 0)
+				targetPosition = documentationFindStart(symbols, index, document, declarationStart);
+		}
+		if (targetPosition == 0)
+			continue;
+		uint total = 0;
+		uint widest = 0;
+		for (uint offset = groupFirst; offset <= groupLast; offset++)
+		{
+			SyntaxTrivia trivia = default;
+			if (!lexical.getTrivia(token.leadingTriviaStart + offset, out trivia)
+				|| (trivia.kind != SyntaxTriviaKind.DOCUMENTATION_LINE_COMMENT
+					&& trivia.kind != SyntaxTriviaKind.DOCUMENTATION_BLOCK_COMMENT))
+				continue;
+			total += trivia.span.length + 2;
+			if (trivia.span.length > widest)
+				widest = trivia.span.length;
+		}
+		char[] lines = default;
+		char[] raw = default;
+		within (default)
+		{
+			lines = new char[total + 2];
+			raw = new char[widest + 1];
+		}
+		bool ready = lines.elements != null && raw.elements != null;
+		uint length = 0;
+		TextSpan blockSpan = default;
+		if (ready)
+		{
+			for (uint offset = groupFirst; offset <= groupLast; offset++)
+			{
+				SyntaxTrivia trivia = default;
+				if (!lexical.getTrivia(token.leadingTriviaStart + offset, out trivia)
+					|| (trivia.kind != SyntaxTriviaKind.DOCUMENTATION_LINE_COMMENT
+						&& trivia.kind != SyntaxTriviaKind.DOCUMENTATION_BLOCK_COMMENT))
+					continue;
+				uint required = 0;
+				if (tree.copySource(trivia.span, raw, out required) != OperationStatus.OK)
+					continue;
+				if (blockSpan.length == 0)
+					blockSpan = trivia.span;
+				else
+					blockSpan.length = trivia.span.start + trivia.span.length - blockSpan.start;
+				length = documentationAppendCommentLines(trivia, raw, required, lines, length);
+			}
+		}
+		DocumentationParse parse = default;
+		bool bound = ready && beginDocumentationParse(&parse, length);
+		if (bound)
+		{
+			documentationParseLines(&parse, lines, length);
+			bound = documentationBindBlock(symbols, signatures, index, &parse, targetPosition, blockSpan);
+		}
+		endDocumentationParse(&parse);
+		within (default)
+		{
+			if (lines.elements != null)
+				delete lines;
+			if (raw.elements != null)
+				delete raw;
+		}
+		if (!bound)
+			return false;
+	}
+	return true;
+}
+
+/// Translates the doc comments of every source document into documentation records. Unknown commands,
+/// unresolved children and unresolved links are retained as diagnostics; the rest of the comment still binds.
+internal SemanticSignatureBindResult bindSemanticDocumentation(
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures)
+{
+	DocumentationIndex index = default;
+	bool complete = beginDocumentationIndex(symbols, &index);
+	for (nuint inputIndex = 0; complete && inputIndex < inputs.length; inputIndex++)
+	{
+		SyntaxTree* tree = inputs[inputIndex].tree;
+		if (tree == null)
+			continue;
+		complete = documentationBindTree(tree, inputs[inputIndex].document, symbols, signatures, &index);
+	}
+	endDocumentationIndex(&index);
+	if (!complete)
+		return signatureSourceFailure(SemanticSignatureDiagnosticCode.RESOURCE_LIMIT, default, default);
+	return { OperationStatus.OK };
+}
