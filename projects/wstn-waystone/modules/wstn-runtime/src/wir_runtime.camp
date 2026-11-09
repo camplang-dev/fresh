@@ -120,6 +120,10 @@ public struct WirRuntimeFunction
 	uint codeFirst;
 	uint codeCount;
 	byte registerCount;
+	/// The first local object ID of this function and how many IDs span its local objects. Local object
+	/// IDs are numbered across the module, so a frame indexes its objects relative to the first.
+	uint localFirst;
+	uint localCount;
 }
 
 /// Describes cached callsite facts for one loaded module.
@@ -174,10 +178,16 @@ public struct WirRuntimeContext
 	byte[] memory;
 	ulong memoryUsed;
 	nuint atomicLock;
-	fixed WirRuntimeObject[2048] objects;
+	// The object, jump buffer, global and rodata tables are allocated when the context starts, sized
+	// from the image, and grown on demand, so a program is not limited to a fixed number of live
+	// objects, globals or read-only data entries. They are released with releaseRuntimeContextTables.
+	escaped WirRuntimeObject[] objects;
 	uint objectCount;
-	fixed WirRuntimeJumpBuffer[16] jumpBuffers;
+	escaped WirRuntimeJumpBuffer[] jumpBuffers;
 	uint jumpBufferCount;
+	escaped Allocator* tableAllocator;
+	// A null allocator selects the default one, so ownership is tracked separately.
+	bool tablesOwned;
 	ulong maxInstructions;
 	ulong maxAllocationBytes;
 	uint instructionCheckInterval;
@@ -188,8 +198,8 @@ public struct WirRuntimeContext
 	uint activePc;
 	uint activeFrameDepth;
 	uint peakFrameDepth;
-	fixed long[256] globalAddresses;
-	fixed long[256] rodataAddresses;
+	escaped long[] globalAddresses;
+	escaped long[] rodataAddresses;
 	/// Normalized per-`LOG` source input limit; see
 	/// `tryNormalizeWirLogInputLimit` in `wstn_runtime_execution_control.camp`.
 	ulong logInputLimit;
@@ -204,10 +214,14 @@ internal struct WirRuntimeExecutionFrame
 	fixed long[256] registers;
 	fixed double[256] floatRegisters;
 	fixed bool[256] registerInitialized;
-	fixed long[64] localAddresses;
-	fixed uint[64] stackMarkObjects;
-	fixed ulong[64] stackMarkMemory;
-	fixed bool[64] stackMarkInitialized;
+	// The addresses of this function's local objects, sized from its local object range when the frame
+	// starts and released with the frame.
+	escaped long[] localAddresses;
+	escaped Allocator* localAllocator;
+	// A stack mark is named by a register, so each table covers every register.
+	fixed uint[256] stackMarkObjects;
+	fixed ulong[256] stackMarkMemory;
+	fixed bool[256] stackMarkInitialized;
 }
 
 enum WirRuntimeFrameTransitionKind
@@ -374,19 +388,22 @@ public struct WirRuntime
 		if (result.trapped)
 		{
 			delete runtimeMemory;
-			delete runtimeContextStorage;
+			releaseRuntimeContextTables(&runtimeContextStorage[0]);
+		delete runtimeContextStorage;
 			return result;
 		}
 		if (!configureRuntimeExecutionControl(&runtimeContextStorage[0], options))
 		{
 			trapRuntimeNoDebug(&result, RESOURCE_LIMIT, (WirFunctionId)entry, 0);
 			delete runtimeMemory;
-			delete runtimeContextStorage;
+			releaseRuntimeContextTables(&runtimeContextStorage[0]);
+		delete runtimeContextStorage;
 			return result;
 		}
 		result.returnValue = executeFunction(&runtimeContextStorage[0], image, module, null, (WirFunctionId)entry, maxDepth, null, 0, &result);
 		finishRuntimeExecutionResult(&runtimeContextStorage[0], &result, 0);
 		delete runtimeMemory;
+		releaseRuntimeContextTables(&runtimeContextStorage[0]);
 		delete runtimeContextStorage;
 		return result;
 	}
@@ -410,19 +427,22 @@ public struct WirRuntime
 		if (result.trapped)
 		{
 			delete runtimeMemory;
-			delete runtimeContextStorage;
+			releaseRuntimeContextTables(&runtimeContextStorage[0]);
+		delete runtimeContextStorage;
 			return result;
 		}
 		if (!configureRuntimeExecutionControl(&runtimeContextStorage[0], options))
 		{
 			trapRuntimeNoDebug(&result, RESOURCE_LIMIT, (WirFunctionId)entry, 0);
 			delete runtimeMemory;
-			delete runtimeContextStorage;
+			releaseRuntimeContextTables(&runtimeContextStorage[0]);
+		delete runtimeContextStorage;
 			return result;
 		}
 		result.returnValue = executeFunctionWithHost(&runtimeContextStorage[0], image, module, null, host, (WirFunctionId)entry, maxDepth, null, 0, &result);
 		finishRuntimeExecutionResult(&runtimeContextStorage[0], &result, 0);
 		delete runtimeMemory;
+		releaseRuntimeContextTables(&runtimeContextStorage[0]);
 		delete runtimeContextStorage;
 		return result;
 	}
@@ -895,7 +915,9 @@ void initializeRuntimeModule(WirRuntimeModule* module, escaped WirRuntimeModuleS
 	loadRuntimeDebugLineCache(module, diagnostics);
 	initializeRuntimeGenerationSlots(module, (WirRuntimeModuleId)1);
 	module.nextEventId = 1;
-	initializeRuntimeContext(&module.context, image, &module.bound, storage.memory, null);
+	within (storage.allocator) initializeRuntimeContext(&module.context, image, &module.bound, storage.memory, null);
+	if (module.context.objects.elements == null)
+		diagnostics.add(runtimeLoadError(RUNTIME_TRAP));
 	module.loaded = !diagnostics.hasErrors();
 }
 
@@ -909,6 +931,7 @@ public void disposeWirRuntimeModule(WirRuntimeModule* module)
 	if (module == null || module.storage == null)
 		return;
 	disposeRuntimeGenerationSlots(module);
+	releaseRuntimeContextTables(&module.context);
 	releaseWirBoundModule(&module.bound);
 	module.storage.destroy();
 	*module = default;
@@ -1088,7 +1111,8 @@ bool initializeRuntimeExecutionFrame(
 	long* incoming,
 	byte incomingCount,
 	byte returnRegister,
-	WirRuntimeResult* result)
+	WirRuntimeResult* result,
+	within allocator)
 {
 	*frame = default;
 
@@ -1117,8 +1141,7 @@ bool initializeRuntimeExecutionFrame(
 			frame.registers, frame.floatRegisters);
 		frame.registerInitialized[argument] = true;
 	}
-	allocateLocalObjects(context, image, module, functionId, frame.localAddresses, result);
-	if (result.trapped)
+	if (!allocateFrameLocalObjects(context, image, module, frame, result, allocator) || result.trapped)
 	{
 		releaseRuntimeExecutionFrame(frame);
 		return false;
@@ -1179,7 +1202,8 @@ long executeRuntimeFrame(
 	long[] registers = frame.registers[..];
 	double[] floatRegisters = frame.floatRegisters[..];
 	bool[] registerInitialized = frame.registerInitialized[..];
-	long[] localAddresses = frame.localAddresses[..];
+	long[] localAddresses = frame.localAddresses;
+	uint localBase = function.localFirst;
 	uint[] stackMarkObjects = frame.stackMarkObjects[..];
 	ulong[] stackMarkMemory = frame.stackMarkMemory[..];
 	bool[] stackMarkInitialized = frame.stackMarkInitialized[..];
@@ -1256,7 +1280,12 @@ long executeRuntimeFrame(
 		}
 		else if (opcode == (byte)WirOpcode.ADDR_LOCAL)
 		{
-			registers[instruction.a()] = localAddresses[instruction.bx()];
+			if (instruction.bx() < localBase || instruction.bx() - localBase >= localAddresses.length)
+			{
+				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
+				return 0;
+			}
+			registers[instruction.a()] = localAddresses[instruction.bx() - localBase];
 			registerInitialized[instruction.a()] = true;
 			pc++;
 		}
@@ -1731,7 +1760,12 @@ long executeRuntimeFrame(
 		{
 			ulong size = runtimeLocalObjectSize(image, module, functionId,
 				(WirLocalObjectId)(uint)instruction.bx());
-			registers[instruction.a()] = readRuntimeScalar(context, localAddresses[instruction.bx()], size);
+			if (instruction.bx() < localBase || instruction.bx() - localBase >= localAddresses.length)
+			{
+				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
+				return 0;
+			}
+			registers[instruction.a()] = readRuntimeScalar(context, localAddresses[instruction.bx() - localBase], size);
 			hydrateRuntimeFloatRegister(image, module, functionId, instruction.a(), registers, floatRegisters);
 			registerInitialized[instruction.a()] = true;
 			pc++;
@@ -1742,7 +1776,12 @@ long executeRuntimeFrame(
 				return 0;
 			ulong size = runtimeLocalObjectSize(image, module, functionId,
 				(WirLocalObjectId)(uint)instruction.bx());
-			writeRuntimeScalar(context, localAddresses[instruction.bx()], registers[instruction.a()], size, result, functionId, pc);
+			if (instruction.bx() < localBase || instruction.bx() - localBase >= localAddresses.length)
+			{
+				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
+				return 0;
+			}
+			writeRuntimeScalar(context, localAddresses[instruction.bx() - localBase], registers[instruction.a()], size, result, functionId, pc);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.LOAD_X)
@@ -1822,7 +1861,12 @@ long executeRuntimeFrame(
 		}
 		else if (opcode == (byte)WirOpcode.OBJECT_ZERO)
 		{
-			zeroRuntimeObject(context, localAddresses[instruction.bx()], result, functionId, pc);
+			if (instruction.bx() < localBase || instruction.bx() - localBase >= localAddresses.length)
+			{
+				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
+				return 0;
+			}
+			zeroRuntimeObject(context, localAddresses[instruction.bx() - localBase], result, functionId, pc);
 			pc++;
 		}
 			else if (opcode == (byte)WirOpcode.OBJECT_COPY)
@@ -2093,16 +2137,143 @@ void resetRuntimeContext(WirRuntimeContext* context)
 	context.atomicLock = 0;
 	context.objectCount = 0;
 	context.jumpBufferCount = 0;
-	for (uint index = 0; index < 256; index++)
-	{
-		context.globalAddresses[index] = 0;
-		context.rodataAddresses[index] = 0;
-	}
+	context.objects = default;
+	context.jumpBuffers = default;
+	context.globalAddresses = default;
+	context.rodataAddresses = default;
+	context.tableAllocator = null;
+	context.tablesOwned = false;
 }
 
-void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, unscoped byte[] memory, WirRuntimeResult* result)
+// Allocates the context's tables for [image]; false when memory is short.
+bool prepareRuntimeContextTables(WirRuntimeContext* context, WirImageView image, within allocator)
+{
+	uint globalSlots = 1;
+	uint rodataSlots = 2;
+	WirSectionView globalSection;
+	if (image.findSection(GLOBALS, out globalSection))
+	{
+		const byte[] globalBytes = globalSection.payload();
+		for (uint index = 0; index < globalSection.entryCount(); index++)
+		{
+			uint id = readRuntimeU32(globalBytes, index * WIR_GLOBAL_RECORD_SIZE);
+			if (id + 1 > globalSlots)
+				globalSlots = id + 1;
+		}
+	}
+	WirSectionView rodataSection;
+	if (image.findSection(RODATA, out rodataSection))
+	{
+		const byte[] rodataBytes = rodataSection.payload();
+		if (rodataBytes.length >= WIR_RODATA_HEADER_SIZE)
+		{
+			uint entryCount = readRuntimeU32(rodataBytes, 0);
+			for (uint index = 0; index < entryCount; index++)
+			{
+				nuint offset = WIR_RODATA_HEADER_SIZE + index * WIR_RODATA_RECORD_SIZE;
+				if (offset + 4 > rodataBytes.length)
+					break;
+				uint id = readRuntimeU32(rodataBytes, offset);
+				if (id + 1 > rodataSlots)
+					rodataSlots = id + 1;
+			}
+		}
+	}
+	WirRuntimeObject[] objectStorage = new WirRuntimeObject[256];
+	WirRuntimeJumpBuffer[] jumpStorage = new WirRuntimeJumpBuffer[16];
+	long[] globalStorage = new long[globalSlots];
+	long[] rodataStorage = new long[rodataSlots];
+	if (objectStorage.elements == null || jumpStorage.elements == null
+		|| globalStorage.elements == null || rodataStorage.elements == null)
+	{
+		if (objectStorage.elements != null)
+			delete objectStorage;
+		if (jumpStorage.elements != null)
+			delete jumpStorage;
+		if (globalStorage.elements != null)
+			delete globalStorage;
+		if (rodataStorage.elements != null)
+			delete rodataStorage;
+		return false;
+	}
+	for (uint index = 0; index < globalSlots; index++)
+		globalStorage[index] = 0;
+	for (uint index = 0; index < rodataSlots; index++)
+		rodataStorage[index] = 0;
+	context.objects = (escaped WirRuntimeObject[])objectStorage;
+	context.jumpBuffers = (escaped WirRuntimeJumpBuffer[])jumpStorage;
+	context.globalAddresses = (escaped long[])globalStorage;
+	context.rodataAddresses = (escaped long[])rodataStorage;
+	context.tableAllocator = allocator;
+	context.tablesOwned = true;
+	return true;
+}
+
+// Releases the tables prepareRuntimeContextTables allocated; safe to call more than once.
+internal void releaseRuntimeContextTables(WirRuntimeContext* context)
+{
+	if (!context.tablesOwned)
+		return;
+	within (context.tableAllocator)
+	{
+		if (context.objects.elements != null)
+			delete context.objects;
+		if (context.jumpBuffers.elements != null)
+			delete context.jumpBuffers;
+		if (context.globalAddresses.elements != null)
+			delete context.globalAddresses;
+		if (context.rodataAddresses.elements != null)
+			delete context.rodataAddresses;
+	}
+	context.objects = default;
+	context.jumpBuffers = default;
+	context.globalAddresses = default;
+	context.rodataAddresses = default;
+	context.tableAllocator = null;
+	context.tablesOwned = false;
+}
+
+// Doubles the object table; false when memory is short.
+bool growRuntimeObjects(WirRuntimeContext* context)
+{
+	if (!context.tablesOwned || context.objects.length >= 0x40000000)
+		return false;
+	uint capacity = (uint)context.objects.length * 2;
+	WirRuntimeObject[] expanded = within (context.tableAllocator) new WirRuntimeObject[capacity];
+	if (expanded.elements == null)
+		return false;
+	for (uint index = 0; index < context.objectCount; index++)
+		expanded[index] = context.objects[index];
+	within (context.tableAllocator) delete context.objects;
+	context.objects = (escaped WirRuntimeObject[])expanded;
+	return true;
+}
+
+// Doubles the jump buffer table; false when memory is short.
+bool growRuntimeJumpBuffers(WirRuntimeContext* context)
+{
+	if (!context.tablesOwned || context.jumpBuffers.length >= 0x40000000)
+		return false;
+	uint capacity = (uint)context.jumpBuffers.length * 2;
+	WirRuntimeJumpBuffer[] expanded = within (context.tableAllocator) new WirRuntimeJumpBuffer[capacity];
+	if (expanded.elements == null)
+		return false;
+	for (uint index = 0; index < context.jumpBufferCount; index++)
+		expanded[index] = context.jumpBuffers[index];
+	within (context.tableAllocator) delete context.jumpBuffers;
+	context.jumpBuffers = (escaped WirRuntimeJumpBuffer[])expanded;
+	return true;
+}
+
+void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, unscoped byte[] memory, WirRuntimeResult* result, within allocator)
 {
 	context.memory = memory;
+	if (!prepareRuntimeContextTables(context, image))
+	{
+		if (result != null)
+			trapRuntimeNoDebug(result, RESOURCE_LIMIT, (WirFunctionId)0, 0);
+		return;
+	}
 	WirSectionView rodataSection;
 	if (image.findSection(RODATA, out rodataSection))
 	{
@@ -2759,25 +2930,44 @@ void copyAggregateParameters(WirRuntimeContext* context, WirImageView image, Wir
 	}
 }
 
-void allocateLocalObjects(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirFunctionId function, long[] localAddresses, WirRuntimeResult* result)
+// Allocates the objects of the function's locals and the frame table that holds their addresses.
+bool allocateFrameLocalObjects(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirRuntimeExecutionFrame* frame, WirRuntimeResult* result, within allocator)
 {
+	WirFunctionId function = frame.function.id;
+	uint count = frame.function.localCount;
+	if (count == 0)
+		return true;
+	long[] addresses = new long[count];
+	if (addresses.elements == null)
+	{
+		trapRuntime(result, image, RUNTIME_TRAP, function, 0);
+		return false;
+	}
+	frame.localAddresses = (escaped long[])addresses;
+	frame.localAllocator = allocator;
+	for (uint index = 0; index < count; index++)
+		addresses[index] = 0;
 	WirSectionView localSection;
 	if (!image.findSection(LOCAL_OBJECTS, out localSection))
-		return;
+		return true;
 	const byte[] localBytes = localSection.payload();
-	for (uint i = 0; i < localSection.entryCount(); i++)
+	uint first = frame.function.localFirst;
+	for (uint index = 0; index < count; index++)
 	{
-		nuint offset = i * WIR_LOCAL_OBJECT_RECORD_SIZE;
-		WirLocalObjectId id = (WirLocalObjectId)readRuntimeU32(localBytes, offset);
+		// Local objects are numbered by position, so each is found directly.
+		uint position = first + index - 1;
+		if (position >= localSection.entryCount())
+			continue;
+		nuint offset = position * WIR_LOCAL_OBJECT_RECORD_SIZE;
 		if (readRuntimeU32(localBytes, offset + 4) != function.raw())
 			continue;
 		WirTypeId typeId = (WirTypeId)readRuntimeU32(localBytes, offset + 8);
-		ulong size = boundTypeSizeRef(module, typeId);
-		ulong objectSize = size;
+		ulong objectSize = boundTypeSizeRef(module, typeId);
 		if (objectSize == 0)
 			objectSize = 8;
-		localAddresses[id.raw()] = allocateRuntimeObject(context, objectSize, false, result);
+		addresses[index] = allocateRuntimeObject(context, objectSize, false, result);
 	}
+	return true;
 }
 
 ulong runtimeLocalObjectSize(WirImageView image, WirBoundModule* module,
@@ -2787,6 +2977,11 @@ ulong runtimeLocalObjectSize(WirImageView image, WirBoundModule* module,
 	if (!image.findSection(LOCAL_OBJECTS, out section))
 		return 0;
 	const byte[] bytes = section.payload();
+	uint position = local.raw() - 1;
+	if (local.raw() != 0 && position < section.entryCount()
+		&& readRuntimeU32(bytes, (nuint)position * WIR_LOCAL_OBJECT_RECORD_SIZE) == local.raw()
+		&& readRuntimeU32(bytes, (nuint)position * WIR_LOCAL_OBJECT_RECORD_SIZE + 4) == function.raw())
+		return boundTypeSizeRef(module, (WirTypeId)readRuntimeU32(bytes, (nuint)position * WIR_LOCAL_OBJECT_RECORD_SIZE + 8));
 	for (uint index = 0; index < section.entryCount(); index++)
 	{
 		nuint offset = index * WIR_LOCAL_OBJECT_RECORD_SIZE;
@@ -2898,7 +3093,7 @@ long allocateRuntimeObject(WirRuntimeContext* context, ulong size, bool immutabl
 	if (alignedOffset < context.memoryUsed
 		|| alignedOffset > context.memory.length
 		|| size > (ulong)context.memory.length - alignedOffset
-		|| context.objectCount >= context.objects.length)
+		|| (context.objectCount >= context.objects.length && !growRuntimeObjects(context)))
 	{
 		if (result != null)
 		{
@@ -3597,7 +3792,7 @@ void recordRuntimeJumpBuffer(WirRuntimeContext* context, long address, WirFuncti
 			return;
 		}
 	}
-	if (context.jumpBufferCount >= context.jumpBuffers.length)
+	if (context.jumpBufferCount >= context.jumpBuffers.length && !growRuntimeJumpBuffers(context))
 	{
 		trapRuntimeNoDebug(result, RUNTIME_TRAP, trapFunction, trapPc);
 		return;
@@ -3908,8 +4103,52 @@ void loadRuntimeFunctionCache(WirRuntimeModule* module, WirDiagnosticList* diagn
 		}
 		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
 		WirFunctionId id = (WirFunctionId)readRuntimeU32(bytes, offset);
-		module.functions[module.functionCount] = { id, readRuntimeU32(bytes, offset + 12), readRuntimeU32(bytes, offset + 16), bytes[offset + 20] };
+		module.functions[module.functionCount] = { id, readRuntimeU32(bytes, offset + 12), readRuntimeU32(bytes, offset + 16), bytes[offset + 20], 0, 0 };
 		module.functionCount++;
+	}
+	assignRuntimeLocalRanges(module);
+}
+
+// Records, for each function, the range of local object IDs it owns, in one pass over the local objects.
+void assignRuntimeLocalRanges(WirRuntimeModule* module)
+{
+	WirSectionView localSection;
+	if (!module.image.findSection(LOCAL_OBJECTS, out localSection))
+		return;
+	const byte[] localBytes = localSection.payload();
+	for (uint index = 0; index < localSection.entryCount(); index++)
+	{
+		nuint offset = index * WIR_LOCAL_OBJECT_RECORD_SIZE;
+		uint localId = readRuntimeU32(localBytes, offset);
+		uint owner = readRuntimeU32(localBytes, offset + 4);
+		uint position = owner - 1;
+		if (owner == 0 || position >= module.functionCount || module.functions[position].id.raw() != owner)
+		{
+			position = module.functionCount;
+			for (uint scan = 0; scan < module.functionCount; scan++)
+				if (module.functions[scan].id.raw() == owner)
+				{
+					position = scan;
+					break;
+				}
+			if (position == module.functionCount)
+				continue;
+		}
+		if (module.functions[position].localCount == 0)
+		{
+			module.functions[position].localFirst = localId;
+			module.functions[position].localCount = 1;
+			continue;
+		}
+		uint first = module.functions[position].localFirst;
+		uint end = first + module.functions[position].localCount;
+		if (localId < first)
+		{
+			module.functions[position].localFirst = localId;
+			module.functions[position].localCount = end - localId;
+		}
+		else if (localId >= end)
+			module.functions[position].localCount = localId + 1 - first;
 	}
 }
 
@@ -4145,7 +4384,8 @@ bool findRuntimeFunction(WirImageView image, WirFunctionId id, out WirRuntimeFun
 		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
 		if (readRuntimeU32(bytes, offset) == id.raw())
 		{
-			function = { id, readRuntimeU32(bytes, offset + 12), readRuntimeU32(bytes, offset + 16), bytes[offset + 20] };
+			function = { id, readRuntimeU32(bytes, offset + 12), readRuntimeU32(bytes, offset + 16), bytes[offset + 20], 0, 0 };
+			assignRuntimeImageLocalRange(image, &function);
 			return true;
 		}
 	}
@@ -4223,4 +4463,31 @@ uint readRuntimeU32(const byte[] bytes, nuint offset)
 WirDiagnostic runtimeLoadError(WirDiagnosticCode code)
 {
 	return { ERROR, code, { RECORD, NONE, (WirFunctionId)0, 0, 0 } };
+}
+
+// Finds the local object ID range of one function by scanning the image, for callers without a module cache.
+void assignRuntimeImageLocalRange(WirImageView image, WirRuntimeFunction* function)
+{
+	WirSectionView localSection;
+	if (!image.findSection(LOCAL_OBJECTS, out localSection))
+		return;
+	const byte[] localBytes = localSection.payload();
+	uint low = 0;
+	uint high = 0;
+	for (uint index = 0; index < localSection.entryCount(); index++)
+	{
+		nuint offset = index * WIR_LOCAL_OBJECT_RECORD_SIZE;
+		if (readRuntimeU32(localBytes, offset + 4) != function.id.raw())
+			continue;
+		uint localId = readRuntimeU32(localBytes, offset);
+		if (low == 0 || localId < low)
+			low = localId;
+		if (localId > high)
+			high = localId;
+	}
+	if (low != 0)
+	{
+		function.localFirst = low;
+		function.localCount = high + 1 - low;
+	}
 }
