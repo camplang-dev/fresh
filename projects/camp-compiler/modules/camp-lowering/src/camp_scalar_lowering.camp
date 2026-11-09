@@ -14,18 +14,17 @@ internal struct ScalarLoweringState
 	SymbolIndexInput[] inputs;
 	SymbolIndex* symbols;
 	LoweringFailureSet* failures;
-	fixed ScalarGenericDemand[LOWERING_MAX_BODIES] demanded;
-	uint demandCount;
+	// The bodies demanded so far, by signature id, in demand order. The tables grow with the
+	// program; demandLimit is only the caller's optional ceiling on distinct bodies.
+	LoweringIdSet demanded;
 	uint demandLimit;
 	// Methods bound to an expanded receiver, each needing one receiver adapter. Entries
 	// before receiverAdaptersLowered already have their adapter body.
-	fixed SemanticSignatureId[LOWERING_MAX_BODIES] receiverAdapters;
-	uint receiverAdapterCount;
+	LoweringIdSet receiverAdapters;
 	uint receiverAdaptersLowered;
 	// Virtual methods whose code is reached through a vtable or a non-virtual `base` call, each
 	// needing one implementation body. Entries before implementationsLowered already have it.
-	fixed SemanticSignatureId[LOWERING_MAX_BODIES] implementations;
-	uint implementationCount;
+	LoweringIdSet implementations;
 	uint implementationsLowered;
 	// The class vtables this fragment points objects at, each a global the initializer fills.
 	fixed SemanticTypeId[256] vtableClasses;
@@ -43,14 +42,6 @@ internal struct ScalarLoweringState
 	SourceLocation failedLocation;
 	LoweringDiagnosticDetail failedDetail;
 }
-
-/// Keys one lowering request by its checked declaration. Generic call-site
-/// substitutions remain source facts, but never select another WIR body.
-struct ScalarGenericDemand
-{
-	SemanticSignatureId body;
-}
-
 
 internal struct ScalarBodyState
 {
@@ -160,7 +151,7 @@ public SemanticLoweringResult lowerSemanticScalarBody(
 	ResolvedTarget* target = null,
 	uint workerCount = 1,
 	AbiExpansion* expansion = null,
-	uint demandLimit = 128,
+	uint demandLimit = 0,
 	SemanticConstantSet* constants = null,
 	SyntaxConfigurationValue[] configurationValues = default,
 	LoweringFailureSet* failures = null,
@@ -189,6 +180,7 @@ public SemanticLoweringResult lowerSemanticScalarBody(
 		.failures = failures,
 		.demandLimit = effectiveDemandLimit,
 	};
+	scalarBeginDemandTables(&state);
 	// Worker count is intentionally absent from the fragment.  Body requests are
 	// normalized by signature identity before this single transaction is committed.
 	if (workerCount == 0)
@@ -196,7 +188,12 @@ public SemanticLoweringResult lowerSemanticScalarBody(
 	lowerScalarDemand(&state, root, LoweringDemandKind.REQUESTED, (SemanticSignatureId)0);
 	scalarLowerVtableInit(&state);
 	if (state.failed || scalarHasRecordedFailures(&state))
-		return scalarFailureResult(&state);
+	{
+		SemanticLoweringResult failedResult = scalarFailureResult(&state);
+		scalarReleaseDemandTables(&state);
+		return failedResult;
+	}
+	scalarReleaseDemandTables(&state);
 	LoweringCommitResult commit = builder.commit();
 	if (!commit.succeeded())
 		return { commit.getStatus(), null, commit.getValidation().getCode(), root,
@@ -244,6 +241,7 @@ public SemanticLoweringResult lowerSemanticScalarModule(
 		.failures = failures,
 		.demandLimit = LOWERING_MAX_BODIES,
 	};
+	scalarBeginDemandTables(&state);
 	if (workerCount == 0)
 		workerCount = 1;
 	uint requestedCount = 0;
@@ -258,17 +256,23 @@ public SemanticLoweringResult lowerSemanticScalarModule(
 			| (uint)SemanticCallableFlags.ABSTRACT | (uint)SemanticCallableFlags.GENERATED)) != 0
 			|| signature.getOwner() != (SymbolId)0)
 			continue;
-		if (requestedCount == LOWERING_MAX_BODIES)
-			return { RESOURCE_LIMIT, null, CAPACITY_EXCEEDED, signature.getId() };
 		lowerScalarDemand(&state, signature.getId(), LoweringDemandKind.REQUESTED,
 			(SemanticSignatureId)0);
 		requestedCount++;
 	}
 	if (requestedCount == 0)
+	{
+		scalarReleaseDemandTables(&state);
 		return { INVALID_ARGUMENT, null, INVALID_BODY, default };
+	}
 	scalarLowerVtableInit(&state);
 	if (state.failed || scalarHasRecordedFailures(&state))
-		return scalarFailureResult(&state);
+	{
+		SemanticLoweringResult failedResult = scalarFailureResult(&state);
+		scalarReleaseDemandTables(&state);
+		return failedResult;
+	}
+	scalarReleaseDemandTables(&state);
 	LoweringCommitResult commit = builder.commit();
 	if (!commit.succeeded())
 		return { commit.getStatus(), null, commit.getValidation().getCode(), default,
@@ -511,15 +515,17 @@ void lowerScalarDemand(ScalarLoweringState* state, SemanticSignatureId body,
 	// A body's blocks stay contiguous, so the receiver adapters it requested are only
 	// lowered once it is complete.
 	while (state != null && !state.failed
-		&& state.receiverAdaptersLowered < state.receiverAdapterCount)
+		&& state.receiverAdaptersLowered < state.receiverAdapters.count)
 	{
-		SemanticSignatureId method = state.receiverAdapters[state.receiverAdaptersLowered++];
+		SemanticSignatureId method = (SemanticSignatureId)state.receiverAdapters.ids[
+			state.receiverAdaptersLowered++];
 		scalarLowerReceiverAdapter(state, method);
 		scalarRecoverBodyFailure(state);
 	}
-	while (state != null && !state.failed && state.implementationsLowered < state.implementationCount)
+	while (state != null && !state.failed && state.implementationsLowered < state.implementations.count)
 	{
-		SemanticSignatureId method = state.implementations[state.implementationsLowered++];
+		SemanticSignatureId method = (SemanticSignatureId)state.implementations.ids[
+			state.implementationsLowered++];
 		lowerScalarDemandBody(state, method, LoweringDemandKind.DECLARED_DEPENDENCY, method,
 			implementation: true);
 		scalarRecoverBodyFailure(state);
@@ -576,27 +582,45 @@ SemanticLoweringResult scalarFailureResult(ScalarLoweringState* state)
 		state.failedDetail };
 }
 
+/// Lowers one demanded body, then demands the bodies it depends on.
 void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 	LoweringDemandKind kind, SemanticSignatureId requestedBy, bool implementation = false,
 	within allocator)
 {
+	LoweringIdSet dependencies = { .allocator = state.allocator };
+	if (lowerScalarDemandBodyCollect(state, body, kind, requestedBy, implementation,
+		&dependencies))
+	{
+		for (uint dependencyIndex = 0; dependencyIndex < dependencies.count; dependencyIndex++)
+			lowerScalarDemand(state, (SemanticSignatureId)dependencies.ids[dependencyIndex],
+				LoweringDemandKind.DECLARED_DEPENDENCY, body);
+	}
+	releaseLoweringIdSet(&dependencies);
+}
+
+/// Lowers the body itself and collects the distinct bodies it calls into [dependencies],
+/// which grows with the body. Returns false when there is nothing to demand next: the body
+/// failed, or it is a dispatch stub or a wrapper that has no dependencies of its own.
+bool lowerScalarDemandBodyCollect(ScalarLoweringState* state, SemanticSignatureId body,
+	LoweringDemandKind kind, SemanticSignatureId requestedBy, bool implementation,
+	LoweringIdSet* dependencies, within allocator)
+{
 	if (state == null || state.failed || (!implementation && scalarAlreadyDemanded(state, body)))
-		return;
+		return false;
 	// A virtual method's own body is its dispatch stub; its code is the implementation body.
 	bool dispatchStub = !implementation && scalarIsDispatchRoot(state, body);
 	if (!implementation)
 	{
-		if (state.demandCount == state.demandLimit)
+		if (state.demanded.count == state.demandLimit
+			|| loweringIdSetAdd(&state.demanded, (uint)body) == LoweringIdSetResult.FAILED)
 		{
 			scalarFail(state, CAPACITY_EXCEEDED, body);
-			return;
+			return false;
 		}
-		ScalarGenericDemand* demand = &state.demanded[state.demandCount++];
-		demand.body = body;
 		if (scalarLowerExpandedWrapper(state, body, kind, requestedBy))
-			return;
+			return false;
 		if (state.failed)
-			return;
+			return false;
 	}
 	SemanticExecutableBindResult bound = bindSemanticExecutableBody(state.analysis,
 		state.types, state.signatures, state.inputs, state.symbols, body,
@@ -617,34 +641,26 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 				LoweringDiagnosticDetail.UNSUPPORTED_SYNTAX);
 		else
 			scalarFail(state, INVALID_BODY, body);
-		return;
+		return false;
 	}
-	SemanticSignatureId[] dependencies = new SemanticSignatureId[state.demandLimit]
-		finally delete;
-	if (dependencies.elements == null)
-	{
-		scalarFail(state, CAPACITY_EXCEEDED, body);
-		return;
-	}
-	uint dependencyCount = 0;
 	{
 		SemanticExecutableBody* executable = bound.getExecutable() finally delete;
 		SemanticSignatureDescriptor signature = state.signatures.getSignature(body);
 		SemanticTypeId resultType = scalarBodyResultType(state, signature);
 		scalarPrepareAggregateLayouts(state, resultType);
 		if (state.failed)
-			return;
+			return false;
 		LoweringScalarType resultScalar = default;
 		if (!scalarClassifyType(state, resultType, out resultScalar))
 		{
 			scalarFail(state, UNSUPPORTED_OPERATION, body, { signature.getDocument(), signature.getSpan() }, LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
-			return;
+			return false;
 		}
 		LoweringOriginId rootOrigin = scalarRootOrigin(state, executable, signature.symbol);
 		if ((uint)rootOrigin == 0)
 		{
 			scalarFail(state, INVALID_ORIGIN, body);
-			return;
+			return false;
 		}
 		LoweringBodyId loweredBody = state.builder.appendBody(body, signature.symbol, rootOrigin,
 			resultType, resultScalar, implementation ? LoweringBodyKind.VIRTUAL_IMPLEMENTATION
@@ -653,7 +669,7 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 			signature.symbol, kind, requestedBy) == 0))
 		{
 			scalarFail(state, CAPACITY_EXCEEDED, body);
-			return;
+			return false;
 		}
 		LoweringBlockId[] statementBlocks = new LoweringBlockId[
 			executable.getStatementCount() == 0 ? 1 : executable.getStatementCount()]
@@ -712,7 +728,7 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 			|| exitNextCodes.elements == null)
 		{
 			scalarFail(state, CAPACITY_EXCEEDED, body);
-			return;
+			return false;
 		}
 		for (uint valueIndex = 0; valueIndex < values.length; valueIndex++)
 			values[valueIndex] = (LoweringValueId)0;
@@ -749,7 +765,7 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 					&& !dispatchStub && scalarNeedsVtableInit(state, body) };
 		lowerScalarBody(&local);
 		if (state.failed || dispatchStub)
-			return;
+			return false;
 		for (uint index = 0; index < executable.getValueCount(); index++)
 		{
 			SemanticExecutableValueDescriptor value = executable.getValue(index);
@@ -777,7 +793,7 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 				if (stubTarget)
 					target = scalarDispatchRoot(state, target);
 				else if (virtualMethod && !scalarRequestImplementation(state, target))
-					return;
+					return false;
 				// An abstract method has no body to lower; its implementations are demanded
 				// where the dynamic type is constructed.
 				bool bodyless = ((uint)selected.getFlags() & ((uint)SemanticCallableFlags.EXTERN
@@ -785,15 +801,10 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 					|| scalarSignatureIsNative(state, value.getSelectedSignature());
 				if (stubTarget ? !target.isNone() : !virtualMethod && !bodyless)
 				{
-					if (dependencyCount == dependencies.length)
-					{
-						scalarFail(state, CAPACITY_EXCEEDED, body);
-						return;
-					}
-					dependencies[dependencyCount++] = target;
-					dependencyCount = scalarVtableCapabilityDependencies(state, value,
-						selected, scalarCallInstanceType(&local, value), dependencies,
-						dependencyCount);
+					if (!scalarAddDependency(state, dependencies, target)
+						|| !scalarVtableCapabilityDependencies(state, value, selected,
+							scalarCallInstanceType(&local, value), dependencies))
+						return false;
 				}
 			}
 			if (value.getKind() == SemanticExecutableValueKind.CONSTRUCTION
@@ -805,18 +816,15 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 					scalarInheritedConstructor(state, value.getStorageType()));
 				if (!inherited.isNone())
 				{
-					if (dependencyCount == dependencies.length)
-					{
-						scalarFail(state, CAPACITY_EXCEEDED, body);
-						return;
-					}
-					dependencies[dependencyCount++] = inherited;
+					if (!scalarAddDependency(state, dependencies, inherited))
+						return false;
 				}
 			}
 			if (value.getKind() == SemanticExecutableValueKind.CONVERSION
 				&& scalarIsInterfacePointer(state, value.getType()))
-				dependencyCount = scalarInterfaceConversionDependencies(&local, executable,
-					value, dependencies, dependencyCount);
+				if (!scalarInterfaceConversionDependencies(&local, executable, value,
+					dependencies))
+					return false;
 			if (value.getKind() == SemanticExecutableValueKind.CONSTRUCTION
 				&& (value.getSelectedSignature().isNone()
 					|| scalarSelectedIsDefaultInitializer(state, value)))
@@ -828,24 +836,19 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 					value.getStorageType(), out capabilityAncestor);
 				if (!capabilityBase.isNone())
 				{
-					if (dependencyCount == dependencies.length)
-					{
-						scalarFail(state, CAPACITY_EXCEEDED, body);
-						return;
-					}
-					dependencies[dependencyCount++] = capabilityBase;
-					dependencyCount = scalarVtableCapabilityDependencies(state,
-						semanticExecutableAncestorConstruction(value, capabilityAncestor),
-						state.signatures.getSignature(capabilityBase), capabilityAncestor,
-						dependencies, dependencyCount);
+					if (!scalarAddDependency(state, dependencies, capabilityBase)
+						|| !scalarVtableCapabilityDependencies(state,
+							semanticExecutableAncestorConstruction(value, capabilityAncestor),
+							state.signatures.getSignature(capabilityBase), capabilityAncestor,
+							dependencies))
+						return false;
 				}
 			}
 			if (value.getKind() == SemanticExecutableValueKind.CONSTRUCTION)
 			{
-				dependencyCount = scalarConstructionVirtualDependencies(state, value,
-					dependencies, dependencyCount);
-				dependencyCount = scalarConstructionGenericInterfaceDependencies(state, value,
-					dependencies, dependencyCount);
+				if (!scalarConstructionVirtualDependencies(state, value)
+					|| !scalarConstructionGenericInterfaceDependencies(state, value, dependencies))
+					return false;
 			}
 			}
 			for (uint statementIndex = 0; statementIndex < executable.getStatementCount(); statementIndex++)
@@ -857,18 +860,11 @@ void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
 				SemanticSignatureId destroy = state.signatures.findBySymbol(
 					statement.getReferencedSymbol());
 				if (!destroy.isNone() && !scalarSignatureOwnerIsInterface(state, destroy)
-					&& dependencyCount == dependencies.length)
-				{
-					scalarFail(state, CAPACITY_EXCEEDED, body);
-					return;
-				}
-				if (!destroy.isNone() && !scalarSignatureOwnerIsInterface(state, destroy))
-					dependencies[dependencyCount++] = destroy;
+					&& !scalarAddDependency(state, dependencies, destroy))
+					return false;
 			}
 	}
-	for (uint dependencyIndex = 0; dependencyIndex < dependencyCount; dependencyIndex++)
-		lowerScalarDemand(state, dependencies[dependencyIndex],
-			LoweringDemandKind.DECLARED_DEPENDENCY, body);
+	return true;
 }
 
 LoweringValueId scalarAppendWrapperValue(ScalarLoweringState* state,
@@ -13321,15 +13317,11 @@ bool scalarRequestImplementation(ScalarLoweringState* state, SemanticSignatureId
 {
 	if (method.isNone())
 		return true;
-	for (uint index = 0; index < state.implementationCount; index++)
-		if (state.implementations[index] == method)
-			return true;
-	if (state.implementationCount == state.implementations.length)
+	if (loweringIdSetAdd(&state.implementations, (uint)method) == LoweringIdSetResult.FAILED)
 	{
 		scalarFail(state, CAPACITY_EXCEEDED, method);
 		return false;
 	}
-	state.implementations[state.implementationCount++] = method;
 	return true;
 }
 
@@ -13638,16 +13630,15 @@ void scalarLowerVtableInit(ScalarLoweringState* state)
 	scalarAppendWrapperVoid(state, body, block, origin, LoweringOpcode.RETURN);
 }
 
-uint scalarInterfaceConversionDependencies(
+bool scalarInterfaceConversionDependencies(
 	ScalarBodyState* body,
 	SemanticExecutableBody* executable,
 	SemanticExecutableValueDescriptor value,
-	SemanticSignatureId[] dependencies,
-	uint dependencyCount)
+	LoweringIdSet* dependencies)
 {
 	ScalarLoweringState* state = body == null ? null : body.shared;
 	if (state == null)
-		return dependencyCount;
+		return true;
 	SemanticTypeId sourceType = (SemanticTypeId)0;
 	for (uint operandIndex = 0; operandIndex < executable.getOperandCount(); operandIndex++)
 	{
@@ -13660,19 +13651,20 @@ uint scalarInterfaceConversionDependencies(
 		}
 	}
 	if (sourceType.isNone())
-		return dependencyCount;
+		return true;
 	SemanticSignatureId accessor = state.signatures.findBySymbol(
 		value.getReferencedSymbol());
 	// The accessor of a native class is a native import, not a body to lower.
-	if (!accessor.isNone() && dependencyCount < dependencies.length
+	if (!accessor.isNone()
 		&& ((uint)state.signatures.getSignature(accessor).getFlags()
-			& (uint)SemanticCallableFlags.EXTERN) == 0)
-		dependencies[dependencyCount++] = accessor;
+			& (uint)SemanticCallableFlags.EXTERN) == 0
+		&& !scalarAddDependency(state, dependencies, accessor))
+		return false;
 	SemanticTypeDescriptor source = state.types.getType(sourceType);
 	SemanticTypeId concreteType = source.getKind() == SemanticTypeKind.POINTER
 		? source.relatedType : sourceType;
 	if (concreteType.isNone())
-		return dependencyCount;
+		return true;
 	SemanticTypeId interfaceType = state.types.getType(value.getType()).relatedType;
 	uint slotCount = scalarInterfaceSlotCount(state, interfaceType);
 	for (uint slot = 0; slot < slotCount; slot++)
@@ -13682,27 +13674,19 @@ uint scalarInterfaceConversionDependencies(
 		if ((uint)concrete == 0)
 			continue;
 		SemanticSignatureId signature = state.signatures.findBySymbol(concrete);
-		if (signature.isNone() || dependencyCount >= dependencies.length)
+		if (signature.isNone())
 			continue;
-		bool already = false;
-		for (uint existing = 0; existing < dependencyCount; existing++)
-			if (dependencies[existing] == signature)
-			{
-				already = true;
-				break;
-			}
-		if (!already)
-			dependencies[dependencyCount++] = signature;
+		if (!scalarAddDependency(state, dependencies, signature))
+			return false;
 	}
-	return dependencyCount;
+	return true;
 }
 
-uint scalarVtableCapabilityDependencies(ScalarLoweringState* state,
+bool scalarVtableCapabilityDependencies(ScalarLoweringState* state,
 	SemanticExecutableValueDescriptor call,
 	SemanticSignatureDescriptor selected,
 	SemanticTypeId instance,
-	SemanticSignatureId[] dependencies,
-	uint dependencyCount)
+	LoweringIdSet* dependencies)
 {
 	for (uint ordinal = 0; ordinal < selected.getParameterCount(); ordinal++)
 	{
@@ -13718,22 +13702,18 @@ uint scalarVtableCapabilityDependencies(ScalarLoweringState* state,
 		SemanticTypeId witnessOperand = scalarCallInterfaceOperandShared(state, call, selected,
 			parameter.getCapabilityType());
 		uint slots = scalarInterfaceSlotCount(state, witnessOperand);
-		for (uint slot = 0; slot < slots && dependencyCount < dependencies.length; slot++)
+		for (uint slot = 0; slot < slots; slot++)
 		{
 			SymbolId method = scalarInterfaceMethodAt(state, witnessOperand, slot);
 			SemanticSignatureId implementation = state.signatures.findBySymbol(
 				scalarConcreteMethod(state, concrete, method, witnessOperand));
 			if (implementation.isNone())
 				continue;
-			bool present = false;
-			for (uint existing = 0; existing < dependencyCount; existing++)
-				if (dependencies[existing] == implementation)
-					present = true;
-			if (!present)
-				dependencies[dependencyCount++] = implementation;
+			if (!scalarAddDependency(state, dependencies, implementation))
+				return false;
 		}
 	}
-	return dependencyCount;
+	return true;
 }
 
 SemanticTypeId scalarCallCapabilityTypeForDependency(ScalarLoweringState* state,
@@ -13756,16 +13736,14 @@ SemanticTypeId scalarCallCapabilityTypeForDependency(ScalarLoweringState* state,
 	return declaredType;
 }
 
-uint scalarConstructionVirtualDependencies(
+bool scalarConstructionVirtualDependencies(
 	ScalarLoweringState* state,
-	SemanticExecutableValueDescriptor value,
-	SemanticSignatureId[] dependencies,
-	uint dependencyCount)
+	SemanticExecutableValueDescriptor value)
 {
 	SemanticTypeId storageType = value.getStorageType();
 	if (storageType.isNone()
 		|| state.types.getType(storageType).getKind() != SemanticTypeKind.CLASS)
-		return dependencyCount;
+		return true;
 	uint slotCount = scalarVirtualSlotCount(state, storageType);
 	for (uint slot = 0; slot < slotCount; slot++)
 	{
@@ -13776,29 +13754,28 @@ uint scalarConstructionVirtualDependencies(
 		// The implementations a constructed class's vtable names are lowered as implementation
 		// bodies; they are not callable bodies of their own.
 		if (!scalarRequestImplementation(state, state.signatures.findBySymbol(concrete)))
-			return dependencyCount;
+			return false;
 	}
-	return dependencyCount;
+	return true;
 }
 
 /// A class constructor can retain a `vtableof(T: I)` capability in generated
 /// storage.  Its construction must therefore demand each concrete interface
 /// implementation even when no source-level call mentions that implementation
 /// in the constructing body.
-uint scalarConstructionGenericInterfaceDependencies(
+bool scalarConstructionGenericInterfaceDependencies(
 	ScalarLoweringState* state,
 	SemanticExecutableValueDescriptor value,
-	SemanticSignatureId[] dependencies,
-	uint dependencyCount)
+	LoweringIdSet* dependencies)
 {
 	SemanticTypeId instance = value.getStorageType();
 	if (instance.isNone()
 		|| state.types.getType(instance).getKind() != SemanticTypeKind.GENERIC_INSTANCE)
-		return dependencyCount;
+		return true;
 	SemanticTypeId declaration = state.types.getType(instance).relatedType;
 	if (declaration.isNone()
 		|| state.types.getType(declaration).getKind() != SemanticTypeKind.CLASS)
-		return dependencyCount;
+		return true;
 	SymbolId classSymbol = state.types.getType(declaration).symbol;
 	for (uint constructorIndex = 0; constructorIndex < state.signatures.getSignatureCount();
 		constructorIndex++)
@@ -13820,23 +13797,32 @@ uint scalarConstructionGenericInterfaceDependencies(
 				continue;
 			SemanticTypeId interfaceType = witness.getCapabilityType();
 			uint slots = scalarInterfaceSlotCount(state, interfaceType);
-			for (uint slot = 0; slot < slots && dependencyCount < dependencies.length; slot++)
+			for (uint slot = 0; slot < slots; slot++)
 			{
 				SymbolId method = scalarInterfaceMethodAt(state, interfaceType, slot);
 				SemanticSignatureId implementation = state.signatures.findBySymbol(
 					scalarConcreteMethod(state, concrete, method, interfaceType));
 				if (implementation.isNone())
 					continue;
-				bool present = false;
-				for (uint existing = 0; existing < dependencyCount; existing++)
-					if (dependencies[existing] == implementation)
-						present = true;
-				if (!present)
-					dependencies[dependencyCount++] = implementation;
+				if (!scalarAddDependency(state, dependencies, implementation))
+					return false;
 			}
 		}
 	}
-	return dependencyCount;
+	return true;
+}
+
+/// Adds [dependency] to the body's dependency set once, in first-seen order. Fails lowering
+/// when the set cannot grow.
+bool scalarAddDependency(ScalarLoweringState* state, LoweringIdSet* dependencies,
+	SemanticSignatureId dependency)
+{
+	if (loweringIdSetAdd(dependencies, (uint)dependency) == LoweringIdSetResult.FAILED)
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, dependency);
+		return false;
+	}
+	return true;
 }
 
 LoweringOperandId scalarAddressOperand(ScalarBodyState* state,
@@ -15499,15 +15485,11 @@ LoweringValueId scalarMaterializeReceiver(
 /// Records that this fragment needs a receiver adapter for [method], once.
 bool scalarRequestReceiverAdapter(ScalarLoweringState* state, SemanticSignatureId method)
 {
-	for (uint index = 0; index < state.receiverAdapterCount; index++)
-		if (state.receiverAdapters[index] == method)
-			return true;
-	if (state.receiverAdapterCount == state.receiverAdapters.length)
+	if (loweringIdSetAdd(&state.receiverAdapters, (uint)method) == LoweringIdSetResult.FAILED)
 	{
 		scalarFail(state, CAPACITY_EXCEEDED, method);
 		return false;
 	}
-	state.receiverAdapters[state.receiverAdapterCount++] = method;
 	return true;
 }
 
@@ -16375,14 +16357,23 @@ bool scalarOperationSupported(ScalarBodyState* state,
 	return true;
 }
 
-bool scalarAlreadyDemanded(ScalarLoweringState* state, SemanticSignatureId body)
+bool scalarAlreadyDemanded(ScalarLoweringState* state, SemanticSignatureId body) =>
+	loweringIdSetContains(&state.demanded, (uint)body);
+
+/// Readies the demand tables, which start empty and grow with the program.
+void scalarBeginDemandTables(ScalarLoweringState* state)
 {
-	for (uint index = 0; index < state.demandCount; index++)
-	{
-		ScalarGenericDemand demand = state.demanded[index];
-		if (demand.body == body) return true;
-	}
-	return false;
+	state.demanded.allocator = state.allocator;
+	state.receiverAdapters.allocator = state.allocator;
+	state.implementations.allocator = state.allocator;
+}
+
+/// Frees the demand tables once lowering no longer reads them.
+void scalarReleaseDemandTables(ScalarLoweringState* state)
+{
+	releaseLoweringIdSet(&state.demanded);
+	releaseLoweringIdSet(&state.receiverAdapters);
+	releaseLoweringIdSet(&state.implementations);
 }
 
 internal SemanticTypeId scalarBodyType(ScalarBodyState* state, SemanticTypeId type)

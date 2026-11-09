@@ -88,9 +88,11 @@ public WirAotResult compileWirToNativeC(const byte[] bytes, WirTarget target, Wi
 	if (!boundStorage[0].succeeded())
 	{
 		result.diagnostics = boundStorage[0].diagnostics;
+		boundStorage[0].release();
 		return result;
 	}
 	result.text = emitWirNativeC(read.image, &boundStorage[0].module, options, &result.diagnostics);
+	boundStorage[0].release();
 	return result;
 }
 
@@ -119,9 +121,11 @@ public WirAotResult compileWirToX64Assembly(const byte[] bytes, WirTarget target
 	if (!boundStorage[0].succeeded())
 	{
 		result.diagnostics = boundStorage[0].diagnostics;
+		boundStorage[0].release();
 		return result;
 	}
 	result.text = emitWirX64Assembly(read.image, &boundStorage[0].module, options, &result.diagnostics);
+	boundStorage[0].release();
 	return result;
 }
 
@@ -402,7 +406,7 @@ void writeX64Instruction(List<char>* output, WirImageView image, WirBoundModule*
 		writeX64Branch(output, opcode, function.id, instruction.a(), (uint)((int)pc + 1 + instruction.sbx()));
 	else if (opcode == SWITCH)
 		writeX64Switch(output, image, function.id, instruction.a(), (WirSwitchId)(uint)instruction.bx(), pc);
-	else if (opcode == CALL_D)
+	else if (opcode == CALL_D || opcode == CALL_D_W)
 		writeX64Call(output, image, module, instruction, diagnostics);
 	else if (opcode == RET)
 	{
@@ -599,16 +603,41 @@ void writeX64Branch(List<char>* output, WirOpcode opcode, WirFunctionId function
 	writeAotText(output, "\n");
 }
 
+// Reads the operands of a direct call: the compact form names its callee and callsite, and the wide
+// form keeps both, and its result register, in the callsite descriptor.
+bool decodeAotDirectCall(WirImageView image, WirInstruction instruction, out byte resultRegister, out WirFunctionId target, out WirCallsiteId callsite)
+{
+	resultRegister = instruction.a();
+	target = (WirFunctionId)(uint)instruction.b();
+	callsite = (WirCallsiteId)(uint)instruction.c();
+	if (instruction.opcode() != (byte)WirOpcode.CALL_D_W)
+		return true;
+	callsite = (WirCallsiteId)instruction.ax();
+	WirCallsiteView wide;
+	if (!findWirCallsite(image, callsite, out wide))
+		return false;
+	resultRegister = wide.getResultRegister();
+	target = wide.getTarget();
+	return true;
+}
+
 void writeX64Call(List<char>* output, WirImageView image, WirBoundModule* module, WirInstruction instruction, WirDiagnosticList* diagnostics)
 {
-	WirFunctionId target = (WirFunctionId)(uint)instruction.b();
+	byte callResult = 0;
+	WirFunctionId target = (WirFunctionId)0;
+	WirCallsiteId callsiteId = (WirCallsiteId)0;
+	if (!decodeAotDirectCall(image, instruction, out callResult, out target, out callsiteId))
+	{
+		diagnostics.add(wirAotError(UNRESOLVED_IMPORT, instruction.ax()));
+		return;
+	}
 	WirBoundImport import;
 	bool imported = findBoundImportRef(module, target, out import);
 	byte firstArgumentRegister = 0;
 	byte parameterCount = 0;
 	if (imported)
 	{
-		if (!findAotCallsite(image, (WirCallsiteId)(uint)instruction.c(), out firstArgumentRegister, out parameterCount))
+		if (!findAotCallsite(image, callsiteId, out firstArgumentRegister, out parameterCount))
 		{
 			diagnostics.add(wirAotError(UNRESOLVED_IMPORT, target.raw()));
 			return;
@@ -642,7 +671,7 @@ void writeX64Call(List<char>* output, WirImageView image, WirBoundModule* module
 		writeAotUInt(output, target.raw());
 	}
 	writeAotText(output, "\n    mov ");
-	writeX64Slot(output, instruction.a());
+	writeX64Slot(output, callResult);
 	writeAotText(output, ", rax\n");
 }
 
@@ -816,7 +845,7 @@ void writeAotInstruction(List<char>* output, WirImageView image, WirBoundModule*
 		writeAotUInt(output, (uint)((int)pc + 1 + instruction.sbx()));
 		writeAotText(output, ";\n");
 	}
-	else if (opcode == CALL_D)
+	else if (opcode == CALL_D || opcode == CALL_D_W)
 		writeAotDirectCall(output, image, module, instruction, diagnostics);
 	else if (opcode == RET)
 	{
@@ -897,11 +926,18 @@ void writeAotUnary(List<char>* output, WirOpcode opcode, byte a, byte b)
 
 void writeAotDirectCall(List<char>* output, WirImageView image, WirBoundModule* module, WirInstruction instruction, WirDiagnosticList* diagnostics)
 {
-	WirFunctionId target = (WirFunctionId)(uint)instruction.b();
+	byte callResult = 0;
+	WirFunctionId target = (WirFunctionId)0;
+	WirCallsiteId callsiteId = (WirCallsiteId)0;
+	if (!decodeAotDirectCall(image, instruction, out callResult, out target, out callsiteId))
+	{
+		diagnostics.add(wirAotError(UNRESOLVED_IMPORT, instruction.ax()));
+		return;
+	}
 	WirBoundImport import;
 	bool imported = findBoundImportRef(module, target, out import);
-	byte parameterCount = imported ? findAotCallsiteArgumentCount(image, (WirCallsiteId)(uint)instruction.c()) : findAotFunctionParameterCount(image, target);
-	writeAotRegAssign(output, instruction.a());
+	byte parameterCount = imported ? findAotCallsiteArgumentCount(image, callsiteId) : findAotFunctionParameterCount(image, target);
+	writeAotRegAssign(output, callResult);
 	if (imported)
 	{
 		if ((import.flags & WIR_IMPORT_FLAG_VARIADIC) != 0)
@@ -951,21 +987,12 @@ bool findAotCallsite(WirImageView image, WirCallsiteId callsite, out byte firstA
 {
 	firstArgumentRegister = 0;
 	argumentCount = 0;
-	WirSectionView section;
-	if (!image.findSection(CALLSITES, out section))
+	WirCallsiteView view;
+	if (!findWirCallsite(image, callsite, out view))
 		return false;
-	const byte[] bytes = section.payload();
-	for (uint i = 0; i < section.entryCount(); i++)
-	{
-		nuint offset = i * WIR_CALLSITE_RECORD_SIZE;
-		if (readAotU32(bytes, offset) == callsite.raw())
-		{
-			firstArgumentRegister = bytes[offset + 8];
-			argumentCount = bytes[offset + 9];
-			return true;
-		}
-	}
-	return false;
+	firstArgumentRegister = view.getFirstArgumentRegister();
+	argumentCount = view.getArgumentCount();
+	return true;
 }
 
 uint findWirAotMainFunction(WirImageView image)

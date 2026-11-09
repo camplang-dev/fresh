@@ -183,7 +183,7 @@ void verifySections(WirImageView image, WirDiagnosticList* diagnostics)
 		}
 		if (section.reserved() != 0)
 			diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, sectionLocation(section)));
-		if (section.rawKind() > (uint)WirSectionKind.MATERIALIZATION && (section.flags() & WIR_SECTION_FLAG_OPTIONAL_UNKNOWN_IGNORABLE) == 0)
+		if (section.rawKind() > (uint)WirSectionKind.WIDE_DESCRIPTORS && (section.flags() & WIR_SECTION_FLAG_OPTIONAL_UNKNOWN_IGNORABLE) == 0)
 			diagnostics.add(errorDiagnostic(UNKNOWN_REQUIRED_SECTION, sectionLocation(section)));
 		if (section.kind() == CODE)
 			hasCode = true;
@@ -311,6 +311,8 @@ uint fixedRecordSizeForSection(WirSectionKind kind)
 		return WIR_LOCAL_OBJECT_RECORD_SIZE;
 	if (kind == CALLSITES)
 		return WIR_CALLSITE_RECORD_SIZE;
+	if (kind == WIDE_DESCRIPTORS)
+		return WIR_WIDE_DESCRIPTOR_RECORD_SIZE;
 	if (kind == SWITCHES)
 		return WIR_SWITCH_RECORD_SIZE;
 	if (kind == IMPORTS)
@@ -580,17 +582,8 @@ bool typeExists(WirImageView image, WirTypeId type)
 
 bool callsiteExists(WirImageView image, WirCallsiteId callsite)
 {
-	WirSectionView section;
-	if (!image.findSection(CALLSITES, out section))
-		return false;
-	const byte[] bytes = section.payload();
-	for (uint i = 0; i < section.entryCount(); i++)
-	{
-		nuint offset = i * WIR_CALLSITE_RECORD_SIZE;
-		if (readVerifyU32(bytes, offset) == callsite.raw())
-			return true;
-	}
-	return false;
+	WirCallsiteView view;
+	return findWirCallsite(image, callsite, out view);
 }
 
 bool stringExists(WirImageView image, WirStringId stringId)
@@ -762,7 +755,7 @@ void verifyFunctionCode(WirImageView image, WirCodeView code, WirSectionView cod
 		verifyLogInstruction(image, functionId, registerCount, instruction, diagnostics, location);
 		verifyPointerEqualityInstruction(image, functionId, instruction, diagnostics, location);
 		verifyBranchTarget(instruction, relativePc, codeCount, diagnostics, location);
-		verifyCallsiteMetadata(image, instruction, diagnostics, location);
+		verifyCallsiteMetadata(image, instruction, registerCount, diagnostics, location);
 	}
 
 	if (codeCount > 0)
@@ -1065,9 +1058,86 @@ void verifyPointerEqualityInstruction(
 		diagnostics.add(errorDiagnostic(TYPE_MISMATCH, location));
 }
 
-void verifyCallsiteMetadata(WirImageView image, WirInstruction instruction, WirDiagnosticList* diagnostics, WirDiagnosticLocation location)
+// A wide call names its callsite with 24 bits, and that descriptor supplies the operands the
+// instruction cannot hold: the callee or function-pointer register, the result register, and the
+// argument registers. All of them must exist and fit the caller's registers.
+void verifyWideCall(WirImageView image, WirInstruction instruction, byte registerCount, WirDiagnosticList* diagnostics, WirDiagnosticLocation location)
+{
+	WirCallsiteView callsite;
+	if (!findWirCallsite(image, (WirCallsiteId)instruction.ax(), out callsite))
+	{
+		diagnostics.add(errorDiagnostic(UNRESOLVED_IMPORT, location));
+		return;
+	}
+	if (instruction.opcode() == (byte)WirOpcode.CALL_D_W)
+	{
+		if (callsite.getTarget().isNone())
+			diagnostics.add(errorDiagnostic(UNRESOLVED_IMPORT, location));
+	}
+	else if (callsite.getPointerRegister() >= registerCount)
+		diagnostics.add(errorDiagnostic(REGISTER_INDEX_OUT_OF_RANGE, location));
+	if (callsite.getResultRegister() >= registerCount
+		|| (uint)callsite.getFirstArgumentRegister() + (uint)callsite.getArgumentCount() > (uint)registerCount)
+		diagnostics.add(errorDiagnostic(REGISTER_INDEX_OUT_OF_RANGE, location));
+}
+
+// The compact opcode a wide descriptor form stands for, or zero when [opcode] is not a wide form
+// that names a descriptor (the call forms use the callsite table instead).
+byte wideDescriptorCompactOpcode(byte opcode)
+{
+	if (opcode == (byte)WirOpcode.LOAD_X_W)
+		return (byte)WirOpcode.LOAD_X;
+	if (opcode == (byte)WirOpcode.STORE_X_W)
+		return (byte)WirOpcode.STORE_X;
+	if (opcode == (byte)WirOpcode.ADDR_FIELD_W)
+		return (byte)WirOpcode.ADDR_FIELD;
+	if (opcode == (byte)WirOpcode.LOAD_FIELD_W)
+		return (byte)WirOpcode.LOAD_FIELD;
+	if (opcode == (byte)WirOpcode.STORE_FIELD_W)
+		return (byte)WirOpcode.STORE_FIELD;
+	if (opcode == (byte)WirOpcode.LOAD_BITFIELD_W)
+		return (byte)WirOpcode.LOAD_BITFIELD;
+	if (opcode == (byte)WirOpcode.STORE_BITFIELD_W)
+		return (byte)WirOpcode.STORE_BITFIELD;
+	if (opcode == (byte)WirOpcode.PTR_CONVERT_W)
+		return (byte)WirOpcode.PTR_CONVERT;
+	if (opcode == (byte)WirOpcode.OBJECT_COPY_W)
+		return (byte)WirOpcode.OBJECT_COPY;
+	return 0;
+}
+
+// A wide descriptor form names its descriptor with 24 bits. The descriptor must exist, state the
+// compact operation the instruction stands for, name a nonzero entity, and keep the register
+// operands that compact operation reads inside the function's registers.
+void verifyWideDescriptor(WirImageView image, WirInstruction instruction, byte compact, byte registerCount, WirDiagnosticList* diagnostics, WirDiagnosticLocation location)
+{
+	WirWideDescriptorView descriptor;
+	if (!findWirWideDescriptor(image, instruction.ax(), out descriptor)
+		|| descriptor.getKind() != compact || descriptor.getEntity() == 0)
+	{
+		diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, location));
+		return;
+	}
+	if ((usesRegisterA(compact) && descriptor.getA() >= registerCount)
+		|| (usesRegisterB(compact) && descriptor.getB() >= registerCount)
+		|| (usesRegisterC(compact) && descriptor.getC() >= registerCount))
+		diagnostics.add(errorDiagnostic(REGISTER_INDEX_OUT_OF_RANGE, location));
+}
+
+void verifyCallsiteMetadata(WirImageView image, WirInstruction instruction, byte registerCount, WirDiagnosticList* diagnostics, WirDiagnosticLocation location)
 {
 	byte opcode = instruction.opcode();
+	byte wideCompact = wideDescriptorCompactOpcode(opcode);
+	if (wideCompact != 0)
+	{
+		verifyWideDescriptor(image, instruction, wideCompact, registerCount, diagnostics, location);
+		return;
+	}
+	if (opcode == (byte)WirOpcode.CALL_D_W || opcode == (byte)WirOpcode.CALL_I_W)
+	{
+		verifyWideCall(image, instruction, registerCount, diagnostics, location);
+		return;
+	}
 	if (opcode != (byte)WirOpcode.CALL_D && opcode != (byte)WirOpcode.TAILCALL_D && opcode != (byte)WirOpcode.CALL_I && opcode != (byte)WirOpcode.TAILCALL_I)
 		return;
 	if (opcode == (byte)WirOpcode.CALL_I || opcode == (byte)WirOpcode.TAILCALL_I)
@@ -1142,8 +1212,7 @@ bool usesRegisterA(byte opcode)
 		|| opcode == (byte)WirOpcode.RET_OBJECT
 		|| opcode == (byte)WirOpcode.LIFETIME_BEGIN
 		|| opcode == (byte)WirOpcode.LIFETIME_END
-		|| opcode == (byte)WirOpcode.LOG
-		|| (opcode >= (byte)WirOpcode.LOAD_X_W && opcode <= (byte)WirOpcode.CALL_I_W);
+		|| opcode == (byte)WirOpcode.LOG;
 }
 
 bool usesRegisterB(byte opcode)

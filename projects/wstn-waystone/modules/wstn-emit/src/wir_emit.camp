@@ -114,6 +114,21 @@ struct WirEmitCallsite
 	byte firstArgumentRegister;
 	byte argumentCount;
 	WirTypeId returnType;
+	// Wide calls only: the callee, the result register, and the function-pointer register.
+	WirFunctionId target;
+	byte resultRegister;
+	byte pointerRegister;
+}
+
+struct WirEmitWideDescriptor
+{
+	uint id;
+	WirFunctionId function;
+	byte kind;
+	byte a;
+	byte b;
+	byte c;
+	uint entity;
 }
 
 struct WirEmitSwitch
@@ -158,6 +173,20 @@ struct WirEmitDebugLine
 	uint column;
 }
 
+internal inline uint EMITTER_INITIAL_STRING_BYTES = 4096;
+internal inline uint EMITTER_INITIAL_STRINGS = 128;
+internal inline uint EMITTER_INITIAL_RODATA_BYTES = 1024;
+
+// The next table size: double, never less than [needed]. Returns zero when the size would not
+// fit 32 bits, which the caller reports as a capacity failure.
+uint growEmitterCapacity(uint current, uint needed)
+{
+	if (needed > 0x40000000)
+		return 0;
+	uint capacity = current == 0 ? 64 : (current > 0x20000000 ? 0x40000000 : current * 2);
+	return capacity < needed ? needed : capacity;
+}
+
 public class WirEmitter
 {
 	WirEmitOptions options;
@@ -189,6 +218,8 @@ public class WirEmitter
 	uint localCount;
 	escaped WirEmitCallsite[] callsites;
 	uint callsiteCount;
+	escaped WirEmitWideDescriptor[] wideDescriptors;
+	uint wideDescriptorCount;
 	escaped WirEmitSwitch[] switches;
 	uint switchCount;
 	uint nextSwitchId;
@@ -206,29 +237,31 @@ public class WirEmitter
 	int currentFunctionIndex;
 	WirDiagnosticList diagnostics;
 
-	/// Initializes an emitter and allocates its bounded working storage.
+	/// Initializes an emitter. Every table starts small and doubles on demand, so a module is
+	/// limited by memory and by the WIR format, not by a fixed emitter table.
 	public WirEmitter(within this.allocator)
 	{
-		this.stringChars = within (this.allocator) new char[65536];
-		this.stringOffsets = within (this.allocator) new uint[2048];
-		this.stringLengths = within (this.allocator) new uint[2048];
-		this.types = within (this.allocator) new WirEmitType[4096];
-		this.fields = within (this.allocator) new WirEmitField[4096];
-		this.literals = within (this.allocator) new WirEmitConstLiteral[4096];
-		this.constExprs = within (this.allocator) new WirEmitConstExpr[4096];
-		this.constraints = within (this.allocator) new WirEmitConstraint[256];
-		this.globals = within (this.allocator) new WirEmitGlobal[512];
-		this.rodataEntries = within (this.allocator) new WirEmitRodata[512];
-		this.rodata = within (this.allocator) new byte[524288];
-		this.functions = within (this.allocator) new WirEmitFunction[512];
-		this.locals = within (this.allocator) new WirEmitLocalObject[4096];
-		this.callsites = within (this.allocator) new WirEmitCallsite[2048];
-		this.switches = within (this.allocator) new WirEmitSwitch[512];
-		this.imports = within (this.allocator) new WirEmitImport[240];
-		this.exports = within (this.allocator) new WirEmitExport[240];
-		this.registerTypes = within (this.allocator) new WirTypeId[32768];
-		this.code = within (this.allocator) new WirInstruction[32768];
-		this.debugLines = within (this.allocator) new WirEmitDebugLine[1024];
+		this.stringChars = within (this.allocator) new char[EMITTER_INITIAL_STRING_BYTES];
+		this.stringOffsets = within (this.allocator) new uint[EMITTER_INITIAL_STRINGS];
+		this.stringLengths = within (this.allocator) new uint[EMITTER_INITIAL_STRINGS];
+		this.types = within (this.allocator) new WirEmitType[64];
+		this.fields = within (this.allocator) new WirEmitField[64];
+		this.literals = within (this.allocator) new WirEmitConstLiteral[64];
+		this.constExprs = within (this.allocator) new WirEmitConstExpr[64];
+		this.constraints = within (this.allocator) new WirEmitConstraint[16];
+		this.globals = within (this.allocator) new WirEmitGlobal[16];
+		this.rodataEntries = within (this.allocator) new WirEmitRodata[16];
+		this.rodata = within (this.allocator) new byte[EMITTER_INITIAL_RODATA_BYTES];
+		this.functions = within (this.allocator) new WirEmitFunction[32];
+		this.locals = within (this.allocator) new WirEmitLocalObject[64];
+		this.callsites = within (this.allocator) new WirEmitCallsite[64];
+		this.wideDescriptors = within (this.allocator) new WirEmitWideDescriptor[16];
+		this.switches = within (this.allocator) new WirEmitSwitch[16];
+		this.imports = within (this.allocator) new WirEmitImport[16];
+		this.exports = within (this.allocator) new WirEmitExport[16];
+		this.registerTypes = within (this.allocator) new WirTypeId[256];
+		this.code = within (this.allocator) new WirInstruction[1024];
+		this.debugLines = within (this.allocator) new WirEmitDebugLine[64];
 	}
 
 	/// Releases the emitter's working storage.
@@ -248,12 +281,369 @@ public class WirEmitter
 		within (this.allocator) delete this.functions;
 		within (this.allocator) delete this.locals;
 		within (this.allocator) delete this.callsites;
+		within (this.allocator) delete this.wideDescriptors;
 		within (this.allocator) delete this.switches;
 		within (this.allocator) delete this.imports;
 		within (this.allocator) delete this.exports;
 		within (this.allocator) delete this.registerTypes;
 		within (this.allocator) delete this.code;
 		within (this.allocator) delete this.debugLines;
+	}
+
+	bool reserveTypes(uint extra)
+	{
+		if (this.typeCount + extra <= this.types.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.types.length, this.typeCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitType[] expanded = within (this.allocator) new WirEmitType[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.typeCount; index++)
+			expanded[index] = this.types[index];
+		within (this.allocator) delete this.types;
+		this.types = (escaped WirEmitType[])expanded;
+		return true;
+	}
+
+	bool reserveFields(uint extra)
+	{
+		if (this.fieldCount + extra <= this.fields.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.fields.length, this.fieldCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitField[] expanded = within (this.allocator) new WirEmitField[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.fieldCount; index++)
+			expanded[index] = this.fields[index];
+		within (this.allocator) delete this.fields;
+		this.fields = (escaped WirEmitField[])expanded;
+		return true;
+	}
+
+	bool reserveLiterals(uint extra)
+	{
+		if (this.literalCount + extra <= this.literals.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.literals.length, this.literalCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitConstLiteral[] expanded = within (this.allocator) new WirEmitConstLiteral[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.literalCount; index++)
+			expanded[index] = this.literals[index];
+		within (this.allocator) delete this.literals;
+		this.literals = (escaped WirEmitConstLiteral[])expanded;
+		return true;
+	}
+
+	bool reserveConstExprs(uint extra)
+	{
+		if (this.constExprCount + extra <= this.constExprs.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.constExprs.length, this.constExprCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitConstExpr[] expanded = within (this.allocator) new WirEmitConstExpr[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.constExprCount; index++)
+			expanded[index] = this.constExprs[index];
+		within (this.allocator) delete this.constExprs;
+		this.constExprs = (escaped WirEmitConstExpr[])expanded;
+		return true;
+	}
+
+	bool reserveConstraints(uint extra)
+	{
+		if (this.constraintCount + extra <= this.constraints.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.constraints.length, this.constraintCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitConstraint[] expanded = within (this.allocator) new WirEmitConstraint[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.constraintCount; index++)
+			expanded[index] = this.constraints[index];
+		within (this.allocator) delete this.constraints;
+		this.constraints = (escaped WirEmitConstraint[])expanded;
+		return true;
+	}
+
+	bool reserveGlobals(uint extra)
+	{
+		if (this.globalCount + extra <= this.globals.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.globals.length, this.globalCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitGlobal[] expanded = within (this.allocator) new WirEmitGlobal[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.globalCount; index++)
+			expanded[index] = this.globals[index];
+		within (this.allocator) delete this.globals;
+		this.globals = (escaped WirEmitGlobal[])expanded;
+		return true;
+	}
+
+	bool reserveRodataEntries(uint extra)
+	{
+		if (this.rodataEntryCount + extra <= this.rodataEntries.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.rodataEntries.length, this.rodataEntryCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitRodata[] expanded = within (this.allocator) new WirEmitRodata[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.rodataEntryCount; index++)
+			expanded[index] = this.rodataEntries[index];
+		within (this.allocator) delete this.rodataEntries;
+		this.rodataEntries = (escaped WirEmitRodata[])expanded;
+		return true;
+	}
+
+	bool reserveFunctions(uint extra)
+	{
+		if (this.functionCount + extra <= this.functions.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.functions.length, this.functionCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitFunction[] expanded = within (this.allocator) new WirEmitFunction[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.functionCount; index++)
+			expanded[index] = this.functions[index];
+		within (this.allocator) delete this.functions;
+		this.functions = (escaped WirEmitFunction[])expanded;
+		return true;
+	}
+
+	bool reserveLocals(uint extra)
+	{
+		if (this.localCount + extra <= this.locals.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.locals.length, this.localCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitLocalObject[] expanded = within (this.allocator) new WirEmitLocalObject[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.localCount; index++)
+			expanded[index] = this.locals[index];
+		within (this.allocator) delete this.locals;
+		this.locals = (escaped WirEmitLocalObject[])expanded;
+		return true;
+	}
+
+	bool reserveCallsites(uint extra)
+	{
+		if (this.callsiteCount + extra <= this.callsites.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.callsites.length, this.callsiteCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitCallsite[] expanded = within (this.allocator) new WirEmitCallsite[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.callsiteCount; index++)
+			expanded[index] = this.callsites[index];
+		within (this.allocator) delete this.callsites;
+		this.callsites = (escaped WirEmitCallsite[])expanded;
+		return true;
+	}
+
+	bool reserveWideDescriptors(uint extra)
+	{
+		if (this.wideDescriptorCount + extra <= this.wideDescriptors.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.wideDescriptors.length, this.wideDescriptorCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitWideDescriptor[] expanded = within (this.allocator) new WirEmitWideDescriptor[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.wideDescriptorCount; index++)
+			expanded[index] = this.wideDescriptors[index];
+		within (this.allocator) delete this.wideDescriptors;
+		this.wideDescriptors = (escaped WirEmitWideDescriptor[])expanded;
+		return true;
+	}
+
+	bool reserveSwitches(uint extra)
+	{
+		if (this.switchCount + extra <= this.switches.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.switches.length, this.switchCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitSwitch[] expanded = within (this.allocator) new WirEmitSwitch[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.switchCount; index++)
+			expanded[index] = this.switches[index];
+		within (this.allocator) delete this.switches;
+		this.switches = (escaped WirEmitSwitch[])expanded;
+		return true;
+	}
+
+	bool reserveImports(uint extra)
+	{
+		if (this.importCount + extra <= this.imports.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.imports.length, this.importCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitImport[] expanded = within (this.allocator) new WirEmitImport[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.importCount; index++)
+			expanded[index] = this.imports[index];
+		within (this.allocator) delete this.imports;
+		this.imports = (escaped WirEmitImport[])expanded;
+		return true;
+	}
+
+	bool reserveExports(uint extra)
+	{
+		if (this.exportCount + extra <= this.exports.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.exports.length, this.exportCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitExport[] expanded = within (this.allocator) new WirEmitExport[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.exportCount; index++)
+			expanded[index] = this.exports[index];
+		within (this.allocator) delete this.exports;
+		this.exports = (escaped WirEmitExport[])expanded;
+		return true;
+	}
+
+	bool reserveRegisterTypes(uint extra)
+	{
+		if (this.registerTypeCount + extra <= this.registerTypes.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.registerTypes.length, this.registerTypeCount + extra);
+		if (capacity == 0)
+			return false;
+		WirTypeId[] expanded = within (this.allocator) new WirTypeId[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.registerTypeCount; index++)
+			expanded[index] = this.registerTypes[index];
+		within (this.allocator) delete this.registerTypes;
+		this.registerTypes = (escaped WirTypeId[])expanded;
+		return true;
+	}
+
+	bool reserveCode(uint extra)
+	{
+		if (this.codeCount + extra <= this.code.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.code.length, this.codeCount + extra);
+		if (capacity == 0)
+			return false;
+		WirInstruction[] expanded = within (this.allocator) new WirInstruction[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.codeCount; index++)
+			expanded[index] = this.code[index];
+		within (this.allocator) delete this.code;
+		this.code = (escaped WirInstruction[])expanded;
+		return true;
+	}
+
+	bool reserveDebugLines(uint extra)
+	{
+		if (this.debugLineCount + extra <= this.debugLines.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.debugLines.length, this.debugLineCount + extra);
+		if (capacity == 0)
+			return false;
+		WirEmitDebugLine[] expanded = within (this.allocator) new WirEmitDebugLine[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.debugLineCount; index++)
+			expanded[index] = this.debugLines[index];
+		within (this.allocator) delete this.debugLines;
+		this.debugLines = (escaped WirEmitDebugLine[])expanded;
+		return true;
+	}
+
+	// Makes room for one more string of [characters] characters.
+	bool reserveStrings(uint characters)
+	{
+		if (this.stringCount + 1 > this.stringOffsets.length)
+		{
+			uint capacity = growEmitterCapacity((uint)this.stringOffsets.length, this.stringCount + 1);
+			if (capacity == 0)
+				return false;
+			uint[] offsets = within (this.allocator) new uint[capacity];
+			uint[] lengths = within (this.allocator) new uint[capacity];
+			if (offsets.elements == null || lengths.elements == null)
+			{
+				within (this.allocator)
+				{
+					if (offsets.elements != null)
+						delete offsets;
+					if (lengths.elements != null)
+						delete lengths;
+				}
+				return false;
+			}
+			for (uint index = 0; index < this.stringCount; index++)
+			{
+				offsets[index] = this.stringOffsets[index];
+				lengths[index] = this.stringLengths[index];
+			}
+			within (this.allocator) delete this.stringOffsets;
+			within (this.allocator) delete this.stringLengths;
+			this.stringOffsets = (escaped uint[])offsets;
+			this.stringLengths = (escaped uint[])lengths;
+		}
+		if (this.stringCharTotal + characters > this.stringChars.length)
+		{
+			uint capacity = growEmitterCapacity((uint)this.stringChars.length, this.stringCharTotal + characters);
+			if (capacity == 0)
+				return false;
+			char[] expanded = within (this.allocator) new char[capacity];
+			if (expanded.elements == null)
+				return false;
+			for (uint index = 0; index < this.stringCharTotal; index++)
+				expanded[index] = this.stringChars[index];
+			within (this.allocator) delete this.stringChars;
+			this.stringChars = (escaped char[])expanded;
+		}
+		return true;
+	}
+
+	// Makes room for [bytes] more bytes of read-only data and one more entry.
+	bool reserveRodata(uint bytes)
+	{
+		if (!this.reserveRodataEntries(1))
+			return false;
+		if (this.rodataCount + bytes <= this.rodata.length)
+			return true;
+		uint capacity = growEmitterCapacity((uint)this.rodata.length, this.rodataCount + bytes);
+		if (capacity == 0)
+			return false;
+		byte[] expanded = within (this.allocator) new byte[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < this.rodataCount; index++)
+			expanded[index] = this.rodata[index];
+		within (this.allocator) delete this.rodata;
+		this.rodata = (escaped byte[])expanded;
+		return true;
 	}
 
 	public void beginModule(WirEmitOptions options)
@@ -272,6 +662,7 @@ public class WirEmitter
 		this.functionCount = 0;
 		this.localCount = 0;
 		this.callsiteCount = 0;
+		this.wideDescriptorCount = 0;
 		this.switchCount = 0;
 		this.nextSwitchId = 1;
 		this.importCount = 0;
@@ -286,7 +677,7 @@ public class WirEmitter
 
 	public WirStringId addString(const char[] value)
 	{
-		if (this.stringCount >= this.stringOffsets.length || this.stringCharTotal + value.length > this.stringChars.length)
+		if (!this.reserveStrings((uint)value.length))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirStringId)0;
@@ -304,7 +695,7 @@ public class WirEmitter
 
 	public WirTypeId addPrimitiveType(WirPrimitiveType kind)
 	{
-		if (this.typeCount >= this.types.length)
+		if (!this.reserveTypes(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirTypeId)0;
@@ -322,7 +713,7 @@ public class WirEmitter
 
 	public WirTypeId addPointerTypeInAddressSpace(WirTypeId targetType, WirAddressSpace addressSpace, WirPointerFlavor flavor)
 	{
-		if (this.typeCount >= this.types.length)
+		if (!this.reserveTypes(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirTypeId)0;
@@ -335,7 +726,7 @@ public class WirEmitter
 
 	public WirTypeId addArrayType(WirTypeId elementType, WirConstExprId count)
 	{
-		if (this.typeCount >= this.types.length)
+		if (!this.reserveTypes(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirTypeId)0;
@@ -348,7 +739,7 @@ public class WirEmitter
 
 	public WirTypeId beginStructType(WirStringId name)
 	{
-		if (this.typeCount >= this.types.length)
+		if (!this.reserveTypes(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirTypeId)0;
@@ -361,7 +752,7 @@ public class WirEmitter
 
 	public WirTypeId beginUnionType(WirStringId name)
 	{
-		if (this.typeCount >= this.types.length)
+		if (!this.reserveTypes(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirTypeId)0;
@@ -374,7 +765,7 @@ public class WirEmitter
 
 	public WirFieldId addField(WirTypeId ownerType, WirStringId name, WirTypeId fieldType)
 	{
-		if (this.fieldCount >= this.fields.length)
+		if (!this.reserveFields(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirFieldId)0;
@@ -382,11 +773,10 @@ public class WirEmitter
 		uint id = this.fieldCount + 1;
 		this.fields[this.fieldCount] = { (WirFieldId)id, ownerType, name, fieldType };
 		this.fieldCount++;
-		for (uint i = 0; i < this.typeCount; i++)
-		{
-			if (this.types[i].id.raw() == ownerType.raw())
-				this.types[i].fieldCount++;
-		}
+		// Type ids are one-based positions, so the owner is found directly.
+		uint ownerIndex = ownerType.raw();
+		if (ownerIndex != 0 && ownerIndex <= this.typeCount)
+			this.types[ownerIndex - 1].fieldCount++;
 		return (WirFieldId)id;
 	}
 
@@ -396,7 +786,7 @@ public class WirEmitter
 
 	public WirConstLiteralId addIntLiteral(WirTypeId type, long value)
 	{
-		if (this.literalCount >= this.literals.length)
+		if (!this.reserveLiterals(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirConstLiteralId)0;
@@ -409,7 +799,7 @@ public class WirEmitter
 
 	public WirConstExprId addLiteralExpr(WirConstLiteralId literal, WirTypeId type)
 	{
-		if (this.constExprCount >= this.constExprs.length)
+		if (!this.reserveConstExprs(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirConstExprId)0;
@@ -432,7 +822,7 @@ public class WirEmitter
 
 	public WirConstExprId addOffsetOf(WirFieldId field)
 	{
-		if (this.constExprCount >= this.constExprs.length)
+		if (!this.reserveConstExprs(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirConstExprId)0;
@@ -462,7 +852,7 @@ public class WirEmitter
 
 	public WirConstraintId addPositiveConstraint(WirConstExprId value)
 	{
-		if (this.constraintCount >= this.constraints.length)
+		if (!this.reserveConstraints(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirConstraintId)0;
@@ -475,7 +865,7 @@ public class WirEmitter
 
 	public WirGlobalId addGlobal(WirStringId name, WirTypeId type, WirConstExprId initializer)
 	{
-		if (this.globalCount >= this.globals.length)
+		if (!this.reserveGlobals(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirGlobalId)0;
@@ -489,8 +879,7 @@ public class WirEmitter
 	/// Adds named read-only bytes and returns their relocatable address ID.
 	public WirRodataId addRodata(WirStringId name, const byte[] bytes, uint alignment)
 	{
-		if (this.rodataEntryCount >= this.rodataEntries.length
-			|| this.rodataCount + bytes.length > this.rodata.length
+		if (!this.reserveRodata((uint)bytes.length)
 			|| alignment == 0)
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
@@ -514,7 +903,7 @@ public class WirEmitter
 
 	public WirFunctionId addFunctionPrototype(WirStringId name, WirTypeId returnType, byte parameterCount)
 	{
-		if (this.functionCount >= this.functions.length)
+		if (!this.reserveFunctions(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirFunctionId)0;
@@ -532,18 +921,18 @@ public class WirEmitter
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return;
 		}
-		for (uint i = 0; i < this.functionCount; i++)
+		// Function ids are one-based positions, so the function is found directly.
+		uint index = function.raw();
+		if (index != 0 && index <= this.functionCount)
 		{
-			if (this.functions[i].id.raw() == function.raw())
-			{
-				this.functions[i].returnType = returnType;
-				this.functions[i].parameterCount = (byte)parameterTypes.length;
-				this.functions[i].hasSignature = true;
-				this.functions[i].signatureFlags = flags;
-				for (nuint parameter = 0; parameter < parameterTypes.length; parameter++)
-					this.functions[i].parameterTypes[parameter] = parameterTypes[parameter];
-				return;
-			}
+			index--;
+			this.functions[index].returnType = returnType;
+			this.functions[index].parameterCount = (byte)parameterTypes.length;
+			this.functions[index].hasSignature = true;
+			this.functions[index].signatureFlags = flags;
+			for (nuint parameter = 0; parameter < parameterTypes.length; parameter++)
+				this.functions[index].parameterTypes[parameter] = parameterTypes[parameter];
+			return;
 		}
 		addEmitDiagnostic(this, SECTION_OUT_OF_RANGE);
 	}
@@ -552,31 +941,29 @@ public class WirEmitter
 	{
 		this.currentFunction = function;
 		this.currentFunctionIndex = -1;
-		for (uint i = 0; i < this.functionCount; i++)
+		uint position = function.raw();
+		if (position == 0 || position > this.functionCount)
+			return;
+		uint i = position - 1;
+		if (!this.reserveRegisterTypes((uint)registerCount))
 		{
-			if (this.functions[i].id.raw() == function.raw())
-			{
-				if (this.registerTypeCount + (uint)registerCount > this.registerTypes.length)
-				{
-					addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
-					return;
-				}
-				this.currentFunctionIndex = (int)i;
-				this.functions[i].codeFirst = this.codeCount;
-				this.functions[i].codeCount = 0;
-				this.functions[i].registerCount = registerCount;
-				this.functions[i].parameterCount = parameterCount;
-				this.functions[i].regTypeFirst = this.registerTypeCount;
-				for (byte reg = 0; reg < registerCount; reg++)
-					this.registerTypes[this.registerTypeCount + (uint)reg] = (WirTypeId)0;
-				this.registerTypeCount += (uint)registerCount;
-			}
+			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
+			return;
 		}
+		this.currentFunctionIndex = (int)i;
+		this.functions[i].codeFirst = this.codeCount;
+		this.functions[i].codeCount = 0;
+		this.functions[i].registerCount = registerCount;
+		this.functions[i].parameterCount = parameterCount;
+		this.functions[i].regTypeFirst = this.registerTypeCount;
+		for (byte reg = 0; reg < registerCount; reg++)
+			this.registerTypes[this.registerTypeCount + (uint)reg] = (WirTypeId)0;
+		this.registerTypeCount += (uint)registerCount;
 	}
 
 	public WirLocalObjectId addLocalObject(WirFunctionId function, WirTypeId type, uint flags)
 	{
-		if (this.localCount >= this.locals.length)
+		if (!this.reserveLocals(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirLocalObjectId)0;
@@ -589,16 +976,61 @@ public class WirEmitter
 
 	public WirCallsiteId addCallsite(WirFunctionId function, byte firstArgumentRegister, byte argumentCount, WirTypeId returnType)
 	{
-		if (this.callsiteCount >= this.callsites.length)
+		if (!this.reserveCallsites(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirCallsiteId)0;
 		}
 		uint id = this.callsiteCount + 1;
-		this.callsites[this.callsiteCount] = { (WirCallsiteId)id, function, firstArgumentRegister, argumentCount, returnType };
+		this.callsites[this.callsiteCount] = { (WirCallsiteId)id, function, firstArgumentRegister, argumentCount, returnType, (WirFunctionId)0, 0, 0 };
 		this.callsiteCount++;
 		return (WirCallsiteId)id;
 	}
+
+	/// Adds the descriptor of a wide direct call (`CALL.D.W`), which names its callee and result
+	/// register itself so the instruction needs only the 24-bit callsite number.
+	public WirCallsiteId addWideDirectCallsite(WirFunctionId function, WirFunctionId target, byte resultRegister, byte firstArgumentRegister, byte argumentCount, WirTypeId returnType)
+	{
+		WirCallsiteId id = this.addCallsite(function, firstArgumentRegister, argumentCount, returnType);
+		if (id.raw() != 0)
+		{
+			this.callsites[id.raw() - 1].target = target;
+			this.callsites[id.raw() - 1].resultRegister = resultRegister;
+		}
+		return id;
+	}
+
+	/// Adds the descriptor of a wide indirect call (`CALL.I.W`), which names the register that
+	/// holds the function pointer and the result register itself.
+	public WirCallsiteId addWideIndirectCallsite(WirFunctionId function, byte pointerRegister, byte resultRegister, byte firstArgumentRegister, byte argumentCount, WirTypeId returnType)
+	{
+		WirCallsiteId id = this.addCallsite(function, firstArgumentRegister, argumentCount, returnType);
+		if (id.raw() != 0)
+		{
+			this.callsites[id.raw() - 1].pointerRegister = pointerRegister;
+			this.callsites[id.raw() - 1].resultRegister = resultRegister;
+		}
+		return id;
+	}
+
+	/// Adds the descriptor of a wide field, bit-field or object-copy instruction: the compact opcode it
+	/// stands for, its register operands, and the 32-bit entity (a field or type) the compact form
+	/// could not name. The instruction carries only the returned 24-bit descriptor number.
+	public uint addWideDescriptor(WirFunctionId function, WirOpcode kind, byte a, byte b, byte c, uint entity)
+	{
+		if (!this.reserveWideDescriptors(1))
+		{
+			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
+			return 0;
+		}
+		uint id = this.wideDescriptorCount + 1;
+		this.wideDescriptors[this.wideDescriptorCount] = { id, function, (byte)kind, a, b, c, entity };
+		this.wideDescriptorCount++;
+		return id;
+	}
+
+	/// Returns how many callsites have been added; the next one is numbered one higher.
+	public uint callsiteTotal() => this.callsiteCount;
 
 	public WirSwitchId addSwitchCase(long value, int displacement)
 	{
@@ -616,7 +1048,7 @@ public class WirEmitter
 
 	public void addSwitchCaseFor(WirSwitchId id, long value, int displacement)
 	{
-		if (this.switchCount >= this.switches.length)
+		if (!this.reserveSwitches(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return;
@@ -641,7 +1073,7 @@ public class WirEmitter
 		WirStringId entryName, WirStringId callSpecName, WirFunctionId function,
 		WirCallingConvention callingConvention, uint flags)
 	{
-		if (this.importCount >= this.imports.length)
+		if (!this.reserveImports(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirImportId)0;
@@ -654,7 +1086,7 @@ public class WirEmitter
 
 	public WirImportId addWirModuleImport(WirStringId moduleName, WirStringId entryName, WirFunctionId function)
 	{
-		if (this.importCount >= this.imports.length)
+		if (!this.reserveImports(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirImportId)0;
@@ -667,7 +1099,7 @@ public class WirEmitter
 
 	public WirExportId addFunctionExport(WirStringId symbolName, WirFunctionId function)
 	{
-		if (this.exportCount >= this.exports.length)
+		if (!this.reserveExports(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return (WirExportId)0;
@@ -692,7 +1124,7 @@ public class WirEmitter
 
 	public void emit(WirInstruction instruction)
 	{
-		if (this.codeCount >= this.code.length)
+		if (!this.reserveCode(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return;
@@ -723,7 +1155,7 @@ public class WirEmitter
 
 	public void addDebugLine(WirFunctionId function, uint pc, WirSourceFileId file, uint line, uint column)
 	{
-		if (this.debugLineCount >= this.debugLines.length)
+		if (!this.reserveDebugLines(1))
 		{
 			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
 			return;
@@ -751,6 +1183,7 @@ public class WirEmitter
 		byte[] signatures = buildFunctionSignatures(this) finally delete;
 		byte[] locals = buildLocals(this) finally delete;
 		byte[] callsites = buildCallsites(this) finally delete;
+		byte[] wideDescriptors = buildWideDescriptors(this) finally delete;
 		byte[] switches = buildSwitches(this) finally delete;
 		byte[] imports = buildImports(this) finally delete;
 		byte[] exports = buildExports(this) finally delete;
@@ -777,9 +1210,12 @@ public class WirEmitter
 			{ EXPORTS, 0, exports, this.exportCount, WIR_EXPORT_RECORD_SIZE, WIR_RECORD_ALIGNMENT },
 			{ DEBUG_LINES, WIR_SECTION_FLAG_DEBUG, debugLines, this.debugLineCount, WIR_DEBUG_LINE_RECORD_SIZE, WIR_RECORD_ALIGNMENT },
 			{ CODE, 0, code, this.codeCount, WIR_INSTRUCTION_SIZE, WIR_INSTRUCTION_SIZE },
+			// Written only when a function needed a wide form, so ordinary modules keep their layout.
+			{ WIDE_DESCRIPTORS, 0, wideDescriptors, this.wideDescriptorCount, WIR_WIDE_DESCRIPTOR_RECORD_SIZE, WIR_RECORD_ALIGNMENT },
 		};
+		nuint sectionCount = this.wideDescriptorCount == 0 ? sections.length - 1 : sections.length;
 		WirWriter writer = default;
-		result.bytes = writer.write(sections);
+		result.bytes = writer.write(sections[0..sectionCount]);
 		if (this.options.validate)
 		{
 			WirVerifyResult verified = verifyWirImage(result.bytes);
@@ -796,7 +1232,7 @@ void addEmitDiagnostic(WirEmitter* emitter, WirDiagnosticCode code)
 
 WirConstExprId addUnaryConstExpr(WirEmitter* emitter, WirConstExprKind kind, WirTypeId type)
 {
-	if (emitter.constExprCount >= emitter.constExprs.length)
+	if (!emitter.reserveConstExprs(1))
 	{
 		addEmitDiagnostic(emitter, EMITTER_CAPACITY_EXCEEDED);
 		return (WirConstExprId)0;
@@ -809,7 +1245,7 @@ WirConstExprId addUnaryConstExpr(WirEmitter* emitter, WirConstExprKind kind, Wir
 
 WirConstExprId addBinaryConstExpr(WirEmitter* emitter, WirConstExprKind kind, WirConstExprId left, WirConstExprId right)
 {
-	if (emitter.constExprCount >= emitter.constExprs.length)
+	if (!emitter.reserveConstExprs(1))
 	{
 		addEmitDiagnostic(emitter, EMITTER_CAPACITY_EXCEEDED);
 		return (WirConstExprId)0;
@@ -1070,6 +1506,27 @@ byte[] buildCallsites(WirEmitter* emitter, within allocator)
 		writeEmitByte(bytes, &offset, emitter.callsites[i].argumentCount);
 		writeEmitU16(bytes, &offset, 0);
 		writeEmitU32(bytes, &offset, emitter.callsites[i].returnType.raw());
+		writeEmitU32(bytes, &offset, emitter.callsites[i].target.raw());
+		writeEmitByte(bytes, &offset, emitter.callsites[i].resultRegister);
+		writeEmitByte(bytes, &offset, emitter.callsites[i].pointerRegister);
+		writeEmitU16(bytes, &offset, 0);
+	}
+	return bytes;
+}
+
+byte[] buildWideDescriptors(WirEmitter* emitter, within allocator)
+{
+	byte[] bytes = newZeroedEmitBytes(emitter.wideDescriptorCount * WIR_WIDE_DESCRIPTOR_RECORD_SIZE);
+	nuint offset = 0;
+	for (uint i = 0; i < emitter.wideDescriptorCount; i++)
+	{
+		writeEmitU32(bytes, &offset, emitter.wideDescriptors[i].id);
+		writeEmitU32(bytes, &offset, emitter.wideDescriptors[i].function.raw());
+		writeEmitByte(bytes, &offset, emitter.wideDescriptors[i].kind);
+		writeEmitByte(bytes, &offset, emitter.wideDescriptors[i].a);
+		writeEmitByte(bytes, &offset, emitter.wideDescriptors[i].b);
+		writeEmitByte(bytes, &offset, emitter.wideDescriptors[i].c);
+		writeEmitU32(bytes, &offset, emitter.wideDescriptors[i].entity);
 	}
 	return bytes;
 }
