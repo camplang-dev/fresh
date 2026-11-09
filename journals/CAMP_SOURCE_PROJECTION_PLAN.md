@@ -1269,16 +1269,15 @@ Notes on the section 14 rulings of 2026-11-08:
   question of the rule. Until it is ruled, a golden of this plan keeps `requires` off `export` (Phase 5a used `public`).
 - **X4 correction.** The repro written for X4 (`export inline const char[] TITLE`) is not valid Camp. The valid
   spelling of the same gap is `export inline string TITLE = "camp";`, which beta accepts, and the projection omits
-  the constant and counts one unspelled fact. The owner answered X4 with a different defect, X14, so X4 itself is
-  not ticketed.
-- **X14 (not filed; the owner asked to confirm first).** Inline constants may only be scalar, enum, newtype,
+  the constant and counts one unspelled fact. Owner ruling 2026-11-08: X4 (corrected) is ticket `0f2b`.
+- **X14 (ticket `d5d9`, filed 2026-11-08 after the owner confirmed).** Inline constants may only be scalar, enum, newtype,
   pointer-null, `fn`-null or string-like. Beta accepts an `inline` constant of an array, optional or `delegate`
   type with no diagnostic, at namespace scope and as a member (`inline int[] A = default;`, `inline int? O = 3;`,
   `inline delegate int(int) D = null;`). The bootstrap rejects each with `Inline constant type 'T' is not supported.
   Inline constants may only use scalar, enum, scalar/pointer newtype, pointer-null, fn-null, or string-like types.`
   Language chapter 11 says the same in prose. A fix belongs in golden `03-3-02-inlineConstantRejections`.
-- **X11 (explained to the owner 2026-11-08, not ruled).** `hashRelationshipRows` in `camp_metadata_conformance.camp`
+- **X11 (ticket `5879`; the owner ruled 2026-11-08 that it is a changed condition).** `hashRelationshipRows` in `camp_metadata_conformance.camp`
   hashes a relationship's kind, visibility and flags and its type and target, but not its `availability` column. The
   condition of an alias choice (`configured(FACT): nuint`) can change, or the printer can misspell it, and neither
-  `api compare` nor `api` self-check 3 reports it. The fix is one hashed `conditionFingerprint`; the open question
-  is whether `api compare` should report it as `CHANGED_CONDITION`.
+  `api compare` nor `api` self-check 3 reports it. The fix is one hashed `conditionFingerprint`, reported as
+  `CHANGED_CONDITION`.
