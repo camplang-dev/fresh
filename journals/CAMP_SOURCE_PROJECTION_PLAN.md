@@ -1380,7 +1380,7 @@ The other deferred entries are static fields and globals (value goldens), residu
 
 `tools/validate.sh` passes (plan, structure, seeded world and the new lint: 94 entries, 6 deferred, 7 `api`
 goldens). Group 24 passes on macOS (19 passed, 26 skipped) after the Covers line edit. Windows, Linux and the
-full golden suite were not run.
+full golden suite were not run. Committed locally as `48d6a702`; nothing is pushed.
 
 ## 14. Beta defects outside this plan
 
