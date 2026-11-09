@@ -1,13 +1,13 @@
 # `void[]`: an opaque array
 
-Status: bootstrap done (BUG-544, `dev/` commit `2abba938`); beta and the projection done 2026-11-09 (Phase 6c of `CAMP_SOURCE_PROJECTION_PLAN.md`). Goldens await IDs; gaps X16 to X18 are recorded in that plan.
+Status: bootstrap done (BUG-544, `dev/` commit `2abba938`); beta and the projection done 2026-11-09 (Phase 6c of `CAMP_SOURCE_PROJECTION_PLAN.md`). Goldens 04-1-44 and 04-1-45 added 2026-11-09. `void[]` as a generic argument is valid (owner ruling 2026-11-09); beta accepts it, the bootstrap rejects it until BUG-546 is fixed (tix 88f7 adds the golden). X16 is tix c0a0.
 Origin: Source projection G45 (`CAMP_SOURCE_PROJECTION_PLAN.md`). A hidden `void<V>[]` has no source spelling.
 Removal trigger: fold into semantics 02 and 11 and the language document, then delete this file.
 
 ## Semantics
 
 `void[]` is a pointer and an element count, with an unknown element size. It is valid wherever `T[]` is: parameter
-(`in` too), result, field, local, optional, `const`. It is not a generic argument (`void` is not one today).
+(`in` too), result, field, local, optional, `const`. It is a valid generic argument, stored erased as `void<void[]>` like any array (the plain `void` is not one). The bootstrap rejects it until BUG-546.
 
 - **Allowed:** pass, return, store, `.length`, `.elements`, array equality `a == b`, and conversions below. (`T[] == null` is
   not valid for any array and is unchanged.)
@@ -30,7 +30,7 @@ Removal trigger: fold into semantics 02 and 11 and the language document, then d
 | `v[0]`, `&v[1]`, `v[1..2]`, `new void[4]` | **accepted; `build` exits 0** (should be errors) | rejected with the type |
 | `int[]` or `void<int>[]` to `void[]` | error: cannot convert | rejected with the type |
 | `(int[])v`, `(void<int>[])v` | error: array casts cannot change element type | rejected with the type |
-| `void[]` as a generic argument | error: no-value `void` | rejected with the type |
+| `void[]` as a generic argument | error: no-value `void` (BUG-544 era); now "Opaque void[] is not a generic type argument", to be removed by BUG-546 | rejected with the type (accepted since 2026-11-09) |
 
 The bootstrap's accepted element operations lower to byte-stride C (`&v[1]`, `sizeof(void) * 4`), `foreach` lowers to an
 `int x = <void>` that only the C compiler rejects, and optional forwarding (`&o.value[0]`, `o[0];`) is accepted too.

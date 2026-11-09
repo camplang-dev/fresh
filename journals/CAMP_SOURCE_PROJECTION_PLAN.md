@@ -1439,17 +1439,18 @@ the oracle. The design and probes are in `VOID_ARRAY_PLAN.md`.
 
 | ID | Finding | Result |
 |---|---|---|
-| G47 | `const void*` as a parameter is rejected by beta (signature diagnostic `INVALID_PARAMETER`), though the bootstrap accepts it and a `const void*` local works. | Not fixed; see X16. `const void[]` is supported through its own rule (P6-8). |
-| G48 | Beta accepts `void[]` as an explicit or inferred generic argument (`takes<void[]>(&view)`); the bootstrap rejects it ("Opaque void[] is not a generic type argument"). | Not fixed; see X17. |
-| G49 | Dropping `const` in a `void[]` cast reports `SEMANTIC_CAST_REQUIRES_RECONSTRUCTION`, whose text describes reshaping a multi-component value, not the `const` that was dropped. | Left as is; see X18. |
+| G47 | `const void*` as a parameter is rejected by beta (signature diagnostic `INVALID_PARAMETER`), though the bootstrap accepts it and a `const void*` local works. | Not fixed; ticket c0a0 (X16). `const void[]` is supported through its own rule (P6-8). |
+| G48 | Beta accepts `void[]` as an explicit or inferred generic argument (`takes<void[]>(&view)`); the bootstrap rejects it ("Opaque void[] is not a generic type argument"). | Fixed in beta 2026-11-09: owner ruled `void[]` a valid generic argument, so the beta rejection was removed. Bootstrap BUG-546 (`dev/` `ad3dd0c1`) and tix 88f7 (the golden) follow. |
+| G49 | Dropping `const` in a `void[]` cast reports `SEMANTIC_CAST_REQUIRES_RECONSTRUCTION`, whose text describes reshaping a multi-component value, not the `const` that was dropped. | Fixed 2026-11-09: `SEMANTIC_OPAQUE_ARRAY_QUALIFIER` ("A conversion of a void[] cannot remove const or volatile from its element view."), reported by golden 04-1-45. |
 
 #### Tests
 
-Candidate goldens (output and errors) pass on both compilers, with the same output as the bootstrap and the same
-set of rejections; they await IDs (`beta/tmp/p200/ready/`). Golden 24-3-13 gained `many(void<Local>[])` and
+Goldens 04-1-44-opaqueVoidArray (output; the bootstrap prints the same 16 values) and
+04-1-45-opaqueVoidArrayRejected (errors; the bootstrap rejects the same lines) were approved and added 2026-11-09.
+The error golden reports `SEMANTIC_OPAQUE_ARRAY_QUALIFIER` for the two casts that drop `const`. Golden 24-3-13 gained `many(void<Local>[])` and
 `some(void<Shown>[])` and passes all three self-checks (`void[]` re-analyzes). Checks on macOS:
 camp-metadata 31/31, camp-service 68/68, camp-cli 33/33, camp-packages 6/6, groups 03 (49), 22 (49), 24 (21 passed,
-26 skipped), 10 (50), 11 (20), 13 (60), 23 (43), 01 (46) and 04 (59) with no failures. Windows, Linux and the full
+26 skipped), 10 (50), 11 (20), 13 (60), 23 (43), 01 (46) and 04 (61) with no failures. Windows, Linux and the full
 suite were not run.
 
 ## 14. Beta defects outside this plan
@@ -1473,9 +1474,9 @@ owner can rule on a `tix` ticket for each. Each has a repro. Existing tickets ar
 | X12 | The text of an attribute argument is capped at 96 characters, and a longer one fails binding with a resource-limit error. | `@summary("` followed by 100 characters and `")` on a declaration. | A documentation attribute written directly cannot hold a long summary; doc comments have no such cap. | Ticket: lift the cap (a text pool, as documentation uses), or translate direct documentation attributes (5b). **Ruled 2026-11-08: ticket `366c`.** |
 | X13 | An `export` declaration with a `requires` condition (own, group or file-wide) fails project analysis with the bare `SEMANTIC_INVALID`, at the declaration name; `public` in its place and `export` without `requires` pass. | `requires (TEST_TRUE)` newline `export int gated(int value) { return value; }` in an `api` golden. | Cause: the service does not map `INVALID_CONDITIONAL_EXPORT`. Beta also rejects a requirement the build defines as true; the bootstrap accepts it. | **Ruled 2026-11-08: diagnose, then ticket; ticket `7770`.** |
 | X15 | (Fixed 2026-11-08, P5-13.) A standalone `@category` (the file default) was not validated: no argument, a non-string argument, two arguments, a second default in a file and a default written after a declaration were all accepted. | `@category;` newline `export int main() { return 0; }`, `campc analyze`. | A malformed default was ignored silently. | Done: three diagnostics, cases added to golden 24-3-11. |
-| X16 | `const void*` written as a parameter type is rejected: the qualifier cannot sit on `void` in a signature, though a `const void*` local analyzes. | `void f(const void* p) { }` gives `signature diagnostic 2`; `void f(int x) { const void* p = null; }` is accepted; the bootstrap accepts both. | A native-style read-only raw pointer parameter cannot be written. | Ticket: bind a pointer to `void` with the qualifier on the pointer, as locals do. |
-| X17 | `void[]` is accepted as a generic argument. | `void takes<T>(T* value, sizeof(T)) { }` then `void f(void[] v) { takes<void[]>(&v); }`; the bootstrap reports "Opaque void[] is not a generic type argument". | The plan (VOID_ARRAY_PLAN) says it is not one; beta silently erases it as `void<void[]>`. | Ticket: reject it where explicit and inferred arguments are checked. |
-| X18 | A cast that drops `const` from a `void[]` (or reshapes any array) reports the generic "A cast cannot change the shape of a multi-component value" message. | `const void[] c = ints; int[] t = (int[])c;` | The message does not mention `const` or the `void[]` exception. | Low: refine the message. |
+| X16 | `const void*` written as a parameter type is rejected: the qualifier cannot sit on `void` in a signature, though a `const void*` local analyzes. | `void f(const void* p) { }` gives `signature diagnostic 2`; `void f(int x) { const void* p = null; }` is accepted; the bootstrap accepts both. | A native-style read-only raw pointer parameter cannot be written. | Ticket c0a0: bind a pointer to `void` with the qualifier on the pointer, as locals do. |
+| X17 | `void[]` is accepted as a generic argument. | `void takes<T>(T* value, sizeof(T)) { }` then `void f(void[] v) { takes<void[]>(&v); }`; the bootstrap reports "Opaque void[] is not a generic type argument". | The plan (VOID_ARRAY_PLAN) says it is not one; beta silently erases it as `void<void[]>`. | Resolved: owner ruled it valid (2026-11-09). Beta accepts it; bootstrap BUG-546 and tix 88f7 remain. |
+| X18 | A cast that drops `const` from a `void[]` (or reshapes any array) reports the generic "A cast cannot change the shape of a multi-component value" message. | `const void[] c = ints; int[] t = (int[])c;` | The message does not mention `const` or the `void[]` exception. | Fixed: `SEMANTIC_OPAQUE_ARRAY_QUALIFIER` for a cast between `void[]` and a typed array that drops `const`; a typed-array reshape keeps the generic message. |
 
 Notes on the section 14 rulings of 2026-11-08:
 
