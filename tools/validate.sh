@@ -4,4 +4,5 @@ repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 "$repo_root/tools/validate-plan.sh"
 "$repo_root/tools/validate-structure.sh"
 "$repo_root/tools/validate-seeded-world.sh"
+"$repo_root/tools/validate-projection-coverage.sh"
 printf '{"result":"passed","role":"validate"}\n'

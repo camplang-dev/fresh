@@ -32,6 +32,14 @@ expected file is read: the projected text analyzes in place of the module's sour
 to itself (idempotence), and `api compare` of the original with the re-analyzed module finds no difference
 in a printed declaration (conformance). `api` goldens have no bootstrap oracle.
 
+Every `api` golden also has a `// Covers:` line. `tools/validate-projection-coverage.sh` (part of
+`tools/validate.sh`) joins those lines and fails when an entry of
+`projects/camp-compiler/modules/camp-metadata/projection-coverage.txt` (every declaration kind, modifier,
+parameter mode, type form, attribute and value kind the printer can write) appears in none of them. An entry
+that no approved golden covers yet carries a deferred reason, which the script prints, and the script fails
+once such an entry becomes covered. When the printer learns a new form, add its entry and a golden that
+covers it.
+
 Language goldens do not select targets or use Waystone facts as stand-ins for
 Camp configuration. Use one project root with, for example,
 `-d DECLARED_TRUE=true` and `-d DECLARED_FALSE=false` when a fixture needs

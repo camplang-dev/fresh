@@ -48,6 +48,8 @@ written as an `attribute` row.
 `compareCampMetadataApis` takes a policy with `sourceProjection` and `sourceLevel`: it then compares only
 the declarations the projection prints, which is how an image is checked against the image of its own
 projection (the printer records the rows it prints for this). Its fingerprints hold no row identifiers.
+`projection-coverage.txt` lists every form the printer can write; `tools/validate-projection-coverage.sh`
+checks each against the `// Covers:` lines of the `api` goldens (see the camp-testsuite README).
 
 Receiver extensions and owner-qualified static extensions retain their lexical
 declaration ownership while recording the addressed receiver or static-owner

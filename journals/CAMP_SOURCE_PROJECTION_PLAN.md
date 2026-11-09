@@ -1330,6 +1330,58 @@ The owner authorized 5c and golden 24-3-10 on 2026-11-08, after fixing X15 (P5-1
 Golden 24-3-10 (`output`, six warnings) is new. See the Phase 5b test list for the suites run; they pass on macOS.
 Windows, Linux and the full golden suite were not run. Committed locally as `485bf427`; nothing is pushed.
 
+### Phase 6 — coverage lint and documentation sync (2026-11-08)
+
+#### Decisions
+
+- **P6-1: the list is `camp-metadata/projection-coverage.txt`**, beside the printer, one entry per line:
+  `id | pattern | what it is | deferred reason`. The pattern is a case-insensitive extended regular expression
+  matched against the joined `// Covers:` lines of every golden whose first line is `//!expected api` (with or
+  without a level). The 94 entries are grouped as declaration kinds, requirements, visibility, modifiers,
+  parameter modes and slots, type forms, attributes, values and documentation.
+- **P6-2: `tools/validate-projection-coverage.sh`**, run by `tools/validate.sh`. It fails for an entry that no
+  golden covers, for an `api` golden without a `Covers:` line, and for a malformed entry. An entry with a
+  deferred reason is printed and does not fail; the script fails once a deferred entry becomes covered, so a
+  reason cannot go stale. Bash 3.2 compatible.
+- **P6-3: the match is on prose.** A Covers line is free text, so a pattern can match by accident or miss a
+  rewording. The lint finds a whole concern that no golden mentions; it does not prove the golden's source
+  shows it. Authors keep the Covers line honest.
+
+#### Findings
+
+The first run found three misses, of which two were wording. Six entries are deferred, each with its reason.
+
+| ID | Finding | Result |
+|---|---|---|
+| G40 | 24-3-06 uses `@symbol` and `@tag` but its Covers line did not say so. | Covers line and checklist row now say it. |
+| G41 | No `api` golden has a `namespace` statement or block, though the printer writes both. A probe prints `namespace Probe;` with `namespace Inner { ... }` for `Probe::Inner`. | Deferred: needs an owner-approved golden ID. |
+| G42 | No `api` golden shows a hidden `V` of `void<V>` or `C<V>` printed as `void*` or `C` (the 7.1 rule). | Deferred: needs an approved ID. |
+
+The other deferred entries are static fields and globals (value goldens), residual values, `export` projections
+(tix `72ed`).
+
+#### Documentation sync
+
+- The checklist rows for 24-3-01 through 24-3-11 match the goldens (24-3-06 gained the attributes).
+- The camp-testsuite README and the camp-metadata README describe the list and the script.
+- `camp-metadata-v1.md` was synced in 5a to 5c. The bootstrap semantics document (11) and the language document
+  (19) already state the file-default and warning rules, so they needed no change. The file-default rule of
+  P5-13 is written there as "exactly one string literal argument" and "at most one"; the placement rule is only
+  implied by "must appear before aliases and ordinary declarations".
+
+#### Not done
+
+- Goldens for G41, G42, static fields, globals and residual values wait for approved IDs (G41, G42) or for
+  the open Phase 4 decisions.
+- The plan itself stays until those close: its removal trigger (fold the decisions into the canonical plans,
+  the semantics documents and the golden standard) has not been carried out; it needs the owner's call.
+
+#### Tests
+
+`tools/validate.sh` passes (plan, structure, seeded world and the new lint: 94 entries, 6 deferred, 7 `api`
+goldens). Group 24 passes on macOS (19 passed, 26 skipped) after the Covers line edit. Windows, Linux and the
+full golden suite were not run.
+
 ## 14. Beta defects outside this plan
 
 Defects and gaps this work found that the phases do not fix and no existing ticket covers, kept so the
