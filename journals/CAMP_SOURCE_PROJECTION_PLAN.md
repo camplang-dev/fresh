@@ -1354,11 +1354,11 @@ The first run found three misses, of which two were wording. Six entries are def
 | ID | Finding | Result |
 |---|---|---|
 | G40 | 24-3-06 uses `@symbol` and `@tag` but its Covers line did not say so. | Covers line and checklist row now say it. |
-| G41 | No `api` golden has a `namespace` statement or block, though the printer writes both. A probe prints `namespace Probe;` with `namespace Inner { ... }` for `Probe::Inner`. | Deferred: needs an owner-approved golden ID. |
-| G42 | No `api` golden shows a hidden `V` of `void<V>` or `C<V>` printed as `void*` or `C` (the 7.1 rule). | Deferred: needs an approved ID. |
+| G41 | No `api` golden has a `namespace` statement or block, though the printer writes both. | Closed in Phase 6b: golden 24-3-12, and it found G43. |
+| G42 | No `api` golden shows a hidden `V` of `void<V>` or `C<V>` printed as `void*` or `C` (the 7.1 rule). | Closed in Phase 6b: golden 24-3-13; the printer did not apply the rule at all (G44). |
 
 The other deferred entries are static fields and globals (value goldens), residual values, `export` projections
-(tix `72ed`).
+(tix `72ed`). Phase 6b below closed G41 and G42.
 
 #### Documentation sync
 
@@ -1371,8 +1371,7 @@ The other deferred entries are static fields and globals (value goldens), residu
 
 #### Not done
 
-- Goldens for G41, G42, static fields, globals and residual values wait for approved IDs (G41, G42) or for
-  the open Phase 4 decisions.
+- Goldens for static fields, globals and residual values wait for the open Phase 4 decisions.
 - The plan itself stays until those close: its removal trigger (fold the decisions into the canonical plans,
   the semantics documents and the golden standard) has not been carried out; it needs the owner's call.
 
@@ -1381,6 +1380,42 @@ The other deferred entries are static fields and globals (value goldens), residu
 `tools/validate.sh` passes (plan, structure, seeded world and the new lint: 94 entries, 6 deferred, 7 `api`
 goldens). Group 24 passes on macOS (19 passed, 26 skipped) after the Covers line edit. Windows, Linux and the
 full golden suite were not run. Committed locally as `48d6a702`; nothing is pushed.
+
+### Phase 6b — namespace and hidden-annotation goldens (2026-11-08)
+
+The owner approved a golden for each deferred coverage entry on 2026-11-08: 24-3-12 (namespaces) and 24-3-13
+(hidden annotations). Both are `api` goldens, and each found a printer defect that the golden's self-checks
+reported before the expected file was read.
+
+#### Decisions
+
+- **P6-4: a namespace block is always printed under its full name, and blocks never nest.** The language rejects
+  a block inside a block, and a block name after `namespace X;` is absolute. A namespace prints its own members in
+  one block, then each namespace inside it as another block (`namespace Shop::Deep::Down`). A namespace with only
+  namespaces inside it has no block of its own. A declaration name qualified by an owner namespace also prints the
+  owner's full path.
+- **P6-5: the 7.1 hidden-annotation rule is applied by the printer.** `void<V>` prints as `void` and `C<V>` as the
+  plain carrier `C` when `V` is declared in this module with a visibility below the level (`public` or
+  unmodified at `export`, unmodified at `public`). A type from elsewhere counts as visible. Related and component
+  types are tested the same way, as `projectCampMetadataType` does for a view.
+- **P6-6: the conformance hash projects the same way.** With a source projection, `typeStructureHash` takes the
+  level; a hidden `void<V>` hashes as `void`, a hidden `C<V>` as the primitive `C`, and `void`, primitives and
+  structural names are compared by structure, so a module and its own projection compare equal.
+
+#### Findings
+
+| ID | Finding | Result |
+|---|---|---|
+| G43 | The printer nested namespace blocks, and named a block relative to the file namespace. Neither analyzes: "A namespace block cannot be nested inside another namespace block", and `namespace Inner` after `namespace Shop;` is the global `Inner`. | Fixed (P6-4). |
+| G44 | The printer ignored the visibility of `V` in `void<V>` and `C<V>`, so a hidden annotation leaked its name. | Fixed (P6-5). |
+| G45 | `void<V>[]` with a hidden `V` has no source spelling: `void[]` is not a type. | The printer marks it as an unspelled fact (`/*type*/`, counted). A ruling is needed on how a consumer should see it; no golden covers it. |
+| G46 | Hidden annotations in the types of fields, values and relationships are not projected by the conformance hash (only signature and parameter types are). | No golden shows it. Thread the level through when one does. |
+
+#### Tests
+
+Goldens 24-3-12 and 24-3-13 are new and pass. After the change: camp-metadata 31/31, camp-service 68/68, camp-cli 33/33,
+camp-packages 6/6, groups 03 (49 passed), 22 (49 passed) and 24 (21 passed, 26 skipped) on macOS. The coverage
+lint passes with four deferred entries. Windows, Linux and the full golden suite were not run.
 
 ## 14. Beta defects outside this plan
 
