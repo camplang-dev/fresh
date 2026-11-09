@@ -385,6 +385,15 @@ it), else the default of the declaring file. The default of a file is a standalo
 after the prelude. A nested declaration (a member, field, enum value or parameter) never inherits; one that
 states a category keeps its row. The members of a `static class` are nested.
 
+The file default is validated: a `@category` that is not written with exactly one string literal argument is
+`SEMANTIC_FILE_DEFAULT_ARGUMENT`, a second one is `SEMANTIC_FILE_DEFAULT_DUPLICATE`, and file metadata written after
+the first declaration is `SEMANTIC_FILE_DEFAULT_PLACEMENT`; all three are errors.
+
+Two placements are warnings and leave the rows as written: an `@overload` on more than one declaration of an
+overload group warns at each of them (`SEMANTIC_DUPLICATE_OVERLOAD_DOC`), and an `@category` on a declaration that
+is not top-level, including a parameter, warns at the comment or attribute (`SEMANTIC_CATEGORY_NOT_TOP_LEVEL`).
+Both spellings are checked.
+
 A class declaration records `SEALED`, `ABSTRACT`, `VIRTUAL`, `SHADOW` and `EXTERN` as written. `STATIC` on a
 class declaration marks a `static class` container, which is not a type. The callable flag `CLASS_ITERATOR`
 (65536) marks a `class iter` factory; a `struct iter` factory has `ITERATOR` alone.

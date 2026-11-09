@@ -1190,7 +1190,7 @@ category rules (24-3-09) and 5c the overload and category warnings (24-3-10). No
 - Direct documentation attributes are not translated (done in 5b); a direct attribute's text is capped at 96
   characters (section 14, X12).
 - A fence that follows prose on the same line of text (`Example: ```camp`) does not round-trip; no golden has one.
-- Phases 5b (done) and 5c.
+- Phases 5b and 5c are done below.
 
 Committed locally as `b48fb19e`; nothing is pushed.
 
@@ -1200,7 +1200,7 @@ Golden 24-3-08 (`api`, three self-checks, documentation compared). `camp-metadat
 `camp-packages`, `camp-semantics` and `camp-symbols` suites and goldens groups 03, 15, 16, 22, 23 and 24 pass on macOS.
 Windows, Linux and the full golden suite were not run.
 
-#### Phase 5b and 5c design (shown to the owner 2026-11-08; 5b approved and done, 5c not yet authorized)
+#### Phase 5b and 5c design (shown to the owner 2026-11-08; 5b and 5c done)
 
 **5b, golden 24-3-09 (category).**
 
@@ -1241,7 +1241,7 @@ Windows, Linux and the full golden suite were not run.
 ### Phase 5b — category rules and direct documentation attributes (2026-11-08)
 
 The owner approved the 5b design and new value `api` golden IDs on 2026-11-08. 5b is done; 5c (the warnings of
-24-3-10) is designed and has not been authorized.
+24-3-10) is done after it.
 
 #### Decisions
 
@@ -1288,7 +1288,6 @@ The owner approved the 5b design and new value `api` golden IDs on 2026-11-08. 5
 
 - A documentation attribute on a parameter stays an attribute.
 - The 96 character cap on an attribute argument (X12, ticket `366c`) still applies to a direct documentation attribute.
-- The 5c warnings.
 - A `@category` on a nested declaration is kept as written and prints; 5c warns about it.
 
 #### Tests
@@ -1296,6 +1295,40 @@ The owner approved the 5b design and new value `api` golden IDs on 2026-11-08. 5
 Golden 24-3-09 (`api`, three self-checks) is new; 24-3-06 was edited (P5-11). `camp-metadata`, `camp-service`, `camp-cli`,
 `camp-packages`, `camp-semantics` and `camp-symbols` suites and goldens groups 01, 03, 15, 16, 22, 23 and 24 pass on macOS.
 Windows, Linux and the full golden suite were not run. Committed locally as `deaf9af3`; nothing is pushed.
+
+### Phase 5c — overload and category warnings (2026-11-08)
+
+The owner authorized 5c and golden 24-3-10 on 2026-11-08, after fixing X15 (P5-13).
+
+#### Decisions
+
+- **P5-14: a warning channel in the signature set.** `SemanticSignatureSet` keeps a second, growable list of
+  warnings (`appendWarning`, `getWarningCount`, `getWarning`). A warning is never in the failure list, so no
+  `getDiagnosticCount() == 0` test that decides success sees it, and binding still succeeds. The service reports
+  them right after signature binding, before any failure is mapped, with `severity: WARNING`, so an erroring
+  compilation lists them too. Two codes: `DUPLICATE_OVERLOAD_DOC` and `CATEGORY_NOT_TOP_LEVEL`.
+- **P5-15: what warns, as in the bootstrap.** Every `OVERLOAD` row (comment or attribute) whose callable shares an
+  owner and name with another callable that also has one warns, each at its own comment or attribute; an
+  out-of-scope static member groups with the others of the same extended type only. Every own `CATEGORY` row on a
+  declaration that is not top-level warns, as does a `@category` attribute on a parameter (which stays an
+  attribute). The effective rows of 5b are top-level, so they never warn. The rows are kept as written.
+- **P5-16: 24-3-10 is an `output` golden**, as the other W goldens are: the warnings precede the `OUTPUT` line.
+
+#### Findings
+
+| ID | Finding | Result |
+|---|---|---|
+| G38 | The bootstrap places the warning for a `@category` comment on a member at the declaration, and for an attribute at the attribute. Beta places both at the comment or attribute. | Ranges differ; the set of warnings is identical (six in 24-3-10). |
+| G39 | The bootstrap's `public` field rule rejects an `export struct` with a field, so the golden uses a file-private struct. | None needed. |
+
+#### Not done
+
+- A doc comment child line (`- name:`) that carries `@category` or `@overload` is not checked.
+
+#### Tests
+
+Golden 24-3-10 (`output`, six warnings) is new. See the Phase 5b test list for the suites run; they pass on macOS.
+Windows, Linux and the full golden suite were not run.
 
 ## 14. Beta defects outside this plan
 
