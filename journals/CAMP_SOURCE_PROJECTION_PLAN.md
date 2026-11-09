@@ -1262,9 +1262,16 @@ The owner approved the 5b design and new value `api` golden IDs on 2026-11-08. 5
   and carries no flag.
 - **P5-10: the file default is read from the syntax.** The node `FILE_METADATA_ATTRIBUTE` holds a standalone
   `@category("name");`; the first one with a string argument is the file's default. An attribute with no string
-  argument is not a default. Nothing else in the file default is validated (see X15).
+  argument is not a default. The file default is validated (P5-13).
 - **P5-11: a plain attribute in a test must not be a documentation name.** `24-3-06` and three unit tests used
   `@category` as an example of an attribute that must survive; they now use `@tag` (same purpose).
+- **P5-13: the file default is validated (X15, owner-approved 2026-11-08).** Three retained errors, like the doc
+  errors: `SEMANTIC_FILE_DEFAULT_ARGUMENT` (the attribute is not written `@category("name")` with exactly one string
+  literal), `SEMANTIC_FILE_DEFAULT_DUPLICATE` (every `@category` after the first) and `SEMANTIC_FILE_DEFAULT_PLACEMENT`
+  (file metadata after the first declaration; imports, exports, namespace statements and the file-wide
+  `requires (...);` do not count). They are reported by the file default reader at the attribute and do not block
+  the later validations. The bootstrap reports the first two as written here; for the third it stops at a parse
+  error. The cases are in golden 24-3-11 (the owner's ruling covered the fix, so no new golden ID was taken).
 - **P5-12: the printer writes the owner of an out-of-scope static member.** Found while writing 24-3-09: a static
   callable with an `EXTENSION_TARGET` relationship and no owner declaration printed as `static int unit();`, which
   does not re-analyze to the same callable. It now prints `static int Gadget.unit();`.
@@ -1273,7 +1280,7 @@ The owner approved the 5b design and new value `api` golden IDs on 2026-11-08. 5
 
 | ID | Finding | Result |
 |---|---|---|
-| G35 | The bootstrap reports three errors for a file default: `File metadata attribute @category requires one string argument.` (no argument, two arguments or a non-string), `File already has a default category.` (a second one) and `File metadata attributes must appear before declarations.` Beta reports none of them. | Section 14, X15. The binder ignores a default it cannot read. |
+| G35 | The bootstrap reports three errors for a file default: `File metadata attribute @category requires one string argument.` (no argument, two arguments or a non-string), `File already has a default category.` (a second one) and `File metadata attributes must appear before declarations.` Beta reports none of them. | Fixed after 5b (P5-13, X15). |
 | G36 | The bootstrap's category rule is: the declaration's own `@category`, else (for `this` extensions and out-of-scope static members) the extended type's own, else the extended type's file default, else the declaring file's default. It writes it for top-level definitions only. | P5-9 follows it, except that the extended type's file default comes before the declaring file's, as the bootstrap does. |
 | G37 | The standard library uses a file default in 23 files, so every top-level `Std` declaration of those files now carries a `CATEGORY` row. | None needed: rows for symbols outside the projected image are not emitted. |
 
@@ -1281,7 +1288,7 @@ The owner approved the 5b design and new value `api` golden IDs on 2026-11-08. 5
 
 - A documentation attribute on a parameter stays an attribute.
 - The 96 character cap on an attribute argument (X12, ticket `366c`) still applies to a direct documentation attribute.
-- The three file-default errors (X15) and the 5c warnings.
+- The 5c warnings.
 - A `@category` on a nested declaration is kept as written and prints; 5c warns about it.
 
 #### Tests
@@ -1310,7 +1317,7 @@ owner can rule on a `tix` ticket for each. Each has a repro. Existing tickets ar
 | X11 | Conformance (`compareCampMetadataApis`) does not compare the availability of a relationship. | Change the condition of an alias choice. | A changed alias requirement is not reported. | Decide whether `api compare` should report it. |
 | X12 | The text of an attribute argument is capped at 96 characters, and a longer one fails binding with a resource-limit error. | `@summary("` followed by 100 characters and `")` on a declaration. | A documentation attribute written directly cannot hold a long summary; doc comments have no such cap. | Ticket: lift the cap (a text pool, as documentation uses), or translate direct documentation attributes (5b). **Ruled 2026-11-08: ticket `366c`.** |
 | X13 | An `export` declaration with a `requires` condition (own, group or file-wide) fails project analysis with the bare `SEMANTIC_INVALID`, at the declaration name; `public` in its place and `export` without `requires` pass. | `requires (TEST_TRUE)` newline `export int gated(int value) { return value; }` in an `api` golden. | Cause: the service does not map `INVALID_CONDITIONAL_EXPORT`. Beta also rejects a requirement the build defines as true; the bootstrap accepts it. | **Ruled 2026-11-08: diagnose, then ticket; ticket `7770`.** |
-| X15 | A standalone `@category` (the file default) is not validated: no argument, a non-string argument, two arguments, a second default in a file and a default written after a declaration are all accepted. The bootstrap reports each (G35). | `@category;` newline `export int main() { return 0; }`, `campc analyze`. | A malformed default is ignored silently, so a typo changes the category of the whole file. | Ticket: three diagnostics and an `E` golden (needs a new ID). |
+| X15 | (Fixed 2026-11-08, P5-13.) A standalone `@category` (the file default) was not validated: no argument, a non-string argument, two arguments, a second default in a file and a default written after a declaration were all accepted. | `@category;` newline `export int main() { return 0; }`, `campc analyze`. | A malformed default was ignored silently. | Done: three diagnostics, cases added to golden 24-3-11. |
 
 Notes on the section 14 rulings of 2026-11-08:
 
