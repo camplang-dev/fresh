@@ -1408,7 +1408,7 @@ reported before the expected file was read.
 |---|---|---|
 | G43 | The printer nested namespace blocks, and named a block relative to the file namespace. Neither analyzes: "A namespace block cannot be nested inside another namespace block", and `namespace Inner` after `namespace Shop;` is the global `Inner`. | Fixed (P6-4). |
 | G44 | The printer ignored the visibility of `V` in `void<V>` and `C<V>`, so a hidden annotation leaked its name. | Fixed (P6-5). |
-| G45 | `void<V>[]` with a hidden `V` has no source spelling: `void[]` is not a type. | The printer marks it as an unspelled fact (`/*type*/`, counted). A ruling is needed on how a consumer should see it; no golden covers it. |
+| G45 | `void<V>[]` with a hidden `V` has no source spelling: `void[]` is not a type. | Fixed (P6-7): `void[]` is now a valid type in the bootstrap (BUG-544) and in beta; the printer writes it. See `VOID_ARRAY_PLAN.md`. |
 | G46 | Hidden annotations in the types of fields, values and relationships are not projected by the conformance hash (only signature and parameter types are). | No golden shows it. Thread the level through when one does. |
 
 #### Tests
@@ -1417,6 +1417,40 @@ Goldens 24-3-12 and 24-3-13 are new and pass. After the change: camp-metadata 31
 camp-packages 6/6, groups 03 (49 passed), 22 (49 passed) and 24 (21 passed, 26 skipped) on macOS. The coverage
 lint passes with four deferred entries. Windows, Linux and the full golden suite were not run.
 Committed locally as `3d0f1a85`; nothing is pushed.
+
+### Phase 6c — `void[]` and the hidden-array spelling (2026-11-09)
+
+The owner ruled on 2026-11-08 that `void[]` is a valid type: a pointer and a count with no element size.
+The bootstrap implemented it as BUG-544 (`dev/`, commit `2abba938`), and beta was conformed to the bootstrap as
+the oracle. The design and probes are in `VOID_ARRAY_PLAN.md`.
+
+#### Decisions
+
+- **P6-7: a hidden `void<V>[]` prints as `void[]`.** The printer's array special case (G45) is deleted. An array of
+  a hidden erased element prints its element as `void`, so `void<Local>[]` becomes `void[]` and `void<Shown>[]` stays.
+  The conformance hash already compared a hidden erased element with `void`, so the self-checks pass unchanged.
+- **P6-8: beta's `void[]` follows the bootstrap.** Any `T[]` converts implicitly (`const` is only added); a cast from
+  `void[]` reinterprets the pointer and count; indexing, slicing, `new`, `stackalloc`, fixed storage, a positional
+  initializer and `foreach` are errors, each with its own diagnostic (`SEMANTIC_OPAQUE_ARRAY_INDEX`, `_SLICE`,
+  `_ALLOCATION`, `_INITIALIZER`, `_ENUMERATION`). The element of `const void[]` is the one place a qualifier may sit
+  on `void`. Lowering needed no change: an array was already a pointer and a count.
+
+#### Findings
+
+| ID | Finding | Result |
+|---|---|---|
+| G47 | `const void*` as a parameter is rejected by beta (signature diagnostic `INVALID_PARAMETER`), though the bootstrap accepts it and a `const void*` local works. | Not fixed; see X16. `const void[]` is supported through its own rule (P6-8). |
+| G48 | Beta accepts `void[]` as an explicit or inferred generic argument (`takes<void[]>(&view)`); the bootstrap rejects it ("Opaque void[] is not a generic type argument"). | Not fixed; see X17. |
+| G49 | Dropping `const` in a `void[]` cast reports `SEMANTIC_CAST_REQUIRES_RECONSTRUCTION`, whose text describes reshaping a multi-component value, not the `const` that was dropped. | Left as is; see X18. |
+
+#### Tests
+
+Candidate goldens (output and errors) pass on both compilers, with the same output as the bootstrap and the same
+set of rejections; they await IDs (`beta/tmp/p200/ready/`). Golden 24-3-13 gained `many(void<Local>[])` and
+`some(void<Shown>[])` and passes all three self-checks (`void[]` re-analyzes). Checks on macOS:
+camp-metadata 31/31, camp-service 68/68, camp-cli 33/33, camp-packages 6/6, groups 03 (49), 22 (49), 24 (21 passed,
+26 skipped), 10 (50), 11 (20), 13 (60), 23 (43), 01 (46) and 04 (59) with no failures. Windows, Linux and the full
+suite were not run.
 
 ## 14. Beta defects outside this plan
 
@@ -1439,6 +1473,9 @@ owner can rule on a `tix` ticket for each. Each has a repro. Existing tickets ar
 | X12 | The text of an attribute argument is capped at 96 characters, and a longer one fails binding with a resource-limit error. | `@summary("` followed by 100 characters and `")` on a declaration. | A documentation attribute written directly cannot hold a long summary; doc comments have no such cap. | Ticket: lift the cap (a text pool, as documentation uses), or translate direct documentation attributes (5b). **Ruled 2026-11-08: ticket `366c`.** |
 | X13 | An `export` declaration with a `requires` condition (own, group or file-wide) fails project analysis with the bare `SEMANTIC_INVALID`, at the declaration name; `public` in its place and `export` without `requires` pass. | `requires (TEST_TRUE)` newline `export int gated(int value) { return value; }` in an `api` golden. | Cause: the service does not map `INVALID_CONDITIONAL_EXPORT`. Beta also rejects a requirement the build defines as true; the bootstrap accepts it. | **Ruled 2026-11-08: diagnose, then ticket; ticket `7770`.** |
 | X15 | (Fixed 2026-11-08, P5-13.) A standalone `@category` (the file default) was not validated: no argument, a non-string argument, two arguments, a second default in a file and a default written after a declaration were all accepted. | `@category;` newline `export int main() { return 0; }`, `campc analyze`. | A malformed default was ignored silently. | Done: three diagnostics, cases added to golden 24-3-11. |
+| X16 | `const void*` written as a parameter type is rejected: the qualifier cannot sit on `void` in a signature, though a `const void*` local analyzes. | `void f(const void* p) { }` gives `signature diagnostic 2`; `void f(int x) { const void* p = null; }` is accepted; the bootstrap accepts both. | A native-style read-only raw pointer parameter cannot be written. | Ticket: bind a pointer to `void` with the qualifier on the pointer, as locals do. |
+| X17 | `void[]` is accepted as a generic argument. | `void takes<T>(T* value, sizeof(T)) { }` then `void f(void[] v) { takes<void[]>(&v); }`; the bootstrap reports "Opaque void[] is not a generic type argument". | The plan (VOID_ARRAY_PLAN) says it is not one; beta silently erases it as `void<void[]>`. | Ticket: reject it where explicit and inferred arguments are checked. |
+| X18 | A cast that drops `const` from a `void[]` (or reshapes any array) reports the generic "A cast cannot change the shape of a multi-component value" message. | `const void[] c = ints; int[] t = (int[])c;` | The message does not mention `const` or the `void[]` exception. | Low: refine the message. |
 
 Notes on the section 14 rulings of 2026-11-08:
 

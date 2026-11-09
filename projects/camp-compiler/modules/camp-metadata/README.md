@@ -36,7 +36,7 @@ parameters; `camp_source_text_writer.camp` owns the layout: tabs, Allman braces 
 between declarations. A fact it cannot spell is counted in the result and marked in the text; a visible
 member that has neither a callable nor a value row counts too, instead of being left out. A member prints
 when its own visibility reaches the chosen level, so the `export` level has only `export` members; a
-struct's fields print as its layout. Namespace blocks never nest: each prints under its full name. A `void<V>` or `C<V>` whose `V` is declared below the level prints as `void` or `C`. A `static class` prints as a container with no visibility, and only
+struct's fields print as its layout. Namespace blocks never nest: each prints under its full name. A `void<V>` or `C<V>` whose `V` is declared below the level prints as `void` or `C`, and an array of such a `void<V>` as the opaque `void[]`. A `static class` prints as a container with no visibility, and only
 when it holds a visible member. Bases, interface markers, a slot's default function and the thrown type of
 a generator come from relationship rows (see `docs/metadata/camp-metadata-v1.md`). Documentation rows print as
 `///` lines above the declaration they belong to, in their canonical order, unless the options turn them off;
