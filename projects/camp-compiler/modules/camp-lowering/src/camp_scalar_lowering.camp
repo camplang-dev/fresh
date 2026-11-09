@@ -505,31 +505,194 @@ LoweringStorageKind scalarStorageKind(SemanticTypeKind kind)
 	return LoweringStorageKind.NONE;
 }
 
+/// One body being lowered, with what it still has to demand.
+/// @remarks A frame with [demand] set stands for a whole demand: the body, then the receiver adapters
+/// and implementations it requested. Any other frame lowers one body and demands the bodies it calls.
+internal struct ScalarDemandFrame
+{
+	SemanticSignatureId body;
+	LoweringDemandKind kind;
+	SemanticSignatureId requestedBy;
+	bool implementation;
+	bool demand;
+	byte stage;
+	uint next;
+	/// Where the ids of the bodies this one calls begin on the stack's word table, and how many there are.
+	uint dependencyStart;
+	uint dependencyCount;
+}
+
+/// The frames of the demands in progress, innermost last, kept in a table that grows with the demands.
+internal struct ScalarDemandStack
+{
+	escaped ScalarDemandFrame[] frames;
+	uint count;
+	/// The dependency ids of the frames, in frame order.
+	escaped uint[] words;
+	uint wordCount;
+}
+
+bool scalarPushDemandFrame(ScalarLoweringState* state, ScalarDemandStack* stack, ScalarDemandFrame frame)
+{
+	if (stack.count == stack.frames.length)
+	{
+		if (stack.frames.length >= 0x1000000)
+			return false;
+		uint capacity = stack.frames.length == 0 ? 16 : (uint)stack.frames.length * 2;
+		ScalarDemandFrame[] expanded = within (state.allocator) new ScalarDemandFrame[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < stack.count; index++)
+			expanded[index] = stack.frames[index];
+		if (stack.frames.elements != null)
+			within (state.allocator) delete stack.frames;
+		stack.frames = (escaped ScalarDemandFrame[])expanded;
+	}
+	stack.frames[stack.count++] = frame;
+	return true;
+}
+
+// Appends the members of [dependencies] to the word table and records them on the frame at [top].
+bool scalarStoreDemandDependencies(ScalarLoweringState* state, ScalarDemandStack* stack, uint top,
+	LoweringIdSet* dependencies)
+{
+	if (stack.wordCount + dependencies.count > stack.words.length)
+	{
+		uint capacity = stack.words.length == 0 ? 64 : (uint)stack.words.length;
+		while (capacity < stack.wordCount + dependencies.count)
+		{
+			if (capacity >= 0x40000000)
+				return false;
+			capacity *= 2;
+		}
+		uint[] expanded = within (state.allocator) new uint[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < stack.wordCount; index++)
+			expanded[index] = stack.words[index];
+		if (stack.words.elements != null)
+			within (state.allocator) delete stack.words;
+		stack.words = (escaped uint[])expanded;
+	}
+	stack.frames[top].dependencyStart = stack.wordCount;
+	stack.frames[top].dependencyCount = dependencies.count;
+	for (uint index = 0; index < dependencies.count; index++)
+		stack.words[stack.wordCount++] = dependencies.ids[index];
+	return true;
+}
+
 /// Lowers one demanded body and, when the caller supplied a failure set, records
 /// a recoverable failure of that body and carries on with the remaining demands.
+/// @remarks The walk over the bodies a body calls keeps its place on a table, not on the host stack, so
+/// a chain of calls as long as the program is lowered in constant host stack. Bodies are lowered in the
+/// same depth-first order a recursive walk would reach them.
 void lowerScalarDemand(ScalarLoweringState* state, SemanticSignatureId body,
 	LoweringDemandKind kind, SemanticSignatureId requestedBy, within allocator)
 {
-	lowerScalarDemandBody(state, scalarDemandTarget(state, body), kind, requestedBy);
-	scalarRecoverBodyFailure(state);
-	// A body's blocks stay contiguous, so the receiver adapters it requested are only
-	// lowered once it is complete.
-	while (state != null && !state.failed
-		&& state.receiverAdaptersLowered < state.receiverAdapters.count)
+	ScalarDemandStack stack = default;
+	ScalarDemandFrame root = { .body = body, .kind = kind, .requestedBy = requestedBy, .demand = true };
+	if (!scalarPushDemandFrame(state, &stack, root))
 	{
-		SemanticSignatureId method = (SemanticSignatureId)state.receiverAdapters.ids[
-			state.receiverAdaptersLowered++];
-		scalarLowerReceiverAdapter(state, method);
-		scalarRecoverBodyFailure(state);
+		scalarFail(state, CAPACITY_EXCEEDED, body);
+		return;
 	}
-	while (state != null && !state.failed && state.implementationsLowered < state.implementations.count)
+	while (stack.count != 0)
 	{
-		SemanticSignatureId method = (SemanticSignatureId)state.implementations.ids[
-			state.implementationsLowered++];
-		lowerScalarDemandBody(state, method, LoweringDemandKind.DECLARED_DEPENDENCY, method,
-			implementation: true);
-		scalarRecoverBodyFailure(state);
+		uint top = stack.count - 1;
+		byte stage = stack.frames[top].stage;
+		if (stack.frames[top].demand)
+		{
+			if (stage == 0)
+			{
+				stack.frames[top].stage = 1;
+				ScalarDemandFrame lowered = {
+					.body = scalarDemandTarget(state, stack.frames[top].body),
+					.kind = stack.frames[top].kind,
+					.requestedBy = stack.frames[top].requestedBy,
+				};
+				if (!scalarPushDemandFrame(state, &stack, lowered))
+					scalarFail(state, CAPACITY_EXCEEDED, lowered.body);
+			}
+			else if (stage == 1)
+			{
+				scalarRecoverBodyFailure(state);
+				// A body's blocks stay contiguous, so the receiver adapters it requested are only
+				// lowered once it is complete.
+				while (state != null && !state.failed
+					&& state.receiverAdaptersLowered < state.receiverAdapters.count)
+				{
+					SemanticSignatureId method = (SemanticSignatureId)state.receiverAdapters.ids[
+						state.receiverAdaptersLowered++];
+					scalarLowerReceiverAdapter(state, method);
+					scalarRecoverBodyFailure(state);
+				}
+				stack.frames[top].stage = 3;
+			}
+			else if (stage == 3)
+			{
+				if (state != null && !state.failed && state.implementationsLowered < state.implementations.count)
+				{
+					SemanticSignatureId method = (SemanticSignatureId)state.implementations.ids[
+						state.implementationsLowered++];
+					stack.frames[top].stage = 4;
+					ScalarDemandFrame implementation = {
+						.body = method,
+						.kind = LoweringDemandKind.DECLARED_DEPENDENCY,
+						.requestedBy = method,
+						.implementation = true,
+					};
+					if (!scalarPushDemandFrame(state, &stack, implementation))
+						scalarFail(state, CAPACITY_EXCEEDED, method);
+				}
+				else
+					stack.count--;
+			}
+			else
+			{
+				scalarRecoverBodyFailure(state);
+				stack.frames[top].stage = 3;
+			}
+			continue;
+		}
+		if (stage == 0)
+		{
+			stack.frames[top].stage = 1;
+			LoweringIdSet dependencies = { .allocator = state.allocator };
+			bool collected = lowerScalarDemandBodyCollect(state, stack.frames[top].body,
+				stack.frames[top].kind, stack.frames[top].requestedBy,
+				stack.frames[top].implementation, &dependencies);
+			if (!collected || dependencies.count == 0)
+				stack.count--;
+			else if (!scalarStoreDemandDependencies(state, &stack, top, &dependencies))
+			{
+				scalarFail(state, CAPACITY_EXCEEDED, stack.frames[top].body);
+				stack.count--;
+			}
+			releaseLoweringIdSet(&dependencies);
+		}
+		else if (stack.frames[top].next < stack.frames[top].dependencyCount)
+		{
+			SemanticSignatureId dependency = (SemanticSignatureId)stack.words[
+				stack.frames[top].dependencyStart + stack.frames[top].next++];
+			ScalarDemandFrame callee = {
+				.body = dependency,
+				.kind = LoweringDemandKind.DECLARED_DEPENDENCY,
+				.requestedBy = stack.frames[top].body,
+				.demand = true,
+			};
+			if (!scalarPushDemandFrame(state, &stack, callee))
+				scalarFail(state, CAPACITY_EXCEEDED, dependency);
+		}
+		else
+		{
+			stack.wordCount = stack.frames[top].dependencyStart;
+			stack.count--;
+		}
 	}
+	if (stack.frames.elements != null)
+		within (state.allocator) delete stack.frames;
+	if (stack.words.elements != null)
+		within (state.allocator) delete stack.words;
 }
 
 /// Reports whether a failure concerns only the body being lowered, so other
@@ -580,22 +743,6 @@ SemanticLoweringResult scalarFailureResult(ScalarLoweringState* state)
 	}
 	return { FAILED, null, state.diagnostic, state.failedBody, 0, state.failedLocation,
 		state.failedDetail };
-}
-
-/// Lowers one demanded body, then demands the bodies it depends on.
-void lowerScalarDemandBody(ScalarLoweringState* state, SemanticSignatureId body,
-	LoweringDemandKind kind, SemanticSignatureId requestedBy, bool implementation = false,
-	within allocator)
-{
-	LoweringIdSet dependencies = { .allocator = state.allocator };
-	if (lowerScalarDemandBodyCollect(state, body, kind, requestedBy, implementation,
-		&dependencies))
-	{
-		for (uint dependencyIndex = 0; dependencyIndex < dependencies.count; dependencyIndex++)
-			lowerScalarDemand(state, (SemanticSignatureId)dependencies.ids[dependencyIndex],
-				LoweringDemandKind.DECLARED_DEPENDENCY, body);
-	}
-	releaseLoweringIdSet(&dependencies);
 }
 
 /// Lowers the body itself and collects the distinct bodies it calls into [dependencies],

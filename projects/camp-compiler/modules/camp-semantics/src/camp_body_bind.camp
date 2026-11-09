@@ -40,9 +40,80 @@ internal struct SemanticBodyBindState
 	/// What each lambda uses from outside, in the order the uses are found.
 	fixed SemanticLambdaCapture[SEMANTIC_LAMBDA_CAPTURE_CAPACITY] captures;
 	uint captureCount;
+	/// The work list of dependencies still to bind; one list serves the whole request.
+	SemanticDependencyStack* dependencies;
 	/// How many of the captures were listed before the body nodes were bound and are kept already.
 	/// The rest are the evidence that implicit uses found, which `bindSemanticLambdaEvidence` keeps.
 	uint keptCaptureCount;
+}
+
+/// The bodies that still have dependencies to bind, one frame per body, kept as words in one table.
+/// @remarks A frame is four header words (the body's record index, its signature id, the next dependency
+/// to bind and the end of its list), then the dependency signature ids, then the frame's own start. The
+/// work list replaces recursion, so a chain of calls as long as the program is bound in constant host stack.
+internal struct SemanticDependencyStack
+{
+	escaped uint[] words;
+	uint top;
+	/// The record of the requested body, where the dependency count of the whole request ends up.
+	uint rootRecord;
+	bool rootKnown;
+}
+
+// Makes room for [extra] more words on the work list, growing the table when it is full.
+bool reserveSemanticDependencyWords(SemanticBodyAnalysis* analysis, SemanticDependencyStack* stack, uint extra)
+{
+	if (stack.top + extra <= stack.words.length)
+		return true;
+	uint capacity = semanticGrowCapacity((uint)stack.words.length, stack.top + extra);
+	if (capacity == 0)
+		return false;
+	uint[] expanded = analysis.createWordStorage(capacity);
+	if (expanded.elements == null)
+		return false;
+	for (uint index = 0; index < stack.top; index++)
+		expanded[index] = stack.words[index];
+	analysis.releaseWordStorage(stack.words);
+	stack.words = (escaped)expanded;
+	return true;
+}
+
+/// Binds the dependencies listed on [stack], in the order a depth-first walk reaches them.
+void bindSemanticDependencyWork(
+	SemanticBodyAnalysis* analysis,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	ResolvedTarget* target,
+	SemanticConstantSet* constants,
+	SemanticDependencyStack* stack)
+{
+	while (stack.top != 0)
+	{
+		uint frameBase = stack.words[stack.top - 1];
+		uint next = stack.words[frameBase + 2];
+		if (next >= stack.words[frameBase + 3])
+		{
+			stack.top = frameBase;
+			continue;
+		}
+		stack.words[frameBase + 2] = next + 1;
+		SemanticSignatureId candidate = (SemanticSignatureId)stack.words[next];
+		// An earlier dependency may have bound this one already.
+		if (analysis.hasBody(candidate))
+			continue;
+		uint ownerRecord = stack.words[frameBase];
+		SemanticSignatureId owner = (SemanticSignatureId)stack.words[frameBase + 1];
+		if (!analysis.appendDemand({ candidate, SemanticBodyDemandKind.DECLARED_DEPENDENCY, owner }))
+		{
+			stack.top = frameBase;
+			continue;
+		}
+		bindSemanticBodyCore(analysis, types, signatures, inputs, symbols, candidate, target, constants,
+			owner, stack);
+		analysis.bodyRecordAt(ownerRecord).summary.dependencyCount++;
+	}
 }
 
 /// Binds one requested body and only the callable bodies it directly depends on.
@@ -77,8 +148,19 @@ public SemanticBodyBindResult bindSemanticBody(
 	}
 	if (!analysis.appendDemand({ body, SemanticBodyDemandKind.REQUESTED, default }))
 		return bodyFailure(SemanticBodyDiagnosticCode.RESOURCE_LIMIT, body, default);
-	return bindSemanticBodyCore(analysis, types, signatures, inputs, symbols,
-		body, target, constants, default);
+	SemanticDependencyStack stack = default;
+	finally { analysis.releaseWordStorage(stack.words); }
+	SemanticBodyBindResult result = bindSemanticBodyCore(analysis, types, signatures, inputs, symbols,
+		body, target, constants, default, &stack);
+	bindSemanticDependencyWork(analysis, types, signatures, inputs, symbols, target, constants, &stack);
+	if (stack.rootKnown && (result.status == OperationStatus.OK || result.status == OperationStatus.FAILED))
+	{
+		// The request's summary counts the dependencies bound after the body itself was finished.
+		result.summary = analysis.bodyRecordAt(stack.rootRecord).summary;
+		if (result.status == OperationStatus.FAILED && analysis.getDiagnosticCount() != 0)
+			result.diagnostic = analysis.getDiagnostic(analysis.getDiagnosticCount() - 1);
+	}
+	return result;
 }
 
 SemanticBodyBindResult bindSemanticBodyCore(
@@ -90,7 +172,8 @@ SemanticBodyBindResult bindSemanticBodyCore(
 	SemanticSignatureId body,
 	ResolvedTarget* target,
 	SemanticConstantSet* constants,
-	SemanticSignatureId requestedBy)
+	SemanticSignatureId requestedBy,
+	SemanticDependencyStack* dependencies)
 {
 	if (analysis.hasBody(body))
 	{
@@ -140,6 +223,12 @@ SemanticBodyBindResult bindSemanticBodyCore(
 		analysis.getBodyCount() - 1,
 		locals,
 	};
+	state.dependencies = dependencies;
+	if (!dependencies.rootKnown)
+	{
+		dependencies.rootKnown = true;
+		dependencies.rootRecord = state.recordIndex;
+	}
 	finally { analysis.releaseLocalStorage((escaped)state.locals); }
 	finally { if (state.frames.elements != null) analysis.releaseLambdaFrameStorage((escaped)state.frames); }
 	seedSemanticParameters(&state);
@@ -6485,6 +6574,19 @@ void bindSemanticBodyDependencies(SemanticBodyBindState* state)
 	bool calledNamesComplete = bodyCollectCalledNames(state.tree, state.body, calledNames, calledSites);
 	bool hasConstruction = bodyHasNodeKind(state.tree, state.body, SyntaxNodeKind.CONSTRUCTION_EXPRESSION);
 	bool hasMember = bodyHasNodeKind(state.tree, state.body, SyntaxNodeKind.MEMBER_POSTFIX);
+	// The dependencies found are listed on the work list, which the request binds after this body.
+	uint frameBase = state.dependencies.top;
+	uint listed = 0;
+	if (!reserveSemanticDependencyWords(state.analysis, state.dependencies, 8))
+	{
+		state.resourceFailed = true;
+		return;
+	}
+	state.dependencies.words[frameBase] = state.recordIndex;
+	state.dependencies.words[frameBase + 1] = (uint)state.signature.id;
+	state.dependencies.words[frameBase + 2] = frameBase + 4;
+	state.dependencies.words[frameBase + 3] = 0;
+	state.dependencies.top = frameBase + 4;
 	for (uint signatureIndex = 0;
 		signatureIndex < state.signatures.getSignatureCount(); signatureIndex++)
 	{
@@ -6522,18 +6624,23 @@ void bindSemanticBodyDependencies(SemanticBodyBindState* state)
 			continue;
 		if (!state.analysis.hasBody(candidate.id))
 		{
-			if (!state.analysis.appendDemand({ candidate.id,
-				SemanticBodyDemandKind.DECLARED_DEPENDENCY, state.signature.id }))
+			if (!reserveSemanticDependencyWords(state.analysis, state.dependencies, 2))
 			{
+				state.dependencies.top = frameBase;
 				state.resourceFailed = true;
 				return;
 			}
-			bindSemanticBodyCore(state.analysis, state.types, state.signatures,
-				state.inputs, state.symbols, candidate.id, state.target, state.constants,
-				state.signature.id);
-			state.record().summary.dependencyCount++;
+			state.dependencies.words[state.dependencies.top++] = (uint)candidate.id;
+			listed++;
 		}
 	}
+	if (listed == 0)
+	{
+		state.dependencies.top = frameBase;
+		return;
+	}
+	state.dependencies.words[frameBase + 3] = state.dependencies.top;
+	state.dependencies.words[state.dependencies.top++] = frameBase;
 }
 
 /// Defines the size of the table of called-name hashes kept for one body.
