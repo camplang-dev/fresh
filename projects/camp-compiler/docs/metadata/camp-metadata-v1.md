@@ -372,7 +372,18 @@ a `requires` line, and an ordinary comment between the two detaches it.
   generic parameters, parameters, returns, examples, category, overload, deprecation, then see, each record
   followed by its link rows. `ordinal` counts the owner's rows from zero.
 
-The text of a direct attribute such as `@summary("...")` is not translated yet: it stays an `attribute` row.
+A documentation attribute written directly on a declaration or callable (`@summary("...")`, `@remarks`,
+`@returns`, `@example`, `@see`, `@deprecated`, `@overload`, `@category`) is the same fact as the comment line
+`@name text`: it gives the same documentation row, link rules included, and no `attribute` row. An attribute
+written on a parameter stays an `attribute` row, and an attribute with no argument is a row only for
+`@deprecated`.
+
+Every top-level declaration has at most one effective `CATEGORY` row, which carries no flag whether it was
+written or inherited: its own category (comment or attribute), else, for a `this` extension function or an
+out-of-scope static member, the category of the extended type (its own, else the default of the file that declares
+it), else the default of the declaring file. The default of a file is a standalone `@category("name");` written
+after the prelude. A nested declaration (a member, field, enum value or parameter) never inherits; one that
+states a category keeps its row. The members of a `static class` are nested.
 
 A class declaration records `SEALED`, `ABSTRACT`, `VIRTUAL`, `SHADOW` and `EXTERN` as written. `STATIC` on a
 class declaration marks a `static class` container, which is not a type. The callable flag `CLASS_ITERATOR`

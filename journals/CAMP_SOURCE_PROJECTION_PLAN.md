@@ -1173,9 +1173,9 @@ category rules (24-3-09) and 5c the overload and category warnings (24-3-10). No
 - **P5-6: the `api` harness checks documentation.** It prints with documentation and compares it. The
   documentation fingerprint now hashes the kind, ordinal, flags, name, text and the stable key of a link's
   target, never a row identifier (the old fingerprint hashed whole rows, which differ between two images).
-- **P5-7: direct attributes are not translated yet.** `@summary("...")` and the like stay `attribute` rows and
-  print as attributes (see 5b). `@category` and `@overload` written in a doc comment become documentation rows
-  until 5b decides how the two spellings meet.
+- **P5-7: direct attributes are not translated in 5a.** `@summary("...")` and the like stay `attribute` rows and
+  print as attributes. `@category` and `@overload` written in a doc comment become documentation rows. 5b translates
+  the direct spellings (P5-8).
 
 #### Findings
 
@@ -1187,10 +1187,10 @@ category rules (24-3-09) and 5c the overload and category warnings (24-3-10). No
 
 #### Not done
 
-- Direct documentation attributes are not translated; a direct attribute's text is capped at 96 characters
-  (section 14, X12).
+- Direct documentation attributes are not translated (done in 5b); a direct attribute's text is capped at 96
+  characters (section 14, X12).
 - A fence that follows prose on the same line of text (`Example: ```camp`) does not round-trip; no golden has one.
-- Phases 5b and 5c.
+- Phases 5b (done) and 5c.
 
 Committed locally as `b48fb19e`; nothing is pushed.
 
@@ -1200,7 +1200,7 @@ Golden 24-3-08 (`api`, three self-checks, documentation compared). `camp-metadat
 `camp-packages`, `camp-semantics` and `camp-symbols` suites and goldens groups 03, 15, 16, 22, 23 and 24 pass on macOS.
 Windows, Linux and the full golden suite were not run.
 
-#### Phase 5b and 5c design (shown to the owner 2026-11-08; no go-ahead yet)
+#### Phase 5b and 5c design (shown to the owner 2026-11-08; 5b approved and done, 5c not yet authorized)
 
 **5b, golden 24-3-09 (category).**
 
@@ -1212,7 +1212,7 @@ Windows, Linux and the full golden suite were not run.
 - **File default.** A standalone `@category("X");` (parsed today as `FILE_METADATA_ATTRIBUTE`, unused) sets the
   category of every top-level declaration of its file that has none. Exactly one string argument; at most one per
   file; before aliases and ordinary declarations (the last is a parser rule that exists). The standard library uses
-  it in 10 files, so `Std` gains category rows at once.
+  it in 23 files, so `Std` gains category rows at once.
 - **Effective category.** Each top-level declaration gets one `CATEGORY` row: its own, else (for a `this`
   extension method or an out-of-scope static extension member) the extended type's effective category, else the
   file default. A nested declaration never inherits. The row carries no flag; the printer writes it as
@@ -1238,6 +1238,58 @@ Windows, Linux and the full golden suite were not run.
 - Risk: `std_console.camp` has two `@overload` uses (lines 62 and 108); check they are in separate groups before the
   warning is switched on, or the standard library warns.
 
+### Phase 5b — category rules and direct documentation attributes (2026-11-08)
+
+The owner approved the 5b design and new value `api` golden IDs on 2026-11-08. 5b is done; 5c (the warnings of
+24-3-10) is designed and has not been authorized.
+
+#### Decisions
+
+- **P5-8: direct documentation attributes are the same fact as the comment line.** All eight (`@summary`,
+  `@remarks`, `@returns`, `@example`, `@see`, `@deprecated`, `@overload`, `@category`) written on a declaration or
+  a callable are bound as if the text had been the doc comment line `@name text`, so links, `%` escaping and
+  canonical order come from one path. The attribute descriptor keeps its name and gains a `translated` flag; the
+  metadata emitter skips a translated attribute and renumbers the ordinals of the rest. An attribute with no
+  argument is translated only for `@deprecated`. An attribute written on a parameter stays an `attribute` row
+  (a parameter has no documentation owner of its own; a comment documents it through `- name:`).
+- **P5-9: one effective category row per top-level declaration.** After the comments and attributes are bound,
+  each top-level authored declaration (a type, alias, function, variable or overload family whose owner is a
+  namespace; a `static class` is one, its members are not) that states no category of its own gets a `CATEGORY`
+  row: for a `this` extension function or an out-of-scope static member the extended type's own category, else
+  the default of the file that declares the type; else the default of its own file. A primitive or generic
+  receiver has no declaration, so the extension takes its own file's default. A declaration that states several
+  categories keeps them all as written; the first is its own for inheritance. The row shares the text of its source
+  and carries no flag.
+- **P5-10: the file default is read from the syntax.** The node `FILE_METADATA_ATTRIBUTE` holds a standalone
+  `@category("name");`; the first one with a string argument is the file's default. An attribute with no string
+  argument is not a default. Nothing else in the file default is validated (see X15).
+- **P5-11: a plain attribute in a test must not be a documentation name.** `24-3-06` and three unit tests used
+  `@category` as an example of an attribute that must survive; they now use `@tag` (same purpose).
+- **P5-12: the printer writes the owner of an out-of-scope static member.** Found while writing 24-3-09: a static
+  callable with an `EXTENSION_TARGET` relationship and no owner declaration printed as `static int unit();`, which
+  does not re-analyze to the same callable. It now prints `static int Gadget.unit();`.
+
+#### Findings
+
+| ID | Finding | Result |
+|---|---|---|
+| G35 | The bootstrap reports three errors for a file default: `File metadata attribute @category requires one string argument.` (no argument, two arguments or a non-string), `File already has a default category.` (a second one) and `File metadata attributes must appear before declarations.` Beta reports none of them. | Section 14, X15. The binder ignores a default it cannot read. |
+| G36 | The bootstrap's category rule is: the declaration's own `@category`, else (for `this` extensions and out-of-scope static members) the extended type's own, else the extended type's file default, else the declaring file's default. It writes it for top-level definitions only. | P5-9 follows it, except that the extended type's file default comes before the declaring file's, as the bootstrap does. |
+| G37 | The standard library uses a file default in 23 files, so every top-level `Std` declaration of those files now carries a `CATEGORY` row. | None needed: rows for symbols outside the projected image are not emitted. |
+
+#### Not done
+
+- A documentation attribute on a parameter stays an attribute.
+- The 96 character cap on an attribute argument (X12, ticket `366c`) still applies to a direct documentation attribute.
+- The three file-default errors (X15) and the 5c warnings.
+- A `@category` on a nested declaration is kept as written and prints; 5c warns about it.
+
+#### Tests
+
+Golden 24-3-09 (`api`, three self-checks) is new; 24-3-06 was edited (P5-11). `camp-metadata`, `camp-service`, `camp-cli`,
+`camp-packages`, `camp-semantics` and `camp-symbols` suites and goldens groups 01, 03, 15, 16, 22, 23 and 24 pass on macOS.
+Windows, Linux and the full golden suite were not run.
+
 ## 14. Beta defects outside this plan
 
 Defects and gaps this work found that the phases do not fix and no existing ticket covers, kept so the
@@ -1258,6 +1310,7 @@ owner can rule on a `tix` ticket for each. Each has a repro. Existing tickets ar
 | X11 | Conformance (`compareCampMetadataApis`) does not compare the availability of a relationship. | Change the condition of an alias choice. | A changed alias requirement is not reported. | Decide whether `api compare` should report it. |
 | X12 | The text of an attribute argument is capped at 96 characters, and a longer one fails binding with a resource-limit error. | `@summary("` followed by 100 characters and `")` on a declaration. | A documentation attribute written directly cannot hold a long summary; doc comments have no such cap. | Ticket: lift the cap (a text pool, as documentation uses), or translate direct documentation attributes (5b). **Ruled 2026-11-08: ticket `366c`.** |
 | X13 | An `export` declaration with a `requires` condition (own, group or file-wide) fails project analysis with the bare `SEMANTIC_INVALID`, at the declaration name; `public` in its place and `export` without `requires` pass. | `requires (TEST_TRUE)` newline `export int gated(int value) { return value; }` in an `api` golden. | Cause: the service does not map `INVALID_CONDITIONAL_EXPORT`. Beta also rejects a requirement the build defines as true; the bootstrap accepts it. | **Ruled 2026-11-08: diagnose, then ticket; ticket `7770`.** |
+| X15 | A standalone `@category` (the file default) is not validated: no argument, a non-string argument, two arguments, a second default in a file and a default written after a declaration are all accepted. The bootstrap reports each (G35). | `@category;` newline `export int main() { return 0; }`, `campc analyze`. | A malformed default is ignored silently, so a typo changes the category of the whole file. | Ticket: three diagnostics and an `E` golden (needs a new ID). |
 
 Notes on the section 14 rulings of 2026-11-08:
 

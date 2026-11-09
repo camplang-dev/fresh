@@ -1028,10 +1028,269 @@ bool documentationBindTree(
 	return true;
 }
 
-/// Translates the doc comments of every source document into documentation records. Unknown commands,
+/// Reports whether a symbol is a top-level declaration that can carry a category: a type, alias, function or
+/// variable that is not nested in another declaration. A `static class` is such a declaration; its members are not.
+bool documentationTopLevel(SymbolIndex* symbols, SymbolDescriptor symbol)
+{
+	if (symbol.getContract().getOrigin() != SymbolOriginKind.AUTHORED)
+		return false;
+	SymbolKind kind = symbol.kind;
+	if (kind != SymbolKind.ALIAS && kind != SymbolKind.STRUCT && kind != SymbolKind.CLASS
+		&& kind != SymbolKind.INTERFACE && kind != SymbolKind.ENUM && kind != SymbolKind.NEWTYPE
+		&& kind != SymbolKind.PARAMS_TYPE && kind != SymbolKind.MEMBER && kind != SymbolKind.OVERLOAD)
+		return false;
+	if ((uint)symbol.owner == 0)
+		return true;
+	return symbols.getSymbol((uint)symbol.owner - 1).kind == SymbolKind.NAMESPACE;
+}
+
+/// Finds the declaration whose type a receiver or out-of-scope owner names, looking through pointers; zero when
+/// the type is not a declared one.
+SymbolId documentationExtendedSymbol(SemanticTypeSystem* types, SemanticTypeId type)
+{
+	for (uint depth = 0; depth < 8 && !type.isNone(); depth++)
+	{
+		SemanticTypeDescriptor descriptor = types.getType(type);
+		if ((uint)descriptor.symbol != 0)
+			return descriptor.symbol;
+		if (descriptor.kind != SemanticTypeKind.POINTER && descriptor.kind != SemanticTypeKind.QUALIFIED)
+			break;
+		type = descriptor.relatedType;
+	}
+	return (SymbolId)0;
+}
+
+/// A file's default category: the text of a standalone `@category("name");`, as a range of the documentation text.
+struct DocumentationFileDefault
+{
+	DocumentId document;
+	uint textStart;
+	uint textLength;
+}
+
+/// Reads the file default category of one syntax tree into [result]; its text stays empty when the file has none.
+/// An attribute with no string argument is not a default. Returns false only when memory ran out.
+bool documentationReadFileDefault(
+	SyntaxTree* tree,
+	SemanticSignatureSet* signatures,
+	DocumentationFileDefault* result)
+{
+	uint nodeCount = tree.getNodeCount();
+	for (uint nodeIndex = 0; nodeIndex < nodeCount; nodeIndex++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(nodeIndex, out node) || node.kind != SyntaxNodeKind.FILE_METADATA_ATTRIBUTE)
+			continue;
+		uint first = 0;
+		uint end = 0;
+		tree.nodeIndexWindow(node.span, out first, out end);
+		for (uint innerIndex = first; innerIndex < end; innerIndex++)
+		{
+			SyntaxNodeDescriptor candidate = default;
+			if (!tree.getNode(innerIndex, out candidate) || candidate.kind != SyntaxNodeKind.ATTRIBUTE
+				|| !signatureSpanContains(node.span, candidate.span))
+				continue;
+			SemanticAttributeDescriptor attribute = default;
+			bool written = false;
+			if (!signatureReadAttribute(tree, candidate, &attribute, &written).succeeded() || !written)
+				continue;
+			if (!documentationNameEquals(attribute.getName(), "category") || attribute.getArgument().length == 0)
+				continue;
+			result.textLength = (uint)attribute.getArgument().length;
+			return signatures.appendDocumentationText(attribute.getArgument(), out result.textStart);
+		}
+	}
+	return true;
+}
+
+/// Finds the default category of [document]; reports whether it has one.
+bool documentationFindFileDefault(
+	const DocumentationFileDefault[] defaults,
+	uint count,
+	DocumentId document,
+	uint* start,
+	uint* length)
+{
+	for (uint index = 0; index < count; index++)
+		if (defaults[index].document == document && defaults[index].textLength != 0)
+		{
+			*start = defaults[index].textStart;
+			*length = defaults[index].textLength;
+			return true;
+		}
+	return false;
+}
+
+/// Translates the documentation attributes written directly on a declaration or callable into documentation
+/// records, as if the text had been written as the doc comment line `@name text`; the attribute is then marked
+/// translated, so the projection holds one spelling. An attribute written on a parameter stays an attribute.
+/// Returns false only when memory ran out.
+bool documentationBindAttributes(
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures,
+	DocumentationIndex* index)
+{
+	uint total = signatures.attributeTotal();
+	for (uint position = 0; position < total; position++)
+	{
+		SemanticAttributeDescriptor attribute = signatures.attributeAt(position);
+		if (attribute.parameterAttribute)
+			continue;
+		const char[] name = attribute.getName();
+		const char[] argument = attribute.getArgument();
+		SemanticDocumentationKind kind = SemanticDocumentationKind.SUMMARY;
+		if (!documentationKindOfName(name, 0, (uint)name.length, &kind))
+			continue;
+		if (argument.length == 0 && kind != SemanticDocumentationKind.DEPRECATION)
+			continue;
+		SymbolId owner = attribute.symbol;
+		if (!attribute.signature.isNone())
+			owner = signatures.getSignature(attribute.signature).symbol;
+		if ((uint)owner == 0)
+			continue;
+		uint length = (uint)name.length + (uint)argument.length + 3;
+		char[] line = default;
+		within (default)
+			line = new char[length];
+		if (line.elements == null)
+			return false;
+		uint write = 0;
+		line[write++] = '@';
+		for (uint copy = 0; copy < (uint)name.length; copy++)
+			line[write++] = name[copy];
+		line[write++] = ' ';
+		for (uint copy = 0; copy < (uint)argument.length; copy++)
+			line[write++] = argument[copy];
+		line[write++] = '\n';
+		DocumentationParse parse = default;
+		bool bound = beginDocumentationParse(&parse, write);
+		if (bound)
+		{
+			documentationParseLines(&parse, line, write);
+			bound = documentationBindBlock(symbols, signatures, index, &parse, (uint)owner, attribute.span);
+		}
+		endDocumentationParse(&parse);
+		within (default)
+			delete line;
+		if (!bound)
+			return false;
+		signatures.markAttributeTranslated(position);
+	}
+	return true;
+}
+
+/// Gives every top-level declaration its effective category as one `CATEGORY` record: its own, else for an
+/// extension the extended type's own category or that type's file default, else the default of its own file. A
+/// nested declaration never inherits. Returns false only when memory ran out.
+bool documentationBindCategories(
+	SymbolIndexInput[] inputs,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures)
+{
+	uint count = symbols.getSymbolCount();
+	uint[] ownStart = default;
+	uint[] ownLength = default;
+	DocumentationFileDefault[] defaults = default;
+	within (default)
+	{
+		ownStart = new uint[count + 1];
+		ownLength = new uint[count + 1];
+		defaults = new DocumentationFileDefault[(uint)inputs.length + 1];
+	}
+	bool complete = ownStart.elements != null && ownLength.elements != null && defaults.elements != null;
+	uint defaultCount = 0;
+	if (complete)
+	{
+		for (uint zero = 0; zero <= count; zero++)
+		{
+			ownStart[zero] = 0;
+			ownLength[zero] = 0;
+		}
+		// The first category a declaration states itself, in a comment or as an attribute, is its own.
+		uint recordTotal = signatures.getDocumentationCount();
+		for (uint recordIndex = 0; recordIndex < recordTotal; recordIndex++)
+		{
+			SemanticDocumentationDescriptor record = signatures.getDocumentation(recordIndex);
+			if (record.kind != SemanticDocumentationKind.CATEGORY || (uint)record.symbol == 0
+				|| record.nameLength != 0 || ownLength[(uint)record.symbol - 1] != 0)
+				continue;
+			ownStart[(uint)record.symbol - 1] = record.textStart;
+			ownLength[(uint)record.symbol - 1] = record.textLength;
+		}
+		for (nuint inputIndex = 0; complete && inputIndex < inputs.length; inputIndex++)
+		{
+			SyntaxTree* tree = inputs[inputIndex].tree;
+			if (tree == null)
+				continue;
+			DocumentationFileDefault found = default;
+			found.document = inputs[inputIndex].document;
+			complete = documentationReadFileDefault(tree, signatures, &found);
+			if (complete && found.textLength != 0)
+				defaults[defaultCount++] = found;
+		}
+	}
+	for (uint position = 0; complete && position < count; position++)
+	{
+		SymbolDescriptor symbol = symbols.getSymbol(position);
+		if (ownLength[position] != 0 || !documentationTopLevel(symbols, symbol))
+			continue;
+		uint start = 0;
+		uint length = 0;
+		bool found = false;
+		SemanticSignatureId signature = signatures.findBySymbol(symbol.id);
+		if (!signature.isNone())
+		{
+			SemanticSignatureDescriptor callable = signatures.getSignature(signature);
+			if (callable.declarationForm == SemanticCallableDeclarationForm.TOP_LEVEL_RECEIVER
+				|| callable.declarationForm == SemanticCallableDeclarationForm.OUT_OF_SCOPE_STATIC_MEMBER)
+			{
+				SymbolId extended = documentationExtendedSymbol(types, callable.extensionTarget);
+				if ((uint)extended != 0)
+				{
+					uint typePosition = (uint)extended - 1;
+					if (ownLength[typePosition] != 0)
+					{
+						start = ownStart[typePosition];
+						length = ownLength[typePosition];
+						found = true;
+					}
+					else
+						found = documentationFindFileDefault(defaults, defaultCount,
+							symbols.getSymbol(typePosition).document, &start, &length);
+				}
+			}
+		}
+		if (!found)
+			found = documentationFindFileDefault(defaults, defaultCount, symbol.document, &start, &length);
+		if (!found)
+			continue;
+		SemanticDocumentationDescriptor record = default;
+		record.symbol = symbol.id;
+		record.signature = signature;
+		record.kind = SemanticDocumentationKind.CATEGORY;
+		record.textStart = start;
+		record.textLength = length;
+		complete = signatures.appendDocumentation(record);
+	}
+	within (default)
+	{
+		if (ownStart.elements != null)
+			delete ownStart;
+		if (ownLength.elements != null)
+			delete ownLength;
+		if (defaults.elements != null)
+			delete defaults;
+	}
+	return complete;
+}
+
+/// Translates the doc comments of every source document into documentation records, then the documentation
+/// attributes written directly, then the effective category of each top-level declaration. Unknown commands,
 /// unresolved children and unresolved links are retained as diagnostics; the rest of the comment still binds.
 internal SemanticSignatureBindResult bindSemanticDocumentation(
 	SymbolIndexInput[] inputs,
+	SemanticTypeSystem* types,
 	SymbolIndex* symbols,
 	SemanticSignatureSet* signatures)
 {
@@ -1044,7 +1303,11 @@ internal SemanticSignatureBindResult bindSemanticDocumentation(
 			continue;
 		complete = documentationBindTree(tree, inputs[inputIndex].document, symbols, signatures, &index);
 	}
+	if (complete)
+		complete = documentationBindAttributes(symbols, signatures, &index);
 	endDocumentationIndex(&index);
+	if (complete)
+		complete = documentationBindCategories(inputs, types, symbols, signatures);
 	if (!complete)
 		return signatureSourceFailure(SemanticSignatureDiagnosticCode.RESOURCE_LIMIT, default, default);
 	return { OperationStatus.OK };

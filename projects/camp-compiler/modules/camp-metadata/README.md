@@ -41,7 +41,9 @@ when it holds a visible member. Bases, interface markers, a slot's default funct
 a generator come from relationship rows (see `docs/metadata/camp-metadata-v1.md`). Documentation rows print as
 `///` lines above the declaration they belong to, in their canonical order, unless the options turn them off;
 `camp_metadata_source_documentation.camp` builds the rows from the records the semantic layer translated from
-doc comments (`camp_documentation_bind.camp`).
+doc comments and from the documentation attributes written directly (`camp_documentation_bind.camp`, which also
+gives each top-level declaration its effective category). An attribute translated this way is flagged and not
+written as an `attribute` row.
 `camp_metadata_source_project.camp` is the opposite direction, from bound source to metadata.
 `compareCampMetadataApis` takes a policy with `sourceProjection` and `sourceLevel`: it then compares only
 the declarations the projection prints, which is how an image is checked against the image of its own
