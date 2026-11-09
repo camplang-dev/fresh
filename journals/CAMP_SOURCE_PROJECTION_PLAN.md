@@ -1328,7 +1328,7 @@ The owner authorized 5c and golden 24-3-10 on 2026-11-08, after fixing X15 (P5-1
 #### Tests
 
 Golden 24-3-10 (`output`, six warnings) is new. See the Phase 5b test list for the suites run; they pass on macOS.
-Windows, Linux and the full golden suite were not run.
+Windows, Linux and the full golden suite were not run. Committed locally as `485bf427`; nothing is pushed.
 
 ## 14. Beta defects outside this plan
 
