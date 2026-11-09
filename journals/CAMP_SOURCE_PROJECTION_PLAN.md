@@ -1164,10 +1164,12 @@ category rules (24-3-09) and 5c the overload and category warnings (24-3-10). No
 - **P5-4: canonical order.** The emitter writes an owner's rows in one order (summary, remarks, generic
   parameters, parameters, returns, examples, category, overload, deprecation, see), so the printed order does
   not depend on the order the author wrote, and re-analysis gives the same rows.
-- **P5-5: three errors, no new golden yet.** `SEMANTIC_UNKNOWN_DOC_ATTRIBUTE`, `SEMANTIC_UNRESOLVED_DOC_TARGET`
-  and `SEMANTIC_UNRESOLVED_DOC_LINK` are errors at the comment, retained like the marker diagnostics (they do
-  not block the later validations), and the rest of the comment still binds. They need an `E` golden; no ID is
-  approved, so none exists.
+- **P5-5: three errors, shown by golden 24-3-11.** `SEMANTIC_UNKNOWN_DOC_ATTRIBUTE`,
+  `SEMANTIC_UNRESOLVED_DOC_TARGET` and `SEMANTIC_UNRESOLVED_DOC_LINK` are errors at the comment, retained like the
+  marker diagnostics (they do not block the later validations), and the rest of the comment still binds. Golden
+  24-3-11-docCommentRejections (`E`, ID approved 2026-11-08) shows an unknown command, two children that name
+  nothing and a link to nothing, beside a valid comment. The bootstrap reports the same four errors at the same
+  lines; beta's range spans the whole comment, the bootstrap's is its first column.
 - **P5-6: the `api` harness checks documentation.** It prints with documentation and compares it. The
   documentation fingerprint now hashes the kind, ordinal, flags, name, text and the stable key of a link's
   target, never a row identifier (the old fingerprint hashed whole rows, which differ between two images).
@@ -1187,7 +1189,6 @@ category rules (24-3-09) and 5c the overload and category warnings (24-3-10). No
 
 - Direct documentation attributes are not translated; a direct attribute's text is capped at 96 characters
   (section 14, X12).
-- No golden shows the three errors.
 - A fence that follows prose on the same line of text (`Example: ```camp`) does not round-trip; no golden has one.
 - Phases 5b and 5c.
 
@@ -1199,6 +1200,44 @@ Golden 24-3-08 (`api`, three self-checks, documentation compared). `camp-metadat
 `camp-packages`, `camp-semantics` and `camp-symbols` suites and goldens groups 03, 15, 16, 22, 23 and 24 pass on macOS.
 Windows, Linux and the full golden suite were not run.
 
+#### Phase 5b and 5c design (shown to the owner 2026-11-08; no go-ahead yet)
+
+**5b, golden 24-3-09 (category).**
+
+- **One representation.** `@category` and `@overload` become `CATEGORY` and `OVERLOAD` documentation rows
+  whichever way they are written: `/// @category X` (already so since 5a) or `@category("X")` before a declaration.
+  The semantics document (11) says the serializer emits them as ordinary attributes; rows give one canonical order,
+  one printing, and no 96-character cap (X12) for an overload summary. Alternative: keep attributes, and make the
+  comment spelling an attribute too, which follows the document literally and undoes P5-3 for these two.
+- **File default.** A standalone `@category("X");` (parsed today as `FILE_METADATA_ATTRIBUTE`, unused) sets the
+  category of every top-level declaration of its file that has none. Exactly one string argument; at most one per
+  file; before aliases and ordinary declarations (the last is a parser rule that exists). The standard library uses
+  it in 10 files, so `Std` gains category rows at once.
+- **Effective category.** Each top-level declaration gets one `CATEGORY` row: its own, else (for a `this`
+  extension method or an out-of-scope static extension member) the extended type's effective category, else the
+  file default. A nested declaration never inherits. The row carries no flag; the printer writes it as
+  `/// @category X` on every such declaration, so re-analysis of the projection gives the same rows.
+- **Direct documentation attributes.** The same step can translate all eight (`@summary`, `@remarks`, `@returns`,
+  `@example`, `@see`, `@deprecated`, `@overload`, `@category`) by tombstoning the attribute and adding a record.
+  Recommended, since two spellings that map differently are the thing 5b removes. Text takes `%` to `%%`.
+- **Golden changes.** 24-3-09 becomes an active `api` golden (it is `EXCLUDED` now): file default and override, a
+  type with its own category with a `this` extension method inheriting it, an extension of a type with none falling
+  back to the file default, and both spellings printing the same. 24-3-06 uses `@category` on a field and an enum
+  value as a plain attribute example, so it needs another attribute name (the purpose is unchanged).
+- **Errors.** A file default with no or several arguments, or a second file default, may need new diagnostics and an
+  `E` golden unless the bootstrap's existing ones are reused (to check first).
+
+**5c, golden 24-3-10 (warnings).**
+
+- Warn on each `@overload` when more than one declaration of an overload group has one, and on `@category` attached
+  to a nested declaration (member, field, parameter, enum value). Both spellings. The row is kept as written.
+- **Warning channel.** Signature binding has no severity: every recorded failure is an error and blocks. It needs a
+  severity per code (or per record), warnings that do not block, a service mapping with `severity: WARNING` (the body
+  warnings such as `SEMANTIC_UNNECESSARY_UNSAFE_CAST` already do that), and a check that a successful compile carries
+  its warnings. Two new codes. Golden 24-3-10 becomes a `W` golden (it is `EXCLUDED` now).
+- Risk: `std_console.camp` has two `@overload` uses (lines 62 and 108); check they are in separate groups before the
+  warning is switched on, or the standard library warns.
+
 ## 14. Beta defects outside this plan
 
 Defects and gaps this work found that the phases do not fix and no existing ticket covers, kept so the
@@ -1206,16 +1245,40 @@ owner can rule on a `tix` ticket for each. Each has a repro. Existing tickets ar
 
 | ID | Defect | Repro | Effect | Suggested ruling |
 |---|---|---|---|---|
-| X1 | `campc analyze` and `campc metadata` report a failed analysis as a bare code, such as `signature diagnostic 145 at offset 280 length 6` or `type diagnostic 40 at offset 121 length 1`, with no message. `campc build` prints text. | `campc analyze` on `export struct Box<T> { T value; }` (code 40). | An author of a probe or an `api` golden maps codes to meanings by reading the enums. | Ticket: print the diagnostic message and line in `analyze` and `metadata`. |
-| X2 | A constructor or destructor declared with a visibility modifier gets that modifier as its declaration name (`public`, `export`). | `export struct Box<T> { T* item; public Box(T* v) { } }`, then `campc metadata json`: a declaration named `public`. | The name is in declaration keys and in `camp.api`. The projection names the constructor after its type, so it is not affected. | Ticket (G8): `symbolNodeDirectName` falls back to the first identifier, which is the modifier. Check what lowering and keys depend on before changing it. |
-| X3 | `camp.api` records no lifetime other than a parameter's `escaped` bit: not an `escaped` result, `scoped(...)`/`unscoped(...)` on a result or parameter, nor their anchors. | `export escaped int[] keep(escaped int[] values) => values;` projects as `int[] keep(escaped int[] values)`. | A consumer of a module's API cannot check these lifetimes, and the projection loses them. | Ruling (G18): where to store them (callable flag bits and parameter flags, or a row). A schema decision. |
+| X1 | `campc analyze` and `campc metadata` report a failed analysis as a bare code, such as `signature diagnostic 145 at offset 280 length 6` or `type diagnostic 40 at offset 121 length 1`, with no message. `campc build` prints text. | `campc analyze` on `export struct Box<T> { T value; }` (code 40). | An author of a probe or an `api` golden maps codes to meanings by reading the enums. | Ticket: print the diagnostic message and line in `analyze` and `metadata`. **Ruled 2026-11-08: ticket `9f55`.** |
+| X2 | A constructor or destructor declared with a visibility modifier gets that modifier as its declaration name (`public`, `export`). | `export struct Box<T> { T* item; public Box(T* v) { } }`, then `campc metadata json`: a declaration named `public`. | The name is in declaration keys and in `camp.api`. The projection names the constructor after its type, so it is not affected. | Ticket (G8): `symbolNodeDirectName` falls back to the first identifier, which is the modifier. Check what lowering and keys depend on before changing it. **Ruled 2026-11-08: ticket `9ce5`.** |
+| X3 | `camp.api` records no lifetime other than a parameter's `escaped` bit: not an `escaped` result, `scoped(...)`/`unscoped(...)` on a result or parameter, nor their anchors. | `export escaped int[] keep(escaped int[] values) => values;` projects as `int[] keep(escaped int[] values)`. | A consumer of a module's API cannot check these lifetimes, and the projection loses them. | Ruling (G18): where to store them (callable flag bits and parameter flags, or a row). A schema decision. **Ruled 2026-11-08: ticket `4748` (it still needs the G18 storage ruling).** |
 | X4 | An `inline` text constant has no type and no value in `camp.api`, though its declaration exists. | `export inline const char[] TITLE = "camp";` | A consumer cannot use the constant; the projection reports it unspelled. | Ticket: fold string literals (Phase 1 left it undone) and record the value. |
-| X5 | A member written `inline` is recorded twice, as a field row and as an inline-constant row. | `export struct S { int a; public inline int K = 3; }`. | Readers must pick the constant row; the printer does. | Ticket: emit only the constant row. |
-| X6 | Export projections cannot be analyzed (`export X as Y`, member blocks), so the metadata has no projection rows to print. | Tickets `72ed` and `3290`. | G10 stays open. | Existing tickets. |
-| X7 | An interface method written `= default` and one written `= null` are the same optional slot in the semantic model. | `int f() = default;` projects as `= null`. | Harmless: both mean the slot may be omitted. | None unless the distinction matters. |
-| X8 | A callable type's parameter names, and the names inside `iter(int value, thrown Fault error)`, are not recorded. | `export extern struct iter(int, thrown Fault) failing(int limit);` | The projection prints without names, which is valid. | None. |
+| X5 | A member written `inline` is recorded twice, as a field row and as an inline-constant row. | `export struct S { int a; public inline int K = 3; }`. | Readers must pick the constant row; the printer does. | Ticket: emit only the constant row. **Ruled 2026-11-08: ticket `b969`.** |
+| X6 | Export projections cannot be analyzed (`export X as Y`, member blocks), so the metadata has no projection rows to print. | Tickets `72ed` and `3290`. | G10 stays open. | Existing tickets. **Ruled 2026-11-08: nothing to do; `72ed` and `3290` stay as they are.** |
+| X7 | An interface method written `= default` and one written `= null` are the same optional slot in the semantic model. | `int f() = default;` projects as `= null`. | Harmless: both mean the slot may be omitted. | None unless the distinction matters. **Ruled 2026-11-08: fine as is.** |
+| X8 | A callable type's parameter names, and the names inside `iter(int value, thrown Fault error)`, are not recorded. | `export extern struct iter(int, thrown Fault) failing(int limit);` | The projection prints without names, which is valid. | None. **Ruled 2026-11-08: ticket `5006`.** |
 | X9 | Top-level functions have callable kind `METHOD` (G14). | `export int top() { }`. | Consumers must tell a function from a method by its owner. | Low; rule when `camp.api` is next revised. |
 | X10 | Beta's `campc` has no implicit standard library, so a real module project such as `ext-json` cannot be projected. | `campc metadata camp ext-json.campbuild`. | The projection is proven only on self-contained projects. | B7.23. |
 | X11 | Conformance (`compareCampMetadataApis`) does not compare the availability of a relationship. | Change the condition of an alias choice. | A changed alias requirement is not reported. | Decide whether `api compare` should report it. |
-| X12 | The text of an attribute argument is capped at 96 characters, and a longer one fails binding with a resource-limit error. | `@summary("` followed by 100 characters and `")` on a declaration. | A documentation attribute written directly cannot hold a long summary; doc comments have no such cap. | Ticket: lift the cap (a text pool, as documentation uses), or translate direct documentation attributes (5b). |
-| X13 | Observed, not diagnosed: in an `api` golden, `requires (!TEST_FALSE)` on its own line above an `export` function fails analysis with the bare `SEMANTIC_INVALID`, while `campc analyze` reports no diagnostic and `public` in the same place passes. | `requires (!TEST_FALSE)` newline `export int gated(int value) { return value; }` in an `api` golden. | An unmapped signature failure gives no cause (see X1). | Diagnose, then ticket if it is a defect. |
+| X12 | The text of an attribute argument is capped at 96 characters, and a longer one fails binding with a resource-limit error. | `@summary("` followed by 100 characters and `")` on a declaration. | A documentation attribute written directly cannot hold a long summary; doc comments have no such cap. | Ticket: lift the cap (a text pool, as documentation uses), or translate direct documentation attributes (5b). **Ruled 2026-11-08: ticket `366c`.** |
+| X13 | An `export` declaration with a `requires` condition (own, group or file-wide) fails project analysis with the bare `SEMANTIC_INVALID`, at the declaration name; `public` in its place and `export` without `requires` pass. | `requires (TEST_TRUE)` newline `export int gated(int value) { return value; }` in an `api` golden. | Cause: the service does not map `INVALID_CONDITIONAL_EXPORT`. Beta also rejects a requirement the build defines as true; the bootstrap accepts it. | **Ruled 2026-11-08: diagnose, then ticket; ticket `7770`.** |
+
+Notes on the section 14 rulings of 2026-11-08:
+
+- **X13 diagnosis.** `proveAvailabilityDeclarations` (camp-semantics) reports `INVALID_CONDITIONAL_EXPORT` for every
+  `export` symbol whose requirements are not a tautology. camp-service names no code for it, so the harness prints
+  `semantic analysis failed [SEMANTIC_INVALID]` at the name. `campc analyze` does not run the proof on a lone
+  file, which is why it said nothing. The bootstrap compiles the same source with `-d TEST_TRUE=true` and with
+  `-d TEST_TRUE=false`, and no language document states the rule. Ticket `7770` carries both the unmapped code and the
+  question of the rule. Until it is ruled, a golden of this plan keeps `requires` off `export` (Phase 5a used `public`).
+- **X4 correction.** The repro written for X4 (`export inline const char[] TITLE`) is not valid Camp. The valid
+  spelling of the same gap is `export inline string TITLE = "camp";`, which beta accepts, and the projection omits
+  the constant and counts one unspelled fact. The owner answered X4 with a different defect, X14, so X4 itself is
+  not ticketed.
+- **X14 (not filed; the owner asked to confirm first).** Inline constants may only be scalar, enum, newtype,
+  pointer-null, `fn`-null or string-like. Beta accepts an `inline` constant of an array, optional or `delegate`
+  type with no diagnostic, at namespace scope and as a member (`inline int[] A = default;`, `inline int? O = 3;`,
+  `inline delegate int(int) D = null;`). The bootstrap rejects each with `Inline constant type 'T' is not supported.
+  Inline constants may only use scalar, enum, scalar/pointer newtype, pointer-null, fn-null, or string-like types.`
+  Language chapter 11 says the same in prose. A fix belongs in golden `03-3-02-inlineConstantRejections`.
+- **X11 (explained to the owner 2026-11-08, not ruled).** `hashRelationshipRows` in `camp_metadata_conformance.camp`
+  hashes a relationship's kind, visibility and flags and its type and target, but not its `availability` column. The
+  condition of an alias choice (`configured(FACT): nuint`) can change, or the printer can misspell it, and neither
+  `api compare` nor `api` self-check 3 reports it. The fix is one hashed `conditionFingerprint`; the open question
+  is whether `api compare` should report it as `CHANGED_CONDITION`.
