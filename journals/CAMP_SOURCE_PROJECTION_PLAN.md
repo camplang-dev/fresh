@@ -1191,6 +1191,8 @@ category rules (24-3-09) and 5c the overload and category warnings (24-3-10). No
 - A fence that follows prose on the same line of text (`Example: ```camp`) does not round-trip; no golden has one.
 - Phases 5b and 5c.
 
+Committed locally as `b48fb19e`; nothing is pushed.
+
 #### Tests
 
 Golden 24-3-08 (`api`, three self-checks, documentation compared). `camp-metadata`, `camp-service`, `camp-cli`,
