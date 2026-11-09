@@ -1167,15 +1167,15 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 
 ### 24-1. Symbol identity and source attributes
 
-- [ ] **24-1-01-symbolAttributePlacement** (E) — A symbol override is accepted only on its documented declaration kinds.
-- [ ] **24-1-02-symbolIdentityCollision** (E) — Distinct declarations resolving to the same external symbol receive the ordinary collision diagnostic.
+- [x] **24-1-01-symbolAttributePlacement** (E, PASSING) — `@symbol` is accepted on an enum and its value, a class, a static field, a static inline field, a method, a struct and its instance field, an interface, a newtype, a global, a global inline constant and a function, and rejected at the attribute on an alias, a parameter and a class instance field. A generic parameter cannot carry an attribute at all (a syntax error), so it is not shown. The bootstrap reports the same three.
+- [x] **24-1-02-symbolIdentityCollision** (E, PASSING) — Declarations that emit one native symbol receive the duplicate-symbol error at the later declaration's name, with the earlier one as the related location: two overrides naming one symbol, an override equal to another declaration's default symbol, and a global function against an override in a namespace. A collision with a generated helper is shown by 04-1-08 and 23-2-01.
 - [ ] **24-1-03-symbolofMetadataUse** (P/O) — A permitted metadata symbol reference resolves the intended declaration for a consumer.
-- [ ] **24-1-04-symbolofRuntimeRejected** (E) — A metadata-only symbol expression cannot be used as an ordinary runtime value.
+- [x] **24-1-04-symbolofRuntimeRejected** (E, PASSING) — `symbolof(...)` written in a function body (a local initializer, a returned value, a call argument and an expression statement) is rejected at the expression with its own diagnostic. A global initializer and an inline constant are not shown: the bootstrap reports body errors only when no declaration-level error exists, so those cases need a compile of their own (a new ID).
 - [ ] **24-1-05-symbolofUnresolvedTarget** (E) — An unresolved symbol reference identifies its source operand in the diagnostic.
 - [ ] **24-1-06-nativeSymbolSpelling** (A; EXCLUDED — owning-module evidence) — Check documented namespace/type/receiver prefixes and explicit overrides in emitted native identities.
 - [ ] **24-1-07-generatedSymbolDerivation** (A; EXCLUDED — owning-module evidence) — Generated lifecycle and expansion helper identities follow their documented owning-symbol rules.
 - [ ] **24-1-08-nativeReservedNames** (A; EXCLUDED — owning-module evidence) — Reserved C identifiers are handled by the documented native naming policy without semantic collisions.
-- [ ] **24-1-09-attributeArgumentValidation** (E) — Attribute arguments requiring constants or specific declaration operands reject incompatible expressions.
+- [x] **24-1-09-attributeArgumentValidation** (E, PASSING) — A `@symbol` takes exactly one string literal that names a native identifier. No argument and two arguments are rejected at the attribute, an integer and an expression at the argument, a value with a hyphen, a leading digit, an embedded space or no characters at the string, and a C reserved word is rejected; a Camp reserved word (`class`) is accepted; the same checks apply to an enum value. The `configured(...)` conditional form is not shown: it needs a declared configuration flag, so a project root and an ID of its own.
 
 ### 24-2. Producer/consumer contracts
 
