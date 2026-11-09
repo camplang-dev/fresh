@@ -409,6 +409,9 @@ void bindSemanticBodyNodes(SemanticBodyBindState* state)
 					reportBodyNameFailure(state, node.span, expression.hiddenDeclaration,
 						expression.ambiguousDeclaration);
 			}
+			else if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION && expression.type.isNone()
+				&& expression.category == SemanticValueCategory.VALUE)
+				validateSemanticMissingMember(state, node);
 		}
 		if (bodyIsStatementKind(node.kind))
 			state.record.summary.boundStatementCount++;
@@ -6667,6 +6670,18 @@ internal void reportBodyDiagnostic(
 	SemanticBodyDiagnosticCode code,
 	TextSpan span)
 {
+	// The same cause at the same place is reported once, however many checks find it.
+	for (uint index = 0; index < state.analysis.getDiagnosticCount(); index++)
+	{
+		SemanticBodyDiagnostic retained = state.analysis.getDiagnostic(index);
+		if (retained.code == code && retained.body == state.signature.id
+			&& retained.location.document == state.signature.document
+			&& retained.location.span.start == span.start && retained.location.span.length == span.length)
+		{
+			state.failed = true;
+			return;
+		}
+	}
 	if (!state.analysis.appendDiagnostic({
 		code,
 		state.signature.id,
@@ -6801,6 +6816,10 @@ void reportBodyCopyFailure(
 	SemanticBoundExpressionDescriptor bound,
 	SemanticTypeId destination)
 {
+	// A member access or call that is itself invalid reports why; the conversion would only repeat it.
+	bodyProbeUntypedPostfix(state, span);
+	if (bodyHasDiagnosticWithin(state, span))
+		return;
 	span = bodyConversionReportSpan(state, span);
 	SemanticTypeKind kind = state.types.getType(destination).getKind();
 	if ((kind == SemanticTypeKind.FUNCTION || kind == SemanticTypeKind.DELEGATE
@@ -6847,6 +6866,93 @@ TextSpan bodyConversionReportSpan(SemanticBodyBindState* state, TextSpan span)
 		return last.span;
 	}
 	return span;
+}
+
+/// Reports whether a diagnostic of the body being bound is already retained inside [span].
+bool bodyHasDiagnosticWithin(SemanticBodyBindState* state, TextSpan span)
+{
+	for (uint index = 0; index < state.analysis.getDiagnosticCount(); index++)
+	{
+		SemanticBodyDiagnostic retained = state.analysis.getDiagnostic(index);
+		if (retained.body == state.signature.id && retained.location.document == state.signature.document
+			&& bodySpanContains(span, retained.location.span))
+			return true;
+	}
+	return false;
+}
+
+/// Reports a member access `receiver.name` that has no type because the receiver's class or struct has no
+/// member of that name, at the name. Longer chains and receivers of other kinds report elsewhere.
+void validateSemanticMissingMember(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	if (node.childCount != 2 || bodyHasDiagnosticWithin(state, node.span))
+		return;
+	SyntaxChildDescriptor first = default;
+	SyntaxChildDescriptor last = default;
+	if (!state.tree.getChild(node.id, 0, out first) || !state.tree.getChild(node.id, 1, out last)
+		|| first.kind != SyntaxChildKind.NODE || last.kind != SyntaxChildKind.NODE
+		|| last.node.kind != SyntaxNodeKind.MEMBER_POSTFIX)
+		return;
+	SemanticBoundExpressionDescriptor receiver = describeSemanticExpression(state.types,
+		state.signatures, state.symbols, state.tree, first.node,
+		state.locals[..state.localCount], state.signature, state.target, state.constants);
+	if (receiver.type.isNone())
+		return;
+	SemanticTypeId type = semanticUnqualifiedType(state.types, receiver.type);
+	if (state.types.getType(type).kind == SemanticTypeKind.POINTER)
+		type = semanticUnqualifiedType(state.types, state.types.getType(type).relatedType);
+	type = semanticEscapedDefinition(state.types, type);
+	SemanticTypeKind kind = state.types.getType(type).kind;
+	if (kind != SemanticTypeKind.CLASS && kind != SemanticTypeKind.STRUCT)
+		return;
+	// A member that exists but has no value type here (a method reference, a property) is not missing.
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, last.node, name);
+	for (SemanticTypeId walk = type; !walk.isNone(); walk = state.types.getBaseClass(walk))
+	{
+		if (state.symbols.lookup(state.types.getType(walk).symbol, name[..length],
+				state.signature.document).succeeded())
+			return;
+		if (state.types.getType(walk).kind != SemanticTypeKind.CLASS)
+			break;
+	}
+	if (bodyMemberNamesProperty(state, type, name[..length]))
+		return;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.UNRESOLVED_NAME,
+		bodyLastIdentifierSpan(state.tree, last.node));
+}
+
+/// Reports whether [type] declares a property whose accessor is named by [name]: `Item` for `getItem`.
+bool bodyMemberNamesProperty(SemanticBodyBindState* state, SemanticTypeId type, const char[] name)
+{
+	SymbolId owner = state.types.getType(type).symbol;
+	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+		if (candidate.owner == owner && semanticPropertyNameMatches(candidate, name))
+			return true;
+	}
+	return false;
+}
+
+/// Runs the checks of the member access or call written at [span] ahead of the walk, so that the cause of its
+/// missing type is reported before a conversion of it is. The reports are not repeated by the walk.
+void bodyProbeUntypedPostfix(SemanticBodyBindState* state, TextSpan span)
+{
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		if (state.tree.getNodeKindAt(index) != SyntaxNodeKind.POSTFIX_EXPRESSION)
+			continue;
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node) || node.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+			|| node.span.start != span.start || node.span.length != span.length)
+			continue;
+		if (bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0)
+			validateSemanticCall(state, node);
+		else
+			validateSemanticMissingMember(state, node);
+		return;
+	}
 }
 
 void reportBodyConversion(

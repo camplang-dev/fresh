@@ -1208,7 +1208,7 @@ Sources: [S12] — Target Definition Resolution through Objective-C Capability B
 ### 24-4. Diagnostic precision and recovery
 
 - [x] **24-4-01-unknownNameRange** (E, PASSING) — An unknown reference identifies the relevant source name with the documented diagnostic family. Wired the already-computed `SemanticBodyDiagnosticCode.UNRESOLVED_NAME` (previously dropped by the service's body-diagnostic dispatch loop, falling back to a whole-function generic SEMANTIC_INVALID) through to a new cause-specific `SEMANTIC_UNRESOLVED_NAME` diagnostic naming the precise identifier span. Retires ERR005.
-- [ ] **24-4-02-invalidMemberRange** (E) — A missing member or selected overload identifies the member/call surface rather than an unrelated enclosing declaration.
+- [x] **24-4-02-invalidMemberRange** (E, PASSING) — A missing instance field, a missing static member, a missing method and a call with too few arguments are each reported once, at the member name (at the callee for the call) and not at the enclosing function, with no follow-on conversion error. A call with too many arguments is not shown: the bootstrap reports the extra argument and beta the callee.
 - [x] **24-4-03-missingTokenRecovery** (E, PASSING) — A missing delimiter reports its insertion boundary and preserves useful following diagnostics.
 - [x] **24-4-04-malformedDeclarationRecovery** (E, PASSING) — Recovery reaches an independent subsequent declaration without cascading fabricated errors.
 - [ ] **24-4-05-primaryErrorSuppression** (E) — A failed binding does not produce misleading downstream conversion or lowering errors.
