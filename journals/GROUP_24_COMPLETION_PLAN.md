@@ -6,33 +6,64 @@ Scope: `beta/projects/camp-compiler/modules/camp-testsuite/goldens/24-attributes
 
 ## 1. Definition of done
 
-Group 24 has 68 rows. It is complete when each row is in exactly one of these states:
+Group 24 has 67 rows in use (`24-4-07` is free, see O3). It is complete when each row is in exactly one of these states:
 
 | State | Rows now | Meaning |
 |---|---|---|
 | PASSING | 21 | An active golden passes on beta, and on the bootstrap where an oracle applies. |
-| EXCLUDED (A) | 21 | Evidence belongs to an owning module's tests (list in 7.1); the row stays for traceability. |
-| To finish | 23 | Placeholders to author (Sections 4 to 7). |
-| Blocked | 3 | `24-7-01`, `24-7-02`, `24-7-09` (O2, Section 6.2). |
+| EXCLUDED (A) | 22 | Evidence belongs to an owning module's tests (list in 7.1); the row stays for traceability. Includes `24-5-02` (O1). |
+| To finish | 21 | Placeholders to author (Sections 4 to 7). |
+| Blocked | 3 | `24-7-01`, `24-7-02`, `24-7-09`: SKIPPED until ticket `68b2` (O2, Section 6.2). |
 
-The group closes when the 23 are PASSING or have been moved by an owner decision (Section 2) to EXCLUDED or to a
-recorded blocker with a ticket, the three blocked rows are resolved the same way, the projection coverage list has no
-deferred entry except ones with a named blocking ticket (Section 7.2), and the closure items in Section 8 are done.
+The group closes when the 21 are PASSING, the three blocked rows are either activated or still carry ticket `68b2`, the
+projection coverage list has no deferred entry except `decl.projection` (ticket `72ed`, O7), and the closure items in
+Section 8 are done.
 
-## 2. Owner decisions needed
+## 2. Owner decisions
 
-Only decisions that change what has to be built. Each has a recommendation.
+Ruled 2026-11-09, except O4.
 
-| ID | Decision | Recommendation |
-|---|---|---|
-| O1 | **Test-mode goldens (24-5-02).** The rule that a `@test` function may not be called or have its address taken (semantics 13, "Test And Coverage Diagnostics") is reported only by the bootstrap's `campc test` command. In a plain build the same call reports the availability error of 24-5-03 instead. The golden harness has no test-mode control. | Move 24-5-02 to EXCLUDED (runner and tooling evidence). The alternative is a new harness control that compiles in test mode; that is a harness feature, not a golden. |
-| O2 | **Executable and library output (24-7-01, -02, -09).** The root of a golden cannot be compiled as a library or as an executable by choice, so the entry-point diagnostics cannot be shown target-neutrally. | Keep the three rows SKIPPED with a ticket for artifact-kind selection on a golden root, or move them to EXCLUDED. Do not build a harness control only for them. |
-| O3 | **24-4-07 (a warning does not fail the program).** Warning goldens already exist: `10-1-12-unnecessaryUnsafeWarning`, `18-1-20` to `18-1-22` and `24-3-10`, each with output after the warnings. | Close the row by reference to those goldens, naming them in the row. If the owner wants a dedicated one it needs an approved ID and one more documented warning, not a copy of these. |
-| O4 | **Owner rule for `export` with `requires` (ticket `7770`).** Beta rejects an `export` declaration whose requirement is not a tautology, and reports it as a bare `SEMANTIC_INVALID`; the bootstrap accepts it. No language document states the rule. | Rule it, because an `api` golden that uses `requires` on `export` cannot be written until then (Section 7.3). |
-| O5 | **Lifetimes in `camp.api` (ticket `4748`).** The metadata records only a parameter's `escaped` bit. It records no `escaped` result, no `scoped(...)` or `unscoped(...)`, and no anchors. The storage choice (callable flag bits and parameter flags, or a row) is an open schema ruling. | Rule it before 24-2-03 is written (Section 5). |
-| O6 | **Projection rule P4-1.** At the `export` level a member prints only when its own visibility is `export`; a `public` member of an exported type does not print, because it is not on the external boundary (a struct's fields still print as its layout). Golden 24-3-01 shows it. | Confirm, or overrule and change 24-3-01 with the printer. |
-| O7 | **Closing with `decl.projection` deferred.** The coverage entry for export projections cannot be covered until beta analyzes `export X as Y` (tickets `72ed`, `3290`; they also block group 01 rows `01-1-14` to `01-1-17`). | Close group 24 with that one entry deferred and the tickets named. |
-| O8 | **Value `api` golden IDs.** The owner approved new value `api` goldens on 2026-11-08 without naming IDs. | Take the next free `24-3-` IDs at authoring, and confirm the names then (Section 7.2). |
+| ID | Ruling |
+|---|---|
+| O1 | **24-5-02 (a `@test` function may not be called or have its address taken) is EXCLUDED.** Only the bootstrap's `campc test` reports it; a plain build reports the availability error of 24-5-03 instead, and the golden harness has no test-mode control. The evidence belongs to the runner and tooling. The placeholder file is removed (excluded rows have no fixture). |
+| O2 | **24-7-01, -02, -09 stay SKIPPED**, blocked by ticket `68b2` (a golden root cannot select executable or library output). No harness control is built for them alone. |
+| O3 | **24-4-07 is not needed. The ID is free for reuse**: the row reads "unused (available for reuse)" and its placeholder is `24-4-07-unused.skip.camp`, like `03-3-09`. Warning goldens already exist (`10-1-12`, `18-1-20` to `18-1-22`, `24-3-10`). |
+| O4 | **OPEN: may an `export` declaration carry a `requires` condition?** See 2.1. |
+| O5 | **Lifetimes beyond `escaped` are not part of group 24.** `camp.api` records only a parameter's `escaped` bit, so an imported `escaped` result, `scoped(...)` or `unscoped(...)` cannot be checked in a consumer. Where to store them is a schema change owned by ticket `4748`; group 24 does not wait on it. Row 24-2-03 is narrowed to imported defaults and `constof` relationships, and its CHECKLIST text says lifetime anchors are carried by `4748`. When `4748` is taken up, store the kinds as flag bits (an `escaped` result on the callable, `scoped` and `unscoped` on the parameter) and the named anchors as one row per callable that maps a parameter to the parameters it anchors to. |
+| O6 | **Projection rule P4-1 confirmed.** At the `export` level a member prints only when its own visibility is `export`; a `public` member of an exported type does not print (a struct's fields still print as its layout). Golden 24-3-01 shows it. |
+| O7 | **Group 24 closes with `decl.projection` deferred.** The coverage entry for export projections waits for beta to analyze `export X as Y` (tickets `72ed`, `3290`, which also block group 01 rows `01-1-14` to `01-1-17`). |
+| O8 | **Value `api` golden IDs:** take the next free `24-3-` IDs at authoring and state each name when you author it. A new ID is still shown to the owner before it is used. |
+
+### 2.1 O4 in plain words
+
+Camp lets a declaration be switched on or off at build time: `requires (SOME_FACT)` before a declaration means "this exists
+only when `SOME_FACT` is true". `export` marks a declaration as part of a module's stable external boundary.
+
+The open question is whether those two may be combined:
+
+```camp
+requires (HAS_FAST_PATH)
+export int gated(int value) { return value; }
+```
+
+- **Beta** rejects it, for every condition that is not always true, and even when the build defines the fact as true.
+  The error is a bare `SEMANTIC_INVALID` with no explanation (ticket `7770`).
+- **The bootstrap** accepts it with the fact true or false.
+- **No document states a rule.** The check in beta's availability proof exists and has a semantics test, but nobody has
+  ruled that it is intended.
+
+Choices:
+
+1. **Reject it (beta's behavior).** An exported boundary then never changes shape with build facts. Cost: the language
+   documents must say so, beta needs a specific message, the bootstrap must be changed to match, and a `public`
+   declaration is the way to make something conditional.
+2. **Allow it (the bootstrap's behavior).** Beta's check is removed, and the metadata must record the condition on an
+   exported declaration. Both compilers then agree today.
+
+Recommendation: allow it only if you want a module to offer optional exported functions (for example a platform-specific
+one); otherwise reject it, because a consumer that links against `export` expects the same boundary for every build. Group
+24 needs the answer only to write one `api` golden that puts `requires` on an `export`; until you rule, the goldens keep
+`requires` on `public` (Section 7.3) and nothing else waits.
 
 ## 3. Working rules for the remaining goldens
 
@@ -82,7 +113,7 @@ Across Compilation Boundaries". Expect beta defects; record each with a repro in
 | Row | Show |
 |---|---|
 | 24-2-01 apiNamespaceReconstruction | The consumer reaches producer declarations by qualified lookup and through its own `using`; the producer's own `using` directives do not apply in the consumer. |
-| 24-2-03 apiCallableContracts | Imported defaults, `constof` relationships and lifetime anchors behave as in a source call. **Lifetimes beyond `escaped` are not in the metadata (O5).** Probe a consumer that violates a `scoped` anchor; if beta accepts it, either rule O5 and fix it first, or narrow the row to defaults and `constof` and record the rest as blocked by ticket `4748`. |
+| 24-2-03 apiCallableContracts | Imported defaults and `constof` relationships behave as in a source call. **Narrowed by O5:** lifetime anchors are not shown, because `camp.api` does not record them (ticket `4748`). Rewrite the CHECKLIST row to say so when the golden is authored. |
 | 24-2-04 apiInterfaceDispatch | Dispatch through an imported interface uses the producer's slots, interface bases, optional slots and default functions. |
 | 24-2-05 apiRetainedAllocator | A consumer deletes a producer-created retaining class without naming or reaching the private allocator. |
 | 24-2-06 apiInlineConstants | Imported scalar, enum, newtype and null constants fold in the consumer's constant expressions with no runtime definition. **Avoid an imported inline text constant:** `camp.api` has no value for one (ticket `0f2b`), so the consumer cannot use it. |
@@ -98,7 +129,6 @@ Across Compilation Boundaries". Expect beta defects; record each with a repro in
 | 24-4-02 invalidMemberRange (E) | A missing member, a missing static member and a call with no applicable overload are reported at the member name or call surface, not at the enclosing declaration (semantics 13, "Source Ranges"). | Same defect class as 24-4-01: check that the service maps the body code; otherwise it falls back to a whole-function `SEMANTIC_INVALID`. |
 | 24-4-05 primaryErrorSuppression (E) | After an unknown type or failed lookup, later uses of the same value report nothing further (semantics 13, "Analysis Diagnostics"). | **The bootstrap cascades**: after an availability error it also reports `String literal cannot implicitly convert to mutable type '#ERROR'`. Semantics 13 says to suppress that. File a bootstrap bug after confirming; the golden follows the document, and the row records the disagreement. |
 | 24-4-06 expandedSourceRange (E) | A failure inside generated code (an iterator yield, an async frame, a lambda capture, an interface thunk) is reported at the authored declaration or expression. | Pick cases the bootstrap also rejects, so ranges can be compared. |
-| 24-4-07 warningDoesNotFailProgram (W) | See O3. | |
 
 ### 6.2 Test attributes (24-5) and entry points (24-7)
 
@@ -113,9 +143,8 @@ with the bootstrap as oracle (probed 2026-11-09):
 | 24-5-06 factoryDeclarationPlacement (E) | `@factorytest` on a member or out-of-scope static member, and with a visibility modifier, is rejected; a runner signature problem is not a compiler error. | "`@factorytest` is valid only on top-level functions, not methods or out-of-scope static members." |
 | 24-5-09 testnameParameterRules (E) | At most one `@testname`; it must be an ordinary parameter (not `within` or `thrown`) of type `string` or `const char[]`; `@testname` outside a `@factorytest` is rejected. | See `dev/tests/Diagnostics/factorytest_testname_invalid`. |
 | 24-5-03 testonlyProductionIsolation (P/E) | A production declaration that uses a `@test`, `@testonly` or `@factorytest` declaration is an error. | In a build the bootstrap reports it as the unproven `TEST_MODULE` availability requirement (`dev/tests/Diagnostics/factorytest_production_dependency`). Beta needs the test attributes to imply `requires (TEST_MODULE)` with the flag false in a build. Do not copy the bootstrap's second `#ERROR` line (24-4-05). |
-| 24-5-02 testFunctionNotCallable (E) | See O1. | |
 
-Rows 24-7-01, -02 and -09 (entry diagnostics) wait on O2. Row 24-7-08 externWrapperCall (O): a generic wrapper that
+Rows 24-7-01, -02 and -09 (entry diagnostics) wait on ticket `68b2` (O2); 24-5-02 is excluded (O1). Row 24-7-08 externWrapperCall (O): a generic wrapper that
 forwards erased values into a named native function through an explicit `@symbol`. The only providers a golden can bind
 are the harness's `__intrinsic_log_*` functions, so use those as the named function (as 24-7-07 does) and carry integer,
 `long`, pointer and carrier arguments through the wrapper with explicit casts. The retired original used `T: integer`,
@@ -126,7 +155,7 @@ accepts `T: integer` as an undocumented alias. That is a defect to ticket if non
 
 ### 7.1 Excluded rows (no work; keep the rows)
 
-24-1-06, -07, -08; 24-3-02, -03; 24-4-08, -09; 24-5-04, -05, -07, -08, -10, -11, -12; 24-6-01 to -07. The owning modules
+24-1-06, -07, -08; 24-3-02, -03; 24-4-08, -09; 24-5-02, -04, -05, -07, -08, -10, -11, -12; 24-6-01 to -07. The owning modules
 hold the evidence: native symbol spelling, generated-symbol derivation, reserved names, source/ABI separation, stable
 IDs, diagnostic fields and LSP mapping, test discovery and factory behavior, targets and native emission. At closure
 confirm that each owning module has a test for its row's purpose; if one has not, file a ticket for that module rather
@@ -141,16 +170,16 @@ the golden.
 
 | Deferred entry | Work |
 |---|---|
-| `decl.static_field` | A value `api` golden with static fields (O8). |
+| `decl.static_field` | A value `api` golden with static fields (O8: next free `24-3-` ID). |
 | `decl.global` | The same golden or a second one, with globals. |
 | `value.residual` | An inline constant whose value depends on the target or a configuration fact, which keeps its expression form (for example `export inline nuint WORD_BITS = sizeof(nuint) * 8;`), and a foldable part that is still folded. |
-| `decl.projection` | Blocked by O7. |
+| `decl.projection` | Deferred by O7 (tickets `72ed`, `3290`). |
 
 ### 7.3 Authoring constraints for any new `api` golden
 
 These are traps the existing goldens avoid; each has an open ticket.
 
-- Put `requires` on `public`, not `export` (O4, `7770`).
+- Put `requires` on `public`, not `export` (O4 is open, `7770`).
 - Do not write an `inline` text constant (`0f2b`: no metadata value, so the golden fails as unspelled), and do not write
   an `inline` array, optional or delegate constant (`d5d9`: beta accepts it, the language does not).
 - A direct documentation attribute argument is capped at 96 characters (`366c`).
@@ -167,7 +196,7 @@ These are traps the existing goldens avoid; each has an open ticket.
 
 ## 8. Closure items
 
-- [ ] The 23 rows are PASSING or moved by O1 to O3 (24-7-01, -02, -09 by O2), and each CHECKLIST row states its state.
+- [ ] The 21 rows are PASSING, 24-7-01, -02 and -09 are activated or still carry ticket `68b2`, and each CHECKLIST row states its state (24-2-03 narrowed, O5).
 - [ ] Bootstrap bugs from Sections 4 and 6.1 are filed, or confirmed not to be bugs.
 - [ ] Coverage list has no deferred entry except `decl.projection` (O7), and the CHECKLIST rows for 24-3 match the goldens.
 - [ ] `tools/validate.sh` passes; targeted macOS runs pass: `testsuite24Attributes`, the camp-metadata, camp-service,
