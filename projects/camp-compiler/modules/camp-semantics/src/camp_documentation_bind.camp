@@ -31,6 +31,9 @@ struct DocumentationLinkSpan
 {
 	uint nameStart;
 	uint nameLength;
+	/// Set for a link whose target is already known: the reference of a `symbolof(...)` written in an attribute.
+	bool known;
+	SymbolId target;
 }
 
 /// The working storage for reading one comment.
@@ -47,6 +50,9 @@ struct DocumentationParse
 	escaped char[] work;
 	uint workLength;
 	uint unknownCount;
+	/// Set when the text is already in its lowered form (`%s` placeholders, `%%` for a percent sign), as the
+	/// string of a documentation attribute written with a `symbols:` list is.
+	bool lowered;
 }
 
 /// The lookups the binder makes: declarations by the offset they start at, and declarations by name.
@@ -412,6 +418,12 @@ uint documentationStartContext(DocumentationParse* parse, SemanticDocumentationK
 /// Adds the text of one line to a record: links become `%s`, a percent sign becomes `%%`, code spans stay literal.
 void documentationTransformText(DocumentationParse* parse, const char[] text, uint start, uint end)
 {
+	if (parse.lowered)
+	{
+		for (uint index = start; index < end; index++)
+			documentationAppendWork(parse, text[index]);
+		return;
+	}
 	bool inCode = false;
 	for (uint index = start; index < end; index++)
 	{
@@ -429,7 +441,7 @@ void documentationTransformText(DocumentationParse* parse, const char[] text, ui
 				close++;
 			if (close < end && close > index + 1)
 			{
-				DocumentationLinkSpan link = { parse.linkCharCount, close - index - 1 };
+				DocumentationLinkSpan link = { parse.linkCharCount, close - index - 1, false, (SymbolId)0 };
 				for (uint copy = index + 1; copy < close; copy++)
 					parse.linkChars[parse.linkCharCount++] = text[copy];
 				parse.links[parse.linkCount++] = link;
@@ -702,7 +714,9 @@ bool documentationAppendRecord(
 			return false;
 		link.textLength = span2.nameLength;
 		SymbolId target = (SymbolId)0;
-		if (!documentationResolveLink(symbols, signatures, index, symbol, signature, document, linkText, 0,
+		if (span2.known)
+			target = span2.target;
+		else if (!documentationResolveLink(symbols, signatures, index, symbol, signature, document, linkText, 0,
 			(uint)linkText.length, &target))
 			*unresolved = true;
 		link.target = target;
@@ -1198,11 +1212,166 @@ bool documentationFindFileDefault(
 	return false;
 }
 
+/// Finds the declaration a `symbolof(...)` names: a name, or a qualified name whose later parts each name a child
+/// of the part before (separated by `.` or `::`). Reports whether it resolved.
+bool documentationResolveSymbolof(
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures,
+	DocumentationIndex* index,
+	SymbolId owner,
+	DocumentId document,
+	const char[] text,
+	SymbolId* target)
+{
+	*target = (SymbolId)0;
+	uint length = (uint)text.length;
+	uint cursor = 0;
+	bool first = true;
+	SymbolId current = (SymbolId)0;
+	while (true)
+	{
+		uint end = cursor;
+		while (end < length && text[end] != '.' && text[end] != ':')
+			end++;
+		if (end == cursor)
+			return false;
+		if (first)
+		{
+			SemanticSignatureId none = default;
+			if (!documentationResolveLink(symbols, signatures, index, owner, none, document, text, cursor, end,
+				&current))
+				return false;
+			first = false;
+		}
+		else
+		{
+			const char[] wanted = text[cursor..end];
+			uint position = index.nameHeads[documentationNameBucket(wanted)];
+			uint found = 0;
+			while (position != 0 && found == 0)
+			{
+				SymbolDescriptor candidate = symbols.getSymbol(position - 1);
+				if (candidate.owner == current && documentationNameEquals(candidate.name, wanted))
+					found = position;
+				position = index.nameNext[position - 1];
+			}
+			if (found == 0)
+				return false;
+			current = symbols.getSymbol(found - 1).id;
+		}
+		if (end >= length)
+			break;
+		cursor = end + 1;
+		if (text[end] == ':' && cursor < length && text[cursor] == ':')
+			cursor++;
+	}
+	*target = current;
+	return true;
+}
+
+/// Reads the name a `symbolof(...)` node holds, without its white space, into [buffer]. Returns its length;
+/// [operand] is where the name is written.
+uint documentationSymbolofText(SyntaxTree* tree, SyntaxNodeDescriptor node, char[] buffer, TextSpan* operand)
+{
+	*operand = node.span;
+	uint first = 0;
+	uint last = node.span.length;
+	while (first < last && signatureSourceCharacter(tree, node.span.start + first) != '(')
+		first++;
+	while (last > first && signatureSourceCharacter(tree, node.span.start + last - 1) != ')')
+		last--;
+	uint length = 0;
+	uint operandStart = 0;
+	uint operandEnd = 0;
+	for (uint index = first + 1; index + 1 < last; index++)
+	{
+		char value = signatureSourceCharacter(tree, node.span.start + index);
+		if (documentationIsSpace(value))
+			continue;
+		if (operandEnd == 0)
+			operandStart = index;
+		operandEnd = index + 1;
+		if (length < (uint)buffer.length)
+			buffer[length++] = value;
+	}
+	if (operandEnd != 0)
+		*operand = { node.span.start + operandStart, operandEnd - operandStart };
+	return length;
+}
+
+/// Visits the `symbolof(...)` references written inside the attribute at [attributeSpan] and resolves each one.
+/// An unresolved reference is reported at its own expression when [parse] is null, and sets [broken]; with a
+/// [parse], each resolved reference is added as a known link of its first record instead. [count] is the number
+/// of references written. Returns false only when memory ran out.
+bool documentationVisitSymbolofs(
+	SyntaxTree* tree,
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures,
+	DocumentationIndex* index,
+	TextSpan attributeSpan,
+	SymbolId owner,
+	DocumentId document,
+	DocumentationParse* parse,
+	uint* count,
+	bool* broken)
+{
+	*count = 0;
+	uint first = 0;
+	uint end = 0;
+	tree.nodeIndexWindow(attributeSpan, out first, out end);
+	char[] buffer = default;
+	for (uint nodeIndex = first; nodeIndex < end; nodeIndex++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(nodeIndex, out node) || node.kind != SyntaxNodeKind.SYMBOLOF_EXPRESSION
+			|| !signatureSpanContains(attributeSpan, node.span))
+			continue;
+		*count = *count + 1;
+		if (buffer.elements == null)
+		{
+			within (default)
+				buffer = new char[attributeSpan.length + 1];
+			if (buffer.elements == null)
+				return false;
+		}
+		TextSpan operand = node.span;
+		uint length = documentationSymbolofText(tree, node, buffer, &operand);
+		const char[] text = buffer[0..length];
+		SymbolId target = (SymbolId)0;
+		if (!documentationResolveSymbolof(symbols, signatures, index, owner, document, text, &target))
+		{
+			*broken = true;
+			if (parse == null && signatureRecordFailure(signatures, signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.SYMBOLOF_UNRESOLVED, document, operand)))
+			{
+				within (default)
+					delete buffer;
+				return false;
+			}
+			continue;
+		}
+		if (parse != null)
+		{
+			DocumentationLinkSpan link = { parse.linkCharCount, length, true, target };
+			for (uint copy = 0; copy < length; copy++)
+				parse.linkChars[parse.linkCharCount++] = buffer[copy];
+			parse.links[parse.linkCount++] = link;
+		}
+	}
+	if (buffer.elements != null)
+		within (default)
+			delete buffer;
+	return true;
+}
+
 /// Translates the documentation attributes written directly on a declaration or callable into documentation
 /// records, as if the text had been written as the doc comment line `@name text`; the attribute is then marked
-/// translated, so the projection holds one spelling. An attribute written on a parameter stays an attribute.
-/// Returns false only when memory ran out.
+/// translated, so the projection holds one spelling. A `symbols:` list of `symbolof(...)` references supplies the
+/// links of the `%s` placeholders in the text; a reference that does not resolve is reported at its expression, on
+/// any attribute, and leaves a documentation attribute untranslated. An attribute written on a parameter stays an
+/// attribute. Returns false only when memory ran out.
 bool documentationBindAttributes(
+	SymbolIndexInput[] inputs,
 	SymbolIndex* symbols,
 	SemanticSignatureSet* signatures,
 	DocumentationIndex* index)
@@ -1211,7 +1380,19 @@ bool documentationBindAttributes(
 	for (uint position = 0; position < total; position++)
 	{
 		SemanticAttributeDescriptor attribute = signatures.attributeAt(position);
-		if (attribute.parameterAttribute)
+		SymbolId owner = attribute.symbol;
+		if (!attribute.signature.isNone())
+			owner = signatures.getSignature(attribute.signature).symbol;
+		if ((uint)owner == 0)
+			continue;
+		DocumentId document = symbols.getSymbol((uint)owner - 1).document;
+		SyntaxTree* tree = signatureSourceTree(inputs, document);
+		uint references = 0;
+		bool broken = false;
+		if (tree != null && !documentationVisitSymbolofs(tree, symbols, signatures, index, attribute.span, owner,
+			document, null, &references, &broken))
+			return false;
+		if (attribute.parameterAttribute || broken)
 			continue;
 		const char[] name = attribute.getName();
 		const char[] argument = attribute.getArgument();
@@ -1219,11 +1400,6 @@ bool documentationBindAttributes(
 		if (!documentationKindOfName(name, 0, (uint)name.length, &kind))
 			continue;
 		if (argument.length == 0 && kind != SemanticDocumentationKind.DEPRECATION)
-			continue;
-		SymbolId owner = attribute.symbol;
-		if (!attribute.signature.isNone())
-			owner = signatures.getSignature(attribute.signature).symbol;
-		if ((uint)owner == 0)
 			continue;
 		uint length = (uint)name.length + (uint)argument.length + 3;
 		char[] line = default;
@@ -1240,11 +1416,22 @@ bool documentationBindAttributes(
 			line[write++] = argument[copy];
 		line[write++] = '\n';
 		DocumentationParse parse = default;
-		bool bound = beginDocumentationParse(&parse, write);
+		bool bound = beginDocumentationParse(&parse, references == 0 ? write : write + attribute.span.length);
 		if (bound)
 		{
+			parse.lowered = references != 0;
 			documentationParseLines(&parse, line, write);
-			bound = documentationBindBlock(symbols, signatures, index, &parse, (uint)owner, attribute.span);
+			if (references != 0 && parse.contextCount != 0)
+			{
+				uint linked = 0;
+				bound = documentationVisitSymbolofs(tree, symbols, signatures, index, attribute.span, owner,
+					document, &parse, &linked, &broken);
+				DocumentationContext first = parse.contexts[0];
+				first.linkCount = parse.linkCount - first.linkStart;
+				parse.contexts[0] = first;
+			}
+			if (bound)
+				bound = documentationBindBlock(symbols, signatures, index, &parse, (uint)owner, attribute.span);
 		}
 		endDocumentationParse(&parse);
 		within (default)
@@ -1459,7 +1646,7 @@ internal SemanticSignatureBindResult bindSemanticDocumentation(
 		complete = documentationBindTree(tree, inputs[inputIndex].document, symbols, signatures, &index);
 	}
 	if (complete)
-		complete = documentationBindAttributes(symbols, signatures, &index);
+		complete = documentationBindAttributes(inputs, symbols, signatures, &index);
 	endDocumentationIndex(&index);
 	if (complete)
 		complete = documentationBindWarnings(symbols, signatures);
