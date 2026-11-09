@@ -1288,7 +1288,7 @@ The owner approved the 5b design and new value `api` golden IDs on 2026-11-08. 5
 
 Golden 24-3-09 (`api`, three self-checks) is new; 24-3-06 was edited (P5-11). `camp-metadata`, `camp-service`, `camp-cli`,
 `camp-packages`, `camp-semantics` and `camp-symbols` suites and goldens groups 01, 03, 15, 16, 22, 23 and 24 pass on macOS.
-Windows, Linux and the full golden suite were not run.
+Windows, Linux and the full golden suite were not run. Committed locally as `deaf9af3`; nothing is pushed.
 
 ## 14. Beta defects outside this plan
 
