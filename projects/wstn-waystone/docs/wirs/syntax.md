@@ -266,7 +266,13 @@ K7 EQU MUL(K6, K4)
 
 `OFFSETOF` takes the canonical numeric field label emitted by the disassembler.
 `BYTES` takes a declared `RODATA` name and may only initialize a global: the global starts as
-those bytes, followed by zero bytes up to its size.
+those bytes, followed by zero bytes up to its size. An optional second operand names an
+`ADDRESS` constant whose chain is applied after the bytes.
+`ADDRESS(G1, 8)` may only initialize a global too, or be chained from `BYTES` or another
+`ADDRESS`: it stores the address of the global with the canonical numeric label `G1` at byte
+offset 8 of the global being initialized, pointer-sized and little-endian. A third operand names
+the next `ADDRESS` constant, so one global can hold many addresses; a global initialized by an
+`ADDRESS` alone starts zeroed.
 `SIZEOF` and `ALIGNOF` take a declared type name. `ADD`, `SUB`, and `MUL` take
 two earlier constant names. Literal constants retain their explicit result type
 after `:`. In a type position, a primitive WIR spelling such as `c_int` may also
