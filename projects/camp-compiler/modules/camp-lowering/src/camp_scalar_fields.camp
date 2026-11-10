@@ -1,0 +1,478 @@
+namespace Camp;
+
+LoweringFieldId scalarField(ScalarLoweringState* state, SymbolId symbol)
+{
+	for (uint semanticField = 0; semanticField < state.types.getFieldCount(); semanticField++)
+	{
+		SemanticFieldDescriptor candidate = state.types.getField(semanticField);
+		if (candidate.getSymbol() == symbol)
+			scalarPrepareAggregateLayouts(state, candidate.getOwner());
+	}
+	return state.builder.findField(symbol);
+}
+
+/// Reports whether [symbol] names a static field, which lives in global storage
+/// rather than in an instance aggregate.
+internal bool scalarIsStaticField(ScalarLoweringState* state, SymbolId symbol)
+{
+	if ((uint)symbol == 0)
+		return false;
+	for (uint index = 0; index < state.types.getFieldCount(); index++)
+	{
+		SemanticFieldDescriptor field = state.types.getField(index);
+		if (field.getSymbol() == symbol)
+			return field.isStaticMember();
+	}
+	return false;
+}
+
+/// Records the addresses of other static storage that the initial value [initializer] of the global
+/// [global] holds. Each target gets its own slot first, so the relocations of one global stay together
+/// in the pool, and a target that refers back to [global] finds it already there.
+bool scalarPlaceGlobalRelocations(
+	ScalarBodyState* state,
+	LoweringGlobalId global,
+	SemanticConstantDescriptor initializer,
+	uint count)
+{
+	for (uint index = 0; index < count; index++)
+		if ((uint)scalarStaticFieldGlobal(state, state.shared.constants.getConstantRelocation(
+			initializer, index).target) == 0)
+			return false;
+	uint start = 0;
+	for (uint index = 0; index < count; index++)
+	{
+		SemanticConstantRelocation relocation = state.shared.constants.getConstantRelocation(initializer, index);
+		uint position = 0;
+		if (!state.shared.builder.appendRelocation(relocation.offset,
+			scalarStaticFieldGlobal(state, relocation.target), out position))
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return false;
+		}
+		if (index == 0)
+			start = position;
+	}
+	if (!state.shared.builder.setGlobalRelocations(global, start, count))
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return false;
+	}
+	return true;
+}
+
+/// Finds or creates the global slot backing the static field [symbol]. Only
+/// scalar and pointer fields have a single-slot representation; any other
+/// static field type fails as unsupported.
+internal LoweringGlobalId scalarStaticFieldGlobal(ScalarBodyState* state, SymbolId symbol)
+{
+	LoweringGlobalId existing = state.shared.builder.findGlobal(symbol);
+	if ((uint)existing != 0)
+		return existing;
+	for (uint index = 0; index < state.shared.types.getFieldCount(); index++)
+	{
+		SemanticFieldDescriptor field = state.shared.types.getField(index);
+		if (field.getSymbol() != symbol || !field.isStaticMember())
+			continue;
+		LoweringScalarType scalar = default;
+		SemanticTypeKind kind = state.shared.types.getType(field.getType()).getKind();
+		SemanticTypeLayout layout = getSemanticTypeLayout(state.shared.types, field.getType(),
+			state.shared.target);
+		SemanticTypeId storageType = field.getType();
+		bool expanded = scalarHasCompanion(state.shared, storageType);
+		if (expanded)
+		{
+			storageType = scalarPrepareReceiverContext(state.shared, storageType, symbol);
+			LoweringAggregateId globalAggregate = scalarMaterializedAggregate(state.shared, storageType);
+			if ((uint)globalAggregate != 0)
+			{
+				LoweringAggregateDescriptor shape = state.shared.builder.getAggregate((uint)globalAggregate - 1);
+				layout = { SemanticLayoutStatus.AVAILABLE, shape.getByteSize(), shape.getByteAlignment() };
+			}
+		}
+		// A by-value struct or class, expanded value or fixed array is inline storage reached by
+		// address, so a method call on a class held by value passes that address as `this`.
+		bool aggregate = kind == SemanticTypeKind.FIXED_ARRAY || kind == SemanticTypeKind.CLASS
+			|| scalarHasInlineStorage(state.shared, field.getType()) || expanded;
+		if (aggregate)
+			scalar = makeLoweringScalarType(LoweringScalarKind.POINTER, 0, true);
+		if (kind == SemanticTypeKind.GENERIC_PARAMETER || storageType.isNone()
+			|| (!aggregate && !scalarClassifyType(state.shared, field.getType(), out scalar))
+			|| !layout.available() || layout.byteSize == 0 || layout.byteAlignment == 0)
+		{
+			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+				scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()),
+				LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+			return (LoweringGlobalId)0;
+		}
+		SemanticConstantDescriptor initializer = state.shared.constants == null ? default
+			: state.shared.constants.findFieldInitializer(symbol);
+		bool hasInitializer = (uint)initializer.symbol != 0;
+		// A brace list on static storage arrives as the bytes of its layout; an expanded value has
+		// another layout, so only the inline storage the source layout describes can take them.
+		const byte[] initialBytes = hasInitializer && aggregate && !expanded
+			&& initializer.kind == SemanticConstantKind.BYTES
+			? state.shared.constants.getConstantBytes(initializer) : default;
+		// The addresses of other static storage the initial value holds, placed over its bytes.
+		uint relocationCount = hasInitializer && !expanded && initializer.kind == SemanticConstantKind.BYTES
+			? state.shared.constants.getConstantRelocationCount(initializer) : 0;
+		// A list whose every byte is zero keeps no bytes: the storage already starts zeroed.
+		if (hasInitializer && aggregate && !expanded && initializer.kind == SemanticConstantKind.BYTES
+			&& initialBytes.length == 0 && relocationCount == 0)
+			hasInitializer = false;
+		if (aggregate && hasInitializer && ((initialBytes.length == 0 && relocationCount == 0)
+			|| initialBytes.length > layout.byteSize))
+		{
+			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+				scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()),
+				LoweringDiagnosticDetail.UNSUPPORTED_SYNTAX);
+			return (LoweringGlobalId)0;
+		}
+		ulong bits = initializer.kind == SemanticConstantKind.BOOLEAN
+			? (initializer.booleanValue ? 1 : 0)
+			: initializer.kind == SemanticConstantKind.FLOATING
+				? initializer.floatingBits : (ulong)initializer.integerValue;
+		LoweringGlobalId appended = state.shared.builder.appendGlobal(symbol, storageType,
+			scalar, layout.byteSize, layout.byteAlignment, hasInitializer, bits, aggregate,
+			initialBytes);
+		if ((uint)appended == 0)
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return appended;
+		}
+		if (relocationCount != 0 && !scalarPlaceGlobalRelocations(state, appended, initializer, relocationCount))
+			return (LoweringGlobalId)0;
+		return appended;
+	}
+	scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+	return (LoweringGlobalId)0;
+}
+
+/// Returns the first lowered field of the source field [semanticIndex] of [owner]. Fields that
+/// expansion appended, such as the capability fields of one constructor, share one symbol, so
+/// the symbol alone names the first of them; this skips the lowered fields of the earlier ones.
+internal LoweringFieldId scalarSharedSymbolField(ScalarLoweringState* state, SemanticTypeId owner,
+	uint semanticIndex)
+{
+	if (state == null || owner.isNone() || semanticIndex >= state.types.getFieldCount())
+		return (LoweringFieldId)0;
+	owner = scalarAggregateStorageType(state, owner);
+	scalarPrepareAggregateLayouts(state, owner);
+	if (state.failed)
+		return (LoweringFieldId)0;
+	SymbolId symbol = state.types.getField(semanticIndex).getSymbol();
+	uint skip = 0;
+	uint ordinal = 0;
+	for (uint fieldIndex = 0; fieldIndex < semanticIndex; fieldIndex++)
+	{
+		SemanticFieldDescriptor before = state.types.getField(fieldIndex);
+		if (before.getOwner() != owner || before.isStaticMember())
+			continue;
+		SemanticFieldLayout beforeLayout = getSemanticFieldLayout(state.types, owner,
+			ordinal++, state.target);
+		if (before.getSymbol() != symbol || !beforeLayout.active)
+			continue;
+		SemanticTypeId beforeType = scalarMaterializeDeclaredGenericType(state, owner,
+			before.getType());
+		if (scalarIsOrdinaryArray(state, beforeType) || scalarIsOptional(state, beforeType)
+			|| scalarIsPlainContextCallable(state, beforeType))
+			skip += 2;
+		else if (scalarIsExpandedPointer(state, beforeType))
+			skip += scalarPointerLeafCount(state, beforeType);
+		else
+			skip++;
+	}
+	for (uint index = 0; index < state.builder.getFieldCount(); index++)
+	{
+		LoweringFieldDescriptor field = state.builder.getField(index);
+		if (field.getSymbol() != symbol || (uint)field.getAggregate() == 0
+			|| state.builder.getAggregate((uint)field.getAggregate() - 1).getType() != owner)
+			continue;
+		if (skip == 0)
+			return field.getId();
+		skip--;
+	}
+	return (LoweringFieldId)0;
+}
+
+internal LoweringFieldId scalarFieldForOwner(ScalarLoweringState* state, SymbolId symbol,
+	SemanticTypeId owner)
+{
+	if (state == null || owner.isNone())
+		return (LoweringFieldId)0;
+	owner = scalarAggregateStorageType(state, owner);
+	scalarPrepareAggregateLayouts(state, owner);
+	return state.builder.findFieldForOwner(symbol, owner);
+}
+
+internal SemanticTypeId scalarMaterializeDeclaredGenericType(ScalarLoweringState* state,
+	SemanticTypeId instance, SemanticTypeId type)
+{
+	if (state == null)
+		return type;
+	if (state.types.getType(instance).getKind() != SemanticTypeKind.GENERIC_INSTANCE)
+		instance = (SemanticTypeId)0;
+	return state.types.substituteGenericRepresentationType(instance, type, state.target);
+}
+
+internal LoweringValueId scalarFirstValueOperand(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value, LoweringBlockId block)
+{
+	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
+		if (operand.getOwner() == value.getId())
+			return scalarLowerValue(state, operand.getValue(), block);
+	}
+	return (LoweringValueId)0;
+}
+
+internal SemanticTypeId scalarFirstSemanticOperandType(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value)
+{
+	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
+		if (operand.getOwner() == value.getId() && !operand.getValue().isNone())
+			return state.executable.getValue((uint)operand.getValue() - 1).getType();
+	}
+	return (SemanticTypeId)0;
+}
+
+internal SemanticExecutableValueDescriptor scalarFirstSemanticOperandValue(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value)
+{
+	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
+		if (operand.getOwner() == value.getId() && !operand.getValue().isNone())
+			return state.executable.getValue((uint)operand.getValue() - 1);
+	}
+	return default;
+}
+
+internal SemanticTypeId scalarReceiverAggregateType(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value)
+{
+	// A `T* const` receiver only fixes the pointer, so its qualifier comes off first.
+	SemanticTypeId receiver = scalarUnqualifiedType(state.shared,
+		scalarFirstSemanticOperandType(state, value));
+	SemanticTypeDescriptor descriptor = state.shared.types.getType(receiver);
+	if (descriptor.getKind() == SemanticTypeKind.POINTER)
+	{
+		// A pointer to single-component erased storage points at the payload's storage, and
+		// a const pointee reads the same aggregate as a mutable one.
+		receiver = scalarUnqualifiedType(state.shared, descriptor.relatedType);
+		descriptor = state.shared.types.getType(receiver);
+	}
+	// A const receiver reads the same aggregate as a mutable one; the qualifier
+	// only constrains what the source may do with it.
+	if (descriptor.getKind() == SemanticTypeKind.QUALIFIED)
+		receiver = descriptor.relatedType;
+	return receiver;
+}
+
+internal ulong scalarElementStride(ScalarLoweringState* state, SemanticTypeId containerType)
+{
+	if (containerType.isNone() || state.target == null)
+		return 0;
+	SemanticTypeDescriptor container = state.types.getType(containerType);
+	SemanticPrimitiveKind stringElement = scalarPrimitiveStringElementType(state.types,
+		containerType);
+	SemanticTypeId element = (container.getKind() == SemanticTypeKind.ARRAY
+		|| container.getKind() == SemanticTypeKind.FIXED_ARRAY
+		|| container.getKind() == SemanticTypeKind.POINTER)
+		? container.relatedType : stringElement != SemanticPrimitiveKind.NONE
+			? state.types.getPrimitive(stringElement) : (SemanticTypeId)0;
+	if (element.isNone())
+		return 0;
+	element = state.types.substituteGenericRepresentationType((SemanticTypeId)0,
+		element, state.target);
+	SemanticTypeLayout layout = getSemanticTypeLayout(state.types, element, state.target);
+	return layout.available() ? layout.byteSize : 0;
+}
+
+/// Loads a stride persisted in a generic class before an element access appends its
+/// operands; the field load appends operands of its own and would split their run.
+internal LoweringValueId scalarPreloadElementStride(ScalarBodyState* state,
+	SemanticTypeId containerType, LoweringBlockId block)
+{
+	if (state == null || containerType.isNone()
+		|| scalarElementStride(state.shared, containerType) != 0)
+		return (LoweringValueId)0;
+	SemanticTypeDescriptor container = state.shared.types.getType(containerType);
+	if (container.getKind() != SemanticTypeKind.ARRAY
+		&& container.getKind() != SemanticTypeKind.FIXED_ARRAY
+		&& container.getKind() != SemanticTypeKind.POINTER)
+		return (LoweringValueId)0;
+	SemanticTypeId element = scalarUnqualifiedType(state.shared, container.relatedType);
+	if (state.shared.types.getType(element).getKind() != SemanticTypeKind.GENERIC_PARAMETER)
+		return (LoweringValueId)0;
+	for (uint index = 0; index < state.capabilityCount; index++)
+		if (state.capabilityKinds[index] == SemanticParameterKind.SIZEOF
+			&& state.capabilityTypes[index] == element)
+			return (LoweringValueId)0;
+	return scalarLoadPersistedClassCapability(state, SemanticParameterKind.SIZEOF, element,
+		(SemanticTypeId)0, block);
+}
+
+internal bool scalarAppendElementStride(ScalarBodyState* state, SemanticTypeId containerType,
+	LoweringBlockId block, SourceLocation location = default,
+	LoweringValueId preloaded = (LoweringValueId)0)
+{
+	if ((uint)preloaded != 0)
+	{
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)preloaded);
+		return true;
+	}
+	if (state == null || containerType.isNone())
+		return false;
+	// Prefer the offending expression's location over the whole declaration.
+	SourceLocation failureLocation = (uint)location.document != 0 ? location
+		: scalarSignatureLocation(state.shared.signatures, state.executable.getOwner());
+	SemanticTypeDescriptor container = state.shared.types.getType(containerType);
+	SemanticPrimitiveKind stringElement = scalarPrimitiveStringElementType(
+		state.shared.types, containerType);
+	SemanticTypeId element = (container.getKind() == SemanticTypeKind.ARRAY
+		|| container.getKind() == SemanticTypeKind.FIXED_ARRAY
+		|| container.getKind() == SemanticTypeKind.POINTER)
+		? container.relatedType : stringElement != SemanticPrimitiveKind.NONE
+			? state.shared.types.getPrimitive(stringElement) : (SemanticTypeId)0;
+	if (element.isNone())
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			failureLocation);
+		return false;
+	}
+	element = scalarUnqualifiedType(state.shared, element);
+	ulong stride = scalarElementStride(state.shared, containerType);
+	if (stride != 0)
+	{
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, stride);
+		return true;
+	}
+	if (state.shared.types.getType(element).getKind() == SemanticTypeKind.GENERIC_PARAMETER)
+	{
+		LoweringValueId size = scalarCapabilityValue(state, SemanticParameterKind.SIZEOF,
+			element, (SemanticTypeId)0, block);
+		if ((uint)size != 0)
+		{
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)size);
+			return true;
+		}
+		scalarFail(state.shared, MISSING_SIZE_CAPABILITY, state.executable.getOwner(),
+				failureLocation);
+		return false;
+	}
+	scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			failureLocation);
+	return false;
+}
+
+/// Stores the updated value of an increment or decrement through a target that is not a
+/// plain local: a static field, an instance field, an element or a dereferenced pointer.
+internal bool scalarStoreIncrementTarget(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor targetValue, LoweringValueId updated,
+	LoweringBlockId block, LoweringOriginId origin, uint index)
+{
+	if (targetValue.getKind() == SemanticExecutableValueKind.FIELD_ACCESS
+		&& scalarIsStaticField(state.shared, targetValue.getReferencedSymbol()))
+	{
+		LoweringGlobalId global = scalarStaticFieldGlobal(state,
+			targetValue.getReferencedSymbol());
+		if ((uint)global == 0 || state.shared.failed)
+			return false;
+		LoweringValueId storedStatic = scalarConvertUnmappedValue(state, block, origin,
+			updated, targetValue.getType());
+		if ((uint)storedStatic == 0 || state.shared.failed)
+			return false;
+		LoweringOperandId globalOperand = state.shared.builder.appendOperand(
+			LoweringOperandKind.GLOBAL, (uint)global);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)storedStatic);
+		scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, globalOperand, 2);
+		return true;
+	}
+	if (targetValue.getKind() == SemanticExecutableValueKind.FIELD_ACCESS)
+	{
+		LoweringValueId receiver = scalarFirstValueOperand(state, targetValue, block);
+		LoweringFieldId field = scalarFieldForOwner(state.shared,
+			targetValue.getReferencedSymbol(), scalarReceiverAggregateType(state, targetValue));
+		if ((uint)receiver == 0 || (uint)field == 0)
+		{
+			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+			return false;
+		}
+		LoweringFieldDescriptor fieldDescriptor = state.shared.builder.getField((uint)field - 1);
+		LoweringValueId stored = scalarConvertUnmappedValue(state, block, origin, updated,
+			fieldDescriptor.getType());
+		if ((uint)stored == 0 || state.shared.failed)
+			return false;
+		LoweringOperandId receiverOperand = state.shared.builder.appendOperand(
+			LoweringOperandKind.VALUE, (uint)receiver);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)stored);
+		state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
+		scalarEmitVoid(state, block, LoweringOpcode.FIELD_STORE, origin, receiverOperand, 3);
+		return true;
+	}
+	if (targetValue.getKind() == SemanticExecutableValueKind.ELEMENT_ACCESS)
+	{
+		// Convert before appending operands: a conversion instruction appends its own
+		// operands and would otherwise split the contiguous ELEMENT_STORE operand run.
+		LoweringValueId storedElement = scalarConvertUnmappedValue(state, block, origin,
+			updated, targetValue.getType());
+		if ((uint)storedElement == 0 || state.shared.failed)
+			return false;
+		LoweringValueId elementStride = scalarPreloadElementStride(state,
+			scalarFirstSemanticOperandType(state, targetValue), block);
+		uint elementOperandCount = 0;
+		LoweringOperandId elementFirst = scalarEmitCallOperands(state, targetValue, block,
+			true, false, &elementOperandCount);
+		if (state.shared.failed)
+			return false;
+		if (elementOperandCount != 2)
+		{
+			scalarFail(state.shared, INVALID_OPERAND, state.executable.getOwner());
+			return false;
+		}
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)storedElement);
+		if (!scalarAppendElementStride(state,
+			scalarFirstSemanticOperandType(state, targetValue), block, targetValue.getLocation(),
+			elementStride))
+			return false;
+		scalarEmitVoid(state, block, LoweringOpcode.ELEMENT_STORE, origin, elementFirst, 4);
+		return !state.shared.failed;
+	}
+	if (targetValue.getKind() == SemanticExecutableValueKind.DEREFERENCE)
+	{
+		LoweringValueId pointer = scalarDerefPointer(state, targetValue, block);
+		if ((uint)pointer == 0 || state.shared.failed)
+			return false;
+		LoweringOperandId pointerOperand = state.shared.builder.appendOperand(
+			LoweringOperandKind.VALUE, (uint)pointer);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)updated);
+		scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, pointerOperand, 2);
+		return true;
+	}
+	scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+		scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()));
+	return false;
+}
+
+internal LoweringValueId scalarDerefPointer(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor dereference, LoweringBlockId block)
+{
+	if (dereference.getOperandCount() != 1)
+	{
+		scalarFail(state.shared, INVALID_OPERAND, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	for (uint index = 0; index < state.executable.getOperandCount(); index++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(index);
+		if (operand.getOwner() == dereference.getId())
+			return scalarLowerValue(state, operand.getValue(), block);
+	}
+	scalarFail(state.shared, INVALID_OPERAND, state.executable.getOwner());
+	return (LoweringValueId)0;
+}

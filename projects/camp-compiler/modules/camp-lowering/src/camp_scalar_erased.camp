@@ -1,0 +1,372 @@
+namespace Camp;
+
+/// Returns the aggregate describing the erased `void<V>` storage [type], or zero when
+/// lowering has not described one.
+internal LoweringAggregateId scalarMaterializedAggregate(ScalarLoweringState* state, SemanticTypeId type)
+{
+	for (uint index = 0; index < state.builder.getAggregateCount(); index++)
+		if (state.builder.getAggregate(index).getType() == type)
+			return state.builder.getAggregate(index).getId();
+	return (LoweringAggregateId)0;
+}
+
+/// Rounds [value] up to a multiple of [alignment].
+ulong scalarAlignOffset(ulong value, uint alignment) => alignment <= 1 ? value
+	: (value + alignment - 1) / alignment * alignment;
+
+/// Returns the byte size of one component carried as [scalar].
+uint scalarComponentByteSize(ScalarLoweringState* state, LoweringScalarType scalar)
+{
+	if (scalar.getBitWidth() == 0)
+		return state.target.getDataLayout().getPointerByteSize();
+	return (scalar.getBitWidth() + 7) / 8;
+}
+
+/// Describes `void<T>` for the expanded [receiverType] as inline storage holding its two
+/// components in order, and returns that materialized type, or the none type on failure.
+internal SemanticTypeId scalarPrepareReceiverContext(ScalarLoweringState* state,
+	SemanticTypeId receiverType, SymbolId provenance)
+{
+	SemanticTypeCreateResult contextType = state.types.expansionWrapper(
+		SemanticTypeKind.ERASED, receiverType);
+	if (!contextType.succeeded())
+	{
+		scalarFail(state, UNSUPPORTED_OPERATION, (SemanticSignatureId)0, default,
+			LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (SemanticTypeId)0;
+	}
+	return scalarPrepareErasedStorage(state, contextType.type, provenance);
+}
+
+/// Returns the inline storage that holds the payload of the optional [type] in place, or the
+/// none type when the payload is a scalar or [type] is not an optional.
+/// @remarks A by-value struct or callable payload is its own storage. An array or optional
+/// payload is held as one `void<P>` object of its components, so an optional's payload is
+/// always one value: the address of that storage.
+internal SemanticTypeId scalarOptionalPayloadStorage(ScalarLoweringState* state, SemanticTypeId type,
+	SymbolId provenance)
+{
+	if (!scalarIsOptional(state, type))
+		return (SemanticTypeId)0;
+	SemanticTypeId payload = scalarUnqualifiedType(state,
+		state.types.getType(scalarUnqualifiedType(state, type)).relatedType);
+	if (scalarHasInlineStorage(state, payload))
+		return payload;
+	if (scalarIsContextCallable(state, payload))
+		return scalarPrepareCallableCarrier(state, payload, provenance) ? payload
+			: (SemanticTypeId)0;
+	if (scalarIsOrdinaryArray(state, payload) || scalarIsOptional(state, payload))
+		return scalarPrepareReceiverContext(state, payload, provenance);
+	return (SemanticTypeId)0;
+}
+
+/// Reports whether [type] is inline storage that a value carries as its address: a by-value
+/// struct, a callable carrier or a `void<P>` object of components.
+internal bool scalarIsInlineComponentStorage(ScalarLoweringState* state, SemanticTypeId type) =>
+	scalarHasInlineStorage(state, type) || scalarIsContextCallable(state, type)
+		|| !scalarExpandedErasedStorage(state, type).isNone();
+
+/// Reports whether the payload of the optional [type] is an array or optional held in a
+/// `void<P>` object, so its components are packed into and unpacked from that storage.
+internal bool scalarOptionalPayloadIsPacked(ScalarLoweringState* state, SemanticTypeId type)
+{
+	if (!scalarIsOptional(state, type))
+		return false;
+	SemanticTypeId payload = scalarUnqualifiedType(state,
+		state.types.getType(scalarUnqualifiedType(state, type)).relatedType);
+	return scalarIsOrdinaryArray(state, payload) || scalarIsOptional(state, payload);
+}
+
+/// Returns the erased storage type [type] names when it holds an expanded array or optional,
+/// and the none type otherwise.
+/// @remarks Such storage is one object of component fields. Erased storage of any other
+/// payload is the payload's own storage.
+internal SemanticTypeId scalarExpandedErasedStorage(ScalarLoweringState* state, SemanticTypeId type)
+{
+	if (state == null || type.isNone())
+		return (SemanticTypeId)0;
+	SemanticTypeId storage = scalarUnqualifiedType(state, type);
+	SemanticTypeDescriptor descriptor = state.types.getType(storage);
+	if (descriptor.getKind() != SemanticTypeKind.ERASED)
+		return (SemanticTypeId)0;
+	SemanticTypeId payload = scalarUnqualifiedType(state, descriptor.relatedType);
+	return scalarErasedPayloadIsExpanded(state, payload)
+		? storage : (SemanticTypeId)0;
+}
+
+/// Returns the expanded erased storage that [pointerType] points at, or the none type.
+internal SemanticTypeId scalarPointeeErasedStorage(ScalarLoweringState* state, SemanticTypeId pointerType)
+{
+	if (state == null || pointerType.isNone())
+		return (SemanticTypeId)0;
+	SemanticTypeDescriptor pointer = state.types.getType(scalarUnqualifiedType(state, pointerType));
+	if (pointer.getKind() != SemanticTypeKind.POINTER)
+		return (SemanticTypeId)0;
+	return scalarExpandedErasedStorage(state, pointer.relatedType);
+}
+
+/// Returns the expanded erased storage of each element of the array [containerType], or the
+/// none type.
+internal SemanticTypeId scalarElementErasedStorage(ScalarLoweringState* state, SemanticTypeId containerType)
+{
+	if (state == null || containerType.isNone())
+		return (SemanticTypeId)0;
+	SemanticTypeDescriptor container = state.types.getType(scalarUnqualifiedType(state,
+		containerType));
+	if (container.getKind() != SemanticTypeKind.ARRAY
+		&& container.getKind() != SemanticTypeKind.POINTER)
+		return (SemanticTypeId)0;
+	return scalarExpandedErasedStorage(state, container.relatedType);
+}
+
+/// Describes erased storage that holds an expanded array or optional as inline storage with one
+/// field per component, and returns [erasedType], or the none type on failure.
+internal SemanticTypeId scalarPrepareErasedStorage(ScalarLoweringState* state,
+	SemanticTypeId erasedType, SymbolId provenance)
+{
+	if ((uint)scalarMaterializedAggregate(state, erasedType) != 0)
+		return erasedType;
+	SemanticTypeId receiverType = state.types.getType(erasedType).relatedType;
+	SemanticTypeCreateResult contextType = { OperationStatus.OK, erasedType, default };
+	SemanticTypeId companionType = scalarCompanionType(state, receiverType);
+	SemanticTypeId primaryType = scalarIsOrdinaryArray(state, receiverType)
+		|| scalarIsContextCallable(state, receiverType)
+		? semanticExpandedLeafType(state.types, receiverType, 0, state.target) : receiverType;
+	LoweringScalarType payload = default;
+	LoweringScalarType companion = default;
+	if (state.target == null || (uint)provenance == 0
+		|| !scalarClassifyType(state, primaryType, out payload)
+		|| !scalarClassifyType(state, companionType, out companion))
+	{
+		scalarFail(state, UNSUPPORTED_OPERATION, (SemanticSignatureId)0, default,
+			LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (SemanticTypeId)0;
+	}
+	uint pointerLeaves = scalarPointerLeafCount(state, receiverType);
+	if (pointerLeaves > 2)
+	{
+		uint pointerSize = state.target.getDataLayout().getPointerByteSize();
+		uint pointerAlignment = state.target.getDataLayout().getPointerByteAlignment();
+		LoweringAggregateId aggregate = state.builder.appendAggregate(erasedType, provenance,
+			(ulong)pointerSize * pointerLeaves, pointerAlignment);
+		if ((uint)aggregate == 0) return (SemanticTypeId)0;
+		for (uint leaf = 0; leaf < pointerLeaves; leaf++)
+			if ((uint)state.builder.appendField(aggregate, provenance,
+				(leaf == 0 ? receiverType : semanticExpandedLeafType(state.types, receiverType, leaf, state.target)),
+				payload, (ulong)pointerSize * leaf, pointerSize, pointerAlignment, pointerSize) == 0)
+				return (SemanticTypeId)0;
+		return (uint)state.builder.appendStorage(erasedType, LoweringStorageKind.VALUE,
+			LoweringStorageFlags.NONE, aggregate, (ulong)pointerSize * pointerLeaves, pointerAlignment) != 0
+			? erasedType : (SemanticTypeId)0;
+	}
+	// An optional's inline payload is held in place, so its first field is that storage.
+	SemanticTypeId payloadType = primaryType;
+	uint payloadSize = scalarComponentByteSize(state, payload);
+	uint payloadAlignment = payloadSize;
+	SemanticTypeId payloadStorage = scalarOptionalPayloadStorage(state, receiverType,
+		provenance);
+	if (state.failed)
+		return (SemanticTypeId)0;
+	if (!payloadStorage.isNone())
+	{
+		SemanticTypeLayout payloadLayout = getSemanticTypeLayout(state.types, payloadStorage,
+			state.target);
+		if (!payloadLayout.available())
+		{
+			scalarFail(state, UNSUPPORTED_OPERATION, (SemanticSignatureId)0, default,
+				LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+			return (SemanticTypeId)0;
+		}
+		payloadType = payloadStorage;
+		payloadSize = (uint)payloadLayout.byteSize;
+		payloadAlignment = payloadLayout.byteAlignment;
+	}
+	uint companionSize = scalarComponentByteSize(state, companion);
+	uint alignment = payloadAlignment > companionSize ? payloadAlignment : companionSize;
+	ulong companionOffset = scalarAlignOffset(payloadSize, companionSize);
+	ulong byteSize = scalarAlignOffset(companionOffset + companionSize, alignment);
+	LoweringAggregateId aggregate = state.builder.appendAggregate(contextType.type, provenance,
+		byteSize, alignment);
+	if ((uint)aggregate == 0
+		|| (uint)state.builder.appendField(aggregate, provenance, payloadType, payload, 0,
+			payloadSize, payloadAlignment, payloadSize) == 0
+		|| (uint)state.builder.appendField(aggregate, provenance, companionType, companion,
+			companionOffset, companionSize, companionSize, companionSize) == 0
+		|| (uint)state.builder.appendStorage(contextType.type, LoweringStorageKind.VALUE,
+			LoweringStorageFlags.NONE, aggregate, byteSize, alignment) == 0)
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, (SemanticSignatureId)0);
+		return (SemanticTypeId)0;
+	}
+	return contextType.type;
+}
+
+/// Returns the expanded erased storage that the value [addressed] occupies, or the none type:
+/// an erased local, a dereference of a pointer to erased storage, or an element of an array of it.
+internal SemanticTypeId scalarAddressedErasedStorage(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor addressed)
+{
+	if (addressed.getKind() == SemanticExecutableValueKind.LOAD && !addressed.getLocal().isNone())
+		return scalarExpandedErasedStorage(state.shared, scalarBodyType(state,
+			state.executable.getLocal((uint)addressed.getLocal() - 1).getType()));
+	if (addressed.getKind() == SemanticExecutableValueKind.DEREFERENCE)
+		return scalarPointeeErasedStorage(state.shared, scalarBodyType(state,
+			scalarFirstSemanticOperandType(state, addressed)));
+	if (addressed.getKind() == SemanticExecutableValueKind.ELEMENT_ACCESS)
+		return scalarElementErasedStorage(state.shared, scalarBodyType(state,
+			scalarFirstSemanticOperandType(state, addressed)));
+	return (SemanticTypeId)0;
+}
+
+/// Loads the components of the `V` held in the erased [storage] at [address] as one value.
+internal LoweringValueId scalarLoadErasedComponents(ScalarBodyState* state, LoweringValueId address,
+	SemanticTypeId storage, LoweringBlockId block, LoweringOriginId origin, uint index)
+{
+	if ((uint)address == 0 || (uint)scalarMaterializedAggregate(state.shared, storage) == 0)
+	{
+		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	LoweringAggregateDescriptor shape = state.shared.builder.getAggregate(
+		(uint)scalarMaterializedAggregate(state.shared, storage) - 1);
+	LoweringValueId components = (LoweringValueId)0;
+	uint leaves = scalarPointerLeafCount(state.shared, state.shared.types.getType(storage).relatedType);
+	uint count = leaves > 2 ? leaves : 2;
+	for (uint component = 0; component < count; component++)
+	{
+		LoweringFieldId field = (LoweringFieldId)(shape.getFirstField() + component);
+		SemanticTypeId fieldType = state.shared.builder.getField((uint)field - 1).getType();
+		LoweringOperandId first = state.shared.builder.appendOperand(
+			LoweringOperandKind.VALUE, (uint)address);
+		state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
+		// An inline payload is read as the address of the field that holds it.
+		LoweringOpcode opcode = LoweringOpcode.FIELD_LOAD;
+		LoweringValueCategory category = LoweringValueCategory.FIELD;
+		if (component == 0 && scalarIsInlineComponentStorage(state.shared, fieldType))
+		{
+			opcode = LoweringOpcode.ADDRESS_OF;
+			category = LoweringValueCategory.ADDRESS;
+		}
+		LoweringValueId loaded = scalarEmitUnmappedValue(state, block, opcode, fieldType,
+			category, origin, first, 2);
+		if ((uint)loaded == 0 || state.shared.failed)
+			return (LoweringValueId)0;
+		if (component == 0)
+		{
+			state.values[index] = loaded;
+			components = loaded;
+		}
+		else if (component + 1 == count)
+			state.companions[index] = loaded;
+		else
+			state.pointerValues[index * 32 + component] = loaded;
+	}
+	SemanticTypeId payloadType = state.shared.types.getType(storage).relatedType;
+	if (scalarIsContextCallable(state.shared, payloadType))
+	{
+		fixed LoweringValueId[2] callableLeaves = default;
+		callableLeaves[0] = components;
+		callableLeaves[1] = state.companions[index];
+		components = scalarPackLogicalLeaves(state, payloadType, callableLeaves[..], 0, block, origin);
+		state.values[index] = components;
+	}
+	return components;
+}
+
+/// Expands a pointer to the erased [storage] into the distributive pointer to its `V`: one
+/// pointer to each component field of that one storage object, from a single evaluation of
+/// the source pointer.
+internal LoweringValueId scalarLowerErasedPointerExpansion(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value, SemanticTypeId storage, LoweringBlockId block,
+	LoweringOriginId origin, uint index)
+{
+	if (scalarPrepareErasedStorage(state.shared, storage, state.executable.getOwnerSymbol()).isNone())
+		return (LoweringValueId)0;
+	LoweringValueId address = scalarFirstValueOperand(state, value, block);
+	if ((uint)address == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringAggregateDescriptor shape = state.shared.builder.getAggregate(
+		(uint)scalarMaterializedAggregate(state.shared, storage) - 1);
+	SemanticTypeId resultType = scalarBodyType(state, value.getType());
+	uint leaves = scalarPointerLeafCount(state.shared, resultType);
+	uint count = leaves > 2 ? leaves : 2;
+	LoweringValueId primary = (LoweringValueId)0;
+	for (uint component = 0; component < count; component++)
+	{
+		LoweringFieldId field = (LoweringFieldId)(shape.getFirstField() + component);
+		LoweringOperandId first = state.shared.builder.appendOperand(
+			LoweringOperandKind.VALUE, (uint)address);
+		state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
+		LoweringValueId leaf = scalarEmitUnmappedValue(state, block, LoweringOpcode.ADDRESS_OF,
+			semanticExpandedLeafType(state.shared.types, resultType, component, state.shared.target),
+			LoweringValueCategory.ADDRESS, origin, first, 2);
+		if ((uint)leaf == 0 || state.shared.failed)
+			return (LoweringValueId)0;
+		if (component == 0)
+		{
+			state.values[index] = leaf;
+			primary = leaf;
+		}
+		else if (component + 1 == count)
+			state.companions[index] = leaf;
+		else
+			state.pointerValues[index * 32 + component] = leaf;
+	}
+	return primary;
+}
+
+/// Stores the components of a `V` into the erased [storage] at [address].
+internal bool scalarStoreErasedComponents(ScalarBodyState* state, LoweringValueId address,
+	SemanticTypeId storage, LoweringValueId primary, LoweringValueId companion,
+	LoweringBlockId block, LoweringOriginId origin)
+{
+	SemanticTypeId payloadType = state.shared.types.getType(storage).relatedType;
+	if (scalarIsContextCallable(state.shared, payloadType) && (uint)primary != 0)
+	{
+		companion = scalarInlineLeaf(state, payloadType, primary, 1, false, block, origin);
+		primary = scalarInlineLeaf(state, payloadType, primary, 0, false, block, origin);
+	}
+	if ((uint)address == 0 || (uint)primary == 0 || (uint)companion == 0
+		|| (uint)scalarMaterializedAggregate(state.shared, storage) == 0)
+	{
+		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+		return false;
+	}
+	LoweringAggregateDescriptor shape = state.shared.builder.getAggregate(
+		(uint)scalarMaterializedAggregate(state.shared, storage) - 1);
+	uint leaves = scalarPointerLeafCount(state.shared, state.shared.types.getType(storage).relatedType);
+	uint count = leaves > 2 ? leaves : 2;
+	for (uint component = 0; component < count; component++)
+	{
+		LoweringFieldId field = (LoweringFieldId)(shape.getFirstField() + component);
+		LoweringValueId componentValue = component == 0 ? primary : component + 1 == count ? companion
+			: scalarPointerLeafFromPrimary(state, primary, component, block);
+		LoweringOperandId first = state.shared.builder.appendOperand(
+			LoweringOperandKind.VALUE, (uint)address);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)componentValue);
+		state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
+		scalarEmitVoid(state, block, LoweringOpcode.FIELD_STORE, origin, first, 3);
+		if (state.shared.failed)
+			return false;
+	}
+	return true;
+}
+
+/// Packs the components of a `V` into a compiler-created local of the erased [storage] and
+/// returns that local's address, which carries the value as one component.
+internal LoweringValueId scalarPackErasedComponents(ScalarBodyState* state, LoweringValueId primary,
+	LoweringValueId companion, SemanticTypeId storage, LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	LoweringLocalId local = scalarAppendStorageTemporary(state, storage, origin);
+	if ((uint)local == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)local);
+	LoweringValueId address = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD, storage,
+		LoweringValueCategory.LOCAL, origin, operand, 1);
+	if (!scalarStoreErasedComponents(state, address, storage, primary, companion, block, origin))
+		return (LoweringValueId)0;
+	return address;
+}

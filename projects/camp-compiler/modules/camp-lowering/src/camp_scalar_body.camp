@@ -1,0 +1,607 @@
+namespace Camp;
+
+internal void lowerScalarBody(ScalarBodyState* state)
+{
+	// A dispatch stub has no statements of its own: it keeps the method's parameter
+	// declarations and forwards them through the slot in its one block.
+	uint statementBlockCount = state.dispatchStub ? 0 : state.executable.getStatementCount();
+	state.dispatchFirstInstruction = state.shared.builder.getInstructionCount();
+	for (uint blockIndex = 0; blockIndex < statementBlockCount; blockIndex++)
+	{
+		state.statementBlocks[blockIndex] = state.shared.builder.appendBlock(state.body, 0, 0);
+		if ((uint)state.statementBlocks[blockIndex] == 0) scalarFail(state.shared,
+			CAPACITY_EXCEEDED, state.executable.getOwner());
+	}
+	if (statementBlockCount == 0)
+	{
+		state.statementBlocks[0] = state.shared.builder.appendBlock(state.body, 0, 0);
+		if ((uint)state.statementBlocks[0] == 0)
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return;
+		}
+	}
+	// Lowering-local ordinals are physical callable positions. Source identity
+	// remains in the semantic signature and ABI expansion component mapping.
+	uint parameterOrdinal = 0;
+	if (scalarLambdaHasContext(state))
+	{
+		scalarSeedLambdaContext(state, &parameterOrdinal);
+		if (state.shared.failed)
+			return;
+	}
+	for (uint localIndex = 0; localIndex < state.executable.getLocalCount(); localIndex++)
+	{
+		SemanticExecutableLocalDescriptor local = state.executable.getLocal(localIndex);
+		if (state.dispatchStub && !local.isParameter())
+			continue;
+		SemanticTypeId localType = scalarBodyType(state, local.getType());
+		SemanticTypeId erasedLocal = scalarExpandedErasedStorage(state.shared, localType);
+		if (!erasedLocal.isNone() && scalarPrepareErasedStorage(state.shared, erasedLocal,
+			state.executable.getOwnerSymbol()).isNone())
+			return;
+		scalarPrepareAggregateLayouts(state.shared, localType);
+		if (state.shared.failed)
+			return;
+		LoweringOriginId origin = scalarOrigin(state, local.getSyntax(), local.getLocation(),
+			state.executable.getOwnerSymbol());
+		if (local.isParameter() && (scalarIsContextCallable(state.shared, localType)
+			|| scalarIsOptional(state.shared, localType)
+				&& semanticExpandedLeafCount(state.shared.types, localType, state.shared.target) > 2))
+		{
+			if (!scalarSeedBoundaryParameter(state, local, localIndex, localType, origin, &parameterOrdinal))
+				scalarFail(state.shared, INVALID_BODY, state.executable.getOwner(), local.getLocation());
+			if (state.shared.failed) return;
+			continue;
+		}
+		LoweringValueCategory category = local.isParameter()
+			? LoweringValueCategory.PARAMETER : LoweringValueCategory.LOCAL;
+		// Result storage follows the source parameters and precedes supplied ones.
+		if (local.isParameter() && (uint)state.returnCompanionAddress == 0
+			&& scalarParameterIsSupplied(state, local))
+		{
+			scalarSeedReturnCompanionParameter(state);
+			if (state.shared.failed) return;
+			if ((uint)state.returnCompanionAddress != 0)
+				parameterOrdinal += semanticExpandedLeafCount(state.shared.types,
+					scalarSignatureCompanionResult(state.shared, state.shared.signatures.getSignature(state.executable.getOwner())),
+					state.shared.target) - 1;
+		}
+		if (local.isParameter() && (uint)state.resultStorage == 0
+			&& scalarParameterIsSupplied(state, local)
+			&& !scalarSeedErasedResultParameter(state, &parameterOrdinal))
+			return;
+		LoweringScalarType scalar = default;
+		if (!scalarClassifyType(state.shared, localType, out scalar))
+		{
+			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(), local.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+			return;
+		}
+		// A scalar `in` or `out` parameter receives the address of the caller's slot, and an
+		// `in` or `out void<V>` the address of the caller's object.
+		if (scalarIsScalarReferenceParameter(state, local) || scalarIsErasedReferenceLocal(state, local))
+			scalar = scalarTargetPointer(state.shared, LoweringScalarKind.POINTER);
+		// An `out` optional would need the addresses of both components.
+		if (local.isParameter() && scalarIsOptional(state.shared, localType)
+			&& scalarParameterHasFlag(state, local, SemanticParameterFlags.OUT))
+		{
+			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+				local.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+			return;
+		}
+		uint ordinal = local.isParameter() ? parameterOrdinal++ : localIndex;
+		// A local optional with an inline payload owns that payload's storage.
+		SemanticTypeId storedType = localType;
+		// A by-value construction of a generic struct is held in the storage of its declaration.
+		if (!local.isParameter() && scalarHasInlineStorage(state.shared, localType))
+			storedType = scalarAggregateStorageType(state.shared, scalarUnqualifiedType(
+				state.shared, localType));
+		if (!local.isParameter())
+		{
+			SemanticTypeId payloadStorage = scalarOptionalPayloadStorage(state.shared, localType,
+				state.executable.getOwnerSymbol());
+			if (state.shared.failed)
+				return;
+			if (!payloadStorage.isNone())
+				storedType = payloadStorage;
+		}
+		state.locals[localIndex] = state.shared.builder.appendLocal(state.body, storedType, scalar,
+			(SymbolId)0, category, origin, ordinal);
+		if ((uint)state.locals[localIndex] == 0) scalarFail(state.shared, CAPACITY_EXCEEDED,
+			state.executable.getOwner());
+		if (local.isParameter())
+		{
+			LoweringOperandId operand = state.shared.builder.appendOperand(
+				LoweringOperandKind.LOCAL, (uint)state.locals[localIndex]);
+			scalarEmitUnmappedValue(state, state.statementBlocks[0], LoweringOpcode.PARAMETER,
+				localType, LoweringValueCategory.PARAMETER, origin, operand, 1);
+		}
+		if (scalarHasCompanion(state.shared, localType))
+		{
+			uint pointerCount = scalarPointerLeafCount(state.shared, localType);
+			for (uint leaf = 1; leaf + 1 < pointerCount; leaf++)
+			{
+				SemanticTypeId leafType = semanticExpandedLeafType(state.shared.types, localType, leaf, state.shared.target);
+				LoweringLocalId leafLocal = state.shared.builder.appendLocal(state.body, leafType,
+					scalarTargetPointer(state.shared, LoweringScalarKind.POINTER), (SymbolId)0, category,
+					origin, local.isParameter() ? parameterOrdinal++ : localIndex);
+				state.pointerLocals[localIndex * 32 + leaf] = leafLocal;
+				if ((uint)leafLocal == 0) { scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner()); return; }
+				if (local.isParameter())
+					scalarEmitUnmappedValue(state, state.statementBlocks[0], LoweringOpcode.PARAMETER,
+						leafType, LoweringValueCategory.PARAMETER, origin,
+						state.shared.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)leafLocal), 1);
+			}
+			LoweringScalarType lengthScalar = default;
+			SemanticTypeId lengthType = scalarCompanionType(state.shared, localType);
+			if (lengthType.isNone() || !scalarClassifyType(state.shared, lengthType, out lengthScalar))
+			{
+				scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+					local.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+				return;
+			}
+			// An `out T[]` receives addresses for both physical components.  The
+			// elements carrier is already pointer-shaped; the sibling length carrier
+			// must likewise be a pointer rather than a by-value `nuint`.
+			if (local.isParameter() && scalarParameterHasFlag(state, local,
+				SemanticParameterFlags.OUT))
+				lengthScalar = scalarTargetPointer(state.shared, LoweringScalarKind.POINTER);
+			state.companionLocals[localIndex] = state.shared.builder.appendLocal(state.body,
+				lengthType, lengthScalar, (SymbolId)0, category, origin,
+				local.isParameter() ? parameterOrdinal++ : localIndex);
+			if ((uint)state.companionLocals[localIndex] == 0)
+			{
+				scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+				return;
+			}
+			if (local.isParameter())
+			{
+				LoweringOperandId lengthOperand = state.shared.builder.appendOperand(
+					LoweringOperandKind.LOCAL, (uint)state.companionLocals[localIndex]);
+				scalarEmitUnmappedValue(state, state.statementBlocks[0],
+					LoweringOpcode.PARAMETER, lengthType, LoweringValueCategory.PARAMETER,
+					origin, lengthOperand, 1);
+			}
+		}
+		// A parameter that a lambda holds by address needs storage that has one.
+		if (local.isParameter() && !scalarIsScalarReferenceParameter(state, local)
+			&& scalarParameterIsCaptured(state, local))
+		{
+			scalarSpillParameter(state, localIndex, localType, storedType, origin);
+			if (state.shared.failed)
+				return;
+		}
+	}
+	if ((uint)state.resultStorage == 0 && !scalarSeedErasedResultParameter(state, &parameterOrdinal))
+		return;
+	scalarSeedReturnCompanionParameter(state);
+	if (state.shared.failed)
+		return;
+	scalarSeedCapabilityParameters(state);
+	if (state.shared.failed)
+		return;
+	scalarSeedCapturedEvidence(state);
+	if (state.shared.failed)
+		return;
+	scalarPersistConstructorCapabilities(state, state.statementBlocks[0]);
+	if (state.shared.failed)
+		return;
+	if (state.dispatchStub)
+	{
+		scalarEmitDispatchStubBody(state);
+		return;
+	}
+	// A root runs the vtable initializer first: WIR has no static function-address data, so
+	// the class tables are stored once at the start of the program.
+	if (state.rootInit)
+	{
+		LoweringOperandId initializer = state.shared.builder.appendOperand(
+			LoweringOperandKind.INITIALIZER, (uint)state.shared.initializerSymbol);
+		scalarEmitVoid(state, state.statementBlocks[0], LoweringOpcode.CALL_DIRECT,
+			state.rootOrigin, initializer, 1);
+		if (state.shared.failed)
+			return;
+	}
+	scalarHoistErasedLocalStorage(state);
+	if (state.shared.failed)
+		return;
+	if (state.executable.getStatementCount() == 0)
+	{
+		scalarEmitDestructorChain(state, state.statementBlocks[0], state.rootOrigin);
+		if (state.shared.failed)
+			return;
+		scalarEmitThrownSuccess(state, state.statementBlocks[0], state.rootOrigin);
+		scalarEmitVoid(state, state.statementBlocks[0], LoweringOpcode.RETURN, state.rootOrigin);
+		return;
+	}
+	for (uint statementIndex = 0; statementIndex < state.executable.getStatementCount() && !state.shared.failed;
+		statementIndex++)
+		lowerScalarStatement(state, statementIndex);
+}
+
+/// Reports whether the body being lowered is a lambda that receives a context: it captured
+/// something, so its executable holds a local for each capture.
+bool scalarLambdaHasContext(ScalarBodyState* state)
+{
+	for (uint localIndex = 0; localIndex < state.executable.getLocalCount(); localIndex++)
+		if (state.executable.getLocal(localIndex).getCapture() != 0
+			|| state.executable.getLocal(localIndex).isCaptureAllocator())
+			return true;
+	return false;
+}
+
+/// Adds the context that a capturing lambda receives before its other parameters.
+void scalarSeedLambdaContext(ScalarBodyState* state, uint* ordinal)
+{
+	SemanticTypeId voidPointer = state.shared.types.expansionPointer(
+		state.shared.types.getVoid()).type;
+	LoweringScalarType pointer = scalarTargetPointer(state.shared, LoweringScalarKind.POINTER);
+	LoweringLocalId local = state.shared.builder.appendLocal(state.body, voidPointer, pointer,
+		(SymbolId)0, LoweringValueCategory.PARAMETER, state.rootOrigin, (*ordinal)++);
+	LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)local);
+	LoweringInstructionId instruction = state.shared.builder.appendInstruction(
+		state.statementBlocks[0], LoweringOpcode.PARAMETER, LoweringOperationKind.NONE,
+		(LoweringValueId)0, operand, 1, state.rootOrigin);
+	state.contextValue = state.shared.builder.appendValue(voidPointer, pointer,
+		LoweringValueCategory.PARAMETER, instruction, state.rootOrigin);
+	if ((uint)local == 0 || (uint)operand == 0 || (uint)instruction == 0
+		|| (uint)state.contextValue == 0)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return;
+	}
+	state.shared.builder.setInstructionResult(instruction, state.contextValue);
+}
+
+/// Reports whether a lambda created in this body holds the parameter [parameter] by address.
+bool scalarParameterIsCaptured(ScalarBodyState* state, SemanticExecutableLocalDescriptor parameter)
+{
+	return scalarLocalHeldByLambda(state, parameter.getId()) || scalarParameterAddressTaken(state, parameter);
+}
+
+/// Reports whether a lambda created in this body holds the local [local] by address, so that the
+/// lambda can write or delete what the local holds without this body seeing it.
+internal bool scalarLocalHeldByLambda(ScalarBodyState* state, SemanticExecutableLocalId local)
+{
+	for (uint valueIndex = 0; valueIndex < state.executable.getValueCount(); valueIndex++)
+	{
+		SemanticExecutableValueDescriptor lambda = state.executable.getValue(valueIndex);
+		if (lambda.getKind() != SemanticExecutableValueKind.LAMBDA || lambda.getOperandCount() == 0)
+			continue;
+		for (uint ordinal = 0; ordinal < lambda.getOperandCount(); ordinal++)
+		{
+			SemanticExecutableValueId source = scalarSemanticOperandAt(state.executable,
+				lambda.getId(), ordinal);
+			if (source.isNone() || (uint)source > state.executable.getValueCount())
+				continue;
+			SemanticExecutableValueDescriptor address = state.executable.getValue((uint)source - 1);
+			if (address.getKind() != SemanticExecutableValueKind.ADDRESS_OF)
+				continue;
+			SemanticExecutableValueId variable = scalarFirstSemanticOperand(state.executable,
+				address.getId());
+			if (variable.isNone() || (uint)variable > state.executable.getValueCount())
+				continue;
+			SemanticExecutableValueDescriptor load = state.executable.getValue((uint)variable - 1);
+			if (load.getKind() == SemanticExecutableValueKind.LOAD && load.getLocal() == local)
+				return true;
+		}
+	}
+	return false;
+}
+
+/// Reports whether the body takes the address of the by-value parameter [parameter]: `&p`, or `p`
+/// passed as an `out` argument of a direct call.
+bool scalarParameterAddressTaken(ScalarBodyState* state, SemanticExecutableLocalDescriptor parameter)
+{
+	for (uint valueIndex = 0; valueIndex < state.executable.getValueCount(); valueIndex++)
+	{
+		SemanticExecutableValueDescriptor address = state.executable.getValue(valueIndex);
+		if (address.getKind() != SemanticExecutableValueKind.ADDRESS_OF || address.getOperandCount() == 0)
+			continue;
+		SemanticExecutableValueId variable = scalarFirstSemanticOperand(state.executable,
+			address.getId());
+		if (variable.isNone() || (uint)variable > state.executable.getValueCount())
+			continue;
+		SemanticExecutableValueDescriptor load = state.executable.getValue((uint)variable - 1);
+		if (load.getKind() == SemanticExecutableValueKind.LOAD && load.getLocal() == parameter.getId())
+			return true;
+	}
+	for (uint argumentIndex = 0; argumentIndex < state.executable.getArgumentCount(); argumentIndex++)
+	{
+		SemanticExecutableArgumentDescriptor argument = state.executable.getArgument(argumentIndex);
+		if (argument.getValue().isNone() || (uint)argument.getValue() > state.executable.getValueCount()
+			|| argument.getCall().isNone())
+			continue;
+		SemanticExecutableValueDescriptor load = state.executable.getValue((uint)argument.getValue() - 1);
+		if (load.getKind() != SemanticExecutableValueKind.LOAD || load.getLocal() != parameter.getId())
+			continue;
+		SemanticExecutableValueDescriptor call = state.executable.getValue((uint)argument.getCall() - 1);
+		if (call.getSelectedSignature().isNone())
+			continue;
+		SemanticSignatureDescriptor selected = state.shared.signatures.getSignature(
+			call.getSelectedSignature());
+		SemanticParameterDescriptor receiving = default;
+		if (scalarCallArgumentParameter(state, selected, argument, out receiving)
+			&& ((uint)receiving.getFlags() & scalarOutFlags()) != 0)
+			return true;
+	}
+	return false;
+}
+
+/// Moves the by-value parameter [localIndex], and its length when it has one, into a local of the
+/// frame, which is where the rest of the body reads and writes it. A parameter is a register, so
+/// nothing could take its address.
+void scalarSpillParameter(ScalarBodyState* state, uint localIndex, SemanticTypeId localType,
+	SemanticTypeId storedType, LoweringOriginId origin)
+{
+	if (scalarPointerLeafCount(state.shared, localType) > 2)
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			state.executable.getLocal(localIndex).getLocation(),
+			LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return;
+	}
+	LoweringScalarType scalar = default;
+	if (!scalarClassifyType(state.shared, storedType, out scalar))
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			state.executable.getLocal(localIndex).getLocation(),
+			LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return;
+	}
+	// A by-value construction of a generic struct is held in the storage of its declaration, which
+	// is the type whose layout the frame copy has.
+	if (scalarHasInlineStorage(state.shared, storedType))
+	{
+		storedType = scalarAggregateStorageType(state.shared, scalarUnqualifiedType(state.shared,
+			storedType));
+		scalarPrepareAggregateLayouts(state.shared, storedType);
+	}
+	LoweringLocalId frame = state.shared.builder.appendLocal(state.body, storedType, scalar,
+		(SymbolId)0, LoweringValueCategory.LOCAL, origin, localIndex);
+	scalarCopyToLocal(state, state.locals[localIndex], frame, storedType, scalar, origin);
+	if (state.shared.failed)
+		return;
+	state.locals[localIndex] = frame;
+	if (!scalarHasCompanion(state.shared, localType))
+		return;
+	SemanticTypeId lengthType = scalarCompanionType(state.shared, localType);
+	LoweringScalarType lengthScalar = default;
+	if (lengthType.isNone() || !scalarClassifyType(state.shared, lengthType, out lengthScalar))
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			state.executable.getLocal(localIndex).getLocation(),
+			LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return;
+	}
+	LoweringLocalId lengthFrame = state.shared.builder.appendLocal(state.body, lengthType,
+		lengthScalar, (SymbolId)0, LoweringValueCategory.LOCAL, origin, localIndex);
+	scalarCopyToLocal(state, state.companionLocals[localIndex], lengthFrame, lengthType, lengthScalar,
+		origin);
+	state.companionLocals[localIndex] = lengthFrame;
+}
+
+/// Copies the value of [source] into [destination] in the entry block.
+void scalarCopyToLocal(ScalarBodyState* state, LoweringLocalId source, LoweringLocalId destination,
+	SemanticTypeId type, LoweringScalarType scalar, LoweringOriginId origin)
+{
+	LoweringOperandId read = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)source);
+	LoweringValueId value = scalarEmitUnmappedValue(state, state.statementBlocks[0],
+		LoweringOpcode.LOAD, type, LoweringValueCategory.LOCAL, origin, read, 1);
+	if ((uint)value == 0 || (uint)destination == 0 || state.shared.failed)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return;
+	}
+	LoweringOperandId target = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)destination);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)value);
+	scalarEmitVoid(state, state.statementBlocks[0], LoweringOpcode.STORE, origin, target, 2);
+}
+
+/// Allocates the storage of every `stackalloc T` local once on entry, sized by the
+/// body's own `sizeof(T)` evidence. A declaration inside a loop then only initializes
+/// that storage where it is written, so the local keeps one address across iterations.
+void scalarHoistErasedLocalStorage(ScalarBodyState* state)
+{
+	LoweringBlockId entry = state.statementBlocks[0];
+	for (uint localIndex = 0; localIndex < state.executable.getLocalCount(); localIndex++)
+	{
+		SemanticExecutableLocalDescriptor local = state.executable.getLocal(localIndex);
+		SemanticTypeId localType = scalarBodyType(state, local.getType());
+		if (local.isParameter() || !scalarIsErasedGenericType(state.shared, localType)
+			|| !scalarExpandedErasedStorage(state.shared, localType).isNone())
+			continue;
+		LoweringOriginId origin = scalarOrigin(state, local.getSyntax(), local.getLocation(),
+			state.executable.getOwnerSymbol());
+		LoweringValueId size = scalarCapabilityValue(state, SemanticParameterKind.SIZEOF,
+			localType, (SemanticTypeId)0, entry);
+		if ((uint)size == 0 || state.shared.failed)
+		{
+			scalarFail(state.shared, INVALID_BODY, state.executable.getOwner(), local.getLocation());
+			return;
+		}
+		LoweringOperandId operands = state.shared.builder.appendOperand(
+			LoweringOperandKind.TYPE, (uint)localType);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)size);
+		state.hoistedAllocations[localIndex] = scalarEmitUnmappedValue(state, entry,
+			LoweringOpcode.ALLOCATE, localType, LoweringValueCategory.LOCAL, origin, operands, 2);
+		if ((uint)state.hoistedAllocations[localIndex] == 0 || state.shared.failed)
+			return;
+		// The local names its storage from entry on, so a resumed body that assigns it before
+		// reaching the declaration still writes to this activation's storage.
+		LoweringOperandId localOperand = state.shared.builder.appendOperand(
+			LoweringOperandKind.LOCAL, (uint)state.locals[localIndex]);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)state.hoistedAllocations[localIndex]);
+		scalarEmitVoid(state, entry, LoweringOpcode.STORE, origin, localOperand, 2);
+		if (state.shared.failed)
+			return;
+	}
+}
+
+/// Reports whether the parameter [local] is supplied by the compiler rather than by a
+/// source argument: a `within` allocator or `thrown` storage.
+bool scalarParameterIsSupplied(ScalarBodyState* state, SemanticExecutableLocalDescriptor local)
+{
+	SemanticSignatureDescriptor signature = state.shared.signatures.getSignature(
+		state.executable.getOwner());
+	SourceLocation location = local.getLocation();
+	for (uint ordinal = 0; ordinal < signature.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.shared.signatures.getParameter(
+			signature.getId(), ordinal);
+		TextSpan span = parameter.getSpan();
+		if (location.span.start == span.start && location.span.length == span.length)
+			return parameter.getKind() == SemanticParameterKind.WITHIN
+				|| ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.THROWN) != 0;
+	}
+	return false;
+}
+
+/// Adds the address of the caller's result storage at the next [ordinal] when this body
+/// returns an erased value; it is a no-op for any other body.
+bool scalarSeedErasedResultParameter(ScalarBodyState* state, uint* ordinal)
+{
+	SemanticTypeId erased = scalarErasedResultType(state.shared,
+		state.shared.signatures.getSignature(state.executable.getOwner()));
+	if (erased.isNone())
+		return true;
+	LoweringScalarType pointer = scalarTargetPointer(state.shared, LoweringScalarKind.POINTER);
+	LoweringLocalId local = state.shared.builder.appendLocal(state.body, erased, pointer,
+		(SymbolId)0, LoweringValueCategory.PARAMETER, state.rootOrigin, (*ordinal)++);
+	LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)local);
+	LoweringInstructionId instruction = state.shared.builder.appendInstruction(
+		state.statementBlocks[0], LoweringOpcode.PARAMETER, LoweringOperationKind.NONE,
+		(LoweringValueId)0, operand, 1, state.rootOrigin);
+	state.resultStorage = state.shared.builder.appendValue(erased, pointer,
+		LoweringValueCategory.ADDRESS, instruction, state.rootOrigin);
+	if ((uint)local == 0 || (uint)operand == 0 || (uint)instruction == 0
+		|| (uint)state.resultStorage == 0)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return false;
+	}
+	state.shared.builder.setInstructionResult(instruction, state.resultStorage);
+	return true;
+}
+
+/// Returns whether [valueId] is `default`, possibly behind implicit conversions.
+internal bool scalarIsDefaultValue(ScalarBodyState* state, SemanticExecutableValueId valueId)
+{
+	while (!valueId.isNone() && (uint)valueId <= state.executable.getValueCount())
+	{
+		SemanticExecutableValueDescriptor value = state.executable.getValue((uint)valueId - 1);
+		if (value.getKind() == SemanticExecutableValueKind.DEFAULT_VALUE)
+			return true;
+		if (value.getKind() != SemanticExecutableValueKind.CONVERSION)
+			return false;
+		valueId = scalarFirstSemanticOperand(state.executable, valueId);
+	}
+	return false;
+}
+
+/// Fills [size] bytes at [destination] with zero.
+internal void scalarEmitDynamicZero(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId destination, LoweringValueId size)
+{
+	LoweringOperandId zeroOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, 0);
+	LoweringValueId zeroByte = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+		state.shared.types.getPrimitive(SemanticPrimitiveKind.BYTE),
+		LoweringValueCategory.SCALAR, origin, zeroOperand, 1);
+	if ((uint)zeroByte == 0 || state.shared.failed)
+		return;
+	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)destination);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)zeroByte);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)size);
+	scalarEmitVoid(state, block, LoweringOpcode.ZERO_OBJECT, origin, first, 3);
+}
+
+/// Returns [statement]'s erased value through the caller's result storage: the value is
+/// copied there by its runtime size, or the storage is zeroed for `default`, and an optional
+/// result returns its specified bit.
+internal void scalarLowerErasedReturn(ScalarBodyState* state,
+	SemanticExecutableStatementDescriptor statement,
+	SemanticTypeId erased,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint exitAfter = 0)
+{
+	// A written `void<V>` has the static size of `V`'s storage; an erased generic, its
+	// runtime size.
+	bool written = scalarIsErasedStorageType(state.shared, erased);
+	SemanticTypeId writtenStorage = written
+		? scalarErasedPayloadStorage(state, erased) : (SemanticTypeId)0;
+	if (written && writtenStorage.isNone())
+		return;
+	LoweringValueId size = written
+		? scalarStorageSizeValue(state, writtenStorage, block, origin)
+		: scalarCapabilityValue(state, SemanticParameterKind.SIZEOF, erased,
+			(SemanticTypeId)0, block);
+	if (!written && !scalarErasedCopyAllowed(state, erased, size, statement.getLocation()))
+		return;
+	if ((uint)state.resultStorage == 0)
+	{
+		scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+		return;
+	}
+	if (scalarIsDefaultValue(state, statement.getValue()))
+		scalarEmitDynamicZero(state, block, origin, state.resultStorage, size);
+	else
+	{
+		// A returned call writes its erased result straight into the caller's storage.
+		SemanticExecutableValueKind returnedKind = state.executable.getValue(
+			(uint)statement.getValue() - 1).getKind();
+		if (returnedKind == SemanticExecutableValueKind.DIRECT_CALL
+			|| returnedKind == SemanticExecutableValueKind.INDIRECT_CALL)
+			state.forwardedResult = state.resultStorage;
+		LoweringValueId payload = scalarLowerValue(state, statement.getValue(), block);
+		state.forwardedResult = (LoweringValueId)0;
+		if ((uint)payload == 0 || state.shared.failed)
+			return;
+		if (written && !scalarExpandedErasedStorage(state.shared, erased).isNone())
+		{
+			// An array, delegate or optional payload is stored as its components.
+			if (scalarPrepareErasedStorage(state.shared, erased,
+				state.executable.getOwnerSymbol()).isNone())
+				return;
+			LoweringValueId payloadCompanion = scalarCompanionValue(state, statement.getValue(),
+				block);
+			if (!scalarStoreErasedComponents(state, state.resultStorage, erased, payload,
+				payloadCompanion, block, origin))
+				return;
+		}
+		else if (written && !scalarIsInlineComponentStorage(state.shared, writtenStorage))
+		{
+			// A scalar payload is stored through the pointer.
+			LoweringOperandId storeFirst = state.shared.builder.appendOperand(
+				LoweringOperandKind.VALUE, (uint)state.resultStorage);
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)payload);
+			scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, storeFirst, 2);
+		}
+		else if (payload != state.resultStorage)
+			scalarEmitDynamicCopy(state, block, origin, state.resultStorage, payload, size);
+	}
+	if (state.shared.failed)
+	{
+		scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
+		return;
+	}
+	// A return leaving a `try` with a `finally` writes its result now and leaves through the
+	// `finally` bodies, which then release and return.
+	if (exitAfter != 0)
+	{
+		scalarEmitExit(state, block, origin, exitAfter - 1, uint.MAX, ScalarExitKind.RETURN,
+			(LoweringBlockId)0);
+		return;
+	}
+	scalarReleaseOwnedLocals(state, block, origin, uint.MAX);
+	if (state.shared.failed)
+		return;
+	scalarEmitVoid(state, block, LoweringOpcode.RETURN, origin, (LoweringOperandId)0, 0);
+}

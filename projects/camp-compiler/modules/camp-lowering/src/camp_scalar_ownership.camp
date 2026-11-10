@@ -1,0 +1,302 @@
+namespace Camp;
+
+internal SemanticTypeId scalarBodyResultType(ScalarLoweringState* state,
+	SemanticSignatureDescriptor signature)
+{
+	if (((uint)signature.getFlags() & (uint)SemanticCallableFlags.PREP_RESULT) != 0)
+		return state.types.getPrimitive(SemanticPrimitiveKind.NUINT);
+	// An erased result is written to caller storage and nothing is returned.
+	if (!scalarErasedResultType(state, signature).isNone())
+		return state.types.getVoid();
+	return semanticExpandedLeafCount(state.types, signature.getCallResultType(), state.target) > 1
+		? semanticExpandedLeafType(state.types, signature.getCallResultType(), 0, state.target)
+		: signature.getCallResultType();
+}
+
+/// Returns the erased generic parameter whose value [signature] returns through storage
+/// the caller provides, when its result is `T` for an erased `T` or a written `void<V>`, or the
+/// none type.
+internal SemanticTypeId scalarErasedResultType(ScalarLoweringState* state,
+	SemanticSignatureDescriptor signature)
+{
+	SemanticTypeId result = signature.getCallResultType();
+	if (state == null || result.isNone())
+		return (SemanticTypeId)0;
+	return scalarIsErasedGenericType(state, result) || scalarIsErasedStorageType(state, result)
+		? result : (SemanticTypeId)0;
+}
+
+internal LoweringValueCategory scalarStorageValueCategory(ScalarLoweringState* state,
+	SemanticTypeId type)
+{
+	type = scalarAggregateStorageType(state, type);
+	LoweringStorageKind kind = scalarStorageKind(state.types.getType(type).getKind());
+	if (kind == LoweringStorageKind.OBJECT) return LoweringValueCategory.OBJECT;
+	if (kind == LoweringStorageKind.ARRAY || kind == LoweringStorageKind.FIXED_ARRAY)
+		return LoweringValueCategory.ARRAY;
+	if (kind == LoweringStorageKind.OPTIONAL) return LoweringValueCategory.OPTIONAL;
+	return LoweringValueCategory.AGGREGATE;
+}
+
+/// Returns the context allocation held by the local that [value] reads (`array.elements`
+/// reads the array's own local), or none.
+internal LoweringValueId scalarContextAllocationAlias(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value)
+{
+	if (value.getKind() != SemanticExecutableValueKind.LOAD || value.getLocal().isNone()
+		|| (uint)value.getLocal() > state.contextAllocations.length)
+		return (LoweringValueId)0;
+	return state.contextAllocations[(uint)value.getLocal() - 1];
+}
+
+/// Reports whether [value] allocates an array, plain or prepared, through an explicit
+/// allocation context, so its local releases the array only through a later `delete`.
+internal bool scalarIsContextAllocation(SemanticExecutableValueDescriptor value)
+{
+	return value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
+		&& !value.getWithinContext().isNone()
+		&& (value.getKind() == SemanticExecutableValueKind.ARRAY_ALLOCATION
+			|| value.getKind() == SemanticExecutableValueKind.INTERPOLATION
+			|| value.getCallMode() == SemanticExecutableCallMode.PREP_TRANSFORMED);
+}
+
+internal LoweringValueId scalarOwnedAllocation(ScalarBodyState* state, LoweringValueId value)
+{
+	if ((uint)value == 0 || (uint)value > state.shared.builder.getValueCount())
+		return (LoweringValueId)0;
+	LoweringValueDescriptor descriptor = state.shared.builder.getValue((uint)value - 1);
+	if ((uint)descriptor.getDefinition() == 0
+		|| (uint)descriptor.getDefinition() > state.shared.builder.getInstructionCount())
+		return (LoweringValueId)0;
+	LoweringInstructionDescriptor definition = state.shared.builder.getInstruction(
+		(uint)descriptor.getDefinition() - 1);
+	if (definition.getOpcode() == LoweringOpcode.ALLOCATE)
+		return value;
+	if (definition.getOpcode() != LoweringOpcode.CONSTRUCT
+		|| definition.getOperandCount() < 2)
+		return (LoweringValueId)0;
+	LoweringOperandDescriptor allocation = state.shared.builder.getOperand(
+		(uint)definition.getFirstOperand());
+	return allocation.getKind() == LoweringOperandKind.VALUE
+		? (LoweringValueId)allocation.getValue() : (LoweringValueId)0;
+}
+
+/// Keeps the allocation owned by local [localIndex] readable from the statements that follow. A
+/// value defined in a block that splitting its statement created sits after the blocks of those
+/// statements, and a release there would read it before its definition, so the pointer is saved
+/// in a hidden local and read back at the release.
+internal void scalarSpillOwnedAllocation(ScalarBodyState* state, uint localIndex, LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	LoweringValueId allocation = state.ownedAllocations[localIndex];
+	if ((uint)allocation == 0 || state.shared.failed)
+		return;
+	LoweringValueDescriptor descriptor = state.shared.builder.getValue((uint)allocation - 1);
+	if ((uint)descriptor.getDefinition() == 0)
+		return;
+	LoweringInstructionDescriptor definition = state.shared.builder.getInstruction(
+		(uint)descriptor.getDefinition() - 1);
+	if ((uint)definition.getBlock() <= (uint)block)
+		return;
+	SemanticTypeCreateResult rawPointer = state.shared.types.expansionPointer(
+		state.shared.types.getVoid());
+	if (!rawPointer.succeeded() || state.spilledCount == state.spilledSlots.length)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return;
+	}
+	LoweringLocalId slot = scalarAppendStorageTemporary(state, rawPointer.type, origin);
+	if ((uint)slot == 0 || state.shared.failed)
+		return;
+	LoweringOperandId slotOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)slot);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)allocation);
+	scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, slotOperand, 2);
+	uint entry = state.spilledCount;
+	for (uint existing = 0; existing < state.spilledCount; existing++)
+		if (state.spilledOwners[existing] == localIndex)
+			entry = existing;
+	if (entry == state.spilledCount)
+		state.spilledCount++;
+	state.spilledOwners[entry] = localIndex;
+	state.spilledSlots[entry] = slot;
+}
+
+/// Returns the FINALLY statement whose body holds [block], or `uint.MAX` when it holds none.
+uint scalarEnclosingFinally(ScalarBodyState* state, SemanticExecutableBlockId block)
+{
+	for (uint depth = 0; depth < state.executable.getStatementCount(); depth++)
+	{
+		uint owner = scalarBlockOwner(state, block);
+		if (owner == uint.MAX)
+			return uint.MAX;
+		SemanticExecutableStatementDescriptor statement = state.executable.getStatement(owner);
+		if (statement.getKind() == SemanticExecutableStatementKind.FINALLY)
+			return owner;
+		block = statement.getBlock();
+	}
+	return uint.MAX;
+}
+
+/// Returns whether [block] is inside the child block of the statement [ancestor].
+bool scalarBlockWithin(ScalarBodyState* state, SemanticExecutableBlockId block, uint ancestor)
+{
+	for (uint depth = 0; depth < state.executable.getStatementCount(); depth++)
+	{
+		uint owner = scalarBlockOwner(state, block);
+		if (owner == uint.MAX)
+			return false;
+		if (owner == ancestor)
+			return true;
+		block = state.executable.getStatement(owner).getBlock();
+	}
+	return false;
+}
+
+/// Returns whether a `finally` that a return dispatched by [slot] runs deletes the local
+/// [localIndex]: the `finally` of [slot] itself or one nested in its `try`. The `delete` there
+/// frees the allocation, so the return must not free it again.
+bool scalarDeletedByFinally(ScalarBodyState* state, uint localIndex, uint slot)
+{
+	uint tryIndex = state.finallyTries[slot];
+	uint finallyIndex = scalarTryFinally(state, tryIndex);
+	for (uint index = 0; index < state.executable.getStatementCount(); index++)
+	{
+		SemanticExecutableStatementDescriptor candidate = state.executable.getStatement(index);
+		if (candidate.getKind() != SemanticExecutableStatementKind.DESTROY)
+			continue;
+		// The `finally` deletes the local itself, or an alias of the allocation it owns.
+		bool sameAllocation = !candidate.getLocal().isNone()
+			&& (uint)candidate.getLocal() <= state.allocationAliases.length
+			&& (uint)state.ownedAllocations[localIndex] != 0
+			&& state.allocationAliases[(uint)candidate.getLocal() - 1]
+				== state.ownedAllocations[localIndex];
+		if ((uint)candidate.getLocal() != localIndex + 1 && !sameAllocation)
+			continue;
+		uint enclosing = scalarEnclosingFinally(state, candidate.getBlock());
+		if (enclosing != uint.MAX
+			&& (enclosing == finallyIndex || scalarBlockWithin(state, candidate.getBlock(), tryIndex)))
+			return true;
+	}
+	return false;
+}
+
+internal void scalarReleaseOwnedLocals(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, uint finallySlot)
+{
+	for (uint localIndex = 0; localIndex < state.ownedAllocations.length; localIndex++)
+	{
+		LoweringValueId allocation = state.ownedAllocations[localIndex];
+		if ((uint)allocation == 0)
+			continue;
+		if (finallySlot != uint.MAX && scalarDeletedByFinally(state, localIndex, finallySlot))
+			continue;
+		for (uint spilled = 0; spilled < state.spilledCount; spilled++)
+		{
+			if (state.spilledOwners[spilled] != localIndex)
+				continue;
+			SemanticTypeCreateResult rawPointer = state.shared.types.expansionPointer(
+				state.shared.types.getVoid());
+			LoweringOperandId slotOperand = state.shared.builder.appendOperand(
+				LoweringOperandKind.LOCAL, (uint)state.spilledSlots[spilled]);
+			allocation = rawPointer.succeeded() ? scalarEmitUnmappedValue(state, block,
+				LoweringOpcode.LOAD, rawPointer.type, LoweringValueCategory.LOCAL, origin,
+				slotOperand, 1) : (LoweringValueId)0;
+			if ((uint)allocation == 0 || state.shared.failed)
+				return;
+		}
+		LoweringOperandId operand = state.shared.builder.appendOperand(
+			LoweringOperandKind.VALUE, (uint)allocation);
+		scalarEmitVoid(state, block, LoweringOpcode.FREE, origin, operand, 1);
+		state.ownedAllocations[localIndex] = (LoweringValueId)0;
+		if (state.shared.failed)
+			return;
+	}
+	scalarEmitDestructorChain(state, block, origin);
+}
+
+/// Runs the base destructor after the body of a destructor that overrides one, as a `finally`
+/// would: every return of the body ends in this call, the base destructor non-virtually.
+internal void scalarEmitDestructorChain(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	if (state.chainedBlock == block)
+		return;
+	ScalarLoweringState* shared = state.shared;
+	SemanticSignatureId owner = state.executable.getOwner();
+	SemanticSignatureDescriptor signature = shared.signatures.getSignature(owner);
+	if (signature.getKind() != SemanticCallableKind.DESTRUCTOR
+		|| !scalarIsVirtualClassMethod(shared, signature) || scalarIntroducesSlot(signature))
+		return;
+	state.chainedBlock = block;
+	SemanticSignatureId inherited = (SemanticSignatureId)0;
+	for (SemanticTypeId ancestor = shared.types.getBaseClassDefinition(
+			shared.types.findBySymbol(signature.getOwner()));
+		!ancestor.isNone() && inherited.isNone(); ancestor = shared.types.getBaseClassDefinition(ancestor))
+		inherited = scalarDeclaredDestructor(shared, ancestor);
+	if (inherited.isNone())
+		return;
+	LoweringValueId receiver = scalarReceiverValue(state);
+	if ((uint)receiver == 0 || !scalarRequestImplementation(shared, inherited))
+	{
+		if (!shared.failed)
+			scalarFail(shared, INVALID_BODY, owner);
+		return;
+	}
+	LoweringOperandId first = shared.builder.appendOperand(LoweringOperandKind.IMPLEMENTATION,
+		(uint)shared.signatures.getSignature(inherited).getSymbol());
+	shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)receiver);
+	scalarEmitVoid(state, block, LoweringOpcode.CALL_DIRECT, origin, first, 2,
+		shared.signatures.getSignature(inherited).getCallSpec().runtimePlanKey);
+}
+
+/// Finds the receiver of the body being lowered: the first declared parameter.
+LoweringValueId scalarReceiverValue(ScalarBodyState* state)
+{
+	LoweringValueId receiver = (LoweringValueId)0;
+	uint best = uint.MAX;
+	for (uint index = state.dispatchFirstInstruction;
+		index < state.shared.builder.getInstructionCount(); index++)
+	{
+		LoweringInstructionDescriptor instruction = state.shared.builder.getInstruction(index);
+		if (instruction.getOpcode() != LoweringOpcode.PARAMETER || (uint)instruction.getResult() == 0)
+			continue;
+		LoweringOperandDescriptor local = state.shared.builder.getOperand(
+			(uint)instruction.getFirstOperand() - 1);
+		uint ordinal = state.shared.builder.getLocal(local.getValue() - 1).getOrdinal();
+		if (ordinal < best)
+		{
+			best = ordinal;
+			receiver = instruction.getResult();
+		}
+	}
+	return receiver;
+}
+
+internal void scalarTransferReturnedArrayOwnership(ScalarBodyState* state,
+	SemanticExecutableValueId returned)
+{
+	if (state == null || returned.isNone())
+		return;
+	// A representation-preserving conversion may sit between the return and a
+	// local load. Follow only that transparent path; arbitrary expressions own
+	// no source local to transfer at this layer.
+	for (uint depth = 0; depth < state.executable.getValueCount() && !returned.isNone(); depth++)
+	{
+		uint valueIndex = (uint)returned - 1;
+		if (valueIndex >= state.executable.getValueCount())
+			return;
+		SemanticExecutableValueDescriptor value = state.executable.getValue(valueIndex);
+		if (value.getKind() == SemanticExecutableValueKind.LOAD)
+		{
+			SemanticExecutableLocalId local = value.getLocal();
+			uint localIndex = (uint)local - 1;
+			if (!local.isNone() && localIndex < state.ownedAllocations.length)
+				state.ownedAllocations[localIndex] = (LoweringValueId)0;
+			return;
+		}
+		if (value.getKind() != SemanticExecutableValueKind.CONVERSION)
+			return;
+		returned = scalarFirstSemanticOperand(state.executable, value.getId());
+	}
+}

@@ -15,6 +15,36 @@ product format.
 Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,
 `camp-target`, and `camp-semantics`.
 
+## Source layout
+
+The scalar lowering pass is split by feature across `src/camp_scalar_*.camp`.
+All files share the `Camp` namespace; a helper is `internal` only when another
+file calls it.
+
+| File | Owns |
+| --- | --- |
+| `camp_scalar_lowering` | Lowering state, the two public entry points, the demand-driven body queue, failure recovery |
+| `camp_scalar_layout` | Aggregate layout preparation, storage kinds, type classification |
+| `camp_scalar_wrappers` | Expanded-lifecycle wrappers and shadow creation |
+| `camp_scalar_body` | Per-body lowering: parameters, locals, erased returns |
+| `camp_scalar_capabilities` | Capability parameters, `within` contexts, size, type-name and vtable capabilities, interface destroy |
+| `camp_scalar_statements` | Statements, try/finally exits, switch, conditionals, logical operators |
+| `camp_scalar_values` | The expression lowering switch |
+| `camp_scalar_construction` | Allocation and construction, inherited constructors, aggregate literals |
+| `camp_scalar_storage` | Optionals and inline storage temporaries |
+| `camp_scalar_arrays` | Array and string allocation, literals, views, bounds guards |
+| `camp_scalar_prepared_calls` | Prepared (`prep`) calls and their captured operands |
+| `camp_scalar_ownership` | Owned allocations, deletion by finally, destructor chains |
+| `camp_scalar_fields` | Fields, static storage, element strides, increment targets |
+| `camp_scalar_carriers` | Carrier conversions, value emission, reference addresses |
+| `camp_scalar_arguments` | Call arguments, out/reference slots, result storage, native imports |
+| `camp_scalar_companions` | Companion locals and values of expanded types |
+| `camp_scalar_interfaces` | Interface carriers, slots, conversion, upcasts and calls |
+| `camp_scalar_virtual` | Virtual dispatch stubs, tables and dependency requests |
+| `camp_scalar_lambdas` | Captures, capturing lambdas, direct callables, bound methods |
+| `camp_scalar_callables` | Callable conversion, receiver and context adapters, callable calls |
+| `camp_scalar_erased` | Erased and expanded storage loads, stores and packing |
+
 ## Core and aggregate representation
 
 Every lowered scalar local, value, and callable result carries an explicit

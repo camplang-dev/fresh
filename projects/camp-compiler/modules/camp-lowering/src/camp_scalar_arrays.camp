@@ -1,0 +1,753 @@
+namespace Camp;
+
+/// Lowers `[a, b]` written where a fixed-size array is required: the elements are stored
+/// into a zeroed compiler-created local whose address is the value, so omitted trailing
+/// elements are zero.
+LoweringValueId scalarLowerFixedArrayLiteral(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	SemanticTypeId type = scalarUnqualifiedType(state.shared, scalarBodyType(state, value.getType()));
+	ulong stride = scalarElementStride(state.shared, type);
+	LoweringLocalId local = scalarAppendStorageTemporary(state, type, origin);
+	if (stride == 0 || (uint)local == 0 || state.shared.failed)
+	{
+		if (!state.shared.failed)
+			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+				scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()),
+				LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (LoweringValueId)0;
+	}
+	scalarZeroStorageTemporary(state, block, origin, local, type);
+	if (state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId address = state.shared.builder.appendOperand(LoweringOperandKind.LOCAL,
+		(uint)local);
+	LoweringValueId array = scalarEmitValue(state, block, LoweringOpcode.LOAD,
+		LoweringOperationKind.NONE, type, LoweringValueCategory.LOCAL, origin, address, 1,
+		semanticIndex);
+	if ((uint)array == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	uint elementIndex = 0;
+	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
+		if (operand.getOwner() != value.getId()) continue;
+		LoweringValueId element = scalarLowerValue(state, operand.getValue(), block);
+		LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)array);
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0,
+			elementIndex++);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)element);
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, stride);
+		scalarEmitVoid(state, block, LoweringOpcode.ELEMENT_STORE, origin, first, 4);
+	}
+	return array;
+}
+
+/// Splits [block] on whether the allocation [context] is a real allocator. A call with no `within`
+/// context passes null, which stands for the default allocator. [allocatorBlock] runs for a real
+/// allocator and [defaultBlock] for null; both are to be branched to [joinBlock], where the rest of
+/// the statement continues.
+bool scalarBranchOnAllocator(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId context, SemanticTypeId contextType,
+	out LoweringBlockId allocatorBlock, out LoweringBlockId defaultBlock,
+	out LoweringBlockId joinBlock)
+{
+	allocatorBlock = state.shared.builder.appendBlock(state.body, 0, 0);
+	defaultBlock = state.shared.builder.appendBlock(state.body, 0, 0);
+	joinBlock = state.shared.builder.appendBlock(state.body, 0, 0);
+	if ((uint)allocatorBlock == 0 || (uint)defaultBlock == 0 || (uint)joinBlock == 0)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return false;
+	}
+	// A body's blocks are one contiguous run; another body created while lowering
+	// the context would interleave with the blocks just appended.
+	LoweringBodyDescriptor bodyDescriptor = state.shared.builder.getBody((uint)state.body - 1);
+	if (bodyDescriptor.getFirstBlock() + bodyDescriptor.getBlockCount() - 1
+		!= state.shared.builder.getBlockCount())
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+		return false;
+	}
+	LoweringValueId nullContext = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+		contextType, LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0);
+	LoweringOperandId compared = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)context);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)nullContext);
+	LoweringValueId hasContext = scalarEmitUnmappedValue(state, block, LoweringOpcode.COMPARE,
+		state.shared.types.getPrimitive(SemanticPrimitiveKind.BOOL),
+		LoweringValueCategory.SCALAR, origin, compared, 2, LoweringOperationKind.NOT_EQUAL);
+	if ((uint)nullContext == 0 || (uint)hasContext == 0 || state.shared.failed)
+		return false;
+	LoweringOperandId conditionOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.VALUE, (uint)hasContext);
+	state.shared.builder.appendOperand(LoweringOperandKind.BLOCK, (uint)defaultBlock);
+	state.shared.builder.appendOperand(LoweringOperandKind.BLOCK, (uint)allocatorBlock);
+	scalarEmitVoid(state, block, LoweringOpcode.BRANCH_CONDITIONAL, origin, conditionOperand, 3);
+	state.shared.builder.setBlockEdges(block,
+		state.shared.builder.getBlock((uint)block - 1).getPredecessorCount(), 2);
+	state.shared.builder.addBlockPredecessor(allocatorBlock);
+	state.shared.builder.addBlockPredecessor(defaultBlock);
+	state.shared.builder.setBlockContinuation(block, joinBlock);
+	return true;
+}
+
+/// Allocates [size] bytes through the allocation [context], or by the default allocation when the
+/// context is null. The default arm allocates [defaultStorage], with [size] as a second operand
+/// when [defaultWithSize] and raised to at least one byte when [nonEmpty], and clears [size] bytes
+/// when [zeroDefault]. Returns the allocation as a value of [resultType], or none after a failure.
+internal LoweringValueId scalarAllocateThroughNullableContext(ScalarBodyState* state,
+	LoweringBlockId block, LoweringOriginId origin, LoweringValueId context,
+	SemanticTypeId contextType, LoweringValueId size, SemanticTypeId resultType,
+	SemanticTypeId defaultStorage, LoweringValueCategory defaultCategory,
+	bool defaultWithSize, bool nonEmpty, bool zeroDefault)
+{
+	// An allocation is held as a raw pointer whatever object type it is declared as.
+	SemanticTypeCreateResult rawPointer = state.shared.types.expansionPointer(
+		state.shared.types.getVoid());
+	if (!rawPointer.succeeded())
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	LoweringScalarType resultScalar = scalarTargetPointer(state.shared, LoweringScalarKind.POINTER);
+	LoweringLocalId resultLocal = state.shared.builder.appendLocal(state.body, rawPointer.type,
+		resultScalar, (SymbolId)0, LoweringValueCategory.LOCAL, origin,
+		state.executable.getLocalCount() + state.shared.builder.getLocalCount());
+	if ((uint)resultLocal == 0)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	LoweringBlockId allocatorBlock = default;
+	LoweringBlockId defaultBlock = default;
+	LoweringBlockId joinBlock = default;
+	if (!scalarBranchOnAllocator(state, block, origin, context, contextType,
+		out allocatorBlock, out defaultBlock, out joinBlock))
+		return (LoweringValueId)0;
+
+	LoweringValueId allocated = scalarAppendWrapperAllocatorCall(state.shared,
+		state.executable.getOwner(), allocatorBlock, origin, context, contextType, "alloc", size,
+		resultType);
+	if ((uint)allocated == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId allocatedStore = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)resultLocal);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)allocated);
+	scalarEmitVoid(state, allocatorBlock, LoweringOpcode.STORE, origin, allocatedStore, 2);
+	scalarEmitBranch(state, allocatorBlock, joinBlock, origin);
+
+	LoweringValueId defaultSize = nonEmpty
+		? scalarNonEmptyAllocationSize(state, defaultBlock, origin, size) : size;
+	if ((uint)defaultSize == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId storage = state.shared.builder.appendOperand(LoweringOperandKind.TYPE,
+		(uint)defaultStorage);
+	if (defaultWithSize)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)defaultSize);
+	LoweringValueId defaultAllocation = scalarEmitUnmappedValue(state, defaultBlock,
+		LoweringOpcode.ALLOCATE, resultType, defaultCategory, origin, storage,
+		defaultWithSize ? 2 : 1);
+	if ((uint)defaultAllocation == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	if (zeroDefault)
+	{
+		scalarEmitDynamicZero(state, defaultBlock, origin, defaultAllocation, size);
+		if (state.shared.failed)
+			return (LoweringValueId)0;
+	}
+	LoweringOperandId defaultStore = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)resultLocal);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)defaultAllocation);
+	scalarEmitVoid(state, defaultBlock, LoweringOpcode.STORE, origin, defaultStore, 2);
+	scalarEmitBranch(state, defaultBlock, joinBlock, origin);
+
+	LoweringOperandId resultOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.LOCAL, (uint)resultLocal);
+	// The loaded allocation keeps the category of a default allocation: the code that finishes
+	// constructing an object tells its storage from that.
+	return scalarEmitUnmappedValue(state, joinBlock, LoweringOpcode.LOAD, resultType,
+		defaultCategory, origin, resultOperand, 1);
+}
+
+/// Releases [target] through the allocation [context], or with the default release when the
+/// context is null.
+internal void scalarFreeThroughNullableContext(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId context, SemanticTypeId contextType,
+	LoweringValueId target)
+{
+	LoweringBlockId allocatorBlock = default;
+	LoweringBlockId defaultBlock = default;
+	LoweringBlockId joinBlock = default;
+	if (!scalarBranchOnAllocator(state, block, origin, context, contextType,
+		out allocatorBlock, out defaultBlock, out joinBlock))
+		return;
+	scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(), allocatorBlock,
+		origin, context, contextType, "free", target);
+	if (state.shared.failed)
+		return;
+	scalarEmitBranch(state, allocatorBlock, joinBlock, origin);
+	LoweringOperandId released = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)target);
+	scalarEmitVoid(state, defaultBlock, LoweringOpcode.FREE, origin, released, 1);
+	scalarEmitBranch(state, defaultBlock, joinBlock, origin);
+}
+
+/// Lowers a `stackalloc` array to stack storage for its element count, which is the array's length.
+/// Returns the size raised to one byte when it is zero: `size + ((size - 1) >> (width - 1))`, where
+/// the subtraction wraps only for zero.
+internal LoweringValueId scalarNonEmptyAllocationSize(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId size)
+{
+	SemanticTypeId lengthType = scalarArrayLengthType(state.shared);
+	uint widthBits = state.shared.target.getDataLayout().getPointerByteSize() * 8;
+	LoweringOperandId oneOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, 1);
+	LoweringValueId one = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT, lengthType,
+		LoweringValueCategory.SCALAR, origin, oneOperand, 1);
+	LoweringOperandId shiftOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, widthBits - 1);
+	LoweringValueId shift = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+		lengthType, LoweringValueCategory.SCALAR, origin, shiftOperand, 1);
+	if ((uint)one == 0 || (uint)shift == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId minusOperands = state.shared.builder.appendOperand(
+		LoweringOperandKind.VALUE, (uint)size);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)one);
+	LoweringValueId minusOne = scalarEmitUnmappedValue(state, block, LoweringOpcode.BINARY,
+		lengthType, LoweringValueCategory.SCALAR, origin, minusOperands, 2,
+		LoweringOperationKind.SUBTRACT);
+	if ((uint)minusOne == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId shiftOperands = state.shared.builder.appendOperand(
+		LoweringOperandKind.VALUE, (uint)minusOne);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)shift);
+	LoweringValueId wrapped = scalarEmitUnmappedValue(state, block, LoweringOpcode.BINARY,
+		lengthType, LoweringValueCategory.SCALAR, origin, shiftOperands, 2,
+		LoweringOperationKind.SHIFT_RIGHT);
+	if ((uint)wrapped == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId sumOperands = state.shared.builder.appendOperand(
+		LoweringOperandKind.VALUE, (uint)size);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)wrapped);
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.BINARY, lengthType,
+		LoweringValueCategory.SCALAR, origin, sumOperands, 2, LoweringOperationKind.ADD);
+}
+
+/// Emits the unsigned length-typed constant [number].
+LoweringValueId scalarEmitLengthConstant(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, ulong number)
+{
+	LoweringOperandId operand = state.shared.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, number);
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+		scalarArrayLengthType(state.shared), LoweringValueCategory.SCALAR, origin, operand, 1);
+}
+
+/// Begins a guarded region that runs only when [condition] holds, as `if (condition) { ... }`.
+/// Code for the region goes into [guarded] and must end with a branch to [join]; the rest of the
+/// statement continues in [join], reached through [block]'s continuation.
+bool scalarBeginGuard(ScalarBodyState* state, LoweringBlockId block, LoweringOriginId origin,
+	LoweringValueId condition, out LoweringBlockId guarded, out LoweringBlockId join)
+{
+	guarded = state.shared.builder.appendBlock(state.body, 0, 0);
+	LoweringBlockId skipped = state.shared.builder.appendBlock(state.body, 0, 0);
+	join = state.shared.builder.appendBlock(state.body, 0, 0);
+	if ((uint)guarded == 0 || (uint)skipped == 0 || (uint)join == 0)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return false;
+	}
+	// A body's blocks are one contiguous run; another body created while lowering the
+	// condition would interleave with the blocks just appended.
+	LoweringBodyDescriptor bodyDescriptor = state.shared.builder.getBody((uint)state.body - 1);
+	if (bodyDescriptor.getFirstBlock() + bodyDescriptor.getBlockCount() - 1
+		!= state.shared.builder.getBlockCount())
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+		return false;
+	}
+	LoweringOperandId conditionOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.VALUE, (uint)condition);
+	state.shared.builder.appendOperand(LoweringOperandKind.BLOCK, (uint)skipped);
+	state.shared.builder.appendOperand(LoweringOperandKind.BLOCK, (uint)guarded);
+	scalarEmitVoid(state, block, LoweringOpcode.BRANCH_CONDITIONAL, origin, conditionOperand, 3);
+	state.shared.builder.setBlockEdges(block,
+		state.shared.builder.getBlock((uint)block - 1).getPredecessorCount(), 2);
+	state.shared.builder.addBlockPredecessor(guarded);
+	state.shared.builder.addBlockPredecessor(skipped);
+	state.shared.builder.setBlockContinuation(block, join);
+	scalarEmitBranch(state, skipped, join, origin);
+	return !state.shared.failed;
+}
+
+/// Fails through the bounds-failure mechanism when [condition] holds, by reading the element of
+/// [array] at [index] (a value, or the immediate [indexImmediate] when [index] is none), which
+/// lies beyond the storage in every case the caller guards. No element is read otherwise.
+void scalarBoundsFailureWhen(ScalarBodyState* state, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId condition, LoweringValueId array,
+	SemanticTypeId elementType, LoweringValueId index, ulong indexImmediate, ulong stride,
+	LoweringValueId runtimeStride)
+{
+	LoweringBlockId guarded = default;
+	LoweringBlockId join = default;
+	if (!scalarBeginGuard(state, block, origin, condition, out guarded, out join))
+		return;
+	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)array);
+	if ((uint)index != 0)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)index);
+	else
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0,
+			indexImmediate);
+	if ((uint)runtimeStride != 0)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)runtimeStride);
+	else
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, stride);
+	scalarEmitUnmappedValue(state, guarded, LoweringOpcode.ELEMENT_LOAD, elementType,
+		LoweringValueCategory.ELEMENT, origin, first, 3);
+	scalarEmitBranch(state, guarded, join, origin);
+}
+
+/// Applies the initialization mode of the array allocation [value], whose storage is [array] of
+/// [count] elements: a runtime extent too small for the listed items, or one whose byte extent does not
+/// fit, fails through the bounds-failure mechanism before any element is written or any item is
+/// evaluated; the storage is defaulted unless the `{ ? }` marker removed the fill (a fully listed literal
+/// extent needs none); then the items are stored in source order. Returns false after a failure.
+bool scalarInitializeAllocatedArray(ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	SemanticExecutableValueDescriptor countValue,
+	LoweringValueId array,
+	LoweringValueId count,
+	ulong stride,
+	LoweringValueId runtimeStride,
+	LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	uint itemCount = value.getOperandCount() > 1 ? value.getOperandCount() - 1 : 0;
+	bool noFill = value.getIntegerValue() != 0;
+	bool literalCount = countValue.getKind() == SemanticExecutableValueKind.INTEGER_LITERAL;
+	SemanticTypeId arrayType = scalarBodyType(state, value.getType());
+	SemanticTypeId elementType = scalarUnqualifiedType(state.shared,
+		state.shared.types.getType(arrayType).relatedType);
+	SemanticTypeId probeType = scalarElementErasedStorage(state.shared, arrayType).isNone()
+		&& state.shared.types.getType(elementType).getKind() == SemanticTypeKind.PRIMITIVE
+		? elementType : state.shared.types.getPrimitive(SemanticPrimitiveKind.BYTE);
+	if (!literalCount)
+	{
+		// The byte extent (count * stride) must be representable.
+		if (stride != 1)
+		{
+			ulong pointerBits = state.shared.target.getDataLayout().getPointerByteSize() * 8;
+			// Extents above the signed 64-bit range are never representable, so the limit stays in it.
+			ulong largest = pointerBits >= 64 ? (ulong)9223372036854775807 : (((ulong)1 << pointerBits) - 1);
+			LoweringValueId limit = stride != 0
+				? scalarEmitLengthConstant(state, block, origin, largest / stride)
+				: (LoweringValueId)0;
+			if (stride == 0)
+			{
+				LoweringValueId maximum = scalarEmitLengthConstant(state, block, origin, largest);
+				LoweringOperandId divided = state.shared.builder.appendOperand(
+					LoweringOperandKind.VALUE, (uint)maximum);
+				state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)runtimeStride);
+				limit = scalarEmitUnmappedValue(state, block, LoweringOpcode.BINARY,
+					scalarArrayLengthType(state.shared), LoweringValueCategory.SCALAR, origin,
+					divided, 2, LoweringOperationKind.DIVIDE);
+			}
+			if ((uint)limit == 0 || state.shared.failed)
+				return false;
+			LoweringOperandId compared = state.shared.builder.appendOperand(
+				LoweringOperandKind.VALUE, (uint)count);
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)limit);
+			LoweringValueId tooLarge = scalarEmitUnmappedValue(state, block, LoweringOpcode.COMPARE,
+				state.shared.types.getPrimitive(SemanticPrimitiveKind.BOOL),
+				LoweringValueCategory.SCALAR, origin, compared, 2, LoweringOperationKind.GREATER);
+			if ((uint)tooLarge == 0 || state.shared.failed)
+				return false;
+			scalarBoundsFailureWhen(state, block, origin, tooLarge, array, probeType, count, 0,
+				stride, runtimeStride);
+		}
+		if (itemCount != 0)
+		{
+			LoweringValueId listed = scalarEmitLengthConstant(state, block, origin, itemCount);
+			if ((uint)listed == 0 || state.shared.failed)
+				return false;
+			LoweringOperandId compared = state.shared.builder.appendOperand(
+				LoweringOperandKind.VALUE, (uint)count);
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)listed);
+			LoweringValueId tooSmall = scalarEmitUnmappedValue(state, block, LoweringOpcode.COMPARE,
+				state.shared.types.getPrimitive(SemanticPrimitiveKind.BOOL),
+				LoweringValueCategory.SCALAR, origin, compared, 2, LoweringOperationKind.LESS);
+			if ((uint)tooSmall == 0 || state.shared.failed)
+				return false;
+			scalarBoundsFailureWhen(state, block, origin, tooSmall, array, probeType,
+				(LoweringValueId)0, itemCount, stride, runtimeStride);
+		}
+	}
+	bool listedFill = literalCount && itemCount != 0
+		&& (ulong)countValue.getIntegerValue() == itemCount;
+	if (!noFill && !listedFill)
+	{
+		LoweringValueId zeroStride = runtimeStride;
+		if ((uint)zeroStride == 0)
+			zeroStride = scalarEmitLengthConstant(state, block, origin, stride);
+		LoweringOperandId bytes = state.shared.builder.appendOperand(
+			LoweringOperandKind.VALUE, (uint)count);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)zeroStride);
+		LoweringValueId zeroSize = scalarEmitUnmappedValue(state, block, LoweringOpcode.BINARY,
+			scalarArrayLengthType(state.shared), LoweringValueCategory.SCALAR, origin, bytes, 2,
+			LoweringOperationKind.MULTIPLY);
+		if ((uint)zeroSize == 0 || state.shared.failed)
+			return false;
+		scalarEmitDynamicZero(state, block, origin, array, zeroSize);
+		if (state.shared.failed)
+			return false;
+	}
+	if (itemCount == 0)
+		return true;
+	// An erased element is as wide as its `sizeof(T)` evidence: each item is copied into its slot.
+	bool erasedItems = stride == 0 && (uint)runtimeStride != 0
+		&& state.shared.types.getType(elementType).getKind() == SemanticTypeKind.GENERIC_PARAMETER;
+	if (stride == 0 && !erasedItems)
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			value.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return false;
+	}
+	uint elementIndex = 0;
+	bool skippedLength = false;
+	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
+		if (operand.getOwner() != value.getId())
+			continue;
+		if (!skippedLength)
+		{
+			skippedLength = true;
+			continue;
+		}
+		LoweringValueId element = scalarLowerValue(state, operand.getValue(), block);
+		if ((uint)element == 0 || state.shared.failed)
+			return false;
+		LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)array);
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0,
+			elementIndex++);
+		if (erasedItems)
+		{
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)runtimeStride);
+			LoweringValueId slot = scalarEmitUnmappedValue(state, block, LoweringOpcode.ELEMENT_LOAD,
+				elementType, LoweringValueCategory.ADDRESS, origin, first, 3);
+			if ((uint)slot == 0 || state.shared.failed)
+				return false;
+			scalarEmitDynamicCopy(state, block, origin, slot, element, runtimeStride);
+			if (state.shared.failed)
+				return false;
+			continue;
+		}
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)element);
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, stride);
+		scalarEmitVoid(state, block, LoweringOpcode.ELEMENT_STORE, origin, first, 4);
+	}
+	return !state.shared.failed;
+}
+
+internal LoweringValueId scalarLowerArrayAllocation(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	SemanticTypeId arrayType = scalarBodyType(state, value.getType());
+	if ((value.getStorageDuration() != SemanticExecutableStorageDuration.STACK
+			&& value.getStorageDuration() != SemanticExecutableStorageDuration.HEAP)
+		|| !scalarIsOrdinaryArray(state.shared, arrayType))
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			value.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_SYNTAX);
+		return (LoweringValueId)0;
+	}
+	SemanticTypeId erasedElement = scalarElementErasedStorage(state.shared, arrayType);
+	if (!erasedElement.isNone()
+		&& scalarPrepareErasedStorage(state.shared, erasedElement,
+			state.executable.getOwnerSymbol()).isNone())
+		return (LoweringValueId)0;
+	scalarPrepareAggregateLayouts(state.shared, arrayType);
+	ulong stride = scalarElementStride(state.shared, arrayType);
+	// An erased element strides by its `sizeof(T)` evidence, known only at run time.
+	LoweringValueId runtimeStride = (LoweringValueId)0;
+	if (stride == 0 && !state.shared.failed)
+	{
+		SemanticTypeId elementType = scalarUnqualifiedType(state.shared,
+			state.shared.types.getType(arrayType).relatedType);
+		if (state.shared.types.getType(elementType).getKind() == SemanticTypeKind.GENERIC_PARAMETER)
+		{
+			runtimeStride = scalarCapabilityValue(state, SemanticParameterKind.SIZEOF, elementType,
+				(SemanticTypeId)0, block);
+			if ((uint)runtimeStride == 0 && !state.shared.failed)
+			{
+				scalarFail(state.shared, MISSING_SIZE_CAPABILITY, state.executable.getOwner(),
+					value.getLocation());
+				return (LoweringValueId)0;
+			}
+		}
+	}
+	if ((stride == 0 && (uint)runtimeStride == 0) || state.shared.failed)
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			value.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (LoweringValueId)0;
+	}
+	SemanticExecutableValueDescriptor countValue = scalarFirstSemanticOperandValue(state, value);
+	LoweringValueId count = scalarFirstValueOperand(state, value, block);
+	if ((uint)count == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId type = state.shared.builder.appendOperand(LoweringOperandKind.TYPE,
+		(uint)value.getType());
+	LoweringValueId array = (LoweringValueId)0;
+	// A heap array in an explicit allocation context is allocated by that context.
+	bool throughContext = value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
+		&& !value.getWithinContext().isNone();
+	if (!throughContext && stride != 0
+		&& countValue.getKind() == SemanticExecutableValueKind.INTEGER_LITERAL
+		&& countValue.getIntegerValue() > 0)
+	{
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0,
+			(ulong)countValue.getIntegerValue());
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, stride);
+		array = scalarEmitUnmappedValue(state, block, LoweringOpcode.ALLOCATE, value.getType(),
+			LoweringValueCategory.ARRAY, origin, type, 3);
+	}
+	else
+	{
+		LoweringValueId strideValue = runtimeStride;
+		if ((uint)strideValue == 0)
+		{
+			LoweringOperandId strideOperand = state.shared.builder.appendOperand(
+				LoweringOperandKind.UNSIGNED_INTEGER, 0, stride);
+			strideValue = scalarEmitUnmappedValue(state, block,
+				LoweringOpcode.CONSTANT, scalarArrayLengthType(state.shared),
+				LoweringValueCategory.SCALAR, origin, strideOperand, 1);
+		}
+		LoweringOperandId product = state.shared.builder.appendOperand(
+			LoweringOperandKind.VALUE, (uint)count);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)strideValue);
+		LoweringValueId size = scalarEmitUnmappedValue(state, block, LoweringOpcode.BINARY,
+			scalarArrayLengthType(state.shared), LoweringValueCategory.SCALAR, origin, product, 2,
+			LoweringOperationKind.MULTIPLY);
+		if (throughContext)
+		{
+			LoweringValueId context = scalarLowerValue(state, value.getWithinContext(), block);
+			if ((uint)context == 0 || state.shared.failed)
+				return (LoweringValueId)0;
+			SemanticTypeId contextType = scalarBodyType(state, state.executable.getValue(
+				(uint)value.getWithinContext() - 1).getType());
+			SemanticTypeCreateResult rawPointer = state.shared.types.expansionPointer(
+				state.shared.types.getVoid());
+			if (!rawPointer.succeeded())
+			{
+				scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+					value.getLocation(), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+				return (LoweringValueId)0;
+			}
+			array = scalarAllocateThroughNullableContext(state, block, origin, context,
+				contextType, size, rawPointer.type, value.getType(), LoweringValueCategory.ARRAY,
+				true, true, true);
+		}
+		else
+		{
+			// A zero-length array still owns a distinct object, so a byte-count allocation
+			// never sees zero; empty scoped storage takes the same minimum.
+			LoweringValueId allocationSize = scalarNonEmptyAllocationSize(state, block, origin,
+				size);
+			if ((uint)allocationSize == 0 || state.shared.failed)
+				return (LoweringValueId)0;
+			LoweringOperandId allocationType = state.shared.builder.appendOperand(
+				LoweringOperandKind.TYPE, (uint)value.getType());
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)allocationSize);
+			array = scalarEmitUnmappedValue(state, block, LoweringOpcode.ALLOCATE,
+				value.getType(), LoweringValueCategory.ARRAY, origin, allocationType, 2);
+		}
+	}
+	if ((uint)array == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	if (!scalarInitializeAllocatedArray(state, value, countValue, array, count, stride, runtimeStride,
+		block, origin))
+		return (LoweringValueId)0;
+	state.values[semanticIndex] = array;
+	state.companions[semanticIndex] = count;
+	return array;
+}
+
+/// Lowers an array view built from its element pointer and length: both are evaluated once, in
+/// the order written, and the view is that pointer with that length. No storage is allocated,
+/// cleared or checked.
+internal LoweringValueId scalarLowerArrayView(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	LoweringValueId components0 = (LoweringValueId)0;
+	LoweringValueId components1 = (LoweringValueId)0;
+	uint position = 0;
+	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
+		if (operand.getOwner() != value.getId())
+			continue;
+		LoweringValueId lowered = scalarLowerValue(state, operand.getValue(), block);
+		if ((uint)lowered == 0 || state.shared.failed)
+			return (LoweringValueId)0;
+		if (position++ == 0)
+			components0 = lowered;
+		else
+			components1 = lowered;
+	}
+	if (position != 2)
+	{
+		scalarFail(state.shared, INVALID_OPERAND, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	bool lengthFirst = value.getIntegerValue() != 0;
+	state.values[semanticIndex] = lengthFirst ? components1 : components0;
+	state.companions[semanticIndex] = lengthFirst ? components0 : components1;
+	return state.values[semanticIndex];
+}
+
+internal LoweringValueId scalarLowerArrayLiteral(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	SemanticTypeId elementType = value.getStorageType();
+	if (elementType.isNone())
+	{
+		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	// An array literal that converts to a pointer is storage for its elements, with no length.
+	if (state.shared.types.getType(scalarBodyType(state, value.getType())).getKind()
+		== SemanticTypeKind.POINTER)
+		return scalarLowerStringLiteral(state, value, block, origin, semanticIndex);
+	scalarPrepareAggregateLayouts(state.shared, value.getType());
+	if (state.shared.failed)
+		return (LoweringValueId)0;
+	if (state.shared.types.getType(scalarBodyType(state, value.getType())).getKind()
+		== SemanticTypeKind.FIXED_ARRAY)
+		return scalarLowerFixedArrayLiteral(state, value, block, origin, semanticIndex);
+	ulong stride = scalarElementStride(state.shared, value.getType());
+	if (stride == 0)
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (LoweringValueId)0;
+	}
+	if (value.getOperandCount() == 0)
+	{
+		// An empty literal is a zero-length view; no element is allocated, read or written.
+		LoweringValueId empty = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+			value.getType(), LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0);
+		if ((uint)empty == 0 || state.shared.failed)
+			return (LoweringValueId)0;
+		state.values[semanticIndex] = empty;
+		state.companions[semanticIndex] = scalarEmitLengthConstant(state, block, origin, 0);
+		return empty;
+	}
+	LoweringOperandId type = state.shared.builder.appendOperand(LoweringOperandKind.TYPE,
+		(uint)value.getType());
+	state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0,
+		value.getOperandCount());
+	state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, stride);
+	LoweringValueId array = scalarEmitUnmappedValue(state, block, LoweringOpcode.ALLOCATE,
+		value.getType(), LoweringValueCategory.ARRAY, origin, type, 3);
+	if ((uint)array == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	uint elementIndex = 0;
+	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
+		if (operand.getOwner() != value.getId()) continue;
+		LoweringValueId element = scalarLowerValue(state, operand.getValue(), block);
+		LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)array);
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0,
+			elementIndex++);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)element);
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, stride);
+		scalarEmitVoid(state, block, LoweringOpcode.ELEMENT_STORE, origin, first, 4);
+	}
+	state.values[semanticIndex] = array;
+	LoweringOperandId lengthOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, (ulong)value.getIntegerValue());
+	state.companions[semanticIndex] = scalarEmitUnmappedValue(state, block,
+		LoweringOpcode.CONSTANT, scalarArrayLengthType(state.shared),
+		LoweringValueCategory.SCALAR, origin, lengthOperand, 1);
+	return array;
+}
+
+/// Lowers a `string`/`astring`/`wstring`-typed (or compatible `const`
+/// pointer-typed) string literal to one allocation holding its encoded,
+/// terminated content, returning the resulting pointer directly.
+/// @remarks Mirrors `scalarLowerArrayLiteral`'s per-element materialization
+/// shape, but the element stride/type comes from [value]'s storage type
+/// (the literal's character family) rather than from an array-shaped
+/// value type, since a `string`-family value has no array/length component
+/// to derive a stride from.
+internal LoweringValueId scalarLowerStringLiteral(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	SemanticTypeId elementType = value.getStorageType();
+	if (elementType.isNone())
+	{
+		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	SemanticTypeLayout layout = getSemanticTypeLayout(state.shared.types, elementType,
+		state.shared.target);
+	if (!layout.available() || layout.byteSize == 0)
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (LoweringValueId)0;
+	}
+	ulong stride = layout.byteSize;
+	LoweringOperandId type = state.shared.builder.appendOperand(LoweringOperandKind.TYPE,
+		(uint)value.getType());
+	state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0,
+		value.getOperandCount());
+	state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, stride);
+	LoweringValueId pointer = scalarEmitUnmappedValue(state, block, LoweringOpcode.ALLOCATE,
+		value.getType(), LoweringValueCategory.SCALAR, origin, type, 3);
+	if ((uint)pointer == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	uint elementIndex = 0;
+	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
+		if (operand.getOwner() != value.getId()) continue;
+		LoweringValueId element = scalarLowerValue(state, operand.getValue(), block);
+		LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)pointer);
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0,
+			elementIndex++);
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)element);
+		state.shared.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, stride);
+		scalarEmitVoid(state, block, LoweringOpcode.ELEMENT_STORE, origin, first, 4);
+	}
+	state.values[semanticIndex] = pointer;
+	return pointer;
+}
