@@ -265,6 +265,8 @@ K7 EQU MUL(K6, K4)
 ```
 
 `OFFSETOF` takes the canonical numeric field label emitted by the disassembler.
+`BYTES` takes a declared `RODATA` name and may only initialize a global: the global starts as
+those bytes, followed by zero bytes up to its size.
 `SIZEOF` and `ALIGNOF` take a declared type name. `ADD`, `SUB`, and `MUL` take
 two earlier constant names. Literal constants retain their explicit result type
 after `:`. In a type position, a primitive WIR spelling such as `c_int` may also

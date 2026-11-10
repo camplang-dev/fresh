@@ -1,0 +1,177 @@
+namespace Camp;
+
+// Static storage is emitted as initial data, so a fixed array or struct that a brace list initializes
+// is evaluated here into the bytes of its whole storage: the listed items in place of the target's
+// layout and zeros elsewhere (semantics 10, Array Storage Initialization). Targets are little-endian.
+
+/// The state shared while one static brace list is turned into bytes.
+internal struct ConstantAggregateState
+{
+	SemanticConstantSet* constants;
+	SemanticTypeSystem* types;
+	SymbolIndex* symbols;
+	ResolvedTarget* target;
+	SemanticConstantRecord* record;
+	/// Where the image starts in the constant set's data pool, and its size in bytes.
+	uint dataStart;
+	ulong dataSize;
+	SemanticBodyDiagnostic diagnostic;
+	bool failed;
+}
+
+/// Evaluates the brace list [list] written for the static storage [record] of type [type] into the
+/// record's initial bytes. Trailing zero bytes are not kept: the storage is zero beyond them.
+internal bool evaluateConstantAggregate(
+	SemanticConstantSet* constants,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	ResolvedTarget* target,
+	SemanticConstantRecord* record,
+	SyntaxNodeDescriptor list,
+	SemanticTypeId type,
+	out SemanticBodyDiagnostic diagnostic)
+{
+	diagnostic = default;
+	SemanticTypeCreateResult canonical = types.canonicalType(type, target);
+	SemanticTypeId storage = canonical.succeeded() ? canonical.type : type;
+	SemanticTypeKind kind = types.getType(storage).kind;
+	SemanticTypeLayout layout = getSemanticTypeLayout(types, storage, target);
+	if ((kind != SemanticTypeKind.FIXED_ARRAY && kind != SemanticTypeKind.STRUCT)
+		|| !layout.available() || layout.byteSize == 0)
+	{
+		diagnostic = makeConstantDiagnostic(SemanticBodyDiagnosticCode.FIELD_INITIALIZER_NOT_CONSTANT,
+			record.descriptor.document, list.span);
+		return false;
+	}
+	uint start = 0;
+	if (!constants.appendZeroData(layout.byteSize, out start))
+	{
+		diagnostic = makeConstantDiagnostic(SemanticBodyDiagnosticCode.RESOURCE_LIMIT,
+			record.descriptor.document, list.span);
+		return false;
+	}
+	ConstantAggregateState state = {
+		constants, types, symbols, target, record, start, layout.byteSize, default, false,
+	};
+	if (!fillConstantAggregate(&state, list, storage, 0))
+	{
+		diagnostic = state.diagnostic;
+		return false;
+	}
+	uint length = (uint)layout.byteSize;
+	while (length != 0 && constants.getConstantImageByte(start + length - 1) == 0)
+		length--;
+	record.descriptor.kind = SemanticConstantKind.BYTES;
+	record.descriptor.dataStart = start;
+	record.descriptor.dataLength = length;
+	record.descriptor.evaluated = true;
+	record.state = 2;
+	return true;
+}
+
+/// Reports that the item at [span] is not a compile-time constant, or another [code], and fails the list.
+internal bool failConstantAggregate(
+	ConstantAggregateState* state,
+	SemanticBodyDiagnosticCode code,
+	TextSpan span)
+{
+	if (!state.failed)
+		state.diagnostic = makeConstantDiagnostic(code, state.record.descriptor.document, span);
+	state.failed = true;
+	return false;
+}
+
+/// Fills the bytes at [offset] of the image for the brace list [list] that initializes [type].
+internal bool fillConstantAggregate(
+	ConstantAggregateState* state,
+	SyntaxNodeDescriptor list,
+	SemanticTypeId type,
+	ulong offset)
+{
+	SyntaxTree* tree = state.record.tree;
+	SemanticTypeCreateResult canonical = state.types.canonicalType(type, state.target);
+	if (canonical.succeeded())
+		type = canonical.type;
+	type = semanticUnqualifiedType(state.types, type);
+	SemanticTypeDescriptor descriptor = state.types.getType(type);
+	if ((descriptor.kind != SemanticTypeKind.FIXED_ARRAY && descriptor.kind != SemanticTypeKind.STRUCT)
+		|| !braceListIsPositional(tree, list))
+		return failConstantAggregate(state,
+			SemanticBodyDiagnosticCode.FIELD_INITIALIZER_NOT_CONSTANT, list.span);
+	uint count = braceListElementCount(tree, list);
+	if (descriptor.kind == SemanticTypeKind.FIXED_ARRAY)
+	{
+		SemanticTypeLayout element = getSemanticTypeLayout(state.types, descriptor.relatedType,
+			state.target);
+		if (!element.available())
+			return failConstantAggregate(state,
+				SemanticBodyDiagnosticCode.FIELD_INITIALIZER_NOT_CONSTANT, list.span);
+		for (uint position = 0; position < count; position++)
+		{
+			SyntaxNodeDescriptor item = braceListElement(tree, list, position);
+			if ((ulong)position >= descriptor.elementCount)
+				return failConstantAggregate(state,
+					SemanticBodyDiagnosticCode.ARRAY_INITIALIZER_TOO_LONG, item.span);
+			if (!fillConstantAggregateItem(state, item, descriptor.relatedType,
+				offset + (ulong)position * element.byteSize))
+				return false;
+		}
+		return true;
+	}
+	uint fieldCount = semanticAggregateFieldCount(state.types, type);
+	for (uint ordinal = 0; ordinal < count; ordinal++)
+	{
+		SyntaxNodeDescriptor item = braceListElement(tree, list, ordinal);
+		if (ordinal >= fieldCount)
+			return failConstantAggregate(state,
+				SemanticBodyDiagnosticCode.EXCESS_INITIALIZER_VALUE, item.span);
+		SemanticFieldLayout field = getSemanticFieldLayout(state.types, type, ordinal, state.target);
+		if (!field.active)
+			return failConstantAggregate(state,
+				SemanticBodyDiagnosticCode.FIELD_INITIALIZER_NOT_CONSTANT, item.span);
+		if (!fillConstantAggregateItem(state, item,
+			semanticAggregateFieldType(state.types, type, ordinal), offset + field.byteOffset))
+			return false;
+	}
+	return true;
+}
+
+/// Fills one item: a nested brace list is another aggregate, anything else is a constant of [type].
+internal bool fillConstantAggregateItem(
+	ConstantAggregateState* state,
+	SyntaxNodeDescriptor item,
+	SemanticTypeId type,
+	ulong offset)
+{
+	if (item.kind == SyntaxNodeKind.INITIALIZER_LIST)
+		return fillConstantAggregate(state, item, type, offset);
+	SemanticConstantRecord leaf = *state.record;
+	leaf.descriptor.type = type;
+	leaf.descriptor.expressionSpan = item.span;
+	leaf.state = 0;
+	SemanticBodyDiagnostic diagnostic = default;
+	if (!evaluateConstantRecordValue(state.constants, state.types, state.symbols, state.target,
+		&leaf, out diagnostic))
+	{
+		if (!state.failed)
+			state.diagnostic = diagnostic;
+		state.failed = true;
+		return false;
+	}
+	SemanticTypeDescriptor held = constantValueType(state.types, type, state.target);
+	SemanticTypeLayout layout = getSemanticTypeLayout(state.types, type, state.target);
+	SemanticConstantKind kind = leaf.descriptor.kind;
+	// Only a number, a character, a boolean, an enum value or a null pointer has bytes of its own; a
+	// string or any other pointer would need a relocation.
+	bool primitive = held.kind == SemanticTypeKind.PRIMITIVE && kind != SemanticConstantKind.TEXT;
+	bool nullPointer = held.kind == SemanticTypeKind.POINTER && kind == SemanticConstantKind.NULL_VALUE;
+	if ((!primitive && !nullPointer) || !leaf.descriptor.evaluated || !layout.available()
+		|| layout.byteSize == 0 || layout.byteSize > 8 || offset + layout.byteSize > state.dataSize)
+		return failConstantAggregate(state,
+			SemanticBodyDiagnosticCode.FIELD_INITIALIZER_NOT_CONSTANT, item.span);
+	ulong bits = kind == SemanticConstantKind.FLOATING
+		? leaf.descriptor.floatingBits : (ulong)leaf.descriptor.integerValue;
+	for (uint index = 0; index < (uint)layout.byteSize; index++)
+		state.constants.setData(state.dataStart + (uint)offset + index, (byte)(bits >> (int)(index * 8)));
+	return true;
+}
