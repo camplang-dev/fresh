@@ -539,6 +539,8 @@ Sources: [S03] in full; [S12] — Conversion Policy Tables. Each entry tests the
 - [x] **10-2-16-physicalPointerDepth** (E, PASSING) — Direct one-level/two-level pointer conversion cannot silently change depth.
 - [x] **10-2-17-withinPointerFamilyCast** (O, PASSING) — Documented primitive/newtype and struct pointer-family casts obey ordinary explicit rules.
 - [x] **10-2-18-crossPointerFamilyFence** (E, PASSING) — Moving between unrelated data-pointer families requires the matching raw fence.
+- [x] **10-2-19-constVoidPointerParameter** (O, PASSING) — A `const void*` is written wherever `T*` is, as a parameter, a result and a local: an `int*`, a `const int*`, a `void*` and `null` convert to it, and an explicit cast recovers `const int*`. Prints 7, 8, 8, 8, 41, 41 as the bootstrap does (beta rejected the parameter with `INVALID_PARAMETER`, and a cast from `const void*` to `const int*` as removing a guarantee; ticket c0a0). ID approved by the owner (2026-11-09) with the B7 closeout.
+- [x] **10-2-20-constVoidPointerRejected** (E, PASSING) — A `const void*` does not convert implicitly to `void*`, is not accepted for a `void*` parameter, and a cast to `int*` that drops the const needs the `unsafe` acknowledgement; the accepted conversions beside them report nothing. The three errors are at the lines and columns the bootstrap reports, with different wording. ID approved by the owner (2026-11-09) with the B7 closeout.
 
 ### 10-3. Hierarchy, interface, callable, and lifetime casts
 
