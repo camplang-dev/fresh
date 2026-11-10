@@ -2181,6 +2181,45 @@ bool compilationCollectImportedAtoms(
 	return true;
 }
 
+// How one compile phase ended: it lets the next phase run, or names the failure exit the driver takes.
+enum CompilationPhaseOutcome
+{
+	CONTINUE,
+	CANCELLED,
+	INVALID_SOURCE,
+	SEMANTIC_FAILED,
+	RESOURCE_FAILED,
+	FAILED,
+}
+
+// How reporting one body diagnostic affects the build.
+enum BodyDiagnosticOutcome
+{
+	// A warning, or a code that is not reported as a build diagnostic.
+	NONE,
+	// An error that fails the build once every body has been analyzed.
+	ERROR,
+	// An error reported now whose failure waits until lowering has also run.
+	DEFERRED,
+}
+
+// The target a compilation runs for, and the resolved copy it owns when the target is not the service's.
+struct CompilationTargetChoice
+{
+	OperationStatus status;
+	escaped ResolvedTarget* ownedTarget;
+	escaped ResolvedTarget* target;
+}
+
+// The function a compilation enters, and where its failures are reported.
+struct CompilationEntry
+{
+	SemanticSignatureId signature;
+	SourceId source;
+	byte argumentCount;
+	SourceLocation failure;
+}
+
 /// Compiles a previously loaded closed project graph into verified portable WIR.
 /// @remarks This B7.3 entry point owns all selected syntax, semantic, lowering,
 /// and WIR state until the returned [Compilation] is deleted. It never restores
@@ -2221,6 +2260,115 @@ internal CompilationResult compileProject(
 		return { NOT_FOUND, null, diagnostics };
 	}
 	TargetCatalog* catalog = service.getTargetCatalog();
+	CompilationTargetChoice choice = compilationSelectTarget(core, catalog, options, diagnostics);
+	if (choice.status != OK)
+		return { choice.status, null, diagnostics };
+	CompilationResult begun = compilationBegin(core, catalog, options, choice, diagnostics);
+	if (!begun.succeeded())
+		return begun;
+	Compilation* compilation = begun.compilation;
+
+	// Each phase either continues or names the failure exit. The symbol index is the one resource
+	// that outlives a phase, so the driver alone releases it.
+	CompilationPhaseOutcome phase = compilationParseSources(compilation, options, root, cancellation);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationAbandon(compilation, null, phase);
+	SymbolIndexBuildResult indexed = SymbolIndex.build(compilation.inputs[..compilation.treeCount]);
+	if (!indexed.succeeded())
+		return compilationAbandon(compilation, null, CompilationPhaseOutcome.SEMANTIC_FAILED);
+	SymbolIndex* symbols = indexed.index;
+	bool invalidExtensionDeclaration = false;
+	phase = compilationCheckSymbolDiagnostics(compilation, symbols, out invalidExtensionDeclaration);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationAbandon(compilation, symbols, phase);
+	fixed SyntaxConfigurationValue[CONDITIONAL_SERVICE_MAX_VALUES] availabilityValues = default;
+	uint availabilityValueCount = 0;
+	phase = compilationCollectAvailabilityValues(compilation, availabilityValues[..],
+		out availabilityValueCount);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationAbandon(compilation, symbols, phase);
+	phase = compilationBeginTypes(compilation, availabilityValues[..availabilityValueCount]);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationAbandon(compilation, symbols, phase);
+	// Iterator states exist before types bind, so a field or a signature can name one.
+	SymbolIndexBuildResult predeclared = predeclareIteratorStates(compilation.types,
+		compilation.inputs[..compilation.treeCount], symbols);
+	delete symbols;
+	symbols = null;
+	if (!predeclared.succeeded())
+		return compilationAbandon(compilation, null, CompilationPhaseOutcome.RESOURCE_FAILED);
+	symbols = predeclared.index;
+	// Types, constants and signatures are independent declaration phases, so a
+	// failure in one does not hide failures in the next; bodies and lowering do
+	// not run on a declaration set that failed.
+	bool declarationsFailed = false;
+	phase = compilationBindDeclarations(compilation, symbols, cancellation, out declarationsFailed);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationAbandon(compilation, symbols, phase);
+	bool availabilityFailed = false;
+	phase = compilationAnalyzeAvailability(compilation, symbols,
+		availabilityValues[..availabilityValueCount], out availabilityFailed);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationAbandon(compilation, symbols, phase);
+	uint authoredSignatureCount = 0;
+	phase = compilationBindSignatures(compilation, symbols,
+		availabilityValues[..availabilityValueCount], out authoredSignatureCount);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationAbandon(compilation, symbols, phase);
+	if (declarationsFailed || availabilityFailed)
+		return compilationAbandon(compilation, symbols, CompilationPhaseOutcome.FAILED);
+	if (cancellation != null && cancellation.getCancelled())
+		return compilationAbandon(compilation, symbols, CompilationPhaseOutcome.CANCELLED);
+	if (invalidExtensionDeclaration)
+		return compilationAbandon(compilation, symbols, CompilationPhaseOutcome.FAILED);
+	phase = compilationExpandAbi(compilation, symbols);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationAbandon(compilation, symbols, phase);
+	SymbolIndex* expandedSymbols = compilation.expansion.getSemanticSymbols();
+	if (cancellation != null && cancellation.getCancelled())
+		return compilationAbandon(compilation, symbols, CompilationPhaseOutcome.CANCELLED);
+	if (options.metadataOnly)
+	{
+		delete symbols;
+		return { OK, compilation, null };
+	}
+	bool deferredBodyError = false;
+	phase = compilationBindBodies(compilation, options, authoredSignatureCount, out deferredBodyError);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationAbandon(compilation, symbols, phase);
+	CompilationEntry entry = default;
+	if (!compilationFindProgramEntry(compilation, options, root, out entry))
+		return compilationAbandon(compilation, symbols, CompilationPhaseOutcome.FAILED);
+	phase = compilationLayOutIterators(compilation, availabilityValues[..availabilityValueCount]);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationAbandon(compilation, symbols, phase);
+	bool sourceCompleteConditions = compilationHasConditionalSymbols(expandedSymbols);
+	phase = compilationLowerProgram(compilation, options, entry, expandedSymbols,
+		sourceCompleteConditions, availabilityValues[..availabilityValueCount]);
+	// Lowering reads only the expanded symbols, so the declaration index is released before its result is checked.
+	delete symbols;
+	symbols = null;
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationAbandon(compilation, null, phase);
+	if (deferredBodyError)
+		return compilationAbandon(compilation, null, CompilationPhaseOutcome.FAILED);
+	compilation.entryArgumentCount = entry.argumentCount;
+	phase = compilationEmitArtifact(compilation, options, root, entry, expandedSymbols,
+		sourceCompleteConditions, cancellation);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationAbandon(compilation, null, phase);
+	compilation.initialized = true;
+	return { OK, compilation, null };
+}
+
+// Chooses the target the build compiles for: the requested one, the service's, or the host's.
+CompilationTargetChoice compilationSelectTarget(
+	CompilerServiceCore* core,
+	TargetCatalog* catalog,
+	CompilationOptions options,
+	CompilerDiagnosticSet* diagnostics,
+	within Allocator* allocator)
+{
 	ResolvedTarget* ownedTarget = null;
 	ResolvedTarget* target = null;
 	if (options.target.name.length != 0)
@@ -2230,7 +2378,7 @@ internal CompilationResult compileProject(
 		{
 			appendCompilationDiagnostic(diagnostics, TARGET_RESOLUTION_FAILED,
 				CompilerDiagnosticMessage.TARGET_RESOLUTION_FAILED);
-			return { selected.status, null, diagnostics };
+			return { selected.status, null, null };
 		}
 		ownedTarget = (escaped)selected.target;
 		target = ownedTarget;
@@ -2244,12 +2392,25 @@ internal CompilationResult compileProject(
 		{
 			appendCompilationDiagnostic(diagnostics, TARGET_RESOLUTION_FAILED,
 				CompilerDiagnosticMessage.TARGET_RESOLUTION_FAILED);
-			return { host.status, null, diagnostics };
+			return { host.status, null, null };
 		}
 		ownedTarget = (escaped)host.target;
 		target = ownedTarget;
 	}
+	return { OK, (escaped)ownedTarget, (escaped)target };
+}
 
+// Resolves the build configuration and creates the compilation that owns every later phase's state.
+CompilationResult compilationBegin(
+	CompilerServiceCore* core,
+	TargetCatalog* catalog,
+	CompilationOptions options,
+	CompilationTargetChoice choice,
+	CompilerDiagnosticSet* diagnostics,
+	within Allocator* allocator)
+{
+	ResolvedTarget* ownedTarget = choice.ownedTarget;
+	ResolvedTarget* target = choice.target;
 	fixed ConfigurationDefinitionInput[CONFIGURATION_MAX_DEFINITIONS] definitions = default;
 	fixed TargetFactDescriptor[128] importedFactStorage = default;
 	fixed ConfigurationImportedAtomInput[128] importedAtoms = default;
@@ -2302,20 +2463,31 @@ internal CompilationResult compileProject(
 		delete compilation;
 		return { RESOURCE_LIMIT, null, (escaped)importDiagnostics };
 	}
+	return { OK, compilation, null };
+}
 
+// Parses every source of the build and records its syntax diagnostics.
+CompilationPhaseOutcome compilationParseSources(
+	Compilation* compilation,
+	CompilationOptions options,
+	BuildModuleDescriptor root,
+	CancellationToken* cancellation,
+	within Allocator* allocator)
+{
+	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
 	for (uint sourceIndex = 0; sourceIndex < options.graph.getSourceCount(); sourceIndex++)
 	{
 		if (cancellation != null && cancellation.getCancelled())
-			goto cancelled;
+			return CompilationPhaseOutcome.CANCELLED;
 		BuildSourceDescriptor source = options.graph.getSource(sourceIndex);
 		int inputIndex = compilationFindInput(options.inputs, source.path);
 		DocumentId document = compilationFindDocument(options.graph, source.path,
 			(uint)options.inputs.length);
 		if (inputIndex < 0 || document == (DocumentId)0)
-			goto invalidSource;
+			return CompilationPhaseOutcome.INVALID_SOURCE;
 		SyntaxTreeCreateResult parsed = parse(options.inputs[inputIndex].text, cancellation);
 		if (!parsed.succeeded() || parsed.tree == null)
-			goto invalidSource;
+			return CompilationPhaseOutcome.INVALID_SOURCE;
 		compilation.trees[compilation.treeCount].tree = parsed.tree;
 		compilation.inputs[compilation.treeCount] = {
 			document, (escaped string)source.path, parsed.tree, source.moduleId };
@@ -2323,19 +2495,25 @@ internal CompilationResult compileProject(
 		if (source.moduleId == root.id)
 			compilation.rootDocuments[compilation.rootDocumentCount++] = (uint)document;
 		if (!collectSyntaxDiagnostics(diagnostics, parsed.tree, document))
-			goto resourceFailed;
+			return CompilationPhaseOutcome.RESOURCE_FAILED;
 	}
 	if (diagnostics.getDiagnosticCount() != 0)
-		goto invalidSource;
+		return CompilationPhaseOutcome.INVALID_SOURCE;
 	if (cancellation != null && cancellation.getCancelled())
-		goto cancelled;
-	SourceLocation semanticFailureLocation = default;
-	SymbolIndexBuildResult indexed = SymbolIndex.build(compilation.inputs[..compilation.treeCount]);
-	if (!indexed.succeeded())
-		goto semanticFailed;
-	SymbolIndex* symbols = indexed.index;
+		return CompilationPhaseOutcome.CANCELLED;
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Turns the declaration index's diagnostics into build diagnostics; duplicates and out-of-scope constructors fail the build.
+CompilationPhaseOutcome compilationCheckSymbolDiagnostics(
+	Compilation* compilation,
+	SymbolIndex* symbols,
+	out bool invalidExtensionDeclaration,
+	within Allocator* allocator)
+{
+	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
+	invalidExtensionDeclaration = false;
 	bool duplicateDeclaration = false;
-	bool invalidExtensionDeclaration = false;
 	bool outOfScopeConstructor = false;
 	for (uint diagnosticIndex = 0; diagnosticIndex < symbols.getDiagnosticCount();
 		diagnosticIndex++)
@@ -2353,8 +2531,7 @@ internal CompilationResult compileProject(
 				compilationSymbolDiagnosticMessage(diagnostic.code),
 				diagnostic.location))
 			{
-				delete symbols;
-				goto resourceFailed;
+				return CompilationPhaseOutcome.RESOURCE_FAILED;
 			}
 			continue;
 		}
@@ -2367,8 +2544,7 @@ internal CompilationResult compileProject(
 			if (!appendCompilationDiagnostic(diagnostics, SEMANTIC_NATIVE_NAME_COLLISION,
 				CompilerDiagnosticMessage.NATIVE_NAME_COLLISION, diagnostic.location, diagnostic.related))
 			{
-				delete symbols;
-				goto resourceFailed;
+				return CompilationPhaseOutcome.RESOURCE_FAILED;
 			}
 			continue;
 		}
@@ -2385,23 +2561,28 @@ internal CompilationResult compileProject(
 			CompilerDiagnosticMessage.DUPLICATE_DECLARATION,
 			diagnostic.location, diagnostic.related))
 		{
-			delete symbols;
-			goto resourceFailed;
+			return CompilationPhaseOutcome.RESOURCE_FAILED;
 		}
 	}
 	if (duplicateDeclaration || outOfScopeConstructor)
-	{
-		delete symbols;
-		goto failed;
-	}
+		return CompilationPhaseOutcome.FAILED;
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Records which configuration atoms and flags the target and definitions enable, for availability checks.
+CompilationPhaseOutcome compilationCollectAvailabilityValues(
+	Compilation* compilation,
+	SyntaxConfigurationValue[] availabilityValues,
+	out uint availabilityValueCount,
+	within Allocator* allocator)
+{
 	fixed ConfigurationAtomValueInput[CONDITIONAL_SERVICE_MAX_IMPORTED_ATOMS] importedValues = default;
-	fixed SyntaxConfigurationValue[CONDITIONAL_SERVICE_MAX_VALUES] availabilityValues = default;
-	uint availabilityValueCount = 0;
+	availabilityValueCount = 0;
 	for (uint availabilityIndex = 0;
 		availabilityIndex < compilation.configuration.getImportedAtomCount(); availabilityIndex++)
 	{
 		const char[] name = compilation.configuration.getImportedAtomName(availabilityIndex);
-		bool enabled = target.isFactEnabled(name);
+		bool enabled = compilation.target.isFactEnabled(name);
 		importedValues[availabilityIndex] = { name, enabled };
 		availabilityValues[availabilityValueCount++] = { name, enabled };
 	}
@@ -2411,36 +2592,44 @@ internal CompilationResult compileProject(
 		if (!compilation.configuration.evaluateFlag(flagIndex,
 			importedValues[..compilation.configuration.getImportedAtomCount()], out enabled))
 		{
-			delete symbols;
-			goto semanticFailed;
+			return CompilationPhaseOutcome.SEMANTIC_FAILED;
 		}
 		availabilityValues[availabilityValueCount++] = {
 			compilation.configuration.getFlagName(flagIndex), enabled };
 	}
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Creates the type system and gives it the configuration values.
+CompilationPhaseOutcome compilationBeginTypes(
+	Compilation* compilation,
+	SyntaxConfigurationValue[] availabilityValues,
+	within Allocator* allocator)
+{
+	uint availabilityValueCount = (uint)availabilityValues.length;
 	compilation.types = (escaped)SemanticTypeSystem.begin();
 	if (compilation.types == null)
-	{
-		delete symbols;
-		goto resourceFailed;
-	}
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
 	if (!compilation.types.setConfigurationValues(availabilityValues[..availabilityValueCount]))
-	{
-		delete symbols;
-		goto resourceFailed;
-	}
-	// Iterator states exist before types bind, so a field or a signature can name one.
-	SymbolIndexBuildResult predeclared = predeclareIteratorStates(compilation.types,
-		compilation.inputs[..compilation.treeCount], symbols);
-	delete symbols;
-	if (!predeclared.succeeded())
-		goto resourceFailed;
-	symbols = predeclared.index;
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Binds the declared types and the constants; each failure reports its own diagnostics.
+CompilationPhaseOutcome compilationBindDeclarations(
+	Compilation* compilation,
+	SymbolIndex* symbols,
+	CancellationToken* cancellation,
+	out bool declarationsFailed,
+	within Allocator* allocator)
+{
+	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
+	declarationsFailed = false;
 	SemanticTypeBindResult typeResult = bindSemanticTypes(compilation.types,
-		compilation.inputs[..compilation.treeCount], symbols, target);
+		compilation.inputs[..compilation.treeCount], symbols, compilation.target);
 	// Types, constants and signatures are independent declaration phases, so a
 	// failure in one does not hide failures in the next; bodies and lowering do
 	// not run on a declaration set that failed.
-	bool declarationsFailed = false;
 	if (!typeResult.succeeded())
 	{
 		declarationsFailed = true;
@@ -2454,13 +2643,10 @@ internal CompilationResult compileProject(
 	}
 	compilation.constants = (escaped)SemanticConstantSet.begin();
 	if (compilation.constants == null)
-	{
-		delete symbols;
-		goto resourceFailed;
-	}
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
 	SemanticConstantBindResult constantResult = bindSemanticConstants(
 		compilation.constants, compilation.types,
-		compilation.inputs[..compilation.treeCount], symbols, target);
+		compilation.inputs[..compilation.treeCount], symbols, compilation.target);
 	if (!constantResult.succeeded())
 	{
 		declarationsFailed = true;
@@ -2473,16 +2659,21 @@ internal CompilationResult compileProject(
 			appendConstantFailureDiagnostic(diagnostics, constantResult.diagnostic, symbols);
 	}
 	if (cancellation != null && cancellation.getCancelled())
-	{
-		delete symbols;
-		goto cancelled;
-	}
-	compilation.signatures = (escaped)SemanticSignatureSet.begin();
-	if (compilation.signatures == null)
-	{
-		delete symbols;
-		goto resourceFailed;
-	}
+		return CompilationPhaseOutcome.CANCELLED;
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Proves each use of a conditionally available declaration, reporting the unproven ones.
+CompilationPhaseOutcome compilationAnalyzeAvailability(
+	Compilation* compilation,
+	SymbolIndex* symbols,
+	SyntaxConfigurationValue[] availabilityValues,
+	out bool availabilityFailed,
+	within Allocator* allocator)
+{
+	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
+	uint availabilityValueCount = (uint)availabilityValues.length;
+	availabilityFailed = false;
 	fixed SyntaxConfigurationValue[CONDITIONAL_SERVICE_MAX_VALUES] proofValues = default;
 	uint proofValueCount = 0;
 	for (uint valueIndex = 0; valueIndex < availabilityValueCount; valueIndex++)
@@ -2492,23 +2683,17 @@ internal CompilationResult compileProject(
 	SemanticAvailabilityAnalysis* availability = SemanticAvailabilityAnalysis.begin()
 		finally delete;
 	if (availability == null)
-	{
-		delete symbols;
-		goto resourceFailed;
-	}
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
 	SemanticAvailabilityResult availabilityResult = analyzeSemanticAvailability(
 		availability, compilation.inputs[..compilation.treeCount], symbols,
 		proofValues[..proofValueCount]);
 	// An unproven use does not prevent signature binding, so a build reports the availability
 	// failures together with the signature contracts that are independent of them.
-	bool availabilityFailed = !availabilityResult.succeeded();
+	availabilityFailed = !availabilityResult.succeeded();
 	if (availabilityFailed)
 	{
 		if (availabilityResult.status == RESOURCE_LIMIT)
-		{
-			delete symbols;
-			goto resourceFailed;
-		}
+			return CompilationPhaseOutcome.RESOURCE_FAILED;
 		for (uint diagnosticIndex = 0;
 			diagnosticIndex < availability.getDiagnosticCount(); diagnosticIndex++)
 		{
@@ -2530,8 +2715,25 @@ internal CompilationResult compileProject(
 				CompilerDiagnosticMessage.SEMANTIC_INVALID,
 				availabilityResult.diagnostic.location);
 	}
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Binds every authored signature and reports their diagnostics.
+CompilationPhaseOutcome compilationBindSignatures(
+	Compilation* compilation,
+	SymbolIndex* symbols,
+	SyntaxConfigurationValue[] availabilityValues,
+	out uint authoredSignatureCount,
+	within Allocator* allocator)
+{
+	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
+	uint availabilityValueCount = (uint)availabilityValues.length;
+	authoredSignatureCount = 0;
+	compilation.signatures = (escaped)SemanticSignatureSet.begin();
+	if (compilation.signatures == null)
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
 	SemanticSignatureBindResult signatureResult = bindSemanticSignatures(compilation.signatures,
-		compilation.types, compilation.inputs[..compilation.treeCount], symbols, target,
+		compilation.types, compilation.inputs[..compilation.treeCount], symbols, compilation.target,
 		availabilityValues[..availabilityValueCount]);
 	appendSignatureWarningDiagnostics(diagnostics, compilation.signatures);
 	if (!signatureResult.succeeded())
@@ -2543,25 +2745,19 @@ internal CompilationResult compileProject(
 				compilation.signatures.getDiagnostic(failureIndex), symbols);
 		if (compilation.signatures.getDiagnosticCount() == 0)
 			appendSignatureFailureDiagnostic(diagnostics, signatureResult.diagnostic, symbols);
-		delete symbols;
-		goto failed;
+		return CompilationPhaseOutcome.FAILED;
 	}
-	uint authoredSignatureCount = compilation.signatures.getSignatureCount();
-	if (declarationsFailed || availabilityFailed)
-	{
-		delete symbols;
-		goto failed;
-	}
-	if (cancellation != null && cancellation.getCancelled())
-	{
-		delete symbols;
-		goto cancelled;
-	}
-	if (invalidExtensionDeclaration)
-	{
-		delete symbols;
-		goto failed;
-	}
+	authoredSignatureCount = compilation.signatures.getSignatureCount();
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Expands authored declarations into their ABI forms and reports the expansion's diagnostics.
+CompilationPhaseOutcome compilationExpandAbi(
+	Compilation* compilation,
+	SymbolIndex* symbols,
+	within Allocator* allocator)
+{
+	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
 	AbiExpansionBuildResult expanded = buildAbiExpansion(compilation.signatures,
 		compilation.types, compilation.inputs[..compilation.treeCount], symbols);
 	if (!expanded.succeeded())
@@ -2571,46 +2767,40 @@ internal CompilationResult compileProject(
 			appendCompilationDiagnostic(diagnostics, SEMANTIC_GENERATED_NAME_COLLISION,
 				CompilerDiagnosticMessage.GENERATED_NAME_COLLISION,
 				expanded.diagnostic.location);
-			delete symbols;
-			goto failed;
+			return CompilationPhaseOutcome.FAILED;
 		}
-		delete symbols;
-		goto semanticFailed;
+		return CompilationPhaseOutcome.SEMANTIC_FAILED;
 	}
 	compilation.expansion = expanded.expansion;
-	SymbolIndex* expandedSymbols = compilation.expansion.getSemanticSymbols();
 	bool hasFatalExpansionDiagnostics = false;
 	if (!collectCompilationSymbolDiagnostics(diagnostics, compilation.expansion,
 		out hasFatalExpansionDiagnostics))
 	{
-		delete symbols;
-		goto resourceFailed;
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
 	}
 	if (hasFatalExpansionDiagnostics)
-	{
-		delete symbols;
-		goto failed;
-	}
-	if (cancellation != null && cancellation.getCancelled())
-		goto cancelled;
-	if (options.metadataOnly)
-	{
-		delete symbols;
-		return { OK, compilation, null };
-	}
+		return CompilationPhaseOutcome.FAILED;
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Binds every authored body, reporting each body's diagnostics; one failing body does not hide the others.
+CompilationPhaseOutcome compilationBindBodies(
+	Compilation* compilation,
+	CompilationOptions options,
+	uint authoredSignatureCount,
+	out bool deferredBodyError,
+	within Allocator* allocator)
+{
 	bool explicitWithin = compilationDefaultsToExplicitWithin(options.graph, options.rootBuildPath,
 		compilation.signatures, authoredSignatureCount);
 	bool reportedAnyBodyError = false;
 	// Reported by body analysis, but later phases still run so one build lists every phase's errors.
-	bool deferredBodyError = false;
+	deferredBodyError = false;
 	// One analysis serves every body, so a body that is a dependency of several callers is bound once; each
 	// pass reports only the diagnostics that its own binding added.
 	SemanticBodyAnalysis* body = SemanticBodyAnalysis.begin();
 	if (body == null)
-	{
-		delete symbols;
-		goto resourceFailed;
-	}
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
 	body.setExplicitWithin(explicitWithin);
 	uint reportedDiagnosticCount = 0;
 	for (uint signatureIndex = 0; signatureIndex < authoredSignatureCount; signatureIndex++)
@@ -2622,13 +2812,12 @@ internal CompilationResult compileProject(
 			continue;
 		SemanticBodyBindResult bodyResult = bindSemanticBody(body, compilation.types,
 			compilation.signatures, compilation.inputs[..compilation.treeCount],
-			compilation.expansion.getSemanticSymbols(), signature.getId(), target,
+			compilation.expansion.getSemanticSymbols(), signature.getId(), compilation.target,
 			compilation.constants);
 		if (bodyResult.status == RESOURCE_LIMIT)
 		{
 			delete body;
-			delete symbols;
-			goto resourceFailed;
+			return CompilationPhaseOutcome.RESOURCE_FAILED;
 		}
 		bool reportedBodyError = false;
 		uint diagnosticEnd = body.getDiagnosticCount();
@@ -2636,1480 +2825,11 @@ internal CompilationResult compileProject(
 			diagnosticIndex++)
 		{
 			SemanticBodyDiagnostic diagnostic = body.getDiagnostic(diagnosticIndex);
-			if (diagnostic.code == SemanticBodyDiagnosticCode.UNHANDLED_THROWN_ERROR)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_UNHANDLED_THROWN_ERROR,
-					CompilerDiagnosticMessage.UNHANDLED_THROWN_ERROR,
-					diagnostic.location, diagnostic.related);
+			BodyDiagnosticOutcome reported = compilationReportBodyDiagnostic(compilation, diagnostic);
+			if (reported == BodyDiagnosticOutcome.ERROR)
 				reportedBodyError = true;
-			}
-			else if (diagnostic.code
-				== SemanticBodyDiagnosticCode.CHARACTER_LITERAL_OUT_OF_RANGE)
-			{
-				SemanticTypeDescriptor targetType =
-					compilation.types.getType(diagnostic.destinationType);
-				bool bmp = targetType.getPrimitive() == SemanticPrimitiveKind.WCHAR;
-				if (bmp)
-					appendCompilationDiagnostic(diagnostics,
-						SEMANTIC_CHAR_LITERAL_REQUIRES_BMP,
-						CompilerDiagnosticMessage.CHAR_LITERAL_REQUIRES_BMP,
-						diagnostic.location);
-				else
-					appendCompilationDiagnostic(diagnostics,
-						SEMANTIC_CHAR_LITERAL_REQUIRES_ASCII,
-						CompilerDiagnosticMessage.CHAR_LITERAL_REQUIRES_ASCII,
-						diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code
-				== SemanticBodyDiagnosticCode.MUTABLE_STRING_LITERAL_VIEW)
-			{
-				appendCompilationDiagnostic(diagnostics,
-					SEMANTIC_MUTABLE_STRING_LITERAL_VIEW,
-					CompilerDiagnosticMessage.MUTABLE_STRING_LITERAL_VIEW,
-					diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code
-				== SemanticBodyDiagnosticCode.CALLABLE_RECEIVER_MISMATCH)
-			{
-				appendCompilationDiagnostic(diagnostics,
-					SEMANTIC_CALLABLE_RECEIVER_MISMATCH,
-					CompilerDiagnosticMessage.CALLABLE_RECEIVER_MISMATCH,
-					diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code
-				== SemanticBodyDiagnosticCode.PREP_PROPERTY_REQUIRES_EXPLICIT_CALL)
-			{
-				appendCompilationDiagnostic(diagnostics,
-					SEMANTIC_PREP_PROPERTY_REQUIRES_EXPLICIT_CALL,
-					CompilerDiagnosticMessage.PREP_PROPERTY_REQUIRES_EXPLICIT_CALL,
-					diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code
-				== SemanticBodyDiagnosticCode.LOCAL_USE_BEFORE_ASSIGNMENT)
-			{
-				appendCompilationDiagnostic(diagnostics,
-					SEMANTIC_LOCAL_USE_BEFORE_ASSIGNMENT,
-					CompilerDiagnosticMessage.LOCAL_USE_BEFORE_ASSIGNMENT,
-					diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code
-				== SemanticBodyDiagnosticCode.STACKALLOC_UNASSIGNED_AFTER_SUSPENSION)
-			{
-				appendCompilationDiagnostic(diagnostics,
-					SEMANTIC_STACKALLOC_UNASSIGNED_AFTER_SUSPENSION,
-					CompilerDiagnosticMessage.STACKALLOC_UNASSIGNED_AFTER_SUSPENSION,
-					diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code
-				== SemanticBodyDiagnosticCode.MISSING_TYPENAME_CAPABILITY)
-			{
-				appendCompilationDiagnostic(diagnostics,
-					SEMANTIC_MISSING_TYPENAME_CAPABILITY,
-					CompilerDiagnosticMessage.MISSING_TYPENAME_CAPABILITY,
-					diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code
-				== SemanticBodyDiagnosticCode.INVALID_TYPENAME_OPERAND)
-			{
-				appendCompilationDiagnostic(diagnostics,
-					SEMANTIC_INVALID_TYPENAME_OPERAND,
-					CompilerDiagnosticMessage.INVALID_TYPENAME_OPERAND,
-					diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.WITNESS_NOT_IMPLEMENTED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_WITNESS_NOT_IMPLEMENTED,
-					CompilerDiagnosticMessage.WITNESS_NOT_IMPLEMENTED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.MISSING_WITNESS_MEMBER)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_MISSING_VTABLE_CAPABILITY,
-					CompilerDiagnosticMessage.MISSING_VTABLE_CAPABILITY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.UNBOUND_SLOT_RECEIVER)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_UNBOUND_SLOT_RECEIVER,
-					CompilerDiagnosticMessage.UNBOUND_SLOT_RECEIVER, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.UNRESOLVED_REFERENCE_ARGUMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_UNRESOLVED_REFERENCE_ARGUMENT,
-					CompilerDiagnosticMessage.UNRESOLVED_REFERENCE_ARGUMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.FIXED_POINTER_ACCESS)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_FIXED_POINTER_ACCESS,
-					CompilerDiagnosticMessage.FIXED_POINTER_ACCESS, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CONST_RECEIVER_MISMATCH)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CONST_RECEIVER_MISMATCH,
-					CompilerDiagnosticMessage.CONST_RECEIVER_MISMATCH, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CALLER_PROPERTY_UNAVAILABLE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CALLER_PROPERTY_UNAVAILABLE,
-					CompilerDiagnosticMessage.CALLER_PROPERTY_UNAVAILABLE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NAMED_ARGUMENT_UNKNOWN)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NAMED_ARGUMENT_UNKNOWN,
-					CompilerDiagnosticMessage.NAMED_ARGUMENT_UNKNOWN, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NAMED_ARGUMENT_DUPLICATE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NAMED_ARGUMENT_DUPLICATE,
-					CompilerDiagnosticMessage.NAMED_ARGUMENT_DUPLICATE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.DISCARD_DECLARATION)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_DISCARD_DECLARATION,
-					CompilerDiagnosticMessage.DISCARD_DECLARATION, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.ERASED_LOCAL_REQUIRES_STACKALLOC)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_ERASED_LOCAL_REQUIRES_STACKALLOC,
-					CompilerDiagnosticMessage.ERASED_LOCAL_REQUIRES_STACKALLOC, diagnostic.location);
+			else if (reported == BodyDiagnosticOutcome.DEFERRED)
 				deferredBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.DUPLICATE_LOCAL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_DUPLICATE_LOCAL,
-					CompilerDiagnosticMessage.DUPLICATE_LOCAL, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.DISCARD_READ)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_DISCARD_READ,
-					CompilerDiagnosticMessage.DISCARD_READ, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INTEGER_LITERAL_OUT_OF_RANGE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INTEGER_LITERAL_OUT_OF_RANGE,
-					CompilerDiagnosticMessage.INTEGER_LITERAL_OUT_OF_RANGE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INTEGER_CONSTANT_OUT_OF_RANGE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INTEGER_CONSTANT_OUT_OF_RANGE,
-					CompilerDiagnosticMessage.INTEGER_CONSTANT_OUT_OF_RANGE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NO_COMMON_TYPE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NO_COMMON_TYPE,
-					CompilerDiagnosticMessage.NO_COMMON_TYPE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_COMMON_MISMATCH)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_COMMON_MISMATCH,
-					CompilerDiagnosticMessage.LIFETIME_COMMON_MISMATCH, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.GENERIC_INFERENCE_FAILED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_GENERIC_INFERENCE_FAILED,
-					CompilerDiagnosticMessage.GENERIC_INFERENCE_FAILED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AUTO_MODIFIER)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AUTO_MODIFIER,
-					CompilerDiagnosticMessage.AUTO_MODIFIER, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTANT_OPERATION_OVERFLOW)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTANT_OPERATION_OVERFLOW,
-					CompilerDiagnosticMessage.CONSTANT_OPERATION_OVERFLOW, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTANT_SHIFT_COUNT_INVALID)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTANT_SHIFT_COUNT_INVALID,
-					CompilerDiagnosticMessage.CONSTANT_SHIFT_COUNT_INVALID, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_NEWTYPE_CAST)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_NEWTYPE_CAST,
-					CompilerDiagnosticMessage.INVALID_NEWTYPE_CAST, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_NEWTYPE_OPERATION)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_NEWTYPE_OPERATION,
-					CompilerDiagnosticMessage.INVALID_NEWTYPE_OPERATION, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_STRING_LITERAL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_STRING_LITERAL,
-					CompilerDiagnosticMessage.INVALID_STRING_LITERAL, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_COMPARISON)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_COMPARISON,
-					CompilerDiagnosticMessage.INVALID_COMPARISON, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_NUMERIC_LITERAL_SUFFIX)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_NUMERIC_LITERAL_SUFFIX,
-					CompilerDiagnosticMessage.INVALID_NUMERIC_LITERAL_SUFFIX, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NEGATED_UNSIGNED_LITERAL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NEGATED_UNSIGNED_LITERAL,
-					CompilerDiagnosticMessage.NEGATED_UNSIGNED_LITERAL, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CHARACTER_LITERAL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CHARACTER_LITERAL,
-					CompilerDiagnosticMessage.INVALID_CHARACTER_LITERAL, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_OPERATOR_OPERAND)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_OPERATOR_OPERAND,
-					CompilerDiagnosticMessage.INVALID_OPERATOR_OPERAND, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AUTO_TYPE_NOT_INFERRED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AUTO_TYPE_NOT_INFERRED,
-					CompilerDiagnosticMessage.AUTO_TYPE_NOT_INFERRED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_LVALUE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_ASSIGNMENT_TARGET,
-					CompilerDiagnosticMessage.INVALID_ASSIGNMENT_TARGET, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.ALIAS_CYCLE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_ALIAS_CYCLE,
-					CompilerDiagnosticMessage.ALIAS_CYCLE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CONTROL_FLOW)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CONTROL_FLOW,
-					CompilerDiagnosticMessage.INVALID_CONTROL_FLOW, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_SWITCH_SELECTOR)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_SWITCH_SELECTOR,
-					CompilerDiagnosticMessage.INVALID_SWITCH_SELECTOR, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_SWITCH_LABEL_TYPE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_SWITCH_LABEL_TYPE,
-					CompilerDiagnosticMessage.INVALID_SWITCH_LABEL_TYPE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.ARRAY_EMPTY_UNTARGETED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_ARRAY_EMPTY_UNTARGETED,
-					CompilerDiagnosticMessage.ARRAY_EMPTY_UNTARGETED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.ARRAY_ELEMENT_NOT_INFERRED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_ARRAY_ELEMENT_NOT_INFERRED,
-					CompilerDiagnosticMessage.ARRAY_ELEMENT_NOT_INFERRED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AGGREGATE_TARGET_REQUIRED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AGGREGATE_TARGET_REQUIRED,
-					CompilerDiagnosticMessage.AGGREGATE_TARGET_REQUIRED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.UNINITIALIZED_STORAGE_REQUIRED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_UNINITIALIZED_STORAGE_REQUIRED,
-					CompilerDiagnosticMessage.UNINITIALIZED_STORAGE_REQUIRED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.UNINITIALIZED_NON_ARRAY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_UNINITIALIZED_NON_ARRAY,
-					CompilerDiagnosticMessage.UNINITIALIZED_NON_ARRAY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.UNINITIALIZED_ALREADY_DEFAULTED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_UNINITIALIZED_ALREADY_DEFAULTED,
-					CompilerDiagnosticMessage.UNINITIALIZED_ALREADY_DEFAULTED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.UNINITIALIZED_ASSIGNMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_UNINITIALIZED_ASSIGNMENT,
-					CompilerDiagnosticMessage.UNINITIALIZED_ASSIGNMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.ARRAY_INITIALIZER_TOO_LONG)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_ARRAY_INITIALIZER_TOO_LONG,
-					CompilerDiagnosticMessage.ARRAY_INITIALIZER_TOO_LONG, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.VIEW_COMPONENT_UNKNOWN)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_VIEW_COMPONENT_UNKNOWN,
-					CompilerDiagnosticMessage.VIEW_COMPONENT_UNKNOWN, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.VIEW_COMPONENT_MISSING)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_VIEW_COMPONENT_MISSING,
-					CompilerDiagnosticMessage.VIEW_COMPONENT_MISSING, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.UNKNOWN_CONFIGURATION_FLAG)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_UNKNOWN_CONFIGURATION_FLAG,
-					CompilerDiagnosticMessage.UNKNOWN_CONFIGURATION_FLAG, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CONFIGURED_QUERY_ARITY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CONFIGURED_QUERY_ARITY,
-					CompilerDiagnosticMessage.CONFIGURED_QUERY_ARITY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CONFIGURED_QUERY_EXPRESSION)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CONFIGURED_QUERY_EXPRESSION,
-					CompilerDiagnosticMessage.CONFIGURED_QUERY_EXPRESSION, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.BARE_CONFIGURATION_FLAG)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_BARE_CONFIGURATION_FLAG,
-					CompilerDiagnosticMessage.BARE_CONFIGURATION_FLAG, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.MISSING_RETURN)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_MISSING_RETURN,
-					CompilerDiagnosticMessage.MISSING_RETURN, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.FIXED_STRUCT_COPY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_FIXED_STRUCT_COPY,
-					CompilerDiagnosticMessage.FIXED_STRUCT_COPY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.FIXED_ARRAY_COPY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_FIXED_ARRAY_COPY,
-					CompilerDiagnosticMessage.FIXED_ARRAY_COPY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NONCONSTANT_SWITCH_LABEL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NONCONSTANT_SWITCH_LABEL,
-					CompilerDiagnosticMessage.NONCONSTANT_SWITCH_LABEL, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.SPEC_ERROR)
-			{
-				appendSpecFailureDiagnostic(diagnostics, diagnostic.detail, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.STRUCT_TYPE_REPLACED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_STRUCT_TYPE_REPLACED,
-					CompilerDiagnosticMessage.STRUCT_TYPE_REPLACED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CARRIER_ARGUMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CARRIER_ARGUMENT,
-					CompilerDiagnosticMessage.INVALID_CARRIER_ARGUMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CARRIER_OPERATION)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CARRIER_OPERATION,
-					CompilerDiagnosticMessage.INVALID_CARRIER_OPERATION, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CARRIER_EQUALITY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CARRIER_EQUALITY,
-					CompilerDiagnosticMessage.INVALID_CARRIER_EQUALITY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CAPABILITY_OPERAND_MISMATCH)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CAPABILITY_OPERAND_MISMATCH,
-					CompilerDiagnosticMessage.CAPABILITY_OPERAND_MISMATCH, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.BASE_CALL_PLACEMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_BASE_CALL_PLACEMENT,
-					CompilerDiagnosticMessage.BASE_CALL_PLACEMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.BASE_CONSTRUCTOR_REQUIRED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_BASE_CONSTRUCTOR_REQUIRED,
-					CompilerDiagnosticMessage.BASE_CONSTRUCTOR_REQUIRED, diagnostic.location,
-					diagnostic.related, compilationNameArgument(
-						compilation.expansion.getSemanticSymbols(), diagnostic.subject));
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.BASE_CONSTRUCTOR_ARGUMENTS)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NO_APPLICABLE_CALL,
-					CompilerDiagnosticMessage.NO_APPLICABLE_BASE_CONSTRUCTOR, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.BASE_IMPLEMENTATION_MISSING)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_BASE_IMPLEMENTATION_MISSING,
-					CompilerDiagnosticMessage.BASE_IMPLEMENTATION_MISSING, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.ABSTRACT_CONSTRUCTION)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_ABSTRACT_CONSTRUCTION,
-					CompilerDiagnosticMessage.ABSTRACT_CONSTRUCTION, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.DELETE_SHADOW_SCOPE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_DELETE_SHADOW_SCOPE,
-					CompilerDiagnosticMessage.DELETE_SHADOW_SCOPE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.SHADOW_BASE_FIELD)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_SHADOW_BASE_FIELD,
-					CompilerDiagnosticMessage.SHADOW_BASE_FIELD, diagnostic.location, default,
-					compilationNameArgument(compilation.expansion.getSemanticSymbols(),
-						diagnostic.subject),
-					compilationNameArgument(compilation.expansion.getSemanticSymbols(),
-						diagnostic.otherSubject));
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.GENERATOR_WITHOUT_YIELD)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_GENERATOR_WITHOUT_YIELD,
-					CompilerDiagnosticMessage.GENERATOR_WITHOUT_YIELD, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.GENERATOR_RETURN)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_GENERATOR_RETURN,
-					CompilerDiagnosticMessage.GENERATOR_RETURN, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.GENERATOR_THROW_WITHOUT_SLOT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_GENERATOR_THROW_WITHOUT_SLOT,
-					CompilerDiagnosticMessage.GENERATOR_THROW_WITHOUT_SLOT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.GENERATOR_LOCAL_UNEXPORTED_TYPE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_GENERATOR_LOCAL_UNEXPORTED_TYPE,
-					CompilerDiagnosticMessage.GENERATOR_LOCAL_UNEXPORTED_TYPE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.YIELD_IN_FINALLY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_YIELD_IN_FINALLY,
-					CompilerDiagnosticMessage.YIELD_IN_FINALLY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.FOREACH_NOT_ITERABLE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_FOREACH_NOT_ITERABLE,
-					CompilerDiagnosticMessage.FOREACH_NOT_ITERABLE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.SHADOW_FIELD_AFTER_DELETE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_SHADOW_FIELD_AFTER_DELETE,
-					CompilerDiagnosticMessage.SHADOW_FIELD_AFTER_DELETE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.DELETE_BASE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_DELETE_BASE,
-					CompilerDiagnosticMessage.DELETE_BASE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.MISSING_WITNESS_CAPABILITY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_MISSING_VTABLE_CAPABILITY,
-					CompilerDiagnosticMessage.MISSING_VTABLE_CAPABILITY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NONCOPYABLE_SIZE_ARGUMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NONCOPYABLE_SIZE_ARGUMENT,
-					CompilerDiagnosticMessage.NONCOPYABLE_SIZE_ARGUMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.DELETE_INTERFACE_POINTER)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_DELETE_INTERFACE_POINTER,
-					CompilerDiagnosticMessage.DELETE_INTERFACE_POINTER, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.FINALLY_CLEANUP_NOT_VOID)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_FINALLY_CLEANUP_NOT_VOID,
-					CompilerDiagnosticMessage.FINALLY_CLEANUP_NOT_VOID, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_STORAGE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_STORAGE,
-					CompilerDiagnosticMessage.LIFETIME_ESCAPED_STORAGE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ANCHORED_STORAGE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ANCHORED_STORAGE,
-					CompilerDiagnosticMessage.LIFETIME_ANCHORED_STORAGE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RETURN_LOCAL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RETURN_LOCAL,
-					CompilerDiagnosticMessage.LIFETIME_RETURN_LOCAL, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RETURN_STACKALLOC)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RETURN_STACKALLOC,
-					CompilerDiagnosticMessage.LIFETIME_RETURN_STACKALLOC, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RETURN_ARRAY_LITERAL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RETURN_ARRAY_LITERAL,
-					CompilerDiagnosticMessage.LIFETIME_RETURN_ARRAY_LITERAL, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RETURN_IN_PARAMETER)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RETURN_IN_PARAMETER,
-					CompilerDiagnosticMessage.LIFETIME_RETURN_IN_PARAMETER, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_YIELD)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_YIELD,
-					CompilerDiagnosticMessage.LIFETIME_YIELD, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ARGUMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ARGUMENT,
-					CompilerDiagnosticMessage.LIFETIME_ARGUMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_OUT_ARGUMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_OUT_ARGUMENT,
-					CompilerDiagnosticMessage.LIFETIME_OUT_ARGUMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_DELETE_TARGET)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_DELETE_TARGET,
-					CompilerDiagnosticMessage.LIFETIME_DELETE_TARGET, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ALLOCATION_CONTRACT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ALLOCATION_CONTRACT,
-					CompilerDiagnosticMessage.LIFETIME_ALLOCATION_CONTRACT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_HEAP_CONSTRUCTION)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_HEAP_CONSTRUCTION,
-					CompilerDiagnosticMessage.LIFETIME_HEAP_CONSTRUCTION, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_HEAP_GENERATOR)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_HEAP_GENERATOR,
-					CompilerDiagnosticMessage.LIFETIME_HEAP_GENERATOR, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_CLASS_ITERATOR_LOCAL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_CLASS_ITERATOR_LOCAL,
-					CompilerDiagnosticMessage.LIFETIME_CLASS_ITERATOR_LOCAL, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_CLASS_ITERATOR_FOREACH)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_CLASS_ITERATOR_FOREACH,
-					CompilerDiagnosticMessage.LIFETIME_CLASS_ITERATOR_FOREACH, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ASYNC_LOCAL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ASYNC_LOCAL,
-					CompilerDiagnosticMessage.LIFETIME_ASYNC_LOCAL, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ASYNC_FOREACH)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ASYNC_FOREACH,
-					CompilerDiagnosticMessage.LIFETIME_ASYNC_FOREACH, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_SCOPED_ACROSS_AWAIT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_SCOPED_ACROSS_AWAIT,
-					CompilerDiagnosticMessage.LIFETIME_SCOPED_ACROSS_AWAIT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_CALLABLE_CONTEXT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_CALLABLE_CONTEXT,
-					CompilerDiagnosticMessage.LIFETIME_CALLABLE_CONTEXT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_CONVERSION)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_CONVERSION,
-					CompilerDiagnosticMessage.LIFETIME_ESCAPED_CONVERSION, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_FRAME_STORAGE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_FRAME_STORAGE,
-					CompilerDiagnosticMessage.LIFETIME_ESCAPED_FRAME_STORAGE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_STACKALLOC)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_STACKALLOC,
-					CompilerDiagnosticMessage.LIFETIME_ESCAPED_STACKALLOC, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_INLINE_VTABLE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_INLINE_VTABLE,
-					CompilerDiagnosticMessage.LIFETIME_ESCAPED_INLINE_VTABLE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_VTABLE_ADDRESS)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_VTABLE_ADDRESS,
-					CompilerDiagnosticMessage.LIFETIME_ESCAPED_VTABLE_ADDRESS, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RESULT_RECEIVER_MEMORY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RESULT_RECEIVER_MEMORY,
-					CompilerDiagnosticMessage.LIFETIME_RESULT_RECEIVER_MEMORY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RESULT_PARAMETER_MEMORY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RESULT_PARAMETER_MEMORY,
-					CompilerDiagnosticMessage.LIFETIME_RESULT_PARAMETER_MEMORY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ELEMENT_STORE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ELEMENT_STORE,
-					CompilerDiagnosticMessage.LIFETIME_ELEMENT_STORE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_OUT_FIELD_STORE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_OUT_FIELD_STORE,
-					CompilerDiagnosticMessage.LIFETIME_OUT_FIELD_STORE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RECEIVER_ARGUMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RECEIVER_ARGUMENT,
-					CompilerDiagnosticMessage.LIFETIME_RECEIVER_ARGUMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_RECEIVER_CALL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_RECEIVER_CALL,
-					CompilerDiagnosticMessage.LIFETIME_ESCAPED_RECEIVER_CALL, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_DELETE_THIS_RECEIVER)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_DELETE_THIS_RECEIVER,
-					CompilerDiagnosticMessage.LIFETIME_DELETE_THIS_RECEIVER, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_LOCAL_ANNOTATION)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_LOCAL_ANNOTATION,
-					CompilerDiagnosticMessage.LIFETIME_LOCAL_ANNOTATION, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_CAST_ANCHOR)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_CAST_ANCHOR,
-					CompilerDiagnosticMessage.LIFETIME_CAST_ANCHOR, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_CAST_UNSCOPED_ANCHOR)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_CAST_UNSCOPED_ANCHOR,
-					CompilerDiagnosticMessage.LIFETIME_CAST_UNSCOPED_ANCHOR, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_INTERPOLATION_IN_LOOP)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_INTERPOLATION_IN_LOOP,
-					CompilerDiagnosticMessage.LIFETIME_INTERPOLATION_IN_LOOP, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.PREP_IMPLICIT_STACK_IN_LOOP)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_PREP_IMPLICIT_STACK_IN_LOOP,
-					CompilerDiagnosticMessage.PREP_IMPLICIT_STACK_IN_LOOP, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NEW_REQUIRES_WITHIN)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NEW_REQUIRES_WITHIN,
-					CompilerDiagnosticMessage.NEW_REQUIRES_WITHIN, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.DELETE_REQUIRES_WITHIN)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_DELETE_REQUIRES_WITHIN,
-					CompilerDiagnosticMessage.DELETE_REQUIRES_WITHIN, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTRUCTOR_MISSING_ARGUMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTRUCTOR_MISSING_ARGUMENT,
-					CompilerDiagnosticMessage.CONSTRUCTOR_MISSING_ARGUMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTRUCTOR_EXCESS_ARGUMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTRUCTOR_EXCESS_ARGUMENT,
-					CompilerDiagnosticMessage.CONSTRUCTOR_EXCESS_ARGUMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.EXTERN_ALLOCATION_NO_CONSTRUCTOR)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_EXTERN_ALLOCATION_NO_CONSTRUCTOR,
-					CompilerDiagnosticMessage.EXTERN_ALLOCATION_NO_CONSTRUCTOR, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.PRIMITIVE_NEW_WITHOUT_ARRAY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_PRIMITIVE_NEW_WITHOUT_ARRAY,
-					CompilerDiagnosticMessage.PRIMITIVE_NEW_WITHOUT_ARRAY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.EXTERN_DELETE_NO_DESTRUCTOR)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_EXTERN_DELETE_NO_DESTRUCTOR,
-					CompilerDiagnosticMessage.EXTERN_DELETE_NO_DESTRUCTOR, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_PARAMETER_COUNT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_PARAMETER_COUNT,
-					CompilerDiagnosticMessage.LAMBDA_PARAMETER_COUNT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_PARAMETER_UNTYPED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_PARAMETER_UNTYPED,
-					CompilerDiagnosticMessage.LAMBDA_PARAMETER_UNTYPED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_PARAMETER_TYPE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_PARAMETER_TYPE,
-					CompilerDiagnosticMessage.LAMBDA_PARAMETER_TYPE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_NEW_DELEGATE_TARGET)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_NEW_DELEGATE_TARGET,
-					CompilerDiagnosticMessage.LAMBDA_NEW_DELEGATE_TARGET, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_ESCAPED_REQUIRES_NEW_DELEGATE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_ESCAPED_REQUIRES_NEW_DELEGATE,
-					CompilerDiagnosticMessage.LAMBDA_ESCAPED_REQUIRES_NEW_DELEGATE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NEW_DELEGATE_REQUIRES_WITHIN)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NEW_DELEGATE_REQUIRES_WITHIN,
-					CompilerDiagnosticMessage.NEW_DELEGATE_REQUIRES_WITHIN, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_CAPTURE_NEEDS_DELEGATE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_CAPTURE_NEEDS_DELEGATE,
-					CompilerDiagnosticMessage.LAMBDA_CAPTURE_NEEDS_DELEGATE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_SCOPED_RETURNED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_SCOPED_RETURNED,
-					CompilerDiagnosticMessage.LAMBDA_SCOPED_RETURNED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_SCOPED_STORED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_SCOPED_STORED,
-					CompilerDiagnosticMessage.LAMBDA_SCOPED_STORED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_ESCAPED_CAPTURE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_ESCAPED_CAPTURE,
-					CompilerDiagnosticMessage.LAMBDA_ESCAPED_CAPTURE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_ESCAPED_THIS)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_ESCAPED_THIS,
-					CompilerDiagnosticMessage.LAMBDA_ESCAPED_THIS, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_CAPTURE_READ_ONLY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_CAPTURE_READ_ONLY,
-					CompilerDiagnosticMessage.LAMBDA_CAPTURE_READ_ONLY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_ESCAPED_ALLOCATOR)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_ESCAPED_ALLOCATOR,
-					CompilerDiagnosticMessage.LAMBDA_ESCAPED_ALLOCATOR, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_DELETE_DELEGATE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_DELETE_DELEGATE,
-					CompilerDiagnosticMessage.LAMBDA_DELETE_DELEGATE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_THIS_UNAVAILABLE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_THIS_UNAVAILABLE,
-					CompilerDiagnosticMessage.LAMBDA_THIS_UNAVAILABLE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_RESERVED_CONTEXT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_RESERVED_CONTEXT,
-					CompilerDiagnosticMessage.LAMBDA_RESERVED_CONTEXT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.SYMBOLOF_RUNTIME_USE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_SYMBOLOF_RUNTIME_USE,
-					CompilerDiagnosticMessage.SYMBOLOF_RUNTIME_USE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_CONSTOF_ANCHOR)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_CONSTOF_ANCHOR,
-					CompilerDiagnosticMessage.LAMBDA_CONSTOF_ANCHOR, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.OPAQUE_ARRAY_INDEX)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_OPAQUE_ARRAY_INDEX,
-					CompilerDiagnosticMessage.OPAQUE_ARRAY_INDEX, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.OPAQUE_ARRAY_SLICE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_OPAQUE_ARRAY_SLICE,
-					CompilerDiagnosticMessage.OPAQUE_ARRAY_SLICE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.OPAQUE_ARRAY_ALLOCATION)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_OPAQUE_ARRAY_ALLOCATION,
-					CompilerDiagnosticMessage.OPAQUE_ARRAY_ALLOCATION, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.OPAQUE_ARRAY_INITIALIZER)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_OPAQUE_ARRAY_INITIALIZER,
-					CompilerDiagnosticMessage.OPAQUE_ARRAY_INITIALIZER, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.OPAQUE_ARRAY_ENUMERATION)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_OPAQUE_ARRAY_ENUMERATION,
-					CompilerDiagnosticMessage.OPAQUE_ARRAY_ENUMERATION, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.OPAQUE_ARRAY_QUALIFIER)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_OPAQUE_ARRAY_QUALIFIER,
-					CompilerDiagnosticMessage.OPAQUE_ARRAY_QUALIFIER, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_YIELD)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_YIELD,
-					CompilerDiagnosticMessage.INVALID_YIELD, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_AWAIT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_AWAIT,
-					CompilerDiagnosticMessage.INVALID_AWAIT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.ASYNC_CALL_REQUIRES_COMPLETION)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_ASYNC_CALL_REQUIRES_COMPLETION,
-					CompilerDiagnosticMessage.ASYNC_CALL_REQUIRES_COMPLETION, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_IN_FINALLY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_IN_FINALLY,
-					CompilerDiagnosticMessage.AWAIT_IN_FINALLY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.POSTPONE_NOT_CALL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_POSTPONE_NOT_CALL,
-					CompilerDiagnosticMessage.POSTPONE_NOT_CALL, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.POSTPONE_ESCAPED_CAPTURE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_POSTPONE_ESCAPED_CAPTURE,
-					CompilerDiagnosticMessage.POSTPONE_ESCAPED_CAPTURE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.POSTPONE_NAMED_SLOT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_POSTPONE_NAMED_SLOT,
-					CompilerDiagnosticMessage.POSTPONE_NAMED_SLOT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.POSTPONE_UNSUPPORTED_SLOT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_POSTPONE_UNSUPPORTED_SLOT,
-					CompilerDiagnosticMessage.POSTPONE_UNSUPPORTED_SLOT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_NOT_CALL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_NOT_CALL,
-					CompilerDiagnosticMessage.AWAIT_NOT_CALL, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_MISSING_CALLBACK)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_MISSING_CALLBACK,
-					CompilerDiagnosticMessage.AWAIT_MISSING_CALLBACK, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_CALLBACK_NOT_ONCE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_CALLBACK_NOT_ONCE,
-					CompilerDiagnosticMessage.AWAIT_CALLBACK_NOT_ONCE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_CALLBACK_RETURNS)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_CALLBACK_RETURNS,
-					CompilerDiagnosticMessage.AWAIT_CALLBACK_RETURNS, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_CALLBACK_OUT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_CALLBACK_OUT,
-					CompilerDiagnosticMessage.AWAIT_CALLBACK_OUT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_CALLBACK_TWO_THROWN)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_CALLBACK_TWO_THROWN,
-					CompilerDiagnosticMessage.AWAIT_CALLBACK_TWO_THROWN, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_CALLBACK_TWO_VALUES)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_CALLBACK_TWO_VALUES,
-					CompilerDiagnosticMessage.AWAIT_CALLBACK_TWO_VALUES, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NOAWAIT_AWAIT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NOAWAIT_AWAIT,
-					CompilerDiagnosticMessage.NOAWAIT_AWAIT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTRUCTOR_FIELD_UNASSIGNED_AT_EXIT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTRUCTOR_FIELD_UNASSIGNED_AT_EXIT,
-					CompilerDiagnosticMessage.CONSTRUCTOR_FIELD_UNASSIGNED_AT_EXIT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTRUCTOR_FIELD_UNASSIGNED_AT_ESCAPE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTRUCTOR_FIELD_UNASSIGNED_AT_ESCAPE,
-					CompilerDiagnosticMessage.CONSTRUCTOR_FIELD_UNASSIGNED_AT_ESCAPE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CALL_REQUIRES_WITHIN)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CALL_REQUIRES_WITHIN,
-					CompilerDiagnosticMessage.CALL_REQUIRES_WITHIN, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.DELETE_UNESCAPED_GENERIC)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_DELETE_UNESCAPED_GENERIC,
-					CompilerDiagnosticMessage.DELETE_UNESCAPED_GENERIC, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.MISSING_SIZE_CAPABILITY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_MISSING_SIZE_CAPABILITY,
-					CompilerDiagnosticMessage.MISSING_SIZE_CAPABILITY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CARRIER_STORAGE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CARRIER_STORAGE,
-					CompilerDiagnosticMessage.INVALID_CARRIER_STORAGE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_ERASED_ARGUMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_ERASED_ARGUMENT,
-					CompilerDiagnosticMessage.INVALID_ERASED_ARGUMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CALLABLE_SHAPE_MISMATCH)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CALLABLE_SHAPE_MISMATCH,
-					CompilerDiagnosticMessage.CALLABLE_SHAPE_MISMATCH, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.EXPANDABLE_ARRAY_ELEMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_EXPANDABLE_ARRAY_ELEMENT,
-					CompilerDiagnosticMessage.EXPANDABLE_ARRAY_ELEMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NONCOPYABLE_OPTIONAL_PAYLOAD)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NONCOPYABLE_OPTIONAL_PAYLOAD,
-					CompilerDiagnosticMessage.NONCOPYABLE_OPTIONAL_PAYLOAD, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_OPTIONAL_PAYLOAD)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_OPTIONAL_PAYLOAD,
-					CompilerDiagnosticMessage.INVALID_OPTIONAL_PAYLOAD, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_ITERATOR_TYPE)
-			{
-				appendIteratorTypeDiagnostic(diagnostics, diagnostic.detail, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.STACKALLOC_SPECIFIED_SIZE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_STACKALLOC_SPECIFIED_SIZE,
-					CompilerDiagnosticMessage.STACKALLOC_SPECIFIED_SIZE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AUTO_STORAGE_NOT_INFERRED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AUTO_STORAGE_NOT_INFERRED,
-					CompilerDiagnosticMessage.AUTO_STORAGE_NOT_INFERRED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.THIS_RESULT_NOT_RECEIVER)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_THIS_RESULT_NOT_RECEIVER,
-					CompilerDiagnosticMessage.THIS_RESULT_NOT_RECEIVER, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.UNTYPED_OVERLOAD_SELECTOR)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_UNTYPED_OVERLOAD_SELECTOR,
-					CompilerDiagnosticMessage.UNTYPED_OVERLOAD_SELECTOR, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.RANGE_ARGUMENT_NOT_ALLOWED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_RANGE_ARGUMENT_NOT_ALLOWED,
-					CompilerDiagnosticMessage.RANGE_ARGUMENT_NOT_ALLOWED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.TYPENAMEOF_CLASSTYPE_PLACEMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_TYPENAMEOF_CLASSTYPE_PLACEMENT,
-					CompilerDiagnosticMessage.TYPENAMEOF_CLASSTYPE_PLACEMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CLASSTYPE_NARROWING)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CLASSTYPE_NARROWING,
-					CompilerDiagnosticMessage.CLASSTYPE_NARROWING, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NEW_PREP_CHAIN)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NEW_PREP_CHAIN,
-					CompilerDiagnosticMessage.NEW_PREP_CHAIN, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NEW_PREP_OPERAND)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NEW_PREP_OPERAND,
-					CompilerDiagnosticMessage.NEW_PREP_OPERAND, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INTERPOLATION_TARGET)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INTERPOLATION_TARGET,
-					CompilerDiagnosticMessage.INTERPOLATION_TARGET, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INTERPOLATION_FORMAT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INTERPOLATION_FORMAT,
-					CompilerDiagnosticMessage.INTERPOLATION_FORMAT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INTERPOLATION_AMBIGUOUS_FORMAT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INTERPOLATION_AMBIGUOUS_FORMAT,
-					CompilerDiagnosticMessage.INTERPOLATION_AMBIGUOUS_FORMAT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INTERPOLATION_NEW_FIXED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INTERPOLATION_NEW_FIXED,
-					CompilerDiagnosticMessage.INTERPOLATION_NEW_FIXED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INTERPOLATION_CONSTANT_HOLE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INTERPOLATION_CONSTANT_HOLE,
-					CompilerDiagnosticMessage.INTERPOLATION_CONSTANT_HOLE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.TEXT_COMPOSITION)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_TEXT_COMPOSITION,
-					CompilerDiagnosticMessage.TEXT_COMPOSITION, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.DUPLICATE_LABEL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_DUPLICATE_LABEL,
-					CompilerDiagnosticMessage.DUPLICATE_LABEL, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.UNMARKED_FIXED_ARRAY)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_UNMARKED_FIXED_ARRAY,
-					CompilerDiagnosticMessage.UNMARKED_FIXED_ARRAY, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_OPTIONAL_CAST)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_OPTIONAL_CAST,
-					CompilerDiagnosticMessage.INVALID_OPTIONAL_CAST, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CAST_REQUIRES_UNSAFE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CAST_REQUIRES_UNSAFE,
-					CompilerDiagnosticMessage.CAST_REQUIRES_UNSAFE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CAST_REQUIRES_FENCE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CAST_REQUIRES_FENCE,
-					CompilerDiagnosticMessage.CAST_REQUIRES_FENCE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CAST_CHANGES_CALLABLE_LIFETIME)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CAST_CHANGES_CALLABLE_LIFETIME,
-					CompilerDiagnosticMessage.CAST_CHANGES_CALLABLE_LIFETIME, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTOF_ARGUMENT_MISMATCH)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTOF_ARGUMENT_MISMATCH,
-					CompilerDiagnosticMessage.CONSTOF_ARGUMENT_MISMATCH, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTOF_NOT_DERIVED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTOF_NOT_DERIVED,
-					CompilerDiagnosticMessage.CONSTOF_NOT_DERIVED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CAST_REQUIRES_RECONSTRUCTION)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CAST_REQUIRES_RECONSTRUCTION,
-					CompilerDiagnosticMessage.CAST_REQUIRES_RECONSTRUCTION, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.FORBIDDEN_CAST)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_FORBIDDEN_CAST,
-					CompilerDiagnosticMessage.FORBIDDEN_CAST, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.RAW_FUNCTION_NOT_CALLABLE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_RAW_FUNCTION_NOT_CALLABLE,
-					CompilerDiagnosticMessage.RAW_FUNCTION_NOT_CALLABLE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.UNNECESSARY_UNSAFE_CAST)
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_UNNECESSARY_UNSAFE_CAST,
-					CompilerDiagnosticMessage.UNNECESSARY_UNSAFE_CAST, diagnostic.location,
-					severity: WARNING);
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.RETAINED_ALLOCATOR_ASSIGNED)
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_RETAINED_ALLOCATOR_ASSIGNED,
-					CompilerDiagnosticMessage.RETAINED_ALLOCATOR_ASSIGNED, diagnostic.location,
-					severity: WARNING);
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.SHADOW_NAME_COLLISION)
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_SHADOW_NAME_COLLISION,
-					CompilerDiagnosticMessage.SHADOW_NAME_COLLISION, diagnostic.location,
-					severity: WARNING);
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.SHADOW_CLEANUP_MISSING)
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_SHADOW_CLEANUP_MISSING,
-					CompilerDiagnosticMessage.SHADOW_CLEANUP_MISSING, diagnostic.location,
-					severity: WARNING);
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.SHADOW_ALLOCATOR_MISMATCH)
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_SHADOW_ALLOCATOR_MISMATCH,
-					CompilerDiagnosticMessage.SHADOW_ALLOCATOR_MISMATCH, diagnostic.location,
-					severity: WARNING);
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.ERASED_BY_VALUE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_ERASED_BY_VALUE,
-					CompilerDiagnosticMessage.ERASED_BY_VALUE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.STATIC_CLASS_NOT_TYPE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_STATIC_CLASS_NOT_TYPE,
-					CompilerDiagnosticMessage.STATIC_CLASS_NOT_TYPE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.UNRESOLVED_TYPE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_UNRESOLVED_TYPE,
-					CompilerDiagnosticMessage.UNRESOLVED_TYPE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NAME_NOT_IMPORTED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NAME_NOT_IMPORTED,
-					CompilerDiagnosticMessage.NAME_NOT_IMPORTED, diagnostic.location,
-					diagnostic.related, compilationNamespaceArgument(
-						compilation.expansion.getSemanticSymbols(), diagnostic.subject));
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INCOMPATIBLE_TYPES)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INCOMPATIBLE_TYPES,
-					CompilerDiagnosticMessage.INCOMPATIBLE_TYPES, diagnostic.location, default,
-					compilationNamespaceArgument(compilation.expansion.getSemanticSymbols(),
-						diagnostic.subject, true),
-					compilationNamespaceArgument(compilation.expansion.getSemanticSymbols(),
-						diagnostic.otherSubject, true));
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INCOMPATIBLE_POINTERS)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INCOMPATIBLE_POINTERS,
-					CompilerDiagnosticMessage.INCOMPATIBLE_POINTERS, diagnostic.location, default,
-					compilationNameArgument(compilation.expansion.getSemanticSymbols(),
-						diagnostic.subject),
-					compilationNameArgument(compilation.expansion.getSemanticSymbols(),
-						diagnostic.otherSubject));
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.UNKNOWN_INITIALIZER_FIELD)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_UNKNOWN_INITIALIZER_FIELD,
-					CompilerDiagnosticMessage.UNKNOWN_INITIALIZER_FIELD, diagnostic.location,
-					diagnostic.related, compilationNameArgument(
-						compilation.expansion.getSemanticSymbols(), diagnostic.subject));
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.EXCESS_INITIALIZER_VALUE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_EXCESS_INITIALIZER_VALUE,
-					CompilerDiagnosticMessage.EXCESS_INITIALIZER_VALUE, diagnostic.location,
-					diagnostic.related, compilationNameArgument(
-						compilation.expansion.getSemanticSymbols(), diagnostic.subject));
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.DUPLICATE_INITIALIZER_FIELD)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_DUPLICATE_INITIALIZER_FIELD,
-					CompilerDiagnosticMessage.DUPLICATE_INITIALIZER_FIELD, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_AGGREGATE_POINTER)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_AGGREGATE_POINTER,
-					CompilerDiagnosticMessage.INVALID_AGGREGATE_POINTER, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.MIXED_INITIALIZER_ITEMS)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_MIXED_INITIALIZER_ITEMS,
-					CompilerDiagnosticMessage.MIXED_INITIALIZER_ITEMS, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_OPTIONAL_INITIALIZER)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_OPTIONAL_INITIALIZER,
-					CompilerDiagnosticMessage.INVALID_OPTIONAL_INITIALIZER, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AMBIGUOUS_CALL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AMBIGUOUS_CALL,
-					CompilerDiagnosticMessage.AMBIGUOUS_CALL, diagnostic.location,
-					diagnostic.related, compilationNameArgument(
-						compilation.expansion.getSemanticSymbols(), diagnostic.subject));
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTRUCTION_TO_INTERFACE)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTRUCTION_TO_INTERFACE,
-					CompilerDiagnosticMessage.CONSTRUCTION_TO_INTERFACE, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CALL_CHAIN_LIMIT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CALL_CHAIN_LIMIT,
-					CompilerDiagnosticMessage.CALL_CHAIN_LIMIT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_CAPTURE_LIMIT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_CAPTURE_LIMIT,
-					CompilerDiagnosticMessage.LAMBDA_CAPTURE_LIMIT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.CALL_ARGUMENT_LIMIT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_CALL_ARGUMENT_BINDING_LIMIT,
-					CompilerDiagnosticMessage.CALL_ARGUMENT_BINDING_LIMIT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NO_APPLICABLE_CALL)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NO_APPLICABLE_CALL,
-					CompilerDiagnosticMessage.NO_APPLICABLE_CALL, diagnostic.location,
-					diagnostic.related, compilationNameArgument(
-						compilation.expansion.getSemanticSymbols(), diagnostic.subject));
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.AMBIGUOUS_NAME)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_AMBIGUOUS_NAME,
-					CompilerDiagnosticMessage.AMBIGUOUS_NAME, diagnostic.location,
-					diagnostic.related, compilationNamespaceArgument(
-						compilation.expansion.getSemanticSymbols(), diagnostic.subject));
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code
-				== SemanticBodyDiagnosticCode.UNRESOLVED_NAME)
-			{
-				appendCompilationDiagnostic(diagnostics,
-					SEMANTIC_UNRESOLVED_NAME,
-					CompilerDiagnosticMessage.UNRESOLVED_NAME,
-					diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.ERASED_POINTER_REQUIRED)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_ERASED_POINTER_REQUIRED,
-					CompilerDiagnosticMessage.ERASED_POINTER_REQUIRED, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.NULL_EXPANDABLE_POINTER)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_NULL_EXPANDABLE_POINTER,
-					CompilerDiagnosticMessage.NULL_EXPANDABLE_POINTER, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.EXPANDABLE_GENERIC_ARGUMENT)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_EXPANDABLE_GENERIC_ARGUMENT,
-					CompilerDiagnosticMessage.EXPANDABLE_GENERIC_ARGUMENT, diagnostic.location);
-				reportedBodyError = true;
-			}
-			else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CONVERSION
-				|| diagnostic.code == SemanticBodyDiagnosticCode.INVALID_RETURN)
-			{
-				appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CONVERSION,
-					CompilerDiagnosticMessage.INVALID_CONVERSION, diagnostic.location);
-				reportedBodyError = true;
-			}
 		}
 		// Bodies are analyzed independently, so keep going to report every function's errors.
 		reportedDiagnosticCount = diagnosticEnd;
@@ -4118,10 +2838,1504 @@ internal CompilationResult compileProject(
 	}
 	delete body;
 	if (reportedAnyBodyError)
+		return CompilationPhaseOutcome.FAILED;
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Reports one body diagnostic as a build diagnostic and says whether it fails the build.
+BodyDiagnosticOutcome compilationReportBodyDiagnostic(
+	Compilation* compilation,
+	SemanticBodyDiagnostic diagnostic)
+{
+	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
+	BodyDiagnosticOutcome outcome = BodyDiagnosticOutcome.NONE;
+	if (diagnostic.code == SemanticBodyDiagnosticCode.UNHANDLED_THROWN_ERROR)
 	{
-		delete symbols;
-		goto failed;
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_UNHANDLED_THROWN_ERROR,
+			CompilerDiagnosticMessage.UNHANDLED_THROWN_ERROR,
+			diagnostic.location, diagnostic.related);
+		outcome = BodyDiagnosticOutcome.ERROR;
 	}
+	else if (diagnostic.code
+		== SemanticBodyDiagnosticCode.CHARACTER_LITERAL_OUT_OF_RANGE)
+	{
+		SemanticTypeDescriptor targetType =
+			compilation.types.getType(diagnostic.destinationType);
+		bool bmp = targetType.getPrimitive() == SemanticPrimitiveKind.WCHAR;
+		if (bmp)
+			appendCompilationDiagnostic(diagnostics,
+				SEMANTIC_CHAR_LITERAL_REQUIRES_BMP,
+				CompilerDiagnosticMessage.CHAR_LITERAL_REQUIRES_BMP,
+				diagnostic.location);
+		else
+			appendCompilationDiagnostic(diagnostics,
+				SEMANTIC_CHAR_LITERAL_REQUIRES_ASCII,
+				CompilerDiagnosticMessage.CHAR_LITERAL_REQUIRES_ASCII,
+				diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code
+		== SemanticBodyDiagnosticCode.MUTABLE_STRING_LITERAL_VIEW)
+	{
+		appendCompilationDiagnostic(diagnostics,
+			SEMANTIC_MUTABLE_STRING_LITERAL_VIEW,
+			CompilerDiagnosticMessage.MUTABLE_STRING_LITERAL_VIEW,
+			diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code
+		== SemanticBodyDiagnosticCode.CALLABLE_RECEIVER_MISMATCH)
+	{
+		appendCompilationDiagnostic(diagnostics,
+			SEMANTIC_CALLABLE_RECEIVER_MISMATCH,
+			CompilerDiagnosticMessage.CALLABLE_RECEIVER_MISMATCH,
+			diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code
+		== SemanticBodyDiagnosticCode.PREP_PROPERTY_REQUIRES_EXPLICIT_CALL)
+	{
+		appendCompilationDiagnostic(diagnostics,
+			SEMANTIC_PREP_PROPERTY_REQUIRES_EXPLICIT_CALL,
+			CompilerDiagnosticMessage.PREP_PROPERTY_REQUIRES_EXPLICIT_CALL,
+			diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code
+		== SemanticBodyDiagnosticCode.LOCAL_USE_BEFORE_ASSIGNMENT)
+	{
+		appendCompilationDiagnostic(diagnostics,
+			SEMANTIC_LOCAL_USE_BEFORE_ASSIGNMENT,
+			CompilerDiagnosticMessage.LOCAL_USE_BEFORE_ASSIGNMENT,
+			diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code
+		== SemanticBodyDiagnosticCode.STACKALLOC_UNASSIGNED_AFTER_SUSPENSION)
+	{
+		appendCompilationDiagnostic(diagnostics,
+			SEMANTIC_STACKALLOC_UNASSIGNED_AFTER_SUSPENSION,
+			CompilerDiagnosticMessage.STACKALLOC_UNASSIGNED_AFTER_SUSPENSION,
+			diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code
+		== SemanticBodyDiagnosticCode.MISSING_TYPENAME_CAPABILITY)
+	{
+		appendCompilationDiagnostic(diagnostics,
+			SEMANTIC_MISSING_TYPENAME_CAPABILITY,
+			CompilerDiagnosticMessage.MISSING_TYPENAME_CAPABILITY,
+			diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code
+		== SemanticBodyDiagnosticCode.INVALID_TYPENAME_OPERAND)
+	{
+		appendCompilationDiagnostic(diagnostics,
+			SEMANTIC_INVALID_TYPENAME_OPERAND,
+			CompilerDiagnosticMessage.INVALID_TYPENAME_OPERAND,
+			diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.WITNESS_NOT_IMPLEMENTED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_WITNESS_NOT_IMPLEMENTED,
+			CompilerDiagnosticMessage.WITNESS_NOT_IMPLEMENTED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.MISSING_WITNESS_MEMBER)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_MISSING_VTABLE_CAPABILITY,
+			CompilerDiagnosticMessage.MISSING_VTABLE_CAPABILITY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNBOUND_SLOT_RECEIVER)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_UNBOUND_SLOT_RECEIVER,
+			CompilerDiagnosticMessage.UNBOUND_SLOT_RECEIVER, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNRESOLVED_REFERENCE_ARGUMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_UNRESOLVED_REFERENCE_ARGUMENT,
+			CompilerDiagnosticMessage.UNRESOLVED_REFERENCE_ARGUMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.FIXED_POINTER_ACCESS)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_FIXED_POINTER_ACCESS,
+			CompilerDiagnosticMessage.FIXED_POINTER_ACCESS, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONST_RECEIVER_MISMATCH)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CONST_RECEIVER_MISMATCH,
+			CompilerDiagnosticMessage.CONST_RECEIVER_MISMATCH, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CALLER_PROPERTY_UNAVAILABLE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CALLER_PROPERTY_UNAVAILABLE,
+			CompilerDiagnosticMessage.CALLER_PROPERTY_UNAVAILABLE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NAMED_ARGUMENT_UNKNOWN)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NAMED_ARGUMENT_UNKNOWN,
+			CompilerDiagnosticMessage.NAMED_ARGUMENT_UNKNOWN, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NAMED_ARGUMENT_DUPLICATE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NAMED_ARGUMENT_DUPLICATE,
+			CompilerDiagnosticMessage.NAMED_ARGUMENT_DUPLICATE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.DISCARD_DECLARATION)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_DISCARD_DECLARATION,
+			CompilerDiagnosticMessage.DISCARD_DECLARATION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.ERASED_LOCAL_REQUIRES_STACKALLOC)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_ERASED_LOCAL_REQUIRES_STACKALLOC,
+			CompilerDiagnosticMessage.ERASED_LOCAL_REQUIRES_STACKALLOC, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.DEFERRED;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.DUPLICATE_LOCAL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_DUPLICATE_LOCAL,
+			CompilerDiagnosticMessage.DUPLICATE_LOCAL, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.DISCARD_READ)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_DISCARD_READ,
+			CompilerDiagnosticMessage.DISCARD_READ, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INTEGER_LITERAL_OUT_OF_RANGE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INTEGER_LITERAL_OUT_OF_RANGE,
+			CompilerDiagnosticMessage.INTEGER_LITERAL_OUT_OF_RANGE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INTEGER_CONSTANT_OUT_OF_RANGE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INTEGER_CONSTANT_OUT_OF_RANGE,
+			CompilerDiagnosticMessage.INTEGER_CONSTANT_OUT_OF_RANGE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NO_COMMON_TYPE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NO_COMMON_TYPE,
+			CompilerDiagnosticMessage.NO_COMMON_TYPE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_COMMON_MISMATCH)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_COMMON_MISMATCH,
+			CompilerDiagnosticMessage.LIFETIME_COMMON_MISMATCH, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.GENERIC_INFERENCE_FAILED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_GENERIC_INFERENCE_FAILED,
+			CompilerDiagnosticMessage.GENERIC_INFERENCE_FAILED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AUTO_MODIFIER)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AUTO_MODIFIER,
+			CompilerDiagnosticMessage.AUTO_MODIFIER, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTANT_OPERATION_OVERFLOW)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTANT_OPERATION_OVERFLOW,
+			CompilerDiagnosticMessage.CONSTANT_OPERATION_OVERFLOW, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTANT_SHIFT_COUNT_INVALID)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTANT_SHIFT_COUNT_INVALID,
+			CompilerDiagnosticMessage.CONSTANT_SHIFT_COUNT_INVALID, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_NEWTYPE_CAST)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_NEWTYPE_CAST,
+			CompilerDiagnosticMessage.INVALID_NEWTYPE_CAST, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_NEWTYPE_OPERATION)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_NEWTYPE_OPERATION,
+			CompilerDiagnosticMessage.INVALID_NEWTYPE_OPERATION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_STRING_LITERAL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_STRING_LITERAL,
+			CompilerDiagnosticMessage.INVALID_STRING_LITERAL, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_COMPARISON)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_COMPARISON,
+			CompilerDiagnosticMessage.INVALID_COMPARISON, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_NUMERIC_LITERAL_SUFFIX)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_NUMERIC_LITERAL_SUFFIX,
+			CompilerDiagnosticMessage.INVALID_NUMERIC_LITERAL_SUFFIX, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NEGATED_UNSIGNED_LITERAL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NEGATED_UNSIGNED_LITERAL,
+			CompilerDiagnosticMessage.NEGATED_UNSIGNED_LITERAL, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CHARACTER_LITERAL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CHARACTER_LITERAL,
+			CompilerDiagnosticMessage.INVALID_CHARACTER_LITERAL, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_OPERATOR_OPERAND)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_OPERATOR_OPERAND,
+			CompilerDiagnosticMessage.INVALID_OPERATOR_OPERAND, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AUTO_TYPE_NOT_INFERRED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AUTO_TYPE_NOT_INFERRED,
+			CompilerDiagnosticMessage.AUTO_TYPE_NOT_INFERRED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_LVALUE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_ASSIGNMENT_TARGET,
+			CompilerDiagnosticMessage.INVALID_ASSIGNMENT_TARGET, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.ALIAS_CYCLE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_ALIAS_CYCLE,
+			CompilerDiagnosticMessage.ALIAS_CYCLE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CONTROL_FLOW)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CONTROL_FLOW,
+			CompilerDiagnosticMessage.INVALID_CONTROL_FLOW, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_SWITCH_SELECTOR)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_SWITCH_SELECTOR,
+			CompilerDiagnosticMessage.INVALID_SWITCH_SELECTOR, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_SWITCH_LABEL_TYPE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_SWITCH_LABEL_TYPE,
+			CompilerDiagnosticMessage.INVALID_SWITCH_LABEL_TYPE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.ARRAY_EMPTY_UNTARGETED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_ARRAY_EMPTY_UNTARGETED,
+			CompilerDiagnosticMessage.ARRAY_EMPTY_UNTARGETED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.ARRAY_ELEMENT_NOT_INFERRED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_ARRAY_ELEMENT_NOT_INFERRED,
+			CompilerDiagnosticMessage.ARRAY_ELEMENT_NOT_INFERRED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AGGREGATE_TARGET_REQUIRED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AGGREGATE_TARGET_REQUIRED,
+			CompilerDiagnosticMessage.AGGREGATE_TARGET_REQUIRED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNINITIALIZED_STORAGE_REQUIRED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_UNINITIALIZED_STORAGE_REQUIRED,
+			CompilerDiagnosticMessage.UNINITIALIZED_STORAGE_REQUIRED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNINITIALIZED_NON_ARRAY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_UNINITIALIZED_NON_ARRAY,
+			CompilerDiagnosticMessage.UNINITIALIZED_NON_ARRAY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNINITIALIZED_ALREADY_DEFAULTED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_UNINITIALIZED_ALREADY_DEFAULTED,
+			CompilerDiagnosticMessage.UNINITIALIZED_ALREADY_DEFAULTED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNINITIALIZED_ASSIGNMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_UNINITIALIZED_ASSIGNMENT,
+			CompilerDiagnosticMessage.UNINITIALIZED_ASSIGNMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.ARRAY_INITIALIZER_TOO_LONG)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_ARRAY_INITIALIZER_TOO_LONG,
+			CompilerDiagnosticMessage.ARRAY_INITIALIZER_TOO_LONG, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.VIEW_COMPONENT_UNKNOWN)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_VIEW_COMPONENT_UNKNOWN,
+			CompilerDiagnosticMessage.VIEW_COMPONENT_UNKNOWN, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.VIEW_COMPONENT_MISSING)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_VIEW_COMPONENT_MISSING,
+			CompilerDiagnosticMessage.VIEW_COMPONENT_MISSING, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNKNOWN_CONFIGURATION_FLAG)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_UNKNOWN_CONFIGURATION_FLAG,
+			CompilerDiagnosticMessage.UNKNOWN_CONFIGURATION_FLAG, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONFIGURED_QUERY_ARITY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CONFIGURED_QUERY_ARITY,
+			CompilerDiagnosticMessage.CONFIGURED_QUERY_ARITY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONFIGURED_QUERY_EXPRESSION)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CONFIGURED_QUERY_EXPRESSION,
+			CompilerDiagnosticMessage.CONFIGURED_QUERY_EXPRESSION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.BARE_CONFIGURATION_FLAG)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_BARE_CONFIGURATION_FLAG,
+			CompilerDiagnosticMessage.BARE_CONFIGURATION_FLAG, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.MISSING_RETURN)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_MISSING_RETURN,
+			CompilerDiagnosticMessage.MISSING_RETURN, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.FIXED_STRUCT_COPY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_FIXED_STRUCT_COPY,
+			CompilerDiagnosticMessage.FIXED_STRUCT_COPY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.FIXED_ARRAY_COPY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_FIXED_ARRAY_COPY,
+			CompilerDiagnosticMessage.FIXED_ARRAY_COPY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NONCONSTANT_SWITCH_LABEL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NONCONSTANT_SWITCH_LABEL,
+			CompilerDiagnosticMessage.NONCONSTANT_SWITCH_LABEL, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.SPEC_ERROR)
+	{
+		appendSpecFailureDiagnostic(diagnostics, diagnostic.detail, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.STRUCT_TYPE_REPLACED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_STRUCT_TYPE_REPLACED,
+			CompilerDiagnosticMessage.STRUCT_TYPE_REPLACED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CARRIER_ARGUMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CARRIER_ARGUMENT,
+			CompilerDiagnosticMessage.INVALID_CARRIER_ARGUMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CARRIER_OPERATION)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CARRIER_OPERATION,
+			CompilerDiagnosticMessage.INVALID_CARRIER_OPERATION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CARRIER_EQUALITY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CARRIER_EQUALITY,
+			CompilerDiagnosticMessage.INVALID_CARRIER_EQUALITY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CAPABILITY_OPERAND_MISMATCH)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CAPABILITY_OPERAND_MISMATCH,
+			CompilerDiagnosticMessage.CAPABILITY_OPERAND_MISMATCH, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.BASE_CALL_PLACEMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_BASE_CALL_PLACEMENT,
+			CompilerDiagnosticMessage.BASE_CALL_PLACEMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.BASE_CONSTRUCTOR_REQUIRED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_BASE_CONSTRUCTOR_REQUIRED,
+			CompilerDiagnosticMessage.BASE_CONSTRUCTOR_REQUIRED, diagnostic.location,
+			diagnostic.related, compilationNameArgument(
+				compilation.expansion.getSemanticSymbols(), diagnostic.subject));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.BASE_CONSTRUCTOR_ARGUMENTS)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NO_APPLICABLE_CALL,
+			CompilerDiagnosticMessage.NO_APPLICABLE_BASE_CONSTRUCTOR, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.BASE_IMPLEMENTATION_MISSING)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_BASE_IMPLEMENTATION_MISSING,
+			CompilerDiagnosticMessage.BASE_IMPLEMENTATION_MISSING, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.ABSTRACT_CONSTRUCTION)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_ABSTRACT_CONSTRUCTION,
+			CompilerDiagnosticMessage.ABSTRACT_CONSTRUCTION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.DELETE_SHADOW_SCOPE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_DELETE_SHADOW_SCOPE,
+			CompilerDiagnosticMessage.DELETE_SHADOW_SCOPE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.SHADOW_BASE_FIELD)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_SHADOW_BASE_FIELD,
+			CompilerDiagnosticMessage.SHADOW_BASE_FIELD, diagnostic.location, default,
+			compilationNameArgument(compilation.expansion.getSemanticSymbols(),
+				diagnostic.subject),
+			compilationNameArgument(compilation.expansion.getSemanticSymbols(),
+				diagnostic.otherSubject));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.GENERATOR_WITHOUT_YIELD)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_GENERATOR_WITHOUT_YIELD,
+			CompilerDiagnosticMessage.GENERATOR_WITHOUT_YIELD, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.GENERATOR_RETURN)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_GENERATOR_RETURN,
+			CompilerDiagnosticMessage.GENERATOR_RETURN, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.GENERATOR_THROW_WITHOUT_SLOT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_GENERATOR_THROW_WITHOUT_SLOT,
+			CompilerDiagnosticMessage.GENERATOR_THROW_WITHOUT_SLOT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.GENERATOR_LOCAL_UNEXPORTED_TYPE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_GENERATOR_LOCAL_UNEXPORTED_TYPE,
+			CompilerDiagnosticMessage.GENERATOR_LOCAL_UNEXPORTED_TYPE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.YIELD_IN_FINALLY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_YIELD_IN_FINALLY,
+			CompilerDiagnosticMessage.YIELD_IN_FINALLY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.FOREACH_NOT_ITERABLE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_FOREACH_NOT_ITERABLE,
+			CompilerDiagnosticMessage.FOREACH_NOT_ITERABLE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.SHADOW_FIELD_AFTER_DELETE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_SHADOW_FIELD_AFTER_DELETE,
+			CompilerDiagnosticMessage.SHADOW_FIELD_AFTER_DELETE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.DELETE_BASE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_DELETE_BASE,
+			CompilerDiagnosticMessage.DELETE_BASE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.MISSING_WITNESS_CAPABILITY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_MISSING_VTABLE_CAPABILITY,
+			CompilerDiagnosticMessage.MISSING_VTABLE_CAPABILITY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NONCOPYABLE_SIZE_ARGUMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NONCOPYABLE_SIZE_ARGUMENT,
+			CompilerDiagnosticMessage.NONCOPYABLE_SIZE_ARGUMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.DELETE_INTERFACE_POINTER)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_DELETE_INTERFACE_POINTER,
+			CompilerDiagnosticMessage.DELETE_INTERFACE_POINTER, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.FINALLY_CLEANUP_NOT_VOID)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_FINALLY_CLEANUP_NOT_VOID,
+			CompilerDiagnosticMessage.FINALLY_CLEANUP_NOT_VOID, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_STORAGE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_STORAGE,
+			CompilerDiagnosticMessage.LIFETIME_ESCAPED_STORAGE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ANCHORED_STORAGE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ANCHORED_STORAGE,
+			CompilerDiagnosticMessage.LIFETIME_ANCHORED_STORAGE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RETURN_LOCAL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RETURN_LOCAL,
+			CompilerDiagnosticMessage.LIFETIME_RETURN_LOCAL, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RETURN_STACKALLOC)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RETURN_STACKALLOC,
+			CompilerDiagnosticMessage.LIFETIME_RETURN_STACKALLOC, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RETURN_ARRAY_LITERAL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RETURN_ARRAY_LITERAL,
+			CompilerDiagnosticMessage.LIFETIME_RETURN_ARRAY_LITERAL, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RETURN_IN_PARAMETER)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RETURN_IN_PARAMETER,
+			CompilerDiagnosticMessage.LIFETIME_RETURN_IN_PARAMETER, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_YIELD)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_YIELD,
+			CompilerDiagnosticMessage.LIFETIME_YIELD, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ARGUMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ARGUMENT,
+			CompilerDiagnosticMessage.LIFETIME_ARGUMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_OUT_ARGUMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_OUT_ARGUMENT,
+			CompilerDiagnosticMessage.LIFETIME_OUT_ARGUMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_DELETE_TARGET)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_DELETE_TARGET,
+			CompilerDiagnosticMessage.LIFETIME_DELETE_TARGET, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ALLOCATION_CONTRACT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ALLOCATION_CONTRACT,
+			CompilerDiagnosticMessage.LIFETIME_ALLOCATION_CONTRACT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_HEAP_CONSTRUCTION)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_HEAP_CONSTRUCTION,
+			CompilerDiagnosticMessage.LIFETIME_HEAP_CONSTRUCTION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_HEAP_GENERATOR)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_HEAP_GENERATOR,
+			CompilerDiagnosticMessage.LIFETIME_HEAP_GENERATOR, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_CLASS_ITERATOR_LOCAL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_CLASS_ITERATOR_LOCAL,
+			CompilerDiagnosticMessage.LIFETIME_CLASS_ITERATOR_LOCAL, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_CLASS_ITERATOR_FOREACH)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_CLASS_ITERATOR_FOREACH,
+			CompilerDiagnosticMessage.LIFETIME_CLASS_ITERATOR_FOREACH, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ASYNC_LOCAL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ASYNC_LOCAL,
+			CompilerDiagnosticMessage.LIFETIME_ASYNC_LOCAL, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ASYNC_FOREACH)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ASYNC_FOREACH,
+			CompilerDiagnosticMessage.LIFETIME_ASYNC_FOREACH, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_SCOPED_ACROSS_AWAIT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_SCOPED_ACROSS_AWAIT,
+			CompilerDiagnosticMessage.LIFETIME_SCOPED_ACROSS_AWAIT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_CALLABLE_CONTEXT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_CALLABLE_CONTEXT,
+			CompilerDiagnosticMessage.LIFETIME_CALLABLE_CONTEXT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_CONVERSION)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_CONVERSION,
+			CompilerDiagnosticMessage.LIFETIME_ESCAPED_CONVERSION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_FRAME_STORAGE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_FRAME_STORAGE,
+			CompilerDiagnosticMessage.LIFETIME_ESCAPED_FRAME_STORAGE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_STACKALLOC)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_STACKALLOC,
+			CompilerDiagnosticMessage.LIFETIME_ESCAPED_STACKALLOC, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_INLINE_VTABLE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_INLINE_VTABLE,
+			CompilerDiagnosticMessage.LIFETIME_ESCAPED_INLINE_VTABLE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_VTABLE_ADDRESS)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_VTABLE_ADDRESS,
+			CompilerDiagnosticMessage.LIFETIME_ESCAPED_VTABLE_ADDRESS, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RESULT_RECEIVER_MEMORY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RESULT_RECEIVER_MEMORY,
+			CompilerDiagnosticMessage.LIFETIME_RESULT_RECEIVER_MEMORY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RESULT_PARAMETER_MEMORY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RESULT_PARAMETER_MEMORY,
+			CompilerDiagnosticMessage.LIFETIME_RESULT_PARAMETER_MEMORY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ELEMENT_STORE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ELEMENT_STORE,
+			CompilerDiagnosticMessage.LIFETIME_ELEMENT_STORE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_OUT_FIELD_STORE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_OUT_FIELD_STORE,
+			CompilerDiagnosticMessage.LIFETIME_OUT_FIELD_STORE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RECEIVER_ARGUMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_RECEIVER_ARGUMENT,
+			CompilerDiagnosticMessage.LIFETIME_RECEIVER_ARGUMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_RECEIVER_CALL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_ESCAPED_RECEIVER_CALL,
+			CompilerDiagnosticMessage.LIFETIME_ESCAPED_RECEIVER_CALL, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_DELETE_THIS_RECEIVER)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_DELETE_THIS_RECEIVER,
+			CompilerDiagnosticMessage.LIFETIME_DELETE_THIS_RECEIVER, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_LOCAL_ANNOTATION)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_LOCAL_ANNOTATION,
+			CompilerDiagnosticMessage.LIFETIME_LOCAL_ANNOTATION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_CAST_ANCHOR)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_CAST_ANCHOR,
+			CompilerDiagnosticMessage.LIFETIME_CAST_ANCHOR, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_CAST_UNSCOPED_ANCHOR)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_CAST_UNSCOPED_ANCHOR,
+			CompilerDiagnosticMessage.LIFETIME_CAST_UNSCOPED_ANCHOR, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_INTERPOLATION_IN_LOOP)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LIFETIME_INTERPOLATION_IN_LOOP,
+			CompilerDiagnosticMessage.LIFETIME_INTERPOLATION_IN_LOOP, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.PREP_IMPLICIT_STACK_IN_LOOP)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_PREP_IMPLICIT_STACK_IN_LOOP,
+			CompilerDiagnosticMessage.PREP_IMPLICIT_STACK_IN_LOOP, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NEW_REQUIRES_WITHIN)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NEW_REQUIRES_WITHIN,
+			CompilerDiagnosticMessage.NEW_REQUIRES_WITHIN, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.DELETE_REQUIRES_WITHIN)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_DELETE_REQUIRES_WITHIN,
+			CompilerDiagnosticMessage.DELETE_REQUIRES_WITHIN, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTRUCTOR_MISSING_ARGUMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTRUCTOR_MISSING_ARGUMENT,
+			CompilerDiagnosticMessage.CONSTRUCTOR_MISSING_ARGUMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTRUCTOR_EXCESS_ARGUMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTRUCTOR_EXCESS_ARGUMENT,
+			CompilerDiagnosticMessage.CONSTRUCTOR_EXCESS_ARGUMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.EXTERN_ALLOCATION_NO_CONSTRUCTOR)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_EXTERN_ALLOCATION_NO_CONSTRUCTOR,
+			CompilerDiagnosticMessage.EXTERN_ALLOCATION_NO_CONSTRUCTOR, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.PRIMITIVE_NEW_WITHOUT_ARRAY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_PRIMITIVE_NEW_WITHOUT_ARRAY,
+			CompilerDiagnosticMessage.PRIMITIVE_NEW_WITHOUT_ARRAY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.EXTERN_DELETE_NO_DESTRUCTOR)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_EXTERN_DELETE_NO_DESTRUCTOR,
+			CompilerDiagnosticMessage.EXTERN_DELETE_NO_DESTRUCTOR, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_PARAMETER_COUNT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_PARAMETER_COUNT,
+			CompilerDiagnosticMessage.LAMBDA_PARAMETER_COUNT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_PARAMETER_UNTYPED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_PARAMETER_UNTYPED,
+			CompilerDiagnosticMessage.LAMBDA_PARAMETER_UNTYPED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_PARAMETER_TYPE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_PARAMETER_TYPE,
+			CompilerDiagnosticMessage.LAMBDA_PARAMETER_TYPE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_NEW_DELEGATE_TARGET)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_NEW_DELEGATE_TARGET,
+			CompilerDiagnosticMessage.LAMBDA_NEW_DELEGATE_TARGET, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_ESCAPED_REQUIRES_NEW_DELEGATE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_ESCAPED_REQUIRES_NEW_DELEGATE,
+			CompilerDiagnosticMessage.LAMBDA_ESCAPED_REQUIRES_NEW_DELEGATE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NEW_DELEGATE_REQUIRES_WITHIN)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NEW_DELEGATE_REQUIRES_WITHIN,
+			CompilerDiagnosticMessage.NEW_DELEGATE_REQUIRES_WITHIN, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_CAPTURE_NEEDS_DELEGATE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_CAPTURE_NEEDS_DELEGATE,
+			CompilerDiagnosticMessage.LAMBDA_CAPTURE_NEEDS_DELEGATE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_SCOPED_RETURNED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_SCOPED_RETURNED,
+			CompilerDiagnosticMessage.LAMBDA_SCOPED_RETURNED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_SCOPED_STORED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_SCOPED_STORED,
+			CompilerDiagnosticMessage.LAMBDA_SCOPED_STORED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_ESCAPED_CAPTURE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_ESCAPED_CAPTURE,
+			CompilerDiagnosticMessage.LAMBDA_ESCAPED_CAPTURE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_ESCAPED_THIS)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_ESCAPED_THIS,
+			CompilerDiagnosticMessage.LAMBDA_ESCAPED_THIS, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_CAPTURE_READ_ONLY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_CAPTURE_READ_ONLY,
+			CompilerDiagnosticMessage.LAMBDA_CAPTURE_READ_ONLY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_ESCAPED_ALLOCATOR)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_ESCAPED_ALLOCATOR,
+			CompilerDiagnosticMessage.LAMBDA_ESCAPED_ALLOCATOR, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_DELETE_DELEGATE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_DELETE_DELEGATE,
+			CompilerDiagnosticMessage.LAMBDA_DELETE_DELEGATE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_THIS_UNAVAILABLE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_THIS_UNAVAILABLE,
+			CompilerDiagnosticMessage.LAMBDA_THIS_UNAVAILABLE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_RESERVED_CONTEXT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_RESERVED_CONTEXT,
+			CompilerDiagnosticMessage.LAMBDA_RESERVED_CONTEXT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.SYMBOLOF_RUNTIME_USE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_SYMBOLOF_RUNTIME_USE,
+			CompilerDiagnosticMessage.SYMBOLOF_RUNTIME_USE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_CONSTOF_ANCHOR)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_CONSTOF_ANCHOR,
+			CompilerDiagnosticMessage.LAMBDA_CONSTOF_ANCHOR, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.OPAQUE_ARRAY_INDEX)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_OPAQUE_ARRAY_INDEX,
+			CompilerDiagnosticMessage.OPAQUE_ARRAY_INDEX, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.OPAQUE_ARRAY_SLICE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_OPAQUE_ARRAY_SLICE,
+			CompilerDiagnosticMessage.OPAQUE_ARRAY_SLICE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.OPAQUE_ARRAY_ALLOCATION)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_OPAQUE_ARRAY_ALLOCATION,
+			CompilerDiagnosticMessage.OPAQUE_ARRAY_ALLOCATION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.OPAQUE_ARRAY_INITIALIZER)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_OPAQUE_ARRAY_INITIALIZER,
+			CompilerDiagnosticMessage.OPAQUE_ARRAY_INITIALIZER, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.OPAQUE_ARRAY_ENUMERATION)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_OPAQUE_ARRAY_ENUMERATION,
+			CompilerDiagnosticMessage.OPAQUE_ARRAY_ENUMERATION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.OPAQUE_ARRAY_QUALIFIER)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_OPAQUE_ARRAY_QUALIFIER,
+			CompilerDiagnosticMessage.OPAQUE_ARRAY_QUALIFIER, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_YIELD)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_YIELD,
+			CompilerDiagnosticMessage.INVALID_YIELD, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_AWAIT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_AWAIT,
+			CompilerDiagnosticMessage.INVALID_AWAIT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.ASYNC_CALL_REQUIRES_COMPLETION)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_ASYNC_CALL_REQUIRES_COMPLETION,
+			CompilerDiagnosticMessage.ASYNC_CALL_REQUIRES_COMPLETION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_IN_FINALLY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_IN_FINALLY,
+			CompilerDiagnosticMessage.AWAIT_IN_FINALLY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.POSTPONE_NOT_CALL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_POSTPONE_NOT_CALL,
+			CompilerDiagnosticMessage.POSTPONE_NOT_CALL, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.POSTPONE_ESCAPED_CAPTURE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_POSTPONE_ESCAPED_CAPTURE,
+			CompilerDiagnosticMessage.POSTPONE_ESCAPED_CAPTURE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.POSTPONE_NAMED_SLOT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_POSTPONE_NAMED_SLOT,
+			CompilerDiagnosticMessage.POSTPONE_NAMED_SLOT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.POSTPONE_UNSUPPORTED_SLOT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_POSTPONE_UNSUPPORTED_SLOT,
+			CompilerDiagnosticMessage.POSTPONE_UNSUPPORTED_SLOT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_NOT_CALL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_NOT_CALL,
+			CompilerDiagnosticMessage.AWAIT_NOT_CALL, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_MISSING_CALLBACK)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_MISSING_CALLBACK,
+			CompilerDiagnosticMessage.AWAIT_MISSING_CALLBACK, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_CALLBACK_NOT_ONCE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_CALLBACK_NOT_ONCE,
+			CompilerDiagnosticMessage.AWAIT_CALLBACK_NOT_ONCE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_CALLBACK_RETURNS)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_CALLBACK_RETURNS,
+			CompilerDiagnosticMessage.AWAIT_CALLBACK_RETURNS, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_CALLBACK_OUT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_CALLBACK_OUT,
+			CompilerDiagnosticMessage.AWAIT_CALLBACK_OUT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_CALLBACK_TWO_THROWN)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_CALLBACK_TWO_THROWN,
+			CompilerDiagnosticMessage.AWAIT_CALLBACK_TWO_THROWN, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AWAIT_CALLBACK_TWO_VALUES)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AWAIT_CALLBACK_TWO_VALUES,
+			CompilerDiagnosticMessage.AWAIT_CALLBACK_TWO_VALUES, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NOAWAIT_AWAIT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NOAWAIT_AWAIT,
+			CompilerDiagnosticMessage.NOAWAIT_AWAIT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTRUCTOR_FIELD_UNASSIGNED_AT_EXIT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTRUCTOR_FIELD_UNASSIGNED_AT_EXIT,
+			CompilerDiagnosticMessage.CONSTRUCTOR_FIELD_UNASSIGNED_AT_EXIT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTRUCTOR_FIELD_UNASSIGNED_AT_ESCAPE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTRUCTOR_FIELD_UNASSIGNED_AT_ESCAPE,
+			CompilerDiagnosticMessage.CONSTRUCTOR_FIELD_UNASSIGNED_AT_ESCAPE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CALL_REQUIRES_WITHIN)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CALL_REQUIRES_WITHIN,
+			CompilerDiagnosticMessage.CALL_REQUIRES_WITHIN, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.DELETE_UNESCAPED_GENERIC)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_DELETE_UNESCAPED_GENERIC,
+			CompilerDiagnosticMessage.DELETE_UNESCAPED_GENERIC, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.MISSING_SIZE_CAPABILITY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_MISSING_SIZE_CAPABILITY,
+			CompilerDiagnosticMessage.MISSING_SIZE_CAPABILITY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CARRIER_STORAGE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CARRIER_STORAGE,
+			CompilerDiagnosticMessage.INVALID_CARRIER_STORAGE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_ERASED_ARGUMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_ERASED_ARGUMENT,
+			CompilerDiagnosticMessage.INVALID_ERASED_ARGUMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CALLABLE_SHAPE_MISMATCH)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CALLABLE_SHAPE_MISMATCH,
+			CompilerDiagnosticMessage.CALLABLE_SHAPE_MISMATCH, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.EXPANDABLE_ARRAY_ELEMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_EXPANDABLE_ARRAY_ELEMENT,
+			CompilerDiagnosticMessage.EXPANDABLE_ARRAY_ELEMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NONCOPYABLE_OPTIONAL_PAYLOAD)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NONCOPYABLE_OPTIONAL_PAYLOAD,
+			CompilerDiagnosticMessage.NONCOPYABLE_OPTIONAL_PAYLOAD, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_OPTIONAL_PAYLOAD)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_OPTIONAL_PAYLOAD,
+			CompilerDiagnosticMessage.INVALID_OPTIONAL_PAYLOAD, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_ITERATOR_TYPE)
+	{
+		appendIteratorTypeDiagnostic(diagnostics, diagnostic.detail, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.STACKALLOC_SPECIFIED_SIZE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_STACKALLOC_SPECIFIED_SIZE,
+			CompilerDiagnosticMessage.STACKALLOC_SPECIFIED_SIZE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AUTO_STORAGE_NOT_INFERRED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AUTO_STORAGE_NOT_INFERRED,
+			CompilerDiagnosticMessage.AUTO_STORAGE_NOT_INFERRED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.THIS_RESULT_NOT_RECEIVER)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_THIS_RESULT_NOT_RECEIVER,
+			CompilerDiagnosticMessage.THIS_RESULT_NOT_RECEIVER, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNTYPED_OVERLOAD_SELECTOR)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_UNTYPED_OVERLOAD_SELECTOR,
+			CompilerDiagnosticMessage.UNTYPED_OVERLOAD_SELECTOR, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.RANGE_ARGUMENT_NOT_ALLOWED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_RANGE_ARGUMENT_NOT_ALLOWED,
+			CompilerDiagnosticMessage.RANGE_ARGUMENT_NOT_ALLOWED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.TYPENAMEOF_CLASSTYPE_PLACEMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_TYPENAMEOF_CLASSTYPE_PLACEMENT,
+			CompilerDiagnosticMessage.TYPENAMEOF_CLASSTYPE_PLACEMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CLASSTYPE_NARROWING)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CLASSTYPE_NARROWING,
+			CompilerDiagnosticMessage.CLASSTYPE_NARROWING, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NEW_PREP_CHAIN)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NEW_PREP_CHAIN,
+			CompilerDiagnosticMessage.NEW_PREP_CHAIN, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NEW_PREP_OPERAND)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NEW_PREP_OPERAND,
+			CompilerDiagnosticMessage.NEW_PREP_OPERAND, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INTERPOLATION_TARGET)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INTERPOLATION_TARGET,
+			CompilerDiagnosticMessage.INTERPOLATION_TARGET, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INTERPOLATION_FORMAT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INTERPOLATION_FORMAT,
+			CompilerDiagnosticMessage.INTERPOLATION_FORMAT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INTERPOLATION_AMBIGUOUS_FORMAT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INTERPOLATION_AMBIGUOUS_FORMAT,
+			CompilerDiagnosticMessage.INTERPOLATION_AMBIGUOUS_FORMAT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INTERPOLATION_NEW_FIXED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INTERPOLATION_NEW_FIXED,
+			CompilerDiagnosticMessage.INTERPOLATION_NEW_FIXED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INTERPOLATION_CONSTANT_HOLE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INTERPOLATION_CONSTANT_HOLE,
+			CompilerDiagnosticMessage.INTERPOLATION_CONSTANT_HOLE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.TEXT_COMPOSITION)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_TEXT_COMPOSITION,
+			CompilerDiagnosticMessage.TEXT_COMPOSITION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.DUPLICATE_LABEL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_DUPLICATE_LABEL,
+			CompilerDiagnosticMessage.DUPLICATE_LABEL, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNMARKED_FIXED_ARRAY)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_UNMARKED_FIXED_ARRAY,
+			CompilerDiagnosticMessage.UNMARKED_FIXED_ARRAY, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_OPTIONAL_CAST)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_OPTIONAL_CAST,
+			CompilerDiagnosticMessage.INVALID_OPTIONAL_CAST, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CAST_REQUIRES_UNSAFE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CAST_REQUIRES_UNSAFE,
+			CompilerDiagnosticMessage.CAST_REQUIRES_UNSAFE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CAST_REQUIRES_FENCE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CAST_REQUIRES_FENCE,
+			CompilerDiagnosticMessage.CAST_REQUIRES_FENCE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CAST_CHANGES_CALLABLE_LIFETIME)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CAST_CHANGES_CALLABLE_LIFETIME,
+			CompilerDiagnosticMessage.CAST_CHANGES_CALLABLE_LIFETIME, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTOF_ARGUMENT_MISMATCH)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTOF_ARGUMENT_MISMATCH,
+			CompilerDiagnosticMessage.CONSTOF_ARGUMENT_MISMATCH, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTOF_NOT_DERIVED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTOF_NOT_DERIVED,
+			CompilerDiagnosticMessage.CONSTOF_NOT_DERIVED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CAST_REQUIRES_RECONSTRUCTION)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CAST_REQUIRES_RECONSTRUCTION,
+			CompilerDiagnosticMessage.CAST_REQUIRES_RECONSTRUCTION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.FORBIDDEN_CAST)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_FORBIDDEN_CAST,
+			CompilerDiagnosticMessage.FORBIDDEN_CAST, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.RAW_FUNCTION_NOT_CALLABLE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_RAW_FUNCTION_NOT_CALLABLE,
+			CompilerDiagnosticMessage.RAW_FUNCTION_NOT_CALLABLE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNNECESSARY_UNSAFE_CAST)
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_UNNECESSARY_UNSAFE_CAST,
+			CompilerDiagnosticMessage.UNNECESSARY_UNSAFE_CAST, diagnostic.location,
+			severity: WARNING);
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.RETAINED_ALLOCATOR_ASSIGNED)
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_RETAINED_ALLOCATOR_ASSIGNED,
+			CompilerDiagnosticMessage.RETAINED_ALLOCATOR_ASSIGNED, diagnostic.location,
+			severity: WARNING);
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.SHADOW_NAME_COLLISION)
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_SHADOW_NAME_COLLISION,
+			CompilerDiagnosticMessage.SHADOW_NAME_COLLISION, diagnostic.location,
+			severity: WARNING);
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.SHADOW_CLEANUP_MISSING)
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_SHADOW_CLEANUP_MISSING,
+			CompilerDiagnosticMessage.SHADOW_CLEANUP_MISSING, diagnostic.location,
+			severity: WARNING);
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.SHADOW_ALLOCATOR_MISMATCH)
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_SHADOW_ALLOCATOR_MISMATCH,
+			CompilerDiagnosticMessage.SHADOW_ALLOCATOR_MISMATCH, diagnostic.location,
+			severity: WARNING);
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.ERASED_BY_VALUE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_ERASED_BY_VALUE,
+			CompilerDiagnosticMessage.ERASED_BY_VALUE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.STATIC_CLASS_NOT_TYPE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_STATIC_CLASS_NOT_TYPE,
+			CompilerDiagnosticMessage.STATIC_CLASS_NOT_TYPE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNRESOLVED_TYPE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_UNRESOLVED_TYPE,
+			CompilerDiagnosticMessage.UNRESOLVED_TYPE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NAME_NOT_IMPORTED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NAME_NOT_IMPORTED,
+			CompilerDiagnosticMessage.NAME_NOT_IMPORTED, diagnostic.location,
+			diagnostic.related, compilationNamespaceArgument(
+				compilation.expansion.getSemanticSymbols(), diagnostic.subject));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INCOMPATIBLE_TYPES)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INCOMPATIBLE_TYPES,
+			CompilerDiagnosticMessage.INCOMPATIBLE_TYPES, diagnostic.location, default,
+			compilationNamespaceArgument(compilation.expansion.getSemanticSymbols(),
+				diagnostic.subject, true),
+			compilationNamespaceArgument(compilation.expansion.getSemanticSymbols(),
+				diagnostic.otherSubject, true));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INCOMPATIBLE_POINTERS)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INCOMPATIBLE_POINTERS,
+			CompilerDiagnosticMessage.INCOMPATIBLE_POINTERS, diagnostic.location, default,
+			compilationNameArgument(compilation.expansion.getSemanticSymbols(),
+				diagnostic.subject),
+			compilationNameArgument(compilation.expansion.getSemanticSymbols(),
+				diagnostic.otherSubject));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNKNOWN_INITIALIZER_FIELD)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_UNKNOWN_INITIALIZER_FIELD,
+			CompilerDiagnosticMessage.UNKNOWN_INITIALIZER_FIELD, diagnostic.location,
+			diagnostic.related, compilationNameArgument(
+				compilation.expansion.getSemanticSymbols(), diagnostic.subject));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.EXCESS_INITIALIZER_VALUE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_EXCESS_INITIALIZER_VALUE,
+			CompilerDiagnosticMessage.EXCESS_INITIALIZER_VALUE, diagnostic.location,
+			diagnostic.related, compilationNameArgument(
+				compilation.expansion.getSemanticSymbols(), diagnostic.subject));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.DUPLICATE_INITIALIZER_FIELD)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_DUPLICATE_INITIALIZER_FIELD,
+			CompilerDiagnosticMessage.DUPLICATE_INITIALIZER_FIELD, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_AGGREGATE_POINTER)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_AGGREGATE_POINTER,
+			CompilerDiagnosticMessage.INVALID_AGGREGATE_POINTER, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.MIXED_INITIALIZER_ITEMS)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_MIXED_INITIALIZER_ITEMS,
+			CompilerDiagnosticMessage.MIXED_INITIALIZER_ITEMS, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_OPTIONAL_INITIALIZER)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_OPTIONAL_INITIALIZER,
+			CompilerDiagnosticMessage.INVALID_OPTIONAL_INITIALIZER, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AMBIGUOUS_CALL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AMBIGUOUS_CALL,
+			CompilerDiagnosticMessage.AMBIGUOUS_CALL, diagnostic.location,
+			diagnostic.related, compilationNameArgument(
+				compilation.expansion.getSemanticSymbols(), diagnostic.subject));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTRUCTION_TO_INTERFACE)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CONSTRUCTION_TO_INTERFACE,
+			CompilerDiagnosticMessage.CONSTRUCTION_TO_INTERFACE, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CALL_CHAIN_LIMIT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CALL_CHAIN_LIMIT,
+			CompilerDiagnosticMessage.CALL_CHAIN_LIMIT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LAMBDA_CAPTURE_LIMIT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_LAMBDA_CAPTURE_LIMIT,
+			CompilerDiagnosticMessage.LAMBDA_CAPTURE_LIMIT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CALL_ARGUMENT_LIMIT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_CALL_ARGUMENT_BINDING_LIMIT,
+			CompilerDiagnosticMessage.CALL_ARGUMENT_BINDING_LIMIT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NO_APPLICABLE_CALL)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NO_APPLICABLE_CALL,
+			CompilerDiagnosticMessage.NO_APPLICABLE_CALL, diagnostic.location,
+			diagnostic.related, compilationNameArgument(
+				compilation.expansion.getSemanticSymbols(), diagnostic.subject));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.AMBIGUOUS_NAME)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_AMBIGUOUS_NAME,
+			CompilerDiagnosticMessage.AMBIGUOUS_NAME, diagnostic.location,
+			diagnostic.related, compilationNamespaceArgument(
+				compilation.expansion.getSemanticSymbols(), diagnostic.subject));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code
+		== SemanticBodyDiagnosticCode.UNRESOLVED_NAME)
+	{
+		appendCompilationDiagnostic(diagnostics,
+			SEMANTIC_UNRESOLVED_NAME,
+			CompilerDiagnosticMessage.UNRESOLVED_NAME,
+			diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.ERASED_POINTER_REQUIRED)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_ERASED_POINTER_REQUIRED,
+			CompilerDiagnosticMessage.ERASED_POINTER_REQUIRED, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.NULL_EXPANDABLE_POINTER)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_NULL_EXPANDABLE_POINTER,
+			CompilerDiagnosticMessage.NULL_EXPANDABLE_POINTER, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.EXPANDABLE_GENERIC_ARGUMENT)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_EXPANDABLE_GENERIC_ARGUMENT,
+			CompilerDiagnosticMessage.EXPANDABLE_GENERIC_ARGUMENT, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_CONVERSION
+		|| diagnostic.code == SemanticBodyDiagnosticCode.INVALID_RETURN)
+	{
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID_CONVERSION,
+			CompilerDiagnosticMessage.INVALID_CONVERSION, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	return outcome;
+}
+
+// Selects the entry function of the root module, or reports why it has none.
+bool compilationFindProgramEntry(
+	Compilation* compilation,
+	CompilationOptions options,
+	BuildModuleDescriptor root,
+	out CompilationEntry found,
+	within Allocator* allocator)
+{
+	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
+	found = default;
 	SemanticSignatureId entry = (SemanticSignatureId)0;
 	SourceId entrySource = (SourceId)0;
 	DocumentId entryDocument = (DocumentId)0;
@@ -4138,28 +4352,50 @@ internal CompilationResult compileProject(
 		else
 			appendCompilationDiagnostic(diagnostics, ENTRY_INVALID,
 				CompilerDiagnosticMessage.ENTRY_INVALID, entryFailure);
-		delete symbols;
-		goto failed;
+		return false;
 	}
 	if (!entrySelection)
 	{
 		appendCompilationDiagnostic(diagnostics, ENTRY_INVALID, CompilerDiagnosticMessage.ENTRY_INVALID,
 			entryFailure);
-		delete symbols;
-		goto failed;
+		return false;
 	}
+	found = { entry, entrySource, entryArgumentCount, entryFailure };
+	return true;
+}
+
+// Binds the bodies of generator states, whose lifted locals are typed only once bodies are bound.
+CompilationPhaseOutcome compilationLayOutIterators(
+	Compilation* compilation,
+	SyntaxConfigurationValue[] availabilityValues,
+	within Allocator* allocator)
+{
+	uint availabilityValueCount = (uint)availabilityValues.length;
 	compilation.bodies = (escaped)SemanticBodyAnalysis.begin();
 	if (compilation.bodies == null)
-		goto resourceFailed;
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
 	// A generator state's lifted locals are typed once bodies are bound, before anything lays it out.
 	if (!completeIteratorLayouts(compilation.expansion, compilation.bodies, compilation.types,
-		compilation.signatures, compilation.inputs[..compilation.treeCount], target,
+		compilation.signatures, compilation.inputs[..compilation.treeCount], compilation.target,
 		compilation.constants, (escaped)availabilityValues[..availabilityValueCount]))
 	{
-		delete symbols;
-		goto semanticFailed;
+		return CompilationPhaseOutcome.SEMANTIC_FAILED;
 	}
-	bool sourceCompleteConditions = compilationHasConditionalSymbols(expandedSymbols);
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Lowers the demanded bodies to portable lowering fragments; each body that fails reports its own failure.
+CompilationPhaseOutcome compilationLowerProgram(
+	Compilation* compilation,
+	CompilationOptions options,
+	CompilationEntry entry,
+	SymbolIndex* expandedSymbols,
+	bool sourceCompleteConditions,
+	SyntaxConfigurationValue[] availabilityValues,
+	within Allocator* allocator)
+{
+	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
+	uint availabilityValueCount = (uint)availabilityValues.length;
 	// Zero selects no caller limit: the demand tables grow with the program.
 	uint effectiveLoweringDemandLimit = options.loweringDemandLimit;
 	// Lowering consumes these selected facts synchronously; its returned fragment
@@ -4169,18 +4405,17 @@ internal CompilationResult compileProject(
 	SemanticLoweringResult lowered = sourceCompleteConditions
 		? lowerSemanticScalarModule(compilation.bodies, compilation.types,
 			compilation.signatures, compilation.inputs[..compilation.treeCount],
-			expandedSymbols, target, expansion: compilation.expansion,
+			expandedSymbols, compilation.target, expansion: compilation.expansion,
 			constants: compilation.constants,
 			configurationValues: (escaped)availabilityValues[..availabilityValueCount],
 			failures: loweringFailures)
 		: lowerSemanticScalarBody(compilation.bodies, compilation.types,
 			compilation.signatures, compilation.inputs[..compilation.treeCount],
-			expandedSymbols, entry, target, expansion: compilation.expansion,
+			expandedSymbols, entry.signature, compilation.target, expansion: compilation.expansion,
 			demandLimit: effectiveLoweringDemandLimit,
 			constants: compilation.constants,
 			configurationValues: (escaped)availabilityValues[..availabilityValueCount],
 			failures: loweringFailures);
-	delete symbols;
 	if (!lowered.succeeded())
 	{
 		if (loweringFailures != null && loweringFailures.getFailureCount() != 0)
@@ -4191,30 +4426,42 @@ internal CompilationResult compileProject(
 				LoweringFailure failure = loweringFailures.getFailure(failureIndex);
 				appendLoweringFailureDiagnostic(diagnostics, failure.getCode(),
 					failure.getLocation(), failure.getDetail(), options.loweringDemandLimit,
-					entryFailure);
+					entry.failure);
 			}
 		}
 		else
 			appendLoweringFailureDiagnostic(diagnostics, lowered.getDiagnostic(),
 				lowered.getFailedLocation(), lowered.getFailedDetail(),
-				options.loweringDemandLimit, entryFailure);
+				options.loweringDemandLimit, entry.failure);
 		if (loweringFailures != null)
 			delete loweringFailures;
-		goto failed;
+		return CompilationPhaseOutcome.FAILED;
 	}
 	if (loweringFailures != null)
 		delete loweringFailures;
 	compilation.lowering = lowered.getFragment();
-	if (deferredBodyError)
-		goto failed;
-	compilation.entryArgumentCount = entryArgumentCount;
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Emits the portable WIR module for the lowered program and publishes it as the compilation's artifact.
+CompilationPhaseOutcome compilationEmitArtifact(
+	Compilation* compilation,
+	CompilationOptions options,
+	BuildModuleDescriptor root,
+	CompilationEntry entry,
+	SymbolIndex* expandedSymbols,
+	bool sourceCompleteConditions,
+	CancellationToken* cancellation,
+	within Allocator* allocator)
+{
+	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
 	LoweringBodyId entryBody = sourceCompleteConditions
-		? compilationFindLoweredEntry(compilation.lowering, entry)
+		? compilationFindLoweredEntry(compilation.lowering, entry.signature)
 		: (LoweringBodyId)0;
 	if (sourceCompleteConditions && (uint)entryBody == 0)
-		goto semanticFailed;
+		return CompilationPhaseOutcome.SEMANTIC_FAILED;
 	if (cancellation != null && cancellation.getCancelled())
-		goto cancelled;
+		return CompilationPhaseOutcome.CANCELLED;
 	CampWirLoweringResult emitted = sourceCompleteConditions
 		? emitCampWirWithAvailability(compilation.lowering, expandedSymbols, entryBody)
 		: emitCampWir(compilation.lowering);
@@ -4240,57 +4487,65 @@ internal CompilationResult compileProject(
 			appendCompilationDiagnostic(diagnostics, WIR_EMISSION_FAILED,
 				CompilerDiagnosticMessage.WIR_EMISSION_FAILED,
 				emitted.getDiagnostic().getLocation());
-		goto failed;
+		return CompilationPhaseOutcome.FAILED;
 	}
 	if (cancellation != null && cancellation.getCancelled())
 	{
 		delete emitted.getModule();
-		goto cancelled;
+		return CompilationPhaseOutcome.CANCELLED;
 	}
 	ulong semanticFingerprint = compilationFingerprintSemantics(
 		compilation.expansion, emitted.getModule());
-		PackageWirIdentity identity = {
-			root.projectId,
-			root.id,
-			compilationFingerprintGraph(options.graph),
+	PackageWirIdentity identity = {
+		root.projectId,
+		root.id,
+		compilationFingerprintGraph(options.graph),
 		semanticFingerprint,
 		compilationFingerprintConfiguration(compilation.configuration),
-		compilationFingerprintTarget(target),
-			compilation.signatures.getSignature(entry).getSymbol(),
-			entrySource,
-			entryFailure,
-		};
+		compilationFingerprintTarget(compilation.target),
+		compilation.signatures.getSignature(entry.signature).getSymbol(),
+		entry.source,
+		entry.failure,
+	};
 	if (identity.graphFingerprint == 0 || identity.semanticFingerprint == 0
 		|| identity.configurationFingerprint == 0 || identity.targetFingerprint == 0)
 	{
 		delete emitted.getModule();
-		goto resourceFailed;
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
 	}
 	compilation.artifact = new PackageWirArtifact(emitted.getModule(), identity);
 	if (compilation.artifact == null)
 	{
 		delete emitted.getModule();
-		goto resourceFailed;
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
 	}
-	compilation.initialized = true;
-	return { OK, compilation, null };
+	return CompilationPhaseOutcome.CONTINUE;
+}
 
-cancelled:
-	appendCompilationDiagnostic(diagnostics, CANCELLED, CompilerDiagnosticMessage.CANCELLED);
-	CompilerDiagnosticSet* cancellationDiagnostics = compilation.diagnostics;
-	compilation.diagnostics = null;
-	delete compilation;
-	return { CANCELLED, null, (escaped)cancellationDiagnostics };
-invalidSource:
-	appendCompilationDiagnostic(diagnostics, SERVICE_INVALID_SOURCE, INVALID_SOURCE);
-	goto failed;
-semanticFailed:
-	appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID, CompilerDiagnosticMessage.SEMANTIC_INVALID,
-		semanticFailureLocation);
-	goto failed;
-resourceFailed:
-	appendCompilationDiagnostic(diagnostics, SERVICE_RESOURCE_BUDGET_EXCEEDED, RESOURCE_LIMIT);
-failed:
+// Ends a compilation that stopped in [outcome]: reports the matching diagnostic, releases the compilation and
+// the symbol index, and hands the diagnostics to the caller.
+CompilationResult compilationAbandon(
+	Compilation* compilation,
+	SymbolIndex* symbols,
+	CompilationPhaseOutcome outcome,
+	within Allocator* allocator)
+{
+	delete symbols;
+	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
+	if (outcome == CompilationPhaseOutcome.CANCELLED)
+	{
+		appendCompilationDiagnostic(diagnostics, CANCELLED, CompilerDiagnosticMessage.CANCELLED);
+		CompilerDiagnosticSet* cancellationDiagnostics = compilation.diagnostics;
+		compilation.diagnostics = null;
+		delete compilation;
+		return { CANCELLED, null, (escaped)cancellationDiagnostics };
+	}
+	if (outcome == CompilationPhaseOutcome.INVALID_SOURCE)
+		appendCompilationDiagnostic(diagnostics, SERVICE_INVALID_SOURCE, INVALID_SOURCE);
+	else if (outcome == CompilationPhaseOutcome.SEMANTIC_FAILED)
+		appendCompilationDiagnostic(diagnostics, SEMANTIC_INVALID, CompilerDiagnosticMessage.SEMANTIC_INVALID);
+	else if (outcome == CompilationPhaseOutcome.RESOURCE_FAILED)
+		appendCompilationDiagnostic(diagnostics, SERVICE_RESOURCE_BUDGET_EXCEEDED, RESOURCE_LIMIT);
 	CompilerDiagnosticSet* failureDiagnostics = compilation.diagnostics;
 	compilation.diagnostics = null;
 	delete compilation;
