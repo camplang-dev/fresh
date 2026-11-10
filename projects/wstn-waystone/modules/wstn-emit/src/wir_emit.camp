@@ -187,6 +187,16 @@ uint growEmitterCapacity(uint current, uint needed)
 	return capacity < needed ? needed : capacity;
 }
 
+// Hashes a literal's type and value to a slot of a table of [capacity] (a power of two) entries.
+uint literalExprSlot(WirTypeId type, long value, uint capacity)
+{
+	uint low = (uint)value;
+	uint high = (uint)(value >> 32);
+	uint hash = type.raw() * 2654435761 + low * 2246822519 + high * 3266489917;
+	hash = hash ^ (hash >> 15);
+	return hash & (capacity - 1);
+}
+
 public class WirEmitter
 {
 	WirEmitOptions options;
@@ -204,6 +214,11 @@ public class WirEmitter
 	uint literalCount;
 	escaped WirEmitConstExpr[] constExprs;
 	uint constExprCount;
+	// Open-addressed table of the literal expressions `internIntLiteralExpr` added; zero marks a free slot.
+	escaped uint[] literalExprSlots;
+	uint literalExprSlotCount;
+	// The `sizeof` expression `internSizeOf` added for each type id, or zero.
+	escaped uint[] sizeOfByType;
 	escaped WirEmitConstraint[] constraints;
 	uint constraintCount;
 	escaped WirEmitGlobal[] globals;
@@ -252,6 +267,12 @@ public class WirEmitter
 		this.globals = within (this.allocator) new WirEmitGlobal[16];
 		this.rodataEntries = within (this.allocator) new WirEmitRodata[16];
 		this.rodata = within (this.allocator) new byte[EMITTER_INITIAL_RODATA_BYTES];
+		this.literalExprSlots = within (this.allocator) new uint[256];
+		for (uint slot = 0; slot < 256; slot++)
+			this.literalExprSlots[slot] = 0;
+		this.sizeOfByType = within (this.allocator) new uint[64];
+		for (uint index = 0; index < 64; index++)
+			this.sizeOfByType[index] = 0;
 		this.functions = within (this.allocator) new WirEmitFunction[32];
 		this.locals = within (this.allocator) new WirEmitLocalObject[64];
 		this.callsites = within (this.allocator) new WirEmitCallsite[64];
@@ -274,6 +295,8 @@ public class WirEmitter
 		within (this.allocator) delete this.fields;
 		within (this.allocator) delete this.literals;
 		within (this.allocator) delete this.constExprs;
+		within (this.allocator) delete this.literalExprSlots;
+		within (this.allocator) delete this.sizeOfByType;
 		within (this.allocator) delete this.constraints;
 		within (this.allocator) delete this.globals;
 		within (this.allocator) delete this.rodataEntries;
@@ -655,6 +678,11 @@ public class WirEmitter
 		this.fieldCount = 0;
 		this.literalCount = 0;
 		this.constExprCount = 0;
+		for (uint slot = 0; slot < this.literalExprSlots.length; slot++)
+			this.literalExprSlots[slot] = 0;
+		this.literalExprSlotCount = 0;
+		for (uint index = 0; index < this.sizeOfByType.length; index++)
+			this.sizeOfByType[index] = 0;
 		this.constraintCount = 0;
 		this.globalCount = 0;
 		this.rodataEntryCount = 0;
@@ -808,6 +836,106 @@ public class WirEmitter
 		this.constExprs[this.constExprCount] = { (WirConstExprId)id, LITERAL, type, literal, (WirFieldId)0, (WirConstExprId)0, (WirConstExprId)0 };
 		this.constExprCount++;
 		return (WirConstExprId)id;
+	}
+
+	// Finds the literal expression of [value] and [type] that `internIntLiteralExpr` added, or zero.
+	WirConstExprId findLiteralExpr(WirTypeId type, long value)
+	{
+		uint capacity = (uint)this.literalExprSlots.length;
+		if (capacity == 0)
+			return (WirConstExprId)0;
+		uint slot = literalExprSlot(type, value, capacity);
+		while (this.literalExprSlots[slot] != 0)
+		{
+			WirEmitConstExpr candidate = this.constExprs[this.literalExprSlots[slot] - 1];
+			if (candidate.type == type && this.literals[candidate.literal.raw() - 1].value == value)
+				return candidate.id;
+			slot = (slot + 1) & (capacity - 1);
+		}
+		return (WirConstExprId)0;
+	}
+
+	// Records [expression] in the table of interned literal expressions, growing the table as it fills.
+	bool rememberLiteralExpr(WirConstExprId expression, WirTypeId type, long value)
+	{
+		uint capacity = (uint)this.literalExprSlots.length;
+		if ((this.literalExprSlotCount + 1) * 2 > capacity)
+		{
+			uint grown = capacity == 0 ? 256 : capacity * 2;
+			uint[] expanded = within (this.allocator) new uint[grown];
+			if (expanded.elements == null)
+				return false;
+			for (uint index = 0; index < grown; index++)
+				expanded[index] = 0;
+			for (uint old = 0; old < capacity; old++)
+			{
+				uint entry = this.literalExprSlots[old];
+				if (entry == 0)
+					continue;
+				WirEmitConstExpr moved = this.constExprs[entry - 1];
+				uint target = literalExprSlot(moved.type, this.literals[moved.literal.raw() - 1].value, grown);
+				while (expanded[target] != 0)
+					target = (target + 1) & (grown - 1);
+				expanded[target] = entry;
+			}
+			within (this.allocator) delete this.literalExprSlots;
+			this.literalExprSlots = (escaped uint[])expanded;
+			capacity = grown;
+		}
+		uint slot = literalExprSlot(type, value, capacity);
+		while (this.literalExprSlots[slot] != 0)
+			slot = (slot + 1) & (capacity - 1);
+		this.literalExprSlots[slot] = expression.raw();
+		this.literalExprSlotCount++;
+		return true;
+	}
+
+	/// Adds the literal expression of [value] and [type] once; a repeat returns the expression added before.
+	/// @remarks One constant expression serves every use of a constant, so a program may use one value any number of times.
+	public WirConstExprId internIntLiteralExpr(WirTypeId type, long value)
+	{
+		WirConstExprId existing = this.findLiteralExpr(type, value);
+		if (existing != (WirConstExprId)0)
+			return existing;
+		WirConstLiteralId literal = this.addIntLiteral(type, value);
+		if (literal == (WirConstLiteralId)0)
+			return (WirConstExprId)0;
+		WirConstExprId expression = this.addLiteralExpr(literal, type);
+		if (expression == (WirConstExprId)0)
+			return (WirConstExprId)0;
+		if (!this.rememberLiteralExpr(expression, type, value))
+		{
+			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
+			return (WirConstExprId)0;
+		}
+		return expression;
+	}
+
+	/// Adds the `sizeof` expression of [type] once; a repeat returns the expression added before.
+	public WirConstExprId internSizeOf(WirTypeId type)
+	{
+		uint index = type.raw();
+		uint length = (uint)this.sizeOfByType.length;
+		if (index >= length)
+		{
+			uint grown = length * 2 > index + 1 ? length * 2 : index + 1;
+			uint[] expanded = within (this.allocator) new uint[grown];
+			if (expanded.elements == null)
+			{
+				addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
+				return (WirConstExprId)0;
+			}
+			for (uint position = 0; position < grown; position++)
+				expanded[position] = position < length ? this.sizeOfByType[position] : 0;
+			within (this.allocator) delete this.sizeOfByType;
+			this.sizeOfByType = (escaped uint[])expanded;
+		}
+		if (this.sizeOfByType[index] != 0)
+			return (WirConstExprId)this.sizeOfByType[index];
+		WirConstExprId added = this.addSizeOf(type);
+		if (added != (WirConstExprId)0)
+			this.sizeOfByType[index] = added.raw();
+		return added;
 	}
 
 	public WirConstExprId addSizeOf(WirTypeId type)
