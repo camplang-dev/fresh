@@ -490,6 +490,9 @@ internal ConstantValue parseConstantPrimary(ConstantExpressionState* state)
 		return parseConstantNumber(state, false);
 	if (state.cursor < state.end && state.source[state.cursor] == '\'')
 		return parseConstantCharacter(state);
+	if (state.cursor + 1 < state.end && state.source[state.cursor] == '$'
+		&& state.source[state.cursor + 1] == '"')
+		return parseConstantInterpolation(state);
 	if (state.cursor < state.end && state.source[state.cursor] == '"')
 		return parseConstantString(state);
 	fixed char[SEMANTIC_CONSTANT_TEXT_CAPACITY] name = default;
@@ -963,6 +966,260 @@ internal ConstantValue parseConstantString(ConstantExpressionState* state)
 	result.literalStart = textStart;
 	result.literalLength = (uint)token.length;
 	return result;
+}
+
+/// The characters of an interpolated constant while its holes fold; the buffer grows with the text.
+internal struct ConstantTextBuilder
+{
+	escaped char[] chars;
+	uint length;
+}
+
+/// Appends [piece] to [builder]; false when memory or the ceiling is short.
+internal bool constantTextAppend(
+	ConstantExpressionState* state,
+	ConstantTextBuilder* builder,
+	const char[] piece)
+{
+	uint needed = builder.length + (uint)piece.length;
+	if (needed < builder.length)
+		return false;
+	if (needed > builder.chars.length)
+	{
+		uint capacity = semanticGrowCapacity((uint)builder.chars.length, needed);
+		if (capacity == 0)
+			return false;
+		Allocator* allocator = state.constants.getOwnerAllocator();
+		char[] expanded = within (allocator) new char[capacity];
+		if (expanded.elements == null)
+			return false;
+		for (uint index = 0; index < builder.length; index++)
+			expanded[index] = builder.chars[index];
+		if (builder.chars.elements != null)
+			within (allocator) delete builder.chars;
+		builder.chars = (escaped char[])expanded;
+	}
+	for (nuint index = 0; index < piece.length; index++)
+		builder.chars[builder.length + (uint)index] = piece[index];
+	builder.length = needed;
+	return true;
+}
+
+/// Returns the position after the quoted literal that starts at [index] (a `"` or `'`), or the
+/// largest unsigned value when it is not closed before the end of the expression. An interpolated string skips
+/// its holes, which may hold quotes of their own.
+internal uint skipConstantQuoted(ConstantExpressionState* state, uint index, bool interpolated)
+{
+	char quote = state.source[index];
+	index++;
+	while (index < state.end)
+	{
+		char current = state.source[index];
+		if (current == '\\')
+			index += 2;
+		else if (current == quote)
+			return index + 1;
+		else if (interpolated && current == '{')
+		{
+			if (index + 1 < state.end && state.source[index + 1] == '{')
+				index += 2;
+			else
+			{
+				uint holeEnd = findConstantHoleEnd(state, index + 1);
+				if (holeEnd == uint.MAX)
+					return uint.MAX;
+				index = holeEnd + 1;
+			}
+		}
+		else
+			index++;
+	}
+	return uint.MAX;
+}
+
+/// Returns the position of the `}` that closes the hole whose expression starts at [index], or the
+/// largest unsigned value when none does.
+internal uint findConstantHoleEnd(ConstantExpressionState* state, uint index)
+{
+	uint depth = 1;
+	while (index < state.end)
+	{
+		char current = state.source[index];
+		if (current == '{')
+			depth++;
+		else if (current == '}')
+		{
+			depth--;
+			if (depth == 0)
+				return index;
+		}
+		else if (current == '"' || current == '\'')
+		{
+			bool interpolated = current == '"' && index > 0 && state.source[index - 1] == '$';
+			uint after = skipConstantQuoted(state, index, interpolated);
+			if (after == uint.MAX)
+				return uint.MAX;
+			index = after;
+			continue;
+		}
+		index++;
+	}
+	return uint.MAX;
+}
+
+/// Appends the spelling of the character [scalar] inside a string literal.
+internal bool constantTextAppendCharacter(
+	ConstantExpressionState* state,
+	ConstantTextBuilder* builder,
+	long scalar)
+{
+	if (scalar == '"')
+		return constantTextAppend(state, builder, "\\\"");
+	if (scalar == '\\')
+		return constantTextAppend(state, builder, "\\\\");
+	if (scalar >= 32 && scalar < 127)
+	{
+		fixed char[1] single = default;
+		single[0] = (char)scalar;
+		return constantTextAppend(state, builder, single[..1]);
+	}
+	// Any other character is spelled as a `\U` escape of its eight hex digits.
+	fixed char[10] spelling = default;
+	spelling[0] = '\\';
+	spelling[1] = 'U';
+	for (uint digit = 0; digit < 8; digit++)
+	{
+		uint nibble = (uint)((scalar >> (28 - 4 * digit)) & 15);
+		spelling[2 + digit] = nibble < 10 ? (char)('0' + nibble) : (char)('a' + nibble - 10);
+	}
+	return constantTextAppend(state, builder, spelling[..10]);
+}
+
+/// Folds the hole at the cursor (the `{` of an interpolated constant) into [builder]: a string
+/// constant contributes its characters and a character constant its spelling. Any other hole is
+/// not constant text.
+internal bool foldConstantInterpolationHole(
+	ConstantExpressionState* state,
+	ConstantTextBuilder* builder)
+{
+	uint holeStart = state.cursor;
+	uint contentStart = holeStart + 1;
+	uint contentEnd = findConstantHoleEnd(state, contentStart);
+	if (contentEnd == uint.MAX)
+	{
+		failConstant(state, holeStart, state.end - holeStart);
+		return false;
+	}
+	uint savedEnd = state.end;
+	state.cursor = contentStart;
+	state.end = contentEnd;
+	ConstantValue value = parseConstantConditional(state);
+	skipConstantWhitespace(state);
+	bool wellFormed = !state.failed && state.cursor == state.end;
+	state.end = savedEnd;
+	if (!wellFormed)
+	{
+		if (!state.failed)
+			failConstant(state, contentStart, contentEnd - contentStart);
+		return false;
+	}
+	state.cursor = contentEnd + 1;
+	if (value.kind == ConstantValueKind.TEXT)
+	{
+		const char[] token = state.constants.getText(value.literalStart, value.literalLength);
+		if (token.length < 2 || token[0] != '"' || token[token.length - 1] != '"')
+		{
+			failConstant(state, holeStart, contentEnd + 1 - holeStart);
+			return false;
+		}
+		return constantTextAppend(state, builder, token[1..token.length - 1]);
+	}
+	if (value.kind == ConstantValueKind.CHARACTER)
+		return constantTextAppendCharacter(state, builder, value.integer);
+	failConstant(state, holeStart, contentEnd + 1 - holeStart);
+	return false;
+}
+
+/// Reads an interpolated string such as `$"{PREFIX} compiler"` whose holes are all string or
+/// character constants, and keeps the literal it spells (`"Camp compiler"`) in the constant set.
+internal ConstantValue parseConstantInterpolation(ConstantExpressionState* state)
+{
+	uint start = state.cursor;
+	state.cursor += 2;
+	ConstantTextBuilder builder = default;
+	bool ok = constantTextAppend(state, &builder, "\"");
+	bool closed = false;
+	while (ok && !closed)
+	{
+		if (state.cursor >= state.end)
+		{
+			failConstant(state, start, state.end - start);
+			ok = false;
+			break;
+		}
+		char current = state.source[state.cursor];
+		uint next = state.cursor + 1;
+		bool doubled = next < state.end && state.source[next] == current;
+		if (current == '"')
+		{
+			state.cursor++;
+			closed = true;
+		}
+		else if (current == '\\')
+		{
+			uint escapeEnd = next < state.end ? next + 1 : state.end;
+			ok = constantTextAppend(state, &builder, state.source[state.cursor..escapeEnd]);
+			state.cursor = escapeEnd;
+		}
+		else if ((current == '{' || current == '}') && doubled)
+		{
+			ok = constantTextAppend(state, &builder, state.source[state.cursor..next]);
+			state.cursor += 2;
+		}
+		else if (current == '}')
+		{
+			failConstant(state, state.cursor, 1);
+			ok = false;
+		}
+		else if (current == '{')
+			ok = foldConstantInterpolationHole(state, &builder);
+		else
+		{
+			ok = constantTextAppend(state, &builder, state.source[state.cursor..next]);
+			state.cursor++;
+		}
+	}
+	ConstantValue result = default;
+	if (ok)
+		ok = constantTextAppend(state, &builder, "\"");
+	if (ok)
+	{
+		const char[] token = builder.chars[..builder.length];
+		uint textStart = 0;
+		if (!semanticStringLiteralWellFormed(token))
+		{
+			failConstant(state, start, state.cursor - start);
+			ok = false;
+		}
+		else if (!state.constants.appendText(token, out textStart))
+		{
+			failConstantWithCode(state, SemanticBodyDiagnosticCode.RESOURCE_LIMIT, start,
+				state.cursor - start);
+			ok = false;
+		}
+		else
+		{
+			result.kind = ConstantValueKind.TEXT;
+			result.literalStart = textStart;
+			result.literalLength = (uint)token.length;
+		}
+	}
+	else if (!state.failed)
+		failConstantWithCode(state, SemanticBodyDiagnosticCode.RESOURCE_LIMIT, start,
+			state.cursor - start);
+	if (builder.chars.elements != null)
+		within (state.constants.getOwnerAllocator()) delete builder.chars;
+	return ok ? result : default;
 }
 
 internal uint peekConstantOperator(ConstantExpressionState* state, char[] destination)
