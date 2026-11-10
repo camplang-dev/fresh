@@ -29,8 +29,8 @@ the next cache mutation; eviction discards reconstructible state, and re-query
 must reproduce its canonical semantic and diagnostic bytes.
 
 Direct static references: `camp-core`, `camp-build`, `camp-syntax`,
-`camp-symbols`, `camp-target`, `camp-semantics`, `camp-packages`, and
-`camp-metadata`. Target identity is part of every target-sensitive semantic
+`camp-symbols`, `camp-target`, `camp-semantics`, `camp-expansion`,
+`camp-packages`, and `camp-metadata`. Target identity is part of every target-sensitive semantic
 query input, so a cache entry cannot cross selected target configurations.
 
 The concurrent analysis test remains a Camp `@test`. Race qualification rebuilds

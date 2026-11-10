@@ -26,3 +26,5 @@ Run its focused Camp tests with the pinned bootstrap tool:
 ```sh
 "$CAMP_BOOTSTRAP_TOOL" test camp-target.campbuild
 ```
+
+Direct static references: `camp-core` and `camp-target-waystone`.

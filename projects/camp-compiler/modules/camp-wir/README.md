@@ -5,9 +5,11 @@ Waystone WIR. It retains Camp-owned instruction provenance alongside the
 portable image, can select a host materialization through the narrow target
 boundary, and runs the verified image in Waystone's in-memory interpreter.
 
-The module owns no source binding or CLI surface. Its B7.3 public seam is limited
-to emitting/copying a verified module and creating a persistent execution
-session for `camp-service`; emission records and provenance remain internal.
+The module owns no source binding or CLI surface. Its public seam is
+`emitCampWir` (and `emitCampWirWithAvailability` for conditional programs),
+which return a `CampWirModule` or one `CampWirDiagnostic`, and
+`createCampWirExecution`, which creates the persistent `CampWirExecutionSession`
+that `camp-service` drives. Emission records and provenance stay internal.
 It consumes explicit lowering representations rather than guessing from a
 semantic type ID. The portable scalar table covers `VOID`, `BOOL(1)`, signed
 and unsigned 8/16/32/64-bit integers, native signed/unsigned integers,
@@ -15,6 +17,12 @@ and unsigned 8/16/32/64-bit integers, native signed/unsigned integers,
 Local address and raw-pointer load/store use explicit lowering operands. Target
 layout remains lowering-owned; its completed aggregate and storage descriptors
 select the WIR object type or backing byte array without inventing a Camp name.
+
+Source layout: `camp_wir_emit.camp` translates bodies, globals and native
+imports; `camp_wir_conditions.camp` adds availability-conditioned functions and
+facts; `camp_wir_module.camp` holds the emitted module and its instruction maps;
+`camp_wir_execution.camp` materializes the selected host graph and owns the
+execution session; `camp_wir_types.camp` has the diagnostic and result types.
 
 `CALL_EXTERN` emits a WIR native-import declaration and verified callsite. The
 foreign spelling remains distinct from the Camp name; `@import("name")` is
@@ -31,7 +39,7 @@ execution-session input supplies final-configuration-selected providers, caches
 their bindings, and reports missing library, missing symbol,
 ambiguous unqualified provider, unsupported call, and invocation failures
 separately. `--link`, `--framework`, and AOT import/link configuration remain
-outside this interpreted B7.8 path.
+outside this interpreted path.
 
 ## Core sequences
 
@@ -60,10 +68,27 @@ The implemented representation-driven mapping is deliberately explicit:
 | conditional branch | `BR_ZERO` then `JMP` |
 | scalar / void return | `RET` / `RET_VOID` |
 
-Each direct call receives its own contiguous scratch span. That avoids changing
-the WIR register type of a reused argument slot when calls with different
-representations appear in one function; the bounded 255-register profile turns
-an excessive sequence into an atomic capacity diagnostic.
+The table lists the core sequences. Features the language lowers earlier
+(lambdas, iterators, async state, interface dispatch) arrive here as ordinary
+lowering instructions, calls and storage operations.
+
+## Registers, capacity and failures
+
+A function body may use at most 255 WIR registers at once. The emitter reuses a
+value's register after its last use, shares call scratch spans between calls
+whose argument types match, and, when a body still needs more, spills values to
+typed local objects and reloads them through scratch registers. A call
+carries at most 16 arguments. Hard format limits are 65535 functions per module
+(a direct call names its callee through a callsite descriptor and `ADDR_FUNC`
+carries a 16-bit function number) and a 31-bit stride or allocation size.
+
+Every failure is a `CampWirDiagnostic` and publishes no module. A code names
+the cause: `FUNCTION_CAPACITY_EXCEEDED`, `REGISTER_CAPACITY_EXCEEDED`,
+`CALL_ARGUMENT_LIMIT` and `FORMAT_LIMIT` are limits of the input size;
+`UNSUPPORTED_LOWERING` is reserved for a scalar or native calling convention
+that WIR has no form for; `INVALID_LOWERING` is an internal invariant failure
+that the caller reports as an internal error. `EMISSION_FAILED` covers a failed
+scratch allocation. Tests lower the limits through `CampWirEmissionLimits`.
 
 `int64` and `uint64` are opaque transport representations when the selected
 target lacks `HAS_INT64`; lowering rejects their arithmetic before emission. On
@@ -82,8 +107,8 @@ after the map count equals the emitted instruction count.
 
 ## Module graph
 
-`camp-syntax` → `camp-symbols` → `camp-semantics` → `camp-lowering` →
-`camp-wir` → Waystone WIR. `camp-target` separately owns the selected target
+`camp-syntax` → `camp-symbols` → `camp-semantics` → (`camp-expansion`) →
+`camp-lowering` → `camp-wir` → Waystone WIR. `camp-target` separately owns the selected target
 context; a persistent execution session takes ownership of the resolved target
 when supplied by its owning compilation. The portable verified image remains
 Camp-owned and is passed directly, with selected final facts, to a persistent
@@ -93,6 +118,6 @@ resolution. No C compiler, subprocess,
 WIRS parser, or serialize/re-read loop participates in execution.
 
 Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,
-`camp-semantics`, `camp-lowering`, `camp-target`,
+`camp-semantics`, `camp-expansion`, `camp-lowering`, `camp-target`,
 `wstn-core`, `wstn-bind`, `wstn-emit`, `wstn-materialize`, `wstn-read`,
 `wstn-runtime`, `wstn-target`, `wstn-target-flat64`, and `wstn-verify`.

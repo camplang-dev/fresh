@@ -9,7 +9,8 @@ The declarations are deliberately transparent where callers need their values:
 IDs are `uint` newtypes and source descriptors use normal structs with no
 pointer-width-dependent fields. The generated external view emits
 [CampAllocator] when a later exported signature uses it. Service/workspace
-ownership, source storage, and syntax data arrive in later B5 stages.
+ownership, source storage, and syntax data live in `camp-service`,
+`camp-workspace` and `camp-syntax`.
 
 Run the focused module tests with the pinned bootstrap tool:
 

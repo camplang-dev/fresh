@@ -13,7 +13,7 @@ a deliberately test-only, little-endian structural serializer; it is not a
 product format.
 
 Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,
-`camp-target`, and `camp-semantics`.
+`camp-target`, `camp-semantics`, and `camp-expansion`.
 
 ## Source layout
 
@@ -116,8 +116,9 @@ every listed item, failing through the ordinary bounds contract before any item
 expression runs. Fixed locals zero first and then store the listed items; the
 `{ ? }` marker removes the fill and leaves the bytes unspecified. A zero byte
 count is raised to one so a zero-length allocation still has an address.
-Static, global and static-field fixed arrays cannot yet take a brace list (see
-ticket 51d5).
+Global and static-field fixed arrays take a brace list of constant items as a
+static initializer; string and non-null pointer leaves are not folded yet
+(CHECKLIST 01-2-13).
 
 Target conversion plans are retained on their `CONVERT` instruction. A plan
 marked representation-preserving may be copied by a target bridge; a plan that

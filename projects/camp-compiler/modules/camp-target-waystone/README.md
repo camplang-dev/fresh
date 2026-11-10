@@ -15,3 +15,5 @@ The bridge loads built-ins followed by requested extensions, then freezes the
 catalog. Its test-only fixture registers a compact extension in Camp so
 extension vocabulary tests run through `@test` on every host without a shell
 script or platform-specific fixture binary.
+
+Direct static references: `camp-core`, `wstn-core` and `wstn-target`.

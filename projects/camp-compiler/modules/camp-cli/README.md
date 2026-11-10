@@ -1,6 +1,6 @@
 # Camp CLI
 
-`camp-cli` builds the initial `campc` executable. It is a thin Camp client of
+`camp-cli` builds the `campc` executable. It is a thin Camp client of
 the exported `camp-service` API: it creates a finite `BATCH_LEGACY` service,
 opens a workspace, and projects syntax, compilation, and diagnostic queries.
 
@@ -12,7 +12,7 @@ campc run PROJECT.campbuild
 ```
 
 `build` loads the closed static project graph through the existing build-model
-loader, compiles the initial scalar subset, and writes verified portable WIR by
+loader, compiles the closed project, and writes verified portable WIR by
 first writing a sibling temporary file and then replacing the requested output.
 Compilation or writing failure preserves any previous output and removes the
 temporary file it created. A pre-existing sibling temporary file causes a safe
@@ -22,12 +22,11 @@ restores packages.
 `run` sends the same in-memory project result to the compiler service, selects
 the requested target or host target, creates one persistent in-memory Waystone
 execution session, starts it, and resumes the same session through paused
-events until `int main()` completes. It does not serialize and reread the
-portable artifact, invoke a C compiler, or launch a Waystone process. The first
-supported subset is scalar `int main()` with scalar direct calls, local values,
-arithmetic/comparison, `if`, `while`, and return. Unsupported operations and
-entry signatures produce structured compiler diagnostics before an artifact or
-session is published.
+events until `int main()` or `int main(int)` completes. It does not serialize
+and reread the portable artifact, invoke a C compiler, or launch a Waystone
+process. The whole language the compiler lowers is runnable; a source error, an
+unsupported entry signature or a target that lacks a capability produces
+structured compiler diagnostics before an artifact or session is published.
 
 `Console.writeLine(char[])` is available through the minimal beta
 standard-library slice and writes through the selected ordinary host-native
@@ -144,10 +143,15 @@ printed a fact it could not spell.
 The maintained `camp-cli` behavior suite is Camp `@test` coverage over
 `runCampCliArgs`, where it can directly prove command planning, argument parsing,
 diagnostics, output ownership, atomic writes, host selection, and result mapping.
-One external executable smoke remains necessary to prove the OS boundary that
-`@test` cannot own: delivery of OS argument vectors to exported `main`, process
-exit status, and separate stdout/stderr streams. Its platform-neutral invocation
-is the installed `campc build -o OUTPUT.wir PROJECT.campbuild` followed by
-`campc run PROJECT.campbuild`; compiler maintainers own it. Revisit and remove
+The OS boundary that `@test` cannot own is delivery of OS argument vectors to
+exported `main`, process exit status, and separate stdout/stderr streams.
+`tools/run-cli-parity.sh` checks it against the installed Release `campc`: every
+camp-testsuite output golden (one per group by default, `PER_GROUP=all` for all of
+them) must print the expected log lines and exit status, and five smokes cover
+Hello World through a native import, `--arg`, a trap, `build -o`, and running a
+WIR file. Compiler maintainers own it (see `tools/README.md`). Revisit and remove
 this exception when the Camp test runner can launch an installed executable with
 controlled OS arguments and captured streams without a host script.
+
+`campc run FILE.wir` accepts no `--import` provider, so an image that calls a
+native import traps with an unresolved-import diagnostic; run the project instead.

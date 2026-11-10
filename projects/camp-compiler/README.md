@@ -23,20 +23,21 @@ repeat a dependency's transitive references.
 | Module | Direct references |
 | --- | --- |
 | `camp-core` | — |
-| `camp-syntax` | camp-core |
+| `camp-syntax` | camp-core, ext-json |
 | `camp-build` | camp-core, ext-argparser |
 | `camp-target-waystone` | camp-core, wstn-core, wstn-target |
 | `camp-target` | camp-core, camp-target-waystone |
 | `camp-symbols` | camp-core, camp-syntax |
 | `camp-semantics` | camp-core, camp-syntax, camp-symbols, camp-target |
 | `camp-expansion` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics |
-| `camp-lowering` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics |
-| `camp-wir` | camp-core, camp-syntax, camp-symbols, camp-semantics, camp-lowering, camp-target, wstn-core, wstn-bind, wstn-emit, wstn-materialize, wstn-read, wstn-runtime, wstn-target, wstn-target-flat64, wstn-verify |
+| `camp-lowering` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-expansion |
+| `camp-wir` | camp-core, camp-syntax, camp-symbols, camp-semantics, camp-lowering, camp-target, wstn-core, wstn-bind, wstn-emit, wstn-materialize, wstn-read, wstn-runtime, wstn-target, wstn-target-flat64, wstn-verify, camp-expansion |
 | `camp-metadata` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-expansion, wstn-core, wstn-read, wstn-write, wstn-metadata |
-| `camp-packages` | camp-core, camp-build, camp-metadata, wstn-core |
-| `camp-workspace` | camp-core, camp-build, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-packages, camp-metadata |
-| `camp-service` | camp-core, camp-syntax, camp-build, camp-target, camp-workspace, camp-symbols, camp-semantics, camp-metadata |
+| `camp-packages` | camp-core, camp-build, camp-metadata, wstn-core, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-expansion |
+| `camp-workspace` | camp-core, camp-build, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-packages, camp-metadata, camp-expansion |
+| `camp-service` | camp-core, camp-syntax, camp-build, camp-target, camp-workspace, camp-symbols, camp-semantics, camp-metadata, camp-expansion, camp-lowering, camp-wir |
 | `camp-cli` | camp-core, camp-syntax, camp-build, camp-target, camp-service, ext-argparser, ext-json |
+| `camp-testsuite` (test only) | camp-build, camp-service |
 
 The `camp-core` module provides stable IDs, source spans/locations, shared
 statuses, service profiles, and exported API conventions. `camp-build` parses
@@ -75,20 +76,20 @@ owner-qualified static extensions through source analysis, executable binding,
 lowering, WIR execution, metadata, package lookup, and incremental workspace
 queries. Receiver extensions remain member-shaped only; package reconstruction
 queries them by target type and member name rather than as free declarations.
-`camp-cli` is the initial `campc` executable: a thin client of
-the public service API that projects syntax and diagnostics as text or JSON.
-For a `.campbuild` input it uses the public build-model query to discover the
-input module's transitive static-reference closure and selected Camp sources
-before applying that same syntax projection.
+`camp-cli` is the `campc` executable: a thin client of the public service API
+with `parse`, `analyze`, `build`, `run`, `metadata` and `api compare` commands.
+`build` and `run` compile a closed project to verified portable WIR and execute
+it in the in-memory Waystone interpreter; see its README. `camp-service` owns
+compilation (`compileProject`), the diagnostic catalog and the execution
+session, so the CLI and direct API callers share one path.
 
 During bootstrap, `camp-core` does not promise a stable native ABI. Native
 compatibility coverage is deferred until a public ABI is deliberately
 versioned; module behavior is covered through Camp `@test` suites.
 
-`camp-test-support` is not part of the ordinary dependency graph above: it is
-a real tested project, but its `src/*.camp` files are consumed by direct
-source inclusion under the narrow exception in `beta/AGENTS.md`, never through
-a `--project-reference`. See its own README and
+`camp-testsuite` is a test-only module outside the production graph: it owns the
+numbered language goldens and links `camp-service` as a shared project. See its
+own README and
 [`../../journals/standards/factorytest-golden-testing.md`](../../journals/standards/factorytest-golden-testing.md).
 
 ## Canonical allocator syntax

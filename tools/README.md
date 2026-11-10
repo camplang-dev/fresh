@@ -9,7 +9,8 @@ for automation.
 `build.sh`/`build.ps1`, `test.sh`/`test.ps1`, and
 `validate.sh`/`validate.ps1` provide the repository entry points. The bootstrap
 wrappers require `CAMP_BOOTSTRAP_TOOL`; they never discover or modify alpha
-implicitly. Structure, source, style, seeded-world, and plan validators remain
+implicitly. `validate-public-docs.sh` fails when a public or exported compiler declaration lacks a `///` comment
+(destructors and one-line field accessors are exempt). Structure, source, style, seeded-world, and plan validators remain
 individually callable so failures can be isolated without running a build.
 
 `validate-structure.sh` derives the module graph from `.campbuild` static project
@@ -42,3 +43,12 @@ entry points where the boundary is platform-sensitive:
   CLI, and its interruption tests exercise operating-system process signals.
   Their shell and PowerShell implementations are owned by Waystone and remain
   until the CLI exposes a portable process-test harness.
+- `run-cli-parity.sh` runs every camp-testsuite output golden (`PER_GROUP=all`, about a
+  minute on a laptop), or one per group folder by default, through the installed Release `campc run`
+  executable and compares the program's log lines and exit status with the expected file. It also runs
+  five smokes: Hello World through a native import (stdout and exit status), `--arg`, a trap, `build -o`,
+  and running a native-import WIR file. This is the one place the OS argument vector, exit status and
+  separate stdout/stderr streams of the real executable are checked, which an `@test` cannot launch.
+  Owner: compiler maintainers. Revisit and remove when the Camp test runner can launch an installed
+  executable with captured streams. `CAMPC` overrides the executable. A PowerShell twin is not written
+  yet; Windows runs the script from a POSIX shell.
