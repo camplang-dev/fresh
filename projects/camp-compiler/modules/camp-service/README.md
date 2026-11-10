@@ -145,6 +145,28 @@ The generated-C ABI fixture lives in [tests/c_abi](tests/c_abi/README.md). It
 is the narrow documented exception to the normal Camp `@test` rule because it
 must compile and execute an actual C caller against generated Camp exports.
 
+## Adding a diagnostic code
+
+`src/camp_service_diagnostic_catalog.camp` is the one table that relates a
+`CompilerDiagnosticCode`, its `CompilerDiagnosticMessage`, its stable name and
+its default text. To add a diagnostic reported for a semantic failure:
+
+1. Add the failure to `SemanticBodyDiagnosticCode` or
+   `SemanticSignatureDiagnosticCode`.
+2. Append the code (`SEMANTIC_NAME`) to `CompilerDiagnosticCode` and the
+   message (`NAME`) to `CompilerDiagnosticMessage`.
+3. Add one catalog row: `case SEMANTIC_NAME: return { NAME, "SEMANTIC_NAME", "text" };`.
+4. Map the failure to the code in `compilationBodyDiagnosticCode` or
+   `compilationSignatureDiagnosticCode`. A failure that carries a related
+   location or an argument is reported by an explicit branch instead.
+5. Name the new last value in `diagnosticCatalogIsComplete`
+   (`tests/camp_diagnostics_tests.camp`); the test fails until you do.
+
+Report a catalog code with `appendCatalogDiagnostic`, which takes the message
+from the catalog. A code that shares a message template with other codes
+(syntax, build and resource-limit diagnostics) has message `NONE` or a shared
+message, and its text stays in `compilerDiagnosticMessageText`.
+
 Direct static references: `camp-core`, `camp-syntax`, `camp-build`,
 `camp-target`, `camp-workspace`, `camp-symbols`, `camp-semantics`,
 `camp-expansion`, `camp-metadata`, `camp-lowering`, and `camp-wir`.
