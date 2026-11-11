@@ -1027,29 +1027,29 @@ Tests:
   deterministic target-agnostic package checks, source/API expanded-graph
   equivalence, persistent-session/low-memory tests, and only the targeted three-
   host interpreter/console/FFI smokes whose behavior is host-specific.
-- [ ] Add the execution-matrix row for `T*` over complete expanded substitutions
+- [x] Add the execution-matrix row for `T*` over complete expanded substitutions
   and materialized erased generic results; until it is implemented and observed,
   B7.10 does not claim that result/storage shape.
 
 Completion criteria:
 
-- [ ] The semantics-derived matrix contains no valid executable construct that
+- [x] The semantics-derived matrix contains no valid executable construct that
   returns an unsupported-lowering result; unavailable target capabilities use
   their specified diagnostics instead.
-- [ ] CLI and direct API outputs agree for complete-language build/run fixtures,
+- [x] CLI and direct API outputs agree for complete-language build/run fixtures,
   including arguments, results, traps, cancellation, output, and Hello World.
-- [ ] Identical logical package inputs emit byte-identical portable WIR on the
+- [x] Identical logical package inputs emit byte-identical portable WIR on the
   three producer hosts and contain no selected host facts or materialized role.
-- [ ] Source and compiled-package consumers expose equivalent authored and
+- [x] Source and compiled-package consumers expose equivalent authored and
   Camp-addressable expanded declarations, collisions, diagnostics, metadata,
   lowering identities, and WIR mappings on all three hosts.
-- [ ] Targeted macOS, Windows, and Linux interpreter/console/FFI smokes pass;
+- [x] Targeted macOS, Windows, and Linux interpreter/console/FFI smokes pass;
   generic unaffected upstream suites are not redundantly rerun.
-- [ ] Public APIs have caller-oriented docs, module READMEs are current, and
+- [x] Public APIs have caller-oriented docs, module READMEs are current, and
   examples compile in CI.
-- [ ] The B7 debt register has no gate blocker and records expansion, interpreter,
+- [x] The B7 debt register has no gate blocker and records expansion, interpreter,
   mapping, incremental, CLI startup/build/run, and memory baselines.
-- [ ] A commit with trailer `Beta-Stage: B7.23` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B7.23` is reachable from `HEAD`.
 
 ## Segment gate and hands-on result
 

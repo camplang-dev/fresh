@@ -271,9 +271,9 @@ Completed stages retain their historical estimate columns:
 | [x] | B7.20 | Recognize the Camp logging intrinsic family | 4 | 8 | 3 | 9 |
 | [x] | B7.21 | Lower logging intrinsics to explicit WIR with no import/callsite artifacts | 4 | 8 | 3 | 9 |
 | [x] | B7.22 | Expose `ExecutionLogSink` capture through `camp-service` and `campc` | 5 | 8 | 5 | 8 |
-| [ ] | B7.23 | Close the complete-language execution and portable-WIR gate | 3 | 8 | 9 | 10 |
+| [x] | B7.23 | Close the complete-language execution and portable-WIR gate | 3 | 8 | 9 | 10 |
 
-- [ ] **B7 segment gate complete**
+- [x] **B7 segment gate complete**
 
 ### B8 — Camp testing and cross-platform standard library
 
