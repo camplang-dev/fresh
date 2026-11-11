@@ -497,6 +497,10 @@ facts, for example:
 -d WIN64="OS_WINDOWS && (ARCH_X64 || ARCH_ARM64)"
 ```
 
+In the synchronized standard library these declarations live in beta's own
+build file, which the shared build file includes optionally. The bootstrap
+compiler supplies the same flag names through its target definitions.
+
 These formulas assert what that stdlib version implements, not individual OS
 facilities. They are narrowed when an ABI supplies only part of a public
 facility. There is no derived `SYSINT_POSIX`; a new extension `SYSABI_*` does not
@@ -2019,9 +2023,11 @@ library of the old C, or ordinary dependency on the Waystone C99 producer. Old
 C may temporarily serve as bootstrap implementation, behavioral oracle, or
 migration reference only.
 
-The beta copy is ported incrementally from authoritative alpha and may omit or
-comment unsupported declarations while beta develops, but beta builds reference
-beta only. The exported compiler API re-exports only standard-library types it
+The rewrite is made once, in alpha's authoritative copy, as source that both
+compilers compile. Beta's copy of that shared source is kept byte-identical by
+synchronization, and beta builds reference beta only. Alpha may keep C helpers
+that only it uses, such as its atomic helpers and support for targets beta does
+not have; they are outside the shared source and beta never needs them. The exported compiler API re-exports only standard-library types it
 uses, especially `Std::Allocator as CampAllocator`; it does not export a
 concrete heap allocator merely to manufacture a default.
 
@@ -2046,8 +2052,9 @@ selection resolves it once, and inactive imports/layouts are never bound.
 
 Version 1 carries forward native environments already supported by the
 prototype. It does not initially promise fixed minimum OS/libc/SDK versions,
-header digests, or pinned sysroots. Generated probes record the concrete test
-environment and harden declarations over time. A discovered material difference
+header digests, or pinned sysroots. Layout checks against real headers and the
+shared `@test` suite record the concrete test environment and harden
+declarations over time. A discovered material difference
 receives the smallest real target variant/fact before support is claimed.
 
 Private foreign declarations preserve original header spellings and visual C
@@ -2268,6 +2275,10 @@ atomic declarations separate. Exact filenames follow the final single-module
 `std-lib/src` organization. Raw foreign declarations remain `namespace global`;
 public wrappers remain `Std`.
 
+Steps 1–8 are carried out in alpha's copy of the library and reach beta by
+synchronization. Beta implements the compiler side of step 6 and owns steps 9
+and 10.
+
 Migration order is:
 
 1. keep alpha C working as an explicit bootstrap/behavior oracle;
@@ -2279,7 +2290,7 @@ Migration order is:
 5. port UTF with attribution;
 6. implement/freeze the two intrinsic identities and Waystone atomic operations,
    migrate declarations, remove `std_atomic_pal.c`;
-7. transcribe and probe Windows, glibc, musl, Darwin, and WASI private bindings;
+7. transcribe and check Windows, glibc, musl, Darwin, and WASI private bindings;
 8. port I/O/time algorithms and native error translation without exposing native
    types publicly;
 9. run active-signature/layout, behavioral, and interpreter/AOT comparisons on
@@ -2306,10 +2317,10 @@ Standard-library completion criteria:
 - [ ] **STDC.5** Private binding source covers Windows, glibc, musl, Darwin, and
   selected WASI using original header names and no redundant symbols.
 - [ ] **STDC.6** Windows, Linux, and macOS native runs/CI verify their applicable
-  private bindings with generated alias/constant/layout/offset/signature/spec/
-  qualifier/symbol probes and record host, SDK/libc, compiler, and sysroot;
-  additional claimed targets retain equivalent evidence at their declared test
-  level.
+  private bindings: record sizes, field offsets, and constants are checked
+  against the real headers, and the shared `@test` suite passes under both
+  compilers, with host, SDK/libc, and compiler recorded; additional claimed
+  targets retain equivalent evidence at their declared test level.
 - [ ] **STDC.7** Fixtures prove file requirements, conditional aliases,
   constants/symbols, member requirements, and unguarded-member diagnostics.
 - [ ] **STDC.8** Portable stdlib WIR retains every guarded ABI alternative while

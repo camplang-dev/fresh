@@ -1,307 +1,414 @@
-# B8. Camp Testing and Cross-Platform Standard Library
+# B8. Camp Testing and the Shared Standard Library
 
 Status: implementation segment 8 of 11  
-Depends on: B7  
+Depends on: B7 and the prepared bootstrap release (see Entry requirements)  
 Canonical references: program Sections 5–9 and 12; compiler Sections 12, 16–18,
 and 20; Waystone Sections 8–10
 
 ## Segment outcome
 
-Ship `campc test` early as the migration/qualification tool, then complete the
-supported beta standard library as a C-free Camp implementation whose maintained
-`@test` suite passes through the beta compiler on Windows, macOS, and Linux.
-Rewrite UTF, implement header-faithful private SYSABI bindings and ordinary
-Waystone FFI for I/O/time, and replace the atomic PAL with the two reserved
-intrinsic families. Sponsored Ext package completion moves to B9.
+The beta compiler compiles the same standard-library source that the bootstrap
+compiler compiles, and beta `campc test` passes the library's complete `@test`
+suite on Windows, macOS, and Linux. Beta gains the bootstrap's whole test
+surface, the two reserved atomic intrinsic families, native providers for the
+library's private bindings, and the implicit `std` reference. Beta needs no C
+input and no C compiler to build, run, or test with the library. Sponsored Ext
+package completion belongs to B9.
+
+Unless a statement names the bootstrap, every requirement in this segment
+describes the beta compiler.
+
+## How the standard library reaches beta
+
+The C-free rewrite of the standard library is done in the bootstrap's
+repository, before this segment starts. Beta does not rewrite it.
+
+- Each repository keeps its own copy. The **shared set** is the library's Camp
+  sources, its Camp tests, and its main build file. The shared set is
+  byte-identical in both repositories.
+- The bootstrap's copy is authoritative. Beta's copy changes only by
+  synchronization from a bootstrap installation.
+- The shared build file ends with two optional includes,
+  `@?std-bootstrap.campbuild` and `@?std-beta.campbuild`. Beta holds only the
+  second. It carries what only beta needs: the `STD_FILE` and `STD_TIMER`
+  formulas, the bootstrap shim flag declared false, and `--import` mappings.
+- The bootstrap may keep C helpers of its own. They are never synchronized and
+  beta never needs them.
+- A standard-library change that beta needs is made in the bootstrap's copy
+  first and arrives in beta by synchronization. The beta implementer may
+  develop and prove such a change in a working tree, but does not commit it to
+  a synchronized file.
 
 ## Entry requirements
 
-- B7 lowers and interprets every executable Camp construct, emits verified
-  target-agnostic WIR, and supplies the small surviving string/console slice used
-  by the first real program.
-- B3 supplies the target/SYSABI fact model and B4 supplies verified runtime/FFI
-  facilities.
+- B7 is closed. Its language coverage is good enough to start this segment; it
+  is not claimed to be perfect. Expect small language defects and differences
+  between the two compilers to surface while the library is compiled and
+  tested. Handle each through the normal defect process: beta defects through
+  tickets and goldens, bootstrap defects through the bootstrap's bug protocol.
+  Do not bend shared source around one compiler's defect without a record.
+- A bootstrap Release build that carries the prepared standard library is
+  available: canonical configuration names, `@import` acceptance, the reserved
+  atomic identities, the shared and bootstrap-only build split, and the C-free
+  Camp implementation of UTF, console, file, path, environment, and time code.
+  B8.1 records its version as the minimum bootstrap version.
+- B3 supplies the target and SYSABI fact model, B4 the verified runtime and FFI
+  facilities, and B7.8 interpreted `--import`.
 
 ## Segment invariants
 
+- Beta stays portable. No tracked file names a path to a bootstrap checkout,
+  release, or machine. Tools find the bootstrap only through
+  `CAMP_BOOTSTRAP_TOOL` or an explicit argument. Beta builds from a bootstrap
+  Release installation alone; bootstrap compiler sources are never required.
+- Synchronized files are not edited by hand. Repository validation detects a
+  synchronized file that no longer matches its recorded content.
+- The bootstrap never compiles beta's copy of the library. The beta compiler
+  itself is built against the bootstrap's bundled library, as before.
 - Every maintained behavioral test is a Camp `@test` in its owning module. A
-  non-`@test` external boundary retains the explicit justification required by
+  non-`@test` external boundary keeps the written justification required by
   `beta/AGENTS.md`.
-- Private native declarations preserve header names in `namespace global`, use
-  `requires`/`configured`, and never leak into public stdlib metadata.
-- The B7 Hello World slice evolves into the final stdlib; no parallel compiler-
-  owned runtime/console abstraction is introduced.
-- Generic work runs on the implementation host; B8.11 owns the required
-  Windows/macOS/Linux stdlib/SYSABI gate.
+- Private native declarations never appear in public standard-library metadata.
+- No compiler-owned runtime or console abstraction is introduced. Hello World
+  runs on the library's real `Console`.
+- Generic work runs on the implementation host. B8.9 owns the required
+  Windows, macOS, and Linux qualification.
 
-## B8.1 — Migration inventory and supported surface lock
+## B8.1 — Adopt the prepared bootstrap release and re-baseline beta
 
 Work:
 
-- Reconcile every beta stdlib file/API/test with alpha provenance and classify
-  implemented, partial, omitted, and replacement work. Inventory the UTF-8,
-  UTF-16, atomic, I/O, and time C helpers and callers.
-- Freeze the v1 supported API/test surface and direct source project graph.
+- Build every beta module with the prepared bootstrap Release `campc` and run
+  the complete maintained beta suite on the implementation host: module `@test`
+  suites, every golden group, CLI parity, and repository validation.
+- Repair any beta source or test that the new bootstrap or its library breaks.
+- Record the bootstrap version as the minimum for this segment.
+- Audit tracked beta files for paths into a bootstrap checkout and list each
+  one for removal in B8.2.
 
 Tests:
 
-- Validate provenance, public API inventory, C-input references, dependency
-  graph, test ownership, and the B7 surviving console/string slice.
+- The complete maintained beta suite on the implementation host, with verbose
+  output captured on the first full run.
 
 Completion criteria:
 
-- [ ] Every source unit and public declaration has one beta disposition with
-  provenance/reason and every maintained test has one owning module.
-- [ ] All five C helper/PAL areas have complete caller/test inventories and one
-  replacement stage B8.3–B8.8.
-- [ ] The supported API and direct source graph are explicit with no accidental
-  package-transition or outside-beta inputs.
+- [ ] Every beta module builds with the prepared bootstrap Release `campc`, and
+  the minimum bootstrap version is recorded in tracked documentation.
+- [ ] The complete maintained beta suite passes on the implementation host with
+  totals no lower than the B7 gate, and every changed total is explained.
+- [ ] The build and suite ran with no bootstrap source checkout in use: only
+  the Release installation named by `CAMP_BOOTSTRAP_TOOL`.
+- [ ] Every tracked reference to a bootstrap checkout path is listed with its
+  owning B8.2 action.
 - [ ] A commit with trailer `Beta-Stage: B8.1` is reachable from `HEAD`.
 
-## B8.2 — Camp test discovery and execution
+## B8.2 — Standard-library synchronization and beta build file
 
 Work:
 
-- Discover Camp `@test` declarations per project/module, build test WIR, execute
-  cases in persistent sessions, isolate/report outcomes, and support listing,
-  filtering, deterministic parallelism, cancellation, timeout/resources, skip,
-  fixtures, memory accounting, and no-change execution reuse.
+- Add a synchronization tool with paired shell and PowerShell entry points. It
+  takes the source location as an argument and otherwise derives it from the
+  installation that contains `CAMP_BOOTSTRAP_TOOL`. It has an update mode and a
+  check-only mode, maps the main build file's name, and never copies
+  bootstrap-only files.
+- Record a tracked stamp holding the bootstrap version and a content hash per
+  synchronized file. The stamp contains no path outside beta.
+- Run the first synchronization. Remove the retained C sources and headers from
+  beta's copy.
+- Add `std-beta.campbuild` with the formula flags, the shim flag declared
+  false, and placeholders for the `--import` mappings B8.5 completes.
+- Retire the standard-library half of the old provenance tooling and ledger,
+  including its fixed sibling-checkout path, and correct the library README.
 
 Tests:
 
-- Cover pass/assertion/checked failure/trap/skip/timeout/cancel/leak, ordering,
-  filters, one/many workers, repeated sessions, and multi-module ownership.
+- Tool fixtures cover update, check, a missing source, a hand-edited
+  synchronized file, an added and a removed source file, and the excluded
+  bootstrap-only files.
+- Repository validation, including the test-module guard, passes on the
+  synchronized copy.
 
 Completion criteria:
 
-- [ ] Discovery finds exactly the committed tests and attributes each to its
-  owning Camp project/module.
-- [ ] Every outcome class has a distinct stable result; skip metadata and per-
-  test memory agree with exact fixtures.
-- [ ] One/many-worker summaries are identically ordered and no state leaks
-  between cases unless explicitly shared.
-- [ ] Repeated unchanged tests reuse validated compilation/session artifacts;
-  changed inputs rebuild only their affected closure.
-- [ ] `campc test` and direct service APIs agree on selection/results/output/
-  cancellation, and no synthetic cross-project test layer is created.
+- [ ] After synchronization the shared set is byte-identical to the source
+  installation's, and check mode reports a difference in either direction.
+- [ ] Repository validation fails when a synchronized file differs from its
+  stamp, without needing a bootstrap installation.
+- [ ] No tracked beta file contains a path to a bootstrap checkout or release,
+  and the seeded-world validation still passes.
+- [ ] Beta's copy contains no C source or header, and beta's build file is the
+  only library build input that exists in beta alone.
 - [ ] A commit with trailer `Beta-Stage: B8.2` is reachable from `HEAD`.
 
-## B8.3 — UTF-8 implementation in Camp
+## B8.3 — Reserved atomic intrinsics
 
 Work:
 
-- Replace `std_utf8.c` with idiomatic allocation-conscious Camp while preserving
-  public behavior, invalid-sequence policy, streaming, ABI, and attribution.
+- After binding, recognize only declarations that carry the exact identities
+  `__intrinsic_atomic_exchange` and `__intrinsic_atomic_compare_exchange`.
+  Validate the shape, infer operand width and kind from the bound signature,
+  and emit Waystone `ATOMIC.XCHG` or `ATOMIC.CMPXCHG`.
+- Support exactly the approved `nint`, `nuint`, and pointer overloads under
+  `requires (HAS_ATOMIC)`.
 
 Tests:
 
-- Port valid/overlong/truncated/surrogate/boundary/streaming/property/fuzz and
-  large-input allocation fixtures to maintained `@test` tests.
+- Goldens and lowering tests cover exact, misspelled, and invalid shapes,
+  capability off and on, opcode and import inspection, operand kinds, and
+  executed exchange and compare-exchange behavior.
 
 Completion criteria:
 
-- [ ] Every approved behavior vector has the exact Camp result and diagnostics.
-- [ ] Normal stdlib builds contain no compile/link/reference to `std_utf8.c` and
-  required attribution remains.
-- [ ] Public API/ABI matches the approved baseline except reviewed corrections;
-  large streaming conversion stays within its allocation bound.
+- [ ] The six approved overloads emit exact atomic opcodes and no native import,
+  external symbol, or call.
+- [ ] A reserved identity with an invalid shape is a diagnostic before WIR
+  publication and never falls back to an ordinary extern.
+- [ ] With `HAS_ATOMIC` off, guarded declarations remain in metadata and only an
+  active unsupported use is rejected.
 - [ ] A commit with trailer `Beta-Stage: B8.3` is reachable from `HEAD`.
 
-## B8.4 — UTF-16 implementation in Camp
+## B8.4 — Compile the shared standard library to portable WIR
 
 Work:
 
-- Replace `std_utf16.c` in Camp, including endian/surrogate/stream behavior and
-  UTF-8 interoperability, preserving ABI and attribution.
+- Make `campc build` compile the synchronized library, unchanged, to verified
+  portable WIR. This exercises formula flags, file, block, and member
+  requirements, conditional aliases and constants, header-faithful private
+  records and externs, and every generic, lifetime, and lowering construct the
+  library uses.
+- Fix each beta defect this exposes, with a golden where the behavior is
+  source-visible.
 
 Tests:
 
-- Port valid/invalid/boundary/endian/stream/property/fuzz, round-trip, and large-
-  conversion cases.
+- Build the library and inspect its metadata and WIR. Add focused goldens or
+  module tests for each construct that first failed.
 
 Completion criteria:
 
-- [ ] Approved UTF-16 vectors and UTF-8↔UTF-16 valid-corpus round trips pass
-  exactly on applicable hosts.
-- [ ] Normal builds contain no reference to `std_utf16.c` and attribution remains.
-- [ ] Malformed-input status/diagnostics and large-stream allocation behavior
-  match the documented contract.
+- [ ] The synchronized library builds to verified portable WIR with no source
+  change and no diagnostic.
+- [ ] Portable WIR retains every guarded ABI alternative, and identical inputs
+  produce byte-identical output across repeated builds.
+- [ ] No private native alias, record, handle, constant, or extern appears in
+  the library's exported API or ABI metadata.
+- [ ] `STD_FILE` and `STD_TIMER` come only from their explicit formulas; an
+  unrelated fact cannot enable them, and an unknown fact is rejected.
+- [ ] Every beta defect found has a ticket, a fix, and its golden or test; every
+  bootstrap or library defect found is recorded for the bootstrap.
 - [ ] A commit with trailer `Beta-Stage: B8.4` is reachable from `HEAD`.
 
-## B8.5 — Native binding vocabulary and SYSABI guards
+## B8.5 — Native providers, implicit `std`, and the real console
 
 Work:
 
-- Create feature-organized private native-binding files in `namespace global`
-  preserving header spellings, with file/member `requires`, configured aliases/
-  constants, and the smallest truthful SYSABI/architecture fact distinctions.
+- Complete the `--import` mappings in `std-beta.campbuild` so every active
+  private extern binds to exactly one provider on each primary host.
+- Reference `std` implicitly unless `--nostdlib` is given, with the implicit
+  root import of `Std`. Locate the library from the compiler's installation
+  root or a documented override; repository tools supply the override for
+  in-tree use. The library is compiled from source; a compiled-WIR form is B9
+  work.
+- Run Hello World on the library's real `Console`, and retire test-only console
+  stand-ins that it replaces.
 
 Tests:
 
-- Generate authoritative host probes for aliases, constants, layouts, offsets,
-  signatures, qualifiers, redirects, and symbols, recording host/SDK/libc/
-  compiler/sysroot without leaking machine details into tracked fixtures.
+- Cover provider selection, a missing and an ambiguous provider, inactive
+  imports that need not exist, `--nostdlib`, an explicit `Std` import replacing
+  the implicit one, and console output through `campc run`.
 
 Completion criteria:
 
-- [ ] Windows, Darwin, glibc, musl, and selected WASI declarations match every
-  claimed target oracle and unknown SYSABI use is rejected.
-- [ ] Shared conditional records and separate incompatible records follow the
-  canonical structural rules without redundant aliases/symbols.
-- [ ] No native type, handle, constant, record, or extern appears in public
-  stdlib API/ABI metadata.
+- [ ] On each primary host every reachable private extern resolves to one
+  selected provider through ordinary Waystone FFI, and inactive target imports
+  are never resolved.
+- [ ] A program with no library reference and no `--nostdlib` uses `Std`
+  declarations; `--nostdlib` removes them; both match the documented rules.
+- [ ] `Console.writeLine("HELLO WORLD")` prints exactly that line plus the
+  platform newline through `campc run`, using the synchronized library.
+- [ ] The library location rule is documented and no tracked file fixes a
+  machine path.
 - [ ] A commit with trailer `Beta-Stage: B8.5` is reachable from `HEAD`.
 
-## B8.6 — Console, file, directory, path, and environment services
+## B8.6 — Camp test discovery and execution
 
 Work:
 
-- Reimplement `std_io_pal.c` behavior in Camp through selected Windows/Darwin/
-  glibc/musl/WASI bindings. Cover console, files/directories, environment,
-  current/executable paths, recursive/copy operations, buffering, partial loops,
-  native error translation, ownership, and availability flags.
+- Add the `camp-test` module and the `campc test` command. Discover `@test`
+  and `@testonly` declarations with `TEST_MODULE` participation, build test
+  WIR, and run each selected test in the interpreter with isolated state.
+- Supply the runner arguments the bootstrap supplies: the tracking allocator
+  for a `within` allocator slot, with its fill pattern, leak detection, and
+  invalid-operation detection, and the `thrown Assertion*` slot.
+- Report pass, assertion failure, checked failure, trap, memory leak, memory
+  error, and skip as distinct stable results, with the command exit rule.
+- Support in-module test runs and external test projects over source project
+  references. Compiled-WIR dependencies in tests are B9 work.
 
 Tests:
 
-- Run behavioral/error/partial-I/O/path/Unicode/permission/race/large-stream and
-  binding-oracle tests on supported hosts.
+- Runner fixtures cover every result class, ordering, state isolation,
+  repeated runs, production code that must not see test-only declarations, and
+  agreement between `campc test` and the service API.
 
 Completion criteria:
 
-- [ ] Supported operations match documented stdlib behavior and native error
-  translation on Windows, macOS, Linux, and truthfully scoped WASI targets.
-- [ ] `STD_FILE` and related flags are enabled only by explicit completed SYSABI
-  formulas; adding an unrelated extension cannot enable them.
-- [ ] Normal builds have no `std_io_pal.c` input and interpreter calls resolve
-  only selected ordinary externs with correct ownership/partial-loop behavior.
-- [ ] The B7 Hello World uses this final console implementation unchanged in
-  architecture and passes on the three primary hosts.
+- [ ] Discovery finds exactly the committed tests, attributes each to its
+  owning project, and gives each the bootstrap's manifest identity.
+- [ ] Every result class has a distinct stable result, and the command exits
+  zero only when every selected test passed or was skipped.
+- [ ] The tracking allocator reports leaks and invalid operations as the
+  bootstrap does, and fresh tracked storage carries the nonzero fill.
+- [ ] No state leaks between tests, and `campc test` and the service API agree
+  on selection, results, and output.
 - [ ] A commit with trailer `Beta-Stage: B8.6` is reachable from `HEAD`.
 
-## B8.7 — Time services
+## B8.7 — Complete `campc test` parity, including factory tests
 
 Work:
 
-- Reimplement `std_time_pal.c` in Camp using selected clocks/time structures,
-  UTC/local conversion, timezone offsets, errors, precision/range, and the same
-  private binding discipline.
+- Implement the rest of the bootstrap's test surface: `@factorytest` child
+  results and `@testname`, `--filter` with wildcards and child filters,
+  `--list`, `--ignore-leaks`, `--test-result-format`, `--test-output-dir`, the
+  test manifest, JSON results, and the text summary line.
+- Reuse a validated compilation when inputs are unchanged, where the compiler
+  service already provides it. Reuse must not change any result.
+- Coverage (`campc cover`) is B10 work and is excluded.
 
 Tests:
 
-- Cover monotonicity, duration, UTC/local boundaries, DST/timezone, pre/post-
-  epoch, invalid ranges, precision, and host-oracle comparisons.
+- Run shared fixture projects through beta and through the bootstrap named by
+  `CAMP_BOOTSTRAP_TOOL`, and compare selection, result classes, names, child
+  results, JSON, and exit status. The library has no factory tests, so the
+  fixtures supply them.
 
 Completion criteria:
 
-- [ ] Supported monotonic/UTC/local/timezone operations match documented
-  behavior and oracle results on every claimed SYSABI.
-- [ ] `STD_TIMER` is enabled only by completed explicit formulas and unavailable
-  operations fail truthfully.
-- [ ] Normal builds contain no `std_time_pal.c`; private types remain absent from
-  public metadata and portable WIR retains all guarded alternatives.
+- [ ] Every documented `campc test` option and attribute of the bootstrap is
+  implemented, or has an approved omission recorded here. Coverage is the one
+  planned exclusion.
+- [ ] On the parity fixtures beta and the bootstrap agree on selected tests,
+  result class per test and child, and command exit status.
+- [ ] Manifest and JSON results carry the same identities and fields a
+  bootstrap consumer reads, with every intended difference documented.
 - [ ] A commit with trailer `Beta-Stage: B8.7` is reachable from `HEAD`.
 
-## B8.8 — Reserved atomic intrinsics and stdlib atomics
+## B8.8 — Standard-library suite on the implementation host
 
 Work:
 
-- Recognize only exact reserved `__intrinsic_atomic_exchange` and
-  `__intrinsic_atomic_compare_exchange` declarations after binding; infer type
-  from the signature and emit Waystone `ATOMIC.XCHG`/`ATOMIC.CMPXCHG`.
-- Supply exactly the approved `nint`, `nuint`, and pointer overloads under
-  `requires(HAS_ATOMIC)` and remove the C atomic PAL from normal builds.
+- Run the complete synchronized library suite through beta `campc test` on the
+  implementation host and fix what fails.
+- Route each failure to its owner: a beta defect is fixed here; a library or
+  bootstrap defect is fixed in the bootstrap and resynchronized.
 
 Tests:
 
-- Cover exact/misspelled/invalid shapes, capability off/on, opcode/import
-  inspection, widths/types, behavior, and contention on supported hosts.
+- The complete library suite under beta, and the same suite under the
+  bootstrap on the same host for comparison.
 
 Completion criteria:
 
-- [ ] Six approved overloads emit exact atomic opcodes and no native imports;
-  invalid reserved shapes fail before WIR publication.
-- [ ] Capability-off metadata retains guarded declarations and rejects only
-  active unsupported use.
-- [ ] Contention and compare-exchange behavior passes on every primary host with
-  `HAS_ATOMIC`, and `std_atomic_pal.c` is absent from normal inputs.
+- [ ] Beta `campc test` passes the complete synchronized library suite on the
+  implementation host with the same selected-test and pass totals as the
+  bootstrap on that host.
+- [ ] Every test skipped or unavailable under beta has a stated reason that
+  also holds under the bootstrap, or an approved difference.
+- [ ] Building, running, and testing the library through beta invoke no C
+  compiler and no Waystone C99 frontend.
+- [ ] The synchronized copy matches the bootstrap installation used for the
+  comparison.
 - [ ] A commit with trailer `Beta-Stage: B8.8` is reachable from `HEAD`.
 
-## B8.9 — Remaining standard-library surface and documentation
+## B8.9 — Windows, Linux, and macOS qualification
 
 Work:
 
-- Complete every approved remaining stdlib module and convenience flag, preserve
-  API/ABI behavior or document reviewed corrections, organize by feature with
-  narrow visibility, and add caller-oriented docs and maintained tests.
+- Qualify the library and the test runner on Windows, Linux with glibc, and
+  macOS: providers, private bindings, native error translation, console, files,
+  paths, environment, time, and atomics.
 
 Tests:
 
-- Run module-owned unit/property/integration tests plus public API/ABI inventory,
-  allocator/lifetime, configuration, docs, and representative application cases.
+- On each host: the complete library suite under beta and under the bootstrap,
+  the runner parity fixtures, Hello World, and a no-C environment check. Run
+  Windows first, then Linux, then macOS.
 
 Completion criteria:
 
-- [ ] Every approved stdlib declaration is implemented/documented/tested or has
-  an explicit approved omission; no partial/commented placeholder remains.
-- [ ] File-private/internal/public/export visibility and allocator/lifetime rules
-  pass the repository audits.
-- [ ] Public API/ABI and configuration availability match the approved surface;
-  every intentional correction is documented with a regression.
+- [ ] On each of the three hosts beta passes the complete library suite with
+  the bootstrap's totals for that host and no unexplained difference.
+- [ ] Portable library WIR built on each host is byte-identical, and each host
+  materializes and runs only its selected alternatives.
+- [ ] On each host, library build, run, and test succeed in an environment with
+  no C compiler available.
+- [ ] Runner parity fixtures pass on all three hosts.
 - [ ] A commit with trailer `Beta-Stage: B8.9` is reachable from `HEAD`.
 
-## B8.10 — Beta-runner stdlib suite and C-input removal
+## B8.10 — musl and WASI target levels
+
+Entry: the bootstrap provides a musl target and the shared library carries musl
+bindings. The stage may not start before B8.9 passes.
 
 Work:
 
-- Run the complete maintained stdlib suite through beta `campc test`, close test
-  ownership/gaps, remove every normal beta C input/reference, and verify ordinary
-  build/run/test requires no installed C compiler or Waystone C99 frontend.
+- musl: bind the musl alternative, materialize the library for the musl target,
+  build the beta compiler for musl with the bootstrap's musl target, and run
+  the library suite through beta on a musl lane.
+- WASI: bind the WASI alternative and materialize the library for the WASI
+  target. Executing WASI artifacts belongs to B10.12.
 
 Tests:
 
-- Execute complete stdlib tests, graph/input scans, no-C environment builds,
-  portable WIR verification/materialization, and source/API surface comparisons.
+- Target-selection and materialization checks for both targets from a primary
+  host, and the complete library suite on the musl lane.
 
 Completion criteria:
 
-- [ ] Beta `campc test` passes the complete maintained stdlib suite with exact
-  totals and no external test substitute lacking approved justification.
-- [ ] Normal stdlib/compiler build/use graphs contain no `.c` input and succeed
-  without a C compiler or Waystone C99 frontend.
-- [ ] Portable stdlib WIR verifies, retains every supported guarded alternative,
-  and materializes/runs selected host behavior correctly.
+- [ ] The musl alternative binds, verifies, and materializes, and the complete
+  library suite passes through beta on the musl lane with the bootstrap's
+  totals for that lane.
+- [ ] The WASI alternative binds, verifies, and materializes with only its own
+  imports, and its execution qualification is recorded in B0 against B10.12.
+- [ ] Neither target is described as supported beyond the level proven here.
 - [ ] A commit with trailer `Beta-Stage: B8.10` is reachable from `HEAD`.
 
-## B8.11 — Three-platform stdlib/test gate and refactoring review
+## B8.11 — Segment gate and refactoring review
 
 Work:
 
-- Close Windows/macOS/Linux stdlib behavior and native ABI qualification,
-  `campc test` parity, resource/performance baselines, public docs, READMEs,
-  provenance, and debt/refactoring review.
+- Close test-runner and library documentation, module READMEs, the
+  synchronization and provenance records, and the debt and refactoring review.
+- Record measured baselines for library build, the library suite, and test
+  runner memory.
 
 Tests:
 
-- Run B8 and affected downstream suites on all three hosts plus declared
-  SYSABI/architecture probes and only the additional target lanes required by
-  the support matrix.
+- The complete maintained beta suite and the complete library suite on Windows,
+  Linux, and macOS, plus the musl lane.
 
 Completion criteria:
 
-- [ ] Complete stdlib/test results pass on Windows, macOS, and Linux with exact
-  applicable binding-oracle and behavior records.
-- [ ] Source and portable-WIR stdlib consumers expose equivalent API/docs/
-  conditions and run selected behavior without recompilation.
-- [ ] Public docs, module READMEs, attribution/provenance, API inventory, and no-C
-  scans are current and complete.
-- [ ] The B8 debt register has no gate blocker and records measured stdlib build,
-  test, streaming, and memory baselines.
+- [ ] The complete maintained beta suite and the complete library suite pass on
+  Windows, macOS, and Linux.
+- [ ] Every public library API has a caller-accessible doc comment; each gap
+  found is recorded for the bootstrap's copy.
+- [ ] Public docs, module READMEs, the synchronization stamp, and no-C scans are
+  current, and the old alpha-port wording for the library is gone.
+- [ ] The B8 debt register has no gate blocker and records library build, test,
+  and memory baselines.
+- [ ] musl is qualified under B8.10, or the owner has recorded an explicit
+  waiver naming the segment that will qualify it.
 - [ ] A commit with trailer `Beta-Stage: B8.11` is reachable from `HEAD`.
 
 ## Segment gate and hands-on result
 
-B9 may start only after every B8 criterion and its B0 box are checked. A beta-
-built program uses the completed stdlib for UTF, console, files, paths,
-environment, time, and atomics as available; `campc test` runs the stdlib's own
-suite through persistent interpreted WIR sessions on Windows, macOS, and Linux;
-and normal beta operation has no C input or C compiler requirement.
+B9 may start only after every B8 criterion and its B0 box are checked. A
+beta-built program uses the standard library implicitly for UTF, console,
+files, paths, environment, time, and atomics as available. `campc test` runs
+the library's own suite through interpreted WIR on Windows, macOS, and Linux
+and agrees with the bootstrap's results. Beta's copy of the library is the
+bootstrap's shared source, synchronized by a portable tool, and normal beta
+operation has no C input and no C compiler requirement.

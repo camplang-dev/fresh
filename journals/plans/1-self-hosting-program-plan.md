@@ -524,14 +524,17 @@ Shared engineering completion criteria:
    Exact reconstruction is best effort and does not block migration; original
    repositories and tags may remain the record of pre-migration releases.
 3. The authoritative standard library and compiler-sponsored package sources
-   initially remain in alpha. Beta copies move over incrementally as compiler
-   support arrives. Files or declarations may be temporarily omitted or
-   commented to obtain a coherent beta world.
+   initially remain in alpha. The standard library's C-free rewrite is done
+   there, in source that both compilers can compile. Beta's copy of that shared
+   source is kept byte-identical by a synchronization tool whose source
+   location is a parameter. Sponsored package copies move over incrementally
+   as compiler support arrives.
 4. Beta is nevertheless closed: it references beta stdlib, beta Ext, beta
    Waystone, and beta compiler modules only. Alpha source is never referenced to
    fill a gap. Alpha `campc` is an external toolchain input.
-5. Provenance records the alpha revision from which each staged port derives.
-   This is one-way migration, not bidirectional mirroring.
+5. Provenance records the alpha version from which each synchronized or
+   ported file derives. Changes flow one way, from alpha to beta, until the
+   authority flip; a change beta needs is made in alpha first.
 6. Authority flips only after the final bootstrap and compatibility gates pass.
    Beta then becomes authoritative and alpha becomes the documented legacy
    bootstrap/recovery line.
@@ -695,7 +698,7 @@ Completion criteria:
 | Target logic leaks into Camp | Duplicated truth and divergent output | Dependency review rejects compiler target tables/layout code; all concrete target tests live in Waystone |
 | Extension aggregation is nondeterministic or too large | Different semantics by load order or unusable legacy memory | Canonical IDs/order, explicit overlap witnesses, interned strings/predicate DAGs, sparse assignments, backend-on-selection, and constrained synthetic-catalog tests |
 | System-ABI fact silently overclaims portability | Wrong constants/layouts/imports on an untested libc/SDK | Facts select only implemented declaration families; stdlib flags enumerate supported facts explicitly; environment/toolchain is recorded and newly discovered ABI differences receive a tested variant/fact |
-| Replacing stdlib C changes native behavior | File/time/UTF/atomic regressions or bootstrap dependency | Inventory alpha C and headers, preserve header spellings privately, generated ABI probes, differential behavior tests, interpreter/AOT parity, and removal of C only after the corresponding evidence passes |
+| Replacing stdlib C changes native behavior | File/time/UTF/atomic regressions or bootstrap dependency | Inventory alpha C and headers, preserve header spellings privately, check private layouts against real headers, run the same `@test` suite under both compilers, prove interpreter/AOT parity, and remove C only after the corresponding evidence passes |
 | C99 work dominates critical path | Self-hosting delay | Keep C99 completion as a Waystone product track with explicit gates; it hardens WIR but does not gate initial direct Camp lowering beyond the documented foundation |
 | Monorepo conflates releases | Accidental coupled publication | Separate release commands, versions, notes, archives, installers, credentials/gates, and no implicit root `release-all` |
 | History migration loses provenance | Maintenance and attribution loss | Rehearse history-preserving import; archive original repositories/tags; record approved exceptions |

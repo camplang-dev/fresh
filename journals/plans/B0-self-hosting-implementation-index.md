@@ -58,7 +58,7 @@ guarantees.
 | B5 | 11% | 46% | Camp service core, syntax, build, and snapshots |
 | B6 | 12% | 58% | Camp semantics/incremental engine plus runtime/debug readiness |
 | B7 | 9% | 67% | Complete interpreted Camp lowering, portable WIR, build, and run |
-| B8 | 7% | 74% | Beta test runner and complete cross-platform C-free stdlib |
+| B8 | 7% | 74% | Beta test runner and the shared C-free stdlib compiled and tested by beta |
 | B9 | 8% | 82% | Composed WIR/package graphs and LSP day-to-day readiness |
 | B10 | 13% | 95% | Package publication, advanced execution, AOT, and public clients |
 | B11 | 5% | 100% | Self-hosting, product releases, recovery, and authority cutover |
@@ -80,7 +80,7 @@ dependency role; this map does not authorize empty scaffolding.
 | B5 | `camp-core`, `camp-syntax`, `camp-build`, `camp-workspace`, initial `camp-service`, `camp-cli` |
 | B6 | `camp-symbols`, `camp-semantics`, `camp-expansion`, `camp-metadata`, `camp-packages`, `camp-workspace`; `wstn-runtime`, `wstn-debug` readiness |
 | B7 | `camp-symbols`, `camp-expansion`, `camp-semantics`, `camp-metadata`, `camp-lowering`, `camp-wir`, `camp-service`, `camp-cli`; minimum surviving stdlib console/string slice; `LOG`-opcode additions to `wstn-core`, `wstn-verify`, `wstn-wirs`, `wstn-runtime`, `wstn-cli`, `wstn-tool`, `wstn-pack`, `wstn-aot` (Stages B7.15-B7.19) |
-| B8 | `camp-test`, `camp-service`, `camp-cli`, `std-lib` |
+| B8 | `camp-test`, `camp-build`, `camp-semantics`, `camp-lowering`, `camp-service`, `camp-cli`; synchronized `std-lib` and its beta build file; root synchronization tools |
 | B9 | `camp-packages`, `camp-workspace`, `camp-wir`, `camp-service`, `camp-cli`, `camp-lsp`, `ext-ansiterm`, `ext-argparser`, `ext-json` |
 | B10 | package publication services; `camp-debug`, `camp-dap`, `wstn-aot`, `wstn-object`, `wstn-pack`, concrete target packages, `camp-publish`, static Waystone runtime artifacts, and foreign-client samples |
 | B11 | `wstn-c99`, product release tools/docs, bootstrap and release manifests |
@@ -119,7 +119,7 @@ is the authority for closure.
 | Compiler `DBG.*` | B6 Waystone substrate, Camp projection/DAP B10 |
 | Compiler `API.*`, `FFI.*` | foundations B5–B9, freeze/foreign clients B10 |
 | Compiler `FRONT.*` | CLI foundations B7–B9, LSP B9, remaining clients B10 |
-| Compiler `STDC.*` | B8, AOT/interpreter parity B10 |
+| Compiler `STDC.*` | source rewrite in the bootstrap's library before B8; beta compilation and qualification B8; WASI execution B10.12; AOT/interpreter parity B10 |
 | Compiler `PKG.*` | B6, executable/package consumption B9, publication B10 |
 | Compiler `ROB.*`, `COMPAT.*` | introduced in B2–B7, exercised B8–B9, hardened/frozen B10 |
 | Compiler `ENG-C.*`, `CG*.*` | each applicable gate; final audit B11.8–B11.9 |
@@ -275,21 +275,25 @@ Completed stages retain their historical estimate columns:
 
 - [x] **B7 segment gate complete**
 
-### B8 — Camp testing and cross-platform standard library
+### B8 — Camp testing and the shared standard library
+
+The C-free standard-library rewrite is done in the bootstrap's repository
+before B8 starts. B8 synchronizes that source and makes beta compile and test
+it. WASI execution of the library is owned by B10.12.
 
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
-| [ ] | B8.1 | Inventory migration/C surface and lock the supported API | 2 | 5 | 8 | 8 |
-| [ ] | B8.2 | Implement interpreted Camp test discovery, execution, and reuse | 6 | 7 | 4 | 8 |
-| [ ] | B8.3 | Rewrite UTF-8 implementation in Camp | 5 | 6 | 2 | 7 |
-| [ ] | B8.4 | Rewrite UTF-16 implementation in Camp | 5 | 6 | 2 | 7 |
-| [ ] | B8.5 | Establish private header-faithful multi-SYSABI binding vocabulary | 6 | 9 | 5 | 10 |
-| [ ] | B8.6 | Complete console/file/directory/path/environment services | 9 | 9 | 4 | 10 |
-| [ ] | B8.7 | Complete cross-platform time services | 6 | 8 | 4 | 9 |
-| [ ] | B8.8 | Replace atomic PAL with the two reserved intrinsic families | 4 | 8 | 3 | 9 |
-| [ ] | B8.9 | Complete the remaining stdlib surface and documentation | 10 | 8 | 3 | 9 |
-| [ ] | B8.10 | Run the stdlib suite through beta and remove normal C inputs | 3 | 7 | 8 | 9 |
-| [ ] | B8.11 | Close the three-platform stdlib/test gate and refactor | 2 | 7 | 9 | 10 |
+| [ ] | B8.1 | Adopt the prepared bootstrap release and re-baseline beta | 1 | 4 | 9 | 7 |
+| [ ] | B8.2 | Add standard-library synchronization and the beta build file | 3 | 4 | 6 | 8 |
+| [ ] | B8.3 | Recognize and lower the two reserved atomic intrinsic families | 4 | 8 | 3 | 9 |
+| [ ] | B8.4 | Compile the shared standard library to portable WIR | 5 | 8 | 7 | 9 |
+| [ ] | B8.5 | Bind native providers, reference `std` implicitly, and run the real console | 5 | 7 | 5 | 9 |
+| [ ] | B8.6 | Implement Camp test discovery and execution | 7 | 7 | 4 | 9 |
+| [ ] | B8.7 | Complete `campc test` parity, including factory tests | 7 | 7 | 5 | 8 |
+| [ ] | B8.8 | Pass the standard-library suite on the implementation host | 4 | 8 | 9 | 9 |
+| [ ] | B8.9 | Qualify the library and runner on Windows, Linux, and macOS | 2 | 7 | 10 | 9 |
+| [ ] | B8.10 | Prove the musl and WASI target levels | 3 | 7 | 9 | 8 |
+| [ ] | B8.11 | Close the segment gate and refactoring review | 2 | 7 | 9 | 10 |
 
 - [ ] **B8 segment gate complete**
 
