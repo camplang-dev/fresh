@@ -223,6 +223,11 @@ Work:
   root or a documented override; repository tools supply the override for
   in-tree use. The library is compiled from source; a compiled-WIR form is B9
   work.
+- Make the library's declared flags part of every build that references it.
+  `STD_FILE`, `STD_TIMER`, and `STD_PLATFORM_HOOKS` are declared and configured
+  by the library's build files, and they guard public API, so a consumer names
+  them in `requires` and `configured` without declaring them and always sees
+  the values the library was built with.
 - Run Hello World on the library's real `Console`, and retire test-only console
   stand-ins that it replaces.
 
@@ -241,6 +246,8 @@ Completion criteria:
   selects, and the names it does not select are never resolved.
 - [ ] A program with no library reference and no `--nostdlib` uses `Std`
   declarations; `--nostdlib` removes them; both match the documented rules.
+- [ ] A consumer sees each flag the library declares, with the library's own
+  value; redeclaring one is a diagnostic; `--nostdlib` removes them.
 - [ ] `Console.writeLine("HELLO WORLD")` prints exactly that line plus the
   platform newline through `campc run`, using the synchronized library.
 - [ ] The library location rule is documented and no tracked file fixes a
