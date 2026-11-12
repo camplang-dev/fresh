@@ -497,9 +497,11 @@ facts, for example:
 -d WIN64="OS_WINDOWS && (ARCH_X64 || ARCH_ARM64)"
 ```
 
-In the synchronized standard library these declarations live in beta's own
-build file, which the shared build file includes optionally. The bootstrap
-compiler supplies the same flag names through its target definitions.
+In the synchronized standard library the shared build file declares
+`STD_FILE`, `STD_TIMER`, and `STD_PLATFORM_HOOKS`. Beta's own build file, which
+the shared one includes optionally, configures the first two by formula and
+leaves the third false. The bootstrap compiler configures all three by
+expression in its own optional build file.
 
 These formulas assert what that stdlib version implements, not individual OS
 facilities. They are narrowed when an ABI supplies only part of a public
@@ -2063,7 +2065,11 @@ and `EINTR`, not Camp-style replacements such as `PosixTimeT`. Raw declarations
 live in `namespace global`, are private by default, and become `internal` only
 when another stdlib source must name them. They never enter the public Std API.
 Use `@symbol` only for a real linked-name difference, conditional native symbol,
-or otherwise inexpressible foreign name—not to restate `clock_gettime`.
+or otherwise inexpressible foreign name—not to restate `clock_gettime`. Its
+argument is a string literal, or a configured conditional over string literals
+such as `@symbol(configured(SYSABI_DARWIN && ARCH_X64) ? "stat$INODE64" : "stat")`.
+A name may contain `$`. Beta must support the conditional form: portable WIR
+retains each alternative, and selection binds only the chosen name.
 
 Conditional aliases handle carrier differences while retaining recognizable
 native types. This is illustrative, not a claimed final platform layout:
@@ -2142,8 +2148,11 @@ namespace global
 This example is organizational only. Actual field order, padding, widths, and
 alignment come from verified supported headers. Access to a conditional member
 must prove its requirement; merely passing `stat*` need prove only the enclosing
-type/file requirement. Separate records are used only when structural divergence
-is so broad that aliases/member blocks obscure the real ABI.
+type/file requirement. One record represents one native type, and no alias
+selects among record types. When layouts diverge broadly, each layout is its own
+member-level `requires` block inside that record. Field names never repeat
+within a record, so fields in a layout block carry a prefix naming the layout,
+and every access to them is guarded.
 
 ### 17.3 UTF migration
 

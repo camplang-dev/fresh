@@ -31,7 +31,9 @@ repository, before this segment starts. Beta does not rewrite it.
 - The shared build file ends with two optional includes,
   `@?std-bootstrap.campbuild` and `@?std-beta.campbuild`. Beta holds only the
   second. It carries what only beta needs: the `STD_FILE` and `STD_TIMER`
-  formulas, the bootstrap shim flag declared false, and `--import` mappings.
+  formulas and the `--import` mappings. The shared build file declares those
+  two flags and `STD_PLATFORM_HOOKS`, all false by default; beta never
+  configures the third.
 - The bootstrap may keep C helpers of its own. They are never synchronized and
   beta never needs them.
 - A standard-library change that beta needs is made in the bootstrap's copy
@@ -116,8 +118,9 @@ Work:
   synchronized file. The stamp contains no path outside beta.
 - Run the first synchronization. Remove the retained C sources and headers from
   beta's copy.
-- Add `std-beta.campbuild` with the formula flags, the shim flag declared
-  false, and placeholders for the `--import` mappings B8.5 completes.
+- Add `std-beta.campbuild`, which configures `STD_FILE` and `STD_TIMER` by
+  formula and holds placeholders for the `--import` mappings B8.5 completes.
+  It leaves `STD_PLATFORM_HOOKS` at its declared false.
 - Retire the standard-library half of the old provenance tooling and ledger,
   including its fixed sibling-checkout path, and correct the library README.
 
@@ -177,6 +180,16 @@ Work:
   requirements, conditional aliases and constants, header-faithful private
   records and externs, and every generic, lifetime, and lowering construct the
   library uses.
+- Treat extern `@symbol` text as an opaque linked name. The bootstrap permits
+  `$` in an extern function's symbol, and the shared library uses it for
+  Darwin x64 names such as `stat$INODE64`. Beta carries such a name unchanged
+  through metadata, WIR, provider lookup, and any later native emission; it
+  never rewrites or rejects it as an identifier.
+- Support the conditional form `@symbol(configured(X) ? "a" : "b")`, which the
+  shared library uses and the bootstrap accepts. Portable WIR retains each
+  name with its condition. Beta's symbol extraction currently takes the first
+  string literal it finds, which would bind the wrong name without a
+  diagnostic; replace that with real evaluation of the attribute argument.
 - Fix each beta defect this exposes, with a golden where the behavior is
   source-visible.
 
@@ -224,6 +237,8 @@ Completion criteria:
 - [ ] On each primary host every reachable private extern resolves to one
   selected provider through ordinary Waystone FFI, and inactive target imports
   are never resolved.
+- [ ] An extern with a conditional `@symbol` binds the name its configuration
+  selects, and the names it does not select are never resolved.
 - [ ] A program with no library reference and no `--nostdlib` uses `Std`
   declarations; `--nostdlib` removes them; both match the documented rules.
 - [ ] `Console.writeLine("HELLO WORLD")` prints exactly that line plus the
