@@ -33,8 +33,9 @@ are ready to be maintained.
 
 ## Repository commands
 
-Set `CAMP_BOOTSTRAP_TOOL` to the pinned alpha compiler identified by
-`bootstrap.lock`, then run these commands from this directory:
+Set `CAMP_BOOTSTRAP_TOOL` to a bootstrap Release `campc` at or after the
+minimum version recorded in `tools/README.md`, then run these commands from
+this directory:
 
 ```sh
 ./tools/build.sh --platform macos

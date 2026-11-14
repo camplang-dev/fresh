@@ -108,18 +108,18 @@ Tests:
 
 Completion criteria:
 
-- [ ] Every beta module builds with the prepared bootstrap Release `campc`, and
+- [x] Every beta module builds with the prepared bootstrap Release `campc`, and
   the minimum bootstrap version is recorded in tracked documentation.
 - [ ] The complete maintained beta suite passes on the implementation host with
   totals no lower than the B7 gate, and every changed total is explained.
-- [ ] No guard in beta source outside the local library copy names a
+- [x] No guard in beta source outside the local library copy names a
   non-canonical configuration fact, and every module still builds with the
   bootstrap.
-- [ ] The build and suite ran with no bootstrap source checkout in use: only
+- [x] The build and suite ran with no bootstrap source checkout in use: only
   the Release installation named by `CAMP_BOOTSTRAP_TOOL`.
-- [ ] Every tracked reference to a bootstrap checkout path is listed with its
+- [x] Every tracked reference to a bootstrap checkout path is listed with its
   owning B8.2 action.
-- [ ] A commit with trailer `Beta-Stage: B8.1` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8.1` is reachable from `HEAD`.
 
 ## B8.2 — Standard-library synchronization and beta build file
 
