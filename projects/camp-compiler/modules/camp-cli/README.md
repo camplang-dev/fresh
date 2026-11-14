@@ -66,6 +66,9 @@ each test's source file and line, `@summary`, `@skip` reason and whether its sig
 call. `--filter PATTERN` (repeatable) selects tests by id or simple name, where `*` matches any run, `?` any one
 character and `^` any one upper-case letter; the text after a `/` is a factory-test child filter and is not part
 of the selection.
+The JSON manifest lists `@factorytest` declarations separately in `factoryTests`, including the
+`testNameParameter` field. Text listing includes top-level tests only. Factory-child execution,
+reporting and child-filter enforcement remain pending B8.7; discovery does not yet instrument calls.
 
 Without `--list`, the command runs every selected test in source order, each in an interpreter session of its own
 with its own state, and prints one result per test: `passed: ID`, `failed: ID` followed by `  at FILE:LINE MESSAGE`,

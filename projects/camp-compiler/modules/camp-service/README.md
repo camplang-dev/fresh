@@ -73,6 +73,9 @@ diagnostics and publish neither an artifact nor a session.
 `getTest()` then describe the root module's `@test` functions in source order with the bootstrap manifest
 identity (`CompilationTest`: qualified name, source file and line, `@summary`, `@skip`, runnable signature) and
 `matchesFilter()` applies the `campc test --filter` rules, so the command line and API share one selection.
+`getFactoryTestCount()` and `getFactoryTest()` expose `@factorytest` declarations separately, including
+their optional `@testname` parameter. They never add entries to the runnable top-level test table.
+Factory-child execution and reporting are still pending B8.7; discovery alone does not instrument calls.
 
 `CompilationOptions.testHarness` (set by `campc test`, and by `ProjectCompilationRequest.testHarness`) makes the
 compilation run in two passes: the first discovers the tests, `camp_service_test_harness.camp` writes a generated
