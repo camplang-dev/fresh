@@ -216,11 +216,8 @@ Tests:
 
 Completion criteria:
 
-- [ ] The synchronized library builds to verified portable WIR with no source
-  change and no diagnostic. (The library builds to target-selected WIR with no
-  diagnostic; package WIR without a selected target is Q-25, steering-08.)
-- [ ] Portable WIR retains every guarded ABI alternative, and identical inputs
-  produce byte-identical output across repeated builds.
+- Criteria 1 and 2 moved to B8.8a (steering-10): the library builds to target-selected
+  WIR here, and package WIR is that stage's work.
 - [x] No private native alias, record, handle, constant, or extern appears in
   the library's exported API or ABI metadata.
 - [x] `STD_FILE` and `STD_TIMER` come only from their explicit formulas; an
@@ -362,6 +359,52 @@ Completion criteria:
 - [ ] The synchronized copy matches the bootstrap installation used for the
   comparison.
 - [ ] A commit with trailer `Beta-Stage: B8.8` is reachable from `HEAD`.
+
+## B8.8a — Package WIR for the shared standard library
+
+Entry: B8.8 passes on target-selected builds. Steering-10 (Q-25) moved this
+work out of B8.4, so B8.4 criteria 1 and 2 live here.
+
+Work:
+
+- Step 1 designs package WIR against the Waystone WIR and materialization
+  documents (P1) and prototypes target-free semantics (P2 item 1) to measure
+  its cost and risk. It ends with a COMPLEXITY queue entry that gives the
+  measurement and asks the owner to choose the full scope or the narrowed form
+  (guarded `if (configured(...))` bodies stay target-selected, which needs a
+  plan 3 amendment). Nothing past step 1 starts until a steering file answers.
+- P2 semantics and lowering in package mode: alias selection, `configured(...)`
+  folding, `sizeof`, layout and constants kept symbolic or
+  alternative-retaining, and field references inside a guarded arm that name a
+  member of another target lowered under their requirement.
+- P3 guarded declarations and members in WIR: types, fields, constants,
+  globals, externs, imports and native symbols, with each `@symbol`
+  alternative under its predicate and conditional alias and constant
+  alternatives retained.
+- P4 `configured(...)` retained in bodies as BLOCK and EDGE conditions, unless
+  the owner chose the narrowed form.
+- P5 specifier-alias facts (tix 4d05) as guarded facts in `camp.api` and WIR.
+- P6 selection at materialization: `campc run` and native builds select the
+  target from the package, the CLI stops passing a target into analysis, and
+  the role check replaces the provisional retry of commit 849d1ee1 (Q-23).
+- P7 goldens, module tests and the cross-host byte-identity check.
+
+Tests:
+
+- Build the library as package WIR and inspect it; goldens or module tests for
+  each source-visible behavior; repeated builds compared byte for byte.
+
+Completion criteria:
+
+- [ ] The synchronized library builds to verified portable WIR with no source
+  change and no diagnostic. (The library builds to target-selected WIR with no
+  diagnostic; package WIR without a selected target is Q-25, steering-08.)
+- [ ] Portable WIR retains every guarded ABI alternative, and identical inputs
+  produce byte-identical output across repeated builds.
+- [ ] The owner has answered the step-1 COMPLEXITY entry and the work follows
+  that answer.
+- [ ] The role check replaces the provisional retry of commit 849d1ee1 (Q-23).
+- [ ] A commit with trailer `Beta-Stage: B8.8a` is reachable from `HEAD`.
 
 ## B8.9 — Windows, Linux, and macOS qualification
 
