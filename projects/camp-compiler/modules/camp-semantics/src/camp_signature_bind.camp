@@ -1688,6 +1688,14 @@ SemanticSignatureBindResult bindSemanticParameter(
 				semanticConstofOwner(tree, node), callable.document, ordinal, &parameter.lifetime);
 			if (!lifetime.succeeded())
 				return lifetime;
+			// `within allocator` names its slot by the lifetime it declares.
+			fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] slotName = default;
+			uint slotNameLength = signatureWithinSlotName(tree, node, slotName);
+			if (slotNameLength != 0 && parameter.nameLength == 0
+				&& !storeSignatureText(parameter.nameCharacters, &parameter.nameLength,
+					slotName[..slotNameLength]))
+				return signatureSourceFailure(SemanticSignatureDiagnosticCode.RESOURCE_LIMIT,
+					callable.document, node.span);
 		}
 	}
 	else if (parameter.kind == SemanticParameterKind.SIZEOF
@@ -2049,7 +2057,9 @@ SemanticSignatureBindResult validateSemanticSignature(
 				SemanticSignatureDiagnosticCode.RANGE_COUNT_NOT_INTEGRAL,
 				*signature, signatures.getParameter(signature.id, index + 1).nameSpan,
 				index + 1);
+		// A from-end default belongs to an `@index` parameter, or to the count that follows `@range`.
 		if (parameter.defaultLength > 0 && parameter.getDefaultValue()[0] == '^'
+			&& ((uint)parameter.flags & (uint)SemanticParameterFlags.INDEX) == 0
 			&& (index == 0 || ((uint)signatures.getParameter(signature.id, index - 1).getFlags()
 				& (uint)SemanticParameterFlags.RANGE) == 0))
 			return signatureDescriptorFailure(
@@ -2286,15 +2296,11 @@ SemanticSignatureBindResult classifySemanticProperty(
 			signature.id, parameterIndex);
 		if (!semanticPropertyOrdinaryParameter(currentParameter))
 			continue;
+		// Every ordinary parameter before a setter's value is an indexer parameter, and so is every
+		// ordinary parameter of a getter. `@index` only adds index syntax to an integral one, so a
+		// key of any type is valid.
 		bool finalSetterValue = setter && parameterIndex == lastValueOrdinal;
-		bool rangeCount = parameterIndex != 0
-			&& ((uint)signatures.getParameter(signature.id, parameterIndex - 1).getFlags()
-				& (uint)SemanticParameterFlags.RANGE) != 0;
 		if (finalSetterValue && semanticParameterHasIndexAttribute(signatures,
-			signature.id, parameterIndex))
-			indexCompatible = false;
-		if (!finalSetterValue && !rangeCount
-			&& !semanticParameterHasIndexAttribute(signatures,
 			signature.id, parameterIndex))
 			indexCompatible = false;
 	}
@@ -2745,7 +2751,11 @@ SemanticSignatureBindResult validateSemanticOverloadPair(
 		left.id, (uint)left.overloadSelectorOrdinal);
 	SemanticParameterDescriptor rightSelector = signatures.getParameter(
 		right.id, (uint)right.overloadSelectorOrdinal);
-	if (leftSelector.getName().compareTo(rightSelector.getName()) != 0)
+	// Workaround BUG-576: the bootstrap compares selector names for a plain family only, and the
+	// shared library relies on receiver families that name their selectors differently. Remove
+	// this skip when a Release update fixes the bootstrap and its library (tix to follow).
+	if (left.declarationForm != SemanticCallableDeclarationForm.TOP_LEVEL_RECEIVER
+		&& leftSelector.getName().compareTo(rightSelector.getName()) != 0)
 		return signatureDescriptorFailure(
 			SemanticSignatureDiagnosticCode.OVERLOAD_SELECTOR_NAME,
 			right, rightSelector.nameSpan);
@@ -4242,6 +4252,19 @@ internal SemanticSignatureBindResult signatureReadAttribute(
 		return signatureSourceFailure(SemanticSignatureDiagnosticCode.RESOURCE_LIMIT,
 			default, candidate.span);
 	attribute.nameLength = required;
+	// A conditional `@symbol` keeps its whole written text, so the lowering that knows the selected
+	// configuration can pick the name; any other attribute keeps its first string.
+	if (attribute.nameLength == 6 && attribute.nameCharacters[..6].compareTo("symbol") == 0
+		&& signatureNodeHasToken(tree, candidate, "configured"))
+	{
+		if (candidate.span.length > attribute.argumentCharacters.length
+			|| tree.copySource(candidate.span, attribute.argumentCharacters,
+				out attribute.argumentLength) != OperationStatus.OK)
+			return signatureSourceFailure(SemanticSignatureDiagnosticCode.RESOURCE_LIMIT,
+				default, candidate.span);
+		*written = true;
+		return { OperationStatus.OK };
+	}
 	uint tokenEnd4025 = bodyTokenIndexAtOrAfter(tree.getLexedDocument(), candidate.span.start + candidate.span.length);
 	for (uint tokenIndex = bodyTokenIndexAtOrAfter(tree.getLexedDocument(), candidate.span.start); tokenIndex < tokenEnd4025; tokenIndex++)
 	{
@@ -4515,6 +4538,53 @@ TextSpan signatureBareWithinNameSpan(SyntaxTree* tree, SyntaxNodeDescriptor para
 			found = token.span;
 	}
 	return found;
+}
+
+/// Copies the name a `within name` slot without a written type declares: the identifier after `within`
+/// and after any written lifetime, such as `scoped` or `unscoped(owner)`.
+internal uint signatureWithinSlotName(SyntaxTree* tree, SyntaxNodeDescriptor parameter, char[] destination)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	uint tokenEnd = bodyTokenIndexAtOrAfter(lexical, parameter.span.start + parameter.span.length);
+	bool afterKeyword = false;
+	uint depth = 0;
+	for (uint index = bodyTokenIndexAtOrAfter(lexical, parameter.span.start); index < tokenEnd; index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || !signatureSpanContains(parameter.span, token.span))
+			continue;
+		uint required = 0;
+		if (token.span.length > destination.length
+			|| tree.copySource(token.span, destination, out required) != OperationStatus.OK)
+			return 0;
+		// The anchor list of a written lifetime names parameters, not the slot.
+		if (bodyTextEquals(destination[..required], "("))
+		{
+			depth++;
+			continue;
+		}
+		if (bodyTextEquals(destination[..required], ")"))
+		{
+			if (depth != 0)
+				depth--;
+			continue;
+		}
+		if (token.kind != SyntaxTokenKind.IDENTIFIER || depth != 0)
+			continue;
+		if (!afterKeyword && bodyTextEquals(destination[..required], "within"))
+		{
+			afterKeyword = true;
+			continue;
+		}
+		// A written lifetime keyword precedes the name: `within scoped allocator`.
+		if (afterKeyword && (bodyTextEquals(destination[..required], "scoped")
+			|| bodyTextEquals(destination[..required], "unscoped")
+			|| bodyTextEquals(destination[..required], "escaped")))
+			continue;
+		// `within this.field` retains the allocator in a field of the receiver: it declares no slot name.
+		return afterKeyword && !bodyTextEquals(destination[..required], "this") ? required : 0;
+	}
+	return 0;
 }
 
 internal uint signatureParameterName(
