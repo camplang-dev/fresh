@@ -216,16 +216,19 @@ Tests:
 
 Completion criteria:
 
-- [x] The synchronized library builds to verified portable WIR with no source
-  change and no diagnostic.
+- [ ] The synchronized library builds to verified portable WIR with no source
+  change and no diagnostic. (The library builds to target-selected WIR with no
+  diagnostic; package WIR without a selected target is Q-25, steering-08.)
 - [ ] Portable WIR retains every guarded ABI alternative, and identical inputs
   produce byte-identical output across repeated builds.
 - [x] No private native alias, record, handle, constant, or extern appears in
   the library's exported API or ABI metadata.
 - [x] `STD_FILE` and `STD_TIMER` come only from their explicit formulas; an
   unrelated fact cannot enable them, and an unknown fact is rejected.
-- [ ] Every beta defect found has a ticket, a fix, and its golden or test; every
-  bootstrap or library defect found is recorded for the bootstrap.
+- [x] Every beta defect found has a ticket, a fix, and its golden or test; every
+  bootstrap or library defect found is recorded for the bootstrap. (Every
+  blocking defect is fixed; non-blockers 98ba, 7d79 and f449 are ticketed, as
+  are b277, dc97 and 4d05, steering-08.)
 - [x] A commit with trailer `Beta-Stage: B8.4` is reachable from `HEAD`.
 
 ## B8.5 — Native providers, implicit `std`, and the real console
