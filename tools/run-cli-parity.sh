@@ -55,7 +55,8 @@ check_golden() {
 		# A standalone source runs as a one-source executable project; a build file names sources relatively.
 		project="$work/standalone.campbuild"
 		cp "$root" "$work/golden.camp"
-		printf -- '--artifact exec\n--name golden\ngolden.camp\n' > "$project"
+		# The harness builds every golden with these flags (testsuiteGlobalFlags), so availability goldens need none of their own.
+		printf -- '--artifact exec\n--name golden\n-d TEST_TRUE=true\n-d TEST_TRUE_2=true\n-d TEST_FALSE=false\n-d TEST_FALSE_2=false\ngolden.camp\n' > "$project"
 	fi
 	set +e
 	"$campc" run "$project" > "$work/stdout.txt" 2> "$work/stderr.txt"
