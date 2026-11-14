@@ -84,6 +84,19 @@ Work:
   the complete maintained beta suite on the implementation host: module `@test`
   suites, every golden group, CLI parity, and repository validation.
 - Repair any beta source or test that the new bootstrap or its library breaks.
+- Replace the old configuration names in beta source with canonical names.
+  Beta's own targets define canonical facts only, so a guard that names
+  `OS_WIN32` or `SUBSYSTEM_POSIX` compiles under the bootstrap and is an
+  unknown flag once beta compiles itself. When this item was written, source
+  outside tests held 46 uses of `OS_WIN32` and 13 of `SUBSYSTEM_POSIX`, with a
+  few more in tests.
+  - `OS_WIN32` is false on 16-bit Windows and `OS_WINDOWS` is true there.
+    Translate each use to `OS_WINDOWS && !ARCH_X16` or to plain `OS_WINDOWS`,
+    and record the choice where it is not obvious.
+  - There is no canonical generic POSIX fact. Translate `SUBSYSTEM_POSIX` to
+    the SYSABI facts the code actually supports.
+  - The local `projects/std-lib` copy is exempt, because B8.2 replaces it.
+    Test text that names an old flag as data stays as it is.
 - Record the bootstrap version as the minimum for this segment.
 - Audit tracked beta files for paths into a bootstrap checkout and list each
   one for removal in B8.2.
@@ -99,6 +112,9 @@ Completion criteria:
   the minimum bootstrap version is recorded in tracked documentation.
 - [ ] The complete maintained beta suite passes on the implementation host with
   totals no lower than the B7 gate, and every changed total is explained.
+- [ ] No guard in beta source outside the local library copy names a
+  non-canonical configuration fact, and every module still builds with the
+  bootstrap.
 - [ ] The build and suite ran with no bootstrap source checkout in use: only
   the Release installation named by `CAMP_BOOTSTRAP_TOOL`.
 - [ ] Every tracked reference to a bootstrap checkout path is listed with its
