@@ -18,6 +18,18 @@ if [ -z "$campc" ]; then
 	done
 fi
 goldens="$repo_root/projects/camp-compiler/modules/camp-testsuite/goldens"
+
+# The default binary is the installed Release build, which `tools/build.sh` does not refresh (it installs
+# the default profile). Refuse to report parity for a binary older than the source it should reflect.
+if [ -z "${CAMPC:-}" ] && [ -n "$campc" ] && [ -x "$campc" ]; then
+	while IFS= read -r newer; do
+		if [ -n "$(git -C "$repo_root" ls-files -- "$newer" 2>/dev/null)" ]; then
+			echo "stale campc: $campc is older than the tracked source ${newer#"$repo_root"/}." >&2
+			echo "Rebuild the Release profile (camp-cli and the modules it needs, with the bootstrap's --profile RELEASE) or set CAMPC." >&2
+			exit 2
+		fi
+	done < <(find "$repo_root/projects/camp-compiler/modules" -name '*.camp' -newer "$campc" 2>/dev/null)
+fi
 per_group="${PER_GROUP:-1}"
 groups_only="${GROUPS_ONLY:-}"
 

@@ -76,5 +76,8 @@ entry points where the boundary is platform-sensitive:
   and running a native-import WIR file. This is the one place the OS argument vector, exit status and
   separate stdout/stderr streams of the real executable are checked, which an `@test` cannot launch.
   Owner: compiler maintainers. Revisit and remove when the Camp test runner can launch an installed
-  executable with captured streams. `CAMPC` overrides the executable. A PowerShell twin is not written
+  executable with captured streams. `CAMPC` overrides the executable. Without `CAMPC` the script
+  refuses to run (exit 2) when the Release binary is older than the newest tracked `.camp` file under
+  `projects/camp-compiler/modules/`, because `tools/build.sh` installs the default profile and leaves
+  that binary stale; build the Release profile first and state its path and build time with the result. A PowerShell twin is not written
   yet; Windows runs the script from a POSIX shell.
