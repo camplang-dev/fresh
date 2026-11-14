@@ -1891,16 +1891,19 @@ internal CompilationResult compileProject(
 		return { OK, compilation, null };
 	}
 	bool deferredBodyError = false;
-	phase = compilationBindBodies(compilation, options, authoredSignatureCount, out deferredBodyError);
+	phase = compilationBindBodies(compilation, options, authoredSignatureCount,
+		availabilityValues[..availabilityValueCount], out deferredBodyError);
 	if (phase != CompilationPhaseOutcome.CONTINUE)
 		return compilationAbandon(compilation, symbols, phase);
 	CompilationEntry entry = default;
-	if (!compilationFindProgramEntry(compilation, options, root, out entry))
+	// A root that declares no `main` is a library; it needs an entry only to be run. Conditions retained
+	// in portable WIR lower every top-level function of the module, so such a root builds without one.
+	bool sourceCompleteConditions = compilationHasConditionalSymbols(expandedSymbols);
+	if (!compilationFindProgramEntry(compilation, options, root, sourceCompleteConditions, out entry))
 		return compilationAbandon(compilation, symbols, CompilationPhaseOutcome.FAILED);
 	phase = compilationLayOutIterators(compilation, availabilityValues[..availabilityValueCount]);
 	if (phase != CompilationPhaseOutcome.CONTINUE)
 		return compilationAbandon(compilation, symbols, phase);
-	bool sourceCompleteConditions = compilationHasConditionalSymbols(expandedSymbols);
 	phase = compilationLowerProgram(compilation, options, entry, expandedSymbols,
 		sourceCompleteConditions, availabilityValues[..availabilityValueCount]);
 	// Lowering reads only the expanded symbols, so the declaration index is released before its result is checked.
@@ -2157,6 +2160,13 @@ CompilationPhaseOutcome compilationCollectAvailabilityValues(
 		availabilityValues[availabilityValueCount++] = {
 			compilation.configuration.getFlagName(flagIndex), enabled };
 	}
+	// `TEST_MODULE` is declared by the compiler in every build and is false in a production build.
+	bool testModuleKnown = false;
+	for (uint knownIndex = 0; knownIndex < availabilityValueCount; knownIndex++)
+		if (compilationTextEquals(availabilityValues[knownIndex].name, "TEST_MODULE"))
+			testModuleKnown = true;
+	if (!testModuleKnown && availabilityValueCount < availabilityValues.length)
+		availabilityValues[availabilityValueCount++] = { "TEST_MODULE", false };
 	return CompilationPhaseOutcome.CONTINUE;
 }
 
@@ -2356,6 +2366,7 @@ CompilationPhaseOutcome compilationBindBodies(
 	Compilation* compilation,
 	CompilationOptions options,
 	uint authoredSignatureCount,
+	SyntaxConfigurationValue[] availabilityValues,
 	out bool deferredBodyError,
 	within Allocator* allocator)
 {
@@ -2371,12 +2382,30 @@ CompilationPhaseOutcome compilationBindBodies(
 		return CompilationPhaseOutcome.RESOURCE_FAILED;
 	body.setExplicitWithin(explicitWithin);
 	uint reportedDiagnosticCount = 0;
+	// A production build leaves out the declarations only a test build has, so their bodies are not bound.
+	fixed SyntaxConfigurationValue[CONDITIONAL_SERVICE_MAX_VALUES] productionValues = default;
+	uint productionValueCount = 0;
+	DocumentId cachedDocument = default;
+	bool cachedMayBeTestOnly = false;
+	for (uint valueIndex = 0; valueIndex < availabilityValues.length; valueIndex++)
+		if (compilationUsesAvailabilityAtom(
+			compilation.inputs[..compilation.treeCount], availabilityValues[valueIndex].name))
+			productionValues[productionValueCount++] = availabilityValues[valueIndex];
 	for (uint signatureIndex = 0; signatureIndex < authoredSignatureCount; signatureIndex++)
 	{
 		SemanticSignatureDescriptor signature = compilation.signatures.getSignatureAt(signatureIndex);
 		uint flags = (uint)signature.getFlags();
 		if ((flags & ((uint)SemanticCallableFlags.EXTERN
 			| (uint)SemanticCallableFlags.ABSTRACT)) != 0)
+			continue;
+		// Only a document that names `TEST_MODULE` is checked for being left out.
+		if (productionValueCount != 0 && (uint)signature.getSymbol() != 0
+			&& compilationDocumentMayBeTestOnly(compilation, signature.getDocument(),
+				&cachedDocument, &cachedMayBeTestOnly)
+			&& semanticDeclarationOmittedInProduction(
+			compilation.inputs[..compilation.treeCount],
+			compilation.expansion.getSemanticSymbols().getSymbol((uint)signature.getSymbol() - 1),
+			productionValues[..productionValueCount]))
 			continue;
 		SemanticBodyBindResult bodyResult = bindSemanticBody(body, compilation.types,
 			compilation.signatures, compilation.inputs[..compilation.treeCount],
@@ -2408,6 +2437,29 @@ CompilationPhaseOutcome compilationBindBodies(
 	if (reportedAnyBodyError)
 		return CompilationPhaseOutcome.FAILED;
 	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Reports whether [document] names `TEST_MODULE`, remembering the answer for the last document asked.
+bool compilationDocumentMayBeTestOnly(
+	Compilation* compilation,
+	DocumentId document,
+	DocumentId* cachedDocument,
+	bool* cachedAnswer)
+{
+	if (*cachedDocument == document && (uint)document != 0)
+		return *cachedAnswer;
+	bool answer = false;
+	for (uint inputIndex = 0; inputIndex < compilation.treeCount; inputIndex++)
+	{
+		if (compilation.inputs[inputIndex].document != document)
+			continue;
+		SymbolIndexInput[] one = compilation.inputs[inputIndex..inputIndex + 1];
+		answer = compilationUsesAvailabilityAtom(one, "TEST_MODULE");
+		break;
+	}
+	*cachedDocument = document;
+	*cachedAnswer = answer;
+	return answer;
 }
 
 // Reports one body diagnostic as a build diagnostic and says whether it fails the build.
@@ -2797,6 +2849,7 @@ bool compilationFindProgramEntry(
 	Compilation* compilation,
 	CompilationOptions options,
 	BuildModuleDescriptor root,
+	bool entryOptional,
 	out CompilationEntry found,
 	within Allocator* allocator)
 {
@@ -2810,6 +2863,8 @@ bool compilationFindProgramEntry(
 	bool entrySelection = compilationSelectEntry(options.graph, root, compilation.types,
 		compilation.signatures, (uint)options.inputs.length, out entry, out entrySource,
 		out entryDocument, out entryArgumentCount, out entryFailure);
+	if (entry.isNone() && entrySelection && entryOptional)
+		return true;
 	if (entry.isNone())
 	{
 		if (entrySelection)
@@ -2888,8 +2943,17 @@ CompilationPhaseOutcome compilationLowerProgram(
 				failureIndex++)
 			{
 				LoweringFailure failure = loweringFailures.getFailure(failureIndex);
+				// A failure that lowering could not pin to a statement still belongs to one
+				// body: name that body's declaration rather than reporting it without a place.
+				SourceLocation failedAt = failure.getLocation();
+				if ((uint)failedAt.document == 0 && !failure.getBody().isNone())
+				{
+					SemanticSignatureDescriptor failedSignature =
+						compilation.signatures.getSignature(failure.getBody());
+					failedAt = { failedSignature.getDocument(), failedSignature.getSpan() };
+				}
 				appendLoweringFailureDiagnostic(diagnostics, failure.getCode(),
-					failure.getLocation(), failure.getDetail(), options.loweringDemandLimit,
+					failedAt, failure.getDetail(), options.loweringDemandLimit,
 					entry.failure);
 			}
 		}
@@ -2919,10 +2983,11 @@ CompilationPhaseOutcome compilationEmitArtifact(
 	within Allocator* allocator)
 {
 	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
-	LoweringBodyId entryBody = sourceCompleteConditions
+	bool hasEntry = !entry.signature.isNone();
+	LoweringBodyId entryBody = sourceCompleteConditions && hasEntry
 		? compilationFindLoweredEntry(compilation.lowering, entry.signature)
 		: (LoweringBodyId)0;
-	if (sourceCompleteConditions && (uint)entryBody == 0)
+	if (sourceCompleteConditions && hasEntry && (uint)entryBody == 0)
 		return CompilationPhaseOutcome.SEMANTIC_FAILED;
 	if (cancellation != null && cancellation.getCancelled())
 		return CompilationPhaseOutcome.CANCELLED;

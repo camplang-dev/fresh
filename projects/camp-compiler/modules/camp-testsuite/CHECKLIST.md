@@ -136,6 +136,8 @@ Sources: [S14] — Configuration Queries; [S11] — Availability Requirements; [
 - [ ] **02-1-22-targetConversionPolicies** (E; GAP: requires target selection, deferred by language-golden policy) — Distinct documented target policies select the required conversion category; use separate target executions, not host-OS assumptions.
 - [x] **02-1-23-individuallyGatedMembers** (O, PASSING) — A member of an interface or virtual class gated apart from its type has a slot only where its requirement holds; an inactive member needs no implementation or override. Split from 02-1-15 because a conditional program longer than the Waystone materialization table (256 functions and instructions) cannot run.
 - [x] **02-1-24-selectedNamesAreNotGatedReferences** (O, PASSING) — A member selected with `.`, a local and a parameter that share the name of a gated declaration refer to themselves, not to the gated declaration, so they are available where the gated declaration is not.
+- [x] **02-1-25-testModuleInProductionBuild** (O, PASSING) — `TEST_MODULE` is a flag every build declares, false in a production build: a `requires (TEST_MODULE)` declaration, a `@testonly` helper and a gated class are accepted and omitted there, and `configured(TEST_MODULE)` selects the production arm. The bootstrap accepts the same source.
+- [x] **02-1-26-unselectedConfiguredBranchIsNotLowered** (O, PASSING) — An `if` whose whole condition is `configured(...)` is decided by the build; the unselected branch is not lowered, so it may read a struct field declared in a non-matching `requires` block (with and without `else`, positive and negated). The bootstrap prints the same output.
 
 ### 02-2. Requirement syntax and declaration variants
 
