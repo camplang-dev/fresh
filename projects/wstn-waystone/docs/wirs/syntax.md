@@ -273,6 +273,10 @@ those bytes, followed by zero bytes up to its size. An optional second operand n
 offset 8 of the global being initialized, pointer-sized and little-endian. A third operand names
 the next `ADDRESS` constant, so one global can hold many addresses; a global initialized by an
 `ADDRESS` alone starts zeroed.
+`FUNCADDR(1, 8)` is the function counterpart of `ADDRESS`: it stores the code address of the function
+with the numeric ID `1`, defined or imported, at byte offset 8 of the global being initialized. It
+takes an optional third operand naming the next `ADDRESS` or `FUNCADDR` constant, and shares the
+chain rules of `ADDRESS`. An ID that is not in the functions section is rejected by the verifier.
 `SIZEOF` and `ALIGNOF` take a declared type name. `ADD`, `SUB`, and `MUL` take
 two earlier constant names. Literal constants retain their explicit result type
 after `:`. In a type position, a primitive WIR spelling such as `c_int` may also

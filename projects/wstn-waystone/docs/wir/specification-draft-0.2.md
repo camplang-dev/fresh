@@ -856,6 +856,7 @@ Late constants are represented as a typed, side-effect-free directed acyclic gra
 | `OFFSETOF` | `FieldId` | bound byte offset within containing aggregate |
 | `BITWIDTH` | `TypeId` | value width in bits |
 | `ADDRESS` | symbol/rodata identity | relocatable address value |
+| `FUNCTION_ADDRESS` | function identity | relocatable code address of a defined or imported function |
 | `ADD`, `SUB`, `MUL` | two integer nodes | typed arithmetic |
 | `SDIV`, `UDIV`, `SREM`, `UREM` | two nodes | typed division/remainder |
 | `AND`, `OR`, `XOR`, `NOT` | integer nodes | bitwise operation |
@@ -866,6 +867,8 @@ Late constants are represented as a typed, side-effect-free directed acyclic gra
 | `SELECT` | condition, true, false | pure conditional value |
 | `CONVERT` | value, destination type | semantic constant conversion |
 | `PTR_ADD` | link value, element count | relocatable pointer arithmetic |
+
+`FUNCTION_ADDRESS` is the function counterpart of `ADDRESS` (const-expr kind 10; `ADDRESS` is kind 9). It names a function in the functions section, defined or imported, and is valid only in a global initializer, in the same chain as `ADDRESS`: its record stores the function ID in the data field, the byte offset of the stored pointer in the type slot, and the next expression of the chain in `left`. A verifier rejects a target that is not in the functions section. At instantiation the runtime stores the function's code address, pointer-sized, at that offset; the interpreter's code address is the function ID. The new kind is an additive extension of the constant-expression record: images that never use it are unchanged.
 
 The graph must be acyclic. Nodes are memoized during binding. Evaluation must use the semantic type's rules and detect division by zero, invalid shifts, overflow where the operation has a no-overflow contract, unrepresentable conversions, missing layouts, and unresolved symbols.
 
@@ -4162,7 +4165,7 @@ struct ConstExprRecord {
 };
 ```
 
-An operand is normally another `ConstantExprId`; `SIZEOF`, `ALIGNOF`, `OFFSETOF`, and `ADDRESS` carry the relevant entity ID in their operation-specific payload.
+An operand is normally another `ConstantExprId`; `SIZEOF`, `ALIGNOF`, `OFFSETOF`, `ADDRESS`, and `FUNCTION_ADDRESS` carry the relevant entity ID in their operation-specific payload.
 
 ## E.5 Constraint record
 
