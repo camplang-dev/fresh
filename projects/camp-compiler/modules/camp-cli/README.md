@@ -9,6 +9,7 @@ opens a workspace, and projects syntax, compilation, and diagnostic queries.
 ```sh
 campc build -o OUTPUT.wir PROJECT.campbuild
 campc run PROJECT.campbuild
+campc test PROJECT.campbuild --list
 ```
 
 `build` loads the closed static project graph through the existing build-model
@@ -54,6 +55,17 @@ Argument-file edges in `.campbuild` processing use `@path.campbuild` or
 `@{TARGET_EXPRESSION}path.campbuild` and are evaluated before project flags.
 Request cancellation is injected through the CLI adapter/service boundary; it
 is not a separate user-facing command-line option.
+
+## Test
+
+`campc test PROJECT.campbuild` compiles the project with `TEST_MODULE` true for the root module only, so its
+`@test` and `@testonly` declarations take part and every referenced module stays a production build.
+`--list` stops after discovery and prints each selected test's id (its namespace-qualified name), one per
+line; with `--result-format json` it prints the bootstrap's `camp.test-manifest` (version 2), which also gives
+each test's source file and line, `@summary`, `@skip` reason and whether its signature is one the runner can
+call. `--filter PATTERN` (repeatable) selects tests by id or simple name, where `*` matches any run, `?` any one
+character and `^` any one upper-case letter; the text after a `/` is a factory-test child filter and is not part
+of the selection. Running the selected tests is not implemented yet.
 
 ## The standard library
 

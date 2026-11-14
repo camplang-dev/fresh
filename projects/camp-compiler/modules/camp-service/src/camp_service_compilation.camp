@@ -50,6 +50,9 @@ export struct CompilationOptions
 	/// Stops after declaration binding and expansion, so a library without `main` can be analyzed. The
 	/// compilation carries no artifact; it exists to emit the root module's metadata.
 	bool metadataOnly;
+	/// Compiles the root module with `TEST_MODULE` true, so its `@test` and `@testonly` declarations take
+	/// part; every referenced module stays a production build. See [Compilation.getTestCount].
+	bool testMode;
 }
 
 /// Supplies a closed workspace project without requiring a preloaded graph.
@@ -71,6 +74,8 @@ export struct ProjectCompilationRequest
 	/// Stops after declaration binding and expansion, so a library without `main` can be analyzed and its
 	/// metadata emitted. See [CompilationOptions.metadataOnly].
 	bool metadataOnly;
+	/// Compiles the root module as a test build. See [CompilationOptions.testMode].
+	bool testMode;
 }
 
 /// Reports whether sources default to the explicit within policy: the root's `--explicit-within`
@@ -453,6 +458,9 @@ export escaped class Compilation
 	escaped SymbolIndexInput[] inputs;
 	escaped uint[] rootDocuments;
 	uint rootDocumentCount;
+	/// Copies of each document's logical path, indexed like [inputs]; kept only by a test build, whose
+	/// manifest names sources after the build graph that owned the originals is gone.
+	escaped string[] sourcePaths;
 	escaped AbiExpansion* expansion;
 	escaped SemanticTypeSystem* types;
 	escaped SemanticConstantSet* constants;
@@ -466,6 +474,7 @@ export escaped class Compilation
 	uint nativeImportCount;
 	byte entryArgumentCount;
 	bool initialized;
+	bool testMode;
 
 	Compilation(
 		escaped CompilerServiceCore* service,
@@ -530,6 +539,12 @@ export escaped class Compilation
 				delete this.inputs;
 			if (this.rootDocuments.elements != null)
 				delete this.rootDocuments;
+			if (this.sourcePaths.elements != null)
+			{
+				for (uint pathIndex = 0; pathIndex < this.treeCount; pathIndex++)
+					delete this.sourcePaths[pathIndex];
+				delete this.sourcePaths;
+			}
 			for (uint importIndex = 0; importIndex < this.nativeImportCount; importIndex++)
 			{
 				delete this.nativeImportPaths[importIndex];
@@ -543,6 +558,46 @@ export escaped class Compilation
 	/// Borrows the independently owned portable WIR artifact.
 	/// @remarks The artifact remains valid until this compilation is deleted.
 	public PackageWirArtifact* getArtifact() => this.artifact;
+	/// Counts the tests the root module declares; zero unless the compilation was made in test mode.
+	public uint getTestCount()
+	{
+		uint count = 0;
+		if (!this.testMode || this.signatures == null || this.expansion == null)
+			return 0;
+		for (uint index = 0; index < this.signatures.getSignatureCount(); index++)
+		{
+			CompilationTest ignored = default;
+			bool described = false;
+			within (this.ownerAllocator)
+				described = compilationDescribeTest(this, this.signatures.getSignatureAt(index), out ignored);
+			if (described)
+				count++;
+		}
+		return count;
+	}
+	/// Describes the test at [ordinal] in the manifest order; false when there is no such test.
+	public bool getTest(uint ordinal, out CompilationTest test)
+	{
+		test = default;
+		uint count = 0;
+		if (!this.testMode || this.signatures == null || this.expansion == null)
+			return false;
+		for (uint index = 0; index < this.signatures.getSignatureCount(); index++)
+		{
+			CompilationTest candidate = default;
+			bool described = false;
+			within (this.ownerAllocator)
+				described = compilationDescribeTest(this, this.signatures.getSignatureAt(index), out candidate);
+			if (!described)
+				continue;
+			if (count++ == ordinal)
+			{
+				test = candidate;
+				return true;
+			}
+		}
+		return false;
+	}
 	/// Borrows normalized diagnostics retained for this completed compilation.
 	export CompilerDiagnosticSet* getDiagnostics() => this.diagnostics;
 	/// Borrows the resolved configuration retained by this compilation.
@@ -1833,6 +1888,7 @@ internal CompilationResult compileProject(
 	if (!begun.succeeded())
 		return begun;
 	Compilation* compilation = begun.compilation;
+	compilation.testMode = options.testMode;
 
 	// Each phase either continues or names the failure exit. The symbol index is the one resource
 	// that outlives a phase, so the driver alone releases it.
@@ -2046,6 +2102,14 @@ CompilationPhaseOutcome compilationParseSources(
 	within Allocator* allocator)
 {
 	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
+	if (compilation.testMode)
+	{
+		string[] pathStorage = within (compilation.ownerAllocator)
+			new string[options.graph.getSourceCount() + 1];
+		if (pathStorage.elements == null)
+			return CompilationPhaseOutcome.RESOURCE_FAILED;
+		compilation.sourcePaths = (escaped string[])pathStorage;
+	}
 	for (uint sourceIndex = 0; sourceIndex < options.graph.getSourceCount(); sourceIndex++)
 	{
 		if (cancellation != null && cancellation.getCancelled())
@@ -2060,6 +2124,13 @@ CompilationPhaseOutcome compilationParseSources(
 		if (!parsed.succeeded() || parsed.tree == null)
 			return CompilationPhaseOutcome.INVALID_SOURCE;
 		compilation.trees[compilation.treeCount].tree = parsed.tree;
+		if (compilation.testMode)
+		{
+			string copiedPath = within (compilation.ownerAllocator) copyCompilationText(source.path);
+			if (copiedPath == null)
+				return CompilationPhaseOutcome.RESOURCE_FAILED;
+			compilation.sourcePaths[compilation.treeCount] = copiedPath;
+		}
 		compilation.inputs[compilation.treeCount] = {
 			document, (escaped string)source.path, parsed.tree, source.moduleId };
 		compilation.treeCount++;
@@ -2172,13 +2243,13 @@ CompilationPhaseOutcome compilationCollectAvailabilityValues(
 		availabilityValues[availabilityValueCount++] = {
 			compilation.configuration.getFlagName(flagIndex), enabled };
 	}
-	// `TEST_MODULE` is declared by the compiler in every build and is false in a production build.
+	// `TEST_MODULE` is declared by the compiler in every build; it is true only in the root module of a test build.
 	bool testModuleKnown = false;
 	for (uint knownIndex = 0; knownIndex < availabilityValueCount; knownIndex++)
 		if (compilationTextEquals(availabilityValues[knownIndex].name, "TEST_MODULE"))
 			testModuleKnown = true;
 	if (!testModuleKnown && availabilityValueCount < availabilityValues.length)
-		availabilityValues[availabilityValueCount++] = { "TEST_MODULE", false };
+		availabilityValues[availabilityValueCount++] = { "TEST_MODULE", compilation.testMode };
 	return CompilationPhaseOutcome.CONTINUE;
 }
 
@@ -2451,6 +2522,10 @@ uint[] compilationFindOmittedSignatures(
 		if (compilationUsesAvailabilityAtom(
 			compilation.inputs[..compilation.treeCount], availabilityValues[valueIndex].name))
 			productionValues[productionValueCount++] = availabilityValues[valueIndex];
+	// A test build runs the root module with `TEST_MODULE` true; every other module stays a production build.
+	for (uint valueIndex = 0; compilation.testMode && valueIndex < productionValueCount; valueIndex++)
+		if (compilationTextEquals(productionValues[valueIndex].name, "TEST_MODULE"))
+			productionValues[valueIndex].enabled = false;
 	if (productionValueCount == 0)
 		return default;
 	uint signatureCount = compilation.signatures.getSignatureCount();
@@ -2462,7 +2537,11 @@ uint[] compilationFindOmittedSignatures(
 	for (uint signatureIndex = 0; signatureIndex < signatureCount; signatureIndex++)
 	{
 		SemanticSignatureDescriptor signature = compilation.signatures.getSignatureAt(signatureIndex);
-		if ((uint)signature.getSymbol() == 0
+		bool inRootModule = false;
+		for (uint rootIndex = 0; compilation.testMode && rootIndex < compilation.rootDocumentCount
+			&& !inRootModule; rootIndex++)
+			inRootModule = compilation.rootDocuments[rootIndex] == (uint)signature.getDocument();
+		if ((uint)signature.getSymbol() == 0 || inRootModule
 			|| !compilationDocumentMayBeTestOnly(compilation, signature.getDocument(),
 				&cachedDocument, &cachedMayBeTestOnly)
 			|| !semanticDeclarationOmittedInProduction(

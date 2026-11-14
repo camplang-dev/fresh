@@ -68,6 +68,12 @@ supports `int main()` and `int main(int)`, with caller-provided scalar arguments
 in declaration order. Unsupported operations return structured source
 diagnostics and publish neither an artifact nor a session.
 
+`CompilationOptions.testMode` (and `ProjectCompilationRequest.testMode`) compiles the root module with
+`TEST_MODULE` true; with `metadataOnly` it stops after declaration binding, and `Compilation.getTestCount()` and
+`getTest()` then describe the root module's `@test` functions in source order with the bootstrap manifest
+identity (`CompilationTest`: qualified name, source file and line, `@summary`, `@skip`, runnable signature) and
+`matchesFilter()` applies the `campc test --filter` rules, so the command line and API share one selection.
+
 `CompilerService.compileBuildRequest()` accepts a closed `BuildModelInput`
 universe and a logical root `.campbuild` path, or command-line-style build
 tokens in `ProjectCompilationRequest.arguments` with a logical path for their
