@@ -65,7 +65,17 @@ line; with `--result-format json` it prints the bootstrap's `camp.test-manifest`
 each test's source file and line, `@summary`, `@skip` reason and whether its signature is one the runner can
 call. `--filter PATTERN` (repeatable) selects tests by id or simple name, where `*` matches any run, `?` any one
 character and `^` any one upper-case letter; the text after a `/` is a factory-test child filter and is not part
-of the selection. Running the selected tests is not implemented yet.
+of the selection.
+
+Without `--list`, the command runs every selected test in source order, each in an interpreter session of its own
+with its own state, and prints one result per test: `passed: ID`, `failed: ID` followed by `  at FILE:LINE MESSAGE`,
+`skipped: ID` or `invalid: ID`, then `test summary: P passed, F failed, S skipped, I invalid, E error, T total`.
+A test that declares `within` gets a tracking allocator that fills fresh blocks with `0xA5`; a block still live
+when the test ends fails it as a memory leak, and a free of a pointer the allocator did not hand out, or a second
+free, fails it as a memory error. `--ignore-leaks` lets a leaking test pass and prints a `  leak:` line for it. A
+test that traps fails. The exit status is zero only when every selected test passed or was skipped; the test's
+own log output goes to the error stream. A test project can be the project that holds the tests or a separate
+project that references the production project; only the root module sees `@test` and `@testonly`.
 
 ## The standard library
 

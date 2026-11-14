@@ -296,15 +296,15 @@ Tests:
 
 Completion criteria:
 
-- [ ] Discovery finds exactly the committed tests, attributes each to its
+- [x] Discovery finds exactly the committed tests, attributes each to its
   owning project, and gives each the bootstrap's manifest identity.
-- [ ] Every result class has a distinct stable result, and the command exits
+- [x] Every result class has a distinct stable result, and the command exits
   zero only when every selected test passed or was skipped.
-- [ ] The tracking allocator reports leaks and invalid operations as the
+- [x] The tracking allocator reports leaks and invalid operations as the
   bootstrap does, and fresh tracked storage carries the nonzero fill.
-- [ ] No state leaks between tests, and `campc test` and the service API agree
+- [x] No state leaks between tests, and `campc test` and the service API agree
   on selection, results, and output.
-- [ ] A commit with trailer `Beta-Stage: B8.6` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8.6` is reachable from `HEAD`.
 
 ## B8.7 — Complete `campc test` parity, including factory tests
 

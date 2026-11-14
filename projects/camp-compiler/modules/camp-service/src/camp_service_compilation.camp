@@ -16,7 +16,7 @@ export struct CompilationNativeImportInput
 	const char[] path;
 }
 
-escaped string copyCompilationText(const char[] text, within allocator)
+internal escaped string copyCompilationText(const char[] text, within allocator)
 {
 	char[] copied = new char[text.length + 1] { ? };
 	if (copied.elements == null)
@@ -53,6 +53,14 @@ export struct CompilationOptions
 	/// Compiles the root module with `TEST_MODULE` true, so its `@test` and `@testonly` declarations take
 	/// part; every referenced module stays a production build. See [Compilation.getTestCount].
 	bool testMode;
+	/// Camp source for one extra root-module document that the compilation adds after the project's own
+	/// sources and that sees every declaration of the root module, file-private ones included. A test build
+	/// supplies its generated harness here. It is borrowed for the call only; empty adds nothing.
+	const char[] generatedSource;
+	/// With [testMode], compiles a test runner: the project is compiled once to discover its tests, a
+	/// harness for them is generated, and the project is compiled again with that harness so that
+	/// `Compilation.runTest` can run each test in its own execution session. Ignored with [metadataOnly].
+	bool testHarness;
 }
 
 /// Supplies a closed workspace project without requiring a preloaded graph.
@@ -76,6 +84,8 @@ export struct ProjectCompilationRequest
 	bool metadataOnly;
 	/// Compiles the root module as a test build. See [CompilationOptions.testMode].
 	bool testMode;
+	/// Compiles a runnable test build. See [CompilationOptions.testHarness].
+	bool testHarness;
 }
 
 /// Reports whether sources default to the explicit within policy: the root's `--explicit-within`
@@ -461,6 +471,12 @@ export escaped class Compilation
 	/// Copies of each document's logical path, indexed like [inputs]; kept only by a test build, whose
 	/// manifest names sources after the build graph that owned the originals is gone.
 	escaped string[] sourcePaths;
+	/// The tests of a test build, described once on first use.
+	escaped CompilationTest[] testTable;
+	uint testTableCount;
+	bool testTableBuilt;
+	/// The extra document built from [CompilationOptions.generatedSource], or zero.
+	DocumentId generatedDocument;
 	escaped AbiExpansion* expansion;
 	escaped SemanticTypeSystem* types;
 	escaped SemanticConstantSet* constants;
@@ -539,6 +555,8 @@ export escaped class Compilation
 				delete this.inputs;
 			if (this.rootDocuments.elements != null)
 				delete this.rootDocuments;
+			if (this.testTable.elements != null)
+				delete this.testTable;
 			if (this.sourcePaths.elements != null)
 			{
 				for (uint pathIndex = 0; pathIndex < this.treeCount; pathIndex++)
@@ -558,12 +576,12 @@ export escaped class Compilation
 	/// Borrows the independently owned portable WIR artifact.
 	/// @remarks The artifact remains valid until this compilation is deleted.
 	public PackageWirArtifact* getArtifact() => this.artifact;
-	/// Counts the tests the root module declares; zero unless the compilation was made in test mode.
-	public uint getTestCount()
+	// Describes every test once, in the order its declaration appears; false when memory is short.
+	internal bool buildTestTable()
 	{
+		if (this.testTableBuilt)
+			return true;
 		uint count = 0;
-		if (!this.testMode || this.signatures == null || this.expansion == null)
-			return 0;
 		for (uint index = 0; index < this.signatures.getSignatureCount(); index++)
 		{
 			CompilationTest ignored = default;
@@ -573,30 +591,54 @@ export escaped class Compilation
 			if (described)
 				count++;
 		}
-		return count;
+		if (count != 0)
+		{
+			CompilationTest[] table = within (this.ownerAllocator) new CompilationTest[count];
+			if (table.elements == null)
+				return false;
+			uint filled = 0;
+			for (uint index = 0; index < this.signatures.getSignatureCount() && filled < count; index++)
+			{
+				CompilationTest candidate = default;
+				bool described = false;
+				within (this.ownerAllocator)
+					described = compilationDescribeTest(this, this.signatures.getSignatureAt(index), out candidate);
+				if (described)
+					table[filled++] = candidate;
+			}
+			this.testTable = (escaped CompilationTest[])table;
+		}
+		this.testTableCount = count;
+		this.testTableBuilt = true;
+		return true;
+	}
+	/// Counts the tests the root module declares; zero unless the compilation was made in test mode.
+	public uint getTestCount()
+	{
+		return this.testTableBuilt ? this.testTableCount : 0;
 	}
 	/// Describes the test at [ordinal] in the manifest order; false when there is no such test.
 	public bool getTest(uint ordinal, out CompilationTest test)
 	{
 		test = default;
-		uint count = 0;
-		if (!this.testMode || this.signatures == null || this.expansion == null)
+		if (!this.testTableBuilt || ordinal >= this.testTableCount)
 			return false;
-		for (uint index = 0; index < this.signatures.getSignatureCount(); index++)
-		{
-			CompilationTest candidate = default;
-			bool described = false;
-			within (this.ownerAllocator)
-				described = compilationDescribeTest(this, this.signatures.getSignatureAt(index), out candidate);
-			if (!described)
-				continue;
-			if (count++ == ordinal)
-			{
-				test = candidate;
-				return true;
-			}
-		}
-		return false;
+		test = this.testTable[ordinal];
+		return true;
+	}
+	/// Runs the test at [ordinal] in a fresh execution session of a compilation made with
+	/// `CompilationOptions.testHarness`, and classifies how it ended.
+	/// - ordinal: The test's position in the manifest order.
+	/// - options: The leak policy and the sink that receives the test's own log lines.
+	/// - result: The classified outcome.
+	public bool runTest(
+		uint ordinal,
+		CompilationTestRunOptions options,
+		out CompilationTestResult result,
+		CancellationToken* cancellation = null,
+		within Allocator* allocator)
+	{
+		return compilationRunTest(this, ordinal, options, out result, cancellation);
 	}
 	/// Borrows normalized diagnostics retained for this completed compilation.
 	export CompilerDiagnosticSet* getDiagnostics() => this.diagnostics;
@@ -699,7 +741,8 @@ export escaped class Compilation
 		fixed CampWirNativeImportProvider[COMPILATION_MAX_NATIVE_IMPORTS] imports = default;
 		for (uint index = 0; index < this.nativeImportCount; index++)
 			imports[index] = { this.nativeImportNames[index], this.nativeImportPaths[index] };
-		ResolvedTarget* sessionTarget = this.ownedTarget;
+		// A test build runs many sessions, each of them borrowing the target this compilation keeps.
+		ResolvedTarget* sessionTarget = this.testMode ? null : this.ownedTarget;
 		CampWirExecutionCreateResult created = createCampWirExecution(
 			this.artifact.wirModule(), this.target, cancellation, imports[..this.nativeImportCount],
 			(escaped)sessionTarget, options);
@@ -713,8 +756,11 @@ export escaped class Compilation
 							? CompilerDiagnosticCode.WIR_MATERIALIZATION_FAILED
 							: compilationExecutionDiagnostic(created.getDiagnostic().getCode()) };
 		CampWirExecutionSession* wirSession = (escaped)created.getSession();
-		this.ownedTarget = null;
-		this.target = null;
+		if (!this.testMode)
+		{
+			this.ownedTarget = null;
+			this.target = null;
+		}
 		if (!this.service.tryRetain())
 		{
 			delete wirSession;
@@ -1855,6 +1901,32 @@ internal CompilationResult compileProject(
 	CancellationToken* cancellation = null,
 	within Allocator* allocator)
 {
+	if (!options.testHarness || !options.testMode || options.metadataOnly)
+		return compileProjectOnce(service, options, cancellation);
+	// The first pass only discovers the tests; the second one adds the harness written for them.
+	CompilationOptions discovery = options;
+	discovery.metadataOnly = true;
+	discovery.testHarness = false;
+	CompilationResult discovered = compileProjectOnce(service, discovery, cancellation);
+	if (!discovered.succeeded())
+		return discovered;
+	Compilation* first = discovered.getCompilation() finally delete;
+	string harness = compilationBuildTestHarness(first) finally delete;
+	if (harness == null)
+		return { RESOURCE_LIMIT, null, null };
+	CompilationOptions runnable = options;
+	runnable.testHarness = false;
+	runnable.generatedSource = harness;
+	return compileProjectOnce(service, runnable, cancellation);
+}
+
+// Compiles the project exactly once.
+CompilationResult compileProjectOnce(
+	CompilerService* service,
+	CompilationOptions options,
+	CancellationToken* cancellation = null,
+	within Allocator* allocator)
+{
 	CompilerDiagnosticSet* diagnostics = createCompilerDiagnosticSet();
 	if (diagnostics == null)
 		return { RESOURCE_LIMIT, null, null };
@@ -1947,11 +2019,19 @@ internal CompilationResult compileProject(
 	if (phase != CompilationPhaseOutcome.CONTINUE)
 		return compilationAbandon(compilation, symbols, phase);
 	SymbolIndex* expandedSymbols = compilation.expansion.getSemanticSymbols();
+	// The generated test harness calls the file-private tests it was written for.
+	if ((uint)compilation.generatedDocument != 0)
+	{
+		symbols.grantFullVisibility(compilation.generatedDocument);
+		expandedSymbols.grantFullVisibility(compilation.generatedDocument);
+	}
 	if (cancellation != null && cancellation.getCancelled())
 		return compilationAbandon(compilation, symbols, CompilationPhaseOutcome.CANCELLED);
 	if (options.metadataOnly)
 	{
 		delete symbols;
+		if (compilation.testMode && !compilation.buildTestTable())
+			return compilationAbandon(compilation, null, CompilationPhaseOutcome.RESOURCE_FAILED);
 		return { OK, compilation, null };
 	}
 	bool deferredBodyError = false;
@@ -1986,6 +2066,8 @@ internal CompilationResult compileProject(
 		sourceCompleteConditions, cancellation);
 	if (phase != CompilationPhaseOutcome.CONTINUE)
 		return compilationAbandon(compilation, null, phase);
+	if (compilation.testMode && !compilation.buildTestTable())
+		return compilationAbandon(compilation, null, CompilationPhaseOutcome.RESOURCE_FAILED);
 	compilation.initialized = true;
 	return { OK, compilation, null };
 }
@@ -2082,6 +2164,8 @@ CompilationResult compilationBegin(
 	}
 	uint documentCount = options.graph.getSourceCount() > (uint)options.inputs.length
 		? options.graph.getSourceCount() : (uint)options.inputs.length;
+	if (options.generatedSource.length != 0)
+		documentCount++;
 	if (!compilation.allocateDocuments(documentCount) || !compilation.copyNativeImports(options.nativeImports))
 	{
 		appendCompilationDiagnostic(diagnostics, SERVICE_ALLOCATION_FAILED, ALLOCATION_FAILED);
@@ -2105,7 +2189,7 @@ CompilationPhaseOutcome compilationParseSources(
 	if (compilation.testMode)
 	{
 		string[] pathStorage = within (compilation.ownerAllocator)
-			new string[options.graph.getSourceCount() + 1];
+			new string[options.graph.getSourceCount() + 2];
 		if (pathStorage.elements == null)
 			return CompilationPhaseOutcome.RESOURCE_FAILED;
 		compilation.sourcePaths = (escaped string[])pathStorage;
@@ -2137,6 +2221,28 @@ CompilationPhaseOutcome compilationParseSources(
 		if (source.moduleId == root.id)
 			compilation.rootDocuments[compilation.rootDocumentCount++] = (uint)document;
 		if (!collectSyntaxDiagnostics(diagnostics, parsed.tree, document))
+			return CompilationPhaseOutcome.RESOURCE_FAILED;
+	}
+	if (options.generatedSource.length != 0)
+	{
+		DocumentId generated = (DocumentId)((uint)options.inputs.length + 1);
+		SyntaxTreeCreateResult parsed = parse(options.generatedSource, cancellation);
+		if (!parsed.succeeded() || parsed.tree == null)
+			return CompilationPhaseOutcome.INVALID_SOURCE;
+		compilation.trees[compilation.treeCount].tree = parsed.tree;
+		if (compilation.testMode)
+		{
+			string copiedPath = within (compilation.ownerAllocator) copyCompilationText("<test harness>");
+			if (copiedPath == null)
+				return CompilationPhaseOutcome.RESOURCE_FAILED;
+			compilation.sourcePaths[compilation.treeCount] = copiedPath;
+		}
+		compilation.inputs[compilation.treeCount] = {
+			generated, (escaped string)"<test harness>", parsed.tree, root.id };
+		compilation.treeCount++;
+		compilation.rootDocuments[compilation.rootDocumentCount++] = (uint)generated;
+		compilation.generatedDocument = generated;
+		if (!collectSyntaxDiagnostics(diagnostics, parsed.tree, generated))
 			return CompilationPhaseOutcome.RESOURCE_FAILED;
 	}
 	if (diagnostics.getDiagnosticCount() != 0)
@@ -2998,6 +3104,23 @@ BodyDiagnosticOutcome compilationReportBodyDiagnostic(
 	return outcome;
 }
 
+// Selects `int campTestMain(int)` of the generated test harness as the entry.
+bool compilationSelectHarnessEntry(Compilation* compilation, out CompilationEntry found)
+{
+	found = default;
+	for (uint index = 0; index < compilation.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor signature = compilation.signatures.getSignatureAt(index);
+		if (signature.getDocument() != compilation.generatedDocument
+			|| !compilationTextEquals(signature.getSourceName(), "campTestMain"))
+			continue;
+		found = { signature.getId(), (SourceId)0, 1, { signature.getDocument(), signature.getSpan() } };
+		return true;
+	}
+	appendCatalogDiagnostic(compilation.diagnostics, ENTRY_NOT_FOUND, default);
+	return false;
+}
+
 // Selects the entry function of the root module, or reports why it has none.
 bool compilationFindProgramEntry(
 	Compilation* compilation,
@@ -3009,6 +3132,8 @@ bool compilationFindProgramEntry(
 {
 	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
 	found = default;
+	if ((uint)compilation.generatedDocument != 0)
+		return compilationSelectHarnessEntry(compilation, out found);
 	SemanticSignatureId entry = (SemanticSignatureId)0;
 	SourceId entrySource = (SourceId)0;
 	DocumentId entryDocument = (DocumentId)0;

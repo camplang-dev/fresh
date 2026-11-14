@@ -74,6 +74,18 @@ diagnostics and publish neither an artifact nor a session.
 identity (`CompilationTest`: qualified name, source file and line, `@summary`, `@skip`, runnable signature) and
 `matchesFilter()` applies the `campc test --filter` rules, so the command line and API share one selection.
 
+`CompilationOptions.testHarness` (set by `campc test`, and by `ProjectCompilationRequest.testHarness`) makes the
+compilation run in two passes: the first discovers the tests, `camp_service_test_harness.camp` writes a generated
+module-level source from them, and the second pass compiles that source with the program. For each runnable,
+non-skipped test the generated wrapper creates a tracking allocator (an `Allocator` that fills fresh blocks with
+`0xA5` and records live blocks) when the test declares `within`, calls the test with `catch` for its `thrown`
+slot, and reports one record through the log. `Compilation.runTest(ordinal, options, out result)` runs one test in
+a session of its own, so no state survives from one test to the next, and classifies the outcome as a
+`CompilationTestOutcome`: `PASSED`, `SKIPPED`, `ASSERTION_FAILED`, `CHECKED_FAILED`, `TRAPPED`, `MEMORY_LEAK`,
+`MEMORY_ERROR`, `INVALID` or `ERROR`. A `CompilationTestResult` carries the outcome, the failure's message, source
+file and line, and the allocation counts. `CompilationTestRunOptions.ignoreLeaks` turns a leak into a pass that
+still reports it. The generated source is a document named `<test harness>`; production code never sees it.
+
 `CompilerService.compileBuildRequest()` accepts a closed `BuildModelInput`
 universe and a logical root `.campbuild` path, or command-line-style build
 tokens in `ProjectCompilationRequest.arguments` with a logical path for their

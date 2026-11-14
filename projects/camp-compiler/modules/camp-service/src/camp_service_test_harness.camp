@@ -1,0 +1,472 @@
+namespace Camp;
+
+/// The line a generated test harness writes before every record, and what that record carries.
+/// @remarks The runner prints one LOG line per field in this order: marker, status, kind, message, sourcefile,
+/// sourceline, allocation count, free count, live count, live bytes. `status` is `passed`, `leaked`,
+/// `failed` or `failed-memory`; `kind` names the failure class (`assertion`, `checked`,
+/// `memory-invalid-free`, `memory-invalid-realloc`) and is empty otherwise.
+internal const char[] compilationTestRecordMarker() => "camp-test-record:1";
+
+// Grows a character buffer so a generated source is built without knowing its size in advance.
+class CompilationTextBuilder
+{
+	Allocator* ownerAllocator;
+	escaped char[] storage;
+	uint length;
+	bool failed;
+
+	CompilationTextBuilder(within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+	}
+
+	~CompilationTextBuilder()
+	{
+		within (this.ownerAllocator)
+			if (this.storage.elements != null)
+				delete this.storage;
+	}
+
+	bool reserve(uint extra)
+	{
+		if (this.failed)
+			return false;
+		uint required = this.length + extra + 1;
+		if (required <= (uint)this.storage.length)
+			return true;
+		uint capacity = (uint)this.storage.length == 0 ? 4096 : (uint)this.storage.length;
+		while (capacity < required)
+			capacity *= 2;
+		char[] grown = within (this.ownerAllocator) new char[capacity];
+		if (grown.elements == null)
+		{
+			this.failed = true;
+			return false;
+		}
+		for (uint index = 0; index < this.length; index++)
+			grown[index] = this.storage[index];
+		within (this.ownerAllocator)
+			if (this.storage.elements != null)
+				delete this.storage;
+		this.storage = (escaped char[])grown;
+		return true;
+	}
+
+	void append(const char[] text)
+	{
+		if (!this.reserve((uint)text.length))
+			return;
+		for (uint index = 0; index < (uint)text.length; index++)
+			this.storage[this.length++] = text[index];
+	}
+
+	void appendUint(uint value)
+	{
+		fixed char[16] digits = default;
+		uint count = 0;
+		digits[count++] = (char)('0' + (value % 10));
+		value /= 10;
+		while (value != 0)
+		{
+			digits[count++] = (char)('0' + (value % 10));
+			value /= 10;
+		}
+		if (!this.reserve(count))
+			return;
+		while (count != 0)
+			this.storage[this.length++] = digits[--count];
+	}
+
+	void line(const char[] text)
+	{
+		this.append(text);
+		this.append("\n");
+	}
+
+	/// Appends [text] as a double-quoted Camp string literal.
+	void appendLiteral(const char[] text)
+	{
+		this.append("\"");
+		for (uint index = 0; index < (uint)text.length; index++)
+		{
+			char character = text[index];
+			if (character == '"' || character == '\\')
+				this.append("\\");
+			if (character == '\n')
+				this.append("\\n");
+			else
+				this.appendCharacter(character);
+		}
+		this.append("\"");
+	}
+
+	void appendCharacter(char character)
+	{
+		if (!this.reserve(1))
+			return;
+		this.storage[this.length++] = character;
+	}
+
+	/// Moves the text out as a NUL-terminated copy; null when memory ran short.
+	escaped string finish(within allocator)
+	{
+		if (this.failed)
+			return null;
+		return copyCompilationText(this.storage[..this.length]);
+	}
+}
+
+// Appends the namespace-qualified name of a symbol: the enclosing namespaces, then its own name.
+void compilationTestAppendQualified(CompilationTextBuilder* builder, SymbolIndex* symbols, SymbolDescriptor symbol)
+{
+	fixed SymbolDescriptor[8] chain = default;
+	uint chainLength = 0;
+	SymbolId owner = symbol.owner;
+	while ((uint)owner != 0 && chainLength < chain.length)
+	{
+		SymbolDescriptor next = symbols.getSymbol((uint)owner - 1);
+		if (next.kind != SymbolKind.NAMESPACE)
+			break;
+		chain[chainLength++] = next;
+		owner = next.owner;
+	}
+	for (uint index = chainLength; index != 0; index--)
+	{
+		builder.append(chain[index - 1].name);
+		builder.append("::");
+	}
+	builder.append(symbol.name);
+}
+
+// Reports whether the type symbol declares a member called [name].
+bool compilationTestTypeHasMember(SymbolIndex* symbols, SymbolId type, const char[] name)
+{
+	for (uint index = 0; index < symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor candidate = symbols.getSymbol(index);
+		if (candidate.owner == type && candidate.kind == SymbolKind.MEMBER
+			&& candidate.name.compareTo(name) == 0)
+			return true;
+	}
+	return false;
+}
+
+// Finds the failure type a test throws: the struct or class its last parameter points to.
+bool compilationTestFailureType(
+	const Compilation* compilation,
+	SemanticSignatureDescriptor signature,
+	out SymbolId failureSymbol)
+{
+	failureSymbol = (SymbolId)0;
+	uint count = signature.getSourceParameterCount();
+	if (count == 0)
+		return false;
+	SemanticParameterDescriptor parameter = compilation.signatures.getParameter(signature.getId(), count - 1);
+	SemanticTypeId current = parameter.getType();
+	for (uint depth = 0; depth < 8 && (uint)current != 0; depth++)
+	{
+		SemanticTypeDescriptor type = compilation.types.getType(current);
+		if ((type.getKind() == SemanticTypeKind.STRUCT || type.getKind() == SemanticTypeKind.CLASS)
+			&& (uint)type.symbol != 0)
+		{
+			failureSymbol = type.symbol;
+			return true;
+		}
+		if (type.getKind() != SemanticTypeKind.POINTER && type.getKind() != SemanticTypeKind.THROWN
+			&& type.getKind() != SemanticTypeKind.QUALIFIED && type.getKind() != SemanticTypeKind.ALIAS)
+			return false;
+		current = type.relatedType;
+	}
+	return false;
+}
+
+void compilationTestHarnessPrelude(CompilationTextBuilder* builder, bool tracker)
+{
+	builder.line("extern void __intrinsic_log_string(string value);");
+	builder.line("extern void __intrinsic_log_u32(uint value);");
+	builder.line("extern void __intrinsic_log_u64(ulong value);");
+	builder.line("");
+	builder.line("// Writes one test record; the runner reads the lines back in this order.");
+	builder.append("void campTestRecord(string status, string kind, string message, string sourcefile, uint sourceline, ");
+	builder.line("uint allocations, uint frees, uint live, ulong liveBytes)");
+	builder.line("{");
+	builder.append("\t__intrinsic_log_string(");
+	builder.appendLiteral(compilationTestRecordMarker());
+	builder.line(");");
+	builder.line("\t__intrinsic_log_string(status);");
+	builder.line("\t__intrinsic_log_string(kind);");
+	builder.line("\t__intrinsic_log_string(message);");
+	builder.line("\t__intrinsic_log_string(sourcefile);");
+	builder.line("\t__intrinsic_log_u32(sourceline);");
+	builder.line("\t__intrinsic_log_u32(allocations);");
+	builder.line("\t__intrinsic_log_u32(frees);");
+	builder.line("\t__intrinsic_log_u32(live);");
+	builder.line("\t__intrinsic_log_u64(liveBytes);");
+	builder.line("}");
+	builder.line("");
+	if (!tracker)
+		return;
+	builder.line("using Std;");
+	builder.line("");
+	builder.line("// One allocation the tracking allocator handed out.");
+	builder.line("struct CampTestAllocation");
+	builder.line("{");
+	builder.line("\tvoid* pointer;");
+	builder.line("\tnuint size;");
+	builder.line("\tbool live;");
+	builder.line("\tCampTestAllocation* next;");
+	builder.line("}");
+	builder.line("");
+	builder.line("// The test allocator: fills new memory with 0xA5, tracks every block, and reports leaks and bad frees.");
+	builder.line("escaped sealed class CampTestTracker: Allocator");
+	builder.line("{");
+	builder.line("\tCampTestAllocation* records;");
+	builder.line("\tuint allocationCount;");
+	builder.line("\tuint freeCount;");
+	builder.line("\tbool errored;");
+	builder.line("\tstring errorKind;");
+	builder.line("\tstring errorMessage;");
+	builder.line("");
+	builder.line("\tCampTestTracker() {}");
+	builder.line("");
+	builder.line("\t~CampTestTracker()");
+	builder.line("\t{");
+	builder.line("\t\tCampTestAllocation* current = this.records;");
+	builder.line("\t\twhile (current != null)");
+	builder.line("\t\t{");
+	builder.line("\t\t\tCampTestAllocation* next = current.next;");
+	builder.line("\t\t\tif (current.live)");
+	builder.line("\t\t\t\tStd::free(current.pointer);");
+	builder.line("\t\t\tStd::free(current);");
+	builder.line("\t\t\tcurrent = next;");
+	builder.line("\t\t}");
+	builder.line("\t}");
+	builder.line("");
+	builder.line("\tCampTestAllocation* find(void* pointer, bool liveOnly)");
+	builder.line("\t{");
+	builder.line("\t\tfor (CampTestAllocation* current = this.records; current != null; current = current.next)");
+	builder.line("\t\t\tif (current.pointer == pointer && (current.live || !liveOnly))");
+	builder.line("\t\t\t\treturn current;");
+	builder.line("\t\treturn null;");
+	builder.line("\t}");
+	builder.line("");
+	builder.line("\tvoid fail(escaped string kind, escaped string message)");
+	builder.line("\t{");
+	builder.line("\t\tif (this.errored)");
+	builder.line("\t\t\treturn;");
+	builder.line("\t\tthis.errored = true;");
+	builder.line("\t\tthis.errorKind = kind;");
+	builder.line("\t\tthis.errorMessage = message;");
+	builder.line("\t}");
+	builder.line("");
+	builder.line("\tescaped void* alloc(nuint size): Allocator");
+	builder.line("\t{");
+	builder.line("\t\tvoid* pointer = Std::malloc(size);");
+	builder.line("\t\tif (pointer == null)");
+	builder.line("\t\t\treturn null;");
+	builder.line("\t\tbyte* bytes = (byte*)pointer;");
+	builder.line("\t\tfor (nuint index = 0; index < size; index++)");
+	builder.line("\t\t\tbytes[index] = (byte)0xA5;");
+	builder.line("\t\tCampTestAllocation* record = (CampTestAllocation*)Std::malloc(sizeof(CampTestAllocation));");
+	builder.line("\t\tif (record == null)");
+	builder.line("\t\t\treturn (escaped)pointer;");
+	builder.line("\t\trecord.pointer = pointer;");
+	builder.line("\t\trecord.size = size;");
+	builder.line("\t\trecord.live = true;");
+	builder.line("\t\trecord.next = this.records;");
+	builder.line("\t\tthis.records = (escaped)record;");
+	builder.line("\t\tthis.allocationCount++;");
+	builder.line("\t\treturn (escaped)pointer;");
+	builder.line("\t}");
+	builder.line("");
+	builder.line("\tescaped void* realloc(void* pointer, nuint newSize): Allocator");
+	builder.line("\t{");
+	builder.line("\t\tif (pointer == null)");
+	builder.line("\t\t\treturn this.alloc(newSize);");
+	builder.line("\t\tCampTestAllocation* record = this.find(pointer, true);");
+	builder.line("\t\tif (record == null)");
+	builder.line("\t\t{");
+	builder.line("\t\t\tif (this.find(pointer, false) == null)");
+	builder.append("\t\t\t\tthis.fail(\"memory-invalid-realloc\", ");
+	builder.appendLiteral("invalid allocator realloc: pointer was not allocated by the test allocator");
+	builder.line(");");
+	builder.line("\t\t\telse");
+	builder.append("\t\t\t\tthis.fail(\"memory-invalid-realloc\", ");
+	builder.appendLiteral("invalid allocator realloc: pointer was already freed");
+	builder.line(");");
+	builder.line("\t\t\treturn null;");
+	builder.line("\t\t}");
+	builder.line("\t\tif (newSize == 0)");
+	builder.line("\t\t{");
+	builder.line("\t\t\tStd::free(pointer);");
+	builder.line("\t\t\trecord.live = false;");
+	builder.line("\t\t\tthis.freeCount++;");
+	builder.line("\t\t\treturn null;");
+	builder.line("\t\t}");
+	builder.line("\t\tnuint oldSize = record.size;");
+	builder.line("\t\tvoid* moved = Std::realloc(pointer, newSize);");
+	builder.line("\t\tif (moved == null)");
+	builder.line("\t\t\treturn null;");
+	builder.line("\t\trecord.pointer = moved;");
+	builder.line("\t\trecord.size = newSize;");
+	builder.line("\t\tbyte* bytes = (byte*)moved;");
+	builder.line("\t\tfor (nuint index = oldSize; index < newSize; index++)");
+	builder.line("\t\t\tbytes[index] = (byte)0xA5;");
+	builder.line("\t\treturn (escaped)moved;");
+	builder.line("\t}");
+	builder.line("");
+	builder.line("\tvoid free(void* pointer): Allocator");
+	builder.line("\t{");
+	builder.line("\t\tif (pointer == null)");
+	builder.line("\t\t\treturn;");
+	builder.line("\t\tCampTestAllocation* record = this.find(pointer, true);");
+	builder.line("\t\tif (record == null)");
+	builder.line("\t\t{");
+	builder.line("\t\t\tif (this.find(pointer, false) == null)");
+	builder.append("\t\t\t\tthis.fail(\"memory-invalid-free\", ");
+	builder.appendLiteral("invalid allocator free: pointer was not allocated by the test allocator");
+	builder.line(");");
+	builder.line("\t\t\telse");
+	builder.append("\t\t\t\tthis.fail(\"memory-invalid-free\", ");
+	builder.appendLiteral("invalid allocator free: pointer was already freed");
+	builder.line(");");
+	builder.line("\t\t\treturn;");
+	builder.line("\t\t}");
+	builder.line("\t\trecord.live = false;");
+	builder.line("\t\tthis.freeCount++;");
+	builder.line("\t\tStd::free(pointer);");
+	builder.line("\t}");
+	builder.line("");
+	builder.line("\tuint liveCount()");
+	builder.line("\t{");
+	builder.line("\t\tuint live = 0;");
+	builder.line("\t\tfor (CampTestAllocation* current = this.records; current != null; current = current.next)");
+	builder.line("\t\t\tif (current.live)");
+	builder.line("\t\t\t\tlive++;");
+	builder.line("\t\treturn live;");
+	builder.line("\t}");
+	builder.line("");
+	builder.line("\tulong liveBytes()");
+	builder.line("\t{");
+	builder.line("\t\tulong bytes = 0;");
+	builder.line("\t\tfor (CampTestAllocation* current = this.records; current != null; current = current.next)");
+	builder.line("\t\t\tif (current.live)");
+	builder.line("\t\t\t\tbytes += (ulong)current.size;");
+	builder.line("\t\treturn bytes;");
+	builder.line("\t}");
+	builder.line("}");
+	builder.line("");
+}
+
+// Writes `int campTestRunN()`, which runs one test and reports its record.
+void compilationTestHarnessWrapper(
+	CompilationTextBuilder* builder,
+	Compilation* compilation,
+	CompilationTest* test,
+	uint ordinal)
+{
+	SymbolIndex* symbols = compilation.expansion.getSemanticSymbols();
+	SemanticSignatureDescriptor signature = compilation.signatures.getSignature(test.getSignature());
+	SymbolId failureSymbol = (SymbolId)0;
+	compilationTestFailureType(compilation, signature, out failureSymbol);
+	SymbolDescriptor failure = symbols.getSymbol((uint)failureSymbol - 1);
+	bool assertion = failure.name.compareTo("Assertion") == 0 && (uint)failure.owner != 0
+		&& symbols.getSymbol((uint)failure.owner - 1).name.compareTo("Std") == 0;
+	builder.append("int campTestRun");
+	builder.appendUint(ordinal);
+	builder.line("()");
+	builder.line("{");
+	builder.append("\t");
+	compilationTestAppendQualified(builder, symbols, failure);
+	builder.line("* campFailure = null;");
+	if (test.hasAllocatorSlot())
+	{
+		builder.line("\tCampTestTracker* campTracker = within (default) new CampTestTracker();");
+		builder.append("\twithin (campTracker) ");
+	}
+	else
+		builder.append("\t");
+	compilationTestAppendQualified(builder, symbols, symbols.getSymbol((uint)signature.getSymbol() - 1));
+	builder.line("(catch campFailure);");
+	bool message = compilationTestTypeHasMember(symbols, failureSymbol, "message");
+	bool sourcefile = compilationTestTypeHasMember(symbols, failureSymbol, "sourcefile");
+	bool sourceline = compilationTestTypeHasMember(symbols, failureSymbol, "sourceline");
+	builder.line("\tif (campFailure != null)");
+	builder.line("\t{");
+	builder.append("\t\tcampTestRecord(\"failed\", ");
+	builder.appendLiteral(assertion ? "assertion" : "checked");
+	builder.append(", ");
+	builder.append(message ? "campFailure.message" : "\"\"");
+	builder.append(", ");
+	builder.append(sourcefile ? "campFailure.sourcefile" : "\"\"");
+	builder.append(", ");
+	builder.append(sourceline ? "campFailure.sourceline" : "0");
+	if (test.hasAllocatorSlot())
+		builder.line(", campTracker.allocationCount, campTracker.freeCount, campTracker.liveCount(), campTracker.liveBytes());");
+	else
+		builder.line(", 0, 0, 0, 0);");
+	if (test.hasAllocatorSlot())
+		builder.line("\t\twithin (default) delete campTracker;");
+	builder.line("\t\treturn 0;");
+	builder.line("\t}");
+	if (test.hasAllocatorSlot())
+	{
+		builder.line("\tif (campTracker.errored)");
+		builder.line("\t\tcampTestRecord(\"failed-memory\", campTracker.errorKind, campTracker.errorMessage, \"\", 0, campTracker.allocationCount, campTracker.freeCount, campTracker.liveCount(), campTracker.liveBytes());");
+		builder.line("\telse if (campTracker.liveCount() != 0)");
+		builder.line("\t\tcampTestRecord(\"leaked\", \"\", \"\", \"\", 0, campTracker.allocationCount, campTracker.freeCount, campTracker.liveCount(), campTracker.liveBytes());");
+		builder.line("\telse");
+		builder.line("\t\tcampTestRecord(\"passed\", \"\", \"\", \"\", 0, campTracker.allocationCount, campTracker.freeCount, 0, 0);");
+		builder.line("\twithin (default) delete campTracker;");
+	}
+	else
+		builder.line("\tcampTestRecord(\"passed\", \"\", \"\", \"\", 0, 0, 0, 0, 0);");
+	builder.line("\treturn 0;");
+	builder.line("}");
+	builder.line("");
+}
+
+/// Generates the Camp source of the test harness for the tests of [compilation].
+/// @remarks The harness is one extra root-module document: a driver `int campTestMain(int)` that runs the
+/// test at the given manifest ordinal and writes one record (see `compilationTestRecordMarker`), and the
+/// tracking allocator that tests with a `within` slot are given. Tests that are skipped or have no
+/// runnable signature get no wrapper.
+internal escaped string compilationBuildTestHarness(Compilation* compilation, within Allocator* allocator)
+{
+	CompilationTextBuilder* builder = new CompilationTextBuilder() finally delete;
+	if (builder == null)
+		return null;
+	uint count = compilation.getTestCount();
+	bool tracker = false;
+	for (uint index = 0; index < count && !tracker; index++)
+	{
+		CompilationTest test = default;
+		if (compilation.getTest(index, out test) && test.isRunnable() && !test.isSkipped()
+			&& test.hasAllocatorSlot())
+			tracker = true;
+	}
+	compilationTestHarnessPrelude(builder, tracker);
+	for (uint index = 0; index < count; index++)
+	{
+		CompilationTest test = default;
+		if (!compilation.getTest(index, out test) || !test.isRunnable() || test.isSkipped())
+			continue;
+		compilationTestHarnessWrapper(builder, compilation, &test, index);
+	}
+	builder.line("int campTestMain(int campTestIndex)");
+	builder.line("{");
+	for (uint index = 0; index < count; index++)
+	{
+		CompilationTest test = default;
+		if (!compilation.getTest(index, out test) || !test.isRunnable() || test.isSkipped())
+			continue;
+		builder.append("\tif (campTestIndex == ");
+		builder.appendUint(index);
+		builder.append(") return campTestRun");
+		builder.appendUint(index);
+		builder.line("();");
+	}
+	builder.line("\treturn 2;");
+	builder.line("}");
+	return builder.finish();
+}
