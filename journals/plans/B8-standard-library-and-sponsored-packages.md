@@ -258,20 +258,20 @@ Tests:
 
 Completion criteria:
 
-- [ ] On each primary host every reachable private extern resolves to one
+- [x] On each primary host every reachable private extern resolves to one
   selected provider through ordinary Waystone FFI, and inactive target imports
   are never resolved.
-- [ ] An extern with a conditional `@symbol` binds the name its configuration
+- [x] An extern with a conditional `@symbol` binds the name its configuration
   selects, and the names it does not select are never resolved.
-- [ ] A program with no library reference and no `--nostdlib` uses `Std`
+- [x] A program with no library reference and no `--nostdlib` uses `Std`
   declarations; `--nostdlib` removes them; both match the documented rules.
-- [ ] A consumer sees each flag the library declares, with the library's own
+- [x] A consumer sees each flag the library declares, with the library's own
   value; redeclaring one is a diagnostic; `--nostdlib` removes them.
-- [ ] `Console.writeLine("HELLO WORLD")` prints exactly that line plus the
+- [x] `Console.writeLine("HELLO WORLD")` prints exactly that line plus the
   platform newline through `campc run`, using the synchronized library.
-- [ ] The library location rule is documented and no tracked file fixes a
+- [x] The library location rule is documented and no tracked file fixes a
   machine path.
-- [ ] A commit with trailer `Beta-Stage: B8.5` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8.5` is reachable from `HEAD`.
 
 ## B8.6 — Camp test discovery and execution
 
