@@ -75,7 +75,7 @@ entry points where the boundary is platform-sensitive:
   six smokes: Hello World through the real standard library (the implicit `std` reference), Hello World through a
   native import (stdout and exit status), `--arg`, a trap, `build -o`, and running a native-import WIR file.
   Goldens test the language without the library, so the script runs them with `--nostdlib`; it exports
-  `CAMP_STD_LIB` as this checkout's `projects/std-lib` unless the caller already set it. This is the one place the OS argument vector, exit status and
+  `CAMP_HOME` as a scratch root (`tmp/cli-parity-home`) whose `lib/std` is this checkout's `projects/std-lib` unless the caller already set it. This is the one place the OS argument vector, exit status and
   separate stdout/stderr streams of the real executable are checked, which an `@test` cannot launch.
   Owner: compiler maintainers. Revisit and remove when the Camp test runner can launch an installed
   executable with captured streams. `CAMPC` overrides the executable. Without `CAMPC` the script

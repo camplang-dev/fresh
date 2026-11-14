@@ -69,13 +69,15 @@ program.
 The CLI finds the library's directory, the one holding `std-lib.campbuild`, in
 this order:
 
-1. the directory named by the `CAMP_STD_LIB` environment variable, which is the
-   documented override and what repository tools set for in-tree use;
-2. `lib/std` of the installation the running `campc` belongs to, the directory
-   beside the executable's `bin` directory.
+1. `lib/std` below the installation root named by the `CAMP_HOME` environment
+   variable, the bootstrap's documented override, which repository tools point
+   at a scratch root for in-tree use;
+2. otherwise `lib/std` of the installation the running `campc` belongs to, the
+   root beside the executable's `bin` directory.
 
-When neither holds a `std-lib.campbuild`, a build that needs the library fails
-with a message naming both locations and `--nostdlib`. No tracked file names a
+When the chosen location holds no `std-lib.campbuild`, a build that needs the
+library fails with a message naming `CAMP_HOME`, the installed `lib/std` and
+`--nostdlib`. No tracked file names a
 machine path.
 
 A consumer sees every flag the library declares (`STD_FILE`, `STD_TIMER`,

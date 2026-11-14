@@ -63,6 +63,28 @@ pointer result is accepted as a WIR address only when it points into a currently
 live runtime object; an unrelated host pointer becomes null. Long-lived native
 ownership and arbitrary callback signatures are outside the v1 bridge.
 
+### Opaque native handles (provisional)
+
+A pointer value below 2^32 passes through a native call unchanged, as an opaque
+native handle, in both directions. The runtime's emulated address space places
+every runtime object at or above 2^32, so a value below that bound can never
+name runtime memory. The rule exists for native APIs that return small
+handle-like pointers, such as a Windows console `HANDLE`, which the program
+hands back to the native library without dereferencing.
+
+Limits of the rule:
+
+- The runtime never converts a handle into memory it can read. A program that
+  dereferences one, or passes it where the native call writes through it, gets
+  whatever the host does with that value.
+- A native pointer result at or above 2^32 that is not inside a live runtime
+  object still becomes null. A host allocation (for example the result of
+  `getenv` on a 64-bit host) is therefore lost, while a small handle survives.
+  The asymmetry is deliberate for now: results that name native memory need a
+  separate design, tracked as a Waystone FFI follow-up (BETA-019 queue Q-20,
+  stage B8.8).
+- The rule is provisional until that design settles.
+
 ## Host setup
 
 Callers that want target-owned native invocation create and retain a

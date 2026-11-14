@@ -23,8 +23,9 @@ byte-for-byte. Beta needs no C input and no C compiler for it.
 ## Use
 
 A module references this library implicitly unless it passes `--nostdlib`; the
-CLI finds it through `CAMP_STD_LIB` or the installation's `lib/std` (see the
-camp-cli README). Repository tools set `CAMP_STD_LIB` to this directory.
+CLI finds it as `lib/std` below `CAMP_HOME` or below the installation root
+beside the running executable's `bin` (see the camp-cli README). Repository
+tools set `CAMP_HOME` to a scratch root whose `lib/std` is this directory.
 
 ## Synchronization
 

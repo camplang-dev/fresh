@@ -11,8 +11,13 @@
 set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-# The implicit `std` reference resolves from `CAMP_STD_LIB`; point it at the in-tree library unless the caller chose one.
-export CAMP_STD_LIB="${CAMP_STD_LIB:-$repo_root/projects/std-lib}"
+# The implicit `std` reference resolves from `lib/std` below `CAMP_HOME`; unless the caller chose a root, use a scratch root
+# whose `lib/std` is this checkout's library.
+if [ -z "${CAMP_HOME:-}" ]; then
+	export CAMP_HOME="$repo_root/tmp/cli-parity-home"
+	mkdir -p "$CAMP_HOME/lib"
+	ln -sfn "$repo_root/projects/std-lib" "$CAMP_HOME/lib/std"
+fi
 campc="${CAMPC:-}"
 if [ -z "$campc" ]; then
 	for candidate in "$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc "$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc.exe; do
