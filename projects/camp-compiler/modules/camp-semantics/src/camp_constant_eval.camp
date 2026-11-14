@@ -25,6 +25,9 @@ internal struct ConstantValue
 	/// bits of an unsigned value above `long` maximum.
 	long integer;
 	bool wide;
+	/// The value was computed in an unsigned 64-bit type (`ulong`, or `nuint` on a 64-bit target), so
+	/// a result above `long` maximum is a value, not an overflow.
+	bool unsignedWide;
 	double floating;
 	/// The floating value is single precision.
 	bool single;
@@ -376,9 +379,13 @@ internal ConstantValue applyConstantUnary(
 		}
 		else
 		{
-			if (operand.integer == long.MIN)
+			// The minimum of a target-width type, negated, wraps as the type does.
+			if (operand.integer == long.MIN && !operand.residual)
 				return constantOverflow(state);
-			result = constantIntegerValue(-operand.integer, false);
+			long negated = long.MIN;
+			if (operand.integer != long.MIN)
+				negated = 0L - operand.integer;
+			result = constantIntegerValue(negated, false);
 		}
 	}
 	else if (complement)
@@ -470,6 +477,20 @@ internal ConstantValue parseConstantPrimary(ConstantExpressionState* state)
 			return default;
 		return value;
 	}
+	// A configuration query takes the value of its formula for the selected configuration, as it
+	// does in a body, so a conditional over it picks one arm.
+	if (takeConstantWord(state, "configured"))
+	{
+		if (!takeConstantText(state, "("))
+		{
+			failConstant(state, state.cursor, 1);
+			return default;
+		}
+		bool query = parseConstantConfiguredOr(state);
+		if (!state.failed && !takeConstantText(state, ")"))
+			failConstant(state, state.cursor, 1);
+		return state.failed ? default : constantBooleanValue(query);
+	}
 	if (takeConstantWord(state, "true"))
 		return constantBooleanValue(true);
 	if (takeConstantWord(state, "false"))
@@ -513,6 +534,24 @@ internal ConstantValue parseConstantPrimary(ConstantExpressionState* state)
 		}
 		return constantValueOf(state, state.constants.getMutableConstant(index).descriptor);
 	}
+	// Workaround BUG-577: Camp follows C, so the read of a variable is not a constant expression
+	// (steering 04). The bootstrap folds it and the shared library's `TIME_MS_*` constants rely on
+	// that until its library makes them `inline`. Remove this fold with that update.
+	uint fieldIndex = length != 0 && state.owner.descriptor.field
+		? findConstantFieldDependency(state, name[..length]) : uint.MAX;
+	if (fieldIndex != uint.MAX)
+	{
+		SemanticBodyDiagnostic fieldDiagnostic = default;
+		if (!evaluateConstantRecord(state.constants, state.types,
+			state.symbols, state.target, fieldIndex, out fieldDiagnostic))
+		{
+			if (fieldDiagnostic.code == SemanticBodyDiagnosticCode.NONE)
+				state.dependencyFailed = true;
+			failConstantWithCode(state, fieldDiagnostic.code, start, length);
+			return default;
+		}
+		return constantValueOf(state, state.constants.getMutableConstant(fieldIndex).descriptor);
+	}
 	ConstantValue member = default;
 	if (length != 0 && state.owner.descriptor.field
 		&& parseConstantEnumMember(state, name[..length], &member))
@@ -550,6 +589,11 @@ internal ConstantValue constantValueOf(
 	else
 	{
 		result = constantIntegerValue(constant.integerValue, wideType && constant.integerValue < 0);
+		result.unsignedWide = declared.kind == SemanticTypeKind.PRIMITIVE
+			&& (declared.primitive == SemanticPrimitiveKind.ULONG
+				|| (declared.primitive == SemanticPrimitiveKind.NUINT
+					&& constantTruncateToPrimitive(state.types, constant.type, declared.primitive, -1,
+						state.target) == -1));
 		if (constant.kind == SemanticConstantKind.CHARACTER)
 			result.kind = ConstantValueKind.CHARACTER;
 	}
@@ -654,6 +698,25 @@ internal uint findConstantDependency(
 	return uint.MAX;
 }
 
+/// Finds the record of the read-only top-level variable [name] with a scalar type, or uint.MAX.
+internal uint findConstantFieldDependency(ConstantExpressionState* state, const char[] name)
+{
+	SymbolLookupResult found = findConstantNamedSymbol(state, name);
+	if (!found.succeeded())
+		return uint.MAX;
+	for (uint index = 0; index < state.constants.getConstantCount(); index++)
+	{
+		SemanticConstantRecord* candidate = state.constants.getMutableConstant(index);
+		if (!candidate.descriptor.field || candidate.descriptor.symbol != found.symbol.id
+			|| !semanticTypeIsConstQualified(state.types, candidate.descriptor.type))
+			continue;
+		SemanticTypeDescriptor held = constantValueType(state.types, candidate.descriptor.type,
+			state.target);
+		return held.kind == SemanticTypeKind.PRIMITIVE ? index : uint.MAX;
+	}
+	return uint.MAX;
+}
+
 /// Attempts to consume a `(TypeName)` cast prefix at the current cursor, where `TypeName`
 /// names a numeric or character primitive. Backtracks fully and returns false for an ordinary
 /// grouping paren or an unsupported cast target.
@@ -691,10 +754,46 @@ internal bool tryParseConstantCastType(
 			}
 		}
 	}
+	// A newtype names its underlying primitive: casting to it keeps the number.
+	if (length != 0 && !state.failed)
+	{
+		SymbolLookupResult found = findConstantNamedSymbol(state, name[..length]);
+		SemanticTypeId candidate = found.succeeded() ? state.types.findBySymbol(found.symbol.id) : default;
+		if (!candidate.isNone())
+		{
+			SemanticTypeDescriptor candidateType = state.types.getType(candidate);
+			SemanticTypeDescriptor underlying = state.types.getType(candidateType.relatedType);
+			if (candidateType.kind == SemanticTypeKind.NEWTYPE && underlying.kind == SemanticTypeKind.PRIMITIVE
+				&& constantCastablePrimitive(underlying.primitive) && takeConstantText(state, ")"))
+			{
+				type = candidateType.relatedType;
+				primitive = underlying.primitive;
+				for (uint index = 0; index < length; index++)
+					spelling[index] = name[index];
+				spellingLength = length;
+				return true;
+			}
+		}
+	}
 	state.cursor = savedCursor;
 	state.failed = savedFailed;
 	state.failureSpan = savedFailureSpan;
 	return false;
+}
+
+/// Finds [name] in the declaring scope of the constant being evaluated or the nearest one around it.
+internal SymbolLookupResult findConstantNamedSymbol(ConstantExpressionState* state, const char[] name)
+{
+	SymbolId scope = state.symbols.getSymbol((uint)state.owner.descriptor.symbol - 1).owner;
+	SymbolLookupResult found = default;
+	while (true)
+	{
+		found = state.symbols.lookup(scope, name, state.owner.descriptor.document);
+		if (found.succeeded() || (uint)scope == 0)
+			break;
+		scope = state.symbols.getSymbol((uint)scope - 1).owner;
+	}
+	return found;
 }
 
 internal bool constantCastablePrimitive(SemanticPrimitiveKind primitive) =>
@@ -767,6 +866,10 @@ internal ConstantValue applyConstantCast(
 		bool wideResult = (primitive == SemanticPrimitiveKind.ULONG
 			|| primitive == SemanticPrimitiveKind.NUINT) && bits < 0;
 		result = constantIntegerValue(bits, wideResult);
+		// `ulong` is 64 bits; `nuint` is when truncating all ones keeps them all.
+		result.unsignedWide = primitive == SemanticPrimitiveKind.ULONG
+			|| (primitive == SemanticPrimitiveKind.NUINT
+				&& constantTruncateToPrimitive(state.types, type, primitive, -1, state.target) == -1);
 		if (semanticPrimitiveCharacter(primitive))
 			result.kind = ConstantValueKind.CHARACTER;
 	}
@@ -903,7 +1006,11 @@ internal ConstantValue parseConstantNumber(ConstantExpressionState* state, bool 
 		bool isSingle = literal.suffix == SemanticNumericSuffix.FLOAT;
 		return constantFloatingValue(signedValue, isSingle);
 	}
-	if (!semanticNumericLiteralInRange(literal, negated))
+	// An unsuffixed literal beyond `long` is a value of an unsigned 64-bit target; whether it fits is
+	// decided where it is converted.
+	bool beyondLong = !negated && literal.status == SemanticIntegerLiteralStatus.VALID
+		&& literal.suffix == SemanticNumericSuffix.NONE && literal.magnitude > 9223372036854775807ul;
+	if (!beyondLong && !semanticNumericLiteralInRange(literal, negated))
 		return constantOverflow(state);
 	if (negated)
 		return constantIntegerValue(0L - (long)literal.magnitude, false);
@@ -1349,7 +1456,7 @@ internal ConstantValue constantArithmetic(
 	}
 	if (left.kind == ConstantValueKind.FLOATING || right.kind == ConstantValueKind.FLOATING)
 		return constantFloatingBinary(state, operation, left, right);
-	if (left.wide || right.wide)
+	if (left.wide || right.wide || left.unsignedWide || right.unsignedWide)
 		return constantWideBinary(state, operation, left, right);
 	long a = left.integer;
 	long b = right.integer;
@@ -1419,7 +1526,7 @@ internal ConstantValue constantWideBinary(
 	bool shift = constantTextEquals(operation, "<<") || constantTextEquals(operation, ">>");
 	if (shift)
 	{
-		if (right.integer < 0 || right.integer >= 64 || right.wide)
+		if ((ulong)right.integer >= 64ul)
 		{
 			failConstantWithCode(state,
 				SemanticBodyDiagnosticCode.CONSTANT_SHIFT_OUT_OF_RANGE, 0, state.end);
@@ -1428,8 +1535,9 @@ internal ConstantValue constantWideBinary(
 		ulong shifted = constantTextEquals(operation, "<<")
 			? (ulong)left.integer << (uint)right.integer
 			: (ulong)left.integer >> (uint)right.integer;
-		bool above = shifted > 9223372036854775807ul;
-		return constantIntegerValue((long)shifted, above);
+		ConstantValue shiftedValue = constantIntegerValue((long)shifted, shifted > 9223372036854775807ul);
+		shiftedValue.unsignedWide = true;
+		return shiftedValue;
 	}
 	// A negative signed operand cannot mix with an unsigned 64-bit one.
 	if (!left.wide && left.integer < 0 || !right.wide && right.integer < 0)
@@ -1479,8 +1587,9 @@ internal ConstantValue constantWideBinary(
 		failConstant(state, state.cursor, 1);
 		return default;
 	}
-	bool wideResult = result > 9223372036854775807ul;
-	return constantIntegerValue((long)result, wideResult);
+	ConstantValue wideValue = constantIntegerValue((long)result, result > 9223372036854775807ul);
+	wideValue.unsignedWide = true;
+	return wideValue;
 }
 
 /// Computes an operation in which at least one operand is a floating value. Both operands read
@@ -1536,4 +1645,64 @@ internal ConstantValue constantOverflow(ConstantExpressionState* state)
 {
 	failConstantWithCode(state, SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW, 0, state.end);
 	return default;
+}
+
+/// Evaluates `a || b` of a configuration formula.
+internal bool parseConstantConfiguredOr(ConstantExpressionState* state)
+{
+	bool value = parseConstantConfiguredXor(state);
+	while (!state.failed && takeConstantText(state, "||"))
+	{
+		bool right = parseConstantConfiguredXor(state);
+		value = value || right;
+	}
+	return value;
+}
+
+/// Evaluates `a ^ b` of a configuration formula.
+internal bool parseConstantConfiguredXor(ConstantExpressionState* state)
+{
+	bool value = parseConstantConfiguredAnd(state);
+	while (!state.failed && takeConstantText(state, "^"))
+	{
+		bool right = parseConstantConfiguredAnd(state);
+		value = value != right;
+	}
+	return value;
+}
+
+/// Evaluates `a && b` of a configuration formula.
+internal bool parseConstantConfiguredAnd(ConstantExpressionState* state)
+{
+	bool value = parseConstantConfiguredUnary(state);
+	while (!state.failed && takeConstantText(state, "&&"))
+	{
+		bool right = parseConstantConfiguredUnary(state);
+		value = value && right;
+	}
+	return value;
+}
+
+/// Evaluates `!a`, a parenthesized formula or a flag name of a configuration formula.
+internal bool parseConstantConfiguredUnary(ConstantExpressionState* state)
+{
+	if (takeConstantText(state, "!"))
+		return !parseConstantConfiguredUnary(state);
+	if (takeConstantText(state, "("))
+	{
+		bool inner = parseConstantConfiguredOr(state);
+		if (!state.failed && !takeConstantText(state, ")"))
+			failConstant(state, state.cursor, 1);
+		return inner;
+	}
+	fixed char[SEMANTIC_CONSTANT_TEXT_CAPACITY] name = default;
+	uint length = takeConstantIdentifier(state, name[..]);
+	bool enabled = false;
+	if (state.failed || length == 0 || !state.types.getConfigurationEnabled(name[..length], out enabled))
+	{
+		if (!state.failed)
+			failConstant(state, state.cursor, 1);
+		return false;
+	}
+	return enabled;
 }
