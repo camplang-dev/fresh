@@ -822,6 +822,7 @@ Sources: [S09] in full; [S04] — Callable Compatibility; [S07] — Callable Asc
 - [x] **15-1-41-interfaceStaticStorageInitializer** (O, PASSING) — Static storage of an interface type, escaped or not, is initialized by a brace list naming one function per slot; `&storage` is the interface pointer, slot functions take it as the receiver, and a static pointer holds its address (only reachable through that pointer for the escaped case). Prints 5, 99, 11, 1, 15 as the bootstrap does. Pre-approved by steering-05 (Q-13).
 - [x] **15-1-42-interfaceLocalStorageInitializer** (O, PASSING) — A local of a non-escaped interface type is initialized by the same brace list; `&local` is the interface pointer and calls reach the slot functions. Prints 5, 99, 102, 1 as the bootstrap does. Pre-approved by steering-05 (Q-13).
 - [x] **15-1-43-escapedInterfaceLocalInitializerRejected** (E, PASSING) — An escaped interface local cannot take an inline vtable initializer in an activation frame, nor can its address be taken. The bootstrap rejects both too, with different wording and locations (declaration versus initializer). Pre-approved by steering-05 (Q-13).
+- [x] **15-1-44-interfaceStorageAcrossFiles** (O, PASSING) — A static interface storage brace list written in a file other than the one that declares the interface resolves its slot names through the interface contract. Prints 11. Found building the standard library tests (Allocator static in `std_stream_tests.camp`).
 
 ## 16. Abstract and virtual class hierarchies — `16-hierarchies/`
 
