@@ -22,6 +22,15 @@ if rg -n '(^|\.\./)(dev|packages|playground)(/|$)|/Users/|/home/' \
 	exit 1
 fi
 
+# No tracked file may name a path into a bootstrap checkout or a machine-specific home directory.
+if rg -n '\.\./dev/|/Users/|/home/[a-z]' "$repo_root/tools" "$repo_root/journals" "$repo_root/README.md" "$repo_root/projects" \
+	-g '*.md' -g '*.tsv' -g '*.sh' -g '*.ps1' -g '*.camp' -g '*.campbuild' \
+	-g '!validate-seeded-world.sh' -g '!**/tmp/**' -g '!**/bin/**' >/dev/null; then
+
+	echo "SEED103 bootstrap-or-machine-path" >&2
+	exit 1
+fi
+
 if rg -n '^public (?:escaped )?(?:abstract )?(?:fixed )?(?:class|struct|enum|interface|newtype|delegate) (?!Ansi)' \
 	"$repo_root/projects/ext-ansiterm/src" -g '*.camp' --pcre2 >/dev/null; then
 

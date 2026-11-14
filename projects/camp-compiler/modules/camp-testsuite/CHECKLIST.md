@@ -2,9 +2,8 @@
 
 This permanent inventory retains all stable IDs and purposes. Completion state incorporates BETA-012 through Phase 12 and its corrections; BETA-013 continues Phase 13 onward.
 
-Semantic-source links point to the sibling `dev/docs/` checkout when the
-repositories share a workspace. In a beta-only checkout, use the documented
-dev revision below to locate those sources.
+Semantic-source tags such as `L04` and `S12` name documents of the bootstrap's
+documentation set; the Sources section lists each by its path inside that set.
 
 State convention: unless explicitly marked PARTIAL, ARTIFACT GAP, consolidated, or obsolete, an unchecked in-scope entry with no `GAP:` note is an unimplemented skipped placeholder; a checked entry with `PASSING` is an active, verified child; an unchecked entry with `GAP:` is a documented compiler or specification gap. A `PARTIAL` entry has an active passing child but remains unchecked because its full purpose is not yet met. `EXCLUDED` entries are reserved but never receive suite fixtures. The BETA-013 matrix records migration disposition; its concise progress report records new work. Checked items reflect reported verification and committed changes, not a fresh orchestrator test run.
 
@@ -1340,26 +1339,28 @@ The guide was used only to index/fill source-surface descriptions: basic values/
 
 ### Sources
 
-[L04]: ../../../../../dev/docs/language/04-everyday-types-values-text-arrays-and-optionals.md
-[L06]: ../../../../../dev/docs/language/06-functions-methods-and-callables.md
-[L09]: ../../../../../dev/docs/language/09-errors-cleanup-and-ownership-flow.md
-[L10]: ../../../../../dev/docs/language/10-names-imports-visibility-and-symbols.md
-[L11]: ../../../../../dev/docs/language/11-enums-newtypes-and-inline-constants.md
-[L14]: ../../../../../dev/docs/language/14-iterators-foreach-and-generated-sequences.md
-[L18]: ../../../../../dev/docs/language/18-expressions-statements-and-operators-reference.md
-[L19]: ../../../../../dev/docs/language/19-attributes-documentation-comments-and-metadata-hints.md
-[S01]: ../../../../../dev/docs/semantics/01-binding-analysis-and-lowering-pipeline.md
-[S02]: ../../../../../dev/docs/semantics/02-expanded-forms-and-abi-shapes.md
-[S03]: ../../../../../dev/docs/semantics/03-conversions-raw-carriers-and-fence-casts.md
-[S04]: ../../../../../dev/docs/semantics/04-constof-and-signature-compatibility.md
-[S05]: ../../../../../dev/docs/semantics/05-lifetime-analysis-and-flow-facts.md
-[S06]: ../../../../../dev/docs/semantics/06-generics-erasure-and-capabilities.md
-[S07]: ../../../../../dev/docs/semantics/07-callable-lowering-and-context-ownership.md
-[S08]: ../../../../../dev/docs/semantics/08-async-resumption-lowering.md
-[S09]: ../../../../../dev/docs/semantics/09-interface-vtables-and-dynamic-dispatch.md
-[S10]: ../../../../../dev/docs/semantics/10-construction-destruction-and-allocation.md
-[S11]: ../../../../../dev/docs/semantics/11-metadata-api-surface-and-symbols.md
-[S12]: ../../../../../dev/docs/semantics/12-target-capabilities-and-c-emission.md
-[S13]: ../../../../../dev/docs/semantics/13-diagnostics-source-ranges-and-error-quality.md
-[S14]: ../../../../../dev/docs/semantics/14-core-expression-statement-and-access-semantics.md
-[S15]: ../../../../../dev/docs/semantics/15-shadow-classes-and-foreign-extension.md
+Paths are relative to the root of the bootstrap's documentation set.
+
+- `L04`: `language/04-everyday-types-values-text-arrays-and-optionals.md`
+- `L06`: `language/06-functions-methods-and-callables.md`
+- `L09`: `language/09-errors-cleanup-and-ownership-flow.md`
+- `L10`: `language/10-names-imports-visibility-and-symbols.md`
+- `L11`: `language/11-enums-newtypes-and-inline-constants.md`
+- `L14`: `language/14-iterators-foreach-and-generated-sequences.md`
+- `L18`: `language/18-expressions-statements-and-operators-reference.md`
+- `L19`: `language/19-attributes-documentation-comments-and-metadata-hints.md`
+- `S01`: `semantics/01-binding-analysis-and-lowering-pipeline.md`
+- `S02`: `semantics/02-expanded-forms-and-abi-shapes.md`
+- `S03`: `semantics/03-conversions-raw-carriers-and-fence-casts.md`
+- `S04`: `semantics/04-constof-and-signature-compatibility.md`
+- `S05`: `semantics/05-lifetime-analysis-and-flow-facts.md`
+- `S06`: `semantics/06-generics-erasure-and-capabilities.md`
+- `S07`: `semantics/07-callable-lowering-and-context-ownership.md`
+- `S08`: `semantics/08-async-resumption-lowering.md`
+- `S09`: `semantics/09-interface-vtables-and-dynamic-dispatch.md`
+- `S10`: `semantics/10-construction-destruction-and-allocation.md`
+- `S11`: `semantics/11-metadata-api-surface-and-symbols.md`
+- `S12`: `semantics/12-target-capabilities-and-c-emission.md`
+- `S13`: `semantics/13-diagnostics-source-ranges-and-error-quality.md`
+- `S14`: `semantics/14-core-expression-statement-and-access-semantics.md`
+- `S15`: `semantics/15-shadow-classes-and-foreign-extension.md`

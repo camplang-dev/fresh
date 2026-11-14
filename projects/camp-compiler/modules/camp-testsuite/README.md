@@ -68,7 +68,7 @@ references this suite.
 Run its tests from the beta repository root with:
 
 ```sh
-../dev/bin/campc test projects/camp-compiler/modules/camp-testsuite/camp-testsuite.campbuild
+"$CAMP_BOOTSTRAP_TOOL" test projects/camp-compiler/modules/camp-testsuite/camp-testsuite.campbuild
 ```
 
 A project golden may supply same-stem `.camp` and `.campbuild` helpers. Helper

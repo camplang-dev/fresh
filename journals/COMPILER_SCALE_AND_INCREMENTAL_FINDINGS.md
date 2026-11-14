@@ -371,8 +371,8 @@ open(out,'w').write(s)
 ```bash
 #!/bin/bash
 # usage: run.sh KIND N  (stack limited to 1 MB)
-C=/Users/andrew/Projects/camplang/beta/projects/camp-compiler/bin/clang-macos-x64_RELEASE/campc
-H=/Users/andrew/Projects/camplang/beta/tmp/p229/w/$1_$2
+C=$BETA_ROOT/projects/camp-compiler/bin/clang-macos-x64_RELEASE/campc
+H=$BETA_ROOT/tmp/p229/w/$1_$2
 rm -rf $H; mkdir -p $H; cd $H
 python3 ../../gen.py $1 $2 probe.camp
 printf -- '--artifact exec\n--name x\nprobe.camp\n' > probe.campbuild

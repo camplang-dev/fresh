@@ -25,6 +25,15 @@ Camp `@test` suite. A successful build installs the host `campc` executable
 directly in `projects/camp-compiler/bin/`; target-specific build intermediates
 remain below that directory.
 
+## Standard-library synchronization
+
+`sync-std-lib.sh` and `sync-std-lib.ps1` keep `projects/std-lib` byte-identical
+to the shared set of a bootstrap installation's library and write
+`projects/std-lib/std-sync.stamp`. They take `--source`/`-Source` or derive the
+library from the installation containing `CAMP_BOOTSTRAP_TOOL`, and offer update,
+check and verify modes (see `projects/std-lib/README.md`). `validate.sh` runs the
+stamp verification, which needs no bootstrap.
+
 ## Minimum bootstrap version
 
 The B8 segment requires a bootstrap Release `campc` that carries the prepared
@@ -43,6 +52,13 @@ entry points where the boundary is platform-sensitive:
 
 - `run-bootstrap-fixtures.sh` checks bootstrap executable identity and stable
   process exit codes before Camp code can run. Revisit when bootstrap is removed.
+- `run-std-sync-fixtures.sh` checks `sync-std-lib.sh` (update, check, verify, a
+  missing source, a hand-edited file, added and removed files, and the excluded
+  bootstrap-only files) against generated libraries; the tool's behavior
+  is file-system and process-exit based, which an `@test` cannot launch. Owner:
+  compiler maintainers. Revisit when the Camp test runner can launch external
+  tools with captured streams. A PowerShell twin is not written; Windows runs it
+  from a POSIX shell.
 - `run-structure-fixtures.sh` checks malformed repository graphs that cannot be
   represented inside a module test. Revisit when repository validation is
   implemented by the self-hosted toolchain.

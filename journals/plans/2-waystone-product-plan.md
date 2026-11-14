@@ -1004,7 +1004,7 @@ input-limit normalization, and host sink contract are specified in the WIR
 specification (`docs/wir/specification-draft-0.2.md` §31.3) and are not
 restated here. Every kind and named boundary case has one frozen input/
 expected-output vector in the shared cross-implementation specification at
-`/Users/andrew/Projects/camplang/waystone-logging-conformance-vectors.md`,
+`waystone-logging-conformance-vectors.md` in the workspace root,
 which Waystone, beta, and bootstrap tests all target so the three
 implementations are reconciled continuously rather than only at the final
 conformance gate. This plan records ownership and cross-cutting obligations

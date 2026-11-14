@@ -1,35 +1,38 @@
 # Beta Standard Library
 
-This is beta's copy of the standard library. The bootstrap compiler's copy
-remains the authoritative source while beta is under development. No beta build
-file or source may resolve into the bootstrap's repository at build time.
+This is beta's copy of the standard library. The bootstrap compiler's copy is
+authoritative: the Camp sources, tests and main build file form a shared set
+that both compilers compile unchanged, and this directory holds that set
+byte-for-byte. Beta needs no C input and no C compiler for it.
 
-`src/` contains the library source and `tests/` contains its `@test` suite.
-`std-lib.campbuild` is the library's build file.
+## Layout
 
-## Current state
+- `std-lib.campbuild`: the main build file, synchronized (the bootstrap names it
+  `std.campbuild`). It ends with optional includes of `std-bootstrap.campbuild`
+  (bootstrap only, never copied here) and `std-beta.campbuild`.
+- `src/` and `tests/`: the library source and its `@test` suite, synchronized.
+- `std-beta.campbuild`: the only library build input that exists in beta alone.
+  It configures `STD_FILE` and `STD_TIMER` by formula (the bootstrap's formulas,
+  written with canonical target facts), never configures `STD_PLATFORM_HOOKS`,
+  and will hold the native `--import` mappings that segment B8.5 completes.
+- `std-sync.stamp`: the bootstrap version and a SHA-256 per synchronized file.
+- `README.md`: this file.
 
-The copy was imported from the bootstrap's library and is recorded in
-`../../journals/provenance/source-files.tsv`. It still contains the C helper
-sources as tracked migration inputs. The beta compiler does not compile this
-copy yet; the beta compiler itself is built against the bootstrap's bundled
-library.
+## Synchronization
 
-## Segment B8
+Synchronized files are not edited by hand. `tools/sync-std-lib.sh` (or
+`tools/sync-std-lib.ps1`) copies the shared set from a bootstrap installation's
+`lib/std` directory and rewrites the stamp:
 
-Segment B8 (`../../journals/plans/B8-standard-library-and-sponsored-packages.md`)
-changes how this directory is maintained:
+```sh
+tools/sync-std-lib.sh --source <installation>/lib/std   # update
+tools/sync-std-lib.sh --check                          # compare source, copy and stamp
+tools/sync-std-lib.sh --verify                         # compare copy and stamp only
+```
 
-- The bootstrap's library is rewritten without C before B8 starts. The Camp
-  sources, tests, and main build file become a shared set that both compilers
-  compile unchanged.
-- A synchronization tool keeps this directory's shared set byte-identical to
-  the one in a bootstrap installation. The tool takes the source location as a
-  parameter; no path to a bootstrap checkout is committed. Synchronized files
-  are not edited by hand.
-- `std-beta.campbuild`, which only beta holds, carries beta's flag formulas and
-  native `--import` mappings.
-- The C sources and headers leave this directory, and the provenance ledger's
-  entries for the library are replaced by the synchronization stamp.
+Without `--source` the tool derives the library from the installation that
+contains `CAMP_BOOTSTRAP_TOOL`. `tools/validate.sh` runs `--verify`, which needs
+no bootstrap installation. A change that beta needs in the library is made in
+the bootstrap's copy first and arrives here by synchronization.
 
-Update this README when B8.2 lands so that it describes the resulting layout.
+`tools/run-std-sync-fixtures.sh` covers the tool itself.

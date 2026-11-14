@@ -150,15 +150,15 @@ Tests:
 
 Completion criteria:
 
-- [ ] After synchronization the shared set is byte-identical to the source
+- [x] After synchronization the shared set is byte-identical to the source
   installation's, and check mode reports a difference in either direction.
-- [ ] Repository validation fails when a synchronized file differs from its
+- [x] Repository validation fails when a synchronized file differs from its
   stamp, without needing a bootstrap installation.
-- [ ] No tracked beta file contains a path to a bootstrap checkout or release,
+- [x] No tracked beta file contains a path to a bootstrap checkout or release,
   and the seeded-world validation still passes.
-- [ ] Beta's copy contains no C source or header, and beta's build file is the
+- [x] Beta's copy contains no C source or header, and beta's build file is the
   only library build input that exists in beta alone.
-- [ ] A commit with trailer `Beta-Stage: B8.2` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8.2` is reachable from `HEAD`.
 
 ## B8.3 — Reserved atomic intrinsics
 

@@ -13,5 +13,6 @@ The sponsored package repository was imported from revision
 Waystone remains independently versioned and released. Camp releases may pin a
 compatible Waystone revision but do not replace Waystone's product identity.
 
-The temporary alpha standard-library and sponsored-source file mapping remains
-in `source-files.tsv` until B8 completes that migration.
+The temporary alpha sponsored-source file mapping remains in `source-files.tsv`
+until B9 completes that migration. The standard library is tracked by the
+synchronization stamp `projects/std-lib/std-sync.stamp` instead.

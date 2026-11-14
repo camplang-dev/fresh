@@ -2682,7 +2682,7 @@ under 0.2 consumers. A producer derives the feature from actual retained
 
 The shared cross-implementation conformance vectors for every kind and
 named boundary case above are frozen separately at
-`/Users/andrew/Projects/camplang/waystone-logging-conformance-vectors.md`,
+`waystone-logging-conformance-vectors.md` in the workspace root,
 used identically by Waystone, the beta Camp compiler, and the bootstrap
 compiler.
 
