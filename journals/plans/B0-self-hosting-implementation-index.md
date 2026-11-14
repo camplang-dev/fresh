@@ -283,8 +283,8 @@ it. WASI execution of the library is owned by B10.12.
 
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
-| [ ] | B8.1 | Adopt the prepared bootstrap release and re-baseline beta | 1 | 4 | 9 | 7 |
-| [ ] | B8.2 | Add standard-library synchronization and the beta build file | 3 | 4 | 6 | 8 |
+| [x] | B8.1 | Adopt the prepared bootstrap release and re-baseline beta | 1 | 4 | 9 | 7 |
+| [x] | B8.2 | Add standard-library synchronization and the beta build file | 3 | 4 | 6 | 8 |
 | [ ] | B8.3 | Recognize and lower the two reserved atomic intrinsic families | 4 | 8 | 3 | 9 |
 | [ ] | B8.4 | Compile the shared standard library to portable WIR | 5 | 8 | 7 | 9 |
 | [ ] | B8.5 | Bind native providers, reference `std` implicitly, and run the real console | 5 | 7 | 5 | 9 |

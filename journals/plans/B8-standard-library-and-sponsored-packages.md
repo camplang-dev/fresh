@@ -110,7 +110,7 @@ Completion criteria:
 
 - [x] Every beta module builds with the prepared bootstrap Release `campc`, and
   the minimum bootstrap version is recorded in tracked documentation.
-- [ ] The complete maintained beta suite passes on the implementation host with
+- [x] The complete maintained beta suite passes on the implementation host with
   totals no lower than the B7 gate, and every changed total is explained.
 - [x] No guard in beta source outside the local library copy names a
   non-canonical configuration fact, and every module still builds with the
