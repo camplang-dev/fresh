@@ -109,6 +109,12 @@ struct CampWirPrimitiveTypes
 	Wstn::WirTypeId float64;
 	Wstn::WirTypeId voidPointer;
 	Wstn::WirTypeId nativeDataPointer;
+	/// The pointer types an atomic instruction's destination register takes: a pointer to
+	/// `nint`, to `nuint` and to `void*`. They are added only when the fragment holds an
+	/// atomic instruction, so every other image keeps its type table.
+	Wstn::WirTypeId nativeSignedPointer;
+	Wstn::WirTypeId nativeUnsignedPointer;
+	Wstn::WirTypeId voidPointerPointer;
 }
 
 /// Emits one verified target-agnostic WIR image from a completed lowering fragment.
@@ -237,6 +243,12 @@ internal CampWirLoweringResult emitCampWirWithLimits(
 	Wstn::WirEmitter* emitter = new Wstn::WirEmitter() finally delete;
 	emitter.beginModule({ true });
 	CampWirPrimitiveTypes primitiveTypes = campWirAddPrimitiveTypes(emitter);
+	if (campWirFragmentHasAtomic(fragment))
+	{
+		primitiveTypes.nativeSignedPointer = emitter.addPointerType(primitiveTypes.nativeSigned);
+		primitiveTypes.nativeUnsignedPointer = emitter.addPointerType(primitiveTypes.nativeUnsigned);
+		primitiveTypes.voidPointerPointer = emitter.addPointerType(primitiveTypes.voidPointer);
+	}
 	Wstn::WirTypeId[] functionReturnTypes = new Wstn::WirTypeId[fragment.getBodyCount()] finally delete;
 	Wstn::WirTypeId[] aggregateTypes = new Wstn::WirTypeId[fragment.getAggregateCount()] finally delete;
 	Wstn::WirTypeId[] storageTypes = new Wstn::WirTypeId[fragment.getStorageCount()] finally delete;
@@ -1025,6 +1037,40 @@ CampWirDiagnostic campWirAllocateCallScratch(
 				aggregateTypeStarts[aggregateTypeCount++] = (byte)nextCallScratch;
 			}
 			nextCallScratch += 3;
+		}
+	}
+	// An atomic instruction moves its operands through three registers typed exactly as the
+	// WIR instruction requires (pointer to the value type, then the value type twice), because
+	// the registers that hold its operands carry whichever width lowering gave them. One
+	// triple per value category serves every atomic instruction of the body: the triple is
+	// dead as soon as the instruction has copied the previous value out.
+	fixed uint[4] atomicTripleStarts = default;
+	for (uint atomicBlockOffset = 0; atomicBlockOffset < body.body.getBlockCount(); atomicBlockOffset++)
+	{
+		LoweringBlockDescriptor atomicBlock = fragment.getBlock(
+			body.body.getFirstBlock() - 1 + atomicBlockOffset);
+		for (uint atomicInstructionOffset = 0;
+			atomicInstructionOffset < atomicBlock.getInstructionCount(); atomicInstructionOffset++)
+		{
+			LoweringInstructionDescriptor atomicInstruction = fragment.getInstruction(
+				(uint)atomicBlock.getFirstInstruction() - 1 + atomicInstructionOffset);
+			if (atomicInstruction.getOpcode() != LoweringOpcode.ATOMIC_EXCHANGE
+				&& atomicInstruction.getOpcode() != LoweringOpcode.ATOMIC_COMPARE_EXCHANGE)
+				continue;
+			uint atomicKind = campWirAtomicKind(fragment, atomicInstruction);
+			if (atomicKind == 0)
+				return campWirInstructionDiagnostic(fragment, atomicInstruction, UNSUPPORTED_LOWERING);
+			if (atomicTripleStarts[atomicKind] == 0)
+			{
+				if (nextCallScratch + 3 > limits.maxRegisters)
+					return campWirInstructionDiagnostic(fragment, atomicInstruction,
+						REGISTER_CAPACITY_EXCEEDED);
+				// A stored start of zero means unallocated, so each start is kept one higher.
+				atomicTripleStarts[atomicKind] = nextCallScratch + 1;
+				nextCallScratch += 3;
+			}
+			aggregateScratchStarts[(uint)atomicInstruction.getId() - 1] =
+				(byte)(atomicTripleStarts[atomicKind] - 1);
 		}
 	}
 	endRegister = nextCallScratch;
@@ -1864,6 +1910,16 @@ CampWirDiagnostic campWirEmitInstruction(
 		output = Wstn::makeWirABC(LOG, valueRegister, (byte)kindOperand.getImmediate(),
 			lengthRegister);
 	}
+	else if (instruction.getOpcode() == LoweringOpcode.ATOMIC_EXCHANGE
+		|| instruction.getOpcode() == LoweringOpcode.ATOMIC_COMPARE_EXCHANGE)
+	{
+		CampWirDiagnostic atomic = campWirEmitAtomic(fragment, instruction, body, valueRegisters,
+			valueAssigned, aggregateScratchStarts, primitiveTypes, emitter, maps, mapCount, result,
+			out output);
+		if (!atomic.succeeded())
+			return atomic;
+		pc = emitter.codeOffset() - body.codeStart;
+	}
 	else
 		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
 
@@ -2282,6 +2338,78 @@ bool campWirEmitIndirectCallsite(
 		return false;
 	output = Wstn::makeWirAx(CALL_I_W, wide.raw());
 	return true;
+}
+
+/// Emits a reserved atomic operation as the Waystone `ATOMIC.XCHG` or `ATOMIC.CMPXCHG` instruction
+/// and no import, external symbol or call.
+/// @remarks The WIR instruction names three registers whose types must be exactly the value type,
+/// a pointer to it, and the value type again, so the operands are moved into a scratch triple
+/// typed that way (see `campWirAllocateCallScratch`) and the previous value is moved back out.
+/// For a compare-exchange the first register holds the expected value on entry and the previous
+/// value afterwards, which is the instruction's own register constraint. The final move into the
+/// result register is returned in [output] for the caller to emit.
+CampWirDiagnostic campWirEmitAtomic(
+	LoweringFragment* fragment,
+	LoweringInstructionDescriptor instruction,
+	CampWirBodyEmission body,
+	byte[] valueRegisters,
+	bool[] valueAssigned,
+	byte[] aggregateScratchStarts,
+	CampWirPrimitiveTypes primitiveTypes,
+	Wstn::WirEmitter* emitter,
+	CampWirInstructionMap[] maps,
+	uint* mapCount,
+	byte result,
+	out Wstn::WirInstruction output)
+{
+	output = default;
+	bool exchange = instruction.getOpcode() == LoweringOpcode.ATOMIC_EXCHANGE;
+	uint operandCount = exchange ? 2 : 3;
+	uint kind = campWirAtomicKind(fragment, instruction);
+	if (instruction.getOperandCount() != operandCount || kind == 0)
+		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+	Wstn::WirTypeId valueType = kind == 1 ? primitiveTypes.nativeSigned
+		: kind == 2 ? primitiveTypes.nativeUnsigned : primitiveTypes.voidPointer;
+	Wstn::WirTypeId addressType = kind == 1 ? primitiveTypes.nativeSignedPointer
+		: kind == 2 ? primitiveTypes.nativeUnsignedPointer : primitiveTypes.voidPointerPointer;
+	if (addressType == (Wstn::WirTypeId)0)
+		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+	byte previous = aggregateScratchStarts[(uint)instruction.getId() - 1];
+	byte address = (byte)(previous + 1);
+	byte desired = (byte)(previous + 2);
+	if ((uint)desired >= body.registerCount)
+		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+	emitter.setRegisterType(previous, valueType);
+	emitter.setRegisterType(address, addressType);
+	emitter.setRegisterType(desired, valueType);
+	byte destinationSource = 0;
+	byte desiredSource = 0;
+	byte expectedSource = 0;
+	if (!campWirValueRegister(fragment, campWirOperand(fragment, instruction, 0), valueRegisters,
+			valueAssigned, out destinationSource)
+		|| !campWirValueRegister(fragment, campWirOperand(fragment, instruction, operandCount - 1),
+			valueRegisters, valueAssigned, out desiredSource)
+		|| (!exchange && !campWirValueRegister(fragment, campWirOperand(fragment, instruction, 1),
+			valueRegisters, valueAssigned, out expectedSource)))
+		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+	uint pc = emitter.codeOffset() - body.codeStart;
+	emitter.emit(Wstn::makeWirABC(MOV, address, destinationSource, 0));
+	campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
+	if (!exchange)
+	{
+		pc = emitter.codeOffset() - body.codeStart;
+		emitter.emit(Wstn::makeWirABC(MOV, previous, expectedSource, 0));
+		campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
+	}
+	pc = emitter.codeOffset() - body.codeStart;
+	emitter.emit(Wstn::makeWirABC(MOV, desired, desiredSource, 0));
+	campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
+	pc = emitter.codeOffset() - body.codeStart;
+	emitter.emit(exchange ? Wstn::makeWirABC(ATOMIC_XCHG, previous, address, desired)
+		: Wstn::makeWirABC(ATOMIC_CMPXCHG, previous, address, desired));
+	campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
+	output = Wstn::makeWirABC(MOV, result, previous, 0);
+	return default;
 }
 
 CampWirDiagnostic campWirEmitExternCall(
@@ -3431,6 +3559,33 @@ CampWirDiagnostic campWirEmitElementAccess(
 	return default;
 }
 
+/// Reports whether any instruction of the fragment is a reserved atomic operation.
+bool campWirFragmentHasAtomic(LoweringFragment* fragment)
+{
+	for (uint index = 0; index < fragment.getInstructionCount(); index++)
+	{
+		LoweringOpcode opcode = fragment.getInstruction(index).getOpcode();
+		if (opcode == LoweringOpcode.ATOMIC_EXCHANGE || opcode == LoweringOpcode.ATOMIC_COMPARE_EXCHANGE)
+			return true;
+	}
+	return false;
+}
+
+/// Names the value category an atomic instruction works on, from its result scalar: 1 for
+/// `nint`, 2 for `nuint`, 3 for a data pointer, and 0 for anything WIR cannot operate on
+/// atomically.
+uint campWirAtomicKind(LoweringFragment* fragment, LoweringInstructionDescriptor instruction)
+{
+	if (instruction.getResult() == (LoweringValueId)0
+		|| (uint)instruction.getResult() > fragment.getValueCount())
+		return 0;
+	LoweringScalarKind kind = fragment.getValue((uint)instruction.getResult() - 1).getScalar().getKind();
+	if (kind == LoweringScalarKind.SIGNED_INTEGER) return 1;
+	if (kind == LoweringScalarKind.UNSIGNED_INTEGER) return 2;
+	if (kind == LoweringScalarKind.POINTER) return 3;
+	return 0;
+}
+
 CampWirPrimitiveTypes campWirAddPrimitiveTypes(Wstn::WirEmitter* emitter)
 {
 	CampWirPrimitiveTypes result = {
@@ -3450,6 +3605,9 @@ CampWirPrimitiveTypes campWirAddPrimitiveTypes(Wstn::WirEmitter* emitter)
 		.float64 = emitter.addPrimitiveType(F64),
 		.voidPointer = (Wstn::WirTypeId)0,
 		.nativeDataPointer = (Wstn::WirTypeId)0,
+		.nativeSignedPointer = (Wstn::WirTypeId)0,
+		.nativeUnsignedPointer = (Wstn::WirTypeId)0,
+		.voidPointerPointer = (Wstn::WirTypeId)0,
 	};
 	result.voidPointer = emitter.addPointerType(result.voidType);
 	result.nativeDataPointer = emitter.addPointerType(result.unsigned8);

@@ -179,13 +179,13 @@ Tests:
 
 Completion criteria:
 
-- [ ] The six approved overloads emit exact atomic opcodes and no native import,
+- [x] The six approved overloads emit exact atomic opcodes and no native import,
   external symbol, or call.
-- [ ] A reserved identity with an invalid shape is a diagnostic before WIR
+- [x] A reserved identity with an invalid shape is a diagnostic before WIR
   publication and never falls back to an ordinary extern.
-- [ ] With `HAS_ATOMIC` off, guarded declarations remain in metadata and only an
+- [x] With `HAS_ATOMIC` off, guarded declarations remain in metadata and only an
   active unsupported use is rejected.
-- [ ] A commit with trailer `Beta-Stage: B8.3` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8.3` is reachable from `HEAD`.
 
 ## B8.4 — Compile the shared standard library to portable WIR
 
