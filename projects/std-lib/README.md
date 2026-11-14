@@ -14,9 +14,17 @@ byte-for-byte. Beta needs no C input and no C compiler for it.
 - `std-beta.campbuild`: the only library build input that exists in beta alone.
   It configures `STD_FILE` and `STD_TIMER` by formula (the bootstrap's formulas,
   written with canonical target facts), never configures `STD_PLATFORM_HOOKS`,
-  and will hold the native `--import` mappings that segment B8.5 completes.
+  and holds the native `--import` mappings: the host C library `c` wherever
+  `STD_FILE` holds, and `kernel32` on Windows. Every private extern is
+  unqualified, so each must be exported by exactly one active provider.
 - `std-sync.stamp`: the bootstrap version and a SHA-256 per synchronized file.
 - `README.md`: this file.
+
+## Use
+
+A module references this library implicitly unless it passes `--nostdlib`; the
+CLI finds it through `CAMP_STD_LIB` or the installation's `lib/std` (see the
+camp-cli README). Repository tools set `CAMP_STD_LIB` to this directory.
 
 ## Synchronization
 

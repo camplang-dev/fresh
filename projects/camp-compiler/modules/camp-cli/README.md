@@ -28,10 +28,11 @@ process. The whole language the compiler lowers is runnable; a source error, an
 unsupported entry signature or a target that lacks a capability produces
 structured compiler diagnostics before an artifact or session is published.
 
-`Console.writeLine(char[])` is available through the minimal beta
-standard-library slice and writes through the selected ordinary host-native
-provider; program output is streamed to process stdout rather than retained in
-a CLI result. Compiler diagnostics and command failures are written to stderr.
+`Console.writeLine` comes from the synchronized standard library (see
+[The standard library](#the-standard-library)) and writes through the host's
+native providers; program output is streamed to process stdout rather than
+retained in a CLI result. Compiler diagnostics and command failures are written
+to stderr.
 A completed `int main()` result is the process exit status (`42` for the
 canonical program); compiler or runtime failure is `1`, and command misuse is
 `2`.
@@ -53,6 +54,37 @@ Argument-file edges in `.campbuild` processing use `@path.campbuild` or
 `@{TARGET_EXPRESSION}path.campbuild` and are evaluated before project flags.
 Request cancellation is injected through the CLI adapter/service boundary; it
 is not a separate user-facing command-line option.
+
+## The standard library
+
+Every module that does not opt out references the standard library `std`
+statically, as if its build file ended with a `--project-reference` to
+`std-lib.campbuild`, and sees its declarations through the implicit root import
+of `Std` (an explicit `using Std;` replaces the implicit import). A module opts
+out with `--nostdlib` in its own build file; the option is not forwarded to the
+projects it references, and a module that already references `std-lib.campbuild`
+itself gets no second reference. The library is compiled from source with the
+program.
+
+The CLI finds the library's directory, the one holding `std-lib.campbuild`, in
+this order:
+
+1. the directory named by the `CAMP_STD_LIB` environment variable, which is the
+   documented override and what repository tools set for in-tree use;
+2. `lib/std` of the installation the running `campc` belongs to, the directory
+   beside the executable's `bin` directory.
+
+When neither holds a `std-lib.campbuild`, a build that needs the library fails
+with a message naming both locations and `--nostdlib`. No tracked file names a
+machine path.
+
+A consumer sees every flag the library declares (`STD_FILE`, `STD_TIMER`,
+`STD_PLATFORM_HOOKS`) with the value the library was built with, and names them
+in `requires` and `configured` without declaring them. Declaring a flag that a
+referenced library already declares is a build diagnostic. The library's own
+build file selects its native providers with `--import`; the host C library `c`
+and the Windows `kernel32` library are loaded by name, and the same provider
+named twice is one provider.
 
 `run` additionally accepts repeatable `--arg INT` for the B7.9 scalar entry
 contract `int main(int)`. A zero-parameter `int main()` accepts no `--arg`;

@@ -11,6 +11,8 @@
 set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+# The implicit `std` reference resolves from `CAMP_STD_LIB`; point it at the in-tree library unless the caller chose one.
+export CAMP_STD_LIB="${CAMP_STD_LIB:-$repo_root/projects/std-lib}"
 campc="${CAMPC:-}"
 if [ -z "$campc" ]; then
 	for candidate in "$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc "$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc.exe; do
@@ -56,7 +58,22 @@ check_golden() {
 		project="$work/standalone.campbuild"
 		cp "$root" "$work/golden.camp"
 		# The harness builds every golden with these flags (testsuiteGlobalFlags), so availability goldens need none of their own.
-		printf -- '--artifact exec\n--name golden\n-d TEST_TRUE=true\n-d TEST_TRUE_2=true\n-d TEST_FALSE=false\n-d TEST_FALSE_2=false\ngolden.camp\n' > "$project"
+		# Goldens test the language without the standard library, so they opt out of the CLI's implicit `std` reference.
+		printf -- '--artifact exec\n--name golden\n--nostdlib\n-d TEST_TRUE=true\n-d TEST_TRUE_2=true\n-d TEST_FALSE=false\n-d TEST_FALSE_2=false\ngolden.camp\n' > "$project"
+	else
+		# A project golden runs from a copy of its group folder whose build files opt out of the implicit `std` reference.
+		local group_dir group_name
+		group_dir="$(dirname "$root")"
+		group_name="$(basename "$group_dir")"
+		if [ ! -d "$work/groups/$group_name" ]; then
+			mkdir -p "$work/groups"
+			cp -R "$group_dir" "$work/groups/$group_name"
+			for file in "$work/groups/$group_name"/*.campbuild; do
+				[ -e "$file" ] || continue
+				grep -qx -- '--nostdlib' "$file" || { [ -z "$(tail -c 1 "$file")" ] || echo >> "$file"; echo '--nostdlib' >> "$file"; }
+			done
+		fi
+		project="$work/groups/$group_name/$(basename "$root")"
 	fi
 	set +e
 	"$campc" run "$project" > "$work/stdout.txt" 2> "$work/stderr.txt"
@@ -82,7 +99,7 @@ smoke() {
 	(cd "$work" && "$@" > stdout.txt 2> stderr.txt)
 	status=$?
 	set -e
-	if [ "$(cat "$work/stdout.txt")" = "$want_out" ] && [ "$status" = "$want_exit" ] \
+	if [ "$(tr -d '\r' < "$work/stdout.txt")" = "$want_out" ] && [ "$status" = "$want_exit" ] \
 		&& { [ "$want_err" = any ] || { [ "$want_err" = yes ] && [ -s "$work/stderr.txt" ]; } \
 			|| { [ "$want_err" = no ] && [ ! -s "$work/stderr.txt" ]; }; }; then
 		passed=$((passed + 1))
@@ -93,14 +110,17 @@ smoke() {
 	fi
 }
 
-# Hello World through a native import, the argument vector, the exit status, a trap, and a WIR file round trip.
+# Hello World through the real standard library (implicit `std` reference), then through a native import, the argument vector, the exit status, a trap, and a WIR file round trip.
 mkdir -p "$work/smoke"
+printf -- '--artifact exec\n--name stdhello\nstdhello.camp\n' > "$work/smoke/stdhello.campbuild"
+printf 'export int main()\n{\n\tConsole.writeLine("HELLO WORLD");\n\treturn 0;\n}\n' > "$work/smoke/stdhello.camp"
 printf -- '--artifact exec\n--name hello\n--nostdlib\n--import c\nhello.camp\n' > "$work/smoke/hello.campbuild"
 printf '@import("c") @symbol("puts") extern int writeNativeLine(string text);\nexport int main()\n{\n\twriteNativeLine("Hello, World!");\n\treturn 42;\n}\n' > "$work/smoke/hello.camp"
 printf -- '--artifact exec\n--name arg\narg.camp\n' > "$work/smoke/arg.campbuild"
 printf 'export int main(int value)\n{\n\treturn value + 1;\n}\n' > "$work/smoke/arg.camp"
 printf -- '--artifact exec\n--name trap\ntrap.camp\n' > "$work/smoke/trap.campbuild"
 printf 'export int main()\n{\n\tint[] values = new int[1] finally delete;\n\treturn values[(nuint)5];\n}\n' > "$work/smoke/trap.camp"
+smoke std-hello 'HELLO WORLD' 0 no "$campc" run smoke/stdhello.campbuild
 smoke hello 'Hello, World!' 42 no "$campc" run smoke/hello.campbuild
 smoke arguments '' 7 no "$campc" run smoke/arg.campbuild --arg 6
 smoke trap '' 1 yes "$campc" run smoke/trap.campbuild

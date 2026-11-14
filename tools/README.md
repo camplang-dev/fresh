@@ -72,8 +72,10 @@ entry points where the boundary is platform-sensitive:
 - `run-cli-parity.sh` runs every camp-testsuite output golden (`PER_GROUP=all`, about a
   minute on a laptop), or one per group folder by default, through the installed Release `campc run`
   executable and compares the program's log lines and exit status with the expected file. It also runs
-  five smokes: Hello World through a native import (stdout and exit status), `--arg`, a trap, `build -o`,
-  and running a native-import WIR file. This is the one place the OS argument vector, exit status and
+  six smokes: Hello World through the real standard library (the implicit `std` reference), Hello World through a
+  native import (stdout and exit status), `--arg`, a trap, `build -o`, and running a native-import WIR file.
+  Goldens test the language without the library, so the script runs them with `--nostdlib`; it exports
+  `CAMP_STD_LIB` as this checkout's `projects/std-lib` unless the caller already set it. This is the one place the OS argument vector, exit status and
   separate stdout/stderr streams of the real executable are checked, which an `@test` cannot launch.
   Owner: compiler maintainers. Revisit and remove when the Camp test runner can launch an installed
   executable with captured streams. `CAMPC` overrides the executable. Without `CAMPC` the script
