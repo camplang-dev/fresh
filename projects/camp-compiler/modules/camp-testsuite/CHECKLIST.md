@@ -485,6 +485,7 @@ Sources: [S14] — all Caller-Prepared Array Results subsections; [S03] — Prep
 - [ ] **08-1-28-prepArithmeticOverflow** (R; DEFERRED) — Required length, element-size multiplication, and terminator addition fail before allocation/write.
 - [x] **08-1-29-prepPropertyRejected** (E, PASSING) — A named property-like prep accessor requires explicit method-call syntax. Addition preserving SEM013.
 - [x] **08-1-30-prepImportedContract** (P/O, PASSING) — A downstream consumer retains prep behavior through the serialized declaration without a synthetic overload. Two-module fixture: the producer exports a defaulted prep function, a defaultless one and one with a later option; the consumer transforms, supplies the buffer, passes `buffer: default`, names the later option, and calls through an ordinary array view. Not covered: prep methods and interface prep slots across the module boundary.
+- [x] **08-1-31-prepInReceiver** (O, PASSING) — A receiver function whose `this` is an `in` slot reads its receiver when the call omits the prep buffer, as with an explicit buffer. Prints 1, 65, 1 and 65, matching the bootstrap. B8.8 tix 8073.
 
 ## 09. Interpolated text — `09-interpolation/`
 
