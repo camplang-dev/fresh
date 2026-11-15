@@ -1,7 +1,7 @@
 # B9. Composable WIR, Packages, and LSP Day-to-Day Readiness
 
 Status: implementation segment 9 of 11.  
-Depends on: B8  
+Depends on: B8 and B8N  
 Canonical references: program Sections 5–9 and 12; compiler Sections 10–12,
 16–18, and 20; Waystone Sections 8–10 and 12
 
@@ -18,7 +18,11 @@ preventing ordinary Camp development.
 ## Entry requirements
 
 - B8 supplies complete interpreted language support, a C-free beta stdlib, and
-  a beta `campc test` runner qualified on Windows, macOS, and Linux.
+  a beta `campc test` runner qualified on Windows, macOS, and Linux. The
+  library builds to target-selected WIR; its package WIR is B9.1a.
+- B8N supplies an interpreter that executes WIR as the host does: host-address
+  pointers, native calls of any supported signature, callbacks, and native
+  threads under one interpreter lock.
 - B6.9 supplies the one package resolver, locks, API reconstruction, source/WIR
   semantic equivalence, and conformance model. B9 extends that path with retained
   executable WIR and materialization; it does not create another resolver.
@@ -57,6 +61,55 @@ Completion criteria:
 - [ ] Portable dependency records contain no selected host pointer layout,
   OS/SYSABI result, absolute path, or materialized identity.
 - [ ] A commit with trailer `Beta-Stage: B9.1` is reachable from `HEAD`.
+
+## B9.1a — Package WIR for the shared standard library
+
+Moved from B8.8a by owner decision 2026-11-15 (Q-33). It carries B8.4
+criteria 1 and 2 and the cross-host byte-identity claim that B8.9 carried.
+Design step P1 and a measured prototype of target-free semantics were done in
+B8 (Q-33):
+
+- the WIR format already carries every needed alternative;
+- the configuration and availability layers do not tolerate a missing target;
+- the built-in targets have three data-layout families;
+- the library has 137 `configured(...)` uses in 12 files.
+
+Scope is the full form: guarded `if (configured(...))` bodies are retained
+too.
+
+Work:
+
+- P2 semantics and lowering in package mode: three-valued fact and
+  configuration answers, analysis and lowering per data-layout family with a
+  merge under layout conditions, alias selection, `configured(...)` folding,
+  `sizeof` and constants kept alternative-retaining, and field references
+  inside a guarded arm lowered under their requirement.
+- P3 guarded declarations and members in WIR: types, fields, constants,
+  globals, externs, imports and native symbols, each `@symbol` alternative
+  under its predicate, and conditional alias and constant alternatives.
+- P4 `configured(...)` retained in bodies as BLOCK and EDGE conditions.
+- P5 specifier-alias facts (tix 4d05) as guarded facts in `camp.api` and WIR.
+- P6 selection at materialization: `campc run` and native builds select the
+  target from the package, the CLI stops passing a target into analysis, and
+  the role check replaces the provisional retry of commit 849d1ee1 (Q-23).
+- P7 goldens, module tests and the cross-host byte-identity check.
+
+Tests:
+
+- Build the library as package WIR and inspect it; goldens or module tests for
+  each source-visible behavior; repeated builds compared byte for byte; the
+  library built on Windows, Linux, and macOS compared byte for byte.
+
+Completion criteria:
+
+- [ ] The synchronized library builds to verified portable WIR with no source
+  change and no diagnostic. (B8.4 criterion 1.)
+- [ ] Portable WIR retains every guarded ABI alternative, and identical inputs
+  produce byte-identical output across repeated builds. (B8.4 criterion 2.)
+- [ ] Portable library WIR built on each host is byte-identical, and each host
+  materializes and runs only its selected alternatives.
+- [ ] The role check replaces the provisional retry of commit 849d1ee1 (Q-23).
+- [ ] A commit with trailer `Beta-Stage: B9.1a` is reachable from `HEAD`.
 
 ## B9.2 — Direct project references to compiled WIR
 

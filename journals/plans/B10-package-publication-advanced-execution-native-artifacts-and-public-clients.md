@@ -370,7 +370,8 @@ Work:
   and normal static Waystone runtime integration without a C compiler.
 - Complete captured native callback contexts over B7.8 FFI/import lowering and
   B7.12 lambda contexts, including exact ownership and teardown after native
-  return.
+  return. B8N supplies the interpreter's call stubs, trampolines, and native
+  thread entry; this stage adds captured contexts and their ownership.
 
 Tests:
 

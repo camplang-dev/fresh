@@ -8,7 +8,8 @@ Architecture: `1-self-hosting-program-plan.md`,
 ## 1. How to use this ledger
 
 Segments and stages execute in numeric order unless the active segment
-explicitly permits safe parallel work. Before starting a stage:
+explicitly permits safe parallel work. B8N, inserted by owner decision on
+2026-11-15, runs after B8 and before B9. Before starting a stage:
 
 1. read the entire stage and its segment gate;
 2. confirm every prerequisite stage is checked here;
@@ -59,6 +60,7 @@ guarantees.
 | B6 | 12% | 58% | Camp semantics/incremental engine plus runtime/debug readiness |
 | B7 | 9% | 67% | Complete interpreted Camp lowering, portable WIR, build, and run |
 | B8 | 7% | 74% | Beta test runner and the shared C-free stdlib compiled and tested by beta |
+| B8N | — | — | Waystone interpreter executes WIR as the host does (inserted 2026-11-15; outside the original shares) |
 | B9 | 8% | 82% | Composed WIR/package graphs and LSP day-to-day readiness |
 | B10 | 13% | 95% | Package publication, advanced execution, AOT, and public clients |
 | B11 | 5% | 100% | Self-hosting, product releases, recovery, and authority cutover |
@@ -81,6 +83,7 @@ dependency role; this map does not authorize empty scaffolding.
 | B6 | `camp-symbols`, `camp-semantics`, `camp-expansion`, `camp-metadata`, `camp-packages`, `camp-workspace`; `wstn-runtime`, `wstn-debug` readiness |
 | B7 | `camp-symbols`, `camp-expansion`, `camp-semantics`, `camp-metadata`, `camp-lowering`, `camp-wir`, `camp-service`, `camp-cli`; minimum surviving stdlib console/string slice; `LOG`-opcode additions to `wstn-core`, `wstn-verify`, `wstn-wirs`, `wstn-runtime`, `wstn-cli`, `wstn-tool`, `wstn-pack`, `wstn-aot` (Stages B7.15-B7.19) |
 | B8 | `camp-test`, `camp-build`, `camp-semantics`, `camp-lowering`, `camp-service`, `camp-cli`; synchronized `std-lib` and its beta build file; root synchronization tools |
+| B8N | `wstn-runtime`, `wstn-target`, `wstn-target-avr`, `wstn-target-flat64`, `wstn-cli`; runtime API callers in `camp-wir`, `camp-service`, `camp-cli` |
 | B9 | `camp-packages`, `camp-workspace`, `camp-wir`, `camp-service`, `camp-cli`, `camp-lsp`, `ext-ansiterm`, `ext-argparser`, `ext-json` |
 | B10 | package publication services; `camp-debug`, `camp-dap`, `wstn-aot`, `wstn-object`, `wstn-pack`, concrete target packages, `camp-publish`, static Waystone runtime artifacts, and foreign-client samples |
 | B11 | `wstn-c99`, product release tools/docs, bootstrap and release manifests |
@@ -103,7 +106,7 @@ is the authority for closure.
 | Program `PF.*` | cumulative B1–B11; closure B11.8–B11.10 |
 | Waystone `WIR.*`, `META.*` | B2 |
 | Waystone `COND.*`, `TGT.*` | B3 |
-| Waystone `RUN.*` | foundation B4, completed before lowering in B6 |
+| Waystone `RUN.*` | foundation B4, completed before lowering in B6; host-memory model B8N |
 | Waystone `ATOM.*` | B4, stdlib consumption B8, AOT conformance B10 |
 | Waystone `LOG.*` | B7 (Stages B7.15-B7.19) |
 | Waystone `AOT.*` | B10 |
@@ -291,18 +294,42 @@ it. WASI execution of the library is owned by B10.12.
 | [x] | B8.6 | Implement Camp test discovery and execution | 7 | 7 | 4 | 9 |
 | [ ] | B8.7 | Complete `campc test` parity, including factory tests | 7 | 7 | 5 | 8 |
 | [ ] | B8.8 | Pass the standard-library suite on the implementation host | 4 | 8 | 9 | 9 |
-| [ ] | B8.8a | Compile the shared standard library to package WIR | 8 | 9 | 5 | 9 |
 | [ ] | B8.9 | Qualify the library and runner on Windows, Linux, and macOS | 2 | 7 | 10 | 9 |
 | [ ] | B8.10 | Prove the musl and WASI target levels | 3 | 7 | 9 | 8 |
 | [ ] | B8.11 | Close the segment gate and refactoring review | 2 | 7 | 9 | 10 |
 
+Owner decision 2026-11-15: four library tests that need native execution are
+deferred to B8N.9 (the B8 plan's "Deferred to B8N.9" list), and package WIR
+for the library (formerly B8.8a) is B9.1a.
+
 - [ ] **B8 segment gate complete**
+
+### B8N — Waystone native execution
+
+Inserted by owner decision on 2026-11-15. The interpreter uses host memory,
+host addresses, generated native call stubs and trampolines, and one
+interpreter lock for native threads.
+
+| Done | Stage | Work | Vol | Dif | Agent | Crit |
+|---|---|---|---:|---:|---:|---:|
+| [ ] | B8N.1 | Amend plan 2, the runtime docs, and the spec; inventory the runtime | 2 | 6 | 8 | 9 |
+| [ ] | B8N.2 | Back interpreter storage with host memory | 6 | 8 | 5 | 10 |
+| [ ] | B8N.3 | Access host memory directly | 4 | 6 | 4 | 9 |
+| [ ] | B8N.4 | Generate native call stubs for any supported signature | 6 | 9 | 5 | 9 |
+| [ ] | B8N.5 | Generate callback trampolines and unify function addresses | 5 | 9 | 5 | 9 |
+| [ ] | B8N.6 | Run native threads under one interpreter lock | 5 | 8 | 6 | 8 |
+| [ ] | B8N.7 | Inspect, evaluate, and log over host memory | 3 | 6 | 5 | 7 |
+| [ ] | B8N.8 | Interpret only the host target | 2 | 4 | 5 | 6 |
+| [ ] | B8N.9 | Qualify on three hosts, close B8's deferred items and the gate | 2 | 7 | 10 | 9 |
+
+- [ ] **B8N segment gate complete**
 
 ### B9 — Composable WIR, packages, and LSP day-to-day readiness
 
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
 | [ ] | B9.1 | Freeze executable WIR composition roles and identities | 3 | 8 | 7 | 10 |
+| [ ] | B9.1a | Compile the shared standard library to package WIR (from B8.8a) | 8 | 9 | 5 | 9 |
 | [ ] | B9.2 | Consume compiled WIR through direct project references | 7 | 9 | 4 | 10 |
 | [ ] | B9.3 | Complete package-reference WIR selection and restore integration | 6 | 8 | 5 | 9 |
 | [ ] | B9.4 | Implement multi-WIR interpreter materialization and dependency closure | 8 | 9 | 4 | 10 |

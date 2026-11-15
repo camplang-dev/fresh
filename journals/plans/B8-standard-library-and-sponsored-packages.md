@@ -13,7 +13,9 @@ suite on Windows, macOS, and Linux. Beta gains the bootstrap's whole test
 surface, the two reserved atomic intrinsic families, native providers for the
 library's private bindings, and the implicit `std` reference. Beta needs no C
 input and no C compiler to build, run, or test with the library. Sponsored Ext
-package completion belongs to B9.
+package completion belongs to B9. Four library tests need native execution
+that the interpreter gains in B8N; they are deferred there (see "Deferred to
+B8N.9"), and so is package WIR for the library, which is B9.1a.
 
 Unless a statement names the bootstrap, every requirement in this segment
 describes the beta compiler.
@@ -216,8 +218,9 @@ Tests:
 
 Completion criteria:
 
-- Criteria 1 and 2 moved to B8.8a (steering-10): the library builds to target-selected
-  WIR here, and package WIR is that stage's work.
+- Criteria 1 and 2 moved to B8.8a (steering-10) and then, with package WIR, to
+  B9.1a (owner decision 2026-11-15, Q-33). The library builds to
+  target-selected WIR here.
 - [x] No private native alias, record, handle, constant, or extern appears in
   the library's exported API or ABI metadata.
 - [x] `STD_FILE` and `STD_TIMER` come only from their explicit formulas; an
@@ -367,7 +370,7 @@ Completion criteria:
 
 - [ ] Beta `campc test` passes the complete synchronized library suite on the
   implementation host with the same selected-test and pass totals as the
-  bootstrap on that host.
+  bootstrap on that host, apart from the tests deferred to B8N.9.
 - [ ] Every test skipped or unavailable under beta has a stated reason that
   also holds under the bootstrap, or an approved difference.
 - [ ] Building, running, and testing the library through beta invoke no C
@@ -376,58 +379,23 @@ Completion criteria:
   comparison.
 - [ ] A commit with trailer `Beta-Stage: B8.8` is reachable from `HEAD`.
 
-Approved differences (steering-15), left out of the B8.8 and B8.9 comparison
-totals and named in each outcome: the two layout-only tests the bootstrap runs
-and beta excludes, and `sleepAsyncTimersAndCancellationSmoke` (reason: native
-callbacks on a foreign thread; tix 7206). A function value passed to a native
-parameter other than the `qsort` comparator traps at the call (tix 4af2), so
-the library run completes and that test reports a trap failure.
+Left out of the B8.8 and B8.9 comparison totals and named in each outcome:
 
-## B8.8a — Package WIR for the shared standard library
+- the two layout-only tests the bootstrap runs and beta excludes (an approved
+  difference);
+- the four tests deferred to B8N.9 (owner decision 2026-11-15). Until B8N, the
+  three io tests fail on their `errno` reads. A function value passed to a
+  native parameter other than the `qsort` comparator traps at the call
+  (tix 4af2), so the library run completes and the timer test reports a trap
+  failure.
 
-Entry: B8.8 passes on target-selected builds. Steering-10 (Q-25) moved this
-work out of B8.4, so B8.4 criteria 1 and 2 live here.
+## B8.8a — Moved to B9.1a
 
-Work:
-
-- Step 1 designs package WIR against the Waystone WIR and materialization
-  documents (P1) and prototypes target-free semantics (P2 item 1) to measure
-  its cost and risk. It ends with a COMPLEXITY queue entry that gives the
-  measurement and asks the owner to choose the full scope or the narrowed form
-  (guarded `if (configured(...))` bodies stay target-selected, which needs a
-  plan 3 amendment). Nothing past step 1 starts until a steering file answers.
-- P2 semantics and lowering in package mode: alias selection, `configured(...)`
-  folding, `sizeof`, layout and constants kept symbolic or
-  alternative-retaining, and field references inside a guarded arm that name a
-  member of another target lowered under their requirement.
-- P3 guarded declarations and members in WIR: types, fields, constants,
-  globals, externs, imports and native symbols, with each `@symbol`
-  alternative under its predicate and conditional alias and constant
-  alternatives retained.
-- P4 `configured(...)` retained in bodies as BLOCK and EDGE conditions, unless
-  the owner chose the narrowed form.
-- P5 specifier-alias facts (tix 4d05) as guarded facts in `camp.api` and WIR.
-- P6 selection at materialization: `campc run` and native builds select the
-  target from the package, the CLI stops passing a target into analysis, and
-  the role check replaces the provisional retry of commit 849d1ee1 (Q-23).
-- P7 goldens, module tests and the cross-host byte-identity check.
-
-Tests:
-
-- Build the library as package WIR and inspect it; goldens or module tests for
-  each source-visible behavior; repeated builds compared byte for byte.
-
-Completion criteria:
-
-- [ ] The synchronized library builds to verified portable WIR with no source
-  change and no diagnostic. (The library builds to target-selected WIR with no
-  diagnostic; package WIR without a selected target is Q-25, steering-08.)
-- [ ] Portable WIR retains every guarded ABI alternative, and identical inputs
-  produce byte-identical output across repeated builds.
-- [ ] The owner has answered the step-1 COMPLEXITY entry and the work follows
-  that answer.
-- [ ] The role check replaces the provisional retry of commit 849d1ee1 (Q-23).
-- [ ] A commit with trailer `Beta-Stage: B8.8a` is reachable from `HEAD`.
+Owner decision 2026-11-15 (Q-33): package WIR for the shared standard library
+is stage B9.1a, with B8.4 criteria 1 and 2 and the cross-host byte-identity
+claim that B8.9 carried. Step 1 (design against the Waystone WIR and
+materialization documents, and a measured prototype of target-free semantics)
+was done here, and its findings are B9.1a's starting point.
 
 ## B8.9 — Windows, Linux, and macOS qualification
 
@@ -435,7 +403,8 @@ Work:
 
 - Qualify the library and the test runner on Windows, Linux with glibc, and
   macOS: providers, private bindings, native error translation, console, files,
-  paths, environment, time, and atomics.
+  paths, environment, time, and atomics. Native error translation through
+  `errno` and the timer callbacks are qualified in B8N.9.
 
 Tests:
 
@@ -446,21 +415,31 @@ Tests:
 Completion criteria:
 
 - [ ] On each of the three hosts beta passes the complete library suite with
-  the bootstrap's totals for that host and no unexplained difference.
-- [ ] Portable library WIR built on each host is byte-identical, and each host
-  materializes and runs only its selected alternatives.
+  the bootstrap's totals for that host and no unexplained difference, apart
+  from the tests deferred to B8N.9.
+- [ ] Each host selects and runs only its own alternatives from target-selected
+  builds. (Byte-identical portable library WIR across hosts is B9.1a, owner
+  decision 2026-11-15.)
 - [ ] On each host, library build, run, and test succeed in an environment with
   no C compiler available.
 - [ ] Runner parity fixtures pass on all three hosts.
 - [ ] A commit with trailer `Beta-Stage: B8.9` is reachable from `HEAD`.
 
-## Deferred after B8.9 — native callbacks (tix 7206)
+## Deferred to B8N.9
 
-No stage number; the owner places it later. The interpreter calls back only
-the `qsort` comparator, synchronously. A native timer thread that calls an
-interpreted function crashes the process, which is why
-`sleepAsyncTimersAndCancellationSmoke` is an approved difference. The item
-records the problem only; it carries no design.
+Owner decision 2026-11-15. These items depend on the interpreter executing
+WIR as the host does, which B8N delivers. They are not B8 criteria; B8N.9
+closes each one here, with its evidence.
+
+- [ ] `environmentFilesystemAndFileHandleRoundTrips`, `fileOpenReportsNotFound`
+  and `directoryIterationAndNoFollowProbes` (`std_io_tests.camp`) pass under
+  beta on Windows, Linux, and macOS. They read `errno` through a pointer a
+  native call returns (B8N.4).
+- [ ] `sleepAsyncTimersAndCancellationSmoke` (`std_timing_tests.camp`) passes
+  under beta on Windows, Linux, and macOS. A native timer thread calls
+  interpreted code (B8N.5, B8N.6; tix 7206).
+- [ ] The library's native error translation is qualified on the three hosts
+  (the B8.9 work item).
 
 ## B8.10 — musl and WASI target levels
 
@@ -484,7 +463,8 @@ Completion criteria:
 
 - [ ] The musl alternative binds, verifies, and materializes, and the complete
   library suite passes through beta on the musl lane with the bootstrap's
-  totals for that lane.
+  totals for that lane, apart from the tests deferred to B8N.9, which the
+  stage that next qualifies musl re-runs.
 - [ ] The WASI alternative binds, verifies, and materializes with only its own
   imports, and its execution qualification is recorded in B0 against B10.12.
 - [ ] Neither target is described as supported beyond the level proven here.
@@ -507,7 +487,7 @@ Tests:
 Completion criteria:
 
 - [ ] The complete maintained beta suite and the complete library suite pass on
-  Windows, macOS, and Linux.
+  Windows, macOS, and Linux, apart from the library tests deferred to B8N.9.
 - [ ] Every public library API has a caller-accessible doc comment; each gap
   found is recorded for the bootstrap's copy.
 - [ ] Public docs, module READMEs, the synchronization stamp, and no-C scans are
@@ -520,10 +500,12 @@ Completion criteria:
 
 ## Segment gate and hands-on result
 
-B9 may start only after every B8 criterion and its B0 box are checked. A
+B8N may start only after every B8 criterion and its B0 box are checked; B9
+follows B8N. A
 beta-built program uses the standard library implicitly for UTF, console,
 files, paths, environment, time, and atomics as available. `campc test` runs
 the library's own suite through interpreted WIR on Windows, macOS, and Linux
-and agrees with the bootstrap's results. Beta's copy of the library is the
+and agrees with the bootstrap's results, apart from the four tests that
+complete in B8N. Beta's copy of the library is the
 bootstrap's shared source, synchronized by a portable tool, and normal beta
 operation has no C input and no C compiler requirement.
