@@ -3,6 +3,12 @@ namespace Wstn;
 /// Native pointer values below this limit never name runtime memory; they pass through native calls unchanged.
 internal inline ulong RUNTIME_OPAQUE_HANDLE_LIMIT = 0x100000000;
 
+/// Bounds the native entrypoint name kept with a trap that rejected a native call.
+public inline uint WIR_RUNTIME_TRAP_NATIVE_ENTRY_CAPACITY = 48;
+
+/// Bounds the remembered native handle values; the oldest entry is replaced first.
+internal inline uint RUNTIME_NATIVE_HANDLE_CAPACITY = 64;
+
 /// Specifies the default retained arena size for one loaded module.
 public inline uint WIR_RUNTIME_DEFAULT_MEMORY_SIZE = 4194304;
 
@@ -39,6 +45,9 @@ public struct WirRuntimeResult
 	ulong executedInstructions;
 	ulong allocatedBytes;
 	uint frameDepth;
+	// Names the native entrypoint when the trap rejected a native call before it ran; longer names are cut.
+	fixed char[WIR_RUNTIME_TRAP_NATIVE_ENTRY_CAPACITY] trapNativeEntry;
+	uint trapNativeEntryLength;
 
 	/// Reports whether execution returned normally.
 	public bool succeeded() => !this.trapped && this.stopReason != CANCELLED
@@ -49,6 +58,15 @@ public struct WirRuntimeResult
 	public long getReturnValue() => this.returnValue;
 	/// Returns the exact native/runtime trap when execution did not complete.
 	public WirRuntimeTrap getTrap() => this.trap;
+	/// Copies the native entrypoint named by a trap that rejected a native call into [destination].
+	/// @returns The number of characters copied; zero when the trap names no native entrypoint.
+	public uint copyTrapNativeEntry(char[] destination)
+	{
+		uint count = this.trapNativeEntryLength < destination.length ? this.trapNativeEntryLength : (uint)destination.length;
+		for (uint index = 0; index < count; index++)
+			destination[index] = this.trapNativeEntry[index];
+		return count;
+	}
 }
 
 /// Describes one host-resolved native import invocation.
@@ -208,6 +226,9 @@ public struct WirRuntimeContext
 	/// Normalized per-`LOG` source input limit; see
 	/// `tryNormalizeWirLogInputLimit` in `wstn_runtime_execution_control.camp`.
 	ulong logInputLimit;
+	/// Small pointer values that native calls returned, which later native calls may take back as opaque handles.
+	fixed ulong[RUNTIME_NATIVE_HANDLE_CAPACITY] nativeHandles;
+	uint nativeHandleCount;
 }
 
 internal struct WirRuntimeExecutionFrame
@@ -2160,6 +2181,7 @@ void resetRuntimeContext(WirRuntimeContext* context)
 	context.rodataAddresses = default;
 	context.tableAllocator = null;
 	context.tablesOwned = false;
+	context.nativeHandleCount = 0;
 }
 
 // Allocates the context's tables for [image]; false when memory is short.
@@ -2578,8 +2600,23 @@ long invokeRuntimeTargetFfi(
 			continue;
 		}
 		WirBoundType type;
-		if (index >= import.parameterCount || !findBoundTypeRef(module, import.parameterTypes[index], out type)
-			|| !makeRuntimeFfiArgument(context, &type, nativeCall.arguments[index], &arguments[index]))
+		if (index >= import.parameterCount || !findBoundTypeRef(module, import.parameterTypes[index], out type))
+		{
+			trapRuntime(result, image, UNSUPPORTED_NATIVE_SIGNATURE, caller, pc);
+			return 0;
+		}
+		// Only qsort's comparator can be called back, so any other function value would hand native code
+		// an address it cannot call.
+		TargetFfiValueKind parameterKind = runtimeFfiValueKind(&type);
+		if (parameterKind == TargetFfiValueKind.CALLBACK_I32_POINTER_POINTER
+			|| (parameterKind == TargetFfiValueKind.POINTER
+				&& runtimeIsFunctionValue(context, image, nativeCall.arguments[index])))
+		{
+			trapRuntime(result, image, UNSUPPORTED_NATIVE_SIGNATURE, caller, pc);
+			recordRuntimeTrapNativeEntry(result, nativeCall.entryName);
+			return 0;
+		}
+		if (!makeRuntimeFfiArgument(context, &type, nativeCall.arguments[index], &arguments[index]))
 		{
 			trapRuntime(result, image, UNSUPPORTED_NATIVE_SIGNATURE, caller, pc);
 			return 0;
@@ -2739,6 +2776,55 @@ bool makeRuntimeFfiArgument(
 	return true;
 }
 
+void recordRuntimeTrapNativeEntry(WirRuntimeResult* result, const char[] entryName)
+{
+	uint count = entryName.length < WIR_RUNTIME_TRAP_NATIVE_ENTRY_CAPACITY
+		? (uint)entryName.length : WIR_RUNTIME_TRAP_NATIVE_ENTRY_CAPACITY;
+	for (uint index = 0; index < count; index++)
+		result.trapNativeEntry[index] = entryName[index];
+	result.trapNativeEntryLength = count;
+}
+
+/// Reports whether a pointer argument is a program function value rather than a native handle.
+/// @remarks Function values are small function numbers. A small value that no native call returned and that
+/// names a function of the image is treated as a function value. Small pointer results of native calls are
+/// remembered by [rememberRuntimeNativeHandle] and pass through.
+bool runtimeIsFunctionValue(WirRuntimeContext* context, WirImageView image, long value)
+{
+	if (value <= 0 || (ulong)value >= RUNTIME_OPAQUE_HANDLE_LIMIT)
+		return false;
+	for (uint index = 0; index < context.nativeHandleCount; index++)
+	{
+		if (context.nativeHandles[index] == (ulong)value)
+			return false;
+	}
+	fixed WirTypeId[16] parameterTypes = default;
+	byte parameterCount = 0;
+	uint flags = 0;
+	WirTypeId returnType = (WirTypeId)0;
+	return findRuntimeFunctionSignature(image, (WirFunctionId)(uint)value, out parameterCount, out flags,
+		out returnType, parameterTypes[..]);
+}
+
+void rememberRuntimeNativeHandle(WirRuntimeContext* context, ulong handle)
+{
+	for (uint index = 0; index < context.nativeHandleCount; index++)
+	{
+		if (context.nativeHandles[index] == handle)
+			return;
+	}
+	if (context.nativeHandleCount < RUNTIME_NATIVE_HANDLE_CAPACITY)
+	{
+		context.nativeHandles[context.nativeHandleCount] = handle;
+		context.nativeHandleCount++;
+		return;
+	}
+	// Replace the oldest entry: shift the table down one place.
+	for (uint index = 1; index < RUNTIME_NATIVE_HANDLE_CAPACITY; index++)
+		context.nativeHandles[index - 1] = context.nativeHandles[index];
+	context.nativeHandles[RUNTIME_NATIVE_HANDLE_CAPACITY - 1] = handle;
+}
+
 long consumeRuntimeFfiResult(
 	WirRuntimeContext* context,
 	const WirBoundType* type,
@@ -2754,7 +2840,11 @@ long consumeRuntimeFfiResult(
 			? (long)runtimeFloatToBits((float)returned.floating)
 			: (long)runtimeDoubleToBits(returned.floating);
 	if (returned.kind == TargetFfiValueKind.POINTER)
+	{
+		if ((ulong)(nuint)returned.pointer < RUNTIME_OPAQUE_HANDLE_LIMIT && returned.pointer != null)
+			rememberRuntimeNativeHandle(context, (ulong)(nuint)returned.pointer);
 		return runtimeAddressForNativePointer(context, returned.pointer);
+	}
 	if (returned.kind == TargetFfiValueKind.STRUCT_I32_PAIR)
 	{
 		long address = allocateRuntimeObject(context, type.byteSize, false, result);

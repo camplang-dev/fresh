@@ -58,6 +58,12 @@ reports these stable and distinguishable diagnostics:
 | No thunk supports the bound shape | `UNSUPPORTED_NATIVE_SIGNATURE` |
 | Invocation or interpreted callback fails | `NATIVE_INVOCATION_FAILED` |
 
+A function value passed to a native pointer parameter, other than the `qsort`
+comparator, traps the call with `UNSUPPORTED_NATIVE_SIGNATURE` before native
+code runs, and the runtime result names the native entrypoint. A function value
+is recognized as a pointer argument that is a function number of the image and
+that no earlier native call returned as a handle.
+
 Native pointers are borrowed only for the duration of the call. A native
 pointer result is accepted as a WIR address only when it points into a currently
 live runtime object; an unrelated host pointer becomes null. Long-lived native
