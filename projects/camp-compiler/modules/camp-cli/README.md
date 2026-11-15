@@ -56,6 +56,18 @@ Argument-file edges in `.campbuild` processing use `@path.campbuild` or
 Request cancellation is injected through the CLI adapter/service boundary; it
 is not a separate user-facing command-line option.
 
+`caller(sourcefile)` captures each source's path relative to the directory of the `.campbuild` that owns it
+(semantics 14, "Caller Capture"). `--sourcefile-root PATH` (repeatable, on the command line for the root module and
+in any `.campbuild`) replaces that directory with the given roots; the longest root that holds a file wins, a file
+outside every root has no capture (so `caller(sourcefile)` at a call in it is rejected like any argument that cannot
+be supplied), and two files of one module that capture the same text are an error. `--sourcefile-paths absolute`
+captures absolute paths and ignores roots; `relative` is the default. Command-line values are relative to the
+working directory, build-file values to their build file. A referenced project keeps its own policy, as it does in
+the bootstrap, where it is a separate build: the command-line options reach only the root module. Paths are
+compared lexically (no symbolic-link or case folding), and a `{CONFIGURATION_EXPRESSION}` on either option is not
+evaluated. The compile call passes the text as `CompilationOptions.sourceCaptures`; without it the capture is the
+document's logical path, as before.
+
 ## Test
 
 `campc test PROJECT.campbuild` compiles the project with `TEST_MODULE` true for the root module only, so its
@@ -100,8 +112,7 @@ project that references the production project; only the root module sees `@test
 bootstrap and compares stdout, stderr, exit status and the parsed result files. Intended differences:
 every test runs in an interpreter session of its own (the bootstrap shares one process); a trapping test is a
 `trap` failure (the bootstrap's harness crashes with exit 139); `durationMs` is always 0; `--test-result-format`
-and `--test-output-dir` are the only way to get result files; source files are logical paths localized by the command (`--sourcefile-paths` and `--sourcefile-root`
-are not implemented, tix 09c3); no artifact directory is kept and a validated compilation is not reused, and
+and `--test-output-dir` are the only way to get result files; no artifact directory is kept and a validated compilation is not reused, and
 plain `campc test` does not write the manifest and results without `--test-output-dir` (the command-line document
 defaults `--test-result-format` to `text,json` and `--test-output-dir` to the artifact directory; tix 3ad1).
 Factory instrumentation is provisional (Q-29, owner ruling): it rewrites the factory's source text in the compiled
