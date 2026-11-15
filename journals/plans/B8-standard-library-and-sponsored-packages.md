@@ -438,6 +438,12 @@ closes each one here, with its evidence.
 - [ ] `sleepAsyncTimersAndCancellationSmoke` (`std_timing_tests.camp`) passes
   under beta on Windows, Linux, and macOS. A native timer thread calls
   interpreted code (B8N.5, B8N.6; tix 7206).
+- [ ] `Storage::grows/*299` and `Storage::grows/*299.2` of the shared
+  `tools/test-parity-fixtures/factory-storage` fixture (a child filter over 301
+  distinct factory names) match the bootstrap under beta. They run out of the
+  4 MiB interpreter arena because frame-local objects are never reclaimed when
+  a frame returns (tix f2f6, B8N.2). The bootstrap passes all 819 children of
+  the fixture; the two cases return to `cases.txt` at B8N.9.
 - [ ] The library's native error translation is qualified on the three hosts
   (the B8.9 work item).
 

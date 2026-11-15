@@ -120,6 +120,8 @@ is covered: unnamed parameters, `in` parameters, comments in the parameter list,
 `@testname` that is a `string` or a character view. A nested factory call stops the outer body at its next call, as the
 bootstrap's does (BUG-580). Test harnesses reject factory `out` parameters, following the bootstrap; the
 rejection fixture checks both compilers' failure and cause, allowing their diagnostic text to differ.
+Factory call counts and names use growing storage; names are preserved in full, including when the caller
+reuses its backing buffer. The storage fixture compares long names, duplicates, filters and over 256 calls.
 
 ## The standard library
 

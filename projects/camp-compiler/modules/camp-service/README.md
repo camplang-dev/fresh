@@ -87,12 +87,13 @@ So every valid declaration shape is covered and no source text is rewritten.
 `CompilationOptions.testFilters` (the `--filter` patterns, one per line) is baked into the generated
 harness: a call that no `parent/child` pattern selects, by its `@testname` value or by that name followed by `.N` (its
 call number under the parent), reports `filtered` and does not run its body; it still takes part in the numbering of
-repeated names and is left out of the children. Calls are numbered by exact name from a fixed table of the names the
-running parent has used (256 calls, 16 KiB of names); a call that does not fit reports `invalid`
-(`factory-call-limit`). A `@testname` longer than 1023 characters is cut.
+repeated names and is left out of the children. Calls are numbered by exact name using growing storage;
+neither names nor call counts have the old fixed cuts. Name records cross the harness log boundary in
+length-prefixed chunks, so the user's per-LOG input limit does not truncate a name. Runner bookkeeping
+uses its own default allocation context, outside the parent's tracking allocator, and is released on exit.
 `Compilation.getTestChildCount()` and `getTestChild()` describe the children of the last `runTest`.
+Copied child names remain valid until the compilation is destroyed, including across later runs.
 Test listings and runnable harnesses reject factory `out` parameters, following the bootstrap.
-The storage-limit correction is pending the bootstrap discrepancies recorded by BETA-019 (tix 168a).
 
 `CompilationOptions.testHarness` (set by `campc test`, and by `ProjectCompilationRequest.testHarness`) makes the
 compilation run in two passes: the first discovers the tests, `camp_service_test_harness.camp` writes a generated
