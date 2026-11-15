@@ -91,6 +91,23 @@ for fixture in $selected; do
 		fi
 		run_one "$fixture-$number-beta" "$campc" "$fixture" ${args[@]+"${args[@]}"}
 		run_one "$fixture-$number-boot" "$bootstrap" "$fixture" ${args[@]+"${args[@]}"}
+		# Rejection fixtures compare the rejected construct and failure exit, since compiler diagnostics differ.
+		# Each executable must report the named cause, produce no test output and exit 1.
+		if [ -f "$fixtures_root/$fixture/rejection.txt" ]; then
+			ok=1
+			rejection="$(cat "$fixtures_root/$fixture/rejection.txt")"
+			for label in beta boot; do
+				dir="$work/$fixture-$number-$label"
+				if [ "$(cat "$dir/status.txt")" != 1 ] || [ -s "$dir/stdout.txt" ] || \
+					! grep -qiF "$rejection" "$dir/stderr.txt"; then
+					ok=0
+					echo "MISMATCH $fixture [$line] $label: expected rejection of $rejection"
+					cat "$dir/stderr.txt"
+				fi
+			done
+			if [ "$ok" = 1 ]; then passed=$((passed + 1)); else failed=$((failed + 1)); fi
+			continue
+		fi
 		normalize "$work/$fixture-$number-beta"
 		normalize "$work/$fixture-$number-boot"
 		ok=1

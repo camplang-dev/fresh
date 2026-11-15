@@ -116,10 +116,10 @@ and `--test-output-dir` are the only way to get result files; no artifact direct
 plain `campc test` does not write the manifest and results without `--test-output-dir` (the command-line document
 defaults `--test-result-format` to `text,json` and `--test-output-dir` to the artifact directory; tix 3ad1).
 A factory test's calls are reported by a wrapper that lowering builds (tix 5136), so every valid declaration shape
-is covered: unnamed parameters, `in` and `out` parameters, comments in the parameter list, expression bodies, and a
+is covered: unnamed parameters, `in` parameters, comments in the parameter list, expression bodies, and a
 `@testname` that is a `string` or a character view. A nested factory call stops the outer body at its next call, as the
-bootstrap's does (BUG-580). Beta also accepts an `out` parameter on a factory test, which the bootstrap rejects ("Out
-parameters require an 'out' argument" in its generated wrapper), so the parity fixtures leave that shape out.
+bootstrap's does (BUG-580). Test harnesses reject factory `out` parameters, following the bootstrap; the
+rejection fixture checks both compilers' failure and cause, allowing their diagnostic text to differ.
 
 ## The standard library
 

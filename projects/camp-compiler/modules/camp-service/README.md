@@ -91,6 +91,8 @@ repeated names and is left out of the children. Calls are numbered by exact name
 running parent has used (256 calls, 16 KiB of names); a call that does not fit reports `invalid`
 (`factory-call-limit`). A `@testname` longer than 1023 characters is cut.
 `Compilation.getTestChildCount()` and `getTestChild()` describe the children of the last `runTest`.
+Test listings and runnable harnesses reject factory `out` parameters, following the bootstrap.
+The storage-limit correction is pending the bootstrap discrepancies recorded by BETA-019 (tix 168a).
 
 `CompilationOptions.testHarness` (set by `campc test`, and by `ProjectCompilationRequest.testHarness`) makes the
 compilation run in two passes: the first discovers the tests, `camp_service_test_harness.camp` writes a generated
