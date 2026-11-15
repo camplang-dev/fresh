@@ -71,8 +71,9 @@ The JSON manifest lists `@factorytest` declarations separately in `factoryTests`
 
 A `@factorytest` that is a selected test runs once and reports one child per call of the factory, listed under
 its parent as `> passed: NAME` (or `failed`, `skipped`, `invalid`); a duplicate child name gets a `.1`, `.2`, ...
-suffix. The summary counts the children, not the parent; a parent's own failure, or a failed child, still makes
-the exit status non-zero. `--filter parent/child` selects children by their final display name (`*`, `?` and `^`
+suffix. The summary counts the children and does not count a parent's outcome derived from them; a parent's own failure
+(its body fails, outside a factory call) is independent of its children and is counted as one more failed result
+even when every child passed. A parent's own failure, or a failed child, makes the exit status non-zero. `--filter parent/child` selects children by their final display name (`*`, `?` and `^`
 apply); a parent chosen only by a child pattern that matches none of its children is dropped. A call that no
 pattern selects does not run its body (semantics 01, Factory-Test Lowering And Runtime Parent Context). A child
 pattern is tried against the call's `@testname` value and against that name followed by `.N`, where N is the
