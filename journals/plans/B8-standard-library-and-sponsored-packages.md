@@ -324,25 +324,30 @@ Tests:
 
 Completion criteria:
 
-- [ ] Every documented `campc test` option and attribute of the bootstrap is
+- [x] Every documented `campc test` option and attribute of the bootstrap is
   implemented, or has an approved omission recorded here. Coverage is the one
   planned exclusion.
 - [x] On the parity fixtures beta and the bootstrap agree on selected tests,
   result class per test and child, and command exit status.
-- [ ] Manifest and JSON results carry the same identities and fields a
+- [x] Manifest and JSON results carry the same identities and fields a
   bootstrap consumer reads, with every intended difference documented.
 - [x] A commit with trailer `Beta-Stage: B8.7` is reachable from `HEAD`.
 
 Accepted by steering-13 at 08595664 and 98e292f1, with criteria 1 and 3 left
-open for the B8.7 follow-up. The source-text wrapper is provisional under tix
-5136 (steering-12); lowering must cover unnamed and `in`/`out` parameters,
-comments inside parameter lists, expression bodies and character-view
-`@testname`, counting occurrences by exact name. The follow-up also implements
-the BUG-580 nested-call stop rule, the BUG-581 character-view test-name case,
-restores the BUG-582 parent-failure filter cases, and implements
-`--sourcefile-paths`/`--sourcefile-root` (09c3; no omission approved).
-It must complete before B8.9 acceptance. Intended differences remain in the
-camp-cli README; default result-file placement is non-blocking tix 3ad1.
+open for the B8.7 follow-up. The follow-up is done: lowering builds the
+self-reporting factory-test wrapper (tix 5136, Q-32; `camp_scalar_factory.camp`),
+which covers unnamed and `in`/`out` parameters, comments inside parameter lists,
+expression bodies and character-view `@testname`, and counts occurrences by
+exact name; the source-text rewrite is gone. It implements the BUG-580 nested-call
+stop rule (an interruption check after each call in the body, returning through
+pending cleanups) and the BUG-581 character-view test-name case; the BUG-582
+parent-failure filter cases are in the factory parity fixture; and
+`--sourcefile-paths`/`--sourcefile-root` are implemented (09c3; no omission
+approved). The parity fixtures `factory` and `factory-shapes` cover every shape
+and each nested form (direct, helper, delegate, condition, cleanup, skipped
+inner) against the bootstrap. Intended differences remain in the camp-cli
+README (beta also accepts an `out` parameter on a factory test, which the
+bootstrap rejects); default result-file placement is non-blocking tix 3ad1.
 
 ## B8.8 — Standard-library suite on the implementation host
 

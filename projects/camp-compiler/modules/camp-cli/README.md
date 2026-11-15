@@ -115,11 +115,11 @@ every test runs in an interpreter session of its own (the bootstrap shares one p
 and `--test-output-dir` are the only way to get result files; no artifact directory is kept and a validated compilation is not reused, and
 plain `campc test` does not write the manifest and results without `--test-output-dir` (the command-line document
 defaults `--test-result-format` to `text,json` and `--test-output-dir` to the artifact directory; tix 3ad1).
-Factory instrumentation is provisional (Q-29, owner ruling): it rewrites the factory's source text in the compiled
-copy, where semantics 01 has lowering build the self-reporting wrapper (tix 5136). Shapes the rewrite cannot
-wrap (an unnamed parameter, an `in` or `out` parameter, a comment inside the parameter list, an expression body,
-a character-view `@testname`) are discovered but not instrumented. A nested factory call stops neither beta's nor the
-bootstrap's outer body (BUG-580 asks the bootstrap to stop it).
+A factory test's calls are reported by a wrapper that lowering builds (tix 5136), so every valid declaration shape
+is covered: unnamed parameters, `in` and `out` parameters, comments in the parameter list, expression bodies, and a
+`@testname` that is a `string` or a character view. A nested factory call stops the outer body at its next call, as the
+bootstrap's does (BUG-580). Beta also accepts an `out` parameter on a factory test, which the bootstrap rejects ("Out
+parameters require an 'out' argument" in its generated wrapper), so the parity fixtures leave that shape out.
 
 ## The standard library
 

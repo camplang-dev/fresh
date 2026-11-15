@@ -41,6 +41,7 @@ file calls it.
 | `camp_scalar_companions` | Companion locals and values of expanded types |
 | `camp_scalar_interfaces` | Interface carriers, slots, conversion, upcasts and calls |
 | `camp_scalar_virtual` | Virtual dispatch stubs, tables and dependency requests |
+| `camp_scalar_factory` | Self-reporting wrappers of listed `@factorytest` declarations (`LoweringFactoryTest`): the declaration's own body is the wrapper, the written body is its implementation body, and a call in it is followed by an interruption check |
 | `camp_scalar_lambdas` | Captures, capturing lambdas, direct callables, bound methods |
 | `camp_scalar_callables` | Callable conversion, receiver and context adapters, callable calls |
 | `camp_scalar_erased` | Erased and expanded storage loads, stores and packing |
