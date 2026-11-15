@@ -376,16 +376,16 @@ Tests:
 
 Completion criteria:
 
-- [ ] Beta `campc test` passes the complete synchronized library suite on the
+- [x] Beta `campc test` passes the complete synchronized library suite on the
   implementation host with the same selected-test and pass totals as the
   bootstrap on that host, apart from the tests deferred to B8N.9.
-- [ ] Every test skipped or unavailable under beta has a stated reason that
+- [x] Every test skipped or unavailable under beta has a stated reason that
   also holds under the bootstrap, or an approved difference.
-- [ ] Building, running, and testing the library through beta invoke no C
+- [x] Building, running, and testing the library through beta invoke no C
   compiler and no Waystone C99 frontend.
-- [ ] The synchronized copy matches the bootstrap installation used for the
+- [x] The synchronized copy matches the bootstrap installation used for the
   comparison.
-- [ ] A commit with trailer `Beta-Stage: B8.8` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8.8` is reachable from `HEAD`.
 
 Left out of the B8.8 and B8.9 comparison totals and named in each outcome:
 
@@ -396,6 +396,27 @@ Left out of the B8.8 and B8.9 comparison totals and named in each outcome:
   native parameter other than the `qsort` comparator traps at the call
   (tix 4af2), so the library run completes and the timer test reports a trap
   failure.
+
+Outcome (macOS, bootstrap `3e00e7d6`; beta Release
+`clang-macos-x64_RELEASE/campc` built 2026-11-15 18:06):
+
+- The bootstrap runs 32 tests (32 passed, 0 skipped). Leaving out the two
+  layout tests and the four tests deferred to B8N.9 gives 26 comparable
+  tests; beta passes all 26 and skips none. Beta selects 30 tests (the 32 less
+  the two layout tests); the four deferred tests fail under beta as stated
+  above: the three io tests trap on their `errno` reads (`EXECUTION_FAILED`),
+  and `sleepAsyncTimersAndCancellationSmoke` traps with
+  `UNSUPPORTED_NATIVE_CALL` (tix 4af2).
+- Approved layout exclusions: `ioNativeLayoutMatchesSystemHeaders`,
+  `timeNativeLayoutMatchesSystemHeaders`. Deferred to B8N.9:
+  `environmentFilesystemAndFileHandleRoundTrips`, `fileOpenReportsNotFound`,
+  `directoryIterationAndNoFollowProbes`, `sleepAsyncTimersAndCancellationSmoke`.
+- No C compiler and no C99 frontend: the library `test`, `build` and
+  `run` (Hello World) pass with a macOS sandbox profile that denies every
+  process execution except `campc` itself (a control run of `clang` under the
+  profile is refused), with results identical to the unrestricted run.
+- `tools/sync-std-lib.sh --check` and `--verify` pass against the installation
+  that holds the bootstrap used for the comparison.
 
 ## B8.8a — Moved to B9.1a
 

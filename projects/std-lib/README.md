@@ -27,6 +27,17 @@ CLI finds it as `lib/std` below `CAMP_HOME` or below the installation root
 beside the running executable's `bin` (see the camp-cli README). Repository
 tools set `CAMP_HOME` to a scratch root whose `lib/std` is this directory.
 
+## Testing
+
+`campc test std-lib.campbuild` (with `CAMP_HOME` set as above) runs the suite
+under beta. Beta selects 30 tests: the bootstrap's 32 less its two
+layout-only tests (`ioNativeLayoutMatchesSystemHeaders`,
+`timeNativeLayoutMatchesSystemHeaders`), which check C layouts and are
+bootstrap-only. Until stage B8N, four tests fail under beta and are not counted
+(`environmentFilesystemAndFileHandleRoundTrips`, `fileOpenReportsNotFound`,
+`directoryIterationAndNoFollowProbes`, `sleepAsyncTimersAndCancellationSmoke`).
+The run needs no C compiler and no C99 frontend.
+
 ## Synchronization
 
 Synchronized files are not edited by hand. `tools/sync-std-lib.sh` (or
