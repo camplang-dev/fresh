@@ -331,14 +331,18 @@ Completion criteria:
   result class per test and child, and command exit status.
 - [ ] Manifest and JSON results carry the same identities and fields a
   bootstrap consumer reads, with every intended difference documented.
-- [ ] A commit with trailer `Beta-Stage: B8.7` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8.7` is reachable from `HEAD`.
 
-Recorded for review: the omissions awaiting approval are `--sourcefile-paths` and
-`--sourcefile-root` (tix 09c3) and the factory shapes the source-text instrumentation does not
-wrap (unnamed or `in`/`out` parameters, comments inside the parameter list, expression bodies, a
-character-view `@testname`). Criteria 1 and 3 stay unchecked for the bootstrap fixes in
-BUG-580 (a nested factory call must stop the active body) and BUG-581 (the manifest drops the
-name of a character-view `@testname`); the intended differences are in the camp-cli README.
+Accepted by steering-13 at 08595664 and 98e292f1, with criteria 1 and 3 left
+open for the B8.7 follow-up. The source-text wrapper is provisional under tix
+5136 (steering-12); lowering must cover unnamed and `in`/`out` parameters,
+comments inside parameter lists, expression bodies and character-view
+`@testname`, counting occurrences by exact name. The follow-up also implements
+the BUG-580 nested-call stop rule, the BUG-581 character-view test-name case,
+restores the BUG-582 parent-failure filter cases, and implements
+`--sourcefile-paths`/`--sourcefile-root` (09c3; no omission approved).
+It must complete before B8.9 acceptance. Intended differences remain in the
+camp-cli README; default result-file placement is non-blocking tix 3ad1.
 
 ## B8.8 — Standard-library suite on the implementation host
 

@@ -35,5 +35,7 @@
 | B8.5 | `fe761d09` | Native providers bound through ordinary Waystone FFI, conditional `@symbol` selection, implicit `std` with the library's own flags, and `HELLO WORLD` through the real `Console`, proven from target-selected builds (re-proved from package WIR in B8.9) | macOS, Windows and Linux (WSL): `HELLO WORLD`; macOS golden suites 992 passed / 0 failed / 41 skipped, CLI parity 530/0 (Debug `campc`; steering-10 accepts it), `validate.sh` passed |
 | B8.6 | `b55152da` | `campc test` and `Compilation.runTest`: generated test harness, per-test interpreter sessions, tracking allocator with leak and invalid-operation detection, distinct result classes and exit rule | macOS: camp-symbols 6, camp-lowering 40, camp-service 71, camp-cli 55 pass; CLI parity 530/0 (Debug `campc`; the B8.7 Release run covers it) |
 
+| B8.7 | `08595664`, `98e292f1` | Factory-child execution, filtering and reports, test manifest/results, provisional source-text instrumentation (5136); accepted by steering-13 with criteria 1 and 3 reserved for the lowering/sourcefile/bootstrap-fix follow-up | macOS: camp-cli 60, camp-service 73 pass; Release test parity 23/23 and CLI parity 30/30 with `clang-macos-x64_RELEASE/campc` built 2026-11-14 21:53; this satisfies the B8.5–B8.7 Release follow-up |
+
 Canonical plan checkboxes and commits carrying `Beta-Stage` trailers remain the
 authoritative stage-completion record.
