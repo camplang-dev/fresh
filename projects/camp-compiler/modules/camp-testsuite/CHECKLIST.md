@@ -450,6 +450,7 @@ Sources: [S14] — Property Accessor Binding, Property Assignment, Index-Aware/R
 - [x] **07-1-25-fromEndDefaultOnGenericClass** (O, PASSING) — A from-end default on an `@index` parameter of a constructed generic class takes the receiver length from its `length` field or its `getLength()` function, through a local or a parameter pointer. Prints 103, 103, 205 as the bootstrap does (tix d511). First failed in std_list `addRange`.
 - [x] **07-1-26-genericIndexerSetter** (O, PASSING) — Ensures indexed property setters substitute the receiver's generic type arguments. Indexed assignment and an equivalent direct setter call print 123 and 456, matching the bootstrap. B8.8 blocker tix 21bb. 
 - [x] **07-1-27-delegatePropertyRead** (O, PASSING) — Ensures a property read whose getter returns a delegate yields the delegate rather than a reference to the getter; `getHandler` written by its own name stays a method reference (14-1-03). Prints 12, matching the bootstrap. B8.8 tix 2b3f.
+- [x] **07-1-28-inSetterValue** (O, PASSING) — A property or indexer setter whose value parameter is `in` receives the assigned value by address for a plain and a compound assignment. Prints 3, 9, 9 and 10, matching the bootstrap. B8.8 tix cac5.
 
 ## 08. Prepared results — `08-prep/`
 
