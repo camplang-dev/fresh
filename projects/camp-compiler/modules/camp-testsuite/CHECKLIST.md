@@ -409,6 +409,7 @@ Sources: [S04] — Overload Selector Shape; [S06] — Receiver-Relative Types, S
 - [x] **06-1-32-flattenedNameOnCallableReceiver** (O, PASSING) — A receiver family's overload is also reachable by its flattened name on a receiver whose type is a callable newtype, as it is on a struct receiver.
 - [x] **06-1-33-receiverFamilySelectorNames** (E, PASSING) — A receiver overload family whose members name their selector parameters differently is rejected at the second member's selector, as a plain family is (BUG-576; the beta skip for receiver families is removed). The bootstrap rejects the same position.
 - [x] **06-1-34-constReceiverValue** (O, PASSING) — A receiver function whose `this` is a `const` pointer binds on a `const` struct or number value, which is passed by the address of its const storage. Prints 11 and 8, matching the bootstrap. B8.8 tix 3723.
+- [x] **06-1-35-literalReceiverArguments** (O, PASSING) — A `"text"` literal argument of a member call fills a parameter of another character family (`achar`/`wchar` view, pointer or `astring`), including when the call value is compared. Prints 2, 2, 1 and 199, matching the bootstrap. B8.8 tix 93d0.
 
 ### 06-2. Extension declaration validity
 
