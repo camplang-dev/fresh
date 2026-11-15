@@ -348,9 +348,17 @@ parent-failure filter cases are in the factory parity fixture; and
 `--sourcefile-paths`/`--sourcefile-root` are implemented (09c3; no omission
 approved). The parity fixtures `factory` and `factory-shapes` cover every shape
 and each nested form (direct, helper, delegate, condition, cleanup, skipped
-inner) against the bootstrap. Intended differences remain in the camp-cli
-README (beta also accepts an `out` parameter on a factory test, which the
-bootstrap rejects); default result-file placement is non-blocking tix 3ad1.
+inner) against the bootstrap. Beta rejects an `out` parameter on a factory
+test, as the bootstrap does (tix 168a). Factory names and calls use growing
+storage, so beta has no name or call limit and keeps full names, as the
+bootstrap does since BUG-584 and BUG-585; the `factory-storage` fixture covers
+long names, duplicates, filters and 513 calls. No bootstrap fix is pending.
+`tools/run-test-parity.sh` passes 38/38 with the Debug binary and with a Release
+build of the follow-up (`clang-macos-x64_RELEASE/campc`, built 2026-11-15
+18:06) on bootstrap `3e00e7d6`. Two filter cases of the `factory-storage`
+fixture (`Storage::grows/*299` and `*299.2`) run out of the interpreter arena
+under beta and are listed under "Deferred to B8N.9" (tix f2f6, B8N.2). Default
+result-file placement is non-blocking tix 3ad1.
 
 ## B8.8 — Standard-library suite on the implementation host
 

@@ -292,7 +292,7 @@ it. WASI execution of the library is owned by B10.12.
 | [x] | B8.4 | Compile the shared standard library to portable WIR | 5 | 8 | 7 | 9 |
 | [x] | B8.5 | Bind native providers, reference `std` implicitly, and run the real console | 5 | 7 | 5 | 9 |
 | [x] | B8.6 | Implement Camp test discovery and execution | 7 | 7 | 4 | 9 |
-| [ ] | B8.7 | Complete `campc test` parity, including factory tests | 7 | 7 | 5 | 8 |
+| [x] | B8.7 | Complete `campc test` parity, including factory tests | 7 | 7 | 5 | 8 |
 | [ ] | B8.8 | Pass the standard-library suite on the implementation host | 4 | 8 | 9 | 9 |
 | [ ] | B8.9 | Qualify the library and runner on Windows, Linux, and macOS | 2 | 7 | 10 | 9 |
 | [ ] | B8.10 | Prove the musl and WASI target levels | 3 | 7 | 9 | 8 |

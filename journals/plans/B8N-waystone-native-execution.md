@@ -144,6 +144,8 @@ Work:
 
 - Place frames, `ALLOCA` areas, globals, and read-only data in host memory.
   A pointer value is the address.
+- Frame storage, including frame-local objects, is released when the frame
+  returns (tix f2f6).
 - Remove the arena, the object table, the encoding, and the allocation limit.
 - The interpreter's C-library services (`resolveRuntimeNativeService`: `malloc`,
   `calloc`, `realloc`, `free`, the `mem*` and `str*` functions, `abs`, the
