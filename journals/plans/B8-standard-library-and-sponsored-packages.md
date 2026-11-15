@@ -371,6 +371,13 @@ Completion criteria:
   comparison.
 - [ ] A commit with trailer `Beta-Stage: B8.8` is reachable from `HEAD`.
 
+Approved differences (steering-15), left out of the B8.8 and B8.9 comparison
+totals and named in each outcome: the two layout-only tests the bootstrap runs
+and beta excludes, and `sleepAsyncTimersAndCancellationSmoke` (reason: native
+callbacks on a foreign thread; tix 7206). A function value passed to a native
+parameter other than the `qsort` comparator traps at the call (tix 4af2), so
+the library run completes and that test reports a trap failure.
+
 ## B8.8a — Package WIR for the shared standard library
 
 Entry: B8.8 passes on target-selected builds. Steering-10 (Q-25) moved this
@@ -441,6 +448,14 @@ Completion criteria:
   no C compiler available.
 - [ ] Runner parity fixtures pass on all three hosts.
 - [ ] A commit with trailer `Beta-Stage: B8.9` is reachable from `HEAD`.
+
+## Deferred after B8.9 — native callbacks (tix 7206)
+
+No stage number; the owner places it later. The interpreter calls back only
+the `qsort` comparator, synchronously. A native timer thread that calls an
+interpreted function crashes the process, which is why
+`sleepAsyncTimersAndCancellationSmoke` is an approved difference. The item
+records the problem only; it carries no design.
 
 ## B8.10 — musl and WASI target levels
 
