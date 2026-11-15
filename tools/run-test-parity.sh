@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Runs the `campc test` parity fixtures through beta's `campc` and through the bootstrap named by
+# CAMP_BOOTSTRAP_TOOL and compares what a consumer reads: the text on stdout and stderr, the exit status, and the
+# parsed manifest and results JSON (durations excepted). Each fixture directory holds one `.campbuild`, its sources
+# and `cases.txt`, one run per line (the arguments after `test PROJECT`; `-` is a run with none).
+#
+# Environment:
+#   CAMPC                 beta's executable (default: the Release build under projects/camp-compiler/bin/)
+#   CAMP_BOOTSTRAP_TOOL   the bootstrap `campc` (required)
+#   FIXTURES              space-separated fixture names (default: every fixture)
+#
+# The intended differences are listed in projects/camp-compiler/modules/camp-cli/README.md ("Test command parity").
+# Exit status: 0 when every run matches, 1 on any mismatch, 2 on misuse.
+set -euo pipefail
+
+repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+if [ -z "${CAMP_HOME:-}" ]; then
+	export CAMP_HOME="$repo_root/tmp/cli-parity-home"
+	mkdir -p "$CAMP_HOME/lib"
+	ln -sfn "$repo_root/projects/std-lib" "$CAMP_HOME/lib/std"
+fi
+beta_home="$CAMP_HOME"
+campc="${CAMPC:-}"
+if [ -z "$campc" ]; then
+	for candidate in "$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc "$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc.exe; do
+		[ -x "$candidate" ] && campc="$candidate" && break
+	done
+fi
+bootstrap="${CAMP_BOOTSTRAP_TOOL:-}"
+if [ -z "$campc" ] || [ ! -x "$campc" ] || [ -z "$bootstrap" ] || [ ! -x "$bootstrap" ]; then
+	echo "set CAMPC and CAMP_BOOTSTRAP_TOOL to executables" >&2
+	exit 2
+fi
+fixtures_root="$repo_root/tools/test-parity-fixtures"
+selected="${FIXTURES:-$(ls "$fixtures_root")}"
+work="$(mktemp -d "${TMPDIR:-/tmp}/campc-test-parity.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+
+passed=0
+failed=0
+
+# run_one <label> <tool> <fixture> <arguments...>: runs one case in a fresh copy of the fixture; the output lands in $work/<label>.
+run_one() {
+	local label="$1" tool="$2" fixture="$3"
+	shift 3
+	local dir="$work/$label"
+	rm -rf "$dir"
+	mkdir -p "$dir"
+	cp -R "$fixtures_root/$fixture/." "$dir/"
+	local build
+	build="$(ls "$dir"/*.campbuild | head -1)"
+	local status=0
+	# The bootstrap must not see beta's library root, and beta needs it.
+	if [ "$tool" = "$bootstrap" ]; then
+		(cd "$dir" && env -u CAMP_HOME "$tool" test "$(basename "$build")" "$@" --test-output-dir "$dir/out" >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
+	else
+		(cd "$dir" && CAMP_HOME="$beta_home" "$tool" test "$(basename "$build")" "$@" --test-output-dir "$dir/out" >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
+	fi
+	echo "$status" >"$dir/status.txt"
+}
+
+# normalize <dir>: writes the parsed JSON of every result file, without the measured durations, next to it.
+normalize() {
+	python3 - "$1" <<'EOF'
+import glob, json, os, sys
+root = sys.argv[1]
+def scrub(value):
+    if isinstance(value, dict):
+        return {k: scrub(v) for k, v in value.items() if k != "durationMs"}
+    if isinstance(value, list):
+        return [scrub(v) for v in value]
+    return value
+for path in sorted(glob.glob(os.path.join(root, "out", "*.json"))):
+    with open(path) as handle:
+        data = scrub(json.load(handle))
+    with open(path + ".norm", "w") as handle:
+        json.dump(data, handle, indent=1, sort_keys=True)
+EOF
+}
+
+for fixture in $selected; do
+	[ -f "$fixtures_root/$fixture/cases.txt" ] || continue
+	number=0
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in ''|'#'*) continue ;; esac
+		number=$((number + 1))
+		args=()
+		if [ "$line" != "-" ]; then
+			# shellcheck disable=SC2206
+			set -f; args=($line); set +f
+		fi
+		run_one "$fixture-$number-beta" "$campc" "$fixture" ${args[@]+"${args[@]}"}
+		run_one "$fixture-$number-boot" "$bootstrap" "$fixture" ${args[@]+"${args[@]}"}
+		normalize "$work/$fixture-$number-beta"
+		normalize "$work/$fixture-$number-boot"
+		ok=1
+		for part in stdout.txt stderr.txt status.txt; do
+			if ! diff -u "$work/$fixture-$number-boot/$part" "$work/$fixture-$number-beta/$part" >"$work/diff.txt"; then
+				ok=0
+				echo "MISMATCH $fixture [$line] $part (bootstrap vs beta)"
+				head -40 "$work/diff.txt"
+			fi
+		done
+		for norm in "$work/$fixture-$number-boot"/out/*.json.norm; do
+			[ -e "$norm" ] || continue
+			other="$work/$fixture-$number-beta/out/$(basename "$norm")"
+			if [ ! -e "$other" ] || ! diff -u "$norm" "$other" >"$work/diff.txt"; then
+				ok=0
+				echo "MISMATCH $fixture [$line] $(basename "$norm" .norm) (bootstrap vs beta)"
+				head -60 "$work/diff.txt" 2>/dev/null || true
+			fi
+		done
+		if [ "$ok" = 1 ]; then passed=$((passed + 1)); else failed=$((failed + 1)); fi
+	done <"$fixtures_root/$fixture/cases.txt"
+done
+
+echo "{\"result\":\"$([ "$failed" = 0 ] && echo passed || echo failed)\",\"role\":\"test-parity\",\"passed\":$passed,\"failed\":$failed}"
+[ "$failed" = 0 ]

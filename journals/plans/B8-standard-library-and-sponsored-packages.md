@@ -327,11 +327,18 @@ Completion criteria:
 - [ ] Every documented `campc test` option and attribute of the bootstrap is
   implemented, or has an approved omission recorded here. Coverage is the one
   planned exclusion.
-- [ ] On the parity fixtures beta and the bootstrap agree on selected tests,
+- [x] On the parity fixtures beta and the bootstrap agree on selected tests,
   result class per test and child, and command exit status.
 - [ ] Manifest and JSON results carry the same identities and fields a
   bootstrap consumer reads, with every intended difference documented.
 - [ ] A commit with trailer `Beta-Stage: B8.7` is reachable from `HEAD`.
+
+Recorded for review: the omissions awaiting approval are `--sourcefile-paths` and
+`--sourcefile-root` (tix 09c3) and the factory shapes the source-text instrumentation does not
+wrap (unnamed or `in`/`out` parameters, comments inside the parameter list, expression bodies, a
+character-view `@testname`). Criteria 1 and 3 stay unchecked for the bootstrap fixes in
+BUG-580 (a nested factory call must stop the active body) and BUG-581 (the manifest drops the
+name of a character-view `@testname`); the intended differences are in the camp-cli README.
 
 ## B8.8 — Standard-library suite on the implementation host
 

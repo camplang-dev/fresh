@@ -83,3 +83,9 @@ entry points where the boundary is platform-sensitive:
   `projects/camp-compiler/modules/`, because `tools/build.sh` installs the default profile and leaves
   that binary stale; build the Release profile first and state its path and build time with the result. A PowerShell twin is not written
   yet; Windows runs the script from a POSIX shell.
+- `run-test-parity.sh` runs the `campc test` fixtures in `test-parity-fixtures/` (classes, factory, assertions; one run
+  per line of each `cases.txt`) through beta's `campc` and the bootstrap named by `CAMP_BOOTSTRAP_TOOL`, and
+  compares stdout, stderr, exit status and the parsed manifest and results JSON without durations. It is outside
+  the `@test` runner for the same reason as `run-cli-parity.sh`: it compares two real executables' streams and
+  exit statuses. Owner: compiler maintainers; revisit with `run-cli-parity.sh`. Intended differences are listed in
+  the camp-cli README ("Test command parity"). `CAMPC` overrides beta's executable; `FIXTURES` selects fixtures.

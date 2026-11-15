@@ -67,8 +67,16 @@ call. `--filter PATTERN` (repeatable) selects tests by id or simple name, where 
 character and `^` any one upper-case letter; the text after a `/` is a factory-test child filter and is not part
 of the selection.
 The JSON manifest lists `@factorytest` declarations separately in `factoryTests`, including the
-`testNameParameter` field. Text listing includes top-level tests only. Factory-child execution,
-reporting and child-filter enforcement remain pending B8.7; discovery does not yet instrument calls.
+`testNameParameter` field. Text listing includes top-level tests only. With `--test-output-dir`, `--list` also
+writes the manifest file.
+
+A `@factorytest` that is a selected test runs once and reports one child per call of the factory, listed under
+its parent as `> passed: NAME` (or `failed`, `skipped`, `invalid`); a duplicate child name gets a `.1`, `.2`, ...
+suffix. The summary counts the children, not the parent; a parent's own failure, or a failed child, still makes
+the exit status non-zero. `--filter parent/child` selects children by their final display name (`*`, `?` and `^`
+apply); a parent chosen only by a child pattern that matches none of its children is dropped. The children's
+bodies that the filter does not select still run (the filter is applied to the report), which is a difference
+from the bootstrap.
 
 Without `--list`, the command runs every selected test in source order, each in an interpreter session of its own
 with its own state, and prints one result per test: `passed: ID`, `failed: ID` followed by `  at FILE:LINE MESSAGE`,
@@ -77,8 +85,25 @@ A test that declares `within` gets a tracking allocator that fills fresh blocks 
 when the test ends fails it as a memory leak, and a free of a pointer the allocator did not hand out, or a second
 free, fails it as a memory error. `--ignore-leaks` lets a leaking test pass and prints a `  leak:` line for it. A
 test that traps fails. The exit status is zero only when every selected test passed or was skipped; the test's
-own log output goes to the error stream. A test project can be the project that holds the tests or a separate
+own log output goes to the error stream. An `assert(...)` in a test body, or in a library function it calls, fails
+the test with the message and the file and line of the call. `--test-result-format text|json` (default `text`)
+chooses the stdout report; `--test-output-dir DIR` writes `NAME.camp-test-manifest.json` and, with
+`--test-result-format json`, `NAME.camp-test-results.json` in the bootstrap's formats. A test project can be the project that holds the tests or a separate
 project that references the production project; only the root module sees `@test` and `@testonly`.
+
+### Test command parity
+
+`tools/run-test-parity.sh` runs the fixtures in `tools/test-parity-fixtures/` through this `campc` and the
+bootstrap and compares stdout, stderr, exit status and the parsed result files. Intended differences:
+every test runs in an interpreter session of its own (the bootstrap shares one process); a trapping test is a
+`trap` failure (the bootstrap's harness crashes with exit 139); `durationMs` is always 0; `--test-result-format`
+and `--test-output-dir` are the only way to get result files; `--result-format json` with `--list` is an
+extension; source files are logical paths localized by the command (`--sourcefile-paths` and `--sourcefile-root`
+are not implemented, tix 09c3); no artifact directory is kept and a validated compilation is not reused. Factory
+instrumentation rewrites the factory's source text in the compiled copy; shapes it cannot wrap (an unnamed
+parameter, an `in` or `out` parameter, a comment inside the parameter list, an expression body, a character-view
+`@testname`) are discovered but not instrumented. A nested factory call stops neither beta's nor the
+bootstrap's outer body (BUG-580 asks the bootstrap to stop it).
 
 ## The standard library
 
