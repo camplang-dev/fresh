@@ -77,7 +77,11 @@ identity (`CompilationTest`: qualified name, source file and line, `@summary`, `
 their optional `@testname` parameter. They never add entries to the runnable top-level test table.
 Discovery alone does not instrument calls: when `testHarness` is set, `camp_service_test_factory.camp` rewrites each
 runnable factory's source in the compiled copy (the declared function becomes `NAME__campbody` and a wrapper
-named `NAME` runs the body once per call, catching its `thrown` slot) so each call reports a child record.
+named `NAME` runs the body once per call, catching its `thrown` slot) so each call reports a child record. This rewrite is provisional (Q-29, tix 5136): semantics 01 has lowering build
+the wrapper. `CompilationOptions.testFilters` (the `--filter` patterns, one per line) is baked into the generated
+harness: a call that no `parent/child` pattern selects, by its `@testname` value or by that name followed by `.N` (its
+call number under the parent), reports `filtered` and does not run its body; it still takes part in the numbering of
+repeated names and is left out of the children.
 `Compilation.getTestChildCount()` and `getTestChild()` describe the children of the last `runTest`.
 
 `CompilationOptions.testHarness` (set by `campc test`, and by `ProjectCompilationRequest.testHarness`) makes the

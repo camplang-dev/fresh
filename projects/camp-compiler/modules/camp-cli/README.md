@@ -61,22 +61,24 @@ is not a separate user-facing command-line option.
 `campc test PROJECT.campbuild` compiles the project with `TEST_MODULE` true for the root module only, so its
 `@test` and `@testonly` declarations take part and every referenced module stays a production build.
 `--list` stops after discovery and prints each selected test's id (its namespace-qualified name), one per
-line; with `--result-format json` it prints the bootstrap's `camp.test-manifest` (version 2), which also gives
+line. With `--test-output-dir`, the bootstrap's `camp.test-manifest` (version 2) is also written; it gives
 each test's source file and line, `@summary`, `@skip` reason and whether its signature is one the runner can
-call. `--filter PATTERN` (repeatable) selects tests by id or simple name, where `*` matches any run, `?` any one
+call. `--result-format` is not accepted by `test`, as in the bootstrap. `--filter PATTERN` (repeatable) selects tests by id or simple name, where `*` matches any run, `?` any one
 character and `^` any one upper-case letter; the text after a `/` is a factory-test child filter and is not part
 of the selection.
 The JSON manifest lists `@factorytest` declarations separately in `factoryTests`, including the
-`testNameParameter` field. Text listing includes top-level tests only. With `--test-output-dir`, `--list` also
-writes the manifest file.
+`testNameParameter` field. Text listing includes top-level tests only.
 
 A `@factorytest` that is a selected test runs once and reports one child per call of the factory, listed under
 its parent as `> passed: NAME` (or `failed`, `skipped`, `invalid`); a duplicate child name gets a `.1`, `.2`, ...
 suffix. The summary counts the children, not the parent; a parent's own failure, or a failed child, still makes
 the exit status non-zero. `--filter parent/child` selects children by their final display name (`*`, `?` and `^`
-apply); a parent chosen only by a child pattern that matches none of its children is dropped. The children's
-bodies that the filter does not select still run (the filter is applied to the report), which is a difference
-from the bootstrap.
+apply); a parent chosen only by a child pattern that matches none of its children is dropped. A call that no
+pattern selects does not run its body (semantics 01, Factory-Test Lowering And Runtime Parent Context). A child
+pattern is tried against the call's `@testname` value and against that name followed by `.N`, where N is the
+call's number among the calls of that name under the parent (counting the calls that were left out); the report
+gives the repeated names those numbers. The parent is still reported as `parent/name.1` when only one call has
+the name and the pattern is `name.1`. This is the bootstrap's behavior.
 
 Without `--list`, the command runs every selected test in source order, each in an interpreter session of its own
 with its own state, and prints one result per test: `passed: ID`, `failed: ID` followed by `  at FILE:LINE MESSAGE`,
@@ -97,12 +99,14 @@ project that references the production project; only the root module sees `@test
 bootstrap and compares stdout, stderr, exit status and the parsed result files. Intended differences:
 every test runs in an interpreter session of its own (the bootstrap shares one process); a trapping test is a
 `trap` failure (the bootstrap's harness crashes with exit 139); `durationMs` is always 0; `--test-result-format`
-and `--test-output-dir` are the only way to get result files; `--result-format json` with `--list` is an
-extension; source files are logical paths localized by the command (`--sourcefile-paths` and `--sourcefile-root`
-are not implemented, tix 09c3); no artifact directory is kept and a validated compilation is not reused. Factory
-instrumentation rewrites the factory's source text in the compiled copy; shapes it cannot wrap (an unnamed
-parameter, an `in` or `out` parameter, a comment inside the parameter list, an expression body, a character-view
-`@testname`) are discovered but not instrumented. A nested factory call stops neither beta's nor the
+and `--test-output-dir` are the only way to get result files; source files are logical paths localized by the command (`--sourcefile-paths` and `--sourcefile-root`
+are not implemented, tix 09c3); no artifact directory is kept and a validated compilation is not reused, and
+plain `campc test` does not write the manifest and results without `--test-output-dir` (the command-line document
+defaults `--test-result-format` to `text,json` and `--test-output-dir` to the artifact directory; tix 3ad1).
+Factory instrumentation is provisional (Q-29, owner ruling): it rewrites the factory's source text in the compiled
+copy, where semantics 01 has lowering build the self-reporting wrapper (tix 5136). Shapes the rewrite cannot
+wrap (an unnamed parameter, an `in` or `out` parameter, a comment inside the parameter list, an expression body,
+a character-view `@testname`) are discovered but not instrumented. A nested factory call stops neither beta's nor the
 bootstrap's outer body (BUG-580 asks the bootstrap to stop it).
 
 ## The standard library
