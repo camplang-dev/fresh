@@ -158,6 +158,10 @@ Work:
   arguments (decision 10). Record each outcome in the stage outcome.
 - Tests that cause a trap through a memory error, in order to test trap
   reporting, switch to an explicit trap.
+- Inspection identifies memory by ranges derived from frame, global, and
+  constant descriptors, with handles valid for one inspection stop. Heap
+  memory has no identity, as in a native debugger, and freed state is not
+  tracked.
 
 Tests:
 
@@ -262,7 +266,8 @@ Work:
 
 - Inspection, raw byte reads, read-only evaluation, and `LOG` rendering read
   host memory. The debugger and evaluator use the OS safe-read call
-  (decision 12). `LOG` behaves as native formatting code would.
+  (decision 12). `LOG` behaves as native formatting code would. Inspection
+  identity over descriptor ranges is done in B8N.2.
 
 Tests:
 
