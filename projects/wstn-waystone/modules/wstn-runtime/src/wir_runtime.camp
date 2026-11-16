@@ -100,21 +100,17 @@ public struct WirRuntimeHost
 	WirLogSink logSink;
 }
 
-struct WirRuntimeNativeCallbackState
+// What a native call into the interpreter (a callback) needs to run interpreted code. A run publishes it for as long
+// as it executes, so a callback that native code keeps and calls later still finds the run it belongs to.
+struct WirRuntimeCallbackBinding
 {
-	WirRuntimeContext* context;
 	WirImageView image;
 	WirBoundModule* module;
 	WirRuntimeModule* loaded;
 	WirRuntimeHost* host;
-	WirFunctionId function;
-	WirRuntimeResult callbackResult;
 	Allocator* allocator;
-	void* nativeBase;
-	long virtualBase;
+	void* previous;
 }
-
-void* activeWirRuntimeNativeCallback;
 
 /// Reports interpreter lookup and instruction counters for one module.
 public struct WirRuntimeProfile
@@ -225,7 +221,12 @@ public struct WirRuntimeContext
 	/// Normalized per-`LOG` source input limit; see
 	/// `tryNormalizeWirLogInputLimit` in `wstn_runtime_execution_control.camp`.
 	ulong logInputLimit;
-	/// Small pointer values that native calls returned, which later native calls may take back as opaque handles.
+	// The address that stands for each function as a value (a native-callable trampoline), by function ID, created
+	// when a function's address is first taken.
+	escaped long[] functionAddresses;
+	// The run that callbacks enter, and whether one of them trapped while native code was running.
+	void* callbackBinding;
+	bool callbackFailed;
 }
 
 internal struct WirRuntimeExecutionFrame
@@ -1045,6 +1046,9 @@ long resumeRuntimeExecutionFrames(
 	within allocator)
 {
 	long finalValue = 0;
+	// Callbacks that native code makes while this run executes enter it through this binding.
+	WirRuntimeCallbackBinding binding = { image, module, loaded, host, allocator, context.callbackBinding };
+	context.callbackBinding = (escaped void*)&binding;
 	while (*frameCount > 0 && !result.trapped)
 	{
 		context.activeFrameDepth = *frameCount;
@@ -1142,6 +1146,7 @@ long resumeRuntimeExecutionFrames(
 			caller.registers, caller.floatRegisters);
 		caller.registerInitialized[returnRegister] = true;
 	}
+	context.callbackBinding = (escaped void*)binding.previous;
 	return finalValue;
 }
 
@@ -1351,7 +1356,7 @@ long executeRuntimeFrame(
 		}
 			else if (opcode == (byte)WirOpcode.ADDR_FUNC)
 			{
-				registers[instruction.a()] = (long)instruction.bx();
+				registers[instruction.a()] = runtimeFunctionValue(context, (WirFunctionId)(uint)instruction.bx());
 				registerInitialized[instruction.a()] = true;
 				pc++;
 			}
@@ -2087,51 +2092,67 @@ long executeRuntimeFrame(
 			}
 			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, pointerRegister, result, function.id, pc))
 				return 0;
-			WirFunctionId targetFunction = (WirFunctionId)(uint)registers[pointerRegister];
-			if (targetFunction.isNone())
+			long pointerValue = registers[pointerRegister];
+			if (pointerValue == 0)
 			{
 				trapRuntime(result, image, RUNTIME_INVALID_INDIRECT_CALL, functionId, pc);
 				return 0;
 			}
-			if (!runtimeIndirectCallCompatible(image, targetFunction, (WirCallsiteId)callsiteNumber))
+			WirFunctionId targetFunction = (WirFunctionId)0;
+			if (!runtimeResolveFunctionValue(context, pointerValue, out targetFunction))
 			{
-				trapRuntime(result, image, RUNTIME_INVALID_INDIRECT_CALL, functionId, pc);
-				return 0;
-			}
-			long value = 0;
-			WirBoundImport import;
-			if (findBoundImportRef(module, targetFunction, out import))
-			{
-				value = executeNativeImport(context, image, loaded, module, host, import, (WirCallsiteId)callsiteNumber, registers, callResult, result, functionId, pc);
-				if (result.longjmpActive)
-				{
-					transition.kind = LONGJMP;
-					frame.pc = pc;
-					return 0;
-				}
+				// An address that did not come from this module's functions is native code: call it through the
+				// generated stubs with the callsite's argument and result types.
+				long nativeValue = executeNativeIndirect(context, image, module, host, pointerValue, (WirCallsiteId)callsiteNumber, registers, result, functionId, pc);
 				if (result.trapped)
 					return 0;
-				registers[callResult] = value;
+				registers[callResult] = nativeValue;
 				hydrateRuntimeFloatRegister(image, module, functionId, callResult, registers, floatRegisters);
 				registerInitialized[callResult] = true;
 				pc++;
 			}
 			else
 			{
-				byte firstArgumentRegister = 0;
-				byte argumentCount = 16;
-				if (callsiteNumber != 0 && !findRuntimeCallsiteForExecution(image, loaded, (WirCallsiteId)callsiteNumber, out firstArgumentRegister, out argumentCount))
+				if (!runtimeIndirectCallCompatible(image, targetFunction, (WirCallsiteId)callsiteNumber))
 				{
-					trapRuntime(result, image, UNRESOLVED_IMPORT, functionId, pc);
+					trapRuntime(result, image, RUNTIME_INVALID_INDIRECT_CALL, functionId, pc);
 					return 0;
 				}
-				transition.kind = CALL;
-				transition.targetFunction = targetFunction;
-				transition.firstArgumentRegister = firstArgumentRegister;
-				transition.argumentCount = argumentCount;
-				transition.returnRegister = callResult;
-				frame.pc = pc + 1;
-				return 0;
+				long value = 0;
+				WirBoundImport import;
+				if (findBoundImportRef(module, targetFunction, out import))
+				{
+					value = executeNativeImport(context, image, loaded, module, host, import, (WirCallsiteId)callsiteNumber, registers, callResult, result, functionId, pc);
+					if (result.longjmpActive)
+					{
+						transition.kind = LONGJMP;
+						frame.pc = pc;
+						return 0;
+					}
+					if (result.trapped)
+						return 0;
+					registers[callResult] = value;
+					hydrateRuntimeFloatRegister(image, module, functionId, callResult, registers, floatRegisters);
+					registerInitialized[callResult] = true;
+					pc++;
+				}
+				else
+				{
+					byte firstArgumentRegister = 0;
+					byte argumentCount = 16;
+					if (callsiteNumber != 0 && !findRuntimeCallsiteForExecution(image, loaded, (WirCallsiteId)callsiteNumber, out firstArgumentRegister, out argumentCount))
+					{
+						trapRuntime(result, image, UNRESOLVED_IMPORT, functionId, pc);
+						return 0;
+					}
+					transition.kind = CALL;
+					transition.targetFunction = targetFunction;
+					transition.firstArgumentRegister = firstArgumentRegister;
+					transition.argumentCount = argumentCount;
+					transition.returnRegister = callResult;
+					frame.pc = pc + 1;
+					return 0;
+				}
 			}
 		}
 		else if (opcode == (byte)WirOpcode.RET)
@@ -2196,6 +2217,9 @@ void resetRuntimeContext(WirRuntimeContext* context)
 	context.jumpBuffers = default;
 	context.globalAddresses = default;
 	context.rodataAddresses = default;
+	context.functionAddresses = default;
+	context.callbackBinding = null;
+	context.callbackFailed = false;
 	context.tableAllocator = null;
 	context.tablesOwned = false;
 }
@@ -2234,11 +2258,27 @@ bool prepareRuntimeContextTables(WirRuntimeContext* context, WirImageView image,
 			}
 		}
 	}
+	uint functionSlots = 1;
+	WirSectionView functionSection;
+	if (image.findSection(FUNCTIONS, out functionSection))
+	{
+		const byte[] functionBytes = functionSection.payload();
+		for (uint index = 0; index < functionSection.entryCount(); index++)
+		{
+			uint id = readRuntimeU32(functionBytes, index * WIR_FUNCTION_RECORD_SIZE);
+			if (id + 1 > functionSlots)
+				functionSlots = id + 1;
+		}
+	}
 	WirRuntimeJumpBuffer[] jumpStorage = new WirRuntimeJumpBuffer[16];
 	long[] globalStorage = new long[globalSlots];
 	long[] rodataStorage = new long[rodataSlots];
-	if (jumpStorage.elements == null || globalStorage.elements == null || rodataStorage.elements == null)
+	long[] functionStorage = new long[functionSlots];
+	if (jumpStorage.elements == null || globalStorage.elements == null || rodataStorage.elements == null
+		|| functionStorage.elements == null)
 	{
+		if (functionStorage.elements != null)
+			delete functionStorage;
 		if (jumpStorage.elements != null)
 			delete jumpStorage;
 		if (globalStorage.elements != null)
@@ -2251,6 +2291,9 @@ bool prepareRuntimeContextTables(WirRuntimeContext* context, WirImageView image,
 		globalStorage[index] = 0;
 	for (uint index = 0; index < rodataSlots; index++)
 		rodataStorage[index] = 0;
+	for (uint index = 0; index < functionSlots; index++)
+		functionStorage[index] = 0;
+	context.functionAddresses = (escaped long[])functionStorage;
 	context.jumpBuffers = (escaped WirRuntimeJumpBuffer[])jumpStorage;
 	context.globalAddresses = (escaped long[])globalStorage;
 	context.rodataAddresses = (escaped long[])rodataStorage;
@@ -2275,10 +2318,14 @@ internal void releaseRuntimeContextTables(WirRuntimeContext* context)
 			delete context.globalAddresses;
 		if (context.rodataAddresses.elements != null)
 			delete context.rodataAddresses;
+		if (context.functionAddresses.elements != null)
+			delete context.functionAddresses;
 	}
 	context.jumpBuffers = default;
 	context.globalAddresses = default;
 	context.rodataAddresses = default;
+	context.functionAddresses = default;
+	context.callbackBinding = null;
 	context.tableAllocator = null;
 	context.tablesOwned = false;
 }
@@ -2466,7 +2513,7 @@ void applyRuntimeGlobalAddresses(WirRuntimeContext* context, WirImageView image,
 			return;
 		uint target = readRuntimeU32(bytes, offset + 12);
 		ulong place = readRuntimeU32(bytes, offset + 8);
-		// A function's address is its ID, as `ADDR.FUNC` produces it.
+		// A function's address is the value `ADDR.FUNC` produces for it.
 		if (linkKind == FUNCTION_ADDRESS)
 		{
 			if (target == 0 || target > functionCount || place + width > objectSize)
@@ -2474,7 +2521,7 @@ void applyRuntimeGlobalAddresses(WirRuntimeContext* context, WirImageView image,
 				trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, (WirFunctionId)0, 0);
 				return;
 			}
-			writeRuntimeScalar(address + (long)place, (long)target, width);
+			writeRuntimeScalar(address + (long)place, runtimeFunctionValue(context, (WirFunctionId)target), width);
 			if (result != null && result.trapped)
 				return;
 			link = (WirConstExprId)readRuntimeU32(bytes, offset + 16);
@@ -2546,6 +2593,15 @@ long executeNativeImport(WirRuntimeContext* context, WirImageView image, WirRunt
 		trapRuntime(result, image, UNRESOLVED_IMPORT, caller, pc);
 		return 0;
 	}
+	fixed long[255] values = default;
+	for (byte argument = 0; argument < argumentCount; argument++)
+		values[argument] = registers[firstArgumentRegister + argument];
+	return callNativeImport(context, image, loaded, module, host, import, values.elements, argumentCount, resultRegister, result, caller, pc);
+}
+
+// Calls the native import with the argument values [values].
+long callNativeImport(WirRuntimeContext* context, WirImageView image, WirRuntimeModule* loaded, WirBoundModule* module, WirRuntimeHost* host, WirBoundImport import, long* values, byte argumentCount, byte resultRegister, WirRuntimeResult* result, WirFunctionId caller, uint pc, within allocator)
+{
 	WirNativeImportCall nativeCall = default;
 	nativeCall.libraryName = import.libraryName();
 	nativeCall.entryName = import.entryName();
@@ -2553,7 +2609,7 @@ long executeNativeImport(WirRuntimeContext* context, WirImageView image, WirRunt
 	nativeCall.flags = import.flags;
 	nativeCall.argumentCount = argumentCount;
 	for (byte argument = 0; argument < argumentCount; argument++)
-		nativeCall.arguments[argument] = registers[firstArgumentRegister + argument];
+		nativeCall.arguments[argument] = values[argument];
 	if (resolveRuntimeNativeService(context, &nativeCall, resultRegister, result, caller, pc))
 		return nativeCall.returnValue;
 	if (result != null && result.trapped)
@@ -2563,7 +2619,6 @@ long executeNativeImport(WirRuntimeContext* context, WirImageView image, WirRunt
 		long targetValue = invokeRuntimeTargetFfi(
 			context,
 			image,
-			loaded,
 			module,
 			host,
 			import,
@@ -2584,10 +2639,46 @@ long executeNativeImport(WirRuntimeContext* context, WirImageView image, WirRunt
 	return nativeCall.returnValue;
 }
 
+// Calls the native code at [address], which a function pointer supplied, with the callsite's arguments. The
+// types of the arguments are those of the caller's registers and the result type is the callsite's.
+long executeNativeIndirect(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirRuntimeHost* host, long address, WirCallsiteId callsite, long[] registers, WirRuntimeResult* result, WirFunctionId caller, uint pc, within allocator)
+{
+	byte firstArgumentRegister = 0;
+	byte argumentCount = 0;
+	WirTypeId returnType = (WirTypeId)0;
+	if (callsite.raw() == 0 || !findRuntimeCallsite(image, callsite, out firstArgumentRegister, out argumentCount)
+		|| !findRuntimeCallsiteReturnType(image, callsite, out returnType))
+	{
+		trapRuntime(result, image, UNRESOLVED_IMPORT, caller, pc);
+		return 0;
+	}
+	if (host == null || host.targetContext == null)
+	{
+		trapRuntime(result, image, RUNTIME_INVALID_INDIRECT_CALL, caller, pc);
+		return 0;
+	}
+	WirBoundImport described = default;
+	described.callingConvention = WirCallingConvention.CDECL;
+	described.parameterCount = argumentCount;
+	described.returnType = returnType;
+	WirNativeImportCall nativeCall = default;
+	nativeCall.callingConvention = WirCallingConvention.CDECL;
+	nativeCall.argumentCount = argumentCount;
+	for (byte argument = 0; argument < argumentCount; argument++)
+	{
+		described.parameterTypes[argument] = runtimeFunctionRegisterType(image, caller, (byte)(firstArgumentRegister + argument));
+		nativeCall.arguments[argument] = registers[firstArgumentRegister + argument];
+	}
+	fn* target = (unsafe fn*)(void*)(nuint)address;
+	long value = invokeRuntimeNativeCall(context, image, module, host, described, &nativeCall, target, true, result, caller, pc);
+	if (result != null && result.trapped)
+		return 0;
+	return value;
+}
+
 long invokeRuntimeTargetFfi(
 	WirRuntimeContext* context,
 	WirImageView image,
-	WirRuntimeModule* loaded,
 	WirBoundModule* module,
 	WirRuntimeHost* host,
 	WirBoundImport import,
@@ -2597,23 +2688,37 @@ long invokeRuntimeTargetFfi(
 	uint pc,
 	within allocator)
 {
+	return invokeRuntimeNativeCall(context, image, module, host, import, nativeCall, default, false, result, caller, pc);
+}
+
+// Calls native code through the target's FFI. The call is the bound import [import] with the values in [nativeCall],
+// or, when [direct] is set, the function at [directFunction] with the types [import] describes.
+long invokeRuntimeNativeCall(
+	WirRuntimeContext* context,
+	WirImageView image,
+	WirBoundModule* module,
+	WirRuntimeHost* host,
+	WirBoundImport import,
+	WirNativeImportCall* nativeCall,
+	fn* directFunction,
+	bool direct,
+	WirRuntimeResult* result,
+	WirFunctionId caller,
+	uint pc,
+	within allocator)
+{
 	fixed TargetFfiValue[255] arguments = default;
 	for (byte index = 0; index < nativeCall.argumentCount; index++)
 	{
-		if (nativeCall.entryName.compareTo("qsort") == 0 && index == 3)
-		{
-			arguments[index].kind = TargetFfiValueKind.CALLBACK_I32_POINTER_POINTER;
-			continue;
-		}
 		WirBoundType type;
 		if (index >= import.parameterCount || !findBoundTypeRef(module, import.parameterTypes[index], out type))
 		{
 			trapRuntime(result, image, UNSUPPORTED_NATIVE_SIGNATURE, caller, pc);
 			return 0;
 		}
-		// Only qsort's comparator can be called back; a function-typed parameter of any other entry would hand
-		// native code an address it cannot call.
-		if (runtimeFfiValueKind(&type) == TargetFfiValueKind.CALLBACK_I32_POINTER_POINTER)
+		// Without trampolines a function's address is its ID, which native code could not call.
+		if (type.executionClass == WirExecutionClass.PTR && type.pointerFlavor == WirPointerFlavor.PROGRAM
+			&& nativeCall.arguments[index] > 0 && nativeCall.arguments[index] < 65536)
 		{
 			trapRuntime(result, image, UNSUPPORTED_NATIVE_SIGNATURE, caller, pc);
 			recordRuntimeTrapNativeEntry(result, nativeCall.entryName);
@@ -2652,36 +2757,6 @@ long invokeRuntimeTargetFfi(
 			return 0;
 	}
 
-	WirRuntimeNativeCallbackState callbackState = default;
-	bool hasCallback = false;
-	for (byte callbackIndex = 0; callbackIndex < nativeCall.argumentCount; callbackIndex++)
-	{
-		if (arguments[callbackIndex].kind != TargetFfiValueKind.CALLBACK_I32_POINTER_POINTER)
-			continue;
-		if (activeWirRuntimeNativeCallback != null)
-		{
-			if (hasCallback)
-				activeWirRuntimeNativeCallback = null;
-			trapRuntime(result, image, NATIVE_INVOCATION_FAILED, caller, pc);
-			return 0;
-		}
-		callbackState = {
-			context,
-			image,
-			module,
-			loaded,
-			host,
-			(WirFunctionId)(uint)nativeCall.arguments[callbackIndex],
-			default,
-			allocator,
-			arguments[0].pointer,
-			nativeCall.arguments[0],
-		};
-		arguments[callbackIndex].callback = (fn*)wirRuntimeNativePointerComparator;
-		activeWirRuntimeNativeCallback = (escaped void*)&callbackState;
-		hasCallback = true;
-	}
-
 	fn* boundFunction = default;
 	// An `extern` with no named provider is emitted against `__camp_unqualified`. When no declared provider
 	// supplies one of the C library functions the removed interpreter services covered, it binds to the C
@@ -2690,7 +2765,9 @@ long invokeRuntimeTargetFfi(
 	const char[] requestLibrary = nativeCall.libraryName;
 	if (unqualified && runtimeIsLibcServiceEntry(nativeCall.entryName))
 		requestLibrary = "c";
-	if (host.nativeImportSession != null)
+	if (direct)
+		boundFunction = directFunction;
+	else if (host.nativeImportSession != null)
 	{
 		const char[] provider = unqualified ? default : nativeCall.libraryName;
 		TargetOperationStatus binding = host.nativeImportSession.resolve(
@@ -2703,8 +2780,6 @@ long invokeRuntimeTargetFfi(
 		}
 		if (binding != TargetOperationStatus.OK)
 		{
-			if (hasCallback)
-				activeWirRuntimeNativeCallback = null;
 			trapRuntime(result, image, runtimeFfiDiagnostic(binding), caller, pc);
 			return 0;
 		}
@@ -2736,10 +2811,12 @@ long invokeRuntimeTargetFfi(
 	}
 	else
 		status = host.targetContext.invokeNativeFfi(&request, &invocation);
-	if (hasCallback)
-		activeWirRuntimeNativeCallback = null;
-	if (hasCallback && callbackState.callbackResult.trapped)
+	// A callback that trapped while native code ran ends the call.
+	if (context.callbackFailed)
+	{
+		context.callbackFailed = false;
 		status = TargetOperationStatus.INVOCATION_FAILED;
+	}
 	if (status != TargetOperationStatus.OK)
 	{
 		trapRuntime(result, image, runtimeFfiDiagnostic(status), caller, pc);
@@ -2762,8 +2839,6 @@ TargetFfiValueKind runtimeFfiValueKind(const WirBoundType* type)
 		return TargetFfiValueKind.FP32;
 	if (type.executionClass == WirExecutionClass.FP64)
 		return TargetFfiValueKind.FP64;
-	if (type.executionClass == WirExecutionClass.PTR && type.pointerFlavor == WirPointerFlavor.PROGRAM)
-		return TargetFfiValueKind.CALLBACK_I32_POINTER_POINTER;
 	if (type.executionClass == WirExecutionClass.PTR)
 		return TargetFfiValueKind.POINTER;
 	if (type.executionClass == WirExecutionClass.OBJECT
@@ -2898,26 +2973,140 @@ long consumeRuntimeFfiResult(
 	return returned.integer;
 }
 
-int wirRuntimeNativePointerComparator(const void* left, const void* right)
+// The address that stands for [function] as a value: a trampoline native code can call, created on first use, or
+// the function's ID where the host cannot generate trampolines.
+long runtimeFunctionValue(WirRuntimeContext* context, WirFunctionId function)
 {
-	WirRuntimeNativeCallbackState* state = (WirRuntimeNativeCallbackState*)activeWirRuntimeNativeCallback;
-	if (state == null || state.callbackResult.trapped)
-		return 0;
-	fixed long[2] incoming = default;
-	incoming[0] = (long)(nuint)left;
-	incoming[1] = (long)(nuint)right;
-	long value = within (state.allocator) executeFunctionCore(
-		state.context,
-		state.image,
-		state.module,
-		state.loaded,
-		state.host,
-		state.function,
-		WIR_RUNTIME_MAX_FRAME_COUNT,
-		incoming.elements,
-		2,
-		&state.callbackResult);
-	return (int)value;
+	uint id = function.raw();
+	if (id == 0 || id >= context.functionAddresses.length)
+		return (long)id;
+	if (context.functionAddresses[id] != 0)
+		return context.functionAddresses[id];
+	fn* entry = (fn*)wirRuntimeCallbackEntry;
+	nuint address = createTargetCallbackTrampoline((nuint)(void*)context, (ulong)id, (unsafe void*)entry);
+	long value = address != 0 ? (long)address : (long)id;
+	context.functionAddresses[id] = value;
+	return value;
+}
+
+// Finds the function of this context that the function value [value] names: its trampoline, or its ID where the host
+// has no trampolines. Any other value is native code.
+bool runtimeResolveFunctionValue(WirRuntimeContext* context, long value, out WirFunctionId function)
+{
+	function = (WirFunctionId)0;
+	if (value <= 0)
+		return false;
+	if ((ulong)value < context.functionAddresses.length)
+	{
+		function = (WirFunctionId)(uint)value;
+		return true;
+	}
+	nuint token = 0;
+	ulong id = 0;
+	if (!findTargetCallbackTrampoline((nuint)value, out token, out id))
+		return false;
+	if (token != (nuint)(void*)context || id >= context.functionAddresses.length)
+		return false;
+	function = (WirFunctionId)(uint)id;
+	return true;
+}
+
+// The entry of every callback trampoline: runs the function the trampoline stands for with the arguments native code
+// passed and returns its result to native code. A trap in the callback fails the native call that is running.
+void wirRuntimeCallbackEntry(ulong* block)
+{
+	TargetCallbackData* data = (TargetCallbackData*)(nuint)block[0];
+	TargetFfiValue none = default;
+	WirRuntimeContext* context = (WirRuntimeContext*)(void*)data.token;
+	WirRuntimeCallbackBinding* binding = (WirRuntimeCallbackBinding*)context.callbackBinding;
+	if (binding == null || context.callbackFailed)
+	{
+		writeTargetCallbackResult(block, &none);
+		return;
+	}
+	WirFunctionId function = (WirFunctionId)(uint)data.function;
+	WirRuntimeResult callbackResult = default;
+	fixed WirTypeId[255] parameterTypes = default;
+	byte parameterCount = 0;
+	uint flags = 0;
+	WirTypeId returnTypeId = (WirTypeId)0;
+	WirBoundType returnType;
+	TargetFfiValue returned = default;
+	fixed TargetFfiValue[255] values = default;
+	fixed long[255] incoming = default;
+	bool decoded = findRuntimeFunctionSignature(binding.image, function, out parameterCount, out flags, out returnTypeId, parameterTypes[..])
+		&& findBoundTypeRef(binding.module, returnTypeId, out returnType);
+	if (decoded)
+	{
+		returned.kind = runtimeFfiValueKind(&returnType);
+		decoded = returned.kind != TargetFfiValueKind.NONE || returnType.executionClass == WirExecutionClass.VOID;
+	}
+	if (decoded && returned.kind == TargetFfiValueKind.AGGREGATE)
+		decoded = describeRuntimeAggregate(binding.module, &returnType, &returned);
+	for (byte index = 0; decoded && index < parameterCount; index++)
+	{
+		WirBoundType type;
+		if (!findBoundTypeRef(binding.module, parameterTypes[index], out type))
+		{
+			decoded = false;
+			break;
+		}
+		values[index].kind = runtimeFfiValueKind(&type);
+		if (values[index].kind == TargetFfiValueKind.NONE)
+			decoded = false;
+		else if (values[index].kind == TargetFfiValueKind.AGGREGATE)
+		{
+			// The structure's bytes are copied into frame storage, where the callee finds its parameter.
+			decoded = describeRuntimeAggregate(binding.module, &type, &values[index]);
+			if (decoded)
+				values[index].pointer = (escaped void*)(nuint)allocateRuntimeStack(context, type.byteSize, &callbackResult);
+		}
+	}
+	if (decoded)
+		decoded = readTargetCallbackArguments(block, values.elements, parameterCount, &returned) && !callbackResult.trapped;
+	if (!decoded)
+	{
+		context.callbackFailed = true;
+		writeTargetCallbackResult(block, &none);
+		return;
+	}
+	for (byte index = 0; index < parameterCount; index++)
+	{
+		TargetFfiValueKind kind = values[index].kind;
+		if (kind == TargetFfiValueKind.POINTER || kind == TargetFfiValueKind.AGGREGATE)
+			incoming[index] = (long)(nuint)values[index].pointer;
+		else if (kind == TargetFfiValueKind.FP32)
+			incoming[index] = (long)runtimeFloatToBits((float)values[index].floating);
+		else if (kind == TargetFfiValueKind.FP64)
+			incoming[index] = (long)runtimeDoubleToBits(values[index].floating);
+		else
+			incoming[index] = values[index].integer;
+	}
+	long value = 0;
+	WirBoundImport import;
+	if (findBoundImportRef(binding.module, function, out import))
+		value = within (binding.allocator) callNativeImport(
+			context, binding.image, binding.loaded, binding.module, binding.host, import,
+			incoming.elements, parameterCount, 0, &callbackResult, function, 0);
+	else
+		value = within (binding.allocator) executeFunctionCore(
+			context, binding.image, binding.module, binding.loaded, binding.host, function,
+			WIR_RUNTIME_MAX_FRAME_COUNT, incoming.elements, parameterCount, &callbackResult);
+	if (callbackResult.trapped || callbackResult.longjmpActive)
+	{
+		context.callbackFailed = true;
+		writeTargetCallbackResult(block, &none);
+		return;
+	}
+	if (returned.kind == TargetFfiValueKind.POINTER || returned.kind == TargetFfiValueKind.AGGREGATE)
+		returned.pointer = (escaped void*)(nuint)value;
+	else if (returned.kind == TargetFfiValueKind.FP32)
+		returned.floating = (double)runtimeBitsToFloat((uint)value);
+	else if (returned.kind == TargetFfiValueKind.FP64)
+		returned.floating = runtimeBitsToDouble((ulong)value);
+	else
+		returned.integer = value;
+	writeTargetCallbackResult(block, &returned);
 }
 
 WirDiagnosticCode runtimeFfiDiagnostic(TargetOperationStatus status)
@@ -3044,7 +3233,7 @@ bool findRuntimeFunctionSignature(WirImageView image, WirFunctionId function, ou
 		returnType = (WirTypeId)readRuntimeU32(bytes, offset + 4);
 		parameterCount = bytes[offset + 8];
 		flags = readRuntimeU32(bytes, offset + 12);
-		for (byte parameter = 0; parameter < parameterCount && parameter < 16; parameter++)
+		for (byte parameter = 0; parameter < parameterCount && parameter < parameterTypes.length; parameter++)
 			parameterTypes[parameter] = (WirTypeId)readRuntimeU32(bytes, offset + 16 + ((nuint)parameter * 4));
 		return true;
 	}
@@ -3174,6 +3363,25 @@ internal ulong runtimeLocalObjectSize(WirImageView image, WirBoundModule* module
 		return boundTypeSizeRef(module, (WirTypeId)readRuntimeU32(bytes, offset + 8));
 	}
 	return 0;
+}
+
+// The type of register [registerIndex] of [function], or none when the function has no such register.
+WirTypeId runtimeFunctionRegisterType(WirImageView image, WirFunctionId function, byte registerIndex)
+{
+	WirSectionView functions;
+	WirSectionView registerTypes;
+	if (!image.findSection(FUNCTIONS, out functions) || !image.findSection(REG_TYPES, out registerTypes))
+		return (WirTypeId)0;
+	const byte[] functionBytes = functions.payload();
+	for (uint index = 0; index < functions.entryCount(); index++)
+	{
+		nuint offset = index * WIR_FUNCTION_RECORD_SIZE;
+		if (readRuntimeU32(functionBytes, offset) != function.raw() || registerIndex >= functionBytes[offset + 20])
+			continue;
+		uint first = readRuntimeU32(functionBytes, offset + 24);
+		return (WirTypeId)readRuntimeU32(registerTypes.payload(), ((nuint)first + registerIndex) * WIR_REG_TYPE_RECORD_SIZE);
+	}
+	return (WirTypeId)0;
 }
 
 ulong runtimeFunctionRegisterSize(WirImageView image, WirBoundModule* module,

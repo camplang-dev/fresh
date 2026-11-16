@@ -1,0 +1,405 @@
+namespace Wstn;
+
+// Generated callback trampolines for x86-64 (System V and Win64).
+//
+// A trampoline is a small native entry point that stands for one callback: its address can be handed to native
+// code and called with any signature the native call stubs support. Every trampoline loads the address of its
+// own data into r11 and jumps to the thunk at the start of its chunk. The thunk saves the argument registers
+// and the address of the incoming stack arguments into a block of 8-byte slots (laid out as the call stubs lay
+// out theirs), calls the entry the trampoline names with the block, and returns the result registers the entry
+// left in the block. The entry decodes its arguments from the block and encodes its result with
+// [readTargetCallbackArguments] and [writeTargetCallbackResult], so it follows the host calling convention
+// without a code generator of its own.
+
+inline uint CALLBACK_CHUNK_BYTES = 65536;
+inline uint CALLBACK_HEADER_BYTES = 512;
+inline uint CALLBACK_SLOT_BYTES = 64;
+inline uint CALLBACK_DATA_OFFSET = 32;
+inline uint CALLBACK_MAX_CHUNKS = 256;
+inline uint CALLBACK_SLOTS_PER_CHUNK = 1016;
+
+/// Carries one callback trampoline's identity to its entry as block slot 0.
+public struct TargetCallbackData
+{
+	/// The caller-chosen owner of the callback.
+	nuint token;
+	/// The caller-chosen identity of the callback within its owner.
+	ulong function;
+	/// The entry the trampoline calls.
+	void* entry;
+	ulong reserved;
+}
+
+// Executable chunks live for the whole process; each holds the thunk and then 64-byte trampoline slots.
+void* targetCallbackChunks;
+uint targetCallbackChunkCount;
+uint targetCallbackSlotsUsed;
+
+// mov [rsp + frameOffset + slot * 8], reg64
+void callbackStoreInteger(TargetStubEmitter* emitter, uint reg, uint frameOffset, uint slot)
+{
+	stubByte(emitter, reg >= 8 ? 0x4C : 0x48);
+	stubByte(emitter, 0x89);
+	stubByte(emitter, 0x84 | ((reg & 7) << 3));
+	stubByte(emitter, 0x24);
+	stubUInt32(emitter, frameOffset + slot * 8);
+}
+
+// mov reg64, [rsp + frameOffset + slot * 8]
+void callbackLoadInteger(TargetStubEmitter* emitter, uint reg, uint frameOffset, uint slot)
+{
+	stubByte(emitter, reg >= 8 ? 0x4C : 0x48);
+	stubByte(emitter, 0x8B);
+	stubByte(emitter, 0x84 | ((reg & 7) << 3));
+	stubByte(emitter, 0x24);
+	stubUInt32(emitter, frameOffset + slot * 8);
+}
+
+// movsd [rsp + frameOffset + slot * 8], xmmN
+void callbackStoreSse(TargetStubEmitter* emitter, uint index, uint frameOffset, uint slot)
+{
+	stubByte(emitter, 0xF2);
+	stubByte(emitter, 0x0F);
+	stubByte(emitter, 0x11);
+	stubByte(emitter, 0x84 | (index << 3));
+	stubByte(emitter, 0x24);
+	stubUInt32(emitter, frameOffset + slot * 8);
+}
+
+// movsd xmmN, [rsp + frameOffset + slot * 8]
+void callbackLoadSse(TargetStubEmitter* emitter, uint index, uint frameOffset, uint slot)
+{
+	stubByte(emitter, 0xF2);
+	stubByte(emitter, 0x0F);
+	stubByte(emitter, 0x10);
+	stubByte(emitter, 0x84 | (index << 3));
+	stubByte(emitter, 0x24);
+	stubUInt32(emitter, frameOffset + slot * 8);
+}
+
+// The thunk every trampoline of a chunk jumps to, entered with r11 pointing at the trampoline's data.
+void emitTargetCallbackThunk(TargetStubEmitter* emitter, bool windows)
+{
+	uint shadow = windows ? 32 : 0;
+	stubByte(emitter, 0x55);                              // push rbp
+	stubByte(emitter, 0x48); stubByte(emitter, 0x89); stubByte(emitter, 0xE5);   // mov rbp, rsp
+	stubByte(emitter, 0x48); stubByte(emitter, 0x81); stubByte(emitter, 0xEC);   // sub rsp, shadow + block
+	stubUInt32(emitter, shadow + 160);
+	callbackStoreInteger(emitter, 11, shadow, 0);         // slot 0: the trampoline's data
+	uint integerRegisters = windows ? 4 : 6;
+	uint sseRegisters = windows ? 4 : 8;
+	for (uint index = 0; index < integerRegisters; index++)
+		callbackStoreInteger(emitter, stubIntegerRegister(windows, index), shadow, STUB_SLOT_INT_ARGUMENTS + index);
+	for (uint index = 0; index < sseRegisters; index++)
+		callbackStoreSse(emitter, index, shadow, STUB_SLOT_SSE_ARGUMENTS + index);
+	stubByte(emitter, 0x48); stubByte(emitter, 0x8D); stubByte(emitter, 0x85);   // lea rax, [rbp + 16 + shadow]
+	stubUInt32(emitter, 16 + shadow);
+	callbackStoreInteger(emitter, 0, shadow, STUB_SLOT_STACK);
+	stubByte(emitter, 0x49); stubByte(emitter, 0x8B); stubByte(emitter, 0x43); stubByte(emitter, 0x10);   // mov rax, [r11 + 16]
+	stubByte(emitter, 0x48); stubByte(emitter, 0x8D);                            // lea rdi|rcx, [rsp + shadow]
+	stubByte(emitter, windows ? 0x8C : 0xBC);
+	stubByte(emitter, 0x24);
+	stubUInt32(emitter, shadow);
+	stubByte(emitter, 0xFF); stubByte(emitter, 0xD0);     // call rax
+	callbackLoadInteger(emitter, 0, shadow, STUB_SLOT_RESULT_RAX);
+	callbackLoadInteger(emitter, 2, shadow, STUB_SLOT_RESULT_RDX);
+	callbackLoadSse(emitter, 0, shadow, STUB_SLOT_RESULT_XMM0);
+	callbackLoadSse(emitter, 1, shadow, STUB_SLOT_RESULT_XMM1);
+	stubByte(emitter, 0xC9);                              // leave
+	stubByte(emitter, 0xC3);                              // ret
+}
+
+// Maps a new chunk, writes its thunk and makes it the current one.
+bool addTargetCallbackChunk()
+{
+	if (targetCallbackChunks == null)
+	{
+		void* created = targetStubMap((nuint)CALLBACK_MAX_CHUNKS * 8, false);
+		if (created == null)
+			return false;
+		targetCallbackChunks = (escaped void*)created;
+	}
+	if (targetCallbackChunkCount >= CALLBACK_MAX_CHUNKS)
+		return false;
+	void* chunk = targetStubMap(CALLBACK_CHUNK_BYTES, true);
+	if (chunk == null)
+		return false;
+	TargetStubEmitter emitter = default;
+	emitter.code = (byte*)chunk;
+	emitTargetCallbackThunk(&emitter, targetStubWindows());
+	ulong* table = (ulong*)targetCallbackChunks;
+	table[targetCallbackChunkCount] = (ulong)(nuint)chunk;
+	targetCallbackChunkCount++;
+	targetCallbackSlotsUsed = 0;
+	return true;
+}
+
+/// Creates a native-callable trampoline that calls [entry] with a block whose slot 0 addresses the
+/// trampoline's [TargetCallbackData] carrying [token] and [function].
+/// @remarks The trampoline lives as long as the process. [entry] is a C-callable function taking the block.
+/// Returns the trampoline's address, or 0 when the host cannot generate trampolines.
+public nuint createTargetCallbackTrampoline(nuint token, ulong function, void* entry)
+{
+	if (configured(ARCH_X64))
+	{
+		if (targetCallbackChunkCount == 0 || targetCallbackSlotsUsed >= CALLBACK_SLOTS_PER_CHUNK)
+		{
+			if (!addTargetCallbackChunk())
+				return 0;
+		}
+		ulong* table = (ulong*)targetCallbackChunks;
+		byte* chunk = (byte*)(nuint)table[targetCallbackChunkCount - 1];
+		byte* slot = &chunk[CALLBACK_HEADER_BYTES + targetCallbackSlotsUsed * CALLBACK_SLOT_BYTES];
+		TargetStubEmitter emitter = default;
+		emitter.code = slot;
+		stubByte(&emitter, 0x4C); stubByte(&emitter, 0x8D); stubByte(&emitter, 0x1D);   // lea r11, [rip + data]
+		stubUInt32(&emitter, CALLBACK_DATA_OFFSET - 7);
+		stubByte(&emitter, 0xE9);                                                       // jmp thunk
+		long relative = (long)(nuint)chunk - (long)(nuint)slot - 12;
+		stubUInt32(&emitter, (uint)relative);
+		while (emitter.length < CALLBACK_DATA_OFFSET)
+			stubByte(&emitter, 0xCC);
+		TargetCallbackData* data = (TargetCallbackData*)(void*)&slot[CALLBACK_DATA_OFFSET];
+		data.token = token;
+		data.function = function;
+		data.entry = entry;
+		data.reserved = 0;
+		targetCallbackSlotsUsed++;
+		return (nuint)slot;
+	}
+	return 0;
+}
+
+/// Identifies a trampoline created by [createTargetCallbackTrampoline].
+/// Returns `false` when [address] is not the address of such a trampoline.
+public bool findTargetCallbackTrampoline(nuint address, out nuint token, out ulong function)
+{
+	token = 0;
+	function = 0;
+	if (targetCallbackChunks == null)
+		return false;
+	ulong* table = (ulong*)targetCallbackChunks;
+	for (uint index = 0; index < targetCallbackChunkCount; index++)
+	{
+		nuint chunkStart = (nuint)table[index];
+		uint used = index + 1 == targetCallbackChunkCount ? targetCallbackSlotsUsed : CALLBACK_SLOTS_PER_CHUNK;
+		nuint first = chunkStart + CALLBACK_HEADER_BYTES;
+		if (address < first || address >= first + (nuint)used * CALLBACK_SLOT_BYTES)
+			continue;
+		if ((address - first) % CALLBACK_SLOT_BYTES != 0)
+			return false;
+		TargetCallbackData* data = (TargetCallbackData*)(void*)(address + CALLBACK_DATA_OFFSET);
+		token = data.token;
+		function = data.function;
+		return true;
+	}
+	return false;
+}
+
+bool callbackReturnsMemory(const TargetFfiValue* returned)
+{
+	if (returned.kind != TargetFfiValueKind.AGGREGATE)
+		return false;
+	uint size = (uint)returned.integer;
+	if (targetStubWindows())
+		return !(size == 1 || size == 2 || size == 4 || size == 8);
+	return size > 16;
+}
+
+// Stores a scalar argument that arrived as [bits] into [value] according to its kind.
+void callbackTakeScalar(TargetFfiValue* value, ulong bits)
+{
+	if (value.kind == TargetFfiValueKind.POINTER)
+		value.pointer = (escaped void*)(nuint)bits;
+	else if (value.kind == TargetFfiValueKind.I32)
+		value.integer = (long)(int)bits;
+	else if (value.kind == TargetFfiValueKind.FP64)
+		value.floating = *(double*)(void*)&bits;
+	else if (value.kind == TargetFfiValueKind.FP32)
+	{
+		uint narrowed = (uint)bits;
+		value.floating = (double)*(float*)(void*)&narrowed;
+	}
+	else
+		value.integer = (long)bits;
+}
+
+// Copies [length] bytes that start at the given slot of [source] into [destination] at [offset].
+void callbackCopyFromSlots(byte* destination, uint offset, const ulong* source, uint slot, uint length)
+{
+	const byte* bytes = (const byte*)(const void*)&source[slot];
+	for (uint index = 0; index < length; index++)
+		destination[offset + index] = bytes[index];
+}
+
+/// Decodes the arguments of an incoming native call from the block a trampoline's thunk filled.
+/// @remarks `values[i].kind` describes parameter `i` (an aggregate also carries its size in `integer` and its
+/// classification in `pair.first`, as `TargetFfiValue` documents, and a caller-provided buffer of that size in
+/// `pointer`); [returned] describes the result, which decides whether the caller passed a hidden result
+/// pointer. Scalars are stored into their value and aggregates are copied into their buffer.
+/// Returns `false` when a parameter's kind cannot arrive through a native call.
+public bool readTargetCallbackArguments(
+	const ulong* block,
+	TargetFfiValue* values,
+	uint count,
+	const TargetFfiValue* returned)
+{
+	bool windows = targetStubWindows();
+	uint integerLimit = windows ? 4 : 6;
+	uint sseLimit = windows ? 4 : 8;
+	uint integerUsed = 0;
+	uint sseUsed = 0;
+	uint stackUsed = 0;
+	uint position = 0;
+	const ulong* stack = (const ulong*)(nuint)block[STUB_SLOT_STACK];
+	if (callbackReturnsMemory(returned))
+	{
+		integerUsed = 1;
+		position = 1;
+	}
+	for (uint index = 0; index < count; index++)
+	{
+		TargetFfiValue* value = &values[index];
+		uint argumentClass = stubArgumentClass(value.kind);
+		if (argumentClass == 3 || value.kind == TargetFfiValueKind.CALLBACK_I32_I32
+			|| value.kind == TargetFfiValueKind.CALLBACK_I32_POINTER_POINTER
+			|| value.kind == TargetFfiValueKind.STRUCT_I32_PAIR)
+			return false;
+		if (windows)
+		{
+			ulong word = 0;
+			if (position < integerLimit)
+				word = block[(argumentClass == 1 ? STUB_SLOT_SSE_ARGUMENTS : STUB_SLOT_INT_ARGUMENTS) + position];
+			else
+				word = stack[position - integerLimit];
+			if (position >= integerLimit)
+				stackUsed = position - integerLimit + 1;
+			position++;
+			if (argumentClass == 2)
+			{
+				uint size = (uint)value.integer;
+				byte* destination = (byte*)value.pointer;
+				if (size == 1 || size == 2 || size == 4 || size == 8)
+				{
+					const byte* bytes = (const byte*)(const void*)&word;
+					for (uint byteIndex = 0; byteIndex < size; byteIndex++)
+						destination[byteIndex] = bytes[byteIndex];
+				}
+				else
+				{
+					const byte* copy = (const byte*)(nuint)word;
+					for (uint byteIndex = 0; byteIndex < size; byteIndex++)
+						destination[byteIndex] = copy[byteIndex];
+				}
+			}
+			else
+				callbackTakeScalar(value, word);
+			continue;
+		}
+		if (argumentClass == 0)
+		{
+			if (integerUsed < integerLimit)
+				callbackTakeScalar(value, block[STUB_SLOT_INT_ARGUMENTS + integerUsed++]);
+			else
+				callbackTakeScalar(value, stack[stackUsed++]);
+			continue;
+		}
+		if (argumentClass == 1)
+		{
+			if (sseUsed < sseLimit)
+				callbackTakeScalar(value, block[STUB_SLOT_SSE_ARGUMENTS + sseUsed++]);
+			else
+				callbackTakeScalar(value, stack[stackUsed++]);
+			continue;
+		}
+		uint aggregateSize = (uint)value.integer;
+		uint classes = (uint)value.pair.first;
+		uint eightbytes = (aggregateSize + 7) / 8;
+		byte* aggregate = (byte*)value.pointer;
+		bool inMemory = aggregateSize > 16;
+		if (!inMemory)
+		{
+			uint needInteger = 0;
+			uint needSse = 0;
+			for (uint eightbyte = 0; eightbyte < eightbytes; eightbyte++)
+			{
+				if (((classes >> eightbyte) & 1) != 0)
+					needSse++;
+				else
+					needInteger++;
+			}
+			if (integerUsed + needInteger > integerLimit || sseUsed + needSse > sseLimit)
+				inMemory = true;
+			else
+			{
+				for (uint eightbyte = 0; eightbyte < eightbytes; eightbyte++)
+				{
+					uint offset = eightbyte * 8;
+					uint length = aggregateSize - offset < 8 ? aggregateSize - offset : 8;
+					if (((classes >> eightbyte) & 1) != 0)
+						callbackCopyFromSlots(aggregate, offset, block, STUB_SLOT_SSE_ARGUMENTS + sseUsed++, length);
+					else
+						callbackCopyFromSlots(aggregate, offset, block, STUB_SLOT_INT_ARGUMENTS + integerUsed++, length);
+				}
+			}
+		}
+		if (inMemory)
+		{
+			callbackCopyFromSlots(aggregate, 0, stack, stackUsed, aggregateSize);
+			stackUsed += eightbytes;
+		}
+	}
+	return true;
+}
+
+/// Encodes the result of a callback into the block a trampoline's thunk returns from.
+/// @remarks [returned] describes the result as `TargetFfiValue` does; an aggregate's bytes are read from
+/// `pointer`, and a result too large for registers is written to the hidden pointer the caller passed.
+public void writeTargetCallbackResult(ulong* block, const TargetFfiValue* returned)
+{
+	block[STUB_SLOT_RESULT_RAX] = 0;
+	block[STUB_SLOT_RESULT_RDX] = 0;
+	block[STUB_SLOT_RESULT_XMM0] = 0;
+	block[STUB_SLOT_RESULT_XMM1] = 0;
+	if (returned.kind == TargetFfiValueKind.NONE)
+		return;
+	if (returned.kind == TargetFfiValueKind.POINTER)
+		block[STUB_SLOT_RESULT_RAX] = (ulong)(nuint)returned.pointer;
+	else if (returned.kind == TargetFfiValueKind.FP64)
+		block[STUB_SLOT_RESULT_XMM0] = stubDoubleBits(returned.floating);
+	else if (returned.kind == TargetFfiValueKind.FP32)
+		block[STUB_SLOT_RESULT_XMM0] = stubFloatBits(returned.floating);
+	else if (returned.kind != TargetFfiValueKind.AGGREGATE)
+		block[STUB_SLOT_RESULT_RAX] = (ulong)returned.integer;
+	else
+	{
+		uint size = (uint)returned.integer;
+		const byte* source = (const byte*)returned.pointer;
+		if (callbackReturnsMemory(returned))
+		{
+			byte* destination = (byte*)(nuint)block[STUB_SLOT_INT_ARGUMENTS];
+			for (uint index = 0; index < size; index++)
+				destination[index] = source[index];
+			block[STUB_SLOT_RESULT_RAX] = (ulong)(nuint)destination;
+		}
+		else if (targetStubWindows())
+			stubCopyToBlock(block, STUB_SLOT_RESULT_RAX, source, 0, size);
+		else
+		{
+			uint integerResults = 0;
+			uint sseResults = 0;
+			uint classes = (uint)returned.pair.first;
+			for (uint eightbyte = 0; eightbyte * 8 < size; eightbyte++)
+			{
+				uint slot = STUB_SLOT_RESULT_RAX;
+				if (((classes >> eightbyte) & 1) != 0)
+					slot = sseResults++ == 0 ? STUB_SLOT_RESULT_XMM0 : STUB_SLOT_RESULT_XMM1;
+				else
+					slot = integerResults++ == 0 ? STUB_SLOT_RESULT_RAX : STUB_SLOT_RESULT_RDX;
+				uint offset = eightbyte * 8;
+				uint length = size - offset < 8 ? size - offset : 8;
+				stubCopyToBlock(block, slot, source, offset, length);
+			}
+		}
+	}
+}

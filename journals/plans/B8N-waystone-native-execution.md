@@ -233,9 +233,9 @@ Tests:
 
 Completion criteria:
 
-- [ ] Native code can call any interpreted function whose signature the call
+- [x] Native code can call any interpreted function whose signature the call
   stubs support, synchronously or later.
-- [ ] A commit with trailer `Beta-Stage: B8N.5` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8N.5` is reachable from `HEAD`.
 
 ## B8N.6 — Native threads under one interpreter lock
 
