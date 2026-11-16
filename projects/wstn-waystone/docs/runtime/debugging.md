@@ -87,6 +87,24 @@ only through an authorized `WirRuntimeMemoryView` and the snapshot's bounded
 evaluator read memory only through the operating system's safe-read call
 (`mach_vm_read_overwrite`, `process_vm_readv`, or `ReadProcessMemory`), so an
 unreadable address is reported as unreadable and never crashes the session.
+Unreadable memory is reported three ways:
+
+- a value whose storage cannot be read has availability `UNREADABLE` (and kind
+  `UNAVAILABLE`) and no children, and `readRawMemory()` returns `UNREADABLE`;
+- `copyRawBytes()` copies the readable prefix of the requested range and
+  returns status `UNREADABLE` with `count` set to the bytes delivered;
+- an element child of a bytes value whose byte cannot be read has availability
+  `UNREADABLE`.
+
+The session stays usable after any of these: other values, other stops and
+`continueDebug()` are unaffected. `LOG` is not a debugger read: its rendering
+reads the memory a pointer names the way native formatting code would, so an
+unreadable address given to `LOG` faults the process like any other interpreted
+access.
+
+The debugger lists and stops only the thread that started the run. Interpreted
+code that a native thread runs through a callback (see `native-ffi.md`) is not
+listed, and a breakpoint in it does not stop.
 
 Producer-language debuggers may lower a bound expression to a WIR evaluation
 image and pass stop-scoped inputs through `WirRuntimeEvaluationProgram`. V1 has

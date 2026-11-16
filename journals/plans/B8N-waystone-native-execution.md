@@ -275,9 +275,9 @@ Tests:
 
 Completion criteria:
 
-- [ ] Inspecting an unreadable address reports it as unreadable and leaves
+- [x] Inspecting an unreadable address reports it as unreadable and leaves
   the session usable.
-- [ ] A commit with trailer `Beta-Stage: B8N.7` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8N.7` is reachable from `HEAD`.
 
 ## B8N.8 — Host-only interpretation
 

@@ -47,6 +47,7 @@ public enum WirRuntimeInspectionStatus
 	RESOURCE_LIMIT,
 	ALLOCATION_FAILED,
 	NOT_IMPLEMENTED,
+	UNREADABLE,
 }
 
 /// Explains why a runtime value cannot be inspected.
@@ -61,6 +62,7 @@ public enum WirRuntimeInspectionAvailability
 	UNSUPPORTED_ADDRESS_SPACE,
 	PERMISSION_DENIED,
 	NOT_RECORDED,
+	UNREADABLE,
 }
 
 /// Classifies a physical runtime thread at a stop.
@@ -414,7 +416,9 @@ public struct WirRuntimeInspectionPage
 
 /// Reports a caller-buffer page of raw bytes.
 /// @remarks [total] is the complete readable region size when known. A short
-/// page is never the only indication of policy truncation.
+/// page is never the only indication of policy truncation. Status [UNREADABLE]
+/// means the host refused to read part of the range: [count] bytes from
+/// [offset] were copied, and the rest could not be.
 public struct WirRuntimeBytePage
 {
 	WirRuntimeInspectionStatus status;
@@ -855,6 +859,12 @@ public escaped class WirRuntimePauseSnapshot
 			info.summary = { .availability = OUT_OF_SCOPE, .kind = UNAVAILABLE };
 			return OK;
 		}
+		// Memory is read through the host's safe-read call; a range that cannot be read is reported, not touched.
+		if (!runtimeInspectionAddressReadable(address))
+		{
+			info.summary = { .availability = UNREADABLE, .kind = UNAVAILABLE, .byteSize = (nuint)byteSize };
+			return OK;
+		}
 		info.summary.kind = POINTER;
 		info.summary.byteSize = (nuint)byteSize;
 		info.summary.signedValue = address;
@@ -944,6 +954,8 @@ public escaped class WirRuntimeValueInspection
 			return status;
 		if (this.options.rawMemoryPolicy == DENY || this.address == 0 || this.byteSize == 0)
 			return PERMISSION_DENIED;
+		if (this.value.summary.availability == UNREADABLE)
+			return UNREADABLE;
 		uint handle = acquireRuntimeInspectionHandle(this.storage, this.address, this.byteSize);
 		if (handle == 0)
 			return ALLOCATION_FAILED;
@@ -1038,12 +1050,18 @@ public escaped class WirRuntimeValueInspection
 			return child;
 		}
 		child.kind = ELEMENT;
+		byte element = 0;
+		if (!readRuntimeInspectionByte(this.address, this.byteSize, index, out element))
+		{
+			child.summary = { .availability = UNREADABLE, .kind = UNAVAILABLE, .byteSize = 1 };
+			return child;
+		}
 		child.summary = {
 			.availability = AVAILABLE,
 			.kind = INTEGER,
 			.byteSize = 1,
-			.signedValue = runtimeInspectionByte(this.storage, this.address, this.byteSize, index),
-			.unsignedValue = (ulong)runtimeInspectionByte(this.storage, this.address, this.byteSize, index),
+			.signedValue = element,
+			.unsignedValue = (ulong)element,
 			.hasScalarValue = true,
 		};
 		return child;
@@ -1174,6 +1192,8 @@ WirRuntimeCheckedFacts runtimeInspectionFacts(
 	facts.memoryChecksEnabled = true;
 	facts.initializedness = value.summary.availability == UNINITIALIZED ? UNINITIALIZED : INITIALIZED;
 	facts.lifetime = address == 0 ? OUT_OF_SCOPE : LIVE;
+	if (value.summary.availability == UNREADABLE)
+		facts.lifetime = UNKNOWN;
 	if (address == 0 || byteSize == 0)
 		return facts;
 	// The range is the descriptor's extent; memory has no identity beyond it.
@@ -1204,13 +1224,34 @@ WirRuntimeInspectionTruncation runtimeInspectionTruncation(
 uint runtimeInspectionChildCount(
 	WirRuntimeValueKind kind,
 	long address,
-	ulong byteSize) => kind == POINTER && address != 0 ? 1 : (uint)byteSize;
+	ulong byteSize) => kind == POINTER && address != 0 ? 1 : (kind == UNAVAILABLE ? 0 : (uint)byteSize);
 
-byte runtimeInspectionByte(WirExecutionStorage* storage, long address, ulong size, uint index)
+// Copies host memory for the inspection layer through the operating system's safe-read call, so a range the program
+// left unmapped is reported instead of faulting the debugger. Returns how many bytes from the start could be read.
+nuint readRuntimeInspectionHostBytes(long address, byte* destination, nuint count)
 {
-	if (address == 0 || index >= size)
+	if (address == 0 || count == 0)
 		return 0;
-	return readRuntimeInspectionHostByte(getRuntimeInspectionModule(storage), address + index);
+	return targetReadMemory((nuint)address, destination, count);
+}
+
+bool runtimeInspectionAddressReadable(long address)
+{
+	byte probe = 0;
+	return readRuntimeInspectionHostBytes(address, &probe, 1) == 1;
+}
+
+// Reads one byte of a value's range; a byte outside the range reads as zero. Returns false when the host cannot read it.
+bool readRuntimeInspectionByte(long address, ulong size, uint index, out byte value)
+{
+	value = 0;
+	if (address == 0 || index >= size)
+		return true;
+	byte read = 0;
+	if (readRuntimeInspectionHostBytes(address + index, &read, 1) != 1)
+		return false;
+	value = read;
+	return true;
 }
 
 WirRuntimeBytePage copyRuntimeInspectionMemory(
@@ -1236,9 +1277,7 @@ WirRuntimeBytePage copyRuntimeInspectionMemory(
 	nuint count = destination.length;
 	if (count > permitted)
 		count = permitted;
-	for (nuint index = 0; index < count; index++)
-		destination[index] = readRuntimeInspectionHostByte(
-			getRuntimeInspectionModule(storage), rangeAddress + (long)(offset + index));
+	nuint copied = readRuntimeInspectionHostBytes(rangeAddress + (long)offset, destination.elements, count);
 	WirRuntimeInspectionTruncation truncation = default;
 	if (available > permitted)
 	{
@@ -1246,9 +1285,9 @@ WirRuntimeBytePage copyRuntimeInspectionMemory(
 		truncation.omittedBytes = available - permitted;
 	}
 	WirRuntimeBytePage page = default;
-	page.status = available > permitted ? INCOMPLETE : OK;
+	page.status = copied < count ? UNREADABLE : (available > permitted ? INCOMPLETE : OK);
 	page.offset = offset;
-	page.count = count;
+	page.count = copied;
 	page.total = total;
 	page.truncation = truncation;
 	return page;
