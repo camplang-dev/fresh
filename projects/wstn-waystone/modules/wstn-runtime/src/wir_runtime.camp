@@ -196,8 +196,31 @@ public struct WirRuntimeJumpBuffer
 }
 
 /// Holds mutable interpreter state for one loaded module.
+/// Specifies how many separately allocated chunks one storage region may hold.
+inline uint WIR_RUNTIME_REGION_CHUNKS = 32;
+/// Specifies the size of a region's first chunk; each later chunk doubles it.
+inline ulong WIR_RUNTIME_REGION_FIRST_CHUNK = 65536;
+
+// A bump region of host memory. Chunks never move, so an address handed out stays valid until the
+// region is rewound below it or released. A rewound region keeps its chunks for reuse.
+struct WirRuntimeRegion
+{
+	fixed ulong[WIR_RUNTIME_REGION_CHUNKS] chunkBase;
+	fixed ulong[WIR_RUNTIME_REGION_CHUNKS] chunkSize;
+	uint chunkCount;
+	uint current;
+	ulong used;
+}
+
 public struct WirRuntimeContext
 {
+	// Frame locals and by-value copies, rewound on frame return and longjmp.
+	WirRuntimeRegion stack;
+	// `ALLOCA` areas, released by STACK_RESET or when the run ends. The Camp compiler lowers string and
+	// array literals to `ALLOCA` and lets their addresses outlive the frame, so a frame return keeps them.
+	WirRuntimeRegion dynamic;
+	// Globals and read-only data, which live as long as the module.
+	WirRuntimeRegion staticData;
 	byte[] memory;
 	ulong memoryUsed;
 	nuint atomicLock;
@@ -247,7 +270,12 @@ internal struct WirRuntimeExecutionFrame
 	// A stack mark is named by a register, so each table covers every register.
 	fixed uint[256] stackMarkObjects;
 	fixed ulong[256] stackMarkMemory;
+	fixed ulong[256] stackMarkUsed;
 	fixed bool[256] stackMarkInitialized;
+	// The stack region's state when this frame started, restored when it ends.
+	uint stackChunk;
+	ulong stackUsed;
+	ulong stackMemoryUsed;
 }
 
 enum WirRuntimeFrameTransitionKind
@@ -941,6 +969,8 @@ void finishRuntimeDebugExecution(
 	debug.stoppedColumn = debug.runtimeResult.trap.column;
 	debug.stoppedFrameDepth = debug.runtimeResult.frameDepth;
 	completeRuntimeDebugController(debug, reason);
+	if (debug.frameCount != 0)
+		rewindRuntimeStackToFrame(&module.context, &debug.frames[0]);
 	releaseRuntimeExecutionFrames(debug.frames, debug.frameCount);
 	delete debug.frames;
 	debug.frames = default;
@@ -1034,6 +1064,8 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		frameLimit,
 		result,
 		null);
+	if (frameCount != 0)
+		rewindRuntimeStackToFrame(context, &frames[0]);
 	releaseRuntimeExecutionFrames(frames, frameCount);
 	delete frames;
 	return finalValue;
@@ -1117,6 +1149,7 @@ long resumeRuntimeExecutionFrames(
 					break;
 				}
 				releaseRuntimeExecutionFrame(candidate);
+				rewindRuntimeStackToFrame(context, candidate);
 				popRuntimeFrame(loaded);
 				(*frameCount)--;
 			}
@@ -1133,6 +1166,9 @@ long resumeRuntimeExecutionFrames(
 		byte returnRegister = frame.returnRegister;
 		long returnValue = transition.returnValue;
 		releaseRuntimeExecutionFrame(frame);
+		// A returning frame keeps its stack storage until the run ends, a longjmp unwinds it or a
+		// failure releases it: lowered code hands out addresses of frame locals (a returned object, a
+		// captured delegate, an async frame's temporaries) that outlive the frame (queue Q-06, tix f2f6).
 		popRuntimeFrame(loaded);
 		(*frameCount)--;
 		if (*frameCount == 0)
@@ -1189,15 +1225,20 @@ bool initializeRuntimeExecutionFrame(
 			frame.registers, frame.floatRegisters);
 		frame.registerInitialized[argument] = true;
 	}
+	frame.stackChunk = context.stack.current;
+	frame.stackUsed = context.stack.used;
+	frame.stackMemoryUsed = context.memoryUsed;
 	if (!allocateFrameLocalObjects(context, image, module, frame, result, allocator) || result.trapped)
 	{
 		releaseRuntimeExecutionFrame(frame);
+		rewindRuntimeStackToFrame(context, frame);
 		return false;
 	}
 	copyAggregateParameters(context, image, module, functionId, frame.registers, result);
 	if (result.trapped)
 	{
 		releaseRuntimeExecutionFrame(frame);
+		rewindRuntimeStackToFrame(context, frame);
 		return false;
 	}
 	pushRuntimeFrame(loaded, frame.function.id);
@@ -1254,6 +1295,7 @@ long executeRuntimeFrame(
 	uint localBase = function.localFirst;
 	uint[] stackMarkObjects = frame.stackMarkObjects[..];
 	ulong[] stackMarkMemory = frame.stackMarkMemory[..];
+	ulong[] stackMarkUsed = frame.stackMarkUsed[..];
 	bool[] stackMarkInitialized = frame.stackMarkInitialized[..];
 	uint pc = frame.pc;
 	while (pc < function.codeCount && !result.trapped)
@@ -1357,10 +1399,11 @@ long executeRuntimeFrame(
 			}
 			else if (opcode == (byte)WirOpcode.STACK_MARK)
 			{
-				stackMarkObjects[instruction.a()] = context.objectCount;
+				stackMarkObjects[instruction.a()] = context.dynamic.current;
+				stackMarkUsed[instruction.a()] = context.dynamic.used;
 				stackMarkMemory[instruction.a()] = context.memoryUsed;
 				stackMarkInitialized[instruction.a()] = true;
-				registers[instruction.a()] = (long)context.objectCount;
+				registers[instruction.a()] = (long)context.dynamic.used;
 				registerInitialized[instruction.a()] = true;
 				pc++;
 			}
@@ -1371,7 +1414,8 @@ long executeRuntimeFrame(
 					trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 					return 0;
 				}
-				context.objectCount = stackMarkObjects[instruction.a()];
+				context.dynamic.current = stackMarkObjects[instruction.a()];
+				context.dynamic.used = stackMarkUsed[instruction.a()];
 				context.memoryUsed = stackMarkMemory[instruction.a()];
 				pc++;
 			}
@@ -1384,7 +1428,7 @@ long executeRuntimeFrame(
 					trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 					return 0;
 				}
-				registers[instruction.a()] = allocateRuntimeObject(context, (ulong)registers[instruction.b()], false, result);
+				registers[instruction.a()] = allocateRuntimeDynamic(context, (ulong)registers[instruction.b()], result);
 				if (result.trapped)
 					return 0;
 				registerInitialized[instruction.a()] = true;
@@ -1398,7 +1442,7 @@ long executeRuntimeFrame(
 					trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 					return 0;
 				}
-				registers[instruction.a()] = allocateRuntimeObject(context, objectSize, false, result);
+				registers[instruction.a()] = allocateRuntimeDynamic(context, objectSize, result);
 				if (result.trapped)
 					return 0;
 				registerInitialized[instruction.a()] = true;
@@ -1926,7 +1970,14 @@ long executeRuntimeFrame(
 				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 				return 0;
 			}
-			zeroRuntimeObject(context, localAddresses[instruction.bx() - localBase], result, functionId, pc);
+			long zeroAddress = localAddresses[instruction.bx() - localBase];
+			ulong zeroSize = runtimeLocalObjectSize(image, module, functionId, (WirLocalObjectId)instruction.bx());
+			if (zeroAddress == 0)
+			{
+				trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, functionId, pc);
+				return 0;
+			}
+			zeroRuntimeHostBytes(zeroAddress, zeroSize == 0 ? 8 : zeroSize);
 			pc++;
 		}
 			else if (opcode == (byte)WirOpcode.OBJECT_COPY)
@@ -1947,7 +1998,11 @@ long executeRuntimeFrame(
 						copySize, result, functionId, pc);
 				}
 				else
-					copyRuntimeObject(context, registers[instruction.a()], registers[instruction.b()], result, functionId, pc);
+				{
+					// With no type operand there is no size: a host address carries none (Q-03).
+					trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
+					return 0;
+				}
 				pc++;
 			}
 			else if (opcode == (byte)WirOpcode.LIFETIME_BEGIN)
@@ -1958,7 +2013,7 @@ long executeRuntimeFrame(
 			{
 				if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
 					return 0;
-				endRuntimeObjectLifetime(context, registers[instruction.a()], result, functionId, pc);
+				// A lifetime end is a marker; the host owns the memory.
 				pc++;
 			}
 		else if (opcode == (byte)WirOpcode.MEMCPY || opcode == (byte)WirOpcode.MEMMOVE)
@@ -2176,22 +2231,11 @@ long executeRuntimeFrame(
 	return 0;
 }
 
-void endRuntimeObjectLifetime(WirRuntimeContext* context, long address, WirRuntimeResult* result, WirFunctionId function, uint pc)
-{
-	uint objectIndex = runtimeObjectIndex(address);
-	if (address == 0)
-		return;
-	if (objectIndex >= context.objectCount || runtimeObjectOffset(address) != 0 || context.objects[objectIndex].freed || context.objects[objectIndex].immutable)
-	{
-		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
-		return;
-	}
-	context.objects[objectIndex].size = 0;
-	context.objects[objectIndex].freed = true;
-}
-
 void resetRuntimeContext(WirRuntimeContext* context)
 {
+	context.stack = default;
+	context.dynamic = default;
+	context.staticData = default;
 	context.memory = default;
 	context.memoryUsed = 0;
 	context.atomicLock = 0;
@@ -2273,6 +2317,9 @@ bool prepareRuntimeContextTables(WirRuntimeContext* context, WirImageView image,
 // Releases the tables prepareRuntimeContextTables allocated; safe to call more than once.
 internal void releaseRuntimeContextTables(WirRuntimeContext* context)
 {
+	releaseRuntimeRegion(&context.stack);
+	releaseRuntimeRegion(&context.dynamic);
+	releaseRuntimeRegion(&context.staticData);
 	if (!context.tablesOwned)
 		return;
 	within (context.tableAllocator)
@@ -2354,7 +2401,7 @@ void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, Wi
 			}
 			if (legacyRodata)
 			{
-				long address = allocateRuntimeObject(context, rodataBytes.length, true, result);
+				long address = allocateRuntimeStatic(context, rodataBytes.length, result);
 				if (result != null && result.trapped)
 					return;
 				context.rodataAddresses[1] = address;
@@ -2377,7 +2424,7 @@ void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, Wi
 						trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, (WirFunctionId)0, 0);
 						return;
 					}
-					long address = allocateRuntimeObject(context, size, true, result);
+					long address = allocateRuntimeStatic(context, size, result);
 					if (result != null && result.trapped)
 						return;
 					context.rodataAddresses[id.raw()] = address;
@@ -2403,7 +2450,7 @@ void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, Wi
 			ulong objectSize = size;
 			if (objectSize == 0)
 				objectSize = 8;
-			long address = allocateRuntimeObject(context, objectSize, false, result);
+			long address = allocateRuntimeStatic(context, objectSize, result);
 			if (result != null && result.trapped)
 				return;
 			context.globalAddresses[id.raw()] = address;
@@ -2416,9 +2463,7 @@ void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, Wi
 			}
 			else if (initializer.raw() != 0 && (initializerKind == GLOBAL_ADDRESS || initializerKind == FUNCTION_ADDRESS))
 			{
-				zeroRuntimeObject(context, address, result, (WirFunctionId)0, 0);
-				if (result != null && result.trapped)
-					return;
+				zeroRuntimeHostBytes(address, objectSize);
 			}
 			else if (initializer.raw() != 0)
 			{
@@ -2523,6 +2568,27 @@ void applyRuntimeGlobalAddresses(WirRuntimeContext* context, WirImageView image,
 	}
 }
 
+// The size of the read-only datum [id], from its descriptor.
+ulong runtimeRodataSize(WirImageView image, uint id)
+{
+	WirSectionView section;
+	if (!image.findSection(RODATA, out section))
+		return 0;
+	const byte[] bytes = section.payload();
+	if (bytes.length < WIR_RODATA_HEADER_SIZE)
+		return id == 1 ? bytes.length : 0;
+	uint entryCount = readRuntimeU32(bytes, 0);
+	for (uint index = 0; index < entryCount; index++)
+	{
+		nuint offset = WIR_RODATA_HEADER_SIZE + index * WIR_RODATA_RECORD_SIZE;
+		if (offset + WIR_RODATA_RECORD_SIZE > bytes.length)
+			break;
+		if (readRuntimeU32(bytes, offset) == id)
+			return readRuntimeU32(bytes, offset + 12);
+	}
+	return 0;
+}
+
 // Fills the global at [address] from the read-only data its bytes initializer names, zeroing the rest.
 void initializeRuntimeGlobalBytes(WirRuntimeContext* context, WirImageView image, long address, ulong objectSize, WirConstExprId expression, WirRuntimeResult* result)
 {
@@ -2531,13 +2597,11 @@ void initializeRuntimeGlobalBytes(WirRuntimeContext* context, WirImageView image
 		return;
 	const byte[] bytes = section.payload();
 	uint rodata = readRuntimeU32(bytes, (expression.raw() - 1) * WIR_CONST_EXPR_RECORD_SIZE + 12);
-	zeroRuntimeObject(context, address, result, (WirFunctionId)0, 0);
-	if (result != null && result.trapped)
-		return;
+	zeroRuntimeHostBytes(address, objectSize);
 	if (rodata >= context.rodataAddresses.length || context.rodataAddresses[rodata] == 0)
 		return;
 	long source = context.rodataAddresses[rodata];
-	ulong size = context.objects[runtimeObjectIndex(source)].size;
+	ulong size = runtimeRodataSize(image, rodata);
 	if (size > objectSize)
 		size = objectSize;
 	copyRuntimeBytes(context, address, source, size, result, (WirFunctionId)0, 0);
@@ -2689,12 +2753,24 @@ long invokeRuntimeTargetFfi(
 	}
 
 	fn* boundFunction = default;
+	// An `extern` with no named provider is emitted against `__camp_unqualified`. When no declared provider
+	// supplies one of the C library functions the removed interpreter services covered, it binds to the C
+	// library of the process; any other unqualified name still needs a provider.
+	bool unqualified = nativeCall.libraryName.compareTo("__camp_unqualified") == 0;
+	const char[] requestLibrary = nativeCall.libraryName;
+	if (unqualified && runtimeIsLibcServiceEntry(nativeCall.entryName))
+		requestLibrary = "c";
 	if (host.nativeImportSession != null)
 	{
-		const char[] provider = nativeCall.libraryName.compareTo("__camp_unqualified") == 0
-			? default : nativeCall.libraryName;
+		const char[] provider = unqualified ? default : nativeCall.libraryName;
 		TargetOperationStatus binding = host.nativeImportSession.resolve(
 			provider, nativeCall.entryName, out boundFunction);
+		if (binding != TargetOperationStatus.OK && unqualified && runtimeIsLibcServiceEntry(nativeCall.entryName)
+			&& (binding == TargetOperationStatus.LIBRARY_NOT_FOUND || binding == TargetOperationStatus.SYMBOL_NOT_FOUND))
+		{
+			boundFunction = default;
+			binding = TargetOperationStatus.OK;
+		}
 		if (binding != TargetOperationStatus.OK)
 		{
 			if (hasCallback)
@@ -2710,8 +2786,8 @@ long invokeRuntimeTargetFfi(
 		(uint)nativeCall.argumentCount * (uint)sizeof(TargetFfiValue),
 		&returned,
 		(uint)sizeof(TargetFfiValue),
-		nativeCall.libraryName.elements,
-		(uint)nativeCall.libraryName.length,
+		requestLibrary.elements,
+		(uint)requestLibrary.length,
 		nativeCall.entryName.elements,
 		(uint)nativeCall.entryName.length,
 		nativeCall.callingConvention,
@@ -2779,19 +2855,8 @@ bool makeRuntimeFfiArgument(
 			: runtimeBitsToDouble((ulong)value);
 	else if (argument.kind == TargetFfiValueKind.POINTER)
 	{
-		if (value == 0)
-			argument.pointer = null;
-		else if ((ulong)value < RUNTIME_OPAQUE_HANDLE_LIMIT)
-			// A runtime address always has its object index above bit 32, so a smaller value can only be
-			// an opaque native handle that an earlier native call returned.
-			argument.pointer = (escaped void*)(nuint)value;
-		else
-		{
-			ulong offset = 0;
-			if (!runtimeAddressRange(context, value, 0, out offset))
-				return false;
-			argument.pointer = (escaped void*)&context.memory[(nuint)offset];
-		}
+		// A WIR pointer is a host address, so it is the native pointer.
+		argument.pointer = (escaped void*)(nuint)value;
 	}
 	else
 		argument.integer = value;
@@ -2869,7 +2934,7 @@ long consumeRuntimeFfiResult(
 	}
 	if (returned.kind == TargetFfiValueKind.STRUCT_I32_PAIR)
 	{
-		long address = allocateRuntimeObject(context, type.byteSize, false, result);
+		long address = allocateRuntimeStack(context, type.byteSize, result);
 		if (result != null && result.trapped)
 			return 0;
 		writeRuntimeScalar(context, address, returned.pair.first, 4, result, caller, pc);
@@ -2879,26 +2944,7 @@ long consumeRuntimeFfiResult(
 	return returned.integer;
 }
 
-long runtimeAddressForNativePointer(WirRuntimeContext* context, void* pointer)
-{
-	if (pointer == null)
-		return 0;
-	nuint memoryBase = (nuint)context.memory.elements;
-	nuint address = (nuint)pointer;
-	// A small value cannot be runtime memory, so a native handle such as a Windows `HANDLE` keeps its value.
-	if ((ulong)address < RUNTIME_OPAQUE_HANDLE_LIMIT)
-		return (long)address;
-	if (address < memoryBase || address > memoryBase + context.memoryUsed)
-		return 0;
-	ulong memoryOffset = (ulong)(address - memoryBase);
-	for (uint index = 0; index < context.objectCount; index++)
-	{
-		WirRuntimeObject object = context.objects[index];
-		if (!object.freed && memoryOffset >= object.offset && memoryOffset <= object.offset + object.size)
-			return (long)(((ulong)(index + 1) << 32) + (memoryOffset - object.offset));
-	}
-	return 0;
-}
+long runtimeAddressForNativePointer(WirRuntimeContext* context, void* pointer) => (long)(nuint)pointer;
 
 int wirRuntimeNativePointerComparator(const void* left, const void* right)
 {
@@ -2906,8 +2952,8 @@ int wirRuntimeNativePointerComparator(const void* left, const void* right)
 	if (state == null || state.callbackResult.trapped)
 		return 0;
 	fixed long[2] incoming = default;
-	incoming[0] = state.virtualBase + (long)((nuint)left - (nuint)state.nativeBase);
-	incoming[1] = state.virtualBase + (long)((nuint)right - (nuint)state.nativeBase);
+	incoming[0] = (long)(nuint)left;
+	incoming[1] = (long)(nuint)right;
 	long value = within (state.allocator) executeFunctionCore(
 		state.context,
 		state.image,
@@ -2944,100 +2990,13 @@ bool resolveRuntimeNativeService(WirRuntimeContext* context, WirNativeImportCall
 	if (call.libraryName.compareTo("c") != 0
 		&& call.libraryName.compareTo("__camp_unqualified") != 0)
 		return false;
-	if (call.entryName.compareTo("malloc") == 0 && call.argumentCount == 1)
+	// The Camp compiler's default allocation is `ALLOCA` and its default release is `LIFETIME_END`, which
+	// ends nothing. A user allocator's `free` can be handed such an address, which the C library never
+	// allocated, so a free of memory inside the interpreter's own regions is a no-op like that release.
+	if (call.entryName.compareTo("free") == 0 && call.argumentCount == 1
+		&& runtimeAddressInRegions(context, call.arguments[0]))
 	{
-		call.returnValue = allocateRuntimeObject(context, (ulong)call.arguments[0], false, result);
-		return true;
-	}
-	if (call.entryName.compareTo("calloc") == 0 && call.argumentCount == 2)
-	{
-		ulong count = (ulong)call.arguments[0];
-		ulong size = (ulong)call.arguments[1];
-		ulong bytes = count * size;
-		if (size != 0 && bytes / size != count)
-		{
-			trapRuntimeNoDebug(result, RUNTIME_TRAP, caller, pc);
-			return true;
-		}
-		call.returnValue = allocateRuntimeObject(context, bytes, false, result);
-		if (call.returnValue != 0)
-			setRuntimeBytes(context, call.returnValue, 0, bytes, result, caller, pc);
-		return true;
-	}
-	if (call.entryName.compareTo("free") == 0 && call.argumentCount == 1)
-	{
-		endRuntimeObjectLifetime(context, call.arguments[0], result, caller, pc);
 		call.returnValue = 0;
-		return true;
-	}
-	if (call.entryName.compareTo("realloc") == 0 && call.argumentCount == 2)
-	{
-		call.returnValue = reallocRuntimeObject(context, call.arguments[0], (ulong)call.arguments[1], result, caller, pc);
-		return true;
-	}
-	if (call.entryName.compareTo("abs") == 0 && call.argumentCount == 1)
-	{
-		// `abs` takes a 32-bit `int` in C. The incoming register may carry a
-		// truncated argument that is only zero-extended to 64 bits (TRUNC masks
-		// rather than re-signs), so the low 32 bits must be reinterpreted as a
-		// signed `int` before negating, not compared as a raw 64-bit value.
-		int value = (int)call.arguments[0];
-		call.returnValue = value < 0 ? -(long)value : (long)value;
-		return true;
-	}
-	if (call.entryName.compareTo("memcpy") == 0 && call.argumentCount == 3)
-	{
-		copyRuntimeBytes(context, call.arguments[0], call.arguments[1], (ulong)call.arguments[2], result, caller, pc);
-		call.returnValue = call.arguments[0];
-		return true;
-	}
-	if (call.entryName.compareTo("memmove") == 0 && call.argumentCount == 3)
-	{
-		copyRuntimeBytes(context, call.arguments[0], call.arguments[1], (ulong)call.arguments[2], result, caller, pc);
-		call.returnValue = call.arguments[0];
-		return true;
-	}
-	if (call.entryName.compareTo("memset") == 0 && call.argumentCount == 3)
-	{
-		setRuntimeBytes(context, call.arguments[0], (byte)call.arguments[1], (ulong)call.arguments[2], result, caller, pc);
-		call.returnValue = call.arguments[0];
-		return true;
-	}
-	if (call.entryName.compareTo("memcmp") == 0 && call.argumentCount == 3)
-	{
-		call.returnValue = compareRuntimeBytes(context, call.arguments[0], call.arguments[1], (ulong)call.arguments[2], result, caller, pc);
-		return true;
-	}
-	if (call.entryName.compareTo("strlen") == 0 && call.argumentCount == 1)
-	{
-		call.returnValue = (long)runtimeStringLength(context, call.arguments[0], result, caller, pc);
-		return true;
-	}
-	if (call.entryName.compareTo("strcmp") == 0 && call.argumentCount == 2)
-	{
-		call.returnValue = compareRuntimeStrings(context, call.arguments[0], call.arguments[1], false, 0, result, caller, pc);
-		return true;
-	}
-	if (call.entryName.compareTo("strncmp") == 0 && call.argumentCount == 3)
-	{
-		call.returnValue = compareRuntimeStrings(context, call.arguments[0], call.arguments[1], true, (ulong)call.arguments[2], result, caller, pc);
-		return true;
-	}
-	if (call.entryName.compareTo("strcpy") == 0 && call.argumentCount == 2)
-	{
-		copyRuntimeString(context, call.arguments[0], call.arguments[1], false, 0, result, caller, pc);
-		call.returnValue = call.arguments[0];
-		return true;
-	}
-	if (call.entryName.compareTo("strncpy") == 0 && call.argumentCount == 3)
-	{
-		copyRuntimeString(context, call.arguments[0], call.arguments[1], true, (ulong)call.arguments[2], result, caller, pc);
-		call.returnValue = call.arguments[0];
-		return true;
-	}
-	if (call.entryName.compareTo("strchr") == 0 && call.argumentCount == 2)
-	{
-		call.returnValue = findRuntimeStringChar(context, call.arguments[0], (byte)call.arguments[1], result, caller, pc);
 		return true;
 	}
 	if (call.entryName.compareTo("printf") == 0 && call.argumentCount >= 1)
@@ -3163,6 +3122,18 @@ bool runtimeIndirectCallCompatible(WirImageView image, WirFunctionId target, Wir
 	return callsiteReturnType.raw() == targetReturnType.raw();
 }
 
+// Reports whether [name] is a C library function that the interpreter provided as a service before native
+// calls bound the process's C library, so that an unqualified `extern` of it needs no declared provider.
+bool runtimeIsLibcServiceEntry(const char[] name)
+{
+	return name.compareTo("malloc") == 0 || name.compareTo("calloc") == 0 || name.compareTo("realloc") == 0
+		|| name.compareTo("free") == 0 || name.compareTo("abs") == 0 || name.compareTo("qsort") == 0
+		|| name.compareTo("memcpy") == 0 || name.compareTo("memmove") == 0 || name.compareTo("memset") == 0
+		|| name.compareTo("memcmp") == 0 || name.compareTo("strlen") == 0 || name.compareTo("strcmp") == 0
+		|| name.compareTo("strncmp") == 0 || name.compareTo("strcpy") == 0 || name.compareTo("strncpy") == 0
+		|| name.compareTo("strchr") == 0;
+}
+
 void copyAggregateParameters(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirFunctionId function, long[] registers, WirRuntimeResult* result)
 {
 	fixed WirTypeId[16] parameterTypes = default;
@@ -3180,7 +3151,7 @@ void copyAggregateParameters(WirRuntimeContext* context, WirImageView image, Wir
 			continue;
 		if (parameterType.executionClass != OBJECT)
 			continue;
-		long copy = allocateRuntimeObject(context, parameterType.byteSize, false, result);
+		long copy = allocateRuntimeStack(context, parameterType.byteSize, result);
 		if (result != null && result.trapped)
 			return;
 		copyRuntimeBytes(context, copy, registers[parameter], parameterType.byteSize, result, function, 0);
@@ -3225,7 +3196,7 @@ bool allocateFrameLocalObjects(WirRuntimeContext* context, WirImageView image, W
 		ulong objectSize = boundTypeSizeRef(module, typeId);
 		if (objectSize == 0)
 			objectSize = 8;
-		addresses[index] = allocateRuntimeObject(context, objectSize, false, result);
+		addresses[index] = allocateRuntimeStack(context, objectSize, result);
 	}
 	return true;
 }
@@ -3335,25 +3306,81 @@ void writeRuntimeFloatRegister(WirImageView image, WirBoundModule* module,
 	}
 }
 
-long allocateRuntimeObject(WirRuntimeContext* context, ulong size, bool immutable, WirRuntimeResult* result)
+// Takes [size] bytes, zeroed and 16-byte aligned, from [region]; 0 when host memory is short.
+long allocateRuntimeRegion(WirRuntimeRegion* region, ulong size)
 {
-	ulong alignedOffset = (context.memoryUsed + 7) & ~(ulong)7;
-	if (context.maxAllocationBytes != 0
-		&& (alignedOffset > context.maxAllocationBytes
-			|| size > context.maxAllocationBytes - alignedOffset))
+	if (size == 0)
+		size = 1;
+	ulong aligned = (region.used + 15) & ~(ulong)15;
+	if (region.chunkCount != 0 && region.current < region.chunkCount
+		&& aligned >= region.used && aligned <= region.chunkSize[region.current]
+		&& size <= region.chunkSize[region.current] - aligned)
 	{
-		stopRuntimeExecution(
-			context,
-			result,
-			ALLOCATION_LIMIT,
-			context.activeFunction,
-			context.activePc);
+		region.used = aligned + size;
+		long address = (long)(region.chunkBase[region.current] + aligned);
+		zeroRuntimeHostBytes(address, size);
+		return address;
+	}
+	uint next = region.chunkCount == 0 ? 0 : region.current + 1;
+	while (next < region.chunkCount && region.chunkSize[next] < size)
+		next++;
+	if (next >= WIR_RUNTIME_REGION_CHUNKS)
+		return 0;
+	if (next == region.chunkCount)
+	{
+		ulong chunkSize = WIR_RUNTIME_REGION_FIRST_CHUNK << (int)(next < 12 ? next : 12);
+		if (chunkSize < size)
+			chunkSize = size;
+		void* block = malloc((nuint)chunkSize);
+		if (block == null)
+			return 0;
+		region.chunkBase[next] = (ulong)(nuint)block;
+		region.chunkSize[next] = chunkSize;
+		region.chunkCount++;
+	}
+	region.current = next;
+	region.used = size;
+	long start = (long)region.chunkBase[next];
+	zeroRuntimeHostBytes(start, size);
+	return start;
+}
+
+void zeroRuntimeHostBytes(long address, ulong size)
+{
+	for (ulong index = 0; index < size; index++)
+		*(byte*)(nuint)(address + (long)index) = 0;
+}
+
+void releaseRuntimeRegion(WirRuntimeRegion* region)
+{
+	for (uint index = 0; index < region.chunkCount; index++)
+		free((void*)(nuint)region.chunkBase[index]);
+	*region = default;
+}
+
+// Frame locals and by-value copies live until their frame ends.
+long allocateRuntimeStack(WirRuntimeContext* context, ulong size, WirRuntimeResult* result)
+{
+	return allocateRuntimeFrom(context, &context.stack, size, result);
+}
+
+// `ALLOCA` areas live until a STACK_RESET below them or the end of the run.
+long allocateRuntimeDynamic(WirRuntimeContext* context, ulong size, WirRuntimeResult* result)
+{
+	return allocateRuntimeFrom(context, &context.dynamic, size, result);
+}
+
+long allocateRuntimeFrom(WirRuntimeContext* context, WirRuntimeRegion* region, ulong size, WirRuntimeResult* result)
+{
+	if (context.maxAllocationBytes != 0
+		&& (context.memoryUsed > context.maxAllocationBytes
+			|| size > context.maxAllocationBytes - context.memoryUsed))
+	{
+		stopRuntimeExecution(context, result, ALLOCATION_LIMIT, context.activeFunction, context.activePc);
 		return 0;
 	}
-	if (alignedOffset < context.memoryUsed
-		|| alignedOffset > context.memory.length
-		|| size > (ulong)context.memory.length - alignedOffset
-		|| (context.objectCount >= context.objects.length && !growRuntimeObjects(context)))
+	long address = allocateRuntimeRegion(region, size);
+	if (address == 0)
 	{
 		if (result != null)
 		{
@@ -3362,12 +3389,52 @@ long allocateRuntimeObject(WirRuntimeContext* context, ulong size, bool immutabl
 		}
 		return 0;
 	}
-		uint index = context.objectCount;
-		context.objects[index] = { alignedOffset, size, immutable, false };
-		context.objectCount++;
-		context.memoryUsed = alignedOffset + size;
-		return (long)(((ulong)(index + 1) << 32));
+	context.memoryUsed += size;
+	return address;
+}
+
+// Globals and read-only data live as long as the module.
+long allocateRuntimeStatic(WirRuntimeContext* context, ulong size, WirRuntimeResult* result)
+{
+	long address = allocateRuntimeRegion(&context.staticData, size);
+	if (address == 0)
+	{
+		if (result != null)
+		{
+			result.trapped = true;
+			result.trap = { RUNTIME_TRAP, (WirFunctionId)0, 0, 0, 0 };
+		}
+		return 0;
 	}
+	return address;
+}
+
+// Reports whether [address] lies in the chunks of [region].
+bool runtimeRegionContains(WirRuntimeRegion* region, long address)
+{
+	ulong value = (ulong)address;
+	for (uint index = 0; index < region.chunkCount; index++)
+	{
+		if (value >= region.chunkBase[index] && value - region.chunkBase[index] < region.chunkSize[index])
+			return true;
+	}
+	return false;
+}
+
+// Reports whether [address] lies in any of the interpreter's own regions.
+bool runtimeAddressInRegions(WirRuntimeContext* context, long address)
+{
+	return runtimeRegionContains(&context.stack, address) || runtimeRegionContains(&context.dynamic, address)
+		|| runtimeRegionContains(&context.staticData, address);
+}
+
+// Releases a frame's stack storage and everything allocated after it began.
+void rewindRuntimeStackToFrame(WirRuntimeContext* context, WirRuntimeExecutionFrame* frame)
+{
+	context.stack.current = frame.stackChunk;
+	context.stack.used = frame.stackUsed;
+	context.memoryUsed = frame.stackMemoryUsed;
+}
 
 internal long executeRuntimeAtomic(
 	WirRuntimeContext* context,
@@ -3382,16 +3449,13 @@ internal long executeRuntimeAtomic(
 {
 	ulong width = module.pointerSize;
 	ulong memoryOffset = 0;
-	uint objectIndex = runtimeObjectIndex(address);
 	if ((width != 4 && width != 8)
-		|| !runtimeAddressRange(context, address, width, out memoryOffset)
-		|| objectIndex >= context.objectCount
-		|| context.objects[objectIndex].immutable)
+		|| !runtimeAddressRange(context, address, width, out memoryOffset))
 	{
 		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
 		return 0;
 	}
-	if (runtimeObjectOffset(address) % width != 0 || memoryOffset % width != 0)
+	if (memoryOffset % width != 0)
 	{
 		trapRuntimeNoDebug(result, ATOMIC_ALIGNMENT_INVALID, function, pc);
 		return 0;
@@ -3402,11 +3466,11 @@ internal long executeRuntimeAtomic(
 	}
 	ulong previousBits = 0;
 	for (ulong index = 0; index < width; index++)
-		previousBits |= (ulong)context.memory[(nuint)(memoryOffset + index)] << (int)(index * 8);
+		previousBits |= (ulong)*(byte*)(nuint)(memoryOffset + index) << (int)(index * 8);
 	long previous = (long)previousBits;
 	if (!compare || previous == expected)
 		for (ulong writeIndex = 0; writeIndex < width; writeIndex++)
-			context.memory[(nuint)(memoryOffset + writeIndex)] = (byte)((ulong)value >> (int)(writeIndex * 8));
+			*(byte*)(nuint)(memoryOffset + writeIndex) = (byte)((ulong)value >> (int)(writeIndex * 8));
 	atomicExchange(&context.atomicLock, (nuint)0);
 	return previous;
 }
@@ -3551,7 +3615,7 @@ void executeRuntimeLogUtf8Z(
 		ulong memoryOffset = 0;
 		if (!runtimeAddressRange(context, address + (long)index, 1, out memoryOffset))
 			return;
-		byte value = context.memory[(nuint)memoryOffset];
+		byte value = *(byte*)(nuint)memoryOffset;
 		if (value == 0)
 		{
 			terminatorFound = true;
@@ -3628,7 +3692,7 @@ void executeRuntimeLogUtf8Array(
 		ulong memoryOffset = 0;
 		if (!runtimeAddressRange(context, address + (long)index, 1, out memoryOffset))
 			return;
-		byte value = context.memory[(nuint)memoryOffset];
+		byte value = *(byte*)(nuint)memoryOffset;
 		if (value == 0)
 		{
 			buffer[written] = '<'; written++;
@@ -3687,7 +3751,7 @@ void executeRuntimeLogHexArray(
 		ulong memoryOffset = 0;
 		if (!runtimeAddressRange(context, address + (long)index, 1, out memoryOffset))
 			return;
-		byte value = context.memory[(nuint)memoryOffset];
+		byte value = *(byte*)(nuint)memoryOffset;
 		if (lineByteCount > 0)
 		{
 			lineBuffer[lineLength] = ' ';
@@ -3717,68 +3781,11 @@ void executeRuntimeLogHexArray(
 	}
 }
 
-uint runtimeObjectIndex(long address)
-{
-	return (uint)(((ulong)address >> 32) - 1);
-}
-
-ulong runtimeObjectOffset(long address)
-{
-	return (ulong)address & (ulong)0xFFFFFFFF;
-}
-
+// A WIR pointer is a host address, so a range is usable when it is not null; B8N.3 removes this check.
 bool runtimeAddressRange(WirRuntimeContext* context, long address, ulong size, out ulong memoryOffset)
 {
-	memoryOffset = 0;
-	uint objectIndex = runtimeObjectIndex(address);
-		if (objectIndex >= context.objectCount)
-			return false;
-		WirRuntimeObject object = context.objects[objectIndex];
-		if (object.freed)
-			return false;
-		ulong objectOffset = runtimeObjectOffset(address);
-		if (objectOffset + size > object.size)
-			return false;
-		memoryOffset = object.offset + objectOffset;
-		return true;
-	}
-
-bool runtimeObjectSize(WirRuntimeContext* context, long address, out ulong size)
-{
-	size = 0;
-	if (address == 0)
-		return false;
-	uint objectIndex = runtimeObjectIndex(address);
-	if (objectIndex >= context.objectCount || runtimeObjectOffset(address) != 0 || context.objects[objectIndex].freed)
-		return false;
-	size = context.objects[objectIndex].size;
-	return true;
-}
-
-long reallocRuntimeObject(WirRuntimeContext* context, long address, ulong size, WirRuntimeResult* result, WirFunctionId function, uint pc)
-{
-	if (address == 0)
-		return allocateRuntimeObject(context, size, false, result);
-	if (size == 0)
-	{
-		endRuntimeObjectLifetime(context, address, result, function, pc);
-		return 0;
-	}
-	ulong oldSize = 0;
-	if (!runtimeObjectSize(context, address, out oldSize))
-	{
-		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
-		return 0;
-	}
-	long newAddress = allocateRuntimeObject(context, size, false, result);
-	if (result != null && result.trapped)
-		return 0;
-	ulong copySize = oldSize < size ? oldSize : size;
-	copyRuntimeBytes(context, newAddress, address, copySize, result, function, pc);
-	if (result != null && result.trapped)
-		return 0;
-	endRuntimeObjectLifetime(context, address, result, function, pc);
-	return newAddress;
+	memoryOffset = (ulong)address;
+	return address != 0;
 }
 
 byte readRuntimeByteChecked(WirRuntimeContext* context, long address, WirRuntimeResult* result, WirFunctionId function, uint pc)
@@ -4098,7 +4105,7 @@ internal long readRuntimeScalar(WirRuntimeContext* context, long address, ulong 
 		return 0;
 	ulong bits = 0;
 	for (ulong i = 0; i < size; i++)
-		bits |= (ulong)context.memory[(nuint)(memoryOffset + i)] << (int)(i * 8);
+		bits |= (ulong)*(byte*)(nuint)(memoryOffset + i) << (int)(i * 8);
 	return (long)bits;
 }
 
@@ -4112,7 +4119,7 @@ long readRuntimeScalarChecked(WirRuntimeContext* context, long address, ulong si
 	}
 	ulong bits = 0;
 	for (ulong i = 0; i < size; i++)
-		bits |= (ulong)context.memory[(nuint)(memoryOffset + i)] << (int)(i * 8);
+		bits |= (ulong)*(byte*)(nuint)(memoryOffset + i) << (int)(i * 8);
 	return (long)bits;
 }
 
@@ -4195,37 +4202,13 @@ long runtimeSignExtend(long value, ulong byteWidth)
 void writeRuntimeScalar(WirRuntimeContext* context, long address, long value, ulong size, WirRuntimeResult* result, WirFunctionId function, uint pc)
 {
 	ulong memoryOffset = 0;
-	if (!runtimeAddressRange(context, address, size, out memoryOffset) || context.objects[runtimeObjectIndex(address)].immutable)
+	if (!runtimeAddressRange(context, address, size, out memoryOffset))
 	{
 		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
 		return;
 	}
 	for (ulong i = 0; i < size; i++)
-		context.memory[(nuint)(memoryOffset + i)] = (byte)((ulong)value >> (int)(i * 8));
-}
-
-void zeroRuntimeObject(WirRuntimeContext* context, long address, WirRuntimeResult* result, WirFunctionId function, uint pc)
-{
-	uint objectIndex = runtimeObjectIndex(address);
-	if (objectIndex >= context.objectCount)
-	{
-		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
-		return;
-	}
-	WirRuntimeObject object = context.objects[objectIndex];
-	for (ulong i = 0; i < object.size; i++)
-		context.memory[(nuint)(object.offset + i)] = 0;
-}
-
-void copyRuntimeObject(WirRuntimeContext* context, long destination, long source, WirRuntimeResult* result, WirFunctionId function, uint pc)
-{
-	uint sourceIndex = runtimeObjectIndex(source);
-	if (sourceIndex >= context.objectCount)
-	{
-		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
-		return;
-	}
-	copyRuntimeBytes(context, destination, source, context.objects[sourceIndex].size, result, function, pc);
+		*(byte*)(nuint)(memoryOffset + i) = (byte)((ulong)value >> (int)(i * 8));
 }
 
 void copyRuntimeBytes(WirRuntimeContext* context, long destination, long source, ulong count, WirRuntimeResult* result, WirFunctionId function, uint pc)
@@ -4233,8 +4216,7 @@ void copyRuntimeBytes(WirRuntimeContext* context, long destination, long source,
 	ulong sourceOffset = 0;
 	ulong destinationOffset = 0;
 	if (!runtimeAddressRange(context, source, count, out sourceOffset)
-		|| !runtimeAddressRange(context, destination, count, out destinationOffset)
-		|| context.objects[runtimeObjectIndex(destination)].immutable)
+		|| !runtimeAddressRange(context, destination, count, out destinationOffset))
 	{
 		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
 		return;
@@ -4242,25 +4224,25 @@ void copyRuntimeBytes(WirRuntimeContext* context, long destination, long source,
 	if (destinationOffset > sourceOffset && destinationOffset < sourceOffset + count)
 	{
 		for (ulong i = count; i > 0; i--)
-			context.memory[(nuint)(destinationOffset + i - 1)] = context.memory[(nuint)(sourceOffset + i - 1)];
+			*(byte*)(nuint)(destinationOffset + i - 1) = *(byte*)(nuint)(sourceOffset + i - 1);
 	}
 	else
 	{
 		for (ulong i = 0; i < count; i++)
-			context.memory[(nuint)(destinationOffset + i)] = context.memory[(nuint)(sourceOffset + i)];
+			*(byte*)(nuint)(destinationOffset + i) = *(byte*)(nuint)(sourceOffset + i);
 	}
 }
 
 void setRuntimeBytes(WirRuntimeContext* context, long destination, byte value, ulong count, WirRuntimeResult* result, WirFunctionId function, uint pc)
 {
 	ulong destinationOffset = 0;
-	if (!runtimeAddressRange(context, destination, count, out destinationOffset) || context.objects[runtimeObjectIndex(destination)].immutable)
+	if (!runtimeAddressRange(context, destination, count, out destinationOffset))
 	{
 		trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, function, pc);
 		return;
 	}
 	for (ulong i = 0; i < count; i++)
-		context.memory[(nuint)(destinationOffset + i)] = value;
+		*(byte*)(nuint)(destinationOffset + i) = value;
 }
 
 void copyBytesToRuntime(WirRuntimeContext* context, long destination, const byte[] bytes, WirRuntimeResult* result)
@@ -4276,7 +4258,7 @@ void copyBytesToRuntime(WirRuntimeContext* context, long destination, const byte
 		return;
 	}
 	for (nuint i = 0; i < bytes.length; i++)
-		context.memory[(nuint)destinationOffset + i] = bytes[i];
+		*(byte*)(nuint)(destinationOffset + i) = bytes[i];
 }
 
 void pushRuntimeFrame(WirRuntimeModule* module, WirFunctionId function)
@@ -4583,14 +4565,7 @@ internal byte readRuntimeInspectionHostByte(WirRuntimeModule* module, long addre
 {
 	if (module == null || address == 0)
 		return 0;
-	uint objectIndex = runtimeObjectIndex(address);
-	ulong offset = runtimeObjectOffset(address);
-	if (objectIndex >= module.context.objectCount)
-		return 0;
-	WirRuntimeObject object = module.context.objects[objectIndex];
-	if (offset >= object.size)
-		return 0;
-	return module.context.memory[(nuint)object.offset + (nuint)offset];
+	return *(byte*)(nuint)address;
 }
 
 bool findRuntimeFunction(WirImageView image, WirFunctionId id, out WirRuntimeFunction function)
