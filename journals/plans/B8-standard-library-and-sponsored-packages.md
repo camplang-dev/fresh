@@ -445,14 +445,78 @@ Completion criteria:
 
 - [ ] On each of the three hosts beta passes the complete library suite with
   the bootstrap's totals for that host and no unexplained difference, apart
-  from the tests deferred to B8N.9.
-- [ ] Each host selects and runs only its own alternatives from target-selected
+  from the tests deferred to B8N.9. (macOS and Linux: 26 of 26. Windows: 25
+  of 26; the 26th is queued as Q-36, see the outcome. Not checked until Q-36
+  is ruled.)
+- [x] Each host selects and runs only its own alternatives from target-selected
   builds. (Byte-identical portable library WIR across hosts is B9.1a, owner
   decision 2026-11-15.)
-- [ ] On each host, library build, run, and test succeed in an environment with
+- [x] On each host, library build, run, and test succeed in an environment with
   no C compiler available.
-- [ ] Runner parity fixtures pass on all three hosts.
-- [ ] A commit with trailer `Beta-Stage: B8.9` is reachable from `HEAD`.
+- [ ] Runner parity fixtures pass on all three hosts. (macOS 38 of 38, Linux
+  38 of 38, Windows 37 of 38; the Windows difference is queued as Q-37. Not
+  checked until Q-37 is ruled.)
+- [x] A commit with trailer `Beta-Stage: B8.9` is reachable from `HEAD`.
+
+Outcome (bootstrap `3e00e7d6` on all three hosts; beta Release built from
+`126f62c5`/`05baab90`, which differ only in a parity script; runner
+`beta/tmp/BETA-019/b89/b89-run.sh`, results under `tmp/BETA-019/b89/`):
+
+- Library suite. The bootstrap runs 32 tests on each host and passes 32. Leaving
+  out the two approved layout exclusions (`ioNativeLayoutMatchesSystemHeaders`,
+  `timeNativeLayoutMatchesSystemHeaders`) and the four tests deferred to B8N.9
+  (`environmentFilesystemAndFileHandleRoundTrips`, `fileOpenReportsNotFound`,
+  `directoryIterationAndNoFollowProbes`, `sleepAsyncTimersAndCancellationSmoke`)
+  leaves 26 comparable tests, each named and run with its own `--filter`.
+  macOS (Release `clang-macos-x64_RELEASE`): beta 26 of 26, none skipped.
+  Linux (WSL Ubuntu 24.04, glibc, `gcc-linux-x64_RELEASE`): 26 of 26.
+  Windows (MSVC `msvc-windows-x64_RELEASE`): 25 of 26. The one failure,
+  `endpointBindingDoesNotAllocateAndFilesStayOpenForTheirOwner`, is a beta
+  defect on the Windows host only: `File.getPosition` calls `SetFilePointerEx`
+  with a `LARGE_INTEGER` by value, which the provisional FFI bridge does not
+  marshal (B8N.4), so it returns a garbage position without an error (Q-36;
+  the probe is `tmp/BETA-019/b89/wprobe/`). That test needs `tmp/` in the
+  working directory, which a deferred io test creates in the bootstrap's
+  order; the runner creates it.
+- The four deferred tests fail or crash under beta on every host. Alone, on
+  macOS and Linux they trap or fail; on Windows two crash `campc test` with a
+  segmentation fault (a native pointer result at or above 2^32 is dereferenced,
+  the Q-20 asymmetry) and two fail. This is why the runner never runs them in
+  the same process as the comparable tests.
+- Target selection. A library program that reports the platform-selected
+  `Path` separators prints `SELECTED posix alternative` on macOS and Linux and
+  `SELECTED windows alternative` on Windows. The 26 comparable tests, which
+  call the host's native alternatives (`kernel32` on Windows, libc on Linux and
+  macOS), and the camp-cli provider-selection and `cliRealStandardLibraryHelloWorld`
+  tests pass on each host. The other hosts' native symbols (`kernel32`
+  names on POSIX, libc names on Windows) do not exist on a host, so a
+  wrongly selected alternative would fail at its first native call.
+- No C compiler. macOS: a sandbox profile denies every process execution
+  except `campc` (control refused); Linux: `ulimit -u 1` so a fork is refused
+  (control refused); Windows: a job object that allows two processes (control
+  refused with WinError 1816). In each, the 26 comparable library tests, the
+  Hello World `run` (`HELLO WORLD`) and a `build` give the unrestricted
+  results.
+- Runner parity (`tools/run-test-parity.sh`, Release): macOS 38 of 38, Linux
+  38 of 38, Windows 37 of 38. The Windows mismatch is `factory-storage [-]`:
+  the bootstrap writes the non-ASCII child name in the OEM code page on
+  redirected stdout and escapes it in JSON, while beta writes UTF-8 (Q-37).
+  CLI parity (all groups): Linux 538 of 538, Windows 537 of 538 (golden 01-1-31
+  in Release, the known Windows stack overflow, tix 3ea6), macOS passes; a parity
+  script defect found on every host is fixed in `05baab90` (tix f5e0).
+- Complete maintained beta suite on Windows and Linux. Linux: all modules
+  pass (camp-cli 67, camp-service 77 in slices) except the known `wstn-c99`
+  `wirC99ExecutesParenthesizedFunctionPointerFieldCall` (dc97): 856 passed,
+  1 failed, plus the 37 golden groups 1000 passed, 41 skipped, 0 failed. Windows: the
+  same modules pass (camp-service 76 there), except dc97; `wstn-target` passes
+  21 of 21 once its extension fixtures are built; `camp-wir` passes 21 of 21
+  without `wirRegisterSpill`; the golden groups pass 899, skip 38, and
+  groups 01 and 21 do not run. The Windows exceptions (`wirRegisterSpill`,
+  groups 01 and 21 in Debug, golden 01-1-31 in Release) are the 1 MB stack
+  overflows documented in `journals/COMPILER_SCALE_AND_INCREMENTAL_FINDINGS.md`
+  and tracked as tix 3ea6. `camp-cli` and `camp-service` run in slices because
+  the bootstrap harness kills a module run after 300 s. `tools/validate.sh`
+  passes on Linux and (under Git bash) on Windows. Details: Q-38.
 
 ## Deferred to B8N.9
 

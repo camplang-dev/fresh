@@ -38,6 +38,15 @@ bootstrap-only. Until stage B8N, four tests fail under beta and are not counted
 `directoryIterationAndNoFollowProbes`, `sleepAsyncTimersAndCancellationSmoke`).
 The run needs no C compiler and no C99 frontend.
 
+Two notes for running a subset. A deferred test that crashes (on Windows two of
+them crash the whole `campc test` process) must not share a run with other
+tests, so run the comparable tests by explicit `--filter` and each deferred test
+alone. And `endpointBindingDoesNotAllocateAndFilesStayOpenForTheirOwner`
+writes `tmp/camp-stdlib-stream-endpoints.bin` relative to the working directory
+and expects an earlier test to have created `tmp/`, so create that directory
+before running it alone. On Windows it fails under beta because `getPosition`
+passes a struct by value to `SetFilePointerEx` (queue entry Q-36, B8N.4).
+
 ## Synchronization
 
 Synchronized files are not edited by hand. `tools/sync-std-lib.sh` (or
