@@ -376,10 +376,10 @@ Tests:
 
 Completion criteria:
 
-- [ ] The complete golden suite passes with frame storage released on
+- [x] The complete golden suite passes with frame storage released on
   return, and no expected output changed.
-- [ ] `directoryIterationAndNoFollowProbes` passes under beta.
-- [ ] A commit with trailer `Beta-Stage: B8N.8c` is reachable from `HEAD`.
+- [x] `directoryIterationAndNoFollowProbes` passes under beta.
+- [x] A commit with trailer `Beta-Stage: B8N.8c` is reachable from `HEAD`.
 
 ## B8N.8d — Frame storage is released on return
 
