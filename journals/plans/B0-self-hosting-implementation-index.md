@@ -319,7 +319,7 @@ interpreter lock for native threads.
 | [ ] | B8N.5 | Generate callback trampolines and unify function addresses | 5 | 9 | 5 | 9 |
 | [ ] | B8N.6 | Run native threads under one interpreter lock | 5 | 8 | 6 | 8 |
 | [ ] | B8N.7 | Inspect, evaluate, and log over host memory | 3 | 6 | 5 | 7 |
-| [ ] | B8N.8 | Interpret only the host target | 2 | 4 | 5 | 6 |
+| [x] | B8N.8 | Interpret only the host target | 2 | 4 | 5 | 6 |
 | [ ] | B8N.9 | Qualify on three hosts, close B8's deferred items and the gate | 2 | 7 | 10 | 9 |
 
 - [ ] **B8N segment gate complete**
