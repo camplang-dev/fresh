@@ -188,9 +188,9 @@ Tests:
 
 Completion criteria:
 
-- [ ] Every memory operation acts on host memory directly, with no address
+- [x] Every memory operation acts on host memory directly, with no address
   check native code would not make.
-- [ ] A commit with trailer `Beta-Stage: B8N.3` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8N.3` is reachable from `HEAD`.
 
 ## B8N.4 — Native calls of any signature
 
