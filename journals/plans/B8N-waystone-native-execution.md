@@ -288,9 +288,9 @@ Tests:
 
 Completion criteria:
 
-- [ ] The runtime interprets only the host target, and target descriptors
+- [x] The runtime interprets only the host target, and target descriptors
   used outside interpretation still work.
-- [ ] A commit with trailer `Beta-Stage: B8N.8` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8N.8` is reachable from `HEAD`.
 
 ## B8N.9 — Qualification, B8's deferred items, and segment gate
 
