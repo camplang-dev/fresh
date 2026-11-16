@@ -61,10 +61,12 @@ check_golden() {
 	if [ "${root%.campbuild}" = "$root" ]; then
 		# A standalone source runs as a one-source executable project; a build file names sources relatively.
 		project="$work/standalone.campbuild"
-		cp "$root" "$work/golden.camp"
+		# The source keeps its own file name: goldens such as 05-2-01 compare the captured `caller(sourcefile)` with it.
+		source_name="$(basename "$root")"
+		cp "$root" "$work/$source_name"
 		# The harness builds every golden with these flags (testsuiteGlobalFlags), so availability goldens need none of their own.
 		# Goldens test the language without the standard library, so they opt out of the CLI's implicit `std` reference.
-		printf -- '--artifact exec\n--name golden\n--nostdlib\n-d TEST_TRUE=true\n-d TEST_TRUE_2=true\n-d TEST_FALSE=false\n-d TEST_FALSE_2=false\ngolden.camp\n' > "$project"
+		printf -- '--artifact exec\n--name golden\n--nostdlib\n-d TEST_TRUE=true\n-d TEST_TRUE_2=true\n-d TEST_FALSE=false\n-d TEST_FALSE_2=false\n%s\n' "$source_name" > "$project"
 	else
 		# A project golden runs from a copy of its group folder whose build files opt out of the implicit `std` reference.
 		local group_dir group_name
