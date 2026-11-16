@@ -255,8 +255,8 @@ Completion criteria:
 Work:
 
 - Per-thread execution state and the global interpreter lock (decision 11).
-  The debugger's existing multi-thread inspection shows a native thread like
-  any other.
+  Debugging a native thread is deferred: the debugger lists and stops only
+  the thread that started the run.
 - Read the library's POSIX and Windows timer paths first:
   `std_timing.camp`'s POSIX path runs the whole timer loop as an interpreted
   thread start routine.

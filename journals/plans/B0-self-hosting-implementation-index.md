@@ -313,12 +313,12 @@ interpreter lock for native threads.
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
 | [x] | B8N.1 | Amend plan 2, the runtime docs, and the spec; inventory the runtime | 2 | 6 | 8 | 9 |
-| [ ] | B8N.2 | Back interpreter storage with host memory | 6 | 8 | 5 | 10 |
-| [ ] | B8N.3 | Access host memory directly | 4 | 6 | 4 | 9 |
-| [ ] | B8N.4 | Generate native call stubs for any supported signature | 6 | 9 | 5 | 9 |
-| [ ] | B8N.5 | Generate callback trampolines and unify function addresses | 5 | 9 | 5 | 9 |
-| [ ] | B8N.6 | Run native threads under one interpreter lock | 5 | 8 | 6 | 8 |
-| [ ] | B8N.7 | Inspect, evaluate, and log over host memory | 3 | 6 | 5 | 7 |
+| [x] | B8N.2 | Back interpreter storage with host memory | 6 | 8 | 5 | 10 |
+| [x] | B8N.3 | Access host memory directly | 4 | 6 | 4 | 9 |
+| [x] | B8N.4 | Generate native call stubs for any supported signature | 6 | 9 | 5 | 9 |
+| [x] | B8N.5 | Generate callback trampolines and unify function addresses | 5 | 9 | 5 | 9 |
+| [x] | B8N.6 | Run native threads under one interpreter lock | 5 | 8 | 6 | 8 |
+| [x] | B8N.7 | Inspect, evaluate, and log over host memory | 3 | 6 | 5 | 7 |
 | [x] | B8N.8 | Interpret only the host target | 2 | 4 | 5 | 6 |
 | [ ] | B8N.8a | Allocate `new` and `delete` from the heap in lowering | 5 | 7 | 6 | 10 |
 | [ ] | B8N.8b | Emit string literals as static data | 3 | 5 | 7 | 8 |
