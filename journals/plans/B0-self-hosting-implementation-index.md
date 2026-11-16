@@ -312,7 +312,7 @@ interpreter lock for native threads.
 
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
-| [ ] | B8N.1 | Amend plan 2, the runtime docs, and the spec; inventory the runtime | 2 | 6 | 8 | 9 |
+| [x] | B8N.1 | Amend plan 2, the runtime docs, and the spec; inventory the runtime | 2 | 6 | 8 | 9 |
 | [ ] | B8N.2 | Back interpreter storage with host memory | 6 | 8 | 5 | 10 |
 | [ ] | B8N.3 | Access host memory directly | 4 | 6 | 4 | 9 |
 | [ ] | B8N.4 | Generate native call stubs for any supported signature | 6 | 9 | 5 | 9 |
