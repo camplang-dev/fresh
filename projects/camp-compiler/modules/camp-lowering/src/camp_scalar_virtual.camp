@@ -264,10 +264,13 @@ internal bool scalarBuildVirtualDispatchTableCore(ScalarLoweringState* shared,
 	SemanticSignatureId failedBody, LoweringBlockId block, LoweringOriginId origin,
 	SemanticTypeId storageType, LoweringValueId allocation)
 {
+	scalarPrepareAggregateLayouts(shared, storageType);
+	if (shared.failed || !scalarInstallInterfaceCarriers(shared, failedBody, block, origin,
+		storageType, allocation))
+		return false;
 	uint slotCount = scalarVirtualSlotCount(shared, storageType);
 	if (slotCount == 0)
 		return true;
-	scalarPrepareAggregateLayouts(shared, storageType);
 	LoweringFieldId vtableField = scalarVtableField(shared, storageType);
 	LoweringGlobalId global = scalarVtableGlobal(shared, storageType, failedBody);
 	if ((uint)vtableField == 0 || (uint)global == 0 || shared.failed)
@@ -723,4 +726,143 @@ internal LoweringOperandId scalarAddressOperand(ScalarBodyState* state,
 	}
 	LoweringValueId lowered = scalarLowerValue(state, source, block);
 	return state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)lowered);
+}
+
+/// Fills the interface carriers a freshly allocated object of [storageType] holds: for each interface
+/// accessor of the class and of its bases, the object's own address as the receiver word and the
+/// function every slot names. The pointer the accessor returns is the address of that carrier, so it
+/// stays valid as long as the object.
+bool scalarInstallInterfaceCarriers(ScalarLoweringState* shared,
+	SemanticSignatureId failedBody, LoweringBlockId block, LoweringOriginId origin,
+	SemanticTypeId storageType, LoweringValueId allocation)
+{
+	SemanticTypeId declaring = storageType;
+	for (uint depth = 0; depth < 32 && !declaring.isNone(); depth++)
+	{
+		SemanticTypeId declaredType = scalarAggregateStorageType(shared, declaring);
+		if (shared.types.getType(declaredType).getKind() != SemanticTypeKind.CLASS)
+			return true;
+		for (uint fieldIndex = 0; fieldIndex < shared.types.getFieldCount(); fieldIndex++)
+		{
+			SemanticFieldDescriptor field = shared.types.getField(fieldIndex);
+			if (field.getOwner() != declaredType || field.isStaticMember()
+				|| (uint)field.getSymbol() == 0 || !scalarIsInterfaceCarrierFieldName(field.name()))
+				continue;
+			SemanticSignatureId accessor = shared.signatures.findBySymbol(field.getSymbol());
+			if (accessor.isNone())
+				continue;
+			if (!scalarInstallInterfaceCarrier(shared, failedBody, block, origin, storageType,
+				declaring, accessor, field.getSymbol(), allocation))
+				return false;
+		}
+		if (!semanticClassInheritsBaseFields(shared.types, declaredType))
+			return true;
+		declaring = shared.types.getBaseClass(declaredType);
+	}
+	return true;
+}
+
+bool scalarInstallInterfaceCarrier(ScalarLoweringState* shared, SemanticSignatureId failedBody,
+	LoweringBlockId block, LoweringOriginId origin, SemanticTypeId storageType,
+	SemanticTypeId declaring, SemanticSignatureId accessor, SymbolId fieldSymbol,
+	LoweringValueId allocation)
+{
+	SemanticTypeId pointerType = shared.signatures.getSignature(accessor).getResultType();
+	SemanticTypeDescriptor pointerDescriptor = shared.types.getType(pointerType);
+	SemanticTypeId interfaceType = pointerDescriptor.getKind() == SemanticTypeKind.POINTER
+		? pointerDescriptor.relatedType : (SemanticTypeId)0;
+	if (interfaceType.isNone() || shared.types.interfaceDefinition(interfaceType).isNone()
+		|| !scalarPrepareInterfaceCarrier(shared, interfaceType))
+	{
+		scalarFail(shared, UNSUPPORTED_OPERATION, failedBody);
+		return false;
+	}
+	LoweringAggregateId aggregate = scalarInterfaceCarrierAggregate(shared, interfaceType);
+	LoweringFieldId objectCarrier = scalarFieldForOwner(shared, fieldSymbol, storageType);
+	if ((uint)aggregate == 0 || (uint)objectCarrier == 0)
+	{
+		scalarFail(shared, INVALID_REFERENCE, failedBody);
+		return false;
+	}
+	LoweringAggregateDescriptor carrierShape = shared.builder.getAggregate((uint)aggregate - 1);
+	LoweringOperandId carrierOperand = shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)allocation);
+	shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)objectCarrier);
+	LoweringValueId carrier = scalarAppendWrapperValue(shared, failedBody, block, origin,
+		LoweringOpcode.ADDRESS_OF, LoweringOperationKind.NONE, pointerType,
+		LoweringValueCategory.INTERFACE, carrierOperand, 2);
+	if ((uint)carrier == 0)
+		return false;
+	LoweringOperandId dataStore = shared.builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)carrier);
+	shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)allocation);
+	shared.builder.appendOperand(LoweringOperandKind.FIELD, carrierShape.getFirstField());
+	if (!scalarAppendWrapperVoid(shared, failedBody, block, origin, LoweringOpcode.FIELD_STORE,
+		dataStore, 3))
+		return false;
+	SymbolId thunk = scalarExpansionHelperSymbol(shared, shared.signatures.getSignature(accessor)
+		.getOwner(), AbiHelperKind.INTERFACE_THUNK);
+	LoweringOriginId implementationOrigin = (uint)thunk == 0 ? origin
+		: shared.builder.appendOrigin(origin, thunk, (SyntaxId)(uint)failedBody,
+			scalarSignatureLocation(shared.signatures, failedBody));
+	uint slotCount = scalarInterfaceSlotCount(shared, interfaceType);
+	for (uint slot = 0; slot < slotCount; slot++)
+	{
+		SymbolId requirement = scalarInterfaceMethodAt(shared, interfaceType, slot);
+		SymbolId implementation = scalarConcreteMethod(shared, declaring, requirement,
+			interfaceType);
+		LoweringValueId function = (LoweringValueId)0;
+		if ((uint)implementation == 0 && scalarOptionalSlot(shared, requirement))
+		{
+			// An optional slot the type omits stays empty.
+			function = scalarAppendWrapperValue(shared, failedBody, block, implementationOrigin,
+				LoweringOpcode.CONSTANT, LoweringOperationKind.NONE, pointerType,
+				LoweringValueCategory.DEFAULT_VALUE, (LoweringOperandId)0, 0);
+			if ((uint)function == 0)
+				return false;
+		}
+		else
+		{
+			if ((uint)implementation == 0)
+			{
+				scalarFail(shared, UNSUPPORTED_OPERATION, failedBody,
+					scalarSignatureLocation(shared.signatures, failedBody));
+				return false;
+			}
+			if (loweringIdSetAdd(&shared.interfaceDependencies, (uint)shared.signatures
+				.findBySymbol(implementation)) == LoweringIdSetResult.FAILED)
+			{
+				scalarFail(shared, CAPACITY_EXCEEDED, failedBody);
+				return false;
+			}
+			LoweringOperandId functionOperand = shared.builder.appendOperand(
+				LoweringOperandKind.SYMBOL, (uint)scalarStubSymbol(shared, implementation));
+			function = scalarAppendWrapperValue(shared, failedBody, block, implementationOrigin,
+				LoweringOpcode.FUNCTION_ADDRESS, LoweringOperationKind.NONE, pointerType,
+				LoweringValueCategory.ADDRESS, functionOperand, 1);
+			if ((uint)function == 0)
+				return false;
+		}
+		LoweringOperandId slotStore = shared.builder.appendOperand(LoweringOperandKind.VALUE,
+			(uint)carrier);
+		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)function);
+		shared.builder.appendOperand(LoweringOperandKind.FIELD,
+			carrierShape.getFirstField() + 1 + slot);
+		if (!scalarAppendWrapperVoid(shared, failedBody, block, implementationOrigin,
+			LoweringOpcode.FIELD_STORE, slotStore, 3))
+			return false;
+	}
+	return true;
+}
+
+/// Reports whether [name] is the name expansion gives the interface carrier field of a class.
+bool scalarIsInterfaceCarrierFieldName(const char[] name)
+{
+	const char[] prefix = "_iface_";
+	if (name.length <= prefix.length)
+		return false;
+	for (uint index = 0; index < prefix.length; index++)
+		if (name[index] != prefix[index])
+			return false;
+	return true;
 }
