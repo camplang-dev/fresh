@@ -169,10 +169,10 @@ Tests:
 
 Completion criteria:
 
-- [ ] Every interpreted allocation, frame, global, and constant has a host
+- [x] Every interpreted allocation, frame, global, and constant has a host
   address, and no arena or object table remains.
-- [ ] An explicit trap is still reported as a trap result.
-- [ ] A commit with trailer `Beta-Stage: B8N.2` is reachable from `HEAD`.
+- [x] An explicit trap is still reported as a trap result.
+- [x] A commit with trailer `Beta-Stage: B8N.2` is reachable from `HEAD`.
 
 ## B8N.3 — Memory access
 
