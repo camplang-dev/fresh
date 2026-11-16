@@ -89,5 +89,7 @@ entry points where the boundary is platform-sensitive:
   the `@test` runner for the same reason as `run-cli-parity.sh`: it compares two real executables' streams and
   exit statuses. Owner: compiler maintainers; revisit with `run-cli-parity.sh`. Intended differences are listed in
   the camp-cli README ("Test command parity"). `CAMPC` overrides beta's executable; `FIXTURES` selects fixtures.
+  A fixture's `windows-pending.txt` lists whole `cases.txt` lines left out of the Windows run until a bootstrap fix is
+  in a Release (reported as pending; `PARITY_INCLUDE_PENDING=1` runs them); `factory-storage` waits on BUG-587.
   A fixture with `rejection.txt` instead verifies that both compilers exit 1, write no test output, and name
   that rejected construct in stderr. Compiler diagnostic wording and generated-wrapper locations differ.

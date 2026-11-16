@@ -37,5 +37,9 @@
 
 | B8.7 | `08595664`, `98e292f1`; follow-up `1b6cff7c`, `0b690ae8`, `e0bd7de7`, `704bcea6` | Factory-child execution, filtering and reports, test manifest/results; self-reporting factory wrapper in lowering, `--sourcefile-paths`/`--sourcefile-root`, `out` rejection and growing name/call storage; no pending bootstrap fixes | macOS: camp-cli 67, camp-service 77 pass; test parity 38/38 with Debug and with Release `clang-macos-x64_RELEASE/campc` built 2026-11-15 18:06, on bootstrap `3e00e7d6`; two arena-bound filter cases deferred to B8N.9 (tix f2f6) |
 
+| B8.8 | `2d7fc316` | The complete synchronized library suite passes through beta `campc test` on the implementation host, with the two approved layout exclusions and the four B8N.9 deferrals named separately; no C compiler or C99 frontend is invoked | macOS: bootstrap 32 of 32, beta 26 of 26 comparable tests, no-C sandbox run identical, `sync-std-lib.sh --check` and `--verify` pass, on bootstrap `3e00e7d6` |
+
+| B8.9 | `e130b064`; follow-up `126f62c5`, `05baab90` | Library and runner qualified on Windows, Linux (glibc) and macOS: target-selected alternatives per host, no-C environments with controls, runner parity; `endpointBindingDoesNotAllocateAndFilesStayOpenForTheirOwner` on Windows is deferred to B8N.9 (B8N.4 by-value structure argument); pending bootstrap fix BUG-587 (OEM code page output) and library fix BUG-586 (`tmp/` dependency) | bootstrap `3e00e7d6` on all three: library 26/26 (macOS, Linux) and 25/26 plus the deferral (Windows), runner parity 38/38, 38/38 and 37/37 with one case pending, Hello World and no-C on each, CLI parity 538/538 on Linux, complete maintained suites on Windows and Linux with known dc97 and the Windows 1 MB stack failures (tix 3ea6) |
+
 Canonical plan checkboxes and commits carrying `Beta-Stage` trailers remain the
 authoritative stage-completion record.

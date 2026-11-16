@@ -8,6 +8,10 @@
 #   CAMPC                 beta's executable (default: the Release build under projects/camp-compiler/bin/)
 #   CAMP_BOOTSTRAP_TOOL   the bootstrap `campc` (required)
 #   FIXTURES              space-separated fixture names (default: every fixture)
+#   PARITY_INCLUDE_PENDING  set to 1 to run the cases listed in a fixture's `windows-pending.txt` on Windows too
+#
+# A fixture may hold `windows-pending.txt`, whole case lines from `cases.txt`, that are left out of the run on Windows
+# until the bootstrap fix named in the file's `#` comment is in a Release. They are counted as pending, not as passed.
 #
 # The intended differences are listed in projects/camp-compiler/modules/camp-cli/README.md ("Test command parity").
 # Exit status: 0 when every run matches, 1 on any mismatch, 2 on misuse.
@@ -38,6 +42,8 @@ trap 'rm -rf "$work"' EXIT
 
 passed=0
 failed=0
+pending=0
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows_host=1 ;; *) windows_host=0 ;; esac
 
 # run_one <label> <tool> <fixture> <arguments...>: runs one case in a fresh copy of the fixture; the output lands in $work/<label>.
 run_one() {
@@ -71,9 +77,10 @@ def scrub(value):
         return [scrub(v) for v in value]
     return value
 for path in sorted(glob.glob(os.path.join(root, "out", "*.json"))):
-    with open(path) as handle:
+    # Result files are UTF-8 (or ASCII with escapes); Python's default would be the Windows locale code page.
+    with open(path, encoding="utf-8") as handle:
         data = scrub(json.load(handle))
-    with open(path + ".norm", "w") as handle:
+    with open(path + ".norm", "w", encoding="utf-8") as handle:
         json.dump(data, handle, indent=1, sort_keys=True)
 EOF
 }
@@ -84,6 +91,12 @@ for fixture in $selected; do
 	while IFS= read -r line || [ -n "$line" ]; do
 		case "$line" in ''|'#'*) continue ;; esac
 		number=$((number + 1))
+		if [ "$windows_host" = 1 ] && [ "${PARITY_INCLUDE_PENDING:-0}" != 1 ] && [ -f "$fixtures_root/$fixture/windows-pending.txt" ] && \
+			grep -v '^#' "$fixtures_root/$fixture/windows-pending.txt" | grep -qxF -- "$line"; then
+			echo "PENDING $fixture [$line] (windows-pending.txt)"
+			pending=$((pending + 1))
+			continue
+		fi
 		args=()
 		if [ "$line" != "-" ]; then
 			# shellcheck disable=SC2206
@@ -131,5 +144,5 @@ for fixture in $selected; do
 	done <"$fixtures_root/$fixture/cases.txt"
 done
 
-echo "{\"result\":\"$([ "$failed" = 0 ] && echo passed || echo failed)\",\"role\":\"test-parity\",\"passed\":$passed,\"failed\":$failed}"
+echo "{\"result\":\"$([ "$failed" = 0 ] && echo passed || echo failed)\",\"role\":\"test-parity\",\"passed\":$passed,\"failed\":$failed,\"pending\":$pending}"
 [ "$failed" = 0 ]

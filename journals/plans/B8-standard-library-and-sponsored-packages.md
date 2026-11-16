@@ -443,19 +443,18 @@ Tests:
 
 Completion criteria:
 
-- [ ] On each of the three hosts beta passes the complete library suite with
+- [x] On each of the three hosts beta passes the complete library suite with
   the bootstrap's totals for that host and no unexplained difference, apart
-  from the tests deferred to B8N.9. (macOS and Linux: 26 of 26. Windows: 25
-  of 26; the 26th is queued as Q-36, see the outcome. Not checked until Q-36
-  is ruled.)
+  from the tests deferred to B8N.9. (macOS and Linux: 26 of 26. Windows: 25 of
+  26, with `endpointBindingDoesNotAllocateAndFilesStayOpenForTheirOwner` named
+  as deferred to B8N.9 on Windows only, steering-21.)
 - [x] Each host selects and runs only its own alternatives from target-selected
   builds. (Byte-identical portable library WIR across hosts is B9.1a, owner
   decision 2026-11-15.)
 - [x] On each host, library build, run, and test succeed in an environment with
   no C compiler available.
-- [ ] Runner parity fixtures pass on all three hosts. (macOS 38 of 38, Linux
-  38 of 38, Windows 37 of 38; the Windows difference is queued as Q-37. Not
-  checked until Q-37 is ruled.)
+- [x] Runner parity fixtures pass on all three hosts. (macOS 38 of 38, Linux
+  38 of 38, Windows 37 of 37 with one case pending BUG-587, steering-21.)
 - [x] A commit with trailer `Beta-Stage: B8.9` is reachable from `HEAD`.
 
 Outcome (bootstrap `3e00e7d6` on all three hosts; beta Release built from
@@ -474,10 +473,9 @@ Outcome (bootstrap `3e00e7d6` on all three hosts; beta Release built from
   `endpointBindingDoesNotAllocateAndFilesStayOpenForTheirOwner`, is a beta
   defect on the Windows host only: `File.getPosition` calls `SetFilePointerEx`
   with a `LARGE_INTEGER` by value, which the provisional FFI bridge does not
-  marshal (B8N.4), so it returns a garbage position without an error (Q-36;
-  the probe is `tmp/BETA-019/b89/wprobe/`). That test needs `tmp/` in the
-  working directory, which a deferred io test creates in the bootstrap's
-  order; the runner creates it.
+  marshal (B8N.4), so it returns a garbage position without an error (Q-36,
+  answered in steering-21: deferred to B8N.9 on Windows only; the probe is
+  `tmp/BETA-019/b89/wprobe/`).
 - The four deferred tests fail or crash under beta on every host. Alone, on
   macOS and Linux they trap or fail; on Windows two crash `campc test` with a
   segmentation fault (a native pointer result at or above 2^32 is dereferenced,
@@ -498,9 +496,13 @@ Outcome (bootstrap `3e00e7d6` on all three hosts; beta Release built from
   Hello World `run` (`HELLO WORLD`) and a `build` give the unrestricted
   results.
 - Runner parity (`tools/run-test-parity.sh`, Release): macOS 38 of 38, Linux
-  38 of 38, Windows 37 of 38. The Windows mismatch is `factory-storage [-]`:
-  the bootstrap writes the non-ASCII child name in the OEM code page on
-  redirected stdout and escapes it in JSON, while beta writes UTF-8 (Q-37).
+  38 of 38, Windows 37 of 37 with one case pending. The pending case is
+  `factory-storage [-]`, listed in the fixture's `windows-pending.txt`: the
+  bootstrap writes the non-ASCII child name in the OEM code page on redirected
+  stdout (BUG-587), while beta and Camp's `Console` write UTF-8 (Q-37, ruled
+  in steering-21). The script now reads and writes result JSON as UTF-8 and
+  compares the decoded values; the earlier Windows JSON difference came from
+  Python reading beta's UTF-8 with the locale code page, not from the files.
   CLI parity (all groups): Linux 538 of 538, Windows 537 of 538 (golden 01-1-31
   in Release, the known Windows stack overflow, tix 3ea6), macOS passes; a parity
   script defect found on every host is fixed in `05baab90` (tix f5e0).
@@ -517,6 +519,17 @@ Outcome (bootstrap `3e00e7d6` on all three hosts; beta Release built from
   and tracked as tix 3ea6. `camp-cli` and `camp-service` run in slices because
   the bootstrap harness kills a module run after 300 s. `tools/validate.sh`
   passes on Linux and (under Git bash) on Windows. Details: Q-38.
+- Pending bootstrap fixes (BUG-587): the bootstrap writes its own text output,
+  and the program output it relays, through the OEM code page on Windows. The
+  interim rule is UTF-8 everywhere, which beta already does; the long-term rule
+  (wide characters to a real console, UTF-8 when redirected) is later work for
+  `campc` and the library's `Console`. The `factory-storage [-]` case returns to
+  the Windows run, without a stage trailer, when a Release has the fix.
+- Pending library fix (BUG-586): the library's
+  `endpointBindingDoesNotAllocateAndFilesStayOpenForTheirOwner` writes into
+  `tmp/` without creating it, so it fails alone under `--filter` on a fresh
+  copy. The runner (`b89-run.sh`, stage `lib`) creates `projects/std-lib/tmp`
+  until the fix reaches beta through synchronization.
 
 ## Deferred to B8N.9
 
@@ -537,6 +550,9 @@ closes each one here, with its evidence.
   4 MiB interpreter arena because frame-local objects are never reclaimed when
   a frame returns (tix f2f6, B8N.2). The bootstrap passes all 819 children of
   the fixture; the two cases return to `cases.txt` at B8N.9.
+- [ ] `endpointBindingDoesNotAllocateAndFilesStayOpenForTheirOwner` passes
+  under beta on Windows. `File.getPosition` passes a structure by value to
+  `SetFilePointerEx` (B8N.4). It passes on Linux and macOS.
 - [ ] The library's native error translation is qualified on the three hosts
   (the B8.9 work item).
 
