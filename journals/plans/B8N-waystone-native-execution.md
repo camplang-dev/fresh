@@ -351,8 +351,8 @@ Tests:
 
 Completion criteria:
 
-- [ ] No string literal emits `ALLOCA`.
-- [ ] A commit with trailer `Beta-Stage: B8N.8b` is reachable from `HEAD`.
+- [x] No string literal emits `ALLOCA`.
+- [x] A commit with trailer `Beta-Stage: B8N.8b` is reachable from `HEAD`.
 
 ## B8N.8c — No escaped value points into a frame
 
