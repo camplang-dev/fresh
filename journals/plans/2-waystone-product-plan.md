@@ -55,7 +55,7 @@ The starting point is not a greenfield IR:
   representation of all standard WIR or metadata tables.
 - The persistent `WirRuntimeModule` direction already owns bound metadata,
   object/global state, cached execution tables, debug stop state, inspection
-  state, checked-runtime flags, and profiling counters. It is the foundation to
+  state, and profiling counters. It is the foundation to
   extend rather than replace with one-shot runtime helpers.
 - Current AOT is a prototype. Target packages, direct native object production,
   and product-quality cross-platform publication remain incomplete.
@@ -77,8 +77,8 @@ Waystone is an independent Camp project with these product surfaces:
 - a language-neutral metadata-table facility and generic inspection/export;
 - portable startup predicates, conditional entities, target reachability, and
   target materialization;
-- a persistent interpreter/runtime with normal and checked/debug modes,
-  cooperative execution, inspection, stable function slots, and source-neutral
+- a persistent interpreter/runtime that executes WIR on host memory, with
+  debug support, cooperative execution, inspection, stable function slots, and source-neutral
   provenance;
 - a target catalog/plugin API covering layouts, address spaces, calls, native
   imports, native ABI, object format, toolchain, AOT, and packaging;
@@ -869,10 +869,24 @@ Completion criteria:
 
 ### 10.1 Persistent runtime
 
+The interpreter executes WIR as the host machine would (owner decision
+2026-11-15, segment B8N). A WIR object pointer is a host address, with no
+translation at the native boundary. Waystone has no heap-allocation
+instruction: heap memory comes from the program's own allocator, reached as
+an ordinary import that binds to the native function, or to an interpreter
+service where binding to the native function cannot work (`setjmp`, `longjmp`,
+and the `printf` family). The runtime places frames, `ALLOCA` areas, globals,
+and read-only data in host memory. Only the host target is interpreted;
+asking for another is a diagnostic. There is no checked mode and no
+allocation limit: out-of-bounds access, use after free, and null dereference
+behave as in native code, and a memory fault ends the process. An explicit
+trap instruction is still reported as a trap result. A producing compiler that
+wants checks emits them in its WIR.
+
 `WirRuntimeModule` (renamed only through an approved API change) is the normal
 runtime root. It owns/pins the verified materialized module, globals, rodata,
 objects, imports, stable function slots, immutable function versions, cached
-execution plans, checked-runtime state, profiling counters, and debugger state.
+execution plans, profiling counters, and debugger state.
 One-shot helpers remain conveniences implemented over it.
 
 Execution is cooperative. A session retains frames/register banks/objects/PC
@@ -885,15 +899,24 @@ after an uncooperative call returns.
 
 Logical native imports specify the function, calling convention, typed
 signature, and an optional interpreter-provider role. Target/runtime layers own
-loading, relocation, ABI classification, and thunk selection. An unqualified
+loading, relocation, ABI classification, and call-stub generation. An unqualified
 import binds only when exactly one active explicit shared-library provider
 exports its symbol; zero or multiple providers are deterministic diagnostics.
 The optional provider role disambiguates interpreter binding and has no native
 linker meaning. Callbacks/exports are modeled by WIR ABI bridge descriptors, not
 source-language naked helper functions.
 
-Generic interpreter artifacts may use a fixed prebuilt thunk catalog and cache
-validated library/symbol bindings for the runtime session. Packaged outputs use
+Generic interpreter artifacts generate call stubs at run time, one interface
+per calling convention (SysV x64 and Win64, with structures by value and no
+variadic calls; arm64 can be added behind the same interface), and cache
+validated library/symbol bindings for the runtime session. A WIR function value
+passed to native code is a native-callable address generated as a trampoline,
+one address per function, in writable-executable memory. Interpreted code may
+run on native threads it did not start under a global interpreter lock: each
+thread has its own execution state, one thread interprets at a time, the lock
+is released around every native call and at a fixed instruction interval, and
+a native thread entering through a trampoline acquires it. Parallel
+interpretation and full multithreading are deferred. Packaged outputs use
 artifact-specific generated assembly/object stubs. AOT lowers the same bridge
 descriptors directly; a dynamic shared-library input may produce a target-owned
 import artifact or loader bridge without requiring a separately supplied import
@@ -913,7 +936,7 @@ The statically linkable runtime exposes reviewed entry points for:
 - last-error/trap query and reset across native export boundaries;
 - native import resolver configuration appropriate to embedders;
 - runtime/debug session creation; and
-- physical frame/value/checked-state inspection needed by a source-language
+- physical frame/value inspection needed by a source-language
   debugger layer.
 
 Plain native ABI entry points do not require a caller to implement complex Camp
@@ -932,8 +955,10 @@ resume. The runtime exposes:
 
 - physical stack/function/version/PC and portable origin;
 - registers, locals, frame/local objects, globals, and address-space values;
-- bounds, initializedness, lifetime, pointer provenance, and trap facts;
-- paged children/raw byte reads under explicit policy;
+- pointer values as host addresses, and trap facts;
+- paged children/raw byte reads under explicit policy, performed only through
+  the operating system's safe-read call so that unreadable memory is reported
+  as unreadable and never crashes the session;
 - explicit unavailable reasons; and
 - stable function-slot replacement where old active frames retain old immutable
   versions.
@@ -942,8 +967,7 @@ Waystone remains language neutral. Logical source frames, source-variable names,
 high-level value reconstruction, expression binding, and display rules belong
 to producer metadata consumed above this layer.
 
-Checked interpretation improves diagnostics and simulation but is not a
-security sandbox. Direct imports can read files, write consoles, allocate, or
+The interpreter is not a security sandbox or a virtual machine. Direct imports can read files, write consoles, allocate, or
 call the OS with normal process authority. Untrusted execution requires an
 external process/OS boundary. Syscall interception, record/replay, virtual
 devices, and suspension inside arbitrary native calls are post-v1 designs.
@@ -1018,8 +1042,8 @@ only:
   mistake either for an unconditional register operand.
 - `wstn-wirs` owns canonical spelling, parser, assembler, disassembler, and
   round trips for all seven kinds plus malformed-input diagnostics.
-- `wstn-runtime` owns checked guest-pointer translation bounded by the
-  display policy, the `WirLogSink`/`WirRuntimeHost.logSink` field and its
+- `wstn-runtime` owns reading host memory for rendering, bounded by the
+  display policy and performed as native formatting code would, the `WirLogSink`/`WirRuntimeHost.logSink` field and its
   re-entrancy rule (wired into the runtime's existing execution-ownership/
   busy protection, not a parallel mechanism),
   `WirRuntimeOptions.logInputLimit` normalization, and the best-effort
@@ -1058,8 +1082,12 @@ Logging completion criteria:
   specification's boundary cases (bool zero/nonzero; signed/unsigned
   min/max; padded hex at every width; `UTF8_Z`/`UTF8_ARRAY`/`HEX_ARRAY` at
   their named boundary lengths; null/empty/`<NULL>`/`<NULL[length]>`/
-  `<NUL>`/ellipsis cases) and proves the complete best-effort failure matrix
-  traps nothing.
+  `<NUL>`/ellipsis cases) and proves that a missing sink, a refusing sink, a
+  truncated value, and a null or empty input trap nothing. The best-effort
+  matrix for an interpreter-detected inaccessible non-null range is
+  `NO_LONGER_RELEVANT`: the interpreter detects no such range (owner decision
+  2026-11-15, segment B8N), and reading memory a native formatter could not
+  read ends the process.
 - [ ] **LOG.5** The sink and normalized limit reach every execution path:
   direct run, `start`/any number of `resume` calls, budgeted stepping,
   every native-import/target-context combination including a null target
@@ -1083,23 +1111,30 @@ Completion criteria:
 - [ ] **RUN.1** Persistent runtime API runs repeated entries/sessions without
   reparsing/rebinding immutable module data and passes leak/lifetime stress.
 - [ ] **RUN.2** Cooperative event tests cover completion, yield, pause,
-  cancellation, checked trap, and pause pending across a controlled blocking
+  cancellation, explicit trap, and pause pending across a controlled blocking
   native call.
 - [ ] **RUN.3** Static runtime artifacts expose the reviewed versioned ABI and
   are consumed by both an executable stub and shared-library export stub.
 - [ ] **RUN.4** Import/callback/export bridge conformance covers every declared
-  supported scalar/pointer/floating/aggregate shape and rejects unsupported
-  shapes before unsafe invocation.
+  supported scalar/pointer/floating/by-value structure shape on SysV x64 and
+  Win64, including callbacks that native code calls later or from a thread it
+  created, and rejects unsupported shapes (variadic calls) before unsafe
+  invocation.
 - [ ] **RUN.5** Stop-scoped frame/value APIs reject stale IDs and allow concurrent
   read-only inspection only while stopped.
-- [ ] **RUN.6** Checked-runtime fixtures expose bounds, uninitialized read,
-  lifetime, invalid pointer/address-space, and trap provenance accurately.
+- [ ] **RUN.6** `NO_LONGER_RELEVANT` (owner decision 2026-11-15, segment B8N:
+  there is no checked mode). The original premise was checked-runtime fixtures
+  exposing bounds, uninitialized read, lifetime, invalid pointer/address-space,
+  and trap provenance. Unreadable-memory reporting by the debugger is owned by
+  B8N.7 and explicit-trap provenance by RUN.2.
 - [ ] **RUN.7** Breakpoint/step side tables leave canonical WIR bytes and content
   hashes unchanged.
 - [ ] **RUN.8** Compatible function replacement preserves old active frames;
   incompatible signature/layout changes return restart/new-generation status.
-- [ ] **RUN.9** Documentation clearly distinguishes error trapping from
-  sandboxing and describes native-call pause limitations.
+- [ ] **RUN.9** Documentation states that the interpreter is not a sandbox or
+  a virtual machine, that a WIR pointer is a host address, that a memory fault
+  ends the process while an explicit trap is reported, and describes
+  native-call pause limitations.
 
 ## 11. AOT, objects, and native publication
 
@@ -1351,7 +1386,7 @@ no synthetic cross-product integration-test module. Required suites include:
 - predicate selection/reachability/materialization matrix;
 - target builder/freeze/selection, extension conflict/lifetime, built-in fact,
   variant, remote/binding-only target, and synthetic large-catalog tests;
-- interpreter normal/checked/debug/native bridge/replacement tests;
+- interpreter debug/native bridge/replacement tests;
 - opaque `i64`/`u64` transport and `ATOMIC.XCHG`/`ATOMIC.CMPXCHG`
   interpreter/AOT conformance;
 - AOT-vs-interpreter behavioral comparison;
@@ -1559,7 +1594,7 @@ fixture. Recommendations are the default unless evidence changes them.
   pruning before target binding.
 - [ ] **WF.4** Host/debug materialization is compact and source-neutral
   provenance-complete; it cannot be mistaken for portable distribution WIR.
-- [ ] **WF.5** The persistent interpreter supports cooperative run, checked
+- [ ] **WF.5** The persistent interpreter supports cooperative run, explicit
   traps, pause, physical inspection, stable versioned functions, imports,
   callbacks, and static embedding.
 - [ ] **WF.6** Target plugins are the only authority for concrete target facts,

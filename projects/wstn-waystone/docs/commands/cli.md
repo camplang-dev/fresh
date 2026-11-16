@@ -65,4 +65,6 @@ result or first configured stop. It reports the numeric stop reason, function
 and instruction, source-file identity with line and column, and a trap code when
 one occurred. The callable result retains the same debugger data. This is not an
 interactive production debugger: native imports cannot be paused while
-executing, and WIR execution is not sandboxed.
+executing, WIR execution is not sandboxed, and a memory fault ends the process.
+`run` and `debug` interpret only the host target; `--target` naming any other
+target is a diagnostic.

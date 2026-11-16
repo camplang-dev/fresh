@@ -37,7 +37,11 @@ MSIL architecture. An integer remains a representable opaque 64-bit value when
 | `wasi` | `SYSABI_WASI`, `HAS_INT64` | available | available | available |
 
 Support states describe the product contract independently of the compiler
-host. Keeping Windows X16 visible but explicitly unavailable for execution and
+host. The runtime interprets only the host target: the Interpretation column
+says a target can be interpreted when it is the machine the interpreter runs on,
+and asking the runtime to interpret any other target is a diagnostic. Target
+descriptors for other targets remain available to binding, materialization, and
+AOT. Keeping Windows X16 visible but explicitly unavailable for execution and
 AOT allows its type and call specifications to exercise compiler binding.
 
 ## Variants and validation

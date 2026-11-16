@@ -37,7 +37,7 @@ There are no owning back edges, so a public ownership cycle cannot be formed.
 `share()` is used only when consumers require independent module ownership.
 
 The loaded module copies and pins its WIR bytes, owns its bound tables, globals,
-rodata, object arena, lookup caches, and debugger state, and releases them after
+rodata, lookup caches, and debugger state, and releases them after
 the final module/execution/view owner. Releasing the runtime facade first does
 not invalidate a loaded module. Releasing a module facade first does not
 invalidate an execution or retained view.
@@ -54,9 +54,9 @@ Routine callers do not retain/release borrowed threads or values and do not need
 manual disposal merely to prevent native leaks. A wrapper may still offer
 deterministic close for a large module.
 
-The retained-cache estimate consists of the owned image and v1 four-megabyte
-runtime arena per module. Repeated calls do not reload, reverify, rebind, or
-allocate another arena. `WirRuntimeOwnershipSnapshot` exposes cumulative load
+The retained-cache estimate consists of the owned image and the host memory that
+holds the module's globals and read-only data. Repeated calls do not reload,
+reverify, rebind, or reallocate that memory. `WirRuntimeOwnershipSnapshot` exposes cumulative load
 and call counts, live descendants, and the retained-cache estimate.
 
 `WIR_RUNTIME_IMPLEMENTATION_VERSION` identifies the persistent interpreter

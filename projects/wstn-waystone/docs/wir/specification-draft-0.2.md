@@ -548,7 +548,7 @@ Loads and stores carry enough static type and access information to preserve ali
 
 ## 11.2 Byte-addressed storage
 
-Within each address space, ordinary object storage is byte-addressed according to the target's `CHAR_BIT` and access rules. The interpreter's physical backing does not need to match native addresses. Typed loads and stores apply the target's byte order, alignment, scalar representation, and special-memory access mechanism.
+Within each address space, ordinary object storage is byte-addressed according to the target's `CHAR_BIT` and access rules. In the Waystone interpreter an object pointer is a host address, and interpreted code and native code share one address space. Typed loads and stores apply the target's byte order, alignment, scalar representation, and special-memory access mechanism.
 
 ## 11.3 Pointer abstract value
 
@@ -2533,10 +2533,9 @@ the selected bound register width, never a fixed host C type width.
 
 ### 31.3.3 Runtime memory behaviour and best-effort failure
 
-Guest pointers are virtual addresses, not host pointers. Before the sink
-receives rendered data, the checked interpreter validates and translates
-only the bounded source range that the display policy in Section 31.3.4 will
-actually inspect — never an unchecked full-range read.
+A pointer operand is a host address. The interpreter reads only the bounded
+source range that the display policy in Section 31.3.4 will actually inspect,
+as native formatting code would — never a full-range read.
 
 `LOG` is best effort. A valid, verified `LOG` must never deliberately turn
 any of the following into a Waystone runtime trap:
@@ -2549,14 +2548,13 @@ any of the following into a Waystone runtime trap:
 - a counted array (`UTF8_ARRAY`/`HEX_ARRAY`) receives a null pointer or zero
   length.
 
-A missing sink silently discards the log. Allocation failure or a checked
-interpreter-detected inaccessible non-null range abandons the current log and
-continues execution normally. A sink returning `false` abandons only the
-remaining display lines of the *current* `LOG`; later `LOG` instructions are
-still offered to the sink. This is not a promise that arbitrary native
-pointer values are safe outside the checked interpreter: bootstrap-generated
-C and native/AOT execution cannot portably validate every non-null pointer
-before reading it, and a source expression evaluated before `LOG` begins may
+A missing sink silently discards the log. Allocation failure abandons the
+current log and continues execution normally. A sink returning `false` abandons
+only the remaining display lines of the *current* `LOG`; later `LOG`
+instructions are still offered to the sink. This is not a promise that
+arbitrary non-null pointer values are safe: the interpreter, bootstrap-generated
+C, and native/AOT execution all read the named range directly and cannot
+portably validate every non-null pointer before reading it, and a source expression evaluated before `LOG` begins may
 trap under its own ordinary rules. A malformed `LOG` instruction remains a
 verifier error, never an executable bad-input case.
 

@@ -1,46 +1,106 @@
 # Runtime native FFI
 
+`wstn-runtime` executes WIR as the host machine would. A WIR object pointer is a
+host address: the interpreter places frames, `ALLOCA` areas, globals, and
+read-only data in host memory, and heap memory comes from whatever allocator
+the program calls. Interpreted code and native code share one address space and
+one kind of pointer. Nothing translates a pointer when a native call is made.
+
 `wstn-runtime` executes native imports through the selected immutable
 `TargetContext`. The runtime derives the physical argument and result shapes
-from the bound WIR function signature, translates WIR addresses to temporary
-host pointers, and sends a typed `TargetFfiInvokeRequest` to the target that
-owns library lookup, calling-convention selection, and invocation.
-When a portable native import retains a symbolic call-spec, the runtime
-reselects that rule in the current target context and invokes
+from the bound WIR function signature and sends a typed `TargetFfiInvokeRequest`
+to the target that owns library lookup, calling-convention selection, and
+invocation. When a portable native import retains a symbolic call-spec, the
+runtime reselects that rule in the current target context and invokes
 `TargetContext.invokeFfi(rule, ...)`. The concrete runtime plan key remains a
 full-width target-owned `uint`; it is never packed into portable WIR. That keeps
 the extension provider selected by the rule authoritative instead of silently
 using the selected target's default ABI path.
 
-This is direct native execution, not a sandbox. A library function called by
-interpreted WIR runs in the Waystone host process with that process's full
-authority. It can access the file system, console, network, environment,
-devices, process state, and any other service available to the host. Runtime
-bounds checks protect WIR virtual addresses handled by the interpreter; they do
-not constrain native code or turn resource limits into a security boundary.
+## Not a sandbox
 
-## V1 bridge shapes
+The interpreter is neither a sandbox nor a virtual machine. It performs no
+memory checks that native code would not perform and offers no safety features.
+Out-of-bounds access, use after free, and null dereference behave as they do in
+native code, and a memory fault ends the process. A producing compiler that
+wants checks emits them in its WIR.
 
-The built-in target extension provides deliberately small, prebuilt ABI
-thunks. Its exercised shapes cover:
+An explicit `TRAP` instruction is still reported as a trap result. A memory
+fault is never converted into a trap.
 
-- 32-bit and 64-bit integer arguments and results;
-- 64-bit floating-point arguments and results;
-- pointers into live WIR runtime objects, including interior pointers;
-- an eight-byte aggregate returned as two C integers; and
-- a synchronous `int(const void*, const void*)` callback used by `qsort`.
+A library function called by interpreted WIR runs in the Waystone host process
+with that process's full authority. It can access the file system, console,
+network, environment, devices, process state, and any other service available to
+the host. Untrusted execution requires an external process or operating-system
+boundary.
 
-The target tests use `llabs`, `fabs`, `memchr`, `div`, and `qsort` from the host
-C runtime. Logical library names `c` and `m` are resolved by the built-in target
-to the platform C runtime. Target extensions can implement other signatures and
+## Heap memory
+
+Waystone has no heap-allocation instruction. A program obtains heap memory from
+imports: the C library's `malloc` and `free`, an operating-system call, or
+whatever the language's standard library uses. Under interpretation an import
+binds to the native function, or to an interpreter service where binding to the
+native function cannot work.
+
+The runtime serves these C-library names itself:
+
+- `setjmp` and `longjmp`, because they unwind interpreter frames rather than
+  native frames; and
+- the `printf` family, which reads host memory, because native calls take no
+  variadic arguments.
+
+Every other C-library import, including `malloc`, `calloc`, `realloc`, `free`,
+the `mem*` and `str*` functions, and `abs`, binds to the native library.
+
+## Native calls
+
+Native calls pass values unchanged in both directions, for SysV x64 (macOS and
+Linux) and Win64 (Windows). The supported shapes are:
+
+- integer and pointer arguments and results of any width;
+- floating-point arguments and results;
+- structures passed and returned by value, classified by the target's calling
+  convention (SysV x64 eightbytes in integer or SSE registers, or in memory and
+  through a hidden result pointer when larger than 16 bytes; Win64 structures
+  of 1, 2, 4, or 8 bytes in a register and all others by reference, with the
+  caller reserving shadow space); and
+- any parameter count the convention can carry.
+
+Call stubs are generated at run time, one interface per calling convention, so
+another convention such as arm64 can be added behind the same interface. Variadic
+calls are not supported. A pointer returned by a native call, such as the
+address from `__error`, `__errno_location`, or `getenv`, is read and written
+directly.
+
+Logical library names `c` and `m` are resolved by the built-in target to the
+platform C runtime. Target extensions can implement other signatures and
 library policies without adding those policies to the interpreter.
 
-The `qsort` thunk is the v1 callback descriptor. The interpreter recognizes
-that exact imported signature and entrypoint, installs a native trampoline only
-for the duration of the call, converts callback pointers back to WIR virtual
-addresses, and resumes the named interpreted function. Nested callback bridges
-and simultaneous callback imports are not supported in v1 and fail as native
-invocation errors. Ordinary native calls that do not callback are unaffected.
+## Callbacks
+
+A WIR function value passed to native code is a native-callable address. One
+function has one address, so two conversions of the same function compare equal
+and native code may store the address and call it later, from the calling thread
+or from a thread of its own. A native function pointer called from WIR goes
+through a call stub for its signature. A function pointer therefore works
+whichever side it came from.
+
+Trampolines that make interpreted functions callable are generated at run time
+in memory that is writable and executable. The interpreter is not intended for
+release or production use.
+
+## Threads
+
+Interpreted code may run on native threads it did not start, under a global
+interpreter lock:
+
+- each host thread that runs interpreted code has its own execution state;
+- one thread interprets at a time;
+- the lock is released around every native call, including sleeps, and at a fixed
+  instruction interval; and
+- a native thread that enters through a trampoline acquires the lock.
+
+Parallel interpretation and full multithreading are not provided.
 
 ## Validation and failures
 
@@ -55,41 +115,15 @@ reports these stable and distinguishable diagnostics:
 | Entrypoint cannot be resolved | `NATIVE_SYMBOL_NOT_FOUND` |
 | More than one active unqualified provider exports the entrypoint | `NATIVE_PROVIDER_AMBIGUOUS` |
 | Calling convention is unavailable | `UNSUPPORTED_CALLING_CONVENTION` |
-| No thunk supports the bound shape | `UNSUPPORTED_NATIVE_SIGNATURE` |
+| No call stub supports the bound shape | `UNSUPPORTED_NATIVE_SIGNATURE` |
 | Invocation or interpreted callback fails | `NATIVE_INVOCATION_FAILED` |
 
-A function value passed to a native pointer parameter, other than the `qsort`
-comparator, traps the call with `UNSUPPORTED_NATIVE_SIGNATURE` before native
-code runs, and the runtime result names the native entrypoint. A function value
-is recognized as a pointer argument that is a function number of the image and
-that no earlier native call returned as a handle.
+## Host target only
 
-Native pointers are borrowed only for the duration of the call. A native
-pointer result is accepted as a WIR address only when it points into a currently
-live runtime object; an unrelated host pointer becomes null. Long-lived native
-ownership and arbitrary callback signatures are outside the v1 bridge.
-
-### Opaque native handles (provisional)
-
-A pointer value below 2^32 passes through a native call unchanged, as an opaque
-native handle, in both directions. The runtime's emulated address space places
-every runtime object at or above 2^32, so a value below that bound can never
-name runtime memory. The rule exists for native APIs that return small
-handle-like pointers, such as a Windows console `HANDLE`, which the program
-hands back to the native library without dereferencing.
-
-Limits of the rule:
-
-- The runtime never converts a handle into memory it can read. A program that
-  dereferences one, or passes it where the native call writes through it, gets
-  whatever the host does with that value.
-- A native pointer result at or above 2^32 that is not inside a live runtime
-  object still becomes null. A host allocation (for example the result of
-  `getenv` on a 64-bit host) is therefore lost, while a small handle survives.
-  The asymmetry is deliberate for now: results that name native memory need a
-  separate design, tracked as a Waystone FFI follow-up (BETA-019 queue Q-20,
-  stage B8.8).
-- The rule is provisional until that design settles.
+The runtime interprets only the host target. Asking it to run an image for
+another target, such as the AVR or flat64 targets or another operating system's
+data model, is a diagnostic. Target descriptors for other targets remain
+available to verification, materialization, C99, and AOT.
 
 ## Host setup
 

@@ -20,7 +20,7 @@ Preflight performs these operations in order:
 6. compute a dependency-first, lexical-tie-broken initialization order; and
 7. bind each input against the selected target using one reused workspace.
 
-No loaded module, global arena, rodata object, or initializer exists during
+No loaded module, global storage, rodata object, or initializer exists during
 preflight. Therefore missing/duplicate imports, invalid WIR or proof data,
 target/catalog/profile mismatch, link cycles, and target binding failure return
 without running an initializer. After preflight, initialization proceeds in the

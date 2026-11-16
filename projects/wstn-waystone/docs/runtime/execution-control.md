@@ -9,7 +9,6 @@ security boundary for hostile WIR or native code.
 |---|---|---|
 | `maxCallDepth` | selects the normal call-depth default | limits active interpreter frames, subject to the build's absolute frame limit |
 | `maxInstructions` | no instruction limit | stops before the next instruction would exceed the limit |
-| `maxAllocationBytes` | no allocation limit | stops before runtime-object allocation would exceed the limit |
 | `instructionCheckInterval` | 64 instructions | bounds cancellation and deadline polling latency in interpreted instructions |
 | `cancellation` | no cancellation request | polls a shared `WirRuntimeCancellation` at safe points |
 | `deadlineProbe` | no deadline | calls the embedder's fast, non-blocking expiry probe at safe points |
@@ -17,10 +16,12 @@ security boundary for hostile WIR or native code.
 ## Terminal results
 
 Every call returns `WirRuntimeResult`. `stopReason` distinguishes normal
-completion, cancellation, deadline expiry, instruction/allocation/frame limits,
-ordinary interpreter traps, and `BUSY` when another segment owns the loaded
-module's single mutable interpreter context. A stopped result also retains its instruction
-count, allocated-byte count, active frame depth, and function/instruction
+completion, cancellation, deadline expiry, instruction/frame limits,
+explicit traps and other ordinary interpreter traps, and `BUSY` when another
+segment owns the loaded module's single mutable interpreter context. There is no
+allocation limit and no memory-error trap: a memory fault ends the process. A
+stopped result also retains its instruction
+count, active frame depth, and function/instruction
 location in `trap`; callers can inspect those fields without re-running the
 module.
 

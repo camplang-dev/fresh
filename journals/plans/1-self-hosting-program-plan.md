@@ -68,8 +68,8 @@ WIR is not a managed-runtime application distribution format or a security
 sandbox. Portable WIR is the primary compiled package distribution format, so a
 consumer need not receive source or run the producer language compiler. For
 applications and native libraries WIR is normally in-memory or temporary, with
-native AOT artifacts used for redistribution. Checked interpretation exists for
-rapid development, debugging, inspection, and useful error trapping. Camp and
+native AOT artifacts used for redistribution. Interpretation exists for
+rapid development, debugging, and inspection, executing WIR on host memory. Camp and
 Waystone execute systems code with the authority of the containing process.
 
 ## 3. Non-negotiable architectural decisions

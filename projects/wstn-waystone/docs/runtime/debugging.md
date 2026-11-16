@@ -83,8 +83,10 @@ element, byte, and cycle-reference limits produce explicit fields in
 `WirRuntimeInspectionTruncation`; paging or a short caller buffer is never used
 as a silent truncation signal. Raw memory defaults to `DENY` and can be read
 only through an authorized `WirRuntimeMemoryView` and the snapshot's bounded
-`copyRawBytes()` operation. Numeric target addresses are descriptive facts, not
-native pointers.
+`copyRawBytes()` operation. Pointer values are host addresses. The debugger and
+evaluator read memory only through the operating system's safe-read call
+(`mach_vm_read_overwrite`, `process_vm_readv`, or `ReadProcessMemory`), so an
+unreadable address is reported as unreadable and never crashes the session.
 
 Producer-language debuggers may lower a bound expression to a WIR evaluation
 image and pass stop-scoped inputs through `WirRuntimeEvaluationProgram`. V1 has

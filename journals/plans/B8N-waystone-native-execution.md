@@ -84,7 +84,8 @@ These are settled. They are the segment's invariants.
 
 ## Entry requirements
 
-- B8 is closed, apart from the items its plan defers to B8N.9.
+- B8.1–B8.9 are accepted, apart from the items the B8 plan defers to B8N.9;
+  B8.10 and B8.11 are not prerequisites.
 - The B8 runtime state: the interpreter refuses a function value passed to a
   native parameter other than `qsort`'s comparator (tix 4af2), and native
   timer callbacks are not supported (tix 7206).
@@ -132,11 +133,11 @@ Tests:
 
 Completion criteria:
 
-- [ ] Plan 2, the runtime documents, and the specification state the host-memory
+- [x] Plan 2, the runtime documents, and the specification state the host-memory
   model, with no remaining statement that interpreter and native pointers
   differ.
-- [ ] The inventory is recorded in the stage outcome.
-- [ ] A commit with trailer `Beta-Stage: B8N.1` is reachable from `HEAD`.
+- [x] The inventory is recorded in the stage outcome.
+- [x] A commit with trailer `Beta-Stage: B8N.1` is reachable from `HEAD`.
 
 ## B8N.2 — Host-backed storage
 
