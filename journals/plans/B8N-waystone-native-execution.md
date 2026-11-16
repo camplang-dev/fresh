@@ -333,9 +333,9 @@ Tests:
 
 Completion criteria:
 
-- [ ] No `new` or `delete` emits `ALLOCA` or `LIFETIME_END`, and the
+- [x] No `new` or `delete` emits `ALLOCA` or `LIFETIME_END`, and the
   runtime has no `free` special case.
-- [ ] A commit with trailer `Beta-Stage: B8N.8a` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8N.8a` is reachable from `HEAD`.
 
 ## B8N.8b — String literals are static data
 

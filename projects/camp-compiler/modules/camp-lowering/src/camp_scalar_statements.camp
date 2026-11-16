@@ -373,6 +373,32 @@ uint scalarJumpOwner(ScalarBodyState* state, SemanticExecutableBlockId semanticB
 	return uint.MAX;
 }
 
+/// Reports whether the deleted value occupies its frame: a struct or iterator held by value, or the state of a
+/// struct iterator reached through a pointer. Its delete runs the destructor or cleanup and releases nothing.
+bool scalarDeleteTargetIsFrameValue(ScalarBodyState* state, SemanticExecutableValueId value)
+{
+	if (value.isNone())
+		return false;
+	SemanticTypeId type = scalarAggregateStorageType(state.shared, scalarUnqualifiedType(state.shared,
+		scalarBodyType(state, state.executable.getValue((uint)value - 1).getType())));
+	SemanticTypeDescriptor descriptor = state.shared.types.getType(type);
+	if (descriptor.getKind() == SemanticTypeKind.STRUCT || descriptor.getKind() == SemanticTypeKind.ITERATOR)
+		return true;
+	if (descriptor.getKind() != SemanticTypeKind.POINTER)
+		return false;
+	type = scalarAggregateStorageType(state.shared, scalarUnqualifiedType(state.shared, descriptor.relatedType));
+	return state.shared.types.getType(type).getKind() == SemanticTypeKind.STRUCT
+		&& !state.shared.types.iteratorStateYield(type).isNone();
+}
+
+/// The location of the object a `delete` releases, where a missing `free` is reported.
+SourceLocation scalarDeleteTargetLocation(ScalarBodyState* state, SemanticExecutableStatementDescriptor statement)
+{
+	if (statement.getValue().isNone())
+		return statement.getLocation();
+	return state.executable.getValue((uint)statement.getValue() - 1).getLocation();
+}
+
 internal void lowerScalarStatement(ScalarBodyState* state, uint index)
 {
 	SemanticExecutableStatementDescriptor statement = state.executable.getStatement(index);
@@ -488,7 +514,8 @@ internal void lowerScalarStatement(ScalarBodyState* state, uint index)
 		// `delete delegate` frees the context the lambda was called with, through the allocator it
 		// retained. A lambda created without a context has nothing to free.
 		if ((uint)state.contextValue != 0)
-			scalarFreeLambdaContext(state, block, origin, statement.getWithinValue(), state.contextValue);
+			scalarFreeLambdaContext(state, block, origin, statement.getLocation(), statement.getWithinValue(),
+				state.contextValue);
 	}
 	if (statement.getKind() == SemanticExecutableStatementKind.DELETE_SHADOW)
 	{
@@ -508,14 +535,11 @@ internal void lowerScalarStatement(ScalarBodyState* state, uint index)
 				(uint)statement.getWithinValue() - 1).getType());
 		}
 		if ((uint)releaseContext != 0 && !releaseType.isNone())
-			scalarFreeThroughNullableContext(state, block, origin, releaseContext, releaseType,
-				data);
+			scalarFreeThroughNullableContext(state, block, origin, statement.getLocation(),
+				releaseContext, releaseType, data);
 		else
-		{
-			LoweringOperandId released = state.shared.builder.appendOperand(
-				LoweringOperandKind.VALUE, (uint)data);
-			scalarEmitVoid(state, block, LoweringOpcode.FREE, origin, released, 1);
-		}
+			scalarAppendHeapRelease(state.shared, state.executable.getOwner(), scalarDeleteTargetLocation(state, statement),
+				block, origin, data);
 	}
 	bool delegateDeleted = statement.getKind() == SemanticExecutableStatementKind.DESTROY
 		&& !statement.getValue().isNone()
@@ -544,7 +568,8 @@ internal void lowerScalarStatement(ScalarBodyState* state, uint index)
 			|| (uint)present == 0 || !scalarAppendWrapperConditionalBranch(state.shared,
 				state.executable.getOwner(), block, present, live, skip, origin))
 			return;
-		scalarFreeLambdaContext(state, live, origin, statement.getWithinValue(), delegateContext);
+		scalarFreeLambdaContext(state, live, origin, statement.getLocation(), statement.getWithinValue(),
+			delegateContext);
 		block = live;
 		// The local no longer owns what it held.
 		if (!statement.getLocal().isNone()
@@ -664,12 +689,14 @@ internal void lowerScalarStatement(ScalarBodyState* state, uint index)
 		}
 		bool stackDestroyed = false;
 		// An `escaped` parameter hands its object to the callee, which releases it.
-		bool callerOwnsRelease = !scalarDeleteTargetIsStack(state, statement.getValue(), 0);
+		// A by-value struct or iterator lives in its frame: its delete runs the destructor and releases nothing.
+		bool callerOwnsRelease = !scalarDeleteTargetIsStack(state, statement.getValue(), 0)
+			&& !scalarDeleteTargetIsFrameValue(state, statement.getValue());
 		bool destroyOwnsRelease = scalarDestroyUsesExpandedWrapper(state.shared, destroy);
 		// A stack object lives in the frame: deleting it runs the destructor and releases nothing,
 		// where the generated `destroy` of a class that retains its allocator would free it.
 		if (destroyOwnsRelease && !genericInterfaceLifecycle
-			&& scalarLocalIsStackConstructed(state, statement.getLocal())
+			&& (!callerOwnsRelease || scalarLocalIsStackConstructed(state, statement.getLocal()))
 			&& scalarDestroyStackObject(state, statement, destroy, target, block, origin))
 		{
 			if (state.shared.failed)
@@ -678,6 +705,10 @@ internal void lowerScalarStatement(ScalarBodyState* state, uint index)
 			destroyOwnsRelease = false;
 			stackDestroyed = true;
 		}
+		if (callerOwnsRelease && !stackDestroyed && !genericInterfaceLifecycle
+			&& statement.getWithinValue().isNone()
+			&& !scalarRequireHeapRelease(state.shared, state.executable.getOwner(), scalarDeleteTargetLocation(state, statement)))
+			return;
 		bool releasedThroughContext = destroyOwnsRelease && callerOwnsRelease
 			&& !genericInterfaceLifecycle && !statement.getWithinValue().isNone()
 			&& scalarDestroyThroughContext(state, statement, destroy, target, block, origin);
@@ -713,10 +744,11 @@ internal void lowerScalarStatement(ScalarBodyState* state, uint index)
 				scalarAppendWrapperAllocatorCall(state.shared, state.executable.getOwner(),
 					block, origin, genericAllocator, genericAllocatorType, "free", target);
 			else if ((uint)releaseContext != 0 && !releaseType.isNone())
-				scalarFreeThroughNullableContext(state, block, origin, releaseContext, releaseType,
-					target);
+				scalarFreeThroughNullableContext(state, block, origin, statement.getLocation(),
+					releaseContext, releaseType, target);
 			else
-				scalarEmitVoid(state, block, LoweringOpcode.FREE, origin, targetOperand, 1);
+				scalarAppendHeapRelease(state.shared, state.executable.getOwner(), scalarDeleteTargetLocation(state, statement),
+					block, origin, target);
 		}
 		if (!statement.getLocal().isNone()
 			&& (uint)statement.getLocal() <= state.ownedAllocations.length)

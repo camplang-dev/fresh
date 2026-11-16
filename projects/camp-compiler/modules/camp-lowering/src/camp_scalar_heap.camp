@@ -1,0 +1,207 @@
+namespace Camp;
+
+// Heap storage. A `new` allocates through the current allocator, or through the accessible global `malloc` when
+// there is none, and a `delete` releases the same way through `free` (owner decision 13 of segment B8N). `ALLOCA`
+// is only for `stackalloc` and for storage that ends with its frame, so nothing that outlives its frame is ever
+// lowered to it.
+
+/// Reports whether [type] is one of the integer primitives.
+bool scalarIsIntegerPrimitive(SemanticTypeDescriptor type)
+{
+	if (type.getKind() != SemanticTypeKind.PRIMITIVE)
+		return false;
+	SemanticPrimitiveKind primitive = type.getPrimitive();
+	return primitive == SemanticPrimitiveKind.SBYTE || primitive == SemanticPrimitiveKind.BYTE
+		|| primitive == SemanticPrimitiveKind.SHORT || primitive == SemanticPrimitiveKind.USHORT
+		|| primitive == SemanticPrimitiveKind.INT || primitive == SemanticPrimitiveKind.UINT
+		|| primitive == SemanticPrimitiveKind.LONG || primitive == SemanticPrimitiveKind.ULONG
+		|| primitive == SemanticPrimitiveKind.NINT || primitive == SemanticPrimitiveKind.NUINT;
+}
+
+/// Reports whether [candidate] is a function declared in the global scope or a namespace, not a member of a type.
+bool scalarIsGlobalFunction(ScalarLoweringState* state, SemanticSignatureDescriptor candidate)
+{
+	if (candidate.getKind() == SemanticCallableKind.FUNCTION)
+		return true;
+	if (candidate.getKind() != SemanticCallableKind.METHOD)
+		return false;
+	return scalarFindSymbol(state, candidate.getOwner()).getKind() == SymbolKind.NAMESPACE;
+}
+
+/// Finds, once, the global functions that heap allocation and release call: a function named `malloc` that takes
+/// one integer parameter, and one named `free` that takes one `void*` parameter.
+internal void scalarResolveHeapFunctions(ScalarLoweringState* state)
+{
+	if (state.heapResolved)
+		return;
+	state.heapResolved = true;
+	SemanticTypeId voidType = state.types.getVoid();
+	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+		if (candidate.getParameterCount() != 1 || !scalarIsGlobalFunction(state, candidate))
+			continue;
+		bool allocate = candidate.getInvokerName().compareTo("malloc") == 0;
+		bool release = candidate.getInvokerName().compareTo("free") == 0;
+		if (!allocate && !release)
+			continue;
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(candidate.getId(), 0);
+		if (parameter.getKind() != SemanticParameterKind.VALUE)
+			continue;
+		SemanticTypeDescriptor type = state.types.getType(scalarUnqualifiedType(state, parameter.getType()));
+		if (allocate && state.heapAllocate.isNone() && scalarIsIntegerPrimitive(type))
+			state.heapAllocate = candidate.getId();
+		else if (release && state.heapRelease.isNone() && type.getKind() == SemanticTypeKind.POINTER
+			&& type.relatedType == voidType)
+			state.heapRelease = candidate.getId();
+	}
+}
+
+/// Appends a call of the accessible `malloc` for [size] bytes whose result is a value of [resultType]. Reports the
+/// bootstrap's rejection at [location] when no `malloc` is accessible.
+internal LoweringValueId scalarAppendHeapAllocation(ScalarLoweringState* state, SemanticSignatureId failedBody,
+	SourceLocation location, LoweringBlockId block, LoweringOriginId origin, LoweringValueId size,
+	SemanticTypeId resultType, LoweringValueCategory category)
+{
+	scalarResolveHeapFunctions(state);
+	if (state.heapAllocate.isNone())
+	{
+		scalarFail(state, ALLOCATION_REQUIRES_MALLOC, failedBody, location);
+		return (LoweringValueId)0;
+	}
+	SemanticSignatureDescriptor allocate = state.signatures.getSignature(state.heapAllocate);
+	LoweringOperandId first = state.builder.appendOperand(LoweringOperandKind.SYMBOL, (uint)allocate.getSymbol());
+	state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)size);
+	state.heapAllocateUses++;
+	return scalarAppendWrapperValue(state, failedBody, block, origin, LoweringOpcode.CALL_DIRECT,
+		LoweringOperationKind.NONE, resultType, category, first, 2, allocate.getCallSpec().runtimePlanKey,
+		state.heapAllocate);
+}
+
+/// Appends a call of the accessible `free` for [target]. Reports the bootstrap's rejection at [location] when no
+/// `free` is accessible.
+internal void scalarAppendHeapRelease(ScalarLoweringState* state, SemanticSignatureId failedBody,
+	SourceLocation location, LoweringBlockId block, LoweringOriginId origin, LoweringValueId target)
+{
+	scalarResolveHeapFunctions(state);
+	if (state.heapRelease.isNone())
+	{
+		scalarFail(state, DEALLOCATION_REQUIRES_FREE, failedBody, location);
+		return;
+	}
+	SemanticSignatureDescriptor release = state.signatures.getSignature(state.heapRelease);
+	LoweringOperandId first = state.builder.appendOperand(LoweringOperandKind.SYMBOL, (uint)release.getSymbol());
+	state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)target);
+	state.heapReleaseUses++;
+	scalarAppendWrapperVoid(state, failedBody, block, origin, LoweringOpcode.CALL_DIRECT, first, 2,
+		release.getCallSpec().runtimePlanKey, state.heapRelease);
+}
+
+/// Appends the allocation of a generated wrapper. The wrapper is lowered for every class, so without an accessible
+/// `malloc` it allocates nothing (a null pointer): the `new` that reaches it is rejected where it is written.
+internal LoweringValueId scalarAppendWrapperHeapAllocation(ScalarLoweringState* state, SemanticSignatureId body,
+	LoweringBlockId block, LoweringOriginId origin, LoweringValueId size, SemanticTypeId resultType,
+	LoweringValueCategory category)
+{
+	scalarResolveHeapFunctions(state);
+	if (state.heapAllocate.isNone())
+		return scalarAppendWrapperValue(state, body, block, origin, LoweringOpcode.CONSTANT,
+			LoweringOperationKind.NONE, resultType, LoweringValueCategory.DEFAULT_VALUE,
+			(LoweringOperandId)0, 0);
+	return scalarAppendHeapAllocation(state, body, scalarSignatureLocation(state.signatures, body), block, origin,
+		size, resultType, category);
+}
+
+/// Appends the release of a generated wrapper. Without an accessible `free` it releases nothing: the `delete` that
+/// reaches it is rejected where it is written.
+internal void scalarAppendWrapperHeapRelease(ScalarLoweringState* state, SemanticSignatureId body,
+	LoweringBlockId block, LoweringOriginId origin, LoweringValueId target)
+{
+	scalarResolveHeapFunctions(state);
+	if (state.heapRelease.isNone())
+		return;
+	scalarAppendHeapRelease(state, body, scalarSignatureLocation(state.signatures, body), block, origin, target);
+}
+
+/// Rejects, at [location] in [body], a `new` when no `malloc` is accessible.
+internal bool scalarRequireHeapAllocation(ScalarLoweringState* state, SemanticSignatureId body,
+	SourceLocation location)
+{
+	scalarResolveHeapFunctions(state);
+	if (!state.heapAllocate.isNone())
+		return true;
+	scalarFail(state, ALLOCATION_REQUIRES_MALLOC, body, location);
+	return false;
+}
+
+/// Rejects, at [location] in [body], a `delete` when no `free` is accessible.
+internal bool scalarRequireHeapRelease(ScalarLoweringState* state, SemanticSignatureId body,
+	SourceLocation location)
+{
+	scalarResolveHeapFunctions(state);
+	if (!state.heapRelease.isNone())
+		return true;
+	scalarFail(state, DEALLOCATION_REQUIRES_FREE, body, location);
+	return false;
+}
+
+/// Adds the heap functions a body or wrapper called since [allocateUses] and [releaseUses] were read, when they
+/// have bodies to lower.
+internal bool scalarAddHeapDependencies(ScalarLoweringState* state, uint allocateUses, uint releaseUses,
+	LoweringIdSet* dependencies)
+{
+	if (state.heapAllocateUses != allocateUses && !state.heapAllocate.isNone()
+		&& !scalarSignatureIsNative(state, state.heapAllocate)
+		&& !scalarAddDependency(state, dependencies, state.heapAllocate))
+		return false;
+	if (state.heapReleaseUses != releaseUses && !state.heapRelease.isNone()
+		&& !scalarSignatureIsNative(state, state.heapRelease)
+		&& !scalarAddDependency(state, dependencies, state.heapRelease))
+		return false;
+	return true;
+}
+
+/// Emits the byte size of the object storage [storageType] as a `nuint` constant. Returns none when the type has
+/// no laid-out aggregate.
+internal LoweringValueId scalarStorageSizeConstant(ScalarBodyState* state, SemanticTypeId storageType,
+	LoweringBlockId block, LoweringOriginId origin)
+{
+	ulong byteSize = 0;
+	for (uint aggregateIndex = 0; aggregateIndex < state.shared.builder.getAggregateCount(); aggregateIndex++)
+		if (state.shared.builder.getAggregate(aggregateIndex).getType() == storageType)
+		{
+			byteSize = state.shared.builder.getAggregate(aggregateIndex).getByteSize();
+			break;
+		}
+	if (byteSize == 0)
+		return (LoweringValueId)0;
+	LoweringOperandId sizeOperand = state.shared.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, byteSize);
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
+		state.shared.types.getPrimitive(SemanticPrimitiveKind.NUINT),
+		LoweringValueCategory.CAPABILITY, origin, sizeOperand, 1);
+}
+
+/// Emits the byte size of the object storage [storageType] as a `nuint` constant in a generated wrapper. Fails the
+/// wrapper [body] and returns none when the type has no laid-out aggregate.
+internal LoweringValueId scalarWrapperStorageSize(ScalarLoweringState* state, SemanticSignatureId body,
+	SemanticTypeId storageType, LoweringBlockId block, LoweringOriginId origin)
+{
+	ulong byteSize = 0;
+	for (uint aggregateIndex = 0; aggregateIndex < state.builder.getAggregateCount(); aggregateIndex++)
+		if (state.builder.getAggregate(aggregateIndex).getType() == storageType)
+		{
+			byteSize = state.builder.getAggregate(aggregateIndex).getByteSize();
+			break;
+		}
+	if (byteSize == 0)
+	{
+		scalarFail(state, INVALID_REFERENCE, body);
+		return (LoweringValueId)0;
+	}
+	LoweringOperandId sizeOperand = state.builder.appendOperand(
+		LoweringOperandKind.UNSIGNED_INTEGER, 0, byteSize);
+	return scalarAppendWrapperValue(state, body, block, origin, LoweringOpcode.CONSTANT,
+		LoweringOperationKind.NONE, state.types.getPrimitive(SemanticPrimitiveKind.NUINT),
+		LoweringValueCategory.CAPABILITY, sizeOperand, 1);
+}
