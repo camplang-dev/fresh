@@ -210,11 +210,11 @@ Tests:
 
 Completion criteria:
 
-- [ ] A pointer returned by a native call (`__error`, `__errno_location`,
+- [x] A pointer returned by a native call (`__error`, `__errno_location`,
   `getenv`) is read and written directly.
-- [ ] By-value structure arguments and results work on both calling
+- [x] By-value structure arguments and results work on both calling
   conventions.
-- [ ] A commit with trailer `Beta-Stage: B8N.4` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8N.4` is reachable from `HEAD`.
 
 ## B8N.5 — Callbacks and function addresses
 
