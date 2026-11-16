@@ -256,9 +256,9 @@ Tests:
 
 Completion criteria:
 
-- [ ] Interpreted code runs on native threads it did not start, one thread at
+- [x] Interpreted code runs on native threads it did not start, one thread at
   a time, without deadlock while the main thread is in a native call.
-- [ ] A commit with trailer `Beta-Stage: B8N.6` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8N.6` is reachable from `HEAD`.
 
 ## B8N.7 — Debugger, inspection, evaluation, and logging over host memory
 

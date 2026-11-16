@@ -100,6 +100,13 @@ interpreter lock:
   instruction interval; and
 - a native thread that enters through a trampoline acquires the lock.
 
+Threads receive the lock in the order they asked for it, so a thread that keeps
+releasing and asking again cannot starve the others. A thread that native code
+started is forgotten, and its storage released, when its last callback returns.
+A trap in a callback on such a thread ends that callback with a zero result and
+ends the run of the thread that started it with the same trap. A run that ends
+does not wait for a native thread that is still inside interpreted code.
+
 Parallel interpretation and full multithreading are not provided.
 
 ## Validation and failures

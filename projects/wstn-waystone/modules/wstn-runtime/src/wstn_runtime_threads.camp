@@ -1,0 +1,224 @@
+namespace Wstn;
+
+// The global interpreter lock. A native thread that enters the interpreter through a callback trampoline, such as a
+// timer thread the library started, interprets under the same lock as the thread that started the run: one thread
+// interprets at a time, the lock is released around every native call (so a thread that sleeps or waits in native code
+// does not block the others) and, when another thread waits, every `instructionCheckInterval` instructions (so a
+// thread that only interprets does not starve the others).
+//
+// Each thread that interprets has its own execution state: its stack and dynamic regions, the function and
+// instruction it executes and its callback-failure flag. The context's own fields hold the state of the thread that
+// holds the lock; the states of the other threads wait in their records and are exchanged when the lock changes
+// hands, so a thread that releases and takes the lock again without another thread in between copies nothing.
+
+// Returns the record of the thread whose state is live in the context's fields.
+scoped(context) WirRuntimeThread* runtimeLiveThread(WirRuntimeContext* context)
+{
+	if (context.liveThread == null)
+		return &context.primaryThread;
+	return (WirRuntimeThread*)context.liveThread;
+}
+
+void saveRuntimeThreadState(WirRuntimeContext* context, WirRuntimeThread* thread)
+{
+	thread.stack = context.stack;
+	thread.dynamic = context.dynamic;
+	thread.activeFunction = context.activeFunction;
+	thread.activePc = context.activePc;
+	thread.activeFrameDepth = context.activeFrameDepth;
+	thread.callbackFailed = context.callbackFailed;
+}
+
+void loadRuntimeThreadState(WirRuntimeContext* context, WirRuntimeThread* thread)
+{
+	context.stack = thread.stack;
+	context.dynamic = thread.dynamic;
+	context.activeFunction = thread.activeFunction;
+	context.activePc = thread.activePc;
+	context.activeFrameDepth = thread.activeFrameDepth;
+	context.callbackFailed = thread.callbackFailed;
+}
+
+// Makes [thread]'s state the one in the context's fields, saving the state that was there.
+void makeRuntimeThreadLive(WirRuntimeContext* context, WirRuntimeThread* thread)
+{
+	WirRuntimeThread* live = runtimeLiveThread(context);
+	if (live == thread)
+		return;
+	saveRuntimeThreadState(context, live);
+	loadRuntimeThreadState(context, thread);
+	if (thread == &context.primaryThread)
+		context.liveThread = null;
+	else
+		context.liveThread = (escaped void*)thread;
+}
+
+WirRuntimeThread* findRuntimeForeignThread(WirRuntimeContext* context, nuint osThread)
+{
+	WirRuntimeThread* thread = (WirRuntimeThread*)context.foreignThreads;
+	while (thread != null)
+	{
+		if (thread.osThread == osThread)
+			return thread;
+		thread = thread.next;
+	}
+	return null;
+}
+
+WirRuntimeThread* createRuntimeForeignThread(WirRuntimeContext* context, nuint osThread)
+{
+	WirRuntimeThread* thread = (WirRuntimeThread*)malloc(sizeof(WirRuntimeThread));
+	if (thread == null)
+		return null;
+	zeroRuntimeHostBytes((long)(nuint)thread, sizeof(WirRuntimeThread));
+	thread.osThread = osThread;
+	thread.next = (WirRuntimeThread*)context.foreignThreads;
+	context.foreignThreads = (escaped void*)thread;
+	return thread;
+}
+
+// Forgets a thread that native code started once its last callback has returned, and frees what it held. The thread
+// holds the lock and its state is live.
+void removeRuntimeForeignThread(WirRuntimeContext* context, WirRuntimeThread* thread)
+{
+	if (runtimeLiveThread(context) == thread)
+	{
+		releaseRuntimeRegion(&context.stack);
+		releaseRuntimeRegion(&context.dynamic);
+		loadRuntimeThreadState(context, &context.primaryThread);
+		context.liveThread = null;
+	}
+	else
+	{
+		releaseRuntimeRegion(&thread.stack);
+		releaseRuntimeRegion(&thread.dynamic);
+	}
+	WirRuntimeThread* previous = null;
+	WirRuntimeThread* candidate = (WirRuntimeThread*)context.foreignThreads;
+	while (candidate != null && candidate != thread)
+	{
+		previous = candidate;
+		candidate = candidate.next;
+	}
+	if (candidate == thread)
+	{
+		if (previous == null)
+			context.foreignThreads = (escaped void*)thread.next;
+		else
+			previous.next = thread.next;
+	}
+	free(thread);
+}
+
+/// Joins the interpreter as the calling host thread and waits for the lock unless the thread already holds it.
+/// @remarks The thread that has no record yet is the primary thread when no run is active or when it is the thread
+/// that runs; any other thread is one that native code started.
+/// - context: The context the thread interprets in.
+/// - tookLock: Receives whether this entry took the lock; the matching leave releases it only then.
+/// @returns The thread's record, or null when memory is short.
+internal WirRuntimeThread* enterRuntimeInterpreter(WirRuntimeContext* context, out bool tookLock)
+{
+	nuint id = targetThreadId();
+	tookLock = false;
+	if (context.holderOsThread == id)
+	{
+		WirRuntimeThread* current = (WirRuntimeThread*)context.holder;
+		current.depth++;
+		return current;
+	}
+	targetTicketLockAcquire(context.interpreterLock.elements);
+	tookLock = true;
+	WirRuntimeThread* thread = findRuntimeForeignThread(context, id);
+	if (thread == null)
+	{
+		WirRuntimeThread* primary = &context.primaryThread;
+		if (primary.depth == 0 || primary.osThread == id)
+		{
+			thread = primary;
+			thread.osThread = id;
+		}
+		else
+			thread = createRuntimeForeignThread(context, id);
+	}
+	if (thread == null)
+	{
+		targetTicketLockRelease(context.interpreterLock.elements);
+		tookLock = false;
+		return null;
+	}
+	thread.depth++;
+	makeRuntimeThreadLive(context, thread);
+	context.holder = (escaped void*)thread;
+	context.holderOsThread = id;
+	return thread;
+}
+
+/// Ends one [enterRuntimeInterpreter]; the entry that took the lock releases it.
+internal void leaveRuntimeInterpreter(WirRuntimeContext* context, WirRuntimeThread* thread, bool tookLock)
+{
+	if (thread == null)
+		return;
+	thread.depth--;
+	if (!tookLock)
+		return;
+	if (thread != &context.primaryThread && thread.depth == 0)
+		removeRuntimeForeignThread(context, thread);
+	context.holder = null;
+	context.holderOsThread = 0;
+	targetTicketLockRelease(context.interpreterLock.elements);
+}
+
+/// Gives up the lock for the length of a native call.
+/// @returns The calling thread's record to hand to [acquireRuntimeInterpreter] when the call returns, or null when
+/// the caller does not hold the lock (and so has nothing to give up).
+internal WirRuntimeThread* releaseRuntimeInterpreter(WirRuntimeContext* context)
+{
+	if (context.holderOsThread == 0 || context.holderOsThread != targetThreadId())
+		return null;
+	WirRuntimeThread* thread = (WirRuntimeThread*)context.holder;
+	context.holder = null;
+	context.holderOsThread = 0;
+	targetTicketLockRelease(context.interpreterLock.elements);
+	return thread;
+}
+
+/// Takes the lock again for [thread] after a native call or a yield and makes its state the live one.
+internal void acquireRuntimeInterpreter(WirRuntimeContext* context, WirRuntimeThread* thread)
+{
+	targetTicketLockAcquire(context.interpreterLock.elements);
+	makeRuntimeThreadLive(context, thread);
+	context.holder = (escaped void*)thread;
+	context.holderOsThread = thread.osThread;
+}
+
+/// Ends the primary thread's run with the trap a native thread ended with, when there is one.
+internal void applyForeignRuntimeTrap(WirRuntimeContext* context, WirRuntimeThread* thread, WirRuntimeResult* result)
+{
+	if (result == null || !context.foreignTrapped || thread != &context.primaryThread)
+		return;
+	context.foreignTrapped = false;
+	if (!result.trapped)
+		*result = context.foreignResult;
+}
+
+/// Records the trap a native thread's callback ended with so the primary thread's run ends with it.
+internal void recordForeignRuntimeTrap(WirRuntimeContext* context, WirRuntimeThread* thread, WirRuntimeResult* result)
+{
+	if (thread == &context.primaryThread || result == null || !result.trapped || context.foreignTrapped)
+		return;
+	context.foreignTrapped = true;
+	context.foreignResult = *result;
+}
+
+/// Lets a waiting thread interpret when the calling thread has run for a while.
+internal void yieldRuntimeInterpreter(WirRuntimeContext* context, WirRuntimeResult* result)
+{
+	if (!targetTicketLockContended(context.interpreterLock.elements))
+		return;
+	WirRuntimeThread* thread = releaseRuntimeInterpreter(context);
+	if (thread == null)
+		return;
+	targetThreadYield();
+	acquireRuntimeInterpreter(context, thread);
+	applyForeignRuntimeTrap(context, thread, result);
+}

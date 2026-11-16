@@ -109,7 +109,6 @@ struct WirRuntimeCallbackBinding
 	WirRuntimeModule* loaded;
 	WirRuntimeHost* host;
 	Allocator* allocator;
-	void* previous;
 }
 
 /// Reports interpreter lookup and instruction counters for one module.
@@ -189,6 +188,22 @@ struct WirRuntimeRegion
 	ulong used;
 }
 
+// One host thread that runs interpreted code. The context's own fields hold the state of the thread whose state is
+// live there ([WirRuntimeContext.liveThread]); every other thread's state waits in its record.
+internal struct WirRuntimeThread
+{
+	nuint osThread;
+	// Entries that have not left yet, including nested callbacks on the same thread.
+	uint depth;
+	WirRuntimeRegion stack;
+	WirRuntimeRegion dynamic;
+	WirFunctionId activeFunction;
+	uint activePc;
+	uint activeFrameDepth;
+	bool callbackFailed;
+	WirRuntimeThread* next;
+}
+
 public struct WirRuntimeContext
 {
 	// Frame locals and by-value copies, rewound on frame return and longjmp.
@@ -227,6 +242,22 @@ public struct WirRuntimeContext
 	// The run that callbacks enter, and whether one of them trapped while native code was running.
 	void* callbackBinding;
 	bool callbackFailed;
+	// The interpreter lock: one host thread interprets at a time. The two words are a ticket lock (next ticket and
+	// ticket served); a thread releases it around every native call and, when another thread waits, every
+	// [instructionCheckInterval] instructions.
+	fixed nuint[2] interpreterLock;
+	// The host thread that holds the lock and its record, or zero and null while no thread interprets.
+	nuint holderOsThread;
+	void* holder;
+	// The thread that started the run, and the threads that native code started and that entered through a
+	// callback (a list, linked through `next`), and the thread whose state is live in the fields above (null: the
+	// primary thread).
+	WirRuntimeThread primaryThread;
+	void* foreignThreads;
+	void* liveThread;
+	// The first trap a native thread ended with; the primary thread ends its run with it.
+	bool foreignTrapped;
+	WirRuntimeResult foreignResult;
 }
 
 internal struct WirRuntimeExecutionFrame
@@ -996,6 +1027,8 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		trapRuntime(result, image, RUNTIME_FRAME_LIMIT, functionId, 0);
 		return 0;
 	}
+	bool tookLock = false;
+	WirRuntimeThread* thread = enterRuntimeInterpreter(context, out tookLock);
 	WirRuntimeExecutionFrame[] frames = new WirRuntimeExecutionFrame[frameLimit];
 	if (!initializeRuntimeExecutionFrame(
 		&frames[0],
@@ -1010,6 +1043,7 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		result))
 	{
 		delete frames;
+		leaveRuntimeInterpreter(context, thread, tookLock);
 		return 0;
 	}
 
@@ -1029,6 +1063,8 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		rewindRuntimeStackToFrame(context, &frames[0]);
 	releaseRuntimeExecutionFrames(frames, frameCount);
 	delete frames;
+	applyForeignRuntimeTrap(context, thread, result);
+	leaveRuntimeInterpreter(context, thread, tookLock);
 	return finalValue;
 }
 
@@ -1047,8 +1083,12 @@ long resumeRuntimeExecutionFrames(
 {
 	long finalValue = 0;
 	// Callbacks that native code makes while this run executes enter it through this binding.
-	WirRuntimeCallbackBinding binding = { image, module, loaded, host, allocator, context.callbackBinding };
-	context.callbackBinding = (escaped void*)&binding;
+	// Only the outermost run publishes one: a thread that native code started enters through it too, and its
+	// callbacks and the run's own nest in no order that restoring a previous binding could follow.
+	WirRuntimeCallbackBinding binding = { image, module, loaded, host, allocator };
+	bool published = context.callbackBinding == null;
+	if (published)
+		context.callbackBinding = (escaped void*)&binding;
 	while (*frameCount > 0 && !result.trapped)
 	{
 		context.activeFrameDepth = *frameCount;
@@ -1146,7 +1186,8 @@ long resumeRuntimeExecutionFrames(
 			caller.registers, caller.floatRegisters);
 		caller.registerInitialized[returnRegister] = true;
 	}
-	context.callbackBinding = (escaped void*)binding.previous;
+	if (published)
+		context.callbackBinding = null;
 	return finalValue;
 }
 
@@ -1269,6 +1310,15 @@ long executeRuntimeFrame(
 		{
 			frame.pc = pc;
 			return 0;
+		}
+		if (context.executedInstructions % context.instructionCheckInterval == 0)
+		{
+			yieldRuntimeInterpreter(context, result);
+			if (result.trapped)
+			{
+				frame.pc = pc;
+				return 0;
+			}
 		}
 		if (debug != null && shouldStopRuntimeDebugController(
 			debug,
@@ -2220,6 +2270,15 @@ void resetRuntimeContext(WirRuntimeContext* context)
 	context.functionAddresses = default;
 	context.callbackBinding = null;
 	context.callbackFailed = false;
+	context.interpreterLock[0] = 0;
+	context.interpreterLock[1] = 0;
+	context.holderOsThread = 0;
+	context.holder = null;
+	context.primaryThread = default;
+	context.foreignThreads = null;
+	context.liveThread = null;
+	context.foreignTrapped = false;
+	context.foreignResult = default;
 	context.tableAllocator = null;
 	context.tablesOwned = false;
 }
@@ -2800,6 +2859,8 @@ long invokeRuntimeNativeCall(
 	};
 	TargetFfiInvokeResult invocation = default;
 	TargetOperationStatus status = default;
+	// Other threads interpret while this one is in native code.
+	WirRuntimeThread* released = default;
 	if ((import.flags & WIR_IMPORT_FLAG_CALLSPEC) != 0)
 	{
 		TargetCallSpecQuery callSpecQuery = { import.callSpecName(), true };
@@ -2807,10 +2868,23 @@ long invokeRuntimeNativeCall(
 		if (callSpec.queryStatus() != TargetQueryStatus.APPLICABLE)
 			status = TargetOperationStatus.NOT_APPLICABLE;
 		else
+		{
+			released = releaseRuntimeInterpreter(context);
 			status = host.targetContext.invokeFfi(&callSpec, &request, &invocation);
+		}
 	}
 	else
+	{
+		released = releaseRuntimeInterpreter(context);
 		status = host.targetContext.invokeNativeFfi(&request, &invocation);
+	}
+	if (released != null)
+	{
+		acquireRuntimeInterpreter(context, released);
+		applyForeignRuntimeTrap(context, released, result);
+		if (result != null && result.trapped)
+			return 0;
+	}
 	// A callback that trapped while native code ran ends the call.
 	if (context.callbackFailed)
 	{
@@ -3016,8 +3090,29 @@ bool runtimeResolveFunctionValue(WirRuntimeContext* context, long value, out Wir
 void wirRuntimeCallbackEntry(ulong* block)
 {
 	TargetCallbackData* data = (TargetCallbackData*)(nuint)block[0];
-	TargetFfiValue none = default;
 	WirRuntimeContext* context = (WirRuntimeContext*)(void*)data.token;
+	TargetFfiValue none = default;
+	if (context.callbackBinding == null)
+	{
+		writeTargetCallbackResult(block, &none);
+		return;
+	}
+	// The thread may be one the interpreter did not start: it waits for the interpreter lock before it touches
+	// any interpreter state.
+	bool tookLock = false;
+	WirRuntimeThread* thread = enterRuntimeInterpreter(context, out tookLock);
+	if (thread == null)
+	{
+		writeTargetCallbackResult(block, &none);
+		return;
+	}
+	runRuntimeCallback(context, data, block, thread);
+	leaveRuntimeInterpreter(context, thread, tookLock);
+}
+
+void runRuntimeCallback(WirRuntimeContext* context, TargetCallbackData* data, ulong* block, WirRuntimeThread* thread)
+{
+	TargetFfiValue none = default;
 	WirRuntimeCallbackBinding* binding = (WirRuntimeCallbackBinding*)context.callbackBinding;
 	if (binding == null || context.callbackFailed)
 	{
@@ -3095,6 +3190,7 @@ void wirRuntimeCallbackEntry(ulong* block)
 	if (callbackResult.trapped || callbackResult.longjmpActive)
 	{
 		context.callbackFailed = true;
+		recordForeignRuntimeTrap(context, thread, &callbackResult);
 		writeTargetCallbackResult(block, &none);
 		return;
 	}
@@ -3505,13 +3601,13 @@ long allocateRuntimeRegion(WirRuntimeRegion* region, ulong size)
 	return start;
 }
 
-void zeroRuntimeHostBytes(long address, ulong size)
+internal void zeroRuntimeHostBytes(long address, ulong size)
 {
 	for (ulong index = 0; index < size; index++)
 		*(byte*)(nuint)(address + (long)index) = 0;
 }
 
-void releaseRuntimeRegion(WirRuntimeRegion* region)
+internal void releaseRuntimeRegion(WirRuntimeRegion* region)
 {
 	for (uint index = 0; index < region.chunkCount; index++)
 		free((void*)(nuint)region.chunkBase[index]);
