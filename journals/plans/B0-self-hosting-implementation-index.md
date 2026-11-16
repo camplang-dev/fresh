@@ -320,6 +320,10 @@ interpreter lock for native threads.
 | [ ] | B8N.6 | Run native threads under one interpreter lock | 5 | 8 | 6 | 8 |
 | [ ] | B8N.7 | Inspect, evaluate, and log over host memory | 3 | 6 | 5 | 7 |
 | [x] | B8N.8 | Interpret only the host target | 2 | 4 | 5 | 6 |
+| [ ] | B8N.8a | Allocate `new` and `delete` from the heap in lowering | 5 | 7 | 6 | 10 |
+| [ ] | B8N.8b | Emit string literals as static data | 3 | 5 | 7 | 8 |
+| [ ] | B8N.8c | Stop escaped values pointing into a frame | 5 | 9 | 5 | 10 |
+| [ ] | B8N.8d | Release frame storage on return | 2 | 5 | 7 | 9 |
 | [ ] | B8N.9 | Qualify on three hosts, close B8's deferred items and the gate | 2 | 7 | 10 | 9 |
 
 - [ ] **B8N segment gate complete**

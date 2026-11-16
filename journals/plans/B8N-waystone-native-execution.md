@@ -81,6 +81,13 @@ These are settled. They are the segment's invariants.
 12. The debugger and read-only evaluation read memory only through the OS
     safe-read call. Unreadable memory is reported as unreadable and never
     crashes the session.
+13. (2026-11-16) `new` and `delete` never lower to `ALLOCA`. `new`
+    allocates through the current allocator, or through the accessible
+    `malloc` when the allocator is null; `delete` releases the same way
+    through `free`. Without an accessible `malloc` or `free` the program is
+    rejected, as the bootstrap rejects it. `ALLOCA` is for `stackalloc` and
+    for storage that ends with its frame. No value that outlives a frame
+    holds the address of that frame's storage.
 
 ## Entry requirements
 
@@ -96,8 +103,12 @@ These are settled. They are the segment's invariants.
 - No golden's expected output changes. Goldens are compared with the
   bootstrap, which does no bounds checks, so a golden that needs a change
   points to a defect in this segment.
-- Lowering, the WIR format, verification, materialization, and the C99 and AOT
-  backends do not change. A need to change one is a plan change.
+- The WIR format, verification, materialization, and the C99 and AOT
+  backends do not change. Lowering and WIR emission change only in B8N.8a
+  to B8N.8c, and only as those stages say. A need to change anything else
+  is a plan change. One exception is recorded: `wstn-c99` emits a sized
+  `MEMCPY` for an aggregate assignment through a pointer (queue Q-03,
+  2026-11-16).
 
 ## B8N.1 — Contract and inventory
 
@@ -146,7 +157,9 @@ Work:
 - Place frames, `ALLOCA` areas, globals, and read-only data in host memory.
   A pointer value is the address.
 - Frame storage, including frame-local objects, is released when the frame
-  returns (tix f2f6).
+  returns (tix f2f6). Moved to B8N.8d: releasing it showed that beta's
+  lowering keeps addresses of frame storage, which B8N.8a to B8N.8c fix
+  first.
 - Remove the arena, the object table, the encoding, and the allocation limit.
 - The interpreter's C-library services (`resolveRuntimeNativeService`: `malloc`,
   `calloc`, `realloc`, `free`, the `mem*` and `str*` functions, `abs`, the
@@ -296,6 +309,98 @@ Completion criteria:
 - [x] The runtime interprets only the host target, and target descriptors
   used outside interpretation still work.
 - [x] A commit with trailer `Beta-Stage: B8N.8` is reachable from `HEAD`.
+
+## B8N.8a — `new` and `delete` allocate from the heap
+
+Work:
+
+- Classify every producer of the lowering `ALLOCATE` and `FREE` opcodes as
+  frame storage, heap storage, or static data. Record the table in the
+  stage outcome.
+- Heap storage with a null allocator lowers to a call of the accessible
+  `malloc`, and its release to `free` (decision 13). That covers `new`,
+  `delete`, and every compiler-made object that outlives its frame: escaped
+  lambda and delegate contexts, class iterator state, and async frames.
+- A `new` or `delete` with no accessible `malloc` or `free` is rejected
+  with the bootstrap's diagnostics.
+- Remove the runtime's special case that answers `free` of an interpreter
+  address with a no-op.
+
+Tests:
+
+- The complete golden suite; the camp-cli and camp-service suites; the
+  library suite under beta. A missing-`malloc` rejection.
+
+Completion criteria:
+
+- [ ] No `new` or `delete` emits `ALLOCA` or `LIFETIME_END`, and the
+  runtime has no `free` special case.
+- [ ] A commit with trailer `Beta-Stage: B8N.8a` is reachable from `HEAD`.
+
+## B8N.8b — String literals are static data
+
+Work:
+
+- A string literal is emitted once as read-only data, and its value is that
+  address. An array literal keeps frame storage, as in the bootstrap.
+
+Tests:
+
+- The complete golden suite; the queue Q-04 repro (a literal's address kept
+  in a heap object after its frame returns).
+
+Completion criteria:
+
+- [ ] No string literal emits `ALLOCA`.
+- [ ] A commit with trailer `Beta-Stage: B8N.8b` is reachable from `HEAD`.
+
+## B8N.8c — No escaped value points into a frame
+
+Work:
+
+- Fix each construct whose lowering stores the address of frame storage in
+  a value that outlives the frame. Known: an escaped lambda that captures a
+  delegate; an optional array's components in an escaped capture (golden
+  `21-1-07`); async continuations and frames (16 goldens of group 22).
+- Find the rest by running the complete golden suite with frame release
+  turned on. Record each construct and its fix in the stage outcome.
+- A default-initialized aggregate local of a class iterator is zeroed in
+  place. Today WIR emission writes the scalar `ZERO` for the aggregate and
+  then copies from address 0 (queue Q-08).
+
+Tests:
+
+- The complete golden suite with frame release on; the library test
+  `directoryIterationAndNoFollowProbes` under beta; a class-iterator golden
+  that executes an iterator with a default-initialized `fixed` local.
+
+Completion criteria:
+
+- [ ] The complete golden suite passes with frame storage released on
+  return, and no expected output changed.
+- [ ] `directoryIterationAndNoFollowProbes` passes under beta.
+- [ ] A commit with trailer `Beta-Stage: B8N.8c` is reachable from `HEAD`.
+
+## B8N.8d — Frame storage is released on return
+
+Work:
+
+- A returning frame releases its locals, its by-value parameter copies and
+  its `ALLOCA` areas (tix f2f6). Remove the separate region that kept
+  `ALLOCA` areas alive after return.
+- Record the peak memory of the tix f2f6 repro before and after.
+
+Tests:
+
+- `wstn-runtime`; the complete golden suite; the camp-cli and camp-service
+  suites; the library suite under beta; focused Windows and Linux runs of
+  `wstn-runtime`.
+
+Completion criteria:
+
+- [ ] Frame storage and `ALLOCA` areas are released when their frame
+  returns, and tix f2f6 is submitted for review.
+- [ ] A commit with trailer `Beta-Stage: B8N.8d` is reachable from `HEAD`.
 
 ## B8N.9 — Qualification, B8's deferred items, and segment gate
 
