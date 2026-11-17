@@ -108,10 +108,12 @@ These are settled. They are the segment's invariants.
   to B8N.8c, and only as those stages say. A need to change anything else
   is a plan change. Two exceptions are recorded. `wstn-c99` emits a sized
   `MEMCPY` for an aggregate assignment through a pointer (queue Q-03,
-  2026-11-16). Two defects that the three-host qualification found are
-  fixed in lowering and WIR emission before B8N.9: every class object is
-  zeroed before its constructor runs, and a struct that a native function
-  takes by value is passed by value (queue Q-17, 2026-11-16).
+  2026-11-16). Defects that the three-host qualification and its probes found are fixed
+  in lowering and WIR emission before B8N.9: every class object is zeroed
+  before its constructor runs, a struct that a native function takes by
+  value is passed by value (queue Q-17, 2026-11-16), and a struct that a
+  native function returns by value is received by value (queue Q-19,
+  2026-11-17).
 
 ## B8N.1 — Contract and inventory
 
