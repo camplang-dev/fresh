@@ -33,19 +33,16 @@ tools set `CAMP_HOME` to a scratch root whose `lib/std` is this directory.
 under beta. Beta selects 30 tests: the bootstrap's 32 less its two
 layout-only tests (`ioNativeLayoutMatchesSystemHeaders`,
 `timeNativeLayoutMatchesSystemHeaders`), which check C layouts and are
-bootstrap-only. Until stage B8N, four tests fail under beta and are not counted
-(`environmentFilesystemAndFileHandleRoundTrips`, `fileOpenReportsNotFound`,
-`directoryIterationAndNoFollowProbes`, `sleepAsyncTimersAndCancellationSmoke`).
-The run needs no C compiler and no C99 frontend.
+bootstrap-only. All 30 pass under beta on Windows, Linux and macOS, with the
+bootstrap's results for the same tests, since stage B8N gave the interpreter host
+memory, native call stubs and native error translation. The run needs no C
+compiler and no C99 frontend.
 
-Two notes for running a subset. A deferred test that crashes (on Windows two of
-them crash the whole `campc test` process) must not share a run with other
-tests, so run the comparable tests by explicit `--filter` and each deferred test
-alone. And `endpointBindingDoesNotAllocateAndFilesStayOpenForTheirOwner`
+One note for running a subset: `endpointBindingDoesNotAllocateAndFilesStayOpenForTheirOwner`
 writes `tmp/camp-stdlib-stream-endpoints.bin` relative to the working directory
 and expects an earlier test to have created `tmp/`, so create that directory
-before running it alone. On Windows it fails under beta because `getPosition`
-passes a struct by value to `SetFilePointerEx` (queue entry Q-36, B8N.4).
+before running it alone (BUG-586, fixed in the bootstrap's copy and arriving
+here by synchronization).
 
 ## Synchronization
 
