@@ -324,9 +324,9 @@ interpreter lock for native threads.
 | [x] | B8N.8b | Emit string literals as static data | 3 | 5 | 7 | 8 |
 | [x] | B8N.8c | Stop escaped values pointing into a frame | 5 | 9 | 5 | 10 |
 | [x] | B8N.8d | Release frame storage on return | 2 | 5 | 7 | 9 |
-| [ ] | B8N.9 | Qualify on three hosts, close B8's deferred items and the gate | 2 | 7 | 10 | 9 |
+| [x] | B8N.9 | Qualify on three hosts, close B8's deferred items and the gate | 2 | 7 | 10 | 9 |
 
-- [ ] **B8N segment gate complete**
+- [x] **B8N segment gate complete**
 
 ### B9 — Composable WIR, packages, and LSP day-to-day readiness
 
