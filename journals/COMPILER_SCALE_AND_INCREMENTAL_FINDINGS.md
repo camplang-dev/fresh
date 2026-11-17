@@ -259,8 +259,10 @@ Work packages in dependency order. Each should be its own stage or ticket set wi
 - Language minimums (steering 24, tix 3ea6): 63 levels of expression nesting, 127 levels of statement
   nesting, chains of 1024 operands, links or arms. The parser counts them in `camp-syntax/src/camp_parser_model.camp`:
   `PARSER_MAX_EXPRESSION_DEPTH = 63`, `PARSER_MAX_STATEMENT_DEPTH = 127`, `PARSER_MAX_DECLARATION_DEPTH = 64`,
-  `PARSER_MAX_OPERAND_DEPTH = 63`, `PARSER_MAX_TYPE_DEPTH = 64`, `PARSER_MAX_STACK_DEPTH = 1024`. Chain limits
-  no longer exist (`PARSER_MAX_CHAIN`, `PARSER_MAX_POSTFIX_CHAIN` and `PARSER_MAX_TREE_DEPTH` are gone).
+  `PARSER_MAX_TYPE_DEPTH = 64`, `PARSER_MAX_STACK_DEPTH = 1024`. The right operand of an assignment (simple or
+  compound) and the true operand of a conditional are expression levels of their own (owner decision 2026-11-17,
+  steering 26; the separate `PARSER_MAX_OPERAND_DEPTH` is gone); a conditional's false operand stays a chain link.
+  Chain limits no longer exist (`PARSER_MAX_CHAIN`, `PARSER_MAX_POSTFIX_CHAIN` and `PARSER_MAX_TREE_DEPTH` are gone).
 - Work packages 1, 3, 4 and 8 are done: binary, postfix, `else if` and conditional chains are walked without
   recursion in parser, binder, lowering and the name table; the frames of the nesting path were cut (cold code
   out of the recursive functions, helpers taking pointers, state structs for cross-phase locals) until every
@@ -268,6 +270,12 @@ Work packages in dependency order. Each should be its own stage or ticket set wi
   Packages 2, 5 and 6 are partly met: nesting works at the language minimums, but section 5's quadratic scans
   remain (1024-link postfix compiles in 40 s Debug, 10 s Release on macOS; owner ruling: no stress probes beyond
   the guaranteed sizes).
+- Parenthesized assignments were exponential in the parser: a lambda attempt parses the group as a parameter list,
+  where `a1 = (...)` reads as a parameter with a default value, and then the group is parsed again, so `a0 = (a1 =
+  (...))` took 2^depth work and hit the parser work limit at 7 levels (the bootstrap had the same symptom, its BUG-593).
+  `tryParseSyntaxLambdaExpression` now scans the tokens to the matching `)` and tries the parameter list only when `=>`
+  follows. Timed after the fix (Release, macOS): `expr-assign` at 11, 21 and 32 assignments and `expr-compound` at 21,
+  43 and 64 operands all take about 50 ms, flat.
 - A member call typed its arguments twice per level (once as a call on the primary, once as the member call),
   which made nested member calls exponential (`s.add(s.add(...))`, 14 levels took 5 s, 63 never finished). A
   member call now types them once.

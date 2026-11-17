@@ -116,6 +116,31 @@ def expression(kind, n):
         return 'A[' * n + '0' + ']' * n, v
     raise ValueError(kind)
 
+def operand_probe(kind, n, extra=0):
+    """Assignment right operands and conditional true operands, which are expression levels of their own.
+    assign: `a0 = (a1 = (... = 9))`, n assignments and n - 1 parentheses, 2n - 1 levels
+    compound: `a0 += a1 += ... += a(n-1)`, n operands, n - 1 levels
+    true: `t ? t ? ... 1 : 0 : 0`, n conditionals, n levels
+    truemix: `(t ? (t ? ... (1) : 0) : 0)`, n conditionals and n + 1 parentheses, 2n + 1 levels
+    extra wraps the whole expression in that many more parentheses (one level each)."""
+    names = ''.join('\tint a%d = 1;\n' % k for k in range(n)) if kind in ('assign', 'compound') else '\tbool t = true;\n'
+    if kind == 'assign':
+        text = 'a%d = 9' % (n - 1)
+        for k in range(n - 2, -1, -1): text = 'a%d = (%s)' % (k, text)
+        value = 9
+    elif kind == 'compound':
+        text = ' += '.join('a%d' % k for k in range(n))
+        value = n
+    elif kind == 'true':
+        text, value = 't ? ' * n + '1' + ' : 0' * n, 1
+    else:
+        text, value = '(t ? ' * n + '(1)' + ' : 0)' * n, 1
+    text = '(' * extra + text + ')' * extra
+    if kind == 'compound':
+        body = names + '\tint w = ' + text + ';\n' + ret('w + a1')
+        return main_source('', body), want(n + n - 1)
+    return main_source('', names + '\tint w = ' + text + ';\n' + ret('w')), want(value)
+
 def expr_probe(kind, n):
     if kind == 'init':
         # nested brace initializers need a nest of struct types: T1 { int v }, T2 { T1 a }, ...
@@ -158,7 +183,8 @@ def stmt_probe(n):
 
 def combined_probe(blocks):
     text, value = expression('mixed', EXPR)
-    body = LOCALS + '\tint r = 0;\n' + '{\n' * blocks + '\tr = %s;\n' % text + '}\n' * blocks + ret('r')
+    # the expression is the initializer of a local, because the right operand of `r = ...` would be one more level
+    body = LOCALS + '\tint r = 0;\n' + '{\n' * blocks + '\tint q = %s;\n\tr = q;\n' % text + '}\n' * blocks + ret('r')
     return main_source(PRELUDE, body), want(value)
 
 # ----- chains
@@ -208,12 +234,20 @@ def probes():
     if group in ('limits', 'all'):
         for kind in ('paren', 'call', 'index', 'cast', 'lambda', 'prefix', 'init', 'mixed', 'method', 'indirect'):
             add('expr-' + kind, EXPR, lambda n, kind=kind: expr_probe(kind, n))
+        add('expr-assign', 32, lambda n: operand_probe('assign', n))
+        add('expr-compound', 64, lambda n: operand_probe('compound', n))
+        add('expr-true', EXPR, lambda n: operand_probe('true', n))
+        add('expr-truemix', 31, lambda n: operand_probe('truemix', n))
         add('stmt-mixed', STMT, stmt_probe)
         add('combined-63', 63, combined_probe)
         add('combined-127', STMT, combined_probe)
         for kind in ('plus', 'and', 'or', 'member', 'postfix', 'elseif', 'ternary'):
             add('chain-' + kind, CHAIN, lambda n, kind=kind: chain_probe(kind, n))
         add('over-expr', EXPR + 1, lambda n: expr_probe('paren', n))
+        add('over-assign', 32, lambda n: operand_probe('assign', n, 1))
+        add('over-compound', 65, lambda n: operand_probe('compound', n))
+        add('over-true', EXPR + 1, lambda n: operand_probe('true', n))
+        add('over-truemix', 31, lambda n: operand_probe('truemix', n, 1))
         add('over-stmt', STMT + 1, stmt_probe)
     if group in ('stress', 'all'):
         for kind in ('plus', 'and', 'member', 'postfix', 'elseif', 'ternary'):

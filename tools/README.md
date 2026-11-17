@@ -14,7 +14,8 @@ implicitly. `validate-public-docs.sh` fails when a public or exported compiler d
 individually callable so failures can be isolated without running a build.
 
 `probe-limits.sh CAMPC STACK` (bash, also under Git bash on Windows) probes the language limits of a
-compiler: 63 levels of expression nesting, 127 levels of statement nesting and chains of 1024 operands, links or
+compiler: 63 levels of expression nesting (parentheses, calls, indexes, casts, prefix operators, assignment right
+operands, conditional true operands and so on), 127 levels of statement nesting and chains of 1024 operands, links or
 arms, each at its maximum, plus the combined probes, one-past-the-limit probes and, with `--group stress`, 20,000-link
 chains. It runs each probe with `CAMPC run` under the given stack size (`ulimit -s` in KB, or `native`, which Windows
 needs) and prints one line per probe. Run `tools/probe-limits.sh` without arguments for the options.
