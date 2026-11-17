@@ -126,7 +126,7 @@ printf '@import("c") @symbol("puts") extern int writeNativeLine(string text);\ne
 printf -- '--artifact exec\n--name arg\narg.camp\n' > "$work/smoke/arg.campbuild"
 printf 'export int main(int value)\n{\n\treturn value + 1;\n}\n' > "$work/smoke/arg.camp"
 printf -- '--artifact exec\n--name trap\ntrap.camp\n' > "$work/smoke/trap.campbuild"
-printf 'export int main()\n{\n\tint[] values = new int[1] finally delete;\n\treturn values[(nuint)5];\n}\n' > "$work/smoke/trap.camp"
+printf 'export int main()\n{\n\tint zero = 0;\n\treturn 7 / zero;\n}\n' > "$work/smoke/trap.camp"
 smoke std-hello 'HELLO WORLD' 0 no "$campc" run smoke/stdhello.campbuild
 smoke hello 'Hello, World!' 42 no "$campc" run smoke/hello.campbuild
 smoke arguments '' 7 no "$campc" run smoke/arg.campbuild --arg 6

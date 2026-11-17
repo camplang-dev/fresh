@@ -106,9 +106,12 @@ These are settled. They are the segment's invariants.
 - The WIR format, verification, materialization, and the C99 and AOT
   backends do not change. Lowering and WIR emission change only in B8N.8a
   to B8N.8c, and only as those stages say. A need to change anything else
-  is a plan change. One exception is recorded: `wstn-c99` emits a sized
+  is a plan change. Two exceptions are recorded. `wstn-c99` emits a sized
   `MEMCPY` for an aggregate assignment through a pointer (queue Q-03,
-  2026-11-16).
+  2026-11-16). Two defects that the three-host qualification found are
+  fixed in lowering and WIR emission before B8N.9: every class object is
+  zeroed before its constructor runs, and a struct that a native function
+  takes by value is passed by value (queue Q-17, 2026-11-16).
 
 ## B8N.1 — Contract and inventory
 
