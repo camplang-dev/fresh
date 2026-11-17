@@ -272,9 +272,21 @@ Work packages in dependency order. Each should be its own stage or ticket set wi
   which made nested member calls exponential (`s.add(s.add(...))`, 14 levels took 5 s, 63 never finished). A
   member call now types them once.
 - `SEMANTIC_SIGNATURE_TEXT_CAPACITY = 256`, `SEMANTIC_EXECUTABLE_TEXT_CAPACITY = 256`.
-- Large frames left off the probed nesting paths (Debug, clang -O0): `ExpressionPostfixBindMemberAccess`
-  9.7 KB, `AppendIndirectCall` 6.1 KB, `validateSemanticCallArguments` 5.3 KB, `lifetimeCheckCall` 5.2 KB;
-  nested calls, member calls and indirect calls at 63 levels pass at 768 KB with the frames as they are.
+- Windows (MSVC, 1 MiB stack, Debug and Release) fits every limit as well: Debug frames are far larger than clang -O0
+  (no slot sharing, a copy per call site), so the nesting paths needed their own splits (`scalarLowerValueCore`,
+  `scalarLowerValueUnary`, `semanticExecutableAppendIndirectCall`, `semanticExecutableLowerKeyword`,
+  `...LowerStatementBody`, `...LowerBlockFrom`). In Release, MSVC folds a helper that sits in the same C file into the
+  caller, so a split inside one file does not shrink the frame: `expressionPostfixBindCallee` was 9168 bytes per call
+  level because the alias lookup (a `SemanticNameScope`, which holds the whole import table) and the call resolution
+  were folded into it. They now live in `camp_expression_call_resolve.camp`, a separate file and so a separate C
+  translation unit, and the level cost dropped from about 16 KB to about 8 KB. Rule for recursive paths: a helper that
+  holds a large local goes into another file; a split inside the same file only helps clang -O0 and MSVC Debug.
+  Measuring a Release frame: relink the objects with `/MAP` (the exe comes out the same size) and resolve the
+  `cdb` `k` offsets against the map; `tmp/BETA-019/s24/win/frames.py`.
+- Large frames left off the probed nesting paths (clang -O0): `ExpressionPostfixBindMemberAccess` 9.7 KB,
+  `validateSemanticCallArguments` 5.3 KB, `lifetimeCheckCall` 5.2 KB; Windows Debug still has
+  `scalarLowerValueMember` (4.4 KB), `semanticExecutableLowerPostfixCall` (3.7 KB), `scalarLowerAggregate` (1.7 KB).
+  Nested calls, member calls and indirect calls at 63 levels pass at 1 MiB on both hosts with the frames as they are.
 - Related B7.23 commits: 7663a4f0 and b3b5f8e3 (Stage 2 caps and capacity), 479abb1b (project references of
   a build outside a `projects` tree), 38e11d62 (WIR string table order made host independent, found by the
   three-host byte comparison).
