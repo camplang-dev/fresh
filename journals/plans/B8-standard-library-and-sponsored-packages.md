@@ -537,24 +537,40 @@ Owner decision 2026-11-15. These items depend on the interpreter executing
 WIR as the host does, which B8N delivers. They are not B8 criteria; B8N.9
 closes each one here, with its evidence.
 
-- [ ] `environmentFilesystemAndFileHandleRoundTrips`, `fileOpenReportsNotFound`
+- [x] `environmentFilesystemAndFileHandleRoundTrips`, `fileOpenReportsNotFound`
   and `directoryIterationAndNoFollowProbes` (`std_io_tests.camp`) pass under
   beta on Windows, Linux, and macOS. They read `errno` through a pointer a
-  native call returns (B8N.4).
-- [ ] `sleepAsyncTimersAndCancellationSmoke` (`std_timing_tests.camp`) passes
+  native call returns (B8N.4). Closed in B8N.9: all 30 comparable library
+  tests pass under beta Release on the three hosts (macOS `n9f`, Windows and
+  Linux `n9e`, 2026-11-17), with no deferred outcome. The Windows run needed
+  the commit that binds every native import before the first native call, so
+  that a lazy symbol lookup no longer clobbers the last-error value
+  (`fileOpenReportsNotFound`).
+- [x] `sleepAsyncTimersAndCancellationSmoke` (`std_timing_tests.camp`) passes
   under beta on Windows, Linux, and macOS. A native timer thread calls
-  interpreted code (B8N.5, B8N.6; tix 7206).
-- [ ] `Storage::grows/*299` and `Storage::grows/*299.2` of the shared
+  interpreted code (B8N.5, B8N.6; tix 7206). Closed in B8N.9: one of the 30
+  comparable library tests that pass on the three hosts (same runs as above).
+- [x] `Storage::grows/*299` and `Storage::grows/*299.2` of the shared
   `tools/test-parity-fixtures/factory-storage` fixture (a child filter over 301
   distinct factory names) match the bootstrap under beta. They run out of the
   4 MiB interpreter arena because frame-local objects are never reclaimed when
   a frame returns (tix f2f6, B8N.2). The bootstrap passes all 819 children of
-  the fixture; the two cases return to `cases.txt` at B8N.9.
-- [ ] `endpointBindingDoesNotAllocateAndFilesStayOpenForTheirOwner` passes
+  the fixture; the two cases return to `cases.txt` at B8N.9. Closed in B8N.9:
+  the two cases are back in `cases.txt` and match the bootstrap under beta
+  Release in the runner parity run on macOS (40 of 40), Linux (40 of 40) and
+  Windows (39 of 39; the one pending case is the bare run of this fixture,
+  BUG-587). The interpreter's frames now return their storage (B8N.8d).
+- [x] `endpointBindingDoesNotAllocateAndFilesStayOpenForTheirOwner` passes
   under beta on Windows. `File.getPosition` passes a structure by value to
-  `SetFilePointerEx` (B8N.4). It passes on Linux and macOS.
-- [ ] The library's native error translation is qualified on the three hosts
-  (the B8.9 work item).
+  `SetFilePointerEx` (B8N.4). It passes on Linux and macOS. Closed in B8N.9:
+  it passes on all three hosts. Lowering did not mark by-value structure
+  arguments of an import, so `SetFilePointerEx` received an address; the
+  side-fix commit `5dfc657a` passes the structure by value.
+- [x] The library's native error translation is qualified on the three hosts
+  (the B8.9 work item). Closed in B8N.9: the complete library suite passes
+  under beta and the bootstrap's comparable totals on macOS, Windows and Linux
+  (beta 30 of 30; bootstrap 32 of 32, the two bootstrap-only layout tests
+  excluded).
 
 ## B8.10 — musl and WASI target levels
 

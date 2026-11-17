@@ -428,18 +428,20 @@ Tests:
 
 Completion criteria:
 
-- [ ] The complete library suite passes under beta on all three hosts with the
+- [x] The complete library suite passes under beta on all three hosts with the
   bootstrap's totals. The only exclusions are the two bootstrap-only layout
   tests.
-- [ ] Every item in the B8 plan's "Deferred to B8N.9" list is marked closed
+- [x] Every item in the B8 plan's "Deferred to B8N.9" list is marked closed
   there, with this stage's evidence.
-- [ ] The complete maintained beta suite passes on all three hosts (accepted
-  exception: `wstn-c99`, dc97), and no golden's expected output changed in
-  this segment.
-- [ ] No tracked current-state document, comment, test name, or diagnostic
+- [x] The complete maintained beta suite passes on all three hosts (accepted
+  exceptions: `wstn-c99`, dc97; on Windows, the 1 MiB main-thread stack
+  overflow of tix 3ea6 in golden groups 01 and 21 and cli-parity
+  `01-1-31`, owner decision 2026-11-17), and no golden's expected output
+  changed in this segment.
+- [x] No tracked current-state document, comment, test name, or diagnostic
   distinguishes interpreter pointers from native pointers, or describes the
   arena, the encoding, or the null and handle rules.
-- [ ] A commit with trailer `Beta-Stage: B8N.9` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8N.9` is reachable from `HEAD`.
 
 ## Segment gate and hands-on result
 

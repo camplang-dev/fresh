@@ -488,7 +488,7 @@ typedef uint64_t ValueSlot;
 
 when all bound scalar and pointer values fit, or a larger union/128-bit slot/opaque-handle representation when required by the selected target. The register's static type determines interpretation.
 
-A flat target may represent ordinary pointers as host addresses into a reserved VM arena. A checked or segmented runtime may use a packed object identifier plus offset. Harvard, banked, or tagged generic pointers may use an opaque target-specific value. The only requirement is preservation of the bound pointer semantics.
+A flat target may represent ordinary pointers as host addresses; Waystone's interpreter does. A checked or segmented runtime may use a packed object identifier plus offset. Harvard, banked, or tagged generic pointers may use an opaque target-specific value. The only requirement is preservation of the bound pointer semantics.
 
 ## 10.3 Per-invocation register banks
 
@@ -2173,7 +2173,7 @@ INT.TO.PTR rA, rB, #conversion8
 
 Implement the semantic profile's implementation-defined pointer/integer conversion under the selected target. The descriptor identifies the exact source and destination types, extension origin, and required diagnostics.
 
-A target may preserve round trips without exposing a simple numeric address. The interpreter may encode handles in `c_uintptr`; the AOT backend emits native conversion instructions or helpers. Unsupported requested conversions cause binding failure.
+A target may preserve round trips without exposing a simple numeric address; a runtime whose pointers are not host addresses may encode them in `c_uintptr`. Waystone's interpreter uses host addresses, so the conversion preserves the address; the AOT backend emits native conversion instructions or helpers. Unsupported requested conversions cause binding failure.
 
 # 28. Pointer instruction semantics
 
@@ -3641,7 +3641,7 @@ STACK.RESET r10
 RET         rResult
 ```
 
-A producer inserts appropriate checks or assumptions for negative/overflowing VLA bounds according to source semantics. The interpreter allocates from the dynamic frame arena; AOT emits a dynamic stack allocation or another target strategy.
+A producer inserts appropriate checks or assumptions for negative/overflowing VLA bounds according to source semantics. The interpreter allocates from dynamic frame storage; AOT emits a dynamic stack allocation or another target strategy.
 
 ## 44.5 Variadic call
 
