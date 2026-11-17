@@ -179,8 +179,14 @@ def chain_probe(kind, n):
         body += '\tint deep = start' + '.next' * (n - 1) + '.value;\n' + ret('deep')
         return main_source(LINK, body), want(7)
     if kind == 'postfix':
-        links = ['.self', '.get()', '[0]']
-        chain = ''.join(links[j % 3] for j in range(n - 1)) + '.value'
+        # A call counts as a link of its own (`.get()` is two: the member and the call), so the chain is built
+        # from links until it holds exactly n of them, the last being `.value`.
+        units, text, count, j = [('.self', 1), ('[0]', 1), ('.get()', 2)], '', 0, 0
+        while count < n - 1:
+            unit, size = units[j % 3]; j += 1
+            if count + size > n - 1: unit, size = '.self', 1
+            text += unit; count += size
+        chain = text + '.value'
         body = '\tNode node = default;\n\tnode.self = &node;\n\tnode.value = 7;\n\tNode* p = &node;\n'
         body += '\tint deep = p' + chain + ';\n' + ret('deep')
         return main_source(NODE, body), want(7)
