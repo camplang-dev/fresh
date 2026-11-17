@@ -125,6 +125,15 @@ def expr_probe(kind, n):
         path = 'a.' * (n - 1) + 'v'
         body = '\tT%d t = %s5%s;\n' % (n, '{ ' * n, ' }' * n) + ret('t.' + path)
         return main_source(types, body), want(5)
+    if kind == 'method':
+        # a receiver call whose argument is the next receiver call: `s.add(s.add(...))`
+        types = 'struct Adder\n{\n\tint offset;\n\tint add(int v) => this.offset + v;\n}\n'
+        body = '\tAdder s = { 1 };\n' + ret('s.add(' * n + '0' + ')' * n)
+        return main_source(types, body), want(n)
+    if kind == 'indirect':
+        # a call through a function value whose argument is the next such call: `f(f(...))`
+        body = '\tfn int(int) f = inc;\n' + ret('f(' * n + '1' + ')' * n)
+        return main_source(PRELUDE, body), want(1 + n)
     text, value = expression(kind, n)
     return main_source(PRELUDE, LOCALS + ret(text)), want(value)
 
@@ -191,7 +200,7 @@ def probes():
     out = []
     def add(name, size, make): out.append((name, overrides.get(name, size), make))
     if group in ('limits', 'all'):
-        for kind in ('paren', 'call', 'index', 'cast', 'lambda', 'prefix', 'init', 'mixed'):
+        for kind in ('paren', 'call', 'index', 'cast', 'lambda', 'prefix', 'init', 'mixed', 'method', 'indirect'):
             add('expr-' + kind, EXPR, lambda n, kind=kind: expr_probe(kind, n))
         add('stmt-mixed', STMT, stmt_probe)
         add('combined-63', 63, combined_probe)

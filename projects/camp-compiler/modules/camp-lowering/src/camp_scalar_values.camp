@@ -1212,7 +1212,7 @@ LoweringValueId scalarLowerValueSetterAssignment(ScalarBodyState* state,
 				|| scalarIsErasedReference(state.shared, setterParameter)))
 		{
 			uint firstReference = setterValueCount;
-			if (!scalarAppendExpandedCallArgument(state, value, setter, argument, block, origin,
+			if (!scalarAppendExpandedCallArgument(state, &value, &setter, &argument, block, origin,
 				setterValues[..], &setterValueCount))
 				return (LoweringValueId)0;
 			assigned = setterValues[firstReference];
@@ -1656,81 +1656,139 @@ LoweringValueId scalarLowerValueAssignThroughTarget(ScalarBodyState* state,
 	return assigned;
 }
 
-/// Lowers direct calls and accessor calls, with interface dispatch and result storage.
+/// What the lowering of one direct call holds from its setup to its emission.
+struct ScalarDirectCall
+{
+	SemanticSignatureDescriptor selected;
+	fixed LoweringValueId[128] arguments;
+	fixed LoweringLocalId[32] resultPointerLocals;
+	SymbolId selectedSymbol;
+	uint argumentCount;
+	uint copyBackStart;
+	LoweringLocalId resultLengthLocal;
+	LoweringLocalId resultStorageLocal;
+	LoweringValueId resultStorage;
+	SemanticTypeId erasedResult;
+	SemanticTypeId resultStorageType;
+	bool externResult;
+	bool arrayResult;
+	bool resultStoragePassed;
+}
+
+/// Lowers direct calls and accessor calls, with interface dispatch and result storage. The call is
+/// lowered in phases, each in a helper, so that the frame of this function, which every nested call
+/// passes through, holds only what the arguments need.
 LoweringValueId scalarLowerValueCall(ScalarBodyState* state, SemanticExecutableValueId id,
 	LoweringBlockId block, SemanticExecutableValueDescriptor value, LoweringOriginId origin,
 	uint index)
 {
+	LoweringValueId special = (LoweringValueId)0;
+	if (scalarLowerSpecialCall(state, id, block, &value, origin, index, &special))
+		return special;
+	ScalarDirectCall call = default;
+	if (!scalarBeginDirectCall(state, &call, &value, block, origin)
+		|| !scalarAppendCallOperands(state, &call, id, block, origin)
+		|| !scalarAppendCallArgumentList(state, &call, id, &value, block, origin))
+		return (LoweringValueId)0;
+	return scalarFinishDirectCall(state, &call, &value, block, origin, index);
+}
+
+/// Lowers a prepared call or a call through an interface. Reports whether it was one of them.
+bool scalarLowerSpecialCall(ScalarBodyState* state, SemanticExecutableValueId id,
+	LoweringBlockId block, SemanticExecutableValueDescriptor* value, LoweringOriginId origin,
+	uint index, LoweringValueId* lowered)
+{
 	if (value.getCallMode() == SemanticExecutableCallMode.PREP_TRANSFORMED)
-		return scalarLowerPreparedCall(state, value, block, origin, index);
-	if (value.getKind() == SemanticExecutableValueKind.DIRECT_CALL
-		&& scalarInterfaceDispatch(state.shared, value))
-		return scalarLowerInterfaceCall(state, value, block, origin, index);
-	SymbolId selectedSymbol = scalarSelectedSymbol(state, value);
-	if ((uint)selectedSymbol == 0) { scalarFail(state.shared,
-		INVALID_REFERENCE, state.executable.getOwner()); return (LoweringValueId)0; }
-	SemanticSignatureDescriptor selected = state.shared.signatures.getSignature(
-		value.getSelectedSignature());
-	bool externResult = scalarSelectedCallIsExtern(state, value);
-	bool arrayResult = !externResult
-		&& value.getCallMode() != SemanticExecutableCallMode.OPAQUE_SURFACE
-		&& scalarSignatureReturnsCompanion(
-		state.shared, selected);
-	fixed LoweringValueId[128] arguments = default;
-	uint argumentCount = 0;
-	LoweringLocalId resultLengthLocal = (LoweringLocalId)0;
-	fixed LoweringLocalId[32] resultPointerLocals = default;
-	// An erased result is written to storage this call provides.
-	SemanticTypeId erasedResult = externResult
-		|| value.getCallMode() == SemanticExecutableCallMode.OPAQUE_SURFACE ? (SemanticTypeId)0
-		: scalarErasedResultType(state.shared, selected);
-	SemanticTypeId resultStorageType = (SemanticTypeId)0;
-	LoweringLocalId resultStorageLocal = (LoweringLocalId)0;
-	LoweringValueId resultStorage = (LoweringValueId)0;
-	if (!erasedResult.isNone())
 	{
-		resultStorage = scalarCreateErasedResultStorage(state, value, selected, erasedResult,
-			block, origin, out resultStorageType, out resultStorageLocal);
-		if ((uint)resultStorage == 0)
-			return (LoweringValueId)0;
+		*lowered = scalarLowerPreparedCall(state, *value, block, origin, index);
+		return true;
 	}
-	bool resultStoragePassed = (uint)resultStorage == 0;
-	uint copyBackStart = state.copyBackCount;
-		for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	if (value.getKind() == SemanticExecutableValueKind.DIRECT_CALL
+		&& scalarInterfaceDispatch(state.shared, *value))
+	{
+		*lowered = scalarLowerInterfaceCall(state, *value, block, origin, index);
+		return true;
+	}
+	return false;
+}
+
+/// Reads the callee of a direct call and prepares the storage of an erased result.
+bool scalarBeginDirectCall(ScalarBodyState* state, ScalarDirectCall* call,
+	SemanticExecutableValueDescriptor* value, LoweringBlockId block, LoweringOriginId origin)
+{
+	call.selectedSymbol = scalarSelectedSymbol(state, *value);
+	if ((uint)call.selectedSymbol == 0) { scalarFail(state.shared,
+		INVALID_REFERENCE, state.executable.getOwner()); return false; }
+	call.selected = state.shared.signatures.getSignature(value.getSelectedSignature());
+	call.externResult = scalarSelectedCallIsExtern(state, *value);
+	call.arrayResult = !call.externResult
+		&& value.getCallMode() != SemanticExecutableCallMode.OPAQUE_SURFACE
+		&& scalarSignatureReturnsCompanion(state.shared, call.selected);
+	// An erased result is written to storage this call provides.
+	call.erasedResult = call.externResult
+		|| value.getCallMode() == SemanticExecutableCallMode.OPAQUE_SURFACE ? (SemanticTypeId)0
+		: scalarErasedResultType(state.shared, call.selected);
+	if (!call.erasedResult.isNone())
+	{
+		call.resultStorage = scalarCreateErasedResultStorage(state, *value, call.selected,
+			call.erasedResult, block, origin, out call.resultStorageType,
+			out call.resultStorageLocal);
+		if ((uint)call.resultStorage == 0)
+			return false;
+	}
+	call.resultStoragePassed = (uint)call.resultStorage == 0;
+	call.copyBackStart = state.copyBackCount;
+	return true;
+}
+
+/// Lowers the operands of a call, its receiver, into argument values.
+bool scalarAppendCallOperands(ScalarBodyState* state, ScalarDirectCall* call,
+	SemanticExecutableValueId id, LoweringBlockId block, LoweringOriginId origin)
+{
+	for (uint operandIndex = 0; operandIndex < state.executable.getOperandCount(); operandIndex++)
+	{
+		SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
+		if (operand.getOwner() != id) continue;
+		SemanticExecutableValueDescriptor source = state.executable.getValue(
+			(uint)operand.getValue() - 1);
+		if (source.getKind() == SemanticExecutableValueKind.FUNCTION_ADDRESS
+			&& source.getReferencedSymbol() == call.selectedSymbol)
+			continue;
+		if (call.argumentCount == 0 && call.selected.getDeclarationForm()
+			== SemanticCallableDeclarationForm.TOP_LEVEL_RECEIVER
+			&& (scalarIsErasedReference(state.shared, state.shared.signatures.getParameter(call.selected.id, 0))
+				|| scalarIsScalarReferenceParameterDescriptor(state.shared, state.shared.signatures.getParameter(call.selected.id, 0))))
 		{
-			SemanticExecutableOperandDescriptor operand = state.executable.getOperand(operandIndex);
-			if (operand.getOwner() != id) continue;
-			SemanticExecutableValueDescriptor source = state.executable.getValue(
-				(uint)operand.getValue() - 1);
-			if (source.getKind() == SemanticExecutableValueKind.FUNCTION_ADDRESS
-				&& source.getReferencedSymbol() == selectedSymbol)
-				continue;
-			if (argumentCount == 0 && selected.getDeclarationForm()
-				== SemanticCallableDeclarationForm.TOP_LEVEL_RECEIVER
-				&& (scalarIsErasedReference(state.shared, state.shared.signatures.getParameter(selected.id, 0))
-					|| scalarIsScalarReferenceParameterDescriptor(state.shared, state.shared.signatures.getParameter(selected.id, 0))))
-			{
-				arguments[argumentCount++] = scalarLowerErasedArgument(state, operand.getValue(), false, block, origin);
-				if (state.shared.failed) return (LoweringValueId)0;
-				continue;
-			}
-			uint operandStart = argumentCount;
-			if (!scalarAppendExpandedValue(state, operand.getValue(), block,
-				arguments[..], &argumentCount))
-				return (LoweringValueId)0;
-			// A struct a call returns is storage its callee releases as it returns, and a later
-			// operand of this call may reuse that space, so the receiver is copied to this frame.
-			if (argumentCount == operandStart + 1)
-			{
-				arguments[operandStart] = scalarOwnCallResultStorage(state, source,
-					arguments[operandStart], block, origin);
-				if ((uint)arguments[operandStart] == 0 || state.shared.failed)
-					return (LoweringValueId)0;
-			}
+			call.arguments[call.argumentCount++] = scalarLowerErasedArgument(state, operand.getValue(), false, block, origin);
+			if (state.shared.failed) return false;
+			continue;
 		}
-	// The binder appends a `within` context after the arguments written in the call, but the callee
+		uint operandStart = call.argumentCount;
+		if (!scalarAppendExpandedValue(state, operand.getValue(), block,
+			call.arguments[..], &call.argumentCount))
+			return false;
+		// A struct a call returns is storage its callee releases as it returns, and a later
+		// operand of this call may reuse that space, so the receiver is copied to this frame.
+		if (call.argumentCount == operandStart + 1)
+		{
+			call.arguments[operandStart] = scalarOwnCallResultStorage(state, source,
+				call.arguments[operandStart], block, origin);
+			if ((uint)call.arguments[operandStart] == 0 || state.shared.failed)
+				return false;
+		}
+	}
+	return true;
+}
+
+/// Lowers the written arguments of a call in the order of its parameters, then the slots the call
+/// supplies itself, such as the result storage, the result companion and the capabilities.
+bool scalarAppendCallArgumentList(ScalarBodyState* state, ScalarDirectCall* call,
+	SemanticExecutableValueId id, SemanticExecutableValueDescriptor* value, LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	// The binder appends a `within` context after the call.arguments written in the call, but the callee
 	// declares it where the source did, which can be before a source parameter or a `thrown` slot.
-	// Written arguments keep their order; only the context moves to its declared position.
+	// Written call.arguments keep their order; only the context moves to its declared position.
 	fixed uint[128] argumentOrder = default;
 	uint orderedCount = 0;
 	for (uint candidateIndex = 0;
@@ -1741,22 +1799,22 @@ LoweringValueId scalarLowerValueCall(ScalarBodyState* state, SemanticExecutableV
 		if (orderedCount == argumentOrder.length)
 		{
 			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
-			return (LoweringValueId)0;
+			return false;
 		}
 		argumentOrder[orderedCount++] = candidateIndex;
 	}
 	for (uint position = 1; position < orderedCount; position++)
 	{
 		SemanticExecutableArgumentDescriptor moved = state.executable.getArgument(argumentOrder[position]);
-		if (!scalarArgumentIsCallWithin(state, value, selected, moved))
+		if (!scalarArgumentIsCallWithin(state, *value, call.selected, moved))
 			continue;
 		SemanticParameterDescriptor movedParameter = state.shared.signatures.getParameter(
-			selected.getId(), moved.getOrdinal());
+			call.selected.getId(), moved.getOrdinal());
 		uint target = position;
 		while (target != 0)
 		{
 			SemanticParameterDescriptor before = default;
-			if (!scalarCallArgumentParameterOf(state, value, selected,
+			if (!scalarCallArgumentParameterOf(state, *value, call.selected,
 				state.executable.getArgument(argumentOrder[target - 1]), out before)
 				|| before.getOrdinal() < movedParameter.getOrdinal())
 				break;
@@ -1771,72 +1829,80 @@ LoweringValueId scalarLowerValueCall(ScalarBodyState* state, SemanticExecutableV
 	{
 		SemanticExecutableArgumentDescriptor argument = state.executable.getArgument(
 			argumentOrder[orderedIndex]);
-		if (arrayResult && (uint)resultLengthLocal == 0
-			&& scalarArgumentIsSupplied(state, selected, argument)
+		if (call.arrayResult && (uint)call.resultLengthLocal == 0
+			&& scalarArgumentIsSupplied(state, call.selected, argument)
 			&& !scalarAppendResultCompanionAddress(state, block, origin,
-				scalarSignatureCompanionResult(state.shared, selected), arguments[..],
-				&argumentCount, out resultLengthLocal, resultPointerLocals[..]))
-			return (LoweringValueId)0;
-		if (!resultStoragePassed && scalarArgumentIsSupplied(state, selected, argument))
+				scalarSignatureCompanionResult(state.shared, call.selected), call.arguments[..],
+				&call.argumentCount, out call.resultLengthLocal, call.resultPointerLocals[..]))
+			return false;
+		if (!call.resultStoragePassed && scalarArgumentIsSupplied(state, call.selected, argument))
 		{
-			arguments[argumentCount++] = resultStorage;
-			resultStoragePassed = true;
+			call.arguments[call.argumentCount++] = call.resultStorage;
+			call.resultStoragePassed = true;
 		}
-		if (!scalarAppendExpandedCallArgument(state, value, selected, argument, block,
-			origin, arguments[..], &argumentCount))
-			return (LoweringValueId)0;
+		if (!scalarAppendExpandedCallArgument(state, value, &call.selected, &argument, block,
+			origin, call.arguments[..], &call.argumentCount))
+			return false;
 	}
-	if (!resultStoragePassed)
+	if (!call.resultStoragePassed)
 	{
-		if (argumentCount == arguments.length)
+		if (call.argumentCount == call.arguments.length)
 		{
 			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
-			return (LoweringValueId)0;
+			return false;
 		}
-		arguments[argumentCount++] = resultStorage;
+		call.arguments[call.argumentCount++] = call.resultStorage;
 	}
-	if (arrayResult && (uint)resultLengthLocal == 0 && !scalarAppendResultCompanionAddress(state, block, origin,
-		scalarSignatureCompanionResult(state.shared, selected), arguments[..],
-		&argumentCount, out resultLengthLocal, resultPointerLocals[..]))
-		return (LoweringValueId)0;
-	argumentCount = scalarAppendCallCapabilities(state, value, selected, block,
-		arguments[..], argumentCount);
+	if (call.arrayResult && (uint)call.resultLengthLocal == 0 && !scalarAppendResultCompanionAddress(state, block, origin,
+		scalarSignatureCompanionResult(state.shared, call.selected), call.arguments[..],
+		&call.argumentCount, out call.resultLengthLocal, call.resultPointerLocals[..]))
+		return false;
+	call.argumentCount = scalarAppendCallCapabilities(state, *value, call.selected, block,
+		call.arguments[..], call.argumentCount);
 	if (state.shared.failed)
-		return (LoweringValueId)0;
+		return false;
+	return true;
+}
+
+/// Emits the call once its arguments are lowered, and reads its result.
+LoweringValueId scalarFinishDirectCall(ScalarBodyState* state, ScalarDirectCall* call,
+	SemanticExecutableValueDescriptor* value, LoweringBlockId block, LoweringOriginId origin,
+	uint index)
+{
 	IntrinsicAtomicKind intrinsicAtomic;
-	if (tryFindIntrinsicAtomicIdentity(scalarFindSymbol(state.shared, selectedSymbol).getNativeName(),
+	if (tryFindIntrinsicAtomicIdentity(scalarFindSymbol(state.shared, call.selectedSymbol).getNativeName(),
 		out intrinsicAtomic))
 		return scalarLowerIntrinsicAtomicCall(state, block, origin, value.getType(),
-			intrinsicAtomic, arguments[..], argumentCount, index);
+			intrinsicAtomic, call.arguments[..], call.argumentCount, index);
 	IntrinsicLogIdentity intrinsicLog;
-	if (tryFindIntrinsicLogIdentity(scalarFindSymbol(state.shared, selectedSymbol).getNativeName(),
+	if (tryFindIntrinsicLogIdentity(scalarFindSymbol(state.shared, call.selectedSymbol).getNativeName(),
 		out intrinsicLog))
-		return scalarLowerIntrinsicLogCall(state, block, origin, intrinsicLog, arguments[..],
-			argumentCount);
+		return scalarLowerIntrinsicLogCall(state, block, origin, intrinsicLog, call.arguments[..],
+			call.argumentCount);
 	// A virtual method is called through its own body, the dispatch stub of the declaration
 	// that introduced its slot; only a non-virtual `base` call names the implementation.
 	LoweringOperandKind calleeKind = LoweringOperandKind.SYMBOL;
-	SymbolId calleeSymbol = selectedSymbol;
+	SymbolId calleeSymbol = call.selectedSymbol;
 	if (value.getKind() == SemanticExecutableValueKind.DIRECT_CALL
-		&& scalarIsVirtualClassMethod(state.shared, selected))
+		&& scalarIsVirtualClassMethod(state.shared, call.selected))
 	{
 		if (value.getCallMode() == SemanticExecutableCallMode.NON_VIRTUAL)
 			calleeKind = LoweringOperandKind.IMPLEMENTATION;
 		else
-			calleeSymbol = scalarCalleeSymbol(state, value, selectedSymbol);
+			calleeSymbol = scalarCalleeSymbol(state, *value, call.selectedSymbol);
 	}
 	LoweringOperandId first = state.shared.builder.appendOperand(calleeKind,
 		(uint)calleeSymbol);
-	for (uint argumentIndex = 0; argumentIndex < argumentCount; argumentIndex++)
-		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)arguments[argumentIndex]);
-	if (!erasedResult.isNone())
+	for (uint argumentIndex = 0; argumentIndex < call.argumentCount; argumentIndex++)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)call.arguments[argumentIndex]);
+	if (!call.erasedResult.isNone())
 	{
 		scalarEmitVoid(state, block, LoweringOpcode.CALL_DIRECT, origin, first,
-			argumentCount + 1, value.getSelectedCallSpec().runtimePlanKey);
-		if (state.shared.failed || !scalarCopyBackErasedArguments(state, block, origin, copyBackStart))
+			call.argumentCount + 1, value.getSelectedCallSpec().runtimePlanKey);
+		if (state.shared.failed || !scalarCopyBackErasedArguments(state, block, origin, call.copyBackStart))
 			return (LoweringValueId)0;
-		return scalarReadErasedResult(state, resultStorage, resultStorageType,
-			resultStorageLocal, block, origin, index);
+		return scalarReadErasedResult(state, call.resultStorage, call.resultStorageType,
+			call.resultStorageLocal, block, origin, index);
 	}
 	LoweringScalarType resultScalar = default;
 	if (!scalarClassifyType(state.shared, scalarBodyType(state, value.getType()), out resultScalar))
@@ -1845,26 +1911,26 @@ LoweringValueId scalarLowerValueCall(ScalarBodyState* state, SemanticExecutableV
 		scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
 		return (LoweringValueId)0;
 	}
-	bool externCall = externResult;
+	bool externCall = call.externResult;
 	CallSpecResult callSpec = value.getSelectedCallSpec();
 	LoweringOpcode callOpcode = externCall ? LoweringOpcode.CALL_EXTERN
 		: LoweringOpcode.CALL_DIRECT;
 	if (resultScalar.getKind() == LoweringScalarKind.VOID)
 	{
 		LoweringInstructionId emitted = scalarEmitVoid(state, block, callOpcode, origin, first,
-			argumentCount + 1, value.getSelectedCallSpec().runtimePlanKey);
+			call.argumentCount + 1, value.getSelectedCallSpec().runtimePlanKey);
 		if (externCall)
-			scalarAttachNativeImport(state, emitted, selectedSymbol, value.getSelectedSignature(), callSpec);
-		scalarCopyBackErasedArguments(state, block, origin, copyBackStart);
+			scalarAttachNativeImport(state, emitted, call.selectedSymbol, value.getSelectedSignature(), callSpec);
+		scalarCopyBackErasedArguments(state, block, origin, call.copyBackStart);
 		return (LoweringValueId)0;
 	}
-	SemanticTypeId carrierResult = arrayResult ? (SemanticTypeId)0
-		: scalarCallCarrierType(state, value, selected, selected.getCallResultType());
+	SemanticTypeId carrierResult = call.arrayResult ? (SemanticTypeId)0
+		: scalarCallCarrierType(state, *value, call.selected, call.selected.getCallResultType());
 	LoweringValueId result = scalarEmitValue(state, block, callOpcode,
-		LoweringOperationKind.NONE, (arrayResult ? semanticExpandedLeafType(state.shared.types,
-			scalarSignatureCompanionResult(state.shared, selected), 0, state.shared.target)
+		LoweringOperationKind.NONE, (call.arrayResult ? semanticExpandedLeafType(state.shared.types,
+			scalarSignatureCompanionResult(state.shared, call.selected), 0, state.shared.target)
 			: carrierResult.isNone() ? value.getType() : carrierResult), LoweringValueCategory.CALL_RESULT,
-		origin, first, argumentCount + 1, index,
+		origin, first, call.argumentCount + 1, index,
 		value.getSelectedCallSpec().runtimePlanKey);
 	if ((uint)result != 0 && !carrierResult.isNone())
 	{
@@ -1873,19 +1939,19 @@ LoweringValueId scalarLowerValueCall(ScalarBodyState* state, SemanticExecutableV
 			value.getType());
 		if ((uint)decoded == 0 || state.shared.failed)
 			return (LoweringValueId)0;
-		scalarCopyBackErasedArguments(state, block, origin, copyBackStart);
+		scalarCopyBackErasedArguments(state, block, origin, call.copyBackStart);
 		state.values[index] = decoded;
 		return decoded;
 	}
-	if (!scalarCopyBackErasedArguments(state, block, origin, copyBackStart))
+	if (!scalarCopyBackErasedArguments(state, block, origin, call.copyBackStart))
 		return (LoweringValueId)0;
 	if (externCall && (uint)result != 0)
 		scalarAttachNativeImport(state, state.shared.builder.getValue((uint)result - 1).getDefinition(),
-			selectedSymbol, value.getSelectedSignature(), callSpec);
-	if ((uint)result != 0 && arrayResult)
+			call.selectedSymbol, value.getSelectedSignature(), callSpec);
+	if ((uint)result != 0 && call.arrayResult)
 	{
-		result = scalarReadBoundaryResult(state, scalarSignatureCompanionResult(state.shared, selected),
-			result, resultPointerLocals[..], resultLengthLocal, block, origin, index);
+		result = scalarReadBoundaryResult(state, scalarSignatureCompanionResult(state.shared, call.selected),
+			result, call.resultPointerLocals[..], call.resultLengthLocal, block, origin, index);
 	}
 	return result;
 }

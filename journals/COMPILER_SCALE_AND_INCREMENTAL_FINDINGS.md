@@ -256,11 +256,25 @@ Work packages in dependency order. Each should be its own stage or ticket set wi
 
 ## 9. Current state of the tree
 
-- Caps in the source: `PARSER_MAX_DEPTH = 64`, `PARSER_MAX_CHAIN = 256`, `PARSER_MAX_POSTFIX_CHAIN = 100`,
-  `PARSER_MAX_TREE_DEPTH = 320` (`camp-syntax/src/camp_parser_model.camp`).
+- Language minimums (steering 24, tix 3ea6): 63 levels of expression nesting, 127 levels of statement
+  nesting, chains of 1024 operands, links or arms. The parser counts them in `camp-syntax/src/camp_parser_model.camp`:
+  `PARSER_MAX_EXPRESSION_DEPTH = 63`, `PARSER_MAX_STATEMENT_DEPTH = 127`, `PARSER_MAX_DECLARATION_DEPTH = 64`,
+  `PARSER_MAX_OPERAND_DEPTH = 63`, `PARSER_MAX_TYPE_DEPTH = 64`, `PARSER_MAX_STACK_DEPTH = 1024`. Chain limits
+  no longer exist (`PARSER_MAX_CHAIN`, `PARSER_MAX_POSTFIX_CHAIN` and `PARSER_MAX_TREE_DEPTH` are gone).
+- Work packages 1, 3, 4 and 8 are done: binary, postfix, `else if` and conditional chains are walked without
+  recursion in parser, binder, lowering and the name table; the frames of the nesting path were cut (cold code
+  out of the recursive functions, helpers taking pointers, state structs for cross-phase locals) until every
+  limit fits Debug `campc` under `ulimit -s 768` on macOS; `tools/probe-limits.sh` is the scaling gate.
+  Packages 2, 5 and 6 are partly met: nesting works at the language minimums, but section 5's quadratic scans
+  remain (1024-link postfix compiles in 40 s Debug, 10 s Release on macOS; owner ruling: no stress probes beyond
+  the guaranteed sizes).
+- A member call typed its arguments twice per level (once as a call on the primary, once as the member call),
+  which made nested member calls exponential (`s.add(s.add(...))`, 14 levels took 5 s, 63 never finished). A
+  member call now types them once.
 - `SEMANTIC_SIGNATURE_TEXT_CAPACITY = 256`, `SEMANTIC_EXECUTABLE_TEXT_CAPACITY = 256`.
-- Known failing on Windows until work packages 1, 3 and 5 land: golden 01-1-31 in Release; `camp-wir`
-  (`wirRegisterSpill`) and camp-testsuite groups 01 and 21 in Debug.
+- Large frames left off the probed nesting paths (Debug, clang -O0): `ExpressionPostfixBindMemberAccess`
+  9.7 KB, `AppendIndirectCall` 6.1 KB, `validateSemanticCallArguments` 5.3 KB, `lifetimeCheckCall` 5.2 KB;
+  nested calls, member calls and indirect calls at 63 levels pass at 768 KB with the frames as they are.
 - Related B7.23 commits: 7663a4f0 and b3b5f8e3 (Stage 2 caps and capacity), 479abb1b (project references of
   a build outside a `projects` tree), 38e11d62 (WIR string table order made host independent, found by the
   three-host byte comparison).
