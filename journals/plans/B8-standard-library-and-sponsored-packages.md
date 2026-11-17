@@ -572,34 +572,12 @@ closes each one here, with its evidence.
   (beta 30 of 30; bootstrap 32 of 32, the two bootstrap-only layout tests
   excluded).
 
-## B8.10 — musl and WASI target levels
+## B8.10 — Moved to B10.12
 
-Entry: the bootstrap provides a musl target and the shared library carries musl
-bindings. The stage may not start before B8.9 passes.
-
-Work:
-
-- musl: bind the musl alternative, materialize the library for the musl target,
-  build the beta compiler for musl with the bootstrap's musl target, and run
-  the library suite through beta on a musl lane.
-- WASI: bind the WASI alternative and materialize the library for the WASI
-  target. Executing WASI artifacts belongs to B10.12.
-
-Tests:
-
-- Target-selection and materialization checks for both targets from a primary
-  host, and the complete library suite on the musl lane.
-
-Completion criteria:
-
-- [ ] The musl alternative binds, verifies, and materializes, and the complete
-  library suite passes through beta on the musl lane with the bootstrap's
-  totals for that lane, apart from the tests deferred to B8N.9, which the
-  stage that next qualifies musl re-runs.
-- [ ] The WASI alternative binds, verifies, and materializes with only its own
-  imports, and its execution qualification is recorded in B0 against B10.12.
-- [ ] Neither target is described as supported beyond the level proven here.
-- [ ] A commit with trailer `Beta-Stage: B8.10` is reachable from `HEAD`.
+Owner decision 2026-11-17: the musl and WASI target levels are stage B10.12,
+with this stage's work, tests and criteria. The bootstrap has no musl target
+yet. This decision is the owner's waiver for B8.11's musl criterion, and it
+names B10.
 
 ## B8.11 — Segment gate and refactoring review
 

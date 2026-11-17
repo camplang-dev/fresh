@@ -19,7 +19,7 @@ of one Camp compiler service.
 - B9 is checked as the day-to-day development milestone and supplies complete
   interpreted build/run/test, mixed source/WIR dependencies, sponsored packages,
   and the near-bootstrap-parity LSP.
-- The compiler API may evolve through B10.17. B10.18 freezes the complete v1
+- The compiler API may evolve through B10.18. B10.19 freezes the complete v1
   surface only after package, debug, coverage, AOT, and publication result shapes
   exist.
 
@@ -66,7 +66,7 @@ Work:
   authenticated/integrity-checked acquisition, explicit restore/install,
   offline cache use, dry-run, yank/recovery behavior, and streamed large inputs.
 - Publish portable WIR/source/docs first; later native variants extend the same
-  identity model after B10.14.
+  identity model after B10.15.
 
 Tests:
 
@@ -314,7 +314,37 @@ Completion criteria:
   provenance.
 - [ ] A commit with trailer `Beta-Stage: B10.11` is reachable from `HEAD`.
 
-## B10.12 — WASI artifact support
+## B10.12 — musl and WASI target levels
+
+Moved from B8.10 (owner decision 2026-11-17).
+
+Entry: the bootstrap provides a musl target and the shared library carries
+musl bindings.
+
+Work:
+
+- musl: bind the musl alternative, materialize the library for the musl target,
+  build the beta compiler for musl with the bootstrap's musl target, and run
+  the library suite through beta on a musl lane.
+- WASI: bind the WASI alternative and materialize the library for the WASI
+  target. Executing WASI artifacts belongs to B10.13.
+
+Tests:
+
+- Target-selection and materialization checks for both targets from a primary
+  host, and the complete library suite on the musl lane.
+
+Completion criteria:
+
+- [ ] The musl alternative binds, verifies, and materializes, and the complete
+  library suite passes through beta on the musl lane with the bootstrap's
+  totals for that lane.
+- [ ] The WASI alternative binds, verifies, and materializes with only its own
+  imports, and its execution qualification is recorded in B0 against B10.13.
+- [ ] Neither target is described as supported beyond the level proven here.
+- [ ] A commit with trailer `Beta-Stage: B10.12` is reachable from `HEAD`.
+
+## B10.13 — WASI artifact support
 
 Work:
 
@@ -335,9 +365,9 @@ Completion criteria:
   publication.
 - [ ] WASI manifests and portable metadata retain correct target and dependency
   identities.
-- [ ] A commit with trailer `Beta-Stage: B10.12` is reachable from `HEAD`.
+- [ ] A commit with trailer `Beta-Stage: B10.13` is reachable from `HEAD`.
 
-## B10.13 — Native multi-input closure, libraries, and companions
+## B10.14 — Native multi-input closure, libraries, and companions
 
 Work:
 
@@ -359,9 +389,9 @@ Completion criteria:
   exposing the complete source-equivalent Camp API/docs/conditions.
 - [ ] Corrupt or mismatched native/metadata/manifest/target components fail
   before consumer link.
-- [ ] A commit with trailer `Beta-Stage: B10.13` is reachable from `HEAD`.
+- [ ] A commit with trailer `Beta-Stage: B10.14` is reachable from `HEAD`.
 
-## B10.14 — Camp native build/publication and no-C packaging
+## B10.15 — Camp native build/publication and no-C packaging
 
 Work:
 
@@ -392,9 +422,9 @@ Completion criteria:
 - [ ] Extern calls with `thrown` slots and native-invoked callbacks over a
   Camp-built shared library deliver errors and run cleanup exactly once, in the
   interpreter and in the native form.
-- [ ] A commit with trailer `Beta-Stage: B10.14` is reachable from `HEAD`.
+- [ ] A commit with trailer `Beta-Stage: B10.15` is reachable from `HEAD`.
 
-## B10.15 — Generated C declarations and static Waystone embedding
+## B10.16 — Generated C declarations and static Waystone embedding
 
 Work:
 
@@ -415,9 +445,9 @@ Completion criteria:
   build/run/debug scenarios on Windows, macOS, and Linux.
 - [ ] API changes produce exact corresponding generated declaration and
   compatibility-check changes.
-- [ ] A commit with trailer `Beta-Stage: B10.15` is reachable from `HEAD`.
+- [ ] A commit with trailer `Beta-Stage: B10.16` is reachable from `HEAD`.
 
-## B10.16 — GC-friendly C# wrapper
+## B10.17 — GC-friendly C# wrapper
 
 Work:
 
@@ -438,9 +468,9 @@ Completion criteria:
   pressure behaviors match the documented wrapper contract.
 - [ ] ABI/layout/callback tests pass on supported Windows, macOS, and Linux
   runtimes.
-- [ ] A commit with trailer `Beta-Stage: B10.16` is reachable from `HEAD`.
+- [ ] A commit with trailer `Beta-Stage: B10.17` is reachable from `HEAD`.
 
-## B10.17 — Basic legacy IDE and legacy resource profiles
+## B10.18 — Basic legacy IDE and legacy resource profiles
 
 Work:
 
@@ -462,9 +492,9 @@ Completion criteria:
   working no-mapping buffered path and 32-bit-or-smaller IDs.
 - [ ] Unsupported historical environments/features are stated truthfully rather
   than inferred from modern-host success.
-- [ ] A commit with trailer `Beta-Stage: B10.17` is reachable from `HEAD`.
+- [ ] A commit with trailer `Beta-Stage: B10.18` is reachable from `HEAD`.
 
-## B10.18 — Production CLI and v1 compiler API/ABI freeze
+## B10.19 — Production CLI and v1 compiler API/ABI freeze
 
 Work:
 
@@ -491,9 +521,9 @@ Completion criteria:
   breaking/additive fixtures.
 - [ ] Every CLI command maps to named public APIs and passes stable output/exit/
   response-file/documentation goldens on all three hosts.
-- [ ] A commit with trailer `Beta-Stage: B10.18` is reachable from `HEAD`.
+- [ ] A commit with trailer `Beta-Stage: B10.19` is reachable from `HEAD`.
 
-## B10.19 — Concurrency, cancellation, hostile input, and artifact atomicity
+## B10.20 — Concurrency, cancellation, hostile input, and artifact atomicity
 
 Work:
 
@@ -514,9 +544,9 @@ Completion criteria:
   preserves the prior snapshot, with no starvation beyond the scheduler bound.
 - [ ] The same service succeeds on a known-good project after every recoverable
   failure fixture.
-- [ ] A commit with trailer `Beta-Stage: B10.19` is reachable from `HEAD`.
+- [ ] A commit with trailer `Beta-Stage: B10.20` is reachable from `HEAD`.
 
-## B10.20 — Advanced-product matrix and refactoring gate
+## B10.21 — Advanced-product matrix and refactoring gate
 
 Work:
 
@@ -541,7 +571,7 @@ Completion criteria:
   regression.
 - [ ] The B10 debt register has no gate blocker and every accepted gate-scoped
   refactor has tests.
-- [ ] A commit with trailer `Beta-Stage: B10.20` is reachable from `HEAD`.
+- [ ] A commit with trailer `Beta-Stage: B10.21` is reachable from `HEAD`.
 
 ## Segment gate and hands-on result
 

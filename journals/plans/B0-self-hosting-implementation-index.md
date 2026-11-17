@@ -122,7 +122,7 @@ is the authority for closure.
 | Compiler `DBG.*` | B6 Waystone substrate, Camp projection/DAP B10 |
 | Compiler `API.*`, `FFI.*` | foundations B5–B9, freeze/foreign clients B10 |
 | Compiler `FRONT.*` | CLI foundations B7–B9, LSP B9, remaining clients B10 |
-| Compiler `STDC.*` | source rewrite in the bootstrap's library before B8; beta compilation and qualification B8; WASI execution B10.12; AOT/interpreter parity B10 |
+| Compiler `STDC.*` | source rewrite in the bootstrap's library before B8; beta compilation and qualification B8; WASI execution B10.13; AOT/interpreter parity B10 |
 | Compiler `PKG.*` | B6, executable/package consumption B9, publication B10 |
 | Compiler `ROB.*`, `COMPAT.*` | introduced in B2–B7, exercised B8–B9, hardened/frozen B10 |
 | Compiler `ENG-C.*`, `CG*.*` | each applicable gate; final audit B11.8–B11.9 |
@@ -282,7 +282,7 @@ Completed stages retain their historical estimate columns:
 
 The C-free standard-library rewrite is done in the bootstrap's repository
 before B8 starts. B8 synchronizes that source and makes beta compile and test
-it. WASI execution of the library is owned by B10.12.
+it. WASI execution of the library is owned by B10.13.
 
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
@@ -295,12 +295,12 @@ it. WASI execution of the library is owned by B10.12.
 | [x] | B8.7 | Complete `campc test` parity, including factory tests | 7 | 7 | 5 | 8 |
 | [x] | B8.8 | Pass the standard-library suite on the implementation host | 4 | 8 | 9 | 9 |
 | [x] | B8.9 | Qualify the library and runner on Windows, Linux, and macOS | 2 | 7 | 10 | 9 |
-| [ ] | B8.10 | Prove the musl and WASI target levels | 3 | 7 | 9 | 8 |
 | [ ] | B8.11 | Close the segment gate and refactoring review | 2 | 7 | 9 | 10 |
 
 Owner decision 2026-11-15: four library tests that need native execution are
 deferred to B8N.9 (the B8 plan's "Deferred to B8N.9" list), and package WIR
-for the library (formerly B8.8a) is B9.1a.
+for the library (formerly B8.8a) is B9.1a. Owner decision 2026-11-17:
+the musl and WASI target levels (formerly B8.10) are B10.12.
 
 - [ ] **B8 segment gate complete**
 
@@ -362,15 +362,16 @@ interpreter lock for native threads.
 | [ ] | B10.9 | Implement COFF objects and Windows linking | 8 | 9 | 10 | 9 |
 | [ ] | B10.10 | Implement ELF32/ELF64 objects and Linux linking | 8 | 9 | 9 | 9 |
 | [ ] | B10.11 | Implement Mach-O x64/arm64 objects and macOS linking | 8 | 9 | 9 | 9 |
-| [ ] | B10.12 | Implement WASI artifact support | 6 | 8 | 7 | 8 |
-| [ ] | B10.13 | Complete native multi-input closure, libraries, companions, and manifests | 8 | 9 | 6 | 9 |
-| [ ] | B10.14 | Complete Camp native build/publication and no-C packaging | 8 | 9 | 7 | 10 |
-| [ ] | B10.15 | Generate C declarations and qualify static Waystone embedding | 7 | 8 | 7 | 9 |
-| [ ] | B10.16 | Complete the GC-friendly C# wrapper | 6 | 7 | 5 | 7 |
-| [ ] | B10.17 | Complete the basic legacy IDE and legacy resource profiles | 7 | 8 | 9 | 8 |
-| [ ] | B10.18 | Finish the production CLI and freeze the v1 compiler API/ABI | 6 | 9 | 8 | 10 |
-| [ ] | B10.19 | Harden concurrency, cancellation, hostile input, and artifact atomicity | 7 | 9 | 10 | 10 |
-| [ ] | B10.20 | Close the advanced-product matrix and refactoring gate | 3 | 8 | 10 | 10 |
+| [ ] | B10.12 | Prove the musl and WASI target levels | 3 | 7 | 9 | 8 |
+| [ ] | B10.13 | Implement WASI artifact support | 6 | 8 | 7 | 8 |
+| [ ] | B10.14 | Complete native multi-input closure, libraries, companions, and manifests | 8 | 9 | 6 | 9 |
+| [ ] | B10.15 | Complete Camp native build/publication and no-C packaging | 8 | 9 | 7 | 10 |
+| [ ] | B10.16 | Generate C declarations and qualify static Waystone embedding | 7 | 8 | 7 | 9 |
+| [ ] | B10.17 | Complete the GC-friendly C# wrapper | 6 | 7 | 5 | 7 |
+| [ ] | B10.18 | Complete the basic legacy IDE and legacy resource profiles | 7 | 8 | 9 | 8 |
+| [ ] | B10.19 | Finish the production CLI and freeze the v1 compiler API/ABI | 6 | 9 | 8 | 10 |
+| [ ] | B10.20 | Harden concurrency, cancellation, hostile input, and artifact atomicity | 7 | 9 | 10 | 10 |
+| [ ] | B10.21 | Close the advanced-product matrix and refactoring gate | 3 | 8 | 10 | 10 |
 
 - [ ] **B10 segment gate complete**
 
