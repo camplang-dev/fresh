@@ -77,6 +77,13 @@ struct SemanticExecutableBindState
 	/// While the call of an `await` is lowered: the syntax of the call and the completion that `await`
 	/// supplies as its last argument.
 	SyntaxId awaitCall;
+	/// The inner step of a postfix chain whose value is already lowered, and that value. Lowering the
+	/// step above takes it instead of lowering the step again, which is how a chain of any length
+	/// lowers from its first step outward in a loop rather than one recursion level per link.
+	SyntaxId loweredChainStep;
+	SemanticExecutableValueId loweredChainValue;
+	/// The context type the value of [loweredChainStep] was lowered with.
+	SemanticTypeId loweredChainContext;
 	SemanticExecutableValueId awaitCompletion;
 	/// Set when the async function being bound only completes by handing its own completion to an awaited
 	/// call (tail await forwarding), so it runs as an ordinary function with no frame.
@@ -3132,6 +3139,133 @@ SemanticExecutableValueId semanticExecutableLowerExpression(
 	SemanticExecutableLocalId constructionDestination = (SemanticExecutableLocalId)0,
 	SemanticExecutableValueId constructionTarget = (SemanticExecutableValueId)0,
 	SemanticExecutableValueId withinContext = (SemanticExecutableValueId)0)
+{
+	if (expression.id != (SyntaxId)0 && state.loweredChainStep == expression.id
+		&& contextType == state.loweredChainContext
+		&& constructionDestination.isNone() && constructionTarget.isNone()
+		&& withinContext.isNone())
+	{
+		state.loweredChainStep = (SyntaxId)0;
+		return state.loweredChainValue;
+	}
+	SyntaxNodeDescriptor chainChild = semanticExecutableChainChild(state, expression);
+	if (chainChild.id == (SyntaxId)0 || state.loweredChainStep == chainChild.id)
+		return semanticExecutableLowerExpressionSpilled(state, expression, contextType,
+			constructionDestination, constructionTarget, withinContext);
+	// The top of a chain: lower its steps first, innermost outward. A pending step of an enclosing
+	// chain is set aside while this chain lowers, and restored after.
+	SyntaxId savedStep = state.loweredChainStep;
+	SemanticExecutableValueId savedValue = state.loweredChainValue;
+	SemanticTypeId savedContext = state.loweredChainContext;
+	state.loweredChainStep = (SyntaxId)0;
+	semanticExecutableLowerChainSteps(state, expression, contextType);
+	SemanticExecutableValueId lowered = semanticExecutableLowerExpressionSpilled(state, expression,
+		contextType, constructionDestination, constructionTarget, withinContext);
+	state.loweredChainStep = savedStep;
+	state.loweredChainValue = savedValue;
+	state.loweredChainContext = savedContext;
+	return lowered;
+}
+
+// The step of a chain that [node] continues through: the receiver of a postfix step that is itself a
+// postfix step, or the false arm of a conditional that is itself a conditional. None otherwise.
+SyntaxNodeDescriptor semanticExecutableChainChild(SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor node)
+{
+	if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION)
+	{
+		SyntaxNodeDescriptor receiver = bodyFirstDirectNode(state.tree, node);
+		return receiver.kind == SyntaxNodeKind.POSTFIX_EXPRESSION ? receiver : default;
+	}
+	if (node.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION && !semanticAsyncSpillActive(state))
+	{
+		SyntaxNodeDescriptor arm = expressionNthChildExpression(state.tree, node, 2);
+		return arm.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION ? arm : default;
+	}
+	return default;
+}
+
+// The context type a conditional hands to its false arm, as lowering the conditional with
+// [contextType] computes it: the type the conditional yields, when that is a number or an
+// aggregate target, else none.
+SemanticTypeId semanticExecutableConditionalArmContext(SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor conditional, SemanticTypeId contextType)
+{
+	contextType = semanticErasedPayload(state.types, contextType);
+	SemanticTypeId valueType = semanticExecutableBound(state, conditional.id).type;
+	SemanticTypeId yielded = valueType;
+	if (!semanticAggregateTargetType(state.types, contextType).isNone())
+		yielded = contextType;
+	else if (semanticExecutableTypeIsNumeric(state.types, contextType)
+		&& (semanticExecutableTypeIsNumeric(state.types, valueType) || valueType.isNone()))
+		yielded = contextType;
+	else if (valueType.isNone() && !contextType.isNone() && semanticCallableTypeKind(
+		state.types.getType(semanticCallableCarrier(state.types, contextType)).getKind()))
+		yielded = contextType;
+	if (!semanticAggregateTargetType(state.types, yielded).isNone()
+		|| semanticExecutableTypeIsNumeric(state.types, yielded))
+		return yielded;
+	return (SemanticTypeId)0;
+}
+
+// Lowers the steps of the chain below [top], innermost first, and leaves the value of the step just
+// under [top] in the state for [top] to take. Each step finds the value of the step below it there,
+// so no step recurses into the one below.
+void semanticExecutableLowerChainSteps(SemanticExecutableBindState* state, SyntaxNodeDescriptor top,
+	SemanticTypeId topContext)
+{
+	uint count = 0;
+	SyntaxNodeDescriptor step = top;
+	while (semanticExecutableChainChild(state, step).id != (SyntaxId)0)
+	{
+		step = semanticExecutableChainChild(state, step);
+		count++;
+	}
+	if (count == 0)
+		return;
+	// The context each step is lowered with, from the top down; a postfix step has none.
+	SemanticTypeId[] contexts = default;
+	if (top.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+	{
+		contexts = within (state.analysis.ownerAllocator) new SemanticTypeId[count];
+		if (contexts.elements == null)
+			return;
+		SyntaxNodeDescriptor walk = top;
+		SemanticTypeId context = topContext;
+		for (uint level = 0; level < count; level++)
+		{
+			context = semanticExecutableConditionalArmContext(state, walk, context);
+			contexts[level] = context;
+			walk = semanticExecutableChainChild(state, walk);
+		}
+	}
+	uint level = count;
+	SemanticTypeId context = contexts.elements == null ? (SemanticTypeId)0 : contexts[level - 1];
+	SemanticExecutableValueId value = semanticExecutableLowerExpression(state, step, context);
+	while (level > 1)
+	{
+		level--;
+		state.loweredChainStep = step.id;
+		state.loweredChainValue = value;
+		state.loweredChainContext = context;
+		step = state.tree.getParent(step.id);
+		context = contexts.elements == null ? (SemanticTypeId)0 : contexts[level - 1];
+		value = semanticExecutableLowerExpression(state, step, context);
+	}
+	state.loweredChainStep = step.id;
+	state.loweredChainValue = value;
+	state.loweredChainContext = context;
+	if (contexts.elements != null)
+		within (state.analysis.ownerAllocator) delete contexts;
+}
+
+SemanticExecutableValueId semanticExecutableLowerExpressionSpilled(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId contextType,
+	SemanticExecutableLocalId constructionDestination,
+	SemanticExecutableValueId constructionTarget,
+	SemanticExecutableValueId withinContext)
 {
 	// In the body of an async function that awaits, an expression keeps the order the language gives it
 	// around each `await` it holds (see camp_await_spill.camp).

@@ -2476,13 +2476,36 @@ void validateSemanticInitializerValue(
 	bool callArgument = false,
 	bool constofExempt = false)
 {
-	if (destination.isNone())
+	if (validateSemanticValueEntry(state, &initializer, &destination, declaration, callArgument,
+		&constofExempt))
 		return;
+	if (validateSemanticConditionalArms(state, initializer, destination, callArgument,
+		constofExempt))
+		return;
+	validateSemanticInitializerBody(state, initializer, destination, declaration, callArgument);
+}
+
+/// Prepares the initializer and its destination for the checks of validateSemanticInitializerValue:
+/// strips what does not matter to them and settles the checks that need nothing more. Returns
+/// whether the value is already settled.
+bool validateSemanticValueEntry(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor* initializerRef,
+	SemanticTypeId* destinationRef,
+	SyntaxNodeDescriptor declaration,
+	bool callArgument,
+	bool* constofExemptRef)
+{
+	SyntaxNodeDescriptor initializer = *initializerRef;
+	SemanticTypeId destination = *destinationRef;
+	bool constofExempt = *constofExemptRef;
+	if (destination.isNone())
+		return true;
 	// An `auto` local takes the type of its initializer, so there is no declared slot to follow.
 	constofExempt = constofExempt || bodyDeclaresAuto(state, declaration);
 	if (!callArgument && !constofExempt
 		&& validateSemanticConstofStore(state, initializer, destination))
-		return;
+		return true;
 	// Literal fitting and aggregate checks apply to the type an alias selects.
 	SemanticTypeCreateResult canonicalDestination = state.types.canonicalType(destination,
 		state.target);
@@ -2493,7 +2516,7 @@ void validateSemanticInitializerValue(
 	// The marker and a malformed list are checked on their own, once, wherever they are written.
 	if (initializer.kind == SyntaxNodeKind.INITIALIZER_LIST
 		&& (braceListIsMarker(state.tree, initializer) || braceListIsMalformed(state.tree, initializer)))
-		return;
+		return true;
 	// A `void[]` has no element size to place positional elements by; `{ elements, length }` still names a view.
 	if (initializer.kind == SyntaxNodeKind.INITIALIZER_LIST
 		&& semanticIsOpaqueArray(state.types, destination)
@@ -2502,16 +2525,28 @@ void validateSemanticInitializerValue(
 	{
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.OPAQUE_ARRAY_INITIALIZER,
 			initializer.span);
-		return;
+		return true;
 	}
 	// Parentheses around a conditional leave its arms converting to the target on their own.
 	while (initializer.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION
 		&& expressionFirstChildExpression(state.tree, initializer).kind
 			== SyntaxNodeKind.CONDITIONAL_EXPRESSION)
 		initializer = expressionFirstChildExpression(state.tree, initializer);
-	if (validateSemanticConditionalArms(state, initializer, destination, callArgument,
-		constofExempt))
-		return;
+	*initializerRef = initializer;
+	*destinationRef = destination;
+	*constofExemptRef = constofExempt;
+	return false;
+}
+
+/// Checks an initializer against its destination once validateSemanticValueEntry has prepared both
+/// and the initializer is not a conditional.
+void validateSemanticInitializerBody(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor initializer,
+	SemanticTypeId destination,
+	SyntaxNodeDescriptor declaration,
+	bool callArgument)
+{
 	if (braceListIsPositional(state.tree, initializer))
 		bodyMarkTargetedArray(state, initializer);
 	if (bodyFixedArrayLiteralHandled(state, initializer, destination))
@@ -2647,15 +2682,30 @@ bool validateSemanticConditionalArms(
 {
 	if (expression.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION)
 		return false;
-	bodyMarkTargetedArray(state, expression);
-	if (bodyFunctionArmsForDelegate(state, expression, destination))
-		return true;
-	for (uint arm = 1; arm <= 2; arm++)
+	// The arms of a chain of conditionals nest through the false arm, which is checked here in a loop;
+	// only the true arm, an operand level, recurses.
+	SyntaxNodeDescriptor current = expression;
+	while (true)
 	{
-		SyntaxNodeDescriptor value = expressionNthChildExpression(state.tree, expression, arm);
-		if (value.id != (SyntaxId)0)
-			validateSemanticInitializerValue(state, value, destination, default, callArgument,
+		bodyMarkTargetedArray(state, current);
+		if (bodyFunctionArmsForDelegate(state, current, destination))
+			return true;
+		SyntaxNodeDescriptor first = expressionNthChildExpression(state.tree, current, 1);
+		if (first.id != (SyntaxId)0)
+			validateSemanticInitializerValue(state, first, destination, default, callArgument,
 				constofExempt);
+		SyntaxNodeDescriptor second = expressionNthChildExpression(state.tree, current, 2);
+		if (second.id == (SyntaxId)0)
+			return true;
+		if (validateSemanticValueEntry(state, &second, &destination, default, callArgument,
+			&constofExempt))
+			return true;
+		if (second.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+		{
+			validateSemanticInitializerBody(state, second, destination, default, callArgument);
+			return true;
+		}
+		current = second;
 	}
 	return true;
 }
@@ -8095,15 +8145,20 @@ internal uint bodyLastIdentifier(
 {
 	LexedDocument* lexical = tree.getLexedDocumentAt(node.span.start);
 	SyntaxToken selected = default;
-	for (uint index = bodyTokenIndexAtOrAfter(lexical, node.span.start); index < lexical.getTokenCount(); index++)
+	// The last identifier is found by walking back from the end of the span, so a node that holds a
+	// long chain costs the distance to its last identifier rather than its whole length.
+	uint first = bodyTokenIndexAtOrAfter(lexical, node.span.start);
+	for (uint index = bodyTokenIndexAtOrAfter(lexical, node.span.start + node.span.length);
+		index > first; index--)
 	{
 		SyntaxToken token = default;
-		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
-			continue;
-		if (token.span.start >= node.span.start + node.span.length)
-			break;
-		if (token.kind == SyntaxTokenKind.IDENTIFIER)
+		if (lexical.getToken(index - 1, out token) && token.kind == SyntaxTokenKind.IDENTIFIER
+			&& token.span.start >= node.span.start
+			&& token.span.start < node.span.start + node.span.length)
+		{
 			selected = token;
+			break;
+		}
 	}
 	uint required = 0;
 	if (selected.span.length != 0)
