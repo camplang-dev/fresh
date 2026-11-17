@@ -66,8 +66,9 @@ def main_source(prelude, body):
     return prelude + 'export int main()\n{\n' + body + '}\n'
 
 def ret(expr):
-    # The result is masked to 0..63 and shifted into 20..83 so that a failed compile (exit code 1) never matches.
-    return '\treturn ((' + expr + ' + 0) & 63) + 20;\n'
+    # The expression is the whole initializer of `v`, so that the probe's own wrapper adds no nesting level. The
+    # result is masked to 0..63 and shifted into 20..83 so that a failed compile (exit code 1) never matches.
+    return '\tint result = ' + expr + ';\n\treturn (result & 63) + 20;\n'
 
 def want(value):
     return (value & 63) + 20

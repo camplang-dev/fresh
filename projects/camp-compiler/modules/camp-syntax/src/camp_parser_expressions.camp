@@ -110,7 +110,7 @@ uint parseSyntaxUnaryPrefix(SyntaxParserState* state)
 	{
 		parserExpect(state, "(");
 		if (!parserIs(state, ")"))
-			parseSyntaxExpression(state);
+			parseSyntaxNestedExpression(state);
 		parserExpect(state, ")");
 	}
 	else if (parserIs(state, "await") || parserIs(state, "postpone") || parserIs(state, "throw"))
@@ -127,10 +127,13 @@ uint parseSyntaxUnaryExpression(SyntaxParserState* state)
 		expression = parseSyntaxPostfixExpression(state);
 	else
 	{
+		if (!parserEnterExpression(state))
+			return uint.MAX;
 		ParserNodeMark mark = parserBeginNode(state, SyntaxNodeKind.UNARY_EXPRESSION);
 		parseSyntaxUnaryPrefix(state);
 		parseSyntaxUnaryOperand(state);
 		expression = parserFinishNode(state, mark);
+		parserLeaveExpression(state);
 	}
 	if (expression == uint.MAX || !parserIs(state, "finally"))
 		return expression;
@@ -146,13 +149,13 @@ void parseSyntaxUnaryOperand(SyntaxParserState* state)
 {
 	if (parserStartsUnaryPrefix(state))
 	{
-		if (!parserEnterRecursion(state))
+		if (!parserEnterExpression(state))
 			return;
 		ParserNodeMark mark = parserBeginNode(state, SyntaxNodeKind.UNARY_EXPRESSION);
 		parseSyntaxUnaryPrefix(state);
 		parseSyntaxUnaryOperand(state);
 		parserFinishNode(state, mark);
-		parserLeaveRecursion(state);
+		parserLeaveExpression(state);
 		return;
 	}
 	uint expression = parseSyntaxPostfixExpression(state);
@@ -206,11 +209,9 @@ uint parseSyntaxBinaryExpression(SyntaxParserState* state)
 		parserAddMissing(state, ParserDiagnosticCode.EXPECTED_EXPRESSION,
 			ParserDiagnosticDetail.EXPRESSION_AFTER_BINARY_OPERATOR);
 	parserFinishNode(state, part);
-	uint parts = 1;
+	// A chain of operands is a loop, whatever its length: it is not a nesting level.
 	while (true)
 	{
-		if (++parts > PARSER_MAX_CHAIN)
-			parserReportDepthLimit(state);
 		ParserCheckpoint next = parserCheckpoint(state);
 		ParserNodeMark nextPart = parserBeginNode(state, SyntaxNodeKind.BINARY_EXPRESSION_PART);
 		ParserNodeMark nextOperator = parserBeginNode(state, SyntaxNodeKind.BINARY_OPERATOR);
@@ -232,19 +233,68 @@ uint parseSyntaxBinaryExpression(SyntaxParserState* state)
 	return parserFinishNode(state, binary);
 }
 
+/// Parses a conditional expression, and a chain `a ? b : c ? d : e` of them without recursing per arm.
+/// @remarks A conditional nests in the false operand of the one before it, so the nodes of a chain are
+/// built right-nested, as a recursive parse would build them. The loop keeps one node open at a time: it
+/// replaces the open node with the one nested in it, and finishes the others in order when the chain ends.
 uint parseSyntaxConditionalExpression(SyntaxParserState* state)
 {
 	uint condition = parseSyntaxBinaryExpression(state);
 	if (condition == uint.MAX || !parserIs(state, "?"))
 		return condition;
-	ParserNodeMark mark = parserWrapNode(state, SyntaxNodeKind.CONDITIONAL_EXPRESSION, condition);
-	parserTake(state);
-	if (parseSyntaxExpression(state) == uint.MAX)
-		parserAddMissing(state, ParserDiagnosticCode.EXPECTED_EXPRESSION);
-	parserExpect(state, ":");
-	if (parseSyntaxExpression(state) == uint.MAX)
-		parserAddMissing(state, ParserDiagnosticCode.EXPECTED_EXPRESSION);
-	return parserFinishNode(state, mark);
+	ParserNodeMark head = parserWrapNode(state, SyntaxNodeKind.CONDITIONAL_EXPRESSION, condition);
+	ParserNodeMark current = head;
+	uint nested = 0;
+	while (true)
+	{
+		parserTake(state);
+		if (parseSyntaxOperandExpression(state) == uint.MAX)
+			parserAddMissing(state, ParserDiagnosticCode.EXPECTED_EXPRESSION);
+		parserExpect(state, ":");
+		// The false operand is an expression. It is a conditional of its own when a binary operand is followed
+		// by `?`; otherwise it ends the chain, and the rest of the expression grammar applies to it.
+		if (parserIsOperator(state, "..") || state.stackDepth < 2)
+		{
+			if (parseSyntaxExpression(state) == uint.MAX)
+				parserAddMissing(state, ParserDiagnosticCode.EXPECTED_EXPRESSION);
+			break;
+		}
+		uint lambda = tryParseSyntaxLambdaExpression(state);
+		if (lambda != uint.MAX)
+		{
+			parseSyntaxCommaTail(state, lambda);
+			break;
+		}
+		uint armCondition = parseSyntaxBinaryExpression(state);
+		if (armCondition == uint.MAX)
+		{
+			parserAddMissing(state, ParserDiagnosticCode.EXPECTED_EXPRESSION);
+			break;
+		}
+		if (!parserIs(state, "?"))
+		{
+			parseSyntaxCommaTail(
+				state,
+				parseSyntaxRangeTail(state, parseSyntaxAssignmentTail(state, armCondition)));
+			break;
+		}
+		ParserNodeMark inner = parserWrapNode(state, SyntaxNodeKind.CONDITIONAL_EXPRESSION, armCondition);
+		if (inner.index == uint.MAX)
+			break;
+		// Replace the open node of the arm above with the nested one, which keeps the stack of open nodes flat.
+		state.openNodes[state.stackDepth - 2] = inner.index;
+		state.stackDepth--;
+		current = inner;
+		nested++;
+	}
+	uint result = parserFinishNode(state, current);
+	uint node = current.index;
+	for (uint remaining = nested; remaining != 0; remaining--)
+	{
+		node = state.tree.builderParent(node);
+		state.tree.finishNode(node, state.cursor);
+	}
+	return nested == 0 ? result : head.index;
 }
 
 internal uint parseSyntaxAssignmentExpression(SyntaxParserState* state)
@@ -252,6 +302,12 @@ internal uint parseSyntaxAssignmentExpression(SyntaxParserState* state)
 	uint left = parseSyntaxConditionalExpression(state);
 	if (left == uint.MAX)
 		return uint.MAX;
+	return parseSyntaxAssignmentTail(state, left);
+}
+
+/// Parses `= value` after [left] when it follows, and returns the assignment or [left].
+uint parseSyntaxAssignmentTail(SyntaxParserState* state, uint left)
+{
 	ParserCheckpoint checkpoint = parserCheckpoint(state);
 	ParserNodeMark assignment = parserWrapNode(state, SyntaxNodeKind.ASSIGNMENT_EXPRESSION, left);
 	ParserNodeMark operatorNode = parserBeginNode(state, SyntaxNodeKind.ASSIGNMENT_OPERATOR);
@@ -261,7 +317,7 @@ internal uint parseSyntaxAssignmentExpression(SyntaxParserState* state)
 		return left;
 	}
 	parserFinishNode(state, operatorNode);
-	if (parseSyntaxExpression(state) == uint.MAX)
+	if (parseSyntaxOperandExpression(state) == uint.MAX)
 		parserAddMissing(state, ParserDiagnosticCode.EXPECTED_EXPRESSION);
 	return parserFinishNode(state, assignment);
 }
@@ -277,7 +333,15 @@ uint parseSyntaxRangeOrAssignmentExpression(SyntaxParserState* state)
 		return parserFinishNode(state, leading);
 	}
 	uint start = parseSyntaxAssignmentExpression(state);
-	if (start == uint.MAX || !parserIsOperator(state, ".."))
+	if (start == uint.MAX)
+		return start;
+	return parseSyntaxRangeTail(state, start);
+}
+
+/// Parses `..end` after [start] when it follows, and returns the range or [start].
+uint parseSyntaxRangeTail(SyntaxParserState* state, uint start)
+{
+	if (!parserIsOperator(state, ".."))
 		return start;
 	ParserNodeMark range = parserWrapNode(state, SyntaxNodeKind.RANGE_EXPRESSION, start);
 	parserTakeOperator(state, "..");
@@ -292,16 +356,41 @@ internal uint parseSyntaxExpressionItem(SyntaxParserState* state)
 	return lambda != uint.MAX ? lambda : parseSyntaxRangeOrAssignmentExpression(state);
 }
 
+/// Parses an expression that sits inside another one, as one more level of nesting.
+internal uint parseSyntaxNestedExpression(SyntaxParserState* state)
+{
+	if (!parserEnterExpression(state))
+		return uint.MAX;
+	uint result = parseSyntaxExpression(state);
+	parserLeaveExpression(state);
+	return result;
+}
+
+/// Parses the true operand of a conditional or the right operand of an assignment, which recurse without being
+/// one of the levels the language counts, and so have a depth limit of their own.
+internal uint parseSyntaxOperandExpression(SyntaxParserState* state)
+{
+	if (!parserEnterOperand(state))
+		return uint.MAX;
+	uint result = parseSyntaxExpression(state);
+	parserLeaveOperand(state);
+	return result;
+}
+
+/// Parses a full expression. The caller counts the level when the expression nests inside another.
 internal uint parseSyntaxExpression(SyntaxParserState* state)
 {
-	if (!parserEnterRecursion(state))
-		return uint.MAX;
 	uint first = parseSyntaxExpressionItem(state);
-	if (first == uint.MAX || !parserIs(state, ","))
-	{
-		parserLeaveRecursion(state);
+	if (first == uint.MAX)
 		return first;
-	}
+	return parseSyntaxCommaTail(state, first);
+}
+
+/// Parses `, item` after [first] when it follows, and returns the comma expression or [first].
+uint parseSyntaxCommaTail(SyntaxParserState* state, uint first)
+{
+	if (!parserIs(state, ","))
+		return first;
 	ParserNodeMark comma = parserWrapNode(state, SyntaxNodeKind.COMMA_EXPRESSION, first);
 	while (parserTakeIf(state, ","))
 	{
@@ -311,9 +400,7 @@ internal uint parseSyntaxExpression(SyntaxParserState* state)
 			break;
 		}
 	}
-	uint result = parserFinishNode(state, comma);
-	parserLeaveRecursion(state);
-	return result;
+	return parserFinishNode(state, comma);
 }
 
 bool parserCanStartPostfix(SyntaxParserState* state)
@@ -444,8 +531,6 @@ uint parseSyntaxPostfixExpression(SyntaxParserState* state)
 			break;
 		unit = parserPostfixUnitAfter(unit, kind);
 		count++;
-		if (count > PARSER_MAX_POSTFIX_CHAIN)
-			parserReportDepthLimit(state);
 	}
 	if (count == 0)
 	{
@@ -594,7 +679,7 @@ uint tryParseAllocatedInterpolation(SyntaxParserState* state)
 	if (parserTakeIf(state, "within"))
 	{
 		parserExpect(state, "(");
-		parseSyntaxExpression(state);
+		parseSyntaxNestedExpression(state);
 		parserExpect(state, ")");
 	}
 	if (!parserTakeIf(state, "new") && !parserTakeIf(state, "stackalloc"))
@@ -629,7 +714,7 @@ void parseSyntaxInterpolationHole(
 	uint start,
 	uint end)
 {
-	if (state.recursionDepth >= PARSER_MAX_DEPTH)
+	if (state.expressionDepth >= PARSER_MAX_EXPRESSION_DEPTH)
 	{
 		appendSyntaxInterpolationSegment(
 			state,
@@ -641,7 +726,11 @@ void parseSyntaxInterpolationHole(
 	SyntaxTreeCreateResult parsed = within (state.allocator)
 		parseSyntaxExpressionFragment(
 			state.source[start..end],
-			state.recursionDepth + 1);
+			state.expressionDepth + 1,
+			state.statementDepth,
+			state.typeDepth,
+			state.operandDepth,
+			state.declarationDepth);
 	if (!parsed.succeeded())
 	{
 		state.resourceFailed = true;
@@ -735,10 +824,10 @@ void parseSyntaxInterpolatedStringSegments(
 
 uint parseSyntaxParenthesizedCastOrGroup(SyntaxParserState* state)
 {
-	if (!parserEnterRecursion(state))
+	if (!parserEnterExpression(state))
 		return uint.MAX;
 	uint result = parseSyntaxParenthesizedCastOrGroupCore(state);
-	parserLeaveRecursion(state);
+	parserLeaveExpression(state);
 	return result;
 }
 
@@ -877,6 +966,8 @@ uint parseSyntaxExpressionList(
 	SyntaxParserState* state,
 	const char[] close)
 {
+	if (!parserEnterExpression(state))
+		return uint.MAX;
 	ParserNodeMark list = parserBeginNode(state, SyntaxNodeKind.EXPRESSION_LIST);
 	while (!parserAtEnd(state) && !parserIs(state, close))
 	{
@@ -885,13 +976,17 @@ uint parseSyntaxExpressionList(
 		if (!parserTakeIf(state, ","))
 			break;
 	}
-	return parserFinishNode(state, list);
+	uint result = parserFinishNode(state, list);
+	parserLeaveExpression(state);
+	return result;
 }
 
 internal uint parseSyntaxArgumentList(
 	SyntaxParserState* state,
 	const char[] close)
 {
+	if (!parserEnterExpression(state))
+		return uint.MAX;
 	ParserNodeMark list = parserBeginNode(state, SyntaxNodeKind.ARGUMENT_LIST);
 	while (!parserAtEnd(state) && !parserIs(state, close))
 	{
@@ -902,7 +997,9 @@ internal uint parseSyntaxArgumentList(
 		if (!parserTakeIf(state, ","))
 			break;
 	}
-	return parserFinishNode(state, list);
+	uint result = parserFinishNode(state, list);
+	parserLeaveExpression(state);
+	return result;
 }
 
 uint parseSyntaxArgument(SyntaxParserState* state)
@@ -946,6 +1043,15 @@ void parserSkipMarkerRemainder(SyntaxParserState* state)
 }
 
 uint parseSyntaxInitializerList(SyntaxParserState* state)
+{
+	if (!parserEnterExpression(state))
+		return uint.MAX;
+	uint result = parseSyntaxInitializerListCore(state);
+	parserLeaveExpression(state);
+	return result;
+}
+
+uint parseSyntaxInitializerListCore(SyntaxParserState* state)
 {
 	ParserNodeMark initializer = parserBeginNode(state, SyntaxNodeKind.INITIALIZER_LIST);
 	parserExpect(state, "{");
@@ -1021,7 +1127,7 @@ uint tryParseSyntaxConstructionExpression(SyntaxParserState* state)
 	if (parserTakeIf(state, "within"))
 	{
 		parserExpect(state, "(");
-		if (parseSyntaxExpression(state) == uint.MAX)
+		if (parseSyntaxNestedExpression(state) == uint.MAX)
 			parserAddMissing(state, ParserDiagnosticCode.EXPECTED_EXPRESSION);
 		parserExpect(state, ")");
 	}
@@ -1043,7 +1149,7 @@ uint tryParseSyntaxConstructionExpression(SyntaxParserState* state)
 	if (parserTakeIf(state, "["))
 	{
 		if (!parserIs(state, "]"))
-			parseSyntaxExpression(state);
+			parseSyntaxNestedExpression(state);
 		parserExpect(state, "]");
 	}
 	else
@@ -1065,7 +1171,7 @@ uint tryParseSyntaxLambdaExpression(SyntaxParserState* state)
 	if (parserTakeIf(state, "within"))
 	{
 		parserExpect(state, "(");
-		parseSyntaxExpression(state);
+		parseSyntaxNestedExpression(state);
 		parserExpect(state, ")");
 	}
 	if (parserTakeIf(state, "new"))
@@ -1115,10 +1221,14 @@ uint tryParseSyntaxLambdaExpression(SyntaxParserState* state)
 
 uint parseSyntaxLambdaBody(SyntaxParserState* state)
 {
+	if (!parserEnterExpression(state))
+		return uint.MAX;
 	ParserNodeMark body = parserBeginNode(state, SyntaxNodeKind.LAMBDA_BODY);
 	if (parserIs(state, "{") || parserIsOperator(state, "=>"))
-		parseSyntaxMethodBody(state);
+		parseSyntaxMethodBody(state, true);
 	else if (parseSyntaxExpressionItem(state) == uint.MAX)
 		parserAddMissing(state, ParserDiagnosticCode.EXPECTED_EXPRESSION);
-	return parserFinishNode(state, body);
+	uint result = parserFinishNode(state, body);
+	parserLeaveExpression(state);
+	return result;
 }
