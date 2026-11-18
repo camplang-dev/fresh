@@ -8,10 +8,17 @@ public escaped class SymbolIndex
 	Allocator* ownerAllocator;
 	escaped SymbolRecord[] records;
 	uint recordCount;
-	fixed uint[SYMBOL_NAME_SLOT_COUNT] nameSlots;
-	// Per owner-and-name hash bucket, the first and last record in identifier order.
-	fixed uint[SYMBOL_NAME_SLOT_COUNT] bucketHeads;
-	fixed uint[SYMBOL_NAME_SLOT_COUNT] bucketTails;
+	// The hash tables share one length, [slotCount], which grows with the records. [nameSlots] is open
+	// addressing for duplicate names; each pair of heads and tails holds, per bucket, the first and last
+	// record in identifier order of one chain: owner and name, native name, callable identity.
+	uint slotCount;
+	escaped uint[] nameSlots;
+	escaped uint[] bucketHeads;
+	escaped uint[] bucketTails;
+	escaped uint[] nativeHeads;
+	escaped uint[] nativeTails;
+	escaped uint[] identityHeads;
+	escaped uint[] identityTails;
 	escaped SymbolFileShard[] files;
 	uint fileCount;
 	escaped SymbolDiagnostic[] diagnostics;
@@ -25,12 +32,7 @@ public escaped class SymbolIndex
 	{
 		this.ownerAllocator = this.allocator;
 		this.availability = new ConditionalAvailabilityTable();
-		for (uint slot = 0; slot < this.nameSlots.length; slot++)
-		{
-			this.nameSlots[slot] = 0;
-			this.bucketHeads[slot] = 0;
-			this.bucketTails[slot] = 0;
-		}
+		this.allocateSlotTables(SYMBOL_INITIAL_SLOT_COUNT);
 	}
 
 	public ~SymbolIndex()
@@ -50,6 +52,7 @@ public escaped class SymbolIndex
 			delete this.diagnostics;
 			delete this.files;
 			delete this.records;
+			this.releaseSlotTables();
 		}
 	}
 
@@ -164,7 +167,7 @@ public escaped class SymbolIndex
 		SymbolDescriptor inaccessible = default;
 		uint accessibleCount = 0;
 		// Matches share one hash bucket, whose chain keeps identifier order.
-		uint next = this.bucketHeads[symbolTextHash(owner, name) % (uint)this.bucketHeads.length];
+		uint next = this.slotCount == 0 ? 0 : this.bucketHeads[symbolTextHash(owner, name) % this.slotCount];
 		while (next != 0)
 		{
 			SymbolRecord* record = &this.records[next - 1];
@@ -947,7 +950,8 @@ public escaped class SymbolIndex
 
 	SymbolId appendSymbol(SymbolDescriptor descriptor, string aliasTarget)
 	{
-		if (this.recordCount == SYMBOL_MAX_RECORDS || !this.ensureRecordCapacity())
+		if (this.recordCount == SYMBOL_MAX_RECORDS || !this.ensureRecordCapacity()
+			|| !this.ensureSlotCapacity())
 			return (SymbolId)0;
 		string name = within (this.ownerAllocator) copySymbolPath(descriptor.name);
 		string nativeName = within (this.ownerAllocator)
@@ -975,10 +979,10 @@ public escaped class SymbolIndex
 		SymbolId nativeDuplicate = this.findNativeDuplicate(descriptor, nativeHash);
 		// BUG-222: a lifetime-only fence avoids a bootstrap-emitted C struct cast.
 		this.records[this.recordCount++] = { (escaped)descriptor, (escaped string)target, 0,
-			nameHash, nativeHash, identityHash };
-		this.linkNameBucket(descriptor);
+			nameHash, nativeHash, identityHash, 0, 0 };
+		this.linkRecord(this.recordCount - 1);
 		if ((uint)duplicate == 0)
-			this.insertNameSlot(descriptor);
+			this.insertNameSlot(descriptor, nameHash);
 		if ((uint)duplicate != 0 && !this.appendDiagnostic(this.makeDuplicateDiagnostic(descriptor, duplicate)))
 			return (SymbolId)0;
 		if ((uint)disjointDuplicate != 0
@@ -1018,11 +1022,14 @@ public escaped class SymbolIndex
 		uint identityLength = 0;
 		if (!this.writeCallableIdentity(descriptor, identity, &identityLength))
 			return (SymbolId)0;
-		for (uint index = 0; index < this.recordCount; index++)
+		uint next = this.identityHeads[identityHash % this.slotCount];
+		while (next != 0)
 		{
-			if (this.records[index].identityHash != identityHash)
+			SymbolRecord* priorRecord = &this.records[next - 1];
+			next = priorRecord.identityNext;
+			if (priorRecord.identityHash != identityHash)
 				continue;
-			SymbolDescriptor prior = this.records[index].descriptor;
+			SymbolDescriptor prior = priorRecord.descriptor;
 			if (((uint)prior.contract.collisionDomains
 				& (uint)SymbolCollisionDomain.CALLABLE) == 0)
 				continue;
@@ -1087,11 +1094,14 @@ public escaped class SymbolIndex
 			& (uint)SymbolCollisionDomain.NATIVE) == 0
 			|| isReservedAtomicNativeName(descriptor.nativeName))
 			return (SymbolId)0;
-		for (uint index = 0; index < this.recordCount; index++)
+		uint next = this.nativeHeads[nativeHash % this.slotCount];
+		while (next != 0)
 		{
-			if (this.records[index].nativeHash != nativeHash)
+			SymbolRecord* priorRecord = &this.records[next - 1];
+			next = priorRecord.nativeNext;
+			if (priorRecord.nativeHash != nativeHash)
 				continue;
-			SymbolDescriptor prior = this.records[index].descriptor;
+			SymbolDescriptor prior = priorRecord.descriptor;
 			if (((uint)prior.contract.collisionDomains
 				& (uint)SymbolCollisionDomain.NATIVE) != 0
 				&& symbolStringsEqual(prior.nativeName, descriptor.nativeName)
@@ -1122,8 +1132,7 @@ public escaped class SymbolIndex
 		if (((uint)descriptor.contract.collisionDomains
 			& (uint)SymbolCollisionDomain.SOURCE_NAME) == 0)
 			return (SymbolId)0;
-		uint slot = symbolTextHash(descriptor.owner, descriptor.name)
-			% (uint)this.nameSlots.length;
+		uint slot = symbolTextHash(descriptor.owner, descriptor.name) % this.slotCount;
 		while (this.nameSlots[slot] != 0)
 		{
 			SymbolDescriptor prior = this.records[this.nameSlots[slot] - 1].descriptor;
@@ -1136,7 +1145,7 @@ public escaped class SymbolIndex
 				&& this.availability.mayOverlap(prior.contract.availability,
 					descriptor.contract.availability))
 				return prior.id;
-			slot = (slot + 1) % (uint)this.nameSlots.length;
+			slot = (slot + 1) % this.slotCount;
 		}
 		return (SymbolId)0;
 	}
@@ -1148,11 +1157,14 @@ public escaped class SymbolIndex
 			|| ((uint)descriptor.contract.collisionDomains
 				& (uint)SymbolCollisionDomain.SOURCE_NAME) == 0)
 			return (SymbolId)0;
-		for (uint index = 0; index < this.recordCount; index++)
+		uint next = this.bucketHeads[nameHash % this.slotCount];
+		while (next != 0)
 		{
-			if (this.records[index].nameHash != nameHash)
+			SymbolRecord* priorRecord = &this.records[next - 1];
+			next = priorRecord.bucketNext;
+			if (priorRecord.nameHash != nameHash)
 				continue;
-			SymbolDescriptor prior = this.records[index].descriptor;
+			SymbolDescriptor prior = priorRecord.descriptor;
 			if (prior.contract.origin == SymbolOriginKind.AUTHORED
 				&& prior.kind != NAMESPACE && prior.kind != OVERLOAD
 				&& prior.owner == descriptor.owner
@@ -1172,11 +1184,14 @@ public escaped class SymbolIndex
 		if (((uint)descriptor.contract.collisionDomains
 			& (uint)SymbolCollisionDomain.TYPE_MEMBER) == 0)
 			return (SymbolId)0;
-		for (uint index = 0; index < this.recordCount; index++)
+		uint next = this.bucketHeads[nameHash % this.slotCount];
+		while (next != 0)
 		{
-			if (this.records[index].nameHash != nameHash)
+			SymbolRecord* priorRecord = &this.records[next - 1];
+			next = priorRecord.bucketNext;
+			if (priorRecord.nameHash != nameHash)
 				continue;
-			SymbolDescriptor prior = this.records[index].descriptor;
+			SymbolDescriptor prior = priorRecord.descriptor;
 			if (prior.owner == descriptor.owner
 				&& ((uint)prior.contract.collisionDomains
 					& (uint)SymbolCollisionDomain.TYPE_MEMBER) != 0
@@ -1188,27 +1203,138 @@ public escaped class SymbolIndex
 		return (SymbolId)0;
 	}
 
-	void linkNameBucket(SymbolDescriptor descriptor)
+	// Appends record [index] to the end of each chain it belongs to, which keeps every chain in identifier order.
+	void linkRecord(uint index)
 	{
-		uint bucket = symbolTextHash(descriptor.owner, descriptor.name)
-			% (uint)this.bucketHeads.length;
-		uint id = (uint)descriptor.id;
+		SymbolRecord* record = &this.records[index];
+		uint id = index + 1;
+		uint bucket = record.nameHash % this.slotCount;
 		if (this.bucketTails[bucket] == 0)
 			this.bucketHeads[bucket] = id;
 		else
 			this.records[this.bucketTails[bucket] - 1].bucketNext = id;
 		this.bucketTails[bucket] = id;
+		if (((uint)record.descriptor.contract.collisionDomains & (uint)SymbolCollisionDomain.NATIVE) != 0)
+		{
+			uint nativeBucket = record.nativeHash % this.slotCount;
+			if (this.nativeTails[nativeBucket] == 0)
+				this.nativeHeads[nativeBucket] = id;
+			else
+				this.records[this.nativeTails[nativeBucket] - 1].nativeNext = id;
+			this.nativeTails[nativeBucket] = id;
+		}
+		if (record.identityHash != 0)
+		{
+			uint identityBucket = record.identityHash % this.slotCount;
+			if (this.identityTails[identityBucket] == 0)
+				this.identityHeads[identityBucket] = id;
+			else
+				this.records[this.identityTails[identityBucket] - 1].identityNext = id;
+			this.identityTails[identityBucket] = id;
+		}
 	}
 
-	void insertNameSlot(SymbolDescriptor descriptor)
+	void insertNameSlot(SymbolDescriptor descriptor, uint nameHash)
 	{
 		if (descriptor.kind == NAMESPACE || descriptor.kind == OVERLOAD)
 			return;
-		uint slot = symbolTextHash(descriptor.owner, descriptor.name)
-			% (uint)this.nameSlots.length;
-		while (this.nameSlots[slot] != 0)
-			slot = (slot + 1) % (uint)this.nameSlots.length;
-		this.nameSlots[slot] = (uint)descriptor.id;
+		this.placeNameSlot(this.nameSlots, this.slotCount, nameHash, (uint)descriptor.id);
+	}
+
+	void placeNameSlot(uint[] slots, uint count, uint nameHash, uint id)
+	{
+		uint slot = nameHash % count;
+		while (slots[slot] != 0)
+			slot = (slot + 1) % count;
+		slots[slot] = id;
+	}
+
+	// Allocates the seven zeroed tables for [count] slots; false when memory ran out (the tables stay as they were).
+	bool allocateSlotTables(uint count)
+	{
+		uint[] nameSlots = within (this.ownerAllocator) new uint[count];
+		uint[] bucketHeads = within (this.ownerAllocator) new uint[count];
+		uint[] bucketTails = within (this.ownerAllocator) new uint[count];
+		uint[] nativeHeads = within (this.ownerAllocator) new uint[count];
+		uint[] nativeTails = within (this.ownerAllocator) new uint[count];
+		uint[] identityHeads = within (this.ownerAllocator) new uint[count];
+		uint[] identityTails = within (this.ownerAllocator) new uint[count];
+		if (nameSlots.elements == null || bucketHeads.elements == null || bucketTails.elements == null
+			|| nativeHeads.elements == null || nativeTails.elements == null
+			|| identityHeads.elements == null || identityTails.elements == null)
+		{
+			within (this.ownerAllocator)
+			{
+				delete nameSlots;
+				delete bucketHeads;
+				delete bucketTails;
+				delete nativeHeads;
+				delete nativeTails;
+				delete identityHeads;
+				delete identityTails;
+			}
+			return false;
+		}
+		for (uint slot = 0; slot < count; slot++)
+		{
+			nameSlots[slot] = 0;
+			bucketHeads[slot] = 0;
+			bucketTails[slot] = 0;
+			nativeHeads[slot] = 0;
+			nativeTails[slot] = 0;
+			identityHeads[slot] = 0;
+			identityTails[slot] = 0;
+		}
+		uint oldCount = this.slotCount;
+		uint[] oldNameSlots = this.nameSlots;
+		// The name slots move to the new table as they are; every chain is rebuilt from the records below.
+		for (uint slot = 0; slot < oldCount; slot++)
+			if (oldNameSlots[slot] != 0)
+				this.placeNameSlot(nameSlots, count, this.records[oldNameSlots[slot] - 1].nameHash,
+					oldNameSlots[slot]);
+		this.releaseSlotTables();
+		this.slotCount = count;
+		this.nameSlots = (escaped uint[])nameSlots;
+		this.bucketHeads = (escaped uint[])bucketHeads;
+		this.bucketTails = (escaped uint[])bucketTails;
+		this.nativeHeads = (escaped uint[])nativeHeads;
+		this.nativeTails = (escaped uint[])nativeTails;
+		this.identityHeads = (escaped uint[])identityHeads;
+		this.identityTails = (escaped uint[])identityTails;
+		for (uint index = 0; index < this.recordCount; index++)
+		{
+			this.records[index].bucketNext = 0;
+			this.records[index].nativeNext = 0;
+			this.records[index].identityNext = 0;
+			this.linkRecord(index);
+		}
+		return true;
+	}
+
+	void releaseSlotTables()
+	{
+		within (this.ownerAllocator)
+		{
+			delete this.nameSlots;
+			delete this.bucketHeads;
+			delete this.bucketTails;
+			delete this.nativeHeads;
+			delete this.nativeTails;
+			delete this.identityHeads;
+			delete this.identityTails;
+		}
+		this.slotCount = 0;
+	}
+
+	// Keeps the tables at least twice as large as the number of records, so a probe always ends.
+	bool ensureSlotCapacity()
+	{
+		if (this.slotCount != 0 && (this.recordCount + 1) * 2 <= this.slotCount)
+			return true;
+		uint count = this.slotCount == 0 ? SYMBOL_INITIAL_SLOT_COUNT : this.slotCount;
+		while ((this.recordCount + 1) * 2 > count)
+			count *= 2;
+		return this.allocateSlotTables(count);
 	}
 
 	SymbolDescriptor findNextMatch(SymbolId owner, const char[] name, SymbolId first)

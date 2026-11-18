@@ -14,6 +14,10 @@ internal struct SemanticBodyBindState
 	SyntaxNodeDescriptor body;
 	uint recordIndex;
 	SemanticLocalRecord[] locals;
+	/// The newest one-based local of each name-hash bucket; empty until the first local is named.
+	escaped uint[] nameHeads;
+	/// Where the last lifetime declaration found its local, which the next declaration follows.
+	uint declareCursor;
 
 	/// The body's record, looked up afresh because binding a dependency can move the table.
 	internal SemanticBodyRecord* record() => this.analysis.bodyRecordAt(this.recordIndex);
@@ -233,6 +237,7 @@ SemanticBodyBindResult bindSemanticBodyCore(
 		dependencies.rootRecord = state.recordIndex;
 	}
 	finally { analysis.releaseLocalStorage((escaped)state.locals); }
+	finally { analysis.releaseWordStorage(state.nameHeads); }
 	finally { if (state.frames.elements != null) analysis.releaseLambdaFrameStorage((escaped)state.frames); }
 	finally { analysis.releaseLambdaCaptureStorage((escaped)state.captures); }
 	seedSemanticParameters(&state);
@@ -338,6 +343,38 @@ internal bool bodyReserveLocal(SemanticBodyBindState* state)
 	return true;
 }
 
+// Chains the named local at [index] under its name hash, growing the bucket table with the locals.
+internal void bodyIndexLocalName(SemanticBodyBindState* state, uint index)
+{
+	uint buckets = (uint)state.nameHeads.length;
+	if (buckets == 0 || state.localCount > buckets * 2)
+	{
+		uint wanted = buckets == 0 ? 256 : buckets * 4;
+		uint[] heads = state.analysis.createWordStorage(wanted);
+		if (heads.elements == null)
+		{
+			state.resourceFailed = true;
+			return;
+		}
+		for (uint slot = 0; slot < wanted; slot++)
+			heads[slot] = 0;
+		state.analysis.releaseWordStorage(state.nameHeads);
+		state.nameHeads = (escaped)heads;
+		buckets = wanted;
+		// Rebuild in index order so each chain runs newest first.
+		for (uint entry = 0; entry < state.localCount; entry++)
+		{
+			uint bucket = semanticNameHash(state.locals[entry].name()) & (buckets - 1);
+			state.locals[entry].previousSameName = state.nameHeads[bucket];
+			state.nameHeads[bucket] = entry + 1;
+		}
+		return;
+	}
+	uint bucket = semanticNameHash(state.locals[index].name()) & (buckets - 1);
+	state.locals[index].previousSameName = state.nameHeads[bucket];
+	state.nameHeads[bucket] = index + 1;
+}
+
 void seedSemanticParameters(SemanticBodyBindState* state)
 {
 	for (uint ordinal = 0; ordinal < state.signature.parameterCount; ordinal++)
@@ -364,6 +401,7 @@ void seedSemanticParameters(SemanticBodyBindState* state)
 		SemanticLocalRecord* local = &state.locals[state.localCount++];
 		if (!state.analysis.storeName(name, out local.nameText))
 			state.resourceFailed = true;
+		bodyIndexLocalName(state, state.localCount - 1);
 		// The body sees a `constof` slot as the const view every caller can supply.
 		local.type = semanticConstofView(state.types, parameter.type, state.target);
 		// A receiver written `const this` is a pointer to const inside the body.
@@ -1949,9 +1987,11 @@ void bodyCheckLocalDeclaration(
 			lambda = state.tree.getParent(lambda.id);
 		lambdaSpan = lambda.span;
 	}
-	for (uint index = 0; index < state.localCount; index++)
+	uint nameBuckets = (uint)state.nameHeads.length;
+	for (uint entry = nameBuckets == 0 ? 0 : state.nameHeads[semanticNameHash(name) & (nameBuckets - 1)];
+		entry != 0; entry = state.locals[entry - 1].previousSameName)
 	{
-		SemanticLocalRecord* earlier = &state.locals[index];
+		SemanticLocalRecord* earlier = &state.locals[entry - 1];
 		if (lambdaSpan.length != 0 && !bodySpanContains(lambdaSpan, earlier.declarationSpan))
 			continue;
 		if (earlier.declarationSpan.start < target.span.start
@@ -1982,6 +2022,7 @@ void bindSemanticLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor declar
 	SemanticLocalRecord* local = &state.locals[state.localCount++];
 	if (!state.analysis.storeName(name[..nameLength], out local.nameText))
 		state.resourceFailed = true;
+	bodyIndexLocalName(state, state.localCount - 1);
 	local.type = bodyDeclarationType(state, target);
 	local.declarationSpan = target.span;
 	local.scopeEnd = semanticExecutableScopeEnd(state.tree, target);
@@ -2326,6 +2367,7 @@ void bindSemanticControlLocal(
 	SemanticLocalRecord* local = &state.locals[state.localCount++];
 	if (!state.analysis.storeName(name[..length], out local.nameText))
 		state.resourceFailed = true;
+	bodyIndexLocalName(state, state.localCount - 1);
 	local.type = bodyDeclarationType(state, target);
 	local.declarationSpan = target.span;
 	local.scopeEnd = semanticExecutableScopeEnd(state.tree, target);
@@ -6835,6 +6877,28 @@ SyntaxNodeDescriptor bodyNextSiblingStatement(
 	return default;
 }
 
+/// Sorts the first [count] words of [values] ascending, drops repeats, and returns how many remain.
+uint bodySortUnique(uint[] values, uint count)
+{
+	for (uint gap = count / 2; gap > 0; gap /= 2)
+		for (uint index = gap; index < count; index++)
+		{
+			uint moved = values[index];
+			uint hole = index;
+			while (hole >= gap && values[hole - gap] > moved)
+			{
+				values[hole] = values[hole - gap];
+				hole -= gap;
+			}
+			values[hole] = moved;
+		}
+	uint kept = 0;
+	for (uint index = 0; index < count; index++)
+		if (kept == 0 || values[kept - 1] != values[index])
+			values[kept++] = values[index];
+	return kept;
+}
+
 bool bodyKeywordIsConditional(
 	SyntaxTree* tree,
 	SyntaxNodeDescriptor statement) =>
@@ -6900,9 +6964,58 @@ void bindSemanticBodyDependencies(SemanticBodyBindState* state)
 	state.dependencies.words[frameBase + 2] = frameBase + 4;
 	state.dependencies.words[frameBase + 3] = 0;
 	state.dependencies.top = frameBase + 4;
-	for (uint signatureIndex = 0;
-		signatureIndex < state.signatures.getSignatureCount(); signatureIndex++)
+	// With a complete table of called names, only the signatures that share a called name, and the
+	// constructors and accessors the body may use, can be dependencies; they are listed in index order.
+	uint[] candidates = default;
+	finally { state.analysis.releaseWordStorage((escaped)candidates); }
+	uint candidateCount = 0;
+	bool indexed = calledNamesComplete && state.signatures.hasSourceNameIndex();
+	if (indexed)
 	{
+		for (uint pass = 0; pass < 2 && indexed; pass++)
+		{
+			uint filled = 0;
+			for (uint slot = 0; slot < calledNames.length; slot++)
+			{
+				if (calledNames[slot] == 0)
+					continue;
+				for (uint entry = state.signatures.sourceChainFirst(calledNames[slot]); entry != 0;
+					entry = state.signatures.sourceChainNext(entry))
+					if (state.signatures.sourceNameHashAt(entry - 1) == calledNames[slot])
+					{
+						if (pass == 1)
+							candidates[filled] = entry - 1;
+						filled++;
+					}
+			}
+			if (hasConstruction)
+				for (uint ordinal = 0; ordinal < state.signatures.getConstructorCount(); ordinal++)
+				{
+					if (pass == 1)
+						candidates[filled] = state.signatures.getConstructorIndex(ordinal);
+					filled++;
+				}
+			if (hasMember)
+				for (uint ordinal = 0; ordinal < state.signatures.getPropertyAccessorCount(); ordinal++)
+				{
+					if (pass == 1)
+						candidates[filled] = state.signatures.getPropertyAccessorIndex(ordinal);
+					filled++;
+				}
+			if (pass == 0)
+			{
+				candidates = state.analysis.createWordStorage(filled == 0 ? 1 : filled);
+				if (candidates.elements == null)
+					indexed = false;
+			}
+			else
+				candidateCount = bodySortUnique(candidates, filled);
+		}
+	}
+	uint scanCount = indexed ? candidateCount : state.signatures.getSignatureCount();
+	for (uint position = 0; position < scanCount; position++)
+	{
+		uint signatureIndex = indexed ? candidates[position] : position;
 		// Most signatures are rejected from their name and kind alone, without copying the descriptor.
 		if (state.signatures.idAt(signatureIndex) == state.signature.id
 			|| state.signatures.sourceNameLengthAt(signatureIndex) == 0)
