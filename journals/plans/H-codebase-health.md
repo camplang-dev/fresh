@@ -393,7 +393,9 @@ Completion criteria:
 - [ ] 9aac is submitted as `review`.
 - [ ] The output comparison is identical to the baseline.
 
-Outcome: pending.
+Outcome: committed (awaiting acceptance); `841c3f91`, `e2ca526c`, `c37a021b`, `3c4f4fba`, `3900f6f8`, `e61b3a5a`, `a8d51e41`. Criterion 1 is met for keyword, operator and modifier tests only; see Q-10.
+Each syntax node records `words` (its direct tokens), `subtreeWords` and `op` (`SyntaxWord`, `SyntaxOperator` in camp-syntax; computed once in `finalizeBuilder` from the token edges; imported hole subtrees keep the imported facts). The binders read them through `nodeHasWord`, `nodeContainsWord`, `nodeHasWordBefore`, `spanContainsWord`, `getNodeOperator`. Converted: every keyword, modifier, operator and punctuation test in the body, expression, executable, lifetime, signature, type, lambda, await, postpone, constof, constant, enum-target and brace-list binders; `bodyNodeHasToken` is gone (two name-spelling callers use `bodyNodeSpellsName`); attribute arguments (`@symbol`, `@test`, `@skip`, signature attributes, documentation attributes) are read from the argument nodes, so the constant evaluator and attribute validators no longer re-lex (9aac). Operator and kind dispatch in the touched files uses `switch`.
+Left on purpose (about 55 token-text tests and 73 token-range scans): the `configured(...)` query grammar validator and the availability proof (token grammars over a span); the read-before-assign, `this.field` and `local.name()` scans in `camp_body_bind.camp` and `camp_lifetime_bind.camp` (name and reference scans; H7's expression table replaces them); first and last identifier, first-token text and parameter-name extraction (span or name readers, not tests); doc comment scanning. Checks: camp-syntax 23 and camp-semantics 46 module tests pass; Release comparison with `4e053951`: 0 of 1029 differ after every commit; `probe-limits.sh` 30 probes, 0 failed.
 
 ## H7: a bound expression table
 
