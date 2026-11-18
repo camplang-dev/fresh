@@ -10,6 +10,11 @@ This directory contains the tracked planning authority for the beta repository:
   analysis that informed the B7 lowering design.
 - `erased-types-implementation-plan.md` plans beta support for language
   proposal 024 once the bootstrap implements it.
+- `codebase-health-analysis.md` is the 2026-11-16 design review of the beta tree
+  (performance and technical debt), with a status section.
+- `H-codebase-health.md` plans its work packages as stages H0 to H12 and the
+  closing gate HQ. It is not a numbered B segment and is not read by the plan
+  inventory tool.
 
 Update a canonical plan in the same beta commit as the implementation change it
 governs. A planning-only decision may use its own commit. Do not maintain a

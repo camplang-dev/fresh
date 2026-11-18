@@ -20,6 +20,37 @@ arms, each at its maximum, plus the combined probes, one-past-the-limit probes a
 chains. It runs each probe with `CAMPC run` under the given stack size (`ulimit -s` in KB, or `native`, which Windows
 needs) and prints one line per probe. Run `tools/probe-limits.sh` without arguments for the options.
 
+`probe-limits.sh --emit DIR` writes the probes it would run (`DIR/NAME/main.camp` and `probe.campbuild`) without running
+them; `compare-outputs.sh` compiles those.
+
+`compare-outputs.sh` (bash with an embedded Python 3, so it also runs under Git bash on Windows) is the output
+comparison every beta commit of the codebase-health plan (`journals/plans/H-codebase-health.md`) is checked with. It
+compiles a fixed corpus with the compiler under test, executes nothing, and records per input and per command the exit
+status, a hash of stdout, the complete diagnostic text (stderr, in order) and a hash of every file written. Modes:
+`record` writes a manifest under `tmp/BETA-022/outputs/<short-hash>/` (`-dirty` after a commit hash when tracked files
+are modified; `--tag` overrides), `compare BASELINE` records again and lists every input whose record differs with the
+diagnostic diff, and `list` prints the input ids. The corpus drives `campc` directly (no `camp-testsuite` change is
+needed): every active golden as the testsuite compiles it (a standalone source in a one-source project, a project root
+from a copy of its group folder, no standard library, the harness's global flags; commands `build -o`, `parse`,
+`analyze`, `metadata json`, `metadata camp` and `metadata emit`), the standard library with its tests and the three Ext
+packages (`build`, `test --list`, `metadata`), and the `probe-limits.sh` shapes (`build`). Each input is compiled in its
+own fixed directory below `tmp/BETA-022/cmpwork`, so no output depends on a temporary name; the only normalization is that
+the absolute repository and install-root paths in diagnostic text become `<repo>` and `<home>`. The install root is
+`tmp/BETA-022/home`, whose `lib/std` links to the library. Two records at one commit give identical manifests. The beta
+compiler does not accept its own compiler and Waystone modules or the Ext sources yet (a rejection is recorded like any
+other result), and concurrent `campc build` runs of one module graph can crash (tix e24a), so the module builds are
+not in the corpus; `--with-modules` adds them for experiments. A full record takes about two minutes on macOS. The
+generated C headers of the bootstrap-built modules are the bootstrap's output and are not part of this corpus.
+
+`probe-performance.sh CAMPC` times the compiler and the interpreter: the size shapes of the scale journal (`stmts`,
+`locals`, `localuse`, `funcs`, `structs`, `cleanups`, up to 20,000 where they compile) with a growth exponent per shape,
+nested calls, parentheses and member calls at depths 4 to 63 with a ratio per depth (each case has a timeout, so an
+exponential case reports `timeout`), and an interpreter benchmark: one fixed loop placed as the first and as the last
+function of modules with 10, 1,000 and 10,000 functions, reporting loop iterations per second (one iteration is a fixed
+instruction sequence, so ratios are instructions-per-second ratios; the CLI does not expose the instruction counter).
+Lines are tab separated (`RESULT`, `SERIES`, `RATIO`) or `INTERP key=value`, and `--json FILE` writes the same data.
+Run it on a quiet machine; it takes several minutes with the defaults.
+
 `validate-structure.sh` derives the module graph from `.campbuild` static project
 references. It rejects cycles, missing references, duplicate module names, and
 direct inclusion of another module's Camp source. It also rejects direct

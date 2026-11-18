@@ -1,0 +1,464 @@
+# H: Codebase health
+
+This plan carries out the thirteen work packages of the 2026-11-16 design review
+(`codebase-health-analysis.md`, section 5) as stages **H0 to H12**, plus a
+closing gate **HQ**. The stage numbers match the review's package numbers.
+
+It is not a numbered B segment. The owner decided on 2026-11-17 that it runs
+after segment B8 and before B9. It adds no B stage, changes no row of B0, and
+its commits carry `Beta-Health: Hn` instead of `Beta-Stage`. It is the owner's
+authorized exception to following the B plans in order.
+
+Removal trigger: when HQ is accepted, move a brief summary to
+`journals/milestones.md` and delete this file or reduce it to the decisions that
+still bind.
+
+## Rules
+
+- **No change to observable behavior.** The packages make the compiler and the
+  interpreter faster and easier to change. They do not change what Camp accepts
+  or rejects, any diagnostic's text or order, the WIR format, the metadata
+  format, the CLI or any public API. Golden expected output never changes in
+  this plan. WIR may change on purpose in H8 only, under "Intended output
+  changes".
+- The B8N owner decisions bind H1: the interpreter is not a sandbox and does no
+  check native code would not do; a WIR pointer is a host address; threads run
+  under a global interpreter lock, each with its own registers, frames and stack
+  region; only the host target is interpreted.
+- Camp's implementation limits stay met: 63 expression levels, 127 statement
+  levels, chains of at least 1024, at a 1 MiB stack in Debug and Release on every
+  host (`tools/probe-limits.sh`). Windows has a 1 MB main-thread stack: never put
+  large by-value members in descriptors that are passed by value.
+- No edit in `dev/`, no commit to a synchronized standard-library file.
+
+## Stage order and decision points
+
+```text
+H0 ─┬─ H1
+    ├─ H2 ─────────────────────────────────┐
+    ├─ H3                                  │
+    ├─ H4 (ruling 1) ─┐                    │
+    ├─ H5 (ruling 2) ─┴─ [ruling 3] ─ H6 ─ H7 ─ H8
+    │                                      └──── H9 (needs H2, H5)
+    ├─ H10 (1f16)
+    └─ H12
+H11: ruling 4 only.  HQ: after the last stage the plan ends up containing.
+```
+
+Decision points, each a `RULING` entry in the packet's queue:
+
+1. **H4: what a name is.** The per-owner name stores that tix 3ea6 added, or one
+   interning name table in `camp-core` with a 32-bit `NameId`.
+2. **H5: the container.** The library `List<T>`, or a compiler-local table type.
+3. **After H5: where H6 to H9 go.** Before B9, interleaved with it, or after it.
+4. **H11: the future of `wstn-c99`.** A tree and a second pass, or frozen at the
+   subset the shims and qualification need.
+5. **H8: the size limit** for a file in `camp-semantics`, asked when H8 starts.
+
+Tickets in review that later stages build on (the owner rules on them; this plan
+never sets one to done): a19e before H5, 845e before H7 to H9, 5136 before H9,
+1f16 before H10.
+
+## Testing tiers
+
+Full suites take 20 to 30 minutes per platform, so they run once, at HQ.
+
+- **Tier A, every commit, macOS:** build the modules changed; their `@test`
+  suites; the output comparison against the current baseline
+  (`tools/compare-outputs.sh`); the golden groups for the area changed
+  (`--filter`); `tools/probe-limits.sh` in Debug when the change touches a
+  recursive path in the parser, binders or lowering.
+- **Tier B, when a stage is committed, macOS:** the full macOS golden suite, only
+  if WIR changed during the stage or the stage changed the interpreter;
+  `probe-limits.sh` in Debug and Release; `tools/probe-performance.sh`, with its
+  numbers in the stage outcome.
+- **H1 cross-host check, Windows and Linux:** the `wstn-runtime` module suite; the
+  golden groups that execute the most code; the interpreter benchmark. No full
+  suite.
+- **Tier C, HQ:** the full three-host gate, Windows, then Linux, then macOS,
+  compared with the B8.11 gate (beta `fbb93b8d`).
+
+Remote runs are authorized only in H0 (the timing baseline), H1 (the cross-host
+check) and HQ, one host at a time. A test is never lowered, skipped or added to a
+pending list in this plan.
+
+## Baselines
+
+Filled in by H0.
+
+### Output comparison
+
+Baseline at the `4e053951` code (a Release `campc` built from it): `tools/compare-outputs.sh record --tag 4e053951`
+gave 1,029 inputs (995 goldens, the standard library, the three Ext packages and 30 `probe-limits.sh` shapes) in about
+two minutes on macOS (8 parallel compiles; 118 to 123 s over three runs). Two records at that commit are identical.
+Of the goldens, 581 inputs build (the others are `errors` goldens or sources the beta compiler rejects, whose
+diagnostics are recorded in order). The Ext sources, and beta's own compiler and Waystone modules, are rejected by the
+beta compiler today, so they are recorded only as diagnostics (the modules are not in the corpus; tix e24a).
+Manifests live in `tmp/BETA-022/outputs/<short-hash>/` (ignored). Compare a later commit with
+`tools/compare-outputs.sh compare 4e053951`.
+
+### Timing probes
+
+`tools/probe-performance.sh` at the `4e053951` code, Release `campc` on each host (macOS on the development machine,
+Windows MSVC and Linux gcc on the shared test host, one after the other).
+
+**Compile seconds by size** (a series stops at its first failing size; `timeout` is 120 s). Growth exponents (time against
+size, first to last size that compiled), macOS / Windows / Linux: `stmts` 1.3 / 1.3 / 1.4, `locals` 1.7 / 1.5 / 1.8,
+`localuse` 1.9 / 1.8 / 1.9, `funcs` 1.8 / 1.8 / 1.9, `structs` 2.0 / 1.9 / 2.1. Every shape except `stmts` is
+superlinear, `structs` worst: it passes 120 s at 10,000 items on every host. `cleanups` is rejected with "A compiler
+resource limit was reached" at 31 cleanups in one body on every host (the fixed 32-entry table of review section 3.6).
+
+| Shape | Size | macOS | Windows | Linux |
+|---|---|---|---|---|
+| stmts | 1000 | 0.06 | 0.06 | 0.04 |
+| stmts | 2000 | 0.12 | 0.13 | 0.09 |
+| stmts | 5000 | 0.34 | 0.37 | 0.33 |
+| stmts | 10000 | 1.25 | 1.01 | 0.94 |
+| stmts | 20000 | 2.87 | 3.25 | 3.00 |
+| locals | 1000 | 0.05 | 0.07 | 0.04 |
+| locals | 2000 | 0.11 | 0.14 | 0.13 |
+| locals | 5000 | 0.47 | 0.57 | 0.64 |
+| locals | 10000 | 1.78 | 1.95 | 2.20 |
+| locals | 20000 | 7.25 | 7.09 | 8.66 |
+| localuse | 1000 | 0.16 | 0.20 | 0.17 |
+| localuse | 2000 | 0.48 | 0.55 | 0.53 |
+| localuse | 5000 | 2.43 | 2.69 | 2.88 |
+| localuse | 10000 | 10.37 | 10.43 | 11.12 |
+| localuse | 20000 | 42.03 | 46.58 | 50.63 |
+| funcs | 1000 | 0.23 | 0.29 | 0.24 |
+| funcs | 2000 | 0.66 | 0.84 | 0.77 |
+| funcs | 5000 | 3.33 | 4.36 | 3.97 |
+| funcs | 10000 | 13.26 | 16.65 | 15.20 |
+| funcs | 20000 | 57.36 | 68.37 | 65.67 |
+| structs | 1000 | 0.13 | 0.16 | 0.13 |
+| structs | 2000 | 0.51 | 0.56 | 0.52 |
+| structs | 5000 | 3.33 | 3.45 | 3.46 |
+| structs | 10000 | timeout | timeout | timeout |
+
+**Nesting** (compile seconds, best of three; process start-up is about 0.01 s):
+
+| Case | Depth 4 / 8 / 12 / 16 / 63, macOS | Windows | Linux |
+|---|---|---|---|
+| nested calls `f(f(...))` | 0.012 / 0.014 / 0.015 / 0.018 / 0.146 | 0.017 / 0.018 / 0.020 / 0.024 / 0.201 | 0.004 / 0.005 / 0.007 / 0.011 / 0.169 |
+| nested member calls `s.add(s.add(...))` | 0.012 / 0.013 / 0.016 / 0.018 / 0.146 | 0.016 / 0.018 / 0.020 / 0.024 / 0.210 | 0.004 / 0.005 / 0.007 / 0.011 / 0.178 |
+| nested parentheses | flat, about start-up | flat | flat |
+
+**Interpreter** (loop iterations per second of one fixed loop body, `functions` is the module's function count; the CLI
+does not expose the instruction counter, so an iteration stands for a constant instruction sequence and ratios are
+instructions-per-second ratios). `first` and `last` are the loop function's position in the function table (the
+lowering numbers functions in the order `main` reaches them):
+
+| Functions | macOS first / last (last/first) | Windows first / last | Linux first / last |
+|---|---|---|---|
+| 10 | 1,065,332 / 812,917 (0.76) | 618,096 / 517,883 (0.84) | 251,793 / 233,004 (0.93) |
+| 1,000 | 1,070,662 / 43,988 (0.041) | 618,465 / 29,197 (0.047) | 250,926 / 33,404 (0.133) |
+| 10,000 | 1,055,969 / 4,648 (0.004) | 617,924 / 3,071 (0.005) | 247,268 / 3,439 (0.014) |
+
+Raw output: `tmp/BETA-022/perf-macos.txt`, `perf-windows.txt` and `h0/lin-run2.log` (interpreter) with `perf-linux-first.txt`
+(shapes and nesting, the first Linux run).
+
+**What the numbers say about the review.** Section 3.1 (the interpreter scans tables by function position) is confirmed:
+the same loop is 24 times slower as the last of 1,000 functions and 230 times slower as the last of 10,000 on macOS, with
+the same shape on Windows and Linux. Section 3.2's worry that nested calls double in cost with each level is refuted
+for the tree at `4e053951`: time grows about with the 1.5th power of depth (63 levels cost 0.15 s on macOS), and
+nested parentheses cost nothing measurable. (The member-call exponential the review suspected was fixed with
+tix 3ea6.) The same probes show section 3.5's linear lookups: every size shape except `stmts` is quadratic, so H3's
+completion criterion is a real change.
+
+## H0: measure first
+
+Status at `4e053951`: partly done (`tools/probe-limits.sh` checks depth, not
+time). Work: move the review into `journals/plans/`; write this plan; build
+`tools/compare-outputs.sh` and `tools/probe-performance.sh`; record baselines on
+all three hosts.
+
+Completion criteria:
+
+- [x] The review is in `journals/plans/` with its status section, and this plan
+  file exists with every stage.
+- [x] `compare-outputs.sh` covers the corpus, gives identical results for two
+  runs at one commit, and has a recorded baseline for `4e053951`'s code.
+- [x] `probe-performance.sh` runs on all three hosts, and this plan records its
+  numbers.
+- [x] The outcome says whether the nested-call and interpreter results confirm or
+  refute review sections 3.1 and 3.2.
+- [x] `tools/README.md` describes both tools.
+
+Outcome: committed (awaiting acceptance). Tools: `tools/compare-outputs.sh`
+(1,029-input corpus, about 2 minutes, repeatable) and `tools/probe-performance.sh`,
+plus `probe-limits.sh --emit`. Section 3.1 confirmed (a loop that is the last of
+10,000 functions runs about 230 times slower); section 3.2's exponential nested-call
+cost refuted (about n^1.5, 0.15 s at 63 levels). Size shapes are quadratic except
+`stmts`; `structs` passes 120 s at 10,000 items. Beta cannot compile its own modules
+or the Ext sources yet (diagnostics recorded; tix e24a for a concurrent-build crash).
+
+## H1: interpreter tables
+
+Scope: `wstn-runtime`, with small additions to `wstn-bind` and `wstn-read`. No WIR
+format change.
+
+- At load time, build per function: the register type, size and execution class
+  arrays; the parameter types; whether the callee is an import; the switch table.
+  Index them by function position.
+- Keep the section views on the loaded module. No per-instruction helper calls
+  `findSection`.
+- Scalar reads and writes use width-specific access; object copies use the
+  platform block copy.
+- A frame is sized by its function's register count. A call does not clear a whole
+  fixed frame. The frame stack is allocated once per thread, not per entry into the
+  interpreter.
+- One countdown handles the yield and instruction-limit checks. A separate loop
+  body runs when no debugger is attached.
+- Dispatch is a `switch`.
+
+Completion criteria:
+
+- [ ] The benchmark shows the same speed for the first and the last function of the
+  10,000-function module, within 5 percent, on macOS.
+- [ ] Interpreter speed, before and after, on all three hosts, is recorded in this
+  plan.
+- [ ] The output comparison is identical to the baseline.
+- [ ] Tier B on macOS, plus the H1 cross-host check.
+
+Outcome: pending.
+
+## H2: bind each body once per compile
+
+Scope: the `camp-service` driver, small changes in `camp-semantics`.
+
+- The `SemanticBodyAnalysis` that `compilationBindBodies` fills is kept and handed
+  to iterator layout and lowering.
+- A body whose requirement is false is omitted on its own. The whole-module
+  lowering retry is gone.
+- The symbol index is built once per compile.
+
+Completion criteria:
+
+- [ ] A test-visible counter of `bindSemanticBodyCore` calls equals the number of
+  bodies in a module test's sample. Generator and async roles are excluded until
+  H8; the test says so.
+- [ ] A module with many false-requirement declarations lowers once (a module test).
+- [ ] The output comparison is identical to the baseline.
+
+Outcome: pending.
+
+## H3: indexes for the core lookups
+
+Scope: `camp-semantics`, `camp-wir`.
+
+- A symbol-to-type array, and a hash for structural types. The primitive and `void`
+  type IDs are stored fields.
+- A document-to-tree array.
+- Local lookup by scope: a per-body name hash or a scope chain.
+- Function lookup by ID in WIR emission and lowering (tix d69f).
+
+Completion criteria:
+
+- [ ] Compile time for the `structs`, `locals` and `funcs` shapes is linear up to
+  20,000 items, shown by `probe-performance.sh`.
+- [ ] d69f is submitted as `review`.
+- [ ] The output comparison is identical to the baseline.
+
+Outcome: pending.
+
+## H4: names and reference access to records
+
+Needs ruling 1. Status at `4e053951`: about half done. Tix 3ea6 moved names out of
+the signature, parameter, attribute, local, capture and constant records into
+per-owner name stores. `SemanticTypeDescriptor` still holds its names inline,
+`getType` still returns a copy (about 2,000 call sites), and names are compared
+character by character.
+
+Work, staged so that each step builds and passes:
+
+1. Accessors that do not copy: `typeKind(id)`, `typeRef(id)`, and a reference view
+   of a signature. Migrate the hot call sites.
+2. Names, as ruling 1 decides. Long text (defaults, attribute arguments) goes to a
+   text store with a start and a length (tix 366c).
+3. The by-value `SemanticSignatureDescriptor` parameters become references.
+
+Completion criteria:
+
+- [ ] No semantic record has an inline text buffer.
+- [ ] `getType` by value is gone from the binders.
+- [ ] 366c is submitted as `review`.
+- [ ] `probe-limits.sh` passes in Debug and Release on macOS, and the outcome gives
+  the frame sizes of the recursive binder functions before and after.
+- [ ] The output comparison is identical to the baseline.
+
+Outcome: pending.
+
+## H5: one growable table, and no fixed per-body tables
+
+Needs ruling 2 and a ruling on a19e.
+
+- One container, as ruling 2 decides, replaces the hand-written growth functions in
+  every compiler module and `wstn-emit`.
+- The fixed per-body arrays of review section 3.6 become tables sized from the body.
+  Parallel arrays become arrays of structs.
+- `BUILD_MAX_MODULES` and `BUILD_MAX_PROJECTS` are raised or removed.
+
+Generic containers lean on the bootstrap's generics: probe the pattern under the
+bootstrap before building on it.
+
+Completion criteria:
+
+- [ ] A search for growth functions finds only the container.
+- [ ] The journal's resource-limit shapes (1,000 cleanups, 400 regions) compile.
+- [ ] The output comparison is identical to the baseline.
+
+Outcome: pending.
+
+## Decision point after H5
+
+Ruling 3 decides whether H6 to H9 run now. Until steering answers it, work on H10
+and H12. If they are done too, the packet ends its turn.
+
+## H6: syntax facts on nodes
+
+- Each node records what the parser knows: the operator for unary, binary and
+  assignment nodes; the allocation form of a construction (`new`, `stackalloc`,
+  neither); the keyword of a keyword statement; flags such as `await`, `configured`
+  and `postpone`.
+- Semantic records hold syntax IDs, not spans, to find their nodes.
+- The token-text tests are replaced, a file at a time (tix 9aac).
+- Kind dispatch uses `switch` in the files this stage touches.
+
+Completion criteria:
+
+- [ ] `bodyNodeHasToken` and its relatives have no callers in the binders.
+- [ ] 9aac is submitted as `review`.
+- [ ] The output comparison is identical to the baseline.
+
+Outcome: pending.
+
+## H7: a bound expression table
+
+Needs H4 and H6, and a ruling on 845e.
+
+- Expressions are bound once per body, children before parents, into the expression
+  table keyed by syntax node.
+- Every validator, the lifetime pass, lambda capture analysis and the executable
+  binder read the table. `describeSemanticExpression` fills it, once per node.
+- The per-body passes fold into the fewest walks that keep the diagnostics and their
+  order.
+
+The riskiest stage: diagnostic order and late-typed `auto` locals (lambda results)
+depend on today's order of passes. Commit in small green steps.
+
+Completion criteria:
+
+- [ ] The nesting probes are linear in depth.
+- [ ] The output comparison is identical to the baseline, diagnostics included.
+
+Outcome: pending.
+
+## H8: desugaring out of the binder
+
+Needs H7. Status at `4e053951`: the chain walkers this stage builds on are already
+iterative for postfix, conditional and operator chains (tix 3ea6).
+
+- Generator, async, cleanup and lambda-context construction move out of
+  `camp_executable_bind.camp` into a stage that rewrites the bound model, in the
+  module the architecture plan names.
+- A generator or async source body is bound once, and its roles derive from that
+  result.
+- What remains is split by construct.
+
+Completion criteria:
+
+- [ ] The executable binder builds no state machine.
+- [ ] No file in `camp-semantics` exceeds the size the owner sets (ruling queued when
+  the stage starts).
+- [ ] WIR may change here. Each commit that changes it follows "Intended output
+  changes" below.
+
+Outcome: pending.
+
+## H9: one driver, one test compile
+
+Needs H2 and H5, and rulings on 845e and 5136.
+
+- One phase list serves analysis and compilation, with the incremental store behind
+  both.
+- Tests are discovered from the first compilation's signatures. The harness is added
+  without parsing and binding the project again.
+- The harness is real Camp source in the repository, compiled and tested like any
+  module, or is built in lowering as tix 5136 did for factory wrappers.
+- Test results return through a typed channel, not an ordered log sequence.
+- Execution, test and publish code moves into the modules the architecture plan
+  names, or the plan's table is amended to match the tree (a ruling).
+
+Completion criteria:
+
+- [ ] `campc test` parses and binds each source once (a module test).
+- [ ] The output comparison is identical, and the test-mode golden groups pass.
+
+Outcome: pending.
+
+## H10: one diagnostic table
+
+Needs a ruling on 1f16. May run any time after H0.
+
+- One source of truth per diagnostic: code, severity, message, arguments. The
+  enumerations and the mappings are generated from it, and the generator is
+  committed.
+- The mapping `if` chains become table lookups.
+
+Completion criteria:
+
+- [ ] Adding a diagnostic is one entry in one file.
+- [ ] The output comparison is identical, diagnostic text included.
+
+Outcome: pending.
+
+## H11: the future of `wstn-c99`
+
+Ruling 4 only. No work unless a steering file says what to do.
+
+Outcome: pending the owner's decision.
+
+## H12: build files as a model in the CLI
+
+May run any time after H0.
+
+- `camp_cli_build.camp` uses the `camp-build` model, including for the implicit
+  standard-library reference. The text flattening is gone.
+
+Completion criteria:
+
+- [ ] No build file is read as text in `camp-cli`.
+- [ ] `tools/run-cli-parity.sh` passes for the groups that cover build files.
+
+Outcome: pending.
+
+## HQ: the closing gate
+
+Runs once, after the last stage the plan ends up containing (ruling 3 decides
+whether that is H5 or H9). It is the only full three-host run.
+
+- Run the B8.11 gate runner on a `git archive` of HEAD, stages unchanged: Windows,
+  then Linux, then macOS.
+- Compare every total with the B8.11 gate and explain each difference.
+- After a fix, rerun only the affected stages, groups or modules on the hosts where
+  they failed. Find a regression's commit by rebuilding at earlier commits on macOS
+  and running the output comparison or the failing test, not by full suites on other
+  hosts.
+
+Completion criteria:
+
+- [ ] Every stage in the plan is committed, and the full suites pass on Windows,
+  Linux and macOS.
+- [ ] Every total differs from the B8.11 gate only for a reason the outcome gives.
+- [ ] A commit with trailer `Beta-Health: HQ` is reachable from `HEAD`.
+
+Outcome: pending.
+
+## Intended output changes
+
+Some steps change WIR on purpose (H8 above all). For each such commit: say so in the
+commit message, with the inputs whose output changed and why; run the affected golden
+groups for real and the module suites of the modules whose output changed; record a
+new baseline manifest at that commit and compare later commits with it. A change to a
+golden's expected output, or to any diagnostic's text or order, is never an intended
+change: it is a regression.

@@ -14,6 +14,8 @@
 #   --timeout SECONDS           per probe (default 300)
 #   --keep DIR                  keep the generated probes in DIR
 #   --list                      print the probe names and sizes and exit
+#   --emit DIR                  write every selected probe (DIR/NAME/main.camp and probe.campbuild) without running
+#                               anything, and exit; tools/compare-outputs.sh compiles these
 #
 # Every probe is one Camp source whose `main` returns a value that is right only if the whole construct was
 # compiled. The probe is run with `CAMPC run`, with the compiler under the given stack size, and the exit code
@@ -26,7 +28,7 @@
 # The sizes are the guaranteed minimums: 63 levels of expression nesting, 127 levels of statement nesting,
 # and chains of 1024 operands, links or arms.
 set -u
-if [ $# -lt 2 ]; then sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 2; fi
+if [ $# -lt 2 ]; then sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; fi
 CAMPC=$1; STACK=$2; shift 2
 PY=python3; command -v python3 > /dev/null 2>&1 || PY=python
 exec "$PY" -I - "$CAMPC" "$STACK" "$@" <<'PYEOF'
@@ -34,7 +36,7 @@ import os, shutil, subprocess, sys, tempfile, time
 
 campc, stack = sys.argv[1], sys.argv[2]
 if os.path.exists(campc): campc = os.path.abspath(campc)
-group, only, timeout, keep, stress_n, listing = 'limits', '', 300, '', 20000, False
+group, only, timeout, keep, stress_n, listing, emit = 'limits', '', 300, '', 20000, False, ''
 overrides = {}
 args = sys.argv[3:]
 i = 0
@@ -48,6 +50,7 @@ while i < len(args):
     elif a == '--n':
         k, v = args[i + 1].split('='); overrides[k] = int(v); i += 2
     elif a == '--list': listing = True; i += 1
+    elif a == '--emit': emit = args[i + 1]; i += 2
     else: sys.exit('unknown option ' + a)
 
 EXPR, STMT, CHAIN = 63, 127, 1024
@@ -254,13 +257,17 @@ def probes():
             add('stress-' + kind, stress_n, lambda n, kind=kind: chain_probe(kind, n))
     return [p for p in out if only in p[0]]
 
-def run_probe(name, n, make, root):
+def write_probe(name, n, make, root):
     source, expected = make(n)
     directory = os.path.join(root, name)
     os.makedirs(directory, exist_ok=True)
     with open(os.path.join(directory, 'main.camp'), 'w', newline='\n') as f: f.write(source)
     with open(os.path.join(directory, 'probe.campbuild'), 'w', newline='\n') as f:
         f.write('--nostdlib\n--artifact exec\n--name probe\nmain.camp\n')
+    return directory, expected
+
+def run_probe(name, n, make, root):
+    directory, expected = write_probe(name, n, make, root)
     command = [campc, 'run', 'probe.campbuild']
     if stack != 'native':
         command = ['bash', '-c', 'ulimit -s "$1" && shift && exec "$@"', 'bash', stack] + command
@@ -285,6 +292,10 @@ def run_probe(name, n, make, root):
 selected = probes()
 if listing:
     for name, n, _ in selected: print('%s n=%d' % (name, n))
+    sys.exit(0)
+if emit:
+    for name, n, make in selected: write_probe(name, n, make, emit)
+    print('probe-limits: wrote %d probes to %s' % (len(selected), emit))
     sys.exit(0)
 root = keep if keep else tempfile.mkdtemp(prefix='probe-limits-')
 os.makedirs(root, exist_ok=True)
