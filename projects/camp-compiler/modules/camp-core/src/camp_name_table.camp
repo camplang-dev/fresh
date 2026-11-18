@@ -1,0 +1,235 @@
+namespace Camp;
+
+/// Defines how many characters the first text block of a [NameTable] holds. Each later block holds twice
+/// as many as the one before it, up to [NAME_BLOCK_CAPACITY], so a table that holds few names stays small.
+internal inline uint NAME_FIRST_BLOCK_CAPACITY = 512;
+
+/// Defines the most characters a shared text block holds. A longer name gets a block of its own.
+internal inline uint NAME_BLOCK_CAPACITY = 16384;
+
+/// Defines how many lookup slots a [NameTable] starts with. The count is a power of two.
+internal inline uint NAME_FIRST_BUCKETS = 64;
+
+/// Identifies one name in a [NameTable]. Zero is no name.
+/// @remarks Two names with the same text in one table have the same ID, so they are equal when their IDs are.
+/// The value is owner-scoped: it means nothing to another table.
+export newtype NameId: uint
+{
+	/// Reports whether this value names nothing.
+	public bool isNone() => (uint)this == 0;
+	/// Returns the 32-bit value.
+	public uint raw() => (uint)this;
+}
+
+/// One block of name text. A block is never resized or moved while its table lives.
+export struct NameBlock
+{
+	escaped char[] text;
+}
+
+/// One interned name: its text in a block, and the hash used to find it again.
+export struct NameEntry
+{
+	escaped const char[] text;
+	uint hash;
+}
+
+/// Interns names so each distinct text is stored once and compared by [NameId].
+/// @remarks The owner passes the same allocator to every call that grows or releases the table. A view from
+/// [text] stays valid until [release], because text is never moved or overwritten after it is written.
+export struct NameTable
+{
+	Table<NameEntry> entries;
+	Table<NameBlock> blocks;
+	// Open addressing over the entries: the ID of the entry in each slot, or zero when the slot is empty.
+	// The slot count is a power of two and is kept at least twice the number of entries.
+	escaped uint[] buckets;
+	// The block that receives the next name, and how much of it is used.
+	uint writeBlock;
+	uint writeUsed;
+
+	/// Returns the number of distinct names.
+	public uint getCount() => this.entries.count;
+
+	/// Returns the ID of the name with exactly [text], or no name when [text] is empty or was never interned.
+	public NameId find(const char[] text)
+	{
+		if (text.length == 0 || this.entries.count == 0)
+			return (NameId)0;
+		uint hash = nameTableHash(text);
+		uint mask = (uint)this.buckets.length - 1;
+		uint slot = hash & mask;
+		while (this.buckets[slot] != 0)
+		{
+			uint id = this.buckets[slot];
+			NameEntry* entry = this.entries.at(id - 1);
+			if (entry.hash == hash && nameTableTextEquals(entry.text, text))
+				return (NameId)id;
+			slot = (slot + 1) & mask;
+		}
+		return (NameId)0;
+	}
+
+	/// Returns the text of [id], or empty text when [id] names nothing. The view stays valid until
+	/// [release].
+	public escaped const char[] text(NameId id)
+	{
+		uint raw = id.raw();
+		if (raw == 0 || raw > this.entries.count)
+			return default;
+		return this.entries.at(raw - 1).text;
+	}
+
+	/// Stores [text] once and returns its ID. Empty text yields no name and succeeds. Returns false, with
+	/// no name, when memory or the ceiling is short.
+	public bool intern(const char[] text, out NameId id, within Std::Allocator* allocator)
+	{
+		id = default;
+		if (text.length == 0)
+			return true;
+		if (text.length > TABLE_CEILING)
+			return false;
+		NameId existing = this.find(text);
+		if (!existing.isNone())
+		{
+			id = existing;
+			return true;
+		}
+		if (!this.growBuckets())
+			return false;
+		if (!this.entries.reserve(1))
+			return false;
+		const char[] stored = default;
+		if (!this.storeText(text, out stored))
+			return false;
+		NameEntry entry = default;
+		entry.text = (escaped const char[])stored;
+		entry.hash = nameTableHash(text);
+		if (!this.entries.append(entry))
+			return false;
+		uint added = this.entries.count;
+		this.place(added, entry.hash);
+		id = (NameId)added;
+		return true;
+	}
+
+	/// Releases every text block and the lookup slots. IDs and views taken from the table are invalid afterwards.
+	public void release(within Std::Allocator* allocator)
+	{
+		within (allocator)
+		{
+			for (uint index = 0; index < this.blocks.count; index++)
+				delete this.blocks.at(index).text;
+			delete this.buckets;
+		}
+		this.blocks.release();
+		this.entries.release();
+		this.buckets = default;
+		this.writeBlock = 0;
+		this.writeUsed = 0;
+	}
+
+	// Makes room in the lookup slots for one more entry, rebuilding them at twice the size when needed.
+	bool growBuckets(within Std::Allocator* allocator)
+	{
+		if ((this.entries.count + 1) * 2 <= this.buckets.length)
+			return true;
+		uint size = this.buckets.length == 0 ? NAME_FIRST_BUCKETS : (uint)this.buckets.length * 2;
+		if (size > TABLE_CEILING)
+			return false;
+		uint[] grown = within (allocator) new uint[size];
+		if (grown.elements == null)
+			return false;
+		within (allocator) delete this.buckets;
+		this.buckets = (escaped uint[])grown;
+		for (uint index = 0; index < this.entries.count; index++)
+			this.place(index + 1, this.entries.at(index).hash);
+		return true;
+	}
+
+	// Records entry [id] in the first free slot at or after the one its hash selects.
+	void place(uint id, uint hash)
+	{
+		uint mask = (uint)this.buckets.length - 1;
+		uint slot = hash & mask;
+		while (this.buckets[slot] != 0)
+			slot = (slot + 1) & mask;
+		this.buckets[slot] = id;
+	}
+
+	// Copies [text] into the current block, or into a new one when it does not fit, and returns the stored view.
+	bool storeText(const char[] text, out escaped const char[] stored, within Std::Allocator* allocator)
+	{
+		stored = default;
+		uint length = (uint)text.length;
+		uint block = 0;
+		uint start = 0;
+		if (length > NAME_BLOCK_CAPACITY)
+		{
+			// A long name never shares a block, so the block that takes small names stays open.
+			if (!this.addBlock(length, out block))
+				return false;
+		}
+		else
+		{
+			if (this.blocks.count == 0
+				|| this.writeUsed + length > this.blocks.at(this.writeBlock).text.length)
+			{
+				uint capacity = this.blocks.count >= 5 ? NAME_BLOCK_CAPACITY
+					: NAME_FIRST_BLOCK_CAPACITY << this.blocks.count;
+				if (capacity < length)
+					capacity = length;
+				if (!this.addBlock(capacity, out block))
+					return false;
+				this.writeBlock = block;
+				this.writeUsed = 0;
+			}
+			block = this.writeBlock;
+			start = this.writeUsed;
+			this.writeUsed += length;
+		}
+		for (uint index = 0; index < length; index++)
+			this.blocks.at(block).text[start + index] = text[index];
+		stored = (escaped const char[])this.blocks.at(block).text[start..start + length];
+		return true;
+	}
+
+	// Appends a block of [capacity] characters and returns its index.
+	bool addBlock(uint capacity, out uint index, within Std::Allocator* allocator)
+	{
+		index = 0;
+		if (!this.blocks.reserve(1))
+			return false;
+		char[] text = within (allocator) new char[capacity];
+		if (text.elements == null)
+			return false;
+		NameBlock block = default;
+		block.text = (escaped char[])text;
+		if (!this.blocks.append(block))
+		{
+			within (allocator) delete text;
+			return false;
+		}
+		index = this.blocks.count - 1;
+		return true;
+	}
+}
+
+// Hashes [text] with FNV-1a.
+internal uint nameTableHash(const char[] text)
+{
+	uint hash = 2166136261;
+	for (uint index = 0; index < text.length; index++)
+		hash = (hash ^ (uint)(byte)text[index]) * 16777619;
+	return hash;
+}
+
+internal bool nameTableTextEquals(const char[] left, const char[] right)
+{
+	if (left.length != right.length)
+		return false;
+	for (uint index = 0; index < left.length; index++)
+		if (left[index] != right[index])
+			return false;
+	return true;
+}
