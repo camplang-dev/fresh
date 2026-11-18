@@ -270,13 +270,28 @@ Scope: the `camp-service` driver, small changes in `camp-semantics`.
 
 Completion criteria:
 
-- [ ] A test-visible counter of `bindSemanticBodyCore` calls equals the number of
+- [x] A test-visible counter of `bindSemanticBodyCore` calls equals the number of
   bodies in a module test's sample. Generator and async roles are excluded until
   H8; the test says so.
-- [ ] A module with many false-requirement declarations lowers once (a module test).
-- [ ] The output comparison is identical to the baseline.
+- [x] A module with many false-requirement declarations lowers once (a module test).
+- [x] The output comparison is identical to the baseline.
 
-Outcome: pending.
+Outcome: partly done; Q-05 holds the open part. `compilationBindBodies` keeps its
+`SemanticBodyAnalysis` on the compilation; iterator layout and lowering use it instead of a new one, so
+a plain module's bodies are bound once (`serviceBindsEachBodyOnce`: four functions, four binder
+calls, one lowering pass). `SemanticBodyAnalysis.getCoreCallCount()` and the compilation's
+`getBodyBindCount()`/`getLoweringPassCount()` are the test-visible counters. One body that fails to
+bind is reported only when it was the first one asked for, and lowering asks in its own order, so a
+failed bind anywhere in the first pass (std-lib's `std_timing.camp` has two) makes lowering start from
+a fresh analysis as before; every build with a clean first pass shares it. A module with many
+declarations whose requirement is false lowers once (`serviceLowersOnceWithFalseRequirements`) because
+those bodies lower like any other. Not done: a false-requirement body that fails to lower still costs
+the second whole-module lowering pass. Omitting such bodies up front changes the WIR (they are in
+today's output, as `serviceConditionalPortablePackage` shows), and rolling back a partly lowered body
+needs a builder change; both are the owner's call, so the retry stays. The symbol index was already
+built once per compile. Output comparison against `4e053951`: 1029 inputs, 0 differ. Checks:
+camp-service 79 and camp-semantics 45 module tests pass; golden groups 01, 02, 05, 17, 20, 21, 22 and
+23 pass.
 
 ## H3: indexes for the core lookups
 
