@@ -363,11 +363,14 @@ bootstrap before building on it.
 
 Completion criteria:
 
-- [ ] A search for growth functions finds only the container.
-- [ ] The journal's resource-limit shapes (1,000 cleanups, 400 regions) compile.
-- [ ] The output comparison is identical to the baseline.
+- [ ] A search for growth functions finds only the container. Met for every compiler module; not met for `wstn-emit` and `wstn-runtime` (queue Q-09, RULING: which container the Waystone modules use).
+- [x] The journal's resource-limit shapes (1,000 cleanups, 400 regions) compile.
+- [x] The output comparison is identical to the baseline.
 
-Outcome: pending.
+Outcome: compiler modules done, Waystone parked on Q-09; commits `53a4a6b9`, `8ae597e6`, `5aaa2c14`, `906fd689`.
+`Table<T>` (camp-core; `reserve`, `append`, `extend`, `at`, `range`, `clear`, `release`; 32-bit indices; ceiling-checked growth) replaces the hand-written growth in camp-semantics, camp-lowering (builder, failure set, id set, demand stack, vtables, per-body state), camp-syntax (tree, lexed document, conditional projection and availability), camp-symbols, camp-expansion, camp-build, camp-service (diagnostic set, test children, generated-source builder). Per-table ceilings that name a real limit (diagnostics, nodes, children, formulas, symbols, documents, lowering limits) stay as checks before each append; `CONDITIONAL_MAX_REGIONS`, `BUILD_MAX_MODULES`, `BUILD_MAX_PROJECTS` and the fixed per-body tables of review 3.6 (targeted arrays, pending lambdas, handlers, cleanups, yield sites, spilled values, vtable classes, return pointer addresses, copy-back arguments, capabilities, spilled owners) are gone. Parallel arrays became arrays of structs (cleanups, exits, copy-backs, capabilities, signature name links, owner chains).
+Kept on purpose: the paged tables whose entries must not move (type and signature pages), and the open-addressing hash tables that rebuild on growth (symbol index slots, id set slots, name table buckets, expansion seed slots, fragment fact set); bounded per-module directive and reference arrays in camp-build and fixed argument scratch arrays (128 parameters) are language limits, not growth. The generated test harness text in `camp_service_test_factory.camp` grows its own tables inside the user program; it cannot use a compiler type.
+Checks: camp-core 11, camp-semantics 46, camp-lowering 40, camp-syntax 21, camp-symbols 6, camp-expansion 6, camp-build 20, camp-service 79, camp-metadata 31, camp-workspace 21 pass; Release comparison with `4e053951`: 0 of 1029 differ (after each commit); `probe-limits.sh` 30 probes, 0 failed; cleanup shapes with 16, 24, 100, 400 and 1,000 regions return the expected codes.
 
 ## Decision point after H5
 
