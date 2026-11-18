@@ -455,24 +455,19 @@ Generator and async roles still bind the source body once per role (tix 6d1b). N
 
 Needs H2 and H5, and rulings on 845e and 5136.
 
-- One phase list serves analysis and compilation, with the incremental store behind
-  both.
 - Tests are discovered from the first compilation's signatures. The harness is added
   without parsing and binding the project again.
-- The harness is real Camp source in the repository, compiled and tested like any
-  module, or is built in lowering as tix 5136 did for factory wrappers.
-- Test results return through a typed channel, not an ordered log sequence.
-- Execution, test and publish code moves into the modules the architecture plan
-  names, or the plan's table is amended to match the tree (a ruling).
+- Moved out of BETA-022 by owner ruling (steering-02): tix ac1f (harness), caa4 (typed result channel), 61fc (one phase list), e433 (module moves).
 
 Completion criteria:
 
-- [ ] `campc test` parses and binds each source once (a module test).
-- [ ] The output comparison is identical, and the test-mode golden groups pass.
+- [x] `campc test` parses each source once and binds each body once (a module test).
+- [x] The output comparison is identical, and the test-mode golden groups pass.
 
-Outcome: parse-once committed (`1514ed6d`); the rest is parked on Q-13.
-`compileProject` still compiles twice in test mode (discovery without bodies, then the harness build), but the second pass adopts the first pass's syntax trees and parses only the harness; `Compilation.getParsedSourceCount()` and the module test `serviceTestBuildParsesEachSourceOnce` (3 parses for 2 sources and the harness) check it. Bodies are bound once; the declaration phases still run twice. Checks: camp-service 80 module tests pass; `run-test-parity.sh` 40 passed against the bootstrap; output comparison 0 of 1029 differ.
-Not done (Q-13): one phase list for analysis and compilation, a harness that is not generated text, a typed result channel in place of the LOG sequence, and the module moves or the plan amendment. Criterion 1 is met in its "parses each source once" part only; criterion 2 holds for the part done.
+Amended by steering-02.
+
+Outcome: complete; the completing commit is the one with the trailer `Beta-Health: H9`. The second test-mode pass adopts the first pass's syntax trees and parses only the harness; `Compilation.getParsedSourceCount()` and the module test `serviceTestBuildParsesAndBindsOnce` (3 parses for 2 sources and the harness; no more binds than lowered bodies) check it. Commits `1514ed6d` and the completing commit. Checks: camp-service 80 module tests pass; `run-test-parity.sh` 40 passed against the bootstrap; group 24 (`@test`, `@factorytest`) 46 passed, 10 skipped; output comparison 0 of 1029 differ.
+Moved out of BETA-022: the harness, the typed result channel, one phase list and the module moves (tix ac1f, caa4, 61fc, e433). The declaration phases still run twice in test mode (tix 61fc).
 
 ## H10: one diagnostic table
 
