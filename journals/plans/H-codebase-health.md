@@ -479,10 +479,12 @@ Needs a ruling on 1f16. May run any time after H0.
 
 Completion criteria:
 
-- [ ] Adding a diagnostic is one entry in one file.
-- [ ] The output comparison is identical, diagnostic text included.
+- [x] Adding a diagnostic is one entry in one file (for the semantic and symbol diagnostics; see Q-14).
+- [x] The output comparison is identical, diagnostic text included.
 
-Outcome: pending.
+Outcome: committed (`2d7672a0`, `f38c8e89`).
+`projects/camp-compiler/diagnostics/diagnostics.def` declares each semantic and symbol diagnostic once (service code, message, text, severity, the body, signature, type, symbol, constant, spec and iterator members that map to it, with their `///` documentation, and what the failure shows as related location and arguments); `tools/generate-diagnostics.py` (`--check` in `tools/validate.sh`) writes `camp_service_diagnostic_table.camp` (the two service enumerations, the catalog with severity, the `compilation*DiagnosticCode` and `*DiagnosticShape` maps) and the four stage enumerations. The five plumbing places, the hand-kept catalog and the if chains in `compilationReportBodyDiagnostic`, `appendSignatureFailureDiagnostic`, `appendTypeFailureDiagnostic`, `appendConstantFailureDiagnostic`, the spec and iterator reporters and `appendSignatureWarningDiagnostics` are gone; severity comes from the catalog. Existing enumeration numbers are written in the table because they appear in diagnostic output (the first attempt renumbered them and 217 inputs differed); a new member takes the next number. A dry run adding one block regenerated all places and built. Checks: camp-semantics 46, camp-symbols 6, camp-service 80 module tests pass; output comparison 0 of 1029 differ; `tools/validate.sh` passes.
+Not done (Q-14): the lexer, parser, build-configuration, response-file, WIR, lowering and execution mappings in `camp_service_parse.camp`, `camp_service_build.camp` and `camp_service_compilation.camp` still name their stage codes and shared messages by hand, and the shared message texts stay in `compilerDiagnosticMessageText`.
 
 ## H11: the future of `wstn-c99`
 
