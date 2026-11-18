@@ -416,7 +416,10 @@ Completion criteria:
 - [ ] The nesting probes are linear in depth.
 - [ ] The output comparison is identical to the baseline, diagnostics included.
 
-Outcome: pending.
+Outcome: committed (awaiting acceptance); `63b54d4f`, `8fd13c9a`. Criteria met; the per-body pass folding and the validators' own table reads are not done (below).
+`describeSemanticExpression` answers from a per-body expression table (`camp_expression_table.camp`, `SemanticExpressionTable`, held by `SemanticConstantSet`, which every describe call already carries) keyed by syntax node, span, tree, locals slice, body and target. The table is begun after local collection and lasts through the lifetime pass; code that sets a local's type calls `bodyLocalsChanged`, which makes every entry stale (a generation counter), so late-typed `auto` locals and lambda parameters see the order they saw before. A request made in any other context bypasses the table. Before: the lifetime pass spent nearly all its time re-describing each nested subtree once per enclosing call, and depth 32 to 63 grew with exponent about 2.5; a file of 150 statements of depth-60 calls took 15.8 s, now 1.6 s; the nesting probes are flat from depth 8 to 63 (0.046 to 0.050 s, start-up 0.045).
+Not done: folding the per-body passes into fewer walks, and validators reading one shared table (they still call describe, which now answers from the table). Diagnostic order is untouched. Found: flat chains (4,000 terms: 16 s operator, 25 s member-call, 13 s conditional chain) are quadratic in the executable binder, the binary-tree validator and the folder; filed as tix 1b4a.
+Checks: camp-semantics 46 module tests pass; Release comparison with `4e053951`: 0 of 1029 differ after each commit; `probe-limits.sh` 30 probes, 0 failed; size shapes (`stmts`, `locals`, `localuse`, `funcs`, `structs`) linear at 5,000 to 20,000 (`funcs` 2.8 s, `locals` 0.7 to 0.9 s at 20,000 against 0.54 s at H3: the table keeps one description per node while a body is bound).
 
 ## H8: desugaring out of the binder
 
