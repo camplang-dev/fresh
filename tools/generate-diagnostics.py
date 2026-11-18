@@ -20,6 +20,12 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'projects'
 TABLE = os.path.join(ROOT, 'diagnostics', 'diagnostics.def')
 MODULES = os.path.join(ROOT, 'modules')
 
+# The contexts whose failures can carry a related location and arguments, and what an argument
+# `form:source` means: how the symbol is written, and which field of the failure names it.
+SHAPED = ('body', 'signature', 'constant')
+FORMS = {'name': 'NAME', 'namespace': 'NAMESPACE', 'qualified': 'QUALIFIED_NAMESPACE'}
+SOURCES = {'subject': 'SUBJECT', 'other': 'OTHER_SUBJECT', 'detail': 'DETAIL'}
+
 SERVICE_FILE = 'camp-service/src/camp_service_diagnostic_table.camp'
 
 # One stage enumeration generated from the table. `visibility` is how the enum is declared.
@@ -129,12 +135,26 @@ def parse(path):
         key, _, value = line.strip().partition(' ')
         block = diagnostics[-1]
         ordinal = None
+        shape = {}
         if key != 'text':
             tokens = value.split()
-            if len(tokens) == 2:
-                value, ordinal = tokens[0], ordinal_of(tokens[1], where)
-            elif len(tokens) > 2:
-                raise TableError('%s: unexpected words after %s' % (where, tokens[0]))
+            value = tokens[0] if tokens else ''
+            for word in tokens[1:]:
+                if word.isdigit():
+                    ordinal = int(word)
+                elif word == 'related':
+                    shape['related'] = True
+                elif word.split('=')[0] in ('first', 'second') and word.count('=') == 1:
+                    slot, _, how = word.partition('=')
+                    form, _, source = how.partition(':')
+                    if form not in FORMS or source not in SOURCES:
+                        raise TableError('%s: %s is form:source, with a form of %s and a source of %s'
+                                         % (where, slot, '/'.join(FORMS), '/'.join(SOURCES)))
+                    shape[slot] = (form, source)
+                else:
+                    raise TableError('%s: unexpected word %s' % (where, word))
+            if shape and key not in SHAPED:
+                raise TableError('%s: a %s line takes no related or argument words' % (where, key))
         if key == 'message':
             block['message'] = value
             block['messagenum'] = [value, ordinal]
@@ -146,7 +166,7 @@ def parse(path):
             block['text'] = value
         elif key in [m[0] for m in MAPS]:
             kind = [m for m in MAPS if m[0] == key][0]
-            block['maps'].append((key, value))
+            block['maps'].append((key, value, shape))
             if kind[1] is not None:
                 declare(kind[1], value, ordinal, where)
             elif ordinal is not None:
@@ -188,7 +208,7 @@ def check(shared, members, diagnostics):
             raise TableError('the first %s member must be NONE, numbered 0' % stage)
     seen = {}
     for d in diagnostics:
-        for kind, member in d['maps']:
+        for kind, member, _ in d['maps']:
             if (kind, member) in seen:
                 raise TableError('%s %s maps to both %s and %s' % (kind, member, seen[(kind, member)], d['code']))
             seen[(kind, member)] = d['code']
@@ -248,10 +268,24 @@ def service_file(shared, diagnostics):
         out.append(doc(summary))
         out.append('internal CompilerDiagnosticCode %s(%s code)\n{\n\tswitch (code)\n\t{\n' % (function, enum))
         for d in diagnostics:
-            for kind, member in d['maps']:
+            for kind, member, _ in d['maps']:
                 if kind == key:
                     out.append('\t\tcase %s: return %s;\n' % (member, d['code']))
         out.append('\t\tdefault: return %s;\n\t}\n}\n' % default)
+        if key in SHAPED:
+            out.append('\n')
+            out.append(doc('Describes how a failure of `%s` reports its related location and arguments.' % enum))
+            out.append('internal CompilerDiagnosticShape %s(%s code)\n{\n\tswitch (code)\n\t{\n'
+                       % (function.replace('DiagnosticCode', 'DiagnosticShape'), enum))
+            for d in diagnostics:
+                for kind, member, shape in d['maps']:
+                    if kind == key and shape:
+                        slots = [shape.get('first'), shape.get('second')]
+                        out.append('\t\tcase %s: return { %s, %s };\n' % (
+                            member, 'true' if shape.get('related') else 'false',
+                            ', '.join('%s, %s' % ((FORMS[s[0]], SOURCES[s[1]]) if s else ('NONE', 'NONE'))
+                                      for s in slots)))
+            out.append('\t\tdefault: return { false, NONE, NONE, NONE, NONE };\n\t}\n}\n')
     return ''.join(out)
 
 

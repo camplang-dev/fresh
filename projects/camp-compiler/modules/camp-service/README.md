@@ -213,14 +213,17 @@ file in `camp-semantics` or `camp-symbols` for each stage enumeration;
 A new member is numbered after the last one, so existing numbers, which appear
 in diagnostic output, never change.
 
-A failure that carries a related location or an argument is reported by an
-explicit branch in `compilationReportBodyDiagnostic`,
-`appendSignatureFailureDiagnostic` or a sibling, ahead of the generated map.
-Report a catalog code with `appendCatalogDiagnostic`, which takes the message
-and the severity from the catalog. A code that shares a message template with
-other codes (syntax, build and resource-limit diagnostics) has no `message`
-line, or a `sharedmessage` one, and its text stays in
-`compilerDiagnosticMessageText`.
+A `body`, `signature` or `constant` line may end in words that say what the
+failure reports beyond its code: `related` shows the failure's related location,
+and `first=FORM:SOURCE` and `second=FORM:SOURCE` add an argument (the table's
+header lists the forms and sources). `compilationReportBodyDiagnostic` and
+`appendSignatureFailureDiagnostic` report through the generated maps and shapes;
+only a failure that chooses its code or message from other state (a character
+literal's target, a specifier error's detail) keeps an explicit branch ahead of
+them. `appendCatalogDiagnostic` reports a catalog code and takes the message and
+the severity from the catalog. A code that shares a message template with other
+codes (syntax, build and resource-limit diagnostics) has no `message` line, or a
+`sharedmessage` one, and its text stays in `compilerDiagnosticMessageText`.
 
 Direct static references: `camp-core`, `camp-syntax`, `camp-build`,
 `camp-target`, `camp-workspace`, `camp-symbols`, `camp-semantics`,
