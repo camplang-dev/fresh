@@ -184,7 +184,7 @@ Completion criteria:
   refute review sections 3.1 and 3.2.
 - [x] `tools/README.md` describes both tools.
 
-Outcome: committed (awaiting acceptance). Tools: `tools/compare-outputs.sh`
+Outcome: accepted (steering 01). Tools: `tools/compare-outputs.sh`
 (1,029-input corpus, about 2 minutes, repeatable) and `tools/probe-performance.sh`,
 plus `probe-limits.sh --emit`. Section 3.1 confirmed (a loop that is the last of
 10,000 functions runs about 230 times slower); section 3.2's exponential nested-call
@@ -243,7 +243,7 @@ module suite 116 passed, 0 failed, and the groups `testsuiteExecutionCapture`, `
 the full macOS golden suite (43 units, 1,013 passed, 0 failed, 43 skipped as before), `probe-limits.sh` in Release and
 Debug (30 probes, 0 failed each) and the output comparison against `4e053951` (1,029 inputs, 0 differ).
 
-Outcome: committed (awaiting acceptance). The interpreter no longer searches by function position. A register table
+Outcome: accepted (steering 01). The interpreter no longer searches by function position. A register table
 built once per run context (`WirRuntimeContext.registerInfo`, from the REG_TYPES section) gives the size and
 floating-point kind of every register, so a float conversion, a signed or unsigned read and a register size no longer
 find the function record by scanning the FUNCTIONS section (the review's section 3.1 cost) or look the type up per
@@ -264,8 +264,9 @@ Scope: the `camp-service` driver, small changes in `camp-semantics`.
 
 - The `SemanticBodyAnalysis` that `compilationBindBodies` fills is kept and handed
   to iterator layout and lowering.
-- A body whose requirement is false is omitted on its own. The whole-module
-  lowering retry is gone.
+- A body whose requirement is false is lowered like any other and stays in the
+  WIR. The whole-module lowering retry remains only for a module in which such a
+  body fails to lower.
 - The symbol index is built once per compile.
 
 Completion criteria:
@@ -276,7 +277,7 @@ Completion criteria:
 - [x] A module with many false-requirement declarations lowers once (a module test).
 - [x] The output comparison is identical to the baseline.
 
-Outcome: partly done; Q-05 holds the open part. `compilationBindBodies` keeps its
+Outcome: accepted (steering 01). `compilationBindBodies` keeps its
 `SemanticBodyAnalysis` on the compilation; iterator layout and lowering use it instead of a new one, so
 a plain module's bodies are bound once (`serviceBindsEachBodyOnce`: four functions, four binder
 calls, one lowering pass). `SemanticBodyAnalysis.getCoreCallCount()` and the compilation's
@@ -285,13 +286,12 @@ bind is reported only when it was the first one asked for, and lowering asks in 
 failed bind anywhere in the first pass (std-lib's `std_timing.camp` has two) makes lowering start from
 a fresh analysis as before; every build with a clean first pass shares it. A module with many
 declarations whose requirement is false lowers once (`serviceLowersOnceWithFalseRequirements`) because
-those bodies lower like any other. Not done: a false-requirement body that fails to lower still costs
-the second whole-module lowering pass. Omitting such bodies up front changes the WIR (they are in
-today's output, as `serviceConditionalPortablePackage` shows), and rolling back a partly lowered body
-needs a builder change; both are the owner's call, so the retry stays. The symbol index was already
+those bodies lower like any other. A false-requirement body that fails to lower still costs the second whole-module lowering pass; the owner ruled (Q-05) that the retry stays and that false-requirement bodies stay in the WIR, because portable package WIR (B9.1a) must keep every guarded alternative. The symbol index was already
 built once per compile. Output comparison against `4e053951`: 1029 inputs, 0 differ. Checks:
 camp-service 79 and camp-semantics 45 module tests pass; golden groups 01, 02, 05, 17, 20, 21, 22 and
 23 pass.
+
+Tier B at `e3bf6d50` (macOS, once for H2, H3 and H12): `probe-limits.sh` Debug and Release, 30 probes, 0 failed. `probe-performance.sh` (Release): every size shape (`stmts`, `locals`, `localuse`, `funcs`, `structs`) and nesting shape linear (exponents 0.04 to 1.01; `funcs` 1.3 s at 10,000 and 2.5 s at 20,000, `structs` 0.79 s and `locals` 0.54 s at 20,000); interpreter last/first 1.02, 1.10 and 1.13 at 10, 1,000 and 10,000 functions; `cleanups` still stops at the resource limit between 16 and 31 (H5).
 
 ## H3: indexes for the core lookups
 
@@ -312,8 +312,10 @@ Completion criteria:
 - [x] Compile time for the `localuse` shape is linear up to 20,000 items, shown by
   `probe-performance.sh` (added by steering 01).
 
-Outcome: (committed, `Beta-Health: H3`)
+Outcome: accepted (steering 01); commits `5b1877bd`, `e3bf6d50`.
 Shapes on macOS at 5,000 / 10,000 / 20,000 items (baseline at 20,000): `structs` 0.17 / 0.33 / 0.67 s (hung past 120 s at 10,000), `locals` 0.15 / 0.26 / 0.50 s (7.25 s), `funcs` 0.54 / 1.03 / 2.0 s (57.4 s); `funcs` is 4.2 s at 40,000. All three series read linear. Indexes added: symbol records (growable name slots and chains), symbol-to-type, structural type hash, primitive and `void` ids, fields by symbol and by owner, signatures by symbol, accessor and constructor lists, source-name candidates for the dependency scan, bound bodies by signature, operands by owner (`SemanticExecutableBody.operandFirst`), local names per body (duplicate check), and a fact set on the lowering fragment for validation. Lowering `scalarFindSymbol` indexes directly, `scalarLocalHeldByLambda` is computed once per body, and the WIR verifier's `functionExists` tries the id's own position first. `campWirFindFunction` already used a per-symbol chain; d69f's remaining scans were the lowering ones above. Not done (profile-driven, outside the three shapes): `expressionFindLocal` is still a scan, so `localuse` stays superlinear (about n^1.8 at 20,000, 6.7 s); a body that uses `new` or member access still walks the constructor or accessor list. Comparison with `4e053951`: 0 differ (1029 inputs); an earlier run found the `constantContainingDeclaration` fast path losing top-level `inline` constants, fixed. Module suites: camp-symbols 6, camp-expansion 6, camp-semantics 45, camp-lowering 40, camp-wir 22, camp-service 79, wstn-verify 33 pass; golden groups 01/02/05/17/20/21/22/23 pass.
+
+Local lookup (`e3bf6d50`): every local record carries the bucket heads of the body's name chain, so `expressionFindLocal` walks the chain instead of the whole local list; `localuse` is 1.5 s at 20,000 items (9.2 s before) and linear to 40,000. The `new` and member-access walks over every constructor and accessor are ticketed as f66a. Tier B: see the H2 outcome.
 
 ## H4: names and reference access to records
 
@@ -484,7 +486,7 @@ Completion criteria:
 - [x] No build file is read as text in `camp-cli`.
 - [x] `tools/run-cli-parity.sh` passes for the groups that cover build files.
 
-Outcome: `camp_cli_build.camp` no longer flattens, scans or edits build text. It reads each
+Outcome: accepted (steering 01). `camp_cli_build.camp` no longer flattens, scans or edits build text. It reads each
 build file's bytes as an opaque document (file I/O stays in the CLI: `camp-build` is a closed,
 I/O-free model) and hands the closed set to `camp-build`. New `camp-build` public functions:
 `nextBuildArgumentFile` (selected `@` references of a document, target conditions evaluated),
