@@ -335,12 +335,15 @@ Work, staged so that each step builds and passes:
 
 Completion criteria:
 
-- [x] No semantic record has an inline text buffer (stored records; see the outcome and Q-08 for the evaluator's working value).
+- [x] No semantic record has an inline text buffer.
 - [x] `getType` by value is gone from the binders.
 - [x] 366c is submitted as `review`.
 - [x] `probe-limits.sh` passes in Debug and Release on macOS, and the outcome gives
   the frame sizes of the recursive binder functions before and after.
 - [x] The output comparison is identical to the baseline.
+
+Amended by steering-02.
+Owner ruling (steering-02): the evaluator's transient `ConstantValue` is not a stored record; the evaluator pool is tix bd48.
 
 Outcome: ready for review; commits `b6a9ee5b` (step 1), `33bd2c5a`, `670b656b`, `919329ae`, `090153ee`, `45ea1927`, `37e40719` (step 2), `361097f3`, `40f22f11` (step 3) and the stage commit.
 Step 1: type descriptors live in fixed 256-entry pages that never move; `typeRef(id)` and `typeKind(id)` borrow, `getType` stays as the copying public form, and the 44 binder files use the borrowing forms. A slice assignment whose target has a side effect ran the effect twice while the page table grew (BUG-595, filed in dev); the table now takes the index first.
@@ -363,9 +366,11 @@ bootstrap before building on it.
 
 Completion criteria:
 
-- [ ] A search for growth functions finds only the container. Met for every compiler module; not met for `wstn-emit` and `wstn-runtime` (queue Q-09, RULING: which container the Waystone modules use).
+- [ ] A search for growth functions finds only the two containers: `Table<T>` in `camp-core` for the compiler, and the table in `wstn-core` for Waystone. Excluded: the paged tables whose entries must not move, and the open-addressing hash tables that rebuild on growth.
 - [x] The journal's resource-limit shapes (1,000 cleanups, 400 regions) compile.
 - [x] The output comparison is identical to the baseline.
+
+Amended by steering-02.
 
 Outcome: compiler modules done, Waystone parked on Q-09; commits `53a4a6b9`, `8ae597e6`, `5aaa2c14`, `906fd689`.
 `Table<T>` (camp-core; `reserve`, `append`, `extend`, `at`, `range`, `clear`, `release`; 32-bit indices; ceiling-checked growth) replaces the hand-written growth in camp-semantics, camp-lowering (builder, failure set, id set, demand stack, vtables, per-body state), camp-syntax (tree, lexed document, conditional projection and availability), camp-symbols, camp-expansion, camp-build, camp-service (diagnostic set, test children, generated-source builder). Per-table ceilings that name a real limit (diagnostics, nodes, children, formulas, symbols, documents, lowering limits) stay as checks before each append; `CONDITIONAL_MAX_REGIONS`, `BUILD_MAX_MODULES`, `BUILD_MAX_PROJECTS` and the fixed per-body tables of review 3.6 (targeted arrays, pending lambdas, handlers, cleanups, yield sites, spilled values, vtable classes, return pointer addresses, copy-back arguments, capabilities, spilled owners) are gone. Parallel arrays became arrays of structs (cleanups, exits, copy-backs, capabilities, signature name links, owner chains).
@@ -389,9 +394,11 @@ and H12. If they are done too, the packet ends its turn.
 
 Completion criteria:
 
-- [ ] `bodyNodeHasToken` and its relatives have no callers in the binders.
-- [ ] 9aac is submitted as `review`.
-- [ ] The output comparison is identical to the baseline.
+- [x] The binders make no keyword, operator, modifier or punctuation test on token text. The name and reference scans (tix 6e34) and the token-grammar validators (tix 524c) remain; readers that fetch a span or a name are allowed.
+- [x] 9aac is submitted as `review`.
+- [x] The output comparison is identical to the baseline.
+
+Amended by steering-02.
 
 Outcome: committed (awaiting acceptance); `841c3f91`, `e2ca526c`, `c37a021b`, `3c4f4fba`, `3900f6f8`, `e61b3a5a`, `a8d51e41`. Criterion 1 is met for keyword, operator and modifier tests only; see Q-10.
 Each syntax node records `words` (its direct tokens), `subtreeWords` and `op` (`SyntaxWord`, `SyntaxOperator` in camp-syntax; computed once in `finalizeBuilder` from the token edges; imported hole subtrees keep the imported facts). The binders read them through `nodeHasWord`, `nodeContainsWord`, `nodeHasWordBefore`, `spanContainsWord`, `getNodeOperator`. Converted: every keyword, modifier, operator and punctuation test in the body, expression, executable, lifetime, signature, type, lambda, await, postpone, constof, constant, enum-target and brace-list binders; `bodyNodeHasToken` is gone (two name-spelling callers use `bodyNodeSpellsName`); attribute arguments (`@symbol`, `@test`, `@skip`, signature attributes, documentation attributes) are read from the argument nodes, so the constant evaluator and attribute validators no longer re-lex (9aac). Operator and kind dispatch in the touched files uses `switch`.
@@ -413,8 +420,8 @@ depend on today's order of passes. Commit in small green steps.
 
 Completion criteria:
 
-- [ ] The nesting probes are linear in depth.
-- [ ] The output comparison is identical to the baseline, diagnostics included.
+- [x] The nesting probes are linear in depth.
+- [x] The output comparison is identical to the baseline, diagnostics included.
 
 Outcome: committed (awaiting acceptance); `63b54d4f`, `8fd13c9a`. Criteria met; the per-body pass folding and the validators' own table reads are not done (below).
 `describeSemanticExpression` answers from a per-body expression table (`camp_expression_table.camp`, `SemanticExpressionTable`, held by `SemanticConstantSet`, which every describe call already carries) keyed by syntax node, span, tree, locals slice, body and target. The table is begun after local collection and lasts through the lifetime pass; code that sets a local's type calls `bodyLocalsChanged`, which makes every entry stale (a generation counter), so late-typed `auto` locals and lambda parameters see the order they saw before. A request made in any other context bypasses the table. Before: the lifetime pass spent nearly all its time re-describing each nested subtree once per enclosing call, and depth 32 to 63 grew with exponent about 2.5; a file of 150 statements of depth-60 calls took 15.8 s, now 1.6 s; the nesting probes are flat from depth 8 to 63 (0.046 to 0.050 s, start-up 0.045).
@@ -479,12 +486,12 @@ Needs a ruling on 1f16. May run any time after H0.
 
 Completion criteria:
 
-- [x] Adding a diagnostic is one entry in one file (for the semantic and symbol diagnostics; see Q-14).
-- [x] The output comparison is identical, diagnostic text included.
+- [ ] Adding a diagnostic is one entry in one file.
+- [ ] The output comparison is identical, diagnostic text included.
 
-Outcome: committed (`2d7672a0`, `f38c8e89`).
+Outcome: in progress; the semantic and symbol part is committed (`2d7672a0`, `f38c8e89`), the other stages follow (steering-02).
 `projects/camp-compiler/diagnostics/diagnostics.def` declares each semantic and symbol diagnostic once (service code, message, text, severity, the body, signature, type, symbol, constant, spec and iterator members that map to it, with their `///` documentation, and what the failure shows as related location and arguments); `tools/generate-diagnostics.py` (`--check` in `tools/validate.sh`) writes `camp_service_diagnostic_table.camp` (the two service enumerations, the catalog with severity, the `compilation*DiagnosticCode` and `*DiagnosticShape` maps) and the four stage enumerations. The five plumbing places, the hand-kept catalog and the if chains in `compilationReportBodyDiagnostic`, `appendSignatureFailureDiagnostic`, `appendTypeFailureDiagnostic`, `appendConstantFailureDiagnostic`, the spec and iterator reporters and `appendSignatureWarningDiagnostics` are gone; severity comes from the catalog. Existing enumeration numbers are written in the table because they appear in diagnostic output (the first attempt renumbered them and 217 inputs differed); a new member takes the next number. A dry run adding one block regenerated all places and built. Checks: camp-semantics 46, camp-symbols 6, camp-service 80 module tests pass; output comparison 0 of 1029 differ; `tools/validate.sh` passes.
-Not done (Q-14): the lexer, parser, build-configuration, response-file, WIR, lowering and execution mappings in `camp_service_parse.camp`, `camp_service_build.camp` and `camp_service_compilation.camp` still name their stage codes and shared messages by hand, and the shared message texts stay in `compilerDiagnosticMessageText`.
+Not done: the lexer, parser, build-configuration, response-file, WIR, lowering and execution mappings in `camp_service_parse.camp`, `camp_service_build.camp` and `camp_service_compilation.camp` still name their stage codes and shared messages by hand, and the shared message texts stay in `compilerDiagnosticMessageText`.
 
 ## H11: the future of `wstn-c99`
 
