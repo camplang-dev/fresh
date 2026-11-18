@@ -464,7 +464,9 @@ Completion criteria:
 - [ ] `campc test` parses and binds each source once (a module test).
 - [ ] The output comparison is identical, and the test-mode golden groups pass.
 
-Outcome: pending.
+Outcome: parse-once committed (`1514ed6d`); the rest is parked on Q-13.
+`compileProject` still compiles twice in test mode (discovery without bodies, then the harness build), but the second pass adopts the first pass's syntax trees and parses only the harness; `Compilation.getParsedSourceCount()` and the module test `serviceTestBuildParsesEachSourceOnce` (3 parses for 2 sources and the harness) check it. Bodies are bound once; the declaration phases still run twice. Checks: camp-service 80 module tests pass; `run-test-parity.sh` 40 passed against the bootstrap; output comparison 0 of 1029 differ.
+Not done (Q-13): one phase list for analysis and compilation, a harness that is not generated text, a typed result channel in place of the LOG sequence, and the module moves or the plan amendment. Criterion 1 is met in its "parses each source once" part only; criterion 2 holds for the part done.
 
 ## H10: one diagnostic table
 
