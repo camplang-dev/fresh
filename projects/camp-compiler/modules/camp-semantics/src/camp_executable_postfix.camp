@@ -1,0 +1,761 @@
+namespace Camp;
+
+internal SemanticExecutableValueId semanticExecutableLowerPostfix(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor result,
+	SyntaxNodeDescriptor expression,
+	SemanticExecutableValueId withinContext = (SemanticExecutableValueId)0)
+{
+	if (bodyDirectNode(state.tree, expression, SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0)
+		return semanticExecutableLowerPostfixCall(state, &result, expression, withinContext);
+	if (bodyDirectNode(state.tree, expression, SyntaxNodeKind.MEMBER_POSTFIX, 0).id != (SyntaxId)0)
+		return semanticExecutableLowerPostfixMember(state, &result, expression, withinContext);
+	return semanticExecutableLowerPostfixRest(state, &result, expression);
+}
+
+/// Lowers a postfix step that calls: a direct call, a call through a witness slot, field or value.
+SemanticExecutableValueId semanticExecutableLowerPostfixCall(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor* result,
+	SyntaxNodeDescriptor expression,
+	SemanticExecutableValueId withinContext)
+{
+	SyntaxNodeDescriptor member = bodyDirectNode(state.tree, expression,
+		SyntaxNodeKind.MEMBER_POSTFIX, 0);
+	SemanticBoundExpressionDescriptor bound = semanticExecutableBound(state, expression.id);
+	// A step on the value of an earlier chain step has only the signature it selected
+	// itself; the symbol carried over from that step names its callee, not this access.
+	bool continuesChain = bodyFirstDirectNode(state.tree, expression).kind
+		== SyntaxNodeKind.POSTFIX_EXPRESSION;
+	SemanticSignatureId signature = !bound.getSelectedSignature().isNone() || continuesChain
+		? bound.getSelectedSignature() : state.signatures.findBySymbol(
+			result.getReferencedSymbol());
+	if (member.id != (SyntaxId)0 && !bound.witnessSlotType.isNone())
+		return semanticExecutableLowerWitnessSlotCall(state, *result, expression, bound,
+			withinContext);
+	if (member.id != (SyntaxId)0 && !bound.calledFieldType.isNone())
+		return semanticExecutableLowerFieldCall(state, *result, expression, bound,
+			withinContext);
+	if (!signature.isNone())
+	{
+		// `base.method()` calls the nearest base class implementation, bypassing dispatch.
+		bool baseCall = member.id != (SyntaxId)0 && bodyIsBaseMemberCall(state.tree, expression);
+		if (baseCall)
+		{
+			SemanticTypeId baseClass = state.types.getBaseClass(
+				state.types.findBySymbol(state.signature.owner));
+			SemanticSignatureId implementation = bodyBaseImplementation(state.types,
+				state.signatures, baseClass, signature);
+			if (!implementation.isNone())
+				signature = implementation;
+			else
+				baseCall = false;
+		}
+		setSemanticExecutableValueKind(result,
+			SemanticExecutableValueKind.DIRECT_CALL);
+		semanticExecutableSelectSignature(state, result, signature);
+		// An async call returns nothing: its result goes to the completion callback it is given.
+		if (state.signatures.signatureRef(signature).completesThroughCallback())
+			setSemanticExecutableValueType(result, state.types.getVoid());
+		if (baseCall)
+			setSemanticExecutableValueCallMode(result, SemanticExecutableCallMode.NON_VIRTUAL);
+		if (bound.getGenericTypeArgumentCount() != 0)
+		{
+			fixed SemanticTypeId[32] arguments = default;
+			for (uint argumentIndex = 0; argumentIndex < bound.getGenericTypeArgumentCount(); argumentIndex++)
+				arguments[argumentIndex] = bound.getGenericTypeArgument(argumentIndex);
+			setSemanticExecutableValueGenericTypeArguments(result,
+				arguments[..bound.getGenericTypeArgumentCount()]);
+		}
+		if (result.getCallMode() == SemanticExecutableCallMode.ORDINARY
+			|| result.getCallMode() == SemanticExecutableCallMode.NON_VIRTUAL)
+		{
+			SemanticExecutableCallMode keep = result.getCallMode();
+			semanticExecutableConfigurePrepCall(state, result, expression);
+			if (result.getCallMode() == SemanticExecutableCallMode.ORDINARY)
+				setSemanticExecutableValueCallMode(result, keep);
+		}
+		return semanticExecutableAppendCall(state, *result, expression, withinContext);
+	}
+	setSemanticExecutableValueKind(result,
+		SemanticExecutableValueKind.INDIRECT_CALL);
+	return semanticExecutableAppendIndirectCall(state, *result, expression, withinContext);
+}
+
+/// Lowers a postfix step that reads a member: a component, property, field or bound method.
+SemanticExecutableValueId semanticExecutableLowerPostfixMember(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor* result,
+	SyntaxNodeDescriptor expression,
+	SemanticExecutableValueId withinContext)
+{
+	SyntaxNodeDescriptor member = bodyDirectNode(state.tree, expression,
+		SyntaxNodeKind.MEMBER_POSTFIX, 0);
+	SyntaxNodeDescriptor index = bodyDirectNode(state.tree, expression,
+		SyntaxNodeKind.INDEX_POSTFIX, 0);
+	SemanticBoundExpressionDescriptor bound = semanticExecutableBound(state, expression.id);
+	// A step on the value of an earlier chain step has only the signature it selected
+	// itself; the symbol carried over from that step names its callee, not this access.
+	bool continuesChain = bodyFirstDirectNode(state.tree, expression).kind
+		== SyntaxNodeKind.POSTFIX_EXPRESSION;
+	SemanticSignatureId signature = !bound.getSelectedSignature().isNone() || continuesChain
+		? bound.getSelectedSignature() : state.signatures.findBySymbol(
+			result.getReferencedSymbol());
+	SyntaxNodeDescriptor chainPrimary = bodyFirstDirectNode(state.tree, expression);
+	SemanticExecutableValueId chainReceiverValue = chainPrimary.kind
+		== SyntaxNodeKind.VTABLEOF_EXPRESSION
+		? semanticExecutableLowerWitness(state, chainPrimary)
+		: semanticExecutableLowerExpression(state, chainPrimary);
+	SemanticTypeId chainReceiverType = semanticExecutableBound(state, chainPrimary.id).type;
+	SyntaxNodeDescriptor chainMember = member;
+	SemanticExecutableValueDescriptor indexedMember = *result;
+	SemanticExecutableValueDescriptor arrayResult = *result;
+	// `array.elements[i]` indexes the element pointer, so the pointer, not the
+	// indexed element, is the type of the `.elements` value itself.
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] chainMemberName = default;
+	uint chainMemberLength = bodyLastIdentifier(state.tree, chainMember, chainMemberName);
+	bool indexedElements = semanticExecutableIndexFollowsMember(state.tree, expression)
+		&& bodyTextEquals(chainMemberName[..chainMemberLength], "elements");
+	// `optional.value[i]` indexes the payload, so the payload is the `.value` value's type.
+	SemanticTypeId indexedPayload = semanticExecutableIndexFollowsMember(state.tree,
+		expression) && bodyTextEquals(chainMemberName[..chainMemberLength], "value")
+		? semanticOptionalPayloadType(state.types, chainReceiverType) : (SemanticTypeId)0;
+	if (indexedElements)
+	{
+		SemanticTypeDescriptor* chainReceiver = state.types.typeRef(
+			semanticPointerReceiver(state.types, chainReceiverType));
+		SemanticTypeId elementsOwner = chainReceiver.getKind() == SemanticTypeKind.POINTER
+			? chainReceiver.relatedType : chainReceiverType;
+		SemanticTypeId promotedArray = semanticOptionalPromotedPayload(state.types,
+			elementsOwner);
+		SemanticTypeId elementsType = semanticArrayElementPointerType(state.types,
+			promotedArray.isNone() ? elementsOwner : promotedArray);
+		if (!elementsType.isNone())
+			setSemanticExecutableValueType(&arrayResult, elementsType);
+	}
+	else if (!indexedPayload.isNone())
+		setSemanticExecutableValueType(&arrayResult, indexedPayload);
+	// A read of `.elements` through a pointer to an array reads the held array's element
+	// pointer. A store keeps the pointer itself, which names the array's components.
+	SemanticTypeDescriptor* chainPointer = state.types.typeRef(chainReceiverType);
+	if (bodyTextEquals(chainMemberName[..chainMemberLength], "elements")
+		&& chainPointer.getKind() == SemanticTypeKind.POINTER
+		&& !semanticExecutableIsAssignmentTarget(state, expression))
+	{
+		SemanticTypeId pointee = chainPointer.relatedType;
+		SemanticTypeId held = pointee;
+		if (state.types.typeKind(held) == SemanticTypeKind.QUALIFIED)
+			held = state.types.typeRef(held).relatedType;
+		if (state.types.typeKind(held) == SemanticTypeKind.ARRAY)
+		{
+			SemanticExecutableValueDescriptor load = makeSemanticExecutableValue(pointee,
+				state.signature.symbol, (SymbolId)0, result.getSyntax(), result.getLocation());
+			setSemanticExecutableValueKind(&load, SemanticExecutableValueKind.DEREFERENCE);
+			setSemanticExecutableValueOperator(&load, SemanticExecutableOperator.DEREFERENCE);
+			setSemanticExecutableValueUnaryForm(&load, SemanticExecutableUnaryForm.PREFIX);
+			setSemanticExecutableValueStorageIntent(&load, SemanticExecutableStorageIntent.READ);
+			setSemanticExecutableValueOperands(&load, state.executable.getOperandCount(), 1);
+			SemanticExecutableValueId loadId = semanticExecutableAppendValue(state, load);
+			semanticExecutableAppendOperand(state, { loadId, chainReceiverValue });
+			chainReceiverValue = loadId;
+			chainReceiverType = held;
+		}
+	}
+	SemanticExecutableValueId arrayMember = semanticExecutableLowerComponentMemberAccess(
+		state, arrayResult, chainReceiverValue, chainReceiverType, chainMember);
+	if (!arrayMember.isNone())
+	{
+		if (indexedElements || !indexedPayload.isNone())
+		{
+			setSemanticExecutableValueKind(&indexedMember, indexedElements
+				|| !semanticExecutableIndexHasRange(state.tree, index)
+				? SemanticExecutableValueKind.ELEMENT_ACCESS
+				: SemanticExecutableValueKind.RANGE_ACCESS);
+			setSemanticExecutableValueStorageIntent(&indexedMember,
+				SemanticExecutableStorageIntent.READ);
+			return semanticExecutableAppendAccess(state, indexedMember, expression, index,
+				arrayMember);
+		}
+		return arrayMember;
+	}
+	// An awaited read of an async property calls its getter with the completion of the site.
+	if (!signature.isNone() && index.id == (SyntaxId)0 && state.awaitCall == expression.id
+		&& state.signatures.signatureRef(signature).getPropertyKind() != SemanticPropertyKind.NONE
+		&& state.signatures.signatureRef(signature).completesThroughCallback())
+	{
+		setSemanticExecutableValueKind(result, SemanticExecutableValueKind.DIRECT_CALL);
+		semanticExecutableSelectSignature(state, result, signature);
+		setSemanticExecutableValueType(result, state.types.getVoid());
+		return semanticExecutableAppendCall(state, *result, expression, withinContext);
+	}
+	if (!signature.isNone()
+		&& state.signatures.signatureRef(signature).getPropertyKind()
+			!= SemanticPropertyKind.NONE)
+	{
+		setSemanticExecutableValueKind(result, index.id == (SyntaxId)0
+			? SemanticExecutableValueKind.PROPERTY_ACCESS
+			: SemanticExecutableValueKind.INDEXER_ACCESS);
+		setSemanticExecutableValueStorageIntent(result,
+			SemanticExecutableStorageIntent.READ);
+		semanticExecutableSelectSignature(state, result, signature);
+		return semanticExecutableAppendAccess(state, *result, expression, index);
+	}
+	if (!signature.isNone()
+		&& ((uint)state.signatures.signatureRef(signature).getFlags()
+			& (uint)SemanticCallableFlags.STATIC) != 0)
+	{
+		setSemanticExecutableValueKind(result,
+			SemanticExecutableValueKind.FUNCTION_ADDRESS);
+		setSemanticExecutableValueStorageIntent(result,
+			SemanticExecutableStorageIntent.READ);
+		semanticExecutableSelectSignature(state, result, signature);
+		setSemanticExecutableValueOperands(result,
+			state.executable.getOperandCount(), 0);
+		setSemanticExecutableValueArguments(result,
+			state.executable.getArgumentCount(), 0);
+		return semanticExecutableAppendValue(state, *result);
+	}
+	if (semanticExecutableStaticField(state, bound.getReferencedSymbol()))
+	{
+		// `Container.items[i]` indexes the static field's value.
+		bool indexedStatic = semanticExecutableIndexFollowsMember(state.tree, expression);
+		SemanticExecutableValueDescriptor indexedElement = *result;
+		if (indexedStatic)
+		{
+			SemanticTypeId staticType = semanticExecutableStaticFieldType(state,
+				bound.getReferencedSymbol());
+			if (staticType.isNone())
+				return (SemanticExecutableValueId)0;
+			setSemanticExecutableValueType(result, staticType);
+		}
+		setSemanticExecutableValueKind(result,
+			SemanticExecutableValueKind.FIELD_ACCESS);
+		setSemanticExecutableValueStorageIntent(result,
+			SemanticExecutableStorageIntent.READ);
+		setSemanticExecutableValueOperands(result,
+			state.executable.getOperandCount(), 0);
+		setSemanticExecutableValueArguments(result,
+			state.executable.getArgumentCount(), 0);
+		SemanticExecutableValueId staticField = semanticExecutableAppendValue(state, *result);
+		if (!indexedStatic)
+			return staticField;
+		setSemanticExecutableValueKind(&indexedElement,
+			semanticExecutableIndexHasRange(state.tree, index)
+				? SemanticExecutableValueKind.RANGE_ACCESS
+				: SemanticExecutableValueKind.ELEMENT_ACCESS);
+		setSemanticExecutableValueStorageIntent(&indexedElement,
+			SemanticExecutableStorageIntent.READ);
+		return semanticExecutableAppendAccess(state, indexedElement, expression, index,
+			staticField);
+	}
+	// A method named without a call and without a target type (`auto f = object.method`)
+	// is a bound reference; its type is the structural delegate the binder inferred.
+	if (!signature.isNone() && index.id == (SyntaxId)0 && !continuesChain
+		&& (state.signatures.signatureRef(signature).getKind() == SemanticCallableKind.METHOD
+			|| state.signatures.signatureRef(signature).getDeclarationForm()
+				== SemanticCallableDeclarationForm.TOP_LEVEL_RECEIVER)
+		&& semanticExecutableDelegateType(state.types, bound.type))
+	{
+		setSemanticExecutableValueKind(result, SemanticExecutableValueKind.BOUND_METHOD);
+		semanticExecutableSelectSignature(state, result, signature);
+		setSemanticExecutableValueOperands(result, state.executable.getOperandCount(), 1);
+		SemanticExecutableValueId referenceId = semanticExecutableAppendValue(state, *result);
+		semanticExecutableAppendOperand(state, { referenceId, chainReceiverValue });
+		return referenceId;
+	}
+	bool indexedField = signature.isNone()
+		&& semanticExecutableIndexFollowsMember(state.tree, expression);
+	SemanticExecutableValueDescriptor indexed = *result;
+	if (indexedField)
+	{
+		SemanticTypeId fieldType = semanticExecutableFieldType(state,
+			result.getReferencedSymbol(), chainReceiverType);
+		if (fieldType.isNone())
+			return (SemanticExecutableValueId)0;
+		setSemanticExecutableValueType(result, fieldType);
+	}
+	setSemanticExecutableValueKind(result,
+		SemanticExecutableValueKind.FIELD_ACCESS);
+	setSemanticExecutableValueStorageIntent(result,
+		SemanticExecutableStorageIntent.READ);
+	// A field a shadow class declares lives in its shadow data, which the `@getshadow` hook
+	// returns for the receiver.
+	SemanticExecutableValueId fieldReceiver = semanticExecutableShadowFieldReceiver(state,
+		result.getReferencedSymbol(), chainReceiverValue, expression);
+	if (fieldReceiver.isNone() && !chainReceiverValue.isNone())
+		return (SemanticExecutableValueId)0;
+	uint fieldOperandStart = state.executable.getOperandCount();
+	setSemanticExecutableValueOperands(result, fieldOperandStart, 1);
+	SemanticExecutableValueId fieldId = semanticExecutableAppendValue(state, *result);
+	semanticExecutableAppendOperand(state, { fieldId, fieldReceiver });
+	if (indexedField)
+	{
+		setSemanticExecutableValueKind(&indexed,
+			semanticExecutableIndexHasRange(state.tree, index)
+				? SemanticExecutableValueKind.RANGE_ACCESS
+				: SemanticExecutableValueKind.ELEMENT_ACCESS);
+		setSemanticExecutableValueStorageIntent(&indexed,
+			SemanticExecutableStorageIntent.READ);
+		return semanticExecutableAppendAccess(state, indexed, expression, index, fieldId);
+	}
+	return fieldId;
+}
+
+/// Lowers a postfix step that indexes its primary or names a generic function.
+SemanticExecutableValueId semanticExecutableLowerPostfixRest(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor* result,
+	SyntaxNodeDescriptor expression)
+{
+	SyntaxNodeDescriptor index = bodyDirectNode(state.tree, expression,
+		SyntaxNodeKind.INDEX_POSTFIX, 0);
+	SemanticBoundExpressionDescriptor bound = semanticExecutableBound(state, expression.id);
+	// A step on the value of an earlier chain step has only the signature it selected
+	// itself; the symbol carried over from that step names its callee, not this access.
+	bool continuesChain = bodyFirstDirectNode(state.tree, expression).kind
+		== SyntaxNodeKind.POSTFIX_EXPRESSION;
+	SemanticSignatureId signature = !bound.getSelectedSignature().isNone() || continuesChain
+		? bound.getSelectedSignature() : state.signatures.findBySymbol(
+			result.getReferencedSymbol());
+if (index.id != (SyntaxId)0)
+{
+	if (!signature.isNone())
+	{
+		setSemanticExecutableValueKind(result,
+			SemanticExecutableValueKind.INDEXER_ACCESS);
+		semanticExecutableSelectSignature(state, result, signature);
+	}
+	else
+		setSemanticExecutableValueKind(result,
+			semanticExecutableIndexHasRange(state.tree, index)
+				? SemanticExecutableValueKind.RANGE_ACCESS
+				: SemanticExecutableValueKind.ELEMENT_ACCESS);
+	setSemanticExecutableValueStorageIntent(result,
+		SemanticExecutableStorageIntent.READ);
+	return semanticExecutableAppendAccess(state, *result, expression, index);
+}
+// `function<A>` written without a call selects one member of a generic function's family.
+if (!signature.isNone() && bound.getGenericTypeArgumentCount() != 0)
+{
+	setSemanticExecutableValueKind(result, SemanticExecutableValueKind.FUNCTION_ADDRESS);
+	setSemanticExecutableValueStorageIntent(result, SemanticExecutableStorageIntent.READ);
+	semanticExecutableSelectSignature(state, result, signature);
+	setSemanticExecutableValueOperands(result, state.executable.getOperandCount(), 0);
+	setSemanticExecutableValueArguments(result, state.executable.getArgumentCount(), 0);
+	return semanticExecutableAppendValue(state, *result);
+}
+setSemanticExecutableValueKind(result, SemanticExecutableValueKind.UNSUPPORTED);
+return semanticExecutableAppendValue(state, *result);
+}
+
+/// Lowers the witness a slot is read from: a capability parameter named `vtableof_T_I`, or a
+/// `vtableof(T: I)` expression, as the value of that witnessed type and interface.
+SemanticExecutableValueId semanticExecutableLowerWitness(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor witness)
+{
+	if (witness.kind != SyntaxNodeKind.VTABLEOF_EXPRESSION)
+		return semanticExecutableLowerExpression(state, witness);
+	SemanticBoundExpressionDescriptor bound = semanticExecutableBound(state, witness.id);
+	if (bound.witnessType.isNone() || bound.witnessInterface.isNone())
+		return (SemanticExecutableValueId)0;
+	SemanticExecutableValueDescriptor result = makeSemanticExecutableValue(
+		bound.witnessInterface, state.signature.symbol, bound.referencedSymbol,
+		witness.id, { state.document, witness.span });
+	setSemanticExecutableValueStorageType(&result, bound.witnessType);
+	setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.VTABLEOF);
+	return semanticExecutableAppendValue(state, result);
+}
+
+/// Lowers `witness.slot(receiver, arguments)`: the slot is read from the witness as a function
+/// value, and called through it with the arguments as written.
+SemanticExecutableValueId semanticExecutableLowerWitnessSlotCall(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor result,
+	SyntaxNodeDescriptor expression,
+	SemanticBoundExpressionDescriptor bound,
+	SemanticExecutableValueId withinContext)
+{
+	SemanticExecutableValueId witness = semanticExecutableLowerWitness(state,
+		bodyFirstDirectNode(state.tree, expression));
+	if (witness.isNone())
+	{
+		setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.UNSUPPORTED);
+		return semanticExecutableAppendValue(state, result);
+	}
+	SemanticExecutableValueDescriptor slot = result;
+	setSemanticExecutableValueType(&slot, bound.witnessSlotType);
+	setSemanticExecutableValueKind(&slot, SemanticExecutableValueKind.FIELD_ACCESS);
+	setSemanticExecutableValueStorageIntent(&slot, SemanticExecutableStorageIntent.READ);
+	setSemanticExecutableValueOperands(&slot, state.executable.getOperandCount(), 1);
+	SemanticExecutableValueId slotId = semanticExecutableAppendValue(state, slot);
+	semanticExecutableAppendOperand(state, { slotId, witness });
+	setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.INDIRECT_CALL);
+	return semanticExecutableAppendIndirectCall(state, result, expression, withinContext,
+		slotId, bound.witnessSlotType);
+}
+
+/// Lowers `value.field(arguments)`: the callable the field holds is read, and called through
+/// with the arguments as written.
+SemanticExecutableValueId semanticExecutableLowerFieldCall(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor result,
+	SyntaxNodeDescriptor expression,
+	SemanticBoundExpressionDescriptor bound,
+	SemanticExecutableValueId withinContext)
+{
+	SemanticExecutableValueDescriptor field = result;
+	setSemanticExecutableValueType(&field, bound.calledFieldType);
+	setSemanticExecutableValueKind(&field, SemanticExecutableValueKind.FIELD_ACCESS);
+	setSemanticExecutableValueStorageIntent(&field, SemanticExecutableStorageIntent.READ);
+	setSemanticExecutableValueArguments(&field, state.executable.getArgumentCount(), 0);
+	SemanticExecutableValueId fieldId = (SemanticExecutableValueId)0;
+	if (semanticExecutableStaticField(state, bound.getReferencedSymbol()))
+	{
+		setSemanticExecutableValueOperands(&field, state.executable.getOperandCount(), 0);
+		fieldId = semanticExecutableAppendValue(state, field);
+	}
+	else
+	{
+		SyntaxNodeDescriptor primary = bodyFirstDirectNode(state.tree, expression);
+		SemanticExecutableValueId receiver = semanticExecutableLowerExpression(state, primary);
+		SemanticExecutableValueId fieldReceiver = semanticExecutableShadowFieldReceiver(state,
+			field.getReferencedSymbol(), receiver, expression);
+		if (fieldReceiver.isNone() && !receiver.isNone())
+			return (SemanticExecutableValueId)0;
+		setSemanticExecutableValueOperands(&field, state.executable.getOperandCount(), 1);
+		fieldId = semanticExecutableAppendValue(state, field);
+		semanticExecutableAppendOperand(state, { fieldId, fieldReceiver });
+	}
+	setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.INDIRECT_CALL);
+	return semanticExecutableAppendIndirectCall(state, result, expression, withinContext,
+		fieldId, bound.calledFieldType);
+}
+
+/// Lowers the receiver of an access or setter on [expression]: its primary expression.
+internal SemanticExecutableValueId semanticExecutableLowerAccessReceiver(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor expression) =>
+	semanticExecutableLowerExpression(state, bodyFirstDirectNode(state.tree, expression));
+
+internal bool semanticExecutableStaticField(
+	SemanticExecutableBindState* state,
+	SymbolId symbol)
+{
+	if (state == null || (uint)symbol == 0)
+		return false;
+	for (uint index = 0; index < state.types.getFieldCount(); index++)
+	{
+		if (state.types.fieldRef(index).symbol != symbol)
+			continue;
+		SemanticFieldDescriptor field = state.types.getField(index);
+		if (field.getSymbol() == symbol)
+			return field.isStaticMember();
+	}
+	return false;
+}
+
+/// Returns the declared type of the static field [symbol], or none.
+SemanticTypeId semanticExecutableStaticFieldType(
+	SemanticExecutableBindState* state,
+	SymbolId symbol)
+{
+	for (uint index = 0; index < state.types.getFieldCount(); index++)
+	{
+		if (state.types.fieldRef(index).symbol != symbol)
+			continue;
+		SemanticFieldDescriptor field = state.types.getField(index);
+		if (field.getSymbol() == symbol && field.isStaticMember())
+			return field.getType();
+	}
+	return (SemanticTypeId)0;
+}
+
+/// Reports whether the postfix node indexes the value of its member
+/// (`holder.items[i]`) rather than being a lone index applied to its primary.
+bool semanticExecutableIndexFollowsMember(SyntaxTree* tree, SyntaxNodeDescriptor expression) =>
+	bodyDirectNode(tree, expression, SyntaxNodeKind.INDEX_POSTFIX, 0).id != (SyntaxId)0
+	&& bodyDirectNode(tree, expression, SyntaxNodeKind.MEMBER_POSTFIX, 0).id != (SyntaxId)0;
+
+/// Returns the declared type of the instance field [symbol] as seen through [receiverType].
+SemanticTypeId semanticExecutableFieldType(
+	SemanticExecutableBindState* state,
+	SymbolId symbol,
+	SemanticTypeId receiverType)
+{
+	receiverType = semanticPointerReceiver(state.types, receiverType);
+	SemanticTypeDescriptor* receiver = state.types.typeRef(receiverType);
+	if (receiver.getKind() == SemanticTypeKind.POINTER)
+		receiverType = receiver.relatedType;
+	for (uint fieldIndex = 0; fieldIndex < state.types.getFieldCount(); fieldIndex++)
+	{
+		if (state.types.fieldRef(fieldIndex).symbol != symbol)
+			continue;
+		SemanticFieldDescriptor field = state.types.getField(fieldIndex);
+		if (field.symbol == symbol && !field.isStaticMember())
+			return state.types.substituteGenericInstanceType(receiverType, field.type);
+	}
+	return (SemanticTypeId)0;
+}
+
+/// Returns the receiver an access of the instance field [field] reads from: [receiver] itself,
+/// or for a field a shadow class declares the pointer its `@getshadow` hook returns for it.
+SemanticExecutableValueId semanticExecutableShadowFieldReceiver(
+	SemanticExecutableBindState* state,
+	SymbolId field,
+	SemanticExecutableValueId receiver,
+	SyntaxNodeDescriptor syntax)
+{
+	if (receiver.isNone())
+		return receiver;
+	SemanticTypeId owner = (SemanticTypeId)0;
+	for (uint fieldIndex = 0; fieldIndex < state.types.getFieldCount(); fieldIndex++)
+	{
+		if (state.types.fieldRef(fieldIndex).symbol != field)
+			continue;
+		SemanticFieldDescriptor candidate = state.types.getField(fieldIndex);
+		if (candidate.symbol == field && !candidate.isStaticMember())
+			owner = candidate.owner;
+	}
+	if (owner.isNone() || !state.types.typeRef(owner).shadowStorage)
+		return receiver;
+	return semanticExecutableAppendShadowData(state, owner, receiver, syntax);
+}
+
+/// Appends the call of the `@getshadow` hook of [shadowClass] on [receiver]. The call is typed as
+/// [receiver], so a field access through it finds the field in the shadow data layout of that
+/// class.
+SemanticExecutableValueId semanticExecutableAppendShadowData(
+	SemanticExecutableBindState* state,
+	SemanticTypeId shadowClass,
+	SemanticExecutableValueId receiver,
+	SyntaxNodeDescriptor syntax)
+{
+	SemanticSignatureId getter = (SemanticSignatureId)0;
+	if (semanticShadowFindHooks(state.types, state.signatures, shadowClass, "getshadow",
+		out getter) == 0)
+		return (SemanticExecutableValueId)0;
+	SemanticExecutableValueDescriptor source = semanticExecutableValue(state, receiver);
+	SemanticExecutableValueDescriptor call = makeSemanticExecutableValue(source.getType(),
+		state.signature.symbol, state.signatures.signatureRef(getter).getSymbol(), syntax.id,
+		{ state.document, syntax.span });
+	setSemanticExecutableValueKind(&call, SemanticExecutableValueKind.DIRECT_CALL);
+	semanticExecutableSelectSignature(state, &call, getter);
+	setSemanticExecutableValueOperands(&call, state.executable.getOperandCount(), 1);
+	setSemanticExecutableValueArguments(&call, state.executable.getArgumentCount(), 0);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, call);
+	SemanticExecutableValueId converted = semanticExecutableConvertReceiver(state, call, receiver);
+	if (converted.isNone())
+		return (SemanticExecutableValueId)0;
+	semanticExecutableAppendOperand(state, { id, converted });
+	return id;
+}
+
+/// Appends the shadow data pointer of the receiver of the shadow class whose method [syntax] is in,
+/// or returns none when the body has no receiver or the class has no `@getshadow` hook.
+internal SemanticExecutableValueId semanticExecutableShadowDataOfReceiver(
+	SemanticExecutableBindState* state,
+	SyntaxNodeDescriptor syntax)
+{
+	SemanticTypeId shadowClass = state.types.findBySymbol(state.signature.owner);
+	SemanticExecutableLocalId receiver = semanticExecutableFindReceiver(state);
+	if (shadowClass.isNone() || receiver.isNone())
+		return (SemanticExecutableValueId)0;
+	SemanticExecutableLocalDescriptor local = state.executable.getLocal((uint)receiver - 1);
+	SemanticExecutableValueDescriptor load = makeSemanticExecutableValue(local.getType(),
+		state.signature.symbol, (SymbolId)0, syntax.id, { state.document, syntax.span });
+	setSemanticExecutableValueLocal(&load, receiver);
+	setSemanticExecutableValueKind(&load, SemanticExecutableValueKind.LOAD);
+	setSemanticExecutableValueStorageIntent(&load, SemanticExecutableStorageIntent.READ);
+	SemanticExecutableValueId thisValue = semanticExecutableAppendValue(state, load);
+	return semanticExecutableAppendShadowData(state, shadowClass, thisValue, syntax);
+}
+
+/// Lowers `.elements`/`.length` access on an array or fixed-array receiver and
+/// `.specified`/`.value` access on an optional receiver, or returns none for any
+/// other member access (leaving the caller to fall through to ordinary
+/// field/property lookup).
+/// @remarks A fixed array's `.elements` is the address of its own inline
+/// storage -- an `ADDRESS_OF` value, exactly as if the receiver had been
+/// written `&receiver` -- since a fixed array is one storage identity, not
+/// a retained pointer. An ordinary array's
+/// `.elements` is its own already-pointer-shaped lowered value, unchanged:
+/// no operation is needed at all. A fixed array's `.length` remains its
+/// type-level constant. An ordinary array's `.length` is an explicit
+/// component-read value; lowering supplies its stored `nuint` sibling rather
+/// than recomputing it from allocation metadata.
+internal SemanticExecutableValueId semanticExecutableLowerComponentMemberAccess(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor result,
+	SemanticExecutableValueId receiverValue,
+	SemanticTypeId receiverType,
+	SyntaxNodeDescriptor member)
+{
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] memberName = default;
+	uint memberLength = bodyLastIdentifier(state.tree, member, memberName);
+	SemanticTypeDescriptor* receiverDescriptor = state.types.typeRef(receiverType);
+	SemanticTypeKind callableKind = state.types.typeRef(
+		semanticCallableCarrier(state.types, receiverType)).kind;
+	if ((callableKind == SemanticTypeKind.DELEGATE || callableKind == SemanticTypeKind.ONCE
+			|| callableKind == SemanticTypeKind.ASYNC)
+		&& (bodyTextEquals(memberName[..memberLength], "call")
+			|| bodyTextEquals(memberName[..memberLength], "context")))
+	{
+		setSemanticExecutableValueKind(&result, bodyTextEquals(memberName[..memberLength], "call")
+			? SemanticExecutableValueKind.CALLABLE_FUNCTION : SemanticExecutableValueKind.CALLABLE_CONTEXT);
+		setSemanticExecutableValueOperands(&result, state.executable.getOperandCount(), 1);
+		SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
+		semanticExecutableAppendOperand(state, { id, receiverValue });
+		return id;
+	}
+	if (receiverDescriptor.getKind() == SemanticTypeKind.POINTER
+		&& bodyTextEquals(memberName[..memberLength], "length"))
+	{
+		// A pointer to an array reads its length from the array it points at.
+		SemanticTypeId pointee = receiverDescriptor.relatedType;
+		SemanticTypeId held = pointee;
+		if (state.types.typeKind(held) == SemanticTypeKind.QUALIFIED)
+			held = state.types.typeRef(held).relatedType;
+		if (state.types.typeKind(held) == SemanticTypeKind.ARRAY)
+		{
+			SemanticExecutableValueDescriptor load = makeSemanticExecutableValue(pointee,
+				state.signature.symbol, (SymbolId)0, result.getSyntax(), result.getLocation());
+			setSemanticExecutableValueKind(&load, SemanticExecutableValueKind.DEREFERENCE);
+			setSemanticExecutableValueOperator(&load, SemanticExecutableOperator.DEREFERENCE);
+			setSemanticExecutableValueUnaryForm(&load, SemanticExecutableUnaryForm.PREFIX);
+			setSemanticExecutableValueStorageIntent(&load, SemanticExecutableStorageIntent.READ);
+			setSemanticExecutableValueOperands(&load, state.executable.getOperandCount(), 1);
+			SemanticExecutableValueId loadId = semanticExecutableAppendValue(state, load);
+			semanticExecutableAppendOperand(state, { loadId, receiverValue });
+			return semanticExecutableLowerComponentMemberAccess(state, result, loadId, held, member);
+		}
+	}
+	if (receiverDescriptor.getKind() == SemanticTypeKind.POINTER)
+	{
+		receiverDescriptor = state.types.typeRef(receiverDescriptor.relatedType);
+		SemanticTypeDescriptor* erasedStorage = receiverDescriptor;
+		if (erasedStorage.getKind() == SemanticTypeKind.QUALIFIED)
+			erasedStorage = state.types.typeRef(erasedStorage.relatedType);
+		if (erasedStorage.getKind() == SemanticTypeKind.ERASED)
+		{
+			// A pointer to erased storage exposes the members of the value it holds.
+			SemanticExecutableValueDescriptor held = makeSemanticExecutableValue(
+				erasedStorage.relatedType, state.signature.symbol, (SymbolId)0,
+				result.getSyntax(), result.getLocation());
+			setSemanticExecutableValueKind(&held, SemanticExecutableValueKind.DEREFERENCE);
+			setSemanticExecutableValueOperator(&held, SemanticExecutableOperator.DEREFERENCE);
+			setSemanticExecutableValueUnaryForm(&held, SemanticExecutableUnaryForm.PREFIX);
+			setSemanticExecutableValueStorageIntent(&held, SemanticExecutableStorageIntent.READ);
+			setSemanticExecutableValueOperands(&held, state.executable.getOperandCount(), 1);
+			SemanticExecutableValueId heldId = semanticExecutableAppendValue(state, held);
+			semanticExecutableAppendOperand(state, { heldId, receiverValue });
+			return semanticExecutableLowerComponentMemberAccess(state, result, heldId,
+				erasedStorage.relatedType, member);
+		}
+	}
+	SemanticTypeDescriptor* optional = receiverDescriptor;
+	if (optional.getKind() == SemanticTypeKind.QUALIFIED)
+		optional = state.types.typeRef(optional.relatedType);
+	if (optional.getKind() == SemanticTypeKind.OPTIONAL)
+	{
+		SemanticExecutableValueId component = semanticExecutableLowerOptionalMember(state,
+			result, receiverValue, memberName[..memberLength]);
+		if (!component.isNone())
+			return component;
+		// An optional array exposes the members of its payload directly.
+		SemanticExecutableValueId payload = semanticExecutablePromotedPayload(state, result,
+			receiverValue, receiverType);
+		return payload.isNone() ? payload : semanticExecutableLowerComponentMemberAccess(state,
+			result, payload, state.executable.getValue((uint)payload - 1).getType(), member);
+	}
+	bool elements = bodyTextEquals(memberName[..memberLength], "elements");
+	bool length = !elements && bodyTextEquals(memberName[..memberLength], "length");
+	if (!elements && !length)
+		return (SemanticExecutableValueId)0;
+	if (receiverDescriptor.getKind() != SemanticTypeKind.ARRAY
+		&& receiverDescriptor.getKind() != SemanticTypeKind.FIXED_ARRAY)
+		return (SemanticExecutableValueId)0;
+	bool fixedArray = receiverDescriptor.getKind() == SemanticTypeKind.FIXED_ARRAY;
+	if (elements)
+	{
+		if (!fixedArray)
+			return receiverValue;
+		setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.ADDRESS_OF);
+		setSemanticExecutableValueStorageIntent(&result,
+			SemanticExecutableStorageIntent.ADDRESS);
+		uint operandStart = state.executable.getOperandCount();
+		setSemanticExecutableValueOperands(&result, operandStart, 1);
+		SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
+		semanticExecutableAppendOperand(state, { id, receiverValue });
+		return id;
+	}
+	if (fixedArray)
+	{
+		setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.INTEGER_LITERAL);
+		setSemanticExecutableIntegerLiteral(&result, (long)receiverDescriptor.elementCount);
+		return semanticExecutableAppendValue(state, result);
+	}
+	setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.ARRAY_LENGTH);
+	setSemanticExecutableValueStorageIntent(&result, SemanticExecutableStorageIntent.READ);
+	bool hasReceiver = semanticExecutableSignatureHasThis(state.signatures,
+		result.getSelectedSignature(), state.symbols);
+	uint operandStart = state.executable.getOperandCount();
+	setSemanticExecutableValueOperands(&result, operandStart, hasReceiver ? 1 : 0);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
+	semanticExecutableAppendOperand(state, { id, receiverValue });
+	return id;
+}
+
+/// Lowers a read of an optional's `.specified` or `.value` component, or returns none for
+/// any other member name.
+SemanticExecutableValueId semanticExecutableLowerOptionalMember(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor result,
+	SemanticExecutableValueId receiverValue,
+	const char[] memberName)
+{
+	if (bodyTextEquals(memberName, "specified"))
+		setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.OPTIONAL_SPECIFIED);
+	else if (bodyTextEquals(memberName, "value"))
+		setSemanticExecutableValueKind(&result, SemanticExecutableValueKind.OPTIONAL_VALUE);
+	else
+		return (SemanticExecutableValueId)0;
+	setSemanticExecutableValueStorageIntent(&result, SemanticExecutableStorageIntent.READ);
+	setSemanticExecutableValueOperands(&result, state.executable.getOperandCount(), 1);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, result);
+	semanticExecutableAppendOperand(state, { id, receiverValue });
+	return id;
+}
+
+/// Reads the payload of [receiverValue] when [receiverType] is an optional whose array or
+/// callable payload promotes its members, indexing and calls; otherwise returns none.
+internal SemanticExecutableValueId semanticExecutablePromotedPayload(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor result,
+	SemanticExecutableValueId receiverValue,
+	SemanticTypeId receiverType)
+{
+	SemanticTypeId payloadType = semanticOptionalPromotedPayload(state.types, receiverType);
+	if (payloadType.isNone())
+		return (SemanticExecutableValueId)0;
+	SemanticExecutableValueDescriptor payload = makeSemanticExecutableValue(payloadType,
+		state.signature.symbol, (SymbolId)0, result.getSyntax(), result.getLocation());
+	setSemanticExecutableValueKind(&payload, SemanticExecutableValueKind.OPTIONAL_VALUE);
+	setSemanticExecutableValueStorageIntent(&payload, SemanticExecutableStorageIntent.READ);
+	setSemanticExecutableValueOperands(&payload, state.executable.getOperandCount(), 1);
+	SemanticExecutableValueId id = semanticExecutableAppendValue(state, payload);
+	semanticExecutableAppendOperand(state, { id, receiverValue });
+	return id;
+}
+
+internal void semanticExecutableSelectSignature(
+	SemanticExecutableBindState* state,
+	SemanticExecutableValueDescriptor* value,
+	SemanticSignatureId signature)
+{
+	if (signature.isNone())
+		return;
+	setSemanticExecutableValueSignature(value, signature);
+	setSemanticExecutableValueCallSpec(value,
+		state.signatures.signatureRef(signature).getCallSpec());
+}
