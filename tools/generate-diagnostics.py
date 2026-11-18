@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Generates the diagnostic enumerations, catalog and maps of the Camp compiler.
+
+Usage: tools/generate-diagnostics.py [--check]
+
+Reads projects/camp-compiler/diagnostics/diagnostics.def, the one table every compiler diagnostic
+is declared in (its header describes the format), and writes
+  - modules/camp-service/src/camp_service_diagnostic_table.camp
+  - modules/camp-semantics/src/camp_body_diagnostic_codes.camp
+  - modules/camp-semantics/src/camp_signature_diagnostic_codes.camp
+  - modules/camp-semantics/src/camp_type_diagnostic_codes.camp
+  - modules/camp-symbols/src/camp_symbol_diagnostic_codes.camp
+With --check nothing is written; the exit status is 1 when a generated file is not current, so a
+build or a review can fail on a stale table.
+"""
+import os
+import sys
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'projects', 'camp-compiler')
+TABLE = os.path.join(ROOT, 'diagnostics', 'diagnostics.def')
+MODULES = os.path.join(ROOT, 'modules')
+
+SERVICE_FILE = 'camp-service/src/camp_service_diagnostic_table.camp'
+
+# One stage enumeration generated from the table. `visibility` is how the enum is declared.
+STAGES = {
+    'body': ('camp-semantics/src/camp_body_diagnostic_codes.camp', 'public', 'SemanticBodyDiagnosticCode',
+             'Classifies failures found while binding one executable body.'),
+    'signature': ('camp-semantics/src/camp_signature_diagnostic_codes.camp', 'public',
+                  'SemanticSignatureDiagnosticCode',
+                  'Classifies declaration-signature and API-surface failures.'),
+    'type': ('camp-semantics/src/camp_type_diagnostic_codes.camp', 'public', 'SemanticDiagnosticCode',
+             'Classifies stable type-binding and layout diagnostics.'),
+    'symbol': ('camp-symbols/src/camp_symbol_diagnostic_codes.camp', 'public', 'SymbolDiagnosticCode',
+               'Classifies declaration-index diagnostics and lookup failures.'),
+}
+
+# A map from a binder's own codes to service codes.
+#   name: the table keyword; stage: the stage enumeration it reads (declared here when generated);
+#   enum: the type of the parameter; function: the generated function; default: the result for a
+#   member the table does not list; doc: the function's documentation.
+MAPS = [
+    ('body', 'body', 'SemanticBodyDiagnosticCode', 'compilationBodyDiagnosticCode', 'NONE',
+     'Maps one body-binding failure code to its service diagnostic, or NONE when the failure has no\n'
+     'diagnostic of its own.'),
+    ('signature', 'signature', 'SemanticSignatureDiagnosticCode', 'compilationSignatureDiagnosticCode',
+     'SEMANTIC_INVALID', 'Maps one signature-binding failure code to its service diagnostic.'),
+    ('symbol', 'symbol', 'SymbolDiagnosticCode', 'compilationSymbolDiagnosticCode', 'SEMANTIC_INVALID',
+     'Maps one declaration-index failure code to its service diagnostic.'),
+    ('type', 'type', 'SemanticDiagnosticCode', 'compilationTypeDiagnosticCode', 'SEMANTIC_INVALID',
+     'Maps one type-binding failure code to its service diagnostic.'),
+    ('constant', 'body', 'SemanticBodyDiagnosticCode', 'compilationConstantDiagnosticCode',
+     'SEMANTIC_INVALID', 'Maps one constant-evaluation failure code to its service diagnostic.'),
+    ('spec', None, 'SemanticSpecError', 'compilationSpecDiagnosticCode', 'SEMANTIC_UNKNOWN_SPEC',
+     'Maps one specifier error to its service diagnostic.'),
+    ('iterator', None, 'SemanticIteratorTypeError', 'compilationIteratorDiagnosticCode', 'NONE',
+     'Maps one iterator-type error to its service diagnostic, or NONE when it has none.'),
+]
+
+SERVICE_CODE_DOC = 'Classifies stable diagnostics produced by the current compiler-service API.'
+SERVICE_MESSAGE_DOC = 'Identifies a localizable diagnostic message template without storing text.'
+
+
+class TableError(Exception):
+    pass
+
+
+def parse(path):
+    """Returns (sharedmessages, members, diagnostics) read from the table."""
+    shared = []                                       # [[name, ordinal or None]]
+    members = {stage: [] for stage in STAGES}        # stage -> [[name, doc lines, ordinal or None]]
+    diagnostics = []                                  # {code, message, severity, text, maps}
+    declared = set()
+    current = None                                    # the doc target: a member entry
+    with open(path) as handle:
+        lines = handle.read().split('\n')
+    if lines and lines[-1] == '':
+        lines.pop()
+
+    def ordinal_of(word, where):
+        if word is None:
+            return None
+        if not word.isdigit():
+            raise TableError('%s: %s is not a number' % (where, word))
+        return int(word)
+
+    def declare(stage, name, ordinal, where):
+        nonlocal current
+        key = (stage, name)
+        if key in declared:
+            if ordinal is not None:
+                raise TableError('%s: %s %s is already declared; only its first line carries a number' % (where, stage, name))
+            current = None
+            return
+        declared.add(key)
+        current = [name, [], ordinal]
+        members[stage].append(current)
+
+    for number, line in enumerate(lines, 1):
+        where = '%s:%d' % (os.path.basename(path), number)
+        if line.startswith('\t\t///'):
+            if current is None:
+                raise TableError('%s: a doc line follows no newly declared member' % where)
+            current[1].append(line[5:].lstrip(' '))
+            continue
+        if not line.strip() or line.startswith('#'):
+            current = None
+            continue
+        words = line.split(None, 2)
+        if not line.startswith('\t'):
+            current = None
+            parts = line.split()
+            if parts[0] == 'sharedmessage' and len(parts) in (2, 3):
+                shared.append([parts[1], ordinal_of(parts[2] if len(parts) == 3 else None, where)])
+            elif parts[0] == 'member' and len(parts) in (3, 4):
+                stage, name = parts[1:3]
+                if stage not in STAGES:
+                    raise TableError('%s: unknown stage %s' % (where, stage))
+                declare(stage, name, ordinal_of(parts[3] if len(parts) == 4 else None, where), where)
+            elif words[0] == 'diagnostic' and len(words) == 2:
+                diagnostics.append({'code': words[1], 'message': None, 'messagenum': None, 'severity': 'ERROR',
+                                    'text': '', 'maps': []})
+            else:
+                raise TableError('%s: unrecognized line: %s' % (where, line))
+            continue
+        if not diagnostics:
+            raise TableError('%s: a property outside a diagnostic' % where)
+        current = None
+        key, _, value = line.strip().partition(' ')
+        block = diagnostics[-1]
+        ordinal = None
+        if key != 'text':
+            tokens = value.split()
+            if len(tokens) == 2:
+                value, ordinal = tokens[0], ordinal_of(tokens[1], where)
+            elif len(tokens) > 2:
+                raise TableError('%s: unexpected words after %s' % (where, tokens[0]))
+        if key == 'message':
+            block['message'] = value
+            block['messagenum'] = [value, ordinal]
+        elif key == 'severity':
+            if value not in ('warning', 'error'):
+                raise TableError('%s: severity is warning or error' % where)
+            block['severity'] = value.upper()
+        elif key == 'text':
+            block['text'] = value
+        elif key in [m[0] for m in MAPS]:
+            kind = [m for m in MAPS if m[0] == key][0]
+            block['maps'].append((key, value))
+            if kind[1] is not None:
+                declare(kind[1], value, ordinal, where)
+            elif ordinal is not None:
+                raise TableError('%s: %s members take no number' % (where, key))
+        else:
+            raise TableError('%s: unknown property %s' % (where, key))
+    return shared, members, diagnostics
+
+
+def number(entries):
+    """Gives every entry [name, ..., ordinal] without an ordinal the next free one, in file order."""
+    used = [e[-1] for e in entries if e[-1] is not None]
+    if len(set(used)) != len(used):
+        raise TableError('two members share the number %d' % sorted(u for u in used if used.count(u) > 1)[0])
+    following = max(used) + 1 if used else 0
+    for entry in entries:
+        if entry[-1] is None:
+            entry[-1] = following
+            following += 1
+
+
+def check(shared, members, diagnostics):
+    codes = [d['code'] for d in diagnostics]
+    if len(set(codes)) != len(codes):
+        raise TableError('a diagnostic is declared twice: %s' % sorted(c for c in codes if codes.count(c) > 1)[0])
+    if not codes or codes[0] != 'NONE':
+        raise TableError('the first diagnostic must be NONE')
+    messages = [m[0] for m in shared]
+    for d in diagnostics:
+        if d['message']:
+            messages.append(d['message'])
+    if len(set(messages)) != len(messages):
+        raise TableError('a message is declared twice: %s' % sorted(m for m in messages if messages.count(m) > 1)[0])
+    if not messages or messages[0] != 'NONE' or shared[0][1] not in (None, 0):
+        raise TableError('the first sharedmessage must be NONE, numbered 0')
+    for stage, entries in members.items():
+        names = [e[0] for e in entries]
+        if not names or names[0] != 'NONE' or entries[0][2] not in (None, 0):
+            raise TableError('the first %s member must be NONE, numbered 0' % stage)
+    seen = {}
+    for d in diagnostics:
+        for kind, member in d['maps']:
+            if (kind, member) in seen:
+                raise TableError('%s %s maps to both %s and %s' % (kind, member, seen[(kind, member)], d['code']))
+            seen[(kind, member)] = d['code']
+
+
+def doc(text, indent=''):
+    return ''.join('%s/// %s\n' % (indent, line) if line else '%s///\n' % indent for line in text.split('\n'))
+
+
+def quote(text):
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+GENERATED = '// Generated by tools/generate-diagnostics.py from projects/camp-compiler/diagnostics/diagnostics.def.\n// Do not edit: change the table and run the generator.\n'
+
+
+def stage_file(stage, members):
+    _, visibility, enum, summary = STAGES[stage]
+    out = ['namespace Camp;\n\n', GENERATED, '\n']
+    out.append(doc(summary.replace('/// ', '')))
+    out.append('%s enum %s\n{\n' % (visibility, enum))
+    for name, lines, ordinal in sorted(members[stage], key=lambda e: e[2]):
+        for line in lines:
+            out.append('\t///' + (' ' + line if line else '') + '\n')
+        out.append('\t%s = %d,\n' % (name, ordinal))
+    out.append('}\n')
+    return ''.join(out)
+
+
+def service_file(shared, diagnostics):
+    out = ['namespace Camp;\n\n', GENERATED, '\n']
+    out.append(doc(SERVICE_CODE_DOC))
+    out.append('export enum CompilerDiagnosticCode\n{\n')
+    for d in diagnostics:
+        out.append('\t%s,\n' % d['code'])
+    out.append('}\n\n')
+    out.append(doc(SERVICE_MESSAGE_DOC))
+    out.append('export enum CompilerDiagnosticMessage\n{\n')
+    named = [(m[1], m[0]) for m in shared] + [(d['messagenum'][1], d['message']) for d in diagnostics if d['message']]
+    for ordinal, name in sorted(named):
+        out.append('\t%s = %d,\n' % (name, ordinal))
+    out.append('}\n\n')
+    out.append('/// The ordinal of the last `CompilerDiagnosticCode`, for the completeness check of the catalog.\n'
+               'internal inline uint LAST_COMPILER_DIAGNOSTIC_CODE = %d;\n\n' % (len(diagnostics) - 1))
+    out.append('/// The ordinal of the last `CompilerDiagnosticMessage`, for the completeness check of the catalog.\n'
+               'internal inline uint LAST_COMPILER_DIAGNOSTIC_MESSAGE = %d;\n\n' % max(o for o, _ in named))
+    out.append('/// Returns the catalog entry of `code`, or an entry with an empty name for a code the catalog\n'
+               '/// does not know.\n')
+    out.append('internal CompilerDiagnosticEntry compilerDiagnosticEntry(CompilerDiagnosticCode code)\n{\n'
+               '\tswitch (code)\n\t{\n')
+    for d in diagnostics:
+        out.append('\t\tcase %s: return { %s, %s, %s, %s };\n' % (
+            d['code'], d['message'] or 'NONE', quote(d['code']), quote(d['text']), d['severity']))
+    out.append('\t\tdefault: return { NONE, "", "", ERROR };\n\t}\n}\n')
+    for key, stage, enum, function, default, summary in MAPS:
+        out.append('\n')
+        out.append(doc(summary))
+        out.append('internal CompilerDiagnosticCode %s(%s code)\n{\n\tswitch (code)\n\t{\n' % (function, enum))
+        for d in diagnostics:
+            for kind, member in d['maps']:
+                if kind == key:
+                    out.append('\t\tcase %s: return %s;\n' % (member, d['code']))
+        out.append('\t\tdefault: return %s;\n\t}\n}\n' % default)
+    return ''.join(out)
+
+
+def main():
+    checking = '--check' in sys.argv[1:]
+    shared, members, diagnostics = parse(TABLE)
+    for entries in members.values():
+        number(entries)
+    number(shared + [d['messagenum'] for d in diagnostics if d['messagenum']])
+    check(shared, members, diagnostics)
+    files = {SERVICE_FILE: service_file(shared, diagnostics)}
+    for stage, (path, _, _, _) in STAGES.items():
+        files[path] = stage_file(stage, members)
+    stale = []
+    for path, text in sorted(files.items()):
+        full = os.path.join(MODULES, path)
+        current = open(full).read() if os.path.exists(full) else None
+        if current != text:
+            stale.append(path)
+            if not checking:
+                with open(full, 'w') as handle:
+                    handle.write(text)
+    if checking and stale:
+        sys.stderr.write('stale generated files (run tools/generate-diagnostics.py):\n  ' + '\n  '.join(stale) + '\n')
+        return 1
+    if not checking:
+        print('generated %d files, %d diagnostics' % (len(files), len(diagnostics) - 1))
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except TableError as error:
+        sys.stderr.write('diagnostics.def: %s\n' % error)
+        sys.exit(2)

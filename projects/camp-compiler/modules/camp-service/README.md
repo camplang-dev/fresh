@@ -186,25 +186,41 @@ must compile and execute an actual C caller against generated Camp exports.
 
 ## Adding a diagnostic code
 
-`src/camp_service_diagnostic_catalog.camp` is the one table that relates a
-`CompilerDiagnosticCode`, its `CompilerDiagnosticMessage`, its stable name and
-its default text. To add a diagnostic reported for a semantic failure:
+`projects/camp-compiler/diagnostics/diagnostics.def` is the one table every
+diagnostic is declared in; its header describes the format. Adding a diagnostic
+is one `diagnostic` block at the end of the list:
 
-1. Add the failure to `SemanticBodyDiagnosticCode` or
-   `SemanticSignatureDiagnosticCode`.
-2. Append the code (`SEMANTIC_NAME`) to `CompilerDiagnosticCode` and the
-   message (`NAME`) to `CompilerDiagnosticMessage`.
-3. Add one catalog row: `case SEMANTIC_NAME: return { NAME, "SEMANTIC_NAME", "text" };`.
-4. Map the failure to the code in `compilationBodyDiagnosticCode` or
-   `compilationSignatureDiagnosticCode`. A failure that carries a related
-   location or an argument is reported by an explicit branch instead.
-5. Name the new last value in `diagnosticCatalogIsComplete`
-   (`tests/camp_diagnostics_tests.camp`); the test fails until you do.
+```
+diagnostic SEMANTIC_NAME
+	message NAME
+	text The message text.
+	body BODY_MEMBER
+		/// What the binder found.
+```
 
+`message` and `text` name a message template of the code's own (omit them for a
+shared template), `severity warning` marks a warning, and a line such as
+`body MEMBER` declares the `SemanticBodyDiagnosticCode` member (with its `///`
+documentation) and maps it to the code. The same holds for `signature`, `type`
+and `symbol`; `constant`, `spec` and `iterator` map an existing member.
+
+Run `tools/generate-diagnostics.py` after editing the table. It writes
+`src/camp_service_diagnostic_table.camp` (the `CompilerDiagnosticCode` and
+`CompilerDiagnosticMessage` enumerations, the catalog `compilerDiagnosticEntry`
+and the `compilation*DiagnosticCode` maps) and one `*_diagnostic_codes.camp`
+file in `camp-semantics` or `camp-symbols` for each stage enumeration;
+`--check` fails when a generated file is stale, and `tools/validate.sh` runs it.
+A new member is numbered after the last one, so existing numbers, which appear
+in diagnostic output, never change.
+
+A failure that carries a related location or an argument is reported by an
+explicit branch in `compilationReportBodyDiagnostic`,
+`appendSignatureFailureDiagnostic` or a sibling, ahead of the generated map.
 Report a catalog code with `appendCatalogDiagnostic`, which takes the message
-from the catalog. A code that shares a message template with other codes
-(syntax, build and resource-limit diagnostics) has message `NONE` or a shared
-message, and its text stays in `compilerDiagnosticMessageText`.
+and the severity from the catalog. A code that shares a message template with
+other codes (syntax, build and resource-limit diagnostics) has no `message`
+line, or a `sharedmessage` one, and its text stays in
+`compilerDiagnosticMessageText`.
 
 Direct static references: `camp-core`, `camp-syntax`, `camp-build`,
 `camp-target`, `camp-workspace`, `camp-symbols`, `camp-semantics`,

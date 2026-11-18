@@ -23,6 +23,10 @@ needs) and prints one line per probe. Run `tools/probe-limits.sh` without argume
 `probe-limits.sh --emit DIR` writes the probes it would run (`DIR/NAME/main.camp` and `probe.campbuild`) without running
 them; `compare-outputs.sh` compiles those.
 
+`generate-diagnostics.py [--check]` (Python 3) generates the compiler's diagnostic enumerations, catalog and code maps from
+`projects/camp-compiler/diagnostics/diagnostics.def`; `validate.sh` runs it with `--check`. See the camp-service README,
+"Adding a diagnostic code".
+
 `compare-outputs.sh` (bash with an embedded Python 3, so it also runs under Git bash on Windows) is the output
 comparison every beta commit of the codebase-health plan (`journals/plans/H-codebase-health.md`) is checked with. It
 compiles a fixed corpus with the compiler under test, executes nothing, and records per input and per command the exit
