@@ -495,7 +495,16 @@ Checks: camp-syntax 23, camp-build 20, camp-wir 22, camp-lowering 40, camp-seman
 
 Ruling 4 only. No work unless a steering file says what to do.
 
-Outcome: pending the owner's decision.
+Outcome: ruling 4 given (steering-01, Q-04: option 2, freeze). `wstn-c99` stays a
+single-pass compiler with no tree, frozen at the subset its users need. The
+subset is written in `projects/wstn-waystone/modules/wstn-c99/README.md`, derived
+from the users: `wstn-c99-cli` as built by `tools/build-deliverables.sh`,
+`tools/profile-waystone.sh`, the `wstn-aot` tests, the header overlay in
+`include/waystone-c99`, the zlib and libpng qualification workloads, and the
+module's own tests. No source, diagnostic or behavior changed. Static-initializer
+function pointers are in the subset (zlib's `deflate` configuration table); tix
+e967 carries a note recommending the fix, its status unchanged. Checks:
+`tools/validate.sh`. H11 has no completion criteria and no stage ticket.
 
 ## H12: build files as a model in the CLI
 
