@@ -607,7 +607,7 @@ Completion criteria:
 - [x] musl is qualified under B8.10, or the owner has recorded an explicit
   waiver naming the segment that will qualify it. (Waived by the owner in
   planning commit `5f1af195`; B10.12 qualifies musl and WASI.)
-- [ ] A commit with trailer `Beta-Stage: B8.11` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B8.11` is reachable from `HEAD`.
 
 ### B8.11 outcome
 
@@ -637,7 +637,7 @@ list at `e715842b`):
 | module suites | 873 passed, 0 failed | 876 passed, 0 failed | 876 passed, 0 failed |
 | CLI parity, all groups (Release) | 545 of 545 | 545 of 545 | 545 of 545 |
 | golden groups (42 entries) | 1013 passed, 43 skipped, 0 failed | 1013, 43, 0 | 1013, 43, 0 |
-| `validate`, sync check and verify | pass (PowerShell sync `-Check` and `-Verify` pass) | pass | pass |
+| `validate`, sync check and verify | `validate.ps1` fails (tix 0b34); the module-edge check ran empty for lack of `rg` (tix 9304); PowerShell sync `-Check` and `-Verify` pass | pass | pass |
 | `probe-limits` (30 probes) | Debug 30, Release 30 | Debug 30, Release 30 | Debug 30, Release 30 |
 
 - Module totals differ by three tests on Windows: `camp-service`
@@ -663,7 +663,7 @@ list at `e715842b`):
   `/dev/null` (`nocompiler-linux.sh`); its control shows each compiler refused and
   `/usr/bin/true` running. The 30 comparable tests, Hello World `run` and a
   `build` give the unrestricted results.
-- Findings recorded, not fixed here: the Windows module-graph check of
+- Findings, ticketed at the close of B8 (0b34 `validate.ps1`, 9304 `rg` missing passes, fbdb `STDSYNC010`-`012` lines; golden for nested member calls 2c60): the Windows module-graph check of
   `tools/validate-structure.sh` ran without `rg` on the Windows host (51 "command
   not found" lines, `validate` still exits 0), so its edge check was empty on
   Windows; `tools/validate.ps1` calls the `.sh` scripts directly, which
@@ -687,6 +687,7 @@ from `a565ee3d`; scripts and logs `beta/tmp/BETA-019/s22/b811/`):
 B8 debt register (no gate blocker; each item is a ticket, none is a B8
 criterion):
 
+- Tooling: 0b34, 9304, fbdb (Windows validation and sync tooling, from B8.11); 2c60 (golden for 63-level nested member calls).
 - Test runner and factory: 3ad1 (plain `campc test` writes no manifest or
   results), ca97 and 168a (review).
 - Library and native: add1 (doc gaps, bootstrap copy), BUG-586, BUG-587, b277

@@ -295,14 +295,15 @@ it. WASI execution of the library is owned by B10.13.
 | [x] | B8.7 | Complete `campc test` parity, including factory tests | 7 | 7 | 5 | 8 |
 | [x] | B8.8 | Pass the standard-library suite on the implementation host | 4 | 8 | 9 | 9 |
 | [x] | B8.9 | Qualify the library and runner on Windows, Linux, and macOS | 2 | 7 | 10 | 9 |
-| [ ] | B8.11 | Close the segment gate and refactoring review | 2 | 7 | 9 | 10 |
+| [x] | B8.11 | Close the segment gate and refactoring review | 2 | 7 | 9 | 10 |
 
-Owner decision 2026-11-15: four library tests that need native execution are
-deferred to B8N.9 (the B8 plan's "Deferred to B8N.9" list), and package WIR
+Owner decision 2026-11-15: four library tests that need native execution were
+deferred to B8N.9 (the B8 plan's "Deferred to B8N.9" list); B8N.9 completed
+all four, so no library test is deferred at the B8 gate. Package WIR
 for the library (formerly B8.8a) is B9.1a. Owner decision 2026-11-17:
 the musl and WASI target levels (formerly B8.10) are B10.12.
 
-- [ ] **B8 segment gate complete**
+- [x] **B8 segment gate complete**
 
 ### B8N — Waystone native execution
 
