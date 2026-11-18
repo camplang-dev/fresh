@@ -441,7 +441,9 @@ Completion criteria:
 - [ ] WIR may change here. Each commit that changes it follows "Intended output
   changes" below.
 
-Outcome: pending.
+Outcome: file split committed (`86d6c1f6`, `65a93705`, `ddd11c1d`); the model rewrite is parked on Q-12; the size criterion is met under Q-11's provisional 3,000 lines.
+`camp_executable_bind.camp` (12,641 lines) now holds the state, the bind entry and the seeds (1,549 lines); the rest moved by construct into `camp_executable_{generator,lambda,async,postpone,residual,statements,errors,cleanup,values,construction,postfix,arguments,assignment,operations,calls,interpolation}.camp`. `camp_body_bind.camp` (9,712) became `camp_body_{casts,locals,initializers,operators,calls,keywords,flow,dependencies,report,syntax,capabilities}.camp` plus a 932-line core; `camp_signature_bind.camp` (5,334) became `camp_signature_{parameters,validate,hierarchy,lifecycle,interfaces,contracts,attributes,syntax,diagnostics}.camp` plus a 1,543-line core; `camp_lifetime_bind.camp` (3,144) gave 1,271 lines to `camp_lifetime_checks.camp`. The largest file is `camp_type_system.camp`, 2,732 lines. Moves are whole top-level declarations with their comments; the only edits are `internal` on declarations used across files and one doc reference reworded (a `[name]` reference does not resolve across files).
+Not met: "The executable binder builds no state machine" (Q-12): generator and async roles still bind the source body once per role. No WIR change in this part; 0 of 1029 differ after each commit; camp-semantics 46 module tests pass.
 
 ## H9: one driver, one test compile
 
