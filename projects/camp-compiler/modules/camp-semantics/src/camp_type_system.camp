@@ -6,8 +6,12 @@ namespace Camp;
 public escaped class SemanticTypeSystem
 {
 	Allocator* ownerAllocator;
-	escaped SemanticTypeDescriptor[] types;
+	// The type descriptors live in fixed pages that never move, so a borrowed descriptor stays valid while
+	// more types are added. A type's slot is its identity minus one.
+	escaped SemanticTypePage[] typePages;
+	uint typePageCount;
 	uint typeCount;
+	SemanticTypeDescriptor noType;
 	escaped SemanticTypeId[] components;
 	uint componentCount;
 	escaped SemanticFieldDescriptor[] fields;
@@ -59,7 +63,7 @@ public escaped class SemanticTypeSystem
 	SemanticTypeSystem(within this.allocator)
 	{
 		this.ownerAllocator = this.allocator;
-		this.types = within (this.ownerAllocator) new SemanticTypeDescriptor[SEMANTIC_TYPE_CAPACITY];
+		this.typePages = within (this.ownerAllocator) new SemanticTypePage[SEMANTIC_TYPE_PAGE_TABLE];
 		this.components = within (this.ownerAllocator) new SemanticTypeId[SEMANTIC_COMPONENT_CAPACITY];
 		this.fields = within (this.ownerAllocator) new SemanticFieldDescriptor[SEMANTIC_FIELD_CAPACITY];
 		this.aliasChoices = within (this.ownerAllocator) new SemanticAliasChoice[SEMANTIC_RELATION_CAPACITY];
@@ -87,21 +91,31 @@ public escaped class SemanticTypeSystem
 		return semanticNameStoreText(this.ownerAllocator, &this.names, text, out stored);
 	}
 
-	// Grows the types table so [extra] more entries fit; false when memory or the ceiling is short.
+	// Adds pages so [extra] more types fit; false when memory or the ceiling is short. Existing pages never move.
 	bool reserveTypes(uint extra)
 	{
-		if (this.typeCount + extra <= this.types.length)
-			return true;
-		uint capacity = semanticGrowCapacity((uint)this.types.length, this.typeCount + extra);
-		if (capacity == 0)
+		if (this.typeCount + extra > SEMANTIC_TABLE_CEILING)
 			return false;
-		SemanticTypeDescriptor[] expanded = within (this.ownerAllocator) new SemanticTypeDescriptor[capacity];
-		if (expanded.elements == null)
-			return false;
-		for (uint index = 0; index < this.typeCount; index++)
-			expanded[index] = this.types[index];
-		within (this.ownerAllocator) delete this.types;
-		this.types = (escaped SemanticTypeDescriptor[])expanded;
+		while (this.typePageCount * SEMANTIC_TYPE_PAGE_SIZE < this.typeCount + extra)
+		{
+			if (this.typePageCount == this.typePages.length)
+			{
+				SemanticTypePage[] expanded = within (this.ownerAllocator) new SemanticTypePage[this.typePages.length * 2];
+				if (expanded.elements == null)
+					return false;
+				for (uint index = 0; index < this.typePageCount; index++)
+					expanded[index] = this.typePages[index];
+				within (this.ownerAllocator) delete this.typePages;
+				this.typePages = (escaped SemanticTypePage[])expanded;
+			}
+			SemanticTypeDescriptor[] page = within (this.ownerAllocator) new SemanticTypeDescriptor[SEMANTIC_TYPE_PAGE_SIZE];
+			if (page.elements == null)
+				return false;
+			// The slice assignment repeats its target expression, so the index is taken first.
+			uint pageIndex = this.typePageCount;
+			this.typePageCount = pageIndex + 1;
+			this.typePages[pageIndex].items = (escaped SemanticTypeDescriptor[])page;
+		}
 		return true;
 	}
 
@@ -252,7 +266,9 @@ public escaped class SemanticTypeSystem
 			delete this.aliasChoices;
 			delete this.fields;
 			delete this.components;
-			delete this.types;
+			for (uint index = 0; index < this.typePageCount; index++)
+				delete this.typePages[index].items;
+			delete this.typePages;
 		}
 	}
 
@@ -260,7 +276,7 @@ public escaped class SemanticTypeSystem
 	public static escaped SemanticTypeSystem* begin(within allocator)
 	{
 		SemanticTypeSystem* result = new SemanticTypeSystem();
-		if (result == null || result.types.elements == null || result.components.elements == null
+		if (result == null || result.typePages.elements == null || result.components.elements == null
 			|| result.fields.elements == null || result.aliasChoices.elements == null
 			|| result.interfaceRelations.elements == null || result.classRelations.elements == null
 			|| result.interfaceBases.elements == null || result.iteratorStates.elements == null
@@ -357,7 +373,22 @@ public escaped class SemanticTypeSystem
 	public SemanticTypeDescriptor getType(SemanticTypeId type)
 	{
 		uint raw = type.raw();
-		return raw == 0 || raw > this.typeCount ? default : this.types[raw - 1];
+		return raw == 0 || raw > this.typeCount ? default : this.typePages[(raw - 1) / SEMANTIC_TYPE_PAGE_SIZE].items[(raw - 1) % SEMANTIC_TYPE_PAGE_SIZE];
+	}
+
+	/// Borrows one type descriptor without copying it, or an empty descriptor when absent. Descriptors never
+	/// move, so the borrow stays valid while types are added. Callers do not write through it.
+	internal SemanticTypeDescriptor* typeRef(SemanticTypeId type)
+	{
+		uint raw = type.raw();
+		return raw == 0 || raw > this.typeCount ? &this.noType : this.typeSlot(raw - 1);
+	}
+
+	/// Returns the kind of one type without copying its descriptor.
+	public SemanticTypeKind typeKind(SemanticTypeId type)
+	{
+		uint raw = type.raw();
+		return raw == 0 || raw > this.typeCount ? default : this.typePages[(raw - 1) / SEMANTIC_TYPE_PAGE_SIZE].items[(raw - 1) % SEMANTIC_TYPE_PAGE_SIZE].kind;
 	}
 
 	/// Finds the nominal type bound to one declaration symbol.
@@ -377,8 +408,8 @@ public escaped class SemanticTypeSystem
 	/// result, parameters, target specifier, and calling convention.
 	public bool callableShapesMatch(SemanticTypeId left, SemanticTypeId right)
 	{
-		SemanticTypeDescriptor first = this.getType(left);
-		SemanticTypeDescriptor second = this.getType(right);
+		SemanticTypeDescriptor* first = this.typeRef(left);
+		SemanticTypeDescriptor* second = this.typeRef(right);
 		if (!semanticCallableTypeKind(first.kind)
 			|| !semanticCallableTypeKind(second.kind)
 			|| first.relatedType != second.relatedType
@@ -419,8 +450,8 @@ public escaped class SemanticTypeSystem
 	public SemanticTypeRelation getInterfaceRelation(uint index) =>
 		index < this.interfaceRelationCount ? this.interfaceRelations[index] : default;
 
-	/// Borrows the type at the zero-based [index] without copying it; valid until the next type is added.
-	internal SemanticTypeDescriptor* typeRef(uint index) => &this.types[index];
+	/// Borrows the type at the zero-based [index] for mutation.
+	internal SemanticTypeDescriptor* typeSlot(uint index) => &this.typePages[index / SEMANTIC_TYPE_PAGE_SIZE].items[index % SEMANTIC_TYPE_PAGE_SIZE];
 
 	/// Borrows the field at the zero-based [index] without copying it; valid until the next field is added.
 	internal SemanticFieldDescriptor* fieldRef(uint index) => &this.fields[index];
@@ -442,7 +473,7 @@ public escaped class SemanticTypeSystem
 	{
 		for (uint index = 0; index < this.primitiveListCount; index++)
 		{
-			SemanticTypeDescriptor* candidate = &this.types[this.primitiveList[index] - 1];
+			SemanticTypeDescriptor* candidate = this.typeSlot(this.primitiveList[index] - 1);
 			if (bodyTextEquals(candidate.name(), name))
 				return candidate.id;
 		}
@@ -465,20 +496,20 @@ public escaped class SemanticTypeSystem
 		SemanticTypeId[] parameters)
 	{
 		if (owner.isNone() || (uint)owner > this.typeCount || parameters.length == 0
-			|| !this.declaresGenericParameters(this.types[(uint)owner - 1])
-			|| this.types[(uint)owner - 1].genericArity != 0)
+			|| !this.declaresGenericParameters(*this.typeSlot((uint)owner - 1))
+			|| this.typeSlot((uint)owner - 1).genericArity != 0)
 			return OperationStatus.INVALID_ARGUMENT;
 		for (nuint index = 0; index < parameters.length; index++)
 		{
 			SemanticTypeId parameter = parameters[index];
 			if (parameter.isNone() || (uint)parameter > this.typeCount
-				|| this.types[(uint)parameter - 1].kind != SemanticTypeKind.GENERIC_PARAMETER
-				|| this.types[(uint)parameter - 1].elementCount != (uint)index)
+				|| this.typeSlot((uint)parameter - 1).kind != SemanticTypeKind.GENERIC_PARAMETER
+				|| this.typeSlot((uint)parameter - 1).elementCount != (uint)index)
 				return OperationStatus.INVALID_ARGUMENT;
 		}
 		for (nuint index = 0; index < parameters.length; index++)
-			this.types[(uint)parameters[index] - 1].relatedType = owner;
-		this.types[(uint)owner - 1].genericArity = (uint)parameters.length;
+			this.typeSlot((uint)parameters[index] - 1).relatedType = owner;
+		this.typeSlot((uint)owner - 1).genericArity = (uint)parameters.length;
 		return OperationStatus.OK;
 	}
 
@@ -486,15 +517,15 @@ public escaped class SemanticTypeSystem
 	/// itself, or for a generic one its construction with its own parameters.
 	public SemanticTypeId expansionSelfType(SemanticTypeId owner)
 	{
-		if (owner.isNone() || (uint)owner > this.typeCount || this.types[(uint)owner - 1].genericArity == 0)
+		if (owner.isNone() || (uint)owner > this.typeCount || this.typeSlot((uint)owner - 1).genericArity == 0)
 			return owner;
 		fixed SemanticTypeId[32] parameters = default;
 		uint count = 0;
 		for (uint index = 0; index < this.typeCount && count < parameters.length; index++)
-			if (this.types[index].kind == SemanticTypeKind.GENERIC_PARAMETER
-				&& this.types[index].relatedType == owner)
-				parameters[count++] = this.types[index].id;
-		if (count != this.types[(uint)owner - 1].genericArity)
+			if (this.typeSlot(index).kind == SemanticTypeKind.GENERIC_PARAMETER
+				&& this.typeSlot(index).relatedType == owner)
+				parameters[count++] = this.typeSlot(index).id;
+		if (count != this.typeSlot((uint)owner - 1).genericArity)
 			return owner;
 		SemanticTypeCreateResult self = this.genericInstance(owner, parameters[..count]);
 		return self.succeeded() ? self.type : owner;
@@ -544,7 +575,7 @@ public escaped class SemanticTypeSystem
 		const char[] typeSpec = default,
 		ResolvedTarget* target = null)
 	{
-		SemanticTypeDescriptor pointeeType = this.getType(pointee);
+		SemanticTypeDescriptor* pointeeType = this.typeRef(pointee);
 		if (pointeeType.kind == SemanticTypeKind.NONE || pointeeType.kind == SemanticTypeKind.ERROR)
 			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_POINTEE, pointee);
 		if (!validSemanticQualifiers(qualifiers))
@@ -578,7 +609,7 @@ public escaped class SemanticTypeSystem
 	internal SemanticTypeCreateResult array(SemanticTypeId element)
 	{
 		// `void[]` is an opaque view: a pointer and a count with no element size.
-		if (!this.validArrayElement(element) && this.getType(element).kind != SemanticTypeKind.VOID)
+		if (!this.validArrayElement(element) && this.typeRef(element).kind != SemanticTypeKind.VOID)
 			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_ARRAY_ELEMENT, element);
 		SemanticTypeDescriptor candidate = default;
 		candidate.kind = SemanticTypeKind.ARRAY;
@@ -593,7 +624,7 @@ public escaped class SemanticTypeSystem
 	internal SemanticTypeCreateResult fixedArray(SemanticTypeId element, uint count)
 	{
 		if (!this.validArrayElement(element)
-			|| this.getType(semanticUnqualifiedType(this, element)).kind == SemanticTypeKind.VOID)
+			|| this.typeRef(semanticUnqualifiedType(this, element)).kind == SemanticTypeKind.VOID)
 			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_ARRAY_ELEMENT, element);
 		if (count == 0)
 			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_ARRAY_LENGTH, element);
@@ -648,13 +679,13 @@ public escaped class SemanticTypeSystem
 			if (!target.queryCallSpec({ callSpec, true }).succeeded())
 				return semanticTypeFailure(SemanticDiagnosticCode.INVALID_TYPE_SPEC, result);
 		}
-		SemanticTypeDescriptor resultType = this.getType(result);
+		SemanticTypeDescriptor* resultType = this.typeRef(result);
 		if (resultType.kind == SemanticTypeKind.NONE || resultType.kind == SemanticTypeKind.ERROR
 			|| resultType.kind == SemanticTypeKind.ALIAS)
 			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_FUNCTION_RESULT, result);
 		for (nuint index = 0; index < parameters.length; index++)
 		{
-			SemanticTypeDescriptor parameter = this.getType(parameters[index]);
+			SemanticTypeDescriptor* parameter = this.typeRef(parameters[index]);
 			if (parameter.kind == SemanticTypeKind.NONE || parameter.kind == SemanticTypeKind.VOID
 				|| parameter.kind == SemanticTypeKind.ERROR || parameter.kind == SemanticTypeKind.ALIAS)
 				return semanticTypeFailure(SemanticDiagnosticCode.INVALID_FUNCTION_PARAMETER, parameters[index], (uint)index);
@@ -687,7 +718,7 @@ public escaped class SemanticTypeSystem
 		SemanticTypeKind kind,
 		SemanticTypeId related)
 	{
-		SemanticTypeKind relatedKind = this.getType(related).kind;
+		SemanticTypeKind relatedKind = this.typeRef(related).kind;
 		if ((kind != SemanticTypeKind.ITERATOR && kind != SemanticTypeKind.OPTIONAL
 			&& kind != SemanticTypeKind.PARAMS && kind != SemanticTypeKind.ERASED
 			&& kind != SemanticTypeKind.THROWN)
@@ -708,8 +739,8 @@ public escaped class SemanticTypeSystem
 	/// @remarks The thrown type is the iterator's one component; `iter T` has none.
 	internal SemanticTypeCreateResult iteratorThrowing(SemanticTypeId yielded, SemanticTypeId thrownType)
 	{
-		SemanticTypeKind yieldedKind = this.getType(yielded).kind;
-		SemanticTypeKind thrownKind = this.getType(thrownType).kind;
+		SemanticTypeKind yieldedKind = this.typeRef(yielded).kind;
+		SemanticTypeKind thrownKind = this.typeRef(thrownType).kind;
 		if (yieldedKind == SemanticTypeKind.NONE || yieldedKind == SemanticTypeKind.ERROR
 			|| yieldedKind == SemanticTypeKind.VOID || thrownKind == SemanticTypeKind.NONE
 			|| thrownKind == SemanticTypeKind.ERROR || thrownKind == SemanticTypeKind.VOID)
@@ -733,7 +764,7 @@ public escaped class SemanticTypeSystem
 	/// Returns the type the iterator [type] can fail with, or none for `iter T` and every other type.
 	public SemanticTypeId iteratorThrownType(SemanticTypeId type)
 	{
-		SemanticTypeDescriptor value = this.getType(type);
+		SemanticTypeDescriptor* value = this.typeRef(type);
 		return value.kind == SemanticTypeKind.ITERATOR && value.componentCount != 0
 			? this.components[value.componentStart] : (SemanticTypeId)0;
 	}
@@ -917,8 +948,8 @@ public escaped class SemanticTypeSystem
 	internal SemanticTypeId findNamed(SemanticTypeKind kind, const char[] name)
 	{
 		for (uint index = 0; index < this.typeCount; index++)
-			if (this.types[index].kind == kind && semanticTextEquals(this.types[index].name(), name))
-				return this.types[index].id;
+			if (this.typeSlot(index).kind == kind && semanticTextEquals(this.typeSlot(index).name(), name))
+				return this.typeSlot(index).id;
 		return (SemanticTypeId)0;
 	}
 
@@ -942,8 +973,8 @@ public escaped class SemanticTypeSystem
 		bool constant,
 		bool escapedStorage = false)
 	{
-		SemanticTypeDescriptor ownerType = this.getType(owner);
-		SemanticTypeDescriptor fieldType = this.getType(type);
+		SemanticTypeDescriptor* ownerType = this.typeRef(owner);
+		SemanticTypeDescriptor* fieldType = this.typeRef(type);
 		bool erasedOwnGenericField = fieldType.kind == SemanticTypeKind.GENERIC_PARAMETER
 			&& fieldType.relatedType == owner
 			&& (SemanticGenericConstraint)fieldType.componentStart
@@ -1112,7 +1143,7 @@ public escaped class SemanticTypeSystem
 		if (isNominalSemanticType(declaration.kind))
 			return true;
 		return declaration.kind == SemanticTypeKind.NEWTYPE
-			&& semanticCallableTypeKind(this.getType(declaration.relatedType).kind);
+			&& semanticCallableTypeKind(this.typeRef(declaration.relatedType).kind);
 	}
 
 	/// Adds a nominal generic parameter with its declared representation: void by default, or one
@@ -1123,8 +1154,8 @@ public escaped class SemanticTypeSystem
 		SemanticGenericConstraint constraint,
 		SemanticPrimitiveKind representation = SemanticPrimitiveKind.NONE)
 	{
-		SemanticTypeDescriptor declaration = this.getType(owner);
-		if (!this.declaresGenericParameters(declaration))
+		SemanticTypeDescriptor* declaration = this.typeRef(owner);
+		if (!this.declaresGenericParameters(*declaration))
 			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_GENERIC_ARGUMENT, owner);
 		SemanticTypeDescriptor parameter = default;
 		parameter.kind = SemanticTypeKind.GENERIC_PARAMETER;
@@ -1136,7 +1167,7 @@ public escaped class SemanticTypeSystem
 			return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, owner);
 		SemanticTypeCreateResult appended = this.appendType(parameter);
 		if (appended.succeeded())
-			this.types[owner.raw() - 1].genericArity++;
+			this.typeSlot(owner.raw() - 1).genericArity++;
 		return appended;
 	}
 
@@ -1171,10 +1202,10 @@ public escaped class SemanticTypeSystem
 		SemanticPrimitiveKind representation)
 	{
 		if (parameter.isNone() || (uint)parameter > this.typeCount
-			|| this.types[(uint)parameter - 1].kind != SemanticTypeKind.GENERIC_PARAMETER)
+			|| this.typeSlot((uint)parameter - 1).kind != SemanticTypeKind.GENERIC_PARAMETER)
 			return;
-		this.types[(uint)parameter - 1].componentStart = (uint)constraint;
-		this.types[(uint)parameter - 1].primitive = representation;
+		this.typeSlot((uint)parameter - 1).componentStart = (uint)constraint;
+		this.typeSlot((uint)parameter - 1).primitive = representation;
 	}
 
 	/// Interns one constructed generic type after checking arity and constraints.
@@ -1183,16 +1214,16 @@ public escaped class SemanticTypeSystem
 		SemanticTypeId[] arguments,
 		ResolvedTarget* target = null)
 	{
-		SemanticTypeDescriptor declared = this.getType(definition);
-		if (!this.declaresGenericParameters(declared) || declared.genericArity != arguments.length)
+		SemanticTypeDescriptor* declared = this.typeRef(definition);
+		if (!this.declaresGenericParameters(*declared) || declared.genericArity != arguments.length)
 			return semanticTypeFailure(SemanticDiagnosticCode.GENERIC_ARITY_MISMATCH, definition, (uint)arguments.length);
 		uint parameterOrdinal = 0;
 		for (uint index = 0; index < this.typeCount && parameterOrdinal < arguments.length; index++)
 		{
-			SemanticTypeDescriptor parameter = this.types[index];
+			SemanticTypeDescriptor* parameter = this.typeSlot(index);
 			if (parameter.kind != SemanticTypeKind.GENERIC_PARAMETER || parameter.relatedType != definition)
 				continue;
-			if (!this.argumentSatisfies(parameter, arguments[parameterOrdinal], target))
+			if (!this.argumentSatisfies(*parameter, arguments[parameterOrdinal], target))
 				return semanticTypeFailure(SemanticDiagnosticCode.INVALID_GENERIC_ARGUMENT, arguments[parameterOrdinal], parameterOrdinal);
 			parameterOrdinal++;
 		}
@@ -1227,10 +1258,10 @@ public escaped class SemanticTypeSystem
 	{
 		if (instance.isNone() || type.isNone())
 			return type;
-		SemanticTypeDescriptor constructed = this.getType(instance);
+		SemanticTypeDescriptor* constructed = this.typeRef(instance);
 		if (constructed.kind != SemanticTypeKind.GENERIC_INSTANCE)
 			return type;
-		SemanticTypeDescriptor source = this.getType(type);
+		SemanticTypeDescriptor* source = this.typeRef(type);
 		if (source.kind == SemanticTypeKind.GENERIC_PARAMETER
 			&& source.relatedType == constructed.relatedType
 			&& source.elementCount < constructed.componentCount)
@@ -1242,7 +1273,7 @@ public escaped class SemanticTypeSystem
 			if (erasure)
 				return written && (SemanticGenericConstraint)source.componentStart
 					== SemanticGenericConstraint.VOID
-					? argument : semanticErasureArgument(this, source, argument, target);
+					? argument : semanticErasureArgument(this, *source, argument, target);
 			SemanticGenericConstraint constraint = (SemanticGenericConstraint)source.componentStart;
 			if (constraint == SemanticGenericConstraint.INTEGER
 				|| constraint == SemanticGenericConstraint.NATURAL
@@ -1305,7 +1336,7 @@ public escaped class SemanticTypeSystem
 			for (uint index = 0; index < source.componentCount; index++)
 				parameters[index] = this.substituteGenericInstanceType(instance,
 					this.getComponent(source.componentStart + index), target, true, written);
-			return semanticSubstitutedCallable(this, source,
+			return semanticSubstitutedCallable(this, *source,
 				this.substituteGenericInstanceType(instance, source.relatedType, target, true, written),
 				parameters[..source.componentCount], target);
 		}
@@ -1319,8 +1350,8 @@ public escaped class SemanticTypeSystem
 		SemanticTypeId operand,
 		ResolvedTarget* target)
 	{
-		SemanticTypeDescriptor constructed = this.getType(instance);
-		SemanticTypeDescriptor source = this.getType(operand);
+		SemanticTypeDescriptor* constructed = this.typeRef(instance);
+		SemanticTypeDescriptor* source = this.typeRef(operand);
 		if (source.kind == SemanticTypeKind.GENERIC_PARAMETER
 			&& source.relatedType == constructed.relatedType
 			&& source.elementCount < constructed.componentCount)
@@ -1338,11 +1369,11 @@ public escaped class SemanticTypeSystem
 	{
 		if (type.isNone())
 			return type;
-		SemanticTypeDescriptor source = this.getType(type);
+		SemanticTypeDescriptor* source = this.typeRef(type);
 		if (source.kind == SemanticTypeKind.GENERIC_PARAMETER
-			&& (instance.isNone() || (this.getType(instance).kind
+			&& (instance.isNone() || (this.typeRef(instance).kind
 				== SemanticTypeKind.GENERIC_INSTANCE
-				&& source.relatedType == this.getType(instance).relatedType)))
+				&& source.relatedType == this.typeRef(instance).relatedType)))
 		{
 			SemanticGenericConstraint constraint = (SemanticGenericConstraint)source.componentStart;
 			if (constraint != SemanticGenericConstraint.INTEGER
@@ -1388,7 +1419,7 @@ public escaped class SemanticTypeSystem
 		uint anchor = 0,
 		bool opaqueElement = false)
 	{
-		SemanticTypeDescriptor source = this.getType(type);
+		SemanticTypeDescriptor* source = this.typeRef(type);
 		// `const void[]` qualifies the element of an opaque view; `void` itself is never a value.
 		if (source.kind == SemanticTypeKind.NONE
 			|| (source.kind == SemanticTypeKind.VOID && !opaqueElement)
@@ -1413,8 +1444,8 @@ public escaped class SemanticTypeSystem
 		SemanticTypeId target,
 		const char[] requirement = default)
 	{
-		if (this.getType(aliasType).kind != SemanticTypeKind.ALIAS
-			|| this.getType(target).kind == SemanticTypeKind.NONE
+		if (this.typeRef(aliasType).kind != SemanticTypeKind.ALIAS
+			|| this.typeRef(target).kind == SemanticTypeKind.NONE
 			|| !this.reserveAliasChoices(1))
 			return OperationStatus.INVALID_ARGUMENT;
 		SemanticAliasChoice choice = default;
@@ -1435,7 +1466,7 @@ public escaped class SemanticTypeSystem
 		const char[] spec,
 		const char[] requirement = default)
 	{
-		if (this.getType(aliasType).kind != SemanticTypeKind.ALIAS
+		if (this.typeRef(aliasType).kind != SemanticTypeKind.ALIAS
 			|| !this.reserveAliasChoices(1))
 			return OperationStatus.INVALID_ARGUMENT;
 		SemanticAliasChoice choice = default;
@@ -1536,7 +1567,7 @@ public escaped class SemanticTypeSystem
 		fixed SemanticTypeId[128] visited = default;
 		uint visitedCount = 0;
 		SemanticTypeId current = type;
-		while (this.getType(current).kind == SemanticTypeKind.ALIAS)
+		while (this.typeRef(current).kind == SemanticTypeKind.ALIAS)
 		{
 			for (uint index = 0; index < visitedCount; index++)
 				if (visited[index] == current)
@@ -1571,7 +1602,7 @@ public escaped class SemanticTypeSystem
 					current, fallbackCount);
 			current = selected;
 		}
-		if (this.getType(current).kind == SemanticTypeKind.NONE)
+		if (this.typeRef(current).kind == SemanticTypeKind.NONE)
 			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_TYPE, current);
 		return { OperationStatus.OK, current, default };
 	}
@@ -1579,7 +1610,7 @@ public escaped class SemanticTypeSystem
 	/// Records an explicit interface implementation.
 	internal OperationStatus addInterfaceImplementation(SemanticTypeId concrete, SemanticTypeId interfaceType)
 	{
-		SemanticTypeKind concreteKind = this.getType(concrete).kind;
+		SemanticTypeKind concreteKind = this.typeRef(concrete).kind;
 		if ((concreteKind != SemanticTypeKind.STRUCT && concreteKind != SemanticTypeKind.CLASS)
 			|| this.interfaceDefinition(interfaceType).isNone()
 			|| !this.reserveInterfaceRelations(1))
@@ -1595,7 +1626,7 @@ public escaped class SemanticTypeSystem
 	/// Records one direct base interface of an interface, in declaration order.
 	internal OperationStatus addInterfaceBase(SemanticTypeId derived, SemanticTypeId baseInterface)
 	{
-		if (this.getType(derived).kind != SemanticTypeKind.INTERFACE
+		if (this.typeRef(derived).kind != SemanticTypeKind.INTERFACE
 			|| this.interfaceDefinition(baseInterface).isNone()
 			|| !this.reserveInterfaceBases(1))
 			return OperationStatus.INVALID_ARGUMENT;
@@ -1647,7 +1678,7 @@ public escaped class SemanticTypeSystem
 	{
 		if (from.isNone() || to.isNone() || depth > 16)
 			return false;
-		bool exact = this.getType(to).kind == SemanticTypeKind.GENERIC_INSTANCE;
+		bool exact = this.typeRef(to).kind == SemanticTypeKind.GENERIC_INSTANCE;
 		if (exact ? from == to : this.interfaceDefinition(from) == this.interfaceDefinition(to))
 			return true;
 		uint bases = this.countInterfaceBases(from);
@@ -1701,10 +1732,10 @@ public escaped class SemanticTypeSystem
 	/// Records one direct class-base relationship.
 	internal OperationStatus addClassBase(SemanticTypeId derived, SemanticTypeId ancestor)
 	{
-		SemanticTypeDescriptor ancestorType = this.getType(ancestor);
+		SemanticTypeDescriptor* ancestorType = this.typeRef(ancestor);
 		bool constructedClass = ancestorType.kind == SemanticTypeKind.GENERIC_INSTANCE
-			&& this.getType(ancestorType.relatedType).kind == SemanticTypeKind.CLASS;
-		if (this.getType(derived).kind != SemanticTypeKind.CLASS
+			&& this.typeRef(ancestorType.relatedType).kind == SemanticTypeKind.CLASS;
+		if (this.typeRef(derived).kind != SemanticTypeKind.CLASS
 			|| (ancestorType.kind != SemanticTypeKind.CLASS && !constructedClass)
 			|| !this.reserveClassRelations(1))
 			return OperationStatus.INVALID_ARGUMENT;
@@ -1723,14 +1754,14 @@ public escaped class SemanticTypeSystem
 	{
 		if (derived.isNone() || ancestor.isNone())
 			return false;
-		SemanticTypeId ancestorDeclaration = this.getType(ancestor).kind == SemanticTypeKind.CLASS
+		SemanticTypeId ancestorDeclaration = this.typeRef(ancestor).kind == SemanticTypeKind.CLASS
 			? ancestor : (SemanticTypeId)0;
 		SemanticTypeId current = derived;
 		for (uint depth = 0; depth <= this.classRelationCount; depth++)
 		{
 			if (current == ancestor)
 				return true;
-			SemanticTypeDescriptor step = this.getType(current);
+			SemanticTypeDescriptor* step = this.typeRef(current);
 			if (!ancestorDeclaration.isNone() && step.kind == SemanticTypeKind.GENERIC_INSTANCE
 				&& step.relatedType == ancestorDeclaration)
 				return true;
@@ -1758,18 +1789,18 @@ public escaped class SemanticTypeSystem
 	/// is not a generator state. A pointer to a `class iter` state counts as that state.
 	public SemanticTypeId iteratorStateYield(SemanticTypeId state)
 	{
-		SemanticTypeDescriptor descriptor = this.getType(state);
+		SemanticTypeDescriptor* descriptor = this.typeRef(state);
 		if (descriptor.kind == SemanticTypeKind.POINTER)
 			state = descriptor.relatedType;
-		if (this.getType(state).kind == SemanticTypeKind.NEWTYPE)
+		if (this.typeRef(state).kind == SemanticTypeKind.NEWTYPE)
 			return (SemanticTypeId)0;
 		// A construction of a generic generator's state yields the generator's type with the
 		// construction's arguments substituted.
 		SemanticTypeId construction = (SemanticTypeId)0;
-		if (this.getType(state).kind == SemanticTypeKind.GENERIC_INSTANCE)
+		if (this.typeRef(state).kind == SemanticTypeKind.GENERIC_INSTANCE)
 		{
 			construction = state;
-			state = this.getType(state).relatedType;
+			state = this.typeRef(state).relatedType;
 		}
 		for (uint index = 0; index < this.iteratorStateCount; index++)
 			if (this.iteratorStates[index].source == state)
@@ -1784,7 +1815,7 @@ public escaped class SemanticTypeSystem
 	/// representation parameter holds its carrier, as the one erased implementation writes it.
 	public SemanticTypeId substituteIteratorYield(SemanticTypeId construction, SemanticTypeId yielded)
 	{
-		SemanticTypeDescriptor source = this.getType(yielded);
+		SemanticTypeDescriptor* source = this.typeRef(yielded);
 		bool represented = source.kind == SemanticTypeKind.GENERIC_PARAMETER
 			&& ((SemanticGenericConstraint)source.componentStart == SemanticGenericConstraint.INTEGER
 				|| (SemanticGenericConstraint)source.componentStart
@@ -1828,7 +1859,7 @@ public escaped class SemanticTypeSystem
 	public SemanticTypeId resolveBaseClass(SemanticTypeId derived)
 	{
 		SemanticTypeId ancestor = this.getBaseClass(derived);
-		if (!ancestor.isNone() && this.getType(derived).kind == SemanticTypeKind.GENERIC_INSTANCE)
+		if (!ancestor.isNone() && this.typeRef(derived).kind == SemanticTypeKind.GENERIC_INSTANCE)
 			ancestor = this.substituteGenericInstanceType(derived, ancestor);
 		return ancestor;
 	}
@@ -1845,10 +1876,10 @@ public escaped class SemanticTypeSystem
 			return concrete != interfaceType && this.interfaceReaches(concrete, interfaceType);
 		// A constructed request names one construction; the declaration itself asks only
 		// whether some construction is implemented.
-		bool exact = this.getType(interfaceType).kind == SemanticTypeKind.GENERIC_INSTANCE;
+		bool exact = this.typeRef(interfaceType).kind == SemanticTypeKind.GENERIC_INSTANCE;
 		for (uint depth = 0; depth <= this.classRelationCount && !concrete.isNone(); depth++)
 		{
-			SemanticTypeDescriptor concreteType = this.getType(concrete);
+			SemanticTypeDescriptor* concreteType = this.typeRef(concrete);
 			SemanticTypeId concreteDefinition = concreteType.kind == SemanticTypeKind.GENERIC_INSTANCE
 				? concreteType.relatedType : concrete;
 			for (uint index = 0; index < this.interfaceRelationCount; index++)
@@ -1876,11 +1907,11 @@ public escaped class SemanticTypeSystem
 	/// constructed interface instantiates, or no type for anything else.
 	public SemanticTypeId interfaceDefinition(SemanticTypeId type)
 	{
-		SemanticTypeDescriptor descriptor = this.getType(type);
+		SemanticTypeDescriptor* descriptor = this.typeRef(type);
 		if (descriptor.kind == SemanticTypeKind.INTERFACE)
 			return type;
 		if (descriptor.kind == SemanticTypeKind.GENERIC_INSTANCE
-			&& this.getType(descriptor.relatedType).kind == SemanticTypeKind.INTERFACE)
+			&& this.typeRef(descriptor.relatedType).kind == SemanticTypeKind.INTERFACE)
 			return descriptor.relatedType;
 		return (SemanticTypeId)0;
 	}
@@ -1913,7 +1944,7 @@ public escaped class SemanticTypeSystem
 	/// Reports whether a pointer carries escaped storage without another annotation.
 	public bool isEscapedPointer(SemanticTypeId type)
 	{
-		SemanticTypeDescriptor pointerType = this.getType(type);
+		SemanticTypeDescriptor* pointerType = this.typeRef(type);
 		return pointerType.kind == SemanticTypeKind.POINTER
 			&& this.isEscapedType(pointerType.relatedType);
 	}
@@ -1921,7 +1952,7 @@ public escaped class SemanticTypeSystem
 	/// Reports whether a type is an `escaped class` or `escaped interface`.
 	public bool isEscapedType(SemanticTypeId type)
 	{
-		SemanticTypeDescriptor descriptor = this.getType(type);
+		SemanticTypeDescriptor* descriptor = this.typeRef(type);
 		return (descriptor.kind == SemanticTypeKind.CLASS || descriptor.kind == SemanticTypeKind.INTERFACE)
 			&& descriptor.escapedStorage;
 	}
@@ -1953,7 +1984,7 @@ public escaped class SemanticTypeSystem
 	{
 		required = 0;
 		uint arrays = 0;
-		SemanticTypeDescriptor value = this.getType(type);
+		SemanticTypeDescriptor* value = this.typeRef(type);
 		SemanticTypeId current = type;
 		for (uint depth = 0; depth < 64; depth++)
 		{
@@ -1964,7 +1995,7 @@ public escaped class SemanticTypeSystem
 				if (canonical.succeeded())
 				{
 					current = canonical.type;
-					value = this.getType(current);
+					value = this.typeRef(current);
 				}
 			}
 			if (value.kind == SemanticTypeKind.NONE || value.kind == SemanticTypeKind.ERROR)
@@ -1976,13 +2007,13 @@ public escaped class SemanticTypeSystem
 				|| value.kind == SemanticTypeKind.NEWTYPE)
 				break;
 			current = value.relatedType;
-			value = this.getType(current);
+			value = this.typeRef(current);
 		}
 		if (value.kind == SemanticTypeKind.NONE || value.kind == SemanticTypeKind.ERROR
 			|| !value.relatedType.isNone() && value.kind != SemanticTypeKind.ENUM
 				&& value.kind != SemanticTypeKind.NEWTYPE)
 			return OperationStatus.INVALID_ARGUMENT;
-		const char[] name = semanticTypeNameFragment(value);
+		const char[] name = semanticTypeNameFragment(*value);
 		if (name.length == 0)
 			return OperationStatus.INVALID_ARGUMENT;
 		appendSemanticDisplayText(destination, &required, name);
@@ -2040,7 +2071,7 @@ public escaped class SemanticTypeSystem
 		if (!this.reserveTypes(1) || !this.reserveTypeIndexes(value))
 			return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, default);
 		value.id = (SemanticTypeId)(this.typeCount + 1);
-		this.types[this.typeCount++] = (escaped)value;
+		*this.typeSlot(this.typeCount++) = (escaped)value;
 		this.indexType(this.typeCount - 1);
 		return { OperationStatus.OK, value.id, default };
 	}
@@ -2115,7 +2146,7 @@ public escaped class SemanticTypeSystem
 		for (uint slot = 0; slot < slotCount; slot++)
 			table[slot] = 0;
 		for (uint index = 0; index < this.typeCount; index++)
-			if (!SemanticTypeSystem.nominalTypeKind(this.types[index].kind))
+			if (!SemanticTypeSystem.nominalTypeKind(this.typeSlot(index).kind))
 				this.placeStructural(table, slotCount, index);
 		within (this.ownerAllocator) delete this.structuralSlots;
 		this.structuralSlots = (escaped uint[])table;
@@ -2128,7 +2159,7 @@ public escaped class SemanticTypeSystem
 
 	void placeStructural(uint[] table, uint slotCount, uint index)
 	{
-		uint slot = SemanticTypeSystem.structuralHash(this.types[index], this.storedComponents(this.types[index]))
+		uint slot = SemanticTypeSystem.structuralHash(*this.typeSlot(index), this.storedComponents(*this.typeSlot(index)))
 			% slotCount;
 		while (table[slot] != 0)
 			slot = (slot + 1) % slotCount;
@@ -2138,7 +2169,7 @@ public escaped class SemanticTypeSystem
 	// Adds the type at zero-based [index] to the lookup tables; reserveTypeIndexes made room.
 	void indexType(uint index)
 	{
-		SemanticTypeDescriptor* value = &this.types[index];
+		SemanticTypeDescriptor* value = this.typeSlot(index);
 		uint id = index + 1;
 		if ((uint)value.symbol != 0 && (uint)this.symbolTypes[(uint)value.symbol] == 0)
 			this.symbolTypes[(uint)value.symbol] = (SemanticTypeId)id;
@@ -2165,7 +2196,7 @@ public escaped class SemanticTypeSystem
 		uint slot = SemanticTypeSystem.structuralHash(candidate, candidateComponents) % this.structuralSlotCount;
 		while (this.structuralSlots[slot] != 0)
 		{
-			SemanticTypeDescriptor* existing = &this.types[this.structuralSlots[slot] - 1];
+			SemanticTypeDescriptor* existing = this.typeSlot(this.structuralSlots[slot] - 1);
 			slot = (slot + 1) % this.structuralSlotCount;
 			if (existing.kind != candidate.kind || existing.relatedType != candidate.relatedType
 				|| existing.primitive != candidate.primitive
@@ -2192,7 +2223,7 @@ public escaped class SemanticTypeSystem
 
 	bool validArrayElement(SemanticTypeId element)
 	{
-		SemanticTypeKind kind = this.getType(element).kind;
+		SemanticTypeKind kind = this.typeRef(element).kind;
 		return kind != SemanticTypeKind.NONE && kind != SemanticTypeKind.ERROR
 			&& kind != SemanticTypeKind.VOID && kind != SemanticTypeKind.ALIAS;
 	}
@@ -2201,7 +2232,7 @@ public escaped class SemanticTypeSystem
 	/// floating-point or character primitive, or a pointer to any type.
 	bool validNewtypeUnderlying(SemanticTypeId type)
 	{
-		SemanticTypeDescriptor value = this.getType(type);
+		SemanticTypeDescriptor* value = this.typeRef(type);
 		if (value.kind == SemanticTypeKind.POINTER || semanticCallableTypeKind(value.kind))
 			return true;
 		return value.kind == SemanticTypeKind.PRIMITIVE
@@ -2215,13 +2246,13 @@ public escaped class SemanticTypeSystem
 	internal void setNewtypeUnderlying(SemanticTypeId type, SemanticTypeId underlying)
 	{
 		if (!type.isNone() && (uint)type <= this.typeCount
-			&& this.types[(uint)type - 1].kind == SemanticTypeKind.NEWTYPE)
-			this.types[(uint)type - 1].relatedType = underlying;
+			&& this.typeSlot((uint)type - 1).kind == SemanticTypeKind.NEWTYPE)
+			this.typeSlot((uint)type - 1).relatedType = underlying;
 	}
 
 	bool validEnumUnderlying(SemanticTypeId type)
 	{
-		SemanticTypeDescriptor value = this.getType(type);
+		SemanticTypeDescriptor* value = this.typeRef(type);
 		return value.kind == SemanticTypeKind.PRIMITIVE && semanticPrimitiveInteger(value.primitive);
 	}
 
@@ -2238,7 +2269,7 @@ public escaped class SemanticTypeSystem
 		SemanticTypeId argument,
 		ResolvedTarget* target = null)
 	{
-		SemanticTypeDescriptor value = this.getType(argument);
+		SemanticTypeDescriptor* value = this.typeRef(argument);
 		if (value.kind == SemanticTypeKind.NONE || value.kind == SemanticTypeKind.VOID)
 			return false;
 		// A representation spelled through an alias is unsettled until alias binding finishes.
@@ -2252,7 +2283,7 @@ public escaped class SemanticTypeSystem
 		if (value.kind == SemanticTypeKind.ERASED || value.kind == SemanticTypeKind.CARRIER)
 		{
 			argument = value.relatedType;
-			value = this.getType(argument);
+			value = this.typeRef(argument);
 			if (value.kind == SemanticTypeKind.GENERIC_PARAMETER)
 				return false;
 		}
@@ -2287,10 +2318,10 @@ public escaped class SemanticTypeSystem
 		SemanticTypeCreateResult canonical = this.canonicalType(type, target);
 		if (!canonical.succeeded())
 			return false;
-		SemanticTypeDescriptor value = this.getType(canonical.type);
+		SemanticTypeDescriptor* value = this.typeRef(canonical.type);
 		if (value.kind == SemanticTypeKind.GENERIC_PARAMETER && !genericInstance.isNone())
 		{
-			SemanticTypeDescriptor instance = this.getType(genericInstance);
+			SemanticTypeDescriptor* instance = this.typeRef(genericInstance);
 			if (instance.kind == SemanticTypeKind.GENERIC_INSTANCE
 				&& value.relatedType == instance.relatedType && value.elementCount < instance.componentCount)
 				return this.copyableType(this.getComponent(instance.componentStart + value.elementCount),
@@ -2330,7 +2361,7 @@ public escaped class SemanticTypeSystem
 	{
 		if (depth >= 64)
 			return false;
-		SemanticTypeDescriptor value = this.getType(type);
+		SemanticTypeDescriptor* value = this.typeRef(type);
 		if (value.kind == SemanticTypeKind.NONE)
 			return false;
 		if (value.kind == SemanticTypeKind.POINTER)
@@ -2426,7 +2457,7 @@ public escaped class SemanticTypeSystem
 		if (value.kind == SemanticTypeKind.CARRIER)
 		{
 			if (!appendSemanticDisplayText(destination, offset,
-					this.getType(this.getPrimitive(value.primitive)).name())
+					this.typeRef(this.getPrimitive(value.primitive)).name())
 				|| !appendSemanticDisplayText(destination, offset, "<")
 				|| !this.appendDisplay(value.relatedType, destination, offset, depth + 1))
 				return false;
@@ -2508,8 +2539,8 @@ public escaped class SemanticTypeSystem
 internal SemanticTypeId semanticUnqualifiedType(SemanticTypeSystem* types, SemanticTypeId type)
 {
 	for (uint depth = 0; depth < 16 && !type.isNone()
-		&& types.getType(type).getKind() == SemanticTypeKind.QUALIFIED; depth++)
-		type = types.getType(type).relatedType;
+		&& types.typeKind(type) == SemanticTypeKind.QUALIFIED; depth++)
+		type = types.typeRef(type).relatedType;
 	return type;
 }
 
@@ -2517,16 +2548,16 @@ internal SemanticTypeId semanticUnqualifiedType(SemanticTypeSystem* types, Seman
 /// size is unknown. Elements cannot be indexed, sliced, allocated or enumerated.
 internal bool semanticIsOpaqueArray(SemanticTypeSystem* types, SemanticTypeId type)
 {
-	SemanticTypeDescriptor array = types.getType(semanticUnqualifiedType(types, type));
+	SemanticTypeDescriptor* array = types.typeRef(semanticUnqualifiedType(types, type));
 	return array.getKind() == SemanticTypeKind.ARRAY
-		&& types.getType(semanticUnqualifiedType(types, array.relatedType)).getKind() == SemanticTypeKind.VOID;
+		&& types.typeKind(semanticUnqualifiedType(types, array.relatedType)) == SemanticTypeKind.VOID;
 }
 
 /// Returns the payload of the optional [type], or none when [type] is not an optional.
 internal SemanticTypeId semanticOptionalPayloadType(SemanticTypeSystem* types,
 	SemanticTypeId type)
 {
-	SemanticTypeDescriptor optional = types.getType(semanticUnqualifiedType(types, type));
+	SemanticTypeDescriptor* optional = types.typeRef(semanticUnqualifiedType(types, type));
 	return optional.getKind() == SemanticTypeKind.OPTIONAL ? optional.relatedType
 		: (SemanticTypeId)0;
 }
@@ -2537,11 +2568,11 @@ internal SemanticTypeId semanticOptionalPayloadType(SemanticTypeSystem* types,
 internal SemanticTypeId semanticOptionalPromotedPayload(SemanticTypeSystem* types,
 	SemanticTypeId type)
 {
-	SemanticTypeDescriptor optional = types.getType(semanticUnqualifiedType(types, type));
+	SemanticTypeDescriptor* optional = types.typeRef(semanticUnqualifiedType(types, type));
 	if (optional.getKind() != SemanticTypeKind.OPTIONAL)
 		return (SemanticTypeId)0;
-	SemanticTypeKind payload = types.getType(semanticCallableCarrier(types,
-		semanticUnqualifiedType(types, optional.relatedType))).getKind();
+	SemanticTypeKind payload = types.typeKind(semanticCallableCarrier(types,
+		semanticUnqualifiedType(types, optional.relatedType)));
 	return payload == SemanticTypeKind.ARRAY || payload == SemanticTypeKind.DELEGATE
 		|| payload == SemanticTypeKind.ONCE || payload == SemanticTypeKind.ASYNC
 		|| payload == SemanticTypeKind.ITERATOR ? optional.relatedType : (SemanticTypeId)0;
@@ -2606,7 +2637,7 @@ internal bool semanticCarrierPayloadFits(
 	SemanticTypeId current = semanticTransparentType(types, payload, target);
 	for (uint depth = 0; depth < 8; depth++)
 	{
-		SemanticTypeDescriptor value = types.getType(current);
+		SemanticTypeDescriptor* value = types.typeRef(current);
 		if (value.kind == SemanticTypeKind.ENUM || value.kind == SemanticTypeKind.NEWTYPE)
 		{
 			current = semanticTransparentType(types, value.relatedType, target);
@@ -2633,12 +2664,12 @@ internal bool semanticCarrierPayloadFits(
 internal bool semanticCarrierHoldsBits(SemanticTypeSystem* types, SemanticTypeId carrier,
 	ResolvedTarget* target)
 {
-	if (carrier.isNone() || types.getType(carrier).kind != SemanticTypeKind.CARRIER)
+	if (carrier.isNone() || types.typeRef(carrier).kind != SemanticTypeKind.CARRIER)
 		return false;
-	SemanticTypeId current = semanticTransparentType(types, types.getType(carrier).relatedType, target);
+	SemanticTypeId current = semanticTransparentType(types, types.typeRef(carrier).relatedType, target);
 	for (uint depth = 0; depth < 8; depth++)
 	{
-		SemanticTypeDescriptor value = types.getType(current);
+		SemanticTypeDescriptor* value = types.typeRef(current);
 		if (value.kind == SemanticTypeKind.ENUM || value.kind == SemanticTypeKind.NEWTYPE)
 		{
 			current = semanticTransparentType(types, value.relatedType, target);
@@ -2731,7 +2762,7 @@ internal bool semanticTypeIsConstQualified(SemanticTypeSystem* types, SemanticTy
 {
 	if (type.isNone())
 		return false;
-	SemanticTypeDescriptor value = types.getType(type);
+	SemanticTypeDescriptor* value = types.typeRef(type);
 	return value.kind == SemanticTypeKind.QUALIFIED
 		&& semanticHasQualifier(value.qualifiers, SemanticTypeQualifier.CONST);
 }
