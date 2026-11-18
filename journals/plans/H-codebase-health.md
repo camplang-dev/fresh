@@ -213,14 +213,50 @@ format change.
 
 Completion criteria:
 
-- [ ] The benchmark shows the same speed for the first and the last function of the
+- [x] The benchmark shows the same speed for the first and the last function of the
   10,000-function module, within 5 percent, on macOS.
-- [ ] Interpreter speed, before and after, on all three hosts, is recorded in this
+- [x] Interpreter speed, before and after, on all three hosts, is recorded in this
   plan.
-- [ ] The output comparison is identical to the baseline.
-- [ ] Tier B on macOS, plus the H1 cross-host check.
+- [x] The output comparison is identical to the baseline.
+- [x] Tier B on macOS, plus the H1 cross-host check.
 
-Outcome: pending.
+Interpreter speed, loop iterations per second, `functions` is the module size, `first` and `last` the loop function's
+position (`tools/probe-performance.sh CAMPC --group interp`; before is the `4e053951` code from H0):
+
+| Host | Functions | Before first / last | After first / last (last/first) |
+|---|---|---|---|
+| macOS | 10 | 1,065,332 / 812,917 | 1,802,044 / 1,823,087 (1.012) |
+| macOS | 1,000 | 1,070,662 / 43,988 | 1,801,091 / 1,799,427 (0.999) |
+| macOS | 10,000 | 1,055,969 / 4,648 | 1,803,689 / 1,795,845 (0.996) |
+| Windows | 10 | 618,096 / 517,883 | 1,202,338 / 1,213,704 (1.009) |
+| Windows | 1,000 | 618,465 / 29,197 | 1,202,876 / 1,210,775 (1.007) |
+| Windows | 10,000 | 617,924 / 3,071 | 1,200,077 / 1,218,050 (1.015) |
+| Linux | 10 | 251,793 / 233,004 | 702,623 / 733,578 (1.044) |
+| Linux | 1,000 | 250,926 / 33,404 | 702,052 / 731,162 (1.041) |
+| Linux | 10,000 | 247,268 / 3,439 | 710,737 / 706,751 (0.994) |
+
+A call-heavy check (`fib(27)`, macOS, 832,000 calls) went from 0.49 s to 0.29 s.
+
+Cross-host check (Windows, then Linux, a Release `campc` built on each host with the bootstrap): the `wstn-runtime`
+module suite 116 passed, 0 failed, and the groups `testsuiteExecutionCapture`, `testsuite05Calls`, `12Lifetimes`,
+`17Lifecycle`, `21Lambdas`, `22Async` and `23Iterators` all passed on both. macOS: the same module suite and groups,
+the full macOS golden suite (43 units, 1,013 passed, 0 failed, 43 skipped as before), `probe-limits.sh` in Release and
+Debug (30 probes, 0 failed each) and the output comparison against `4e053951` (1,029 inputs, 0 differ).
+
+Outcome: committed (awaiting acceptance). The interpreter no longer searches by function position. A register table
+built once per run context (`WirRuntimeContext.registerInfo`, from the REG_TYPES section) gives the size and
+floating-point kind of every register, so a float conversion, a signed or unsigned read and a register size no longer
+find the function record by scanning the FUNCTIONS section (the review's section 3.1 cost) or look the type up per
+instruction; the function record is also found directly when function IDs are one-based positions (as the other lookups
+already did). A switch index (`switchStarts`, `switchOrder`, grouped by switch ID in image order) replaces the scan of
+every switch case, an import flag per function ID skips the import table search for a call to an ordinary function, and
+one countdown replaces the two modulo tests per instruction. `WirRuntimeFunction` gained `registerFirst`;
+`WirRuntimeContext` gained the four tables (public structure fields, released with the other context tables). Not done
+from the stage scope, filed as tix b1c7: width-specific scalar access and the platform block copy, frames sized by
+register count without a whole-frame clear per call, one frame stack per thread, a debugger-free loop body, the
+per-instruction `findSection` calls that remain in `runtimeLocalObjectSize`, `findWirCallsite` and
+`findWirWideDescriptor`, and whether the opcode if-chain needs to become a `switch`. A replaced function version now
+uses its own module's register table where the old code looked its registers up in the entry image.
 
 ## H2: bind each body once per compile
 
