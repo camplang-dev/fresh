@@ -23,7 +23,7 @@ needs) and prints one line per probe. Run `tools/probe-limits.sh` without argume
 `probe-limits.sh --emit DIR` writes the probes it would run (`DIR/NAME/main.camp` and `probe.campbuild`) without running
 them; `compare-outputs.sh` compiles those.
 
-`generate-diagnostics.py [--check]` (Python 3) generates the compiler's diagnostic enumerations, catalog and code maps from
+`generate-diagnostics.py [--check]` (Python 3, standard library only; `validate.sh` needs it on the path as `python3` or `python`) generates the compiler's diagnostic enumerations, catalog, message texts and code maps from
 `projects/camp-compiler/diagnostics/diagnostics.def`; `validate.sh` runs it with `--check`. See the camp-service README,
 "Adding a diagnostic code".
 

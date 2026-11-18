@@ -10,6 +10,7 @@ is declared in (its header describes the format), and writes
   - modules/camp-semantics/src/camp_signature_diagnostic_codes.camp
   - modules/camp-semantics/src/camp_type_diagnostic_codes.camp
   - modules/camp-symbols/src/camp_symbol_diagnostic_codes.camp
+  - the stage enumerations of the lexer, parser, configuration, response-file, WIR and lowering failures
 With --check nothing is written; the exit status is 1 when a generated file is not current, so a
 build or a review can fail on a stale table.
 """
@@ -39,12 +40,26 @@ STAGES = {
              'Classifies stable type-binding and layout diagnostics.'),
     'symbol': ('camp-symbols/src/camp_symbol_diagnostic_codes.camp', 'public', 'SymbolDiagnosticCode',
                'Classifies declaration-index diagnostics and lookup failures.'),
+    'lexer': ('camp-syntax/src/camp_lexer_diagnostic_codes.camp', 'export', 'LexerDiagnosticCode',
+              'Classifies a lexical issue while preserving the source stream.'),
+    'parser': ('camp-syntax/src/camp_parser_diagnostic_codes.camp', 'export', 'ParserDiagnosticCode',
+               'Classifies a syntax issue reported by the recovering parser.'),
+    'configuration': ('camp-build/src/camp_configuration_diagnostic_codes.camp', 'export',
+                      'ConfigurationDiagnosticCode', 'Classifies configuration-resolution diagnostics.'),
+    'request': ('camp-build/src/camp_request_failure_kinds.camp', 'export', 'BuildRequestFailureKind',
+                'Classifies a response-file expansion failure without relying on host I/O.'),
+    'wir': ('camp-wir/src/camp_wir_diagnostic_codes.camp', 'public', 'CampWirDiagnosticCode',
+            'Classifies a stable Camp-to-WIR lowering failure.'),
+    'lowering': ('camp-lowering/src/camp_lowering_diagnostic_codes.camp', 'public', 'LoweringDiagnosticCode',
+                 'Classifies stable lowering validation failures.'),
 }
 
 # A map from a binder's own codes to service codes.
 #   name: the table keyword; stage: the stage enumeration it reads (declared here when generated);
 #   enum: the type of the parameter; function: the generated function; default: the result for a
-#   member the table does not list; doc: the function's documentation.
+#   member the table does not list (a service code, or an expression when it contains a parenthesis);
+#   doc: the function's documentation; message: for a stage whose failures also name a message
+#   template, the function that returns it and the default it returns.
 MAPS = [
     ('body', 'body', 'SemanticBodyDiagnosticCode', 'compilationBodyDiagnosticCode', 'NONE',
      'Maps one body-binding failure code to its service diagnostic, or NONE when the failure has no\n'
@@ -61,6 +76,26 @@ MAPS = [
      'Maps one specifier error to its service diagnostic.'),
     ('iterator', None, 'SemanticIteratorTypeError', 'compilationIteratorDiagnosticCode', 'NONE',
      'Maps one iterator-type error to its service diagnostic, or NONE when it has none.'),
+    ('lexer', 'lexer', 'LexerDiagnosticCode', 'compilerLexerDiagnosticCode', 'SYNTAX_RESOURCE_LIMIT',
+     'Maps one lexer diagnostic code to its service diagnostic.',
+     ('compilerLexerDiagnosticMessage', 'RESOURCE_LIMIT')),
+    ('parser', 'parser', 'ParserDiagnosticCode', 'compilerParserDiagnosticCode', 'SYNTAX_RESOURCE_LIMIT',
+     'Maps one parser diagnostic code to its service diagnostic.',
+     ('compilerParserDiagnosticMessage', 'RESOURCE_LIMIT')),
+    ('configuration', 'configuration', 'ConfigurationDiagnosticCode', 'compilationConfigurationDiagnosticCode',
+     'BUILD_RESOURCE_LIMIT', 'Maps one configuration-resolution failure to its service diagnostic.',
+     ('compilationConfigurationDiagnosticMessage', 'RESOURCE_LIMIT')),
+    ('request', 'request', 'BuildRequestFailureKind', 'buildRequestFailureCode', 'BUILD_RESPONSE_INVALID_PATH',
+     'Maps one response-file expansion failure to its service diagnostic.',
+     ('buildRequestFailureMessage', 'RESPONSE_INVALID_PATH')),
+    ('execution', 'wir', 'CampWirDiagnosticCode', 'compilationExecutionDiagnostic', 'EXECUTION_FAILED',
+     'Maps one execution failure to its service diagnostic.'),
+    ('session', 'wir', 'CampWirDiagnosticCode', 'compilationSessionDiagnostic',
+     'compilationExecutionDiagnostic(code)', 'Maps one failure to create an execution session to its service diagnostic.'),
+    ('emission', 'wir', 'CampWirDiagnosticCode', 'compilationEmissionDiagnostic', 'WIR_EMISSION_FAILED',
+     'Maps one WIR emission failure to its service diagnostic.'),
+    ('lowering', 'lowering', 'LoweringDiagnosticCode', 'compilationLoweringDiagnosticCode', 'SEMANTIC_INVALID',
+     'Maps one lowering validation failure to its service diagnostic.'),
 ]
 
 SERVICE_CODE_DOC = 'Classifies stable diagnostics produced by the current compiler-service API.'
@@ -73,11 +108,12 @@ class TableError(Exception):
 
 def parse(path):
     """Returns (sharedmessages, members, diagnostics) read from the table."""
-    shared = []                                       # [[name, ordinal or None]]
+    shared = []                                       # [[name, text, ordinal or None]]
     members = {stage: [] for stage in STAGES}        # stage -> [[name, doc lines, ordinal or None]]
     diagnostics = []                                  # {code, message, severity, text, maps}
     declared = set()
     current = None                                    # the doc target: a member entry
+    last_shared = None                                # the sharedmessage a `text` line belongs to
     with open(path) as handle:
         lines = handle.read().split('\n')
     if lines and lines[-1] == '':
@@ -111,13 +147,16 @@ def parse(path):
             continue
         if not line.strip() or line.startswith('#'):
             current = None
+            last_shared = None
             continue
         words = line.split(None, 2)
         if not line.startswith('\t'):
             current = None
+            last_shared = None
             parts = line.split()
             if parts[0] == 'sharedmessage' and len(parts) in (2, 3):
-                shared.append([parts[1], ordinal_of(parts[2] if len(parts) == 3 else None, where)])
+                shared.append([parts[1], '', ordinal_of(parts[2] if len(parts) == 3 else None, where)])
+                last_shared = shared[-1]
             elif parts[0] == 'member' and len(parts) in (3, 4):
                 stage, name = parts[1:3]
                 if stage not in STAGES:
@@ -129,6 +168,11 @@ def parse(path):
             else:
                 raise TableError('%s: unrecognized line: %s' % (where, line))
             continue
+        if last_shared is not None:
+            if not line.startswith('\ttext '):
+                raise TableError('%s: a sharedmessage takes only a text line' % where)
+            last_shared[1] = line[len('\ttext '):]
+            continue
         if not diagnostics:
             raise TableError('%s: a property outside a diagnostic' % where)
         current = None
@@ -136,12 +180,15 @@ def parse(path):
         block = diagnostics[-1]
         ordinal = None
         shape = {}
+        message = None
         if key != 'text':
             tokens = value.split()
             value = tokens[0] if tokens else ''
             for word in tokens[1:]:
                 if word.isdigit():
                     ordinal = int(word)
+                elif word.startswith('message='):
+                    message = word[len('message='):]
                 elif word == 'related':
                     shape['related'] = True
                 elif word.split('=')[0] in ('first', 'second') and word.count('=') == 1:
@@ -166,7 +213,11 @@ def parse(path):
             block['text'] = value
         elif key in [m[0] for m in MAPS]:
             kind = [m for m in MAPS if m[0] == key][0]
-            block['maps'].append((key, value, shape))
+            if message is not None and len(kind) < 7:
+                raise TableError('%s: a %s line names no message' % (where, key))
+            if message is None and len(kind) >= 7:
+                raise TableError('%s: a %s line needs message=NAME' % (where, key))
+            block['maps'].append((key, value, shape, message))
             if kind[1] is not None:
                 declare(kind[1], value, ordinal, where)
             elif ordinal is not None:
@@ -200,7 +251,7 @@ def check(shared, members, diagnostics):
             messages.append(d['message'])
     if len(set(messages)) != len(messages):
         raise TableError('a message is declared twice: %s' % sorted(m for m in messages if messages.count(m) > 1)[0])
-    if not messages or messages[0] != 'NONE' or shared[0][1] not in (None, 0):
+    if not messages or messages[0] != 'NONE' or shared[0][2] not in (None, 0):
         raise TableError('the first sharedmessage must be NONE, numbered 0')
     for stage, entries in members.items():
         names = [e[0] for e in entries]
@@ -208,7 +259,9 @@ def check(shared, members, diagnostics):
             raise TableError('the first %s member must be NONE, numbered 0' % stage)
     seen = {}
     for d in diagnostics:
-        for kind, member, _ in d['maps']:
+        for kind, member, _, message in d['maps']:
+            if message is not None and message not in messages:
+                raise TableError('%s %s names the unknown message %s' % (kind, member, message))
             if (kind, member) in seen:
                 raise TableError('%s %s maps to both %s and %s' % (kind, member, seen[(kind, member)], d['code']))
             seen[(kind, member)] = d['code']
@@ -247,7 +300,7 @@ def service_file(shared, diagnostics):
     out.append('}\n\n')
     out.append(doc(SERVICE_MESSAGE_DOC))
     out.append('export enum CompilerDiagnosticMessage\n{\n')
-    named = [(m[1], m[0]) for m in shared] + [(d['messagenum'][1], d['message']) for d in diagnostics if d['message']]
+    named = [(m[2], m[0]) for m in shared] + [(d['messagenum'][1], d['message']) for d in diagnostics if d['message']]
     for ordinal, name in sorted(named):
         out.append('\t%s = %d,\n' % (name, ordinal))
     out.append('}\n\n')
@@ -263,22 +316,42 @@ def service_file(shared, diagnostics):
         out.append('\t\tcase %s: return { %s, %s, %s, %s };\n' % (
             d['code'], d['message'] or 'NONE', quote(d['code']), quote(d['text']), d['severity']))
     out.append('\t\tdefault: return { NONE, "", "", ERROR };\n\t}\n}\n')
-    for key, stage, enum, function, default, summary in MAPS:
+    out.append('\n/// Returns the text of a message template that has one fixed wording, or an empty string for a template\n'
+               '/// whose text the caller builds.\n')
+    out.append('internal const char[] compilerMessageText(CompilerDiagnosticMessage message)\n{\n\tswitch (message)\n\t{\n')
+    texts = [(ordinal, name, text) for (ordinal, name), text in
+             [((m[2], m[0]), m[1]) for m in shared] + [((d['messagenum'][1], d['message']), d['text'])
+                                                       for d in diagnostics if d['message']] if text]
+    for ordinal, name, text in sorted(texts):
+        out.append('\t\tcase %s: return %s;\n' % (name, quote(text)))
+    out.append('\t\tdefault: return "";\n\t}\n}\n')
+    for entry in MAPS:
+        key, stage, enum, function, default, summary = entry[:6]
         out.append('\n')
         out.append(doc(summary))
         out.append('internal CompilerDiagnosticCode %s(%s code)\n{\n\tswitch (code)\n\t{\n' % (function, enum))
         for d in diagnostics:
-            for kind, member, _ in d['maps']:
+            for kind, member, _, _ in d['maps']:
                 if kind == key:
                     out.append('\t\tcase %s: return %s;\n' % (member, d['code']))
-        out.append('\t\tdefault: return %s;\n\t}\n}\n' % default)
+        out.append('\t\tdefault: return %s;\n\t}\n}\n' % (default if '(' in default else default))
+        if len(entry) >= 7:
+            messagefn, messagedefault = entry[6]
+            out.append('\n')
+            out.append(doc(summary.replace('service diagnostic', 'message template')))
+            out.append('internal CompilerDiagnosticMessage %s(%s code)\n{\n\tswitch (code)\n\t{\n' % (messagefn, enum))
+            for d in diagnostics:
+                for kind, member, _, message in d['maps']:
+                    if kind == key:
+                        out.append('\t\tcase %s: return %s;\n' % (member, message))
+            out.append('\t\tdefault: return %s;\n\t}\n}\n' % messagedefault)
         if key in SHAPED:
             out.append('\n')
             out.append(doc('Describes how a failure of `%s` reports its related location and arguments.' % enum))
             out.append('internal CompilerDiagnosticShape %s(%s code)\n{\n\tswitch (code)\n\t{\n'
                        % (function.replace('DiagnosticCode', 'DiagnosticShape'), enum))
             for d in diagnostics:
-                for kind, member, shape in d['maps']:
+                for kind, member, shape, _ in d['maps']:
                     if kind == key and shape:
                         slots = [shape.get('first'), shape.get('second')]
                         out.append('\t\tcase %s: return { %s, %s };\n' % (

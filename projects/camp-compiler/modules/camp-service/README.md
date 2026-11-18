@@ -206,9 +206,10 @@ and `symbol`; `constant`, `spec` and `iterator` map an existing member.
 
 Run `tools/generate-diagnostics.py` after editing the table. It writes
 `src/camp_service_diagnostic_table.camp` (the `CompilerDiagnosticCode` and
-`CompilerDiagnosticMessage` enumerations, the catalog `compilerDiagnosticEntry`
-and the `compilation*DiagnosticCode` maps) and one `*_diagnostic_codes.camp`
-file in `camp-semantics` or `camp-symbols` for each stage enumeration;
+`CompilerDiagnosticMessage` enumerations, the catalog `compilerDiagnosticEntry`,
+the message texts `compilerMessageText` and the maps from each stage's own codes) and
+one `*_diagnostic_codes.camp` file in `camp-semantics`, `camp-symbols`, `camp-syntax`,
+`camp-build`, `camp-wir` or `camp-lowering` for each stage enumeration;
 `--check` fails when a generated file is stale, and `tools/validate.sh` runs it.
 A new member is numbered after the last one, so existing numbers, which appear
 in diagnostic output, never change.
@@ -221,9 +222,15 @@ header lists the forms and sources). `compilationReportBodyDiagnostic` and
 only a failure that chooses its code or message from other state (a character
 literal's target, a specifier error's detail) keeps an explicit branch ahead of
 them. `appendCatalogDiagnostic` reports a catalog code and takes the message and
-the severity from the catalog. A code that shares a message template with other
-codes (syntax, build and resource-limit diagnostics) has no `message` line, or a
-`sharedmessage` one, and its text stays in `compilerDiagnosticMessageText`.
+the severity from the catalog. A code that shares a message template with other codes (syntax, build and
+resource-limit diagnostics) has no `message` line, or a `sharedmessage` one; a
+shared message with one fixed wording carries its `text` line under `sharedmessage`.
+The lexer, parser, configuration, response-file, WIR and lowering failures map the same
+way (`lexer`, `parser`, `configuration` and `request` lines also name their message
+with `message=NAME`; `execution`, `session` and `emission` map a WIR code; `lowering`
+maps a lowering code). The wording that depends on a parser or lowering detail stays in
+`compilerDiagnosticMessageText` and its helpers, and the two failures that choose their code from other state
+(`CAPACITY_EXCEEDED` in lowering, `VERIFICATION_FAILED`'s name argument) keep an explicit branch.
 
 Direct static references: `camp-core`, `camp-syntax`, `camp-build`,
 `camp-target`, `camp-workspace`, `camp-symbols`, `camp-semantics`,
