@@ -12,6 +12,11 @@ internal struct GreenSyntaxNode
 	bool hasExplicitSpan;
 	bool missing;
 	bool reused;
+	// The words of the node's own token children, as bits of [SyntaxWord].
+	uint words;
+	// The words of the node and everything inside it.
+	uint subtreeWords;
+	SyntaxOperator op;
 }
 
 struct GreenSyntaxEdge
@@ -416,6 +421,9 @@ export escaped class SyntaxTree
 			false,
 			false,
 			false,
+			0,
+			0,
+			SyntaxOperator.NONE,
 		};
 		bool kept = false;
 		// The parent column may already be longer than the nodes after a wrap was undone.
@@ -565,6 +573,161 @@ export escaped class SyntaxTree
 		this.maximumId = nodes;
 	}
 
+	// Reads the operator the tokens of [node] spell: the longest operator in the first run of adjacent operator
+	// characters among its own token children, or NONE.
+	SyntaxOperator readNodeOperator(const this, GreenSyntaxNode node)
+	{
+		fixed char[3] spelled = default;
+		uint length = 0;
+		uint end = 0;
+		for (uint ordinal = 0; ordinal < node.childCount; ordinal++)
+		{
+			GreenSyntaxEdge edge = (*this.edges.at(node.childStart + ordinal));
+			if (edge.kind != SyntaxChildKind.TOKEN)
+			{
+				if (length != 0)
+					break;
+				continue;
+			}
+			SyntaxToken token = default;
+			if (!this.lexedDocument.getToken(edge.index, out token))
+				break;
+			bool operatorCharacter = token.kind == SyntaxTokenKind.SYMBOL && token.span.length == 1
+				&& token.span.start < this.source.length && syntaxIsOperatorCharacter(this.source[token.span.start]);
+			if (!operatorCharacter || (length != 0 && token.span.start != end) || length == 3)
+			{
+				if (length != 0)
+					break;
+				continue;
+			}
+			spelled[length++] = this.source[token.span.start];
+			end = token.span.start + 1;
+		}
+		for (uint candidate = length; candidate != 0; candidate--)
+		{
+			SyntaxOperator found = syntaxOperatorOf(spelled[..candidate]);
+			if (found != SyntaxOperator.NONE)
+				return found;
+		}
+		return SyntaxOperator.NONE;
+	}
+
+	// Records, for every node, the words of its own token children, the words inside it and the operator it
+	// spells. A node with no token children keeps the facts it was imported with.
+	bool computeFacts()
+	{
+		uint count = this.nodes.count;
+		uint[] pending = within (this.allocator) new uint[count];
+		uint[] queue = within (this.allocator) new uint[count];
+		uint[] owner = within (this.allocator) new uint[count];
+		if (count != 0 && (pending.elements == null || queue.elements == null || owner.elements == null))
+		{
+			within (this.allocator) delete owner;
+			within (this.allocator) delete queue;
+			within (this.allocator) delete pending;
+			return false;
+		}
+		for (uint node = 0; node < count; node++)
+			owner[node] = uint.MAX;
+		for (uint node = 0; node < count; node++)
+		{
+			GreenSyntaxNode green = (*this.nodes.at(node));
+			uint words = 0;
+			bool hasToken = false;
+			for (uint ordinal = 0; ordinal < green.childCount; ordinal++)
+			{
+				GreenSyntaxEdge edge = (*this.edges.at(green.childStart + ordinal));
+				if (edge.kind == SyntaxChildKind.NODE)
+				{
+					pending[node]++;
+					if (edge.index < count)
+						owner[edge.index] = node;
+					continue;
+				}
+				SyntaxToken token = default;
+				hasToken = true;
+				if (edge.kind == SyntaxChildKind.TOKEN && this.lexedDocument.getToken(edge.index, out token)
+					&& token.span.start <= this.source.length
+					&& token.span.length <= this.source.length - token.span.start)
+				{
+					if (token.kind == SyntaxTokenKind.IDENTIFIER)
+						words |= syntaxWordBit(syntaxWordOf(
+							this.source[token.span.start..token.span.start + token.span.length]));
+					else if (token.kind == SyntaxTokenKind.SYMBOL && token.span.length == 1)
+						words |= syntaxWordBit(syntaxPunctuationOf(this.source[token.span.start]));
+				}
+			}
+			if (hasToken)
+			{
+				this.nodes.at(node).words = words;
+				SyntaxNodeKind kind = green.kind;
+				this.nodes.at(node).op = kind == SyntaxNodeKind.ASSIGNMENT_OPERATOR
+					|| kind == SyntaxNodeKind.BINARY_OPERATOR || kind == SyntaxNodeKind.UNARY_PREFIX
+					|| kind == SyntaxNodeKind.POSTFIX_OPERATOR
+					? this.readNodeOperator(green) : SyntaxOperator.NONE;
+			}
+			this.nodes.at(node).subtreeWords = this.nodes.at(node).words;
+		}
+		uint head = 0;
+		uint tail = 0;
+		for (uint node = 0; node < count; node++)
+			if (pending[node] == 0)
+				queue[tail++] = node;
+		while (head < tail)
+		{
+			uint node = queue[head++];
+			uint parent = owner[node];
+			if (parent == uint.MAX)
+				continue;
+			this.nodes.at(parent).subtreeWords |= this.nodes.at(node).subtreeWords;
+			if (--pending[parent] == 0)
+				queue[tail++] = parent;
+		}
+		within (this.allocator) delete owner;
+		within (this.allocator) delete queue;
+		within (this.allocator) delete pending;
+		return true;
+	}
+
+	/// Reports whether a token child of the node [id] spells [word].
+	public bool nodeHasWord(const this, SyntaxId id, SyntaxWord word)
+	{
+		uint index = this.findNodeIndex(id);
+		return index != uint.MAX && (this.nodes.at(index).words & syntaxWordBit(word)) != 0;
+	}
+
+	/// Reports whether the node [id] or anything inside it has a token that spells [word].
+	public bool nodeContainsWord(const this, SyntaxId id, SyntaxWord word)
+	{
+		uint index = this.findNodeIndex(id);
+		return index != uint.MAX && (this.nodes.at(index).subtreeWords & syntaxWordBit(word)) != 0;
+	}
+
+	/// Reports whether the node that covers exactly [span], or anything inside it, has a token that spells [word].
+	/// @remarks False when no node covers exactly [span]. A declared parameter covers its parameter node.
+	public bool spanContainsWord(TextSpan span, SyntaxWord word)
+	{
+		uint first = 0;
+		uint end = 0;
+		this.nodeIndexWindow(span, out first, out end);
+		uint bit = syntaxWordBit(word);
+		for (uint index = first; index < end; index++)
+		{
+			TextSpan covered = this.nodeSpan(index, false);
+			if (covered.start == span.start && covered.length == span.length
+				&& (this.nodes.at(index).subtreeWords & bit) != 0)
+				return true;
+		}
+		return false;
+	}
+
+	/// Returns the operator the operator node [id] spells, or NONE for any other node.
+	public SyntaxOperator getNodeOperator(const this, SyntaxId id)
+	{
+		uint index = this.findNodeIndex(id);
+		return index == uint.MAX ? SyntaxOperator.NONE : this.nodes.at(index).op;
+	}
+
 	internal bool finalizeBuilder()
 	{
 		this.startOrderValid = false;
@@ -604,6 +767,8 @@ export escaped class SyntaxTree
 		within (this.allocator) delete packed;
 		within (this.allocator) delete positions;
 		within (this.allocator) delete counts;
+		if (!this.computeFacts())
+			return false;
 		if (!this.rebuildIdIndex())
 			return false;
 		// A failed index build only leaves scans on their full-tree fallback.
@@ -660,6 +825,9 @@ export escaped class SyntaxTree
 		span.start += spanOffset;
 		this.setNodeSpan(imported, span);
 		this.nodes.at(imported).missing = sourceNode.missing;
+		// The hole's tokens are not imported, so the facts they gave the node travel with it.
+		this.nodes.at(imported).words = sourceNode.words;
+		this.nodes.at(imported).op = sourceNode.op;
 		for (uint ordinal = 0; ordinal < sourceNode.childCount; ordinal++)
 		{
 			GreenSyntaxEdge child = (*sourceTree.edges.at(sourceNode.childStart + ordinal));
