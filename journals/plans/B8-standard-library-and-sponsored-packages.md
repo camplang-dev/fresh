@@ -595,26 +595,120 @@ Tests:
 
 Completion criteria:
 
-- [ ] The complete maintained beta suite and the complete library suite pass on
-  Windows, macOS, and Linux, apart from the library tests deferred to B8N.9.
-- [ ] Every public library API has a caller-accessible doc comment; each gap
-  found is recorded for the bootstrap's copy.
-- [ ] Public docs, module READMEs, the synchronization stamp, and no-C scans are
+- [x] The complete maintained beta suite and the complete library suite pass on
+  Windows, macOS, and Linux. (Totals under "B8.11 outcome" below.)
+- [x] Every public library API has a caller-accessible doc comment; each gap
+  found is recorded for the bootstrap's copy. (157 gaps in nine files, tix
+  add1.)
+- [x] Public docs, module READMEs, the synchronization stamp, and no-C scans are
   current, and the old alpha-port wording for the library is gone.
-- [ ] The B8 debt register has no gate blocker and records library build, test,
-  and memory baselines.
-- [ ] musl is qualified under B8.10, or the owner has recorded an explicit
-  waiver naming the segment that will qualify it.
+- [x] The B8 debt register has no gate blocker and records library build, test,
+  and memory baselines. (Below.)
+- [x] musl is qualified under B8.10, or the owner has recorded an explicit
+  waiver naming the segment that will qualify it. (Waived by the owner in
+  planning commit `5f1af195`; B10.12 qualifies musl and WASI.)
 - [ ] A commit with trailer `Beta-Stage: B8.11` is reachable from `HEAD`.
+
+### B8.11 outcome
+
+Bootstrap `v0.14.0-preview.1+1b44048185dc4e8ebfce3f348bfd86ae40236edc` on all
+three hosts. Runner `beta/tmp/BETA-019/g27/gate-run.sh` (from the B8.9 runner;
+results under `tmp/BETA-019/g27/`): stages `info`, `release` (a fresh beta Release built by
+the host's bootstrap), `lib` (the bootstrap's library baseline against beta's
+`campc test` on every comparable test), `hello`, `parity`
+(`tools/run-test-parity.sh`), `nocheck`, `fixtures`, `modules`, `cliparity`
+(`PER_GROUP=all`, Release), `validate` (and, on Windows, PowerShell
+`sync-std-lib.ps1 -Check` and `-Verify`), `groups` (the 42 suite entries, among
+them the five `testsuiteApi*` tests) and `limits` (`tools/probe-limits.sh`:
+Debug `campc` under `ulimit -s 768` and Release under 1024 on macOS and Linux,
+both builds at the native 1 MiB stack on Windows). The library tests no longer
+have a deferred list: every comparable test runs on every host; the two native
+layout tests stay excluded.
+
+Totals (each run on a `git archive` of beta; Windows and Linux ran the full list
+at `fb4d116f` and the stages named below again at `e715842b`; macOS ran the full
+list at `e715842b`):
+
+| Stage | Windows (MSVC) | Linux (glibc, WSL) | macOS |
+|---|---|---|---|
+| library, bootstrap / beta | 32 of 32 / 30 of 30 | 32 of 32 / 30 of 30 | 32 of 32 / 30 of 30 |
+| runner parity | 39 passed, 1 pending (BUG-587) | 40 of 40 | 40 of 40 |
+| Hello World, no C compiler | passes, 30 of 30 | passes, 30 of 30 | passes, 30 of 30 |
+| module suites | 873 passed, 0 failed | 876 passed, 0 failed | 876 passed, 0 failed |
+| CLI parity, all groups (Release) | 545 of 545 | 545 of 545 | 545 of 545 |
+| golden groups (42 entries) | 1013 passed, 43 skipped, 0 failed | 1013, 43, 0 | 1013, 43, 0 |
+| `validate`, sync check and verify | pass (PowerShell sync `-Check` and `-Verify` pass) | pass | pass |
+| `probe-limits` (30 probes) | Debug 30, Release 30 | Debug 30, Release 30 | Debug 30, Release 30 |
+
+- Module totals differ by three tests on Windows: `camp-service`
+  `serviceConcurrentSnapshotReaders`, `camp-workspace`
+  `workspaceSemanticWorkerParity` and `wstn-target`
+  `targetCatalogAndContextSupportConcurrentPublicOperations` use `pthread` under
+  `requires (SYSABI_DARWIN || SYSABI_GLIBC)` and are not discovered on Windows.
+- `camp-cli` runs in six slices on Windows, Linux and (after a harness timeout of
+  the whole module) macOS, and `camp-service` in three slices on Windows and
+  Linux, because the bootstrap harness kills a module run after 300 s.
+- Known items, not failures: BUG-586 (the library `tmp/` directory; the runner
+  creates `projects/std-lib/tmp` before the filtered library run) and BUG-587
+  (Windows `factory-storage [-]` pending).
+- Side fixes the gate run needed: tix f7a5 (`e715842b`). On Linux the Release
+  `campc` crashed on 63 nested calls under a 1 MiB stack; gcc folded the postfix
+  phases into `expressionPostfixType` (9,040-byte frame). The five phases moved
+  into `camp_expression_postfix_phases.camp`, and the probes now pass down to
+  768 KB.
+- Method change, Linux no-C check: the B8.9 method (`ulimit -u 1`) also stops
+  thread creation, and the library's timer test (no longer deferred) needs a
+  thread. The Linux check now runs in a private mount namespace in which every
+  `gcc`, `cc`, `c99`, `g++`, `cpp`, `as` and `ld` executable is covered by
+  `/dev/null` (`nocompiler-linux.sh`); its control shows each compiler refused and
+  `/usr/bin/true` running. The 30 comparable tests, Hello World `run` and a
+  `build` give the unrestricted results.
+- Findings recorded, not fixed here: the Windows module-graph check of
+  `tools/validate-structure.sh` ran without `rg` on the Windows host (51 "command
+  not found" lines, `validate` still exits 0), so its edge check was empty on
+  Windows; `tools/validate.ps1` calls the `.sh` scripts directly, which
+  PowerShell cannot run; `tools/sync-std-lib.ps1` loses the `STDSYNC010`,
+  `011` and `012` difference lines because `Compare-Manifests` output is
+  captured into `$status`. The Windows bootstrap tree had three library files
+  (`std_assertion`, `std_numerics`, `std_strconv`) with CRLF line endings in
+  its working tree (index LF); they were restored from git before the
+  PowerShell `-Check` passed.
+
+Baselines (macOS Intel, beta Release `campc` built by the bootstrap `3e00e7d6`
+from `a565ee3d`; scripts and logs `beta/tmp/BETA-019/s22/b811/`):
+
+- Beta Release build of `camp-cli`: 113 s, 502 MB peak resident set.
+- Library build (`campc build std-lib.campbuild -o std-lib.wir`): 10.3 s, 108 MB,
+  381,565 bytes of WIR.
+- Library suite under beta (the 30 comparable tests, one `--filter` each): 30 of
+  30, 18.0 s, 242 MB peak resident set (B8N.1: 19 s for 26 tests; B8N.9: 20 s for
+  30).
+
+B8 debt register (no gate blocker; each item is a ticket, none is a B8
+criterion):
+
+- Test runner and factory: 3ad1 (plain `campc test` writes no manifest or
+  results), ca97 and 168a (review).
+- Library and native: add1 (doc gaps, bootstrap copy), BUG-586, BUG-587, b277
+  (function references to reserved intrinsics), 4d05 (metadata projection cannot
+  spell `alias _winapi = _stdcall;`), e967 (C99 static function pointers), d4ee,
+  b1b6 and e3ee (B8N leftovers).
+- Platform: a37f (64-bit integers in int-typed C99 temporaries; not a gate
+  blocker); f7a5 (review).
+- Structural: 845e, a19e, 9aa2, 7bd5, d69f, 12c5 (review or open refactoring
+  items from B7 and B8, unchanged).
+- Stage-gate refactoring review: nothing new blocks the gate. The one structural
+  finding of this segment is the by-value descriptors carried through the
+  recursive binder (`SemanticSignatureDescriptor` before 3ea6 step B), recorded
+  under Q-39 and reduced by 3ea6.
 
 ## Segment gate and hands-on result
 
-B8N may start only after every B8 criterion and its B0 box are checked; B9
-follows B8N. A
-beta-built program uses the standard library implicitly for UTF, console,
-files, paths, environment, time, and atomics as available. `campc test` runs
-the library's own suite through interpreted WIR on Windows, macOS, and Linux
-and agrees with the bootstrap's results, apart from the four tests that
-complete in B8N. Beta's copy of the library is the
+B8 and B8N have run (B8N closed 2026-11-17); B9 follows. A beta-built program
+uses the standard library implicitly for UTF, console, files, paths,
+environment, time, and atomics as available. `campc test` runs the library's own
+suite through interpreted WIR on Windows, macOS, and Linux: all 30 tests the
+bootstrap runs on each host apart from its two native-layout tests pass, and
+agree with the bootstrap's results. Beta's copy of the library is the
 bootstrap's shared source, synchronized by a portable tool, and normal beta
 operation has no C input and no C compiler requirement.
