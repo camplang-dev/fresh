@@ -553,12 +553,44 @@ whether that is H5 or H9). It is the only full three-host run.
 
 Completion criteria:
 
-- [ ] Every stage in the plan is committed, and the full suites pass on Windows,
+- [x] Every stage in the plan is committed, and the full suites pass on Windows,
   Linux and macOS.
-- [ ] Every total differs from the B8.11 gate only for a reason the outcome gives.
-- [ ] A commit with trailer `Beta-Health: HQ` is reachable from `HEAD`.
+- [x] Every total differs from the B8.11 gate only for a reason the outcome gives.
+- [x] A commit with trailer `Beta-Health: HQ` is reachable from `HEAD`. (This commit.)
 
-Outcome: pending.
+Outcome: HQ passes (completing commit: the one carrying `Beta-Health: HQ`). Bootstrap
+`v0.14.0-preview.1+1b44048185dc4e8ebfce3f348bfd86ae40236edc` on all three hosts, as at
+B8.11. Runner and stages as at B8.11 (`tmp/BETA-019/g27/gate-run.sh`, copied with its data
+files to `tmp/BETA-022/hq/`, stages unchanged), run on a `git archive` of `8357cc16`
+(the last code commit; later commits change records only): Windows (MSVC), then Linux
+(glibc, WSL), then macOS. Logs: `tmp/BETA-022/hq/{win,lin,mac}-hq1.out`.
+
+| Stage | Windows | Linux | macOS | B8.11 |
+|---|---|---|---|---|
+| library, bootstrap / beta | 32 of 32 / 30 of 30 | same | same | same |
+| runner parity | 39 passed, 1 pending (BUG-587) | 40 of 40 | 40 of 40 | same |
+| Hello World, no C compiler | passes, 30 of 30 | passes, 30 of 30 | passes, 30 of 30 | same |
+| module suites | 895 passed, 0 failed | 898, 0 | 898, 0 | 873 / 876 / 876 |
+| CLI parity, all groups (Release) | 545 of 545 | 545 of 545 | 545 of 545 | same |
+| golden groups (42 entries) | 1013 passed, 43 skipped, 0 failed | same | same | same |
+| `validate` (includes `generate-diagnostics.py --check`), sync check and verify | passes; `validate.ps1` fails (tix 0b34, unchanged) | passes | passes | same |
+| `probe-limits` (30 probes) | Debug 30, Release 30 | Debug 30, Release 30 | Debug 30, Release 30 | same |
+
+Differences from B8.11 (all in module suites, +22 on Linux and macOS, +22 on Windows):
+tests added by the stages: camp-core +8 (H4 name table, H5 `Table<T>`), camp-build +3
+(H12), camp-service +3 (H2 `serviceBindsEachBodyOnce`, `serviceLowersOnceWithFalseRequirements`;
+H9 `serviceTestBuildParsesAndBindsOnce`), camp-syntax +2 (H6 syntax facts), wstn-core +5
+(H5 `WstnTable<T>`), camp-semantics +1 (H4). Windows still lacks the same three
+`pthread` tests as at B8.11. Golden, library, parity, CLI parity and probe totals are
+unchanged. Every other module count equals its B8.11 count.
+
+Notes: the macOS `slices` stage found no slice file in the first run (the runner changes
+directory, and it was started with a relative path); only that stage was rerun on macOS with an
+absolute path (camp-cli 68 and camp-service 80 in slices, all pass). The camp-service slice
+list gained the three tests above. The macOS Release build, Linux and Windows
+builds were produced fresh by each host's bootstrap. No fix and no rerun on Windows or
+Linux was needed. Python 3 (`python` on Windows under Git bash) ran the generated-file
+check inside `validate` on all three hosts.
 
 ## Intended output changes
 
