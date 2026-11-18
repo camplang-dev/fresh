@@ -1,0 +1,908 @@
+namespace Camp;
+
+internal void validateSemanticAssignment(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor assignment)
+{
+	SyntaxNodeDescriptor left = bodyFirstDirectNode(state.tree, assignment);
+	validateSemanticLambdaWrite(state, left);
+	SemanticBoundExpressionDescriptor boundLeft = left.id == (SyntaxId)0
+		? default : describeSemanticExpression(
+			state.types, state.signatures, state.symbols, state.tree, left,
+			state.locals.range(0, state.locals.count), state.signature, state.target, state.constants);
+	if (left.id == (SyntaxId)0
+		|| boundLeft.category != SemanticValueCategory.LVALUE
+		|| !boundLeft.writable)
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_LVALUE,
+			left.id == (SyntaxId)0 ? assignment.span : bodyConversionReportSpan(state, left.span));
+		return;
+	}
+	validateSemanticRetainedFieldStore(state, left);
+	if (bodyTypeIsText(state, boundLeft.type)
+		&& expressionNodeOperator(state.tree, assignment) == SyntaxOperator.ADD_ASSIGN)
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.TEXT_COMPOSITION,
+			assignment.span);
+		return;
+	}
+	if (bodyTypeIsNewtype(state, boundLeft.type) && bodyAssignmentIsCompound(state, assignment))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_NEWTYPE_OPERATION,
+			left.span);
+	else if (bodyAssignmentIsCompound(state, assignment)
+		&& bodyCarrierRejectsCompute(state, boundLeft))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CARRIER_OPERATION,
+			left.span);
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, left, name);
+	nuint assigned = expressionFindLocal(state.locals.range(0, state.locals.count), name[..length],
+		left.span.start);
+	if (assigned < state.locals.count)
+	{
+		state.locals.at((uint)assigned).assigned = true;
+		if (state.locals.at((uint)assigned).firstAssignmentStart == uint.MAX)
+			state.locals.at((uint)assigned).firstAssignmentStart = left.span.start;
+	}
+	SyntaxNodeDescriptor right = bodyNthDirectExpression(state.tree, assignment, 1);
+	if (right.id == (SyntaxId)0)
+		return;
+	if (assigned < state.locals.count && state.locals.at((uint)assigned).classtypeShaped
+		&& !bodyAssignmentIsCompound(state, assignment)
+		&& bodyReportClasstypeNarrowing(state, right))
+		return;
+	SemanticBoundExpressionDescriptor boundRight = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, right,
+		state.locals.range(0, state.locals.count), state.signature, state.target, state.constants);
+	SemanticTypeId assignmentType = bodyAssignmentPropertyTargetType(state, left,
+		boundLeft, boundRight.type);
+	if (right.kind == SyntaxNodeKind.INITIALIZER_LIST)
+	{
+		validateSemanticInitializerValue(state, right, assignmentType.isNone()
+			? boundLeft.type : assignmentType);
+		return;
+	}
+	if (!bodyAssignmentIsCompound(state, assignment) && validateSemanticConstofStore(state, right,
+		assignmentType.isNone() ? boundLeft.type : assignmentType))
+		return;
+	if (bodyExtensionReferenceRequiresContext(state.signatures, boundRight)
+		&& !bodyExtensionReferenceCanTarget(state.types, state.signatures, boundRight,
+			assignmentType))
+	{
+		reportBodyCallableReceiverMismatch(state, right.span, boundRight.type, assignmentType);
+		return;
+	}
+	if (bodyFixedArrayLiteralHandled(state, right, assignmentType))
+		return;
+	if (bodyReportFixedArrayCopy(state, right, boundRight, assignmentType))
+		return;
+	if (bodyReportFixedStructCopy(state, right, boundRight, assignmentType))
+		return;
+	if (!assignmentType.isNone() && bodyIntegerLiteralOutOfRange(state, right, assignmentType))
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INTEGER_LITERAL_OUT_OF_RANGE,
+			right.span);
+		return;
+	}
+	if (!assignmentType.isNone() && semanticFoldedConstantHandled(state, right, assignmentType))
+		return;
+	if (!assignmentType.isNone()
+		&& validateSemanticConditionalArms(state, right, assignmentType))
+		return;
+	// A literal fits its target the same way it does in a declaration or argument.
+	if (right.kind == SyntaxNodeKind.LITERAL_EXPRESSION && !assignmentType.isNone())
+	{
+		validateSemanticInitializerValue(state, right, assignmentType);
+		return;
+	}
+	if (!bodyValueCopyConverts(state, right, boundRight, assignmentType))
+		reportBodyCopyFailure(state, semanticFoldDiagnosticSpan(state, right), boundRight,
+			assignmentType);
+}
+
+/// Reports whether [destination] is an ordinary or fixed-size array type.
+bool bodyDestinationIsArray(SemanticBodyBindState* state, SemanticTypeId destination)
+{
+	SemanticTypeCreateResult canonical = state.types.canonicalType(destination, state.target);
+	if (!canonical.succeeded())
+		return false;
+	SemanticTypeKind kind = state.types.typeKind(canonical.type);
+	return kind == SemanticTypeKind.FIXED_ARRAY || kind == SemanticTypeKind.ARRAY;
+}
+
+/// Reports whether the positional brace list [node] is an array literal where a value of type
+/// [destination] is required: no aggregate target selects it (semantics 14, Brace Lists).
+internal bool bodyListIsArrayRole(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SemanticTypeId destination)
+{
+	return braceListIsArray(state.types, state.tree, node, destination, state.target);
+}
+
+/// Checks a brace list written where a fixed-size array is required: it may supply fewer
+/// elements than the array holds, never more, and each element is checked against the element
+/// type. Returns whether [expression] is such a list, in which case it needs no further check.
+internal bool bodyFixedArrayLiteralHandled(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination)
+{
+	if (destination.isNone() || !bodyListIsArrayRole(state, expression, destination))
+		return false;
+	SemanticTypeCreateResult canonical = state.types.canonicalType(destination, state.target);
+	if (!canonical.succeeded()
+		|| state.types.typeKind(canonical.type) != SemanticTypeKind.FIXED_ARRAY)
+		return false;
+	SemanticTypeDescriptor* fixedArray = state.types.typeRef(canonical.type);
+	uint count = braceListElementCount(state.tree, expression);
+	if (count > fixedArray.elementCount)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ARRAY_INITIALIZER_TOO_LONG,
+			braceListElement(state.tree, expression, fixedArray.elementCount).span);
+	bodyValidateListElements(state, expression, semanticUnqualifiedType(state.types,
+		fixedArray.relatedType), false);
+	return true;
+}
+
+/// Checks each element of the positional brace list [list] against [elementType], an element
+/// that is itself a list receiving that target.
+internal void bodyValidateListElements(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor list,
+	SemanticTypeId elementType,
+	bool callArgument)
+{
+	uint count = braceListElementCount(state.tree, list);
+	for (uint ordinal = 0; ordinal < count; ordinal++)
+	{
+		SyntaxNodeDescriptor element = braceListElement(state.tree, list, ordinal);
+		if (element.id != (SyntaxId)0)
+			validateSemanticInitializerValue(state, element, elementType, default, callArgument);
+	}
+}
+
+/// Checks an array literal written where an array of numbers is required: each element is
+/// checked as a value of the element type, so integer literals take that type and a literal that
+/// does not fit is reported at itself. Returns whether [expression] is such a literal.
+internal bool bodyNumericArrayLiteralHandled(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination,
+	bool callArgument)
+{
+	if (destination.isNone() || !bodyListIsArrayRole(state, expression, destination))
+		return false;
+	SemanticTypeDescriptor* array = state.types.typeRef(destination);
+	if (array.getKind() != SemanticTypeKind.ARRAY || array.relatedType.isNone())
+		return false;
+	// A `const` element is checked as the plain number type, as an element of a mutable array is.
+	SemanticTypeId elementType = semanticUnqualifiedType(state.types, array.relatedType);
+	// An element of carrier type `R<A>` takes the list's values as it would a scalar of that type:
+	// each element is checked against the payload `A`.
+	if (state.types.typeKind(elementType) == SemanticTypeKind.CARRIER)
+	{
+		bodyValidateListElements(state, expression, elementType, callArgument);
+		return true;
+	}
+	// A primitive string element takes each literal as its own family, as a number takes its own type.
+	if ((!bodySemanticTypeIsNumeric(state.types, elementType)
+			&& semanticPrimitiveStringElementType(state.types, elementType)
+				== SemanticPrimitiveKind.NONE)
+		|| state.types.typeKind(elementType) != SemanticTypeKind.PRIMITIVE)
+		return false;
+	bodyValidateListElements(state, expression, elementType, callArgument);
+	return true;
+}
+
+/// Checks a brace list written where a pointer to an element type is required: the list is the
+/// scoped storage of its own elements, each checked against the pointee. Returns whether
+/// [expression] is such a list.
+internal bool bodyPointerLiteralHandled(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination,
+	bool callArgument)
+{
+	if (destination.isNone() || !bodyListIsArrayRole(state, expression, destination))
+		return false;
+	SemanticTypeCreateResult canonical = state.types.canonicalType(destination, state.target);
+	SemanticTypeDescriptor* pointer = state.types.typeRef(semanticUnqualifiedType(state.types,
+		canonical.succeeded() ? canonical.type : destination));
+	if (pointer.getKind() != SemanticTypeKind.POINTER)
+		return false;
+	bodyValidateListElements(state, expression, pointer.relatedType, callArgument);
+	return true;
+}
+
+/// Checks a brace list written where an array of aggregates is required: each element is checked
+/// against the aggregate, so a list of values or a named list builds one record. Returns whether
+/// [expression] is such a list.
+internal bool bodyAggregateArrayLiteralHandled(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination,
+	bool callArgument)
+{
+	if (destination.isNone() || !bodyListIsArrayRole(state, expression, destination))
+		return false;
+	SemanticTypeDescriptor* array = state.types.typeRef(destination);
+	if (array.getKind() != SemanticTypeKind.ARRAY || array.relatedType.isNone()
+		|| semanticAggregateTargetType(state.types, semanticUnqualifiedType(state.types,
+			array.relatedType)).isNone())
+		return false;
+	bodyValidateListElements(state, expression, array.relatedType, callArgument);
+	return true;
+}
+
+/// Checks an array literal written where an array of pointers is required: an element that is
+/// itself an array literal is the C-style storage of its own elements and converts to the
+/// pointer, each of its elements being checked against the pointee (plan 4.2). Any other element
+/// is checked against the pointer type. Returns whether [expression] is such a literal.
+internal bool bodyPointerArrayLiteralHandled(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination,
+	bool callArgument)
+{
+	if (destination.isNone() || !bodyListIsArrayRole(state, expression, destination))
+		return false;
+	SemanticTypeDescriptor* array = state.types.typeRef(destination);
+	if (array.getKind() != SemanticTypeKind.ARRAY || array.relatedType.isNone()
+		|| (state.types.typeKind(array.relatedType) != SemanticTypeKind.POINTER
+			&& state.types.typeKind(array.relatedType) != SemanticTypeKind.FUNCTION))
+		return false;
+	SemanticTypeId pointee = state.types.typeRef(array.relatedType).relatedType;
+	uint count = braceListElementCount(state.tree, expression);
+	for (uint index = 0; index < count; index++)
+	{
+		SyntaxNodeDescriptor element = braceListElement(state.tree, expression, index);
+		if (element.id == (SyntaxId)0)
+			continue;
+		if (!braceListIsPositional(state.tree, element))
+		{
+			validateSemanticInitializerValue(state, element, array.relatedType, default,
+				callArgument);
+			continue;
+		}
+		bodyMarkTargetedArray(state, element);
+		bodyValidateListElements(state, element, pointee, callArgument);
+	}
+	return true;
+}
+
+/// Reports a fixed-size array copied by value from another array variable, field or
+/// element; an array literal, string literal or `default` is the only way to supply one.
+/// Returns whether it reported.
+internal bool bodyReportFixedArrayCopy(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticBoundExpressionDescriptor bound,
+	SemanticTypeId destination)
+{
+	if (bound.type.isNone() || destination.isNone()
+		|| bound.category != SemanticValueCategory.LVALUE)
+		return false;
+	SemanticTypeCreateResult canonicalSource = state.types.canonicalType(bound.type, state.target);
+	SemanticTypeCreateResult canonicalDestination = state.types.canonicalType(destination,
+		state.target);
+	if (!canonicalSource.succeeded() || !canonicalDestination.succeeded()
+		|| state.types.typeKind(canonicalSource.type) != SemanticTypeKind.FIXED_ARRAY
+		|| state.types.typeKind(canonicalDestination.type)
+			!= SemanticTypeKind.FIXED_ARRAY)
+		return false;
+	// A field read is located at the field's name, as the member access is elsewhere.
+	TextSpan copySpan = expression.span;
+	SyntaxNodeDescriptor member = bodyDirectNode(state.tree, expression,
+		SyntaxNodeKind.MEMBER_POSTFIX, 0);
+	if (member.id != (SyntaxId)0)
+		copySpan = bodyLastIdentifierSpan(state.tree, member);
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.FIXED_ARRAY_COPY, copySpan);
+	return true;
+}
+
+/// Reports an existing fixed struct copied by value into another fixed struct slot. A value is
+/// built in place instead, from a brace initializer, `default` or a constructor call. Returns
+/// whether it reported.
+internal bool bodyReportFixedStructCopy(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticBoundExpressionDescriptor bound,
+	SemanticTypeId destination)
+{
+	if (bound.type.isNone() || destination.isNone()
+		|| bound.category != SemanticValueCategory.LVALUE
+		|| !bodyTypeIsFixedStruct(state, bound.type) || !bodyTypeIsFixedStruct(state, destination))
+		return false;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.FIXED_STRUCT_COPY, expression.span);
+	return true;
+}
+
+/// Tells whether [type] is the state of a `struct iter` generator held by value, which is a fixed
+/// struct that the compiler generates.
+internal bool bodyTypeIsStructIteratorState(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	type = semanticUnqualifiedType(state.types, type);
+	return !state.types.iteratorStateYield(type).isNone()
+		&& state.types.typeKind(type) == SemanticTypeKind.STRUCT;
+}
+
+/// Tells whether [type], through aliases and qualifiers, is a fixed struct held by value.
+internal bool bodyTypeIsFixedStruct(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	for (uint depth = 0; depth < 4 && !type.isNone(); depth++)
+	{
+		type = semanticUnqualifiedType(state.types, type);
+		if (state.types.typeKind(type) != SemanticTypeKind.ALIAS)
+			break;
+		SemanticTypeCreateResult canonical = state.types.canonicalType(type, state.target);
+		if (!canonical.succeeded())
+			return false;
+		type = canonical.type;
+	}
+	SemanticTypeDescriptor* held = state.types.typeRef(semanticEscapedDefinition(state.types, type));
+	return held.kind == SemanticTypeKind.STRUCT && held.fixedStorage;
+}
+
+SemanticTypeId bodyAssignmentPropertyTargetType(SemanticBodyBindState* state,
+	SyntaxNodeDescriptor left, SemanticBoundExpressionDescriptor boundLeft,
+	SemanticTypeId sourceType)
+{
+	SemanticSignatureId selected = boundLeft.getSelectedSignature();
+	SemanticSignatureDescriptor* getter = state.signatures.signatureRef(selected);
+	bool getterAnchor = !selected.isNone()
+		&& (getter.getPropertyKind() == SemanticPropertyKind.GETTER
+			|| getter.getPropertyKind() == SemanticPropertyKind.INDEXER_GETTER);
+	// A property with only a setter has no getter to anchor on: its left side
+	// binds as a writable member of unknown type, and the setter is found by name.
+	bool setterOnly = selected.isNone() && boundLeft.type.isNone() && boundLeft.writable;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] memberName = default;
+	uint memberLength = 0;
+	if (getterAnchor)
+	{
+		const char[] declared = getter.getPropertyName();
+		while (memberLength < declared.length && memberLength < memberName.length)
+		{
+			memberName[memberLength] = declared[memberLength];
+			memberLength++;
+		}
+	}
+	else
+		memberLength = bodyLastIdentifier(state.tree, left, memberName);
+	if (memberLength == 0) return boundLeft.type;
+	const char[] propertyName = memberName[..memberLength];
+	fixed SemanticTypeId[16] arguments = default;
+	uint count = 0;
+	if (getterAnchor)
+	{
+		for (uint ordinal = 0; ordinal < getter.getParameterCount()
+			&& count < arguments.length - 1; ordinal++)
+		{
+			SemanticParameterDescriptor parameter = state.signatures.getParameter(
+				selected, ordinal);
+			if (parameter.getKind() == SemanticParameterKind.VALUE)
+				arguments[count++] = parameter.getType();
+		}
+	}
+	else
+		count = expressionIndexerArgumentTypes(state.types, state.signatures,
+			state.symbols, state.tree, left, state.locals.range(0, state.locals.count),
+			state.signature, state.target, arguments[..arguments.length - 1]);
+	arguments[count++] = sourceType;
+	SyntaxNodeDescriptor receiver = bodyFirstDirectNode(state.tree, left);
+	SemanticBoundExpressionDescriptor receiverBound = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, receiver,
+		state.locals.range(0, state.locals.count), state.signature, state.target, state.constants);
+	SemanticTypeId ownerType = semanticPointerReceiver(state.types, receiverBound.type);
+	SemanticTypeDescriptor* owner = state.types.typeRef(ownerType);
+	if (owner.getKind() == SemanticTypeKind.POINTER)
+	{
+		ownerType = owner.relatedType;
+		owner = state.types.typeRef(ownerType);
+	}
+	SymbolId ownerSymbol = owner.symbol;
+	if ((uint)ownerSymbol == 0)
+		ownerSymbol = receiverBound.referencedSymbol;
+	bool staticOwner = receiverBound.referencedSymbol == ownerSymbol
+		&& owner.symbol == ownerSymbol;
+	SemanticOverloadResult setter = staticOwner
+		? resolveSemanticStaticProperty(state.signatures, state.types, ownerSymbol,
+			ownerType, propertyName, true, arguments[..count],
+			state.signature.document, state.target, selected)
+		: resolveSemanticReceiverProperty(state.signatures, state.types, ownerSymbol,
+			receiverBound.type, propertyName, true, arguments[..count],
+			state.signature.document, state.target, state.signature.owner,
+			state.symbols, selected);
+	if (!setter.succeeded()) return boundLeft.type;
+	SemanticSignatureDescriptor* chosen = state.signatures.signatureRef(setter.signature);
+	for (uint parameterIndex = chosen.getParameterCount(); parameterIndex != 0; parameterIndex--)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(
+			chosen.getId(), parameterIndex - 1);
+		if (parameter.getKind() == SemanticParameterKind.VALUE)
+			return parameter.getType();
+	}
+	return boundLeft.type;
+}
+
+/// Reports whether [type] is `bool`, ignoring qualifiers.
+internal bool bodyTypeIsBool(SemanticTypeSystem* types, SemanticTypeId type)
+{
+	if (type.isNone())
+		return false;
+	SemanticTypeDescriptor* descriptor = types.typeRef(type);
+	if (descriptor.getKind() == SemanticTypeKind.QUALIFIED)
+		descriptor = types.typeRef(descriptor.relatedType);
+	return descriptor.getKind() == SemanticTypeKind.PRIMITIVE
+		&& descriptor.getPrimitive() == SemanticPrimitiveKind.BOOL;
+}
+
+/// Checks the operands of each operator in a binary expression chain, applying precedence the
+/// way the executable binder does. `bool` is a separate type: logical operators take only
+/// `bool`, and arithmetic, bitwise, shift, equality and ordering operators do not mix it with
+/// numbers.
+internal void validateSemanticBinaryOperands(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression)
+{
+	uint partCount = 0;
+	while (semanticExecutableBinaryPart(state.tree, expression, partCount).id != (SyntaxId)0)
+		partCount++;
+	uint operatorIndex = 0;
+	validateSemanticBinaryTree(state, expression, partCount, &operatorIndex, 1);
+	// Constant operations that overflow their type, and constant shifts that are too wide, are
+	// reported here, at their operators.
+	semanticFoldBodyExpression(state, expression, true);
+}
+
+/// Validates the operators of [expression] from [operatorIndex] on that bind at least as tightly
+/// as [minimumPrecedence] and returns the type of the combined operand, or none when unknown.
+SemanticTypeId validateSemanticBinaryTree(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	uint partCount,
+	uint* operatorIndex,
+	uint minimumPrecedence,
+	SemanticTypeId* identityResult = null,
+	SemanticFoldedValue* foldResult = null)
+{
+	SyntaxNodeDescriptor first = semanticExecutableOperationOperand(
+		state.tree, expression, *operatorIndex);
+	uint leftStart = first.span.start;
+	SemanticFoldedValue leftFold = semanticFoldLiteralShape(state.tree, first);
+	SemanticBoundExpressionDescriptor firstBound = first.id == (SyntaxId)0 ? default
+		: describeSemanticExpression(state.types, state.signatures, state.symbols,
+			state.tree, first, state.locals.range(0, state.locals.count), state.signature,
+			state.target, state.constants);
+	SemanticTypeId left = firstBound.type;
+	// The carrier a lone operand names; a combined operand has none.
+	SemanticTypeId leftIdentity = bodyCarrierIdentity(state, firstBound);
+	SemanticTypeId boolType = state.types.getPrimitive(SemanticPrimitiveKind.BOOL);
+	while (*operatorIndex < partCount)
+	{
+		SyntaxNodeDescriptor part = semanticExecutableBinaryPart(state.tree,
+			expression, *operatorIndex);
+		SemanticExecutableOperator operation = semanticExecutableOperator(state.tree, part);
+		uint precedence = semanticExecutableOperatorPrecedence(operation);
+		if (precedence < minimumPrecedence)
+			break;
+		(*operatorIndex)++;
+		SemanticTypeId rightIdentity = (SemanticTypeId)0;
+		SemanticFoldedValue rightFold = default;
+		SemanticTypeId right = validateSemanticBinaryTree(state, expression, partCount,
+			operatorIndex, precedence + 1, &rightIdentity, &rightFold);
+		TextSpan leftSpan = { leftStart, part.span.start - leftStart };
+		bool representedOperand = bodyTypeIsRepresentedParameter(state, left)
+			|| bodyTypeIsRepresentedParameter(state, right);
+		bool equality = operation == SemanticExecutableOperator.EQUAL
+			|| operation == SemanticExecutableOperator.NOT_EQUAL;
+		bool leftBool = bodyTypeIsBool(state.types, left);
+		bool rightBool = bodyTypeIsBool(state.types, right);
+		if (operation == SemanticExecutableOperator.LOGICAL_AND
+			|| operation == SemanticExecutableOperator.LOGICAL_OR)
+		{
+			if (!left.isNone() && !leftBool)
+				reportBodyConversion(state, leftSpan, left, boolType);
+			if (!right.isNone() && !rightBool)
+				reportBodyConversion(state, part.span, right, boolType);
+			left = boolType;
+		}
+		else if (semanticExecutableIsComparison(operation))
+		{
+			if (equality && !leftIdentity.isNone() && !rightIdentity.isNone()
+				&& leftIdentity != rightIdentity)
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CARRIER_EQUALITY,
+					part.span);
+			else if (!equality && representedOperand)
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CARRIER_OPERATION,
+					part.span);
+			else if (!left.isNone() && !right.isNone() && leftBool != rightBool
+				&& state.types.typeKind(left) == SemanticTypeKind.PRIMITIVE
+				&& state.types.typeKind(right) == SemanticTypeKind.PRIMITIVE)
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_OPERATOR_OPERAND,
+					part.span);
+			else if (bodyNominalComparisonMismatch(state, left, right))
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_COMPARISON,
+					part.span);
+			else if (!left.isNone() && !right.isNone())
+			{
+				// Two numbers compare when one converts to the other; `int` and `uint` do not.
+				bool noCommonType = false;
+				semanticBinaryPairType(state.types, state.target, operation, left, leftFold, right,
+					rightFold, out noCommonType);
+				if (noCommonType)
+					reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NO_COMMON_TYPE, part.span);
+			}
+			else if (operation != SemanticExecutableOperator.EQUAL
+				&& operation != SemanticExecutableOperator.NOT_EQUAL
+				&& (bodyTypeIsNewtype(state, left) || bodyTypeIsNewtype(state, right)))
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_NEWTYPE_OPERATION,
+					part.span);
+			left = boolType;
+		}
+		else
+		{
+			if (operation == SemanticExecutableOperator.ADD
+				&& (bodyTypeIsText(state, left) || bodyTypeIsText(state, right)))
+			{
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.TEXT_COMPOSITION,
+					part.span);
+				left = (SemanticTypeId)0;
+			}
+			else if (representedOperand)
+			{
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CARRIER_OPERATION,
+					part.span);
+				left = (SemanticTypeId)0;
+			}
+			else if (leftBool || rightBool)
+			{
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_OPERATOR_OPERAND,
+					part.span);
+				left = (SemanticTypeId)0;
+			}
+			else if (bodyTypeIsNewtype(state, left) || bodyTypeIsNewtype(state, right))
+			{
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_NEWTYPE_OPERATION,
+					part.span);
+				left = (SemanticTypeId)0;
+			}
+			else if (left.isNone())
+				left = right;
+			else if (!right.isNone())
+			{
+				bool noCommonType = false;
+				left = semanticBinaryPairType(state.types, state.target, operation, left, leftFold,
+					right, rightFold, out noCommonType);
+				if (noCommonType)
+				{
+					reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NO_COMMON_TYPE, part.span);
+					left = (SemanticTypeId)0;
+				}
+			}
+		}
+		leftIdentity = (SemanticTypeId)0;
+		leftFold = semanticFoldCombine(state.tree, part, operation, leftFold, rightFold);
+	}
+	if (identityResult != null)
+		*identityResult = leftIdentity;
+	if (foldResult != null)
+		*foldResult = leftFold;
+	return left;
+}
+
+/// Reports whether [type] is `string` or a counted view of `char`, text that `+` does not compose.
+bool bodyTypeIsText(SemanticBodyBindState* state, SemanticTypeId type) =>
+	semanticInterpolationIsString(state.types, type)
+	|| semanticInterpolationIsCountedText(state.types, type);
+
+/// Reports whether [type] is a type parameter represented by an integer (`T: int`, `T: nint`),
+/// whichever declaration it belongs to.
+internal bool bodyTypeIsRepresentedGeneric(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	if (type.isNone())
+		return false;
+	SemanticTypeDescriptor* descriptor = state.types.typeRef(semanticUnqualifiedType(state.types, type));
+	if (descriptor.getKind() != SemanticTypeKind.GENERIC_PARAMETER)
+		return false;
+	SemanticGenericConstraint constraint = (SemanticGenericConstraint)descriptor.componentStart;
+	return constraint == SemanticGenericConstraint.INTEGER
+		|| constraint == SemanticGenericConstraint.NATURAL;
+}
+
+/// Reports whether [type] is a represented type parameter that the body itself is generic over.
+bool bodyTypeIsRepresentedParameter(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	if (!bodyTypeIsRepresentedGeneric(state, type))
+		return false;
+	SemanticTypeDescriptor* descriptor = state.types.typeRef(semanticUnqualifiedType(state.types, type));
+	// Only a parameter the body itself is generic over is open here; the unsubstituted parameter
+	// of a callee whose call did not resolve is not.
+	SemanticTypeId parameter = semanticUnqualifiedType(state.types, type);
+	for (uint ordinal = 0; ordinal < state.signature.getGenericParameterCount(); ordinal++)
+		if (state.signatures.getGenericParameter(state.signature.id, ordinal).getType() == parameter)
+			return true;
+	SemanticTypeId ownerType = state.types.findBySymbol(state.signature.owner);
+	return !ownerType.isNone() && descriptor.relatedType == ownerType;
+}
+
+/// Returns the carrier whose bits an operand holds as a whole: its represented type parameter, or
+/// the integer carrier its storage is, or none.
+SemanticTypeId bodyCarrierIdentity(SemanticBodyBindState* state,
+	SemanticBoundExpressionDescriptor bound)
+{
+	if (bodyTypeIsRepresentedParameter(state, bound.type))
+		return semanticUnqualifiedType(state.types, bound.type);
+	if (!bound.storageType.isNone()
+		&& state.types.typeKind(semanticUnqualifiedType(state.types, bound.storageType))
+			== SemanticTypeKind.CARRIER)
+		return semanticUnqualifiedType(state.types, bound.storageType);
+	return (SemanticTypeId)0;
+}
+
+/// Reports whether computing on [bound] in place is undefined: a represented type parameter has no
+/// arithmetic, and a carrier of floating or pointer bits holds no integer to compute on.
+bool bodyCarrierRejectsCompute(SemanticBodyBindState* state,
+	SemanticBoundExpressionDescriptor bound)
+{
+	return bodyTypeIsRepresentedParameter(state, bound.type)
+		|| semanticCarrierHoldsBits(state.types, bodyCarrierIdentity(state, bound), state.target);
+}
+
+/// Reports whether [assignment] is a compound assignment such as `+=` rather than a plain `=`.
+internal bool bodyAssignmentIsCompound(SemanticBodyBindState* state, SyntaxNodeDescriptor assignment)
+{
+	switch (expressionNodeOperator(state.tree, assignment))
+	{
+		case ADD_ASSIGN:
+		case SUBTRACT_ASSIGN:
+		case MULTIPLY_ASSIGN:
+		case DIVIDE_ASSIGN:
+		case REMAINDER_ASSIGN:
+		case AND_ASSIGN:
+		case OR_ASSIGN:
+		case XOR_ASSIGN:
+		case SHIFT_LEFT_ASSIGN:
+		case SHIFT_RIGHT_ASSIGN:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/// Reports whether [type] is a newtype, ignoring qualifiers and aliases.
+bool bodyTypeIsNewtype(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	if (type.isNone())
+		return false;
+	SemanticTypeCreateResult canonical = state.types.canonicalType(type, state.target);
+	if (!canonical.succeeded())
+		return false;
+	SemanticTypeDescriptor* descriptor = state.types.typeRef(canonical.type);
+	if (descriptor.getKind() == SemanticTypeKind.QUALIFIED)
+		descriptor = state.types.typeRef(descriptor.relatedType);
+	return descriptor.getKind() == SemanticTypeKind.NEWTYPE;
+}
+
+/// Reports whether a comparison joins [left] and [right] where at least one is an enum or a
+/// newtype and the two are not the same type. Distinct enums and newtypes stay distinct even
+/// when they share a representation with each other or with an integer.
+bool bodyNominalComparisonMismatch(
+	SemanticBodyBindState* state,
+	SemanticTypeId left,
+	SemanticTypeId right)
+{
+	if (left.isNone() || right.isNone())
+		return false;
+	SemanticTypeCreateResult canonicalLeft = state.types.canonicalType(left, state.target);
+	SemanticTypeCreateResult canonicalRight = state.types.canonicalType(right, state.target);
+	if (!canonicalLeft.succeeded() || !canonicalRight.succeeded())
+		return false;
+	SemanticTypeId leftId = canonicalLeft.type;
+	SemanticTypeId rightId = canonicalRight.type;
+	SemanticTypeDescriptor* leftType = state.types.typeRef(leftId);
+	SemanticTypeDescriptor* rightType = state.types.typeRef(rightId);
+	if (leftType.getKind() == SemanticTypeKind.QUALIFIED)
+	{
+		leftId = leftType.relatedType;
+		leftType = state.types.typeRef(leftId);
+	}
+	if (rightType.getKind() == SemanticTypeKind.QUALIFIED)
+	{
+		rightId = rightType.relatedType;
+		rightType = state.types.typeRef(rightId);
+	}
+	bool nominal = leftType.getKind() == SemanticTypeKind.ENUM
+		|| leftType.getKind() == SemanticTypeKind.NEWTYPE
+		|| rightType.getKind() == SemanticTypeKind.ENUM
+		|| rightType.getKind() == SemanticTypeKind.NEWTYPE;
+	return nominal && leftId != rightId;
+}
+
+/// Checks the operand of a prefix `!`, `-`, `+` or `~`: `!` takes only a `bool` and the others
+/// take only numbers.
+internal void validateSemanticUnaryOperand(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor unary)
+{
+	bool logicalNot = expressionHasUnaryPrefix(state.tree, unary, SyntaxOperator.LOGICAL_NOT);
+	if (!logicalNot && !expressionHasUnaryPrefix(state.tree, unary, SyntaxOperator.SUBTRACT)
+		&& !expressionHasUnaryPrefix(state.tree, unary, SyntaxOperator.ADD)
+		&& !expressionHasUnaryPrefix(state.tree, unary, SyntaxOperator.BITWISE_NOT))
+		return;
+	SyntaxNodeDescriptor operand = expressionLastChildExpression(state.tree, unary);
+	if (operand.id == (SyntaxId)0)
+		return;
+	if (!logicalNot)
+		semanticFoldBodyExpression(state, unary, true);
+	SemanticTypeId type = describeSemanticExpression(state.types, state.signatures,
+		state.symbols, state.tree, operand, state.locals.range(0, state.locals.count),
+		state.signature, state.target, state.constants).type;
+	if (type.isNone())
+		return;
+	if (!logicalNot && bodyTypeIsRepresentedParameter(state, type))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CARRIER_OPERATION,
+			operand.span);
+	else if (logicalNot && !bodyTypeIsBool(state.types, type))
+		reportBodyConversion(state, operand.span, type,
+			state.types.getPrimitive(SemanticPrimitiveKind.BOOL));
+	else if (!logicalNot && bodyTypeIsBool(state.types, type))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_OPERATOR_OPERAND,
+			operand.span);
+	else if (!logicalNot && bodyTypeIsNewtype(state, type))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_NEWTYPE_OPERATION,
+			operand.span);
+}
+
+/// Returns the span of the `$"..."` literal inside [node], without a leading `new` or `stackalloc`.
+internal TextSpan bodyInterpolationLiteralSpan(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	LexedDocument* lexical = tree.getLexedDocumentAt(node.span.start);
+	for (uint index = bodyTokenIndexAtOrAfter(lexical, node.span.start); index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		if (token.kind == SyntaxTokenKind.INTERPOLATED_STRING_LITERAL)
+			return token.span;
+	}
+	return node.span;
+}
+
+/// Returns the span a diagnostic about [hole] points at: the last postfix part of a chained
+/// expression such as a call, or the whole expression.
+TextSpan bodyInterpolationHoleSpan(SyntaxTree* tree, SyntaxNodeDescriptor hole)
+{
+	TextSpan result = hole.span;
+	if (hole.kind != SyntaxNodeKind.POSTFIX_EXPRESSION)
+		return result;
+	for (uint childIndex = 0; childIndex < hole.childCount; childIndex++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(hole.id, childIndex, out child) && child.kind == SyntaxChildKind.NODE
+			&& (child.node.kind == SyntaxNodeKind.CALL_POSTFIX
+				|| child.node.kind == SyntaxNodeKind.MEMBER_POSTFIX
+				|| child.node.kind == SyntaxNodeKind.INDEX_POSTFIX))
+			result = child.node.span;
+	}
+	return result;
+}
+
+/// Checks each hole of an interpolated string: text and characters embed directly, a prepared
+/// call formats itself, and any other value needs exactly one eligible bare `toString` formatter.
+internal void validateSemanticInterpolation(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor interpolation)
+{
+	for (uint childIndex = 0; childIndex < interpolation.childCount; childIndex++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(interpolation.id, childIndex, out child)
+			|| child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION_SEGMENT)
+			continue;
+		SyntaxNodeDescriptor hole = semanticExecutableFirstExpression(state.tree, child.node);
+		if (hole.id == (SyntaxId)0)
+			continue;
+		SemanticBoundExpressionDescriptor bound = describeSemanticExpression(state.types,
+			state.signatures, state.symbols, state.tree, hole, state.locals.range(0, state.locals.count),
+			state.signature, state.target, state.constants);
+		if (bound.type.isNone() || bodyIsTransformedPrepCall(state, hole)
+			|| semanticInterpolationIsCharacter(state.types, bound.type)
+			|| semanticInterpolationIsCountedText(state.types, bound.type)
+			|| semanticInterpolationIsString(state.types, bound.type))
+			continue;
+		uint formatters = semanticInterpolationCountFormatters(state.types, state.signatures,
+			state.symbols, state.signature.document, state.target, state.signature.owner,
+			bound.type);
+		if (formatters == 0)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INTERPOLATION_FORMAT,
+				bodyInterpolationHoleSpan(state.tree, hole));
+		else if (formatters > 1)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INTERPOLATION_AMBIGUOUS_FORMAT,
+				hole.span);
+	}
+}
+
+/// Reports whether [node] is a call that omits its prep argument, so it is a transformed call.
+internal bool bodyIsTransformedPrepCall(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node)
+{
+	if (node.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0)
+		return false;
+	SemanticSignatureId selected = describeSemanticExpression(state.types, state.signatures,
+		state.symbols, state.tree, node, state.locals.range(0, state.locals.count), state.signature,
+		state.target, state.constants).getSelectedSignature();
+	return !selected.isNone() && !expressionOmittedPrepResultType(state.signatures, state.tree,
+		node, state.signatures.signatureRef(selected)).isNone();
+}
+
+/// Validates that `(new)` directly wraps a transformed prep call, so the owning array
+/// reference is not lost to an appended member, index, slice or method.
+internal void validateSemanticNewPrepared(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor unary)
+{
+	SyntaxNodeDescriptor prefix = bodyDirectNode(state.tree, unary,
+		SyntaxNodeKind.UNARY_PREFIX, 0);
+	if (prefix.id == (SyntaxId)0 || !state.tree.nodeContainsWord(prefix.id, SyntaxWord.NEW))
+		return;
+	SyntaxNodeDescriptor operand = bodyLastDirectExpression(state.tree, unary);
+	if (operand.id == (SyntaxId)0 || bodyIsTransformedPrepCall(state, operand))
+		return;
+	SyntaxNodeDescriptor appended = operand;
+	SyntaxNodeDescriptor inner = operand.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+		? bodyFirstDirectNode(state.tree, operand) : default;
+	while (inner.id != (SyntaxId)0 && inner.kind == SyntaxNodeKind.POSTFIX_EXPRESSION)
+	{
+		if (bodyIsTransformedPrepCall(state, inner))
+		{
+			SyntaxNodeDescriptor member = bodyDirectNode(state.tree, appended,
+				SyntaxNodeKind.MEMBER_POSTFIX, 0);
+			SyntaxNodeDescriptor part = member.id != (SyntaxId)0 ? member
+				: bodyDirectNode(state.tree, appended, SyntaxNodeKind.INDEX_POSTFIX, 0);
+			if (part.id == (SyntaxId)0)
+				part = bodyDirectNode(state.tree, appended, SyntaxNodeKind.CALL_POSTFIX, 0);
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NEW_PREP_CHAIN,
+				part.id == (SyntaxId)0 ? appended.span
+				: member.id != (SyntaxId)0 ? bodyLastIdentifierSpan(state.tree, member)
+				: part.span);
+			return;
+		}
+		appended = inner;
+		inner = bodyFirstDirectNode(state.tree, inner);
+	}
+	SyntaxNodeDescriptor call = operand.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+		? bodyDirectNode(state.tree, operand, SyntaxNodeKind.CALL_POSTFIX, 0) : default;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NEW_PREP_OPERAND,
+		call.id != (SyntaxId)0 ? call.span : operand.span);
+}
+
+internal void validateSemanticUpdate(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor update)
+{
+	SyntaxNodeDescriptor operand = update.kind == SyntaxNodeKind.UNARY_EXPRESSION
+		? bodyLastDirectExpression(state.tree, update)
+		: bodyFirstDirectNode(state.tree, update);
+	validateSemanticLambdaWrite(state, operand);
+	SemanticBoundExpressionDescriptor bound = operand.id == (SyntaxId)0
+		? default : describeSemanticExpression(
+			state.types, state.signatures, state.symbols, state.tree, operand,
+			state.locals.range(0, state.locals.count), state.signature, state.target, state.constants);
+	if (operand.id == (SyntaxId)0
+		|| bound.category != SemanticValueCategory.LVALUE || !bound.writable)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_LVALUE,
+			operand.id == (SyntaxId)0 ? update.span : bodyConversionReportSpan(state, operand.span));
+	else if (bodyTypeIsBool(state.types, bound.type))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_OPERATOR_OPERAND,
+			operand.span);
+	else if (bodyTypeIsNewtype(state, bound.type))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_NEWTYPE_OPERATION,
+			operand.span);
+	else if (bodyCarrierRejectsCompute(state, bound))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CARRIER_OPERATION,
+			operand.span);
+}

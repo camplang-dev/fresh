@@ -1,0 +1,456 @@
+namespace Camp;
+
+internal void bindSemanticBodyDependencies(SemanticBodyBindState* state)
+{
+	// The body is scanned once for the names it calls, so a signature whose name is not among them costs
+	// a hash probe instead of a walk of the whole syntax tree.
+	fixed uint[BODY_CALLED_NAME_SLOTS] smallCalledNames = default;
+	fixed uint[BODY_CALLED_NAME_SLOTS] smallCalledSites = default;
+	uint[] calledNames = smallCalledNames[..];
+	uint[] calledSites = smallCalledSites[..];
+	// A body with more nodes than the fixed table can name calls for gets a table sized to its nodes, so
+	// a body that calls thousands of functions still finds its dependencies by hash probe.
+	uint nodesFirst = 0;
+	uint nodesEnd = 0;
+	state.tree.nodeIndexWindow(state.body.span, out nodesFirst, out nodesEnd);
+	uint[] largeCalledNames = default;
+	finally { state.analysis.releaseWordStorage((escaped)largeCalledNames); }
+	if (nodesEnd - nodesFirst > BODY_CALLED_NAME_SLOTS / 4)
+	{
+		// One allocation holds the hash table and, after it, the call site each entry came from.
+		uint slots = (nodesEnd - nodesFirst) * 2 + 16;
+		largeCalledNames = state.analysis.createWordStorage(slots * 2);
+		if (largeCalledNames.elements != null)
+		{
+			for (uint clear = 0; clear < largeCalledNames.length; clear++)
+				largeCalledNames[clear] = 0;
+			calledNames = largeCalledNames[0..slots];
+			calledSites = largeCalledNames[slots..slots * 2];
+		}
+	}
+	bool calledNamesComplete = bodyCollectCalledNames(state.tree, state.body, calledNames, calledSites);
+	bool hasConstruction = bodyHasNodeKind(state.tree, state.body, SyntaxNodeKind.CONSTRUCTION_EXPRESSION);
+	bool hasMember = bodyHasNodeKind(state.tree, state.body, SyntaxNodeKind.MEMBER_POSTFIX);
+	// The dependencies found are listed on the work list, which the request binds after this body.
+	uint frameBase = state.dependencies.words.count;
+	uint listed = 0;
+	bool headed = false;
+	within (state.analysis.ownerAllocator)
+		headed = state.dependencies.words.reserve(8)
+			&& state.dependencies.words.append(state.recordIndex)
+			&& state.dependencies.words.append((uint)state.signature.id)
+			&& state.dependencies.words.append(frameBase + 4)
+			&& state.dependencies.words.append(0);
+	if (!headed)
+	{
+		state.dependencies.words.count = frameBase;
+		state.resourceFailed = true;
+		return;
+	}
+	// With a complete table of called names, only the signatures that share a called name, and the
+	// constructors and accessors the body may use, can be dependencies; they are listed in index order.
+	uint[] candidates = default;
+	finally { state.analysis.releaseWordStorage((escaped)candidates); }
+	uint candidateCount = 0;
+	bool indexed = calledNamesComplete && state.signatures.hasSourceNameIndex();
+	if (indexed)
+	{
+		for (uint pass = 0; pass < 2 && indexed; pass++)
+		{
+			uint filled = 0;
+			for (uint slot = 0; slot < calledNames.length; slot++)
+			{
+				if (calledNames[slot] == 0)
+					continue;
+				for (uint entry = state.signatures.sourceChainFirst(calledNames[slot]); entry != 0;
+					entry = state.signatures.sourceChainNext(entry))
+					if (state.signatures.sourceNameHashAt(entry - 1) == calledNames[slot])
+					{
+						if (pass == 1)
+							candidates[filled] = entry - 1;
+						filled++;
+					}
+			}
+			if (hasConstruction)
+				for (uint ordinal = 0; ordinal < state.signatures.getConstructorCount(); ordinal++)
+				{
+					if (pass == 1)
+						candidates[filled] = state.signatures.getConstructorIndex(ordinal);
+					filled++;
+				}
+			if (hasMember)
+				for (uint ordinal = 0; ordinal < state.signatures.getPropertyAccessorCount(); ordinal++)
+				{
+					if (pass == 1)
+						candidates[filled] = state.signatures.getPropertyAccessorIndex(ordinal);
+					filled++;
+				}
+			if (pass == 0)
+			{
+				candidates = state.analysis.createWordStorage(filled == 0 ? 1 : filled);
+				if (candidates.elements == null)
+					indexed = false;
+			}
+			else
+				candidateCount = bodySortUnique(candidates, filled);
+		}
+	}
+	uint scanCount = indexed ? candidateCount : state.signatures.getSignatureCount();
+	for (uint position = 0; position < scanCount; position++)
+	{
+		uint signatureIndex = indexed ? candidates[position] : position;
+		// Most signatures are rejected from their name and kind alone, without copying the descriptor.
+		if (state.signatures.idAt(signatureIndex) == state.signature.id
+			|| state.signatures.sourceNameLengthAt(signatureIndex) == 0)
+			continue;
+		bool mayCall = !calledNamesComplete
+			|| bodyCalledHashListed(calledNames, state.signatures.sourceNameHashAt(signatureIndex));
+		if (!mayCall
+			&& !(hasConstruction && state.signatures.isConstructorAt(signatureIndex))
+			&& !(hasMember && state.signatures.isPropertyAccessorAt(signatureIndex)))
+			continue;
+		SemanticSignatureDescriptor* candidate = state.signatures.signatureRefAt(signatureIndex);
+		// The `next`, `destroy` and `op_iter` of a generator run only from its state, whatever a call
+		// in this body is named, and their bodies bind under the generator's roles.
+		if (((uint)candidate.flags & (uint)SemanticCallableFlags.GENERATED) != 0
+			&& !semanticExecutableGeneratorOf(state.signatures, state.symbols, state.inputs,
+				candidate).isNone())
+			continue;
+		// A complete table also confirms the call exactly, from the call site that listed the hash, so
+		// the body is not walked again for each signature it does call.
+		if (calledNamesComplete && mayCall)
+		{
+			mayCall = bodyCalledNameExact(state.tree, calledNames, calledSites,
+				state.signatures.sourceNameHashAt(signatureIndex), candidate.getSourceName());
+			if (!mayCall
+				&& !(hasConstruction && candidate.kind == SemanticCallableKind.CONSTRUCTOR)
+				&& !(hasMember && candidate.propertyKind != SemanticPropertyKind.NONE))
+				continue;
+		}
+		if (!bodyReferencesSignature(state, candidate, mayCall, hasConstruction, hasMember, calledNamesComplete))
+			continue;
+		if (state.analysis.hasBody(candidate.id))
+			continue;
+		SyntaxTree* dependencyTree = bodySourceTree(state.inputs, candidate.document);
+		bool declaredWithoutBody = ((uint)candidate.flags & ((uint)SemanticCallableFlags.EXTERN
+			| (uint)SemanticCallableFlags.ABSTRACT)) != 0;
+		if (findSemanticBodyNode(dependencyTree, candidate.span,
+			candidate.getSourceName(), declaredWithoutBody).id == (SyntaxId)0)
+			continue;
+		if (!state.analysis.hasBody(candidate.id))
+		{
+			bool listedOne = false;
+			within (state.analysis.ownerAllocator) listedOne = state.dependencies.words.append((uint)candidate.id);
+			if (!listedOne)
+			{
+				state.dependencies.words.count = frameBase;
+				state.resourceFailed = true;
+				return;
+			}
+			listed++;
+		}
+	}
+	if (listed == 0)
+	{
+		state.dependencies.words.count = frameBase;
+		return;
+	}
+	if (state.dependencies.depth + 1 >= SEMANTIC_MAX_CALL_CHAIN)
+	{
+		// The chain of calls is as long as the compiler analyses; the callees are not bound.
+		state.dependencies.words.count = frameBase;
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CALL_CHAIN_LIMIT, state.body.span);
+		return;
+	}
+	state.dependencies.depth++;
+	bool framed = false;
+	*state.dependencies.words.at(frameBase + 3) = state.dependencies.words.count;
+	within (state.analysis.ownerAllocator) framed = state.dependencies.words.append(frameBase);
+	if (!framed)
+	{
+		state.dependencies.words.count = frameBase;
+		state.dependencies.depth--;
+		state.resourceFailed = true;
+	}
+}
+
+/// Defines the size of the table of called-name hashes kept for one body.
+inline uint BODY_CALLED_NAME_SLOTS = 1024;
+
+uint bodyNameHash(const char[] name)
+{
+	uint hash = 2166136261;
+	for (nuint index = 0; index < name.length; index++)
+		hash = (hash ^ (uint)name[index]) * 16777619;
+	return hash | 1;
+}
+
+/// Records the hash of the name of every call in [body] into [table], an open-addressing set where zero
+/// is an empty slot. Returns false when the table filled up, so the caller must check names exactly.
+bool bodyCollectCalledNames(SyntaxTree* tree, SyntaxNodeDescriptor body, uint[] table, uint[] sites)
+{
+	uint count = 0;
+	uint windowFirst = 0;
+	uint windowEnd = 0;
+	tree.nodeIndexWindow(body.span, out windowFirst, out windowEnd);
+	for (uint index = windowFirst; index < windowEnd; index++)
+	{
+		if (tree.getNodeKindAt(index) != SyntaxNodeKind.POSTFIX_EXPRESSION)
+			continue;
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(index, out node)
+			|| !bodySpanContains(body.span, node.span)
+			|| bodyDescendantNode(tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0)
+			continue;
+		SyntaxNodeDescriptor first = bodyFirstDirectNode(tree, node);
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] called = default;
+		uint length = bodyLastIdentifier(tree, first, called);
+		if (length == 0)
+			continue;
+		uint hash = bodyNameHash(called[..length]);
+		uint slot = hash % (uint)table.length;
+		bool present = false;
+		for (uint probe = 0; probe < table.length && table[slot] != 0; probe++)
+		{
+			// Two different names can share a hash, so an entry only repeats a name when its site agrees.
+			if (table[slot] == hash && bodyCallSiteNameEquals(tree, sites[slot] - 1, called[..length]))
+			{
+				present = true;
+				break;
+			}
+			slot = (slot + 1) % (uint)table.length;
+		}
+		if (present)
+			continue;
+		if (count + 1 >= table.length / 2)
+			return false;
+		table[slot] = hash;
+		sites[slot] = index + 1;
+		count++;
+	}
+	return true;
+}
+
+/// Reports whether the call whose postfix expression is the node at [index] names [name].
+bool bodyCallSiteNameEquals(SyntaxTree* tree, uint index, const char[] name)
+{
+	SyntaxNodeDescriptor node = default;
+	if (!tree.getNode(index, out node))
+		return false;
+	SyntaxNodeDescriptor first = bodyFirstDirectNode(tree, node);
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] called = default;
+	uint length = bodyLastIdentifier(tree, first, called);
+	return bodyTextEquals(called[..length], name);
+}
+
+/// Reports whether some call in the body whose names [bodyCollectCalledNames] listed in [table] and
+/// [sites] names exactly [name], whose hash is [hash].
+bool bodyCalledNameExact(SyntaxTree* tree, const uint[] table, const uint[] sites, uint hash, const char[] name)
+{
+	uint slot = hash % (uint)table.length;
+	for (uint probe = 0; probe < table.length && table[slot] != 0; probe++)
+	{
+		if (table[slot] == hash && bodyCallSiteNameEquals(tree, sites[slot] - 1, name))
+			return true;
+		slot = (slot + 1) % (uint)table.length;
+	}
+	return false;
+}
+
+/// Reports whether the hash of [name] is in [table]; a hit still needs the exact comparison.
+bool bodyCalledNameListed(const uint[] table, const char[] name) =>
+	bodyCalledHashListed(table, bodyNameHash(name));
+
+/// Reports whether [hash], as [bodyNameHash] computes it, is in [table].
+bool bodyCalledHashListed(const uint[] table, uint hash)
+{
+	uint slot = hash % (uint)table.length;
+	for (uint probe = 0; probe < table.length && table[slot] != 0; probe++)
+	{
+		if (table[slot] == hash)
+			return true;
+		slot = (slot + 1) % (uint)table.length;
+	}
+	return false;
+}
+
+bool bodyHasNodeKind(SyntaxTree* tree, SyntaxNodeDescriptor body, SyntaxNodeKind kind)
+{
+	uint windowFirst = 0;
+	uint windowEnd = 0;
+	tree.nodeIndexWindow(body.span, out windowFirst, out windowEnd);
+	for (uint index = windowFirst; index < windowEnd; index++)
+	{
+		if (tree.getNodeKindAt(index) != kind)
+			continue;
+		SyntaxNodeDescriptor node = default;
+		if (tree.getNode(index, out node) && bodySpanContains(body.span, node.span))
+			return true;
+	}
+	return false;
+}
+
+bool bodyReferencesSignature(
+	SemanticBodyBindState* state,
+	SemanticSignatureDescriptor* candidate,
+	bool mayCall,
+	bool hasConstruction,
+	bool hasMember,
+	bool callConfirmed)
+{
+	if (mayCall && (callConfirmed || bodyContainsCall(state.tree, state.body, candidate.getSourceName())))
+		return true;
+	if (candidate.kind == SemanticCallableKind.CONSTRUCTOR
+		&& hasConstruction && bodyContainsConstruction(state, candidate.owner))
+		return true;
+	return candidate.propertyKind != SemanticPropertyKind.NONE
+		&& hasMember && bodyContainsPropertyAccess(state, candidate);
+}
+
+bool bodyContainsConstruction(
+	SemanticBodyBindState* state,
+	SymbolId owner)
+{
+	uint window5760First = 0;
+	uint window5760End = 0;
+	state.tree.nodeIndexWindow(state.body.span, out window5760First, out window5760End);
+	for (uint index = window5760First; index < window5760End; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node)
+			|| node.kind != SyntaxNodeKind.CONSTRUCTION_EXPRESSION
+			|| !bodySpanContains(state.body.span, node.span))
+			continue;
+		SyntaxNodeDescriptor typeNode = bodyFirstTypeDescendant(state.tree, node);
+		SemanticTypeCreateResult type = semanticBindTypeNode(state.types, state.symbols,
+			state.tree, typeNode, state.signature.symbol, state.signature.document,
+			state.target, 0);
+		if (type.succeeded() && state.types.typeRef(type.type).symbol == owner)
+			return true;
+	}
+	return false;
+}
+
+bool bodyContainsPropertyAccess(
+	SemanticBodyBindState* state,
+	SemanticSignatureDescriptor* candidate)
+{
+	uint window5781First = 0;
+	uint window5781End = 0;
+	state.tree.nodeIndexWindow(state.body.span, out window5781First, out window5781End);
+	for (uint index = window5781First; index < window5781End; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node)
+			|| node.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+			|| !bodySpanContains(state.body.span, node.span))
+			continue;
+		SyntaxNodeDescriptor member = bodyDirectNode(
+			state.tree, node, SyntaxNodeKind.MEMBER_POSTFIX, 0);
+		if (member.id == (SyntaxId)0)
+			continue;
+		SyntaxNodeDescriptor primary = bodyFirstDirectNode(state.tree, node);
+		SemanticBoundExpressionDescriptor receiver = describeSemanticExpression(
+			state.types, state.signatures, state.symbols, state.tree, primary,
+			state.locals.range(0, state.locals.count), state.signature, state.target, state.constants);
+		SemanticTypeDescriptor* receiverType = state.types.typeRef(
+			semanticPointerReceiver(state.types, receiver.type));
+		if (receiverType.kind == SemanticTypeKind.POINTER)
+			receiverType = state.types.typeRef(receiverType.relatedType);
+		if (receiverType.symbol != candidate.owner)
+			continue;
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] propertyName = default;
+		uint propertyLength = member.id == (SyntaxId)0 ? 0
+			: bodyLastIdentifier(state.tree, member, propertyName);
+		if (!semanticPropertyNameMatches(candidate, propertyName[..propertyLength]))
+			continue;
+		bool write = bodyPostfixIsWriteTarget(state.tree, node);
+		if (semanticPropertyDirectionMatches(candidate.propertyKind, write))
+			return true;
+	}
+	return false;
+}
+
+bool bodyPostfixIsWriteTarget(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor postfix)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(postfix.id);
+	while (parent.id != (SyntaxId)0 && bodyIsExpressionKind(parent.kind))
+	{
+		if (parent.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
+		{
+			SyntaxNodeDescriptor left = bodyFirstDirectNode(tree, parent);
+			return left.id == postfix.id || bodySpanContains(left.span, postfix.span);
+		}
+		parent = tree.getParent(parent.id);
+	}
+	return false;
+}
+
+bool bodyContainsCall(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor body,
+	const char[] name)
+{
+	uint windowFirst = 0;
+	uint windowEnd = 0;
+	tree.nodeIndexWindow(body.span, out windowFirst, out windowEnd);
+	for (uint index = windowFirst; index < windowEnd; index++)
+	{
+		if (tree.getNodeKindAt(index) != SyntaxNodeKind.POSTFIX_EXPRESSION)
+			continue;
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(index, out node)
+			|| !bodySpanContains(body.span, node.span)
+			|| bodyDescendantNode(tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id
+				== (SyntaxId)0)
+			continue;
+		SyntaxNodeDescriptor first = bodyFirstDirectNode(tree, node);
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] called = default;
+		uint length = bodyLastIdentifier(tree, first, called);
+		if (bodyTextEquals(called[..length], name))
+			return true;
+	}
+	return false;
+}
+
+/// Reports whether a call supplies a `vtableof(T: I)` witness for a concrete class or struct
+/// argument that does not implement `I`.
+bool bodyCallWitnessNotImplemented(
+	SemanticBodyBindState* state,
+	SemanticBoundExpressionDescriptor expression)
+{
+	if (expression.selectedSignature.isNone() || expression.genericTypeArgumentCount == 0)
+		return false;
+	SemanticSignatureDescriptor* selected = state.signatures.signatureRef(
+		expression.selectedSignature);
+	for (uint ordinal = 0; ordinal < selected.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(
+			selected.getId(), ordinal);
+		if (parameter.getKind() != SemanticParameterKind.VTABLEOF)
+			continue;
+		for (uint genericIndex = 0; genericIndex < selected.getGenericParameterCount()
+			&& genericIndex < expression.genericTypeArgumentCount; genericIndex++)
+		{
+			SemanticCallableGenericParameter generic = state.signatures.getGenericParameter(
+				selected.getId(), genericIndex);
+			if (generic.getType() != parameter.getType())
+				continue;
+			SemanticTypeId argument = expression.genericTypeArguments[genericIndex];
+			SemanticTypeKind kind = state.types.typeKind(argument);
+			// A constructed interface names its arguments through the call's own.
+			SemanticTypeId requested = semanticSubstituteParameterType(state.signatures,
+				state.types, selected, parameter.getCapabilityType(),
+				expression.genericTypeArguments[..expression.genericTypeArgumentCount],
+				state.target);
+			if ((kind == SemanticTypeKind.CLASS || kind == SemanticTypeKind.STRUCT
+				|| kind == SemanticTypeKind.GENERIC_INSTANCE)
+				&& !requested.isNone()
+				&& !state.types.implementsInterface(argument, requested))
+				return true;
+		}
+	}
+	return false;
+}

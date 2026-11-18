@@ -1,0 +1,657 @@
+namespace Camp;
+
+/// Checks that [initializer], written where a value of type [destination] is required, can
+/// supply one. A struct brace initializer is checked field by field instead.
+/// [declaration] is the declaration being initialized, when there is one.
+internal void validateSemanticInitializerValue(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor initializer,
+	SemanticTypeId destination,
+	SyntaxNodeDescriptor declaration = default,
+	bool callArgument = false,
+	bool constofExempt = false)
+{
+	if (validateSemanticValueEntry(state, &initializer, &destination, declaration, callArgument,
+		&constofExempt))
+		return;
+	if (validateSemanticConditionalArms(state, initializer, destination, callArgument,
+		constofExempt))
+		return;
+	validateSemanticInitializerBody(state, initializer, destination, declaration, callArgument);
+}
+
+/// Prepares the initializer and its destination for the checks of validateSemanticInitializerValue:
+/// strips what does not matter to them and settles the checks that need nothing more. Returns
+/// whether the value is already settled.
+bool validateSemanticValueEntry(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor* initializerRef,
+	SemanticTypeId* destinationRef,
+	SyntaxNodeDescriptor declaration,
+	bool callArgument,
+	bool* constofExemptRef)
+{
+	SyntaxNodeDescriptor initializer = *initializerRef;
+	SemanticTypeId destination = *destinationRef;
+	bool constofExempt = *constofExemptRef;
+	if (destination.isNone())
+		return true;
+	// An `auto` local takes the type of its initializer, so there is no declared slot to follow.
+	constofExempt = constofExempt || bodyDeclaresAuto(state, declaration);
+	if (!callArgument && !constofExempt
+		&& validateSemanticConstofStore(state, initializer, destination))
+		return true;
+	// Literal fitting and aggregate checks apply to the type an alias selects.
+	SemanticTypeCreateResult canonicalDestination = state.types.canonicalType(destination,
+		state.target);
+	if (canonicalDestination.succeeded())
+		destination = canonicalDestination.type;
+	// A value stored in `C<V>` is checked as a `V`: literals fit, and enum members resolve, through it.
+	destination = semanticStripTopLevelCarrier(state.types, destination, state.target);
+	// The marker and a malformed list are checked on their own, once, wherever they are written.
+	if (initializer.kind == SyntaxNodeKind.INITIALIZER_LIST
+		&& (braceListIsMarker(state.tree, initializer) || braceListIsMalformed(state.tree, initializer)))
+		return true;
+	// A `void[]` has no element size to place positional elements by; `{ elements, length }` still names a view.
+	if (initializer.kind == SyntaxNodeKind.INITIALIZER_LIST
+		&& semanticIsOpaqueArray(state.types, destination)
+		&& braceListIsPositional(state.tree, initializer)
+		&& semanticAggregateItemCount(state.tree, initializer) > 0)
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.OPAQUE_ARRAY_INITIALIZER,
+			initializer.span);
+		return true;
+	}
+	// Parentheses around a conditional leave its arms converting to the target on their own.
+	while (initializer.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION
+		&& expressionFirstChildExpression(state.tree, initializer).kind
+			== SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+		initializer = expressionFirstChildExpression(state.tree, initializer);
+	*initializerRef = initializer;
+	*destinationRef = destination;
+	*constofExemptRef = constofExempt;
+	return false;
+}
+
+/// Checks an initializer against its destination once validateSemanticValueEntry has prepared both
+/// and the initializer is not a conditional.
+void validateSemanticInitializerBody(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor initializer,
+	SemanticTypeId destination,
+	SyntaxNodeDescriptor declaration,
+	bool callArgument)
+{
+	if (braceListIsPositional(state.tree, initializer))
+		bodyMarkTargetedArray(state, initializer);
+	if (bodyFixedArrayLiteralHandled(state, initializer, destination))
+		return;
+	if (bodyNumericArrayLiteralHandled(state, initializer, destination, callArgument))
+		return;
+	if (bodyAggregateArrayLiteralHandled(state, initializer, destination, callArgument))
+		return;
+	if (bodyPointerLiteralHandled(state, initializer, destination, callArgument))
+		return;
+	if (bodyPointerArrayLiteralHandled(state, initializer, destination, callArgument))
+		return;
+	if (initializer.kind == SyntaxNodeKind.INITIALIZER_LIST
+		&& !bodyListIsArrayRole(state, initializer, destination))
+	{
+		SemanticTypeDescriptor* pointer = state.types.typeRef(destination);
+		SemanticTypeDescriptor* view = state.types.typeRef(semanticUnqualifiedType(state.types,
+			destination));
+		if (view.getKind() == SemanticTypeKind.ARRAY && braceListHasNamedItem(state.tree, initializer))
+			validateSemanticViewComponents(state, initializer, view.relatedType);
+		else if (pointer.getKind() == SemanticTypeKind.POINTER
+			&& !semanticAggregateTargetType(state.types, pointer.relatedType).isNone())
+		{
+			// A call cannot write through a temporary: only a pointer to const accepts one.
+			if (callArgument && !semanticAggregatePointeeIsConst(state.types, *pointer))
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_AGGREGATE_POINTER,
+					initializer.span);
+			else
+				validateSemanticAggregate(state, initializer, pointer.relatedType);
+		}
+		else if (semanticCallablePairTarget(state.types, destination))
+			validateSemanticCallablePair(state, initializer, destination);
+		else if (semanticAggregateTargetType(state.types, destination).isNone()
+			&& state.types.interfaceDefinition(destination).isNone())
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AGGREGATE_TARGET_REQUIRED,
+				initializer.span);
+		else
+			validateSemanticAggregate(state, initializer, destination);
+		return;
+	}
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
+		state.types, state.signatures,
+		state.symbols, state.tree, initializer, state.locals.range(0, state.locals.count),
+		state.signature, state.target, state.constants);
+	SemanticTypeId source = bound.type;
+	if (initializer.kind == SyntaxNodeKind.INTERPOLATED_STRING_EXPRESSION)
+	{
+		TextSpan literalSpan = bodyInterpolationLiteralSpan(state.tree, initializer);
+		if (!semanticInterpolationTargetValid(state.types, destination))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INTERPOLATION_TARGET,
+				literalSpan);
+		else if (state.types.typeKind(destination) == SemanticTypeKind.FIXED_ARRAY
+			&& state.tree.nodeContainsWord(initializer.id, SyntaxWord.NEW))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INTERPOLATION_NEW_FIXED,
+				literalSpan);
+		return;
+	}
+	if (bodyIntegerLiteralOutOfRange(state, initializer, destination))
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INTEGER_LITERAL_OUT_OF_RANGE,
+			initializer.span);
+		return;
+	}
+	if (semanticFoldedConstantHandled(state, initializer, destination))
+		return;
+	if (!callArgument && bodyReportFixedArrayCopy(state, initializer, bound, destination))
+		return;
+	if (!callArgument && bodyReportFixedStructCopy(state, initializer, bound, destination))
+		return;
+	if (initializer.kind == SyntaxNodeKind.LITERAL_EXPRESSION
+		&& bodySemanticTypeIsNumeric(state.types, source)
+		&& bodySemanticTypeIsNumeric(state.types, destination)
+		&& !bodyCharacterLiteralFitsTarget(state, initializer, source, destination))
+	{
+		reportBodyCharacterTarget(state, initializer.span, destination);
+		return;
+	}
+	SemanticTypeDescriptor* destinationDescriptor = state.types.typeRef(destination);
+	if (initializer.kind == SyntaxNodeKind.LITERAL_EXPRESSION
+		&& !source.isNone()
+		&& state.types.typeKind(source) == SemanticTypeKind.PRIMITIVE
+		&& state.types.typeRef(source).getPrimitive() == SemanticPrimitiveKind.STRING
+		&& destinationDescriptor.getKind() == SemanticTypeKind.ARRAY
+		&& state.types.typeKind(destinationDescriptor.relatedType)
+			== SemanticTypeKind.PRIMITIVE
+		&& state.types.typeRef(destinationDescriptor.relatedType).getPrimitive()
+			== SemanticPrimitiveKind.CHAR)
+	{
+		SyntaxNodeDescriptor typeNode = declaration.id == (SyntaxId)0 ? initializer
+			: bodyFirstTypeDescendant(state.tree, declaration);
+		reportBodyRelatedDiagnostic(state,
+			SemanticBodyDiagnosticCode.MUTABLE_STRING_LITERAL_VIEW,
+			typeNode.span, default);
+		return;
+	}
+	if (bodyExtensionReferenceRequiresContext(state.signatures, bound)
+		&& !bodyExtensionReferenceCanTarget(state.types, state.signatures, bound,
+			destination))
+	{
+		reportBodyCallableReceiverMismatch(state, initializer.span, source, destination);
+		return;
+	}
+	// A `const` destination takes a literal as its unqualified type does.
+	SemanticTypeId literalDestination = semanticUnqualifiedType(state.types, destination);
+	if (initializer.kind == SyntaxNodeKind.LITERAL_EXPRESSION
+		&& bodySemanticTypeIsNumeric(state.types, source)
+		&& bodySemanticTypeIsNumeric(state.types, literalDestination)
+		&& bodyCharacterLiteralFitsTarget(state, initializer, source, literalDestination)
+		&& semanticNumericLiteralTakesTarget(state.types, state.tree, initializer, literalDestination))
+		source = destination;
+	else if (initializer.kind == SyntaxNodeKind.LITERAL_EXPRESSION
+		&& bodyStringLiteralFitsTarget(state, initializer, destination))
+		source = destination;
+	if (source.isNone() && !bodyExpressionIsNullLiteral(state.tree, initializer))
+		return;
+	// A call that found no declaration (or several) has no reliable type; its own diagnostic stands alone.
+	if (bound.callFailure != SemanticSignatureDiagnosticCode.NONE)
+		return;
+	bound.type = source;
+	if (!bodyValueCopyConverts(state, initializer, bound, destination))
+		reportBodyCopyFailure(state, semanticFoldDiagnosticSpan(state, initializer), bound,
+			destination);
+}
+
+/// Checks each arm of a conditional expression against [destination] on its own, so
+/// `int value = flag ? 1 : true;` reports the `true`. Returns whether [expression] was one.
+internal bool validateSemanticConditionalArms(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination,
+	bool callArgument = false,
+	bool constofExempt = false)
+{
+	if (expression.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+		return false;
+	// The arms of a chain of conditionals nest through the false arm, which is checked here in a loop;
+	// only the true arm, an operand level, recurses.
+	SyntaxNodeDescriptor current = expression;
+	while (true)
+	{
+		bodyMarkTargetedArray(state, current);
+		if (bodyFunctionArmsForDelegate(state, current, destination))
+			return true;
+		SyntaxNodeDescriptor first = expressionNthChildExpression(state.tree, current, 1);
+		if (first.id != (SyntaxId)0)
+			validateSemanticInitializerValue(state, first, destination, default, callArgument,
+				constofExempt);
+		SyntaxNodeDescriptor second = expressionNthChildExpression(state.tree, current, 2);
+		if (second.id == (SyntaxId)0)
+			return true;
+		if (validateSemanticValueEntry(state, &second, &destination, default, callArgument,
+			&constofExempt))
+			return true;
+		if (second.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+		{
+			validateSemanticInitializerBody(state, second, destination, default, callArgument);
+			return true;
+		}
+		current = second;
+	}
+	return true;
+}
+
+/// Reports whether [bound] names a function (not a bound method, which is a delegate).
+internal bool bodyIsFunctionReference(SemanticBodyBindState* state, SemanticBoundExpressionDescriptor bound)
+{
+	if (bound.category != SemanticValueCategory.CALLABLE || (uint)bound.referencedSymbol == 0)
+		return false;
+	SemanticTypeKind kind = state.types.typeKind(semanticUnqualifiedType(state.types,
+		bound.type));
+	return kind != SemanticTypeKind.DELEGATE && kind != SemanticTypeKind.ONCE
+		&& kind != SemanticTypeKind.ASYNC;
+}
+
+/// Reports the arms of a conditional whose two arms both name functions, written where a
+/// `delegate` is required: the conditional has the `fn` type of its arms, which carries no
+/// context to convert to a delegate. Returns whether it reported.
+bool bodyFunctionArmsForDelegate(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination)
+{
+	SemanticTypeCreateResult canonical = state.types.canonicalType(destination, state.target);
+	if (!canonical.succeeded() || state.types.typeKind(semanticUnqualifiedType(state.types,
+			canonical.type)) != SemanticTypeKind.DELEGATE)
+		return false;
+	SyntaxNodeDescriptor first = expressionNthChildExpression(state.tree, expression, 1);
+	SyntaxNodeDescriptor second = expressionNthChildExpression(state.tree, expression, 2);
+	if (first.id == (SyntaxId)0 || second.id == (SyntaxId)0)
+		return false;
+	SemanticBoundExpressionDescriptor firstBound = describeSemanticExpression(state.types,
+		state.signatures, state.symbols, state.tree, first, state.locals.range(0, state.locals.count),
+		state.signature, state.target, state.constants);
+	SemanticBoundExpressionDescriptor secondBound = describeSemanticExpression(state.types,
+		state.signatures, state.symbols, state.tree, second, state.locals.range(0, state.locals.count),
+		state.signature, state.target, state.constants);
+	if (!bodyIsFunctionReference(state, firstBound) || !bodyIsFunctionReference(state, secondBound))
+		return false;
+	reportBodyCopyFailure(state, first.span, firstBound, destination);
+	reportBodyCopyFailure(state, second.span, secondBound, destination);
+	return true;
+}
+
+/// Reports whether [expression] is an integer literal, optionally written with a minus
+/// sign, whose value is outside the range of the integer type [destination].
+internal bool bodyIntegerLiteralOutOfRange(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId destination)
+{
+	bool negative = false;
+	SyntaxNodeDescriptor literal = expression;
+	if (expression.kind == SyntaxNodeKind.UNARY_EXPRESSION
+		&& expressionHasUnaryPrefix(state.tree, expression, SyntaxOperator.SUBTRACT))
+	{
+		negative = true;
+		literal = expressionLastChildExpression(state.tree, expression);
+	}
+	if (literal.id == (SyntaxId)0 || literal.kind != SyntaxNodeKind.LITERAL_EXPRESSION)
+		return false;
+	SemanticTypeCreateResult canonical = state.types.canonicalType(
+		semanticStripTopLevelCarrier(state.types, destination, state.target), state.target);
+	if (!canonical.succeeded())
+		return false;
+	SemanticTypeDescriptor* type = state.types.typeRef(canonical.type);
+	if (type.getKind() == SemanticTypeKind.QUALIFIED)
+		type = state.types.typeRef(type.relatedType);
+	if (type.getKind() != SemanticTypeKind.PRIMITIVE)
+		return false;
+	fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] text = default;
+	uint length = bodyFirstToken(state.tree, literal, text);
+	SemanticNumericLiteral parsed = semanticParseNumericLiteral(text[..length]);
+	// A suffixed literal has its own type, which the conversion rules judge instead.
+	if (parsed.suffix != SemanticNumericSuffix.NONE || parsed.floating
+		|| parsed.status == SemanticIntegerLiteralStatus.NOT_INTEGER)
+		return false;
+	return parsed.status == SemanticIntegerLiteralStatus.OVERFLOW
+		|| !semanticIntegerLiteralFits(type.getPrimitive(), parsed.magnitude, negative);
+}
+
+internal bool bodyExpressionIsNullLiteral(SyntaxTree* tree, SyntaxNodeDescriptor expression) =>
+	expression.kind == SyntaxNodeKind.LITERAL_EXPRESSION
+	&& semanticExecutableLiteralIsNull(tree, expression);
+
+/// Reports whether `null` can stand for a value of [destination]. Only pointers, strings,
+/// callables and optionals have a null state; a number, enum, struct, array or newtype does not.
+bool bodyNullConvertsTo(SemanticTypeSystem* types, SemanticTypeId destination,
+	ResolvedTarget* target = null)
+{
+	SemanticTypeDescriptor* descriptor = types.typeRef(destination);
+	if (descriptor.getKind() == SemanticTypeKind.QUALIFIED)
+		descriptor = types.typeRef(descriptor.relatedType);
+	SemanticTypeKind kind = descriptor.getKind();
+	// A pointer to an expandable type is several component pointers, so it has no single null.
+	if (kind == SemanticTypeKind.POINTER && semanticTypeIsExpandable(types, destination, target))
+		return false;
+	if (kind == SemanticTypeKind.PRIMITIVE)
+		return semanticPrimitiveStringElementType(types, destination)
+			!= SemanticPrimitiveKind.NONE;
+	return kind != SemanticTypeKind.ENUM && kind != SemanticTypeKind.STRUCT
+		&& kind != SemanticTypeKind.CLASS && kind != SemanticTypeKind.ARRAY
+		&& kind != SemanticTypeKind.FIXED_ARRAY && kind != SemanticTypeKind.NEWTYPE;
+}
+
+/// Reports whether [expression], bound as [bound], may initialize or be copied into a
+/// value of [destination] without a written conversion. A value copy drops the source's
+/// top-level qualifiers. An expression whose own binding already failed, or a type that
+/// does not resolve, has been diagnosed elsewhere and is not reported again.
+internal bool bodyValueCopyConverts(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticBoundExpressionDescriptor bound,
+	SemanticTypeId destination)
+{
+	if (bound.type.isNone() && !destination.isNone()
+		&& bodyExpressionIsNullLiteral(state.tree, expression))
+		return bodyNullConvertsTo(state.types, destination, state.target);
+	if (bound.type.isNone() || destination.isNone() || bound.constReceiverMismatch
+		|| bound.fixedPointerAccessSpan.length != 0
+		|| bound.unresolvedReferenceSpan.length != 0
+		|| !state.types.canonicalType(bound.type, state.target).succeeded()
+		|| !state.types.canonicalType(destination, state.target).succeeded())
+		return true;
+	if (bodyGenericCallUnresolved(state, expression, bound)
+		|| bodyNegatedIntegerLiteralFits(state, expression, bound, destination))
+		return true;
+	// A function named without a call is the function, not its result, so only a callable
+	// destination takes it.
+	if (bound.category == SemanticValueCategory.CALLABLE
+		&& expression.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+		return bodyExpressionConvertsCallable(state.types, state.signatures, bound, destination,
+			state.target);
+	SemanticTypeId source = bound.type;
+	SemanticTypeDescriptor* sourceType = state.types.typeRef(source);
+	if (sourceType.getKind() == SemanticTypeKind.QUALIFIED)
+		source = sourceType.relatedType;
+	if (bodyValueCannotFillCarrier(state, expression, bound, source, destination)
+		|| bodyConstructionFillsInterface(state, expression, source, destination))
+		return false;
+	// A call that omits its prep buffer converts to the string of its characters like any other target.
+	if (semanticPreparedTextConverts(state.types, source, destination)
+		&& bodyIsTransformedPrepCall(state, expression))
+		return true;
+	return classifySemanticDestinationConversion(state.types, source, destination,
+			state.target).isImplicit()
+		|| (bodyExpressionEstablishesConversion(state.tree, expression)
+			&& expression.kind != SyntaxNodeKind.CAST_EXPRESSION)
+		|| bodyExpressionConvertsCallable(state.types, state.signatures, bound, destination,
+			state.target);
+}
+
+/// Reports whether [expression] is a `new` construction of a class that would implicitly become
+/// the interface pointer [destination]. An interface pointer cannot release the object, so the
+/// conversion must be written as a cast or go through a pointer of the class.
+internal bool bodyConstructionFillsInterface(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticTypeId source,
+	SemanticTypeId destination)
+{
+	if (expression.kind != SyntaxNodeKind.CONSTRUCTION_EXPRESSION
+		|| !state.tree.nodeContainsWord(expression.id, SyntaxWord.NEW) || source.isNone() || destination.isNone())
+		return false;
+	SemanticTypeDescriptor* sourceType = state.types.typeRef(semanticUnqualifiedType(state.types, source));
+	SemanticTypeDescriptor* target = state.types.typeRef(semanticUnqualifiedType(state.types, destination));
+	return sourceType.getKind() == SemanticTypeKind.POINTER && target.getKind() == SemanticTypeKind.POINTER
+		&& !semanticClassDefinition(state.types, semanticUnqualifiedType(state.types,
+			sourceType.relatedType)).isNone()
+		&& !state.types.interfaceDefinition(target.relatedType).isNone();
+}
+
+/// Returns the `new` expression written at [span], or none.
+internal SyntaxNodeDescriptor bodyNewExpressionAt(SemanticBodyBindState* state, TextSpan span)
+{
+	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	{
+		if (state.tree.getNodeKindAt(index) != SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
+			continue;
+		SyntaxNodeDescriptor node = default;
+		if (state.tree.getNode(index, out node) && node.span.start == span.start
+			&& node.span.length == span.length && state.tree.nodeContainsWord(node.id, SyntaxWord.NEW))
+			return node;
+	}
+	SyntaxNodeDescriptor none = default;
+	return none;
+}
+
+/// Reports whether the value [bound] of type [source] cannot implicitly fill [destination] because
+/// of what kind of value it is rather than its type. A struct becomes an interface pointer only as
+/// a writable lvalue, since the carrier references its storage, and a typed `fn` value never fills a
+/// delegate or `once`, because only a known function declaration has a context-free adapter.
+bool bodyValueCannotFillCarrier(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticBoundExpressionDescriptor bound,
+	SemanticTypeId source,
+	SemanticTypeId destination)
+{
+	if (bodyExpressionEstablishesConversion(state.tree, expression))
+		return false;
+	SemanticTypeKind sourceKind = state.types.typeKind(source);
+	SemanticTypeDescriptor* target = state.types.typeRef(destination);
+	if (sourceKind == SemanticTypeKind.STRUCT && target.getKind() == SemanticTypeKind.POINTER
+		&& !state.types.interfaceDefinition(target.relatedType).isNone())
+		return bound.category != SemanticValueCategory.LVALUE || !bound.writable;
+	return sourceKind == SemanticTypeKind.FUNCTION && bound.category != SemanticValueCategory.CALLABLE
+		&& (target.getKind() == SemanticTypeKind.DELEGATE || target.getKind() == SemanticTypeKind.ONCE);
+}
+
+/// Reports whether [expression] is an integer literal written with a minus sign and [destination]
+/// is a signed integer or floating type. The sign is checked with the literal, so `short value = -2;`
+/// needs no cast; its range has already been checked.
+bool bodyNegatedIntegerLiteralFits(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticBoundExpressionDescriptor bound,
+	SemanticTypeId destination)
+{
+	if (expression.kind != SyntaxNodeKind.UNARY_EXPRESSION
+		|| !expressionHasUnaryPrefix(state.tree, expression, SyntaxOperator.SUBTRACT))
+		return false;
+	SyntaxNodeDescriptor literal = expressionLastChildExpression(state.tree, expression);
+	if (literal.id == (SyntaxId)0 || literal.kind != SyntaxNodeKind.LITERAL_EXPRESSION)
+		return false;
+	SemanticTypeDescriptor* source = state.types.typeRef(bound.type);
+	if (source.getKind() != SemanticTypeKind.PRIMITIVE
+		|| !semanticPrimitiveInteger(source.getPrimitive()))
+		return false;
+	SemanticTypeCreateResult canonical = state.types.canonicalType(
+		semanticStripTopLevelCarrier(state.types, destination, state.target), state.target);
+	if (!canonical.succeeded())
+		return false;
+	SemanticTypeDescriptor* type = state.types.typeRef(canonical.type);
+	if (type.getKind() == SemanticTypeKind.QUALIFIED)
+		type = state.types.typeRef(type.relatedType);
+	if (type.getKind() != SemanticTypeKind.PRIMITIVE)
+		return false;
+	SemanticPrimitiveKind primitive = type.getPrimitive();
+	return primitive == SemanticPrimitiveKind.SBYTE || primitive == SemanticPrimitiveKind.SHORT
+		|| primitive == SemanticPrimitiveKind.INT || primitive == SemanticPrimitiveKind.LONG
+		|| primitive == SemanticPrimitiveKind.NINT || primitive == SemanticPrimitiveKind.FLOAT
+		|| primitive == SemanticPrimitiveKind.DOUBLE;
+}
+
+/// Reports whether [expression] calls a generic function that did not resolve, so its
+/// result is still the declared generic type. Its arguments carry the diagnostic.
+bool bodyGenericCallUnresolved(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression,
+	SemanticBoundExpressionDescriptor bound)
+{
+	if (!bound.getSelectedSignature().isNone()
+		|| expression.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| bodyDirectNode(state.tree, expression, SyntaxNodeKind.CALL_POSTFIX, 0).id
+			== (SyntaxId)0)
+		return false;
+	SemanticTypeDescriptor* result = state.types.typeRef(bound.type);
+	if (result.getKind() == SemanticTypeKind.OPTIONAL)
+		result = state.types.typeRef(result.relatedType);
+	return result.getKind() == SemanticTypeKind.GENERIC_PARAMETER
+		&& result.symbol != (SymbolId)0
+		&& state.symbols.getSymbol((uint)result.symbol - 1).owner != state.signature.symbol;
+}
+
+bool bodyExpressionEstablishesConversion(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor expression) =>
+	expression.kind == SyntaxNodeKind.CAST_EXPRESSION
+	|| expression.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION
+	|| expression.kind == SyntaxNodeKind.UNARY_EXPRESSION
+		&& tree.nodeContainsWord(expression.id, SyntaxWord.NEW);
+
+internal bool bodyExpressionConvertsCallable(
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticBoundExpressionDescriptor expression,
+	SemanticTypeId destination,
+	ResolvedTarget* target = null)
+{
+	if (expression.category != SemanticValueCategory.CALLABLE || destination.isNone())
+		return false;
+	// A function stored into `void<V>` fills the callable `V`.
+	destination = semanticErasedPayload(types, destination);
+	SemanticTypeId nominal = destination;
+	destination = semanticCallableCarrier(types, destination);
+	if (nominal != destination)
+	{
+		// Only a reference whose declaration ascribes this newtype already has its identity. A
+		// structural function reference acquires one by an explicit conversion, and a value that
+		// already has another callable newtype does not cross between them.
+		SemanticSignatureId declaration = expression.getSelectedSignature();
+		if (declaration.isNone()) declaration = signatures.findBySymbol(expression.referencedSymbol);
+		SemanticSignatureDescriptor* declared = signatures.signatureRef(declaration);
+		SemanticTypeId ascribed = declared.getAscribedType();
+		if (ascribed != nominal) return false;
+		if (semanticCallableCarrier(types, expression.type) != expression.type
+			&& expression.type != nominal)
+			return false;
+	}
+	SemanticTypeKind kind = types.typeKind(destination);
+	if (bodyExtensionReferenceRequiresContext(signatures, expression))
+		return bodyExtensionReferenceCanTarget(types, signatures, expression, destination);
+	// A declared function does not fill an async callable value: only a lambda does.
+	if (kind == SemanticTypeKind.ASYNC)
+		return false;
+	if (kind != SemanticTypeKind.FUNCTION && kind != SemanticTypeKind.DELEGATE
+		&& kind != SemanticTypeKind.ONCE)
+		return false;
+	// A named function fills the target only when the calling shapes are compatible (§5). A
+	// method reference carries its own shape; bound to a receiver, it fills a delegate or
+	// `once` under the same rule. A slot read into an `fn` keeps its own receiver rules.
+	// A function named without a call types as its result, which may itself be callable; only a
+	// reference that selected its signature carries its own shape.
+	bool namedFunction = expression.getSelectedSignature().isNone()
+		&& (uint)expression.referencedSymbol != 0
+		&& !signatures.findBySymbol(expression.referencedSymbol).isNone();
+	if (!namedFunction && semanticCallableTypeKind(types.typeKind(expression.type)))
+		return types.callableShapesMatch(expression.type, destination)
+			|| semanticCallableShapesCompatible(types, expression.type, destination, target);
+	SemanticSignatureId signature = expression.getSelectedSignature();
+	if (signature.isNone() && (uint)expression.referencedSymbol != 0)
+		signature = signatures.findBySymbol(expression.referencedSymbol);
+	return signature.isNone()
+		|| semanticSignatureFillsCallable(types, signatures, signature, destination, target);
+}
+
+internal bool bodyExtensionReferenceRequiresContext(
+	SemanticSignatureSet* signatures,
+	SemanticBoundExpressionDescriptor expression) =>
+	expression.category == SemanticValueCategory.CALLABLE
+	&& !expression.getSelectedSignature().isNone()
+	&& signatures.signatureRef(expression.getSelectedSignature()).getDeclarationForm()
+		== SemanticCallableDeclarationForm.TOP_LEVEL_RECEIVER;
+
+internal bool bodyExtensionReferenceCanTarget(
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticBoundExpressionDescriptor expression,
+	SemanticTypeId destination)
+{
+	if (!bodyExtensionReferenceRequiresContext(signatures, expression)
+		|| destination.isNone())
+		return false;
+	destination = semanticCallableCarrier(types, destination);
+	SemanticTypeId source = semanticCallableCarrier(types, expression.type);
+	SemanticTypeKind kind = types.typeKind(destination);
+	return (kind == SemanticTypeKind.DELEGATE || kind == SemanticTypeKind.ONCE)
+		&& (types.callableShapesMatch(source, destination)
+			|| semanticCallableShapesCompatible(types, source, destination));
+}
+
+internal bool bodySemanticTypeIsNumeric(SemanticTypeSystem* types, SemanticTypeId type)
+{
+	if (types == null || type.isNone()) return false;
+	SemanticTypeDescriptor* descriptor = types.typeRef(type);
+	return descriptor.getKind() == SemanticTypeKind.PRIMITIVE
+		&& descriptor.getPrimitive() != SemanticPrimitiveKind.BOOL
+		&& semanticPrimitiveWidth(descriptor.getPrimitive()) != 0;
+}
+
+/// Reports whether target-typing [initializer] as [destination] is valid.
+/// @remarks Always true unless [initializer] is a character literal being
+/// target-typed onto an explicit character-code destination; in that case,
+/// this checks that the literal's decoded scalar fits the destination's
+/// documented domain, so a non-fitting literal keeps its natural type and
+/// is reported as an ordinary invalid conversion instead of silently
+/// binding as the requested type.
+internal bool bodyCharacterLiteralFitsTarget(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor initializer,
+	SemanticTypeId source,
+	SemanticTypeId destination)
+{
+	SemanticTypeDescriptor* sourceType = state.types.typeRef(source);
+	if (sourceType.getKind() != SemanticTypeKind.PRIMITIVE
+		|| !semanticPrimitiveCharacter(sourceType.getPrimitive()))
+		return true;
+	SemanticTypeDescriptor* destinationType = state.types.typeRef(destination);
+	if (destinationType.getKind() != SemanticTypeKind.PRIMITIVE
+		|| !semanticPrimitiveCharacter(destinationType.getPrimitive()))
+		return true;
+	fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] text = default;
+	uint length = bodyFirstToken(state.tree, initializer, text);
+	uint scalar = 0;
+	// A literal that is not one valid scalar is reported as such, not as a target mismatch.
+	return !semanticDecodeCharacterLiteral(text[..length], out scalar)
+		|| semanticCharacterFitsTarget(destinationType.getPrimitive(), scalar);
+}
+
+/// Reports whether target-typing a string literal [initializer] as
+/// [destination] is valid.
+/// @remarks False unless [destination] is one of the documented contextual
+/// string-literal targets (an explicit `string`/`astring`/`wstring`
+/// primitive, a compatible `const` pointer, or a compatible `const`
+/// character array) and the literal's content fits that target's character
+/// family. A mutable `char[]`/`achar[]`/`wchar[]` destination is not one of
+/// these targets, so it falls through to the ordinary conversion classifier
+/// and is reported as an invalid conversion instead of silently binding.
+bool bodyStringLiteralFitsTarget(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor initializer,
+	SemanticTypeId destination)
+{
+	SemanticPrimitiveKind family = default;
+	SemanticTypeKind shape = default;
+	if (!semanticStringLiteralTargetFamily(state.types, destination, out family, out shape))
+		return false;
+	const char[] text = bodyFirstTokenView(state.tree, initializer);
+	uint length = (uint)text.length;
+	if (length == 0 || text[0] != '"')
+		return false;
+	return semanticStringLiteralFitsFamily(text[..length], family);
+}

@@ -1,0 +1,727 @@
+namespace Camp;
+
+/// Makes the remembered expression descriptions stale: a local's type has been set or changed.
+internal void bodyLocalsChanged(SemanticBodyBindState* state)
+{
+	if (state.constants != null)
+		state.constants.invalidateExpressions();
+}
+
+/// Gives the `out auto name` declared by [node] at a call the type of the parameter it supplies, and
+/// a `catch auto name` the type of the callee's error slot. It runs as the locals are collected, so
+/// that the declarations after it are checked against the type.
+void inferSemanticOutAutoLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	finally
+	{
+		bodyLocalsChanged(state);
+	}
+	if (node.kind != SyntaxNodeKind.DECLARATION_TARGET)
+		return;
+	SyntaxNodeDescriptor argument = state.tree.getParent(node.id);
+	bool catching = argument.kind == SyntaxNodeKind.ARGUMENT
+		&& bodyArgumentIsCatch(state.tree, argument);
+	if (argument.kind != SyntaxNodeKind.ARGUMENT
+		|| (!catching && !state.tree.nodeContainsWord(argument.id, SyntaxWord.OUT))
+		|| !state.tree.nodeContainsWord(node.id, SyntaxWord.AUTO))
+		return;
+	SyntaxNodeDescriptor list = state.tree.getParent(argument.id);
+	SyntaxNodeDescriptor postfix = state.tree.getParent(list.id);
+	SyntaxNodeDescriptor call = state.tree.getParent(postfix.id);
+	if (list.kind != SyntaxNodeKind.ARGUMENT_LIST || postfix.kind != SyntaxNodeKind.CALL_POSTFIX
+		|| call.kind != SyntaxNodeKind.POSTFIX_EXPRESSION)
+		return;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(state.types,
+		state.signatures, state.symbols, state.tree, call, state.locals.range(0, state.locals.count),
+		state.signature, state.target, state.constants);
+	if (bound.getSelectedSignature().isNone())
+	{
+		// `catch auto name` of an awaited call through a callable value takes the error its completion receives.
+		if (catching && semanticCallIsAwaited(state.tree, call))
+		{
+			SemanticTypeId calleeType = expressionAwaitedValueCalleeType(state.types, state.signatures,
+				state.symbols, state.tree, call, state.locals.range(0, state.locals.count), state.signature,
+				state.target, state.constants);
+			SemanticAwaitableShape awaitable = semanticAwaitableShapeOfCallable(state.types, calleeType);
+			if (!calleeType.isNone() && awaitable.problem == SemanticAwaitableProblem.NONE
+				&& !awaitable.thrownType.isNone())
+				for (uint localIndex = 0; localIndex < state.locals.count; localIndex++)
+					if (state.locals.at(localIndex).declarationSpan.start == node.span.start
+						&& state.locals.at(localIndex).declarationSpan.length == node.span.length)
+						state.locals.at(localIndex).type = awaitable.thrownType;
+		}
+		return;
+	}
+	SemanticSignatureDescriptor* selected = state.signatures.signatureRef(
+		bound.getSelectedSignature());
+	// `catch auto name` takes the type of the callee's error slot.
+	if (catching)
+	{
+		SemanticParameterDescriptor errorSlot = bodyCallErrorSlot(state, call, selected);
+		if (!errorSlot.type.isNone())
+			for (uint localIndex = 0; localIndex < state.locals.count; localIndex++)
+				if (state.locals.at(localIndex).declarationSpan.start == node.span.start
+					&& state.locals.at(localIndex).declarationSpan.length == node.span.length)
+					state.locals.at(localIndex).type = errorSlot.type;
+		return;
+	}
+	uint capabilityMask = semanticWrittenCapabilityMask(state.tree, state.signatures, selected,
+		list);
+	SemanticArgumentBinding binding = default;
+	semanticBindSignatureArguments(state.signatures, selected.id, state.tree, list,
+		capabilityMask, &binding, false);
+	uint writtenIndex = 0;
+	uint position = 0;
+	uint supplied = uint.MAX;
+	for (uint child = 0; child < list.childCount; child++)
+	{
+		SyntaxChildDescriptor entry = default;
+		if (!state.tree.getChild(list.id, child, out entry) || entry.kind != SyntaxChildKind.NODE
+			|| entry.node.kind != SyntaxNodeKind.ARGUMENT)
+			continue;
+		bool skipped = position < 32 && ((capabilityMask >> position) & 1) != 0;
+		position++;
+		if (skipped)
+			continue;
+		if (entry.node.id == argument.id)
+			supplied = binding.getSlot(writtenIndex);
+		writtenIndex++;
+	}
+	if (supplied >= SEMANTIC_ARGUMENT_BINDING_CAPACITY)
+		return;
+	uint valueOrdinal = 0;
+	for (uint ordinal = 0; ordinal < selected.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(selected.id,
+			ordinal);
+		if (parameter.kind != SemanticParameterKind.VALUE
+			|| ((uint)parameter.flags & (uint)SemanticParameterFlags.THROWN) != 0)
+			continue;
+		if (valueOrdinal++ != supplied)
+			continue;
+		for (uint localIndex = 0; localIndex < state.locals.count; localIndex++)
+			if (state.locals.at(localIndex).declarationSpan.start == node.span.start
+				&& state.locals.at(localIndex).declarationSpan.length == node.span.length)
+				state.locals.at(localIndex).type = parameter.type;
+		break;
+	}
+}
+
+/// Gives the `foreach (auto name in source)` variable declared by [node] the element type of the array
+/// iterated, or the type the iterator yields. It runs as the locals are collected, so that the declarations after it are checked against
+/// the type.
+void inferSemanticForeachAutoLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	finally
+	{
+		bodyLocalsChanged(state);
+	}
+	if (node.kind != SyntaxNodeKind.DECLARATION_TARGET
+		|| !state.tree.nodeContainsWord(node.id, SyntaxWord.AUTO))
+		return;
+	SyntaxNodeDescriptor header = state.tree.getParent(node.id);
+	if (header.kind != SyntaxNodeKind.ITERATION_CONDITION)
+		return;
+	SyntaxNodeDescriptor source = semanticExecutableLastExpression(state.tree, header);
+	if (source.id == (SyntaxId)0)
+		return;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(state.types,
+		state.signatures, state.symbols, state.tree, source, state.locals.range(0, state.locals.count),
+		state.signature, state.target, state.constants);
+	if (bound.type.isNone())
+		return;
+	SemanticTypeId unqualified = semanticUnqualifiedType(state.types, bound.type);
+	SemanticTypeId elementType = state.types.typeKind(unqualified) == SemanticTypeKind.ARRAY
+		? state.types.typeRef(unqualified).relatedType
+		: semanticIteratorYieldType(state.types, state.signatures, state.symbols, unqualified);
+	if (elementType.isNone())
+		return;
+	for (uint localIndex = 0; localIndex < state.locals.count; localIndex++)
+		if (state.locals.at(localIndex).declarationSpan.start == node.span.start
+			&& state.locals.at(localIndex).declarationSpan.length == node.span.length)
+			state.locals.at(localIndex).type = elementType;
+}
+
+internal void collectSemanticBodyLocals(SemanticBodyBindState* state)
+{
+	uint window1390First = 0;
+	uint window1390End = 0;
+	state.tree.nodeIndexWindow(state.body.span, out window1390First, out window1390End);
+	for (uint index = window1390First; index < window1390End; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node)
+			|| !bodySpanContains(state.body.span, node.span))
+			continue;
+		if (state.pendingLambdas.count != 0)
+			bindSemanticPendingLambdas(state, node.span.start);
+		if (node.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
+			bindSemanticLocal(state, node);
+		else if (node.kind == SyntaxNodeKind.DECLARATION_TARGET
+			&& state.tree.getParent(node.id).kind != SyntaxNodeKind.DECLARATION_STATEMENT)
+		{
+			bindSemanticControlLocal(state, node);
+			bindSemanticArgumentTargets(state, node);
+			inferSemanticOutAutoLocal(state, node);
+			inferSemanticForeachAutoLocal(state, node);
+		}
+		else if (node.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+			bindSemanticLambdaFrame(state, node);
+		else if (node.kind == SyntaxNodeKind.LAMBDA_PARAMETER)
+			bindSemanticControlLocal(state, node);
+	}
+	if (state.pendingLambdas.count != 0)
+		bindSemanticPendingLambdas(state, uint.MAX);
+}
+
+/// Rejects a leading specifier on a local and a local named after a specifier the target declares.
+void bodyCheckLocalDeclaration(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor target,
+	const char[] name)
+{
+	SyntaxNodeDescriptor leading = bodyDirectNode(state.tree, target, SyntaxNodeKind.SPECIFIER, 0);
+	if (leading.id != (SyntaxId)0)
+		reportBodySpecDiagnostic(state, leading.span, (uint)SemanticSpecError.LEADING_NOT_ALLOWED);
+	if (semanticNameIsKnownSpec(name, state.target))
+		reportBodySpecDiagnostic(state, bodyLastIdentifierSpan(state.tree, target),
+			(uint)SemanticSpecError.RESERVED_NAME);
+	if (name.length == 1 && name[0] == '_')
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.DISCARD_DECLARATION,
+			bodyLastIdentifierSpan(state.tree, target));
+		return;
+	}
+	// A local may not reuse the name of a local or parameter whose scope still holds this
+	// declaration, in the same block or an enclosing one. A lambda parameter shadows what encloses
+	// the lambda, and conflicts only with the other parameters of its own lambda.
+	TextSpan lambdaSpan = default;
+	if (target.kind == SyntaxNodeKind.LAMBDA_PARAMETER)
+	{
+		SyntaxNodeDescriptor lambda = state.tree.getParent(target.id);
+		if (lambda.kind == SyntaxNodeKind.LAMBDA_PARAMETER_LIST)
+			lambda = state.tree.getParent(lambda.id);
+		lambdaSpan = lambda.span;
+	}
+	uint nameBuckets = state.nameHeads.count;
+	for (uint entry = nameBuckets == 0 ? 0 : (*state.nameHeads.at(semanticNameHash(name) & (nameBuckets - 1)));
+		entry != 0; entry = state.locals.at(entry - 1).previousSameName)
+	{
+		SemanticLocalRecord* earlier = state.locals.at(entry - 1);
+		if (lambdaSpan.length != 0 && !bodySpanContains(lambdaSpan, earlier.declarationSpan))
+			continue;
+		if (earlier.declarationSpan.start < target.span.start
+			&& earlier.scopeEnd > target.span.start
+			&& bodyTextEquals(earlier.name(), name))
+		{
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.DUPLICATE_LOCAL,
+				bodyLastIdentifierSpan(state.tree, target));
+			return;
+		}
+	}
+}
+
+void bindSemanticLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor declaration)
+{
+	finally
+	{
+		bodyLocalsChanged(state);
+	}
+	SyntaxNodeDescriptor target = bodyDirectNode(
+		state.tree, declaration, SyntaxNodeKind.DECLARATION_TARGET, 0);
+	if (target.id == (SyntaxId)0 || !bodyReserveLocal(state))
+	{
+		state.resourceFailed = target.id != (SyntaxId)0;
+		return;
+	}
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint nameLength = bodyLastIdentifier(state.tree, target, name);
+	if (nameLength == 0)
+		return;
+	bodyCheckLocalDeclaration(state, target, name[..nameLength]);
+	SemanticLocalRecord* local = bodyTakeLocal(state);
+	if (!state.analysis.storeName(name[..nameLength], out local.nameText))
+		state.resourceFailed = true;
+	bodyIndexLocalName(state, state.locals.count - 1);
+	local.type = bodyDeclarationType(state, target);
+	local.declarationSpan = target.span;
+	local.scopeEnd = semanticExecutableScopeEnd(state.tree, target);
+	// A `fixed` buffer is storage that exists at the declaration, so it is never unassigned.
+	local.assigned = bodyDirectNode(
+		state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0).id != (SyntaxId)0
+		|| state.tree.nodeContainsWord(declaration.id, SyntaxWord.FIXED);
+	// Only a qualifier on the local's own type makes the local read-only; `const int* p`
+	// is a writable pointer to read-only storage.
+	local.writable = local.type.isNone()
+		? !state.tree.nodeContainsWord(target.id, SyntaxWord.CONST)
+		: !semanticTypeIsConstQualified(state.types, local.type);
+	local.firstAssignmentStart = local.assigned ? declaration.span.start : uint.MAX;
+	local.scopedStorage = state.tree.nodeContainsWord(declaration.id, SyntaxWord.FIXED)
+		|| state.tree.nodeContainsWord(declaration.id, SyntaxWord.STACKALLOC);
+	local.stackallocStorage = state.tree.nodeContainsWord(declaration.id, SyntaxWord.STACKALLOC);
+	local.classtypeShaped = semanticTypeNodeIsClasstypePointer(state.tree,
+		bodyFirstTypeDescendant(state.tree, target));
+	// Inline array storage in a local is opted into with `fixed`.
+	if (!local.scopedStorage && !local.type.isNone()
+		&& state.types.typeKind(local.type) == SemanticTypeKind.FIXED_ARRAY)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.UNMARKED_FIXED_ARRAY,
+			bodyFirstTypeDescendant(state.tree, target).span);
+	bool autoModified = bodyReportAutoModifier(state, declaration, target);
+	if (local.type.isNone() && local.assigned)
+	{
+		SyntaxNodeDescriptor assignment = bodyDirectNode(
+			state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0);
+		SyntaxNodeDescriptor initializer = bodyFirstExpressionDescendant(
+			state.tree, assignment);
+		if (initializer.id != (SyntaxId)0 && !(state.tree.nodeContainsWord(target.id, SyntaxWord.AUTO)
+			&& bodyExpressionSuppliesNoType(state.tree, initializer)))
+		{
+			SemanticBoundExpressionDescriptor described = describeSemanticExpression(
+				state.types, state.signatures, state.symbols, state.tree, initializer,
+				state.locals.range(0, state.locals.count), state.signature, state.target,
+				state.constants);
+			local.type = described.type;
+			// A function named without a call has its callable shape, not its result type.
+			if (described.category == SemanticValueCategory.CALLABLE
+				&& initializer.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION
+				&& (uint)described.referencedSymbol != 0)
+			{
+				SemanticSignatureId named = state.signatures.findBySymbol(described.referencedSymbol);
+				if (!named.isNone() && state.signatures.signatureRef(named).getKind()
+						== SemanticCallableKind.FUNCTION
+					&& state.signatures.signatureRef(named).getAscribedType().isNone())
+				{
+					SemanticTypeId shape = semanticSignatureCallableShape(state.types,
+						state.signatures, named, default, state.target);
+					if (!shape.isNone())
+						local.type = shape;
+				}
+			}
+		}
+		// A void value gives `auto` nothing to take; the local keeps the type so that its uses
+		// are reported as they are for any void value. `postpone` is not modeled yet, and its
+		// operand's type is not the type of the expression.
+		if (local.type == state.types.getVoid()
+			&& (initializer.kind != SyntaxNodeKind.UNARY_EXPRESSION
+				|| semanticUnaryIsAwait(state.tree, initializer))
+			&& state.tree.nodeContainsWord(target.id, SyntaxWord.AUTO))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AUTO_TYPE_NOT_INFERRED,
+				bodyLastCallSpan(state.tree, initializer));
+		// A cast to `void<V>` is storage, not a value: `auto` does not infer new storage.
+		if (state.types.typeKind(semanticUnqualifiedType(state.types, local.type))
+			== SemanticTypeKind.ERASED && state.tree.nodeContainsWord(target.id, SyntaxWord.AUTO))
+		{
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AUTO_STORAGE_NOT_INFERRED,
+				initializer.span);
+			local.type = (SemanticTypeId)0;
+		}
+	}
+	// A local of an exact erased type parameter has no fixed size to keep, so it is declared
+	// `stackalloc T`; this holds in every generic body, whether or not it is instantiated.
+	if (!local.type.isNone() && !local.stackallocStorage
+		&& semanticIsErasedTypeParameter(state.types, local.type))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ERASED_LOCAL_REQUIRES_STACKALLOC,
+			target.span);
+	// Its storage is sized from the type's evidence, which a lambda that declares one holds.
+	if (!local.type.isNone() && local.stackallocStorage
+		&& semanticIsErasedTypeParameter(state.types, local.type))
+		bodyLambdaNoteEvidenceUse(state, target.span, SemanticParameterKind.SIZEOF,
+			semanticUnqualifiedType(state.types, local.type), (SemanticTypeId)0);
+	// The state of an exported `struct iter` is part of the exported API and keeps every local that is
+	// not `stackalloc`, so such a local cannot have a type the module does not export.
+	if (!local.type.isNone() && !local.stackallocStorage
+		&& state.record().summary.structGeneratorBody
+		&& state.signature.visibility == SymbolVisibility.EXPORT
+		&& semanticApiTypeLeaksUnexportedSymbol(state.types, state.symbols, local.type))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.GENERATOR_LOCAL_UNEXPORTED_TYPE,
+			bodyLocalTypeSpan(state, declaration, target));
+	if (local.type.isNone() && !autoModified && state.tree.nodeContainsWord(target.id, SyntaxWord.AUTO))
+	{
+		validateSemanticAutoInitializer(state, declaration, target);
+		bodyLambdaDeferAutoLocal(state, declaration, state.locals.count - 1);
+	}
+	if (local.assigned && local.classtypeShaped)
+	{
+		SyntaxNodeDescriptor assignment = bodyDirectNode(
+			state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0);
+		if (bodyReportClasstypeNarrowing(state, bodyFirstExpressionDescendant(state.tree, assignment)))
+			return;
+	}
+	if (local.assigned)
+		validateSemanticLocalInitializer(state, declaration, local.type);
+}
+
+/// Returns the span of the type that gives a local its type: the written type, or for an `auto`
+/// local the first type its initializer names (the allocated type of a `new`), else the `auto` token.
+TextSpan bodyLocalTypeSpan(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor declaration,
+	SyntaxNodeDescriptor target)
+{
+	if (!state.tree.nodeContainsWord(target.id, SyntaxWord.AUTO))
+		return bodyFirstTypeDescendant(state.tree, target).span;
+	SyntaxNodeDescriptor assignment = bodyDirectNode(
+		state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0);
+	SyntaxNodeDescriptor initializer = bodyFirstExpressionDescendant(state.tree, assignment);
+	if (initializer.id != (SyntaxId)0)
+	{
+		SyntaxNodeDescriptor named = bodyFirstTypeDescendant(state.tree, initializer);
+		if (named.id != (SyntaxId)0)
+			return named.span;
+	}
+	return target.span;
+}
+
+/// Tells whether a call's receiver is the enclosing class, the only receiver whose `classtype`
+/// is the class the narrowing check compares against.
+internal bool bodyCallReceiverIsEnclosing(SemanticBodyBindState* state, SyntaxNodeDescriptor call)
+{
+	if (call.id == (SyntaxId)0
+		|| bodyDirectNode(state.tree, call, SyntaxNodeKind.MEMBER_POSTFIX, 0).id == (SyntaxId)0)
+		return true;
+	SemanticBoundExpressionDescriptor receiver = describeSemanticExpression(state.types,
+		state.signatures, state.symbols, state.tree, bodyFirstDirectNode(state.tree, call),
+		state.locals.range(0, state.locals.count), state.signature, state.target, state.constants);
+	SemanticTypeDescriptor pointee = bodyPointedClass(state.types,
+		*state.types.typeRef(semanticUnqualifiedType(state.types, receiver.type)));
+	SemanticTypeId enclosing = state.types.findBySymbol(state.signature.owner);
+	return pointee.getKind() == SemanticTypeKind.CLASS && !enclosing.isNone()
+		&& pointee.symbol == state.types.typeRef(enclosing).symbol;
+}
+
+/// Reports a value that is not class-relative where `classtype` is required: `this`, `null`,
+/// `default`, an explicit `classtype` cast, a `classtype`-typed local or parameter and a call
+/// that returns `classtype` or `this` are the values a `classtype` slot accepts without a cast.
+/// A pointer to the enclosing class from anywhere else may name a shallower class, so it needs
+/// the cast. Returns true when the narrowing was reported.
+internal bool bodyReportClasstypeNarrowing(SemanticBodyBindState* state, SyntaxNodeDescriptor expression)
+{
+	if (expression.id == (SyntaxId)0 || bodyClasstypeShaped(state, expression))
+		return false;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, expression,
+		state.locals.range(0, state.locals.count), state.signature, state.target, state.constants);
+	SemanticTypeDescriptor pointee = bodyPointedClass(state.types,
+		*state.types.typeRef(semanticUnqualifiedType(state.types, bound.type)));
+	SemanticTypeId enclosing = state.types.findBySymbol(state.signature.owner);
+	if (pointee.getKind() != SemanticTypeKind.CLASS || enclosing.isNone()
+		|| pointee.symbol != state.types.typeRef(enclosing).symbol)
+		return false;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CLASSTYPE_NARROWING, expression.span);
+	return true;
+}
+
+bool bodyClasstypeShaped(SemanticBodyBindState* state, SyntaxNodeDescriptor expression)
+{
+	if (expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		return bodyClasstypeShaped(state, bodyFirstExpressionDescendant(state.tree, expression));
+	if (expression.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+		return bodyClasstypeShaped(state, expressionNthChildExpression(state.tree, expression, 1))
+			&& bodyClasstypeShaped(state, expressionNthChildExpression(state.tree, expression, 2));
+	if (expression.kind == SyntaxNodeKind.THIS_EXPRESSION
+		|| expression.kind == SyntaxNodeKind.DEFAULT_EXPRESSION
+		|| bodyExpressionIsNullLiteral(state.tree, expression))
+		return true;
+	if (expression.kind == SyntaxNodeKind.CAST_EXPRESSION)
+		return semanticTypeNodeNamesClasstype(state.tree,
+			bodyFirstTypeDescendant(state.tree, expression));
+	if (expression.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+	{
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+		uint length = bodyLastIdentifier(state.tree, expression, name);
+		nuint found = expressionFindLocal(state.locals.range(0, state.locals.count), name[..length],
+			expression.span.start);
+		return found < state.locals.count && state.locals.at((uint)found).classtypeShaped;
+	}
+	if (expression.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| bodyDirectNode(state.tree, expression, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0)
+		return false;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, expression,
+		state.locals.range(0, state.locals.count), state.signature, state.target, state.constants);
+	return !bound.getSelectedSignature().isNone()
+		&& ((uint)state.signatures.signatureRef(bound.getSelectedSignature()).getFlags()
+			& ((uint)SemanticCallableFlags.RETURNS_CLASSTYPE
+				| (uint)SemanticCallableFlags.RETURNS_THIS)) != 0;
+}
+
+/// Tells whether [expression] supplies no type for `auto` to take: a target-only expression
+/// (`null`, `default`, a brace list, `[]`), or a conditional or array literal whose operands all
+/// supply none (plan 4.1, 5.1). Parentheses do not make it inferable.
+bool bodyExpressionSuppliesNoType(SyntaxTree* tree, SyntaxNodeDescriptor expression)
+{
+	while (expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		expression = expressionFirstChildExpression(tree, expression);
+	if (expressionIsTargetOnly(tree, expression))
+		return true;
+	if (expression.kind != SyntaxNodeKind.CONDITIONAL_EXPRESSION
+		&& !braceListIsPositional(tree, expression))
+		return false;
+	uint count = expressionCommonOperandCount(tree, expression);
+	for (uint ordinal = 0; ordinal < count; ordinal++)
+		if (!bodyExpressionSuppliesNoType(tree, expressionCommonOperand(tree, expression, ordinal)))
+			return false;
+	return count != 0;
+}
+
+/// Returns the span of the last call suffix of [expression], where the bootstrap compiler reports a
+/// problem with the value of a call, or the span of [expression] when it is not a call.
+TextSpan bodyLastCallSpan(SyntaxTree* tree, SyntaxNodeDescriptor expression)
+{
+	TextSpan result = expression.span;
+	SyntaxNodeDescriptor call = bodyDirectNode(tree, expression, SyntaxNodeKind.CALL_POSTFIX, 0);
+	for (uint ordinal = 1; call.id != (SyntaxId)0; ordinal++)
+	{
+		result = call.span;
+		call = bodyDirectNode(tree, expression, SyntaxNodeKind.CALL_POSTFIX, ordinal);
+	}
+	return result;
+}
+
+/// Returns the span of the first token of [node] that reads [expected], or the span of [node]
+/// when there is none.
+TextSpan bodyTokenSpan(SyntaxTree* tree, SyntaxNodeDescriptor node, const char[] expected)
+{
+	LexedDocument* lexical = tree.getLexedDocumentAt(node.span.start);
+	for (uint index = bodyTokenIndexAtOrAfter(lexical, node.span.start); index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
+			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
+		if (bodyTokenEquals(tree, token, expected))
+			return token.span;
+	}
+	return node.span;
+}
+
+/// Reports a `const`, `fixed` or `stackalloc` written before the `auto` of [target] at `auto`: `auto`
+/// takes no modifiers (plan 5.1). A lifetime annotation before it has its own diagnostic.
+/// [declaration], when there is one, holds the modifiers that are not part of [target]. Returns true
+/// when it reported.
+bool bodyReportAutoModifier(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor declaration,
+	SyntaxNodeDescriptor target)
+{
+	if (target.id == (SyntaxId)0 || !state.tree.nodeContainsWord(target.id, SyntaxWord.AUTO))
+		return false;
+	uint start = declaration.id != (SyntaxId)0 && declaration.span.start < target.span.start
+		? declaration.span.start : target.span.start;
+	TextSpan autoSpan = bodyTokenSpan(state.tree, target, "auto");
+	if (autoSpan.start <= start)
+		return false;
+	// The modifiers are tokens of the declaration or of the target, ahead of `auto`.
+	bool modified = state.tree.nodeHasWord(declaration.id, SyntaxWord.CONST)
+		|| state.tree.nodeContainsWord(target.id, SyntaxWord.CONST)
+		|| state.tree.nodeHasWord(declaration.id, SyntaxWord.FIXED)
+		|| state.tree.nodeContainsWord(target.id, SyntaxWord.FIXED)
+		|| state.tree.nodeHasWord(declaration.id, SyntaxWord.STACKALLOC)
+		|| state.tree.nodeContainsWord(target.id, SyntaxWord.STACKALLOC);
+	if (!modified)
+		return false;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AUTO_MODIFIER, autoSpan);
+	return true;
+}
+
+/// Reports an `auto` local that has no initializer, or whose initializer supplies no type to take
+/// (`null`, `default`, a brace list, `[]`, or a conditional or array literal of only those, in
+/// parentheses or not).
+void validateSemanticAutoInitializer(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor declaration,
+	SyntaxNodeDescriptor target)
+{
+	SyntaxNodeDescriptor assignment = bodyDirectNode(
+		state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0);
+	SyntaxNodeDescriptor initializer = assignment.id == (SyntaxId)0
+		? default : bodyFirstExpressionDescendant(state.tree, assignment);
+	if (initializer.id == (SyntaxId)0)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AUTO_TYPE_NOT_INFERRED,
+			target.span);
+	else if (bodyExpressionSuppliesNoType(state.tree, initializer))
+	{
+		SemanticBodyDiagnosticCode code = bodyAutoInferenceCode(state.tree, initializer);
+		if (code != SemanticBodyDiagnosticCode.NONE)
+			reportBodyDiagnostic(state, code, initializer.span);
+	}
+}
+
+/// Chooses the diagnostic for an `auto` initializer that supplies no type. A brace list says why:
+/// an empty one needs an array target, one whose elements are all untyped needs an element
+/// target, and one with named items needs an aggregate target. The marker and a removed bracket
+/// literal are reported once where they are written, so `auto` adds nothing beside them.
+SemanticBodyDiagnosticCode bodyAutoInferenceCode(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor initializer)
+{
+	initializer = expressionStripParentheses(tree, initializer);
+	if (initializer.kind == SyntaxNodeKind.REMOVED_ARRAY_LITERAL)
+		return SemanticBodyDiagnosticCode.NONE;
+	if (initializer.kind != SyntaxNodeKind.INITIALIZER_LIST)
+		return SemanticBodyDiagnosticCode.AUTO_TYPE_NOT_INFERRED;
+	if (braceListIsMarker(tree, initializer) || braceListIsMalformed(tree, initializer))
+		return SemanticBodyDiagnosticCode.NONE;
+	if (braceListHasNamedItem(tree, initializer))
+		return SemanticBodyDiagnosticCode.AGGREGATE_TARGET_REQUIRED;
+	return braceListElementCount(tree, initializer) == 0
+		? SemanticBodyDiagnosticCode.ARRAY_EMPTY_UNTARGETED
+		: SemanticBodyDiagnosticCode.ARRAY_ELEMENT_NOT_INFERRED;
+}
+
+internal void bindSemanticControlLocal(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor target)
+{
+	for (uint index = 0; index < state.locals.count; index++)
+		if (bodySpanContains(state.locals.at(index).declarationSpan, target.span))
+			return;
+	if (!bodyReserveLocal(state))
+	{
+		state.resourceFailed = true;
+		return;
+	}
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, target, name);
+	if (length == 0)
+		return;
+	bodyCheckLocalDeclaration(state, target, name[..length]);
+	bodyReportAutoModifier(state, default, target);
+	SemanticLocalRecord* local = bodyTakeLocal(state);
+	if (!state.analysis.storeName(name[..length], out local.nameText))
+		state.resourceFailed = true;
+	bodyIndexLocalName(state, state.locals.count - 1);
+	local.type = bodyDeclarationType(state, target);
+	local.declarationSpan = target.span;
+	local.scopeEnd = semanticExecutableScopeEnd(state.tree, target);
+	local.assigned = true;
+	local.writable = true;
+	local.firstAssignmentStart = 0;
+	if (target.kind == SyntaxNodeKind.LAMBDA_PARAMETER)
+		bindSemanticLambdaParameter(state, target, local);
+	// A `foreach (stackalloc T item in ...)` target is storage of one resume, assigned by the loop
+	// head on every pass, so a read after a `yield` of the same pass sees it unassigned.
+	local.stackallocStorage = state.tree.nodeContainsWord(target.id, SyntaxWord.STACKALLOC);
+	// Its storage is sized from the type's evidence, which a lambda that iterates into one holds.
+	if (!local.type.isNone() && local.stackallocStorage
+		&& semanticIsErasedTypeParameter(state.types, local.type))
+		bodyLambdaNoteEvidenceUse(state, target.span, SemanticParameterKind.SIZEOF,
+			semanticUnqualifiedType(state.types, local.type), (SemanticTypeId)0);
+}
+
+internal SemanticTypeId bodyDeclarationType(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor target)
+{
+	if (state.tree.nodeContainsWord(target.id, SyntaxWord.AUTO))
+		return (SemanticTypeId)0;
+	SyntaxNodeDescriptor typeNode = bodyFirstTypeDescendant(state.tree, target);
+	if (typeNode.id == (SyntaxId)0)
+		return (SemanticTypeId)0;
+	SemanticTypeCreateResult bound = semanticBindTypeNode(state.types, state.symbols,
+		state.tree, typeNode, state.signature.symbol, state.signature.document,
+		state.target, 0);
+	if (!bound.succeeded())
+	{
+		if (bound.diagnostic.code == SemanticDiagnosticCode.UNRESOLVED_TYPE)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.UNRESOLVED_TYPE,
+				typeNode.span);
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.STATIC_CLASS_NOT_TYPE)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.STATIC_CLASS_NOT_TYPE,
+				typeNode.span);
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.SPEC_ERROR)
+			reportBodySpecDiagnostic(state,
+				semanticSpecErrorSpan(bound.diagnostic.location, typeNode.span),
+				bound.diagnostic.detail);
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.STRUCT_TYPE_REPLACED)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.STRUCT_TYPE_REPLACED,
+				semanticSpecErrorSpan(bound.diagnostic.location, typeNode.span));
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.INVALID_ERASED_ARGUMENT)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_ERASED_ARGUMENT,
+				semanticSpecErrorSpan(bound.diagnostic.location, typeNode.span));
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.INVALID_CARRIER_ARGUMENT)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CARRIER_ARGUMENT,
+				semanticSpecErrorSpan(bound.diagnostic.location, typeNode.span));
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.ERASED_BY_VALUE)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ERASED_BY_VALUE,
+				semanticSpecErrorSpan(bound.diagnostic.location, typeNode.span));
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.EXPANDABLE_ARRAY_ELEMENT)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.EXPANDABLE_ARRAY_ELEMENT,
+				semanticSpecErrorSpan(bound.diagnostic.location, typeNode.span));
+		// `fixed void[n]` would be storage with no element size.
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.INVALID_ARRAY_ELEMENT
+			&& state.types.typeKind(semanticUnqualifiedType(state.types,
+				bound.diagnostic.type)) == SemanticTypeKind.VOID)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.OPAQUE_ARRAY_ALLOCATION,
+				typeNode.span);
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.NONCOPYABLE_OPTIONAL_PAYLOAD)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NONCOPYABLE_OPTIONAL_PAYLOAD,
+				semanticSpecErrorSpan(bound.diagnostic.location, typeNode.span));
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.INVALID_OPTIONAL_PAYLOAD)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_OPTIONAL_PAYLOAD,
+				semanticSpecErrorSpan(bound.diagnostic.location, typeNode.span));
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.INVALID_ITERATOR_TYPE)
+			reportBodyIteratorTypeDiagnostic(state,
+				semanticSpecErrorSpan(bound.diagnostic.location, typeNode.span),
+				bound.diagnostic.detail);
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.EXPANDABLE_GENERIC_ARGUMENT)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.EXPANDABLE_GENERIC_ARGUMENT,
+				semanticSpecErrorSpan(bound.diagnostic.location, typeNode.span));
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.NAME_NOT_IMPORTED)
+			reportBodySubjectDiagnostic(state, SemanticBodyDiagnosticCode.NAME_NOT_IMPORTED,
+				typeNode.span, (SymbolId)bound.diagnostic.detail);
+		else if (bound.diagnostic.code == SemanticDiagnosticCode.AMBIGUOUS_NAME)
+			reportBodySubjectDiagnostic(state, SemanticBodyDiagnosticCode.AMBIGUOUS_NAME,
+				typeNode.span, (SymbolId)bound.diagnostic.detail);
+		return (SemanticTypeId)0;
+	}
+	if (semanticValidateErasedPlacement(state.types, bound.type,
+		state.tree.nodeContainsWord(target.id, SyntaxWord.STACKALLOC)
+			? SemanticErasedPlacement.STACK_LOCAL : SemanticErasedPlacement.VALUE)
+		!= SemanticDiagnosticCode.NONE)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ERASED_BY_VALUE, typeNode.span);
+	else if (state.tree.nodeContainsWord(target.id, SyntaxWord.STACKALLOC)
+		&& semanticHasSpecifiedSize(state.types, bound.type))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.STACKALLOC_SPECIFIED_SIZE,
+			typeNode.span);
+	if (state.types.typeKind(bound.type) == SemanticTypeKind.ALIAS)
+	{
+		SemanticTypeCreateResult canonical = state.types.canonicalType(bound.type,
+			state.target);
+		if (!canonical.succeeded()
+			&& canonical.diagnostic.code == SemanticDiagnosticCode.ALIAS_CYCLE)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ALIAS_CYCLE,
+				typeNode.span);
+		// A local of an alias type holds the alias's target.
+		if (canonical.succeeded())
+			return canonical.type;
+	}
+	return bound.type;
+}
+
+void validateSemanticLocalInitializer(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor declaration,
+	SemanticTypeId destination)
+{
+	if (destination.isNone())
+		return;
+	SyntaxNodeDescriptor assignment = bodyDirectNode(
+		state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0);
+	SyntaxNodeDescriptor initializer = bodyFirstExpressionDescendant(
+		state.tree, assignment);
+	if (initializer.id == (SyntaxId)0)
+		return;
+	validateSemanticInitializerValue(state, initializer, destination, declaration);
+}
+
+/// Tells whether [declaration] declares its local with `auto`.
+internal bool bodyDeclaresAuto(SemanticBodyBindState* state, SyntaxNodeDescriptor declaration)
+{
+	if (declaration.id == (SyntaxId)0)
+		return false;
+	SyntaxNodeDescriptor target = bodyDirectNode(
+		state.tree, declaration, SyntaxNodeKind.DECLARATION_TARGET, 0);
+	return target.id != (SyntaxId)0 && state.tree.nodeContainsWord(target.id, SyntaxWord.AUTO);
+}

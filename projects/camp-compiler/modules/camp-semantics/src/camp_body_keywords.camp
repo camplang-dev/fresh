@@ -1,0 +1,674 @@
+namespace Camp;
+
+/// Reports an `await` whose operand [operand] is not a call.
+internal void validateSemanticAwaitOperand(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor awaited,
+	SyntaxNodeDescriptor operand)
+{
+	SyntaxNodeDescriptor inner = expressionStripParentheses(state.tree, operand);
+	if (inner.id == (SyntaxId)0
+		|| (inner.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+			&& bodyDirectNode(state.tree, inner, SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0)
+		|| validateSemanticAwaitedProperty(state, awaited, inner))
+		return;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AWAIT_NOT_CALL, awaited.span);
+}
+
+/// Accepts [operand] as the operand of the `await` [awaited] when it reads an async property: the
+/// getter completes through the callback the `await` supplies, and its shape is checked as a call's is.
+/// Returns whether [operand] is such a read.
+bool validateSemanticAwaitedProperty(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor awaited,
+	SyntaxNodeDescriptor operand)
+{
+	if (operand.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| bodyDirectNode(state.tree, operand, SyntaxNodeKind.MEMBER_POSTFIX, 0).id == (SyntaxId)0)
+		return false;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(state.types, state.signatures,
+		state.symbols, state.tree, operand, state.locals.range(0, state.locals.count), state.signature,
+		state.target, state.constants);
+	if (bound.selectedSignature.isNone())
+		return false;
+	SemanticSignatureDescriptor* getter = state.signatures.signatureRef(bound.selectedSignature);
+	if (getter.getPropertyKind() == SemanticPropertyKind.NONE || !getter.completesThroughCallback())
+		return false;
+	SemanticAwaitableShape awaitable = semanticAwaitableShape(state.types, state.signatures, getter);
+	if (awaitable.problem != SemanticAwaitableProblem.NONE)
+	{
+		reportBodyDiagnostic(state, semanticAwaitableDiagnostic(awaitable.problem), awaited.span);
+		return true;
+	}
+	bindSemanticAwaitCompletion(state, awaited, awaitable);
+	return true;
+}
+
+/// Reports whether the `await` whose operand is [call] sits where an `await` is allowed: directly in the
+/// body of an async definition that can suspend.
+internal bool bodyAwaitSiteIsValid(SemanticBodyBindState* state, SyntaxNodeDescriptor call) =>
+	state.record().summary.asyncBody && bodyLambdaFrameAt(state, call.span) == 0
+	&& ((uint)state.signature.flags & (uint)SemanticCallableFlags.NOAWAIT) == 0;
+
+/// Reports an `await` written outside an async body, inside a lambda, or in a `@noawait` definition.
+/// [lambdaFrame] is nonzero when the site is inside a lambda.
+internal bool validateSemanticAwaitSite(
+	SemanticBodyBindState* state,
+	TextSpan span,
+	uint lambdaFrame)
+{
+	if (!state.record().summary.asyncBody || lambdaFrame != 0)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_AWAIT, span);
+	else if (((uint)state.signature.flags & (uint)SemanticCallableFlags.NOAWAIT) != 0)
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NOAWAIT_AWAIT, span);
+	else
+		return true;
+	return false;
+}
+
+internal void validateSemanticKeyword(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement)
+{
+	fixed char[16] keyword = default;
+	uint length = bodyFirstToken(state.tree, statement, keyword);
+	const char[] text = keyword[..length];
+	// A lambda is not the declaration: it is neither async nor an iterator, whatever holds it.
+	uint lambdaFrame = bodyLambdaFrameAt(state, statement.span);
+	if (bodyTextEquals(text, "foreach"))
+		validateSemanticForeachSource(state, statement);
+	if (bodyTextEquals(text, "await"))
+	{
+		if (validateSemanticAwaitSite(state, statement.span, lambdaFrame))
+		{
+			state.record().summary.awaitSiteCount++;
+			validateSemanticAwaitOperand(state, statement, bodyFirstExpressionDescendant(state.tree, statement));
+			if (bodyInsideFinallyBlock(state.tree, statement))
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.AWAIT_IN_FINALLY, statement.span);
+		}
+	}
+	if (bodyTextEquals(text, "yield") && (!state.record().summary.iteratorBody || lambdaFrame != 0))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_YIELD, statement.span);
+	if (bodyTextEquals(text, "delete") && state.tree.nodeContainsWord(statement.id, SyntaxWord.DELEGATE)
+		&& !bodyHasExpressionDescendant(state.tree, statement))
+		validateSemanticDeleteDelegate(state, statement);
+	if (bodyTextEquals(text, "throw"))
+	{
+		SyntaxNodeDescriptor expression = bodyFirstExpressionDescendant(state.tree, statement);
+		SemanticBoundExpressionDescriptor bound = expression.id == (SyntaxId)0
+			? default : describeSemanticExpression(state.types, state.signatures,
+				state.symbols, state.tree, expression, state.locals.range(0, state.locals.count),
+				state.signature, state.target, state.constants);
+		if (state.record().summary.generatorBody && lambdaFrame == 0 && expression.id != (SyntaxId)0
+			&& !bodyTryHandlesError(state, statement, bound.type, true))
+		{
+			// A generator reports an error only through the thrown slot of its iterator type.
+			if (state.signature.generatorThrownType.isNone())
+			{
+				if (!state.generatorThrowReported)
+					reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.GENERATOR_THROW_WITHOUT_SLOT,
+						state.symbols.getSymbol((uint)state.signature.symbol - 1).nameSpan);
+				state.generatorThrowReported = true;
+			}
+			else if (!bodySignatureHandlesThrown(state, bound.type))
+				validateSemanticResultConversion(state, statement, state.signature.generatorThrownType);
+		}
+		else if (expression.id == (SyntaxId)0 || !(bodySignatureHandlesThrown(state, bound.type,
+				statement.span)
+			|| bodyTryHandlesError(state, statement, bound.type, true)))
+		{
+			// The thrown value is not at fault: the statement has nowhere to send it, so the error is
+			// reported at the `throw` keyword, like an unhandled call is reported at its parentheses.
+			TextSpan location = { statement.span.start, 5 };
+			SourceLocation related = {
+				state.signature.document,
+				state.signature.span,
+			};
+			reportBodyRelatedDiagnostic(state,
+				SemanticBodyDiagnosticCode.UNHANDLED_THROWN_ERROR,
+				location,
+				related);
+		}
+	}
+	if ((bodyTextEquals(text, "break") || bodyTextEquals(text, "continue"))
+		&& !bodyHasControlAncestor(state.tree, statement,
+			bodyTextEquals(text, "continue")))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CONTROL_FLOW,
+			statement.span);
+	if (bodyTextEquals(text, "return") && lambdaFrame != 0)
+		validateSemanticLambdaReturn(state, lambdaFrame, statement);
+	else if (bodyTextEquals(text, "return"))
+	{
+		bool hasExpression = bodyHasExpressionDescendant(state.tree, statement);
+		bool voidResult = state.types.typeRef(state.signature.resultType).kind
+			== SemanticTypeKind.VOID;
+		if (state.record().summary.generatorBody)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.GENERATOR_RETURN,
+				statement.span);
+		else if (hasExpression == voidResult && !bodyReturnsVoidAwait(state, statement, voidResult))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_RETURN,
+				statement.span);
+		if (hasExpression && !voidResult && !state.record().summary.generatorBody)
+			validateSemanticResultConversion(state, statement, state.signature.resultType);
+	}
+	if (bodyTextEquals(text, "yield") && state.record().summary.iteratorBody && lambdaFrame == 0)
+		validateSemanticResultConversion(state, statement, state.signature.resultType);
+	if (bodyTextEquals(text, "yield") && state.record().summary.generatorBody && lambdaFrame == 0
+		&& bodyInsideFinallyBlock(state.tree, statement))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.YIELD_IN_FINALLY, statement.span);
+	// A `do` statement holds no condition: its `while (condition)` is the sibling statement.
+	if (bodyTextEquals(text, "if") || bodyTextEquals(text, "while")
+		|| bodyTextEquals(text, "for"))
+		validateSemanticBooleanCondition(state, statement);
+	if (bodyTextEquals(text, "switch"))
+		validateSemanticSwitch(state, statement);
+	if (bodyTextEquals(text, "goto") && !bodyHasLabel(state, statement))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_CONTROL_FLOW,
+			bodyLastIdentifierSpan(state.tree, statement));
+	if (bodyTextEquals(text, "delete") && bodyDeletedShadow(state.tree, statement).id != (SyntaxId)0)
+		validateSemanticDeleteShadow(state, statement, bodyDeletedShadow(state.tree, statement));
+	else if (bodyTextEquals(text, "delete"))
+	{
+		validateSemanticDeleteTarget(state, statement);
+		validateSemanticDeleteWithinContext(state, statement);
+	}
+}
+
+/// Reports whether the `return` [statement] of an async function that completes with no value returns an
+/// `await` of an operation that completes with no value either, as in `return await ping();`. Such a
+/// return forwards the completion, so it is not a value returned from a void function.
+bool bodyReturnsVoidAwait(SemanticBodyBindState* state, SyntaxNodeDescriptor statement, bool voidResult)
+{
+	if (!voidResult || ((uint)state.signature.getFlags() & (uint)SemanticCallableFlags.ASYNC) == 0)
+		return false;
+	SyntaxNodeDescriptor operand = expressionStripParentheses(state.tree,
+		bodyFirstExpressionDescendant(state.tree, statement));
+	if (operand.id == (SyntaxId)0 || operand.kind != SyntaxNodeKind.UNARY_EXPRESSION
+		|| !semanticNodeIsAwait(state.tree, operand))
+		return false;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, operand,
+		state.locals.range(0, state.locals.count), state.signature, state.target, state.constants);
+	return !bound.type.isNone() && state.types.typeRef(bound.type).kind == SemanticTypeKind.VOID;
+}
+
+/// Returns the method call that a `finally` expression registers as its cleanup, or none for a
+/// `delete` cleanup. The call's receiver stands for the value the expression produces.
+internal SyntaxNodeDescriptor bodyFinallyMethodCleanup(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor last = bodyLastDirectNode(tree, node);
+	if (last.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| bodyFirstDirectNode(tree, last).kind != SyntaxNodeKind.CLEANUP_RECEIVER)
+		return default;
+	return last;
+}
+
+/// Checks that a method cleanup after `finally` returns nothing.
+internal void validateSemanticFinallyCleanup(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor cleanup = bodyFinallyMethodCleanup(state.tree, node);
+	if (cleanup.id == (SyntaxId)0)
+		return;
+	SemanticBoundExpressionDescriptor call = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, cleanup,
+		state.locals.range(0, state.locals.count), state.signature, state.target,
+		state.constants);
+	if (call.selectedSignature.isNone() || call.type.isNone()
+		|| state.types.typeKind(call.type) == SemanticTypeKind.VOID)
+		return;
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.FINALLY_CLEANUP_NOT_VOID,
+		bodyLastIdentifierSpan(state.tree, bodyDirectNode(state.tree, cleanup,
+			SyntaxNodeKind.MEMBER_POSTFIX, 0)));
+}
+
+/// Checks that a `delete shadow` is inside an instance method declared in a shadow class, the
+/// only place the generated shadow data of the receiver can be freed.
+void validateSemanticDeleteShadow(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement,
+	SyntaxNodeDescriptor operand)
+{
+	SemanticTypeId owner = state.types.findBySymbol(state.signature.owner);
+	bool instanceMethod = state.signature.kind == SemanticCallableKind.METHOD
+		&& ((uint)state.signature.flags & (uint)SemanticCallableFlags.STATIC) == 0
+		&& state.signature.declarationForm == SemanticCallableDeclarationForm.ORDINARY_MEMBER;
+	if (instanceMethod && !owner.isNone() && state.types.typeRef(owner).shadowStorage)
+	{
+		validateSemanticShadowDeleteUse(state, statement, operand);
+		return;
+	}
+	reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.DELETE_SHADOW_SCOPE, operand.span);
+}
+
+/// Checks the pointer a `delete` names: an interface pointer has no destructor of its own, and
+/// a generic pointer parameter reaches the destroy slot, which frees the object, so it must be
+/// declared `escaped`.
+void validateSemanticDeleteTarget(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement)
+{
+	SyntaxNodeDescriptor operand = bodyFirstExpressionDescendant(state.tree, statement);
+	if (operand.id == (SyntaxId)0)
+		return;
+	// A base destructor runs automatically after the derived body, so `delete base` is never valid,
+	// however it is parenthesized.
+	SyntaxNodeDescriptor deletedBase = bodyDeletedBase(state.tree, statement);
+	if (deletedBase.id != (SyntaxId)0)
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.DELETE_BASE, deletedBase.span);
+		return;
+	}
+	SemanticTypeId type = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, operand,
+		state.locals.range(0, state.locals.count), state.signature, state.target,
+		state.constants).type;
+	if (type.isNone() || state.types.typeKind(type) != SemanticTypeKind.POINTER)
+		return;
+	SemanticTypeId pointee = state.types.typeRef(type).relatedType;
+	if (!state.types.interfaceDefinition(pointee).isNone())
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.DELETE_INTERFACE_POINTER,
+			operand.span);
+		return;
+	}
+	if (state.types.typeKind(pointee) == SemanticTypeKind.CLASS
+		&& state.types.typeRef(pointee).externStorage
+		&& !bodyExternClassDeclares(state, pointee, true))
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.EXTERN_DELETE_NO_DESTRUCTOR,
+			operand.span);
+		return;
+	}
+	if (state.types.typeKind(pointee) != SemanticTypeKind.GENERIC_PARAMETER
+		|| operand.kind != SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+		return;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, operand, name);
+	for (uint ordinal = 0; ordinal < state.signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = state.signatures.getParameter(
+			state.signature.id, ordinal);
+		if (!bodyTextEquals(parameter.getName(), name[..length]) || length == 0)
+			continue;
+		if (!state.tree.spanContainsWord(parameter.span, SyntaxWord.ESCAPED))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.DELETE_UNESCAPED_GENERIC,
+				operand.span);
+		return;
+	}
+}
+
+/// Checks a `switch`: the selector must be numeric, an enum, or a newtype over
+/// a numeric type, and each `case` label that belongs to it must be a constant
+/// whose type converts to the selector's.
+void validateSemanticSwitch(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement)
+{
+	SyntaxNodeDescriptor condition = bodyDescendantNode(
+		state.tree, statement, SyntaxNodeKind.CONDITION_CLAUSE, 0);
+	SyntaxNodeDescriptor selector = condition.id == (SyntaxId)0 ? default
+		: semanticExecutableFirstExpression(state.tree, condition);
+	if (selector.id == (SyntaxId)0)
+		return;
+	SemanticTypeId selectorType = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, selector,
+		state.locals.range(0, state.locals.count), state.signature, state.target,
+		state.constants).type;
+	if (selectorType.isNone())
+		return;
+	if (!bodySwitchSelectorTypeIsValid(state, selectorType))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_SWITCH_SELECTOR,
+			selector.span);
+	uint window4682First = 0;
+	uint window4682End = 0;
+	state.tree.nodeIndexWindow(statement.span, out window4682First, out window4682End);
+	for (uint index = window4682First; index < window4682End; index++)
+	{
+		SyntaxNodeDescriptor label = default;
+		if (!state.tree.getNode(index, out label)
+			|| label.kind != SyntaxNodeKind.CASE_STATEMENT
+			|| !bodySpanContains(statement.span, label.span)
+			|| !bodySwitchOwnsLabel(state.tree, statement, label))
+			continue;
+		SyntaxNodeDescriptor value = semanticExecutableFirstExpression(state.tree, label);
+		if (value.id == (SyntaxId)0)
+			continue;
+		if (!bodyCaseLabelIsConstant(state, value))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.NONCONSTANT_SWITCH_LABEL,
+				value.span);
+		SemanticTypeId labelType = describeSemanticExpression(
+			state.types, state.signatures, state.symbols, state.tree, value,
+			state.locals.range(0, state.locals.count), state.signature, state.target,
+			state.constants).type;
+		if (!labelType.isNone() && !bodySwitchLabelConverts(state, labelType, selectorType))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INVALID_SWITCH_LABEL_TYPE,
+				value.span);
+	}
+}
+
+/// Resolves aliases so a switch type is judged by what it stands for.
+SemanticTypeDescriptor* bodySwitchCanonicalType(
+	SemanticBodyBindState* state,
+	SemanticTypeId type)
+{
+	SemanticTypeCreateResult canonical = state.types.canonicalType(type, state.target);
+	return state.types.typeRef(canonical.succeeded() ? canonical.type : type);
+}
+
+bool bodySwitchSelectorTypeIsValid(
+	SemanticBodyBindState* state,
+	SemanticTypeId type)
+{
+	SemanticTypeDescriptor* descriptor = bodySwitchCanonicalType(state, type);
+	if (descriptor.getKind() == SemanticTypeKind.ENUM)
+		return true;
+	if (descriptor.getKind() == SemanticTypeKind.NEWTYPE)
+		return bodySemanticTypeIsNumeric(state.types, descriptor.relatedType);
+	return descriptor.getKind() == SemanticTypeKind.PRIMITIVE
+		&& bodySemanticTypeIsNumeric(state.types, descriptor.id);
+}
+
+bool bodySwitchLabelConverts(
+	SemanticBodyBindState* state,
+	SemanticTypeId label,
+	SemanticTypeId selector)
+{
+	SemanticTypeDescriptor* labelType = bodySwitchCanonicalType(state, label);
+	SemanticTypeDescriptor* selectorType = bodySwitchCanonicalType(state, selector);
+	if (labelType.id == selectorType.id)
+		return true;
+	// Numeric constants convert across numeric selectors the way literals do.
+	if (labelType.getKind() == SemanticTypeKind.PRIMITIVE
+		&& selectorType.getKind() == SemanticTypeKind.PRIMITIVE
+		&& bodySemanticTypeIsNumeric(state.types, labelType.id)
+		&& bodySemanticTypeIsNumeric(state.types, selectorType.id))
+		return true;
+	return classifySemanticConversion(state.types, label, selector, state.target).isImplicit();
+}
+
+/// Finds the nearest `switch` around [label] and compares it with [owner].
+bool bodySwitchOwnsLabel(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor owner,
+	SyntaxNodeDescriptor label)
+{
+	SyntaxNodeDescriptor parent = tree.getParent(label.id);
+	while (parent.id != (SyntaxId)0)
+	{
+		if (parent.kind == SyntaxNodeKind.KEYWORD_STATEMENT
+			&& bodyKeywordEquals(tree, parent, "switch"))
+			return parent.id == owner.id;
+		parent = tree.getParent(parent.id);
+	}
+	return false;
+}
+
+/// Reports whether a `case` label folds at compile time: it is built from
+/// literals, inline constants, enum values and `sizeof` with operators, casts
+/// and conditionals.
+bool bodyCaseLabelIsConstant(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression)
+{
+	if (expression.kind == SyntaxNodeKind.LITERAL_EXPRESSION)
+		return true;
+	if (expression.kind == SyntaxNodeKind.UNARY_EXPRESSION
+		&& !expressionHasUnaryPrefix(state.tree, expression, SyntaxOperator.SUBTRACT)
+		&& !expressionHasUnaryPrefix(state.tree, expression, SyntaxOperator.ADD)
+		&& !expressionHasUnaryPrefix(state.tree, expression, SyntaxOperator.BITWISE_NOT)
+		&& !expressionHasUnaryPrefix(state.tree, expression, SyntaxOperator.LOGICAL_NOT))
+		return false;
+	if (expression.kind == SyntaxNodeKind.UNARY_EXPRESSION
+		|| expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION
+		|| expression.kind == SyntaxNodeKind.BINARY_EXPRESSION
+		|| expression.kind == SyntaxNodeKind.BINARY_EXPRESSION_PART
+		|| expression.kind == SyntaxNodeKind.CAST_EXPRESSION
+		|| expression.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+	{
+		bool any = false;
+		for (uint index = 0; index < expression.childCount; index++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (!state.tree.getChild(expression.id, index, out child)
+				|| child.kind != SyntaxChildKind.NODE
+				|| !(bodyIsExpressionKind(child.node.kind)
+					|| child.node.kind == SyntaxNodeKind.BINARY_EXPRESSION_PART))
+				continue;
+			if (!bodyCaseLabelIsConstant(state, child.node))
+				return false;
+			any = true;
+		}
+		return any;
+	}
+	return describeSemanticExpression(state.types, state.signatures, state.symbols,
+		state.tree, expression, state.locals.range(0, state.locals.count), state.signature,
+		state.target, state.constants).constant;
+}
+
+/// Reports whether [expression] is the receiver itself or a chain of `this`-returning
+/// instance calls on the receiver, the only forms a `this`-returning method may return.
+bool bodyReturnsReceiver(SemanticBodyBindState* state, SyntaxNodeDescriptor expression)
+{
+	if (expression.kind == SyntaxNodeKind.THIS_EXPRESSION)
+		return true;
+	if (expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		return bodyReturnsReceiver(state, bodyFirstExpressionDescendant(state.tree, expression));
+	if (expression.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		|| bodyDirectNode(state.tree, expression, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0
+		|| bodyDirectNode(state.tree, expression, SyntaxNodeKind.MEMBER_POSTFIX, 0).id
+			== (SyntaxId)0)
+		return false;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, expression,
+		state.locals.range(0, state.locals.count), state.signature, state.target, state.constants);
+	if (bound.getSelectedSignature().isNone()
+		|| ((uint)state.signatures.signatureRef(bound.getSelectedSignature()).getFlags()
+			& (uint)SemanticCallableFlags.RETURNS_THIS) == 0)
+		return false;
+	return bodyReturnsReceiver(state, bodyFirstDirectNode(state.tree, expression));
+}
+
+internal void validateSemanticResultConversion(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement,
+	SemanticTypeId destination,
+	bool lambdaResult = false)
+{
+	SyntaxNodeDescriptor expression = bodyFirstExpressionDescendant(state.tree, statement);
+	if (expression.id == (SyntaxId)0)
+		return;
+	if (expression.kind == SyntaxNodeKind.INITIALIZER_LIST)
+	{
+		validateSemanticInitializerValue(state, expression, destination);
+		return;
+	}
+	if (validateSemanticConstofStore(state, expression, destination))
+		return;
+	if (!lambdaResult && ((uint)state.signature.getFlags() & (uint)SemanticCallableFlags.RETURNS_THIS) != 0
+		&& !bodyReturnsReceiver(state, expression))
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.THIS_RESULT_NOT_RECEIVER,
+			expression.span);
+		return;
+	}
+	if (!lambdaResult && ((uint)state.signature.getFlags() & (uint)SemanticCallableFlags.RETURNS_CLASSTYPE) != 0
+		&& bodyReportClasstypeNarrowing(state, expression))
+		return;
+	if (validateSemanticConditionalArms(state, expression, destination))
+		return;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, expression,
+		state.locals.range(0, state.locals.count), state.signature, state.target, state.constants);
+	if (bodyIntegerLiteralOutOfRange(state, expression, destination))
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.INTEGER_LITERAL_OUT_OF_RANGE,
+			expression.span);
+		return;
+	}
+	if (semanticFoldedConstantHandled(state, expression, destination))
+		return;
+	if (bodyExtensionReferenceRequiresContext(state.signatures, bound)
+		&& !bodyExtensionReferenceCanTarget(state.types, state.signatures, bound,
+			destination))
+	{
+		reportBodyCallableReceiverMismatch(state, expression.span, bound.type, destination);
+		return;
+	}
+	// A numeric literal in range takes the type the result requires, as it does in an initializer.
+	if (expression.kind == SyntaxNodeKind.LITERAL_EXPRESSION
+		&& bodySemanticTypeIsNumeric(state.types, bound.type)
+		&& bodySemanticTypeIsNumeric(state.types, destination)
+		&& bodyCharacterLiteralFitsTarget(state, expression, bound.type, destination)
+		&& semanticNumericLiteralTakesTarget(state.types, state.tree, expression, destination))
+		bound.type = destination;
+	// A fixed struct (an iterator state is one) cannot be handed back by value, whatever the
+	// expression is: the caller's storage would hold a copy.
+	if (bodyTypeIsFixedStruct(state, destination) || bodyTypeIsStructIteratorState(state, destination))
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.FIXED_STRUCT_COPY, expression.span);
+		return;
+	}
+	if (!bodyValueCopyConverts(state, expression, bound, destination))
+		reportBodyCopyFailure(state, semanticFoldDiagnosticSpan(state, expression), bound,
+			destination);
+}
+
+void validateSemanticBooleanCondition(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement)
+{
+	if (bodyKeywordEquals(state.tree, statement, "for"))
+	{
+		// The controlling value is the middle clause; an omitted one is true.
+		SyntaxNodeDescriptor header = bodyDirectNode(state.tree, statement,
+			SyntaxNodeKind.CLAUSE_CONDITION, 0);
+		SyntaxNodeDescriptor declaration = default;
+		SyntaxNodeDescriptor initializer = default;
+		SyntaxNodeDescriptor middle = default;
+		SyntaxNodeDescriptor increment = default;
+		if (header.id != (SyntaxId)0)
+			semanticExecutableForClauses(state.tree, header, out declaration, out initializer,
+				out middle, out increment);
+		validateSemanticBooleanExpression(state,
+			middle.id == (SyntaxId)0 ? default : bodyFirstExpressionDescendant(state.tree, middle));
+		return;
+	}
+	SyntaxNodeDescriptor condition = bodyDescendantNode(
+		state.tree, statement, SyntaxNodeKind.CONDITION_CLAUSE, 0);
+	if (condition.id == (SyntaxId)0)
+		condition = bodyDescendantNode(
+			state.tree, statement, SyntaxNodeKind.CLAUSE_CONDITION, 0);
+	if (condition.id == (SyntaxId)0)
+		condition = bodyDescendantNode(
+			state.tree, statement, SyntaxNodeKind.ITERATION_CONDITION, 0);
+	SyntaxNodeDescriptor expression = condition.id == (SyntaxId)0
+		? default : bodyFirstExpressionDescendant(state.tree, condition);
+	validateSemanticBooleanExpression(state, expression);
+}
+
+internal void validateSemanticBooleanExpression(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor expression)
+{
+	if (expression.id == (SyntaxId)0)
+		return;
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, expression,
+		state.locals.range(0, state.locals.count), state.signature, state.target, state.constants);
+	SemanticTypeId boolType = state.types.getPrimitive(SemanticPrimitiveKind.BOOL);
+	// A `const bool` value (a constant, an inline constant or a const local) is a Boolean value.
+	if (!bound.type.isNone() && !bodyTypeIsBool(state.types, bound.type))
+		reportBodyConversion(state, expression.span, bound.type, boolType);
+}
+
+/// Reports a label whose name an earlier label of the same function body already uses.
+internal void validateSemanticLabel(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor label)
+{
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint nameLength = bodyFirstIdentifier(state.tree, label, name);
+	uint window4941First = 0;
+	uint window4941End = 0;
+	state.tree.nodeIndexWindow(state.body.span, out window4941First, out window4941End);
+	for (uint index = window4941First; index < window4941End; index++)
+	{
+		SyntaxNodeDescriptor earlier = default;
+		if (!state.tree.getNode(index, out earlier)
+			|| earlier.kind != SyntaxNodeKind.LABEL_STATEMENT
+			|| earlier.span.start >= label.span.start
+			|| !bodySpanContains(state.body.span, earlier.span)
+			|| bodyLambdaFrameAt(state, earlier.span) != bodyLambdaFrameAt(state, label.span))
+			continue;
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] other = default;
+		uint otherLength = bodyFirstIdentifier(state.tree, earlier, other);
+		if (!bodyTextEquals(name[..nameLength], other[..otherLength]))
+			continue;
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.DUPLICATE_LABEL,
+			bodyLastIdentifierSpan(state.tree, label));
+		return;
+	}
+}
+
+bool bodyHasLabel(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor statement)
+{
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] target = default;
+	uint targetLength = bodyLastIdentifier(state.tree, statement, target);
+	uint window4965First = 0;
+	uint window4965End = 0;
+	state.tree.nodeIndexWindow(state.body.span, out window4965First, out window4965End);
+	for (uint index = window4965First; index < window4965End; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node)
+			|| node.kind != SyntaxNodeKind.LABEL_STATEMENT
+			|| !bodySpanContains(state.body.span, node.span)
+			|| bodyLambdaFrameAt(state, node.span) != bodyLambdaFrameAt(state, statement.span))
+			continue;
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] label = default;
+		uint labelLength = bodyFirstIdentifier(state.tree, node, label);
+		if (bodyTextEquals(target[..targetLength], label[..labelLength]))
+			return true;
+	}
+	return false;
+}
+
+internal void validateSemanticReachability(SemanticBodyBindState* state)
+{
+	uint window4982First = 0;
+	uint window4982End = 0;
+	state.tree.nodeIndexWindow(state.body.span, out window4982First, out window4982End);
+	for (uint index = window4982First; index < window4982End; index++)
+	{
+		SyntaxNodeDescriptor container = default;
+		if (!state.tree.getNode(index, out container)
+			|| (container.kind != SyntaxNodeKind.BLOCK_METHOD_BODY
+				&& container.kind != SyntaxNodeKind.BLOCK_STATEMENT)
+			|| !bodySpanContains(state.body.span, container.span))
+			continue;
+		bool terminated = false;
+		for (uint childIndex = 0; childIndex < container.childCount; childIndex++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (!state.tree.getChild(container.id, childIndex, out child)
+				|| child.kind != SyntaxChildKind.NODE
+				|| !bodyIsStatementKind(child.node.kind))
+				continue;
+			if (child.node.kind == SyntaxNodeKind.LABEL_STATEMENT
+				|| child.node.kind == SyntaxNodeKind.CASE_STATEMENT
+				|| child.node.kind == SyntaxNodeKind.DEFAULT_STATEMENT)
+				terminated = false;
+			else if (terminated)
+				reportBodyWarning(state,
+					SemanticBodyDiagnosticCode.UNREACHABLE_CODE, child.node.span);
+			if (bodyStatementTerminates(state.tree, child.node))
+				terminated = true;
+		}
+	}
+}

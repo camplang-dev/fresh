@@ -1,0 +1,359 @@
+namespace Camp;
+
+internal SemanticSignatureBindResult validateSemanticPublicApiShape(
+	SymbolIndexInput[] inputs,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* signature,
+	ResolvedTarget* target)
+{
+	SemanticSignatureBindResult body = validateSemanticBodyPresence(inputs, symbols, signature);
+	if (!body.succeeded())
+		return body;
+	SyntaxTree* generatorTree = signatureSourceTree(inputs, signature.document);
+	bool generator = generatorTree != null && signature.parameterCount != 0
+		&& signatureRegionHasGeneratorPrefix(generatorTree, signature.span.start,
+			signatures.getParameter(signature.id, 0).span.start);
+	for (uint index = 0; index < signature.parameterCount; index++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature.id, index);
+		// A generator retains its parameters in the iterator state, which an `in`, `out` or
+		// `thrown` parameter cannot be.
+		if (generator && ((uint)parameter.flags & ((uint)SemanticParameterFlags.IN
+			| (uint)SemanticParameterFlags.OUT | (uint)SemanticParameterFlags.THROWN)) != 0)
+		{
+			TextSpan problem = parameter.span;
+			if (parameter.nameSpan.length != 0)
+				problem = parameter.nameSpan;
+			return signatureDescriptorFailure(
+				SemanticSignatureDiagnosticCode.GENERATOR_PARAMETER_KIND, signature, problem, index);
+		}
+		if (signature.kind == SemanticCallableKind.CONSTRUCTOR
+			&& ((uint)parameter.flags & (uint)SemanticParameterFlags.THROWN) != 0)
+			return signatureDescriptorFailure(
+				SemanticSignatureDiagnosticCode.THROWING_CONSTRUCTOR,
+				signature, parameter.span, index);
+		if (signature.visibility == SymbolVisibility.EXPORT
+			&& semanticApiTypeLeaksUnexportedSymbol(types, symbols, parameter.type))
+			return signatureDescriptorFailure(
+				SemanticSignatureDiagnosticCode.UNEXPORTED_API_TYPE,
+				signature, parameter.span, index);
+	}
+	if (signature.visibility == SymbolVisibility.EXPORT
+		&& semanticApiTypeLeaksUnexportedSymbol(types, symbols, signature.resultType))
+	{
+		SyntaxTree* tree = signatureSourceTree(inputs, signature.document);
+		SymbolDescriptor symbol = signatureSymbolById(symbols, signature.symbol);
+		SyntaxNodeDescriptor member = signatureSourceNode(tree, symbol.span,
+			SyntaxNodeKind.MEMBER_DECLARATION);
+		SyntaxNodeDescriptor result = signatureFirstTypeNode(tree, member, 0);
+		return signatureDescriptorFailure(
+			SemanticSignatureDiagnosticCode.UNEXPORTED_API_TYPE,
+			signature, result.span);
+	}
+	return { OperationStatus.OK };
+}
+
+internal bool semanticApiTypeLeaksUnexportedSymbol(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SemanticTypeId type,
+	uint depth = 0)
+{
+	// An annotation is retained for producer checking, but contributes no API
+	// visibility dependency. Ordinary wrappers and nested signatures still do.
+	if (depth >= 64)
+		return true;
+	SemanticTypeDescriptor* descriptor = types.typeRef(type);
+	if (descriptor.kind == SemanticTypeKind.ERASED
+		|| descriptor.kind == SemanticTypeKind.GENERIC_PARAMETER)
+		return false;
+	if (descriptor.kind == SemanticTypeKind.POINTER
+		|| descriptor.kind == SemanticTypeKind.ARRAY
+		|| descriptor.kind == SemanticTypeKind.FIXED_ARRAY
+		|| descriptor.kind == SemanticTypeKind.OPTIONAL
+		|| descriptor.kind == SemanticTypeKind.QUALIFIED)
+		return semanticApiTypeLeaksUnexportedSymbol(types, symbols,
+			descriptor.relatedType, depth + 1);
+	if ((uint)descriptor.symbol != 0
+		&& descriptor.kind != SemanticTypeKind.GENERIC_PARAMETER)
+	{
+		SymbolDescriptor symbol = signatureSymbolById(symbols, descriptor.symbol);
+		if (symbol.visibility != SymbolVisibility.EXPORT)
+			return true;
+	}
+	if (descriptor.kind == SemanticTypeKind.GENERIC_INSTANCE
+		&& semanticApiTypeLeaksUnexportedSymbol(types, symbols,
+			descriptor.relatedType, depth + 1))
+		return true;
+	if (descriptor.kind == SemanticTypeKind.GENERIC_INSTANCE
+		|| semanticCallableTypeKind(descriptor.kind))
+	{
+		if (semanticCallableTypeKind(descriptor.kind)
+			&& semanticApiTypeLeaksUnexportedSymbol(types, symbols,
+				descriptor.relatedType, depth + 1))
+			return true;
+		for (uint index = 0; index < descriptor.componentCount; index++)
+			if (semanticApiTypeLeaksUnexportedSymbol(types, symbols,
+				types.getComponent(descriptor.componentStart + index), depth + 1))
+				return true;
+	}
+	return false;
+}
+
+/// Gives an implementation that omits its callspec the nondefault convention of the interface member
+/// or virtual member it satisfies.
+/// @remarks An explicit `_targetcall` does not inherit. Passes repeat so a convention reaches an
+/// override of an override.
+internal void inheritSemanticCallSpecs(
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures)
+{
+	fixed SemanticImplementationContract[2] contracts = default;
+	for (uint pass = 0; pass < 8; pass++)
+	{
+		bool changed = false;
+		for (uint implementationIndex = 0; implementationIndex < signatures.getSignatureCount();
+			implementationIndex++)
+		{
+			SemanticSignatureDescriptor* implementation = signatures.signatureRefAt(implementationIndex);
+			if (implementation.callSpecName.length != 0 || implementation.explicitTargetCall)
+				continue;
+			uint contractCount = semanticImplementationContracts(types, signatures, implementation,
+				contracts[..]);
+			for (uint index = 0; index < contractCount; index++)
+			{
+				SemanticSignatureDescriptor* required = signatures.signatureRef(contracts[index].member);
+				if (required.callSpecName.length == 0)
+					continue;
+				SemanticSignatureDescriptor inherited = semanticWithContractCallSpec(implementation, required);
+				if (!semanticImplementationMatches(types, signatures, &inherited, contracts[index]))
+					continue;
+				signatures.updateSignature(inherited);
+				changed = true;
+				break;
+			}
+		}
+		if (!changed)
+			return;
+	}
+}
+
+/// Rejects an implementation that spells a call convention differing from its contract.
+/// @remarks Only an omitted callspec may inherit a contract's convention. An explicit
+/// `_targetcall` has the default convention's identity but still insists on it, so it
+/// does not inherit a nondefault interface or base convention.
+internal SemanticSignatureBindResult validateSemanticCallSpecContract(
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* implementation)
+{
+	if (implementation.callSpecName.length == 0 && !implementation.explicitTargetCall)
+		return { OperationStatus.OK };
+	fixed SemanticImplementationContract[2] contracts = default;
+	uint contractCount = semanticImplementationContracts(types, signatures, implementation,
+		contracts[..]);
+	for (uint index = 0; index < contractCount; index++)
+	{
+		SemanticSignatureDescriptor* required = signatures.signatureRef(contracts[index].member);
+		if (implementation.getCallSpecName().compareTo(required.getCallSpecName()) == 0)
+			continue;
+		SemanticSignatureDescriptor comparable = semanticWithContractCallSpec(implementation, required);
+		if (semanticImplementationMatches(types, signatures, &comparable, contracts[index]))
+			return signatureDescriptorFailureRelated(
+				SemanticSignatureDiagnosticCode.SPEC_ERROR, implementation,
+				implementation.span, { required.document, required.span },
+				(uint)SemanticSpecError.CALL_MISMATCH);
+	}
+	return { OperationStatus.OK };
+}
+
+/// Rejects an implementation that exists in fewer configurations than the slot it satisfies.
+/// @remarks The slot is required wherever its own requirements and the implementing type's
+/// requirements hold, so the implementation's availability must follow from both. An
+/// implementation available in more configurations than the slot is allowed.
+internal SemanticSignatureBindResult validateSemanticAvailabilityContract(
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* implementation)
+{
+	fixed SemanticImplementationContract[2] contracts = default;
+	uint contractCount = semanticImplementationContracts(types, signatures, implementation,
+		contracts[..]);
+	for (uint index = 0; index < contractCount; index++)
+	{
+		SemanticSignatureDescriptor* required = signatures.signatureRef(contracts[index].member);
+		if (semanticImplementationMatches(types, signatures, implementation, contracts[index])
+			&& !symbols.availabilityImplies(required.symbol, implementation.owner,
+				implementation.symbol))
+			return signatureDescriptorFailureRelated(
+				SemanticSignatureDiagnosticCode.NARROW_IMPLEMENTATION,
+				implementation, signatureSymbolById(symbols, implementation.symbol).nameSpan,
+				{ required.document, required.span });
+	}
+	return { OperationStatus.OK };
+}
+
+internal SemanticSignatureBindResult validateSemanticThrownContract(
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* implementation)
+{
+	fixed SemanticImplementationContract[2] contracts = default;
+	uint contractCount = semanticImplementationContracts(types, signatures, implementation,
+		contracts[..]);
+	for (uint index = 0; index < contractCount; index++)
+	{
+		SemanticSignatureDescriptor* required = signatures.signatureRef(contracts[index].member);
+		if (semanticImplementationMatches(types, signatures, implementation, contracts[index])
+			&& !semanticThrownParametersMatch(signatures, implementation, required))
+			return signatureDescriptorFailureRelated(
+				SemanticSignatureDiagnosticCode.INCOMPATIBLE_THROWN_CONTRACT,
+				implementation, implementation.span,
+				{ required.document, required.span });
+	}
+	return { OperationStatus.OK };
+}
+
+internal bool semanticCallableContractShapeMatches(
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* implementation,
+	SemanticSignatureDescriptor* required)
+{
+	// A `classtype*` result names the declaring class in each override, so two such results match.
+	bool classtypeResults = ((uint)implementation.flags & (uint)required.flags
+		& (uint)SemanticCallableFlags.RETURNS_CLASSTYPE) != 0;
+	if (implementation.kind != required.kind
+		|| !classtypeResults && implementation.resultType != required.resultType
+		|| implementation.genericParameterCount != required.genericParameterCount
+		|| implementation.propertyKind != required.propertyKind
+		|| implementation.getCallSpecName().compareTo(required.getCallSpecName()) != 0
+		|| semanticContractConstReceiver(signatures, implementation)
+			!= semanticContractConstReceiver(signatures, required))
+		return false;
+	uint implementationIndex = 0;
+	uint requiredIndex = 0;
+	while (true)
+	{
+		while (implementationIndex < implementation.parameterCount
+			&& (((uint)signatures.getParameter(implementation.id, implementationIndex).flags
+				& (uint)SemanticParameterFlags.THROWN) != 0
+				|| signatures.getParameter(implementation.id, implementationIndex).kind
+					== SemanticParameterKind.THIS))
+			implementationIndex++;
+		while (requiredIndex < required.parameterCount
+			&& (((uint)signatures.getParameter(required.id, requiredIndex).flags
+				& (uint)SemanticParameterFlags.THROWN) != 0
+				|| signatures.getParameter(required.id, requiredIndex).kind
+					== SemanticParameterKind.THIS))
+			requiredIndex++;
+		if (implementationIndex == implementation.parameterCount
+			|| requiredIndex == required.parameterCount)
+			return implementationIndex == implementation.parameterCount
+				&& requiredIndex == required.parameterCount;
+		SemanticParameterDescriptor actual = signatures.getParameter(
+			implementation.id, implementationIndex++);
+		SemanticParameterDescriptor expected = signatures.getParameter(
+			required.id, requiredIndex++);
+		bool classtypeParameters = ((uint)actual.flags & (uint)expected.flags
+			& (uint)SemanticParameterFlags.CLASSTYPE) != 0;
+		if (actual.kind != expected.kind || actual.flags != expected.flags
+			|| !classtypeParameters && actual.type != expected.type)
+			return false;
+	}
+	return false;
+}
+
+internal bool semanticThrownParametersMatch(
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* implementation,
+	SemanticSignatureDescriptor* required)
+{
+	uint implementationCount = 0;
+	uint requiredCount = 0;
+	for (uint implementationParameterIndex = 0;
+		implementationParameterIndex < implementation.parameterCount;
+		implementationParameterIndex++)
+		if (((uint)signatures.getParameter(implementation.id,
+			implementationParameterIndex).flags
+			& (uint)SemanticParameterFlags.THROWN) != 0)
+			implementationCount++;
+	for (uint requiredParameterIndex = 0;
+		requiredParameterIndex < required.parameterCount;
+		requiredParameterIndex++)
+		if (((uint)signatures.getParameter(required.id,
+			requiredParameterIndex).flags
+			& (uint)SemanticParameterFlags.THROWN) != 0)
+			requiredCount++;
+	if (implementationCount != requiredCount)
+		return false;
+	uint implementationIndex = 0;
+	for (uint requiredIndex = 0; requiredIndex < required.parameterCount; requiredIndex++)
+	{
+		SemanticParameterDescriptor expected = signatures.getParameter(required.id, requiredIndex);
+		if (((uint)expected.flags & (uint)SemanticParameterFlags.THROWN) == 0)
+			continue;
+		while (implementationIndex < implementation.parameterCount
+			&& ((uint)signatures.getParameter(implementation.id, implementationIndex).flags
+				& (uint)SemanticParameterFlags.THROWN) == 0)
+			implementationIndex++;
+		if (implementationIndex == implementation.parameterCount
+			|| signatures.getParameter(implementation.id, implementationIndex).type != expected.type)
+			return false;
+		implementationIndex++;
+	}
+	return true;
+}
+
+internal bool makeSemanticCallableName(
+	SemanticSignatureSet* signatures,
+	SemanticTypeSystem* types,
+	SemanticSignatureDescriptor* signature,
+	SemanticTypeId selector)
+{
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] typeName = default;
+	uint typeLength = 0;
+	if (types.copyTypeName(selector, typeName, out typeLength) != OperationStatus.OK
+		|| typeLength == 0)
+		return false;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] combined = default;
+	uint length = (uint)signature.sourceName.length;
+	if (length + typeLength > combined.length)
+		return false;
+	for (uint index = 0; index < length; index++)
+		combined[index] = signature.sourceName[index];
+	for (uint typeIndex = 0; typeIndex < typeLength; typeIndex++)
+	{
+		char value = typeName[typeIndex];
+		if (typeIndex == 0 && value >= 'a' && value <= 'z')
+			value = (char)(value - 'a' + 'A');
+		combined[length++] = value;
+	}
+	return signatures.storeName(combined[..length], out signature.callableName);
+}
+
+internal bool semanticParameterHasIndexAttribute(
+	SemanticSignatureSet* signatures,
+	SemanticSignatureId owner,
+	uint ordinal)
+{
+	SemanticSignatureDescriptor* signature = signatures.signatureRef(owner);
+	for (uint index = 0; index < signature.attributeCount; index++)
+	{
+		SemanticAttributeDescriptor attribute = signatures.getAttribute(owner, index);
+		if (attribute.parameterAttribute && attribute.parameterOrdinal == ordinal
+			&& (attribute.getName().compareTo("index") == 0
+				|| attribute.getName().compareTo("range") == 0))
+			return true;
+	}
+	return false;
+}

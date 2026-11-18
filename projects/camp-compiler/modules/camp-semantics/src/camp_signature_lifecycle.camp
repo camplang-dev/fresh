@@ -1,0 +1,520 @@
+namespace Camp;
+
+/// Reports whether the parameter [parameter] of the source tree [tree] is a within parameter.
+bool signatureParameterIsWithin(SyntaxTree* tree, SemanticParameterDescriptor parameter)
+{
+	return parameter.getKind() == SemanticParameterKind.WITHIN
+		|| parameter.getKind() == SemanticParameterKind.VALUE && tree.spanContainsWord(parameter.getSpan(), SyntaxWord.WITHIN);
+}
+
+/// Checks the parameters of an interface constructor and of a destructor: an interface constructor
+/// ends with its within parameter, and a destructor declares at most one parameter, a within one.
+internal SemanticSignatureBindResult validateSemanticLifecycleParameters(
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* signature)
+{
+	bool constructor = signature.kind == SemanticCallableKind.CONSTRUCTOR;
+	if (!constructor && signature.kind != SemanticCallableKind.DESTRUCTOR)
+		return { OperationStatus.OK };
+	SemanticTypeId owner = types.findBySymbol(signature.owner);
+	if (owner.isNone() || constructor && types.typeRef(owner).kind != SemanticTypeKind.INTERFACE)
+		return { OperationStatus.OK };
+	SyntaxTree* tree = signatureSourceTree(inputs, signature.document);
+	if (tree == null)
+		return { OperationStatus.OK };
+	SymbolDescriptor symbol = signatureSymbolById(symbols, signature.symbol);
+	SyntaxNodeDescriptor member = signatureSourceNode(tree, symbol.span, SyntaxNodeKind.MEMBER_DECLARATION);
+	SyntaxNodeDescriptor list = signatureDirectNode(tree, member, SyntaxNodeKind.PARAMETER_LIST, 0);
+	if (signature.parameterCount == 0)
+	{
+		if (!constructor || (uint)list.id == 0)
+			return { OperationStatus.OK };
+		return signatureSourceFailure(SemanticSignatureDiagnosticCode.INTERFACE_CONSTRUCTOR_WITHIN_MISSING,
+			signature.document, list.span);
+	}
+	SemanticParameterDescriptor last = signatures.getParameter(signature.id, signature.parameterCount - 1);
+	if (constructor)
+		return signatureParameterIsWithin(tree, last) ? { OperationStatus.OK }
+			: signatureSourceFailure(SemanticSignatureDiagnosticCode.INTERFACE_CONSTRUCTOR_WITHIN_POSITION,
+				signature.document, last.nameSpan);
+	if (signature.parameterCount > 1 && (uint)list.id != 0)
+		return signatureSourceFailure(SemanticSignatureDiagnosticCode.DESTRUCTOR_PARAMETER_COUNT,
+			signature.document, list.span);
+	return signatureParameterIsWithin(tree, last) ? { OperationStatus.OK }
+		: signatureSourceFailure(SemanticSignatureDiagnosticCode.DESTRUCTOR_PARAMETER_NOT_WITHIN,
+			signature.document, last.nameSpan);
+}
+
+/// Reports whether [signature] declares a within parameter, and returns the first one in [found].
+internal bool signatureDeclaresWithin(
+	SyntaxTree* tree,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* signature,
+	out SemanticParameterDescriptor found)
+{
+	found = default;
+	for (uint ordinal = 0; ordinal < signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature.id, ordinal);
+		if (signatureParameterIsWithin(tree, parameter))
+		{
+			found = parameter;
+			return true;
+		}
+	}
+	return false;
+}
+
+/// Reports whether a constructor or destructor was written in source and not generated for its class.
+bool signatureIsAuthoredLifecycle(SymbolIndex* symbols, SemanticSignatureDescriptor* signature)
+{
+	return (signature.kind == SemanticCallableKind.CONSTRUCTOR
+			|| signature.kind == SemanticCallableKind.DESTRUCTOR)
+		&& signatureSymbolById(symbols, signature.symbol).getContract().getOrigin()
+			!= SymbolOriginKind.DECLARATION_EXPANSION;
+}
+
+/// Returns the token naming the field a retained allocator generates, the last identifier written
+/// in the parameter after `this.`, or an empty token when there is none.
+SyntaxToken signatureRetainedAllocatorName(SyntaxTree* tree, SemanticParameterDescriptor parameter)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	SyntaxToken found = default;
+	for (uint index = bodyTokenIndexAtOrAfter(lexical, parameter.getSpan().start); index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		lexical.getToken(index, out token);
+		if (token.span.start >= parameter.getSpan().start + parameter.getSpan().length)
+			break;
+		if (signatureSpanContains(parameter.getSpan(), token.span)
+			&& token.kind == SyntaxTokenKind.IDENTIFIER)
+			found = token;
+	}
+	return found;
+}
+
+/// Returns the span a retained allocator diagnostic points at, the name written after `this.`.
+TextSpan signatureRetainedAllocatorSpan(SyntaxTree* tree, SemanticParameterDescriptor parameter)
+{
+	SyntaxToken name = signatureRetainedAllocatorName(tree, parameter);
+	return name.span.length == 0 ? parameter.getSpan() : name.span;
+}
+
+/// Checks where `within this.allocator` is written. Only a class constructor can retain an
+/// allocator, a class retains one, and the field it generates cannot share the name of a field the
+/// class declares.
+internal SemanticSignatureBindResult validateSemanticRetainedAllocator(
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* signature)
+{
+	if (signatureSymbolById(symbols, signature.symbol).getContract().getOrigin()
+		== SymbolOriginKind.DECLARATION_EXPANSION)
+		return { OperationStatus.OK };
+	SyntaxTree* tree = signatureSourceTree(inputs, signature.document);
+	if (tree == null)
+		return { OperationStatus.OK };
+	SemanticTypeId owner = types.findBySymbol(signature.owner);
+	SemanticTypeKind ownerKind = owner.isNone() ? SemanticTypeKind.NONE : types.typeRef(owner).kind;
+	uint retained = 0;
+	for (uint ordinal = 0; ordinal < signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature.id, ordinal);
+		if (!signatureParameterIsWithin(tree, parameter) || !parameter.retainsAllocator())
+			continue;
+		TextSpan span = signatureRetainedAllocatorSpan(tree, parameter);
+		SyntaxToken retainedName = signatureRetainedAllocatorName(tree, parameter);
+		if (signature.kind != SemanticCallableKind.CONSTRUCTOR)
+			return signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.NON_CONSTRUCTOR_RETAINS_ALLOCATOR,
+				signature.document, span);
+		if (ownerKind == SemanticTypeKind.STRUCT)
+			return signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.STRUCT_CONSTRUCTOR_RETAINS_ALLOCATOR,
+				signature.document, span);
+		if (ownerKind != SemanticTypeKind.CLASS)
+			continue;
+		retained++;
+		if (retained > 1)
+			return signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.MULTIPLE_RETAINED_ALLOCATORS,
+				signature.document, span);
+		for (uint index = 0; index < types.getFieldCount(); index++)
+		{
+			SemanticFieldDescriptor field = types.getField(index);
+			if (field.owner != owner || field.isStaticMember()
+				|| (uint)field.getSymbol() != 0 && (uint)field.getSymbol() <= symbols.getSymbolCount()
+				&& symbols.getSymbol((uint)field.getSymbol() - 1).getContract().getOrigin()
+					== SymbolOriginKind.DECLARATION_EXPANSION)
+				continue;
+			if (signatureTokenEquals(tree, retainedName, field.name()))
+				return signatureSourceFailure(
+					SemanticSignatureDiagnosticCode.RETAINED_ALLOCATOR_FIELD_COLLISION,
+					signature.document, span);
+		}
+	}
+	return { OperationStatus.OK };
+}
+
+/// Rejects a within parameter that declares a default value: its value comes from an explicit
+/// within context.
+internal SemanticSignatureBindResult validateSemanticWithinParameterDefault(
+	SymbolIndexInput[] inputs,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* signature)
+{
+	SyntaxTree* tree = signatureSourceTree(inputs, signature.document);
+	if (tree == null)
+		return { OperationStatus.OK };
+	for (uint ordinal = 0; ordinal < signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature.id, ordinal);
+		if (parameter.hasDefault() && signatureParameterIsWithin(tree, parameter))
+			return signatureSourceFailure(SemanticSignatureDiagnosticCode.WITHIN_PARAMETER_DEFAULT,
+				signature.document, parameter.defaultSpan);
+	}
+	return { OperationStatus.OK };
+}
+
+/// Reports a parameter that takes a class or a fixed struct by value; both are passed by reference.
+/// An extern declaration is exempt because its native representation may own a compatible value.
+internal SemanticSignatureBindResult validateSemanticByValueParameters(
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* signature)
+{
+	if (((uint)signature.flags & (uint)SemanticCallableFlags.EXTERN) != 0)
+		return { OperationStatus.OK };
+	for (uint ordinal = 0; ordinal < signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature.id, ordinal);
+		if (parameter.kind != SemanticParameterKind.VALUE || parameter.type.isNone()
+			|| ((uint)parameter.flags & ((uint)SemanticParameterFlags.IN
+				| (uint)SemanticParameterFlags.OUT)) != 0)
+			continue;
+		SemanticTypeDescriptor* type = types.typeRef(semanticUnqualifiedType(types, parameter.type));
+		if (type.kind == SemanticTypeKind.CLASS
+			|| (type.kind == SemanticTypeKind.STRUCT && type.fixedStorage))
+			return signatureSourceFailure(SemanticSignatureDiagnosticCode.BY_VALUE_PARAMETER,
+				signature.document, parameter.nameSpan);
+	}
+	return { OperationStatus.OK };
+}
+
+/// Checks the written shape of a destructor and of an extern class lifecycle member. A destructor
+/// names no return type, even `void`, and the constructors and destructors of an extern class are
+/// extern declarations, never Camp bodies.
+internal SemanticSignatureBindResult validateSemanticLifecycleDeclaration(
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* signature)
+{
+	bool constructor = signature.kind == SemanticCallableKind.CONSTRUCTOR;
+	if (!constructor && signature.kind != SemanticCallableKind.DESTRUCTOR)
+		return { OperationStatus.OK };
+	SymbolDescriptor symbol = signatureSymbolById(symbols, signature.symbol);
+	if (symbol.getContract().getOrigin() == SymbolOriginKind.DECLARATION_EXPANSION)
+		return { OperationStatus.OK };
+	SyntaxTree* tree = signatureSourceTree(inputs, signature.document);
+	if (tree == null)
+		return { OperationStatus.OK };
+	SyntaxNodeDescriptor member = signatureSourceNode(tree, symbol.span,
+		SyntaxNodeKind.MEMBER_DECLARATION);
+	if ((uint)member.id == 0)
+		return { OperationStatus.OK };
+	// A type written after the parameter list is a callable newtype ascription, which neither a
+	// constructor nor a destructor accepts.
+	SyntaxNodeDescriptor parameters = signatureDirectNode(tree, member, SyntaxNodeKind.PARAMETER_LIST, 0);
+	for (uint typeOrdinal = 0; (uint)parameters.id != 0 && typeOrdinal < 3; typeOrdinal++)
+	{
+		SyntaxNodeDescriptor written = signatureFirstTypeNode(tree, member, typeOrdinal);
+		if ((uint)written.id != 0 && written.span.start >= parameters.span.start + parameters.span.length)
+			return signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.LIFECYCLE_CALLABLE_ASCRIPTION,
+				signature.document, written.span);
+	}
+	if (!constructor)
+	{
+		SyntaxNodeDescriptor result = signatureFirstTypeNode(tree, member, 0);
+		if ((uint)result.id != 0)
+			return signatureSourceFailure(SemanticSignatureDiagnosticCode.DESTRUCTOR_RETURN_TYPE,
+				signature.document, result.span);
+	}
+	SemanticTypeId owner = types.findBySymbol(signature.owner);
+	if (owner.isNone())
+		return { OperationStatus.OK };
+	// A static field named like the helper this member generates collides with it.
+	if (((uint)signature.flags & (uint)SemanticCallableFlags.GENERATED) == 0)
+		for (uint index = 0; index < types.getFieldCount(); index++)
+		{
+			SemanticFieldDescriptor field = types.getField(index);
+			if (field.owner != owner || !field.isStaticMember() || (uint)field.getSymbol() == 0
+				|| (uint)field.getSymbol() > symbols.getSymbolCount()
+				|| field.name().compareTo(constructor ? "create" : "destroy") != 0)
+				continue;
+			SymbolDescriptor fieldSymbol = symbols.getSymbol((uint)field.getSymbol() - 1);
+			if (!signatureHasDiagnosticAt(signatures, fieldSymbol.document, fieldSymbol.nameSpan))
+				return signatureSourceFailure(
+					SemanticSignatureDiagnosticCode.LIFECYCLE_HELPER_COLLISION,
+					fieldSymbol.document, fieldSymbol.nameSpan);
+		}
+	if (!types.typeRef(owner).externStorage
+		|| ((uint)signature.flags & (uint)SemanticCallableFlags.EXTERN) != 0)
+		return { OperationStatus.OK };
+	return signatureSourceFailure(SemanticSignatureDiagnosticCode.EXTERN_LIFECYCLE_NOT_EXTERN,
+		signature.document, symbol.nameSpan);
+}
+
+/// Checks how the constructors and destructors of one class agree on their within parameters. A
+/// root class whose constructors declare within gives its destructor one and the other way round,
+/// unless the class retains its allocator, which then must not give the destructor one. A class
+/// derived from one with a within constructor declares within in its constructors, and a derived
+/// class cannot retain an allocator. The destructor of a derived class follows the root's
+/// destructor instead, which `validateSemanticVirtualHierarchy` checks.
+internal SemanticSignatureBindResult validateSemanticClassLifecycle(
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* signature)
+{
+	if (!signatureIsAuthoredLifecycle(symbols, signature))
+		return { OperationStatus.OK };
+	SemanticTypeId owner = types.findBySymbol(signature.owner);
+	if (owner.isNone() || types.typeRef(owner).kind != SemanticTypeKind.CLASS)
+		return { OperationStatus.OK };
+	SyntaxTree* tree = signatureSourceTree(inputs, signature.document);
+	if (tree == null)
+		return { OperationStatus.OK };
+	bool retains = false;
+	bool constructorWithin = false;
+	bool destructorWithin = false;
+	for (uint index = 0; index < signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor* member = signatures.signatureRefAt(index);
+		SyntaxTree* memberTree = member.owner == signature.owner
+			&& signatureIsAuthoredLifecycle(symbols, member)
+			? signatureSourceTree(inputs, member.document) : null;
+		if (memberTree == null)
+			continue;
+		SemanticParameterDescriptor memberWithin = default;
+		bool declares = signatureDeclaresWithin(memberTree, signatures, member, out memberWithin);
+		if (member.kind == SemanticCallableKind.DESTRUCTOR)
+			destructorWithin = destructorWithin || declares;
+		else
+		{
+			constructorWithin = constructorWithin || declares;
+			retains = retains || declares && memberWithin.retainsAllocator();
+		}
+	}
+	SymbolDescriptor symbol = signatureSymbolById(symbols, signature.symbol);
+	SemanticParameterDescriptor written = default;
+	bool declaresWithin = signatureDeclaresWithin(tree, signatures, signature, out written);
+	SemanticTypeId baseClass = types.getBaseClass(owner);
+	if (signature.kind == SemanticCallableKind.DESTRUCTOR)
+	{
+		if (retains && declaresWithin)
+			return signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.RETAINED_DESTRUCTOR_WITHIN,
+				signature.document, written.getSpan());
+		if (baseClass.isNone() && !retains && constructorWithin && !declaresWithin)
+			return signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.CLASS_DESTRUCTOR_WITHIN_REQUIRED,
+				signature.document, symbol.nameSpan);
+		return { OperationStatus.OK };
+	}
+	if (declaresWithin && written.retainsAllocator() && !baseClass.isNone())
+		return signatureSourceFailure(
+			SemanticSignatureDiagnosticCode.DERIVED_CONSTRUCTOR_RETAINS_ALLOCATOR,
+			signature.document, signatureRetainedAllocatorSpan(tree, written));
+	if (baseClass.isNone() && !retains && destructorWithin && !declaresWithin)
+		return signatureSourceFailure(
+			SemanticSignatureDiagnosticCode.CLASS_CONSTRUCTOR_WITHIN_REQUIRED,
+			signature.document, symbol.nameSpan);
+	if (baseClass.isNone() || declaresWithin)
+		return { OperationStatus.OK };
+	for (uint index = 0; index < signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor* baseMember = signatures.signatureRefAt(index);
+		if (baseMember.kind != SemanticCallableKind.CONSTRUCTOR
+			|| baseMember.owner != types.typeRef(baseClass).symbol)
+			continue;
+		SyntaxTree* baseTree = signatureSourceTree(inputs, baseMember.document);
+		SemanticParameterDescriptor ignored = default;
+		if (baseTree != null && signatureDeclaresWithin(baseTree, signatures, baseMember, out ignored))
+			return signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.DERIVED_CONSTRUCTOR_WITHIN_REQUIRED,
+				signature.document, symbol.nameSpan);
+	}
+	return { OperationStatus.OK };
+}
+
+/// Appends to [found] the constructed interfaces [type] implements through the interfaces its
+/// declaration lists and, with each step's arguments substituted, those its base classes list.
+uint collectImplementedInterfaceConstructions(
+	SemanticTypeSystem* types,
+	SemanticTypeId type,
+	SemanticTypeId[] found,
+	uint count)
+{
+	SemanticTypeId current = type;
+	for (uint depth = 0; depth <= types.getClassRelationCount() && !current.isNone(); depth++)
+	{
+		SemanticTypeDescriptor* step = types.typeRef(current);
+		SemanticTypeId definition = step.kind == SemanticTypeKind.GENERIC_INSTANCE
+			? step.relatedType : current;
+		for (uint relationIndex = 0; relationIndex < types.getInterfaceRelationCount(); relationIndex++)
+		{
+			SemanticTypeRelation relation = types.getInterfaceRelation(relationIndex);
+			if (relation.getSource() != definition)
+				continue;
+			fixed SemanticTypeId[32] layout = default;
+			uint layoutCount = types.collectInterfaceLayout(relation.getTarget(), layout[..]);
+			for (uint layoutIndex = 0; layoutIndex < layoutCount && count < found.length; layoutIndex++)
+			{
+				SemanticTypeId entry = layout[layoutIndex];
+				if (types.typeRef(entry).kind != SemanticTypeKind.GENERIC_INSTANCE)
+					continue;
+				if (definition != current)
+					entry = types.substituteGenericInstanceType(current, entry);
+				found[count++] = entry;
+			}
+		}
+		current = types.resolveBaseClass(current);
+	}
+	return count;
+}
+
+/// Checks that a type implements one construction of each generic interface, however it reaches
+/// the interface: listed directly, through a base interface, or through a base class.
+internal SemanticSignatureBindResult validateSemanticInterfaceConstructions(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures)
+{
+	for (uint relationIndex = 0;
+		relationIndex < types.getInterfaceRelationCount(); relationIndex++)
+	{
+		SemanticTypeId source = types.getInterfaceRelation(relationIndex).getSource();
+		bool seen = false;
+		for (uint earlier = 0; earlier < relationIndex && !seen; earlier++)
+			seen = types.getInterfaceRelation(earlier).getSource() == source;
+		SemanticTypeDescriptor* concrete = types.typeRef(source);
+		if (seen || concrete.externStorage || (uint)concrete.symbol == 0)
+			continue;
+		fixed SemanticTypeId[32] found = default;
+		uint count = collectImplementedInterfaceConstructions(types, source, found[..], 0);
+		bool conflict = false;
+		for (uint first = 0; first < count && !conflict; first++)
+			for (uint second = first + 1; second < count && !conflict; second++)
+				conflict = found[first] != found[second]
+					&& types.interfaceDefinition(found[first]) == types.interfaceDefinition(found[second]);
+		if (!conflict)
+			continue;
+		SymbolDescriptor concreteSymbol = signatureSymbolById(symbols, concrete.symbol);
+		if (signatureRecordFailure(signatures, signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.DUPLICATE_INTERFACE_CONSTRUCTION,
+				concreteSymbol.document, concreteSymbol.nameSpan)))
+			return signatureFirstFailure(signatures);
+	}
+	return { OperationStatus.OK };
+}
+
+internal SemanticSignatureBindResult validateSemanticInterfaceImplementations(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SemanticSignatureSet* signatures)
+{
+	for (uint relationIndex = 0;
+		relationIndex < types.getInterfaceRelationCount(); relationIndex++)
+	{
+		SemanticTypeRelation declared = types.getInterfaceRelation(relationIndex);
+		SemanticTypeDescriptor* concrete = types.typeRef(declared.getSource());
+		// A native class supplies its interface accessor itself; it declares no members for it.
+		if (concrete.externStorage)
+			continue;
+		// A type already rejected for its interface constructions reports no member errors.
+		SymbolDescriptor concreteName = signatureSymbolById(symbols, concrete.symbol);
+		if (signatureHasDiagnosticAt(signatures, concreteName.document, concreteName.nameSpan))
+			continue;
+		// The type implements the members of the interface it names and of every base of it.
+		fixed SemanticTypeId[32] layout = default;
+		uint layoutCount = types.collectInterfaceLayout(declared.getTarget(), layout[..]);
+		for (uint layoutIndex = 0; layoutIndex < layoutCount; layoutIndex++)
+		{
+			SemanticTypeRelation relation = { declared.getSource(), layout[layoutIndex] };
+			SemanticTypeDescriptor* interfaceType = types.typeRef(types.interfaceDefinition(
+				layout[layoutIndex]));
+			if ((uint)concrete.symbol == 0 || (uint)interfaceType.symbol == 0)
+				continue;
+			for (uint requiredIndex = 0;
+				requiredIndex < signatures.getSignatureCount(); requiredIndex++)
+			{
+				SemanticSignatureDescriptor* required = signatures.signatureRefAt(requiredIndex);
+				SemanticSignatureBindResult method = validateSemanticInterfaceMethod(
+					types, symbols, signatures, relation, *concrete, *interfaceType, required);
+				if (!method.succeeded() && signatureRecordFailure(signatures, method))
+					return signatureFirstFailure(signatures);
+			}
+		}
+	}
+	return signatures.getDiagnosticCount() == 0 ? { OperationStatus.OK }
+		: signatureFirstFailure(signatures);
+}
+
+/// Checks that the function which defaults an interface member takes the interface pointer first,
+/// then the member's own parameters, and returns the member's result. Generic interfaces are left
+/// to the constructed-relation checks.
+internal SemanticSignatureBindResult validateSemanticSlotDefaults(
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures)
+{
+	for (uint index = 0; index < signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor* slot = signatures.signatureRefAt(index);
+		if (((uint)slot.flags & (uint)SemanticCallableFlags.DEFAULTED_SLOT) == 0)
+			continue;
+		SemanticSignatureDescriptor* target = signatures.signatureRef(signatures.findBySymbol(slot.slotDefault));
+		SemanticTypeId interfaceType = types.findBySymbol(slot.owner);
+		if (target.id.isNone() || interfaceType.isNone() || types.typeRef(interfaceType).genericArity != 0
+			|| slot.genericParameterCount != 0)
+			continue;
+		fixed SemanticParameterDescriptor[32] given = default;
+		fixed SemanticParameterDescriptor[32] expected = default;
+		uint givenCount = 0;
+		for (uint ordinal = 0; ordinal < target.parameterCount; ordinal++)
+		{
+			SemanticParameterDescriptor parameter = signatures.getParameter(target.id, ordinal);
+			if (((uint)parameter.flags & (uint)SemanticParameterFlags.THROWN) != 0)
+				continue;
+			if (givenCount == given.length)
+				break;
+			given[givenCount++] = parameter;
+		}
+		uint expectedCount = semanticContractParameters(signatures, slot, expected[..]);
+		SemanticTypeId receiver = types.pointer(interfaceType).type;
+		bool matches = expectedCount != uint.MAX && givenCount == expectedCount + 1
+			&& (semanticContractConstReceiver(signatures, slot)
+				|| semanticCallableComponentsCompatible(types, given[0].type, receiver, false, null, 0,
+					SEMANTIC_VARIANCE_CONTRAVARIANT))
+			&& semanticCallableComponentsCompatible(types, target.resultType, slot.resultType, true, null, 0,
+				SEMANTIC_VARIANCE_COVARIANT);
+		for (uint ordinal = 0; matches && ordinal < expectedCount; ordinal++)
+			matches = ((uint)given[ordinal + 1].flags & ((uint)SemanticParameterFlags.IN | (uint)SemanticParameterFlags.OUT))
+					== ((uint)expected[ordinal].flags & ((uint)SemanticParameterFlags.IN | (uint)SemanticParameterFlags.OUT))
+				&& semanticCallableComponentsCompatible(types, given[ordinal + 1].type,
+					expected[ordinal].type, false, null, 0, SEMANTIC_VARIANCE_CONTRAVARIANT);
+		if (!matches && signatureRecordFailure(signatures, signatureDescriptorFailure(
+			SemanticSignatureDiagnosticCode.SLOT_DEFAULT_MISMATCH, slot, slot.slotDefaultSpan)))
+			return signatureFirstFailure(signatures);
+	}
+	return signatures.getDiagnosticCount() == 0 ? { OperationStatus.OK }
+		: signatureFirstFailure(signatures);
+}
