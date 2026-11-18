@@ -98,23 +98,15 @@ internal struct ScalarBodyState
 	LoweringValueId returnCompanionAddress;
 	// The context a lambda that captures something receives first, as the address of its slots.
 	LoweringValueId contextValue;
-	fixed LoweringValueId[32] returnPointerAddresses;
+	// The addresses of the middle leaves of a distributive result, indexed by leaf; sized from the result.
+	Table<LoweringValueId> returnPointerAddresses;
 	LoweringValueId resultStorage;
 	// The caller's result storage, handed to the erased-result call being returned.
 	LoweringValueId forwardedResult;
 	// Ordinary expandable locals passed to an erased `out` through a temporary, copied back
 	// once the call returns.
-	fixed SemanticExecutableValueId[16] copyBackArguments;
-	fixed SemanticTypeId[16] copyBackStorage;
-	fixed LoweringValueId[16] copyBackAddresses;
-	fixed LoweringValueId[16] copyBackTargets;
-	fixed LoweringValueId[16] copyBackCompanions;
-	uint copyBackCount;
-	fixed LoweringValueId[32] capabilityValues;
-	fixed SemanticTypeId[32] capabilityTypes;
-	fixed SemanticTypeId[32] capabilityInterfaceTypes;
-	fixed SemanticParameterKind[32] capabilityKinds;
-	uint capabilityCount;
+	Table<ScalarCopyBack> copyBacks;
+	Table<ScalarCapability> capabilities;
 	// The statement being lowered, which locates the exits an expression produces.
 	uint currentStatement;
 	// The `try` statements with a `finally`, in lowering order. Each has a hidden selector local
@@ -124,23 +116,56 @@ internal struct ScalarBodyState
 	LoweringLocalId[] finallySelectors;
 	LoweringBlockId[] finallyDispatch;
 	uint[] finallyNextCodes;
+	// Scratch for the slots of the `finally` statements a statement crosses, one per `finally` of the body.
+	uint[] crossedScratch;
 	uint finallyCount;
 	// Exits that pass through a `finally` body: the body they wait for, the selector value that
 	// names them, and what happens once that body completes.
-	// Sized from the body: each exit source registers at most one exit per crossed `finally`.
-	uint[] exitSlots;
-	uint[] exitCodes;
-	uint[] exitKinds;
-	LoweringBlockId[] exitTargets;
-	uint[] exitNextSlots;
-	uint[] exitNextCodes;
-	uint exitCount;
+	Table<ScalarExit> exits;
 	LoweringLocalId returnValueLocal;
 	// Owned allocations saved in a hidden local because a later release could not read the value
 	// itself: the executable local that owns the allocation, and the slot holding its pointer.
-	fixed uint[16] spilledOwners;
-	fixed LoweringLocalId[16] spilledSlots;
-	uint spilledCount;
+	Table<ScalarSpilledOwner> spilled;
+}
+
+/// An exit waiting for a `finally` body: the body's slot, the selector value that names the exit, its
+/// kind, its target block, and the next `finally` body (and its selector value) when more follow.
+internal struct ScalarExit
+{
+	uint slot;
+	uint code;
+	uint kind;
+	LoweringBlockId target;
+	uint nextSlot;
+	uint nextCode;
+}
+
+/// An erased `out` argument passed through a temporary: its executable value, the temporary's storage
+/// type and address, and where the result is copied back.
+internal struct ScalarCopyBack
+{
+	SemanticExecutableValueId argument;
+	SemanticTypeId storage;
+	LoweringValueId address;
+	LoweringValueId target;
+	LoweringValueId companion;
+}
+
+/// A capability parameter of the body: its value, the type it describes, the interface it witnesses
+/// (for `vtableof`), and which kind it is.
+internal struct ScalarCapability
+{
+	LoweringValueId value;
+	SemanticTypeId type;
+	SemanticTypeId interfaceType;
+	SemanticParameterKind kind;
+}
+
+/// An owned allocation saved in a hidden local: the owning executable local and the slot.
+internal struct ScalarSpilledOwner
+{
+	uint owner;
+	LoweringLocalId slot;
 }
 
 /// What an exit does once every `finally` body it passes through has completed.
@@ -690,19 +715,11 @@ bool lowerScalarDemandBodyCollect(ScalarLoweringState* state, SemanticSignatureI
 				if (executable.getStatement(statementIndex).getKind() == SemanticExecutableStatementKind.FINALLY)
 					finallyStatements++;
 			uint finallyCapacity = finallyStatements == 0 ? 1 : finallyStatements;
-			uint crossedLimit = finallyStatements < 16 ? finallyStatements : 16;
-			uint exitCapacity = (executable.getStatementCount() + executable.getValueCount()) * 2
-				* (crossedLimit == 0 ? 1 : crossedLimit) + 1;
 			uint[] finallyTries = new uint[finallyCapacity] finally delete;
 			LoweringLocalId[] finallySelectors = new LoweringLocalId[finallyCapacity] finally delete;
 			LoweringBlockId[] finallyDispatch = new LoweringBlockId[finallyCapacity] finally delete;
 			uint[] finallyNextCodes = new uint[finallyCapacity] finally delete;
-			uint[] exitSlots = new uint[exitCapacity] finally delete;
-			uint[] exitCodes = new uint[exitCapacity] finally delete;
-			uint[] exitKinds = new uint[exitCapacity] finally delete;
-			LoweringBlockId[] exitTargets = new LoweringBlockId[exitCapacity] finally delete;
-			uint[] exitNextSlots = new uint[exitCapacity] finally delete;
-			uint[] exitNextCodes = new uint[exitCapacity] finally delete;
+			uint[] crossedScratch = new uint[finallyCapacity] finally delete;
 		if (statementBlocks.elements == null
 			|| (executable.getLocalCount() != 0 && locals.elements == null)
 			|| (executable.getLocalCount() != 0 && companionLocals.elements == null)
@@ -717,9 +734,7 @@ bool lowerScalarDemandBodyCollect(ScalarLoweringState* state, SemanticSignatureI
 			|| (executable.getLocalCount() != 0 && lambdaHeld.elements == null)
 			|| finallyTries.elements == null || finallySelectors.elements == null
 			|| finallyDispatch.elements == null || finallyNextCodes.elements == null
-			|| exitSlots.elements == null || exitCodes.elements == null || exitKinds.elements == null
-			|| exitTargets.elements == null || exitNextSlots.elements == null
-			|| exitNextCodes.elements == null)
+			|| crossedScratch.elements == null)
 		{
 			scalarFail(state, CAPACITY_EXCEEDED, body);
 			return false;
@@ -754,15 +769,20 @@ bool lowerScalarDemandBodyCollect(ScalarLoweringState* state, SemanticSignatureI
 				.dispatchStub = dispatchStub,
 				.factoryBody = factoryBody, .factoryInterrupted = factoryInterrupted,
 				.finallyTries = finallyTries, .finallySelectors = finallySelectors,
-				.finallyDispatch = finallyDispatch, .finallyNextCodes = finallyNextCodes,
-				.exitSlots = exitSlots, .exitCodes = exitCodes, .exitKinds = exitKinds,
-				.exitTargets = exitTargets, .exitNextSlots = exitNextSlots,
-				.exitNextCodes = exitNextCodes,
+				.finallyDispatch = finallyDispatch, .crossedScratch = crossedScratch, .finallyNextCodes = finallyNextCodes,
 				.rootInit = kind == LoweringDemandKind.REQUESTED && !implementation
 					&& !dispatchStub && scalarNeedsVtableInit(state, body) };
 		uint bodyAllocates = state.heapAllocateUses;
 		uint bodyReleases = state.heapReleaseUses;
 		lowerScalarBody(&local);
+		within (state.allocator)
+		{
+			local.returnPointerAddresses.release();
+			local.copyBacks.release();
+			local.capabilities.release();
+			local.spilled.release();
+			local.exits.release();
+		}
 		if (state.failed || dispatchStub)
 			return false;
 		if (!scalarAddHeapDependencies(state, bodyAllocates, bodyReleases, dependencies))
