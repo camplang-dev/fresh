@@ -335,14 +335,18 @@ Work, staged so that each step builds and passes:
 
 Completion criteria:
 
-- [ ] No semantic record has an inline text buffer.
-- [ ] `getType` by value is gone from the binders.
-- [ ] 366c is submitted as `review`.
-- [ ] `probe-limits.sh` passes in Debug and Release on macOS, and the outcome gives
+- [x] No semantic record has an inline text buffer (stored records; see the outcome and Q-08 for the evaluator's working value).
+- [x] `getType` by value is gone from the binders.
+- [x] 366c is submitted as `review`.
+- [x] `probe-limits.sh` passes in Debug and Release on macOS, and the outcome gives
   the frame sizes of the recursive binder functions before and after.
-- [ ] The output comparison is identical to the baseline.
+- [x] The output comparison is identical to the baseline.
 
-Outcome: pending.
+Outcome: ready for review; commits `b6a9ee5b` (step 1), `33bd2c5a`, `670b656b`, `919329ae`, `090153ee`, `45ea1927`, `37e40719` (step 2), `361097f3`, `40f22f11` (step 3) and the stage commit.
+Step 1: type descriptors live in fixed 256-entry pages that never move; `typeRef(id)` and `typeKind(id)` borrow, `getType` stays as the copying public form, and the 44 binder files use the borrowing forms. A slice assignment whose target has a side effect ran the effect twice while the page table grew (BUG-595, filed in dev); the table now takes the index first.
+Step 2: `Table<T>` (camp-core, the H5 table type) and `NameTable` with `NameId` (camp-core): text is interned once, equality is by ID, long text has no cap. The five owners (type system, signature set, body analysis, constant set, executable body) intern into a `NameTable`; `SemanticNameStore` is gone. Records hold views into it or into the source: type descriptors, parameters, attributes, locals, captures, constants, configuration values, spec results, name references and import aliases. 366c: attribute arguments and parameter defaults are no longer capped at 256 characters (`semanticsLongAttributeArgument` tests 300 characters). Left: the constant evaluator's transient `ConstantValue` still holds a 192-character text buffer and a 16-step program; it is a stack value of the folder, not a stored record, and moving it needs a residual pool through the whole evaluator (queue Q-08, COMPLEXITY).
+Step 3: signature descriptors live in 128-entry pages as well; `signatureRef`, `signatureRefAt` borrow, binder parameters and the body, executable and expression states hold pointers, and the public entry points other modules call (`substituteSemanticParameterType`, `semanticWitnessInterface`, `projectSemanticOpaqueCallable`, the heap/escaped/receiver helpers) keep a by-value form that forwards. Editing in place went wrong once: a driver that sets `propertyKind` after the append must keep a copy, because `updateSignature` compares the slot with the copy to decide whether the accessor index is stale; the drivers keep copies and the set never writes through the empty descriptor.
+Frame sizes (x86-64 `subq` in the prologue, `tmp/BETA-022/h4/frames.sh`): all functions, Debug 1,547,328 → 1,311,408 bytes (-15%), Release 876,312 → 726,288 (-17%). Recursive binder functions: `bindSemanticBodyCore` (Debug) 3968 → 3232, `describeSemanticExpression` (Release) 1512 → 728, `lifetimeCheckCall` (Release) 4072 → 3160, `bindSemanticLambdaSignature` (Debug) 1120 → 800, (Release) 968 → 648. The largest frame in the compiler stays about 4,070 bytes (`validateCampMetadataInput`, `compilationDescribeTest`; not binder recursion). `probe-limits.sh` at 8192 KB stack: Release 30 probes 0 failed, Debug 30 probes 0 failed. Comparison with `4e053951`: 0 of 1029 differ. Tests: camp-semantics 46, camp-expansion 6, camp-lowering 40, camp-metadata 31 pass; golden groups 01 to 24 (Debug) pass.
 
 ## H5: one growable table, and no fixed per-body tables
 
