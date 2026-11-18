@@ -479,10 +479,28 @@ May run any time after H0.
 
 Completion criteria:
 
-- [ ] No build file is read as text in `camp-cli`.
-- [ ] `tools/run-cli-parity.sh` passes for the groups that cover build files.
+- [x] No build file is read as text in `camp-cli`.
+- [x] `tools/run-cli-parity.sh` passes for the groups that cover build files.
 
-Outcome: pending.
+Outcome: `camp_cli_build.camp` no longer flattens, scans or edits build text. It reads each
+build file's bytes as an opaque document (file I/O stays in the CLI: `camp-build` is a closed,
+I/O-free model) and hands the closed set to `camp-build`. New `camp-build` public functions:
+`nextBuildArgumentFile` (selected `@` references of a document, target conditions evaluated),
+`nextBuildSourcePattern` (source patterns of a flattened document), and an
+`implicitStandardLibrary` parameter on `expandBuildRequestUniverse`, which appends
+`--project-reference=<relative path>:static` to every module that neither writes `--nostdlib`
+nor already references a build file named like the library's. The CLI's frame stack,
+`parseCampCliSourcePattern`, line scanners and implicit-reference text append are gone; the
+CLI universe keeps the raw documents and exposes the expanded universe through its accessors.
+Fixed on the way: a blank or comment-only line in an `@` response file failed expansion with
+`OUTPUT_LIMIT` (`appendRebasedBuildRequestLine` treated a tokenless line as a path directive);
+`buildRequestResponseCommentLines` covers it. Two intended differences: response-file path
+directives are now rebased relative to the response file (the service already did this; the
+only response files in the tree sit beside their includer, so output is unchanged), and a
+missing explicit source file is reported by the model as a build diagnostic instead of a
+generic load failure. Checks: camp-build 20, camp-cli 68, camp-service 79 module tests pass;
+`run-cli-parity.sh` 30 (default) and 176 (groups 01, 02, 06, 08, 09, 15, 18, 23, 24, every
+golden) pass; output comparison against `4e053951`: 0 of 1029 differ.
 
 ## HQ: the closing gate
 

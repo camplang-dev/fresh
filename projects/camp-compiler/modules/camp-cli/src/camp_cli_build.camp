@@ -4,7 +4,6 @@ namespace Camp;
 
 internal inline uint CAMP_CLI_MAX_BUILD_DOCUMENTS = 1024;
 inline uint CAMP_CLI_MAX_BUILD_DEPTH = 32;
-inline uint CAMP_CLI_ARGUMENT_PATH_CAPACITY = 512;
 
 struct CampCliBuildRoot
 {
@@ -14,64 +13,12 @@ struct CampCliBuildRoot
 	escaped string logicalInitialDirectory;
 }
 
-/// Tracks the active `@` expansion chain while one build document is flattened.
-/// Path text is copied into bounded storage so cycle checks do not borrow a
-/// recursive caller's temporary path allocation.
-struct CampCliArgumentFileStack
-{
-	fixed char[16384] pathText;
-	fixed uint[CAMP_CLI_MAX_BUILD_DEPTH] pathLengths;
-	uint count;
-}
-
-struct CampCliArgumentFileFrame
-{
-	escaped string physicalPath;
-	escaped string logicalPath;
-	escaped string text;
-	uint textLength;
-	uint lineStart;
-}
-
-bool campCliArgumentFileStackContains(
-	CampCliArgumentFileStack* stack,
-	const char[] physicalPath)
-{
-	if (stack == null)
-		return false;
-	for (uint index = 0; index < stack.count; index++)
-	{
-		uint length = stack.pathLengths[index];
-		if (length != physicalPath.length)
-			continue;
-		bool equal = true;
-		uint start = index * CAMP_CLI_ARGUMENT_PATH_CAPACITY;
-		for (uint character = 0; character < length; character++)
-			if (stack.pathText[start + character] != physicalPath[character])
-			{
-				equal = false;
-				break;
-			}
-		if (equal)
-			return true;
-	}
-	return false;
-}
-
-bool campCliArgumentFileStackPush(CampCliArgumentFileStack* stack, const char[] physicalPath)
-{
-	if (stack == null || stack.count == stack.pathLengths.length
-		|| physicalPath.length == 0 || physicalPath.length > CAMP_CLI_ARGUMENT_PATH_CAPACITY
-		|| campCliArgumentFileStackContains(stack, physicalPath))
-		return false;
-	uint start = stack.count * CAMP_CLI_ARGUMENT_PATH_CAPACITY;
-	for (uint character = 0; character < physicalPath.length; character++)
-		stack.pathText[start + character] = physicalPath[character];
-	stack.pathLengths[stack.count] = (uint)physicalPath.length;
-	stack.count++;
-	return true;
-}
-
+/// Holds the build documents the CLI has read from disk and, once expanded, the closed universe that
+/// the build model loads.
+/// @remarks The raw store keeps each build file's bytes unchanged and the path of every document,
+/// including candidate sources, which have no text. Response files are stored raw too; only the
+/// expanded universe, produced by the build model, holds flattened module text. The document
+/// accessors describe the expanded universe once one exists.
 internal escaped class CampCliBuildUniverse
 {
 	Allocator* ownerAllocator;
@@ -79,7 +26,9 @@ internal escaped class CampCliBuildUniverse
 	fixed string[CAMP_CLI_MAX_BUILD_DOCUMENTS] physicalPaths;
 	fixed string[CAMP_CLI_MAX_BUILD_DOCUMENTS] texts;
 	fixed uint[CAMP_CLI_MAX_BUILD_DOCUMENTS] textLengths;
+	fixed bool[CAMP_CLI_MAX_BUILD_DOCUMENTS] sourcesCollected;
 	escaped string rootBuildPath;
+	escaped BuildRequestUniverse* expanded;
 	uint count;
 
 	CampCliBuildUniverse(within this.allocator)
@@ -91,6 +40,7 @@ internal escaped class CampCliBuildUniverse
 	{
 		within (this.ownerAllocator)
 		{
+			delete this.expanded;
 			for (uint index = 0; index < this.count; index++)
 			{
 				delete this.logicalPaths[index];
@@ -106,21 +56,49 @@ internal escaped class CampCliBuildUniverse
 		this.destroy();
 	}
 
-	internal uint getDocumentCount() => this.count;
+	internal uint getDocumentCount() => this.expanded == null
+		? this.count : (uint)this.expanded.getInputs().length;
 
 	internal const char[] getRootBuildPath() => this.rootBuildPath;
 
-	internal const char[] getLogicalPath(uint index) => index < this.count
-		? this.logicalPaths[index] : default;
+	internal const char[] getLogicalPath(uint index)
+	{
+		if (this.expanded == null)
+			return index < this.count ? this.logicalPaths[index] : default;
+		BuildModelInput[] inputs = this.expanded.getInputs();
+		return index < inputs.length ? inputs[index].path : default;
+	}
 
-	internal const char[] getPhysicalPath(uint index) => index < this.count
-		? this.physicalPaths[index] : default;
+	internal const char[] getPhysicalPath(uint index)
+	{
+		const char[] logicalPath = this.getLogicalPath(index);
+		if (logicalPath.length == 0)
+			return default;
+		for (uint rawIndex = 0; rawIndex < this.count; rawIndex++)
+			if (campCliTextEquals(this.logicalPaths[rawIndex], logicalPath))
+				return this.physicalPaths[rawIndex];
+		return default;
+	}
 
-	internal string getBuildText(uint index) => index < this.count
-		? this.texts[index] : null;
+	/// Returns the flattened text of build document [index], or null for a source, which is read on demand.
+	internal string getBuildText(uint index)
+	{
+		if (this.expanded == null)
+			return index < this.count ? this.texts[index] : null;
+		BuildModelInput[] inputs = this.expanded.getInputs();
+		if (index >= inputs.length || inputs[index].text.elements == null)
+			return null;
+		return (string)inputs[index].text.elements;
+	}
 
-	internal uint getBuildTextLength(uint index) => index < this.count
-		? this.textLengths[index] : 0;
+	internal uint getBuildTextLength(uint index)
+	{
+		if (this.expanded == null)
+			return index < this.count ? this.textLengths[index] : 0;
+		BuildModelInput[] inputs = this.expanded.getInputs();
+		return index < inputs.length && inputs[index].text.elements != null
+			? (uint)inputs[index].text.length : 0;
+	}
 
 	bool append(
 		string physicalPath,
@@ -152,15 +130,30 @@ internal escaped class CampCliBuildUniverse
 		return true;
 	}
 
-	internal string findPhysicalPath(const char[] logicalPath)
+	/// Replaces the expanded universe, which borrows this store's texts.
+	void setExpanded(escaped BuildRequestUniverse* expanded)
+	{
+		within (this.ownerAllocator)
+			delete this.expanded;
+		this.expanded = expanded;
+	}
+
+	/// Returns the raw store index of [logicalPath], or -1.
+	int findLogicalIndex(const char[] logicalPath)
 	{
 		for (uint index = 0; index < this.count; index++)
 			if (campCliTextEquals(this.logicalPaths[index], logicalPath))
-				return this.physicalPaths[index];
-		return null;
+				return (int)index;
+		return -1;
 	}
 
-	bool containsLogicalPath(const char[] logicalPath) => this.findPhysicalPath(logicalPath) != null;
+	internal string findPhysicalPath(const char[] logicalPath)
+	{
+		int index = this.findLogicalIndex(logicalPath);
+		return index < 0 ? null : this.physicalPaths[(uint)index];
+	}
+
+	bool containsLogicalPath(const char[] logicalPath) => this.findLogicalIndex(logicalPath) >= 0;
 }
 
 internal bool campCliTextEndsWith(const char[] text, const char[] suffix)
@@ -540,437 +533,252 @@ bool collectCampCliSourceDirectory(
 	return true;
 }
 
-escaped string parseCampCliSourcePattern(
-	const char[] line,
-	uint lineOffset,
-	within allocator)
-{
-	uint start = 0;
-	while (start < line.length && (line[start] == ' ' || line[start] == '\t' || line[start] == '\r'))
-		start++;
-	if (start == line.length || line[start] == '#' || line[start] == '-')
-		return null;
-	char[] token = new char[line.length - start + 1];
-	if (token.elements == null)
-		return null;
-	uint cursor = start;
-	uint length = 0;
-	bool quoted = false;
-	while (cursor < line.length)
-	{
-		char current = line[cursor];
-		if (current == '"')
-		{
-			quoted = !quoted;
-			cursor++;
-			continue;
-		}
-		if (!quoted && (current == ' ' || current == '\t' || current == '\r' || current == '#'))
-			break;
-		if (current == '\\' && cursor + 1 < line.length && line[cursor + 1] == '"')
-			cursor++;
-		token[length++] = line[cursor++];
-	}
-	if (quoted)
-	{
-		delete token;
-		return null;
-	}
-	while (cursor < line.length && (line[cursor] == ' ' || line[cursor] == '\t' || line[cursor] == '\r'))
-		cursor++;
-	if (cursor < line.length && line[cursor] != '#')
-	{
-		delete token;
-		return null;
-	}
-	token[length] = '\0';
-	fixed BuildArgument[1] arguments = { { { .elements = token.elements, .length = length }, { lineOffset + start, cursor - start } } };
-	BuildArgumentParseResult parsed = parseBuildArguments(arguments[..]);
-	if (!parsed.succeeded() || parsed.kind != SOURCE_SET || !campCliTextEndsWith(parsed.value, ".camp"))
-	{
-		delete token;
-		return null;
-	}
-	return (string)token.elements;
-}
-
-bool evaluateCampCliTargetArgumentFile(
-	BuildArgumentFileParseResult reference,
-	ResolvedConfiguration* targetConfiguration,
-	ConfigurationAtomValueInput[] targetValues,
-	out bool selected)
-{
-	selected = false;
-	if (reference.status != OK)
-		return false;
-	if (!reference.hasCondition())
-	{
-		selected = true;
-		return true;
-	}
-	if (targetConfiguration == null)
-		return false;
-	return targetConfiguration.evaluateExpression(reference.targetCondition, targetValues,
-		out selected);
-}
-
-bool appendCampCliBuildText(List<char>* output, const char[] text)
-{
-	if (output == null)
-		return false;
-	for (nuint index = 0; index < text.length; index++)
-		output.add(text[index]);
-	return true;
-}
-
-/// Appends one selected `@` argument-file tree to an already-owned token stream.
-/// @remarks The pre-pass intentionally evaluates only selected-target facts. It
-/// performs no I/O for an inactive edge and keeps response-file contents out of
-/// the build-model document universe: `@` contributes arguments to its includer,
-/// not a second project module. An explicit frame stack avoids making a bootstrap
-/// runtime call-frame part of argument-file recursion or cycle handling.
-IoError appendExpandedCampCliBuildArguments(
-	string physicalBuildPath,
-	string logicalBuildPath,
-	ResolvedConfiguration* targetConfiguration,
-	ConfigurationAtomValueInput[] targetValues,
-	CampCliArgumentFileStack* stack,
-	List<char>* output,
-	within allocator)
-{
-	if (output == null)
-		return NO_MEMORY;
-	fixed CampCliArgumentFileFrame[CAMP_CLI_MAX_BUILD_DEPTH] frames = default;
-	uint depth = 0;
-	IoError error = default;
-	uint initialStackCount = stack == null ? 0 : stack.count;
-	string rootPhysicalPath = copyCampCliText(physicalBuildPath);
-	string rootLogicalPath = copyCampCliText(logicalBuildPath);
-	uint rootLength = 0;
-	string rootText = rootPhysicalPath == null ? null
-		: readCampCliBuildText(rootPhysicalPath, out rootLength, out error);
-	if (rootPhysicalPath == null || rootLogicalPath == null || rootText == null ||
-		!campCliArgumentFileStackPush(stack, rootPhysicalPath))
-	{
-		delete rootPhysicalPath;
-		delete rootLogicalPath;
-		delete rootText;
-		return error == default ? (rootText == null ? IO : PATH_TOO_LONG) : error;
-	}
-	frames[depth++] = { rootPhysicalPath, rootLogicalPath, rootText, rootLength, 0 };
-	while (depth != 0)
-	{
-		CampCliArgumentFileFrame* frame = &frames[depth - 1];
-		if (frame.lineStart >= frame.textLength)
-		{
-			delete frame.physicalPath;
-			delete frame.logicalPath;
-			delete frame.text;
-			*frame = default;
-			depth--;
-			stack.count--;
-			continue;
-		}
-		uint lineStart = frame.lineStart;
-		uint lineEnd = lineStart;
-		while (lineEnd < frame.textLength && frame.text[lineEnd] != '\n')
-			lineEnd++;
-		const char[] textView = { .elements = frame.text, .length = frame.textLength };
-		const char[] line = textView[frame.lineStart..lineEnd];
-		frame.lineStart = lineEnd + 1;
-		BuildArgumentFileParseResult response = default;
-		if (!parseBuildArgumentFileLine(line, lineStart, out response))
-		{
-			if (!appendCampCliBuildText(output, line))
-			{
-				error = NO_MEMORY;
-				break;
-			}
-			output.add('\n');
-			continue;
-		}
-		bool selected = false;
-		if (!evaluateCampCliTargetArgumentFile(response, targetConfiguration, targetValues, out selected))
-		{
-			error = IO;
-			break;
-		}
-		if (!selected)
-			continue;
-		if (depth == frames.length)
-		{
-			error = PATH_TOO_LONG;
-			break;
-		}
-		string physicalDirectory = campCliParentPath(frame.physicalPath) finally delete;
-		string logicalDirectory = campCliParentPath(frame.logicalPath) finally delete;
-		string childPhysicalPath = physicalDirectory == null ? null
-			: campCliJoinPath(physicalDirectory, response.path);
-		string childLogicalPath = logicalDirectory == null ? null
-			: campCliJoinPath(logicalDirectory, response.path);
-		if (childPhysicalPath == null || childLogicalPath == null ||
-			!campCliArgumentFileStackPush(stack, childPhysicalPath))
-		{
-			delete childPhysicalPath;
-			delete childLogicalPath;
-			error = childPhysicalPath == null || childLogicalPath == null ? NO_MEMORY : PATH_TOO_LONG;
-			break;
-		}
-		uint childLength = 0;
-		string childText = readCampCliBuildText(childPhysicalPath, out childLength, out error);
-		if (childText == null)
-		{
-			delete childPhysicalPath;
-			delete childLogicalPath;
-			stack.count--;
-			if (response.optional && error == NOT_FOUND)
-			{
-				error = default;
-				continue;
-			}
-			if (error == default)
-				error = IO;
-			break;
-		}
-		frames[depth++] = { childPhysicalPath, childLogicalPath, childText, childLength, 0 };
-	}
-	for (uint index = 0; index < depth; index++)
-	{
-		delete frames[index].physicalPath;
-		delete frames[index].logicalPath;
-		delete frames[index].text;
-	}
-	if (stack != null)
-		stack.count = initialStackCount;
-	return error;
-}
-
-/// Reports whether one line of the build text is the directive `directive`.
-bool campCliBuildLineIsDirective(List<char>* text, nuint lineStart, nuint lineEnd, const char[] directive)
-{
-	nuint index = lineStart;
-	while (index < lineEnd && (text.getItem(index) == ' ' || text.getItem(index) == '\t'))
-		index++;
-	if (lineEnd - index < directive.length)
-		return false;
-	for (nuint offset = 0; offset < directive.length; offset++)
-		if (text.getItem(index + offset) != directive[offset])
-			return false;
-	nuint after = index + directive.length;
-	if (after == lineEnd)
-		return true;
-	char next = text.getItem(after);
-	return next == ' ' || next == '\t' || next == '{' || next == '\r';
-}
-
-/// Reports whether one line of the build text contains `needle`.
-bool campCliBuildLineContains(List<char>* text, nuint lineStart, nuint lineEnd, const char[] needle)
-{
-	if (needle.length == 0 || lineEnd - lineStart < needle.length)
-		return false;
-	for (nuint start = lineStart; start + needle.length <= lineEnd; start++)
-	{
-		nuint offset = 0;
-		while (offset < needle.length && text.getItem(start + offset) == needle[offset])
-			offset++;
-		if (offset == needle.length)
-			return true;
-	}
-	return false;
-}
-
-/// Appends the implicit static reference to the standard library to the flattened build text [text].
-/// @remarks A module that writes `--nostdlib` or already references `std-lib.campbuild` gets nothing. The
-/// reference is the same logical path for every module, written relative to the module's own directory.
-/// @returns Whether a reference was appended.
-bool campCliAppendImplicitStandardLibrary(List<char>* text, const char[] logicalBuildPath)
-{
-	nuint length = text.Length;
-	nuint lineStart = 0;
-	while (lineStart < length)
-	{
-		nuint lineEnd = lineStart;
-		while (lineEnd < length && text.getItem(lineEnd) != '\n')
-			lineEnd++;
-		if (campCliBuildLineIsDirective(text, lineStart, lineEnd, "--nostdlib"))
-			return false;
-		if (campCliBuildLineIsDirective(text, lineStart, lineEnd, "--project-reference")
-			&& campCliBuildLineContains(text, lineStart, lineEnd, "std-lib.campbuild"))
-			return false;
-		lineStart = lineEnd + 1;
-	}
-	if (length != 0 && text.getItem(length - 1) != '\n')
-		text.add('\n');
-	appendCampCliBuildText(text, "--project-reference ");
-	nuint separators = 0;
-	for (nuint index = 0; index < logicalBuildPath.length; index++)
-		if (campCliPathSeparator(logicalBuildPath[index]))
-			separators++;
-	// The logical directory is `beta/...`, so one fewer step than its depth reaches `beta`.
-	for (nuint step = 1; step < separators; step++)
-		appendCampCliBuildText(text, "../");
-	appendCampCliBuildText(text, "projects/std-lib/std-lib.campbuild:static\n");
-	return true;
-}
-
-/// Expands selected `@` argument files into a single build-document token stream.
-bool expandCampCliBuildArguments(
-	string physicalBuildPath,
-	string logicalBuildPath,
-	ResolvedConfiguration* targetConfiguration,
-	ConfigurationAtomValueInput[] targetValues,
-	CampCliArgumentFileStack* stack,
-	out escaped string flattenedText,
-	out uint flattenedLength,
-	out IoError error,
-	within allocator)
-{
-	flattenedText = null;
-	flattenedLength = 0;
-	List<char>* output = new List<char>() finally delete;
-	if (output == null)
-	{
-		error = NO_MEMORY;
-		return false;
-	}
-	error = appendExpandedCampCliBuildArguments(physicalBuildPath, logicalBuildPath,
-		targetConfiguration, targetValues, stack, output);
-	if (error != default)
-		return false;
-	campCliAppendImplicitStandardLibrary(output, logicalBuildPath);
-	char[] flattened = new char[output.Length + 1];
-	if (flattened.elements == null)
-	{
-		error = NO_MEMORY;
-		return false;
-	}
-	for (nuint index = 0; index < output.Length; index++)
-		flattened[index] = output.getItem(index);
-	flattened[output.Length] = '\0';
-	flattenedText = (escaped string)flattened.elements;
-	flattenedLength = (uint)output.Length;
-	return true;
-}
-
+/// Reads [physicalBuildPath] as an opaque document and adds it, and every selected `@` response file it
+/// names, to [universe].
+/// @remarks The CLI does not inspect build text beyond handing it to the build model: the model finds
+/// the response references and flattens them. A response file that is missing is an error unless the
+/// reference is optional.
 bool collectCampCliBuildDocument(
 	CampCliBuildUniverse* universe,
 	string physicalBuildPath,
 	string logicalBuildPath,
 	ResolvedConfiguration* targetConfiguration,
 	ConfigurationAtomValueInput[] targetValues,
+	uint depth,
 	out IoError error,
 	within allocator)
 {
 	error = default;
 	if (universe.containsLogicalPath(logicalBuildPath))
 		return true;
-	CampCliArgumentFileStack stack = default;
-	uint textLength = 0;
-	string text = null;
-	if (!expandCampCliBuildArguments(physicalBuildPath, logicalBuildPath,
-		targetConfiguration, targetValues, &stack, out text, out textLength, out error))
+	if (depth == CAMP_CLI_MAX_BUILD_DEPTH)
+	{
+		error = PATH_TOO_LONG;
 		return false;
+	}
+	uint textLength = 0;
+	string text = readCampCliBuildText(physicalBuildPath, out textLength, out error);
+	if (text == null)
+	{
+		if (error == default)
+			error = IO;
+		return false;
+	}
 	if (!universe.append(physicalBuildPath, logicalBuildPath, text, textLength))
 	{
 		delete text;
 		error = NO_MEMORY;
 		return false;
 	}
-	string physicalBuildDirectory = campCliParentPath(physicalBuildPath);
-	string logicalBuildDirectory = campCliParentPath(logicalBuildPath);
-	if (physicalBuildDirectory == null || logicalBuildDirectory == null)
+	string physicalDirectory = campCliParentPath(physicalBuildPath) finally delete;
+	string logicalDirectory = campCliParentPath(logicalBuildPath) finally delete;
+	if (physicalDirectory == null || logicalDirectory == null)
 	{
-		delete physicalBuildDirectory;
-		delete logicalBuildDirectory;
 		error = NO_MEMORY;
 		return false;
 	}
-	uint lineStart = 0;
-	while (lineStart < textLength)
+	const char[] view = { .elements = text, .length = textLength };
+	uint cursor = 0;
+	while (true)
 	{
-		uint lineEnd = lineStart;
-		while (lineEnd < textLength && text[lineEnd] != '\n')
-			lineEnd++;
-		const char[] textView = { .elements = text, .length = textLength };
-		string pattern = parseCampCliSourcePattern(textView[lineStart..lineEnd], lineStart);
-		if (pattern != null)
+		BuildArgumentFileParseResult reference = default;
+		uint next = 0;
+		if (!nextBuildArgumentFile(view, cursor, targetConfiguration, targetValues,
+			out reference, out next))
+			break;
+		cursor = next;
+		if (reference.status != OK)
 		{
-			const char[] patternView = pattern;
-			nuint prefixEnd = patternView.length;
-			bool hasWildcard = false;
-			for (nuint wildcardIndex = 0; wildcardIndex < patternView.length; wildcardIndex++)
-				if (patternView[wildcardIndex] == '*')
-				{
-					prefixEnd = wildcardIndex;
-					hasWildcard = true;
-					break;
-				}
-			if (!hasWildcard)
+			error = IO;
+			return false;
+		}
+		string childPhysicalPath = campCliJoinPath(physicalDirectory, reference.path);
+		string joinedLogicalPath = campCliJoinPath(logicalDirectory, reference.path);
+		string childLogicalPath = joinedLogicalPath == null ? null
+			: normalizeBuildPath(joinedLogicalPath);
+		delete joinedLogicalPath;
+		if (childPhysicalPath == null || childLogicalPath == null)
+		{
+			delete childPhysicalPath;
+			delete childLogicalPath;
+			error = NO_MEMORY;
+			return false;
+		}
+		IoError childError = default;
+		bool collectedChild = collectCampCliBuildDocument(universe, childPhysicalPath,
+			childLogicalPath, targetConfiguration, targetValues, depth + 1, out childError);
+		delete childPhysicalPath;
+		delete childLogicalPath;
+		if (collectedChild)
+			continue;
+		if (reference.optional && childError == NOT_FOUND)
+			continue;
+		error = childError == default ? IO : childError;
+		return false;
+	}
+	return true;
+}
+
+/// Adds the candidate Camp sources that the source patterns of the expanded module documents name.
+/// @remarks Each module's patterns are found by the build model. A pattern with a wildcard adds every
+/// `.camp` file below its directory prefix; one without adds that file when it exists, and the build
+/// model reports a missing file against the directive. Each module is collected once.
+bool collectCampCliSources(
+	CampCliBuildUniverse* universe,
+	out bool added,
+	out IoError error,
+	within allocator)
+{
+	added = false;
+	error = default;
+	BuildModelInput[] inputs = universe.expanded.getInputs();
+	for (uint inputIndex = 0; inputIndex < inputs.length; inputIndex++)
+	{
+		if (!campCliTextEndsWith(inputs[inputIndex].path, ".campbuild"))
+			continue;
+		int rawIndex = universe.findLogicalIndex(inputs[inputIndex].path);
+		if (rawIndex < 0 || universe.sourcesCollected[(uint)rawIndex])
+			continue;
+		universe.sourcesCollected[(uint)rawIndex] = true;
+		string physicalBuildDirectory = campCliParentPath(universe.physicalPaths[(uint)rawIndex]);
+		string logicalBuildDirectory = campCliParentPath(universe.logicalPaths[(uint)rawIndex]);
+		if (physicalBuildDirectory == null || logicalBuildDirectory == null)
+		{
+			delete physicalBuildDirectory;
+			delete logicalBuildDirectory;
+			error = NO_MEMORY;
+			return false;
+		}
+		uint previousCount = universe.count;
+		bool collected = collectCampCliModuleSources(universe, inputs[inputIndex].text,
+			physicalBuildDirectory, logicalBuildDirectory, out error);
+		delete physicalBuildDirectory;
+		delete logicalBuildDirectory;
+		if (!collected)
+			return false;
+		if (universe.count != previousCount)
+			added = true;
+	}
+	return true;
+}
+
+bool collectCampCliModuleSources(
+	CampCliBuildUniverse* universe,
+	const char[] moduleText,
+	string physicalBuildDirectory,
+	string logicalBuildDirectory,
+	out IoError error,
+	within allocator)
+{
+	error = default;
+	uint cursor = 0;
+	while (true)
+	{
+		string pattern = null;
+		uint next = 0;
+		if (!nextBuildSourcePattern(moduleText, cursor, out pattern, out next))
+			break;
+		cursor = next;
+		const char[] patternView = pattern;
+		nuint prefixEnd = patternView.length;
+		bool hasWildcard = false;
+		for (nuint wildcardIndex = 0; wildcardIndex < patternView.length; wildcardIndex++)
+			if (patternView[wildcardIndex] == '*')
 			{
-				string physicalSourcePath = campCliJoinPath(physicalBuildDirectory, patternView);
-				string logicalSourcePath = campCliJoinPath(logicalBuildDirectory, patternView);
-				delete pattern;
-				uint sourceLength = 0;
-				IoError sourceError = default;
-				string sourceText = physicalSourcePath == null ? null
-					: readCampCliBuildText(physicalSourcePath, out sourceLength, out sourceError);
-				delete sourceText;
-				if (physicalSourcePath == null || logicalSourcePath == null || sourceError != default
-					|| !universe.append(physicalSourcePath, logicalSourcePath, (escaped string)null, 0))
-				{
-					delete physicalSourcePath;
-					delete logicalSourcePath;
-					delete physicalBuildDirectory;
-					delete logicalBuildDirectory;
-					error = sourceError == default ? NO_MEMORY : sourceError;
-					return false;
-				}
-				delete physicalSourcePath;
-				delete logicalSourcePath;
-				lineStart = lineEnd + 1;
-				continue;
+				prefixEnd = wildcardIndex;
+				hasWildcard = true;
+				break;
 			}
-			nuint directoryEnd = nuint.MAX;
-			for (nuint directoryIndex = 0; directoryIndex < prefixEnd; directoryIndex++)
-				if (campCliPathSeparator(patternView[directoryIndex]))
-					directoryEnd = directoryIndex;
-			string physicalSourceDirectory = directoryEnd == nuint.MAX
-				? copyCampCliText(physicalBuildDirectory)
-				: campCliJoinPath(physicalBuildDirectory, patternView[..directoryEnd]);
-			string logicalSourceDirectory = directoryEnd == nuint.MAX
-				? copyCampCliText(logicalBuildDirectory)
-				: campCliJoinPath(logicalBuildDirectory, patternView[..directoryEnd]);
+		if (!hasWildcard)
+		{
+			string physicalSourcePath = campCliJoinPath(physicalBuildDirectory, patternView);
+			string logicalSourcePath = campCliJoinPath(logicalBuildDirectory, patternView);
 			delete pattern;
-			if (physicalSourceDirectory == null || logicalSourceDirectory == null)
+			bool appended = physicalSourcePath != null && logicalSourcePath != null;
+			if (appended && FileSystem.exists(physicalSourcePath))
+				appended = universe.append(physicalSourcePath, logicalSourcePath, (escaped string)null, 0);
+			delete physicalSourcePath;
+			delete logicalSourcePath;
+			if (!appended)
 			{
-				delete physicalSourceDirectory;
-				delete logicalSourceDirectory;
-				delete physicalBuildDirectory;
-				delete logicalBuildDirectory;
 				error = NO_MEMORY;
 				return false;
 			}
-			bool collected = collectCampCliSourceDirectory(
-				universe,
-				physicalSourceDirectory,
-				logicalSourceDirectory,
-				0,
-				out error);
+			continue;
+		}
+		nuint directoryEnd = nuint.MAX;
+		for (nuint directoryIndex = 0; directoryIndex < prefixEnd; directoryIndex++)
+			if (campCliPathSeparator(patternView[directoryIndex]))
+				directoryEnd = directoryIndex;
+		string physicalSourceDirectory = directoryEnd == nuint.MAX
+			? copyCampCliText(physicalBuildDirectory)
+			: campCliJoinPath(physicalBuildDirectory, patternView[..directoryEnd]);
+		string logicalSourceDirectory = directoryEnd == nuint.MAX
+			? copyCampCliText(logicalBuildDirectory)
+			: campCliJoinPath(logicalBuildDirectory, patternView[..directoryEnd]);
+		delete pattern;
+		if (physicalSourceDirectory == null || logicalSourceDirectory == null)
+		{
 			delete physicalSourceDirectory;
 			delete logicalSourceDirectory;
-			if (!collected)
-			{
-				delete physicalBuildDirectory;
-				delete logicalBuildDirectory;
-				return false;
-			}
+			error = NO_MEMORY;
+			return false;
 		}
-		lineStart = lineEnd + 1;
+		bool collected = collectCampCliSourceDirectory(universe, physicalSourceDirectory,
+			logicalSourceDirectory, 0, out error);
+		delete physicalSourceDirectory;
+		delete logicalSourceDirectory;
+		if (!collected)
+			return false;
 	}
-	delete physicalBuildDirectory;
-	delete logicalBuildDirectory;
 	return true;
 }
+
+/// Expands the collected build documents through the build model and collects their sources.
+/// @remarks The expanded universe replaces the previous one. Expansion selects `@` response files by
+/// the target, rebases their paths, and adds the implicit standard-library reference; a source
+/// collected for a module is added to the closed universe by a second expansion.
+bool expandCampCliBuildUniverse(
+	CampCliBuildUniverse* universe,
+	ResolvedConfiguration* targetConfiguration,
+	ConfigurationAtomValueInput[] targetValues,
+	out OperationStatus status,
+	within allocator)
+{
+	status = OK;
+	while (true)
+	{
+		fixed BuildModelInput[CAMP_CLI_MAX_BUILD_DOCUMENTS] inputs = default;
+		for (uint index = 0; index < universe.count; index++)
+		{
+			const char[] text = default;
+			if (universe.texts[index] != null)
+				text = { .elements = universe.texts[index], .length = universe.textLengths[index] };
+			inputs[index] = { universe.logicalPaths[index], text };
+		}
+		BuildRequestUniverseResult expanded = expandBuildRequestUniverse(inputs[..universe.count],
+			universe.rootBuildPath, targetConfiguration, targetValues,
+			campCliStandardLibraryLogicalPath());
+		if (!expanded.succeeded())
+		{
+			delete expanded.trace;
+			status = expanded.status == OK ? FAILED : expanded.status;
+			return false;
+		}
+		universe.setExpanded(expanded.universe);
+		IoError error = default;
+		bool added = false;
+		if (!collectCampCliSources(universe, out added, out error))
+		{
+			status = error == NO_MEMORY ? RESOURCE_LIMIT : FAILED;
+			return false;
+		}
+		if (!added)
+			return true;
+	}
+	return true;
+}
+
 
 bool collectCampCliReferencedModules(
 	CampCliBuildUniverse* universe,
@@ -1018,18 +826,19 @@ bool collectCampCliReferencedModules(
 				}
 				continue;
 			}
-			uint previousCount = universe.getDocumentCount();
+			uint previousCount = universe.count;
 			bool collected = collectCampCliBuildDocument(
-				universe,
-				physicalBuildPath,
-				reference,
-				targetConfiguration,
-				targetValues,
-				out error);
+					universe,
+					physicalBuildPath,
+					reference,
+					targetConfiguration,
+					targetValues,
+					0,
+					out error);
 			delete physicalBuildPath;
 			if (!collected)
 				return false;
-			if (universe.getDocumentCount() != previousCount)
+			if (universe.count != previousCount)
 				added = true;
 		}
 	return true;
@@ -1067,23 +876,6 @@ internal bool collectCampCliConfigurationDefinitions(
 		}
 	}
 	return true;
-}
-
-BuildModelLoadResult loadCampCliCollectedBuildModel(
-	Workspace* workspace,
-	CampCliBuildUniverse* universe,
-	const char[] logicalUniversePath,
-	within allocator)
-{
-	fixed BuildModelInput[CAMP_CLI_MAX_BUILD_DOCUMENTS] inputs = default;
-	for (uint index = 0; index < universe.count; index++)
-	{
-		const char[] text = "";
-		if (universe.texts[index] != null)
-			text = { .elements = universe.texts[index], .length = universe.textLengths[index] };
-		inputs[index] = { universe.logicalPaths[index], text };
-	}
-	return workspace.loadBuildModel(inputs[..universe.count], logicalUniversePath);
 }
 
 internal ResolvedTargetCreateResult resolveCampCliBuildTarget(
@@ -1204,6 +996,7 @@ internal BuildModelLoadResult loadCampCliBuildModel(
 		logicalBuildPath,
 		targetConfiguration,
 		targetValues[..targetValueCount],
+		0,
 		out error);
 	delete physicalBuildPath;
 	delete logicalBuildPath;
@@ -1218,7 +1011,16 @@ internal BuildModelLoadResult loadCampCliBuildModel(
 	bool reachedClosure = false;
 	for (uint round = 0; round < CAMP_CLI_MAX_BUILD_DEPTH; round++)
 	{
-		loaded = loadCampCliCollectedBuildModel(workspace, collected, root.logicalUniversePath);
+		OperationStatus expansionStatus = OK;
+		if (!expandCampCliBuildUniverse(collected, targetConfiguration,
+			targetValues[..targetValueCount], out expansionStatus))
+		{
+			delete targetConfiguration;
+			disposeCampCliBuildRoot(&root);
+			delete collected;
+			return { expansionStatus, null, null, default };
+		}
+		loaded = workspace.loadBuildModel(collected.expanded.getInputs(), root.logicalUniversePath);
 		if (loaded.graph == null)
 		{
 			reachedClosure = true;
