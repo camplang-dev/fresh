@@ -1,0 +1,877 @@
+namespace Camp;
+
+// The phases of a postfix step that type no arguments live in their own file so that their frames are not
+// folded into `expressionPostfixType` (the optimizer inlines same-file helpers that are called once), whose
+// frame every nesting level of a call or index passes through. See `camp_expression_call_resolve.camp`.
+
+/// Resets the primary's storage facts for this step and derives the receiver facts the later phases
+/// read. Reports whether the step is already complete, as a generic function reference.
+internal bool expressionPostfixPrepare(ExpressionPostfixScope* scope)
+{
+	SemanticTypeSystem* types = scope.types;
+	SemanticSignatureSet* signatures = scope.signatures;
+	SymbolIndex* symbols = scope.symbols;
+	SyntaxTree* tree = scope.tree;
+	SyntaxNodeDescriptor node = scope.node;
+	SyntaxNodeDescriptor primary = scope.primary;
+	SemanticSignatureDescriptor body = scope.body;
+	ResolvedTarget* target = scope.target;
+	SemanticBoundExpressionDescriptor* result = &scope.result;
+	// Each postfix step produces a new value, so the primary's storage is not its own.
+	result.storageType = (SemanticTypeId)0;
+	result.slotInterface = (SemanticTypeId)0;
+	result.slotReceiverType = (SemanticTypeId)0;
+	result.slotReceiverMismatchSpan = default;
+	result.witnessSlotType = (SemanticTypeId)0;
+	result.calledFieldType = (SemanticTypeId)0;
+	// A postfix chain nests one step per node, so a primary that is itself a
+	// postfix node produced a value; the accessor or callee it selected belongs to
+	// that inner node and must not read as this step's own selection.
+	if (primary.kind == SyntaxNodeKind.POSTFIX_EXPRESSION)
+	{
+		result.selectedSignature = default;
+		result.genericTypeArgumentCount = 0;
+	}
+	SemanticTypeId rawVtableInterface = expressionVtableCapabilityInterface(
+		signatures, tree, primary, body);
+	SemanticTypeId witnessSource = rawVtableInterface.isNone() ? (SemanticTypeId)0
+		: expressionVtableCapabilityInterface(signatures, tree, primary, body, true);
+	// A `vtableof(T: I)` expression is the witness of that pair, as its capability parameter is.
+	if (rawVtableInterface.isNone() && primary.kind == SyntaxNodeKind.VTABLEOF_EXPRESSION)
+	{
+		rawVtableInterface = result.witnessInterface;
+		witnessSource = result.witnessType;
+	}
+	result.witnessType = (SemanticTypeId)0;
+	result.witnessInterface = (SemanticTypeId)0;
+	if (!rawVtableInterface.isNone())
+	{
+		SemanticTypeCreateResult pointer = types.pointer(rawVtableInterface);
+		if (pointer.succeeded())
+			result.type = pointer.type;
+	}
+	// The parser nests a postfix chain one step per node, so a node holds at most
+	// one member, with the call or index that directly follows it, or else a lone
+	// call or index applied to its primary.
+	SyntaxNodeDescriptor memberNode = bodyDirectNode(tree, node,
+		SyntaxNodeKind.MEMBER_POSTFIX, 0);
+	SyntaxNodeDescriptor indexNode = bodyDirectNode(tree, node, SyntaxNodeKind.INDEX_POSTFIX, 0);
+	// `field[i]` indexes the member's value; a lone index applies to the primary.
+	bool indexFollowsMember = indexNode.id != (SyntaxId)0 && memberNode.id != (SyntaxId)0;
+	SemanticTypeId receiverType = semanticPointerReceiver(types, result.type);
+	SemanticTypeId receiverArgumentType = receiverType;
+	SemanticTypeDescriptor receiver = types.getType(receiverType);
+	// A pointer to const stores the pointee's qualifier on the pointer itself.
+	bool constReceiver = false;
+	bool pointerReceiver = false;
+	if (receiver.kind == SemanticTypeKind.POINTER)
+	{
+		pointerReceiver = true;
+		constReceiver = semanticHasQualifier(receiver.qualifiers, SemanticTypeQualifier.CONST);
+		receiverType = receiver.relatedType;
+		receiver = types.getType(receiverType);
+		// A pointer to erased storage exposes the members of the value it holds.
+		if (receiver.kind == SemanticTypeKind.ERASED)
+		{
+			receiverType = receiver.relatedType;
+			receiver = types.getType(receiverType);
+		}
+		else if (receiver.kind == SemanticTypeKind.QUALIFIED
+			&& types.getType(receiver.relatedType).kind == SemanticTypeKind.ERASED)
+		{
+			constReceiver = true;
+			receiverType = types.getType(receiver.relatedType).relatedType;
+			receiver = types.getType(receiverType);
+		}
+	}
+	// A const receiver keeps its qualifier in the receiver argument type, which
+	// the method's `this` parameter must accept; member lookup itself uses the
+	// underlying declaration.
+	if (receiver.kind == SemanticTypeKind.QUALIFIED
+		&& ((uint)receiver.qualifiers & (uint)SemanticTypeQualifier.CONST) != 0)
+	{
+		constReceiver = true;
+		receiverType = receiver.relatedType;
+		receiver = types.getType(receiverType);
+	}
+	SemanticTypeId receiverDeclarationType = receiverType;
+	if (receiver.kind == SemanticTypeKind.GENERIC_INSTANCE)
+		receiverDeclarationType = receiver.relatedType;
+	SymbolId receiverSymbol = receiver.symbol;
+	if (receiver.kind == SemanticTypeKind.GENERIC_INSTANCE)
+		receiverSymbol = types.getType(receiverDeclarationType).symbol;
+	// A generic receiver with an available witness dispatches through the witness
+	// interface. The generic parameter remains the executable receiver; only member
+	// lookup is projected to the witness interface owner.
+	// A constructed witness interface substitutes its owner arguments into the members it supplies.
+	SemanticTypeId memberInstance = receiverType;
+	// The interface whose table the receiver is read through, and so whose bases supply members.
+	SemanticTypeId layoutInterface = receiverType;
+	if (receiver.kind == SemanticTypeKind.GENERIC_PARAMETER)
+	{
+		SemanticTypeId interfaceType = semanticWitnessInterface(types, signatures, body,
+			receiverType);
+		SemanticTypeDescriptor interfaceDescriptor = types.getType(types.interfaceDefinition(interfaceType));
+		if (interfaceDescriptor.getKind() == SemanticTypeKind.INTERFACE)
+		{
+			receiverSymbol = interfaceDescriptor.symbol;
+			layoutInterface = interfaceType;
+			if (types.getType(interfaceType).kind == SemanticTypeKind.GENERIC_INSTANCE)
+				memberInstance = interfaceType;
+		}
+	}
+	// A static class is an API grouping declaration rather than a value type.
+	// Its member lookup therefore starts from the declared grouping symbol.
+	if ((uint)receiverSymbol == 0)
+		receiverSymbol = result.referencedSymbol;
+	bool staticOwner = result.category == SemanticValueCategory.VALUE
+		&& result.referencedSymbol == receiverSymbol
+		&& !receiverType.isNone()
+		&& types.getType(receiverType).symbol == receiverSymbol
+		// A value of a primitive type has no declaring symbol: only a written name can be a type.
+		&& ((uint)receiverSymbol != 0 || primary.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION);
+	result.syntax = node.id;
+	result.span = node.span;
+	scope.rawVtableInterface = rawVtableInterface;
+	scope.witnessSource = witnessSource;
+	scope.memberNode = memberNode;
+	scope.indexNode = indexNode;
+	scope.indexFollowsMember = indexFollowsMember;
+	scope.receiverType = receiverType;
+	scope.receiverArgumentType = receiverArgumentType;
+	scope.receiver = receiver;
+	scope.constReceiver = constReceiver;
+	scope.pointerReceiver = pointerReceiver;
+	scope.receiverDeclarationType = receiverDeclarationType;
+	scope.receiverSymbol = receiverSymbol;
+	scope.memberInstance = memberInstance;
+	scope.layoutInterface = layoutInterface;
+	scope.staticOwner = staticOwner;
+	if (bodyDirectNode(tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0
+		&& memberNode.id == (SyntaxId)0 && indexNode.id == (SyntaxId)0
+		&& primary.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+		&& result.category == SemanticValueCategory.CALLABLE
+		&& bodyDirectNode(tree, node, SyntaxNodeKind.GENERIC_POSTFIX, 0).id != (SyntaxId)0)
+	{
+		scope.result = expressionSpecializedFunctionReference(types, signatures, symbols, tree, node,
+			primary, body, target, scope.result);
+		return true;
+	}
+	return false;
+}
+
+/// `Color.BLUE` names an enum value, a constant of the enum type. Reports whether it did.
+internal bool expressionPostfixBindEnumValue(ExpressionPostfixScope* scope)
+{
+	SyntaxTree* tree = scope.tree;
+	SyntaxNodeDescriptor node = scope.node;
+	SemanticBoundExpressionDescriptor* result = &scope.result;
+	if (scope.staticOwner && scope.receiver.getKind() == SemanticTypeKind.ENUM
+		&& scope.memberNode.id != (SyntaxId)0
+		&& bodyDirectNode(tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0
+		&& scope.indexNode.id == (SyntaxId)0)
+	{
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] valueName = default;
+		uint valueLength = bodyLastIdentifier(tree,
+			bodyDirectNode(tree, node, SyntaxNodeKind.MEMBER_POSTFIX, 0), valueName);
+		SymbolLookupResult value = scope.symbols.lookup(scope.receiverSymbol, valueName[..valueLength],
+			scope.body.document);
+		if (value.succeeded() && value.symbol.kind == SymbolKind.ENUM_VALUE
+			&& value.symbol.owner == scope.receiverSymbol)
+		{
+			result.referencedSymbol = value.symbol.id;
+			result.type = scope.receiverType;
+			result.category = SemanticValueCategory.VALUE;
+			result.constant = true;
+			result.writable = false;
+			return true;
+		}
+	}
+	return false;
+}
+
+/// A call that omits its trailing prep slot yields the prepared array.
+internal void expressionPostfixOmittedPrep(ExpressionPostfixScope* scope)
+{
+	if (!scope.result.selectedSignature.isNone()
+		&& bodyDirectNode(scope.tree, scope.node, SyntaxNodeKind.CALL_POSTFIX, 0).id != (SyntaxId)0)
+	{
+		SemanticTypeId prepared = expressionOmittedPrepResultType(
+			scope.signatures, scope.tree, scope.node,
+			scope.signatures.getSignature(scope.result.selectedSignature));
+		if (!prepared.isNone())
+			scope.result.type = prepared;
+	}
+}
+
+/// Resolves the method a member call names from its argument types and binds the step to it.
+internal void expressionPostfixSelectMemberCall(ExpressionPostfixScope* postfixScope, char[] memberName,
+	SemanticTypeId[] arguments, uint argumentCount)
+{
+	SemanticTypeSystem* types = postfixScope.types;
+	SemanticSignatureSet* signatures = postfixScope.signatures;
+	SymbolIndex* symbols = postfixScope.symbols;
+	SyntaxTree* tree = postfixScope.tree;
+	SyntaxNodeDescriptor node = postfixScope.node;
+	SemanticLocalRecord[] locals = postfixScope.locals;
+	SemanticSignatureDescriptor body = postfixScope.body;
+	ResolvedTarget* target = postfixScope.target;
+	SemanticConstantSet* constants = postfixScope.constants;
+	SemanticBoundExpressionDescriptor result = postfixScope.result;
+	SemanticTypeId rawVtableInterface = postfixScope.rawVtableInterface;
+	SemanticTypeId witnessSource = postfixScope.witnessSource;
+	SemanticTypeId receiverType = postfixScope.receiverType;
+	SemanticTypeId receiverArgumentType = postfixScope.receiverArgumentType;
+	SemanticTypeDescriptor receiver = postfixScope.receiver;
+	bool constReceiver = postfixScope.constReceiver;
+	bool pointerReceiver = postfixScope.pointerReceiver;
+	SemanticTypeId receiverDeclarationType = postfixScope.receiverDeclarationType;
+	SymbolId receiverSymbol = postfixScope.receiverSymbol;
+	SemanticTypeId memberInstance = postfixScope.memberInstance;
+	SemanticTypeId layoutInterface = postfixScope.layoutInterface;
+	bool staticOwner = postfixScope.staticOwner;
+	SyntaxNodeDescriptor member = postfixScope.member;
+	uint memberLength = postfixScope.memberLength;
+	bool found = postfixScope.found;
+	bool fieldWritable = postfixScope.fieldWritable;
+	fixed SemanticTypeId[32] explicitTypes = default;
+	uint explicitCount = expressionGenericPostfixTypes(types, symbols, tree,
+		node, body, target, explicitTypes[..]);
+	// A slot of an interface table or of a `vtableof` witness is unbound: its receiver is
+	// the first argument, and the member is looked up by the arguments that follow it.
+	bool slotCall = !staticOwner && (!rawVtableInterface.isNone()
+		|| (!pointerReceiver && !types.interfaceDefinition(receiverType).isNone()));
+	uint slotFirst = slotCall && argumentCount != 0 ? 1 : 0;
+	if (slotCall)
+	{
+		SemanticTypeId slotOwner = rawVtableInterface.isNone() ? receiverType
+			: witnessSource;
+		expressionBindSlotReceiver(types, tree, node, &result,
+			arguments[..argumentCount], slotOwner, receiverType);
+	}
+	SemanticOverloadResult selected = staticOwner
+		? resolveSemanticStaticOverload(signatures, types, receiverSymbol,
+			receiverType, memberName[..memberLength], arguments[..argumentCount],
+			explicitTypes[..explicitCount], body.document, target)
+		: resolveSemanticReceiverOverload(signatures, types, receiverSymbol,
+			receiverArgumentType, memberName[..memberLength],
+			arguments[slotFirst..argumentCount], explicitTypes[..explicitCount],
+			body.document, target, body.owner, symbols, memberInstance);
+	// An awaited call supplies its final completion callback itself, so a callee whose
+	// callback has no default matches the arguments written plus that one.
+	if (!selected.succeeded() && argumentCount < arguments.length
+		&& semanticCallIsAwaited(tree, node))
+	{
+		SemanticOverloadResult completed = staticOwner
+			? resolveSemanticStaticOverload(signatures, types, receiverSymbol,
+				receiverType, memberName[..memberLength], arguments[..argumentCount + 1],
+				explicitTypes[..explicitCount], body.document, target)
+			: resolveSemanticReceiverOverload(signatures, types, receiverSymbol,
+				receiverArgumentType, memberName[..memberLength],
+				arguments[slotFirst..argumentCount + 1], explicitTypes[..explicitCount],
+				body.document, target, body.owner, symbols, memberInstance);
+		if (completed.succeeded())
+			selected = completed;
+	}
+	// A postponed call leaves the slots it does not supply open.
+	if (!selected.succeeded() && semanticCallIsPostponed(tree, node))
+		for (uint open = 1; open <= 8 && argumentCount + open <= arguments.length
+			&& !selected.succeeded(); open++)
+		{
+			SemanticOverloadResult opened = staticOwner
+				? resolveSemanticStaticOverload(signatures, types, receiverSymbol,
+					receiverType, memberName[..memberLength], arguments[..argumentCount + open],
+					explicitTypes[..explicitCount], body.document, target)
+				: resolveSemanticReceiverOverload(signatures, types, receiverSymbol,
+					receiverArgumentType, memberName[..memberLength],
+					arguments[slotFirst..argumentCount + open], explicitTypes[..explicitCount],
+					body.document, target, body.owner, symbols, memberInstance);
+			if (opened.succeeded())
+				selected = opened;
+		}
+	// A method declared on a base class is a member of every derived
+	// receiver; the nearest declaring class wins.
+	SemanticTypeId declaringClass = receiverDeclarationType;
+	SemanticTypeId declaringInstance = receiverType;
+	while (!staticOwner && !selected.succeeded()
+		&& types.getType(declaringClass).kind == SemanticTypeKind.CLASS)
+	{
+		declaringInstance = types.resolveBaseClass(declaringInstance);
+		if (declaringInstance.isNone())
+			break;
+		// A base class constructed from a generic class substitutes its own arguments.
+		declaringClass = semanticClassDefinition(types, declaringInstance);
+		selected = resolveSemanticReceiverOverload(signatures, types,
+			types.getType(declaringClass).symbol, receiverArgumentType,
+			memberName[..memberLength], arguments[..argumentCount],
+			explicitTypes[..explicitCount], body.document, target, body.owner,
+			symbols, declaringClass == declaringInstance ? receiverType : declaringInstance);
+	}
+	// An inherited method of a constructed generic base substitutes that base's arguments.
+	if (!staticOwner && selected.succeeded() && declaringClass != receiverDeclarationType
+		&& declaringClass != declaringInstance)
+		memberInstance = declaringInstance;
+	// A static method declared on a base class is callable through a derived type's name.
+	SemanticTypeId staticDeclaring = receiverDeclarationType;
+	while (staticOwner && !selected.succeeded()
+		&& types.getType(staticDeclaring).kind == SemanticTypeKind.CLASS)
+	{
+		staticDeclaring = semanticClassDefinition(types, types.getBaseClass(staticDeclaring));
+		if (staticDeclaring.isNone())
+			break;
+		selected = resolveSemanticStaticOverload(signatures, types,
+			types.getType(staticDeclaring).symbol, staticDeclaring,
+			memberName[..memberLength], arguments[..argumentCount],
+			explicitTypes[..explicitCount], body.document, target);
+	}
+	// A member declared on a base interface is a member of every derived interface.
+	if (!staticOwner && !selected.succeeded()
+		&& !types.interfaceDefinition(layoutInterface).isNone())
+	{
+		fixed SemanticTypeId[32] interfaceLayout = default;
+		uint interfaceLayoutCount = types.collectInterfaceLayout(layoutInterface,
+			interfaceLayout[..]);
+		for (uint layoutIndex = 0; layoutIndex < interfaceLayoutCount
+			&& !selected.succeeded(); layoutIndex++)
+		{
+			SemanticTypeId baseInterface = interfaceLayout[layoutIndex];
+			SemanticTypeId baseDefinition = types.interfaceDefinition(baseInterface);
+			if (baseDefinition == types.interfaceDefinition(layoutInterface))
+				continue;
+			selected = resolveSemanticReceiverOverload(signatures, types,
+				types.getType(baseDefinition).symbol, receiverArgumentType,
+				memberName[..memberLength], arguments[slotFirst..argumentCount],
+				explicitTypes[..explicitCount], body.document, target, body.owner,
+				symbols, baseInterface);
+			if (selected.succeeded())
+				memberInstance = baseInterface;
+		}
+	}
+	if (!selected.succeeded() && constReceiver && !staticOwner)
+	{
+		SemanticOverloadResult mutableSelected = resolveSemanticReceiverOverload(
+			signatures, types, receiverSymbol,
+			expressionMutableReceiverArgument(types, receiverArgumentType, receiverType),
+			memberName[..memberLength], arguments[..argumentCount],
+			explicitTypes[..explicitCount], body.document, target, body.owner,
+			symbols, receiverType);
+		if (mutableSelected.succeeded()
+			&& expressionImplicitConstThis(signatures.getSignature(mutableSelected.signature)))
+			selected = mutableSelected;
+		else if (mutableSelected.succeeded())
+		{
+			result.constReceiverMismatch = true;
+			result.constReceiverSpan = member.span;
+		}
+	}
+	if (selected.succeeded() && constReceiver && !staticOwner
+		&& expressionRequiresMutableReceiver(signatures, signatures.getSignature(selected.signature)))
+	{
+		result.constReceiverMismatch = true;
+		result.constReceiverSpan = member.span;
+	}
+	if (selected.succeeded())
+	{
+		SemanticSignatureDescriptor called = signatures.getSignature(selected.signature);
+		result.referencedSymbol = called.getSymbol();
+		result.selectedSignature = selected.signature;
+		result.callOwnerType = receiverType;
+		result.genericTypeArgumentCount = selected.inferredTypeCount;
+		for (uint genericIndex = 0; genericIndex < selected.inferredTypeCount;
+			genericIndex++)
+			result.genericTypeArguments[genericIndex] = selected.inferredTypes[genericIndex];
+		if (slotCall && !rawVtableInterface.isNone())
+			expressionBindWitnessSlotType(types, signatures, &result, called, selected,
+				witnessSource, receiverType, target);
+		SemanticTypeId returned = substituteSemanticParameterType(signatures, types,
+			called, called.getResultType(),
+			selected.inferredTypes[..selected.inferredTypeCount], target);
+		result.type = semanticCallResultType(types,
+			types.substituteGenericInstanceType(memberInstance, returned, target));
+		if (!called.getGeneratorCallType().isNone())
+			result.type = substituteSemanticParameterType(signatures, types, called,
+				called.getGeneratorCallType(),
+				selected.inferredTypes[..selected.inferredTypeCount], target);
+		if (semanticSignatureUsesConstof(types, signatures, called))
+		{
+			SemanticConstofFacts facts = semanticConstofCallFacts(types, signatures,
+				called, arguments[..argumentCount], receiverArgumentType);
+			// A method's implicit receiver is the anchor `this`.
+			if (!facts.known(SEMANTIC_CONSTOF_THIS_ANCHOR))
+				facts.set(SEMANTIC_CONSTOF_THIS_ANCHOR, constReceiver);
+			result.type = semanticConstofSubstitute(types, result.type, &facts, target);
+		}
+		// A `classtype*` result is the receiver's own class, or the class a static call names.
+		if (((uint)called.getFlags() & (uint)SemanticCallableFlags.RETURNS_CLASSTYPE) != 0)
+		{
+			SemanticTypeCreateResult rebound = types.pointer(receiverType);
+			if (rebound.succeeded())
+				result.type = rebound.type;
+		}
+		// A `this` result keeps the receiver's static type through a chain of calls.
+		if (((uint)called.getFlags() & (uint)SemanticCallableFlags.RETURNS_THIS) != 0
+			&& !staticOwner)
+		{
+			SemanticTypeCreateResult preserved = types.pointer(receiverType);
+			if (preserved.succeeded())
+				result.type = preserved.type;
+		}
+		// A call that completes through its callback returns nothing; `await` takes the result.
+		if (called.completesThroughCallback() && !semanticCallIsAwaited(tree, node)
+			&& !semanticCallIsPostponed(tree, node)
+			&& semanticCallSuppliesCompletion(signatures, called, argumentCount))
+			result.type = called.asyncCallType;
+		found = true;
+	}
+	// `holder.callback(args)` calls the callable the field holds, so the call has its
+	// result type, as a call through a local does.
+	SemanticTypeId calledOwner = receiverDeclarationType;
+	SemanticTypeId calledInstance = receiverType;
+	while (!found && !calledOwner.isNone())
+	{
+		for (uint fieldIndex = 0; fieldIndex < types.getFieldCount(); fieldIndex++)
+		{
+			// Fields of other owners are rejected without copying them.
+			if (types.fieldRef(fieldIndex).owner != calledOwner)
+				continue;
+			SemanticFieldDescriptor field = types.getField(fieldIndex);
+			if (field.owner != calledOwner || field.isStaticMember() != staticOwner
+				|| !bodyTextEquals(field.name(), memberName[..memberLength]))
+				continue;
+			SemanticTypeId held = types.substituteGenericInstanceType(calledInstance,
+				field.type, target);
+			SemanticTypeId promotedHeld = semanticOptionalPromotedPayload(types, held);
+			if (!promotedHeld.isNone() && semanticCallableTypeKind(types.getType(
+				semanticCallableCarrier(types, semanticUnqualifiedType(types,
+					promotedHeld))).kind))
+				held = semanticUnqualifiedType(types, promotedHeld);
+			SemanticTypeDescriptor heldCallable = types.getType(
+				semanticCallableCarrier(types, held));
+			if (heldCallable.kind == SemanticTypeKind.FUNCTION
+				|| heldCallable.kind == SemanticTypeKind.DELEGATE
+				|| heldCallable.kind == SemanticTypeKind.ONCE
+				|| heldCallable.kind == SemanticTypeKind.ASYNC)
+			{
+				result.referencedSymbol = field.symbol;
+				result.calledFieldType = held;
+				result.type = heldCallable.relatedType;
+				fieldWritable = false;
+				found = true;
+			}
+			break;
+		}
+		if (found || staticOwner || types.getType(calledOwner).kind != SemanticTypeKind.CLASS)
+			break;
+		calledInstance = types.resolveBaseClass(calledInstance);
+		calledOwner = semanticClassDefinition(types, calledInstance);
+	}
+	postfixScope.result = result;
+	postfixScope.memberInstance = memberInstance;
+	postfixScope.found = found;
+	postfixScope.fieldWritable = fieldWritable;
+}
+
+/// Binds `receiver.name` without a call: fields, properties, array components and optional members.
+internal void expressionPostfixBindMemberAccess(ExpressionPostfixScope* postfixScope, char[] memberName)
+{
+	SemanticTypeSystem* types = postfixScope.types;
+	SemanticSignatureSet* signatures = postfixScope.signatures;
+	SymbolIndex* symbols = postfixScope.symbols;
+	SyntaxTree* tree = postfixScope.tree;
+	SyntaxNodeDescriptor node = postfixScope.node;
+	SemanticLocalRecord[] locals = postfixScope.locals;
+	SemanticSignatureDescriptor body = postfixScope.body;
+	ResolvedTarget* target = postfixScope.target;
+	SemanticConstantSet* constants = postfixScope.constants;
+	SemanticBoundExpressionDescriptor result = postfixScope.result;
+	SemanticTypeId rawVtableInterface = postfixScope.rawVtableInterface;
+	SemanticTypeId witnessSource = postfixScope.witnessSource;
+	bool indexFollowsMember = postfixScope.indexFollowsMember;
+	SemanticTypeId receiverType = postfixScope.receiverType;
+	SemanticTypeId receiverArgumentType = postfixScope.receiverArgumentType;
+	SemanticTypeDescriptor receiver = postfixScope.receiver;
+	bool constReceiver = postfixScope.constReceiver;
+	bool pointerReceiver = postfixScope.pointerReceiver;
+	SemanticTypeId receiverDeclarationType = postfixScope.receiverDeclarationType;
+	SymbolId receiverSymbol = postfixScope.receiverSymbol;
+	SemanticTypeId layoutInterface = postfixScope.layoutInterface;
+	bool staticOwner = postfixScope.staticOwner;
+	SyntaxNodeDescriptor member = postfixScope.member;
+	uint memberLength = postfixScope.memberLength;
+	bool found = postfixScope.found;
+	bool propertyBound = postfixScope.propertyBound;
+	bool arrayMember = postfixScope.arrayMember;
+	bool optionalValue = postfixScope.optionalValue;
+	bool fieldWritable = postfixScope.fieldWritable;
+	// An optional array's own members are its payload's members.
+	SemanticTypeId memberReceiverType = receiverType;
+	SemanticTypeDescriptor memberReceiver = receiver;
+	if (receiver.getKind() == SemanticTypeKind.OPTIONAL
+		&& !bodyTextEquals(memberName[..memberLength], "specified")
+		&& !bodyTextEquals(memberName[..memberLength], "value"))
+	{
+		SemanticTypeId promoted = semanticOptionalPromotedPayload(types, receiverType);
+		if (!promoted.isNone())
+		{
+			memberReceiverType = promoted;
+			memberReceiver = types.getType(semanticUnqualifiedType(types, promoted));
+		}
+	}
+	if (memberReceiver.getKind() == SemanticTypeKind.ARRAY
+		|| memberReceiver.getKind() == SemanticTypeKind.FIXED_ARRAY)
+	{
+		if (bodyTextEquals(memberName[..memberLength], "elements"))
+		{
+			result.type = semanticArrayElementPointerType(types, memberReceiverType);
+			found = arrayMember = !result.type.isNone();
+		}
+		else if (bodyTextEquals(memberName[..memberLength], "length"))
+		{
+			result.type = types.getPrimitive(SemanticPrimitiveKind.NUINT);
+			found = arrayMember = true;
+		}
+		if (found && pointerReceiver && memberReceiver.getKind() == SemanticTypeKind.FIXED_ARRAY)
+			result.fixedPointerAccessSpan = bodyLastIdentifierSpan(tree, member);
+		postfixScope.arrayComponentStore = found && pointerReceiver && !constReceiver
+			&& memberReceiver.getKind() == SemanticTypeKind.ARRAY;
+	}
+	if (!found && semanticCallableTypeKind(types.getType(
+		semanticCallableCarrier(types, memberReceiverType)).kind)
+		&& types.getType(semanticCallableCarrier(types, memberReceiverType)).kind != SemanticTypeKind.FUNCTION)
+	{
+		if (bodyTextEquals(memberName[..memberLength], "call"))
+		{
+			result.type = semanticCallableCallMember(types, memberReceiverType, target);
+			found = arrayMember = !result.type.isNone();
+		}
+		else if (bodyTextEquals(memberName[..memberLength], "context"))
+		{
+			result.type = types.pointer(types.getVoid()).type;
+			found = arrayMember = true;
+		}
+	}
+	// An optional's `.specified` and `.value` read its two components.
+	else if (receiver.getKind() == SemanticTypeKind.OPTIONAL)
+	{
+		if (bodyTextEquals(memberName[..memberLength], "specified"))
+		{
+			result.type = types.getPrimitive(SemanticPrimitiveKind.BOOL);
+			found = arrayMember = true;
+		}
+		else if (bodyTextEquals(memberName[..memberLength], "value"))
+		{
+			result.type = receiver.relatedType;
+			found = arrayMember = optionalValue = true;
+		}
+	}
+	// A field declared on a base class is a member of every derived
+	// receiver; the nearest declaring class wins.
+	SemanticTypeId fieldOwner = receiverDeclarationType;
+	SemanticTypeId fieldInstance = receiverType;
+	while (!arrayMember && !found && !fieldOwner.isNone())
+	{
+		for (uint fieldIndex = 0; fieldIndex < types.getFieldCount(); fieldIndex++)
+		{
+			if (types.fieldRef(fieldIndex).owner != fieldOwner)
+				continue;
+			SemanticFieldDescriptor field = types.getField(fieldIndex);
+			if (field.owner == fieldOwner
+				&& field.isStaticMember() == staticOwner
+				&& bodyTextEquals(field.name(), memberName[..memberLength]))
+			{
+				result.referencedSymbol = field.symbol;
+				SymbolLookupResult fieldSymbol = symbols.lookup(
+					types.getType(fieldOwner).symbol, memberName[..memberLength],
+					body.document);
+				if (fieldSymbol.succeeded())
+					result.referencedSymbol = fieldSymbol.symbol.id;
+				result.type = types.substituteGenericInstanceType(fieldInstance,
+					field.type, target);
+				fieldWritable = !field.isConstant() && !constReceiver;
+				// A `static inline` member is a field that holds no storage: its reads fold
+				// to the constant, as a plain `inline` member's do.
+				if (staticOwner && constants != null
+					&& (uint)constants.findConstantBySymbol(result.referencedSymbol).symbol != 0)
+					result.constant = true;
+				// A shadow class's data lives in the shadow, so it cannot reach the
+				// fields of the non-shadow base object.
+				if (!staticOwner && types.getType(receiverDeclarationType).shadowStorage
+					&& !types.getType(fieldOwner).shadowStorage)
+				{
+					result.shadowBaseFieldSpan = bodyLastIdentifierSpan(tree, member);
+					result.shadowBaseFieldOwner = types.getType(fieldOwner).symbol;
+				}
+				found = true;
+				break;
+			}
+		}
+		if (found || staticOwner || types.getType(fieldOwner).kind != SemanticTypeKind.CLASS)
+			break;
+		fieldInstance = types.resolveBaseClass(fieldInstance);
+		fieldOwner = semanticClassDefinition(types, fieldInstance);
+	}
+	// `Container.LIMIT` names an inline constant declared in the container.
+	if (staticOwner && !found && !arrayMember && constants != null)
+	{
+		SymbolLookupResult constantSymbol = symbols.lookup(receiverSymbol,
+			memberName[..memberLength], body.document);
+		SemanticConstantDescriptor constant = constantSymbol.succeeded()
+			? constants.findConstantBySymbol(constantSymbol.symbol.id) : default;
+		if ((uint)constant.symbol != 0)
+		{
+			result.referencedSymbol = constant.symbol;
+			result.type = constant.type;
+			result.constant = true;
+			fieldWritable = false;
+			found = true;
+		}
+	}
+	// `holder.items[i]` and `array.elements[i]` index the member's value.
+	if (found && indexFollowsMember && (!arrayMember || optionalValue
+		|| types.getType(result.type).kind == SemanticTypeKind.POINTER))
+	{
+		result.category = SemanticValueCategory.LVALUE;
+		expressionApplyElementIndex(types, tree, node, &result);
+		fieldWritable = (arrayMember || fieldWritable) && result.writable;
+		arrayMember = false;
+	}
+	if (!found)
+	{
+		fixed SemanticTypeId[32] referenceTypes = default;
+		uint referenceCount = expressionGenericPostfixTypes(types, symbols, tree,
+			node, body, target, referenceTypes[..]);
+		SemanticOverloadResult reference = staticOwner
+			? resolveSemanticStaticReference(signatures, types, receiverSymbol,
+				receiverType, memberName[..memberLength], body.document, target,
+				referenceTypes[..referenceCount])
+			: resolveSemanticReceiverReference(signatures, types, receiverSymbol,
+				receiverArgumentType, memberName[..memberLength], body.document,
+				target, body.owner, symbols, referenceTypes[..referenceCount]);
+		// A method declared on a base class is a member of every derived receiver, so a
+		// reference to it resolves to the nearest declaring class.
+		SemanticTypeId referenceClass = receiverDeclarationType;
+		SemanticTypeId referenceInstance = receiverType;
+		while (!staticOwner && !reference.succeeded()
+			&& types.getType(referenceClass).kind == SemanticTypeKind.CLASS)
+		{
+			referenceInstance = types.resolveBaseClass(referenceInstance);
+			if (referenceInstance.isNone())
+				break;
+			referenceClass = semanticClassDefinition(types, referenceInstance);
+			reference = resolveSemanticReceiverReference(signatures, types,
+				types.getType(referenceClass).symbol, receiverArgumentType,
+				memberName[..memberLength], body.document, target, body.owner,
+				symbols, referenceTypes[..referenceCount]);
+		}
+		if (!reference.succeeded() && !staticOwner
+			&& !types.interfaceDefinition(layoutInterface).isNone())
+		{
+			fixed SemanticTypeId[32] referenceLayout = default;
+			uint referenceLayoutCount = types.collectInterfaceLayout(layoutInterface,
+				referenceLayout[..]);
+			for (uint layoutIndex = 0; layoutIndex < referenceLayoutCount
+				&& !reference.succeeded(); layoutIndex++)
+			{
+				SemanticTypeId baseDefinition = types.interfaceDefinition(
+					referenceLayout[layoutIndex]);
+				if (baseDefinition == types.interfaceDefinition(layoutInterface))
+					continue;
+				reference = resolveSemanticReceiverReference(signatures, types,
+					types.getType(baseDefinition).symbol, receiverArgumentType,
+					memberName[..memberLength], body.document, target, body.owner,
+					symbols, referenceTypes[..referenceCount]);
+			}
+		}
+		if (!reference.succeeded() && constReceiver && !staticOwner)
+		{
+			SemanticOverloadResult mutableReference = resolveSemanticReceiverReference(
+				signatures, types, receiverSymbol,
+				expressionMutableReceiverArgument(types, receiverArgumentType, receiverType),
+				memberName[..memberLength], body.document, target, body.owner, symbols,
+				referenceTypes[..referenceCount]);
+			if (mutableReference.succeeded()
+				&& expressionImplicitConstThis(
+					signatures.getSignature(mutableReference.signature)))
+				reference = mutableReference;
+			else if (mutableReference.succeeded())
+			{
+				result.constReceiverMismatch = true;
+				result.constReceiverSpan = member.span;
+			}
+		}
+		if (!reference.succeeded()
+			&& expressionNamesUnspecializedMethod(signatures, receiverSymbol,
+				memberName[..memberLength], referenceCount))
+			result.unresolvedReferenceSpan = bodyLastIdentifierSpan(tree, member);
+		if (reference.succeeded() && constReceiver && !staticOwner
+			&& expressionRequiresMutableReceiver(signatures, signatures.getSignature(reference.signature)))
+		{
+			result.constReceiverMismatch = true;
+			result.constReceiverSpan = member.span;
+		}
+		if (reference.succeeded())
+		{
+			SemanticSignatureDescriptor method = signatures.getSignature(reference.signature);
+			fixed SemanticTypeId[32] parameters = default;
+			uint parameterCount = 0;
+			uint inParameters = 0;
+			uint outParameters = 0;
+			uint thrownParameters = 0;
+			if (!rawVtableInterface.isNone())
+			{
+				SemanticTypeCreateResult receiverPointer = types.pointer(witnessSource);
+				if (receiverPointer.succeeded())
+					parameters[parameterCount++] = receiverPointer.type;
+			}
+			for (uint parameter = 0; parameter < method.getParameterCount(); parameter++)
+			{
+				SemanticParameterDescriptor declared = signatures.getParameter(method.getId(),
+					parameter);
+				if (parameterCount < parameters.length
+					&& (declared.getKind() == SemanticParameterKind.SIZEOF
+						|| declared.getKind() == SemanticParameterKind.TYPENAMEOF
+						|| declared.getKind() == SemanticParameterKind.VTABLEOF))
+				{
+					// A capability slot keeps its kind, exact operand and position.
+					bool witnessed = declared.getKind() == SemanticParameterKind.VTABLEOF;
+					SemanticTypeId slotOperand = witnessed ? declared.getType()
+						: declared.getCapabilityType();
+					SemanticTypeId slotInterface = witnessed ? declared.getCapabilityType()
+						: (SemanticTypeId)0;
+					SemanticTypeCreateResult slot = types.capabilitySlot(declared.getKind(),
+						slotOperand, slotInterface);
+					if (slot.succeeded())
+						parameters[parameterCount++] = types.substituteGenericInstanceType(
+							receiverType, substituteSemanticParameterType(signatures, types,
+								method, slot.type,
+								reference.inferredTypes[..reference.inferredTypeCount], target,
+								true), target, true);
+					continue;
+				}
+				if (declared.getKind() != SemanticParameterKind.VALUE
+					|| parameterCount == parameters.length)
+					continue;
+				if (((uint)declared.getFlags() & (uint)SemanticParameterFlags.IN) != 0)
+					inParameters |= (uint)1 << parameterCount;
+				if (((uint)declared.getFlags() & (uint)SemanticParameterFlags.OUT) != 0)
+					outParameters |= (uint)1 << parameterCount;
+				if (((uint)declared.getFlags() & (uint)SemanticParameterFlags.THROWN) != 0)
+					thrownParameters |= (uint)1 << parameterCount;
+				parameters[parameterCount++] = types.substituteGenericInstanceType(
+					receiverType, substituteSemanticParameterType(
+						signatures, types, method, declared.getType(),
+						reference.inferredTypes[..reference.inferredTypeCount], target,
+						true), target, true);
+			}
+			SemanticTypeId returned = types.substituteGenericInstanceType(receiverType,
+				substituteSemanticParameterType(signatures, types,
+					method, method.getResultType(),
+					reference.inferredTypes[..reference.inferredTypeCount], target, true),
+				target, true);
+			// A reference that binds its receiver is a delegate; the raw vtable slot and a
+			// static member stay receiverless function shapes.
+			bool boundReceiver = rawVtableInterface.isNone()
+				&& (((uint)method.getFlags() & (uint)SemanticCallableFlags.STATIC) == 0)
+				&& (method.getKind() == SemanticCallableKind.METHOD
+					|| method.getDeclarationForm()
+						== SemanticCallableDeclarationForm.TOP_LEVEL_RECEIVER);
+			SemanticTypeKind referenceKind = boundReceiver
+				? SemanticTypeKind.DELEGATE : SemanticTypeKind.FUNCTION;
+			// The bound receiver fixes `constof(this)` when the reference is formed; the
+			// other anchors stay dependent on the arguments of the eventual call.
+			if (boundReceiver && semanticTypeHasConstof(types, returned))
+			{
+				SemanticConstofFacts bound = default;
+				bound.set(SEMANTIC_CONSTOF_THIS_ANCHOR, constReceiver);
+				returned = semanticConstofSubstitute(types, returned, &bound, target, 0,
+					true);
+			}
+			SemanticTypeCreateResult callable = types.callable(referenceKind,
+				returned, parameters[..parameterCount], default, default, null, 0,
+				inParameters, outParameters, thrownParameters);
+			if (callable.succeeded())
+			{
+				result.referencedSymbol = method.getSymbol();
+				result.selectedSignature = reference.signature;
+				// An ascribed reference has the complete constructed nominal type: the
+				// owner's arguments and the method's own arguments replace the open ones.
+				SemanticTypeId ascribed = method.getAscribedType();
+				if (!ascribed.isNone())
+				{
+					ascribed = substituteSemanticParameterType(signatures, types, method,
+						ascribed, reference.inferredTypes[..reference.inferredTypeCount],
+						target, true);
+					ascribed = types.substituteGenericInstanceType(receiverType, ascribed,
+						target, true);
+				}
+				result.type = ascribed.isNone() ? callable.type : ascribed;
+				result.category = SemanticValueCategory.CALLABLE;
+				found = true;
+			}
+		}
+	}
+	if (!found)
+	{
+		fixed SemanticTypeId[8] arguments = default;
+		uint argumentCount = expressionIndexerArgumentTypes(types, signatures,
+			symbols, tree, node, locals, body, target, arguments[..], constants);
+		SemanticOverloadResult property = staticOwner
+			? resolveSemanticStaticProperty(signatures, types, receiverSymbol,
+				receiverType, memberName[..memberLength], false,
+				arguments[..argumentCount], body.document, target)
+			: resolveSemanticReceiverProperty(signatures, types, receiverSymbol,
+				receiverArgumentType, memberName[..memberLength], false,
+				arguments[..argumentCount], body.document, target, body.owner, symbols);
+		// An awaited read of an async property supplies the getter's completion itself, so the
+		// getter matches the arguments written plus that one.
+		if (!property.succeeded() && !staticOwner && argumentCount < arguments.length
+			&& semanticCallIsAwaited(tree, node))
+		{
+			SemanticOverloadResult completed = resolveSemanticReceiverProperty(signatures, types,
+				receiverSymbol, receiverArgumentType, memberName[..memberLength], false,
+				arguments[..argumentCount + 1], body.document, target, body.owner, symbols);
+			if (completed.succeeded())
+				property = completed;
+		}
+		if (property.succeeded())
+		{
+			propertyBound = true;
+			SemanticSignatureDescriptor accessor = signatures.getSignature(
+				property.signature);
+			result.referencedSymbol = accessor.symbol;
+			result.selectedSignature = property.signature;
+			result.genericTypeArgumentCount = property.inferredTypeCount;
+			for (uint genericIndex = 0; genericIndex < property.inferredTypeCount;
+				genericIndex++)
+				result.genericTypeArguments[genericIndex] = property.inferredTypes[genericIndex];
+			result.type = semanticCallResultType(types,
+				types.substituteGenericInstanceType(receiverType,
+					substituteSemanticParameterType(signatures, types, accessor,
+						accessor.getResultType(),
+						property.inferredTypes[..property.inferredTypeCount], target),
+					target));
+		}
+		else
+		{
+			SemanticOverloadResult prepProperty = resolveSemanticReceiverProperty(
+				signatures, types, receiverSymbol, receiverArgumentType,
+				memberName[..memberLength], false, arguments[..argumentCount],
+				body.document, target, body.owner, symbols, default, true);
+			if (prepProperty.succeeded())
+			{
+				propertyBound = true;
+				result.referencedSymbol = signatures.getSignature(
+					prepProperty.signature).getSymbol();
+				result.selectedSignature = prepProperty.signature;
+				result.type = default;
+				found = true;
+			}
+		}
+	}
+	postfixScope.result = result;
+	postfixScope.found = found;
+	postfixScope.propertyBound = propertyBound;
+	postfixScope.arrayMember = arrayMember;
+	postfixScope.optionalValue = optionalValue;
+	postfixScope.fieldWritable = fieldWritable;
+}
