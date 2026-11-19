@@ -112,6 +112,7 @@ Sources: [S01] — Source Files, Prelude, Namespace Context, Analysis Scopes, De
 - [x] **01-1-35-deepestNestedCalls** (O, PASSING) — One expression nests 63 calls, each in the argument list of the one before, the language's guaranteed minimum for expression nesting. Prints 9 as the bootstrap does. Added for tix 3ea6 (steering 24).
 - [x] **01-1-36-deepestConditionalTrueOperands** (O, PASSING) — One expression nests 63 levels of conditional true operands mixed with parentheses (each true operand and each parenthesis is a level) and the condition read at run time picks the level where the value is chosen: all true, cut at level 30, cut at the first. Prints 7, 130 and 100 as the bootstrap does. Owner approved the ID and shape (steering 26, tix 3ea6).
 - [x] **01-1-37-deepestNestedAssignments** (O, PASSING) — One expression nests 63 levels of simple and compound assignments (`=`, `+=`, `-=`, `|=`, `^=`), each the right operand of the one before, some in parentheses (each right operand and each parenthesis is a level), over 42 distinct variables. Prints six final values as the bootstrap does. Owner approved the ID and shape (steering 26, tix 3ea6).
+- [x] **01-1-38-deepestNestedMemberCalls** (O, PASSING) — One expression nests 63 member calls on one struct receiver, each in the argument list of the one before (`s.add(s.add(...))`), the language's guaranteed minimum for expression nesting. Prints 64 as the bootstrap does. Added for tix 2c60 (steering 28); the case tix 3ea6 fixed.
 
 ## 02. Availability and target-dependent language rules — `02-availability/`
 
