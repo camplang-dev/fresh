@@ -35,17 +35,35 @@ internal struct ConstantValue
 	bool residual;
 	/// A residual whose value could not be computed because no target was selected.
 	bool unknown;
-	/// The precedence of the outermost operator of [text].
+	/// The precedence of the outermost operator of the residual text.
 	uint precedence;
-	fixed char[CONSTANT_TEXT_CAPACITY] text;
+	/// Where the characters of `textLength` are in the text pool of the evaluation (see [ConstantPools]).
+	uint textStart;
 	uint textLength;
-	/// The steps that compute a residual value for any target (see [SemanticConstantDescriptor.program]).
-	fixed SemanticConstantStep[CONSTANT_PROGRAM_CAPACITY] program;
+	/// The steps that compute a residual value for any target (see `SemanticConstantDescriptor.program`),
+	/// `programLength` of them from `programStart` in the step pool of the evaluation.
+	uint programStart;
 	uint programLength;
 	bool programInvalid;
 	/// For a TEXT value, where its characters are in the constant set.
 	uint literalStart;
 	uint literalLength;
+}
+
+/// The residual texts and programs of the values one evaluation works with.
+/// @remarks A value names its text and its steps by where they start in these pools, so the value itself is
+/// small and copying it copies no text. A pool only grows while the evaluation runs and is released with it.
+/// A value being built keeps its run at the end of its pool, and moves it there when another run was added.
+internal struct ConstantPools
+{
+	Table<char> text;
+	Table<SemanticConstantStep> steps;
+
+	internal void release(within Std::Allocator* allocator)
+	{
+		this.text.release();
+		this.steps.release();
+	}
 }
 
 internal ConstantValue constantIntegerValue(long value, bool wide)
@@ -112,7 +130,8 @@ internal uint constantFormatFolded(ConstantValue value, char[] destination)
 
 /// Writes [value] as an operand of an operator of precedence [minimum], in parentheses when it
 /// binds more loosely, and returns the length, or zero when it does not fit.
-internal uint constantOperandText(ConstantValue value, uint minimum, char[] destination)
+internal uint constantOperandText(ConstantExpressionState* state, ConstantValue value, uint minimum,
+	char[] destination)
 {
 	fixed char[CONSTANT_TEXT_CAPACITY] body = default;
 	uint length = 0;
@@ -120,7 +139,7 @@ internal uint constantOperandText(ConstantValue value, uint minimum, char[] dest
 	if (value.residual)
 	{
 		for (uint index = 0; index < value.textLength; index++)
-			body[index] = value.text[index];
+			body[index] = (*state.pools.text.at(value.textStart + index));
 		length = value.textLength;
 		precedence = value.precedence;
 	}
@@ -144,25 +163,52 @@ internal uint constantOperandText(ConstantValue value, uint minimum, char[] dest
 	return written;
 }
 
-internal bool constantAppendText(ConstantValue* value, const char[] text)
+/// Moves the run of [value] in the text pool to the end of the pool when other characters were added after it,
+/// and makes room for [extra] more. False when memory is short.
+internal bool constantTextToEnd(ConstantExpressionState* state, ConstantValue* value, uint extra)
 {
-	if (value.textLength + text.length > value.text.length)
+	Table<char>* pool = &state.pools.text;
+	bool kept = true;
+	within (state.constants.getOwnerAllocator()) kept = pool.reserve(value.textLength + extra);
+	if (!kept)
+		return false;
+	if (value.textLength == 0)
+		value.textStart = pool.count;
+	else if (value.textStart + value.textLength != pool.count)
+	{
+		uint from = value.textStart;
+		value.textStart = pool.count;
+		for (uint index = 0; index < value.textLength; index++)
+		{
+			char moved = (*pool.at(from + index));
+			within (state.constants.getOwnerAllocator()) pool.append(moved);
+		}
+	}
+	return true;
+}
+
+internal bool constantAppendText(ConstantExpressionState* state, ConstantValue* value, const char[] text)
+{
+	if (value.textLength + text.length > CONSTANT_TEXT_CAPACITY
+		|| !constantTextToEnd(state, value, (uint)text.length))
 		return false;
 	for (nuint index = 0; index < text.length; index++)
-		value.text[value.textLength + (uint)index] = text[index];
+		within (state.constants.getOwnerAllocator()) state.pools.text.append(text[index]);
 	value.textLength += (uint)text.length;
 	return true;
 }
 
-internal bool constantAppendOperand(ConstantValue* result, ConstantValue operand, uint minimum)
+internal bool constantAppendOperand(ConstantExpressionState* state, ConstantValue* result, ConstantValue operand,
+	uint minimum)
 {
 	fixed char[CONSTANT_TEXT_CAPACITY] part = default;
-	uint length = constantOperandText(operand, minimum, part[..]);
-	return length != 0 && constantAppendText(result, part[..length]);
+	uint length = constantOperandText(state, operand, minimum, part[..]);
+	return length != 0 && constantAppendText(state, result, part[..length]);
 }
 
-/// Appends one step to the program of [result]; the program becomes unusable when it is full.
+/// Appends one step to the program of [result]; the program becomes unusable when it is full or memory is short.
 internal void constantAddStep(
+	ConstantExpressionState* state,
 	ConstantValue* result,
 	SemanticConstantStepKind kind,
 	SemanticExecutableOperator operation,
@@ -174,12 +220,34 @@ internal void constantAddStep(
 		result.programInvalid = true;
 		return;
 	}
-	result.program[result.programLength++] = { kind, operation, type, value };
+	Table<SemanticConstantStep>* pool = &state.pools.steps;
+	bool kept = true;
+	within (state.constants.getOwnerAllocator()) kept = pool.reserve(result.programLength + 1);
+	if (!kept)
+	{
+		result.programInvalid = true;
+		return;
+	}
+	if (result.programLength == 0)
+		result.programStart = pool.count;
+	else if (result.programStart + result.programLength != pool.count)
+	{
+		uint from = result.programStart;
+		result.programStart = pool.count;
+		for (uint index = 0; index < result.programLength; index++)
+		{
+			SemanticConstantStep moved = (*pool.at(from + index));
+			within (state.constants.getOwnerAllocator()) pool.append(moved);
+		}
+	}
+	SemanticConstantStep step = { kind, operation, type, value };
+	within (state.constants.getOwnerAllocator()) pool.append(step);
+	result.programLength++;
 }
 
 /// Appends the steps that compute [operand] to the program of [result]: the program of a residual
 /// operand, or one literal step for a folded one.
-internal void constantAppendProgram(ConstantValue* result, ConstantValue operand)
+internal void constantAppendProgram(ConstantExpressionState* state, ConstantValue* result, ConstantValue operand)
 {
 	if (operand.residual)
 	{
@@ -189,16 +257,18 @@ internal void constantAppendProgram(ConstantValue* result, ConstantValue operand
 			return;
 		}
 		for (uint index = 0; index < operand.programLength; index++)
-			constantAddStep(result, operand.program[index].kind, operand.program[index].operation,
-				operand.program[index].type, operand.program[index].value);
+		{
+			SemanticConstantStep step = (*state.pools.steps.at(operand.programStart + index));
+			constantAddStep(state, result, step.kind, step.operation, step.type, step.value);
+		}
 		return;
 	}
 	SemanticTypeId none = default;
 	if (operand.kind == ConstantValueKind.BOOLEAN)
-		constantAddStep(result, SemanticConstantStepKind.BOOLEAN, SemanticExecutableOperator.NONE,
+		constantAddStep(state, result, SemanticConstantStepKind.BOOLEAN, SemanticExecutableOperator.NONE,
 			none, operand.integer);
 	else if (operand.kind == ConstantValueKind.INTEGER || operand.kind == ConstantValueKind.CHARACTER)
-		constantAddStep(result, SemanticConstantStepKind.LITERAL, SemanticExecutableOperator.NONE,
+		constantAddStep(state, result, SemanticConstantStepKind.LITERAL, SemanticExecutableOperator.NONE,
 			none, operand.integer);
 	else
 		result.programInvalid = true;
@@ -270,11 +340,11 @@ internal ConstantValue parseConstantConditional(ConstantExpressionState* state)
 	// The steps have no conditional, so a body takes the value for the selected target.
 	result.programLength = 0;
 	result.programInvalid = true;
-	if (!constantAppendOperand(&result, condition, 1)
-		|| !constantAppendText(&result, " ? ")
-		|| !constantAppendOperand(&result, whenTrue, 0)
-		|| !constantAppendText(&result, " : ")
-		|| !constantAppendOperand(&result, whenFalse, 0))
+	if (!constantAppendOperand(state, &result, condition, 1)
+		|| !constantAppendText(state, &result, " ? ")
+		|| !constantAppendOperand(state, &result, whenTrue, 0)
+		|| !constantAppendText(state, &result, " : ")
+		|| !constantAppendOperand(state, &result, whenFalse, 0))
 	{
 		failConstantWithCode(state, SemanticBodyDiagnosticCode.RESOURCE_LIMIT,
 			0, state.end);
@@ -412,11 +482,11 @@ internal ConstantValue applyConstantUnary(
 	result.textLength = 0;
 	result.programLength = 0;
 	result.programInvalid = false;
-	constantAppendProgram(&result, operand);
-	constantAddStep(&result, SemanticConstantStepKind.UNARY, constantOperatorOf(operation, true),
+	constantAppendProgram(state, &result, operand);
+	constantAddStep(state, &result, SemanticConstantStepKind.UNARY, constantOperatorOf(operation, true),
 		default, 0);
-	if (!constantAppendText(&result, operation)
-		|| !constantAppendOperand(&result, operand, CONSTANT_PRECEDENCE_UNARY))
+	if (!constantAppendText(state, &result, operation)
+		|| !constantAppendOperand(state, &result, operand, CONSTANT_PRECEDENCE_UNARY))
 	{
 		failConstantWithCode(state, SemanticBodyDiagnosticCode.RESOURCE_LIMIT, 0, state.end);
 		return default;
@@ -585,13 +655,13 @@ internal ConstantValue constantValueOf(
 		result.unknown = !constant.evaluated;
 		result.precedence = constant.residualPrecedence;
 		const char[] residualText = constant.getResidualText();
-		for (nuint index = 0; index < residualText.length; index++)
-			result.text[index] = residualText[index];
-		result.textLength = (uint)residualText.length;
-		result.programLength = constant.programLength;
+		// A residual too long for the pools reads as one whose program is unusable and whose text is empty.
+		if (!constantAppendText(state, &result, residualText))
+			result.textLength = 0;
 		result.programInvalid = constant.programInvalid;
 		for (uint index = 0; index < constant.programLength; index++)
-			result.program[index] = constant.program[index];
+			constantAddStep(state, &result, constant.program[index].kind, constant.program[index].operation,
+				constant.program[index].type, constant.program[index].value);
 	}
 	return result;
 }
@@ -843,12 +913,12 @@ internal ConstantValue applyConstantCast(
 	result.textLength = 0;
 	result.programLength = 0;
 	result.programInvalid = false;
-	constantAppendProgram(&result, operand);
-	constantAddStep(&result, SemanticConstantStepKind.CONVERSION, SemanticExecutableOperator.NONE,
+	constantAppendProgram(state, &result, operand);
+	constantAddStep(state, &result, SemanticConstantStepKind.CONVERSION, SemanticExecutableOperator.NONE,
 		type, 0);
-	if (!constantAppendText(&result, "(") || !constantAppendText(&result, spelling)
-		|| !constantAppendText(&result, ")")
-		|| !constantAppendOperand(&result, operand, CONSTANT_PRECEDENCE_UNARY))
+	if (!constantAppendText(state, &result, "(") || !constantAppendText(state, &result, spelling)
+		|| !constantAppendText(state, &result, ")")
+		|| !constantAppendOperand(state, &result, operand, CONSTANT_PRECEDENCE_UNARY))
 	{
 		failConstantWithCode(state, SemanticBodyDiagnosticCode.RESOURCE_LIMIT, 0, state.end);
 		return default;
@@ -895,7 +965,7 @@ internal ConstantValue parseConstantSizeof(ConstantExpressionState* state)
 	ConstantValue result = constantIntegerValue(0, false);
 	result.residual = true;
 	result.precedence = CONSTANT_PRECEDENCE_PRIMARY;
-	constantAddStep(&result, SemanticConstantStepKind.SIZEOF, SemanticExecutableOperator.NONE,
+	constantAddStep(state, &result, SemanticConstantStepKind.SIZEOF, SemanticExecutableOperator.NONE,
 		type, 0);
 	if (state.target == null)
 		result.unknown = true;
@@ -909,8 +979,8 @@ internal ConstantValue parseConstantSizeof(ConstantExpressionState* state)
 		}
 		result.integer = (long)layout.byteSize;
 	}
-	if (!constantAppendText(&result, "sizeof(") || !constantAppendText(&result, name[..length])
-		|| !constantAppendText(&result, ")"))
+	if (!constantAppendText(state, &result, "sizeof(") || !constantAppendText(state, &result, name[..length])
+		|| !constantAppendText(state, &result, ")"))
 	{
 		failConstantWithCode(state, SemanticBodyDiagnosticCode.RESOURCE_LIMIT, 0, state.end);
 		return default;
@@ -1360,13 +1430,13 @@ internal ConstantValue applyConstantBinary(
 	value.textLength = 0;
 	value.programLength = 0;
 	value.programInvalid = false;
-	constantAppendProgram(&value, left);
-	constantAppendProgram(&value, right);
-	constantAddStep(&value, SemanticConstantStepKind.BINARY, constantOperatorOf(operation, false),
+	constantAppendProgram(state, &value, left);
+	constantAppendProgram(state, &value, right);
+	constantAddStep(state, &value, SemanticConstantStepKind.BINARY, constantOperatorOf(operation, false),
 		default, 0);
-	if (!constantAppendOperand(&value, left, precedence) || !constantAppendText(&value, " ")
-		|| !constantAppendText(&value, operation) || !constantAppendText(&value, " ")
-		|| !constantAppendOperand(&value, right, precedence + 1))
+	if (!constantAppendOperand(state, &value, left, precedence) || !constantAppendText(state, &value, " ")
+		|| !constantAppendText(state, &value, operation) || !constantAppendText(state, &value, " ")
+		|| !constantAppendOperand(state, &value, right, precedence + 1))
 	{
 		failConstantWithCode(state, SemanticBodyDiagnosticCode.RESOURCE_LIMIT, 0, state.end);
 		return default;
