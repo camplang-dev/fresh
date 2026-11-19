@@ -5,7 +5,7 @@
 #   CAMPC    the compiler to measure (a path to campc or campc.exe)
 # options:
 #   --group shapes|nesting|interp|all   shapes: size scaling of one construct (stmts, locals, localuse, funcs, structs,
-#                                       cleanups); nesting: nested calls, parentheses and member calls at depth 4 to 63;
+#                                       cleanups, ctors, accessors); nesting: nested calls, parentheses and member calls at depth 4 to 63;
 #                                       interp: the interpreter benchmark. Default all.
 #   --only TEXT                         only the cases whose name contains TEXT
 #   --sizes A,B,C                       shape sizes (default 1000,2000,5000,10000,20000)
@@ -70,9 +70,14 @@ def shape_source(kind, n):
     if kind == 'funcs':    return HEAD + ''.join('int f%d() { return %d; }\n' % (k, k) for k in range(n)) + MAIN + ''.join('\tr += f%d();\n' % k for k in range(n)) + TAIL
     if kind == 'structs':  return HEAD + ''.join('struct S%d { int v; }\n' % k for k in range(n)) + MAIN + '\tS0 a = default;\n\tr = a.v;\n' + TAIL
     if kind == 'cleanups': return HEAD + 'extern escaped void* malloc(nuint size);\nextern void free(void* ptr);\n' + MAIN + ''.join('\tint[] v%d = new int[1] finally delete;\n' % k for k in range(n)) + TAIL
+    # many classes, each with a constructor, and as many bodies that construct one: a body depends on the constructors of
+    # the types it constructs only
+    if kind == 'ctors':    return HEAD + 'extern escaped void* malloc(nuint size);\nextern void free(void* ptr);\n' + ''.join('class K%d\n{\n\tint v;\n\tK%d(int v) { this.v = v; }\n}\nint use%d()\n{\n\tK%d* k = new K%d(3) finally delete;\n\treturn k.v;\n}\n' % (j, j, j, j, j) for j in range(n)) + MAIN + TAIL
+    # many classes with a property, and as many bodies that read and write it
+    if kind == 'accessors': return HEAD + ''.join('class K%d\n{\n\tint v;\n\tint getValue() => this.v;\n\tvoid setValue(int input) { this.v = input; }\n}\nint use%d(K%d* k)\n{\n\tk.Value = 3;\n\treturn k.Value;\n}\n' % (j, j, j) for j in range(n)) + MAIN + TAIL
     raise ValueError(kind)
 
-SHAPES = ['stmts', 'locals', 'localuse', 'funcs', 'structs', 'cleanups']
+SHAPES = ['stmts', 'locals', 'localuse', 'funcs', 'structs', 'cleanups', 'ctors', 'accessors']
 
 def nesting_source(kind, d):
     prelude = 'int inc(int v) => v + 1;\nstruct Adder\n{\n\tint offset;\n\tint add(int v) => this.offset + v;\n}\n'
