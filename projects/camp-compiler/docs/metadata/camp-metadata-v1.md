@@ -118,11 +118,18 @@ little-endian four-byte enum values.
 The module component hashes `"camp.module"`, a separator, and the canonical
 module identity. The declaration component begins with `"camp.declaration"`
 and appends, from outermost to innermost, a separator, the declaration-kind
-value, a separator, and the source name for every component in the owner chain.
-An overload then appends a separator and its normalized callable selector. If
-the declaration or any owner is file-private, it finally appends a separator
-and the normalized logical source path. A computed zero component is stored as
-one.
+value, a separator, and the source name for every component in the owner chain,
+except that the last component of an authored constructor is `create` and that
+of an authored destructor is `destroy`, in place of the owner's name the source
+spells (a type may declare both, and the compiler rejects a method of either
+name beside them). An overload then appends a separator and its normalized
+callable selector. If the declaration or any owner is file-private, it appends
+a separator and the normalized logical source path. A declaration with the
+`GENERATED` flag finally appends a separator and the text `camp.generated`, so
+an authored declaration and a generated one (such as the `create` and `destroy`
+helpers of a constructor and destructor) never share a key. A computed zero
+component is stored as one. The rows in `camp.api` keep the owner's name as the
+declaration name of a constructor or destructor.
 
 Module versions, source positions, physical row IDs, emission order, and WIR
 entity IDs do not participate. Moving a public declaration between files or
