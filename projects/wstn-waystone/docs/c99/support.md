@@ -82,10 +82,10 @@ optional C99 features, and target-specific semantics.
 
 Expression temporaries are typed `int`, and the runtime reads an integer register at the width of its
 declared type for shifts right, compares, divides and remainders. These operators therefore run in
-`long`-typed scratch registers (`C99_WIDE_LEFT_REGISTER`, `C99_WIDE_RIGHT_REGISTER`,
+`long long`-typed scratch registers (`C99_WIDE_LEFT_REGISTER`, `C99_WIDE_RIGHT_REGISTER`,
 `C99_WIDE_RESULT_REGISTER`) when an operand is `long`, `unsigned long` or `long long`. Narrower operands
 widen into the scratch register with `SEXT` or `ZEXT`, and a 64-bit unsigned operand selects the unsigned
-opcode. The paths covered, all through `emitC99WideOperation`:
+opcode. The scratch registers are `long long` because `long` is 32 bits on a Windows host; the tests of this section use `long long` for the same reason. The paths covered, all through `emitC99WideOperation`:
 
 | Path | Status | Notes |
 | --- | --- | --- |
