@@ -230,6 +230,17 @@ struct WirC99Cursor
 	byte gotoPatchCount;
 	escaped byte[] rodata;
 	uint rodataCount;
+	// A function named in a static aggregate initializer is a relocation, not a number: its slot in the
+	// aggregate's read-only bytes stays zero and the global's initializer chains a function address at
+	// that offset. [functionRelocationOffsets] are absolute offsets into [rodata].
+	fixed uint[1024] functionRelocationOffsets;
+	fixed uint[1024] functionRelocationTargets;
+	uint functionRelocationCount;
+	// Each global that holds function addresses gets its own read-only data entry, copied from a slice of
+	// [rodata] when the module is finished. The shared entry is always id 1, so these are ids 2 and up.
+	fixed uint[256] relocatedGlobalStarts;
+	fixed uint[256] relocatedGlobalLengths;
+	uint relocatedGlobalCount;
 	WirTypeId intType;
 	WirTypeId charType;
 	WirTypeId voidType;
@@ -565,6 +576,13 @@ WirC99CompileResult compilePreprocessedC99ToWirWithExports(const char[] source, 
 		for (uint i = 0; i < cursor.rodataCount; i++)
 			rodata[i] = cursor.rodata[i];
 		emitter.addRodataBytes(rodata);
+		for (uint relocated = 0; relocated < cursor.relocatedGlobalCount; relocated++)
+		{
+			byte[] slice = new byte[cursor.relocatedGlobalLengths[relocated]] finally delete;
+			for (uint i = 0; i < slice.length; i++)
+				slice[i] = cursor.rodata[cursor.relocatedGlobalStarts[relocated] + i];
+			emitter.addRodataBytes(slice);
+		}
 	}
 
 	WirEmitResult emitted = emitter.finish();
@@ -3549,11 +3567,12 @@ bool parseC99GlobalInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99
 		if (peekC99(cursor) == '{')
 		{
 			uint aggregateRodataOffset = 0;
+			uint relocationMark = cursor.functionRelocationCount;
 			if (type.arrayCount != 0 && parseC99RodataAggregateArrayInitializer(cursor, emitter, type, out aggregateRodataOffset))
 			{
 				rodataBacked = true;
 				rodataOffset = aggregateRodataOffset;
-				return true;
+				return bindC99FunctionRelocations(cursor, emitter, relocationMark, aggregateRodataOffset, out initializer, out rodataBacked);
 			}
 			if (type.arrayCount != 0 && type.constQualified && parseC99RodataScalarArrayInitializer(cursor, emitter, type, out aggregateRodataOffset))
 			{
@@ -3565,7 +3584,7 @@ bool parseC99GlobalInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99
 			{
 				rodataBacked = true;
 				rodataOffset = aggregateRodataOffset;
-				return true;
+				return bindC99FunctionRelocations(cursor, emitter, relocationMark, aggregateRodataOffset, out initializer, out rodataBacked);
 			}
 			cursor.offset++;
 			if (peekC99(cursor) == '}')
@@ -3611,6 +3630,36 @@ bool parseC99GlobalInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99
 	if (!parseC99ConstInt(cursor, emitter, out value))
 		return false;
 	initializer = makeC99IntConst(emitter, type.wirType, value);
+	return true;
+}
+
+// A global whose read-only initializer names functions becomes an ordinary global: its bytes are a
+// slice of the read-only data (own entry, id 2 and up) and each function is an address relocation at
+// its offset, so a native target can resolve it. Without functions the global stays read-only data.
+bool bindC99FunctionRelocations(WirC99Cursor* cursor, WirEmitter* emitter, uint mark, uint start, out WirConstExprId initializer, out bool rodataBacked)
+{
+	initializer = makeC99ZeroConst(emitter, cursor.intType);
+	rodataBacked = true;
+	uint end = cursor.rodataCount;
+	if (cursor.functionRelocationCount <= mark)
+		return true;
+	if (cursor.relocatedGlobalCount >= 256)
+		return c99SemanticError(cursor, "at most 256 globals holding function addresses", "more such globals", "while lowering a static aggregate initializer");
+	WirConstExprId chain = (WirConstExprId)0;
+	uint index = cursor.functionRelocationCount;
+	while (index > mark)
+	{
+		index--;
+		chain = emitter.addFunctionAddressExpr((WirFunctionId)cursor.functionRelocationTargets[index],
+			cursor.functionRelocationOffsets[index] - start, chain);
+	}
+	cursor.functionRelocationCount = mark;
+	uint blob = cursor.relocatedGlobalCount;
+	cursor.relocatedGlobalStarts[blob] = start;
+	cursor.relocatedGlobalLengths[blob] = end - start;
+	cursor.relocatedGlobalCount++;
+	initializer = emitter.addRodataBytesExpr((WirRodataId)(blob + 2), (WirTypeId)0, chain);
+	rodataBacked = false;
 	return true;
 }
 
@@ -3880,7 +3929,7 @@ bool parseC99RodataArrayInitializer(WirC99Cursor* cursor, WirEmitter* emitter, W
 		if (!parseC99ConstInt(cursor, emitter, out value))
 		{
 			cursor.offset = start;
-			cursor.rodataCount = rodataStart;
+			rewindC99Rodata(cursor, rodataStart);
 			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
 			return false;
 		}
@@ -3934,7 +3983,7 @@ bool parseC99RodataScalarArrayInitializer(WirC99Cursor* cursor, WirEmitter* emit
 		if (count >= type.arrayCount)
 		{
 			cursor.offset = start;
-			cursor.rodataCount = rodataStart;
+			rewindC99Rodata(cursor, rodataStart);
 			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
 			return false;
 		}
@@ -3942,14 +3991,14 @@ bool parseC99RodataScalarArrayInitializer(WirC99Cursor* cursor, WirEmitter* emit
 		if (!parseC99ConstInt(cursor, emitter, out value))
 		{
 			cursor.offset = start;
-			cursor.rodataCount = rodataStart;
+			rewindC99Rodata(cursor, rodataStart);
 			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
 			return false;
 		}
 		if (!appendC99IntegerLittleEndian(cursor, value, (byte)c99FlatTypeSize(cursor, elementType)))
 		{
 			cursor.offset = start;
-			cursor.rodataCount = rodataStart;
+			rewindC99Rodata(cursor, rodataStart);
 			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
 			return false;
 		}
@@ -3963,7 +4012,7 @@ bool parseC99RodataScalarArrayInitializer(WirC99Cursor* cursor, WirEmitter* emit
 		if (peekC99(cursor) != '}')
 		{
 			cursor.offset = start;
-			cursor.rodataCount = rodataStart;
+			rewindC99Rodata(cursor, rodataStart);
 			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
 			return false;
 		}
@@ -3974,7 +4023,7 @@ bool parseC99RodataScalarArrayInitializer(WirC99Cursor* cursor, WirEmitter* emit
 		if (!appendC99ZeroBytes(cursor, (uint)elementSize))
 		{
 			cursor.offset = start;
-			cursor.rodataCount = rodataStart;
+			rewindC99Rodata(cursor, rodataStart);
 			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
 			return false;
 		}
@@ -3997,7 +4046,7 @@ bool parseC99RodataAggregateInitializer(WirC99Cursor* cursor, WirEmitter* emitte
 	if (parseC99RodataAggregateElement(cursor, emitter, type))
 		return true;
 	cursor.offset = start;
-	cursor.rodataCount = rodataStart;
+	rewindC99Rodata(cursor, rodataStart);
 	restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
 	return false;
 }
@@ -4034,7 +4083,7 @@ bool parseC99RodataAggregateArrayInitializer(WirC99Cursor* cursor, WirEmitter* e
 		if (!parseC99RodataAggregateElement(cursor, emitter, elementType))
 		{
 			cursor.offset = start;
-			cursor.rodataCount = rodataStart;
+			rewindC99Rodata(cursor, rodataStart);
 			restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
 			return false;
 		}
@@ -4163,7 +4212,14 @@ bool parseC99RodataFieldInitializer(WirC99Cursor* cursor, WirEmitter* emitter, W
 	{
 		WirFunctionId function = findC99Function(cursor, name);
 		if (function.raw() != 0)
-			return appendC99IntegerLittleEndian(cursor, (long)function.raw(), 8);
+		{
+			if (cursor.functionRelocationCount >= 1024)
+				return c99SemanticError(cursor, "at most 1024 function addresses in static initializers", "more function addresses", "while lowering a static aggregate initializer");
+			cursor.functionRelocationOffsets[cursor.functionRelocationCount] = cursor.rodataCount;
+			cursor.functionRelocationTargets[cursor.functionRelocationCount] = function.raw();
+			cursor.functionRelocationCount++;
+			return appendC99IntegerLittleEndian(cursor, 0, 8);
+		}
 		WirC99VariableInfo global = findC99VariableInfo(cursor, name);
 		if (global.found && global.isGlobal && global.rodataBacked)
 			return appendC99IntegerLittleEndian(cursor, ((long)1 << 32) + (long)global.rodataOffset, 8);
@@ -4175,6 +4231,15 @@ bool parseC99RodataFieldInitializer(WirC99Cursor* cursor, WirEmitter* emitter, W
 	if (!parseC99ConstInt(cursor, emitter, out value))
 		return false;
 	return appendC99IntegerLittleEndian(cursor, value, (byte)c99FlatTypeSize(cursor, type));
+}
+
+// Rewinds the read-only bytes to [start] after a failed initializer attempt, dropping its relocations.
+void rewindC99Rodata(WirC99Cursor* cursor, uint start)
+{
+	cursor.rodataCount = start;
+	while (cursor.functionRelocationCount != 0
+		&& cursor.functionRelocationOffsets[cursor.functionRelocationCount - 1] >= start)
+		cursor.functionRelocationCount--;
 }
 
 bool appendC99ZeroBytes(WirC99Cursor* cursor, uint count)
