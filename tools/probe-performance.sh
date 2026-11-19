@@ -5,7 +5,7 @@
 #   CAMPC    the compiler to measure (a path to campc or campc.exe)
 # options:
 #   --group shapes|nesting|interp|all   shapes: size scaling of one construct (stmts, locals, localuse, funcs, structs,
-#                                       cleanups, ctors, accessors, latelocals, ctorfields); nesting: nested calls, parentheses and member calls at depth 4 to 63;
+#                                       cleanups, ctors, accessors, latelocals, ctorfields, constants); nesting: nested calls, parentheses and member calls at depth 4 to 63;
 #                                       interp: the interpreter benchmark. Default all.
 #   --only TEXT                         only the cases whose name contains TEXT
 #   --sizes A,B,C                       shape sizes (default 1000,2000,5000,10000,20000)
@@ -79,9 +79,11 @@ def shape_source(kind, n):
     if kind == 'latelocals': return HEAD + MAIN + ''.join('\tint a%d;\n' % k for k in range(n)) + ''.join('\ta%d = %d;\n' % (k, k) for k in range(n)) + ''.join('\tr += a%d;\n' % k for k in range(n)) + TAIL
     # one struct with n fields whose constructor assigns each through this: each assignment is checked against the fields
     if kind == 'ctorfields': return HEAD + 'struct S\n{\n' + ''.join('\tint f%d;\n' % k for k in range(n)) + '\tS()\n\t{\n' + ''.join('\t\tthis.f%d = %d;\n' % (k, k) for k in range(n)) + '\t}\n}\n' + MAIN + '\tS s = S();\n\tr = s.f0;\n' + TAIL
+    # n inline constants, each computed from the one before, and one body that reads the last: every use is evaluated
+    if kind == 'constants': return HEAD + 'inline int C0 = 1;\n' + ''.join('inline int C%d = ((C%d + 7) * 3 + (C%d >> 1)) %% 1000;\n' % (k, k - 1, k - 1) for k in range(1, n)) + MAIN + '\tr = C%d;\n' % (n - 1) + TAIL
     raise ValueError(kind)
 
-SHAPES = ['stmts', 'locals', 'localuse', 'funcs', 'structs', 'cleanups', 'ctors', 'accessors', 'latelocals', 'ctorfields']
+SHAPES = ['stmts', 'locals', 'localuse', 'funcs', 'structs', 'cleanups', 'ctors', 'accessors', 'latelocals', 'ctorfields', 'constants']
 
 def nesting_source(kind, d):
     prelude = 'int inc(int v) => v + 1;\nstruct Adder\n{\n\tint offset;\n\tint add(int v) => this.offset + v;\n}\n'

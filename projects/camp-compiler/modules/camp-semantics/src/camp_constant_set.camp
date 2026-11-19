@@ -19,6 +19,13 @@ public escaped class SemanticConstantSet
 	NameTable names;
 	// What the pass running over one body remembers about its expressions; inactive between passes.
 	SemanticExpressionTable expressionTable;
+	// Hash chains over the records, so a constant is found by name or by declaration symbol without
+	// scanning every record. A chain holds the records of one bucket from the newest to the oldest (an
+	// index plus one, zero at the end); the bucket count is a power of two that follows the record count.
+	Table<uint> nameHeads;
+	Table<uint> nameNext;
+	Table<uint> symbolHeads;
+	Table<uint> symbolNext;
 
 	SemanticConstantSet(within this.allocator)
 	{
@@ -242,6 +249,10 @@ public escaped class SemanticConstantSet
 			this.relocationPool.release();
 			this.diagnostics.release();
 			this.records.release();
+			this.nameHeads.release();
+			this.nameNext.release();
+			this.symbolHeads.release();
+			this.symbolNext.release();
 		}
 	}
 
@@ -263,12 +274,8 @@ public escaped class SemanticConstantSet
 	/// scoped to their enum and are found by symbol instead.
 	public SemanticConstantDescriptor findConstant(const char[] name)
 	{
-		for (uint index = 0; index < this.records.count; index++)
-			if (!this.records.at(index).descriptor.field
-				&& (uint)this.records.at(index).enumOwner == 0
-				&& constantTextEquals(this.records.at(index).descriptor.getName(), name))
-				return this.records.at(index).descriptor;
-		return default;
+		uint index = this.findRecordNamed(name, (SymbolId)0);
+		return index == uint.MAX ? default : this.records.at(index).descriptor;
 	}
 
 	/// Finds one evaluated constant by its declaration symbol.
@@ -276,11 +283,8 @@ public escaped class SemanticConstantSet
 	{
 		if ((uint)symbol == 0)
 			return default;
-		for (uint index = 0; index < this.records.count; index++)
-			if (!this.records.at(index).descriptor.field
-				&& this.records.at(index).descriptor.symbol == symbol)
-				return this.records.at(index).descriptor;
-		return default;
+		uint index = this.findRecordOfSymbol(symbol, 2);
+		return index == uint.MAX ? default : this.records.at(index).descriptor;
 	}
 
 	/// Finds the evaluated constant initializer of a static field by its
@@ -289,11 +293,8 @@ public escaped class SemanticConstantSet
 	{
 		if ((uint)symbol == 0)
 			return default;
-		for (uint index = 0; index < this.records.count; index++)
-			if (this.records.at(index).descriptor.field
-				&& this.records.at(index).descriptor.symbol == symbol)
-				return this.records.at(index).descriptor;
-		return default;
+		uint index = this.findRecordOfSymbol(symbol, 1);
+		return index == uint.MAX ? default : this.records.at(index).descriptor;
 	}
 
 	/// Returns the number of constant-evaluation diagnostics.
@@ -307,7 +308,105 @@ public escaped class SemanticConstantSet
 	{
 		bool kept = false;
 		within (this.ownerAllocator) kept = this.records.append(record);
-		return kept ? this.records.at(this.records.count - 1) : null;
+		if (!kept)
+			return null;
+		if (!this.linkRecord(this.records.count - 1))
+		{
+			this.records.count--;
+			return null;
+		}
+		return this.records.at(this.records.count - 1);
+	}
+
+	// Chains record [index] under its name and its symbol, growing the bucket tables with the records.
+	// False when memory is short.
+	bool linkRecord(uint index)
+	{
+		bool kept = true;
+		within (this.ownerAllocator)
+			kept = this.nameNext.append(0) && this.symbolNext.append(0);
+		if (!kept)
+			return false;
+		uint buckets = this.nameHeads.count;
+		if (buckets == 0 || this.records.count > buckets * 2)
+		{
+			uint wanted = buckets == 0 ? 256 : buckets * 4;
+			this.nameHeads.clear();
+			this.symbolHeads.clear();
+			within (this.ownerAllocator)
+				kept = this.nameHeads.extend(wanted, 0) && this.symbolHeads.extend(wanted, 0);
+			if (!kept)
+				return false;
+			// Rebuild in record order so that each chain runs newest first.
+			for (uint entry = 0; entry <= index; entry++)
+				this.linkRecordInto(entry, wanted);
+			return true;
+		}
+		this.linkRecordInto(index, buckets);
+		return true;
+	}
+
+	void linkRecordInto(uint index, uint buckets)
+	{
+		uint nameBucket = semanticNameHash(this.records.at(index).descriptor.getName()) & (buckets - 1);
+		(*this.nameNext.at(index)) = (*this.nameHeads.at(nameBucket));
+		(*this.nameHeads.at(nameBucket)) = index + 1;
+		uint symbolBucket = ((uint)this.records.at(index).descriptor.symbol * 2654435761) & (buckets - 1);
+		(*this.symbolNext.at(index)) = (*this.symbolHeads.at(symbolBucket));
+		(*this.symbolHeads.at(symbolBucket)) = index + 1;
+	}
+
+	/// Returns the lowest record index of an inline constant (or enum value) named [name] whose enum is
+	/// [enumOwner], or uint.MAX. Fields are not constants of a name.
+	internal uint findRecordNamed(const char[] name, SymbolId enumOwner)
+	{
+		if (this.nameHeads.count == 0)
+			return uint.MAX;
+		uint best = uint.MAX;
+		for (uint at = (*this.nameHeads.at(semanticNameHash(name) & (this.nameHeads.count - 1))); at != 0;
+			at = (*this.nameNext.at(at - 1)))
+		{
+			SemanticConstantRecord* candidate = this.records.at(at - 1);
+			if (at - 1 < best && !candidate.descriptor.field && candidate.enumOwner == enumOwner
+				&& constantTextEquals(candidate.descriptor.getName(), name))
+				best = at - 1;
+		}
+		return best;
+	}
+
+	/// Returns the lowest record index declared by [symbol], or uint.MAX. [fieldKind] is 0 for any record,
+	/// 1 for a static field's initializer and 2 for an inline constant or enum value.
+	internal uint findRecordOfSymbol(SymbolId symbol, uint fieldKind)
+	{
+		if (this.symbolHeads.count == 0)
+			return uint.MAX;
+		uint best = uint.MAX;
+		for (uint at = (*this.symbolHeads.at(((uint)symbol * 2654435761) & (this.symbolHeads.count - 1)));
+			at != 0; at = (*this.symbolNext.at(at - 1)))
+		{
+			SemanticConstantRecord* candidate = this.records.at(at - 1);
+			if (at - 1 < best && candidate.descriptor.symbol == symbol
+				&& (fieldKind == 0 || (fieldKind == 1) == candidate.descriptor.field))
+				best = at - 1;
+		}
+		return best;
+	}
+
+	/// Returns the first record index in the bucket of [name], newest first, or uint.MAX when it is empty.
+	/// @remarks A bucket may hold other names; the caller checks each record and takes the lowest index that fits.
+	internal uint firstRecordInBucketOf(const char[] name)
+	{
+		if (this.nameHeads.count == 0)
+			return uint.MAX;
+		uint at = (*this.nameHeads.at(semanticNameHash(name) & (this.nameHeads.count - 1)));
+		return at == 0 ? uint.MAX : at - 1;
+	}
+
+	/// Returns the record that follows [index] in its bucket (an older one), or uint.MAX.
+	internal uint nextRecordInBucket(uint index)
+	{
+		uint at = (*this.nameNext.at(index));
+		return at == 0 ? uint.MAX : at - 1;
 	}
 
 	internal SemanticConstantRecord* getMutableConstant(uint index) =>
