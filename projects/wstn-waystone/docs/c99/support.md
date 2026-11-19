@@ -78,6 +78,39 @@ optional C99 features, and target-specific semantics.
 | VLA and dynamic stack storage | Partial | Local VLA creation, indexing, nested cleanup, and invalid dynamic-bound traps exist for the scalar subset. |
 | `alloca` extension | Partial | `__builtin_alloca` lowers to the same dynamic object machinery as VLAs. |
 
+## 64-Bit Integer Operands
+
+Expression temporaries are typed `int`, and the runtime reads an integer register at the width of its
+declared type for shifts right, compares, divides and remainders. These operators therefore run in
+`long`-typed scratch registers (`C99_WIDE_LEFT_REGISTER`, `C99_WIDE_RIGHT_REGISTER`,
+`C99_WIDE_RESULT_REGISTER`) when an operand is `long`, `unsigned long` or `long long`. Narrower operands
+widen into the scratch register with `SEXT` or `ZEXT`, and a 64-bit unsigned operand selects the unsigned
+opcode. The paths covered, all through `emitC99WideOperation`:
+
+| Path | Status | Notes |
+| --- | --- | --- |
+| `>>`, `>>=` | Implemented | The left operand decides signedness. `<<` keeps all 64 bits without help. |
+| `<`, `<=`, `>`, `>=` | Implemented | Unsigned when a 64-bit operand is unsigned. |
+| `==`, `!=` | Implemented | |
+| `/`, `%`, `/=`, `%=` | Implemented | Unsigned when a 64-bit operand is unsigned. |
+| `!` | Implemented | A 64-bit operand is compared with zero at 64 bits. |
+| `+`, `-`, `*`, `&`, `|`, `^`, `~`, unary `-` | Implemented | These keep all 64 bits already. |
+| `if`, `while`, `?:`, `&&`, `||` | Implemented | They test the whole register. |
+
+Unsupported, because the frontend does not model them:
+
+- Integer literals are always typed `int`. A suffix (`L`, `LL`, `U`) or a value above 32 bits does not
+  change the type, so a 64-bit literal operand of a compare, divide or remainder is read at 32 bits.
+  Assign it to a `long` variable first.
+- A global is loaded as an `int` whatever its declared type.
+- Integer casts emit no extension or truncation, so `(long)i` keeps whatever bits the temporary holds.
+- Integer-to-floating conversion reads its operand at the temporary's width: `(double)longValue` loses
+  the high word.
+- Pointer subtraction divides by the element size at the temporary's width.
+- Operators on operands narrower than `long` use the signed opcodes for unsigned operands as well:
+  `unsigned int` compares, divides, remainders and shifts right as a signed value, so a value with
+  the top bit set gives a wrong result. Only the 64-bit path above chooses unsigned opcodes.
+
 ## Runtime, Calls, And Libraries
 
 | Area | Status | Notes |

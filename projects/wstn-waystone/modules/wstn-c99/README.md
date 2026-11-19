@@ -11,6 +11,7 @@ below. It is not grown into a tree-and-second-pass compiler. Changes are limited
 to fixing a defect that a user listed below hits. A construct outside the subset
 is unsupported even where the compiler happens to accept it, and
 `../../docs/c99/support.md` stays the matrix of what exists today, not a promise.
+Its "64-Bit Integer Operands" section lists the 64-bit sites that stay unsupported.
 
 ## Who uses it
 
