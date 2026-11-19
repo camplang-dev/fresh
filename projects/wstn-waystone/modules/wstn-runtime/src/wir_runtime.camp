@@ -249,6 +249,8 @@ public struct WirRuntimeContext
 	// interpreter does not look types up per instruction. Built by initializeRuntimeContext.
 	escaped WirRuntimeRegisterInfo[] registerInfo;
 	uint registerInfoCount;
+	// The sections the interpreter reads on every call or instruction, found once when the context starts.
+	WirRuntimeSectionCache sections;
 	// The switch cases grouped by switch ID in image order: the cases of switch `id` are the records
 	// `switchOrder[switchStarts[id]]` up to (not including) `switchOrder[switchStarts[id + 1]]`. Empty when the
 	// image has no switches, or when its switch IDs are too sparse to index (the cases are then scanned).
@@ -257,6 +259,10 @@ public struct WirRuntimeContext
 	// Whether each function, by function ID, is bound to a native import, so a call to any other function
 	// does not search the import table.
 	escaped bool[] importFlags;
+	// For each function ID, the position plus one of the first record of the function signature section that
+	// names it, so a call finds its signature without a scan; zero marks a function with no record. Empty when the
+	// image has no signatures or its function IDs are too sparse to index (the section is then scanned).
+	escaped uint[] signatureIndex;
 	// The run that callbacks enter, and whether one of them trapped while native code was running.
 	void* callbackBinding;
 	bool callbackFailed;
@@ -278,6 +284,19 @@ public struct WirRuntimeContext
 	// The first trap a native thread ended with; the primary thread ends its run with it.
 	bool foreignTrapped;
 	WirRuntimeResult foreignResult;
+}
+
+/// Where the sections a context reads while it interprets sit in the image's section directory, so a call or an
+/// instruction does not search the directory.
+/// @remarks An index is meaningful only when [ready] is set; a section the image lacks has index `uint.MAX`.
+internal struct WirRuntimeSectionCache
+{
+	bool ready;
+	uint code;
+	uint localObjects;
+	uint callsites;
+	uint wideDescriptors;
+	uint functionSignatures;
 }
 
 internal struct WirRuntimeExecutionFrame
@@ -1049,7 +1068,10 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 	}
 	bool tookLock = false;
 	WirRuntimeThread* thread = enterRuntimeInterpreter(context, out tookLock);
-	WirRuntimeExecutionFrame[] frames = new WirRuntimeExecutionFrame[frameLimit];
+	// The frames are not cleared: initializeRuntimeExecutionFrame writes every field of a frame it starts and
+	// only started frames are read, so a run (or a callback, which starts one of these per call) pays for the frames
+	// it uses and not for the whole limit.
+	WirRuntimeExecutionFrame[] frames = new WirRuntimeExecutionFrame[frameLimit] { ? };
 	if (!initializeRuntimeExecutionFrame(
 		&frames[0],
 		context,
@@ -1227,7 +1249,17 @@ bool initializeRuntimeExecutionFrame(
 	WirRuntimeResult* result,
 	within allocator)
 {
-	*frame = default;
+	// A frame's register, float and stack mark tables are a few kilobytes and a function uses only its first
+	// registerCount entries (the verifier rejects any other register), so the tables are cleared up to that count and
+	// never whole. A stack mark's chunk and used size are read only after its initialized flag, so they need no clearing.
+	frame.version = default;
+	frame.function = default;
+	frame.pc = 0;
+	frame.returnRegister = 0;
+	frame.localAddresses = default;
+	frame.localAllocator = null;
+	frame.stackChunk = 0;
+	frame.stackUsed = 0;
 
 	if (loaded != null)
 	{
@@ -1243,6 +1275,13 @@ bool initializeRuntimeExecutionFrame(
 	{
 		trapRuntime(result, image, RUNTIME_TRAP, functionId, 0);
 		return false;
+	}
+	for (uint index = 0; index < frame.function.registerCount; index++)
+	{
+		frame.registers[index] = 0;
+		frame.floatRegisters[index] = 0;
+		frame.registerInitialized[index] = false;
+		frame.stackMarkInitialized[index] = false;
 	}
 	context.activeFunction = frame.function.id;
 	context.activePc = 0;
@@ -1314,13 +1353,20 @@ long executeRuntimeFrame(
 	const WirRuntimeRegisterInfo[] registerInfo = runtimeFunctionRegisterInfo(tableOwner, function);
 
 	WirSectionView codeSection;
-	if (!image.findSection(CODE, out codeSection))
+	if (!runtimeCachedSection(tableOwner, image, CODE, out codeSection))
 	{
 		trapRuntime(result, image, RUNTIME_TRAP, function.id, 0);
 		return 0;
 	}
 
 	WirCodeView code = image.codeView(codeSection);
+	// The sections that instructions of this frame read, found once for the frame.
+	WirSectionView localObjectSection;
+	bool hasLocalObjects = runtimeCachedSection(tableOwner, image, LOCAL_OBJECTS, out localObjectSection);
+	WirSectionView callsiteSection;
+	bool hasCallsites = runtimeCachedSection(tableOwner, image, CALLSITES, out callsiteSection);
+	WirSectionView wideDescriptorSection;
+	bool hasWideDescriptors = runtimeCachedSection(tableOwner, image, WIDE_DESCRIPTORS, out wideDescriptorSection);
 	long[] registers = frame.registers[..];
 	double[] floatRegisters = frame.floatRegisters[..];
 	bool[] registerInitialized = frame.registerInitialized[..];
@@ -1374,139 +1420,149 @@ long executeRuntimeFrame(
 			return 0;
 		}
 		WirInstruction instruction = code.instructionAt(function.codeFirst + pc);
-		byte opcode = instruction.opcode();
+		// The operands are decoded here once: the accessors live in another module, so each call stays a call.
+		uint instructionBits = instruction.raw();
+		byte opcode = (byte)(instructionBits & (uint)0xFF);
 		// A wide field or copy instruction runs as the compact operation its descriptor names, with
 		// the 32-bit field or type the compact operand could not hold.
-		uint entityOperand = (uint)instruction.c();
+		uint entityOperand = instructionBits >> 24;
 		byte wideCompact = runtimeWideCompactOpcode(opcode);
 		if (wideCompact != 0)
 		{
 			WirWideDescriptorView wideDescriptor;
-			if (!findWirWideDescriptor(image, instruction.ax(), out wideDescriptor)
+			if (!findRuntimeCachedWideDescriptor(hasWideDescriptors, wideDescriptorSection, (instructionBits >> 8) & (uint)0xFFFFFF, out wideDescriptor)
 				|| wideDescriptor.getKind() != wideCompact)
 			{
 				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 				return 0;
 			}
 			instruction = makeWirABC((WirOpcode)wideCompact, wideDescriptor.getA(), wideDescriptor.getB(), wideDescriptor.getC());
+			instructionBits = instruction.raw();
 			opcode = wideCompact;
 			entityOperand = wideDescriptor.getEntity();
 		}
+		byte operandA = (byte)((instructionBits >> 8) & (uint)0xFF);
+		byte operandB = (byte)((instructionBits >> 16) & (uint)0xFF);
+		byte operandC = (byte)(instructionBits >> 24);
+		ushort operandBx = (ushort)(instructionBits >> 16);
+		short operandSbx = (short)operandBx;
+		uint operandAx = instructionBits >> 8;
+		int operandSax = (int)(operandAx ^ (uint)0x800000) - 0x800000;
 		context.executedInstructions++;
 		countRuntimeInstruction(loaded);
 		if (opcode == (byte)WirOpcode.NOP)
 			pc++;
 		else if (opcode == (byte)WirOpcode.LDI16)
 		{
-			registers[instruction.a()] = instruction.sbx();
-			hydrateFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(), registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = operandSbx;
+			hydrateFrameFloatRegister(registerInfo, image, module, functionId, operandA, registers, floatRegisters);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.LOAD_BC)
 		{
-			registers[instruction.a()] = boundConstValueRef(module, (WirConstExprId)(uint)instruction.bx());
-			hydrateFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(), registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = boundConstValueRef(module, (WirConstExprId)(uint)operandBx);
+			hydrateFrameFloatRegister(registerInfo, image, module, functionId, operandA, registers, floatRegisters);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.MOV)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = registers[instruction.b()];
-			floatRegisters[instruction.a()] = floatRegisters[instruction.b()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = registers[operandB];
+			floatRegisters[operandA] = floatRegisters[operandB];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ADDR_LOCAL)
 		{
-			if (instruction.bx() < localBase || instruction.bx() - localBase >= localAddresses.length)
+			if (operandBx < localBase || operandBx - localBase >= localAddresses.length)
 			{
 				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 				return 0;
 			}
-			registers[instruction.a()] = localAddresses[instruction.bx() - localBase];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = localAddresses[operandBx - localBase];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ADDR_GLOBAL)
 		{
-			registers[instruction.a()] = context.globalAddresses[instruction.bx()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = context.globalAddresses[operandBx];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ADDR_RODATA)
 		{
-			registers[instruction.a()] = context.rodataAddresses[instruction.bx()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = context.rodataAddresses[operandBx];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 			else if (opcode == (byte)WirOpcode.ADDR_FUNC)
 			{
-				registers[instruction.a()] = runtimeFunctionValue(context, (WirFunctionId)(uint)instruction.bx());
-				registerInitialized[instruction.a()] = true;
+				registers[operandA] = runtimeFunctionValue(context, (WirFunctionId)(uint)operandBx);
+				registerInitialized[operandA] = true;
 				pc++;
 			}
 			else if (opcode == (byte)WirOpcode.STACK_MARK)
 			{
-				stackMarkChunks[instruction.a()] = context.stack.current;
-				stackMarkUsed[instruction.a()] = context.stack.used;
-				stackMarkInitialized[instruction.a()] = true;
-				registers[instruction.a()] = (long)context.stack.used;
-				registerInitialized[instruction.a()] = true;
+				stackMarkChunks[operandA] = context.stack.current;
+				stackMarkUsed[operandA] = context.stack.used;
+				stackMarkInitialized[operandA] = true;
+				registers[operandA] = (long)context.stack.used;
+				registerInitialized[operandA] = true;
 				pc++;
 			}
 			else if (opcode == (byte)WirOpcode.STACK_RESET)
 			{
-				if (!stackMarkInitialized[instruction.a()])
+				if (!stackMarkInitialized[operandA])
 				{
 					trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 					return 0;
 				}
-				context.stack.current = stackMarkChunks[instruction.a()];
-				context.stack.used = stackMarkUsed[instruction.a()];
+				context.stack.current = stackMarkChunks[operandA];
+				context.stack.used = stackMarkUsed[operandA];
 				pc++;
 			}
 			else if (opcode == (byte)WirOpcode.ALLOCA_BYTES)
 			{
-				if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 					return 0;
-				if (registers[instruction.b()] <= 0)
+				if (registers[operandB] <= 0)
 				{
 					trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 					return 0;
 				}
-				registers[instruction.a()] = allocateRuntimeDynamic(context, (ulong)registers[instruction.b()], result);
+				registers[operandA] = allocateRuntimeDynamic(context, (ulong)registers[operandB], result);
 				if (result.trapped)
 					return 0;
-				registerInitialized[instruction.a()] = true;
+				registerInitialized[operandA] = true;
 				pc++;
 			}
 			else if (opcode == (byte)WirOpcode.ALLOCA_TYPE)
 			{
-				ulong objectSize = boundTypeSizeRef(module, (WirTypeId)(uint)instruction.bx());
+				ulong objectSize = boundTypeSizeRef(module, (WirTypeId)(uint)operandBx);
 				if (objectSize == 0)
 				{
 					trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 					return 0;
 				}
-				registers[instruction.a()] = allocateRuntimeDynamic(context, objectSize, result);
+				registers[operandA] = allocateRuntimeDynamic(context, objectSize, result);
 				if (result.trapped)
 					return 0;
-				registerInitialized[instruction.a()] = true;
+				registerInitialized[operandA] = true;
 				pc++;
 			}
 		else if (opcode == (byte)WirOpcode.ZERO)
 		{
-			registers[instruction.a()] = 0;
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = 0;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.UNDEF)
 		{
-			registers[instruction.a()] = 0;
-			registerInitialized[instruction.a()] = false;
+			registers[operandA] = 0;
+			registerInitialized[operandA] = false;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ATOMIC_XCHG
@@ -1515,14 +1571,14 @@ long executeRuntimeFrame(
 			if (isRuntimeRegisterUninitialized(
 					loaded,
 					registerInitialized,
-					instruction.b(),
+					operandB,
 					result,
 					function.id,
 					pc)
 				|| isRuntimeRegisterUninitialized(
 					loaded,
 					registerInitialized,
-					instruction.c(),
+					operandC,
 					result,
 					function.id,
 					pc)
@@ -1530,353 +1586,353 @@ long executeRuntimeFrame(
 					&& isRuntimeRegisterUninitialized(
 						loaded,
 						registerInitialized,
-						instruction.a(),
+						operandA,
 						result,
 						function.id,
 						pc)))
 				return 0;
-			long expected = registers[instruction.a()];
-			registers[instruction.a()] = executeRuntimeAtomic(
+			long expected = registers[operandA];
+			registers[operandA] = executeRuntimeAtomic(
 				context,
 				module,
-				registers[instruction.b()],
+				registers[operandB],
 				expected,
-				registers[instruction.c()],
+				registers[operandC],
 				opcode == (byte)WirOpcode.ATOMIC_CMPXCHG,
 				result,
 				function.id,
 				pc);
 			if (result.trapped)
 				return 0;
-			registerInitialized[instruction.a()] = true;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ADD_S || opcode == (byte)WirOpcode.ADD_W)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = registers[instruction.b()] + registers[instruction.c()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = registers[operandB] + registers[operandC];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.SUB_S || opcode == (byte)WirOpcode.SUB_W)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = registers[instruction.b()] - registers[instruction.c()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = registers[operandB] - registers[operandC];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.MUL_S || opcode == (byte)WirOpcode.MUL_W)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = registers[instruction.b()] * registers[instruction.c()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = registers[operandB] * registers[operandC];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.DIV_S || opcode == (byte)WirOpcode.DIV_U)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			long dividend = opcode == (byte)WirOpcode.DIV_U ? runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b()) : runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b());
-			long divisor = opcode == (byte)WirOpcode.DIV_U ? runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.c()) : runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.c());
+			long dividend = opcode == (byte)WirOpcode.DIV_U ? runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandB) : runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, operandB);
+			long divisor = opcode == (byte)WirOpcode.DIV_U ? runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandC) : runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, operandC);
 			if (divisor == 0)
 			{
 				trapRuntime(result, image, RUNTIME_DIVIDE_BY_ZERO, functionId, pc);
 				return 0;
 			}
-			registers[instruction.a()] = opcode == (byte)WirOpcode.DIV_U
+			registers[operandA] = opcode == (byte)WirOpcode.DIV_U
 				? (long)((ulong)dividend / (ulong)divisor)
 				: dividend / divisor;
-			registerInitialized[instruction.a()] = true;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.REM_S || opcode == (byte)WirOpcode.REM_U)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			long dividend = opcode == (byte)WirOpcode.REM_U ? runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b()) : runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b());
-			long divisor = opcode == (byte)WirOpcode.REM_U ? runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.c()) : runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.c());
+			long dividend = opcode == (byte)WirOpcode.REM_U ? runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandB) : runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, operandB);
+			long divisor = opcode == (byte)WirOpcode.REM_U ? runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandC) : runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, operandC);
 			if (divisor == 0)
 			{
 				trapRuntime(result, image, RUNTIME_DIVIDE_BY_ZERO, functionId, pc);
 				return 0;
 			}
-			registers[instruction.a()] = opcode == (byte)WirOpcode.REM_U
+			registers[operandA] = opcode == (byte)WirOpcode.REM_U
 				? (long)((ulong)dividend % (ulong)divisor)
 				: dividend % divisor;
-			registerInitialized[instruction.a()] = true;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.NEG_S || opcode == (byte)WirOpcode.NEG_W)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = -registers[instruction.b()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = -registers[operandB];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.AND)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = registers[instruction.b()] & registers[instruction.c()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = registers[operandB] & registers[operandC];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.OR)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = registers[instruction.b()] | registers[instruction.c()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = registers[operandB] | registers[operandC];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.XOR)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = registers[instruction.b()] ^ registers[instruction.c()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = registers[operandB] ^ registers[operandC];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.NOT)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = ~registers[instruction.b()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = ~registers[operandB];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.SHL_S || opcode == (byte)WirOpcode.SHL_W)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = registers[instruction.b()] << (int)registers[instruction.c()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = registers[operandB] << (int)registers[operandC];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.SHR_S || opcode == (byte)WirOpcode.SHR_U)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = opcode == (byte)WirOpcode.SHR_U
-				? (long)((ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b()) >> (int)registers[instruction.c()])
-				: runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b()) >> (int)registers[instruction.c()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = opcode == (byte)WirOpcode.SHR_U
+				? (long)((ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandB) >> (int)registers[operandC])
+				: runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, operandB) >> (int)registers[operandC];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ADDI_S || opcode == (byte)WirOpcode.ADDI_W)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = registers[instruction.b()] + runtimeSignExtendByte(instruction.c());
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = registers[operandB] + runtimeSignExtendByte(operandC);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.CMP_EQ
 			|| opcode == (byte)WirOpcode.PCMP_EQ)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b()) == runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.c()) ? 1 : 0;
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandB) == runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandC) ? 1 : 0;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.CMP_NE
 			|| opcode == (byte)WirOpcode.PCMP_NE)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b()) != runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.c()) ? 1 : 0;
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandB) != runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandC) ? 1 : 0;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.PCMP_LT || opcode == (byte)WirOpcode.PCMP_LE)
 		{
 			// Pointers of one flat address space order by address.
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			ulong leftAddress = (ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b());
-			ulong rightAddress = (ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.c());
+			ulong leftAddress = (ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandB);
+			ulong rightAddress = (ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandC);
 			bool ordered = opcode == (byte)WirOpcode.PCMP_LT ? leftAddress < rightAddress : leftAddress <= rightAddress;
-			registers[instruction.a()] = ordered ? 1 : 0;
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = ordered ? 1 : 0;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.CMP_LT_S)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b()) < runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.c()) ? 1 : 0;
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, operandB) < runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, operandC) ? 1 : 0;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.CMP_LE_S)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b()) <= runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.c()) ? 1 : 0;
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, operandB) <= runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, operandC) ? 1 : 0;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.CMP_LT_U)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = (ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b()) < (ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.c()) ? 1 : 0;
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = (ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandB) < (ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandC) ? 1 : 0;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.CMP_LE_U)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = (ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b()) <= (ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.c()) ? 1 : 0;
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = (ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandB) <= (ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandC) ? 1 : 0;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.TOBOOL)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = registers[instruction.b()] != 0 ? 1 : 0;
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = registers[operandB] != 0 ? 1 : 0;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FADD)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			writeFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(),
-				floatRegisters[instruction.b()] + floatRegisters[instruction.c()], registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			writeFrameFloatRegister(registerInfo, image, module, functionId, operandA,
+				floatRegisters[operandB] + floatRegisters[operandC], registers, floatRegisters);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FSUB)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			writeFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(),
-				floatRegisters[instruction.b()] - floatRegisters[instruction.c()], registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			writeFrameFloatRegister(registerInfo, image, module, functionId, operandA,
+				floatRegisters[operandB] - floatRegisters[operandC], registers, floatRegisters);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FMUL)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			writeFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(),
-				floatRegisters[instruction.b()] * floatRegisters[instruction.c()], registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			writeFrameFloatRegister(registerInfo, image, module, functionId, operandA,
+				floatRegisters[operandB] * floatRegisters[operandC], registers, floatRegisters);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FDIV)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			writeFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(),
-				floatRegisters[instruction.b()] / floatRegisters[instruction.c()], registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			writeFrameFloatRegister(registerInfo, image, module, functionId, operandA,
+				floatRegisters[operandB] / floatRegisters[operandC], registers, floatRegisters);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FNEG)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			writeFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(),
-				-floatRegisters[instruction.b()], registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			writeFrameFloatRegister(registerInfo, image, module, functionId, operandA,
+				-floatRegisters[operandB], registers, floatRegisters);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FCMP_EQ)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = floatRegisters[instruction.b()] == floatRegisters[instruction.c()] ? 1 : 0;
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = floatRegisters[operandB] == floatRegisters[operandC] ? 1 : 0;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FCMP_NE)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = floatRegisters[instruction.b()] != floatRegisters[instruction.c()] ? 1 : 0;
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = floatRegisters[operandB] != floatRegisters[operandC] ? 1 : 0;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FCMP_LT)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = floatRegisters[instruction.b()] < floatRegisters[instruction.c()] ? 1 : 0;
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = floatRegisters[operandB] < floatRegisters[operandC] ? 1 : 0;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FCMP_LE)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = floatRegisters[instruction.b()] <= floatRegisters[instruction.c()] ? 1 : 0;
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = floatRegisters[operandB] <= floatRegisters[operandC] ? 1 : 0;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.SEXT)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = runtimeSignExtend(registers[instruction.b()],
-				frameRegisterSize(registerInfo, image, module, functionId, instruction.b()));
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = runtimeSignExtend(registers[operandB],
+				frameRegisterSize(registerInfo, image, module, functionId, operandB));
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ZEXT || opcode == (byte)WirOpcode.TRUNC)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
 			ulong width = opcode == (byte)WirOpcode.ZEXT
-				? frameRegisterSize(registerInfo, image, module, functionId, instruction.b())
-				: frameRegisterSize(registerInfo, image, module, functionId, instruction.a());
-			registers[instruction.a()] = (long)((ulong)registers[instruction.b()]
+				? frameRegisterSize(registerInfo, image, module, functionId, operandB)
+				: frameRegisterSize(registerInfo, image, module, functionId, operandA);
+			registers[operandA] = (long)((ulong)registers[operandB]
 				& runtimeIntegerMask(width));
-			registerInitialized[instruction.a()] = true;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ITOF_S || opcode == (byte)WirOpcode.ITOF_U)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			double floating = (double)runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b());
+			double floating = (double)runtimeSignedRegisterValue(registerInfo, image, module, functionId, registers, operandB);
 			if (opcode == (byte)WirOpcode.ITOF_U)
-				floating = (double)(ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, instruction.b());
-			writeFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(), floating,
+				floating = (double)(ulong)runtimeUnsignedRegisterValue(registerInfo, image, module, functionId, registers, operandB);
+			writeFrameFloatRegister(registerInfo, image, module, functionId, operandA, floating,
 				registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FTOI_S || opcode == (byte)WirOpcode.FTOI_U)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
 			bool unsignedResult = opcode == (byte)WirOpcode.FTOI_U;
-			if (!runtimeFloatConversionValid(floatRegisters[instruction.b()], unsignedResult))
+			if (!runtimeFloatConversionValid(floatRegisters[operandB], unsignedResult))
 			{
 				trapRuntime(result, image, RUNTIME_INVALID_CONVERSION, functionId, pc);
 				return 0;
 			}
-			registers[instruction.a()] = opcode == (byte)WirOpcode.FTOI_U ? (long)(ulong)floatRegisters[instruction.b()] : (long)floatRegisters[instruction.b()];
-			floatRegisters[instruction.a()] = (double)registers[instruction.a()];
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = opcode == (byte)WirOpcode.FTOI_U ? (long)(ulong)floatRegisters[operandB] : (long)floatRegisters[operandB];
+			floatRegisters[operandA] = (double)registers[operandA];
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.FEXT || opcode == (byte)WirOpcode.FTRUNC)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			writeFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(),
-				floatRegisters[instruction.b()], registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			writeFrameFloatRegister(registerInfo, image, module, functionId, operandA,
+				floatRegisters[operandB], registers, floatRegisters);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.BITCAST
@@ -1885,142 +1941,142 @@ long executeRuntimeFrame(
 			|| opcode == (byte)WirOpcode.INT_TO_PTR)
 		{
 			if (isRuntimeRegisterUninitialized(loaded, registerInitialized,
-				instruction.b(), result, function.id, pc))
+				operandB, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = registers[instruction.b()];
-			hydrateFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(),
+			registers[operandA] = registers[operandB];
+			hydrateFrameFloatRegister(registerInfo, image, module, functionId, operandA,
 				registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.LOAD_GLOBAL)
 		{
-			ulong size = frameRegisterSize(registerInfo, image, module, functionId, instruction.a());
-			registers[instruction.a()] = readRuntimeScalar(context.globalAddresses[instruction.bx()], size);
-			hydrateFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(), registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			ulong size = frameRegisterSize(registerInfo, image, module, functionId, operandA);
+			registers[operandA] = readRuntimeScalar(context.globalAddresses[operandBx], size);
+			hydrateFrameFloatRegister(registerInfo, image, module, functionId, operandA, registers, floatRegisters);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.STORE_GLOBAL)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc))
 				return 0;
-			ulong size = frameRegisterSize(registerInfo, image, module, functionId, instruction.a());
-			writeRuntimeScalar(context.globalAddresses[instruction.bx()], registers[instruction.a()], size);
+			ulong size = frameRegisterSize(registerInfo, image, module, functionId, operandA);
+			writeRuntimeScalar(context.globalAddresses[operandBx], registers[operandA], size);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.LOAD_LOCAL)
 		{
-			ulong size = runtimeLocalObjectSize(image, module, functionId,
-				(WirLocalObjectId)(uint)instruction.bx());
-			if (instruction.bx() < localBase || instruction.bx() - localBase >= localAddresses.length)
+			ulong size = runtimeFrameLocalObjectSize(hasLocalObjects, localObjectSection, module, functionId,
+				(WirLocalObjectId)(uint)operandBx);
+			if (operandBx < localBase || operandBx - localBase >= localAddresses.length)
 			{
 				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 				return 0;
 			}
-			registers[instruction.a()] = readRuntimeScalar(localAddresses[instruction.bx() - localBase], size);
-			hydrateFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(), registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = readRuntimeScalar(localAddresses[operandBx - localBase], size);
+			hydrateFrameFloatRegister(registerInfo, image, module, functionId, operandA, registers, floatRegisters);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.STORE_LOCAL)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc))
 				return 0;
-			ulong size = runtimeLocalObjectSize(image, module, functionId,
-				(WirLocalObjectId)(uint)instruction.bx());
-			if (instruction.bx() < localBase || instruction.bx() - localBase >= localAddresses.length)
+			ulong size = runtimeFrameLocalObjectSize(hasLocalObjects, localObjectSection, module, functionId,
+				(WirLocalObjectId)(uint)operandBx);
+			if (operandBx < localBase || operandBx - localBase >= localAddresses.length)
 			{
 				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 				return 0;
 			}
-			writeRuntimeScalar(localAddresses[instruction.bx() - localBase], registers[instruction.a()], size);
+			writeRuntimeScalar(localAddresses[operandBx - localBase], registers[operandA], size);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.LOAD_X)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			ulong size = instruction.c();
-			registers[instruction.a()] = readRuntimeScalar(registers[instruction.b()], size);
+			ulong size = operandC;
+			registers[operandA] = readRuntimeScalar(registers[operandB], size);
 			if (result.trapped)
 				return 0;
-			hydrateFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(), registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			hydrateFrameFloatRegister(registerInfo, image, module, functionId, operandA, registers, floatRegisters);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.STORE_X)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			writeRuntimeScalar(registers[instruction.a()], registers[instruction.b()], instruction.c());
+			writeRuntimeScalar(registers[operandA], registers[operandB], operandC);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.LOAD)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			ulong size = frameRegisterSize(registerInfo, image, module, functionId, instruction.a());
-			registers[instruction.a()] = readRuntimeScalar(registers[instruction.b()], size);
+			ulong size = frameRegisterSize(registerInfo, image, module, functionId, operandA);
+			registers[operandA] = readRuntimeScalar(registers[operandB], size);
 			if (result.trapped)
 				return 0;
-			hydrateFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(), registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			hydrateFrameFloatRegister(registerInfo, image, module, functionId, operandA, registers, floatRegisters);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.STORE)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			ulong size = frameRegisterSize(registerInfo, image, module, functionId, instruction.b());
-			writeRuntimeScalar(registers[instruction.a()], registers[instruction.b()], size);
+			ulong size = frameRegisterSize(registerInfo, image, module, functionId, operandB);
+			writeRuntimeScalar(registers[operandA], registers[operandB], size);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.ADDR_FIELD)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			registers[instruction.a()] = registers[instruction.b()] + (long)boundFieldOffsetRef(module, (WirFieldId)entityOperand);
-			registerInitialized[instruction.a()] = true;
+			registers[operandA] = registers[operandB] + (long)boundFieldOffsetRef(module, (WirFieldId)entityOperand);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.LOAD_FIELD)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
 			WirFieldId field = (WirFieldId)entityOperand;
 			ulong size = boundFieldSizeRef(module, field);
 			if (size == 0)
 				size = 4;
-			long address = registers[instruction.b()] + (long)boundFieldOffsetRef(module, field);
-			registers[instruction.a()] = readRuntimeScalar(address, size);
+			long address = registers[operandB] + (long)boundFieldOffsetRef(module, field);
+			registers[operandA] = readRuntimeScalar(address, size);
 			if (!result.succeeded())
 				return 0;
-			hydrateFrameFloatRegister(registerInfo, image, module, functionId, instruction.a(), registers, floatRegisters);
-			registerInitialized[instruction.a()] = true;
+			hydrateFrameFloatRegister(registerInfo, image, module, functionId, operandA, registers, floatRegisters);
+			registerInitialized[operandA] = true;
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.STORE_FIELD)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
 			WirFieldId field = (WirFieldId)entityOperand;
 			ulong size = boundFieldSizeRef(module, field);
 			if (size == 0)
 				size = 4;
-			long address = registers[instruction.a()] + (long)boundFieldOffsetRef(module, field);
-			writeRuntimeScalar(address, registers[instruction.b()], size);
+			long address = registers[operandA] + (long)boundFieldOffsetRef(module, field);
+			writeRuntimeScalar(address, registers[operandB], size);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.OBJECT_ZERO)
 		{
-			if (instruction.bx() < localBase || instruction.bx() - localBase >= localAddresses.length)
+			if (operandBx < localBase || operandBx - localBase >= localAddresses.length)
 			{
 				trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 				return 0;
 			}
-			long zeroAddress = localAddresses[instruction.bx() - localBase];
-			ulong zeroSize = runtimeLocalObjectSize(image, module, functionId, (WirLocalObjectId)instruction.bx());
+			long zeroAddress = localAddresses[operandBx - localBase];
+			ulong zeroSize = runtimeFrameLocalObjectSize(hasLocalObjects, localObjectSection, module, functionId, (WirLocalObjectId)operandBx);
 			if (zeroAddress == 0)
 			{
 				trapRuntimeNoDebug(result, RUNTIME_BOUNDS_FAILURE, functionId, pc);
@@ -2031,7 +2087,7 @@ long executeRuntimeFrame(
 		}
 			else if (opcode == (byte)WirOpcode.OBJECT_COPY)
 			{
-				if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc))
+				if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 					return 0;
 				// A type descriptor sizes the copy, so a source inside a larger object
 				// (an aggregate field) copies only its own bytes.
@@ -2043,7 +2099,7 @@ long executeRuntimeFrame(
 						trapRuntime(result, image, RUNTIME_TRAP, functionId, pc);
 						return 0;
 					}
-					copyRuntimeBytes(registers[instruction.a()], registers[instruction.b()], copySize);
+					copyRuntimeBytes(registers[operandA], registers[operandB], copySize);
 				}
 				else
 				{
@@ -2059,48 +2115,48 @@ long executeRuntimeFrame(
 			}
 			else if (opcode == (byte)WirOpcode.LIFETIME_END)
 			{
-				if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+				if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc))
 					return 0;
 				// A lifetime end is a marker; the host owns the memory.
 				pc++;
 			}
 		else if (opcode == (byte)WirOpcode.MEMCPY || opcode == (byte)WirOpcode.MEMMOVE)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			copyRuntimeBytes(registers[instruction.a()], registers[instruction.b()], (ulong)registers[instruction.c()]);
+			copyRuntimeBytes(registers[operandA], registers[operandB], (ulong)registers[operandC]);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.MEMSET)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.b(), result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
-			setRuntimeBytes(registers[instruction.a()], (byte)registers[instruction.b()], (ulong)registers[instruction.c()]);
+			setRuntimeBytes(registers[operandA], (byte)registers[operandB], (ulong)registers[operandC]);
 			pc++;
 		}
 		else if (opcode == (byte)WirOpcode.JMP)
-			pc = jumpRelative(pc, instruction.sax());
+			pc = jumpRelative(pc, operandSax);
 		else if (opcode == (byte)WirOpcode.BR_ZERO)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc))
 				return 0;
-			if (registers[instruction.a()] == 0)
-				pc = jumpRelative(pc, instruction.sbx());
+			if (registers[operandA] == 0)
+				pc = jumpRelative(pc, operandSbx);
 			else
 				pc++;
 		}
 		else if (opcode == (byte)WirOpcode.BR_NONZERO)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc))
 				return 0;
-			if (registers[instruction.a()] != 0)
-				pc = jumpRelative(pc, instruction.sbx());
+			if (registers[operandA] != 0)
+				pc = jumpRelative(pc, operandSbx);
 			else
 				pc++;
 		}
 		else if (opcode == (byte)WirOpcode.SWITCH)
 		{
-			int branch = findSwitchBranchForExecution(image, context, loaded, (WirSwitchId)(uint)instruction.bx(), registers[instruction.a()]);
+			int branch = findSwitchBranchForExecution(image, context, loaded, (WirSwitchId)(uint)operandBx, registers[operandA]);
 			if (branch == 0)
 				pc++;
 			else
@@ -2110,19 +2166,19 @@ long executeRuntimeFrame(
 		{
 			// A compact call names its callee and callsite; a wide call keeps both, and its result
 			// register, in the 24-bit callsite descriptor.
-			WirFunctionId targetFunction = (WirFunctionId)(uint)instruction.b();
-			uint callsiteNumber = (uint)instruction.c();
-			byte callResult = instruction.a();
+			WirFunctionId targetFunction = (WirFunctionId)(uint)operandB;
+			uint callsiteNumber = (uint)operandC;
+			byte callResult = operandA;
 			if (opcode == (byte)WirOpcode.CALL_D_W)
 			{
 				WirCallsiteView wideCallsite;
-				if (!findWirCallsite(image, (WirCallsiteId)instruction.ax(), out wideCallsite))
+				if (!findRuntimeCachedCallsite(hasCallsites, callsiteSection, (WirCallsiteId)operandAx, out wideCallsite))
 				{
 					trapRuntime(result, image, UNRESOLVED_IMPORT, functionId, pc);
 					return 0;
 				}
 				targetFunction = wideCallsite.getTarget();
-				callsiteNumber = instruction.ax();
+				callsiteNumber = operandAx;
 				callResult = wideCallsite.getResultRegister();
 			}
 			long value = 0;
@@ -2147,7 +2203,7 @@ long executeRuntimeFrame(
 			{
 				byte firstArgumentRegister = 0;
 				byte argumentCount = 16;
-				if (callsiteNumber != 0 && !findRuntimeCallsiteForExecution(image, loaded, (WirCallsiteId)callsiteNumber, out firstArgumentRegister, out argumentCount))
+				if (callsiteNumber != 0 && !findRuntimeCallsiteInSection(hasCallsites, callsiteSection, loaded, (WirCallsiteId)callsiteNumber, out firstArgumentRegister, out argumentCount))
 				{
 					trapRuntime(result, image, UNRESOLVED_IMPORT, functionId, pc);
 					return 0;
@@ -2163,19 +2219,19 @@ long executeRuntimeFrame(
 		}
 		else if (opcode == (byte)WirOpcode.CALL_I || opcode == (byte)WirOpcode.CALL_I_W)
 		{
-			byte pointerRegister = instruction.b();
-			uint callsiteNumber = (uint)instruction.c();
-			byte callResult = instruction.a();
+			byte pointerRegister = operandB;
+			uint callsiteNumber = (uint)operandC;
+			byte callResult = operandA;
 			if (opcode == (byte)WirOpcode.CALL_I_W)
 			{
 				WirCallsiteView wideCallsite;
-				if (!findWirCallsite(image, (WirCallsiteId)instruction.ax(), out wideCallsite))
+				if (!findRuntimeCachedCallsite(hasCallsites, callsiteSection, (WirCallsiteId)operandAx, out wideCallsite))
 				{
 					trapRuntime(result, image, UNRESOLVED_IMPORT, functionId, pc);
 					return 0;
 				}
 				pointerRegister = wideCallsite.getPointerRegister();
-				callsiteNumber = instruction.ax();
+				callsiteNumber = operandAx;
 				callResult = wideCallsite.getResultRegister();
 			}
 			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, pointerRegister, result, function.id, pc))
@@ -2228,7 +2284,7 @@ long executeRuntimeFrame(
 				{
 					byte firstArgumentRegister = 0;
 					byte argumentCount = 16;
-					if (callsiteNumber != 0 && !findRuntimeCallsiteForExecution(image, loaded, (WirCallsiteId)callsiteNumber, out firstArgumentRegister, out argumentCount))
+					if (callsiteNumber != 0 && !findRuntimeCallsiteInSection(hasCallsites, callsiteSection, loaded, (WirCallsiteId)callsiteNumber, out firstArgumentRegister, out argumentCount))
 					{
 						trapRuntime(result, image, UNRESOLVED_IMPORT, functionId, pc);
 						return 0;
@@ -2245,10 +2301,10 @@ long executeRuntimeFrame(
 		}
 		else if (opcode == (byte)WirOpcode.RET)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc))
 				return 0;
 			transition.kind = RETURN;
-			transition.returnValue = registers[instruction.a()];
+			transition.returnValue = registers[operandA];
 			frame.pc = pc;
 			return 0;
 		}
@@ -2261,10 +2317,10 @@ long executeRuntimeFrame(
 		}
 		else if (opcode == (byte)WirOpcode.RET_OBJECT)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc))
 				return 0;
 			transition.kind = RETURN;
-			transition.returnValue = registers[instruction.a()];
+			transition.returnValue = registers[operandA];
 			frame.pc = pc;
 			return 0;
 		}
@@ -2275,11 +2331,11 @@ long executeRuntimeFrame(
 		}
 		else if (opcode == (byte)WirOpcode.LOG)
 		{
-			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.a(), result, function.id, pc))
+			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc))
 				return 0;
-			byte logKindValue = instruction.b();
+			byte logKindValue = operandB;
 			bool loggedCounted = logKindValue == (byte)WirLogKind.UTF8_ARRAY || logKindValue == (byte)WirLogKind.HEX_ARRAY;
-			if (loggedCounted && isRuntimeRegisterUninitialized(loaded, registerInitialized, instruction.c(), result, function.id, pc))
+			if (loggedCounted && isRuntimeRegisterUninitialized(loaded, registerInitialized, operandC, result, function.id, pc))
 				return 0;
 			executeRuntimeLog(context, image, module, functionId, registers, instruction, host);
 			pc++;
@@ -2297,6 +2353,7 @@ long executeRuntimeFrame(
 
 void resetRuntimeContext(WirRuntimeContext* context)
 {
+	context.sections = default;
 	context.stack = default;
 	context.staticData = default;
 	context.atomicLock = 0;
@@ -2420,12 +2477,15 @@ internal void releaseRuntimeContextTables(WirRuntimeContext* context)
 			delete context.switchOrder;
 		if (context.importFlags.elements != null)
 			delete context.importFlags;
+		if (context.signatureIndex.elements != null)
+			delete context.signatureIndex;
 	}
 	context.registerInfo = default;
 	context.registerInfoCount = 0;
 	context.switchStarts = default;
 	context.switchOrder = default;
 	context.importFlags = default;
+	context.signatureIndex = default;
 	context.jumpBuffers = default;
 	context.globalAddresses = default;
 	context.rodataAddresses = default;
@@ -2542,6 +2602,33 @@ bool loadRuntimeImportFlags(WirRuntimeContext* context, WirBoundModule* module)
 	return true;
 }
 
+// Indexes the function signature section by function ID; false when memory is short.
+bool loadRuntimeSignatureIndex(WirRuntimeContext* context, WirImageView image)
+{
+	WirSectionView section;
+	if (!image.findSection(FUNCTION_SIGNATURES, out section) || section.entryCount() == 0)
+		return true;
+	const byte[] bytes = section.payload();
+	uint count = section.entryCount();
+	uint slots = 1;
+	for (uint index = 0; index < count; index++)
+	{
+		uint id = readRuntimeU32(bytes, (nuint)index * WIR_FUNCTION_SIGNATURE_RECORD_SIZE);
+		if (id + 1 > slots)
+			slots = id + 1;
+	}
+	// A function ID this large is not numbered from the image; calls scan the section instead.
+	if (slots > count * 64 + 65536)
+		return true;
+	uint[] positions = within (context.tableAllocator) new uint[slots];
+	if (positions.elements == null)
+		return false;
+	for (uint index = count; index > 0; index--)
+		positions[readRuntimeU32(bytes, (nuint)(index - 1) * WIR_FUNCTION_SIGNATURE_RECORD_SIZE)] = index;
+	context.signatureIndex = (escaped uint[])positions;
+	return true;
+}
+
 void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirRuntimeResult* result, within allocator)
 {
 	if (!prepareRuntimeContextTables(context, image))
@@ -2552,12 +2639,14 @@ void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, Wi
 	}
 	if (!loadRuntimeRegisterTable(context, image, module)
 		|| !loadRuntimeSwitchIndex(context, image)
-		|| !loadRuntimeImportFlags(context, module))
+		|| !loadRuntimeImportFlags(context, module)
+		|| !loadRuntimeSignatureIndex(context, image))
 	{
 		if (result != null)
 			trapRuntimeNoDebug(result, RESOURCE_LIMIT, (WirFunctionId)0, 0);
 		return;
 	}
+	cacheRuntimeSections(context, image);
 	WirSectionView rodataSection;
 	if (image.findSection(RODATA, out rodataSection))
 	{
@@ -3448,6 +3537,97 @@ bool resolveRuntimeNativeService(WirRuntimeContext* context, WirNativeImportCall
 	return false;
 }
 
+// Finds where the interpreter's hot sections sit in the directory of [image], once, for [runtimeCachedSection].
+void cacheRuntimeSections(WirRuntimeContext* context, WirImageView image)
+{
+	context.sections = default;
+	context.sections.code = runtimeSectionIndex(image, CODE);
+	context.sections.localObjects = runtimeSectionIndex(image, LOCAL_OBJECTS);
+	context.sections.callsites = runtimeSectionIndex(image, CALLSITES);
+	context.sections.wideDescriptors = runtimeSectionIndex(image, WIDE_DESCRIPTORS);
+	context.sections.functionSignatures = runtimeSectionIndex(image, FUNCTION_SIGNATURES);
+	context.sections.ready = true;
+}
+
+// The directory index of the first section of [kind] in [image], or uint.MAX when it has none.
+uint runtimeSectionIndex(WirImageView image, WirSectionKind kind)
+{
+	for (nuint index = 0; index < image.sectionCount(); index++)
+	{
+		if (image.sectionAt(index).rawKind() == (uint)kind)
+			return (uint)index;
+	}
+	return uint.MAX;
+}
+
+// The section of [kind] in [image], read through [owner]'s cached directory index when [owner] started with
+// [image] and searched for in the image otherwise. [kind] is one of the sections [cacheRuntimeSections] keeps.
+bool runtimeCachedSection(WirRuntimeContext* owner, WirImageView image, WirSectionKind kind, out WirSectionView section)
+{
+	if (owner == null || !owner.sections.ready)
+		return image.findSection(kind, out section);
+	uint index = uint.MAX;
+	if (kind == CODE)
+		index = owner.sections.code;
+	else if (kind == LOCAL_OBJECTS)
+		index = owner.sections.localObjects;
+	else if (kind == CALLSITES)
+		index = owner.sections.callsites;
+	else if (kind == WIDE_DESCRIPTORS)
+		index = owner.sections.wideDescriptors;
+	else if (kind == FUNCTION_SIGNATURES)
+		index = owner.sections.functionSignatures;
+	else
+		return image.findSection(kind, out section);
+	section = default;
+	if (index == uint.MAX)
+		return false;
+	section = image.sectionAt(index);
+	return true;
+}
+
+// The size of local object [local], from the frame's local object section when it has one.
+ulong runtimeFrameLocalObjectSize(bool present, WirSectionView section, WirBoundModule* module,
+	WirFunctionId function, WirLocalObjectId local)
+{
+	if (!present)
+		return 0;
+	return runtimeLocalObjectSizeIn(section, module, function, local);
+}
+
+// Reads callsite [id] from the frame's callsite section when it has one.
+bool findRuntimeCachedCallsite(bool present, WirSectionView section, WirCallsiteId id, out WirCallsiteView callsite)
+{
+	callsite = default;
+	if (!present)
+		return false;
+	return findWirCallsiteIn(section, id, out callsite);
+}
+
+// Reads wide descriptor [id] from the frame's wide descriptor section when it has one.
+bool findRuntimeCachedWideDescriptor(bool present, WirSectionView section, uint id, out WirWideDescriptorView descriptor)
+{
+	descriptor = default;
+	if (!present)
+		return false;
+	return findWirWideDescriptorIn(section, id, out descriptor);
+}
+
+// [findRuntimeCallsiteForExecution] over the frame's callsite section.
+bool findRuntimeCallsiteInSection(bool present, WirSectionView section, WirRuntimeModule* module, WirCallsiteId callsite, out byte firstArgumentRegister, out byte argumentCount)
+{
+	firstArgumentRegister = 0;
+	argumentCount = 0;
+	if (module != null)
+		module.profile.callsiteLookups++;
+	WirCallsiteView view;
+	if (!findRuntimeCachedCallsite(present, section, callsite, out view))
+		return false;
+	firstArgumentRegister = view.getFirstArgumentRegister();
+	argumentCount = view.getArgumentCount();
+	return true;
+}
+
 bool findRuntimeCallsite(WirImageView image, WirCallsiteId callsite, out byte firstArgumentRegister, out byte argumentCount)
 {
 	firstArgumentRegister = 0;
@@ -3478,20 +3658,55 @@ bool findRuntimeFunctionSignature(WirImageView image, WirFunctionId function, ou
 	WirSectionView section;
 	if (!image.findSection(FUNCTION_SIGNATURES, out section))
 		return false;
+	return findRuntimeFunctionSignatureIn(section, function, out parameterCount, out flags, out returnType, parameterTypes);
+}
+
+// [findRuntimeFunctionSignature] over [section], the image's function signature section.
+bool findRuntimeFunctionSignatureIn(WirSectionView section, WirFunctionId function, out byte parameterCount, out uint flags, out WirTypeId returnType, WirTypeId[] parameterTypes)
+{
+	parameterCount = 0;
+	flags = 0;
+	returnType = (WirTypeId)0;
 	const byte[] bytes = section.payload();
 	for (uint i = 0; i < section.entryCount(); i++)
 	{
 		nuint offset = i * WIR_FUNCTION_SIGNATURE_RECORD_SIZE;
 		if (readRuntimeU32(bytes, offset) != function.raw())
 			continue;
-		returnType = (WirTypeId)readRuntimeU32(bytes, offset + 4);
-		parameterCount = bytes[offset + 8];
-		flags = readRuntimeU32(bytes, offset + 12);
-		for (byte parameter = 0; parameter < parameterCount && parameter < parameterTypes.length; parameter++)
-			parameterTypes[parameter] = (WirTypeId)readRuntimeU32(bytes, offset + 16 + ((nuint)parameter * 4));
+		decodeRuntimeFunctionSignature(bytes, offset, out parameterCount, out flags, out returnType, parameterTypes);
 		return true;
 	}
 	return false;
+}
+
+// [findRuntimeFunctionSignature] for the image [context] started with: the record comes from the context's index
+// when it has one, which is the first record the scan would find.
+bool findRuntimeContextFunctionSignature(WirRuntimeContext* context, WirImageView image, WirFunctionId function, out byte parameterCount, out uint flags, out WirTypeId returnType, WirTypeId[] parameterTypes)
+{
+	parameterCount = 0;
+	flags = 0;
+	returnType = (WirTypeId)0;
+	WirSectionView section;
+	if (!runtimeCachedSection(context, image, FUNCTION_SIGNATURES, out section))
+		return false;
+	if (context.signatureIndex.length == 0)
+		return findRuntimeFunctionSignatureIn(section, function, out parameterCount, out flags, out returnType, parameterTypes);
+	uint id = function.raw();
+	if (id >= context.signatureIndex.length || context.signatureIndex[id] == 0)
+		return false;
+	decodeRuntimeFunctionSignature(section.payload(), (nuint)(context.signatureIndex[id] - 1) * WIR_FUNCTION_SIGNATURE_RECORD_SIZE,
+		out parameterCount, out flags, out returnType, parameterTypes);
+	return true;
+}
+
+// Reads the function signature record at [offset] of [bytes].
+void decodeRuntimeFunctionSignature(const byte[] bytes, nuint offset, out byte parameterCount, out uint flags, out WirTypeId returnType, WirTypeId[] parameterTypes)
+{
+	returnType = (WirTypeId)readRuntimeU32(bytes, offset + 4);
+	parameterCount = bytes[offset + 8];
+	flags = readRuntimeU32(bytes, offset + 12);
+	for (byte parameter = 0; parameter < parameterCount && parameter < parameterTypes.length; parameter++)
+		parameterTypes[parameter] = (WirTypeId)readRuntimeU32(bytes, offset + 16 + ((nuint)parameter * 4));
 }
 
 bool runtimeIndirectCallCompatible(WirImageView image, WirFunctionId target, WirCallsiteId callsite)
@@ -3535,7 +3750,7 @@ void copyAggregateParameters(WirRuntimeContext* context, WirImageView image, Wir
 	byte parameterCount = 0;
 	uint flags = 0;
 	WirTypeId returnType = (WirTypeId)0;
-	if (!findRuntimeFunctionSignature(image, function, out parameterCount, out flags, out returnType, parameterTypes[..]))
+	if (!findRuntimeContextFunctionSignature(context, image, function, out parameterCount, out flags, out returnType, parameterTypes[..]))
 		return;
 	_ = flags;
 	_ = returnType;
@@ -3574,7 +3789,7 @@ bool allocateFrameLocalObjects(WirRuntimeContext* context, WirImageView image, W
 	for (uint index = 0; index < count; index++)
 		addresses[index] = 0;
 	WirSectionView localSection;
-	if (!image.findSection(LOCAL_OBJECTS, out localSection))
+	if (!runtimeCachedSection(context, image, LOCAL_OBJECTS, out localSection))
 		return true;
 	const byte[] localBytes = localSection.payload();
 	uint first = frame.function.localFirst;
@@ -3602,6 +3817,13 @@ internal ulong runtimeLocalObjectSize(WirImageView image, WirBoundModule* module
 	WirSectionView section;
 	if (!image.findSection(LOCAL_OBJECTS, out section))
 		return 0;
+	return runtimeLocalObjectSizeIn(section, module, function, local);
+}
+
+// The size of local object [local] of [function], read from [section], the image's local object section.
+ulong runtimeLocalObjectSizeIn(WirSectionView section, WirBoundModule* module,
+	WirFunctionId function, WirLocalObjectId local)
+{
 	const byte[] bytes = section.payload();
 	uint position = local.raw() - 1;
 	if (local.raw() != 0 && position < section.entryCount()
@@ -3838,8 +4060,8 @@ long allocateRuntimeRegion(WirRuntimeRegion* region, ulong size)
 
 internal void zeroRuntimeHostBytes(long address, ulong size)
 {
-	for (ulong index = 0; index < size; index++)
-		*(byte*)(nuint)(address + (long)index) = 0;
+	if (size != 0)
+		memset((void*)(nuint)address, 0, (nuint)size);
 }
 
 internal void releaseRuntimeRegion(WirRuntimeRegion* region)
@@ -4542,8 +4764,37 @@ bool resumeRuntimeLongjmpInFrame(WirRuntimeResult* result, WirFunctionId functio
 	return true;
 }
 
+// The C library's block operations: the interpreter copies, fills and loads through them instead of byte by byte.
+@symbol("memcpy")
+extern void* memcpy(void* destination, const void* source, nuint count);
+@symbol("memmove")
+extern void* memmove(void* destination, const void* source, nuint count);
+@symbol("memset")
+extern void* memset(void* destination, int value, nuint count);
+
+// Reads a [size]-byte little-endian unsigned value at [address]. The common widths load as one value.
 internal long readRuntimeScalar(long address, ulong size)
 {
+	if (size == 8)
+	{
+		long wide = 0;
+		memcpy((void*)&wide, (void*)(nuint)address, 8);
+		return wide;
+	}
+	if (size == 4)
+	{
+		uint word = 0;
+		memcpy((void*)&word, (void*)(nuint)address, 4);
+		return (long)word;
+	}
+	if (size == 2)
+	{
+		ushort half = 0;
+		memcpy((void*)&half, (void*)(nuint)address, 2);
+		return (long)half;
+	}
+	if (size == 1)
+		return (long)*(byte*)(nuint)address;
 	ulong bits = 0;
 	for (ulong i = 0; i < size; i++)
 		bits |= (ulong)*(byte*)(nuint)(address + (long)i) << (int)(i * 8);
@@ -4626,8 +4877,31 @@ long runtimeSignExtend(long value, ulong byteWidth)
 	return (long)((bits ^ sign) - sign);
 }
 
+// Writes the low [size] bytes of [value] little-endian at [address]. The common widths store as one value.
 void writeRuntimeScalar(long address, long value, ulong size)
 {
+	if (size == 8)
+	{
+		memcpy((void*)(nuint)address, (void*)&value, 8);
+		return;
+	}
+	if (size == 4)
+	{
+		uint word = (uint)value;
+		memcpy((void*)(nuint)address, (void*)&word, 4);
+		return;
+	}
+	if (size == 2)
+	{
+		ushort half = (ushort)value;
+		memcpy((void*)(nuint)address, (void*)&half, 2);
+		return;
+	}
+	if (size == 1)
+	{
+		*(byte*)(nuint)address = (byte)value;
+		return;
+	}
 	for (ulong i = 0; i < size; i++)
 		*(byte*)(nuint)(address + (long)i) = (byte)((ulong)value >> (int)(i * 8));
 }
@@ -4635,22 +4909,14 @@ void writeRuntimeScalar(long address, long value, ulong size)
 // Copies [count] bytes; overlapping ranges copy as `memmove` does.
 void copyRuntimeBytes(long destination, long source, ulong count)
 {
-	if (destination > source && destination < source + (long)count)
-	{
-		for (ulong i = count; i > 0; i--)
-			*(byte*)(nuint)(destination + (long)i - 1) = *(byte*)(nuint)(source + (long)i - 1);
-	}
-	else
-	{
-		for (ulong i = 0; i < count; i++)
-			*(byte*)(nuint)(destination + (long)i) = *(byte*)(nuint)(source + (long)i);
-	}
+	if (count != 0)
+		memmove((void*)(nuint)destination, (void*)(nuint)source, (nuint)count);
 }
 
 void setRuntimeBytes(long destination, byte value, ulong count)
 {
-	for (ulong i = 0; i < count; i++)
-		*(byte*)(nuint)(destination + (long)i) = value;
+	if (count != 0)
+		memset((void*)(nuint)destination, (int)value, (nuint)count);
 }
 
 void copyBytesToRuntime(long destination, const byte[] bytes)
