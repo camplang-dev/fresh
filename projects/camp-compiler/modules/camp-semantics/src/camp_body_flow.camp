@@ -18,7 +18,12 @@ internal void validateSemanticConstructorFields(SemanticBodyBindState* state)
 	TextSpan escapeSpan = default;
 	LexedDocument* document = state.tree.getLexedDocument();
 	uint tokenEnd5063 = bodyTokenIndexAtOrAfter(document, bodyEnd);
-	for (uint index = bodyTokenIndexAtOrAfter(document, state.body.span.start); index < tokenEnd5063; index++)
+	// The instance fields of the owner, hashed by name, which a `this.name` receiver is checked against.
+	Table<uint> ownFields = default;
+	finally { within (state.analysis.ownerAllocator) ownFields.release(); }
+	bool ownFieldsBuilt = false;
+	for (uint index = bodyNameFirst(state, "this", bodyTokenIndexAtOrAfter(document, state.body.span.start));
+		index < tokenEnd5063; index = bodyNameAfter(state, index))
 	{
 		SyntaxToken token = default;
 		if (!document.getToken(index, out token) || token.span.start < state.body.span.start
@@ -39,8 +44,16 @@ internal void validateSemanticConstructorFields(SemanticBodyBindState* state)
 		bool isMethodReceiver = document.getToken(index + 1, out next)
 			&& bodyTokenEquals(state.tree, next, ".")
 			&& document.getToken(index + 2, out member);
-		if (isMethodReceiver && bodyOwnerHasInstanceField(state, owner, member))
-			continue;
+		if (isMethodReceiver)
+		{
+			if (!ownFieldsBuilt)
+			{
+				ownFieldsBuilt = true;
+				bodyBuildOwnFieldSet(state, owner, &ownFields);
+			}
+			if (bodyOwnFieldSetHas(state, &ownFields, member))
+				continue;
+		}
 		if (wholeStart != bodyEnd)
 			break;
 		SyntaxToken paren = default;
@@ -93,8 +106,7 @@ internal void validateSemanticConstructorFields(SemanticBodyBindState* state)
 			continue;
 		if (escapes)
 		{
-			if (!bodyHasThisFieldAssignment(state.tree, state.body, field.name(),
-				escapeSpan.start))
+			if (!bodyThisFieldAssigned(state, field.name(), escapeSpan.start))
 			{
 				reportBodyDiagnostic(state,
 					SemanticBodyDiagnosticCode.CONSTRUCTOR_FIELD_UNASSIGNED_AT_ESCAPE, escapeSpan);
@@ -102,7 +114,7 @@ internal void validateSemanticConstructorFields(SemanticBodyBindState* state)
 			}
 		}
 		else if (wholeStart == bodyEnd
-			&& !bodyHasThisFieldAssignment(state.tree, state.body, field.name(), bodyEnd))
+			&& !bodyThisFieldAssigned(state, field.name(), bodyEnd))
 		{
 			reportBodyDiagnostic(state,
 				SemanticBodyDiagnosticCode.CONSTRUCTOR_FIELD_UNASSIGNED_AT_EXIT,
@@ -112,17 +124,88 @@ internal void validateSemanticConstructorFields(SemanticBodyBindState* state)
 	}
 }
 
-/// Reports whether [member] names an instance field of the struct [owner].
-bool bodyOwnerHasInstanceField(
-	SemanticBodyBindState* state,
-	SemanticTypeId owner,
-	SyntaxToken member)
+/// Collects the instance fields of the struct [owner] into [set], an open-addressing table of field indices plus one
+/// keyed by the hash of the field name. The set stays empty when memory is short, which ends the body's checks.
+void bodyBuildOwnFieldSet(SemanticBodyBindState* state, SemanticTypeId owner, Table<uint>* set)
 {
+	uint count = 0;
 	for (uint fieldIndex = 0; fieldIndex < state.types.getFieldCount(); fieldIndex++)
 	{
 		SemanticFieldDescriptor field = state.types.getField(fieldIndex);
-		if (field.owner == owner && !field.isStaticMember()
-			&& bodyTokenEquals(state.tree, member, field.name()))
+		if (field.owner == owner && !field.isStaticMember())
+			count++;
+	}
+	uint slots = 16;
+	while (slots < count * 2)
+		slots *= 2;
+	bool grown = false;
+	within (state.analysis.ownerAllocator) grown = set.extend(slots, 0);
+	if (!grown)
+	{
+		state.resourceFailed = true;
+		return;
+	}
+	for (uint fieldIndex = 0; fieldIndex < state.types.getFieldCount(); fieldIndex++)
+	{
+		SemanticFieldDescriptor field = state.types.getField(fieldIndex);
+		if (field.owner != owner || field.isStaticMember())
+			continue;
+		uint slot = semanticNameHash(field.name()) & (slots - 1);
+		while ((*set.at(slot)) != 0)
+			slot = (slot + 1) & (slots - 1);
+		(*set.at(slot)) = fieldIndex + 1;
+	}
+}
+
+/// Reports whether [member] names a field of [set], the instance fields of the struct that owns the constructor.
+bool bodyOwnFieldSetHas(SemanticBodyBindState* state, Table<uint>* set, SyntaxToken member)
+{
+	if (set.count == 0 || member.span.length == 0 || member.span.length > SEMANTIC_SIGNATURE_TEXT_CAPACITY)
+		return false;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] text = default;
+	uint required = 0;
+	if (state.tree.copySource(member.span, text, out required) != OperationStatus.OK)
+		return false;
+	uint slots = set.count;
+	uint slot = semanticNameHash(text[..required]) & (slots - 1);
+	while ((*set.at(slot)) != 0)
+	{
+		SemanticFieldDescriptor field = state.types.getField((*set.at(slot)) - 1);
+		if (bodyTextEquals(field.name(), text[..required]))
+			return true;
+		slot = (slot + 1) & (slots - 1);
+	}
+	return false;
+}
+
+/// Reports whether a statement `this.field = ...` starts in the body before [before]. The scan follows token
+/// order and looks at the tokens that spell [field] only.
+bool bodyThisFieldAssigned(SemanticBodyBindState* state, const char[] field, uint before)
+{
+	LexedDocument* document = state.tree.getLexedDocument();
+	uint bodyStart = state.body.span.start;
+	uint bodyEnd = bodyStart + state.body.span.length;
+	uint scanEnd = bodyTokenIndexAtOrAfter(document, bodyEnd);
+	uint firstReceiver = bodyTokenIndexAtOrAfter(document, bodyStart);
+	for (uint name = bodyNameFirst(state, field, firstReceiver + 2); name < scanEnd;
+		name = bodyNameAfter(state, name))
+	{
+		SyntaxToken receiver = default;
+		SyntaxToken dot = default;
+		SyntaxToken nameToken = default;
+		SyntaxToken assignment = default;
+		if (!document.getToken(name - 2, out receiver)
+			|| receiver.span.start < bodyStart
+			|| receiver.span.start >= bodyEnd
+			|| receiver.span.start >= before
+			|| !document.getToken(name - 1, out dot)
+			|| !document.getToken(name, out nameToken)
+			|| !document.getToken(name + 1, out assignment))
+			continue;
+		if (bodyTokenEquals(state.tree, receiver, "this")
+			&& bodyTokenEquals(state.tree, dot, ".")
+			&& bodyTokenEquals(state.tree, nameToken, field)
+			&& bodyTokenEquals(state.tree, assignment, "="))
 			return true;
 	}
 	return false;
@@ -138,7 +221,9 @@ internal void validateSemanticLocalReads(SemanticBodyBindState* state)
 			|| local.firstAssignmentStart == local.declarationSpan.start)
 			continue;
 		uint tokenEnd5182 = bodyTokenIndexAtOrAfter(document, state.body.span.start + state.body.span.length);
-		for (uint tokenIndex = bodyTokenIndexAtOrAfter(document, local.declarationSpan.start + local.declarationSpan.length); tokenIndex < tokenEnd5182; tokenIndex++)
+		for (uint tokenIndex = bodyNameFirst(state, local.name(),
+				bodyTokenIndexAtOrAfter(document, local.declarationSpan.start + local.declarationSpan.length));
+			tokenIndex < tokenEnd5182; tokenIndex = bodyNameAfter(state, tokenIndex))
 		{
 			SyntaxToken token = default;
 			if (!document.getToken(tokenIndex, out token)
@@ -150,8 +235,7 @@ internal void validateSemanticLocalReads(SemanticBodyBindState* state)
 				|| bodyTokenIsSimpleAssignmentDestination(
 					state.tree, document, tokenIndex))
 				continue;
-			if (bodyLocalHasDominatingAssignment(
-				state.tree, state.body, document, local, token.span))
+			if (bodyLocalHasDominatingAssignment(state, document, local, token.span))
 				continue;
 			reportBodyDiagnostic(state,
 				SemanticBodyDiagnosticCode.LOCAL_USE_BEFORE_ASSIGNMENT, token.span);
@@ -289,7 +373,9 @@ internal void validateSemanticSuspendedStackalloc(SemanticBodyBindState* state)
 		if (!classIterator && (kind == SemanticTypeKind.POINTER || kind == SemanticTypeKind.ARRAY))
 			continue;
 		uint tokenEnd5326 = bodyTokenIndexAtOrAfter(document, state.body.span.start + state.body.span.length);
-		for (uint tokenIndex = bodyTokenIndexAtOrAfter(document, local.declarationSpan.start + local.declarationSpan.length); tokenIndex < tokenEnd5326; tokenIndex++)
+		for (uint tokenIndex = bodyNameFirst(state, local.name(),
+				bodyTokenIndexAtOrAfter(document, local.declarationSpan.start + local.declarationSpan.length));
+			tokenIndex < tokenEnd5326; tokenIndex = bodyNameAfter(state, tokenIndex))
 		{
 			SyntaxToken token = default;
 			if (!document.getToken(tokenIndex, out token)
@@ -334,8 +420,9 @@ internal void validateSemanticScopedAcrossAwait(SemanticBodyBindState* state)
 			continue;
 		SemanticLocalRecord local = (*state.locals.at(localIndex));
 		uint tokenEnd = bodyTokenIndexAtOrAfter(document, state.body.span.start + state.body.span.length);
-		for (uint tokenIndex = bodyTokenIndexAtOrAfter(document, state.body.span.start); tokenIndex < tokenEnd;
-			tokenIndex++)
+		for (uint tokenIndex = bodyNameFirst(state, local.name(),
+				bodyTokenIndexAtOrAfter(document, state.body.span.start));
+			tokenIndex < tokenEnd; tokenIndex = bodyNameAfter(state, tokenIndex))
 		{
 			SyntaxToken token = default;
 			if (!document.getToken(tokenIndex, out token)
@@ -403,7 +490,9 @@ internal bool bodyStackallocReadSuspended(
 	}
 	uint lastAssignment = local.declarationSpan.start;
 	uint tokenEnd5399 = bodyTokenIndexAtOrAfter(document, read.start);
-	for (uint index = bodyTokenIndexAtOrAfter(document, local.declarationSpan.start); index < tokenEnd5399; index++)
+	for (uint index = bodyNameFirst(state, local.name(),
+			bodyTokenIndexAtOrAfter(document, local.declarationSpan.start));
+		index < tokenEnd5399; index = bodyNameAfter(state, index))
 	{
 		SyntaxToken token = default;
 		if (!document.getToken(index, out token)
@@ -437,7 +526,8 @@ internal bool bodyStackallocReadSuspended(
 			continue;
 		bool assignedInLoop = false;
 		uint tokenEnd5432 = bodyTokenIndexAtOrAfter(document, loop.span.start + loop.span.length);
-		for (uint tokenIndex = bodyTokenIndexAtOrAfter(document, loop.span.start); tokenIndex < tokenEnd5432 && !assignedInLoop; tokenIndex++)
+		for (uint tokenIndex = bodyNameFirst(state, local.name(), bodyTokenIndexAtOrAfter(document, loop.span.start));
+			tokenIndex < tokenEnd5432 && !assignedInLoop; tokenIndex = bodyNameAfter(state, tokenIndex))
 		{
 			SyntaxToken token = default;
 			assignedInLoop = document.getToken(tokenIndex, out token)
@@ -477,7 +567,8 @@ bool bodyLoopAssignsAfterSuspension(
 	}
 	uint loopEnd = loop.span.start + loop.span.length;
 	uint tokenEnd5472 = bodyTokenIndexAtOrAfter(document, loop.span.start + loop.span.length);
-	for (uint index = bodyTokenIndexAtOrAfter(document, loop.span.start); index < tokenEnd5472; index++)
+	for (uint index = bodyNameFirst(state, local.name(), bodyTokenIndexAtOrAfter(document, loop.span.start));
+		index < tokenEnd5472; index = bodyNameAfter(state, index))
 	{
 		SyntaxToken token = default;
 		if (document.getToken(index, out token)
@@ -554,30 +645,75 @@ internal bool bodyNodeSuspends(SemanticBodyBindState* state, SyntaxNodeDescripto
 }
 
 bool bodyLocalHasDominatingAssignment(
-	SyntaxTree* tree,
-	SyntaxNodeDescriptor body,
+	SemanticBodyBindState* state,
 	LexedDocument* document,
 	SemanticLocalRecord local,
 	TextSpan read)
 {
 	uint tokenEnd5547 = bodyTokenIndexAtOrAfter(document, read.start);
-	for (uint index = bodyTokenIndexAtOrAfter(document, local.declarationSpan.start); index < tokenEnd5547; index++)
+	for (uint index = bodyNameFirst(state, local.name(),
+			bodyTokenIndexAtOrAfter(document, local.declarationSpan.start));
+		index < tokenEnd5547; index = bodyNameAfter(state, index))
 	{
 		SyntaxToken token = default;
 		if (!document.getToken(index, out token)
 			|| token.span.start <= local.declarationSpan.start
 			|| token.span.start >= read.start
-			|| !bodyTokenEquals(tree, token, local.name())
-			|| bodyTokenIsMemberName(tree, document, index)
-			|| !bodyTokenIsSimpleAssignmentDestination(tree, document, index))
+			|| !bodyTokenEquals(state.tree, token, local.name())
+			|| bodyTokenIsMemberName(state.tree, document, index)
+			|| !bodyTokenIsSimpleAssignmentDestination(state.tree, document, index))
 			continue;
-		if (bodyAssignmentDominates(tree, body, token.span, read))
+		if (bodyAssignmentDominates(state.tree, state.body, token.span, read))
 			return true;
 	}
-	return bodyConditionalBranchesAssign(tree, body, document, local, read);
+	return bodyConditionalBranchesAssign(state, document, local, read);
 }
 
+/// Returns the smallest node whose span holds [span] and starts where [span] does, or an empty descriptor when
+/// the tree has no start order or no node starts there.
+SyntaxNodeDescriptor bodyInnermostNodeAt(SyntaxTree* tree, TextSpan span)
+{
+	SyntaxNodeDescriptor best = default;
+	if (!tree.startOrderAvailable())
+		return best;
+	uint windowFirst = 0;
+	uint windowEnd = 0;
+	tree.nodeIndexWindow(span, out windowFirst, out windowEnd);
+	for (uint index = windowFirst; index < windowEnd; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (tree.getNode(index, out node) && bodySpanContains(node.span, span)
+			&& ((uint)best.id == 0 || node.span.length <= best.span.length))
+			best = node;
+	}
+	return best;
+}
+
+/// Reports whether every conditional statement of [body] that holds [assignment] also holds [read].
+/// @remarks The statements that hold the assignment are the ancestors of the node that starts at it, so the
+/// walk climbs from there. A tree with no such node is searched in full.
 bool bodyAssignmentDominates(
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor body,
+	TextSpan assignment,
+	TextSpan read)
+{
+	SyntaxNodeDescriptor inner = bodyInnermostNodeAt(tree, assignment);
+	if ((uint)inner.id == 0)
+		return bodyAssignmentDominatesInFull(tree, body, assignment, read);
+	for (SyntaxNodeDescriptor node = inner; (uint)node.id != 0; node = tree.getParent(node.id))
+	{
+		if (node.kind != SyntaxNodeKind.KEYWORD_STATEMENT
+			|| !bodySpanContains(body.span, node.span)
+			|| !bodyKeywordIsConditional(tree, node))
+			continue;
+		if (!bodySpanContains(node.span, read))
+			return false;
+	}
+	return true;
+}
+
+bool bodyAssignmentDominatesInFull(
 	SyntaxTree* tree,
 	SyntaxNodeDescriptor body,
 	TextSpan assignment,
@@ -601,54 +737,97 @@ bool bodyAssignmentDominates(
 	return true;
 }
 
+/// Reports whether an `if` statement before [read], with the `else` statement that follows it, assigns [local] on
+/// both branches. Such a statement holds an assignment of the local, so the search starts from each assignment
+/// of the local and climbs through the statements that hold it.
 bool bodyConditionalBranchesAssign(
-	SyntaxTree* tree,
-	SyntaxNodeDescriptor body,
+	SemanticBodyBindState* state,
+	LexedDocument* document,
+	SemanticLocalRecord local,
+	TextSpan read)
+{
+	uint tokenEnd = bodyTokenIndexAtOrAfter(document, state.body.span.start + state.body.span.length);
+	for (uint index = bodyNameFirst(state, local.name(),
+			bodyTokenIndexAtOrAfter(document, state.body.span.start));
+		index < tokenEnd; index = bodyNameAfter(state, index))
+	{
+		SyntaxToken token = default;
+		if (!document.getToken(index, out token)
+			|| !bodyTokenEquals(state.tree, token, local.name())
+			|| bodyTokenIsMemberName(state.tree, document, index)
+			|| !bodyTokenIsSimpleAssignmentDestination(state.tree, document, index))
+			continue;
+		SyntaxNodeDescriptor node = bodyInnermostNodeAt(state.tree, token.span);
+		if ((uint)node.id == 0)
+			return bodyConditionalBranchesAssignInFull(state, document, local, read);
+		for (; (uint)node.id != 0; node = state.tree.getParent(node.id))
+			if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT
+				&& bodyConditionalPairAssigns(state, document, node, local, read))
+				return true;
+	}
+	return false;
+}
+
+bool bodyConditionalBranchesAssignInFull(
+	SemanticBodyBindState* state,
 	LexedDocument* document,
 	SemanticLocalRecord local,
 	TextSpan read)
 {
 	uint window5540First = 0;
 	uint window5540End = 0;
-	tree.nodeIndexWindow(body.span, out window5540First, out window5540End);
+	state.tree.nodeIndexWindow(state.body.span, out window5540First, out window5540End);
 	for (uint index = window5540First; index < window5540End; index++)
 	{
 		SyntaxNodeDescriptor conditional = default;
-		if (!tree.getNode(index, out conditional)
-			|| conditional.kind != SyntaxNodeKind.KEYWORD_STATEMENT
-			|| conditional.span.start >= read.start
-			|| !bodySpanContains(body.span, conditional.span)
-			|| !bodyKeywordEquals(tree, conditional, "if"))
-			continue;
-		SyntaxNodeDescriptor alternative = bodyNextSiblingStatement(tree, conditional);
-		if (alternative.id == (SyntaxId)0 || alternative.span.start >= read.start
-			|| !bodyKeywordEquals(tree, alternative, "else"))
-			continue;
-		if (bodyBranchAssignsLocal(tree, document, conditional, local)
-			&& bodyBranchAssignsLocal(tree, document, alternative, local))
+		if (state.tree.getNode(index, out conditional)
+			&& conditional.kind == SyntaxNodeKind.KEYWORD_STATEMENT
+			&& bodyConditionalPairAssigns(state, document, conditional, local, read))
 			return true;
 	}
 	return false;
 }
 
+/// Reports whether [conditional] is an `if` statement before [read], inside the body, whose following `else`
+/// statement also starts before [read], and both of them assign [local] on every path.
+bool bodyConditionalPairAssigns(
+	SemanticBodyBindState* state,
+	LexedDocument* document,
+	SyntaxNodeDescriptor conditional,
+	SemanticLocalRecord local,
+	TextSpan read)
+{
+	if (conditional.span.start >= read.start
+		|| !bodySpanContains(state.body.span, conditional.span)
+		|| !bodyKeywordEquals(state.tree, conditional, "if"))
+		return false;
+	SyntaxNodeDescriptor alternative = bodyNextSiblingStatement(state.tree, conditional);
+	if (alternative.id == (SyntaxId)0 || alternative.span.start >= read.start
+		|| !bodyKeywordEquals(state.tree, alternative, "else"))
+		return false;
+	return bodyBranchAssignsLocal(state, document, conditional, local)
+		&& bodyBranchAssignsLocal(state, document, alternative, local);
+}
+
 bool bodyBranchAssignsLocal(
-	SyntaxTree* tree,
+	SemanticBodyBindState* state,
 	LexedDocument* document,
 	SyntaxNodeDescriptor branch,
 	SemanticLocalRecord local)
 {
 	TextSpan end = { branch.span.start + branch.span.length - 1, 1 };
 	uint tokenEnd5624 = bodyTokenIndexAtOrAfter(document, branch.span.start + branch.span.length);
-	for (uint index = bodyTokenIndexAtOrAfter(document, branch.span.start); index < tokenEnd5624; index++)
+	for (uint index = bodyNameFirst(state, local.name(), bodyTokenIndexAtOrAfter(document, branch.span.start));
+		index < tokenEnd5624; index = bodyNameAfter(state, index))
 	{
 		SyntaxToken token = default;
 		if (!document.getToken(index, out token)
 			|| !bodySpanContains(branch.span, token.span)
-			|| !bodyTokenEquals(tree, token, local.name())
-			|| bodyTokenIsMemberName(tree, document, index)
-			|| !bodyTokenIsSimpleAssignmentDestination(tree, document, index))
+			|| !bodyTokenEquals(state.tree, token, local.name())
+			|| bodyTokenIsMemberName(state.tree, document, index)
+			|| !bodyTokenIsSimpleAssignmentDestination(state.tree, document, index))
 			continue;
-		if (bodyAssignmentDominates(tree, branch, token.span, end))
+		if (bodyAssignmentDominates(state.tree, branch, token.span, end))
 			return true;
 	}
 	return false;
