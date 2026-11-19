@@ -81,8 +81,10 @@ stamp verification, which needs no bootstrap.
 The B8 segment requires a bootstrap Release `campc` that carries the prepared
 standard library (canonical configuration names, `@import`, the reserved atomic
 identities, the shared and bootstrap-only build split, and the C-free library
-code). The minimum version is
-`v0.14.0-preview.1+8af3bede52db74238769da605d52c814258748a6`. Tools find the
+code), and whose library is the one `projects/std-lib` was synchronized from
+(its fixes for BUG-586 and BUG-588 changed library tests, so an older
+installation fails `sync-std-lib.sh --check`). The minimum version is
+`v0.14.0-preview.1+4bb7e1b4f6eac9ac89c1340c7aa44322f356ee9b`. Tools find the
 bootstrap only through `CAMP_BOOTSTRAP_TOOL`; beta builds from a Release
 installation alone and never needs a bootstrap source checkout.
 

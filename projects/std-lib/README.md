@@ -38,12 +38,6 @@ bootstrap's results for the same tests, since stage B8N gave the interpreter hos
 memory, native call stubs and native error translation. The run needs no C
 compiler and no C99 frontend.
 
-One note for running a subset: `endpointBindingDoesNotAllocateAndFilesStayOpenForTheirOwner`
-writes `tmp/camp-stdlib-stream-endpoints.bin` relative to the working directory
-and expects an earlier test to have created `tmp/`, so create that directory
-before running it alone (BUG-586, fixed in the bootstrap's copy and arriving
-here by synchronization).
-
 ## Synchronization
 
 Synchronized files are not edited by hand. `tools/sync-std-lib.sh` (or
