@@ -56,13 +56,28 @@ run_one() {
 	local build
 	build="$(ls "$dir"/*.campbuild | head -1)"
 	local status=0
+	# A plain run writes the manifest and results files into the tool's default artifact directory (`bin/*_TEST/`
+	# beside the build file; the directory names differ by design, the files must not). A `--list` run writes its
+	# manifest only into the directory named by `--test-output-dir`.
+	local outarg=() listed=0 argument
+	for argument in "$@"; do
+		if [ "$argument" = "--list" ]; then listed=1; fi
+	done
+	if [ "$listed" = 1 ]; then outarg=(--test-output-dir "$dir/out"); fi
 	# The bootstrap must not see beta's library root, and beta needs it.
 	if [ "$tool" = "$bootstrap" ]; then
-		(cd "$dir" && env -u CAMP_HOME "$tool" test "$(basename "$build")" "$@" --test-output-dir "$dir/out" >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
+		(cd "$dir" && env -u CAMP_HOME "$tool" test "$(basename "$build")" "$@" ${outarg[@]+"${outarg[@]}"} >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
 	else
-		(cd "$dir" && CAMP_HOME="$beta_home" "$tool" test "$(basename "$build")" "$@" --test-output-dir "$dir/out" >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
+		(cd "$dir" && CAMP_HOME="$beta_home" "$tool" test "$(basename "$build")" "$@" ${outarg[@]+"${outarg[@]}"} >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
 	fi
 	echo "$status" >"$dir/status.txt"
+	if [ "$listed" = 0 ]; then
+		mkdir -p "$dir/out"
+		local written
+		for written in "$dir"/bin/*_TEST/*.camp-test-manifest.json "$dir"/bin/*_TEST/*.camp-test-results.json; do
+			if [ -e "$written" ]; then cp "$written" "$dir/out/"; fi
+		done
+	fi
 }
 
 # normalize <dir>: writes the parsed JSON of every result file, without the measured durations, next to it.

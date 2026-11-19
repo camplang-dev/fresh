@@ -73,9 +73,9 @@ document's logical path, as before.
 `campc test PROJECT.campbuild` compiles the project with `TEST_MODULE` true for the root module only, so its
 `@test` and `@testonly` declarations take part and every referenced module stays a production build.
 `--list` stops after discovery and prints each selected test's id (its namespace-qualified name), one per
-line. With `--test-output-dir`, the bootstrap's `camp.test-manifest` (version 2) is also written; it gives
-each test's source file and line, `@summary`, `@skip` reason and whether its signature is one the runner can
-call. `--result-format` is not accepted by `test`, as in the bootstrap. `--filter PATTERN` (repeatable) selects tests by id or simple name, where `*` matches any run, `?` any one
+line. A plain run writes the bootstrap's `camp.test-manifest` (version 2) and the results file into the project's
+artifact directory (below); the manifest gives each test's source file and line, `@summary`, `@skip` reason and
+whether its signature is one the runner can call. `--list` writes the manifest only with `--test-output-dir`. `--result-format` is not accepted by `test`, as in the bootstrap. `--filter PATTERN` (repeatable) selects tests by id or simple name, where `*` matches any run, `?` any one
 character and `^` any one upper-case letter; the text after a `/` is a factory-test child filter and is not part
 of the selection.
 The JSON manifest lists `@factorytest` declarations separately in `factoryTests`, including the
@@ -101,20 +101,34 @@ when the test ends fails it as a memory leak, and a free of a pointer the alloca
 free, fails it as a memory error. `--ignore-leaks` lets a leaking test pass and prints a `  leak:` line for it. A
 test that traps fails. The exit status is zero only when every selected test passed or was skipped; the test's
 own log output goes to the error stream. An `assert(...)` in a test body, or in a library function it calls, fails
-the test with the message and the file and line of the call. `--test-result-format text|json` (default `text`)
-chooses the stdout report; `--test-output-dir DIR` writes `NAME.camp-test-manifest.json` and, with
-`--test-result-format json`, `NAME.camp-test-results.json` in the bootstrap's formats. A test project can be the project that holds the tests or a separate
+the test with the message and the file and line of the call. `--test-result-format text|json|text,json` (default
+`text,json`) chooses the stdout report (`text`) and whether the results file is written (`json`);
+`--test-output-dir DIR` writes `NAME.camp-test-manifest.json` and `NAME.camp-test-results.json` to `DIR`
+instead of the artifact directory, in the bootstrap's formats. A test project can be the project that holds the tests or a separate
 project that references the production project; only the root module sees `@test` and `@testonly`.
+
+### Artifact directory
+
+A plain `campc test` writes its result files into `bin/<name>/` beside the build file, where `<name>` follows the
+bootstrap's `BuildArtifactLayout` (compiler document 05, "Artifact Directory Names"):
+`<target>[_flags][_static|_shared]_<PROFILE>_TEST`. Beta's target is `wstn-portable-wir` (toolchain `wstn`, platform
+`portable`, architecture `wir`); WIR is portable, so a target condition in a build file never changes the name.
+Configured library flags follow the target as the bootstrap names them: in ordinal name order, a flag whose final
+value differs from its default and whose declaring module did not configure it adds `NAME` (true) or `NAME-false`.
+An executable project has no link-kind part and a library root (`--artifact static` or `shared`) has `_static` or
+`_shared`; beta has no variants and no profiles yet, so the profile is `DEBUG`. Examples:
+`bin/wstn-portable-wir_DEBUG_TEST/` and `bin/wstn-portable-wir_static_DEBUG_TEST/`. The name comes from one
+function, `campCliArtifactDirectoryName`, for later commands to share; only `campc test` uses it today (`campc
+build` keeps `-o`).
 
 ### Test command parity
 
 `tools/run-test-parity.sh` runs the fixtures in `tools/test-parity-fixtures/` through this `campc` and the
 bootstrap and compares stdout, stderr, exit status and the parsed result files. Intended differences:
 every test runs in an interpreter session of its own (the bootstrap shares one process); a trapping test is a
-`trap` failure (the bootstrap's harness crashes with exit 139); `durationMs` is always 0; `--test-result-format`
-and `--test-output-dir` are the only way to get result files; no artifact directory is kept and a validated compilation is not reused, and
-plain `campc test` does not write the manifest and results without `--test-output-dir` (the command-line document
-defaults `--test-result-format` to `text,json` and `--test-output-dir` to the artifact directory; tix 3ad1).
+`trap` failure (the bootstrap's harness crashes with exit 139); `durationMs` is always 0; a validated compilation is not reused and no
+`.camp-test-cache.json` is written (beta keeps no validated cache record), and the artifact directory is named
+for beta's target (below), not the bootstrap's C toolchain.
 A factory test's calls are reported by a wrapper that lowering builds (tix 5136), so every valid declaration shape
 is covered: unnamed parameters, `in` parameters, comments in the parameter list, expression bodies, and a
 `@testname` that is a `string` or a character view. A nested factory call stops the outer body at its next call, as the
