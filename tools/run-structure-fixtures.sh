@@ -34,4 +34,17 @@ fi
 
 rg -q 'STRUCT110 cross-module-source-inclusion' "$repo_root/tmp/structure-source-inclusion-tests.txt"
 
+# A missing tool must fail the validation (tix 9304): with no tool on the path the validator rejects at its first
+# tool, rg, instead of running its checks against a tool that is not there.
+empty_path="$repo_root/tmp/structure-empty-path"
+mkdir -p "$empty_path"
+if PATH="$empty_path" "$BASH" "$validator" --graph-only "$repo_root/tools/structure-fixtures/good.tsv" \
+	>"$repo_root/tmp/structure-missing-tool.txt" 2>&1; then
+
+	echo "structure validation unexpectedly passed without rg" >&2
+	exit 1
+fi
+
+rg -q 'STRUCT117 missing-tool rg' "$repo_root/tmp/structure-missing-tool.txt"
+
 echo "structure fixtures: passed"

@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Every check below runs through these tools. A missing one must fail the validation: in a pipeline or a
+# `|| true` guard it would only make its check find nothing, and the validation would still pass.
+for required_tool in rg tsort awk find realpath sort uniq cut basename dirname; do
+	if ! command -v "$required_tool" >/dev/null 2>&1; then
+		echo "STRUCT117 missing-tool $required_tool" >&2
+		exit 1
+	fi
+done
+
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 edge_file="$repo_root/tmp/module-edges.tsv"
 module_file="$repo_root/tmp/modules.actual.tsv"

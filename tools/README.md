@@ -59,7 +59,9 @@ Run it on a quiet machine; it takes several minutes with the defaults.
 references. It rejects cycles, missing references, duplicate module names, and
 direct inclusion of another module's Camp source. It also rejects direct
 Waystone project references from frontend modules; only the compiler target and
-service façades may cross that boundary.
+service façades may cross that boundary. It needs `rg`, `tsort` and the usual
+POSIX tools on the path and fails with `STRUCT117 missing-tool <name>` when one
+is absent (Git bash on Windows has no `rg`).
 
 The baseline orchestrator covers the registered B1–B5 compiler modules and the
 Waystone core prerequisite. Complete product coverage remains in each module's
