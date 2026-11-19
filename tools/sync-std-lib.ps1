@@ -58,16 +58,17 @@ function Get-SortedKeys($Table) {
 	return $keys
 }
 
+# Writes one STDSYNC010, 011 or 012 line per difference and nothing else, so a caller collects the lines with
+# `@(Compare-Manifests ...)`, prints them, and takes the status from their count. A status returned beside the lines
+# would be collected with them and the lines would never reach the output.
 function Compare-Manifests($Left, $Right, [string] $LeftLabel, [string] $RightLabel) {
-	$status = 0
 	foreach ($path in (Get-SortedKeys $Left)) {
-		if (-not $Right.ContainsKey($path)) { "STDSYNC010 missing-in-$RightLabel $path"; $status = 1 }
-		elseif ($Left[$path] -ne $Right[$path]) { "STDSYNC012 differs $path ($LeftLabel vs $RightLabel)"; $status = 1 }
+		if (-not $Right.ContainsKey($path)) { "STDSYNC010 missing-in-$RightLabel $path" }
+		elseif ($Left[$path] -ne $Right[$path]) { "STDSYNC012 differs $path ($LeftLabel vs $RightLabel)" }
 	}
 	foreach ($path in (Get-SortedKeys $Right)) {
-		if (-not $Left.ContainsKey($path)) { "STDSYNC011 extra-in-$RightLabel $path"; $status = 1 }
+		if (-not $Left.ContainsKey($path)) { "STDSYNC011 extra-in-$RightLabel $path" }
 	}
-	return $status
 }
 
 function Read-StampManifest([string] $Stamp) {
@@ -91,7 +92,9 @@ $stampFile = Join-Path $Target $stampName
 
 if ($Verify) {
 	if (-not (Test-Path -LiteralPath $stampFile -PathType Leaf)) { Stop-Sync "STDSYNC002 missing-stamp $stampName" 1 }
-	$status = Compare-Manifests (Read-StampManifest $stampFile) (Get-Manifest $Target 'std-lib.campbuild') 'stamp' 'copy'
+	$differences = @(Compare-Manifests (Read-StampManifest $stampFile) (Get-Manifest $Target 'std-lib.campbuild') 'stamp' 'copy')
+	$status = 0
+	if ($differences.Count -gt 0) { $differences; $status = 1 }
 	if ($status -eq 0) { 'std-lib synchronization stamp: passed' }
 	exit $status
 }
@@ -114,7 +117,9 @@ $sourceManifest = Get-Manifest $Source 'std.campbuild'
 $expectedStamp = Get-StampText $sourceManifest $Version
 
 if ($Check) {
-	$status = Compare-Manifests $sourceManifest (Get-Manifest $Target 'std-lib.campbuild') 'source' 'copy'
+	$differences = @(Compare-Manifests $sourceManifest (Get-Manifest $Target 'std-lib.campbuild') 'source' 'copy')
+	$status = 0
+	if ($differences.Count -gt 0) { $differences; $status = 1 }
 	if (Test-Path -LiteralPath $stampFile -PathType Leaf) {
 		if ([IO.File]::ReadAllText($stampFile) -ne $expectedStamp) { "STDSYNC013 stamp-differs $stampName"; $status = 1 }
 	} else { "STDSYNC002 missing-stamp $stampName"; $status = 1 }
