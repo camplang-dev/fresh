@@ -90,10 +90,9 @@ that WIR has no form for; `INVALID_LOWERING` is an internal invariant failure
 that the caller reports as an internal error. `EMISSION_FAILED` covers a failed
 scratch allocation. Tests lower the limits through `CampWirEmissionLimits`.
 
-`int64` and `uint64` are opaque transport representations when the selected
-target lacks `HAS_INT64`; lowering rejects their arithmetic before emission. On
-a target that advertises the capability, `camp-wir` emits the existing verified
-WIR scalar operations. `camp-wir` still rejects an operation whose
+`long` and `ulong` arithmetic is emitted as the verified WIR scalar operations on every target; a target
+without `HAS_INT64` refuses to bind the function that uses it, naming the function (Waystone
+`INT64_ARITHMETIC_UNAVAILABLE`). `camp-wir` still rejects an operation whose
 representation is not explicit rather than inventing an accessor or target
 conversion rule. `LIFETIME_END` closes a runtime object to all subsequent
 accesses; it preserves Waystone's bounded allocation accounting without treating

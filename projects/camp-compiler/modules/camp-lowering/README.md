@@ -97,11 +97,9 @@ The current WIR bridge is deliberately narrower than this representation:
 | omitted prep result | captured operands, sizing `CALL_DIRECT`, `ALLOCATE`, then write `CALL_DIRECT` through the same resolved symbol |
 | structured control | `BRANCH`, `BRANCH_CONDITIONAL`, `RETURN` |
 
-`long` and `ulong` are valid opaque 64-bit transport values for copy, pass, and
-return even when `HAS_INT64` is absent. Reachable 64-bit arithmetic is emitted
-only when the selected target advertises `HAS_INT64`; otherwise lowering rejects
-it with `UNSUPPORTED_OPERATION`. This also keeps `nuint` range normalization
-correct on 64-bit targets without assuming a capability on smaller targets.
+`long` and `ulong` arithmetic is emitted on every target: the build does not know the target, and a
+target without `HAS_INT64` refuses to bind a function that uses it, naming the function and its location
+(Waystone `INT64_ARITHMETIC_UNAVAILABLE`).
 
 Aggregate storage descriptors carry target-selected size, alignment, aggregate
 identity when applicable, and `FIXED`, `ESCAPED`, and ownership facts. They are
