@@ -149,7 +149,7 @@ target-dependent value is folded into metadata.
   mention (a truth table up to 16 atoms; beyond that a diagnostic that names the requirement asks
   the author to simplify). The 16-atom limit is a new limit users can hit: it is recorded
   beside Camp's other implementation limits in `tools/README.md` (`probe-limits`) with a
-  `probe-limits.sh` case, and it is provisional until a steering file confirms it. A use of an entity whose availability the context does not prove is the
+  `probe-limits.sh` case, and the owner confirmed it (steering 07), so it is no longer provisional. A use of an entity whose availability the context does not prove is the
   existing "unavailable" diagnostic, now meaning *unavailable on some catalog target*.
 - **Alternatives are kept.** Every declaration under `requires` is analyzed and lowered
   once and emitted with a condition: type and field (kind 1, 2), constant, data,
