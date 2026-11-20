@@ -1,0 +1,287 @@
+namespace Wstn;
+
+/// Holds the facts, nodes and dependencies derived from one portable WIR image.
+/// @remarks Release it with [release] once the materialization that read it has returned.
+public struct WirDerivedGraph
+{
+	escaped char[] atomStorage;
+	escaped WirMaterializationFact[] facts;
+	uint factCount;
+	escaped WirMaterializationNode[] nodes;
+	uint nodeCount;
+	escaped WirMaterializationDependency[] dependencies;
+	uint dependencyCount;
+	escaped Allocator* allocator;
+	WirMaterializationStatus status;
+
+	/// Views the derived graph with the image's own predicate and condition tables.
+	public WirPortableModule view(const byte[] image)
+	{
+		WirPortableModule source = { .image = image };
+		source.facts = this.facts[..this.factCount];
+		source.nodes = this.nodes[..this.nodeCount];
+		source.dependencies = this.dependencies[..this.dependencyCount];
+		WirReadResult read = readWirImage(image);
+		if (!read.succeeded())
+			return source;
+		WirSectionView predicates;
+		if (read.image.findSection(PREDICATES, out predicates))
+			source.predicates = { predicates.payload(), predicates.entryCount() };
+		WirSectionView conditions;
+		if (read.image.findSection(CONDITIONS, out conditions))
+			source.conditions = { conditions.payload(), conditions.entryCount() };
+		return source;
+	}
+
+	/// Releases the tables.
+	public void release()
+	{
+		Allocator* owner = this.allocator;
+		if (owner == null)
+			return;
+		if (this.atomStorage.elements != null)
+			within (owner) delete this.atomStorage;
+		if (this.facts.elements != null)
+			within (owner) delete this.facts;
+		if (this.nodes.elements != null)
+			within (owner) delete this.nodes;
+		if (this.dependencies.elements != null)
+			within (owner) delete this.dependencies;
+		this.atomStorage = default;
+		this.facts = default;
+		this.nodes = default;
+		this.dependencies = default;
+		this.factCount = 0;
+		this.nodeCount = 0;
+		this.dependencyCount = 0;
+	}
+}
+
+/// Derives everything materialization needs from the WIR itself: the fact names (the
+/// `MATERIALIZATION` section), one node per function with the roots its exports and address-taking
+/// give it, and a dependency for each direct call or address-of in an active block.
+/// @remarks Activity follows [context]: a function or block whose condition the context's facts make
+/// false contributes no dependency. The caller supplies no graph.
+/// - image: The verified portable image.
+/// - context: The selected target and variants.
+public WirDerivedGraph deriveWirMaterializationGraph(const byte[] image, TargetContext* context, within allocator)
+{
+	WirDerivedGraph graph = default;
+	graph.allocator = allocator;
+	graph.status = INVALID_SOURCE;
+	WirReadResult read = readWirImage(image);
+	if (!read.succeeded())
+		return graph;
+	if (!deriveMaterializationFacts(read.image, &graph, allocator))
+		return graph;
+	WirFactAssignment[] assignments = within (allocator) new WirFactAssignment[graph.factCount + 1];
+	if (assignments.elements == null)
+	{
+		graph.status = CAPACITY_EXCEEDED;
+		return graph;
+	}
+	for (uint index = 0; index < graph.factCount; index++)
+		assignments[index] = { graph.facts[index].fact, context.factEnabled(graph.facts[index].atom) };
+	WirEntitySelector selector = createWirEntitySelector(read.image, assignments[..graph.factCount], true);
+	graph.status = deriveMaterializationNodes(read.image, &selector, &graph, allocator);
+	within (allocator) delete assignments;
+	return graph;
+}
+
+// The section holds one length-prefixed name per fact, in fact-ID order starting at one.
+bool deriveMaterializationFacts(WirImageView image, WirDerivedGraph* graph, within allocator)
+{
+	WirSectionView section;
+	if (!image.findSection(MATERIALIZATION, out section))
+		return true;
+	const byte[] bytes = section.payload();
+	uint count = section.entryCount();
+	graph.atomStorage = within (allocator) new char[bytes.length + 1];
+	graph.facts = within (allocator) new WirMaterializationFact[count + 1];
+	if (graph.atomStorage.elements == null || graph.facts.elements == null)
+	{
+		graph.status = CAPACITY_EXCEEDED;
+		return false;
+	}
+	nuint offset = 0;
+	nuint written = 0;
+	for (uint index = 0; index < count; index++)
+	{
+		if (bytes.length - offset < 4)
+			return false;
+		uint length = readMaterializationU32(bytes, (uint)offset);
+		offset += 4;
+		if ((nuint)length > bytes.length - offset || length == 0)
+			return false;
+		for (uint character = 0; character < length; character++)
+			graph.atomStorage[written + character] = (char)bytes[offset + character];
+		graph.facts[index] = { (WirFactId)(index + 1), graph.atomStorage[written..written + length] };
+		written += length;
+		offset += length;
+	}
+	graph.factCount = count;
+	return true;
+}
+
+WirMaterializationStatus deriveMaterializationNodes(
+	WirImageView image,
+	WirEntitySelector* selector,
+	WirDerivedGraph* graph,
+	within allocator)
+{
+	WirSectionView functions;
+	if (!image.findSection(FUNCTIONS, out functions))
+		return OK;
+	uint functionCount = functions.entryCount();
+	if (functionCount > WIR_MATERIALIZATION_RECORD_CAPACITY)
+		return CAPACITY_EXCEEDED;
+	graph.nodes = within (allocator) new WirMaterializationNode[functionCount + 1];
+	if (graph.nodes.elements == null)
+		return CAPACITY_EXCEEDED;
+	const byte[] functionBytes = functions.payload();
+	for (uint index = 0; index < functionCount; index++)
+		graph.nodes[index] = createWirMaterializationFunctionNode(
+			readMaterializationU32(functionBytes, index * WIR_FUNCTION_RECORD_SIZE), 0);
+	for (uint index = 0; index < functionCount; index++)
+		graph.nodes[index].conditionKind = WirConditionEntityKind.FUNCTION;
+	graph.nodeCount = functionCount;
+	markMaterializationExportRoots(image, graph);
+	markMaterializationInitializerRoots(image, graph);
+	// The first pass counts the dependencies so the table is exactly the size it needs.
+	uint total = 0;
+	scanMaterializationCalls(image, selector, functions, graph, false, out total);
+	if (total > WIR_MATERIALIZATION_RECORD_CAPACITY)
+		return CAPACITY_EXCEEDED;
+	graph.dependencies = within (allocator) new WirMaterializationDependency[total + 1];
+	if (graph.dependencies.elements == null)
+		return CAPACITY_EXCEEDED;
+	scanMaterializationCalls(image, selector, functions, graph, true, out total);
+	graph.dependencyCount = total;
+	return OK;
+}
+
+void markMaterializationFunctionRoot(WirDerivedGraph* graph, uint function, uint flag)
+{
+	for (uint index = 0; index < graph.nodeCount; index++)
+		if (graph.nodes[index].identifier == function)
+		{
+			graph.nodes[index].flags = graph.nodes[index].flags | flag;
+			return;
+		}
+}
+
+// An exported function is a root; so is one a global's initializer takes the address of.
+void markMaterializationExportRoots(WirImageView image, WirDerivedGraph* graph)
+{
+	WirSectionView exports;
+	if (!image.findSection(EXPORTS, out exports))
+		return;
+	const byte[] bytes = exports.payload();
+	for (uint index = 0; index < exports.entryCount(); index++)
+	{
+		nuint offset = index * WIR_EXPORT_RECORD_SIZE;
+		if (bytes[offset + 4] == (byte)WirSymbolKind.SYMBOL_FUNCTION)
+			markMaterializationFunctionRoot(graph, readMaterializationU32(bytes, (uint)offset + 12), WIR_ROOT_EXPORT);
+	}
+}
+
+void markMaterializationInitializerRoots(WirImageView image, WirDerivedGraph* graph)
+{
+	WirSectionView expressions;
+	if (!image.findSection(CONST_EXPR, out expressions))
+		return;
+	const byte[] bytes = expressions.payload();
+	for (uint index = 0; index < expressions.entryCount(); index++)
+	{
+		nuint offset = index * WIR_CONST_EXPR_RECORD_SIZE;
+		if (bytes[offset + 4] == (byte)WirConstExprKind.FUNCTION_ADDRESS)
+			markMaterializationFunctionRoot(graph, readMaterializationU32(bytes, (uint)offset + 12), WIR_ROOT_ADDRESS_TAKEN);
+	}
+}
+
+// Visits every direct call and address-of of every function whose condition and block conditions
+// leave it active, adding a dependency when [fill] is set. [total] receives the count.
+void scanMaterializationCalls(
+	WirImageView image,
+	WirEntitySelector* selector,
+	WirSectionView functions,
+	WirDerivedGraph* graph,
+	bool fill,
+	out uint total)
+{
+	total = 0;
+	WirSectionView codeSection;
+	if (!image.findSection(CODE, out codeSection))
+		return;
+	WirCodeView code = image.codeView(codeSection);
+	const byte[] functionBytes = functions.payload();
+	for (uint functionIndex = 0; functionIndex < functions.entryCount(); functionIndex++)
+	{
+		nuint offset = functionIndex * WIR_FUNCTION_RECORD_SIZE;
+		uint caller = readMaterializationU32(functionBytes, (uint)offset);
+		if (selector.evaluate(WirConditionEntityKind.FUNCTION, 0, caller) == WirPredicateEvaluationStatus.FALSE)
+			continue;
+		uint first = readMaterializationU32(functionBytes, (uint)offset + 12);
+		uint count = readMaterializationU32(functionBytes, (uint)offset + 16);
+		WirBlockScan scan = default;
+		uint previousCallee = 0;
+		for (uint relativePc = 0; relativePc < count; relativePc++)
+		{
+			bool blockInactive = selector.evaluate(WirConditionEntityKind.BLOCK, caller, relativePc + 1)
+				== WirPredicateEvaluationStatus.FALSE;
+			if (!scan.isActive(code, first, count, relativePc, blockInactive))
+				continue;
+			uint callee = materializationCallTarget(image, code.instructionAt(first + relativePc));
+			if (callee == 0 || callee == previousCallee)
+				continue;
+			previousCallee = callee;
+			if (fill)
+				graph.dependencies[total] = createWirMaterializationDependency(caller, callee);
+			total++;
+		}
+	}
+}
+
+// Returns the function a direct call or address-of names, or zero for any other instruction.
+uint materializationCallTarget(WirImageView image, WirInstruction instruction)
+{
+	byte opcode = instruction.opcode();
+	if (opcode == (byte)WirOpcode.CALL_D || opcode == (byte)WirOpcode.TAILCALL_D)
+		return (uint)instruction.b();
+	if (opcode == (byte)WirOpcode.CALL_D_W)
+	{
+		WirCallsiteView callsite;
+		if (findWirCallsite(image, (WirCallsiteId)instruction.ax(), out callsite))
+			return callsite.getTarget().raw();
+		return 0;
+	}
+	if (opcode == (byte)WirOpcode.ADDR_FUNC)
+		return (uint)instruction.bx();
+	return 0;
+}
+
+/// Materializes a verified portable image whose facts, nodes and dependencies are all derived from
+/// the WIR (see [deriveWirMaterializationGraph]); the caller supplies only the image.
+/// - image: The verified portable image.
+/// - context: The immutable target and variant selection.
+/// - request: The artifact role, profile, and optional fragment root.
+public WirMaterializationResult materializeWirImage(
+	const byte[] image,
+	TargetContext* context,
+	const WirMaterializationRequest* request,
+	within allocator)
+{
+	if (context == null || request == null)
+		return { INVALID_REQUEST, null };
+	WirDerivedGraph graph = deriveWirMaterializationGraph(image, context);
+	if (graph.status != OK)
+	{
+		WirMaterializationStatus status = graph.status;
+		graph.release();
+		return { status, null };
+	}
+	WirPortableModule source = graph.view(image);
+	WirMaterializationResult result = materializeWirModule(&source, context, request);
+	graph.release();
+	return result;
+}
