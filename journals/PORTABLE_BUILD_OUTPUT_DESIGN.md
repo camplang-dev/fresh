@@ -110,7 +110,8 @@ Constant evaluation already keeps a portable residual form for target-dependent 
 (`camp_constant_types.camp`). B9.4 makes the residual the only form handed to lowering
 and emission. A value is *concrete* (the same on every target) or a *residual*
 expression. Operations on residuals produce residuals while the expression fits the
-bound-constant grammar; otherwise the value is runtime-only (Q-02).
+bound-constant grammar. The grammar is the full constant-expression grammar (Q-02, answered
+by steering 04): there is no runtime-only fallback for anything it covers.
 
 Diagnostics may use numbers. They check a residual against every target in the catalog,
 for diagnostics only, and report a failure on any of them, as dev semantics 14 requires
@@ -118,7 +119,9 @@ for overflow. The output never depends on that check. The catalog supplies the d
 layouts the check needs (today 2-, 4- and 8-byte pointers) as a plain list of numbers
 (`DiagnosticLayout[]`), passed to the constant evaluator for diagnostics only. They are
 never passed to lowering or emission, and no `ResolvedTarget` is passed anywhere in
-analysis. A fold whose result would be written into output is not done for a residual.
+analysis. `DiagnosticLayout`, and any value derived from it, stays in diagnostics: it does
+not appear in `camp-lowering`, WIR emission, `camp-metadata` or the metadata writers, and
+PC-1 fails when it does (section 5). A fold whose result would be written into output is not done for a residual.
 
 Positive-extent checks (`fixed byte[N]` with a residual `N`) emit
 `addPositiveConstraint` with the source location; the build also checks every target in
@@ -132,7 +135,8 @@ grammar (literal, `SIZEOF`, `ALIGNOF`, `OFFSETOF`, add, subtract, multiply, with
 field references by declaration identity), and the consumer binds it at startup like any
 other bound constant. A constant that depends on a target fact or a project flag is carried
 as alternatives, each under its predicate (condition kind CONSTANT), as in the WIR. Anything
-outside the grammar is Q-02. No target-dependent value is folded into metadata.
+outside the full constant-expression grammar is not a constant expression. No
+target-dependent value is folded into metadata.
 
 ### 4.4 Facts, `requires`, `configured(...)`, flags
 
@@ -142,8 +146,10 @@ outside the grammar is Q-02. No target-dependent value is folded into metadata.
 - **`requirementProves(context, requirement)`** replaces `requirementEnabled`. Dev
   semantics 12 says analysis checks "whether the current requirement context proves
   availability"; this is that check, by implication over the atoms the two predicates
-  mention (a truth table up to 16 atoms; beyond that a diagnostic asks the author to
-  simplify). A use of an entity whose availability the context does not prove is the
+  mention (a truth table up to 16 atoms; beyond that a diagnostic that names the requirement asks
+  the author to simplify). The 16-atom limit is a new limit users can hit: it is recorded
+  beside Camp's other implementation limits in `tools/README.md` (`probe-limits`) with a
+  `probe-limits.sh` case, and it is provisional until a steering file confirms it. A use of an entity whose availability the context does not prove is the
   existing "unavailable" diagnostic, now meaning *unavailable on some catalog target*.
 - **Alternatives are kept.** Every declaration under `requires` is analyzed and lowered
   once and emitted with a condition: type and field (kind 1, 2), constant, data,
@@ -188,7 +194,11 @@ outside the grammar is Q-02. No target-dependent value is folded into metadata.
   `targetRepresentationKey` and `targetPlanKey` (`camp_lowering_types.camp`) are replaced by
   the name. Waystone resolves the name when it materializes.
 - **Conversions** between values with different type specs are the one place the
-  classification itself comes from target rules. Q-03.
+  classification itself comes from target rules. Answered (Q-03, steering 04): classify
+  the conversion against every catalog target on which both specs are available under the
+  requirement context, for diagnostics only, and emit the symbolic conversion. Where those
+  targets disagree, use the strictest classification, and say in the diagnostic that the
+  conversion is target-sensitive and on which targets it differs.
 
 ### 4.6 Waystone work this needs (second half of the stage)
 
@@ -198,7 +208,11 @@ outside the grammar is Q-02. No target-dependent value is folded into metadata.
 2. Inactive fields take no space; the layout the binder computes uses active fields.
 3. `BR.BOUND` in the interpreter (the verifier already range-checks the opcode).
 4. The facts a WIR needs are read from the WIR (open item row 1).
-5. Bound-constant grammar per the answer to Q-02.
+5. The full constant-expression grammar of WIR specification section 14.4 (`SDIV`, `UDIV`,
+   `SREM`, `UREM`, `AND`, `OR`, `XOR`, `NOT`, `SHL`, `SHR_S`, `SHR_U`, `NEG`, the comparisons,
+   `LAND`, `LOR`, `LNOT`, `SELECT`, `CONVERT`), with its evaluation errors (division by zero,
+   invalid shift, overflow, unrepresentable conversion). A static initializer that is still
+   not a constant expression may use a start-up initializer function, as today.
 6. `run` and `test` load `.wir` and materialize it for the host the same way whether it
    came from this build or from disk (stage work item 4).
 
@@ -234,20 +248,39 @@ for those names and for `getFirstField`-style byte offsets; any hit outside the 
 fails. `camp-cli`'s build, analyze, metadata and `build`-path files are scanned and may
 not contain a hit. Reviewing a new allow-list entry is the owner's.
 
+**The name list is by what a name asks, not only by the six above.** A query that survives
+under a new name is the regression PC-1 exists to catch, so the script lists every query
+that section 3 replaces, each with a one-line reason in the script: `configurationValues`
+(the selected configuration's values), `getPointerByteAlignment` (a pointer alignment),
+`queryTypeSpec`, `queryCallSpec` and `queryConversion` (target specs and conversion rules),
+`requirementEnabled` (a fact's value; replaced by `requirementProves`), and the
+`targetRepresentationKey` and `targetPlanKey` fields (keys derived from the selected
+target), together with the six names of the allow-list table. A new query of the same kind
+is added to the list in the commit that introduces it.
+
+**`DiagnosticLayout` stays in diagnostics** (section 4.3). PC-1 also fails when
+`DiagnosticLayout`, or any value derived from it, appears in `camp-lowering`, `camp-wir`
+emission, `camp-metadata` or the metadata writers.
+
 ## 6. Sites that seem to need an answer at build time
 
-No site needs a *chosen target*. Three need an answer the WIR cannot yet express or the
-build cannot yet reach without one. Each is a queue entry.
+No site needs a *chosen target*. Three needed an answer the WIR could not yet express or
+the build could not yet reach without one. Steering 04 answered each.
 
 1. **Q-02, constant arithmetic.** The WIR bound-constant grammar is literal, `SIZEOF`,
    `ALIGNOF`, `OFFSETOF`, add, subtract, multiply. Source constants can divide, shift,
    mask, compare and convert. In a function body that is fine (`LOAD.BC` then ordinary
    instructions). In an array extent, a static initializer, an enum value or a `case`
-   label there is nowhere to run code.
+   label there is nowhere to run code. **Answered, option 1:** Waystone implements the full
+   constant-expression grammar its specification (section 14.4) already requires, in S1.
 2. **Q-03, type-spec conversions.** The classification of a conversion between two type
    specs, and the representation-preserving move that follows, come from target rules.
+   **Answered, option 1** (section 4.5).
 3. **Q-04, capability-gated operations.** `camp_scalar_lowering.camp:894` rejects a
-   64-bit operation when the selected target lacks `HAS_INT64`.
+   64-bit operation when the selected target lacks `HAS_INT64`. **Answered, option 2:**
+   Waystone refuses to bind a function that needs 64-bit integers on a target without them,
+   naming the function and its source location (WIR specification section 14). Nothing is
+   decided at build time.
 
 ## 7. Order of work and cost
 
