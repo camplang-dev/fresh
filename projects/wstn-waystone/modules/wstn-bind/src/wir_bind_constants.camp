@@ -1,0 +1,249 @@
+namespace Wstn;
+
+/// The most negative 64-bit signed value.
+long wirConstMinimum()
+{
+	return -9223372036854775807 - 1;
+}
+
+/// The width and signedness a late constant's type gives its result.
+struct WirConstTypeInfo
+{
+	/// False for a node with no type slot or a type that is not an integer or `b1`; its result is 64-bit signed.
+	bool known;
+	uint bits;
+	bool isSigned;
+}
+
+/// Reads the integer width and signedness of [type] from its bound size.
+WirConstTypeInfo wirConstTypeInfo(WirConstEvalContext* context, WirTypeId type)
+{
+	WirConstTypeInfo info = default;
+	WirBoundType bound;
+	if (type.raw() == 0 || !findBoundTypeRef(context.module, type, out bound))
+		return info;
+	WirPrimitiveType primitive = bound.primitive;
+	if (bound.kind == POINTER)
+	{
+		info.known = true;
+		info.bits = (uint)bound.byteSize * 8;
+		return info;
+	}
+	if (bound.kind != PRIMITIVE || primitive == NONE || primitive == VOID || primitive == F32 || primitive == F64)
+		return info;
+	info.known = true;
+	if (primitive == B1)
+	{
+		info.bits = 1;
+		return info;
+	}
+	info.bits = (uint)bound.byteSize * 8;
+	info.isSigned = primitive == C_CHAR || primitive == C_SHORT || primitive == C_INT
+		|| primitive == C_LONG || primitive == C_LLONG || primitive == NINT;
+	return info;
+}
+
+/// Reports whether [value] is representable in the type [info] describes.
+bool wirConstFits(long value, WirConstTypeInfo info)
+{
+	if (!info.known || info.bits >= 64 || info.bits == 0)
+		return true;
+	if (info.isSigned)
+	{
+		long limit = (long)1 << (info.bits - 1);
+		return value >= -limit && value < limit;
+	}
+	return value >= 0 && value < ((long)1 << info.bits);
+}
+
+/// Truncates [value] to the width of the type [info] describes, sign-extending a signed type.
+long wirConstWrap(long value, WirConstTypeInfo info)
+{
+	if (!info.known || info.bits >= 64 || info.bits == 0)
+		return value;
+	ulong mask = ((ulong)1 << info.bits) - 1;
+	ulong bits = (ulong)value & mask;
+	if (info.isSigned && (bits & ((ulong)1 << (info.bits - 1))) != 0)
+		return (long)(bits | ~mask);
+	return (long)bits;
+}
+
+bool wirConstBindFailure(WirDiagnosticList* diagnostics, WirDiagnosticCode code, uint expression)
+{
+	diagnostics.add(bindErrorWithValue(code, expression));
+	return false;
+}
+
+/// Evaluates one of the late-constant operations of specification section 14.4 (the kinds from `SDIV`
+/// to `BITWIDTH`), the record at [offset] of the expression table.
+internal bool evaluateLateConstOperation(
+	WirConstEvalContext* context,
+	WirConstExprKind kind,
+	nuint offset,
+	uint expression,
+	WirDiagnosticList* diagnostics,
+	out long value)
+{
+	value = 0;
+	WirTypeId resultType = (WirTypeId)readBindU32(context.exprBytes, offset + 8);
+	uint payload = readBindU32(context.exprBytes, offset + 12);
+	WirConstExprId left = (WirConstExprId)readBindU32(context.exprBytes, offset + 16);
+	WirConstExprId right = (WirConstExprId)readBindU32(context.exprBytes, offset + 20);
+	if (kind == BITWIDTH)
+	{
+		WirBoundType measured;
+		if (!findBoundTypeRef(context.module, resultType, out measured))
+			return wirConstBindFailure(diagnostics, TARGET_BINDING_FAILURE, expression);
+		value = (long)measured.byteSize * 8;
+		return true;
+	}
+	if (kind == SELECT)
+	{
+		long condition = 0;
+		if (!evaluateConstExpr(context, (WirConstExprId)payload, diagnostics, out condition))
+			return false;
+		WirConstExprId chosen = right;
+		if (condition != 0)
+			chosen = left;
+		return evaluateConstExpr(context, chosen, diagnostics, out value);
+	}
+	WirConstTypeInfo info = wirConstTypeInfo(context, resultType);
+	long a = 0;
+	long b = 0;
+	if (!evaluateConstExpr(context, left, diagnostics, out a))
+		return false;
+	bool unary = kind == NOT || kind == NEG || kind == LNOT || kind == CONVERT;
+	if (!unary && !evaluateConstExpr(context, right, diagnostics, out b))
+		return false;
+	uint width = info.known && info.bits != 0 && info.bits < 64 ? info.bits : 64;
+	if (kind == SDIV || kind == SREM)
+	{
+		if (b == 0)
+			return wirConstBindFailure(diagnostics, CONST_DIVISION_BY_ZERO, expression);
+		if (b == -1)
+		{
+			// The most negative value divided by -1 is not representable.
+			if (a == wirConstMinimum() || (info.known && info.isSigned && width < 64
+				&& a == -((long)1 << (width - 1))))
+				return wirConstBindFailure(diagnostics, CONST_OVERFLOW, expression);
+			value = kind == SDIV ? -a : 0;
+		}
+		else
+			value = kind == SDIV ? a / b : a % b;
+	}
+	else if (kind == UDIV || kind == UREM)
+	{
+		if (b == 0)
+			return wirConstBindFailure(diagnostics, CONST_DIVISION_BY_ZERO, expression);
+		value = (long)(kind == UDIV ? (ulong)a / (ulong)b : (ulong)a % (ulong)b);
+	}
+	else if (kind == AND)
+		value = a & b;
+	else if (kind == OR)
+		value = a | b;
+	else if (kind == XOR)
+		value = a ^ b;
+	else if (kind == NOT)
+		value = wirConstWrap(~a, info);
+	else if (kind == SHL || kind == SHR_S || kind == SHR_U)
+	{
+		if (b < 0 || (ulong)b >= width)
+			return wirConstBindFailure(diagnostics, CONST_INVALID_SHIFT, expression);
+		if (kind == SHL)
+			value = wirConstWrap(a << (int)b, info);
+		else if (kind == SHR_S)
+			value = a >> (int)b;
+		else
+		{
+			ulong operand = (ulong)a;
+			if (width < 64)
+				operand = operand & (((ulong)1 << width) - 1);
+			value = (long)(operand >> (int)b);
+		}
+	}
+	else if (kind == NEG)
+	{
+		if (a == wirConstMinimum())
+			return wirConstBindFailure(diagnostics, CONST_OVERFLOW, expression);
+		value = -a;
+		if (!wirConstFits(value, info))
+			return wirConstBindFailure(diagnostics, CONST_OVERFLOW, expression);
+	}
+	else if (kind == EQ)
+		value = a == b ? 1 : 0;
+	else if (kind == NE)
+		value = a != b ? 1 : 0;
+	else if (kind == LT_S)
+		value = a < b ? 1 : 0;
+	else if (kind == LE_S)
+		value = a <= b ? 1 : 0;
+	else if (kind == LT_U)
+		value = (ulong)a < (ulong)b ? 1 : 0;
+	else if (kind == LE_U)
+		value = (ulong)a <= (ulong)b ? 1 : 0;
+	else if (kind == LAND)
+		value = a != 0 && b != 0 ? 1 : 0;
+	else if (kind == LOR)
+		value = a != 0 || b != 0 ? 1 : 0;
+	else if (kind == LNOT)
+		value = a == 0 ? 1 : 0;
+	else if (kind == CONVERT)
+	{
+		WirBoundType destination;
+		if (!findBoundTypeRef(context.module, resultType, out destination)
+			|| (destination.kind == PRIMITIVE && (destination.primitive == F32 || destination.primitive == F64
+				|| destination.primitive == VOID || destination.primitive == NONE)))
+			return wirConstBindFailure(diagnostics, TARGET_BINDING_FAILURE, expression);
+		// A conversion to `b1` asks whether the value is nonzero; any other conversion must preserve the value.
+		if (destination.kind == PRIMITIVE && destination.primitive == B1)
+			value = a != 0 ? 1 : 0;
+		else if (!wirConstFits(a, info))
+			return wirConstBindFailure(diagnostics, CONST_UNREPRESENTABLE, expression);
+		else
+			value = a;
+	}
+	else
+		return wirConstBindFailure(diagnostics, TARGET_BINDING_FAILURE, expression);
+	if (!wirConstFits(value, info) && kind != CONVERT)
+		return wirConstBindFailure(diagnostics, CONST_OVERFLOW, expression);
+	return true;
+}
+
+/// Checks the result of a typed `ADD`, `SUB` or `MUL` against its type; an untyped one wraps as before.
+internal bool wirConstArithmeticFits(
+	WirConstEvalContext* context,
+	WirConstExprKind kind,
+	WirTypeId resultType,
+	long leftValue,
+	long rightValue,
+	long result,
+	uint expression,
+	WirDiagnosticList* diagnostics)
+{
+	WirConstTypeInfo info = wirConstTypeInfo(context, resultType);
+	if (!info.known)
+		return true;
+	bool overflow = !wirConstFits(result, info);
+	if (!overflow && info.bits >= 64)
+	{
+		if (info.isSigned)
+		{
+			if (kind == ADD)
+				overflow = ((leftValue ^ result) & (rightValue ^ result)) < 0;
+			else if (kind == SUB)
+				overflow = ((leftValue ^ rightValue) & (leftValue ^ result)) < 0;
+			else
+				overflow = leftValue != 0 && (result / leftValue != rightValue
+					|| (leftValue == -1 && rightValue == wirConstMinimum()));
+		}
+		else if (kind == ADD)
+			overflow = (ulong)result < (ulong)leftValue;
+		else if (kind == SUB)
+			overflow = (ulong)leftValue < (ulong)rightValue;
+		else
+			overflow = leftValue != 0 && (ulong)result / (ulong)leftValue != (ulong)rightValue;
+	}
+	if (overflow)
+		return wirConstBindFailure(diagnostics, CONST_OVERFLOW, expression);
+	return true;
+}
