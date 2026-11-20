@@ -61,3 +61,11 @@ facts, and 256 startup values. These limits prevent accidental whole-program
 workspace multiplication on legacy-memory hosts. Large future graphs can raise
 or page these limits after measurement rather than changing the transactional
 contract.
+
+## Planned changes (B9.3)
+
+The loader will be extended, not replaced, by B9.6; the contract is
+`journals/MODULE_LOADING_CONTRACT.md` in the beta repository. It adds the link checks of
+its section 5.3, global imports and exports, flag formulas evaluated for the whole link,
+errors that name consumer and provider, and replaces the v1 limits above with sizes taken
+from the inputs (its section 11).

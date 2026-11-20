@@ -121,3 +121,12 @@ Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,
 `camp-semantics`, `camp-expansion`, `camp-lowering`, `camp-target`,
 `wstn-core`, `wstn-bind`, `wstn-emit`, `wstn-materialize`, `wstn-read`,
 `wstn-runtime`, `wstn-target`, `wstn-target-flat64`, and `wstn-verify`.
+
+## Module loading contract (B9.3)
+
+The contract is [`journals/MODULE_LOADING_CONTRACT.md`](../../../../journals/MODULE_LOADING_CONTRACT.md). This module will emit, from B9.4 and B9.5, the module's name,
+one function export per `public` or `export` callable, one `WIR_MODULE` import per
+distinct callee (with the provider's interface fingerprint and the condition of its
+`requires` alternative), and the fact declarations and formulas of project flags
+(sections 3 to 5 and 7). Today it emits no imports or exports and names every function
+`camp.body`.

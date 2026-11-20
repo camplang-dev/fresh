@@ -338,11 +338,26 @@ Tests:
 
 Completion criteria:
 
-- [ ] The contract covers every item above and agrees with owner decisions
+- [x] The contract covers every item above and agrees with owner decisions
   1, 5 and 7.
-- [ ] It names, for each item, the stage (B9.4, B9.5 or B9.6) and the module
+- [x] It names, for each item, the stage (B9.4, B9.5 or B9.6) and the module
   that implements it.
-- [ ] A commit with trailer `Beta-Stage: B9.3` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B9.3` is reachable from `HEAD`.
+
+Outcome: `journals/MODULE_LOADING_CONTRACT.md` is the contract, with a short section in the
+camp-build, camp-wir, camp-metadata, camp-cli and wstn-runtime READMEs, the loader document
+and Waystone open item row 2. It covers names (one module per project and per `.wir`
+reference, named in the image, never by a path), function and global imports and exports,
+the link checks it adds to Waystone's name-only resolution (function shape and interface
+fingerprint), types across modules (nominal identity, layouts computed at startup from the
+same fields, layout-only members for hidden fields), initialization and graph errors, flags
+across modules, the interface and build fingerprints, the list of what a `.wir` never
+contains with the check that catches each item, and the loader limits to replace by
+input-sized tables. A table gives every item its stage and module. Findings the stages
+need: beta emits no module imports or exports and names every function `camp.body`; the
+interpreter has no call through a recorded import edge, so B9.6 adds it; `metadata emit`
+names a module by its input path and `PackageWirIdentity` still holds a
+`targetFingerprint`, both for B9.4.
 
 ## B9.4 — Portable build output
 

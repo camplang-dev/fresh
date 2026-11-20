@@ -33,3 +33,10 @@ records. B7.8 consumes a selected `--import` only for interpreted shared-library
 provider routing after final configuration evaluation; an inactive directive
 causes no provider/path work. `--link` and `--framework` remain B10 AOT
 placeholders. Reference directives are checked at load, with a code and the directive's location: `--project-reference` takes only a `.campbuild` file (a `.wir` is named as the wrong kind), `--reference` only a `.wir` file (a project or a native library is named as the wrong kind), a referenced build file that cannot be read is `MISSING_REFERENCE`, and a well-formed `--reference` or `--use` is reported as not yet available (B9.5 and B10P).
+
+## Module loading contract (B9.3)
+
+The contract is [`journals/MODULE_LOADING_CONTRACT.md`](../../../../journals/MODULE_LOADING_CONTRACT.md). This module will own, from B9.5: the graph rules for module names
+(unique names, no project-reference cycles, a flag declared once and configured at most
+once), the kind checks of `--project-reference` and `-r`, and the inputs of the build
+fingerprint (sections 3, 7 and 9). Nothing of it is implemented yet.
