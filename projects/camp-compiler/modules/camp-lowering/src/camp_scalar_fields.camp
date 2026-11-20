@@ -315,10 +315,14 @@ internal SemanticTypeId scalarReceiverAggregateType(ScalarBodyState* state,
 	return receiver;
 }
 
-internal ulong scalarElementStride(ScalarLoweringState* state, SemanticTypeId containerType)
+/// The stride [scalarElementStride] reports for an element whose size the binder decides.
+internal const ulong SCALAR_STRIDE_SYMBOLIC = 4294967295;
+
+/// Returns the element type of [containerType] after generic representation, or the none type.
+internal SemanticTypeId scalarStrideElementType(ScalarLoweringState* state, SemanticTypeId containerType)
 {
 	if (containerType.isNone() || state.target == null)
-		return 0;
+		return (SemanticTypeId)0;
 	SemanticTypeDescriptor container = state.types.getType(containerType);
 	SemanticPrimitiveKind stringElement = scalarPrimitiveStringElementType(state.types,
 		containerType);
@@ -328,11 +332,37 @@ internal ulong scalarElementStride(ScalarLoweringState* state, SemanticTypeId co
 		? container.relatedType : stringElement != SemanticPrimitiveKind.NONE
 			? state.types.getPrimitive(stringElement) : (SemanticTypeId)0;
 	if (element.isNone())
+		return element;
+	return state.types.substituteGenericRepresentationType((SemanticTypeId)0, element, state.target);
+}
+
+/// Returns the stride of the elements of [containerType]: the byte size of a fixed-width scalar element,
+/// [SCALAR_STRIDE_SYMBOLIC] when the element's size is the binder's to decide (a struct, array, optional,
+/// callable, native-width or pointer element), and zero when it is unknown here (a generic parameter,
+/// whose size arrives as evidence at run time).
+internal ulong scalarElementStride(ScalarLoweringState* state, SemanticTypeId containerType)
+{
+	SemanticTypeId element = scalarStrideElementType(state, containerType);
+	if (element.isNone())
 		return 0;
-	element = state.types.substituteGenericRepresentationType((SemanticTypeId)0,
-		element, state.target);
-	SemanticTypeLayout layout = getSemanticTypeLayout(state.types, element, state.target);
-	return layout.available() ? layout.byteSize : 0;
+	element = scalarUnqualifiedType(state, element);
+	SemanticTypeId declared = scalarAggregateStorageType(state, element);
+	SemanticTypeKind kind = state.types.getType(declared).getKind();
+	if (kind == SemanticTypeKind.STRUCT || kind == SemanticTypeKind.ARRAY || kind == SemanticTypeKind.OPTIONAL
+		|| kind == SemanticTypeKind.FIXED_ARRAY || kind == SemanticTypeKind.ERASED
+		|| scalarIsContextCallable(state, element))
+		return SCALAR_STRIDE_SYMBOLIC;
+	if (kind != SemanticTypeKind.PRIMITIVE && kind != SemanticTypeKind.POINTER
+		&& kind != SemanticTypeKind.NEWTYPE && kind != SemanticTypeKind.ENUM
+		&& kind != SemanticTypeKind.CARRIER && kind != SemanticTypeKind.CLASS
+		&& kind != SemanticTypeKind.RAW_FUNCTION_POINTER)
+		return 0;
+	LoweringScalarType scalar = default;
+	if (!scalarClassifyType(state, element, out scalar))
+		return 0;
+	if (scalar.getNativeWidth() || scalar.getKind() == LoweringScalarKind.POINTER)
+		return SCALAR_STRIDE_SYMBOLIC;
+	return (scalar.getBitWidth() + 7) / 8;
 }
 
 /// Loads a stride persisted in a generic class before an element access appends its
@@ -359,66 +389,110 @@ internal LoweringValueId scalarPreloadElementStride(ScalarBodyState* state,
 		(SemanticTypeId)0, block);
 }
 
-/// Appends the operand that gives the size of [type] when its numeric size is [size].
-/// @remarks A struct that is held by value has a storage, and its size is the storage's: the binder
-/// lays the storage out from its fields, so the image carries no layout number. Any other type keeps
-/// the number until its storage is described by real field types.
-internal LoweringOperandId scalarAppendSizeOperand(ScalarLoweringState* state, SemanticTypeId type,
-	ulong size)
+/// Returns the byte size of the fixed-width scalar [type], or zero for any other type.
+internal ulong scalarFixedScalarBytes(ScalarLoweringState* state, SemanticTypeId type)
 {
+	LoweringScalarType scalar = default;
+	if (type.isNone() || !scalarClassifyType(state, type, out scalar) || scalar.getNativeWidth()
+		|| scalar.getKind() == LoweringScalarKind.POINTER)
+		return 0;
+	return (scalar.getBitWidth() + 7) / 8;
+}
+
+/// Finds the storage of [type] of kind [first] or [second] whose aggregate or elements are described, or zero.
+uint scalarFindSizedStorage(ScalarLoweringState* state, SemanticTypeId type, LoweringStorageKind first,
+	LoweringStorageKind second)
+{
+	for (uint index = 0; index < state.builder.getStorageCount(); index++)
+	{
+		LoweringStorageDescriptor storage = state.builder.getStorage(index);
+		if (storage.getType() == type && (storage.getKind() == first || storage.getKind() == second)
+			&& ((uint)storage.getAggregate() != 0 || storage.getElementCount() != 0))
+			return index + 1;
+	}
+	return 0;
+}
+
+/// Appends the operand that gives the size of [type]: the bound size of its storage, which the binder lays
+/// out from the storage's fields; the target's pointer or native width; or a fixed-width scalar's own size.
+/// Describes the storage first when it is not described yet. Fails the lowering for a type with no size.
+internal LoweringOperandId scalarAppendSizeOperand(ScalarLoweringState* state, SemanticTypeId type)
+{
+	type = scalarUnqualifiedType(state, type);
 	// The size of a native-width integer or a pointer is the target's to decide when the image is bound.
 	uint nativeSize = scalarBoundSizeofKindOf(state, type);
 	if (nativeSize != 0)
 		return state.builder.appendOperand(LoweringOperandKind.BOUND_SIZEOF, 0, nativeSize);
 	SemanticTypeId declared = scalarAggregateStorageType(state, type);
-	if (!declared.isNone()
-		&& state.types.getType(declared).getKind() == SemanticTypeKind.STRUCT)
+	SemanticTypeKind kind = state.types.getType(declared).getKind();
+	uint storage = 0;
+	if (kind == SemanticTypeKind.STRUCT || kind == SemanticTypeKind.ARRAY || kind == SemanticTypeKind.OPTIONAL
+		|| kind == SemanticTypeKind.FIXED_ARRAY)
 	{
-		// Only a struct whose storage is described already is sized symbolically; describing one here
-		// could fail a body that needs nothing but its number.
-		for (uint index = 0; index < state.builder.getStorageCount(); index++)
+		scalarPrepareAggregateLayouts(state, type);
+		storage = scalarFindSizedStorage(state, declared, scalarStorageKind(kind),
+			scalarStorageKind(kind));
+	}
+	else if (kind == SemanticTypeKind.ERASED)
+	{
+		scalarPrepareErasedStorage(state, declared, (SymbolId)0);
+		storage = scalarFindSizedStorage(state, declared, LoweringStorageKind.VALUE, LoweringStorageKind.VALUE);
+	}
+	else if (scalarIsContextCallable(state, type))
+	{
+		scalarPrepareCallableCarrier(state, type, (SymbolId)0);
+		storage = scalarFindSizedStorage(state, type, LoweringStorageKind.VALUE, LoweringStorageKind.VALUE);
+	}
+	if (storage != 0)
+		return state.builder.appendOperand(LoweringOperandKind.SIZEOF_STORAGE, storage, 0);
+	if (!state.failed && kind != SemanticTypeKind.STRUCT && kind != SemanticTypeKind.ARRAY
+		&& kind != SemanticTypeKind.OPTIONAL && kind != SemanticTypeKind.FIXED_ARRAY
+		&& kind != SemanticTypeKind.ERASED && !scalarIsContextCallable(state, type))
+	{
+		LoweringScalarType scalar = default;
+		if (scalarClassifyType(state, type, out scalar))
 		{
-			LoweringStorageDescriptor storage = state.builder.getStorage(index);
-			if (storage.getType() == declared && storage.getKind() == LoweringStorageKind.VALUE
-				&& (uint)storage.getAggregate() != 0 && storage.getByteSize() == size)
-				return state.builder.appendOperand(LoweringOperandKind.SIZEOF_STORAGE, index + 1, 0);
+			if (scalar.getNativeWidth() || scalar.getKind() == LoweringScalarKind.POINTER)
+				return state.builder.appendOperand(LoweringOperandKind.BOUND_SIZEOF, 0,
+					scalar.getKind() == LoweringScalarKind.POINTER ? 3
+						: scalar.getKind() == LoweringScalarKind.SIGNED_INTEGER ? 1 : 2);
+			if (scalar.getBitWidth() != 0)
+				return state.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0,
+					(scalar.getBitWidth() + 7) / 8);
 		}
 	}
-	return state.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, size);
+	if (!state.failed)
+		scalarFail(state, UNSUPPORTED_OPERATION, (SemanticSignatureId)0, detail: LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+	return state.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, 0);
 }
 
-/// Appends the operand for the size of the object or value storage of [storageType], whose numeric size is
-/// [size]. The binder lays the storage out from its fields; the number stays only when no storage matches.
+/// Appends the operand for the size of the object or value storage of [storageType]. The binder lays the
+/// storage out from its fields. Fails the lowering when the storage is not described.
 internal LoweringOperandId scalarAppendStorageSizeOperand(ScalarLoweringState* state,
-	SemanticTypeId storageType, ulong size)
+	SemanticTypeId storageType)
 {
 	for (uint index = 0; index < state.builder.getStorageCount(); index++)
 	{
 		LoweringStorageDescriptor storage = state.builder.getStorage(index);
 		if (storage.getType() == storageType && (uint)storage.getAggregate() != 0
-			&& (storage.getKind() == LoweringStorageKind.VALUE || storage.getKind() == LoweringStorageKind.OBJECT)
-			&& storage.getByteSize() == size)
+			&& (storage.getKind() == LoweringStorageKind.VALUE || storage.getKind() == LoweringStorageKind.OBJECT))
 			return state.builder.appendOperand(LoweringOperandKind.SIZEOF_STORAGE, index + 1, 0);
 	}
-	return state.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, size);
+	if (!state.failed)
+		scalarFail(state, INVALID_REFERENCE, (SemanticSignatureId)0);
+	return state.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, 0);
 }
 
-/// Appends the operand for the stride of the elements of [containerType], whose numeric stride is [stride].
-internal LoweringOperandId scalarAppendStrideOperand(ScalarLoweringState* state, SemanticTypeId containerType,
-	ulong stride)
+/// Appends the operand for the stride of the elements of [containerType]: the size of its element.
+internal LoweringOperandId scalarAppendStrideOperand(ScalarLoweringState* state, SemanticTypeId containerType)
 {
-	SemanticTypeDescriptor container = state.types.getType(containerType);
-	SemanticPrimitiveKind stringElement = scalarPrimitiveStringElementType(state.types,
-		containerType);
-	SemanticTypeId element = (container.getKind() == SemanticTypeKind.ARRAY
-		|| container.getKind() == SemanticTypeKind.FIXED_ARRAY
-		|| container.getKind() == SemanticTypeKind.POINTER)
-		? container.relatedType : stringElement != SemanticPrimitiveKind.NONE
-			? state.types.getPrimitive(stringElement) : (SemanticTypeId)0;
+	SemanticTypeId element = scalarStrideElementType(state, containerType);
 	if (element.isNone())
-		return state.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, stride);
-	element = state.types.substituteGenericRepresentationType((SemanticTypeId)0, element, state.target);
-	return scalarAppendSizeOperand(state, scalarUnqualifiedType(state, element), stride);
+	{
+		scalarFail(state, UNSUPPORTED_OPERATION, (SemanticSignatureId)0, detail: LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return state.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, 0);
+	}
+	return scalarAppendSizeOperand(state, element);
 }
 
 internal bool scalarAppendElementStride(ScalarBodyState* state, SemanticTypeId containerType,
@@ -453,8 +527,8 @@ internal bool scalarAppendElementStride(ScalarBodyState* state, SemanticTypeId c
 	ulong stride = scalarElementStride(state.shared, containerType);
 	if (stride != 0)
 	{
-		scalarAppendSizeOperand(state.shared, element, stride);
-		return true;
+		scalarAppendSizeOperand(state.shared, element);
+		return !state.shared.failed;
 	}
 	if (state.shared.types.getType(element).getKind() == SemanticTypeKind.GENERIC_PARAMETER)
 	{
