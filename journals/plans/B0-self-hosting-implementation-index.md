@@ -352,7 +352,7 @@ are settled at startup, never at build.
 |---|---|---|---:|---:|---:|---:|
 | [x] | B9.1 | Install with one script into `bin/` and `lib/std` | 2 | 3 | 6 | 6 |
 | [x] | B9.2 | Settle the command line and its configuration errors | 4 | 4 | 5 | 7 |
-| [ ] | B9.3 | Define module identities and the loading contract | 3 | 8 | 7 | 10 |
+| [x] | B9.3 | Define module identities and the loading contract | 3 | 8 | 7 | 10 |
 | [ ] | B9.4 | Make every build's WIR portable (defect fix, Camp and Waystone) | 9 | 10 | 6 | 10 |
 | [ ] | B9.5 | Reference compiled `.wir` and reuse project outputs at build time | 7 | 9 | 5 | 10 |
 | [ ] | B9.6 | Load several `.wir` modules at startup | 6 | 8 | 5 | 9 |

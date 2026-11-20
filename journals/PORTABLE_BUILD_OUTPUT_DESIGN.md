@@ -34,7 +34,7 @@ and 17.6; the WIR specification sections 14.2, 14.6, 16.6, 45.2, 52.1;
 |---|---|---|
 | **W** pointer width | `getPointerByteSize` and `getPointerByteAlignment`: the width of `nint`, `nuint`, a pointer | The WIR native-integer types (`nativeSigned`, `nativeUnsigned`, `void*`) the emitter already has; widths stay symbolic. Section 4.1. |
 | **L** layout | `getDataLayout` and layout structs: sizes, alignments, offsets, strides of aggregates, carriers, vtables | Real WIR field and element types; Waystone computes the layout. `sizeof`/`alignof`/`offsetof` in source become bound constants (`LOAD.BC`). Section 4.2. |
-| **C** constants | Constant evaluation against one layout | Keep the existing portable residual form; evaluate per layout family only for diagnostics. Section 4.3. |
+| **C** constants | Constant evaluation against one layout | Keep the existing portable residual form; check against every target in the catalog, for diagnostics only. Section 4.3. |
 | **F** facts | `isFactEnabled`, `configurationValues`, `requires`, `configured(...)`, symbol-name selection, project flags | Predicates (the `PREDICATES` section) attached to entities of every kind, blocks and edges for `configured(...)`, `BR.BOUND`. Section 4.4. |
 | **T** type specs | `queryTypeSpec`: is a spec valid, and its representation key | Validity is checked by predicate implication against the requirement context (dev semantics 12); the spec's name is kept in the WIR; Waystone binds it. Section 4.5. |
 | **S** call specs | `queryCallSpec`: validity and `runtimePlanKey` | As **T**. The WIR already carries the call-spec name (`addNativeLibraryImportWithCallSpec`). |
@@ -112,17 +112,27 @@ and emission. A value is *concrete* (the same on every target) or a *residual*
 expression. Operations on residuals produce residuals while the expression fits the
 bound-constant grammar; otherwise the value is runtime-only (Q-02).
 
-Diagnostics may use numbers. They evaluate a residual once for each **layout family**
-of the catalog (the distinct pointer-size and alignment combinations the catalog
-declares: today 2-, 4- and 8-byte pointers) and report a failure of any family, as dev
-semantics 14 requires for overflow. The families come from `camp-target` as a plain list
-of numbers (`DiagnosticLayoutFamily[]`) passed to the constant evaluator for diagnostics
-only. They are never passed to lowering or emission, and no `ResolvedTarget` is passed
-anywhere in analysis. A fold whose result would be written into output is not done
-for a residual.
+Diagnostics may use numbers. They check a residual against every target in the catalog,
+for diagnostics only, and report a failure on any of them, as dev semantics 14 requires
+for overflow. The output never depends on that check. The catalog supplies the data
+layouts the check needs (today 2-, 4- and 8-byte pointers) as a plain list of numbers
+(`DiagnosticLayout[]`), passed to the constant evaluator for diagnostics only. They are
+never passed to lowering or emission, and no `ResolvedTarget` is passed anywhere in
+analysis. A fold whose result would be written into output is not done for a residual.
 
 Positive-extent checks (`fixed byte[N]` with a residual `N`) emit
-`addPositiveConstraint` with the source location; the build also checks every family.
+`addPositiveConstraint` with the source location; the build also checks every target in
+the catalog, for diagnostics only.
+
+**Constants in the interface** (`MODULE_LOADING_CONTRACT.md`, sections 4 and 8). An inline
+constant whose value is the same on every target is folded into the metadata. A constant
+that depends on `sizeof`, an alignment, an offset or a pointer width is carried
+symbolically: its metadata record holds the residual expression in the bound-constant
+grammar (literal, `SIZEOF`, `ALIGNOF`, `OFFSETOF`, add, subtract, multiply, with type and
+field references by declaration identity), and the consumer binds it at startup like any
+other bound constant. A constant that depends on a target fact or a project flag is carried
+as alternatives, each under its predicate (condition kind CONSTANT), as in the WIR. Anything
+outside the grammar is Q-02. No target-dependent value is folded into metadata.
 
 ### 4.4 Facts, `requires`, `configured(...)`, flags
 
@@ -251,7 +261,7 @@ estimate, and S4 is the one most likely to run over.
 | S1 | Waystone: select every condition kind; inactive fields take no space; `BR.BOUND` in the interpreter; facts read from the WIR; bound-constant grammar per Q-02; loader limits stay for B9.6. Waystone tests and `.wirs` fixtures. | 5–7 |
 | S2 | `camp-wir` emission: conditions on every kind, block and edge conditions, `BR.BOUND`, `ALIGNOF`/`OFFSETOF`/arithmetic bound constants, constraints with locations, real field types in place of byte arrays, spec names, `camp.flags` table. | 5–7 |
 | S3 | `camp-lowering`: drop sizes, offsets and plan keys; aggregates from fields; vtables and carriers as typed structs; native-width scalars; conditioned blocks for `configured(...)`; requirement context carried. | 6–8 |
-| S4 | `camp-semantics` and `camp-expansion`: `requirementProves`, alternatives kept, duplicate detection under conditions, spec validity by proof, residual-only constants with per-family diagnostics, layout code removed. | 8–12 |
+| S4 | `camp-semantics` and `camp-expansion`: `requirementProves`, alternatives kept, duplicate detection under conditions, spec validity by proof, residual-only constants with diagnostics checked against every catalog target, layout code removed. | 8–12 |
 | S5 | `camp-service`, `camp-cli`, `camp-metadata`: remove target selection from the build path; `FactValues` for tools; one run path (`run`/`test` load `.wir` and materialize for the host); remove every pass-through `ResolvedTarget`. | 4–6 |
 | S6 | Standard library builds to one portable `.wir`; install script installs it. | 2–3 |
 | S7 | PC-1 to PC-4; rewrite the goldens whose Purpose or Checklist says the build decides (the search found `02-1-17`, `02-1-19`, `02-1-26`, `02-1-28`, `01-1-25`, `05-2-03`, `05-2-08`, `10-2-08`, `13-1-40` and `CHECKLIST.md`; each is read before it is called affected); documents (camp-cli README and the others). | 4–6 |

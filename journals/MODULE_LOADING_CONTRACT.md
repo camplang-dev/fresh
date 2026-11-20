@@ -86,7 +86,8 @@ alternative under its condition, and its metadata. It contains no code from a mo
 references.
 
 - **Roots of lowering.** A library project lowers every `public` and `export`
-  declaration that is not generic, every static initializer, and everything those reach.
+  declaration, generic ones included (as erased bodies, next bullet), every static
+  initializer, and everything those reach.
   An executable lowers `main`, the static initializers and what they reach. Lowering
   stays demand-driven; what changes is the set of roots (B9.5, `camp-lowering`).
 - **Generic declarations are lowered once, erased,** with their capability parameters
@@ -96,8 +97,13 @@ references.
 - **A declaration that is not `public` or `export` is internal to its module.** It is
   never exported, and a body that is only reached from inside the module may be
   inlined or removed there.
-- **Inline constants are folded into the metadata** and read by the consumer from the
-  interface. They are never imports.
+- **Inline constants are read from the interface, and never imported.** A constant whose
+  value is the same on every target is folded into the metadata. A constant whose value
+  depends on `sizeof`, an alignment, an offset, a pointer width, a target fact or a project
+  flag is not a build-time number (owner decision 1): the interface carries it
+  symbolically, in the encoding the B9.4 design note chooses
+  (`PORTABLE_BUILD_OUTPUT_DESIGN.md`, section 4.3), and the consumer gets its value at
+  startup.
 
 ## 5. Imports and exports
 
@@ -182,7 +188,10 @@ owner decision 7 itself and never assumes the image already left declarations ou
 4. **The interface carries layout-only members.** A field that is not visible still
    takes space and moves the offsets of the fields after it. The interface of a visible
    type lists each hidden field with its type and condition and no name, so the consumer
-   can place the visible ones. A consumer cannot name, read or write it (B9.5,
+   can place the visible ones. A hidden field's type may itself be `internal` or
+   file-local; the interface then carries that type's own fields too (again without
+   names), recursively, so the consumer can lay it out, and for a by-value fixed array
+   its element type and length. A consumer cannot name, read or write any of it (B9.5,
    `camp-metadata`, `camp-semantics`; the first step of B9.5 is to check what the
    metadata already carries).
 5. **An `internal` or file-local type in a visible signature is opaque** to the consumer
@@ -218,8 +227,10 @@ owner decision 7 itself and never assumes the image already left declarations ou
    same result. A flag is declared by at most one module and configured by at most
    one, as in dev semantics 12; a second declaration or configuration is
    `DUPLICATE_FACT` at load time and a `BUILD_*` diagnostic at build time. A `.wir`
-   reference has every flag it declares fixed by its own build, and a consumer cannot
-   configure it (dev semantics 12, "artifact-only static inputs"). A source project
+   reference has the *formula* of every flag it declares fixed by its own build, and a
+   consumer cannot configure it (dev semantics 12, "artifact-only static inputs"); the
+   value is still evaluated at startup. Dev semantics 12's "fixed values" describes native
+   artifacts built for one target; for portable WIR the formula is what is fixed. A source project
    reference can have a flag configured by its consumer; that configuration is part of
    its build fingerprint (section 9).
 
@@ -230,13 +241,19 @@ depend on:
 
 - the module name and the format version of its metadata;
 - every `public` and `export` declaration: kind, link name, signature, type
-  parameters and their capabilities, constants' folded values, attributes that change
-  meaning, availability, conditions, documentation text;
-- the layout-only members of visible types (section 6, rule 4);
-- the declared flags with their fixed values.
+  parameters and their capabilities, constants' values, or their symbolic form when they
+  depend on the target (section 4), attributes that change meaning, availability,
+  conditions;
+- the layout-only members of visible types, hidden types' own fields included (section 6,
+  rule 4);
+- the declared flags with their recorded formulas.
 
-It leaves out bodies, internal declarations, source locations and anything not part of
-what a consumer reads. Reformatting a body does not change it. It is stored in the
+It leaves out documentation text, bodies, internal declarations, source locations and
+anything not part of what a consumer reads. Documentation is left out because the
+fingerprint is checked at load time (5.3): a provider rebuilt with only a documentation
+change must not make every compiled consumer fail with `INTERFACE_MISMATCH`. A consumer
+that is a project reference still rebuilds on a documentation change through the build
+fingerprint (section 9), which is enough for the language server. Reformatting a body does not change it. It is stored in the
 module's metadata and copied into each consumer's imports (5.3).
 
 ## 9. The build fingerprint
