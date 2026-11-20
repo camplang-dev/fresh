@@ -118,7 +118,17 @@ struct CampWirPrimitiveTypes
 	Wstn::WirTypeId nativeSignedPointer;
 	Wstn::WirTypeId nativeUnsignedPointer;
 	Wstn::WirTypeId voidPointerPointer;
+	/// The bound-width integer type of each bound key, one-based key minus one; the first [boundTypeCount]
+	/// are set. A fragment with more bound-width integers than the capacity fails to emit.
+	fixed Wstn::WirTypeId[CAMP_WIR_MAX_BOUND_INTEGERS] boundTypes;
+	uint boundTypeCount;
 }
+
+const uint CAMP_WIR_MAX_BOUND_INTEGERS = 64;
+
+/// Returns the number of bound-width integers the fragment lists; their keys run from one.
+uint campWirBoundKeyCount(LoweringFragment* fragment) => fragment.getBoundArmCount() == 0 ? 0
+	: fragment.getBoundArm(fragment.getBoundArmCount() - 1).getBoundKey();
 
 /// Emits one verified target-agnostic WIR image from a completed lowering fragment.
 /// @remarks Failure returns no observable module. The caller retains
@@ -254,6 +264,10 @@ internal CampWirLoweringResult emitCampWirWithLimits(
 		primitiveTypes.nativeUnsignedPointer = emitter.addPointerType(primitiveTypes.nativeUnsigned);
 		primitiveTypes.voidPointerPointer = emitter.addPointerType(primitiveTypes.voidPointer);
 	}
+	// A bound-width integer is a head over arms the binder chooses from, added before any type names it.
+	if (campWirBoundKeyCount(fragment) > CAMP_WIR_MAX_BOUND_INTEGERS
+		|| !campWirAddBoundTypes(fragment, emitter, flags, &primitiveTypes))
+		return campWirFailure(EMISSION_FAILED, 0, default, default);
 	Wstn::WirTypeId[] functionReturnTypes = new Wstn::WirTypeId[fragment.getBodyCount()] finally delete;
 	Wstn::WirTypeId[] aggregateTypes = new Wstn::WirTypeId[fragment.getAggregateCount()] finally delete;
 	Wstn::WirTypeId[] storageTypes = new Wstn::WirTypeId[fragment.getStorageCount()] finally delete;
@@ -897,7 +911,8 @@ uint campWirScalarKey(LoweringScalarType scalar)
 	uint kind = (uint)scalar.getKind();
 	if (scalar.getKind() == LoweringScalarKind.POINTER)
 		return kind;
-	return kind * 4096 + (scalar.getNativeWidth() ? 2048 : 0) + scalar.getBitWidth();
+	return kind * 4096 + (scalar.getNativeWidth() ? 2048 : 0) + scalar.getBitWidth()
+		+ scalar.getBoundKey() * 65536;
 }
 
 /// Reports whether an element store copies an inline aggregate rather than a scalar.
@@ -2819,6 +2834,9 @@ Wstn::WirTypeId campWirSizeOperandType(
 			return (Wstn::WirTypeId)0;
 		return storageTypes[size.getValue() - 1];
 	}
+	if (size.getKind() == LoweringOperandKind.BOUND_SIZEOF && size.getImmediate() > 16)
+		return size.getImmediate() - 16 <= primitiveTypes.boundTypeCount
+			? primitiveTypes.boundTypes[size.getImmediate() - 17] : (Wstn::WirTypeId)0;
 	if (size.getKind() == LoweringOperandKind.BOUND_SIZEOF)
 		return size.getImmediate() == 1 ? primitiveTypes.nativeSigned
 			: size.getImmediate() == 2 ? primitiveTypes.nativeUnsigned
@@ -2862,7 +2880,7 @@ bool campWirEmitConstant(
 		{
 			poolFull = constant.getKind() == LoweringOperandKind.SIZEOF_STORAGE
 				? constant.getValue() != 0 && constant.getValue() <= storageTypes.length
-				: constant.getImmediate() >= 1 && constant.getImmediate() <= 3;
+				: (constant.getImmediate() >= 1 && constant.getImmediate() <= 3) || constant.getImmediate() > 16;
 			return false;
 		}
 		output = Wstn::makeWirABx(LOAD_BC, result, (ushort)size.raw());
@@ -3056,9 +3074,12 @@ bool campWirEmitConversion(
 		else
 			output = Wstn::makeWirABC(ITOF_S, result, source, 0);
 	}
-	else if (campWirIntegerWidthOrder(from, to) < 0)
+	else if (campWirIntegerWidthOrder(fragment, from, to) == 2)
+		// The order of the two widths depends on the arm the binder selects, so no one operation converts.
+		return false;
+	else if (campWirIntegerWidthOrder(fragment, from, to) < 0)
 		output = Wstn::makeWirABC(TRUNC, result, source, 0);
-	else if (campWirIntegerWidthOrder(from, to) > 0)
+	else if (campWirIntegerWidthOrder(fragment, from, to) > 0)
 	{
 		if (from.getKind() == LoweringScalarKind.UNSIGNED_INTEGER
 			|| from.getKind() == LoweringScalarKind.BOOL)
@@ -3071,26 +3092,75 @@ bool campWirEmitConversion(
 	return true;
 }
 
-/// Returns 1 when converting the integer [from] to [to] widens it, -1 when it narrows it and 0 when
-/// the widths are the same.
-/// @remarks A native-width integer has no number of bits until the image is bound, so it is ordered
-/// against a fixed width by what every target allows: a native word holds at least 16 bits and is
-/// never wider than 64. A fixed type of at most 32 bits widens into one and 64 bits narrows into it;
-/// a native word widens into 64 bits and narrows into anything smaller.
-int campWirIntegerWidthOrder(LoweringScalarType from, LoweringScalarType to)
+/// Lists the widths the integer [scalar] can have once the image is bound into [widths]: a fixed width is
+/// its bits, a native word is zero, and a bound-width integer has one entry per arm. Returns the count.
+uint campWirIntegerWidths(LoweringFragment* fragment, LoweringScalarType scalar, uint[] widths)
 {
-	if (from.getNativeWidth() && to.getNativeWidth())
-		return 0;
-	if (to.getNativeWidth())
-		return from.getBitWidth() <= 32 ? 1 : -1;
-	if (from.getNativeWidth())
-		return to.getBitWidth() >= 64 ? 1 : -1;
-	return to.getBitWidth() < from.getBitWidth() ? -1 : to.getBitWidth() > from.getBitWidth() ? 1 : 0;
+	if (scalar.getBoundKey() == 0)
+	{
+		widths[0] = scalar.getNativeWidth() ? 0 : scalar.getBitWidth();
+		return 1;
+	}
+	uint count = 0;
+	for (uint index = 0; index < fragment.getBoundArmCount() && count < widths.length; index++)
+	{
+		LoweringBoundArmDescriptor arm = fragment.getBoundArm(index);
+		if (arm.getBoundKey() == scalar.getBoundKey())
+			widths[count++] = arm.getScalar().getNativeWidth() ? 0 : arm.getScalar().getBitWidth();
+	}
+	return count;
 }
+
+/// Returns 1 when converting an integer of [from] bits to one of [to] bits widens it, -1 when it narrows it
+/// and 0 when the widths are the same; zero bits stands for a native word.
+/// @remarks A native word has no number of bits until the image is bound, so it is ordered against a fixed
+/// width by what every target allows: it holds 32 to 64 bits, so a fixed type of at most 32 bits widens into
+/// one and 64 bits narrows into it, and a native word widens into 64 bits and narrows into anything smaller.
+/// Two native words are the same width.
+int campWirWidthPairOrder(uint from, uint to)
+{
+	if (from == 0 && to == 0)
+		return 0;
+	if (to == 0)
+		return from <= 32 ? 1 : -1;
+	if (from == 0)
+		return to >= 64 ? 1 : -1;
+	return to < from ? -1 : to > from ? 1 : 0;
+}
+
+/// Returns 1 when converting the integer [from] to [to] widens it, -1 when it narrows it, 0 when the widths
+/// are the same, and 2 when which of them holds depends on the target.
+/// @remarks A bound-width integer has the width of whichever arm the binder selects, so the conversion
+/// widens when it widens or keeps the width for every arm of either side, narrows when it narrows or keeps
+/// it for every arm, and is otherwise the target's to decide: no single extension or truncation is right.
+int campWirIntegerWidthOrder(LoweringFragment* fragment, LoweringScalarType from, LoweringScalarType to)
+{
+	fixed uint[CAMP_WIR_MAX_BOUND_ARMS] fromWidths = default;
+	fixed uint[CAMP_WIR_MAX_BOUND_ARMS] toWidths = default;
+	uint fromCount = campWirIntegerWidths(fragment, from, fromWidths[..]);
+	uint toCount = campWirIntegerWidths(fragment, to, toWidths[..]);
+	bool widens = false;
+	bool narrows = false;
+	for (uint first = 0; first < fromCount; first++)
+		for (uint second = 0; second < toCount; second++)
+		{
+			int order = campWirWidthPairOrder(fromWidths[first], toWidths[second]);
+			if (order > 0)
+				widens = true;
+			else if (order < 0)
+				narrows = true;
+		}
+	if (widens && narrows)
+		return 2;
+	return narrows ? -1 : widens ? 1 : 0;
+}
+
+const uint CAMP_WIR_MAX_BOUND_ARMS = 16;
 
 bool campWirScalarsEqual(LoweringScalarType left, LoweringScalarType right) =>
 	left.getKind() == right.getKind() && left.getBitWidth() == right.getBitWidth()
 	&& left.getNativeWidth() == right.getNativeWidth()
+	&& left.getBoundKey() == right.getBoundKey()
 	&& left.getTargetRepresentationKey() == right.getTargetRepresentationKey();
 
 bool campWirEmitScalarOperation(
@@ -4151,10 +4221,77 @@ CampWirPrimitiveTypes campWirAddPrimitiveTypes(Wstn::WirEmitter* emitter)
 		.nativeSignedPointer = (Wstn::WirTypeId)0,
 		.nativeUnsignedPointer = (Wstn::WirTypeId)0,
 		.voidPointerPointer = (Wstn::WirTypeId)0,
+		.boundTypes = default,
+		.boundTypeCount = 0,
 	};
 	result.voidPointer = emitter.addPointerType(result.voidType);
 	result.nativeDataPointer = emitter.addPointerType(result.unsigned8);
 	return result;
+}
+
+/// Maps a fixed-width or native-width integer scalar to the Waystone primitive a bound arm names.
+Wstn::WirPrimitiveType campWirBoundArmPrimitive(LoweringScalarType scalar)
+{
+	bool isSigned = scalar.getKind() == LoweringScalarKind.SIGNED_INTEGER;
+	if (scalar.getNativeWidth())
+		return isSigned ? Wstn::WirPrimitiveType.NINT : Wstn::WirPrimitiveType.NUINT;
+	if (scalar.getBitWidth() == 8)
+		return isSigned ? Wstn::WirPrimitiveType.C_CHAR : Wstn::WirPrimitiveType.UCHAR;
+	if (scalar.getBitWidth() == 16)
+		return isSigned ? Wstn::WirPrimitiveType.C_SHORT : Wstn::WirPrimitiveType.USHORT;
+	if (scalar.getBitWidth() == 32)
+		return isSigned ? Wstn::WirPrimitiveType.C_INT : Wstn::WirPrimitiveType.UINT;
+	return isSigned ? Wstn::WirPrimitiveType.C_LLONG : Wstn::WirPrimitiveType.ULLONG;
+}
+
+/// Adds the Waystone type of each bound-width integer the fragment lists to [primitiveTypes] (key minus one), with
+/// the arms added last to first and each arm but the last conditioned on its requirement.
+bool campWirAddBoundTypes(
+	LoweringFragment* fragment,
+	Wstn::WirEmitter* emitter,
+	CampWirFlagTable* flags,
+	CampWirPrimitiveTypes* primitiveTypes)
+{
+	primitiveTypes.boundTypeCount = campWirBoundKeyCount(fragment);
+	uint armCount = fragment.getBoundArmCount();
+	uint end = armCount;
+	while (end != 0)
+	{
+		uint key = fragment.getBoundArm(end - 1).getBoundKey();
+		uint start = end - 1;
+		while (start != 0 && fragment.getBoundArm(start - 1).getBoundKey() == key)
+			start--;
+		Wstn::WirTypeId next = (Wstn::WirTypeId)0;
+		for (uint arm = end; arm > start; arm--)
+		{
+			LoweringBoundArmDescriptor record = fragment.getBoundArm(arm - 1);
+			Wstn::WirTypeId armType = emitter.addBoundArmType(campWirBoundArmPrimitive(record.getScalar()), next);
+			if (armType.isNone())
+				return false;
+			if (record.getRequirementLength() != 0)
+			{
+				const byte[] data = fragment.getInitialData();
+				fixed char[512] text = default;
+				if (record.getRequirementLength() > text.length)
+					return false;
+				for (uint index = 0; index < record.getRequirementLength(); index++)
+					text[index] = (char)data[record.getRequirementStart() + index];
+				Wstn::WirPredicateId predicate = default;
+				if (!campWirBuildRequirementPredicate(flags, emitter, text[..record.getRequirementLength()],
+						out predicate)
+					|| (!predicate.isImplicitTrue()
+						&& !emitter.addCondition(Wstn::WirConditionEntityKind.TYPE, 0, armType.raw(), predicate)))
+					return false;
+			}
+			next = armType;
+		}
+		Wstn::WirTypeId head = emitter.addBoundIntType(next);
+		if (head.isNone() || key == 0 || key > primitiveTypes.boundTypeCount)
+			return false;
+		primitiveTypes.boundTypes[key - 1] = head;
+		end = start;
+	}
+	return true;
 }
 
 bool campWirPrimitiveTypesValid(CampWirPrimitiveTypes types) =>
@@ -4180,6 +4317,9 @@ Wstn::WirTypeId campWirResolveScalarType(LoweringScalarType scalar,
 	if (scalar.getKind() == LoweringScalarKind.FLOATING_POINT && !scalar.getNativeWidth())
 		return scalar.getBitWidth() == 32 ? types.float32
 			: scalar.getBitWidth() == 64 ? types.float64 : (Wstn::WirTypeId)0;
+	if (scalar.getBoundKey() != 0)
+		return scalar.getBoundKey() <= types.boundTypeCount
+			? types.boundTypes[scalar.getBoundKey() - 1] : (Wstn::WirTypeId)0;
 	if (scalar.getKind() == LoweringScalarKind.SIGNED_INTEGER)
 	{
 		if (scalar.getNativeWidth()) return types.nativeSigned;
