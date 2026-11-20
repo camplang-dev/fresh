@@ -1,0 +1,286 @@
+# Portable build output — B9.4 design note
+
+Status: proposed, not accepted. Written for stage B9.4 of the B9 plan
+(`journals/plans/B9-day-to-day-beta.md`) at beta `ee63de67`. No lowering,
+emission, analysis, binder, materializer or interpreter change is made for B9.4
+until a steering file accepts this note. Owner decision 1 and rule 1 apply: every
+`.wir` is portable; no build-path command selects or resolves a target.
+
+This note names every place the compiler asks a target a question and the Waystone
+mechanism that replaces it, lists the places that seem to need an answer at build
+time (each is a queue entry; only the owner grants an exception), separates
+diagnostics from output, fixes the encoding of project-flag formulas and PC-1's
+allow-list, and costs the stage.
+
+Documents checked: dev semantics 12 ("Type Specs And Call Specs", "Requirement-Aware
+Native Emission") and 14 ("Named Constants"); plan 2 section 8; plan 3 sections 10.4
+and 17.6; the WIR specification sections 14.2, 14.6, 16.6, 45.2, 52.1;
+`docs/wir/conditions-v1.md`; `journals/MODULE_LOADING_CONTRACT.md`; the audit
+`handoffs/B9-B10-planning/waystone-usage-audit.md`.
+
+## 1. What the compiler does today
+
+- `compilationSelectTarget` (`camp-service/src/camp_service_compilation.camp`) resolves
+  one target before analysis. `ResolvedTarget` appears 329 times in 57 source files and
+  19 test files, almost all as a parameter passed down.
+- 90 lines ask the target a question (listed in section 3). They fall into seven kinds.
+- Layouts, strides, offsets, pointer widths, `configured(...)` results, `requires`
+  availability and the numeric keys of type specs and call specs are settled for that
+  target, and the other alternatives never reach the WIR.
+
+## 2. The seven kinds of question and their replacements
+
+| Kind | Asks | Replacement |
+|---|---|---|
+| **W** pointer width | `getPointerByteSize` and `getPointerByteAlignment`: the width of `nint`, `nuint`, a pointer | The WIR native-integer types (`nativeSigned`, `nativeUnsigned`, `void*`) the emitter already has; widths stay symbolic. Section 4.1. |
+| **L** layout | `getDataLayout` and layout structs: sizes, alignments, offsets, strides of aggregates, carriers, vtables | Real WIR field and element types; Waystone computes the layout. `sizeof`/`alignof`/`offsetof` in source become bound constants (`LOAD.BC`). Section 4.2. |
+| **C** constants | Constant evaluation against one layout | Keep the existing portable residual form; evaluate per layout family only for diagnostics. Section 4.3. |
+| **F** facts | `isFactEnabled`, `configurationValues`, `requires`, `configured(...)`, symbol-name selection, project flags | Predicates (the `PREDICATES` section) attached to entities of every kind, blocks and edges for `configured(...)`, `BR.BOUND`. Section 4.4. |
+| **T** type specs | `queryTypeSpec`: is a spec valid, and its representation key | Validity is checked by predicate implication against the requirement context (dev semantics 12); the spec's name is kept in the WIR; Waystone binds it. Section 4.5. |
+| **S** call specs | `queryCallSpec`: validity and `runtimePlanKey` | As **T**. The WIR already carries the call-spec name (`addNativeLibraryImportWithCallSpec`). |
+| **V** conversions | `queryConversion` between typed pointers; representation-preserving moves | Section 4.5 and queue entry Q-03. |
+| **P** plumbing | Selecting, resolving, carrying and recording a target | Deleted from the build path. The host target is used only by `run`/`test` after the WIR exists, and only to hand it to Waystone. Section 5. |
+
+## 3. Every site, by file
+
+`beta/tmp/BETA-024/b94/sites.txt` has the 90 lines. Line numbers are at `ee63de67`.
+"Q" means the site seems to need a build-time answer (section 6).
+
+| File | Lines | Kind | Replaced by |
+|---|---|---|---|
+| `camp-semantics/camp_type_layout.camp` | 12, 43 (`getDataLayout`); 145, 152, 158, 165, 301 (pointer size) | L, W | The numeric layout (`getSemanticTypeLayout`, `getSemanticFieldLayout`) is deleted from the build path. What analysis still needs is *sizedness* (void, interface and generic parameter are unsized; recursion), which needs no number. A diagnostic that needs a number uses section 4.3. |
+| `camp-semantics/camp_type_system.camp` | 2375–2377 (`semanticCarrierWidth`) | W | A carrier's width is symbolic: "native width"; diagnostics use section 4.3. |
+| | 17, 166, 170, 183, 193, 195, 207, 208, 214 (`configurationValues` table, `requirementEnabled`); 2615 (`isFactEnabled` in the requirement parser) | F | The table holds no values: it holds the declared flag formulas. `requirementEnabled` becomes `requirementProves(context, requirement)`, section 4.4. |
+| | 431, 516, 684 (`queryTypeSpec`); 523 (`queryCallSpec`) | T, S | Section 4.5. |
+| `camp-semantics/camp_spec_bind.camp` | 106, 107, 525, 526 | T, S | Section 4.5. |
+| `camp-semantics/camp_signature_bind.camp` | 723 | S | Section 4.5. |
+| `camp-semantics/camp_conversion.camp` | 730 (`queryConversion`) | V | Q-03. |
+| `camp-semantics/camp_executable_bind.camp` | 34, 146, 160, 220 (`configurationValues`) | F | `requirementProves` against the path condition. Section 4.4. |
+| `camp-semantics/camp_executable_values.camp` | 1098 (selected `configured(...)` arm) | F | Both arms kept, each under its predicate. Section 4.4. |
+| `camp-expansion/camp_expansion_iterators.camp` | 515, 534 | F | As above; the symbol index answers "available under this context", not "enabled". |
+| `camp-lowering/camp_scalar_layout.camp` | 27–29 (aggregate size, alignment); 277–280, 313–316, 398–400 (`nint`/`nuint` bits); 291 (`queryTypeSpec` for a scalar's representation key) | L, W, T | Aggregates are emitted from their fields; native-width scalars stay native-width; the representation key becomes the spec's name. Sections 4.1, 4.2, 4.5. |
+| `camp-lowering/camp_scalar_fold.camp` | 42–45 (fold width of `nint`) | W, C | A native-width operation is not folded; section 4.3. |
+| `camp-lowering/camp_scalar_arrays.camp` | 206 (`nuint` index width) | W | Native-width index type. |
+| `camp-lowering/camp_scalar_fields.camp` | 60 (slot offset = `(slot + 1) * pointer size`) | L | Field access by slot identity; where a byte offset is unavoidable, `OFFSETOF` of the field. |
+| `camp-lowering/camp_scalar_virtual.camp` | 240, 244, 377, 479 (vtable bytes = pointer size × slots) | L | A vtable is an array of `void*` of `slots` elements: a type, not a byte count. |
+| `camp-lowering/camp_scalar_interfaces.camp` | 12–16 (`scalarInterfaceMemberSelected`); 162–163, 463 (fat pointer size, slot offsets) | F, L | Slots under `requires` become conditioned fields of the interface table (condition kind FIELD); fat pointers are structs of `void*` fields. |
+| `camp-lowering/camp_scalar_callables.camp` | 25–27 (delegate/once size); 737 (call-spec plan key) | L, S | Delegate and callable carriers are structs of pointer-typed fields; the plan key becomes the call-spec name. |
+| `camp-lowering/camp_scalar_erased.camp` | 21, 148, 149 | L, W | Erased storage as pointer-typed fields; no numeric size. |
+| `camp-lowering/camp_scalar_lambdas.camp` | 60, 156 | L | As callables. |
+| `camp-lowering/camp_scalar_arguments.camp` | 1500 (`@symbol` selection by configuration) | F | Native-symbol alternatives, each with a condition (kind NATIVE_SYMBOL). |
+| `camp-lowering/camp_scalar_lowering.camp` | 20, 205, 227, 281, 302, 617 (`configurationValues` carried through lowering); 894 (`HAS_INT64`) | F | The values are removed; lowering carries the context predicate. 894 is Q-04. |
+| `camp-wir/camp_wir_execution.camp` | 17 (fact values for the host) | P | Moves into `wstn-runtime`: Waystone evaluates the WIR's predicates against the host target it is given. |
+| `camp-metadata/camp_metadata_condition.camp` | 102 (`target.isFactEnabled`) | F | The evaluator takes an explicit fact-value input (a view for tools), never a target. Section 5. |
+| `camp-service/camp_service_compilation.camp` | 2173 (availability values from the target); 2757, 2765, 2789 (carried values) | F, P | Availability values are removed; section 5. |
+| `camp-service/camp_service.camp` | 586 | F, P | Section 5. |
+| `camp-service/camp_conditional_service.camp` | 44 | F, P | Section 5. |
+| `camp-cli/camp_cli_compile.camp` | 483 | F, P | Section 5. |
+| `camp-cli/camp_cli_build.camp` | 1024 | F, P | Section 5. |
+| `camp-cli/camp_cli_artifact.camp` | 86 | F, P | Section 5. |
+
+The 329 pass-through occurrences of `ResolvedTarget` need no mapping of their own: each
+disappears when the logic beneath it goes (section 7, order of work). A pass-through
+parameter that survives is a PC-1 failure.
+
+## 4. Mechanisms
+
+### 4.1 Pointer width
+
+`nint`, `nuint`, pointers and native-width index values are WIR native-width types.
+Lowering's scalar type gains a "native width" kind in place of a bit count; a bit count
+appears only for fixed-width types. Nothing in analysis, expansion, lowering, emission or
+metadata knows 16, 32 or 64.
+
+### 4.2 Layout
+
+- Every aggregate is emitted from its fields' real types. A by-value struct or
+  fixed-array field is a field of that struct or array type, not a byte array and not a
+  trailing padding field (`camp_wir_emit.camp`, about lines 3305–3335 today).
+- A lowering aggregate no longer has a byte size, a byte alignment or field offsets
+  (`LoweringAggregate` and its validation, `camp_lowering_validate.camp`).
+- `sizeof(T)`, `alignof(T)` and `offsetof(T, f)` become `SIZEOF`/`ALIGNOF`/`OFFSETOF`
+  bound constants. Array element strides are not numbers: indexing names the element
+  type; where an instruction wants a byte stride it is `SIZEOF(element)`.
+- Fields under a false `requires` take no space (Waystone work, section 4.6).
+- `sizeof` passed as a capability argument to a constructor is a `LOAD.BC` at run time.
+
+### 4.3 Constants and diagnostics
+
+Constant evaluation already keeps a portable residual form for target-dependent values
+(`camp_constant_types.camp`). B9.4 makes the residual the only form handed to lowering
+and emission. A value is *concrete* (the same on every target) or a *residual*
+expression. Operations on residuals produce residuals while the expression fits the
+bound-constant grammar; otherwise the value is runtime-only (Q-02).
+
+Diagnostics may use numbers. They evaluate a residual once for each **layout family**
+of the catalog (the distinct pointer-size and alignment combinations the catalog
+declares: today 2-, 4- and 8-byte pointers) and report a failure of any family, as dev
+semantics 14 requires for overflow. The families come from `camp-target` as a plain list
+of numbers (`DiagnosticLayoutFamily[]`) passed to the constant evaluator for diagnostics
+only. They are never passed to lowering or emission, and no `ResolvedTarget` is passed
+anywhere in analysis. A fold whose result would be written into output is not done
+for a residual.
+
+Positive-extent checks (`fixed byte[N]` with a residual `N`) emit
+`addPositiveConstraint` with the source location; the build also checks every family.
+
+### 4.4 Facts, `requires`, `configured(...)`, flags
+
+- **Context, not values.** Analysis and lowering carry a *requirement context*: a
+  predicate that is the conjunction of the enclosing declarations' `requires` and the
+  enclosing `configured(...)` arms. Nothing evaluates a fact.
+- **`requirementProves(context, requirement)`** replaces `requirementEnabled`. Dev
+  semantics 12 says analysis checks "whether the current requirement context proves
+  availability"; this is that check, by implication over the atoms the two predicates
+  mention (a truth table up to 16 atoms; beyond that a diagnostic asks the author to
+  simplify). A use of an entity whose availability the context does not prove is the
+  existing "unavailable" diagnostic, now meaning *unavailable on some catalog target*.
+- **Alternatives are kept.** Every declaration under `requires` is analyzed and lowered
+  once and emitted with a condition: type and field (kind 1, 2), constant, data,
+  global, initializer, function, native symbol, import, export. Two declarations that
+  differ only in mutually exclusive `requires` are legal (dev semantics 12); duplicate
+  detection compares them under the conjunction of their contexts and reports a
+  duplicate only when the conjunction is satisfiable.
+- **`configured(...)`.** Both arms are lowered, each into blocks that carry the arm's
+  predicate (block and edge conditions); the branch is a `BR.BOUND` naming it. The reason
+  for conditioned blocks, not `BR.BOUND` alone: an arm may name an entity that exists only
+  under the predicate, and the reference rule (`conditions-v1.md`) requires the
+  referencing block's predicate to imply the entity's. An inactive arm then contributes
+  no binding, layout, import or reachability obligation, so it need not verify on a
+  target where it is inactive.
+- **Project flags (`--declare`, `--configure`).** A flag is a *formula over target
+  atoms and other flags*. The producer substitutes each flag's formula (or its default
+  constant) into every predicate that mentions it, so the `PREDICATES` section holds
+  target atoms only and no format change is needed. The module also records each flag in
+  a `camp.flags` metadata table: name, default, formula text, the declaring and
+  configuring module. The loader checks duplicates from that table. This replaces
+  contract section 7 item 7's "the loader evaluates the formulas": the loader evaluates
+  predicates against the host; the flag formulas are already inside them. The
+  contract's `DUPLICATE_FACT` check stays, reading the table.
+- **Dependency facts inside the WIR.** The WIR already names the facts its predicates
+  use (the in-process path reads them with `getConditionFact`); S1 makes the call
+  dependencies and conditions Waystone needs derivable from the WIR sections themselves,
+  closing Waystone open item row 1. The host gives values for exactly those names. Camp no
+  longer builds a call-dependency graph beside the WIR for the in-process path. Whether
+  the fact list needs a new section or the existing ones suffice is settled in S1 and
+  reported in the stage's Outcome.
+
+### 4.5 Type specs, call specs, conversions
+
+- **Validity** of a type spec or call spec is `requirementProves(context, spec
+  availability)` against the catalog's declared specs, including other targets (dev
+  semantics 12). No target is selected. Unknown versus known-but-unavailable stay
+  separate diagnostics.
+- **Carrying.** The spec's *name* is kept in the WIR: call specs already are
+  (`WIR_IMPORT_FLAG_CALLSPEC`); type specs travel as a pointer or integer facet that names the
+  spec (WIR specification section 11, extension facets). The numeric
+  `representationKey` and `runtimePlanKey` are not carried; the lowering fields
+  `targetRepresentationKey` and `targetPlanKey` (`camp_lowering_types.camp`) are replaced by
+  the name. Waystone resolves the name when it materializes.
+- **Conversions** between values with different type specs are the one place the
+  classification itself comes from target rules. Q-03.
+
+### 4.6 Waystone work this needs (second half of the stage)
+
+1. The binder and materializer select every condition kind Camp emits: type, field,
+   constant, data, global, initializer, function, block, edge, import, export, native
+   symbol, constraint (today only imports and functions).
+2. Inactive fields take no space; the layout the binder computes uses active fields.
+3. `BR.BOUND` in the interpreter (the verifier already range-checks the opcode).
+4. The facts a WIR needs are read from the WIR (open item row 1).
+5. Bound-constant grammar per the answer to Q-02.
+6. `run` and `test` load `.wir` and materialize it for the host the same way whether it
+   came from this build or from disk (stage work item 4).
+
+## 5. Plumbing, the host target, and PC-1's allow-list
+
+**Removed from the build path:** `compilationSelectTarget`, the selected target in
+`Compilation`, `targetValues` building in `camp-cli` (`camp_cli_compile.camp:483`,
+`camp_cli_build.camp:1024`, `camp_cli_artifact.camp:86`), `camp-service`
+(`camp_service.camp:586`, `camp_conditional_service.camp:44`,
+`camp_service_compilation.camp:2173`), the analysis cache's target key, `--target` on
+build-path commands (already rejected at B9.2).
+
+**Kept, outside the build path:**
+
+- `run` and `test`: after the WIR exists, the CLI resolves the host target and gives it,
+  with the WIR bytes, to `wstn-runtime`. Camp code does not read a fact from it.
+- `waystone materialize --target` is Waystone's and unchanged.
+- Tools that display which alternatives are active (a language server greying inactive
+  code) pass an explicit `FactValues` input to `camp-metadata`; they do not pass a target.
+
+**PC-1 allow-list** (the only modules that may mention `ResolvedTarget`,
+`TargetDataLayout`, `getDataLayout`, `isFactEnabled` or `getPointerByteSize`):
+
+| Module | Why |
+|---|---|
+| `camp-target`, `camp-target-waystone` | The catalog and its adapter. |
+| `camp-cli`, in the `run`, `test` and `materialize` paths only | Resolves the host and hands it to Waystone. |
+| `camp-wir` execution (`camp_wir_execution.camp`) | Hands the host to `wstn-runtime`; reads no fact. |
+
+PC-1 scans `camp-syntax`, `camp-symbols`, `camp-expansion`, `camp-semantics`,
+`camp-lowering`, `camp-wir` (emission), `camp-metadata`, `camp-service` and `camp-build`
+for those names and for `getFirstField`-style byte offsets; any hit outside the list
+fails. `camp-cli`'s build, analyze, metadata and `build`-path files are scanned and may
+not contain a hit. Reviewing a new allow-list entry is the owner's.
+
+## 6. Sites that seem to need an answer at build time
+
+No site needs a *chosen target*. Three need an answer the WIR cannot yet express or the
+build cannot yet reach without one. Each is a queue entry.
+
+1. **Q-02, constant arithmetic.** The WIR bound-constant grammar is literal, `SIZEOF`,
+   `ALIGNOF`, `OFFSETOF`, add, subtract, multiply. Source constants can divide, shift,
+   mask, compare and convert. In a function body that is fine (`LOAD.BC` then ordinary
+   instructions). In an array extent, a static initializer, an enum value or a `case`
+   label there is nowhere to run code.
+2. **Q-03, type-spec conversions.** The classification of a conversion between two type
+   specs, and the representation-preserving move that follows, come from target rules.
+3. **Q-04, capability-gated operations.** `camp_scalar_lowering.camp:894` rejects a
+   64-bit operation when the selected target lacks `HAS_INT64`.
+
+## 7. Order of work and cost
+
+Each sub-step is committed with its tests; none carries `Beta-Stage: B9.4` until the
+last. The tree builds and the module tests of the touched modules pass at each commit.
+Estimates are focused working hours for one agent and include module tests; they are an
+estimate, and S4 is the one most likely to run over.
+
+| Step | Work | Hours |
+|---|---|---|
+| S1 | Waystone: select every condition kind; inactive fields take no space; `BR.BOUND` in the interpreter; facts read from the WIR; bound-constant grammar per Q-02; loader limits stay for B9.6. Waystone tests and `.wirs` fixtures. | 5–7 |
+| S2 | `camp-wir` emission: conditions on every kind, block and edge conditions, `BR.BOUND`, `ALIGNOF`/`OFFSETOF`/arithmetic bound constants, constraints with locations, real field types in place of byte arrays, spec names, `camp.flags` table. | 5–7 |
+| S3 | `camp-lowering`: drop sizes, offsets and plan keys; aggregates from fields; vtables and carriers as typed structs; native-width scalars; conditioned blocks for `configured(...)`; requirement context carried. | 6–8 |
+| S4 | `camp-semantics` and `camp-expansion`: `requirementProves`, alternatives kept, duplicate detection under conditions, spec validity by proof, residual-only constants with per-family diagnostics, layout code removed. | 8–12 |
+| S5 | `camp-service`, `camp-cli`, `camp-metadata`: remove target selection from the build path; `FactValues` for tools; one run path (`run`/`test` load `.wir` and materialize for the host); remove every pass-through `ResolvedTarget`. | 4–6 |
+| S6 | Standard library builds to one portable `.wir`; install script installs it. | 2–3 |
+| S7 | PC-1 to PC-4; rewrite the goldens whose Purpose or Checklist says the build decides (the search found `02-1-17`, `02-1-19`, `02-1-26`, `02-1-28`, `01-1-25`, `05-2-03`, `05-2-08`, `10-2-08`, `13-1-40` and `CHECKLIST.md`; each is read before it is called affected); documents (camp-cli README and the others). | 4–6 |
+| S8 | `tools/compare-outputs.sh` summarized by cause; module tests of every touched module; one full macOS golden suite; library suite through the portable `.wir`. | 3–5 |
+
+Total about 37–54 hours. The order puts Waystone first because Camp's emission needs
+the selection to be testable end to end, and analysis last among the compiler modules
+because the lowering and emission changes can be tested earlier with the old analysis
+feeding them symbolic layouts.
+
+## 8. Risks
+
+1. **Analysis under conditions (S4)** is new behavior, not a refactor: `requirementProves`,
+   duplicate detection, overload resolution over alternatives that exist only on some
+   targets. A defect here shows as a wrong diagnostic, not a crash. Mitigation: golden
+   groups 02 (availability), 01 (structure) and 13 (generics) run after each S4 commit.
+2. **Output differs nearly everywhere.** `compare-outputs` will differ for almost every
+   input; the summary groups differences by cause (byte arrays to real types, conditions
+   on new kinds, spec names).
+3. **Verification of the inactive arm.** An arm that names a type present only on some
+   targets must verify without that type; this depends on S1's reference rule
+   implementation.
+4. **Run time.** Binding conditions and layouts at load adds start-up work; the B9.7
+   timings measure it against the pre-stage baseline (Hello World, `run` 0.7 s).
+
+## 9. Contract and document changes on acceptance
+
+- `MODULE_LOADING_CONTRACT.md` section 7 item 7: flag formulas are substituted into
+  predicates and recorded in `camp.flags`; the loader evaluates predicates, not flags.
+- Section 10 (PC table): PC-1's allow-list as in section 5.
+- `camp-cli/README.md`, `wstn-waystone/journals/open-items.md` row 1 (closed when S1 lands),
+  the B9 plan's B9.4 "Outcome".
