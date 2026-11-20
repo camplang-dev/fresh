@@ -20,7 +20,7 @@ individually callable so failures can be isolated without running a build.
 compiler: 63 levels of expression nesting (parentheses, calls, indexes, casts, prefix operators, assignment right
 operands, conditional true operands and so on), 127 levels of statement nesting, chains of 1024 operands, links or
 arms and 16 distinct atoms among the requirements the compiler compares at once (two declarations of one name, or a use and its
-declaration; one more is a diagnostic, `REQUIREMENT_TOO_COMPLEX`; a build itself may name up to 192 flags and facts), each at its maximum, plus the combined probes, one-past-the-limit probes and, with `--group stress`, 20,000-link
+declaration; one more is a diagnostic, `REQUIREMENT_TOO_COMPLEX`; a build itself may name up to 192 flags and facts) and 16 integer arms in one type-alias chain whose conditions name target facts (one more is a diagnostic, `ALIAS_TARGET_CHAIN_TOO_LONG`, reported at the alias), each at its maximum, plus the combined probes, one-past-the-limit probes and, with `--group stress`, 20,000-link
 chains. It runs each probe with `CAMPC run` under the given stack size (`ulimit -s` in KB, or `native`, which Windows
 needs) and prints one line per probe. Run `tools/probe-limits.sh` without arguments for the options.
 

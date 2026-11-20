@@ -26,7 +26,8 @@
 # diagnostic, and fail when it crashes. The exit status is 0 only when every probe passed.
 #
 # The sizes are the guaranteed minimums: 63 levels of expression nesting, 127 levels of statement nesting,
-# chains of 1024 operands, links or arms, and 16 distinct atoms in the requirements compared at once.
+# chains of 1024 operands, links or arms, 16 distinct atoms in the requirements compared at once, and 16 integer
+# arms in one alias chain that names target facts.
 set -u
 if [ $# -lt 2 ]; then sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; fi
 CAMPC=$1; STACK=$2; shift 2
@@ -53,7 +54,7 @@ while i < len(args):
     elif a == '--emit': emit = args[i + 1]; i += 2
     else: sys.exit('unknown option ' + a)
 
-EXPR, STMT, CHAIN, ATOMS = 63, 127, 1024, 16
+EXPR, STMT, CHAIN, ATOMS, ARMS = 63, 127, 1024, 16, 16
 
 PRELUDE = '''int id(int v) => v;
 int inc(int v) => v + 1;
@@ -252,6 +253,19 @@ def vocabulary_probe(n):
     source += 'export int main() { return 7; }\n'
     return source, 7, ''.join('-d %s=false\n' % a for a in atoms)
 
+def alias_arms_probe(n):
+    # One alias chain whose conditions name target facts has n integer arms: n - 1 guarded arms, each alias naming
+    # the next as its fallback, and the last fallback. The running target chooses the arm, so the program returns
+    # the same value for every arm. 16 arms are guaranteed to be accepted; one more is a diagnostic.
+    facts = ['SYSABI_DARWIN', 'SYSABI_GLIBC', 'ARCH_X86', 'OS_WINDOWS', 'OS_LINUX', 'OS_MACOS']
+    types = ['int', 'long']
+    source = ''
+    for j in range(1, n):
+        fallback = 'wide%d' % (j + 1) if j < n - 1 else types[(j + 1) % 2]
+        source += 'alias wide%d = configured(%s): %s, %s;\n' % (j, facts[(j - 1) % len(facts)], types[j % 2], fallback)
+    source += 'export int main() { wide1 v = 7; return (int)v; }\n'
+    return source, 7
+
 def probes():
     out = []
     def add(name, size, make): out.append((name, overrides.get(name, size), make))
@@ -276,6 +290,8 @@ def probes():
         add('req-atoms', ATOMS, requirement_probe)
         add('over-req-atoms', ATOMS + 1, requirement_probe)
         add('req-vocabulary', 64, vocabulary_probe)
+        add('alias-arms', ARMS, alias_arms_probe)
+        add('over-alias-arms', ARMS + 1, alias_arms_probe)
     if group in ('stress', 'all'):
         for kind in ('plus', 'and', 'member', 'postfix', 'elseif', 'ternary'):
             add('stress-' + kind, stress_n, lambda n, kind=kind: chain_probe(kind, n))
