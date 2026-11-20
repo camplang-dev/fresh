@@ -167,6 +167,15 @@ struct WirEmitExport
 	WirStringId symbolName;
 }
 
+struct WirEmitConstraintOrigin
+{
+	WirConstraintId constraint;
+	WirStringId file;
+	uint line;
+	uint column;
+	WirStringId text;
+}
+
 struct WirEmitDebugLine
 {
 	WirFunctionId function;
@@ -202,6 +211,7 @@ public class WirEmitter
 	// The `sizeof` expression `internSizeOf` added for each type id, or zero.
 	escaped uint[] sizeOfByType;
 	WstnTable<WirEmitConstraint> constraints;
+	WstnTable<WirEmitConstraintOrigin> constraintOrigins;
 	WstnTable<WirEmitGlobal> globals;
 	WstnTable<WirEmitRodata> rodataEntries;
 	WstnTable<byte> rodata;
@@ -252,6 +262,7 @@ public class WirEmitter
 		within (this.allocator) this.literals.release();
 		within (this.allocator) this.constExprs.release();
 		within (this.allocator) this.constraints.release();
+		within (this.allocator) this.constraintOrigins.release();
 		within (this.allocator) this.globals.release();
 		within (this.allocator) this.rodataEntries.release();
 		within (this.allocator) this.rodata.release();
@@ -288,6 +299,7 @@ public class WirEmitter
 		for (uint index = 0; index < this.sizeOfByType.length; index++)
 			this.sizeOfByType[index] = 0;
 		this.constraints.clear();
+		this.constraintOrigins.clear();
 		this.globals.clear();
 		this.rodataEntries.clear();
 		this.rodata.clear();
@@ -819,6 +831,25 @@ public class WirEmitter
 		return addUnaryConstExpr(this, BITWIDTH, type);
 	}
 
+	/// Gives [constraint] its source: the string [file], the one-based [line] and [column], and the
+	/// string [text] that explains the requirement (zero for none).
+	/// @remarks The origin is written into the image, so a failure found when the image is bound is
+	/// reported at this location whether the image was just built or was read from a file.
+	public bool setConstraintOrigin(WirConstraintId constraint, WirStringId file, uint line, uint column, WirStringId text)
+	{
+		if (constraint.raw() == 0 || constraint.raw() > this.constraints.count || file.raw() == 0
+			|| (this.constraintOrigins.count != 0
+				&& this.constraintOrigins.at(this.constraintOrigins.count - 1).constraint.raw() >= constraint.raw())
+			|| !(within (this.allocator) this.constraintOrigins.reserve(1)))
+		{
+			addEmitDiagnostic(this, EMITTER_CAPACITY_EXCEEDED);
+			return false;
+		}
+		WirEmitConstraintOrigin record = { constraint, file, line, column, text };
+		within (this.allocator) this.constraintOrigins.append(record);
+		return true;
+	}
+
 	public WirConstraintId addPositiveConstraint(WirConstExprId value)
 	{
 		if (!(within (this.allocator) this.constraints.reserve(1)))
@@ -1147,6 +1178,7 @@ public class WirEmitter
 		byte[] literals = buildLiterals(this) finally delete;
 		byte[] exprs = buildConstExprs(this) finally delete;
 		byte[] constraints = buildConstraints(this) finally delete;
+		byte[] constraintOrigins = buildConstraintOrigins(this) finally delete;
 		byte[] rodata = buildRodata(this) finally delete;
 		byte[] globals = buildGlobals(this) finally delete;
 		byte[] functions = buildFunctions(this) finally delete;
@@ -1185,10 +1217,14 @@ public class WirEmitter
 		};
 		nuint sectionCount = this.wideDescriptors.count == 0 ? sections.length - 1 : sections.length;
 		WirWriter writer = default;
-		if (this.predicates == null && this.conditions == null && this.factOffsets.count == 0)
+		bool conditioned = this.predicates != null || this.conditions != null || this.factOffsets.count != 0;
+		if (!conditioned && this.constraintOrigins.count == 0)
 			result.bytes = writer.write(sections[0..sectionCount]);
 		else
-			result.bytes = writeConditionedEmitImage(this, sections[0..sectionCount]);
+		{
+			WirSectionData originSection = { CONSTRAINT_ORIGINS, 0, constraintOrigins, this.constraintOrigins.count, WIR_CONSTRAINT_ORIGIN_RECORD_SIZE, WIR_RECORD_ALIGNMENT };
+			result.bytes = writeConditionedEmitImage(this, sections[0..sectionCount], originSection, conditioned);
+		}
 		if (this.diagnostics.hasErrors())
 		{
 			result.diagnostics = this.diagnostics;
@@ -1203,49 +1239,72 @@ public class WirEmitter
 	}
 }
 
-// Writes [sections] with the predicate, condition and materialization sections of the emitter. The
+// Writes [sections] with the predicate, condition and materialization sections of the emitter when
+// [conditioned], and with [originSection] when the emitter has constraint origins. The
 // materialization section names the facts in ID order, each as a length-prefixed string.
-byte[] writeConditionedEmitImage(WirEmitter* emitter, const WirSectionData[] sections, within allocator)
+byte[] writeConditionedEmitImage(WirEmitter* emitter, const WirSectionData[] sections, WirSectionData originSection, bool conditioned, within allocator)
 {
 	WirPredicateWriteResult predicateResult = default;
 	WirConditionWriteResult conditionResult = default;
-	if (emitter.predicates != null)
-		predicateResult = emitter.predicates.write();
-	else
-		predicateResult = { OK, new byte[0], 0 };
-	if (emitter.conditions != null)
-		conditionResult = emitter.conditions.write();
-	else
-		conditionResult = { OK, new byte[0], 0 };
-	if (!predicateResult.succeeded() || !conditionResult.succeeded())
+	byte[] factBytes = default;
+	if (conditioned)
 	{
-		addEmitDiagnostic(emitter, EMITTER_CAPACITY_EXCEEDED);
-		delete predicateResult.bytes;
-		delete conditionResult.bytes;
-		return new byte[0];
+		predicateResult = emitter.predicates != null ? emitter.predicates.write() : { OK, new byte[0], 0 };
+		conditionResult = emitter.conditions != null ? emitter.conditions.write() : { OK, new byte[0], 0 };
+		if (!predicateResult.succeeded() || !conditionResult.succeeded())
+		{
+			addEmitDiagnostic(emitter, EMITTER_CAPACITY_EXCEEDED);
+			delete predicateResult.bytes;
+			delete conditionResult.bytes;
+			return new byte[0];
+		}
+		factBytes = new byte[emitter.factChars.count + emitter.factOffsets.count * 4];
+		nuint offset = 0;
+		for (uint index = 0; index < emitter.factOffsets.count; index++)
+		{
+			writeEmitU32(factBytes, &offset, (*emitter.factLengths.at(index)));
+			for (uint character = 0; character < (*emitter.factLengths.at(index)); character++)
+				factBytes[offset++] = (byte)(*emitter.factChars.at((*emitter.factOffsets.at(index)) + character));
+		}
 	}
 	byte[] predicateBytes = predicateResult.bytes;
 	byte[] conditionBytes = conditionResult.bytes;
-	byte[] factBytes = new byte[emitter.factChars.count + emitter.factOffsets.count * 4] finally delete;
-	nuint offset = 0;
-	for (uint index = 0; index < emitter.factOffsets.count; index++)
-	{
-		writeEmitU32(factBytes, &offset, (*emitter.factLengths.at(index)));
-		for (uint character = 0; character < (*emitter.factLengths.at(index)); character++)
-			factBytes[offset++] = (byte)(*emitter.factChars.at((*emitter.factOffsets.at(index)) + character));
-	}
-	WirSectionData[] all = new WirSectionData[sections.length + 3] finally delete;
+	WirSectionData[] all = new WirSectionData[sections.length + 4] finally delete;
 	nuint count = 0;
 	for (nuint index = 0; index < sections.length; index++)
 		all[count++] = sections[index];
-	all[count++] = { PREDICATES, WIR_SECTION_FLAG_SEMANTIC, predicateBytes, predicateResult.nodeCount, WIR_PREDICATE_RECORD_SIZE, WIR_RECORD_ALIGNMENT };
-	all[count++] = { CONDITIONS, WIR_SECTION_FLAG_SEMANTIC, conditionBytes, conditionResult.recordCount, WIR_CONDITION_RECORD_SIZE, WIR_RECORD_ALIGNMENT };
-	all[count++] = { MATERIALIZATION, WIR_SECTION_FLAG_SEMANTIC, factBytes, emitter.factOffsets.count, 0, WIR_RECORD_ALIGNMENT };
+	if (conditioned)
+	{
+		all[count++] = { PREDICATES, WIR_SECTION_FLAG_SEMANTIC, predicateBytes, predicateResult.nodeCount, WIR_PREDICATE_RECORD_SIZE, WIR_RECORD_ALIGNMENT };
+		all[count++] = { CONDITIONS, WIR_SECTION_FLAG_SEMANTIC, conditionBytes, conditionResult.recordCount, WIR_CONDITION_RECORD_SIZE, WIR_RECORD_ALIGNMENT };
+		all[count++] = { MATERIALIZATION, WIR_SECTION_FLAG_SEMANTIC, factBytes, emitter.factOffsets.count, 0, WIR_RECORD_ALIGNMENT };
+	}
+	if (emitter.constraintOrigins.count != 0)
+		all[count++] = originSection;
 	WirWriter writer = default;
 	byte[] image = writer.write(all[0..count]);
-	delete predicateBytes;
-	delete conditionBytes;
+	if (conditioned)
+	{
+		delete predicateBytes;
+		delete conditionBytes;
+		delete factBytes;
+	}
 	return image;
+}
+
+byte[] buildConstraintOrigins(WirEmitter* emitter, within allocator)
+{
+	byte[] bytes = newZeroedEmitBytes(emitter.constraintOrigins.count * WIR_CONSTRAINT_ORIGIN_RECORD_SIZE);
+	nuint offset = 0;
+	for (uint i = 0; i < emitter.constraintOrigins.count; i++)
+	{
+		writeEmitU32(bytes, &offset, emitter.constraintOrigins.at(i).constraint.raw());
+		writeEmitU32(bytes, &offset, emitter.constraintOrigins.at(i).file.raw());
+		writeEmitU32(bytes, &offset, emitter.constraintOrigins.at(i).line);
+		writeEmitU32(bytes, &offset, emitter.constraintOrigins.at(i).column);
+		writeEmitU32(bytes, &offset, emitter.constraintOrigins.at(i).text.raw());
+	}
+	return bytes;
 }
 
 void addEmitDiagnostic(WirEmitter* emitter, WirDiagnosticCode code)

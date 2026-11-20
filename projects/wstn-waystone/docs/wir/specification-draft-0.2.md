@@ -908,6 +908,8 @@ A late constant can affect not only a value but whether a declaration or constru
 
 Constraints are attached to the semantic object they validate and carry source locations and diagnostic text IDs. They are not executable control flow.
 
+The locations are written into the image, in the `CONSTRAINT_ORIGINS` section: one 20-byte record per constraint that has one, in ascending constraint order, holding the constraint ID, the string ID of the source file, the line, the column, and the string ID of the message (zero for none). A binding failure of a constraint names the constraint in its record location (section `CONSTRAINTS`, record number the constraint ID), so a consumer holding only the image reports the source of the failure; nothing comes from the producer's memory.
+
 ## 16.2 Evaluation requirement
 
 Every referenced constant-expression node has the implicit constraint:
@@ -1138,6 +1140,7 @@ The recommended version 1 section set is:
 | `DEBUG_SCOPES` | lexical scopes and variables |
 | `DEBUG_LOCATIONS` | variable location lists |
 | `FEATURES` | required format and semantic feature bits |
+| `CONSTRAINT_ORIGINS` | source file, line, column and message of each late constraint that has one |
 
 A producer may omit empty optional sections.
 
