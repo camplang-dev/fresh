@@ -14,6 +14,10 @@ public escaped class SemanticTypeSystem
 	Table<SemanticTypeId> components;
 	Table<SemanticFieldDescriptor> fields;
 	Table<SemanticAliasChoice> aliasChoices;
+	// The arms of every bound-width integer, grouped by type (design note 4.7), and those types in creation order.
+	Table<SemanticBoundArm> boundArms;
+	Table<SemanticTypeId> boundTypes;
+	bool portableAliases;
 	fixed SemanticConfigurationValue[SEMANTIC_CONFIGURATION_VALUE_CAPACITY] configurationValues;
 	uint configurationValueCount;
 	Table<SemanticTypeRelation> interfaceRelations;
@@ -114,6 +118,8 @@ public escaped class SemanticTypeSystem
 			this.interfaceBases.release();
 			this.interfaceRelations.release();
 			this.aliasChoices.release();
+			this.boundArms.release();
+			this.boundTypes.release();
 			this.fields.release();
 			this.components.release();
 			for (uint index = 0; index < this.typePages.count; index++)
@@ -206,6 +212,7 @@ public escaped class SemanticTypeSystem
 			if (!this.storeName(values[index].name, out stored.nameText))
 				return false;
 			stored.enabled = values[index].enabled;
+			stored.symbolic = false;
 		}
 		this.configurationValueCount = (uint)values.length;
 		return true;
@@ -321,6 +328,48 @@ public escaped class SemanticTypeSystem
 	/// Returns one alias alternative, or the default descriptor when absent.
 	public SemanticAliasChoice getAliasChoice(uint index) =>
 		index < this.aliasChoices.count ? (*this.aliasChoices.at(index)) : default;
+
+	/// Returns the number of arms of the bound-width integer [type], or zero when it is not one.
+	public uint getBoundArmCount(SemanticTypeId type)
+	{
+		SemanticTypeDescriptor descriptor = this.getType(type);
+		return descriptor.kind == SemanticTypeKind.BOUND_INTEGER ? descriptor.componentCount : 0;
+	}
+
+	/// Returns one arm of the bound-width integer [type], in source order, or the default arm when absent.
+	public SemanticBoundArm getBoundArm(SemanticTypeId type, uint index)
+	{
+		SemanticTypeDescriptor descriptor = this.getType(type);
+		if (descriptor.kind != SemanticTypeKind.BOUND_INTEGER || index >= descriptor.componentCount)
+			return default;
+		return *this.boundArms.at(descriptor.elementCount + index);
+	}
+
+	/// Makes an alias chain that a target fact decides one bound-width integer instead of picking an arm by the
+	/// target given to [canonicalType]. The service sets it; the target facts and the flags that name them must
+	/// be marked with [markSymbolic].
+	public void setPortableAliases(bool portable)
+	{
+		this.portableAliases = portable;
+	}
+
+	/// Marks the build or target value [name] as depending on the target: it is a target fact, or a flag whose
+	/// formula names one. Types never read such a value as true or false (design note 4.7).
+	public void markSymbolic(const char[] name)
+	{
+		for (uint index = 0; index < this.configurationValueCount; index++)
+			if (bodyTextEquals(this.configurationValues[index].name(), name))
+				this.configurationValues[index].symbolic = true;
+	}
+
+	/// Reports whether the value [name] is symbolic.
+	public bool isSymbolic(const char[] name)
+	{
+		for (uint index = 0; index < this.configurationValueCount; index++)
+			if (bodyTextEquals(this.configurationValues[index].name(), name))
+				return this.configurationValues[index].symbolic;
+		return false;
+	}
 
 	/// Returns the number of retained concrete-to-interface relationships.
 	public uint getInterfaceRelationCount() => this.interfaceRelations.count;
@@ -1371,8 +1420,16 @@ public escaped class SemanticTypeSystem
 	}
 
 	/// Resolves alias chains under selected build and target facts.
-	public SemanticTypeCreateResult canonicalType(SemanticTypeId type, ResolvedTarget* target = null)
+	/// @remarks A chain whose conditions name a target fact (design note 4.7) resolves to one bound-width
+	/// integer type when every arm is an integer scalar, and fails with `ALIAS_TARGET_CHAIN_UNSUPPORTED`
+	/// otherwise. A chain whose conditions are decided by the build alone picks its arm here.
+	public SemanticTypeCreateResult canonicalType(SemanticTypeId type, ResolvedTarget* target = null) =>
+		this.canonicalTypeAtDepth(type, target, 0);
+
+	SemanticTypeCreateResult canonicalTypeAtDepth(SemanticTypeId type, ResolvedTarget* target, uint depth)
 	{
+		if (depth > 16)
+			return semanticTypeFailure(SemanticDiagnosticCode.ALIAS_CYCLE, type);
 		fixed SemanticTypeId[128] visited = default;
 		uint visitedCount = 0;
 		SemanticTypeId current = type;
@@ -1384,6 +1441,8 @@ public escaped class SemanticTypeSystem
 			if (visitedCount >= visited.length)
 				return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, current);
 			visited[visitedCount++] = current;
+			if (this.aliasChainDependsOnTarget(current))
+				return this.boundIntegerOfChain(current, target, depth);
 			SemanticTypeId selected = (SemanticTypeId)0;
 			SemanticTypeId fallback = (SemanticTypeId)0;
 			uint fallbackCount = 0;
@@ -1414,6 +1473,166 @@ public escaped class SemanticTypeSystem
 		if (this.typeRef(current).kind == SemanticTypeKind.NONE)
 			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_TYPE, current);
 		return { OperationStatus.OK, current, default };
+	}
+
+	/// Reports whether the arms of the alias [aliasType], tried in order, include one that a target fact decides:
+	/// a guarded arm whose requirement is neither false nor true whatever the target is, before the first
+	/// arm that holds whatever the target is.
+	bool aliasChainDependsOnTarget(SemanticTypeId aliasType)
+	{
+		if (!this.portableAliases)
+			return false;
+		for (uint choiceIndex = 0; choiceIndex < this.aliasChoices.count; choiceIndex++)
+		{
+			SemanticAliasChoice* choice = this.aliasChoices.at(choiceIndex);
+			if (choice.aliasType != aliasType || choice.specAlternative || choice.storedRequirement.length == 0)
+				continue;
+			uint value = semanticRequirementTristate(choice.requirement(),
+				this.configurationValues[..this.configurationValueCount]);
+			if (value == SEMANTIC_REQUIREMENT_TARGET)
+				return true;
+		}
+		return false;
+	}
+
+	/// Builds the bound-width integer of an alias chain that a target fact decides.
+	SemanticTypeCreateResult boundIntegerOfChain(SemanticTypeId aliasType, ResolvedTarget* target, uint depth)
+	{
+		fixed SemanticBoundArm[SEMANTIC_BOUND_ARM_LIMIT] arms = default;
+		uint armCount = 0;
+		bool settled = false;
+		SemanticTypeId fallback = (SemanticTypeId)0;
+		uint fallbackCount = 0;
+		for (uint choiceIndex = 0; choiceIndex < this.aliasChoices.count; choiceIndex++)
+		{
+			SemanticAliasChoice* choice = this.aliasChoices.at(choiceIndex);
+			if (choice.aliasType != aliasType || choice.specAlternative)
+				continue;
+			if (choice.storedRequirement.length == 0)
+			{
+				fallback = choice.target;
+				fallbackCount++;
+				continue;
+			}
+			if (settled)
+				continue;
+			uint value = semanticRequirementTristate(choice.requirement(),
+				this.configurationValues[..this.configurationValueCount]);
+			if (value == SEMANTIC_REQUIREMENT_FALSE)
+				continue;
+			const char[] requirement = value == SEMANTIC_REQUIREMENT_TRUE ? default : choice.requirement();
+			SemanticTypeCreateResult added = this.appendBoundArms(arms[..], &armCount, choice.target,
+				requirement, target, depth);
+			if (!added.succeeded())
+				return added;
+			if (value == SEMANTIC_REQUIREMENT_TRUE)
+				settled = true;
+		}
+		if (!settled)
+		{
+			if (fallbackCount == 0)
+				return semanticTypeFailure(SemanticDiagnosticCode.ALIAS_CONFIGURATION_MISSING, aliasType);
+			if (fallbackCount > 1)
+				return semanticTypeFailure(SemanticDiagnosticCode.ALIAS_CONFIGURATION_AMBIGUOUS, aliasType,
+					fallbackCount);
+			SemanticTypeCreateResult added = this.appendBoundArms(arms[..], &armCount, fallback, default,
+				target, depth);
+			if (!added.succeeded())
+				return added;
+		}
+		// Arms that name one type make no bound type: the chain is that type on every target.
+		bool allSame = true;
+		for (uint index = 1; index < armCount; index++)
+			if (arms[index].armType != arms[0].armType)
+				allSame = false;
+		if (allSame)
+			return { OperationStatus.OK, arms[0].armType, default };
+		return this.internBoundInteger(aliasType, arms[..armCount]);
+	}
+
+	/// Appends the arms that [armType] (canonicalized) contributes under [requirement] to [arms].
+	/// @remarks An integer scalar is one arm; a bound-width integer contributes its arms under the conjunction
+	/// of [requirement] and their own; any other type is unsupported on a target fact.
+	SemanticTypeCreateResult appendBoundArms(
+		SemanticBoundArm[] arms,
+		uint* armCount,
+		SemanticTypeId armType,
+		const char[] requirement,
+		ResolvedTarget* target,
+		uint depth)
+	{
+		SemanticTypeCreateResult canonical = this.canonicalTypeAtDepth(armType, target, depth + 1);
+		if (!canonical.succeeded())
+			return canonical;
+		SemanticTypeDescriptor* descriptor = this.typeRef(canonical.type);
+		if (descriptor.kind == SemanticTypeKind.PRIMITIVE && semanticBoundArmPrimitive(descriptor.primitive))
+		{
+			if (*armCount >= arms.length)
+				return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, canonical.type);
+			SemanticBoundArm added = default;
+			added.armType = canonical.type;
+			if (!this.storeName(requirement, out added.storedRequirement))
+				return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, canonical.type);
+			arms[(*armCount)++] = added;
+			return { OperationStatus.OK, canonical.type, default };
+		}
+		if (descriptor.kind == SemanticTypeKind.BOUND_INTEGER)
+		{
+			for (uint index = 0; index < descriptor.componentCount; index++)
+			{
+				SemanticBoundArm inner = *this.boundArms.at(descriptor.elementCount + index);
+				fixed char[SEMANTIC_TYPE_NAME_CAPACITY] joined = default;
+				uint joinedLength = semanticJoinRequirements(requirement, inner.getRequirement(), joined[..]);
+				if (joinedLength > joined.length || *armCount >= arms.length)
+					return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, canonical.type);
+				SemanticBoundArm added = default;
+				added.armType = inner.getArmType();
+				if (!this.storeName(joined[..joinedLength], out added.storedRequirement))
+					return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, canonical.type);
+				arms[(*armCount)++] = added;
+			}
+			return { OperationStatus.OK, canonical.type, default };
+		}
+		return semanticTypeFailure(SemanticDiagnosticCode.ALIAS_TARGET_CHAIN_UNSUPPORTED, canonical.type);
+	}
+
+	/// Returns the bound-width integer with exactly these [arms], creating it when it is new.
+	SemanticTypeCreateResult internBoundInteger(SemanticTypeId aliasType, SemanticBoundArm[] arms)
+	{
+		for (uint known = 0; known < this.boundTypes.count; known++)
+		{
+			SemanticTypeId existing = *this.boundTypes.at(known);
+			SemanticTypeDescriptor* descriptor = this.typeRef(existing);
+			if (descriptor.componentCount != (uint)arms.length)
+				continue;
+			bool same = true;
+			for (uint index = 0; index < arms.length && same; index++)
+			{
+				SemanticBoundArm* other = this.boundArms.at(descriptor.elementCount + index);
+				same = other.armType == arms[index].armType
+					&& semanticTextEquals(other.storedRequirement, arms[index].storedRequirement);
+			}
+			if (same)
+				return { OperationStatus.OK, existing, default };
+		}
+		if (!(within (this.ownerAllocator) this.boundArms.reserve((uint)arms.length))
+			|| !(within (this.ownerAllocator) this.boundTypes.reserve(1)))
+			return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, aliasType);
+		SemanticTypeDescriptor candidate = default;
+		candidate.kind = SemanticTypeKind.BOUND_INTEGER;
+		candidate.relatedType = aliasType;
+		candidate.elementCount = this.boundArms.count;
+		candidate.componentCount = (uint)arms.length;
+		SemanticTypeCreateResult created = this.appendType(candidate);
+		if (!created.succeeded())
+			return created;
+		for (uint index = 0; index < arms.length; index++)
+		{
+			SemanticBoundArm item = arms[index];
+			within (this.ownerAllocator) this.boundArms.append(item);
+		}
+		within (this.ownerAllocator) this.boundTypes.append(created.type);
+		return created;
 	}
 
 	/// Records an explicit interface implementation.
@@ -2581,6 +2800,174 @@ internal bool semanticRequirementEnabled(const char[] requirement, ResolvedTarge
 	bool value = semanticParseRequirementOr(&parser);
 	semanticSkipRequirementSpace(&parser);
 	return parser.valid && parser.offset == requirement.length && value;
+}
+
+/// The three values of a requirement read without a target: false and true hold whatever the target is.
+internal inline uint SEMANTIC_REQUIREMENT_FALSE = 0;
+internal inline uint SEMANTIC_REQUIREMENT_TRUE = 1;
+internal inline uint SEMANTIC_REQUIREMENT_TARGET = 2;
+
+/// Reads [requirement] over the build values without a target: a name that is a symbolic value, or is not a
+/// build value, depends on the target.
+internal uint semanticRequirementTristate(const char[] requirement, SemanticConfigurationValue[] values)
+{
+	if (requirement.length == 0)
+		return SEMANTIC_REQUIREMENT_TRUE;
+	SemanticTristateParser parser = { requirement, values, 0, true };
+	uint value = semanticTristateOr(&parser);
+	semanticTristateSkip(&parser);
+	if (!parser.valid || parser.offset != requirement.length)
+		return SEMANTIC_REQUIREMENT_TARGET;
+	return value;
+}
+
+struct SemanticTristateParser
+{
+	const char[] text;
+	SemanticConfigurationValue[] values;
+	nuint offset;
+	bool valid;
+}
+
+void semanticTristateSkip(SemanticTristateParser* parser)
+{
+	while (parser.offset < parser.text.length
+		&& (parser.text[parser.offset] == ' ' || parser.text[parser.offset] == '\t'
+			|| parser.text[parser.offset] == '\r' || parser.text[parser.offset] == '\n'))
+		parser.offset++;
+}
+
+bool semanticTristateTake(SemanticTristateParser* parser, const char[] value)
+{
+	semanticTristateSkip(parser);
+	if (value.length > parser.text.length - parser.offset)
+		return false;
+	for (nuint index = 0; index < value.length; index++)
+		if (parser.text[parser.offset + index] != value[index])
+			return false;
+	parser.offset += value.length;
+	return true;
+}
+
+uint semanticTristatePrimary(SemanticTristateParser* parser)
+{
+	if (semanticTristateTake(parser, "("))
+	{
+		uint value = semanticTristateOr(parser);
+		if (!semanticTristateTake(parser, ")")) parser.valid = false;
+		return value;
+	}
+	semanticTristateSkip(parser);
+	nuint start = parser.offset;
+	while (parser.offset < parser.text.length)
+	{
+		char value = parser.text[parser.offset];
+		if (!((value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z')
+			|| (value >= '0' && value <= '9') || value == '_'))
+			break;
+		parser.offset++;
+	}
+	if (parser.offset == start)
+	{
+		parser.valid = false;
+		return SEMANTIC_REQUIREMENT_TARGET;
+	}
+	const char[] atom = parser.text[start..parser.offset];
+	if (semanticTextEquals(atom, "true") || semanticTextEquals(atom, "TRUE")) return SEMANTIC_REQUIREMENT_TRUE;
+	if (semanticTextEquals(atom, "false") || semanticTextEquals(atom, "FALSE")) return SEMANTIC_REQUIREMENT_FALSE;
+	for (uint index = 0; index < parser.values.length; index++)
+		if (semanticTextEquals(atom, parser.values[index].name()))
+			return parser.values[index].symbolic ? SEMANTIC_REQUIREMENT_TARGET
+				: parser.values[index].enabled ? SEMANTIC_REQUIREMENT_TRUE : SEMANTIC_REQUIREMENT_FALSE;
+	return SEMANTIC_REQUIREMENT_TARGET;
+}
+
+uint semanticTristateUnary(SemanticTristateParser* parser)
+{
+	if (!semanticTristateTake(parser, "!"))
+		return semanticTristatePrimary(parser);
+	uint value = semanticTristateUnary(parser);
+	return value == SEMANTIC_REQUIREMENT_TARGET ? value
+		: value == SEMANTIC_REQUIREMENT_TRUE ? SEMANTIC_REQUIREMENT_FALSE : SEMANTIC_REQUIREMENT_TRUE;
+}
+
+uint semanticTristateAnd(SemanticTristateParser* parser)
+{
+	uint value = semanticTristateUnary(parser);
+	while (semanticTristateTake(parser, "&&"))
+	{
+		uint right = semanticTristateUnary(parser);
+		if (value == SEMANTIC_REQUIREMENT_FALSE || right == SEMANTIC_REQUIREMENT_FALSE)
+			value = SEMANTIC_REQUIREMENT_FALSE;
+		else if (value == SEMANTIC_REQUIREMENT_TARGET || right == SEMANTIC_REQUIREMENT_TARGET)
+			value = SEMANTIC_REQUIREMENT_TARGET;
+	}
+	return value;
+}
+
+uint semanticTristateXor(SemanticTristateParser* parser)
+{
+	uint value = semanticTristateAnd(parser);
+	while (semanticTristateTake(parser, "^"))
+	{
+		uint right = semanticTristateAnd(parser);
+		if (value == SEMANTIC_REQUIREMENT_TARGET || right == SEMANTIC_REQUIREMENT_TARGET)
+			value = SEMANTIC_REQUIREMENT_TARGET;
+		else
+			value = value != right ? SEMANTIC_REQUIREMENT_TRUE : SEMANTIC_REQUIREMENT_FALSE;
+	}
+	return value;
+}
+
+uint semanticTristateOr(SemanticTristateParser* parser)
+{
+	uint value = semanticTristateXor(parser);
+	while (semanticTristateTake(parser, "||"))
+	{
+		uint right = semanticTristateXor(parser);
+		if (value == SEMANTIC_REQUIREMENT_TRUE || right == SEMANTIC_REQUIREMENT_TRUE)
+			value = SEMANTIC_REQUIREMENT_TRUE;
+		else if (value == SEMANTIC_REQUIREMENT_TARGET || right == SEMANTIC_REQUIREMENT_TARGET)
+			value = SEMANTIC_REQUIREMENT_TARGET;
+	}
+	return value;
+}
+
+/// Reports whether [primitive] is an integer scalar a bound-width integer arm may be.
+internal bool semanticBoundArmPrimitive(SemanticPrimitiveKind primitive) =>
+	primitive == SemanticPrimitiveKind.SBYTE || primitive == SemanticPrimitiveKind.BYTE
+	|| primitive == SemanticPrimitiveKind.SHORT || primitive == SemanticPrimitiveKind.USHORT
+	|| primitive == SemanticPrimitiveKind.INT || primitive == SemanticPrimitiveKind.UINT
+	|| primitive == SemanticPrimitiveKind.LONG || primitive == SemanticPrimitiveKind.ULONG
+	|| primitive == SemanticPrimitiveKind.NINT || primitive == SemanticPrimitiveKind.NUINT;
+
+/// The most arms a bound-width integer may have after nested chains are flattened.
+internal inline uint SEMANTIC_BOUND_ARM_LIMIT = 16;
+
+/// Writes `(first) && (second)` into [destination], dropping an empty side; returns the length it needs.
+internal uint semanticJoinRequirements(const char[] first, const char[] second, char[] destination)
+{
+	uint length = 0;
+	if (first.length == 0 || second.length == 0)
+	{
+		const char[] only = first.length == 0 ? second : first;
+		for (nuint index = 0; index < only.length; index++)
+		{
+			if (length < destination.length) destination[length] = only[index];
+			length++;
+		}
+		return length;
+	}
+	for (uint step = 0; step < 5; step++)
+	{
+		const char[] piece = step == 0 ? "(" : step == 1 ? first : step == 2 ? ") && (" : step == 3 ? second : ")";
+		for (nuint index = 0; index < piece.length; index++)
+		{
+			if (length < destination.length) destination[length] = piece[index];
+			length++;
+		}
+	}
+	return length;
 }
 
 struct SemanticRequirementParser
