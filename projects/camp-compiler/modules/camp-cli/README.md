@@ -21,7 +21,7 @@ failure and is never removed as though this invocation owned it. `build` never
 restores packages.
 
 `run` sends the same in-memory project result to the compiler service, selects
-the requested target or host target, creates one persistent in-memory Waystone
+the host target, creates one persistent in-memory Waystone
 execution session, starts it, and resumes the same session through paused
 events until `int main()` or `int main(int)` completes. It does not serialize
 and reread the portable artifact, invoke a C compiler, or launch a Waystone
@@ -38,7 +38,13 @@ A completed `int main()` result is the process exit status (`42` for the
 canonical program); compiler or runtime failure is `1`, and command misuse is
 `2`.
 
-Both commands accept `--target TARGET`, repeatable `--waystone-extension PATH`,
+`--target` is accepted only by `run` and `test`, and only as `host` or this machine's own target name (beta has no
+target variants yet): Waystone interprets only the host target, and a `.wir` file is portable, so the target is chosen
+when the program runs. `build`, `parse`, `analyze`, `metadata` and `api compare` reject `--target`, and any other
+target is rejected on `run` and `test`; the message names `waystone materialize --target`, which shows another
+target's layout.
+
+Both commands accept repeatable `--waystone-extension PATH`,
 repeatable `--import [NAME=]LIBRARY`, `-d`/`--declare NAME=EXPRESSION`,
 `-c`/`--configure NAME=EXPRESSION`, and `--budget BYTES`. `--import` supplies
 an interpreter-only provider: an omitted name is the basename through its first
@@ -49,7 +55,9 @@ exist in exactly one active provider. `--import` does not encode a linker
 dependency in portable WIR and has no AOT meaning. The build-argument grammar
 also reserves `--link`/`-l`, `--framework`/`-f`, `--reference`/`-r`,
 `--use`, and `--include`; each currently gives an explicit owning-stage
-diagnostic rather than being ignored. In build files, named options may carry
+diagnostic rather than being ignored (`-r`: B9.5; `--use`: B10P; `-l`/`-f`: B10). In a build file the same
+checks are reported at the directive as `file(line,column): error: message`: `--project-reference` takes only a
+`.campbuild`, `-r` only a `.wir`, and a missing referenced build file is named. In build files, named options may carry
 `{CONFIGURATION_EXPRESSION}` (except `--declare`); quote compound expressions.
 Argument-file edges in `.campbuild` processing use `@path.campbuild` or
 `@{TARGET_EXPRESSION}path.campbuild` and are evaluated before project flags.
@@ -67,6 +75,22 @@ the bootstrap, where it is a separate build: the command-line options reach only
 compared lexically (no symbolic-link or case folding), and a `{CONFIGURATION_EXPRESSION}` on either option is not
 evaluated. The compile call passes the text as `CompilationOptions.sourceCaptures`; without it the capture is the
 document's logical path, as before.
+
+## Help and init
+
+`campc help` lists the commands; `campc help COMMAND` and `campc COMMAND --help` list one command's options. An
+option that is accepted but not available yet says so and names the stage that delivers it. `campc init NAME`
+creates the new directory `NAME` with `NAME.campbuild`, `src/main.camp` and `src/tests.camp` (one `@test`), and
+never overwrites: an existing `NAME` is reported and left alone. The project runs and tests with
+`campc run NAME.campbuild` and `campc test NAME.campbuild`.
+
+### Differences from the bootstrap `campc`
+
+- `-r`/`--reference` is recognized and rejected until B9.5; `--use` until B10P; `--link`/`--framework` until B10.
+- There is no `check` command: use `build -o`.
+- `build` requires `-o FILE.wir` and takes no `--target`; the bootstrap's `build` writes native artifacts.
+- `init` has no `--template` or `--list`: it writes the one starter project.
+- A source file is not accepted where a build file is expected; the message shows the build file to write.
 
 ## Test
 
@@ -197,12 +221,10 @@ parser tables or other compiler internals. `--diagnostics` adds stable
 diagnostic code/severity/message and primary/related locations to either result
 shape.
 
-`parse` accepts `--target TARGET`, repeated `--waystone-extension PATH`,
+`parse` accepts repeated `--waystone-extension PATH`,
 `--budget BYTES`, `-d`/`--declare NAME=EXPRESSION`,
 `-c`/`--configure NAME=EXPRESSION`, and `--syntax-detail minimal|verbose`
-(default `verbose`) to select the JSON `syntax` property's detail level. A target request selects the public
-conditional-source projection and is retained by the service for semantic and
-metadata queries in the same invocation; all extensions are supplied before
+(default `verbose`) to select the JSON `syntax` property's detail level. All extensions are supplied before
 service creation. The CLI uses GNU option spelling on every host so command
 lines are portable between macOS, Windows, and Linux.
 

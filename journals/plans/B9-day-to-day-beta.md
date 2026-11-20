@@ -271,15 +271,33 @@ Tests:
 
 Completion criteria:
 
-- [ ] `campc help` and each command's help list exactly the implemented
+- [x] `campc help` and each command's help list exactly the implemented
   commands and options; nothing advertised fails as unknown.
-- [ ] Every configuration failure in the list above has one message naming
+- [x] Every configuration failure in the list above has one message naming
   the file and the fix, with a test.
-- [ ] Build-path commands reject `--target`, and `run` and `test` accept only
+- [x] Build-path commands reject `--target`, and `run` and `test` accept only
   the host target and its variants.
-- [ ] The documented differences from the bootstrap include `-r` and the
+- [x] The documented differences from the bootstrap include `-r` and the
   missing `check`.
-- [ ] A commit with trailer `Beta-Stage: B9.2` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B9.2` is reachable from `HEAD`.
+
+Outcome: `campc help [COMMAND]`, `campc COMMAND --help` and `campc init NAME` exist; help lists
+only what a command takes, and an accepted-but-unavailable option names its stage (`-r` B9.5, `--use`
+B10P, `-l`/`-f` B10). `--target` is rejected by `build`, `parse`, `analyze`, `metadata` and `api compare`,
+and `run` and `test` accept `host` or this machine's own target name only; the message names
+`waystone materialize --target`. Beta has no target variants yet, so none are accepted. Each failure has one
+message: a source file where a build file is expected (with the build file to write), a missing build file,
+a missing referenced build file, the wrong kind of file for `--project-reference` and `-r`, an unavailable
+`-r` or `--use`, and the two-place standard-library message of B9.1. The reference checks are seven new
+`BUILD_*` catalog codes reported by camp-build at the directive as `file(line,column): error: message`.
+Tests: `camp_cli_command_surface_tests.camp`, `buildReferenceKindDiagnostics` and the updated option tests;
+the camp-build, camp-service and camp-cli module tests pass. Tickets 672e and 9d63 are fixed. 7167 and ad69
+stay open: they are semantic-analysis defects in `analyze` (a body diagnostic with no message, an `inline`
+constant read reported unresolved), not configuration failures, and B9.8's editor queries own them. c937
+gets a note. The output comparison against B9.1 differs in one record, `golden-02-1-29`, where `parse` of
+a build file now says `build model loading failed` where it said `build-model load failed`. Dead since
+the `--target` removal: the conditional-projection path in `parse` (tix filed).
+
 
 ## B9.3 — Module identities and loading contract
 
