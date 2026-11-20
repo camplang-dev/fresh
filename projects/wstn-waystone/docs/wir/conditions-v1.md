@@ -63,6 +63,37 @@ target entity IDs with an inactive-target result. Unknown facts, malformed
 condition data, and resource exhaustion are separate results. Source languages
 may impose stronger declaration rules without changing this WIR rule.
 
+## Entity identities and binding
+
+The entity ID of each domain is the ID its own table gives the record: a type ID, a field ID, a
+constant-expression ID (`constant`), a rodata ID (`data`), a global ID, a function ID, an import ID,
+an export ID, a constraint ID. Every one of those has owner zero. Two domains name a place in code
+rather than a table record, and their owner is the function ID:
+
+| Domain | Entity ID |
+|---|---|
+| block | the function-relative pc of the block's first instruction, plus one |
+| edge | the function-relative pc of the branch instruction, plus one |
+
+A block runs from its first instruction through its first branch, jump, switch, trap or return,
+and stops early before an instruction that a branch of the same function targets. An inactive
+block contributes no target-instruction check (atomic availability, 64-bit arithmetic).
+
+Binding evaluates every attachment once and records the inactive ones in the bound module
+(`boundEntityActive`). An inactive type, field, constant or constraint is not bound: an inactive
+field takes no space in its aggregate's layout, and an inactive constant is not evaluated, so an
+evaluation error in it is not reported. A fact an attachment needs but the selected assignment
+lacks is reported (`PREDICATE_UNKNOWN_FACT`) rather than read as false. The runtime does not
+allocate an inactive global or rodata record.
+
+## `BR.BOUND`
+
+`BR.BOUND` (`ASBX`: `a` is zero and unused, `sbx` is the displacement of the taken target) is a
+branch whose outcome is fixed by binding. It names its condition through the edge attached to it:
+the branch is taken when the edge is active, including when the edge has no attachment (then it is
+an unconditional jump), and falls through when the edge is inactive. The interpreter performs one
+lookup in the bound module's inactive-entity table; an AOT backend removes the untaken path.
+
 ## WIRS and compatibility
 
 Lossless WIRS represents `PREDICATES` and `CONDITIONS` using ordinary canonical
