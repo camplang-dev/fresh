@@ -857,6 +857,7 @@ Late constants are represented as a typed, side-effect-free directed acyclic gra
 | `BITWIDTH` | `TypeId` | value width in bits |
 | `ADDRESS` | symbol/rodata identity | relocatable address value |
 | `FUNCTION_ADDRESS` | function identity | relocatable code address of a defined or imported function |
+| `INIT_STORE`, `INIT_GLOBAL_ADDRESS`, `INIT_FUNCTION_ADDRESS` | value node or entity identity, offset node | initializer step that stores a value, a global's address or a function's address at a bound offset |
 | `ADD`, `SUB`, `MUL` | two integer nodes | typed arithmetic |
 | `SDIV`, `UDIV`, `SREM`, `UREM` | two nodes | typed division/remainder |
 | `AND`, `OR`, `XOR`, `NOT` | integer nodes | bitwise operation |
@@ -869,6 +870,8 @@ Late constants are represented as a typed, side-effect-free directed acyclic gra
 | `PTR_ADD` | link value, element count | relocatable pointer arithmetic |
 
 `FUNCTION_ADDRESS` is the function counterpart of `ADDRESS` (const-expr kind 10; `ADDRESS` is kind 9). It names a function in the functions section, defined or imported, and is valid only in a global initializer, in the same chain as `ADDRESS`: its record stores the function ID in the data field, the byte offset of the stored pointer in the type slot, and the next expression of the chain in `left`. A verifier rejects a target that is not in the functions section. At instantiation the runtime stores the function's code address, pointer-sized, at that offset; the interpreter's code address is the function ID. The new kind is an additive extension of the constant-expression record: images that never use it are unchanged.
+
+`INIT_STORE`, `INIT_GLOBAL_ADDRESS` and `INIT_FUNCTION_ADDRESS` (const-expr kinds 35, 36 and 37) are the initializer steps whose byte offset is a bound constant. They are valid only in a global initializer, in the same chain as `ADDRESS` and `FUNCTION_ADDRESS` (a chain may mix all five kinds, and a `BYTES` initializer's `left` may name one). Each record keeps the next step of the chain in `left` and the constant node that gives the byte offset in the initialized object in `right`; the data field holds the node whose value is stored (`INIT_STORE`, whose type slot is the scalar type that gives the stored width), the target global ID (`INIT_GLOBAL_ADDRESS`) or the target function ID (`INIT_FUNCTION_ADDRESS`). A global whose initializer is one of these starts zeroed with every step applied at instantiation, so the offset is `OFFSETOF` of a field, `SIZEOF` of an element times its index, or any sum of them, and the producer chooses no number that depends on the target. A verifier rejects a step whose offset or next step is not a node of the table, a store whose value is not a node of the table, and a function address whose target is not in the functions section; the runtime traps a step whose bound offset and width do not fit the object. The kinds are an additive extension of the constant-expression record: images that never use them are unchanged.
 
 The graph must be acyclic. Nodes are memoized during binding. Evaluation must use the semantic type's rules and detect division by zero, invalid shifts, overflow where the operation has a no-overflow contract, unrepresentable conversions, missing layouts, and unresolved symbols.
 
@@ -4166,7 +4169,7 @@ struct ConstExprRecord {
 };
 ```
 
-An operand is normally another `ConstantExprId`; `SIZEOF`, `ALIGNOF`, `OFFSETOF`, `ADDRESS`, and `FUNCTION_ADDRESS` carry the relevant entity ID in their operation-specific payload.
+An operand is normally another `ConstantExprId`; `SIZEOF`, `ALIGNOF`, `OFFSETOF`, `ADDRESS`, `FUNCTION_ADDRESS`, `INIT_GLOBAL_ADDRESS` and `INIT_FUNCTION_ADDRESS` carry the relevant entity ID in their operation-specific payload; `INIT_STORE` carries the node it stores.
 
 ## E.5 Constraint record
 
