@@ -26,44 +26,137 @@ internal bool scalarIsStaticField(ScalarLoweringState* state, SymbolId symbol)
 	return false;
 }
 
-/// Records the addresses of other static storage that the initial value [initializer] of the global
-/// [global] holds. Each target gets its own slot first, so the relocations of one global stay together
-/// in the pool, and a target that refers back to [global] finds it already there.
-bool scalarPlaceGlobalRelocations(
+/// Returns the one-based storage that describes [type], a by-value struct, class or fixed array, or zero.
+internal LoweringStorageId scalarDescribedStorage(ScalarLoweringState* state, SemanticTypeId type)
+{
+	SemanticTypeId declared = scalarAggregateStorageType(state, scalarUnqualifiedType(state, type));
+	scalarPrepareAggregateLayouts(state, type);
+	if (state.failed)
+		return (LoweringStorageId)0;
+	for (uint index = 0; index < state.builder.getStorageCount(); index++)
+	{
+		LoweringStorageDescriptor candidate = state.builder.getStorage(index);
+		if (candidate.getType() == declared
+			&& ((uint)candidate.getAggregate() != 0 || candidate.getElementCount() != 0))
+			return candidate.getId();
+	}
+	return (LoweringStorageId)0;
+}
+
+/// Appends one path step to the pool; false after reporting a failure.
+bool scalarAppendStaticPathStep(ScalarBodyState* state, LoweringFieldId field, LoweringStorageId storage,
+	uint index)
+{
+	LoweringStaticPathStep step = default;
+	step.field = field;
+	step.storage = storage;
+	step.index = index;
+	uint position = 0;
+	if (!state.shared.builder.appendStaticPathStep(step, out position))
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return false;
+	}
+	return true;
+}
+
+/// Records the values that the initial value [initializer] of the global [global] places: numbers and the
+/// addresses of other static storage or of functions, each at a path of fields and elements. Each address target
+/// gets its own slot first, so the steps of one global stay together in the pool, and a target that refers back to
+/// [global] finds it already there. [carrier] is the aggregate of an interface carrier global, or zero.
+bool scalarPlaceStaticInits(
 	ScalarBodyState* state,
 	LoweringGlobalId global,
 	SemanticConstantDescriptor initializer,
-	uint count)
+	uint count,
+	LoweringAggregateId carrier)
 {
 	for (uint index = 0; index < count; index++)
 	{
-		SemanticConstantRelocation relocation = state.shared.constants.getConstantRelocation(initializer, index);
-		if (relocation.function ? !relocation.selected
-			: (uint)scalarStaticFieldGlobal(state, relocation.target) == 0)
+		SemanticConstantItem placed = state.shared.constants.getConstantItem(initializer, index);
+		if (placed.scalar)
+			continue;
+		if (placed.function ? !placed.selected
+			: (uint)scalarStaticFieldGlobal(state, placed.target) == 0)
 			return false;
 	}
 	uint start = 0;
 	for (uint index = 0; index < count; index++)
 	{
-		SemanticConstantRelocation relocation = state.shared.constants.getConstantRelocation(initializer, index);
-		uint position = 0;
-		uint offset = relocation.offset;
-		if ((uint)relocation.slot != 0)
+		SemanticConstantItem placed = state.shared.constants.getConstantItem(initializer, index);
+		LoweringStaticInit step = default;
+		uint pathStart = state.shared.builder.getStaticPathCount();
+		uint pathCount = 0;
+		if ((uint)placed.slot != 0 || (carrier != (LoweringAggregateId)0 && placed.pathCount == 0))
 		{
 			// An interface carrier holds the data pointer first, then one word for each slot.
-			uint slotIndex = scalarInterfaceSlotIndex(state.shared, relocation.slotType, relocation.slot);
-			if (slotIndex == uint.MAX)
+			uint carrierField = 0;
+			if ((uint)placed.slot != 0)
 			{
-				scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+				uint slotIndex = scalarInterfaceSlotIndex(state.shared, placed.slotType, placed.slot);
+				if (slotIndex == uint.MAX)
+				{
+					scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+					return false;
+				}
+				carrierField = slotIndex + 1;
+			}
+			LoweringAggregateDescriptor carrierLayout = state.shared.builder.getAggregate((uint)carrier - 1);
+			if (carrierField >= carrierLayout.getFieldCount()
+				|| !scalarAppendStaticPathStep(state, (LoweringFieldId)(carrierLayout.getFirstField() + carrierField),
+					(LoweringStorageId)0, 0))
+				return false;
+			pathCount = 1;
+		}
+		else
+		{
+			for (uint position = 0; position < placed.pathCount; position++)
+			{
+				SemanticConstantPathStep path = state.shared.constants.getConstantPathStep(placed, position);
+				LoweringFieldId field = (LoweringFieldId)0;
+				LoweringStorageId storage = (LoweringStorageId)0;
+				if ((uint)path.field != 0)
+					field = scalarFieldForOwner(state.shared, path.field, path.container);
+				else
+					storage = scalarDescribedStorage(state.shared, path.container);
+				if (state.shared.failed || ((uint)field == 0 && (uint)storage == 0)
+					|| !scalarAppendStaticPathStep(state, field, storage, path.index))
+				{
+					if (!state.shared.failed)
+						scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+					return false;
+				}
+			}
+			pathCount = placed.pathCount;
+		}
+		step.pathStart = pathStart;
+		step.pathCount = pathCount;
+		if (placed.scalar)
+		{
+			LoweringScalarType scalar = default;
+			if (!scalarClassifyType(state.shared, placed.valueType, out scalar))
+			{
+				scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+					scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()),
+					LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
 				return false;
 			}
-			offset = (slotIndex + 1) * state.shared.target.getDataLayout().getPointerByteSize();
+			step.kind = LoweringStaticInitKind.SCALAR;
+			step.scalar = scalar;
+			step.bits = placed.bits;
 		}
-		if (!(relocation.function
-			? state.shared.builder.appendFunctionRelocation(offset,
-				scalarStubSymbol(state.shared, relocation.target), out position)
-			: state.shared.builder.appendRelocation(offset,
-				scalarStaticFieldGlobal(state, relocation.target), out position)))
+		else if (placed.function)
+		{
+			step.kind = LoweringStaticInitKind.FUNCTION_ADDRESS;
+			step.function = scalarStubSymbol(state.shared, placed.target);
+		}
+		else
+		{
+			step.kind = LoweringStaticInitKind.GLOBAL_ADDRESS;
+			step.target = scalarStaticFieldGlobal(state, placed.target);
+		}
+		uint position = 0;
+		if (!state.shared.builder.appendStaticInit(step, out position))
 		{
 			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
 			return false;
@@ -71,7 +164,7 @@ bool scalarPlaceGlobalRelocations(
 		if (index == 0)
 			start = position;
 	}
-	if (!state.shared.builder.setGlobalRelocations(global, start, count))
+	if (!state.shared.builder.setGlobalStaticInits(global, start, count))
 	{
 		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
 		return false;
@@ -94,21 +187,17 @@ internal LoweringGlobalId scalarStaticFieldGlobal(ScalarBodyState* state, Symbol
 			continue;
 		LoweringScalarType scalar = default;
 		SemanticTypeKind kind = state.shared.types.getType(field.getType()).getKind();
-		SemanticTypeLayout layout = getSemanticTypeLayout(state.shared.types, field.getType(),
-			state.shared.target);
 		SemanticTypeId storageType = field.getType();
 		bool expanded = scalarHasCompanion(state.shared, storageType);
 		LoweringAggregateId typedAggregate = default;
+		LoweringStorageId typedStorage = default;
 		if (expanded)
 		{
 			storageType = scalarPrepareReceiverContext(state.shared, storageType, symbol);
 			LoweringAggregateId globalAggregate = scalarMaterializedAggregate(state.shared, storageType);
 			if ((uint)globalAggregate != 0)
-			{
 				// The binder lays the global out from its aggregate.
-				layout = { SemanticLayoutStatus.AVAILABLE, 0, 0 };
 				typedAggregate = globalAggregate;
-			}
 		}
 		// A by-value struct or class, expanded value or fixed array is inline storage reached by
 		// address, so a method call on a class held by value passes that address as `this`.
@@ -124,17 +213,22 @@ internal LoweringGlobalId scalarStaticFieldGlobal(ScalarBodyState* state, Symbol
 				scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
 				return (LoweringGlobalId)0;
 			}
-			layout = { SemanticLayoutStatus.AVAILABLE, 0, 0 };
 			typedAggregate = carrier;
 		}
 		bool aggregate = kind == SemanticTypeKind.FIXED_ARRAY || kind == SemanticTypeKind.CLASS
 			|| scalarHasInlineStorage(state.shared, field.getType()) || expanded || interfaceStorage;
 		if (aggregate)
 			scalar = makeLoweringScalarType(LoweringScalarKind.POINTER, 0, true);
+		// The binder lays out a by-value struct, class or fixed array from its described storage.
+		if (aggregate && !expanded && !interfaceStorage)
+		{
+			typedStorage = scalarDescribedStorage(state.shared, field.getType());
+			if (state.shared.failed)
+				return (LoweringGlobalId)0;
+		}
 		if (kind == SemanticTypeKind.GENERIC_PARAMETER || storageType.isNone()
 			|| (!aggregate && !scalarClassifyType(state.shared, field.getType(), out scalar))
-			|| !layout.available()
-			|| ((uint)typedAggregate == 0 && (layout.byteSize == 0 || layout.byteAlignment == 0)))
+			|| (aggregate && (uint)typedAggregate == 0 && (uint)typedStorage == 0))
 		{
 			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
 				scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()),
@@ -144,20 +238,15 @@ internal LoweringGlobalId scalarStaticFieldGlobal(ScalarBodyState* state, Symbol
 		SemanticConstantDescriptor initializer = state.shared.constants == null ? default
 			: state.shared.constants.findFieldInitializer(symbol);
 		bool hasInitializer = (uint)initializer.symbol != 0;
-		// A brace list on static storage arrives as the bytes of its layout; an expanded value has
-		// another layout, so only the inline storage the source layout describes can take them.
-		const byte[] initialBytes = hasInitializer && aggregate && !expanded
-			&& initializer.kind == SemanticConstantKind.BYTES
-			? state.shared.constants.getConstantBytes(initializer) : default;
-		// The addresses of other static storage the initial value holds, placed over its bytes.
-		uint relocationCount = hasInitializer && !expanded && initializer.kind == SemanticConstantKind.BYTES
-			? state.shared.constants.getConstantRelocationCount(initializer) : 0;
-		// A list whose every byte is zero keeps no bytes: the storage already starts zeroed.
-		if (hasInitializer && aggregate && !expanded && initializer.kind == SemanticConstantKind.BYTES
-			&& initialBytes.length == 0 && relocationCount == 0)
+		// A brace list on static storage arrives as items that place values at paths; an expanded value has
+		// another shape, so only the inline storage the source shape describes can take them.
+		uint itemCount = hasInitializer && !expanded && initializer.kind == SemanticConstantKind.ITEMS
+			? state.shared.constants.getConstantItemCount(initializer) : 0;
+		// A list that places nothing keeps no items: the storage already starts zeroed.
+		if (hasInitializer && aggregate && !expanded && initializer.kind == SemanticConstantKind.ITEMS
+			&& itemCount == 0)
 			hasInitializer = false;
-		if (aggregate && hasInitializer && ((initialBytes.length == 0 && relocationCount == 0)
-			|| initialBytes.length > layout.byteSize))
+		if (aggregate && hasInitializer && itemCount == 0)
 		{
 			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
 				scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()),
@@ -169,14 +258,19 @@ internal LoweringGlobalId scalarStaticFieldGlobal(ScalarBodyState* state, Symbol
 			: initializer.kind == SemanticConstantKind.FLOATING
 				? initializer.floatingBits : (ulong)initializer.integerValue;
 		LoweringGlobalId appended = state.shared.builder.appendGlobal(symbol, storageType,
-			scalar, layout.byteSize, layout.byteAlignment, hasInitializer, bits, aggregate,
-			initialBytes, 0, typedAggregate);
+			scalar, 0, 0, hasInitializer, bits, aggregate, default, 0, typedAggregate);
 		if ((uint)appended == 0)
 		{
 			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
 			return appended;
 		}
-		if (relocationCount != 0 && !scalarPlaceGlobalRelocations(state, appended, initializer, relocationCount))
+		if ((uint)typedStorage != 0 && !state.shared.builder.setGlobalStorage(appended, typedStorage))
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return (LoweringGlobalId)0;
+		}
+		if (itemCount != 0 && !scalarPlaceStaticInits(state, appended, initializer, itemCount,
+			interfaceStorage ? typedAggregate : (LoweringAggregateId)0))
 			return (LoweringGlobalId)0;
 		return appended;
 	}
