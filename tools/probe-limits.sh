@@ -26,7 +26,7 @@
 # diagnostic, and fail when it crashes. The exit status is 0 only when every probe passed.
 #
 # The sizes are the guaranteed minimums: 63 levels of expression nesting, 127 levels of statement nesting,
-# and chains of 1024 operands, links or arms.
+# chains of 1024 operands, links or arms, and 16 distinct atoms in the requirements compared at once.
 set -u
 if [ $# -lt 2 ]; then sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; fi
 CAMPC=$1; STACK=$2; shift 2
@@ -53,7 +53,7 @@ while i < len(args):
     elif a == '--emit': emit = args[i + 1]; i += 2
     else: sys.exit('unknown option ' + a)
 
-EXPR, STMT, CHAIN = 63, 127, 1024
+EXPR, STMT, CHAIN, ATOMS = 63, 127, 1024, 16
 
 PRELUDE = '''int id(int v) => v;
 int inc(int v) => v + 1;
@@ -231,6 +231,27 @@ def chain_probe(kind, n):
         return main_source('', '\tint v = %d;\n' % (n - 1) + ret(text)), want(n - 1)
     raise ValueError(kind)
 
+def requirement_probe(n):
+    # A declaration whose requirement names n atoms is used by a caller under the same requirement: the compiler
+    # proves the use by enumerating the atoms of both. 16 distinct atoms are guaranteed to be decided.
+    atoms = ['A%d' % j for j in range(1, n + 1)]
+    guard = ' && '.join(atoms)
+    source = 'requires (' + guard + ') int need() { return 1; }\n'
+    source += 'requires (' + guard + ') int caller() { return need(); }\n'
+    source += 'export int main() { return 7; }\n'
+    return source, 7, ''.join('-d %s=false\n' % a for a in atoms)
+
+def vocabulary_probe(n):
+    # n different flags, each guarding one declaration and one use: no single proof compares more than one atom, so
+    # the number of flags a build names is not limited to the 16 of one proof.
+    atoms = ['B%d' % j for j in range(1, n + 1)]
+    source = ''
+    for a in atoms:
+        source += 'requires (%s) int need_%s() { return 1; }\n' % (a, a)
+        source += 'requires (%s) int use_%s() { return need_%s(); }\n' % (a, a, a)
+    source += 'export int main() { return 7; }\n'
+    return source, 7, ''.join('-d %s=false\n' % a for a in atoms)
+
 def probes():
     out = []
     def add(name, size, make): out.append((name, overrides.get(name, size), make))
@@ -252,18 +273,23 @@ def probes():
         add('over-true', EXPR + 1, lambda n: operand_probe('true', n))
         add('over-truemix', 31, lambda n: operand_probe('truemix', n, 1))
         add('over-stmt', STMT + 1, stmt_probe)
+        add('req-atoms', ATOMS, requirement_probe)
+        add('over-req-atoms', ATOMS + 1, requirement_probe)
+        add('req-vocabulary', 64, vocabulary_probe)
     if group in ('stress', 'all'):
         for kind in ('plus', 'and', 'member', 'postfix', 'elseif', 'ternary'):
             add('stress-' + kind, stress_n, lambda n, kind=kind: chain_probe(kind, n))
     return [p for p in out if only in p[0]]
 
 def write_probe(name, n, make, root):
-    source, expected = make(n)
+    made = make(n)
+    source, expected = made[0], made[1]
+    extra = made[2] if len(made) > 2 else ''
     directory = os.path.join(root, name)
     os.makedirs(directory, exist_ok=True)
     with open(os.path.join(directory, 'main.camp'), 'w', newline='\n') as f: f.write(source)
     with open(os.path.join(directory, 'probe.campbuild'), 'w', newline='\n') as f:
-        f.write('--nostdlib\n--artifact exec\n--name probe\nmain.camp\n')
+        f.write('--nostdlib\n--artifact exec\n--name probe\n' + extra + 'main.camp\n')
     return directory, expected
 
 def run_probe(name, n, make, root):
