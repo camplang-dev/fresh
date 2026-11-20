@@ -31,6 +31,33 @@ Generated `bin/`, `pub/`, `cache/`, and `tmp/` directories are ignored at every
 level. `extras/` will be introduced only when syntax-highlighting or IDE assets
 are ready to be maintained.
 
+## Quick start
+
+You need a bootstrap Release `campc` at or after the minimum version recorded in `tools/README.md` ("Minimum bootstrap
+version"). From a fresh clone, run the install script with the bootstrap's path (it also accepts `CAMP_BOOTSTRAP_TOOL`
+or `campc` on the path; on Windows use `tools\install.ps1 -Bootstrap PATH`):
+
+```sh
+tools/install.sh /path/to/bootstrap/campc
+```
+
+It builds `bin/campc` and installs the standard library into `lib/std` (about four minutes the first time), then runs
+Hello World as a check. `bin/campc` needs no environment variable: it finds `lib/std` beside its `bin` directory.
+
+Write and run a first program (`tmp/` is ignored by Git):
+
+```sh
+mkdir -p tmp/hello && cd tmp/hello
+printf -- '--artifact exec\n--name hello\nhello.camp\nhello_test.camp\n' > hello.campbuild
+printf 'export int main()\n{\n\tConsole.writeLine("HELLO WORLD");\n\treturn 0;\n}\n' > hello.camp
+printf 'requires (TEST_MODULE);\nnamespace Checks;\n\n@test\nvoid holds(thrown Std::Assertion*)\n{\n\tStd::assert(1 + 1 == 2);\n}\n' > hello_test.camp
+../../bin/campc run hello.campbuild
+../../bin/campc test hello.campbuild
+```
+
+`run` prints `HELLO WORLD`; `test` reports one passed test. See `projects/camp-compiler/modules/camp-cli/README.md`
+for the command line.
+
 ## Repository commands
 
 Set `CAMP_BOOTSTRAP_TOOL` to a bootstrap Release `campc` at or after the

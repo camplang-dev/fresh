@@ -157,10 +157,12 @@ this order:
 2. otherwise `lib/std` of the installation the running `campc` belongs to, the
    root beside the executable's `bin` directory.
 
-When the chosen location holds no `std-lib.campbuild`, a build that needs the
-library fails with a message naming `CAMP_HOME`, the installed `lib/std` and
-`--nostdlib`. No tracked file names a
-machine path.
+`tools/install.sh` (`tools/install.ps1` on Windows) installs the library there, so
+a user sets no variable. When the chosen location holds no `std-lib.campbuild`, a
+build that needs the library fails with a message that names both places,
+the `CAMP_HOME` one (or "not set") and the one beside the compiler, says which is
+used, and offers the fixes: the install script, `CAMP_HOME`, or `--nostdlib`. No
+tracked file names a machine path.
 
 A consumer sees every flag the library declares (`STD_FILE`, `STD_TIMER`,
 `STD_PLATFORM_HOOKS`) with the value the library was built with, and names them

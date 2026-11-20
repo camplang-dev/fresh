@@ -6,10 +6,13 @@ generated data within ignored `bin/`, `pub/`, `cache/`, or `tmp/` directories,
 avoid machine-specific configuration, and produce stable diagnostics suitable
 for automation.
 
-`build.sh`/`build.ps1`, `test.sh`/`test.ps1`, and
+`install.sh`/`install.ps1` install beta from a fresh clone (see "Install"
+below). `build.sh`/`build.ps1`, `test.sh`/`test.ps1`, and
 `validate.sh`/`validate.ps1` provide the repository entry points. The bootstrap
 wrappers require `CAMP_BOOTSTRAP_TOOL`; they never discover or modify alpha
-implicitly. `validate-public-docs.sh` fails when a public or exported compiler declaration lacks a `///` comment
+implicitly. `build.sh` and `build.ps1` build the default profile of every module
+and then the Release profile of `camp-cli`, so the Release `campc` that
+`install` and `run-cli-parity.sh` use is never older than the source. `validate-public-docs.sh` fails when a public or exported compiler declaration lacks a `///` comment
 (destructors and one-line field accessors are exempt). Structure, source, style, seeded-world, and plan validators remain
 individually callable so failures can be isolated without running a build.
 
@@ -78,6 +81,21 @@ library from the installation containing `CAMP_BOOTSTRAP_TOOL`, and offer update
 check and verify modes (see `projects/std-lib/README.md`). `validate.sh` runs the
 stamp verification, which needs no bootstrap.
 
+## Install
+
+`install.sh [BOOTSTRAP_CAMPC]` (`install.ps1 [-Bootstrap PATH]` on Windows) turns a fresh clone and a bootstrap Release
+`campc` into a working beta, with no environment variable set by the user:
+
+- It finds the bootstrap from, in order, the argument, `CAMP_BOOTSTRAP_TOOL` and `campc` on the path, and checks its
+  `--version` against the minimum version below. A missing, unusable or too-old bootstrap gets a message that names the
+  three places searched and the minimum.
+- It builds the Release `campc` with that bootstrap and installs it as `bin/campc` (`bin/campc.exe` on Windows).
+- It installs the standard library into `lib/std` (the sources and the build files that name them). `campc` finds
+  `lib/std` beside its own `bin` directory, so `CAMP_HOME` is not needed.
+- It runs Hello World with `bin/campc` and no `CAMP_HOME` as a last check.
+
+`bin/` and `lib/` are generated and ignored. A cold install on macOS takes about four minutes.
+
 ## Minimum bootstrap version
 
 The B8 segment requires a bootstrap Release `campc` that carries the prepared
@@ -126,8 +144,8 @@ entry points where the boundary is platform-sensitive:
   Owner: compiler maintainers. Revisit and remove when the Camp test runner can launch an installed
   executable with captured streams. `CAMPC` overrides the executable. Without `CAMPC` the script
   refuses to run (exit 2) when the Release binary is older than the newest tracked `.camp` file under
-  `projects/camp-compiler/modules/`, because `tools/build.sh` installs the default profile and leaves
-  that binary stale; build the Release profile first and state its path and build time with the result. A PowerShell twin is not written
+  `projects/camp-compiler/modules/`; `tools/build.sh` and `tools/install.sh` rebuild the Release profile, so run one of
+  them first, and state the binary's path and build time with the result. A PowerShell twin is not written
   yet; Windows runs the script from a POSIX shell.
 - `run-test-parity.sh` runs the `campc test` fixtures in `test-parity-fixtures/` (classes, factory, assertions; one run
   per line of each `cases.txt`) through beta's `campc` and the bootstrap named by `CAMP_BOOTSTRAP_TOOL`, and

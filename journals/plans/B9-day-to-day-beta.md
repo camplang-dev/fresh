@@ -221,13 +221,25 @@ Tests:
 
 Completion criteria:
 
-- [ ] One script turns a fresh clone plus a bootstrap Release into a working
+- [x] One script turns a fresh clone plus a bootstrap Release into a working
   `beta/bin/campc` and `beta/lib/std` with no environment variables, on macOS,
   Windows and WSL.
-- [ ] A missing or too-old bootstrap gets a message naming the three places
+- [x] A missing or too-old bootstrap gets a message naming the three places
   searched and the minimum version.
-- [ ] The README quick start works as written.
-- [ ] A commit with trailer `Beta-Stage: B9.1` is reachable from `HEAD`.
+- [x] The README quick start works as written.
+- [x] A commit with trailer `Beta-Stage: B9.1` is reachable from `HEAD`.
+
+Outcome: `tools/install.sh` and `tools/install.ps1` build the Release `campc` into
+`bin/` and install the library sources into `lib/std` (both ignored), then run
+Hello World with no `CAMP_HOME`. A cold install on macOS takes about four
+minutes. The script ran from a clean copy on macOS, and on Windows and WSL from
+the same tree, with the bootstrap `v0.14.0-preview.1+d3bbd8a2`; the README quick
+start ran as written on macOS. The missing-library message names the
+`CAMP_HOME` place and the place beside the compiler. `tools/build.sh` and
+`build.ps1` now also build the Release profile of `camp-cli`, so that binary is
+never stale. `lib/std` holds sources only until B9.4 adds the portable `.wir`;
+`camp-lsp` joins the script in B9.9. A plain `new List<int>()` in `main` crashes
+`campc run` (tix 000a), so the library-using check uses an allocation-free call.
 
 ## B9.2 — Command line
 

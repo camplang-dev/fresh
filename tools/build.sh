@@ -20,6 +20,8 @@ tool="${CAMP_BOOTSTRAP_TOOL:?set CAMP_BOOTSTRAP_TOOL}"
 (cd "$repo_root/projects/camp-compiler/modules/camp-workspace" && "$tool" build camp-workspace.campbuild)
 (cd "$repo_root/projects/camp-compiler/modules/camp-service" && "$tool" build camp-service.campbuild)
 (cd "$repo_root/projects/camp-compiler/modules/camp-cli" && "$tool" build camp-cli.campbuild)
+# The Release profile too, so the Release binary that run-cli-parity.sh and install.sh use is never older than the source.
+(cd "$repo_root/projects/camp-compiler/modules/camp-cli" && "$tool" build camp-cli.campbuild --profile RELEASE)
 compiler_bin="$repo_root/projects/camp-compiler/bin"
 compiler_artifact=''
 while IFS= read -r -d '' candidate; do
