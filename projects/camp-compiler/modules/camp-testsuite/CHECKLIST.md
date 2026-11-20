@@ -678,6 +678,7 @@ Sources: [S05] in full; [S03] — lifetime erasure; [S06] — Generic Boundaries
 - [x] **12-1-35-sealedImplementerHeapField** (O, PASSING) — A `sealed` class that implements an interface converts to the interface pointer and is stored in a field of a heap object, and the call through the field reaches the implementation: a sealed and a non-sealed holder, a sealed implementer of `Check<byte>`, a sealed class derived from an implementing base, a field reassigned from one implementer to another, and a generic holder calling through a `Check<T>*` field (matrix finding H, BUG-397, BUG-405).
 - [x] **12-1-36-stackLocalReturnedByCopy** (O, PASSING) — A bare by-value `stackalloc` local named in `return` is returned as a copy of the object, as `yield` does; the generic result reaches the caller. Bootstrap: accepted, same output (5 0). Owner ruling Q-11 (steering-05).
 - [x] **12-1-37-stackLocalAddressReturnRejected** (E, PASSING) — The address of a by-value `stackalloc` local is not returnable. Bootstrap: also rejects ("tied to local storage"). Owner ruling Q-11 (steering-05).
+- [x] **12-1-38-escapedStorageElementRead** (O, PASSING) — An element read through an escaped pointer field or an escaped slice is escaped: it is returned as `escaped`, stored in an `out escaped` value and kept in an escaped class field (Q-07, Q-10 steering-10).
 
 ## 13. Generics, capabilities, and materialized results — `13-generics/`
 

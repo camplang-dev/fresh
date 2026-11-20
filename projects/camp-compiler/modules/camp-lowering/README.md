@@ -101,8 +101,9 @@ The current WIR bridge is deliberately narrower than this representation:
 target without `HAS_INT64` refuses to bind a function that uses it, naming the function and its location
 (Waystone `INT64_ARITHMETIC_UNAVAILABLE`).
 
-Aggregate storage descriptors carry target-selected size, alignment, aggregate
-identity when applicable, and `FIXED`, `ESCAPED`, and ownership facts. They are
+Aggregate storage descriptors carry the aggregate's identity when applicable and its `FIXED`, `ESCAPED`
+and ownership facts. Size and alignment are not part of the descriptor: they are symbolic (`sizeof`/layout
+conditions of the Waystone image) and the target binds them at start-up. They are
 implementation records only: authored and B7.1-expanded lifecycle declarations
 remain the only Camp-addressable identities. Local lowering records allocation
 ownership, emits `FREE` after an explicit `delete`, and releases remaining
