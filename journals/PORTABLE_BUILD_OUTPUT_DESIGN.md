@@ -216,6 +216,100 @@ target-dependent value is folded into metadata.
 6. `run` and `test` load `.wir` and materialize it for the host the same way whether it
    came from this build or from disk (stage work item 4).
 
+### 4.7 Bound-width integer types (Q-11, owner ruling in steering 10)
+
+`alias time_t = configured(SYSABI_GLIBC && ARCH_X86): int, nint;` selects a different scalar on
+different targets. The owner's ruling: one WIR type whose width and signedness the target chooses at
+start-up, for chains whose arms are all integer scalars; a diagnostic for every other chain that names a
+target fact; build-time selection, unchanged, for chains whose conditions name no target fact. This is
+how `nint` already works (4.1), extended from "the pointer width" to "the arm the chain selects".
+
+**Which chains.** After the producer substitutes each flag's formula or default (section 4.4), the arms
+of an alias chain carry predicates over target atoms and constants. Arms whose predicate is constant
+false are dropped; a constant-true arm ends the chain (a later arm is unreachable). If no target atom is
+left, the first true arm is picked at build time and the alias is an ordinary alias (golden `02-1-14`).
+Otherwise the chain is a *bound-width integer* when every remaining arm canonicalizes to one of `sbyte`,
+`byte`, `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `nint`, `nuint`; an arm that is itself a
+target-dependent chain is flattened (its arms follow, each under the conjunction of the outer arm's
+predicate and its own). Any other arm (a character type, `bool`, a float, a pointer, a struct, a type
+that carries a spec) gets `SEMANTIC_ALIAS_TARGET_CHAIN_UNSUPPORTED`, which names the alias and says such
+chains are not supported yet. Specifier aliases (`alias _api = configured(...): ...`) are a different
+declaration and keep their rules (dev language 03). Aliases are transparent: two aliases with the same
+ordered (predicate, arm) list are the same type, and an alias of a bound alias is that type.
+
+**The WIR record.** Two new type kinds in the `TYPES` section, `WirTypeKind.BOUND_INT = 6` and
+`BOUND_ARM = 7`. A `BOUND_INT` record is the type everything else names (a field, register, parameter,
+return or array element type). Its `relatedType` slot is the id of the first `BOUND_ARM`; its other
+slots are zero. A `BOUND_ARM` record carries one integer primitive in its `primitive` slot, the id of the
+next arm in `relatedType` (zero for the last), and a type condition (kind 1, owner 0) holding the arm's
+*exclusive* predicate: `P_i && !P_1 && ... && !P_(i-1)`, and the last arm `!P_1 && ... && !P_(n-1)`.
+Exclusive predicates make "the arm chosen" mean the one active arm, so no new selector, no new section
+and no new constant kind is needed, and the order of the source is kept by the list. Records are
+canonical: an arm is emitted only in a chain; a chain of one arm is not emitted (the arm is the type).
+
+**How the binder settles it.** `loadTypes` already skips inactive type records. For each `BOUND_INT`
+head, binding walks the arm list in the image, finds the one arm that is active, and binds the head as a
+`PRIMITIVE` of that arm's primitive: `byteSize`, `alignment` and `executionClass` come from
+`wirTargetPrimitive*` as for any primitive. Zero active arms is `BOUND_TYPE_NO_ARM`, more than one is
+`BOUND_TYPE_AMBIGUOUS_ARM` (both name the head and the facts of the arm predicates); each is a bind error
+for that target, so the image stays loadable on targets where every chain resolves. After binding,
+nothing downstream (layout, constants, runtime, materialize, the C emitter) sees a bound type, so
+`sizeof`, `alignof`, `offsetof` over a struct holding one, arithmetic wrap-around, `LOG` rendering and
+native calls need no code of their own. The inactive arms are never bound and so contribute no
+obligation.
+
+**The verifier** (target-free) checks structure only: a `BOUND_ARM` names an integer primitive (not
+`NONE`, `B1`, `VOID`, `F32`, `F64`); an arm list is acyclic, at most 16 long, and each arm belongs to
+exactly one head; a head is not an arm and an arm is never named by a register, field, parameter, return
+or array element (only by the list); every arm carries a condition. Where an instruction needs a class
+(`LOG` of kind signed, unsigned or hex, the atomic value types), a head has the class its arms agree on;
+an arm list that mixes signed and unsigned arms is accepted for hex, bool and the signedness-neutral
+instructions (move, load, store, add, sub, mul, and, or, xor, shl, neg, equality) and rejected for the
+others. The reference rule (`conditions-v1.md`) does not apply to the list link: a head never needs its
+arms active.
+
+**Analysis.** One semantic type, `SemanticTypeKind.BOUND_INTEGER`, holds the ordered arms (predicate
+and arm type) and is created by `canonicalType` for such a chain; the declaration is analyzed once and
+nothing is copied per arm. Arithmetic and conversions on it are *typed against every arm, for
+diagnostics, and emitted once*:
+
+- **Operators** `+ - * & | ^ << ==  !=`, unary `- ~`, assignment and copy: the operation is typed once
+  per arm with the bound type replaced by the arm. When every arm gives one result type, that is the
+  result type; when each arm's result is the arm's own type, the result is the bound type; any other
+  case is `SEMANTIC_BOUND_INTEGER_RESULT_DEPENDS`, which lists the arms and asks for a cast.
+- **Sign-dependent operations** (`/ % >> < <= > >=`, a widening conversion, a conversion to a floating
+  type): allowed only when every arm has the same signedness; otherwise
+  `SEMANTIC_BOUND_INTEGER_SIGN_DEPENDENT` names the alias and the arms. Chains in the library today
+  that mix them (`dev_t`: `int`/`ulong`, `clockid_t`: `uint`/`int`) are used only to store, pass and
+  compare for equality.
+- **Conversions** to and from a bound type are classified against every arm (arm against the other
+  side, or against every arm of the other side); the strictest classification wins, and when arms
+  disagree the diagnostic says the conversion is target-sensitive and on which arms it differs (Q-03,
+  dev semantics 12, "Conversion Policy Tables"). A constant converted to or from a bound type is
+  range-checked against every arm. `sizeof(T)` of the bound type is the bound constant `SIZEOF(head)`;
+  `alignof` and a struct's `offsetof` likewise.
+- **Lowering** has one scalar kind, *bound integer*, which names the head. It chooses instructions the
+  way a native-width scalar does (4.1): the ordering of a bound integer against a fixed width uses the
+  smallest and largest width any arm can have (`semanticPrimitiveMinimumBits` and
+  `semanticPrimitiveMaximumBits` over the arms), so a conversion that is a widening on every arm is
+  one and every other is the narrowing form.
+
+**What PC-1 to PC-4 cover.** PC-1: `canonicalType`, `resolveSpecAlias` and the alias code take no
+target; the new diagnostics and the arm walk are in modules PC-1 already scans, so a target fact read
+there fails the scan. PC-2: one `.wir` holding a field, a parameter, a local and a `sizeof` of a chain
+(taken from the library: `time_t`) is materialized for a 4-byte and an 8-byte pointer target on glibc
+and on Darwin; each case checks the chosen arm (size, offset of the next field, wrap-around of an
+addition at the bound width) and `BOUND_TYPE_NO_ARM` for a target where no arm is active. PC-3: the
+library's `.wir` holds the seven chains (`time_t`, `off_t`, `mode_t`, `ino_t`, `dev_t`, `blkcnt_t`,
+`clockid_t`) as `BOUND_INT` records, and the test lists them. PC-4: the PC-2 program runs from disk and
+in memory with the same output and status.
+
+**Waystone work, the same round as Q-08's records:** the WIR specification (`9.2` and the type-record
+description), `wir_semantics.camp` (kinds, diagnostics), the emitter API (`addBoundIntType`,
+`addBoundArmType`), verifier, binder, `.wirs` read and write (a `bound { ... }` form), and tests for
+each; runtime and materializer are exercised by tests only. Cost: about 6-9 hours Waystone plus 8-12
+hours Camp (semantics 4, lowering 2, emission 1, service tests and library 3); S4 closes after it.
+
 ## 5. Plumbing, the host target, and PC-1's allow-list
 
 **Removed from the build path:** `compilationSelectTarget`, the selected target in
@@ -325,5 +419,7 @@ feeding them symbolic layouts.
 - `MODULE_LOADING_CONTRACT.md` section 7 item 7: flag formulas are substituted into
   predicates and recorded in `camp.flags`; the loader evaluates predicates, not flags.
 - Section 10 (PC table): PC-1's allow-list as in section 5.
+- WIR specification section 9.2 and the type-record description, and `wstn-waystone` docs: the
+  bound-width integer kinds (section 4.7).
 - `camp-cli/README.md`, `wstn-waystone/journals/open-items.md` row 1 (closed when S1 lands),
   the B9 plan's B9.4 "Outcome".
