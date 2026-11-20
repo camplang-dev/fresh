@@ -14,5 +14,5 @@ Waystone remains independently versioned and released. Camp releases may pin a
 compatible Waystone revision but do not replace Waystone's product identity.
 
 The temporary alpha sponsored-source file mapping remains in `source-files.tsv`
-until B9 completes that migration. The standard library is tracked by the
+until B10P.4 completes that migration. The standard library is tracked by the
 synchronization stamp `projects/std-lib/std-sync.stamp` instead.

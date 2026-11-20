@@ -9,7 +9,10 @@ Architecture: `1-self-hosting-program-plan.md`,
 
 Segments and stages execute in numeric order unless the active segment
 explicitly permits safe parallel work. B8N, inserted by owner decision on
-2026-11-15, runs after B8 and before B9. Before starting a stage:
+2026-11-15, runs after B8 and before B9. B9 and B10 were rewritten by owner
+decision on 2026-11-19: B10 runs as four sub-segments in the order B10D,
+B10P, B10N, B10F, each with its own plan, table and gate, and B11 starts after
+the last of them. Before starting a stage:
 
 1. read the entire stage and its segment gate;
 2. confirm every prerequisite stage is checked here;
@@ -24,9 +27,13 @@ To finish a stage:
 4. perform at least one commit with trailer `Beta-Stage: Bn.s`; and
 5. only then check the corresponding stage below.
 
-Segment completion additionally requires its full gate, three-platform suite
-where the segment declares one, README/comment review, debt/refactoring ledger,
-and a clean criterion-accounting report. An unchecked stage or criterion is not
+Segment completion additionally requires its full gate, the platform tests
+the segment declares, README/comment review, debt/refactoring ledger,
+and a clean criterion-accounting report. From B9 on (owner rules of 2026-11-17
+and 2026-11-19), platform-independent tests, goldens above all, run on macOS
+only, and Windows and WSL get builds; a stage that needs platform-specific
+tests (native artifacts, ABI checks, the B9 cross-host portability checks)
+names them. An unchecked stage or criterion is not
 implicitly deferred. Use the canonical `NO_LONGER_RELEVANT`, `SUBSUMED`, or
 `APPROVED_OMISSION` records when a reviewed plan change genuinely requires one.
 
@@ -61,8 +68,11 @@ guarantees.
 | B7 | 9% | 67% | Complete interpreted Camp lowering, portable WIR, build, and run |
 | B8 | 7% | 74% | Beta test runner and the shared C-free stdlib compiled and tested by beta |
 | B8N | — | — | Waystone interpreter executes WIR as the host does (inserted 2026-11-15; outside the original shares) |
-| B9 | 8% | 82% | Composed WIR/package graphs and LSP day-to-day readiness |
-| B10 | 13% | 95% | Package publication, advanced execution, AOT, and public clients |
+| B9 | 10% | 84% | Day-to-day beta: install, command line, portable WIR, `.wir` references, language server (rewritten 2026-11-19) |
+| B10D | 2% | 86% | Debugging and coverage |
+| B10P | 3% | 89% | Packages |
+| B10N | 4% | 93% | Native artifacts |
+| B10F | 2% | 95% | Public clients, v1 API freeze, hardening |
 | B11 | 5% | 100% | Self-hosting, product releases, recovery, and authority cutover |
 
 The midpoint lies between B5 and B6: the planned cumulative work moves from 46%
@@ -84,8 +94,11 @@ dependency role; this map does not authorize empty scaffolding.
 | B7 | `camp-symbols`, `camp-expansion`, `camp-semantics`, `camp-metadata`, `camp-lowering`, `camp-wir`, `camp-service`, `camp-cli`; minimum surviving stdlib console/string slice; `LOG`-opcode additions to `wstn-core`, `wstn-verify`, `wstn-wirs`, `wstn-runtime`, `wstn-cli`, `wstn-tool`, `wstn-pack`, `wstn-aot` (Stages B7.15-B7.19) |
 | B8 | `camp-test`, `camp-build`, `camp-semantics`, `camp-lowering`, `camp-service`, `camp-cli`; synchronized `std-lib` and its beta build file; root synchronization tools |
 | B8N | `wstn-runtime`, `wstn-target`, `wstn-target-avr`, `wstn-target-flat64`, `wstn-cli`; runtime API callers in `camp-wir`, `camp-service`, `camp-cli` |
-| B9 | `camp-packages`, `camp-workspace`, `camp-wir`, `camp-service`, `camp-cli`, `camp-lsp`, `ext-ansiterm`, `ext-argparser`, `ext-json` |
-| B10 | package publication services; `camp-debug`, `camp-dap`, `wstn-aot`, `wstn-object`, `wstn-pack`, concrete target packages, `camp-publish`, static Waystone runtime artifacts, and foreign-client samples |
+| B9 | root `tools/` install scripts; `camp-cli`, `camp-service`, `camp-build`, `camp-symbols`, `camp-semantics`, `camp-expansion`, `camp-lowering`, `camp-wir`, `camp-metadata`, `camp-workspace`, new `camp-lsp`; `wstn-emit`, `wstn-bind`, `wstn-materialize`, `wstn-runtime`, `wstn-verify`, `wstn-core` (portable selection and module loading); build fixes in `ext-ansiterm`, `ext-argparser`, `ext-json` |
+| B10D | `camp-debug`, `camp-dap`, `camp-service`, `camp-cli` (`cover`), `camp-lsp`; `wstn-runtime` debugging and replacement |
+| B10P | `camp-packages`, `camp-build`, `camp-cli` (`restore`, `package`), `camp-lsp`, `wstn-pack`, `ext-ansiterm`, `ext-argparser`, `ext-json` |
+| B10N | `wstn-aot`, `wstn-object`, concrete target packages, `camp-publish`, static Waystone runtime artifacts |
+| B10F | `camp-service` API freeze, `camp-cli`, `camp-lsp`, the legacy IDE service, foreign-client samples and the C# wrapper |
 | B11 | `wstn-c99`, product release tools/docs, bootstrap and release manifests |
 
 ### 2.2 Canonical criterion traceability
@@ -99,32 +112,32 @@ is the authority for closure.
 | Program `ENG.*` | every segment gate; final audit B11.8–B11.9 |
 | Program `P0.*` | B1 |
 | Program `P1.*` | B2–B4, completed/productized in B9 and B11 |
-| Program `P2.*` | B5–B6 and resource qualification B10 |
-| Program `P3.*` | B7–B8 and executable WIR composition B9 |
-| Program `P4.*` | day-to-day LSP/client closure B9; publication/native/public clients B10 |
+| Program `P2.*` | B5–B6 and resource qualification B10F |
+| Program `P3.*` | B7–B8; portable output and executable WIR composition B9 |
+| Program `P4.*` | day-to-day (direct `.wir` references, language server) B9; debugging B10D; packages B10P; native B10N; public clients and freeze B10F |
 | Program `P5.*` | B11 |
 | Program `PF.*` | cumulative B1–B11; closure B11.8–B11.10 |
 | Waystone `WIR.*`, `META.*` | B2 |
 | Waystone `COND.*`, `TGT.*` | B3 |
 | Waystone `RUN.*` | foundation B4, completed before lowering in B6; host-memory model B8N |
-| Waystone `ATOM.*` | B4, stdlib consumption B8, AOT conformance B10 |
+| Waystone `ATOM.*` | B4, stdlib consumption B8, AOT conformance B10N |
 | Waystone `LOG.*` | B7 (Stages B7.15-B7.19) |
-| Waystone `AOT.*` | B10 |
+| Waystone `AOT.*` | B10N |
 | Waystone `TOOL.*` | B2, semantic WIRS/CLI B4, polished/frozen B11.1 and release smoke B11.6 |
 | Waystone `C99.*` | B11.1 |
 | Waystone `REL.*` | B11.2, B11.6–B11.7 |
-| Waystone `QUAL.*`, `WG*.*`, `WF.*` | B1–B4/B10 segment gates and B11.1–B11.9 |
+| Waystone `QUAL.*`, `WG*.*`, `WF.*` | B1–B4, B9 and B10 sub-segment gates, and B11.1–B11.9 |
 | Compiler `SYN.*` | B5 |
 | Compiler `SEM.*`, `INC.*` | B6 |
-| Compiler `META-C.*` | B6, native companions/mismatch checks B9 |
-| Compiler `WIR-C.*`, `EXEC.*` | B7, stdlib/test execution B8, composed WIR B9 |
+| Compiler `META-C.*` | B6, compiled-reference consumption B9, native companions/mismatch checks B10N |
+| Compiler `WIR-C.*`, `EXEC.*` | B7, stdlib/test execution B8, portable output and composed WIR B9 |
 | Compiler `LOGC.*` | B7 (Stages B7.20-B7.22) |
-| Compiler `DBG.*` | B6 Waystone substrate, Camp projection/DAP B10 |
-| Compiler `API.*`, `FFI.*` | foundations B5–B9, freeze/foreign clients B10 |
-| Compiler `FRONT.*` | CLI foundations B7–B9, LSP B9, remaining clients B10 |
-| Compiler `STDC.*` | source rewrite in the bootstrap's library before B8; beta compilation and qualification B8; WASI execution B10.13; AOT/interpreter parity B10 |
-| Compiler `PKG.*` | B6, executable/package consumption B9, publication B10 |
-| Compiler `ROB.*`, `COMPAT.*` | introduced in B2–B7, exercised B8–B9, hardened/frozen B10 |
+| Compiler `DBG.*` | B6 Waystone substrate, Camp projection/DAP B10D |
+| Compiler `API.*`, `FFI.*` | foundations B5–B9, native callbacks B10N, freeze/foreign clients B10F |
+| Compiler `FRONT.*` | CLI foundations B7–B9, LSP B9, debug/cover lenses B10D, remaining clients B10F |
+| Compiler `STDC.*` | source rewrite in the bootstrap's library before B8; beta compilation and qualification B8; portable library `.wir` B9.4; WASI execution B10N.7; AOT/interpreter parity B10N |
+| Compiler `PKG.*` | B6, compiled `.wir` references B9, package consumption and publication B10P |
+| Compiler `ROB.*`, `COMPAT.*` | introduced in B2–B7, exercised B8–B9, hardened/frozen B10F |
 | Compiler `ENG-C.*`, `CG*.*` | each applicable gate; final audit B11.8–B11.9 |
 | Compiler `BOOT.*` | B11.3–B11.5 and B11.7–B11.10 |
 | Compiler `CF.*` | cumulative B1–B11; closure B11.8–B11.10 |
@@ -282,7 +295,7 @@ Completed stages retain their historical estimate columns:
 
 The C-free standard-library rewrite is done in the bootstrap's repository
 before B8 starts. B8 synchronizes that source and makes beta compile and test
-it. WASI execution of the library is owned by B10.13.
+it. WASI execution of the library is owned by B10N.7.
 
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
@@ -299,9 +312,9 @@ it. WASI execution of the library is owned by B10.13.
 
 Owner decision 2026-11-15: four library tests that need native execution were
 deferred to B8N.9 (the B8 plan's "Deferred to B8N.9" list); B8N.9 completed
-all four, so no library test is deferred at the B8 gate. Package WIR
-for the library (formerly B8.8a) is B9.1a. Owner decision 2026-11-17:
-the musl and WASI target levels (formerly B8.10) are B10.12.
+all four, so no library test is deferred at the B8 gate. The portable
+library `.wir` (formerly B8.8a, then B9.1a) is B9.4. Owner decision 2026-11-17:
+the musl and WASI target levels (formerly B8.10, then B10.12) are B10N.6.
 
 - [x] **B8 segment gate complete**
 
@@ -329,52 +342,124 @@ interpreter lock for native threads.
 
 - [x] **B8N segment gate complete**
 
-### B9 — Composable WIR, packages, and LSP day-to-day readiness
+### B9 — Day-to-day beta
+
+Rewritten by owner decision on 2026-11-19 (`B9-day-to-day-beta.md`). Owner
+decision 1: every `.wir` is portable; layouts, `sizeof` and `configured(...)`
+are settled at startup, never at build.
 
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
-| [ ] | B9.1 | Freeze executable WIR composition roles and identities | 3 | 8 | 7 | 10 |
-| [ ] | B9.1a | Compile the shared standard library to package WIR (from B8.8a) | 8 | 9 | 5 | 9 |
-| [ ] | B9.2 | Consume compiled WIR through direct project references | 7 | 9 | 4 | 10 |
-| [ ] | B9.3 | Complete package-reference WIR selection and restore integration | 6 | 8 | 5 | 9 |
-| [ ] | B9.4 | Implement multi-WIR interpreter materialization and dependency closure | 8 | 9 | 4 | 10 |
-| [ ] | B9.5 | Complete build/run/test over mixed source/WIR dependency graphs | 5 | 7 | 5 | 8 |
-| [ ] | B9.6 | Complete sponsored Ext projects as portable packages | 7 | 7 | 3 | 7 |
-| [ ] | B9.7 | Inventory bootstrap LSP parity and close compiler-query gaps | 3 | 8 | 8 | 9 |
-| [ ] | B9.8 | Implement LSP transport, lifecycle, synchronization, and diagnostics | 6 | 7 | 4 | 8 |
-| [ ] | B9.9 | Implement LSP navigation and editing intelligence | 9 | 8 | 3 | 9 |
-| [ ] | B9.10 | Harden LSP multi-root/package/stale/cancellation/resource behavior | 6 | 8 | 5 | 8 |
-| [ ] | B9.11 | Close LSP parity and the day-to-day development gate | 3 | 7 | 9 | 10 |
+| [ ] | B9.1 | Install with one script into `bin/` and `lib/std` | 2 | 3 | 6 | 6 |
+| [ ] | B9.2 | Settle the command line and its configuration errors | 4 | 4 | 5 | 7 |
+| [ ] | B9.3 | Define module identities and the loading contract | 3 | 8 | 7 | 10 |
+| [ ] | B9.4 | Make every build's WIR portable (defect fix, Camp and Waystone) | 9 | 10 | 6 | 10 |
+| [ ] | B9.5 | Reference compiled `.wir` and reuse project outputs at build time | 7 | 9 | 5 | 10 |
+| [ ] | B9.6 | Load several `.wir` modules at startup | 6 | 8 | 5 | 9 |
+| [ ] | B9.7 | Shake down ordinary programs, the Ext libraries and run-time bugs | 5 | 7 | 9 | 7 |
+| [ ] | B9.8 | Add the compiler queries an editor needs | 7 | 8 | 4 | 9 |
+| [ ] | B9.9 | Implement `camp-lsp` to the bootstrap's parity | 8 | 7 | 5 | 8 |
+| [ ] | B9.10 | Close parity, cross-host portability and the day-to-day gate | 3 | 7 | 9 | 10 |
 
 - [ ] **B9 segment gate complete**
 
-### B10 — Package publication, advanced execution, native artifacts, and public clients
+### B10 — Debugging, packages, native artifacts, and public clients
+
+Rewritten by owner decision on 2026-11-19
+(`B10-debugging-packages-native-and-clients.md`). Four sub-segments run in
+order; each has its own plan and gate. The B10 box below is checked after
+the B10F gate.
+
+#### B10D — Debugging and coverage
 
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
-| [ ] | B10.1 | Decide and freeze package publication scope and vocabulary | 2 | 8 | 9 | 9 |
-| [ ] | B10.2 | Implement portable package packing, publishing, acquisition, and recovery | 8 | 8 | 5 | 9 |
-| [ ] | B10.3 | Implement coverage and bounded execution tracing | 6 | 7 | 4 | 7 |
-| [ ] | B10.4 | Implement Camp source debugging and typed inspection | 8 | 9 | 5 | 9 |
-| [ ] | B10.5 | Implement read-only evaluation and compatible edit-run | 6 | 9 | 5 | 9 |
-| [ ] | B10.6 | Implement the DAP adapter | 5 | 6 | 4 | 7 |
-| [ ] | B10.7 | Freeze extension-owned AOT request/plan/result contracts | 4 | 10 | 8 | 10 |
-| [ ] | B10.8 | Implement shared native lowering/legalization and interpreter conformance | 10 | 10 | 5 | 10 |
-| [ ] | B10.9 | Implement COFF objects and Windows linking | 8 | 9 | 10 | 9 |
-| [ ] | B10.10 | Implement ELF32/ELF64 objects and Linux linking | 8 | 9 | 9 | 9 |
-| [ ] | B10.11 | Implement Mach-O x64/arm64 objects and macOS linking | 8 | 9 | 9 | 9 |
-| [ ] | B10.12 | Prove the musl and WASI target levels | 3 | 7 | 9 | 8 |
-| [ ] | B10.13 | Implement WASI artifact support | 6 | 8 | 7 | 8 |
-| [ ] | B10.14 | Complete native multi-input closure, libraries, companions, and manifests | 8 | 9 | 6 | 9 |
-| [ ] | B10.15 | Complete Camp native build/publication and no-C packaging | 8 | 9 | 7 | 10 |
-| [ ] | B10.16 | Generate C declarations and qualify static Waystone embedding | 7 | 8 | 7 | 9 |
-| [ ] | B10.17 | Complete the GC-friendly C# wrapper | 6 | 7 | 5 | 7 |
-| [ ] | B10.18 | Complete the basic legacy IDE and legacy resource profiles | 7 | 8 | 9 | 8 |
-| [ ] | B10.19 | Finish the production CLI and freeze the v1 compiler API/ABI | 6 | 9 | 8 | 10 |
-| [ ] | B10.20 | Harden concurrency, cancellation, hostile input, and artifact atomicity | 7 | 9 | 10 | 10 |
-| [ ] | B10.21 | Close the advanced-product matrix and refactoring gate | 3 | 8 | 10 | 10 |
+| [ ] | B10D.1 | Implement coverage, tracing and `campc cover` | 6 | 7 | 4 | 7 |
+| [ ] | B10D.2 | Implement Camp source debugging and typed inspection | 8 | 9 | 5 | 9 |
+| [ ] | B10D.3 | Implement read-only evaluation and compatible edit-run | 6 | 9 | 5 | 9 |
+| [ ] | B10D.4 | Implement the DAP adapter | 5 | 6 | 4 | 7 |
+| [ ] | B10D.5 | Add the debug and cover CodeLens and coverage decorations | 2 | 4 | 4 | 5 |
+| [ ] | B10D.6 | Close the debugging and coverage gate | 2 | 5 | 8 | 7 |
 
+- [ ] **B10D sub-segment gate complete**
+
+#### B10P — Packages
+
+| Done | Stage | Work | Vol | Dif | Agent | Crit |
+|---|---|---|---:|---:|---:|---:|
+| [ ] | B10P.1 | Decide and freeze the package contract and vocabulary | 2 | 8 | 9 | 9 |
+| [ ] | B10P.2 | Consume and restore locked packages | 6 | 8 | 5 | 9 |
+| [ ] | B10P.3 | Pack, publish, acquire and recover packages | 8 | 8 | 5 | 9 |
+| [ ] | B10P.4 | Make the Ext libraries packages; one argument grammar; `#build` | 7 | 7 | 3 | 7 |
+| [ ] | B10P.5 | Extend the language server to packages and multi-root workspaces | 4 | 7 | 5 | 7 |
+| [ ] | B10P.6 | Close the packages gate | 2 | 5 | 8 | 7 |
+
+- [ ] **B10P sub-segment gate complete**
+
+#### B10N — Native artifacts
+
+| Done | Stage | Work | Vol | Dif | Agent | Crit |
+|---|---|---|---:|---:|---:|---:|
+| [ ] | B10N.1 | Freeze extension-owned AOT request/plan/result contracts | 4 | 10 | 8 | 10 |
+| [ ] | B10N.2 | Implement shared native lowering/legalization and interpreter conformance | 10 | 10 | 5 | 10 |
+| [ ] | B10N.3 | Implement Mach-O x64/arm64 objects and macOS linking | 8 | 9 | 9 | 9 |
+| [ ] | B10N.4 | Implement COFF objects and Windows linking | 8 | 9 | 10 | 9 |
+| [ ] | B10N.5 | Implement ELF32/ELF64 objects and Linux linking | 8 | 9 | 9 | 9 |
+| [ ] | B10N.6 | Prove the musl and WASI target levels | 3 | 7 | 9 | 8 |
+| [ ] | B10N.7 | Implement WASI artifact support | 6 | 8 | 7 | 8 |
+| [ ] | B10N.8 | Complete native multi-input closure, libraries, companions, and manifests | 8 | 9 | 6 | 9 |
+| [ ] | B10N.9 | Complete Camp native build/publication and no-C packaging | 8 | 9 | 7 | 10 |
+| [ ] | B10N.10 | Generate C declarations and qualify static Waystone embedding | 7 | 8 | 7 | 9 |
+| [ ] | B10N.11 | Close the native-artifacts gate | 3 | 8 | 10 | 9 |
+
+- [ ] **B10N sub-segment gate complete**
+
+#### B10F — Clients, freeze, and hardening
+
+| Done | Stage | Work | Vol | Dif | Agent | Crit |
+|---|---|---|---:|---:|---:|---:|
+| [ ] | B10F.1 | Complete the GC-friendly C# wrapper | 6 | 7 | 5 | 7 |
+| [ ] | B10F.2 | Complete the basic legacy IDE and legacy resource profiles | 7 | 8 | 9 | 8 |
+| [ ] | B10F.3 | Add rename, semantic tokens and formatting; harden the language server | 6 | 8 | 5 | 8 |
+| [ ] | B10F.4 | Freeze the v1 compiler API/ABI and finish the command line | 6 | 9 | 8 | 10 |
+| [ ] | B10F.5 | Harden concurrency, cancellation, hostile input, and artifact atomicity | 7 | 9 | 10 | 10 |
+| [ ] | B10F.6 | Close the advanced-product matrix and refactoring gate | 3 | 8 | 10 | 10 |
+
+- [ ] **B10F sub-segment gate complete**
 - [ ] **B10 segment gate complete**
+
+#### Where the old B9 and B10 stages went (2026-11-19)
+
+The previous plans are in `superseded/`. Every old work item has a home.
+
+| Old stage | New home |
+|---|---|
+| B9.1 Executable WIR composition roles and identities | B9.3 |
+| B9.1a Package WIR for the shared standard library | B9.4, as portable output for every build (there is no separate mode) |
+| B9.2 Direct project references to compiled WIR | B9.5; `-r` takes `.wir` only and `--project-reference` takes `.campbuild` only |
+| B9.3 Package-reference WIR selection and restore | B10P.2 |
+| B9.4 Multi-WIR interpreter materialization and closure | B9.6, starting from Waystone's existing loader |
+| B9.5 Build/run/test over mixed graphs | B9.6, exercised in B9.7 |
+| B9.6 Sponsored Ext projects as packages | building and testing with beta: B9.7; packages, `#build`, one argument grammar: B10P.4 |
+| B9.7 LSP parity inventory and compiler queries | B9.8 |
+| B9.8 LSP transport, lifecycle, sync, diagnostics | B9.9 |
+| B9.9 LSP navigation and editing intelligence | parity features: B9.9; rename, formatting, semantic tokens: B10F.3 |
+| B9.10 LSP hardening | parity-level robustness: B9.9 and B9.10; multi-root and packages: B10P.5; the rest: B10F.3 |
+| B9.11 LSP parity and day-to-day gate | B9.10 |
+| B10.1, B10.2 | B10P.1, B10P.3 |
+| B10.3, B10.4, B10.5, B10.6 | B10D.1, B10D.2, B10D.3, B10D.4 |
+| B10.7, B10.8 | B10N.1, B10N.2 |
+| B10.9, B10.10, B10.11 | B10N.4, B10N.5, B10N.3 (Mach-O first) |
+| B10.12, B10.13, B10.14, B10.15, B10.16 | B10N.6, B10N.7, B10N.8, B10N.9, B10N.10 |
+| B10.17, B10.18 | B10F.1, B10F.2 |
+| B10.19 Production CLI and v1 API/ABI freeze | user-facing command line: B9.2; the rest: B10F.4 |
+| B10.20, B10.21 | B10F.5, B10F.6 |
+| Waystone open item row 1 (dependency graphs beside WIR) | B9.4 |
+| Waystone open item row 2 (fixed bounded arrays) | B9.6 (loader limits) and B9.10 (measurements) |
+
+New in B9: the install script (B9.1), the command-line clean-up and `init`
+(B9.2), the portable-output defect fix with Waystone's selection work (B9.4),
+the shakedown (B9.7), and visibility across references (B9.5, B9.6).
 
 ### B11 — Self-hosting, independent releases, and authority cutover
 
@@ -395,7 +480,7 @@ interpreter lock for native threads.
 
 ## 4. Program completion
 
-- [ ] Every stage criterion in B1–B11 has a closure record and evidence.
+- [ ] Every stage criterion in B1–B11, including the B8N and B10 sub-segments, has a closure record and evidence.
 - [ ] Every stage and segment gate above is checked in order.
 - [ ] The canonical three-plan criterion report has no open or duplicate ID.
 - [ ] Camp and Waystone independent release/recovery exercises have passed.

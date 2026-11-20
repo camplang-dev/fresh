@@ -5,7 +5,11 @@ This directory contains the tracked planning authority for the beta repository:
 - `1-` through `3-` define the self-hosting program, Waystone product, and
   compiler architecture.
 - `B0-` indexes implementation progress.
-- `B1-` through `B11-` define the numbered implementation segments.
+- `B1-` through `B11-` define the numbered implementation segments. `B8N-` is
+  a segment inserted between B8 and B9. `B10-` indexes B10's four
+  sub-segments, `B10D-`, `B10P-`, `B10N-`, and `B10F-`, which run in that order.
+- `superseded/` keeps replaced plans unchanged as history (the B9 and B10
+  plans replaced on 2026-11-19). They are not planning authority.
 - `camp-visible-expansion-and-lowering-report.md` records the durable semantic
   analysis that informed the B7 lowering design.
 - `erased-types-implementation-plan.md` plans beta support for language

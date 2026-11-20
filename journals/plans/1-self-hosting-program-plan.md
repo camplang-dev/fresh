@@ -636,20 +636,24 @@ Completion criteria:
 ### Gate P4 — day-to-day tooling, publication, and public clients
 
 P4 has two ordered milestones. P4.1–P4.2 establish day-to-day development and
-must close first. P4.3–P4.7 then add package/native publication, advanced
-execution, foreign clients, and final hardening without retroactively blocking
-ordinary B9 use.
+close in B9 (rewritten 2026-11-19), together with B9's one-script install and
+command-line work. P4.3–P4.7 then add package/native publication, advanced
+execution, foreign clients, and final hardening in the B10 sub-segments
+(B10D, B10P, B10N, B10F) without retroactively blocking ordinary B9 use.
 
 Completion criteria:
 
-- [ ] **P4.1** Direct project and package references to portable WIR work through
-  `build`, `run`, and `test`, including multi-module closure, initialization,
-  conditions, locks, and source-equivalent semantics/docs.
+- [ ] **P4.1** Direct references to portable WIR (`-r` to a compiled `.wir` and
+  `--project-reference` to a project whose `.wir` is reused) work through
+  `build`, `run`, and `test`, including multi-module loading, initialization,
+  conditions, visibility, and source-equivalent semantics/docs. Package
+  references and locks close with P4.3 in B10P.
 - [ ] **P4.2** The modern LSP reaches its approved bootstrap-parity matrix as a
   thin client of the same service/graph used by CLI development workflows; this
   closes the named day-to-day development milestone.
-- [ ] **P4.3** Portable package packing/publication/restoration has an approved
-  immutable trust/recovery contract and passes clean downstream consumption.
+- [ ] **P4.3** Portable package consumption through locks, packing,
+  publication and restoration has an approved immutable trust/recovery contract
+  and passes clean downstream consumption.
 - [ ] **P4.4** `campc` native publication delegates target work to Waystone and
   produces executable, static-library, and shared-library artifacts without a
   normal C compiler path.

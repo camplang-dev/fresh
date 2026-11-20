@@ -117,9 +117,12 @@ These instructions apply to all work under `beta/`.
   bounded stage requests, batch related edits before testing, preserve valid
   cumulative evidence, and avoid exploratory work outside the active stage.
 - During iteration, run only directly affected tests on the implementation host.
-  Use the prescribed three-platform matrix for platform-specific changes and
-  segment gates; do not repeat unaffected upstream suites or clean builds unless
-  the stage explicitly requires them or their inputs changed.
+  Platform-independent tests, goldens above all, run on macOS only; Windows and
+  WSL get builds only (owner rules of 2026-11-17 and 2026-11-19). Run tests on
+  another platform only where the stage names them (native artifacts, ABI
+  checks, the B9 cross-host portability checks). Do not repeat unaffected
+  upstream suites or clean builds unless the stage explicitly requires them or
+  their inputs changed.
 - Keep progress reporting concise and outcome-oriented. Report a real blocker
   promptly; otherwise report at the requested milestone or stage completion
   rather than interrupting active builds for routine status checks.

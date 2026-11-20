@@ -1,0 +1,178 @@
+# B10D. Debugging and Coverage
+
+Status: sub-segment 1 of 4 of B10 (owner decision, 2026-11-19)  
+Depends on: B9  
+Canonical references: compiler Sections 12 (execution, tests, and coverage) and
+13 (debugger and inspector); Waystone Section 10; Waystone
+`docs/runtime/debugging.md` and `docs/runtime/replacement-and-events.md`
+
+## Sub-segment outcome
+
+Beta gets what the bootstrap's editor support has beyond B9's parity:
+
+- `campc cover`;
+- a Camp source debugger over Waystone's debugging and replacement
+  facilities;
+- read-only evaluation and compatible edit-run;
+- a DAP adapter;
+- the language server's debug and cover CodeLens and coverage decorations.
+
+## Owner decisions
+
+The B9 and B10 owner decisions apply. In particular:
+
+- **Portable programs.** Coverage and debugging work on the portable program
+  as it was materialized at startup. Mappings go from the materialized
+  module back through portable WIR to source.
+- **Testing.** Tests run on macOS. Windows and WSL get builds, plus one DAP
+  smoke each at the gate.
+
+## B10D.1 — Coverage and `campc cover` (old B10.3)
+
+Work:
+
+- Instrument line, branch and function coverage, and bounded traces, through
+  the existing lowering and WIR source mappings. Merge sessions, and export
+  compact and text forms.
+- Add `campc cover` with the bootstrap's options where they apply
+  (`dev/docs/compiler/01-campc-command-line.md`, "cover" and "Coverage
+  Options"), and record each intended difference.
+
+Tests:
+
+- On macOS: cover conditions, exceptions, expansions, hidden artifacts, async and
+  iterators, replacement generations, cancellation, overflow, and parity
+  between enabled and disabled runs.
+
+Completion criteria:
+
+- [ ] Exact coverage counts match committed fixtures and exclude code that is
+  inactive on the host from the denominator.
+- [ ] Instrumented and ordinary runs give identical program results, traps,
+  cleanup and visible behavior.
+- [ ] Merge identity and overflow behavior are deterministic and bounded, and
+  keep the authored, expanded and implementation origin categories.
+- [ ] `campc cover` accepts the bootstrap's applicable options and documents
+  each difference.
+- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
+- [ ] A commit with trailer `Beta-Stage: B10D.1` is reachable from `HEAD`.
+
+## B10D.2 — Camp source debugger and typed inspector (old B10.4)
+
+Work:
+
+- Project Waystone's break, step, pause and snapshot facilities through Camp
+  mappings to:
+  - logical and physical frames;
+  - semantic types, scopes and values;
+  - conditions;
+  - authored and expanded declarations, and hidden implementation causes.
+
+Tests:
+
+- On macOS: debug overloads, generics, interfaces, closures, async and iterators,
+  exceptions, conditions, native traps, cyclic values, moved breakpoints and
+  stale IDs, across modules loaded from `.wir` references.
+
+Completion criteria:
+
+- [ ] Camp breakpoints resolve to exact executable statements, including in
+  referenced modules. They pause with correct logical and physical frames,
+  typed locals, scopes and source origins.
+- [ ] Inspection is bounded, cycle-safe and scoped to its generation and
+  stop, and never shows hidden implementation artifacts as Camp
+  declarations.
+- [ ] Every operation after a resume or an incompatible generation change
+  returns the specified stale-identity diagnostic.
+- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
+- [ ] A commit with trailer `Beta-Stage: B10D.2` is reachable from `HEAD`.
+
+## B10D.3 — Read-only evaluation and compatible edit-run (old B10.5)
+
+Work:
+
+- Bind and execute bounded, side-effect-free expressions in a stopped
+  context, and reject calls, writes and unsupported operations.
+- Recompile invalidated bodies and replace compatible generations. Require a
+  restart for incompatible changes.
+
+Tests:
+
+- On macOS: evaluate typed expressions and reject effects.
+- On macOS: edit private bodies, and reject signature, layout, expansion, capture,
+  import and availability incompatibilities.
+
+Completion criteria:
+
+- [ ] Pure expressions return exact typed values within resource limits, and
+  every side-effecting or unsupported form fails before execution.
+- [ ] Compatible body edits update later calls without recreating the
+  runtime, and invalidate only their semantic and lowering closure.
+- [ ] Incompatible edits report that a restart is required before changing
+  the active generation.
+- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
+- [ ] A commit with trailer `Beta-Stage: B10D.3` is reachable from `HEAD`.
+
+## B10D.4 — DAP adapter (old B10.6)
+
+Work:
+
+- Map Camp debug sessions to the supported DAP operations:
+  - launch, breakpoints, threads, stack, scopes and variables;
+  - stepping, pause and continue;
+  - exceptions and evaluation;
+  - disassembly, restart and compatible reload.
+
+Tests:
+
+- Protocol transcripts on macOS for the supported operations, paging and
+  truncation, traps, async contexts, stale references and cancellation.
+- One launch smoke on Windows and one on WSL at the gate.
+
+Completion criteria:
+
+- [ ] A standard client launches, breaks, inspects, steps, reloads a
+  compatible edit and terminates with the exact expected events.
+- [ ] Unsupported attach and effectful-evaluation features are not
+  advertised, and return explicit errors if requested.
+- [ ] The adapter uses only public Camp debug services and adds no private
+  Waystone or language-analysis code.
+- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
+- [ ] A commit with trailer `Beta-Stage: B10D.4` is reachable from `HEAD`.
+
+## B10D.5 — Debug and cover in the editor
+
+Work:
+
+- Add the debug and cover CodeLens on `@test` functions and coverage
+  decorations to `camp-lsp`, matching the bootstrap's server
+  (`dev/src/camp-lsp/README.md`).
+
+Tests:
+
+- Language-server transcripts on macOS for each lens and for decorations
+  after a coverage run.
+
+Completion criteria:
+
+- [ ] The debug lens starts the DAP adapter with the same exact test filter
+  as the run lens.
+- [ ] The cover lens runs `campc cover` for that test, and the editor shows
+  the resulting coverage.
+- [ ] With B9's parity list, the language server now covers every feature the
+  bootstrap's server lists.
+- [ ] A commit with trailer `Beta-Stage: B10D.5` is reachable from `HEAD`.
+
+## B10D.6 — Gate
+
+Work:
+
+- Close the sub-segment: run the macOS suites of the touched modules and
+  their golden groups, the Windows and WSL builds and DAP smokes, and a
+  README and debt review.
+
+Completion criteria:
+
+- [ ] Every B10D criterion is met. PC-1 to PC-4 pass.
+- [ ] Windows and WSL build, and the DAP smoke passes on each.
+- [ ] A commit with trailer `Beta-Stage: B10D.6` is reachable from `HEAD`.

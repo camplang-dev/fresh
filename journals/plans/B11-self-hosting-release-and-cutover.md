@@ -1,7 +1,7 @@
 # B11. Self-Hosting, Independent Releases, and Authority Cutover
 
 Status: implementation segment 11 of 11  
-Depends on: B10  
+Depends on: B10 (all four sub-segments: B10D, B10P, B10N, B10F)  
 Canonical references: all three canonical plans, especially program Sections 3–4 and 11–14;
 Waystone Sections 14–16; compiler Sections 19–20
 
@@ -15,9 +15,11 @@ require alpha, .NET, or a C compiler.
 
 ## Entry requirements
 
-- B9 has already established the day-to-day Camp development milestone. B10
-  freezes the complete tested compiler service/API and closes package
-  publication, advanced execution, native artifacts, and public clients.
+- B9 has already established the day-to-day Camp development milestone,
+  including portable `.wir` output and direct `.wir` references. B10's four
+  sub-segments close debugging and coverage (B10D), packages (B10P), native
+  artifacts (B10N), and public clients, hardening and the frozen compiler
+  service/API (B10F).
 - Alpha and existing external projects remain unchanged/read-only throughout
   bootstrap comparison and cutover preparation.
 

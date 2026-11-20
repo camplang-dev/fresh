@@ -1832,14 +1832,16 @@ The shared build-argument surface reserves these dependency/input forms:
 | `--import`, `-i` | Native shared-library input for interpretation and, eventually, dynamic AOT. Accepts optional `name=value`; otherwise the logical name is the physical basename through its first dot. |
 | `--link`, `-l` | Unnamed raw native linker input used only by AOT. It does not accept `name=value` and ignores `@import` metadata. |
 | `--framework`, `-f` | macOS framework input used by interpretation and AOT. |
-| `--reference`, `-r` | Direct `.wir` or `.campbuild` reference, distinguished by file kind. |
+| `--reference`, `-r` | Direct reference to a compiled portable `.wir`, used as it is and never rebuilt; given at build time to bind against its declarations and at run/test time to load it. Accepts `.wir` only (owner decision 2026-11-19). |
+| `--project-reference` | Source project reference (`.campbuild` only); the project builds to its own portable `.wir`, reused when up to date and rebuilt when its inputs change. |
 | `--use` | Package dependency. |
 | `--include` | Long-only named form of an otherwise positional source/path input, principally for conditional inclusion. |
 
 B7.7 freezes the parser/model/help records and conditional evaluation while
 marking backend behavior incomplete. B7.8 activates interpreted `--import`;
-B9 activates compiled-WIR/project/package reference behavior; B10 activates AOT
-imports, raw links, and framework publication. An option accepted before its
+B9 activates `-r` compiled `.wir` references and project-reference reuse; B10P
+activates package use; B10N activates AOT imports, raw links, and framework
+publication. An option accepted before its
 owning stage returns a stable incomplete-feature diagnostic rather than being
 ignored. The build-operation predicate that will express interpreter-only
 imports remains unnamed until the AOT request model is frozen.
@@ -2655,9 +2657,10 @@ Completion criteria:
 CG4.1 is the first ordered checkpoint and closes day-to-day readiness before
 the remaining C4 advanced-product work.
 
-- [ ] **CG4.1** Compiled-WIR project/package dependencies and the approved
-  near-bootstrap-parity LSP use the same service/workspace graph as CLI build,
-  run, and test; their B9 gate records day-to-day readiness.
+- [ ] **CG4.1** Compiled-WIR direct and project dependencies and the approved
+  bootstrap-parity LSP use the same service/workspace graph as CLI build, run,
+  and test; their B9 gate records day-to-day readiness. Package dependencies
+  close in B10P under CG4.2.
 - [ ] **CG4.2** Remaining `API.*`, `FFI.*`, `FRONT.*`, `PKG.*`, `DBG.*`,
   coverage-dependent `EXEC.*`, `ROB.*`, and `COMPAT.*` criteria pass, including
   portable package publication, AOT/native artifacts, DAP, and foreign clients.
