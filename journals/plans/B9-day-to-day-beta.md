@@ -238,8 +238,10 @@ start ran as written on macOS. The missing-library message names the
 `CAMP_HOME` place and the place beside the compiler. `tools/build.sh` and
 `build.ps1` now also build the Release profile of `camp-cli`, so that binary is
 never stale. `lib/std` holds sources only until B9.4 adds the portable `.wir`;
-`camp-lsp` joins the script in B9.9. A plain `new List<int>()` in `main` crashes
-`campc run` (tix 000a), so the library-using check uses an allocation-free call.
+`camp-lsp` joins the script in B9.9. The library-using check ran with no environment variable from a
+copy holding only `bin/campc` and `lib/std`: a program that allocates a `List<int>` built, ran (exit 3) and
+tested with the installed `campc`. It first crashed `campc run` (tix 000a: a constructor's `within`
+parameter got no argument, so `sizeof(T)` took its place); `7a196c8e` fixed it.
 
 ## B9.2 — Command line
 
@@ -283,7 +285,7 @@ Completion criteria:
 
 Outcome: `campc help [COMMAND]`, `campc COMMAND --help` and `campc init NAME` exist; help lists
 only what a command takes, and an accepted-but-unavailable option names its stage (`-r` B9.5, `--use`
-B10P, `-l`/`-f` B10). `--target` is rejected by `build`, `parse`, `analyze`, `metadata` and `api compare`,
+B10P, `-l`/`-f` B10N). `--target` is rejected by `build`, `parse`, `analyze`, `metadata` and `api compare`,
 and `run` and `test` accept `host` or this machine's own target name only; the message names
 `waystone materialize --target`. Beta has no target variants yet, so none are accepted. Each failure has one
 message: a source file where a build file is expected (with the build file to write), a missing build file,

@@ -55,7 +55,7 @@ exist in exactly one active provider. `--import` does not encode a linker
 dependency in portable WIR and has no AOT meaning. The build-argument grammar
 also reserves `--link`/`-l`, `--framework`/`-f`, `--reference`/`-r`,
 `--use`, and `--include`; each currently gives an explicit owning-stage
-diagnostic rather than being ignored (`-r`: B9.5; `--use`: B10P; `-l`/`-f`: B10). In a build file the same
+diagnostic rather than being ignored (`-r`: B9.5; `--use`: B10P; `-l`/`-f`: B10N). In a build file the same
 checks are reported at the directive as `file(line,column): error: message`: `--project-reference` takes only a
 `.campbuild`, `-r` only a `.wir`, and a missing referenced build file is named. In build files, named options may carry
 `{CONFIGURATION_EXPRESSION}` (except `--declare`); quote compound expressions.
@@ -86,7 +86,7 @@ never overwrites: an existing `NAME` is reported and left alone. The project run
 
 ### Differences from the bootstrap `campc`
 
-- `-r`/`--reference` is recognized and rejected until B9.5; `--use` until B10P; `--link`/`--framework` until B10.
+- `-r`/`--reference` is recognized and rejected until B9.5; `--use` until B10P; `--link`/`--framework` until B10N.
 - There is no `check` command: use `build -o`.
 - `build` requires `-o FILE.wir` and takes no `--target`; the bootstrap's `build` writes native artifacts.
 - `init` has no `--template` or `--list`: it writes the one starter project.
