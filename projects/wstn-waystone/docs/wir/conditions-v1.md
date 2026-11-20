@@ -86,6 +86,10 @@ evaluation error in it is not reported. A fact an attachment needs but the selec
 lacks is reported (`PREDICATE_UNKNOWN_FACT`) rather than read as false. The runtime does not
 allocate an inactive global or rodata record.
 
+## Bound-width integer arms
+
+A `BOUND_ARM` type record (specification section 9.2.1) carries a type condition (kind 1, owner 0) holding its predicate. The binder takes the first arm of a `BOUND_INT` list whose condition is active, so the arms of one list are ordered alternatives and not exclusive predicates; the last arm has no attachment. The reference rule does not apply to the link from a head to its arms.
+
 ## `BR.BOUND`
 
 `BR.BOUND` (`ASBX`: `a` is zero and unused, `sbx` is the displacement of the taken target) is a

@@ -242,17 +242,17 @@ ordered (predicate, arm) list are the same type, and an alias of a bound alias i
 return or array element type). Its `relatedType` slot is the id of the first `BOUND_ARM`; its other
 slots are zero. A `BOUND_ARM` record carries one integer primitive in its `primitive` slot, the id of the
 next arm in `relatedType` (zero for the last), and a type condition (kind 1, owner 0) holding the arm's
-*exclusive* predicate: `P_i && !P_1 && ... && !P_(i-1)`, and the last arm `!P_1 && ... && !P_(n-1)`.
-Exclusive predicates make "the arm chosen" mean the one active arm, so no new selector, no new section
-and no new constant kind is needed, and the order of the source is kept by the list. Records are
-canonical: an arm is emitted only in a chain; a chain of one arm is not emitted (the arm is the type).
+predicate over target atoms, as the source states it. The list keeps the source order, and the arm the
+target binds is the first whose condition is active; the last arm (the alias's fallback) carries no
+condition, so it is active on every target. No selector, new section or new constant kind is needed.
+Records are canonical: an arm is emitted only in a chain, and a chain of one arm is not emitted (the arm
+is the type).
 
 **How the binder settles it.** `loadTypes` already skips inactive type records. For each `BOUND_INT`
-head, binding walks the arm list in the image, finds the one arm that is active, and binds the head as a
-`PRIMITIVE` of that arm's primitive: `byteSize`, `alignment` and `executionClass` come from
-`wirTargetPrimitive*` as for any primitive. Zero active arms is `BOUND_TYPE_NO_ARM`, more than one is
-`BOUND_TYPE_AMBIGUOUS_ARM` (both name the head and the facts of the arm predicates); each is a bind error
-for that target, so the image stays loadable on targets where every chain resolves. After binding,
+head, binding walks the arm list in the image, takes the first arm that is active, and binds the head as
+a `PRIMITIVE` of that arm's primitive: `byteSize`, `alignment` and `executionClass` come from
+`wirTargetPrimitive*` as for any primitive. No active arm is `BOUND_TYPE_NO_ARM` (a producer that omits
+the unconditioned last arm), a bind error that names the head. After binding,
 nothing downstream (layout, constants, runtime, materialize, the C emitter) sees a bound type, so
 `sizeof`, `alignof`, `offsetof` over a struct holding one, arithmetic wrap-around, `LOG` rendering and
 native calls need no code of their own. The inactive arms are never bound and so contribute no
@@ -261,7 +261,7 @@ obligation.
 **The verifier** (target-free) checks structure only: a `BOUND_ARM` names an integer primitive (not
 `NONE`, `B1`, `VOID`, `F32`, `F64`); an arm list is acyclic, at most 16 long, and each arm belongs to
 exactly one head; a head is not an arm and an arm is never named by a register, field, parameter, return
-or array element (only by the list); every arm carries a condition. Where an instruction needs a class
+or array element (only by the list); every arm but the last carries a condition. Where an instruction needs a class
 (`LOG` of kind signed, unsigned or hex, the atomic value types), a head has the class its arms agree on;
 an arm list that mixes signed and unsigned arms is accepted for hex, bool and the signedness-neutral
 instructions (move, load, store, add, sub, mul, and, or, xor, shl, neg, equality) and rejected for the
@@ -299,7 +299,7 @@ target; the new diagnostics and the arm walk are in modules PC-1 already scans, 
 there fails the scan. PC-2: one `.wir` holding a field, a parameter, a local and a `sizeof` of a chain
 (taken from the library: `time_t`) is materialized for a 4-byte and an 8-byte pointer target on glibc
 and on Darwin; each case checks the chosen arm (size, offset of the next field, wrap-around of an
-addition at the bound width) and `BOUND_TYPE_NO_ARM` for a target where no arm is active. PC-3: the
+addition at the bound width) and `BOUND_TYPE_NO_ARM` for a list whose last arm has a condition that is false. PC-3: the
 library's `.wir` holds the seven chains (`time_t`, `off_t`, `mode_t`, `ino_t`, `dev_t`, `blkcnt_t`,
 `clockid_t`) as `BOUND_INT` records, and the test lists them. PC-4: the PC-2 program runs from disk and
 in memory with the same output and status.

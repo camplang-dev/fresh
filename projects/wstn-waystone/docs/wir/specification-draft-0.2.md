@@ -349,6 +349,14 @@ Recommended core type kinds are:
 
 The `c_*` arithmetic types are fixed by the semantic profile. Exact-width types are useful for object-representation work, compiler-generated helpers, and targets that expose `<stdint.h>` types. Target-sized semantic integer types are bound with the target's pointer model and must not be silently replaced by a fixed-width type in canonical MIR.
 
+### 9.2.1 Bound-width integer types
+
+A bound-width integer is an integer scalar whose primitive the target chooses at binding from an ordered list of arms. It is two type kinds in the `TYPES` section: `BOUND_INT` (kind 6), the type that fields, registers, parameters, return types and array elements name, and `BOUND_ARM` (kind 7), one arm. A `BOUND_INT` record's `relatedType` is the first arm and its other slots are zero. A `BOUND_ARM` record carries an integer primitive (`c_char`, `c_short`, `c_int`, `c_long`, `c_llong`, their unsigned counterparts, `nint` or `nuint`) in its primitive slot, the next arm in `relatedType` (zero for the last arm) and a type condition (conditions v1, kind 1, owner 0) holding the arm's predicate. The last arm has no condition and is therefore active on every target.
+
+Binding takes the first arm of the list whose condition is active and binds the head as a primitive of that arm's primitive, with that primitive's size, alignment and execution class on the target. Nothing after binding sees a bound-width integer. A list with no active arm is the bind error `BOUND_TYPE_NO_ARM`. An arm is never bound, referenced by a register, field, parameter, return, pointer or array type, or named by more than one list; the verifier reports `BOUND_TYPE_INVALID` for these, for an arm that is not an integer primitive, for a list longer than 16, and for an arm other than the last without a condition. The reference rule of conditions v1 does not apply to the list link: a head never needs its arms active.
+
+A bound-width integer's signedness is the signedness its arms agree on. `LOG` of kind signed or unsigned requires it; the kinds hex and bool accept any list. A list that mixes signed and unsigned arms is not accepted by the instructions that depend on signedness.
+
 `b1` is an internal value type, not an addressable C object type. Comparisons and Boolean conversions produce `b1`. Storing to a `_Bool` object uses conversion to `c_bool` and the target's object representation.
 
 ## 9.3 Enumerations
