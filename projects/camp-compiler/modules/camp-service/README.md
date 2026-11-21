@@ -20,10 +20,8 @@ the snapshot, rather than a raw view, when bytes must outlive the current call.
 Each service creates and owns one frozen target catalog. Workspaces and
 snapshots retain that service root, so a published snapshot keeps its target
 vocabulary and catalog fingerprint after the service façade is deleted.
-`CompilerServiceOptions.targetSelection` may additionally select one immutable
-target context. The service owns that context for the lifetime of its retained
-root; `SolutionSnapshot.getSelectedTarget()` only borrows it. That selection is
-used by semantic analysis as well as syntax projection and metadata queries.
+The service selects no target: a build and its analysis see every target fact as
+false, and a target is resolved only where a program runs (see "Execution" below).
 
 All configured memory budgets are finite. Zero selects the selected profile's
 conservative default. Allocation failure, invalid source, and resource limits
@@ -63,7 +61,7 @@ not scan files or restore packages. The returned `Compilation` owns every
 graph-selected syntax tree and the symbol/type/signature/body/lowering state
 that produced its `PackageWirArtifact`. The artifact is verified portable WIR;
 `copyWir()` is all-or-nothing and its identity records graph, semantic,
-configuration, selected-target, and entry identities. The B7.9 entry contract
+configuration, and entry identities, and a constant in place of a target's fingerprint (a portable image names no target). The B7.9 entry contract
 supports `int main()` and `int main(int)`, with caller-provided scalar arguments
 in declaration order. Unsupported operations return structured source
 diagnostics and publish neither an artifact nor a session.
@@ -113,8 +111,8 @@ tokens in `ProjectCompilationRequest.arguments` with a logical path for their
 transient root. It creates and loads the workspace graph before compilation.
 Every referenced build, response, and source document must be supplied in
 memory; the service does not fall back to host files. `@` files are expanded
-recursively, with target-fact conditions checked before reading an active
-edge. Relative source and project-reference paths are rebased from the file
+recursively, with target-fact conditions evaluated with no target selected (every
+target fact false) before reading an active edge. Relative source and project-reference paths are rebased from the file
 that declared them. Request input views need to stay alive only through the
 call. A successful `Compilation` and any returned diagnostic set own their
 state independently of those views. Unsupported tokens and failed expansion
@@ -160,10 +158,19 @@ accumulated in a result: `Console` uses the selected host-native import
 directly, so the ordinary host stream observes it incrementally. The service
 does not invent stream events or run an external Waystone process.
 
+**Execution.** `camp_service_execution.camp` is the only file of this module that names a
+resolved target (design note section 5, PC-1; owner ruling of 2026-11-21). After the portable
+WIR exists, `Compilation.createSession` resolves the host through
+`TargetCatalog.resolveHostTarget` and hands it to Waystone, so a caller (the CLI, a language
+server, the shared library) never names a target to run a program. `CompilationOptions.target`
+is an optional override for tests only; it selects where a session runs, never what the build
+produces. The check that a root extern the target selects was lowered (`UNSUPPORTED_NATIVE_CALL`)
+also runs there, against the session's target.
+
 The returned `ExecutionSession` remains valid after its originating
 `Compilation` is deleted. Creation transfers the compilation-owned resolved
-target to the WIR session (or retains the service target path when applicable),
-and the session releases that state exactly once during teardown. A live
+target to the WIR session, and the session releases that state exactly once during
+teardown. A live
 session also retains the service core it needs, so deleting the service facade
 does not leave a borrowed target context behind.
 

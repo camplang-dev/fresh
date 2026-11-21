@@ -2,10 +2,9 @@ namespace Camp;
 
 // The ceiling on source documents in one compilation; the document tables are sized from the input.
 inline uint COMPILATION_MAX_DOCUMENTS = 1048576;
-inline uint COMPILATION_TARGET_FINGERPRINT_CAPACITY = 256;
 inline ulong COMPILATION_HASH_OFFSET = 1469598103934665603;
 inline ulong COMPILATION_HASH_PRIME = 1099511628211;
-inline uint COMPILATION_MAX_NATIVE_IMPORTS = 32;
+internal inline uint COMPILATION_MAX_NATIVE_IMPORTS = 32;
 
 /// Supplies one final-configuration-selected interpreter shared-library provider.
 /// The caller resolves the physical path before compilation; it is retained only
@@ -34,8 +33,8 @@ internal escaped string copyCompilationText(const char[] text, within allocator)
 /// - inputs: The complete build-model universe that produced [graph].
 /// - rootBuildPath: The root module whose `int main()` is selected.
 /// - definitions: Explicit `-d` and `-c` definitions to resolve with graph directives.
-/// - target: An optional explicit target selection; an already selected service
-/// target wins when this name is empty.
+/// - target: Names the target that the sessions of the result run on. Tests only: the build never reads
+/// a target, and a session of a compilation that names none runs on the host.
 export struct CompilationOptions
 {
 	BuildGraph* graph;
@@ -305,7 +304,7 @@ export escaped class PackageWirArtifact
 		return this.module.copyImage(destination, out required);
 	}
 
-	CampWirModule* wirModule() => this.module;
+	internal CampWirModule* wirModule() => this.module;
 }
 
 /// Reports one terminal B7.3 execution event.
@@ -505,8 +504,8 @@ export escaped class Compilation
 {
 	Allocator* ownerAllocator;
 	CompilerServiceCore* service;
-	ResolvedTarget* ownedTarget;
-	escaped ResolvedTarget* target;
+	/// The target sessions run on; see `camp_service_execution.camp`. A compilation selects none.
+	escaped CompilationExecution* execution;
 	escaped ResolvedConfiguration* configuration;
 	escaped CompilationTreeSlot[] trees;
 	uint treeCount;
@@ -535,8 +534,6 @@ export escaped class Compilation
 	uint factoryTableCount;
 	/// The extra document built from [CompilationOptions.generatedSource], or zero.
 	DocumentId generatedDocument;
-	/// A root extern with a call specifier that the build selects but did not lower; a session cannot run it.
-	bool unloweredExplicitExtern;
 	escaped AbiExpansion* expansion;
 	escaped SemanticTypeSystem* types;
 	escaped SemanticConstantSet* constants;
@@ -555,16 +552,14 @@ export escaped class Compilation
 
 	Compilation(
 		escaped CompilerServiceCore* service,
-		escaped ResolvedTarget* ownedTarget,
-		escaped ResolvedTarget* target,
+		escaped CompilationExecution* execution,
 		escaped ResolvedConfiguration* configuration,
 		escaped CompilerDiagnosticSet* diagnostics,
 		within this.allocator)
 	{
 		this.ownerAllocator = this.allocator;
 		this.service = service;
-		this.ownedTarget = ownedTarget;
-		this.target = target;
+		this.execution = execution;
 		this.configuration = configuration;
 		this.diagnostics = diagnostics;
 	}
@@ -611,7 +606,7 @@ export escaped class Compilation
 			for (uint index = 0; index < this.treeCount; index++)
 				delete this.trees[index].tree;
 			delete this.configuration;
-			delete this.ownedTarget;
+			delete this.execution;
 			delete this.diagnostics;
 			if (this.trees.elements != null)
 				delete this.trees;
@@ -760,8 +755,6 @@ export escaped class Compilation
 	export CompilerDiagnosticSet* getDiagnostics() => this.diagnostics;
 	/// Borrows the resolved configuration retained by this compilation.
 	public ResolvedConfiguration* getConfiguration() => this.configuration;
-	/// Borrows the selected target retained by this compilation.
-	public ResolvedTarget* getTarget() => this.target;
 	/// Borrows the completed lowering fragment for same-module diagnostic and test consumers.
 	internal LoweringFragment* getLoweringFragment() => this.lowering;
 
@@ -803,51 +796,6 @@ export escaped class Compilation
 		return true;
 	}
 
-	/// Reports whether a root extern the build selects, under [values], was left out of the lowering.
-	bool findSelectedUnloweredExplicitExtern(SymbolIndex* symbols, SyntaxConfigurationValue[] values)
-	{
-		if (this.expansion == null || this.lowering == null || this.configuration == null
-			|| this.target == null)
-			return false;
-		for (uint signatureIndex = 0; signatureIndex < this.signatures.getSignatureCount();
-			signatureIndex++)
-		{
-			SemanticSignatureDescriptor signature = this.signatures.getSignatureAt(signatureIndex);
-			if (((uint)signature.getFlags() & (uint)SemanticCallableFlags.EXTERN) == 0
-				|| signature.getCallSpecName().length == 0
-				|| !symbols.isAvailable(signature.getSymbol(), values))
-				continue;
-			// A referenced library declares far more externs than a program calls; its externs are checked
-			// when a call to them is lowered and run, so only the root module's own explicit externs must be
-			// lowered for the session to exist.
-			bool inRoot = false;
-			for (uint rootIndex = 0; rootIndex < this.rootDocumentCount && !inRoot; rootIndex++)
-				inRoot = this.rootDocuments[rootIndex] == (uint)signature.getDocument();
-			if (!inRoot)
-				continue;
-			bool lowered = false;
-			for (uint instructionIndex = 0;
-				instructionIndex < this.lowering.getInstructionCount(); instructionIndex++)
-			{
-				LoweringInstructionDescriptor instruction = this.lowering.getInstruction(instructionIndex);
-				if (instruction.getOpcode() != LoweringOpcode.CALL_EXTERN
-					|| instruction.getOperandCount() == 0)
-					continue;
-				LoweringOperandDescriptor callee = this.lowering.getOperand(
-					(uint)instruction.getFirstOperand() - 1);
-				if (callee.getKind() == LoweringOperandKind.SYMBOL
-					&& callee.getValue() == (uint)signature.getSymbol())
-				{
-					lowered = true;
-					break;
-				}
-			}
-			if (!lowered)
-				return true;
-		}
-		return false;
-	}
-
 	/// Creates a persistent in-memory execution session for this package artifact.
 	/// - cancellation: Stops session creation before runtime state is published.
 	/// - options: Optional log capture policy, mirroring the Waystone host sink
@@ -858,43 +806,7 @@ export escaped class Compilation
 		ExecutionOptions options = default,
 		within Allocator* allocator)
 	{
-		if (!this.initialized || this.artifact == null || this.target == null)
-			return { FAILED, null, default };
-		if (this.unloweredExplicitExtern)
-			return { FAILED, null, CompilerDiagnosticCode.UNSUPPORTED_NATIVE_CALL };
-		fixed CampWirNativeImportProvider[COMPILATION_MAX_NATIVE_IMPORTS] imports = default;
-		for (uint index = 0; index < this.nativeImportCount; index++)
-			imports[index] = { this.nativeImportNames[index], this.nativeImportPaths[index] };
-		// A test build runs many sessions, each of them borrowing the target this compilation keeps.
-		ResolvedTarget* sessionTarget = this.testMode ? null : this.ownedTarget;
-		CampWirExecutionCreateResult created = createCampWirExecution(
-			this.artifact.wirModule(), this.target, cancellation, imports[..this.nativeImportCount],
-			(escaped)sessionTarget, options);
-		if (!created.succeeded())
-			return { created.status, null,
-				created.status == OperationStatus.CANCELLED
-					? CompilerDiagnosticCode.CANCELLED
-					: compilationSessionDiagnostic(created.getDiagnostic().getCode()) };
-		CampWirExecutionSession* wirSession = (escaped)created.getSession();
-		if (!this.testMode)
-		{
-			this.ownedTarget = null;
-			this.target = null;
-		}
-		if (!this.service.tryRetain())
-		{
-			delete wirSession;
-			return { FAILED, null, CompilerDiagnosticCode.EXECUTION_FAILED };
-		}
-		ExecutionSession* session = new ExecutionSession(wirSession, (escaped)this.service,
-			this.entryArgumentCount);
-		if (session == null)
-		{
-			this.service.release();
-			delete wirSession;
-			return { RESOURCE_LIMIT, null, default };
-		}
-		return { OK, session, default };
+		return compilationCreateSession(this, cancellation, options);
 	}
 
 	/// Creates a session with default execution options for shared consumers.
@@ -924,7 +836,7 @@ export escaped class Compilation
 	}
 }
 
-bool compilationTextEquals(const char[] left, const char[] right)
+internal bool compilationTextEquals(const char[] left, const char[] right)
 {
 	if (left.length != right.length)
 		return false;
@@ -968,15 +880,6 @@ ulong compilationFingerprintConfiguration(ResolvedConfiguration* configuration, 
 	if (required != 0 && bytes.elements == null || configuration.copyNormalized(bytes, out required) != OK)
 		return 0;
 	return compilationHashBytes(bytes);
-}
-
-ulong compilationFingerprintTarget(ResolvedTarget* target)
-{
-	fixed byte[COMPILATION_TARGET_FINGERPRINT_CAPACITY] bytes = default;
-	uint required = 0;
-	if (target == null || target.copyFingerprint(bytes[..], out required) != OK || required == 0)
-		return 0;
-	return compilationHashBytes(bytes[..required]);
 }
 
 ulong compilationFingerprintSemantics(AbiExpansion* expansion, CampWirModule* module,
@@ -1034,7 +937,7 @@ bool appendCompilationDiagnostic(
 }
 
 /// Reports `code` with the message template and the severity its catalog entry names.
-bool appendCatalogDiagnostic(
+internal bool appendCatalogDiagnostic(
 	CompilerDiagnosticSet* diagnostics,
 	CompilerDiagnosticCode code,
 	SourceLocation location = default,
@@ -1673,14 +1576,6 @@ enum BodyDiagnosticOutcome
 	DEFERRED,
 }
 
-// The target a compilation runs for, and the resolved copy it owns when the target is not the service's.
-struct CompilationTargetChoice
-{
-	OperationStatus status;
-	escaped ResolvedTarget* ownedTarget;
-	escaped ResolvedTarget* target;
-}
-
 // The function a compilation enters, and where its failures are reported.
 struct CompilationEntry
 {
@@ -1765,10 +1660,12 @@ CompilationResult compileProjectOnce(
 		return { FAILED, null, diagnostics };
 	}
 	TargetCatalog* catalog = service.getTargetCatalog();
-	CompilationTargetChoice choice = compilationSelectTarget(core, catalog, options, diagnostics);
-	if (choice.status != OK)
-		return { choice.status, null, diagnostics };
-	CompilationResult begun = compilationBegin(core, catalog, options, choice, diagnostics);
+	OperationStatus executionStatus = OK;
+	CompilationExecution* execution = compilationBeginExecution(catalog, options.target, diagnostics,
+		out executionStatus);
+	if (execution == null)
+		return { executionStatus, null, diagnostics };
+	CompilationResult begun = compilationBegin(core, catalog, options, execution, diagnostics);
 	if (!begun.succeeded())
 		return begun;
 	Compilation* compilation = begun.compilation;
@@ -1883,8 +1780,6 @@ CompilationResult compileProjectOnce(
 		return compilationAbandon(compilation, null, phase);
 	if (deferredBodyError)
 		return compilationAbandon(compilation, null, CompilationPhaseOutcome.FAILED);
-	compilation.unloweredExplicitExtern = compilation.findSelectedUnloweredExplicitExtern(
-		expandedSymbols, availabilityValues[..availabilityValueCount]);
 	compilation.entryArgumentCount = entry.argumentCount;
 	phase = compilationEmitArtifact(compilation, options, root, entry, expandedSymbols,
 		sourceCompleteConditions, cancellation);
@@ -1896,54 +1791,15 @@ CompilationResult compileProjectOnce(
 	return { OK, compilation, null };
 }
 
-// Chooses the target the build compiles for: the requested one, the service's, or the host's.
-CompilationTargetChoice compilationSelectTarget(
-	CompilerServiceCore* core,
-	TargetCatalog* catalog,
-	CompilationOptions options,
-	CompilerDiagnosticSet* diagnostics,
-	within Allocator* allocator)
-{
-	ResolvedTarget* ownedTarget = null;
-	ResolvedTarget* target = null;
-	if (options.target.name.length != 0)
-	{
-		ResolvedTargetCreateResult selected = catalog.resolveTarget(options.target.name, options.target.variants);
-		if (!selected.succeeded())
-		{
-			appendCatalogDiagnostic(diagnostics, TARGET_RESOLUTION_FAILED);
-			return { selected.status, null, null };
-		}
-		ownedTarget = (escaped)selected.target;
-		target = ownedTarget;
-	}
-	else if (core.selectedTargetForCompilation() != null)
-		target = (escaped)core.selectedTargetForCompilation();
-	else
-	{
-		ResolvedTargetCreateResult host = catalog.resolveHostTarget();
-		if (!host.succeeded())
-		{
-			appendCatalogDiagnostic(diagnostics, TARGET_RESOLUTION_FAILED);
-			return { host.status, null, null };
-		}
-		ownedTarget = (escaped)host.target;
-		target = ownedTarget;
-	}
-	return { OK, (escaped)ownedTarget, (escaped)target };
-}
-
 // Resolves the build configuration and creates the compilation that owns every later phase's state.
 CompilationResult compilationBegin(
 	CompilerServiceCore* core,
 	TargetCatalog* catalog,
 	CompilationOptions options,
-	CompilationTargetChoice choice,
+	escaped CompilationExecution* execution,
 	CompilerDiagnosticSet* diagnostics,
 	within Allocator* allocator)
 {
-	ResolvedTarget* ownedTarget = choice.ownedTarget;
-	ResolvedTarget* target = choice.target;
 	fixed ConfigurationDefinitionInput[CONFIGURATION_MAX_DEFINITIONS] definitions = default;
 	fixed TargetFactDescriptor[128] importedFactStorage = default;
 	fixed ConfigurationImportedAtomInput[128] importedAtoms = default;
@@ -1955,7 +1811,7 @@ CompilationResult compilationBegin(
 		importedAtoms[..], out importedCount);
 	if (!collectedDefinitions || !collectedAtoms)
 	{
-		delete ownedTarget;
+		delete execution;
 		appendCompilationDiagnostic(diagnostics, SERVICE_RESOURCE_BUDGET_EXCEEDED, RESOURCE_LIMIT);
 		return { RESOURCE_LIMIT, null, diagnostics };
 	}
@@ -1963,7 +1819,7 @@ CompilationResult compilationBegin(
 		definitions[..definitionCount], importedAtoms[..importedCount]);
 	if (!resolved.succeeded())
 	{
-		delete ownedTarget;
+		delete execution;
 		if (!appendBuildConfigurationDiagnostic(diagnostics, resolved.diagnostic))
 			appendCompilationDiagnostic(diagnostics, SERVICE_ALLOCATION_FAILED, ALLOCATION_FAILED);
 		return { resolved.status, null, diagnostics };
@@ -1971,18 +1827,17 @@ CompilationResult compilationBegin(
 	if (!core.tryRetain())
 	{
 		delete resolved.configuration;
-		delete ownedTarget;
+		delete execution;
 		appendCompilationDiagnostic(diagnostics, SERVICE_ALLOCATION_FAILED, ALLOCATION_FAILED);
 		return { FAILED, null, diagnostics };
 	}
-	Compilation* compilation = new Compilation((escaped)core, (escaped)ownedTarget,
-		(escaped)target,
+	Compilation* compilation = new Compilation((escaped)core, execution,
 		resolved.configuration, diagnostics);
 	if (compilation == null)
 	{
 		core.release();
 		delete resolved.configuration;
-		delete ownedTarget;
+		delete execution;
 		appendCompilationDiagnostic(diagnostics, SERVICE_ALLOCATION_FAILED, ALLOCATION_FAILED);
 		return { RESOURCE_LIMIT, null, diagnostics };
 	}
@@ -2240,7 +2095,8 @@ CompilationPhaseOutcome compilationCollectAvailabilityValues(
 		availabilityIndex < compilation.configuration.getImportedAtomCount(); availabilityIndex++)
 	{
 		const char[] name = compilation.configuration.getImportedAtomName(availabilityIndex);
-		bool enabled = compilation.target.isFactEnabled(name);
+		// A build selects no target, so every target fact is false in it.
+		bool enabled = false;
 		importedValues[availabilityIndex] = { name, enabled };
 		availabilityValues[availabilityValueCount++] = { name, enabled };
 	}
@@ -3053,7 +2909,7 @@ CompilationPhaseOutcome compilationEmitArtifact(
 		compilationFingerprintGraph(options.graph),
 		semanticFingerprint,
 		compilationFingerprintConfiguration(compilation.configuration),
-		compilationFingerprintTarget(compilation.target),
+		COMPILATION_PORTABLE_TARGET_FINGERPRINT,
 		compilation.signatures.getSignature(entry.signature).getSymbol(),
 		entry.source,
 		entry.failure,

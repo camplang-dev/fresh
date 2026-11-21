@@ -60,7 +60,9 @@ checks are reported at the directive as `file(line,column): error: message`: `--
 `.campbuild`, `-r` only a `.wir`, and a missing referenced build file is named. In build files, named options may carry
 `{CONFIGURATION_EXPRESSION}` (except `--declare`); quote compound expressions.
 Argument-file edges in `.campbuild` processing use `@path.campbuild` or
-`@{TARGET_EXPRESSION}path.campbuild` and are evaluated before project flags.
+`@{TARGET_EXPRESSION}path.campbuild` and are evaluated before project flags. No target is selected
+when a build is read, so every target fact is false in `TARGET_EXPRESSION`:
+`@{OS_WINDOWS}windows.campbuild` is never read and `@{!OS_WINDOWS}posix.campbuild` always is.
 Request cancellation is injected through the CLI adapter/service boundary; it
 is not a separate user-facing command-line option.
 

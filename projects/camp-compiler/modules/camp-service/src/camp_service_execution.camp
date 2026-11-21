@@ -1,0 +1,222 @@
+namespace Camp;
+
+// The execution path of a compilation: after the portable WIR exists, the service resolves the host
+// target (or the one a test named) and hands it to Waystone. This file is the only place in camp-service
+// that names a resolved target or reads one of its facts (design note 5, PC-1, owner ruling 2026-11-21);
+// compilation, analysis, lowering and emission never see a target.
+
+/// The fingerprint every portable image carries in place of a target's: the image names no target.
+internal inline ulong COMPILATION_PORTABLE_TARGET_FINGERPRINT = 11789332830180112900;
+
+/// The target sessions of one compilation run on.
+/// @remarks A compilation holds a target only when a test named one. Otherwise the host is resolved when
+/// the first session needs it, and a test build keeps it for every session it runs.
+internal escaped class CompilationExecution
+{
+	ResolvedTarget* target;
+	/// Whether the unlowered-extern check ran for [target], and what it found (a test build asks once).
+	bool externChecked;
+	bool externUnlowered;
+
+	CompilationExecution(escaped ResolvedTarget* target, within this.allocator)
+	{
+		this.target = target;
+	}
+
+	~CompilationExecution()
+	{
+		within (this.allocator) delete this.target;
+	}
+
+	/// Gives up the target after a session took ownership of it.
+	void forgetTarget()
+	{
+		this.target = null;
+		this.externChecked = false;
+	}
+}
+
+/// Resolves the target a test named, or none: the host is resolved when a session needs one.
+/// - selection: The explicit target; an empty name selects none.
+/// - diagnostics: Receives `TARGET_RESOLUTION_FAILED` when the name does not resolve.
+internal escaped CompilationExecution* compilationBeginExecution(
+	TargetCatalog* catalog,
+	TargetSelectionOptions selection,
+	CompilerDiagnosticSet* diagnostics,
+	out OperationStatus status,
+	within allocator)
+{
+	status = OK;
+	ResolvedTarget* resolved = null;
+	if (selection.name.length != 0)
+	{
+		ResolvedTargetCreateResult selected = catalog.resolveTarget(selection.name, selection.variants);
+		if (!selected.succeeded())
+		{
+			appendCatalogDiagnostic(diagnostics, TARGET_RESOLUTION_FAILED);
+			status = selected.status;
+			return null;
+		}
+		resolved = selected.target;
+	}
+	CompilationExecution* execution = new CompilationExecution((escaped)resolved);
+	if (execution == null)
+	{
+		delete resolved;
+		status = FAILED;
+	}
+	return (escaped)execution;
+}
+
+/// Records which configuration atoms and flags the target enables, for the unlowered-extern check.
+/// @remarks The build itself saw every target fact as false; only the check of a session reads the target.
+bool executionCollectAvailabilityValues(
+	Compilation* compilation,
+	ResolvedTarget* target,
+	SyntaxConfigurationValue[] values,
+	out uint count)
+{
+	fixed ConfigurationAtomValueInput[CONDITIONAL_SERVICE_MAX_IMPORTED_ATOMS] importedValues = default;
+	count = 0;
+	uint importedCount = compilation.configuration.getImportedAtomCount();
+	if (importedCount > importedValues.length)
+		return false;
+	for (uint index = 0; index < importedCount; index++)
+	{
+		const char[] name = compilation.configuration.getImportedAtomName(index);
+		bool enabled = target.isFactEnabled(name);
+		importedValues[index] = { name, enabled };
+		values[count++] = { name, enabled };
+	}
+	for (uint flagIndex = 0; flagIndex < compilation.configuration.getFlagCount(); flagIndex++)
+	{
+		bool enabled = false;
+		if (!compilation.configuration.evaluateFlag(flagIndex, importedValues[..importedCount], out enabled)
+			|| count >= values.length)
+			return false;
+		values[count++] = { compilation.configuration.getFlagName(flagIndex), enabled };
+	}
+	// `TEST_MODULE` is declared by the compiler in every build; it is true only in the root module of a test build.
+	bool testModuleKnown = false;
+	for (uint knownIndex = 0; knownIndex < count; knownIndex++)
+		if (compilationTextEquals(values[knownIndex].name, "TEST_MODULE"))
+			testModuleKnown = true;
+	if (!testModuleKnown && count < values.length)
+		values[count++] = { "TEST_MODULE", compilation.testMode };
+	return true;
+}
+
+/// Reports whether a root extern that [target] selects was left out of the lowering.
+/// @remarks A session cannot run such a program: the root module declared a call specifier whose
+/// alternative this target selects, and no call to it was lowered.
+bool executionFindUnloweredExplicitExtern(Compilation* compilation, ResolvedTarget* target)
+{
+	if (compilation.expansion == null || compilation.lowering == null || compilation.configuration == null
+		|| compilation.signatures == null)
+		return false;
+	fixed SyntaxConfigurationValue[CONDITIONAL_SERVICE_MAX_VALUES] values = default;
+	uint valueCount = 0;
+	if (!executionCollectAvailabilityValues(compilation, target, values[..], out valueCount))
+		return false;
+	SymbolIndex* symbols = compilation.expansion.getSemanticSymbols();
+	for (uint signatureIndex = 0; signatureIndex < compilation.signatures.getSignatureCount();
+		signatureIndex++)
+	{
+		SemanticSignatureDescriptor signature = compilation.signatures.getSignatureAt(signatureIndex);
+		if (((uint)signature.getFlags() & (uint)SemanticCallableFlags.EXTERN) == 0
+			|| signature.getCallSpecName().length == 0
+			|| !symbols.isAvailable(signature.getSymbol(), values[..valueCount]))
+			continue;
+		// A referenced library declares far more externs than a program calls; its externs are checked
+		// when a call to them is lowered and run, so only the root module's own explicit externs must be
+		// lowered for the session to exist.
+		bool inRoot = false;
+		for (uint rootIndex = 0; rootIndex < compilation.rootDocumentCount && !inRoot; rootIndex++)
+			inRoot = compilation.rootDocuments[rootIndex] == (uint)signature.getDocument();
+		if (!inRoot)
+			continue;
+		bool lowered = false;
+		for (uint instructionIndex = 0;
+			instructionIndex < compilation.lowering.getInstructionCount(); instructionIndex++)
+		{
+			LoweringInstructionDescriptor instruction = compilation.lowering.getInstruction(instructionIndex);
+			if (instruction.getOpcode() != LoweringOpcode.CALL_EXTERN
+				|| instruction.getOperandCount() == 0)
+				continue;
+			LoweringOperandDescriptor callee = compilation.lowering.getOperand(
+				(uint)instruction.getFirstOperand() - 1);
+			if (callee.getKind() == LoweringOperandKind.SYMBOL
+				&& callee.getValue() == (uint)signature.getSymbol())
+			{
+				lowered = true;
+				break;
+			}
+		}
+		if (!lowered)
+			return true;
+	}
+	return false;
+}
+
+/// Creates a persistent in-memory execution session for the package artifact of [compilation].
+/// @remarks The session runs on the target a test named, else on the host, which is resolved here.
+/// A build never selects a target; this is where the machine's answers enter.
+internal ExecutionSessionCreateResult compilationCreateSession(
+	Compilation* compilation,
+	CancellationToken* cancellation,
+	ExecutionOptions options,
+	within allocator)
+{
+	CompilationExecution* execution = compilation.execution;
+	if (!compilation.initialized || compilation.artifact == null || execution == null)
+		return { FAILED, null, default };
+	if (execution.target == null)
+	{
+		ResolvedTargetCreateResult host = compilation.service.targetCatalog.resolveHostTarget();
+		if (!host.succeeded())
+			return { host.status, null, CompilerDiagnosticCode.TARGET_RESOLUTION_FAILED };
+		execution.target = (escaped)host.target;
+		execution.externChecked = false;
+	}
+	if (!execution.externChecked || !compilation.testMode)
+	{
+		execution.externUnlowered = executionFindUnloweredExplicitExtern(compilation, execution.target);
+		execution.externChecked = true;
+	}
+	if (execution.externUnlowered)
+		return { FAILED, null, CompilerDiagnosticCode.UNSUPPORTED_NATIVE_CALL };
+	fixed CampWirNativeImportProvider[COMPILATION_MAX_NATIVE_IMPORTS] imports = default;
+	for (uint index = 0; index < compilation.nativeImportCount; index++)
+		imports[index] = { compilation.nativeImportNames[index], compilation.nativeImportPaths[index] };
+	// A test build runs many sessions, each of them borrowing the target this compilation keeps; any other
+	// session owns the target it runs on.
+	ResolvedTarget* target = execution.target;
+	ResolvedTarget* sessionTarget = compilation.testMode ? null : target;
+	CampWirExecutionCreateResult created = createCampWirExecution(
+		compilation.artifact.wirModule(), target, cancellation, imports[..compilation.nativeImportCount],
+		(escaped)sessionTarget, options);
+	if (!created.succeeded())
+	{
+		return { created.status, null,
+			created.status == OperationStatus.CANCELLED
+				? CompilerDiagnosticCode.CANCELLED
+				: compilationSessionDiagnostic(created.getDiagnostic().getCode()) };
+	}
+	CampWirExecutionSession* wirSession = (escaped)created.getSession();
+	if (!compilation.testMode)
+		execution.forgetTarget();
+	if (!compilation.service.tryRetain())
+	{
+		delete wirSession;
+		return { FAILED, null, CompilerDiagnosticCode.EXECUTION_FAILED };
+	}
+	ExecutionSession* session = new ExecutionSession(wirSession, (escaped)compilation.service,
+		compilation.entryArgumentCount);
+	if (session == null)
+	{
+		compilation.service.release();
+		delete wirSession;
+		return { RESOURCE_LIMIT, null, default };
+	}
+	return { OK, session, default };
+}

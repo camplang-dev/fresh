@@ -32,8 +32,13 @@ Every named build argument except `-d`/`--declare` may use a
 evaluates it after every declaration and configuration has resolved; a false
 selection must be discarded before source globbing or provider work. The early
 argument-file grammar is `@path.campbuild` or
-`@{TARGET_EXPRESSION}path.campbuild`; its predicate is limited to already
-selected target facts. `--import`/`-i`, `--link`/`-l`, `--framework`/`-f`,
+`@{TARGET_EXPRESSION}path.campbuild`; its predicate can name only target facts,
+because it runs before any flag exists. A build selects no target, so the
+predicate is evaluated with every target fact false: `@{OS_WINDOWS}windows.campbuild`
+is never read by a build, and `@{!OS_WINDOWS}posix.campbuild` always is. There is no
+diagnostic and no target verification here; if a program is wrong for a target,
+other diagnostics report it. A tool that shows which alternatives are active passes
+its own fact values and the predicate is evaluated against those. `--import`/`-i`, `--link`/`-l`, `--framework`/`-f`,
 `--reference`/`-r`, `--use`, and `--include` have stable parsed directive
 records. B7.8 consumes a selected `--import` only for interpreted shared-library
 provider routing after final configuration evaluation; an inactive directive
