@@ -300,6 +300,16 @@ fingerprint it was built from and no sidecar file exists. The fingerprint is a
 reproducible function of the inputs: two hosts that build the same inputs write the same
 `.wir` bytes (PC-5).
 
+*Spelling (B9.5):* `computeCampBuildFingerprint` (`camp-service`) hashes, with a length before every text, the
+tag `camp-build 1`, the compiler identity text (`campCompilerIdentity`: beta stage, WIR image version,
+`camp.api` schema; the commit hash joins it when the build script can stamp one, queue Q-26), the build mode, the project's
+sources in the graph's order (path under the build file's directory, then the text with `CR LF` read as `LF`),
+its directives except the output, publication and artifact directories, the definitions of the command line
+(they can change any project), and for each reference its name and its own build fingerprint. A project
+that nothing references is not affected by an edit of its consumer. The 64 hexadecimal characters are the
+`build_fingerprint` column of the module row (schema 1.6); `campc build -o` records it, and
+`CompilerMetadataArtifact.copyBuildFingerprint` reads it.
+
 **Reuse.** A build reads the existing `.wir`, recomputes the fingerprint and compares.
 Equal means reuse, and the build says why (`up to date: <name> <short fingerprint>`).
 Missing, unreadable, corrupt or different means rebuild for a project reference, and an
