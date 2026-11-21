@@ -59,6 +59,13 @@ instruction sequence, so ratios are instructions-per-second ratios; the CLI does
 Lines are tab separated (`RESULT`, `SERIES`, `RATIO`) or `INTERP key=value`, and `--json FILE` writes the same data.
 Run it on a quiet machine; it takes several minutes with the defaults.
 
+`validate-portability.sh` is PC-1, run by `validate.sh`. It fails when `camp-syntax`, `camp-symbols`,
+`camp-expansion`, `camp-semantics`, `camp-lowering`, `camp-wir`, `camp-metadata`, `camp-service`, `camp-build`,
+`camp-workspace` or `camp-cli` names a selected or resolved target, a data layout or a target fact's value (the names
+and the reason for each are in the script), outside a three-file allow-list (the Waystone execution file of `camp-wir`,
+`camp_service_execution.camp`, `camp_cli_run.camp`); `DiagnosticLayout` may not reach lowering, emission or metadata.
+Comments are not read. A new allow-list entry is reviewed by the owner. `run-portability-fixtures.sh` covers it.
+
 `validate-structure.sh` derives the module graph from `.campbuild` static project
 references. It rejects cycles, missing references, duplicate module names, and
 direct inclusion of another module's Camp source. It also rejects direct

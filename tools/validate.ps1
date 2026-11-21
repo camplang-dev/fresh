@@ -31,6 +31,7 @@ $bash = Find-Bash
 Set-Location -LiteralPath $repoRoot
 Invoke-Check 'validate-plan' { & (Join-Path $repoRoot 'tools/validate-plan.ps1') }
 Invoke-Check 'validate-structure' { & $bash 'tools/validate-structure.sh' }
+Invoke-Check 'validate-portability' { & $bash 'tools/validate-portability.sh' }
 Invoke-Check 'validate-seeded-world' { & $bash 'tools/validate-seeded-world.sh' }
 Invoke-Check 'sync-std-lib' { & (Join-Path $repoRoot 'tools/sync-std-lib.ps1') -Verify }
 '{"result":"passed","role":"validate"}'
