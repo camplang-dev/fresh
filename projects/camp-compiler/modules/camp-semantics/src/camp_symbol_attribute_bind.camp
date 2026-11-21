@@ -181,9 +181,8 @@ internal SemanticSignatureBindResult validateSemanticSymbolAttributes(
 	return { OperationStatus.OK };
 }
 
-/// Parses the `configured(...)` formula text of a conditional `@symbol` argument.
-/// @remarks A standalone text evaluator: the lowering that selects the name has the selected
-/// configuration values but no type system. Grammar: or := xor ('||' xor)*, xor := and ('^' and)*,
+/// Reads the text of a conditional `@symbol` argument: a cursor over the attribute's characters.
+/// @remarks The condition grammar is or := xor ('||' xor)*, xor := and ('^' and)*,
 /// and := unary ('&&' unary)*, unary := '!' unary | '(' or ')' | atom.
 struct SymbolFormulaState
 {
@@ -212,66 +211,6 @@ bool takeSymbolFormulaText(SymbolFormulaState* state, const char[] expected)
 	return true;
 }
 
-bool parseSymbolFormulaUnary(SymbolFormulaState* state)
-{
-	skipSymbolFormulaSpace(state);
-	if (takeSymbolFormulaText(state, "!"))
-		return !parseSymbolFormulaUnary(state);
-	if (takeSymbolFormulaText(state, "("))
-	{
-		bool inner = parseSymbolFormulaOr(state);
-		takeSymbolFormulaText(state, ")");
-		return inner;
-	}
-	nuint start = state.cursor;
-	while (state.cursor < state.text.length)
-	{
-		char character = state.text[state.cursor];
-		if (!((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
-			|| (character >= '0' && character <= '9') || character == '_'))
-			break;
-		state.cursor++;
-	}
-	const char[] atom = state.text[start..state.cursor];
-	for (nuint index = 0; index < state.values.length; index++)
-		if (state.values[index].name.length == atom.length && state.values[index].name.compareTo(atom) == 0)
-			return state.values[index].enabled;
-	return false;
-}
-
-bool parseSymbolFormulaAnd(SymbolFormulaState* state)
-{
-	bool value = parseSymbolFormulaUnary(state);
-	while (takeSymbolFormulaText(state, "&&"))
-	{
-		bool right = parseSymbolFormulaUnary(state);
-		value = value && right;
-	}
-	return value;
-}
-
-bool parseSymbolFormulaXor(SymbolFormulaState* state)
-{
-	bool value = parseSymbolFormulaAnd(state);
-	while (takeSymbolFormulaText(state, "^"))
-	{
-		bool right = parseSymbolFormulaAnd(state);
-		value = value != right;
-	}
-	return value;
-}
-
-bool parseSymbolFormulaOr(SymbolFormulaState* state)
-{
-	bool value = parseSymbolFormulaXor(state);
-	while (takeSymbolFormulaText(state, "||"))
-	{
-		bool right = parseSymbolFormulaXor(state);
-		value = value || right;
-	}
-	return value;
-}
-
 /// Reads the string literal at the cursor and returns its characters without the quotes.
 bool takeSymbolFormulaString(SymbolFormulaState* state, out const char[] value)
 {
@@ -290,38 +229,233 @@ bool takeSymbolFormulaString(SymbolFormulaState* state, out const char[] value)
 	return true;
 }
 
-/// Selects the native name written by one `@symbol` attribute under the selected configuration.
-/// [attribute] is the written attribute text, `@symbol(...)` included. A plain string selects itself;
-/// `configured(X) ? "a" : configured(Y) ? "b" : "c"` selects the first alternative whose condition holds,
-/// else the final one. Returns false when the argument is not of that form.
-public bool semanticSelectSymbolName(const char[] attribute, SyntaxConfigurationValue[] values, out const char[] selected)
+/// One alternative of a conditional `@symbol`: the native name and the [condition] under which it is
+/// chosen once the alternatives before it did not hold.
+/// @remarks [condition] is a snapshot-local availability formula over the target facts the run settles;
+/// zero is the unconditional `true`, which the last alternative always carries.
+public struct SemanticSymbolArm
 {
-	selected = default;
-	SymbolFormulaState state = { attribute, 0, values };
+	/// Where the native name starts in the attribute's text, and how long it is.
+	uint nameStart;
+	uint nameLength;
+	/// The condition of this alternative alone, not counting the alternatives before it.
+	uint condition;
+}
+
+/// The most alternatives of one conditional `@symbol` that lowering binds.
+public inline uint SEMANTIC_SYMBOL_ARM_LIMIT = 16;
+
+/// A partly folded condition: false or true when the build's own flags decide it, else a formula over target facts.
+struct SymbolArmValue
+{
+	uint kind;
+	uint formula;
+}
+
+struct SymbolArmState
+{
+	const char[] text;
+	nuint cursor;
+	SyntaxConfigurationValue[] values;
+	SemanticTypeSystem* types;
+	SymbolIndex* symbols;
+	bool failed;
+}
+
+SymbolArmValue symbolArmConstant(bool value)
+{
+	SymbolArmValue result = default;
+	result.kind = value ? 1 : 0;
+	return result;
+}
+
+SymbolArmValue symbolArmNot(SymbolArmState* state, SymbolArmValue value)
+{
+	if (value.kind != 2)
+		return symbolArmConstant(value.kind == 0);
+	uint negated = state.symbols.negateAvailability(value.formula);
+	if (negated == uint.MAX)
+		state.failed = true;
+	SymbolArmValue result = default;
+	result.kind = 2;
+	result.formula = negated;
+	return result;
+}
+
+SymbolArmValue symbolArmAnd(SymbolArmState* state, SymbolArmValue left, SymbolArmValue right)
+{
+	if (left.kind == 0 || right.kind == 0)
+		return symbolArmConstant(false);
+	if (left.kind == 1)
+		return right;
+	if (right.kind == 1)
+		return left;
+	uint joined = state.symbols.conjoinAvailability(left.formula, right.formula);
+	if (joined == uint.MAX)
+		state.failed = true;
+	SymbolArmValue result = default;
+	result.kind = 2;
+	result.formula = joined;
+	return result;
+}
+
+SymbolArmValue symbolArmOr(SymbolArmState* state, SymbolArmValue left, SymbolArmValue right) =>
+	symbolArmNot(state, symbolArmAnd(state, symbolArmNot(state, left), symbolArmNot(state, right)));
+
+SymbolArmValue symbolArmUnary(SymbolArmState* state)
+{
+	SymbolFormulaState reader = { state.text, state.cursor, state.values };
+	skipSymbolFormulaSpace(&reader);
+	if (takeSymbolFormulaText(&reader, "!"))
+	{
+		state.cursor = reader.cursor;
+		return symbolArmNot(state, symbolArmUnary(state));
+	}
+	if (takeSymbolFormulaText(&reader, "("))
+	{
+		state.cursor = reader.cursor;
+		SymbolArmValue inner = symbolArmOrValue(state);
+		reader.cursor = state.cursor;
+		takeSymbolFormulaText(&reader, ")");
+		state.cursor = reader.cursor;
+		return inner;
+	}
+	nuint start = reader.cursor;
+	nuint end = start;
+	while (end < state.text.length)
+	{
+		char character = state.text[end];
+		if (!((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
+			|| (character >= '0' && character <= '9') || character == '_'))
+			break;
+		end++;
+	}
+	state.cursor = end;
+	const char[] atom = state.text[start..end];
+	if (state.types.isSymbolic(atom))
+	{
+		uint formula = state.symbols.atomFormula(atom);
+		if (formula == uint.MAX)
+			state.failed = true;
+		SymbolArmValue symbolic = default;
+		symbolic.kind = 2;
+		symbolic.formula = formula;
+		return symbolic;
+	}
+	for (nuint index = 0; index < state.values.length; index++)
+		if (state.values[index].name.length == atom.length && state.values[index].name.compareTo(atom) == 0)
+			return symbolArmConstant(state.values[index].enabled);
+	return symbolArmConstant(false);
+}
+
+SymbolArmValue symbolArmAndValue(SymbolArmState* state)
+{
+	SymbolArmValue value = symbolArmUnary(state);
+	SymbolFormulaState reader = { state.text, state.cursor, state.values };
+	while (takeSymbolFormulaText(&reader, "&&"))
+	{
+		state.cursor = reader.cursor;
+		value = symbolArmAnd(state, value, symbolArmUnary(state));
+		reader.cursor = state.cursor;
+	}
+	return value;
+}
+
+SymbolArmValue symbolArmXorValue(SymbolArmState* state)
+{
+	SymbolArmValue value = symbolArmAndValue(state);
+	SymbolFormulaState reader = { state.text, state.cursor, state.values };
+	while (takeSymbolFormulaText(&reader, "^"))
+	{
+		state.cursor = reader.cursor;
+		SymbolArmValue right = symbolArmAndValue(state);
+		value = symbolArmOr(state, symbolArmAnd(state, value, symbolArmNot(state, right)),
+			symbolArmAnd(state, symbolArmNot(state, value), right));
+		reader.cursor = state.cursor;
+	}
+	return value;
+}
+
+SymbolArmValue symbolArmOrValue(SymbolArmState* state)
+{
+	SymbolArmValue value = symbolArmXorValue(state);
+	SymbolFormulaState reader = { state.text, state.cursor, state.values };
+	while (takeSymbolFormulaText(&reader, "||"))
+	{
+		state.cursor = reader.cursor;
+		value = symbolArmOr(state, value, symbolArmXorValue(state));
+		reader.cursor = state.cursor;
+	}
+	return value;
+}
+
+/// Lists the native names one `@symbol` attribute can choose, each with the condition that chooses it.
+/// [attribute] is the written attribute text, `@symbol(...)` included. A plain string is one alternative; a
+/// conditional `configured(X) ? "a" : configured(Y) ? "b" : "c"` is one per arm. A flag the build declares is
+/// decided here, so an arm it rules out is dropped and a true one ends the list; a target fact the run settles
+/// stays in the arm's condition. The last alternative always has the condition zero (true).
+/// @returns The number of alternatives written to [arms], or zero when the text is not of that form or does not fit.
+public uint semanticSymbolArms(const char[] attribute, SyntaxConfigurationValue[] values,
+	SemanticTypeSystem* types, SymbolIndex* symbols, SemanticSymbolArm[] arms)
+{
+	SymbolArmState state = { attribute, 0, values, types, symbols, false };
 	while (state.cursor < attribute.length && attribute[state.cursor] != '(')
 		state.cursor++;
-	if (!takeSymbolFormulaText(&state, "("))
-		return false;
+	SymbolFormulaState reader = { attribute, state.cursor, values };
+	if (!takeSymbolFormulaText(&reader, "("))
+		return 0;
+	state.cursor = reader.cursor;
+	uint count = 0;
 	for (uint alternative = 0; alternative < 64; alternative++)
 	{
-		if (takeSymbolFormulaText(&state, "configured"))
+		reader.cursor = state.cursor;
+		if (takeSymbolFormulaText(&reader, "configured"))
 		{
-			if (!takeSymbolFormulaText(&state, "("))
-				return false;
-			bool condition = parseSymbolFormulaOr(&state);
-			if (!takeSymbolFormulaText(&state, ")") || !takeSymbolFormulaText(&state, "?"))
-				return false;
+			if (!takeSymbolFormulaText(&reader, "("))
+				return 0;
+			state.cursor = reader.cursor;
+			SymbolArmValue condition = symbolArmOrValue(&state);
+			reader.cursor = state.cursor;
+			if (state.failed || !takeSymbolFormulaText(&reader, ")") || !takeSymbolFormulaText(&reader, "?"))
+				return 0;
 			const char[] chosen = default;
-			if (!takeSymbolFormulaString(&state, out chosen) || !takeSymbolFormulaText(&state, ":"))
-				return false;
-			if (condition)
-			{
-				selected = chosen;
-				return true;
-			}
+			if (!takeSymbolFormulaString(&reader, out chosen))
+				return 0;
+			uint chosenStart = (uint)(reader.cursor - 1 - chosen.length);
+			if (!takeSymbolFormulaText(&reader, ":"))
+				return 0;
+			state.cursor = reader.cursor;
+			if (condition.kind == 0)
+				continue;
+			if (count >= arms.length)
+				return 0;
+			arms[count].nameStart = chosenStart;
+			arms[count].nameLength = (uint)chosen.length;
+			arms[count].condition = condition.kind == 1 ? 0 : condition.formula;
+			count++;
+			if (condition.kind == 1)
+				return count;
 			continue;
 		}
-		return takeSymbolFormulaString(&state, out selected);
+		const char[] fallback = default;
+		if (!takeSymbolFormulaString(&reader, out fallback) || count >= arms.length)
+			return 0;
+		arms[count].nameStart = (uint)(reader.cursor - 1 - fallback.length);
+		arms[count].nameLength = (uint)fallback.length;
+		arms[count].condition = 0;
+		count++;
+		return count;
 	}
-	return false;
+	return 0;
+}
+
+
+/// Returns the native name of [arm], a slice of the [attribute] text it was listed from.
+public bool semanticSymbolArmName(const char[] attribute, SemanticSymbolArm arm, out const char[] name)
+{
+	name = default;
+	if ((nuint)arm.nameStart + arm.nameLength > attribute.length)
+		return false;
+	name = attribute[arm.nameStart..(nuint)arm.nameStart + arm.nameLength];
+	return true;
 }

@@ -467,6 +467,22 @@ text; the text names a fact atom by its catalog name, so no target value is reco
 About 38 hours, of which A alone fixes the library suite. A comes first. The path is the owner's; the hours
 are queued as a complexity entry (Q-23) because they pass the 20 the steering allows before one.
 
+### 4.10 A conditional `@symbol` over a target fact (Q-24)
+
+`@symbol(configured(SYSABI_DARWIN && ARCH_X64) ? "stat$INODE64" : "stat")` names the native function by the
+target, which a build does not select. Lowering used to evaluate the formula over the build's values, where
+every target fact is false, and bound `stat` only; on x86-64 macOS that function has another structure layout.
+
+`semanticSymbolArms` lists the alternatives of one attribute. A flag the build declares is decided there
+(a false arm is dropped, a true one ends the list); a target fact stays in the arm's condition, an
+availability formula. A call whose `@symbol` has more than one alternative is lowered as a bound branch
+(the shape `scalarLowerConfigured` builds): the arguments are lowered first, each alternative's condition is
+tested in turn, and each arm calls the function under its own name in a block that carries the arm's
+condition (the alternative's own condition and the negation of those before it, under the condition of the
+statement), so each arm's import has that condition (S8). A result goes through a local that the join
+block loads. No WIR format change. Binding a native function by a conditional `@symbol` anywhere else (a
+function pointer, a wrapper) reports an unsupported operation until it is needed.
+
 ## 5. Plumbing, the host target, and PC-1's allow-list
 
 **Removed from the build path:** `compilationSelectTarget`, the selected target in

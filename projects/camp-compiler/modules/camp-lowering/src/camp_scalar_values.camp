@@ -2105,6 +2105,141 @@ bool scalarFinishCallArguments(ScalarBodyState* state, ScalarDirectCall* call,
 	return true;
 }
 
+/// Emits a call to a native function whose `@symbol` a target fact chooses between: a bound branch tests each
+/// alternative's condition in turn and its arm calls the function under that alternative's name, so the target
+/// that runs the program picks the name and each arm's import carries the arm's condition. The arguments are
+/// lowered once, before the branch; a result goes through a local that the join block loads.
+/// @returns False, with nothing emitted, when the `@symbol` chooses no name by a target fact or the call is of a shape
+/// this does not bind (a carrier result), which the ordinary path then reports.
+bool scalarEmitConditionalNativeCall(ScalarBodyState* state, ScalarDirectCall* call,
+	SemanticExecutableValueDescriptor* value, LoweringBlockId block, LoweringOriginId origin,
+	uint index, LoweringScalarType resultScalar, LoweringValueId* result)
+{
+	fixed SemanticSymbolArm[SEMANTIC_SYMBOL_ARM_LIMIT] arms = default;
+	uint armCount = scalarNativeSymbolArms(state.shared, value.getSelectedSignature(), arms[..]);
+	bool returnsValue = resultScalar.getKind() != LoweringScalarKind.VOID;
+	if (armCount < 2 || (returnsValue && !scalarCallCarrierType(state, *value, call.selected,
+		call.selected.getCallResultType()).isNone()))
+		return false;
+	LoweringBuilder* builder = state.shared.builder;
+	uint context = builder.getBlock((uint)builder.resolveBlock(block) - 1).getCondition();
+	CallSpecResult callSpec = value.getSelectedCallSpec();
+	LoweringLocalId resultLocal = (LoweringLocalId)0;
+	if (returnsValue)
+	{
+		resultLocal = builder.appendLocal(state.body, scalarBodyType(state, value.getType()),
+			resultScalar, (SymbolId)0, LoweringValueCategory.LOCAL, origin,
+			state.executable.getLocalCount() + builder.getLocalCount());
+		if ((uint)resultLocal == 0)
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return true;
+		}
+	}
+	// The block of alternative `i` is entered when the conditions before it failed and its own holds.
+	fixed LoweringBlockId[SEMANTIC_SYMBOL_ARM_LIMIT] armBlocks = default;
+	fixed LoweringBlockId[SEMANTIC_SYMBOL_ARM_LIMIT] testBlocks = default;
+	uint earlier = 0;
+	for (uint arm = 0; arm < armCount; arm++)
+	{
+		uint own = state.shared.symbols.conjoinAvailability(earlier, arms[arm].condition);
+		uint conditioned = state.shared.symbols.conjoinAvailability(context, own);
+		builder.setCurrentBlockCondition(conditioned);
+		armBlocks[arm] = builder.appendBlock(state.body, 0, 0);
+		builder.setCurrentBlockCondition(context);
+		if (arm > 0 && arm + 1 < armCount)
+			testBlocks[arm] = builder.appendBlock(state.body, 0, 0);
+		if (arm + 1 < armCount)
+			earlier = state.shared.symbols.conjoinAvailability(earlier,
+				state.shared.symbols.negateAvailability(arms[arm].condition));
+		if (conditioned == uint.MAX || earlier == uint.MAX || (uint)armBlocks[arm] == 0)
+		{
+			builder.setCurrentBlockCondition(0);
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return true;
+		}
+	}
+	builder.setCurrentBlockCondition(context);
+	LoweringBlockId joinBlock = builder.appendBlock(state.body, 0, 0);
+	builder.setCurrentBlockCondition(0);
+	if ((uint)joinBlock == 0)
+	{
+		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+		return true;
+	}
+	// A body's blocks are one contiguous run; another body created meanwhile would interleave with them.
+	LoweringBodyDescriptor bodyDescriptor = builder.getBody((uint)state.body - 1);
+	if (bodyDescriptor.getFirstBlock() + bodyDescriptor.getBlockCount() - 1 != builder.getBlockCount())
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(), value.getLocation());
+		return true;
+	}
+	testBlocks[0] = block;
+	for (uint arm = 0; arm + 1 < armCount; arm++)
+	{
+		LoweringBlockId otherwise = arm + 2 < armCount ? testBlocks[arm + 1] : armBlocks[armCount - 1];
+		LoweringOperandId formulaOperand = builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER,
+			arms[arm].condition);
+		builder.appendOperand(LoweringOperandKind.BLOCK, (uint)otherwise);
+		builder.appendOperand(LoweringOperandKind.BLOCK, (uint)armBlocks[arm]);
+		scalarEmitVoid(state, testBlocks[arm], LoweringOpcode.BRANCH_BOUND, origin, formulaOperand, 3);
+		builder.setBlockEdges(testBlocks[arm], builder.getBlock((uint)testBlocks[arm] - 1).getPredecessorCount(), 2);
+		builder.addBlockPredecessor(armBlocks[arm]);
+		builder.addBlockPredecessor(otherwise);
+	}
+	// The rest of the statement now continues in the join block.
+	builder.setBlockContinuation(block, joinBlock);
+	for (uint arm = 0; arm < armCount; arm++)
+	{
+		LoweringOperandId first = builder.appendOperand(LoweringOperandKind.SYMBOL, (uint)call.selectedSymbol);
+		for (uint argumentIndex = 0; argumentIndex < call.argumentCount; argumentIndex++)
+			builder.appendOperand(LoweringOperandKind.VALUE, (uint)call.arguments[argumentIndex]);
+		if (returnsValue)
+		{
+			LoweringValueId produced = scalarEmitUnmappedValue(state, armBlocks[arm], LoweringOpcode.CALL_EXTERN,
+				value.getType(), LoweringValueCategory.CALL_RESULT, origin, first, call.argumentCount + 1);
+			if ((uint)produced == 0 || state.shared.failed)
+				return true;
+			const char[] armName = default;
+			if (!scalarNativeSymbolArmName(state.shared, value.getSelectedSignature(), arms[arm], out armName))
+			{
+				scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+				return true;
+			}
+			scalarAttachNamedNativeImport(state.shared, state.executable.getOwner(),
+				builder.getValue((uint)produced - 1).getDefinition(), call.selectedSymbol,
+				value.getSelectedSignature(), callSpec, armName);
+			LoweringOperandId storeLocal = builder.appendOperand(LoweringOperandKind.LOCAL, (uint)resultLocal);
+			builder.appendOperand(LoweringOperandKind.VALUE, (uint)produced);
+			scalarEmitVoid(state, armBlocks[arm], LoweringOpcode.STORE, origin, storeLocal, 2);
+		}
+		else
+		{
+			LoweringInstructionId emitted = scalarEmitVoid(state, armBlocks[arm], LoweringOpcode.CALL_EXTERN,
+				origin, first, call.argumentCount + 1);
+			const char[] armName = default;
+			if (!scalarNativeSymbolArmName(state.shared, value.getSelectedSignature(), arms[arm], out armName))
+			{
+				scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+				return true;
+			}
+			scalarAttachNamedNativeImport(state.shared, state.executable.getOwner(), emitted,
+				call.selectedSymbol, value.getSelectedSignature(), callSpec, armName);
+		}
+		scalarEmitBranch(state, armBlocks[arm], joinBlock, origin);
+		if (state.shared.failed)
+			return true;
+	}
+	if (!scalarCopyBackErasedArguments(state, block, origin, call.copyBackStart))
+		return true;
+	if (!returnsValue)
+		return true;
+	LoweringOperandId resultOperand = builder.appendOperand(LoweringOperandKind.LOCAL, (uint)resultLocal);
+	*result = scalarEmitValue(state, joinBlock, LoweringOpcode.LOAD, LoweringOperationKind.NONE,
+		value.getType(), LoweringValueCategory.LOCAL, origin, resultOperand, 1, index);
+	return true;
+}
+
 /// Emits the call once its arguments are lowered, and reads its result.
 LoweringValueId scalarFinishDirectCall(ScalarBodyState* state, ScalarDirectCall* call,
 	SemanticExecutableValueDescriptor* value, LoweringBlockId block, LoweringOriginId origin,
@@ -2154,6 +2289,11 @@ LoweringValueId scalarFinishDirectCall(ScalarBodyState* state, ScalarDirectCall*
 	}
 	bool externCall = call.externResult;
 	CallSpecResult callSpec = value.getSelectedCallSpec();
+	LoweringValueId conditionalResult = (LoweringValueId)0;
+	if (externCall && !call.arrayResult
+		&& scalarEmitConditionalNativeCall(state, call, value, block, origin, index, resultScalar,
+			&conditionalResult))
+		return conditionalResult;
 	LoweringOpcode callOpcode = externCall ? LoweringOpcode.CALL_EXTERN
 		: LoweringOpcode.CALL_DIRECT;
 	if (resultScalar.getKind() == LoweringScalarKind.VOID)
