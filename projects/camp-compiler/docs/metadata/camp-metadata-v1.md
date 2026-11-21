@@ -55,6 +55,18 @@ columns, stride 40) and reports the range as not recorded. A consumer that
 compares ranges treats a recorded range as the claim that the interface is
 valid for every natural width within it.
 
+Version 1.6 appends two columns to the `module` row, `interface_fingerprint` and `build_fingerprint`
+(`STRING32` each, offsets 48 and 52, row stride 56, eleven columns). Each holds the SHA-256 value as 64 lowercase
+hexadecimal characters, or an empty string when none is recorded. A project's build records the interface
+fingerprint: the hash of the module name, the major version of this format and the canonical Camp source
+projection of its `public` and `export` declarations (module loading contract, section 8). The canonical
+projection leaves out documentation, bodies, internal declarations and source locations, orders the members of a
+type by declaration key (fields keep the order that places them), and names a field no consumer may name by its
+place, `_1`, `_2`, so renaming it, adding a method or moving a declaration to another file changes nothing. The
+build fingerprint (section 9) is recorded by the build that reuses `.wir` files. A reader of 1.5 or earlier never
+reads the columns, and the reader of 1.6 accepts a 1.5 `module` table (nine columns, stride 48) and reports both
+fingerprints as not recorded.
+
 The reader's path for schema 1.0 to 1.4 (a `module` table of seven columns and stride 40, which the reader
 validates against the shorter shape) has no test. The writer emits only the current table shape, so a 1.4
 module table cannot be produced from the compiler; a test would have to assemble the whole metadata section
@@ -197,7 +209,7 @@ Stable bit sets are: type qualifiers `CONST=1`, `VOLATILE=2`; declaration flags
 
 | ID | Table | Columns |
 |---|---|---|
-| `0x1001` | `module` | `identity STRING32`, `version STRING32`, `flags U32`, `language_capabilities U32`, `runtime_capabilities U32`, `semantic_fingerprint U64`, `source_interface_complete BOOL`, `natural_minimum_bytes U32`, `natural_maximum_bytes U32` |
+| `0x1001` | `module` | `identity STRING32`, `version STRING32`, `flags U32`, `language_capabilities U32`, `runtime_capabilities U32`, `semantic_fingerprint U64`, `source_interface_complete BOOL`, `natural_minimum_bytes U32`, `natural_maximum_bytes U32`, `interface_fingerprint STRING32`, `build_fingerprint STRING32` |
 | `0x1002` | `dependency` | `identity STRING32`, `version_range STRING32`, `api_fingerprint U64`, `flags U32` |
 | `0x1003` | `file` | `logical_id U32`, `path STRING32`, `namespace STRING32`, `default_condition REF32? -> condition`, `flags U32` |
 | `0x1004` | `declaration` | `key_module U64`, `key_declaration U64`, `owner REF32? -> declaration`, `file REF32 -> file`, `kind U32`, `visibility U32`, `flags U32`, `availability REF32? -> condition`, `name STRING32`, `source_start U32`, `source_length U32`, `participation U32` |
