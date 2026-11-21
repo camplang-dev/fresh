@@ -253,6 +253,15 @@ def vocabulary_probe(n):
     source += 'export int main() { return 7; }\n'
     return source, 7, ''.join('-d %s=false\n' % a for a in atoms)
 
+def requirement_text_probe(n):
+    # A field under a `requires` condition of n characters: the compiler keeps the condition's text (at most 256
+    # characters with its parentheses) for the field's layout. 254 characters are guaranteed to be accepted; one
+    # more is a diagnostic.
+    condition = 'A1' + ' ' * (n - 2)
+    source = 'struct Holder { requires (' + condition + ') int field; }\n'
+    source += 'export int main() { return 7; }\n'
+    return source, 7, '-d A1=false\n'
+
 def alias_arms_probe(n):
     # One alias chain whose conditions name target facts has n integer arms: n - 1 guarded arms, each alias naming
     # the next as its fallback, and the last fallback. The running target chooses the arm, so the program returns
@@ -290,6 +299,8 @@ def probes():
         add('req-atoms', ATOMS, requirement_probe)
         add('over-req-atoms', ATOMS + 1, requirement_probe)
         add('req-vocabulary', 64, vocabulary_probe)
+        add('req-text', 254, requirement_text_probe)
+        add('over-req-text', 255, requirement_text_probe)
         add('alias-arms', ARMS, alias_arms_probe)
         add('over-alias-arms', ARMS + 1, alias_arms_probe)
     if group in ('stress', 'all'):

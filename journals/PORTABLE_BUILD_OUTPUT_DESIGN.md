@@ -337,7 +337,14 @@ only by semantics diagnostics and the two records below.
   payload of the default domain stays exempt; one with a non-default spec is not (2.3).
 - Spec'd forms (2.4): a spec has a fixed width per catalog target. Through a specifier alias on target
   facts its width range is the union over the alias's arms; a `_targettype` arm contributes the assumed
-  range. Conversions, constants and carriers use the same min/max rules.
+  range. Conversions, constants and carriers use the same min/max rules. Between two natural domains
+  with different specs a conversion takes the stricter of two results: the range rule
+  (`classifyPrimitiveSemanticConversionBetween`, source maximum against destination minimum) and the
+  catalog's pointer conversion table (`sweepConversion`). So `nint` to `nint _far` needs a cast under
+  the default range although it never narrows on a catalog target, and `int` to `nint _near` needs one
+  because the 16-bit targets give `_near` 2 bytes. The rules document, 2.4, does not say whether the two
+  sides' ranges are compared independently or per target; the owner decides, and the stricter rule can
+  be relaxed later without breaking a program. Until then no golden depends on it.
 - Errors for a spec on an erased carrier or on a generic parameter (2.5), and `typenameof` without the
   spec.
 
@@ -366,10 +373,21 @@ chain that names only flags, or whose arm the context proves, is unchanged. Carr
 conditions and spec names in the WIR, chosen by the binder as 4.7 does for bound-width integers; a type
 spec alias diagnosed by its width range, a call spec alias classified against every arm with the
 strictest winning, 4.5) is estimated at 10-14 hours (semantics 4, lowering 2, emission and WIR 3,
-Waystone 4, tests 2) and is queued as a complexity entry; the diagnostic stays until it is accepted.
-`setSpecContext` no longer truncates a requirement text silently, and the 64-target cap in
-`contextProves` and `semanticLayoutApplies` becomes a stated catalog limit in `tools/README.md` with a
-diagnostic when exceeded.
+Waystone 4, tests 2) and is queued as a complexity entry (Q-19); the diagnostic stays until it is
+accepted. The plan, by arm:
+
+| Arm | Work | Hours |
+|---|---|---|
+| Semantics | An unresolved alias keeps its ordered arms (condition formula, spec name) instead of one chosen spec; a type spec alias gets the union width range of its arms (already how N4 sees a default-width arm); a call spec alias is classified against every arm and the strictest classification wins; an arm no catalog target can reach is reported | 4 |
+| Lowering | The carried arms become part of the lowered type or call (like Q-11's bound-width arms) so no later pass re-derives them | 2 |
+| Emission and WIR | WIR encoding of the arm list for types and calls; metadata for libraries; round trip and portability of the `.wir` | 3 |
+| Waystone | The binder evaluates the arms against the target's declared facts at startup and picks the first that holds, for data layout, conversion and call lowering; a target that satisfies no arm and has no fallback is refused naming the alias | 4 |
+| Tests | Module tests per arm, one golden extending an existing spec-alias purpose, output comparison | 2 |
+
+`setSpecContext` no longer truncates a requirement text silently (`REQUIREMENT_TOO_LONG` reports any
+text over 256 characters, and `RESOURCE_LIMIT` an overflowing name table), and the 64-target cap is a
+stated catalog limit in `tools/README.md`: loading a catalog of more targets is refused with
+`RESOURCE_LIMIT`, so `contextProves` and `semanticLayoutApplies` can never see more than 64.
 
 **Slices and hours.**
 

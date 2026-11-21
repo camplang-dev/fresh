@@ -20,8 +20,7 @@ public escaped class SemanticTypeSystem
 	bool portableAliases;
 	// The widths plain `nint` and `nuint` are assumed to have (design note 4.8); zero fields mean 4 and 8 bytes.
 	SemanticNaturalRange naturalRange;
-	fixed char[256] specContext;
-	uint specContextLength;
+	escaped const char[] specContext;
 	fixed SemanticConfigurationValue[SEMANTIC_CONFIGURATION_VALUE_CAPACITY] configurationValues;
 	uint configurationValueCount;
 	Table<SemanticTypeRelation> interfaceRelations;
@@ -176,12 +175,16 @@ public escaped class SemanticTypeSystem
 	internal bool isSpecTolerant() => this.specTolerance;
 
 	/// Sets the requirement text of the declaration being bound, which joins its owners' context when a specifier alias is chosen by proof; empty clears it.
-	internal void setSpecContext(const char[] requirement)
+	/// @remarks The text is kept in the name table, so it is not cut here; callers refuse a text longer than their buffer
+	/// with `REQUIREMENT_TOO_LONG`. Reports false when the table cannot grow, and keeps the previous context.
+	internal bool setSpecContext(const char[] requirement)
 	{
-		uint length = requirement.length < this.specContext.length ? (uint)requirement.length : 0;
-		for (uint index = 0; index < length; index++)
-			this.specContext[index] = requirement[index];
-		this.specContextLength = length;
+		if (requirement.length == 0)
+		{
+			this.specContext = default;
+			return true;
+		}
+		return this.storeName(requirement, out this.specContext);
 	}
 
 	/// Sets the assumed natural-width range; a zero width means the default. Reports false, and keeps the old range, unless the new one is valid.
@@ -326,7 +329,17 @@ public escaped class SemanticTypeSystem
 
 	/// Reports whether the requirement context of [owner] proves [requirement]: it holds on every catalog target
 	/// where the context holds, and the context holds on at least one.
-	internal bool contextProves(SymbolIndex* symbols, SymbolId owner, const char[] requirement)
+	internal bool contextProves(SymbolIndex* symbols, SymbolId owner, const char[] requirement) =>
+		this.contextDecides(symbols, owner, requirement, true);
+
+	/// Reports whether the requirement context of [owner] refutes [requirement]: it holds on no catalog target
+	/// where the context holds, and the context holds on at least one.
+	internal bool contextRefutes(SymbolIndex* symbols, SymbolId owner, const char[] requirement) =>
+		this.contextDecides(symbols, owner, requirement, false);
+
+	/// Reports whether [requirement] has the value [expected] on every catalog target where the context of [owner] holds,
+	/// and the context holds on at least one.
+	bool contextDecides(SymbolIndex* symbols, SymbolId owner, const char[] requirement, bool expected)
 	{
 		if (this.specCatalog == null || symbols == null)
 			return false;
@@ -340,16 +353,17 @@ public escaped class SemanticTypeSystem
 		}
 		bool held = false;
 		uint count = this.specCatalog.getTargetCount();
+		// The catalog holds at most 64 targets (`TARGET_SWEEP_CAPACITY`), refused when it is loaded.
 		for (uint targetIndex = 0; targetIndex < count && targetIndex < 64; targetIndex++)
 		{
 			if (!semanticFormulaHolds(this, symbols, context, targetIndex, 0)
-				|| !this.requirementHoldsOn(this.specContext[..this.specContextLength], targetIndex))
+				|| !this.requirementHoldsOn(this.specContext, targetIndex))
 				continue;
 			held = true;
-			if (!this.requirementHoldsOn(requirement, targetIndex))
+			if (this.requirementHoldsOn(requirement, targetIndex) != expected)
 				return false;
 		}
-		return held && (context != 0 || this.specContextLength != 0);
+		return held && (context != 0 || this.specContext.length != 0);
 	}
 
 	internal bool requirementEnabled(const char[] requirement)
@@ -1498,7 +1512,11 @@ public escaped class SemanticTypeSystem
 
 	/// Follows a specifier alias chain to the spelling it selects.
 	/// @remarks Alternatives follow the ordered alias rule: the first guarded alternative that the build values enable
-	/// or that the requirement context of [owner] proves, otherwise the single unguarded fallback.
+	/// or that the requirement context of [owner] proves, otherwise the single unguarded fallback. An alternative
+	/// whose condition names a target fact that nothing proves would be chosen by the target when the program
+	/// starts, which is not supported yet, so it ends the search with `ALIAS_TARGET_UNSUPPORTED` rather than
+	/// letting a later arm or the fallback stand in for it (steering 17, section 2). An arm that the context
+	/// refutes is skipped.
 	internal SemanticSpecAliasResult resolveSpecAlias(SemanticTypeId aliasType, SymbolIndex* symbols = null, SymbolId owner = (SymbolId)0)
 	{
 		SemanticSpecAliasResult result = default;
@@ -1523,6 +1541,7 @@ public escaped class SemanticTypeSystem
 			bool haveSelected = false;
 			SemanticAliasChoice fallback = default;
 			uint fallbackCount = 0;
+			bool undecided = false;
 			for (uint choiceIndex = 0; choiceIndex < this.aliasChoices.count; choiceIndex++)
 			{
 				SemanticAliasChoice* choice = this.aliasChoices.at(choiceIndex);
@@ -1533,12 +1552,25 @@ public escaped class SemanticTypeSystem
 					fallback = *choice;
 					fallbackCount++;
 				}
-				else if (!haveSelected && (this.requirementEnabled(choice.requirement())
-					|| this.contextProves(symbols, owner, choice.requirement())))
+				else if (!haveSelected && !undecided)
 				{
-					selected = *choice;
-					haveSelected = true;
+					uint condition = this.requirementTristate(choice.requirement());
+					if (condition == SEMANTIC_REQUIREMENT_TRUE
+						|| (condition == SEMANTIC_REQUIREMENT_TARGET
+							&& this.contextProves(symbols, owner, choice.requirement())))
+					{
+						selected = *choice;
+						haveSelected = true;
+					}
+					else if (condition == SEMANTIC_REQUIREMENT_TARGET
+						&& !this.contextRefutes(symbols, owner, choice.requirement()))
+						undecided = true;
 				}
+			}
+			if (!haveSelected && undecided)
+			{
+				result.error = SemanticSpecError.ALIAS_TARGET_UNSUPPORTED;
+				return result;
 			}
 			if (!haveSelected && fallbackCount == 1)
 			{
@@ -3207,7 +3239,12 @@ bool semanticParseRequirementPrimary(SemanticRequirementParser* parser)
 	if (semanticTextEquals(atom, "false") || semanticTextEquals(atom, "FALSE")) return false;
 	for (uint index = 0; index < parser.values.length; index++)
 		if (semanticTextEquals(atom, parser.values[index].name()))
+		{
+			// A symbolic value stands for a target fact, so a proof over one catalog target reads that target's fact.
+			if (parser.values[index].symbolic && parser.catalog != null)
+				break;
 			return parser.values[index].enabled;
+		}
 	// A fact that is not a build value is not known at build time, except to a proof over one catalog target.
 	return parser.catalog != null && parser.catalog.sweepFactEnabled(parser.targetIndex, atom);
 }
