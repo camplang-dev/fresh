@@ -360,7 +360,11 @@ emits (`addPositiveConstraint` with the source location), so Waystone needs no C
 2. The spec widths the image assumed: for each spec'd natural integer, spec'd data pointer or spec alias
    the build checked against a width range, one constraint per bound it relied on (rules 2.4).
 
-The binder refuses a target on which any constraint is false and names the constraint's location. Each
+Record 2 needs one new late-constant kind, `SPECWIDTH` (const-expr kind 38: the width in bytes the bound target gives
+the type specifier named by an image string, the natural width when the target lists none; `WirTarget` carries the
+widths it lists). The build records, for each specifier a check asked the width range of (`specWidthRange`, the one
+place conversions, constants and carriers read it), the minimum and maximum it used; a specifier no check asked about
+records nothing. The binder refuses a target on which any constraint is false and names the constraint's location. Each
 image is checked on its own (1.7). The range is also written to the module's metadata
 (`camp.naturalRange`: min, max), which B9.5 reads to report an incompatible library at compile time;
 reporting is B9.5's.

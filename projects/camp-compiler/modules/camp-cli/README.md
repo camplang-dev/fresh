@@ -70,7 +70,9 @@ minimum and one out of it for the maximum. The options change diagnostics, never
 command-line value wins over the root build file's directive of the same name. The range is written into the `.wir`
 as bound constraints (`sizeof(nint)` at least the minimum, at most the maximum, and at least `sizeof(void*)`), so a
 target whose natural integer lies outside it is refused when the image is bound, at `run`, `test` or any later load,
-and the refusal names the constraint and the options that set it. Each image is checked on its own. A default build
+and the refusal names the options that set it. The width range a check used for a type specifier (`_far`, for
+example) is recorded the same way, and a target that gives the specifier a width outside it is refused too. Each image
+is checked on its own. A default build
 therefore refuses a 16-bit target; build with `--natural-min 2` to target one.
 
 `caller(sourcefile)` captures each source's path relative to the directory of the `.campbuild` that owns it
