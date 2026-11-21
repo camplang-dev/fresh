@@ -266,7 +266,7 @@ def alias_arms_probe(n):
     # One alias chain whose conditions name target facts has n integer arms: n - 1 guarded arms, each alias naming
     # the next as its fallback, and the last fallback. The running target chooses the arm, so the program returns
     # the same value for every arm. 16 arms are guaranteed to be accepted; one more is a diagnostic.
-    facts = ['SYSABI_DARWIN', 'SYSABI_GLIBC', 'ARCH_X86', 'OS_WINDOWS', 'OS_LINUX', 'OS_MACOS']
+    facts = ['SYSABI_DARWIN', 'SYSABI_GLIBC', 'ARCH_X86', 'OS_WINDOWS', 'OS_LINUX', 'OS_MACOSX']
     types = ['int', 'long']
     source = ''
     for j in range(1, n):

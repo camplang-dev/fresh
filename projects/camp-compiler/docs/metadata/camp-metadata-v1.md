@@ -55,6 +55,11 @@ columns, stride 40) and reports the range as not recorded. A consumer that
 compares ranges treats a recorded range as the claim that the interface is
 valid for every natural width within it.
 
+The reader's path for schema 1.0 to 1.4 (a `module` table of seven columns and stride 40, which the reader
+validates against the shorter shape) has no test. The writer emits only the current table shape, so a 1.4
+module table cannot be produced from the compiler; a test would have to assemble the whole metadata section
+from bytes. That test has not been written.
+
 Erased annotations remain in the canonical type closure and WIR mappings.
 Viewer queries derive public boundary components; inaccessible annotations do
 not become private declaration identities in those components. Pointer depth,
