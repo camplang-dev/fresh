@@ -1,5 +1,8 @@
 namespace Camp;
 
+/// The most data layouts a constant is checked against.
+internal inline uint CONSTANT_LAYOUT_CAPACITY = 8;
+
 internal struct ConstantExpressionState
 {
 	SemanticConstantSet* constants;
@@ -19,6 +22,8 @@ internal struct ConstantExpressionState
 	ConstantPools* pools;
 	/// The expression is the length of a `fixed` array, not a constant's initializer: an enum value is written `Type.VALUE`.
 	bool extent;
+	/// The data layout this evaluation checks against, or null for the ordinary evaluation, which leaves a value that depends on the target residual.
+	DiagnosticLayout* layout;
 }
 
 /// Evaluates inline constants against one selected target layout.
@@ -120,7 +125,114 @@ public SemanticConstantBindResult bindSemanticConstants(
 		failed = true;
 		constants.appendDiagnostic(diagnostic);
 	}
+	if (!failed && checkResidualConstants(constants, types, symbols, out firstFailure))
+		failed = true;
 	return failed ? { OperationStatus.FAILED, firstFailure } : { OperationStatus.OK, default };
+}
+
+/// Checks every constant that depends on the target against each data layout of the catalog.
+/// @remarks Dev semantics 14: overflow and shift errors in an expression that depends on the target are
+/// checked against every target the compiler supports. The check only reports; the constants keep their
+/// residual form, and no layout number is kept. Returns true when a constant fails on some layout, with
+/// the first such diagnostic in [firstFailure].
+internal bool checkResidualConstants(
+	SemanticConstantSet* constants,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	out SemanticBodyDiagnostic firstFailure)
+{
+	firstFailure = default;
+	if (types.getSpecCatalog() == null)
+		return false;
+	fixed DiagnosticLayout[CONSTANT_LAYOUT_CAPACITY] layouts = default;
+	uint count = types.getSpecCatalog().copyDiagnosticLayouts(layouts[..]);
+	if (count > layouts.length)
+		count = (uint)layouts.length;
+	bool failed = false;
+	for (uint index = 0; index < constants.getConstantCount(); index++)
+	{
+		SemanticConstantRecord* record = constants.getMutableConstant(index);
+		if (record.state != 2)
+			continue;
+		// A constant is checked when its value depends on the target, or its type does (`nint`, `nuint`).
+		SemanticTypeDescriptor declared = constantValueType(types, record.descriptor.type, null);
+		bool naturalWidth = declared.kind == SemanticTypeKind.PRIMITIVE
+			&& (declared.primitive == SemanticPrimitiveKind.NINT
+				|| declared.primitive == SemanticPrimitiveKind.NUINT);
+		if (!record.descriptor.residual && !naturalWidth)
+			continue;
+		for (uint layoutIndex = 0; layoutIndex < count; layoutIndex++)
+		{
+			if (!semanticLayoutApplies(types, symbols, record.descriptor.symbol, layouts[layoutIndex]))
+				continue;
+			SemanticBodyDiagnostic diagnostic = default;
+			if (checkConstantUnderLayout(constants, types, symbols, record, &layouts[layoutIndex],
+				out diagnostic))
+				continue;
+			if (!failed)
+				firstFailure = diagnostic;
+			failed = true;
+			constants.appendDiagnostic(diagnostic);
+			break;
+		}
+	}
+	return failed;
+}
+
+/// Evaluates the expression of [record] under [layout] and checks the value against its declared type.
+bool checkConstantUnderLayout(
+	SemanticConstantSet* constants,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SemanticConstantRecord* record,
+	DiagnosticLayout* layout,
+	out SemanticBodyDiagnostic diagnostic)
+{
+	diagnostic = default;
+	fixed char[1024] source = default;
+	uint required = 0;
+	if (record.descriptor.expressionSpan.length > source.length
+		|| record.tree.copySource(record.descriptor.expressionSpan, source, out required) != OperationStatus.OK)
+		return true;
+	ConstantPools pools = default;
+	finally { within (constants.getOwnerAllocator()) pools.release(); }
+	ConstantExpressionState state = {
+		constants,
+		types,
+		symbols,
+		null,
+		record,
+		source[..required],
+		0,
+		required,
+	};
+	state.pools = &pools;
+	state.layout = layout;
+	ConstantValue value = parseConstantConditional(&state);
+	skipConstantWhitespace(&state);
+	if (state.dependencyFailed)
+		return true;
+	if (state.failed || state.cursor != state.end)
+	{
+		TextSpan span = state.failureSpan.length == 0
+			? record.descriptor.expressionSpan : {
+				record.descriptor.expressionSpan.start + state.failureSpan.start,
+				state.failureSpan.length,
+			};
+		SemanticBodyDiagnosticCode code = state.failureCode == SemanticBodyDiagnosticCode.NONE
+			? SemanticBodyDiagnosticCode.INVALID_CONSTANT : state.failureCode;
+		diagnostic = makeConstantDiagnostic(code, record.descriptor.document, span);
+		return false;
+	}
+	if ((value.kind == ConstantValueKind.INTEGER || value.kind == ConstantValueKind.CHARACTER)
+		&& !value.unknown && !constantValueFitsType(types, record.descriptor.type,
+			value.integer, value.wide, layout))
+	{
+		diagnostic = makeConstantDiagnostic(SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW,
+			record.descriptor.document, record.descriptor.expressionSpan);
+		return false;
+	}
+	return true;
 }
 
 /// Selects the function each function address in a static initializer names, once signatures are bound.
@@ -710,7 +822,7 @@ internal bool storeConstantValue(
 			return false;
 		}
 		if (!value.unknown && !constantValueFitsType(types, record.descriptor.type,
-			value.integer, value.wide, target))
+			value.integer, value.wide, null))
 		{
 			diagnostic = makeConstantDiagnostic(
 				SemanticBodyDiagnosticCode.CONSTANT_OVERFLOW,
@@ -812,17 +924,14 @@ internal bool constantValueFitsType(
 	SemanticTypeId type,
 	long value,
 	bool wide,
-	ResolvedTarget* target)
+	DiagnosticLayout* layout)
 {
-	SemanticTypeDescriptor declared = constantValueType(types, type, target);
+	SemanticTypeDescriptor declared = constantValueType(types, type, null);
 	if (declared.kind != SemanticTypeKind.PRIMITIVE)
 		return true;
 	if (declared.primitive == SemanticPrimitiveKind.BOOL)
 		return value == 0 || value == 1;
-	uint width = semanticPrimitiveWidth(declared.primitive);
-	SemanticTypeLayout layout = getSemanticTypeLayout(types, type, target);
-	if (layout.available())
-		width = (uint)layout.byteSize;
+	uint width = constantPrimitiveWidth(declared.primitive, layout);
 	bool isUnsigned = constantUnsignedPrimitive(declared.primitive);
 	// A value above `long` maximum only fits a full-width unsigned type.
 	if (wide)
@@ -835,6 +944,14 @@ internal bool constantValueFitsType(
 		return value >= 0 && value <= maximum;
 	maximum >>= 1;
 	return value >= -maximum - 1 && value <= maximum;
+}
+
+/// Returns the byte width of [primitive] under [layout], or at its widest when there is none.
+internal uint constantPrimitiveWidth(SemanticPrimitiveKind primitive, DiagnosticLayout* layout)
+{
+	if (layout != null && (primitive == SemanticPrimitiveKind.NINT || primitive == SemanticPrimitiveKind.NUINT))
+		return layout.pointerBytes;
+	return semanticPrimitiveWidth(primitive);
 }
 
 internal bool constantUnsignedPrimitive(SemanticPrimitiveKind primitive) =>

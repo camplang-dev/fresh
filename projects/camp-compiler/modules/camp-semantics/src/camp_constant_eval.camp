@@ -455,11 +455,12 @@ internal ConstantValue applyConstantUnary(
 		else
 		{
 			// The minimum of a target-width type, negated, wraps as the type does.
-			if (operand.integer == long.MIN && !operand.residual)
+			bool minimum = operand.integer == long.MIN;
+			if (!minimum && operand.residual && state.layout != null && state.layout.pointerBytes < 8)
+				minimum = operand.integer == -(1L << (state.layout.pointerBytes * 8 - 1));
+			if (minimum && !operand.residual)
 				return constantOverflow(state);
-			long negated = long.MIN;
-			if (operand.integer != long.MIN)
-				negated = 0L - operand.integer;
+			long negated = minimum ? operand.integer : 0L - operand.integer;
 			result = constantIntegerValue(negated, false);
 		}
 	}
@@ -617,6 +618,9 @@ internal ConstantValue parseConstantPrimary(ConstantExpressionState* state)
 			failConstantWithCode(state, diagnostic.code, start, length);
 			return default;
 		}
+		// Checking against a layout reads a dependency that depends on the target through its own expression.
+		if (state.layout != null && state.constants.getMutableConstant(index).descriptor.residual)
+			return constantValueUnderLayout(state, index);
 		return constantValueOf(state, state.constants.getMutableConstant(index).descriptor);
 	}
 	ConstantValue member = default;
@@ -625,6 +629,43 @@ internal ConstantValue parseConstantPrimary(ConstantExpressionState* state)
 		return member;
 	failConstant(state, start, length == 0 ? 1 : length);
 	return default;
+}
+
+/// Evaluates the expression of the residual constant [index] under the layout of [state], for a check.
+/// @remarks A failure is the dependency's own to report, so it only marks this evaluation as dependent.
+internal ConstantValue constantValueUnderLayout(ConstantExpressionState* state, uint index)
+{
+	SemanticConstantRecord* record = state.constants.getMutableConstant(index);
+	fixed char[1024] source = default;
+	uint required = 0;
+	if (record.descriptor.expressionSpan.length > source.length
+		|| record.tree.copySource(record.descriptor.expressionSpan, source, out required) != OperationStatus.OK)
+	{
+		state.dependencyFailed = true;
+		state.failed = true;
+		return default;
+	}
+	ConstantExpressionState inner = {
+		state.constants,
+		state.types,
+		state.symbols,
+		state.target,
+		record,
+		source[..required],
+		0,
+		required,
+	};
+	inner.pools = state.pools;
+	inner.layout = state.layout;
+	ConstantValue value = parseConstantConditional(&inner);
+	skipConstantWhitespace(&inner);
+	if (inner.failed || inner.cursor != inner.end)
+	{
+		state.dependencyFailed = true;
+		state.failed = true;
+		return default;
+	}
+	return value;
 }
 
 /// Reports whether the constant record [index] is declared in the body of a type, not at the top level.
@@ -702,7 +743,7 @@ internal ConstantValue constantValueOf(
 			&& (declared.primitive == SemanticPrimitiveKind.ULONG
 				|| (declared.primitive == SemanticPrimitiveKind.NUINT
 					&& constantTruncateToPrimitive(state.types, constant.type, declared.primitive, -1,
-						state.target) == -1));
+						state.layout) == -1));
 		if (constant.kind == SemanticConstantKind.CHARACTER)
 			result.kind = ConstantValueKind.CHARACTER;
 	}
@@ -900,12 +941,9 @@ internal long constantTruncateToPrimitive(
 	SemanticTypeId type,
 	SemanticPrimitiveKind primitive,
 	long value,
-	ResolvedTarget* target)
+	DiagnosticLayout* layout)
 {
-	uint width = semanticPrimitiveWidth(primitive);
-	SemanticTypeLayout layout = getSemanticTypeLayout(types, type, target);
-	if (layout.available())
-		width = (uint)layout.byteSize;
+	uint width = constantPrimitiveWidth(primitive, layout);
 	if (width == 0 || width >= 8)
 		return value;
 	long mask = (1L << (width * 8)) - 1;
@@ -949,14 +987,14 @@ internal ConstantValue applyConstantCast(
 				return constantOverflow(state);
 			bits = source >= 9223372036854775808.0 ? (long)(ulong)source : (long)source;
 		}
-		bits = constantTruncateToPrimitive(state.types, type, primitive, bits, state.target);
+		bits = constantTruncateToPrimitive(state.types, type, primitive, bits, state.layout);
 		bool wideResult = (primitive == SemanticPrimitiveKind.ULONG
 			|| primitive == SemanticPrimitiveKind.NUINT) && bits < 0;
 		result = constantIntegerValue(bits, wideResult);
 		// `ulong` is 64 bits; `nuint` is when truncating all ones keeps them all.
 		result.unsignedWide = primitive == SemanticPrimitiveKind.ULONG
 			|| (primitive == SemanticPrimitiveKind.NUINT
-				&& constantTruncateToPrimitive(state.types, type, primitive, -1, state.target) == -1);
+				&& constantTruncateToPrimitive(state.types, type, primitive, -1, state.layout) == -1);
 		if (semanticPrimitiveCharacter(primitive))
 			result.kind = ConstantValueKind.CHARACTER;
 	}
@@ -965,7 +1003,7 @@ internal ConstantValue applyConstantCast(
 	if (!operand.residual && !targetWidth)
 		return result;
 	result.residual = true;
-	result.unknown = operand.unknown || (targetWidth && state.target == null);
+	result.unknown = operand.unknown || (targetWidth && state.layout == null);
 	result.precedence = CONSTANT_PRECEDENCE_UNARY;
 	result.textLength = 0;
 	result.programLength = 0;
@@ -1024,17 +1062,20 @@ internal ConstantValue parseConstantSizeof(ConstantExpressionState* state)
 	result.precedence = CONSTANT_PRECEDENCE_PRIMARY;
 	constantAddStep(state, &result, SemanticConstantStepKind.SIZEOF, SemanticExecutableOperator.NONE,
 		type, 0);
-	if (state.target == null)
+	if (state.layout == null)
 		result.unknown = true;
 	else
 	{
-		SemanticTypeLayout layout = getSemanticTypeLayout(state.types, type, state.target);
-		if (!layout.available())
+		SemanticTypeLayout layout = getSemanticTypeLayout(state.types, type, *state.layout);
+		if (layout.status == SemanticLayoutStatus.UNKNOWN)
+			result.unknown = true;
+		else if (!layout.available())
 		{
 			failConstant(state, state.cursor - length - 1, length);
 			return default;
 		}
-		result.integer = (long)layout.byteSize;
+		else
+			result.integer = (long)layout.byteSize;
 	}
 	if (!constantAppendText(state, &result, "sizeof(") || !constantAppendText(state, &result, name[..length])
 		|| !constantAppendText(state, &result, ")"))
