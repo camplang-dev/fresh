@@ -411,6 +411,62 @@ stated catalog limit in `tools/README.md`: loading a catalog of more targets is 
 About 30 hours. B9.4's estimate of 37-54 hours becomes 67-84; the added work is B9.4's, since it
 settles what the build decides. Carrying spec alias arms (10-14 hours) is not in the figure.
 
+### 4.9 Target-fact inline constants (Q-22, owner ruling in steering 22: option 2)
+
+`inline int O_CREAT = configured(SYSABI_DARWIN) ? 0x200 : 0x40;` is a constant whose value the target
+decides. A build selects no target, so the constant evaluator must not read the fact as false (S5 did, and
+the standard library then opened files with the glibc flag values on macOS). The owner's ruling: the
+constant stays a constant, is settled when the image is bound, never folds at build, and works in every
+context. No language restriction is added.
+
+**What is symbolic.** A `configured(...)` formula is *symbolic* when any atom in it is a target fact or a
+flag whose formula names one (`SemanticTypeSystem.isSymbolic`, set by the service for 4.7). A formula over
+no symbolic atom folds at build as before. One over a symbolic atom makes the constant evaluator's
+value a *residual boolean*, and any `?:`, `!`, `&&`, `||`, `==` or arithmetic over it is residual too, by
+the rules residual values already follow for `sizeof`.
+
+**The residual program.** `SemanticConstantStepKind.FACT` is a new step: it pushes the boolean value of one
+`configured(...)` formula. Its `value` holds the snapshot-local formula the symbol index interns from the
+formula text (`SymbolIndex.internConfiguredFormulaText`, new: the evaluator works from text, and bodies
+reach the same formula table through `importConfiguredFormula`). The existing `TERNARY` step then selects
+between the two arm programs; both arms are always evaluated (they are pure).
+
+**How each context uses it.**
+
+| Context | Treatment |
+|---|---|
+| A use in a body | `semanticExecutableAppendResidual` binds a `FACT` step as the executable value kind `CONFIGURED` carrying the formula, exactly what a written `configured(F)` in a body already is, so lowering and the bound branch (`BR.BOUND`, 4.4) need no new code. No WIR format change. |
+| Another inline constant's initializer | The residual program composes: the reading constant's program embeds the read constant's steps. Metadata records the residual with `CAMP_METADATA_VALUE_RESIDUAL` and its text, so a consumer of the interface sees the same program. |
+| A global's initializer, a field default | The same program, bound where the initializer runs (a static initializer is code). |
+| A `case` label | The label is a late constant. The labels of one `switch` are checked distinct *under every combination of the facts the labels name* (a truth table over those atoms, at most 16, as `findAuthoredDisjointDuplicate` does), because the build selects no target and so may not pick one; two labels equal under any combination are `SEMANTIC_DUPLICATE_CASE_LABEL`. Lowering compares the scrutinee with each bound label in order (no jump table) when a label is residual. |
+| An array length or `fixed` size | The type's element count is a *late constant* (`count_kind = late_constant`, specification 9.5). The length takes part in type identity by its canonical residual text (two lengths with the same program are one type). Sizes, offsets and `.length` of such an array are bound constants. Today **any** residual length (a `sizeof` too) is rejected ("must be a compile-time integer constant"), so this context is new type-system work, not a use of 4.7's machinery. |
+
+**The WIR record (the one format change).** One new constant-expression kind, `PREDICATE` (const-expr
+kind 39): its data field holds a nonzero predicate ID of the image's `PREDICATES` pool (predicates-v1.md);
+its value is 1 when the predicate holds on the bound target, else 0, typed `b1`. It combines with the
+existing `SELECT` (kind 32: condition in the data record, true value in `left`, false value in `right`) and
+the other late-constant operations, so `configured(F) ? a : b` is `SELECT(PREDICATE(p), a, b)`. The binder
+evaluates it from the same fact assignment attachments use; a fact the target does not declare is
+`PREDICATE_UNKNOWN_FACT`, never false (conditions-v1). The verifier rejects a zero or out-of-range predicate
+ID. It is language-neutral, additive, and images that never use it are unchanged. The specification draft
+(14.4 and the `.wirs` assembler and disassembler) names it.
+
+**Metadata.** A residual constant is recorded as `CAMP_METADATA_VALUE_RESIDUAL` with the canonical residual
+text; the text names a fact atom by its catalog name, so no target value is recorded (PC-1).
+
+**Slices and hours.**
+
+| Slice | Work | Hours |
+|---|---|---|
+| A | Evaluator: symbolic formula gives a residual boolean with `FACT` steps; formula text interning; residual binder `FACT` to `CONFIGURED`; composition through other constants; metadata text; the Q-22 probe returns 11; library suite 30 of 30 | 10 |
+| B | `PREDICATE` kind in `wstn-core`, `wstn-verify`, `wstn-bind`, `wstn-emit`, `.wirs` assembler and disassembler, the specification; `camp-wir` emits `SELECT(PREDICATE)` for a constant a WIR const-expr context needs (global initializer data, constraints) | 7 |
+| C | `case` labels: residual labels, distinctness over every fact combination, bound comparison lowering | 5 |
+| D | Array length and `fixed` size from a late constant: semantic type identity, lowering and WIR `late_constant` counts, bound `.length`, `sizeof` | 12 |
+| E | Module tests in each module, one golden extension (an inline constant over a target fact used in a body and in a constant context), output comparison | 4 |
+
+About 38 hours, of which A alone fixes the library suite. A comes first. The path is the owner's; the hours
+are queued as a complexity entry (Q-23) because they pass the 20 the steering allows before one.
+
 ## 5. Plumbing, the host target, and PC-1's allow-list
 
 **Removed from the build path:** `compilationSelectTarget`, the selected target in
