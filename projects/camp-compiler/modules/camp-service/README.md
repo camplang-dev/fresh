@@ -54,6 +54,9 @@ Its JSON view is streamed only when the caller supplies a sink. Static
 `CompilerService.openMetadata()` validates and copies caller WIR bytes, while
 `compareMetadata()` compares two such artifacts by stable declaration key.
 
+`Compilation.emitModuleWir` emits the module `.wir` of a compilation: its code image and its metadata in one
+artifact (B9.5), which is what `campc build -o` writes.
+
 `CompilerService.compile()` is the B7.3 project path. Its caller supplies an
 already loaded `BuildGraph`, the exact closed `BuildModelInput` universe that
 produced it, the root `.campbuild` path, and any `-d`/`-c` definitions. It does

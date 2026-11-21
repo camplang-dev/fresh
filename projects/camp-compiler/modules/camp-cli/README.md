@@ -315,3 +315,8 @@ The contract is [`journals/MODULE_LOADING_CONTRACT.md`](../../../../journals/MOD
 `--project-reference`, every `-r` and `std` as separate modules through Waystone's
 `linkWirRuntimeModules` (sections 3 and 7). `run x.wir` runs the function the image exports as `main`
 (B9.5), else a function named `main`, else function 1; it still runs through the single-module path.
+
+`build -o x.wir` writes the module image: the code of the project and, in the same file, its
+metadata (`camp.module` with the name its `--name` gives, `camp.api`, the declarations a consumer may bind).
+The `.wir` therefore needs no companion file, and `campc metadata json|camp x.wir` reads it (B9.5). A
+build file with no `--name` records `adhoc`; B9.5 requires a name from a project that another one references.
