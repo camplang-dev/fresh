@@ -439,8 +439,8 @@ between the two arm programs; both arms are always evaluated (they are pure).
 |---|---|
 | A use in a body | `semanticExecutableAppendResidual` binds a `FACT` step as the executable value kind `CONFIGURED` carrying the formula, exactly what a written `configured(F)` in a body already is, so lowering and the bound branch (`BR.BOUND`, 4.4) need no new code. No WIR format change. |
 | Another inline constant's initializer | The residual program composes: the reading constant's program embeds the read constant's steps. Metadata records the residual with `CAMP_METADATA_VALUE_RESIDUAL` and its text, so a consumer of the interface sees the same program. |
-| A global's initializer, a field default | The same program, bound where the initializer runs (a static initializer is code). |
-| A `case` label | The label is a late constant. The labels of one `switch` are checked distinct *under every combination of the facts the labels name* (a truth table over those atoms, at most 16, as `findAuthoredDisjointDuplicate` does), because the build selects no target and so may not pick one; two labels equal under any combination are `SEMANTIC_DUPLICATE_CASE_LABEL`. Lowering compares the scrutinee with each bound label in order (no jump table) when a label is residual. |
+| A global's initializer, a field default | Not code: a static initial value is data laid out at build (a `LoweringStaticInit` step with its bits), and the language has no startup code for it. A value a target settles has no bits yet, and it used to be stored as zero, which was wrong on every target (`nuint n = sizeof(nint);` too). It is now rejected with the existing "not a compile-time constant expression" diagnostic (S10e). Placing it needs the WIR late constant, `PREDICATE` below, in a static-data step: slice B. |
+| A `case` label | The label is bound where the program runs, like a body use: the switch compares the selector with each bound label in order. The language has no duplicate-label check for any label (two equal literals compile and the first wins, on both compilers), so none is added for residual labels: a duplicate under some fact takes the first, on that target only. The owner may want a check later; it would be a truth table over the facts the labels name. |
 | An array length or `fixed` size | The type's element count is a *late constant* (`count_kind = late_constant`, specification 9.5). The length takes part in type identity by its canonical residual text (two lengths with the same program are one type). Sizes, offsets and `.length` of such an array are bound constants. Today **any** residual length (a `sizeof` too) is rejected ("must be a compile-time integer constant"), so this context is new type-system work, not a use of 4.7's machinery. |
 
 **The WIR record (the one format change).** One new constant-expression kind, `PREDICATE` (const-expr
@@ -462,11 +462,11 @@ text; the text names a fact atom by its catalog name, so no target value is reco
 |---|---|---|
 | A | Evaluator: symbolic formula gives a residual boolean with `FACT` steps; formula text interning; residual binder `FACT` to `CONFIGURED`; composition through other constants; metadata text; the Q-22 probe returns 11; library suite 30 of 30 | 10 |
 | B | `PREDICATE` kind in `wstn-core`, `wstn-verify`, `wstn-bind`, `wstn-emit`, `.wirs` assembler and disassembler, the specification; `camp-wir` emits `SELECT(PREDICATE)` for a constant a WIR const-expr context needs (global initializer data, constraints) | 7 |
-| C | `case` labels: residual labels, distinctness over every fact combination, bound comparison lowering | 5 |
+| C | `case` labels: they work with no new code (S10a); no distinctness check exists for any label, so none is added | 0 |
 | D | Array length and `fixed` size from a late constant: semantic type identity, lowering and WIR `late_constant` counts, bound `.length`, `sizeof` | 12 |
 | E | Module tests in each module, one golden extension (an inline constant over a target fact used in a body and in a constant context), output comparison | 4 |
 
-About 38 hours, of which A alone fixes the library suite. A comes first. The path is the owner's; the hours
+About 38 hours as first costed; B and D remain (19), C is not needed, and A with Q-24 fixed the library suite. A comes first. The path is the owner's; the hours
 are queued as a complexity entry (Q-23) because they pass the 20 the steering allows before one.
 
 ### 4.10 A conditional `@symbol` over a target fact (Q-24)
