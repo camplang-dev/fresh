@@ -366,8 +366,9 @@ widths it lists). The build records, for each specifier a check asked the width 
 place conversions, constants and carriers read it), the minimum and maximum it used; a specifier no check asked about
 records nothing. The binder refuses a target on which any constraint is false and names the constraint's location. Each
 image is checked on its own (1.7). The range is also written to the module's metadata
-(`camp.naturalRange`: min, max), which B9.5 reads to report an incompatible library at compile time;
-reporting is B9.5's.
+(two columns appended to the `camp.api` module row in schema 1.5, `natural_minimum_bytes` and
+`natural_maximum_bytes`; `CampMetadataReader.getNaturalRange` reads them, and zero in both means none was
+recorded), which B9.5 reads to report an incompatible library at compile time; reporting is B9.5's.
 
 **Specifier aliases on target facts (steering 17, section 2).** S4v's fallback half is wrong for an alias
 whose conditions name target facts, because the choice is then the target's (owner decision 1, rules
