@@ -21,6 +21,12 @@ imported Waystone facts.
 `--use PACKAGE@VERSION` is preserved as a package request for the read-only
 package resolver; the build model does not restore or mutate package state.
 
+`--natural-min BYTES` and `--natural-max BYTES` set the width range, 2, 4 or 8 bytes with the minimum not above
+the maximum, that a compilation assumes for plain `nint` and `nuint` (default 4 to 8). They are compiler options, not
+`-d` configuration, so `requires` and `configured(...)` never see them, and they change diagnostics only. The
+directive kinds are `NATURAL_MIN` and `NATURAL_MAX`; a condition on either is rejected, and the combined range is
+checked by the compilation (design note 4.8; `nint-width-and-carrier-rules.md`).
+
 Every named build argument except `-d`/`--declare` may use a
 `{CONFIGURATION_EXPRESSION}` suffix. The model retains that expression and only
 evaluates it after every declaration and configuration has resolved; a false

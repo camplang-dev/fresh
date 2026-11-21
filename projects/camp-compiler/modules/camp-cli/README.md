@@ -64,6 +64,11 @@ Argument-file edges in `.campbuild` processing use `@path.campbuild` or
 Request cancellation is injected through the CLI adapter/service boundary; it
 is not a separate user-facing command-line option.
 
+`--natural-min BYTES` and `--natural-max BYTES` (2, 4 or 8; default 4 and 8) set the width range a compilation
+assumes for plain `nint` and `nuint`, on every command that compiles. A conversion into `nint` must hold for the
+minimum and one out of it for the maximum. The options change diagnostics, never execution, and a command-line value
+wins over the root build file's directive of the same name.
+
 `caller(sourcefile)` captures each source's path relative to the directory of the `.campbuild` that owns it
 (semantics 14, "Caller Capture"). `--sourcefile-root PATH` (repeatable, on the command line for the root module and
 in any `.campbuild`) replaces that directory with the given roots; the longest root that holds a file wins, a file
