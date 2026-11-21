@@ -338,14 +338,16 @@ only by semantics diagnostics and the two records below.
 - Spec'd forms (2.4): a spec has a fixed width per catalog target. Through a specifier alias on target
   facts its width range is the union over the alias's arms; a `_targettype` arm contributes the assumed
   range. Conversions, constants and carriers use the same min/max rules. Between two natural domains
-  with different specs a conversion is never implicit (owner ruling, 2026-11-21: `nint` and `nint _far` have
-  different semantics even where they have the same width). Plain `nint` counts as the default spec. The
-  conversion is explicit, or forbidden where the catalog's pointer conversion table (`sweepConversion`) forbids
-  it for the two specs, and the table can only make it stricter than explicit. It is never looser than the range
-  rule (`classifyPrimitiveSemanticConversionBetween`, source maximum against destination minimum) either. So
-  `nint` to `nint _far` and `_near` to `_far` need a cast on every target, and `int` to `nint _near` needs one
-  because the 16-bit targets give `_near` 2 bytes. Conversions between a natural integer with a spec and a
-  fixed-width integer, and the carrier fit, are unchanged: they use the spec's width range and compare per target.
+  with different specs a conversion takes the stricter of two results: the range rule
+  (`classifyPrimitiveSemanticConversionBetween`, source maximum against destination minimum) and the
+  catalog's pointer conversion table (`sweepConversion`). So `nint` to `nint _far` needs a cast under
+  the default range although it never narrows on a catalog target, `int` to `nint _near` needs one
+  because the 16-bit targets give `_near` 2 bytes, and `_near` to `_far` is implicit where the table says so.
+  The owner's wider question is open and is decided after B9 (tix d0d9): whether a target may declare
+  conversions between natural-integer specifiers apart from its pointer conversions, and what the default
+  domain converts to. Until then no golden checks a conversion between two differently specified natural
+  integers. Conversions between a natural integer with a spec and a fixed-width integer, and the carrier
+  fit, use the spec's width range and compare per target.
 - Errors for a spec on an erased carrier or on a generic parameter (2.5), and `typenameof` without the
   spec.
 
