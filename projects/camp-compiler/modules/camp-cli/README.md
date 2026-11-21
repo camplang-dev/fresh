@@ -313,5 +313,5 @@ native import traps with an unresolved-import diagnostic; run the project instea
 
 The contract is [`journals/MODULE_LOADING_CONTRACT.md`](../../../../journals/MODULE_LOADING_CONTRACT.md). From B9.6 `run` and `test` load the root, every
 `--project-reference`, every `-r` and `std` as separate modules through Waystone's
-`linkWirRuntimeModules`, and `run x.wir` runs the root's `main` export (sections 3 and 7).
-Today a `.wir` is run through the single-module path and its entry is function 1.
+`linkWirRuntimeModules` (sections 3 and 7). `run x.wir` runs the function the image exports as `main`
+(B9.5), else a function named `main`, else function 1; it still runs through the single-module path.

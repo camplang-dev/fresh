@@ -123,9 +123,12 @@ Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,
 
 ## Module loading contract (B9.3)
 
-The contract is [`journals/MODULE_LOADING_CONTRACT.md`](../../../../journals/MODULE_LOADING_CONTRACT.md). This module will emit, from B9.4 and B9.5, the module's name,
-one function export per `public` or `export` callable, one `WIR_MODULE` import per
-distinct callee (with the provider's interface fingerprint and the condition of its
-`requires` alternative), and the fact declarations and formulas of project flags
-(sections 3 to 5 and 7). Today it emits no imports or exports and names every function
-`camp.body`.
+The contract is [`journals/MODULE_LOADING_CONTRACT.md`](../../../../journals/MODULE_LOADING_CONTRACT.md).
+**Exports (B9.5).** `emitCampWirWithAvailability` given the signature set and the type system emits one
+function export per body of kind `SOURCE` whose declaration is `public` or `export` and so is every
+type that encloses it (`camp_wir_exports.camp`), under the link name `semanticWriteLinkName` spells
+(`camp-semantics`, `camp_link_name.camp`; the contract's 5.1 has the spelling), with the declaration's own
+availability as the condition of the export. An explicit entry body is also exported as `main`. A call
+with neither argument, as in a hand-built fragment, exports nothing. Every function is still named
+`camp.body`. **Not yet:** one `WIR_MODULE` import per distinct callee with the provider's interface
+fingerprint, the module's name and the fact declarations of project flags (sections 3, 5.3 and 7).

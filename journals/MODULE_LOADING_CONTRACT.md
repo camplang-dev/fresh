@@ -122,6 +122,16 @@ references.
    parameter types, spelled in full with their namespaces and generic arguments), and
    the `camp.generated` marker for generated declarations. It names no module, no file
    and no path. The hash stays a metadata index. A link name is at most 1,024 bytes.
+   **Spelling (B9.5).** The text is `kind:name` for each declaration from the namespace down, joined by
+   `/`, with the kind spelled `namespace`, `struct`, `class`, `interface`, `enum`, `newtype`, `member` and
+   so on (`camp-semantics`, `semanticWriteLinkName`). A receiver overload and an out-of-scope static member
+   add `#` and their selector, a generated declaration adds `#camp.generated`, and a constructor and a
+   destructor stand as `create` and `destroy`. `struct:Box/member:get` and `namespace:Std/member:clear#StdTArray_clear`
+   are examples. A module exports a body of kind `SOURCE` whose declaration is `public` or `export`, with every
+   enclosing type too (`semanticSymbolIsLinkable`), and carries the declaration's availability on the export
+   (condition entity kind `EXPORT`). Two platform alternatives of one declaration therefore export one name
+   twice under disjoint conditions; the loader's duplicate check (7, rule 4) must evaluate the conditions
+   (B9.6). A root's entry is also exported as `main`.
 3. **One import per distinct callee.** A consumer emits one `WIR_MODULE` import for
    each `(provider, link name)` it calls, with the provider's module name and the link
    name. Two imports of one pair are `DUPLICATE_IMPORT`, so Camp deduplicates. An import
