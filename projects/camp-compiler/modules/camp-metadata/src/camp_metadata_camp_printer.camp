@@ -68,6 +68,9 @@ internal struct CampSourcePrinter
 	escaped uint[] parameterRows;
 	/// One flag per declaration row, set when the projection prints that declaration.
 	escaped uint[] printedRow;
+	/// One flag per declaration row, set for a type the projection prints only for its layout: a type no
+	/// consumer may name, held by value in a struct that is printed. Its fields print and nothing else does.
+	escaped uint[] layoutOnly;
 	/// The documentation rows of each declaration and of each callable, in ordinal order.
 	escaped uint[] docDeclFirst;
 	escaped uint[] docDeclTotal;
@@ -209,6 +212,7 @@ void releaseCampSourceIndex(CampSourcePrinter* p, within allocator)
 	within (allocator) delete p.parameterTotal;
 	within (allocator) delete p.parameterRows;
 	within (allocator) delete p.printedRow;
+	within (allocator) delete p.layoutOnly;
 	within (allocator) delete p.docDeclFirst;
 	within (allocator) delete p.docDeclTotal;
 	within (allocator) delete p.docCallFirst;
@@ -250,6 +254,7 @@ bool buildCampSourceIndex(CampSourcePrinter* p, within allocator)
 	p.parameterTotal = campSourceZeroed(callables + 1);
 	p.parameterRows = campSourceZeroed(parameters + 1);
 	p.printedRow = campSourceZeroed(count + 1);
+	p.layoutOnly = campSourceZeroed(count + 1);
 	uint documentationRows = p.reader.getRowCount(CampApiTableId.DOCUMENTATION);
 	p.docDeclFirst = campSourceZeroed(count + 1);
 	p.docDeclTotal = campSourceZeroed(count + 1);
@@ -264,7 +269,7 @@ bool buildCampSourceIndex(CampSourcePrinter* p, within allocator)
 		|| p.childCount.elements == null || p.callableOf.elements == null || p.typeOf.elements == null
 		|| p.valueOf.elements == null || p.parameterFirst.elements == null
 		|| p.parameterTotal.elements == null || p.parameterRows.elements == null
-		|| p.printedRow.elements == null)
+		|| p.printedRow.elements == null || p.layoutOnly.elements == null)
 		return false;
 	for (uint row = 1; row <= count; row++)
 	{
@@ -383,7 +388,69 @@ bool buildCampSourceIndex(CampSourcePrinter* p, within allocator)
 			p.childFirst[owner] = index;
 		p.childCount[owner]++;
 	}
+	campSourceMarkLayoutTypes(p);
 	return true;
+}
+
+/// Marks the types a printed struct holds by value that the projection would not print otherwise.
+/// @remarks A hidden field takes room and moves the offsets after it, so a consumer that places the visible
+/// fields needs its type, and the type's own fields in turn (module loading contract, section 6, rule 4).
+void campSourceMarkLayoutTypes(CampSourcePrinter* p)
+{
+	bool changed = true;
+	for (uint pass = 0; changed && pass < 64; pass++)
+	{
+		changed = false;
+		for (uint row = 1; row <= p.declarationCount; row++)
+		{
+			CampMetadataDeclarationView declaration;
+			if (p.kindOf[row] != (uint)SymbolKind.STRUCT || !p.reader.declarationAt(row, out declaration)
+				|| !campSourceAuthored(declaration)
+				|| (p.layoutOnly[row] == 0 && !campSourceTopLevelPrintable(p, row, declaration)))
+				continue;
+			for (uint index = 0; index < p.childCount[row]; index++)
+			{
+				uint child = p.order[p.childFirst[row] + index];
+				CampMetadataValueView value;
+				if (p.callableOf[child] == 0 && p.valueOf[child] != 0 && p.reader.valueAt(p.valueOf[child], out value)
+					&& value.getKind() == CampMetadataValueKind.FIELD)
+					campSourceMarkLayoutType(p, value.getType(), 0, &changed);
+			}
+		}
+	}
+}
+
+/// Marks the type declarations that the by-value type [typeRow] is made of.
+void campSourceMarkLayoutType(CampSourcePrinter* p, uint typeRow, uint depth, bool* changed)
+{
+	CampMetadataTypeView type;
+	if (depth > CAMP_SOURCE_SPELLING_DEPTH || !p.reader.typeAt(typeRow, out type))
+		return;
+	SemanticTypeKind kind = type.getKind();
+	if (kind == SemanticTypeKind.FIXED_ARRAY || kind == SemanticTypeKind.QUALIFIED
+		|| kind == SemanticTypeKind.OPTIONAL)
+	{
+		campSourceMarkLayoutType(p, type.getRelatedType(), depth + 1, changed);
+		return;
+	}
+	if (kind != SemanticTypeKind.STRUCT && kind != SemanticTypeKind.ENUM && kind != SemanticTypeKind.NEWTYPE)
+		return;
+	uint named = type.getDeclaration();
+	CampMetadataDeclarationView view;
+	if (named != 0 && named <= p.declarationCount && p.layoutOnly[named] == 0
+		&& p.reader.declarationAt(named, out view) && campSourceAuthored(view)
+		&& !campSourceTopLevelPrintable(p, named, view))
+	{
+		p.layoutOnly[named] = 1;
+		*changed = true;
+	}
+	// The arguments of a generic struct are part of the layout too.
+	for (uint component = 0; component < type.getComponentCount(); component++)
+	{
+		Wstn::WirMetadataRowView row;
+		if (p.reader.row(CampApiTableId.TYPE_COMPONENT, type.getComponentStart() + component + 1, out row))
+			campSourceMarkLayoutType(p, row.u32(8), depth + 1, changed);
+	}
 }
 
 /// Reports whether declaration row [left] sorts before [right]: by owner, then file, then position.
@@ -439,6 +506,8 @@ bool campSourceTopLevelPrintable(CampSourcePrinter* p, uint row, CampMetadataDec
 {
 	if (campSourceAuthored(declaration) && campSourceIsStaticClass(declaration))
 		return campSourceHasPrintableMember(p, row, SymbolKind.CLASS);
+	if (campSourceAuthored(declaration) && p.layoutOnly[row] != 0)
+		return true;
 	if (!campSourceAuthored(declaration) || declaration.getVisibility() < p.minVisibility)
 		return false;
 	SymbolKind kind = (SymbolKind)declaration.getKind();
@@ -896,6 +965,13 @@ bool campSourceMemberPrintable(CampSourcePrinter* p, uint row, CampMetadataDecla
 		return kind == SymbolKind.ENUM_VALUE;
 	if (kind != SymbolKind.MEMBER && kind != SymbolKind.OVERLOAD)
 		return false;
+	if (p.layoutOnly[p.ownerOf[row]] != 0)
+	{
+		// A type printed for its layout shows its fields and nothing a consumer could call.
+		CampMetadataValueView layoutValue;
+		return p.callableOf[row] == 0 && p.valueOf[row] != 0 && p.reader.valueAt(p.valueOf[row], out layoutValue)
+			&& layoutValue.getKind() == CampMetadataValueKind.FIELD;
+	}
 	if (ownerKind == SymbolKind.INTERFACE)
 		return p.callableOf[row] != 0;
 	if (p.callableOf[row] == 0 && p.valueOf[row] == 0)

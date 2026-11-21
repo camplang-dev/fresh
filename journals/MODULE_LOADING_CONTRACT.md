@@ -204,6 +204,13 @@ owner decision 7 itself and never assumes the image already left declarations ou
    its element type and length. A consumer cannot name, read or write any of it (B9.5,
    `camp-metadata`, `camp-semantics`; the first step of B9.5 is to check what the
    metadata already carries).
+   *Spelling (B9.5):* the metadata already records every field of a struct, so the Camp
+   source projection prints a visible struct with all its fields, and, for each hidden field,
+   the by-value type it holds (a struct, enum or newtype, through fixed arrays and generic
+   arguments) as a layout-only declaration: its fields and nothing else, at its own
+   visibility. A consumer binds it like any declaration of the provider's module, so its
+   visibility keeps it unnameable. The fingerprint (section 8) leaves the names of hidden
+   fields out.
 5. **An `internal` or file-local type in a visible signature is opaque** to the consumer
    (owner decision 7, golden `01-1-27`): it can be held and passed, not named.
 6. **Changing a type changes the interface fingerprint,** including a hidden field's
