@@ -66,8 +66,12 @@ is not a separate user-facing command-line option.
 
 `--natural-min BYTES` and `--natural-max BYTES` (2, 4 or 8; default 4 and 8) set the width range a compilation
 assumes for plain `nint` and `nuint`, on every command that compiles. A conversion into `nint` must hold for the
-minimum and one out of it for the maximum. The options change diagnostics, never execution, and a command-line value
-wins over the root build file's directive of the same name.
+minimum and one out of it for the maximum. The options change diagnostics, never layout or execution, and a
+command-line value wins over the root build file's directive of the same name. The range is written into the `.wir`
+as bound constraints (`sizeof(nint)` at least the minimum, at most the maximum, and at least `sizeof(void*)`), so a
+target whose natural integer lies outside it is refused when the image is bound, at `run`, `test` or any later load,
+and the refusal names the constraint and the options that set it. Each image is checked on its own. A default build
+therefore refuses a 16-bit target; build with `--natural-min 2` to target one.
 
 `caller(sourcefile)` captures each source's path relative to the directory of the `.campbuild` that owns it
 (semantics 14, "Caller Capture"). `--sourcefile-root PATH` (repeatable, on the command line for the root module and
