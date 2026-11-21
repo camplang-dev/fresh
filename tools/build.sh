@@ -36,5 +36,10 @@ if [ -z "$compiler_artifact" ]; then
 fi
 case "$compiler_artifact" in *.exe) compiler_name='campc.exe' ;; *) compiler_name='campc' ;; esac
 cp "$compiler_artifact" "$compiler_bin/$compiler_name"
+# The compiler's identity for the build fingerprint (module loading contract section 9): the commit it was built
+# from, beside each compiler as `campc.stamp`. See stamp-compiler.sh.
+while IFS= read -r -d '' stamped; do
+	"$repo_root/tools/stamp-compiler.sh" "$stamped"
+done < <(find "$compiler_bin" -type f \( -name campc -o -name campc.exe \) -print0)
 (cd "$repo_root/projects/wstn-waystone/modules/wstn-core" && "$tool" build wstn-core.campbuild)
 printf '{"result":"passed","modules":["camp-core","camp-syntax","camp-build","camp-target","camp-workspace","camp-service","camp-cli","wstn-core"]}\n'

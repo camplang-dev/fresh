@@ -74,6 +74,9 @@ if ($null -eq $artifact) { throw "install: the Release build did not produce a c
 $name = $artifact.Name
 New-Item -ItemType Directory -Force -Path (Join-Path $repoRoot 'bin') | Out-Null
 Copy-Item -LiteralPath $artifact.FullName -Destination (Join-Path $repoRoot "bin/$name") -Force
+# The installed compiler's identity for the build fingerprint is the commit it was built from, stamped beside it.
+& (Join-Path $PSScriptRoot 'stamp-compiler.ps1') -Compiler $artifact.FullName
+Copy-Item -LiteralPath (Join-Path $artifact.DirectoryName 'campc.stamp') -Destination (Join-Path $repoRoot 'bin/campc.stamp') -Force
 Write-Output "install: $(Join-Path $repoRoot "bin/$name")"
 
 # --- install the standard library ---

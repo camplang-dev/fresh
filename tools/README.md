@@ -89,6 +89,15 @@ library from the installation containing `CAMP_BOOTSTRAP_TOOL`, and offer update
 check and verify modes (see `projects/std-lib/README.md`). `validate.sh` runs the
 stamp verification, which needs no bootstrap.
 
+## Compiler stamp
+
+`build.sh`, `install.sh` and their PowerShell twins write `campc.stamp` beside each compiler they produce, through
+`stamp-compiler.sh` (`stamp-compiler.ps1`): the commit the compiler was built from, `+dirty` when `projects/camp-compiler`
+or `projects/wstn-waystone` had uncommitted changes, and the compiler file's size. `campc` reads it as its identity in a
+build fingerprint (module loading contract, section 9). A compiler with no stamp, a `+dirty` stamp or a stamp of another
+size is of unknown identity, and a build with it never reuses a project `.wir`; it rebuilds and says why. Set
+`CAMP_COMPILER_IDENTITY` to a fixed text to run one compiler as a known one (`compare-outputs.sh` does).
+
 ## Install
 
 `install.sh [BOOTSTRAP_CAMPC]` (`install.ps1 [-Bootstrap PATH]` on Windows) turns a fresh clone and a bootstrap Release

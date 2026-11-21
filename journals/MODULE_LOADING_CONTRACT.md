@@ -302,13 +302,23 @@ reproducible function of the inputs: two hosts that build the same inputs write 
 
 *Spelling (B9.5):* `computeCampBuildFingerprint` (`camp-service`) hashes, with a length before every text, the
 tag `camp-build 1`, the compiler identity text (`campCompilerIdentity`: beta stage, WIR image version,
-`camp.api` schema; the commit hash joins it when the build script can stamp one, queue Q-26), the build mode, the project's
+`camp.api` schema), the commit the compiler was built from (below), the build mode, the project's
 sources in the graph's order (path under the build file's directory, then the text with `CR LF` read as `LF`),
 its directives except the output, publication and artifact directories, the definitions of the command line
 (they can change any project), and for each reference its name and its own build fingerprint. A project
 that nothing references is not affected by an edit of its consumer. The 64 hexadecimal characters are the
 `build_fingerprint` column of the module row (schema 1.6); `campc build -o` records it, and
 `CompilerMetadataArtifact.copyBuildFingerprint` reads it.
+
+*The compiler's commit (B9.5, steering 27):* `tools/build.sh` and `tools/install.sh` (`.ps1` on Windows) write
+`campc.stamp` beside each compiler (`tools/stamp-compiler.sh`): one line, `<commit>[+dirty] <size>`, where `+dirty`
+says the compiler's sources (`projects/camp-compiler`, `projects/wstn-waystone`) had uncommitted changes and the size
+is that of the compiler file. `campc` reads it (`campCliCompilerIdentity`). The commit joins the fingerprint, so a
+compiler of another commit never reuses a project `.wir`, and two hosts that build one clean commit still write the same
+bytes (PC-5). The identity is *unknown* when the stamp is missing, unreadable, `+dirty` or written for another file size
+(a compiler rebuilt by hand): the build then never reuses a project `.wir`, it rebuilds and says why
+(`building: <name> (the compiler has no commit stamp)`). A tool that runs one compiler many times, such as
+`tools/compare-outputs.sh`, names an identity in `CAMP_COMPILER_IDENTITY`; it wins and is trusted, and the caller vouches for it.
 
 **Reuse.** A build reads the existing `.wir`, recomputes the fingerprint and compares.
 Equal means reuse, and the build says why (`up to date: <name> <short fingerprint>`).

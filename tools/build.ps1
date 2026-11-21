@@ -23,5 +23,10 @@ $compilerArtifact = Get-ChildItem -LiteralPath $compilerBin -Recurse -File |
 	Select-Object -First 1
 if ($null -eq $compilerArtifact) { throw 'campc product artifact was not emitted' }
 Copy-Item -LiteralPath $compilerArtifact.FullName -Destination (Join-Path $compilerBin $compilerArtifact.Name) -Force
+# The compiler's identity for the build fingerprint (module loading contract section 9): the commit it was built
+# from, beside each compiler as `campc.stamp`. See stamp-compiler.ps1.
+Get-ChildItem -LiteralPath $compilerBin -Recurse -File |
+	Where-Object { $_.Name -eq 'campc' -or $_.Name -eq 'campc.exe' } |
+	ForEach-Object { & (Join-Path $PSScriptRoot 'stamp-compiler.ps1') -Compiler $_.FullName }
 Push-Location (Join-Path $repoRoot 'projects/wstn-waystone/modules/wstn-core'); & $env:CAMP_BOOTSTRAP_TOOL build wstn-core.campbuild; Pop-Location
 '{"result":"passed","modules":["camp-core","camp-syntax","camp-build","camp-target","camp-workspace","camp-service","camp-cli","wstn-core"]}'

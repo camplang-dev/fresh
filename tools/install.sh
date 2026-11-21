@@ -88,6 +88,9 @@ case "$artifact" in *.exe) name='campc.exe' ;; *) name='campc' ;; esac
 mkdir -p "$repo_root/bin"
 rm -f "$repo_root/bin/$name"
 cp "$artifact" "$repo_root/bin/$name"
+# The installed compiler's identity for the build fingerprint is the commit it was built from, stamped beside it.
+"$repo_root/tools/stamp-compiler.sh" "$artifact"
+cp "$(dirname "$artifact")/campc.stamp" "$repo_root/bin/campc.stamp"
 echo "install: $repo_root/bin/$name"
 
 # --- install the standard library ---------------------------------------------------------------------------

@@ -228,6 +228,9 @@ def process(item):
     steps = steps_for(item, build, source, work)
     env = dict(os.environ)
     env['CAMP_HOME'] = home
+    # The compiler's commit is part of a build fingerprint, so two commits would differ in every image; a record names
+    # one identity for every compiler it compares.
+    env['CAMP_COMPILER_IDENTITY'] = 'compare-outputs'
     for k in ('CAMP_BOOTSTRAP_TOOL', 'CAMP_TEST_KIND'): env.pop(k, None)
     record, texts = {'kind': kind, 'steps': {}}, {}
     for name, argv, outputs in steps:
