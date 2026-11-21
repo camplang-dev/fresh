@@ -77,13 +77,24 @@ Copy-Item -LiteralPath $artifact.FullName -Destination (Join-Path $repoRoot "bin
 Write-Output "install: $(Join-Path $repoRoot "bin/$name")"
 
 # --- install the standard library ---
-# Sources, with the build files that name them. The library is installed beside bin, where campc looks for it.
+# Sources, with the build files that name them, and the library built to one portable `std.wir`. The library is
+# installed beside bin, where campc looks for it. The `.wir` names no target: the same file installs on every host.
 $library = Join-Path $repoRoot 'projects/std-lib'
 $staging = Join-Path $repoRoot 'lib/std.installing'
 if (Test-Path -LiteralPath $staging) { Remove-Item -Recurse -Force -LiteralPath $staging }
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
 foreach ($file in 'std-lib.campbuild', 'std-beta.campbuild', 'std-sync.stamp') { Copy-Item -LiteralPath (Join-Path $library $file) -Destination $staging }
 foreach ($directory in 'src', 'tests') { Copy-Item -Recurse -LiteralPath (Join-Path $library $directory) -Destination $staging }
+$savedHomeForLibrary = $env:CAMP_HOME
+$env:CAMP_HOME = $null
+Push-Location $staging
+try {
+	& (Join-Path $repoRoot "bin/$name") build std-lib.campbuild -o std.wir
+	if ($LASTEXITCODE -ne 0) { throw "install: the installed campc could not build the standard library to std.wir (exit $LASTEXITCODE)" }
+} finally {
+	Pop-Location
+	$env:CAMP_HOME = $savedHomeForLibrary
+}
 $installed = Join-Path $repoRoot 'lib/std'
 if (Test-Path -LiteralPath $installed) { Remove-Item -Recurse -Force -LiteralPath $installed }
 Move-Item -LiteralPath $staging -Destination $installed

@@ -41,7 +41,8 @@ or `campc` on the path; on Windows use `tools\install.ps1 -Bootstrap PATH`):
 tools/install.sh /path/to/bootstrap/campc
 ```
 
-It builds `bin/campc` and installs the standard library into `lib/std` (about four minutes the first time), then runs
+It builds `bin/campc` and installs the standard library into `lib/std` (sources and a portable `std.wir`; about four
+minutes the first time), then runs
 Hello World as a check. `bin/campc` needs no environment variable: it finds `lib/std` beside its `bin` directory.
 
 Write and run a first program (`tmp/` is ignored by Git):

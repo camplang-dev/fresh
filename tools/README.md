@@ -91,8 +91,11 @@ stamp verification, which needs no bootstrap.
   `--version` against the minimum version below. A missing, unusable or too-old bootstrap gets a message that names the
   three places searched and the minimum.
 - It builds the Release `campc` with that bootstrap and installs it as `bin/campc` (`bin/campc.exe` on Windows).
-- It installs the standard library into `lib/std` (the sources and the build files that name them). `campc` finds
-  `lib/std` beside its own `bin` directory, so `CAMP_HOME` is not needed.
+- It installs the standard library into `lib/std`: the sources and the build files that name them, and `std.wir`, the
+  library built by the installed `campc` to one portable image (no target, so the file is the same on every host).
+  A library that does not build stops the install. Until B9.5 a build still compiles the sources; `std.wir` is what
+  `-r` and the implicit `std` reference load from then on. `campc` finds `lib/std` beside its own `bin` directory,
+  so `CAMP_HOME` is not needed.
 - It runs Hello World with `bin/campc` and no `CAMP_HOME` as a last check.
 
 `bin/` and `lib/` are generated and ignored. A cold install on macOS takes about four minutes.

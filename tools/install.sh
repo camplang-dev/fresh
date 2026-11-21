@@ -91,13 +91,19 @@ cp "$artifact" "$repo_root/bin/$name"
 echo "install: $repo_root/bin/$name"
 
 # --- install the standard library ---------------------------------------------------------------------------
-# Sources, with the build files that name them. The library is installed beside bin, where campc looks for it.
+# Sources, with the build files that name them, and the library built to one portable `std.wir`. The library is
+# installed beside bin, where campc looks for it. The `.wir` names no target: the same file installs on every host.
 library="$repo_root/projects/std-lib"
 staging="$repo_root/lib/std.installing"
 rm -rf "$staging"
 mkdir -p "$staging"
 cp "$library/std-lib.campbuild" "$library/std-beta.campbuild" "$library/std-sync.stamp" "$staging/"
 cp -R "$library/src" "$library/tests" "$staging/"
+if ! (cd "$staging" && env -u CAMP_HOME "$repo_root/bin/$name" build std-lib.campbuild -o std.wir); then
+	echo "install: the installed campc could not build the standard library to std.wir" >&2
+	rm -rf "$staging"
+	exit 1
+fi
 rm -rf "$repo_root/lib/std"
 mv "$staging" "$repo_root/lib/std"
 echo "install: $repo_root/lib/std"

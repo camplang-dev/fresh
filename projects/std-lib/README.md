@@ -27,6 +27,12 @@ CLI finds it as `lib/std` below `CAMP_HOME` or below the installation root
 beside the running executable's `bin` (see the camp-cli README). Repository
 tools set `CAMP_HOME` to a scratch root whose `lib/std` is this directory.
 
+## Portable image
+
+`campc build std-lib.campbuild -o std.wir` writes the library as one verified portable `.wir` that names no
+target. `tools/install.sh` and `tools/install.ps1` build it with the installed `campc` and install it as
+`lib/std/std.wir` beside the sources; a library that does not build stops the install.
+
 ## Testing
 
 `campc test std-lib.campbuild` (with `CAMP_HOME` set as above) runs the suite
