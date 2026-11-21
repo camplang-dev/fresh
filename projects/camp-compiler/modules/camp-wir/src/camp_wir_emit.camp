@@ -386,6 +386,17 @@ internal CampWirLoweringResult emitCampWirWithLimits(
 					return campWirFailure(UNSUPPORTED_LOWERING, 0, global.getSymbol(), default);
 				addresses = emitter.addInitStoreExpr(value, valueType, offset, addresses);
 			}
+			else if (placed.getKind() == LoweringStaticInitKind.RESIDUAL)
+			{
+				// A number a target settles: the binder computes it when it binds the image and stores it here.
+				Wstn::WirTypeId valueType = campWirResolveScalarType(placed.getScalar(), primitiveTypes);
+				Wstn::WirConstExprId value = valueType == (Wstn::WirTypeId)0 ? (Wstn::WirConstExprId)0
+					: campWirResidualExpression(fragment, placed.getResidualStart(), placed.getResidualCount(),
+						primitiveTypes, storageTypes, availability, flags, emitter);
+				if (value == (Wstn::WirConstExprId)0)
+					return campWirFailure(UNSUPPORTED_LOWERING, 0, global.getSymbol(), default);
+				addresses = emitter.addInitStoreExpr(value, valueType, offset, addresses);
+			}
 			else if (placed.getKind() == LoweringStaticInitKind.FUNCTION_ADDRESS)
 			{
 				CampWirFunctionId function = campWirFindFunction(fragment, (uint)placed.getFunction(),
@@ -3622,6 +3633,154 @@ CampWirDiagnosticCode campWirAddAggregateTypes(
 		emitter.finishStructType(aggregateTypes[aggregateIndex]);
 	}
 	return CampWirDiagnosticCode.NONE;
+}
+
+/// Builds the late constant that the residual program of [start] and [count] steps computes, from the steps in
+/// postfix order: a number, a size or a fact a target settles, combined by the operators of the program.
+/// Zero when a step cannot be expressed.
+Wstn::WirConstExprId campWirResidualExpression(
+	LoweringFragment* fragment,
+	uint start,
+	uint count,
+	CampWirPrimitiveTypes primitiveTypes,
+	Wstn::WirTypeId[] storageTypes,
+	SymbolIndex* availability,
+	CampWirFlagTable* flags,
+	Wstn::WirEmitter* emitter)
+{
+	if (count == 0 || count > 16 || (ulong)start + count > fragment.getResidualStepCount())
+		return (Wstn::WirConstExprId)0;
+	fixed Wstn::WirConstExprId[16] stack = default;
+	fixed LoweringScalarType[16] stackScalar = default;
+	uint depth = 0;
+	for (uint position = 0; position < count; position++)
+	{
+		LoweringConstStep step = fragment.getResidualStep(start + position);
+		LoweringScalarType scalar = step.getScalar();
+		Wstn::WirTypeId type = campWirResolveScalarType(scalar, primitiveTypes);
+		if (type == (Wstn::WirTypeId)0)
+			return (Wstn::WirConstExprId)0;
+		Wstn::WirConstExprId result = (Wstn::WirConstExprId)0;
+		LoweringConstStepKind kind = step.getKind();
+		if (kind == LoweringConstStepKind.LITERAL || kind == LoweringConstStepKind.BOOLEAN)
+			result = emitter.internIntLiteralExpr(type, step.getValue());
+		else if (kind == LoweringConstStepKind.SIZEOF)
+		{
+			uint operandId = (uint)step.getSize();
+			if (operandId == 0 || operandId > fragment.getOperandCount())
+				return (Wstn::WirConstExprId)0;
+			LoweringOperandDescriptor size = fragment.getOperand(operandId - 1);
+			result = size.getKind() == LoweringOperandKind.UNSIGNED_INTEGER
+				? emitter.internIntLiteralExpr(type, (long)size.getImmediate())
+				: campWirSizeOperandExpression(size, primitiveTypes, storageTypes, emitter);
+		}
+		else if (kind == LoweringConstStepKind.FACT)
+		{
+			Wstn::WirPredicateId predicate = (Wstn::WirPredicateId)0;
+			if (!campWirBuildAvailabilityPredicate(availability, flags, emitter, (uint)step.getValue(),
+				out predicate))
+				return (Wstn::WirConstExprId)0;
+			result = predicate.raw() == 0 ? emitter.internIntLiteralExpr(type, 1)
+				: emitter.addPredicateExpr(predicate, type);
+		}
+		else if (kind == LoweringConstStepKind.TERNARY)
+		{
+			if (depth < 3)
+				return (Wstn::WirConstExprId)0;
+			result = emitter.addConstSelect(stack[depth - 3], stack[depth - 2], stack[depth - 1], type);
+			depth -= 3;
+		}
+		else if (kind == LoweringConstStepKind.CONVERSION)
+		{
+			if (depth < 1)
+				return (Wstn::WirConstExprId)0;
+			result = emitter.addConstOperation(CONVERT, type, stack[depth - 1], (Wstn::WirConstExprId)0);
+			depth--;
+		}
+		else if (kind == LoweringConstStepKind.UNARY)
+		{
+			if (depth < 1)
+				return (Wstn::WirConstExprId)0;
+			LoweringOperationKind operation = step.getOperation();
+			Wstn::WirConstExprId operand = stack[depth - 1];
+			depth--;
+			result = operation == LoweringOperationKind.IDENTITY ? operand
+				: operation == LoweringOperationKind.NEGATE
+					? emitter.addConstOperation(NEG, type, operand, (Wstn::WirConstExprId)0)
+				: operation == LoweringOperationKind.BITWISE_NOT
+					? emitter.addConstOperation(NOT, type, operand, (Wstn::WirConstExprId)0)
+				: operation == LoweringOperationKind.LOGICAL_NOT
+					? emitter.addConstOperation(LNOT, type, operand, (Wstn::WirConstExprId)0)
+				: (Wstn::WirConstExprId)0;
+		}
+		else if (kind == LoweringConstStepKind.BINARY)
+		{
+			if (depth < 2)
+				return (Wstn::WirConstExprId)0;
+			Wstn::WirConstExprId left = stack[depth - 2];
+			Wstn::WirConstExprId right = stack[depth - 1];
+			LoweringScalarType operandScalar = stackScalar[depth - 2];
+			bool isSigned = operandScalar.getKind() == LoweringScalarKind.SIGNED_INTEGER;
+			depth -= 2;
+			LoweringOperationKind operation = step.getOperation();
+			Wstn::WirConstExprKind arithmetic = operation == LoweringOperationKind.ADD ? ADD
+				: operation == LoweringOperationKind.SUBTRACT ? SUB
+				: operation == LoweringOperationKind.MULTIPLY ? MUL : NONE;
+			if (arithmetic != NONE)
+				result = emitter.addTypedConstArithmetic(arithmetic, type, left, right);
+			else
+			{
+				Wstn::WirConstExprKind late = NONE;
+				bool swap = false;
+				if (operation == LoweringOperationKind.DIVIDE)
+					late = isSigned ? SDIV : UDIV;
+				else if (operation == LoweringOperationKind.REMAINDER)
+					late = isSigned ? SREM : UREM;
+				else if (operation == LoweringOperationKind.SHIFT_LEFT)
+					late = SHL;
+				else if (operation == LoweringOperationKind.SHIFT_RIGHT)
+					late = isSigned ? SHR_S : SHR_U;
+				else if (operation == LoweringOperationKind.BITWISE_AND)
+					late = AND;
+				else if (operation == LoweringOperationKind.BITWISE_OR)
+					late = OR;
+				else if (operation == LoweringOperationKind.BITWISE_XOR)
+					late = XOR;
+				else if (operation == LoweringOperationKind.EQUAL)
+					late = EQ;
+				else if (operation == LoweringOperationKind.NOT_EQUAL)
+					late = NE;
+				else if (operation == LoweringOperationKind.LESS)
+					late = isSigned ? LT_S : LT_U;
+				else if (operation == LoweringOperationKind.LESS_OR_EQUAL)
+					late = isSigned ? LE_S : LE_U;
+				else if (operation == LoweringOperationKind.GREATER)
+				{
+					late = isSigned ? LT_S : LT_U;
+					swap = true;
+				}
+				else if (operation == LoweringOperationKind.GREATER_OR_EQUAL)
+				{
+					late = isSigned ? LE_S : LE_U;
+					swap = true;
+				}
+				else if (operation == LoweringOperationKind.LOGICAL_AND)
+					late = LAND;
+				else if (operation == LoweringOperationKind.LOGICAL_OR)
+					late = LOR;
+				if (late == NONE)
+					return (Wstn::WirConstExprId)0;
+				result = swap ? emitter.addConstOperation(late, type, right, left)
+					: emitter.addConstOperation(late, type, left, right);
+			}
+		}
+		if (result == (Wstn::WirConstExprId)0 || depth >= 16)
+			return (Wstn::WirConstExprId)0;
+		stack[depth] = result;
+		stackScalar[depth] = scalar;
+		depth++;
+	}
+	return depth == 1 ? stack[0] : (Wstn::WirConstExprId)0;
 }
 
 /// Returns the constant expression for the byte offset that the path of [placed] names inside its global: the sum
