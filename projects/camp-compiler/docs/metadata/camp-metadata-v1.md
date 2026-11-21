@@ -67,6 +67,11 @@ build fingerprint (section 9) is recorded by the build that reuses `.wir` files.
 reads the columns, and the reader of 1.6 accepts a 1.5 `module` table (nine columns, stride 48) and reports both
 fingerprints as not recorded.
 
+Version 1.7 appends the relationship kind `ASCRIBED_TYPE` (below): the callable newtype that a function, method or
+static member written with a `: Newtype` marker is ascribed to. A reader of 1.6 or earlier rejects the new kind.
+It also appends the callable flag `ESCAPED_RESULT` (262144), set when the result is written `escaped`, so a consumer
+that binds the projection takes the result as an escaped value (an allocator's `malloc` result needs it).
+
 The reader's path for schema 1.0 to 1.4 (a `module` table of seven columns and stride 40, which the reader
 validates against the shorter shape) has no test. The writer emits only the current table shape, so a 1.4
 module table cannot be produced from the compiler; a test would have to assemble the whole metadata section
@@ -182,7 +187,7 @@ shown.
 | Property kind | `NONE`, `GETTER`, `SETTER`, `INDEXER_GETTER`, `INDEXER_SETTER` |
 | Generic constraint (representation) | `NONE`, `VOID` (1), `INTEGER` (3), `NATURAL` (4); values 2 and 5 are retired |
 | Layout status | `UNKNOWN`, `AVAILABLE`, `UNSIZED`, `INVALID` |
-| Relationship kind | `BASE_TYPE`, `INTERFACE`, `IMPLEMENTED_SLOT`, `EXTENSION_TARGET`, `ALIAS_CHOICE`, `SOURCE_REFERENCE` |
+| Relationship kind | `BASE_TYPE`, `INTERFACE`, `IMPLEMENTED_SLOT`, `EXTENSION_TARGET`, `ALIAS_CHOICE`, `SOURCE_REFERENCE`, `ASCRIBED_TYPE` |
 | Value kind | `FIELD`, `STATIC_FIELD`, `INLINE_CONSTANT`, `ENUM_VALUE`, `LATE_CONSTANT` |
 | Type-component role | `STRUCTURAL`, `GENERIC_ARGUMENT`, `CALLABLE_PARAMETER` |
 | Projection kind | `DECLARATION`, `MEMBER`, `BASE_TYPE`, `INTERFACE` |
@@ -382,6 +387,9 @@ Relationship rows record these facts of a written declaration, all of them withi
 - `SOURCE_REFERENCE`: a declaration whose written form names something else. With `target_declaration`, it is
   the function an interface method runs when an implementer omits it. With only `target_type`, it is the
   type E of a generator written `iter(T, thrown E)`.
+- `ASCRIBED_TYPE` (version 1.7): `source_declaration` is a function, method or static member written with a
+  `: Newtype` marker that names a callable newtype, and `target_type` that newtype. The projection writes the
+  marker after the parameter list.
 - `ALIAS_CHOICE`: an alternative of an alias. One guarded by a configuration requirement carries it as
   `availability`, a condition row of kind `ATOM` whose atom is the whole normalized requirement text.
 
