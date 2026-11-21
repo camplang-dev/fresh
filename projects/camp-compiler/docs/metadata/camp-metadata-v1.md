@@ -44,6 +44,17 @@ written for static fields and for the variables of a namespace, which were
 previously written as `FIELD`. The physical table layout is unchanged, and a
 reader of 1.3 ignores the added meaning.
 
+Version 1.5 appends two columns to the `module` row, `natural_minimum_bytes` and
+`natural_maximum_bytes`: the natural-width range, in bytes, that the producing
+compilation assumed for `nint` and `nuint` (4 to 8 by default, `--natural-min`
+and `--natural-max` to change it). A source interface records the range of its
+compilation; the interface-only metadata of a package records zero in both,
+which means no range was recorded. A reader of 1.4 or earlier never reads the
+columns, and the reader of 1.5 accepts a `module` table without them (seven
+columns, stride 40) and reports the range as not recorded. A consumer that
+compares ranges treats a recorded range as the claim that the interface is
+valid for every natural width within it.
+
 Erased annotations remain in the canonical type closure and WIR mappings.
 Viewer queries derive public boundary components; inaccessible annotations do
 not become private declaration identities in those components. Pointer depth,
@@ -181,7 +192,7 @@ Stable bit sets are: type qualifiers `CONST=1`, `VOLATILE=2`; declaration flags
 
 | ID | Table | Columns |
 |---|---|---|
-| `0x1001` | `module` | `identity STRING32`, `version STRING32`, `flags U32`, `language_capabilities U32`, `runtime_capabilities U32`, `semantic_fingerprint U64`, `source_interface_complete BOOL` |
+| `0x1001` | `module` | `identity STRING32`, `version STRING32`, `flags U32`, `language_capabilities U32`, `runtime_capabilities U32`, `semantic_fingerprint U64`, `source_interface_complete BOOL`, `natural_minimum_bytes U32`, `natural_maximum_bytes U32` |
 | `0x1002` | `dependency` | `identity STRING32`, `version_range STRING32`, `api_fingerprint U64`, `flags U32` |
 | `0x1003` | `file` | `logical_id U32`, `path STRING32`, `namespace STRING32`, `default_condition REF32? -> condition`, `flags U32` |
 | `0x1004` | `declaration` | `key_module U64`, `key_declaration U64`, `owner REF32? -> declaration`, `file REF32 -> file`, `kind U32`, `visibility U32`, `flags U32`, `availability REF32? -> condition`, `name STRING32`, `source_start U32`, `source_length U32`, `participation U32` |
