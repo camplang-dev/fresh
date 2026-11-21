@@ -71,6 +71,22 @@ export struct CompilationOptions
 	/// root's `--natural-min` and `--natural-max`. Zero leaves the root's directive, or the default, in effect.
 	uint naturalMinBytes;
 	uint naturalMaxBytes;
+	/// The referenced projects that were compiled apart, each with the projection of its interface. The build
+	/// binds against that projection instead of the project's sources, and calls into it become imports of the
+	/// project's module.
+	CompilationCompiledModule[] compiledModules;
+}
+
+/// Supplies the interface of one referenced project that was built into its own module.
+/// @remarks Both views are borrowed only while the compile call runs.
+export struct CompilationCompiledModule
+{
+	/// The logical path of the project's build file, which identifies the project in the build graph.
+	const char[] buildPath;
+	/// The project's module name, as its `.wir` records it.
+	const char[] name;
+	/// The Camp text of the module's interface, as its metadata projects it.
+	const char[] projection;
 }
 
 /// Names the text `caller(sourcefile)` captures in one source document.
@@ -549,6 +565,8 @@ export escaped class Compilation
 	byte entryArgumentCount;
 	bool initialized;
 	bool testMode;
+	/// Set for a library with no function to lower: it has no code image.
+	bool codeless;
 
 	Compilation(
 		escaped CompilerServiceCore* service,
@@ -782,6 +800,9 @@ export escaped class Compilation
 		CompilerMetadataOptions options,
 		within allocator)
 	{
+		// A library with no function has no code: its module is its metadata.
+		if (this.artifact == null && this.codeless)
+			return emitCompilationMetadata(this, options);
 		if (this.artifact == null)
 			return { INVALID_ARGUMENT };
 		uint required = 0;
@@ -1894,6 +1915,37 @@ SyntaxTree* compilationTakeTree(Compilation* from, DocumentId document)
 	return null;
 }
 
+// Finds the compiled-module entry of the project [module], or -1 when the build compiles it together with the root.
+int compilationCompiledModuleIndex(CompilationOptions options, ModuleId module)
+{
+	if (options.compiledModules.length == 0)
+		return -1;
+	for (uint moduleIndex = 0; moduleIndex < options.graph.getModuleCount(); moduleIndex++)
+	{
+		BuildModuleDescriptor candidate = options.graph.getModule(moduleIndex);
+		if (candidate.id != module)
+			continue;
+		for (nuint index = 0; index < options.compiledModules.length; index++)
+			if (options.compiledModules[index].buildPath.compareTo(candidate.buildPath) == 0)
+				return (int)index;
+		return -1;
+	}
+	return -1;
+}
+
+// Reports whether the source at [sourceIndex] is the first of its project.
+bool compilationIsFirstModuleSource(BuildGraph* graph, uint sourceIndex)
+{
+	BuildSourceDescriptor source = graph.getSource(sourceIndex);
+	for (uint earlier = 0; earlier < sourceIndex; earlier++)
+	{
+		BuildSourceDescriptor candidate = graph.getSource(earlier);
+		if (candidate.moduleId == source.moduleId && candidate.projectId == source.projectId)
+			return false;
+	}
+	return true;
+}
+
 // Parses every source of the build and records its syntax diagnostics.
 CompilationPhaseOutcome compilationParseSources(
 	Compilation* compilation,
@@ -1932,6 +1984,13 @@ CompilationPhaseOutcome compilationParseSources(
 			(uint)options.inputs.length);
 		if (inputIndex < 0 || document == (DocumentId)0)
 			return CompilationPhaseOutcome.INVALID_SOURCE;
+		// A project compiled apart is read through its projection: its first source carries the projection
+		// and its other sources are empty.
+		const char[] sourceText = options.inputs[inputIndex].text;
+		int compiledIndex = compilationCompiledModuleIndex(options, source.moduleId);
+		if (compiledIndex >= 0)
+			sourceText = compilationIsFirstModuleSource(options.graph, sourceIndex) ?
+				options.compiledModules[compiledIndex].projection : "";
 		SyntaxTree* adoptedTree = compilationTakeTree(adopted, document);
 		SyntaxTreeCreateResult parsed = default;
 		if (adoptedTree != null)
@@ -1941,7 +2000,7 @@ CompilationPhaseOutcome compilationParseSources(
 		}
 		else
 		{
-			parsed = parse(options.inputs[inputIndex].text, cancellation);
+			parsed = parse(sourceText, cancellation);
 			compilation.parsedSourceCount++;
 		}
 		if (!parsed.succeeded() || parsed.tree == null)
@@ -2729,6 +2788,26 @@ CompilationPhaseOutcome compilationLayOutIterators(
 	return CompilationPhaseOutcome.CONTINUE;
 }
 
+// Lists the referenced projects that were compiled apart, by the module identity their documents carry.
+LoweringCompiledModule[] compilationLoweringModules(CompilationOptions options, within allocator)
+{
+	LoweringCompiledModule[] modules = new LoweringCompiledModule[options.compiledModules.length + 1];
+	if (modules.elements == null)
+		return modules;
+	uint count = 0;
+	for (uint moduleIndex = 0; moduleIndex < options.graph.getModuleCount(); moduleIndex++)
+	{
+		BuildModuleDescriptor candidate = options.graph.getModule(moduleIndex);
+		int index = compilationCompiledModuleIndex(options, candidate.id);
+		if (index >= 0)
+		{
+			LoweringCompiledModule entry = { candidate.id, options.compiledModules[index].name };
+			modules[count++] = (escaped)entry;
+		}
+	}
+	return modules[..count];
+}
+
 // Lowers the demanded bodies to portable lowering fragments; each body that fails reports its own failure.
 CompilationPhaseOutcome compilationLowerProgram(
 	Compilation* compilation,
@@ -2752,6 +2831,7 @@ CompilationPhaseOutcome compilationLowerProgram(
 	if (compilation.testMode && !compilation.buildTestTable())
 		return CompilationPhaseOutcome.RESOURCE_FAILED;
 	LoweringFactoryTest[] factoryTests = compilationFactoryLoweringTable(compilation) finally delete;
+	LoweringCompiledModule[] compiledModules = compilationLoweringModules(options) finally delete;
 	compilation.loweringPasses++;
 	SemanticLoweringResult lowered = sourceCompleteConditions
 		? lowerSemanticScalarModule(compilation.bodies, compilation.types,
@@ -2760,14 +2840,15 @@ CompilationPhaseOutcome compilationLowerProgram(
 			constants: compilation.constants,
 			buildValues: (escaped)availabilityValues[..availabilityValueCount],
 			failures: loweringFailures, libraryRoots: entry.signature.isNone(), omitted: omitted,
-			factoryTests: (escaped)factoryTests)
+			factoryTests: (escaped)factoryTests, compiledModules: (escaped)compiledModules)
 		: lowerSemanticScalarBody(compilation.bodies, compilation.types,
 			compilation.signatures, compilation.inputs[..compilation.treeCount],
 			expandedSymbols, entry.signature, expansion: compilation.expansion,
 			demandLimit: effectiveLoweringDemandLimit,
 			constants: compilation.constants,
 			buildValues: (escaped)availabilityValues[..availabilityValueCount],
-			failures: loweringFailures, factoryTests: (escaped)factoryTests);
+			failures: loweringFailures, factoryTests: (escaped)factoryTests,
+			compiledModules: (escaped)compiledModules);
 	// A declaration whose requirement is false for this target is checked, but a body that reads a member only
 	// another target has cannot be lowered here. Lowering stops at the first failing body, so while every failure
 	// belongs to such a declaration, lower again without it: the build does not contain it, as in a build for the
@@ -2792,7 +2873,16 @@ CompilationPhaseOutcome compilationLowerProgram(
 			constants: compilation.constants,
 			buildValues: (escaped)availabilityValues[..availabilityValueCount],
 			failures: loweringFailures, libraryRoots: entry.signature.isNone(),
-			omitted: retryOmitted, factoryTests: (escaped)factoryTests);
+			omitted: retryOmitted, factoryTests: (escaped)factoryTests,
+			compiledModules: (escaped)compiledModules);
+	}
+	if (lowered.isCodeless())
+	{
+		// A library with no function has no code image; its module holds its metadata alone.
+		if (loweringFailures != null)
+			delete loweringFailures;
+		compilation.codeless = true;
+		return CompilationPhaseOutcome.CONTINUE;
 	}
 	if (!lowered.succeeded())
 	{
@@ -2874,6 +2964,8 @@ CompilationPhaseOutcome compilationEmitArtifact(
 	within Allocator* allocator)
 {
 	CompilerDiagnosticSet* diagnostics = compilation.diagnostics;
+	if (compilation.codeless)
+		return CompilationPhaseOutcome.CONTINUE;
 	bool hasEntry = !entry.signature.isNone();
 	LoweringBodyId entryBody = sourceCompleteConditions && hasEntry
 		? compilationFindLoweredEntry(compilation.lowering, entry.signature)
