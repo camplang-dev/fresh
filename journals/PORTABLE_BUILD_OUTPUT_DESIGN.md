@@ -310,6 +310,83 @@ description), `wir_semantics.camp` (kinds, diagnostics), the emitter API (`addBo
 each; runtime and materializer are exercised by tests only. Cost: about 6-9 hours Waystone plus 8-12
 hours Camp (semantics 4, lowering 2, emission 1, service tests and library 3); S4 closes after it.
 
+### 4.8 Natural-width range (Q-15, owner rulings in steering 16)
+
+The rules are the owner's and live in `nint-width-and-carrier-rules.md` at the workspace root ("the
+rules document"); this section only says how the build carries them. Every compilation *assumes* that
+plain `nint`/`nuint` is between a minimum and a maximum width, 4 and 8 bytes by default. The assumption
+changes diagnostics only. It is never a build-time choice of layout, and nothing else in the output
+depends on it.
+
+**Options.** `--natural-min <2|4|8>` and `--natural-max <2|4|8>` (bytes), on the command line and as lines
+of a `.campbuild`; min must not exceed max, and any other value or order is a usage diagnostic. They are
+compiler options, not `-d` flags: `requires` and `configured(...)` cannot name them. They are carried in
+`BuildRequest` and `CompilationOptions`, set once on the type system (`SemanticNaturalRange`), and read
+only by semantics diagnostics and the two records below.
+
+**Where the range is read (diagnostics only).**
+
+- Conversions (rules 1.2): `semanticPrimitiveMinimumBits` and `semanticPrimitiveMaximumBits` take the
+  range in place of today's fixed 32 and 64.
+- Constants of plain `nint`/`nuint` (1.3) are checked against the minimum. This replaces S4t's check
+  against every catalog data layout for the default domain; constants whose value is a residual
+  (`sizeof`, offsets) keep the catalog check, which already is diagnostic-only.
+- Integer carriers (1.4, 1.5): the payload's largest size must fit the carrier's smallest. Today's
+  `semanticCarrierPayloadFits` takes `nint` at its widest on both sides; it becomes the range rule,
+  including the Q-11 bound-width aliases (their arms give the payload's largest size). A data pointer
+  payload of the default domain stays exempt; one with a non-default spec is not (2.3).
+- Spec'd forms (2.4): a spec has a fixed width per catalog target. Through a specifier alias on target
+  facts its width range is the union over the alias's arms; a `_targettype` arm contributes the assumed
+  range. Conversions, constants and carriers use the same min/max rules.
+- Errors for a spec on an erased carrier or on a generic parameter (2.5), and `typenameof` without the
+  spec.
+
+**Beta's catalog.** `_near`, `_far` and `_huge` are pointer-only today and `nint _far` is rejected,
+against language 08 and 17 and the rules document, 2.1. A ticket (`beta, camp, waystone`) covers it; it
+is fixed first because the spec'd-form checks need it.
+
+**What the image carries.** Two kinds of record, both ordinary *bound constraints* of the kind S2 already
+emits (`addPositiveConstraint` with the source location), so Waystone needs no Camp-specific logic:
+
+1. The range: `SIZEOF(nint) >= min`, `SIZEOF(nint) <= max`, and `SIZEOF(nint) >= SIZEOF(void*)` (the
+   default natural integer holds a default data pointer; rules 1.6, both bounds checked).
+2. The spec widths the image assumed: for each spec'd natural integer, spec'd data pointer or spec alias
+   the build checked against a width range, one constraint per bound it relied on (rules 2.4).
+
+The binder refuses a target on which any constraint is false and names the constraint's location. Each
+image is checked on its own (1.7). The range is also written to the module's metadata
+(`camp.naturalRange`: min, max), which B9.5 reads to report an incompatible library at compile time;
+reporting is B9.5's.
+
+**Specifier aliases on target facts (steering 17, section 2).** S4v's fallback half is wrong for an alias
+whose conditions name target facts, because the choice is then the target's (owner decision 1, rules
+2.4). Until arms are carried, such an alias that the requirement context does not prove an arm of
+reports `SEMANTIC_SPEC_ALIAS_TARGET_UNSUPPORTED`, naming the alias, in place of taking the fallback. A
+chain that names only flags, or whose arm the context proves, is unchanged. Carrying the arms (their
+conditions and spec names in the WIR, chosen by the binder as 4.7 does for bound-width integers; a type
+spec alias diagnosed by its width range, a call spec alias classified against every arm with the
+strictest winning, 4.5) is estimated at 10-14 hours (semantics 4, lowering 2, emission and WIR 3,
+Waystone 4, tests 2) and is queued as a complexity entry; the diagnostic stays until it is accepted.
+`setSpecContext` no longer truncates a requirement text silently, and the 64-target cap in
+`contextProves` and `semanticLayoutApplies` becomes a stated catalog limit in `tools/README.md` with a
+diagnostic when exceeded.
+
+**Slices and hours.**
+
+| Slice | Work | Hours |
+|---|---|---|
+| N1 | Options in the build file, CLI and service; the range on the type system; usage diagnostics; README and help text | 3 |
+| N2 | Conversion table and `nint`/`nuint` constants against the range; S4t's default-domain layout check removed | 3 |
+| N3 | Carrier size rule including Q-11 alias payloads; pointer exemption for the default domain only | 3 |
+| N4 | Catalog accepts specs on natural integers (ticket); spec widths per target; width ranges of spec'd forms and of spec aliases; spec on erased carrier or generic parameter; `typenameof` | 7 |
+| N5 | S4v: not-supported diagnostic for a target-fact spec alias; unbounded requirement text; stated 64-target limit | 3 |
+| N6 | Image constraints; Waystone binder startup check (declared fact values); module tests | 5 |
+| N7 | `camp.naturalRange` metadata record and its reader; metadata tests | 2 |
+| N8 | Goldens (expanded first), output comparison per slice, documents | 4 |
+
+About 30 hours. B9.4's estimate of 37-54 hours becomes 67-84; the added work is B9.4's, since it
+settles what the build decides. Carrying spec alias arms (10-14 hours) is not in the figure.
+
 ## 5. Plumbing, the host target, and PC-1's allow-list
 
 **Removed from the build path:** `compilationSelectTarget`, the selected target in
@@ -335,6 +412,7 @@ build-path commands (already rejected at B9.2).
 | `camp-target`, `camp-target-waystone` | The catalog and its adapter. |
 | `camp-cli`, in the `run`, `test` and `materialize` paths only | Resolves the host and hands it to Waystone. |
 | `camp-wir` execution (`camp_wir_execution.camp`) | Hands the host to `wstn-runtime`; reads no fact. |
+| `camp-service`, the execution file or files only (`camp_service_execution.camp`: session creation, the run and test entry points, the unlowered-extern check) | Owner ruling of 2026-11-21 (steering 17, Q-17). After the WIR exists, the service resolves the host (`TargetCatalog.resolveHostTarget`) and hands it to Waystone, as the CLI's `run` and `test` do, so a language server or the shared library can run a program without naming a target. An explicit target is an optional override for tests. The rest of `camp-service` stays scanned, and `Compilation` holds no target. |
 
 PC-1 scans `camp-syntax`, `camp-symbols`, `camp-expansion`, `camp-semantics`,
 `camp-lowering`, `camp-wir` (emission), `camp-metadata`, `camp-service` and `camp-build`
