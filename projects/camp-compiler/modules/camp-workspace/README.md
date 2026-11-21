@@ -30,8 +30,8 @@ must reproduce its canonical semantic and diagnostic bytes.
 
 Direct static references: `camp-core`, `camp-build`, `camp-syntax`,
 `camp-symbols`, `camp-target`, `camp-semantics`, `camp-expansion`,
-`camp-packages`, and `camp-metadata`. Target identity is part of every target-sensitive semantic
-query input, so a cache entry cannot cross selected target configurations.
+`camp-packages`, and `camp-metadata`. Analysis depends on no target, so a query's inputs
+(sources, configuration values) alone identify a cache entry.
 
 The concurrent analysis test remains a Camp `@test`. Race qualification rebuilds
 that same test with the host C toolchain's thread sanitizer enabled for compile

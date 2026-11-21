@@ -27,7 +27,7 @@ an exception from the compiler-facing API.
 `bindSemanticBody()` binds one callable and the source bodies it directly
 demands, retaining compact expression, flow, lifetime, diagnostic, and trace
 results in `SemanticBodyAnalysis`. `bindSemanticConstants()` evaluates inline
-constant dependencies against the selected target layout.
+constant dependencies; a value that depends on the target stays a residual expression, and a constant is checked against every catalog data layout.
 `analyzeSemanticAvailability()` symbolically proves declaration requirements
 and configured-flow guards over the supplied flag vocabulary, including source
 alternatives that are inactive in the selected build.
@@ -50,5 +50,5 @@ carries the extent, the listed items and the no-fill flag for each allocation, s
 lowering never re-reads the syntax.
 
 Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`, and
-`camp-target`. The module never owns a target catalog; callers supply an
-immutable selected target only when target materialization is required.
+`camp-target`. The module never owns a target catalog and takes no resolved target; callers supply the catalog
+only for sweeps over every target (layout checks, spec proofs, conversion rules).

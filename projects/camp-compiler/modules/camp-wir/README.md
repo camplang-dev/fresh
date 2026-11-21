@@ -107,10 +107,10 @@ after the map count equals the emitted instruction count.
 ## Module graph
 
 `camp-syntax` → `camp-symbols` → `camp-semantics` → (`camp-expansion`) →
-`camp-lowering` → `camp-wir` → Waystone WIR. `camp-target` separately owns the selected target
-context; a persistent execution session takes ownership of the resolved target
-when supplied by its owning compilation. The portable verified image remains
-Camp-owned and is passed directly, with selected final facts, to a persistent
+`camp-lowering` → `camp-wir` → Waystone WIR. `camp-target` separately owns the target
+catalog. A build selects no target; after the image exists, execution resolves the host (or the target a test
+names), and a persistent execution session takes ownership of it. The portable verified image remains
+Camp-owned and is passed directly, with the facts of that target, to a persistent
 Waystone in-memory interpreter session. Inactive guarded imports remain
 portable but are excluded by Waystone before selected-host validation or
 resolution. No C compiler, subprocess,

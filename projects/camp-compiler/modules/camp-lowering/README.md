@@ -52,9 +52,8 @@ Every lowered scalar local, value, and callable result carries an explicit
 Camp-owned representation. `void`, `bool`, signed and unsigned fixed-width
 integers, native-width integers, and `float`/`double` map to the corresponding
 portable scalar kind and width. Pointer carriers retain their semantic type and
-use the selected target data layout when one is available; unresolved portable
-requests retain an explicit native-width representation instead of guessing a
-host width.
+carry a native-width representation: lowering chooses no byte width and no layout, and the binder gives each
+target its own.
 
 Recursive distributive pointers retain one independent address per expanded
 leaf. Optional payloads may use a private inline object locally, while calls
@@ -125,5 +124,5 @@ marked representation-preserving may be copied by a target bridge; a plan that
 needs runtime conversion remains unsupported until that bridge exists.
 
 Ordinary extern calls lower as `CALL_EXTERN`. Their resolved native spelling and
-selected target call plan remain lowering data, not Camp lookup aliases.
+call-spec name remain lowering data, not Camp lookup aliases.
 `@import("logical-name")` is retained only as an interpreter-provider selector.
