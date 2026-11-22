@@ -102,13 +102,17 @@ public struct WirRuntimeFragmentInspection
 	uint decodedFunctionBodies;
 }
 
-/// Resolves one active WIR-module import to an exported function.
+/// Resolves one active WIR-module import to an exported function or global.
 public struct WirRuntimeLinkEdge
 {
 	uint importerInitializationIndex;
 	uint providerInitializationIndex;
 	WirFunctionId importedFunction;
 	WirFunctionId exportedFunction;
+	/// Whether the edge joins two functions or two globals. For a global edge the function fields are zero.
+	WirSymbolKind kind;
+	WirGlobalId importedGlobal;
+	WirGlobalId exportedGlobal;
 }
 
 /// Contains a transactional runtime link result.
@@ -302,7 +306,7 @@ public escaped class WirRuntimeProgram
 		{
 			uint count = 0;
 			for (uint link = 0; link < this.linkCount; link++)
-				if (this.links[link].importerInitializationIndex == importer)
+				if (this.links[link].importerInitializationIndex == importer && this.links[link].kind == SYMBOL_FUNCTION)
 					count++;
 			if (count == 0)
 				continue;
@@ -313,7 +317,7 @@ public escaped class WirRuntimeProgram
 			for (uint link = 0; link < this.linkCount; link++)
 			{
 				WirRuntimeLinkEdge edge = this.links[link];
-				if (edge.importerInitializationIndex != importer)
+				if (edge.importerInitializationIndex != importer || edge.kind != SYMBOL_FUNCTION)
 					continue;
 				edges[filled++] = { edge.importedFunction,
 					this.modules[edge.providerInitializationIndex].runtimeModule(), edge.exportedFunction };
@@ -552,11 +556,21 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 	for (uint position = 0; position < request.modules.length; position++)
 	{
 		uint inputIndex = order[position];
+		// A provider is loaded before its consumers, so the storage a consumer's imported globals name exists.
+		WirRuntimeGlobalImport[] importedGlobals = new WirRuntimeGlobalImport[countRuntimeGlobalImports(
+			infos, inputIndex, request)] finally delete;
+		if (importedGlobals.length != 0 && importedGlobals.elements == null)
+		{
+			delete program;
+			return { ALLOCATION_FAILED, null, inputIndex, RESOURCE_LIMIT };
+		}
+		fillRuntimeGlobalImports(program, infos, (uint)request.modules.length, order, position, request, importedGlobals);
 		WirLoadedModuleCreateResult loaded = runtime.loadVerified(
 			request.modules[inputIndex].bytes,
 			request.target,
 			runtimeInputFacts(request, inputIndex),
-			true);
+			true,
+			importedGlobals);
 		if (!loaded.succeeded())
 		{
 			WirDiagnosticCode diagnostic = loaded.diagnostics.firstErrorCode();
@@ -576,6 +590,74 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 		return { ALLOCATION_FAILED, null, 0, RESOURCE_LIMIT };
 	}
 	return { OK, program, 0, OK };
+}
+
+// Counts the active global imports of the module at input [inputIndex].
+uint countRuntimeGlobalImports(
+	WirRuntimeLinkModuleInfo[] infos,
+	uint inputIndex,
+	unscoped const WirRuntimeLinkRequest* request)
+{
+	WirSectionView section;
+	if (!infos[inputIndex].image.findSection(IMPORTS, out section))
+		return 0;
+	const byte[] bytes = section.payload();
+	uint count = 0;
+	for (uint importIndex = 0; importIndex < section.entryCount(); importIndex++)
+	{
+		nuint offset = importIndex * WIR_IMPORT_RECORD_SIZE;
+		if ((WirImportSource)bytes[offset + 5] == WIR_MODULE && (WirSymbolKind)bytes[offset + 4] == SYMBOL_GLOBAL
+			&& evaluateRuntimeImportCondition(infos[inputIndex].image, bytes, offset,
+				runtimeInputFacts(request, inputIndex)) != WirPredicateEvaluationStatus.FALSE)
+			count++;
+	}
+	return count;
+}
+
+// Lists, for the module at [position] of the initialization order, the storage of each global it imports: the address
+// the provider's loaded module gave the global it exports. A provider is loaded before its consumers.
+void fillRuntimeGlobalImports(
+	WirRuntimeProgram* program,
+	WirRuntimeLinkModuleInfo[] infos,
+	uint moduleCount,
+	const uint[] order,
+	uint position,
+	const WirRuntimeLinkRequest* request,
+	WirRuntimeGlobalImport[] imports)
+{
+	uint inputIndex = order[position];
+	WirSectionView section;
+	if (imports.length == 0 || !infos[inputIndex].image.findSection(IMPORTS, out section))
+		return;
+	const byte[] bytes = section.payload();
+	uint filled = 0;
+	for (uint importIndex = 0; importIndex < section.entryCount() && filled < imports.length; importIndex++)
+	{
+		nuint offset = importIndex * WIR_IMPORT_RECORD_SIZE;
+		if ((WirImportSource)bytes[offset + 5] != WIR_MODULE || (WirSymbolKind)bytes[offset + 4] != SYMBOL_GLOBAL
+			|| evaluateRuntimeImportCondition(infos[inputIndex].image, bytes, offset,
+				runtimeInputFacts(request, inputIndex)) == WirPredicateEvaluationStatus.FALSE)
+			continue;
+		fixed char[WIR_RUNTIME_LINK_MODULE_NAME_CAPACITY] moduleName = default;
+		fixed char[WIR_RUNTIME_LINK_NAME_CAPACITY] entryName = default;
+		uint moduleNameLength;
+		uint entryNameLength;
+		copyRuntimeImageString(infos[inputIndex].image, (WirStringId)runtimeLinkU32(bytes, offset + 24), moduleName, out moduleNameLength);
+		copyRuntimeImageString(infos[inputIndex].image, (WirStringId)runtimeLinkU32(bytes, offset + 28), entryName, out entryNameLength);
+		uint provider = (uint)findRuntimeModule(infos, moduleCount, moduleName, moduleNameLength);
+		WirSymbolKind exportKind;
+		uint exportedGlobal;
+		findRuntimeExportRecord(infos[provider].image, entryName, entryNameLength, out exportKind, out exportedGlobal);
+		uint providerPosition = 0;
+		for (uint candidate = 0; candidate < position; candidate++)
+			if (order[candidate] == provider)
+				providerPosition = candidate;
+		WirRuntimeModule* loaded = program.modules[providerPosition].runtimeModule();
+		long address = 0;
+		if (exportedGlobal < loaded.context.globalAddresses.length)
+			address = loaded.context.globalAddresses[exportedGlobal];
+		imports[filled++] = { (WirGlobalId)runtimeLinkU32(bytes, offset + 16), address };
+	}
 }
 
 // The facts one input is bound and loaded with: its own, else the request's.
@@ -646,12 +728,25 @@ bool recordRuntimeProgramLinks(
 			uint provider = (uint)findRuntimeModule(infos, moduleCount, moduleName, moduleNameLength);
 			if (program.linkCount < program.links.length)
 			{
-				program.links[program.linkCount++] = {
-					initializationIndexes[importer],
-					initializationIndexes[provider],
-					(WirFunctionId)runtimeLinkU32(bytes, offset + 12),
-					findRuntimeExportFunction(infos[provider].image, entryName, entryNameLength),
-				};
+				WirSymbolKind importKind = (WirSymbolKind)bytes[offset + 4];
+				WirSymbolKind exportKind;
+				uint exportEntity;
+				findRuntimeExportRecord(infos[provider].image, entryName, entryNameLength, out exportKind, out exportEntity);
+				WirRuntimeLinkEdge edge = default;
+				edge.importerInitializationIndex = initializationIndexes[importer];
+				edge.providerInitializationIndex = initializationIndexes[provider];
+				edge.kind = importKind;
+				if (importKind == SYMBOL_GLOBAL)
+				{
+					edge.importedGlobal = (WirGlobalId)runtimeLinkU32(bytes, offset + 16);
+					edge.exportedGlobal = (WirGlobalId)exportEntity;
+				}
+				else
+				{
+					edge.importedFunction = (WirFunctionId)runtimeLinkU32(bytes, offset + 12);
+					edge.exportedFunction = (WirFunctionId)exportEntity;
+				}
+				program.links[program.linkCount++] = edge;
 			}
 		}
 	}
@@ -795,8 +890,18 @@ WirRuntimeLinkStatus collectRuntimeDependencies(
 			recordRuntimeLinkDetail(detail, importIndex, provider, entryName, entryNameLength);
 			return MISSING_IMPORT;
 		}
-		if (!runtimeImportShapeMatches(infos[importerIndex].image, (WirFunctionId)runtimeLinkU32(bytes, offset + 12),
-			infos[(uint)provider].image, findRuntimeExportFunction(infos[(uint)provider].image, entryName, entryNameLength)))
+		WirSymbolKind importKind = (WirSymbolKind)bytes[offset + 4];
+		WirSymbolKind exportKind;
+		uint exportEntity;
+		findRuntimeExportRecord(infos[(uint)provider].image, entryName, entryNameLength, out exportKind, out exportEntity);
+		// A function imports a function and a global a global; the shapes of the two ends must agree.
+		bool shapeMatches = importKind == exportKind
+			&& (importKind == SYMBOL_GLOBAL
+				? runtimeImportedGlobalShapeMatches(infos[importerIndex].image, (WirGlobalId)runtimeLinkU32(bytes, offset + 16),
+					infos[(uint)provider].image, (WirGlobalId)exportEntity)
+				: runtimeImportShapeMatches(infos[importerIndex].image, (WirFunctionId)runtimeLinkU32(bytes, offset + 12),
+					infos[(uint)provider].image, (WirFunctionId)exportEntity));
+		if (!shapeMatches)
 		{
 			recordRuntimeLinkDetail(detail, importIndex, provider, entryName, entryNameLength);
 			return IMPORT_TYPE_MISMATCH;
@@ -1028,6 +1133,68 @@ uint countRuntimeExports(WirImageView image, const char[] name, uint nameLength)
 			count++;
 	}
 	return count;
+}
+
+// Finds the export named [name] and reports what it exports: the kind, and the function or global it names.
+bool findRuntimeExportRecord(
+	WirImageView image,
+	const char[] name,
+	uint nameLength,
+	out WirSymbolKind kind,
+	out uint entity)
+{
+	kind = WirSymbolKind.NONE;
+	entity = 0;
+	WirSectionView exports;
+	if (!image.findSection(EXPORTS, out exports))
+		return false;
+	const byte[] bytes = exports.payload();
+	for (uint index = 0; index < exports.entryCount(); index++)
+	{
+		fixed char[WIR_RUNTIME_LINK_NAME_CAPACITY] exportedName = default;
+		uint exportedLength;
+		nuint offset = index * WIR_EXPORT_RECORD_SIZE;
+		if (!copyRuntimeImageString(image, (WirStringId)runtimeLinkU32(bytes, offset + 20), exportedName, out exportedLength)
+			|| !runtimeCharsEqual(exportedName, exportedLength, name, nameLength))
+			continue;
+		kind = (WirSymbolKind)bytes[offset + 4];
+		entity = runtimeLinkU32(bytes, offset + (kind == SYMBOL_GLOBAL ? 16 : 12));
+		return true;
+	}
+	return false;
+}
+
+// Two globals have one shape when their types do (the same rule as for the parameters of a function).
+bool runtimeImportedGlobalShapeMatches(
+	WirImageView consumer,
+	WirGlobalId imported,
+	WirImageView provider,
+	WirGlobalId exported)
+{
+	WirSectionView consumerGlobals;
+	WirSectionView providerGlobals;
+	if (!consumer.findSection(GLOBALS, out consumerGlobals) || !provider.findSection(GLOBALS, out providerGlobals))
+		return true;
+	nuint consumerOffset = 0;
+	nuint providerOffset = 0;
+	bool consumerFound = false;
+	bool providerFound = false;
+	const byte[] consumerBytes = consumerGlobals.payload();
+	const byte[] providerBytes = providerGlobals.payload();
+	for (uint index = 0; index < consumerGlobals.entryCount() && !consumerFound; index++)
+	{
+		consumerOffset = index * WIR_GLOBAL_RECORD_SIZE;
+		consumerFound = runtimeLinkU32(consumerBytes, consumerOffset) == imported.raw();
+	}
+	for (uint index = 0; index < providerGlobals.entryCount() && !providerFound; index++)
+	{
+		providerOffset = index * WIR_GLOBAL_RECORD_SIZE;
+		providerFound = runtimeLinkU32(providerBytes, providerOffset) == exported.raw();
+	}
+	if (!consumerFound || !providerFound)
+		return false;
+	return runtimeTypeShapesEqual(consumer, (WirTypeId)runtimeLinkU32(consumerBytes, consumerOffset + 8),
+		provider, (WirTypeId)runtimeLinkU32(providerBytes, providerOffset + 8));
 }
 
 WirFunctionId findRuntimeExportFunction(

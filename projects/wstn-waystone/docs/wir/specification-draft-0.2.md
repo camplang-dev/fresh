@@ -772,6 +772,8 @@ Imports name a symbol, kind, semantic type, extension requirements, linkage, and
 
 Exports expose stable function/global identities. AOT output maps them to the native object format and may generate wrappers when the external ABI differs from internal optimized calling conventions.
 
+A global that a `WIR_MODULE` import names is the storage of the provider's global of that link name: the importing module declares a global of the same shape without an initializer, and a loaded program holds one instance of the storage, in the provider. An import that names no export, an export of another kind, or a global of another shape fails the link before any initializer runs (`MISSING_IMPORT`, `IMPORT_TYPE_MISMATCH`).
+
 ## 13.4 Native and interpreted interoperation
 
 Mixed execution uses typed thunks at the boundary. A thunk marshals Waystone semantic arguments and results to the selected native ABI or vice versa. The function slot remains stable regardless of whether its current implementation is interpreted, AOT-compiled, or native-imported.

@@ -74,6 +74,30 @@ caller's instruction budget, cancellation and deadline (`lendRuntimeExecutionCon
 run stops at one limit across modules. `WirRuntimeProgram.createExecution(index)` enters any
 module of the program. Debugging and replacement stay single-module.
 
+## Global imports and exports (B9.6, slice D)
+
+A module exports a global with an `EXPORTS` record of kind `SYMBOL_GLOBAL` (its `global` field names a
+record of the module's `GLOBALS` section) and imports one with an `IMPORTS` record of kind `SYMBOL_GLOBAL`
+and source `WIR_MODULE`: the `global` field names a global of the importing module that has no initializer,
+and the module and entry fields name the provider and the export's link name. The two names share one
+namespace of link names per module, so a function and a global of one module never export the same name.
+
+The loader resolves an import of either kind in preflight: the export must exist, be of the kind the import
+names, and have the same shape (a global's type has the same kind, and the same primitive when it is one).
+A mismatch is `IMPORT_TYPE_MISMATCH` and names the import, as for a function. A global import is an edge of
+the dependency graph, so a provider is initialized before its consumers and a cycle is `LINK_CYCLE`.
+
+At load the consumer's context takes the provider's address for the imported global instead of allocating
+storage, so a program has one instance of the storage per loaded module: a write by either module is read by
+the other, and the provider's static initializer ran when the provider's context was created, before any
+consumer exists. `WirRuntimeProgram.resolvedLinkAt` reports global edges with `kind` `SYMBOL_GLOBAL` and the
+two global ids. A provider's global that is itself an import keeps the address of the module that owns the
+storage. A global's address is a host address, so it is valid only for the life of the program.
+
+The emitter spells these with `addGlobalExport` and `addWirModuleGlobalImport`. The semantic `.wirs` form
+has no spelling for module imports or for exports of globals; such an image disassembles to the lossless
+form, which preserves both records.
+
 ### Facts of each module
 
 A fact ID belongs to its image: the fact with ID `n` is the `n`-th name of the image's
@@ -86,6 +110,7 @@ caller selects the facts of every module by name and passes them as
 
 The loader will be extended, not replaced, by B9.6; the contract is
 `journals/MODULE_LOADING_CONTRACT.md` in the beta repository. It adds the link checks of
-its section 5.3, global imports and exports, flag formulas evaluated for the whole link,
+its section 5.3 (the shape check and the global imports and exports are done; the module name and interface
+fingerprint checks are open), flag formulas evaluated for the whole link,
 errors that name consumer and provider, and replaces the v1 limits above with sizes taken
 from the inputs (its section 11).
