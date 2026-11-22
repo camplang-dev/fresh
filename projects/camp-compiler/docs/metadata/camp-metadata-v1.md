@@ -201,7 +201,7 @@ shown.
 | Generic constraint (representation) | `NONE`, `VOID` (1), `INTEGER` (3), `NATURAL` (4); values 2 and 5 are retired |
 | Layout status | `UNKNOWN`, `AVAILABLE`, `UNSIZED`, `INVALID` |
 | Relationship kind | `BASE_TYPE`, `INTERFACE`, `IMPLEMENTED_SLOT`, `EXTENSION_TARGET`, `ALIAS_CHOICE`, `SOURCE_REFERENCE`, `ASCRIBED_TYPE`, `LIFETIME` |
-| Value kind | `FIELD`, `STATIC_FIELD`, `INLINE_CONSTANT`, `ENUM_VALUE`, `LATE_CONSTANT` |
+| Value kind | `FIELD`, `STATIC_FIELD`, `INLINE_CONSTANT`, `ENUM_VALUE`, `LATE_CONSTANT`, `ALIAS_SPEC` |
 | Type-component role | `STRUCTURAL`, `GENERIC_ARGUMENT`, `CALLABLE_PARAMETER` |
 | Projection kind | `DECLARATION`, `MEMBER`, `BASE_TYPE`, `INTERFACE` |
 | Attribute argument | `NONE`, `POSITIONAL`, `NAMED`, `SYMBOL` |
@@ -433,6 +433,10 @@ Relationship rows record these facts of a written declaration, all of them withi
   are not carried: a projection has no bodies, and the rules refuse them on a declaration without one.
 - `ALIAS_CHOICE`: an alternative of an alias. One guarded by a configuration requirement carries it as
   `availability`, a condition row of kind `ATOM` whose atom is the whole normalized requirement text.
+  An alternative that names another alias has it as `target_type`. One that spells a specifier (`_stdcall`)
+  has `target_type` null and a `value` row of kind `ALIAS_SPEC` (5): `owner_type` is the alias, `evaluated_bits`
+  is the `ordinal` of the relationship it completes, and `source_value` is the spelling. The row has no
+  declaration, so it is no member of a declaration; a reader of 1.7 without the kind rejects the table.
 
 ### Documentation rows
 
