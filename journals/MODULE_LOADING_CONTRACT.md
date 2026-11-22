@@ -258,6 +258,14 @@ owner decision 7 itself and never assumes the image already left declarations ou
    reference can have a flag configured by its consumer; that configuration is part of
    its build fingerprint (section 9).
 
+   *Spelling (B9.5):* the record is the `camp.flags` metadata set (`camp-metadata-v1.md`,
+   "`camp.flags` tables"): one `flag` row per declared flag with its name, its default,
+   configured and active formulas as text, the declaring and configuring module names, and
+   a configured bit. `camp-service` writes it from the resolved configuration. The
+   analysis of the module's own build still reads the build's flag values, so the
+   PC-1 allow-list entries for `buildValues` and `requirementHoldsInBuild` stay until the
+   owner decides how the build reads them.
+
 ## 8. The interface fingerprint
 
 The interface fingerprint is the SHA-256 of the canonical encoding of what a consumer can

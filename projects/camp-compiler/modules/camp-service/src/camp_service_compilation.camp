@@ -523,6 +523,10 @@ export escaped class Compilation
 	/// The target sessions run on; see `camp_service_execution.camp`. A compilation selects none.
 	escaped CompilationExecution* execution;
 	escaped ResolvedConfiguration* configuration;
+	/// The project flags the module records in its metadata, in the order they were declared, and the text
+	/// they point into: formulas and module names. Filled by `recordFlags` while the build graph exists.
+	escaped CampMetadataFlagInput[] flagRecords;
+	escaped char[] flagText;
 	escaped CompilationTreeSlot[] trees;
 	uint treeCount;
 	/// How many sources were parsed to make this compilation, counting those a discovery pass parsed and this
@@ -582,6 +586,78 @@ export escaped class Compilation
 		this.diagnostics = diagnostics;
 	}
 
+	/// Records the project flags of the configuration, with the names of the modules that declared and configured
+	/// them, so the module's metadata can carry them after the build graph is gone. False when memory is short
+	/// or a formula is longer than the room kept for it.
+	internal bool recordFlags(BuildGraph* graph)
+	{
+		uint count = this.configuration.getFlagCount();
+		if (count == 0)
+			return true;
+		// Each flag keeps a name, three formulas and two module names, each in at most this many characters.
+		uint room = 1024;
+		CampMetadataFlagInput[] records = within (this.ownerAllocator) new CampMetadataFlagInput[count];
+		char[] text = within (this.ownerAllocator) new char[(nuint)count * room * 6];
+		if (records.elements == null || text.elements == null)
+		{
+			within (this.ownerAllocator)
+			{
+				if (records.elements != null)
+					delete records;
+				if (text.elements != null)
+					delete text;
+			}
+			return false;
+		}
+		uint cursor = 0;
+		for (uint index = 0; index < count; index++)
+		{
+			ConfigurationFlagDescriptor flag = this.configuration.getFlag(index);
+			const char[] declaringName = default;
+			const char[] configuringName = default;
+			for (uint moduleIndex = 0; moduleIndex < graph.getModuleCount(); moduleIndex++)
+			{
+				BuildModuleDescriptor module = graph.getModule(moduleIndex);
+				if (module.id == flag.scope)
+					declaringName = module.name;
+				if (flag.configuredFormula != 0 && module.id == flag.configurationScope)
+					configuringName = module.name;
+			}
+			// Everything the record points at is copied into [text], so it outlives the graph.
+			uint start = cursor;
+			bool wrote = compilationWriteFormulaText(text, &cursor, start + room, this.configuration.getFlagName(index));
+			const char[] name = text[start..cursor];
+			start = cursor;
+			wrote = wrote && compilationWriteFormula(this.configuration, flag.defaultFormula, text, &cursor, start + room);
+			const char[] defaultFormula = text[start..cursor];
+			start = cursor;
+			wrote = wrote && compilationWriteFormula(this.configuration, flag.configuredFormula, text, &cursor, start + room);
+			const char[] configuredFormula = text[start..cursor];
+			start = cursor;
+			wrote = wrote && compilationWriteFormula(this.configuration, flag.activeFormula, text, &cursor, start + room);
+			const char[] activeFormula = text[start..cursor];
+			start = cursor;
+			wrote = wrote && compilationWriteFormulaText(text, &cursor, start + room, declaringName);
+			const char[] declaring = text[start..cursor];
+			start = cursor;
+			wrote = wrote && compilationWriteFormulaText(text, &cursor, start + room, configuringName);
+			const char[] configuring = text[start..cursor];
+			if (!wrote)
+			{
+				within (this.ownerAllocator)
+				{
+					delete records;
+					delete text;
+				}
+				return false;
+			}
+			records[index] = { name, defaultFormula, configuredFormula, activeFormula, declaring, configuring };
+		}
+		this.flagRecords = (escaped CampMetadataFlagInput[])records;
+		this.flagText = (escaped char[])text;
+		return true;
+	}
+
 	/// Sizes the document tables for [count] documents; false when memory is short.
 	internal bool allocateDocuments(uint count)
 	{
@@ -623,6 +699,10 @@ export escaped class Compilation
 			delete this.expansion;
 			for (uint index = 0; index < this.treeCount; index++)
 				delete this.trees[index].tree;
+			if (this.flagRecords.elements != null)
+				delete this.flagRecords;
+			if (this.flagText.elements != null)
+				delete this.flagText;
 			delete this.configuration;
 			delete this.execution;
 			delete this.diagnostics;
@@ -1889,7 +1969,8 @@ CompilationResult compilationBegin(
 		documentCount++;
 	// A compiled module without a graph module (a `-r` reference) is one more document.
 	documentCount += (uint)options.compiledModules.length;
-	if (!compilation.allocateDocuments(documentCount) || !compilation.copyNativeImports(options.nativeImports))
+	if (!compilation.allocateDocuments(documentCount) || !compilation.copyNativeImports(options.nativeImports)
+		|| !compilation.recordFlags(options.graph))
 	{
 		appendCompilationDiagnostic(diagnostics, SERVICE_ALLOCATION_FAILED, ALLOCATION_FAILED);
 		CompilerDiagnosticSet* importDiagnostics = compilation.diagnostics;
@@ -2976,6 +3057,49 @@ CompilationPhaseOutcome compilationLowerProgram(
 		delete loweringFailures;
 	compilation.lowering = lowered.getFragment();
 	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Writes the canonical text of the formula whose root is node [root] into [text] from [cursor], stopping short of
+// [limit]: `true`, `false`, an atom, `!x`, `(a && b)`, `(a || b)` and `(a ^ b)`. Node zero writes nothing. False when
+// the text does not fit.
+bool compilationWriteFormula(
+	ResolvedConfiguration* configuration,
+	uint root,
+	char[] text,
+	uint* cursor,
+	uint limit,
+	uint depth = 0)
+{
+	if (root == 0)
+		return true;
+	if (depth > 64)
+		return false;
+	ConfigurationFormulaDescriptor node = configuration.getFormula(root);
+	const char[] word = node.kind == ConfigurationFormulaKind.TRUE ? "true"
+		: node.kind == ConfigurationFormulaKind.FALSE ? "false" : node.atom[..node.atomLength];
+	if (node.kind == ConfigurationFormulaKind.TRUE || node.kind == ConfigurationFormulaKind.FALSE
+		|| node.kind == ConfigurationFormulaKind.ATOM)
+		return compilationWriteFormulaText(text, cursor, limit, word);
+	if (node.kind == ConfigurationFormulaKind.NOT)
+		return compilationWriteFormulaText(text, cursor, limit, "!")
+			&& compilationWriteFormula(configuration, node.first, text, cursor, limit, depth + 1);
+	const char[] join = node.kind == ConfigurationFormulaKind.AND ? " && "
+		: node.kind == ConfigurationFormulaKind.OR ? " || " : " ^ ";
+	return compilationWriteFormulaText(text, cursor, limit, "(")
+		&& compilationWriteFormula(configuration, node.first, text, cursor, limit, depth + 1)
+		&& compilationWriteFormulaText(text, cursor, limit, join)
+		&& compilationWriteFormula(configuration, node.second, text, cursor, limit, depth + 1)
+		&& compilationWriteFormulaText(text, cursor, limit, ")");
+}
+
+bool compilationWriteFormulaText(char[] text, uint* cursor, uint limit, const char[] value)
+{
+	if (*cursor + value.length > limit)
+		return false;
+	for (nuint index = 0; index < value.length; index++)
+		text[*cursor + (uint)index] = value[index];
+	*cursor += (uint)value.length;
+	return true;
 }
 
 // Copies the flag expressions into [nodes] and [entries]; `TEST_MODULE` is the build's own constant.

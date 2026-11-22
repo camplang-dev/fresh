@@ -305,6 +305,26 @@ physical domain supplies Waystone's ordinary structural range validation.
 Camp additionally validates the declared role, source association, origin chain,
 and availability relationship.
 
+## `camp.flags` tables
+
+`camp.flags` (set tag `0x43464C47`, major 1, minor 0, preservable) records the project flags a build was made with, so a
+loader can check them without the build graph. It holds one table and is written only by `camp-service`; a module built
+without flags has an empty table.
+
+| ID | Table | Columns |
+|---|---|---|
+| `0x3001` | `flag` | `name STRING32`, `default_formula STRING32`, `configured_formula STRING32`, `active_formula STRING32`, `declaring_module STRING32`, `configuring_module STRING32`, `flags U32`, `ordinal U32` |
+
+Rows are in declaration order, and `ordinal` is the row's index. The three formulas are text in one spelling: `true`,
+`false`, an atom (a flag name), `!x`, `(a && b)`, `(a || b)` and `(a ^ b)`. `default_formula` is the declared default;
+`configured_formula` is the configured value, empty when no `configure` named the flag (and then `configuring_module` is
+empty too); `active_formula` is the formula the build resolved, which is already substituted into WIR predicates. Bit 0
+of `flags` (`CAMP_FLAGS_CONFIGURED`) is set when a configuration named the flag. `declaring_module` and
+`configuring_module` are module names, which the loader uses to report a duplicate flag by the modules involved.
+
+The interface fingerprint includes the rows, so changing a flag's value changes the fingerprint of a module that records
+it. A reader accepts an image with no `camp.flags` set.
+
 ## Representative WIRS shape
 
 WIRS represents metadata as exact physical records, so the hexadecimal bytes,
