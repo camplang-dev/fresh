@@ -4,6 +4,8 @@ namespace Wstn;
 public inline uint WIR_RUNTIME_LINK_MODULE_CAPACITY = 64;
 /// Bounds one linked module name, with no terminator, in bytes.
 public inline uint WIR_RUNTIME_LINK_MODULE_NAME_CAPACITY = 128;
+/// Bounds one module's interface fingerprint text in bytes.
+public inline uint WIR_RUNTIME_FINGERPRINT_CAPACITY = 128;
 /// Bounds one link name (an import or export name) in bytes, with the terminator.
 public inline uint WIR_RUNTIME_LINK_NAME_CAPACITY = 1024;
 /// Bounds the startup values one linked program records, which are counted from its images.
@@ -44,6 +46,11 @@ public enum WirRuntimeLinkStatus
 	/// An import and the export that serves it disagree on the shape of the function: parameter count, return type
 	/// or the primitive of a parameter.
 	IMPORT_TYPE_MISMATCH,
+	/// The name a module is requested under is not the name its image declares (the embedder read it from the image).
+	NAME_MISMATCH,
+	/// A consumer was built against another interface of the provider than the one loaded: the version the import
+	/// records is not the provider's interface fingerprint.
+	INTERFACE_MISMATCH,
 }
 
 /// Binds trusted verification to one exact WIR byte sequence.
@@ -75,6 +82,12 @@ public struct WirRuntimeModuleInput
 	/// The facts selected for this module. A fact id belongs to its image, so a module the request does not
 	/// give facts to uses the request's [WirRuntimeLinkRequest.selectedFacts].
 	const WirFactAssignment[] facts;
+	/// The module name the image declares, which the embedder reads from the image's metadata. When not empty it
+	/// must equal [name], else the link fails with `NAME_MISMATCH` before anything is initialized.
+	const char[] declaredName;
+	/// The interface fingerprint the image declares, read by the embedder the same way. Each import of this
+	/// module that records a version is compared with it (`INTERFACE_MISMATCH`); empty skips the comparison.
+	const char[] interfaceFingerprint;
 }
 
 /// Supplies all inputs and selected startup values for one linked program.
@@ -156,6 +169,8 @@ struct WirRuntimeLinkModuleInfo
 	WirImageView image;
 	fixed char[WIR_RUNTIME_LINK_MODULE_NAME_CAPACITY] name;
 	uint nameLength;
+	fixed char[WIR_RUNTIME_FINGERPRINT_CAPACITY] fingerprint;
+	uint fingerprintLength;
 	fixed uint[WIR_RUNTIME_LINK_MODULE_CAPACITY] dependencies;
 	uint dependencyCount;
 	uint sourceIndex;
@@ -514,6 +529,17 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 		if (request.modules[index].facts.length > WIR_RUNTIME_SELECTED_FACT_CAPACITY)
 			return { CAPACITY_EXCEEDED, null, index, RESOURCE_LIMIT };
 		WirRuntimeLinkStatus status = preflightRuntimeInput(&request.modules[index], &request.expectedBinding, &infos[index]);
+		if (status == NAME_MISMATCH)
+		{
+			// The request's name for the module and the name its image declares: say both.
+			WirRuntimeLinkDetail mismatch = default;
+			recordRuntimeLinkDetail(&mismatch, 0, (int)index, infos[index].name, infos[index].nameLength, "", 0);
+			appendRuntimeDifference(&mismatch, "the image declares ");
+			for (nuint character = 0; character < request.modules[index].declaredName.length
+				&& mismatch.differenceLength < mismatch.difference.length; character++)
+				mismatch.difference[mismatch.differenceLength++] = request.modules[index].declaredName[character];
+			return { status, null, index, UNRESOLVED_IMPORT, mismatch };
+		}
 		if (status != OK)
 			return { status, null, index, runtimeLinkDiagnostic(status) };
 		infos[index].sourceIndex = index;
@@ -791,6 +817,13 @@ WirRuntimeLinkStatus preflightRuntimeInput(
 	info.nameLength = (uint)input.name.length;
 	for (uint index = 0; index < info.nameLength; index++)
 		info.name[index] = input.name[index];
+	if (input.interfaceFingerprint.length > WIR_RUNTIME_FINGERPRINT_CAPACITY)
+		return INVALID_REQUEST;
+	info.fingerprintLength = (uint)input.interfaceFingerprint.length;
+	for (uint index = 0; index < info.fingerprintLength; index++)
+		info.fingerprint[index] = input.interfaceFingerprint[index];
+	if (input.declaredName.length != 0 && !runtimeCharsEqual(input.declaredName, (uint)input.declaredName.length, info.name[..], info.nameLength))
+		return NAME_MISMATCH;
 	if (input.inputKind == BUFFERED)
 	{
 		WirRuntimeBufferSource* source = new WirRuntimeBufferSource(input.bytes);
@@ -912,6 +945,12 @@ WirRuntimeLinkStatus collectRuntimeDependencies(
 			}
 		}
 		int provider = findRuntimeModule(infos, moduleCount, moduleName, moduleNameLength);
+		if (provider >= 0 && !runtimeImportInterfaceMatches(infos[importerIndex].image, bytes, offset, &infos[(uint)provider], detail))
+		{
+			// The interface text of the detail is complete: add the link name that the caller reports beside it.
+			recordRuntimeLinkDetail(detail, importIndex, provider, moduleName, moduleNameLength, entryName, entryNameLength);
+			return INTERFACE_MISMATCH;
+		}
 		if (provider < 0 || countRuntimeExports(infos[(uint)provider].image, entryName, entryNameLength) != 1)
 		{
 			recordRuntimeLinkDetail(detail, importIndex, provider, moduleName, moduleNameLength, entryName, entryNameLength);
@@ -941,6 +980,35 @@ WirRuntimeLinkStatus collectRuntimeDependencies(
 		appendRuntimeDependency(&infos[importerIndex], (uint)provider);
 	}
 	return OK;
+}
+
+// Compares the version an import records (the provider's interface fingerprint when the consumer was built) with the
+// fingerprint the embedder gave for the provider; either one missing skips the comparison. On a difference the detail
+// says which interface each side has, by the first 12 characters of the fingerprints.
+bool runtimeImportInterfaceMatches(
+	WirImageView consumer,
+	const byte[] importBytes,
+	nuint offset,
+	const WirRuntimeLinkModuleInfo* provider,
+	WirRuntimeLinkDetail* detail)
+{
+	fixed char[WIR_RUNTIME_FINGERPRINT_CAPACITY + 1] recorded = default;
+	uint recordedLength = 0;
+	if (provider.fingerprintLength == 0
+		|| !copyRuntimeImageString(consumer, (WirStringId)runtimeLinkU32(importBytes, offset + 20), recorded[..], out recordedLength)
+		|| recordedLength == 0)
+		return true;
+	if (runtimeCharsEqual(recorded[..], recordedLength, provider.fingerprint[..], provider.fingerprintLength))
+		return true;
+	detail.differenceLength = 0;
+	appendRuntimeDifference(detail, "the import was built against interface ");
+	for (uint index = 0; index < 12 && index < recordedLength; index++)
+		detail.difference[detail.differenceLength++] = recorded[index];
+	appendRuntimeDifference(detail, ", the provider has ");
+	for (uint index = 0; index < 12 && index < provider.fingerprintLength; index++)
+		if (detail.differenceLength < detail.difference.length)
+			detail.difference[detail.differenceLength++] = provider.fingerprint[index];
+	return false;
 }
 
 void appendRuntimeDifference(WirRuntimeLinkDetail* detail, const char[] text)

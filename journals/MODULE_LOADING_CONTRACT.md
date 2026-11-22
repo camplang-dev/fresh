@@ -59,10 +59,13 @@ changes.
    of a project is its build file's `--name`. A `.wir` reference has the name its
    metadata records.
 2. **The name is recorded in the image.** It is the module identity in the metadata
-   module record (`camp.module`), and the loader reads it from the image. It is never a
-   path, and `metadata emit` stops defaulting the identity to the input path (B9.4,
-   `camp-metadata`, `camp-cli`). A caller that passes a different name to the loader
-   gets an error, so a renamed file does not change what a module is.
+   module record (`camp.module`). It is never a path, and `metadata emit` stops defaulting
+   the identity to the input path (B9.4, `camp-metadata`, `camp-cli`). The embedder
+   (`camp-wir`, `camp-cli`, `camp-service`) reads it from the image and passes it to the
+   loader as `WirRuntimeModuleInput.declaredName`; the loader reads no Camp metadata,
+   because no Waystone module depends on Camp. A module requested under another name than
+   its image declares fails with `NAME_MISMATCH`, so a renamed file does not change what a
+   module is (B9.6, steering 34).
 3. **Form.** A name is 1 to 128 bytes of ASCII letters, digits, `_`, `-` and `.`, and
    starts with a letter. The standard library is `std`. Names are compared byte for
    byte.
@@ -176,11 +179,14 @@ initializer runs.
 2. **Interface fingerprint.** A consumer records, for each module it was built against,
    that module's interface fingerprint (section 8) in the version field of the import
    (`IMPORTS` offset 20 is unused for a `WIR_MODULE` import; specification 13.3 allows a
-   version). The loader compares it with the provider's own recorded fingerprint and
-   reports `INTERFACE_MISMATCH`. This catches a provider rebuilt with a changed
-   interface after the consumer was built.
+   version). The embedder reads each loaded image's own interface fingerprint from its
+   metadata (`interface_fingerprint`) and passes it as
+   `WirRuntimeModuleInput.interfaceFingerprint`; the loader compares it with the version
+   of each import of that module and reports `INTERFACE_MISMATCH`. This catches a provider
+   rebuilt with a changed interface after the consumer was built. An import that records
+   no version, or a module the embedder gave no fingerprint, is not compared.
 
-Both failures name the consumer, the provider and the link name.
+Both failures name the consumer, the provider and the link name. (`NAME_MISMATCH` names the module and the name its image declares.) Neither check runs an initializer: a failed link initializes nothing.
 
 ### 5.4 Visibility at load time
 
