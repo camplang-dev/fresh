@@ -61,8 +61,18 @@ and link names up to 1,023 bytes. The edge table is sized from the active module
 inputs and the startup values grow with the modules bound, each with a ceiling of 1,048,576
 (`WIR_RUNTIME_LINK_EDGE_CAPACITY`, `WIR_RUNTIME_STARTUP_VALUE_CAPACITY`). A request over a
 ceiling reports `CAPACITY_EXCEEDED`. These limits prevent accidental whole-program workspace
-multiplication on legacy-memory hosts; the measured counts for the standard library are
-recorded with the B9.6 stage (open item row 2).
+multiplication on legacy-memory hosts.
+
+Measured against the standard library (B9.6, 2026-11-22; a library build of the standard library and a
+small project, `strings` over its image): 487 exported link names (types, namespaces and members), the
+longest 108 bytes (`namespace:Std/member:findLastIndex#StdTArray_findLastIndex(const T[],T,delegate bool(in T, in T, sizeof(T)))`),
+against 1,023 allowed; module names of the programs and goldens are under 16 bytes, against 127;
+a program with the standard library, its own module and several referenced projects is under 12 modules,
+against 64, and a chain of 40 modules with long link names links and runs (`wirRuntimeProgramLinksAChainOfFortyModulesWithLongLinkNames`);
+the active imports of one consumer of the whole standard library cannot exceed those 487 exports, against
+the 1,048,576 edge ceiling. No limit needed raising; the numbers leave room of 5 to 100 times in each
+dimension. A request over a limit reports `CAPACITY_EXCEEDED` and, like every other link failure, loads
+nothing and runs no initializer.
 
 ## Calls between linked modules (B9.6, slice A)
 
@@ -87,7 +97,7 @@ names, and have the same shape (a global's type has the same kind, and the same 
 array, struct or union matches any of them, since each crosses the module as the address of its storage, so a caller
 that knows a type of another module only by its address links to the provider that names its layout).
 A mismatch is `IMPORT_TYPE_MISMATCH` and names the import, as for a function. `WirRuntimeLinkResult.detail` carries the import's index, the module it names (`providerName`, as the consumer's image spells it), the loaded module's input index and the link name, for every failure about one import; the Camp compiler turns them into `module APP: the import `NAME` of module PROVIDER ...` on `run` and `test`. A global import is an edge of
-the dependency graph, so a provider is initialized before its consumers and a cycle is `LINK_CYCLE`.
+the dependency graph, so a provider is initialized before its consumers and a cycle is `LINK_CYCLE`. A cycle names the first module left over as the consumer (`inputIndex`) and a module it waits for as the provider (`detail.providerName`, with no link name): `module APP needs module PROVIDER, which is part of a cycle of modules that import each other`. A shape mismatch also says what differs (`detail.difference`: the parameter count with both counts, `result` or `parameter N` with the kind and primitive of each side). A failed link loads nothing and runs no initializer.
 
 At load the consumer's context takes the provider's address for the imported global instead of allocating
 storage, so a program has one instance of the storage per loaded module: a write by either module is read by
