@@ -56,11 +56,13 @@ they execute. Loading one requested function therefore reports one indexed
 function record and zero decoded bodies; unrelated function bodies are not
 recreated in memory.
 
-The v1 link set is bounded to eight modules, 64 resolved edges, 64 selected
-facts, and 256 startup values. These limits prevent accidental whole-program
-workspace multiplication on legacy-memory hosts. Large future graphs can raise
-or page these limits after measurement rather than changing the transactional
-contract.
+The link set is bounded to 64 modules (module names up to 127 bytes), 1,024 selected facts
+and link names up to 1,023 bytes. The edge table is sized from the active module imports of the
+inputs and the startup values grow with the modules bound, each with a ceiling of 1,048,576
+(`WIR_RUNTIME_LINK_EDGE_CAPACITY`, `WIR_RUNTIME_STARTUP_VALUE_CAPACITY`). A request over a
+ceiling reports `CAPACITY_EXCEEDED`. These limits prevent accidental whole-program workspace
+multiplication on legacy-memory hosts; the measured counts for the standard library are
+recorded with the B9.6 stage (open item row 2).
 
 ## Calls between linked modules (B9.6, slice A)
 
