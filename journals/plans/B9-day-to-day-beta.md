@@ -535,6 +535,7 @@ Tests:
     rejected;
   - initialization order;
   - the eight goldens with project references, run as separate modules;
+  - 01-1-40's top-level variable row, which a `campc build` of the project reports as "A static variable of a referenced project cannot be used yet" until global imports exist (B9.5 S6, steering 28); restore it so the golden builds and runs as separate modules;
   - the library suite;
   - PC-1 to PC-4.
 
