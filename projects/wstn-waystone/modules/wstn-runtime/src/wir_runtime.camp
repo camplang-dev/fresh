@@ -269,6 +269,14 @@ public struct WirRuntimeContext
 	// The module imports of this module that a program link resolved: a call to an imported function ID runs the
 	// provider's exported function in the provider's own context (B9.6). Empty for a module run alone.
 	escaped WirRuntimeLinkEdgeRef[] linkEdges;
+	// Every module of the program this module was linked into, in input order; empty for a module run alone. A
+	// function value that is not this module's is looked up here, so a value a provider created runs the provider's
+	// function in the provider's context wherever the value has travelled (D7).
+	escaped WirRuntimeProgramModuleRef[] programModules;
+	// The first function value of this module on a host that has no callback trampolines: the value of function `id`
+	// is `functionValueBase + id`. The loader gives each module of a program a range of its own, so values of
+	// different modules differ; a module run alone has base 0.
+	uint functionValueBase;
 	// For each function ID, the position plus one of the first record of the function signature section that
 	// names it, so a call finds its signature without a scan; zero marks a function with no record. Empty when the
 	// image has no signatures or its function IDs are too sparse to index (the section is then scanned).
@@ -311,6 +319,12 @@ public struct WirRuntimeLinkEdgeRef
 	WirFunctionId importedFunction;
 	escaped WirRuntimeModule* provider;
 	WirFunctionId exportedFunction;
+}
+
+/// One module of the program a context belongs to (B9.6, design D7).
+public struct WirRuntimeProgramModuleRef
+{
+	escaped WirRuntimeModule* module;
 }
 
 /// Where the sections a context reads while it interprets sit in the image's section directory, so a call or an
@@ -639,6 +653,7 @@ internal void loadVerifiedWirRuntimeModuleWithFactsInto(
 	bool applyConditions,
 	WirRuntimeLoadResult* result,
 	const WirRuntimeGlobalImport[] importedGlobals = default,
+	uint functionValueBase = 0,
 	within allocator)
 {
 	*result = default;
@@ -672,7 +687,7 @@ internal void loadVerifiedWirRuntimeModuleWithFactsInto(
 		return;
 	}
 	initializeRuntimeModule(&result.module, storage, read.image, (escaped WirBoundModule)boundStorage[0].module, &result.diagnostics,
-		importedGlobals);
+		importedGlobals, functionValueBase);
 	if (!result.succeeded())
 	{
 		releaseWirBoundModule(&result.module.bound);
@@ -1043,7 +1058,7 @@ void finishRuntimeDebugExecution(
 	debug.frameCount = 0;
 }
 
-void initializeRuntimeModule(WirRuntimeModule* module, escaped WirRuntimeModuleStorage* storage, unscoped WirImageView image, escaped WirBoundModule bound, WirDiagnosticList* diagnostics, const WirRuntimeGlobalImport[] importedGlobals = default)
+void initializeRuntimeModule(WirRuntimeModule* module, escaped WirRuntimeModuleStorage* storage, unscoped WirImageView image, escaped WirBoundModule bound, WirDiagnosticList* diagnostics, const WirRuntimeGlobalImport[] importedGlobals = default, uint functionValueBase = 0)
 {
 	*module = default;
 	module.storage = storage;
@@ -1059,7 +1074,7 @@ void initializeRuntimeModule(WirRuntimeModule* module, escaped WirRuntimeModuleS
 	loadRuntimeDebugLineCache(module, diagnostics);
 	initializeRuntimeGenerationSlots(module, (WirRuntimeModuleId)1);
 	module.nextEventId = 1;
-	within (storage.allocator) initializeRuntimeContext(&module.context, image, &module.bound, null, importedGlobals);
+	within (storage.allocator) initializeRuntimeContext(&module.context, image, &module.bound, null, importedGlobals, functionValueBase);
 	if (module.context.jumpBuffers.items.elements == null)
 		diagnostics.add(runtimeLoadError(RUNTIME_TRAP));
 	module.loaded = !diagnostics.hasErrors();
@@ -2299,15 +2314,39 @@ long executeRuntimeFrame(
 			WirFunctionId targetFunction = (WirFunctionId)0;
 			if (!runtimeResolveFunctionValue(context, pointerValue, out targetFunction))
 			{
-				// An address that did not come from this module's functions is native code: call it through the
-				// generated stubs with the callsite's argument and result types.
-				long nativeValue = executeNativeIndirect(context, image, module, host, pointerValue, (WirCallsiteId)callsiteNumber, registers, result, functionId, pc);
-				if (result.trapped)
-					return 0;
-				registers[callResult] = nativeValue;
-				hydrateFrameFloatRegister(registerInfo, image, module, functionId, callResult, registers, floatRegisters);
-				registerInitialized[callResult] = true;
-				pc++;
+				WirRuntimeModule* owner = null;
+				WirFunctionId ownerFunction = (WirFunctionId)0;
+				if (context.programModules.length != 0
+					&& runtimeResolveProgramFunctionValue(context, pointerValue, out owner, out ownerFunction))
+				{
+					// A function another module of the program owns: it runs in that module's context, as a call of
+					// an import does (D7).
+					if (!runtimeProgramIndirectCallCompatible(image, owner.image, ownerFunction, (WirCallsiteId)callsiteNumber))
+					{
+						trapRuntime(result, image, RUNTIME_INVALID_INDIRECT_CALL, functionId, pc);
+						return 0;
+					}
+					WirRuntimeLinkEdgeRef ownerEdge = { (WirFunctionId)0, owner, ownerFunction };
+					long ownerValue = executeLinkedImport(context, image, loaded, module, host, ownerEdge, (WirCallsiteId)callsiteNumber, registers, result, functionId, pc);
+					if (result.trapped)
+						return 0;
+					registers[callResult] = ownerValue;
+					hydrateFrameFloatRegister(registerInfo, image, module, functionId, callResult, registers, floatRegisters);
+					registerInitialized[callResult] = true;
+					pc++;
+				}
+				else
+				{
+					// An address that did not come from a function of the program is native code: call it through
+					// the generated stubs with the callsite's argument and result types.
+					long nativeValue = executeNativeIndirect(context, image, module, host, pointerValue, (WirCallsiteId)callsiteNumber, registers, result, functionId, pc);
+					if (result.trapped)
+						return 0;
+					registers[callResult] = nativeValue;
+					hydrateFrameFloatRegister(registerInfo, image, module, functionId, callResult, registers, floatRegisters);
+					registerInitialized[callResult] = true;
+					pc++;
+				}
 			}
 			else
 			{
@@ -2427,6 +2466,8 @@ void resetRuntimeContext(WirRuntimeContext* context)
 	context.rodataAddresses = default;
 	context.functionAddresses = default;
 	context.linkEdges = default;
+	context.programModules = default;
+	context.functionValueBase = 0;
 	context.callbackBinding = null;
 	context.callbackFailed = false;
 	context.interpreterLock[0] = 0;
@@ -2547,8 +2588,11 @@ internal void releaseRuntimeContextTables(WirRuntimeContext* context)
 			delete context.signatureIndex;
 		if (context.linkEdges.elements != null)
 			delete context.linkEdges;
+		if (context.programModules.elements != null)
+			delete context.programModules;
 	}
 	context.linkEdges = default;
+	context.programModules = default;
 	context.registerInfo = default;
 	context.registerInfoCount = 0;
 	context.switchStarts = default;
@@ -2699,8 +2743,9 @@ bool loadRuntimeSignatureIndex(WirRuntimeContext* context, WirImageView image)
 }
 
 void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirRuntimeResult* result,
-	const WirRuntimeGlobalImport[] importedGlobals = default, within allocator)
+	const WirRuntimeGlobalImport[] importedGlobals = default, uint functionValueBase = 0, within allocator)
 {
+	context.functionValueBase = functionValueBase;
 	if (!prepareRuntimeContextTables(context, image))
 	{
 		if (result != null)
@@ -3478,8 +3523,12 @@ long consumeRuntimeFfiResult(
 	return returned.integer;
 }
 
+// Makes function values the function IDs (plus the module's base) even where the host can generate callback
+// trampolines, so a test can run the path of a host that cannot (an x64-only feature today).
+internal bool wirRuntimeUseFunctionIdValues;
+
 // The address that stands for [function] as a value: a trampoline native code can call, created on first use, or
-// the function's ID where the host cannot generate trampolines.
+// the function's ID plus the module's base where the host cannot generate trampolines.
 long runtimeFunctionValue(WirRuntimeContext* context, WirFunctionId function)
 {
 	uint id = function.raw();
@@ -3487,23 +3536,27 @@ long runtimeFunctionValue(WirRuntimeContext* context, WirFunctionId function)
 		return (long)id;
 	if (context.functionAddresses[id] != 0)
 		return context.functionAddresses[id];
-	fn* entry = (fn*)wirRuntimeCallbackEntry;
-	nuint address = createTargetCallbackTrampoline((nuint)(void*)context, (ulong)id, (unsafe void*)entry);
-	long value = address != 0 ? (long)address : (long)id;
+	nuint address = 0;
+	if (!wirRuntimeUseFunctionIdValues)
+	{
+		fn* entry = (fn*)wirRuntimeCallbackEntry;
+		address = createTargetCallbackTrampoline((nuint)(void*)context, (ulong)id, (unsafe void*)entry);
+	}
+	long value = address != 0 ? (long)address : (long)context.functionValueBase + (long)id;
 	context.functionAddresses[id] = value;
 	return value;
 }
 
-// Finds the function of this context that the function value [value] names: its trampoline, or its ID where the host
-// has no trampolines. Any other value is native code.
+// Finds the function of this context that the function value [value] names: its trampoline, or its ID within the
+// module's range where the host has no trampolines. Any other value is another module's function or native code.
 bool runtimeResolveFunctionValue(WirRuntimeContext* context, long value, out WirFunctionId function)
 {
 	function = (WirFunctionId)0;
 	if (value <= 0)
 		return false;
-	if ((ulong)value < context.functionAddresses.length)
+	if ((ulong)value > context.functionValueBase && (ulong)value - context.functionValueBase < context.functionAddresses.length)
 	{
-		function = (WirFunctionId)(uint)value;
+		function = (WirFunctionId)(uint)((ulong)value - context.functionValueBase);
 		return true;
 	}
 	nuint token = 0;
@@ -3514,6 +3567,69 @@ bool runtimeResolveFunctionValue(WirRuntimeContext* context, long value, out Wir
 		return false;
 	function = (WirFunctionId)(uint)id;
 	return true;
+}
+
+// Finds the module of the program, other than [context]'s own, that owns the function value [value], and its
+// function: a value in the module's range of IDs, or a trampoline that module's context created.
+bool runtimeResolveProgramFunctionValue(WirRuntimeContext* context, long value, out WirRuntimeModule* owner, out WirFunctionId function)
+{
+	owner = null;
+	function = (WirFunctionId)0;
+	if (value <= 0)
+		return false;
+	for (uint index = 0; index < context.programModules.length; index++)
+	{
+		WirRuntimeModule* candidate = context.programModules[index].module;
+		if (candidate == null || &candidate.context == context)
+			continue;
+		WirRuntimeContext* other = &candidate.context;
+		if ((ulong)value > other.functionValueBase && (ulong)value - other.functionValueBase < other.functionAddresses.length)
+		{
+			owner = candidate;
+			function = (WirFunctionId)(uint)((ulong)value - other.functionValueBase);
+			return true;
+		}
+	}
+	nuint token = 0;
+	ulong id = 0;
+	if (!findTargetCallbackTrampoline((nuint)value, out token, out id))
+		return false;
+	for (uint index = 0; index < context.programModules.length; index++)
+	{
+		WirRuntimeModule* candidate = context.programModules[index].module;
+		if (candidate == null || token != (nuint)(void*)&candidate.context)
+			continue;
+		if (id == 0 || id >= candidate.context.functionAddresses.length)
+			return false;
+		owner = candidate;
+		function = (WirFunctionId)(uint)id;
+		return true;
+	}
+	return false;
+}
+
+// Reports whether an indirect call from [consumer] at [callsite] may enter [target] of the module [provider]: the same
+// number of arguments and the same shape of result. Type IDs are per image, so the shapes are compared by what they are.
+bool runtimeProgramIndirectCallCompatible(WirImageView consumer, WirImageView provider, WirFunctionId target, WirCallsiteId callsite)
+{
+	byte firstArgumentRegister = 0;
+	byte callsiteArgumentCount = 0;
+	if (!findRuntimeCallsite(consumer, callsite, out firstArgumentRegister, out callsiteArgumentCount))
+		return false;
+	WirTypeId callsiteReturnType = (WirTypeId)0;
+	if (!findRuntimeCallsiteReturnType(consumer, callsite, out callsiteReturnType))
+		return false;
+	fixed WirTypeId[16] parameterTypes = default;
+	byte targetParameterCount = 0;
+	uint flags = 0;
+	WirTypeId targetReturnType = (WirTypeId)0;
+	if (!findRuntimeFunctionSignature(provider, target, out targetParameterCount, out flags, out targetReturnType, parameterTypes[..]))
+		return false;
+	if ((flags & WIR_IMPORT_FLAG_VARIADIC) == 0 && callsiteArgumentCount != targetParameterCount)
+		return false;
+	if ((flags & WIR_IMPORT_FLAG_VARIADIC) != 0 && callsiteArgumentCount < targetParameterCount)
+		return false;
+	return runtimeTypeShapesEqual(consumer, callsiteReturnType, provider, targetReturnType);
 }
 
 // The entry of every callback trampoline: runs the function the trampoline stands for with the arguments native code

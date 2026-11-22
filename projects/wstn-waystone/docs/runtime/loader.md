@@ -120,6 +120,22 @@ caller selects the facts of every module by name and passes them as
 `WirRuntimeModuleInput.facts`. A module with no facts of its own is bound with the request's
 `selectedFacts`. The link retains the request's list for inspection only.
 
+## Function values across modules (B9.6, Q-47)
+
+A function value means the same function in every module of a program, wherever it came from: a result, an
+argument, an initialized global, or an address stored in memory. Where the host generates callback trampolines
+(x64 today) a value is a trampoline that records the context that created it, unique in the process. Elsewhere it is
+the function's ID plus a base the loader assigns to the module: the bases are the prefix sums of each module's
+largest function ID plus one, in input order, with the first module at 0, so the ranges never overlap.
+
+An indirect call (`CALL_I`) resolves the value in its own module first, then in the other modules of the program (the
+range of IDs, or the trampoline's context), then as native code. A function of another module runs in that module's
+context as a nested run, as the call of an import does, and the call is checked against the callsite: the same
+argument count and the same shape of result (type IDs differ per image, so shapes are compared by what they are). A
+value that no module owns is native code. The portable image is unchanged: a `.wir` never holds a function value
+base. `wirRuntimeUseFunctionIdValues` (internal) forces the ID form on a host that has trampolines, so tests run
+both forms.
+
 ## Planned changes (B9.3)
 
 The loader will be extended, not replaced, by B9.6; the contract is
