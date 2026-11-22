@@ -41,6 +41,9 @@ public enum WirRuntimeLinkStatus
 	LINK_CYCLE,
 	CAPACITY_EXCEEDED,
 	ALLOCATION_FAILED,
+	/// An import and the export that serves it disagree on the shape of the function: parameter count, return type
+	/// or the primitive of a parameter.
+	IMPORT_TYPE_MISMATCH,
 }
 
 /// Binds trusted verification to one exact WIR byte sequence.
@@ -109,12 +112,29 @@ public struct WirRuntimeLinkEdge
 }
 
 /// Contains a transactional runtime link result.
+/// Names the import a failed link stopped at, so a caller can say which consumer, provider and link name disagree.
+public struct WirRuntimeLinkDetail
+{
+	/// The import record of the consumer (the result's [inputIndex]) the failure is about.
+	uint importIndex;
+	/// The input index of the module the import names, or `uint.MAX` when no loaded module has that name.
+	uint providerIndex;
+	/// The length of [linkName].
+	uint linkNameLength;
+	/// The link name of the import, as written in the consumer's image.
+	fixed char[WIR_RUNTIME_LINK_NAME_CAPACITY] linkName;
+	/// Whether the fields above describe a failure; they do for a missing, duplicate or mismatched import.
+	bool present;
+}
+
 public struct WirRuntimeLinkResult
 {
 	WirRuntimeLinkStatus status;
 	escaped WirRuntimeProgram* program;
 	uint inputIndex;
 	WirDiagnosticCode diagnostic;
+	/// The import a failed link stopped at, when [status] is about one.
+	WirRuntimeLinkDetail detail;
 
 	/// Reports whether [program] was created and initialized.
 	public bool succeeded() => this.status == OK && this.program != null;
@@ -496,10 +516,11 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 		WirRuntimeLinkStatus status = validateRuntimeExports(infos[linkIndex].image);
 		if (status != OK)
 			return { status, null, linkIndex, runtimeLinkDiagnostic(status) };
+		WirRuntimeLinkDetail detail = default;
 		status = collectRuntimeDependencies(infos, (uint)request.modules.length,
-			linkIndex, runtimeInputFacts(request, linkIndex));
+			linkIndex, runtimeInputFacts(request, linkIndex), &detail);
 		if (status != OK)
-			return { status, null, linkIndex, runtimeLinkDiagnostic(status) };
+			return { status, null, linkIndex, runtimeLinkDiagnostic(status), detail };
 	}
 
 	fixed uint[WIR_RUNTIME_LINK_MODULE_CAPACITY] order = default;
@@ -719,7 +740,8 @@ WirRuntimeLinkStatus collectRuntimeDependencies(
 	WirRuntimeLinkModuleInfo[] infos,
 	uint moduleCount,
 	uint importerIndex,
-	const WirFactAssignment[] selectedFacts)
+	const WirFactAssignment[] selectedFacts,
+	WirRuntimeLinkDetail* detail)
 {
 	WirSectionView imports;
 	if (!infos[importerIndex].image.findSection(IMPORTS, out imports))
@@ -762,14 +784,156 @@ WirRuntimeLinkStatus collectRuntimeDependencies(
 				&& copyRuntimeImageString(infos[importerIndex].image, (WirStringId)runtimeLinkU32(bytes, priorOffset + 28), priorEntry, out priorEntryLength)
 				&& runtimeCharsEqual(moduleName, moduleNameLength, priorModule, priorModuleLength)
 				&& runtimeCharsEqual(entryName, entryNameLength, priorEntry, priorEntryLength))
+			{
+				recordRuntimeLinkDetail(detail, importIndex, findRuntimeModule(infos, moduleCount, moduleName, moduleNameLength), entryName, entryNameLength);
 				return DUPLICATE_IMPORT;
+			}
 		}
 		int provider = findRuntimeModule(infos, moduleCount, moduleName, moduleNameLength);
 		if (provider < 0 || countRuntimeExports(infos[(uint)provider].image, entryName, entryNameLength) != 1)
+		{
+			recordRuntimeLinkDetail(detail, importIndex, provider, entryName, entryNameLength);
 			return MISSING_IMPORT;
+		}
+		if (!runtimeImportShapeMatches(infos[importerIndex].image, (WirFunctionId)runtimeLinkU32(bytes, offset + 12),
+			infos[(uint)provider].image, findRuntimeExportFunction(infos[(uint)provider].image, entryName, entryNameLength)))
+		{
+			recordRuntimeLinkDetail(detail, importIndex, provider, entryName, entryNameLength);
+			return IMPORT_TYPE_MISMATCH;
+		}
 		appendRuntimeDependency(&infos[importerIndex], (uint)provider);
 	}
 	return OK;
+}
+
+// Records which import of the consumer a failed link stopped at.
+void recordRuntimeLinkDetail(
+	WirRuntimeLinkDetail* detail,
+	uint importIndex,
+	int provider,
+	const char[] linkName,
+	uint linkNameLength)
+{
+	detail.present = true;
+	detail.importIndex = importIndex;
+	detail.providerIndex = provider < 0 ? uint.MAX : (uint)provider;
+	detail.linkNameLength = linkNameLength;
+	for (uint index = 0; index < linkNameLength && index < detail.linkName.length; index++)
+		detail.linkName[index] = linkName[index];
+}
+
+// Reports whether the function [imported] of [consumer] has the shape of the function [exported] of [provider]: the
+// same number of parameters, the same return type and, when both images record them, the same parameter types. Types
+// are compared by what they are rather than by id, as every image numbers its own.
+bool runtimeImportShapeMatches(
+	WirImageView consumer,
+	WirFunctionId imported,
+	WirImageView provider,
+	WirFunctionId exported)
+{
+	WirSectionView consumerFunctions;
+	WirSectionView providerFunctions;
+	if (!consumer.findSection(FUNCTIONS, out consumerFunctions) || !provider.findSection(FUNCTIONS, out providerFunctions))
+		return true;
+	nuint consumerOffset;
+	nuint providerOffset;
+	if (!runtimeFindFunctionRecord(consumerFunctions, imported, out consumerOffset)
+		|| !runtimeFindFunctionRecord(providerFunctions, exported, out providerOffset))
+		return true;
+	const byte[] consumerBytes = consumerFunctions.payload();
+	const byte[] providerBytes = providerFunctions.payload();
+	if (consumerBytes[consumerOffset + 21] != providerBytes[providerOffset + 21])
+		return false;
+	if (!runtimeTypeShapesEqual(consumer, (WirTypeId)runtimeLinkU32(consumerBytes, consumerOffset + 8),
+		provider, (WirTypeId)runtimeLinkU32(providerBytes, providerOffset + 8)))
+		return false;
+	WirSectionView consumerSignatures;
+	WirSectionView providerSignatures;
+	if (!consumer.findSection(FUNCTION_SIGNATURES, out consumerSignatures)
+		|| !provider.findSection(FUNCTION_SIGNATURES, out providerSignatures))
+		return true;
+	nuint consumerSignature;
+	nuint providerSignature;
+	if (!runtimeFindSignatureRecord(consumerSignatures, imported, out consumerSignature)
+		|| !runtimeFindSignatureRecord(providerSignatures, exported, out providerSignature))
+		return true;
+	const byte[] consumerRecords = consumerSignatures.payload();
+	const byte[] providerRecords = providerSignatures.payload();
+	byte parameterCount = consumerRecords[consumerSignature + 8];
+	if (parameterCount != providerRecords[providerSignature + 8] || parameterCount > 16)
+		return false;
+	for (byte parameter = 0; parameter < parameterCount; parameter++)
+		if (!runtimeTypeShapesEqual(consumer,
+			(WirTypeId)runtimeLinkU32(consumerRecords, consumerSignature + 16 + ((nuint)parameter * 4)),
+			provider,
+			(WirTypeId)runtimeLinkU32(providerRecords, providerSignature + 16 + ((nuint)parameter * 4))))
+			return false;
+	return true;
+}
+
+bool runtimeFindFunctionRecord(WirSectionView functions, WirFunctionId function, out nuint offset)
+{
+	offset = 0;
+	const byte[] bytes = functions.payload();
+	for (uint index = 0; index < functions.entryCount(); index++)
+	{
+		nuint candidate = index * WIR_FUNCTION_RECORD_SIZE;
+		if (runtimeLinkU32(bytes, candidate) == function.raw())
+		{
+			offset = candidate;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool runtimeFindSignatureRecord(WirSectionView signatures, WirFunctionId function, out nuint offset)
+{
+	offset = 0;
+	const byte[] bytes = signatures.payload();
+	for (uint index = 0; index < signatures.entryCount(); index++)
+	{
+		nuint candidate = index * WIR_FUNCTION_SIGNATURE_RECORD_SIZE;
+		if (runtimeLinkU32(bytes, candidate) == function.raw())
+		{
+			offset = candidate;
+			return true;
+		}
+	}
+	return false;
+}
+
+// Two types of two images have one shape when they are of one kind and, for a primitive, of one primitive. A
+// pointer matches any pointer and an aggregate any aggregate: the call crosses the module as scalars and addresses.
+bool runtimeTypeShapesEqual(WirImageView left, WirTypeId leftType, WirImageView right, WirTypeId rightType)
+{
+	WirSectionView leftTypes;
+	WirSectionView rightTypes;
+	if (!left.findSection(TYPES, out leftTypes) || !right.findSection(TYPES, out rightTypes))
+		return true;
+	const byte[] leftBytes = leftTypes.payload();
+	const byte[] rightBytes = rightTypes.payload();
+	nuint leftOffset = 0;
+	nuint rightOffset = 0;
+	bool leftFound = false;
+	bool rightFound = false;
+	for (uint index = 0; index < leftTypes.entryCount() && !leftFound; index++)
+	{
+		leftOffset = index * WIR_TYPE_RECORD_SIZE;
+		leftFound = runtimeLinkU32(leftBytes, leftOffset) == leftType.raw();
+	}
+	for (uint index = 0; index < rightTypes.entryCount() && !rightFound; index++)
+	{
+		rightOffset = index * WIR_TYPE_RECORD_SIZE;
+		rightFound = runtimeLinkU32(rightBytes, rightOffset) == rightType.raw();
+	}
+	if (!leftFound || !rightFound)
+		return true;
+	WirTypeKind leftKind = (WirTypeKind)leftBytes[leftOffset + 4];
+	WirTypeKind rightKind = (WirTypeKind)rightBytes[rightOffset + 4];
+	if (leftKind != rightKind)
+		return false;
+	return leftKind != WirTypeKind.PRIMITIVE || leftBytes[leftOffset + 5] == rightBytes[rightOffset + 5];
 }
 
 WirPredicateEvaluationStatus evaluateRuntimeImportCondition(
@@ -981,5 +1145,7 @@ WirDiagnosticCode runtimeLinkDiagnostic(WirRuntimeLinkStatus status)
 		return TARGET_BINDING_FAILURE;
 	if (status == CAPACITY_EXCEEDED)
 		return RESOURCE_LIMIT;
+	if (status == IMPORT_TYPE_MISMATCH)
+		return TYPE_MISMATCH;
 	return UNRESOLVED_IMPORT;
 }

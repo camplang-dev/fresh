@@ -83,20 +83,20 @@ Waystone first, each slice tested with the hand-made module fixtures in
 `wstn_runtime_loader_tests.camp` before Camp uses it; one commit per slice, each green on the
 tests it touches.
 
-| Slice | What | Module | Cost (hours) |
-|---|---|---|---|
-| A | D1 and D2 for functions: edge table, nested call, program execution, hand-made diamond and chain | `wstn-runtime` | 8 |
-| B | D4: module name in the image, shape check, interface fingerprint check, errors naming consumer and provider | `wstn-runtime`, `wstn-core`, `camp-wir` | 7 |
-| C | D5: limits from inputs, measured and documented | `wstn-runtime`, docs | 5 |
-| D | D3: global imports and exports through format, emitter, verifier, binder, runtime, and `camp-wir` | all of `wstn-*` that read imports, `camp-wir`, `camp-lowering` | 14 |
-| E | D6: `run` and `test` through the program; `-r` and `--project-reference` both; implicit `std` as `.wir` | `camp-wir`, `camp-service`, `camp-cli` | 14 |
-| F | goldens as separate modules, 01-1-40's variable row, mixed graphs, library suite, PC-1 to PC-4, documents | tests, READMEs | 8 |
+| Slice | What | Module |
+|---|---|---|
+| A | D1 and D2 for functions: edge table, nested call, program execution, hand-made diamond and chain | `wstn-runtime` |
+| B | D4: module name in the image, shape check, interface fingerprint check, errors naming consumer and provider | `wstn-runtime`, `wstn-core`, `camp-wir` |
+| C | D5: limits from inputs, measured and documented | `wstn-runtime`, docs |
+| D | D3: global imports and exports through format, emitter, verifier, binder, runtime, and `camp-wir` | all of `wstn-*` that read imports, `camp-wir`, `camp-lowering` |
+| E | D6: `run` and `test` through the program; `-r` and `--project-reference` both; implicit `std` as `.wir` | `camp-wir`, `camp-service`, `camp-cli` |
+| F | goldens as separate modules, 01-1-40's variable row, mixed graphs, library suite, PC-1 to PC-4, documents | tests, READMEs |
 
-About 56 hours, against the plan's weights 6, 8, 5, 9 for this row. The plan sizes B9.6 as a
-medium stage; the cause of the difference is global imports (D) and moving both command paths
-(E), neither of which the plan priced from a design. Recommendation: continue on this path;
-every slice is reversible (new code beside the single-module path, which stays until E
-switches `run` and `test`), and nothing here changes an owner decision.
+The owner declined hour estimates (2026-11-21), so the slices carry none. Owner decision 5 (nothing is merged:
+the program and each reference stay separate modules at build and at run) rules out a merged-image design, so
+this path, nested calls in the provider's context, stands (Q-44, steering 33). Every slice is reversible (new
+code beside the single-module path, which stays until E switches `run` and `test`), and nothing here changes an
+owner decision.
 
 ## 4. Risks and what is not designed
 
