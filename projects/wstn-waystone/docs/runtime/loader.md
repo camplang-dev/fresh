@@ -86,7 +86,7 @@ The loader resolves an import of either kind in preflight: the export must exist
 names, and have the same shape (a global's type has the same kind, and the same primitive when it is one; a pointer,
 array, struct or union matches any of them, since each crosses the module as the address of its storage, so a caller
 that knows a type of another module only by its address links to the provider that names its layout).
-A mismatch is `IMPORT_TYPE_MISMATCH` and names the import, as for a function. A global import is an edge of
+A mismatch is `IMPORT_TYPE_MISMATCH` and names the import, as for a function. `WirRuntimeLinkResult.detail` carries the import's index, the module it names (`providerName`, as the consumer's image spells it), the loaded module's input index and the link name, for every failure about one import; the Camp compiler turns them into `module APP: the import `NAME` of module PROVIDER ...` on `run` and `test`. A global import is an edge of
 the dependency graph, so a provider is initialized before its consumers and a cycle is `LINK_CYCLE`.
 
 At load the consumer's context takes the provider's address for the imported global instead of allocating
