@@ -116,6 +116,13 @@ references.
    additionally marks the declaration in the metadata as part of the native API and ABI,
    which B10N reads. A declaration with neither keyword, or `internal`, is never
    exported (owner decision 7).
+   **One exception (B9.5).** A method that implements an interface slot of an exported type (a `public` or
+   `export` struct or class that lists the interface, the method written with its `: Interface` marker) is
+   exported whatever its own visibility, so that a consumer can build the vtable of that type from imports
+   (rule 5). The projection prints it with its own visibility and the metadata records the slot it implements
+   (relationship `IMPLEMENTED_SLOT`). It is visible to the linker and never to name lookup: a consumer that
+   calls it by name gets the same "does not resolve" error as for any other member with no `public` or `export`
+   keyword (golden 01-1-39).
 2. **The link name is the canonical declaration identity text,** not its 64-bit
    hash. It is the text `CampDeclarationKey` is derived from: the chain of declaration
    kinds and names from the namespace to the member, the overload selector (the
