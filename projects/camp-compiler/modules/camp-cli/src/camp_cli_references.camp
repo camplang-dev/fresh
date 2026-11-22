@@ -52,6 +52,9 @@ internal escaped class CampCliReferences
 	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES] names;
 	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES] projections;
 	uint count;
+	/// The content hashes of the `-r` files, one line each, in the order read.
+	fixed char[CAMP_CLI_MAX_COMPILED_REFERENCES * 65] wirHashText;
+	uint wirHashLength;
 
 	CampCliReferences(within this.allocator)
 	{
@@ -91,6 +94,20 @@ internal escaped class CampCliReferences
 		this.count++;
 		return true;
 	}
+
+	/// Records the content hash of one `-r` file; false when the table is full.
+	internal bool appendWirHash(const char[] hash)
+	{
+		if (this.wirHashLength + hash.length + 1 > this.wirHashText.length)
+			return false;
+		for (nuint index = 0; index < hash.length; index++)
+			this.wirHashText[this.wirHashLength++] = hash[index];
+		this.wirHashText[this.wirHashLength++] = '\n';
+		return true;
+	}
+
+	/// The content hashes of the `-r` files read so far.
+	internal const char[] wirHashes() => this.wirHashText[..this.wirHashLength];
 
 	/// Lists the kept modules for a compilation.
 	internal CompilationCompiledModule[] list() => this.entries[..this.count];
@@ -154,6 +171,17 @@ internal bool campCliReadReference(
 		return false;
 	}
 	CompilerMetadataArtifact* artifact = opened finally delete;
+	return campCliKeepReferenceInterface(artifact, writers, buildPath, name, references);
+}
+
+/// Projects the interface of the opened module [artifact] as Camp text and keeps it in [references].
+internal bool campCliKeepReferenceInterface(
+	CompilerMetadataArtifact* artifact,
+	CampCliWriters writers,
+	const char[] buildPath,
+	const char[] name,
+	CampCliReferences* references)
+{
 	CompilerMetadataSourceOptions projection = { false, true, 0, 0, true };
 	uint required = 0;
 	CompilerMetadataSourceResult measured = artifact.copyCampSource(default, out required, projection);
@@ -177,6 +205,132 @@ internal bool campCliReadReference(
 	for (uint index = 0; index < required; index++)
 		text[index] = (char)bytes[index];
 	return references.append(buildPath, name, text[..required]);
+}
+
+/// Reports whether [path] is absolute: it starts with a separator or a drive letter and a colon.
+internal bool campCliIsAbsolutePath(const char[] path)
+{
+	if (path.length != 0 && campCliPathSeparator(path[0]))
+		return true;
+	return path.length >= 2 && path[1] == ':';
+}
+
+/// Writes `campc: error: -r PATH <problem>`, with the fix the user can apply.
+internal void writeCampCliWirReferenceError(CampCliWriters writers, const char[] path, const char[] problem)
+{
+	writers.error.write("campc: error: -r ");
+	writers.error.write(path);
+	writers.error.write(" ");
+	writers.error.write(problem);
+	writers.error.newLine();
+}
+
+/// Reads the compiled `.wir` that the build references with `-r` and keeps its interface for the compilation.
+/// @remarks A `.wir` reference is never rebuilt (module loading contract, section 9): a file that is missing,
+/// unreadable, corrupt, of another format or without a module name is an error that names the file and the fix.
+/// Its SHA-256 content hash joins [references]'s hash text, which the build fingerprint covers.
+internal bool campCliReadWirReference(
+	CampCliWriters writers,
+	const char[] path,
+	CampCliReferences* references)
+{
+	CampCliBinaryReadResult read = readCampCliBinaryFile(path);
+	byte[] bytes = read.bytes finally delete;
+	if (bytes.elements == null)
+	{
+		writeCampCliWirReferenceError(writers, path,
+			"cannot be read: build the project that produces it first, or correct the path");
+		return false;
+	}
+	CompilerMetadataOpenResult opened = CompilerService.openMetadata(bytes);
+	if (!opened.succeeded())
+	{
+		writeCampCliWirReferenceError(writers, path,
+			"is not a readable .wir (corrupt, or written by another version of campc): rebuild it with this campc");
+		return false;
+	}
+	CompilerMetadataArtifact* artifact = opened.getArtifact() finally delete;
+	fixed char[256] nameBuffer = default;
+	nuint nameLength = 0;
+	if (artifact.copyModuleName(nameBuffer[..], out nameLength) != OK)
+	{
+		writeCampCliWirReferenceError(writers, path,
+			"records no module name: rebuild it from a project with `--name`");
+		return false;
+	}
+	const char[] name = nameBuffer[..nameLength];
+	for (uint index = 0; index < references.count; index++)
+		if (campCliTextEquals(references.names[index], name))
+		{
+			writeCampCliWirReferenceError(writers, path, "names a module that another reference already provides");
+			return false;
+		}
+	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] hash = default;
+	if (artifact.copyContentHashText(hash[..]) != OK || !references.appendWirHash(hash[..]))
+	{
+		writeCampCliWirReferenceError(writers, path, "has no content hash: rebuild it with this campc");
+		return false;
+	}
+	return campCliKeepReferenceInterface(artifact, writers, path, name, references);
+}
+
+/// Reads every `.wir` the build references with `-r`: those of the command line (the root only) and the
+/// `--reference` directives of the root's build file, which name files relative to it.
+internal bool campCliReadWirReferences(
+	CampCliOptions* options,
+	CampCliWriters writers,
+	BuildGraph* graph,
+	CampCliBuildUniverse* universe,
+	CampCliReferences* references,
+	bool bind)
+{
+	if (!bind)
+	{
+		// `run` and `test` load the referenced modules at run time (B9.6); until then they cannot execute a `.wir`.
+		bool referenced = options.wirReferenceCount != 0;
+		for (uint moduleIndex = 0; moduleIndex < graph.getModuleCount(); moduleIndex++)
+			if (graph.getModule(moduleIndex).buildPath.compareTo(universe.getRootBuildPath()) == 0)
+				for (uint directiveIndex = 0; directiveIndex < graph.getDirectiveCount(moduleIndex); directiveIndex++)
+					if (graph.getDirective(moduleIndex, directiveIndex).kind == BuildDirectiveKind.WIR_REFERENCE)
+						referenced = true;
+		if (referenced)
+			writers.error.write("campc: error: run and test cannot use -r (--reference) yet: a compiled .wir is bound by `campc build`, and executing a program that references one arrives in stage B9.6");
+		if (referenced)
+			writers.error.newLine();
+		return !referenced;
+	}
+	if (!options.referencedBuild)
+		for (uint index = 0; index < options.wirReferenceCount; index++)
+			if (!campCliReadWirReference(writers, options.wirReferences[index].path, references))
+				return false;
+	string directory = campCliParentPath(options.input) finally delete;
+	if (directory == null)
+		return false;
+	for (uint moduleIndex = 0; moduleIndex < graph.getModuleCount(); moduleIndex++)
+	{
+		if (graph.getModule(moduleIndex).buildPath.compareTo(universe.getRootBuildPath()) != 0)
+			continue;
+		for (uint directiveIndex = 0; directiveIndex < graph.getDirectiveCount(moduleIndex); directiveIndex++)
+		{
+			BuildDirectiveDescriptor directive = graph.getDirective(moduleIndex, directiveIndex);
+			if (directive.kind != BuildDirectiveKind.WIR_REFERENCE)
+				continue;
+			if (directive.hasCondition())
+			{
+				writeCampCliWirReferenceError(writers, directive.value,
+					"has a condition: a conditional --reference is not supported yet; remove the condition");
+				return false;
+			}
+			string resolved = campCliIsAbsolutePath(directive.value)
+				? copyCampCliText(directive.value) : campCliJoinPath(directory, directive.value);
+			bool read = resolved != null && campCliReadWirReference(writers, resolved, references);
+			delete resolved;
+			if (!read)
+				return false;
+		}
+		break;
+	}
+	return true;
 }
 
 /// Builds every project that the build of [graph] references into its own `.wir` beside the output, except

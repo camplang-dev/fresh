@@ -290,6 +290,9 @@ decision 5). It is the SHA-256 of, in a fixed order:
 4. its references: for each `--project-reference`, that project's build fingerprint; for
    each `-r`, the SHA-256 content hash the `.wir` records in its header; for the
    implicit `std` reference, the same of whichever form was used (`.wir` or sources);
+   (*B9.5 spelling:* the hashes of every `-r` of the build, the command line's and the root's `--reference`
+   directives, are one field of every project's fingerprint, in the order read. A changed `.wir` therefore
+   rebuilds a referenced project that does not use it: conservative, never stale.)
 5. the compiler identity: the beta version, the commit hash it was built from, and the
    WIR and metadata format versions;
 6. the build mode (normal or test).
