@@ -52,3 +52,13 @@ lowering never re-reads the syntax.
 Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`, and
 `camp-target`. The module never owns a target catalog and takes no resolved target; callers supply the catalog
 only for sweeps over every target (layout checks, spec proofs, conversion rules).
+
+## Switch labels
+
+A `case` label must be a constant (`SEMANTIC_NONCONSTANT_SWITCH_LABEL`) whose type converts to the selector's. Two labels of one
+switch whose values fold to the same number at build are `SEMANTIC_DUPLICATE_SWITCH_LABEL`, reported at the later label's value
+(`validateSemanticSwitch`). A value that a target settles (a constant over a target fact) does not fold, so it is never compared.
+Lowering gives each label a position in the switch body and dispatches to the first label that matches, so of two labels that
+become equal only on a target, the first one wins and the later one is ignored, with no diagnostic. This differs on purpose from the
+bootstrap, which rejects such labels as well (dev BUG-611, semantics 14), and it is the behavior AOT compilation will have when beta
+gets it (owner ruling of 2026-11-22, Q-42; ticket 91ea).
