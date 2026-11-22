@@ -100,7 +100,7 @@ internal SyntaxNodeDescriptor lifetimeStrip(SemanticBodyBindState* state, Syntax
 }
 
 /// Converts a lifetime written on a declaration into a fact over the running body.
-SemanticLifetimeFact lifetimeFactFromAnnotation(
+internal SemanticLifetimeFact lifetimeFactFromAnnotation(
 	SemanticBodyBindState* state,
 	SemanticLifetimeAnnotation annotation)
 {
@@ -255,7 +255,9 @@ SemanticLifetimeFact lifetimeName(SemanticBodyBindState* state, SyntaxNodeDescri
 	// escaped storage.
 	if (bound.category == SemanticValueCategory.CALLABLE
 		|| bound.category == SemanticValueCategory.LVALUE && lifetimeTracked(state, bound.type))
-		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED,
+			bound.category == SemanticValueCategory.CALLABLE || lifetimeEscapedTarget(state, node)
+				? (uint)SemanticLifetimeOrigin.OUTSIDE_INPUTS : 0);
 	return none;
 }
 
@@ -331,7 +333,40 @@ SemanticLifetimeFact lifetimeConditional(
 		return first;
 	if (second.stackAllocated())
 		return second;
+	// The value is tied to the arm that gives it a lifetime, and to both arms when both are scoped: the
+	// result can be either one. An escaped arm does not shorten it, but keeps what it is not made of.
+	if (first.kind == SemanticLifetimeKind.SCOPED && second.kind == SemanticLifetimeKind.SCOPED)
+	{
+		for (uint anchor = 0; anchor < second.anchorCount; anchor++)
+			first.addAnchor(second.anchors[anchor]);
+		first.origin |= second.origin;
+		return first;
+	}
+	if (first.kind == SemanticLifetimeKind.SCOPED && second.kind == SemanticLifetimeKind.ESCAPED)
+	{
+		first.origin |= second.origin & (uint)SemanticLifetimeOrigin.OUTSIDE_INPUTS;
+		return first;
+	}
+	if (first.kind == SemanticLifetimeKind.ESCAPED && second.kind == SemanticLifetimeKind.SCOPED)
+	{
+		second.origin |= first.origin & (uint)SemanticLifetimeOrigin.OUTSIDE_INPUTS;
+		return second;
+	}
+	if (first.kind == SemanticLifetimeKind.ESCAPED && second.kind == SemanticLifetimeKind.ESCAPED)
+		first.origin |= second.origin & (uint)SemanticLifetimeOrigin.OUTSIDE_INPUTS;
 	return first.present() ? first : second;
+}
+
+/// Reports whether the local at [index] is a parameter passed by value, the callee's own copy.
+bool lifetimeByValueParameter(SemanticBodyBindState* state, uint index)
+{
+	SemanticLocalRecord* local = state.locals.at(index);
+	if (local.scopeEnd != uint.MAX || local.parameterOrdinal == 0 || local.inParameter || local.lambdaParameter
+		|| bodyTextEquals(local.name(), "this"))
+		return false;
+	SemanticParameterDescriptor parameter = state.signatures.getParameter(state.signature.id, local.parameterOrdinal - 1);
+	return parameter.getKind() == SemanticParameterKind.VALUE
+		&& ((uint)parameter.getFlags() & ((uint)SemanticParameterFlags.OUT | (uint)SemanticParameterFlags.THROWN)) == 0;
 }
 
 /// Combines what an initializer list gives the pointer-bearing fields of the aggregate [expected].
@@ -387,7 +422,7 @@ SemanticLifetimeFact lifetimeConstruction(
 	uint depth)
 {
 	if (lifetimeOwnToken(state, node, SyntaxWord.NEW))
-		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED, (uint)SemanticLifetimeOrigin.OUTSIDE_INPUTS);
 	if (lifetimeOwnToken(state, node, SyntaxWord.STACKALLOC))
 		return semanticLifetimeMake(SemanticLifetimeKind.SCOPED,
 			(uint)SemanticLifetimeOrigin.STACKALLOC);
@@ -423,7 +458,7 @@ SemanticLifetimeFact lifetimeUnary(
 	// `(new)` and `(stackalloc)` place a prepared result in allocated or stack storage.
 	SyntaxNodeDescriptor prefix = bodyDirectNode(state.tree, node, SyntaxNodeKind.UNARY_PREFIX, 0);
 	if ((uint)prefix.id != 0 && lifetimeOwnToken(state, prefix, SyntaxWord.NEW))
-		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED, (uint)SemanticLifetimeOrigin.OUTSIDE_INPUTS);
 	if ((uint)prefix.id != 0 && lifetimeOwnToken(state, prefix, SyntaxWord.STACKALLOC))
 		return semanticLifetimeMake(SemanticLifetimeKind.SCOPED, (uint)SemanticLifetimeOrigin.STACKALLOC);
 	if (expressionHasUnaryPrefix(state.tree, node, SyntaxOperator.BITWISE_AND))
@@ -432,7 +467,19 @@ SemanticLifetimeFact lifetimeUnary(
 		if (found < state.locals.count && state.locals.at((uint)found).inParameter)
 			return semanticLifetimeMake(SemanticLifetimeKind.SCOPED,
 				(uint)SemanticLifetimeOrigin.IN_ADDRESS, semanticLifetimeLocalAnchor((uint)found));
+		// The address of a global or a static field does not come from the inputs of the call.
+		if (found >= state.locals.count && operand.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION
+			&& lifetimeEscapedTarget(state, operand))
+			return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED, (uint)SemanticLifetimeOrigin.OUTSIDE_INPUTS);
 		SemanticLifetimeFact operandFact = lifetimeEvaluate(state, operand, (SemanticTypeId)0, depth + 1);
+		// The address of a by-value parameter is the callee's own copy, whatever its value holds.
+		if (found < state.locals.count && lifetimeByValueParameter(state, (uint)found))
+		{
+			if (!operandFact.present())
+				operandFact = semanticLifetimeMake(SemanticLifetimeKind.SCOPED, 0, semanticLifetimeLocalAnchor((uint)found));
+			operandFact.origin |= (uint)SemanticLifetimeOrigin.PARAMETER_ADDRESS;
+			return operandFact;
+		}
 		if (operandFact.present())
 			return operandFact;
 		if (found < state.locals.count)
@@ -486,7 +533,7 @@ SemanticLifetimeFact lifetimeNormalizeSubstituted(SemanticLifetimeFact fact, boo
 }
 
 /// Combines the facts of several scoped inputs: nothing useful stays unscoped, all-escaped inputs
-/// stay escaped, and several inputs agree only when they share one local anchor.
+/// stay escaped, and otherwise the result keeps the anchors of every input.
 SemanticLifetimeFact lifetimeCombineInputs(SemanticLifetimeFact[] facts, uint count)
 {
 	fixed SemanticLifetimeFact[SEMANTIC_LIFETIME_CALL_CAPACITY] useful = default;
@@ -501,26 +548,40 @@ SemanticLifetimeFact lifetimeCombineInputs(SemanticLifetimeFact[] facts, uint co
 	}
 	if (usefulCount == 0)
 		return semanticLifetimeMake(SemanticLifetimeKind.UNSCOPED);
+	// A value that does not come from the inputs of the call stays marked, whichever input it joins.
+	uint outside = 0;
 	bool allEscaped = true;
 	for (uint index = 0; index < usefulCount; index++)
+	{
+		outside |= useful[index].origin & (uint)SemanticLifetimeOrigin.OUTSIDE_INPUTS;
 		if (useful[index].kind != SemanticLifetimeKind.ESCAPED)
 			allEscaped = false;
+	}
 	if (allEscaped)
-		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED, outside);
 	if (usefulCount == 1)
-		return lifetimeNormalizeSubstituted(useful[0], false);
-	uint shared = 0;
-	uint sharedCount = 0;
+	{
+		SemanticLifetimeFact single = lifetimeNormalizeSubstituted(useful[0], false);
+		single.origin |= outside;
+		return single;
+	}
+	// The result is tied to every input and is checked against each one: different anchors are kept side by
+	// side, never merged into a fact that proves nothing. Escaped inputs do not shorten the result.
+	SemanticLifetimeFact joined = default;
+	joined.kind = SemanticLifetimeKind.SCOPED;
+	joined.origin = outside;
+	bool tied = false;
 	for (uint index = 0; index < usefulCount; index++)
 	{
-		if (useful[index].kind != SemanticLifetimeKind.SCOPED || useful[index].anchorCount != 1)
+		if (useful[index].kind != SemanticLifetimeKind.SCOPED
+			&& (useful[index].kind != SemanticLifetimeKind.UNSCOPED || useful[index].anchorCount == 0))
 			continue;
-		if (sharedCount == 0 || useful[index].anchors[0] != shared)
-			sharedCount++;
-		shared = useful[index].anchors[0];
+		tied = true;
+		for (uint anchor = 0; anchor < useful[index].anchorCount; anchor++)
+			joined.addAnchor(useful[index].anchors[anchor]);
 	}
-	if (sharedCount == 1)
-		return semanticLifetimeMake(SemanticLifetimeKind.SCOPED, 0, shared);
+	if (tied)
+		return joined;
 	return semanticLifetimeMake(SemanticLifetimeKind.UNKNOWN);
 }
 
@@ -873,7 +934,8 @@ internal SemanticLifetimeFact lifetimeEvaluate(
 	// derived from its arguments or receiver does not apply to it.
 	if ((fact.kind == SemanticLifetimeKind.SCOPED || fact.kind == SemanticLifetimeKind.UNSCOPED)
 		&& lifetimeEscapedPointer(state, lifetimeDescribe(state, node).type))
-		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED,
+			fact.origin & ((uint)SemanticLifetimeOrigin.OUTSIDE_INPUTS | (uint)SemanticLifetimeOrigin.PARAMETER_ADDRESS));
 	return fact;
 }
 
@@ -892,7 +954,7 @@ SemanticLifetimeFact lifetimeEvaluateValue(
 		if (bodyExpressionIsNullLiteral(state.tree, node))
 			return semanticLifetimeMake(SemanticLifetimeKind.NULL_VALUE);
 		if (lifetimeTracked(state, lifetimeDescribe(state, node).type))
-			return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+			return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED, (uint)SemanticLifetimeOrigin.OUTSIDE_INPUTS);
 		return none;
 	}
 	if (kind == SyntaxNodeKind.DEFAULT_EXPRESSION)
@@ -941,7 +1003,7 @@ SemanticLifetimeFact lifetimeEvaluateValue(
 		// An interpolation written `new` or `stackalloc` places its text in that storage; a plain one
 		// builds it in stack storage of the current activation.
 		if (lifetimeOwnToken(state, node, SyntaxWord.NEW))
-			return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+			return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED, (uint)SemanticLifetimeOrigin.OUTSIDE_INPUTS);
 		if (lifetimeOwnToken(state, node, SyntaxWord.STACKALLOC)
 			|| lifetimeTracked(state, lifetimeDescribe(state, node).type))
 			return semanticLifetimeMake(SemanticLifetimeKind.SCOPED, (uint)SemanticLifetimeOrigin.STACKALLOC);
