@@ -66,7 +66,11 @@ that produced its `PackageWirArtifact`. The artifact is verified portable WIR;
 `copyWir()` is all-or-nothing and its identity records graph, semantic,
 configuration, and entry identities, and a constant in place of a target's fingerprint (a portable image names no target). The B7.9 entry contract
 supports `int main()` and `int main(int)`, with caller-provided scalar arguments
-in declaration order. Unsupported operations return structured source
+in declaration order. The entry is the root module's one `main` of that shape, wherever it is written: a `main`
+in a namespace is as much an entry as one in the global namespace (ticket 1a85). When several are written, a `main`
+of the global namespace wins; otherwise a namespaced one declared `@symbol("main")` wins; several of the same rank
+report `ENTRY_AMBIGUOUS` at the last of them, in every build. (Beta has no explicit library mode: a root that declares
+no `main` is a library, and `run` then reports `ENTRY_NOT_FOUND`.) Unsupported operations return structured source
 diagnostics and publish neither an artifact nor a session.
 
 `CompilationOptions.testMode` (and `ProjectCompilationRequest.testMode`) compiles the root module with
