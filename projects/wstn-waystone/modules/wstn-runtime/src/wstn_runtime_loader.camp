@@ -69,6 +69,9 @@ public struct WirRuntimeModuleInput
 	const WirRuntimeVerificationProof* proof;
 	WirRuntimeBindingIdentity bindingIdentity;
 	uint requestedFunction;
+	/// The facts selected for this module. A fact id belongs to its image, so a module the request does not
+	/// give facts to uses the request's [WirRuntimeLinkRequest.selectedFacts].
+	const WirFactAssignment[] facts;
 }
 
 /// Supplies all inputs and selected startup values for one linked program.
@@ -396,6 +399,57 @@ public bool createWirRuntimeVerificationProof(
 	return true;
 }
 
+/// Returns how many target facts a module's conditions read, which is the number of fact names its image
+/// carries (zero for an image without conditions or one that cannot be read).
+/// @remarks Fact IDs belong to the image: the fact with ID n is the n-th name. A caller selects facts by name
+/// for each module and passes them as [WirRuntimeModuleInput.facts].
+public uint wirImageFactCount(const byte[] bytes)
+{
+	WirReadResult read = readWirImage(bytes);
+	if (!read.succeeded())
+		return 0;
+	WirSectionView section;
+	if (!read.image.findSection(MATERIALIZATION, out section))
+		return 0;
+	return section.entryCount();
+}
+
+/// Copies the name of the fact with ID [index] + 1 of the image into [destination].
+/// - index: The zero-based position of the fact name.
+/// - length: Receives the name's length; the copy is made only when [destination] is large enough.
+public bool copyWirImageFactName(const byte[] bytes, uint index, char[] destination, out uint length)
+{
+	length = 0;
+	WirReadResult read = readWirImage(bytes);
+	if (!read.succeeded())
+		return false;
+	WirSectionView section;
+	if (!read.image.findSection(MATERIALIZATION, out section) || index >= section.entryCount())
+		return false;
+	const byte[] payload = section.payload();
+	nuint offset = 0;
+	for (uint position = 0; position <= index; position++)
+	{
+		if (offset + 4 > payload.length)
+			return false;
+		uint nameLength = runtimeLinkU32(payload, offset);
+		offset += 4;
+		if (nameLength > payload.length - offset)
+			return false;
+		if (position == index)
+		{
+			length = nameLength;
+			if (destination.length < nameLength)
+				return false;
+			for (uint character = 0; character < nameLength; character++)
+				destination[character] = (char)payload[offset + character];
+			return true;
+		}
+		offset += nameLength;
+	}
+	return false;
+}
+
 /// Verifies, links, and initializes a set of runtime modules transactionally.
 /// @remarks No module globals are allocated or initialized until every input,
 /// proof, compatibility identity, import, export, and binding passes preflight.
@@ -426,6 +480,8 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 	fixed WirRuntimeLinkModuleInfo[WIR_RUNTIME_LINK_MODULE_CAPACITY] infos = default;
 	for (uint index = 0; index < request.modules.length; index++)
 	{
+		if (request.modules[index].facts.length > WIR_RUNTIME_SELECTED_FACT_CAPACITY)
+			return { CAPACITY_EXCEEDED, null, index, RESOURCE_LIMIT };
 		WirRuntimeLinkStatus status = preflightRuntimeInput(&request.modules[index], &request.expectedBinding, &infos[index]);
 		if (status != OK)
 			return { status, null, index, runtimeLinkDiagnostic(status) };
@@ -441,7 +497,7 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 		if (status != OK)
 			return { status, null, linkIndex, runtimeLinkDiagnostic(status) };
 		status = collectRuntimeDependencies(infos, (uint)request.modules.length,
-			linkIndex, request.selectedFacts);
+			linkIndex, runtimeInputFacts(request, linkIndex));
 		if (status != OK)
 			return { status, null, linkIndex, runtimeLinkDiagnostic(status) };
 	}
@@ -456,7 +512,7 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 		binding[0] = default;
 		WirBinder binder = default;
 		binder.bindInto(infos[bindIndex].image, request.target,
-			{ true, default, request.selectedFacts, true }, &binding[0]);
+			{ true, default, runtimeInputFacts(request, bindIndex), true }, &binding[0]);
 		if (!binding[0].succeeded())
 		{
 			WirDiagnosticCode diagnostic = binding[0].diagnostics.firstErrorCode();
@@ -478,7 +534,7 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 		WirLoadedModuleCreateResult loaded = runtime.loadVerified(
 			request.modules[inputIndex].bytes,
 			request.target,
-			request.selectedFacts,
+			runtimeInputFacts(request, inputIndex),
 			true);
 		if (!loaded.succeeded())
 		{
@@ -488,8 +544,7 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 		}
 		program.attach(loaded.module, &infos[inputIndex], request.modules[inputIndex].requestedFunction);
 	}
-	if (!recordRuntimeProgramLinks(program, infos, (uint)request.modules.length, order,
-		request.selectedFacts))
+	if (!recordRuntimeProgramLinks(program, infos, (uint)request.modules.length, order, request))
 	{
 		delete program;
 		return { CAPACITY_EXCEEDED, null, 0, RESOURCE_LIMIT };
@@ -502,11 +557,19 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 	return { OK, program, 0, OK };
 }
 
+// The facts one input is bound and loaded with: its own, else the request's.
+const WirFactAssignment[] runtimeInputFacts(unscoped const WirRuntimeLinkRequest* request, uint inputIndex)
+{
+	if (request.modules[inputIndex].facts.length != 0)
+		return request.modules[inputIndex].facts;
+	return request.selectedFacts;
+}
+
 // Counts the active module imports of the inputs, which sizes the program's edge table.
 uint countRuntimeActiveModuleImports(
 	WirRuntimeLinkModuleInfo[] infos,
 	uint moduleCount,
-	const WirFactAssignment[] selectedFacts)
+	unscoped const WirRuntimeLinkRequest* request)
 {
 	uint count = 0;
 	for (uint importer = 0; importer < moduleCount; importer++)
@@ -519,7 +582,7 @@ uint countRuntimeActiveModuleImports(
 		{
 			nuint offset = importIndex * WIR_IMPORT_RECORD_SIZE;
 			if ((WirImportSource)bytes[offset + 5] == WIR_MODULE
-				&& evaluateRuntimeImportCondition(infos[importer].image, bytes, offset, selectedFacts)
+				&& evaluateRuntimeImportCondition(infos[importer].image, bytes, offset, runtimeInputFacts(request, importer))
 					!= WirPredicateEvaluationStatus.FALSE)
 				count++;
 		}
@@ -532,12 +595,12 @@ bool recordRuntimeProgramLinks(
 	WirRuntimeLinkModuleInfo[] infos,
 	uint moduleCount,
 	const uint[] order,
-	const WirFactAssignment[] selectedFacts)
+	unscoped const WirRuntimeLinkRequest* request)
 {
 	fixed uint[WIR_RUNTIME_LINK_MODULE_CAPACITY] initializationIndexes = default;
 	for (uint position = 0; position < moduleCount; position++)
 		initializationIndexes[order[position]] = position;
-	if (!program.reserveLinks(countRuntimeActiveModuleImports(infos, moduleCount, selectedFacts)))
+	if (!program.reserveLinks(countRuntimeActiveModuleImports(infos, moduleCount, request)))
 		return false;
 	for (uint importer = 0; importer < moduleCount; importer++)
 	{
@@ -551,7 +614,7 @@ bool recordRuntimeProgramLinks(
 			if ((WirImportSource)bytes[offset + 5] != WIR_MODULE)
 				continue;
 			if (evaluateRuntimeImportCondition(infos[importer].image, bytes, offset,
-				selectedFacts) == WirPredicateEvaluationStatus.FALSE)
+				runtimeInputFacts(request, importer)) == WirPredicateEvaluationStatus.FALSE)
 				continue;
 			fixed char[WIR_RUNTIME_LINK_MODULE_NAME_CAPACITY] moduleName = default;
 			fixed char[WIR_RUNTIME_LINK_NAME_CAPACITY] entryName = default;

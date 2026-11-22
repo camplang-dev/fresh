@@ -51,6 +51,9 @@ internal escaped class CampCliReferences
 	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES] paths;
 	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES] names;
 	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES] projections;
+	/// The `.wir` image of every kept module, one after another; [imageStarts] holds where each one begins.
+	escaped byte[] imageBytes;
+	fixed uint[CAMP_CLI_MAX_COMPILED_REFERENCES + 1] imageStarts;
 	uint count;
 	/// The content hashes of the `-r` files, one line each, in the order read.
 	fixed char[CAMP_CLI_MAX_COMPILED_REFERENCES * 65] wirHashText;
@@ -70,6 +73,29 @@ internal escaped class CampCliReferences
 				delete this.names[index];
 				delete this.projections[index];
 			}
+		within (this.ownerAllocator)
+			if (this.imageBytes.elements != null)
+				delete this.imageBytes;
+	}
+
+	/// Keeps a copy of the `.wir` image of the module most recently appended.
+	internal bool keepImage(const byte[] image)
+	{
+		if (this.count == 0)
+			return false;
+		uint start = this.imageStarts[this.count - 1];
+		byte[] grown = within (this.ownerAllocator) new byte[start + image.length];
+		if (grown.elements == null)
+			return false;
+		for (uint index = 0; index < start; index++)
+			grown[index] = this.imageBytes[index];
+		for (nuint index = 0; index < image.length; index++)
+			grown[start + index] = image[index];
+		if (this.imageBytes.elements != null)
+			within (this.ownerAllocator) delete this.imageBytes;
+		this.imageBytes = grown;
+		this.imageStarts[this.count] = (uint)(start + image.length);
+		return true;
 	}
 
 	/// Keeps a copy of the interface text [projection] of the module [name], whose build file is [buildPath].
@@ -109,8 +135,13 @@ internal escaped class CampCliReferences
 	/// The content hashes of the `-r` files read so far.
 	internal const char[] wirHashes() => this.wirHashText[..this.wirHashLength];
 
-	/// Lists the kept modules for a compilation.
-	internal CompilationCompiledModule[] list() => this.entries[..this.count];
+	/// Lists the kept modules for a compilation, each with its image.
+	internal CompilationCompiledModule[] list()
+	{
+		for (uint index = 0; index < this.count; index++)
+			this.entries[index].image = this.imageBytes[this.imageStarts[index]..this.imageStarts[index + 1]];
+		return this.entries[..this.count];
+	}
 }
 
 /// Names the file a referenced project's `.wir` is written to: [name] with `.wir` in [directory].
@@ -171,7 +202,12 @@ internal bool campCliReadReference(
 		return false;
 	}
 	CompilerMetadataArtifact* artifact = opened finally delete;
-	return campCliKeepReferenceInterface(artifact, writers, buildPath, name, references);
+	if (!campCliKeepReferenceInterface(artifact, writers, buildPath, name, references))
+		return false;
+	// The image is kept beside the interface, so a `run` or `test` can load the module (B9.6).
+	CampCliBinaryReadResult read = readCampCliBinaryFile(path);
+	byte[] imageBytes = read.bytes finally delete;
+	return imageBytes.elements != null && references.keepImage(imageBytes);
 }
 
 /// Projects the interface of the opened module [artifact] as Camp text and keeps it in [references].
@@ -271,7 +307,7 @@ internal bool campCliReadWirReference(
 		writeCampCliWirReferenceError(writers, path, "has no content hash: rebuild it with this campc");
 		return false;
 	}
-	return campCliKeepReferenceInterface(artifact, writers, path, name, references);
+	return campCliKeepReferenceInterface(artifact, writers, path, name, references) && references.keepImage(bytes);
 }
 
 /// Reads every `.wir` the build references with `-r`: those of the command line (the root only) and the
@@ -281,24 +317,8 @@ internal bool campCliReadWirReferences(
 	CampCliWriters writers,
 	BuildGraph* graph,
 	CampCliBuildUniverse* universe,
-	CampCliReferences* references,
-	bool bind)
+	CampCliReferences* references)
 {
-	if (!bind)
-	{
-		// `run` and `test` load the referenced modules at run time (B9.6); until then they cannot execute a `.wir`.
-		bool referenced = options.wirReferenceCount != 0;
-		for (uint moduleIndex = 0; moduleIndex < graph.getModuleCount(); moduleIndex++)
-			if (graph.getModule(moduleIndex).buildPath.compareTo(universe.getRootBuildPath()) == 0)
-				for (uint directiveIndex = 0; directiveIndex < graph.getDirectiveCount(moduleIndex); directiveIndex++)
-					if (graph.getDirective(moduleIndex, directiveIndex).kind == BuildDirectiveKind.WIR_REFERENCE)
-						referenced = true;
-		if (referenced)
-			writers.error.write("campc: error: run and test cannot use -r (--reference) yet: a compiled .wir is bound by `campc build`, and executing a program that references one arrives in stage B9.6");
-		if (referenced)
-			writers.error.newLine();
-		return !referenced;
-	}
 	if (!options.referencedBuild)
 		for (uint index = 0; index < options.wirReferenceCount; index++)
 			if (!campCliReadWirReference(writers, options.wirReferences[index].path, references))
@@ -349,9 +369,31 @@ internal CampCliResult campCliBuildReferences(
 	CampCliReferences* references,
 	CancellationToken* cancellation)
 {
-	string directory = campCliParentPath(options.outputPath) finally delete;
+	// A `run` or `test` keeps the projects it builds in `bin/references` beside the root's build file.
+	const char[] anchor = options.referenceRoot.length != 0 ? options.referenceRoot : options.input;
+	string anchorDirectory = default finally delete;
+	string directory = default finally delete;
+	if (options.quietReferences)
+	{
+		anchorDirectory = campCliParentPath(anchor);
+		directory = anchorDirectory == null ? null : campCliJoinPath(anchorDirectory, "bin/references");
+	}
+	else
+		directory = campCliParentPath(options.outputPath);
 	if (directory == null)
 		return { 1, FAILED };
+	if (options.quietReferences)
+	{
+		IoError directoryError = default;
+		FileSystem.createDirectory(directory, true, catch directoryError);
+		if (directoryError != default)
+		{
+			writers.error.write("campc: error: cannot create ");
+			writers.error.write(directory);
+			writers.error.newLine();
+			return { 1, FAILED };
+		}
+	}
 	for (uint moduleIndex = 0; moduleIndex < graph.getModuleCount(); moduleIndex++)
 	{
 		BuildModuleDescriptor module = graph.getModule(moduleIndex);
@@ -389,6 +431,7 @@ internal CampCliResult campCliBuildReferences(
 			project.input = physical;
 			project.outputPath = artifactPath;
 			project.referencedBuild = true;
+			project.referenceRoot = anchor;
 			project.session = session;
 			CampCliResult built = runCampCliCompilationCommand(service, workspace, &project, writers, cancellation);
 			if (built.exitCode != 0)

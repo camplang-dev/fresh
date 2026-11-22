@@ -74,6 +74,14 @@ caller's instruction budget, cancellation and deadline (`lendRuntimeExecutionCon
 run stops at one limit across modules. `WirRuntimeProgram.createExecution(index)` enters any
 module of the program. Debugging and replacement stay single-module.
 
+### Facts of each module
+
+A fact ID belongs to its image: the fact with ID `n` is the `n`-th name of the image's
+`MATERIALIZATION` section. `wirImageFactCount` and `copyWirImageFactName` read those names, so a
+caller selects the facts of every module by name and passes them as
+`WirRuntimeModuleInput.facts`. A module with no facts of its own is bound with the request's
+`selectedFacts`. The link retains the request's list for inspection only.
+
 ## Planned changes (B9.3)
 
 The loader will be extended, not replaced, by B9.6; the contract is

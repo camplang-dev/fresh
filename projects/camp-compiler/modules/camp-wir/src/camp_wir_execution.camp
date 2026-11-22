@@ -218,6 +218,7 @@ public escaped class CampWirExecutionSession
 	CampWirFunctionId entryFunction;
 	Wstn::WirRuntimeInstance* runtime;
 	Wstn::WirLoadedModule* loaded;
+	Wstn::WirRuntimeProgram* program;
 	Wstn::WirExecution* execution;
 	escaped ResolvedTarget* ownedTarget;
 	escaped Wstn::TargetContext* targetContext;
@@ -235,8 +236,10 @@ public escaped class CampWirExecutionSession
 		escaped Wstn::TargetNativeImportSession* nativeImports,
 		escaped CampWirLogSinkAdapter* logSinkAdapter,
 		ulong logInputLimit,
+		escaped Wstn::WirRuntimeProgram* program,
 		within this.allocator)
 	{
+		this.program = program;
 		this.ownerAllocator = this.allocator;
 		this.entryFunction = entryFunction;
 		this.runtime = runtime;
@@ -256,6 +259,7 @@ public escaped class CampWirExecutionSession
 			delete this.execution;
 			delete this.nativeImports;
 			delete this.loaded;
+			delete this.program;
 			delete this.runtime;
 			delete this.ownedTarget;
 			delete this.logSinkAdapter;
@@ -492,12 +496,166 @@ public escaped CampWirExecutionCreateResult createCampWirExecution(
 		module.getEntryFunction(), runtime, loaded, executionResult.execution,
 		ownedTarget,
 		(escaped Wstn::TargetContext*)borrowResolvedTargetWaystoneContext(target), nativeImports,
-		logSinkAdapter, logOptions.logInputLimit);
+		logSinkAdapter, logOptions.logInputLimit, null);
 	if (session == null)
 	{
 		delete executionResult.execution;
 		delete (escaped Wstn::TargetNativeImportSession*)nativeImports;
 		delete loaded;
+		delete runtime;
+		delete logSinkAdapter;
+		return { RESOURCE_LIMIT, null,
+			campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default) };
+	}
+	return { OK, session, default };
+}
+
+/// Names one compiled `.wir` a program loads beside its root module (a referenced project or the library).
+/// @remarks [name] is the module name its importers use; [bytes] is the verified image, borrowed for the
+/// call that creates the program.
+public struct CampWirProgramReference
+{
+	const char[] name;
+	const byte[] bytes;
+}
+
+// The name a program gives its root module; no reference can have it.
+const char[] campWirProgramRootName() => "(root)";
+
+// Selects the facts of one image by name, in the image's own numbering.
+bool collectCampWirImageFacts(
+	const byte[] bytes,
+	ResolvedTarget* target,
+	Wstn::WirFactAssignment[] facts)
+{
+	for (uint index = 0; index < facts.length; index++)
+	{
+		fixed char[512] name = default;
+		uint length = 0;
+		if (!Wstn::copyWirImageFactName(bytes, index, name[..], out length))
+			return false;
+		facts[index] = { (Wstn::WirFactId)(index + 1), target.isFactEnabled(name[..length]) };
+	}
+	return true;
+}
+
+/// Materializes the root module and creates one persistent execution session of a program: the root's
+/// image linked with the `.wir` of each reference, every module keeping one instance of its storage.
+/// @remarks A call to a function a reference exports runs in that reference's own context (B9.6). The
+/// session's entry is the root's.
+public escaped CampWirExecutionCreateResult createCampWirProgramExecution(
+	CampWirModule* module,
+	const CampWirProgramReference[] references,
+	ResolvedTarget* target,
+	CancellationToken* cancellation = null,
+	CampWirNativeImportProvider[] imports = default,
+	escaped ResolvedTarget* ownedTarget = null,
+	ExecutionOptions logOptions = default,
+	within allocator)
+{
+	if (cancellation != null && cancellation.getCancelled())
+		return { CANCELLED, null,
+			campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default) };
+	CampWirMaterializationResult materialized = materializeCampWir(module, target);
+	if (!materialized.succeeded())
+		return { FAILED, null, materialized.getDiagnostic() };
+	Wstn::WirRuntimeInstanceCreateResult runtimeResult = Wstn::WirRuntimeInstance.begin();
+	if (!runtimeResult.succeeded())
+		return { RESOURCE_LIMIT, null,
+			campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default) };
+	Wstn::WirRuntimeInstance* runtime = runtimeResult.runtime;
+	uint moduleCount = (uint)references.length + 1;
+	if (moduleCount > Wstn::WIR_RUNTIME_LINK_MODULE_CAPACITY)
+	{
+		delete runtime;
+		return { RESOURCE_LIMIT, null,
+			campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default) };
+	}
+	fixed Wstn::WirRuntimeModuleInput[Wstn::WIR_RUNTIME_LINK_MODULE_CAPACITY] inputs = default;
+	// One array holds every module's facts, each module's slice in its image's numbering.
+	uint factTotal = module.getConditionFactCount();
+	for (uint index = 0; index < references.length; index++)
+		factTotal += Wstn::wirImageFactCount(references[index].bytes);
+	Wstn::WirFactAssignment[] factStorage = new Wstn::WirFactAssignment[factTotal];
+	uint rootFactCount = 0;
+	bool prepared = collectCampWirSelectedFacts(module, target, factStorage, out rootFactCount);
+	Wstn::WirRuntimeBindingIdentity identity = default;
+	if (prepared)
+		inputs[0] = { campWirProgramRootName(), module.getImage(), MAPPED, null, identity,
+			(uint)module.getEntryFunction(), factStorage[..rootFactCount] };
+	uint factStart = rootFactCount;
+	for (uint index = 0; index < references.length && prepared; index++)
+	{
+		uint factCount = Wstn::wirImageFactCount(references[index].bytes);
+		prepared = collectCampWirImageFacts(references[index].bytes, target,
+			factStorage[factStart..factStart + factCount]);
+		inputs[index + 1] = { references[index].name, references[index].bytes, MAPPED, null, identity, 0,
+			factStorage[factStart..factStart + factCount] };
+		factStart += factCount;
+	}
+	Wstn::WirRuntimeLinkRequest request = { inputs[..moduleCount], identity, default, Wstn::makeWirHostTarget() };
+	Wstn::WirRuntimeLinkResult linked = default;
+	if (prepared)
+		linked = Wstn::linkWirRuntimeModules(runtime, &request);
+	delete factStorage;
+	if (!linked.succeeded())
+	{
+		delete runtime;
+		return { FAILED, null,
+			campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default) };
+	}
+	Wstn::WirRuntimeProgram* program = linked.program;
+	uint rootIndex = moduleCount;
+	for (uint position = 0; position < program.initializationCount(); position++)
+	{
+		fixed char[Wstn::WIR_RUNTIME_LINK_MODULE_NAME_CAPACITY] name = default;
+		uint length = 0;
+		if (program.copyInitializationModuleName(position, name[..], out length)
+			&& campWirTextEquals(name[..length], campWirProgramRootName()))
+			rootIndex = position;
+	}
+	Wstn::WirExecutionCreateResult executionResult = program.createExecution(rootIndex);
+	if (!executionResult.succeeded())
+	{
+		delete program;
+		delete runtime;
+		return { RESOURCE_LIMIT, null,
+			campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default) };
+	}
+	Wstn::TargetNativeImportSession* nativeImports = null;
+	if (imports.length != 0)
+	{
+		fixed Wstn::TargetNativeImportProvider[32] providers = default;
+		if (imports.length > providers.length)
+		{
+			delete executionResult.execution;
+			delete program;
+			delete runtime;
+			return { RESOURCE_LIMIT, null, campWirDiagnostic(EXECUTION_FAILED, (LoweringInstructionId)0, default, default) };
+		}
+		for (uint index = 0; index < imports.length; index++)
+			providers[index] = { imports[index].name, imports[index].path };
+		Wstn::TargetOperationStatus providerStatus = default;
+		nativeImports = Wstn::TargetNativeImportSession.begin(providers[..imports.length], out providerStatus);
+		if (nativeImports == null)
+		{
+			delete executionResult.execution;
+			delete program;
+			delete runtime;
+			return { FAILED, null, campWirTargetImportDiagnostic(providerStatus) };
+		}
+	}
+	CampWirLogSinkAdapter* logSinkAdapter = campWirMakeLogSinkAdapter(logOptions);
+	CampWirExecutionSession* session = new CampWirExecutionSession(
+		module.getEntryFunction(), runtime, null, executionResult.execution,
+		ownedTarget,
+		(escaped Wstn::TargetContext*)borrowResolvedTargetWaystoneContext(target), nativeImports,
+		logSinkAdapter, logOptions.logInputLimit, program);
+	if (session == null)
+	{
+		delete executionResult.execution;
+		delete (escaped Wstn::TargetNativeImportSession*)nativeImports;
+		delete program;
 		delete runtime;
 		delete logSinkAdapter;
 		return { RESOURCE_LIMIT, null,
