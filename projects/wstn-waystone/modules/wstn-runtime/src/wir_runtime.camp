@@ -232,7 +232,7 @@ public struct WirRuntimeContext
 	uint instructionCheckInterval;
 	ulong executedInstructions;
 	nuint cancellationAddress;
-	WirRuntimeDeadlineProbe deadlineProbe;
+	escaped WirRuntimeDeadlineProbe deadlineProbe;
 	WirFunctionId activeFunction;
 	uint activePc;
 	uint activeFrameDepth;
@@ -259,6 +259,9 @@ public struct WirRuntimeContext
 	// Whether each function, by function ID, is bound to a native import, so a call to any other function
 	// does not search the import table.
 	escaped bool[] importFlags;
+	// The module imports of this module that a program link resolved: a call to an imported function ID runs the
+	// provider's exported function in the provider's own context (B9.6). Empty for a module run alone.
+	escaped WirRuntimeLinkEdgeRef[] linkEdges;
 	// For each function ID, the position plus one of the first record of the function signature section that
 	// names it, so a call finds its signature without a scan; zero marks a function with no record. Empty when the
 	// image has no signatures or its function IDs are too sparse to index (the section is then scanned).
@@ -284,6 +287,15 @@ public struct WirRuntimeContext
 	// The first trap a native thread ended with; the primary thread ends its run with it.
 	bool foreignTrapped;
 	WirRuntimeResult foreignResult;
+}
+
+/// One resolved module import of a loaded module: the function the module calls, and the function of the provider
+/// module that answers it.
+internal struct WirRuntimeLinkEdgeRef
+{
+	WirFunctionId importedFunction;
+	escaped WirRuntimeModule* provider;
+	WirFunctionId exportedFunction;
 }
 
 /// Where the sections a context reads while it interprets sit in the image's section directory, so a call or an
@@ -2197,7 +2209,18 @@ long executeRuntimeFrame(
 			}
 			long value = 0;
 			WirBoundImport import;
-			if (mayBeRuntimeImport(tableOwner, module, targetFunction) && findBoundImportRef(module, targetFunction, out import))
+			WirRuntimeLinkEdgeRef linkedEdge;
+			if (tableOwner.linkEdges.length != 0 && findRuntimeLinkEdge(tableOwner, targetFunction, out linkedEdge))
+			{
+				value = executeLinkedImport(context, image, loaded, module, host, linkedEdge, (WirCallsiteId)callsiteNumber, registers, result, functionId, pc);
+				if (result.trapped)
+					return 0;
+				registers[callResult] = value;
+				hydrateFrameFloatRegister(registerInfo, image, module, functionId, callResult, registers, floatRegisters);
+				registerInitialized[callResult] = true;
+				pc++;
+			}
+			else if (mayBeRuntimeImport(tableOwner, module, targetFunction) && findBoundImportRef(module, targetFunction, out import))
 			{
 				value = executeNativeImport(context, image, loaded, module, host, import, (WirCallsiteId)callsiteNumber, registers, callResult, result, functionId, pc);
 				if (result.longjmpActive)
@@ -2278,7 +2301,18 @@ long executeRuntimeFrame(
 				}
 				long value = 0;
 				WirBoundImport import;
-				if (mayBeRuntimeImport(tableOwner, module, targetFunction) && findBoundImportRef(module, targetFunction, out import))
+				WirRuntimeLinkEdgeRef linkedEdge;
+				if (tableOwner.linkEdges.length != 0 && findRuntimeLinkEdge(tableOwner, targetFunction, out linkedEdge))
+				{
+					value = executeLinkedImport(context, image, loaded, module, host, linkedEdge, (WirCallsiteId)callsiteNumber, registers, result, functionId, pc);
+					if (result.trapped)
+						return 0;
+					registers[callResult] = value;
+					hydrateFrameFloatRegister(registerInfo, image, module, functionId, callResult, registers, floatRegisters);
+					registerInitialized[callResult] = true;
+					pc++;
+				}
+				else if (mayBeRuntimeImport(tableOwner, module, targetFunction) && findBoundImportRef(module, targetFunction, out import))
 				{
 					value = executeNativeImport(context, image, loaded, module, host, import, (WirCallsiteId)callsiteNumber, registers, callResult, result, functionId, pc);
 					if (result.longjmpActive)
@@ -2375,6 +2409,7 @@ void resetRuntimeContext(WirRuntimeContext* context)
 	context.globalAddresses = default;
 	context.rodataAddresses = default;
 	context.functionAddresses = default;
+	context.linkEdges = default;
 	context.callbackBinding = null;
 	context.callbackFailed = false;
 	context.interpreterLock[0] = 0;
@@ -2493,7 +2528,10 @@ internal void releaseRuntimeContextTables(WirRuntimeContext* context)
 			delete context.importFlags;
 		if (context.signatureIndex.elements != null)
 			delete context.signatureIndex;
+		if (context.linkEdges.elements != null)
+			delete context.linkEdges;
 	}
+	context.linkEdges = default;
 	context.registerInfo = default;
 	context.registerInfoCount = 0;
 	context.switchStarts = default;
@@ -2921,6 +2959,45 @@ void initializeRuntimeGlobalBytes(WirRuntimeContext* context, WirImageView image
 	if (size > objectSize)
 		size = objectSize;
 	copyRuntimeBytes(address, source, size);
+}
+
+// Finds the edge a program link recorded for a call to [function] of the module whose tables [context] holds.
+bool findRuntimeLinkEdge(WirRuntimeContext* context, WirFunctionId function, out WirRuntimeLinkEdgeRef edge)
+{
+	edge = default;
+	for (uint index = 0; index < context.linkEdges.length; index++)
+		if (context.linkEdges[index].importedFunction.raw() == function.raw())
+		{
+			edge = context.linkEdges[index];
+			return true;
+		}
+	return false;
+}
+
+// Calls the provider's exported function for a module import: a nested run in the provider's own context. Values
+// are the long registers of the call convention, so the arguments and the result cross as they are; a pointer is a
+// host address and means the same in both modules.
+long executeLinkedImport(WirRuntimeContext* context, WirImageView image, WirRuntimeModule* loaded, WirBoundModule* module, WirRuntimeHost* host, WirRuntimeLinkEdgeRef edge, WirCallsiteId callsite, long[] registers, WirRuntimeResult* result, WirFunctionId caller, uint pc, within allocator)
+{
+	byte firstArgumentRegister = 0;
+	byte argumentCount = 0;
+	if (edge.provider == null || callsite.raw() == 0
+		|| !findRuntimeCallsiteForExecution(image, loaded, callsite, out firstArgumentRegister, out argumentCount))
+	{
+		trapRuntime(result, image, UNRESOLVED_IMPORT, caller, pc);
+		return 0;
+	}
+	fixed long[255] values = default;
+	for (byte argument = 0; argument < argumentCount; argument++)
+		values[argument] = registers[firstArgumentRegister + argument];
+	uint remaining = context.activeFrameDepth >= WIR_RUNTIME_MAX_FRAME_COUNT
+		? 1 : WIR_RUNTIME_MAX_FRAME_COUNT - context.activeFrameDepth;
+	WirRuntimeModule* provider = edge.provider;
+	lendRuntimeExecutionControl(&provider.context, context);
+	long returned = executeFunctionCore(&provider.context, provider.image, &provider.bound, provider, host,
+		edge.exportedFunction, remaining, values.elements, argumentCount, result);
+	context.executedInstructions = provider.context.executedInstructions;
+	return returned;
 }
 
 long executeNativeImport(WirRuntimeContext* context, WirImageView image, WirRuntimeModule* loaded, WirBoundModule* module, WirRuntimeHost* host, WirBoundImport import, WirCallsiteId callsite, long[] registers, byte resultRegister, WirRuntimeResult* result, WirFunctionId caller, uint pc, within allocator)

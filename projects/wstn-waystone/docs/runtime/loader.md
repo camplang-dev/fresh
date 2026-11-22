@@ -62,6 +62,16 @@ workspace multiplication on legacy-memory hosts. Large future graphs can raise
 or page these limits after measurement rather than changing the transactional
 contract.
 
+## Calls between linked modules (B9.6, slice A)
+
+After `linkWirRuntimeModules` each module's context holds the edges the link resolved. A call
+to an imported function of a `WIR_MODULE` import runs the provider's exported function in the
+provider's own context, as a nested run: arguments and the result are the call's `long`
+registers, so a pointer means the same address in both modules. The nested run uses the
+caller's instruction budget, cancellation and deadline (`lendRuntimeExecutionControl`), so one
+run stops at one limit across modules. `WirRuntimeProgram.createExecution(index)` enters any
+module of the program. Debugging and replacement stay single-module.
+
 ## Planned changes (B9.3)
 
 The loader will be extended, not replaced, by B9.6; the contract is
