@@ -27,7 +27,10 @@ scanned="camp-syntax camp-symbols camp-expansion camp-semantics camp-lowering ca
 # (design note section 3: the selected configuration's values, and a fact's value, replaced by
 # `requirementProves`). They hold the build's declared atoms and flags, where every target fact is false or
 # symbolic, never a target's value; they stay where the analysis still reads the build's flags and are forbidden
-# everywhere else. They leave this list when the `camp.flags` table replaces them.
+# everywhere else. A flag is recorded as its formula and evaluated at startup against the host's target facts
+# (owner decision 4; the `camp.flags` table records the formulas for the loader). A flag whose formula names no
+# target fact is fully known at build, so the build-time analysis may read its value; a flag that names a target
+# fact is already symbolic here (design note section 3).
 names="$(cat <<'EOF'
 ResolvedTarget||a selected or resolved target
 TargetDataLayout||a target's data layout
