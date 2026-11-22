@@ -83,7 +83,9 @@ and the module and entry fields name the provider and the export's link name. Th
 namespace of link names per module, so a function and a global of one module never export the same name.
 
 The loader resolves an import of either kind in preflight: the export must exist, be of the kind the import
-names, and have the same shape (a global's type has the same kind, and the same primitive when it is one).
+names, and have the same shape (a global's type has the same kind, and the same primitive when it is one; a pointer,
+array, struct or union matches any of them, since each crosses the module as the address of its storage, so a caller
+that knows a type of another module only by its address links to the provider that names its layout).
 A mismatch is `IMPORT_TYPE_MISMATCH` and names the import, as for a function. A global import is an edge of
 the dependency graph, so a provider is initialized before its consumers and a cycle is `LINK_CYCLE`.
 

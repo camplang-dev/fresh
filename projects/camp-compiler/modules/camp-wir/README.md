@@ -130,5 +130,9 @@ type that encloses it (`camp_wir_exports.camp`), under the link name `semanticWr
 (`camp-semantics`, `camp_link_name.camp`; the contract's 5.1 has the spelling), with the declaration's own
 availability as the condition of the export. An explicit entry body is also exported as `main`. A call
 with neither argument, as in a hand-built fragment, exports nothing. Every function is still named
-`camp.body`. **Not yet:** one `WIR_MODULE` import per distinct callee with the provider's interface
+`camp.body`. **Static storage (B9.6 slice D).** A global that is the storage of a `public` or `export` static field
+(`LoweringGlobalDescriptor.getStaticField`) is exported under the field's link name with the field's availability. A
+global that lowering marked as imported (`getModuleImport`: the field of a project compiled apart, named by
+`getProviderName`) is emitted without an initializer and with a `WIR_MODULE` global import of that name, so the
+provider's storage is the only instance. **Not yet:** one `WIR_MODULE` import per distinct callee with the provider's interface
 fingerprint, the module's name and the fact declarations of project flags (sections 3, 5.3 and 7).

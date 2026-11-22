@@ -119,6 +119,11 @@ Global and static-field fixed arrays take a brace list of constant items as a
 static initializer; string and non-null pointer leaves are not folded yet
 (CHECKLIST 01-2-13).
 
+Static fields of a project compiled apart (B9.6 slice D): `scalarStaticFieldGlobal` makes the field's global an import of
+the provider (`LoweringGlobalDescriptor.getModuleImport`, no initial value), and in a library build the first root
+body also gives every `public` or `export` static field of the module a global (`scalarCreateLinkableGlobals`), so
+the provider exports storage that its own code never touches. A callable spelled like a static member is skipped.
+
 Target conversion plans are retained on their `CONVERT` instruction. A plan
 marked representation-preserving may be copied by a target bridge; a plan that
 needs runtime conversion remains unsupported until that bridge exists.
