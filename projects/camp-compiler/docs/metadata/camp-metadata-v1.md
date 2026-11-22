@@ -79,6 +79,11 @@ length in `type_spec`.
 It appends the type flag `ASYNC_ERROR` (8), set on an async callable type written with a `thrown` slot: the type is stored
 in its expanded form, where the completion `once void(R, E)` of `async void(thrown E)` and of `async E()` is the same, so
 the projection needs the flag to write the type back as it was written.
+It appends the parameter flag `RETAINED` (2048), set on the `within` parameter a class constructor writes as
+`within this.name`: the object keeps the allocator in a field it generates. The parameter's `name` is the field's
+name (`allocator` in `within this.allocator`), so the projection writes `within this.name` back and a consumer
+checks the constructor and destructor against what the provider wrote. A reader of 1.6 or earlier never reads
+the flag and sees a plain `within` parameter.
 
 The reader's path for schema 1.0 to 1.4 (a `module` table of seven columns and stride 40, which the reader
 validates against the shorter shape) has no test. The writer emits only the current table shape, so a 1.4
@@ -214,7 +219,7 @@ Stable bit sets are: type qualifiers `CONST=1`, `VOLATILE=2`; declaration flags
 `SEALED=64`, `ESCAPED=128`, `SHADOW=256`; callable flags `STATIC=1`, `EXTERN=2`,
 `ASYNC=4`, `ITERATOR=8`, `TEST=16`, `ABSTRACT=32`, `VIRTUAL=64`, `OVERRIDE=128`,
 `SEALED=256`, `PREP_RESULT=512`; parameter flags `IN=1`, `OUT=2`, `THROWN=4`,
-`UPON=8`, `PREP=16`, `OVERLOAD=32`; type flags `FIXED_STORAGE=1`,
+`UPON=8`, `PREP=16`, `OVERLOAD=32`, `ESCAPED=1024`, `RETAINED=2048`; type flags `FIXED_STORAGE=1`,
 `ESCAPED_STORAGE=2`, `LATE_LENGTH=4`, `ASYNC_ERROR=8`; and participation flags `SOURCE=1`, `EXPANDED_ABI=2`,
 `PUBLIC=4`, `INTERNAL=8`, `ALL=16`, `TEST=32`, `DOCUMENTATION=64`.
 
