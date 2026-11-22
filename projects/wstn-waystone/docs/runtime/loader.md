@@ -63,13 +63,13 @@ inputs and the startup values grow with the modules bound, each with a ceiling o
 ceiling reports `CAPACITY_EXCEEDED`. These limits prevent accidental whole-program workspace
 multiplication on legacy-memory hosts.
 
-Measured against the standard library (B9.6, 2026-11-22; a library build of the standard library and a
-small project, `strings` over its image): 487 exported link names (types, namespaces and members), the
+Measured against the standard library as a module of its own (B9.6, 2026-11-22; `bin/references/std.wir` of a project
+that references one library, and the image's exports read from its `EXPORTS` section): 497 exported link names (types, namespaces and members), the
 longest 108 bytes (`namespace:Std/member:findLastIndex#StdTArray_findLastIndex(const T[],T,delegate bool(in T, in T, sizeof(T)))`),
 against 1,023 allowed; module names of the programs and goldens are under 16 bytes, against 127;
 a program with the standard library, its own module and several referenced projects is under 12 modules,
 against 64, and a chain of 40 modules with long link names links and runs (`wirRuntimeProgramLinksAChainOfFortyModulesWithLongLinkNames`);
-the active imports of one consumer of the whole standard library cannot exceed those 487 exports, against
+the active imports of one consumer of the whole standard library cannot exceed those 497 exports, against
 the 1,048,576 edge ceiling. No limit needed raising; the numbers leave room of 5 to 100 times in each
 dimension. A request over a limit reports `CAPACITY_EXCEEDED` and, like every other link failure, loads
 nothing and runs no initializer.

@@ -541,16 +541,28 @@ Tests:
 
 Completion criteria:
 
-- [ ] A committed diamond initializes every module once in the documented
+- [x] A committed diamond initializes every module once in the documented
   order, and each import resolves to the intended provider.
-- [ ] A program gives the same output and exit status whether its
+- [x] A program gives the same output and exit status whether its
   dependencies are source projects or `.wir` references.
-- [ ] An import of an `internal` declaration is rejected at load time.
-- [ ] Failed loading runs no initializer and names provider and consumer.
-- [ ] The loader's limits are measured and documented, and the library suite
+- [x] An import of an `internal` declaration is rejected at load time.
+- [x] Failed loading runs no initializer and names provider and consumer.
+- [x] The loader's limits are measured and documented, and the library suite
   and the B9.7 programs fit them.
-- [ ] PC-1 to PC-4 pass.
-- [ ] A commit with trailer `Beta-Stage: B9.6` is reachable from `HEAD`.
+- [x] PC-1 to PC-4 pass.
+- [x] A commit with trailer `Beta-Stage: B9.6` is reachable from `HEAD`.
+
+Outcome: `run` and `test` load the root, each project reference, each `-r` file and the standard library as separate
+modules through `linkWirRuntimeModules`; the standard library is built as its own referenced `.wir` and is one copy per
+program (a static of it has one address from every module: `cliOneCopyOfTheStandardLibraryServesEveryModule`). Waystone
+has global imports and exports, a call through a recorded import edge, module names and interface fingerprints given by
+the embedder, and one meaning of a function value across modules. A consumer creates and deletes a class of another module
+through the provider's generated `create` and `destroy`, with the caller's allocator when the class retains one
+(`cliStandardLibraryClassIsConstructedThroughTheCallersAllocator`); a library roots the generated `create` and `destroy` of
+each class and forwards its exported namespace functions; the projection writes `const this` for the receiver of a method of a
+generic type. `test` runs tests that use the library under the test allocator
+(`cliTestCommandRunsStandardLibraryClassesUnderTheTestAllocator`). Limits are measured against the library as a module
+(497 exported link names, the longest 108 bytes, 64 modules, 1,048,576 edges) and none was raised.
 
 ## B9.7 — Shakedown
 
