@@ -71,6 +71,11 @@ Version 1.7 appends the relationship kind `ASCRIBED_TYPE` (below): the callable 
 static member written with a `: Newtype` marker is ascribed to. A reader of 1.6 or earlier rejects the new kind.
 It also appends the callable flag `ESCAPED_RESULT` (262144), set when the result is written `escaped`, so a consumer
 that binds the projection takes the result as an escaped value (an allocator's `malloc` result needs it).
+It appends the relationship kind `LIFETIME` (below): a `scoped` or `unscoped` lifetime written on a result or a
+parameter, which a consumer's lifetime checking reads, so the projection writes it back. And it appends the type flag
+`LATE_LENGTH` (4), set on a fixed array whose length a target settles. Such an array has `element_count` 0, like a
+real zero-length array that ends a struct; the flag tells them apart, and a flagged array keeps the text of its
+length in `type_spec`.
 
 The reader's path for schema 1.0 to 1.4 (a `module` table of seven columns and stride 40, which the reader
 validates against the shorter shape) has no test. The writer emits only the current table shape, so a 1.4
@@ -187,7 +192,7 @@ shown.
 | Property kind | `NONE`, `GETTER`, `SETTER`, `INDEXER_GETTER`, `INDEXER_SETTER` |
 | Generic constraint (representation) | `NONE`, `VOID` (1), `INTEGER` (3), `NATURAL` (4); values 2 and 5 are retired |
 | Layout status | `UNKNOWN`, `AVAILABLE`, `UNSIZED`, `INVALID` |
-| Relationship kind | `BASE_TYPE`, `INTERFACE`, `IMPLEMENTED_SLOT`, `EXTENSION_TARGET`, `ALIAS_CHOICE`, `SOURCE_REFERENCE`, `ASCRIBED_TYPE` |
+| Relationship kind | `BASE_TYPE`, `INTERFACE`, `IMPLEMENTED_SLOT`, `EXTENSION_TARGET`, `ALIAS_CHOICE`, `SOURCE_REFERENCE`, `ASCRIBED_TYPE`, `LIFETIME` |
 | Value kind | `FIELD`, `STATIC_FIELD`, `INLINE_CONSTANT`, `ENUM_VALUE`, `LATE_CONSTANT` |
 | Type-component role | `STRUCTURAL`, `GENERIC_ARGUMENT`, `CALLABLE_PARAMETER` |
 | Projection kind | `DECLARATION`, `MEMBER`, `BASE_TYPE`, `INTERFACE` |
@@ -207,7 +212,7 @@ Stable bit sets are: type qualifiers `CONST=1`, `VOLATILE=2`; declaration flags
 `ASYNC=4`, `ITERATOR=8`, `TEST=16`, `ABSTRACT=32`, `VIRTUAL=64`, `OVERRIDE=128`,
 `SEALED=256`, `PREP_RESULT=512`; parameter flags `IN=1`, `OUT=2`, `THROWN=4`,
 `UPON=8`, `PREP=16`, `OVERLOAD=32`; type flags `FIXED_STORAGE=1`,
-`ESCAPED_STORAGE=2`; and participation flags `SOURCE=1`, `EXPANDED_ABI=2`,
+`ESCAPED_STORAGE=2`, `LATE_LENGTH=4`; and participation flags `SOURCE=1`, `EXPANDED_ABI=2`,
 `PUBLIC=4`, `INTERNAL=8`, `ALL=16`, `TEST=32`, `DOCUMENTATION=64`.
 
 ## `camp.api` tables
@@ -390,6 +395,14 @@ Relationship rows record these facts of a written declaration, all of them withi
 - `ASCRIBED_TYPE` (version 1.7): `source_declaration` is a function, method or static member written with a
   `: Newtype` marker that names a callable newtype, and `target_type` that newtype. The projection writes the
   marker after the parameter list.
+- `LIFETIME` (version 1.7): `source_declaration` is a callable that writes a `scoped` or `unscoped` lifetime,
+  and `ordinal` says where: 0 is the result, and a larger number is the one-based position of the parameter in the
+  written list. The low byte of `flags` is the lifetime (`SCOPED=1`, `UNSCOPED=2`) and the bits from 8 up are the
+  anchor of this row: 0 when the lifetime names none, a one-based parameter position, or 33 for the receiver
+  (`this`). A lifetime with several anchors has one row for each, in written order. An `escaped` lifetime has no
+  row: it is the callable flag `ESCAPED_RESULT` or the parameter flag `ESCAPED`. The projection writes
+  `scoped(text)`, `unscoped(first, second)` and `scoped(this)` in front of the type. `@noawait` and `@awaitwith`
+  are not carried: a projection has no bodies, and the rules refuse them on a declaration without one.
 - `ALIAS_CHOICE`: an alternative of an alias. One guarded by a configuration requirement carries it as
   `availability`, a condition row of kind `ATOM` whose atom is the whole normalized requirement text.
 
