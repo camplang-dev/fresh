@@ -99,6 +99,7 @@ never overwrites: an existing `NAME` is reported and left alone. The project run
 
 ### Differences from the bootstrap `campc`
 
+- A diagnostic whose position lies in the interface of a referenced module, whether a project reference or a `-r` `.wir`, reads `<interface of NAME>(line,column): error: message [declaration 'X' of module 'NAME']`: the position is measured in the interface text that `campc metadata camp` prints for that module, not in any source file.
 - `-r`/`--reference PATH.wir` (and a `--reference` directive in the root's build file, relative to it) binds the interface a compiled `.wir` records: calls into it become imports of its module, and the file is never rebuilt. A file that is missing, unreadable, corrupt, of another format or nameless, a project given to `-r`, or a module name two references share is an error naming the file and the fix. The `.wir`'s content hash joins the build fingerprint of every project of the build. `build` only: `run` and `test` refuse a build that references a `.wir` until the modules are linked (B9.6). `--use` is rejected until B10P; `--link`/`--framework` until B10N.
 - There is no `check` command: use `build -o`.
 - `build` requires `-o FILE.wir` and takes no `--target`; the bootstrap's `build` writes native artifacts.

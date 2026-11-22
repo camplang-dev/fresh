@@ -1,7 +1,8 @@
 # Camp Metadata
 
-`camp-metadata` owns the versioned `camp.api` and `camp.wir-map` semantic
-schemas. It projects bound Camp declarations into deterministic Waystone
+`camp-metadata` owns the versioned `camp.api`, `camp.wir-map` and `camp.flags` semantic
+schemas (`camp.flags` records the project flags of a build: names, formulas as text, and the declaring and
+configuring modules; see `docs/metadata/camp-metadata-v1.md`). It projects bound Camp declarations into deterministic Waystone
 metadata tables, validates Camp relationships above Waystone's structural
 verification, and queries verified tables through borrowed mapped views.
 
