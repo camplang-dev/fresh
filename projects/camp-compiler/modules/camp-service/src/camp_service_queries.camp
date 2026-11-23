@@ -224,3 +224,165 @@ internal QuerySymbol analysisDocumentSymbol(Compilation* compilation, DocumentId
 	}
 	return none;
 }
+
+/// Bounds and cancels one editor query.
+public struct QueryLimits
+{
+	/// The most results the query returns; zero selects 200.
+	uint maxResults;
+	/// An optional token; a cancelled query returns `CANCELLED` and no result.
+	CancellationToken* cancellation;
+}
+
+uint analysisResultCap(QueryLimits limits) => limits.maxResults == 0 ? 200 : limits.maxResults;
+
+bool analysisCancelled(QueryLimits limits, uint iteration) =>
+	limits.cancellation != null && (iteration & 255) == 0 && limits.cancellation.getCancelled();
+
+/// Narrows [span] to the first identifier token in it spelled [name], or returns [span] when there is none.
+TextSpan analysisNameWithin(SyntaxTree* tree, TextSpan span, const char[] name)
+{
+	if (tree == null || name.length == 0)
+		return span;
+	LexedDocument* tokens = tree.getLexedDocument();
+	// The first token that ends after the span starts.
+	uint low = 0;
+	uint high = tokens.getTokenCount();
+	while (low < high)
+	{
+		uint middle = low + (high - low) / 2;
+		SyntaxToken token = default;
+		tokens.getToken(middle, out token);
+		if (token.span.start + token.span.length <= span.start)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	for (uint index = low; index < tokens.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!tokens.getToken(index, out token) || token.span.start >= span.start + span.length)
+			break;
+		if (token.span.length == name.length && tree.viewSource(token.span).compareTo(name) == 0)
+			return token.span;
+	}
+	return span;
+}
+
+/// Writes the locations of the names that refer to [symbol] into [destination]: each bound use in a body, and
+/// the declaration's own name first when [includeDeclaration] is set. Reports in [required] how many there are,
+/// up to the cap of [limits].
+internal OperationStatus analysisReferences(Compilation* compilation, SymbolId symbol, bool includeDeclaration,
+	QueryLimits limits, SourceLocation[] destination, out uint required)
+{
+	required = 0;
+	QuerySymbol declared = analysisDescribeSymbol(compilation, symbol);
+	if (!declared.found || compilation.bodies == null)
+		return NOT_FOUND;
+	// The seen-name table holds at most 1,000 names.
+	uint cap = analysisResultCap(limits);
+	if (cap > 1000)
+		cap = 1000;
+	fixed ulong[2048] seen = default;
+	uint written = 0;
+	if (includeDeclaration && !declared.external)
+	{
+		if (destination.length > written)
+			destination[written] = declared.nameLocation;
+		written++;
+	}
+	uint expressionCount = compilation.bodies.getExpressionCount();
+	for (uint index = 0; index < expressionCount && written < cap; index++)
+	{
+		if (analysisCancelled(limits, index))
+			return CANCELLED;
+		SemanticBoundExpressionDescriptor expression = compilation.bodies.getExpression(index);
+		if (expression.span.length == 0 || expression.body.isNone())
+			continue;
+		SymbolId named = expression.referencedSymbol;
+		if ((uint)named == 0 && !expression.selectedSignature.isNone())
+			named = compilation.signatures.getSignature(expression.selectedSignature).getSymbol();
+		if (named != symbol)
+			continue;
+		DocumentId document = compilation.signatures.getSignature(expression.body).getDocument();
+		TextSpan span = analysisNameWithin(compilation.getTreeOf(document), expression.span, declared.name);
+		// A name that two bound expressions cover (a call and its callee) is listed once.
+		ulong key = (((ulong)(uint)document << 32) | span.start) + 1;
+		uint slot = (uint)((key * 0x9E3779B97F4A7C15) >> 53);
+		bool duplicate = false;
+		while (seen[slot] != 0 && !duplicate)
+		{
+			duplicate = seen[slot] == key;
+			slot = (slot + 1) & 2047;
+		}
+		if (duplicate)
+			continue;
+		seen[slot] = key;
+		if (destination.length > written)
+			destination[written] = { document, span };
+		written++;
+	}
+	required = written;
+	return written <= destination.length ? OK : BUFFER_TOO_SMALL;
+}
+
+bool analysisContainsFolded(const char[] text, const char[] needle, bool prefixOnly)
+{
+	if (needle.length > text.length)
+		return false;
+	uint last = prefixOnly ? 0 : (uint)(text.length - needle.length);
+	for (uint start = 0; start <= last; start++)
+	{
+		bool same = true;
+		for (uint at = 0; at < needle.length && same; at++)
+		{
+			char left = text[start + at];
+			char right = needle[at];
+			if (left >= 'A' && left <= 'Z')
+				left = (char)(left + 32);
+			if (right >= 'A' && right <= 'Z')
+				right = (char)(right + 32);
+			same = left == right;
+		}
+		if (same)
+			return true;
+	}
+	return false;
+}
+
+/// Finds authored declarations whose name matches [text] and writes them into [destination], best first: an exact
+/// name (ignoring case), then a name that starts with it, then one that contains it. Empty [text] matches nothing.
+internal OperationStatus analysisWorkspaceSymbols(Compilation* compilation, const char[] text, QueryLimits limits,
+	QuerySymbol[] destination, out uint required)
+{
+	required = 0;
+	if (compilation == null || compilation.expansion == null || text.length == 0)
+		return OK;
+	SymbolIndex* symbols = compilation.expansion.getSemanticSymbols();
+	uint cap = analysisResultCap(limits);
+	uint written = 0;
+	uint count = symbols.getSymbolCount();
+	for (uint rank = 0; rank < 3 && written < cap; rank++)
+	{
+		for (uint index = 0; index < count && written < cap; index++)
+		{
+			if (analysisCancelled(limits, index))
+				return CANCELLED;
+			SymbolDescriptor descriptor = symbols.getSymbol(index);
+			if (!analysisListedInOutline(descriptor) || symbols.isDeclarationOnly(descriptor.document))
+				continue;
+			const char[] name = descriptor.getName();
+			bool exact = name.length == text.length && analysisContainsFolded(name, text, true);
+			bool prefix = analysisContainsFolded(name, text, true);
+			bool contains = analysisContainsFolded(name, text, false);
+			bool matches = rank == 0 ? exact : rank == 1 ? prefix && !exact : contains && !prefix;
+			if (!matches)
+				continue;
+			if (destination.length > written)
+				destination[written] = analysisDescribeSymbol(compilation, descriptor.getId());
+			written++;
+		}
+	}
+	required = written;
+	return written <= destination.length ? OK : BUFFER_TOO_SMALL;
+}
