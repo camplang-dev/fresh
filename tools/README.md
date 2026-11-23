@@ -125,6 +125,15 @@ artifacts only (`campc`, `campc.stamp`, `std.wir`), and `lib/std` holds nothing 
   is `wir` in `[std]`; any other section or key is an error that names the file and the line. It is never written beside a
   release compiler, which finds `lib/std/std.wir` from its layout.
 
+### Which build to run
+
+- `build-debug` is for everyday loops: after a change, build the modules you touched and use the Debug compiler.
+- `build-release` is a promotion. Run it after an accepted stage commit, or when the owner asks for a fix, and only when
+  the focused tests pass and nothing is newly known to be broken. Record the version it installed on the board.
+- `campc.stamp`, beside each compiler, is one line: the commit the compiler was built from, `+dirty` when that tree had
+  uncommitted changes, and the compiler file's size. `campc` uses it as its identity to decide whether a project `.wir`
+  can be reused.
+
 ## Install
 
 `install.sh [BOOTSTRAP_CAMPC]` (`install.ps1 [-Bootstrap PATH]` on Windows) turns a fresh clone and a bootstrap Release

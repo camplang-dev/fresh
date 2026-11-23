@@ -117,6 +117,8 @@ These instructions apply to all work under `beta/`.
   WSL for builds and the `host/` checks a stage names. Do not repeat
   unaffected upstream suites or clean builds unless the stage explicitly
   requires them or their inputs changed.
+- Builds: `tools/build-debug.sh` is for everyday loops; `tools/build-release.sh` is a promotion after an accepted stage
+  commit or at the owner's request, only when the focused tests pass (`tools/README.md`, "Which build to run").
 - Keep progress reporting concise and outcome-oriented. Report a real blocker
   promptly; otherwise report at the requested milestone or stage completion
   rather than interrupting active builds for routine status checks.
