@@ -497,7 +497,7 @@ Completion criteria:
 
 - [ ] A consumer built against a project's source and against its `.wir` sees
   the same declarations, documentation and conditions.
-- [ ] `internal` and file-local declarations of a referenced project or
+- [x] `internal` and file-local declarations of a referenced project or
   `.wir` cannot be named. An `internal` type in a `public` signature is
   opaque. Each case has a golden through both reference kinds.
 - [ ] A no-change rebuild reuses every referenced `.wir` with a visible
@@ -676,7 +676,7 @@ Completion criteria:
 
 - [ ] `TESTING.md` has no *(B9.T)* mark left, and the camp-testsuite README,
   the factorytest standard and `AGENTS.md` point to it without restating it.
-- [ ] The existing project-reference goldens run through both reference
+- [x] The existing project-reference goldens run through both reference
   kinds with one expected file each, and Q-30's `-r` cases pass; B9.5's
   criterion 2 is met.
 - [ ] `camp-scenarios`, `tools/run-tests.sh` (and its `.ps1` twin),
