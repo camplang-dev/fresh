@@ -832,6 +832,9 @@ Work:
 
 - **Parity.** Check the language server feature by feature against the
   bootstrap's, in a real editor on macOS. The owner does a hands-on pass.
+  The pass also decides whether ticket 01de (re-analysis reuse per body:
+  every body of the edited project is bound again on each edit) is needed
+  sooner than after B9.
 - **Memory.** Measure a long editing session and show that memory stays
   bounded.
 - **Waystone's medium-project measurement** (open item row 2), and record
