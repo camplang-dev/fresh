@@ -206,7 +206,11 @@ in `requires` and `configured` without declaring them. Declaring a flag that a
 referenced library or a referenced image already declares is a build diagnostic. The library's own
 build file selects its native providers with `--import`; the host C library `c`
 and the Windows `kernel32` library are loaded by name, and the same provider
-named twice is one provider.
+named twice is one provider. A `.wir` records no `--import` line, so `campc` adds
+`c` (and `kernel32` on Windows) for the implicit `std` itself
+(`appendCampCliStandardLibraryImports`): a stopgap, and any other `-r` library
+still gets no providers. `journals/WIR_NATIVE_IMPORTS_DESIGN.md` proposes recording
+them in the image (awaiting the owner's approval); the stopgap goes when that is built.
 
 `run` additionally accepts repeatable `--arg INT` for the B7.9 scalar entry
 contract `int main(int)`. A zero-parameter `int main()` accepts no `--arg`;
