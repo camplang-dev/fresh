@@ -326,4 +326,5 @@ waits for global imports (B9.6, slice D). `run x.wir` runs the function the imag
 `build -o x.wir` writes the module image: the code of the project and, in the same file, its
 metadata (`camp.module` with the name its `--name` gives, `camp.api`, the declarations a consumer may bind).
 The `.wir` therefore needs no companion file, and `campc metadata json|camp x.wir` reads it (B9.5). A
-build file with no `--name` records `adhoc`; B9.5 requires a name from a project that another one references.
+build file with no `--name` is named for its first root source file, with each character that is not a letter or digit
+replaced by `_` (`plain.camp` gives `plain`), and that name is both the module file's name and the name in `camp.module`.

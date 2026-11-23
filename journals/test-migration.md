@@ -28,7 +28,7 @@ Every `@test` of the compiler modules, tagged by what it should become (TESTING.
 | cliBuildKeepsReferencedProjectsApart | cli-03-01-referencedProjectsRebuild | reuse and rebuild steps and the interface of each module in the transcript; the unknown-identity round stays as the unit test `cliBuildNeverReusesWirOfAnUnknownCompiler` (it needs the stamp beside the test executable); the image member-name checks became `metadata camp` of each `.wir` |
 | cliBuildBindsCompiledReferences | cli-03-02-compiledWirReferences | `-r` and `--reference`, hidden and implementing names refused, unbound, missing and corrupt references, `run` against a `.wir` (295) |
 | cliDiagnosticsNameTheReferencedModule | cli-03-02-compiledWirReferences | the two `<interface of prod>` diagnostics |
-| cliBuildNamesReferencedModules | cli-03-03-referencedInterfaces, cli-03-04-namelessReferencedProject | `--name` beats the folder; a nameless project builds to a folder-named file but declares `adhoc`, so `run` is refused (Q-57) |
+| cliBuildNamesReferencedModules | cli-03-03-referencedInterfaces, cli-03-04-namelessReferencedProject | `--name` beats the name inferred from the first root source file; a nameless project builds to that name, declares it, and runs from its consumer (Q-57, steering 41) |
 | cliBuildBindsReferencedInterfaces | cli-03-03-referencedInterfaces | struct, inline constant, string result, project with no function, shared static variable (316 and 85) |
 | cliRunsProjectReferencesAsSeparateModules | cli-03-05-separateModulesRun | 188 |
 | cliRunsADiamondOfModulesTheSameWhetherSourceOrWir | cli-03-05-separateModulesRun | 688 through source, `.wir` and mixed references |

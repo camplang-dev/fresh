@@ -697,7 +697,10 @@ Outcome (2026-11-23):
     about 44.2 s after;
   - edit one camp-semantics file, then run one command-line test: 52.7 s
     before (a camp-cli unit test), about 56.4 s after (a scenario, of which
-    about 26 s is the scenario run itself). The scenario loop is slower
+    about 26 s was counted as the scenario run, but ticket c7d7 measured it: the scenario itself is
+    0.3 s and the 26 s is the bootstrap rebuilding the camp-cli reference for the test binary on every
+    invocation; the std scenarios `cli-04-02` and `cli-04-03` take 34 s and 22 s, from the Debug
+    compiler's speed per step, not from repeated library builds (a shared `std.wir` saved nothing). The scenario loop is slower
     because a scenario builds and runs real projects where the unit test
     called the library in process; the stated reason is that a scenario
     observes what a user sees.
