@@ -55,6 +55,11 @@ These instructions apply to all work under `beta/`.
   journals. Bootstrap defects continue under the existing
   `dev/tests/OutstandingBugs.md` protocol, including its standing authorization
   to record confirmed bugs. A separate beta blocker ticket requires approval.
+- `TESTING.md` is the testing policy: which kind of test to write, where it
+  goes, how to run, accept and move tests. Read it before writing or moving a
+  test. Where this file and `TESTING.md` disagree on testing, `TESTING.md`
+  is right. Its first rule: expand an existing golden or scenario before
+  adding a new test; if unsure, ask the orchestrator.
 - Language-feature tickets must reference camp-testsuite golden IDs or the
   appropriate Checklist section. Fixes/additions normally activate a skipped
   golden, expand an existing purpose, repair a failing golden, or add an
