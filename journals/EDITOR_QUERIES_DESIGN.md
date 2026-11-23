@@ -180,6 +180,17 @@ then the rest; `copyCallableLabel`, `copyParameterLabel` and `getParameterCount`
 by lexical scope or visibility (an overload set and the same name in two scopes both appear). Not done: the member-call receiver
 type narrows nothing yet, and a candidate's parameter documentation is not offered (only the summary).
 
+Slice 6b (done): completion. `findCompletions(document, offset)` returns `QueryCompletion` items (kind, symbol or local, keyword
+ordinal); `copyCompletionLabel` spells one. After a dot the receiver is the bound expression that ends at the dot (so it must
+bind: the unfinished access itself need not), its type is unwrapped through pointer, optional and generic instance, and the
+members of that type and its base classes that are authored and visible from the document are offered; a type's own name
+offers its static members and enum values. Elsewhere: the locals and parameters declared before the offset in the innermost
+callable, the members of the enclosing type, the names declared outside any type (this project's, then other modules'), and
+keywords (statement words inside a body, declaration words outside). All are filtered by the name typed so far and a label is
+not offered twice. Limits: no extension members, no interface members through a class that implements them, a keyword is not
+checked against the grammar position, imports are not consulted (every visible top-level name is offered), and the candidate
+documentation is read with `getSummary` by the caller.
+
 ## 8. Not in B9.8
 
 Rename, formatting and semantic tokens (B10F); the debug and cover CodeLens and coverage decorations (B10D);
