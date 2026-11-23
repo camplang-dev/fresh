@@ -32,9 +32,16 @@ lowers nothing.
 `exit`) and text synchronization (`didOpen`, incremental `didChange`, `didSave`, `didClose`) with pushed
 `textDocument/publishDiagnostics`; and, as requests, `textDocument/hover`, `definition`, `references`,
 `documentSymbol` (a tree), `workspace/symbol` (at most 1,000), `signatureHelp` (triggers `(` and `,`) and `completion`
-(triggers `.` and `:`; at most 500 items, `isIncomplete` when cut), plus the custom request `camp/virtualDocument`
+(triggers `.` and `:`; at most 500 items, `isIncomplete` when cut), `codeLens` (a `Run Current Test` lens, command `camp.test.run` with the file and the test's qualified name, on each
+runnable unskipped `@test`), the command `camp.test.importResults` and the custom request `camp/virtualDocument`
 (`{"uri": "camp-metadata:/NAME/NAME.camp"}` answers `{"text": ...}`: the declaration-only projection of a referenced
 module that a definition returned; any other URI answers `null`).
+
+A project with a source that names `TEST_MODULE` is analyzed as a test build, so its tests are diagnosed, queried and
+listed; a test whose signature the runner cannot call is a warning. `workspace/executeCommand` `camp.test.importResults`
+takes the path of the file a `campc test --test-result-format json` run wrote (or `null` to forget them) and publishes
+one error per failed test at its `sourcefile` and `sourceline` (source `camp-test`); a change to that file drops them.
+The server watches no file.
 
 Requests wait until every message already received has been handled: a `$/cancelRequest` among them answers the
 request `-32800` unrun, and a change that follows a request in the same read answers it `-32801`. A request first
