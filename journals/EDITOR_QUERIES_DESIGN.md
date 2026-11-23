@@ -191,6 +191,20 @@ not offered twice. Limits: no extension members, no interface members through a 
 checked against the grammar position, imports are not consulted (every visible top-level name is offered), and the candidate
 documentation is read with `getSummary` by the caller.
 
+Slice 7 (done, with hover): `copySymbolDisplay` spells a symbol for hover (a callable's signature, a field, local or parameter as
+`Type name`, a type as its kind and name); the summary comes from `getSummary`. `getTestCount`/`getTest` of an analysis built with
+`testMode` are the test discovery (name, source line, runnable, skipped), unit test `serviceAnalyzeProjectDiscoversTests`.
+Cheap re-analysis: `analyzeProject(request, cancellation, previous)` takes the syntax tree of every source and of every
+referenced module's interface whose text is unchanged from `previous` instead of parsing it, and consumes `previous` (it is
+empty afterwards, so a caller serializes queries and drops the old analysis). `ProjectAnalysis.getCounters()` reports
+sources and interface texts parsed and reused and bodies bound. The measured test `serviceAnalyzeProjectReusesUnchangedTrees`
+(an app of two sources and a referenced library module): a cold analysis parses 2 sources and 1 interface; a body-only edit of
+one source parses 1 source, reuses the other source and the interface; a change of the library's declarations parses 1 interface
+and no source. A referenced module is never analyzed, only its interface text is read, and a project built apart is unchanged
+by an edit of the app. Not done: a bound body is not reused, so every body of the edited project is bound again
+(`bodiesBound` counts them): re-analysis is per file and per project, not per body. The incremental body store of
+`camp-workspace` is the way to reduce that, and it needs the whole project's symbols, so it is a separate piece of work.
+
 ## 8. Not in B9.8
 
 Rename, formatting and semantic tokens (B10F); the debug and cover CodeLens and coverage decorations (B10D);
