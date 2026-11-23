@@ -743,11 +743,12 @@ Tests:
 
 Completion criteria:
 
-- [ ] Every parity feature of owner decision 8 maps to a tested query.
-- [ ] Queries into a referenced `.wir` return its documentation and a
-  definition location.
+- [x] Every parity feature of owner decision 8 maps to a tested query (`journals/EDITOR_QUERIES_DESIGN.md`, section 9; the
+  imported test results and trace logs are B9.9's).
+- [x] Queries into a referenced `.wir` return its documentation and a
+  definition location (editor-01-04).
 - [ ] A one-file edit re-analyzes only that file's dependents, measured.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
+- [x] PC-1 to PC-4 (B9, "Portability checks") pass.
 - [ ] A commit with trailer `Beta-Stage: B9.8` is reachable from `HEAD`.
 
 ## B9.9 — Language server

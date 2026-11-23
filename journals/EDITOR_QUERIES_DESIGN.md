@@ -210,3 +210,22 @@ by an edit of the app. Not done: a bound body is not reused, so every body of th
 Rename, formatting and semantic tokens (B10F); the debug and cover CodeLens and coverage decorations (B10D);
 the LSP protocol, debouncing, trace logs, the run CodeLens and imported test-result diagnostics (B9.9, which read
 `campc test` result files and call `tests` for the runner diagnostics).
+
+## 9. Parity map (owner decision 8) to tested queries
+
+| Parity feature | Query of `ProjectAnalysis` | Tested by |
+|---|---|---|
+| Diagnostics | `getDiagnostics` | `serviceAnalyzeProject*` (equal to the compile's), editor-01-02 (errors reported on incomplete source) |
+| Hover text | `symbolAt` + `copySymbolDisplay` | editor-01-01, -03, -04 (external), -05 |
+| Hover documentation | `getSummary` | editor-01-01, -04 (from a referenced module's projection) |
+| Go to definition | `definitionAt`, `copyDocumentUri`/`copyDocumentText` for a referenced module | editor-01-01 to -05 |
+| References | `findReferences`, `findLocalReferences` | editor-01-01, -04, -05, `serviceProjectAnalysisReferences` (limits, cancellation) |
+| Document and workspace symbols | `getDocumentSymbol*`, `findWorkspaceSymbols` | editor-01-01, -03, -04 |
+| Signature help | `findCallCandidates`, `copyCallableLabel`, `copyParameterLabel` | editor-01-02 (unfinished call), -03 |
+| Completion | `findCompletions`, `copyCompletionLabel` | editor-01-02 (unfinished member access), -03, -05 |
+| Run CodeLens on `@test`, runner diagnostics for invalid test signatures | `getTestCount`, `getTest` of a test-mode analysis | `serviceAnalyzeProjectDiscoversTests` |
+| Imported test-result diagnostics, trace logs | not compiler queries: B9.9 (`campc test` result files, `CAMP_LSP_TRACE`) | B9.9 |
+
+Edited snapshots are tested by `serviceAnalyzeProjectReusesUnchangedTrees` (a body-only edit, a library change); incomplete source
+by editor-01-02; a `.wir` reference by editor-01-04; cancellation by the references test and the analysis-level token. A
+configuration that excludes a declaration is not queried by a golden yet.
