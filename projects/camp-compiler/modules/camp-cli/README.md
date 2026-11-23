@@ -312,8 +312,11 @@ WIR file. Compiler maintainers own it (see `tools/README.md`). Revisit and remov
 this exception when the Camp test runner can launch an installed executable with
 controlled OS arguments and captured streams without a host script.
 
-`campc run FILE.wir` reads the program's own `camp.imports` lines and accepts `--import` for the consumer's providers,
-as a run of the project does; see *Native providers of an image*.
+`campc run FILE.wir` loads the modules the image imports from, as a run of the project does: the `-r` files named on
+the command line, and `std.wir` when the image imports `std`, found by the lookup above (`CAMP_HOME`, `campc.ini`, the
+installation beside `bin`). It reads the `camp.imports` lines of the image and of every module it loads, and accepts
+`--import` for the consumer's providers; see *Native providers of an image*. A run that ends in a trap prints the trap's
+sentence after the status line, as `run PROJECT` does.
 
 ## Native providers of an image
 

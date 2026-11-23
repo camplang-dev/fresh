@@ -432,50 +432,67 @@ bool compilationSelectImageImports(Compilation* compilation, ResolvedTarget* tar
 	return true;
 }
 
-/// The host target and the native providers `run FILE.wir` runs a program image with.
+/// A module a program image imports from, as its own `.wir` (`run FILE.wir`).
+public struct CompilerWirFileReference
+{
+	/// The name the program's imports give the module (`std` for the standard library).
+	const char[] name;
+	/// The module's complete image.
+	const byte[] image;
+	/// The module name the image's own metadata declares; empty skips the check that it equals [name].
+	const char[] declaredName;
+	/// The interface fingerprint the image's own metadata declares; empty skips the comparison with the importers'.
+	const char[] interfaceFingerprint;
+}
+
+/// The execution session of a program image read from disk, with the host target and the native providers it runs on.
 /// @remarks The providers are the command line's `--import` lines, then the lines the image's own build recorded in
-/// `camp.imports`, decided on this host from the image's flags and the host target's facts. [getSession] is null when
-/// no provider results, and [getTargetContext] is the host's context for the run. The object owns both.
-public escaped class CompilerWirFileImports
+/// `camp.imports`, decided on this host from the image's flags and the host target's facts. The object owns the
+/// session; when [succeeded] is false, [getFailure] says why.
+public escaped class CompilerWirFileExecution
 {
 	escaped CompilationExecution* execution;
-	escaped Wstn::TargetNativeImportSession* session;
-	bool selected;
+	escaped ExecutionSession* session;
 
-	CompilerWirFileImports(escaped CompilationExecution* execution, within this.allocator)
+	CompilerWirFileExecution(escaped CompilationExecution* execution, within this.allocator)
 	{
 		this.execution = execution;
 	}
 
-	~CompilerWirFileImports()
+	~CompilerWirFileExecution()
 	{
 		within (this.allocator) delete this.session;
 		within (this.allocator) delete this.execution;
 	}
 
-	/// Reports whether the providers were selected; when not, [getFailure] says why.
-	public bool succeeded() => this.selected;
+	/// Reports whether the session exists.
+	public bool succeeded() => this.session != null;
 
-	/// Returns the sentence that says which provider failed, empty when the selection succeeded.
-	public scoped(this) const char[] getFailure() => this.execution.importFailure[..this.execution.importFailureLength];
+	/// Returns the sentence that says which provider or module failed, empty when the session exists.
+	public scoped(this) const char[] getFailure()
+		=> this.execution.importFailureLength != 0
+			? this.execution.importFailure[..this.execution.importFailureLength]
+			: this.execution.linkFailure.getText();
 
-	/// Returns the providers' session, or null when the program needs none; the object keeps ownership.
-	public Wstn::TargetNativeImportSession* getSession() => this.session;
-
-	/// Returns the host's Waystone context, which the session's providers run under; the object keeps ownership.
-	public Wstn::TargetContext* getTargetContext()
-		=> (Wstn::TargetContext*)borrowResolvedTargetWaystoneContext(this.execution.target);
+	/// Returns the session; the object keeps ownership.
+	public ExecutionSession* getSession() => this.session;
 }
 
-/// Selects the native providers of the program image [image] on this host (`run FILE.wir`).
+/// Creates the session that runs the program image [image] on this host (`run FILE.wir`).
+/// - entryFunction: The function the run starts at (the image's `main`).
+/// - references: The modules the image imports from, which load beside it.
 /// - consumer: The providers the command line binds; they win over the image's lines for the same alias.
-/// @remarks Returns null when the host target cannot be resolved or memory runs out. The rules are those of
-/// `compilationSelectImageImports`: a line whose build named a file and which nobody supplies, and a library the host
-/// cannot open, fail the selection with a sentence.
-internal escaped CompilerWirFileImports* compilationSelectWirFileImports(
+/// @remarks Returns null when the host target cannot be resolved or memory runs out. The rules for native providers
+/// are those of `compilationSelectImageImports`: a line whose build named a file and which nobody supplies, and a
+/// library the host cannot open, fail with a sentence.
+internal escaped CompilerWirFileExecution* compilationCreateWirFileExecution(
 	CompilerService* service,
 	const byte[] image,
+	uint entryFunction,
+	const CompilerWirFileReference[] references,
 	const CompilationNativeImportInput[] consumer,
+	CancellationToken* cancellation,
+	ExecutionOptions options,
 	within allocator)
 {
 	ResolvedTargetCreateResult host = service.getTargetCatalog().resolveHostTarget();
@@ -487,56 +504,81 @@ internal escaped CompilerWirFileImports* compilationSelectWirFileImports(
 		delete host.target;
 		return null;
 	}
-	CompilerWirFileImports* imports = new CompilerWirFileImports((escaped)execution);
-	if (imports == null)
+	CompilerWirFileExecution* result = new CompilerWirFileExecution((escaped)execution);
+	if (result == null)
 	{
 		delete execution;
 		return null;
 	}
-	Wstn::TargetNativeImportSession* session = null;
-	imports.selected = executionSelectWirFileImports(service.getTargetCatalog(), execution, image, consumer, out session);
-	imports.session = (escaped)session;
-	return (escaped)imports;
-}
-
-// Decides the providers of [image] for [execution]'s target and opens their session; false, with the failure
-// sentence in [execution], when a line cannot be decided or a library cannot be opened.
-bool executionSelectWirFileImports(
-	TargetCatalog* catalog,
-	CompilationExecution* execution,
-	const byte[] image,
-	const CompilationNativeImportInput[] consumer,
-	out Wstn::TargetNativeImportSession* session,
-	within allocator)
-{
-	session = null;
+	if (references.length > COMPILATION_MAX_PROGRAM_REFERENCES)
+	{
+		compilationImportFailed(execution, "the program imports from more modules than a run can load");
+		return (escaped)result;
+	}
 	fixed Wstn::TargetNativeImportProvider[COMPILATION_MAX_NATIVE_IMPORTS] providers = default;
 	fixed char[8192] text = default;
-	uint cursor = 0;
-	uint count = 0;
+	uint providerCount = 0;
 	for (nuint index = 0; index < consumer.length; index++)
 	{
-		if (count == providers.length)
-			return compilationImportFailed(execution, "too many native providers");
-		providers[count++] = { consumer[index].name, consumer[index].path };
+		if (providerCount == providers.length)
+		{
+			compilationImportFailed(execution, "too many native providers");
+			return (escaped)result;
+		}
+		providers[providerCount++] = { consumer[index].name, consumer[index].path };
 	}
-	uint consumerCount = count;
-	CompilerMetadataOpenResult opened = openCompilerMetadataArtifact(image);
-	if (opened.succeeded())
+	uint consumerCount = providerCount;
+	uint textCursor = 0;
+	// The image's own lines, then those of each module it imports from: every module's build recorded what it needs.
+	for (uint imageIndex = 0; imageIndex <= references.length; imageIndex++)
 	{
+		CompilerMetadataOpenResult opened = openCompilerMetadataArtifact(
+			imageIndex == 0 ? image : references[imageIndex - 1].image);
+		if (!opened.succeeded())
+			continue;
 		CompilerMetadataArtifact* artifact = opened.getArtifact() finally delete;
 		uint rows = 0;
 		if (artifact.copyImportCount(out rows) == OK && rows != 0
-			&& !executionSelectRecordedImports(catalog, execution, artifact, providers, &count, consumerCount, text, &cursor))
-			return false;
+			&& !executionSelectRecordedImports(service.getTargetCatalog(), execution, artifact, providers[..], &providerCount,
+				consumerCount, text[..], &textCursor))
+			return (escaped)result;
 	}
-	if (count == 0)
-		return true;
-	Wstn::TargetOperationStatus status = default;
-	session = Wstn::TargetNativeImportSession.begin(providers[..count], out status);
+	fixed CampWirNativeImportProvider[COMPILATION_MAX_NATIVE_IMPORTS] imports = default;
+	for (uint index = 0; index < providerCount; index++)
+		imports[index] = { providers[index].name, providers[index].path };
+	fixed CampWirProgramReference[COMPILATION_MAX_PROGRAM_REFERENCES] linked = default;
+	for (uint index = 0; index < references.length; index++)
+		linked[index] = { references[index].name, references[index].image, references[index].declaredName,
+			references[index].interfaceFingerprint };
+	CampWirExecutionCreateResult created = createCampWirImageExecution(
+		image, entryFunction, linked[..references.length], execution.target, cancellation, imports[..providerCount],
+		(escaped)execution.target, options, &execution.linkFailure);
+	if (!created.succeeded())
+	{
+		if (created.getDiagnostic().getCode() == CampWirDiagnosticCode.NATIVE_LIBRARY_NOT_FOUND)
+			compilationImportFailed(execution, "a native library the program's providers name could not be opened");
+		else if (execution.linkFailure.length == 0)
+			compilationImportFailed(execution, "the program could not be started: ",
+				compilerDiagnosticCodeText(compilationSessionDiagnostic(created.getDiagnostic().getCode())));
+		return (escaped)result;
+	}
+	CampWirExecutionSession* wirSession = (escaped)created.getSession();
+	execution.forgetTarget();
+	CompilerServiceCore* core = service.borrowCompilationCore();
+	if (!core.tryRetain())
+	{
+		delete wirSession;
+		return (escaped)result;
+	}
+	ExecutionSession* session = new ExecutionSession(wirSession, (escaped)core, 0);
 	if (session == null)
-		return compilationImportFailed(execution, "a native library the program's providers name could not be opened");
-	return true;
+	{
+		core.release();
+		delete wirSession;
+		return (escaped)result;
+	}
+	result.session = (escaped)session;
+	return (escaped)result;
 }
 
 // Adds the lines of [artifact]'s `camp.imports` that the target of [execution] selects to [providers]. The image's flags,
@@ -631,6 +673,11 @@ bool executionSelectRecordedImports(
 		const char[] path = default;
 		if (!compilationLogicalLibraryPath(target, line.getLibrary(), text, cursor, out path))
 			return compilationImportFailed(execution, "native library of module '", moduleName, "' is too long");
+		// A name that needs no decoration is the library's own text, which the image's metadata owns; keep a copy.
+		uint pathStart = *cursor;
+		if (!compilationAppendText(text, cursor, path))
+			return compilationImportFailed(execution, "native library of module '", moduleName, "' is too long");
+		path = text[pathStart..*cursor];
 		fixed Wstn::TargetNativeImportProvider[1] probe = { { providerAlias, path } };
 		Wstn::TargetOperationStatus probeStatus = default;
 		Wstn::TargetNativeImportSession* probed = Wstn::TargetNativeImportSession.begin(probe[..], out probeStatus);

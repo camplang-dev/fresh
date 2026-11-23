@@ -179,9 +179,11 @@ server, the shared library) never names a target to run a program. `CompilationO
 is an optional override for tests only; it selects where a session runs, never what the build
 produces. The check that a root extern the target selects was lowered (`UNSUPPORTED_NATIVE_CALL`)
 also runs there, against the session's target.
-`CompilerService.selectWirFileImports` is the entry point of `campc run FILE.wir`: it takes the image's bytes and the
-command line's `--import` providers, resolves the host itself, decides the image's `camp.imports` lines against the
-host's facts, and returns an owner of the providers' session and the host context for the run. The CLI reads no target.
+`CompilerService.createWirFileExecution` is the entry point of `campc run FILE.wir`: it takes the image's bytes, its entry
+function, the `.wir` of the modules it imports from (the standard library among them, which the caller reads as `run
+APP.campbuild` does) and the command line's `--import` providers, resolves the host itself, decides the image's
+`camp.imports` lines against the host's facts, links the modules, and returns an owner of the execution session. The CLI
+reads no target.
 
 The returned `ExecutionSession` remains valid after its originating
 `Compilation` is deleted. Creation transfers the compilation-owned resolved

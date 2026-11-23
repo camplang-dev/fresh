@@ -10,8 +10,9 @@ differ the contract wins and this note is corrected.
 - **Camp already emits the edges.** `camp-wir` writes one `WIR_MODULE` import per
   `(provider, link name)` and one function export per visible callable (B9.5). A referenced
   project builds to its own `.wir`. `run APP.campbuild` still compiles the referenced projects
-  from source into the program's one image; `run APP.wir` of a consumer traps on its imports
-  (`campc: execution trapped with diagnostic 23`).
+  from source into the program's one image; `run APP.wir` of a consumer links the modules the image records (the
+  `-r` files, and `std.wir` found as a build finds it) and the native providers each one's build recorded (ticket 1ffb;
+  before it, the run loaded the root image alone and trapped on the first import).
 - **The loader links but nothing runs.** `linkWirRuntimeModules` validates, orders and binds
   each input, loads each one (`loadVerified`), and records the active edges. Its results are
   only inspected by tests.
