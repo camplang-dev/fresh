@@ -951,7 +951,7 @@ bootstrap's server has it:
 | Cheap re-analysis | A consumer project is not re-analyzed when a referenced library is edited (ticket 01de, 9bd3) | n/a (different model) |
 | Trace logs | No durations or debounce events | has some |
 | Run CodeLens, runner diagnostics | Test mode is chosen by `TEST_MODULE` text in a source, not by test discovery | richer discovery |
-| Diagnostics | A syntax error in one file: the CLI and the server differ (Q-68 item 3) | n/a |
+| Diagnostics | A syntax error in one file: `campc build` stops after the syntax errors, the server also publishes the semantic errors of the other files (ruled to stay, steering 48; the README states the rule). The bootstrap's server published nothing for the same two-file project (`beta/tmp/syn`), so no comparison is possible | n/a |
 
 **Memory.** `tmp/memory/memory.py` opens a copy of the `ext-json` project (trace off), then repeats a round of 10 edits (insert and delete one
 character, so the text stays the same size) followed by a hover, a document-symbol and a references request; it prints the
@@ -983,7 +983,8 @@ functions and 2.7x under the ceiling, so a medium project fits; a project with m
   golden, the standard library with its tests, the three Ext packages, the probes), and every written file hashes the same on
   all three hosts. The only differences are three inputs (`ext-json`, `ext-argparser`, `ext-ansiterm`), and only in a diagnostic
   line that names where the compiler looks for `campc.ini` and `std.wir` (the platform's `bin` folder name and drive
-  root); no output byte differs. `compare-outputs.sh` normalizes the repository path, not that folder name.
+  root). That line is in the diagnostic text a run prints (the `build` and `test --list` diagnostics of the record); no `.wir` and
+  no generated file differs by a byte, so PC-5 holds. `compare-outputs.sh` normalizes the repository path, not that folder name.
 - **PC-6**: three `--nostdlib` programs built on macOS (`tmp/b910/pc6`: a log and an exit code, a recursive call, a struct
   with `sizeof`) run with `campc run X.wir` on Windows and WSL with the macOS output and exit codes (11, 165, 245).
 - **Defects the checks found and fixed**: `build-release.ps1` failed on a tree that is not a git checkout (stderr text raised

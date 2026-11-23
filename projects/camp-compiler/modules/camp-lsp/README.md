@@ -23,7 +23,9 @@ lowers nothing.
   sources list it; a document no build file lists gets an empty diagnostic list.
 - The analysis is the command line's (`analyzeCampCliProject` in `camp-cli`, which loads the build model and references
   from disk and overlays the open documents' text), so the diagnostics are the ones `campc build` reports; a test
-  compares the two. Each project is analyzed 500 ms after its last change (an open or a save at once); the host calls
+  compares the two. Where both report an error, the message and the position are the same; the server may report more
+  than a stopped build: a project with a syntax error in one file still gets its semantic errors, where `campc build` stops after
+  the syntax errors. Each project is analyzed 500 ms after its last change (an open or a save at once); the host calls
   `tick(nowMs)` and asks `getNextDueMs` when to call again.
 
 ## Capabilities
