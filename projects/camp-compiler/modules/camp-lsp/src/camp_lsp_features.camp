@@ -1,0 +1,459 @@
+using Ext;
+
+namespace Camp;
+
+/// The most locations a references request returns.
+inline uint LSP_MAX_REFERENCES = 5000;
+
+/// The most symbols a workspace symbol request returns.
+inline uint LSP_MAX_WORKSPACE_SYMBOLS = 1000;
+
+// The conversions of the navigation requests: each reads the request's parameters, asks one query of the analysis and
+// writes the result value of the answer. A request that finds nothing writes `null`, as the protocol says.
+
+// Finds the document, analysis, document id and byte offset a position request names.
+bool prepareLspPosition(
+	LspWorkspace* workspace,
+	JsonView parameters,
+	out LspDocument* document,
+	out ProjectAnalysis* analysis,
+	out DocumentId id,
+	out uint offset)
+{
+	document = null;
+	analysis = null;
+	id = (DocumentId)0;
+	offset = 0;
+	JsonView textDocument = default;
+	JsonView position = default;
+	List<char>* uri = new List<char>() finally delete;
+	int line = 0;
+	int character = 0;
+	if (!findLspProperty(parameters, "textDocument", out textDocument) || !readLspString(textDocument, "uri", uri)
+		|| !findLspProperty(parameters, "position", out position) || !readLspInt(position, "line", out line)
+		|| !readLspInt(position, "character", out character))
+		return false;
+	document = workspace.findDocument(uri.view());
+	if (document == null)
+		return false;
+	analysis = workspace.analysisFor(document);
+	if (analysis == null)
+		return false;
+	LspProject* owner = workspace.getProject(document.project);
+	id = owner.current.findDocument(document.path);
+	if ((uint)id == 0)
+		return false;
+	const char[] source = document.view();
+	SourceLineIndex* index = SourceLineIndex.begin(source) finally delete;
+	if (index == null)
+		return false;
+	offset = index.offsetAt(source, { (uint)line, (uint)character });
+	return true;
+}
+
+// Copies the text of [id] in [analysis]; the caller deletes it.
+escaped char[] copyLspAnalysisText(ProjectAnalysis* analysis, DocumentId id, within Allocator* allocator)
+{
+	uint required = 0;
+	analysis.copyDocumentText(id, default, out required);
+	char[] text = new char[required];
+	if (required != 0 && text.elements == null)
+		return (escaped char[])text;
+	if (analysis.copyDocumentText(id, text, out required) != OperationStatus.OK)
+	{
+		delete text;
+		return default;
+	}
+	return (escaped char[])text;
+}
+
+// Resolves [location] to the URI of its document and its editor range; false when the document's text is unavailable.
+bool resolveLspLocation(
+	LspWorkspace* workspace,
+	uint project,
+	ProjectAnalysis* analysis,
+	SourceLocation location,
+	List<char>* uri,
+	out SourcePosition start,
+	out SourcePosition end,
+	within Allocator* allocator)
+{
+	start = default;
+	end = default;
+	char[] text = copyLspAnalysisText(analysis, location.document) finally delete;
+	if (text.elements == null)
+		return false;
+	SourceLineIndex* index = SourceLineIndex.begin(text) finally delete;
+	if (index == null)
+		return false;
+	start = index.positionAt(text, location.span.start);
+	end = index.positionAt(text, location.span.start + location.span.length);
+	uri.clear();
+	if (analysis.isExternalDocument(location.document))
+	{
+		uint required = 0;
+		analysis.copyDocumentUri(location.document, default, out required);
+		char[] name = new char[required] finally delete;
+		if (required != 0 && name.elements == null)
+			return false;
+		if (analysis.copyDocumentUri(location.document, name, out required) != OperationStatus.OK)
+			return false;
+		uri.addRange(name);
+		workspace.rememberVirtualDocument(uri.view(), project, location.document);
+		return true;
+	}
+	const char[] path = default;
+	if (!workspace.findDocumentPath(project, location.document, out path))
+		return false;
+	return lspPathToUri(path, uri);
+}
+
+// Writes `{"uri":...,"range":...}` for [location]; false (nothing written) when it cannot be resolved.
+bool writeLspLocation(
+	JsonWriter* writer,
+	LspWorkspace* workspace,
+	uint project,
+	ProjectAnalysis* analysis,
+	SourceLocation location,
+	within Allocator* allocator)
+{
+	List<char>* uri = new List<char>() finally delete;
+	SourcePosition start = default;
+	SourcePosition end = default;
+	if (!resolveLspLocation(workspace, project, analysis, location, uri, out start, out end))
+		return false;
+	writer.writeObjectStart();
+	writer.writeName("uri");
+	writer.write(uri.view());
+	writer.writeName("range");
+	writeLspRange(writer, start, end);
+	writer.writeObjectEnd();
+	return true;
+}
+
+// The LSP `SymbolKind` of a symbol.
+// [ownerIsType] says a member is written in a type, so it is a method or field and not a function of a namespace.
+int lspSymbolKind(QuerySymbol symbol, bool ownerIsType)
+{
+	switch (symbol.kind)
+	{
+		case NAMESPACE: return 3;
+		case STRUCT: return 23;
+		case NEWTYPE: return 23;
+		case PARAMS_TYPE: return 23;
+		case CLASS: return 5;
+		case INTERFACE: return 11;
+		case ENUM: return 10;
+		case ENUM_VALUE: return 22;
+		case MEMBER: return ownerIsType ? 6 : 12;
+		case OVERLOAD: return ownerIsType ? 6 : 12;
+		case GENERIC_PARAMETER: return 26;
+		case LOCAL: return 13;
+		case PARAMETER: return 13;
+		default: return 5;
+	}
+}
+
+/// Answers `textDocument/hover`: the symbol's spelling in a `camp` fence, then its summary.
+internal void answerLspHover(LspWorkspace* workspace, JsonView parameters, JsonWriter* writer, within Allocator* allocator)
+{
+	LspDocument* document = null;
+	ProjectAnalysis* analysis = null;
+	DocumentId id = (DocumentId)0;
+	uint offset = 0;
+	if (!prepareLspPosition(workspace, parameters, out document, out analysis, out id, out offset))
+	{
+		writer.writeNull();
+		return;
+	}
+	QuerySymbol symbol = analysis.symbolAt(id, offset);
+	if (!symbol.found)
+	{
+		writer.writeNull();
+		return;
+	}
+	uint required = 0;
+	analysis.copySymbolDisplay(symbol, default, out required);
+	char[] display = new char[required] finally delete;
+	if (required == 0 || display.elements == null || analysis.copySymbolDisplay(symbol, display, out required) != OperationStatus.OK)
+	{
+		writer.writeNull();
+		return;
+	}
+	List<char>* markdown = new List<char>() finally delete;
+	markdown.addRange("```camp\n");
+	markdown.addRange(display);
+	markdown.addRange("\n```");
+	analysis.getSummary(symbol.symbol, default, out required);
+	char[] summary = new char[required] finally delete;
+	if (required != 0 && summary.elements != null && analysis.getSummary(symbol.symbol, summary, out required) == OperationStatus.OK)
+	{
+		markdown.addRange("\n\n");
+		markdown.addRange(summary);
+	}
+	writer.writeObjectStart();
+	writer.writeName("contents");
+	writer.writeObjectStart();
+	writer.writeName("kind");
+	writer.write("markdown");
+	writer.writeName("value");
+	writer.write(markdown.view());
+	writer.writeObjectEnd();
+	writer.writeObjectEnd();
+}
+
+/// Answers `textDocument/definition` with one location; a referenced module's projection is a `camp-metadata:` URI.
+internal void answerLspDefinition(LspWorkspace* workspace, JsonView parameters, JsonWriter* writer, within Allocator* allocator)
+{
+	LspDocument* document = null;
+	ProjectAnalysis* analysis = null;
+	DocumentId id = (DocumentId)0;
+	uint offset = 0;
+	if (!prepareLspPosition(workspace, parameters, out document, out analysis, out id, out offset))
+	{
+		writer.writeNull();
+		return;
+	}
+	QuerySymbol symbol = analysis.definitionAt(id, offset);
+	if (!symbol.found || symbol.kind == QuerySymbolKind.KEYWORD)
+	{
+		writer.writeNull();
+		return;
+	}
+	// Written to a scratch list first, so a location that cannot be resolved leaves a `null` and not half an object.
+	List<char>* scratch = new List<char>() finally delete;
+	JsonWriter inner = default;
+	initJsonWriter(out inner, scratch.CharWriter);
+	if (!writeLspLocation(&inner, workspace, document.project, analysis, symbol.nameLocation, allocator))
+	{
+		writer.writeNull();
+		return;
+	}
+	JsonView raw = { scratch.view() };
+	writer.write(raw);
+}
+
+/// Answers `textDocument/references`: every use of the symbol under the position, the declaration when the context asks.
+internal void answerLspReferences(LspWorkspace* workspace, JsonView parameters, JsonWriter* writer, within Allocator* allocator)
+{
+	LspDocument* document = null;
+	ProjectAnalysis* analysis = null;
+	DocumentId id = (DocumentId)0;
+	uint offset = 0;
+	if (!prepareLspPosition(workspace, parameters, out document, out analysis, out id, out offset))
+	{
+		writer.writeNull();
+		return;
+	}
+	QuerySymbol symbol = analysis.symbolAt(id, offset);
+	if (!symbol.found || symbol.kind == QuerySymbolKind.KEYWORD)
+	{
+		writer.writeNull();
+		return;
+	}
+	bool includeDeclaration = false;
+	JsonView context = default;
+	JsonView flag = default;
+	if (findLspProperty(parameters, "context", out context) && findLspProperty(context, "includeDeclaration", out flag))
+		includeDeclaration = flag.isTrue();
+	QueryLimits limits = default;
+	limits.maxResults = LSP_MAX_REFERENCES;
+	SourceLocation[] locations = new SourceLocation[LSP_MAX_REFERENCES] finally delete;
+	if (locations.elements == null)
+	{
+		writer.writeNull();
+		return;
+	}
+	uint required = 0;
+	OperationStatus status = symbol.kind == QuerySymbolKind.LOCAL || symbol.kind == QuerySymbolKind.PARAMETER
+		? analysis.findLocalReferences(symbol, includeDeclaration, limits, locations, out required)
+		: analysis.findReferences(symbol.symbol, includeDeclaration, limits, locations, out required);
+	if (status != OperationStatus.OK && status != OperationStatus.BUFFER_TOO_SMALL)
+	{
+		writer.writeNull();
+		return;
+	}
+	writer.writeArrayStart();
+	for (uint number = 0; number < required && number < LSP_MAX_REFERENCES; number++)
+		writeLspLocation(writer, workspace, document.project, analysis, locations[number], allocator);
+	writer.writeArrayEnd();
+}
+
+// Writes the outline entries of [symbols] whose owner is [parent]; with [roots] set, those whose owner is not in the list.
+void writeLspOutline(
+	JsonWriter* writer,
+	QuerySymbol[] symbols,
+	uint count,
+	SymbolId parent,
+	bool roots,
+	const char[] text,
+	SourceLineIndex* index)
+{
+	for (uint number = 0; number < count; number++)
+	{
+		QuerySymbol symbol = symbols[number];
+		if (symbol.name.length == 0)
+			continue;
+		bool listed = false;
+		for (uint other = 0; other < count && !listed; other++)
+			listed = (uint)symbol.owner != 0 && symbols[other].symbol == symbol.owner;
+		if (roots ? listed : symbol.owner != parent)
+			continue;
+		writeLspOutlineEntry(writer, symbols, count, symbol, text, index);
+	}
+}
+
+void writeLspOutlineEntry(
+	JsonWriter* writer,
+	QuerySymbol[] symbols,
+	uint count,
+	QuerySymbol symbol,
+	const char[] text,
+	SourceLineIndex* index)
+{
+	SourcePosition start = index.positionAt(text, symbol.declaration.span.start);
+	SourcePosition end = index.positionAt(text, symbol.declaration.span.start + symbol.declaration.span.length);
+	SourcePosition nameStart = index.positionAt(text, symbol.nameLocation.span.start);
+	SourcePosition nameEnd = index.positionAt(text, symbol.nameLocation.span.start + symbol.nameLocation.span.length);
+	writer.writeObjectStart();
+	writer.writeName("name");
+	writer.write(symbol.name);
+	bool ownerIsType = false;
+	for (uint other = 0; other < count; other++)
+		if (symbols[other].symbol == symbol.owner && (uint)symbol.owner != 0)
+			ownerIsType = symbols[other].kind == QuerySymbolKind.STRUCT || symbols[other].kind == QuerySymbolKind.CLASS
+				|| symbols[other].kind == QuerySymbolKind.INTERFACE || symbols[other].kind == QuerySymbolKind.ENUM
+				|| symbols[other].kind == QuerySymbolKind.NEWTYPE || symbols[other].kind == QuerySymbolKind.PARAMS_TYPE;
+	writer.writeName("kind");
+	writer.write(lspSymbolKind(symbol, ownerIsType));
+	writer.writeName("range");
+	writeLspRange(writer, start, end);
+	writer.writeName("selectionRange");
+	writeLspRange(writer, nameStart, nameEnd);
+	writer.writeName("children");
+	writer.writeArrayStart();
+	writeLspOutline(writer, symbols, count, symbol.symbol, false, text, index);
+	writer.writeArrayEnd();
+	writer.writeObjectEnd();
+}
+
+/// Answers `textDocument/documentSymbol` with the document's declarations as a tree.
+internal void answerLspDocumentSymbols(LspWorkspace* workspace, JsonView parameters, JsonWriter* writer, within Allocator* allocator)
+{
+	JsonView textDocument = default;
+	List<char>* uri = new List<char>() finally delete;
+	if (!findLspProperty(parameters, "textDocument", out textDocument) || !readLspString(textDocument, "uri", uri))
+	{
+		writer.writeNull();
+		return;
+	}
+	LspDocument* document = workspace.findDocument(uri.view());
+	ProjectAnalysis* analysis = document == null ? null : workspace.analysisFor(document);
+	LspProject* owner = document == null ? null : workspace.getProject(document.project);
+	DocumentId id = analysis == null ? (DocumentId)0 : owner.current.findDocument(document.path);
+	if (analysis == null || (uint)id == 0)
+	{
+		writer.writeNull();
+		return;
+	}
+	uint count = analysis.getDocumentSymbolCount(id);
+	QuerySymbol[] symbols = new QuerySymbol[count] finally delete;
+	if (count != 0 && symbols.elements == null)
+	{
+		writer.writeNull();
+		return;
+	}
+	for (uint number = 0; number < count; number++)
+		symbols[number] = analysis.getDocumentSymbol(id, number);
+	const char[] source = document.view();
+	SourceLineIndex* index = SourceLineIndex.begin(source) finally delete;
+	writer.writeArrayStart();
+	if (index != null)
+		writeLspOutline(writer, symbols, count, (SymbolId)0, true, source, index);
+	writer.writeArrayEnd();
+}
+
+/// Answers `workspace/symbol` with the matching declarations of every analyzed project, at most [LSP_MAX_WORKSPACE_SYMBOLS].
+internal void answerLspWorkspaceSymbols(LspWorkspace* workspace, JsonView parameters, JsonWriter* writer, within Allocator* allocator)
+{
+	List<char>* query = new List<char>() finally delete;
+	readLspString(parameters, "query", query);
+	QuerySymbol[] results = new QuerySymbol[LSP_MAX_WORKSPACE_SYMBOLS] finally delete;
+	writer.writeArrayStart();
+	uint written = 0;
+	for (uint project = 1; results.elements != null && project <= workspace.getProjectCount() && written < LSP_MAX_WORKSPACE_SYMBOLS; project++)
+	{
+		ProjectAnalysis* analysis = workspace.analysisOfProject(project);
+		if (analysis == null)
+			continue;
+		QueryLimits limits = default;
+		limits.maxResults = LSP_MAX_WORKSPACE_SYMBOLS - written;
+		uint required = 0;
+		OperationStatus status = analysis.findWorkspaceSymbols(query.view(), limits, results, out required);
+		if (status != OperationStatus.OK && status != OperationStatus.BUFFER_TOO_SMALL)
+			continue;
+		for (uint number = 0; number < required && number < limits.maxResults; number++)
+			written += writeLspSymbolInformation(writer, workspace, project, analysis, results[number], allocator);
+	}
+	writer.writeArrayEnd();
+}
+
+// Writes one `SymbolInformation`; returns 1 when it was written, 0 when the symbol has no usable location.
+uint writeLspSymbolInformation(
+	JsonWriter* writer,
+	LspWorkspace* workspace,
+	uint project,
+	ProjectAnalysis* analysis,
+	QuerySymbol symbol,
+	within Allocator* allocator)
+{
+	if (symbol.name.length == 0)
+		return 0;
+	List<char>* uri = new List<char>() finally delete;
+	SourcePosition start = default;
+	SourcePosition end = default;
+	if (!resolveLspLocation(workspace, project, analysis, symbol.nameLocation, uri, out start, out end))
+		return 0;
+	writer.writeObjectStart();
+	writer.writeName("name");
+	writer.write(symbol.name);
+	writer.writeName("kind");
+	writer.write(lspSymbolKind(symbol, false));
+	writer.writeName("location");
+	writer.writeObjectStart();
+	writer.writeName("uri");
+	writer.write(uri.view());
+	writer.writeName("range");
+	writeLspRange(writer, start, end);
+	writer.writeObjectEnd();
+	writer.writeObjectEnd();
+	return 1;
+}
+
+/// Answers the custom request `camp/virtualDocument` with `{"text": ...}` for a `camp-metadata:` URI a definition returned.
+internal void answerLspVirtualDocument(LspWorkspace* workspace, JsonView parameters, JsonWriter* writer, within Allocator* allocator)
+{
+	List<char>* uri = new List<char>() finally delete;
+	if (!readLspString(parameters, "uri", uri))
+	{
+		writer.writeNull();
+		return;
+	}
+	LspVirtualDocument* known = workspace.findVirtualDocument(uri.view());
+	ProjectAnalysis* analysis = known == null ? null : workspace.analysisOfProject(known.project);
+	if (analysis == null)
+	{
+		writer.writeNull();
+		return;
+	}
+	char[] text = copyLspAnalysisText(analysis, known.document) finally delete;
+	if (text.elements == null)
+	{
+		writer.writeNull();
+		return;
+	}
+	writer.writeObjectStart();
+	writer.writeName("text");
+	writer.write(text);
+	writer.writeObjectEnd();
+}

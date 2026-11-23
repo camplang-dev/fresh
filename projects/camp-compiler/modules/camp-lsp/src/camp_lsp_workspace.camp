@@ -15,6 +15,8 @@ internal escaped class LspDocument
 	escaped char[] path;
 	List<char>* text;
 	int version;
+	/// Counts the changes of the text, so a request can tell the text it was read against has moved on.
+	uint revision;
 	/// The 1-based position in the workspace's projects, or zero for a document no build file lists.
 	uint project;
 
@@ -24,6 +26,7 @@ internal escaped class LspDocument
 		this.path = (escaped char[])copyLspText(path);
 		this.text = new List<char>();
 		this.version = version;
+		this.revision = 0;
 		this.project = 0;
 	}
 
@@ -51,6 +54,8 @@ internal escaped class LspProject
 	escaped char[] buildPath;
 	CampCliEditorProject* current;
 	bool scheduled;
+	/// True while [current] answers for the text of every open document.
+	bool fresh;
 	ulong dueMs;
 
 	LspProject(const char[] buildPath, within this.allocator)
@@ -68,6 +73,26 @@ internal escaped class LspProject
 	}
 }
 
+/// A referenced module's projection that a definition answered, so a later `camp/virtualDocument` request can name it.
+internal escaped class LspVirtualDocument
+{
+	escaped char[] uri;
+	uint project;
+	DocumentId document;
+
+	LspVirtualDocument(const char[] uri, uint project, DocumentId document, within this.allocator)
+	{
+		this.uri = (escaped char[])copyLspText(uri);
+		this.project = project;
+		this.document = document;
+	}
+
+	~LspVirtualDocument()
+	{
+		within (this.allocator) delete this.uri;
+	}
+}
+
 /// The documents and projects of one session, and the analysis that answers for them.
 /// @remarks A document belongs to the first build file above it, nearest directory first and by name within a
 /// directory, whose sources list it. Every change of a document of a project schedules that project's analysis
@@ -78,11 +103,16 @@ internal escaped class LspWorkspace
 	CompilerService* service;
 	List<LspDocument*>* documents;
 	List<LspProject*>* projects;
+	List<LspVirtualDocument*>* virtualDocuments;
+	/// Counts every change of the set of documents and of their text.
+	uint edits;
 
 	LspWorkspace(within this.allocator)
 	{
 		this.documents = new List<LspDocument*>();
 		this.projects = new List<LspProject*>();
+		this.virtualDocuments = new List<LspVirtualDocument*>();
+		this.edits = 0;
 		CompilerServiceCreateResult created = CompilerService.begin({ BATCH_LEGACY, 0 });
 		this.service = created.succeeded() ? created.service : null;
 	}
@@ -95,8 +125,11 @@ internal escaped class LspWorkspace
 				delete this.documents.getItem(index);
 			for (nuint index = 0; index < this.projects.getLength(); index++)
 				delete this.projects.getItem(index);
+			for (nuint index = 0; index < this.virtualDocuments.getLength(); index++)
+				delete this.virtualDocuments.getItem(index);
 			delete this.documents;
 			delete this.projects;
+			delete this.virtualDocuments;
 			delete this.service;
 		}
 	}
@@ -114,6 +147,8 @@ internal escaped class LspWorkspace
 		}
 		return null;
 	}
+
+	internal uint getProjectCount() => (uint)this.projects.getLength();
 
 	internal LspProject* getProject(uint project) => project == 0 ? null : this.projects.getItem(project - 1);
 
@@ -135,6 +170,7 @@ internal escaped class LspWorkspace
 		if (document == null)
 			return null;
 		document.text.addRange(text);
+		this.edits++;
 		this.documents.add(document);
 		document.project = this.assignProject(document);
 		this.schedule(document.project, nowMs);
@@ -178,6 +214,8 @@ internal escaped class LspWorkspace
 			document.text.addRange(replacement.view(), start);
 		}
 		document.version = version;
+		document.revision++;
+		this.edits++;
 		this.schedule(document.project, nowMs + LSP_DEBOUNCE_MS);
 		return true;
 	}
@@ -192,6 +230,7 @@ internal escaped class LspWorkspace
 	internal void close(LspDocument* document, ulong nowMs)
 	{
 		uint project = document.project;
+		this.edits++;
 		for (nuint index = 0; index < this.documents.getLength(); index++)
 			if (this.documents.getItem(index) == document)
 			{
@@ -267,6 +306,7 @@ internal escaped class LspWorkspace
 			delete owner.current;
 		}
 		owner.current = analyzed;
+		owner.fresh = true;
 	}
 
 	/// Writes the diagnostics of [document] as the JSON array of an LSP `publishDiagnostics`.
@@ -291,12 +331,76 @@ internal escaped class LspWorkspace
 		writer.writeArrayEnd();
 	}
 
+	/// Returns the analysis that answers for [document]: its project's, analyzed first when the project has none or a change
+	/// is waiting for its debounce, so a request never answers from older text. Null when the document has no project.
+	internal ProjectAnalysis* analysisFor(LspDocument* document)
+	{
+		return this.analysisOfProject(document.project);
+	}
+
+	/// Returns the up-to-date analysis of [project], or null when it has none.
+	internal ProjectAnalysis* analysisOfProject(uint project)
+	{
+		LspProject* owner = this.getProject(project);
+		if (owner == null)
+			return null;
+		if (owner.current == null || !owner.fresh)
+			this.analyze(project);
+		return owner.current == null ? null : owner.current.getAnalysis();
+	}
+
+	/// Finds the path of the file of [id] in [project]'s analysis.
+	internal bool findDocumentPath(uint project, DocumentId id, out unscoped const char[] path)
+	{
+		path = default;
+		LspProject* owner = this.getProject(project);
+		if (owner == null || owner.current == null)
+			return false;
+		for (uint index = 0; index < owner.current.getDocumentCount(); index++)
+		{
+			CampCliEditorDocumentPath entry = owner.current.getDocument(index);
+			if (entry.document == id)
+			{
+				path = (unscoped(this))entry.path;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/// Remembers that [uri] names the projection [document] of [project], for `camp/virtualDocument`.
+	internal void rememberVirtualDocument(const char[] uri, uint project, DocumentId document)
+	{
+		for (nuint index = 0; index < this.virtualDocuments.getLength(); index++)
+		{
+			LspVirtualDocument* known = this.virtualDocuments.getItem(index);
+			if (known.uri.compareTo(uri) == 0)
+			{
+				known.project = project;
+				known.document = document;
+				return;
+			}
+		}
+		LspVirtualDocument* added = within (this.allocator) new LspVirtualDocument(uri, project, document);
+		if (added != null)
+			this.virtualDocuments.add(added);
+	}
+
+	internal LspVirtualDocument* findVirtualDocument(const char[] uri)
+	{
+		for (nuint index = 0; index < this.virtualDocuments.getLength(); index++)
+			if (this.virtualDocuments.getItem(index).uri.compareTo(uri) == 0)
+				return this.virtualDocuments.getItem(index);
+		return null;
+	}
+
 	void schedule(uint project, ulong dueMs)
 	{
 		LspProject* owner = this.getProject(project);
 		if (owner == null)
 			return;
 		owner.scheduled = true;
+		owner.fresh = false;
 		owner.dueMs = dueMs;
 	}
 

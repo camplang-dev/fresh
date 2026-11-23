@@ -2,6 +2,14 @@ using Ext;
 
 namespace Camp;
 
+// Reports whether [method] is a request the server answers from the analysis.
+bool isLspFeatureRequest(const char[] method)
+{
+	return method.compareTo("textDocument/hover") == 0 || method.compareTo("textDocument/definition") == 0
+		|| method.compareTo("textDocument/references") == 0 || method.compareTo("textDocument/documentSymbol") == 0
+		|| method.compareTo("workspace/symbol") == 0 || method.compareTo("camp/virtualDocument") == 0;
+}
+
 /// The JSON-RPC error codes the server answers with.
 public enum LspErrorCode: int
 {
@@ -39,6 +47,7 @@ public escaped class LspServer
 	List<char>* message;
 	List<char>* output;
 	LspWorkspace* workspace;
+	List<LspPendingRequest*>* pending;
 	LspServerState state;
 	int exitCode;
 
@@ -50,6 +59,7 @@ public escaped class LspServer
 		this.message = new List<char>();
 		this.output = new List<char>();
 		this.workspace = new LspWorkspace();
+		this.pending = new List<LspPendingRequest*>();
 		this.state = UNINITIALIZED;
 		this.exitCode = 0;
 	}
@@ -62,6 +72,9 @@ public escaped class LspServer
 			delete this.body;
 			delete this.message;
 			delete this.output;
+			for (nuint index = 0; index < this.pending.getLength(); index++)
+				delete this.pending.getItem(index);
+			delete this.pending;
 			delete this.workspace;
 		}
 	}
@@ -89,6 +102,7 @@ public escaped class LspServer
 				this.handleMessage(text, nowMs);
 			}
 		}
+		this.runRequests();
 		this.runDue(nowMs);
 	}
 
@@ -173,10 +187,10 @@ public escaped class LspServer
 			this.replyError(id, hasId, INVALID_REQUEST, "Invalid Request: method is a string");
 			return;
 		}
-		this.dispatch(method.asStringEscaped(), id, hasId, parameters, hasParameters, nowMs);
+		this.dispatch(text, method.asStringEscaped(), id, hasId, parameters, hasParameters, nowMs);
 	}
 
-	void dispatch(const char[] method, JsonView id, bool isRequest, JsonView parameters, bool hasParameters, ulong nowMs)
+	void dispatch(const char[] message, const char[] method, JsonView id, bool isRequest, JsonView parameters, bool hasParameters, ulong nowMs)
 	{
 		if (method.compareTo("exit") == 0)
 		{
@@ -209,6 +223,17 @@ public escaped class LspServer
 		}
 		if (!isRequest && hasParameters && this.handleDocumentNotification(method, parameters, nowMs))
 			return;
+		if (!isRequest && method.compareTo("$/cancelRequest") == 0)
+		{
+			if (hasParameters)
+				this.cancelRequest(parameters);
+			return;
+		}
+		if (isRequest && isLspFeatureRequest(method))
+		{
+			this.queueRequest(message, id, method, parameters, hasParameters);
+			return;
+		}
 		if (method.compareTo("shutdown") == 0 && isRequest)
 		{
 			this.state = SHUTTING_DOWN;
@@ -220,6 +245,112 @@ public escaped class LspServer
 		// An unknown notification is ignored, as the protocol says; an unknown request is an error.
 		if (isRequest)
 			this.replyError(id, true, METHOD_NOT_FOUND, "Method not found");
+	}
+
+	// Holds a navigation request until every message already received has been handled.
+	void queueRequest(const char[] message, JsonView id, const char[] method, JsonView parameters, bool hasParameters)
+	{
+		List<char>* uri = new List<char>() finally delete;
+		uint revision = this.workspace.edits;
+		if (method.compareTo("workspace/symbol") != 0 && method.compareTo("camp/virtualDocument") != 0)
+		{
+			JsonView textDocument = default;
+			if (!hasParameters || !findLspProperty(parameters, "textDocument", out textDocument) || !readLspString(textDocument, "uri", uri))
+			{
+				this.replyError(id, true, INVALID_PARAMS, "Invalid params: textDocument.uri is required");
+				return;
+			}
+			LspDocument* document = this.workspace.findDocument(uri.view());
+			if (document == null)
+			{
+				this.replyNull(id);
+				return;
+			}
+			revision = document.revision;
+		}
+		else
+			uri.clear();
+		LspPendingRequest* request = within (this.allocator) new LspPendingRequest(message, uri.view(), revision);
+		if (request == null)
+		{
+			this.replyError(id, true, INTERNAL_ERROR, "Internal error: out of memory");
+			return;
+		}
+		this.pending.add(request);
+	}
+
+	// Answers the queued request with the id of a `$/cancelRequest` as cancelled, unrun.
+	void cancelRequest(JsonView parameters)
+	{
+		JsonView target = default;
+		if (!findLspProperty(parameters, "id", out target))
+			return;
+		for (nuint index = 0; index < this.pending.getLength(); index++)
+		{
+			LspPendingRequest* request = this.pending.getItem(index);
+			JsonView root = { request.message };
+			JsonView id = default;
+			if (!findLspProperty(root, "id", out id) || id.span().compareTo(target.span()) != 0)
+				continue;
+			this.replyError(id, true, REQUEST_CANCELLED, "Request cancelled");
+			this.pending.remove(index);
+			within (this.allocator) delete request;
+			return;
+		}
+	}
+
+	// Runs the queued requests in order, each against the text as it stands.
+	void runRequests()
+	{
+		while (this.pending.getLength() != 0)
+		{
+			LspPendingRequest* request = this.pending.getItem(0);
+			this.pending.remove(0);
+			this.answerRequest(request);
+			within (this.allocator) delete request;
+		}
+	}
+
+	void answerRequest(LspPendingRequest* request)
+	{
+		JsonView root = { request.message };
+		JsonView id = default;
+		JsonView method = default;
+		JsonView parameters = default;
+		findLspProperty(root, "id", out id);
+		findLspProperty(root, "method", out method);
+		findLspProperty(root, "params", out parameters);
+		bool stale = false;
+		if (request.uri.length == 0)
+			stale = this.workspace.edits != request.revision;
+		else
+		{
+			LspDocument* document = this.workspace.findDocument(request.uri);
+			stale = document == null || document.revision != request.revision;
+		}
+		if (stale)
+		{
+			this.replyError(id, true, CONTENT_MODIFIED, "Content modified: the document changed after the request was read");
+			return;
+		}
+		const char[] name = method.asStringEscaped();
+		JsonWriter writer = default;
+		initJsonWriter(out writer, this.beginMessage());
+		this.writeResultHead(&writer, id);
+		if (name.compareTo("textDocument/hover") == 0)
+			answerLspHover(this.workspace, parameters, &writer);
+		else if (name.compareTo("textDocument/definition") == 0)
+			answerLspDefinition(this.workspace, parameters, &writer);
+		else if (name.compareTo("textDocument/references") == 0)
+			answerLspReferences(this.workspace, parameters, &writer);
+		else if (name.compareTo("textDocument/documentSymbol") == 0)
+			answerLspDocumentSymbols(this.workspace, parameters, &writer);
+		else if (name.compareTo("workspace/symbol") == 0)
+			answerLspWorkspaceSymbols(this.workspace, parameters, &writer);
+		else
+			answerLspVirtualDocument(this.workspace, parameters, &writer);
+		writer.writeObjectEnd();
+		this.endMessage();
 	}
 
 	// Handles the document notifications; false when [method] is not one of them.
@@ -352,6 +483,16 @@ public escaped class LspServer
 		writer.write(false);
 		writer.writeObjectEnd();
 		writer.writeObjectEnd();
+		writer.writeName("hoverProvider");
+		writer.write(true);
+		writer.writeName("definitionProvider");
+		writer.write(true);
+		writer.writeName("referencesProvider");
+		writer.write(true);
+		writer.writeName("documentSymbolProvider");
+		writer.write(true);
+		writer.writeName("workspaceSymbolProvider");
+		writer.write(true);
 		writer.writeObjectEnd();
 		writer.writeName("serverInfo");
 		writer.writeObjectStart();

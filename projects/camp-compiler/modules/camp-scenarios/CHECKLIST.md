@@ -10,3 +10,4 @@ Every scenario ID is permanent and listed once, in its group file, with the firs
 - [Natural integer widths](targets/01-natural-width/CHECKLIST.md) — 1 scenarios
 - [Editor queries](editor/01-queries/CHECKLIST.md) — 5 scenarios
 - [Language-server protocol](editor/02-protocol/CHECKLIST.md) — 7 scenarios
+- [Language-server features](editor/03-features/CHECKLIST.md) — 2 scenarios

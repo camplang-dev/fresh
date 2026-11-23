@@ -30,9 +30,19 @@ lowers nothing.
 
 `initialize` advertises only what is built. At this point: the lifecycle (`initialize`, `initialized`, `shutdown`,
 `exit`) and text synchronization (`didOpen`, incremental `didChange`, `didSave`, `didClose`) with pushed
-`textDocument/publishDiagnostics`.
+`textDocument/publishDiagnostics`; and, as requests, `textDocument/hover`, `definition`, `references`,
+`documentSymbol` (a tree) and `workspace/symbol` (at most 1,000), plus the custom request `camp/virtualDocument`
+(`{"uri": "camp-metadata:/NAME/NAME.camp"}` answers `{"text": ...}`: the declaration-only projection of a referenced
+module that a definition returned; any other URI answers `null`).
+
+Requests wait until every message already received has been handled: a `$/cancelRequest` among them answers the
+request `-32800` unrun, and a change that follows a request in the same read answers it `-32801`. A request first
+brings its project's analysis up to date, so it never answers from older text.
 
 ## Known gaps
+
+Symbol kinds are coarse: a field reports as a method (an outline cannot tell them apart yet), and a workspace symbol
+reports a function.
 
 An ad-hoc one-file project (no build file) is not analyzed yet. References are brought up to date on every analysis.
 Open documents of a referenced project do not reschedule the projects that consume it.
