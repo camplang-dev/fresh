@@ -55,7 +55,7 @@ starts it over real pipes, opens a document with an error, checks the diagnostic
 code 0. The server speaks LSP over standard input and output only. On Windows only pipes work (an editor starts the server
 through pipes; a console handle does not).
 
-Every process writes a trace file, one JSON line per event (message, analysis, publish, cancel, stale, query), to the
+Every process writes a trace file, one JSON line per event (message, analysis, log, publish, cancel, stale, query), to the
 platform's local application data folder under `Camp/lsp-traces/` (`CAMP_LSP_TRACE_DIR` names another folder,
 `CAMP_LSP_TRACE=0` turns it off); see `../camp-lsp-main/README.md`.
 

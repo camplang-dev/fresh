@@ -22,7 +22,8 @@ an annotation, not a fence: both files are always compiled.
 
 Each process writes one newline-delimited JSON trace file, a line per event: `{"ms":<unix ms>,"event":"message","subject":
 "textDocument/didOpen","count":0}`. Events are `message` (every message received, `subject` is its method), `analysis` (a
-project was analyzed, `count` is the number of projects), `publish` (diagnostics were published, `subject` is the document,
+project was analyzed, `count` is the number of projects), `log` (what the analysis said besides diagnostics, such as a standard library
+image that was not found; `subject` is the text), `publish` (diagnostics were published, `subject` is the document,
 `count` the version), `cancel` and `stale` (a request answered `-32800` or `-32801`) and `query` (a request was answered).
 By default the file is in the platform's local application data folder under `Camp/lsp-traces/` (macOS:
 `~/Library/Application Support/Camp/lsp-traces`, Linux: `$XDG_DATA_HOME` or `~/.local/share`, Windows:
