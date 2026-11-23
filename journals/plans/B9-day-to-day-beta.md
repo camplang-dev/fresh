@@ -883,6 +883,73 @@ Completion criteria:
   re-scoped.
 - [ ] A commit with trailer `Beta-Stage: B9.10` is reachable from `HEAD`.
 
+### B9.10 preparation (steering 47, 2026-11-23)
+
+**Owner checklist for the hands-on pass.** Install with `tools/build-release.sh`; the server is `bin/camp-lsp`. Editor setup is
+in `projects/camp-compiler/modules/camp-lsp/README.md` (VS Code: any generic stdio LSP client extension, language id `camp`;
+Sublime: the `LSP` package with the `camp-lsp` client). Use a project **outside** the checkout that references the real standard
+library (`std.wir` through `CAMP_HOME/lib/std` or beside `bin`), with a `.campbuild` listing its sources and one test file
+(`@test`, with `TEST_MODULE` named in a source), so the run lens and the runner diagnostics are exercised. Do each step in VS Code
+first, then Sublime. Trace files are in the application data folder under `Camp/lsp-traces/`.
+
+| # | Step | It should show |
+|---|---|---|
+| 1 | Open a file; type an unknown name, then a missing `;` | a diagnostic within about half a second of the last keystroke; it clears when fixed; the messages equal `campc build`'s |
+| 2 | Hover a function, a local, a std call, a documented function | declaration text; the doc summary when there is one |
+| 3 | Go to definition on a local, a same-project function, a std function, a referenced module's function | the declaration; for a `.wir` reference or std a read-only `camp-metadata:` document with declarations only |
+| 4 | Find references on a function, then on a local | all uses in the project (and none from other symbols of that name); the local only in its body |
+| 5 | Document symbols (outline) and workspace symbol search | a tree of namespace, types and members; search finds a name from another file |
+| 6 | Type `f(` in a call, then `,` | signature help with the active parameter moving |
+| 7 | Type `.` after a value and `:` after a namespace | member and namespace completions; the list ends at 500 with `isIncomplete` |
+| 8 | Open a test file | a `Run Current Test` lens on each runnable, unskipped `@test`; a warning on a test signature the runner cannot call |
+| 9 | Run `campc test --test-result-format json` with a failing test, then run the `camp.test.importResults` command with the file | one error at the failed test's source line; the errors are dropped when that file changes, or when the command is run with `null` |
+| 10 | Edit fast in a large file (hold a key), and edit a referenced library file | no stale answers (a request after an edit waits for the new analysis or is answered -32801); **ticket 01de:** note whether an edit feels slow in the biggest project you use; **ticket 9bd3:** note whether a referenced module's generator is needed in a consumer in daily use |
+| 11 | Quit the editor, restart the server, open a document no build file lists | the server restarts cleanly; an unlisted document has no diagnostics |
+
+The pass decides tickets 01de and 9bd3 (see Work above). Step 3 for std shows the metadata projection, not source.
+
+**Parity checks done without an editor.** `tmp/parity/` drives the same transcript through the bootstrap's server and beta's
+(`drive.py`, `parity.py`), for navigation, a referenced module, signature help and completion, tests and results. Positions and
+names agree; the differences are in the gap list below. `tools/smoke-lsp.sh` passes against the Debug and the Release server.
+While doing this, run lenses and runner diagnostics were found missing for projects outside the checkout (the logical path was
+compared with the physical one); fixed in `d44c7227`, and the analysis log is now a `log` trace event.
+
+**Known gaps against the parity map (Q-67 item 5).** `EDITOR_QUERIES_DESIGN.md` section 9 row, the gap, and whether the
+bootstrap's server has it:
+
+| Row of section 9 | Gap in beta | Bootstrap's server |
+|---|---|---|
+| Hover text | Hover text for a local has a different layout (kind, type, name) | its own layout; both give the type |
+| Document and workspace symbols | Coarse kinds (every function is Function 12, not Method 6) and no `detail`; no namespace parent in the tree | Method kind with `detail`, namespace parent |
+| All query rows | An empty result is `null`, not `[]` | `[]` |
+| Run CodeLens | No Debug and no Cover lenses (B10D) | has them |
+| Run CodeLens | No `camp/tests` test explorer | has it |
+| Imported test results | A `workspace/executeCommand camp.test.importResults` takes the result file | no equivalent command; its own result path |
+| Completion | Triggers are `.` and `:` | `.` and a space |
+| Diagnostics | No ad-hoc one-file project (a document no build file lists gets none); no build-file (`.campbuild`) diagnostics | ad-hoc project |
+| References | Refreshed on every analysis, not cached | cached |
+| Cheap re-analysis | A consumer project is not re-analyzed when a referenced library is edited (ticket 01de, 9bd3) | n/a (different model) |
+| Trace logs | No durations or debounce events | has some |
+| Run CodeLens, runner diagnostics | Test mode is chosen by `TEST_MODULE` text in a source, not by test discovery | richer discovery |
+| Diagnostics | A syntax error in one file: the CLI and the server differ (Q-68 item 3) | n/a |
+
+**Memory.** `tmp/memory/memory.py` opens a copy of the `ext-json` project (trace off), then repeats a round of 10 edits (insert and delete one
+character, so the text stays the same size) followed by a hover, a document-symbol and a references request; it prints the
+server's RSS every 5 rounds. First analysis
+0.3 s, 19.7 MB. RSS: 33 MB (round 0), 58 MB (5), 77.5 MB (50), 87.1 MB (100), 87.8 MB (150), 90.5 MB (200), 92.0 MB (250),
+94.2 MB (360, 3,600 edits). Each round is about 0.7 s and does not slow down. The growth is a decreasing curve, not a line
+(about 110 KB per round at 100 to 150, about 20 KB per round after 250), and rises in steps. It is **not shown to be
+bounded**, and not shown to leak. See the final numbers in the Outcome when the run ends.
+
+**Waystone medium-project capacities (open item row 2).** The largest images beta builds today are the standard library
+(1,007 functions, 11,035 code words, 1.04 MB) and `ext_json` (135 KB). Beta cannot build its own compiler modules yet
+(`camp-syntax` and the others stop on "These operands have no common type" for `=> { ... }` aggregates, a rule the beta compiler enforces and
+the bootstrap does not; the build logs are the evidence, and the compiler modules are not a Waystone image yet). As the medium project, the compiler counts: 165,000 lines of Camp in the compiler modules,
+6,075 native functions in `bin/campc` (the standard library, the runtime and the compiler together). Against the materializer's
+capacity of 16,384 functions and 16,384 call edges, and the record cache of 8: the compiler is about 6x the standard library in
+functions and 2.7x under the ceiling, so a medium project fits; a project with more than 16,384 functions or call edges reports
+`CAPACITY_EXCEEDED` rather than failing silently. Row 2 is re-scoped to "a measured image over 16,384 functions".
+
 ## Segment gate and hands-on result
 
 B10D may start only after every B9 criterion and its B0 box are checked. From
