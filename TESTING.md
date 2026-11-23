@@ -31,8 +31,8 @@ Go down the table and take the first row that fits.
 |---|---|---|
 | Language, in one module: what a program means, prints or is rejected for | **Language golden** | `projects/camp-compiler/modules/camp-testsuite/goldens/NN-group/` |
 | Language across modules: visibility, symbol collisions, imports, values and types that cross a module | **Cross-module golden** | the same group as its topic |
-| Compiler behaviour that does not depend on the target: commands, options, build files, references, reuse and rebuild, configured `-d` facts, messages, exit codes, files written | **Scenario** *(B9.T)* | `projects/camp-compiler/modules/camp-scenarios/cli/` |
-| Depends on the target, runs on any host: layouts, `nint` widths, target facts, `--target` builds, metadata per target | **Target scenario** *(B9.T)* | `camp-scenarios/targets/` |
+| Compiler behaviour that does not depend on the target: commands, options, build files, references, reuse and rebuild, configured `-d` facts, messages, exit codes, files written | **Scenario** | `projects/camp-compiler/modules/camp-scenarios/cli/` |
+| Depends on the target, runs on any host: layouts, `nint` widths, target facts, `--target` builds, metadata per target | **Target scenario** | `camp-scenarios/targets/` |
 | Needs a particular host to run: native artifacts, FFI, linking, signals, installers | **Host scenario** *(B9.T)* | `camp-scenarios/host/macos/`, `host/windows/`, `host/linux/` |
 | Editor queries and language-server or debugger traffic | **Editor golden** *(B9.T)* | `camp-scenarios/editor/` |
 | An internal API that no program, command or query can observe: data structures, the WIR reader and writer, the loader on hand-made modules, the line index, runtime internals, a crash that only one environment shows | **Unit test** | the owning module's `tests/` |
@@ -164,8 +164,7 @@ left out when empty.
   with one checklist line per **group**:
   - group and folder;
   - passing, partial and skipped counts;
-  - a link to the group's own `CHECKLIST.md`. *(B9.T: the file is still one
-    large `CHECKLIST.md` until the split.)*
+  - a link to the group's own `CHECKLIST.md`.
 - Update a group's line and the summary in the same commit as any change to
   them.
 - **New language golden IDs need the owner's approval.** Activating a
@@ -208,7 +207,7 @@ build file carries `--name`, which is the module name of its `.wir`.
 - **Expand first.** A project golden about crossing a module is converted to
   this mode rather than given a twin.
 
-## 5. Scenarios *(B9.T)*
+## 5. Scenarios
 
 A scenario is a folder of real files plus a script of steps. Its files carry
 the scenario's name, as golden files do:
@@ -241,7 +240,8 @@ CAMPC run app/app.campbuild
 | `REMOVE P` | remove a file inside the scratch folder |
 | `ENV NAME=VALUE` | set a variable for the following steps |
 | `FILES GLOB` | list the files that exist (names only, never sizes or times) |
-| `LSP FILE`, `DAP FILE` | feed a request file to the language server or debugger in process (editor transcripts) |
+| `STDLIB DIR` | install a copy of the in-tree standard library as the installation root `DIR` and point `CAMP_HOME` at it |
+| `LSP FILE`, `DAP FILE` *(B9.T part 5)* | feed a request file to the language server or debugger in process (editor transcripts) |
 
 **How a scenario runs:**
 - The runner copies the folder to a scratch directory and runs the steps in
@@ -272,7 +272,8 @@ CAMPC run app/app.campbuild
 
   These run on macOS like everything else.
 - `host/<os>/NN-area/`: anything that must execute on that host. A header
-  line `# Hosts: windows-x64 windows-x86` makes other hosts report the
+  line `# Hosts: windows-x64 windows-x86` *(lands with the first host
+  scenario)* makes other hosts report the
   scenario as skipped, with a reason, so a macOS run never builds or runs
   Windows work.
 - `editor/NN-area/`: editor goldens (section 6).
@@ -338,7 +339,7 @@ Request ids and paths are normalized.
   stage names them.
 - Never sweep Windows or WSL unless asked.
 
-**Commands today.** From the beta root, with `CAMP_BOOTSTRAP_TOOL` set to
+**Without the script.** From the beta root, with `CAMP_BOOTSTRAP_TOOL` set to
 the Release `dev/bin/campc`:
 
 ```sh
@@ -354,7 +355,7 @@ the Release `dev/bin/campc`:
 takes wildcards. `--list` prints the IDs a filter can name. Changing only
 the filter does not rebuild the test harness.
 
-**Commands after B9.T.** One script, `tools/run-tests.sh`, with a
+**Commands.** One script, `tools/run-tests.sh`, with a
 `tools/run-tests.ps1` twin. It replaces `tools/test.sh` and the ad hoc lists
 under `tmp/`, and always prints the `campc test` command it ran so the run
 can be repeated by hand:
@@ -384,7 +385,7 @@ tools/run-tests.sh gate                   # everything this host runs; only when
   library, as `camp-testsuite` does. A compiler edit rebuilds that library;
   a fixture edit rebuilds nothing, because fixtures are found on disk at run
   time.
-- The command-line logic lives in a library *(B9.T)*, not in the `campc`
+- The command-line logic lives in a library (`camp-cli`), not in the `campc`
   executable project. `camp-scenarios` links that library, so command-line
   tests do not relink a test build of `campc`.
 - Two loop times are recorded in the B9.T outcome and must not get worse
@@ -399,7 +400,7 @@ tools/run-tests.sh gate                   # everything this host runs; only when
 - **Accepting a result.**
   - A failing golden or scenario writes `NAME.actual.*` beside its expected
     file. The harness never accepts anything itself.
-  - `tools/accept.sh ID...` *(B9.T)* shows the diff and copies actual to
+  - `tools/accept.sh ID...` shows the diff and copies actual to
     expected for the named IDs only. There is no bulk accept.
   - Review every changed expected file in the commit as you would code.
 - **Headers.** Every golden, scenario and editor golden starts with
@@ -419,7 +420,7 @@ exit code or a diagnostic. About 330 of some 550 compiler-module tests do,
 mostly in camp-service, camp-cli, camp-semantics, camp-wir, camp-metadata
 and camp-lowering. They move to the kinds above, incrementally.
 
-1. **The inventory.** `journals/test-migration.md` *(B9.T)* tags every
+1. **The inventory.** `journals/test-migration.md` tags every
    compiler-module `@test` with one of:
    - **K**: keep as a unit test;
    - **G**: becomes a language golden row;

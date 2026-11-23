@@ -1,0 +1,5 @@
+# The standard library as a module — `cli/04-standard-library/`
+
+- [x] **cli-04-01-implicitStandardLibrary** — A module uses the names of the implicit standard library, resolved from the CAMP_HOME override, with no reference of its own;.
+- [x] **cli-04-02-realStandardLibrary** — Programs run on the real synchronized standard library as an installed module: Hello World through its Console, a generic class and `List<int>` under the default allocator, a library class constructed and deleted through an allocator the program names, one copy of the library serving the program and a library it references, and another module's own declarations of names and native symbols the library declares `internal`.
+- [x] **cli-04-03-testCommandWithStandardLibrary** — `test` runs tests that use the standard library as its own module (a library class created and deleted under the test allocator leaves no live allocation, and a leaked one is reported), and runs the tests of a project that is explicitly a library (`--artifact static` or `shared`) with no `main` or with several namespaced ones.

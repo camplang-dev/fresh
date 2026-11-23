@@ -16,6 +16,13 @@ and then the Release profile of `camp-cli`, so the Release `campc` that
 (destructors and one-line field accessors are exempt). Structure, source, style, seeded-world, and plan validators remain
 individually callable so failures can be isolated without running a build.
 
+`run-tests.sh`/`run-tests.ps1` run tests by name (`golden`, `scenario`, `module`, `changed`, `bootstrap`, `gate`) with the
+bootstrap compiler, always print the `campc test` command they ran and one line per group, and keep the log of a run in
+`tmp/run-tests/` (`TESTING.md` section 7). `accept.sh ID...` shows the diff between the `NAME.actual.*` file a failing golden or
+scenario wrote and its expected file, then copies actual to expected for the named IDs only. `bootstrap-golden.sh ID` runs one
+golden through the bootstrap Release compiler first (`TESTING.md` section 3; `run-tests.sh bootstrap ID` calls it); it needs
+bash, also under Git bash on Windows.
+
 `probe-limits.sh CAMPC STACK` (bash, also under Git bash on Windows) probes the language limits of a
 compiler: 63 levels of expression nesting (parentheses, calls, indexes, casts, prefix operators, assignment right
 operands, conditional true operands and so on), 127 levels of statement nesting, chains of 1024 operands, links or

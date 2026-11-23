@@ -3,7 +3,7 @@
 This independent test-only module owns the permanent numbered language
 goldens and their discovery/comparison harness; the policy for writing them is
 [`TESTING.md`](../../../../TESTING.md). Its in-scope IDs and purposes are
-maintained in [CHECKLIST.md](CHECKLIST.md); excluded IDs remain reserved
+maintained in [CHECKLIST.md](CHECKLIST.md) (the numbering contract and a summary of the groups) and in one `CHECKLIST.md` per group folder; excluded IDs remain reserved
 without fixtures.
 
 Each group has one parent `@test`; canonical children use the stable
