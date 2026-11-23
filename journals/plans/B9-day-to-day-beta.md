@@ -819,12 +819,34 @@ Tests:
 
 Completion criteria:
 
-- [ ] Capabilities advertise only implemented features.
-- [ ] Every parity feature has positive, negative and stale-document
+- [x] Capabilities advertise only implemented features.
+- [x] Every parity feature has positive, negative and stale-document
   transcripts.
-- [ ] CLI and language-server diagnostics agree for the same files.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B9.9` is reachable from `HEAD`.
+- [x] CLI and language-server diagnostics agree for the same files.
+- [x] PC-1 to PC-4 (B9, "Portability checks") pass.
+- [x] A commit with trailer `Beta-Stage: B9.9` is reachable from `HEAD`.
+
+Outcome (2026-11-23):
+
+- The server is `camp-lsp` (library) and `camp-lsp-main` (the executable). Six slices, one commit each (`8edeb4cb`,
+  `e359ed4d`, `3452294d`, `17d788d3`, `49b27a04`, `1b50f915`); the design is `journals/LSP_DESIGN.md`. `tools/build-release.sh`
+  builds and smoke-tests it and installs `bin/camp-lsp`; `tools/install.sh` runs that script.
+- The slice-6 commit `1b50f915` carries the `Beta-Stage: B9.9` trailer, but it was made before the criteria above were
+  verified (PC-1 failed after `3264b987`). The close-out commit is the stage's record. It adds what the verification found
+  missing: the stale and not-open transcripts of definition, references, document and workspace symbols, signature help,
+  completion and the lens (editor-03-01, -03, -04), and the PC-1 fix (`3cb7edcb`, ticket 5189: `run FILE.wir` selects its
+  native providers in camp-service).
+- Criteria, as verified: the capabilities of `initialize` are exactly the ones `editor-03` exercises (sync, hover, definition,
+  references, document and workspace symbols, signature help, completion, code lens, `camp.test.importResults`);
+  diagnostics agreement is `lspDiagnosticsAgreeWithCampcBuild` and a three-state comparison of `campc build` with the server
+  (clean parse: same messages and positions; one difference below); PC-2 is `wirPortableImageLaysOutPerTarget`, PC-3 and PC-4
+  are in the camp-cli suite (72 passed).
+- Not transcripts: the trace log is covered by `lspServerTracesWhenAsked` and `tools/smoke-lsp.sh`, which checks the file.
+- One difference is recorded for the advisor (Q-68): when a file has a syntax error, `campc build` stops after the syntax
+  errors and the server also publishes the declaration errors of the project.
+- Known gaps, listed against the parity map in the B9.10 entry: coarse symbol kinds, no ad-hoc one-file project, references
+  refreshed on every analysis, consumer projects not rescheduled after a library edit, no build-file diagnostics, trace logs
+  without durations or debounce events.
 
 ## B9.10 — Gate
 
