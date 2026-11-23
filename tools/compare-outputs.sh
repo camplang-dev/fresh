@@ -120,7 +120,7 @@ def probe_inputs():
     root = os.path.join(work_root, 'probes')
     if os.path.isdir(root): shutil.rmtree(root)
     os.makedirs(root)
-    r = subprocess.run(['bash', os.path.join(repo, 'tools', 'probe-limits.sh'), 'unused', 'native', '--emit', root],
+    r = subprocess.run([os.environ.get('BASH') or shutil.which('bash') or 'bash', os.path.join(repo, 'tools', 'probe-limits.sh'), 'unused', 'native', '--emit', root],
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if r.returncode != 0: sys.exit('probe-limits.sh --emit failed:\n' + r.stdout)
     return [('probe-' + n, 'probe', {'dir': os.path.join(root, n)}) for n in sorted(os.listdir(root))]
