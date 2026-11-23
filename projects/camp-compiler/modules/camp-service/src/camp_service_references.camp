@@ -1,0 +1,202 @@
+namespace Camp;
+
+/// The most projects one [CompilationReferenceSet] keeps.
+internal inline uint COMPILATION_MAX_REFERENCE_MODULES = 64;
+
+/// Owns the interfaces and `.wir` images of projects that were built apart in memory, ready to be
+/// handed to the build of a project that references them.
+/// @remarks This is what a build does for each referenced project (module loading contract, section 6),
+/// without a file system: each project is compiled as a library, emitted as its module `.wir`, and kept
+/// with the Camp text of its interface, the module name its metadata declares and its interface
+/// fingerprint. A project is built after the projects it references, and the set lists them in the order
+/// they were built.
+export escaped class CompilationReferenceSet
+{
+	Allocator* ownerAllocator;
+	fixed CompilationCompiledModule[COMPILATION_MAX_REFERENCE_MODULES] entries;
+	fixed CompilationCompiledModule[COMPILATION_MAX_REFERENCE_MODULES] selection;
+	fixed string[COMPILATION_MAX_REFERENCE_MODULES] paths;
+	fixed string[COMPILATION_MAX_REFERENCE_MODULES] names;
+	fixed string[COMPILATION_MAX_REFERENCE_MODULES] projections;
+	fixed string[COMPILATION_MAX_REFERENCE_MODULES] declaredNames;
+	fixed string[COMPILATION_MAX_REFERENCE_MODULES] fingerprints;
+	/// The `.wir` image of every kept module, one after another; [imageStarts] holds where each begins.
+	escaped byte[] imageBytes;
+	fixed uint[COMPILATION_MAX_REFERENCE_MODULES + 1] imageStarts;
+	uint count;
+
+	/// Creates an empty set.
+	/// - allocator: Supplies the kept interfaces and images.
+	public CompilationReferenceSet(within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+	}
+
+	export ~CompilationReferenceSet()
+	{
+		within (this.ownerAllocator)
+			for (uint index = 0; index < this.count; index++)
+			{
+				delete this.paths[index];
+				delete this.names[index];
+				delete this.projections[index];
+				delete this.declaredNames[index];
+				delete this.fingerprints[index];
+			}
+		within (this.ownerAllocator)
+			if (this.imageBytes.elements != null)
+				delete this.imageBytes;
+	}
+
+	/// Creates an empty set.
+	/// - allocator: Supplies the kept interfaces and images.
+	export static escaped CompilationReferenceSet* begin(within allocator) => new CompilationReferenceSet();
+
+	/// Returns the number of projects built so far.
+	export uint getCount() => this.count;
+
+	/// Lists every kept project, in the order they were built.
+	/// @remarks The views stay valid until the set is changed or deleted.
+	export CompilationCompiledModule[] list()
+	{
+		for (uint index = 0; index < this.count; index++)
+			this.entries[index].image = this.imageBytes[this.imageStarts[index]..this.imageStarts[index + 1]];
+		return this.entries[..this.count];
+	}
+
+	/// Lists the kept projects whose build file is named in [buildPaths], one logical path per line.
+	/// @remarks The views stay valid until the set is changed or deleted.
+	export CompilationCompiledModule[] select(const char[] buildPaths)
+	{
+		CompilationCompiledModule[] all = this.list();
+		uint selected = 0;
+		for (nuint index = 0; index < all.length; index++)
+		{
+			uint start = 0;
+			bool found = false;
+			for (uint at = 0; at <= (uint)buildPaths.length && !found; at++)
+				if (at == (uint)buildPaths.length || buildPaths[at] == '\n')
+				{
+					found = at > start && buildPaths[start..at].compareTo(all[index].buildPath) == 0;
+					start = at + 1;
+				}
+			if (found)
+				this.selection[selected++] = all[index];
+		}
+		return this.selection[..selected];
+	}
+
+	/// Builds the project whose build file is [request].rootBuildPath into its own module and keeps it.
+	/// @remarks The project is compiled as a library against the kept projects named in [dependencies], one
+	/// logical build path per line, so it must be built after them. A failed compile leaves the set as it was
+	/// and returns the compile's status and diagnostics.
+	/// - service: The compiler service that compiles the project.
+	/// - request: The project as a closed request; its references and its `compiledModules` are replaced.
+	/// - name: The module name recorded in the module's metadata.
+	/// - dependencies: The build paths of the kept projects it references, one per line.
+	/// - diagnostics: Receives the diagnostics of a failed compile, which the caller owns; null otherwise.
+	/// - allocator: Supplies the temporary state of the build; the kept project uses the set's own allocator.
+	export OperationStatus build(
+		CompilerService* service,
+		ProjectCompilationRequest request,
+		const char[] name,
+		const char[] dependencies,
+		out CompilerDiagnosticSet* diagnostics,
+		within allocator)
+	{
+		diagnostics = null;
+		if (this.count >= COMPILATION_MAX_REFERENCE_MODULES)
+			return RESOURCE_LIMIT;
+		request.library = true;
+		request.compiledModules = this.select(dependencies);
+		CompilationResult compiled = service.compileBuildRequest(request);
+		if (!compiled.succeeded())
+		{
+			diagnostics = compiled.getDiagnostics();
+			return compiled.status == OK ? FAILED : compiled.status;
+		}
+		Compilation* compilation = compiled.getCompilation() finally delete;
+		CompilerMetadataEmitResult module = compilation.emitModuleWir({ name, "0.0.0", default });
+		if (!module.succeeded())
+			return module.getStatus() == OK ? FAILED : module.getStatus();
+		CompilerMetadataArtifact* artifact = module.getArtifact() finally delete;
+		uint imageLength = 0;
+		artifact.copyWir(default, out imageLength);
+		byte[] image = new byte[imageLength] finally delete;
+		if (image.elements == null)
+			return RESOURCE_LIMIT;
+		if (artifact.copyWir(image, out imageLength) != OK)
+			return FAILED;
+		CompilerMetadataSourceOptions projection = { false, true, 0, 0, true };
+		uint projectionLength = 0;
+		CompilerMetadataSourceResult measured = artifact.copyCampSource(default, out projectionLength, projection);
+		if (measured.getStatus() != BUFFER_TOO_SMALL)
+			return measured.getStatus() == OK ? FAILED : measured.getStatus();
+		byte[] projected = new byte[projectionLength] finally delete;
+		if (projected.elements == null)
+			return RESOURCE_LIMIT;
+		CompilerMetadataSourceResult written = artifact.copyCampSource(projected, out projectionLength, projection);
+		if (!written.succeeded())
+			return written.getStatus() == OK ? FAILED : written.getStatus();
+		char[] text = new char[projectionLength] finally delete;
+		if (text.elements == null)
+			return RESOURCE_LIMIT;
+		for (uint index = 0; index < projectionLength; index++)
+			text[index] = (char)projected[index];
+		fixed char[256] declared = default;
+		nuint declaredLength = 0;
+		if (artifact.copyModuleName(declared[..], out declaredLength) != OK)
+			declaredLength = 0;
+		fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] fingerprint = default;
+		nuint fingerprintLength = CAMP_FINGERPRINT_TEXT_LENGTH;
+		if (artifact.copyInterfaceFingerprint(fingerprint[..]) != OK)
+			fingerprintLength = 0;
+		return this.keep(request.rootBuildPath, name, text[..projectionLength], declared[..declaredLength],
+			fingerprint[..fingerprintLength], image) ? OK : RESOURCE_LIMIT;
+	}
+
+	/// Keeps one built project: its interface text, declared identity and image.
+	bool keep(
+		const char[] buildPath,
+		const char[] name,
+		const char[] projection,
+		const char[] declaredName,
+		const char[] interfaceFingerprint,
+		const byte[] image)
+	{
+		uint start = this.imageStarts[this.count];
+		byte[] grown = within (this.ownerAllocator) new byte[start + image.length];
+		string keptDeclared = within (this.ownerAllocator) copyCompilationText(declaredName);
+		string keptFingerprint = within (this.ownerAllocator) copyCompilationText(interfaceFingerprint);
+		string keptPath = within (this.ownerAllocator) copyCompilationText(buildPath);
+		string keptName = within (this.ownerAllocator) copyCompilationText(name);
+		string keptProjection = within (this.ownerAllocator) copyCompilationText(projection);
+		if (grown.elements == null || keptPath == null || keptName == null || keptProjection == null
+			|| keptDeclared == null || keptFingerprint == null)
+		{
+			within (this.ownerAllocator) delete grown;
+			within (this.ownerAllocator) delete keptDeclared;
+			within (this.ownerAllocator) delete keptFingerprint;
+			within (this.ownerAllocator) delete keptPath;
+			within (this.ownerAllocator) delete keptName;
+			within (this.ownerAllocator) delete keptProjection;
+			return false;
+		}
+		for (uint index = 0; index < start; index++)
+			grown[index] = this.imageBytes[index];
+		for (nuint index = 0; index < image.length; index++)
+			grown[start + index] = image[index];
+		if (this.imageBytes.elements != null)
+			within (this.ownerAllocator) delete this.imageBytes;
+		this.imageBytes = grown;
+		this.imageStarts[this.count + 1] = (uint)(start + image.length);
+		this.paths[this.count] = keptPath;
+		this.names[this.count] = keptName;
+		this.projections[this.count] = keptProjection;
+		this.declaredNames[this.count] = keptDeclared;
+		this.fingerprints[this.count] = keptFingerprint;
+		this.entries[this.count] = { keptPath, keptName, keptProjection, default, keptDeclared, keptFingerprint };
+		this.count++;
+		return true;
+	}
+}

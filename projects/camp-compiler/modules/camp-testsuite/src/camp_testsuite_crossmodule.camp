@@ -1,0 +1,481 @@
+requires (TEST_MODULE);
+
+namespace Camp;
+
+/// Most build files and sources in one cross-module golden folder.
+internal inline uint TESTSUITE_CROSS_MAX_FILES = 64;
+
+/// The build files and sources of one cross-module golden folder, with their logical paths.
+internal escaped class TestsuiteCrossModuleFiles
+{
+	Allocator* ownerAllocator;
+	fixed string[TESTSUITE_CROSS_MAX_FILES] paths;
+	fixed string[TESTSUITE_CROSS_MAX_FILES] texts;
+	fixed bool[TESTSUITE_CROSS_MAX_FILES] builds;
+	uint count;
+
+	TestsuiteCrossModuleFiles(within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+	}
+
+	~TestsuiteCrossModuleFiles()
+	{
+		within (this.ownerAllocator)
+			for (uint index = 0; index < this.count; index++)
+			{
+				delete this.paths[index];
+				delete this.texts[index];
+			}
+	}
+
+	/// Keeps a copy of one file; false when the table is full or storage is short.
+	internal bool add(const char[] path, const char[] text, bool build)
+	{
+		if (this.count == this.paths.length)
+			return false;
+		string keptPath = within (this.ownerAllocator) copyTestsuiteProjectText(path);
+		string keptText = within (this.ownerAllocator) copyTestsuiteProjectText(text);
+		if (keptPath == null || keptText == null)
+		{
+			within (this.ownerAllocator) delete keptPath;
+			within (this.ownerAllocator) delete keptText;
+			return false;
+		}
+		this.paths[this.count] = keptPath;
+		this.texts[this.count] = keptText;
+		this.builds[this.count] = build;
+		this.count++;
+		return true;
+	}
+
+	/// Orders the files by logical path, so nothing depends on the order the directory listed them.
+	internal void sortByPath()
+	{
+		for (uint index = 1; index < this.count; index++)
+		{
+			string keyPath = this.paths[index];
+			string keyText = this.texts[index];
+			bool keyBuild = this.builds[index];
+			uint insertion = index;
+			while (insertion != 0 && keyPath.compareTo(this.paths[insertion - 1]) < 0)
+			{
+				this.paths[insertion] = this.paths[insertion - 1];
+				this.texts[insertion] = this.texts[insertion - 1];
+				this.builds[insertion] = this.builds[insertion - 1];
+				insertion--;
+			}
+			this.paths[insertion] = keyPath;
+			this.texts[insertion] = keyText;
+			this.builds[insertion] = keyBuild;
+		}
+	}
+}
+
+/// Reads every `.camp` and `.campbuild` below [physicalDirectory] into [files], with logical paths below
+/// [virtualDirectory]. Expected and actual files are not read.
+void loadTestsuiteCrossModuleFiles(
+	const char[] physicalDirectory,
+	const char[] virtualDirectory,
+	TestsuiteCrossModuleFiles* files,
+	uint depth,
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	if (depth > 4)
+		fail("golden infrastructure failure: cross-module golden folders nest too deeply");
+	string directory = new $"{physicalDirectory}" finally delete;
+	if (directory == null)
+		fail("golden infrastructure failure: unable to allocate a folder path");
+	try
+	{
+		foreach (string name in FileSystem.iterateDirectory(directory))
+		{
+			const char[] nameSpan = name;
+			if (testsuiteGoldenFindFirst(nameSpan, ".actual.") >= 0 || testsuiteGoldenFindFirst(nameSpan, ".expected.") >= 0)
+				continue;
+			string physicalPath = new $"{physicalDirectory}/{nameSpan}" finally delete;
+			string virtualPath = new $"{virtualDirectory}/{nameSpan}" finally delete;
+			if (physicalPath == null || virtualPath == null)
+				fail("golden infrastructure failure: unable to allocate a file path");
+			if (FileSystem.isDirectory(physicalPath))
+			{
+				loadTestsuiteCrossModuleFiles(physicalPath, virtualPath, files, depth + 1);
+				continue;
+			}
+			bool build = testsuiteGoldenNameEndsWith(nameSpan, ".campbuild");
+			if (!build && !testsuiteGoldenNameEndsWith(nameSpan, ".camp"))
+				continue;
+			auto loaded = loadTestsuiteGoldenFile(physicalPath);
+			finally { delete loaded.text; }
+			if (!loaded.succeeded())
+				fail("golden infrastructure failure: unable to read a cross-module golden file");
+			if (!files.add(virtualPath, loaded.text, build))
+				fail("golden infrastructure failure: a cross-module golden has too many files");
+		}
+	}
+	catch (IoError ioError)
+	{
+		fail(within (default) new $"golden infrastructure failure: unable to enumerate a cross-module golden folder: {(uint)ioError}");
+	}
+}
+
+/// The reference kinds a cross-module golden runs through.
+internal struct TestsuiteCrossModuleKinds
+{
+	bool source;
+	bool wir;
+}
+
+/// Reads the optional `# //!references source wir` line of a cross-module golden's root build file.
+/// @remarks Without the line both kinds run. An unknown word is an infrastructure failure.
+internal TestsuiteCrossModuleKinds parseTestsuiteCrossModuleKinds(const char[] text, thrown Assertion*)
+{
+	const char[] prefix = "# //!references ";
+	uint cursor = 0;
+	while (cursor < text.length)
+	{
+		uint lineEnd = cursor;
+		while (lineEnd < text.length && text[lineEnd] != '\n')
+			lineEnd++;
+		const char[] line = text[cursor..lineEnd];
+		if (line.startsWith(prefix))
+		{
+			TestsuiteCrossModuleKinds kinds = default;
+			uint start = (uint)prefix.length;
+			for (uint at = start; at <= (uint)line.length; at++)
+				if (at == (uint)line.length || line[at] == ' ')
+				{
+					const char[] word = line[start..at];
+					if (word.compareTo("source") == 0)
+						kinds.source = true;
+					else if (word.compareTo("wir") == 0)
+						kinds.wir = true;
+					else if (word.length != 0)
+						fail("golden infrastructure failure: a references line names a kind other than source or wir");
+					start = at + 1;
+				}
+			if (!kinds.source && !kinds.wir)
+				fail("golden infrastructure failure: a references line names no kind");
+			return kinds;
+		}
+		cursor = lineEnd < text.length ? lineEnd + 1 : lineEnd;
+	}
+	return { true, true };
+}
+
+/// Returns [text] without its `--project-reference` lines.
+/// @remarks The `wir` kind passes each referenced project as a built `.wir`, not as a project reference.
+escaped string withoutTestsuiteProjectReferences(const char[] text, within Allocator* allocator)
+{
+	List<char>* kept = new List<char>() finally delete;
+	if (kept == null)
+		return null;
+	uint cursor = 0;
+	while (cursor < text.length)
+	{
+		uint lineEnd = cursor;
+		while (lineEnd < text.length && text[lineEnd] != '\n')
+			lineEnd++;
+		uint next = lineEnd < text.length ? lineEnd + 1 : lineEnd;
+		if (!text[cursor..lineEnd].startsWith("--project-reference"))
+			kept.addRange(text[cursor..next]);
+		cursor = next;
+	}
+	char[] flat = kept.copyArray() finally delete;
+	return copyTestsuiteProjectText(flat);
+}
+
+/// The order projects are built in, and what each one references.
+internal escaped class TestsuiteCrossModulePlan
+{
+	Allocator* ownerAllocator;
+	uint count;
+	fixed string[TESTSUITE_CROSS_MAX_FILES] paths;
+	fixed string[TESTSUITE_CROSS_MAX_FILES] names;
+	/// The build paths a project references, directly or not, one per line.
+	fixed string[TESTSUITE_CROSS_MAX_FILES] dependencies;
+
+	TestsuiteCrossModulePlan(within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+	}
+
+	~TestsuiteCrossModulePlan()
+	{
+		within (this.ownerAllocator)
+			for (uint index = 0; index < this.count; index++)
+			{
+				delete this.paths[index];
+				delete this.names[index];
+				delete this.dependencies[index];
+			}
+	}
+}
+
+/// Plans the build of every project below the golden root, dependencies first, from the unmodified files.
+void planTestsuiteCrossModule(
+	TestsuiteCrossModuleFiles* files,
+	const char[] rootPath,
+	TestsuiteCrossModulePlan* plan,
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	fixed BuildModelInput[TESTSUITE_CROSS_MAX_FILES] inputs = default;
+	for (uint index = 0; index < files.count; index++)
+		inputs[index] = { files.paths[index], files.texts[index] };
+	BuildGraphLoadResult loaded = loadBuildGraph(inputs[..files.count], "beta");
+	BuildGraph* graph = loaded.graph finally delete;
+	if (!loaded.succeeded())
+		fail("golden infrastructure failure: the build files of a cross-module golden do not load");
+	uint count = graph.getModuleCount();
+	if (count == 0 || count > TESTSUITE_CROSS_MAX_FILES)
+		fail("golden infrastructure failure: a cross-module golden has no project or too many");
+	fixed bool[TESTSUITE_CROSS_MAX_FILES * TESTSUITE_CROSS_MAX_FILES] reach = default;
+	for (uint module = 0; module < count; module++)
+		for (uint reference = 0; reference < graph.getReferenceCount(module); reference++)
+		{
+			const char[] path = graph.getReference(module, reference);
+			for (uint target = 0; target < count; target++)
+				if (graph.getModule(target).buildPath.compareTo(path) == 0)
+					reach[module * TESTSUITE_CROSS_MAX_FILES + target] = true;
+		}
+	for (uint middle = 0; middle < count; middle++)
+		for (uint from = 0; from < count; from++)
+			for (uint to = 0; to < count; to++)
+				if (reach[from * TESTSUITE_CROSS_MAX_FILES + middle] && reach[middle * TESTSUITE_CROSS_MAX_FILES + to])
+					reach[from * TESTSUITE_CROSS_MAX_FILES + to] = true;
+	fixed bool[TESTSUITE_CROSS_MAX_FILES] done = default;
+	uint planned = 0;
+	bool progress = true;
+	while (progress)
+	{
+		progress = false;
+		for (uint module = 0; module < count; module++)
+		{
+			BuildModuleDescriptor descriptor = graph.getModule(module);
+			if (done[module] || descriptor.buildPath.compareTo(rootPath) == 0)
+				continue;
+			bool ready = true;
+			for (uint target = 0; target < count; target++)
+				if (module != target && reach[module * TESTSUITE_CROSS_MAX_FILES + target] && !done[target]
+					&& graph.getModule(target).buildPath.compareTo(rootPath) != 0)
+					ready = false;
+			if (!ready)
+				continue;
+			done[module] = true;
+			progress = true;
+			const char[] name = descriptor.name;
+			for (uint directive = 0; directive < graph.getDirectiveCount(module); directive++)
+			{
+				BuildDirectiveDescriptor candidate = graph.getDirective(module, directive);
+				if (!candidate.hasCondition() && candidate.kind == BuildDirectiveKind.MODULE_NAME && candidate.value != null)
+					name = candidate.value;
+			}
+			List<char>* needed = new List<char>() finally delete;
+			if (needed == null)
+				fail("golden infrastructure failure: unable to allocate a dependency list");
+			for (uint target = 0; target < count; target++)
+				if (module != target && reach[module * TESTSUITE_CROSS_MAX_FILES + target])
+				{
+					needed.addRange(graph.getModule(target).buildPath);
+					needed.add('\n');
+				}
+			string keptPath = within (plan.ownerAllocator) copyTestsuiteProjectText(descriptor.buildPath);
+			string keptName = within (plan.ownerAllocator) copyTestsuiteProjectText(name);
+			char[] flatNeeded = needed.copyArray() finally delete;
+			string keptDependencies = within (plan.ownerAllocator) copyTestsuiteProjectText(flatNeeded);
+			if (keptPath == null || keptName == null || keptDependencies == null)
+				fail("golden infrastructure failure: unable to allocate the build plan");
+			plan.paths[plan.count] = keptPath;
+			plan.names[plan.count] = keptName;
+			plan.dependencies[plan.count] = keptDependencies;
+			plan.count++;
+			planned++;
+		}
+	}
+	uint helperTotal = 0;
+	for (uint module = 0; module < count; module++)
+		if (graph.getModule(module).buildPath.compareTo(rootPath) != 0)
+			helperTotal++;
+	if (planned != helperTotal)
+		fail("golden infrastructure failure: the projects of a cross-module golden reference each other in a cycle");
+}
+
+/// Reports whether [path] lies in the folder of the project whose build file is [buildPath].
+bool isInTestsuiteProjectFolder(const char[] path, const char[] buildPath)
+{
+	uint folderLength = 0;
+	for (uint cursor = 0; cursor < buildPath.length; cursor++)
+		if (buildPath[cursor] == '/')
+			folderLength = cursor + 1;
+	return folderLength != 0 && path.length > folderLength && path[..folderLength].compareTo(buildPath[..folderLength]) == 0;
+}
+
+/// Reports whether a helper project's build sees [path]: its own folder and those of the projects it references.
+bool testsuiteHelperSees(const char[] path, const char[] helperPath, const char[] dependencies)
+{
+	if (isInTestsuiteProjectFolder(path, helperPath))
+		return true;
+	uint start = 0;
+	for (uint at = 0; at < (uint)dependencies.length; at++)
+		if (dependencies[at] == '\n')
+		{
+			if (at > start && isInTestsuiteProjectFolder(path, dependencies[start..at]))
+				return true;
+			start = at + 1;
+		}
+	return false;
+}
+
+/// Deletes the texts a `wir` capture derived from the build files; the other texts belong to [files].
+void deleteTestsuiteKindTexts(TestsuiteCrossModuleFiles* files, string[] kindTexts, bool wir, within Allocator* allocator)
+{
+	for (uint index = 0; index < files.count; index++)
+		if (wir && files.builds[index])
+			delete (escaped string)kindTexts[index];
+}
+
+/// Runs one cross-module golden once, with its projects referenced as [source] projects or as built `.wir` files.
+/// @remarks Every project below the root is built to its own module image in dependency order, as a build of
+/// that project would build it, and the root is compiled against their interfaces and run as separate modules.
+/// The `wir` kind removes the root's and the helpers' project references first, so each image reaches the build as a
+/// `-r` file; the `source` kind leaves them.
+/// - files: The golden folder's files, unmodified.
+/// - plan: The build order and each project's references.
+/// - rootPath: The logical path of the root build file.
+/// - virtualDirectory: The logical folder of the golden.
+/// - mode: `output` or `errors`.
+/// - wir: Whether the helpers arrive as `.wir` files instead of project references.
+escaped char[] captureTestsuiteCrossModuleOnce(
+	TestsuiteCrossModuleFiles* files,
+	TestsuiteCrossModulePlan* plan,
+	const char[] rootPath,
+	const char[] virtualDirectory,
+	TestsuiteGoldenMode mode,
+	bool wir,
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	if (mode != OUTPUT && mode != ERRORS)
+		fail("golden infrastructure failure: a cross-module golden supports the output and errors modes");
+	CompilerServiceCreateResult created = CompilerService.begin({ BATCH_LEGACY, 0 });
+	if (!created.succeeded())
+		fail("golden infrastructure failure: unable to create compiler service");
+	CompilerService* service = created.service finally delete;
+	// The texts a compile reads: the files as written, or without their project references for the `wir` kind.
+	fixed string[TESTSUITE_CROSS_MAX_FILES] kindTexts = default;
+	// The loop lives in a helper: the bootstrap duplicates a loop written inside `finally` with shared labels.
+	finally { deleteTestsuiteKindTexts(files, kindTexts[..], wir); }
+	for (uint index = 0; index < files.count; index++)
+	{
+		kindTexts[index] = files.texts[index];
+		if (wir && files.builds[index])
+		{
+			kindTexts[index] = withoutTestsuiteProjectReferences(files.texts[index]);
+			if (kindTexts[index] == null)
+				fail("golden infrastructure failure: unable to allocate a build file");
+		}
+	}
+	CompilationReferenceSet* references = CompilationReferenceSet.begin() finally delete;
+	if (references == null)
+		fail("golden infrastructure failure: unable to allocate the reference set");
+	fixed BuildModelInput[TESTSUITE_CROSS_MAX_FILES] inputs = default;
+	for (uint helper = 0; helper < plan.count; helper++)
+	{
+		// The project's own text carries the facts every golden is built with, as a root's does.
+		// The project is built apart from the golden's other projects, so it sees only its own folder and those of
+		// the projects it references; a failing consumer must not fail the build of its library.
+		string flagged = null;
+		uint seen = 0;
+		for (uint index = 0; index < files.count; index++)
+		{
+			if (!testsuiteHelperSees(files.paths[index], plan.paths[helper], plan.dependencies[helper]))
+				continue;
+			inputs[seen] = { files.paths[index], kindTexts[index] };
+			if (files.paths[index].compareTo(plan.paths[helper]) == 0)
+			{
+				flagged = new $"{kindTexts[index]}\n{testsuiteGlobalFlags()}";
+				inputs[seen] = { files.paths[index], flagged };
+			}
+			seen++;
+		}
+		if (flagged == null)
+			fail("golden infrastructure failure: a project of the plan has no build file");
+		finally { delete flagged; }
+		CompilerDiagnosticSet* failed = null;
+		OperationStatus status = references.build(service, { .inputs = inputs[..seen], .betaRoot = "beta",
+			.rootBuildPath = plan.paths[helper] }, plan.names[helper], plan.dependencies[helper], out failed);
+		if (status != OK)
+		{
+			List<char>* report = new List<char>() finally delete;
+			if (failed != null && report != null)
+				writeTestsuiteProjectDiagnostics(failed, inputs[..seen], report, virtualDirectory);
+			uint failedCount = failed == null ? 99 : failed.getDiagnosticCount();
+			delete (escaped CompilerDiagnosticSet*)failed;
+			char[] details = report == null ? default : report.copyArray() finally delete;
+			fail(within (default) new $"golden infrastructure failure: helper project {plan.paths[helper]} did not build (status {(uint)status}, {failedCount} diagnostics): {details}");
+		}
+	}
+	string flaggedRoot = null;
+	for (uint index = 0; index < files.count; index++)
+	{
+		inputs[index] = { files.paths[index], kindTexts[index] };
+		if (files.paths[index].compareTo(rootPath) == 0)
+		{
+			flaggedRoot = new $"{kindTexts[index]}\n{testsuiteGlobalFlags()}";
+			inputs[index] = { files.paths[index], flaggedRoot };
+		}
+	}
+	if (flaggedRoot == null)
+		fail("golden infrastructure failure: the golden folder has no root build file");
+	finally { delete flaggedRoot; }
+	CompilationResult compiled = service.compileRequest({ .inputs = inputs[..files.count], .betaRoot = "beta",
+		.rootBuildPath = rootPath, .compiledModules = references.list() });
+	return captureTestsuiteProjectResult(compiled, inputs[..files.count], mode, virtualDirectory);
+}
+
+/// Runs one cross-module golden folder through each of its reference kinds and compares every transcript with the
+/// one expected file.
+/// - directory: The group directory that holds the golden's folder.
+/// - stem: The golden's ID and folder name.
+internal void runTestsuiteCrossModuleGolden(
+	const char[] directory,
+	const char[] stem,
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	string folder = new $"{directory}/{stem}" finally delete;
+	string virtualDirectory = new $"beta/projects/golden-{stem}" finally delete;
+	string rootPath = new $"{virtualDirectory}/{stem}.campbuild" finally delete;
+	if (folder == null || virtualDirectory == null || rootPath == null)
+		fail("golden infrastructure failure: unable to allocate cross-module paths");
+	TestsuiteCrossModuleFiles* files = new TestsuiteCrossModuleFiles() finally delete;
+	TestsuiteCrossModulePlan* plan = new TestsuiteCrossModulePlan() finally delete;
+	if (files == null || plan == null)
+		fail("golden infrastructure failure: unable to allocate cross-module state");
+	loadTestsuiteCrossModuleFiles(folder, virtualDirectory, files, 0);
+	files.sortByPath();
+	const char[] rootText = default;
+	for (uint index = 0; index < files.count; index++)
+		if (files.paths[index].compareTo(rootPath) == 0)
+			rootText = files.texts[index];
+	if (rootText.length == 0)
+		fail("golden infrastructure failure: a cross-module golden folder has no root build file named like it");
+	auto directive = parseTestsuiteProjectDirective(rootText);
+	if (!directive.succeeded())
+		fail("golden infrastructure failure: missing or invalid cross-module golden directive");
+	TestsuiteCrossModuleKinds kinds = parseTestsuiteCrossModuleKinds(rootText);
+	planTestsuiteCrossModule(files, rootPath, plan);
+	for (uint pass = 0; pass < 2; pass++)
+	{
+		bool wir = pass == 1;
+		if (wir ? !kinds.wir : !kinds.source)
+			continue;
+		char[] transcript = captureTestsuiteCrossModuleOnce(files, plan, rootPath, virtualDirectory,
+			directive.mode, wir) finally delete;
+		auto compared = runTestsuiteGoldenComparison(folder, stem, directive.mode, transcript);
+		if (!compared.succeeded())
+			fail(within (default) new $"{wir ? "wir" : "source"} references: {compared.message}");
+	}
+}

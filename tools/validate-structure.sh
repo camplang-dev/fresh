@@ -216,6 +216,16 @@ if [ -d "$golden_dir" ]; then
 			fi
 		fi
 	done < <(rg --files --glob '*.campbuild' "$golden_dir")
+	# A cross-module golden is a folder named with its ID: it holds the root build file and the expected file
+	# named like it, and one subfolder per module.
+	while IFS= read -r folder_path; do
+		folder_name="${folder_path##*/}"
+		[ "$folder_name" = bin ] && continue
+		if [ ! -f "$folder_path/$folder_name.campbuild" ] || [ ! -f "$folder_path/$folder_name.expected.txt" ]; then
+			echo "STRUCT117 cross-module-golden-folder-incomplete ${folder_path#$repo_root/}" >&2
+			exit 1
+		fi
+	done < <(find "$golden_dir" -mindepth 2 -maxdepth 2 -type d)
 	# Existing generic transcripts are grandfathered only until their own
 	# diagnostics are migrated. New error goldens must assert a useful cause
 	# and a precise source span, never the fallback SEMANTIC_INVALID code.

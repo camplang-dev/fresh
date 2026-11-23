@@ -64,3 +64,18 @@ builds must be reachable through ordinary project references from the single
 golden root; they do not become additional test children. The harness sorts
 helpers and supplies a bounded in-memory input graph with no filesystem
 fallback. Target and variant selection is forbidden in both roots and helpers.
+
+A cross-module golden is a folder named with its ID (`TESTING.md`, section 4): its root build file and
+expected file are named like the folder, and each module is a subfolder with its own build file. The
+harness (`src/camp_testsuite_crossmodule.camp`) loads the folder into one closed in-memory universe, plans
+the projects below the root in dependency order, and runs the root once for each reference kind:
+
+- `source`: every helper project is built as a library with `CompilationReferenceSet.build` (camp-service)
+  into an in-memory `.wir` with its interface, in dependency order; the root is compiled against those
+  modules and run with them linked, as `campc run` does;
+- `wir`: the same, with the `--project-reference` lines removed from the build files, so the helpers
+  reach the root only as built modules.
+
+A helper build sees only its own folder and the folders of the projects it references, so a consumer's
+errors never fail the build of its library. Discovery treats a dot-less directory name as a golden folder
+and skips `bin`. Each kind's transcript is compared with the one expected file, and a failure names the kind.

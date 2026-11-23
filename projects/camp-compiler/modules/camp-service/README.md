@@ -112,6 +112,12 @@ a session of its own, so no state survives from one test to the next, and classi
 file and line, and the allocation counts. `CompilationTestRunOptions.ignoreLeaks` turns a leak into a pass that
 still reports it. The generated source is a document named `<test harness>`; production code never sees it.
 
+`CompilationReferenceSet` builds projects apart in memory, the way a build builds each referenced project: `build()`
+compiles a project as a library (`ProjectCompilationRequest.library`) against the projects already kept, emits its module
+`.wir`, and keeps the image with its projected interface text, module name and fingerprint. `list()` and `select()` hand
+the kept modules to the build of a project that references them (`ProjectCompilationRequest.compiledModules`). The
+cross-module goldens of camp-testsuite use it.
+
 `CompilerService.compileBuildRequest()` accepts a closed `BuildModelInput`
 universe and a logical root `.campbuild` path, or command-line-style build
 tokens in `ProjectCompilationRequest.arguments` with a logical path for their

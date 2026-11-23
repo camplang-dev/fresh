@@ -30,7 +30,7 @@ Go down the table and take the first row that fits.
 | The behaviour is... | Kind | Lives in |
 |---|---|---|
 | Language, in one module: what a program means, prints or is rejected for | **Language golden** | `projects/camp-compiler/modules/camp-testsuite/goldens/NN-group/` |
-| Language across modules: visibility, symbol collisions, imports, values and types that cross a module | **Cross-module golden** *(B9.T)* | the same group as its topic |
+| Language across modules: visibility, symbol collisions, imports, values and types that cross a module | **Cross-module golden** | the same group as its topic |
 | Compiler behaviour that does not depend on the target: commands, options, build files, references, reuse and rebuild, configured `-d` facts, messages, exit codes, files written | **Scenario** *(B9.T)* | `projects/camp-compiler/modules/camp-scenarios/cli/` |
 | Depends on the target, runs on any host: layouts, `nint` widths, target facts, `--target` builds, metadata per target | **Target scenario** *(B9.T)* | `camp-scenarios/targets/` |
 | Needs a particular host to run: native artifacts, FFI, linking, signals, installers | **Host scenario** *(B9.T)* | `camp-scenarios/host/macos/`, `host/windows/`, `host/linux/` |
@@ -80,7 +80,8 @@ The rules that go with the table:
 of two things:
 - a standalone source, `ID-name.camp`;
 - a project, a root `ID-name.campbuild` with same-stem helpers such as
-  `ID-name-main.camp`.
+  `ID-name-main.camp`;
+- a cross-module golden, a folder named with the ID (section 4).
 
 Its expected file sits beside it: `ID-name.expected.txt`, or `.json` for
 tokens and CST. IDs have the form `NN-S-NN-lowerCamelCase`. They are
@@ -170,18 +171,22 @@ left out when empty.
 - **New language golden IDs need the owner's approval.** Activating a
   reserved placeholder within assigned scope does not.
 
-## 4. Cross-module goldens *(B9.T)*
+## 4. Cross-module goldens
 
 A cross-module golden is a **folder** named with its ID, holding one
 subfolder per module and the root build file:
 
 ```
 01-structure/01-1-41-hiddenAcrossModules/
-  01-1-41-hiddenAcrossModules.campbuild      # line 1: # //!expected errors
+  01-1-41-hiddenAcrossModules.campbuild      # line 1: # //!expected errors; names app/app.camp
   01-1-41-hiddenAcrossModules.expected.txt
-  app/app.campbuild  app/app.camp
-  lib/lib.campbuild  lib/lib.camp
+  app/app.camp
+  lib/lib.campbuild  lib/lib.camp           # lib.campbuild: --name lib, then lib.camp
 ```
+
+The root build file lists the root module's sources and a
+`--project-reference lib/lib.campbuild:static` line for each helper. A helper
+build file carries `--name`, which is the module name of its `.wir`.
 
 - **Two runs, one expected file.** The harness runs the root once for each
   reference kind:
@@ -195,7 +200,8 @@ subfolder per module and the root build file:
 - **The reference kinds.** A header line `# //!references source wir`
   limits them; both kinds is the default.
 - **One ID covers both kinds.** Never write twin IDs per kind.
-- **Modes.** `output` and `errors` first; `api` when a case needs it.
+- **Modes.** `output` and `errors`. An `api` cross-module golden is not
+  supported yet.
 - **Locations** print relative to the golden folder (`lib/lib.camp(3,5)`).
 - **The bootstrap oracle** runs the `source` kind only, as one project build.
   A difference in the `wir` kind is beta's alone.

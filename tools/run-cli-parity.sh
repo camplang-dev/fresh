@@ -67,6 +67,19 @@ check_golden() {
 		# The harness builds every golden with these flags (testsuiteGlobalFlags), so availability goldens need none of their own.
 		# Goldens test the language without the standard library, so they opt out of the CLI's implicit `std` reference.
 		printf -- '--artifact exec\n--name golden\n--nostdlib\n-d TEST_TRUE=true\n-d TEST_TRUE_2=true\n-d TEST_FALSE=false\n-d TEST_FALSE_2=false\n%s\n' "$source_name" > "$project"
+	elif [ "$(basename "$(dirname "$root")")" = "$(basename "${root%.campbuild}")" ]; then
+		# A cross-module golden is a folder of projects; it runs from a copy whose build files opt out of `std`.
+		local folder_dir folder_name
+		folder_dir="$(dirname "$root")"
+		folder_name="$(basename "$folder_dir")"
+		if [ ! -d "$work/folders/$folder_name" ]; then
+			mkdir -p "$work/folders"
+			cp -R "$folder_dir" "$work/folders/$folder_name"
+			while IFS= read -r file; do
+				grep -qx -- '--nostdlib' "$file" || { [ -z "$(tail -c 1 "$file")" ] || echo >> "$file"; echo '--nostdlib' >> "$file"; }
+			done < <(find "$work/folders/$folder_name" -name '*.campbuild')
+		fi
+		project="$work/folders/$folder_name/$folder_name.campbuild"
 	else
 		# A project golden runs from a copy of its group folder whose build files opt out of the implicit `std` reference.
 		local group_dir group_name
@@ -144,7 +157,7 @@ for group in "$goldens"/*/; do
 		esac
 	fi
 	taken=0
-	for root in "$group"*.camp "$group"*.campbuild; do
+	for root in "$group"*.camp "$group"*.campbuild "$group"[0-9]*/[0-9]*.campbuild; do
 		[ -e "$root" ] || continue
 		case "$root" in *.skip.camp|*.skip.campbuild) continue ;; esac
 		first="$(head -n 1 "$root")"
