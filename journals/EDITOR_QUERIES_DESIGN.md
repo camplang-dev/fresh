@@ -1,0 +1,157 @@
+# Editor Queries: Design Note for B9.8
+
+Status: design note, written before the code. Each slice below is built and tested in order; a
+statement here that depends on code not yet read is marked "check".
+
+`camp-lsp` (B9.9) is a protocol adapter. Owner decision 8 says it holds no parser, binder, resolver,
+index or lowering. Everything it shows an editor therefore comes from queries of the compiler service,
+and B9.8 builds those queries.
+
+## 1. What exists today
+
+- `CompilerService.compile()` runs the project pipeline (`camp_service_compilation.camp`): build graph,
+  parse, symbol index, expansion, declaration binding, body binding, lifetime analysis, lowering, emit.
+  The `Compilation` it returns owns every syntax tree, the symbol index, the signatures and the bodies,
+  but exposes only diagnostics, tests, metadata and the artifact. `CompilationOptions.metadataOnly` stops
+  after declaration binding, so it has no body diagnostics.
+- `Workspace.analyze()` analyzes one published document snapshot, with a bounded body-level cache
+  (`camp-workspace`: `camp_incremental_semantics.camp`, `camp_analysis_cache.camp`). It does not see the
+  other files of a project, so it cannot answer a query about a project.
+- `camp-syntax` keeps a full-fidelity tree with token trivia (documentation comments are trivia) and a
+  recovering parser, so an incomplete file still has a tree. `camp-symbols` indexes declarations.
+  `camp-semantics` binds documentation to signatures (`camp_documentation_bind.camp`) and gives every bound
+  expression its syntax node, location and cause symbol. `camp-metadata` carries declarations and their
+  documentation rows inside a `.wir` and prints a declaration-only Camp source projection of it.
+- Cancellation exists (`CancellationToken`); results already follow "all-or-nothing caller buffer or
+  streamed sink", with stable codes.
+
+There is no query by position, no reference search and no completion. B9.8 adds them.
+
+## 2. Where the queries live
+
+Decision: a new owning object, `ProjectAnalysis`, in `camp-service`, made by
+`CompilerService.analyzeProject(request)`. It is the `compileBuildRequest` path with a new
+`CompilationOptions.analysisOnly`: the pipeline runs through body binding and lifetime analysis and stops
+before iterator layout, lowering and emit. It keeps what a compile throws away: the syntax trees, the
+expanded symbol index, the signatures, the bound bodies and the documentation table. A project that fails
+to bind some declaration still returns a `ProjectAnalysis` with its diagnostics and every query that the
+surviving state can answer (the editor mostly shows broken code), where `compile()` returns no `Compilation`.
+
+Why not extend `Workspace.analyze()`: it is one document, and every query below needs the project's symbols,
+the references' declarations and the configuration. Why not put the queries on `Compilation`: a compile ends
+in lowering, which the editor never needs and which rejects programs the editor must still answer about.
+
+Every query is a method of `ProjectAnalysis`, takes a `QueryLimits` (maximum result count, maximum text
+bytes, a `CancellationToken*`) and returns a result struct with a status, the `VersionStamp` of the queried
+document, and either an owned result or a caller buffer, as the existing results do. `CANCELLED` returns no
+partial result; a hit on a limit returns what fits and sets `truncated`.
+
+Positions are UTF-8 byte offsets into the snapshot's normalized text, as everywhere in the compiler.
+Line and column, and the UTF-16 conversion LSP needs, are pure functions of the `SourceText` and belong in
+`camp-workspace` (`SourceText` line index), not in `camp-lsp`: see slice 1.
+
+## 3. Query shapes
+
+All results name locations as `SourceLocation` (document, span) and symbols as an opaque `QuerySymbol`
+that is stable within one `ProjectAnalysis` (module, symbol id) and, across analyses, by the declaration key
+of `camp-metadata` (the key `compareMetadata` already uses).
+
+| Query | Input | Result | Built from |
+|---|---|---|---|
+| `nodeAt` | document, offset | the innermost syntax node, its kind, span and parent chain | `camp-syntax` tree |
+| `symbolAt` | document, offset | `QuerySymbol` of the name there, or none; what the node is (declaration, use, member, type) | bound expression's cause symbol; for a declaration, the symbol index entry whose name token holds the offset |
+| `hover` | document, offset | symbol, its Camp spelling (type or signature), kind, documentation | `symbolAt`; spelling from camp-metadata's printer for one declaration; documentation from the signature's bound documentation |
+| `definition` | document, offset | the declaration's `SourceLocation`; for a `.wir` symbol, see section 4 | `symbolAt`; symbol's document and span |
+| `references` | symbol, scope (project or workspace), include-declaration | locations | one pass over bound expressions (cause symbol equal) plus declaration name tokens; overload sets and generic instantiations resolve to the declaration |
+| `documentSymbols` | document | tree of declarations (name, kind, span, name span, children) | symbol index and syntax node spans |
+| `workspaceSymbols` | text, limits | declarations whose name contains the text, ranked (exact, prefix, substring) | symbol index of every project in the graph |
+| `signatureHelp` | document, offset | callee candidates, the index of the active parameter, each parameter's text and documentation | syntax: enclosing call and the number of arguments before the offset; semantics: the call's overload set (`lookup` of the callee name or member) with the selected one first |
+| `completion` | document, offset, trigger | candidates: kind, label, insert text, documentation | see below |
+| `tests` | document or project | the existing `CompilationTest` descriptions, with runnable-signature problems | the existing discovery, run on a `testMode` analysis |
+
+Completion is the query most likely to need more than what exists:
+
+1. After `.` or `::`: the receiver expression is the node before the dot. A body with an incomplete member
+   access is bound with that access replaced by a placeholder, and the type of the receiver is read from its
+   bound expression; the candidates are that type's members (including extension members and, through
+   interfaces, their members) visible from the position.
+2. Elsewhere: the names visible in the lexical chain at the offset (locals declared before it in the body,
+   parameters, the enclosing types and namespaces, `using` imports, the implicit `Std`), then keywords valid
+   at that place of the grammar, then types.
+3. Visibility and availability apply (`isVisibleFrom`, configuration), so a candidate the call would reject
+   is not offered.
+
+Check, before slice 6: whether the body binder can bind a statement that ends in a placeholder without
+discarding the rest of the body. If it cannot, member completion binds only the statement and its enclosing
+scope, and that is a limit to record in the slice.
+
+## 4. Into a referenced `.wir`
+
+A referenced `.wir` (or project reference) is already bound as a declaration-only projection (B9.5). A symbol
+that lives there has no source in the consumer's workspace, so:
+
+- `hover` documentation is read from the documentation rows of the file's metadata (`camp.api`), and the
+  spelling from the same projection.
+- `definition` goes to the declaration's recorded source location when the metadata has one and the file
+  exists; otherwise to the camp-metadata `extern` source projection of the reference, as a virtual document
+  with the URI `camp-metadata:/<module>/<file>.camp` that the query layer can serve by name for the editor
+  to open read-only. The projection already prints `///` documentation lines above each declaration, so the
+  virtual document carries it. Check: whether the metadata rows record a source path and span today (the
+  `camp.wir-map` table is the candidate); if not, the projection is the only target in B9.8 and a WIR
+  metadata addition would be an APPROVAL.
+- `references` of such a symbol is a search of the workspace's own documents only.
+- A reference is decoded once per fingerprint (path, size, build fingerprint) and kept by the service, not
+  re-read per query or per edit.
+
+## 5. Cheap re-analysis
+
+A change to one file must re-parse that file only, re-bind the bodies that depend on what changed, and leave
+every referenced `.wir`, unchanged project and unchanged file untouched.
+
+- Parse: reuse the unchanged files' trees (the syntax tree already reuses unchanged nodes on a reparse).
+- Projects: each project of the graph is one cache entry keyed by its build fingerprint (the B9.5 fingerprint
+  that already decides "up to date"). Editing a file changes its project's key, which changes the key of
+  the projects that reference it only if the edit changes that project's declaration fingerprint (the
+  interface fingerprint; an edit inside a body leaves it equal, so consumers are reused).
+- Bodies: inside the edited project, the incremental store's query identities (`camp-workspace`) decide
+  which bodies are recomputed: a body is recomputed when its own text or a declaration it uses changed.
+- Referenced `.wir` files: never re-analyzed; their decoded declarations are reused by fingerprint.
+
+Measured, not argued: `ProjectAnalysis` reports counters (files parsed, projects analyzed, projects reused,
+bodies recomputed, bodies reused, references decoded), the way `CompilerCacheStatistics` reports its totals.
+The completion criterion is a test over a graph of an application, a library project and a `.wir` reference:
+a body-only edit in the application gives one file parsed, one project analyzed, the library reused, zero
+references decoded and only the edited body recomputed; an edit to a declaration of the library also
+re-analyzes the application's bodies that call it.
+
+## 6. Versions, snapshots and cancellation
+
+- An analysis is built from immutable snapshots. Each query result carries the version of the document it
+  answers; a caller that has a newer version drops the result (that is the "stale" handling B9.9 tests).
+- A newer snapshot is a new `ProjectAnalysis` built by the cheap path of section 5; the old one stays valid
+  until released, so a slow query finishes against the version it started on.
+- Every loop over bodies, symbols or tokens polls the token at a bounded stride. Building a `ProjectAnalysis`
+  polls it between phases, as `compile()` does.
+- Results are bounded by `QueryLimits`; defaults: 200 references, 100 completion items, 4 KB of documentation
+  per item, 1,000 workspace symbols. Set from the language server's needs; changeable per call.
+
+## 7. Order of work
+
+1. `SourceText` line index and UTF-8/UTF-16 position conversion; `nodeAt`. Tests: multi-byte and CRLF text.
+2. `analysisOnly` and `ProjectAnalysis` (diagnostics only, with the counters); a test that its diagnostics equal
+   the compile diagnostics for the same project, so the CLI and the server will agree.
+3. `symbolAt`, `hover`, `definition`, `documentSymbols`.
+4. `references` and `workspaceSymbols`.
+5. `.wir` references: hover documentation, definition into the projection; the decode cache.
+6. `signatureHelp`, then `completion` (member, then lexical, then keywords).
+7. `tests` over an analysis; the measured one-file edit test.
+
+Each query is tested against: a clean snapshot, an edited snapshot, incomplete source (a missing `)`, an unfinished
+member access, an unclosed block), a configuration that excludes the declaration, a `.wir` reference and a
+cancelled token. Per owner rule on language features, these are service tests in `camp-service`, not goldens.
+
+## 8. Not in B9.8
+
+Rename, formatting and semantic tokens (B10F); the debug and cover CodeLens and coverage decorations (B10D);
+the LSP protocol, debouncing, trace logs, the run CodeLens and imported test-result diagnostics (B9.9, which read
+`campc test` result files and call `tests` for the runner diagnostics).
