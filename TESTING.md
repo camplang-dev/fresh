@@ -6,10 +6,11 @@ kinds. It stands alone. `AGENTS.md`, module READMEs and
 `journals/standards/factorytest-golden-testing.md` point here. Where one of
 them disagrees with this file, this file is right and the other is fixed.
 
-The policy was approved by the owner on 2026-11-22. Stage B9.T builds the
-parts marked *(B9.T)* below. Until a part lands, write that kind of test the
-old way and tag it for moving (section 9). Remove each *(B9.T)* mark in the
-commit that builds its part.
+The policy was approved by the owner on 2026-11-22. Stage B9.T built the
+language-golden, cross-module-golden, scenario, target-scenario and
+editor-query-golden kinds. Parts marked *(later)* are not built yet: write
+that kind of test the old way and tag it for moving (section 9), and remove
+the mark in the commit that builds the part.
 
 ## 1. The goals
 
@@ -33,8 +34,8 @@ Go down the table and take the first row that fits.
 | Language across modules: visibility, symbol collisions, imports, values and types that cross a module | **Cross-module golden** | the same group as its topic |
 | Compiler behaviour that does not depend on the target: commands, options, build files, references, reuse and rebuild, configured `-d` facts, messages, exit codes, files written | **Scenario** | `projects/camp-compiler/modules/camp-scenarios/cli/` |
 | Depends on the target, runs on any host: layouts, `nint` widths, target facts, `--target` builds, metadata per target | **Target scenario** | `camp-scenarios/targets/` |
-| Needs a particular host to run: native artifacts, FFI, linking, signals, installers | **Host scenario** *(B9.T)* | `camp-scenarios/host/macos/`, `host/windows/`, `host/linux/` |
-| Editor queries and language-server or debugger traffic | **Editor golden** *(B9.T)* | `camp-scenarios/editor/` |
+| Needs a particular host to run: native artifacts, FFI, linking, signals, installers | **Host scenario** *(later)* | `camp-scenarios/host/macos/`, `host/windows/`, `host/linux/` |
+| Editor queries and language-server or debugger traffic | **Editor golden** | `camp-scenarios/editor/` |
 | An internal API that no program, command or query can observe: data structures, the WIR reader and writer, the loader on hand-made modules, the line index, runtime internals, a crash that only one environment shows | **Unit test** | the owning module's `tests/` |
 | Waystone | Waystone's own tests (Waystone never depends on Camp) | `wstn-*` modules |
 | The standard library and the Ext packages | their own `@test` | the library |
@@ -241,7 +242,7 @@ CAMPC run app/app.campbuild
 | `ENV NAME=VALUE` | set a variable for the following steps |
 | `FILES GLOB` | list the files that exist (names only, never sizes or times) |
 | `STDLIB DIR` | install a copy of the in-tree standard library as the installation root `DIR` and point `CAMP_HOME` at it |
-| `LSP FILE`, `DAP FILE` *(B9.T part 5)* | feed a request file to the language server or debugger in process (editor transcripts) |
+| `LSP FILE`, `DAP FILE` *(later)* | feed a request file to the language server or debugger in process (editor transcripts) |
 
 **How a scenario runs:**
 - The runner copies the folder to a scratch directory and runs the steps in
@@ -291,30 +292,40 @@ CAMPC run app/app.campbuild
   different product. `tools/run-cli-parity.sh` and
   `tools/run-test-parity.sh` stay as the parity checks.
 
-## 6. Editor goldens *(B9.T)*
+## 6. Editor goldens
 
-**Query goldens** (editor queries). A source file marks query positions
-with inline comments:
+**Query goldens** (editor queries, `camp-scenarios/editor/NN-area/`). A
+golden is a folder `NN-NN-lowerCamelCase/` holding one or more `.camp`
+files and `NN-NN-lowerCamelCase.expected.txt`; the file named like the
+folder carries the markers. A source file marks query positions with
+inline comments:
 
 ```camp
-//!expected queries
 int twice(int x) => x * 2;
-int main() => tw/*^hover^definition^completion*/ice(4);
+int main() => tw/*^symbol^definition^documentation^references*/ice(4);
+/*^outline*/
+/*^workspace=tw*/
 ```
 
-- The markers are removed before analysis, so positions refer to the
-  unmarked text.
-- The expected file lists each marker's queries and their results as text:
-  - range;
-  - type and documentation;
-  - definition location;
-  - completion labels in order.
-- A folder form, as in section 4, covers queries into another module or a
-  `.wir`.
+- A marker is `/*^query^query...*/`. It is removed before analysis, so
+  positions in the expected file refer to the unmarked text, as
+  `file:line:column`.
+- The queries are `symbol`, `definition`, `documentation`, `references`,
+  `diagnostics`, `outline` and `workspace=TEXT` (a workspace symbol search).
+  The runner answers each in order against one analysis of all the `.camp`
+  files in the folder, as one module, and writes one result per query to the
+  expected file. A project that does not analyze prints
+  `no analysis; diagnostics:` and the diagnostics.
+- Declarations used from another file of the golden must be `internal` or
+  `public`, as in any module.
+- Accept with `tools/accept.sh editor-01-01` after reading the actual file,
+  as for any scenario. Add the line to the group's `CHECKLIST.md`.
+- Hover and completion goldens come with their service slices (B9.8).
 
-**Transcript goldens** (language server, debugger). A JSON-RPC request file
-and an expected response file, run by an `LSP` or `DAP` scenario step.
-Request ids and paths are normalized.
+**Transcript goldens** (language server, debugger) *(later: built with
+the language server in B9.9)*. A JSON-RPC request file and an expected
+response file, run by an `LSP` or `DAP` scenario step. Request ids and paths
+are normalized.
 
 ## 7. Running tests
 
@@ -429,7 +440,7 @@ and camp-lowering. They move to the kinds above, incrementally.
    - **D**: duplicates existing coverage; remove it.
 2. **Order:**
    1. camp-cli's references and standard-library tests, as scenarios
-      (B9.T);
+      (done in B9.T);
    2. the rest of camp-cli and camp-service's compilation tests;
    3. camp-semantics diagnostic tests, as `errors` rows in existing goldens.
       Tests that inspect the model stay, with fixture files where the source

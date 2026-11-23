@@ -818,3 +818,7 @@ Still unit tests on purpose: `cliBuildNeverReusesWirOfAnUnknownCompiler` and `cl
 
 - K: workspaceSourceWirDependencyParity
 
+
+## Editor queries (B9.T part 5)
+
+`editor/01-queries` goldens (4) cover symbol, definition, documentation, references, outline, workspace search and diagnostics through the compiler service, in the shape an editor sees them, including a two-file module and a source with syntax errors. The B9.8 slice 1-4 query unit tests in camp-service (`camp_service_analysis_tests.camp`) embed their source in the test, so they are tagged for moving: each G/query case becomes a marker in an editor golden when its slice is next touched. They stay K until then. Behaviour found while building the goldens: a clean analysis kept no document paths, so a query by path failed on source without diagnostics (fixed in `compileBuildRequest`, covered by 01-03).

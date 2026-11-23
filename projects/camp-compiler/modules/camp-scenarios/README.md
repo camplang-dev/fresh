@@ -17,7 +17,7 @@ camp-scenarios/
     NN-NN-name/NN-NN-name.scenario.txt, .expected.txt and the scenario's files
   targets/NN-area/        target-dependent behaviour that runs on any host
   host/<os>/NN-area/      scenarios that must execute on that host (later segments)
-  editor/NN-area/         editor goldens (B9.T part 5)
+  editor/NN-area/         editor query goldens: NN-NN-name/ with .camp sources (markers) and .expected.txt
 ```
 
 ## Steps
