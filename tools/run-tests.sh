@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# The one entry point for beta's tests (TESTING.md section 7). It always prints the `campc test` command it ran, so the
+# run can be repeated by hand, and ends with one line per group plus a summary to paste into a commit or a ticket.
+#
+#   tools/run-tests.sh golden 12              one golden group
+#   tools/run-tests.sh golden 12-1-26         one golden (a longer ID selects one cross-module golden too)
+#   tools/run-tests.sh scenario cli/03        one scenario group
+#   tools/run-tests.sh scenario cli-03-07     one scenario
+#   tools/run-tests.sh module camp-semantics  one module's unit tests
+#   tools/run-tests.sh changed                unit tests of the modules changed since HEAD (never the golden suite)
+#   tools/run-tests.sh bootstrap 12-1-26      the bootstrap-first check of a golden (tools/bootstrap-golden.sh)
+#   tools/run-tests.sh gate                   everything this host runs; only when steering asks
+#
+# CAMP_BOOTSTRAP_TOOL names the Release bootstrap compiler (default: ../dev/bin/campc). The log of a run is
+# tmp/run-tests/LAST.log; `gate` keeps its own log, so a first full run is never repeated for more detail.
+set -uo pipefail
+repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+tool="${CAMP_BOOTSTRAP_TOOL:-$repo_root/../dev/bin/campc}"
+modules="projects/camp-compiler/modules"
+logdir="$repo_root/tmp/run-tests"
+mkdir -p "$logdir"
+log="$logdir/LAST.log"
+: > "$log"
+failed_groups=0
+passed_lines=()
+
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+need_tool() { [ -x "$tool" ] || { echo "run-tests: no bootstrap compiler at $tool (set CAMP_BOOTSTRAP_TOOL)" >&2; exit 2; }; }
+
+# campc_test DIR BUILDFILE [campc test options...]: runs one module's tests and records its group lines.
+campc_test() {
+	local dir="$1" build="$2"
+	shift 2
+	echo "+ (cd $dir && env -u CAMP_HOME $tool test $build $*)" | tee -a "$log"
+	local out="$logdir/run.$$.txt"
+	(cd "$repo_root/$dir" && env -u CAMP_HOME "$tool" test "$build" "$@") > "$out" 2>&1
+	local status=$?
+	cat "$out" >> "$log"
+	local group_lines
+	group_lines="$(grep -E '^(passed|failed): Camp::|^> failed' "$out" || true)"
+	if [ -n "$group_lines" ]; then printf '%s\n' "$group_lines"; else grep -E 'error|failed|not found' "$out" | head -20; fi
+	local summary
+	summary="$(grep -E '^test summary:' "$out" | tail -n 1)"
+	[ -n "$summary" ] && echo "$dir: $summary"
+	passed_lines+=("$dir ${*:-all}: ${summary:-no summary (status $status)}")
+	if [ "$status" -ne 0 ]; then failed_groups=$((failed_groups + 1)); echo "  full output: $log"; fi
+	rm -f "$out"
+	return "$status"
+}
+
+suite="$modules/camp-testsuite"
+scenarios="$modules/camp-scenarios"
+
+summary() {
+	echo "--- summary"
+	printf '%s\n' "${passed_lines[@]:-}"
+	if [ "$failed_groups" -eq 0 ]; then echo "result: passed"; else echo "result: $failed_groups group(s) failed"; fi
+	[ "$failed_groups" -eq 0 ]
+}
+
+kind_name() { local k="$1"; printf '%s%s' "$(printf '%s' "${k:0:1}" | tr '[:lower:]' '[:upper:]')" "${k:1}"; }
+
+command="${1:-}"
+[ -n "$command" ] || usage
+shift
+case "$command" in
+	golden)
+		[ $# -eq 1 ] || usage
+		need_tool
+		case "$1" in
+			[0-9][0-9]) campc_test "$suite" camp-testsuite.campbuild --filter "testsuite$1*" ;;
+			*) campc_test "$suite" camp-testsuite.campbuild --filter "*/$1*" ;;
+		esac
+		summary ;;
+	scenario)
+		[ $# -eq 1 ] || usage
+		need_tool
+		case "$1" in
+			*/*) kind="${1%%/*}"; group="${1#*/}"; campc_test "$scenarios" camp-scenarios.campbuild --filter "scenarios$(kind_name "$kind")$group*" ;;
+			*) campc_test "$scenarios" camp-scenarios.campbuild --filter "*/$1*" ;;
+		esac
+		summary ;;
+	module)
+		[ $# -eq 1 ] || usage
+		need_tool
+		for root in "$modules" projects/wstn-waystone/modules projects; do
+			if [ -f "$repo_root/$root/$1/$1.campbuild" ]; then campc_test "$root/$1" "$1.campbuild"; summary; exit $?; fi
+		done
+		echo "run-tests: no module named $1" >&2; exit 2 ;;
+	changed)
+		need_tool
+		changed="$( (git -C "$repo_root" diff --name-only HEAD; git -C "$repo_root" ls-files --others --exclude-standard) | sort -u)"
+		found=0
+		for dir in $(printf '%s\n' "$changed" | sed -n 's#^\(projects/[^/]*/modules/[^/]*\)/.*#\1#p; s#^\(projects/[^/]*\)/\(src\|tests\)/.*#\1#p' | sort -u); do
+			name="$(basename "$dir")"
+			case "$name" in camp-testsuite|camp-scenarios) continue ;; esac
+			[ -f "$repo_root/$dir/$name.campbuild" ] || continue
+			[ -d "$repo_root/$dir/tests" ] || continue
+			found=1
+			campc_test "$dir" "$name.campbuild"
+		done
+		[ "$found" -eq 1 ] || echo "run-tests: no module with unit tests changed since HEAD"
+		echo "(the golden suite is never part of 'changed'; add the groups your change concerns)"
+		summary ;;
+	bootstrap)
+		[ $# -eq 1 ] || usage
+		exec "$repo_root/tools/bootstrap-golden.sh" "$1" ;;
+	gate)
+		need_tool
+		log="$logdir/gate-$(date +%Y%m%d-%H%M%S).log"
+		: > "$log"
+		echo "gate log: $log"
+		step() { # step NAME COMMAND...
+			local name="$1"; shift
+			echo "+ $*" | tee -a "$log"
+			if "$@" >> "$log" 2>&1; then echo "$name: passed"; passed_lines+=("$name: passed"); else echo "$name: FAILED"; passed_lines+=("$name: FAILED"); failed_groups=$((failed_groups + 1)); fi
+		}
+		# validations, then the fixture scripts
+		step validate "$repo_root/tools/validate.sh"
+		step std-sync-fixtures "$repo_root/tools/run-std-sync-fixtures.sh"
+		step structure-fixtures "$repo_root/tools/run-structure-fixtures.sh"
+		step portability-fixtures "$repo_root/tools/run-portability-fixtures.sh"
+		# unit tests of every module that has some, then the goldens and the scenarios
+		for dir in "$repo_root"/$modules/*/ "$repo_root"/projects/wstn-waystone/modules/*/ "$repo_root"/projects/ext-*/ "$repo_root"/projects/std-lib/; do
+			name="$(basename "$dir")"; rel="${dir#"$repo_root"/}"; rel="${rel%/}"
+			case "$name" in camp-testsuite|camp-scenarios) continue ;; esac
+			[ -d "$dir/tests" ] || continue
+			build="$name.campbuild"; [ -f "$dir/$build" ] || continue
+			campc_test "$rel" "$build" > /dev/null
+		done
+		campc_test "$suite" camp-testsuite.campbuild
+		campc_test "$scenarios" camp-scenarios.campbuild
+		summary ;;
+	*) usage ;;
+esac

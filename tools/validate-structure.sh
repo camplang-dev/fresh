@@ -131,7 +131,8 @@ done < <(find "$repo_root/projects" -type f -name '*.campbuild' \
 	-not -path '*/tmp/*' \
 	-not -path '*/tests/c_abi/*' \
 	-not -path '*/tests/shared_consumer/*' \
-	-not -path '*/modules/camp-testsuite/goldens/*' | sort)
+	-not -path '*/modules/camp-testsuite/goldens/*' \
+	-not -path '*/modules/camp-scenarios/*/*' | sort)
 
 while IFS=$'\t' read -r module build_path; do
 	[ "$module" = "module" ] && continue

@@ -53,6 +53,7 @@ done < <(find "$input_root" -type f -name '*.camp' \
 	-not -path '*/pub/*' \
 	-not -path '*/tmp/*' \
 	-not -path '*/modules/camp-testsuite/goldens/*' \
+	-not -path '*/modules/camp-scenarios/*/*/*' \
 	-not -path '*/tests/assets/*' -print0 | sort -z)
 
 exit "$status"
