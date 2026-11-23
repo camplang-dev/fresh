@@ -173,6 +173,13 @@ external symbol searches this project's own bodies only. The editor golden harne
 golden as a referenced module (`editor-01-04`). Not done in this slice: the decode-once cache of a `.wir` (slice 7's counters
 measure decoding; today the caller of `analyzeProject` supplies the already-decoded projection).
 
+Slice 6a (done): signature help. `findCallCandidates(document, offset)` finds the enclosing call lexically (a backward scan to the
+open parenthesis, counting the commas of its own level, so an unfinished call works; a parenthesis in a string or comment can
+mislead it) and lists the callables of that name, the compiler's selected one first, then those with room for the argument,
+then the rest; `copyCallableLabel`, `copyParameterLabel` and `getParameterCount` spell them. Candidates are matched by name, not
+by lexical scope or visibility (an overload set and the same name in two scopes both appear). Not done: the member-call receiver
+type narrows nothing yet, and a candidate's parameter documentation is not offered (only the summary).
+
 ## 8. Not in B9.8
 
 Rename, formatting and semantic tokens (B10F); the debug and cover CodeLens and coverage decorations (B10D);

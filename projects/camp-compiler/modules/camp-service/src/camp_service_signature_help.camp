@@ -1,0 +1,252 @@
+namespace Camp;
+
+/// Receives text up to its capacity while counting all of it, so a caller learns the size it needs.
+struct QueryTextWriter
+{
+	char[] destination;
+	uint length;
+}
+
+void queryAppend(QueryTextWriter* writer, const char[] text)
+{
+	for (uint index = 0; index < (uint)text.length; index++)
+	{
+		if (writer.length < (uint)writer.destination.length)
+			writer.destination[writer.length] = text[index];
+		writer.length++;
+	}
+}
+
+bool queryIsNameChar(char value) =>
+	(value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || (value >= '0' && value <= '9') || value == '_';
+
+/// Reports whether [name] is a keyword that is followed by a parenthesis without being a call.
+bool queryIsControlKeyword(const char[] name) =>
+	name.compareTo("if") == 0 || name.compareTo("while") == 0 || name.compareTo("for") == 0
+		|| name.compareTo("foreach") == 0 || name.compareTo("switch") == 0 || name.compareTo("catch") == 0
+		|| name.compareTo("using") == 0 || name.compareTo("within") == 0 || name.compareTo("return") == 0
+		|| name.compareTo("lock") == 0 || name.compareTo("sizeof") == 0 || name.compareTo("typeof") == 0;
+
+/// Finds the call whose argument list holds [offset], by reading the text before it.
+/// @remarks The text is scanned backward to the parenthesis that is still open, counting the commas of its own
+/// level, so it works for an unfinished call. A control keyword's parenthesis is not a call, and a scan that meets
+/// `{` or `;` first is outside any call. A parenthesis inside a string or a comment can mislead the scan.
+bool analysisEnclosingCall(const char[] source, uint offset, out TextSpan name, out uint activeParameter)
+{
+	name = default;
+	activeParameter = 0;
+	if (offset > (uint)source.length)
+		return false;
+	uint depth = 0;
+	uint commas = 0;
+	uint at = offset;
+	while (at != 0)
+	{
+		at--;
+		char value = source[at];
+		if (value == ')' || value == ']')
+			depth++;
+		else if (value == '(' || value == '[')
+		{
+			if (depth != 0)
+			{
+				depth--;
+				continue;
+			}
+			if (value == '[')
+				return false;
+			uint end = at;
+			while (end != 0 && (source[end - 1] == ' ' || source[end - 1] == '\t' || source[end - 1] == '\n' || source[end - 1] == '\r'))
+				end--;
+			uint start = end;
+			while (start != 0 && queryIsNameChar(source[start - 1]))
+				start--;
+			if (start == end || (source[start] >= '0' && source[start] <= '9')
+				|| queryIsControlKeyword(source[start..end]))
+			{
+				// Not a call: the parenthesis groups, so the search goes on outside it.
+				commas = 0;
+				continue;
+			}
+			name = { start, end - start };
+			activeParameter = commas;
+			return true;
+		}
+		else if (depth == 0 && value == ',')
+			commas++;
+		else if (depth == 0 && (value == '{' || value == ';' || value == '}'))
+			return false;
+	}
+	return false;
+}
+
+/// Counts the parameters a caller writes: the value parameters, not the receiver or the compiler's own.
+uint analysisValueParameterCount(SemanticSignatureSet* signatures, SemanticSignatureDescriptor signature)
+{
+	uint count = 0;
+	for (uint ordinal = 0; ordinal < signature.parameterCount; ordinal++)
+		if (signatures.getParameter(signature.id, ordinal).getKind() == SemanticParameterKind.VALUE)
+			count++;
+	return count;
+}
+
+/// Finds the [index]th value parameter of [signature], or a default descriptor.
+SemanticParameterDescriptor analysisValueParameter(SemanticSignatureSet* signatures, SemanticSignatureDescriptor signature,
+	uint index)
+{
+	uint seen = 0;
+	for (uint ordinal = 0; ordinal < signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature.id, ordinal);
+		if (parameter.getKind() != SemanticParameterKind.VALUE)
+			continue;
+		if (seen == index)
+			return parameter;
+		seen++;
+	}
+	return default;
+}
+
+/// Lists the callables a call at [offset] of [document] could be calling, the one the compiler selected first.
+internal OperationStatus analysisFindCallCandidates(
+	Compilation* compilation,
+	DocumentId document,
+	uint offset,
+	QueryLimits limits,
+	QuerySymbol[] destination,
+	out uint required,
+	out uint activeParameter)
+{
+	required = 0;
+	activeParameter = 0;
+	SyntaxTree* tree = compilation == null ? null : compilation.getTreeOf(document);
+	if (tree == null || compilation.signatures == null)
+		return NOT_FOUND;
+	TextSpan name = default;
+	if (!analysisEnclosingCall(tree.viewSource({ 0, tree.getSourceLength() }), offset, out name, out activeParameter))
+		return NOT_FOUND;
+	const char[] callee = tree.viewSource(name);
+	SemanticSignatureSet* signatures = compilation.signatures;
+	uint cap = analysisResultCap(limits);
+	// The signature the compiler selected for a call to this name around the offset leads.
+	SemanticSignatureId selected = default;
+	if (compilation.bodies != null)
+	{
+		uint bestLength = uint.MAX;
+		uint expressionCount = compilation.bodies.getExpressionCount();
+		for (uint index = 0; index < expressionCount; index++)
+		{
+			SemanticBoundExpressionDescriptor expression = compilation.bodies.getExpression(index);
+			TextSpan span = expression.span;
+			if (expression.selectedSignature.isNone() || span.length >= bestLength || offset < span.start
+				|| offset - span.start >= span.length || expression.body.isNone()
+				|| signatures.getSignature(expression.body).getDocument() != document)
+				continue;
+			if (signatures.getSignature(expression.selectedSignature).getSourceName().compareTo(callee) != 0)
+				continue;
+			selected = expression.selectedSignature;
+			bestLength = span.length;
+		}
+	}
+	uint written = 0;
+	// Pass 0: the selected one; pass 1: the ones with room for the argument being written; pass 2: the rest.
+	for (uint pass = 0; pass < 3; pass++)
+	{
+		uint count = signatures.getSignatureCount();
+		for (uint index = 0; index < count && written < cap; index++)
+		{
+			if (analysisCancelled(limits, index))
+				return CANCELLED;
+			SemanticSignatureDescriptor signature = signatures.getSignatureAt(index);
+			SemanticCallableKind kind = signature.getKind();
+			if (kind == SemanticCallableKind.DESTRUCTOR || kind == SemanticCallableKind.NONE
+				|| signature.getSourceName().compareTo(callee) != 0)
+				continue;
+			bool isSelected = !selected.isNone() && signature.id == selected;
+			bool fits = analysisValueParameterCount(signatures, signature) > activeParameter;
+			if (pass == 0 ? !isSelected : pass == 1 ? isSelected || !fits : isSelected || fits)
+				continue;
+			if (destination.length > written)
+				destination[written] = analysisDescribeSymbol(compilation, signature.getSymbol());
+			written++;
+		}
+	}
+	required = written;
+	return written <= destination.length ? OK : BUFFER_TOO_SMALL;
+}
+
+/// Spells one parameter as `Type name`.
+void analysisWriteParameter(Compilation* compilation, QueryTextWriter* writer, SemanticParameterDescriptor parameter)
+{
+	fixed char[256] display = default;
+	uint length = 0;
+	compilation.types.copyDisplay(parameter.getType(), display[..], out length);
+	queryAppend(writer, display[..(length < 256 ? length : 256)]);
+	if (parameter.getName().length != 0)
+	{
+		queryAppend(writer, " ");
+		queryAppend(writer, parameter.getName());
+	}
+}
+
+/// Writes the text of one value parameter of [callable] as `Type name`.
+internal OperationStatus analysisParameterLabel(Compilation* compilation, SymbolId callable, uint ordinal,
+	char[] destination, out uint required)
+{
+	required = 0;
+	if (compilation == null || compilation.signatures == null)
+		return NOT_FOUND;
+	SemanticSignatureId id = compilation.signatures.findBySymbol(callable);
+	if (id.isNone())
+		return NOT_FOUND;
+	SemanticSignatureDescriptor signature = compilation.signatures.getSignature(id);
+	if (ordinal >= analysisValueParameterCount(compilation.signatures, signature))
+		return NOT_FOUND;
+	QueryTextWriter writer = { destination, 0 };
+	analysisWriteParameter(compilation, &writer, analysisValueParameter(compilation.signatures, signature, ordinal));
+	required = writer.length;
+	return required <= (uint)destination.length ? OK : BUFFER_TOO_SMALL;
+}
+
+/// Returns how many parameters a caller of [callable] writes.
+internal uint analysisCallableParameterCount(Compilation* compilation, SymbolId callable)
+{
+	if (compilation == null || compilation.signatures == null)
+		return 0;
+	SemanticSignatureId id = compilation.signatures.findBySymbol(callable);
+	return id.isNone() ? 0 : analysisValueParameterCount(compilation.signatures, compilation.signatures.getSignature(id));
+}
+
+/// Writes the whole signature of [callable] as `Result name(Type name, ...)`; a constructor has no result.
+internal OperationStatus analysisCallableLabel(Compilation* compilation, SymbolId callable, char[] destination,
+	out uint required)
+{
+	required = 0;
+	if (compilation == null || compilation.signatures == null)
+		return NOT_FOUND;
+	SemanticSignatureId id = compilation.signatures.findBySymbol(callable);
+	if (id.isNone())
+		return NOT_FOUND;
+	SemanticSignatureDescriptor signature = compilation.signatures.getSignature(id);
+	QueryTextWriter writer = { destination, 0 };
+	if (signature.getKind() != SemanticCallableKind.CONSTRUCTOR)
+	{
+		fixed char[256] display = default;
+		uint length = 0;
+		compilation.types.copyDisplay(signature.getResultType(), display[..], out length);
+		queryAppend(&writer, display[..(length < 256 ? length : 256)]);
+		queryAppend(&writer, " ");
+	}
+	queryAppend(&writer, signature.getSourceName());
+	queryAppend(&writer, "(");
+	uint count = analysisValueParameterCount(compilation.signatures, signature);
+	for (uint index = 0; index < count; index++)
+	{
+		if (index != 0)
+			queryAppend(&writer, ", ");
+		analysisWriteParameter(compilation, &writer, analysisValueParameter(compilation.signatures, signature, index));
+	}
+	queryAppend(&writer, ")");
+	required = writer.length;
+	return required <= (uint)destination.length ? OK : BUFFER_TOO_SMALL;
+}
