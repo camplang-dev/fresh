@@ -23,8 +23,8 @@ camp-scenarios/
 ## Steps
 
 `CAMPC ARGS`, `COPY A B`, `REMOVE P`, `ENV NAME=VALUE`, `FILES GLOB` and `STDLIB DIR`, in capitals; an unknown or
-lower-case command is an error in the scenario. `STDLIB DIR` installs a copy of the in-tree standard library as the
-installation root `DIR` and points `CAMP_HOME` at it, for the scenarios that run on the real library; every other scenario
+lower-case command is an error in the scenario. `STDLIB DIR` builds the in-tree standard library into `DIR/lib/std/std.wir`, the
+image an installation holds, and points `CAMP_HOME` at it, for the scenarios that run on the real library; every other scenario
 builds with `--nostdlib` or its own fixture library.
 
 The scenario folder is copied to `tmp/camp-scenarios/NAME` below this module and becomes the current directory. The

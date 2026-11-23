@@ -179,35 +179,31 @@ reuses its backing buffer. The storage fixture compares long names, duplicates, 
 
 ## The standard library
 
-Every module that does not opt out references the standard library `std`
-statically, as if its build file ended with a `--project-reference` to
-`std-lib.campbuild`, and sees its declarations through the implicit root import
-of `Std` (an explicit `using Std;` replaces the implicit import). A module opts
-out with `--nostdlib` in its own build file; the option is not forwarded to the
-projects it references, and a module that already references `std-lib.campbuild`
-itself gets no second reference. The library is compiled from source with the
-program.
+Every module that does not opt out references the standard library `std` as a compiled module, as if the build
+named its image with `-r`, and sees its declarations through the implicit root import of `Std` (an explicit
+`using Std;` replaces the implicit import). A module opts out with `--nostdlib` in its own build file; the option is
+not forwarded to the projects it references, and a module that references `std-lib.campbuild` itself, as a project,
+gets no second reference. The library is never built by `run`, `test` or `build`, and no `bin/references/std.wir` is
+written: the image is read as a `-r` file is, validated, and its flags and interface are bound at startup.
 
-The CLI finds the library's directory, the one holding `std-lib.campbuild`, in
-this order:
+The CLI finds the library's image, `std.wir`, in this order:
 
-1. `lib/std` below the installation root named by the `CAMP_HOME` environment
-   variable, the bootstrap's documented override, which repository tools point
-   at a scratch root for in-tree use;
-2. otherwise `lib/std` of the installation the running `campc` belongs to, the
-   root beside the executable's `bin` directory.
+1. `lib/std/std.wir` below the installation root named by the `CAMP_HOME` environment variable;
+2. otherwise the `wir` path of the `[std]` section of a `campc.ini` beside the running executable, relative to that
+   file (written by `tools/build-debug.sh` beside a Debug compiler);
+3. otherwise `lib/std/std.wir` of the installation the running `campc` belongs to, the root beside the executable's
+   `bin` directory.
 
-`tools/install.sh` (`tools/install.ps1` on Windows) installs the library there, so
-a user sets no variable. When the chosen location holds no `std-lib.campbuild`, a
-build that needs the library fails with a message that names both places,
-the `CAMP_HOME` one (or "not set") and the one beside the compiler, says which is
-used, and offers the fixes: the install script, `CAMP_HOME`, or `--nostdlib`. No
-tracked file names a machine path.
+`tools/build-release.sh` (run by `tools/install.sh`) installs the image there, so a user sets no variable. A
+build that needs the library and finds no image, or one that does not load, fails with a message that names every place
+looked and says to run `tools/build-release.sh` or `tools/build-debug.sh`, set `CAMP_HOME`, or pass `--nostdlib`.
+No tracked file names a machine path. The library's sources are not installed; source locations inside the library
+are later work.
 
 A consumer sees every flag the library declares (`STD_FILE`, `STD_TIMER`,
 `STD_PLATFORM_HOOKS`) with the value the library was built with, and names them
 in `requires` and `configured` without declaring them. Declaring a flag that a
-referenced library already declares is a build diagnostic. The library's own
+referenced library or a referenced image already declares is a build diagnostic. The library's own
 build file selects its native providers with `--import`; the host C library `c`
 and the Windows `kernel32` library are loaded by name, and the same provider
 named twice is one provider.

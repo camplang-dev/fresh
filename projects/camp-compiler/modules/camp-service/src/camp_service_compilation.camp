@@ -112,6 +112,13 @@ export struct CompilationCompiledModule
 	/// its imports of the project, and a session compares the two (`INTERFACE_MISMATCH`); empty records nothing
 	/// and skips the check.
 	const char[] interfaceFingerprint;
+	/// Where the image's metadata section starts and how long it is, when the caller already validated the image;
+	/// [metadataFacts] is zero when it did not. The bits are 1 validated, 2 metadata only, 4 complete interface and
+	/// 8 content hash valid, as the metadata artifact reports them. The compilation then reads the image's flags
+	/// without validating it again.
+	nuint metadataOffset;
+	nuint metadataLength;
+	uint metadataFacts;
 }
 
 /// Names the text `caller(sourcefile)` captures in one source document.
@@ -645,7 +652,7 @@ export escaped class Compilation
 	/// Records the project flags of the configuration, with the names of the modules that declared and configured
 	/// them, so the module's metadata can carry them after the build graph is gone. False when memory is short
 	/// or a formula is longer than the room kept for it.
-	internal bool recordFlags(BuildGraph* graph)
+	internal bool recordFlags(BuildGraph* graph, CompilationCompiledModule[] compiledModules)
 	{
 		uint count = this.configuration.getFlagCount();
 		if (count == 0)
@@ -679,6 +686,14 @@ export escaped class Compilation
 				if (flag.configuredFormula != 0 && module.id == flag.configurationScope)
 					configuringName = module.name;
 			}
+			// A flag a `.wir` reference declares is attributed to that module.
+			uint declaredIndex = (uint)flag.scope - 0x40000000u;
+			if ((uint)flag.scope >= 0x40000000u && declaredIndex < (uint)compiledModules.length)
+				declaringName = compiledModules[declaredIndex].name;
+			uint configuredIndex = (uint)flag.configurationScope - 0x40000000u;
+			if (flag.configuredFormula != 0 && (uint)flag.configurationScope >= 0x40000000u
+				&& configuredIndex < (uint)compiledModules.length)
+				configuringName = compiledModules[configuredIndex].name;
 			// Everything the record points at is copied into [text], so it outlives the graph.
 			uint start = cursor;
 			bool wrote = compilationWriteFormulaText(text, &cursor, start + room, this.configuration.getFlagName(index));
@@ -2142,6 +2157,116 @@ CompilationResult compileProjectOnce(
 	return { OK, compilation, null };
 }
 
+// Appends [text] to [storage] at [cursor]; false when there is no room.
+bool compilationAppendBytes(char[] storage, uint* cursor, const byte[] text)
+{
+	if (*cursor + text.length > storage.length)
+		return false;
+	for (nuint index = 0; index < text.length; index++)
+		storage[(*cursor)++] = (char)text[index];
+	return true;
+}
+
+// Reports whether the definition text [value] (`NAME` or `NAME=formula`) names the flag [name].
+bool compilationDefinitionNames(const char[] value, const byte[] name)
+{
+	if (value.length < name.length)
+		return false;
+	for (nuint index = 0; index < name.length; index++)
+		if (value[index] != (char)name[index])
+			return false;
+	if (value.length == name.length)
+		return true;
+	char next = value[name.length];
+	return next == '=' || next == ' ' || next == '\t';
+}
+
+// Finds the definition of [kind] for the flag [name] among [definitions]; -1 when there is none.
+int compilationFlagDefinitionIndex(
+	ConfigurationDefinitionInput[] definitions,
+	uint count,
+	ConfigurationDefinitionKind kind,
+	const byte[] name)
+{
+	for (uint index = 0; index < count; index++)
+		if (definitions[index].kind == kind && compilationDefinitionNames(definitions[index].value, name))
+			return (int)index;
+	return -1;
+}
+
+// Adds the project flags that the `.wir` images the build references record: a flag a `.wir` declares is declared
+// for the build with the formula the image fixes, as if its project were in the graph, because the image's
+// interface names it in `requires` conditions. A consumer cannot configure such a flag (module loading contract,
+// section 7). An image also records the flags of the modules it was built against, so a flag that is already
+// defined, by the graph or by an earlier image, is not defined again. [storage] holds the definitions' text until
+// the configuration is resolved.
+bool compilationCollectImageFlags(
+	CompilationOptions options,
+	ConfigurationDefinitionInput[] destination,
+	unscoped(destination) char[] storage,
+	uint* count,
+	SourceLocation* duplicate,
+	bool* duplicated)
+{
+	uint cursor = 0;
+	for (uint index = 0; index < (uint)options.compiledModules.length; index++)
+	{
+		if (compilationCompiledModuleInGraph(options, index) || options.compiledModules[index].image.length == 0)
+			continue;
+		CompilationCompiledModule module = options.compiledModules[index];
+		CampMetadataReadResult opened = (module.metadataFacts & 1) != 0
+			? { attachCampMetadata(module.image, module.metadataOffset, module.metadataLength,
+				(module.metadataFacts & 2) != 0, (module.metadataFacts & 4) != 0, (module.metadataFacts & 8) != 0),
+				{ OperationStatus.OK } }
+			: readCampMetadata(module.image);
+		if (!opened.succeeded())
+			continue;
+		ModuleId scope = compilationReferenceModule(index);
+		for (uint row = 1; row <= opened.reader.getFlagCount(); row++)
+		{
+			CampMetadataFlagView flag;
+			if (!opened.reader.flagAt(row, out flag))
+				continue;
+			// "NAME=formula": a declaration with its default, then a configuration when the image fixes one.
+			for (uint pass = 0; pass < 2; pass++)
+			{
+				ConfigurationDefinitionKind kind = pass == 0
+					? ConfigurationDefinitionKind.DECLARE : ConfigurationDefinitionKind.CONFIGURE;
+				if (pass == 1 && !flag.isConfigured())
+					continue;
+				int existing = compilationFlagDefinitionIndex(destination, *count, kind, flag.getName());
+				if (existing >= 0)
+				{
+					// A flag the build itself declares and an image already declares is declared twice, as for a
+					// referenced library in the graph. Another image's copy of the same flag is the same flag.
+					if (pass == 0 && (uint)destination[(uint)existing].scope < 0x40000000u)
+					{
+						*duplicate = destination[(uint)existing].location;
+						*duplicated = true;
+						return false;
+					}
+					continue;
+				}
+				uint start = cursor;
+				if (*count == destination.length || cursor >= storage.length
+					|| !compilationAppendBytes(storage, &cursor, flag.getName()))
+					return false;
+				storage[cursor++] = '=';
+				if (!compilationAppendBytes(storage, &cursor,
+					pass == 0 ? flag.getDefaultFormula() : flag.getConfiguredFormula()))
+					return false;
+				ConfigurationDefinitionInput definition = default;
+				definition.kind = kind;
+				definition.value = storage[start..cursor];
+				definition.scope = scope;
+				definition.provenance = ConfigurationProvenance.BUILD_DIRECTIVE;
+				destination[(*count)++] = definition;
+			}
+		}
+	}
+	return true;
+}
+
 // Resolves the build configuration and creates the compilation that owns every later phase's state.
 CompilationResult compilationBegin(
 	CompilerServiceCore* core,
@@ -2156,8 +2281,19 @@ CompilationResult compilationBegin(
 	fixed ConfigurationImportedAtomInput[128] importedAtoms = default;
 	uint definitionCount = 0;
 	uint importedCount = 0;
+	fixed char[32768] imageFlagText = default;
+	SourceLocation duplicateFlag = default;
+	bool duplicated = false;
 	bool collectedDefinitions = compilationCollectDefinitions(options.graph,
-		options.definitions, definitions[..], out definitionCount);
+		options.definitions, definitions[..], out definitionCount)
+		&& compilationCollectImageFlags(options, definitions[..], imageFlagText[..], &definitionCount, &duplicateFlag, &duplicated);
+	if (!collectedDefinitions && duplicated)
+	{
+		delete execution;
+		appendCompilationDiagnostic(diagnostics, CompilerDiagnosticCode.BUILD_DUPLICATE_DEFINITION,
+			CompilerDiagnosticMessage.DUPLICATE_DEFINITION, duplicateFlag);
+		return { INCOMPATIBLE, null, diagnostics };
+	}
 	bool collectedAtoms = compilationCollectImportedAtoms(catalog, importedFactStorage[..],
 		importedAtoms[..], out importedCount);
 	if (!collectedDefinitions || !collectedAtoms)
@@ -2199,7 +2335,7 @@ CompilationResult compilationBegin(
 	// A compiled module without a graph module (a `-r` reference) is one more document.
 	documentCount += (uint)options.compiledModules.length;
 	if (!compilation.allocateDocuments(documentCount) || !compilation.copyNativeImports(options.nativeImports)
-		|| !compilation.recordFlags(options.graph) || !compilation.keepProgramImages(options.compiledModules)
+		|| !compilation.recordFlags(options.graph, options.compiledModules) || !compilation.keepProgramImages(options.compiledModules)
 		|| !compilation.keepReferenceNames(options.compiledModules))
 	{
 		appendCompilationDiagnostic(diagnostics, SERVICE_ALLOCATION_FAILED, ALLOCATION_FAILED);

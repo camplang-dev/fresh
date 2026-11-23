@@ -11,13 +11,6 @@
 set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-# The implicit `std` reference resolves from `lib/std` below `CAMP_HOME`; unless the caller chose a root, use a scratch root
-# whose `lib/std` is this checkout's library.
-if [ -z "${CAMP_HOME:-}" ]; then
-	export CAMP_HOME="$repo_root/tmp/cli-parity-home"
-	mkdir -p "$CAMP_HOME/lib"
-	ln -sfn "$repo_root/projects/std-lib" "$CAMP_HOME/lib/std"
-fi
 campc="${CAMPC:-}"
 if [ -z "$campc" ]; then
 	for candidate in "$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc "$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc.exe; do
@@ -25,6 +18,17 @@ if [ -z "$campc" ]; then
 	done
 fi
 goldens="$repo_root/projects/camp-compiler/modules/camp-testsuite/goldens"
+
+# The implicit `std` reference loads `lib/std/std.wir` below `CAMP_HOME`; unless the caller chose a root, use a scratch root
+# whose image this checkout's library is built into by the compiler under test, again when that compiler is newer.
+if [ -z "${CAMP_HOME:-}" ]; then
+	export CAMP_HOME="$repo_root/tmp/cli-parity-home"
+	mkdir -p "$CAMP_HOME/lib/std"
+	if [ -x "$campc" ] && { [ ! -f "$CAMP_HOME/lib/std/std.wir" ] || [ "$campc" -nt "$CAMP_HOME/lib/std/std.wir" ]; }; then
+		(cd "$repo_root/projects/std-lib" && "$campc" build std-lib.campbuild -o "$CAMP_HOME/lib/std/std.wir") >&2 \
+			|| { echo "cannot build the standard library image with $campc" >&2; exit 2; }
+	fi
+fi
 
 # The default binary is the installed Release build, which `tools/build.sh` does not refresh (it installs
 # the default profile). Refuse to report parity for a binary older than the source it should reflect.

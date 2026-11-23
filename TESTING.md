@@ -241,7 +241,7 @@ CAMPC run app/app.campbuild
 | `REMOVE P` | remove a file inside the scratch folder |
 | `ENV NAME=VALUE` | set a variable for the following steps |
 | `FILES GLOB` | list the files that exist (names only, never sizes or times) |
-| `STDLIB DIR` | install a copy of the in-tree standard library as the installation root `DIR` and point `CAMP_HOME` at it |
+| `STDLIB DIR` | build the in-tree standard library into `DIR/lib/std/std.wir`, as an installation holds it, and point `CAMP_HOME` at it |
 | `LSP FILE`, `DAP FILE` *(later)* | feed a request file to the language server or debugger in process (editor transcripts) |
 
 **How a scenario runs:**

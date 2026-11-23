@@ -132,9 +132,24 @@ internal escaped class CampCliReferences
 		this.projections[this.count] = keptProjection;
 		this.declaredNames[this.count] = keptDeclared;
 		this.fingerprints[this.count] = keptFingerprint;
-		this.entries[this.count] = { keptPath, keptName, keptProjection, default, keptDeclared, keptFingerprint };
+		this.entries[this.count] = { keptPath, keptName, keptProjection, default, keptDeclared, keptFingerprint,
+			0, 0, 0 };
 		this.count++;
 		return true;
+	}
+
+	/// Keeps what opening the module most recently appended validated, so its compilation does not validate it again.
+	internal void keepValidatedFacts(CompilerMetadataArtifact* artifact)
+	{
+		if (this.count == 0)
+			return;
+		nuint offset = 0;
+		nuint length = 0;
+		uint facts = 0;
+		artifact.copyValidatedFacts(out offset, out length, out facts);
+		this.entries[this.count - 1].metadataOffset = offset;
+		this.entries[this.count - 1].metadataLength = length;
+		this.entries[this.count - 1].metadataFacts = facts;
 	}
 
 	/// Records the content hash of one `-r` file; false when the table is full.
@@ -265,8 +280,11 @@ internal bool campCliKeepReferenceInterface(
 	nuint fingerprintLength = CAMP_FINGERPRINT_TEXT_LENGTH;
 	if (artifact.copyInterfaceFingerprint(fingerprint[..]) != OK)
 		fingerprintLength = 0;
-	return references.append(buildPath, name, text[..required], declared[..declaredLength],
-		fingerprint[..fingerprintLength]);
+	if (!references.append(buildPath, name, text[..required], declared[..declaredLength],
+		fingerprint[..fingerprintLength]))
+		return false;
+	references.keepValidatedFacts(artifact);
+	return true;
 }
 
 /// Reports whether [path] is absolute: it starts with a separator or a drive letter and a colon.
@@ -294,21 +312,29 @@ internal void writeCampCliWirReferenceError(CampCliWriters writers, const char[]
 internal bool campCliReadWirReference(
 	CampCliWriters writers,
 	const char[] path,
-	CampCliReferences* references)
+	CampCliReferences* references,
+	bool standardLibrary = false)
 {
 	CampCliBinaryReadResult read = readCampCliBinaryFile(path);
 	byte[] bytes = read.bytes finally delete;
 	if (bytes.elements == null)
 	{
-		writeCampCliWirReferenceError(writers, path,
-			"cannot be read: build the project that produces it first, or correct the path");
+		if (standardLibrary)
+			writeCampCliStandardLibraryMissing(writers.error, path, "");
+		else
+			writeCampCliWirReferenceError(writers, path,
+				"cannot be read: build the project that produces it first, or correct the path");
 		return false;
 	}
 	CompilerMetadataOpenResult opened = CompilerService.openMetadata(bytes);
 	if (!opened.succeeded())
 	{
-		writeCampCliWirReferenceError(writers, path,
-			"is not a readable .wir (corrupt, or written by another version of campc): rebuild it with this campc");
+		if (standardLibrary)
+			writeCampCliStandardLibraryMissing(writers.error, path,
+				"is not a readable .wir (corrupt, or written by another version of campc)");
+		else
+			writeCampCliWirReferenceError(writers, path,
+				"is not a readable .wir (corrupt, or written by another version of campc): rebuild it with this campc");
 		return false;
 	}
 	CompilerMetadataArtifact* artifact = opened.getArtifact() finally delete;
@@ -316,21 +342,30 @@ internal bool campCliReadWirReference(
 	nuint nameLength = 0;
 	if (artifact.copyModuleName(nameBuffer[..], out nameLength) != OK)
 	{
-		writeCampCliWirReferenceError(writers, path,
-			"records no module name: rebuild it from a project with `--name`");
+		if (standardLibrary)
+			writeCampCliStandardLibraryMissing(writers.error, path, "records no module name");
+		else
+			writeCampCliWirReferenceError(writers, path,
+				"records no module name: rebuild it from a project with `--name`");
 		return false;
 	}
 	const char[] name = nameBuffer[..nameLength];
 	for (uint index = 0; index < references.count; index++)
 		if (campCliTextEquals(references.names[index], name))
 		{
-			writeCampCliWirReferenceError(writers, path, "names a module that another reference already provides");
+			if (standardLibrary)
+				writeCampCliStandardLibraryMissing(writers.error, path, "names a module that another reference already provides");
+			else
+				writeCampCliWirReferenceError(writers, path, "names a module that another reference already provides");
 			return false;
 		}
 	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] hash = default;
 	if (artifact.copyContentHashText(hash[..]) != OK || !references.appendWirHash(hash[..]))
 	{
-		writeCampCliWirReferenceError(writers, path, "has no content hash: rebuild it with this campc");
+		if (standardLibrary)
+			writeCampCliStandardLibraryMissing(writers.error, path, "has no content hash");
+		else
+			writeCampCliWirReferenceError(writers, path, "has no content hash: rebuild it with this campc");
 		return false;
 	}
 	return campCliKeepReferenceInterface(artifact, writers, path, name, references) && references.keepImage(bytes);
@@ -377,6 +412,46 @@ internal bool campCliReadWirReferences(
 		break;
 	}
 	return true;
+}
+
+/// Reports whether the build of [graph] needs the implicit standard library: some project of the build (the root,
+/// or one it references, which the run loads with it) writes no `--nostdlib`, and none of them is the standard
+/// library itself, which an explicit project reference supplies.
+internal bool campCliUsesImplicitStandardLibrary(BuildGraph* graph, CampCliBuildUniverse* universe)
+{
+	bool used = false;
+	for (uint moduleIndex = 0; moduleIndex < graph.getModuleCount(); moduleIndex++)
+	{
+		if (campCliTextEquals(campCliModuleName(graph, moduleIndex), "std"))
+			return false;
+		bool declaresNone = false;
+		for (uint directiveIndex = 0; directiveIndex < graph.getDirectiveCount(moduleIndex); directiveIndex++)
+			if (graph.getDirective(moduleIndex, directiveIndex).kind == BuildDirectiveKind.NO_STANDARD_LIBRARY)
+				declaresNone = true;
+		if (!declaresNone)
+			used = true;
+	}
+	return used;
+}
+
+/// Reads the standard library's compiled image as a `-r` reference is read, for a build that uses the implicit one.
+/// @remarks The library is never built here and `bin/references/std.wir` is never written. An image that is
+/// missing or does not load is an error that names every place looked.
+internal bool campCliReadStandardLibraryReference(
+	CampCliWriters writers,
+	BuildGraph* graph,
+	CampCliBuildUniverse* universe,
+	CampCliReferences* references)
+{
+	if (!campCliUsesImplicitStandardLibrary(graph, universe))
+		return true;
+	string image = campCliStandardLibraryImage() finally delete;
+	if (image == null)
+	{
+		writeCampCliStandardLibraryMissing(writers.error, "", "");
+		return false;
+	}
+	return campCliReadWirReference(writers, image, references, true);
 }
 
 /// Builds every project that the build of [graph] references into its own `.wir` beside the output, except

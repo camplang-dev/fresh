@@ -23,19 +23,19 @@ byte-for-byte. Beta needs no C input and no C compiler for it.
 ## Use
 
 A module references this library implicitly unless it passes `--nostdlib`; the
-CLI finds it as `lib/std` below `CAMP_HOME` or below the installation root
-beside the running executable's `bin` (see the camp-cli README). Repository
-tools set `CAMP_HOME` to a scratch root whose `lib/std` is this directory.
+CLI loads its compiled image `lib/std/std.wir` from below `CAMP_HOME`, from the
+`campc.ini` beside a Debug compiler, or from below the installation root beside the
+running executable's `bin` (see the camp-cli README). The compiler never builds it.
 
 ## Portable image
 
 `campc build std-lib.campbuild -o std.wir` writes the library as one verified portable `.wir` that names no
-target. `tools/install.sh` and `tools/install.ps1` build it with the installed `campc` and install it as
-`lib/std/std.wir` beside the sources; a library that does not build stops the install.
+target. `tools/build-release.sh` builds it with the new release `campc` and installs it as `lib/std/std.wir`, the only
+file of the installed library; a library that does not build stops the install.
 
 ## Testing
 
-`campc test std-lib.campbuild` (with `CAMP_HOME` set as above) runs the suite
+`campc test std-lib.campbuild` runs the suite
 under beta. Beta selects 30 tests: the bootstrap's 32 less its two
 layout-only tests (`ioNativeLayoutMatchesSystemHeaders`,
 `timeNativeLayoutMatchesSystemHeaders`), which check C layouts and are
