@@ -17,15 +17,16 @@ camp-scenarios/
     NN-NN-name/NN-NN-name.scenario.txt, .expected.txt and the scenario's files
   targets/NN-area/        target-dependent behaviour that runs on any host
   host/<os>/NN-area/      scenarios that must execute on that host (later segments)
-  editor/NN-area/         editor query goldens: NN-NN-name/ with .camp sources (markers) and .expected.txt
+  editor/NN-area/         editor query goldens: NN-NN-name/ with .camp sources (markers) and .expected.txt, or language-server transcripts: NN-NN-name/ with .scenario.txt, request files and .expected.txt
 ```
 
 ## Steps
 
-`CAMPC ARGS`, `COPY A B`, `REMOVE P`, `ENV NAME=VALUE`, `FILES GLOB` and `STDLIB DIR`, in capitals; an unknown or
+`CAMPC ARGS`, `COPY A B`, `REMOVE P`, `ENV NAME=VALUE`, `FILES GLOB`, `STDLIB DIR` and `LSP FILE`, in capitals; an unknown or
 lower-case command is an error in the scenario. `STDLIB DIR` builds the in-tree standard library into `DIR/lib/std/std.wir`, the
 image an installation holds, and points `CAMP_HOME` at it, for the scenarios that run on the real library; every other scenario
 builds with `--nostdlib` or its own fixture library.
+`LSP FILE` feeds a request file to a fresh language server in process and records both directions: one message per line, `{...}` for a framed JSON message and `RAW TEXT` (with `\r`, `\n` and `\\` escapes) for bytes that are not a well-formed frame, then `-> ` for each message sent and `<- ` for each one the server answered (`editor/02-protocol`, `journals/LSP_DESIGN.md`).
 
 The scenario folder is copied to `tmp/camp-scenarios/NAME` below this module and becomes the current directory. The
 transcript holds each step, the exit code and the output, with paths relative to that folder; hashes of twelve or more

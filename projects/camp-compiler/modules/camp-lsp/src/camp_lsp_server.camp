@@ -1,0 +1,302 @@
+using Ext;
+
+namespace Camp;
+
+/// The JSON-RPC error codes the server answers with.
+public enum LspErrorCode: int
+{
+	PARSE_ERROR = -32700,
+	INVALID_REQUEST = -32600,
+	METHOD_NOT_FOUND = -32601,
+	INVALID_PARAMS = -32602,
+	INTERNAL_ERROR = -32603,
+	SERVER_NOT_INITIALIZED = -32002,
+	CONTENT_MODIFIED = -32801,
+	REQUEST_CANCELLED = -32800,
+}
+
+/// Where the server is in its life.
+public enum LspServerState
+{
+	/// Before `initialize`: only `initialize` and `exit` are served.
+	UNINITIALIZED,
+	/// Serving requests.
+	RUNNING,
+	/// After `shutdown`: only `exit` is served.
+	SHUTTING_DOWN,
+	/// After `exit`: input is ignored.
+	EXITED,
+}
+
+/// The language server: a state machine over bytes in, bytes out and a clock.
+/// @remarks The server owns no thread, no file and no timer. A host feeds it what the client sent with [feed], takes
+/// what it wants to send with [drainOutput], and says what time it is each time it calls either; the library holds the
+/// whole protocol and the host holds the pipes. Every message is a thin conversion over the compiler service's queries.
+public escaped class LspServer
+{
+	LspFrameReader* reader;
+	List<char>* body;
+	List<char>* message;
+	List<char>* output;
+	LspServerState state;
+	int exitCode;
+
+	/// Creates a server that has not been initialized.
+	public LspServer(within this.allocator)
+	{
+		this.reader = new LspFrameReader();
+		this.body = new List<char>();
+		this.message = new List<char>();
+		this.output = new List<char>();
+		this.state = UNINITIALIZED;
+		this.exitCode = 0;
+	}
+
+	public ~LspServer()
+	{
+		within (this.allocator)
+		{
+			delete this.reader;
+			delete this.body;
+			delete this.message;
+			delete this.output;
+		}
+	}
+
+	/// Gives the server input bytes and handles every message they complete.
+	/// - bytes: What the client sent; any split of the stream is accepted.
+	/// - nowMs: The current time in milliseconds on the host's clock.
+	public void feed(const char[] bytes, ulong nowMs)
+	{
+		if (this.state == EXITED)
+			return;
+		this.reader.append(bytes);
+		while (this.state != EXITED)
+		{
+			LspFrameStatus status = this.reader.next(this.body);
+			if (status == NEED_MORE)
+				break;
+			if (status == BAD_HEADER)
+				this.replyErrorWithoutId(INVALID_REQUEST, "Invalid Request: a header block needs one valid Content-Length");
+			else if (status == TOO_LARGE)
+				this.replyErrorWithoutId(INVALID_REQUEST, "Invalid Request: the message is larger than 16 MB");
+			else
+			{
+				const char[] text = { .elements = this.body.getAddressOf(0), .length = this.body.getLength() };
+				this.handleMessage(text, nowMs);
+			}
+		}
+	}
+
+	/// Moves everything the server has queued for the client into [destination] and empties the queue.
+	/// - destination: Receives the framed messages in the order they were produced.
+	public void drainOutput(CharWriter destination)
+	{
+		if (this.output.getLength() == 0)
+			return;
+		const char[] queued = { .elements = this.output.getAddressOf(0), .length = this.output.getLength() };
+		destination.write(queued);
+		this.output.clear();
+	}
+
+	/// Reports whether the server has finished: `exit` arrived.
+	public bool hasExited()
+	{
+		return this.state == EXITED;
+	}
+
+	/// Returns the process exit code: 0 when `exit` followed `shutdown`, 1 otherwise.
+	public int getExitCode()
+	{
+		return this.exitCode;
+	}
+
+	/// Returns where the server is in its life.
+	public LspServerState getState()
+	{
+		return this.state;
+	}
+
+	void handleMessage(const char[] text, ulong nowMs)
+	{
+		JsonView root = { text };
+		JsonType kind = root.getType();
+		if (kind == JsonType.ERROR || kind == JsonType.NONE)
+		{
+			this.replyErrorWithoutId(PARSE_ERROR, "Parse error: the message body is not JSON");
+			return;
+		}
+		if (kind != JsonType.OBJECT)
+		{
+			this.replyErrorWithoutId(INVALID_REQUEST, "Invalid Request: a message is a JSON object");
+			return;
+		}
+		JsonView method = default;
+		JsonView id = default;
+		JsonView parameters = default;
+		bool hasMethod = findLspProperty(root, "method", out method);
+		bool hasId = findLspProperty(root, "id", out id);
+		bool hasParams = findLspProperty(root, "params", out parameters);
+		if (hasId && id.getType() != JsonType.NUMBER && id.getType() != JsonType.STRING)
+		{
+			this.replyErrorWithoutId(INVALID_REQUEST, "Invalid Request: id is a number or a string");
+			return;
+		}
+		if (!hasMethod)
+		{
+			// A reply to a request the server made is not an error; anything else is.
+			if (!hasId)
+				this.replyErrorWithoutId(INVALID_REQUEST, "Invalid Request: a message names a method");
+			return;
+		}
+		if (method.getType() != JsonType.STRING)
+		{
+			this.replyError(id, hasId, INVALID_REQUEST, "Invalid Request: method is a string");
+			return;
+		}
+		this.dispatch(method.asStringEscaped(), id, hasId, parameters, hasParams, nowMs);
+	}
+
+	void dispatch(const char[] method, JsonView id, bool isRequest, JsonView parameters, bool hasParams, ulong nowMs)
+	{
+		if (method.compareTo("exit") == 0)
+		{
+			this.exitCode = this.state == SHUTTING_DOWN ? 0 : 1;
+			this.state = EXITED;
+			return;
+		}
+		if (method.compareTo("initialize") == 0 && isRequest)
+		{
+			if (this.state != UNINITIALIZED)
+			{
+				this.replyError(id, true, INVALID_REQUEST, "Invalid Request: the server is already initialized");
+				return;
+			}
+			this.state = RUNNING;
+			this.replyInitialize(id);
+			return;
+		}
+		if (this.state == UNINITIALIZED)
+		{
+			if (isRequest)
+				this.replyError(id, true, SERVER_NOT_INITIALIZED, "Server not initialized: send initialize first");
+			return;
+		}
+		if (this.state == SHUTTING_DOWN)
+		{
+			if (isRequest)
+				this.replyError(id, true, INVALID_REQUEST, "Invalid Request: the server is shutting down");
+			return;
+		}
+		if (method.compareTo("shutdown") == 0 && isRequest)
+		{
+			this.state = SHUTTING_DOWN;
+			this.replyNull(id);
+			return;
+		}
+		if (method.compareTo("initialized") == 0 && !isRequest)
+			return;
+		// An unknown notification is ignored, as the protocol says; an unknown request is an error.
+		if (isRequest)
+			this.replyError(id, true, METHOD_NOT_FOUND, "Method not found");
+	}
+
+	void replyInitialize(JsonView id)
+	{
+		JsonWriter writer = default;
+		initJsonWriter(out writer, this.beginMessage());
+		this.writeResultHead(&writer, id);
+		writer.writeObjectStart();
+		writer.writeName("capabilities");
+		writer.writeObjectStart();
+		writer.writeObjectEnd();
+		writer.writeName("serverInfo");
+		writer.writeObjectStart();
+		writer.writeName("name");
+		writer.write("camp-lsp");
+		writer.writeObjectEnd();
+		writer.writeObjectEnd();
+		writer.writeObjectEnd();
+		this.endMessage();
+	}
+
+	void replyNull(JsonView id)
+	{
+		JsonWriter writer = default;
+		initJsonWriter(out writer, this.beginMessage());
+		this.writeResultHead(&writer, id);
+		writer.writeNull();
+		writer.writeObjectEnd();
+		this.endMessage();
+	}
+
+	void replyErrorWithoutId(LspErrorCode code, const char[] text)
+	{
+		JsonView none = default;
+		this.replyError(none, false, code, text);
+	}
+
+	void replyError(JsonView id, bool hasId, LspErrorCode code, const char[] text)
+	{
+		JsonWriter writer = default;
+		initJsonWriter(out writer, this.beginMessage());
+		writer.writeObjectStart();
+		writer.writeName("jsonrpc");
+		writer.write("2.0");
+		writer.writeName("id");
+		if (hasId)
+			writer.write(id);
+		else
+			writer.writeNull();
+		writer.writeName("error");
+		writer.writeObjectStart();
+		writer.writeName("code");
+		writer.write((int)code);
+		writer.writeName("message");
+		writer.write(text);
+		writer.writeObjectEnd();
+		writer.writeObjectEnd();
+		this.endMessage();
+	}
+
+	// Starts the object `{"jsonrpc":"2.0","id":ID,"result":`; the caller writes the result and closes the object.
+	void writeResultHead(JsonWriter* writer, JsonView id)
+	{
+		writer.writeObjectStart();
+		writer.writeName("jsonrpc");
+		writer.write("2.0");
+		writer.writeName("id");
+		writer.write(id);
+		writer.writeName("result");
+	}
+
+	CharWriter beginMessage()
+	{
+		this.message.clear();
+		return this.message.CharWriter;
+	}
+
+	// Queues the message text built since [beginMessage] as one frame.
+	void endMessage()
+	{
+		CharWriter queue = this.output.CharWriter;
+		queue.write("Content-Length: ");
+		queue.write((uint)this.message.getLength());
+		queue.write("\r\n\r\n");
+		const char[] built = { .elements = this.message.getAddressOf(0), .length = this.message.getLength() };
+		queue.write(built);
+	}
+}
+
+// Finds the property [name] of the JSON object [object]; the names the server reads have no escapes.
+bool findLspProperty(JsonView object, const char[] name, out unscoped JsonView value)
+{
+	value = default;
+	foreach (JsonProperty property in object.properties())
+		if (property.getNameEscaped().compareTo(name) == 0)
+		{
+			value = (unscoped(object))property.getValue();
+			return true;
+		}
+	return false;
+}

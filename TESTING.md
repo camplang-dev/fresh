@@ -242,7 +242,8 @@ CAMPC run app/app.campbuild
 | `ENV NAME=VALUE` | set a variable for the following steps |
 | `FILES GLOB` | list the files that exist (names only, never sizes or times) |
 | `STDLIB DIR` | build the in-tree standard library into `DIR/lib/std/std.wir`, as an installation holds it, and point `CAMP_HOME` at it |
-| `LSP FILE`, `DAP FILE` *(later)* | feed a request file to the language server or debugger in process (editor transcripts) |
+| `LSP FILE` | feed a request file to a fresh language server in process, one message per line (`{...}` framed, `RAW TEXT` unframed), and record each message sent (`-> `) and answered (`<- `) and the server's final state (`editor/02-protocol`) |
+| `DAP FILE` *(later)* | the same for the debugger |
 
 **How a scenario runs:**
 - The runner copies the folder to a scratch directory and runs the steps in
@@ -322,10 +323,7 @@ int main() => tw/*^symbol^definition^documentation^references*/ice(4);
   as for any scenario. Add the line to the group's `CHECKLIST.md`.
 - Hover and completion goldens come with their service slices (B9.8).
 
-**Transcript goldens** (language server, debugger) *(later: built with
-the language server in B9.9)*. A JSON-RPC request file and an expected
-response file, run by an `LSP` or `DAP` scenario step. Request ids and paths
-are normalized.
+**Transcript goldens** (language server, debugger). The language server's are built (B9.9): a folder of `editor/02-protocol` holds a script with an `LSP` step, the request file (one JSON-RPC message per line) and the expected transcript; the debugger's come later with a `DAP` step. Request ids and paths are normalized as slices that carry them land.
 
 ## 7. Running tests
 
