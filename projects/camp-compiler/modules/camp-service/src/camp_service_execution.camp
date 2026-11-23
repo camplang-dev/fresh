@@ -431,3 +431,214 @@ bool compilationSelectImageImports(Compilation* compilation, ResolvedTarget* tar
 	}
 	return true;
 }
+
+/// The host target and the native providers `run FILE.wir` runs a program image with.
+/// @remarks The providers are the command line's `--import` lines, then the lines the image's own build recorded in
+/// `camp.imports`, decided on this host from the image's flags and the host target's facts. [getSession] is null when
+/// no provider results, and [getTargetContext] is the host's context for the run. The object owns both.
+public escaped class CompilerWirFileImports
+{
+	escaped CompilationExecution* execution;
+	escaped Wstn::TargetNativeImportSession* session;
+	bool selected;
+
+	CompilerWirFileImports(escaped CompilationExecution* execution, within this.allocator)
+	{
+		this.execution = execution;
+	}
+
+	~CompilerWirFileImports()
+	{
+		within (this.allocator) delete this.session;
+		within (this.allocator) delete this.execution;
+	}
+
+	/// Reports whether the providers were selected; when not, [getFailure] says why.
+	public bool succeeded() => this.selected;
+
+	/// Returns the sentence that says which provider failed, empty when the selection succeeded.
+	public scoped(this) const char[] getFailure() => this.execution.importFailure[..this.execution.importFailureLength];
+
+	/// Returns the providers' session, or null when the program needs none; the object keeps ownership.
+	public Wstn::TargetNativeImportSession* getSession() => this.session;
+
+	/// Returns the host's Waystone context, which the session's providers run under; the object keeps ownership.
+	public Wstn::TargetContext* getTargetContext()
+		=> (Wstn::TargetContext*)borrowResolvedTargetWaystoneContext(this.execution.target);
+}
+
+/// Selects the native providers of the program image [image] on this host (`run FILE.wir`).
+/// - consumer: The providers the command line binds; they win over the image's lines for the same alias.
+/// @remarks Returns null when the host target cannot be resolved or memory runs out. The rules are those of
+/// `compilationSelectImageImports`: a line whose build named a file and which nobody supplies, and a library the host
+/// cannot open, fail the selection with a sentence.
+internal escaped CompilerWirFileImports* compilationSelectWirFileImports(
+	CompilerService* service,
+	const byte[] image,
+	const CompilationNativeImportInput[] consumer,
+	within allocator)
+{
+	ResolvedTargetCreateResult host = service.getTargetCatalog().resolveHostTarget();
+	if (!host.succeeded())
+		return null;
+	CompilationExecution* execution = new CompilationExecution((escaped)host.target);
+	if (execution == null)
+	{
+		delete host.target;
+		return null;
+	}
+	CompilerWirFileImports* imports = new CompilerWirFileImports((escaped)execution);
+	if (imports == null)
+	{
+		delete execution;
+		return null;
+	}
+	Wstn::TargetNativeImportSession* session = null;
+	imports.selected = executionSelectWirFileImports(service.getTargetCatalog(), execution, image, consumer, out session);
+	imports.session = (escaped)session;
+	return (escaped)imports;
+}
+
+// Decides the providers of [image] for [execution]'s target and opens their session; false, with the failure
+// sentence in [execution], when a line cannot be decided or a library cannot be opened.
+bool executionSelectWirFileImports(
+	TargetCatalog* catalog,
+	CompilationExecution* execution,
+	const byte[] image,
+	const CompilationNativeImportInput[] consumer,
+	out Wstn::TargetNativeImportSession* session,
+	within allocator)
+{
+	session = null;
+	fixed Wstn::TargetNativeImportProvider[COMPILATION_MAX_NATIVE_IMPORTS] providers = default;
+	fixed char[8192] text = default;
+	uint cursor = 0;
+	uint count = 0;
+	for (nuint index = 0; index < consumer.length; index++)
+	{
+		if (count == providers.length)
+			return compilationImportFailed(execution, "too many native providers");
+		providers[count++] = { consumer[index].name, consumer[index].path };
+	}
+	uint consumerCount = count;
+	CompilerMetadataOpenResult opened = openCompilerMetadataArtifact(image);
+	if (opened.succeeded())
+	{
+		CompilerMetadataArtifact* artifact = opened.getArtifact() finally delete;
+		uint rows = 0;
+		if (artifact.copyImportCount(out rows) == OK && rows != 0
+			&& !executionSelectRecordedImports(catalog, execution, artifact, providers, &count, consumerCount, text, &cursor))
+			return false;
+	}
+	if (count == 0)
+		return true;
+	Wstn::TargetOperationStatus status = default;
+	session = Wstn::TargetNativeImportSession.begin(providers[..count], out status);
+	if (session == null)
+		return compilationImportFailed(execution, "a native library the program's providers name could not be opened");
+	return true;
+}
+
+// Adds the lines of [artifact]'s `camp.imports` that the target of [execution] selects to [providers]. The image's flags,
+// each with the formula in force when it was built, are the flags the line conditions name.
+bool executionSelectRecordedImports(
+	TargetCatalog* catalog,
+	CompilationExecution* execution,
+	CompilerMetadataArtifact* artifact,
+	Wstn::TargetNativeImportProvider[] providers,
+	uint* count,
+	uint consumerCount,
+	unscoped(providers) char[] text,
+	uint* cursor,
+	within allocator)
+{
+	ResolvedTarget* target = execution.target;
+	uint factCount = catalog.getFactCount();
+	if (target == null || factCount > 128)
+		return compilationImportFailed(execution, "the host's facts cannot be read");
+	fixed TargetFactDescriptor[128] facts = default;
+	fixed ConfigurationAtomValueInput[128] values = default;
+	fixed ConfigurationImportedAtomInput[128] importedAtoms = default;
+	for (uint index = 0; index < factCount; index++)
+	{
+		if (!catalog.getFact(index, out facts[index]))
+			return compilationImportFailed(execution, "the host's facts cannot be read");
+		const char[] name = facts[index].name.characters[..facts[index].name.length];
+		importedAtoms[index] = { name };
+		values[index] = { name, target.isFactEnabled(name) };
+	}
+	fixed ConfigurationDefinitionInput[256] definitions = default;
+	fixed char[16384] flagText = default;
+	uint flagCursor = 0;
+	uint definitionCount = 0;
+	uint flagCount = 0;
+	if (artifact.copyFlagCount(out flagCount) != OK || flagCount > definitions.length)
+		return compilationImportFailed(execution, "the program's flags cannot be read");
+	for (uint index = 0; index < flagCount; index++)
+	{
+		CompilerProjectFlag flag = default;
+		if (artifact.copyFlag(index, out flag) != OK
+			|| flagCursor + flag.getName().length + flag.getActiveFormula().length + 1 > flagText.length)
+			return compilationImportFailed(execution, "the program's flags cannot be read");
+		uint start = flagCursor;
+		for (nuint character = 0; character < flag.getName().length; character++)
+			flagText[flagCursor++] = flag.getName()[character];
+		flagText[flagCursor++] = '=';
+		for (nuint character = 0; character < flag.getActiveFormula().length; character++)
+			flagText[flagCursor++] = flag.getActiveFormula()[character];
+		definitions[definitionCount++] = { ConfigurationDefinitionKind.DECLARE, flagText[start..flagCursor],
+			default, default, default, COMMAND_LINE };
+	}
+	ConfigurationResolveResult resolved = resolveConfiguration(definitions[..definitionCount], importedAtoms[..factCount]);
+	if (!resolved.succeeded())
+		return compilationImportFailed(execution, "the program's flags cannot be resolved");
+	ResolvedConfiguration* configuration = resolved.configuration finally delete;
+	uint rows = 0;
+	artifact.copyImportCount(out rows);
+	fixed char[128] moduleText = default;
+	nuint moduleLength = 0;
+	if (artifact.copyModuleName(moduleText[..], out moduleLength) != OK)
+		moduleLength = 0;
+	const char[] moduleName = moduleText[..moduleLength];
+	for (uint row = 0; row < rows; row++)
+	{
+		CompilerNativeImport line = default;
+		if (artifact.copyImport(row, out line) != OK)
+			return compilationImportFailed(execution, "the program's native imports cannot be read");
+		bool selected = true;
+		if (line.getCondition().length != 0
+			&& !configuration.evaluateExpression(line.getCondition(), values[..factCount], out selected))
+			return compilationImportFailed(execution, "native import condition '", line.getCondition(), "' of module '",
+				moduleName, "' cannot be decided");
+		if (!selected)
+			continue;
+		// A provider the command line binds, or an earlier line of the image, already serves the alias.
+		bool bound = false;
+		for (uint existing = 0; existing < *count; existing++)
+			if (compilationTextEquals(providers[existing].name, line.getAlias()))
+				bound = true;
+		if (bound)
+			continue;
+		if (line.isPath() || line.getLibrary().length == 0)
+			return compilationImportFailed(execution, "native alias '", line.getAlias(), "' of module '", moduleName,
+				"' has no library: pass --import ", line.getAlias(), "=LIBRARY");
+		if (*count == providers.length || *cursor + line.getAlias().length + line.getLibrary().length + 64 > text.length)
+			return compilationImportFailed(execution, "too many native providers");
+		uint start = *cursor;
+		if (!compilationAppendText(text, cursor, line.getAlias()))
+			return compilationImportFailed(execution, "native alias of module '", moduleName, "' is too long");
+		const char[] providerAlias = text[start..*cursor];
+		const char[] path = default;
+		if (!compilationLogicalLibraryPath(target, line.getLibrary(), text, cursor, out path))
+			return compilationImportFailed(execution, "native library of module '", moduleName, "' is too long");
+		fixed Wstn::TargetNativeImportProvider[1] probe = { { providerAlias, path } };
+		Wstn::TargetOperationStatus probeStatus = default;
+		Wstn::TargetNativeImportSession* probed = Wstn::TargetNativeImportSession.begin(probe[..], out probeStatus);
+		if (probed == null)
+			return compilationImportFailed(execution, "native library '", line.getLibrary(), "' for alias '", providerAlias,
+				"' was not found (required by module '", moduleName, "')");
+		delete (escaped Wstn::TargetNativeImportSession*)probed;
+		providers[(*count)++] = { providerAlias, path };
+	}
+	return true;
+}
