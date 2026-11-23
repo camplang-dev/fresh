@@ -77,7 +77,7 @@ if [ "$status" -ne 42 ]; then
 fi
 for project in ext-json ext-argparser ext-ansiterm; do
 	echo "build-release: $project"
-	(cd "$repo_root/projects/$project" && env -u CAMP_HOME "$staging/bin/$name" build "$project.campbuild" && env -u CAMP_HOME "$staging/bin/$name" test "$project.campbuild") \
+	(cd "$repo_root/projects/$project" && env -u CAMP_HOME "$staging/bin/$name" build -o "$check/$project.wir" "$project.campbuild" && env -u CAMP_HOME "$staging/bin/$name" test "$project.campbuild") \
 		|| { echo "build-release: $project failed with the staged campc; nothing was installed" >&2; exit 1; }
 done
 

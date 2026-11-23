@@ -65,7 +65,7 @@ try {
 	foreach ($project in 'ext-json', 'ext-argparser', 'ext-ansiterm') {
 		Write-Output "build-release: $project"
 		$directory = Join-Path $repoRoot "projects/$project"
-		Invoke-In $directory { & $staged build "$project.campbuild" } "the build of $project with the staged campc"
+		Invoke-In $directory { & $staged build -o (Join-Path $check "$project.wir") "$project.campbuild" } "the build of $project with the staged campc"
 		Invoke-In $directory { & $staged test "$project.campbuild" } "the tests of $project with the staged campc"
 	}
 
