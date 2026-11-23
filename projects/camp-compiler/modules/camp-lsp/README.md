@@ -47,6 +47,68 @@ Requests wait until every message already received has been handled: a `$/cancel
 request `-32800` unrun, and a change that follows a request in the same read answers it `-32801`. A request first
 brings its project's analysis up to date, so it never answers from older text.
 
+## Running it
+
+`tools/build-release.sh` installs the executable as `bin/camp-lsp` (`bin\camp-lsp.exe` on Windows); `tools/build-debug.sh
+camp-lsp-main` builds the Debug one under `projects/camp-compiler/bin/`. `tools/smoke-lsp.sh [PATH]` (`.ps1` on Windows)
+starts it over real pipes, opens a document with an error, checks the diagnostics and a hover, shuts it down and checks exit
+code 0. The server speaks LSP over standard input and output only. On Windows only pipes work (an editor starts the server
+through pipes; a console handle does not).
+
+Every process writes a trace file, one JSON line per event (message, analysis, publish, cancel, stale, query), to the
+platform's local application data folder under `Camp/lsp-traces/` (`CAMP_LSP_TRACE_DIR` names another folder,
+`CAMP_LSP_TRACE=0` turns it off); see `../camp-lsp-main/README.md`.
+
+## Editor setup
+
+In each example `/path/to/camplang/beta` is your checkout, and the server is its `bin/camp-lsp` (`bin\camp-lsp.exe` on Windows).
+Stop or restart the server after installing a new one: `LSP: Restart Servers` in Sublime, or quit the editor. A server is
+chosen per `.campbuild`; a document no build file lists gets no diagnostics.
+
+### VS Code
+
+VS Code needs a client extension; any generic LSP client extension that starts a command over stdio works. Give it the
+command `/path/to/camplang/beta/bin/camp-lsp`, no arguments, the language id `camp` for the `.camp` extension, and set
+`CAMP_LSP_TRACE_DIR` in its environment if the traces should go to the extension's storage folder.
+
+### Sublime Text
+
+Install the `LSP` package (Package Control: Install Package), then `Preferences: LSP Settings`:
+
+```json
+{
+  "clients": {
+    "camp-lsp": {
+      "enabled": true,
+      "command": ["/path/to/camplang/beta/bin/camp-lsp"],
+      "selector": "source.camp"
+    }
+  }
+}
+```
+
+On Windows the command is `["C:\\Code\\camplang\\beta\\bin\\camp-lsp.exe"]`. Syntax highlighting for `.camp` is a separate
+`Camp.sublime-syntax` in Sublime's `Packages/User` folder; the beta ships none yet.
+
+### Micro
+
+Install the `lsp` plugin (`micro -plugin install lsp`) and add to `~/.config/micro/settings.json`:
+
+```json
+{
+  "lsp.server": "camp=/path/to/camplang/beta/bin/camp-lsp"
+}
+```
+
+Keep other servers in the same comma-separated string (`"go=gopls,camp=/path/to/camplang/beta/bin/camp-lsp"`), or set the
+`MICRO_LSP` environment variable, which overrides the setting. Micro needs a `camp` filetype for `.camp` files.
+
+### The virtual document request
+
+A definition into a referenced module answers a `camp-metadata:/NAME/NAME.camp` URI that is not a file. A client that wants
+to open it sends the custom request `camp/virtualDocument` with `{"uri": "camp-metadata:/NAME/NAME.camp"}` and shows the
+`{"text": ...}` it gets back as a read-only document. A client without that request shows nothing for such a definition.
+
 ## Known gaps
 
 Symbol kinds are coarse: a field reports as a method or function (the query does not tell them apart yet), and a

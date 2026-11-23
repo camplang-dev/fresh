@@ -163,7 +163,11 @@ packages (B10P.5). Reuse of a bound body (ticket 01de, after B9). The hands-on e
 3. Navigation: hover, definition (and the virtual document request), references, document symbols, workspace symbols.
 4. Signature help and completion.
 5. CodeLens, runner diagnostics, imported test results (D9).
-6. Trace logs; the stdio executable, `poll` loop and the smoke; install scripts; editor notes; `Beta-Stage: B9.9`.
+6. Trace logs; the stdio executable, `poll` loop and the smoke; install scripts; editor notes; `Beta-Stage: B9.9`. Done: the
+   trace records `message`, `analysis`, `publish`, `cancel`, `stale` and `query` lines (`ms`, `event`, `subject`, `count`);
+   debounce scheduling and per-event durations are not recorded yet, because the library has no clock of its own beyond the
+   host's `nowMs` (a duration would need the host to time the calls). `tools/smoke-lsp.sh` runs the installed server over
+   pipes.
 
 ## 9. Open questions
 
@@ -173,4 +177,5 @@ packages (B10P.5). Reuse of a bound body (ticket 01de, after B9). The hands-on e
   a `camp-metadata:` URI) as a custom request, documented in the editor notes; a definition into a referenced module
   otherwise has no openable target.
 - **Q-3 (Windows stdin).** `PeekNamedPipe` polling is the plan; a console handle (a terminal) is not a pipe, so the server
-  accepts only pipes on Windows. Checked at B9.10 on the Windows build.
+  accepts only pipes on Windows. Checked at B9.10 on the Windows build: the Windows source (`camp_lsp_main_windows.camp`),
+  `tools/smoke-lsp.ps1` and the `.ps1` install step are written and unrun.

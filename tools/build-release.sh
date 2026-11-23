@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Promotes the working tree to the installed release: builds the Release `campc` with the bootstrap compiler, builds the
 # standard library image with it, checks that nothing is newly broken, and only then replaces bin/campc,
-# bin/campc.stamp and lib/std/std.wir below the repository root. Afterwards `bin/campc` needs no environment variable: it
+# bin/campc.stamp, lib/std/std.wir and the language server bin/camp-lsp below the repository root. Afterwards
+# `bin/campc` needs no environment variable: it
 # finds `lib/std/std.wir` beside its own `bin` directory.
 #
 #   tools/build-release.sh
@@ -9,7 +10,9 @@
 # It refuses a tree with uncommitted changes under projects/ or tools/, so a release stamp never says `+dirty`. Every
 # release has a new compiler, so everything rebuilds; there is no cache. The checks are the standard library image, Hello
 # World and a `List<int>` program built and run by the staged compiler with no CAMP_HOME, and the build and tests of
-# ext-json, ext-argparser and ext-ansiterm with it (nothing of them is copied). The bootstrap compiler is the first of:
+# ext-json, ext-argparser and ext-ansiterm with it (nothing of them is copied). The Release `camp-lsp` is built with the
+# bootstrap compiler too and must pass tools/smoke-lsp.sh over real pipes before it is installed. The bootstrap
+# compiler is the first of:
 # CAMP_BOOTSTRAP_TOOL, the first line of local/bootstrap-tool, campc on the path.
 set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -45,11 +48,21 @@ done < <(find "$compiler_bin" -mindepth 2 -maxdepth 2 -type f \( -path '*_RELEAS
 case "$artifact" in *.exe) name='campc.exe' ;; *) name='campc' ;; esac
 "$repo_root/tools/stamp-compiler.sh" "$artifact"
 
+echo "build-release: Release camp-lsp"
+(cd "$modules/camp-lsp-main" && "$tool" build camp-lsp-main.campbuild --profile RELEASE)
+lsp_artifact=''
+while IFS= read -r -d '' candidate; do
+	if [ -z "$lsp_artifact" ] || [ "$candidate" -nt "$lsp_artifact" ]; then lsp_artifact="$candidate"; fi
+done < <(find "$compiler_bin" -mindepth 2 -maxdepth 2 -type f \( -path '*_RELEASE/camp-lsp' -o -path '*_RELEASE/camp-lsp.exe' \) -print0)
+[ -n "$lsp_artifact" ] || { echo "build-release: the Release build did not produce a camp-lsp under $compiler_bin" >&2; exit 1; }
+case "$lsp_artifact" in *.exe) lsp_name='camp-lsp.exe' ;; *) lsp_name='camp-lsp' ;; esac
+
 # --- stage it as an installation --------------------------------------------------------------------------------
 staging="$repo_root/tmp/build-release/staging"
 rm -rf "$staging"
 mkdir -p "$staging/bin" "$staging/lib/std"
 cp "$artifact" "$staging/bin/$name"
+cp "$lsp_artifact" "$staging/bin/$lsp_name"
 cp "$(dirname "$artifact")/campc.stamp" "$staging/bin/campc.stamp"
 echo "build-release: standard library image"
 (cd "$repo_root/projects/std-lib" && env -u CAMP_HOME "$staging/bin/$name" build std-lib.campbuild -o "$staging/lib/std/std.wir")
@@ -81,11 +94,16 @@ for project in ext-json ext-argparser ext-ansiterm; do
 		|| { echo "build-release: $project failed with the staged campc; nothing was installed" >&2; exit 1; }
 done
 
+echo "build-release: camp-lsp smoke"
+"$repo_root/tools/smoke-lsp.sh" "$staging/bin/$lsp_name" || { echo "build-release: the staged camp-lsp failed its smoke test; nothing was installed" >&2; exit 1; }
+
 # --- replace the installation ------------------------------------------------------------------------------------
 mkdir -p "$repo_root/bin" "$repo_root/lib"
 cp "$staging/bin/$name" "$repo_root/bin/$name.installing"
 mv -f "$repo_root/bin/$name.installing" "$repo_root/bin/$name"
 cp "$staging/bin/campc.stamp" "$repo_root/bin/campc.stamp"
+cp "$staging/bin/$lsp_name" "$repo_root/bin/$lsp_name.installing"
+mv -f "$repo_root/bin/$lsp_name.installing" "$repo_root/bin/$lsp_name"
 rm -rf "$repo_root/lib/std.previous"
 [ ! -e "$repo_root/lib/std" ] || mv "$repo_root/lib/std" "$repo_root/lib/std.previous"
 mv "$staging/lib/std" "$repo_root/lib/std"
@@ -95,5 +113,6 @@ rm -rf "$repo_root/lib/std.previous" "$staging"
 env -u CAMP_HOME "$repo_root/bin/$name" run "$check/hello.campbuild" 2>&1 | grep -q 'HELLO WORLD' \
 	|| { echo "build-release: the installed campc did not run Hello World; run it by hand: bin/$name run <project>.campbuild" >&2; exit 1; }
 echo "build-release: installed $repo_root/bin/$name ($(cat "$repo_root/bin/campc.stamp"))"
+echo "build-release: installed $repo_root/bin/$lsp_name"
 echo "build-release: $repo_root/lib/std/std.wir"
 echo "build-release: Hello World ran with no environment variables"

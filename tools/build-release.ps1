@@ -1,6 +1,7 @@
 # The PowerShell twin of build-release.sh: promotes the working tree to the installed release. It builds the Release
 # `campc` with the bootstrap compiler and the standard library image with it, checks that nothing is newly broken, and
-# only then replaces bin\campc.exe, bin\campc.stamp and lib\std\std.wir below the repository root. It refuses a tree
+# only then replaces bin\campc.exe, bin\campc.stamp, lib\std\std.wir and the language server bin\camp-lsp.exe below the
+# repository root. The Release camp-lsp must pass tools\smoke-lsp.ps1 over real pipes before it is installed. It refuses a tree
 # with uncommitted changes under projects/ or tools/. The bootstrap is the first of CAMP_BOOTSTRAP_TOOL, the first line
 # of local/bootstrap-tool, and campc on the path.
 $ErrorActionPreference = 'Stop'
@@ -40,11 +41,20 @@ try {
 	$name = $artifact.Name
 	& (Join-Path $PSScriptRoot 'stamp-compiler.ps1') -Compiler $artifact.FullName
 
+	Write-Output 'build-release: Release camp-lsp'
+	Invoke-In (Join-Path $modules 'camp-lsp-main') { & $tool build camp-lsp-main.campbuild --profile RELEASE } 'the camp-lsp Release build'
+	$lspArtifact = Get-ChildItem -LiteralPath $compilerBin -Directory | Where-Object { $_.Name -like '*_RELEASE' } |
+		ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -File | Where-Object { $_.Name -eq 'camp-lsp.exe' -or $_.Name -eq 'camp-lsp' } } |
+		Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+	if ($null -eq $lspArtifact) { throw "build-release: the Release build did not produce a camp-lsp under $compilerBin" }
+	$lspName = $lspArtifact.Name
+
 	$staging = Join-Path $repoRoot 'tmp/build-release/staging'
 	if (Test-Path -LiteralPath $staging) { Remove-Item -Recurse -Force -LiteralPath $staging }
 	New-Item -ItemType Directory -Force -Path (Join-Path $staging 'bin'), (Join-Path $staging 'lib/std') | Out-Null
 	Copy-Item -LiteralPath $artifact.FullName -Destination (Join-Path $staging "bin/$name")
 	Copy-Item -LiteralPath (Join-Path $artifact.DirectoryName 'campc.stamp') -Destination (Join-Path $staging 'bin/campc.stamp')
+	Copy-Item -LiteralPath $lspArtifact.FullName -Destination (Join-Path $staging "bin/$lspName")
 	$staged = Join-Path $staging "bin/$name"
 	Write-Output 'build-release: standard library image'
 	Invoke-In (Join-Path $repoRoot 'projects/std-lib') { & $staged build std-lib.campbuild -o (Join-Path $staging 'lib/std/std.wir') } 'the standard library build'
@@ -69,9 +79,14 @@ try {
 		Invoke-In $directory { & $staged test "$project.campbuild" } "the tests of $project with the staged campc"
 	}
 
+	Write-Output 'build-release: camp-lsp smoke'
+	& (Join-Path $PSScriptRoot 'smoke-lsp.ps1') -Server (Join-Path $staging "bin/$lspName")
+	if ($LASTEXITCODE -ne 0) { throw 'build-release: the staged camp-lsp failed its smoke test; nothing was installed' }
+
 	New-Item -ItemType Directory -Force -Path (Join-Path $repoRoot 'bin'), (Join-Path $repoRoot 'lib') | Out-Null
 	Copy-Item -LiteralPath $staged -Destination (Join-Path $repoRoot "bin/$name") -Force
 	Copy-Item -LiteralPath (Join-Path $staging 'bin/campc.stamp') -Destination (Join-Path $repoRoot 'bin/campc.stamp') -Force
+	Copy-Item -LiteralPath (Join-Path $staging "bin/$lspName") -Destination (Join-Path $repoRoot "bin/$lspName") -Force
 	$installed = Join-Path $repoRoot 'lib/std'
 	if (Test-Path -LiteralPath $installed) { Remove-Item -Recurse -Force -LiteralPath $installed }
 	Move-Item -LiteralPath (Join-Path $staging 'lib/std') -Destination $installed
@@ -82,6 +97,7 @@ try {
 	$ErrorActionPreference = 'Stop'
 	if ($final -notmatch 'HELLO WORLD') { throw "build-release: the installed campc did not run Hello World; run it by hand: bin\$name run <project>.campbuild" }
 	Write-Output "build-release: installed $(Join-Path $repoRoot "bin/$name")"
+	Write-Output "build-release: installed $(Join-Path $repoRoot "bin/$lspName")"
 	Write-Output 'build-release: Hello World ran with no environment variables'
 } finally {
 	$env:CAMP_HOME = $savedHome

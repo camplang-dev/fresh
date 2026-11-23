@@ -125,6 +125,11 @@ artifacts only (`campc`, `campc.stamp`, `std.wir`), and `lib/std` holds nothing 
   is `wir` in `[std]`; any other section or key is an error that names the file and the line. It is never written beside a
   release compiler, which finds `lib/std/std.wir` from its layout.
 
+- `smoke-lsp.sh [PATH]` (`smoke-lsp.ps1 -Server PATH`) drives a `camp-lsp` executable over real pipes: initialize, open a
+  document with an error, wait for its diagnostics, hover, shut down, exit code 0, and a non-empty trace file in a scratch
+  folder (`tmp/smoke-lsp`). With no argument it tests `bin/camp-lsp`. `build-release` builds the Release `camp-lsp`, runs
+  this on the staged copy, and installs it as `bin/camp-lsp` only when it passes. The `.sh` needs `python3`.
+
 ### Which build to run
 
 - `build-debug` is for everyday loops: after a change, build the modules you touched and use the Debug compiler.
