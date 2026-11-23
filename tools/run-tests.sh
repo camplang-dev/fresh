@@ -33,6 +33,9 @@ need_tool() { [ -x "$tool" ] || { echo "run-tests: no bootstrap compiler (set CA
 campc_test() {
 	local dir="$1" build="$2"
 	shift 2
+	# The library's `std-beta.campbuild` uses the beta's own options, so the installed beta campc runs its suite.
+	local tool="$tool"
+	if [ "$build" = std-lib.campbuild ] && [ -x "$repo_root/bin/campc" ]; then tool="$repo_root/bin/campc"; fi
 	echo "+ (cd $dir && env -u CAMP_HOME $tool test $build $*)" | tee -a "$log"
 	local out="$logdir/run.$$.txt"
 	(cd "$repo_root/$dir" && env -u CAMP_HOME "$tool" test "$build" "$@") > "$out" 2>&1

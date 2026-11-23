@@ -875,13 +875,33 @@ Tests:
 Completion criteria:
 
 - [ ] Every parity feature of owner decision 8 works in a real editor
-  against beta, and the owner's hands-on pass is recorded.
-- [ ] PC-1 to PC-6 pass.
-- [ ] The full macOS golden suite and the library suite pass. Windows and WSL
-  build.
-- [ ] Waystone open item row 2 has measured capacities and is closed or
-  re-scoped.
+  against beta, and the owner's hands-on pass is recorded. *(The owner's pass; the checklist is in the preparation notes.)*
+- [ ] PC-1 to PC-6 pass. *(PC-1 to PC-5 pass; PC-6 passes for `--nostdlib` programs on Windows and WSL, and a program that
+  links the standard library cannot be run as a `.wir` file at all, Q-69 item 4. Left unchecked until the advisor rules.)*
+- [x] The full macOS golden suite and the library suite pass. Windows and WSL
+  build. *(Golden suite 1,029 passed, 0 failed, 42 skipped; scenarios 33 of 33; library suite 30 of 30; Windows and WSL
+  build and pass `build-release` and the server smoke. The one-time gate also ran every module's tests: 3 groups failed, all
+  known and not from B9: `camp-packages` 6 of 6 (steering 09), `camp-semantics` `semanticsArrayMemberTypeModel` (Q-39, ticket 9f34),
+  both failing the same at `87204855`; and the gate's std-lib group, whose script ran the library with the bootstrap, fixed
+  in `tools/run-tests.sh`.)*
+- [x] Waystone open item row 2 has measured capacities and is closed or
+  re-scoped. *(Re-scoped; the capacities are in the preparation notes.)*
 - [ ] A commit with trailer `Beta-Stage: B9.10` is reachable from `HEAD`.
+
+### B9.10 README and debt review (segment gate)
+
+READMEs read against the code: `camp-lsp`, `camp-lsp-main`, `camp-service`, `camp-cli`, `tools/README.md`. Changed: the
+camp-lsp-main README (each platform call has its own guard), `tools/README.md` (the Windows `PATH` note for
+`compare-outputs.sh`). Debt, none of it a gate blocker, recorded where each belongs:
+
+- The known gaps of the language server (the table in the preparation notes) and the memory growth (Q-69 item 1).
+- `lspWaitForInput` and its four siblings return a failure value on a platform with neither Windows nor `SYSABI_DARWIN ||
+  SYSABI_GLIBC`; nothing builds for one today, and a musl or BSD port adds its own file.
+- `compare-outputs.sh` does not normalize the platform's compiler folder name or a Windows drive root in the note about
+  where `campc.ini` and `std.wir` are searched (three inputs differ in that line only).
+- `camp-packages` (6 tests) and `semanticsArrayMemberTypeModel` fail under the bootstrap's unit-test run and have since before
+  B9.7 (steering 09, Q-39 ticket 9f34); they are not a regression of B9.
+- No refactoring accepted at this gate: no module grew a second responsibility in B9.9 or B9.10.
 
 ### B9.10 preparation (steering 47, 2026-11-23)
 
@@ -937,9 +957,11 @@ bootstrap's server has it:
 character, so the text stays the same size) followed by a hover, a document-symbol and a references request; it prints the
 server's RSS every 5 rounds. First analysis
 0.3 s, 19.7 MB. RSS: 33 MB (round 0), 58 MB (5), 77.5 MB (50), 87.1 MB (100), 87.8 MB (150), 90.5 MB (200), 92.0 MB (250),
-94.2 MB (360, 3,600 edits). Each round is about 0.7 s and does not slow down. The growth is a decreasing curve, not a line
-(about 110 KB per round at 100 to 150, about 20 KB per round after 250), and rises in steps. It is **not shown to be
-bounded**, and not shown to leak. See the final numbers in the Outcome when the run ends.
+94.2 MB (360), 105.8 MB (500), 114.2 MB (800 rounds, 8,000 edits). After the document closes the RSS stays at 114.2 MB. Each round
+is 0.7 to 1.0 s and does not slow down. The curve rises in steps (flat for 100 rounds, then a jump of up to 12 MB) with a mean of
+about 3.5 KB per edit after the first 50 rounds, so the session is **not shown to be bounded**; whether it is a retained history
+(per-version data) or the allocator's high-water mark, which does not return pages to the system, is not known. Queue entry Q-69
+carries this as a FINDING; a ticket needs the owner's decision.
 
 **Waystone medium-project capacities (open item row 2).** The largest images beta builds today are the standard library
 (1,007 functions, 11,035 code words, 1.04 MB) and `ext_json` (135 KB). Beta cannot build its own compiler modules yet
@@ -949,6 +971,27 @@ the bootstrap does not; the build logs are the evidence, and the compiler module
 capacity of 16,384 functions and 16,384 call edges, and the record cache of 8: the compiler is about 6x the standard library in
 functions and 2.7x under the ceiling, so a medium project fits; a project with more than 16,384 functions or call edges reports
 `CAPACITY_EXCEEDED` rather than failing silently. Row 2 is re-scoped to "a measured image over 16,384 functions".
+
+**Cross-host checks (PC-5, PC-6, the `.ps1` twins), 2026-11-23.** Both hosts keep their bootstrap `d3bbd8a2`; the source was
+`git archive` of beta at `d3f79af9` plus the fixes below, built from a clean extract (no `.git`).
+
+- **Windows** (`X:` subst root, Visual Studio 2022): `tools\build-release.ps1` passes, with the Hello World, `List<int>`, ext
+  and `tools\smoke-lsp.ps1` checks, so `camp_lsp_main_windows.camp` ran over real pipes and exited 0. `bin\campc.exe` and
+  `bin\camp-lsp.exe` are installed.
+- **WSL** (Ubuntu 24.04): `tools/build-release.sh` passes with the same checks (stamp `unknown`, no commit in an extract).
+- **PC-5**: `tools/compare-outputs.sh record` on macOS, WSL and Windows (Git bash, Python 3.9): 1,042 inputs each (every active
+  golden, the standard library with its tests, the three Ext packages, the probes), and every written file hashes the same on
+  all three hosts. The only differences are three inputs (`ext-json`, `ext-argparser`, `ext-ansiterm`), and only in a diagnostic
+  line that names where the compiler looks for `campc.ini` and `std.wir` (the platform's `bin` folder name and drive
+  root); no output byte differs. `compare-outputs.sh` normalizes the repository path, not that folder name.
+- **PC-6**: three `--nostdlib` programs built on macOS (`tmp/b910/pc6`: a log and an exit code, a recursive call, a struct
+  with `sizeof`) run with `campc run X.wir` on Windows and WSL with the macOS output and exit codes (11, 165, 245).
+- **Defects the checks found and fixed**: `build-release.ps1` failed on a tree that is not a git checkout (stderr text raised
+  under `Stop`); `camp-lsp-main` called its POSIX functions after an early return, and the Windows bootstrap does not prove the
+  requirement there (`camp_lsp_main.camp` now guards each call); `compare-outputs.sh` started the probe generator with the
+  System32 `bash` (WSL) on Windows. Commits are named in Q-69.
+- **Not covered**: a program that links the standard library cannot be run as a `.wir` file at all (`campc run X.wir` ends with
+  "execution trapped with diagnostic 23", also before the PC-1 move); the PC-6 programs therefore use `--nostdlib`. Q-69.
 
 ## Segment gate and hands-on result
 

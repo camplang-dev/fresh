@@ -16,7 +16,8 @@ on Windows) after `tools/smoke-lsp.sh` has driven it over real pipes.
 - `camp_lsp_main_trace.camp`: the trace file, `camp-lsp-<time>-<pid>.jsonl`.
 
 The two platform files have distinct function names and `main.camp` picks one with `configured(...)`, because `requires` is
-an annotation, not a fence: both files are always compiled.
+an annotation, not a fence: both files are always compiled. Each call of a platform's function also sits under its own `configured(...)` guard, because the Windows bootstrap
+does not prove a requirement after an early `return`.
 
 ## Trace logs
 

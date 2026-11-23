@@ -37,7 +37,7 @@ them; `compare-outputs.sh` compiles those.
 `projects/camp-compiler/diagnostics/diagnostics.def`; `validate.sh` runs it with `--check`. See the camp-service README,
 "Adding a diagnostic code".
 
-`compare-outputs.sh` (bash with an embedded Python 3, so it also runs under Git bash on Windows) is the output
+`compare-outputs.sh` (bash with an embedded Python 3, so it also runs under Git bash on Windows; put Git's `bin` before System32 on the PATH, or the probe generator meets WSL's `bash`) is the output
 comparison every beta commit of the codebase-health plan (`journals/plans/H-codebase-health.md`) is checked with. It
 compiles a fixed corpus with the compiler under test, executes nothing, and records per input and per command the exit
 status, a hash of stdout, the complete diagnostic text (stderr, in order) and a hash of every file written. Modes:
