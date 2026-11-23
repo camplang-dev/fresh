@@ -1,11 +1,10 @@
 # camp-testsuite
 
-This independent test-only module owns the permanent numbered semantic
-goldens and their discovery/comparison harness. Its in-scope IDs and purposes
-are maintained in [CHECKLIST.md](CHECKLIST.md); excluded IDs remain reserved
-without fixtures. Each of the 24 group folders starts with code-free skipped
-placeholders. Active source and project fixtures are added only after their
-behavior and expected output have been reviewed.
+This independent test-only module owns the permanent numbered language
+goldens and their discovery/comparison harness; the policy for writing them is
+[`TESTING.md`](../../../../TESTING.md). Its in-scope IDs and purposes are
+maintained in [CHECKLIST.md](CHECKLIST.md); excluded IDs remain reserved
+without fixtures.
 
 Each group has one parent `@test`; canonical children use the stable
 `##-#-##-lowerCamelCase` stem. `.skip.camp` and `.skip.campbuild` children
@@ -40,19 +39,9 @@ that no approved golden covers yet carries a deferred reason, which the script p
 once such an entry becomes covered. When the printer learns a new form, add its entry and a golden that
 covers it.
 
-Language goldens do not select targets or use Waystone facts as stand-ins for
-Camp configuration. Use one project root with, for example,
-`-d DECLARED_TRUE=true` and `-d DECLARED_FALSE=false` when a fixture needs
-custom facts; current beta build syntax uses `true`/`false`, not numeric
-`1`/`0`. A case that requires a specific target or target layout remains
-skipped. Give independently compiled
-cases separate permanent golden IDs rather than sibling `.campbuild` variants.
-New error goldens must assert a cause-specific, helpful diagnostic and exact
-offending-token coverage; `SEMANTIC_INVALID` is not an acceptable new expected
-result. `validate-structure.sh` enforces this, with a fixed allowlist for
-pre-existing transcripts pending diagnostic migration. Multiple related
-invalid literals may share one golden when the single source deliberately
-tests the same rule family.
+`validate-structure.sh` enforces the golden rules of `TESTING.md` section 3
+(no target selection, cause-specific error diagnostics, headers), with a fixed
+allowlist for pre-existing transcripts pending diagnostic migration.
 
 The module links `camp-service` as a native shared project and `camp-build`
 statically for production build-model inspection. Its harness source under
@@ -65,11 +54,10 @@ over their coverage, leaving `camp-test-support` with no remaining consumer
 to reinstate the pattern if a future module needs it). No production module
 references this suite.
 
-Run its tests from the beta repository root with:
-
-```sh
-"$CAMP_BOOTSTRAP_TOOL" test projects/camp-compiler/modules/camp-testsuite/camp-testsuite.campbuild
-```
+`TESTING.md` is the testing policy: which kind of test to write, the golden
+files, headers and modes, the bootstrap oracle, how to run one group or one
+golden, and how to accept a result. This README keeps only what is about the
+harness's internals.
 
 A project golden may supply same-stem `.camp` and `.campbuild` helpers. Helper
 builds must be reachable through ordinary project references from the single

@@ -60,19 +60,10 @@ These instructions apply to all work under `beta/`.
   test. Where this file and `TESTING.md` disagree on testing, `TESTING.md`
   is right. Its first rule: expand an existing golden or scenario before
   adding a new test; if unsure, ask the orchestrator.
-- Language-feature tickets must reference camp-testsuite golden IDs or the
-  appropriate Checklist section. Fixes/additions normally activate a skipped
-  golden, expand an existing purpose, repair a failing golden, or add an
-  approved new golden. Prefer coherent expansion before proposing a new ID;
-  obtain approval for new goldens unless already authorized. Existing reserved
-  placeholders may be activated within the assigned scope without a new gate.
-- Use source-visible goldens for observable language syntax, semantics,
-  expansion and lowering behavior. API/internal-contract tests remain at their
-  owners; they are not a substitute for adequate language golden evidence.
-  Preserve original facts, stable IDs and logical failure boundaries. Update
-  purpose comments and the suite Checklist, review changed expected outputs,
-  and record golden IDs/results in the ticket completion note. Follow the full
-  language-ticket policy in the beta onboarding document.
+- Language-feature tickets reference the golden IDs or scenario IDs that
+  cover them and record the results in the completion note. Which test to
+  write, where it goes and when a new ID needs approval are `TESTING.md`'s;
+  follow the full language-ticket policy in the beta onboarding document.
 
 ## Local and sensitive information
 
@@ -121,13 +112,11 @@ These instructions apply to all work under `beta/`.
 - Treat token and execution efficiency as an ongoing project constraint. Prefer
   bounded stage requests, batch related edits before testing, preserve valid
   cumulative evidence, and avoid exploratory work outside the active stage.
-- During iteration, run only directly affected tests on the implementation host.
-  Platform-independent tests, goldens above all, run on macOS only; Windows and
-  WSL get builds only (owner rules of 2026-11-17 and 2026-11-19). Run tests on
-  another platform only where the stage names them (native artifacts, ABI
-  checks, the B9 cross-host portability checks). Do not repeat unaffected
-  upstream suites or clean builds unless the stage explicitly requires them or
-  their inputs changed.
+- What to run, and on which host, is `TESTING.md` section 7: directly affected
+  tests while iterating, platform-independent tests on macOS only, Windows and
+  WSL for builds and the `host/` checks a stage names. Do not repeat
+  unaffected upstream suites or clean builds unless the stage explicitly
+  requires them or their inputs changed.
 - Keep progress reporting concise and outcome-oriented. Report a real blocker
   promptly; otherwise report at the requested milestone or stage completion
   rather than interrupting active builds for routine status checks.
@@ -137,18 +126,14 @@ These instructions apply to all work under `beta/`.
 - Use `rg`/`rg --files` first for searches and `apply_patch` for manual edits.
 - Preserve unrelated user changes and avoid destructive repository commands.
 - Run targeted tests while iterating, then every test required by the stage.
-- Write maintained behavioral tests as Camp `@test` declarations by default. A
-  test that runs outside the `@test` runner requires a written exception in its
-  owning README, plan, or evidence: name the external boundary, explain why an
-  `@test` cannot cover it, state its supported platform-neutral invocation (or
-  the required platform coverage), and give an owner plus removal or revisit
-  trigger. Do not add a platform-specific test script where a portable test
-  path is available.
-- Discovery-driven golden fixtures follow
-  `journals/standards/factorytest-golden-testing.md`. Each `@factorytest` child
-  reported under a module's parent `@test` is a maintained Camp test; its
-  `tests/assets/` source and expected files are fixture inputs, not test-module
-  sources, and do not begin with `requires (TEST_MODULE);`.
+- Maintained behavioral tests are Camp `@test` declarations; a test outside
+  the runner needs the written exception `TESTING.md` section 2 (rule 6)
+  describes. Do not add a platform-specific test script where a portable test
+  path is available. The harness internals of discovery-driven golden fixtures
+  are in `journals/standards/factorytest-golden-testing.md`: each `@factorytest`
+  child is a maintained Camp test, and its `tests/assets/` files are fixture
+  inputs, not test-module sources, and do not begin with
+  `requires (TEST_MODULE);`.
 - Treat a required full-suite result as cumulative across the gated change. A
   downstream-only correction invalidates and reruns that module and its affected
   downstream tests, not already-passing upstream modules whose inputs did not

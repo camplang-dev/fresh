@@ -22,30 +22,13 @@ file stem, so adding a valid fixture pair needs no test source change.
 
 ## When to use a golden
 
-Prefer, in order:
-
-1. `output`: compile and run ordinary Camp source, then compare its intrinsic
-   log records and returned error level;
-2. `errors`: compile ordinary Camp source whose rejection is the contract, then
-   compare canonical compiler diagnostics;
-3. `tokens` or `cst`: only when the lexical stream or concrete syntax shape is
-   itself the contract;
-4. `api`: only when the declared metadata of a module's exported or public
-   surface is itself the contract (see Api mode).
-
-These five modes are the complete set. Do not add AST, semantic, expansion,
-lowering, lowered-Camp, build-graph, WIR, or metadata-snapshot golden modes
-(`api` prints Camp source, never a table dump). Lane
-prefixes such as `SEM`, `EXP`, or `LOW` state intent and ownership; those cases
-still use `output` or `errors`.
-
-Keep ordinary unit, property, and verifier tests for facts that no fixture
-observes: IDs, exact source ranges, malformed internal records, checkpoints,
-incremental reuse, cache behavior, resource and depth limits, allocation
-behavior, verifier conditions, and binary determinism. Do not delete a unit
-test unless every useful assertion has a deliberate replacement, and do not
-replace precise low-level coverage merely because an end-to-end fixture also
-passes.
+`TESTING.md` (beta root) is the testing policy: which kind of test to write,
+where it goes, the golden header and `Purpose` format, how to run and accept a
+result, and when a unit test is right. This standard keeps what is only about
+the harness: discovery, files, directives, and the output and projection
+formats below. The five modes (`output`, `errors`, `tokens`, `cst`, `api`) are
+the complete set; do not add AST, semantic, expansion, lowering, build-graph,
+WIR or metadata-snapshot modes (`api` prints Camp source, never a table dump).
 
 ## Shared support and ownership
 
@@ -120,43 +103,15 @@ The first source line selects exactly one mode:
 
 The preamble is a harness comment, not Camp syntax, and must be line 1. A
 missing, repeated, unknown, or misplaced preamble is an infrastructure failure.
-An active fixture puts this plain-comment header immediately after the
-directive. `Regressions` and `Incomplete` are omitted when empty:
-
-```camp
-// Purpose: Ensures the selected behavior.
-// Regressions:
-// - short case added later
-// Incomplete:
-// - known shortfall within the purpose
-```
-
-`Purpose` is a stable, one-line, verb-first statement of what the golden is
-for (`Ensures ...` for output, `Rejects ...` for errors); read the code before
-writing it and synchronize the Checklist purpose if scope changes. Adding a
-case or fixing a bug does not itself change the Purpose. `Regressions` lists
-later-added cases in a few words each, without folding them into Purpose.
-`Incomplete` lists known shortfalls within that Purpose in plain language;
-remove resolved bullets. It is not a to-do list or a place for unrelated
-work. A passing golden can have `Incomplete` bullets without losing its
-PASSING Checklist state; explicit PARTIAL/GAP Checklist decisions remain
-separate. Replace old `Partial:` or `Covered here:` prose with these sections;
-keep `Addition preserving ...` provenance in the Checklist. Put subtle
-semantic explanations beside the relevant code rather than in the header.
-Code must exercise its stated Purpose and avoid unrelated errors. If the
-compiler does not yet support the intended case, retain a skipped placeholder
-and document the GAP in the Checklist; new IDs still require user approval.
-Skipped placeholders keep only a one-line verb-first `// Purpose:` comment.
+An active fixture puts its `Purpose` and `Regressions` header immediately
+after the directive (`TESTING.md` section 3 gives the format and its rules).
 
 Changing headers in `errors` fixtures shifts expected diagnostic line numbers,
 including related locations. Update them by hand and rerun the affected
 golden; project goldens with a `.campbuild` root are unaffected when their
 diagnostics refer to other source files. `tokens` and `cst` goldens include
 header comments in expected output, so regenerate and review expected output
-when changing those headers. Never overwrite expected output with an
-unreviewed actual file; read any expected file fully before opening it for a
-scripted write. The 2026-09-30 audit applied this header format to all active
-goldens except the 22 token/CST fixtures.
+when changing those headers.
 
 A skipped `NAME.skip.camp` fixture retains the canonical `NAME` for filtering,
 display, and adjacent outputs, but is routed to a dedicated `@skip @factorytest`

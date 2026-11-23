@@ -7,8 +7,8 @@ avoid machine-specific configuration, and produce stable diagnostics suitable
 for automation.
 
 `install.sh`/`install.ps1` install beta from a fresh clone (see "Install"
-below). `build.sh`/`build.ps1`, `test.sh`/`test.ps1`, and
-`validate.sh`/`validate.ps1` provide the repository entry points. The bootstrap
+below). `build.sh`/`build.ps1` and `validate.sh`/`validate.ps1` provide the
+repository entry points; `TESTING.md` says how to run tests. The bootstrap
 wrappers require `CAMP_BOOTSTRAP_TOOL`; they never discover or modify alpha
 implicitly. `build.sh` and `build.ps1` build the default profile of every module
 and then the Release profile of `camp-cli`, so the Release `campc` that

@@ -67,10 +67,10 @@ this directory:
 
 ```sh
 ./tools/build.sh --platform macos
-./tools/test.sh --platform macos --suite baseline
 ./tools/validate.sh
 ./tools/clean.sh
 ```
 
 Use `windows` or `linux` for the corresponding platform lane. See
-`tools/README.md` for the current orchestration and validation boundaries.
+`tools/README.md` for the current orchestration and validation boundaries and
+`TESTING.md` for how to run, write and keep tests.
