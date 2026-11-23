@@ -1,0 +1,234 @@
+namespace Camp;
+
+/// A position in source text as an editor states it: a 0-based line and a 0-based count of UTF-16 code
+/// units from the start of that line.
+export struct SourcePosition
+{
+	uint line;
+	uint character;
+}
+
+/// Maps UTF-8 byte offsets of one source text to editor positions and back.
+/// @remarks Built once per source text and queried by binary search over the line starts, so repeated
+/// lookups against one text are sublinear in the number of lines (`locateCompilerDiagnosticLineColumn`
+/// rescans the text on every call). A line ends at `\n`, `\r\n` or a lone `\r`. A UTF-16 character count
+/// takes one unit for a scalar below U+10000 and two for one above, and a byte sequence that is not valid
+/// UTF-8 takes one unit per byte. The index does not keep the text: each query takes the text it was built
+/// from, and answers are wrong for any other text.
+export escaped class SourceLineIndex
+{
+	uint[] starts;
+	uint count;
+	uint length;
+
+	/// Builds the index of [source].
+	/// - source: The UTF-8 text to index.
+	/// - allocator: Supplies the line table.
+	public SourceLineIndex(const char[] source, within this.allocator)
+	{
+		uint lines = 1;
+		for (nuint at = 0; at < source.length; at++)
+		{
+			char value = source[at];
+			if (value == '\r' && at + 1 < source.length && source[at + 1] == '\n')
+				continue;
+			if (value == '\n' || value == '\r')
+				lines++;
+		}
+		this.starts = new uint[lines];
+		this.length = (uint)source.length;
+		if (this.starts.elements == null)
+			return;
+		this.starts[0] = 0;
+		this.count = 1;
+		for (nuint at = 0; at < source.length; at++)
+		{
+			char value = source[at];
+			if (value == '\r' && at + 1 < source.length && source[at + 1] == '\n')
+				continue;
+			if (value == '\n' || value == '\r')
+				this.starts[this.count++] = (uint)at + 1;
+		}
+	}
+
+	public ~SourceLineIndex()
+	{
+		within (this.allocator) delete this.starts;
+	}
+
+	/// Reports whether the line table was built; a failed allocation leaves an index that answers nothing.
+	export bool isValid() => this.starts.elements != null;
+
+	/// Returns the number of lines, which is one more than the number of line terminators.
+	export uint getLineCount() => this.count;
+
+	/// Returns the byte offset at which [line] starts, or the length of the text for a line past the last.
+	export uint getLineStart(uint line) => line < this.count ? this.starts[line] : this.length;
+
+	/// Returns the byte offset at which [line] ends, before its terminator.
+	/// @remarks A line past the last ends at the end of the text.
+	export uint getLineEnd(const char[] source, uint line)
+	{
+		if (line >= this.count)
+			return this.length;
+		if (line + 1 == this.count)
+			return this.length;
+		uint end = this.starts[line + 1];
+		if (end >= 2 && source[end - 1] == '\n' && source[end - 2] == '\r')
+			return end - 2;
+		return end - 1;
+	}
+
+	/// Returns the editor position of the byte [offset].
+	/// @remarks An offset inside a multi-byte sequence takes the position of that scalar's first byte, an
+	/// offset inside a line terminator takes the end of its line, and an offset past the end of the text takes
+	/// the end of the text.
+	/// - source: The text this index was built from.
+	/// - offset: A UTF-8 byte offset.
+	export SourcePosition positionAt(const char[] source, uint offset)
+	{
+		if (!this.isValid())
+			return default;
+		uint limit = offset < this.length ? offset : this.length;
+		// The last line whose start is at or before the offset.
+		uint low = 0;
+		uint high = this.count;
+		while (high - low > 1)
+		{
+			uint middle = low + (high - low) / 2;
+			if (this.starts[middle] <= limit)
+				low = middle;
+			else
+				high = middle;
+		}
+		// An offset inside the line's terminator is the end of the line.
+		uint lineEnd = this.getLineEnd(source, low);
+		if (limit > lineEnd)
+			limit = lineEnd;
+		uint units = 0;
+		uint at = this.starts[low];
+		while (at < limit)
+		{
+			uint width = utf8SequenceLength(source, at, this.length);
+			if (at + width > limit)
+				break;
+			units += width == 4 ? 2 : 1;
+			at += width;
+		}
+		return { low, units };
+	}
+
+	/// Returns the byte offset of an editor position.
+	/// @remarks A line past the last gives the end of the text, a character past the end of its line gives the
+	/// end of that line (before the terminator), and a character in the middle of a surrogate pair gives the
+	/// first byte of the scalar.
+	/// - source: The text this index was built from.
+	/// - position: A 0-based line and a UTF-16 character count.
+	export uint offsetAt(const char[] source, SourcePosition position)
+	{
+		if (!this.isValid() || position.line >= this.count)
+			return this.length;
+		uint at = this.starts[position.line];
+		uint end = this.getLineEnd(source, position.line);
+		uint units = 0;
+		while (at < end && units < position.character)
+		{
+			uint width = utf8SequenceLength(source, at, end);
+			uint next = units + (width == 4 ? 2 : 1);
+			if (next > position.character)
+				break;
+			units = next;
+			at += width;
+		}
+		return at;
+	}
+}
+
+/// Returns the length in bytes of the UTF-8 sequence that starts at [at]: the length its first byte announces
+/// when the following bytes are continuation bytes inside [end], else one.
+uint utf8SequenceLength(const char[] source, uint at, uint end)
+{
+	byte lead = (byte)source[at];
+	uint width = 1;
+	if (lead >= 0xF0 && lead <= 0xF7)
+		width = 4;
+	else if (lead >= 0xE0 && lead <= 0xEF)
+		width = 3;
+	else if (lead >= 0xC2 && lead <= 0xDF)
+		width = 2;
+	if (width == 1 || at + width > end)
+		return 1;
+	for (uint follower = 1; follower < width; follower++)
+		if (((byte)source[at + follower] & 0xC0) != 0x80)
+			return 1;
+	return width;
+}
+
+/// What a position of a syntax tree names: the innermost node and, when the position is on one, its token.
+export struct SyntaxNodeAtResult
+{
+	/// The innermost node that holds the position; the default descriptor when the tree is empty.
+	SyntaxNodeDescriptor node;
+	/// The token at the position, when there is one; its parent is [node].
+	SyntaxToken token;
+	bool hasToken;
+	/// The number of nodes between the root and [node], the root being zero.
+	uint depth;
+}
+
+/// Finds the innermost syntax node, and the token, at the byte [offset] of [tree].
+/// @remarks A position takes the token that starts at or contains it. A position at the end of a token with
+/// no token starting there (the cursor just after a name) takes that token, which is what an editor means by
+/// it. Missing nodes and tokens the parser invented to recover have no text and are never chosen. A position
+/// past the end of the text, or in whitespace between declarations, names the innermost node that spans it,
+/// with no token.
+/// - tree: The syntax tree.
+/// - offset: A UTF-8 byte offset into the tree's source.
+export SyntaxNodeAtResult syntaxNodeAt(SyntaxTree* tree, uint offset)
+{
+	SyntaxNodeAtResult result = default;
+	if (tree == null)
+		return result;
+	SyntaxNodeDescriptor current = tree.getRoot();
+	if ((uint)current.id == 0)
+		return result;
+	result.node = current;
+	bool settled = false;
+	while (!settled)
+	{
+		bool descended = false;
+		for (uint pass = 0; pass < 2 && !descended; pass++)
+		{
+			for (uint ordinal = 0; ordinal < current.childCount; ordinal++)
+			{
+				SyntaxChildDescriptor child = default;
+				if (!tree.getChild(current.id, ordinal, out child))
+					break;
+				TextSpan span = child.kind == SyntaxChildKind.NODE ? child.node.span : child.token.span;
+				bool missing = child.kind == SyntaxChildKind.NODE && child.node.missing;
+				if (missing || span.length == 0 || (child.kind != SyntaxChildKind.NODE && child.kind != SyntaxChildKind.TOKEN))
+					continue;
+				// Pass 0 wants a child that holds the offset; pass 1 a child that ends at it.
+				bool holds = pass == 0
+					? offset >= span.start && offset - span.start < span.length
+					: offset == span.start + span.length;
+				if (!holds)
+					continue;
+				if (child.kind == SyntaxChildKind.TOKEN)
+				{
+					result.token = child.token;
+					result.hasToken = true;
+					return result;
+				}
+				current = child.node;
+				result.node = current;
+				result.depth++;
+				descended = true;
+				break;
+			}
+		}
+		if (!descended)
+			settled = true;
+	}
+	return result;
+}
