@@ -785,14 +785,14 @@ runs on Windows or WSL; the `.ps1` twins are checked at the B9.10 gate.
 
 Completion criteria:
 
-- [ ] The four parts are done.
-- [ ] A fresh clone plus the bootstrap Release gives, through `install.sh`, a
+- [x] The four parts are done.
+- [x] A fresh clone plus the bootstrap Release gives, through `install.sh`, a
   `bin/campc` and a `lib/std` holding only `std.wir`; Hello World and a
   `List<int>` program build, run and test with no environment variable.
-- [ ] The Debug `campc` does the same with no `CAMP_HOME`.
-- [ ] No `run`, `test` or `build` writes `bin/references/std.wir`.
-- [ ] Both loop measurements are recorded.
-- [ ] A commit with trailer `Beta-Stage: B9.R` is reachable from `HEAD`.
+- [x] The Debug `campc` does the same with no `CAMP_HOME`.
+- [x] No `run`, `test` or `build` writes `bin/references/std.wir`.
+- [x] Both loop measurements are recorded.
+- [x] A commit with trailer `Beta-Stage: B9.R` is reachable from `HEAD`.
 
 ## B9.9 — Language server
 
