@@ -6,7 +6,8 @@
 # of local/bootstrap-tool, and campc on the path.
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$null = & git -C $repoRoot rev-parse --git-dir 2>$null
+# Under -Stop a native command's stderr text raises, so a tree that is not a git checkout needs the try.
+try { $null = & git -C $repoRoot rev-parse --git-dir 2>$null } catch { }
 if ($LASTEXITCODE -eq 0) {
 	$dirty = (& git -C $repoRoot status --porcelain -- projects tools | Out-String).Trim()
 	if ($dirty) {
