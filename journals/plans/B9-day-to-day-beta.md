@@ -674,19 +674,43 @@ Tests:
 
 Completion criteria:
 
-- [ ] `TESTING.md` has no *(B9.T)* mark left, and the camp-testsuite README,
+- [x] `TESTING.md` has no *(B9.T)* mark left, and the camp-testsuite README,
   the factorytest standard and `AGENTS.md` point to it without restating it.
 - [x] The existing project-reference goldens run through both reference
   kinds with one expected file each, and Q-30's `-r` cases pass; B9.5's
   criterion 2 is met.
-- [ ] `camp-scenarios`, `tools/run-tests.sh` (and its `.ps1` twin),
+- [x] `camp-scenarios`, `tools/run-tests.sh` (and its `.ps1` twin),
   `tools/accept.sh` and `journals/test-migration.md` exist; camp-cli's
   references and standard-library tests are scenarios.
-- [ ] The command-line logic is in a library that `camp-scenarios` links;
+- [x] The command-line logic is in a library that `camp-scenarios` links;
   the two loop times are recorded in the outcome, before and after.
-- [ ] Query goldens cover B9.8 slices 1 to 4.
-- [ ] All of `camp-testsuite` and `camp-scenarios` pass on macOS.
-- [ ] A commit with trailer `Beta-Stage: B9.T` is reachable from `HEAD`.
+- [x] Query goldens cover B9.8 slices 1 to 4.
+- [x] All of `camp-testsuite` and `camp-scenarios` pass on macOS.
+- [x] A commit with trailer `Beta-Stage: B9.T` is reachable from `HEAD`.
+
+Outcome (2026-11-23):
+
+- Parts 1 to 5 are done, one commit each. `TESTING.md` marks the host and
+  language-server transcript kinds *(later)*; every other kind exists.
+- Loop times, macOS, before and after the command library:
+  - edit one camp-semantics file, then run one golden: 46.6 s before,
+    about 44.2 s after;
+  - edit one camp-semantics file, then run one command-line test: 52.7 s
+    before (a camp-cli unit test), about 56.4 s after (a scenario, of which
+    about 26 s is the scenario run itself). The scenario loop is slower
+    because a scenario builds and runs real projects where the unit test
+    called the library in process; the stated reason is that a scenario
+    observes what a user sees.
+- Stage gate on macOS at the stage commit: all of `camp-testsuite`, 1028
+  passed, 42 skipped, 0 failed (36 s); all of `camp-scenarios`, 20 passed,
+  0 failed (about 100 s with its build). Verbose output is in
+  `tmp/B9T-gate/`.
+- Found on the way: a clean analysis kept no document paths, so editor
+  queries by path failed on source without diagnostics (fixed in
+  `compileBuildRequest`, golden editor-01-03); `campc test` with
+  `--test-result-format text,json --test-output-dir` fails to build the
+  testsuite's generated C (`unknown type name CampSemanticSignatureId`)
+  where the plain command passes (queue Q-58).
 
 ## B9.8 — Editor queries
 
