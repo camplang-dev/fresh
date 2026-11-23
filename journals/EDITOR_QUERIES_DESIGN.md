@@ -157,11 +157,12 @@ cancelled token. Per owner rule on language features, these are service tests in
   declarations do not bind (an unknown type in a signature, a duplicate declaration) yields no analysis, only diagnostics;
   an editor wants the surviving state. Slice 2b: keep the compilation past declaration failures once the body binder is
   shown to cope with a partly bound signature set.
-- Slice 3a: `symbolAt` and `definitionAt` for declared symbols (types, functions, members, fields), by bound expression
+- Slice 3a (`1ab3c298`), 3b (`1d3a2c98`: summary documentation, document symbols), 4 (`097acde4`: references, workspace symbols): `symbolAt` and `definitionAt` for declared symbols (types, functions, members, fields), by bound expression
   and by declaration name. Locals and parameters are not found: the bound expression descriptor names a `SymbolId` only
   for declarations in the index, and a local is an internal record of `camp-semantics` (`SemanticLocalRecord`). Slice 3b
   exposes locals and parameters from `camp-semantics` (name, declaration span, type) and gives `QuerySymbol` a
-  `local` kind. `QuerySymbol.kind` is a service-owned enum, because `SymbolKind` is not exported across modules.
+  `local` kind (the local records are binder scratch today; the alternative is a lexical lookup in the service, which would be a
+  second resolver and is not wanted). `findReferences` is bounded at 1,000 names. `QuerySymbol.kind` is a service-owned enum, because `SymbolKind` is not exported across modules.
 
 ## 8. Not in B9.8
 
