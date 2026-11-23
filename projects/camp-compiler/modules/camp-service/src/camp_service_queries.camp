@@ -18,6 +18,10 @@ export enum QuerySymbolKind
 	OVERLOAD,
 	ENUM_VALUE,
 	GENERIC_PARAMETER,
+	/// A local variable of a body.
+	LOCAL,
+	/// A parameter of a callable, seen from inside its body.
+	PARAMETER,
 	OTHER,
 }
 
@@ -61,6 +65,9 @@ export struct QuerySymbol
 	/// Set when the declaration is written in the projection of a module built apart rather than in a source
 	/// file of this project.
 	bool external;
+	/// For a local or a parameter, its one-based place among the locals of the analysis; zero for a declaration.
+	/// A local has no `symbol`.
+	uint local;
 }
 
 QuerySymbol analysisDescribeSymbol(Compilation* compilation, SymbolId id)
@@ -81,6 +88,38 @@ QuerySymbol analysisDescribeSymbol(Compilation* compilation, SymbolId id)
 	return result;
 }
 
+/// Describes the local or parameter at [index] among the analysis's retained locals.
+QuerySymbol analysisDescribeLocal(Compilation* compilation, uint index)
+{
+	QuerySymbol result = default;
+	SemanticLocalDescriptor local = compilation.bodies.getLocal(index);
+	if (local.body.isNone())
+		return result;
+	DocumentId document = compilation.signatures.getSignature(local.body).getDocument();
+	result.found = true;
+	result.kind = local.parameterOrdinal != 0 ? QuerySymbolKind.PARAMETER : QuerySymbolKind.LOCAL;
+	result.name = local.name;
+	result.declaration = { document, local.declarationSpan };
+	result.nameLocation = { document,
+		analysisNameWithin(compilation.getTreeOf(document), local.declarationSpan, local.name) };
+	result.local = index + 1;
+	return result;
+}
+
+/// Finds the retained local that [body] declares at [declaration], or `uint.MAX`.
+uint analysisFindLocal(Compilation* compilation, SemanticSignatureId body, TextSpan declaration)
+{
+	uint count = compilation.bodies.getLocalCount();
+	for (uint index = 0; index < count; index++)
+	{
+		SemanticLocalDescriptor local = compilation.bodies.getLocal(index);
+		if (local.body == body && local.declarationSpan.start == declaration.start
+			&& local.declarationSpan.length == declaration.length)
+			return index;
+	}
+	return uint.MAX;
+}
+
 internal QuerySymbol analysisSymbolAt(Compilation* compilation, DocumentId document, uint offset)
 {
 	QuerySymbol none = default;
@@ -88,27 +127,62 @@ internal QuerySymbol analysisSymbolAt(Compilation* compilation, DocumentId docum
 		|| compilation.signatures == null)
 		return none;
 	SymbolIndex* symbols = compilation.expansion.getSemanticSymbols();
-	// A use in a body: the smallest bound expression that holds the offset and names a declaration.
+	// A use in a body: the smallest bound expression that holds the offset and names a declaration or a local.
 	SymbolId best = default;
+	uint bestLocal = uint.MAX;
 	uint bestLength = uint.MAX;
 	uint expressionCount = compilation.bodies.getExpressionCount();
 	for (uint index = 0; index < expressionCount; index++)
 	{
 		SemanticBoundExpressionDescriptor expression = compilation.bodies.getExpression(index);
 		TextSpan span = expression.span;
-		if (span.length == 0 || span.length >= bestLength || offset < span.start || offset - span.start >= span.length)
+		if (span.length == 0 || span.length >= bestLength || offset < span.start || offset - span.start >= span.length
+			|| expression.body.isNone() || compilation.signatures.getSignature(expression.body).getDocument() != document)
 			continue;
 		SymbolId named = expression.referencedSymbol;
 		if ((uint)named == 0 && !expression.selectedSignature.isNone())
 			named = compilation.signatures.getSignature(expression.selectedSignature).getSymbol();
-		if ((uint)named == 0 || expression.body.isNone()
-			|| compilation.signatures.getSignature(expression.body).getDocument() != document)
+		if ((uint)named == 0 && expression.localDeclaration.length != 0)
+		{
+			// An enclosing expression can carry the local of its receiver, so the offset must be on the name itself.
+			uint local = analysisFindLocal(compilation, expression.body, expression.localDeclaration);
+			if (local == uint.MAX)
+				continue;
+			SemanticLocalDescriptor found = compilation.bodies.getLocal(local);
+			TextSpan name = analysisNameWithin(compilation.getTreeOf(document), span, found.name);
+			if (name.length != found.name.length || offset < name.start || offset - name.start >= name.length)
+				continue;
+			best = default;
+			bestLocal = local;
+			bestLength = span.length;
+			continue;
+		}
+		if ((uint)named == 0)
 			continue;
 		best = named;
+		bestLocal = uint.MAX;
 		bestLength = span.length;
 	}
+	if (bestLocal != uint.MAX)
+		return analysisDescribeLocal(compilation, bestLocal);
 	if ((uint)best != 0)
 		return analysisDescribeSymbol(compilation, best);
+	// The name in a local's or a parameter's own declaration.
+	uint localCount = compilation.bodies.getLocalCount();
+	for (uint index = 0; index < localCount; index++)
+	{
+		SemanticLocalDescriptor local = compilation.bodies.getLocal(index);
+		if (compilation.signatures.getSignature(local.body).getDocument() != document || local.name.length == 0)
+			continue;
+		TextSpan name = analysisNameWithin(compilation.getTreeOf(document), local.declarationSpan, local.name);
+		if (name.length != local.name.length || name.length >= bestLength
+			|| offset < name.start || offset - name.start >= name.length)
+			continue;
+		bestLocal = index;
+		bestLength = name.length;
+	}
+	if (bestLocal != uint.MAX)
+		return analysisDescribeLocal(compilation, bestLocal);
 	// A declaration's own name.
 	uint count = symbols.getSymbolCount();
 	for (uint index = 0; index < count; index++)
@@ -269,16 +343,16 @@ TextSpan analysisNameWithin(SyntaxTree* tree, TextSpan span, const char[] name)
 	return span;
 }
 
-/// Writes the locations of the names that refer to [symbol] into [destination]: each bound use in a body, and
-/// the declaration's own name first when [includeDeclaration] is set. Reports in [required] how many there are,
-/// up to the cap of [limits].
-internal OperationStatus analysisReferences(Compilation* compilation, SymbolId symbol, bool includeDeclaration,
+/// Writes the locations of the names that refer to the declaration or local [declared] into [destination]: each
+/// bound use in a body, and the declaration's own name first when [includeDeclaration] is set. Reports in
+/// [required] how many there are, up to the cap of [limits].
+internal OperationStatus analysisReferencesOf(Compilation* compilation, QuerySymbol declared, bool includeDeclaration,
 	QueryLimits limits, SourceLocation[] destination, out uint required)
 {
 	required = 0;
-	QuerySymbol declared = analysisDescribeSymbol(compilation, symbol);
-	if (!declared.found || compilation.bodies == null)
+	if (!declared.found || compilation == null || compilation.bodies == null)
 		return NOT_FOUND;
+	SemanticLocalDescriptor wanted = declared.local != 0 ? compilation.bodies.getLocal(declared.local - 1) : default;
 	// The seen-name table holds at most 1,000 names.
 	uint cap = analysisResultCap(limits);
 	if (cap > 1000)
@@ -299,11 +373,20 @@ internal OperationStatus analysisReferences(Compilation* compilation, SymbolId s
 		SemanticBoundExpressionDescriptor expression = compilation.bodies.getExpression(index);
 		if (expression.span.length == 0 || expression.body.isNone())
 			continue;
-		SymbolId named = expression.referencedSymbol;
-		if ((uint)named == 0 && !expression.selectedSignature.isNone())
-			named = compilation.signatures.getSignature(expression.selectedSignature).getSymbol();
-		if (named != symbol)
-			continue;
+		if (declared.local != 0)
+		{
+			if (expression.body != wanted.body || expression.localDeclaration.length != wanted.declarationSpan.length
+				|| expression.localDeclaration.start != wanted.declarationSpan.start)
+				continue;
+		}
+		else
+		{
+			SymbolId named = expression.referencedSymbol;
+			if ((uint)named == 0 && !expression.selectedSignature.isNone())
+				named = compilation.signatures.getSignature(expression.selectedSignature).getSymbol();
+			if (named != declared.symbol)
+				continue;
+		}
 		DocumentId document = compilation.signatures.getSignature(expression.body).getDocument();
 		TextSpan span = analysisNameWithin(compilation.getTreeOf(document), expression.span, declared.name);
 		// A name that two bound expressions cover (a call and its callee) is listed once.
@@ -324,6 +407,17 @@ internal OperationStatus analysisReferences(Compilation* compilation, SymbolId s
 	}
 	required = written;
 	return written <= destination.length ? OK : BUFFER_TOO_SMALL;
+}
+
+/// Writes the locations of the names that refer to [symbol] into [destination]; see analysisReferencesOf.
+internal OperationStatus analysisReferences(Compilation* compilation, SymbolId symbol, bool includeDeclaration,
+	QueryLimits limits, SourceLocation[] destination, out uint required)
+{
+	required = 0;
+	if (compilation == null)
+		return NOT_FOUND;
+	return analysisReferencesOf(compilation, analysisDescribeSymbol(compilation, symbol), includeDeclaration, limits,
+		destination, out required);
 }
 
 bool analysisContainsFolded(const char[] text, const char[] needle, bool prefixOnly)

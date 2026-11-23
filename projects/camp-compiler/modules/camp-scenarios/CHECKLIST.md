@@ -8,4 +8,4 @@ Every scenario ID is permanent and listed once, in its group file, with the firs
 - [The standard library as a module](cli/04-standard-library/CHECKLIST.md) — 3 scenarios
 - [Build files and configuration](cli/05-build-files/CHECKLIST.md) — 1 scenarios
 - [Natural integer widths](targets/01-natural-width/CHECKLIST.md) — 1 scenarios
-- [Editor queries](editor/01-queries/CHECKLIST.md) — 4 scenarios
+- [Editor queries](editor/01-queries/CHECKLIST.md) — 5 scenarios
