@@ -165,6 +165,14 @@ cancelled token. Per owner rule on language features, these are service tests in
   name and no declaration is named). `QuerySymbol` has kinds `LOCAL` and `PARAMETER` and a `local` ordinal in place of a symbol id;
   `findLocalReferences` lists a local's uses. No lexical lookup was added to the service. `findReferences` is bounded at 1,000 names. `QuerySymbol.kind` is a service-owned enum, because `SymbolKind` is not exported across modules.
 
+Slice 5 (done): a referenced module's declarations are queryable like local ones: `symbolAt`/`definitionAt` set `external`,
+`getSummary` reads the `///` documentation of the module's projection, and `isExternalDocument`, `copyDocumentText` and
+`copyDocumentUri` serve the projection as a read-only virtual document `camp-metadata:/NAME/NAME.camp` (NAME is the module name).
+No WIR metadata addition was needed: the projection already prints the documentation and declarations. `references` of an
+external symbol searches this project's own bodies only. The editor golden harness builds an optional `lib/` folder of the
+golden as a referenced module (`editor-01-04`). Not done in this slice: the decode-once cache of a `.wir` (slice 7's counters
+measure decoding; today the caller of `analyzeProject` supplies the already-decoded projection).
+
 ## 8. Not in B9.8
 
 Rename, formatting and semantic tokens (B10F); the debug and cover CodeLens and coverage decorations (B10D);

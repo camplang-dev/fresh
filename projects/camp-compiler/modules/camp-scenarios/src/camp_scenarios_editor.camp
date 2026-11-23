@@ -185,6 +185,30 @@ void addEditorDiagnostics(
 	}
 }
 
+/// Adds `URI:line:column` of [location], which lies in the projection of a referenced module.
+void addEditorExternalLocation(List<char>* transcript, ProjectAnalysis* analysis, SourceLocation location, within Allocator* allocator)
+{
+	fixed char[256] uri = default;
+	uint uriLength = 0;
+	if (analysis.copyDocumentUri(location.document, uri[..], out uriLength) != OK)
+	{
+		transcript.addRange("(unnamed document)");
+		return;
+	}
+	transcript.addRange(uri[..uriLength]);
+	fixed char[8192] text = default;
+	uint textLength = 0;
+	if (analysis.copyDocumentText(location.document, text[..], out textLength) != OK)
+		return;
+	uint line = 0;
+	uint column = 0;
+	editorLineColumn(text[..textLength], location.span.start, out line, out column);
+	transcript.add(':');
+	addEditorNumber(transcript, line);
+	transcript.add(':');
+	addEditorNumber(transcript, column);
+}
+
 /// Adds the result of the query [query] at [offset] of [document], on the text after the `->` of its line.
 void answerEditorQuery(
 	List<char>* transcript,
@@ -220,6 +244,8 @@ void answerEditorQuery(
 		{
 			transcript.addRange("external ");
 			transcript.addRange(symbol.name);
+			transcript.addRange(" at ");
+			addEditorExternalLocation(transcript, analysis, symbol.nameLocation);
 			transcript.add('\n');
 		}
 		else
@@ -227,6 +253,20 @@ void answerEditorQuery(
 			addEditorLocation(transcript, diagnostics, files, count, symbol.nameLocation);
 			transcript.add('\n');
 		}
+	}
+	else if (query.compareTo("projection") == 0)
+	{
+		QuerySymbol symbol = analysis.definitionAt(document, offset);
+		fixed char[8192] text = default;
+		uint required = 0;
+		if (!symbol.found || !symbol.external
+			|| analysis.copyDocumentText(symbol.nameLocation.document, text[..], out required) != OK)
+		{
+			transcript.addRange("none\n");
+			return;
+		}
+		transcript.add('\n');
+		transcript.addRange(text[..required]);
 	}
 	else if (query.compareTo("documentation") == 0)
 	{
@@ -327,10 +367,65 @@ void answerEditorQuery(
 	}
 }
 
+/// Reads the `lib/` folder of an editor golden into [library]: the build file and the sources of a project that the
+/// golden's own project references. Returns how many files it holds, zero without a `lib/` folder.
+uint readEditorLibrary(const char[] folder, EditorFile[] library, within Allocator* allocator, thrown Assertion*)
+{
+	string directory = new $"{folder}/lib" finally delete;
+	if (!FileSystem.isDirectory(directory))
+		return 0;
+	uint count = 0;
+	try
+	{
+		foreach (string entry in FileSystem.iterateDirectory(directory))
+		{
+			const char[] entryName = entry;
+			if (!scenarioTextEndsWith(entryName, ".camp") && !scenarioTextEndsWith(entryName, ".campbuild"))
+				continue;
+			if (count == library.length)
+				fail("scenario infrastructure failure: an editor golden has too many library files");
+			string path = new $"{directory}/{entryName}" finally delete;
+			auto loaded = loadScenarioFile(path);
+			if (!loaded.succeeded())
+				fail("scenario infrastructure failure: unable to read an editor golden library file");
+			library[count] = default;
+			library[count].name = copyScenarioText(entryName);
+			library[count].original = loaded.text;
+			library[count].inputPath = new $"beta/projects/editor/lib/{entryName}";
+			count++;
+		}
+	}
+	catch (IoError listError)
+	{
+		fail("scenario infrastructure failure: unable to list an editor golden library folder");
+	}
+	return count;
+}
+
+/// Builds the library of [library] into [references] as a referenced module.
+void buildEditorLibrary(
+	CompilerService* service,
+	CompilationReferenceSet* references,
+	EditorFile[] library,
+	uint count,
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	fixed BuildModelInput[EDITOR_MAX_FILES] inputs = default;
+	for (uint index = 0; index < count; index++)
+		inputs[index] = { library[index].inputPath, library[index].original };
+	CompilerDiagnosticSet* failed = null;
+	OperationStatus status = references.build(service, { .inputs = inputs[..count], .betaRoot = "beta",
+		.rootBuildPath = "beta/projects/editor/lib/lib.campbuild" }, "lib", "", out failed);
+	delete (escaped CompilerDiagnosticSet*)failed;
+	if (status != OK)
+		fail("scenario infrastructure failure: the library of an editor golden did not build");
+}
+
 /// Runs one editor golden folder and compares its transcript with the expected file.
 /// @remarks The folder holds `.camp` files whose `/*^query^query*/` markers ask questions at their own position. The
 /// markers are removed before the folder is analyzed as one project; the expected file lists each marker's queries with
-/// their answers. Queries are `symbol`, `definition`, `documentation`, `references`, `diagnostics`, `outline` and `workspace=TEXT`.
+/// their answers. Queries are `symbol`, `definition`, `documentation`, `references`, `diagnostics`, `outline`, `projection` (the projection a referenced symbol is declared in) and `workspace=TEXT`.
 /// - groupDirectory: The directory of the golden's group.
 /// - name: The golden's name, which is its folder and file stem.
 internal void runEditorGolden(const char[] groupDirectory, const char[] name, within Allocator* allocator, thrown Assertion*)
@@ -370,8 +465,18 @@ internal void runEditorGolden(const char[] groupDirectory, const char[] name, wi
 	}
 	if (fileCount == 0)
 		fail(within (default) new $"scenario infrastructure failure: editor golden {name} has no source file");
-	fixed BuildModelInput[EDITOR_MAX_FILES] inputs = default;
-	fixed string[EDITOR_MAX_FILES] arguments = default;
+	fixed EditorFile[EDITOR_MAX_FILES] library = default;
+	uint libraryCount = readEditorLibrary(folder, library[..]);
+	finally { releaseEditorFiles(library[..], libraryCount); }
+	// A golden with a library lists it first among the arguments as a project reference.
+	uint argumentBase = libraryCount != 0 ? 2 : 0;
+	fixed BuildModelInput[2 * EDITOR_MAX_FILES] inputs = default;
+	fixed string[EDITOR_MAX_FILES + 2] arguments = default;
+	if (libraryCount != 0)
+	{
+		arguments[0] = "--project-reference";
+		arguments[1] = "lib/lib.campbuild:static";
+	}
 	for (uint index = 0; index < fileCount; index++)
 	{
 		string path = new $"{folder}/{files[index].name}" finally delete;
@@ -385,16 +490,24 @@ internal void runEditorGolden(const char[] groupDirectory, const char[] name, wi
 		files[index].inputPath = new $"beta/projects/editor/src/{files[index].name}";
 		files[index].argument = new $"src/{files[index].name}";
 		inputs[index] = { files[index].inputPath, files[index].stripped };
-		arguments[index] = files[index].argument;
+		arguments[argumentBase + index] = files[index].argument;
 	}
+	for (uint index = 0; index < libraryCount; index++)
+		inputs[fileCount + index] = { library[index].inputPath, library[index].original };
 	CompilerServiceCreateResult created = CompilerService.begin({ BATCH_LEGACY, 0 });
 	if (!created.succeeded())
 		fail("scenario infrastructure failure: unable to create the compiler service");
 	CompilerService* service = created.service finally delete;
+	CompilationReferenceSet* references = CompilationReferenceSet.begin() finally delete;
+	if (references == null)
+		fail("scenario infrastructure failure: unable to allocate the reference set");
+	if (libraryCount != 0)
+		buildEditorLibrary(service, references, library[..], libraryCount);
 	ProjectAnalysisResult result = service.analyzeProject({
-		.inputs = inputs[..fileCount], .betaRoot = "beta",
+		.inputs = inputs[..fileCount + libraryCount], .betaRoot = "beta",
 		.rootBuildPath = "beta/projects/editor/editor.campbuild",
-		.arguments = arguments[..fileCount],
+		.arguments = arguments[..argumentBase + fileCount],
+		.compiledModules = references.list(),
 	});
 	List<char>* transcript = new List<char>() finally delete;
 	if (!result.succeeded())
