@@ -31,7 +31,8 @@ lowers nothing.
 `initialize` advertises only what is built. At this point: the lifecycle (`initialize`, `initialized`, `shutdown`,
 `exit`) and text synchronization (`didOpen`, incremental `didChange`, `didSave`, `didClose`) with pushed
 `textDocument/publishDiagnostics`; and, as requests, `textDocument/hover`, `definition`, `references`,
-`documentSymbol` (a tree) and `workspace/symbol` (at most 1,000), plus the custom request `camp/virtualDocument`
+`documentSymbol` (a tree), `workspace/symbol` (at most 1,000), `signatureHelp` (triggers `(` and `,`) and `completion`
+(triggers `.` and `:`; at most 500 items, `isIncomplete` when cut), plus the custom request `camp/virtualDocument`
 (`{"uri": "camp-metadata:/NAME/NAME.camp"}` answers `{"text": ...}`: the declaration-only projection of a referenced
 module that a definition returned; any other URI answers `null`).
 
@@ -41,8 +42,8 @@ brings its project's analysis up to date, so it never answers from older text.
 
 ## Known gaps
 
-Symbol kinds are coarse: a field reports as a method (an outline cannot tell them apart yet), and a workspace symbol
-reports a function.
+Symbol kinds are coarse: a field reports as a method or function (the query does not tell them apart yet), and a
+completion member is always a function.
 
 An ad-hoc one-file project (no build file) is not analyzed yet. References are brought up to date on every analysis.
 Open documents of a referenced project do not reschedule the projects that consume it.
