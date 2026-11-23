@@ -206,11 +206,8 @@ in `requires` and `configured` without declaring them. Declaring a flag that a
 referenced library or a referenced image already declares is a build diagnostic. The library's own
 build file selects its native providers with `--import`; the host C library `c`
 and the Windows `kernel32` library are loaded by name, and the same provider
-named twice is one provider. A `.wir` records no `--import` line, so `campc` adds
-`c` (and `kernel32` on Windows) for the implicit `std` itself
-(`appendCampCliStandardLibraryImports`): a stopgap, and any other `-r` library
-still gets no providers. `journals/WIR_NATIVE_IMPORTS_DESIGN.md` proposes recording
-them in the image (awaiting the owner's approval); the stopgap goes when that is built.
+named twice is one provider. A `.wir` records the `--import` lines of its own build in `camp.imports`
+(see *Native providers of an image* below), so the standard library supplies its providers itself and `campc` adds none.
 
 `run` additionally accepts repeatable `--arg INT` for the B7.9 scalar entry
 contract `int main(int)`. A zero-parameter `int main()` accepts no `--arg`;
@@ -309,8 +306,32 @@ WIR file. Compiler maintainers own it (see `tools/README.md`). Revisit and remov
 this exception when the Camp test runner can launch an installed executable with
 controlled OS arguments and captured streams without a host script.
 
-`campc run FILE.wir` accepts no `--import` provider, so an image that calls a
-native import traps with an unresolved-import diagnostic; run the project instead.
+`campc run FILE.wir` reads the program's own `camp.imports` lines and accepts `--import` for the consumer's providers,
+as a run of the project does; see *Native providers of an image*.
+
+## Native providers of an image
+
+An image records the `--import` lines of its own build (the root build file and the files it includes) in the metadata
+set `camp.imports`: the alias with its default applied, the library when it is a logical name (`c`, `m`, `kernel32`),
+the condition as formula text, and a `PATH` flag when the build named a file, which the image never keeps. A `run` or
+`test` adds the providers its images select when the session starts; the build files of the project and of the
+projects it references name theirs themselves, so only the standard library and the `-r` files bring lines.
+
+- **Conditions** stay formulas. They are decided on the host the session runs on, from the final configuration (the
+  images' flags are declared in it) and the facts of the target the session runs on, so one `.wir` serves every host.
+- **Rank**, highest first: the command line, the root's build files, referenced projects' build files, images'
+  lines. A higher rank replaces a lower one for an alias: `--import natlib=c` supplies a line that named a file, and
+  replaces one that named a library.
+- **Two images** that select one alias with different libraries are an error naming both modules; pass
+  `--import ALIAS=LIBRARY` to choose. The same library twice is one provider. A line that is not selected opens nothing.
+- **A line whose build named a file** needs the consumer's `--import ALIAS=...`, or the run stops before it starts:
+  `campc: native alias 'a' of module 'm' has no library: pass --import a=LIBRARY`.
+- **A library the host cannot open** stops the session before any initializer runs:
+  `campc: native library 'x' for alias 'a' was not found (required by module 'm')`.
+- **`campc run FILE.wir`** reads the program's own lines in the same way.
+
+Only `c`, `m` and `kernel32` are logical names today; any other library a build names is a file, so it is recorded as a
+`PATH` line. Conditions over a flag that no image or build declares are an error naming the module.
 
 ## Module loading contract (B9.3)
 

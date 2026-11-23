@@ -2,7 +2,7 @@
 
 `camp-metadata` owns the versioned `camp.api`, `camp.wir-map` and `camp.flags` semantic
 schemas (`camp.flags` records the project flags of a build: names, formulas as text, and the declaring and
-configuring modules; see `docs/metadata/camp-metadata-v1.md`). It projects bound Camp declarations into deterministic Waystone
+configuring modules; see `docs/metadata/camp-metadata-v1.md`). A fourth set, `camp.imports` (`CIMP`, 1.0, one `IMPORT` table, optional and preservable), records the `--import` lines of a build: the provider alias, the library when it is a logical name, the condition as formula text, the declaring module and a `PATH` flag for a library the build named by a file, so no host path reaches the image; a reader that does not know the set skips it, and the interface fingerprint does not cover it. It projects bound Camp declarations into deterministic Waystone
 metadata tables, validates Camp relationships above Waystone's structural
 verification, and queries verified tables through borrowed mapped views.
 

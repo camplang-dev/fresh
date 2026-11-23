@@ -42,7 +42,7 @@ its own fact values and the predicate is evaluated against those. `--import`/`-i
 `--reference`/`-r`, `--use`, and `--include` have stable parsed directive
 records. B7.8 consumes a selected `--import` only for interpreted shared-library
 provider routing after final configuration evaluation; an inactive directive
-causes no provider/path work. `--link` and `--framework` remain B10 AOT
+causes no provider/path work. A compile records the root module's `--import` lines, as written, in its image (`camp.imports`; see the camp-cli README, *Native providers of an image*): a build keeps the directives, and the consumer of the image decides them. `--link` and `--framework` remain B10 AOT
 placeholders. Reference directives are checked at load, with a code and the directive's location: `--project-reference` takes only a `.campbuild` file (a `.wir` is named as the wrong kind), `--reference` only a `.wir` file (a project or a native library is named as the wrong kind), a referenced build file that cannot be read is `MISSING_REFERENCE`, a well-formed `--reference` of a `.wir` is kept as a directive (the compiler reads the file when it builds), and a well-formed `--use` is reported as not yet available (B10P).
 
 ## Module loading contract (B9.3)

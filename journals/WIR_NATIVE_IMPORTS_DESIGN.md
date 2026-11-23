@@ -5,6 +5,13 @@ recommendation of section 8.** It answers what an image records about the native
 `campc` binds them when it loads the image. Where it differs from `journals/MODULE_LOADING_CONTRACT.md`
 the contract is corrected as section 3 says.
 
+**Built (ticket 5189).** Where the build differs from the text below: the providers an image selects are decided when a
+*session* starts, in `camp-service` (`compilationSelectImageImports`, beside the only code that reads target facts),
+and `campc run FILE.wir` does the same for the program's own image; `campc` itself only prints the sentence. Only
+`c`, `m` and `kernel32` are logical names a build can write today, since any other name in a build file is a file; so
+any other library is recorded as a `PATH` line. The PATH test is in `cli-03-02`, not `cli-05`. Conditions over the
+image's own flags are decided from the flag formulas the image records.
+
 ## 1. What exists today (read at beta `bea45115`)
 
 - **A build file selects native providers.** `--import [NAME=]LIBRARY` (`-i`), optionally guarded

@@ -34,6 +34,9 @@ changes.
   (`camp_metadata_keys.camp`) builds a `CampDeclarationKey` from the module identity,
   the chain of declaration kinds and names, an overload selector, a file scope and a
   generated marker. It is a 64-bit hash used as a metadata index.
+- **Native providers (corrected by ticket 5189).** At `b58cb0dd` a `.wir` named the provider aliases its native
+  calls use and nothing else, so `campc` added `c` for the implicit `std` and any other `-r` library failed at its
+  first native call. An image now records the `--import` lines of its own build (section 14).
 - **The identity record still holds a target.** `PackageWirIdentity` carries a
   `targetFingerprint`, and `metadata emit` names the module by the input path unless
   `--identity` is given. Both break owner decision 1 and are fixed in B9.4.
@@ -319,7 +322,9 @@ decision 5). It is the SHA-256 of, in a fixed order:
 6. the build mode (normal or test).
 
 It never covers a target, a host path, a user name, a machine name, a time or a
-process identifier. It is recorded in the module's metadata, so the `.wir` carries the
+process identifier. The `--import` lines of the build's directives join it as directives (item 2), and the
+lines the image records in `camp.imports` are part of the image, not of the fingerprint's inputs beyond that: they
+change only when the directives do, so no reuse rule changes. It is recorded in the module's metadata, so the `.wir` carries the
 fingerprint it was built from and no sidecar file exists. The fingerprint is a
 reproducible function of the inputs: two hosts that build the same inputs write the same
 `.wir` bytes (PC-5).
@@ -365,7 +370,7 @@ Each item is checkable. The check that catches it is named.
 | A layout: a struct size, a field offset, an array stride, a padding byte count, or a byte array standing for a by-value field | PC-2 (offsets and sizes differ by target) and PC-1 (no `getDataLayout`-style query). |
 | A chosen `requires` or `configured(...)` branch | PC-3: both alternatives of the standard library are present, each under its condition. |
 | An absolute or host-specific path, a user, machine or temporary-directory name, or a time, in strings, metadata or debug records | PC-4's test scans the strings and metadata of the image it runs. PC-5: any of them would differ between hosts. |
-| A host address, a handle, a process identifier, or a resolved native library | PC-4 (the disk and memory runs agree) and the materialization rule that these exist only in a materialized module. |
+| A host address, a handle, a process identifier, or a resolved native library | PC-4 (the disk and memory runs agree) and the materialization rule that these exist only in a materialized module. An image's `camp.imports` rows name a provider alias and a logical library (`c`, `m`, `kernel32`); a library the build wrote as a file is recorded by its alias alone, and the PC-4 test scans for the path. |
 | A target fingerprint, or a materialized side table | PC-1 and PC-5. |
 
 The PC-4 string scan is part of B9.4's PC-4 test, not a seventh check.
@@ -419,7 +424,7 @@ module's formulas (section 7, rule 7).
 - `camp-build/README.md`: references, name checks, the build fingerprint (B9.5).
 - `camp-wir/README.md`: imports, exports and what a module contains (B9.4, B9.5).
 - `camp-metadata/README.md`: the module record, the interface and its fingerprint (B9.4, B9.5).
-- `camp-cli/README.md`: loading at `run` and `test` (B9.6).
+- `camp-cli/README.md`: loading at `run` and `test` (B9.6), native providers of an image (ticket 5189).
 - `wstn-runtime/README.md` and `wstn-waystone/docs/runtime/loader.md`: the link checks,
   global linking and the new limits (B9.6).
 - `wstn-waystone/journals/open-items.md`, row 2: the limits above name this document as
@@ -427,3 +432,33 @@ module's formulas (section 7, rule 7).
 
 Each of those documents gets a short section that points here at B9.3 and states what the
 module owns; the stage that implements an item rewrites its section.
+
+## 14. Native providers of an image (ticket 5189)
+
+An image records the `--import` lines of its own build in the optional, preservable metadata set `camp.imports`
+(`CIMP`, 1.0, table `IMPORT`; a reader that does not know it skips it, so this is no WIR version change, and the
+interface fingerprint does not cover it). A row holds:
+
+| Column | Meaning |
+|---|---|
+| `alias` | The provider name the module's native calls use, the default (the library's file name without directory and extension) applied |
+| `library` | The library when the build wrote a logical name (`c`, `m`, `kernel32`); empty when it wrote a file |
+| `condition` | The formula text of `--import{...}`; empty means always |
+| `declaring_module` | The module whose build wrote the line (the image's own name) |
+| `flags` | Bit 1 `PATH`: the build named a file, which the image does not keep |
+| `ordinal` | The position among the module's lines |
+
+The consumer decides, when the session starts, on the host it runs on:
+
+1. A line is selected when its formula is true under the final configuration (the images' flags are declared in it) and the
+   facts of the target the session runs on. One `.wir` therefore serves every host.
+2. Providers have a rank, highest first: the command line, the root's build files, referenced projects' build files,
+   images' lines. A higher rank replaces a lower one for an alias. Images of project references are not read: the
+   build graph supplies their lines.
+3. Two images that select one alias with different libraries are an error naming both modules. A `PATH` line that nobody
+   supplies is an error naming the alias and the module. A library the host cannot open is an error naming the library, the
+   alias and the module. All three are reported before the session runs any initializer.
+4. `campc run FILE.wir` reads the program's own lines in the same way.
+
+The rule that a `.wir` contains no host path (section 10) holds: a file's path is never recorded, only the alias that
+needs a provider.

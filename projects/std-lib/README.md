@@ -16,7 +16,8 @@ byte-for-byte. Beta needs no C input and no C compiler for it.
   written with canonical target facts), never configures `STD_PLATFORM_HOOKS`,
   and holds the native `--import` mappings: the host C library `c` wherever
   `STD_FILE` holds, and `kernel32` on Windows. Every private extern is
-  unqualified, so each must be exported by exactly one active provider.
+  unqualified, so each must be exported by exactly one active provider. The library's image records those lines in
+  its own `camp.imports`, so `campc` adds no provider for it; the lines are decided when a program starts.
 - `std-sync.stamp`: the bootstrap version and a SHA-256 per synchronized file.
 - `README.md`: this file.
 
