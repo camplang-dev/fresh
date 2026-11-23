@@ -9,6 +9,7 @@ if [ "${1:-}" = "--plan" ]; then
 	echo 'camp-workspace'
 	echo 'camp-service'
 	echo 'camp-cli'
+	echo 'campc'
 	echo 'wstn-core'
 	exit 0
 fi
@@ -20,8 +21,10 @@ tool="${CAMP_BOOTSTRAP_TOOL:?set CAMP_BOOTSTRAP_TOOL}"
 (cd "$repo_root/projects/camp-compiler/modules/camp-workspace" && "$tool" build camp-workspace.campbuild)
 (cd "$repo_root/projects/camp-compiler/modules/camp-service" && "$tool" build camp-service.campbuild)
 (cd "$repo_root/projects/camp-compiler/modules/camp-cli" && "$tool" build camp-cli.campbuild)
+(cd "$repo_root/projects/camp-compiler/modules/campc" && "$tool" build campc.campbuild)
 # The Release profile too, so the Release binary that run-cli-parity.sh and install.sh use is never older than the source.
 (cd "$repo_root/projects/camp-compiler/modules/camp-cli" && "$tool" build camp-cli.campbuild --profile RELEASE)
+(cd "$repo_root/projects/camp-compiler/modules/campc" && "$tool" build campc.campbuild --profile RELEASE)
 compiler_bin="$repo_root/projects/camp-compiler/bin"
 compiler_artifact=''
 while IFS= read -r -d '' candidate; do
@@ -42,4 +45,4 @@ while IFS= read -r -d '' stamped; do
 	"$repo_root/tools/stamp-compiler.sh" "$stamped"
 done < <(find "$compiler_bin" -type f \( -name campc -o -name campc.exe \) -print0)
 (cd "$repo_root/projects/wstn-waystone/modules/wstn-core" && "$tool" build wstn-core.campbuild)
-printf '{"result":"passed","modules":["camp-core","camp-syntax","camp-build","camp-target","camp-workspace","camp-service","camp-cli","wstn-core"]}\n'
+printf '{"result":"passed","modules":["camp-core","camp-syntax","camp-build","camp-target","camp-workspace","camp-service","camp-cli","campc","wstn-core"]}\n'

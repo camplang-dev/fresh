@@ -1,6 +1,8 @@
 # Camp CLI
 
-`camp-cli` builds the `campc` executable. It is a thin Camp client of
+`camp-cli` is the command-line library: every `campc` command, option and message. The `campc`
+executable is the small project `../campc/`, which only calls `runCampCliArgs`; `camp-scenarios` links this
+library and runs command lines in process. It is a thin Camp client of
 the exported `camp-service` API: it creates a finite `BATCH_LEGACY` service,
 opens a workspace, and projects syntax, compilation, and diagnostic queries.
 

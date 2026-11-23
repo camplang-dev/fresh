@@ -66,6 +66,8 @@ Write-Output "install: bootstrap $tool ($found)"
 # --- build the Release campc ---
 Push-Location (Join-Path $repoRoot 'projects/camp-compiler/modules/camp-cli')
 try { & $tool build camp-cli.campbuild --profile RELEASE; if ($LASTEXITCODE -ne 0) { throw "install: the Release build failed (exit $LASTEXITCODE)" } } finally { Pop-Location }
+Push-Location (Join-Path $repoRoot 'projects/camp-compiler/modules/campc')
+try { & $tool build campc.campbuild --profile RELEASE; if ($LASTEXITCODE -ne 0) { throw "install: the Release build failed (exit $LASTEXITCODE)" } } finally { Pop-Location }
 $artifact = Get-ChildItem -LiteralPath $compilerBin -Directory |
 	Where-Object { $_.Name -like '*_RELEASE' } |
 	ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -File | Where-Object { $_.Name -eq 'campc.exe' -or $_.Name -eq 'campc' } } |

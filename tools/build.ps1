@@ -10,8 +10,10 @@ Push-Location (Join-Path $repoRoot 'projects/camp-compiler/modules/camp-target')
 Push-Location (Join-Path $repoRoot 'projects/camp-compiler/modules/camp-workspace'); & $env:CAMP_BOOTSTRAP_TOOL build camp-workspace.campbuild; Pop-Location
 Push-Location (Join-Path $repoRoot 'projects/camp-compiler/modules/camp-service'); & $env:CAMP_BOOTSTRAP_TOOL build camp-service.campbuild; Pop-Location
 Push-Location (Join-Path $repoRoot 'projects/camp-compiler/modules/camp-cli'); & $env:CAMP_BOOTSTRAP_TOOL build camp-cli.campbuild; Pop-Location
+Push-Location (Join-Path $repoRoot 'projects/camp-compiler/modules/campc'); & $env:CAMP_BOOTSTRAP_TOOL build campc.campbuild; Pop-Location
 # The Release profile too, so the Release binary that install.ps1 uses is never older than the source.
 Push-Location (Join-Path $repoRoot 'projects/camp-compiler/modules/camp-cli'); & $env:CAMP_BOOTSTRAP_TOOL build camp-cli.campbuild --profile RELEASE; Pop-Location
+Push-Location (Join-Path $repoRoot 'projects/camp-compiler/modules/campc'); & $env:CAMP_BOOTSTRAP_TOOL build campc.campbuild --profile RELEASE; Pop-Location
 $compilerBin = Join-Path $repoRoot 'projects/camp-compiler/bin'
 $compilerArtifact = Get-ChildItem -LiteralPath $compilerBin -Recurse -File |
 	Where-Object {

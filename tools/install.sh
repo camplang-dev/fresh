@@ -76,6 +76,7 @@ echo "install: bootstrap $bootstrap ($found)"
 
 # --- build the Release campc --------------------------------------------------------------------------------
 (cd "$repo_root/projects/camp-compiler/modules/camp-cli" && "$bootstrap" build camp-cli.campbuild --profile RELEASE)
+(cd "$repo_root/projects/camp-compiler/modules/campc" && "$bootstrap" build campc.campbuild --profile RELEASE)
 artifact=''
 while IFS= read -r -d '' candidate; do
 	if [ -z "$artifact" ] || [ "$candidate" -nt "$artifact" ]; then artifact="$candidate"; fi
