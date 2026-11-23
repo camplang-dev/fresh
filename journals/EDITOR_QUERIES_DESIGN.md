@@ -158,11 +158,11 @@ cancelled token. Per owner rule on language features, these are service tests in
   an editor wants the surviving state. Slice 2b: keep the compilation past declaration failures once the body binder is
   shown to cope with a partly bound signature set.
 - Slice 3a (`1ab3c298`), 3b (`1d3a2c98`: summary documentation, document symbols), 4 (`097acde4`: references, workspace symbols): `symbolAt` and `definitionAt` for declared symbols (types, functions, members, fields), by bound expression
-  and by declaration name. Locals and parameters are not found: the bound expression descriptor names a `SymbolId` only
-  for declarations in the index, and a local is an internal record of `camp-semantics` (`SemanticLocalRecord`). Slice 3b
-  exposes locals and parameters from `camp-semantics` (name, declaration span, type) and gives `QuerySymbol` a
-  `local` kind (the local records are binder scratch today; the alternative is a lexical lookup in the service, which would be a
-  second resolver and is not wanted). `findReferences` is bounded at 1,000 names. `QuerySymbol.kind` is a service-owned enum, because `SymbolKind` is not exported across modules.
+  and by declaration name. Slice 3c (`aba767dd`) adds locals and parameters: the body analysis keeps a `SemanticLocalDescriptor`
+  (body, name, type, declaration span, parameter ordinal) for every local, and a bound expression that names a local carries its
+  `localDeclaration` span (an enclosing expression can carry its receiver's, so `symbolAt` takes a local only when the offset is on the
+  name and no declaration is named). `QuerySymbol` has kinds `LOCAL` and `PARAMETER` and a `local` ordinal in place of a symbol id;
+  `findLocalReferences` lists a local's uses. No lexical lookup was added to the service. `findReferences` is bounded at 1,000 names. `QuerySymbol.kind` is a service-owned enum, because `SymbolKind` is not exported across modules.
 
 ## 8. Not in B9.8
 
