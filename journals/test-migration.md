@@ -479,7 +479,7 @@ Still unit tests on purpose: `cliBuildNeverReusesWirOfAnUnknownCompiler` and `cl
 
 - K: serviceAnalyzeProjectCleanSource
 - K: serviceAnalyzeProjectKeepsAnalysisWithBodyErrors
-- K: serviceAnalyzeProjectReportsDeclarationErrorsWithoutAnalysis
+- K: serviceAnalyzeProjectKeepsAnalysisWithDeclarationErrors
 - K: serviceProjectAnalysisSymbolAt
 - K: serviceProjectAnalysisSummary
 - K: serviceProjectAnalysisDocumentSymbols

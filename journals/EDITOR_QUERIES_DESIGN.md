@@ -153,10 +153,11 @@ cancelled token. Per owner rule on language features, these are service tests in
 ## 7a. Built so far, and limits found while building
 
 - Slice 1 (`d149c93b`): `SourceLineIndex`, `syntaxNodeAt`.
-- Slice 2 (`df424a10`): `CompilationOptions.analysisOnly`, `CompilerService.analyzeProject`, `ProjectAnalysis`. A project whose
-  declarations do not bind (an unknown type in a signature, a duplicate declaration) yields no analysis, only diagnostics;
-  an editor wants the surviving state. Slice 2b: keep the compilation past declaration failures once the body binder is
-  shown to cope with a partly bound signature set.
+- Slice 2 (`df424a10`): `CompilationOptions.analysisOnly`, `CompilerService.analyzeProject`, `ProjectAnalysis`. Slice 2b (done): `analysisOnly`
+  keeps the compilation past syntax errors (the recovering parser leaves a tree) and past signature binding failures (a failed
+  declaration stays in the signature set, partly bound). The whole-set signature validations, so declaration documentation, do
+  not run on a set with a failure, so documentation queries are empty until the failure is fixed. A duplicate declaration
+  and the other symbol-index diagnostics still yield no analysis, only diagnostics (a later slice if an editor needs it).
 - Slice 3a (`1ab3c298`), 3b (`1d3a2c98`: summary documentation, document symbols), 4 (`097acde4`: references, workspace symbols): `symbolAt` and `definitionAt` for declared symbols (types, functions, members, fields), by bound expression
   and by declaration name. Slice 3c (`aba767dd`) adds locals and parameters: the body analysis keeps a `SemanticLocalDescriptor`
   (body, name, type, declaration span, parameter ordinal) for every local, and a bound expression that names a local carries its
