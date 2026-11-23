@@ -1,0 +1,461 @@
+using Ext;
+
+namespace Camp;
+
+/// The most documents a client may have open at once.
+inline uint LSP_MAX_DOCUMENTS = 256;
+
+/// How long after the last change of a project the server analyzes it, in milliseconds.
+internal inline uint LSP_DEBOUNCE_MS = 500;
+
+/// One document the editor has open: its text as the editor holds it, and the project it belongs to.
+internal escaped class LspDocument
+{
+	escaped char[] uri;
+	escaped char[] path;
+	List<char>* text;
+	int version;
+	/// The 1-based position in the workspace's projects, or zero for a document no build file lists.
+	uint project;
+
+	LspDocument(const char[] uri, const char[] path, int version, within this.allocator)
+	{
+		this.uri = (escaped char[])copyLspText(uri);
+		this.path = (escaped char[])copyLspText(path);
+		this.text = new List<char>();
+		this.version = version;
+		this.project = 0;
+	}
+
+	~LspDocument()
+	{
+		within (this.allocator)
+		{
+			delete this.uri;
+			delete this.path;
+			delete this.text;
+		}
+	}
+
+	internal const char[] view()
+	{
+		if (this.text.getLength() == 0)
+			return default;
+		return { .elements = this.text.getAddressOf(0), .length = this.text.getLength() };
+	}
+}
+
+/// One project the server analyzes: a build file, its latest analysis and the time it is next due.
+internal escaped class LspProject
+{
+	escaped char[] buildPath;
+	CampCliEditorProject* current;
+	bool scheduled;
+	ulong dueMs;
+
+	LspProject(const char[] buildPath, within this.allocator)
+	{
+		this.buildPath = (escaped char[])copyLspText(buildPath);
+	}
+
+	~LspProject()
+	{
+		within (this.allocator)
+		{
+			delete this.buildPath;
+			delete this.current;
+		}
+	}
+}
+
+/// The documents and projects of one session, and the analysis that answers for them.
+/// @remarks A document belongs to the first build file above it, nearest directory first and by name within a
+/// directory, whose sources list it. Every change of a document of a project schedules that project's analysis
+/// [LSP_DEBOUNCE_MS] later, replacing an analysis already scheduled; an open or a save schedules it at once. The
+/// analysis is the command line's (`analyzeCampCliProject`), so its diagnostics are the ones `campc build` reports.
+internal escaped class LspWorkspace
+{
+	CompilerService* service;
+	List<LspDocument*>* documents;
+	List<LspProject*>* projects;
+
+	LspWorkspace(within this.allocator)
+	{
+		this.documents = new List<LspDocument*>();
+		this.projects = new List<LspProject*>();
+		CompilerServiceCreateResult created = CompilerService.begin({ BATCH_LEGACY, 0 });
+		this.service = created.succeeded() ? created.service : null;
+	}
+
+	~LspWorkspace()
+	{
+		within (this.allocator)
+		{
+			for (nuint index = 0; index < this.documents.getLength(); index++)
+				delete this.documents.getItem(index);
+			for (nuint index = 0; index < this.projects.getLength(); index++)
+				delete this.projects.getItem(index);
+			delete this.documents;
+			delete this.projects;
+			delete this.service;
+		}
+	}
+
+	/// Reports whether the compiler service exists; a server without one answers every request with an internal error.
+	internal bool isReady() => this.service != null;
+
+	internal LspDocument* findDocument(const char[] uri)
+	{
+		for (nuint index = 0; index < this.documents.getLength(); index++)
+		{
+			LspDocument* document = this.documents.getItem(index);
+			if (document.uri.compareTo(uri) == 0)
+				return document;
+		}
+		return null;
+	}
+
+	internal LspProject* getProject(uint project) => project == 0 ? null : this.projects.getItem(project - 1);
+
+	/// Opens a document with the text the editor holds and schedules the analysis of its project.
+	/// - uri: The document's URI.
+	/// - text: The text the editor holds, already decoded.
+	internal LspDocument* open(const char[] uri, const char[] text, int version, ulong nowMs)
+	{
+		LspDocument* existing = this.findDocument(uri);
+		if (existing != null)
+			return existing;
+		if (this.documents.getLength() >= LSP_MAX_DOCUMENTS)
+			return null;
+		List<char>* path = new List<char>() finally delete;
+		if (!lspUriToPath(uri, path))
+			return null;
+		// Retained objects belong to the workspace's allocator, whatever context the caller is in.
+		LspDocument* document = within (this.allocator) new LspDocument(uri, path.view(), version);
+		if (document == null)
+			return null;
+		document.text.addRange(text);
+		this.documents.add(document);
+		document.project = this.assignProject(document);
+		this.schedule(document.project, nowMs);
+		return document;
+	}
+
+	/// Applies the `contentChanges` of a `didChange` to a document in order and schedules its project.
+	/// @remarks A change with a `range` replaces that range (UTF-16 positions); one without replaces the whole text.
+	internal bool change(LspDocument* document, JsonView changes, int version, ulong nowMs)
+	{
+		foreach (JsonView entry in changes.elements())
+		{
+			List<char>* replacement = new List<char>() finally delete;
+			readLspString(entry, "text", replacement);
+			JsonView range = default;
+			if (!findLspProperty(entry, "range", out range))
+			{
+				document.text.clear();
+				document.text.addRange(replacement.view());
+				continue;
+			}
+			JsonView startPosition = default;
+			JsonView endPosition = default;
+			int startLine = 0;
+			int startCharacter = 0;
+			int endLine = 0;
+			int endCharacter = 0;
+			if (!findLspProperty(range, "start", out startPosition) || !findLspProperty(range, "end", out endPosition)
+				|| !readLspInt(startPosition, "line", out startLine) || !readLspInt(startPosition, "character", out startCharacter)
+				|| !readLspInt(endPosition, "line", out endLine) || !readLspInt(endPosition, "character", out endCharacter))
+				return false;
+			const char[] source = document.view();
+			SourceLineIndex* index = SourceLineIndex.begin(source) finally delete;
+			if (index == null)
+				return false;
+			uint start = index.offsetAt(source, { (uint)startLine, (uint)startCharacter });
+			uint end = index.offsetAt(source, { (uint)endLine, (uint)endCharacter });
+			if (end < start)
+				end = start;
+			document.text.removeRange(start, end - start);
+			document.text.addRange(replacement.view(), start);
+		}
+		document.version = version;
+		this.schedule(document.project, nowMs + LSP_DEBOUNCE_MS);
+		return true;
+	}
+
+	/// Schedules the analysis of a document's project at once, as a save asks.
+	internal void save(LspDocument* document, ulong nowMs)
+	{
+		this.schedule(document.project, nowMs);
+	}
+
+	/// Closes a document: the disk's text takes over, so its project is analyzed again, and a project with no open document is dropped.
+	internal void close(LspDocument* document, ulong nowMs)
+	{
+		uint project = document.project;
+		for (nuint index = 0; index < this.documents.getLength(); index++)
+			if (this.documents.getItem(index) == document)
+			{
+				this.documents.remove(index);
+				break;
+			}
+		within (this.allocator) delete document;
+		if (project == 0)
+			return;
+		bool used = false;
+		for (nuint index = 0; index < this.documents.getLength(); index++)
+			if (this.documents.getItem(index).project == project)
+				used = true;
+		if (used)
+			this.schedule(project, nowMs);
+		else
+			this.release(project);
+	}
+
+	/// Returns the earliest time a scheduled analysis is due; false when none is.
+	internal bool getNextDue(out ulong dueMs)
+	{
+		dueMs = 0;
+		bool found = false;
+		for (nuint index = 0; index < this.projects.getLength(); index++)
+		{
+			LspProject* project = this.projects.getItem(index);
+			if (project != null && project.scheduled && (!found || project.dueMs < dueMs))
+			{
+				dueMs = project.dueMs;
+				found = true;
+			}
+		}
+		return found;
+	}
+
+	/// Takes the scheduled project that is due at [nowMs], earliest first; zero when none is.
+	internal uint takeDue(ulong nowMs)
+	{
+		uint best = 0;
+		for (nuint index = 0; index < this.projects.getLength(); index++)
+		{
+			LspProject* project = this.projects.getItem(index);
+			if (project != null && project.scheduled && project.dueMs <= nowMs
+				&& (best == 0 || project.dueMs < this.projects.getItem(best - 1).dueMs))
+				best = (uint)index + 1;
+		}
+		if (best != 0)
+			this.projects.getItem(best - 1).scheduled = false;
+		return best;
+	}
+
+	/// Analyzes a project now with the text of the open documents; the previous analysis supplies its unchanged trees.
+	internal void analyze(uint project)
+	{
+		LspProject* owner = this.getProject(project);
+		if (owner == null)
+			return;
+		fixed CampCliEditorDocument[LSP_MAX_DOCUMENTS] overrides = default;
+		uint count = 0;
+		for (nuint index = 0; index < this.documents.getLength(); index++)
+		{
+			LspDocument* document = this.documents.getItem(index);
+			overrides[count++] = { document.path, document.view() };
+		}
+		List<char>* log = new List<char>() finally delete;
+		ProjectAnalysis* previous = owner.current == null ? null : owner.current.takeAnalysis();
+		CampCliEditorProject* analyzed = within (this.allocator) analyzeCampCliProject(this.service, owner.buildPath,
+			overrides[..count], log.CharWriter, previous);
+		within (this.allocator)
+		{
+			delete previous;
+			delete owner.current;
+		}
+		owner.current = analyzed;
+	}
+
+	/// Writes the diagnostics of [document] as the JSON array of an LSP `publishDiagnostics`.
+	internal void writeDiagnostics(JsonWriter* writer, LspDocument* document)
+	{
+		writer.writeArrayStart();
+		LspProject* owner = this.getProject(document.project);
+		ProjectAnalysis* analysis = owner == null || owner.current == null ? null : owner.current.getAnalysis();
+		CompilerDiagnosticSet* diagnostics = analysis == null ? null : analysis.getDiagnostics();
+		DocumentId id = owner == null || owner.current == null ? (DocumentId)0 : owner.current.findDocument(document.path);
+		if (diagnostics != null && (uint)id != 0)
+		{
+			const char[] source = document.view();
+			SourceLineIndex* index = SourceLineIndex.begin(source) finally delete;
+			for (uint number = 0; index != null && number < diagnostics.getDiagnosticCount(); number++)
+			{
+				CompilerDiagnostic diagnostic = default;
+				if (diagnostics.getDiagnostic(number, out diagnostic) && diagnostic.primary.document == id)
+					writeLspDiagnostic(writer, diagnostics, number, diagnostic, source, index);
+			}
+		}
+		writer.writeArrayEnd();
+	}
+
+	void schedule(uint project, ulong dueMs)
+	{
+		LspProject* owner = this.getProject(project);
+		if (owner == null)
+			return;
+		owner.scheduled = true;
+		owner.dueMs = dueMs;
+	}
+
+	// Frees a project nobody has open, keeping its slot so the positions of the others stay valid.
+	void release(uint project)
+	{
+		LspProject* owner = this.getProject(project);
+		if (owner == null)
+			return;
+		within (this.allocator)
+		{
+			delete owner.current;
+		}
+		owner.current = null;
+		owner.scheduled = false;
+	}
+
+	// Finds the project of [document]: the nearest build file above it, by directory and then by name, that lists it.
+	uint assignProject(LspDocument* document)
+	{
+		if (this.service == null)
+			return 0;
+		const char[] directory = Path.directoryNameSpan(document.path);
+		while (directory.length != 0)
+		{
+			fixed string[16] names = default;
+			uint count = 0;
+			string listing = new $"{directory}" finally delete;
+			try
+			{
+				foreach (string name in FileSystem.iterateDirectory(listing))
+				{
+					const char[] nameSpan = name;
+					if (count == names.length || nameSpan.length <= 10 || nameSpan[(nameSpan.length - 10)..].compareTo(".campbuild") != 0)
+						continue;
+					string kept = within (this.allocator) new $"{nameSpan}";
+					if (kept == null)
+						continue;
+					uint insertion = count;
+					while (insertion != 0 && kept.compareTo(names[insertion - 1]) < 0)
+					{
+						names[insertion] = names[insertion - 1];
+						insertion--;
+					}
+					names[insertion] = kept;
+					count++;
+				}
+			}
+			catch (IoError listError)
+			{
+			}
+			uint chosen = 0;
+			for (uint index = 0; index < count && chosen == 0; index++)
+			{
+				List<char>* buildPath = new List<char>() finally delete;
+				buildPath.addRange(directory);
+				buildPath.add('/');
+				buildPath.addRange(names[index]);
+				if (campCliProjectListsFile(this.service, buildPath.view(), document.path))
+					chosen = this.projectOf(buildPath.view());
+			}
+			within (this.allocator)
+				for (uint index = 0; index < count; index++)
+					delete (escaped string)names[index];
+			if (chosen != 0)
+				return chosen;
+			const char[] parent = Path.directoryNameSpan(directory);
+			if (parent.length >= directory.length)
+				break;
+			directory = parent;
+		}
+		return 0;
+	}
+
+	// Returns the 1-based position of the project of [buildPath], adding it when it is new.
+	uint projectOf(const char[] buildPath)
+	{
+		for (nuint index = 0; index < this.projects.getLength(); index++)
+			if (this.projects.getItem(index).buildPath.compareTo(buildPath) == 0)
+				return (uint)index + 1;
+		LspProject* project = within (this.allocator) new LspProject(buildPath);
+		if (project == null)
+			return 0;
+		this.projects.add(project);
+		return (uint)this.projects.getLength();
+	}
+}
+
+// Writes one diagnostic of the set as an LSP `Diagnostic`.
+// The work of a diagnostic is a function of its own: a `continue` before a `finally` in a loop body runs that cleanup
+// uninitialized in the bootstrap, so the loop above only filters.
+void writeLspDiagnostic(
+	JsonWriter* writer,
+	CompilerDiagnosticSet* diagnostics,
+	uint number,
+	CompilerDiagnostic diagnostic,
+	const char[] source,
+	SourceLineIndex* index,
+	within Allocator* allocator)
+{
+	uint required = 0;
+	diagnostics.formatDiagnostic(number, default, out required);
+	char[] message = new char[required] finally delete;
+	if (required != 0 && message.elements == null)
+		return;
+	if (diagnostics.formatDiagnostic(number, message, out required) != OK)
+		return;
+	List<char>* code = new List<char>() finally delete;
+	writeCompilerDiagnosticCodeName(code.CharWriter, diagnostic.code);
+	SourcePosition start = index.positionAt(source, diagnostic.primary.span.start);
+	SourcePosition end = index.positionAt(source, diagnostic.primary.span.start + diagnostic.primary.span.length);
+	writer.writeObjectStart();
+	writer.writeName("range");
+	writeLspRange(writer, start, end);
+	writer.writeName("severity");
+	writer.write(diagnostic.severity == ERROR ? 1 : diagnostic.severity == WARNING ? 2 : 3);
+	writer.writeName("code");
+	writer.write(code.view());
+	writer.writeName("source");
+	writer.write("camp");
+	writer.writeName("message");
+	writer.write(message);
+	writer.writeObjectEnd();
+}
+
+/// Writes an LSP range from two positions.
+internal void writeLspRange(JsonWriter* writer, SourcePosition start, SourcePosition end)
+{
+	writer.writeObjectStart();
+	writer.writeName("start");
+	writer.writeObjectStart();
+	writer.writeName("line");
+	writer.write(start.line);
+	writer.writeName("character");
+	writer.write(start.character);
+	writer.writeObjectEnd();
+	writer.writeName("end");
+	writer.writeObjectStart();
+	writer.writeName("line");
+	writer.write(end.line);
+	writer.writeName("character");
+	writer.write(end.character);
+	writer.writeObjectEnd();
+	writer.writeObjectEnd();
+}
+
+/// Returns a copy of [text] in the active allocation context.
+internal escaped char[] copyLspText(const char[] text, within Allocator* allocator)
+{
+	char[] copy = new char[text.length];
+	for (nuint index = 0; index < text.length; index++)
+		copy[index] = text[index];
+	return (escaped char[])copy;
+}
+
+/// Views the text of a list of characters.
+internal const char[] view(List<char>* this)
+{
+	if (this.getLength() == 0)
+		return default;
+	return { .elements = this.getAddressOf(0), .length = this.getLength() };
+}

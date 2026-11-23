@@ -18,10 +18,24 @@ lowers nothing.
 - The server answers `-32700` for a body that is not JSON, `-32600` for a malformed frame or message, `-32601` for an
   unknown request, `-32002` for a request before `initialize`; an unknown notification is ignored.
 
+- `LspWorkspace` holds the open documents (text as the editor holds it, edited by UTF-16 incremental changes) and the
+  projects they belong to. A document belongs to the nearest build file above it, by directory and then by name, whose
+  sources list it; a document no build file lists gets an empty diagnostic list.
+- The analysis is the command line's (`analyzeCampCliProject` in `camp-cli`, which loads the build model and references
+  from disk and overlays the open documents' text), so the diagnostics are the ones `campc build` reports; a test
+  compares the two. Each project is analyzed 500 ms after its last change (an open or a save at once); the host calls
+  `tick(nowMs)` and asks `getNextDueMs` when to call again.
+
 ## Capabilities
 
-`initialize` advertises only what is built. At this point: none beyond the lifecycle (`initialize`, `initialized`,
-`shutdown`, `exit`).
+`initialize` advertises only what is built. At this point: the lifecycle (`initialize`, `initialized`, `shutdown`,
+`exit`) and text synchronization (`didOpen`, incremental `didChange`, `didSave`, `didClose`) with pushed
+`textDocument/publishDiagnostics`.
+
+## Known gaps
+
+An ad-hoc one-file project (no build file) is not analyzed yet. References are brought up to date on every analysis.
+Open documents of a referenced project do not reschedule the projects that consume it.
 
 ## Tests
 

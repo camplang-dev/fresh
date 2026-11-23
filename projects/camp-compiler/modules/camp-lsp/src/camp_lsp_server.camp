@@ -38,6 +38,7 @@ public escaped class LspServer
 	List<char>* body;
 	List<char>* message;
 	List<char>* output;
+	LspWorkspace* workspace;
 	LspServerState state;
 	int exitCode;
 
@@ -48,6 +49,7 @@ public escaped class LspServer
 		this.body = new List<char>();
 		this.message = new List<char>();
 		this.output = new List<char>();
+		this.workspace = new LspWorkspace();
 		this.state = UNINITIALIZED;
 		this.exitCode = 0;
 	}
@@ -60,6 +62,7 @@ public escaped class LspServer
 			delete this.body;
 			delete this.message;
 			delete this.output;
+			delete this.workspace;
 		}
 	}
 
@@ -86,6 +89,22 @@ public escaped class LspServer
 				this.handleMessage(text, nowMs);
 			}
 		}
+		this.runDue(nowMs);
+	}
+
+	/// Tells the server the time has moved on, so an analysis whose debounce has run out is done and published.
+	/// - nowMs: The current time in milliseconds on the host's clock, never less than an earlier one.
+	public void tick(ulong nowMs)
+	{
+		if (this.state != EXITED)
+			this.runDue(nowMs);
+	}
+
+	/// Returns the time the server next needs a call to [tick]; false when nothing is scheduled.
+	/// - dueMs: Receives that time on the host's clock.
+	public bool getNextDueMs(out ulong dueMs)
+	{
+		return this.workspace.getNextDue(out dueMs);
 	}
 
 	/// Moves everything the server has queued for the client into [destination] and empties the queue.
@@ -136,7 +155,7 @@ public escaped class LspServer
 		JsonView parameters = default;
 		bool hasMethod = findLspProperty(root, "method", out method);
 		bool hasId = findLspProperty(root, "id", out id);
-		bool hasParams = findLspProperty(root, "params", out parameters);
+		bool hasParameters = findLspProperty(root, "params", out parameters);
 		if (hasId && id.getType() != JsonType.NUMBER && id.getType() != JsonType.STRING)
 		{
 			this.replyErrorWithoutId(INVALID_REQUEST, "Invalid Request: id is a number or a string");
@@ -154,10 +173,10 @@ public escaped class LspServer
 			this.replyError(id, hasId, INVALID_REQUEST, "Invalid Request: method is a string");
 			return;
 		}
-		this.dispatch(method.asStringEscaped(), id, hasId, parameters, hasParams, nowMs);
+		this.dispatch(method.asStringEscaped(), id, hasId, parameters, hasParameters, nowMs);
 	}
 
-	void dispatch(const char[] method, JsonView id, bool isRequest, JsonView parameters, bool hasParams, ulong nowMs)
+	void dispatch(const char[] method, JsonView id, bool isRequest, JsonView parameters, bool hasParameters, ulong nowMs)
 	{
 		if (method.compareTo("exit") == 0)
 		{
@@ -188,6 +207,8 @@ public escaped class LspServer
 				this.replyError(id, true, INVALID_REQUEST, "Invalid Request: the server is shutting down");
 			return;
 		}
+		if (!isRequest && hasParameters && this.handleDocumentNotification(method, parameters, nowMs))
+			return;
 		if (method.compareTo("shutdown") == 0 && isRequest)
 		{
 			this.state = SHUTTING_DOWN;
@@ -201,6 +222,116 @@ public escaped class LspServer
 			this.replyError(id, true, METHOD_NOT_FOUND, "Method not found");
 	}
 
+	// Handles the document notifications; false when [method] is not one of them.
+	bool handleDocumentNotification(const char[] method, JsonView parameters, ulong nowMs)
+	{
+		bool opens = method.compareTo("textDocument/didOpen") == 0;
+		bool changes = method.compareTo("textDocument/didChange") == 0;
+		bool closes = method.compareTo("textDocument/didClose") == 0;
+		bool saves = method.compareTo("textDocument/didSave") == 0;
+		if (!opens && !changes && !closes && !saves)
+			return false;
+		JsonView textDocument = default;
+		if (!findLspProperty(parameters, "textDocument", out textDocument))
+			return true;
+		List<char>* uri = new List<char>() finally delete;
+		if (!readLspString(textDocument, "uri", uri))
+			return true;
+		int version = 0;
+		readLspInt(textDocument, "version", out version);
+		if (opens)
+		{
+			List<char>* text = new List<char>() finally delete;
+			readLspString(textDocument, "text", text);
+			LspDocument* document = this.workspace.open(uri.view(), text.view(), version, nowMs);
+			// A document no build file lists has no diagnostics; say so, so the client shows none.
+			if (document != null && document.project == 0)
+				this.publishDiagnostics(document);
+			return true;
+		}
+		LspDocument* document = this.workspace.findDocument(uri.view());
+		if (document == null)
+			return true;
+		if (changes)
+		{
+			JsonView contentChanges = default;
+			if (findLspProperty(parameters, "contentChanges", out contentChanges))
+				this.workspace.change(document, contentChanges, version, nowMs);
+		}
+		else if (saves)
+			this.workspace.save(document, nowMs);
+		else
+		{
+			// The client's view of the closed document is cleared before it is forgotten.
+			List<char>* closedUri = new List<char>() finally delete;
+			closedUri.addRange(uri.view());
+			this.publishCleared(closedUri.view());
+			this.workspace.close(document, nowMs);
+		}
+		return true;
+	}
+
+	// Analyzes every project whose time has come and publishes the diagnostics of its open documents.
+	void runDue(ulong nowMs)
+	{
+		while (true)
+		{
+			uint project = this.workspace.takeDue(nowMs);
+			if (project == 0)
+				return;
+			this.workspace.analyze(project);
+			for (nuint index = 0; index < this.workspace.documents.getLength(); index++)
+			{
+				LspDocument* document = this.workspace.documents.getItem(index);
+				if (document.project == project)
+					this.publishDiagnostics(document);
+			}
+		}
+	}
+
+	void publishDiagnostics(LspDocument* document)
+	{
+		JsonWriter writer = default;
+		initJsonWriter(out writer, this.beginMessage());
+		writer.writeObjectStart();
+		writer.writeName("jsonrpc");
+		writer.write("2.0");
+		writer.writeName("method");
+		writer.write("textDocument/publishDiagnostics");
+		writer.writeName("params");
+		writer.writeObjectStart();
+		writer.writeName("uri");
+		writer.write(document.uri);
+		writer.writeName("version");
+		writer.write(document.version);
+		writer.writeName("diagnostics");
+		this.workspace.writeDiagnostics(&writer, document);
+		writer.writeObjectEnd();
+		writer.writeObjectEnd();
+		this.endMessage();
+	}
+
+	void publishCleared(const char[] uri)
+	{
+		JsonWriter writer = default;
+		initJsonWriter(out writer, this.beginMessage());
+		writer.writeObjectStart();
+		writer.writeName("jsonrpc");
+		writer.write("2.0");
+		writer.writeName("method");
+		writer.write("textDocument/publishDiagnostics");
+		writer.writeName("params");
+		writer.writeObjectStart();
+		writer.writeName("uri");
+		writer.write(uri);
+		writer.writeName("diagnostics");
+		writer.writeArrayStart();
+		writer.writeArrayEnd();
+		writer.writeObjectEnd();
+		writer.writeObjectEnd();
+		this.endMessage();
+	}
+
 	void replyInitialize(JsonView id)
 	{
 		JsonWriter writer = default;
@@ -209,6 +340,18 @@ public escaped class LspServer
 		writer.writeObjectStart();
 		writer.writeName("capabilities");
 		writer.writeObjectStart();
+		writer.writeName("textDocumentSync");
+		writer.writeObjectStart();
+		writer.writeName("openClose");
+		writer.write(true);
+		writer.writeName("change");
+		writer.write(2);
+		writer.writeName("save");
+		writer.writeObjectStart();
+		writer.writeName("includeText");
+		writer.write(false);
+		writer.writeObjectEnd();
+		writer.writeObjectEnd();
 		writer.writeObjectEnd();
 		writer.writeName("serverInfo");
 		writer.writeObjectStart();
@@ -286,17 +429,4 @@ public escaped class LspServer
 		const char[] built = { .elements = this.message.getAddressOf(0), .length = this.message.getLength() };
 		queue.write(built);
 	}
-}
-
-// Finds the property [name] of the JSON object [object]; the names the server reads have no escapes.
-bool findLspProperty(JsonView object, const char[] name, out unscoped JsonView value)
-{
-	value = default;
-	foreach (JsonProperty property in object.properties())
-		if (property.getNameEscaped().compareTo(name) == 0)
-		{
-			value = (unscoped(object))property.getValue();
-			return true;
-		}
-	return false;
 }

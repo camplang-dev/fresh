@@ -1,0 +1,222 @@
+namespace Camp;
+
+/// A document an editor has open: the file's place on disk and the text the editor holds, which wins over the disk.
+public struct CampCliEditorDocument
+{
+	/// The file's path, as the build file's directory reaches it.
+	const char[] path;
+	/// The text the editor holds.
+	const char[] text;
+}
+
+/// Where a document of an analyzed project is on disk.
+public struct CampCliEditorDocumentPath
+{
+	/// The document in the analysis.
+	DocumentId document;
+	/// The file's path, as the build reached it.
+	const char[] path;
+}
+
+/// A project analyzed for an editor, with where each of its documents lives on disk.
+/// @remarks It owns the analysis and the paths. A project whose build file or sources cannot be read has no
+/// analysis; [getDiagnostics] then holds the reason when there is one, and what the build said went to the log.
+public escaped class CampCliEditorProject
+{
+	ProjectAnalysisResult result;
+	fixed escaped string[CAMP_CLI_MAX_BUILD_DOCUMENTS] paths;
+	fixed DocumentId[CAMP_CLI_MAX_BUILD_DOCUMENTS] documents;
+	uint count;
+
+	internal CampCliEditorProject(within this.allocator)
+	{
+	}
+
+	public ~CampCliEditorProject()
+	{
+		within (this.allocator)
+		{
+			for (uint index = 0; index < this.count; index++)
+				delete this.paths[index];
+			delete this.result.diagnostics;
+			delete this.result.analysis;
+		}
+	}
+
+	/// Reports whether an analysis exists. Errors in the sources are not a failure: they are the analysis's diagnostics.
+	public bool succeeded() => this.result.succeeded();
+
+	/// Returns the analysis, or null when none was built; it stays owned by this object.
+	public ProjectAnalysis* getAnalysis() => this.result.analysis;
+
+	/// Hands the analysis to the caller, as the `previous` of the next one, leaving this object empty of it.
+	public escaped ProjectAnalysis* takeAnalysis()
+	{
+		ProjectAnalysis* taken = this.result.analysis;
+		this.result.analysis = null;
+		return taken;
+	}
+
+	/// Returns the diagnostics of a project that built no analysis, or null.
+	public CompilerDiagnosticSet* getDiagnostics() => this.result.diagnostics;
+
+	/// Returns the number of documents of the project that have a path.
+	public uint getDocumentCount() => this.count;
+
+	/// Returns the [index]th document and the path of its file.
+	public CampCliEditorDocumentPath getDocument(uint index)
+	{
+		if (index >= this.count)
+			return default;
+		return { this.documents[index], this.paths[index] };
+	}
+
+	/// Finds the document of the file at [path], or the zero document.
+	public DocumentId findDocument(const char[] path)
+	{
+		for (uint index = 0; index < this.count; index++)
+			if (campCliTextEquals(this.paths[index], path))
+				return this.documents[index];
+		return (DocumentId)0;
+	}
+
+	internal bool addDocument(DocumentId document, const char[] path)
+	{
+		if (this.count == this.paths.length)
+			return false;
+		string copied = within (this.allocator) copyCampCliText(path);
+		if (copied == null)
+			return false;
+		this.paths[this.count] = copied;
+		this.documents[this.count] = document;
+		this.count++;
+		return true;
+	}
+
+	internal void setResult(ProjectAnalysisResult result)
+	{
+		this.result = (escaped)result;
+	}
+}
+
+/// Analyzes the project of [buildPath] as an editor needs it: the build file and sources are read from disk, a source
+/// that is in [documents] takes its text from there, and the projects it references are brought up to date as `campc run`
+/// brings them.
+/// @remarks The analysis binds exactly as `campc build` does, so its diagnostics are the ones a build reports.
+/// Everything the build says besides diagnostics (a reference that could not be built, a missing standard library) goes
+/// to [log]. A build file that cannot be loaded gives no analysis and the diagnostics of the load.
+/// - service: The compiler service that owns the analysis.
+/// - buildPath: The root `.campbuild`, as an absolute path.
+/// - documents: The open documents, which override the disk.
+/// - log: Receives the messages of the build.
+/// - previous: The analysis of the same project before an edit, or null; it is consumed, as for `analyzeProject`.
+/// - cancellation: An optional token that stops the request.
+public escaped CampCliEditorProject* analyzeCampCliProject(
+	CompilerService* service,
+	const char[] buildPath,
+	const CampCliEditorDocument[] documents,
+	CharWriter log,
+	ProjectAnalysis* previous = null,
+	CancellationToken* cancellation = null,
+	within allocator)
+{
+	CampCliEditorProject* project = new CampCliEditorProject();
+	if (project == null)
+		return null;
+	CampCliOptions options = default;
+	options.command = CampCliCommand.BUILD;
+	options.input = buildPath;
+	options.quietReferences = true;
+	CampCliWriters writers = { log, log };
+	WorkspaceCreateResult created = service.createWorkspace();
+	if (!created.succeeded())
+	{
+		project.setResult({ created.status, null, null });
+		return project;
+	}
+	Workspace* workspace = created.workspace finally delete;
+	CampCliBuildUniverse* universe = null;
+	BuildModelLoadResult loaded = loadCampCliBuildModel(workspace, buildPath, out universe,
+		service.getTargetCatalog(), &options);
+	if (!loaded.succeeded())
+	{
+		project.setResult({ loaded.status, null, (escaped)loaded.diagnostics });
+		delete loaded.graph;
+		delete universe;
+		return project;
+	}
+	delete loaded.diagnostics;
+	finally { delete loaded.graph; delete universe; }
+	CampCliCompilationInputs* inputs = new CampCliCompilationInputs() finally delete;
+	if (inputs == null || !inputs.load(universe, documents))
+	{
+		writeCampCliFailure(log, "project input", FAILED);
+		project.setResult({ FAILED, null, null });
+		return project;
+	}
+	CampCliBuildSession* session = new CampCliBuildSession() finally delete;
+	CampCliReferences* references = new CampCliReferences() finally delete;
+	if (session == null || references == null || !session.add(universe.getRootBuildPath()))
+	{
+		project.setResult({ RESOURCE_LIMIT, null, null });
+		return project;
+	}
+	options.session = session;
+	if (!campCliReadWirReferences(&options, writers, loaded.graph, universe, references)
+		|| !campCliReadStandardLibraryReference(writers, loaded.graph, universe, references))
+	{
+		project.setResult({ FAILED, null, null });
+		return project;
+	}
+	CampCliResult prepared = campCliBuildReferences(service, workspace, &options, writers, loaded.graph, universe,
+		session, references, cancellation);
+	if (prepared.exitCode != 0)
+	{
+		project.setResult({ prepared.status, null, null });
+		return project;
+	}
+	for (uint raw = 1; raw <= CAMP_CLI_MAX_BUILD_DOCUMENTS; raw++)
+	{
+		string logical = loaded.graph.getDocumentPath((DocumentId)raw);
+		if (logical == null)
+			continue;
+		string physical = universe.findPhysicalPath(logical);
+		if (physical != null)
+			project.addDocument((DocumentId)raw, physical);
+	}
+	CompilationOptions compilation = {
+		loaded.graph,
+		inputs.inputs[..inputs.count],
+		universe.getRootBuildPath(),
+	};
+	compilation.compiledModules = references.list();
+	project.setResult(service.analyzeCompilation(compilation, cancellation, previous));
+	return project;
+}
+
+/// Reports whether the project of [buildPath] has the file at [path] among its documents.
+/// @remarks The build file and its source patterns are read, but nothing is parsed or bound, so it is cheap enough to
+/// ask of each build file above a document that was just opened.
+/// - service: The compiler service that supplies the target facts the build file's conditions see.
+/// - buildPath: A `.campbuild`, as an absolute path.
+/// - path: A file's path, as the build file's directory reaches it.
+public bool campCliProjectListsFile(CompilerService* service, const char[] buildPath, const char[] path, within allocator)
+{
+	CampCliOptions options = default;
+	options.command = CampCliCommand.BUILD;
+	options.input = buildPath;
+	WorkspaceCreateResult created = service.createWorkspace();
+	if (!created.succeeded())
+		return false;
+	Workspace* workspace = created.workspace finally delete;
+	CampCliBuildUniverse* universe = null;
+	BuildModelLoadResult loaded = loadCampCliBuildModel(workspace, buildPath, out universe,
+		service.getTargetCatalog(), &options);
+	finally { delete loaded.diagnostics; delete loaded.graph; delete universe; }
+	if (!loaded.succeeded())
+		return false;
+	for (uint index = 0; index < universe.getDocumentCount(); index++)
+		if (campCliTextEquals(universe.getPhysicalPath(index), path))
+			return true;
+	return false;
+}

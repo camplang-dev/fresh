@@ -26,7 +26,7 @@ camp-scenarios/
 lower-case command is an error in the scenario. `STDLIB DIR` builds the in-tree standard library into `DIR/lib/std/std.wir`, the
 image an installation holds, and points `CAMP_HOME` at it, for the scenarios that run on the real library; every other scenario
 builds with `--nostdlib` or its own fixture library.
-`LSP FILE` feeds a request file to a fresh language server in process and records both directions: one message per line, `{...}` for a framed JSON message and `RAW TEXT` (with `\r`, `\n` and `\\` escapes) for bytes that are not a well-formed frame, then `-> ` for each message sent and `<- ` for each one the server answered (`editor/02-protocol`, `journals/LSP_DESIGN.md`).
+`LSP FILE` feeds a request file to a fresh language server in process and records both directions: one message per line, `{...}` for a framed JSON message and `RAW TEXT` (with `\r`, `\n` and `\\` escapes) for bytes that are not a well-formed frame, then `-> ` for each message sent and `<- ` for each one the server answered A `CLOCK +N` line advances the fake clock by N milliseconds and ticks the server, so debounced analyses run; `${ROOT}` in a request line is the scenario's directory, and the transcript shows it the same way (`editor/02-protocol`, `journals/LSP_DESIGN.md`).
 
 The scenario folder is copied to `tmp/camp-scenarios/NAME` below this module and becomes the current directory. The
 transcript holds each step, the exit code and the output, with paths relative to that folder; hashes of twelve or more

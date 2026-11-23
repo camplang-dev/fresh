@@ -6,6 +6,12 @@ library and runs command lines in process. It is a thin Camp client of
 the exported `camp-service` API: it creates a finite `BATCH_LEGACY` service,
 opens a workspace, and projects syntax, compilation, and diagnostic queries.
 
+## Editor analysis
+
+`analyzeCampCliProject` (`src/camp_cli_editor.camp`) is the analysis `campc build` runs, with the text of open editor
+documents in place of the files on disk, and it returns a `CampCliEditorProject` that holds the `ProjectAnalysis`. The
+language server (`camp-lsp`) is its consumer; `campCliProjectListsFile` says whether a build file lists a source file.
+
 ## Build and run
 
 ```sh

@@ -154,7 +154,12 @@ packages (B10P.5). Reuse of a bound body (ticket 01de, after B9). The hands-on e
 1. Modules `camp-lsp` and `camp-lsp-main`; framing and JSON-RPC envelope; `initialize`, `initialized`, `shutdown`, `exit`; the
    error replies of section 4; the `LSP` scenario step and `editor/02-protocol` with those transcripts; build scripts and README.
 2. Documents: open, change (incremental, UTF-16), close; project discovery; `ProjectAnalysis` per project; the debounced
-   diagnostics with the fake clock; staleness and cancellation; the agreement test.
+   diagnostics with the fake clock; the agreement test. Built as written, with these changes: the disk loading is
+   `camp-cli`'s (`analyzeCampCliProject`, over a new `CompilerService.analyzeCompilation`), because the service takes
+   closed document sets and reads no files; the analysis uses no target facts, as `campc build` does, so the
+   diagnostics agree with the command line. Not built yet: an ad-hoc one-file project (no build file), rescheduling
+   the consumers of a referenced project when its documents change, diagnostics of build files. Staleness and
+   cancellation move to slice 3, the first slice with requests.
 3. Navigation: hover, definition (and the virtual document request), references, document symbols, workspace symbols.
 4. Signature help and completion.
 5. CodeLens, runner diagnostics, imported test results (D9).
