@@ -150,6 +150,19 @@ Each query is tested against: a clean snapshot, an edited snapshot, incomplete s
 member access, an unclosed block), a configuration that excludes the declaration, a `.wir` reference and a
 cancelled token. Per owner rule on language features, these are service tests in `camp-service`, not goldens.
 
+## 7a. Built so far, and limits found while building
+
+- Slice 1 (`d149c93b`): `SourceLineIndex`, `syntaxNodeAt`.
+- Slice 2 (`df424a10`): `CompilationOptions.analysisOnly`, `CompilerService.analyzeProject`, `ProjectAnalysis`. A project whose
+  declarations do not bind (an unknown type in a signature, a duplicate declaration) yields no analysis, only diagnostics;
+  an editor wants the surviving state. Slice 2b: keep the compilation past declaration failures once the body binder is
+  shown to cope with a partly bound signature set.
+- Slice 3a: `symbolAt` and `definitionAt` for declared symbols (types, functions, members, fields), by bound expression
+  and by declaration name. Locals and parameters are not found: the bound expression descriptor names a `SymbolId` only
+  for declarations in the index, and a local is an internal record of `camp-semantics` (`SemanticLocalRecord`). Slice 3b
+  exposes locals and parameters from `camp-semantics` (name, declaration span, type) and gives `QuerySymbol` a
+  `local` kind. `QuerySymbol.kind` is a service-owned enum, because `SymbolKind` is not exported across modules.
+
 ## 8. Not in B9.8
 
 Rename, formatting and semantic tokens (B10F); the debug and cover CodeLens and coverage decorations (B10D);
