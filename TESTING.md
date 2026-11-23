@@ -350,6 +350,11 @@ are normalized.
   stage names them.
 - Never sweep Windows or WSL unless asked.
 
+**Builds.** `tools/build-debug.sh` is the everyday build and needs no test
+run; `tools/build-release.sh` promotes a committed tree to `bin/` and `lib/`
+(`tools/README.md`, "Builds"). Test runs use the bootstrap and never the
+installed compiler.
+
 **Without the script.** From the beta root, with `CAMP_BOOTSTRAP_TOOL` set to
 the Release `dev/bin/campc`:
 

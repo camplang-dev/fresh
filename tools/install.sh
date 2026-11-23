@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Installs beta from a fresh clone: builds the Release `campc` into bin/campc and installs the standard library
-# into lib/std, both below the repository root. Afterwards `bin/campc` needs no environment variable: it finds
-# `lib/std` beside its own `bin` directory.
+# Installs beta from a fresh clone: finds and checks the bootstrap compiler, then runs build-release.sh, which builds the
+# Release `campc` into bin/campc and the standard library image into lib/std/std.wir, both below the repository root.
+# Afterwards `bin/campc` needs no environment variable: it finds `lib/std/std.wir` beside its own `bin` directory.
 #
 # usage: tools/install.sh [BOOTSTRAP_CAMPC]
 #
@@ -13,7 +13,6 @@
 set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-compiler_bin="$repo_root/projects/camp-compiler/bin"
 
 # The minimum version, read from the one place that records it.
 minimum="$(tr '\n' ' ' < "$repo_root/tools/README.md" | sed -n 's/.*The minimum version is *`\([^`]*\)`.*/\1/p')"
@@ -74,51 +73,7 @@ else
 fi
 echo "install: bootstrap $bootstrap ($found)"
 
-# --- build the Release campc --------------------------------------------------------------------------------
-(cd "$repo_root/projects/camp-compiler/modules/camp-cli" && "$bootstrap" build camp-cli.campbuild --profile RELEASE)
-(cd "$repo_root/projects/camp-compiler/modules/campc" && "$bootstrap" build campc.campbuild --profile RELEASE)
-artifact=''
-while IFS= read -r -d '' candidate; do
-	if [ -z "$artifact" ] || [ "$candidate" -nt "$artifact" ]; then artifact="$candidate"; fi
-done < <(find "$compiler_bin" -mindepth 2 -maxdepth 2 -type f \( -path '*_RELEASE/campc' -o -path '*_RELEASE/campc.exe' \) -print0)
-if [ -z "$artifact" ]; then
-	echo "install: the Release build did not produce a campc under $compiler_bin" >&2
-	exit 1
-fi
-case "$artifact" in *.exe) name='campc.exe' ;; *) name='campc' ;; esac
-mkdir -p "$repo_root/bin"
-rm -f "$repo_root/bin/$name"
-cp "$artifact" "$repo_root/bin/$name"
-# The installed compiler's identity for the build fingerprint is the commit it was built from, stamped beside it.
-"$repo_root/tools/stamp-compiler.sh" "$artifact"
-cp "$(dirname "$artifact")/campc.stamp" "$repo_root/bin/campc.stamp"
-echo "install: $repo_root/bin/$name"
-
-# --- install the standard library ---------------------------------------------------------------------------
-# Sources, with the build files that name them, and the library built to one portable `std.wir`. The library is
-# installed beside bin, where campc looks for it. The `.wir` names no target: the same file installs on every host.
-library="$repo_root/projects/std-lib"
-staging="$repo_root/lib/std.installing"
-rm -rf "$staging"
-mkdir -p "$staging"
-cp "$library/std-lib.campbuild" "$library/std-beta.campbuild" "$library/std-sync.stamp" "$staging/"
-cp -R "$library/src" "$library/tests" "$staging/"
-if ! (cd "$staging" && env -u CAMP_HOME "$repo_root/bin/$name" build std-lib.campbuild -o std.wir); then
-	echo "install: the installed campc could not build the standard library to std.wir" >&2
-	rm -rf "$staging"
-	exit 1
-fi
-rm -rf "$repo_root/lib/std"
-mv "$staging" "$repo_root/lib/std"
-echo "install: $repo_root/lib/std"
-
-# --- check the result with no environment variable ----------------------------------------------------------
-smoke="$(mktemp -d "${TMPDIR:-/tmp}/beta-install.XXXXXX")"
-trap 'rm -rf "$smoke"' EXIT
-printf -- '--artifact exec\n--name hello\nhello.camp\n' > "$smoke/hello.campbuild"
-printf 'export int main()\n{\n\tConsole.writeLine("HELLO WORLD");\n\treturn 0;\n}\n' > "$smoke/hello.camp"
-if ! env -u CAMP_HOME "$repo_root/bin/$name" run "$smoke/hello.campbuild" 2>&1 | grep -q 'HELLO WORLD'; then
-	echo "install: the installed campc did not run Hello World; run it by hand to see why: bin/$name run <project>.campbuild" >&2
-	exit 1
-fi
-echo "install: Hello World ran with no environment variables"
+# --- build and install ---------------------------------------------------------------------------------------
+# build-release.sh builds the Release campc and the standard library image, checks them, and installs bin/campc,
+# bin/campc.stamp and lib/std/std.wir. It refuses a tree with uncommitted changes under projects/ or tools/.
+CAMP_BOOTSTRAP_TOOL="$bootstrap" exec "$repo_root/tools/build-release.sh"

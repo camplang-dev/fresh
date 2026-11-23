@@ -3,7 +3,7 @@
 # result with the golden's expected file: the program's log lines (stderr) and `ERRORLEVEL <exit>`.
 #
 # Environment:
-#   CAMPC       the executable to run (default: the Release build under projects/camp-compiler/bin/)
+#   CAMPC       the executable to run (default: the installed release compiler, bin/campc)
 #   PER_GROUP   goldens to run per group folder: a number (default 1) or `all`
 #   GROUPS_ONLY space-separated group prefixes (for example "01 05"); default every group
 #
@@ -11,36 +11,28 @@
 set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+# The installed release compiler finds lib/std/std.wir beside its bin directory; a compiler chosen with CAMPC finds its
+# library the way it is set up to (CAMP_HOME, or a campc.ini beside a Debug compiler).
 campc="${CAMPC:-}"
 if [ -z "$campc" ]; then
-	for candidate in "$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc "$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc.exe; do
+	for candidate in "$repo_root/bin/campc" "$repo_root/bin/campc.exe"; do
 		[ -x "$candidate" ] && campc="$candidate" && break
 	done
 fi
 goldens="$repo_root/projects/camp-compiler/modules/camp-testsuite/goldens"
 
-# The implicit `std` reference loads `lib/std/std.wir` below `CAMP_HOME`; unless the caller chose a root, use a scratch root
-# whose image this checkout's library is built into by the compiler under test, again when that compiler is newer.
-if [ -z "${CAMP_HOME:-}" ]; then
-	export CAMP_HOME="$repo_root/tmp/cli-parity-home"
-	mkdir -p "$CAMP_HOME/lib/std"
-	if [ -x "$campc" ] && { [ ! -f "$CAMP_HOME/lib/std/std.wir" ] || [ "$campc" -nt "$CAMP_HOME/lib/std/std.wir" ]; }; then
-		(cd "$repo_root/projects/std-lib" && "$campc" build std-lib.campbuild -o "$CAMP_HOME/lib/std/std.wir") >&2 \
-			|| { echo "cannot build the standard library image with $campc" >&2; exit 2; }
-	fi
-fi
-
-# The default binary is the installed Release build, which `tools/build.sh` does not refresh (it installs
-# the default profile). Refuse to report parity for a binary older than the source it should reflect.
+# The default binary is the installed release compiler, which only `tools/build-release.sh` refreshes. Refuse to report
+# parity for a binary older than the source it should reflect.
 if [ -z "${CAMPC:-}" ] && [ -n "$campc" ] && [ -x "$campc" ]; then
 	while IFS= read -r newer; do
 		if [ -n "$(git -C "$repo_root" ls-files -- "$newer" 2>/dev/null)" ]; then
 			echo "stale campc: $campc is older than the tracked source ${newer#"$repo_root"/}." >&2
-			echo "Rebuild the Release profile (camp-cli and the modules it needs, with the bootstrap's --profile RELEASE) or set CAMPC." >&2
+			echo "Run tools/build-release.sh (a promotion of a committed tree) or set CAMPC." >&2
 			exit 2
 		fi
 	done < <(find "$repo_root/projects/camp-compiler/modules" -name '*.camp' -newer "$campc" 2>/dev/null)
 fi
+
 per_group="${PER_GROUP:-1}"
 groups_only="${GROUPS_ONLY:-}"
 

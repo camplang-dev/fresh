@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Promotes the working tree to the installed release: builds the Release `campc` with the bootstrap compiler, builds the
+# standard library image with it, checks that nothing is newly broken, and only then replaces bin/campc,
+# bin/campc.stamp and lib/std/std.wir below the repository root. Afterwards `bin/campc` needs no environment variable: it
+# finds `lib/std/std.wir` beside its own `bin` directory.
+#
+#   tools/build-release.sh
+#
+# It refuses a tree with uncommitted changes under projects/ or tools/, so a release stamp never says `+dirty`. Every
+# release has a new compiler, so everything rebuilds; there is no cache. The checks are the standard library image, Hello
+# World and a `List<int>` program built and run by the staged compiler with no CAMP_HOME, and the build and tests of
+# ext-json, ext-argparser and ext-ansiterm with it (nothing of them is copied). The bootstrap compiler is the first of:
+# CAMP_BOOTSTRAP_TOOL, the first line of local/bootstrap-tool, campc on the path.
+set -euo pipefail
+repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+
+if git -C "$repo_root" rev-parse --git-dir > /dev/null 2>&1; then
+	dirty="$(git -C "$repo_root" status --porcelain -- projects tools)"
+	if [ -n "$dirty" ]; then
+		echo "build-release: the tree has uncommitted changes under projects/ or tools/; commit or stash them first, so the release stamp names a commit:" >&2
+		printf '%s\n' "$dirty" | head -20 >&2
+		exit 1
+	fi
+else
+	echo "build-release: note: $repo_root is not a git checkout, so the release stamp records no commit" >&2
+fi
+
+tool="${CAMP_BOOTSTRAP_TOOL:-}"
+[ -n "$tool" ] || { [ -f "$repo_root/local/bootstrap-tool" ] && tool="$(head -n 1 "$repo_root/local/bootstrap-tool")"; }
+[ -n "$tool" ] || tool="$(command -v campc 2> /dev/null || true)"
+[ -x "$tool" ] && [ ! -d "$tool" ] || { echo "build-release: no bootstrap compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool)" >&2; exit 2; }
+
+modules="$repo_root/projects/camp-compiler/modules"
+compiler_bin="$repo_root/projects/camp-compiler/bin"
+
+# --- build the Release campc ------------------------------------------------------------------------------------
+echo "build-release: Release campc"
+(cd "$modules/camp-cli" && "$tool" build camp-cli.campbuild --profile RELEASE)
+(cd "$modules/campc" && "$tool" build campc.campbuild --profile RELEASE)
+artifact=''
+while IFS= read -r -d '' candidate; do
+	if [ -z "$artifact" ] || [ "$candidate" -nt "$artifact" ]; then artifact="$candidate"; fi
+done < <(find "$compiler_bin" -mindepth 2 -maxdepth 2 -type f \( -path '*_RELEASE/campc' -o -path '*_RELEASE/campc.exe' \) -print0)
+[ -n "$artifact" ] || { echo "build-release: the Release build did not produce a campc under $compiler_bin" >&2; exit 1; }
+case "$artifact" in *.exe) name='campc.exe' ;; *) name='campc' ;; esac
+"$repo_root/tools/stamp-compiler.sh" "$artifact"
+
+# --- stage it as an installation --------------------------------------------------------------------------------
+staging="$repo_root/tmp/build-release/staging"
+rm -rf "$staging"
+mkdir -p "$staging/bin" "$staging/lib/std"
+cp "$artifact" "$staging/bin/$name"
+cp "$(dirname "$artifact")/campc.stamp" "$staging/bin/campc.stamp"
+echo "build-release: standard library image"
+(cd "$repo_root/projects/std-lib" && env -u CAMP_HOME "$staging/bin/$name" build std-lib.campbuild -o "$staging/lib/std/std.wir")
+
+# --- check that nothing is newly broken -------------------------------------------------------------------------
+check="$repo_root/tmp/build-release/check"
+rm -rf "$check"
+mkdir -p "$check"
+printf -- '--artifact exec\n--name hello\nhello.camp\n' > "$check/hello.campbuild"
+printf 'export int main()\n{\n\tConsole.writeLine("HELLO WORLD");\n\treturn 0;\n}\n' > "$check/hello.camp"
+printf -- '--artifact exec\n--name listint\nlistint.camp\n' > "$check/listint.campbuild"
+printf 'export int main()\n{\n\tList<int>* values = new List<int>() finally delete;\n\tvalues.add(40);\n\tvalues.add(2);\n\treturn values.getItem(0) + values.getItem(1);\n}\n' > "$check/listint.camp"
+if ! env -u CAMP_HOME "$staging/bin/$name" run "$check/hello.campbuild" 2>&1 | grep -q 'HELLO WORLD'; then
+	echo "build-release: the staged campc did not run Hello World; nothing was installed" >&2
+	exit 1
+fi
+set +e
+env -u CAMP_HOME "$staging/bin/$name" run "$check/listint.campbuild" > "$check/listint.out" 2>&1
+status=$?
+set -e
+if [ "$status" -ne 42 ]; then
+	echo "build-release: the staged campc ran a List<int> program with exit status $status, not 42; nothing was installed" >&2
+	cat "$check/listint.out" >&2
+	exit 1
+fi
+for project in ext-json ext-argparser ext-ansiterm; do
+	echo "build-release: $project"
+	(cd "$repo_root/projects/$project" && env -u CAMP_HOME "$staging/bin/$name" build "$project.campbuild" && env -u CAMP_HOME "$staging/bin/$name" test "$project.campbuild") \
+		|| { echo "build-release: $project failed with the staged campc; nothing was installed" >&2; exit 1; }
+done
+
+# --- replace the installation ------------------------------------------------------------------------------------
+mkdir -p "$repo_root/bin" "$repo_root/lib"
+cp "$staging/bin/$name" "$repo_root/bin/$name.installing"
+mv -f "$repo_root/bin/$name.installing" "$repo_root/bin/$name"
+cp "$staging/bin/campc.stamp" "$repo_root/bin/campc.stamp"
+rm -rf "$repo_root/lib/std.previous"
+[ ! -e "$repo_root/lib/std" ] || mv "$repo_root/lib/std" "$repo_root/lib/std.previous"
+mv "$staging/lib/std" "$repo_root/lib/std"
+rm -rf "$repo_root/lib/std.previous" "$staging"
+
+# --- the installed result, with no environment variable ----------------------------------------------------------
+env -u CAMP_HOME "$repo_root/bin/$name" run "$check/hello.campbuild" 2>&1 | grep -q 'HELLO WORLD' \
+	|| { echo "build-release: the installed campc did not run Hello World; run it by hand: bin/$name run <project>.campbuild" >&2; exit 1; }
+echo "build-release: installed $repo_root/bin/$name ($(cat "$repo_root/bin/campc.stamp"))"
+echo "build-release: $repo_root/lib/std/std.wir"
+echo "build-release: Hello World ran with no environment variables"

@@ -41,9 +41,10 @@ or `campc` on the path; on Windows use `tools\install.ps1 -Bootstrap PATH`):
 tools/install.sh /path/to/bootstrap/campc
 ```
 
-It builds `bin/campc` and installs the standard library into `lib/std` (sources and a portable `std.wir`; about four
-minutes the first time), then runs
-Hello World as a check. `bin/campc` needs no environment variable: it finds `lib/std` beside its `bin` directory.
+It runs `tools/build-release.sh`: it builds `bin/campc` and the standard library image `lib/std/std.wir` (the only file of
+`lib/std`; about four minutes the first time), checks them with Hello World and a `List<int>` program, and builds and
+tests the Ext projects with the new compiler. `bin/campc` needs no environment variable: it finds `lib/std/std.wir`
+beside its `bin` directory.
 
 Write and run a first program (`tmp/` is ignored by Git):
 
@@ -66,11 +67,12 @@ minimum version recorded in `tools/README.md`, then run these commands from
 this directory:
 
 ```sh
-./tools/build.sh --platform macos
+./tools/build-debug.sh
 ./tools/validate.sh
 ./tools/clean.sh
 ```
 
-Use `windows` or `linux` for the corresponding platform lane. See
+`build-debug.sh` is the everyday build; `build-release.sh` promotes a committed tree to `bin/` and `lib/` (see
+`tools/README.md`). See
 `tools/README.md` for the current orchestration and validation boundaries and
 `TESTING.md` for how to run, write and keep tests.

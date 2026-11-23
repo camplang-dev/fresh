@@ -7,13 +7,11 @@ avoid machine-specific configuration, and produce stable diagnostics suitable
 for automation.
 
 `install.sh`/`install.ps1` install beta from a fresh clone (see "Install"
-below). `build.sh`/`build.ps1` and `validate.sh`/`validate.ps1` provide the
-repository entry points; `TESTING.md` says how to run tests. The bootstrap
+below). `build-debug.sh`/`build-debug.ps1`, `build-release.sh`/`build-release.ps1` and
+`validate.sh`/`validate.ps1` provide the repository entry points (see "Builds" below); `TESTING.md` says how to run tests. The bootstrap
 wrappers require `CAMP_BOOTSTRAP_TOOL`; they never discover or modify alpha
 implicitly. `run-tests` and `bootstrap-golden` take the bootstrap from, in order, `CAMP_BOOTSTRAP_TOOL`, the first line
-of the ignored file `local/bootstrap-tool`, and `campc` on the path. `build.sh` and `build.ps1` build the default profile of every module
-and then the Release profile of `camp-cli`, so the Release `campc` that
-`install` and `run-cli-parity.sh` use is never older than the source. `validate-public-docs.sh` fails when a public or exported compiler declaration lacks a `///` comment
+of the ignored file `local/bootstrap-tool`, and `campc` on the path. `validate-public-docs.sh` fails when a public or exported compiler declaration lacks a `///` comment
 (destructors and one-line field accessors are exempt). Structure, source, style, seeded-world, and plan validators remain
 individually callable so failures can be isolated without running a build.
 
@@ -99,27 +97,48 @@ stamp verification, which needs no bootstrap.
 
 ## Compiler stamp
 
-`build.sh`, `install.sh` and their PowerShell twins write `campc.stamp` beside each compiler they produce, through
+`build-debug.sh`, `build-release.sh` and their PowerShell twins write `campc.stamp` beside each compiler they produce, through
 `stamp-compiler.sh` (`stamp-compiler.ps1`): the commit the compiler was built from, `+dirty` when `projects/camp-compiler`
 or `projects/wstn-waystone` had uncommitted changes, and the compiler file's size. `campc` reads it as its identity in a
 build fingerprint (module loading contract, section 9). A compiler with no stamp, a `+dirty` stamp or a stamp of another
 size is of unknown identity, and a build with it never reuses a project `.wir`; it rebuilds and says why. Set
 `CAMP_COMPILER_IDENTITY` to a fixed text to run one compiler as a known one (`compare-outputs.sh` does).
 
+## Builds
+
+Debug output stays under `projects/*/bin`; `bin/` and `lib/std/std.wir` below the repository root hold the release
+artifacts only (`campc`, `campc.stamp`, `std.wir`), and `lib/std` holds nothing else.
+
+- `build-debug.sh [MODULE...]` builds the Debug profile of the named modules, or all of them, in dependency order
+  (`--plan` prints the order, which ends with `std-lib`). It copies the Debug compiler to
+  `projects/camp-compiler/bin/campc` and stamps it, builds `projects/std-lib/bin/std.wir` with that compiler, and writes a
+  `campc.ini` beside each Debug compiler (`[std]` / `wir = ../../std-lib/bin/std.wir`, relative to the file), so a Debug
+  `campc` finds its library with no `CAMP_HOME`. It writes nothing outside `projects/*/bin`. Test builds stay with
+  `run-tests.sh`.
+- `build-release.sh` builds the Release `campc` and `std.wir` with it, then runs the staged compiler on Hello World and a
+  `List<int>` program with no `CAMP_HOME` and builds and tests `ext-json`, `ext-argparser` and `ext-ansiterm` with it (a
+  check that nothing is newly broken; they are not copied). Only when all of that passes does it replace `bin/campc`,
+  `bin/campc.stamp` and `lib/std/std.wir`. It refuses a tree with uncommitted changes under `projects/` or `tools/`, so a
+  release stamp never says `+dirty`, and needs no cache: every release has a new compiler, so everything rebuilds.
+- `campc.ini` is an ini file: `[section]` headers, `key = value` lines and `;` or `#` comment lines; blank lines are
+  ignored. `campc` reads it beside the running executable, after `CAMP_HOME` and before the layout lookup. The only setting
+  is `wir` in `[std]`; any other section or key is an error that names the file and the line. It is never written beside a
+  release compiler, which finds `lib/std/std.wir` from its layout.
+
 ## Install
 
 `install.sh [BOOTSTRAP_CAMPC]` (`install.ps1 [-Bootstrap PATH]` on Windows) turns a fresh clone and a bootstrap Release
-`campc` into a working beta, with no environment variable set by the user:
+`campc` into a working beta, with no environment variable set by the user. It finds and checks the bootstrap, then runs
+`build-release.sh`:
 
 - It finds the bootstrap from, in order, the argument, `CAMP_BOOTSTRAP_TOOL` and `campc` on the path, and checks its
   `--version` against the minimum version below. A missing, unusable or too-old bootstrap gets a message that names the
   three places searched and the minimum.
 - It builds the Release `campc` with that bootstrap and installs it as `bin/campc` (`bin/campc.exe` on Windows).
-- It installs the standard library into `lib/std`: the sources and the build files that name them, and `std.wir`, the
-  library built by the installed `campc` to one portable image (no target, so the file is the same on every host).
-  A library that does not build stops the install. Until B9.5 a build still compiles the sources; `std.wir` is what
-  `-r` and the implicit `std` reference load from then on. `campc` finds `lib/std` beside its own `bin` directory,
-  so `CAMP_HOME` is not needed.
+- It installs the standard library as `lib/std/std.wir`, the library built by the new `campc` to one portable image (no
+  target, so the file is the same on every host), and nothing else: no sources. A library that does not build stops the
+  install. `campc` loads that image as a compiled reference and finds `lib/std` beside its own `bin` directory, so
+  `CAMP_HOME` is not needed.
 - It runs Hello World with `bin/campc` and no `CAMP_HOME` as a last check.
 
 `bin/` and `lib/` are generated and ignored. A cold install on macOS takes about four minutes.
@@ -154,7 +173,7 @@ entry points where the boundary is platform-sensitive:
 - `run-structure-fixtures.sh` checks malformed repository graphs that cannot be
   represented inside a module test. Revisit when repository validation is
   implemented by the self-hosted toolchain.
-- `tests/style-fixtures/run-style-fixtures.sh` checks the repository style
+- `tools/style-fixtures/run-style-fixtures.sh` checks the repository style
   validator against intentionally invalid source trees. Revisit with the style
   validator's eventual portable replacement.
 - Waystone's WIRS documentation tests execute published files through the real
@@ -166,14 +185,12 @@ entry points where the boundary is platform-sensitive:
   executable and compares the program's log lines and exit status with the expected file. It also runs
   six smokes: Hello World through the real standard library (the implicit `std` reference), Hello World through a
   native import (stdout and exit status), `--arg`, a trap, `build -o`, and running a native-import WIR file.
-  Goldens test the language without the library, so the script runs them with `--nostdlib`; it exports
-  `CAMP_HOME` as a scratch root (`tmp/cli-parity-home`) whose `lib/std` is this checkout's `projects/std-lib` unless the caller already set it. This is the one place the OS argument vector, exit status and
+  Goldens test the language without the library, so the script runs them with `--nostdlib`; the default executable is the installed `bin/campc`, which finds its own library. This is the one place the OS argument vector, exit status and
   separate stdout/stderr streams of the real executable are checked, which an `@test` cannot launch.
   Owner: compiler maintainers. Revisit and remove when the Camp test runner can launch an installed
   executable with captured streams. `CAMPC` overrides the executable. Without `CAMPC` the script
   refuses to run (exit 2) when the Release binary is older than the newest tracked `.camp` file under
-  `projects/camp-compiler/modules/`; `tools/build.sh` and `tools/install.sh` rebuild the Release profile, so run one of
-  them first, and state the binary's path and build time with the result. A PowerShell twin is not written
+  `projects/camp-compiler/modules/`; `tools/build-release.sh` rebuilds it, so run that first, and state the binary's path and build time with the result. A PowerShell twin is not written
   yet; Windows runs the script from a POSIX shell.
 - `run-test-parity.sh` runs the `campc test` fixtures in `test-parity-fixtures/` (classes, factory, assertions; one run
   per line of each `cases.txt`) through beta's `campc` and the bootstrap named by `CAMP_BOOTSTRAP_TOOL`, and

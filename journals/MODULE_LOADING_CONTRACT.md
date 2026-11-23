@@ -334,8 +334,8 @@ that nothing references is not affected by an edit of its consumer. The 64 hexad
 `build_fingerprint` column of the module row (schema 1.6); `campc build -o` records it, and
 `CompilerMetadataArtifact.copyBuildFingerprint` reads it.
 
-*The compiler's commit (B9.5, steering 27):* `tools/build.sh` and `tools/install.sh` (`.ps1` on Windows) write
-`campc.stamp` beside each compiler (`tools/stamp-compiler.sh`): one line, `<commit>[+dirty] <size>`, where `+dirty`
+*The compiler's commit (B9.5, steering 27):* `tools/build-debug.sh` and `tools/build-release.sh` (`.ps1` on Windows) write
+`campc.stamp` beside each compiler they produce (`tools/stamp-compiler.sh`): one line, `<commit>[+dirty] <size>`, where `+dirty`
 says the compiler's sources (`projects/camp-compiler`, `projects/wstn-waystone`) had uncommitted changes and the size
 is that of the compiler file. `campc` reads it (`campCliCompilerIdentity`). The commit joins the fingerprint, so a
 compiler of another commit never reuses a project `.wir`, and two hosts that build one clean commit still write the same

@@ -5,6 +5,6 @@ The `campc` executable: one source file whose `main` hands the process arguments
 from the library so that tests (`camp-scenarios`) link the commands without relinking a test build of the
 executable.
 
-Build with `campc build campc.campbuild` (add `--profile RELEASE` for the release binary); `tools/build.sh`
-and `tools/install.sh` build the library first, then this project, and put the result in
-`projects/camp-compiler/bin/`.
+Build with `campc build campc.campbuild` (add `--profile RELEASE` for the release binary); `tools/build-debug.sh`
+builds the library first, then this project, and puts the Debug result in `projects/camp-compiler/bin/`;
+`tools/build-release.sh` builds the release binary and installs it as `bin/campc` below the repository root.
