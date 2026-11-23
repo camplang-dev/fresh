@@ -357,6 +357,7 @@ are settled at startup, never at build.
 | [x] | B9.5 | Reference compiled `.wir` and reuse project outputs at build time | 7 | 9 | 5 | 10 |
 | [x] | B9.6 | Load several `.wir` modules at startup | 6 | 8 | 5 | 9 |
 | [x] | B9.7 | Shake down ordinary programs, the Ext libraries and run-time bugs | 5 | 7 | 9 | 7 |
+| [ ] | B9.T | Put the testing policy in place: cross-module goldens, scenarios, the command library, query goldens | 8 | 6 | 8 | 8 |
 | [ ] | B9.8 | Add the compiler queries an editor needs | 7 | 8 | 4 | 9 |
 | [ ] | B9.9 | Implement `camp-lsp` to the bootstrap's parity | 8 | 7 | 5 | 8 |
 | [ ] | B9.10 | Close parity, cross-host portability and the day-to-day gate | 3 | 7 | 9 | 10 |

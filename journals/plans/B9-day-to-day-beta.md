@@ -625,6 +625,69 @@ against 6.7 s, `test` 1.0 s against 7.0 s, `build` 0.7 s against 2.8 s; ext-json
 fixes (the owner holds new golden IDs, Q-30; the question is Q-51), and a stale `camp-semantics` unit test
 (`semanticsArrayMemberTypeModel`, ticket 9f34) fails.
 
+## B9.T — Tests
+
+Added by the owner through steering 40. The policy is `TESTING.md` at the
+beta root; this entry points to it and does not restate it. Parts marked
+*(B9.T)* there are this stage's work, and each mark is removed in the commit
+that builds its part.
+
+Work, one commit per part:
+
+1. **Policy follow-through.**
+   - Point the camp-testsuite README and
+     `journals/standards/factorytest-golden-testing.md` to `TESTING.md` and
+     remove what they restate.
+   - Reduce any testing text in `AGENTS.md` that `TESTING.md` covers to the
+     pointer.
+   - Move the stale `tools/test.sh` under `tmp/BETA-024/aside/`.
+2. **Cross-module goldens** (`TESTING.md` section 4).
+   - The harness builds a helper project to its own `.wir` in memory and
+     links the modules as `run` and `test` do. The WIR and metadata formats
+     do not change.
+   - Convert the existing project goldens whose purpose is crossing a
+     module (01-1-39, 01-1-40 and the other project-reference goldens of B9.5
+     and B9.6) before adding any; the 7472 collision cases and Q-51 (b) go
+     into them where their purposes fit.
+3. **`camp-scenarios` and `tools/run-tests.sh`** (`TESTING.md` sections 5
+   and 7).
+   - The test-only module, its runner and the scenario format; `run-tests.sh`
+     with its `.ps1` twin; `tools/accept.sh`.
+   - The inventory `journals/test-migration.md` (section 9).
+   - camp-cli's references and standard-library tests move into `cli/`
+     scenarios, consolidated as they move; `targets/` starts with the `nint`
+     width rows and PC-2.
+   - `camp-testsuite`'s `CHECKLIST.md` is split into one file per group plus
+     a one-line-per-group summary; `camp-scenarios` has the same shape.
+4. **The command library** (`TESTING.md` section 7, "Keeping rebuilds
+   down"). The command-line logic moves out of the `campc` executable project
+   into a library that `camp-scenarios` links. Both loop times are recorded.
+5. **Query goldens** (`TESTING.md` section 6) in `camp-scenarios/editor/`,
+   for what B9.8 slices 1 to 4 already answer.
+
+Tests:
+
+- Each part runs the harness unit tests it touches, the golden groups it
+  converts and the scenarios it adds.
+- At the stage commit, on macOS only: all of `camp-testsuite` once, and all
+  of `camp-scenarios`.
+
+Completion criteria:
+
+- [ ] `TESTING.md` has no *(B9.T)* mark left, and the camp-testsuite README,
+  the factorytest standard and `AGENTS.md` point to it without restating it.
+- [ ] The existing project-reference goldens run through both reference
+  kinds with one expected file each, and Q-30's `-r` cases pass; B9.5's
+  criterion 2 is met.
+- [ ] `camp-scenarios`, `tools/run-tests.sh` (and its `.ps1` twin),
+  `tools/accept.sh` and `journals/test-migration.md` exist; camp-cli's
+  references and standard-library tests are scenarios.
+- [ ] The command-line logic is in a library that `camp-scenarios` links;
+  the two loop times are recorded in the outcome, before and after.
+- [ ] Query goldens cover B9.8 slices 1 to 4.
+- [ ] All of `camp-testsuite` and `camp-scenarios` pass on macOS.
+- [ ] A commit with trailer `Beta-Stage: B9.T` is reachable from `HEAD`.
+
 ## B9.8 — Editor queries
 
 Work:
