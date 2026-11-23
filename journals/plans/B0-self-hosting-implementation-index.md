@@ -359,6 +359,7 @@ are settled at startup, never at build.
 | [x] | B9.7 | Shake down ordinary programs, the Ext libraries and run-time bugs | 5 | 7 | 9 | 7 |
 | [x] | B9.T | Put the testing policy in place: cross-module goldens, scenarios, the command library, query goldens | 8 | 6 | 8 | 8 |
 | [ ] | B9.8 | Add the compiler queries an editor needs | 7 | 8 | 4 | 9 |
+| [ ] | B9.R | Make builds and install layout explicit: compiled implicit `std`, Debug `campc.ini`, build-debug, build-release, install | 6 | 6 | 7 | 8 |
 | [ ] | B9.9 | Implement `camp-lsp` to the bootstrap's parity | 8 | 7 | 5 | 8 |
 | [ ] | B9.10 | Close parity, cross-host portability and the day-to-day gate | 3 | 7 | 9 | 10 |
 

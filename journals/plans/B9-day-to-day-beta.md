@@ -751,6 +751,49 @@ Completion criteria:
 - [x] PC-1 to PC-4 (B9, "Portability checks") pass.
 - [ ] A commit with trailer `Beta-Stage: B9.8` is reachable from `HEAD`.
 
+## B9.R — Builds and install layout
+
+Added by steering 43 (owner-approved, 2026-11-23). It comes before B9.9.
+
+Work: the four parts of steering 43, section 2, in order and one commit each:
+
+1. the implicit `std` is a compiled reference: `campc` loads the library
+   **image** (`CAMP_HOME`, then `campc.ini`, then `<exe dir>/../lib/std/std.wir`),
+   never builds the library for a `run`, `test` or `build`, and never writes
+   `bin/references/std.wir`;
+2. the Debug compiler finds its library with no `CAMP_HOME`, through a
+   `campc.ini` that `build-debug.sh` writes beside it;
+3. `build-debug`, `build-release` and `install` scripts (with `.ps1` twins)
+   replace `build.sh` and `build.ps1`;
+4. the policy ("`build-debug` is for everyday loops; `build-release` is a
+   promotion") in the tools README and one bullet of `AGENTS.md`.
+
+The layout is the one in steering 43, section 1: `beta/bin` and `beta/lib/std`
+hold release artifacts only (`campc`, `campc.stamp`, `std.wir`); Debug output
+stays under `projects/*/bin`; `tests/style-fixtures` moves to
+`tools/style-fixtures`.
+
+Later work, not a ticket: source locations for the standard library (stepping
+into it while debugging) need its sources beside the image.
+
+Tests: the focused ones each part names (`cli/04-standard-library`,
+`cli/03-references`, `targets/01-natural-width`, the camp-cli unit tests that
+touch the library, the `run-cli-parity.sh` smokes, the library suite), all of
+`camp-scenarios` once at the stage commit, and a measurement of the scenario
+loop and a warm `run` of Hello World before and after (ticket c7d7). Nothing
+runs on Windows or WSL; the `.ps1` twins are checked at the B9.10 gate.
+
+Completion criteria:
+
+- [ ] The four parts are done.
+- [ ] A fresh clone plus the bootstrap Release gives, through `install.sh`, a
+  `bin/campc` and a `lib/std` holding only `std.wir`; Hello World and a
+  `List<int>` program build, run and test with no environment variable.
+- [ ] The Debug `campc` does the same with no `CAMP_HOME`.
+- [ ] No `run`, `test` or `build` writes `bin/references/std.wir`.
+- [ ] Both loop measurements are recorded.
+- [ ] A commit with trailer `Beta-Stage: B9.R` is reachable from `HEAD`.
+
 ## B9.9 — Language server
 
 Work:
