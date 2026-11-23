@@ -876,8 +876,7 @@ Completion criteria:
 
 - [ ] Every parity feature of owner decision 8 works in a real editor
   against beta, and the owner's hands-on pass is recorded. *(The owner's pass; the checklist is in the preparation notes.)*
-- [ ] PC-1 to PC-6 pass. *(PC-1 to PC-5 pass; PC-6 passes for `--nostdlib` programs on Windows and WSL, and a program that
-  links the standard library cannot be run as a `.wir` file at all, Q-69 item 4. Left unchecked until the advisor rules.)*
+- [x] PC-1 to PC-6 pass. *(PC-1 to PC-5 pass. PC-6: three `--nostdlib` programs and, after ticket 1ffb (`349b3ab1`), Hello World linked with the standard library, built to a `.wir` and run from that file on macOS, Windows and WSL (output `hello`, exit 7 on all three).)*
 - [x] The full macOS golden suite and the library suite pass. Windows and WSL
   build. *(Golden suite 1,029 passed, 0 failed, 42 skipped; scenarios 33 of 33; library suite 30 of 30; Windows and WSL
   build and pass `build-release` and the server smoke. The one-time gate also ran every module's tests: 3 groups failed, all
@@ -894,7 +893,7 @@ READMEs read against the code: `camp-lsp`, `camp-lsp-main`, `camp-service`, `cam
 camp-lsp-main README (each platform call has its own guard), `tools/README.md` (the Windows `PATH` note for
 `compare-outputs.sh`). Debt, none of it a gate blocker, recorded where each belongs:
 
-- The known gaps of the language server (the table in the preparation notes) and the memory growth (Q-69 item 1).
+- The known gaps of the language server (the table in the preparation notes). The memory growth is fixed and measured (section above).
 - `lspWaitForInput` and its four siblings return a failure value on a platform with neither Windows nor `SYSABI_DARWIN ||
   SYSABI_GLIBC`; nothing builds for one today, and a musl or BSD port adds its own file.
 - `compare-outputs.sh` does not normalize the platform's compiler folder name or a Windows drive root in the note about
@@ -953,15 +952,37 @@ bootstrap's server has it:
 | Run CodeLens, runner diagnostics | Test mode is chosen by `TEST_MODULE` text in a source, not by test discovery | richer discovery |
 | Diagnostics | A syntax error in one file: `campc build` stops after the syntax errors, the server also publishes the semantic errors of the other files (ruled to stay, steering 48; the README states the rule). The bootstrap's server published nothing for the same two-file project (`beta/tmp/syn`), so no comparison is possible | n/a |
 
-**Memory.** `tmp/memory/memory.py` opens a copy of the `ext-json` project (trace off), then repeats a round of 10 edits (insert and delete one
-character, so the text stays the same size) followed by a hover, a document-symbol and a references request; it prints the
-server's RSS every 5 rounds. First analysis
-0.3 s, 19.7 MB. RSS: 33 MB (round 0), 58 MB (5), 77.5 MB (50), 87.1 MB (100), 87.8 MB (150), 90.5 MB (200), 92.0 MB (250),
-94.2 MB (360), 105.8 MB (500), 114.2 MB (800 rounds, 8,000 edits). After the document closes the RSS stays at 114.2 MB. Each round
-is 0.7 to 1.0 s and does not slow down. The curve rises in steps (flat for 100 rounds, then a jump of up to 12 MB) with a mean of
-about 3.5 KB per edit after the first 50 rounds, so the session is **not shown to be bounded**; whether it is a retained history
-(per-version data) or the allocator's high-water mark, which does not return pages to the system, is not known. Queue entry Q-69
-carries this as a FINDING; a ticket needs the owner's decision.
+**Memory (steering 49 section 3).** `tmp/memory/memory5.py` opens a copy of the `ext-json` project (trace off) and repeats a round of
+10 edits (insert and delete one character, so the text stays the same size) followed by a hover, a document-symbol and a
+references request, 800 rounds (8,000 edits). The server runs under `tmp/memory/libmallocount.dylib` (an interposer that counts the live blocks and bytes of `malloc`, which is the library's default allocator
+through `std_alloc.camp`; source `tmp/memory/mallocount.c`), and `vmmap -summary` gives the physical footprint. Both are read at
+start, after the first analysis, every 1,000 edits and after `didClose`.
+
+- **Before the fix (installed `d44c7227`)**: RSS 33 MB at round 0, 114 MB at 8,000 edits, not returned at close, as first
+  measured. The live heap rose too: 2,364 blocks and 10,342,368 bytes after the first analysis, +400 blocks and +28,800 bytes
+  per 1,000 edits (5,565 blocks at 8,000 edits, 3,442 blocks after close against 205 at start). So **retained data was
+  growing**, slowly: 72 bytes per block, 29 bytes per edit.
+- **Cause and fix (ticket a1c9, `84df83c1`)**: an interposer that records the allocation site of the blocks that survive 20
+  rounds named two sites that survive one per analysis: `campCliBuildReferences` made two folder strings (72 and 57 bytes) with
+  `string x = default finally delete;` and a later assignment. A `finally delete` deletes the value the declaration gave
+  (golden 20-1-14), so the strings were never freed. A hover that re-analyzes leaked them too. `campCliReferenceDirectory` now
+  returns the folder to a declaration that owns it. No other site grows with the edits.
+- **After the fix (installed `84df83c1`)**: live heap **flat**: 2,363 blocks and 10,420,096 bytes at every sample from 1,000 to
+  8,000 edits (the 10.4 MB is the analysis of one project, the standard library included); after close 240 blocks and 507,584
+  bytes (205 and 374,960 at start). Physical footprint (`vmmap`): 18.1 MB at the first analysis, 9.8 MB at 1,000 edits,
+  10.4 MB at 8,000 edits, 8.4 MB after close; peak 27.6 MB (the old and the new analysis live together). The footprint grows
+  about 0.6 MB over 7,000 edits (fragmentation, under 100 bytes per edit). `ps` RSS still climbs (78.7 MB at 1,000 edits, 99.0 MB at
+  8,000, unchanged at close, 2.6 MB per 1,000 edits): the pages `malloc` frees stay resident until the system needs them
+  (`MALLOC_MEDIUM (empty)` regions that `vmmap` counts as reusable), so RSS is the allocator's high-water mark and not a measure of
+  what the server holds; Activity Monitor and `top` show the larger figure. The allocator does return memory (the footprint falls to
+  8.4 MB at close); the system takes the pages back under pressure. **Windows and WSL were not measured** (their allocators differ).
+- **Per-edit growth and session length**: retained data 0 bytes per edit after the fix (29 before), footprint under 100 bytes per
+  edit; one analysis (10 edits) takes 0.7 to 1.0 s at this project size and did not slow down over 8,000 edits. The leak before
+  the fix was 144 bytes per analysis (two analyses per round with a hover), which a day of editing would not have noticed
+  (about 0.5 MB per hour at one analysis a second): the large RSS was the allocator, not the leak.
+- **Ticket 01de** (re-analysis reuse per body) would not change this: it lowers the work and the allocation churn of an edit
+  (2.3 million allocations per 1,000 edits here) and probably the 27.6 MB peak, but the retained data is flat without it and the
+  RSS that remains is the allocator's. Nothing is open for memory.
 
 **Waystone medium-project capacities (open item row 2).** The largest images beta builds today are the standard library
 (1,007 functions, 11,035 code words, 1.04 MB) and `ext_json` (135 KB). Beta cannot build its own compiler modules yet
@@ -991,8 +1012,15 @@ functions and 2.7x under the ceiling, so a medium project fits; a project with m
   under `Stop`); `camp-lsp-main` called its POSIX functions after an early return, and the Windows bootstrap does not prove the
   requirement there (`camp_lsp_main.camp` now guards each call); `compare-outputs.sh` started the probe generator with the
   System32 `bash` (WSL) on Windows. Commits are named in Q-69.
-- **Not covered**: a program that links the standard library cannot be run as a `.wir` file at all (`campc run X.wir` ends with
-  "execution trapped with diagnostic 23", also before the PC-1 move); the PC-6 programs therefore use `--nostdlib`. Q-69.
+- **PC-6, standard library linked**: `campc run hi.wir` of Hello World (`campc build -o hi.wir h.campbuild` first) ended with
+  "execution trapped with diagnostic 23". Cause: `run FILE.wir` ran the root image alone, and an image that links the library
+  records a `WIR_MODULE` import of `std` that nothing linked; programs that use the library have imported it this way since the
+  module linking of B9.5, and `run` of a project never met it because it compiles the library's image into the run. The bare
+  number came from `fd65d4e1` (the CLI's log capture). Fixed in ticket 1ffb (`349b3ab1`): the command loads the references the
+  image records (`-r` files; `std.wir` by the lookup a build uses), selects the native providers of every image it loads, and
+  every trap prints its sentence (`run FILE.wir`, `run PROJECT`, the Waystone tool). `cli-04-02` builds Hello World to a `.wir`
+  and runs it. Installed `bin/campc` stamp `349b3ab1d79d0060b9320b9f9de414fcf17b308c 3430816`; Windows (`unknown 3404800`) and
+  WSL (`unknown 3652928`) build from an archive of that commit and print `hello`, exit 7.
 
 ## Segment gate and hands-on result
 
