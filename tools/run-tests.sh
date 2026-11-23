@@ -11,11 +11,13 @@
 #   tools/run-tests.sh bootstrap 12-1-26      the bootstrap-first check of a golden (tools/bootstrap-golden.sh)
 #   tools/run-tests.sh gate                   everything this host runs; only when steering asks
 #
-# CAMP_BOOTSTRAP_TOOL names the Release bootstrap compiler (default: ../dev/bin/campc). The log of a run is
+# The Release bootstrap compiler is the first of: CAMP_BOOTSTRAP_TOOL, the first line of local/bootstrap-tool, campc on the path. The log of a run is
 # tmp/run-tests/LAST.log; `gate` keeps its own log, so a first full run is never repeated for more detail.
 set -uo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-tool="${CAMP_BOOTSTRAP_TOOL:-$repo_root/../dev/bin/campc}"
+tool="${CAMP_BOOTSTRAP_TOOL:-}"
+[ -n "$tool" ] || { [ -f "$repo_root/local/bootstrap-tool" ] && tool="$(head -n 1 "$repo_root/local/bootstrap-tool")"; }
+[ -n "$tool" ] || tool="$(command -v campc 2> /dev/null || true)"
 modules="projects/camp-compiler/modules"
 logdir="$repo_root/tmp/run-tests"
 mkdir -p "$logdir"
@@ -25,7 +27,7 @@ failed_groups=0
 passed_lines=()
 
 usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
-need_tool() { [ -x "$tool" ] || { echo "run-tests: no bootstrap compiler at $tool (set CAMP_BOOTSTRAP_TOOL)" >&2; exit 2; }; }
+need_tool() { [ -x "$tool" ] || { echo "run-tests: no bootstrap compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool)" >&2; exit 2; }; }
 
 # campc_test DIR BUILDFILE [campc test options...]: runs one module's tests and records its group lines.
 campc_test() {

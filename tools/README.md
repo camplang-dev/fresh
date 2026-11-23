@@ -10,7 +10,8 @@ for automation.
 below). `build.sh`/`build.ps1` and `validate.sh`/`validate.ps1` provide the
 repository entry points; `TESTING.md` says how to run tests. The bootstrap
 wrappers require `CAMP_BOOTSTRAP_TOOL`; they never discover or modify alpha
-implicitly. `build.sh` and `build.ps1` build the default profile of every module
+implicitly. `run-tests` and `bootstrap-golden` take the bootstrap from, in order, `CAMP_BOOTSTRAP_TOOL`, the first line
+of the ignored file `local/bootstrap-tool`, and `campc` on the path. `build.sh` and `build.ps1` build the default profile of every module
 and then the Release profile of `camp-cli`, so the Release `campc` that
 `install` and `run-cli-parity.sh` use is never older than the source. `validate-public-docs.sh` fails when a public or exported compiler declaration lacks a `///` comment
 (destructors and one-line field accessors are exempt). Structure, source, style, seeded-world, and plan validators remain

@@ -11,7 +11,10 @@
 param([Parameter(Position = 0)][string]$Command, [Parameter(Position = 1)][string]$Argument)
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$tool = if ($env:CAMP_BOOTSTRAP_TOOL) { $env:CAMP_BOOTSTRAP_TOOL } else { Join-Path $repoRoot '../dev/bin/campc' }
+$tool = $env:CAMP_BOOTSTRAP_TOOL
+$localTool = Join-Path $repoRoot 'local/bootstrap-tool'
+if (-not $tool -and (Test-Path $localTool)) { $tool = (Get-Content $localTool -TotalCount 1) }
+if (-not $tool) { $found = Get-Command campc -ErrorAction SilentlyContinue; if ($found) { $tool = $found.Source } }
 $modules = 'projects/camp-compiler/modules'
 $logDir = Join-Path $repoRoot 'tmp/run-tests'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null

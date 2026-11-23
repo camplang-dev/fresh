@@ -7,12 +7,14 @@
 # An `output` golden prints the bootstrap's output beside a diff against the expected file (the intrinsic log function is
 # replaced by `Std` console output, as the bootstrap has no such intrinsic). An `errors` golden prints the bootstrap's
 # diagnostics beside the expected file's. A cross-module golden folder is built as one project (the `source` kind).
-# CAMP_BOOTSTRAP_TOOL names the bootstrap compiler; it defaults to ../dev/bin/campc.
+# The bootstrap compiler is the first of: CAMP_BOOTSTRAP_TOOL, the first line of local/bootstrap-tool, campc on the path.
 set -uo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-tool="${CAMP_BOOTSTRAP_TOOL:-$repo_root/../dev/bin/campc}"
+tool="${CAMP_BOOTSTRAP_TOOL:-}"
+[ -n "$tool" ] || { [ -f "$repo_root/local/bootstrap-tool" ] && tool="$(head -n 1 "$repo_root/local/bootstrap-tool")"; }
+[ -n "$tool" ] || tool="$(command -v campc 2> /dev/null || true)"
 goldens="$repo_root/projects/camp-compiler/modules/camp-testsuite/goldens"
-[ -x "$tool" ] || { echo "bootstrap-golden: no bootstrap compiler at $tool (set CAMP_BOOTSTRAP_TOOL)" >&2; exit 2; }
+[ -x "$tool" ] || { echo "bootstrap-golden: no bootstrap compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool)" >&2; exit 2; }
 [ $# -eq 1 ] || { echo "usage: tools/bootstrap-golden.sh ID" >&2; exit 2; }
 id="$1"
 matches=()
