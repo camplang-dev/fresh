@@ -600,15 +600,30 @@ Tests:
 
 Completion criteria:
 
-- [ ] Every program builds, runs and tests with identical results from
+- [x] Every program builds, runs and tests with identical results from
   source and through `.wir` references.
-- [ ] `ext-ansiterm`, `ext-argparser` and `ext-json` build with beta and pass
+- [x] `ext-ansiterm`, `ext-argparser` and `ext-json` build with beta and pass
   their own tests, or each remaining failure has a ticket the owner accepted
   as outside B9.
-- [ ] Each listed bug is fixed with a test, or has a recorded reason to wait.
-- [ ] Timings are recorded beside the bootstrap's.
-- [ ] PC-1 to PC-4 pass.
-- [ ] A commit with trailer `Beta-Stage: B9.7` is reachable from `HEAD`.
+- [x] Each listed bug is fixed with a test, or has a recorded reason to wait.
+- [x] Timings are recorded beside the bootstrap's.
+- [x] PC-1 to PC-4 pass.
+- [x] A commit with trailer `Beta-Stage: B9.7` is reachable from `HEAD`.
+
+Outcome: a word-count command-line tool (standard-library I/O, collections and strings) and an application, a library and a
+test project used together build, run and test with the same results from source projects, project references and `-r`
+files. `ext-json` (7 of 7), `ext-argparser` (8 of 8) and `ext-ansiterm` (5 of 5) build with `campc build` and pass their own
+tests with beta, with the Q-43 scoped-result checks reporting nothing in any of the three. Fixes found on the way, each a
+tix ticket: the Ext failures of the plan (7472, eb22 and the `struct iter` extension methods), a constructor call that binds
+a literal to a wider parameter (93ee), `Name()` of a class with no constructor (fb67), a delegate parameter of `out` or
+`in` (6e77), constructor-call arguments (6b0f, ea36, 000a), a setter-only property (5e9e, 8fd1, 451b), a receiver function of the root `Std` namespace
+without `using Std;` and the receiver of a newtype, enum or primitive member of another module (2958), a library of an
+abstract class (9ca6) and a conditional of void calls (6e07). The open run-time bugs 8b0e, e6bf, 8a31, 65f0, 9a4c, 0543 and
+9222 are triaged on their tickets. Timings (macOS, warm, Release beta against the bootstrap): Hello World `run` 0.7 s
+against 6.7 s, `test` 1.0 s against 7.0 s, `build` 0.7 s against 2.8 s; ext-json `test` 5.6 to 6.1 s against 3.3 s and
+`build` 1.5 s against 0.3 s (beta has no build cache yet). PC-1 to PC-4 pass. Not done: goldens or tests for the last three
+fixes (the owner holds new golden IDs, Q-30; the question is Q-51), and a stale `camp-semantics` unit test
+(`semanticsArrayMemberTypeModel`, ticket 9f34) fails.
 
 ## B9.8 — Editor queries
 
