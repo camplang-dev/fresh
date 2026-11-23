@@ -1,9 +1,9 @@
 # Design note: native imports in a `.wir`
 
-Written for steering 44 section 4a. **A design note only: nothing here is built until the owner
-approves it.** It answers what an image records about the native libraries its module needs, and how
+Written for steering 44 section 4a. **Approved by the owner (steering 45, Q-63) with every
+recommendation of section 8.** It answers what an image records about the native libraries its module needs, and how
 `campc` binds them when it loads the image. Where it differs from `journals/MODULE_LOADING_CONTRACT.md`
-the contract wins until the owner approves this note, and the contract is then corrected (section 3).
+the contract is corrected as section 3 says.
 
 ## 1. What exists today (read at beta `bea45115`)
 
@@ -166,13 +166,13 @@ build files: "an inactive directive causes no provider or path work").
   Windows and WSL and compares the providers it selects (`kernel32` there, not on macOS).
 - No new IDs are needed for any of these; each expands an existing scenario.
 
-## 6. Order of work and cost
+## 6. Order of work
 
 1. Schema, encoder, reader and `metadata json` output for `camp.imports`; the service records the
-   build's rows; metadata tests; the unknown-set check (about half a day).
+   build's rows; metadata tests; the unknown-set check.
 2. `campc`: read rows, evaluate, rank, conflict and missing-library messages; remove the stopgap;
-   `run FILE.wir` reads its own rows (about one day).
-3. Scenarios, READMEs, contract (about half a day).
+   `run FILE.wir` reads its own rows.
+3. Scenarios, READMEs, contract.
 
 ## 7. Risks and what is not designed
 
