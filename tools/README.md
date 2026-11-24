@@ -52,7 +52,7 @@ own fixed directory below `tmp/BETA-022/cmpwork`, so no output depends on a temp
 the absolute repository and install-root paths in diagnostic text become `<repo>` and `<home>`. The compiler under test is the
 installed `bin/campc` unless `--campc` names another; one that finds its own library (an installation beside its `bin`, or a
 `campc.ini` beside it) runs with no `CAMP_HOME`, and only one that cannot gets the scratch root `tmp/BETA-022/home`, whose
-`lib/std` links to the library. Two records at one commit give identical manifests. The beta
+`lib/std` links to the library (a record taken with an installed compiler differs from one taken through that scratch root in the `ext-*` inputs: the library image is found, so `build` and `test --list` succeed). Two records at one commit give identical manifests. The beta
 compiler does not accept its own compiler and Waystone modules or the Ext sources yet (a rejection is recorded like any
 other result), and concurrent `campc build` runs of one module graph can crash (tix e24a), so the module builds are
 not in the corpus; `--with-modules` adds them for experiments. A full record takes about two minutes on macOS. The

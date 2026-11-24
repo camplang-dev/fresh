@@ -141,8 +141,10 @@ smoke hello 'Hello, World!' 42 no "$campc" run smoke/hello.campbuild
 smoke arguments '' 7 no "$campc" run smoke/arg.campbuild --arg 6
 smoke trap '' 1 yes "$campc" run smoke/trap.campbuild
 smoke build-hello '' 0 no "$campc" build -o smoke/hello.wir smoke/hello.campbuild
-# A WIR file has no native provider, so the import must trap rather than crash.
-smoke run-wir-native '' 1 yes "$campc" run smoke/hello.wir
+# The image records the program's own `--import c` line, so the WIR file runs as the project does.
+smoke run-wir-native 'Hello, World!' 42 no "$campc" run smoke/hello.wir
+# A program that links the standard library runs from its image too: the run loads `std.wir` the image records.
+smoke run-wir-std 'HELLO WORLD' 0 no sh -c "\"$campc\" build -o smoke/stdhello.wir smoke/stdhello.campbuild && \"$campc\" run smoke/stdhello.wir"
 
 for group in "$goldens"/*/; do
 	name="$(basename "$group")"
