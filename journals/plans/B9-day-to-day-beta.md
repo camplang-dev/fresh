@@ -905,23 +905,27 @@ camp-lsp-main README (each platform call has its own guard), `tools/README.md` (
 ### B9.10 preparation (steering 47, 2026-11-23)
 
 **Owner checklist for the hands-on pass.** Install with `tools/build-release.sh`; the server is `bin/camp-lsp`. Editor setup is
-in `projects/camp-compiler/modules/camp-lsp/README.md` (VS Code: any generic stdio LSP client extension, language id `camp`;
-Sublime: the `LSP` package with the `camp-lsp` client). Use a project **outside** the checkout that references the real standard
-library (`std.wir` through `CAMP_HOME/lib/std` or beside `bin`), with a `.campbuild` listing its sources and one test file
-(`@test`, with `TEST_MODULE` named in a source), so the run lens and the runner diagnostics are exercised. Do each step in VS Code
-first, then Sublime. Trace files are in the application data folder under `Camp/lsp-traces/`.
+in `projects/camp-compiler/modules/camp-lsp/README.md`. **VS Code:** the owner's Camp extension (`dev/extras/vscode-camp`,
+rebuilt with `npm run package` and installed with `code --install-extension vscode-camp-0.0.1.vsix --force`), with
+`camp.server.path` set to `beta/bin/camp-lsp`; the extension then runs `bin/campc` from beside the server, and its Debug and Cover
+commands do nothing for beta until B10D. **Sublime:** the `LSP` package with the `camp-lsp` client. **The project:** run
+`tools/lsp-pass-project.sh DIR` (`.ps1` on Windows) with a folder outside the checkout that does not exist; it writes an app, a
+library it references, a `TEST_MODULE` source with two runnable tests (one fails) and one the runner cannot call, a documented
+function, a generator and a source no build file lists, builds it once with the installed `campc` and `std.wir`, and prints the
+commands to open it and to run its tests. Do each step in VS Code first, then Sublime. Trace files are in the application data
+folder under `Camp/lsp-traces/`.
 
 | # | Step | It should show |
 |---|---|---|
 | 1 | Open a file; type an unknown name, then a missing `;` | a diagnostic within about half a second of the last keystroke; it clears when fixed; the messages equal `campc build`'s |
 | 2 | Hover a function, a local, a std call, a documented function | declaration text; the doc summary when there is one |
-| 3 | Go to definition on a local, a same-project function, a std function, a referenced module's function | the declaration; for a `.wir` reference or std a read-only `camp-metadata:` document with declarations only |
+| 3 | Go to definition on a local, a same-project function, a std function, a referenced module's function | the declaration; for a `.wir` reference or std a read-only `camp-metadata:` document with declarations only (needs the rebuilt VS Code extension; Sublime shows nothing for std and `.wir` targets) |
 | 4 | Find references on a function, then on a local | all uses in the project (and none from other symbols of that name); the local only in its body |
 | 5 | Document symbols (outline) and workspace symbol search | a tree of namespace, types and members; search finds a name from another file |
 | 6 | Type `f(` in a call, then `,` | signature help with the active parameter moving |
 | 7 | Type `.` after a value and `:` after a namespace | member and namespace completions; the list ends at 500 with `isIncomplete` |
-| 8 | Open a test file | a `Run Current Test` lens on each runnable, unskipped `@test`; a warning on a test signature the runner cannot call |
-| 9 | Run `campc test --test-result-format json` with a failing test, then run the `camp.test.importResults` command with the file | one error at the failed test's source line; the errors are dropped when that file changes, or when the command is run with `null` |
+| 8 | Open `app/tests.camp` of the pass project (`tools/lsp-pass-project.sh`) | a `Run Current Test` lens on each of the two runnable `@test`s; a warning on `wrongSignature`, which the runner cannot call |
+| 9 | Run `campc test DIR/app/app.campbuild --test-result-format json`, then run `camp.test.importResults` with no argument (VS Code: palette `Camp: Import Test Results`; Sublime: a key bound to `lsp_execute`) | one error at the failed test's source line (`camp-test`); the errors are dropped when that file changes, or when the command is run with `null` as its argument |
 | 10 | Edit fast in a large file (hold a key), and edit a referenced library file | no stale answers (a request after an edit waits for the new analysis or is answered -32801); **ticket 01de:** note whether an edit feels slow in the biggest project you use; **ticket 9bd3:** note whether a referenced module's generator is needed in a consumer in daily use |
 | 11 | Quit the editor, restart the server, open a document no build file lists | the server restarts cleanly; an unlisted document has no diagnostics |
 
@@ -943,7 +947,7 @@ bootstrap's server has it:
 | All query rows | An empty result is `null`, not `[]` | `[]` |
 | Run CodeLens | No Debug and no Cover lenses (B10D) | has them |
 | Run CodeLens | No `camp/tests` test explorer | has it |
-| Imported test results | A `workspace/executeCommand camp.test.importResults` takes the result file | no equivalent command; its own result path |
+| Imported test results | `workspace/executeCommand camp.test.importResults` takes the result file, or with no argument reads the project's default one | no equivalent command; its own result path |
 | Completion | Triggers are `.` and `:` | `.` and a space |
 | Diagnostics | No ad-hoc one-file project (a document no build file lists gets none); no build-file (`.campbuild`) diagnostics | ad-hoc project |
 | References | Refreshed on every analysis, not cached | cached |

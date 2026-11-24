@@ -74,9 +74,15 @@ chosen per `.campbuild`; a document no build file lists gets no diagnostics.
 
 ### VS Code
 
-VS Code needs a client extension; any generic LSP client extension that starts a command over stdio works. Give it the
-command `/path/to/camplang/beta/bin/camp-lsp`, no arguments, the language id `camp` for the `.camp` extension, and set
-`CAMP_LSP_TRACE_DIR` in its environment if the traces should go to the extension's storage folder.
+Use the Camp extension in `dev/extras/vscode-camp` (`npm install` and `npm run package` there, then `code --install-extension
+vscode-camp-0.0.1.vsix --force`) and set `camp.server.path` to `/path/to/camplang/beta/bin/camp-lsp`. The extension runs
+`campc` from beside the server, so its Build, Run and Test commands use the same release. Its Debug and Cover commands do
+nothing for beta until B10D. The extension serves the read-only `camp-metadata:` documents that a definition into the standard
+library or a `.wir` reference opens (it sends `camp/virtualDocument`), and lists `Camp: Import Test Results` in the palette:
+run `campc test --test-result-format json` on the project, then run that command with no argument (see the command above).
+Any other generic LSP client extension also works for the queries: start `/path/to/camplang/beta/bin/camp-lsp` over stdio with
+no arguments, language id `camp` for the `.camp` extension, and `CAMP_LSP_TRACE_DIR` in its environment if the traces should go
+to the extension's storage folder; it shows nothing for a `camp-metadata:` definition unless it serves that scheme too.
 
 ### Sublime Text
 
@@ -93,6 +99,11 @@ Install the `LSP` package (Package Control: Install Package), then `Preferences:
   }
 }
 ```
+
+Sublime's `LSP` package has no hook for the `camp-metadata:` scheme: a definition into the standard library or a `.wir`
+reference shows nothing there. To import test results, bind the package's `lsp_execute` command to a key (`{ "keys": ["ctrl+alt+t"],
+"command": "lsp_execute", "args": { "session_name": "camp-lsp", "command_name": "camp.test.importResults" } }`) and run it with
+no argument after `campc test --test-result-format json`.
 
 On Windows the command is `["C:\\Code\\camplang\\beta\\bin\\camp-lsp.exe"]`. Syntax highlighting for `.camp` is a separate
 `Camp.sublime-syntax` in Sublime's `Packages/User` folder; the beta ships none yet.
