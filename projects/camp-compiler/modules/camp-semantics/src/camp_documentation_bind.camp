@@ -50,6 +50,14 @@ struct DocumentationParse
 	escaped char[] work;
 	uint workLength;
 	uint unknownCount;
+	/// The names of the first unknown attributes, so a diagnostic can underline the attribute and not the comment.
+	fixed char[128] unknownNames;
+	uint unknownNameCount;
+	/// Where the next search of the comment's source for a reported name starts, for the attributes, the child names
+	/// and the links, so repeats are reported in order.
+	uint attributeCursor;
+	uint targetCursor;
+	uint linkCursor;
 	/// Set when the text is already in its lowered form (`%s` placeholders, `%%` for a percent sign), as the
 	/// string of a documentation attribute written with a `symbols:` list is.
 	bool lowered;
@@ -579,7 +587,7 @@ void documentationParseLines(DocumentationParse* parse, const char[] text, uint 
 						child = parse.contexts[current];
 						child.valid = false;
 						parse.contexts[current] = child;
-						parse.unknownCount++;
+						documentationNoteUnknown(parse, text, markerStart, markerEnd);
 					}
 					if (markerRest < contentEnd)
 						documentationAddLine(parse, current, text, markerRest, contentEnd);
@@ -597,7 +605,7 @@ void documentationParseLines(DocumentationParse* parse, const char[] text, uint 
 				current = documentationStartContext(parse, kind, known);
 				open = true;
 				if (!known)
-					parse.unknownCount++;
+					documentationNoteUnknown(parse, text, nameStart, nameEnd);
 				if (rest < trimmedEnd)
 					documentationAddLine(parse, current, text, rest, trimmedEnd);
 				handled = true;
@@ -625,6 +633,45 @@ void documentationParseLines(DocumentationParse* parse, const char[] text, uint 
 		documentationFinishContext(parse, current);
 }
 
+/// Counts one unknown attribute and keeps its name, when it fits, for the diagnostic.
+void documentationNoteUnknown(DocumentationParse* parse, const char[] text, uint start, uint end)
+{
+	uint slot = parse.unknownCount;
+	parse.unknownCount++;
+	if (slot >= 4 || end - start > 31)
+		return;
+	for (uint copy = start; copy < end; copy++)
+		parse.unknownNames[slot * 32 + copy - start] = text[copy];
+	parse.unknownNames[slot * 32 + end - start] = '\0';
+	parse.unknownNameCount = slot + 1;
+}
+
+/// Finds [name] as a whole word in the source of [block] at or after [cursor], with [lead] before it when it is not
+/// zero, and returns the span of the name alone. Returns [block] when the word is not written there, and moves [cursor]
+/// past a match so a repeated name is found in order.
+TextSpan documentationLocateWord(SyntaxTree* tree, TextSpan block, const char[] name, char lead, uint* cursor)
+{
+	const char[] source = tree.viewSource(block);
+	uint length = (uint)name.length;
+	if (length == 0)
+		return block;
+	for (uint at = *cursor; at + length <= (uint)source.length; at++)
+	{
+		if (source[at] != name[0])
+			continue;
+		bool same = true;
+		for (uint index = 1; index < length && same; index++)
+			same = source[at + index] == name[index];
+		if (!same || (at + length < (uint)source.length && documentationIsIdentifierPart(source[at + length]))
+			|| (lead != '\0' ? (at == 0 || source[at - 1] != lead)
+				: (at != 0 && documentationIsIdentifierPart(source[at - 1]))))
+			continue;
+		*cursor = at + length;
+		return { block.start + at, length };
+	}
+	return block;
+}
+
 /// Allocates the working storage for a comment of [length] characters.
 bool beginDocumentationParse(DocumentationParse* parse, uint length)
 {
@@ -634,6 +681,10 @@ bool beginDocumentationParse(DocumentationParse* parse, uint length)
 	parse.childCharCount = 0;
 	parse.workLength = 0;
 	parse.unknownCount = 0;
+	parse.unknownNameCount = 0;
+	parse.attributeCursor = 0;
+	parse.targetCursor = 0;
+	parse.linkCursor = 0;
 	DocumentationContext[] contexts = default;
 	DocumentationLinkSpan[] links = default;
 	char[] linkChars = default;
@@ -675,6 +726,7 @@ void endDocumentationParse(DocumentationParse* parse)
 
 /// Keeps one bound record, with its name and links, in the signature set.
 bool documentationAppendRecord(
+	SyntaxTree* tree,
 	SemanticSignatureSet* signatures,
 	SymbolIndex* symbols,
 	DocumentationParse* parse,
@@ -685,8 +737,7 @@ bool documentationAppendRecord(
 	bool named,
 	TextSpan span,
 	DocumentationIndex* index,
-	DocumentId document,
-	bool* unresolved)
+	DocumentId document)
 {
 	SemanticDocumentationDescriptor record = default;
 	record.symbol = symbol;
@@ -718,7 +769,13 @@ bool documentationAppendRecord(
 			target = span2.target;
 		else if (!documentationResolveLink(symbols, signatures, index, symbol, signature, document, linkText, 0,
 			(uint)linkText.length, &target))
-			*unresolved = true;
+		{
+			// Each unresolved link is reported at its own name.
+			TextSpan linkSpan = documentationLocateWord(tree, span, linkText, '[', &parse.linkCursor);
+			if (signatureRecordFailure(signatures, signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.UNRESOLVED_DOC_LINK, document, linkSpan)))
+				return false;
+		}
 		link.target = target;
 		if (!signatures.appendDocumentationLink(link))
 			return false;
@@ -730,6 +787,7 @@ bool documentationAppendRecord(
 /// Binds the records of one comment to the declaration at one-based position [targetPosition].
 /// Returns false only when memory ran out.
 bool documentationBindBlock(
+	SyntaxTree* tree,
 	SymbolIndex* symbols,
 	SemanticSignatureSet* signatures,
 	DocumentationIndex* index,
@@ -740,9 +798,26 @@ bool documentationBindBlock(
 	SymbolDescriptor target = symbols.getSymbol(targetPosition - 1);
 	SemanticSignatureId targetSignature = signatures.findBySymbol(target.id);
 	for (uint occurrence = 0; occurrence < parse.unknownCount; occurrence++)
+	{
+		TextSpan unknownSpan = blockSpan;
+		if (occurrence < parse.unknownNameCount)
+		{
+			// The `@` is part of what is wrong, so the span starts on it.
+			const char[] unknownName = parse.unknownNames[occurrence * 32..occurrence * 32 + 31];
+			uint nameLength = 0;
+			while (nameLength < 31 && unknownName[nameLength] != '\0')
+				nameLength++;
+			unknownSpan = documentationLocateWord(tree, blockSpan, unknownName[..nameLength], '@', &parse.attributeCursor);
+			if (unknownSpan.start != blockSpan.start || unknownSpan.length != blockSpan.length)
+			{
+				unknownSpan.start--;
+				unknownSpan.length++;
+			}
+		}
 		if (signatureRecordFailure(signatures, signatureSourceFailure(
-			SemanticSignatureDiagnosticCode.UNKNOWN_DOC_ATTRIBUTE, target.document, blockSpan)))
+			SemanticSignatureDiagnosticCode.UNKNOWN_DOC_ATTRIBUTE, target.document, unknownSpan)))
 			return false;
+	}
 	for (uint contextIndex = 0; contextIndex < parse.contextCount; contextIndex++)
 	{
 		DocumentationContext context = parse.contexts[contextIndex];
@@ -810,18 +885,15 @@ bool documentationBindBlock(
 			}
 			if (!found)
 			{
+				TextSpan targetSpan = documentationLocateWord(tree, blockSpan, childName, '\0', &parse.targetCursor);
 				if (signatureRecordFailure(signatures, signatureSourceFailure(
-					SemanticSignatureDiagnosticCode.UNRESOLVED_DOC_TARGET, target.document, blockSpan)))
+					SemanticSignatureDiagnosticCode.UNRESOLVED_DOC_TARGET, target.document, targetSpan)))
 					return false;
 				continue;
 			}
 		}
-		bool unresolved = false;
-		if (!documentationAppendRecord(signatures, symbols, parse, context, owner, ownerSignature, kind, named,
-			blockSpan, index, target.document, &unresolved))
-			return false;
-		if (unresolved && signatureRecordFailure(signatures, signatureSourceFailure(
-			SemanticSignatureDiagnosticCode.UNRESOLVED_DOC_LINK, target.document, blockSpan)))
+		if (!documentationAppendRecord(tree, signatures, symbols, parse, context, owner, ownerSignature, kind, named,
+			blockSpan, index, target.document))
 			return false;
 	}
 	return true;
@@ -1026,7 +1098,7 @@ bool documentationBindTree(
 		if (bound)
 		{
 			documentationParseLines(&parse, lines, length);
-			bound = documentationBindBlock(symbols, signatures, index, &parse, targetPosition, blockSpan);
+			bound = documentationBindBlock(tree, symbols, signatures, index, &parse, targetPosition, blockSpan);
 		}
 		endDocumentationParse(&parse);
 		within (default)
@@ -1418,7 +1490,7 @@ bool documentationBindAttributes(
 				parse.contexts[0] = first;
 			}
 			if (bound)
-				bound = documentationBindBlock(symbols, signatures, index, &parse, (uint)owner, attribute.span);
+				bound = documentationBindBlock(tree, symbols, signatures, index, &parse, (uint)owner, attribute.span);
 		}
 		endDocumentationParse(&parse);
 		within (default)
