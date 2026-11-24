@@ -113,8 +113,9 @@ to open it sends the custom request `camp/virtualDocument` with `{"uri": "camp-m
 
 ## Known gaps
 
-Symbol kinds are coarse: a field reports as a field, but a function and a property both report as a method or function
-(the query has no property kind yet), and a completion member that is not a field is always a function.
+Symbol kinds are coarse: a field reports as a field, but a function reports as a method or function, and a completion member
+that is neither a field nor a property is always a function. Completion offers a property (a getter or setter such as `getLength`
+declares `Length`) by its name; hover and definition know a property only as its accessors.
 
 An ad-hoc one-file project (no build file) is not analyzed yet. References are brought up to date on every analysis.
 Open documents of a referenced project do not reschedule the projects that consume it.
