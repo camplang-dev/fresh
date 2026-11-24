@@ -28,13 +28,23 @@ campc --version
 
 - **A build file:** `PROJECT.campbuild`, as above.
 - **Source files:** one or more `.camp` files or patterns in place of a build file. The project is the files, built with
-  the implicit standard library, named after the stem of the first one (`sources` when the first is a pattern); it is
+  the implicit standard library, named after the stem of the first one (`sources` when every one is a pattern); it is
   the build file `NAME.campbuild` that exists only as text, in the current directory (the directory of the first file
   when it is an absolute path), so the patterns are relative to that directory and `bin/` and the test result files go
-  beside it.
-  Mixing sources with a build file or a `.wir` is refused. A name that matches nothing, with no pattern among the
-  names, is refused with the bootstrap's message (`At least one source file pattern is required.`); a missing file
-  beside one that exists is reported by the build, where the bootstrap ignores it.
+  beside it. A name that is a pattern matches what the build file's pattern would.
+- **Build files are response files** (dev docs 02, "`.campbuild` Files"). A `.campbuild`, bare or as `@file`, expands in
+  place with the paths inside it rebased to its own directory, and combines with `.camp` sources and other build files
+  in any order: `campc run app.campbuild extra.camp`, `campc run extra.camp @app.campbuild`. The command line becomes
+  one build file that exists only as text, `@app.campbuild` and `extra.camp` on two lines, so `@other` and `@?optional`
+  includes, the implicit library and every rule of a build file apply to it. `@?file` on the command line is an
+  optional include. A build file named twice (`p.campbuild ./p.campbuild`) counts once. The first build file named is
+  where `bin/`, `bin/references` and the test result files go (`sub/bin` for `sub/app.campbuild extra.camp`), as the
+  bootstrap's do; a lone `.campbuild` or `@file` is the input itself, as before. The paths of one command line are all
+  relative to the current directory or all below the directory of the first one, when that is absolute. A `.wir` or
+  any other file named with them is refused (the bootstrap ignores it).
+- **A named file that does not exist is an error** (`the build file X was not found`, `the source file X was not
+  found`); the bootstrap ignores a missing one (dev BUG-627) and a missing `@file` on the command line, and beta never
+  does. `@?file` may be missing.
 - **Nothing:** the only `.campbuild` of the current directory, when it holds exactly one and no loose `.camp` file. A
   `.camp` file is never selected, so a directory with `p.campbuild` and the `x.camp` it lists is refused; with the
   sources in a subdirectory the one build file is used. The refusals are, with exit code 1 and the bootstrap's words:
@@ -43,6 +53,11 @@ campc --version
   files, so no implicit .campbuild target was selected.") and several `.campbuild` files ("Specify a .campbuild file.
   The current directory contains multiple .campbuild files."). `parse`, `analyze` and `metadata` take the same rule
   when they name no input (`analyze` takes only a source file, so it then says so); `api compare` always names two.
+
+Two build files with different `--name` or `--artifact` values: the bootstrap reports a conflict ("command line:
+--name conflicts with --name from command line.", dev docs 02: two conflicting values at the same precedence are a
+diagnostic); beta's build model takes the first value, inside one build file with its includes as well (Q-79). Paths
+that leave the current directory with `..` in a source pattern are refused by the build model, in a build file as well.
 
 Beta keeps its own design where it differs from the bootstrap: a build writes a portable `.wir` and still needs
 `-o OUTPUT.wir` for source files as for a build file, so `campc build hello.camp` does not write `bin/<target>/hello`;
