@@ -49,8 +49,10 @@ from a copy of its group folder, no standard library, the harness's global flags
 `analyze`, `metadata json`, `metadata camp` and `metadata emit`), the standard library with its tests and the three Ext
 packages (`build`, `test --list`, `metadata`), and the `probe-limits.sh` shapes (`build`). Each input is compiled in its
 own fixed directory below `tmp/BETA-022/cmpwork`, so no output depends on a temporary name; the only normalization is that
-the absolute repository and install-root paths in diagnostic text become `<repo>` and `<home>`. The install root is
-`tmp/BETA-022/home`, whose `lib/std` links to the library. Two records at one commit give identical manifests. The beta
+the absolute repository and install-root paths in diagnostic text become `<repo>` and `<home>`. The compiler under test is the
+installed `bin/campc` unless `--campc` names another; one that finds its own library (an installation beside its `bin`, or a
+`campc.ini` beside it) runs with no `CAMP_HOME`, and only one that cannot gets the scratch root `tmp/BETA-022/home`, whose
+`lib/std` links to the library. Two records at one commit give identical manifests. The beta
 compiler does not accept its own compiler and Waystone modules or the Ext sources yet (a rejection is recorded like any
 other result), and concurrent `campc build` runs of one module graph can crash (tix e24a), so the module builds are
 not in the corpus; `--with-modules` adds them for experiments. A full record takes about two minutes on macOS. The

@@ -6,7 +6,9 @@
 #   tools/compare-outputs.sh compare BASELINE [options]   record again, then list every input whose record differs
 #   tools/compare-outputs.sh list    [options]            print the input ids and exit
 # options:
-#   --campc PATH     the compiler under test (default: the Release build under projects/camp-compiler/bin/)
+#   --campc PATH     the compiler under test (default: the installed release, bin/campc, which finds lib/std/std.wir beside
+#                    its bin directory; a Debug compiler with its campc.ini is found the same way. A compiler that cannot
+#                    find its library gets CAMP_HOME set to a scratch root, tmp/BETA-022/home)
 #   --out DIR        where manifests live (default: tmp/BETA-022/outputs)
 #   --tag NAME       manifest directory name (default: the short commit hash, plus `-dirty` with tracked changes)
 #   --only TEXT      only the inputs whose id contains TEXT (repeatable)
@@ -67,6 +69,10 @@ def git(*a):
     return subprocess.run(['git', '-C', repo] + list(a), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
 
 if not campc:
+    for exe in ('campc', 'campc.exe'):
+        cand = os.path.join(repo, 'bin', exe)
+        if not campc and os.path.exists(cand): campc = cand
+if not campc:
     for name in ('clang-macos-x64_RELEASE', 'clang-linux-x64_RELEASE', 'msvc-windows-x64_RELEASE'):
         for exe in ('campc', 'campc.exe'):
             cand = os.path.join(repo, 'projects', 'camp-compiler', 'bin', name, exe)
@@ -82,6 +88,13 @@ if campc: campc = os.path.abspath(campc)
 goldens = os.path.join(repo, 'projects', 'camp-compiler', 'modules', 'camp-testsuite', 'goldens')
 work_root = os.path.join(repo, 'tmp', 'BETA-022', 'cmpwork')
 home = os.path.join(repo, 'tmp', 'BETA-022', 'home')
+# A compiler that finds its own library (an installation beside its bin directory, or a campc.ini beside it) needs no
+# CAMP_HOME and no scratch root.
+def finds_own_library():
+    folder = os.path.dirname(campc)
+    return (os.path.exists(os.path.join(folder, 'campc.ini'))
+            or os.path.exists(os.path.join(folder, '..', 'lib', 'std', 'std.wir')))
+own_library = bool(campc) and finds_own_library()
 FLAGS = ['-d TEST_TRUE=true', '-d TEST_TRUE_2=true', '-d TEST_FALSE=false', '-d TEST_FALSE_2=false']
 
 def read(path):
@@ -227,7 +240,8 @@ def process(item):
     cwd, build, source = prepare(item, work)
     steps = steps_for(item, build, source, work)
     env = dict(os.environ)
-    env['CAMP_HOME'] = home
+    if own_library: env.pop('CAMP_HOME', None)
+    else: env['CAMP_HOME'] = home
     # The compiler's commit is part of a build fingerprint, so two commits would differ in every image; a record names
     # one identity for every compiler it compares.
     env['CAMP_COMPILER_IDENTITY'] = 'compare-outputs'
@@ -246,9 +260,10 @@ def record_manifest(directory):
     if mode == 'list':
         for it in items: print(it[0])
         return None
-    os.makedirs(os.path.join(home, 'lib'), exist_ok=True)
-    link = os.path.join(home, 'lib', 'std')
-    if not os.path.islink(link): os.symlink(os.path.join(repo, 'projects', 'std-lib'), link)
+    if not own_library:
+        os.makedirs(os.path.join(home, 'lib'), exist_ok=True)
+        link = os.path.join(home, 'lib', 'std')
+        if not os.path.islink(link): os.symlink(os.path.join(repo, 'projects', 'std-lib'), link)
     if os.path.isdir(directory): shutil.rmtree(directory)
     os.makedirs(os.path.join(directory, 'diag'))
     start = time.time()
