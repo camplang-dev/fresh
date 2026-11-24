@@ -18,7 +18,41 @@ language server (`camp-lsp`) is its consumer; `campCliProjectListsFile` says whe
 campc build -o OUTPUT.wir PROJECT.campbuild
 campc run PROJECT.campbuild
 campc test PROJECT.campbuild --list
+campc run hello.camp
+campc --version
 ```
+
+### What a command works on
+
+`build`, `run` and `test` work on the same inputs the bootstrap's twins take (steering 54):
+
+- **A build file:** `PROJECT.campbuild`, as above.
+- **Source files:** one or more `.camp` files or patterns in place of a build file. The project is the files, built with
+  the implicit standard library, named after the stem of the first one (`sources` when the first is a pattern); it is
+  the build file `NAME.campbuild` that exists only as text, in the current directory (the directory of the first file
+  when it is an absolute path), so the patterns are relative to that directory and `bin/` and the test result files go
+  beside it.
+  Mixing sources with a build file or a `.wir` is refused. A name that matches nothing, with no pattern among the
+  names, is refused with the bootstrap's message (`At least one source file pattern is required.`); a missing file
+  beside one that exists is reported by the build, where the bootstrap ignores it.
+- **Nothing:** the only `.campbuild` of the current directory, when it holds exactly one and no loose `.camp` file. A
+  `.camp` file is never selected, so a directory with `p.campbuild` and the `x.camp` it lists is refused; with the
+  sources in a subdirectory the one build file is used. The refusals are, with exit code 1 and the bootstrap's words:
+  no `.campbuild` ("Specify a .campbuild file or source file. The current directory does not contain a .campbuild
+  file."), loose `.camp` files ("Specify a .campbuild file or source file. The current directory contains .camp source
+  files, so no implicit .campbuild target was selected.") and several `.campbuild` files ("Specify a .campbuild file.
+  The current directory contains multiple .campbuild files."). `parse`, `analyze` and `metadata` take the same rule
+  when they name no input (`analyze` takes only a source file, so it then says so); `api compare` always names two.
+
+Beta keeps its own design where it differs from the bootstrap: a build writes a portable `.wir` and still needs
+`-o OUTPUT.wir` for source files as for a build file, so `campc build hello.camp` does not write `bin/<target>/hello`;
+`run` interprets the program, so it writes nothing under `bin/`; and the bootstrap's `cover`, `dump`, `restore` and
+`package` commands have no beta twin.
+
+`campc --version` prints one line, `v<version>+<commit>`, and needs no project and no `CAMP_HOME`. The version number
+is `campCliVersionNumber()` in `src/camp_cli_compiler_identity.camp` (`0.1.0-beta`); the commit is the first word of
+`campc.stamp` beside the compiler (`tools/stamp-compiler.sh`; `+dirty` is kept), and `dev` when there is no stamp or it
+says `unknown`. `campc help` lists the option.
 
 `build` loads the closed static project graph through the existing build-model
 loader, compiles the closed project, and writes verified portable WIR by
