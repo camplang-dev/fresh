@@ -113,8 +113,8 @@ to open it sends the custom request `camp/virtualDocument` with `{"uri": "camp-m
 
 ## Known gaps
 
-Symbol kinds are coarse: a field reports as a method or function (the query does not tell them apart yet), and a
-completion member is always a function.
+Symbol kinds are coarse: a field reports as a field, but a function and a property both report as a method or function
+(the query has no property kind yet), and a completion member that is not a field is always a function.
 
 An ad-hoc one-file project (no build file) is not analyzed yet. References are brought up to date on every analysis.
 Open documents of a referenced project do not reschedule the projects that consume it.
