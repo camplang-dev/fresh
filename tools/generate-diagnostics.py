@@ -291,7 +291,7 @@ def stage_file(stage, members):
     return ''.join(out)
 
 
-def service_file(shared, diagnostics):
+def service_file(shared, diagnostics, members):
     out = ['namespace Camp;\n\n', GENERATED, '\n']
     out.append(doc(SERVICE_CODE_DOC))
     out.append('export enum CompilerDiagnosticCode\n{\n')
@@ -335,6 +335,14 @@ def service_file(shared, diagnostics):
                 if kind == key:
                     out.append('\t\tcase %s: return %s;\n' % (member, d['code']))
         out.append('\t\tdefault: return %s;\n\t}\n}\n' % (default if '(' in default else default))
+        if default == 'SEMANTIC_INVALID' and stage is not None:
+            # A failure that falls to the catch-all names the stage code behind it.
+            out.append('\n')
+            out.append(doc('Names the member of `%s` that `%s` maps to the catch-all diagnostic.' % (enum, function)))
+            out.append('internal const char[] %sName(%s code)\n{\n\tswitch (code)\n\t{\n' % (function[:-len('Code')] if function.endswith('Code') else function, enum))
+            for name, lines, ordinal in sorted(members[stage], key=lambda e: e[2]):
+                out.append('\t\tcase %s: return %s;\n' % (name, quote(name)))
+            out.append('\t\tdefault: return "";\n\t}\n}\n')
         if len(entry) >= 7:
             messagefn, messagedefault = entry[6]
             out.append('\n')
@@ -369,7 +377,7 @@ def main():
         number(entries)
     number(shared + [d['messagenum'] for d in diagnostics if d['messagenum']])
     check(shared, members, diagnostics)
-    files = {SERVICE_FILE: service_file(shared, diagnostics)}
+    files = {SERVICE_FILE: service_file(shared, diagnostics, members)}
     for stage, (path, _, _, _) in STAGES.items():
         files[path] = stage_file(stage, members)
     stale = []
