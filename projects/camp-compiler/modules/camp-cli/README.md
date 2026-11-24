@@ -150,7 +150,10 @@ own log output goes to the error stream. An `assert(...)` in a test body, or in 
 the test with the message and the file and line of the call. `--test-result-format text|json|text,json` (default
 `text,json`) chooses the stdout report (`text`) and whether the results file is written (`json`);
 `--test-output-dir DIR` writes `NAME.camp-test-manifest.json` and `NAME.camp-test-results.json` to `DIR`
-instead of the artifact directory, in the bootstrap's formats. A test project can be the project that holds the tests or a separate
+instead of the artifact directory, in the bootstrap's formats. Without it, the default results file is
+`NAME.camp-test-results.json` in the artifact directory `bin/<artifact directory name>` beside the build file (see
+"Artifact directory"), where `NAME` is the build file's name without its extension; `camp-lsp`'s `camp.test.importResults`
+command with no argument reads that file. A test project can be the project that holds the tests or a separate
 project that references the production project; only the root module sees `@test` and `@testonly`.
 
 ### Artifact directory

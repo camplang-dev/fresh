@@ -43,6 +43,11 @@ A project with a source that names `TEST_MODULE` is analyzed as a test build, so
 listed; a test whose signature the runner cannot call is a warning. `workspace/executeCommand` `camp.test.importResults`
 takes the path of the file a `campc test --test-result-format json` run wrote (or `null` to forget them) and publishes
 one error per failed test at its `sourcefile` and `sourceline` (source `camp-test`); a change to that file drops them.
+With no argument (or an empty list) the command imports the default results file of the project of each open document:
+`NAME.camp-test-results.json` in the folder of `bin/` beside the build file whose name ends in `_TEST`, which is where a
+plain `campc test` writes it (an editor can run the command without a file chooser). When a project has no such file the
+command does nothing and the trace's `import` event has count 0; a project with several test folders imports the first the
+system lists, so name the file to choose one, and a run that used `--test-output-dir` is imported by naming its file.
 The server watches no file.
 
 Requests wait until every message already received has been handled: a `$/cancelRequest` among them answers the
