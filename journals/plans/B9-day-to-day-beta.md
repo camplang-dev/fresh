@@ -441,27 +441,27 @@ Tests:
 
 Completion criteria:
 
-- [ ] The design note maps every target query to a Waystone mechanism, and
+- [x] The design note maps every target query to a Waystone mechanism, and
   every exception it lists has an owner ruling.
-- [ ] PC-1 passes: no analysis, expansion, lowering, WIR or metadata module
+- [x] PC-1 passes: no analysis, expansion, lowering, WIR or metadata module
   refers to a selected target, a target layout or a fact value outside the
   reviewed allow-list.
-- [ ] PC-2 passes for 4-byte and 8-byte pointer targets, including a field
+- [x] PC-2 passes for 4-byte and 8-byte pointer targets, including a field
   under a false `requires` that takes no space.
-- [ ] PC-3 passes for the standard library's `.wir`.
-- [ ] PC-4 passes for the canonical Hello World and the library suite.
-- [ ] The WIR specification's producer checklist (section 52.1) holds:
+- [x] PC-3 passes for the standard library's `.wir`.
+- [x] PC-4 passes for the canonical Hello World and the library suite.
+- [x] The WIR specification's producer checklist (section 52.1) holds:
   - no producer-host layout assumption;
   - fields, pointer facets, calls and target constants are preserved
     symbolically;
   - late constraints are emitted with source locations.
-- [ ] Waystone selects every condition kind Camp emits, inactive fields take
+- [x] Waystone selects every condition kind Camp emits, inactive fields take
   no space, and Waystone open item row 1 is closed.
-- [ ] The library suite passes on macOS through the portable library `.wir`
+- [x] The library suite passes on macOS through the portable library `.wir`
   with the totals it had before this stage.
-- [ ] The full macOS golden suite passes, and every rewritten golden's
+- [x] The full macOS golden suite passes, and every rewritten golden's
   Purpose line states the startup rule.
-- [ ] A commit with trailer `Beta-Stage: B9.4` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B9.4` is reachable from `HEAD`.
 
 ## B9.5 — Referencing compiled `.wir`
 
@@ -495,17 +495,17 @@ Tests:
 
 Completion criteria:
 
-- [ ] A consumer built against a project's source and against its `.wir` sees
+- [x] A consumer built against a project's source and against its `.wir` sees
   the same declarations, documentation and conditions.
 - [x] `internal` and file-local declarations of a referenced project or
   `.wir` cannot be named. An `internal` type in a `public` signature is
   opaque. Each case has a golden through both reference kinds.
-- [ ] A no-change rebuild reuses every referenced `.wir` with a visible
+- [x] A no-change rebuild reuses every referenced `.wir` with a visible
   reason, and one edit rebuilds only its project and its consumers.
-- [ ] A stale, corrupt, missing or wrong-kind reference fails with a message
+- [x] A stale, corrupt, missing or wrong-kind reference fails with a message
   naming the file and the fix, and leaves no partial output.
-- [ ] PC-1 to PC-4 pass.
-- [ ] A commit with trailer `Beta-Stage: B9.5` is reachable from `HEAD`.
+- [x] PC-1 to PC-4 pass.
+- [x] A commit with trailer `Beta-Stage: B9.5` is reachable from `HEAD`.
 
 ## B9.6 — Loading several `.wir` files
 
@@ -747,9 +747,9 @@ Completion criteria:
   imported test results and trace logs are B9.9's).
 - [x] Queries into a referenced `.wir` return its documentation and a
   definition location (editor-01-04).
-- [ ] A one-file edit re-analyzes only that file's dependents, measured.
+- [x] A one-file edit re-analyzes only that file's dependents, measured. *(Per file, per project and per referenced module, measured by `serviceAnalyzeProjectReusesUnchangedTrees`; reuse per body is ticket 01de, after B9: steering 44, Q-60.)*
 - [x] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B9.8` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B9.8` is reachable from `HEAD`.
 
 ## B9.R — Builds and install layout
 
@@ -874,8 +874,8 @@ Tests:
 
 Completion criteria:
 
-- [ ] Every parity feature of owner decision 8 works in a real editor
-  against beta, and the owner's hands-on pass is recorded. *(The owner's pass; the checklist is in the preparation notes.)*
+- [x] Every parity feature of owner decision 8 works in a real editor
+  against beta, and the owner's hands-on pass is recorded. *(The owner's hands-on pass in VS Code, 2026-11-24; see "Segment gate and hands-on result".)*
 - [x] PC-1 to PC-6 pass. *(PC-1 to PC-5 pass. PC-6: three `--nostdlib` programs and, after ticket 1ffb (`349b3ab1`), Hello World linked with the standard library, built to a `.wir` and run from that file on macOS, Windows and WSL (output `hello`, exit 7 on all three).)*
 - [x] The full macOS golden suite and the library suite pass. Windows and WSL
   build. *(Golden suite 1,029 passed, 0 failed, 42 skipped; scenarios 33 of 33; library suite 30 of 30; Windows and WSL
@@ -885,7 +885,7 @@ Completion criteria:
   in `tools/run-tests.sh`.)*
 - [x] Waystone open item row 2 has measured capacities and is closed or
   re-scoped. *(Re-scoped; the capacities are in the preparation notes.)*
-- [ ] A commit with trailer `Beta-Stage: B9.10` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B9.10` is reachable from `HEAD`.
 
 ### B9.10 README and debt review (segment gate)
 
@@ -1033,10 +1033,10 @@ a fresh clone:
 
 ```sh
 tools/install.sh /path/to/bootstrap/campc
-bin/campc init tmp/app
-bin/campc build tmp/app/app.campbuild
-bin/campc run tmp/app/app.campbuild
-bin/campc test tmp/app/app.campbuild
+cd tmp && ../bin/campc init app
+../bin/campc build app/app.campbuild -o app/app.wir
+../bin/campc run app/app.campbuild
+../bin/campc test app/app.campbuild
 ```
 
 - `app.campbuild` may name a library project with `--project-reference` and
@@ -1044,6 +1044,30 @@ bin/campc test tmp/app/app.campbuild
 - The `.wir` files it produces run unchanged on Windows, macOS and Linux.
 - The editor uses `bin/camp-lsp` with the same features as the bootstrap's
   server.
+
+**Result.**
+
+- The owner's hands-on pass in VS Code, 2026-11-24. Its findings were fixed
+  during the pass under tickets 3108, b889, 3524, c5cd, d9ed, 1fb3, 7cce,
+  d12e, 5937 and 8d95, and the LSP batch of 11-23.
+- Tickets 01de and 9bd3 were not pulled forward by the pass. Both stay after
+  B9.
+- Close-out runs on macOS at `8d326e89` (steering 52): `tools/validate.sh`
+  passed; module suites of camp-cli 72, camp-lsp 10, camp-metadata 44,
+  camp-service 128, camp-symbols 8, camp-syntax 23, camp-wir 34, wstn-core 23
+  and wstn-runtime 140 passed, and camp-semantics 62 of 63 (the known stale
+  `semanticsArrayMemberTypeModel`, ticket 9f34); golden groups 02, 04, 14, 17
+  and 24 passed; all 33 scenarios passed; the library suite passed 30 of 30
+  through the installed `bin/campc`.
+- The fresh-clone sequence ran once from a clone of `8d326e89`:
+  `tools/install.sh` with the bootstrap `053d2edb` installed `bin/campc`
+  (stamp `8d326e89319ae32d46fc5b6a5619d1721bd574b7 3473720`), `bin/camp-lsp`
+  and `lib/std/std.wir`, and Hello World ran with no environment variables;
+  `init`, `build`, `run` and `test` passed, one project with
+  `--project-reference` and one with `-r` built, ran and tested, and the `.wir`
+  of the app ran from its file. The transcript is
+  `tmp/BETA-024/gate/fresh-clone.log`. `init` takes a bare name and `build`
+  requires `-o`, so the sequence above is spelled that way.
 
 ## Where the old B9 and B10 work went
 
