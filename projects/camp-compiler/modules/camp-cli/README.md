@@ -271,7 +271,7 @@ enabled implicitly. Neither option changes the semantic result.
 `metadata emit` writes a complete metadata-only WIR artifact containing the
 versioned `camp.api` and `camp.wir-map` sets. `metadata json` opens the same
 artifact shape from source or WIR and writes its deterministic JSON projection
-only to the requested output stream. `metadata json --max-declarations COUNT`
+only to the requested output stream; after the declarations it lists the `camp.flags` rows (name, default, configured and active formula, declaring and configuring module) and the `camp.imports` rows (alias, library, condition, declaring module, whether the build named a file) as the arrays `flags` and `imports`, empty when the image has none. `metadata json --max-declarations COUNT`
 and `--max-bytes BYTES` bound that projection. `metadata camp` prints the same metadata as
 Camp source: the declarations a consumer can see, in source order, as `extern` forms without
 bodies, to standard output or to `--output FILE`. `--visibility export` prints only exported
