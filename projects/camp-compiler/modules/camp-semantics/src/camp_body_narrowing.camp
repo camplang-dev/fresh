@@ -1,0 +1,233 @@
+namespace Camp;
+
+/// Reports whether [type], through qualifiers and pointers, is a type alias selected by a target fact
+/// whose arms are not all one type: a bound-width integer or a bound struct, callable newtype, character
+/// or string.
+internal bool bodyTypeIsBound(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	for (uint depth = 0; depth < 8 && !type.isNone(); depth++)
+	{
+		SemanticTypeId bare = semanticBoundOperandType(state.types, type);
+		SemanticTypeKind kind = state.types.typeKind(bare);
+		if (kind == SemanticTypeKind.BOUND_INTEGER || kind == SemanticTypeKind.BOUND_TYPE)
+			return true;
+		if (kind != SemanticTypeKind.POINTER)
+			return false;
+		type = state.types.typeRef(bare).relatedType;
+	}
+	return false;
+}
+
+/// Reports whether [type], through qualifiers and pointers, is a bound type other than an integer: the
+/// kinds whose members, construction and calls differ by arm.
+internal bool bodyTypeIsBoundAggregateOrCallable(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	for (uint depth = 0; depth < 8 && !type.isNone(); depth++)
+	{
+		SemanticTypeId bare = semanticBoundOperandType(state.types, type);
+		SemanticTypeKind kind = state.types.typeKind(bare);
+		if (kind == SemanticTypeKind.BOUND_TYPE)
+		{
+			SemanticBoundCategory category = semanticBoundArmCategory(state.types,
+				state.types.getBoundArm(bare, 0).getArmType());
+			return category == SemanticBoundCategory.STRUCT || category == SemanticBoundCategory.FIXED_STRUCT
+				|| category == SemanticBoundCategory.FN || category == SemanticBoundCategory.DELEGATE;
+		}
+		if (kind != SemanticTypeKind.POINTER)
+			return false;
+		type = state.types.typeRef(bare).relatedType;
+	}
+	return false;
+}
+
+/// Reports whether the node [expression] has a bound aggregate or callable type.
+bool bodyNodeIsBoundAggregateOrCallable(SemanticBodyBindState* state, SyntaxNodeDescriptor expression)
+{
+	if (expression.id == (SyntaxId)0)
+		return false;
+	SemanticBoundExpressionDescriptor described = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, expression,
+		state.locals.range(0, state.locals.count), state.signature, state.constants);
+	return bodyTypeIsBoundAggregateOrCallable(state, described.type);
+}
+
+/// Reports a use that needs one concrete type, though the type it names is selected by a target fact:
+/// a call through a bound callable value, a method call on a bound receiver, a construction of a bound
+/// struct, an overload choice made by a bound argument and `typenameof` of a bound type.
+internal void validateSemanticNarrowing(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor node,
+	SemanticBoundExpressionDescriptor expression)
+{
+	if (node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
+	{
+		if (bodyTypeIsBoundAggregateOrCallable(state, expression.type))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ALIAS_NARROWING_REQUIRED, node.span);
+		return;
+	}
+	if (node.kind != SyntaxNodeKind.POSTFIX_EXPRESSION)
+		return;
+	SyntaxNodeDescriptor call = bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0);
+	if (call.id == (SyntaxId)0)
+		return;
+	SyntaxNodeDescriptor callee = bodyFirstDirectNode(state.tree, node);
+	if (callee.id == (SyntaxId)0)
+		return;
+	// A call through a value whose type is a bound `fn` or `delegate` newtype.
+	if (bodyNodeIsBoundAggregateOrCallable(state, callee))
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ALIAS_NARROWING_REQUIRED, node.span);
+		return;
+	}
+	// A method call on a bound receiver.
+	if (callee.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+		&& bodyDirectNode(state.tree, callee, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0
+		&& bodyNodeIsBoundAggregateOrCallable(state, bodyFirstDirectNode(state.tree, callee)))
+	{
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ALIAS_NARROWING_REQUIRED, node.span);
+		return;
+	}
+	// An overload selector parameter reads the type of its argument, which a bound type does not settle.
+	if (expression.getSelectedSignature().isNone())
+		return;
+	SemanticSignatureDescriptor* called = state.signatures.signatureRef(expression.getSelectedSignature());
+	if (called.getOverloadSelectorOrdinal() < 0)
+		return;
+	SyntaxNodeDescriptor arguments = bodyDescendantNode(state.tree, call, SyntaxNodeKind.ARGUMENT_LIST, 0);
+	SyntaxNodeDescriptor selector = bodyNthDirectExpression(state.tree,
+		bodyDirectNode(state.tree, arguments, SyntaxNodeKind.ARGUMENT, (uint)called.getOverloadSelectorOrdinal()), 0);
+	if (selector.id == (SyntaxId)0)
+		return;
+	SemanticBoundExpressionDescriptor selected = describeSemanticExpression(
+		state.types, state.signatures, state.symbols, state.tree, selector,
+		state.locals.range(0, state.locals.count), state.signature, state.constants);
+	if (bodyTypeIsBound(state, selected.type))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ALIAS_NARROWING_REQUIRED, selector.span);
+}
+
+/// Reports a by-value local of a bound struct some arm of which has a destructor, whose implicit cleanup
+/// would differ by arm.
+internal void validateSemanticBoundCleanup(SemanticBodyBindState* state)
+{
+	for (uint index = 0; index < state.locals.count; index++)
+	{
+		SemanticLocalRecord* local = state.locals.at(index);
+		SemanticTypeId bare = semanticBoundOperandType(state.types, local.type);
+		if (local.parameterOrdinal != 0 || state.types.typeKind(bare) != SemanticTypeKind.BOUND_TYPE)
+			continue;
+		bool cleanup = false;
+		uint armCount = state.types.getBoundArmCount(bare);
+		for (uint arm = 0; arm < armCount && !cleanup; arm++)
+		{
+			SymbolId owner = state.types.typeRef(state.types.getBoundArm(bare, arm).getArmType()).symbol;
+			for (uint signature = 0; signature < state.signatures.getSignatureCount() && !cleanup; signature++)
+			{
+				SemanticSignatureDescriptor* candidate = state.signatures.signatureRefAt(signature);
+				cleanup = candidate.getOwner() == owner && candidate.getKind() == SemanticCallableKind.DESTRUCTOR;
+			}
+		}
+		if (cleanup)
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.ALIAS_NARROWING_REQUIRED,
+				local.declarationSpan);
+	}
+}
+
+/// Starts the narrowing context of the body [state] binds: the `configured(...)` guards and `requires` scopes
+/// around its code, by source range. A bound type is read as the arm the guards around a use prove.
+/// @remarks Only a body that is itself guarded or that holds a `configured` query pays for the projection.
+internal void semanticBeginBodyNarrowing(SemanticBodyBindState* state)
+{
+	state.types.endNarrowing();
+	if (state.tree == null || !bodyMayBeGuarded(state))
+		return;
+	fixed SyntaxConfigurationValue[SEMANTIC_CONFIGURATION_VALUE_CAPACITY] atoms = default;
+	uint atomCount = state.types.copyConfigurationValues(atoms);
+	char[] source = within (default) new char[state.tree.getSourceLength()];
+	uint required = 0;
+	if (source.elements == null || state.tree.copySource(
+		{ 0, state.tree.getSourceLength() }, source, out required) != OperationStatus.OK)
+	{
+		within (default) delete source;
+		return;
+	}
+	ConditionalProjectionCreateResult projected = within (default) projectConditionalSource(source, atoms[..atomCount]);
+	if (!projected.succeeded())
+	{
+		within (default) delete source;
+		return;
+	}
+	ConditionalProjection* projection = projected.projection;
+	state.types.beginNarrowing((nuint)state.tree);
+	TextSpan body = state.body.span;
+	for (uint index = 0; index < projection.getRegionCount(); index++)
+	{
+		ConditionalRegionDescriptor region = projection.getRegion(index);
+		bool covers = region.contentSpan.start <= body.start
+			&& region.contentSpan.start + region.contentSpan.length >= body.start + body.length;
+		bool inside = region.contentSpan.start >= body.start
+			&& region.contentSpan.start + region.contentSpan.length <= body.start + body.length;
+		if ((!covers && !inside) || region.formula == 0)
+			continue;
+		fixed char[SEMANTIC_NARROW_TEXT_CAPACITY] text = default;
+		uint length = 0;
+		if (!semanticNarrowFormulaText(projection, source, region.formula, text[..], &length, 0))
+			continue;
+		if (!state.types.addNarrowRegion(region.contentSpan, text[..length]))
+			break;
+	}
+	within (default) delete projection;
+	within (default) delete source;
+}
+
+internal inline uint SEMANTIC_NARROW_TEXT_CAPACITY = 256;
+
+/// Appends [text] to [buffer]; false when it does not fit.
+bool semanticNarrowAppend(char[] buffer, uint* length, const char[] text)
+{
+	if (*length + text.length > buffer.length)
+		return false;
+	for (nuint index = 0; index < text.length; index++)
+		buffer[*length + (uint)index] = text[index];
+	*length += (uint)text.length;
+	return true;
+}
+
+/// Prints the projection formula [formula] as a requirement over its atoms; false for an exclusive or, a formula too
+/// deep or one that does not fit.
+bool semanticNarrowFormulaText(
+	ConditionalProjection* projection,
+	const char[] source,
+	uint formula,
+	char[] buffer,
+	uint* length,
+	uint depth)
+{
+	if (depth > 12)
+		return false;
+	ConditionalFormulaDescriptor node = projection.getFormula(formula);
+	if (node.kind == ConditionalFormulaKind.TRUE)
+		return semanticNarrowAppend(buffer, length, "true");
+	if (node.kind == ConditionalFormulaKind.FALSE)
+		return semanticNarrowAppend(buffer, length, "false");
+	if (node.kind == ConditionalFormulaKind.ATOM)
+		return semanticNarrowAppend(buffer, length,
+			source[node.atomSpan.start..node.atomSpan.start + node.atomSpan.length]);
+	if (node.kind == ConditionalFormulaKind.NOT)
+		return semanticNarrowAppend(buffer, length, "!(")
+			&& semanticNarrowFormulaText(projection, source, node.first, buffer, length, depth + 1)
+			&& semanticNarrowAppend(buffer, length, ")");
+	if (node.kind == ConditionalFormulaKind.XOR)
+		return false;
+	return semanticNarrowAppend(buffer, length, "(")
+		&& semanticNarrowFormulaText(projection, source, node.first, buffer, length, depth + 1)
+		&& semanticNarrowAppend(buffer, length, node.kind == ConditionalFormulaKind.AND ? ") && (" : ") || (")
+		&& semanticNarrowFormulaText(projection, source, node.second, buffer, length, depth + 1)
+		&& semanticNarrowAppend(buffer, length, ")");
+}
+
+/// Reports whether the body holds a `configured` query, the only guard narrowing reads inside a body. A `requires`
+/// scope written outside the body is not read yet, which keeps a body without a query free of the projection.
+bool bodyMayBeGuarded(SemanticBodyBindState* state)
+{
+	return state.tree.nodeContainsWord(state.body.id, SyntaxWord.CONFIGURED);
+}
