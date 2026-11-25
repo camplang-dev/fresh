@@ -90,6 +90,10 @@ allocate an inactive global or rodata record.
 
 A `BOUND_ARM` type record (specification section 9.2.1) carries a type condition (kind 1, owner 0) holding its predicate. The binder takes the first arm of a `BOUND_INT` list whose condition is active, so the arms of one list are ordered alternatives and not exclusive predicates; the last arm has no attachment. The reference rule does not apply to the link from a head to its arms.
 
+## Bound struct arms
+
+A `BOUND_STRUCT_ARM` type record (specification section 9.2.2) carries a type condition (kind 1, owner 0) holding its predicate, and the binder takes the first arm of a `BOUND_STRUCT` list whose condition is active, as it does for a bound-width integer. The struct an arm names is bound whether or not its arm is active: only the head's choice depends on the condition.
+
 ## `BR.BOUND`
 
 `BR.BOUND` (`ASBX`: `a` is zero and unused, `sbx` is the displacement of the taken target) is a

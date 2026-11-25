@@ -357,6 +357,12 @@ Binding takes the first arm of the list whose condition is active and binds the 
 
 A bound-width integer's signedness is the signedness its arms agree on. `LOG` of kind signed or unsigned requires it; the kinds hex and bool accept any list. A list that mixes signed and unsigned arms is not accepted by the instructions that depend on signedness.
 
+### 9.2.2 Bound struct types
+
+A bound struct is a struct whose aggregate the target chooses at binding from an ordered list of arms, as a bound-width integer chooses its primitive. It is two type kinds in the `TYPES` section: `BOUND_STRUCT` (kind 8), the type that fields, registers, parameters, return types, pointers and array elements name, and `BOUND_STRUCT_ARM` (kind 9), one arm. A `BOUND_STRUCT` record's `relatedType` is the first arm and its other slots are zero. A `BOUND_STRUCT_ARM` record names a `STRUCT` type in its `firstField` slot, the next arm in `relatedType` (zero for the last arm) and a type condition (conditions v1, kind 1, owner 0) holding the arm's predicate; its other slots are zero. The last arm has no condition and is therefore active on every target. The struct an arm names is an ordinary struct and may be named elsewhere.
+
+Binding takes the first arm of the list whose condition is active and binds the head as a struct with the size, alignment, execution class and field range of that arm's struct. A field is named through the struct that owns it, so a block that reads or writes a field of one arm holds only where that arm is active. Nothing after binding sees a bound struct. A list with no active arm is the bind error `BOUND_TYPE_NO_ARM`. An arm is never bound, referenced by a register, field, parameter, return, pointer or array type, or named by more than one list; the verifier reports `BOUND_TYPE_INVALID` for these, for an arm that does not name a struct, for a list longer than 16, and for an arm other than the last without a condition.
+
 `b1` is an internal value type, not an addressable C object type. Comparisons and Boolean conversions produce `b1`. Storing to a `_Bool` object uses conversion to `c_bool` and the target's object representation.
 
 ## 9.3 Enumerations
