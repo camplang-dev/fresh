@@ -10,6 +10,8 @@ internal struct SemanticAliasCallArms
 {
 	fixed SemanticAliasCallArm[SEMANTIC_ALIAS_CALL_ARM_LIMIT] arms;
 	fixed SemanticNameReference[SEMANTIC_ALIAS_CALL_ARM_LIMIT] targets;
+	/// Where each arm's name was resolved, which is where a call resolves it.
+	fixed SemanticAliasChoice[SEMANTIC_ALIAS_CALL_ARM_LIMIT] choices;
 	uint count;
 	/// Some arm before the last is chosen by a target fact, so the alias is target-selected.
 	bool selectedByTarget;
@@ -18,7 +20,8 @@ internal struct SemanticAliasCallArms
 /// Reads the arms of the function alias [declared] that the build does not refute, in order, up to the first that is
 /// always chosen. Returns false when [declared] is not a function alias or has too many arms.
 /// @remarks The arms were recorded when the alias was bound, so an alias a module exports reads the same as one
-/// declared beside its caller.
+/// declared beside its caller. An arm that names another function alias stands for that alias's arms, each under the
+/// condition of the arm that names the alias and its own.
 bool semanticReadAliasCallArms(
 	SemanticTypeSystem* types,
 	SymbolIndex* symbols,
@@ -33,29 +36,87 @@ bool semanticReadAliasCallArms(
 		return false;
 	arms.count = 0;
 	arms.selectedByTarget = false;
-	for (uint index = 0; index < types.getAliasChoiceCount(); index++)
+	bool done = false;
+	if (!semanticAppendAliasCallArms(types, aliasType, default, true, arms, &done, 0))
+		return false;
+	return arms.count != 0;
+}
+
+/// Reports whether [choice] of the alias [aliasType] names another alias rather than a function.
+bool semanticAliasChoiceIsChain(SemanticTypeSystem* types, SemanticAliasChoice choice, SemanticTypeId aliasType) =>
+	choice.getAliasType() == aliasType && !choice.isSpecAlternative() && !choice.getTarget().isNone()
+		&& types.typeRef(choice.getTarget()).kind == SemanticTypeKind.ALIAS;
+
+/// Appends to [arms] the arms of the alias [aliasType] that the build does not refute, each under [outer], the
+/// condition of the arms that reached this alias ([outerAlways] when nothing but the build's values decides it).
+/// Sets [done] once an arm that is always chosen ends the search. Returns false when an arm does not fit.
+bool semanticAppendAliasCallArms(
+	SemanticTypeSystem* types,
+	SemanticTypeId aliasType,
+	const char[] outer,
+	bool outerAlways,
+	SemanticAliasCallArms* arms,
+	bool* done,
+	uint depth)
+{
+	if (depth > 8)
+		return false;
+	for (uint index = 0; index < types.getAliasChoiceCount() && !*done; index++)
 	{
 		SemanticAliasChoice choice = types.getAliasChoice(index);
-		if (!semanticAliasChoiceIsCallable(choice, aliasType))
+		bool callable = semanticAliasChoiceIsCallable(choice, aliasType);
+		bool chain = semanticAliasChoiceIsChain(types, choice, aliasType);
+		if (!callable && !chain)
 			continue;
 		uint tristate = types.requirementTristate(choice.getRequirement());
 		if (tristate == SEMANTIC_REQUIREMENT_FALSE)
 			continue;
+		// The requirement of this arm within the arms that reached it.
+		fixed char[SEMANTIC_TYPE_NAME_CAPACITY] combined = default;
+		uint combinedLength = 0;
+		bool always = outerAlways && tristate == SEMANTIC_REQUIREMENT_TRUE;
+		// A requirement the build's values already hold decides nothing at run time.
+		const char[] part = tristate == SEMANTIC_REQUIREMENT_TRUE ? default : choice.getRequirement();
+		if (outer.length != 0 && part.length != 0)
+		{
+			if (!semanticAliasAppend(combined[..], &combinedLength, "(")
+				|| !semanticAliasAppend(combined[..], &combinedLength, outer)
+				|| !semanticAliasAppend(combined[..], &combinedLength, ") && (")
+				|| !semanticAliasAppend(combined[..], &combinedLength, part)
+				|| !semanticAliasAppend(combined[..], &combinedLength, ")"))
+				return false;
+		}
+		else if (outer.length != 0)
+		{
+			if (!semanticAliasAppend(combined[..], &combinedLength, outer))
+				return false;
+		}
+		else if (!semanticAliasAppend(combined[..], &combinedLength, part))
+			return false;
+		if (chain)
+		{
+			if (!semanticAppendAliasCallArms(types, choice.getTarget(), combined[..combinedLength], always, arms, done,
+				depth + 1))
+				return false;
+			continue;
+		}
 		if (arms.count >= SEMANTIC_ALIAS_CALL_ARM_LIMIT)
 			return false;
 		semanticReadAliasChoiceArm(choice, &arms.targets[arms.count]);
+		arms.choices[arms.count] = choice;
 		SemanticAliasCallArm arm = default;
-		if (tristate != SEMANTIC_REQUIREMENT_TRUE)
+		if (combinedLength != 0)
 		{
-			if (!types.storeName(choice.getRequirement(), out arm.storedRequirement))
+			if (!types.storeName(combined[..combinedLength], out arm.storedRequirement))
 				return false;
-			arms.selectedByTarget = true;
 		}
+		if (tristate != SEMANTIC_REQUIREMENT_TRUE || !outerAlways)
+			arms.selectedByTarget = true;
 		arms.arms[arms.count++] = arm;
-		if (tristate == SEMANTIC_REQUIREMENT_TRUE)
-			break;
+		if (always)
+			*done = true;
 	}
-	return arms.count != 0;
+	return true;
 }
 
 /// Appends [text] to [buffer] at [length]; false when it does not fit.
@@ -121,6 +182,10 @@ bool semanticAliasSlotsAgree(
 	return types.boundTypeCoversSlots(arms, cores[..], count);
 }
 
+/// Reports whether [kind] is one a function alias arm can have; a constructor or destructor never is.
+bool semanticAliasArmKindIsMethodLike(SemanticCallableKind kind) =>
+	kind == SemanticCallableKind.CONSTRUCTOR || kind == SemanticCallableKind.DESTRUCTOR;
+
 /// Returns 0 when the signatures of the chosen arms agree, else a nonzero reason: the number of the arm that
 /// differs, plus one.
 uint semanticAliasSignaturesAgree(
@@ -134,9 +199,11 @@ uint semanticAliasSignaturesAgree(
 	for (uint index = 1; index < count; index++)
 	{
 		SemanticSignatureDescriptor* other = signatures.signatureRef(arms[index].signature);
+		// A function a module exports reads as a function and one declared beside the caller as a method of its
+		// namespace; both are plain functions here.
 		if (other.getParameterCount() != first.getParameterCount()
 			|| other.getCallSpecName().compareTo(first.getCallSpecName()) != 0
-			|| other.getKind() != first.getKind())
+			|| semanticAliasArmKindIsMethodLike(other.getKind()) != semanticAliasArmKindIsMethodLike(first.getKind()))
 			return index + 1;
 		for (uint ordinal = 0; ordinal < first.getParameterCount(); ordinal++)
 		{
@@ -212,8 +279,11 @@ internal void semanticBindAliasCall(
 		SemanticNarrowSave assumed = default;
 		if (conditionLength != 0)
 			assumed = types.beginNarrowAssumption((nuint)tree, condition[..conditionLength]);
+		// The arm's name means what it meant where the alias is declared.
+		SemanticNameScope armScope = scope;
+		semanticScopeToAliasArm(&armScope, read.choices[arm]);
 		SemanticOverloadResult resolved = resolveSemanticOverloadCore(signatures, types, (SymbolId)0,
-			read.targets[arm].getName(), argumentTypes, explicitTypeArguments, (SemanticTypeId)0, &scope, symbols,
+			read.targets[arm].getName(), argumentTypes, explicitTypeArguments, (SemanticTypeId)0, &armScope, symbols,
 			tree, false, false, folds);
 		types.endNarrowAssumption(assumed);
 		if (!resolved.succeeded())
