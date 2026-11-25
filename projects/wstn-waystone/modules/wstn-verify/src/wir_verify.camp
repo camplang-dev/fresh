@@ -212,6 +212,8 @@ void verifySections(WirImageView image, WirDiagnosticList* diagnostics)
 	WirSectionView functionSection;
 	if (image.findSection(FUNCTIONS, out functionSection) && !hasCode)
 		diagnostics.add(errorDiagnostic(SECTION_OUT_OF_RANGE, sectionLocation(functionSection)));
+	else if (hasCode)
+		verifyBoundStructArmUses(image, diagnostics);
 }
 
 // An origin names a constraint of the image once, and strings the image has.
@@ -907,6 +909,208 @@ void verifyBoundTypes(WirImageView image, WirSectionView section, WirDiagnosticL
 				diagnostics.add(errorDiagnostic(BOUND_TYPE_INVALID, { SECTION, FIELDS, (WirFunctionId)0, 0, fieldSection.offset() + (ulong)fieldOffset }));
 		}
 	}
+}
+
+/// Verifies that a block that reads or writes a field of one arm of a bound struct, through a register typed by the
+/// bound struct or a pointer to it, holds only where that arm's effective condition does.
+/// @remarks The effective condition of an arm is its own condition and the negation of the condition of every arm before
+/// it; the last arm has no condition of its own. With conditions `F` then `G`, the second arm requires `!F && G` and the
+/// last requires `!F && !G`, so evidence of `G` alone does not prove the second arm. The condition a block holds under
+/// is the one attached to the block, or none for a block with no attachment. A field named through its own struct, by a
+/// register typed by that struct, is an ordinary access and needs no proof.
+void verifyBoundStructArmUses(WirImageView image, WirDiagnosticList* diagnostics)
+{
+	WirSectionView typeSection;
+	WirSectionView fieldSection;
+	WirSectionView functionSection;
+	WirSectionView codeSection;
+	WirSectionView regSection;
+	if (!image.findSection(TYPES, out typeSection) || !image.findSection(FIELDS, out fieldSection)
+		|| !image.findSection(FUNCTIONS, out functionSection) || !image.findSection(CODE, out codeSection)
+		|| !image.findSection(REG_TYPES, out regSection)
+		|| typeSection.entrySize() != WIR_TYPE_RECORD_SIZE || fieldSection.entrySize() != WIR_FIELD_RECORD_SIZE
+		|| functionSection.entrySize() != WIR_FUNCTION_RECORD_SIZE || regSection.entrySize() != WIR_REG_TYPE_RECORD_SIZE)
+		return;
+	const byte[] typeBytes = typeSection.payload();
+	uint typeCount = typeSection.entryCount();
+	bool any = false;
+	for (uint index = 0; index < typeCount && !any; index++)
+		any = (WirTypeKind)typeBytes[index * WIR_TYPE_RECORD_SIZE + 4] == BOUND_STRUCT;
+	if (!any)
+		return;
+	WirSectionView conditionSection;
+	WirSectionView predicateSection;
+	WirConditionTableView conditions = default;
+	WirPredicatePoolView predicates = default;
+	if (image.findSection(CONDITIONS, out conditionSection) && image.findSection(PREDICATES, out predicateSection))
+	{
+		conditions = { conditionSection.payload(), conditionSection.entryCount() };
+		predicates = { predicateSection.payload(), predicateSection.entryCount() };
+		if (validateWirConditionTable(conditions, predicates.nodeCount) != WirConditionValidationStatus.OK)
+			return;
+	}
+	WirCodeView code = image.codeView(codeSection);
+	const byte[] functionBytes = functionSection.payload();
+	for (uint functionIndex = 0; functionIndex < functionSection.entryCount(); functionIndex++)
+	{
+		nuint recordOffset = (nuint)functionIndex * WIR_FUNCTION_RECORD_SIZE;
+		WirFunctionId functionId = (WirFunctionId)readVerifyU32(functionBytes, recordOffset);
+		uint codeFirst = readVerifyU32(functionBytes, recordOffset + 12);
+		uint codeCount = readVerifyU32(functionBytes, recordOffset + 16);
+		byte registerCount = functionBytes[recordOffset + 20];
+		uint regTypeFirst = readVerifyU32(functionBytes, recordOffset + 24);
+		if ((ulong)codeFirst + (ulong)codeCount > (ulong)code.instructionCount()
+			|| (ulong)regTypeFirst + (ulong)registerCount > (ulong)regSection.entryCount())
+			continue;
+		// Most functions touch no bound struct field, so find the ones that do before following their blocks.
+		bool uses = false;
+		for (uint relativePc = 0; relativePc < codeCount && !uses; relativePc++)
+		{
+			uint armType;
+			uint armFirstPredicate;
+			uses = boundStructFieldAccess(image, code, codeFirst + relativePc, functionBytes, regTypeFirst, registerCount,
+				typeBytes, typeCount, fieldSection, out armType, out armFirstPredicate);
+		}
+		if (!uses)
+			continue;
+		WirPredicateId held = (WirPredicateId)0;
+		for (uint relativePc = 0; relativePc < codeCount; relativePc++)
+		{
+			if (relativePc != 0)
+			{
+				byte previous = code.instructionAt(codeFirst + relativePc - 1).opcode();
+				if (endsWirBlock(previous) || isWirBranchTarget(code, codeFirst, codeCount, relativePc))
+					held = (WirPredicateId)0;
+			}
+			WirConditionRecord block;
+			if (conditions.findCondition(WirConditionEntityKind.BLOCK, functionId.raw(), relativePc + 1, out block))
+				held = block.predicate;
+			uint armType;
+			uint armFirstPredicate;
+			if (!boundStructFieldAccess(image, code, codeFirst + relativePc, functionBytes, regTypeFirst, registerCount,
+				typeBytes, typeCount, fieldSection, out armType, out armFirstPredicate))
+				continue;
+			WirDiagnosticLocation location = { INSTRUCTION, CODE, functionId, relativePc,
+				codeSection.offset() + (ulong)((codeFirst + relativePc) * WIR_INSTRUCTION_SIZE) };
+			WirDiagnosticCode failure = boundArmEffectiveCondition(typeBytes, typeCount, conditions, predicates, held,
+				armFirstPredicate, armType);
+			if (failure != OK)
+				diagnostics.add(errorDiagnostic(failure, location));
+		}
+	}
+}
+
+/// Reports whether the instruction at `absolutePc` reads, writes or addresses a field of one arm of a bound struct through a register
+/// typed by the bound struct or a pointer to it. `armType` receives the `BOUND_STRUCT_ARM` that owns the field and
+/// `firstArm` the first arm of its list.
+bool boundStructFieldAccess(
+	WirImageView image,
+	WirCodeView code,
+	uint absolutePc,
+	const byte[] functionBytes,
+	uint regTypeFirst,
+	byte registerCount,
+	const byte[] typeBytes,
+	uint typeCount,
+	WirSectionView fieldSection,
+	out uint armType,
+	out uint firstArm)
+{
+	armType = 0;
+	firstArm = 0;
+	WirInstruction instruction = code.instructionAt(absolutePc);
+	byte opcode = instruction.opcode();
+	byte receiver = 0;
+	uint field = 0;
+	if (opcode >= (byte)WirOpcode.ADDR_FIELD && opcode <= (byte)WirOpcode.STORE_FIELD)
+	{
+		receiver = instruction.b();
+		field = instruction.c();
+	}
+	else if (opcode == (byte)WirOpcode.ADDR_FIELD_W || opcode == (byte)WirOpcode.LOAD_FIELD_W
+		|| opcode == (byte)WirOpcode.STORE_FIELD_W)
+	{
+		WirWideDescriptorView descriptor;
+		if (!findWirWideDescriptor(image, instruction.ax(), out descriptor))
+			return false;
+		receiver = descriptor.getB();
+		field = descriptor.getEntity();
+	}
+	else
+		return false;
+	if (receiver >= registerCount || field == 0)
+		return false;
+	WirSectionView regSection;
+	if (!image.findSection(REG_TYPES, out regSection))
+		return false;
+	uint registerType = readVerifyU32(regSection.payload(), ((nuint)regTypeFirst + (nuint)receiver) * WIR_REG_TYPE_RECORD_SIZE);
+	nuint offset;
+	if (!findVerifyTypeRecord(typeBytes, typeCount, registerType, out offset))
+		return false;
+	if ((WirTypeKind)typeBytes[offset + 4] == POINTER
+		&& !findVerifyTypeRecord(typeBytes, typeCount, readVerifyU32(typeBytes, offset + 8), out offset))
+		return false;
+	if ((WirTypeKind)typeBytes[offset + 4] != BOUND_STRUCT)
+		return false;
+	// The field's owner, then the arm of this list that names it.
+	const byte[] fieldBytes = fieldSection.payload();
+	uint owner = 0;
+	for (uint index = 0; index < fieldSection.entryCount() && owner == 0; index++)
+		if (readVerifyU32(fieldBytes, (nuint)index * WIR_FIELD_RECORD_SIZE) == field)
+			owner = readVerifyU32(fieldBytes, (nuint)index * WIR_FIELD_RECORD_SIZE + 4);
+	if (owner == 0)
+		return false;
+	firstArm = readVerifyU32(typeBytes, offset + 8);
+	uint arm = firstArm;
+	for (uint steps = 0; arm != 0 && steps <= 16; steps++)
+	{
+		nuint armOffset;
+		if (!findVerifyTypeRecord(typeBytes, typeCount, arm, out armOffset))
+			return false;
+		if (readVerifyU32(typeBytes, armOffset + 16) == owner)
+		{
+			armType = arm;
+			return true;
+		}
+		arm = readVerifyU32(typeBytes, armOffset + 8);
+	}
+	return false;
+}
+
+/// Proves that [held], the condition a block holds under, implies the effective condition of [armType] in the list
+/// that starts at [firstArm]. Returns `OK`, or the diagnostic that says why the proof fails.
+WirDiagnosticCode boundArmEffectiveCondition(
+	const byte[] typeBytes,
+	uint typeCount,
+	WirConditionTableView conditions,
+	WirPredicatePoolView predicates,
+	WirPredicateId held,
+	uint firstArm,
+	uint armType)
+{
+	uint arm = firstArm;
+	for (uint steps = 0; arm != 0 && steps <= 16; steps++)
+	{
+		nuint armOffset;
+		if (!findVerifyTypeRecord(typeBytes, typeCount, arm, out armOffset))
+			return OK;
+		WirConditionRecord written;
+		bool conditioned = conditions.findCondition(WirConditionEntityKind.TYPE, 0, arm, out written);
+		bool reached = arm == armType;
+		// An earlier arm must fail; the arm itself must hold. The last arm has no condition of its own.
+		if (conditioned)
+		{
+			WirPredicateImplication proof = wirPredicateImplies(predicates, held, written.predicate, !reached);
+			if (proof == WirPredicateImplication.RESOURCE_LIMIT)
+				return PREDICATE_RESOURCE_LIMIT;
+			if (proof == WirPredicateImplication.NOT_IMPLIED)
+				return BOUND_ARM_UNPROVEN;
+		}
+		if (reached)
+			return OK;
+		arm = readVerifyU32(typeBytes, armOffset + 8);
+	}
+	return OK;
 }
 
 bool typeExists(WirImageView image, WirTypeId type)

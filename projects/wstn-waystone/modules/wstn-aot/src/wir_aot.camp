@@ -3,6 +3,11 @@ namespace Wstn;
 public struct WirAotOptions
 {
 	uint entryFunctionId;
+	/// The complete target facts that select conditional entities; read only when [applyConditions] is set.
+	const WirFactAssignment[] selectedFacts;
+	/// Selects the entities, blocks and `BR.BOUND` branches of a portable image under [selectedFacts]: an inactive
+	/// block is not emitted and a bound branch is a jump or nothing. An image that is already pruned leaves it unset.
+	bool applyConditions;
 }
 
 public enum WirAotAssemblySyntax: byte
@@ -35,6 +40,10 @@ public struct WirAotX64Options
 	uint entryFunctionId;
 	WirAotAssemblySyntax syntax;
 	bool emitMain;
+	/// The complete target facts that select conditional entities; read only when [applyConditions] is set.
+	const WirFactAssignment[] selectedFacts;
+	/// Selects the conditional entities of a portable image under [selectedFacts], as for [WirAotOptions].
+	bool applyConditions;
 }
 
 public struct WirAotResult
@@ -84,7 +93,7 @@ public WirAotResult compileWirToNativeC(const byte[] bytes, WirTarget target, Wi
 		return result;
 	}
 	fixed WirBindResult[1] boundStorage = default;
-	bindWirImageInto(bytes, target, { true }, &boundStorage[0]);
+	bindWirImageInto(bytes, target, { true, default, options.selectedFacts, options.applyConditions }, &boundStorage[0]);
 	if (!boundStorage[0].succeeded())
 	{
 		result.diagnostics = boundStorage[0].diagnostics;
@@ -117,7 +126,7 @@ public WirAotResult compileWirToX64Assembly(const byte[] bytes, WirTarget target
 		return result;
 	}
 	fixed WirBindResult[1] boundStorage = default;
-	bindWirImageInto(bytes, target, { true }, &boundStorage[0]);
+	bindWirImageInto(bytes, target, { true, default, options.selectedFacts, options.applyConditions }, &boundStorage[0]);
 	if (!boundStorage[0].succeeded())
 	{
 		result.diagnostics = boundStorage[0].diagnostics;
@@ -237,7 +246,7 @@ void lowerAotFunctions(WirImageView image, WirSectionView codeSection, WirAotFun
 			WirOpcode opcode = (WirOpcode)instruction.opcode();
 			if (opcode == JMP)
 				markAotBranchTarget(&functions[i], pc, instruction.sax(), diagnostics);
-			else if (opcode == BR_ZERO || opcode == BR_NONZERO)
+			else if (opcode == BR_ZERO || opcode == BR_NONZERO || opcode == BR_BOUND)
 			{
 				markAotBranchTarget(&functions[i], pc, instruction.sbx(), diagnostics);
 				if (pc + 1 < functions[i].codeCount)
@@ -327,7 +336,7 @@ bool validateAotBridgeDescriptor(WirAotBridgeDescriptor descriptor, WirDiagnosti
 void writeX64Function(List<char>* output, WirImageView image, WirBoundModule* module, WirSectionView codeSection, WirAotFunctionInfo function, WirDiagnosticList* diagnostics)
 {
 	WirAotLoweredFunction lowered = lowerAotFunction(function);
-	optimizeAotLoweredFunction(image.codeView(codeSection), &lowered);
+	optimizeAotLoweredFunction(image.codeView(codeSection), module, &lowered);
 	writeAotText(output, "\nglobal wstn_fn_");
 	writeAotUInt(output, function.id.raw());
 	writeAotText(output, "\nwstn_fn_");
@@ -369,14 +378,39 @@ WirAotLoweredFunction lowerAotFunction(WirAotFunctionInfo function)
 	return lowered;
 }
 
-void optimizeAotLoweredFunction(WirCodeView code, WirAotLoweredFunction* function)
+void optimizeAotLoweredFunction(WirCodeView code, WirBoundModule* module, WirAotLoweredFunction* function)
 {
+	WirBlockScan scan = default;
 	for (uint pc = 0; pc < function.codeCount; pc++)
 	{
 		WirInstruction instruction = code.instructionAt(function.codeFirst + pc);
 		if ((WirOpcode)instruction.opcode() == MOV && instruction.a() == instruction.b())
 			function.skip[pc] = true;
+		// The binder selected the blocks and bound branches of a portable image: an inactive block is dropped, and a
+		// bound branch whose edge is inactive falls through.
+		if (aotInstructionInactive(code, module, function.id, function.codeFirst, function.codeCount, pc, &scan, instruction))
+			function.skip[pc] = true;
 	}
+}
+
+// Reports whether the instruction at [pc] is in a block the selected facts make inactive, or is a bound branch whose
+// edge they make inactive. Call it for each instruction of the function in order.
+bool aotInstructionInactive(
+	WirCodeView code,
+	WirBoundModule* module,
+	WirFunctionId function,
+	uint codeFirst,
+	uint codeCount,
+	uint pc,
+	WirBlockScan* scan,
+	WirInstruction instruction)
+{
+	if (module.inactiveCount == 0)
+		return false;
+	if (!scan.isActive(code, codeFirst, codeCount, pc, !boundEntityActive(module, WirConditionEntityKind.BLOCK, function.raw(), pc + 1)))
+		return true;
+	return (WirOpcode)instruction.opcode() == BR_BOUND
+		&& !boundEntityActive(module, WirConditionEntityKind.EDGE, function.raw(), pc + 1);
 }
 
 void writeX64Instruction(List<char>* output, WirImageView image, WirBoundModule* module, WirAotFunctionInfo function, WirInstruction instruction, uint pc, WirDiagnosticList* diagnostics)
@@ -404,6 +438,8 @@ void writeX64Instruction(List<char>* output, WirImageView image, WirBoundModule*
 		writeX64Jump(output, function.id, (uint)((int)pc + 1 + instruction.sax()));
 	else if (opcode == BR_ZERO || opcode == BR_NONZERO)
 		writeX64Branch(output, opcode, function.id, instruction.a(), (uint)((int)pc + 1 + instruction.sbx()));
+	else if (opcode == BR_BOUND)
+		writeX64Jump(output, function.id, (uint)((int)pc + 1 + instruction.sbx()));
 	else if (opcode == SWITCH)
 		writeX64Switch(output, image, function.id, instruction.a(), (WirSwitchId)(uint)instruction.bx(), pc);
 	else if (opcode == CALL_D || opcode == CALL_D_W)
@@ -792,13 +828,17 @@ void writeAotFunctions(List<char>* output, WirImageView image, WirSectionView fu
 			writeAotUInt(output, initParameter);
 			writeAotText(output, ";\n");
 		}
+		WirBlockScan scan = default;
 		for (uint pc = 0; pc < codeCount; pc++)
 		{
 			WirInstruction instruction = code.instructionAt(codeFirst + pc);
 			writeAotText(output, "L");
 			writeAotUInt(output, pc);
 			writeAotText(output, ": ");
-			writeAotInstruction(output, image, module, instruction, pc, diagnostics);
+			if (aotInstructionInactive(code, module, function, codeFirst, codeCount, pc, &scan, instruction))
+				writeAotText(output, ";\n");
+			else
+				writeAotInstruction(output, image, module, instruction, pc, diagnostics);
 		}
 		writeAotText(output, "    return 0;\n}\n\n");
 	}
@@ -845,6 +885,8 @@ void writeAotInstruction(List<char>* output, WirImageView image, WirBoundModule*
 		writeAotUInt(output, (uint)((int)pc + 1 + instruction.sbx()));
 		writeAotText(output, ";\n");
 	}
+	else if (opcode == BR_BOUND)
+		writeAotGoto(output, (uint)((int)pc + 1 + instruction.sbx()));
 	else if (opcode == CALL_D || opcode == CALL_D_W)
 		writeAotDirectCall(output, image, module, instruction, diagnostics);
 	else if (opcode == RET)

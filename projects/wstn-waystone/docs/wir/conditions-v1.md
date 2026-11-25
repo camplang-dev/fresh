@@ -94,13 +94,15 @@ A `BOUND_ARM` type record (specification section 9.2.1) carries a type condition
 
 A `BOUND_STRUCT_ARM` type record (specification section 9.2.2) carries a type condition (kind 1, owner 0) holding its predicate, and the binder takes the first arm of a `BOUND_STRUCT` list whose condition is active, as it does for a bound-width integer. The struct an arm names is bound whether or not its arm is active: only the head's choice depends on the condition.
 
+The effective condition of an arm is its own condition together with the negation of the condition of every arm before it; the last arm has no condition of its own, so it requires every earlier condition to be false. With conditions `F` then `G`, the second arm requires `!F && G` and the last `!F && !G`. A block that reads, writes or addresses a field (`ADDR_FIELD`, `LOAD_FIELD`, `STORE_FIELD` and their wide forms) of one arm through a register typed by the bound struct or a pointer to it must hold only where the arm's effective condition holds: the verifier proves that the predicate attached to the block (none for a block without an attachment) implies each literal of the effective condition, treating the facts as independent. A block under `G` alone does not prove the second arm, because `F && G` also satisfies it and selects the first arm; the verifier reports `BOUND_ARM_UNPROVEN` for it. A proof over more than 12 distinct facts is reported as `PREDICATE_RESOURCE_LIMIT`. A register typed by the arm's own struct names an ordinary field and needs no proof.
+
 ## `BR.BOUND`
 
 `BR.BOUND` (`ASBX`: `a` is zero and unused, `sbx` is the displacement of the taken target) is a
 branch whose outcome is fixed by binding. It names its condition through the edge attached to it:
 the branch is taken when the edge is active, including when the edge has no attachment (then it is
 an unconditional jump), and falls through when the edge is inactive. The interpreter performs one
-lookup in the bound module's inactive-entity table; an AOT backend removes the untaken path.
+lookup in the bound module's inactive-entity table; an AOT backend removes the untaken path. The AOT backends (`compileWirToNativeC`, `compileWirToX64Assembly`) bind a portable image under the facts of their options (`selectedFacts`, with `applyConditions` set): an inactive block is not emitted, an active `BR.BOUND` is a jump and an inactive one is nothing. A bound struct or integer takes the layout of its first active arm in both paths.
 
 ## WIRS and compatibility
 
