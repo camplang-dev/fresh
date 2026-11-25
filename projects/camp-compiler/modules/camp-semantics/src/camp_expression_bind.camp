@@ -190,6 +190,36 @@ void expressionDescribeVtableof(
 	}
 }
 
+/// Infers the type of `new Name(arguments)` or `stackalloc Name(arguments)` from its arguments when
+/// [written] names a generic class or struct without type arguments, or returns none.
+SemanticTypeId expressionInferConstructionType(
+	SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor node,
+	SyntaxNodeDescriptor written,
+	SemanticLocalRecord[] locals,
+	SemanticSignatureDescriptor* body,
+	SemanticConstantSet* constants)
+{
+	SyntaxNodeDescriptor list = bodyDescendantNode(tree, node, SyntaxNodeKind.ARGUMENT_LIST, 0);
+	if (list.id == (SyntaxId)0 || written.kind == SyntaxNodeKind.GENERIC_TYPE)
+		return (SemanticTypeId)0;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyFirstIdentifier(tree, written, name);
+	SymbolLookupResult lookup = symbols.lookup((SymbolId)0, name[..length], body.document);
+	if (!lookup.succeeded())
+		return (SemanticTypeId)0;
+	SemanticTypeId definition = types.findBySymbol(lookup.symbol.id);
+	if (definition.isNone() || types.typeRef(definition).genericArity == 0)
+		return (SemanticTypeId)0;
+	fixed SemanticTypeId[32] arguments = default;
+	uint count = expressionCallArgumentTypes(types, signatures, symbols, tree, node, locals, body,
+		arguments[..], constants, default, types.typeRef(definition).symbol, null, list);
+	return semanticInferConstructionType(signatures, types, definition, arguments[..count]);
+}
+
 void expressionDescribeCastOrConstruction(
 	SemanticBoundExpressionDescriptor* result,
 	SemanticTypeSystem* types,
@@ -212,8 +242,15 @@ void expressionDescribeCastOrConstruction(
 				body.document, 0);
 			if (!bound.succeeded() && bound.diagnostic.code == SemanticDiagnosticCode.GENERIC_ARITY_MISMATCH)
 			{
-				result.genericArityMismatchSpan = written.span;
-				return;
+				// `new Box(&x)` takes its type arguments from the constructor arguments, as a call does.
+				if (node.kind == SyntaxNodeKind.CONSTRUCTION_EXPRESSION)
+					result.type = expressionInferConstructionType(types, signatures, symbols, tree,
+						node, written, locals, body, constants);
+				if (result.type.isNone())
+				{
+					result.genericArityMismatchSpan = written.span;
+					return;
+				}
 			}
 		}
 	}
@@ -1195,29 +1232,44 @@ bool expressionPostfixBindConstruction(ExpressionPostfixScope* scope)
 	uint constructorArgumentCount = expressionCallArgumentTypes(
 		types, signatures, symbols, tree, node, locals, scope.body,
 		constructorArguments[..], constants, default, receiverSymbol);
-	SemanticOverloadResult constructor = resolveSemanticConstructor(
-		signatures, types, receiverSymbol,
-		constructorArguments[..constructorArgumentCount],
-		receiver.getKind() == SemanticTypeKind.GENERIC_INSTANCE ? receiverType
-			: (SemanticTypeId)0);
-	if (constructor.succeeded())
+	// `GS<long>()` builds the construction the call writes, not the declaration; a generic
+	// type written without arguments takes them from the constructor arguments.
+	SemanticTypeId constructedType = receiver.getKind() == SemanticTypeKind.GENERIC_INSTANCE
+		? receiverType : (SemanticTypeId)0;
+	if (constructedType.isNone() && receiver.genericArity != 0)
 	{
-		SemanticSignatureDescriptor* selected = signatures.signatureRef(
-			constructor.signature);
-		result.type = receiverType;
-		// `GS<long>()` builds the construction the call writes, not the declaration.
 		fixed SemanticTypeId[32] written = default;
 		uint writtenCount = bodyDirectNode(tree, node, SyntaxNodeKind.GENERIC_POSTFIX, 0).id
-			!= (SyntaxId)0 && receiver.getKind() != SemanticTypeKind.GENERIC_INSTANCE
-			? expressionGenericPostfixTypes(types, symbols, tree, node, scope.body,
+			!= (SyntaxId)0 ? expressionGenericPostfixTypes(types, symbols, tree, node, scope.body,
 				written[..]) : 0;
 		if (writtenCount != 0)
 		{
 			SemanticTypeCreateResult built = types.genericInstance(receiverType,
 				written[..writtenCount]);
 			if (built.succeeded())
-				result.type = built.type;
+				constructedType = built.type;
+			else if (built.diagnostic.code == SemanticDiagnosticCode.GENERIC_ARITY_MISMATCH)
+			{
+				// `Pair<int, int>(&x)` names a generic type with the wrong number of type arguments.
+				SyntaxNodeDescriptor writtenArguments = bodyDirectNode(tree, node,
+					SyntaxNodeKind.GENERIC_POSTFIX, 0);
+				result.genericArityMismatchSpan = { scope.primary.span.start,
+					writtenArguments.span.start + writtenArguments.span.length - scope.primary.span.start };
+				return true;
+			}
 		}
+		else
+			constructedType = semanticInferConstructionType(signatures, types, receiverType,
+				constructorArguments[..constructorArgumentCount]);
+	}
+	SemanticOverloadResult constructor = resolveSemanticConstructor(
+		signatures, types, receiverSymbol,
+		constructorArguments[..constructorArgumentCount], constructedType);
+	if (constructor.succeeded())
+	{
+		SemanticSignatureDescriptor* selected = signatures.signatureRef(
+			constructor.signature);
+		result.type = constructedType.isNone() ? receiverType : constructedType;
 		result.referencedSymbol = selected.getSymbol();
 		result.selectedSignature = selected.getId();
 		result.category = SemanticValueCategory.VALUE;
@@ -2173,11 +2225,13 @@ internal uint expressionCallArgumentTypes(
 	SemanticConstantSet* constants = null,
 	const char[] calleeName = default,
 	SymbolId calleeOwner = (SymbolId)0,
-	SemanticArgumentFolds* folds = null)
+	SemanticArgumentFolds* folds = null,
+	SyntaxNodeDescriptor writtenList = default)
 {
 	SyntaxNodeDescriptor call = bodyDirectNode(tree, postfix,
 		SyntaxNodeKind.CALL_POSTFIX, 0);
-	SyntaxNodeDescriptor list = bodyDirectNode(tree, call, SyntaxNodeKind.ARGUMENT_LIST, 0);
+	SyntaxNodeDescriptor list = writtenList.id != (SyntaxId)0 ? writtenList
+		: bodyDirectNode(tree, call, SyntaxNodeKind.ARGUMENT_LIST, 0);
 	uint count = 0;
 	uint sizeWritten = 0;
 	uint nameWritten = 0;
