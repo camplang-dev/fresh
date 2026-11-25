@@ -13,6 +13,11 @@ internal SemanticTypeId scalarAggregateStorageType(ScalarLoweringState* state,
 internal void scalarPrepareAggregateLayouts(ScalarLoweringState* state, SemanticTypeId type)
 {
 	if (type.isNone()) return;
+	if (scalarIsBoundStruct(state, type))
+	{
+		scalarPrepareBoundStruct(state, scalarCanonicalUnqualifiedType(state, type));
+		return;
+	}
 	SemanticTypeDescriptor descriptor = state.types.getType(type);
 	SemanticTypeId declaredType = scalarAggregateStorageType(state, type);
 	if (descriptor.getKind() == SemanticTypeKind.GENERIC_INSTANCE)
@@ -293,7 +298,8 @@ bool scalarAppendAggregateFields(ScalarLoweringState* state, LoweringAggregateId
 		LoweringScalarType scalar = default;
 		SemanticTypeId fieldType = scalarMaterializeDeclaredGenericType(state,
 			type, field.getType());
-		if (fieldType.isNone() || !scalarClassifyType(state, fieldType, out scalar))
+		// A bound struct held by value inside another struct is not lowered yet.
+		if (fieldType.isNone() || scalarIsBoundStruct(state, fieldType) || !scalarClassifyType(state, fieldType, out scalar))
 			{ scalarFail(state, UNSUPPORTED_OPERATION, (SemanticSignatureId)0, detail: LoweringDiagnosticDetail.UNSUPPORTED_TYPE); return false; }
 		if (scalarIsOrdinaryArray(state, fieldType))
 		{
@@ -556,13 +562,84 @@ bool scalarClassifyBoundType(ScalarLoweringState* state, SemanticTypeId type, ou
 		return scalarClassifyBoundInteger(state, type, out result);
 	if (category == SemanticBoundCategory.STRING || category == SemanticBoundCategory.FN)
 		return scalarClassifyType(state, state.types.getBoundArm(type, 0).getArmType(), out result);
+	// A bound struct is held inline in its local and travels as the address of that storage, like any struct;
+	// the storage is the arms' aggregates, one of which the binder lays out.
+	if (category == SemanticBoundCategory.STRUCT || category == SemanticBoundCategory.FIXED_STRUCT)
+	{
+		scalarPrepareBoundStruct(state, scalarCanonicalUnqualifiedType(state, type));
+		result = makeLoweringScalarType(LoweringScalarKind.POINTER, 0, true);
+		return !state.failed;
+	}
 	return false;
+}
+
+/// Returns [type] without qualifiers, with an alias resolved to the type it names.
+internal SemanticTypeId scalarCanonicalUnqualifiedType(ScalarLoweringState* state, SemanticTypeId type)
+{
+	SemanticTypeId bare = scalarUnqualifiedType(state, type);
+	if (bare.isNone() || state.types.getType(bare).getKind() != SemanticTypeKind.ALIAS)
+		return bare;
+	SemanticTypeCreateResult canonical = state.types.canonicalType(bare);
+	return canonical.succeeded() ? scalarUnqualifiedType(state, canonical.type) : bare;
+}
+
+/// Reports whether [type] is a struct or fixed struct that the target selects among arms.
+internal bool scalarIsBoundStruct(ScalarLoweringState* state, SemanticTypeId type)
+{
+	if (state == null || type.isNone())
+		return false;
+	SemanticTypeId bare = scalarCanonicalUnqualifiedType(state, type);
+	if (bare.isNone() || state.types.getType(bare).getKind() != SemanticTypeKind.BOUND_TYPE)
+		return false;
+	SemanticBoundCategory category = scalarBoundCategory(state, bare);
+	return category == SemanticBoundCategory.STRUCT || category == SemanticBoundCategory.FIXED_STRUCT;
+}
+
+/// Describes the storage of the bound struct [type]: each arm's aggregate, and one storage over them whose own
+/// aggregate is the first arm's, marked with the key of the arms. WIR emission makes it a bound struct type.
+void scalarPrepareBoundStruct(ScalarLoweringState* state, SemanticTypeId type)
+{
+	for (uint storageIndex = 0; storageIndex < state.builder.getStorageCount(); storageIndex++)
+		if (state.builder.getStorage(storageIndex).getType() == type)
+			return;
+	uint key = scalarBoundKey(state, type);
+	if (key == 0 || state.failed)
+		return;
+	LoweringAggregateId first = (LoweringAggregateId)0;
+	for (uint index = 0; index < state.builder.getBoundArmCount() && (uint)first == 0; index++)
+		if (state.builder.getBoundArm(index).getBoundKey() == key)
+			first = state.builder.getBoundArm(index).getAggregate();
+	if ((uint)first == 0)
+	{
+		scalarFail(state, UNSUPPORTED_OPERATION, (SemanticSignatureId)0, default,
+			LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return;
+	}
+	LoweringStorageFlags flags = scalarBoundCategory(state, type) == SemanticBoundCategory.FIXED_STRUCT
+		? LoweringStorageFlags.FIXED : LoweringStorageFlags.NONE;
+	LoweringStorageId storage = state.builder.appendStorage(type, LoweringStorageKind.VALUE, flags, first);
+	if ((uint)storage == 0)
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, (SemanticSignatureId)0);
+		return;
+	}
+	state.builder.setStorageBoundKey(storage, key);
+}
+
+/// Returns the aggregate the storage of the struct [type] is described by, or zero.
+LoweringAggregateId scalarStructAggregate(ScalarLoweringState* state, SemanticTypeId type)
+{
+	SemanticTypeId declared = scalarAggregateStorageType(state, scalarUnqualifiedType(state, type));
+	for (uint storageIndex = 0; storageIndex < state.builder.getStorageCount(); storageIndex++)
+		if (state.builder.getStorage(storageIndex).getType() == declared)
+			return state.builder.getStorage(storageIndex).getAggregate();
+	return (LoweringAggregateId)0;
 }
 
 /// Returns the category the arms of the bound type [type] belong to.
 internal SemanticBoundCategory scalarBoundCategory(ScalarLoweringState* state, SemanticTypeId type)
 {
-	SemanticTypeId unqualified = scalarUnqualifiedType(state, type);
+	SemanticTypeId unqualified = scalarCanonicalUnqualifiedType(state, type);
 	if (state.types.getType(unqualified).getKind() == SemanticTypeKind.BOUND_INTEGER)
 		return SemanticBoundCategory.INTEGER;
 	if (state.types.getBoundArmCount(unqualified) == 0)
@@ -604,6 +681,17 @@ internal uint scalarBoundKey(ScalarLoweringState* state, SemanticTypeId type)
 		record.boundKey = key;
 		record.type = type;
 		record.scalar = armScalar;
+		// An arm of a bound struct is the aggregate its struct was described by.
+		if (state.types.getType(scalarUnqualifiedType(state, semanticArm.getArmType())).getKind() == SemanticTypeKind.STRUCT)
+		{
+			record.aggregate = scalarStructAggregate(state, semanticArm.getArmType());
+			if ((uint)record.aggregate == 0)
+			{
+				scalarFail(state, UNSUPPORTED_OPERATION, (SemanticSignatureId)0, default,
+					LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+				return 0;
+			}
+		}
 		if (!state.builder.appendBoundArm(record, semanticArm.getRequirement()))
 		{
 			scalarFail(state, CAPACITY_EXCEEDED, (SemanticSignatureId)0);
