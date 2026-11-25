@@ -54,18 +54,33 @@ campc --version
   The current directory contains multiple .campbuild files."). `parse`, `analyze` and `metadata` take the same rule
   when they name no input (`analyze` takes only a source file, so it then says so); `api compare` always names two.
 
+A source that several inputs reach counts once, as in the bootstrap: `main.camp` listed in two build files, in a build
+file and again on the command line, twice in one build file, or matched by a pattern and named, is one source, and so
+is one file written two ways (`main.camp`, `./main.camp`, `sub/../main.camp`, or `../main.camp` from a build file in a
+subdirectory). Beta no longer reports `duplicate source` for any of these; the diagnostic remains only for a loader
+that is handed one document twice. An absolute path and a relative path to the same file are different inputs here
+(the command line refuses mixing them), and the bootstrap does not join them either (its message is `Duplicate symbol
+name`).
+
 Single-valued options (`--name`, `--out-dir`, `--sourcefile-paths`, `--target`, `--explicit-within` against
 `--implicit-within`, and beta's `--natural-min` and `--natural-max`) take one value at one level. Two different
 unconditional values are the diagnostic `BUILD_CONFLICTING_OPTION` (exit code 1), whether they are in one build file,
-in a build file and what it includes with `@`, or in build files named together on the command line; the related
-location is the first value. The same value twice is accepted. A command-line `--sourcefile-paths` is at the same
-level as the build file's, so a different style conflicts too (beta refuses any repeated command-line option, even with
-the same value, with exit code 2). `--artifact` is last-wins, as in the bootstrap, and the list options (`--declare`,
-`-c`, `--sourcefile-root`, ...) accumulate. A value in a conditional directive (`--target{OS_WINDOWS} ...`) is not
-compared. Beta has no `#build` pragmas yet, so the bootstrap's pragma levels have no twin. The bootstrap's message is
-`command line: --name conflicts with --name from command line.`; beta's names no option, and for build files named
-together on the command line it carries no file location. Paths that leave the current directory with `..` in a source
-pattern are refused by the build model, in a build file as well.
+in a build file and what it includes with `@`, or in build files named together on the command line; the message
+names the two options (`--name conflicts with --name given earlier at the same level: ...`) and the related location
+is the earlier value. The same value twice is accepted. A command-line `--sourcefile-paths` is at the same level as
+the build file's, so a different style conflicts too (`campc: --sourcefile-paths conflicts with --sourcefile-paths
+from the build file`). `--test-output-dir` and `--test-result-format` may be given twice: the same value is accepted
+and two different values are an error (`campc: --test-output-dir conflicts with --test-output-dir given earlier on
+the command line`, exit code 1, after the input is chosen), the values compared as written, so `r` and `./r` differ,
+as in the bootstrap; any other repeated command-line option is still refused by the parser, even with the same value
+(exit code 2). `--artifact` is last-wins, as in the bootstrap (dev `b040d823` says so), and the list options
+(`--declare`, `-c`, `--sourcefile-root`, ...) accumulate. A value in a conditional directive (`--target{OS_WINDOWS}
+...`) is not compared. Beta has no `#build` pragmas yet, so the bootstrap's pragma levels have no twin. The
+bootstrap's message is `command line: --name conflicts with --name from command line.`; for build files named
+together on the command line beta's carries no file location. `--out-dir` values are compared rebased to the
+directory of their build file, so `a` and `./a` are the same value, as inside one build file in the bootstrap; on the
+command line the bootstrap compares them as written and reports a conflict (dev BUG-629). Paths that leave the
+current directory with `..` in a source pattern are refused by the build model, in a build file as well.
 
 Beta keeps its own design where it differs from the bootstrap: a build writes a portable `.wir` and still needs
 `-o OUTPUT.wir` for source files as for a build file, so `campc build hello.camp` does not write `bin/<target>/hello`;
