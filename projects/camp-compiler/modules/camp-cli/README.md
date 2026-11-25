@@ -44,7 +44,7 @@ campc --version
   any other file named with them is refused (the bootstrap ignores it).
 - **A named file that does not exist is an error** (`the build file X was not found`, `the source file X was not
   found`). The bootstrap agrees for a missing `.camp` file (`Source file 'X' could not be found.`, since dev BUG-627
-  was fixed), but it still ignores a missing `.campbuild` and a missing `@file` on the command line; beta never does.
+  was fixed), but it still ignores a missing `.campbuild` and a missing `@file` on the command line (dev BUG-633); beta never does.
   `@?file` may be missing.
 - **Nothing:** the only `.campbuild` of the current directory, when it holds exactly one and no loose `.camp` file. A
   `.camp` file is never selected, so a directory with `p.campbuild` and the `x.camp` it lists is refused; with the
