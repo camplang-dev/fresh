@@ -40,7 +40,7 @@ Each group keeps its own checklist beside its goldens, with every ID and its his
 
 - [01. Source structure, lookup, visibility, and static containers](goldens/01-structure/CHECKLIST.md) — 68 entries, 61 checked
 - [02. Availability and target-dependent language rules](goldens/02-availability/CHECKLIST.md) — 35 entries, 33 checked
-- [03. Literals, scalar expressions, constants, and nominal values](goldens/03-values/CHECKLIST.md) — 61 entries, 58 checked
+- [03. Literals, scalar expressions, constants, and nominal values](goldens/03-values/CHECKLIST.md) — 62 entries, 59 checked
 - [04. Arrays, optionals, grouped values, and expanded storage](goldens/04-storage/CHECKLIST.md) — 76 entries, 73 checked
 - [05. Calls, named arguments, defaults, output slots, and discards](goldens/05-calls/CHECKLIST.md) — 47 entries, 41 checked
 - [06. Overloads, receivers, extensions, and receiver-relative types](goldens/06-extensions/CHECKLIST.md) — 37 entries, 37 checked
