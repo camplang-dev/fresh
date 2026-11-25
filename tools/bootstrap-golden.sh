@@ -4,8 +4,8 @@
 #
 #   tools/bootstrap-golden.sh ID        e.g. 12-1-26 or 01-1-40-visibleAcrossProjectReference
 #
-# An `output` golden prints the bootstrap's output beside a diff against the expected file (the intrinsic log function is
-# replaced by `Std` console output, as the bootstrap has no such intrinsic). An `errors` golden prints the bootstrap's
+# An `output` golden prints the bootstrap's output beside a diff against the expected file (the intrinsic log functions for
+# `int` and `string` are replaced by `Std` console output, as the bootstrap has no such intrinsics). An `errors` golden prints the bootstrap's
 # diagnostics beside the expected file's. A cross-module golden folder is built as one project (the `source` kind).
 # The bootstrap compiler is the first of: CAMP_BOOTSTRAP_TOOL, the first line of local/bootstrap-tool, campc on the path.
 set -uo pipefail
@@ -34,8 +34,8 @@ root="${roots[0]}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/bootstrap-golden.XXXXXX")"
 flags=$'-d TEST_TRUE=true\n-d TEST_TRUE_2=true\n-d TEST_FALSE=false\n-d TEST_FALSE_2=false'
 swap() { # the log intrinsic and the allocator externs become `Std`
-	perl -ne 'print unless /^extern (escaped )?void\*? (malloc|free)\(/' "$1" \
-		| perl -pe 's/^extern void __intrinsic_log_i32\(int value\);/using Std;\nvoid __intrinsic_log_i32(int v) { Console.writeLine(v); }/'
+	perl -ne 'print unless /^(export )?extern (escaped )?void\*? (malloc|free)\(/' "$1" \
+		| perl -0pe 'my $has = /^extern void __intrinsic_log_i32\(int value\);/m; s/^extern void __intrinsic_log_i32\(int value\);/using Std;\nvoid __intrinsic_log_i32(int v) { Console.writeLine(v); }/m; s/^extern void __intrinsic_log_string\(string value\);/($has ? "" : "using Std;\n") . "void __intrinsic_log_string(string v) { Console.writeLine(v); }"/me'
 }
 if [ -d "$root" ]; then
 	name="$(basename "$root")"; expected="$root/$name.expected.txt"; mode="$(head -n 1 "$root/$name.campbuild")"
