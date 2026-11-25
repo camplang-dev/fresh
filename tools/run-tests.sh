@@ -36,20 +36,6 @@ campc_test() {
 	# The library's `std-beta.campbuild` uses the beta's own options, so the installed beta campc runs its suite.
 	local tool="$tool"
 	if [ "$build" = std-lib.campbuild ] && [ -x "$repo_root/bin/campc" ]; then tool="$repo_root/bin/campc"; fi
-	# The scenario, golden and module runs write one output directory, and each generates the header of the service
-	# API for its own set of modules. The header's stamp does not name that set, so a header another run left is never
-	# generated again and the includer of this run fails to compile (ticket 5937). When the run changes, the header is
-	# moved aside, so `campc` generates it for this one.
-	local shared marker aside
-	for shared in "$repo_root"/projects/camp-compiler/bin/*_DEBUG_TEST/build; do
-		[ -d "$shared" ] || continue
-		marker="$shared/.run-tests-last"
-		if [ "$(cat "$marker" 2> /dev/null || true)" != "$dir $build" ] && [ -f "$shared/camp_conditional_service_api.h" ]; then
-			aside="$repo_root/tmp/stale-headers/$(date +%Y%m%d-%H%M%S)"
-			mkdir -p "$aside" && mv "$shared"/camp_conditional_service_api.h* "$aside"/
-		fi
-		printf '%s' "$dir $build" > "$marker"
-	done
 	echo "+ (cd $dir && env -u CAMP_HOME $tool test $build $*)" | tee -a "$log"
 	local out="$logdir/run.$$.txt"
 	(cd "$repo_root/$dir" && env -u CAMP_HOME "$tool" test "$build" "$@") > "$out" 2>&1
