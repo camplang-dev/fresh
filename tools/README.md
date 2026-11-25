@@ -173,7 +173,7 @@ identities, the shared and bootstrap-only build split, and the C-free library
 code), and whose library is the one `projects/std-lib` was synchronized from
 (its fixes for BUG-586 and BUG-588 changed library tests, so an older
 installation fails `sync-std-lib.sh --check`). The minimum version is
-`v0.14.0-preview.1+dd390e9a941e57b7749449d901d61ed5a3bc730c` (BUG-623 to BUG-630 fixed; the three hosts carry it). Tools find the
+`v0.14.0-preview.1+fc42acb7d15c5c28d5c153baec6e1148655eeb58` (BUG-623 to BUG-630 fixed, and DEV-025's target-selected aliases implemented; the three hosts carry it). Tools find the
 bootstrap only through `CAMP_BOOTSTRAP_TOOL`; beta builds from a Release
 installation alone and never needs a bootstrap source checkout.
 
