@@ -43,8 +43,9 @@ campc --version
   relative to the current directory or all below the directory of the first one, when that is absolute. A `.wir` or
   any other file named with them is refused (the bootstrap ignores it).
 - **A named file that does not exist is an error** (`the build file X was not found`, `the source file X was not
-  found`); the bootstrap ignores a missing one (dev BUG-627) and a missing `@file` on the command line, and beta never
-  does. `@?file` may be missing.
+  found`). The bootstrap agrees for a missing `.camp` file (`Source file 'X' could not be found.`, since dev BUG-627
+  was fixed), but it still ignores a missing `.campbuild` and a missing `@file` on the command line; beta never does.
+  `@?file` may be missing.
 - **Nothing:** the only `.campbuild` of the current directory, when it holds exactly one and no loose `.camp` file. A
   `.camp` file is never selected, so a directory with `p.campbuild` and the `x.camp` it lists is refused; with the
   sources in a subdirectory the one build file is used. The refusals are, with exit code 1 and the bootstrap's words:
@@ -78,8 +79,9 @@ as in the bootstrap; any other repeated command-line option is still refused by 
 ...`) is not compared. Beta has no `#build` pragmas yet, so the bootstrap's pragma levels have no twin. The
 bootstrap's message is `command line: --name conflicts with --name from command line.`; for build files named
 together on the command line beta's carries no file location. `--out-dir` values are compared rebased to the
-directory of their build file, so `a` and `./a` are the same value, as inside one build file in the bootstrap; on the
-command line the bootstrap compares them as written and reports a conflict (dev BUG-629). Paths that leave the
+directory of their build file, so `a` and `./a` are the same value, as inside one build file in the bootstrap, and
+build files named together on the command line agree (the bootstrap compared them as written until dev BUG-629 was
+fixed). Paths that leave the
 current directory with `..` in a source pattern are refused by the build model, in a build file as well.
 
 Beta keeps its own design where it differs from the bootstrap: a build writes a portable `.wir` and still needs
