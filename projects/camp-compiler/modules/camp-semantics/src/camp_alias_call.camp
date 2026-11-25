@@ -1,0 +1,255 @@
+namespace Camp;
+
+// Calls through a function alias that a target fact selects (alias-types-proposal.md, "Calls through function
+// aliases"). Name resolution follows such an alias to the first arm the build does not refute; this file binds the
+// call against every arm a target can select at the call, checks that they share one signature, and records the
+// arms for lowering, which emits a conditioned call per arm.
+
+/// The alternatives of one function alias, read from its declaration.
+internal struct SemanticAliasCallArms
+{
+	fixed SemanticAliasCallArm[SEMANTIC_ALIAS_CALL_ARM_LIMIT] arms;
+	fixed SemanticNameReference[SEMANTIC_ALIAS_CALL_ARM_LIMIT] targets;
+	uint count;
+	/// Some arm before the last is chosen by a target fact, so the alias is target-selected.
+	bool selectedByTarget;
+}
+
+/// Reads the arms of the function alias [declared] that the build does not refute, in order, up to the first that is
+/// always chosen. Returns false when [declared] is not a function alias, has a generic arm or has too many arms.
+bool semanticReadAliasCallArms(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SymbolDescriptor declared,
+	SemanticAliasCallArms* arms)
+{
+	SyntaxNodeDescriptor declaration = semanticSourceNode(tree, declared.span, SyntaxNodeKind.ALIAS_DECLARATION);
+	if ((uint)declaration.id == 0)
+		return false;
+	arms.count = 0;
+	arms.selectedByTarget = false;
+	for (uint ordinal = 0; ordinal < declaration.childCount; ordinal++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(declaration.id, ordinal, out child) || child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.ALIAS_TARGET_CANDIDATE)
+			continue;
+		fixed char[SEMANTIC_TYPE_NAME_CAPACITY] requirement = default;
+		bool tooLong = false;
+		uint length = semanticConfiguredRequirement(tree, child.node, requirement, &tooLong);
+		if (tooLong)
+			return false;
+		uint tristate = types.requirementTristate(requirement[..length]);
+		if (tristate == SEMANTIC_REQUIREMENT_FALSE)
+			continue;
+		if (arms.count >= SEMANTIC_ALIAS_CALL_ARM_LIMIT)
+			return false;
+		bool generic = false;
+		if (!semanticReadAliasCallableArm(types, symbols, tree, declared, child.node, &arms.targets[arms.count],
+			out generic) || generic)
+			return false;
+		SemanticAliasCallArm arm = default;
+		if (tristate != SEMANTIC_REQUIREMENT_TRUE)
+		{
+			if (!types.storeName(requirement[..length], out arm.storedRequirement))
+				return false;
+			arms.selectedByTarget = true;
+		}
+		arms.arms[arms.count++] = arm;
+		if (tristate == SEMANTIC_REQUIREMENT_TRUE)
+			break;
+	}
+	return arms.count != 0;
+}
+
+/// Appends [text] to [buffer] at [length]; false when it does not fit.
+bool semanticAliasAppend(char[] buffer, uint* length, const char[] text)
+{
+	if (*length + text.length > buffer.length)
+		return false;
+	for (nuint index = 0; index < text.length; index++)
+		buffer[*length + (uint)index] = text[index];
+	*length += (uint)text.length;
+	return true;
+}
+
+/// Writes the condition under which arm [arm] of [arms] is the one chosen: its own requirement, and the negation of
+/// every requirement before it. Returns the length, or zero when it does not fit.
+uint semanticAliasEffectiveRequirement(SemanticAliasCallArm[] arms, uint arm, char[] buffer)
+{
+	uint length = 0;
+	if (!semanticAliasAppend(buffer, &length, "("))
+		return 0;
+	if (!semanticAliasAppend(buffer, &length, arms[arm].storedRequirement.length == 0 ? "true"
+		: arms[arm].storedRequirement) || !semanticAliasAppend(buffer, &length, ")"))
+		return 0;
+	for (uint earlier = 0; earlier < arm; earlier++)
+		if (!semanticAliasAppend(buffer, &length, " && !(")
+			|| !semanticAliasAppend(buffer, &length, arms[earlier].storedRequirement.length == 0 ? "true"
+				: arms[earlier].storedRequirement)
+			|| !semanticAliasAppend(buffer, &length, ")"))
+			return 0;
+	return length;
+}
+
+/// Reports whether the slot types [slots] of the [count] chosen arms agree: one type, or, below the same pointers,
+/// the arms of one bound type that stands for each arm's own type where that arm is chosen.
+bool semanticAliasSlotsAgree(
+	SemanticTypeSystem* types,
+	SemanticAliasCallArm[] arms,
+	SemanticTypeId[] slots,
+	uint count)
+{
+	bool same = true;
+	for (uint index = 1; index < count && same; index++)
+		same = slots[index] == slots[0];
+	if (same)
+		return true;
+	fixed SemanticTypeId[SEMANTIC_ALIAS_CALL_ARM_LIMIT] cores = default;
+	for (uint index = 0; index < count; index++)
+		cores[index] = slots[index];
+	for (uint depth = 0; depth < 8; depth++)
+	{
+		bool pointers = true;
+		for (uint index = 0; index < count && pointers; index++)
+		{
+			SemanticTypeDescriptor* descriptor = types.typeRef(cores[index]);
+			pointers = descriptor.kind == SemanticTypeKind.POINTER
+				&& descriptor.qualifiers == types.typeRef(cores[0]).qualifiers;
+		}
+		if (!pointers)
+			break;
+		for (uint index = 0; index < count; index++)
+			cores[index] = types.typeRef(cores[index]).relatedType;
+	}
+	return types.boundTypeCoversSlots(arms, cores[..], count);
+}
+
+/// Returns 0 when the signatures of the chosen arms agree, else a nonzero reason: the number of the arm that
+/// differs, plus one.
+uint semanticAliasSignaturesAgree(
+	SemanticSignatureSet* signatures,
+	SemanticTypeSystem* types,
+	SemanticAliasCallArm[] arms,
+	uint count,
+	uint suppliedArguments)
+{
+	SemanticSignatureDescriptor* first = signatures.signatureRef(arms[0].signature);
+	for (uint index = 1; index < count; index++)
+	{
+		SemanticSignatureDescriptor* other = signatures.signatureRef(arms[index].signature);
+		if (other.getParameterCount() != first.getParameterCount()
+			|| other.getCallSpecName().compareTo(first.getCallSpecName()) != 0
+			|| other.getKind() != first.getKind())
+			return index + 1;
+		for (uint ordinal = 0; ordinal < first.getParameterCount(); ordinal++)
+		{
+			SemanticParameterDescriptor left = signatures.getParameter(first.getId(), ordinal);
+			SemanticParameterDescriptor right = signatures.getParameter(other.getId(), ordinal);
+			if (left.kind != right.kind || left.flags != right.flags)
+				return index + 1;
+			if (ordinal >= suppliedArguments && left.getDefaultValue().compareTo(right.getDefaultValue()) != 0)
+				return index + 1;
+		}
+	}
+	fixed SemanticTypeId[SEMANTIC_ALIAS_CALL_ARM_LIMIT] slots = default;
+	for (uint ordinal = 0; ordinal < first.getParameterCount(); ordinal++)
+	{
+		for (uint index = 0; index < count; index++)
+			slots[index] = signatures.getParameter(arms[index].signature, ordinal).type;
+		if (!semanticAliasSlotsAgree(types, arms, slots[..], count))
+			return 2;
+	}
+	for (uint index = 0; index < count; index++)
+		slots[index] = signatures.signatureRef(arms[index].signature).getResultType();
+	if (!semanticAliasSlotsAgree(types, arms, slots[..], count))
+		return 2;
+	return 0;
+}
+
+/// Binds a call through a function alias that a target fact selects.
+/// [selected] is the call resolved against the first arm the build does not refute. When some arm a target can
+/// choose at [position] is not that arm, the call is resolved against the first of those; when several can be chosen,
+/// each is resolved with the same arguments, the signatures must agree, and the arms are recorded in [result] for
+/// lowering. A disagreement is recorded as [result].aliasMismatchSpan.
+internal void semanticBindAliasCall(
+	SemanticSignatureSet* signatures,
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SyntaxNodeDescriptor primary,
+	SemanticSignatureDescriptor* body,
+	SemanticTypeId[] argumentTypes,
+	SemanticTypeId[] explicitTypeArguments,
+	SemanticArgumentFolds* folds,
+	uint position,
+	TextSpan callSpan,
+	SemanticOverloadResult* selected,
+	SemanticBoundExpressionDescriptor* result)
+{
+	SemanticNameReference reference = default;
+	if (!semanticReadNameReference(types, tree, primary, &reference))
+		return;
+	SemanticNameScope scope = default;
+	semanticBeginNameScope(&scope, body.owner, body.document);
+	semanticResolveQualifier(symbols, tree, &scope, &reference);
+	if (scope.qualified || scope.rooted)
+		return;
+	SymbolLookupResult found = semanticLookupVisibleName(symbols, tree, &scope, reference.getName());
+	if (!found.succeeded() || found.symbol.kind != SymbolKind.ALIAS || found.symbol.document != scope.document)
+		return;
+	SemanticAliasCallArms read = default;
+	if (!semanticReadAliasCallArms(types, symbols, tree, found.symbol, &read) || !read.selectedByTarget)
+		return;
+	fixed bool[SEMANTIC_ALIAS_CALL_ARM_LIMIT] reachable = default;
+	uint reached = types.reachableAliasCallArms(read.arms[..], read.count, (nuint)tree, position, reachable[..]);
+	fixed SemanticAliasCallArm[SEMANTIC_ALIAS_CALL_ARM_LIMIT] chosen = default;
+	uint chosenCount = 0;
+	SemanticOverloadResult first = default;
+	for (uint arm = 0; arm < read.count; arm++)
+	{
+		if (!reachable[arm])
+			continue;
+		// Bound types in the arguments read as the arms this arm's condition proves.
+		fixed char[SEMANTIC_TYPE_NAME_CAPACITY] condition = default;
+		uint conditionLength = semanticAliasEffectiveRequirement(read.arms[..read.count], arm, condition[..]);
+		SemanticNarrowSave assumed = default;
+		if (conditionLength != 0)
+			assumed = types.beginNarrowAssumption((nuint)tree, condition[..conditionLength]);
+		SemanticOverloadResult resolved = resolveSemanticOverloadCore(signatures, types, (SymbolId)0,
+			read.targets[arm].getName(), argumentTypes, explicitTypeArguments, (SemanticTypeId)0, &scope, symbols,
+			tree, false, false, folds);
+		types.endNarrowAssumption(assumed);
+		if (!resolved.succeeded())
+		{
+			// An arm that cannot take the arguments the call writes means the alias has no shared signature here,
+			// unless it is the only arm, which then reports the failure itself.
+			if (reached == 1)
+				*selected = resolved;
+			else
+				result.aliasMismatchSpan = callSpan;
+			return;
+		}
+		if (chosenCount == 0)
+			first = resolved;
+		chosen[chosenCount].signature = resolved.signature;
+		chosen[chosenCount].storedRequirement = read.arms[arm].storedRequirement;
+		chosenCount++;
+	}
+	if (chosenCount == 0)
+		return;
+	*selected = first;
+	if (chosenCount == 1)
+		return;
+	if (semanticAliasSignaturesAgree(signatures, types, chosen[..], chosenCount, (uint)argumentTypes.length) != 0)
+	{
+		result.aliasMismatchSpan = callSpan;
+		return;
+	}
+	uint start = types.addAliasCallArms(chosen[..], chosenCount);
+	if (start == uint.MAX)
+		return;
+	result.aliasArmStart = start;
+	result.aliasArmCount = chosenCount;
+}
