@@ -12,6 +12,10 @@ members, overloads, generic parameters, visibility, and source spans. Lookup
 returns structured duplicate, inaccessible, ambiguous, missing, or alias-cycle
 diagnostics without requiring a later body-analysis layer.
 
+Each declaration records its availability, the conjunction of the `requires` regions around it. An input may carry its
+module's written requirement (`SymbolIndexInput.moduleRequirement`); it joins every declaration of that document, as if
+the file began with `requires (...);`, so a consumer sees the requirement a provider's declarations were built under.
+
 Run focused tests with the pinned bootstrap compiler:
 
 ```sh
