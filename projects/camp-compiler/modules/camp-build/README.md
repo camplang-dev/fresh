@@ -17,7 +17,11 @@ module flag/default; `-c` configures an already declared flag. The resolver
 retains formulas, scope, documentation, and provenance without mutating
 imported Waystone facts.
 
-`--project-reference PATH:static` contributes a direct source-module edge.
+`--project-reference PATH:static` contributes a direct source-module edge. The link kind is `:static` or left out
+(beta links no other way; `:shared` and any other kind are `PROJECT_REFERENCE_LINK_UNSUPPORTED`), and the path is a
+relative path to a `.campbuild` file, which may climb out of the build file's tree. The CLI resolves the other forms
+(absolute, a directory, no `.campbuild`) to that one before the model reads the text, and a build file outside every
+`projects/NAME` directory is a project named for its own directory.
 `--use PACKAGE@VERSION` is preserved as a package request for the read-only
 package resolver; the build model does not restore or mutate package state.
 

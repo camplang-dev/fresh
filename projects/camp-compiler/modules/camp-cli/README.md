@@ -139,7 +139,14 @@ also reserves `--link`/`-l`, `--framework`/`-f`, `--reference`/`-r`,
 `--use`, and `--include`; each currently gives an explicit owning-stage
 diagnostic rather than being ignored (`--use`: B10P; `-l`/`-f`: B10N). `-r`/`--reference` binds a compiled `.wir` (below). In a build file the same
 checks are reported at the directive as `file(line,column): error: message`: `--project-reference` takes only a
-`.campbuild`, `-r` only a `.wir`, and a missing referenced build file is named. In build files, named options may carry
+`.campbuild`, `-r` only a `.wir`, and a missing referenced build file is named. `--project-reference` takes the forms
+the bootstrap documents (dev docs 02, "Project References In Build Files"): the `.campbuild` file, the path without
+`.campbuild`, a directory (the build file named for it, else its only `.campbuild`), an absolute path, and any number
+of `..`, with `:static` or no link kind; `camp_cli_reference_paths.camp` rewrites the other forms to the relative
+`.campbuild` path as a build file is read. A reference that climbs out of the logical `beta` root makes the load start
+again with anonymous ancestors (`above/__up/...`) above `beta`; only such builds carry them in their logical paths.
+On the command line of `build`, `run` and `test` it is a line of the text that stands for the inputs, so it needs an
+input (a `.campbuild` or `.camp` files). In build files, named options may carry
 `{CONFIGURATION_EXPRESSION}` (except `--declare`); quote compound expressions.
 Argument-file edges in `.campbuild` processing use `@path.campbuild` or
 `@{TARGET_EXPRESSION}path.campbuild` and are evaluated before project flags. No target is selected
