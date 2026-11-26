@@ -79,6 +79,9 @@ internal struct ScalarBoundFieldPlan
 	uint armCount;
 	fixed uint[SEMANTIC_BOUND_ARM_LIMIT] conditions;
 	fixed LoweringFieldId[SEMANTIC_BOUND_ARM_LIMIT] fields;
+	/// For an `int[]` view field, the field in each arm that holds the array's length; zero for every other field.
+	fixed LoweringFieldId[SEMANTIC_BOUND_ARM_LIMIT] lengthFields;
+	bool hasLength;
 }
 
 /// Reads the arms of the field access [access] when its receiver is a bound struct. Returns 0 when it is not, 1 when
@@ -90,18 +93,21 @@ internal uint scalarPlanBoundField(ScalarBodyState* state, SemanticExecutableVal
 	SemanticTypeCreateResult canonical = types.canonicalType(scalarReceiverAggregateType(state, access));
 	if (!canonical.succeeded() || types.typeKind(canonical.type) != SemanticTypeKind.BOUND_TYPE)
 		return 0;
-	if (scalarFieldHasCompanion(state.shared, access.getType()))
+	bool view = scalarIsOrdinaryArray(state.shared, scalarBodyType(state, access.getType()));
+	if (scalarFieldHasCompanion(state.shared, access.getType()) && !view)
 	{
 		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(), access.getLocation());
 		return 2;
 	}
-	return scalarPlanBoundFieldOf(state, canonical.type, access.getReferencedSymbol(), access.getLocation(), plan);
+	return scalarPlanBoundFieldOf(state, canonical.type, access.getReferencedSymbol(), access.getLocation(), plan,
+		view);
 }
 
 /// Reads the arms of the field that [fieldSymbol], a field of one arm of the bound struct [bound], names in every arm.
-/// Returns 1 when [plan] holds them and 2 when they cannot be lowered (the failure is reported).
+/// Returns 1 when [plan] holds them and 2 when they cannot be lowered (the failure is reported). A [view] field is an
+/// array that every arm holds as a pointer and a length, and [plan] names both.
 internal uint scalarPlanBoundFieldOf(ScalarBodyState* state, SemanticTypeId bound, SymbolId fieldSymbol,
-	SourceLocation location, ScalarBoundFieldPlan* plan)
+	SourceLocation location, ScalarBoundFieldPlan* plan, bool view = false)
 {
 	SemanticTypeSystem* types = state.shared.types;
 	uint armCount = types.getBoundArmCount(bound);
@@ -112,6 +118,7 @@ internal uint scalarPlanBoundFieldOf(ScalarBodyState* state, SemanticTypeId boun
 		return 2;
 	}
 	plan.armCount = armCount;
+	plan.hasLength = view;
 	for (uint arm = 0; arm < armCount; arm++)
 	{
 		SemanticBoundArm written = types.getBoundArm(bound, arm);
@@ -131,6 +138,15 @@ internal uint scalarPlanBoundFieldOf(ScalarBodyState* state, SemanticTypeId boun
 		{
 			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
 			return 2;
+		}
+		if (view)
+		{
+			plan.lengthFields[arm] = scalarCompanionField(state.shared, plan.fields[arm]);
+			if ((uint)plan.lengthFields[arm] == 0)
+			{
+				scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+				return 2;
+			}
 		}
 	}
 	return 1;
@@ -177,6 +193,25 @@ internal LoweringValueId scalarLowerBoundFieldRead(ScalarBodyState* state, Seman
 		scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
 		return (LoweringValueId)0;
 	}
+	LoweringLocalId lengthLocal = (LoweringLocalId)0;
+	if (plan.hasLength)
+	{
+		LoweringScalarType lengthScalar = default;
+		SemanticTypeId lengthType = scalarArrayLengthType(state.shared);
+		if (!scalarClassifyType(state.shared, lengthType, out lengthScalar))
+		{
+			scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(), value.getLocation(),
+				LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+			return (LoweringValueId)0;
+		}
+		lengthLocal = builder.appendLocal(state.body, lengthType, lengthScalar, (SymbolId)0,
+			LoweringValueCategory.LOCAL, origin, state.executable.getLocalCount() + builder.getLocalCount());
+		if ((uint)lengthLocal == 0)
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
+			return (LoweringValueId)0;
+		}
+	}
 	fixed LoweringBlockId[SEMANTIC_BOUND_ARM_LIMIT] armBlocks = default;
 	LoweringBlockId joinBlock = (LoweringBlockId)0;
 	if (!scalarBeginArmBlocks(state, block, origin, plan.conditions[..plan.armCount], armBlocks[..plan.armCount],
@@ -202,6 +237,18 @@ internal LoweringValueId scalarLowerBoundFieldRead(ScalarBodyState* state, Seman
 		LoweringOperandId storeLocal = builder.appendOperand(LoweringOperandKind.LOCAL, (uint)resultLocal);
 		builder.appendOperand(LoweringOperandKind.VALUE, (uint)stored);
 		scalarEmitVoid(state, armBlocks[arm], LoweringOpcode.STORE, origin, storeLocal, 2);
+		if (plan.hasLength)
+		{
+			LoweringOperandId lengthFirst = builder.appendOperand(LoweringOperandKind.VALUE, (uint)receiver);
+			builder.appendOperand(LoweringOperandKind.FIELD, (uint)plan.lengthFields[arm]);
+			LoweringValueId length = scalarEmitUnmappedValue(state, armBlocks[arm], LoweringOpcode.FIELD_LOAD,
+				scalarArrayLengthType(state.shared), LoweringValueCategory.FIELD, origin, lengthFirst, 2);
+			if ((uint)length == 0 || state.shared.failed)
+				return (LoweringValueId)0;
+			LoweringOperandId lengthStore = builder.appendOperand(LoweringOperandKind.LOCAL, (uint)lengthLocal);
+			builder.appendOperand(LoweringOperandKind.VALUE, (uint)length);
+			scalarEmitVoid(state, armBlocks[arm], LoweringOpcode.STORE, origin, lengthStore, 2);
+		}
 		scalarEmitBranch(state, armBlocks[arm], joinBlock, origin);
 		if (state.shared.failed)
 			return (LoweringValueId)0;
@@ -212,24 +259,37 @@ internal LoweringValueId scalarLowerBoundFieldRead(ScalarBodyState* state, Seman
 		value.getType(), resultCategory, origin, resultOperand, 1, index);
 	if ((uint)result != 0)
 		state.values[index] = result;
+	if ((uint)result != 0 && plan.hasLength)
+	{
+		LoweringOperandId lengthOperand = builder.appendOperand(LoweringOperandKind.LOCAL, (uint)lengthLocal);
+		state.companions[index] = scalarEmitUnmappedValue(state, joinBlock, LoweringOpcode.LOAD,
+			scalarArrayLengthType(state.shared), LoweringValueCategory.LOCAL, origin, lengthOperand, 1);
+	}
 	return result;
 }
 
 /// Writes [stored] to a field of a bound struct: every arm stores into its own field in the block that holds where
 /// that arm is chosen. Returns false when it cannot be lowered.
 internal bool scalarStoreBoundField(ScalarBodyState* state, SemanticExecutableValueDescriptor target,
-	ScalarBoundFieldPlan* plan, LoweringValueId stored, LoweringBlockId block, LoweringOriginId origin)
+	ScalarBoundFieldPlan* plan, LoweringValueId stored, LoweringBlockId block, LoweringOriginId origin,
+	LoweringValueId length = (LoweringValueId)0, SemanticExecutableValueId source = (SemanticExecutableValueId)0)
 {
 	LoweringValueId receiver = scalarFirstValueOperand(state, target, block);
-	return scalarStoreBoundFieldOf(state, receiver, target.getType(), target.getLocation(), plan, stored, block, origin);
+	return scalarStoreBoundFieldOf(state, receiver, target.getType(), target.getLocation(), plan, stored, block, origin,
+		length, source);
 }
 
-/// Writes [stored], a value of type [valueType], to the field of [receiver] that [plan] names in every arm.
+/// Writes [stored], a value of type [valueType], to the field of [receiver] that [plan] names in every arm; a view
+/// field also stores [length] in the field that holds its length. When [source] is a string literal that a field a
+/// target selects among the string primitives takes, every arm stores the address of its own static copy of the text,
+/// at that arm's character width.
 internal bool scalarStoreBoundFieldOf(ScalarBodyState* state, LoweringValueId receiver, SemanticTypeId valueType,
 	SourceLocation location, ScalarBoundFieldPlan* plan, LoweringValueId stored, LoweringBlockId block,
-	LoweringOriginId origin)
+	LoweringOriginId origin, LoweringValueId length = (LoweringValueId)0,
+	SemanticExecutableValueId source = (SemanticExecutableValueId)0)
 {
-	if ((uint)receiver == 0 || (uint)stored == 0 || state.shared.failed)
+	if ((uint)receiver == 0 || (uint)stored == 0 || state.shared.failed
+		|| (plan.hasLength && (uint)length == 0))
 		return false;
 	LoweringBuilder* builder = state.shared.builder;
 	fixed LoweringBlockId[SEMANTIC_BOUND_ARM_LIMIT] armBlocks = default;
@@ -238,17 +298,28 @@ internal bool scalarStoreBoundFieldOf(ScalarBodyState* state, LoweringValueId re
 		&joinBlock, location))
 		return false;
 	bool boundValue = state.shared.types.typeKind(scalarBodyType(state, valueType)) == SemanticTypeKind.BOUND_INTEGER;
+	bool literal = !source.isNone() && state.shared.types.typeKind(scalarBodyType(state, valueType)) == SemanticTypeKind.BOUND_TYPE
+		&& state.executable.getValue((uint)source - 1).getKind() == SemanticExecutableValueKind.STRING_LITERAL;
 	for (uint arm = 0; arm < plan.armCount; arm++)
 	{
 		LoweringFieldDescriptor fieldDescriptor = builder.getField((uint)plan.fields[arm] - 1);
 		LoweringValueId converted = boundValue ? stored
 			: scalarConvertUnmappedValue(state, armBlocks[arm], origin, stored, fieldDescriptor.getType());
+		if (literal)
+			converted = scalarLowerBoundStringLiteralArm(state, source, fieldDescriptor.getType(), armBlocks[arm], origin);
 		if ((uint)converted == 0 || state.shared.failed)
 			return false;
 		LoweringOperandId first = builder.appendOperand(LoweringOperandKind.VALUE, (uint)receiver);
 		builder.appendOperand(LoweringOperandKind.VALUE, (uint)converted);
 		builder.appendOperand(LoweringOperandKind.FIELD, (uint)plan.fields[arm]);
 		scalarEmitVoid(state, armBlocks[arm], LoweringOpcode.FIELD_STORE, origin, first, 3);
+		if (plan.hasLength)
+		{
+			LoweringOperandId lengthFirst = builder.appendOperand(LoweringOperandKind.VALUE, (uint)receiver);
+			builder.appendOperand(LoweringOperandKind.VALUE, (uint)length);
+			builder.appendOperand(LoweringOperandKind.FIELD, (uint)plan.lengthFields[arm]);
+			scalarEmitVoid(state, armBlocks[arm], LoweringOpcode.FIELD_STORE, origin, lengthFirst, 3);
+		}
 		scalarEmitBranch(state, armBlocks[arm], joinBlock, origin);
 		if (state.shared.failed)
 			return false;
@@ -301,4 +372,25 @@ internal bool scalarStoreBoundIndexedElement(ScalarBodyState* state, LoweringVal
 			return false;
 	}
 	return true;
+}
+
+/// Lowers the string literal [source] as the arm of a field a target selects among the string primitives holds it: the
+/// address of static data in [armBlock] whose units are as wide as the characters of [fieldType].
+LoweringValueId scalarLowerBoundStringLiteralArm(ScalarBodyState* state, SemanticExecutableValueId source,
+	SemanticTypeId fieldType, LoweringBlockId armBlock, LoweringOriginId origin)
+{
+	SemanticPrimitiveKind family = semanticPrimitiveStringElementType(state.shared.types,
+		scalarUnqualifiedType(state.shared, fieldType));
+	ulong stride = family == SemanticPrimitiveKind.NONE ? 0
+		: scalarFixedScalarBytes(state.shared, state.shared.types.getPrimitive(family));
+	if (stride == 0)
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(),
+			scalarSignatureLocation(state.shared.signatures, state.executable.getOwner()),
+			LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (LoweringValueId)0;
+	}
+	uint literalIndex = (uint)source - 1;
+	return scalarLowerStaticStringLiteral(state, state.executable.getValue(literalIndex), armBlock, origin, literalIndex,
+		stride);
 }
