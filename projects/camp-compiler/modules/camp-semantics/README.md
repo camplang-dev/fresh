@@ -30,7 +30,10 @@ results in `SemanticBodyAnalysis`. `bindSemanticConstants()` evaluates inline
 constant dependencies; a value that depends on the target stays a residual expression, and a constant is checked against every catalog data layout.
 `analyzeSemanticAvailability()` symbolically proves declaration requirements
 and configured-flow guards over the supplied flag vocabulary, including source
-alternatives that are inactive in the selected build.
+alternatives that are inactive in the selected build. The module requirement
+(`setModuleRequirement()` on `SemanticAvailabilityAnalysis` and
+`SemanticBodyAnalysis`, the written `--requires` conditions joined as `(A) && (B)`) is assumed around every use in
+every source, as if each file began with `requires (...);`; a flag's value never proves a use.
 
 Concrete Waystone types and callbacks are deliberately not exposed here.
 

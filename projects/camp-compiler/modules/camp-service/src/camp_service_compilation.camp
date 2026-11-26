@@ -250,6 +250,70 @@ SemanticNaturalRange compilationNaturalRange(CompilationOptions options)
 	return range;
 }
 
+/// Writes the root's written module requirement into [destination]: every unconditional `--requires` expression, each
+/// in parentheses and joined by `&&`. A command-line option is a root directive too, so it needs no separate path.
+/// Returns the length written, zero when the root has none. Sets [tooLong] and returns zero when the text does not fit
+/// [destination]; it is reported, never cut.
+uint compilationModuleRequirement(CompilationOptions options, char[] destination, bool* tooLong)
+{
+	BuildGraph* graph = options.graph;
+	uint length = 0;
+	for (uint moduleIndex = 0; graph != null && moduleIndex < graph.getModuleCount(); moduleIndex++)
+	{
+		BuildModuleDescriptor module = graph.getModule(moduleIndex);
+		if (module.buildPath.compareTo(options.rootBuildPath) != 0)
+			continue;
+		for (uint directiveIndex = 0; directiveIndex < graph.getDirectiveCount(moduleIndex); directiveIndex++)
+		{
+			BuildDirectiveDescriptor directive = graph.getDirective(moduleIndex, directiveIndex);
+			if (directive.kind != BuildDirectiveKind.REQUIRES || directive.hasCondition() || directive.value == null)
+				continue;
+			const char[] expression = directive.value;
+			uint needed = (uint)expression.length + 2 + (length == 0 ? 0 : 4);
+			if (needed > destination.length - length)
+			{
+				*tooLong = true;
+				return 0;
+			}
+			if (length != 0)
+			{
+				destination[length++] = ' ';
+				destination[length++] = '&';
+				destination[length++] = '&';
+				destination[length++] = ' ';
+			}
+			destination[length++] = '(';
+			for (nuint index = 0; index < expression.length; index++)
+				destination[length++] = expression[index];
+			destination[length++] = ')';
+		}
+		break;
+	}
+	return length;
+}
+
+/// Reports whether the written module requirement [requirement] spells the flag [name].
+bool compilationRequirementNamesAtom(const char[] requirement, const char[] name)
+{
+	for (nuint start = 0; start + name.length <= requirement.length; start++)
+	{
+		bool before = start == 0 || !compilationIsAtomCharacter(requirement[start - 1]);
+		bool after = start + name.length == requirement.length
+			|| !compilationIsAtomCharacter(requirement[start + name.length]);
+		if (!before || !after)
+			continue;
+		bool equal = true;
+		for (nuint index = 0; index < name.length && equal; index++)
+			equal = requirement[start + index] == name[index];
+		if (equal)
+			return true;
+	}
+	return false;
+}
+
+bool compilationIsAtomCharacter(char value) =>
+	value == '_' || value >= 'A' && value <= 'Z' || value >= 'a' && value <= 'z' || value >= '0' && value <= '9';
+
 /// Reads one unconditional root `--target` from supplied in-memory build inputs.
 /// @remarks This uses the production build parser and returns an owned copy.
 /// A root without a target, or an invalid/ambiguous build model, returns null.
@@ -2184,7 +2248,7 @@ CompilationResult compileProjectOnce(
 	if (phase != CompilationPhaseOutcome.CONTINUE)
 		return compilationAbandon(compilation, symbols, phase);
 	bool availabilityFailed = false;
-	phase = compilationAnalyzeAvailability(compilation, symbols,
+	phase = compilationAnalyzeAvailability(compilation, symbols, options,
 		availabilityValues[..availabilityValueCount], out availabilityFailed);
 	if (phase != CompilationPhaseOutcome.CONTINUE)
 		return compilationAbandon(compilation, symbols, phase);
@@ -3018,6 +3082,7 @@ CompilationPhaseOutcome compilationBindDeclarations(
 CompilationPhaseOutcome compilationAnalyzeAvailability(
 	Compilation* compilation,
 	SymbolIndex* symbols,
+	CompilationOptions options,
 	SyntaxConfigurationValue[] availabilityValues,
 	out bool availabilityFailed,
 	within Allocator* allocator)
@@ -3027,14 +3092,27 @@ CompilationPhaseOutcome compilationAnalyzeAvailability(
 	availabilityFailed = false;
 	fixed SyntaxConfigurationValue[CONDITIONAL_SERVICE_MAX_VALUES] proofValues = default;
 	uint proofValueCount = 0;
+	// The module requirement is written text the sources do not spell, so its flags join the proof's vocabulary too.
+	fixed char[SEMANTIC_MODULE_REQUIREMENT_CAPACITY] moduleRequirement = default;
+	bool moduleRequirementTooLong = false;
+	uint moduleRequirementLength = compilationModuleRequirement(options, moduleRequirement[..], &moduleRequirementTooLong);
+	if (moduleRequirementTooLong)
+	{
+		appendCatalogDiagnostic(diagnostics, SEMANTIC_REQUIREMENT_TOO_LONG, default);
+		availabilityFailed = true;
+		return CompilationPhaseOutcome.CONTINUE;
+	}
 	for (uint valueIndex = 0; valueIndex < availabilityValueCount; valueIndex++)
 		if (compilationUsesAvailabilityAtom(
-			compilation.inputs[..compilation.treeCount], availabilityValues[valueIndex].name))
+			compilation.inputs[..compilation.treeCount], availabilityValues[valueIndex].name)
+			|| compilationRequirementNamesAtom(moduleRequirement[..moduleRequirementLength],
+				availabilityValues[valueIndex].name))
 			proofValues[proofValueCount++] = availabilityValues[valueIndex];
 	SemanticAvailabilityAnalysis* availability = SemanticAvailabilityAnalysis.begin()
 		finally delete;
 	if (availability == null)
 		return CompilationPhaseOutcome.RESOURCE_FAILED;
+	availability.setModuleRequirement(moduleRequirement[..moduleRequirementLength]);
 	SemanticAvailabilityResult availabilityResult = analyzeSemanticAvailability(
 		availability, compilation.inputs[..compilation.treeCount], symbols,
 		proofValues[..proofValueCount]);
@@ -3170,6 +3248,10 @@ CompilationPhaseOutcome compilationBindBodies(
 	if (body == null)
 		return CompilationPhaseOutcome.RESOURCE_FAILED;
 	body.setExplicitWithin(explicitWithin);
+	fixed char[SEMANTIC_MODULE_REQUIREMENT_CAPACITY] moduleRequirement = default;
+	bool moduleRequirementTooLong = false;
+	body.setModuleRequirement(moduleRequirement[..compilationModuleRequirement(options, moduleRequirement[..],
+		&moduleRequirementTooLong)]);
 	uint reportedDiagnosticCount = 0;
 	for (uint signatureIndex = 0; signatureIndex < authoredSignatureCount; signatureIndex++)
 	{
@@ -3477,8 +3559,14 @@ CompilationPhaseOutcome compilationLayOutIterators(
 	// binds every body again in that case.
 	if (compilation.bodies != null && compilation.bodies.hasBindFailures())
 	{
+		fixed char[SEMANTIC_MODULE_REQUIREMENT_CAPACITY] moduleRequirement = default;
+		const char[] kept = compilation.bodies.getModuleRequirement();
+		for (nuint index = 0; index < kept.length; index++)
+			moduleRequirement[index] = kept[index];
 		delete compilation.bodies;
 		compilation.bodies = (escaped)SemanticBodyAnalysis.begin();
+		if (compilation.bodies != null)
+			compilation.bodies.setModuleRequirement(moduleRequirement[..kept.length]);
 	}
 	if (compilation.bodies == null)
 		return CompilationPhaseOutcome.RESOURCE_FAILED;
