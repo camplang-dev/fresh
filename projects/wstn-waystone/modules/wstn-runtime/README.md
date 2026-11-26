@@ -15,7 +15,9 @@ convenience adapters while beta callers migrate.
 checking, active module-import resolution, binding, and dependency-ordered
 initialization for mapped or buffered inputs. See
 [`../../docs/runtime/loader.md`](../../docs/runtime/loader.md) for the preflight
-contract, inspection records, and bounded fragment behavior.
+contract, inspection records, and bounded fragment behavior. A module whose requirement
+(`MODULE_REQUIREMENT` records, `../../docs/wir/conditions-v1.md`) is false under the selected facts fails the link with
+`REQUIREMENT_UNSATISFIED`; the failure detail holds the requirement and each false contribution.
 
 The interpreter executes WIR calls with an explicit bounded frame array rather
 than recursive host-language calls. Maintained module tests enumerate the

@@ -114,6 +114,12 @@ attachment. A module requirement is evaluated in execution and by both AOT backe
 Binding runs for every image of a program, so every module requirement of the image graph is checked. The
 requirement is never selected away by another attachment: an image that fails it is not partly bound.
 
+The diagnostic number is 89. Each report carries the entity in its location value (1 for the whole requirement, later
+values for a contribution). `describeWirModuleRequirementFailure` (`wstn-bind`) writes `requires (REQUIREMENT)` and, when
+contributions are false, `; false: ` and their descriptions from the image's string table; the embedder adds the module
+name, which the image does not carry. `linkWirRuntimeModules` fails such a link with the status `REQUIREMENT_UNSATISFIED`
+and that text in the link detail. An image bound with conditions not applied (an already-pruned one) is not checked.
+
 ## Bound-width integer arms
 
 A `BOUND_ARM` type record (specification section 9.2.1) carries a type condition (kind 1, owner 0) holding its predicate. The binder takes the first arm of a `BOUND_INT` list whose condition is active, so the arms of one list are ordered alternatives and not exclusive predicates; the last arm has no attachment. The reference rule does not apply to the link from a head to its arms.
