@@ -209,6 +209,16 @@ The generated-C ABI fixture lives in [tests/c_abi](tests/c_abi/README.md). It
 is the narrow documented exception to the normal Camp `@test` rule because it
 must compile and execute an actual C caller against generated Camp exports.
 
+## Requirement modes
+
+`compilationRequirementMode` reads the mode of the root: an option wins (`--explicit-requires` or `--implicit-requires`, in
+the build file or on the command line through `CompilationOptions.requirePolicy`; different modes conflict), then
+`--artifact` (`static` and `shared` are explicit, `exec` implicit), then whether a root source declares `main` (implicit) or
+not (explicit). It is a sibling of `compilationDefaultsToExplicitWithin` and keeps its own setting. The availability
+analysis runs in that mode: explicit mode reports an unproven use, implicit mode accepts it and records its predicate as a
+requirement contribution (`Compilation.getRequirementContribution`), except a use of a `TEST_MODULE` declaration. The
+written module requirement is every unconditional `--requires` of the root, from the build file and from the command line.
+
 ## Adding a diagnostic code
 
 `projects/camp-compiler/diagnostics/diagnostics.def` is the one table every

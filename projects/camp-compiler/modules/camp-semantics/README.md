@@ -36,6 +36,9 @@ alternatives that are inactive in the selected build. The module requirement
 every source, as if each file began with `requires (...);`; a flag's value never proves a use. The same requirement narrows
 bound types in a body, supplies the cases a value-returning body must cover with `configured(...)` branches, and
 joins a specifier's context (`SemanticTypeSystem.setModuleRequirement()`).
+With `setImplicitMode(true)` an unproven use is accepted and `SemanticRequirementContribution` records `!(C) || (R)` for the use's
+proof context C and the declaration's requirement R (just R when C is empty), once per distinct text, at its first position;
+a use whose requirement names `TEST_MODULE` stays an error. The text is not simplified yet.
 
 Concrete Waystone types and callbacks are deliberately not exposed here.
 

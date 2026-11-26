@@ -90,6 +90,10 @@ export struct CompilationOptions
 	/// long as the build graph and the sources could be read: its diagnostics are the errors. It is the
 	/// compilation behind `ProjectAnalysis` (B9.8).
 	bool analysisOnly;
+	/// The requirement mode the command line gives: 0 when it gives none, 1 for `--explicit-requires`, 2 for
+	/// `--implicit-requires`. The command line and a build file named on it are one precedence level, so two
+	/// different modes conflict (`BUILD_CONFLICTING_OPTION`).
+	uint requirePolicy;
 }
 
 /// Supplies the interface of one referenced project that was built into its own module.
@@ -167,6 +171,87 @@ export struct ProjectCompilationRequest
 	bool library;
 	/// A previous compilation whose unchanged syntax trees this one takes. See [CompilationOptions.reuse].
 	Compilation* reuse;
+}
+
+/// The result of reading the requirement mode of a root: [explicitMode] is the mode in force, and [conflict] is set, with
+/// [location], when the command line and the root's build file give different modes.
+struct CompilationRequirementMode
+{
+	bool explicitMode;
+	bool conflict;
+	SourceLocation location;
+}
+
+/// Reads the requirement mode (`--explicit-requires`, `--implicit-requires`) of the root, a sibling of
+/// [compilationDefaultsToExplicitWithin] that keeps its own setting. An option wins: the command line and a build file
+/// named on it are one precedence level, so two different modes are a conflict. Without an option, `--artifact static`
+/// or `shared` is explicit and `exec` implicit; with no `--artifact`, a root that declares `main` is implicit and any
+/// other root is explicit.
+CompilationRequirementMode compilationRequirementMode(
+	BuildGraph* graph,
+	const char[] rootBuildPath,
+	uint commandLinePolicy,
+	bool rootDeclaresMain)
+{
+	CompilationRequirementMode result = { true };
+	uint filePolicy = 0;
+	bool artifactNamed = false;
+	bool artifactExplicit = false;
+	for (uint moduleIndex = 0; graph != null && moduleIndex < graph.getModuleCount(); moduleIndex++)
+	{
+		BuildModuleDescriptor module = graph.getModule(moduleIndex);
+		if (module.buildPath.compareTo(rootBuildPath) != 0)
+			continue;
+		for (uint directiveIndex = 0; directiveIndex < graph.getDirectiveCount(moduleIndex); directiveIndex++)
+		{
+			BuildDirectiveDescriptor directive = graph.getDirective(moduleIndex, directiveIndex);
+			if (directive.hasCondition())
+				continue;
+			if (directive.kind == BuildDirectiveKind.EXPLICIT_REQUIRES || directive.kind == BuildDirectiveKind.IMPLICIT_REQUIRES)
+			{
+				uint policy = directive.kind == BuildDirectiveKind.EXPLICIT_REQUIRES ? 1 : 2;
+				if (commandLinePolicy != 0 && policy != commandLinePolicy && !result.conflict)
+				{
+					result.conflict = true;
+					result.location = directive.location;
+				}
+				if (filePolicy == 0)
+					filePolicy = policy;
+			}
+			if (directive.kind == BuildDirectiveKind.ARTIFACT && directive.value != null)
+			{
+				artifactNamed = true;
+				artifactExplicit = directive.value.compareTo("static") == 0
+					|| directive.value.compareTo("shared") == 0;
+			}
+		}
+		break;
+	}
+	uint policy = commandLinePolicy != 0 ? commandLinePolicy : filePolicy;
+	if (policy != 0)
+		result.explicitMode = policy == 1;
+	else if (artifactNamed)
+		result.explicitMode = artifactExplicit;
+	else
+		result.explicitMode = !rootDeclaresMain;
+	return result;
+}
+
+/// Reports whether a source document of the root declares a function named `main`.
+bool compilationRootDeclaresMain(Compilation* compilation, SymbolIndex* symbols)
+{
+	for (uint index = 0; index < symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor symbol = symbols.getSymbol(index);
+		if (symbol.kind != SymbolKind.MEMBER || symbol.name.compareTo("main") != 0)
+			continue;
+		if ((uint)symbol.owner != 0 && symbols.getSymbol((uint)symbol.owner - 1).kind != SymbolKind.NAMESPACE)
+			continue;
+		for (uint rootIndex = 0; rootIndex < compilation.rootDocumentCount; rootIndex++)
+			if (compilation.rootDocuments[rootIndex] == (uint)symbol.document)
+				return true;
+	}
+	return false;
 }
 
 /// Reports whether sources default to the explicit within policy: the root's `--explicit-within`
@@ -268,28 +353,49 @@ uint compilationModuleRequirement(CompilationOptions options, char[] destination
 			BuildDirectiveDescriptor directive = graph.getDirective(moduleIndex, directiveIndex);
 			if (directive.kind != BuildDirectiveKind.REQUIRES || directive.hasCondition() || directive.value == null)
 				continue;
-			const char[] expression = directive.value;
-			uint needed = (uint)expression.length + 2 + (length == 0 ? 0 : 4);
-			if (needed > destination.length - length)
+			if (!compilationAppendRequirement(destination, &length, directive.value))
 			{
 				*tooLong = true;
 				return 0;
 			}
-			if (length != 0)
-			{
-				destination[length++] = ' ';
-				destination[length++] = '&';
-				destination[length++] = '&';
-				destination[length++] = ' ';
-			}
-			destination[length++] = '(';
-			for (nuint index = 0; index < expression.length; index++)
-				destination[length++] = expression[index];
-			destination[length++] = ')';
 		}
 		break;
 	}
+	// A `--requires` on the command line is a definition of the root, not a directive of its build file.
+	for (nuint index = 0; index < options.definitions.length; index++)
+	{
+		ConfigurationDefinitionInput definition = options.definitions[index];
+		if (definition.kind != ConfigurationDefinitionKind.REQUIRE
+			|| definition.provenance != ConfigurationProvenance.COMMAND_LINE)
+			continue;
+		if (!compilationAppendRequirement(destination, &length, definition.value))
+		{
+			*tooLong = true;
+			return 0;
+		}
+	}
 	return length;
+}
+
+/// Appends [expression] in parentheses to [destination] at [length], after ` && ` when there is text already; false when
+/// it does not fit.
+bool compilationAppendRequirement(char[] destination, uint* length, const char[] expression)
+{
+	uint needed = (uint)expression.length + 2 + (*length == 0 ? 0 : 4);
+	if (needed > destination.length - *length)
+		return false;
+	if (*length != 0)
+	{
+		destination[(*length)++] = ' ';
+		destination[(*length)++] = '&';
+		destination[(*length)++] = '&';
+		destination[(*length)++] = ' ';
+	}
+	destination[(*length)++] = '(';
+	for (nuint index = 0; index < expression.length; index++)
+		destination[(*length)++] = expression[index];
+	destination[(*length)++] = ')';
+	return true;
 }
 
 /// Reports whether the written module requirement [requirement] spells the flag [name].
@@ -681,6 +787,8 @@ export escaped class Compilation
 	escaped SemanticConstantSet* constants;
 	escaped SemanticSignatureSet* signatures;
 	escaped SemanticBodyAnalysis* bodies;
+	// The availability analysis of the build: the requirement mode in force and, in implicit mode, the contributions.
+	escaped SemanticAvailabilityAnalysis* requirements;
 	uint loweringPasses;
 	escaped LoweringFragment* lowering;
 	escaped PackageWirArtifact* artifact;
@@ -927,6 +1035,7 @@ export escaped class Compilation
 			delete this.artifact;
 			delete this.lowering;
 			delete this.bodies;
+			delete this.requirements;
 			delete this.signatures;
 			delete this.constants;
 			delete this.types;
@@ -1112,6 +1221,17 @@ export escaped class Compilation
 
 	/// Returns how often the body binder ran for a body during this compilation (a test reads it).
 	internal uint getBodyBindCount() => this.bodies == null ? 0 : this.bodies.getCoreCallCount();
+
+	/// Reports whether the build ran in implicit requirement mode, where an unproven use is accepted.
+	public bool getRequirementsImplicit() => this.requirements != null && this.requirements.getImplicitMode();
+
+	/// Returns the number of contributions implicit mode recorded: the distinct predicates, each with the position of
+	/// the first use that needs it, whose conjunction is the computed module requirement.
+	public uint getRequirementContributionCount() => this.requirements == null ? 0 : this.requirements.getContributionCount();
+
+	/// Returns one contribution, or a default one when absent. Its text is borrowed from the compilation.
+	public SemanticRequirementContribution getRequirementContribution(uint index) =>
+		this.requirements == null ? default : this.requirements.getContribution(index);
 
 	/// Returns how many times the program was lowered during this compilation (a test reads it).
 	internal uint getLoweringPassCount() => this.loweringPasses;
@@ -3120,11 +3240,21 @@ CompilationPhaseOutcome compilationAnalyzeAvailability(
 			|| compilationRequirementNamesAtom(moduleRequirement[..moduleRequirementLength],
 				availabilityValues[valueIndex].name))
 			proofValues[proofValueCount++] = availabilityValues[valueIndex];
-	SemanticAvailabilityAnalysis* availability = SemanticAvailabilityAnalysis.begin()
-		finally delete;
+	CompilationRequirementMode mode = compilationRequirementMode(options.graph, options.rootBuildPath,
+		options.requirePolicy, compilationRootDeclaresMain(compilation, symbols));
+	if (mode.conflict)
+	{
+		appendCatalogDiagnostic(diagnostics, BUILD_CONFLICTING_OPTION, mode.location);
+		availabilityFailed = true;
+		return CompilationPhaseOutcome.CONTINUE;
+	}
+	SemanticAvailabilityAnalysis* availability = SemanticAvailabilityAnalysis.begin();
 	if (availability == null)
 		return CompilationPhaseOutcome.RESOURCE_FAILED;
+	// The compilation keeps the analysis: its contributions are what an implicit-mode module publishes.
+	compilation.requirements = (escaped)availability;
 	availability.setModuleRequirement(moduleRequirement[..moduleRequirementLength]);
+	availability.setImplicitMode(!mode.explicitMode);
 	SemanticAvailabilityResult availabilityResult = analyzeSemanticAvailability(
 		availability, compilation.inputs[..compilation.treeCount], symbols,
 		proofValues[..proofValueCount]);

@@ -21,8 +21,8 @@ imported Waystone facts.
 must be a target fact or a visible module flag, so a stdlib flag such as `STD_FILE` resolves only where the stdlib's
 flags are part of the build. `--explicit-requires` and `--implicit-requires` select the requirement mode (kinds
 `EXPLICIT_REQUIRES`, `IMPLICIT_REQUIRES`); they are one group like the within options, so two different values at one
-level are `BUILD_CONFLICTING_OPTION`. The configuration keeps the written requirements (`getRequirement`); proof,
-modes and publishing belong to the later BETA-029 parts.
+level are `BUILD_CONFLICTING_OPTION`. The configuration keeps the written requirements (`getRequirement`); the proof and
+the modes are camp-service's and camp-semantics's, and publishing belongs to the later BETA-029 parts.
 
 `--project-reference PATH:static` contributes a direct source-module edge. The link kind is `:static` or left out
 (beta links no other way; `:shared` and any other kind are `PROJECT_REFERENCE_LINK_UNSUPPORTED`), and the path is a

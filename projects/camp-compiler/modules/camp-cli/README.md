@@ -69,7 +69,10 @@ Single-valued options (`--name`, `--out-dir`, `--sourcefile-paths`, `--target`, 
 unconditional values are the diagnostic `BUILD_CONFLICTING_OPTION` (exit code 1), whether they are in one build file,
 in a build file and what it includes with `@`, or in build files named together on the command line; the message
 names the two options (`--name conflicts with --name given earlier at the same level: ...`) and the related location
-is the earlier value. The same value twice is accepted. A command-line `--sourcefile-paths` is at the same level as
+is the earlier value. The same value twice is accepted. A command-line `--explicit-requires` or `--implicit-requires` and
+one in the build file named on the command line are at one level too, so different modes are `BUILD_CONFLICTING_OPTION`
+(the bootstrap rejects them the same way); a command-line `--requires` joins the module requirement of the build file's own.
+A command-line `--sourcefile-paths` is at the same level as
 the build file's, so a different style conflicts too (`campc: --sourcefile-paths conflicts with --sourcefile-paths
 from the build file`). `--test-output-dir` and `--test-result-format` may be given twice: the same value is accepted
 and two different values are an error (`campc: --test-output-dir conflicts with --test-output-dir given earlier on
