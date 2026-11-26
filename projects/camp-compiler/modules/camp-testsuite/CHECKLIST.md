@@ -39,7 +39,7 @@ This is the complete ID-assigned Semantic Golden Checklist, originating in `beta
 Each group keeps its own checklist beside its goldens, with every ID and its history. Entries are listed as `[x]` checked or `[ ]` open; IDs are permanent.
 
 - [01. Source structure, lookup, visibility, and static containers](goldens/01-structure/CHECKLIST.md) — 68 entries, 61 checked
-- [02. Availability and target-dependent language rules](goldens/02-availability/CHECKLIST.md) — 36 entries, 34 checked
+- [02. Availability and target-dependent language rules](goldens/02-availability/CHECKLIST.md) — 42 entries, 40 checked
 - [03. Literals, scalar expressions, constants, and nominal values](goldens/03-values/CHECKLIST.md) — 62 entries, 59 checked
 - [04. Arrays, optionals, grouped values, and expanded storage](goldens/04-storage/CHECKLIST.md) — 76 entries, 73 checked
 - [05. Calls, named arguments, defaults, output slots, and discards](goldens/05-calls/CHECKLIST.md) — 47 entries, 41 checked
@@ -61,7 +61,7 @@ Each group keeps its own checklist beside its goldens, with every ID and its his
 - [21. Deferred: lambdas and owned callable contexts](goldens/21-lambdas/CHECKLIST.md) — 44 entries, 44 checked
 - [22. Deferred: async, await, resumers, and postpone](goldens/22-async/CHECKLIST.md) — 54 entries, 54 checked
 - [23. Deferred: iterator types, generators, and iterator foreach](goldens/23-iterators/CHECKLIST.md) — 47 entries, 47 checked
-- [24. Attributes, diagnostics, API contracts, and non-language boundaries](goldens/24-attributes/CHECKLIST.md) — 76 entries, 44 checked
+- [24. Attributes, diagnostics, API contracts, and non-language boundaries](goldens/24-attributes/CHECKLIST.md) — 77 entries, 45 checked
 
 ## 25. Specification conflicts, review boundaries, and source coverage
 
