@@ -33,7 +33,9 @@ and configured-flow guards over the supplied flag vocabulary, including source
 alternatives that are inactive in the selected build. The module requirement
 (`setModuleRequirement()` on `SemanticAvailabilityAnalysis` and
 `SemanticBodyAnalysis`, the written `--requires` conditions joined as `(A) && (B)`) is assumed around every use in
-every source, as if each file began with `requires (...);`; a flag's value never proves a use.
+every source, as if each file began with `requires (...);`; a flag's value never proves a use. The same requirement narrows
+bound types in a body, supplies the cases a value-returning body must cover with `configured(...)` branches, and
+joins a specifier's context (`SemanticTypeSystem.setModuleRequirement()`).
 
 Concrete Waystone types and callbacks are deliberately not exposed here.
 
