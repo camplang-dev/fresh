@@ -102,6 +102,12 @@ permanent: never renumbered, never reused.
 A project root writes the mode as a build-file comment:
 `# //!expected output`.
 
+**Requirement mode.** A standalone golden has no build file, so the runner builds it with
+`--explicit-requires`: an unproven use of a gated declaration is a build error, as in a library. A golden with a build
+file (a project root, or a cross-module golden's build files) uses the mode its build file names, or the default of its
+artifact kind when it names none. A golden that depends on the mode names it in its build file. Editor goldens and the
+language server keep the user's default mode.
+
 **Header**, right after the mode line. `Regressions:` and `Incomplete:` are
 left out when empty.
 
