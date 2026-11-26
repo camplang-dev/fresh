@@ -17,6 +17,13 @@ module flag/default; `-c` configures an already declared flag. The resolver
 retains formulas, scope, documentation, and provenance without mutating
 imported Waystone facts.
 
+`--requires EXPRESSION` adds a written condition to the module requirement (several combine with `&&`); a name in it
+must be a target fact or a visible module flag, so a stdlib flag such as `STD_FILE` resolves only where the stdlib's
+flags are part of the build. `--explicit-requires` and `--implicit-requires` select the requirement mode (kinds
+`EXPLICIT_REQUIRES`, `IMPLICIT_REQUIRES`); they are one group like the within options, so two different values at one
+level are `BUILD_CONFLICTING_OPTION`. The configuration keeps the written requirements (`getRequirement`); proof,
+modes and publishing belong to the later BETA-029 parts.
+
 `--project-reference PATH:static` contributes a direct source-module edge. The link kind is `:static` or left out
 (beta links no other way; `:shared` and any other kind are `PROJECT_REFERENCE_LINK_UNSUPPORTED`), and the path is a
 relative path to a `.campbuild` file, which may climb out of the build file's tree. The CLI resolves the other forms

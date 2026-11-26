@@ -64,7 +64,8 @@ that is handed one document twice. An absolute path and a relative path to the s
 name`).
 
 Single-valued options (`--name`, `--out-dir`, `--sourcefile-paths`, `--target`, `--explicit-within` against
-`--implicit-within`, and beta's `--natural-min` and `--natural-max`) take one value at one level. Two different
+`--implicit-within`, `--explicit-requires` against `--implicit-requires`, and beta's `--natural-min` and
+`--natural-max`) take one value at one level. Two different
 unconditional values are the diagnostic `BUILD_CONFLICTING_OPTION` (exit code 1), whether they are in one build file,
 in a build file and what it includes with `@`, or in build files named together on the command line; the message
 names the two options (`--name conflicts with --name given earlier at the same level: ...`) and the related location
