@@ -31,6 +31,16 @@ segments retain exact spans plus parsed expression subtrees.
 syntax IDs for unchanged subtrees outside the supplied edit span. The previous
 snapshot remains immutable and queryable.
 
+## Canonical requirements
+
+`ConditionalAvailabilityTable.canonicalize()` gives a requirement its one canonical form (BUG-638 rule 9): constants and double negations
+fold, `^` expands, the formula becomes a set of clauses with tautological, duplicate, covered and unit-implied clauses removed, and
+`format()` prints it with literals ordered by flag name (a flag before its negation) and clauses by length, then sequence. Use the
+canonical form only when it has fewer literals than the folded original; otherwise the original is printed flattened, with its literals
+ordered. More than 32 flags, 48 clauses or 12 levels of nesting keep the flattened original. `canonicalRequirementText()` runs the whole
+chain on the text of a requirement and returns nothing for a requirement that is `true` (`camp_conditional_canonical.camp`).
+The proof pipeline keeps working on the raw text; the canonical text is only what a module publishes.
+
 ## CST JSON projector
 
 `camp_syntax_json.camp` is the one canonical CST JSON projector, used by both

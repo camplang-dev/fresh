@@ -1081,6 +1081,10 @@ The implementation may use lazy graph evaluation, but externally visible diagnos
 
 The core language intentionally omits arbitrary loops, memory reads, user calls, or unrestricted Boolean composition. New constraints should normally be added as a semantically named predicate with a verifier schema and deterministic binder algorithm.
 
+## 16.9 Module requirements
+
+A module may carry a requirement on the facts of the target that bind it, as a condition attachment of the `MODULE_REQUIREMENT` domain (conditions v1, module requirements). Entity one is the requirement of the whole module and each later entity is one contribution to it; the record's description names the requirement or the source position of the use that needs the contribution. Binding evaluates every record and rejects the image with `MODULE_REQUIREMENT_UNSATISFIED` when one is false, naming the module, the requirement and each false contribution. A module with no requirement carries no such record, so images that never use the domain are unchanged. The check is made at binding, not when the module is built, so one image binds under every set of facts that satisfies it.
+
 # 17. Module container format
 
 ## 17.1 General rules

@@ -85,6 +85,13 @@ name (`allocator` in `within this.allocator`), so the projection writes `within 
 checks the constructor and destructor against what the provider wrote. A reader of 1.6 or earlier never reads
 the flag and sees a plain `within` parameter.
 
+Version 1.8 appends one column to the `module` row, `requirement` (`STRING32`, offset 56, row stride 60, twelve
+columns): the module requirement in canonical form (BUG-638 rule 9), the written `--requires` conditions and every
+requirement implicit mode computed, simplified together. It is empty when the module requires nothing. The Camp
+source projection prints it as a file-level `requires (EXPR);` before the first declaration, and the JSON view writes it
+as the `require` member of the `module` object. A reader of 1.8 accepts a 1.7 `module` table (eleven columns, stride 56)
+and reports no requirement; a reader of 1.7 or earlier never reads the column.
+
 The reader's path for schema 1.0 to 1.4 (a `module` table of seven columns and stride 40, which the reader
 validates against the shorter shape) has no test. The writer emits only the current table shape, so a 1.4
 module table cannot be produced from the compiler; a test would have to assemble the whole metadata section
@@ -227,7 +234,7 @@ Stable bit sets are: type qualifiers `CONST=1`, `VOLATILE=2`; declaration flags
 
 | ID | Table | Columns |
 |---|---|---|
-| `0x1001` | `module` | `identity STRING32`, `version STRING32`, `flags U32`, `language_capabilities U32`, `runtime_capabilities U32`, `semantic_fingerprint U64`, `source_interface_complete BOOL`, `natural_minimum_bytes U32`, `natural_maximum_bytes U32`, `interface_fingerprint STRING32`, `build_fingerprint STRING32` |
+| `0x1001` | `module` | `identity STRING32`, `version STRING32`, `flags U32`, `language_capabilities U32`, `runtime_capabilities U32`, `semantic_fingerprint U64`, `source_interface_complete BOOL`, `natural_minimum_bytes U32`, `natural_maximum_bytes U32`, `interface_fingerprint STRING32`, `build_fingerprint STRING32`, `requirement STRING32` |
 | `0x1002` | `dependency` | `identity STRING32`, `version_range STRING32`, `api_fingerprint U64`, `flags U32` |
 | `0x1003` | `file` | `logical_id U32`, `path STRING32`, `namespace STRING32`, `default_condition REF32? -> condition`, `flags U32` |
 | `0x1004` | `declaration` | `key_module U64`, `key_declaration U64`, `owner REF32? -> declaration`, `file REF32 -> file`, `kind U32`, `visibility U32`, `flags U32`, `availability REF32? -> condition`, `name STRING32`, `source_start U32`, `source_length U32`, `participation U32` |

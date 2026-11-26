@@ -29,7 +29,9 @@ modules it references stay in the input universe so the types it uses still reso
 have a `main`. Every `api` golden runs three self-checks, which fail it with their own message before the
 expected file is read: the projected text analyzes in place of the module's sources (re-analysis), projects
 to itself (idempotence), and `api compare` of the original with the re-analyzed module finds no difference
-in a printed declaration (conformance). `api` goldens have no bootstrap oracle.
+in a printed declaration (conformance). The leading file-level `requires (...);` line (the module requirement) is left out of the
+source that is re-analyzed and of the idempotence comparison: it comes from the written `--requires` and from the bodies, and the
+projection has neither bodies nor, read back, a way to tell it from a file requirement. `api` goldens have no bootstrap oracle.
 
 Every `api` golden also has a `// Covers:` line. `tools/validate-projection-coverage.sh` (part of
 `tools/validate.sh`) joins those lines and fails when an entry of

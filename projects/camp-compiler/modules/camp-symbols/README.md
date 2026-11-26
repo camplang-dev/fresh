@@ -14,7 +14,8 @@ diagnostics without requiring a later body-analysis layer.
 
 Each declaration records its availability, the conjunction of the `requires` regions around it. An input may carry its
 module's written requirement (`SymbolIndexInput.moduleRequirement`); it joins every declaration of that document, as if
-the file began with `requires (...);`, so a consumer sees the requirement a provider's declarations were built under.
+the file began with `requires (...);`, so a consumer sees the requirement a provider's declarations were built under. The availability a declaration records is canonical
+(`ConditionalAvailabilityTable.canonicalize()`), so the requirement text of the Camp API view is the simplified one.
 
 Run focused tests with the pinned bootstrap compiler:
 

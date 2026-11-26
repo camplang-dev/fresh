@@ -17,7 +17,7 @@ section requires feature 5 `CONDITIONS`. Each record is:
 | 4 | 4 | owner ID, or zero for a global identity domain |
 | 8 | 4 | nonzero entity/local ID |
 | 12 | 4 | nonzero predicate ID |
-| 16 | 4 | reserved zero |
+| 16 | 4 | zero, except for a module requirement (below), where it is the string ID of the entity's description |
 
 One entity has at most one attachment. An entity with no record is
 unconditional. Predicate ID zero is therefore not stored. IDs remain 32-bit on
@@ -25,7 +25,7 @@ all hosts.
 
 The v1 domains are type/layout alternative, field/slot, constant, data, global,
 initializer, function, block, edge, import, export, native symbol, constraint,
-ABI bridge, metadata record, debug root, and evaluation root. `owner ID` is used
+ABI bridge, metadata record, debug root, evaluation root, and module requirement. `owner ID` is used
 for identities local to another record: for example, a block or edge is owned by
 a function and a metadata record is owned by its table. Globally identified
 records use owner zero.
@@ -85,6 +85,34 @@ field takes no space in its aggregate's layout, and an inactive constant is not 
 evaluation error in it is not reported. A fact an attachment needs but the selected assignment
 lacks is reported (`PREDICATE_UNKNOWN_FACT`) rather than read as false. The runtime does not
 allocate an inactive global or rodata record.
+
+## Module requirements
+
+A module requirement is a condition on the whole module rather than on one entity: the image may be bound
+only where the predicate holds. The domain is `MODULE_REQUIREMENT` (kind 18, owner zero). Its entity IDs are
+positions in the module's list, from one:
+
+| Entity ID | Meaning |
+|---|---|
+| 1 | the module requirement as a whole |
+| 2 and later | the contributions to it, in the producer's order |
+
+A contribution is one condition of a use that the source language accepted without proof, so that the whole
+requirement is the conjunction of the contributions and the producer's written conditions. A producer that
+has no contributions writes entity 1 alone, and a module whose requirement is always true writes none.
+
+The reserved word of a module requirement record holds the string ID of its description, or zero. The
+description is text for a person: the requirement as written for entity 1, and for a contribution the source
+position of the use that needs it followed by the condition. The binder reports it unchanged and reads
+nothing else from it. No other domain has a description: the word stays zero.
+
+Binding evaluates every module requirement record once, with the rest of the attachments. A record whose
+predicate is false rejects the image: the bind error `MODULE_REQUIREMENT_UNSATISFIED` names the module and
+the description of entity 1 and of each contribution that is false, so that a build that failed because of
+one use names the use. A fact the selected assignment lacks is `PREDICATE_UNKNOWN_FACT`, as for any other
+attachment. A module requirement is evaluated in execution and by both AOT backends, because they bind first.
+Binding runs for every image of a program, so every module requirement of the image graph is checked. The
+requirement is never selected away by another attachment: an image that fails it is not partly bound.
 
 ## Bound-width integer arms
 

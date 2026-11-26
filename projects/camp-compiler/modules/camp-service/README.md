@@ -219,6 +219,13 @@ analysis runs in that mode: explicit mode reports an unproven use, implicit mode
 requirement contribution (`Compilation.getRequirementContribution`), except a use of a `TEST_MODULE` declaration. The
 written module requirement is every unconditional `--requires` of the root, from the build file and from the command line.
 
+The module requirement is published (`camp_service_requirement.camp`) as one simplified text, the written requirement and every
+contribution together (`Compilation.getPublishedRequirement`), plus each contribution on its own with the position of the first use
+that needs it (`getPublishedContributionText`, `getPublishedContributionOrigin`). The text goes into the `camp.api` module row, so the
+Camp API view prints a file-level `requires (...);`, and into WIR as `MODULE_REQUIREMENT` condition records. Beta checks the
+requirement when the image is bound (Waystone startup, AOT binding), never at build time: a false written requirement builds, and fails
+to link. The bootstrap rejects it at build.
+
 ## Adding a diagnostic code
 
 `projects/camp-compiler/diagnostics/diagnostics.def` is the one table every

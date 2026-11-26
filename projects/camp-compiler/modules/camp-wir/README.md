@@ -20,7 +20,8 @@ select the WIR object type or backing byte array without inventing a Camp name.
 
 Source layout: `camp_wir_emit.camp` translates bodies, globals and native
 imports; `camp_wir_conditions.camp` adds availability-conditioned functions and
-facts; `camp_wir_module.camp` holds the emitted module and its instruction maps;
+facts and the module requirement records (one entity-kind-18 record for the requirement and one per computed contribution,
+each with a description string; `conditions-v1.md`); `camp_wir_module.camp` holds the emitted module and its instruction maps;
 `camp_wir_execution.camp` materializes the selected host graph and owns the
 execution session; `camp_wir_types.camp` has the diagnostic and result types.
 
