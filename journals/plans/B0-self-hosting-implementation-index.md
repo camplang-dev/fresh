@@ -314,7 +314,8 @@ Owner decision 2026-11-15: four library tests that need native execution were
 deferred to B8N.9 (the B8 plan's "Deferred to B8N.9" list); B8N.9 completed
 all four, so no library test is deferred at the B8 gate. The portable
 library `.wir` (formerly B8.8a, then B9.1a) is B9.4. Owner decision 2026-11-17:
-the musl and WASI target levels (formerly B8.10, then B10.12) are B10N.6.
+the WASI target level (formerly B8.10, then B10.12) is B10N.6. Musl
+qualification is deferred to tix `eb93`.
 
 - [x] **B8 segment gate complete**
 
@@ -403,12 +404,12 @@ the B10F gate.
 
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
-| [ ] | B10N.1 | Freeze extension-owned AOT request/plan/result contracts | 4 | 10 | 8 | 10 |
+| [x] | B10N.1 | Freeze extension-owned AOT request/plan/result contracts | 4 | 10 | 8 | 10 |
 | [ ] | B10N.2 | Implement shared native lowering/legalization and interpreter conformance | 10 | 10 | 5 | 10 |
-| [ ] | B10N.3 | Implement Mach-O x64/arm64 objects and macOS linking | 8 | 9 | 9 | 9 |
+| [ ] | B10N.3 | Implement Mach-O x64 objects and macOS linking | 8 | 9 | 9 | 9 |
 | [ ] | B10N.4 | Implement COFF objects and Windows linking | 8 | 9 | 10 | 9 |
 | [ ] | B10N.5 | Implement ELF32/ELF64 objects and Linux linking | 8 | 9 | 9 | 9 |
-| [ ] | B10N.6 | Prove the musl and WASI target levels | 3 | 7 | 9 | 8 |
+| [ ] | B10N.6 | Prove the WASI materialization level | 3 | 7 | 9 | 8 |
 | [ ] | B10N.7 | Implement WASI artifact support | 6 | 8 | 7 | 8 |
 | [ ] | B10N.8 | Complete native multi-input closure, libraries, companions, and manifests | 8 | 9 | 6 | 9 |
 | [ ] | B10N.9 | Complete Camp native build/publication and no-C packaging | 8 | 9 | 7 | 10 |

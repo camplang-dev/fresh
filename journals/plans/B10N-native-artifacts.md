@@ -29,6 +29,12 @@ The B9 and B10 owner decisions apply. In particular:
   tests are platform-specific. Each stage names the hosts and lanes it
   tests. Platform-independent parts run on macOS.
 - **Mach-O first.** The owner works on macOS.
+- **Apple Silicon deferred.** B10N.3 delivers Mach-O x64. Tix `12cf`
+  tracks arm64 objects, linking, inspection, and native execution when an
+  Apple Silicon host is available. B10N.11 gates on macOS x64.
+- **musl deferred.** B10N.5 delivers glibc ELF x86 and x64. B10N.6
+  qualifies WASI materialization. Tix `eb93` tracks musl linking and target
+  qualification. B10N.11 gates on the glibc Linux lanes.
 
 ## B10N.1 — Extension-owned AOT contracts (old B10.7)
 
@@ -101,11 +107,11 @@ Completion criteria:
 - [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
 - [ ] A commit with trailer `Beta-Stage: B10N.2` is reachable from `HEAD`.
 
-## B10N.3 — Mach-O x64/arm64 objects and macOS linking (old B10.11)
+## B10N.3 — Mach-O x64 objects and macOS linking (old B10.11)
 
 Work:
 
-- Implement extension-owned x64 and arm64 Mach-O:
+- Implement extension-owned x64 Mach-O:
   - sections, symbols, relocations and visibility;
   - dead stripping, and unwind and debug data as selected;
   - SDK and tool discovery;
@@ -116,13 +122,13 @@ Work:
 
 Tests:
 
-- On macOS x64 and arm64: inspect, link and run artifacts with FFI,
+- On macOS x64, inspect, link and run artifacts with FFI,
   callbacks, initialization, failures and architecture mismatches.
 
 Completion criteria:
 
 - [ ] Objects pass independent Mach-O inspection and the declared Apple
-  toolchain validation on x64 and arm64.
+  toolchain validation on x64. Tix `12cf` tracks arm64 qualification.
 - [ ] Executable, static and shared results match the interpreter, with
   exact symbol, relocation, initialization and supported unwind behavior.
 - [ ] Selected dylib and framework fixtures bind both interpreted and AOT,
@@ -172,7 +178,7 @@ Work:
 
 - Implement extension-owned x86 and x64 ELF:
   - sections, symbols, relocations, PIC and visibility;
-  - dynamic and static linking, and glibc and musl selection;
+  - dynamic and static linking with glibc;
   - dead stripping, and unwind and debug data as selected;
   - deterministic tool plans.
 - Complete Linux AOT behavior for selected shared-library `--import` values
@@ -181,14 +187,14 @@ Work:
 
 Tests:
 
-- On Linux (WSL) x86 and x64, across the declared glibc and musl lanes:
+- On Linux (WSL) x86 and x64 with glibc,
   inspect, link and run executable, static and shared artifacts, including
   FFI, callbacks, failures and long plans.
 
 Completion criteria:
 
 - [ ] Objects pass independent ELF inspection and the declared linker and
-  toolchain validation for every enabled Linux architecture and SYSABI lane.
+  toolchain validation for glibc x86 and x64. Tix `eb93` tracks musl.
 - [ ] Executable, static and shared results match the interpreter and the
   exact symbol, relocation, visibility and initialization expectations.
 - [ ] Shared-library imports and raw archive or shared-link inputs follow
@@ -199,33 +205,23 @@ Completion criteria:
 - [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
 - [ ] A commit with trailer `Beta-Stage: B10N.5` is reachable from `HEAD`.
 
-## B10N.6 — musl and WASI target levels (old B10.12, from B8.10)
-
-Entry: the bootstrap provides a musl target, and the shared library carries
-musl bindings.
+## B10N.6 — WASI target level (old B10.12, from B8.10)
 
 Work:
 
-- **musl:**
-  - materialize the portable library `.wir` for the musl target;
-  - build the beta compiler for musl with the bootstrap's musl target;
-  - run the library suite through beta on a musl lane.
 - **WASI:** materialize the portable library `.wir` for the WASI target.
   Executing WASI artifacts is B10N.7.
 
 Tests:
 
-- Materialization checks for both targets from macOS, and the complete
-  library suite on the musl lane.
+- Run WASI materialization checks from macOS.
 
 Completion criteria:
 
-- [ ] The musl alternative binds, verifies and materializes, and the complete
-  library suite passes through beta on the musl lane with the bootstrap's
-  totals for that lane.
 - [ ] The WASI alternative binds, verifies and materializes with only its own
   imports, and its execution qualification is recorded in B0 against B10N.7.
-- [ ] Neither target is described as supported beyond the level proven here.
+- [ ] WASI support is described at the materialization level proven here.
+  Tix `eb93` tracks musl materialization and library qualification.
 - [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
 - [ ] A commit with trailer `Beta-Stage: B10N.6` is reachable from `HEAD`.
 
@@ -368,4 +364,6 @@ Completion criteria:
 
 - [ ] Every B10N criterion is met. PC-1 to PC-4 pass, and no native stage
   added a target-specific mode to `campc build`.
+- [ ] The macOS x64 and Linux glibc x86/x64 lanes pass their stage gates.
+  Tix `12cf` and `eb93` track the deferred arm64 and musl lanes.
 - [ ] A commit with trailer `Beta-Stage: B10N.11` is reachable from `HEAD`.

@@ -72,5 +72,7 @@
 | B9 | `Beta-Stage: B9.10` | Day-to-day beta: one script installs it, `campc` builds, runs and tests ordinary programs, every `.wir` is portable, programs reference compiled `.wir` files as separate modules, and `camp-lsp` serves an editor | segment gate complete (B0) |
 | B10D.1 | `08286b61` | Coverage in Waystone (hits and jumps per instruction behind a per-module switch), camp-service coverage records with authored, expanded and implementation origin, and `campc cover` with JSON, LCOV and summary output; code the selected facts make inactive is left out of the denominator | macOS: camp-service, camp-wir, wstn-runtime and camp-cli module tests; PC-1 to PC-4; output comparison 1053 inputs, 0 differ; Windows and WSL not run; bounded traces and `SWITCH` arms stay in tickets `f1e1`, `c0a5`, `d0c8` |
 
+| B10N.1 | `6ee79c33` | Versioned extension-owned AOT planning, transactional artifact streaming, and the `BUILD_AOT` native import predicate | macOS x64. Waystone AOT and target tests, Camp CLI and service suites, PC-1 to PC-4, and 1,053 equivalent output records. Accepted in BETA-028 steering 01. |
+
 Canonical plan checkboxes and commits carrying `Beta-Stage` trailers remain the
 authoritative stage-completion record.
