@@ -376,7 +376,7 @@ the B10F gate.
 
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
-| [ ] | B10D.1 | Implement coverage, tracing and `campc cover` | 6 | 7 | 4 | 7 |
+| [x] | B10D.1 | Implement coverage, tracing and `campc cover` | 6 | 7 | 4 | 7 |
 | [ ] | B10D.2 | Implement Camp source debugging and typed inspection | 8 | 9 | 5 | 9 |
 | [ ] | B10D.3 | Implement read-only evaluation and compatible edit-run | 6 | 9 | 5 | 9 |
 | [ ] | B10D.4 | Implement the DAP adapter | 5 | 6 | 4 | 7 |
