@@ -42,3 +42,14 @@ first, other paths ascending); `hashPackageArchive` is its SHA-256. `camp_packag
 file's `--use` lines, a `use=` list, a lock section). `camp_package_restore_engine.camp` is `restorePackages`, the public entry the
 CLI's `restore` command calls: it needs `STD_FILE`, reads directory feeds, and is the only code here that writes files. Tests of the
 engine run against feeds and projects under `tmp/camp-packages-restore-*`.
+
+### Consumption and its memory bound
+
+Build, run, test and the editor consume packages through the CLI's `--use` (see `camp-cli`), never through this module's engine: they
+read `packages.ini` and the installed `cache/pkg/NAME/VERSION/{package.ini, lib/NAME.wir}` and write nothing. The bound B10P.2 names is
+structural, and the tests check it: each selected package contributes exactly one read of its manifest and one of its portable
+image, the image is kept once (`CampCliReferences.keepImage`, the same image reached again through a `use=` list is skipped by its
+content hash), and nothing of an unselected conditional `--use`, of `src/`, `docs/` or an uninstalled version or archive is opened.
+A service `--budget` does not bound this: sixteen packages built under 300 KB, so the figure is not part of the contract.
+Tests: `cliUseConsumesManyPackages`, `cliUseFollowsAPackagesOwnDependencies`, `cliUseConsumesAnInstalledLockedPackage`
+(conditional selection).
