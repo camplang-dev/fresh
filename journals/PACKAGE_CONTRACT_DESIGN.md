@@ -277,8 +277,10 @@ Only these operations write, and each is explicit, bounded and atomic:
 | `package publish`, `yank`, `unyank` | the feed's archive and catalog: archive first, catalog by rename last | the project |
 
 A failed, cancelled, conflicting or corrupt operation leaves the destination as it was: no partial archive, no catalog
-that lists a missing archive. Concurrent publication to one feed is serialized by creating a lock directory
-`<feed>/<name>/.publish` (success means held); a held lock is an error, never broken.
+that lists a missing archive. Concurrent publication to one feed is serialized by creating the lock file
+`<feed>/<name>/.publish` exclusively (success means held; the standard library's directory creation accepts an existing
+directory, so a directory could not be the lock); a held lock is an error, never broken. An archive that an interrupted
+publish left unlisted is finished by publishing the same bytes again and refused for other bytes.
 
 ## 7. Diagnostics every contract has
 

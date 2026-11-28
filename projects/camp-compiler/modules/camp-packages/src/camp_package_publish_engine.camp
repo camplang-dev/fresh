@@ -1,0 +1,350 @@
+requires (HAS_ATOMIC && STD_FILE);
+
+namespace Camp;
+
+/// `campc package verify`, `publish`, `yank` and `unyank` over a directory feed (`journals/PACKAGE_CONTRACT_DESIGN.md`, sections
+/// 4 and 6). A publish writes the archive first and the catalog last, both by rename, under the lock file
+/// `<feed>/<name>/.publish`; a failed, refused or interrupted operation never leaves a catalog that lists a missing archive.
+
+/// The largest archive a verify or publish accepts, in bytes.
+internal inline uint PACKAGE_ARCHIVE_MAX_BYTES = 512 * 1024 * 1024;
+
+/// What one publish was asked to do.
+public struct PackagePublishRequest
+{
+	/// The `.campkg` file to publish.
+	const char[] archivePath;
+	/// The directory feed to publish to.
+	const char[] feed;
+	/// Say what would be written and write nothing.
+	bool dryRun;
+}
+
+/// What a yank or unyank was asked to do.
+public struct PackageYankRequest
+{
+	const char[] feed;
+	const char[] name;
+	const char[] version;
+	/// The one-line reason of a yank; empty for an unyank.
+	const char[] reason;
+	/// True to clear the mark instead of setting it.
+	bool unyank;
+	bool dryRun;
+}
+
+internal void failPackageCommand(CharWriter error, const char[] command, const char[] problem)
+{
+	error.write("campc: error: package ");
+	error.write(command);
+	error.write(": ");
+	error.write(problem);
+	error.newLine();
+}
+
+/// Reads an archive file and checks everything the archive says about itself.
+/// - hashText: Receives the archive's SHA-256 as 64 characters.
+/// @returns The archive's bytes, or no elements after the reason was printed to [error].
+internal escaped byte[] readCheckedPackageArchive(
+	const char[] command,
+	const char[] path,
+	CharWriter error,
+	char[] hashText,
+	char[] manifestBuffer,
+	out PackageManifest manifest,
+	char[] imageHash,
+	within allocator)
+{
+	byte[] none = default;
+	manifest = default;
+	string checked = copyPackageText(path) finally delete;
+	if (checked == null || !FileSystem.exists(checked) || FileSystem.isDirectory(checked))
+	{
+		failPackageCommand(error, command, "the archive cannot be read");
+		return none;
+	}
+	IoError sizeError = default;
+	ulong size = FileSystem.getSize(checked, catch sizeError);
+	if (sizeError != default || size == 0 || size > PACKAGE_ARCHIVE_MAX_BYTES)
+	{
+		failPackageCommand(error, command, "the archive is empty, unreadable or larger than the 512 MiB a package may be");
+		return none;
+	}
+	byte[] archive = readPackageFileBytes(path);
+	if (archive.elements == null)
+	{
+		failPackageCommand(error, command, "the archive cannot be read");
+		return none;
+	}
+	PackageArchiveEntry manifestEntry = default;
+	PackageArchiveEntry imageEntry = default;
+	PackageArchiveProblem problem = inspectPackageArchive(archive, manifestBuffer, out manifest, out manifestEntry, out imageEntry, imageHash);
+	if (problem != PackageArchiveProblem.NONE)
+	{
+		failPackageCommand(error, command, describePackageArchiveProblem(problem));
+		delete archive;
+		return none;
+	}
+	hashPackageArchive(archive, hashText);
+	return archive;
+}
+
+/// Checks an archive against its own manifest and hashes and prints what it holds; writes nothing.
+public bool verifyPackageArchiveFile(const char[] path, CharWriter output, CharWriter error, within allocator)
+{
+	char[] manifestBuffer = new char[PACKAGE_MANIFEST_MAX_BYTES] finally delete;
+	if (manifestBuffer.elements == null)
+	{
+		failPackageCommand(error, "verify", "ran out of memory");
+		return false;
+	}
+	PackageManifest manifest;
+	fixed char[64] archiveHash = default;
+	fixed char[64] imageHash = default;
+	byte[] archive = readCheckedPackageArchive("verify", path, error, archiveHash[..], manifestBuffer, out manifest, imageHash[..]) finally delete;
+	if (archive.elements == null)
+		return false;
+	output.write("verified: ");
+	output.write(manifest.name);
+	output.write(" ");
+	output.write(manifest.version);
+	output.write(" identity ");
+	output.write(manifest.identity);
+	output.write(" image ");
+	output.write(imageHash[..]);
+	output.write(" archive ");
+	output.write(archiveHash[..]);
+	output.newLine();
+	return true;
+}
+
+/// Takes the feed's publish lock for one package: creates the file `<package directory>/.publish` exclusively, which only one
+/// holder can. (`FileSystem.createDirectory` accepts an existing directory, so a directory could not be the lock.)
+internal bool takePackagePublishLock(const char[] packageDirectory, CharWriter error, const char[] command, within allocator)
+{
+	IoError ioError = default;
+	string directory = copyPackageText(packageDirectory) finally delete;
+	if (directory == null)
+		return false;
+	FileSystem.createDirectory(directory, true, catch ioError);
+	if (ioError != default)
+	{
+		failPackageCommand(error, command, "the feed's package directory cannot be created");
+		return false;
+	}
+	string lock = new $"{packageDirectory}/.publish" finally delete;
+	FileHandle handle = FileHandle.open(lock, WRITE, CREATE, SHARE_READ, catch ioError);
+	if (ioError != default)
+	{
+		failPackageCommand(error, command, "another operation holds the feed's publish lock (.publish): wait for it; the lock is never broken for you");
+		return false;
+	}
+	handle.close();
+	return true;
+}
+
+/// Releases the lock [takePackagePublishLock] took.
+internal void releasePackagePublishLock(const char[] packageDirectory, within allocator)
+{
+	IoError ioError = default;
+	string lock = new $"{packageDirectory}/.publish" finally delete;
+	FileSystem.deleteFile(lock, catch ioError);
+}
+
+/// Reads a feed's catalog for [name], or empty text when it has none.
+internal escaped char[] readPackageFeedCatalog(const char[] packageDirectory, within allocator)
+{
+	string path = new $"{packageDirectory}/versions.ini" finally delete;
+	byte[] bytes = readPackageFileBytes(path) finally delete;
+	return packageBytesToText(bytes);
+}
+
+/// Publishes [archive], whose checked manifest is [manifest], into the feed's package directory with the lock held.
+internal bool publishCheckedArchive(
+	PackagePublishRequest request,
+	const byte[] archive,
+	PackageManifest manifest,
+	const char[] archiveHash,
+	const char[] packageDirectory,
+	CharWriter output,
+	CharWriter error,
+	within allocator)
+{
+	char[] existing = readPackageFeedCatalog(packageDirectory) finally delete;
+	string archiveName = new $"{manifest.name}_{manifest.version}.campkg" finally delete;
+	List<char>* catalog = new List<char>() finally delete;
+	PackageCatalogEditStatus status = editPackageCatalog(existing, ADD, manifest.name, manifest.identity, manifest.version,
+		archiveHash, archiveName, manifest.uses, "", catalog);
+	if (status != PackageCatalogEditStatus.OK)
+	{
+		failPackageCommand(error, "publish", describePackageCatalogEdit(status));
+		return false;
+	}
+	string archivePath = new $"{packageDirectory}/{archiveName}" finally delete;
+	// An archive no catalog lists is what an interrupted publish leaves; the same bytes are finished, other bytes are in the way.
+	byte[] leftover = readPackageFileBytes(archivePath) finally delete;
+	bool archiveInPlace = false;
+	if (leftover.elements != null)
+	{
+		fixed char[64] leftoverHash = default;
+		hashPackageArchive(leftover, leftoverHash[..]);
+		if (!packageHashTextEquals(leftoverHash[..], archiveHash))
+		{
+			failPackageCommand(error, "publish", "an unlisted archive with other contents is in the way: remove it by hand after checking what wrote it");
+			return false;
+		}
+		archiveInPlace = true;
+	}
+	else if (FileSystem.exists(archivePath))
+	{
+		failPackageCommand(error, "publish", "an unreadable file is in the archive's place");
+		return false;
+	}
+	if (request.dryRun)
+	{
+		output.write("package publish: would add ");
+		output.write(manifest.name);
+		output.write(" ");
+		output.write(manifest.version);
+		output.write(" (archive ");
+		output.write(archiveHash);
+		output.write(") to ");
+		output.write(request.feed);
+		output.newLine();
+		return true;
+	}
+	char[] catalogText = packageListText(catalog) finally delete;
+	if (!archiveInPlace && !writePackageFileAtomic(archivePath, archive))
+	{
+		failPackageCommand(error, "publish", "the archive could not be written to the feed");
+		return false;
+	}
+	string catalogPath = new $"{packageDirectory}/versions.ini" finally delete;
+	if (!writePackageTextAtomic(catalogPath, catalogText))
+	{
+		failPackageCommand(error, "publish", "the catalog could not be written to the feed; the archive is in place and a repeat publish finishes the job");
+		return false;
+	}
+	output.write("package publish: ");
+	output.write(manifest.name);
+	output.write(" ");
+	output.write(manifest.version);
+	output.write(" published to ");
+	output.write(request.feed);
+	output.write(" (archive ");
+	output.write(archiveHash);
+	output.write(")");
+	output.newLine();
+	return true;
+}
+
+/// Adds an archive to a directory feed: archive first, catalog last, both atomically, under the package's publish lock.
+public bool publishPackageArchive(PackagePublishRequest request, CharWriter output, CharWriter error, within allocator)
+{
+	if (!isAcceptablePackageSource(request.feed) || (request.feed.length >= 8 && packageTextEquals(request.feed[..8], "https://")))
+	{
+		failPackageCommand(error, "publish", "publication writes to a directory feed (a path); serve that directory over HTTPS to share it");
+		return false;
+	}
+	string feed = copyPackageText(request.feed) finally delete;
+	if (feed == null || !FileSystem.exists(feed) || !FileSystem.isDirectory(feed))
+	{
+		failPackageCommand(error, "publish", "the feed is not an existing directory");
+		return false;
+	}
+	char[] manifestBuffer = new char[PACKAGE_MANIFEST_MAX_BYTES] finally delete;
+	if (manifestBuffer.elements == null)
+	{
+		failPackageCommand(error, "publish", "ran out of memory");
+		return false;
+	}
+	PackageManifest manifest;
+	fixed char[64] archiveHash = default;
+	fixed char[64] imageHash = default;
+	byte[] archive = readCheckedPackageArchive("publish", request.archivePath, error, archiveHash[..], manifestBuffer, out manifest, imageHash[..]) finally delete;
+	if (archive.elements == null)
+		return false;
+	string packageDirectory = new $"{request.feed}/{manifest.name}" finally delete;
+	if (request.dryRun)
+		return publishCheckedArchive(request, archive, manifest, archiveHash[..], packageDirectory, output, error);
+	if (!takePackagePublishLock(packageDirectory, error, "publish"))
+		return false;
+	bool published = publishCheckedArchive(request, archive, manifest, archiveHash[..], packageDirectory, output, error);
+	releasePackagePublishLock(packageDirectory);
+	return published;
+}
+
+/// Marks or clears a version's yank in a directory feed's catalog under the package's publish lock.
+public bool yankPackageVersion(PackageYankRequest request, CharWriter output, CharWriter error, within allocator)
+{
+	const char[] command = request.unyank ? "unyank" : "yank";
+	if (!isValidPackageName(request.name))
+	{
+		failPackageCommand(error, command, "the package name is not valid");
+		return false;
+	}
+	string feed = copyPackageText(request.feed) finally delete;
+	if (feed == null || !isAcceptablePackageSource(request.feed) || !FileSystem.exists(feed) || !FileSystem.isDirectory(feed))
+	{
+		failPackageCommand(error, command, "the feed is not an existing directory");
+		return false;
+	}
+	string packageDirectory = new $"{request.feed}/{request.name}" finally delete;
+	if (!request.dryRun && !takePackagePublishLock(packageDirectory, error, command))
+		return false;
+	bool changed = false;
+	{
+		char[] existing = readPackageFeedCatalog(packageDirectory) finally delete;
+		if (existing.elements == null)
+			failPackageCommand(error, command, "the feed has no catalog for this package");
+		else
+		{
+			PackageCatalogHeader header;
+			PackageCatalogEntry ignored;
+			readPackageCatalog(existing, uint.MAX, out header, out ignored);
+			List<char>* catalog = new List<char>() finally delete;
+			PackageCatalogEdit edit = PackageCatalogEdit.YANK;
+			if (request.unyank)
+				edit = PackageCatalogEdit.UNYANK;
+			PackageCatalogEditStatus status = editPackageCatalog(existing, edit, request.name,
+				header.identity, request.version, "", "", "", request.reason, catalog);
+			if (status != PackageCatalogEditStatus.OK)
+				failPackageCommand(error, command, describePackageCatalogEdit(status));
+			else if (request.dryRun)
+			{
+				output.write("package ");
+				output.write(command);
+				output.write(": would ");
+				output.write(command);
+				output.write(" ");
+				output.write(request.name);
+				output.write(" ");
+				output.write(request.version);
+				output.newLine();
+				changed = true;
+			}
+			else
+			{
+				char[] text = packageListText(catalog) finally delete;
+				string catalogPath = new $"{packageDirectory}/versions.ini" finally delete;
+				if (!writePackageTextAtomic(catalogPath, text))
+					failPackageCommand(error, command, "the catalog could not be written to the feed");
+				else
+				{
+					output.write("package ");
+					output.write(command);
+					output.write(": ");
+					output.write(request.name);
+					output.write(" ");
+					output.write(request.version);
+					output.write(request.unyank ? " is selectable again" : " is yanked");
+					output.newLine();
+					changed = true;
+				}
+			}
+		}
+	}
+	if (!request.dryRun)
+		releasePackagePublishLock(packageDirectory);
+	return changed;
+}
