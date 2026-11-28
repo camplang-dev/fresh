@@ -382,7 +382,7 @@ the B10F gate.
 | [x] | B10D.3 | Implement read-only evaluation and compatible edit-run | 6 | 9 | 5 | 9 |
 | [x] | B10D.4 | Implement the DAP adapter | 5 | 6 | 4 | 7 |
 | [x] | B10D.5 | Add the debug and cover CodeLens and coverage decorations | 2 | 4 | 4 | 5 |
-| [ ] | B10D.7 | Debug across `.wir` modules | 5 | 8 | 5 | 8 |
+| [x] | B10D.7 | Debug across `.wir` modules | 5 | 8 | 5 | 8 |
 | [ ] | B10D.6 | Close the debugging and coverage gate | 2 | 5 | 8 | 7 |
 
 - [ ] **B10D sub-segment gate complete**

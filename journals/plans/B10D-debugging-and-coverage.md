@@ -226,17 +226,17 @@ Tests:
 
 Completion criteria:
 
-- [ ] Camp breakpoints resolve to exact executable statements in referenced
+- [x] Camp breakpoints resolve to exact executable statements in referenced
   `.wir` modules. They pause with correct logical and physical frames, typed
   locals, scopes and source origins, and a step crosses a module call.
-- [ ] A native module stays opaque: calls step over it, and its source
+- [x] A native module stays opaque: calls step over it, and its source
   breakpoints are unverified with a reason.
-- [ ] The adapter accepts a project with references.
-- [ ] The commit records that every module's bytes changed because of
+- [x] The adapter accepts a project with references.
+- [x] The commit records that every module's bytes changed because of
   `DEBUG_LOCATION` and a new output-comparison baseline, and every other
   difference is intended.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10D.7` is reachable from `HEAD`.
+- [x] PC-1 to PC-4 (B9, "Portability checks") pass.
+- [x] A commit with trailer `Beta-Stage: B10D.7` is reachable from `HEAD`.
 
 Outcome: Waystone loads every module of a linked program under one session and
 reports `module` on frames, breakpoints and stops (`docs/runtime/loader.md`,
