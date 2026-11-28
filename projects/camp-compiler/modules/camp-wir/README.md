@@ -105,6 +105,17 @@ its source lowering instruction, function, program counter, `SymbolId`, and
 source location. A module is published only after Waystone verification and
 after the map count equals the emitted instruction count.
 
+## Debug records
+
+An emitted `CampWirModule` keeps the Camp-private records a debugger needs, because Camp WIR carries no portable debug
+lines: `CampWirSourceRow` (instruction to source position), `CampWirFunctionRow`, `CampWirVariableRow` (a parameter or local
+with its Camp type, its storage as an argument index or a position among the function's local objects, and the
+instruction where its declaration takes effect) and `CampWirFieldRow` (a declared field of a struct or class with its
+Camp type and the identity the runtime knows it by). `CampWirExecutionSession` projects Waystone's break, step and pause
+facilities (`addBreakpoint`, `debugStart`, `debugContinue`, `debugStep`, `copyDebugFrames`) and reads values of the current
+stop (`readDebugVariable`, `readDebugBytes`, `readDebugFieldExtent`, `readDebugMemory`). Local object identities count across the whole module, while a
+running frame numbers its own locals from zero: the variable rows hold the position inside the function.
+
 ## Module graph
 
 `camp-syntax` → `camp-symbols` → `camp-semantics` → (`camp-expansion`) →

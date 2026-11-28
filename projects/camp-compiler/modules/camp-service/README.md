@@ -180,6 +180,18 @@ accumulated in a result: `Console` uses the selected host-native import
 directly, so the ordinary host stream observes it incrementally. The service
 does not invent stream events or run an external Waystone process.
 
+**Debugging.** `Compilation.createDebugSession()` (the compilation must be built with `CompilationOptions.debug`, which keeps
+source paths and the retained instruction maps) returns a `CompilationDebugSession` over the same Waystone execution. It binds
+source breakpoints to sequence points (`VERIFIED` exact, `MOVED` to the next statement of the same function, `REJECTED`,
+`PENDING` for an unknown path), steps by statement through logical frames (authored and expanded code; generated code is
+hidden unless the physical frames are asked for), and names every stop with an identity: a request made with the identity of
+an earlier stop returns `STALE_STOP`. `copyVariables` lists the parameters and locals of a logical frame with their Camp
+types and values; `copyChildren` expands a struct, class, fixed array or pointer one level at a time, bounded by
+`DEBUG_CHILD_LIMIT`, `DEBUG_PATH_LIMIT` and `DEBUG_VALUE_BYTE_LIMIT`, lists only declared fields (never slots the compiler
+adds), and marks a pointer that returns to memory already on the path as `CYCLE`. Field offsets and sizes come from the
+module as bound at startup, so the session lays out an aggregate the way the running target does. The debugger is
+single-module: calls into referenced modules run nested without a debugger (owner ruling Q-03 pending).
+
 **Execution.** `camp_service_execution.camp` is the only file of this module that names a
 resolved target (design note section 5, PC-1; owner ruling of 2026-11-21). After the portable
 WIR exists, `Compilation.createSession` resolves the host through

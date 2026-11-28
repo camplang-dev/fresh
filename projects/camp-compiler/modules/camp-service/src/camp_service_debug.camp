@@ -57,11 +57,22 @@ public enum DebugValueState
 	AVAILABLE,
 	/// The variable's declaration has not run yet in the frame, so nothing has initialized it.
 	OUT_OF_SCOPE,
+	/// The value points back to memory the expansion already entered: it is shown but not expanded again.
+	CYCLE,
 	/// The storage exists but cannot be read.
 	UNREADABLE,
 	/// The runtime did not record the value.
 	UNAVAILABLE,
 }
+
+/// The most children one [CompilationDebugSession.copyChildren] expansion lists, however large the value is.
+public inline uint DEBUG_CHILD_LIMIT = 256;
+
+/// The deepest path of child indices one expansion follows.
+public inline uint DEBUG_PATH_LIMIT = 8;
+
+/// The most bytes of one local object the debugger reads to describe its fields.
+public inline uint DEBUG_VALUE_BYTE_LIMIT = 4096;
 
 /// The longest frame or file name a [DebugFrame] holds.
 public inline uint DEBUG_TEXT_CAPACITY = 256;
@@ -631,15 +642,473 @@ public escaped class CompilationDebugSession
 					entry.state = DebugValueState.OUT_OF_SCOPE;
 				else if (value.availability != CampWirDebugAvailability.AVAILABLE)
 					entry.state = DebugValueState.UNAVAILABLE;
+				else if (row.storage == CampWirVariableStorage.LOCAL_OBJECT)
+				{
+					// A local lives in memory: describe it from its bytes, so structs, arrays, objects and pointers show
+					// their children.
+					DebugReadContext context = default;
+					ulong localSize = 0;
+					context.available = wir.readDebugBytes(selected[0].physicalIndex, row.index, context.bytes[..],
+						out localSize);
+					DebugNode root = { .type = row.type, .offset = 0, .size = localSize };
+					this.describe(&context, root, &entry);
+				}
 				else
 					entry.valueLength = debugFormatValue(entry.typeCharacters[..entry.typeLength], value,
-						entry.valueCharacters[..]);
+						entry.valueCharacters[..], this.isAddressType(row.type));
 			}
 			destination[written] = entry;
 			written++;
 		}
 		return DebugStatus.OK;
 	}
+
+	/// Copies the children of one variable of a logical frame, or of one of its descendants: the fields of a struct or
+	/// class, the elements of a fixed array, or what a pointer points to, one level at a time.
+	/// @remarks The expansion is bounded and cycle safe. It follows at most [DEBUG_PATH_LIMIT] indices, reads at most
+	/// [DEBUG_VALUE_BYTE_LIMIT] bytes at a time and lists at most [DEBUG_CHILD_LIMIT] children, so a large array reports its
+	/// full count in [total] but pages only the limit. A pointer or object that points back to memory already on the path
+	/// is listed in the state [DebugValueState.CYCLE] and has no children, so a cyclic structure never expands forever.
+	/// Memory is read through the runtime's safe-read call: an address the program left unmapped is listed as
+	/// [DebugValueState.UNREADABLE]. Only declared fields appear: the slots the compiler adds are implementation artifacts
+	/// and are never shown as declarations.
+	/// - stop: The stop the frame belongs to.
+	/// - frame: The index of the logical frame, with zero the innermost.
+	/// - variable: The index of the variable among the frame's variables, as [copyVariables] lists them.
+	/// - path: The child indices that lead from the variable to the value to expand; empty for the variable itself.
+	/// - start: The index of the first child to copy.
+	/// - destination: Receives the children.
+	/// - written: Returns how many were copied.
+	/// - total: Returns how many children the value has, up to the limit.
+	/// - truncated: Returns whether the value has more children than the limit lists.
+	public DebugStatus copyChildren(
+		uint stop,
+		uint frame,
+		uint variable,
+		const uint[] path,
+		uint start,
+		DebugVariable[] destination,
+		out uint written,
+		out uint total,
+		out bool truncated)
+	{
+		written = 0;
+		total = 0;
+		truncated = false;
+		if (path.length > DEBUG_PATH_LIMIT)
+			return DebugStatus.INVALID_ARGUMENT;
+		fixed DebugFrame[1] selected = default;
+		uint count = 0;
+		uint frames = 0;
+		DebugStatus status = this.copyFrames(stop, true, frame, selected[..], out count, out frames);
+		if (status != DebugStatus.OK)
+			return status;
+		if (count == 0)
+			return DebugStatus.INVALID_ARGUMENT;
+		CampWirVariableRow row = default;
+		uint ordinal = 0;
+		bool found = false;
+		for (uint index = 0; index < this.map.variableCount && !found; index++)
+			if (this.map.variables[index].function == selected[0].function)
+			{
+				if (ordinal == variable)
+				{
+					row = this.map.variables[index];
+					found = true;
+				}
+				ordinal++;
+			}
+		if (!found || row.storage != CampWirVariableStorage.LOCAL_OBJECT
+			|| selected[0].pc <= row.declarationPc)
+			return DebugStatus.INVALID_ARGUMENT;
+		CampWirExecutionSession* wir = this.session.getWirSession();
+		DebugReadContext context = default;
+		ulong localSize = 0;
+		context.available = wir.readDebugBytes(selected[0].physicalIndex, row.index, context.bytes[..], out localSize);
+		if (context.available == 0)
+			return DebugStatus.INVALID_ARGUMENT;
+		DebugNode node = { .type = row.type, .offset = 0, .size = localSize };
+		for (uint level = 0; level < path.length; level++)
+		{
+			DebugNode child = default;
+			if (!this.descend(&context, wir, node, path[level], out child))
+				return DebugStatus.INVALID_ARGUMENT;
+			node = child;
+		}
+		// An object's fields live in the memory its reference names: enter it before listing.
+		SemanticTypeId resolved = this.resolveType(node.type);
+		if (this.isObject(resolved) && !this.enterObject(&context, wir, &node))
+			return DebugStatus.OK;
+		uint childTotal = this.childTotalOf(&context, node);
+		truncated = childTotal > DEBUG_CHILD_LIMIT;
+		total = truncated ? DEBUG_CHILD_LIMIT : childTotal;
+		for (uint index = start; index < total && written < destination.length; index++)
+		{
+			DebugNode child = default;
+			DebugReadContext scratch = context;
+			if (!this.descend(&scratch, wir, node, index, out child))
+				break;
+			DebugVariable entry = default;
+			entry.stopId = stop;
+			this.describe(&scratch, child, &entry);
+			destination[written] = entry;
+			written++;
+		}
+		return DebugStatus.OK;
+	}
+
+	// Fills the name-independent part of [entry] for the value [node] describes in [context].
+	void describe(DebugReadContext* context, DebugNode node, DebugVariable* entry)
+	{
+		if (node.nameLength != 0)
+			entry.nameLength = coverageAppend(entry.nameCharacters[..], 0, node.getName());
+		fixed char[DEBUG_TEXT_CAPACITY] typeText = default;
+		uint typeLength = 0;
+		if (this.compilation.types.copyDisplay(node.type, typeText[..], out typeLength) == OperationStatus.OK)
+			entry.typeLength = coverageAppend(entry.typeCharacters[..], 0, typeText[..typeLength]);
+		if (node.offset + node.size > context.available)
+		{
+			entry.state = DebugValueState.UNAVAILABLE;
+			return;
+		}
+		SemanticTypeId resolved = this.resolveType(node.type);
+		if (this.isObject(resolved) || this.isPointer(resolved))
+		{
+			long address = this.readAddress(context, node);
+			if (address == 0)
+			{
+				entry.valueLength = coverageAppend(entry.valueCharacters[..], 0, "null");
+				return;
+			}
+			CampWirDebugValue pointer = default;
+			pointer.hasScalar = true;
+			pointer.kind = CampWirDebugValueKind.POINTER;
+			pointer.unsignedValue = (ulong)address;
+			entry.valueLength = debugFormatValue("", pointer, entry.valueCharacters[..], true);
+			if (context.contains(address))
+			{
+				entry.state = DebugValueState.CYCLE;
+				return;
+			}
+			if (this.isObject(resolved))
+			{
+				entry.childCount = this.fieldCountOf(resolved);
+				entry.valueLength = coverageAppend(entry.valueCharacters[..], 0, "{...}");
+			}
+			else
+				entry.childCount = this.pointeeSizeOf(resolved, 0) != 0 ? 1 : 0;
+			return;
+		}
+		entry.childCount = this.childTotalOf(context, node);
+		if (entry.childCount != 0)
+			entry.valueLength = coverageAppend(entry.valueCharacters[..], 0, "{...}");
+		else if (node.size <= 8)
+		{
+			CampWirDebugValue value = default;
+			value.availability = CampWirDebugAvailability.AVAILABLE;
+			value.hasBits = true;
+			value.byteSize = node.size;
+			for (uint byteIndex = 0; byteIndex < node.size; byteIndex++)
+				value.bits = value.bits | ((ulong)context.bytes[(uint)node.offset + byteIndex] << (byteIndex * 8));
+			fixed char[DEBUG_TEXT_CAPACITY] scalarText = default;
+			uint scalarLength = this.formatTypeOf(node.type, scalarText[..]);
+			entry.valueLength = debugFormatValue(scalarText[..scalarLength], value, entry.valueCharacters[..], false);
+		}
+		else
+			entry.valueLength = debugFormatValue(entry.typeCharacters[..entry.typeLength], default,
+				entry.valueCharacters[..], false);
+	}
+
+	// Strips aliases and qualifiers: the type whose layout and members describe a value of [type].
+	SemanticTypeId resolveType(SemanticTypeId type)
+	{
+		SemanticTypeId current = type;
+		for (uint depth = 0; depth < 8; depth++)
+		{
+			SemanticTypeDescriptor value = this.compilation.types.getType(current);
+			if (value.kind == SemanticTypeKind.ALIAS)
+			{
+				SemanticTypeCreateResult canonical = this.compilation.types.canonicalType(current);
+				if (!canonical.succeeded())
+					return current;
+				current = canonical.type;
+			}
+			else if (value.kind == SemanticTypeKind.QUALIFIED)
+				current = value.relatedType;
+			else
+				return current;
+		}
+		return current;
+	}
+
+	// Reports whether a value of [type] is a struct held by value, whose fields are laid out inside the value.
+	bool isStructure(SemanticTypeId resolved)
+	{
+		SemanticTypeDescriptor value = this.compilation.types.getType(resolved);
+		if (value.kind == SemanticTypeKind.STRUCT)
+			return true;
+		return value.kind == SemanticTypeKind.GENERIC_INSTANCE
+			&& this.compilation.types.getType(value.relatedType).kind == SemanticTypeKind.STRUCT;
+	}
+
+	// Reports whether a value of [type] holds an address: a pointer or a function.
+	bool isAddressType(SemanticTypeId type)
+	{
+		SemanticTypeDescriptor value = this.compilation.types.getType(this.resolveType(type));
+		return value.kind == SemanticTypeKind.POINTER || value.kind == SemanticTypeKind.RAW_FUNCTION_POINTER
+			|| value.kind == SemanticTypeKind.FUNCTION;
+	}
+
+	// Writes the Camp spelling of the primitive that decides how the bytes of a value of [type] read: enums and newtypes
+	// read as what they hold. Writes nothing for a type whose bytes are not one scalar.
+	uint formatTypeOf(SemanticTypeId type, char[] text)
+	{
+		SemanticTypeId current = this.resolveType(type);
+		for (uint depth = 0; depth < 8; depth++)
+		{
+			SemanticTypeDescriptor value = this.compilation.types.getType(current);
+			if ((value.kind != SemanticTypeKind.ENUM && value.kind != SemanticTypeKind.NEWTYPE
+				&& value.kind != SemanticTypeKind.CARRIER) || value.relatedType.isNone())
+				break;
+			current = this.resolveType(value.relatedType);
+		}
+		if (this.compilation.types.getType(current).kind != SemanticTypeKind.PRIMITIVE)
+			return 0;
+		uint length = 0;
+		if (this.compilation.types.copyDisplay(current, text, out length) != OperationStatus.OK)
+			return 0;
+		return length;
+	}
+
+	// How many declared fields a struct or class has.
+	uint fieldCountOf(SemanticTypeId resolved)
+	{
+		uint fields = 0;
+		for (uint index = 0; index < this.map.fieldCount; index++)
+			if (this.map.fields[index].owner == resolved)
+				fields++;
+		return fields;
+	}
+
+	bool isPointer(SemanticTypeId resolved) => this.compilation.types.getType(resolved).kind == SemanticTypeKind.POINTER;
+
+	// Reports whether a value of the type is a reference to an object whose fields live in other memory.
+	bool isObject(SemanticTypeId resolved)
+	{
+		SemanticTypeDescriptor value = this.compilation.types.getType(resolved);
+		if (value.kind == SemanticTypeKind.CLASS)
+			return true;
+		return value.kind == SemanticTypeKind.GENERIC_INSTANCE
+			&& this.compilation.types.getType(value.relatedType).kind == SemanticTypeKind.CLASS;
+	}
+
+	// How many children the value [node] describes has in [context]: fields, elements, or the one value a pointer names.
+	uint childTotalOf(DebugReadContext* context, DebugNode node)
+	{
+		SemanticTypeId resolved = this.resolveType(node.type);
+		SemanticTypeDescriptor value = this.compilation.types.getType(resolved);
+		if (value.kind == SemanticTypeKind.FIXED_ARRAY && !value.isLateFixedArray())
+			return value.elementCount > 0x7fffffff ? 0x7fffffff : (uint)value.elementCount;
+		if (this.isStructure(resolved) || this.isObject(resolved))
+			return this.fieldCountOf(resolved);
+		if (value.kind == SemanticTypeKind.POINTER)
+		{
+			long address = this.readAddress(context, node);
+			return address != 0 && !context.contains(address) && this.pointeeSizeOf(resolved, 0) != 0 ? 1 : 0;
+		}
+		return 0;
+	}
+
+	// The size in bytes of the value a pointer of the resolved type points to; zero when it is not a described value.
+	ulong pointeeSizeOf(SemanticTypeId resolved, uint depth)
+	{
+		SemanticTypeDescriptor pointer = this.compilation.types.getType(resolved);
+		if (pointer.kind != SemanticTypeKind.POINTER || pointer.relatedType.isNone())
+			return 0;
+		return this.sizeOfType(this.resolveType(pointer.relatedType), depth);
+	}
+
+	// The extent in bytes of a value of the resolved type: scalars by their width, aggregates by their fields.
+	ulong sizeOfType(SemanticTypeId resolved, uint depth)
+	{
+		if (depth >= 4)
+			return 0;
+		SemanticTypeDescriptor value = this.compilation.types.getType(resolved);
+		if (value.kind == SemanticTypeKind.FIXED_ARRAY && !value.isLateFixedArray())
+			return value.elementCount * this.sizeOfType(this.resolveType(value.relatedType), depth + 1);
+		if (this.isStructure(resolved) || this.isObject(resolved))
+		{
+			ulong end = 0;
+			CampWirExecutionSession* wir = this.session.getWirSession();
+			for (uint index = 0; index < this.map.fieldCount; index++)
+			{
+				if (this.map.fields[index].owner != resolved)
+					continue;
+				ulong offset = 0;
+				ulong size = 0;
+				if (wir.readDebugFieldExtent(this.map.fields[index].wirField, out offset, out size) && offset + size > end)
+					end = offset + size;
+			}
+			return end;
+		}
+		fixed char[32] name = default;
+		uint length = this.formatTypeOf(resolved, name[..]);
+		const char[] text = name[..length];
+		if (text.compareTo("sbyte") == 0 || text.compareTo("byte") == 0 || text.compareTo("bool") == 0)
+			return 1;
+		if (text.compareTo("short") == 0 || text.compareTo("ushort") == 0)
+			return 2;
+		if (text.compareTo("int") == 0 || text.compareTo("uint") == 0 || text.compareTo("float") == 0)
+			return 4;
+		if (text.compareTo("long") == 0 || text.compareTo("ulong") == 0 || text.compareTo("double") == 0)
+			return 8;
+		return 0;
+	}
+
+	// Reads the address a pointer or object reference holds in the memory [context] holds.
+	long readAddress(DebugReadContext* context, DebugNode node)
+	{
+		if (node.size == 0 || node.size > 8 || node.offset + node.size > context.available)
+			return 0;
+		ulong bits = 0;
+		for (uint index = 0; index < node.size; index++)
+			bits = bits | ((ulong)context.bytes[(uint)node.offset + index] << (index * 8));
+		return (long)bits;
+	}
+
+	// Moves [context] into the object the reference [node] names, so the object's fields can be read from it.
+	bool enterObject(DebugReadContext* context, CampWirExecutionSession* wir, DebugNode* node)
+	{
+		long address = this.readAddress(context, *node);
+		SemanticTypeId resolved = this.resolveType(node.type);
+		ulong size = this.sizeOfType(resolved, 0);
+		if (address == 0 || size == 0 || size > DEBUG_VALUE_BYTE_LIMIT || context.contains(address))
+			return false;
+		bool unreadable = false;
+		fixed byte[DEBUG_VALUE_BYTE_LIMIT] memory = default;
+		uint read = wir.readDebugMemory(address, memory[..(uint)size], out unreadable);
+		if (read != size)
+			return false;
+		context.push(address);
+		for (uint index = 0; index < read; index++)
+			context.bytes[index] = memory[index];
+		context.available = read;
+		node.offset = 0;
+		node.size = size;
+		return true;
+	}
+
+	// Describes child [index] of [parent] in [context]: where it sits and what it is. Entering a pointer or object moves
+	// [context] to the memory it names.
+	bool descend(DebugReadContext* context, CampWirExecutionSession* wir, DebugNode parent, uint index, out DebugNode child)
+	{
+		child = default;
+		DebugNode container = parent;
+		SemanticTypeId resolved = this.resolveType(parent.type);
+		SemanticTypeDescriptor value = this.compilation.types.getType(resolved);
+		if (value.kind == SemanticTypeKind.POINTER)
+		{
+			if (index != 0)
+				return false;
+			long address = this.readAddress(context, parent);
+			ulong size = this.pointeeSizeOf(resolved, 0);
+			if (address == 0 || size == 0 || size > DEBUG_VALUE_BYTE_LIMIT || context.contains(address))
+				return false;
+			bool unreadable = false;
+			fixed byte[DEBUG_VALUE_BYTE_LIMIT] memory = default;
+			uint read = wir.readDebugMemory(address, memory[..(uint)size], out unreadable);
+			if (read != size)
+				return false;
+			context.push(address);
+			for (uint byteIndex = 0; byteIndex < read; byteIndex++)
+				context.bytes[byteIndex] = memory[byteIndex];
+			context.available = read;
+			child.type = value.relatedType;
+			child.offset = 0;
+			child.size = size;
+			child.nameLength = coverageAppend(child.nameCharacters[..], 0, "*");
+			return true;
+		}
+		if (this.isObject(resolved))
+		{
+			if (!this.enterObject(context, wir, &container))
+				return false;
+		}
+		if (index >= this.childTotalOf(context, container))
+			return false;
+		if (value.kind == SemanticTypeKind.FIXED_ARRAY)
+		{
+			ulong elements = value.elementCount;
+			if (elements == 0)
+				return false;
+			ulong elementSize = container.size / elements;
+			child.type = value.relatedType;
+			child.size = elementSize;
+			child.offset = container.offset + elementSize * index;
+			child.nameLength = coverageAppend(child.nameCharacters[..], 0, "[");
+			child.nameLength = debugAppendNumber(child.nameCharacters[..], child.nameLength, index);
+			child.nameLength = coverageAppend(child.nameCharacters[..], child.nameLength, "]");
+			return true;
+		}
+		uint seen = 0;
+		for (uint field = 0; field < this.map.fieldCount; field++)
+		{
+			CampWirFieldRow row = this.map.fields[field];
+			if (row.owner != resolved)
+				continue;
+			if (seen++ != index)
+				continue;
+			ulong offset = 0;
+			ulong size = 0;
+			if (!wir.readDebugFieldExtent(row.wirField, out offset, out size))
+				return false;
+			child.type = row.type;
+			child.offset = container.offset + offset;
+			child.size = size;
+			if ((uint)row.symbol != 0 && (uint)row.symbol <= this.map.symbols.getSymbolCount())
+				child.nameLength = coverageAppend(child.nameCharacters[..], 0,
+					this.map.symbols.getSymbol((uint)row.symbol - 1).name);
+			return true;
+		}
+		return false;
+	}
+}
+
+/// The memory a child expansion reads from: the bytes of the value being expanded, and the addresses already followed.
+struct DebugReadContext
+{
+	fixed byte[DEBUG_VALUE_BYTE_LIMIT] bytes;
+	uint available;
+	/// The addresses of the memory entered along the path from the variable, for cycle detection.
+	fixed long[DEBUG_PATH_LIMIT + 1] addresses;
+	uint addressCount;
+
+	// Reports whether [address] is memory the path already entered.
+	bool contains(long address)
+	{
+		for (uint index = 0; index < this.addressCount; index++)
+			if (this.addresses[index] == address)
+				return true;
+		return false;
+	}
+
+	void push(long address)
+	{
+		if (this.addressCount < this.addresses.length)
+			this.addresses[this.addressCount++] = address;
+	}
+}
+
+/// Describes where one value sits inside the bytes of a local object, for the expansion of its children.
+struct DebugNode
+{
+	SemanticTypeId type;
+	ulong offset;
+	ulong size;
+	fixed char[64] nameCharacters;
+	uint nameLength;
+
+	scoped(this) const char[] getName() => this.nameCharacters[..this.nameLength];
 }
 
 // Reports whether a Camp type name is one of the integer or character primitives, whose bytes read as one integer.
@@ -652,13 +1121,18 @@ bool debugIsIntegerType(const char[] type)
 
 // Writes a value as text according to the Camp type that names it: booleans, signed and unsigned integers, floating point
 // and pointers show their value; anything else shows its size.
-uint debugFormatValue(const char[] type, CampWirDebugValue value, char[] text)
+uint debugFormatValue(const char[] type, CampWirDebugValue value, char[] text, bool address)
 {
 	uint length = 0;
 	if (value.hasBits && !value.hasScalar)
 	{
 		// A local that lives in memory: decode its bytes by the Camp type.
-		if (type.compareTo("float") == 0 && value.byteSize == 4)
+		if (address && value.byteSize <= 8)
+		{
+			value.kind = CampWirDebugValueKind.POINTER;
+			value.unsignedValue = value.bits;
+		}
+		else if (type.compareTo("float") == 0 && value.byteSize == 4)
 		{
 			uint pattern = (uint)value.bits;
 			value.floatingValue = (double)*(const float*)&pattern;

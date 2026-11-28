@@ -102,6 +102,15 @@ reads the memory a pointer names the way native formatting code would, so an
 unreadable address given to `LOG` faults the process like any other interpreted
 access.
 
+A producer-language debugger that knows a pointer's pointee type reads the pointee through
+`snapshot.inspectMemory(address, byteSize, options)`, which creates the same bounded, stop-scoped inspection a value view
+gives, over the host range `[address, address + byteSize)`. It rejects a null address or an empty extent with
+`INVALID_ARGUMENT`; an unmapped range is reported by `copyRawBytes()` as `UNREADABLE`, never as a fault. Cycle detection
+over pointers belongs to the producer, which knows which addresses it has already entered.
+`snapshot.readFieldExtent(field, out offset, out size)` reports where a field of the loaded module sits as the module was
+bound at startup (`INVALID_ID` for a field the module does not hold), so a debugger lays out an aggregate without
+computing a layout of its own.
+
 The debugger lists and stops only the thread that started the run. Interpreted
 code that a native thread runs through a callback (see `native-ffi.md`) is not
 listed, and a breakpoint in it does not stop.
