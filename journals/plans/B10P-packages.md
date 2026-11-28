@@ -56,13 +56,18 @@ Tests:
 
 Completion criteria:
 
-- [ ] An approved decision names the supported repository forms and the exact
+- [x] An approved decision names the supported repository forms and the exact
   v1 trust, identity and mutation contracts.
-- [ ] Package and native publication cannot be confused by API types, command
+- [x] Package and native publication cannot be confused by API types, command
   spelling, help or manifests.
-- [ ] Every credential or secret stays outside tracked files, and every
+- [x] Every credential or secret stays outside tracked files, and every
   read-only compiler operation stays free of side effects.
-- [ ] A commit with trailer `Beta-Stage: B10P.1` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B10P.1` is reachable from `HEAD`.
+
+Outcome: the owner approved the contract in `journals/PACKAGE_CONTRACT_DESIGN.md` as written (steering 02 of BETA-027; D1 to
+D12). `camp-packages` holds its model: the strict catalog reader and selection, validation, replay and changed-hash checks, the
+restore plan, the contract-version check, the credential rule and the authoring-manifest check, with nine tests. A later
+change to the archive layout, the manifest or catalog keys or the credential rule needs a new approval.
 
 ## B10P.2 — Package consumption and restore (old B9.3)
 

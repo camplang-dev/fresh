@@ -391,7 +391,7 @@ the B10F gate.
 
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
-| [ ] | B10P.1 | Decide and freeze the package contract and vocabulary | 2 | 8 | 9 | 9 |
+| [x] | B10P.1 | Decide and freeze the package contract and vocabulary | 2 | 8 | 9 | 9 |
 | [ ] | B10P.2 | Consume and restore locked packages | 6 | 8 | 5 | 9 |
 | [ ] | B10P.3 | Pack, publish, acquire and recover packages | 8 | 8 | 5 | 9 |
 | [ ] | B10P.4 | Make the Ext libraries packages; one argument grammar; `#build` | 7 | 7 | 3 | 7 |

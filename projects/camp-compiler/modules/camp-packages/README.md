@@ -23,3 +23,14 @@ Direct static references: `camp-core`, `camp-build`, `camp-syntax`,
 `camp-symbols`, `camp-target`, `camp-semantics`, `camp-expansion`,
 `camp-metadata`, and `wstn-core`. Source and package inputs are normalized to the same public
 declaration and diagnostic projection before a consumer can query them.
+
+## The v1 contract model (B10P.1)
+
+`journals/PACKAGE_CONTRACT_DESIGN.md` fixes the package contract. This module holds the part of it that needs no file or
+network: the strict `versions.ini` catalog reader and version selection (highest unyanked match, yanked versions only for
+an exact locked restore), name, identity, version and hash validation, replay and changed-hash detection by catalog serial,
+the restore plan (cache, download, offline, withdrawn or changed archives), the independent Camp, API-schema and WIR-format
+contract check, the credential rule (a source's token variable `CAMP_SOURCE_TOKEN_<NAME>`, HTTP 401 and 403 as a missing
+credential, acceptable source locations), the authoring `package.ini` check that refuses any key outside its set, and the
+package command words. Each is a pure function over values the caller already read; B10P.2 and B10P.3 call them from
+`restore` and `package`, so the commands and the tests share one rule.
