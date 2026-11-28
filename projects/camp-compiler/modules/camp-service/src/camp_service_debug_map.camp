@@ -1,0 +1,394 @@
+namespace Camp;
+
+// The source mapping a debugger reads: where each emitted instruction came from, which instructions begin a statement a
+// user can stop at, and what the compiler made of the symbol that caused each one. It is built once from the instruction
+// maps of the compilation's own emission, which is why only the compilation's own functions have it (docs: Q-03).
+
+// How a debugger sees one emitted instruction.
+internal struct CompilationDebugRow
+{
+	uint function;
+	uint pc;
+	SymbolId cause;
+	// The index of the document among the compilation's trees; uint.MAX for an instruction with no source.
+	uint tree;
+	// The offset in the document where the instruction's source starts.
+	uint start;
+	// The one-based line and column of [start]; zero when the instruction has no source.
+	uint line;
+	uint column;
+	CompilationCoverageOrigin origin;
+	// Whether the instruction begins a statement a user can stop at (a sequence point).
+	bool point;
+}
+
+// The range of rows an emitted function has, in row order.
+internal struct CompilationDebugFunction
+{
+	uint first;
+	uint count;
+}
+
+// Describes where a breakpoint request bound: the exact instructions, and the line they are on.
+internal struct CompilationDebugBinding
+{
+	// The instructions the line begins a statement at: one for each function that has the line.
+	fixed uint[COMPILATION_DEBUG_LOCATION_LIMIT] functions;
+	fixed uint[COMPILATION_DEBUG_LOCATION_LIMIT] pcs;
+	uint count;
+	// The line the breakpoint bound to, which is the requested line when the line has code.
+	uint line;
+	uint column;
+	// Whether the document is known to the compilation.
+	bool known;
+	// Whether more functions had the line than the binding keeps.
+	bool truncated;
+	// Whether the line is inside a function that has no code at it or after it.
+	bool insideFunction;
+}
+
+// The most instructions one breakpoint request binds: a line shared by several instantiations stops in each.
+internal inline uint COMPILATION_DEBUG_LOCATION_LIMIT = 8;
+
+// Reads the source of the instructions of a compilation into rows a debugger can search.
+internal escaped class CompilationDebugMap
+{
+	Allocator* ownerAllocator;
+	Compilation* compilation;
+	SymbolIndex* symbols;
+	escaped CompilationDebugRow[] rows;
+	uint rowCount;
+	escaped CompilationDebugFunction[] functions;
+	uint functionCount;
+	// One line index for each document of the compilation, built when the document is first needed.
+	escaped CompilationCoverageLines[] lineIndexes;
+	uint documentCount;
+
+	internal CompilationDebugMap(within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+	}
+
+	internal ~CompilationDebugMap()
+	{
+		within (this.ownerAllocator)
+		{
+			for (uint index = 0; index < this.documentCount; index++)
+				if (this.lineIndexes[index].index != null)
+					delete this.lineIndexes[index].index;
+			delete this.lineIndexes;
+			delete this.functions;
+			delete this.rows;
+		}
+	}
+
+	// Builds the rows of [compilation]; false when it has no emitted module or memory ran out.
+	internal bool build(Compilation* compilation)
+	{
+		this.compilation = compilation;
+		if (compilation.artifact == null)
+			return false;
+		CampWirModule* module = compilation.artifact.wirModule();
+		this.symbols = compilation.getAbiExpansion().getSemanticSymbols();
+		if (module == null || this.symbols == null)
+			return false;
+		this.documentCount = compilation.treeCount;
+		within (this.ownerAllocator)
+		{
+			this.lineIndexes = new CompilationCoverageLines[this.documentCount == 0 ? 1 : this.documentCount];
+		}
+		if (this.lineIndexes.elements == null)
+			return false;
+		for (uint index = 0; index < this.documentCount; index++)
+			this.lineIndexes[index].index = null;
+		uint total = getCampWirSourceRowCount(module);
+		within (this.ownerAllocator)
+		{
+			this.rows = new CompilationDebugRow[total == 0 ? 1 : total];
+		}
+		if (this.rows.elements == null)
+			return false;
+		fixed CampWirSourceRow[256] chunk = default;
+		uint first = 0;
+		uint maxFunction = 0;
+		uint lastDocument = 0;
+		uint lastTree = uint.MAX;
+		while (first < total)
+		{
+			uint copied = copyCampWirSourceRows(module, first, chunk[..]);
+			if (copied == 0)
+				break;
+			for (uint index = 0; index < copied; index++)
+			{
+				CampWirSourceRow source = chunk[index];
+				CompilationDebugRow row = default;
+				row.function = source.function;
+				row.pc = source.pc;
+				row.cause = source.causeSymbol;
+				row.tree = uint.MAX;
+				row.origin = coverageOriginOf(this.symbols, source.causeSymbol);
+				uint document = (uint)source.location.document;
+				if (document != 0 && source.location.document != compilation.generatedDocument)
+				{
+					if (document != lastDocument || lastTree == uint.MAX)
+					{
+						lastDocument = document;
+						lastTree = uint.MAX;
+						for (uint candidate = 0; candidate < this.documentCount; candidate++)
+							if ((uint)compilation.inputs[candidate].document == document)
+							{
+								lastTree = candidate;
+								break;
+							}
+					}
+					row.tree = lastTree;
+				}
+				if (row.tree != uint.MAX)
+				{
+					row.start = source.location.span.start;
+					SourcePosition position = this.positionAt(row.tree, row.start);
+					row.line = position.line + 1;
+					row.column = position.character + 1;
+				}
+				this.rows[this.rowCount++] = row;
+				if (row.function > maxFunction)
+					maxFunction = row.function;
+			}
+			first += copied;
+		}
+		within (this.ownerAllocator)
+		{
+			this.functions = new CompilationDebugFunction[maxFunction + 1];
+		}
+		if (this.functions.elements == null)
+			return false;
+		this.functionCount = maxFunction + 1;
+		for (uint index = 0; index < this.functionCount; index++)
+			this.functions[index] = default;
+		for (uint index = 0; index < this.rowCount; index++)
+		{
+			CompilationDebugFunction* entry = &this.functions[this.rows[index].function];
+			if (entry.count == 0)
+				entry.first = index;
+			entry.count++;
+		}
+		this.markSequencePoints();
+		return true;
+	}
+
+	// Finds where [offset] of the document with [tree] is, building the document's line index on first use.
+	internal SourcePosition positionAt(uint tree, uint offset)
+	{
+		SourcePosition none = default;
+		if (tree >= this.documentCount)
+			return none;
+		SyntaxTree* syntax = this.compilation.getTreeOf(this.compilation.inputs[tree].document);
+		if (syntax == null)
+			return none;
+		uint length = syntax.getSourceLength();
+		const char[] source = syntax.viewSource({ 0, length });
+		if (this.lineIndexes[tree].index == null)
+		{
+			SourceLineIndex* created = within (this.ownerAllocator) SourceLineIndex.begin(source);
+			if (created == null || !created.isValid())
+			{
+				if (created != null)
+					within (this.ownerAllocator) delete created;
+				return none;
+			}
+			this.lineIndexes[tree].index = (escaped)created;
+		}
+		return this.lineIndexes[tree].index.positionAt(source, offset);
+	}
+
+	// Returns the offset where the one-based [line] of the document with [tree] starts.
+	internal uint lineStart(uint tree, uint line)
+	{
+		if (tree >= this.documentCount || line == 0)
+			return 0;
+		this.positionAt(tree, 0);
+		if (this.lineIndexes[tree].index == null)
+			return 0;
+		return this.lineIndexes[tree].index.getLineStart(line - 1);
+	}
+
+	// Returns the source text of the document with [tree], or an empty text.
+	internal const char[] sourceOf(uint tree)
+	{
+		if (tree >= this.documentCount)
+			return default;
+		SyntaxTree* syntax = this.compilation.getTreeOf(this.compilation.inputs[tree].document);
+		if (syntax == null)
+			return default;
+		uint length = syntax.getSourceLength();
+		return syntax.viewSource({ 0, length });
+	}
+
+	// Returns the logical path of the document with [tree].
+	internal const char[] pathOf(uint tree)
+	{
+		if (tree >= this.documentCount)
+			return default;
+		if (this.compilation.sourcePaths.elements != null)
+			return this.compilation.sourcePaths[tree];
+		return this.compilation.inputs[tree].logicalPath;
+	}
+
+	// Reports whether a statement of an instruction with [origin] is something a user sees: authored code and expansions
+	// of a declaration are, the compiler's own lowering is not.
+	internal static bool isVisible(CompilationCoverageOrigin origin) => origin != CompilationCoverageOrigin.IMPLEMENTATION;
+
+	// Marks the instructions that begin a statement a user can stop at: the first instruction of a function body, and each
+	// instruction whose line differs from the one before it in the function.
+	void markSequencePoints()
+	{
+		uint function = uint.MAX;
+		uint bodyStart = 0;
+		uint previousLine = 0;
+		bool previousVisible = false;
+		for (uint index = 0; index < this.rowCount; index++)
+		{
+			CompilationDebugRow* row = &this.rows[index];
+			if (row.function != function)
+			{
+				function = row.function;
+				previousLine = 0;
+				previousVisible = false;
+				bodyStart = 0;
+				if (row.tree != uint.MAX && (uint)row.cause != 0 && (uint)row.cause <= this.symbols.getSymbolCount())
+				{
+					SymbolDescriptor header = this.symbols.getSymbol((uint)row.cause - 1);
+					const char[] source = this.sourceOf(row.tree);
+					if (header.document == this.compilation.inputs[row.tree].document)
+						bodyStart = coverageBodyStart(source, header.nameSpan.start + header.nameSpan.length);
+				}
+			}
+			bool visible = row.tree != uint.MAX && CompilationDebugMap.isVisible(row.origin);
+			// Work placed in the declaration before its body, such as copying a parameter, is the function's entry work.
+			bool entry = row.start < bodyStart;
+			row.point = visible && !entry && (!previousVisible || row.line != previousLine);
+			previousVisible = visible && !entry;
+			previousLine = row.line;
+		}
+	}
+
+	// Finds the row of an instruction.
+	// - function: The emitted function.
+	// - pc: The instruction of the function.
+	// - row: Receives the row's index.
+	internal bool locate(uint function, uint pc, out uint row)
+	{
+		row = 0;
+		if (function >= this.functionCount || this.functions[function].count == 0)
+			return false;
+		CompilationDebugFunction entry = this.functions[function];
+		uint guess = entry.first + pc;
+		if (pc < entry.count && this.rows[guess].pc == pc)
+		{
+			row = guess;
+			return true;
+		}
+		for (uint index = entry.first; index < entry.first + entry.count; index++)
+			if (this.rows[index].pc == pc)
+			{
+				row = index;
+				return true;
+			}
+		return false;
+	}
+
+	// Binds a breakpoint request to the instructions of one line of a document.
+	// - tree: The document.
+	// - line: The requested one-based line.
+	// - binding: Receives the instructions, and the line they are on.
+	// @remarks A line that has no statement of its own binds to the next line of the same function that does: the
+	// breakpoint moves, and never leaves the function that contains the requested line.
+	internal void bind(uint tree, uint line, CompilationDebugBinding* binding)
+	{
+		*binding = default;
+		binding.known = tree < this.documentCount;
+		if (!binding.known)
+			return;
+		this.collect(tree, line, binding);
+		if (binding.count != 0)
+		{
+			binding.line = line;
+			return;
+		}
+		// Find the function whose declaration contains the line, and the nearest later line of it that has a statement.
+		uint lineOffset = this.lineStart(tree, line);
+		uint bestLine = 0;
+		uint bestExtent = uint.MAX;
+		uint function = uint.MAX;
+		for (uint index = 0; index < this.rowCount; index++)
+		{
+			CompilationDebugRow row = this.rows[index];
+			if (row.function == function)
+				continue;
+			function = row.function;
+			if (row.tree != tree || (uint)row.cause == 0 || (uint)row.cause > this.symbols.getSymbolCount())
+				continue;
+			SymbolDescriptor owner = this.symbols.getSymbol((uint)row.cause - 1);
+			if (owner.document != this.compilation.inputs[tree].document
+				|| lineOffset < owner.span.start || lineOffset >= owner.span.start + owner.span.length)
+				continue;
+			binding.insideFunction = true;
+			CompilationDebugFunction entry = this.functions[row.function];
+			uint candidate = 0;
+			for (uint inner = entry.first; inner < entry.first + entry.count; inner++)
+			{
+				CompilationDebugRow code = this.rows[inner];
+				if (code.point && code.tree == tree && code.line > line && (candidate == 0 || code.line < candidate))
+					candidate = code.line;
+			}
+			if (candidate != 0 && owner.span.length < bestExtent)
+			{
+				bestExtent = owner.span.length;
+				bestLine = candidate;
+			}
+		}
+		if (bestLine != 0)
+		{
+			this.collect(tree, bestLine, binding);
+			binding.line = bestLine;
+		}
+	}
+
+	// Adds the first statement of [line] in each function that has one to [binding].
+	void collect(uint tree, uint line, CompilationDebugBinding* binding)
+	{
+		uint function = uint.MAX;
+		bool found = false;
+		for (uint index = 0; index < this.rowCount; index++)
+		{
+			CompilationDebugRow row = this.rows[index];
+			if (row.function != function)
+			{
+				function = row.function;
+				found = false;
+			}
+			if (found || !row.point || row.tree != tree || row.line != line)
+				continue;
+			found = true;
+			if (binding.count >= COMPILATION_DEBUG_LOCATION_LIMIT)
+			{
+				binding.truncated = true;
+				continue;
+			}
+			if (binding.count == 0)
+				binding.column = row.column;
+			binding.functions[binding.count] = row.function;
+			binding.pcs[binding.count] = row.pc;
+			binding.count++;
+		}
+	}
+
+	// Copies the qualified name of the declaration that caused an emitted function into [name].
+	internal uint nameOf(uint function, char[] name)
+	{
+		if (function >= this.functionCount || this.functions[function].count == 0)
+			return 0;
+		SymbolId cause = this.rows[this.functions[function].first].cause;
+		return coverageQualifiedName(this.symbols, cause, name);
+	}
+}

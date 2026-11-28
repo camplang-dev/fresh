@@ -1,0 +1,555 @@
+namespace Camp;
+
+/// Says how a breakpoint request was resolved.
+public enum DebugBreakpointState
+{
+	/// The document is not part of the compilation; the breakpoint binds if a later compilation has it.
+	PENDING,
+	/// The breakpoint stops at exactly the requested line.
+	VERIFIED,
+	/// The requested line has no statement, so the breakpoint stops at the next line of the same function that has one.
+	MOVED,
+	/// The line has no code and none follows it in its function, so the breakpoint cannot stop.
+	REJECTED,
+}
+
+/// Says whether a debug operation was accepted.
+public enum DebugStatus
+{
+	OK,
+	/// The session is not paused at a stop.
+	NOT_PAUSED,
+	/// The stop the operation names is not the current one: the session resumed, stepped or ended since.
+	STALE_STOP,
+	INVALID_ARGUMENT,
+	/// The session holds the most breakpoints it can.
+	LIMIT_REACHED,
+}
+
+/// Says why a debug command returned.
+public enum DebugStopReason
+{
+	NONE,
+	/// The session paused before the entry's first instruction.
+	ENTRY,
+	BREAKPOINT,
+	STEP,
+	PAUSE,
+	/// An instruction, frame or time limit stopped the session.
+	LIMIT,
+	TRAP,
+}
+
+/// Says where the code of a frame came from.
+public enum DebugOrigin
+{
+	/// Code the author wrote.
+	AUTHORED,
+	/// Code the compiler expanded from a declaration.
+	EXPANDED,
+	/// The compiler's own lowering: never shown as a Camp declaration.
+	IMPLEMENTATION,
+}
+
+/// The longest frame or file name a [DebugFrame] holds.
+public inline uint DEBUG_TEXT_CAPACITY = 256;
+
+/// The most breakpoints a debug session holds, each of which may stop in several instantiations of its line.
+public inline uint DEBUG_BREAKPOINT_LIMIT = 32;
+
+/// Describes one breakpoint of a debug session.
+public struct DebugBreakpoint
+{
+	uint id;
+	DebugBreakpointState state;
+	/// The one-based line the request named.
+	uint requestedLine;
+	/// The one-based line and column the breakpoint stops at; zero while pending or rejected.
+	uint line;
+	uint column;
+	/// How many instructions the breakpoint stops at: one for each instantiation of its line.
+	uint locationCount;
+	/// Whether the line had more instantiations than the breakpoint keeps.
+	bool truncated;
+	/// Whether the requested line lies inside a function.
+	bool insideFunction;
+	fixed uint[COMPILATION_DEBUG_LOCATION_LIMIT] wirIds;
+	fixed uint[COMPILATION_DEBUG_LOCATION_LIMIT] functions;
+	fixed uint[COMPILATION_DEBUG_LOCATION_LIMIT] pcs;
+	fixed char[DEBUG_TEXT_CAPACITY] pathCharacters;
+	uint pathLength;
+
+	/// Returns the path the request named.
+	public scoped(this) const char[] getPath() => this.pathCharacters[..this.pathLength];
+	/// Explains the state in a sentence.
+	public const char[] getExplanation()
+	{
+		if (this.state == DebugBreakpointState.PENDING)
+			return "the document is not part of this compilation";
+		if (this.state == DebugBreakpointState.MOVED)
+			return "the line has no statement; the breakpoint moved to the next line of its function";
+		if (this.state == DebugBreakpointState.REJECTED)
+			return this.insideFunction
+				? "no statement at or after this line in its function"
+				: "the line is not inside any function that has code";
+		return "";
+	}
+}
+
+/// Describes one frame of a stop.
+public struct DebugFrame
+{
+	/// The stop the frame belongs to.
+	uint stopId;
+	/// The position in the list the frame was copied into, with zero the innermost.
+	uint index;
+	/// The position among all physical frames of the stop.
+	uint physicalIndex;
+	/// The emitted WIR function the frame runs, and the instruction it runs next.
+	uint function;
+	uint pc;
+	DebugOrigin origin;
+	/// Whether the frame belongs to code that is not Camp the user wrote or a declaration expanded from it.
+	bool hidden;
+	/// The one-based source position of the frame's instruction; zero when it has none.
+	uint line;
+	uint column;
+	fixed char[DEBUG_TEXT_CAPACITY] nameCharacters;
+	uint nameLength;
+	fixed char[DEBUG_TEXT_CAPACITY] pathCharacters;
+	uint pathLength;
+
+	/// Returns the qualified name of the function; a hidden frame is named `<generated code>`.
+	public scoped(this) const char[] getName() => this.nameCharacters[..this.nameLength];
+	/// Returns the logical path of the frame's source file, or an empty text.
+	public scoped(this) const char[] getPath() => this.pathCharacters[..this.pathLength];
+}
+
+/// Describes the outcome of one debug command.
+public struct DebugEvent
+{
+	ExecutionEventKind kind;
+	DebugStopReason reason;
+	/// The identity of the stop when the session paused, which later frame requests must name.
+	uint stopId;
+	/// The breakpoint that stopped the session, or zero.
+	uint breakpointId;
+	long exitCode;
+	CompilerDiagnosticCode diagnostic;
+
+	/// Reports whether the session paused at a stop.
+	public bool getPaused() => this.kind == ExecutionEventKind.PAUSED && this.stopId != 0;
+}
+
+struct CompilationDebugBreakpointRecord
+{
+	bool used;
+	DebugBreakpoint value;
+}
+
+/// Runs a compilation's program under a debugger: source breakpoints, stepping over statements, and stops that report
+/// logical frames of Camp code beside the physical frames of the interpreter.
+/// @remarks The compilation must outlive the session. Only the compilation's own functions have a source mapping.
+public escaped class CompilationDebugSession
+{
+	Allocator* ownerAllocator;
+	Compilation* compilation;
+	escaped ExecutionSession* session;
+	escaped CompilationDebugMap* map;
+	fixed CompilationDebugBreakpointRecord[DEBUG_BREAKPOINT_LIMIT] breakpoints;
+	uint nextBreakpointId;
+	uint stopId;
+	bool entryStop;
+
+	internal CompilationDebugSession(
+		Compilation* compilation,
+		escaped ExecutionSession* session,
+		escaped CompilationDebugMap* map,
+		within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+		this.compilation = compilation;
+		this.session = session;
+		this.map = map;
+		this.nextBreakpointId = 1;
+	}
+
+	public ~CompilationDebugSession()
+	{
+		within (this.ownerAllocator)
+		{
+			delete this.session;
+			delete this.map;
+		}
+	}
+
+	/// Returns the identity of the current stop, or zero while the session is not paused.
+	public uint getStopId() => this.stopId;
+
+	/// Returns the sentence of the trap that ended the session, or an empty text.
+	public scoped(this) const char[] getTrapText() => this.session.getTrapText();
+
+	/// Places a breakpoint at a source line.
+	/// - path: The logical path of the document, or the end of it.
+	/// - line: The one-based line.
+	/// @returns The breakpoint with its state; a breakpoint that has no room has id zero and a rejected state.
+	public DebugBreakpoint addBreakpoint(const char[] path, uint line)
+	{
+		DebugBreakpoint result = default;
+		result.requestedLine = line;
+		uint copied = path.length < DEBUG_TEXT_CAPACITY ? (uint)path.length : DEBUG_TEXT_CAPACITY;
+		for (uint index = 0; index < copied; index++)
+			result.pathCharacters[index] = path[index];
+		result.pathLength = copied;
+		uint slot = uint.MAX;
+		for (uint index = 0; index < DEBUG_BREAKPOINT_LIMIT && slot == uint.MAX; index++)
+			if (!this.breakpoints[index].used)
+				slot = index;
+		if (slot == uint.MAX)
+		{
+			result.state = DebugBreakpointState.REJECTED;
+			return result;
+		}
+		result.id = this.nextBreakpointId++;
+		this.bindBreakpoint(&result);
+		this.breakpoints[slot] = { true, result };
+		return result;
+	}
+
+	// Resolves a breakpoint against the compilation and places its instructions in the session.
+	void bindBreakpoint(DebugBreakpoint* breakpoint)
+	{
+		breakpoint.state = DebugBreakpointState.PENDING;
+		breakpoint.locationCount = 0;
+		uint tree = uint.MAX;
+		for (uint candidate = 0; candidate < this.map.documentCount && tree == uint.MAX; candidate++)
+			if (debugPathMatches(breakpoint.getPath(), this.map.pathOf(candidate)))
+				tree = candidate;
+		if (tree == uint.MAX)
+			return;
+		CompilationDebugBinding binding = default;
+		this.map.bind(tree, breakpoint.requestedLine, &binding);
+		breakpoint.insideFunction = binding.insideFunction;
+		breakpoint.truncated = binding.truncated;
+		if (binding.count == 0)
+		{
+			breakpoint.state = DebugBreakpointState.REJECTED;
+			return;
+		}
+		CampWirExecutionSession* wir = this.session.getWirSession();
+		for (uint index = 0; index < binding.count; index++)
+		{
+			CampWirBreakpoint placed = wir.addBreakpoint(binding.functions[index], binding.pcs[index]);
+			if (placed.status != CampWirBreakpointStatus.BOUND)
+				continue;
+			breakpoint.wirIds[breakpoint.locationCount] = placed.id;
+			breakpoint.functions[breakpoint.locationCount] = placed.function;
+			breakpoint.pcs[breakpoint.locationCount] = placed.pc;
+			breakpoint.locationCount++;
+		}
+		if (breakpoint.locationCount == 0)
+		{
+			breakpoint.state = DebugBreakpointState.REJECTED;
+			return;
+		}
+		breakpoint.line = binding.line;
+		breakpoint.column = binding.column;
+		breakpoint.state = binding.line == breakpoint.requestedLine
+			? DebugBreakpointState.VERIFIED : DebugBreakpointState.MOVED;
+	}
+
+	/// Removes a breakpoint.
+	/// @returns False when the session holds no such breakpoint.
+	public bool removeBreakpoint(uint id)
+	{
+		for (uint index = 0; index < DEBUG_BREAKPOINT_LIMIT; index++)
+		{
+			if (!this.breakpoints[index].used || this.breakpoints[index].value.id != id)
+				continue;
+			CampWirExecutionSession* wir = this.session.getWirSession();
+			for (uint location = 0; location < this.breakpoints[index].value.locationCount; location++)
+				wir.removeBreakpoint(this.breakpoints[index].value.wirIds[location]);
+			this.breakpoints[index].used = false;
+			return true;
+		}
+		return false;
+	}
+
+	/// Copies one breakpoint.
+	/// @returns False when the session holds no such breakpoint.
+	public bool getBreakpoint(uint id, out DebugBreakpoint breakpoint)
+	{
+		breakpoint = default;
+		for (uint index = 0; index < DEBUG_BREAKPOINT_LIMIT; index++)
+			if (this.breakpoints[index].used && this.breakpoints[index].value.id == id)
+			{
+				breakpoint = this.breakpoints[index].value;
+				return true;
+			}
+		return false;
+	}
+
+	/// Starts the program and runs to the first stop.
+	/// - arguments: The scalar arguments of the entry; a test build passes the test's ordinal.
+	/// - stopAtEntry: Whether the session pauses before the entry's first instruction.
+	public DebugEvent start(long[] arguments, bool stopAtEntry, CancellationToken* cancellation = null)
+	{
+		CampWirDebugEvent event = this.session.getWirSession().debugStart(arguments, stopAtEntry, cancellation);
+		this.entryStop = stopAtEntry;
+		return this.report(event);
+	}
+
+	/// Runs the paused program to its next stop.
+	public DebugEvent resume(CancellationToken* cancellation = null)
+	{
+		this.entryStop = false;
+		this.stopId = 0;
+		return this.report(this.session.getWirSession().debugContinue(cancellation));
+	}
+
+	/// Asks the running program to pause at its next safe point; the command that runs it then returns a stop.
+	public bool pause() => this.session.getWirSession().requestPause();
+
+	/// Runs to the next statement of Camp code, entering a call that has Camp code.
+	public DebugEvent stepIn(CancellationToken* cancellation = null) =>
+		this.step(CampWirStepKind.IN, cancellation);
+
+	/// Runs to the next statement of the current function, finishing any call.
+	public DebugEvent stepOver(CancellationToken* cancellation = null) =>
+		this.step(CampWirStepKind.OVER, cancellation);
+
+	/// Runs until the current Camp function returns to its caller.
+	public DebugEvent stepOut(CancellationToken* cancellation = null) =>
+		this.step(CampWirStepKind.OUT, cancellation);
+
+	// Steps over statements: physical steps repeat until the session is at the start of a statement of visible code on a
+	// different line, in another function or frame, or after a backward jump; hidden code is stepped out of or over.
+	DebugEvent step(CampWirStepKind kind, CancellationToken* cancellation)
+	{
+		CampWirExecutionSession* wir = this.session.getWirSession();
+		DebugEvent failed = { ExecutionEventKind.FAILED, DebugStopReason.NONE, 0, 0, 0, CompilerDiagnosticCode.EXECUTION_FAILED };
+		if (!wir.getDebugPaused())
+			return failed;
+		fixed CampWirDebugFrame[1] topFrame = default;
+		uint total = 0;
+		if (wir.copyDebugFrames(0, topFrame[..], out total) == 0)
+			return failed;
+		CampWirDebugFrame top = topFrame[0];
+		uint startFunction = top.function;
+		uint startPc = top.pc;
+		uint startDepth = total;
+		uint startTree = uint.MAX;
+		uint startLine = 0;
+		uint startRow = 0;
+		if (this.map.locate(startFunction, startPc, out startRow))
+		{
+			startTree = this.map.rows[startRow].tree;
+			startLine = this.map.rows[startRow].line;
+		}
+		this.entryStop = false;
+		this.stopId = 0;
+		CampWirStepKind current = kind;
+		for (uint guard = 0; guard < 200000; guard++)
+		{
+			CampWirDebugEvent event = wir.debugStep(current, cancellation);
+			if (!event.getPaused()
+				|| event.reason == CampWirStopReason.BREAKPOINT || event.reason == CampWirStopReason.PAUSE_REQUEST)
+				return this.report(event);
+			uint row = 0;
+			bool located = this.map.locate(event.function, event.pc, out row);
+			bool visible = located && this.map.rows[row].tree != uint.MAX
+				&& CompilationDebugMap.isVisible(this.map.rows[row].origin);
+			if (!visible)
+			{
+				// Hidden code: leave a hidden callee, or pass through hidden work of the same function.
+				current = event.depth > startDepth ? CampWirStepKind.OUT : CampWirStepKind.OVER;
+				continue;
+			}
+			if (event.depth < startDepth)
+				return this.report(event);
+			if (kind == CampWirStepKind.OUT)
+			{
+				current = CampWirStepKind.OUT;
+				if (event.depth < startDepth)
+					return this.report(event);
+				continue;
+			}
+			CompilationDebugRow code = this.map.rows[row];
+			bool moved = code.tree != startTree || code.line != startLine || event.depth != startDepth
+				|| event.function != startFunction || event.pc <= startPc;
+			if (code.point && moved)
+				return this.report(event);
+			current = kind == CampWirStepKind.IN ? CampWirStepKind.IN : CampWirStepKind.OVER;
+		}
+		DebugEvent limit = failed;
+		limit.kind = ExecutionEventKind.TRAPPED;
+		limit.reason = DebugStopReason.LIMIT;
+		return limit;
+	}
+
+	// Turns a physical command result into a debug event and records the stop.
+	DebugEvent report(CampWirDebugEvent event)
+	{
+		DebugEvent result = default;
+		CampWirExecutionEventKind kind = event.event.getKind();
+		if (kind == CampWirExecutionEventKind.PAUSED)
+			result.kind = ExecutionEventKind.PAUSED;
+		else if (kind == CampWirExecutionEventKind.COMPLETED)
+			result.kind = ExecutionEventKind.COMPLETED;
+		else if (kind == CampWirExecutionEventKind.CANCELLED)
+			result.kind = ExecutionEventKind.CANCELLED;
+		else
+			result.kind = ExecutionEventKind.TRAPPED;
+		result.exitCode = event.event.getReturnValue();
+		if (kind == CampWirExecutionEventKind.CANCELLED)
+			result.diagnostic = CompilerDiagnosticCode.CANCELLED;
+		else if (kind == CampWirExecutionEventKind.TRAPPED)
+			result.diagnostic = compilationExecutionDiagnostic(event.event.getDiagnostic().getCode());
+		if (event.getPaused())
+		{
+			this.stopId = event.stopId;
+			result.stopId = event.stopId;
+			if (event.reason == CampWirStopReason.BREAKPOINT)
+			{
+				result.reason = this.entryStop ? DebugStopReason.ENTRY : DebugStopReason.BREAKPOINT;
+				result.breakpointId = this.breakpointAt(event.function, event.pc);
+				if (result.breakpointId != 0)
+					result.reason = DebugStopReason.BREAKPOINT;
+			}
+			else if (event.reason == CampWirStopReason.PAUSE_REQUEST)
+				result.reason = DebugStopReason.PAUSE;
+			else
+				result.reason = DebugStopReason.STEP;
+		}
+		else
+		{
+			this.stopId = 0;
+			if (event.reason == CampWirStopReason.LIMIT)
+				result.reason = DebugStopReason.LIMIT;
+			else if (event.reason == CampWirStopReason.TRAP)
+				result.reason = DebugStopReason.TRAP;
+		}
+		this.entryStop = false;
+		return result;
+	}
+
+	// Finds the breakpoint that stops at an instruction.
+	uint breakpointAt(uint function, uint pc)
+	{
+		for (uint index = 0; index < DEBUG_BREAKPOINT_LIMIT; index++)
+		{
+			if (!this.breakpoints[index].used)
+				continue;
+			for (uint location = 0; location < this.breakpoints[index].value.locationCount; location++)
+				if (this.breakpoints[index].value.functions[location] == function
+					&& this.breakpoints[index].value.pcs[location] == pc)
+					return this.breakpoints[index].value.id;
+		}
+		return 0;
+	}
+
+	/// Copies frames of a stop.
+	/// - stop: The stop the frames are of, as a command's event reported it.
+	/// - logical: True to list only frames of Camp code the user sees; false to list every physical frame.
+	/// - start: The index of the first frame to copy.
+	/// - destination: Receives the frames, the innermost first.
+	/// - written: Returns how many frames were copied.
+	/// - total: Returns how many frames the list has.
+	/// @returns [DebugStatus.STALE_STOP] when the session has resumed, stepped or ended since [stop].
+	public DebugStatus copyFrames(
+		uint stop,
+		bool logical,
+		uint start,
+		DebugFrame[] destination,
+		out uint written,
+		out uint total)
+	{
+		written = 0;
+		total = 0;
+		CampWirExecutionSession* wir = this.session.getWirSession();
+		if (stop == 0 || stop != this.stopId)
+			return this.stopId == 0 && stop == 0 ? DebugStatus.NOT_PAUSED : DebugStatus.STALE_STOP;
+		if (!wir.getDebugPaused() || wir.getDebugStopId() != stop)
+			return DebugStatus.STALE_STOP;
+		fixed CampWirDebugFrame[16] page = default;
+		uint physical = 0;
+		uint seen = 0;
+		uint physicalTotal = 1;
+		while (physical < physicalTotal)
+		{
+			uint copied = wir.copyDebugFrames(physical, page[..], out physicalTotal);
+			if (copied == 0)
+				break;
+			for (uint index = 0; index < copied; index++)
+			{
+				CampWirDebugFrame frame = page[index];
+				uint row = 0;
+				bool located = this.map.locate(frame.function, frame.pc, out row);
+				bool hidden = !located || this.map.rows[row].tree == uint.MAX
+					|| !CompilationDebugMap.isVisible(this.map.rows[row].origin);
+				if (!logical || !hidden)
+				{
+					total++;
+					if (seen >= start && written < destination.length)
+					{
+						DebugFrame entry = default;
+						entry.stopId = stop;
+						entry.index = written;
+						entry.physicalIndex = physical + index;
+						entry.function = frame.function;
+						entry.pc = frame.pc;
+						entry.hidden = hidden;
+						entry.origin = DebugOrigin.IMPLEMENTATION;
+						if (located)
+						{
+							CompilationCoverageOrigin origin = this.map.rows[row].origin;
+							entry.origin = origin == CompilationCoverageOrigin.AUTHORED ? DebugOrigin.AUTHORED
+								: origin == CompilationCoverageOrigin.EXPANDED ? DebugOrigin.EXPANDED
+								: DebugOrigin.IMPLEMENTATION;
+						}
+						if (hidden)
+							entry.nameLength = coverageAppend(entry.nameCharacters[..], 0, "<generated code>");
+						else
+						{
+							entry.line = this.map.rows[row].line;
+							entry.column = this.map.rows[row].column;
+							entry.nameLength = this.map.nameOf(frame.function, entry.nameCharacters[..]);
+							const char[] path = this.map.pathOf(this.map.rows[row].tree);
+							entry.pathLength = coverageAppend(entry.pathCharacters[..], 0, path);
+						}
+						destination[written] = entry;
+						written++;
+					}
+					seen++;
+				}
+			}
+			physical += copied;
+		}
+		return DebugStatus.OK;
+	}
+}
+
+// Reports whether a path a client gave names the document: the same path, or one that ends with the other after a `/`.
+bool debugPathMatches(const char[] requested, const char[] known)
+{
+	if (requested.length == 0 || known.length == 0)
+		return false;
+	const char[] longer = requested.length >= known.length ? requested : known;
+	const char[] shorter = requested.length >= known.length ? known : requested;
+	nuint offset = longer.length - shorter.length;
+	for (nuint index = 0; index < shorter.length; index++)
+	{
+		char left = longer[offset + index];
+		char right = shorter[index];
+		if (left == '\\')
+			left = '/';
+		if (right == '\\')
+			right = '/';
+		if (left != right)
+			return false;
+	}
+	if (offset == 0)
+		return true;
+	char before = longer[offset - 1];
+	return before == '/' || before == '\\';
+}
