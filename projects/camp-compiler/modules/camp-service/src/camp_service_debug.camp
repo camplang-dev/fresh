@@ -774,10 +774,142 @@ public escaped class CompilationDebugSession
 		return DebugStatus.OK;
 	}
 
+	/// Evaluates one side-effect-free expression in a frame of a stop.
+	/// - stop: The stop the frame belongs to.
+	/// - frame: The index of the logical frame, with zero the innermost.
+	/// - expression: The expression's text: names of the frame's variables, literals, member and index selection, pointer
+	///   dereference, casts to primitive types, arithmetic, comparison, logic and conditionals.
+	/// - result: Receives the outcome; its status says why an expression did not produce a value.
+	/// @remarks Every form is checked before anything is read: a call, assignment, construction, increment or lambda is
+	/// refused as `DebugEvaluationStatus.SIDE_EFFECT`, and any other form the evaluator does not know as
+	/// `DebugEvaluationStatus.UNSUPPORTED`. The evaluator reads the stopped program's memory and never writes it. Work is
+	/// bounded by `DEBUG_EVALUATION_TEXT_LIMIT`, `DEBUG_EVALUATION_NODE_LIMIT` and `DEBUG_EVALUATION_DEPTH_LIMIT`.
+	/// @returns [DebugStatus.STALE_STOP] when the session has resumed, stepped or ended since [stop].
+	public DebugStatus evaluate(uint stop, uint frame, const char[] expression, DebugEvaluation* result)
+	{
+		*result = default;
+		fixed DebugFrame[1] selected = default;
+		uint count = 0;
+		uint frames = 0;
+		DebugStatus status = this.copyFrames(stop, true, frame, selected[..], out count, out frames);
+		if (status != DebugStatus.OK)
+			return status;
+		if (count == 0)
+			return DebugStatus.INVALID_ARGUMENT;
+		if (expression.length == 0)
+		{
+			result.status = DebugEvaluationStatus.SYNTAX_ERROR;
+			return DebugStatus.OK;
+		}
+		if (expression.length > DEBUG_EVALUATION_TEXT_LIMIT)
+		{
+			result.status = DebugEvaluationStatus.LIMIT;
+			return DebugStatus.OK;
+		}
+		// The text is parsed as the one statement of a function, and must be exactly that statement's expression.
+		fixed char[DEBUG_EVALUATION_TEXT_LIMIT + 64] source = default;
+		uint prefix = coverageAppend(source[..], 0, "int debugEvaluation() { return ");
+		uint length = prefix;
+		for (nuint index = 0; index < expression.length; index++)
+			source[length++] = expression[index];
+		uint end = length;
+		length = coverageAppend(source[..], length, "; }");
+		SyntaxTreeCreateResult parsed = within (this.ownerAllocator) parse(source[..length]);
+		if (!parsed.succeeded() || parsed.tree == null)
+		{
+			result.status = DebugEvaluationStatus.LIMIT;
+			return DebugStatus.OK;
+		}
+		SyntaxTree* tree = parsed.tree;
+		finally within (this.ownerAllocator) delete tree;
+		DebugEvaluator evaluator = default;
+		evaluator.debug = this;
+		evaluator.tree = tree;
+		evaluator.prefix = prefix;
+		evaluator.frame = selected[0];
+		DebugScalar scalar = default;
+		SyntaxNodeDescriptor root = tree.getRoot();
+		SyntaxNodeDescriptor unit = evaluator.childNode(root, 0);
+		SyntaxNodeDescriptor body = evaluator.childNode(unit, 3);
+		SyntaxNodeDescriptor statement = evaluator.childNode(body, 1);
+		SyntaxNodeDescriptor value = evaluator.childNode(statement, 1);
+		bool shaped = tree.getDiagnosticCount() == 0 && root.childCount == 2 && unit.kind == SyntaxNodeKind.MEMBER_DECLARATION
+			&& body.kind == SyntaxNodeKind.BLOCK_METHOD_BODY && body.childCount == 3
+			&& statement.kind == SyntaxNodeKind.KEYWORD_STATEMENT && statement.childCount == 3 && value.id != (SyntaxId)0
+			&& value.span.start == prefix && value.span.start + value.span.length == end;
+		if (!shaped)
+		{
+			result.status = DebugEvaluationStatus.SYNTAX_ERROR;
+			return DebugStatus.OK;
+		}
+		if (!evaluator.validate(value, 0))
+		{
+			result.status = evaluator.status;
+			result.errorStart = evaluator.errorStart;
+			result.errorLength = evaluator.errorLength;
+			return DebugStatus.OK;
+		}
+		evaluator.nodes = 0;
+		DebugVariable entry = default;
+		entry.stopId = stop;
+		entry.nameLength = coverageAppend(entry.nameCharacters[..], 0, expression.length <= 64 ? expression : expression[..64]);
+		bool done = false;
+		SyntaxNodeDescriptor inner = value;
+		while (inner.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+			inner = evaluator.firstExpression(inner);
+		bool place = inner.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION || inner.kind == SyntaxNodeKind.POSTFIX_EXPRESSION;
+		if (inner.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+		{
+			const char[] sign = evaluator.childToken(evaluator.childNode(inner, 0), 0);
+			place = sign.compareTo("*") == 0;
+		}
+		if (place)
+		{
+			// A name or a path to storage describes the storage whole, so a struct or array result shows its summary.
+			DebugNode node = default;
+			if (evaluator.resolvePlace(inner, out node, 0))
+			{
+				this.describe(&evaluator.context, node, &entry);
+				done = true;
+			}
+		}
+		else
+			done = evaluator.evaluate(value, out scalar, 0);
+		if (!done)
+		{
+			result.status = evaluator.status == DebugEvaluationStatus.OK ? DebugEvaluationStatus.UNSUPPORTED : evaluator.status;
+			result.errorStart = evaluator.errorStart;
+			result.errorLength = evaluator.errorLength;
+			return DebugStatus.OK;
+		}
+		if (!place)
+			debugDescribeScalar(scalar, &entry);
+		result.status = DebugEvaluationStatus.OK;
+		result.value = entry;
+		return DebugStatus.OK;
+	}
+
+	// Returns the source name of a variable row: `this` for a receiver, else the identifier its declaration names.
+	internal const char[] variableNameOf(CampWirVariableRow row)
+	{
+		if (row.receiver)
+			return "this";
+		for (uint tree = 0; tree < this.map.documentCount; tree++)
+			if (this.compilation.inputs[tree].document == row.location.document)
+			{
+				const char[] source = this.map.sourceOf(tree);
+				uint nameStart = row.location.span.start;
+				uint nameEnd = nameStart + row.location.span.length;
+				if (nameEnd <= source.length)
+					return debugVariableName(source[nameStart..nameEnd]);
+			}
+		return default;
+	}
+
 	// Reads the bytes of the storage a variable of [frame] lives in: a local object of the function, or the field of the
 	// frame object that holds a generator's or an async function's variable. Returns how many bytes were read, and the
 	// storage's full size in [size].
-	uint readRoot(DebugFrame frame, CampWirVariableRow row, DebugReadContext* context, out ulong size)
+	internal uint readRoot(DebugFrame frame, CampWirVariableRow row, DebugReadContext* context, out ulong size)
 	{
 		size = 0;
 		CampWirExecutionSession* wir = this.session.getWirSession();
@@ -865,7 +997,7 @@ public escaped class CompilationDebugSession
 	}
 
 	// Strips aliases and qualifiers: the type whose layout and members describe a value of [type].
-	SemanticTypeId resolveType(SemanticTypeId type)
+	internal SemanticTypeId resolveType(SemanticTypeId type)
 	{
 		SemanticTypeId current = type;
 		for (uint depth = 0; depth < 8; depth++)
@@ -887,7 +1019,7 @@ public escaped class CompilationDebugSession
 	}
 
 	// Reports whether a value of [type] is a struct held by value, whose fields are laid out inside the value.
-	bool isStructure(SemanticTypeId resolved)
+	internal bool isStructure(SemanticTypeId resolved)
 	{
 		SemanticTypeDescriptor value = this.compilation.types.getType(resolved);
 		if (value.kind == SemanticTypeKind.STRUCT)
@@ -897,7 +1029,7 @@ public escaped class CompilationDebugSession
 	}
 
 	// Reports whether a value of [type] holds an address: a pointer or a function.
-	bool isAddressType(SemanticTypeId type)
+	internal bool isAddressType(SemanticTypeId type)
 	{
 		SemanticTypeDescriptor value = this.compilation.types.getType(this.resolveType(type));
 		return value.kind == SemanticTypeKind.POINTER || value.kind == SemanticTypeKind.RAW_FUNCTION_POINTER
@@ -906,7 +1038,7 @@ public escaped class CompilationDebugSession
 
 	// Writes the Camp spelling of the primitive that decides how the bytes of a value of [type] read: enums and newtypes
 	// read as what they hold. Writes nothing for a type whose bytes are not one scalar.
-	uint formatTypeOf(SemanticTypeId type, char[] text)
+	internal uint formatTypeOf(SemanticTypeId type, char[] text)
 	{
 		SemanticTypeId current = this.resolveType(type);
 		for (uint depth = 0; depth < 8; depth++)
@@ -935,10 +1067,10 @@ public escaped class CompilationDebugSession
 		return fields;
 	}
 
-	bool isPointer(SemanticTypeId resolved) => this.compilation.types.getType(resolved).kind == SemanticTypeKind.POINTER;
+	internal bool isPointer(SemanticTypeId resolved) => this.compilation.types.getType(resolved).kind == SemanticTypeKind.POINTER;
 
 	// Reports whether a value of the type is a reference to an object whose fields live in other memory.
-	bool isObject(SemanticTypeId resolved)
+	internal bool isObject(SemanticTypeId resolved)
 	{
 		SemanticTypeDescriptor value = this.compilation.types.getType(resolved);
 		if (value.kind == SemanticTypeKind.CLASS)
@@ -965,7 +1097,7 @@ public escaped class CompilationDebugSession
 	}
 
 	// The size in bytes of the value a pointer of the resolved type points to; zero when it is not a described value.
-	ulong pointeeSizeOf(SemanticTypeId resolved, uint depth)
+	internal ulong pointeeSizeOf(SemanticTypeId resolved, uint depth)
 	{
 		SemanticTypeDescriptor pointer = this.compilation.types.getType(resolved);
 		if (pointer.kind != SemanticTypeKind.POINTER || pointer.relatedType.isNone())
@@ -974,7 +1106,7 @@ public escaped class CompilationDebugSession
 	}
 
 	// The extent in bytes of a value of the resolved type: scalars by their width, aggregates by their fields.
-	ulong sizeOfType(SemanticTypeId resolved, uint depth)
+	internal ulong sizeOfType(SemanticTypeId resolved, uint depth)
 	{
 		if (depth >= 4)
 			return 0;
@@ -1011,7 +1143,7 @@ public escaped class CompilationDebugSession
 	}
 
 	// Reads the address a pointer or object reference holds in the memory [context] holds.
-	long readAddress(DebugReadContext* context, DebugNode node)
+	internal long readAddress(DebugReadContext* context, DebugNode node)
 	{
 		if (node.size == 0 || node.size > 8 || node.offset + node.size > context.available)
 			return 0;
@@ -1120,7 +1252,7 @@ public escaped class CompilationDebugSession
 }
 
 /// The memory a child expansion reads from: the bytes of the value being expanded, and the addresses already followed.
-struct DebugReadContext
+internal struct DebugReadContext
 {
 	fixed byte[DEBUG_VALUE_BYTE_LIMIT] bytes;
 	uint available;
@@ -1145,7 +1277,7 @@ struct DebugReadContext
 }
 
 /// Describes where one value sits inside the bytes of a local object, for the expansion of its children.
-struct DebugNode
+internal struct DebugNode
 {
 	SemanticTypeId type;
 	ulong offset;
@@ -1166,7 +1298,7 @@ bool debugIsIntegerType(const char[] type)
 
 // Writes a value as text according to the Camp type that names it: booleans, signed and unsigned integers, floating point
 // and pointers show their value; anything else shows its size.
-uint debugFormatValue(const char[] type, CampWirDebugValue value, char[] text, bool address)
+internal uint debugFormatValue(const char[] type, CampWirDebugValue value, char[] text, bool address)
 {
 	uint length = 0;
 	// An argument that holds an address is a pointer, however the runtime carries it.

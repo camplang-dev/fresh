@@ -192,6 +192,14 @@ adds), and marks a pointer that returns to memory already on the path as `CYCLE`
 module as bound at startup, so the session lays out an aggregate the way the running target does. The debugger is
 single-module: calls into referenced modules run nested without a debugger (owner ruling Q-03 pending).
 
+**Evaluation.** `CompilationDebugSession.evaluate(stop, frame, text, &result)` evaluates one side-effect-free expression in a
+logical frame of a stop: names of the frame's variables (a name whose declaration has not run is `NOT_IN_SCOPE`), literals, member
+and index selection (a pointer or object reference is followed), `*` dereference, casts to primitive types, arithmetic,
+comparison, logic and conditionals, with C#-style promotion (`int`, `uint`, `long`, `ulong`, `float`, `double`, `bool`; mixing a
+signed value with `ulong` is a type error). Every node is checked before anything is read: a call, assignment, `++`/`--`, `new`
+or lambda is `SIDE_EFFECT` wherever it sits, any other form is `UNSUPPORTED`, and the evaluator only reads the program's memory.
+Text, node and depth limits bound the work (`LIMIT`); a failure names the offending span of the expression.
+
 **Execution.** `camp_service_execution.camp` is the only file of this module that names a
 resolved target (design note section 5, PC-1; owner ruling of 2026-11-21). After the portable
 WIR exists, `Compilation.createSession` resolves the host through
