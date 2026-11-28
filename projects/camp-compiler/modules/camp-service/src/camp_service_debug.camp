@@ -51,6 +51,18 @@ public enum DebugOrigin
 	IMPLEMENTATION,
 }
 
+/// Says what a debugger can show of a variable at a stop.
+public enum DebugValueState
+{
+	AVAILABLE,
+	/// The variable's declaration has not run yet in the frame, so nothing has initialized it.
+	OUT_OF_SCOPE,
+	/// The storage exists but cannot be read.
+	UNREADABLE,
+	/// The runtime did not record the value.
+	UNAVAILABLE,
+}
+
 /// The longest frame or file name a [DebugFrame] holds.
 public inline uint DEBUG_TEXT_CAPACITY = 256;
 
@@ -139,6 +151,30 @@ public struct DebugEvent
 
 	/// Reports whether the session paused at a stop.
 	public bool getPaused() => this.kind == ExecutionEventKind.PAUSED && this.stopId != 0;
+}
+
+/// Describes one parameter or local of a frame, with its value at the stop.
+public struct DebugVariable
+{
+	uint stopId;
+	DebugValueState state;
+	/// Whether the variable is a parameter.
+	bool parameter;
+	/// How many fields or elements the value has; its children are not expanded in this description.
+	uint childCount;
+	fixed char[64] nameCharacters;
+	uint nameLength;
+	fixed char[DEBUG_TEXT_CAPACITY] typeCharacters;
+	uint typeLength;
+	fixed char[DEBUG_TEXT_CAPACITY] valueCharacters;
+	uint valueLength;
+
+	/// Returns the variable's name.
+	public scoped(this) const char[] getName() => this.nameCharacters[..this.nameLength];
+	/// Returns the variable's Camp type as written.
+	public scoped(this) const char[] getType() => this.typeCharacters[..this.typeLength];
+	/// Returns the value as text; empty unless the variable is available.
+	public scoped(this) const char[] getValue() => this.valueCharacters[..this.valueLength];
 }
 
 struct CompilationDebugBreakpointRecord
@@ -527,6 +563,226 @@ public escaped class CompilationDebugSession
 		}
 		return DebugStatus.OK;
 	}
+	/// Copies the parameters and locals of a logical frame of a stop, with their values.
+	/// @remarks A local whose declaration has not run is out of scope and shows no value. Aggregates show their size and
+	/// number of children; they are not expanded here.
+	/// - stop: The stop the frame belongs to.
+	/// - frame: The index of the logical frame, with zero the innermost.
+	/// - start: The index of the first variable to copy.
+	/// - destination: Receives the variables.
+	/// - written: Returns how many were copied.
+	/// - total: Returns how many variables the frame has.
+	public DebugStatus copyVariables(
+		uint stop,
+		uint frame,
+		uint start,
+		DebugVariable[] destination,
+		out uint written,
+		out uint total)
+	{
+		written = 0;
+		total = 0;
+		fixed DebugFrame[1] selected = default;
+		uint count = 0;
+		uint frames = 0;
+		DebugStatus status = this.copyFrames(stop, true, frame, selected[..], out count, out frames);
+		if (status != DebugStatus.OK)
+			return status;
+		if (count == 0)
+			return DebugStatus.INVALID_ARGUMENT;
+		CampWirExecutionSession* wir = this.session.getWirSession();
+		for (uint index = 0; index < this.map.variableCount; index++)
+		{
+			CampWirVariableRow row = this.map.variables[index];
+			if (row.function != selected[0].function)
+				continue;
+			total++;
+			if (total <= start || written >= destination.length)
+				continue;
+			DebugVariable entry = default;
+			entry.stopId = stop;
+			entry.parameter = row.storage == CampWirVariableStorage.ARGUMENT;
+			for (uint tree = 0; tree < this.map.documentCount; tree++)
+				if (this.compilation.inputs[tree].document == row.location.document)
+				{
+					const char[] source = this.map.sourceOf(tree);
+					uint nameStart = row.location.span.start;
+					uint nameEnd = nameStart + row.location.span.length;
+					if (nameEnd <= source.length)
+						entry.nameLength = coverageAppend(entry.nameCharacters[..], 0,
+							debugVariableName(source[nameStart..nameEnd]));
+				}
+			fixed char[DEBUG_TEXT_CAPACITY] typeText = default;
+			uint typeLength = 0;
+			if (this.compilation.types.copyDisplay(row.type, typeText[..], out typeLength) == OperationStatus.OK)
+				entry.typeLength = coverageAppend(entry.typeCharacters[..], 0, typeText[..typeLength]);
+			if (row.storage == CampWirVariableStorage.LOCAL_OBJECT && selected[0].pc <= row.declarationPc)
+				entry.state = DebugValueState.OUT_OF_SCOPE;
+			else
+			{
+				CampWirDebugValue value = default;
+				wir.readDebugVariable(selected[0].physicalIndex, row.storage, row.index, out value);
+				entry.childCount = value.childCount;
+				if (value.availability == CampWirDebugAvailability.UNREADABLE)
+					entry.state = DebugValueState.UNREADABLE;
+				else if (value.availability == CampWirDebugAvailability.NOT_INITIALIZED
+					|| value.availability == CampWirDebugAvailability.NOT_FOUND
+						&& row.storage == CampWirVariableStorage.LOCAL_OBJECT)
+					entry.state = DebugValueState.OUT_OF_SCOPE;
+				else if (value.availability != CampWirDebugAvailability.AVAILABLE)
+					entry.state = DebugValueState.UNAVAILABLE;
+				else
+					entry.valueLength = debugFormatValue(entry.typeCharacters[..entry.typeLength], value,
+						entry.valueCharacters[..]);
+			}
+			destination[written] = entry;
+			written++;
+		}
+		return DebugStatus.OK;
+	}
+}
+
+// Reports whether a Camp type name is one of the integer or character primitives, whose bytes read as one integer.
+bool debugIsIntegerType(const char[] type)
+{
+	return type.compareTo("sbyte") == 0 || type.compareTo("byte") == 0 || type.compareTo("short") == 0
+		|| type.compareTo("ushort") == 0 || type.compareTo("int") == 0 || type.compareTo("uint") == 0
+		|| type.compareTo("long") == 0 || type.compareTo("ulong") == 0 || type.compareTo("char") == 0;
+}
+
+// Writes a value as text according to the Camp type that names it: booleans, signed and unsigned integers, floating point
+// and pointers show their value; anything else shows its size.
+uint debugFormatValue(const char[] type, CampWirDebugValue value, char[] text)
+{
+	uint length = 0;
+	if (value.hasBits && !value.hasScalar)
+	{
+		// A local that lives in memory: decode its bytes by the Camp type.
+		if (type.compareTo("float") == 0 && value.byteSize == 4)
+		{
+			uint pattern = (uint)value.bits;
+			value.floatingValue = (double)*(const float*)&pattern;
+			value.kind = CampWirDebugValueKind.FLOAT;
+		}
+		else if (type.compareTo("double") == 0 && value.byteSize == 8)
+		{
+			ulong pattern = value.bits;
+			value.floatingValue = *(const double*)&pattern;
+			value.kind = CampWirDebugValueKind.FLOAT;
+		}
+		else if (value.byteSize <= 8 && (type.compareTo("bool") == 0 || debugIsIntegerType(type)))
+		{
+			value.kind = CampWirDebugValueKind.INTEGER;
+			value.unsignedValue = value.bits;
+			ulong sign = (ulong)1 << (value.byteSize * 8 - 1);
+			bool negative = type.length != 0 && type[0] != 'u' && type.compareTo("byte") != 0
+				&& type.compareTo("bool") != 0 && (value.bits & sign) != 0;
+			value.signedValue = negative && value.byteSize < 8
+				? (long)(value.bits | ~((sign << 1) - 1))
+				: (long)value.bits;
+		}
+		else
+		{
+			value.kind = CampWirDebugValueKind.BYTES;
+			value.hasBits = false;
+		}
+		value.hasScalar = value.kind != CampWirDebugValueKind.BYTES;
+	}
+	if (value.kind == CampWirDebugValueKind.INTEGER && value.hasScalar)
+	{
+		if (type.compareTo("bool") == 0)
+			return coverageAppend(text, 0, value.unsignedValue != 0 ? "true" : "false");
+		bool isUnsigned = type.length != 0 && (type[0] == 'u' || type.compareTo("byte") == 0);
+		if (isUnsigned)
+			return debugAppendNumber(text, 0, value.unsignedValue);
+		if (value.signedValue < 0)
+		{
+			length = coverageAppend(text, 0, "-");
+			return debugAppendNumber(text, length, (ulong)(-(value.signedValue + 1)) + 1);
+		}
+		return debugAppendNumber(text, 0, (ulong)value.signedValue);
+	}
+	if (value.kind == CampWirDebugValueKind.FLOAT && value.hasScalar)
+	{
+		double number = value.floatingValue;
+		if (number < 0)
+		{
+			length = coverageAppend(text, 0, "-");
+			number = -number;
+		}
+		ulong whole = (ulong)number;
+		length = debugAppendNumber(text, length, whole);
+		length = coverageAppend(text, length, ".");
+		double fraction = number - (double)whole;
+		for (uint digit = 0; digit < 6; digit++)
+		{
+			fraction = fraction * 10;
+			uint next = (uint)fraction;
+			length = debugAppendNumber(text, length, next);
+			fraction = fraction - (double)next;
+		}
+		return length;
+	}
+	if (value.kind == CampWirDebugValueKind.POINTER && value.hasScalar)
+	{
+		length = coverageAppend(text, 0, "0x");
+		bool started = false;
+		for (uint nibble = 16; nibble > 0; nibble--)
+		{
+			uint digit = (uint)((value.unsignedValue >> ((nibble - 1) * 4)) & 15);
+			if (digit == 0 && !started && nibble != 1)
+				continue;
+			started = true;
+			if (length < text.length)
+				text[length++] = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
+		}
+		return length;
+	}
+	length = coverageAppend(text, 0, "{");
+	length = debugAppendNumber(text, length, value.byteSize);
+	return coverageAppend(text, length, " bytes}");
+}
+
+uint debugAppendNumber(char[] text, uint length, ulong number)
+{
+	fixed char[24] digits = default;
+	uint count = 0;
+	if (number == 0)
+		digits[count++] = '0';
+	while (number != 0)
+	{
+		digits[count++] = (char)('0' + (uint)(number % 10));
+		number = number / 10;
+	}
+	while (count != 0 && length < text.length)
+		text[length++] = digits[--count];
+	return length;
+}
+
+// Finds the name in the text of a variable's declaration: the last identifier before any `=` or `[`.
+const char[] debugVariableName(const char[] declaration)
+{
+	nuint end = declaration.length;
+	for (nuint index = 0; index < declaration.length; index++)
+		if (declaration[index] == '=' || declaration[index] == '[' || declaration[index] == ';')
+		{
+			end = index;
+			break;
+		}
+	while (end != 0 && (declaration[end - 1] == ' ' || declaration[end - 1] == '\t' || declaration[end - 1] == '\n'
+		|| declaration[end - 1] == '\r'))
+		end--;
+	nuint start = end;
+	while (start != 0)
+	{
+		char value = declaration[start - 1];
+		bool word = (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || (value >= '0' && value <= '9')
+			|| value == '_';
+		if (!word)
+			break;
+		start--;
+	}
+	return declaration[start..end];
 }
 
 // Reports whether a path a client gave names the document: the same path, or one that ends with the other after a `/`.
