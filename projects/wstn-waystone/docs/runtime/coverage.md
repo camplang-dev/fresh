@@ -19,6 +19,12 @@ Each counter holds two values:
   resume after a pause or yield, and the first instruction of a frame do not
   count as jumps.
 
+A copied counter also carries two flags the stored counters never hold: `branch` marks a compare-and-branch
+instruction (`BR_ZERO` to `BR_LE_U`; a `SWITCH` has several outcomes and is not one), and `inactive` marks an
+instruction that the selected target and configuration facts left out, because its function or its block is inactive.
+An inactive instruction never runs and belongs in no coverage denominator; the image still holds it, since a `.wir`
+is portable.
+
 Both values stop at the largest 32-bit value instead of wrapping, so merging
 the counters of several runs gives the same result in any order.
 
