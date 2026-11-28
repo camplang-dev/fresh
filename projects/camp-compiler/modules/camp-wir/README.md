@@ -116,6 +116,9 @@ Camp type and the identity the runtime knows it by). `CampWirExecutionSession` p
 facilities (`addBreakpoint`, `debugStart`, `debugContinue`, `debugStep`, `copyDebugFrames`) and reads values of the current
 stop (`readDebugVariable`, `readDebugBytes`, `readDebugFieldExtent`, `readDebugMemory`). Local object identities count across the whole module, while a
 running frame numbers its own locals from zero: the variable rows hold the position inside the function.
+`CampWirExecutionSession.replaceCode(candidate, target, issues)` loads the candidate beside the running module and asks
+Waystone for a compatible replacement (the result is `OK`, `NO_CHANGE`, `RESTART_REQUIRED` with the reasons, or a refusal);
+`CampWirDebugFrame.generation` and `CampWirDebugEvent.generation` name the module generation each paused frame runs.
 
 ## Module graph
 

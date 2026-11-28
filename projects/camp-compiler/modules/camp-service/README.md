@@ -200,6 +200,18 @@ signed value with `ulong` is a type error). Every node is checked before anythin
 or lambda is `SIDE_EFFECT` wherever it sits, any other form is `UNSUPPORTED`, and the evaluator only reads the program's memory.
 Text, node and depth limits bound the work (`LIMIT`); a failure names the offending span of the expression.
 
+**Edit and continue.** `CompilationDebugSession.replaceCode(candidate)` takes the compilation of an edited program (compiled with
+debugging, the same project) and replaces the code the session runs without recreating the runtime. The session builds the
+candidate's source map, asks Waystone to replace the module (`camp_service_execution.camp` resolves the target), and on success
+keeps both generations: a call that starts afterwards runs the new bodies, while a frame paused before the replacement keeps its
+old code and its old lines and variables (`DebugFrame.generation` says which). `DebugReplacement.replacedFunctions` counts the
+bodies that changed, so an edit that touches one function replaces one function. The breakpoints are bound again against the
+new code and counted as verified, moved or lost. Anything a running program cannot take (a signature, type or field layout,
+global, read-only data, import, export or set of functions, which includes edits that add a lambda, a capture or an expansion,
+or change what the configuration makes available) answers `RESTART_REQUIRED` with the reasons in `DebugReplacement.issues`
+before anything changes: the old generation, the stop and the breakpoints stay as they were. The session keeps at most
+`DEBUG_GENERATION_LIMIT` generations and refuses a program that references other modules.
+
 **Execution.** `camp_service_execution.camp` is the only file of this module that names a
 resolved target (design note section 5, PC-1; owner ruling of 2026-11-21). After the portable
 WIR exists, `Compilation.createSession` resolves the host through

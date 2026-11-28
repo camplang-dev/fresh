@@ -6,7 +6,10 @@ commands. Add breakpoints, call `startDebug()`, then use `continueDebug()`,
 
 Each command returns `WirRuntimeDebugResult`. When `getPaused()` is true, the
 result describes the exact function, instruction, source file, line, column,
-and frame depth before that instruction executes. `stopReason` distinguishes
+and frame depth before that instruction executes. `generation` names the module
+generation of the code the stopped frame runs: a compatible replacement made
+while the execution is paused does not move a frame that already entered its
+function. `stopReason` distinguishes
 breakpoints, explicit pause requests, each step operation, normal return,
 resource-control stops, cancellation, and traps.
 

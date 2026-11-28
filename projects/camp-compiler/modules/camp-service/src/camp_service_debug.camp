@@ -79,6 +79,10 @@ public inline uint DEBUG_TEXT_CAPACITY = 256;
 
 /// The most breakpoints a debug session holds, each of which may stop in several instantiations of its line.
 public inline uint DEBUG_BREAKPOINT_LIMIT = 32;
+/// The most code generations one debug session keeps a source map for: the first and seven replacements.
+public inline uint DEBUG_GENERATION_LIMIT = 8;
+/// The most reasons one replacement reports.
+public inline uint DEBUG_REPLACEMENT_ISSUE_LIMIT = 8;
 
 /// Describes one breakpoint of a debug session.
 public struct DebugBreakpoint
@@ -131,6 +135,8 @@ public struct DebugFrame
 	/// The emitted WIR function the frame runs, and the instruction it runs next.
 	uint function;
 	uint pc;
+	/// The module generation of the code the frame runs: a frame paused before a replacement keeps its old code.
+	uint generation;
 	DebugOrigin origin;
 	/// Whether the frame belongs to code that is not Camp the user wrote or a declaration expanded from it.
 	bool hidden;
@@ -188,6 +194,82 @@ public struct DebugVariable
 	public scoped(this) const char[] getValue() => this.valueCharacters[..this.valueLength];
 }
 
+/// Says how a request to replace a debug session's code ended.
+public enum DebugReplacementStatus
+{
+	/// Later calls run the candidate's code.
+	OK,
+	/// The candidate's code is the session's code already.
+	NO_CHANGE,
+	/// The candidate changes something a running program cannot take: the session is unchanged and must restart.
+	RESTART_REQUIRED,
+	/// A command is running: try again once it stops.
+	BUSY,
+	/// The candidate has no program that can be loaded beside the session's.
+	INVALID_CANDIDATE,
+	/// The session cannot keep another generation.
+	LIMIT,
+	/// The session cannot take a replacement.
+	FAILED,
+}
+
+/// Says what a restart-requiring edit changed.
+public enum DebugReplacementIssueKind
+{
+	TARGET,
+	MATERIALIZATION_FACTS,
+	TYPE_LAYOUT,
+	FIELD_LAYOUT,
+	GLOBAL_TYPE,
+	GLOBAL_INITIALIZER,
+	RODATA,
+	IMPORT,
+	EXPORT,
+	FUNCTION_SET,
+	FUNCTION_SIGNATURE,
+	FUNCTION_NOT_FOUND,
+	OTHER,
+}
+
+/// Describes one reason a candidate needs a restart.
+public struct DebugReplacementIssue
+{
+	DebugReplacementIssueKind kind;
+	/// The emitted function the issue concerns, or zero.
+	uint function;
+	/// The type, field, global or import the issue concerns, or zero.
+	uint entity;
+}
+
+/// Reports the outcome of a code replacement.
+public struct DebugReplacement
+{
+	DebugReplacementStatus status;
+	/// The module generation before the request and after it.
+	uint previousGeneration;
+	uint generation;
+	/// The number of function bodies the replacement changed: only the closure of the edit.
+	uint replacedFunctions;
+	/// The number of reasons found, and how many of them [issues] holds.
+	uint issueCount;
+	uint issuesWritten;
+	fixed DebugReplacementIssue[DEBUG_REPLACEMENT_ISSUE_LIMIT] issues;
+	/// How many breakpoints stayed bound, moved to another line, or could no longer bind in the new code.
+	uint verifiedBreakpoints;
+	uint movedBreakpoints;
+	uint lostBreakpoints;
+
+	/// Reports whether the candidate's code is in effect.
+	public bool getSucceeded() => this.status == DebugReplacementStatus.OK || this.status == DebugReplacementStatus.NO_CHANGE;
+}
+
+struct CompilationDebugGenerationRecord
+{
+	uint generation;
+	Compilation* compilation;
+	escaped CompilationDebugMap* map;
+}
+
 struct CompilationDebugBreakpointRecord
 {
 	bool used;
@@ -202,7 +284,12 @@ public escaped class CompilationDebugSession
 	Allocator* ownerAllocator;
 	Compilation* compilation;
 	escaped ExecutionSession* session;
+	// The source map and compilation of the generation the next read uses; see [selectGeneration].
 	escaped CompilationDebugMap* map;
+	// The generations the session keeps, the first one first; the last is the one later calls run.
+	fixed CompilationDebugGenerationRecord[DEBUG_GENERATION_LIMIT] generations;
+	uint generationCount;
+	bool initialGenerationKnown;
 	fixed CompilationDebugBreakpointRecord[DEBUG_BREAKPOINT_LIMIT] breakpoints;
 	uint nextBreakpointId;
 	uint stopId;
@@ -218,6 +305,8 @@ public escaped class CompilationDebugSession
 		this.compilation = compilation;
 		this.session = session;
 		this.map = map;
+		this.generations[0] = { 0, compilation, map };
+		this.generationCount = 1;
 		this.nextBreakpointId = 1;
 	}
 
@@ -226,8 +315,31 @@ public escaped class CompilationDebugSession
 		within (this.ownerAllocator)
 		{
 			delete this.session;
-			delete this.map;
+			for (uint index = 0; index < this.generationCount; index++)
+				delete this.generations[index].map;
 		}
+	}
+
+	// Points the source map and compilation at the generation of the code a frame runs. A generation the session has
+	// no record of keeps the current one.
+	void selectGeneration(uint generation)
+	{
+		for (uint index = 0; index < this.generationCount; index++)
+			if (this.generations[index].generation == generation && (index != 0 || this.initialGenerationKnown))
+			{
+				this.map = this.generations[index].map;
+				this.compilation = this.generations[index].compilation;
+				return;
+			}
+		if (this.generationCount == 1)
+			this.selectLatestGeneration();
+	}
+
+	// Points the source map and compilation at the code later calls run.
+	void selectLatestGeneration()
+	{
+		this.map = this.generations[this.generationCount - 1].map;
+		this.compilation = this.generations[this.generationCount - 1].compilation;
 	}
 
 	/// Returns the identity of the current stop, or zero while the session is not paused.
@@ -336,6 +448,100 @@ public escaped class CompilationDebugSession
 		return false;
 	}
 
+	/// Replaces the program's code with a compatible edit of it, without restarting the program.
+	/// @remarks [candidate] is the compilation of the edited sources, compiled with `CompilationOptions.debug` on the same
+	/// project and target. A call that starts after the replacement runs the new bodies; a frame paused in the old code keeps
+	/// it and keeps its old source map, so its lines and variables stay those of the code it runs. The candidate must keep
+	/// every signature, layout, import, export and global, and the set of emitted functions, which also rules out edits that
+	/// add or remove a lambda capture, an expansion or a generated helper: the result is then `RESTART_REQUIRED` with the
+	/// reasons, and the session keeps its code and its stop. Breakpoints are bound again against the new code. The candidate
+	/// must outlive the session. Allowed while the program has not started or is paused.
+	/// - candidate: The edited program's compilation.
+	/// - cancellation: Stops candidate preparation before the code changes.
+	public DebugReplacement replaceCode(Compilation* candidate, CancellationToken* cancellation = null)
+	{
+		DebugReplacement outcome = default;
+		outcome.status = DebugReplacementStatus.FAILED;
+		if (candidate == null || !candidate.initialized || candidate.artifact == null || candidate.programImageCount != 0
+			|| candidate.nativeImportCount != 0)
+			return outcome;
+		if (cancellation != null && cancellation.getCancelled())
+			return outcome;
+		if (this.generationCount >= DEBUG_GENERATION_LIMIT)
+		{
+			outcome.status = DebugReplacementStatus.LIMIT;
+			return outcome;
+		}
+		// The candidate's map is built first: a replacement that cannot be mapped must not change the code.
+		CompilationDebugMap* map = within (this.ownerAllocator) new CompilationDebugMap();
+		if (map == null || !map.build(candidate))
+		{
+			within (this.ownerAllocator) delete map;
+			outcome.status = DebugReplacementStatus.INVALID_CANDIDATE;
+			return outcome;
+		}
+		fixed CampWirReplacementIssue[DEBUG_REPLACEMENT_ISSUE_LIMIT] issues = default;
+		CampWirReplacementResult replaced = within (this.ownerAllocator)
+			compilationReplaceSessionCode(this.session.getWirSession(), candidate, issues[..]);
+		outcome.previousGeneration = replaced.previousGeneration;
+		outcome.generation = replaced.generation;
+		outcome.replacedFunctions = replaced.replacedFunctions;
+		outcome.issueCount = replaced.issueCount;
+		outcome.issuesWritten = replaced.issuesWritten;
+		for (uint index = 0; index < replaced.issuesWritten && index < DEBUG_REPLACEMENT_ISSUE_LIMIT; index++)
+			outcome.issues[index] = { (DebugReplacementIssueKind)(uint)issues[index].kind, issues[index].function,
+				issues[index].entity };
+		CampWirReplacementStatus status = replaced.status;
+		if (status == CampWirReplacementStatus.OK)
+			outcome.status = DebugReplacementStatus.OK;
+		else if (status == CampWirReplacementStatus.NO_CHANGE)
+			outcome.status = DebugReplacementStatus.NO_CHANGE;
+		else if (status == CampWirReplacementStatus.RESTART_REQUIRED)
+			outcome.status = DebugReplacementStatus.RESTART_REQUIRED;
+		else if (status == CampWirReplacementStatus.BUSY)
+			outcome.status = DebugReplacementStatus.BUSY;
+		else if (status == CampWirReplacementStatus.INVALID_CANDIDATE)
+			outcome.status = DebugReplacementStatus.INVALID_CANDIDATE;
+		else if (status == CampWirReplacementStatus.LIMIT)
+			outcome.status = DebugReplacementStatus.LIMIT;
+		if (status != CampWirReplacementStatus.OK)
+		{
+			within (this.ownerAllocator) delete map;
+			return outcome;
+		}
+		if (!this.initialGenerationKnown)
+		{
+			this.generations[0].generation = replaced.previousGeneration;
+			this.initialGenerationKnown = true;
+		}
+		this.generations[this.generationCount] = { replaced.generation, candidate, (escaped)map };
+		this.generationCount++;
+		this.selectLatestGeneration();
+		this.rebindBreakpoints(&outcome);
+		return outcome;
+	}
+
+	// Binds every breakpoint again against the code later calls run, and counts how each one fared.
+	void rebindBreakpoints(DebugReplacement* outcome)
+	{
+		CampWirExecutionSession* wir = this.session.getWirSession();
+		for (uint index = 0; index < DEBUG_BREAKPOINT_LIMIT; index++)
+		{
+			if (!this.breakpoints[index].used)
+				continue;
+			DebugBreakpoint* breakpoint = &this.breakpoints[index].value;
+			for (uint location = 0; location < breakpoint.locationCount; location++)
+				wir.removeBreakpoint(breakpoint.wirIds[location]);
+			this.bindBreakpoint(breakpoint);
+			if (breakpoint.state == DebugBreakpointState.VERIFIED)
+				outcome.verifiedBreakpoints++;
+			else if (breakpoint.state == DebugBreakpointState.MOVED)
+				outcome.movedBreakpoints++;
+			else
+				outcome.lostBreakpoints++;
+		}
+	}
+
 	/// Starts the program and runs to the first stop.
 	/// - arguments: The scalar arguments of the entry; a test build passes the test's ordinal.
 	/// - stopAtEntry: Whether the session pauses before the entry's first instruction.
@@ -388,6 +594,7 @@ public escaped class CompilationDebugSession
 		uint startTree = uint.MAX;
 		uint startLine = 0;
 		uint startRow = 0;
+		this.selectGeneration(top.generation);
 		if (this.map.locate(startFunction, startPc, out startRow))
 		{
 			startTree = this.map.rows[startRow].tree;
@@ -403,6 +610,7 @@ public escaped class CompilationDebugSession
 				|| event.reason == CampWirStopReason.BREAKPOINT || event.reason == CampWirStopReason.PAUSE_REQUEST)
 				return this.report(event);
 			uint row = 0;
+			this.selectGeneration(event.generation);
 			bool located = this.map.locate(event.function, event.pc, out row);
 			bool visible = located && this.map.rows[row].tree != uint.MAX
 				&& CompilationDebugMap.isVisible(this.map.rows[row].origin);
@@ -531,6 +739,7 @@ public escaped class CompilationDebugSession
 			{
 				CampWirDebugFrame frame = page[index];
 				uint row = 0;
+				this.selectGeneration(frame.generation);
 				bool located = this.map.locate(frame.function, frame.pc, out row);
 				bool hidden = !located || this.map.rows[row].tree == uint.MAX
 					|| !CompilationDebugMap.isVisible(this.map.rows[row].origin);
@@ -545,6 +754,7 @@ public escaped class CompilationDebugSession
 						entry.physicalIndex = physical + index;
 						entry.function = frame.function;
 						entry.pc = frame.pc;
+						entry.generation = frame.generation;
 						entry.hidden = hidden;
 						entry.origin = DebugOrigin.IMPLEMENTATION;
 						if (located)
@@ -572,8 +782,10 @@ public escaped class CompilationDebugSession
 			}
 			physical += copied;
 		}
+		this.selectLatestGeneration();
 		return DebugStatus.OK;
 	}
+
 	/// Copies the parameters and locals of a logical frame of a stop, with their values.
 	/// @remarks A local whose declaration has not run is out of scope and shows no value. Aggregates show their size and
 	/// number of children; they are not expanded here.
@@ -601,6 +813,7 @@ public escaped class CompilationDebugSession
 			return status;
 		if (count == 0)
 			return DebugStatus.INVALID_ARGUMENT;
+		this.selectGeneration(selected[0].generation);
 		CampWirExecutionSession* wir = this.session.getWirSession();
 		for (uint index = 0; index < this.map.variableCount; index++)
 		{
@@ -722,6 +935,7 @@ public escaped class CompilationDebugSession
 			return status;
 		if (count == 0)
 			return DebugStatus.INVALID_ARGUMENT;
+		this.selectGeneration(selected[0].generation);
 		CampWirVariableRow row = default;
 		uint ordinal = 0;
 		bool found = false;
@@ -796,6 +1010,7 @@ public escaped class CompilationDebugSession
 			return status;
 		if (count == 0)
 			return DebugStatus.INVALID_ARGUMENT;
+		this.selectGeneration(selected[0].generation);
 		if (expression.length == 0)
 		{
 			result.status = DebugEvaluationStatus.SYNTAX_ERROR;
