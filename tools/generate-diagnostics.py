@@ -306,8 +306,9 @@ def service_file(shared, diagnostics, members):
     out.append('}\n\n')
     out.append('/// The ordinal of the last `CompilerDiagnosticCode`, for the completeness check of the catalog.\n'
                'internal inline uint LAST_COMPILER_DIAGNOSTIC_CODE = %d;\n\n' % (len(diagnostics) - 1))
-    out.append('/// The ordinal of the last `CompilerDiagnosticMessage`, for the completeness check of the catalog.\n'
-               'internal inline uint LAST_COMPILER_DIAGNOSTIC_MESSAGE = %d;\n\n' % max(o for o, _ in named))
+    # Numbers from 1000 up are the explicit, sparse ranges of parallel bug-fix work, so the dense run ends below them.
+    out.append('/// The ordinal of the last dense `CompilerDiagnosticMessage` (those below 1000), for the completeness check of the catalog.\n'
+               'internal inline uint LAST_COMPILER_DIAGNOSTIC_MESSAGE = %d;\n\n' % max(o for o, _ in named if o < 1000))
     out.append('/// Returns the catalog entry of `code`, or an entry with an empty name for a code the catalog\n'
                '/// does not know.\n')
     out.append('internal CompilerDiagnosticEntry compilerDiagnosticEntry(CompilerDiagnosticCode code)\n{\n'
