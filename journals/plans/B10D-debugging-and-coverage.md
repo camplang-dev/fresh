@@ -184,13 +184,18 @@ Tests:
 
 Completion criteria:
 
-- [ ] The debug lens starts the DAP adapter with the same exact test filter
+- [x] The debug lens starts the DAP adapter with the same exact test filter
   as the run lens.
-- [ ] The cover lens runs `campc cover` for that test, and the editor shows
+- [x] The cover lens runs `campc cover` for that test, and the editor shows
   the resulting coverage.
-- [ ] With B9's parity list, the language server now covers every feature the
+- [x] With B9's parity list, the language server now covers every feature the
   bootstrap's server lists.
-- [ ] A commit with trailer `Beta-Stage: B10D.5` is reachable from `HEAD`.
+- [x] A commit with trailer `Beta-Stage: B10D.5` is reachable from `HEAD`.
+
+Outcome: delivered on macOS in the stage commit (Beta-Stage: B10D.5), after the lens part committed earlier. The editor client
+edits Q-07 approved are in `dev` (`1e14e3eb`, not pushed): `vscode-camp` runs cover and the debug adapter with any compiler
+flavor. camp-lsp's parity list is covered. Fading inactive code needs no further client change yet: `camp/inactiveLines` is a
+custom request the client does not call, and unverified breakpoints need none.
 
 ## B10D.7 — Debugging across `.wir` modules
 
@@ -234,6 +239,8 @@ Completion criteria:
 - [ ] A commit with trailer `Beta-Stage: B10D.7` is reachable from `HEAD`.
 
 ## B10D.6 — Gate
+
+Depends on B10D.7.
 
 Work:
 
