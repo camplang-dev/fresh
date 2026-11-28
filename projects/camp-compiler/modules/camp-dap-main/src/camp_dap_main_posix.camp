@@ -12,14 +12,47 @@ extern int dapSysDup(int fd);
 extern int dapSysDup2(int from, int to);
 @symbol("open")
 extern int dapSysOpen(const char* path, int flags);
+@symbol("mkstemp")
+extern int dapSysMakeTemp(char* pattern);
+@symbol("unlink")
+extern int dapSysUnlink(const char* path);
+@symbol("lseek")
+extern long dapSysSeek(int fd, long offset, int whence);
+@symbol("pread")
+extern nint dapSysPread(int fd, void* buffer, nuint count, long offset);
+@symbol("ftruncate")
+extern int dapSysTruncate(int fd, long length);
 
 // The descriptors the protocol travels on, once [dapPosixDetachProgramStreams] has moved them away from 0 and 1.
 int dapPosixProtocolInput = 0;
 int dapPosixProtocolOutput = 1;
+// The files the program's standard output and standard error were pointed at, which [dapPosixTakeOutput] reads back.
+int dapPosixCapturedOutput = -1;
+int dapPosixCapturedError = -1;
 
-/// Moves the protocol to private copies of the standard descriptors and points descriptors 0 and 1 elsewhere: the program
+/// The most bytes of program output one command's worth sends; the rest is dropped with a note.
+inline nuint DAP_POSIX_OUTPUT_LIMIT = 262144;
+
+// Creates an unnamed temporary file and returns its descriptor, or -1.
+int dapPosixCreateCapture()
+{
+	fixed char[32] pattern = default;
+	const char[] text = "/tmp/camp-dap-XXXXXX";
+	for (nuint index = 0; index < text.length; index++)
+		pattern[index] = text[index];
+	char* name = &pattern[0];
+	int descriptor = dapSysMakeTemp(name);
+	if (descriptor < 0)
+		return -1;
+	// The file lives as long as the descriptor does.
+	dapSysUnlink(name);
+	return descriptor;
+}
+
+/// Moves the protocol to private copies of the standard descriptors and points descriptors 0, 1 and 2 elsewhere: the program
 /// the adapter debugs runs in this process, so its own reads and writes of standard input and output must not meet the
-/// protocol. It reads end-of-file from standard input and writes to standard error.
+/// protocol. It reads end-of-file from standard input, and its standard output and standard error go to temporary files
+/// that [dapPosixTakeOutput] reads back, so the adapter can send them to the client.
 /// @returns false when a descriptor could not be moved; the adapter then ends rather than risk a corrupt protocol.
 internal bool dapPosixDetachProgramStreams()
 {
@@ -28,8 +61,13 @@ internal bool dapPosixDetachProgramStreams()
 	if (input < 0 || output < 0)
 		return false;
 	int empty = dapSysOpen("/dev/null", 0);
-	if (empty < 0 || dapSysDup2(empty, 0) < 0 || dapSysDup2(2, 1) < 0)
+	int captureOutput = dapPosixCreateCapture();
+	int captureError = dapPosixCreateCapture();
+	if (empty < 0 || captureOutput < 0 || captureError < 0 || dapSysDup2(empty, 0) < 0
+		|| dapSysDup2(captureOutput, 1) < 0 || dapSysDup2(captureError, 2) < 0)
 		return false;
+	dapPosixCapturedOutput = captureOutput;
+	dapPosixCapturedError = captureError;
 	dapPosixProtocolInput = input;
 	dapPosixProtocolOutput = output;
 	return true;
@@ -53,4 +91,46 @@ internal bool dapPosixWriteOutput(const char[] bytes)
 		done += (nuint)written;
 	}
 	return true;
+}
+
+/// Appends what the program wrote to its standard output or standard error since the last call to [destination], and forgets it.
+/// @remarks The program is not running while the adapter reads, so the file's position is the program's own: reading by offset
+/// and then emptying the file and rewinding it leaves the program writing from the start.
+internal bool dapPosixTakeOutput(bool error, List<char>* destination)
+{
+	int descriptor = error ? dapPosixCapturedError : dapPosixCapturedOutput;
+	if (descriptor < 0)
+		return false;
+	long size = dapSysSeek(descriptor, 0, 2);
+	if (size <= 0)
+	{
+		dapSysSeek(descriptor, 0, 0);
+		return false;
+	}
+	nuint wanted = (nuint)size > DAP_POSIX_OUTPUT_LIMIT ? DAP_POSIX_OUTPUT_LIMIT : (nuint)size;
+	fixed char[4096] chunk = default;
+	nuint done = 0;
+	nuint first = destination.getLength();
+	while (done < wanted)
+	{
+		nuint step = wanted - done > chunk.length ? chunk.length : wanted - done;
+		nint count = dapSysPread(descriptor, &chunk[0], step, (long)done);
+		if (count <= 0)
+			break;
+		for (nint index = 0; index < count; index++)
+			destination.add(chunk[(nuint)index]);
+		done += (nuint)count;
+	}
+	if ((nuint)size > wanted)
+	{
+		// Keep whole characters: drop a split one at the end, then say that the rest is gone.
+		while (destination.getLength() > first && ((byte)destination.getItem(destination.getLength() - 1) & 0xC0) == 0x80)
+			destination.remove(destination.getLength() - 1);
+		if (destination.getLength() > first && ((byte)destination.getItem(destination.getLength() - 1) & 0x80) != 0)
+			destination.remove(destination.getLength() - 1);
+		destination.addRange("\n[camp-dap: further program output was dropped]\n");
+	}
+	dapSysTruncate(descriptor, 0);
+	dapSysSeek(descriptor, 0, 0);
+	return destination.getLength() > first;
 }

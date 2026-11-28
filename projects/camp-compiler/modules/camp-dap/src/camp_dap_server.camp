@@ -11,6 +11,9 @@ internal inline uint DAP_REFERENCE_LIMIT = 2048;
 /// The most items one `variables` or `stackTrace` reply lists when the client names no count.
 internal inline uint DAP_PAGE_LIMIT = 100;
 
+/// The most inactive lines one `camp/inactiveLines` answer lists.
+internal inline uint DAP_INACTIVE_LINE_LIMIT = 1024;
+
 /// Where the adapter is in its life.
 public enum DapState
 {
@@ -95,6 +98,14 @@ public escaped class DapServer
 	uint referenceCount;
 	fixed DapBreakpointEntry[DEBUG_BREAKPOINT_LIMIT] breakpoints;
 	uint nextBreakpointId;
+	/// Where the program's standard output and error are read back from, or null.
+	escaped DapProgramOutput* programOutput;
+	/// Whether a trap stops the program for inspection; the client's exception filters set it.
+	bool stopOnTrap;
+	/// Whether the current stop is the trap of the program.
+	bool trapStop;
+	/// Whether the client was shown a trap stop, so the end of the program does not repeat the trap's text.
+	bool trapShown;
 
 	/// Creates a server that has not been initialized.
 	public DapServer(within this.allocator)
@@ -110,6 +121,15 @@ public escaped class DapServer
 		this.linesStartAt1 = true;
 		this.columnsStartAt1 = true;
 		this.nextBreakpointId = 1;
+		this.stopOnTrap = true;
+	}
+
+	/// Gives the adapter the place the program's standard output and error can be read back from.
+	/// @remarks The source must outlive the server. Each command that ends sends the new text as `stdout` and `stderr` output
+	/// events before it reports the stop or the end.
+	public void setProgramOutput(escaped DapProgramOutput* source)
+	{
+		this.programOutput = source;
 	}
 
 	public ~DapServer()
@@ -246,8 +266,12 @@ public escaped class DapServer
 			this.respondError(request, "pause is not supported: the adapter runs a command to the next stop before it reads another request");
 		else if (command.compareTo("restart") == 0)
 			this.handleRestart(request);
+		else if (command.compareTo("exceptionInfo") == 0)
+			this.handleExceptionInfo(request);
 		else if (command.compareTo("camp/reload") == 0)
 			this.handleReload(request);
+		else if (command.compareTo("camp/inactiveLines") == 0)
+			this.handleInactiveLines(request);
 		else if (command.compareTo("terminate") == 0)
 			this.handleTerminate(request);
 		else if (command.compareTo("disconnect") == 0)
@@ -290,6 +314,21 @@ public escaped class DapServer
 		writer.write(true);
 		writer.writeName("supportsTerminateRequest");
 		writer.write(true);
+		writer.writeName("supportsExceptionInfoRequest");
+		writer.write(true);
+		writer.writeName("exceptionBreakpointFilters");
+		writer.writeArrayStart();
+		writer.writeObjectStart();
+		writer.writeName("filter");
+		writer.write("traps");
+		writer.writeName("label");
+		writer.write("Traps");
+		writer.writeName("description");
+		writer.write("Stop where the program traps, with its frames and values readable.");
+		writer.writeName("default");
+		writer.write(true);
+		writer.writeObjectEnd();
+		writer.writeArrayEnd();
 		writer.writeObjectEnd();
 		this.finishMessage(&writer);
 	}
@@ -431,19 +470,76 @@ public escaped class DapServer
 			passed = arguments[..1];
 		}
 		this.paused = false;
+		this.trapStop = false;
+		this.trapShown = false;
 		this.reportRun(this.debug.start(passed, this.stopOnEntry));
 	}
 
+	// Applies the client's exception filters: the only one is "traps", and with it off a trap ends the program as before.
 	void handleExceptionBreakpoints(DapRequest* request)
 	{
 		JsonView filters = default;
+		bool traps = false;
 		if (request.hasArguments && findDapProperty(request.arguments, "filters", out filters))
 			foreach (JsonView item in filters.elements())
 			{
-				this.respondError(request, "exception breakpoints are not supported: the program stops on traps by ending");
+				List<char>* name = new List<char>() finally delete;
+				if (item.getType() == JsonType.STRING)
+					appendDapUnescaped(name, item.asStringEscaped());
+				if (item.getType() != JsonType.STRING || name.view().compareTo("traps") != 0)
+				{
+					this.respondError(request, "the only exception filter is 'traps'; conditions are not supported");
+					return;
+				}
+				traps = true;
+			}
+		if (request.hasArguments && findDapProperty(request.arguments, "filterOptions", out filters)
+			&& filters.getType() == JsonType.ARRAY)
+			foreach (JsonView item in filters.elements())
+			{
+				this.respondError(request, "filter options and conditions are not supported");
 				return;
 			}
-		this.respondEmpty(request);
+		this.stopOnTrap = traps;
+		JsonWriter writer = default;
+		this.startResponse(&writer, request, true, "");
+		writer.writeName("body");
+		writer.writeObjectStart();
+		writer.writeName("breakpoints");
+		writer.writeArrayStart();
+		writer.writeArrayEnd();
+		writer.writeObjectEnd();
+		this.finishMessage(&writer);
+	}
+
+	// Answers `exceptionInfo` for the trap the program stopped at.
+	void handleExceptionInfo(DapRequest* request)
+	{
+		if (this.debug == null || !this.paused || !this.trapStop)
+		{
+			this.respondError(request, "the program is not stopped at a trap");
+			return;
+		}
+		const char[] reason = this.debug.getTrapText();
+		JsonWriter writer = default;
+		this.startResponse(&writer, request, true, "");
+		writer.writeName("body");
+		writer.writeObjectStart();
+		writer.writeName("exceptionId");
+		writer.write("trap");
+		writer.writeName("description");
+		writer.write(reason);
+		writer.writeName("breakMode");
+		writer.write("always");
+		writer.writeName("details");
+		writer.writeObjectStart();
+		writer.writeName("message");
+		writer.write(reason);
+		writer.writeName("typeName");
+		writer.write("trap");
+		writer.writeObjectEnd();
+		writer.writeObjectEnd();
+		this.finishMessage(&writer);
 	}
 
 	void handleThreads(DapRequest* request)
@@ -463,6 +559,19 @@ public escaped class DapServer
 		writer.writeArrayEnd();
 		writer.writeObjectEnd();
 		this.finishMessage(&writer);
+	}
+
+	// Sends what the program wrote to its standard output and error since the last command as `output` events.
+	void flushProgramOutput()
+	{
+		if (this.programOutput == null)
+			return;
+		List<char>* text = new List<char>() finally delete;
+		if (this.programOutput.take(false, text) && text.getLength() != 0)
+			this.sendOutput("stdout", text.view());
+		text.clear();
+		if (this.programOutput.take(true, text) && text.getLength() != 0)
+			this.sendOutput("stderr", text.view());
 	}
 
 	// Runs the paused program: kind 0 continues, 1 steps over, 2 into, 3 out.
@@ -502,6 +611,14 @@ public escaped class DapServer
 	// Turns the end of a run command into the events the client waits for.
 	void reportRun(DebugEvent event)
 	{
+		this.flushProgramOutput();
+		this.trapStop = false;
+		if (event.getPaused() && event.reason == DebugStopReason.TRAP && !this.stopOnTrap)
+		{
+			// The client asked not to stop at traps: end the program the way a trap used to.
+			this.reportRun(this.debug.resume());
+			return;
+		}
 		if (event.getPaused())
 		{
 			this.paused = true;
@@ -515,7 +632,17 @@ public escaped class DapServer
 			writer.writeName("reason");
 			writer.write(event.reason == DebugStopReason.ENTRY ? "entry"
 				: event.reason == DebugStopReason.BREAKPOINT ? "breakpoint"
+				: event.reason == DebugStopReason.TRAP ? "exception"
 				: event.reason == DebugStopReason.PAUSE ? "pause" : "step");
+			if (event.reason == DebugStopReason.TRAP)
+			{
+				this.trapStop = true;
+				this.trapShown = true;
+				writer.writeName("description");
+				writer.write("the program trapped");
+				writer.writeName("text");
+				writer.write(this.debug.getTrapText());
+			}
 			writer.writeName("threadId");
 			writer.write(DAP_THREAD_ID);
 			writer.writeName("allThreadsStopped");
@@ -546,7 +673,7 @@ public escaped class DapServer
 			writer.writeObjectEnd();
 			this.finishMessage(&writer);
 		}
-		else if (event.kind == ExecutionEventKind.TRAPPED)
+		else if (event.kind == ExecutionEventKind.TRAPPED && !this.trapShown)
 		{
 			List<char>* text = new List<char>() finally delete;
 			text.addRange("the program trapped: ");
@@ -792,7 +919,18 @@ public escaped class DapServer
 		if (placed.state != DebugBreakpointState.VERIFIED)
 		{
 			writer.writeName("message");
-			writer.write(placed.getExplanation());
+			if (placed.state == DebugBreakpointState.INACTIVE)
+			{
+				// The reason names the target, so the user sees which platform leaves the code out.
+				List<char>* reason = new List<char>() finally delete;
+				reason.addRange(placed.getExplanation());
+				reason.addRange(" (");
+				reason.addRange(placed.getTarget());
+				reason.addRange(")");
+				writer.write(reason.view());
+			}
+			else
+				writer.write(placed.getExplanation());
 		}
 		writer.writeObjectEnd();
 	}
@@ -885,6 +1023,48 @@ public escaped class DapServer
 				this.dapWriteBreakpoint(&writer, entry.id, placed, entry.line);
 			}
 		writer.writeArrayEnd();
+		writer.writeObjectEnd();
+		this.finishMessage(&writer);
+	}
+
+
+	// Answers a `camp/inactiveLines` request: the lines of one source file whose code the executing target leaves out,
+	// so the editor can fade them or explain them. It changes no breakpoint and needs no stop.
+	void handleInactiveLines(DapRequest* request)
+	{
+		JsonView source = default;
+		List<char>* path = new List<char>() finally delete;
+		if (this.debug == null)
+		{
+			this.respondError(request, "launch the program before asking which lines are inactive");
+			return;
+		}
+		if (!request.hasArguments || !findDapProperty(request.arguments, "source", out source)
+			|| !readDapString(source, "path", path) || path.getLength() == 0)
+		{
+			this.respondError(request, "camp/inactiveLines needs source.path");
+			return;
+		}
+		const char[] requested = path.view();
+		const char[] logical = this.program.findLogicalPath(requested);
+		if (logical.length != 0)
+			requested = logical;
+		fixed uint[DAP_INACTIVE_LINE_LIMIT] lines = default;
+		uint total = 0;
+		uint written = this.debug.copyInactiveLines(requested, lines[..], out total);
+		JsonWriter writer = default;
+		this.startResponse(&writer, request, true, "");
+		writer.writeName("body");
+		writer.writeObjectStart();
+		writer.writeName("target");
+		writer.write(this.debug.getTargetName());
+		writer.writeName("lines");
+		writer.writeArrayStart();
+		for (uint index = 0; index < written; index++)
+			writer.write(this.dapClientLine(lines[index]));
+		writer.writeArrayEnd();
+		writer.writeName("truncated");
+		writer.write(total > written);
 		writer.writeObjectEnd();
 		this.finishMessage(&writer);
 	}

@@ -16,8 +16,11 @@ The two platform files have distinct function names and `main.camp` picks one wi
 is an annotation, not a fence: both files are always compiled.
 
 The program that is debugged runs in this process and would share the protocol's streams, so `main` first duplicates
-standard input and output to private descriptors (handles on Windows) and points descriptors 0 and 1 at the null device
-and at standard error. The program reads end-of-file and its output lands on the adapter's standard error; if the streams
-cannot be moved the adapter exits with code 1 instead of risking a corrupt protocol. The adapter writes nothing on the
+standard input and output to private descriptors (handles on Windows), points descriptor 0 at the null device and points
+descriptors 1 and 2 at temporary files that disappear with the process. The program reads end-of-file; the adapter reads
+the two files back after every command and sends the text to the client as `output` events (`DapMainProgramOutput`).
+If the streams cannot be moved the adapter exits with code 1 instead of risking a corrupt protocol. Because the program
+runs inside the adapter, its output arrives when the command ends (at a stop or at the end of the run), not while it runs,
+and one command's worth is capped at 256 KB with a note that the rest was dropped. The adapter writes nothing on the
 protocol channel besides the protocol. Run the editor against it by naming the executable as
 the debug adapter and launching with `project` set to a `.campbuild` or `.camp` file.

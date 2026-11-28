@@ -9,6 +9,16 @@ extern _winapi int dapReadFile(void* handle, void* buffer, uint length, out uint
 @symbol("WriteFile")
 extern _winapi int dapWriteFile(void* handle, const void* buffer, uint length, out uint done, void* overlapped);
 
+@symbol("GetTempPathA")
+extern _winapi uint dapGetTempPath(uint length, char* buffer);
+@symbol("GetTempFileNameA")
+extern _winapi uint dapGetTempFileName(const char* directory, const char* prefix, uint unique, char* name);
+@symbol("GetFileSize")
+extern _winapi uint dapGetFileSize(void* handle, void* high);
+@symbol("SetFilePointer")
+extern _winapi uint dapSetFilePointer(void* handle, int distance, void* high, uint method);
+@symbol("SetEndOfFile")
+extern _winapi int dapSetEndOfFile(void* handle);
 @symbol("SetStdHandle")
 extern _winapi int dapSetStdHandle(uint kind, void* handle);
 @symbol("CreateFileA")
@@ -24,9 +34,35 @@ inline uint DAP_STD_OUTPUT = 4294967285;
 // STD_ERROR_HANDLE is -12.
 inline uint DAP_STD_ERROR = 4294967284;
 
+// The files the program's standard output and standard error were pointed at, which [dapWindowsTakeOutput] reads back.
+nuint dapWindowsCapturedOutput = 0;
+nuint dapWindowsCapturedError = 0;
+
+/// The most bytes of program output one command's worth sends; the rest is dropped with a note.
+inline uint DAP_WINDOWS_OUTPUT_LIMIT = 262144;
+
+// Creates a temporary file that disappears when its handle closes, and returns the handle's number or zero. The handle travels
+// as a number because the compiler ties a pointer built from the local name buffer to that buffer.
+nuint dapWindowsCreateCapture()
+{
+	fixed char[300] directory = default;
+	fixed char[300] name = default;
+	char* directoryText = &directory[0];
+	char* nameText = &name[0];
+	if (dapGetTempPath(300, directoryText) == 0 || dapGetTempFileName(directoryText, "cdp", 0, nameText) == 0)
+		return 0;
+	// GENERIC_READ | GENERIC_WRITE, every share mode, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE.
+	void* handle = dapCreateFile(nameText, 3221225472, 7, null, 3, 67108864, null);
+	// An invalid handle is -1.
+	if ((nuint)handle == (nuint)-1)
+		return 0;
+	return (nuint)handle;
+}
+
 /// Keeps the protocol on the process's own standard handles and points the standard ones elsewhere: the program the adapter
 /// debugs runs in this process, so its own reads and writes of standard input and output must not meet the protocol. It
-/// reads end-of-file from standard input and writes to standard error.
+/// reads end-of-file from standard input, and its standard output and standard error go to temporary files that
+/// [dapWindowsTakeOutput] reads back, so the adapter can send them to the client.
 /// @returns false when a handle could not be moved; the adapter then ends rather than risk a corrupt protocol.
 internal bool dapWindowsDetachProgramStreams()
 {
@@ -37,8 +73,15 @@ internal bool dapWindowsDetachProgramStreams()
 	void* empty = dapCreateFile("NUL", 2147483648, 3, null, 3, 0, null);
 	if (input == null || output == null || error == null || empty == null)
 		return false;
-	if (dapSetStdHandle(DAP_STD_INPUT, empty) == 0 || dapSetStdHandle(DAP_STD_OUTPUT, error) == 0)
+	nuint captureOutput = dapWindowsCreateCapture();
+	nuint captureError = dapWindowsCreateCapture();
+	if (captureOutput == 0 || captureError == 0)
 		return false;
+	if (dapSetStdHandle(DAP_STD_INPUT, empty) == 0 || dapSetStdHandle(DAP_STD_OUTPUT, (void*)captureOutput) == 0
+		|| dapSetStdHandle(DAP_STD_ERROR, (void*)captureError) == 0)
+		return false;
+	dapWindowsCapturedOutput = captureOutput;
+	dapWindowsCapturedError = captureError;
 	dapWindowsProtocolInput = (nuint)input;
 	dapWindowsProtocolOutput = (nuint)output;
 	return true;
@@ -68,4 +111,44 @@ internal bool dapWindowsWriteOutput(const char[] bytes)
 		total += done;
 	}
 	return true;
+}
+
+/// Appends what the program wrote to its standard output or standard error since the last call to [destination], and forgets it.
+/// @remarks The program is not running while the adapter reads: the file position is shared with the program's own, so the
+/// adapter rewinds to read, then empties the file and rewinds again, and the program writes from the start.
+internal bool dapWindowsTakeOutput(bool error, List<char>* destination)
+{
+	void* handle = (void*)(error ? dapWindowsCapturedError : dapWindowsCapturedOutput);
+	if (handle == null)
+		return false;
+	uint size = dapGetFileSize(handle, null);
+	if (size == 0 || size == 4294967295)
+		return false;
+	uint wanted = size > DAP_WINDOWS_OUTPUT_LIMIT ? DAP_WINDOWS_OUTPUT_LIMIT : size;
+	dapSetFilePointer(handle, 0, null, 0);
+	fixed char[4096] chunk = default;
+	nuint first = destination.getLength();
+	uint total = 0;
+	while (total < wanted)
+	{
+		uint step = wanted - total > 4096 ? 4096 : wanted - total;
+		uint done = 0;
+		if (dapReadFile(handle, &chunk[0], step, out done, null) == 0 || done == 0)
+			break;
+		for (uint index = 0; index < done; index++)
+			destination.add(chunk[index]);
+		total += done;
+	}
+	if (size > wanted)
+	{
+		// Keep whole characters: drop a split one at the end, then say that the rest is gone.
+		while (destination.getLength() > first && ((byte)destination.getItem(destination.getLength() - 1) & 0xC0) == 0x80)
+			destination.remove(destination.getLength() - 1);
+		if (destination.getLength() > first && ((byte)destination.getItem(destination.getLength() - 1) & 0x80) != 0)
+			destination.remove(destination.getLength() - 1);
+		destination.addRange("\n[camp-dap: further program output was dropped]\n");
+	}
+	dapSetFilePointer(handle, 0, null, 0);
+	dapSetEndOfFile(handle);
+	return destination.getLength() > first;
 }

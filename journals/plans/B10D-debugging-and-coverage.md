@@ -152,14 +152,22 @@ Tests:
 
 Completion criteria:
 
-- [ ] A standard client launches, breaks, inspects, steps, reloads a
+- [x] A standard client launches, breaks, inspects, steps, reloads a
   compatible edit and terminates with the exact expected events.
-- [ ] Unsupported attach and effectful-evaluation features are not
+- [x] Unsupported attach and effectful-evaluation features are not
   advertised, and return explicit errors if requested.
-- [ ] The adapter uses only public Camp debug services and adds no private
+- [x] The adapter uses only public Camp debug services and adds no private
   Waystone or language-analysis code.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10D.4` is reachable from `HEAD`.
+- [x] PC-1 to PC-4 (B9, "Portability checks") pass.
+- [x] A commit with trailer `Beta-Stage: B10D.4` is reachable from `HEAD`.
+
+Outcome: delivered on macOS in the stage commit (Beta-Stage: B10D.4). `camp-dap` is the protocol state machine and `camp-dap-main`
+the executable. A trap is an `exception` stop with `exceptionInfo`; a breakpoint in inactive code is reported unverified with
+the service's reason; `camp/inactiveLines` lists a file's inactive lines for clients that fade them. The program's standard
+output and standard error reach the client as `output` events (`stdout`, `stderr`): `camp-dap-main` points them at temporary
+files and the server reads them back when a command ends, so the text arrives at stops and at the end of the run, not live
+(the program runs inside the adapter). The Windows capture code is built but untested until the gate (B10D.6). The adapter
+refuses a project with references until B10D.7.
 
 ## B10D.5 — Debug and cover in the editor
 

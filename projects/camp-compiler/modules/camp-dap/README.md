@@ -40,9 +40,14 @@ the mapping between protocol ids and the identities of the session.
   program. The answer's `status` is `ok` (with `replacedFunctions`), `noChange`, `restartRequired` (with `issues`, and a
   console `output` event; the program keeps running its old code), `busy`, `invalid`, `limit` or `failed`; breakpoint
   states changed by the edit arrive as `breakpoint` events.
-- `output` events carry a trap's reason (stderr) and the adapter's console notes. The program runs inside the adapter's
-  process: `camp-dap-main` moves the protocol to private copies of standard input and output first, so the program reads
-  end-of-file from standard input and what it writes to standard output goes to the adapter's standard error.
+- `output` events carry the program's standard output (category `stdout`) and standard error (`stderr`), a trap's reason
+  (`stderr`) and the adapter's console notes. The program runs inside the adapter's process: `camp-dap-main` moves the
+  protocol to private copies of standard input and output first, so the program reads end-of-file from standard input,
+  and hands the server a `DapProgramOutput` that returns what the program wrote since the last call. The server asks for
+  it when a command ends, so the text arrives at a stop or at the end of the run, not while the program runs.
+- A trap is a stop (`exception`, with `exceptionInfo`): frames and values stay readable until the next `continue` or
+  step, which ends the run. A breakpoint in code the executing target leaves out is accepted and reported unverified with
+  a message naming the target; `camp/inactiveLines` lists the lines of a file that this target does not compile.
 
 ## What it does not support, and why
 
