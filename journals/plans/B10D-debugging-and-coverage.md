@@ -262,6 +262,16 @@ Work:
 
 Completion criteria:
 
-- [ ] Every B10D criterion is met. PC-1 to PC-4 pass.
-- [ ] Windows and WSL build, and the DAP smoke passes on each.
-- [ ] A commit with trailer `Beta-Stage: B10D.6` is reachable from `HEAD`.
+- [x] Every B10D criterion is met. PC-1 to PC-4 pass.
+- [x] Windows and WSL build, and the DAP smoke passes on each.
+- [x] A commit with trailer `Beta-Stage: B10D.6` is reachable from `HEAD`.
+
+Outcome: the macOS suites of every touched module pass (camp-metadata, camp-service, camp-wir, camp-cli, camp-dap,
+camp-lowering, camp-lsp, wstn-runtime), with the `cli` scenario group; the `editor` group has one red scenario
+(`editor-01-02`) that tix 4694 on master caused and that is outside this sub-segment (queue Q-08). The Release build, the
+`camp-lsp` smoke and the `camp-dap` smoke pass on Windows (Release, `subst M:`) and on WSL, with the bootstrap `9f6b4d36` on
+both. The module READMEs and the Waystone runtime docs were reviewed against B10D.7, and no TODO or placeholder remains in
+the touched sources. B10D leaves these open items, all ticketed or queued: the VS Code client change (Q-07, local dev
+commit `1e14e3eb`, unpushed), live program output (it arrives at stops), debug maps built from `DEBUG_LOCATION` rows alone for
+a module read from disk, and `camp/reload` across modules.
+
