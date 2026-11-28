@@ -1,0 +1,751 @@
+requires (HAS_ATOMIC && STD_FILE);
+
+namespace Camp;
+
+/// `campc restore` over directory feeds (`journals/PACKAGE_CONTRACT_DESIGN.md`, D1, D4 to D7, D11 and section 6).
+/// @remarks The only writers of a project's package state: scratch-free atomic file moves into `cache/pkg`, the feed state
+/// under `cache/feeds`, and `packages.ini` last. Build, run, test and the editor never call this.
+
+/// One named source given to a restore.
+public struct PackageSourceSpec
+{
+	const char[] name;
+	/// A directory feed path. `https://` feeds are refused by this build with a message that says so.
+	const char[] location;
+}
+
+/// What one restore was asked to do.
+public struct PackageRestoreRequest
+{
+	/// The directory that holds `packages.ini` and `cache/`: the directory of the root build file.
+	const char[] projectDirectory;
+	/// The text of the root build file; its `--use` lines name the packages.
+	const char[] buildText;
+	const PackageSourceSpec[] sources;
+	/// Re-select the packages named by [upgradeName], or every package when it is empty, instead of reusing the lock.
+	bool upgrade;
+	const char[] upgradeName;
+	/// Contact no source: use the project's cache only.
+	bool offline;
+	/// Say what would be read and written and write nothing.
+	bool dryRun;
+}
+
+internal inline uint PACKAGE_RESTORE_MAX_PACKAGES = 64;
+internal inline uint PACKAGE_RESTORE_MAX_DEPTH = 16;
+
+internal struct PackageRestoreState
+{
+	PackageRestoreRequest request;
+	CharWriter output;
+	CharWriter error;
+	/// The lock as it was when the restore began.
+	const char[] lockText;
+	/// The lock being built, one section per package, in resolution order.
+	List<char>* lockOut;
+	uint packageCount;
+}
+
+/// Reads a whole file; the result has no elements when the file is missing, empty or unreadable.
+internal escaped byte[] readPackageFileBytes(const char[] path, within allocator)
+{
+	byte[] none = default;
+	string copied = copyPackageText(path) finally delete;
+	if (copied == null)
+		return none;
+	IoError error = default;
+	FileHandle handle = FileHandle.open(copied, READ, OPEN_EXISTING, SHARE_READ, catch error);
+	if (error != default)
+		return none;
+	ulong length = handle.getLength(catch error);
+	if (error != default || length == 0 || length > uint.MAX)
+	{
+		handle.close();
+		return none;
+	}
+	byte[] bytes = new byte[(nuint)length];
+	if (bytes.elements == null)
+	{
+		handle.close();
+		return none;
+	}
+	nuint read = 0;
+	handle.read(bytes, out read, catch error);
+	handle.close();
+	if (error != default || read != bytes.length)
+	{
+		delete bytes;
+		return none;
+	}
+	return bytes;
+}
+
+/// Copies bytes as text.
+internal escaped char[] packageBytesToText(const byte[] bytes, within allocator)
+{
+	char[] text = new char[bytes.length];
+	for (nuint index = 0; index < bytes.length && text.elements != null; index++) text[index] = (char)bytes[index];
+	return text;
+}
+
+/// Copies what a list holds as text.
+internal escaped char[] packageListText(List<char>* list, within allocator)
+{
+	char[] text = new char[list.Length];
+	for (nuint index = 0; index < list.Length && text.elements != null; index++) text[index] = list.getItem(index);
+	return text;
+}
+
+/// Writes [bytes] to [path] by a temporary file and a move, creating the directories above it.
+internal bool writePackageFileAtomic(const char[] path, const byte[] bytes, within allocator)
+{
+	nuint lastSeparator = path.length;
+	for (nuint index = 0; index < path.length; index++)
+		if (path[index] == '/' || path[index] == '\\')
+			lastSeparator = index;
+	IoError error = default;
+	if (lastSeparator != path.length && lastSeparator != 0)
+	{
+		string parent = copyPackageText(path[..lastSeparator]) finally delete;
+		if (parent == null)
+			return false;
+		FileSystem.createDirectory(parent, true, catch error);
+		if (error != default)
+			return false;
+	}
+	string finalPath = copyPackageText(path) finally delete;
+	string temporary = new $"{path}.tmp" finally delete;
+	if (finalPath == null || temporary == null)
+		return false;
+	FileHandle handle = FileHandle.open(temporary, WRITE, CREATE_OR_TRUNCATE, SHARE_READ, catch error);
+	if (error != default)
+		return false;
+	handle.write(bytes, catch error);
+	handle.close();
+	if (error != default)
+		return false;
+	FileSystem.moveFile(temporary, finalPath, true, catch error);
+	return error == default;
+}
+
+/// Writes text through [writePackageFileAtomic].
+internal bool writePackageTextAtomic(const char[] path, const char[] text, within allocator)
+{
+	byte[] bytes = new byte[text.length] finally delete;
+	if (bytes.elements == null)
+		return false;
+	for (nuint index = 0; index < text.length; index++) bytes[index] = (byte)text[index];
+	return writePackageFileAtomic(path, bytes);
+}
+
+internal void failPackageRestore(PackageRestoreState* state, const char[] name, const char[] problem)
+{
+	state.error.write("campc: error: restore ");
+	state.error.write(name);
+	state.error.write(": ");
+	state.error.write(problem);
+	state.error.newLine();
+}
+
+/// Spells the content hash of an image's metadata as 64 lowercase hexadecimal characters.
+internal bool copyPackageImageHashText(CampMetadataReader* reader, char[] text)
+{
+	if (text.length < 64 || !reader.getContentHashValid())
+		return false;
+	fixed byte[32] digest = default;
+	if (reader.copyContentHash(digest) != OK)
+		return false;
+	const char[] digits = "0123456789abcdef";
+	for (uint index = 0; index < 32; index++)
+	{
+		text[index * 2] = digits[digest[index] >> 4];
+		text[index * 2 + 1] = digits[digest[index] & 15];
+	}
+	return true;
+}
+
+/// Appends a lock section for [name] to the lock being built.
+internal bool appendRestoredLockSection(
+	PackageRestoreState* state,
+	const char[] name,
+	const char[] identity,
+	const char[] version,
+	const char[] wirHash,
+	const char[] archiveHash)
+{
+	fixed char[1024] section = default;
+	nuint length = formatPackageLockSection(section[..], name, identity, version, wirHash, archiveHash);
+	if (length == 0)
+		return false;
+	if (state.lockOut.Length != 0)
+		state.lockOut.CharWriter.write("\n");
+	state.lockOut.CharWriter.write(section[..length]);
+	return true;
+}
+
+/// Restores the `use=` requests of an installed manifest, one by one.
+internal bool restorePackageUses(PackageRestoreState* state, const char[] uses, uint depth, const char[] requester, within allocator)
+{
+	nuint position = 0;
+	while (position < uses.length)
+	{
+		const char[] token;
+		position = nextPackageUse(uses, position, out token);
+		if (token.length == 0)
+			continue;
+		const char[] dependency;
+		const char[] dependencyRequest;
+		if (!splitPackageReference(token, out dependency, out dependencyRequest))
+		{
+			failPackageRestore(state, requester, "has a malformed dependency in its use list");
+			return false;
+		}
+		if (!restorePackage(state, dependency, dependencyRequest, depth + 1, requester))
+			return false;
+	}
+	return true;
+}
+
+/// Reads the highest serial and the archive hash a source's catalog showed before for [version], from the feed state text.
+internal void readPackageFeedState(const char[] text, const char[] version, out uint serial, char[] knownHash, out bool haveHash)
+{
+	serial = 0;
+	haveHash = false;
+	nuint position = 0;
+	while (position <= text.length)
+	{
+		const char[] line;
+		position = nextPackageLine(text, position, out line);
+		nuint separator = 0;
+		while (separator < line.length && line[separator] != '=') separator++;
+		if (separator == 0 || separator == line.length)
+			continue;
+		const char[] key = trimPackageText(line[..separator]);
+		const char[] value = trimPackageText(line[separator + 1..]);
+		if (packageTextEquals(key, "serial"))
+			readPackageVersionPart(value, out serial);
+		else if (packageTextEquals(key, version) && isPackageHashText(value) && knownHash.length >= 64)
+		{
+			lowerPackageHash(value, knownHash);
+			haveHash = true;
+		}
+	}
+}
+
+/// Verifies the installed entry `cache/pkg/<name>/<version>` against the lock the restore began with. The manifest text is
+/// left with the caller.
+internal PackageInstalledStatus verifyCachedPackage(
+	PackageRestoreState* state,
+	const char[] name,
+	const char[] request,
+	const char[] version,
+	out bool present,
+	out char[] manifestText,
+	within allocator)
+{
+	present = false;
+	manifestText = default;
+	string manifestPath = new $"{state.request.projectDirectory}/cache/pkg/{name}/{version}/package.ini" finally delete;
+	string imagePath = new $"{state.request.projectDirectory}/cache/pkg/{name}/{version}/lib/{name}.wir" finally delete;
+	byte[] manifestBytes = readPackageFileBytes(manifestPath) finally delete;
+	byte[] image = readPackageFileBytes(imagePath) finally delete;
+	if (manifestBytes.elements == null || image.elements == null)
+		return MANIFEST_INVALID;
+	present = true;
+	manifestText = packageBytesToText(manifestBytes);
+	CampMetadataReadResult opened = readCampMetadata(image, true);
+	if (!opened.succeeded())
+		return WIR_HASH_MISMATCH;
+	CampMetadataReader metadata = opened.getReader();
+	fixed char[64] actual = default;
+	if (!copyPackageImageHashText(&metadata, actual[..]))
+		return WIR_HASH_MISMATCH;
+	PackageContractMismatch mismatch;
+	return verifyInstalledPackage(name, request, state.lockText, manifestText, actual[..], getCurrentPackageContracts(), out mismatch);
+}
+
+/// Restores one package and, through its manifest, its dependencies. A package already resolved in this run must satisfy the
+/// new request too; otherwise the two requesters conflict.
+internal bool restorePackage(
+	PackageRestoreState* state,
+	const char[] name,
+	const char[] requestText,
+	uint depth,
+	const char[] requester,
+	within allocator)
+{
+	const char[] request = packageTextEquals(requestText, "*") ? "" : requestText;
+	if (depth > PACKAGE_RESTORE_MAX_DEPTH || state.packageCount >= PACKAGE_RESTORE_MAX_PACKAGES)
+	{
+		failPackageRestore(state, name, "the dependency closure is too deep or too large");
+		return false;
+	}
+	if (!isValidPackageName(name))
+	{
+		failPackageRestore(state, name, "is not a valid package name");
+		return false;
+	}
+	char[] chosenText = packageListText(state.lockOut) finally delete;
+	PackageLockView chosen;
+	if (findPackageLock(chosenText, name, out chosen) == FOUND)
+	{
+		const char[] chosenVersion = chosenText[chosen.versionStart..chosen.versionStart + chosen.versionLength];
+		if (packageVersionMatches(request, chosenVersion))
+			return true;
+		state.error.write("campc: error: restore ");
+		state.error.write(name);
+		state.error.write(": version conflict: ");
+		state.error.write(requester);
+		state.error.write(" asks for ");
+		state.error.write(request);
+		state.error.write(" but ");
+		state.error.write(name);
+		state.error.write(" ");
+		state.error.write(chosenVersion);
+		state.error.write(" is already chosen; there is no backtracking, so change one request");
+		state.error.newLine();
+		return false;
+	}
+	PackageLockView lock;
+	bool locked = findPackageLock(state.lockText, name, out lock) == FOUND;
+	const char[] lockedVersion = default;
+	const char[] lockedIdentity = default;
+	const char[] lockedWirHash = default;
+	const char[] lockedArchive = default;
+	if (locked)
+	{
+		lockedVersion = state.lockText[lock.versionStart..lock.versionStart + lock.versionLength];
+		lockedIdentity = state.lockText[lock.identityStart..lock.identityStart + lock.identityLength];
+		lockedWirHash = state.lockText[lock.sha256Start..lock.sha256Start + lock.sha256Length];
+		lockedArchive = state.lockText[lock.archiveStart..lock.archiveStart + lock.archiveLength];
+		bool upgrading = state.request.upgrade
+			&& (state.request.upgradeName.length == 0 || packageTextEquals(state.request.upgradeName, name));
+		if (upgrading || !packageVersionMatches(request, lockedVersion))
+			locked = false;
+	}
+	state.packageCount++;
+	if (locked)
+	{
+		bool present;
+		char[] manifestText;
+		PackageInstalledStatus cached = verifyCachedPackage(state, name, request, lockedVersion, out present, out manifestText);
+		char[] ownedManifest = manifestText finally delete;
+		PackageRestoreFacts facts = { present, cached == OK, state.request.offline, true, true };
+		if (cached == OK)
+		{
+			PackageManifest manifest;
+			readPackageManifest(ownedManifest, out manifest);
+			if (!appendRestoredLockSection(state, name, lockedIdentity, lockedVersion, lockedWirHash, lockedArchive))
+				return false;
+			state.output.write("restore: ");
+			state.output.write(name);
+			state.output.write(" ");
+			state.output.write(lockedVersion);
+			state.output.write(" is installed");
+			state.output.newLine();
+			return restorePackageUses(state, manifest.uses, depth, name);
+		}
+		if (state.request.offline)
+		{
+			PackageRestoreAction action = planPackageRestore(facts);
+			failPackageRestore(state, name, action == FAIL_CACHE_CORRUPT_OFFLINE
+				? "its installed entry does not verify and --offline forbids a download: run `campc restore` without --offline"
+				: "is locked but not installed, and --offline forbids a download: run `campc restore` without --offline");
+			return false;
+		}
+	}
+	else if (state.request.offline)
+	{
+		failPackageRestore(state, name, "is not locked, and --offline forbids selecting a version: run `campc restore` without --offline");
+		return false;
+	}
+	return fetchPackage(state, name, request, locked, lockedVersion, lockedIdentity, lockedWirHash, lockedArchive, depth, requester);
+}
+
+/// Selects a version from the sources, verifies the archive and installs it.
+internal bool fetchPackage(
+	PackageRestoreState* state,
+	const char[] name,
+	const char[] request,
+	bool locked,
+	const char[] lockedVersion,
+	const char[] lockedIdentity,
+	const char[] lockedWirHash,
+	const char[] lockedArchive,
+	uint depth,
+	const char[] requester,
+	within allocator)
+{
+	if (state.request.sources.length == 0)
+	{
+		failPackageRestore(state, name, locked
+			? "is locked but not installed, and no source is configured: add --use-source NAME=LOCATION"
+			: "is not locked, and no source is configured: add --use-source NAME=LOCATION");
+		return false;
+	}
+	bool offered = false;
+	for (nuint sourceIndex = 0; sourceIndex < state.request.sources.length; sourceIndex++)
+	{
+		PackageSourceSpec source = state.request.sources[sourceIndex];
+		if (!isAcceptablePackageSource(source.location) || packageTextStartsWith(source.location, "http"))
+		{
+			state.error.write("campc: error: restore ");
+			state.error.write(name);
+			state.error.write(": source ");
+			state.error.write(source.name);
+			state.error.write(" is not a directory feed; https feeds are read by a later stage");
+			state.error.newLine();
+			return false;
+		}
+		string catalogPath = new $"{source.location}/{name}/versions.ini" finally delete;
+		byte[] catalogBytes = readPackageFileBytes(catalogPath) finally delete;
+		if (catalogBytes.elements == null)
+			continue;
+		char[] catalogText = packageBytesToText(catalogBytes) finally delete;
+		offered = true;
+		PackageCatalogHeader header;
+		PackageCatalogEntry entry;
+		PackageCatalogStatus read = readPackageCatalog(catalogText, uint.MAX, out header, out entry);
+		if (read != OK)
+		{
+			failPackageRestore(state, name, read == FORMAT_UNSUPPORTED
+				? "catalog format unsupported: this campc reads format 1"
+				: "the catalog is malformed");
+			return false;
+		}
+		if (!packageTextEquals(header.name, name) || (locked && !packageTextEquals(header.identity, lockedIdentity)))
+		{
+			failPackageRestore(state, name, locked
+				? "identity ambiguity: the source offers this name with another identity than the lock's"
+				: "the catalog is for another package");
+			return false;
+		}
+		string statePath = new $"{state.request.projectDirectory}/cache/feeds/{source.name}/{name}" finally delete;
+		byte[] stateBytes = readPackageFileBytes(statePath) finally delete;
+		char[] stateText = packageBytesToText(stateBytes) finally delete;
+		uint seenSerial = 0;
+		fixed char[64] known = default;
+		bool haveKnown;
+		readPackageFeedState(stateText, "", out seenSerial, known[..], out haveKnown);
+		for (uint index = 0; index < header.entryCount; index++)
+		{
+			PackageCatalogHeader unused;
+			PackageCatalogEntry listed;
+			readPackageCatalog(catalogText, index, out unused, out listed);
+			uint ignoredSerial = 0;
+			readPackageFeedState(stateText, listed.version, out ignoredSerial, known[..], out haveKnown);
+			fixed char[64] listedHash = default;
+			lowerPackageHash(listed.sha256, listedHash[..]);
+			const char[] knownHash = known[..];
+			if (!haveKnown)
+				knownHash = "";
+			PackageCatalogTrust trust = checkPackageCatalogTrust(header.serial, seenSerial, knownHash, listedHash[..]);
+			if (trust == OLDER_THAN_SEEN)
+			{
+				failPackageRestore(state, name, "catalog older than the one seen: the source serves a rolled-back catalog");
+				return false;
+			}
+			if (trust == CHANGED_A_LISTED_HASH)
+			{
+				state.error.write("campc: error: restore ");
+				state.error.write(name);
+				state.error.write(": catalog changed a listed hash for version ");
+				state.error.write(listed.version);
+				state.error.write(": a published version never changes");
+				state.error.newLine();
+				return false;
+			}
+		}
+		PackageCatalogEntry selected;
+		const char[] wanted = request;
+		if (locked)
+			wanted = lockedVersion;
+		PackageCatalogStatus selection = selectPackageCatalogVersion(catalogText, wanted, locked, out selected);
+		if (selection != OK)
+		{
+			if (locked)
+			{
+				failPackageRestore(state, name, "is locked but unavailable: the source no longer lists the locked version");
+				return false;
+			}
+			failPackageRestore(state, name, selection == ALL_YANKED
+				? "every version that matches the request is yanked: ask for another version"
+				: "no listed version matches the request");
+			return false;
+		}
+		if (locked && lockedArchive.length != 0 && !packageHashTextEquals(selected.sha256, lockedArchive))
+		{
+			failPackageRestore(state, name, "lock mismatch: the source lists the locked version with another archive hash; the lock wins and nothing is installed");
+			return false;
+		}
+		if (selected.yanked)
+		{
+			state.output.write("restore: warning: ");
+			state.output.write(name);
+			state.output.write(" ");
+			state.output.write(selected.version);
+			state.output.write(" is yanked: ");
+			state.output.write(selected.yankReason);
+			state.output.newLine();
+		}
+		if (!installPackageArchive(state, source, name, header, selected, locked, lockedVersion, lockedWirHash, catalogText, header.serial, stateText, depth, requester))
+			return false;
+		return true;
+	}
+	failPackageRestore(state, name, offered ? "is not offered" : (locked
+		? "is locked but unavailable: no source offers this package"
+		: "no source offers this package"));
+	return false;
+}
+
+/// Reads the archive of [selected], verifies it completely and installs its manifest and image.
+internal bool installPackageArchive(
+	PackageRestoreState* state,
+	PackageSourceSpec source,
+	const char[] name,
+	PackageCatalogHeader header,
+	PackageCatalogEntry selected,
+	bool locked,
+	const char[] lockedVersion,
+	const char[] lockedWirHash,
+	const char[] catalogText,
+	uint serial,
+	const char[] stateText,
+	uint depth,
+	const char[] requester,
+	within allocator)
+{
+	if (selected.source.length == 0 || !isPackageArchivePath(selected.source) || selected.source.length > 200)
+	{
+		failPackageRestore(state, name, "the catalog names an unsafe archive path");
+		return false;
+	}
+	for (nuint index = 0; index < selected.source.length; index++)
+		if (selected.source[index] == '/')
+		{
+			failPackageRestore(state, name, "the catalog names an archive outside the package's directory");
+			return false;
+		}
+	string archivePath = new $"{source.location}/{name}/{selected.source}" finally delete;
+	byte[] archive = readPackageFileBytes(archivePath) finally delete;
+	if (archive.elements == null)
+	{
+		failPackageRestore(state, name, "is locked but unavailable: the catalog lists an archive the source does not serve");
+		return false;
+	}
+	fixed char[64] archiveHash = default;
+	hashPackageArchive(archive, archiveHash[..]);
+	if (!packageHashTextEquals(archiveHash[..], selected.sha256))
+	{
+		failPackageRestore(state, name, "archive corrupt: its SHA-256 is not the one the catalog lists");
+		return false;
+	}
+	PackageArchiveView view;
+	if (readPackageArchive(archive, out view) != OK)
+	{
+		failPackageRestore(state, name, "archive corrupt: it is not a package archive of the form this campc writes");
+		return false;
+	}
+	PackageArchiveEntry manifestEntry;
+	PackageArchiveEntry imageEntry;
+	string imageName = new $"lib/{name}.wir" finally delete;
+	if (!getPackageArchiveEntry(archive, view, 0, out manifestEntry) || !findPackageArchiveEntry(archive, view, imageName, out imageEntry))
+	{
+		failPackageRestore(state, name, "archive corrupt: it has no package.ini or no lib/NAME.wir");
+		return false;
+	}
+	char[] manifestText = packageBytesToText(manifestEntry.data) finally delete;
+	PackageManifest manifest;
+	PackageManifestStatus manifestStatus = readPackageManifest(manifestText, out manifest);
+	if (manifestStatus != OK)
+	{
+		failPackageRestore(state, name, manifestStatus == FORMAT_UNSUPPORTED
+			? "manifest invalid: its format is not 1"
+			: "manifest invalid: it is malformed or incomplete");
+		return false;
+	}
+	if (!packageTextEquals(manifest.name, name) || !packageTextEquals(manifest.identity, header.identity)
+		|| !packageTextEquals(manifest.version, selected.version) || !packageTextEquals(manifest.wir, imageName))
+	{
+		failPackageRestore(state, name, "manifest invalid: its name, identity, version or image path differs from the catalog's");
+		return false;
+	}
+	PackageContractMismatch mismatch = checkPackageContracts(manifest.contracts, getCurrentPackageContracts());
+	if (mismatch != NONE)
+	{
+		failPackageRestore(state, name, mismatch == CAMP_LANGUAGE
+			? "contract mismatch: it was built for another Camp language major"
+			: (mismatch == API_SCHEMA
+				? "contract mismatch: it was built for another camp.api schema major"
+				: "contract mismatch: it was built for another WIR format major"));
+		return false;
+	}
+	CampMetadataReadResult opened = readCampMetadata(imageEntry.data, true);
+	if (!opened.succeeded())
+	{
+		failPackageRestore(state, name, "archive corrupt: its image is not a readable .wir");
+		return false;
+	}
+	CampMetadataReader metadata = opened.getReader();
+	fixed char[64] imageHash = default;
+	if (!copyPackageImageHashText(&metadata, imageHash[..]) || !packageHashTextEquals(imageHash[..], manifest.wirHash)
+		|| (locked && lockedWirHash.length != 0 && !packageHashTextEquals(imageHash[..], lockedWirHash)))
+	{
+		failPackageRestore(state, name, "lock mismatch: the image's content hash is not the one the manifest and the lock record");
+		return false;
+	}
+	if (state.request.dryRun)
+	{
+		state.output.write("restore: would install ");
+		state.output.write(name);
+		state.output.write(" ");
+		state.output.write(selected.version);
+		state.output.write(" from ");
+		state.output.write(source.name);
+		state.output.write(" (archive ");
+		state.output.write(archiveHash[..]);
+		state.output.write(")");
+		state.output.newLine();
+	}
+	else
+	{
+		string entryDirectory = new $"{state.request.projectDirectory}/cache/pkg/{name}/{selected.version}" finally delete;
+		string imagePath = new $"{entryDirectory}/lib/{name}.wir" finally delete;
+		string manifestPath = new $"{entryDirectory}/package.ini" finally delete;
+		string badDirectory = new $"{state.request.projectDirectory}/cache/pkg/.bad" finally delete;
+		IoError ioError = default;
+		FileSystem.createDirectory(badDirectory, true, catch ioError);
+		if (FileSystem.exists(imagePath))
+		{
+			string aside = new $"{badDirectory}/{name}-{selected.version}.wir" finally delete;
+			FileSystem.moveFile(imagePath, aside, true, catch ioError);
+		}
+		if (FileSystem.exists(manifestPath))
+		{
+			string asideManifest = new $"{badDirectory}/{name}-{selected.version}.package.ini" finally delete;
+			FileSystem.moveFile(manifestPath, asideManifest, true, catch ioError);
+		}
+		if (!writePackageFileAtomic(imagePath, imageEntry.data) || !writePackageFileAtomic(manifestPath, manifestEntry.data))
+		{
+			failPackageRestore(state, name, "the entry could not be written under cache/pkg");
+			return false;
+		}
+		if (!recordPackageFeedState(state, source, name, catalogText, serial, header))
+		{
+			failPackageRestore(state, name, "the feed state could not be written under cache/feeds");
+			return false;
+		}
+		state.output.write("restore: ");
+		state.output.write(name);
+		state.output.write(" ");
+		state.output.write(selected.version);
+		state.output.write(" installed from ");
+		state.output.write(source.name);
+		state.output.newLine();
+	}
+	if (!appendRestoredLockSection(state, name, manifest.identity, selected.version, imageHash[..], archiveHash[..]))
+		return false;
+	return restorePackageUses(state, manifest.uses, depth, name);
+}
+
+/// Remembers the catalog's serial and every listed archive hash for the next restore (D7).
+internal bool recordPackageFeedState(
+	PackageRestoreState* state,
+	PackageSourceSpec source,
+	const char[] name,
+	const char[] catalogText,
+	uint serial,
+	PackageCatalogHeader header,
+	within allocator)
+{
+	List<char>* text = new List<char>() finally delete;
+	string serialText = new $"{serial}" finally delete;
+	text.CharWriter.write("serial=");
+	text.CharWriter.write(serialText);
+	text.CharWriter.write("\n");
+	for (uint index = 0; index < header.entryCount; index++)
+	{
+		PackageCatalogHeader unused;
+		PackageCatalogEntry listed;
+		readPackageCatalog(catalogText, index, out unused, out listed);
+		fixed char[64] hash = default;
+		lowerPackageHash(listed.sha256, hash[..]);
+		text.CharWriter.write(listed.version);
+		text.CharWriter.write("=");
+		text.CharWriter.write(hash[..]);
+		text.CharWriter.write("\n");
+	}
+	char[] content = packageListText(text) finally delete;
+	string path = new $"{state.request.projectDirectory}/cache/feeds/{source.name}/{name}" finally delete;
+	return writePackageTextAtomic(path, content);
+}
+
+/// Resolves, verifies and installs every package the root build file names, then writes `packages.ini` last.
+/// Returns true when every package verified; false after printing the reason to [error].
+public bool restorePackages(PackageRestoreRequest request, CharWriter output, CharWriter error, within allocator)
+{
+	string lockPath = new $"{request.projectDirectory}/packages.ini" finally delete;
+	byte[] lockBytes = readPackageFileBytes(lockPath) finally delete;
+	char[] lockChars = packageBytesToText(lockBytes) finally delete;
+	List<char>* lockOut = new List<char>() finally delete;
+	PackageRestoreState state = { request, output, error, lockChars, lockOut, 0 };
+	for (nuint index = 0; index < request.sources.length; index++)
+		if (!isValidPackageName(request.sources[index].name))
+		{
+			error.write("campc: error: restore: source name ");
+			error.write(request.sources[index].name);
+			error.write(" is not valid: lowercase letters, digits and '-'");
+			error.newLine();
+			return false;
+		}
+	uint references = 0;
+	nuint position = 0;
+	while (position <= request.buildText.length)
+	{
+		const char[] reference;
+		position = nextBuildUseReference(request.buildText, position, out reference);
+		if (reference.length == 0)
+			break;
+		references++;
+		const char[] name;
+		const char[] versionRequest;
+		if (!splitPackageReference(reference, out name, out versionRequest))
+		{
+			error.write("campc: error: restore: --use ");
+			error.write(reference);
+			error.write(" is not NAME or NAME@VERSION");
+			error.newLine();
+			return false;
+		}
+		if (!restorePackage(&state, name, versionRequest, 0, "the build file"))
+			return false;
+	}
+	if (references == 0)
+	{
+		output.write("restore: the build file has no --use lines; nothing to do");
+		output.newLine();
+		return true;
+	}
+	char[] result = packageListText(lockOut) finally delete;
+	if (packageTextEquals(result, lockChars))
+	{
+		output.write("restore: packages.ini is up to date");
+		output.newLine();
+		return true;
+	}
+	if (request.dryRun)
+	{
+		output.write("restore: would write packages.ini");
+		output.newLine();
+		return true;
+	}
+	if (!writePackageTextAtomic(lockPath, result))
+	{
+		error.write("campc: error: restore: packages.ini could not be written");
+		error.newLine();
+		return false;
+	}
+	output.write("restore: wrote packages.ini");
+	output.newLine();
+	return true;
+}

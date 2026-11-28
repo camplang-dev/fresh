@@ -208,6 +208,19 @@ creates the new directory `NAME` with `NAME.campbuild`, `src/main.camp` and `src
 never overwrites: an existing `NAME` is reported and left alone. The project runs and tests with
 `campc run NAME.campbuild` and `campc test NAME.campbuild`.
 
+### Restore (B10P.2)
+
+`campc restore PROJECT.campbuild [--use-source NAME=LOCATION]... [--upgrade [NAME]] [--offline] [--dry-run]` is the one command that
+installs packages. It reads the `--use` lines of the root build file (a conditional `--use{FORMULA}` counts too, so the lock serves
+every configuration), keeps what `packages.ini` already locks unless `--upgrade` names it, and for every other package selects the
+highest unyanked version a directory feed lists, verifies the archive hash before extraction, the manifest, the Camp, API-schema and
+WIR-format majors and the image's content hash, installs `cache/pkg/NAME/VERSION` by atomic file moves, follows the manifest's `use=`
+list, and writes `packages.ini` last. `--offline` uses only the project's cache; `--dry-run` writes nothing, not even a scratch file.
+A bad cache entry is moved to `cache/pkg/.bad`, never deleted. The per-source catalog serial and every listed archive hash are kept
+in `cache/feeds/SOURCE/NAME`, so a rolled-back catalog or a changed listed hash is refused. `build`, `run` and `test` never restore;
+a missing or mismatched entry is an error that names this command. `--use-source` takes one `NAME=LOCATION` token (queue Q-10);
+`https://` feeds are refused with a message until B10P.3.
+
 ### Differences from the bootstrap `campc`
 
 - A diagnostic whose position lies in the interface of a referenced module, whether a project reference or a `-r` `.wir`, reads `<interface of NAME>(line,column): error: message [declaration 'X' of module 'NAME']`: the position is measured in the interface text that `campc metadata camp` prints for that module, not in any source file.

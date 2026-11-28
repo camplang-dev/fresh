@@ -34,3 +34,11 @@ contract check, the credential rule (a source's token variable `CAMP_SOURCE_TOKE
 credential, acceptable source locations), the authoring `package.ini` check that refuses any key outside its set, and the
 package command words. Each is a pure function over values the caller already read; B10P.2 and B10P.3 call them from
 `restore` and `package`, so the commands and the tests share one rule.
+
+## Archive and restore (B10P.2)
+
+`camp_package_archive.camp` writes and reads the deterministic archive (stored zip entries, fixed 1980-01-01 time stamp, `package.ini`
+first, other paths ascending); `hashPackageArchive` is its SHA-256. `camp_package_restore.camp` holds the text-only helpers (a build
+file's `--use` lines, a `use=` list, a lock section). `camp_package_restore_engine.camp` is `restorePackages`, the public entry the
+CLI's `restore` command calls: it needs `STD_FILE`, reads directory feeds, and is the only code here that writes files. Tests of the
+engine run against feeds and projects under `tmp/camp-packages-restore-*`.
