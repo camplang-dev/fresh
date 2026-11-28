@@ -86,16 +86,24 @@ Tests:
 
 Completion criteria:
 
-- [ ] Camp breakpoints resolve to exact executable statements. They pause
+- [x] Camp breakpoints resolve to exact executable statements. They pause
   with correct logical and physical frames,
   typed locals, scopes and source origins.
-- [ ] Inspection is bounded, cycle-safe and scoped to its generation and
+- [x] Inspection is bounded, cycle-safe and scoped to its generation and
   stop, and never shows hidden implementation artifacts as Camp
   declarations.
-- [ ] Every operation after a resume or an incompatible generation change
+- [x] Every operation after a resume or an incompatible generation change
   returns the specified stale-identity diagnostic.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10D.2` is reachable from `HEAD`.
+- [x] PC-1 to PC-4 (B9, "Portability checks") pass.
+- [x] A commit with trailer `Beta-Stage: B10D.2` is reachable from `HEAD`.
+
+Outcome: delivered on macOS in the stage commit (Beta-Stage: B10D.2), with the increments before it. Waystone reports which instructions the
+selected facts compile in (`isInstructionActive`), so camp-service marks a breakpoint in code the executing target leaves out
+`INACTIVE` (accepted, unverified, with a reason that names the target) and lists a file's inactive lines
+(`copyInactiveLines`); stack frames carry no `requires` facts (steering 01, Q-05). A trap leaves a post-mortem stop (Waystone
+`recordRuntimePostMortemStop`): frames and values stay readable until the next command ends the run, then `STALE_STOP` (Q-04).
+Debugging across referenced `.wir` modules moved to B10D.7 (Q-03). Tests: camp-service, camp-wir and the wstn-runtime debug
+tests pass; PC-1 to PC-4 pass.
 
 ## B10D.3 — Read-only evaluation and compatible edit-run (old B10.5)
 

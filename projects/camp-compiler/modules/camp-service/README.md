@@ -190,7 +190,10 @@ types and values; `copyChildren` expands a struct, class, fixed array or pointer
 `DEBUG_CHILD_LIMIT`, `DEBUG_PATH_LIMIT` and `DEBUG_VALUE_BYTE_LIMIT`, lists only declared fields (never slots the compiler
 adds), and marks a pointer that returns to memory already on the path as `CYCLE`. Field offsets and sizes come from the
 module as bound at startup, so the session lays out an aggregate the way the running target does. The debugger is
-single-module: calls into referenced modules run nested without a debugger (owner ruling Q-03 pending).
+single-module for now: calls into referenced modules run nested without a debugger (debugging across `.wir` modules is stage B10D.7).
+A breakpoint in code the executing target leaves out (`CompilationDebugSession.copyInactiveLines`) is accepted and reported
+`INACTIVE` with a reason naming the target, never refused. A trap leaves a stop whose frames and values stay readable until
+the next command, which ends the run (`TRAP`).
 
 **Evaluation.** `CompilationDebugSession.evaluate(stop, frame, text, &result)` evaluates one side-effect-free expression in a
 logical frame of a stop: names of the frame's variables (a name whose declaration has not run is `NOT_IN_SCOPE`), literals, member

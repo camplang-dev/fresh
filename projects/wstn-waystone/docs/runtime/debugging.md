@@ -13,6 +13,19 @@ function. `stopReason` distinguishes
 breakpoints, explicit pause requests, each step operation, normal return,
 resource-control stops, cancellation, and traps.
 
+## Traps leave a stop
+
+A program that traps while a debugger runs it does not end at once. The command
+returns a paused result with stop reason `TRAP`: its lease is valid, `function`,
+`pc`, `line` and `column` name the trapping instruction, `runtime.trap` carries
+the trap, and every frame the trap unwound through is retained. A pause snapshot
+reads those frames, scopes and values like any other stop, and the thread reports
+its trap. The next continue or step command ends the program: it returns the
+terminal result with stop reason `TRAP`, releases the frames and expires the
+stop, so every view from it then answers `STALE_STOP`. Closing the execution
+instead releases the frames the same way. A cancellation, a deadline and the
+instruction and frame limits are not traps in this sense and end the run at once.
+
 ## Breakpoint resolution
 
 Use `addSourceBreakpoint()`, `addInstructionBreakpoint()`, or
@@ -25,7 +38,9 @@ Use `addSourceBreakpoint()`, `addInstructionBreakpoint()`, or
 - `LIMIT_REACHED` when the execution already retains 64 breakpoints.
 
 Source breakpoints are exact. Waystone does not silently move a breakpoint from
-an inactive or unreachable line to a nearby active line. Function breakpoints
+an inactive or unreachable line to a nearby active line. A producer that wants to know
+whether a function or block the facts of the target leave out holds an instruction asks
+`WirLoadedModule.isInstructionActive()`, which is also how coverage tells inactive code. Function breakpoints
 bind to instruction zero. `findBreakpoint()` reads the current resolution, and
 `removeBreakpoint()` removes it.
 
