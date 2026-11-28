@@ -109,7 +109,8 @@ after the map count equals the emitted instruction count.
 
 An emitted `CampWirModule` keeps the Camp-private records a debugger needs, because Camp WIR carries no portable debug
 lines: `CampWirSourceRow` (instruction to source position), `CampWirFunctionRow`, `CampWirVariableRow` (a parameter or local
-with its Camp type, its storage as an argument index or a position among the function's local objects, and the
+with its Camp type, its storage as an argument index, a position among the function's local objects, or a field of the
+frame a generator or async function runs on, and the
 instruction where its declaration takes effect) and `CampWirFieldRow` (a declared field of a struct or class with its
 Camp type and the identity the runtime knows it by). `CampWirExecutionSession` projects Waystone's break, step and pause
 facilities (`addBreakpoint`, `debugStart`, `debugContinue`, `debugStep`, `copyDebugFrames`) and reads values of the current
