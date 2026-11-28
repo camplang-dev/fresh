@@ -82,7 +82,13 @@ provider's own context, as a nested run: arguments and the result are the call's
 registers, so a pointer means the same address in both modules. The nested run uses the
 caller's instruction budget, cancellation and deadline (`lendRuntimeExecutionControl`), so one
 run stops at one limit across modules. `WirRuntimeProgram.createExecution(index)` enters any
-module of the program. Debugging and replacement stay single-module.
+module of the program. Replacement stays single-module: it replaces code of the module the execution enters.
+
+A debugger run (`startDebug`) does not nest a call into another module of the program: the call is a frame of the
+run, owned by the provider module (`WirRuntimeExecutionFrame.owner`), and the run executes each frame in its own
+module's context under the same instruction budget, cancellation and deadline. Breakpoints, stops, stepping, frames and
+inspection therefore work in every module of the program that has debug lines; see [debugging.md](debugging.md),
+"Debugging across modules". A call into a native import stays opaque.
 
 ## Global imports and exports (B9.6, slice D)
 

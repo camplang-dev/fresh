@@ -360,6 +360,9 @@ internal struct WirRuntimeExecutionFrame
 	// The stack region's state when this frame started, restored when it ends.
 	uint stackChunk;
 	ulong stackUsed;
+	// The module of the program this frame runs in when it is not the module the run entered: a debugger run
+	// keeps a call into another module of the program as a frame of its own (B10D.7). Null is the run's module.
+	escaped WirRuntimeModule* owner;
 }
 
 enum WirRuntimeFrameTransitionKind
@@ -378,6 +381,8 @@ struct WirRuntimeFrameTransition
 	byte argumentCount;
 	byte returnRegister;
 	long returnValue;
+	// The module of the program a CALL enters when it is not the caller's own (a debugger run only).
+	escaped WirRuntimeModule* targetModule;
 }
 
 internal escaped class WirRuntimeModuleStorage
@@ -1085,8 +1090,14 @@ void finishRuntimeDebugExecution(
 	debug.stoppedColumn = debug.runtimeResult.trap.column;
 	debug.stoppedFrameDepth = debug.runtimeResult.frameDepth;
 	completeRuntimeDebugController(debug, reason);
-	if (debug.frameCount != 0)
-		rewindRuntimeStackToFrame(&module.context, &debug.frames[0]);
+	// Frames of other modules of the program rewind their own contexts, innermost first.
+	for (uint index = debug.frameCount; index > 0; index--)
+	{
+		WirRuntimeContext* frameContext = &module.context;
+		if (debug.frames[index - 1].owner != null)
+			frameContext = &debug.frames[index - 1].owner.context;
+		rewindRuntimeStackToFrame(frameContext, &debug.frames[index - 1]);
+	}
 	releaseRuntimeExecutionFrames(debug.frames, debug.frameCount);
 	delete debug.frames;
 	debug.frames = default;
@@ -1222,17 +1233,41 @@ long resumeRuntimeExecutionFrames(
 		if (context.peakFrameDepth < *frameCount)
 			context.peakFrameDepth = *frameCount;
 		WirRuntimeExecutionFrame* frame = &frames[*frameCount - 1];
+		// A frame of another module of the program runs in that module's own context (debugger runs only).
+		WirRuntimeModule* frameLoaded = frame.owner != null ? frame.owner : loaded;
+		WirRuntimeContext* frameContext = frame.owner != null ? &frame.owner.context : context;
+		WirImageView frameImage = frame.owner != null ? frame.owner.image : image;
+		WirBoundModule* frameBound = frame.owner != null ? &frame.owner.bound : module;
+		WirRuntimeCallbackBinding frameBinding = { frameImage, frameBound, frameLoaded, host, allocator };
+		bool framePublished = false;
+		if (frameContext != context)
+		{
+			// The whole run counts against one instruction budget and honours one cancellation and deadline.
+			lendRuntimeExecutionControl(frameContext, context);
+			frameContext.activeFrameDepth = *frameCount;
+			if (frameContext.callbackBinding == null)
+			{
+				frameContext.callbackBinding = (escaped void*)&frameBinding;
+				framePublished = true;
+			}
+		}
 		WirRuntimeFrameTransition transition = default;
 		executeRuntimeFrame(
-			context,
-			image,
-			module,
-			loaded,
+			frameContext,
+			frameImage,
+			frameBound,
+			frameLoaded,
 			host,
 			frame,
 			&transition,
 			result,
 			debug);
+		if (frameContext != context)
+		{
+			context.executedInstructions = frameContext.executedInstructions;
+			if (framePublished)
+				frameContext.callbackBinding = null;
+		}
 		if (debug != null && readRuntimeDebugState(debug) == WIR_DEBUG_STATE_PAUSED)
 			break;
 		if (result.trapped)
@@ -1244,22 +1279,31 @@ long resumeRuntimeExecutionFrames(
 		{
 			if (*frameCount >= frameLimit)
 			{
-				trapRuntime(result, image, RUNTIME_FRAME_LIMIT, frame.function.id, frame.pc == 0 ? 0 : frame.pc - 1);
+				trapRuntime(result, frameImage, RUNTIME_FRAME_LIMIT, frame.function.id, frame.pc == 0 ? 0 : frame.pc - 1);
 				result.frameDepth = *frameCount;
 				break;
 			}
+			// A call into another module of the program starts a frame there; any other call stays in the module.
+			WirRuntimeModule* calleeOwner = transition.targetModule != null ? transition.targetModule : frame.owner;
+			WirRuntimeModule* calleeLoaded = calleeOwner != null ? calleeOwner : loaded;
+			WirRuntimeContext* calleeContext = calleeOwner != null ? &calleeOwner.context : context;
+			WirImageView calleeImage = calleeOwner != null ? calleeOwner.image : image;
+			WirBoundModule* calleeBound = calleeOwner != null ? &calleeOwner.bound : module;
+			if (calleeContext != context)
+				lendRuntimeExecutionControl(calleeContext, context);
 			if (!initializeRuntimeExecutionFrame(
 				&frames[*frameCount],
-				context,
-				image,
-				module,
-				loaded,
+				calleeContext,
+				calleeImage,
+				calleeBound,
+				calleeLoaded,
 				transition.targetFunction,
 				&frame.registers[transition.firstArgumentRegister],
 				transition.argumentCount,
 				transition.returnRegister,
 				result))
 				break;
+			frames[*frameCount].owner = calleeOwner == loaded ? null : calleeOwner;
 			(*frameCount)++;
 			continue;
 		}
@@ -1280,17 +1324,24 @@ long resumeRuntimeExecutionFrames(
 					break;
 				}
 				releaseRuntimeExecutionFrame(candidate);
-				rewindRuntimeStackToFrame(context, candidate);
-				popRuntimeFrame(loaded);
+				WirRuntimeContext* candidateContext = context;
+				WirRuntimeModule* candidateLoaded = loaded;
+				if (candidate.owner != null)
+				{
+					candidateContext = &candidate.owner.context;
+					candidateLoaded = candidate.owner;
+				}
+				rewindRuntimeStackToFrame(candidateContext, candidate);
+				popRuntimeFrame(candidateLoaded);
 				(*frameCount)--;
 			}
 			if (!resumed)
-				trapRuntime(result, image, RUNTIME_TRAP, frame.function.id, frame.pc);
+				trapRuntime(result, frameImage, RUNTIME_TRAP, frame.function.id, frame.pc);
 			continue;
 		}
 		if (transition.kind != RETURN)
 		{
-			trapRuntime(result, image, RUNTIME_TRAP, frame.function.id, frame.pc);
+			trapRuntime(result, frameImage, RUNTIME_TRAP, frame.function.id, frame.pc);
 			break;
 		}
 
@@ -1300,8 +1351,8 @@ long resumeRuntimeExecutionFrames(
 		// A returning frame releases its stack storage: its locals, its by-value copies and every
 		// ALLOCA area it made (tix f2f6). An aggregate result is the address of callee storage that
 		// the caller copies out before it allocates again, so rewinding does not clear the bytes.
-		rewindRuntimeStackToFrame(context, frame);
-		popRuntimeFrame(loaded);
+		rewindRuntimeStackToFrame(frameContext, frame);
+		popRuntimeFrame(frameLoaded);
 		(*frameCount)--;
 		if (*frameCount == 0)
 		{
@@ -1310,10 +1361,15 @@ long resumeRuntimeExecutionFrames(
 		}
 		WirRuntimeExecutionFrame* caller = &frames[*frameCount - 1];
 		caller.registers[returnRegister] = returnValue;
-		WirRuntimeModule* callerModule = loaded != null ? getRuntimeFunctionVersionModule(loaded, caller.version) : null;
-		WirRuntimeContext* callerContext = callerModule != null ? &callerModule.context : context;
+		WirRuntimeModule* callerLoaded = caller.owner != null ? caller.owner : loaded;
+		WirRuntimeModule* callerModule = callerLoaded != null ? getRuntimeFunctionVersionModule(callerLoaded, caller.version) : null;
+		WirRuntimeContext* callerContext = callerModule != null
+			? &callerModule.context
+			: (caller.owner != null ? &caller.owner.context : context);
+		WirImageView callerImage = caller.owner != null ? caller.owner.image : image;
+		WirBoundModule* callerBound = caller.owner != null ? &caller.owner.bound : module;
 		hydrateFrameFloatRegister(runtimeFunctionRegisterInfo(callerContext, caller.function),
-			image, module, caller.function.id, returnRegister, caller.registers, caller.floatRegisters);
+			callerImage, callerBound, caller.function.id, returnRegister, caller.registers, caller.floatRegisters);
 		caller.registerInitialized[returnRegister] = true;
 	}
 	if (published)
@@ -1345,6 +1401,7 @@ bool initializeRuntimeExecutionFrame(
 	frame.localAllocator = null;
 	frame.stackChunk = 0;
 	frame.stackUsed = 0;
+	frame.owner = null;
 
 	if (loaded != null)
 	{
@@ -2285,6 +2342,11 @@ long executeRuntimeFrame(
 			WirRuntimeLinkEdgeRef linkedEdge;
 			if (tableOwner.linkEdges.length != 0 && findRuntimeLinkEdge(tableOwner, targetFunction, out linkedEdge))
 			{
+				if (debug != null)
+				{
+					beginRuntimeLinkedCallFrame(image, loaded, linkedEdge, (WirCallsiteId)callsiteNumber, callResult, frame, pc, transition, result, functionId);
+					return 0;
+				}
 				value = executeLinkedImport(context, image, loaded, module, host, linkedEdge, (WirCallsiteId)callsiteNumber, registers, result, functionId, pc);
 				if (result.trapped)
 					return 0;
@@ -2368,6 +2430,11 @@ long executeRuntimeFrame(
 						return 0;
 					}
 					WirRuntimeLinkEdgeRef ownerEdge = { (WirFunctionId)0, owner, ownerFunction };
+					if (debug != null)
+					{
+						beginRuntimeLinkedCallFrame(image, loaded, ownerEdge, (WirCallsiteId)callsiteNumber, callResult, frame, pc, transition, result, functionId);
+						return 0;
+					}
 					long ownerValue = executeLinkedImport(context, image, loaded, module, host, ownerEdge, (WirCallsiteId)callsiteNumber, registers, result, functionId, pc);
 					if (result.trapped)
 						return 0;
@@ -2401,6 +2468,11 @@ long executeRuntimeFrame(
 				WirRuntimeLinkEdgeRef linkedEdge;
 				if (tableOwner.linkEdges.length != 0 && findRuntimeLinkEdge(tableOwner, targetFunction, out linkedEdge))
 				{
+					if (debug != null)
+					{
+						beginRuntimeLinkedCallFrame(image, loaded, linkedEdge, (WirCallsiteId)callsiteNumber, callResult, frame, pc, transition, result, functionId);
+						return 0;
+					}
 					value = executeLinkedImport(context, image, loaded, module, host, linkedEdge, (WirCallsiteId)callsiteNumber, registers, result, functionId, pc);
 					if (result.trapped)
 						return 0;
@@ -3093,6 +3165,27 @@ bool findRuntimeLinkEdge(WirRuntimeContext* context, WirFunctionId function, out
 			return true;
 		}
 	return false;
+}
+
+// A debugger run keeps a call into another module of the program as a frame of the run, so the debugger can stop in it
+// and step through it (B10D.7); without a debugger the call runs nested in the provider's context, as [executeLinkedImport] does.
+void beginRuntimeLinkedCallFrame(WirImageView image, WirRuntimeModule* loaded, WirRuntimeLinkEdgeRef edge, WirCallsiteId callsite, byte callResult, WirRuntimeExecutionFrame* frame, uint pc, WirRuntimeFrameTransition* transition, WirRuntimeResult* result, WirFunctionId caller)
+{
+	byte firstArgumentRegister = 0;
+	byte argumentCount = 0;
+	if (edge.provider == null || callsite.raw() == 0
+		|| !findRuntimeCallsiteForExecution(image, loaded, callsite, out firstArgumentRegister, out argumentCount))
+	{
+		trapRuntime(result, image, UNRESOLVED_IMPORT, caller, pc);
+		return;
+	}
+	transition.kind = CALL;
+	transition.targetModule = edge.provider;
+	transition.targetFunction = edge.exportedFunction;
+	transition.firstArgumentRegister = firstArgumentRegister;
+	transition.argumentCount = argumentCount;
+	transition.returnRegister = callResult;
+	frame.pc = pc + 1;
 }
 
 // Calls the provider's exported function for a module import: a nested run in the provider's own context. Values

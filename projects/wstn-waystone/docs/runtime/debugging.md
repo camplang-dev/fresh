@@ -26,6 +26,27 @@ stop, so every view from it then answers `STALE_STOP`. Closing the execution
 instead releases the frames the same way. A cancellation, a deadline and the
 instruction and frame limits are not traps in this sense and end the run at once.
 
+## Debugging across modules
+
+An execution created from a linked program (`WirRuntimeProgram.createExecution(index)`) debugs every module of the
+program, not only the one it enters. A call through a module import (or an indirect call to a function another module
+of the program owns) is a frame of the run, so the debugger stops in the provider, steps into and out of it, and reads
+its frames, arguments, locals and values like any other. A module is named by its initialization index, the one
+`copyInitializationModuleName` uses:
+
+- `addSourceBreakpointInModule(index, file, line)` and `addInstructionBreakpointInModule(index, function, pc)` bind in
+  one module. A source file is a `WirSourceFileId` of that module's image, so two modules may use the same number for
+  different files. `WirRuntimeBreakpoint.module` names the module of a breakpoint; the breakpoints without a module
+  argument bind in the module the execution enters.
+- `WirRuntimeDebugResult.module` and `WirRuntimeCodeLocation.moduleIndex` name the module of the stopped frame and of
+  each frame of a snapshot. `function` and `pc` are that module's, so they mean nothing without the index.
+- `readFieldExtentInModule(index, field, ...)` reads a field of a module's own layout.
+- `getProgramModuleCount()` and `getEntryModuleIndex()` describe the program.
+
+A module without debug lines has no source mapping: its source breakpoints stay `PENDING`, and its frames report no
+source span. Every frame stays valid for inspection. A call into a native import is opaque: it is not a frame, and
+stepping over it is the only way past it. Replacement (`replaceModule`) stays single-module.
+
 ## Breakpoint resolution
 
 Use `addSourceBreakpoint()`, `addInstructionBreakpoint()`, or
