@@ -13,7 +13,7 @@ authors, target authors, and embedders.
   [consuming](api/reader.md), [producing](api/writer.md), and
   [validating](api/verifier.md) WIR.
 - Runtime — module [loading](runtime/loader.md),
-  [debugging](runtime/debugging.md), [compatible replacement and events](runtime/replacement-and-events.md),
+  [debugging](runtime/debugging.md), [compatible replacement and events](runtime/replacement-and-events.md), [instruction coverage](runtime/coverage.md),
   ownership, execution control, and native FFI.
 - [Targets](targets/builtin-targets.md) — built-in support, catalog lifecycle,
   extension ABI, specifications, conversions, and materialization.

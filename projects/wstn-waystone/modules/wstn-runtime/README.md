@@ -33,6 +33,10 @@ breakpoints; cooperative pause; and step-in, step-over, and step-out. Paused
 views are guarded by stop leases. See
 [`../../docs/runtime/debugging.md`](../../docs/runtime/debugging.md).
 
+`WirLoadedModule.enableCoverage()` counts executed instructions and jumps per
+function without changing the image; see
+[`../../docs/runtime/coverage.md`](../../docs/runtime/coverage.md).
+
 One loaded module has one mutable interpreter context, so only one call or
 debugger run segment owns it at a time. A competing call or replacement returns
 its structured busy outcome; a paused debugger frame is not a running segment.
