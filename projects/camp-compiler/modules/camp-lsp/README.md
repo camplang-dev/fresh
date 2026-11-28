@@ -34,8 +34,12 @@ lowers nothing.
 `exit`) and text synchronization (`didOpen`, incremental `didChange`, `didSave`, `didClose`) with pushed
 `textDocument/publishDiagnostics`; and, as requests, `textDocument/hover`, `definition`, `references`,
 `documentSymbol` (a tree), `workspace/symbol` (at most 1,000), `signatureHelp` (triggers `(` and `,`) and `completion`
-(triggers `.` and `:`; at most 500 items, `isIncomplete` when cut), `codeLens` (a `Run Current Test` lens, command `camp.test.run` with the file and the test's qualified name, on each
-runnable unskipped `@test`), the command `camp.test.importResults` and the custom request `camp/virtualDocument`
+(triggers `.` and `:`; at most 500 items, `isIncomplete` when cut), `codeLens` (three lenses on each
+runnable unskipped `@test`: `Run Current Test` (`camp.test.run`), `Debug Current Test` (`camp.test.debug`) and `Cover Current
+Test` (`camp.test.cover`), each with the one argument object the bootstrap's server gives, `{project, cwd, filter,
+sourcefile, sourceline}`: the build file of the project, its folder, the test's qualified name, which is the exact ID of
+`--filter` and of the debug launch's `testFilter`, and where the test is declared; the editor runs `campc test`, starts
+`camp-dap` or runs `campc cover` with them, and the server starts nothing), the command `camp.test.importResults` and the custom request `camp/virtualDocument`
 (`{"uri": "camp-metadata:/NAME/NAME.camp"}` answers `{"text": ...}`: the declaration-only projection of a referenced
 module that a definition returned; any other URI answers `null`).
 

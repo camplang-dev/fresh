@@ -294,8 +294,8 @@ as one with it off. The text output ends with the bootstrap's line after the tes
 | `--coverage-output-dir` | Directory of the coverage files; default is the artifact directory (see "Artifact directory"). |
 | `--coverage-subject` | `self`, the project's own production code. Any other subject is refused (see differences). |
 
-`NAME.camp-coverage-results.json` (`camp.coverage-results`, version 1) and `lcov.info` are written beside the other
-result files. A line counts when an instruction placed on it ran; its count is the largest count among its
+`NAME.camp-coverage-results.json` (`camp.coverage-results`, version 1), `NAME.camp-coverage-map.csv` and `lcov.info` are
+written beside the other result files (the map with either format). A line counts when an instruction placed on it ran; its count is the largest count among its
 instructions inside one function, added over the functions that share the line, and the parameter copies a function
 does before its body belong to no line. A function counts as covered when it was entered. The denominator is the code
 the build lowered: the project's own sources, minus `@test`, `@factorytest` and `@testonly` declarations and the
@@ -310,8 +310,11 @@ Differences from the bootstrap's `cover`, all intended:
 
 - Only `--coverage-subject self` is accepted. A shared project reference as subject needs the referenced module
   instrumented as its own linked module; beta does not do that yet.
-- There is no `NAME.camp-coverage-map.csv`: beta binds counters when a module is loaded, so there is no static counter
-  file to write, and the denominator is in the results file.
+- `NAME.camp-coverage-map.csv` is written in the bootstrap's format (`v,1`; `p` rows for files, `n` rows for functions, `c`
+  rows for the line and function counters), so an editor that decorates lines from the results and the map works on
+  beta's output. Beta binds counters when a module is loaded, so the map is written from the records of the finished run,
+  not beside a counter file: its counter ids number the records of the run, and it lists only the authored code of files
+  that have a line or function in the denominator.
 - The results file adds a `branch` metric to the summary and to each file, and an `origins` object to the summary.
   Percentages are written with the standard double format (`80.000000`, not `80`); they are numbers either way.
 - LCOV adds `BRDA`, `BRF` and `BRH` for branches, between `FNH` and `DA`.
