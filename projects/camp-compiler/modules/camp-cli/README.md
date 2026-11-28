@@ -229,7 +229,7 @@ project). The project's `package.ini` beside the build file is the authoring man
 `include-docs` (`docs/**`, `LICENSE`, `README.md`); an unknown or repeated key is refused, so a secret cannot ride along. Hidden
 entries and `bin`, `cache`, `tmp` and `obj` are never packed. A package may not use `--reference` or `--project-reference` (D3): package
 the dependency and `--use` it. The project's `--name` must be the package's name. The archive records no path, time, user or host, so
-the same inputs give the same bytes on every host. A missing `identity` is minted once and written into `package.ini` (queue Q-13);
+the same inputs give the same bytes on every host. A missing `identity` is minted once and written into `package.ini` (queue Q-13) only after the archive has been assembled, so a refused pack leaves the project unchanged;
 `--dry-run` builds nothing and writes nothing.
 `campc package verify ARCHIVE` checks an archive the way restore does. `campc package publish ARCHIVE --to DIR` adds the version to a
 directory feed under an exclusive `.publish` lock file, writing the archive, then the version's catalog line and a new serial, each by

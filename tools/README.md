@@ -132,6 +132,11 @@ artifacts only (`campc`, `campc.stamp`, `std.wir`), and `lib/std` holds nothing 
   folder (`tmp/smoke-lsp`). With no argument it tests `bin/camp-lsp`. `build-release` builds the Release `camp-lsp`, runs
   this on the staged copy, and installs it as `bin/camp-lsp` only when it passes. The `.sh` needs `python3`.
 
+- `smoke-ext-packages.sh [CAMPC]` packs each sponsored Ext library from its `package.campbuild` and `package.ini`, verifies and
+  publishes it to a scratch directory feed (`tmp/smoke-ext-packages`), restores it into a clean consumer, and checks that a program
+  using the library exits 42 both from the package and from the library's source (`--project-reference`). It needs a compiler
+  that finds its standard library (the Release `bin/campc`, or a Debug one with its `campc.ini`) and writes nothing in the
+  repository.
 - `smoke-dap.sh [PATH]` (`smoke-dap.ps1 -Adapter PATH`) drives a `camp-dap` executable over real pipes: initialize, launch a
   small project, set a breakpoint, run to it, read the stack, the locals and an evaluation, continue to the program's exit,
   disconnect, exit code 0 (scratch folder `tmp/smoke-dap`). With no argument it tests `bin/camp-dap`. `build-release`

@@ -122,9 +122,11 @@ while IFS= read -r build_path; do
 # External boundary fixtures and in-memory testsuite project roots are test
 # inputs, not modules in the compiler dependency manifest. The cross-module
 # source-inclusion scan below still checks every .campbuild under projects.
-# std-beta.campbuild is an include of the standard library's build file, not a module.
+# std-beta.campbuild is an include of the standard library's build file, not a module. package.campbuild is the library-only
+# build file of a package, beside its package.ini and the project's own NAME.campbuild (B10P.4).
 done < <(find "$repo_root/projects" -type f -name '*.campbuild' \
 	-not -name 'std-beta.campbuild' \
+	-not -name 'package.campbuild' \
 	-not -path '*/bin/*' \
 	-not -path '*/pub/*' \
 	-not -path '*/cache/*' \
