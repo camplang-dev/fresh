@@ -50,6 +50,9 @@ body queries may reuse the workspace's bounded cache; `getCacheStatistics()`
 reports totals only and intentionally does not expose cache entries or storage
 addresses. `CompilerSemanticAnalysis.emitMetadata()` produces an independently
 owned metadata-only WIR artifact containing `camp.api` and `camp.wir-map`.
+The module `.wir` that a build writes also carries `camp.wir-map` rows for its code
+(`compilationSourcePoints` feeds the instruction map to the metadata emitter), so every
+module records where its instructions came from.
 Its JSON view is streamed only when the caller supplies a sink. Static
 `CompilerService.openMetadata()` validates and copies caller WIR bytes, while
 `compareMetadata()` compares two such artifacts by stable declaration key.

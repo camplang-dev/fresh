@@ -317,6 +317,24 @@ physical domain supplies Waystone's ordinary structural range validation.
 Camp additionally validates the declared role, source association, origin chain,
 and availability relationship.
 
+### The source mapping of a module's code
+
+A module image that carries code (the module `.wir` a build writes) also records where each instruction came from, so a
+module read from disk has its source mapping without the build that made it (B10D.7). The compiler writes:
+
+- one `entity` row of role `IMPLEMENTATION_FUNCTION` for each emitted function that has source, with `wir_function` set to
+  the function and `declaration` set to the declaration the function implements (the nearest enclosing declaration that has a
+  row, for a function the image does not describe, such as a lambda's body);
+- one `origin` row of kind `SOURCE_DECLARATION` for each document the code comes from, whose `file` names the document;
+- one `debug_location` row of role `SEQUENCE_POINT` wherever the source span of a function changes: its `entity` is the
+  function, `portable_pc` is the first instruction the span covers, and `source_start`/`source_length` select the span in
+  the document of `origin`. The source of an instruction is the span of the last row of its function at or before it. A row
+  with no `origin` and an empty span ends the mapping (the instructions that follow have no source).
+
+`scope`, `variable` and the other roles stay unwritten: locals, scopes and types come from the build itself. The rows are
+not part of the interface fingerprint, and a metadata-only image (no code) has no such rows. A reader that does not know
+the tables ignores them; `CampMetadataReader.debugLocationAt` reads one row with its file path and span.
+
 ## `camp.flags` tables
 
 `camp.flags` (set tag `0x43464C47`, major 1, minor 0, preservable) records the project flags a build was made with, so a

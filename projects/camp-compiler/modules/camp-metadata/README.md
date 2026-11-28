@@ -13,6 +13,11 @@ when asked.
 Compiler-created declarations that Camp can name are emitted as ordinary
 declaration rows with explicit origin, addressability, reconstruction, and
 collision contracts; readers never infer those contracts from generated names.
+A module image that carries code also carries its source mapping in `camp.wir-map`
+(`entity`, `origin` and `debug_location` rows written by `buildCampMetadataSourcePointRows`
+from the compiler's instruction map: one `SEQUENCE_POINT` row where a function's source span
+changes). `CampMetadataReader.getDebugLocationCount()` and `debugLocationAt()` read the rows
+with their file path and span, so a module read from disk maps its instructions to source.
 The canonical image retains erased annotations. `projectCampMetadataType` and
 `projectCampMetadataCallable` derive viewer-specific contracts without changing
 that image; inaccessible annotations yield opaque pointer/storage components.

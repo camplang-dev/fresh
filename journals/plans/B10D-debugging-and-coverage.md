@@ -238,6 +238,18 @@ Completion criteria:
 - [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
 - [ ] A commit with trailer `Beta-Stage: B10D.7` is reachable from `HEAD`.
 
+Outcome: Waystone loads every module of a linked program under one session and
+reports `module` on frames, breakpoints and stops (`docs/runtime/loader.md`,
+`debugging.md`). The service keeps one `CompilationDebugMap` per module and
+selects the map per frame; the CLI debug build rebuilds referenced projects with
+debugging and keeps their compilations, so a run in the same process has full
+locals and scopes in every module. Every module `.wir` that carries code writes
+`entity`, `origin` and `debug_location` rows (one `SEQUENCE_POINT` per change of
+source span; `docs/metadata/camp-metadata-v1.md`). Modules read from disk have
+only that line mapping: no consumer builds a debug map from the rows alone yet,
+variables and scopes need the build, and replacement (`camp/reload`) stays
+single-module.
+
 ## B10D.6 — Gate
 
 Depends on B10D.7.
