@@ -237,6 +237,19 @@ atomic move; a published version is never replaced (`version exists`), and a fai
 `campc package yank NAME VERSION --reason TEXT --in DIR` and `unyank NAME VERSION --in DIR` (both take `--dry-run`) mark a version, which blocks only new selection; locks that already
 name it keep working. `https://` feeds are not available yet (queue Q-12).
 
+### Build options in a source (B10P.4)
+
+A `#build` line in the prelude of a source file (before its first token that is not a comment or a `#` line) carries one option in the
+`.campbuild` grammar: `#build --declare FLAG=true`. The options a source may decide are `--declare`/`-d`, `--configure`/`-c`,
+`--requires`, `--use`, `--nostdlib`, `--explicit-requires` and `--implicit-requires`, with a `{CONDITION}` suffix where the option takes
+one; any other option, such as `--name` or a positional source, is a malformed directive. A `#build` line after the prelude is source text.
+The CLI reads each collected source's prelude (the first 16 KB), writes the lines into a pragma document `SOURCE.camp.pragmas.campbuild` and
+puts an `@` line for it at the top of the owning module's build text, so the module's own lines follow the source's and win a conflict.
+The build model flattens the response file, so a diagnostic about a `#build` line names the module's build document, not the source line;
+queue Q-17 option (a) (the build-model loader reading preludes) would locate it in the source. Source: `src/camp_cli_pragmas.camp`,
+`collectCampCliSourcePragmas` in `src/camp_cli_build.camp`. The editor and the language server see the lines too, because they analyze through
+the same universe.
+
 ### Differences from the bootstrap `campc`
 
 - A diagnostic whose position lies in the interface of a referenced module, whether a project reference or a `-r` `.wir`, reads `<interface of NAME>(line,column): error: message [declaration 'X' of module 'NAME']`: the position is measured in the interface text that `campc metadata camp` prints for that module, not in any source file.

@@ -1,0 +1,196 @@
+namespace Camp;
+
+/// `#build` lines: build options written in the prelude of a source file (`compiler/02-build-files-and-pragmas.md`; queue Q-17).
+///
+/// A source's prelude is everything before its first token that is not a comment or a `#` directive line. A line there that
+/// starts with `#build` carries one option in the same grammar as a `.campbuild` line (`#build --declare FLAG=true`). The CLI
+/// turns those lines into a pragma document for the module that selected the source, and puts an `@` line for the document at
+/// the top of the module's build text, so the module's own lines come after the source's and win a conflict. The build model
+/// flattens the response file into the module, so a diagnostic about a `#build` line is reported against the module's build
+/// document, not against the source line (the loader plumbing of queue Q-17 option (a) would locate it in the source).
+///
+/// Only the options a source may reasonably decide for itself are accepted: `--declare`/`-d`, `--configure`/`-c`, `--requires`,
+/// `--use`, `--nostdlib`, `--explicit-requires` and `--implicit-requires`. Anything else, such as an output directory, a name or
+/// a positional source, is written into the pragma document as an option that does not exist, so the build model reports a
+/// malformed directive at that line instead of dropping it.
+
+/// The most bytes of a source that are read to find its prelude.
+internal inline nuint CAMP_CLI_MAX_PRELUDE_BYTES = 16 * 1024;
+
+/// The name of the pragma document for the source whose logical path is [logicalSource].
+internal escaped string campCliPragmaDocumentPath(const char[] logicalSource, within allocator)
+{
+	const char[] suffix = ".pragmas.campbuild";
+	char[] path = new char[logicalSource.length + suffix.length + 1] { ? };
+	if (path.elements == null)
+		return null;
+	nuint length = 0;
+	for (nuint index = 0; index < logicalSource.length; index++)
+		path[length++] = logicalSource[index];
+	for (nuint index = 0; index < suffix.length; index++)
+		path[length++] = suffix[index];
+	path[length] = '\0';
+	return (string)path.elements;
+}
+
+/// Reads the first bytes of the source at [path], enough to hold any prelude.
+internal escaped string readCampCliSourcePrelude(string path, out uint textLength, within allocator)
+{
+	textLength = 0;
+	IoError error = default;
+	FileHandle handle = FileHandle.open(path, READ, OPEN_EXISTING, SHARE_READ, catch error);
+	if (error != default)
+		return null;
+	ulong length = handle.getLength(catch error);
+	if (error != default)
+	{
+		handle.close();
+		return null;
+	}
+	nuint wanted = length > CAMP_CLI_MAX_PRELUDE_BYTES ? CAMP_CLI_MAX_PRELUDE_BYTES : (nuint)length;
+	byte[] bytes = new byte[wanted];
+	if (wanted != 0 && bytes.elements == null)
+	{
+		handle.close();
+		return null;
+	}
+	nuint read = 0;
+	handle.read(bytes, out read, catch error);
+	handle.close();
+	if (error != default)
+	{
+		delete bytes;
+		return null;
+	}
+	char[] text = new char[read + 1];
+	if (text.elements == null)
+	{
+		delete bytes;
+		return null;
+	}
+	for (nuint index = 0; index < read; index++)
+		text[index] = (char)bytes[index];
+	delete bytes;
+	text[read] = '\0';
+	textLength = (uint)read;
+	return (string)text.elements;
+}
+
+bool campCliPragmaOptionIsAllowed(const char[] option)
+{
+	return campCliTextEquals(option, "--declare") || campCliTextEquals(option, "-d") ||
+		campCliTextEquals(option, "--configure") || campCliTextEquals(option, "-c") ||
+		campCliTextEquals(option, "--requires") || campCliTextEquals(option, "--use") ||
+		campCliTextEquals(option, "--nostdlib") || campCliTextEquals(option, "--explicit-requires") ||
+		campCliTextEquals(option, "--implicit-requires");
+}
+
+bool campCliPragmaBlank(char value) => value == ' ' || value == '\t';
+
+/// Writes the body of the `#build` line that starts at [start] and ends at [end], keeping the line's columns.
+void writeCampCliPragmaLine(const char[] source, uint start, uint end, List<char>* pragma)
+{
+	// The `#build` keyword and everything before it become blanks, so a column in the body is a column in the source.
+	uint bodyStart = start + 6;
+	for (uint index = 0; index < bodyStart; index++)
+		pragma.CharWriter.write(" ");
+	uint cursor = bodyStart;
+	while (cursor < end && campCliPragmaBlank(source[cursor]))
+		cursor++;
+	uint optionEnd = cursor;
+	while (optionEnd < end && !campCliPragmaBlank(source[optionEnd]) && source[optionEnd] != '{')
+		optionEnd++;
+	// A line with no option, or a trailing `\r`, is a blank line.
+	uint bodyEnd = end;
+	while (bodyEnd > cursor && (campCliPragmaBlank(source[bodyEnd - 1]) || source[bodyEnd - 1] == '\r'))
+		bodyEnd--;
+	if (cursor == bodyEnd)
+		return;
+	if (!campCliPragmaOptionIsAllowed(source[cursor..optionEnd]))
+	{
+		pragma.CharWriter.write("--option-not-allowed-in-source-prelude");
+		return;
+	}
+	for (uint index = bodyStart; index < cursor; index++)
+		pragma.CharWriter.write(" ");
+	pragma.CharWriter.write(source[cursor..bodyEnd]);
+}
+
+/// Builds the pragma document of [source], or returns null when its prelude has no `#build` line.
+/// @remarks The result is NUL-terminated; [pragmaLength] excludes the terminator.
+internal escaped string campCliSourcePragmaText(const char[] source, out uint pragmaLength, within allocator)
+{
+	pragmaLength = 0;
+	List<char>* pragma = new List<char>() finally delete;
+	bool found = false;
+	bool inBlockComment = false;
+	bool preludeEnded = false;
+	uint lineStart = 0;
+	while (lineStart < source.length && !preludeEnded)
+	{
+		uint lineEnd = lineStart;
+		while (lineEnd < source.length && source[lineEnd] != '\n')
+			lineEnd++;
+		uint cursor = lineStart;
+		bool pragmaLine = false;
+		while (cursor < lineEnd)
+		{
+			char value = source[cursor];
+			if (inBlockComment)
+			{
+				if (value == '*' && cursor + 1 < lineEnd && source[cursor + 1] == '/')
+				{
+					inBlockComment = false;
+					cursor += 2;
+				}
+				else
+					cursor++;
+				continue;
+			}
+			if (campCliPragmaBlank(value) || value == '\r')
+			{
+				cursor++;
+				continue;
+			}
+			if (value == '/' && cursor + 1 < lineEnd && source[cursor + 1] == '/')
+				break;
+			if (value == '/' && cursor + 1 < lineEnd && source[cursor + 1] == '*')
+			{
+				inBlockComment = true;
+				cursor += 2;
+				continue;
+			}
+			if (value == '#')
+			{
+				bool isBuild = cursor + 6 <= lineEnd && campCliTextEquals(source[cursor..cursor + 6], "#build") &&
+					(cursor + 6 == lineEnd || campCliPragmaBlank(source[cursor + 6]) || source[cursor + 6] == '\r');
+				if (isBuild)
+				{
+					writeCampCliPragmaLine(source, cursor, lineEnd, pragma);
+					found = true;
+					pragmaLine = true;
+				}
+				break;
+			}
+			// The first token that is not a comment or a directive ends the prelude.
+			preludeEnded = true;
+			break;
+		}
+		if (preludeEnded)
+			break;
+		if (!pragmaLine)
+			pragma.CharWriter.write(" ");
+		pragma.CharWriter.write("\n");
+		lineStart = lineEnd + 1;
+	}
+	if (!found)
+		return null;
+	char[] text = new char[pragma.Length + 1];
+	if (text.elements == null)
+		return null;
+	for (nuint index = 0; index < pragma.Length; index++)
+		text[index] = pragma.getItem(index);
+	text[pragma.Length] = '\0';
+	pragmaLength = (uint)pragma.Length;
+	return (string)text.elements;
+}
