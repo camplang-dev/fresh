@@ -82,12 +82,12 @@ Tests:
 
 - On macOS: debug overloads, generics, interfaces, closures, async and iterators,
   exceptions, conditions, native traps, cyclic values, moved breakpoints and
-  stale IDs, across modules loaded from `.wir` references.
+  stale IDs.
 
 Completion criteria:
 
-- [ ] Camp breakpoints resolve to exact executable statements, including in
-  referenced modules. They pause with correct logical and physical frames,
+- [ ] Camp breakpoints resolve to exact executable statements. They pause
+  with correct logical and physical frames,
   typed locals, scopes and source origins.
 - [ ] Inspection is bounded, cycle-safe and scoped to its generation and
   stop, and never shows hidden implementation artifacts as Camp
@@ -172,6 +172,47 @@ Completion criteria:
 - [ ] With B9's parity list, the language server now covers every feature the
   bootstrap's server lists.
 - [ ] A commit with trailer `Beta-Stage: B10D.5` is reachable from `HEAD`.
+
+## B10D.7 — Debugging across `.wir` modules
+
+Owner ruling, steering 01 of BETA-027 (2026-11-28): debugging works across
+`.wir` modules. The stage comes after B10D.5 and before the gate, B10D.6,
+which depends on it.
+
+Work:
+
+- A call into a referenced Camp project, loaded as a `.wir` module, is a
+  frame of the one debug session. Breakpoints, stops, stepping, frames and
+  inspection work in that module, using the module index that the debugger
+  already carries.
+- Every Camp `.wir` writes its `DEBUG_LOCATION` rows, so a module read from
+  disk has its source mapping.
+- Update Waystone's `docs/runtime/loader.md` ("Debugging and replacement
+  stay single-module") and `docs/runtime/debugging.md` where they are
+  affected.
+- Native modules stay opaque, even one compiled from Camp. Calls into one
+  step over, and its source breakpoints are unverified with a reason.
+- Remove the DAP adapter's refusal of a project with references.
+
+Tests:
+
+- On macOS: breakpoints, stops, stepping, frames, variables and stale
+  identities across modules loaded from `.wir` references, and the
+  opacity of a native module.
+
+Completion criteria:
+
+- [ ] Camp breakpoints resolve to exact executable statements in referenced
+  `.wir` modules. They pause with correct logical and physical frames, typed
+  locals, scopes and source origins, and a step crosses a module call.
+- [ ] A native module stays opaque: calls step over it, and its source
+  breakpoints are unverified with a reason.
+- [ ] The adapter accepts a project with references.
+- [ ] The commit records that every module's bytes changed because of
+  `DEBUG_LOCATION` and a new output-comparison baseline, and every other
+  difference is intended.
+- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
+- [ ] A commit with trailer `Beta-Stage: B10D.7` is reachable from `HEAD`.
 
 ## B10D.6 — Gate
 
