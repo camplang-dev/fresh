@@ -1,7 +1,8 @@
 # B10N. Native Artifacts
 
 Status: sub-segment 3 of 4 of B10 (owner decision, 2026-11-19)  
-Depends on: B10P  
+Depends on: B9; the package path of B10N.7, and B10N.9, depend on
+B10P (owner decision, 2026-11-25)\
 Canonical references: compiler Sections 11, 15 and 18; program Sections 11–13
 and gates P4.4–P4.6; Waystone Section 11
 

@@ -18,7 +18,9 @@ needs before self-hosting:
 
 ## Sub-segments
 
-They run in this order. Each has its own plan, its own gate and its own B0
+B10D and B10P run in that order. B10N runs beside them, and only its
+package-dependent parts wait for B10P (owner decision, 2026-11-25).
+B10F follows all three. Each has its own plan, its own gate and its own B0
 table.
 
 | Sub-segment | Plan | Result |
