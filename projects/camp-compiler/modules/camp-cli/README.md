@@ -12,6 +12,15 @@ opens a workspace, and projects syntax, compilation, and diagnostic queries.
 documents in place of the files on disk, and it returns a `CampCliEditorProject` that holds the `ProjectAnalysis`. The
 language server (`camp-lsp`) is its consumer; `campCliProjectListsFile` says whether a build file lists a source file.
 
+## Debugger entry
+
+`openCampCliDebugProgram` (`src/camp_cli_debug.camp`) is the build a debug adapter needs: it runs `run PROJECT` (or `test
+PROJECT --filter ID` for one test) with debugging on through the same command code as `campc`, and, instead of running
+the result, hands the compilation to a `CampCliDebugProgram` together with the service and workspace it was built in and
+the path on disk of each source of the build. `findPhysicalPath` and `findLogicalPath` translate between the build's paths
+and the editor's. The program owns all of it; the debug session over its compilation must be destroyed first. `camp-dap`
+is its consumer.
+
 ## Build and run
 
 ```sh

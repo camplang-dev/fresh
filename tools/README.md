@@ -132,6 +132,12 @@ artifacts only (`campc`, `campc.stamp`, `std.wir`), and `lib/std` holds nothing 
   folder (`tmp/smoke-lsp`). With no argument it tests `bin/camp-lsp`. `build-release` builds the Release `camp-lsp`, runs
   this on the staged copy, and installs it as `bin/camp-lsp` only when it passes. The `.sh` needs `python3`.
 
+- `smoke-dap.sh [PATH]` (`smoke-dap.ps1 -Adapter PATH`) drives a `camp-dap` executable over real pipes: initialize, launch a
+  small project, set a breakpoint, run to it, read the stack, the locals and an evaluation, continue to the program's exit,
+  disconnect, exit code 0 (scratch folder `tmp/smoke-dap`). With no argument it tests `bin/camp-dap`. `build-release`
+  builds the Release `camp-dap`, runs this on the staged copy, and installs it as `bin/camp-dap` only when it passes. The
+  `.sh` needs `python3`.
+
 - `lsp-pass-project.sh DIR` (`lsp-pass-project.ps1 DIR`) writes the project of the hands-on language server pass into `DIR`,
   which must be outside the checkout and must not exist: an app and a library it references, a test source with
   `TEST_MODULE` (one passing test, one failing, one the runner cannot call), a documented function, a generator, and a

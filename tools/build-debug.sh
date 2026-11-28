@@ -13,7 +13,7 @@
 # The bootstrap compiler is the first of: CAMP_BOOTSTRAP_TOOL, the first line of local/bootstrap-tool, campc on the path.
 set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-plan=(camp-core camp-syntax camp-build camp-target camp-workspace camp-service camp-cli campc camp-lsp camp-lsp-main wstn-core std-lib)
+plan=(camp-core camp-syntax camp-build camp-target camp-workspace camp-service camp-cli campc camp-lsp camp-lsp-main camp-dap camp-dap-main wstn-core std-lib)
 if [ "${1:-}" = "--plan" ]; then
 	printf '%s\n' "${plan[@]}"
 	exit 0

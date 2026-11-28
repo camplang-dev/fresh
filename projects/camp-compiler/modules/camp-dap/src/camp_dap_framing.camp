@@ -1,0 +1,210 @@
+namespace Camp;
+
+/// The most body bytes the server accepts in one message.
+public inline uint DAP_MAX_BODY_BYTES = 16777216;
+
+/// The most header bytes the server buffers while it waits for the blank line that ends them.
+inline uint DAP_MAX_HEADER_BYTES = 8192;
+
+/// What [DapFrameReader.next] found.
+public enum DapFrameStatus
+{
+	/// The buffered input holds no complete message yet.
+	NEED_MORE,
+	/// One message body was copied out.
+	FRAME,
+	/// A header block had no valid `Content-Length`; the block was discarded.
+	BAD_HEADER,
+	/// A message declared a body over [DAP_MAX_BODY_BYTES]; its header was discarded and its body is skipped as it arrives.
+	TOO_LARGE,
+}
+
+/// Cuts a byte stream of `Content-Length` frames into message bodies.
+/// @remarks The reader buffers what [append] gives it, so a message may arrive in any number of pieces. A bad header
+/// block or an oversized message is reported once and the reader resynchronizes at the next header block; it never
+/// ends the stream.
+public escaped class DapFrameReader
+{
+	List<char>* buffer;
+	nuint cursor;
+	nuint skipRemaining;
+
+	/// Creates a reader with no buffered input.
+	public DapFrameReader(within this.allocator)
+	{
+		this.buffer = new List<char>();
+		this.cursor = 0;
+		this.skipRemaining = 0;
+	}
+
+	public ~DapFrameReader()
+	{
+		within (this.allocator) delete this.buffer;
+	}
+
+	/// Adds input bytes to the buffer.
+	/// - bytes: The bytes read from the client.
+	public void append(const char[] bytes)
+	{
+		this.buffer.addRange(bytes);
+	}
+
+	/// Returns the number of buffered bytes that have not been consumed.
+	public nuint getBufferedLength()
+	{
+		return this.buffer.getLength() - this.cursor;
+	}
+
+	/// Takes the next complete message out of the buffer.
+	/// - body: Receives the body of a [DapFrameStatus.FRAME]; it is cleared first.
+	public DapFrameStatus next(List<char>* body)
+	{
+		body.clear();
+		while (true)
+		{
+			nuint length = this.buffer.getLength();
+			if (this.skipRemaining != 0)
+			{
+				nuint available = length - this.cursor;
+				nuint skipped = available < this.skipRemaining ? available : this.skipRemaining;
+				this.cursor += skipped;
+				this.skipRemaining -= skipped;
+				if (this.skipRemaining != 0)
+				{
+					this.compact();
+					return NEED_MORE;
+				}
+				continue;
+			}
+			if (this.cursor >= length)
+			{
+				this.compact();
+				return NEED_MORE;
+			}
+			const char* start = this.buffer.getAddressOf(this.cursor);
+			const char[] window = { .elements = start, .length = length - this.cursor };
+			nuint blank = findDapHeaderEnd(window);
+			if (blank == nuint.MAX)
+			{
+				if (window.length > DAP_MAX_HEADER_BYTES)
+				{
+					// Garbage that never forms a header block: drop it, keeping a tail that could start one.
+					this.cursor = length - 3;
+					this.compact();
+					return BAD_HEADER;
+				}
+				this.compact();
+				return NEED_MORE;
+			}
+			nuint bodyStart = blank + 4;
+			nuint declared = 0;
+			bool valid = readDapContentLength(window[..blank], out declared);
+			if (!valid)
+			{
+				this.cursor += bodyStart;
+				return BAD_HEADER;
+			}
+			if (declared > DAP_MAX_BODY_BYTES)
+			{
+				this.cursor += bodyStart;
+				this.skipRemaining = declared;
+				return TOO_LARGE;
+			}
+			if (window.length - bodyStart < declared)
+			{
+				this.compact();
+				return NEED_MORE;
+			}
+			body.addRange(window[bodyStart..(bodyStart + declared)]);
+			this.cursor += bodyStart + declared;
+			return FRAME;
+		}
+		return NEED_MORE;
+	}
+
+	// Drops the consumed prefix once it is the larger part of the buffer.
+	void compact()
+	{
+		if (this.cursor == 0)
+			return;
+		nuint length = this.buffer.getLength();
+		if (this.cursor >= length)
+		{
+			this.buffer.clear();
+			this.cursor = 0;
+		}
+		else if (this.cursor >= length / 2)
+		{
+			this.buffer.removeRange(0, this.cursor);
+			this.cursor = 0;
+		}
+	}
+}
+
+// Returns the offset of the first CR LF CR LF in [data], or nuint.MAX.
+nuint findDapHeaderEnd(const char[] data)
+{
+	if (data.length < 4)
+		return nuint.MAX;
+	for (nuint at = 0; at + 4 <= data.length; at++)
+		if (data[at] == '\r' && data[at + 1] == '\n' && data[at + 2] == '\r' && data[at + 3] == '\n')
+			return at;
+	return nuint.MAX;
+}
+
+char lowerDapAscii(char value)
+{
+	return value >= 'A' && value <= 'Z' ? (char)(value + 32) : value;
+}
+
+// Finds the `Content-Length` line of a header block (any other line is ignored, as the protocol allows).
+bool readDapContentLength(const char[] headers, out nuint value)
+{
+	value = 0;
+	const char[] name = "content-length:";
+	nuint lineStart = 0;
+	bool found = false;
+	while (lineStart < headers.length)
+	{
+		nuint lineEnd = lineStart;
+		while (lineEnd < headers.length && headers[lineEnd] != '\r')
+			lineEnd++;
+		const char[] line = headers[lineStart..lineEnd];
+		bool matches = line.length >= name.length;
+		for (nuint index = 0; matches && index < name.length; index++)
+			if (lowerDapAscii(line[index]) != name[index])
+				matches = false;
+		if (matches)
+		{
+			if (found)
+				return false;
+			found = true;
+			nuint at = name.length;
+			while (at < line.length && (line[at] == ' ' || line[at] == '\t'))
+				at++;
+			if (at == line.length)
+				return false;
+			nuint number = 0;
+			for (; at < line.length; at++)
+			{
+				if (line[at] < '0' || line[at] > '9')
+				{
+					// Trailing blanks are tolerated.
+					while (at < line.length && (line[at] == ' ' || line[at] == '\t'))
+						at++;
+					if (at != line.length)
+						return false;
+					break;
+				}
+				// A length far past the limit saturates, so it is reported as too large and cannot overflow.
+				if (number <= 200000000)
+					number = number * 10 + (nuint)(line[at] - '0');
+				else
+					number = 2000000001;
+			}
+			value = number;
+		}
+		lineStart = lineEnd + 2;
+	}
+	return found;
+}
