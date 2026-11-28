@@ -34,7 +34,8 @@ public struct CompilationCoverageRecord
 	uint file;
 	/// The 1-based source line.
 	uint line;
-	/// The 1-based column of a branch, and zero for a line or a function.
+	/// The 1-based column of a branch; for a function, one more than the number of its qualified name in
+	/// [CompilationCoverage.pathOf]; zero for a line.
 	uint column;
 	/// How often the region ran; for a branch, how often it was taken.
 	uint hits;
@@ -122,6 +123,8 @@ public escaped class CompilationCoverage
 		{
 			CompilationCoverageRecord record = (*other.records.at(index));
 			record.file = this.findPath(other.pathOf(record.file), true);
+			if (record.kind == CompilationCoverageKind.FUNCTION && record.column != 0)
+				record.column = this.findPath(other.pathOf(record.column - 1), true) + 1;
 			if (!this.add(record))
 				complete = false;
 		}
@@ -285,10 +288,23 @@ public escaped class CompilationCoverage
 			return path < 0;
 		if (a.line != b.line)
 			return a.line < b.line;
-		if (a.column != b.column)
-			return a.column < b.column;
 		if (a.kind != b.kind)
 			return (byte)a.kind < (byte)b.kind;
+		if (a.kind == CompilationCoverageKind.FUNCTION)
+		{
+			// A function's column is the number of its name, which depends on arrival order; its name does not.
+			const char[] leftName = default;
+			const char[] rightName = default;
+			if (a.column != 0)
+				leftName = this.pathOf(a.column - 1);
+			if (b.column != 0)
+				rightName = this.pathOf(b.column - 1);
+			int name = coverageTextCompare(leftName, rightName);
+			if (name != 0)
+				return name < 0;
+		}
+		else if (a.column != b.column)
+			return a.column < b.column;
 		return (byte)a.origin < (byte)b.origin;
 	}
 }
@@ -341,6 +357,50 @@ CompilationCoverageOrigin coverageOriginOf(const SymbolIndex* symbols, SymbolId 
 	return CompilationCoverageOrigin.IMPLEMENTATION;
 }
 
+inline uint COVERAGE_NAME_CAPACITY = 256;
+
+// Writes the qualified name of [symbol] into [name]: its enclosing namespaces and types, then its own name.
+uint coverageQualifiedName(const SymbolIndex* symbols, SymbolId symbol, char[] name)
+{
+	fixed SymbolDescriptor[8] chain = default;
+	uint depth = 0;
+	SymbolId current = symbol;
+	while ((uint)current != 0 && (uint)current <= symbols.getSymbolCount() && depth < chain.length)
+	{
+		chain[depth] = symbols.getSymbol((uint)current - 1);
+		current = chain[depth].owner;
+		depth++;
+	}
+	uint length = 0;
+	for (uint index = depth; index != 0; index--)
+	{
+		if (length != 0)
+			length = coverageAppend(name, length, "::");
+		length = coverageAppend(name, length, chain[index - 1].name);
+	}
+	return length;
+}
+
+uint coverageAppend(char[] destination, uint length, const char[] text)
+{
+	for (nuint index = 0; index < text.length && length < destination.length; index++)
+		destination[length++] = text[index];
+	return length;
+}
+
+// Reports whether [symbol] or a declaration enclosing it is one of the symbols marked as test code.
+bool coverageIsTestCode(const SymbolIndex* symbols, bool[] marked, SymbolId symbol)
+{
+	SymbolId current = symbol;
+	for (uint depth = 0; depth < 8 && (uint)current != 0 && (uint)current <= symbols.getSymbolCount(); depth++)
+	{
+		if (marked[(uint)current - 1])
+			return true;
+		current = symbols.getSymbol((uint)current - 1).owner;
+	}
+	return false;
+}
+
 // Holds the line index of one document, built when the first of its instructions is read.
 struct CompilationCoverageLines
 {
@@ -357,6 +417,10 @@ struct CompilationCoverageGroup
 	// The first located instruction names the function.
 	bool located;
 	CompilationCoverageRecord named;
+	// Set for a test declaration, which no coverage counts.
+	bool skip;
+	fixed char[COVERAGE_NAME_CAPACITY] nameCharacters;
+	uint nameLength;
 }
 
 // Reads the instruction counters of one finished run and adds them to [coverage] as line, function and branch records of
@@ -384,6 +448,26 @@ internal bool compilationCollectCoverage(
 		return false;
 	for (uint index = 0; index < documents; index++)
 		lines[index].index = null;
+	// Declarations written with @test, @factorytest or @testonly are not coverage subjects.
+	bool[] marked = new bool[symbols.getSymbolCount()];
+	if (marked.elements == null && symbols.getSymbolCount() != 0)
+	{
+		delete lines;
+		return false;
+	}
+	for (uint index = 0; index < marked.length; index++)
+		marked[index] = false;
+	for (uint index = 0; index < compilation.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor signature = compilation.signatures.getSignatureAt(index);
+		uint owner = (uint)signature.getSymbol();
+		SemanticAttributeDescriptor attribute = default;
+		if (owner != 0 && owner <= marked.length
+			&& (compilationTestFindAttribute(compilation.signatures, signature, "test", out attribute)
+				|| compilationTestFindAttribute(compilation.signatures, signature, "factorytest", out attribute)
+				|| compilationTestFindAttribute(compilation.signatures, signature, "testonly", out attribute)))
+			marked[owner - 1] = true;
+	}
 	bool complete = true;
 	CompilationCoverageGroup group = default;
 	group.function = uint.MAX;
@@ -405,6 +489,8 @@ internal bool compilationCollectCoverage(
 				group.function = row.function;
 			}
 			if (!row.active)
+				continue;
+			if (group.skip)
 				continue;
 			if (row.pc == 0)
 				group.entryHits = row.hits;
@@ -450,8 +536,22 @@ internal bool compilationCollectCoverage(
 			CompilationCoverageOrigin origin = coverageOriginOf(symbols, row.causeSymbol);
 			if (!group.located)
 			{
+				if (coverageIsTestCode(symbols, marked[..], row.causeSymbol))
+				{
+					group.skip = true;
+					continue;
+				}
 				group.located = true;
-				group.named = { CompilationCoverageKind.FUNCTION, origin, file, position.line + 1, 0, 0, 0 };
+				group.nameLength = coverageQualifiedName(symbols, row.causeSymbol, group.nameCharacters[..]);
+				// The function is placed where its name is written, not at its first instruction.
+				SourcePosition declared = position;
+				if ((uint)row.causeSymbol != 0 && (uint)row.causeSymbol <= symbols.getSymbolCount())
+				{
+					SymbolDescriptor owner = symbols.getSymbol((uint)row.causeSymbol - 1);
+					if (owner.document == row.location.document)
+						declared = lines[tree].index.positionAt(source, owner.nameSpan.start);
+				}
+				group.named = { CompilationCoverageKind.FUNCTION, origin, file, declared.line + 1, 0, 0, 0 };
 			}
 			if (!compilationRaiseCoverageLine(&group, origin, file, position.line + 1, row.hits))
 				complete = false;
@@ -473,6 +573,7 @@ internal bool compilationCollectCoverage(
 			delete lines[index].index;
 	if (lines.elements != null)
 		delete lines;
+	delete marked;
 	group.lines.release();
 	coverage.finishRun();
 	return complete;
@@ -509,6 +610,8 @@ bool compilationFlushCoverageGroup(CompilationCoverage* coverage, CompilationCov
 	{
 		CompilationCoverageRecord function = group.named;
 		function.hits = group.entryHits;
+		uint name = coverage.findPath(group.nameCharacters[..group.nameLength], true);
+		function.column = name == uint.MAX ? 0 : name + 1;
 		if (!coverage.add(function))
 			complete = false;
 	}
@@ -520,6 +623,7 @@ bool compilationFlushCoverageGroup(CompilationCoverage* coverage, CompilationCov
 	}
 	group.lines.clear();
 	group.located = false;
+	group.skip = false;
 	group.entryHits = 0;
 	return complete;
 }
