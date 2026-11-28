@@ -46,16 +46,26 @@ Tests:
 
 Completion criteria:
 
-- [ ] Exact coverage counts match committed fixtures and exclude code that is
+- [x] Exact coverage counts match committed fixtures and exclude code that is
   inactive on the host from the denominator.
-- [ ] Instrumented and ordinary runs give identical program results, traps,
+- [x] Instrumented and ordinary runs give identical program results, traps,
   cleanup and visible behavior.
-- [ ] Merge identity and overflow behavior are deterministic and bounded, and
+- [x] Merge identity and overflow behavior are deterministic and bounded, and
   keep the authored, expanded and implementation origin categories.
-- [ ] `campc cover` accepts the bootstrap's applicable options and documents
+- [x] `campc cover` accepts the bootstrap's applicable options and documents
   each difference.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10D.1` is reachable from `HEAD`.
+- [x] PC-1 to PC-4 (B9, "Portability checks") pass.
+- [x] A commit with trailer `Beta-Stage: B10D.1` is reachable from `HEAD`.
+
+Outcome: delivered on macOS in the stage commit (Beta-Stage: B10D.1). Waystone counts hits and jumps per
+instruction behind a per-module switch (`docs/runtime/coverage.md`); camp-wir turns them into rows through the
+instruction maps; camp-service accumulates line, function and branch records with the authored, expanded and
+implementation origin (`CompilationCoverage`, saturating, bounded, merged by region identity); `campc cover` writes
+`camp.coverage-results` JSON, LCOV and the `coverage summary:` line, and the camp-cli README lists the differences
+from the bootstrap (subject `self` only, no coverage-map CSV, extra branch and origin fields). Code that the
+selected facts make inactive is left out of the denominator. PC-1 to PC-4, `tools/validate.sh` and the output
+comparison (1053 inputs, 0 differ) passed; Windows and WSL were not touched. Left to tickets: bounded traces
+(`f1e1`), async and replacement-generation coverage, subjects other than `self`, `SWITCH` arms (`c0a5`, `d0c8`).
 
 ## B10D.2 — Camp source debugger and typed inspector (old B10.4)
 
