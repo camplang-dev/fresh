@@ -158,8 +158,8 @@ provider. Providers are opened once per execution session. A foreign
 exist in exactly one active provider. Portable WIR records the logical import
 for selection by its consumer. The build-argument grammar
 also reserves `--link`/`-l`, `--framework`/`-f`, `--reference`/`-r`,
-`--use`, and `--include`; each currently gives an explicit owning-stage
-diagnostic rather than being ignored (`--use`: B10P; `-l`/`-f`: B10N). `-r`/`--reference` binds a compiled `.wir` (below). In a build file the same
+`--use` on the command line, and `--include`; each currently gives an explicit owning-stage
+diagnostic rather than being ignored (command-line `--use`: B10P; `-l`/`-f`: B10N). `-r`/`--reference` binds a compiled `.wir` (below). In a build file the same
 checks are reported at the directive as `file(line,column): error: message`: `--project-reference` takes only a
 `.campbuild`, `-r` only a `.wir`, and a missing referenced build file is named. `--project-reference` takes the forms
 the bootstrap documents (dev docs 02, "Project References In Build Files"): the `.campbuild` file, the path without
@@ -211,7 +211,7 @@ never overwrites: an existing `NAME` is reported and left alone. The project run
 ### Differences from the bootstrap `campc`
 
 - A diagnostic whose position lies in the interface of a referenced module, whether a project reference or a `-r` `.wir`, reads `<interface of NAME>(line,column): error: message [declaration 'X' of module 'NAME']`: the position is measured in the interface text that `campc metadata camp` prints for that module, not in any source file.
-- `-r`/`--reference PATH.wir` (and a `--reference` directive in the root's build file, relative to it) binds the interface a compiled `.wir` records: calls into it become imports of its module, and the file is never rebuilt. A file that is missing, unreadable, corrupt, of another format or nameless, a project given to `-r`, or a module name two references share is an error naming the file and the fix. The `.wir`'s content hash joins the build fingerprint of every project of the build. `run` and `test` load every `-r` file beside the program (B9.6). `--use` is rejected until B10P; `--link`/`--framework` until B10N.
+- `-r`/`--reference PATH.wir` (and a `--reference` directive in the root's build file, relative to it) binds the interface a compiled `.wir` records: calls into it become imports of its module, and the file is never rebuilt. A file that is missing, unreadable, corrupt, of another format or nameless, a project given to `-r`, or a module name two references share is an error naming the file and the fix. The `.wir`'s content hash joins the build fingerprint of every project of the build. `run` and `test` load every `-r` file beside the program (B9.6). A `--use NAME[@VERSION]` directive in the root's build file binds the locked, installed package of that name: the CLI reads `packages.ini` beside the build file, verifies `cache/pkg/NAME/VERSION` against the lock, the request and this compiler's contracts (identity, version, `.wir` content hash, Camp/API-schema/WIR-format majors), and then treats its portable `.wir` like an `-r` file. It never restores, downloads or writes: a missing lock or entry, an unmet request, a corrupt image or another contract is an error that names `campc restore`. A conditional `--use` and the command-line `--use` are not supported yet (B10P.2); `--link`/`--framework` wait for B10N.
 - There is no `check` command: use `build -o`.
 - `build` requires `-o FILE.wir` and takes no `--target`; the bootstrap's `build` writes native artifacts.
 - `init` has no `--template` or `--list`: it writes the one starter project.
