@@ -189,8 +189,13 @@ an earlier stop returns `STALE_STOP`. `copyVariables` lists the parameters and l
 types and values; `copyChildren` expands a struct, class, fixed array or pointer one level at a time, bounded by
 `DEBUG_CHILD_LIMIT`, `DEBUG_PATH_LIMIT` and `DEBUG_VALUE_BYTE_LIMIT`, lists only declared fields (never slots the compiler
 adds), and marks a pointer that returns to memory already on the path as `CYCLE`. Field offsets and sizes come from the
-module as bound at startup, so the session lays out an aggregate the way the running target does. The debugger is
-single-module for now: calls into referenced modules run nested without a debugger (debugging across `.wir` modules is stage B10D.7).
+module as bound at startup, so the session lays out an aggregate the way the running target does. A call into a referenced module that was
+loaded as its own `.wir` is a frame of the same session: `CompilationDebugSession.addReference(name, compilation)` hands the
+session the module's own debug build (a `CompilationReferenceSet` built with `debug` keeps it: `getDebugCompilation`), and its
+frames, breakpoints, steps, locals and fields then read through that module's source map. Every frame, breakpoint location and
+step names its module by initialization index (`DebugFrame.module`; a function identity names a function of that module only).
+A referenced module the session was not told about stays opaque: its frames read as generated code, a step passes over its calls,
+and a breakpoint in its sources stays `PENDING` with its reason. A native library is never a frame: calls into it step over.
 A breakpoint in code the executing target leaves out (`CompilationDebugSession.copyInactiveLines`) is accepted and reported
 `INACTIVE` with a reason naming the target, never refused. A trap leaves a stop whose frames and values stay readable until
 the next command, which ends the run (`TRAP`).
@@ -213,7 +218,7 @@ new code and counted as verified, moved or lost. Anything a running program cann
 global, read-only data, import, export or set of functions, which includes edits that add a lambda, a capture or an expansion,
 or change what the configuration makes available) answers `RESTART_REQUIRED` with the reasons in `DebugReplacement.issues`
 before anything changes: the old generation, the stop and the breakpoints stay as they were. The session keeps at most
-`DEBUG_GENERATION_LIMIT` generations and refuses a program that references other modules.
+`DEBUG_GENERATION_LIMIT` generations and refuses a program that references other modules: replacement stays with the entry module.
 
 **Execution.** `camp_service_execution.camp` is the only file of this module that names a
 resolved target (design note section 5, PC-1; owner ruling of 2026-11-21). After the portable
