@@ -142,12 +142,15 @@ target's layout.
 Both commands accept repeatable `--waystone-extension PATH`,
 repeatable `--import [NAME=]LIBRARY`, `-d`/`--declare NAME=EXPRESSION`,
 `-c`/`--configure NAME=EXPRESSION`, and `--budget BYTES`. `--import` supplies
-an interpreter-only provider: an omitted name is the basename through its first
-dot, and a build-file import is selected only after its final configuration
-predicate is true. Providers are opened once per execution session; a foreign
+a native provider. An omitted name defaults to the basename through its first
+dot, and a build-file import is selected only when its final configuration
+predicate is true. `BUILD_AOT` applies only to native import conditions.
+It is true when building a native artifact and false when interpreting.
+Use `--import{!BUILD_AOT} NAME=LIBRARY` in a build file for an interpreter-only
+provider. Providers are opened once per execution session. A foreign
 `@import("name")` selects a provider, while an unqualified foreign symbol must
-exist in exactly one active provider. `--import` does not encode a linker
-dependency in portable WIR and has no AOT meaning. The build-argument grammar
+exist in exactly one active provider. Portable WIR records the logical import
+for selection by its consumer. The build-argument grammar
 also reserves `--link`/`-l`, `--framework`/`-f`, `--reference`/`-r`,
 `--use`, and `--include`; each currently gives an explicit owning-stage
 diagnostic rather than being ignored (`--use`: B10P; `-l`/`-f`: B10N). `-r`/`--reference` binds a compiled `.wir` (below). In a build file the same
