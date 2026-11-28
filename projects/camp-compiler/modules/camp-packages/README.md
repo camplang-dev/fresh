@@ -53,3 +53,15 @@ content hash), and nothing of an unselected conditional `--use`, of `src/`, `doc
 A service `--budget` does not bound this: sixteen packages built under 300 KB, so the figure is not part of the contract.
 Tests: `cliUseConsumesManyPackages`, `cliUseFollowsAPackagesOwnDependencies`, `cliUseConsumesAnInstalledLockedPackage`
 (conditional selection).
+
+## Packing and publishing (B10P.3)
+
+`readPackageAuthoring` reads a project's authoring `package.ini` strictly (only `name`, `identity`, `version`, `description`,
+`license`, `source-url`, `include-source`, `include-docs`, each once). `assemblePackageArchive` turns the authoring text, the build
+text, the built portable `.wir` and the optional files into the deterministic archive: `package.ini` first, every other path in
+ascending byte order, stored-only, fixed DOS date, no path, time, user or host, so identical inputs give identical bytes and hash on
+every host. The published manifest lists every `--use` of the build file as `use=`, and a build file that references a project or a
+`.wir` outside itself is refused (D3). `mintPackageIdentity` makes the 128-bit identity when the author has none.
+`publishPackageArchive`, `yankPackageVersion` and `verifyPackageArchiveFile` work on a directory feed under the exclusive
+`<feed>/.publish` lock file: the archive and then the catalog (with a higher serial) are written by atomic move, a published version is
+never replaced, and a failed or interrupted publish leaves no catalog line that names a missing archive.

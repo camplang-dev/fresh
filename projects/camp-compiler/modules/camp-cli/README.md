@@ -219,7 +219,23 @@ list, and writes `packages.ini` last. `--offline` uses only the project's cache;
 A bad cache entry is moved to `cache/pkg/.bad`, never deleted. The per-source catalog serial and every listed archive hash are kept
 in `cache/feeds/SOURCE/NAME`, so a rolled-back catalog or a changed listed hash is refused. `build`, `run` and `test` never restore;
 a missing or mismatched entry is an error that names this command. `--use-source` takes one `NAME=LOCATION` token (queue Q-10);
-`https://` feeds are refused with a message until B10P.3.
+`https://` feeds are refused with a message (queue Q-12).
+
+### Package (B10P.3)
+
+`campc package PROJECT.campbuild [-o DIR] [--dry-run]` builds the project and packs `NAME_VERSION.campkg` (default directory `bin` beside the
+project). The project's `package.ini` beside the build file is the authoring manifest: `name`, `version`, optional `identity`,
+`description`, `license`, `source-url`, `include-source` (every `.camp` and `.campbuild` under the project, as `src/...`) and
+`include-docs` (`docs/**`, `LICENSE`, `README.md`); an unknown or repeated key is refused, so a secret cannot ride along. Hidden
+entries and `bin`, `cache`, `tmp` and `obj` are never packed. A package may not use `--reference` or `--project-reference` (D3): package
+the dependency and `--use` it. The project's `--name` must be the package's name. The archive records no path, time, user or host, so
+the same inputs give the same bytes on every host. A missing `identity` is minted once and written into `package.ini` (queue Q-13);
+`--dry-run` builds nothing and writes nothing.
+`campc package verify ARCHIVE` checks an archive the way restore does. `campc package publish ARCHIVE --to DIR` adds the version to a
+directory feed under an exclusive `.publish` lock file, writing the archive, then the version's catalog line and a new serial, each by
+atomic move; a published version is never replaced (`version exists`), and a failed publish leaves no partial package.
+`campc package yank NAME VERSION --reason TEXT --in DIR` and `unyank NAME VERSION --in DIR` (both take `--dry-run`) mark a version, which blocks only new selection; locks that already
+name it keep working. `https://` feeds are not available yet (queue Q-12).
 
 ### Differences from the bootstrap `campc`
 
