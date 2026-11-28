@@ -21,6 +21,12 @@ the path on disk of each source of the build. `findPhysicalPath` and `findLogica
 and the editor's. The program owns all of it; the debug session over its compilation must be destroyed first. `camp-dap`
 is its consumer.
 
+A project that references other projects builds each of them with debugging too: a referenced build is always rebuilt (no
+up-to-date shortcut), writes its module `.wir` as any build does, and keeps its compilation in the program, with its sources'
+paths and the module name it is loaded under (`getReferenceCount`, `getReferenceCompilation`, `getReferenceName`).
+`addReferences(session)` hands them to the debug session, which maps the frames of those modules to source. The debugger keeps
+at most `DEBUG_MODULE_LIMIT` referenced builds.
+
 ## Build and run
 
 ```sh

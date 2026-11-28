@@ -55,7 +55,7 @@ the mapping between protocol ids and the identities of the session.
   the program runs; a pause would need a thread.
 - `exceptionInfo`, `disassemble`: Waystone exposes no per-function instruction listing to the service.
 - Conditional breakpoints, hit counts, log points and exception or function breakpoints.
-- Program arguments, `attach`, and a project that references other modules (the service refuses edit and continue for it).
+- Program arguments and `attach`. Edit and continue (`camp/reload`) is refused for a project that references other modules; every other request works across the modules of the program, whose frames, breakpoints, steps and locals read through each module's own build.
 
 ## Ids
 
