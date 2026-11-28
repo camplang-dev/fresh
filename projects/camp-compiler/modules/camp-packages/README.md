@@ -65,3 +65,14 @@ every host. The published manifest lists every `--use` of the build file as `use
 `publishPackageArchive`, `yankPackageVersion` and `verifyPackageArchiveFile` work on a directory feed under the exclusive
 `<feed>/.publish` lock file: the archive and then the catalog (with a higher serial) are written by atomic move, a published version is
 never replaced, and a failed or interrupted publish leaves no catalog line that names a missing archive.
+
+### Network feeds and the transport
+
+The standard library has no network API, so reading an `https://` (or loopback `http://`) feed needs one thing from the host: a
+`PackageTransport`, which fetches one file of a feed. Everything else is policy in `fetchPackageFeedFile`, tested against a fake
+transport: the bearer token (`CAMP_SOURCE_TOKEN_<NAME>`, from the environment only) goes to an `https://` source and never to an
+`http://` one; a 401 or 403 is `source requires a credential` naming the variable, with no retry; a failure that may pass (timeout,
+429, 5xx) is fetched again up to `PACKAGE_FETCH_ATTEMPTS` times; a body of another length than the source announced counts as such a
+failure; a file over its limit (`PACKAGE_CATALOG_MAX_BYTES`, `PACKAGE_ARCHIVE_MAX_BYTES`) is refused; a changed body fails the
+archive hash as for a directory feed. `PackageRestoreRequest.transport` is null in every shipped host until a real client exists
+(queue Q-12); then `restore` says `https sources are not available in this build`.

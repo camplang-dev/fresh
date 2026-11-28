@@ -10,7 +10,7 @@ namespace Camp;
 public struct PackageSourceSpec
 {
 	const char[] name;
-	/// A directory feed path. `https://` feeds are refused by this build with a message that says so.
+	/// A directory feed path, or an `https://` address (or a loopback `http://` one) read through [PackageRestoreRequest.transport].
 	const char[] location;
 }
 
@@ -29,6 +29,8 @@ public struct PackageRestoreRequest
 	bool offline;
 	/// Say what would be read and written and write nothing.
 	bool dryRun;
+	/// The host's way to read a network feed, or null: then a network source is reported as not available.
+	PackageTransport* transport;
 }
 
 internal inline uint PACKAGE_RESTORE_MAX_PACKAGES = 64;
@@ -329,6 +331,70 @@ internal bool restorePackage(
 	return fetchPackage(state, name, request, locked, lockedVersion, lockedIdentity, lockedWirHash, lockedArchive, depth, requester);
 }
 
+/// Reports why a file of a feed could not be read, naming the one action that fixes it.
+internal void failPackageFetch(PackageRestoreState* state, const char[] name, PackageSourceSpec source, PackageFetchOutcome outcome)
+{
+	if (outcome == PackageFetchOutcome.CREDENTIAL_REQUIRED)
+	{
+		fixed char[160] variable = default;
+		nuint length = packageSourceTokenVariable(source.name, variable[..]);
+		state.error.write("campc: error: restore ");
+		state.error.write(name);
+		state.error.write(": source ");
+		state.error.write(source.name);
+		state.error.write(" requires a credential: set ");
+		if (length == 0)
+			state.error.write("CAMP_SOURCE_TOKEN_<NAME>");
+		else
+			state.error.write(variable[..length]);
+		state.error.newLine();
+	}
+	else if (outcome == PackageFetchOutcome.NO_TRANSPORT)
+		failPackageRestore(state, name, "is on a network source, and https sources are not available in this build: use a directory feed");
+	else if (outcome == PackageFetchOutcome.TOO_LARGE)
+		failPackageRestore(state, name, "the source serves a file larger than the limit for its kind");
+	else
+		failPackageRestore(state, name, "the source could not be read completely after retrying");
+}
+
+/// Reads one file of a source: from the directory, or through the transport with the source's token. The result has no
+/// elements when the file is missing or the read failed; [outcome] says which.
+internal escaped byte[] readPackageFeedFile(
+	PackageRestoreState* state,
+	PackageSourceSpec source,
+	const char[] relative,
+	nuint maxBytes,
+	out PackageFetchOutcome outcome,
+	within allocator)
+{
+	byte[] none = default;
+	outcome = PackageFetchOutcome.OK;
+	if (!isPackageNetworkSource(source.location))
+	{
+		string path = new $"{source.location}/{relative}" finally delete;
+		byte[] bytes = readPackageFileBytes(path);
+		if (bytes.elements == null)
+			outcome = PackageFetchOutcome.NOT_OFFERED;
+		return bytes;
+	}
+	fixed char[160] variable = default;
+	nuint length = packageSourceTokenVariable(source.name, variable[..]);
+	string variableName = length == 0 ? null : new $"{variable[..length]}" finally delete;
+	const char[] token = default;
+	if (variableName != null)
+		token = Env.getVariable(variableName);
+	List<byte>* body = new List<byte>() finally delete;
+	uint attempts = 0;
+	outcome = fetchPackageFeedFile(state.request.transport, source.location, relative, token, maxBytes, body, out attempts);
+	if (outcome != PackageFetchOutcome.OK)
+		return none;
+	// Copied by hand: `copyArray()` with its default range emits C without the receiver (bootstrap defect BB-A2).
+	byte[] copy = new byte[body.Length];
+	for (nuint index = 0; index < body.Length && copy.elements != null; index++)
+		copy[index] = body.getItem(index);
+	return copy;
+}
+
 /// Selects a version from the sources, verifies the archive and installs it.
 internal bool fetchPackage(
 	PackageRestoreState* state,
@@ -354,20 +420,26 @@ internal bool fetchPackage(
 	for (nuint sourceIndex = 0; sourceIndex < state.request.sources.length; sourceIndex++)
 	{
 		PackageSourceSpec source = state.request.sources[sourceIndex];
-		if (!isAcceptablePackageSource(source.location) || packageTextStartsWith(source.location, "http"))
+		if (!isAcceptablePackageSource(source.location))
 		{
 			state.error.write("campc: error: restore ");
 			state.error.write(name);
 			state.error.write(": source ");
 			state.error.write(source.name);
-			state.error.write(" is not a directory feed; https feeds are read by a later stage");
+			state.error.write(" is not a directory, an https:// address or a loopback http:// address");
 			state.error.newLine();
 			return false;
 		}
-		string catalogPath = new $"{source.location}/{name}/versions.ini" finally delete;
-		byte[] catalogBytes = readPackageFileBytes(catalogPath) finally delete;
+		string catalogRelative = new $"{name}/versions.ini" finally delete;
+		PackageFetchOutcome catalogOutcome;
+		byte[] catalogBytes = readPackageFeedFile(state, source, catalogRelative, PACKAGE_CATALOG_MAX_BYTES, out catalogOutcome) finally delete;
 		if (catalogBytes.elements == null)
-			continue;
+		{
+			if (catalogOutcome == PackageFetchOutcome.NOT_OFFERED)
+				continue;
+			failPackageFetch(state, name, source, catalogOutcome);
+			return false;
+		}
 		char[] catalogText = packageBytesToText(catalogBytes) finally delete;
 		offered = true;
 		PackageCatalogHeader header;
@@ -493,8 +565,14 @@ internal bool installPackageArchive(
 			failPackageRestore(state, name, "the catalog names an archive outside the package's directory");
 			return false;
 		}
-	string archivePath = new $"{source.location}/{name}/{selected.source}" finally delete;
-	byte[] archive = readPackageFileBytes(archivePath) finally delete;
+	string archiveRelative = new $"{name}/{selected.source}" finally delete;
+	PackageFetchOutcome archiveOutcome;
+	byte[] archive = readPackageFeedFile(state, source, archiveRelative, PACKAGE_ARCHIVE_MAX_BYTES, out archiveOutcome) finally delete;
+	if (archive.elements == null && archiveOutcome != PackageFetchOutcome.NOT_OFFERED)
+	{
+		failPackageFetch(state, name, source, archiveOutcome);
+		return false;
+	}
 	if (archive.elements == null)
 	{
 		failPackageRestore(state, name, "is locked but unavailable: the catalog lists an archive the source does not serve");

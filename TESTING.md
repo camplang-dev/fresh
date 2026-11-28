@@ -487,5 +487,6 @@ and camp-lowering. They move to the kinds above, incrementally.
 | B10N native artifacts | inspect, link and run per OS and architecture; FFI, callbacks, unwind, duplicate symbols | host scenarios |
 | B10D debugging and coverage | debug sessions across `.wir` modules, coverage runs, protocol transcripts | transcript goldens, cross-module goldens |
 | B10P packages | restore, lock, integrity, offline use, source-or-package equivalence | scenarios with a local repository folder |
+| B10P packages: network sources | the credential rule, retries, a cut or oversized body, a changed body, no transport | unit tests of `camp-packages` over a fake transport (the standard library has no network API; queue Q-12) |
 | B10F clients and hardening | API and ABI snapshots, command-line parity, malformed input | `api` goldens, scenarios |
 | B10F profiles, B11 reproducibility | time, memory, byte comparisons across hosts | measurement scripts, not goldens; results go in plan outcomes |
