@@ -57,15 +57,22 @@ Tests:
 
 Completion criteria:
 
-- [ ] Core WIR and Camp APIs contain no concrete object format, assembler,
+- [x] Core WIR and Camp APIs contain no concrete object format, assembler,
   linker, SDK, sysroot or platform-command policy.
-- [ ] Extensions declare their complete requirements, tools and outputs
+- [x] Extensions declare their complete requirements, tools and outputs
   before any write, and unsupported combinations fail with nothing
   published.
-- [ ] Plans and results are deterministic, bounded and cancellable, and keep
+- [x] Plans and results are deterministic, bounded and cancellable, and keep
   WIR and source provenance in diagnostics.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10N.1` is reachable from `HEAD`.
+- [x] PC-1 to PC-4 (B9, "Portability checks") pass.
+- [x] A commit with trailer `Beta-Stage: B10N.1` is reachable from `HEAD`.
+
+Outcome: The B10N.1 commit adds the versioned target planner, bounded artifact
+plans and transactional streaming. Camp evaluates `BUILD_AOT` only for
+native import conditions. On macOS x64 the Waystone AOT and target suites,
+focused Camp native-import tests, and PC-1 to PC-4 pass. The built-in
+planner covers explicit generated-C planning. The adapter's selected-fact
+wiring remains tracked by tix `b73d`.
 
 ## B10N.2 — Shared native lowering and legalization (old B10.8)
 

@@ -40,6 +40,39 @@ availability, conversion behavior, and pointer qualifier requirements. They use
 the same atom/subject/dimension/key/flags transport record; no additional ABI
 pointer graph is introduced.
 
+## Native artifact planning
+
+Entity kind 12 declares a target data layout. Kind 13, `AOT_PLANNER`, names
+the target served by the extension's compile/link slot. Its semantic key is
+the provider's dispatch key, and its flags carry `TARGET_AOT_PLANNING_ABI`.
+One provider can register a planner for each target. Hosts invoke the slot
+with the `TargetAotPlanCallback` signature only after this declaration
+selects the callback and verifies its planning ABI.
+
+The host verifies portable WIR and supplies the target configuration
+fingerprint. The extension declares every requirement, tool, and named output
+through `TargetAotPlanWriter` before artifact writing begins. Tool paths and
+concrete object and linker choices belong to the extension. Declaration
+order is preserved. Outputs carry a size when known, and can name earlier
+outputs they depend on. Unsupported, invalid, conflicting, exhausted, and
+cancelled plans expose a diagnostic and no publishable outputs.
+
+The request distinguishes a plain shared library, an unnamed raw linker
+input, and a framework. The raw inputs retain their order. A shared library
+input identifies the library itself, which lets the selected extension
+plan any additional import artifact it needs. Interpreter `@import`
+metadata plays no part in AOT input selection. Camp uses the operation
+predicate `BUILD_AOT` in native import conditions. It is true for native
+publication and false for interpretation, so `--import{!BUILD_AOT}` keeps an
+import interpreter-only.
+
+The publication sink stages the complete output list and accepts byte
+chunks, including streams for relocatable objects. A failed or cancelled
+operation aborts the transaction. Backend failures can identify the
+legalization, emission, or linking phase and carry a WIR and source origin.
+The built-in macOS x64 planner can declare the explicit generated-C output.
+Native object and linker providers add their supported plans as they land.
+
 ## Registration and lifetime
 
 After the handshake, Waystone translates transport records into

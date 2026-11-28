@@ -1,0 +1,189 @@
+namespace Wstn;
+
+inline uint AOT_CHUNK_BYTE_LIMIT = 65536;
+
+/// Stages a complete list of artifacts without publishing them.
+public newtype TargetAotBeginArtifacts: fn _cdecl TargetAotStatus(
+	void* context, const TargetAotOutput* outputs, uint count);
+
+/// Appends a byte chunk to one artifact in the current transaction.
+public newtype TargetAotWriteArtifact: fn _cdecl TargetAotStatus(
+	void* context, uint index, const byte* bytes, uint length);
+
+/// Publishes all staged artifacts atomically.
+public newtype TargetAotCommitArtifacts: fn _cdecl TargetAotStatus(void* context);
+
+/// Discards all staged data after a cancellation or failure.
+public newtype TargetAotAbortArtifacts: fn _cdecl void(void* context);
+
+/// Supplies the transaction used for streaming artifact publication.
+/// @remarks Callbacks are synchronous. A failed begin or commit leaves the
+/// sink abortable, and abort exposes none of the staged artifacts.
+public struct TargetAotArtifactSink
+{
+	void* context;
+	TargetAotBeginArtifacts begin;
+	TargetAotWriteArtifact write;
+	TargetAotCommitArtifacts commit;
+	TargetAotAbortArtifacts abort;
+}
+
+/// Accepts a borrowed artifact byte chunk of at most 65,536 bytes.
+public newtype TargetAotWriteChunk: fn _cdecl TargetAotStatus(
+	void* context, const byte* bytes, uint length);
+
+/// Supplies the write and cancellation callbacks used by one producer.
+public struct TargetAotChunkWriter
+{
+	void* context;
+	TargetAotWriteChunk write;
+	TargetAotPoll poll;
+}
+
+/// Streams one artifact declared during planning.
+/// @remarks The producer stops on any failed callback and retains no views.
+public newtype TargetAotProduceArtifact: fn _cdecl TargetAotStatus(
+	void* context, uint index, const TargetAotOutput* output, const TargetAotChunkWriter* writer,
+	TargetAotArtifactFailure* failure);
+
+/// Locates a backend failure during legalization, emission, or linking.
+public struct TargetAotArtifactFailure
+{
+	TargetAotPhase phase;
+	uint extensionCode;
+	TargetAotOrigin origin;
+}
+
+/// Supplies the extension's artifact producer for a completed plan.
+public struct TargetAotArtifactProducer
+{
+	void* context;
+	TargetAotProduceArtifact produce;
+}
+
+/// Reports a publication outcome and the output index at the point of failure.
+public struct TargetAotPublicationResult
+{
+	TargetAotStatus status;
+	uint outputIndex;
+	TargetAotArtifactFailure failure;
+}
+
+struct AotPublication
+{
+	TargetAotArtifactSink sink;
+	TargetAotControl control;
+	uint outputIndex;
+	ulong expectedBytes;
+	ulong writtenBytes;
+	TargetAotStatus status;
+	TargetAotArtifactFailure failure;
+}
+
+/// Publishes the artifacts in a complete plan using one sink transaction.
+/// - plan: A successful plan returned by target planning.
+/// - producer: Provides the byte stream for each declared artifact.
+/// - sink: Stages, commits and aborts publication.
+/// - control: Optional operation-wide progress and cancellation callbacks.
+/// @returns The result of the publication transaction.
+public TargetAotPublicationResult publishTargetAotPlan(
+	TargetAotPlan* plan,
+	TargetAotArtifactProducer producer,
+	TargetAotArtifactSink sink,
+	TargetAotControl control)
+{
+	if (plan == null || producer.produce == default || sink.begin == default || sink.write == default
+		|| sink.commit == default || sink.abort == default)
+		return { INVALID_REQUEST, 0 };
+	if (plan.outcome() != OK)
+		return { plan.outcome(), 0 };
+	uint count = plan.artifactsCount();
+	if (count == 0)
+		return { INVALID_REQUEST, 0 };
+	TargetAotOutput[] outputs = stackalloc TargetAotOutput[count];
+	for (uint index = 0; index < count; index++)
+		if (!plan.artifactAt(index, out outputs[index]))
+			return { INVALID_REQUEST, index };
+
+	AotPublication state = { .sink = sink, .control = control };
+	if (pollAotPublication(&state) != OK)
+		return { state.status, 0 };
+	TargetAotStatus status = sink.begin(sink.context, outputs.elements, count);
+	if (status == OK)
+		status = streamAotPublication(&state, producer, outputs);
+	if (status == OK)
+		status = sink.commit(sink.context);
+	if (status != OK)
+		sink.abort(sink.context);
+	return { status, state.outputIndex, state.failure };
+}
+
+TargetAotStatus streamAotPublication(
+	AotPublication* state,
+	TargetAotArtifactProducer producer,
+	TargetAotOutput[] outputs)
+{
+	TargetAotChunkWriter writer = {
+		state,
+		(TargetAotWriteChunk)(fn*)writeAotPublicationChunk,
+		(TargetAotPoll)(fn*)pollAotPublicationContext,
+	};
+	uint count = (uint)outputs.length;
+	for (uint index = 0; index < count; index++)
+	{
+		state.outputIndex = index;
+		if (pollAotPublication(state) != OK)
+			return state.status;
+		state.expectedBytes = outputs[index].byteCount;
+		state.writtenBytes = 0;
+		TargetAotArtifactFailure failure = default;
+		TargetAotStatus produced = producer.produce(producer.context, index, &outputs[index], &writer, &failure);
+		if (state.status != OK)
+			return state.status;
+		if (produced != OK)
+		{
+			state.failure = failure;
+			return produced;
+		}
+		if (state.writtenBytes == 0 || (state.expectedBytes != 0 && state.writtenBytes != state.expectedBytes))
+			return EXTENSION_FAILED;
+		if (state.control.reportProgress != default)
+		{
+			state.status = state.control.reportProgress(state.control.context, PUBLISHING, index + 1, count);
+			if (state.status != OK)
+				return state.status;
+		}
+	}
+	return pollAotPublication(state);
+}
+
+TargetAotStatus pollAotPublication(AotPublication* state)
+{
+	if (state.status == OK && state.control.poll != default)
+		state.status = state.control.poll(state.control.context);
+	return state.status;
+}
+
+_cdecl TargetAotStatus pollAotPublicationContext(void* context)
+{
+	return pollAotPublication((AotPublication*)context);
+}
+
+_cdecl TargetAotStatus writeAotPublicationChunk(void* context, const byte* bytes, uint length)
+{
+	AotPublication* state = (AotPublication*)context;
+	if (pollAotPublication(state) != OK)
+		return state.status;
+	if (bytes == null || length == 0 || length > AOT_CHUNK_BYTE_LIMIT)
+		state.status = INVALID_REQUEST;
+	else if (length > ulong.MAX - state.writtenBytes
+		|| (state.expectedBytes != 0 && length > state.expectedBytes - state.writtenBytes))
+		state.status = EXTENSION_FAILED;
+	else
+	{
+		state.status = state.sink.write(state.sink.context, state.outputIndex, bytes, length);
+		if (state.status == OK)
+			state.writtenBytes += length;
+	}
+	return state.status;
+}
