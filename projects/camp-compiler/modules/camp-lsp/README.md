@@ -52,7 +52,23 @@ With no argument (or an empty list) the command imports the default results file
 plain `campc test` writes it (an editor can run the command without a file chooser). When a project has no such file the
 command does nothing and the trace's `import` event has count 0; a project with several test folders imports the first the
 system lists, so name the file to choose one, and a run that used `--test-output-dir` is imported by naming its file.
-The server watches no file.
+The server itself watches no file; it asks the client to (next paragraph).
+
+### Projects, packages and watched files (B10P.5)
+
+Every open document belongs to the project of the nearest build file above it that lists it, so documents of several folders
+(several workspace roots, or one root holding several projects) are several projects, each analyzed alone. A client that
+declares `workspace.didChangeWatchedFiles.dynamicRegistration` is asked, after `initialized`, to watch `**/*.campbuild`,
+`**/packages.ini`, `**/cache/pkg/**` and `**/*.wir`, and the server applies `workspace/didChangeWatchedFiles`. A changed file
+schedules (after the usual debounce, one analysis for a burst) exactly the projects whose last analysis read it: their build
+files and sources, a referenced `.wir`, an installed package's image, a source under a referenced project; plus every project
+whose own lock (`packages.ini` beside the build file) or package cache (`cache/pkg/`) it is, so a restore the user runs after
+an analysis that could not find the package is noticed. A build file that appears or disappears gives the open documents their
+projects again. Unrelated projects keep their analysis. The server never restores, installs, writes a lock or a cache: a package
+that is not installed is the analysis's error, and the restore is the user's `campc restore`. Hover, definition and completion
+into a package dependency give the same answers, byte for byte, as for the same library referenced as a project (the declaration
+is the referenced module's projection, `camp-metadata:/NAME/...`), as the unit test `lspNavigationIntoAPackageMatchesAProjectReference`
+checks.
 
 Requests wait until every message already received has been handled: a `$/cancelRequest` among them answers the
 request `-32800` unrun, and a change that follows a request in the same read answers it `-32801`. A request first
@@ -138,7 +154,7 @@ that is neither a field nor a property is always a function. Completion offers a
 declares `Length`) by its name; hover and definition know a property only as its accessors.
 
 An ad-hoc one-file project (no build file) is not analyzed yet. References are brought up to date on every analysis.
-Open documents of a referenced project do not reschedule the projects that consume it.
+Open documents of a referenced project do not reschedule the projects that consume it. A source under a referenced project's directory that its build file does not list also reschedules the consumer.
 
 ## Tests
 

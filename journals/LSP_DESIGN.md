@@ -147,7 +147,7 @@ server needs only that path.
 ## 7. Not in B9.9
 
 Rename, formatting, semantic tokens (B10F). Debug and cover CodeLens, coverage decorations (B10D). Multi-root workspaces and
-packages (B10P.5). Reuse of a bound body (ticket 01de, after B9). The hands-on editor pass is the owner's, at the B9.10 gate.
+packages (B10P.5, done: see the camp-lsp README, "Projects, packages and watched files"). Reuse of a bound body (ticket 01de, after B9). The hands-on editor pass is the owner's, at the B9.10 gate.
 
 ## 8. Order of work (one commit each, ticket per slice only if a defect is found)
 
