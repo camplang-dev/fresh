@@ -122,14 +122,17 @@ Tests:
 
 Completion criteria:
 
-- [ ] Pure expressions return exact typed values within resource limits, and
+- [x] Pure expressions return exact typed values within resource limits, and
   every side-effecting or unsupported form fails before execution.
-- [ ] Compatible body edits update later calls without recreating the
+- [x] Compatible body edits update later calls without recreating the
   runtime, and invalidate only their semantic and lowering closure.
-- [ ] Incompatible edits report that a restart is required before changing
+- [x] Incompatible edits report that a restart is required before changing
   the active generation.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10D.3` is reachable from `HEAD`.
+- [x] PC-1 to PC-4 (B9, "Portability checks") pass.
+- [x] A commit with trailer `Beta-Stage: B10D.3` is reachable from `HEAD`.
+
+Outcome: delivered on macOS in the stage commit (Beta-Stage: B10D.3), after the parts committed earlier (evaluation, edit-run).
+No new code in the stage commit.
 
 ## B10D.4 — DAP adapter (old B10.6)
 
