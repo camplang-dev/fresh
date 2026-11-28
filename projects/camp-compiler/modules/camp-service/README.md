@@ -112,6 +112,15 @@ a session of its own, so no state survives from one test to the next, and classi
 file and line, and the allocation counts. `CompilationTestRunOptions.ignoreLeaks` turns a leak into a pass that
 still reports it. The generated source is a document named `<test harness>`; production code never sees it.
 
+`CompilationTestRunOptions.coverage` takes a `CompilationCoverage`, which counts the instructions each test runs and
+adds them to the accumulator as `LINE`, `FUNCTION` and `BRANCH` records of the compilation's own sources: the
+generated harness, `@test`, `@factorytest` and `@testonly` declarations and code the configuration removed are left
+out. A record carries its origin (`AUTHORED`, `EXPANDED` or `IMPLEMENTATION`), file, line, and for a branch its
+column; a function record carries its qualified name (`pathOf(column - 1)`). Counts add and stop at the largest
+32-bit value, the record count stops at `COVERAGE_RECORD_LIMIT` (`getOverflowed()` reports a run that passed it), and
+`merge` sums records that name the same region, so the totals do not depend on the order of the runs. `readRecord(n)`
+returns the records ordered by path, line, kind and origin. A run with no accumulator is the ordinary run.
+
 `CompilationReferenceSet` builds projects apart in memory, the way a build builds each referenced project: `build()`
 compiles a project as a library (`ProjectCompilationRequest.library`) against the projects already kept, emits its module
 `.wir`, and keeps the image with its projected interface text, module name and fingerprint. `list()` and `select()` hand

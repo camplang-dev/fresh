@@ -90,7 +90,7 @@ current directory with `..` in a source pattern are refused by the build model, 
 
 Beta keeps its own design where it differs from the bootstrap: a build writes a portable `.wir` and still needs
 `-o OUTPUT.wir` for source files as for a build file, so `campc build hello.camp` does not write `bin/<target>/hello`;
-`run` interprets the program, so it writes nothing under `bin/`; and the bootstrap's `cover`, `dump`, `restore` and
+`run` interprets the program, so it writes nothing under `bin/`; and the bootstrap's `dump`, `restore` and
 `package` commands have no beta twin.
 
 `campc --version` prints one line, `v<version>+<commit>`, and needs no project and no `CAMP_HOME`. The version number
@@ -270,6 +270,46 @@ bootstrap's does (BUG-580). Test harnesses reject factory `out` parameters, foll
 rejection fixture checks both compilers' failure and cause, allowing their diagnostic text to differ.
 Factory call counts and names use growing storage; names are preserved in full, including when the caller
 reuses its backing buffer. The storage fixture compares long names, duplicates, filters and over 256 calls.
+
+## Cover
+
+`campc cover PROJECT.campbuild` is `campc test` with source coverage: it takes every option of `test` and the three
+below, runs the same pipeline (one compiler path, the same sessions, results, traps and cleanup), and counts the
+instructions each test runs. Counting is off in every other command; a run with counting on returns the same results
+as one with it off. The text output ends with the bootstrap's line after the test summary:
+`coverage summary: 3/4 lines covered (75.0%), 1/2 functions covered (50.0%)`.
+
+| Option | Meaning |
+|---|---|
+| `--coverage-format` | `json` (default), `lcov` or `json,lcov`; the same value twice is accepted, two different values conflict. |
+| `--coverage-output-dir` | Directory of the coverage files; default is the artifact directory (see "Artifact directory"). |
+| `--coverage-subject` | `self`, the project's own production code. Any other subject is refused (see differences). |
+
+`NAME.camp-coverage-results.json` (`camp.coverage-results`, version 1) and `lcov.info` are written beside the other
+result files. A line counts when an instruction placed on it ran; its count is the largest count among its
+instructions inside one function, added over the functions that share the line, and the parameter copies a function
+does before its body belong to no line. A function counts as covered when it was entered. The denominator is the code
+the build lowered: the project's own sources, minus `@test`, `@factorytest` and `@testonly` declarations and the
+generated harness, and minus code the final configuration removed. A function nothing calls stays in the denominator
+as not run. A conditional branch has two outcomes, jumped and fell through, which `BRDA` lines report as branch 0
+and branch 1. The merge of runs is exact: counts add and stop at the largest 32-bit value, and the records of
+a merge come out in path, line, kind order whatever order the runs were added in. The records keep the origin of the
+code: authored, expanded (generated from a declaration, such as a constructor) or implementation (a compiler
+helper). The summary and every file entry count authored code only, as the bootstrap does.
+
+Differences from the bootstrap's `cover`, all intended:
+
+- Only `--coverage-subject self` is accepted. A shared project reference as subject needs the referenced module
+  instrumented as its own linked module; beta does not do that yet.
+- There is no `NAME.camp-coverage-map.csv`: beta binds counters when a module is loaded, so there is no static counter
+  file to write, and the denominator is in the results file.
+- The results file adds a `branch` metric to the summary and to each file, and an `origins` object to the summary.
+  Percentages are written with the standard double format (`80.000000`, not `80`); they are numbers either way.
+- LCOV adds `BRDA`, `BRF` and `BRH` for branches, between `FNH` and `DA`.
+- A line is a source line that has an instruction, which is not the bootstrap's sequence-point set; a statement the
+  bootstrap counts on a line of its own may share a line here, and the numbers can differ by such lines.
+- The leak message of `test` still says to run `campc cover` for allocation locations; beta's `cover` reports no
+  allocation checkpoints.
 
 ## The standard library
 
