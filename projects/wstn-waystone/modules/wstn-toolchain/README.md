@@ -43,8 +43,32 @@ constraint record. A request may name a narrower set; naming a target the catalo
 lacks, or one that is not eligible, fails the request with that target's row
 before any C is written.
 
+## Running a plan
+
+- `discoverToolchainTools` finds the compiler, linker, archiver and SDK for a
+  profile from a `ToolchainSearch` (`readToolchainHostSearch` fills one from
+  `PATH`, `SDKROOT` and `WASI_SDK_PATH`). Clang and GCC drive both compiling and
+  linking; macOS archives with `libtool`; WASI uses the SDK's own `clang`,
+  `wasm-ld` and `llvm-ar`, never a `wasm-ld` found on the path; the macOS SDK is
+  a named root, then `xcrun`, then the developer-tools directory.
+- `executeToolchainPlan` writes a plan's generated files, runs its commands in
+  order through `runToolchainProcess` (no shell; output goes to
+  `<work>/log-<n>.txt`), and stops at the first failure.
+- A shared-library input is found beside the artifact that uses it: the plan
+  adds `-Wl,-rpath,@loader_path` on macOS and `-Wl,-rpath,$ORIGIN` on glibc.
+  Deployment copies each shared input next to the artifact.
+- `streamToolchainFile` streams a built artifact in chunks of at most 65,536
+  bytes to a writer shaped like the B10N.1 chunk writer.
+- `describeToolchain...Failure` words a missing tool or SDK (1002, 1003), a
+  refused build (1004), a failed tool (1005), a tool that did not start (1006)
+  and work-file failures (1007) as target AOT diagnostics, before anything is
+  published.
+
+Target macros and detection conditions (`describeToolchainTargetMacro`) live
+here, not in the target catalog.
+
 ## Not here yet
 
-Tool discovery, process execution, and deployment records are later parts of
-the same stage. The profiles do not yet add a runtime search path
-for loaders, and a response file quotes only spaces and tabs.
+The Windows process runner (`CreateProcessW`), Windows fixtures, and glibc
+runs are lane work for the same stage. A response file quotes only spaces and
+tabs.
