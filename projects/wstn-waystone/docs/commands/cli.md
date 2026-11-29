@@ -68,3 +68,12 @@ interactive production debugger: native imports cannot be paused while
 executing, WIR execution is not sandboxed, and a memory fault ends the process.
 `run` and `debug` interpret only the host target; `--target` naming any other
 target is a diagnostic.
+
+## Waystone AOT prototype
+
+`waystone-aot emit-asm [--target TARGET] -o FILE INPUT.wir` selects catalog
+facts for the NASM assembly prototype. The default is the host target.
+This backend accepts `macos-x64` and `linux-x64-glibc`.
+
+`waystone-aot emit-c -o FILE INPUT.wir` is the generated C prototype. Target
+selection for immediate C compilation belongs to the toolchain invocation.
