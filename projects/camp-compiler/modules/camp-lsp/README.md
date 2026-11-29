@@ -67,8 +67,8 @@ an analysis that could not find the package is noticed. A build file that appear
 projects again. Unrelated projects keep their analysis. The server never restores, installs, writes a lock or a cache: a package
 that is not installed is the analysis's error, and the restore is the user's `campc restore`. Hover, definition and completion
 into a package dependency give the same answers, byte for byte, as for the same library referenced as a project (the declaration
-is the referenced module's projection, `camp-metadata:/NAME/...`), as the unit test `lspNavigationIntoAPackageMatchesAProjectReference`
-checks.
+is the referenced module's projection, `camp-metadata:/NAME/...`), as the scenarios `editor/04-packages` check (watched files, and
+package against project-reference navigation).
 
 Requests wait until every message already received has been handled: a `$/cancelRequest` among them answers the
 request `-32800` unrun, and a change that follows a request in the same read answers it `-32801`. A request first

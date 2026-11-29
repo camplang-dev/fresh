@@ -236,6 +236,7 @@ directory feed under an exclusive `.publish` lock file, writing the archive, the
 atomic move; a published version is never replaced (`version exists`), and a failed publish leaves no partial package.
 `campc package yank NAME VERSION --reason TEXT --in DIR` and `unyank NAME VERSION --in DIR` (both take `--dry-run`) mark a version, which blocks only new selection; locks that already
 name it keep working. `https://` feeds are not available yet (queue Q-12).
+The scenario group `camp-scenarios/cli/06-packages` runs these commands end to end (pack, publish, restore, consume, refusals, yank).
 
 ### Build options in a source (B10P.4)
 
