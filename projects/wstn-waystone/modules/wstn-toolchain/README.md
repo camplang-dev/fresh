@@ -30,8 +30,21 @@ Object files take the stem of their source and live in the request's work
 directory, so two sources with one stem are a conflict. Paths in a request use
 `/`.
 
+## The target set
+
+`computeToolchainTargetSet` lists the catalog targets a build can produce C
+for. A target is eligible when it has a toolchain profile (macOS x64 and arm64,
+Windows x86 and x64, glibc Linux x86 and x64, WASI), its native build is
+available, and every input image binds under the target's data layout and
+facts: module requirements hold and the recorded natural-width constraints pass.
+The answer comes from the images and the catalog alone. A target that is not
+eligible keeps its reason, the first failing image and the requirement or
+constraint record. A request may name a narrower set; naming a target the catalog
+lacks, or one that is not eligible, fails the request with that target's row
+before any C is written.
+
 ## Not here yet
 
-Tool discovery, process execution, the target set, and deployment records are
-later parts of the same stage. The profiles do not yet add a runtime search path
+Tool discovery, process execution, and deployment records are later parts of
+the same stage. The profiles do not yet add a runtime search path
 for loaders, and a response file quotes only spaces and tabs.

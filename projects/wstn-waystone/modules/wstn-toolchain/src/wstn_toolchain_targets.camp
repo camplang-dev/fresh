@@ -1,0 +1,361 @@
+namespace Wstn;
+
+/// The most targets a target set describes: the catalog's own limit.
+public inline uint TOOLCHAIN_TARGET_CAPACITY = 64;
+
+/// Says whether a catalog target can take the images, and if not, why.
+public enum ToolchainEligibility: uint
+{
+	ELIGIBLE = 0,
+	NO_PROFILE,
+	NO_NATIVE_BUILD,
+	REQUIREMENT_UNSATISFIED,
+	CONSTRAINT_FAILED,
+	INVALID_IMAGE,
+}
+
+/// Reports the outcome of computing a target set.
+public enum ToolchainTargetSetStatus: uint
+{
+	OK = 0,
+	INVALID_REQUEST,
+	UNKNOWN_TARGET,
+	INELIGIBLE_TARGET,
+	RESOURCE_LIMIT,
+}
+
+/// Describes one catalog target in a target set.
+/// @remarks For a target that is not eligible, [imageIndex] is the first image
+/// that fails and [entityId] is the requirement or constraint it breaks.
+public struct ToolchainTargetRow
+{
+	TargetId target;
+	ToolchainProfile profile;
+	ToolchainArchitecture architecture;
+	ToolchainEligibility eligibility;
+	uint imageIndex;
+	uint entityId;
+	bool selected;
+	uint nameStart;
+	uint nameLength;
+}
+
+/// Returns the status and the owned target set.
+public struct ToolchainTargetSetResult
+{
+	ToolchainTargetSetStatus status;
+	escaped ToolchainTargetSet* set;
+}
+
+// Room for the longest names of the most targets: 64 targets of 64 characters.
+inline uint TOOLCHAIN_TARGET_NAME_CAPACITY = 4096;
+
+/// Lists the catalog targets a build can produce C for, and why each other one cannot.
+/// @remarks The default set is every target with a toolchain profile and a native
+/// build whose facts and natural widths satisfy every input image. A request can
+/// narrow it. The set is computed from the images and the catalog alone.
+public escaped class ToolchainTargetSet
+{
+	fixed ToolchainTargetRow[TOOLCHAIN_TARGET_CAPACITY] rows;
+	fixed char[TOOLCHAIN_TARGET_NAME_CAPACITY] names;
+	uint rowCount;
+	uint namesUsed;
+	uint failedRow;
+	ToolchainTargetSetStatus status;
+
+	ToolchainTargetSet()
+	{
+	}
+
+	/// Reports the outcome of the computation.
+	public ToolchainTargetSetStatus outcome() => this.status;
+
+	/// Returns the number of catalog targets described.
+	public uint targetsCount() => this.rowCount;
+
+	/// Returns the number of targets selected for the build.
+	public uint selectedCount()
+	{
+		uint count = 0;
+		for (uint index = 0; index < this.rowCount; index++)
+			if (this.rows[index].selected)
+				count++;
+		return count;
+	}
+
+	/// Reads one target in catalog order.
+	/// - index: The zero-based target.
+	/// - row: Receives the target's eligibility and selection.
+	/// - name: Receives the target's name, borrowed from the set.
+	public bool targetAt(uint index, out ToolchainTargetRow row, out TargetAotText name)
+	{
+		row = default;
+		name = default;
+		if (index >= this.rowCount)
+			return false;
+		row = this.rows[index];
+		name = { &this.names[row.nameStart], row.nameLength };
+		return true;
+	}
+
+	/// Returns the catalog index of the requested target that is not eligible.
+	/// @remarks Meaningful only when the outcome is `INELIGIBLE_TARGET`.
+	public uint failedTarget() => this.failedRow;
+
+	internal bool addRow(TargetId target, TargetAotText name)
+	{
+		if (this.rowCount == this.rows.length || name.length > this.names.length - this.namesUsed)
+		{
+			this.status = RESOURCE_LIMIT;
+			return false;
+		}
+		for (uint index = 0; index < name.length; index++)
+			this.names[this.namesUsed + index] = name.bytes[index];
+		this.rows[this.rowCount] = { .target = target, .nameStart = this.namesUsed, .nameLength = name.length };
+		this.namesUsed += name.length;
+		this.rowCount++;
+		return true;
+	}
+
+	internal void setRow(uint index, ToolchainTargetRow row)
+	{
+		this.rows[index] = row;
+	}
+
+	internal ToolchainTargetRow rowAt(uint index) => this.rows[index];
+
+	internal void fail(ToolchainTargetSetStatus status, uint row)
+	{
+		if (this.status == OK)
+		{
+			this.status = status;
+			this.failedRow = row;
+		}
+	}
+}
+
+/// Computes which catalog targets can take [images] with a C toolchain.
+/// - catalog: The frozen catalog that names the targets.
+/// - images: The portable WIR images of one build.
+/// - requested: Explicitly requested target names, or none for the default set.
+/// @returns The status and the owned set. A requested target the catalog lacks, or
+/// one an image does not allow, fails the whole request with that target's row.
+public ToolchainTargetSetResult computeToolchainTargetSet(
+	TargetCatalog* catalog,
+	const TargetAotImage[] images,
+	const TargetAotText[] requested,
+	within Allocator* allocator)
+{
+	ToolchainTargetSet* set = new ToolchainTargetSet();
+	if (set == null)
+		return { RESOURCE_LIMIT, null };
+	if (catalog == null || images.length == 0)
+	{
+		set.fail(INVALID_REQUEST, 0);
+		return { set.outcome(), set };
+	}
+	fixed char[TARGET_CATALOG_NAME_CAPACITY] nameBuffer = default;
+	for (uint index = 0; index < catalog.targetCount(); index++)
+	{
+		TargetInfo info;
+		uint length;
+		if (!catalog.targetAt(index, out info) || !info.copyName(nameBuffer[..], out length))
+		{
+			set.fail(INVALID_REQUEST, index);
+			return { set.outcome(), set };
+		}
+		TargetAotText name = { &nameBuffer[0], length };
+		if (!set.addRow(info.identifier(), name))
+			return { set.outcome(), set };
+		ToolchainTargetRow row = set.rowAt(index);
+		row.eligibility = evaluateToolchainTarget(catalog, info, name, images, &row, allocator);
+		row.selected = row.eligibility == ELIGIBLE;
+		set.setRow(index, row);
+	}
+	if (requested.length != 0)
+		narrowToolchainTargetSet(set, requested);
+	return { set.outcome(), set };
+}
+
+// Keeps only the requested targets, and fails on the first one that cannot be built.
+void narrowToolchainTargetSet(ToolchainTargetSet* set, const TargetAotText[] requested)
+{
+	fixed bool[TOOLCHAIN_TARGET_CAPACITY] wanted = default;
+	for (uint index = 0; index < requested.length; index++)
+	{
+		bool found = false;
+		for (uint row = 0; row < set.targetsCount(); row++)
+		{
+			ToolchainTargetRow candidate;
+			TargetAotText name;
+			set.targetAt(row, out candidate, out name);
+			if (!sameToolchainText(name, requested[index]))
+				continue;
+			found = true;
+			wanted[row] = true;
+			if (candidate.eligibility != ELIGIBLE)
+				set.fail(INELIGIBLE_TARGET, row);
+		}
+		if (!found)
+			set.fail(UNKNOWN_TARGET, index);
+	}
+	for (uint row = 0; row < set.targetsCount(); row++)
+	{
+		ToolchainTargetRow candidate = set.rowAt(row);
+		candidate.selected = candidate.selected && wanted[row];
+		set.setRow(row, candidate);
+	}
+}
+
+ToolchainEligibility evaluateToolchainTarget(
+	TargetCatalog* catalog,
+	TargetInfo info,
+	TargetAotText name,
+	const TargetAotImage[] images,
+	ToolchainTargetRow* row,
+	within Allocator* allocator)
+{
+	if (!toolchainProfileForTarget(name, out row.profile, out row.architecture))
+		return NO_PROFILE;
+	if (info.aotSupport() != TargetSupportState.AVAILABLE)
+		return NO_NATIVE_BUILD;
+	TargetContextCreateResult created = catalog.createContext(info.identifier());
+	if (!created.succeeded())
+		return NO_NATIVE_BUILD;
+	TargetContext* context = created.context finally delete;
+	TargetDataLayout layout = context.getDataLayout();
+	if (!layout.available())
+		return NO_NATIVE_BUILD;
+	WirTarget target = toolchainBindTarget(context, layout);
+	for (uint index = 0; index < images.length; index++)
+	{
+		row.imageIndex = index;
+		const byte[] bytes = { .elements = images[index].bytes, .length = images[index].length };
+		ToolchainEligibility result = evaluateToolchainImage(context, target, bytes, row, allocator);
+		if (result != ELIGIBLE)
+			return result;
+	}
+	row.imageIndex = 0;
+	return ELIGIBLE;
+}
+
+// Binds one image under the facts and layout of the context and reports the first failure.
+ToolchainEligibility evaluateToolchainImage(
+	TargetContext* context,
+	WirTarget target,
+	const byte[] bytes,
+	ToolchainTargetRow* row,
+	within Allocator* allocator)
+{
+	WirDerivedGraph graph = deriveWirMaterializationGraph(bytes, context, allocator);
+	if (graph.status != OK)
+	{
+		graph.release();
+		return INVALID_IMAGE;
+	}
+	WirFactAssignment[] facts = new WirFactAssignment[graph.factCount + 1];
+	if (facts.elements == null)
+	{
+		graph.release();
+		return INVALID_IMAGE;
+	}
+	for (uint index = 0; index < graph.factCount; index++)
+		facts[index] = { graph.facts[index].fact, context.factEnabled(graph.facts[index].atom) };
+	WirBindOptions options = { true, default, facts[..graph.factCount], true };
+	WirBindResult bound = bindWirImage(bytes, target, options, allocator);
+	ToolchainEligibility outcome = ELIGIBLE;
+	if (!bound.succeeded())
+	{
+		outcome = INVALID_IMAGE;
+		for (nuint index = 0; index < bound.diagnostics.count && outcome == INVALID_IMAGE; index++)
+		{
+			WirDiagnostic diagnostic = bound.diagnostics.items[index];
+			if (diagnostic.severity != WirDiagnosticSeverity.ERROR)
+				continue;
+			if (diagnostic.code == MODULE_REQUIREMENT_UNSATISFIED)
+			{
+				outcome = REQUIREMENT_UNSATISFIED;
+				row.entityId = (uint)diagnostic.location.byteOffset;
+			}
+			else if (diagnostic.code == CONSTRAINT_FAILED)
+			{
+				outcome = CONSTRAINT_FAILED;
+				row.entityId = (uint)diagnostic.location.byteOffset;
+			}
+		}
+	}
+	bound.release();
+	delete facts;
+	graph.release();
+	return outcome;
+}
+
+// Builds the layout the binder needs from the data layout and facts the catalog declares.
+WirTarget toolchainBindTarget(TargetContext* context, TargetDataLayout layout)
+{
+	byte longSize = 8;
+	if (layout.getPointerByteSize() == 4 || context.factEnabled("OS_WINDOWS"))
+		longSize = 4;
+	uint flags = WIR_TARGET_FLAG_RUNTIME_POINTER_MODEL;
+	if (context.factEnabled("HAS_ATOMIC"))
+		flags |= WIR_TARGET_FLAG_ATOMIC;
+	if (context.factEnabled("HAS_INT64"))
+		flags |= WIR_TARGET_FLAG_INT64_ARITHMETIC;
+	return {
+		"",
+		(byte)layout.getPointerByteSize(),
+		(byte)layout.getPointerByteAlignment(),
+		true,
+		(byte)layout.getIntByteSize(),
+		(byte)layout.getIntByteAlignment(),
+		longSize,
+		longSize,
+		flags,
+		default
+	};
+}
+
+// Names the toolchain profile and machine that build for a built-in target; musl and 16-bit targets have none yet.
+bool toolchainProfileForTarget(TargetAotText name, out ToolchainProfile profile, out ToolchainArchitecture architecture)
+{
+	profile = NONE;
+	architecture = ToolchainArchitecture.NONE;
+	if (sameToolchainText(name, toolchainLiteral("macos-x64")))
+	{
+		profile = CLANG_DARWIN;
+		architecture = X64;
+	}
+	else if (sameToolchainText(name, toolchainLiteral("macos-arm64")))
+	{
+		profile = CLANG_DARWIN;
+		architecture = ARM64;
+	}
+	else if (sameToolchainText(name, toolchainLiteral("windows-x86")))
+	{
+		profile = MSVC;
+		architecture = X86;
+	}
+	else if (sameToolchainText(name, toolchainLiteral("windows-x64")))
+	{
+		profile = MSVC;
+		architecture = X64;
+	}
+	else if (sameToolchainText(name, toolchainLiteral("linux-x86-glibc")))
+	{
+		profile = GCC_GLIBC;
+		architecture = X86;
+	}
+	else if (sameToolchainText(name, toolchainLiteral("linux-x64-glibc")))
+	{
+		profile = GCC_GLIBC;
+		architecture = X64;
+	}
+	else if (sameToolchainText(name, toolchainLiteral("wasi")))
+	{
+		profile = WASI_CLANG;
+		architecture = WASM32;
+	}
+	return profile != ToolchainProfile.NONE;
+}
+
+TargetAotText toolchainLiteral(const char[] value) => { value.elements, (uint)value.length };
