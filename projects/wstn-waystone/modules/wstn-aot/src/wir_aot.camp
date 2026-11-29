@@ -284,12 +284,15 @@ void emitWirX64Assembly(WirAotTextOutput* output, WirImageView image, WirBoundMo
 		if (entry == 0)
 			entry = 1;
 
+		WirAotFunctionTypes types = readWirAotFunctionTypes(image);
+		WirSectionView fields;
+		image.findSection(FIELDS, out fields);
 		writeX64Header(output, module, options, entry, diagnostics);
 		for (uint index = 0; index < functionSection.entryCount() && pollWirAotText(output); index++)
 		{
 			WirAotFunctionInfo function = readAotFunctionInfo(functionSection, index);
 			if (function.codeCount != 0)
-				writeX64Function(output, image, module, codeSection, function, diagnostics);
+				writeX64Function(output, image, module, codeSection, function, &types, fields, diagnostics);
 		}
 	}
 }
@@ -411,7 +414,8 @@ bool validateAotBridgeDescriptor(WirAotBridgeDescriptor descriptor, WirDiagnosti
 	return true;
 }
 
-void writeX64Function(WirAotTextOutput* output, WirImageView image, WirBoundModule* module, WirSectionView codeSection, WirAotFunctionInfo function, WirDiagnosticList* diagnostics, within allocator)
+void writeX64Function(WirAotTextOutput* output, WirImageView image, WirBoundModule* module, WirSectionView codeSection,
+	WirAotFunctionInfo function, const WirAotFunctionTypes* types, WirSectionView fields, WirDiagnosticList* diagnostics, within allocator)
 {
 	if (function.parameterCount > 6)
 	{
@@ -433,12 +437,43 @@ void writeX64Function(WirAotTextOutput* output, WirImageView image, WirBoundModu
 	markAotFunctionLabels(output, image, code, function, labels, diagnostics);
 	if (output.status != OK)
 		return;
+	uint localCapacity = 0;
+	for (uint pc = 0; pc < function.codeCount && localCapacity < types.locals.entryCount(); pc++)
+		if ((WirOpcode)code.instructionAt(function.codeFirst + pc).opcode() == ADDR_LOCAL)
+			localCapacity++;
+	WirAotX64Local[] locals = default;
+	finally delete locals;
+	if (localCapacity != 0)
+	{
+		locals = new WirAotX64Local[localCapacity] { ? };
+		if (locals.elements == null)
+		{
+			output.status = RESOURCE_LIMIT;
+			diagnostics.add({ ERROR, EMITTER_CAPACITY_EXCEEDED, { FUNCTION, FUNCTIONS, function.id } });
+			return;
+		}
+	}
+	uint registerBytes = aotStackSize(function.registerCount);
+	WirAotX64Frame frame = { *types, fields, locals, 0, registerBytes };
+	if (localCapacity != 0)
+	{
+		WirBlockScan localScan = default;
+		for (uint pc = 0; pc < function.codeCount; pc++)
+		{
+			if (pc % 1024 == 0 && !pollWirAotText(output))
+				return;
+			WirAotOperation operation = readAotOperation(codeSection, code, module, function, pc, &localScan);
+			if (operation.active && operation.opcode == ADDR_LOCAL && !planWirAotX64Local(&frame, module, function, &operation, diagnostics))
+				return;
+		}
+	}
+	uint frameBytes = (frame.used + 15) & ~(uint)15;
 	writeAotText(output, "\nglobal wstn_fn_");
 	writeAotUInt(output, function.id.raw());
 	writeAotText(output, "\nwstn_fn_");
 	writeAotUInt(output, function.id.raw());
 	writeAotText(output, ":\n    push rbp\n    mov rbp, rsp\n    sub rsp, ");
-	writeAotUInt(output, aotStackSize(function.registerCount));
+	writeAotUInt(output, frameBytes);
 	writeAotText(output, "\n");
 	for (byte parameter = 0; parameter < function.parameterCount; parameter++)
 	{
@@ -448,6 +483,7 @@ void writeX64Function(WirAotTextOutput* output, WirImageView image, WirBoundModu
 		writeX64ArgReg(output, parameter);
 		writeAotText(output, "\n");
 	}
+	writeWirAotX64FrameZero(output, registerBytes, frameBytes);
 	WirBlockScan scan = default;
 	for (uint pc = 0; pc < function.codeCount && output.status == OK; pc++)
 	{
@@ -456,7 +492,7 @@ void writeX64Function(WirAotTextOutput* output, WirImageView image, WirBoundModu
 		WirAotOperation operation = readAotOperation(codeSection, code, module, function, pc, &scan);
 		WirInstruction instruction = operation.instruction;
 		if (operation.active && (operation.opcode != MOV || instruction.a() != instruction.b()))
-			writeX64Instruction(output, image, module, function, &operation, diagnostics);
+			writeX64Instruction(output, image, module, function, &frame, &operation, diagnostics);
 	}
 	writeX64Label(output, function.id, function.codeCount);
 	writeAotText(output, "    leave\n    ret\n");
@@ -513,7 +549,7 @@ bool aotInstructionInactive(
 
 void writeX64Instruction(
 	WirAotTextOutput* output, WirImageView image, WirBoundModule* module,
-	WirAotFunctionInfo function, const WirAotOperation* operation, WirDiagnosticList* diagnostics)
+	WirAotFunctionInfo function, const WirAotX64Frame* frame, const WirAotOperation* operation, WirDiagnosticList* diagnostics)
 {
 	WirOpcode opcode = operation.opcode;
 	WirInstruction instruction = operation.instruction;
@@ -545,6 +581,8 @@ void writeX64Instruction(
 		writeX64Switch(output, image, function.id, instruction.a(), (WirSwitchId)(uint)instruction.bx(), operation.location.pc);
 	else if (opcode == CALL_D || opcode == CALL_D_W)
 		writeX64Call(output, image, module, operation, function.registerCount, diagnostics);
+	else if (opcode == ADDR_LOCAL || wirAotFieldOpcode(opcode) != NOP)
+		writeWirAotX64Memory(output, module, frame, function, operation, diagnostics);
 	else if (opcode == RET)
 	{
 		writeAotText(output, "    mov rax, ");
@@ -846,7 +884,7 @@ void writeX64Label(WirAotTextOutput* output, WirFunctionId function, uint pc)
 	writeAotText(output, ":\n");
 }
 
-void writeX64Slot(WirAotTextOutput* output, byte reg)
+internal void writeX64Slot(WirAotTextOutput* output, byte reg)
 {
 	writeAotText(output, "qword [rbp - ");
 	writeAotUInt(output, ((uint)reg + 1) * 8);
