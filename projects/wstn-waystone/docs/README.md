@@ -6,8 +6,9 @@ authors, target authors, and embedders.
 - [Commands](commands/cli.md) — command-line workflows, diagnostics, and file
   behavior.
 - [WIR](wir/specification-draft-0.2.md) — the portable instruction format,
-  container, predicates, conditions, metadata tables, atomic operations, and
-  the `LOG` observation opcode.
+  container, source files and declaration origins
+  ([origins-v1.md](wir/origins-v1.md)), predicates, conditions, metadata
+  tables, atomic operations, and the `LOG` observation opcode.
 - [WIRS](wirs/syntax.md) — textual syntax and runnable examples.
 - Reader, writer, and verifier APIs — embedding contracts for
   [consuming](api/reader.md), [producing](api/writer.md), and

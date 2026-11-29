@@ -1145,7 +1145,7 @@ The recommended version 1 section set is:
 | Section | Contents |
 |---|---|
 | `STRINGS` | UTF-8 names and diagnostic text |
-| `FILES` | source file identities and checksums |
+| `FILES` | source file paths relative to the project root, and a reserved checksum slot (see [origins-v1.md](origins-v1.md)) |
 | `SEMANTIC_PROFILE` | fixed C implementation properties |
 | `EXTENSIONS` | required and optional semantic extension entities |
 | `TYPES` | type graph |

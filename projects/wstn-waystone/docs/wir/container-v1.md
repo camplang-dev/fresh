@@ -48,6 +48,11 @@ Zero means no section. Features are zero `NONE`, 1 `LARGE_IDS_64` (recognized
 but not currently emitted), 2 `OPTIONAL_DEBUG`, 3 `METADATA_TABLES`, 4 `PREDICATES`,
 and 5 `CONDITIONS`.
 
+`FILES` (kind 2) and `ORIGINS` (kind 33, optional and ignorable) record the
+source file and producing module of types, globals and functions, as defined by
+[origins-v1.md](origins-v1.md). Kinds 30–32 are `MATERIALIZATION`,
+`WIDE_DESCRIPTORS` and `CONSTRAINT_ORIGINS`.
+
 `METADATA_TABLES` is section kind 27 and requires the `METADATA_TABLES` feature.
 It is a language-neutral container facility. Its schema and table identifiers
 are 32-bit values, and its table references are explicitly 16- or 32-bit.

@@ -90,9 +90,10 @@ preserves it without interpreting language-specific rows.
 
 ### Debug, conditions, and compatible sections
 
-`FILES`, `DEBUG_LINES`, `DEBUG_SCOPES`, and `DEBUG_LOCATIONS` retain their
-source paths, spans, scope records, instruction mappings, and variable-location
-records through `section` directives. `PREDICATES` and `CONDITIONS` retain the
+`DEBUG_LINES`, `DEBUG_SCOPES`, and `DEBUG_LOCATIONS` retain their spans, scope
+records, instruction mappings, and variable-location records through `section`
+directives. `FILES` does too when debug lines point into it; otherwise the
+semantic `file` and `origin` declarations spell it, as described below. `PREDICATES` and `CONDITIONS` retain the
 portable fact DAG and its entity attachments without selecting a target.
 `EXTENSIONS`, `SEMANTIC_PROFILE`, and `MATERIALIZATION` use the same form for
 fact/spec atoms and provenance. An unknown section is legal only when its
@@ -135,6 +136,26 @@ function IDs, instruction offsets, scopes, and locations therefore survive a
 round trip even when a consumer does not interpret the source language. See
 [debug.wirs](examples/debug.wirs) and the WIR container specification for
 the physical record schemas.
+
+## Source files and origins
+
+```wirs
+file "src/main.camp"
+file "../lib/util.camp"
+origin main file "src/main.camp" module "app"
+origin T1 file "../lib/util.camp"
+origin counter module "app"
+```
+
+`file "path"` adds one source file to the file table; its ID is its place among
+the `file` lines. The path is relative to the project root, uses `/`, and may
+begin with a run of `../`. `origin name` gives the type, global or function
+`name` its source file, its module, or both, and must say at least one. The file
+must have been declared by a `file` line. An origin may precede the declaration
+it names, because origins are applied after every declaration is known; a name
+may have one origin. The disassembler writes `file` lines first and `origin`
+lines last, in table order. The container format is in
+[origins-v1.md](../wir/origins-v1.md).
 
 ## Metadata table representation
 
