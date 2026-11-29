@@ -1152,11 +1152,10 @@ and AOT results must be behaviorally equivalent for defined programs.
 
 ### 11.2 Object formats and static libraries
 
-Waystone provides deterministic object abstractions and writers when required
-for COFF, ELF32/ELF64, and Mach-O x64/arm64. Tests cover headers, sections,
-symbols, relocations, alignment, endian behavior, string tables, and malformed
-requests. Direct object output removes the assembler requirement where
-implemented; a platform linker may remain required.
+Waystone keeps deterministic object abstractions. The selected C toolchain
+produces mainstream Mach-O, COFF and ELF objects. Direct writers for these
+formats are deferred to tix `0503`. A future direct assembly backend for an
+exotic target can supply its own object format and writer where needed.
 
 When AOT emits a static library or another separately linked native library, it
 also emits a metadata/interface WIR and manifest. The companion contains:
@@ -1175,33 +1174,31 @@ may remain target agnostic. Consumers can detect a mismatched archive, metadata
 image, target, or selected environment. A generated C header is an optional
 native consumer artifact, never canonical producer metadata.
 
-### 11.3 No-C-compiler packaging
+### 11.3 Generated C and native publication
 
-Normal `package-exe` and `package-lib` use:
+Normal native publication generates a C99 source tree and compiles it with the
+selected installed C toolchain. Portable source delivery publishes the same
+tree with build instructions. C compilation resolves target conditions and
+layout, with compile-time layout checks. The interpreter builds, runs and
+debugs portable WIR without a C compiler. Direct assembly remains groundwork
+for targets on which Camp is unlikely to run.
 
-1. direct object stubs where supported;
-2. generated assembly stubs as fallback where an assembler/linker is supported;
-3. generated C only when explicitly selected as bootstrap/diagnostic comparison.
-
-Stubs embed/reference WIR bytes, call the stable runtime ABI, map hosted entry
-signatures, expose shared-library exports, implement callback bridges, and
-preserve last-error behavior. Static interpreter linking is default; shared
-runtime linkage is explicit and secondary. Normal object/assembly paths never
-invoke a C compiler driver. The long-term no-linker final executable writer is
-out of scope until separately planned.
+Interpreter packages retain the stable runtime ABI, hosted entry and export
+mapping, callback bridges and last-error behavior. They use static interpreter
+linking by default and may explicitly link a shared runtime.
 
 Completion criteria:
 
 - [ ] **AOT.1** AOT and interpreter pass a shared defined-behavior conformance
   corpus for control flow, memory, calls, aggregates, imports, and selected
   conditional alternatives.
-- [ ] **AOT.2** At least one native executable and one shared library are
-  produced from portable WIR through a target backend without a C compiler.
-- [ ] **AOT.3** Direct object tests cover required COFF, ELF, and Mach-O
-  structures; every first-class platform is either native-smoke supported or
-  has explicit tested capability diagnostics and a recorded parity item.
-- [ ] **AOT.4** Object backend is default where supported, assembly is fallback,
-  and generated C is explicit non-default comparison mode.
+- [ ] **AOT.2** Portable WIR produces at least one native executable and one
+  shared library through generated C and an installed toolchain.
+- [ ] **AOT.3** Every first-class platform has native smoke coverage through
+  its toolchain or explicit tested capability diagnostics and a recorded
+  parity item.
+- [ ] **AOT.4** Generated C is the default native backend. Immediate
+  publication compiles the same tree that portable delivery ships.
 - [ ] **AOT.5** Normal packages statically link the interpreter/runtime artifact
   and run without a separately installed shared Waystone runtime.
 - [ ] **AOT.6** Hosted startup, native exports/callbacks, floating values,
@@ -1209,10 +1206,10 @@ Completion criteria:
 - [ ] **AOT.7** Static-library/native-library output includes a verified
   metadata/interface WIR and manifest; swapping any archive/metadata/target
   fingerprint is rejected.
-- [ ] **AOT.8** Object, assembly, metadata, manifest, and final artifact outputs
+- [ ] **AOT.8** C, object, assembly, metadata, manifest, and final artifact outputs
   contain no local absolute paths and are deterministic under the declared
   reproducibility policy.
-- [ ] **AOT.9** Required external assembler/linker tools and unsupported target
+- [ ] **AOT.9** Required external toolchain tools and unsupported target
   combinations are reported before partial publication.
 
 ## 12. WIRS and command-line product

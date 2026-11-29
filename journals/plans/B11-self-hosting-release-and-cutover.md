@@ -10,8 +10,11 @@ Waystone Sections 14–16; compiler Sections 19–20
 Prove reproducible self-hosting, graduate Waystone as an independently releasable
 product, package the Camp compiler for all planned host forms, establish later
 GitHub/release infrastructure, close every canonical criterion, and deliberately
-flip authority from alpha to beta. After this gate, normal compiler builds do not
-require alpha, .NET, or a C compiler.
+flip authority from alpha to beta. After this gate, building the compiler to
+portable WIR and running and testing it interpreted require no alpha, .NET,
+or C compiler. Build the native release `campc` by compiling generated C with
+an installed toolchain (B10N step 2). Bring up a new host by compiling the
+delivered portable C99 tree for its first `campc` (B10N step 3).
 
 ## Entry requirements
 

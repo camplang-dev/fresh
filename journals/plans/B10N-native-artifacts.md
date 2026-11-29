@@ -1,42 +1,129 @@
-# B10N. Native Artifacts
+# B10N. Native Artifacts Through C
 
 Status: sub-segment 3 of 4 of B10 (owner decision, 2026-11-19)  
-Depends on: B9; the package path of B10N.7, and B10N.9, depend on
-B10P (owner decision, 2026-11-25)\
-Canonical references: compiler Sections 11, 15 and 18; program Sections 11–13
-and gates P4.4–P4.6; Waystone Section 11
+Depends on: B9 and the B10P package contract and reference/restore path\
+Canonical references: compiler Sections 11, 15 and 18, program Sections 11–13
+and gates P4.4–P4.6, and Waystone Section 11
 
 ## Sub-segment outcome
 
-Camp produces native executables, static libraries and shared libraries
-without a C compiler. Waystone extensions own every target-specific step. The
-inputs come from three places:
-
-- **Portable WIR** from `campc build`, materialized for the chosen native
-  target.
-- **Generated C declarations** describe natural Camp exports.
-- **A small static Waystone runtime** embeds in foreign hosts.
+Waystone publishes native executables, static libraries and shared libraries
+by generating C and invoking an installed toolchain. It can also deliver
+the same C99 source tree for compilation on a host that lacks Camp. Camp
+supplies portable WIR, declaration origins and publication orchestration.
+Waystone owns materialization, lowering, code generation, toolchains and
+publication. Ordinary interpreted building, running and debugging use WIR
+and require no C compiler.
 
 ## Owner decisions
 
-The B9 and B10 owner decisions apply. In particular:
+The B9 and B10 owner decisions apply. Every ordinary `campc build` emits
+portable WIR. Target selection happens in Waystone, and PC-1 to PC-4
+remain passing. Generated declarations project natural Camp exports.
 
-- **Materialization picks the target, not the build.** Native publication
-  takes portable `.wir` and materializes it for the requested native target;
-  that is where a target is chosen. `campc build` output stays portable, and
-  this sub-segment never adds a target-specific build mode.
-- **Platform tests are named per stage.** This is the one sub-segment whose
-  tests are platform-specific. Each stage names the hosts and lanes it
-  tests. Platform-independent parts run on macOS.
-- **Mach-O first.** The owner works on macOS.
-- **Apple Silicon deferred.** B10N.3 delivers Mach-O x64. Tix `12cf`
-  tracks arm64 objects, linking, inspection, and native execution when an
-  Apple Silicon host is available. B10N.11 gates on macOS x64.
-- **musl deferred.** B10N.5 delivers glibc ELF x86 and x64. B10N.6
-  qualifies WASI materialization. Tix `eb93` tracks musl linking and target
-  qualification. B10N.11 gates on the glibc Linux lanes.
+**Native output priorities, 2026-11-28**
 
-## B10N.1 — Extension-owned AOT contracts (old B10.7)
+1. Build portable `.wir`, interpret it and debug it through Waystone without a
+   C compiler. The interpreter path already supplies this capability.
+2. Publish native artifacts by generating C into a temporary directory and
+   compiling it immediately with the selected installed toolchain. This is the
+   primary native path. WASM initially uses a C toolchain as well.
+3. Deliver the same portable C99 tree so another host can build it without
+   an installed Camp binary. This is the new-host bootstrap path.
+4. Plan managed CIL or C# output as a future backend.
+5. Plan direct assembly for targets where Camp itself is unlikely to run.
+
+**Backend and release decisions, 2026-11-28**
+
+- **D1.** Interpreted compiler builds, runs and tests need no C compiler. The
+  native release `campc` uses step 2. A new host gets its first `campc` from
+  the C99 tree in step 3.
+- **D2.** Both C paths use one generated source base for all eligible targets.
+  C compilation selects facts and layout with preprocessor branches. Each
+  shared library ships one portable public header. C output goldens use the
+  same expected tree across targets.
+- **D3.** Portable delivery includes a Makefile and a Windows `build.bat`.
+- **D4.** Direct assembly work establishes the backend interface. A working
+  exotic-target implementation is deferred.
+- **D5.** Build and inspect macOS arm64 artifacts using the Clang driver.
+  Running them on arm64 is deferred to tix `12cf`.
+- **D6.** A self-contained interpreted executable with appended WIR is deferred.
+- **D7.** Managed output gets an interface review and design note.
+
+**Portable C rules, 2026-11-28**
+
+1. The default target set contains catalog targets with a C toolchain profile
+   that satisfy every input image's required facts and recorded minimum and
+   maximum natural widths. Check both pointer and `nint` widths. The default
+   minimum is four bytes, excluding 16-bit targets. An explicitly narrowed
+   set is allowed. Diagnose an ineligible requested target before writing C,
+   naming both the requirement and image.
+2. Resolve build flags once when generating C. Keep target facts symbolic
+   through materialization and lowering for the C backend.
+3. Emit C99 by default. C89 is a deferred opt-in emitter feature.
+4. One self-contained public header per library includes its prelude under
+   versioned guards. Headers for two libraries, including different prelude
+   versions, can be included in one C project.
+5. Use defined C semantics on every compiler. Use unsigned arithmetic for
+   wrapping operations, mask shifts to the operand width and use `memcpy`
+   for representation changes.
+6. Immediate publication explicitly supplies the selected target macro.
+   Portable delivery can detect the target from compiler macros, diagnoses
+   ambiguous or unsupported selections, and lists override macros in its
+   README. Compile-time layout checks catch incorrect detection.
+7. The interpreter binds portable WIR at startup. Generated C binds layout
+   and conditions when the C compiler compiles it.
+
+## Pipeline
+
+Verify portable WIR and use the AOT publication profile. For C, resolve
+build configuration while retaining target conditions and symbolic layout.
+For assembly, select and bind one target. Shared lowering works one
+function at a time and streams deterministic output. C generation produces
+one source tree and public headers. Immediate publication compiles that tree
+in temporary storage. Portable delivery includes the same files with build
+instructions. Native closure, companions and transactional artifact sinks
+apply to both native publication flows as appropriate.
+
+Keep compiler-specific spellings in a common prelude for visibility,
+calling conventions, alignment, nonreturning functions, atomics and integer
+types. Lower layout to C structs, member access, `sizeof` and `offsetof`.
+Check struct sizes, alignments and offsets at compile time against
+Waystone's computed layout for each target. Use a prelude macro that
+expresses those checks in C99. Emit compiler-specific packing and
+alignment through the prelude.
+
+## Stage dependencies
+
+All stage commits pass PC-1 to PC-4 and carry their own `Beta-Stage: B10N.n`
+trailer. The accepted planning revision enables B10N.3 and B10N.5 without
+unfinished implementation prerequisites. Ticket `b73d` precedes B10N.2
+and supplies the selected target for immediate publication, interpreter
+comparison and assembly. B10N.4 consumes B10N.2 and B10N.3. It can group
+files by module until declaration origins are available. B10N.6 needs
+B10N.4 and B10N.5. B10N.8 needs B10N.6 and B10N.7.
+
+B10N.7 can develop companion and mismatch checks on fixture libraries.
+Its final criteria require B10N.6. B10N.9 can develop its build description,
+README and determinism checks on fixtures before B10N.4 supplies real C
+trees. The compiler tree is qualified using the self-build from B10N.8.
+B10N.10 can develop embedding independently and uses B10N.4's type and
+declaration printer. B10N.12 requires all preceding stages to be accepted.
+
+## Deferred work
+
+| Ticket | Deferred scope |
+|---|---|
+| `0503` | Direct Mach-O, COFF and ELF object writers |
+| `b78e` | Managed backend, CIL or C# |
+| `3b70` | Direct assembly for one exotic target |
+| `a43d` | Direct WASM output |
+| `a923` | Opt-in C89 output |
+| `ccd9` | Self-contained interpreted executable with appended WIR |
+| `12cf` | Run native arm64 artifacts on an arm64 host |
+| `eb93` | musl linking and target qualification |
+
+## B10N.1 — Extension-owned AOT contracts
 
 Work:
 
@@ -73,297 +160,248 @@ Completion criteria:
 - [x] PC-1 to PC-4 (B9, "Portability checks") pass.
 - [x] A commit with trailer `Beta-Stage: B10N.1` is reachable from `HEAD`.
 
-Outcome: The B10N.1 commit adds the versioned target planner, bounded artifact
-plans and transactional streaming. Camp evaluates `BUILD_AOT` only for
-native import conditions. On macOS x64 the Waystone AOT and target suites,
+Outcome: The accepted B10N.1 commit `6ee79c33` adds the versioned target
+planner, bounded artifact plans and transactional streaming. Camp evaluates
+`BUILD_AOT` only for native import conditions. On macOS x64 the Waystone AOT and target suites,
 focused Camp native-import tests, and PC-1 to PC-4 pass. The built-in
-planner covers explicit generated-C planning. The adapter's selected-fact
-wiring remains tracked by tix `b73d`.
+planner covers generated-C planning. Tool descriptions also support C
+compiler drivers through B10N.5.
 
-## B10N.2 — Shared native lowering and legalization (old B10.8)
-
-Work:
-
-- Lower verified, materialized WIR to a compact target-neutral native
-  function representation. Then apply the extension's ABI and instruction
-  legalization, calls, frames, unwind and cleanup, constants, relocations and
-  debug records.
-- Keep per-function memory bounded and discardable.
-
-Tests:
-
-- On macOS, run every supported operation family both interpreted and
-  native, including errors, lifetimes, callbacks, async and iterator state,
-  and allocation failure.
-
-Completion criteria:
-
-- [ ] Every reachable verified WIR operation is lowered, or gets a precise
-  unsupported-target diagnostic before publication.
-- [ ] Interpreted and native results, traps, cleanup, imports and
-  ABI-visible values agree for the complete legalization corpus.
-- [ ] Function-at-a-time peak memory and deterministic output meet their
-  bounds, whatever the size of the whole program.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10N.2` is reachable from `HEAD`.
-
-## B10N.3 — Mach-O x64 objects and macOS linking (old B10.11)
+## B10N.2 — Shared native lowering
 
 Work:
 
-- Implement extension-owned x64 Mach-O:
-  - sections, symbols, relocations and visibility;
-  - dead stripping, and unwind and debug data as selected;
-  - SDK and tool discovery;
-  - deterministic executable, static and shared link plans.
-- Complete macOS dynamic-library `--import`, raw `--link` and `--framework`
-  behavior. Framework providers take part in interpreted symbol resolution
-  and in native framework link and deployment planning.
+- Lower verified WIR to a backend-neutral function representation for blocks,
+  typed registers, locals, calls, cleanup, traps, imports and callbacks.
+- Remove fixed 256-entry lowering limits. Discard scratch after each function
+  and write output in chunks.
+- Preserve target conditions and symbolic types, sizes and field offsets
+  for C. Resolve them to one target for assembly.
+- Review how conditions and layout survive materialization before work that
+  depends on that representation.
 
-Tests:
+Tests and completion criteria (macOS):
 
-- On macOS x64, inspect, link and run artifacts with FFI,
-  callbacks, initialization, failures and architecture mismatches.
+- [ ] Every reachable operation lowers or gets a precise unsupported-target
+  diagnostic before publication.
+- [ ] Both backend views preserve the required condition and layout semantics.
+- [ ] Output is deterministic. Peak per-function scratch is bounded and
+  measured for one large function and many small ones.
+- [ ] PC-1 to PC-4 pass.
+- [ ] The `Beta-Stage: B10N.2` commit is reachable.
 
-Completion criteria:
-
-- [ ] Objects pass independent Mach-O inspection and the declared Apple
-  toolchain validation on x64. Tix `12cf` tracks arm64 qualification.
-- [ ] Executable, static and shared results match the interpreter, with
-  exact symbol, relocation, initialization and supported unwind behavior.
-- [ ] Selected dylib and framework fixtures bind both interpreted and AOT,
-  and framework lookup, link identity and deployment are deterministic.
-- [ ] SDK, tool and architecture failures occur before publication, with
-  complete provenance.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10N.3` is reachable from `HEAD`.
-
-## B10N.4 — COFF objects and Windows linking (old B10.9)
+## B10N.3 — Declaration origins in WIR
 
 Work:
 
-- Implement extension-owned x86 and x64 COFF:
-  - sections, symbols, relocations, imports and exports;
-  - COMDAT and dead-strip behavior, and unwind and debug data as selected;
-  - response files and MSVC/LLVM-compatible tool planning;
-  - subsystem handling.
-- Complete Windows AOT behavior for `--import` and `--link`:
-  - a selected DLL import generates the required COFF import artifact or
-    typed loader bridge, and a deployment record, without requiring the user
-    to provide an import `.lib`;
-  - each `--link` value is passed as an unnamed raw linker input.
+- Approve the format for an optional, language-neutral `ORIGINS` table
+  mapping functions, globals and types to `FILES` records. Support it in the
+  Waystone reader, writer, verifier and WIRS. Have Camp record origins.
+- Preserve origins in portable packages and all materialization profiles,
+  including `AOT_PUBLICATION_V1`. Treat `DEBUG_LINES` separately.
 
-Tests:
+Tests and completion criteria (macOS):
 
-- On Windows x86 and x64: inspect, link and run console and GUI executables,
-  static and shared libraries, long commands, callbacks, FFI,
-  duplicate and missing symbols, and unwind fixtures.
+- [ ] Every function, global and type has a valid origin or an explicit
+  absence. Paths are project- or module-relative.
+- [ ] Origins survive materialization with debug mappings dropped.
+- [ ] PC-1 to PC-4 pass.
+- [ ] The `Beta-Stage: B10N.3` commit is reachable.
 
-Completion criteria:
-
-- [ ] Produced objects pass independent inspection and the selected linker
-  and toolchain validation on Windows x86 and x64.
-- [ ] Executable, static and shared artifacts run and call correctly, with
-  exact import, export, relocation, initialization and supported unwind
-  behavior.
-- [ ] A DLL-only `--import` fixture builds and runs without a user-supplied
-  import library, and an explicit raw `.lib` fixture links through `--link`.
-- [ ] Failures and cancellation are diagnostic, deterministic and atomic.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10N.4` is reachable from `HEAD`.
-
-## B10N.5 — ELF32/ELF64 objects and Linux linking (old B10.10)
+## B10N.4 — The C emitter
 
 Work:
 
-- Implement extension-owned x86 and x64 ELF:
-  - sections, symbols, relocations, PIC and visibility;
-  - dynamic and static linking with glibc;
-  - dead stripping, and unwind and debug data as selected;
-  - deterministic tool plans.
-- Complete Linux AOT behavior for selected shared-library `--import` values
-  and raw `--link` inputs, including runtime lookup and deployment metadata
-  and the exact loader search policy.
+- Generate C through B10N.2 for scalar values, memory, aggregates, direct
+  and indirect calls, traps, cleanup, errors and `thrown` slots, lifetimes,
+  async and iterator state, atomics, native imports and callbacks.
+- Emit Waystone runtime support for traps, last error and allocator hooks.
+  Generate one C file per declaration origin and a module file for anything
+  without an origin. Make sanitized paths and collisions deterministic.
+  Emit selected source mappings as `#line` directives.
+- Emit a private header per module, using the common prelude, target
+  selection, target condition branches and per-target layout checks.
+  The public-header projection is completed in B10N.10.
 
-Tests:
+Tests and completion criteria (macOS with Clang):
 
-- On Linux (WSL) x86 and x64 with glibc,
-  inspect, link and run executable, static and shared artifacts, including
-  FFI, callbacks, failures and long plans.
+- [ ] Compiled C and interpretation agree on results, traps, cleanup counts
+  and ABI-visible values across the conformance corpus.
+- [ ] Repeated generation gives the same bytes on different hosts and for
+  every target in the set. Each C golden has one expected tree.
+- [ ] The same tree compiles warning-free for macOS x64 and arm64. Layout
+  checks compile under the explicit macro for every eligible target.
+- [ ] PC-1 to PC-4 pass.
+- [ ] The `Beta-Stage: B10N.4` commit is reachable.
 
-Completion criteria:
-
-- [ ] Objects pass independent ELF inspection and the declared linker and
-  toolchain validation for glibc x86 and x64. Tix `eb93` tracks musl.
-- [ ] Executable, static and shared results match the interpreter and the
-  exact symbol, relocation, visibility and initialization expectations.
-- [ ] Shared-library imports and raw archive or shared-link inputs follow
-  their distinct command-line contracts, without treating `@import` as
-  linker metadata.
-- [ ] Unsupported combinations fail before publication, with actionable
-  target and tool provenance.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10N.5` is reachable from `HEAD`.
-
-## B10N.6 — WASI target level (old B10.12, from B8.10)
+## B10N.5 — C toolchain profiles and the target set
 
 Work:
 
-- **WASI:** materialize the portable library `.wir` for the WASI target.
-  Executing WASI artifacts is B10N.7.
+- Extend the AOT tool descriptions with C compiler drivers and target macro
+  and detection descriptions. Support Clang and SDK discovery on macOS,
+  MSVC on Windows, GCC on glibc Linux and WASI SDK Clang with `wasm-ld`.
+  An LLVM Windows driver or Emscripten may use the same profile interface.
+- Plan executables and static and shared libraries. Route `--import`,
+  `--link` and `--framework` through the toolchain. Handle Windows DLL
+  imports through generated `.def` and import libraries, Windows subsystems,
+  and ELF loader-search and deployment metadata. Publish through B10N.1 sinks.
+- Compute target eligibility from the images and target catalog.
 
-Tests:
+Tests and completion criteria (macOS, Windows x86/x64 and WSL glibc x86/x64):
 
-- Run WASI materialization checks from macOS.
+- [ ] Fixed C fixtures build, link and run in the enabled lanes. On macOS,
+  arm64 builds and inspects, and WASI fixtures run under Wasmtime.
+- [ ] Missing tools and tool failures are diagnosed before publication.
+- [ ] The target set is derived from image records alone. Ineligible
+  explicitly requested targets receive the requirement-and-image diagnostic.
+- [ ] PC-1 to PC-4 pass.
+- [ ] The `Beta-Stage: B10N.5` commit is reachable.
 
-Completion criteria:
-
-- [ ] The WASI alternative binds, verifies and materializes with only its own
-  imports, and its execution qualification is recorded in B0 against B10N.7.
-- [ ] WASI support is described at the materialization level proven here.
-  Tix `eb93` tracks musl materialization and library qualification.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10N.6` is reachable from `HEAD`.
-
-## B10N.7 — WASI artifact support (old B10.13)
-
-Work:
-
-- Implement the selected WASI object, module and package path:
-  - imports and exports;
-  - memory and table conventions;
-  - capability constraints;
-  - tool integration;
-  - manifest records.
-
-  None of it may overstate unsupported host facilities.
-
-Tests:
-
-- On macOS, under the selected WASI runtime: validate and execute the claimed WASI artifacts under the selected runtime,
-  and reject unsupported extern, library and capability combinations.
-
-Completion criteria:
-
-- [ ] Every advertised WASI artifact validates and executes the exact
-  portable fixtures under the pinned environment.
-- [ ] Unsupported capabilities are represented and diagnosed truthfully
-  before publication.
-- [ ] WASI manifests and portable metadata keep the correct target and
-  dependency identities.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10N.7` is reachable from `HEAD`.
-
-## B10N.8 — Native multi-input closure, libraries and companions (old B10.14)
+## B10N.6 — Immediate native publication across all lanes
 
 Work:
 
-- Compose WIR and native objects, static, shared and system libraries,
-  exports, initialization, dead stripping and extension-owned link options.
-- For each native library, emit a metadata-only companion `.wir`, itself
-  portable, and an identity-bound manifest.
+- Compile the B10N.4 tree through the B10N.5 profiles with selected target
+  macros and flags. Qualify executables, static libraries and shared
+  libraries where the lane supports them.
+- Report compiler diagnostics against generated code as Waystone defects
+  with WIR provenance. Diagnose unsupported WASM capabilities early.
+  Qualify WASI materialization, including the portable library's own
+  imports, with no bootstrap musl dependency.
 
-Tests:
+Tests and completion criteria (macOS x64, Windows x86/x64, WSL glibc x86/x64
+and WASI under Wasmtime on macOS):
 
-- On macOS, and on Windows and Linux where a stage's object format is needed: build diamond and mixed graphs, and check initialization order, long
-  plans, duplicate, missing and incompatible inputs, companion equivalence,
-  and corrupt or mismatched identities.
+- [ ] Each lane compiles the same C bytes generated on macOS. Artifacts
+  run and agree with interpretation. macOS arm64 builds and inspects.
+- [ ] Driver tests cover dynamic shared-library imports, raw linker inputs
+  and macOS frameworks. Windows DLL imports work without a supplied
+  import library. A shared library's single header compiles in a consumer.
+- [ ] The portable library binds, verifies and materializes for WASI with its
+  own imports. Unsupported capabilities and tool failures leave no
+  published output. Compiler failures keep WIR provenance.
+- [ ] PC-1 to PC-4 pass.
+- [ ] The `Beta-Stage: B10N.6` commit is reachable.
 
-Completion criteria:
-
-- [ ] Mixed graphs resolve and initialize deterministically, prune inactive
-  inputs, and report exact provider and consumer provenance on failure.
-- [ ] Every native library has a verified metadata-only companion and
-  manifest exposing the complete Camp API, documentation and conditions,
-  equivalent to its source.
-- [ ] Corrupt or mismatched native, metadata, manifest or target components
-  fail before the consumer links.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10N.8` is reachable from `HEAD`.
-
-## B10N.9 — Camp native build, publication and no-C packaging (old B10.15)
-
-Work:
-
-- Add Camp API and command-line requests for executables, static libraries
-  and shared libraries, covering:
-  - extension and target choice;
-  - dependency closure;
-  - plans and manifests;
-  - atomic sinks;
-  - reproducibility;
-  - normal static Waystone runtime integration without a C compiler.
-
-  The target is chosen here, at publication, from portable inputs.
-- Complete captured native callback contexts over the FFI import lowering and
-  lambda contexts, including exact ownership and teardown after native
-  return. B8N supplies the interpreter's call stubs, trampolines and native
-  thread entry. This stage adds captured contexts and their ownership.
-
-Tests:
-
-- On macOS, Windows and Linux, one host per object format: compare API and command-line plans and artifacts, atomicity under
-  cancellation and failure, reproducible clean builds, installed execution,
-  and explicit bootstrap modes.
-- Import a Camp-built shared library from interpreted code:
-  - extern calls with `thrown` slots;
-  - Camp callbacks invoked by native code, whose cleanup runs once and whose
-    errors reach the caller's slot.
-
-Completion criteria:
-
-- [ ] The API and the command line produce identical plans, artifacts and
-  manifests for every enabled kind and target.
-- [ ] Normal supported publication uses object or approved assembly paths and
-  never invokes a C compiler. An explicit generated-C bootstrap stays
-  labeled as such.
-- [ ] Clean builds are reproducible under documented normalization, and
-  failed or cancelled builds publish no named output.
-- [ ] Extern calls with `thrown` slots, and native-invoked callbacks over a
-  Camp-built shared library, deliver errors and run cleanup exactly once,
-  both interpreted and native.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10N.9` is reachable from `HEAD`.
-
-## B10N.10 — Generated C declarations and static Waystone embedding (old B10.16)
+## B10N.7 — Native closure, libraries and companions
 
 Work:
 
-- Generate C declarations and documentation from natural Camp WIR metadata,
-  for handles, values, enums, callbacks, allocators and streams, and calling
-  layouts.
-- Freeze and package the small static Waystone runtime ABI used by foreign
-  embedders.
+- Compose WIR, native objects and static, shared and system libraries, with
+  exports and extension-owned link options. Preserve deterministic closure,
+  initialization, symbol resolution and dead stripping.
+- Produce each native library with a metadata-only companion WIR and
+  manifest that identify the source image, artifact, toolchain and target
+  configuration. Carry native ABI metadata and keep portable producer
+  metadata intact.
 
-Tests:
+Tests and completion criteria (macOS plus affected native lanes):
 
-- Compile C consumers, inspect layouts and symbols, exercise compiler
-  operations, callbacks, ownership and errors, and run a standalone runtime
-  embedder on Windows, macOS and Linux. These tests are ABI-specific.
+- [ ] Diamond and mixed module, project and package graphs publish and run
+  with stable initialization order and reachable inputs. Long plans and
+  duplicate, missing or incompatible inputs retain provider and consumer
+  provenance in diagnostics.
+- [ ] The verified companion is portable and exposes the full Camp API,
+  documentation and conditions of its source. Corrupt or mismatched
+  native objects, companions, manifests or target identities fail before
+  linking.
+- [ ] PC-1 to PC-4 pass.
+- [ ] The `Beta-Stage: B10N.7` commit is reachable.
 
-Completion criteria:
-
-- [ ] Generated declarations are reproducible, with no hand-maintained
-  duplicate API surface.
-- [ ] C consumers and the static runtime embedder pass the ownership, layout,
-  callback, build, run and debug scenarios on Windows, macOS and Linux.
-- [ ] Every API change produces the exact corresponding change in the
-  generated declarations and in the compatibility check.
-- [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
-- [ ] A commit with trailer `Beta-Stage: B10N.10` is reachable from `HEAD`.
-
-## B10N.11 — Gate
+## B10N.8 — Camp native publication and native self-build
 
 Work:
 
-- Close the sub-segment. Every enabled native target passes object
-  inspection, linking, execution, the interpreter comparison, companion
-  consumption and atomic publication, on the hosts its stage named.
+- Add Camp service and CLI publication of executables and static and shared
+  libraries over portable references, using the accepted package vocabulary,
+  Waystone target and extension selection, plans, manifests and artifact sinks.
+- Complete captured native callback contexts over the FFI and lambda
+  lowering, including ownership and teardown after native return.
+- Build the beta compiler to a native `campc` through the immediate
+  generated-C path. Qualify it with focused compiler suites.
 
-Completion criteria:
+Tests and completion criteria (one host per enabled lane):
 
-- [ ] Every B10N criterion is met. PC-1 to PC-4 pass, and no native stage
-  added a target-specific mode to `campc build`.
-- [ ] The macOS x64 and Linux glibc x86/x64 lanes pass their stage gates.
-  Tix `12cf` and `eb93` track the deferred arm64 and musl lanes.
-- [ ] A commit with trailer `Beta-Stage: B10N.11` is reachable from `HEAD`.
+- [ ] API and CLI agree on plans, artifacts and manifests. Clean builds are
+  reproducible and failures or cancellation publish no named output.
+- [ ] Normal publication invokes the selected C toolchain. A missing
+  toolchain names the interpreted workflow as the available alternative.
+- [ ] The native self-build completes and passes focused suites.
+- [ ] Extern calls with `thrown` slots and native-invoked callbacks over a
+  Camp-built shared library deliver errors and run cleanup exactly once in
+  interpreted and native execution.
+- [ ] PC-1 to PC-4 pass.
+- [ ] The `Beta-Stage: B10N.8` commit is reachable.
+
+## B10N.9 — Portable C99 delivery
+
+Work:
+
+- Deliver the unchanged generated source tree with a Makefile, a Windows
+  `build.bat` and a README describing targets and macro overrides. Use only
+  project-relative paths.
+
+Tests and completion criteria (macOS, WSL and Windows):
+
+- [ ] A fixture tree and the compiler tree are generated once each and
+  compile for their eligible targets. GCC and Clang pass `-std=c99 -pedantic`.
+  MSVC compiles the same tree. Executed results agree with interpretation.
+- [ ] Generation from different hosts and directories produces identical
+  files. The tree builds on a host without a Camp binary.
+- [ ] PC-1 to PC-4 pass.
+- [ ] The `Beta-Stage: B10N.9` commit is reachable.
+
+## B10N.10 — Generated C declarations and static embedding
+
+Work:
+
+- Use B10N.4's type and declaration printer to generate headers and
+  documentation for natural Camp exports, including handles, values, enums,
+  callbacks, allocators, streams and calling layouts.
+- Freeze and package the small static Waystone runtime ABI.
+
+Tests and completion criteria (Windows, Linux and macOS):
+
+- [ ] Each library ships one reproducible, self-contained header with the
+  same bytes across targets. Two library headers compile in one consumer.
+- [ ] C consumers and a standalone runtime embedder pass layout, ownership,
+  callbacks, errors, build, run and debug scenarios.
+- [ ] API changes produce matching generated declarations and compatibility
+  check results.
+- [ ] PC-1 to PC-4 pass.
+- [ ] The `Beta-Stage: B10N.10` commit is reachable.
+
+## B10N.11 — Managed and direct-assembly groundwork
+
+Work:
+
+- Review the lowering interface for CIL and C#, covering control flow,
+  managed and unmanaged memory, and pointer representation. Write a design
+  note.
+- Adapt the existing NASM prototype to exercise the assembly backend
+  interface over B10N.2 and the one-target binding path.
+
+Tests and completion criteria (macOS):
+
+- [ ] The design note identifies managed backend requirements.
+- [ ] The assembly interface is exercised with a selected target and a
+  small fixture. No additional exotic-target implementation is required.
+- [ ] PC-1 to PC-4 pass.
+- [ ] The `Beta-Stage: B10N.11` commit is reachable.
+
+## B10N.12 — Gate
+
+Tests and completion criteria:
+
+- [ ] Prior stages are accepted. The gate includes a debt and refactoring
+  review and all accepted gate-scoped fixes.
+- [ ] macOS x64, Windows x86/x64, WSL glibc x86/x64 and WASI pass applicable
+  interpreter comparisons, companion checks and atomic publication tests.
+  macOS arm64 builds and inspects.
+- [ ] Immediate publication and portable delivery use the same generated
+  tree, with reproducible artifacts and toolchain and target provenance.
+- [ ] Ordinary `campc build` still emits portable WIR. Interpreted build,
+  run, test and debug remain available without a C compiler.
+- [ ] PC-1 to PC-4 pass.
+- [ ] The `Beta-Stage: B10N.12` commit is reachable.

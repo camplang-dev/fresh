@@ -97,7 +97,7 @@ dependency role; this map does not authorize empty scaffolding.
 | B9 | root `tools/` install scripts; `camp-cli`, `camp-service`, `camp-build`, `camp-symbols`, `camp-semantics`, `camp-expansion`, `camp-lowering`, `camp-wir`, `camp-metadata`, `camp-workspace`, new `camp-lsp`; `wstn-emit`, `wstn-bind`, `wstn-materialize`, `wstn-runtime`, `wstn-verify`, `wstn-core` (portable selection and module loading); build fixes in `ext-ansiterm`, `ext-argparser`, `ext-json` |
 | B10D | `camp-debug`, `camp-dap`, `camp-service`, `camp-cli` (`cover`), `camp-lsp`; `wstn-runtime` debugging and replacement |
 | B10P | `camp-packages`, `camp-build`, `camp-cli` (`restore`, `package`), `camp-lsp`, `wstn-pack`, `ext-ansiterm`, `ext-argparser`, `ext-json` |
-| B10N | `wstn-aot`, `wstn-object`, concrete target packages, `camp-publish`, static Waystone runtime artifacts |
+| B10N | `wstn-aot`, declaration origins, C toolchain profiles, `camp-publish`, static Waystone runtime artifacts |
 | B10F | `camp-service` API freeze, `camp-cli`, `camp-lsp`, the legacy IDE service, foreign-client samples and the C# wrapper |
 | B11 | `wstn-c99`, product release tools/docs, bootstrap and release manifests |
 
@@ -135,7 +135,7 @@ is the authority for closure.
 | Compiler `DBG.*` | B6 Waystone substrate, Camp projection/DAP B10D |
 | Compiler `API.*`, `FFI.*` | foundations B5–B9, native callbacks B10N, freeze/foreign clients B10F |
 | Compiler `FRONT.*` | CLI foundations B7–B9, LSP B9, debug/cover lenses B10D, remaining clients B10F |
-| Compiler `STDC.*` | source rewrite in the bootstrap's library before B8; beta compilation and qualification B8; portable library `.wir` B9.4; WASI execution B10N.7; AOT/interpreter parity B10N |
+| Compiler `STDC.*` | source rewrite in the bootstrap's library before B8; beta compilation and qualification B8; portable library `.wir` B9.4; WASI execution B10N.6; AOT/interpreter parity B10N |
 | Compiler `PKG.*` | B6, compiled `.wir` references B9, package consumption and publication B10P |
 | Compiler `ROB.*`, `COMPAT.*` | introduced in B2–B7, exercised B8–B9, hardened/frozen B10F |
 | Compiler `ENG-C.*`, `CG*.*` | each applicable gate; final audit B11.8–B11.9 |
@@ -295,7 +295,7 @@ Completed stages retain their historical estimate columns:
 
 The C-free standard-library rewrite is done in the bootstrap's repository
 before B8 starts. B8 synchronizes that source and makes beta compile and test
-it. WASI execution of the library is owned by B10N.7.
+it. WASI execution of the library is qualified by B10N.6.
 
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
@@ -400,21 +400,22 @@ the B10F gate.
 
 - [x] **B10P sub-segment gate complete**
 
-#### B10N — Native artifacts
+#### B10N — Native artifacts through C
 
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
 | [x] | B10N.1 | Freeze extension-owned AOT request/plan/result contracts | 4 | 10 | 8 | 10 |
-| [ ] | B10N.2 | Implement shared native lowering/legalization and interpreter conformance | 10 | 10 | 5 | 10 |
-| [ ] | B10N.3 | Implement Mach-O x64 objects and macOS linking | 8 | 9 | 9 | 9 |
-| [ ] | B10N.4 | Implement COFF objects and Windows linking | 8 | 9 | 10 | 9 |
-| [ ] | B10N.5 | Implement ELF32/ELF64 objects and Linux linking | 8 | 9 | 9 | 9 |
-| [ ] | B10N.6 | Prove the WASI materialization level | 3 | 7 | 9 | 8 |
-| [ ] | B10N.7 | Implement WASI artifact support | 6 | 8 | 7 | 8 |
-| [ ] | B10N.8 | Complete native multi-input closure, libraries, companions, and manifests | 8 | 9 | 6 | 9 |
-| [ ] | B10N.9 | Complete Camp native build/publication and no-C packaging | 8 | 9 | 7 | 10 |
+| [ ] | B10N.2 | Implement shared native lowering with symbolic conditions and layouts | 10 | 10 | 5 | 10 |
+| [ ] | B10N.3 | Record declaration origins in WIR | 5 | 8 | 8 | 9 |
+| [ ] | B10N.4 | Generate one deterministic C source tree for all targets | 10 | 10 | 5 | 10 |
+| [ ] | B10N.5 | Implement C toolchain profiles and derive the target set | 8 | 9 | 9 | 9 |
+| [ ] | B10N.6 | Qualify immediate native publication across all lanes | 8 | 9 | 9 | 10 |
+| [ ] | B10N.7 | Complete native closure, libraries, companions and manifests | 8 | 9 | 6 | 9 |
+| [ ] | B10N.8 | Complete Camp native publication and the native self-build | 8 | 9 | 7 | 10 |
+| [ ] | B10N.9 | Deliver a portable C99 source tree and build instructions | 7 | 8 | 8 | 9 |
 | [ ] | B10N.10 | Generate C declarations and qualify static Waystone embedding | 7 | 8 | 7 | 9 |
-| [ ] | B10N.11 | Close the native-artifacts gate | 3 | 8 | 10 | 9 |
+| [ ] | B10N.11 | Review managed lowering and exercise the direct assembly interface | 4 | 8 | 7 | 7 |
+| [ ] | B10N.12 | Close the native-artifacts gate | 3 | 8 | 10 | 9 |
 
 - [ ] **B10N sub-segment gate complete**
 
@@ -453,8 +454,9 @@ The previous plans are in `superseded/`. Every old work item has a home.
 | B10.1, B10.2 | B10P.1, B10P.3 |
 | B10.3, B10.4, B10.5, B10.6 | B10D.1, B10D.2, B10D.3, B10D.4 |
 | B10.7, B10.8 | B10N.1, B10N.2 |
-| B10.9, B10.10, B10.11 | B10N.4, B10N.5, B10N.3 (Mach-O first) |
-| B10.12, B10.13, B10.14, B10.15, B10.16 | B10N.6, B10N.7, B10N.8, B10N.9, B10N.10 |
+| B10.9, B10.10, B10.11 | Toolchain profiles and platform qualification in B10N.5 and B10N.6. Direct object writers deferred to tix `0503`. |
+| B10.12, B10.13 | WASI profiles in B10N.5 and WASI materialization and artifact qualification in B10N.6. musl deferred to tix `eb93`. |
+| B10.14, B10.15, B10.16 | B10N.7, B10N.8, B10N.10 |
 | B10.17, B10.18 | B10F.1, B10F.2 |
 | B10.19 Production CLI and v1 API/ABI freeze | user-facing command line: B9.2; the rest: B10F.4 |
 | B10.20, B10.21 | B10F.5, B10F.6 |
