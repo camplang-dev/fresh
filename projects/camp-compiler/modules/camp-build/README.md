@@ -62,6 +62,17 @@ See *Native providers of an image* in the camp-cli README.
 `--link` and `--framework` remain B10 AOT
 placeholders. Reference directives are checked at load, with a code and the directive's location: `--project-reference` takes only a `.campbuild` file (a `.wir` is named as the wrong kind), `--reference` only a `.wir` file (a project or a native library is named as the wrong kind), a referenced build file that cannot be read is `MISSING_REFERENCE`, a well-formed `--reference` of a `.wir` is kept as a directive (the compiler reads the file when it builds), and a well-formed `--use` is reported as not yet available (B10P).
 
+### `#build` lines (B10P.4)
+
+`loadBuildGraph` reads the `#build` lines of the prelude of every source a module selects, from the text of the source's input (a caller
+that supplies none gets none): `camp_build_pragma.camp`. Each line is one `.campbuild` line (`parseBuildArguments`, the grammar of build
+files and the command line); its directive joins the selecting module's directives with `ConfigurationProvenance.SOURCE_DIRECTIVE`
+(`BuildDirectiveDescriptor.provenance`) and a location in the source document, so a diagnostic names the source file and the line. A
+source may write `--declare`/`-d`, `--configure`/`-c`, `--requires`, `--use` and `--nostdlib`; any other option or a positional source is
+`PRAGMA_OPTION_NOT_ALLOWED` (`BUILD_PRAGMA_OPTION_NOT_ALLOWED`), and a `#build` line after the first token that is not a comment or
+a `#` line is `LATE_DIRECTIVE` (`BUILD_LATE_DIRECTIVE`). Those options accumulate and carry no single-valued group, so a source never
+conflicts with its build file; precedence among them is by provenance where a consumer needs it.
+
 ## Module loading contract (B9.3)
 
 The contract is [`journals/MODULE_LOADING_CONTRACT.md`](../../../../journals/MODULE_LOADING_CONTRACT.md). This module will own, from B9.5: the graph rules for module names
