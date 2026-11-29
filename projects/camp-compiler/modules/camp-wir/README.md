@@ -120,6 +120,16 @@ running frame numbers its own locals from zero: the variable rows hold the posit
 Waystone for a compatible replacement (the result is `OK`, `NO_CHANGE`, `RESTART_REQUIRED` with the reasons, or a refusal);
 `CampWirDebugFrame.generation` and `CampWirDebugEvent.generation` name the module generation each paused frame runs.
 
+## Source files and origins
+
+The image records where each function, global and type was declared (`wstn-waystone/docs/wir/origins-v1.md`): the `FILES`
+table holds each declaring source file once, and the `ORIGINS` table gives each entity its file and its module's name. The
+caller passes `CampWirAssumptions.projectDirectory`, the logical directory of the root build file, and
+`CampWirAssumptions.moduleNames`; a path is written relative to that directory with `/` separators, a source outside it
+with a leading run of `../`. Logical paths never name the directory a checkout lives in, so one project built from two
+checkouts gives the same bytes. An empty `projectDirectory` records neither table, and an entity with no symbol, no
+document or no path has no row. Camp WIR still carries no `DEBUG_LINES`; positions stay in the Camp-private rows above.
+
 ## Module graph
 
 `camp-syntax` → `camp-symbols` → `camp-semantics` → (`camp-expansion`) →
