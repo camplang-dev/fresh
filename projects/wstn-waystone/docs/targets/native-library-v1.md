@@ -1,68 +1,135 @@
 # Native library companions and manifests, version 1
 
-*Provisional: the format waits on the owner's approval (queue entry Q-05 of the
-B10N.7 packet). The module `wstn-companion` implements it as written here.*
-
-A native library built from a WIR image has three files that belong together:
-the native artifact, a metadata-only **companion** WIR image, and a text
-**manifest**. A consumer checks all three against what it expects before it links
-anything.
+A native library built from a WIR image is published as several files that belong
+together: the native library, any files it needs beside it, a metadata-only
+**companion** WIR image, and a text **manifest**. A consumer checks all of them
+against what it expects before it links anything. The module `wstn-companion`
+implements this page.
 
 ## The companion
 
 `makeNativeCompanion(sourceImage)` writes a metadata-only image (container
-header flag 2) whose `METADATA_TABLES` section is the source image's, byte for
-byte, with the same section flags and alignment. It holds no `CODE`,
-`FUNCTIONS`, `GLOBALS` or `INITIALIZERS`, so a reader accepts it as the role the
-container specification names. Waystone never decodes a producer's metadata
-schema: a producer that wants less in its companion (Camp may empty its
-`camp.wir-map` set) passes an image already reduced. The call refuses a source
-that does not read and verify, and a source with no `METADATA_TABLES`. The same
-source always gives the same companion.
+header flag 2) with these sections of the source image, each byte for byte and
+with its own flags and alignment, in the container's section order:
+
+| Section | Why it is kept |
+|---|---|
+| `STRINGS` | Names that `TYPES`, `FIELDS` and the metadata point into. The whole table is kept, so no string id changes. |
+| `TYPES`, `FIELDS` | The types the signatures use, with struct and union names and fields. |
+| `FUNCTION_SIGNATURES` | Return and parameter types of every function that has a signature, by function id. |
+| `METADATA_TABLES` | The producer's own metadata, never decoded by Waystone. |
+
+The first four are the language-neutral interface: a consumer that does not read
+a producer's metadata schema can still check types from them. A section the
+source lacks is left out. The companion holds no `CODE`, `FUNCTIONS`, `GLOBALS`
+or `INITIALIZERS`, so a reader accepts it in the role the container
+specification names, and the verifier checks its signatures' types but not that
+their functions exist (`container-v1.md`). A producer that wants less in its
+companion (Camp may empty its `camp.wir-map` set) passes an image already
+reduced. The call refuses a source that does not read and verify, and one with
+no `METADATA_TABLES`. The same source always gives the same companion.
 
 ## The manifest
 
-UTF-8 text with LF line ends and no trailing spaces. Keys come in this order and
-nothing else is allowed:
+UTF-8 text with LF line ends, no empty line and no trailing space. Keys come in
+this order and nothing else is allowed:
 
 | Line | Meaning |
 |---|---|
 | `format: wstn-native-library 1` | The format and its version. |
 | `name: NAME` | The library's name, as consumers name it. |
-| `kind: static-library` or `kind: shared-library` | The artifact kind. |
+| `kind: static-library` or `kind: shared-library` | The kind of library. |
 | `source-image: DIGEST` | SHA-256 of the source `.wir`. |
 | `companion: DIGEST` | SHA-256 of the companion image's bytes. |
-| `artifact: FILE` | The artifact's file name, with no directory. |
-| `artifact-sha256: DIGEST` | SHA-256 of the artifact's bytes. |
 | `toolchain: TEXT` | The C toolchain profile and version that built it. |
 | `target: NAME` | The catalog target it was built for. |
-| `target-fingerprint: DIGEST` | SHA-256 of the target's fact set. |
-| `export: WIRNAME NATIVESYMBOL` | One line per export, in export order: the name the WIR image exports and the symbol the object defines. At least one. |
+| `target-fingerprint: DIGEST` | SHA-256 of the canonical encoding of the target's fact set (below). |
+| `file: ROLE NAME DIGEST` | One line per published file, at least one: its role, its file name with no directory, and the SHA-256 of its bytes. |
+| `export: WIRNAME NATIVESYMBOL SIGNATURE` | One line per export, in export order, at least one: the name the WIR image exports, the symbol the object defines, and the export's signature (below). |
 
-A digest is 64 lower-case hexadecimal characters. A WIR name or native symbol has
-no space, and no two exports share a WIR name or a symbol. Equal inputs give equal
-bytes. `writeNativeLibraryManifest` writes it, `parseNativeLibraryManifest` reads
-it strictly (it accepts only text a conforming writer could have written), and
-`findNativeLibraryExport` reads one export line.
+The `file` lines come before the `export` lines. The roles are
+`static-library`, `shared-library`, `import-library` and `debug-symbols`. Exactly
+one file has the role named by `kind`: it is the library itself. `import-library`
+(a Windows DLL's import `.lib`) and the library roles appear once; `debug-symbols`
+may repeat, with other names. A static library has no import library. No two files
+share a name.
+
+A digest is 64 lower-case hexadecimal characters. A WIR name, a native symbol and
+a file name have no space; no two exports share a WIR name or a symbol. The
+signature is the rest of the `export` line, up to 512 characters. Equal inputs
+give equal bytes. `writeNativeLibraryManifest` writes it,
+`parseNativeLibraryManifest` reads it strictly (it accepts only text a conforming
+writer could have written), and `findNativeLibraryFile` and
+`findNativeLibraryExport` read one `file` or `export` line.
+
+## Signatures
+
+`writeNativeFunctionSignature(image, functionId, destination)` writes
+`RETURN(PARAMETER,PARAMETER)` from the image's `FUNCTION_SIGNATURES`, `TYPES` and
+`STRINGS`. A type is written as:
+
+| Type | Text |
+|---|---|
+| Primitive | its name: `b1`, `c_char`, `c_short`, `c_int`, `c_long`, `c_llong`, `uchar`, `ushort`, `uint`, `ulong`, `ullong`, `void`, `f32`, `f64`, `nint`, `nuint` |
+| Data pointer | `*` and the pointee, as in `*c_char` |
+| Code pointer | `^` and the pointee |
+| Array | the element and `[]` |
+| Struct, union | `struct:NAME` or `union:NAME`, with the name from `STRINGS` |
+| Anything else (a bound-width type, a chain deeper than eight) | `?` |
+
+For example `c_int(c_int,*c_char)` and `void(*struct:Pair)`. A consumer that holds
+its own import record compares the text; `nativeImageHasSignature` tells whether
+some function of an image has a given text.
+
+## The target fingerprint
+
+`computeNativeTargetFingerprint(context, destination)` is the SHA-256 of this text,
+so two producers that agree on the facts agree on the value:
+
+```text
+wstn-target-facts 1
+layout: 8 8 4 4
+fact: ARCH_X64
+fact: HAS_ATOMIC
+...
+```
+
+Line one names the encoding. The `layout` line gives pointer size, pointer
+alignment, `int` size and `int` alignment in bytes, in decimal; it reads
+`layout: none` for a target without a data model. Then one `fact: NAME` line for
+every fact that holds for the selected target and variants, in ascending order of
+the name's bytes, each once. Every line, the last too, ends with one LF. The
+target's own name is not in the encoding, so the `target` line and the
+fingerprint are two checks. `writeNativeTargetFactEncoding` writes the text.
 
 ## Checks before linking
 
-`checkNativeLibrary(expected, manifestText, companion, artifact)` runs these in
-order and stops at the first failure. It repairs nothing.
+`checkNativeLibrary(expected, manifestText, companion, files)` runs these in order
+and stops at the first failure. It repairs nothing, and `files` are the published
+files the consumer found, each by name.
 
 1. The manifest parses.
-2. Its `name` and `artifact` equal the consumer's, when the consumer gives them.
-3. Its `target` and `target-fingerprint` equal the consumer's selected target.
-4. Its `source-image` equals the digest the consumer holds, when given.
-5. The artifact's SHA-256 equals `artifact-sha256`.
-6. The companion's SHA-256 equals `companion`.
-7. The companion reads, verifies, and is metadata-only.
+2. Its `name` equals the consumer's, when the consumer gives one.
+3. The library file's name equals the consumer's, when given.
+4. A consumer that links through an import library (a Windows shared library) finds
+   an `import-library` file listed.
+5. Its `target` and `target-fingerprint` equal the consumer's selected target.
+6. Its `source-image` equals the digest the consumer holds, when given.
+7. Every file the manifest lists was found, and its SHA-256 equals the line's.
+8. The companion's SHA-256 equals `companion`.
+9. The companion reads, verifies and is metadata-only.
+10. Every export's signature is one the companion describes.
 
-Every result carries the provider (the library's name as the consumer knows it)
-and the consumer, and, for a mismatch, what the manifest says and what the
-consumer expected. `writeNativeLibraryDiagnostic` formats one line:
-`native library 'codec' needed by 'app': it was built for another target (found
-linux-x64-glibc, expected macos-x64)`.
+A library re-signed or stripped after publication is a mismatch at step 7, and the
+diagnostic names the file and its role and gives both hashes, the file's and the
+manifest's, so a changed file is told apart from a swapped one. Every result
+carries the provider (the library's name as the consumer knows it) and the
+consumer. `writeNativeLibraryDiagnostic` formats one line, for example:
+
+```text
+native library 'codec' needed by 'app': it was built for another target (found linux-x64-glibc, expected macos-x64)
+native library 'codec' needed by 'app': a file is not the one its manifest names ('libcodec.so', shared-library) (its sha256 is 3f..., its manifest says 9a...)
+```
 
 ## Digests
 

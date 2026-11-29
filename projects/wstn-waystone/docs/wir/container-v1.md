@@ -97,6 +97,9 @@ execution readers may ignore them.
 
 A metadata-only image sets header flag bit 1, contains `METADATA_TABLES`, and
 contains no `CODE`, `FUNCTIONS`, `GLOBALS`, or `INITIALIZERS` section. Readers
-reject a contradictory flag/section combination. Metadata-only images need no
+reject a contradictory flag/section combination. It may also carry `STRINGS`,
+`TYPES`, `FIELDS`, and `FUNCTION_SIGNATURES`, which give the language-neutral
+interface: the verifier checks each signature's types but not that its function
+exists, since the functions belong to the image the metadata describes. Metadata-only images need no
 fake function or code record. Mixed executable images carry metadata without
 the role flag.
