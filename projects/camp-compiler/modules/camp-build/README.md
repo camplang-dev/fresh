@@ -68,10 +68,14 @@ placeholders. Reference directives are checked at load, with a code and the dire
 that supplies none gets none): `camp_build_pragma.camp`. Each line is one `.campbuild` line (`parseBuildArguments`, the grammar of build
 files and the command line); its directive joins the selecting module's directives with `ConfigurationProvenance.SOURCE_DIRECTIVE`
 (`BuildDirectiveDescriptor.provenance`) and a location in the source document, so a diagnostic names the source file and the line. A
-source may write `--declare`/`-d`, `--configure`/`-c`, `--requires`, `--use` and `--nostdlib`; any other option or a positional source is
+source may write `--declare`/`-d`, `--configure`/`-c`, `--requires`, `--use`, `--reference`/`-r`, `--nostdlib`, `--artifact`,
+`--explicit-requires` and `--implicit-requires`; any other option or a positional source is
 `PRAGMA_OPTION_NOT_ALLOWED` (`BUILD_PRAGMA_OPTION_NOT_ALLOWED`), and a `#build` line after the first token that is not a comment or
-a `#` line is `LATE_DIRECTIVE` (`BUILD_LATE_DIRECTIVE`). Those options accumulate and carry no single-valued group, so a source never
-conflicts with its build file; precedence among them is by provenance where a consumer needs it.
+a `#` line is `LATE_DIRECTIVE` (`BUILD_LATE_DIRECTIVE`). The lines are a level below the build file and the command line. For `--artifact`
+and the requirement mode, two lines of one module with different values are `CONFLICTING_PRAGMA_OPTION`, and once all directives of a module
+are read, an unconditional build file value drops the unconditional lines of that option, so a consumer sees only the value in force. A
+source never conflicts with its build file. The command line's requirement mode is not a graph directive: the compiler lets it override a
+`SOURCE_DIRECTIVE` one.
 
 ## Module loading contract (B9.3)
 

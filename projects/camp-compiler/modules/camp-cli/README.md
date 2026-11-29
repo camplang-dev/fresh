@@ -95,7 +95,7 @@ the command line`, exit code 1, after the input is chosen), the values compared 
 as in the bootstrap; any other repeated command-line option is still refused by the parser, even with the same value
 (exit code 2). `--artifact` is last-wins, as in the bootstrap (dev `b040d823` says so), and the list options
 (`--declare`, `-c`, `--sourcefile-root`, ...) accumulate. A value in a conditional directive (`--target{OS_WINDOWS}
-...`) is not compared. Beta has no `#build` pragmas yet, so the bootstrap's pragma levels have no twin. The
+...`) is not compared. The `#build` level below these is described under "Build options in a source". The
 bootstrap's message is `command line: --name conflicts with --name from command line.`; for build files named
 together on the command line beta's carries no file location. `--out-dir` values are compared rebased to the
 directory of their build file, so `a` and `./a` are the same value, as inside one build file in the bootstrap, and
@@ -241,13 +241,19 @@ The scenario group `camp-scenarios/cli/06-packages` runs these commands end to e
 ### Build options in a source (B10P.4)
 
 A `#build` line in the prelude of a source file (before its first token that is not a comment or a `#` line) carries one option in the
-`.campbuild` grammar: `#build --declare FLAG=true`. A source may write `--declare`/`-d`, `--configure`/`-c`, `--requires`, `--use` and
-`--nostdlib`, with a `{CONDITION}` suffix where the option takes one. Any other option, and a positional source, is
+`.campbuild` grammar: `#build --declare FLAG=true`. A source may write `--declare`/`-d`, `--configure`/`-c`, `--requires`, `--use`,
+`--reference`/`-r`, `--nostdlib`, `--artifact`, `--explicit-requires` and `--implicit-requires`, with a `{CONDITION}` suffix where the option takes one. Any other option, and a positional source, is
 `BUILD_PRAGMA_OPTION_NOT_ALLOWED`; a `#build` line after the prelude is `BUILD_LATE_DIRECTIVE`; both are reported at the line, in the source file.
 The build model reads the lines (`camp-build`, `camp_build_pragma.camp`): they become directives of every module that selects the source, with
 `ConfigurationProvenance.SOURCE_DIRECTIVE`, so the CLI, the service, the editor analysis and the language server see them through the one loader.
 The CLI's part is only to give the loader the text of each collected source (`loadCampCliSourceTexts`); a build with no source text has no pragmas.
 The editor reads the saved file: an unsaved edit of a `#build` line applies after the buffer is saved and the language server sees the change.
+
+Precedence is the bootstrap's: a `#build` line is below the build file and the command line. The repeatable options join theirs. For
+`--artifact` and for the requirement mode (`--explicit-requires`, `--implicit-requires`), a value in the build file or on the command line
+overrides every line, and two lines of one module that disagree are `BUILD_CONFLICTING_PRAGMA_OPTION`, which names both lines, even when a
+higher level overrides them. A relative `--reference` path is taken from the directory of the module's build file, as in a line of that file;
+the bootstrap takes it from the current directory. `--api` is not a beta option (beta reads a module's interface from its `.wir`).
 
 ### Differences from the bootstrap `campc`
 
