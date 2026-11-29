@@ -1,0 +1,198 @@
+namespace Wstn;
+
+internal struct WirAotPortableLocal
+{
+	uint id;
+	uint type;
+	ulong active;
+}
+
+internal struct WirAotPortableMemory
+{
+	WirAotFunctionTypes types;
+	WirAotFunctionInfo function;
+	WirAotPortableLocal[] locals;
+	uint localCount;
+}
+
+// Retain types and field IDs through legalization. Offsets are computed by the selected C compiler.
+internal bool prepareWirAotPortableMemory(WirAotTextOutput* output, WirAotPortableMemory* memory, WirAotPortableLayouts* layouts,
+	WirEntitySelector* conditions, WirAotPortablePredicates* predicates, ulong active, const WirAotOperation* operation,
+	WirDiagnosticList* diagnostics)
+{
+	if (operation.opcode == ADDR_LOCAL)
+	{
+		uint id = (uint)operation.instruction.bx();
+		uint type = readWirAotLocalType(&memory.types, memory.function.id, id);
+		uint pointer = readWirAotRegisterType(&memory.types, memory.function, operation.instruction.a());
+		if (type == 0 || wirAotPointerReferent(layouts.types, pointer) != type)
+			return rejectWirAotPortableLayout(operation, diagnostics, INVALID_INSTRUCTION_OPERAND);
+		WirDiagnosticCode available = checkWirAotLayoutAvailability(conditions, predicates, TYPE, pointer, active);
+		if (available != OK)
+			return rejectWirAotPortableLayout(operation, diagnostics, available);
+		if (!requireWirAotLayoutType(output, layouts, type, conditions, predicates, active, operation, diagnostics))
+			return false;
+		for (uint index = 0; index < memory.localCount; index++)
+		{
+			if (memory.locals[index].id != id)
+				continue;
+			memory.locals[index].active |= active;
+			return true;
+		}
+		memory.locals[memory.localCount++] = { id, type, active };
+		return true;
+	}
+	WirAotFieldOperands access;
+	if (!readWirAotFieldOperands(&memory.types, operation, out access))
+		return rejectWirAotPortableLayout(operation, diagnostics, INVALID_INSTRUCTION_OPERAND);
+	WirAotField field = readWirAotField(layouts.fields, access.field);
+	uint pointer = readWirAotRegisterType(&memory.types, memory.function, access.pointer);
+	uint value = readWirAotRegisterType(&memory.types, memory.function, access.value);
+	uint receiver = wirAotPointerReferent(layouts.types, pointer);
+	if (field.id == 0 || receiver == 0 || value == 0
+		|| (access.opcode == ADDR_FIELD ? wirAotPointerReferent(layouts.types, value) != field.type : value != field.type))
+		return rejectWirAotPortableLayout(operation, diagnostics, INVALID_INSTRUCTION_OPERAND);
+	if (access.opcode != ADDR_FIELD && !isWirAotIntegerField(layouts.types, field.type))
+		return rejectWirAotPortableLayout(operation, diagnostics, RUNTIME_UNSUPPORTED_INSTRUCTION);
+	WirDiagnosticCode available = checkWirAotLayoutAvailability(conditions, predicates, TYPE, pointer, active);
+	if (available == OK)
+		available = checkWirAotLayoutAvailability(conditions, predicates, TYPE, value, active);
+	if (available == OK)
+		available = checkWirAotLayoutAvailability(conditions, predicates, TYPE, receiver, active);
+	if (available == OK)
+		available = checkWirAotLayoutAvailability(conditions, predicates, FIELD, field.id, active);
+	if (available == OK)
+		available = checkWirAotFieldReceiver(layouts.types, receiver, field.owner, conditions, predicates, active);
+	if (available != OK)
+		return rejectWirAotPortableLayout(operation, diagnostics, available);
+	return requireWirAotLayoutType(output, layouts, field.owner, conditions, predicates, active, operation, diagnostics);
+}
+
+uint wirAotPointerReferent(WirSectionView types, uint type)
+{
+	const byte[] bytes = types.payload();
+	nuint record;
+	if (!findWirAotPortableType(bytes, types.entryCount(), type, out record) || (WirTypeKind)bytes[record + 4] != POINTER)
+		return 0;
+	if (readAotU32(bytes, record + 16) != (uint)WirAddressSpace.DATA || readAotU32(bytes, record + 20) != (uint)WirPointerFlavor.DATA)
+		return 0;
+	return readAotU32(bytes, record + 8);
+}
+
+bool isWirAotIntegerField(WirSectionView types, uint type)
+{
+	const byte[] bytes = types.payload();
+	nuint record;
+	if (!findWirAotPortableType(bytes, types.entryCount(), type, out record))
+		return false;
+	WirTypeKind kind = (WirTypeKind)bytes[record + 4];
+	if (kind == BOUND_INT)
+		return true;
+	WirPrimitiveType primitive = (WirPrimitiveType)bytes[record + 5];
+	return kind == PRIMITIVE && primitive != F32 && primitive != F64 && wirAotPrimitiveCType(primitive).length != 0;
+}
+
+WirDiagnosticCode checkWirAotFieldReceiver(WirSectionView types, uint receiver, uint owner, WirEntitySelector* conditions,
+	WirAotPortablePredicates* predicates, ulong active)
+{
+	if (receiver == owner)
+		return OK;
+	const byte[] bytes = types.payload();
+	nuint record;
+	if (!findWirAotPortableType(bytes, types.entryCount(), receiver, out record) || (WirTypeKind)bytes[record + 4] != BOUND_STRUCT)
+		return INVALID_INSTRUCTION_OPERAND;
+	uint arm = readAotU32(bytes, record + 8);
+	for (uint depth = 0; depth < 16 && arm != 0 && active != 0; depth++)
+	{
+		WirAotPortableArm selected = selectWirAotPortableArm(types, arm, BOUND_STRUCT_ARM, conditions, predicates, active);
+		if (selected.code != OK)
+			return selected.code;
+		if (selected.active != 0 && readAotU32(bytes, selected.offset + 16) != owner)
+			return BOUND_ARM_UNPROVEN;
+		active &= ~selected.active;
+		arm = selected.next;
+	}
+	return active == 0 ? WirDiagnosticCode.OK : WirDiagnosticCode.BOUND_TYPE_NO_ARM;
+}
+
+internal void writeWirAotPortableLocals(WirAotTextOutput* output, const WirAotPortableMemory* memory,
+	WirAotPortablePredicates* predicates, ulong active)
+{
+	for (uint index = 0; index < memory.localCount; index++)
+	{
+		WirAotPortableLocal local = memory.locals[index];
+		bool guarded = openWirAotPortableGuard(output, predicates, local.active, active);
+		writeAotText(output, "    ");
+		writeWirAotLayoutTypeName(output, local.type);
+		writeAotText(output, " wstn_local_");
+		writeAotUInt(output, local.id);
+		writeAotText(output, " = {0};\n");
+		closeWirAotPortableGuard(output, guarded);
+	}
+}
+
+internal bool writeWirAotPortableMemoryOperation(WirAotTextOutput* output, const WirAotPortableMemory* memory,
+	WirSectionView fields, const WirAotOperation* operation, WirDiagnosticList* diagnostics)
+{
+	if (operation.opcode == ADDR_LOCAL)
+	{
+		writeWirAotMemoryRegister(output, operation.instruction.a());
+		writeAotText(output, " = (int64_t)(uintptr_t)&wstn_local_");
+		writeAotUInt(output, (uint)operation.instruction.bx());
+		writeAotText(output, ";\n");
+		return true;
+	}
+	WirAotFieldOperands access;
+	if (!readWirAotFieldOperands(&memory.types, operation, out access))
+		return rejectWirAotPortableLayout(operation, diagnostics, INVALID_INSTRUCTION_OPERAND);
+	WirAotField field = readWirAotField(fields, access.field);
+	if (access.opcode == ADDR_FIELD)
+	{
+		writeWirAotMemoryRegister(output, access.value);
+		writeAotText(output, " = (int64_t)(");
+		writeWirAotPortableFieldAddress(output, &access, &field);
+		writeAotText(output, ");\n");
+		return true;
+	}
+	writeAotText(output, "{\n    unsigned char *wstn_bytes = (unsigned char *)(");
+	writeWirAotPortableFieldAddress(output, &access, &field);
+	writeAotText(output, ");\n    uint64_t wstn_bits = ");
+	if (access.opcode == STORE_FIELD)
+	{
+		writeAotText(output, "(uint64_t)");
+		writeWirAotMemoryRegister(output, access.value);
+	}
+	else
+		writeAotText(output, "0");
+	writeAotText(output, ";\n    for (size_t wstn_byte = 0; wstn_byte < sizeof(");
+	writeWirAotLayoutTypeName(output, field.type);
+	writeAotText(output, "); ++wstn_byte)\n        ");
+	if (access.opcode == STORE_FIELD)
+		writeAotText(output, "wstn_bytes[wstn_byte] = (unsigned char)(wstn_bits >> (8 * wstn_byte));\n");
+	else
+	{
+		writeAotText(output, "wstn_bits |= (uint64_t)wstn_bytes[wstn_byte] << (8 * wstn_byte);\n    ");
+		writeWirAotMemoryRegister(output, access.value);
+		writeAotText(output, " = (int64_t)wstn_bits;\n");
+	}
+	writeAotText(output, "}\n");
+	return true;
+}
+
+void writeWirAotMemoryRegister(WirAotTextOutput* output, byte reg)
+{
+	writeAotText(output, "r[");
+	writeAotUInt(output, reg);
+	writeAotText(output, "]");
+}
+
+void writeWirAotPortableFieldAddress(WirAotTextOutput* output, const WirAotFieldOperands* access, const WirAotField* field)
+{
+	writeAotText(output, "(uintptr_t)");
+	writeWirAotMemoryRegister(output, access.pointer);
+	writeAotText(output, " + offsetof(");
+	writeWirAotLayoutTypeName(output, field.owner);
+	writeAotText(output, ", wstn_field_");
+	writeAotUInt(output, field.id);
+	writeAotText(output, ")");
+}
