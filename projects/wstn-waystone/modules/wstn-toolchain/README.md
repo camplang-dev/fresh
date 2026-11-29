@@ -23,12 +23,12 @@ references a `camp-*` one.
   a response file, planned as a `WRITE_FILE` command that runs first.
 - A request a profile cannot serve fails at planning, before any command is
   returned: an architecture the profile does not build, a missing tool or SDK,
-  a framework off macOS, a shared library for WASI, duplicate object names, an
-  input path that holds a quote or a line break.
+  a framework off macOS, a shared library for WASI, an input path that holds a
+  quote or a line break.
 
 Object files take the stem of their source and live in the request's work
-directory, so two sources with one stem are a conflict. Paths in a request use
-`/`.
+directory. When two sources share a stem, ignoring case, every object name
+starts with its source's position (`0_main.o`). Paths in a request use `/`.
 
 ## The target set
 
@@ -69,14 +69,102 @@ before any C is written.
 Target macros and detection conditions (`describeToolchainTargetMacro`) live
 here, not in the target catalog.
 
+## Compiler messages
+
+`parseToolchainCompilerLine` and `nextToolchainCompilerMessage` read a tool log
+into file, line, severity and text, for Clang, GCC and MSVC. The file and line
+are the ones the compiler reported, so a `#line` directive in generated C
+decides them, and a caller can map them back to where the code came from. Lines
+without a file, a line and a severity, such as linker reports, are not messages.
+
+## Qualifying a C tree
+
+`qualifyToolchainTree` builds one C tree for each target the running host
+qualifies, runs what the host can run, and compares each program's exit status
+and standard output with an expected-results record. It reads data only: it
+generates no C and interprets no WIR.
+
+It takes:
+
+- the tree's directory, with its `tree.manifest`;
+- the record's text;
+- the eligible target set, as catalog names (a target the set lacks is
+  `NOT_ELIGIBLE` and is not built);
+- the host's targets (`listToolchainHostTargets`), a work directory and a tool
+  search.
+
+macOS qualifies `macos-x64`, `macos-arm64` (built and inspected with `lipo` on a
+host that cannot run it) and `wasi` (run under Wasmtime). Windows and glibc
+qualify one machine per run, x64 or x86. Each target is built with its selection
+macro, the tree as the include directory, and its outputs under
+`<work>/<target>/`. A library artifact is then linked into the record's consumer
+source, which is what runs; WASI builds no shared library (`NOT_SUPPORTED`).
+
+The result holds one row per host target, and `<work>/qualification.txt` repeats
+it with the compiler's messages after a failed build. The status is `OK` only
+when no target failed and at least one was built. A failed build leaves no
+artifact, including one an earlier run left there. A program that does not end
+is not stopped.
+
+### The tree manifest
+
+`createToolchainTreeBuilder`, `appendToolchainTreeFile` (in chunks, as an
+emitter writes) and `finishToolchainTree` write a tree:
+
+```
+wstn-tree 1
+<SHA-256 of the file> <length> <path>
+```
+
+One line per file, ordered by the bytes of the path. Paths are relative, use
+`/`, and have no `.` or `..` segment. The tree's digest is the SHA-256 of the
+manifest. Qualification checks it, and every file against it, before it builds.
+
+### The record
+
+A record is lines that end in `\n`. Blank lines and lines that start with `#`
+are ignored.
+
+```
+wstn-qualification 1
+tree <digest of the tree's manifest>
+artifact executable | static-library | shared-library
+source <path in the tree>             one or more, in link order
+consumer <path in the tree>           libraries only: the source that uses it
+import <symbol>                       shared libraries: what the consumer calls
+target <catalog name>                 the eligible set, for a lane to pass on
+trap-status <1-255>                   the exit status the tree's runtime ends with on a trap
+exit <0-255>  | trap                  how the program is expected to end
+stdout <length>                       last: the next <length> bytes are the expected output
+```
+
+The output is compared byte for byte, so a Windows program must write its
+standard output in binary mode. Standard error is kept in the work directory and
+not compared. A program stopped by a signal never agrees with a record.
+
 ## Lanes
+
+Every lane builds the same bytes. The trees are written on macOS, packed, copied
+to the other hosts and qualified there without being generated again. The
+scripts are in `lanes/`:
+
+```
+lanes/export-fixtures.sh <campc> trees.tar     macOS: the fixture trees
+lanes/pack.sh <directory of trees> trees.tar   macOS: any other trees
+lanes/qualify.sh <campc> trees.tar <work>      macOS and glibc
+lanes\qualify.cmd <campc> trees.tar <work>     Windows, in a developer prompt
+```
+
+The qualify scripts run the module's `theLaneTreeAgreesWithItsRecord` test once
+per tree and print each report. `WSTN_FIXTURE_ARCH=x86` picks the 32-bit machine
+on Windows and glibc.
 
 The module's tests run on macOS, Windows (MSVC, x86 and x64) and glibc Linux
 (x86 and x64). The fixture tests build fixed C sources and run the results:
-executables, static and shared libraries, a DLL imported through a generated
-import library, an arm64 build that is inspected, and a WASI program under
-Wasmtime. A lane picks the 32-bit machine with `WSTN_FIXTURE_ARCH=x86`. A
-response file quotes only spaces and tabs.
+executables, static and shared libraries, a library whose one header its
+consumer compiles, a DLL imported through a generated import library, a macOS
+framework, an arm64 build that is inspected, and a WASI program under Wasmtime.
+A response file quotes only spaces and tabs.
 
 `wstn-aot` carries the one file that publishes built files through the B10N.1
 sinks (`produceToolchainArtifact`); this module never references `wstn-aot`.

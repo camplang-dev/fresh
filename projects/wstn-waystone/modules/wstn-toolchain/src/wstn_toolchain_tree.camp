@@ -1,0 +1,366 @@
+namespace Wstn;
+
+/// The name of the file that lists a C tree's files with their digests.
+public inline string TOOLCHAIN_TREE_MANIFEST = "tree.manifest";
+
+/// The number of hexadecimal characters of a tree or file digest.
+public inline uint TOOLCHAIN_DIGEST_LENGTH = 64;
+
+/// The most files one C tree holds.
+public inline uint TOOLCHAIN_TREE_FILE_CAPACITY = 1024;
+
+/// The most bytes of path text one C tree's file names take together.
+public inline uint TOOLCHAIN_TREE_TEXT_CAPACITY = 65536;
+
+/// The longest path of a file inside a tree.
+public inline uint TOOLCHAIN_TREE_PATH_CAPACITY = 240;
+
+// Room for the longest manifest: every file with its digest, length and path.
+internal inline uint TOOLCHAIN_MANIFEST_CAPACITY = 262144;
+
+/// Reports the outcome of writing or checking a C tree.
+public enum ToolchainTreeStatus: uint
+{
+	OK = 0,
+	/// A file path is not a plain relative path with `/` separators.
+	INVALID_PATH,
+	RESOURCE_LIMIT,
+	WRITE_FAILED,
+	/// The manifest or a file it lists cannot be read.
+	READ_FAILED,
+	/// The manifest's own digest is not the expected one.
+	MANIFEST_MISMATCH,
+	/// The manifest is not in its format.
+	MANIFEST_SYNTAX,
+	/// A file's length or digest differs from the manifest's.
+	FILE_MISMATCH,
+}
+
+/// Writes the files of one C tree into a directory and lists them in a manifest.
+/// @remarks Files arrive in chunks, as a C emitter produces them. The directory
+/// should be empty or new: files already there are not listed.
+public escaped class ToolchainTreeBuilder
+{
+	fixed char[TOOLCHAIN_TREE_TEXT_CAPACITY] text;
+	fixed ToolchainSpan[TOOLCHAIN_TREE_FILE_CAPACITY] paths;
+	uint textUsed;
+	uint fileCount;
+	ToolchainSpan directory;
+
+	ToolchainTreeBuilder()
+	{
+	}
+
+	internal TargetAotText view(ToolchainSpan span) => { &this.text[span.start], span.length };
+
+	internal bool store(TargetAotText value, out ToolchainSpan span)
+	{
+		span = default;
+		if (value.length > this.text.length - this.textUsed)
+			return false;
+		for (uint index = 0; index < value.length; index++)
+			this.text[this.textUsed + index] = value.bytes[index];
+		span = { this.textUsed, value.length };
+		this.textUsed += value.length;
+		return true;
+	}
+}
+
+/// Starts a tree in [directory], which is created if it is missing.
+/// @returns null when the directory cannot be created.
+public ToolchainTreeBuilder* createToolchainTreeBuilder(TargetAotText directory, within Allocator* allocator)
+{
+	if (!validToolchainText(directory) || !makeToolchainDirectory(directory))
+		return null;
+	ToolchainTreeBuilder* builder = new ToolchainTreeBuilder();
+	if (builder == null)
+		return null;
+	if (!builder.store(directory, out builder.directory))
+	{
+		delete builder;
+		return null;
+	}
+	return builder;
+}
+
+/// Adds bytes to the file at [path] in the tree, creating it on its first chunk.
+/// - path: A relative path with `/` separators.
+public ToolchainTreeStatus appendToolchainTreeFile(
+	ToolchainTreeBuilder* builder,
+	TargetAotText path,
+	const byte* bytes,
+	uint length,
+	within Allocator* allocator)
+{
+	if (builder == null || !isToolchainTreePath(path) || isToolchainWord(path, TOOLCHAIN_TREE_MANIFEST)
+		|| (length != 0 && bytes == null))
+		return INVALID_PATH;
+	bool known = false;
+	for (uint index = 0; index < builder.fileCount && !known; index++)
+		known = sameToolchainText(builder.view(builder.paths[index]), path);
+	fixed char[TOOLCHAIN_PATH_CAPACITY] full = default;
+	uint fullLength;
+	if (!joinToolchainPath(full[..], builder.view(builder.directory), path, out fullLength))
+		return RESOURCE_LIMIT;
+	if (!known)
+	{
+		if (builder.fileCount == builder.paths.length)
+			return RESOURCE_LIMIT;
+		ToolchainSpan span;
+		if (!builder.store(path, out span))
+			return RESOURCE_LIMIT;
+		uint slash = fullLength;
+		while (slash != 0 && full[slash - 1] != '/')
+			slash--;
+		if (slash > 1 && !makeToolchainDirectory({ &full[0], slash - 1 }))
+			return WRITE_FAILED;
+		builder.paths[builder.fileCount++] = span;
+	}
+	FileMode mode = CREATE_OR_TRUNCATE;
+	if (known)
+		mode = APPEND;
+	IoError ioError = default;
+	FileHandle handle = FileHandle.open((string)&full[0], FileAccess.WRITE, mode, default, catch ioError);
+	if (ioError != default)
+		return WRITE_FAILED;
+	if (length != 0)
+	{
+		const byte[] chunk = { .elements = bytes, .length = length };
+		handle.write(chunk, catch ioError);
+	}
+	handle.close();
+	if (ioError != default)
+		return WRITE_FAILED;
+	return OK;
+}
+
+/// Writes the manifest of a finished tree and returns its digest.
+/// - digest: Receives the 64 lower-case hexadecimal characters of the manifest's SHA-256.
+/// @remarks The manifest lists the files in the order of their paths' bytes, so
+/// the same files give the same digest whatever order they were written in.
+public ToolchainTreeStatus finishToolchainTree(
+	ToolchainTreeBuilder* builder,
+	char[] digest,
+	within Allocator* allocator)
+{
+	if (builder == null || digest.length < TOOLCHAIN_DIGEST_LENGTH)
+		return INVALID_PATH;
+	for (uint index = 1; index < builder.fileCount; index++)
+	{
+		ToolchainSpan moved = builder.paths[index];
+		uint at = index;
+		while (at != 0 && compareToolchainText(builder.view(moved), builder.view(builder.paths[at - 1])) < 0)
+		{
+			builder.paths[at] = builder.paths[at - 1];
+			at--;
+		}
+		builder.paths[at] = moved;
+	}
+	char[] manifest = new char[TOOLCHAIN_MANIFEST_CAPACITY] finally delete;
+	if (manifest.elements == null)
+		return RESOURCE_LIMIT;
+	ToolchainTextWriter writer = { manifest.elements, (uint)manifest.length, 0, false };
+	writer.literal("wstn-tree 1\n");
+	for (uint index = 0; index < builder.fileCount; index++)
+	{
+		TargetAotText path = builder.view(builder.paths[index]);
+		fixed char[TOOLCHAIN_PATH_CAPACITY] full = default;
+		uint fullLength;
+		if (!joinToolchainPath(full[..], builder.view(builder.directory), path, out fullLength))
+			return RESOURCE_LIMIT;
+		fixed char[TOOLCHAIN_DIGEST_LENGTH] fileDigest = default;
+		uint fileLength;
+		if (!digestToolchainFile({ &full[0], fullLength }, fileDigest[..], out fileLength))
+			return READ_FAILED;
+		writer.append({ &fileDigest[0], TOOLCHAIN_DIGEST_LENGTH });
+		writer.literal(" ");
+		writer.number(fileLength);
+		writer.literal(" ");
+		writer.append(path);
+		writer.literal("\n");
+	}
+	if (writer.overflow)
+		return RESOURCE_LIMIT;
+	fixed char[TOOLCHAIN_PATH_CAPACITY] full = default;
+	uint fullLength;
+	if (!joinToolchainPath(full[..], builder.view(builder.directory), toolchainLiteral(TOOLCHAIN_TREE_MANIFEST), out fullLength))
+		return RESOURCE_LIMIT;
+	if (writeToolchainFile({ &full[0], fullLength }, writer.written(), allocator) != OK)
+		return WRITE_FAILED;
+	const byte[] bytes = { .elements = (const byte*)manifest.elements, .length = writer.used };
+	computeToolchainDigest(bytes, digest);
+	return OK;
+}
+
+/// Checks that the tree in [directory] is the one [expected] names.
+/// - expected: The digest of the tree's manifest.
+/// - required: Paths the manifest must list.
+/// - failedLine: Receives the one-based manifest line that failed, or zero.
+/// - failedRequired: Receives the index of the first required path the manifest lacks.
+public ToolchainTreeStatus verifyToolchainTree(
+	TargetAotText directory,
+	TargetAotText expected,
+	const TargetAotText* required,
+	uint requiredCount,
+	out uint failedLine,
+	out uint failedRequired,
+	within Allocator* allocator)
+{
+	failedLine = 0;
+	failedRequired = requiredCount;
+	fixed char[TOOLCHAIN_PATH_CAPACITY] full = default;
+	uint fullLength;
+	if (!joinToolchainPath(full[..], directory, toolchainLiteral(TOOLCHAIN_TREE_MANIFEST), out fullLength))
+		return RESOURCE_LIMIT;
+	char[] manifest = new char[TOOLCHAIN_MANIFEST_CAPACITY] finally delete;
+	bool[] listed = new bool[requiredCount + 1] finally delete;
+	if (manifest.elements == null || listed.elements == null)
+		return RESOURCE_LIMIT;
+	uint length = readToolchainTextFile({ &full[0], fullLength }, manifest.elements, (uint)manifest.length);
+	if (length == 0 || length == manifest.length)
+		return READ_FAILED;
+	fixed char[TOOLCHAIN_DIGEST_LENGTH] actual = default;
+	const byte[] bytes = { .elements = (const byte*)manifest.elements, .length = length };
+	computeToolchainDigest(bytes, actual[..]);
+	if (!sameToolchainText({ &actual[0], TOOLCHAIN_DIGEST_LENGTH }, expected))
+		return MANIFEST_MISMATCH;
+	TargetAotText text = { manifest.elements, length };
+	uint position = 0;
+	TargetAotText row;
+	failedLine = 1;
+	if (!nextToolchainLine(text, &position, out row) || !isToolchainWord(row, "wstn-tree 1"))
+		return MANIFEST_SYNTAX;
+	for (uint index = 0; index < requiredCount; index++)
+		listed[index] = false;
+	while (nextToolchainLine(text, &position, out row))
+	{
+		failedLine++;
+		TargetAotText digest;
+		TargetAotText rest;
+		TargetAotText size;
+		TargetAotText path;
+		splitToolchainWord(row, out digest, out rest);
+		splitToolchainWord(rest, out size, out path);
+		uint expectedLength;
+		if (!isToolchainDigest(digest) || !readToolchainNumber(size, out expectedLength) || !isToolchainTreePath(path))
+			return MANIFEST_SYNTAX;
+		if (!joinToolchainPath(full[..], directory, path, out fullLength))
+			return RESOURCE_LIMIT;
+		uint fileLength;
+		if (!digestToolchainFile({ &full[0], fullLength }, actual[..], out fileLength))
+			return READ_FAILED;
+		if (fileLength != expectedLength || !sameToolchainText({ &actual[0], TOOLCHAIN_DIGEST_LENGTH }, digest))
+			return FILE_MISMATCH;
+		for (uint index = 0; index < requiredCount; index++)
+			if (sameToolchainText(required[index], path))
+				listed[index] = true;
+	}
+	failedLine = 0;
+	for (uint index = 0; index < requiredCount; index++)
+		if (!listed[index])
+		{
+			failedRequired = index;
+			return FILE_MISMATCH;
+		}
+	return OK;
+}
+
+/// Says whether [path] names a file inside a tree: relative, with `/`
+/// separators, and no empty, `.` or `..` segment.
+public bool isToolchainTreePath(TargetAotText path)
+{
+	if (path.length == 0 || path.length > TOOLCHAIN_TREE_PATH_CAPACITY || path.bytes == null)
+		return false;
+	uint start = 0;
+	for (uint index = 0; index <= path.length; index++)
+	{
+		if (index < path.length && path.bytes[index] != '/')
+		{
+			char next = path.bytes[index];
+			if ((next >= 0 && next < ' ') || next == '\\' || next == ':' || next == '"')
+				return false;
+			continue;
+		}
+		uint length = index - start;
+		if (length == 0 || (length == 1 && path.bytes[start] == '.')
+			|| (length == 2 && path.bytes[start] == '.' && path.bytes[start + 1] == '.'))
+			return false;
+		start = index + 1;
+	}
+	return true;
+}
+
+internal bool isToolchainDigest(TargetAotText value)
+{
+	if (value.length != TOOLCHAIN_DIGEST_LENGTH)
+		return false;
+	for (uint index = 0; index < value.length; index++)
+	{
+		char next = value.bytes[index];
+		if (!((next >= '0' && next <= '9') || (next >= 'a' && next <= 'f')))
+			return false;
+	}
+	return true;
+}
+
+// The content hash reads the WIR header's hash field as zero, so the bytes are
+// hashed as if they sat past that field: the result is the plain SHA-256.
+internal inline ulong TOOLCHAIN_PLAIN_HASH_OFFSET = (ulong)WIR_CONTENT_HASH_OFFSET + WIR_CONTENT_HASH_SIZE;
+
+internal void computeToolchainDigest(const byte[] bytes, char[] destination)
+{
+	WirContentHashState state = default;
+	initializeWirContentHash(&state);
+	appendWirContentHash(&state, bytes, TOOLCHAIN_PLAIN_HASH_OFFSET);
+	writeToolchainDigest(&state, destination);
+}
+
+void writeToolchainDigest(WirContentHashState* state, char[] destination)
+{
+	fixed byte[WIR_CONTENT_HASH_SIZE] digest = default;
+	finishWirContentHash(state, digest);
+	const char[] digits = "0123456789abcdef";
+	for (uint index = 0; index < digest.length; index++)
+	{
+		destination[index * 2] = digits[digest[index] >> 4];
+		destination[index * 2 + 1] = digits[digest[index] & 15];
+	}
+}
+
+struct ToolchainFileHash
+{
+	WirContentHashState state;
+	uint length;
+}
+
+_cdecl TargetAotStatus hashToolchainChunk(void* context, const byte* bytes, uint length)
+{
+	ToolchainFileHash* hash = (ToolchainFileHash*)context;
+	const byte[] chunk = { .elements = bytes, .length = length };
+	appendWirContentHash(&hash.state, chunk, TOOLCHAIN_PLAIN_HASH_OFFSET + hash.length);
+	hash.length += length;
+	return OK;
+}
+
+bool digestToolchainFile(TargetAotText path, char[] digest, out uint length)
+{
+	length = 0;
+	ToolchainFileHash hash = default;
+	initializeWirContentHash(&hash.state);
+	ToolchainChunkWriter writer = { &hash, (ToolchainWriteChunk)hashToolchainChunk, default };
+	if (streamToolchainFile(path, &writer) != OK)
+		return false;
+	writeToolchainDigest(&hash.state, digest);
+	length = hash.length;
+	return true;
+}
+
+int compareToolchainText(TargetAotText left, TargetAotText right)
+{
+	for (uint index = 0; index < left.length && index < right.length; index++)
+		if (left.bytes[index] != right.bytes[index])
+			return (byte)left.bytes[index] < (byte)right.bytes[index] ? -1 : 1;
+	if (left.length == right.length)
+		return 0;
+	return left.length < right.length ? -1 : 1;
+}

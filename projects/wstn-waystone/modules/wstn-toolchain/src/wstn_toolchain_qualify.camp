@@ -1,0 +1,626 @@
+namespace Wstn;
+
+/// The name of the report a qualification writes into its work directory.
+public inline string TOOLCHAIN_QUALIFICATION_REPORT = "qualification.txt";
+
+/// The most targets one host builds in a qualification.
+public inline uint TOOLCHAIN_HOST_TARGET_CAPACITY = 4;
+
+/// Reports how a qualification ended on one of the host's targets.
+public enum ToolchainQualification: uint
+{
+	/// The build and the program agree with the record.
+	PASSED = 0,
+	/// The artifact was built for a machine this host cannot run, and inspected.
+	INSPECTED,
+	/// The eligible target set does not hold this target.
+	NOT_ELIGIBLE,
+	/// The profile cannot build the record's artifact kind.
+	NOT_SUPPORTED,
+	/// A tool or SDK the target needs was not found.
+	MISSING_TOOL,
+	/// The target is not one the toolchain knows, its work directory cannot be
+	/// prepared, or the toolchain refused the build.
+	PLAN_FAILED,
+	BUILD_FAILED,
+	/// The built program could not be started or waited for.
+	RUN_FAILED,
+	/// The program ran, and its end or its output differs from the record.
+	MISMATCH,
+}
+
+/// Reports how a whole qualification ended.
+public enum ToolchainQualificationStatus: uint
+{
+	/// Every target this host qualifies passed, and at least one was built.
+	OK = 0,
+	INVALID_REQUEST,
+	/// The record cannot be read; [recordLine] names the line.
+	BAD_RECORD,
+	/// The tree is not the one the record names.
+	BAD_TREE,
+	/// A target failed, or none was built.
+	FAILED,
+	RESOURCE_LIMIT,
+	WORK_DIRECTORY_FAILED,
+}
+
+/// Describes one qualification of a C tree on the running host.
+/// @remarks All views stay valid for the call. Paths use `/`.
+public struct ToolchainQualificationRequest
+{
+	/// The directory holding the tree and its manifest.
+	TargetAotText treeDirectory;
+	/// The expected-results record.
+	TargetAotText record;
+	/// A directory for objects, artifacts, logs and the report.
+	TargetAotText workDirectory;
+	/// The targets the build can produce C for, by catalog name.
+	const TargetAotText* eligible;
+	uint eligibleCount;
+	/// The targets this host qualifies, by catalog name.
+	const TargetAotText* hostTargets;
+	uint hostTargetCount;
+	/// Where to look for tools.
+	ToolchainSearch search;
+	/// The Wasmtime program; empty means `wasmtime` on the search path.
+	TargetAotText wasmtime;
+	/// Link inputs and imports every linked artifact needs besides the tree.
+	const TargetAotInput* inputs;
+	uint inputCount;
+	const ToolchainImport* imports;
+	uint importCount;
+	bool optimize;
+}
+
+/// How one of the host's targets ended.
+/// @remarks For a failed build, [commandIndex] and [run] locate the command, and
+/// its output is `<work>/<target>/<stage>/log-<commandIndex>.txt`, where the
+/// stage is `obj`, or `consumer` when [consumer] is set. For a program that ran,
+/// [run] is how it ended. A refused plan keeps its [reason], and a missing tool
+/// or SDK its name in [missing].
+public struct ToolchainQualificationRow
+{
+	fixed char[32] name;
+	uint nameLength;
+	ToolchainQualification outcome;
+	bool consumer;
+	uint commandIndex;
+	ToolchainRunResult run;
+	ToolchainReason reason;
+	fixed char[32] missing;
+	uint missingLength;
+}
+
+/// The outcome of a qualification.
+public struct ToolchainQualificationResult
+{
+	ToolchainQualificationStatus status;
+	ToolchainRecordStatus recordStatus;
+	uint recordLine;
+	ToolchainTreeStatus treeStatus;
+	uint manifestLine;
+	uint rowCount;
+	fixed ToolchainQualificationRow[TOOLCHAIN_HOST_TARGET_CAPACITY] rows;
+}
+
+/// Lists the catalog targets the running host qualifies.
+/// - narrow: Chooses the 32-bit machine of a Windows or glibc host, which one run builds at a time.
+/// - names: Receives at most `TOOLCHAIN_HOST_TARGET_CAPACITY` names, borrowed from the program.
+/// @returns The number of names.
+public uint listToolchainHostTargets(bool narrow, TargetAotText[] names)
+{
+	if (names.length < TOOLCHAIN_HOST_TARGET_CAPACITY)
+		return 0;
+	if (configured(SYSABI_DARWIN))
+	{
+		names[0] = toolchainLiteral("macos-x64");
+		names[1] = toolchainLiteral("macos-arm64");
+		names[2] = toolchainLiteral("wasi");
+		return 3;
+	}
+	if (configured(OS_WINDOWS))
+		names[0] = narrow ? toolchainLiteral("windows-x86") : toolchainLiteral("windows-x64");
+	else if (configured(SYSABI_GLIBC))
+		names[0] = narrow ? toolchainLiteral("linux-x86-glibc") : toolchainLiteral("linux-x64-glibc");
+	else
+		return 0;
+	return 1;
+}
+
+/// Builds one C tree for each target the host qualifies, runs what the host can
+/// run, and compares the results with the expected-results record.
+/// @remarks The tree is checked against the record's digest first and nothing is
+/// generated, so every host builds the same bytes. A target whose build fails
+/// leaves no artifact; its objects and logs stay for diagnosis. The report in
+/// the work directory lists every target, and the compiler's messages after a
+/// failed build. A program that does not end is not stopped.
+public void qualifyToolchainTree(
+	const ToolchainQualificationRequest* request,
+	ToolchainQualificationResult* result,
+	within Allocator* allocator)
+{
+	*result = default;
+	if (request == null || !validToolchainText(request.treeDirectory) || !validToolchainText(request.workDirectory)
+		|| request.record.length == 0 || (request.eligibleCount != 0 && request.eligible == null)
+		|| request.hostTargetCount == 0 || request.hostTargetCount > TOOLCHAIN_HOST_TARGET_CAPACITY
+		|| request.hostTargets == null)
+	{
+		result.status = INVALID_REQUEST;
+		return;
+	}
+	ToolchainRecordResult read = readToolchainRecord(request.record, allocator);
+	ToolchainRecord* record = read.record finally delete;
+	if (record == null)
+	{
+		result.status = RESOURCE_LIMIT;
+		return;
+	}
+	result.recordStatus = read.status;
+	result.recordLine = read.line;
+	if (read.status != OK)
+	{
+		result.status = BAD_RECORD;
+		return;
+	}
+	if (!makeToolchainDirectory(request.workDirectory))
+	{
+		result.status = WORK_DIRECTORY_FAILED;
+		return;
+	}
+	ToolchainQualificationReport report = default;
+	if (!report.open(request.workDirectory, allocator))
+	{
+		result.status = RESOURCE_LIMIT;
+		return;
+	}
+	if (checkQualificationTree(request, record, result, allocator))
+	{
+		report.text.literal("tree ");
+		report.text.append(record.treeDigest());
+		report.text.literal("\n");
+		uint built = 0;
+		bool failed = false;
+		for (uint index = 0; index < request.hostTargetCount; index++)
+		{
+			ToolchainQualificationRow* row = &result.rows[index];
+			TargetAotText name = request.hostTargets[index];
+			row.nameLength = name.length < (uint)row.name.length ? name.length : (uint)row.name.length;
+			for (uint at = 0; at < row.nameLength; at++)
+				row.name[at] = name.bytes[at];
+			result.rowCount = index + 1;
+			qualifyToolchainTarget(request, record, name, row, &report, allocator);
+			if (row.outcome == PASSED || row.outcome == INSPECTED)
+				built++;
+			else if (row.outcome != NOT_ELIGIBLE && row.outcome != NOT_SUPPORTED)
+				failed = true;
+		}
+		result.status = failed || built == 0 ? ToolchainQualificationStatus.FAILED : ToolchainQualificationStatus.OK;
+	}
+	if (result.status == BAD_TREE)
+	{
+		report.text.literal("tree refused at manifest line ");
+		report.text.number(result.manifestLine);
+		report.text.literal("\n");
+	}
+	report.text.literal(result.status == OK ? "status OK\n" : "status FAILED\n");
+	report.close(request.workDirectory, allocator);
+}
+
+/// Names a qualification outcome as the report does.
+public const char[] describeToolchainQualification(ToolchainQualification outcome)
+{
+	if (outcome == PASSED)
+		return "PASSED";
+	if (outcome == INSPECTED)
+		return "INSPECTED";
+	if (outcome == NOT_ELIGIBLE)
+		return "NOT_ELIGIBLE";
+	if (outcome == NOT_SUPPORTED)
+		return "NOT_SUPPORTED";
+	if (outcome == MISSING_TOOL)
+		return "MISSING_TOOL";
+	if (outcome == PLAN_FAILED)
+		return "PLAN_FAILED";
+	if (outcome == BUILD_FAILED)
+		return "BUILD_FAILED";
+	if (outcome == RUN_FAILED)
+		return "RUN_FAILED";
+	return "MISMATCH";
+}
+
+internal inline uint TOOLCHAIN_REPORT_CAPACITY = 65536;
+internal inline uint TOOLCHAIN_REPORT_MESSAGES = 10;
+internal inline uint TOOLCHAIN_LOG_READ_CAPACITY = 262144;
+
+// The report of one qualification, built in memory and written once at the end.
+internal struct ToolchainQualificationReport
+{
+	ToolchainTextWriter text;
+
+	internal bool open(TargetAotText workDirectory, within Allocator* allocator)
+	{
+		char[] bytes = new char[TOOLCHAIN_REPORT_CAPACITY];
+		this.text = { bytes.elements, (uint)bytes.length, 0, false };
+		return bytes.elements != null;
+	}
+
+	internal void close(TargetAotText workDirectory, within Allocator* allocator)
+	{
+		fixed char[TOOLCHAIN_PATH_CAPACITY] path = default;
+		uint length;
+		if (joinToolchainPath(path[..], workDirectory, toolchainLiteral(TOOLCHAIN_QUALIFICATION_REPORT), out length))
+			writeToolchainFile({ &path[0], length }, this.text.written(), allocator);
+		delete (escaped char*)this.text.bytes;
+	}
+}
+
+// Checks that the tree is the record's and lists every file the record compiles.
+bool checkQualificationTree(
+	const ToolchainQualificationRequest* request,
+	ToolchainRecord* record,
+	ToolchainQualificationResult* result,
+	within Allocator* allocator)
+{
+	TargetAotText[] required = stackalloc TargetAotText[record.sourcesCount() + 1];
+	uint count = 0;
+	for (uint index = 0; index < record.sourcesCount(); index++)
+		required[count++] = record.source(index);
+	if (record.consumer().length != 0)
+		required[count++] = record.consumer();
+	uint missing;
+	result.treeStatus = verifyToolchainTree(request.treeDirectory, record.treeDigest(), required.elements, count,
+		out result.manifestLine, out missing, allocator);
+	if (result.treeStatus != OK)
+		result.status = BAD_TREE;
+	return result.treeStatus == OK;
+}
+
+// The paths of one target's build, each with a terminator.
+internal struct ToolchainTargetPaths
+{
+	fixed char[TOOLCHAIN_PATH_CAPACITY] directory;
+	fixed char[TOOLCHAIN_PATH_CAPACITY] objects;
+	fixed char[TOOLCHAIN_PATH_CAPACITY] consumerObjects;
+	fixed char[TOOLCHAIN_PATH_CAPACITY] artifact;
+	fixed char[TOOLCHAIN_PATH_CAPACITY] program;
+	fixed char[TOOLCHAIN_PATH_CAPACITY] output;
+	fixed char[TOOLCHAIN_PATH_CAPACITY] errors;
+	uint directoryLength;
+	uint objectsLength;
+	uint consumerObjectsLength;
+	uint artifactLength;
+	uint programLength;
+	uint outputLength;
+	uint errorsLength;
+}
+
+// Names the artifact, and the program that is run, which differ for a library.
+bool makeQualificationPaths(
+	ToolchainTargetPaths* paths,
+	TargetAotText workDirectory,
+	TargetAotText target,
+	ToolchainProfile profile,
+	TargetAotArtifactKind kind)
+{
+	const char[] program = profile == MSVC ? "app.exe" : profile == WASI_CLANG ? "app.wasm" : "app";
+	const char[] artifact = program;
+	if (kind == STATIC_LIBRARY)
+		artifact = profile == MSVC ? "qualify.lib" : "libqualify.a";
+	else if (kind == SHARED_LIBRARY)
+		artifact = profile == MSVC ? "qualify.dll" : profile == CLANG_DARWIN ? "libqualify.dylib" : "libqualify.so";
+	if (!joinToolchainPath(paths.directory[..], workDirectory, target, out paths.directoryLength))
+		return false;
+	TargetAotText directory = { &paths.directory[0], paths.directoryLength };
+	return joinToolchainPath(paths.objects[..], directory, toolchainLiteral("obj"), out paths.objectsLength)
+		&& joinToolchainPath(paths.consumerObjects[..], directory, toolchainLiteral("consumer"), out paths.consumerObjectsLength)
+		&& joinToolchainPath(paths.artifact[..], directory, toolchainLiteral(artifact), out paths.artifactLength)
+		&& joinToolchainPath(paths.program[..], directory, toolchainLiteral(program), out paths.programLength)
+		&& joinToolchainPath(paths.output[..], directory, toolchainLiteral("stdout.bin"), out paths.outputLength)
+		&& joinToolchainPath(paths.errors[..], directory, toolchainLiteral("stderr.txt"), out paths.errorsLength);
+}
+
+void qualifyToolchainTarget(
+	const ToolchainQualificationRequest* request,
+	ToolchainRecord* record,
+	TargetAotText name,
+	ToolchainQualificationRow* row,
+	ToolchainQualificationReport* report,
+	within Allocator* allocator)
+{
+	row.outcome = buildAndRunQualification(request, record, name, row, allocator);
+	report.text.append(name);
+	report.text.literal(" ");
+	report.text.literal(describeToolchainQualification(row.outcome));
+	if (row.outcome == MISMATCH || row.outcome == RUN_FAILED || row.outcome == BUILD_FAILED)
+	{
+		report.text.literal(row.outcome == BUILD_FAILED ? " command " : " program code ");
+		report.text.number(row.outcome == BUILD_FAILED ? row.commandIndex : (uint)row.run.code);
+	}
+	if (row.outcome == MISSING_TOOL)
+	{
+		report.text.literal(" ");
+		report.text.append({ &row.missing[0], row.missingLength });
+	}
+	else if (row.outcome == PLAN_FAILED && row.reason != ToolchainReason.NONE)
+	{
+		report.text.literal(": ");
+		report.text.literal(toolchainReasonWords(row.reason));
+	}
+	report.text.literal("\n");
+	if (row.outcome == BUILD_FAILED)
+		reportQualificationMessages(request.workDirectory, name, row, report, allocator);
+}
+
+ToolchainQualification buildAndRunQualification(
+	const ToolchainQualificationRequest* request,
+	ToolchainRecord* record,
+	TargetAotText name,
+	ToolchainQualificationRow* row,
+	within Allocator* allocator)
+{
+	bool eligible = false;
+	for (uint index = 0; index < request.eligibleCount && !eligible; index++)
+		eligible = sameToolchainText(request.eligible[index], name);
+	if (!eligible)
+		return NOT_ELIGIBLE;
+	ToolchainProfile profile;
+	ToolchainArchitecture architecture;
+	ToolchainTargetMacro macro;
+	if (!toolchainProfileForTarget(name, out profile, out architecture) || !describeToolchainTargetMacro(name, out macro))
+		return PLAN_FAILED;
+	if (profile == WASI_CLANG && record.artifactKind() == SHARED_LIBRARY)
+		return NOT_SUPPORTED;
+	ToolchainTargetPaths* paths = new ToolchainTargetPaths() finally delete;
+	if (paths == null || !makeQualificationPaths(paths, request.workDirectory, name, profile, record.artifactKind()))
+		return PLAN_FAILED;
+	TargetAotText artifact = { &paths.artifact[0], paths.artifactLength };
+	TargetAotText program = { &paths.program[0], paths.programLength };
+	// What an earlier run left must not pass for what this one built.
+	if (!makeToolchainDirectory({ &paths.directory[0], paths.directoryLength })
+		|| !removeToolchainFile(artifact) || !removeToolchainFile(program))
+		return PLAN_FAILED;
+	ToolchainDiscoveryResult found = discoverToolchainTools(profile, &request.search, allocator);
+	ToolchainDiscovery* discovery = found.discovery finally delete;
+	if (found.status != OK)
+	{
+		TargetAotText missing = discovery == null ? default : discovery.missing();
+		while (row.missingLength < missing.length && row.missingLength < (uint)row.missing.length)
+		{
+			row.missing[row.missingLength] = missing.bytes[row.missingLength];
+			row.missingLength++;
+		}
+		return MISSING_TOOL;
+	}
+	ToolchainTools tools = discovery.tools();
+	ToolchainQualification built = buildQualification(request, record, profile, architecture, macro.macro,
+		tools, paths, false, row, allocator);
+	if (built == PASSED && record.consumer().length != 0)
+		built = buildQualification(request, record, profile, architecture, macro.macro,
+			tools, paths, true, row, allocator);
+	if (built != PASSED)
+	{
+		removeToolchainFile(artifact);
+		removeToolchainFile(program);
+		return built;
+	}
+	if (profile == CLANG_DARWIN && architecture == ARM64 && !configured(ARCH_ARM64))
+		return inspectQualification(artifact, paths, row, allocator);
+	return runQualification(request, record, profile, paths, row, allocator);
+}
+
+// Builds the tree's artifact, or the program that consumes a library artifact.
+ToolchainQualification buildQualification(
+	const ToolchainQualificationRequest* request,
+	ToolchainRecord* record,
+	ToolchainProfile profile,
+	ToolchainArchitecture architecture,
+	TargetAotText targetMacro,
+	ToolchainTools tools,
+	ToolchainTargetPaths* paths,
+	bool consumer,
+	ToolchainQualificationRow* row,
+	within Allocator* allocator)
+{
+	row.consumer = consumer;
+	uint sourceCount = 1;
+	if (!consumer)
+		sourceCount = record.sourcesCount();
+	uint inputCount = request.inputCount;
+	uint importCount = request.importCount;
+	char[] sourceText = new char[(nuint)sourceCount * TOOLCHAIN_PATH_CAPACITY] finally delete;
+	if (sourceText.elements == null)
+		return PLAN_FAILED;
+	TargetAotText[] sources = stackalloc TargetAotText[sourceCount];
+	TargetAotInput[] inputs = stackalloc TargetAotInput[inputCount + 1];
+	ToolchainImport[] imports = stackalloc ToolchainImport[importCount + 1];
+	TargetAotText[] symbols = stackalloc TargetAotText[record.importsCount() + 1];
+	for (uint index = 0; index < record.importsCount(); index++)
+		symbols[index] = record.importName(index);
+	uint used = 0;
+	for (uint index = 0; index < sourceCount; index++)
+	{
+		char[] room = { .elements = &sourceText[used], .length = TOOLCHAIN_PATH_CAPACITY };
+		uint length;
+		TargetAotText source = record.consumer();
+		if (!consumer)
+			source = record.source(index);
+		if (!joinToolchainPath(room, request.treeDirectory, source, out length))
+			return PLAN_FAILED;
+		sources[index] = { &sourceText[used], length };
+		used += length + 1;
+	}
+	for (uint index = 0; index < inputCount; index++)
+		inputs[index] = request.inputs[index];
+	for (uint index = 0; index < importCount; index++)
+		imports[index] = request.imports[index];
+	// A consumer links the library the tree built.
+	if (consumer)
+	{
+		TargetAotText library = { &paths.artifact[0], paths.artifactLength };
+		TargetAotInput input = { RAW_LINK_INPUT, default, library };
+		if (record.artifactKind() == SHARED_LIBRARY)
+		{
+			input = { SHARED_LIBRARY, toolchainLiteral("qualify"), library };
+			if (record.importsCount() != 0)
+				imports[importCount++] = { toolchainLiteral("qualify"), symbols.elements, record.importsCount() };
+		}
+		inputs[inputCount++] = input;
+	}
+	TargetAotArtifactKind kind = record.artifactKind();
+	if (consumer)
+		kind = EXECUTABLE;
+	TargetAotText objects = { &paths.objects[0], paths.objectsLength };
+	if (consumer)
+		objects = { &paths.consumerObjects[0], paths.consumerObjectsLength };
+	TargetAotText output = { &paths.artifact[0], paths.artifactLength };
+	if (consumer)
+		output = { &paths.program[0], paths.programLength };
+	// An archive links nothing.
+	if (kind == STATIC_LIBRARY)
+	{
+		inputCount = 0;
+		importCount = 0;
+	}
+	ToolchainRequest settings = {
+		.profile = profile,
+		.architecture = architecture,
+		.artifactKind = kind,
+		.optimize = request.optimize,
+		.outputPath = output,
+		.workDirectory = objects,
+		.includeDirectory = request.treeDirectory,
+		.targetMacro = targetMacro,
+		.sources = sources.elements,
+		.sourceCount = sourceCount,
+		.inputs = inputs.elements,
+		.inputCount = inputCount,
+		.imports = imports.elements,
+		.importCount = importCount,
+		.tools = tools,
+	};
+	ToolchainPlanResult planned = planToolchain(&settings);
+	ToolchainPlan* plan = planned.plan finally delete;
+	if (planned.status != OK)
+	{
+		if (plan != null)
+			row.reason = plan.failure().reason;
+		return PLAN_FAILED;
+	}
+	ToolchainExecutionResult executed = executeToolchainPlan(plan, objects, allocator);
+	if (executed.status == OK)
+		return PASSED;
+	row.commandIndex = executed.commandIndex;
+	row.run = executed.run;
+	return BUILD_FAILED;
+}
+
+// Copies the compiler's messages about the failed command into the report.
+void reportQualificationMessages(
+	TargetAotText workDirectory,
+	TargetAotText target,
+	const ToolchainQualificationRow* row,
+	ToolchainQualificationReport* report,
+	within Allocator* allocator)
+{
+	ToolchainProfile profile;
+	ToolchainArchitecture architecture;
+	if (!toolchainProfileForTarget(target, out profile, out architecture))
+		return;
+	fixed char[64] name = default;
+	ToolchainTextWriter writer = { &name[0], (uint)name.length, 0, false };
+	writer.literal(row.consumer ? "consumer/log-" : "obj/log-");
+	writer.number(row.commandIndex);
+	writer.literal(".txt");
+	fixed char[TOOLCHAIN_PATH_CAPACITY] directory = default;
+	fixed char[TOOLCHAIN_PATH_CAPACITY] path = default;
+	uint directoryLength;
+	uint length;
+	char[] log = new char[TOOLCHAIN_LOG_READ_CAPACITY] finally delete;
+	if (log.elements == null || !joinToolchainPath(directory[..], workDirectory, target, out directoryLength)
+		|| !joinToolchainPath(path[..], { &directory[0], directoryLength }, writer.written(), out length))
+		return;
+	TargetAotText text = { log.elements, readToolchainTextFile({ &path[0], length }, log.elements, (uint)log.length) };
+	uint position = 0;
+	ToolchainCompilerMessage message;
+	for (uint count = 0; count < TOOLCHAIN_REPORT_MESSAGES
+		&& nextToolchainCompilerMessage(profile, text, &position, out message); count++)
+	{
+		report.text.literal("message ");
+		report.text.append(message.file);
+		report.text.literal(":");
+		report.text.number(message.line);
+		report.text.literal(message.severity == ERROR ? ": error: " : message.severity == WARNING ? ": warning: " : ": note: ");
+		report.text.append(message.text);
+		report.text.literal("\n");
+	}
+}
+
+// Checks that an artifact this host cannot run is built for the machine it should be.
+ToolchainQualification inspectQualification(
+	TargetAotText artifact,
+	ToolchainTargetPaths* paths,
+	ToolchainQualificationRow* row,
+	within Allocator* allocator)
+{
+	TargetAotText[] command = { toolchainLiteral("/usr/bin/lipo"), toolchainLiteral("-archs"), artifact };
+	TargetAotText output = { &paths.output[0], paths.outputLength };
+	row.run = runToolchainProcess(command.elements, 3, output, allocator);
+	if (row.run.status != OK)
+		return RUN_FAILED;
+	return toolchainFileHolds(output, toolchainLiteral("arm64\n")) ? ToolchainQualification.INSPECTED
+		: ToolchainQualification.MISMATCH;
+}
+
+ToolchainQualification runQualification(
+	const ToolchainQualificationRequest* request,
+	ToolchainRecord* record,
+	ToolchainProfile profile,
+	ToolchainTargetPaths* paths,
+	ToolchainQualificationRow* row,
+	within Allocator* allocator)
+{
+	fixed TargetAotText[2] command = default;
+	uint count = 0;
+	if (profile == WASI_CLANG)
+		command[count++] = request.wasmtime.length != 0 ? request.wasmtime : toolchainLiteral("wasmtime");
+	command[count++] = { &paths.program[0], paths.programLength };
+	TargetAotText output = { &paths.output[0], paths.outputLength };
+	TargetAotText errors = { &paths.errors[0], paths.errorsLength };
+	row.run = runToolchainProcessCaptured(&command[0], count, output, errors, allocator);
+	if (row.run.status == KILLED)
+		return MISMATCH;
+	if (row.run.status != OK && row.run.status != EXITED_NONZERO)
+		return RUN_FAILED;
+	if (row.run.code != record.expectedExit() || !toolchainFileHolds(output, record.expectedOutput()))
+		return MISMATCH;
+	return PASSED;
+}
+
+struct ToolchainExpectedBytes
+{
+	TargetAotText expected;
+	uint matched;
+	bool differs;
+}
+
+_cdecl TargetAotStatus compareToolchainChunk(void* context, const byte* bytes, uint length)
+{
+	ToolchainExpectedBytes* state = (ToolchainExpectedBytes*)context;
+	if (length > state.expected.length - state.matched)
+		state.differs = true;
+	for (uint index = 0; index < length && !state.differs; index++)
+		if ((byte)state.expected.bytes[state.matched + index] != bytes[index])
+			state.differs = true;
+	if (!state.differs)
+		state.matched += length;
+	return OK;
+}
+
+// Says whether the file holds exactly [expected].
+bool toolchainFileHolds(TargetAotText path, TargetAotText expected)
+{
+	ToolchainExpectedBytes state = { expected, 0, false };
+	ToolchainChunkWriter writer = { &state, (ToolchainWriteChunk)compareToolchainChunk, default };
+	return streamToolchainFile(path, &writer) == OK && !state.differs && state.matched == expected.length;
+}
