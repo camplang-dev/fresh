@@ -405,7 +405,7 @@ the B10F gate.
 | Done | Stage | Work | Vol | Dif | Agent | Crit |
 |---|---|---|---:|---:|---:|---:|
 | [x] | B10N.1 | Freeze extension-owned AOT request/plan/result contracts | 4 | 10 | 8 | 10 |
-| [ ] | B10N.2 | Implement shared native lowering with symbolic conditions and layouts | 10 | 10 | 5 | 10 |
+| [x] | B10N.2 | Implement shared native lowering with symbolic conditions and layouts | 10 | 10 | 5 | 10 |
 | [x] | B10N.3 | Record declaration origins in WIR | 5 | 8 | 8 | 9 |
 | [ ] | B10N.4 | Generate one deterministic C source tree for all targets | 10 | 10 | 5 | 10 |
 | [x] | B10N.5 | Implement C toolchain profiles and derive the target set | 8 | 9 | 9 | 9 |
