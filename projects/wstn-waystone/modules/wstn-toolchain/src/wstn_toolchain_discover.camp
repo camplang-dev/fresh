@@ -1,0 +1,316 @@
+namespace Wstn;
+
+inline uint TOOLCHAIN_DISCOVERY_CAPACITY = 8192;
+
+/// Says where discovery looks. Every field is plain text the caller read from the host.
+public struct ToolchainSearch
+{
+	/// The program search path, as in the `PATH` variable.
+	TargetAotText path;
+	/// Separates entries of [path]: `:` on POSIX hosts and `;` on Windows.
+	char pathSeparator;
+	/// The SDK root the user named (`SDKROOT`); it wins over a query of the system.
+	TargetAotText sdkRoot;
+	/// The WASI SDK directory the user named (`WASI_SDK_PATH`); empty falls back to `/opt/wasi-sdk`.
+	TargetAotText wasiSdk;
+	/// A directory the discovery may write its probe logs into; empty disables probing the system.
+	TargetAotText scratchDirectory;
+}
+
+/// Says why discovery found nothing usable.
+public enum ToolchainDiscoveryStatus
+{
+	OK,
+	INVALID_REQUEST,
+	MISSING_TOOL,
+	MISSING_SDK,
+	RESOURCE_LIMIT,
+}
+
+/// Holds the tools a discovery found. Text is stored in the object, so the
+/// views `tools` and `missing` return stay valid while the object lives.
+public escaped class ToolchainDiscovery
+{
+	fixed char[TOOLCHAIN_DISCOVERY_CAPACITY] text;
+	uint textUsed;
+	ToolchainSpan compiler;
+	ToolchainSpan linker;
+	ToolchainSpan archiver;
+	ToolchainSpan importLibrarian;
+	ToolchainSpan sdkRoot;
+	ToolchainSpan missingName;
+
+	/// The tools and roots found; names the profile does not need stay empty.
+	public ToolchainTools tools()
+	{
+		return {
+			this.view(this.compiler),
+			this.view(this.linker),
+			this.view(this.archiver),
+			this.view(this.importLibrarian),
+			this.view(this.sdkRoot),
+		};
+	}
+
+	/// The first tool or root the profile needs and could not find, as text of its name.
+	public TargetAotText missing() => this.view(this.missingName);
+
+	internal TargetAotText view(ToolchainSpan span)
+	{
+		TargetAotText result = default;
+		if (span.length != 0)
+			result = { &this.text[span.start], span.length };
+		return result;
+	}
+
+	/// Stores a copy of [value] and returns where it went.
+	internal bool store(TargetAotText value, out ToolchainSpan stored)
+	{
+		stored = default;
+		if (this.textUsed + value.length > TOOLCHAIN_DISCOVERY_CAPACITY)
+			return false;
+		uint start = this.textUsed;
+		for (uint index = 0; index < value.length; index++)
+			this.text[this.textUsed++] = value.bytes[index];
+		stored = { start, value.length };
+		return true;
+	}
+}
+
+/// Pairs a discovery with the reason it succeeded or failed.
+public struct ToolchainDiscoveryResult
+{
+	ToolchainDiscoveryStatus status;
+	ToolchainDiscovery* discovery;
+}
+
+/// Finds the compiler, linker, archiver and SDK of a profile.
+/// - profile: The profile to find tools for; none other than the five profiles is accepted.
+/// - search: Where to look.
+/// @remarks Clang and GCC drive both compiling and linking, so their linker is
+/// the compiler. WASI uses the SDK's own `clang`, `wasm-ld` and `llvm-ar`, never
+/// whatever `wasm-ld` the search path holds. On macOS an SDK root named by the
+/// caller wins; otherwise `xcrun` is asked when a scratch directory is given,
+/// and the usual developer-tools locations are the last resort.
+public ToolchainDiscoveryResult discoverToolchainTools(
+	ToolchainProfile profile,
+	const ToolchainSearch* search,
+	within Allocator* allocator)
+{
+	ToolchainDiscovery* found = new ToolchainDiscovery();
+	if (found == null)
+		return { RESOURCE_LIMIT, null };
+	ToolchainDiscoveryStatus status = OK;
+	if (search == null || profile == NONE)
+		status = INVALID_REQUEST;
+	else if (profile == CLANG_DARWIN)
+		status = discoverDriverTools(found, search, "clang", "ar", allocator);
+	else if (profile == GCC_GLIBC)
+		status = discoverDriverTools(found, search, "gcc", "ar", allocator);
+	else if (profile == MSVC)
+		status = discoverMsvcTools(found, search);
+	else if (profile == WASI_CLANG)
+		status = discoverWasiTools(found, search);
+	if (status == OK && profile == CLANG_DARWIN)
+		status = discoverDarwinSdk(found, search, allocator);
+	if (status != OK)
+	{
+		ToolchainDiscoveryResult failed = { status, found };
+		return failed;
+	}
+	ToolchainDiscoveryResult ready = { OK, found };
+	return ready;
+}
+
+// Clang and GCC: one driver compiles and links, one archiver builds static libraries.
+ToolchainDiscoveryStatus discoverDriverTools(
+	ToolchainDiscovery* found,
+	const ToolchainSearch* search,
+	const char[] driver,
+	const char[] archiver,
+	within Allocator* allocator)
+{
+	if (!findToolchainProgram(found, search, toolchainLiteral(driver), out found.compiler))
+		return recordMissingTool(found, driver);
+	found.linker = found.compiler;
+	if (!findToolchainProgram(found, search, toolchainLiteral(archiver), out found.archiver))
+		return recordMissingTool(found, archiver);
+	return OK;
+}
+
+// MSVC: the three tools come from the environment a developer prompt sets up.
+ToolchainDiscoveryStatus discoverMsvcTools(ToolchainDiscovery* found, const ToolchainSearch* search)
+{
+	if (!findToolchainProgram(found, search, toolchainLiteral("cl"), out found.compiler))
+		return recordMissingTool(found, "cl");
+	if (!findToolchainProgram(found, search, toolchainLiteral("link"), out found.linker))
+		return recordMissingTool(found, "link");
+	if (!findToolchainProgram(found, search, toolchainLiteral("lib"), out found.archiver))
+		return recordMissingTool(found, "lib");
+	found.importLibrarian = found.archiver;
+	return OK;
+}
+
+// WASI: everything comes from one SDK directory.
+ToolchainDiscoveryStatus discoverWasiTools(ToolchainDiscovery* found, const ToolchainSearch* search)
+{
+	TargetAotText root = search.wasiSdk.length != 0 ? search.wasiSdk : toolchainLiteral("/opt/wasi-sdk");
+	if (!findToolchainFile(found, root, toolchainLiteral("/bin/clang"), default, false, out found.compiler))
+		return recordMissingTool(found, "wasi-sdk clang");
+	if (!findToolchainFile(found, root, toolchainLiteral("/bin/wasm-ld"), default, false, out found.linker))
+		return recordMissingTool(found, "wasi-sdk wasm-ld");
+	if (!findToolchainFile(found, root, toolchainLiteral("/bin/llvm-ar"), default, false, out found.archiver))
+		return recordMissingTool(found, "wasi-sdk llvm-ar");
+	if (!findToolchainFile(found, root, toolchainLiteral("/share/wasi-sysroot"), default, true, out found.sdkRoot))
+	{
+		return recordMissingSdk(found, "wasi-sdk sysroot");
+	}
+	return OK;
+}
+
+// macOS: a named SDK root, then xcrun, then the developer-tools directories.
+ToolchainDiscoveryStatus discoverDarwinSdk(ToolchainDiscovery* found, const ToolchainSearch* search, within Allocator* allocator)
+{
+	if (search.sdkRoot.length != 0)
+	{
+		if (!found.store(search.sdkRoot, out found.sdkRoot))
+			return RESOURCE_LIMIT;
+		return OK;
+	}
+	if (search.scratchDirectory.length != 0 && queryDarwinSdk(found, search, allocator))
+		return OK;
+	if (findToolchainFile(found, toolchainLiteral("/Library/Developer/CommandLineTools"), toolchainLiteral("/SDKs/MacOSX.sdk"), default, true, out found.sdkRoot))
+		return OK;
+	return recordMissingSdk(found, "macOS SDK");
+}
+
+// Asks xcrun for the SDK path; it prints the path and a line break.
+bool queryDarwinSdk(ToolchainDiscovery* found, const ToolchainSearch* search, within Allocator* allocator)
+{
+	ToolchainSpan xcrunSpan;
+	if (!findToolchainProgram(found, search, toolchainLiteral("xcrun"), out xcrunSpan))
+		return false;
+	TargetAotText xcrun = found.view(xcrunSpan);
+	fixed char[1024] logName;
+	const char[] logFile = "/xcrun-sdk.txt";
+	if (search.scratchDirectory.length + logFile.length > 1024)
+		return false;
+	uint length = 0;
+	for (uint at = 0; at < search.scratchDirectory.length; at++)
+		logName[length++] = search.scratchDirectory.bytes[at];
+	for (uint at = 0; at < logFile.length; at++)
+		logName[length++] = logFile[at];
+	TargetAotText log = { &logName[0], length };
+	TargetAotText[] command = { xcrun, toolchainLiteral("--sdk"), toolchainLiteral("macosx"), toolchainLiteral("--show-sdk-path") };
+	ToolchainRunResult run = runToolchainProcess(command.elements, (uint)command.length, log, allocator);
+	if (run.status != OK)
+		return false;
+	fixed char[1024] answer;
+	uint count = readToolchainTextFile(log, &answer[0], 1024);
+	while (count != 0 && (answer[count - 1] == '\n' || answer[count - 1] == '\r'))
+		count--;
+	if (count == 0)
+		return false;
+	TargetAotText sdk = { &answer[0], count };
+	return found.store(sdk, out found.sdkRoot);
+}
+
+ToolchainDiscoveryStatus recordMissingTool(ToolchainDiscovery* found, const char[] name)
+{
+	found.store(toolchainLiteral(name), out found.missingName);
+	return MISSING_TOOL;
+}
+
+ToolchainDiscoveryStatus recordMissingSdk(ToolchainDiscovery* found, const char[] name)
+{
+	found.store(toolchainLiteral(name), out found.missingName);
+	return MISSING_SDK;
+}
+
+// Looks for a program in each entry of the search path and stores the first hit.
+bool findToolchainProgram(ToolchainDiscovery* found, const ToolchainSearch* search, TargetAotText name, out ToolchainSpan result)
+{
+	result = default;
+	uint start = 0;
+	while (start <= search.path.length)
+	{
+		uint end = start;
+		while (end < search.path.length && search.path.bytes[end] != search.pathSeparator)
+			end++;
+		if (end > start)
+		{
+			TargetAotText directory = { &search.path.bytes[start], end - start };
+			if (probeToolchainProgram(found, directory, name, out result))
+				return true;
+		}
+		start = end + 1;
+	}
+	return false;
+}
+
+// Checks one directory for the program, trying the Windows executable suffix first on Windows.
+bool probeToolchainProgram(ToolchainDiscovery* found, TargetAotText directory, TargetAotText name, out ToolchainSpan result)
+{
+	result = default;
+	if (configured(OS_WINDOWS))
+	{
+		if (findToolchainFile(found, directory, name, toolchainLiteral(".exe"), false, out result))
+			return true;
+	}
+	return findToolchainFile(found, directory, name, default, false, out result);
+}
+
+// Joins directory, a slash, the name and a suffix; stores the path when it names an existing file (or any entry when [allowDirectory]).
+bool findToolchainFile(
+	ToolchainDiscovery* found,
+	TargetAotText directory,
+	TargetAotText name,
+	TargetAotText suffix,
+	bool allowDirectory,
+	out ToolchainSpan result)
+{
+	result = default;
+	fixed char[2048] joined;
+	bool slash = name.length == 0 || name.bytes[0] != '/';
+	uint total = directory.length + (slash ? 1 : 0) + name.length + suffix.length;
+	if (total + 1 > 2048)
+		return false;
+	uint length = 0;
+	for (uint at = 0; at < directory.length; at++)
+		joined[length++] = directory.bytes[at];
+	if (slash)
+		joined[length++] = '/';
+	for (uint at = 0; at < name.length; at++)
+		joined[length++] = name.bytes[at];
+	for (uint at = 0; at < suffix.length; at++)
+		joined[length++] = suffix.bytes[at];
+	joined[length] = 0;
+	if (!FileSystem.exists((string)&joined[0]))
+		return false;
+	if (!allowDirectory && FileSystem.isDirectory((string)&joined[0]))
+		return false;
+	TargetAotText path = { &joined[0], length };
+	return found.store(path, out result);
+}
+
+// Reads a small text file into [buffer] and returns the byte count, or zero.
+uint readToolchainTextFile(TargetAotText path, char* buffer, uint capacity)
+{
+	if (path.length >= 2048)
+		return 0;
+	fixed char[2048] name;
+	for (uint at = 0; at < path.length; at++)
+		name[at] = path.bytes[at];
+	name[path.length] = 0;
+	IoError ioError = default;
+	FileHandle handle = FileHandle.open((string)&name[0], FileAccess.READ, FileMode.OPEN_EXISTING, default, catch ioError);
+	if (ioError != default)
+		return 0;
+	byte[] view = { .elements = (byte*)buffer, .length = capacity };
+	nuint count = 0;
+	handle.read(view, out count, catch ioError);
+	handle.close();
+	if (ioError != default)
+		return 0;
+	return (uint)count;
+}
