@@ -32,6 +32,10 @@ The B9 and B10 owner decisions apply. In particular:
 - **Merging.** Merging several `.wir` files into one is allowed here only if
   B10P.1 decides that packages need it. It is never used by ordinary builds.
 - **Testing.** Tests run on macOS; Windows and WSL get builds.
+- **Remote feeds are deferred.** The standard library has no network API, so B10P.3 ships the directory transport and a
+  fake HTTPS transport that tests use for the credential rule, retries, size limits and corruption cases. The real
+  HTTPS transport is ticket `3a1b` (BETA-027 Q-12, steering 03 option (a)); until it exists `campc restore` reports
+  `https sources are not available in this build` and names the directory form.
 
 ## B10P.1 — Package contract and vocabulary (old B10.1)
 
@@ -118,8 +122,8 @@ Work:
 
 Tests:
 
-- On macOS: exercise local and supported remote repositories, retries, collisions,
-  corruption, interruption, concurrent publication, offline restore and
+- On macOS: exercise local repositories and the fake HTTPS transport (real HTTPS is deferred to ticket `3a1b`), retries,
+  collisions, corruption, interruption, concurrent publication, offline restore and
   clean downstream consumption.
 
 Completion criteria:
@@ -130,6 +134,8 @@ Completion criteria:
   named package and leave existing immutable content unchanged.
 - [ ] A clean consumer explicitly restores and builds, runs and tests a
   published package without source or the producer's compiler.
+- [ ] Acquisition runs through one transport interface; the directory transport is real and the HTTPS policy is tested against
+  a fake transport. The real HTTPS transport is deferred to ticket `3a1b` and is not a criterion of this stage.
 - [ ] PC-1 to PC-4 (B9, "Portability checks") pass.
 - [ ] A commit with trailer `Beta-Stage: B10P.3` is reachable from `HEAD`.
 
@@ -198,6 +204,6 @@ Work:
 Completion criteria:
 
 - [ ] Every B10P criterion is met, and PC-1 to PC-4 pass.
-- [ ] A package published on macOS restores, and a consumer of it builds, on
+- [ ] A package published on macOS restores (from a directory feed; HTTPS is ticket `3a1b`), and a consumer of it builds, on
   Windows and on WSL.
 - [ ] A commit with trailer `Beta-Stage: B10P.6` is reachable from `HEAD`.
