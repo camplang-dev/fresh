@@ -1,0 +1,493 @@
+namespace Wstn;
+
+/// The most text the three delivery files can hold together.
+public inline uint TOOLCHAIN_DELIVERY_CAPACITY = 262144;
+
+/// The most C sources one delivery lists.
+public inline uint TOOLCHAIN_DELIVERY_SOURCE_LIMIT = 512;
+
+/// Reports how generating the delivery files ended.
+public enum ToolchainDeliveryStatus: uint
+{
+	OK,
+	INVALID_REQUEST,
+	INVALID_NAME,
+	INVALID_INCLUDE,
+	NO_SOURCES,
+	INVALID_SOURCE,
+	DUPLICATE_STEM,
+	NO_TARGETS,
+	UNSUPPORTED_TARGET,
+	TOO_LARGE,
+	RESOURCE_LIMIT,
+}
+
+/// Describes one generated C tree for portable delivery.
+/// - artifactKind: `EXECUTABLE`, `STATIC_LIBRARY` or `SHARED_LIBRARY`.
+/// - name: The artifact's base name, such as `app`.
+/// - includeDirectory: A directory of headers inside the tree, or empty for none.
+/// - sources: The C files, as project-relative paths with `/`, in link order.
+/// - targets: The built-in target names the tree is meant for.
+/// @remarks Every path is relative to the directory that holds the generated
+/// files, so the same request gives the same bytes on any host and in any directory.
+public struct ToolchainDeliveryRequest
+{
+	TargetAotArtifactKind artifactKind;
+	TargetAotText name;
+	TargetAotText includeDirectory;
+	const TargetAotText* sources;
+	uint sourceCount;
+	const TargetAotText* targets;
+	uint targetCount;
+}
+
+/// Returns the delivery files, or why there are none.
+/// @remarks `index` is the source or target that stopped the request.
+public struct ToolchainDeliveryResult
+{
+	ToolchainDeliveryStatus status;
+	uint index;
+	escaped ToolchainDelivery* delivery;
+}
+
+/// Holds the `Makefile`, `build.bat` and `README.md` of one delivery.
+/// @remarks The Makefile and README end their lines with LF and `build.bat`
+/// with CRLF. File text is borrowed from the delivery.
+public escaped class ToolchainDelivery
+{
+	fixed char[TOOLCHAIN_DELIVERY_CAPACITY] text;
+	fixed ToolchainSpan[3] files;
+	uint used;
+	uint fileCount;
+	uint openFile;
+	bool crlf;
+	bool overflow;
+
+	ToolchainDelivery()
+	{
+	}
+
+	/// Returns the number of files, which is three for a delivery that exists.
+	public uint filesCount() => this.fileCount;
+
+	/// Reads one file.
+	/// - index: The zero-based file.
+	/// - path: Receives the file's path inside the delivery directory.
+	/// - content: Receives the file's bytes.
+	public bool fileAt(uint index, out TargetAotText path, out TargetAotText content)
+	{
+		path = default;
+		content = default;
+		if (index >= this.fileCount)
+			return false;
+		if (index == 0)
+			path = toolchainLiteral("Makefile");
+		else if (index == 1)
+			path = toolchainLiteral("build.bat");
+		else
+			path = toolchainLiteral("README.md");
+		ToolchainSpan span = this.files[index];
+		if (span.length != 0)
+			content = { &this.text[span.start], span.length };
+		return true;
+	}
+
+	internal void beginFile(bool crlf)
+	{
+		this.openFile = this.used;
+		this.crlf = crlf;
+	}
+
+	internal void endFile()
+	{
+		this.files[this.fileCount] = { this.openFile, this.used - this.openFile };
+		this.fileCount++;
+	}
+
+	internal void put(const char[] value)
+	{
+		this.putText({ value.elements, (uint)value.length });
+	}
+
+	internal void putText(TargetAotText value)
+	{
+		if (this.overflow)
+			return;
+		if (value.length > TOOLCHAIN_DELIVERY_CAPACITY - this.used)
+		{
+			this.overflow = true;
+			return;
+		}
+		for (uint index = 0; index < value.length; index++)
+			this.text[this.used++] = value.bytes[index];
+	}
+
+	// Writes a project-relative path, switching `/` to `\` for the Windows file.
+	internal void putPath(TargetAotText value, bool backslash)
+	{
+		if (this.overflow)
+			return;
+		if (value.length > TOOLCHAIN_DELIVERY_CAPACITY - this.used)
+		{
+			this.overflow = true;
+			return;
+		}
+		for (uint index = 0; index < value.length; index++)
+		{
+			char next = value.bytes[index];
+			if (backslash && next == '/')
+				next = '\\';
+			this.text[this.used++] = next;
+		}
+	}
+
+	internal void line(const char[] value)
+	{
+		this.put(value);
+		this.endLine();
+	}
+
+	internal void endLine()
+	{
+		if (this.crlf)
+			this.put("\r\n");
+		else
+			this.put("\n");
+	}
+}
+
+/// Generates the portable build files for one generated C tree.
+/// - request: The artifact, its sources and its targets.
+/// @returns Three files: `Makefile` for GNU make, `build.bat` for MSVC, and a
+/// `README.md` listing the targets and their macro overrides. The files use
+/// project-relative paths only and need no Camp installation.
+public ToolchainDeliveryResult generateToolchainDelivery(const ToolchainDeliveryRequest* request, within Allocator* allocator)
+{
+	ToolchainDeliveryResult result = default;
+	result.status = validateToolchainDelivery(request, out result.index);
+	if (result.status != OK)
+		return result;
+	ToolchainDelivery* delivery = new ToolchainDelivery();
+	if (delivery == null)
+	{
+		result.status = RESOURCE_LIMIT;
+		return result;
+	}
+	writeDeliveryMakefile(delivery, request);
+	writeDeliveryBatch(delivery, request);
+	writeDeliveryReadme(delivery, request);
+	if (delivery.overflow)
+	{
+		delete delivery;
+		result.status = TOO_LARGE;
+		return result;
+	}
+	result.delivery = delivery;
+	return result;
+}
+
+// Accepts a relative path made of letters, digits and `_-.` segments separated by `/`.
+bool validDeliveryPath(TargetAotText value)
+{
+	if (value.length == 0 || value.bytes == null || value.length > 240)
+		return false;
+	uint segmentStart = 0;
+	for (uint index = 0; index <= value.length; index++)
+	{
+		if (index == value.length || value.bytes[index] == '/')
+		{
+			uint length = index - segmentStart;
+			if (length == 0)
+				return false;
+			if (length == 1 && value.bytes[segmentStart] == '.')
+				return false;
+			if (length == 2 && value.bytes[segmentStart] == '.' && value.bytes[segmentStart + 1] == '.')
+				return false;
+			segmentStart = index + 1;
+			continue;
+		}
+		char next = value.bytes[index];
+		bool letter = (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z');
+		if (!letter && !(next >= '0' && next <= '9') && next != '_' && next != '-' && next != '.')
+			return false;
+	}
+	return true;
+}
+
+ToolchainDeliveryStatus validateToolchainDelivery(const ToolchainDeliveryRequest* request, out uint index)
+{
+	index = 0;
+	if (request == null)
+		return INVALID_REQUEST;
+	if (request.artifactKind != EXECUTABLE && request.artifactKind != STATIC_LIBRARY && request.artifactKind != SHARED_LIBRARY)
+		return INVALID_REQUEST;
+	if (!validToolchainName(request.name) || request.name.length > 64 || request.name.bytes[0] == '.' || request.name.bytes[0] == '-')
+		return INVALID_NAME;
+	for (uint at = 0; at < request.name.length; at++)
+		if (request.name.bytes[at] == '.')
+			return INVALID_NAME;
+	if (request.includeDirectory.length != 0 && !validDeliveryPath(request.includeDirectory))
+		return INVALID_INCLUDE;
+	if (request.sourceCount == 0 || request.sources == null)
+		return NO_SOURCES;
+	if (request.sourceCount > TOOLCHAIN_DELIVERY_SOURCE_LIMIT)
+		return TOO_LARGE;
+	for (uint at = 0; at < request.sourceCount; at++)
+	{
+		index = at;
+		TargetAotText source = request.sources[at];
+		if (!validDeliveryPath(source) || !endsWithDeliveryC(source) || toolchainStem(source).length == 0)
+			return INVALID_SOURCE;
+		for (uint earlier = 0; earlier < at; earlier++)
+			if (sameToolchainText(toolchainStem(request.sources[earlier]), toolchainStem(source)))
+				return DUPLICATE_STEM;
+	}
+	index = 0;
+	if (request.targetCount == 0 || request.targets == null)
+		return NO_TARGETS;
+	for (uint at = 0; at < request.targetCount; at++)
+	{
+		index = at;
+		ToolchainTargetMacro description;
+		if (!describeToolchainTargetMacro(request.targets[at], out description))
+			return UNSUPPORTED_TARGET;
+		for (uint earlier = 0; earlier < at; earlier++)
+			if (sameToolchainText(request.targets[earlier], request.targets[at]))
+				return UNSUPPORTED_TARGET;
+	}
+	index = 0;
+	return OK;
+}
+
+// A C source ends in a lower-case `.c`.
+bool endsWithDeliveryC(TargetAotText value)
+{
+	return value.length > 2 && value.bytes[value.length - 2] == '.' && value.bytes[value.length - 1] == 'c';
+}
+
+// Each source's object is `build/<stem>.o`, so the stem is its identity.
+void putDeliveryObject(ToolchainDelivery* delivery, TargetAotText source, const char[] extension)
+{
+	delivery.put("build/");
+	delivery.putText(toolchainStem(source));
+	delivery.put(extension);
+}
+
+void writeDeliveryMakefile(ToolchainDelivery* delivery, const ToolchainDeliveryRequest* request)
+{
+	bool shared = request.artifactKind == SHARED_LIBRARY;
+	delivery.beginFile(false);
+	delivery.line("# Generated by Waystone. Build with GNU make; see README.md.");
+	delivery.put("NAME = ");
+	delivery.putText(request.name);
+	delivery.endLine();
+	delivery.line("CC ?= cc");
+	delivery.line("AR ?= ar");
+	delivery.line("CFLAGS ?= -O2");
+	delivery.line("LDFLAGS ?=");
+	delivery.line("LDLIBS ?=");
+	delivery.line("WSTN_TARGET ?=");
+	delivery.line("STDFLAGS = -std=c99 -pedantic");
+	delivery.line("TARGET_DEFINE = $(if $(WSTN_TARGET),-D$(WSTN_TARGET))");
+	delivery.line("UNAME := $(shell uname -s)");
+	delivery.line("ifeq ($(UNAME),Darwin)");
+	delivery.line("SHARED_FLAGS = -dynamiclib");
+	delivery.line("SHARED_EXT = dylib");
+	delivery.line("ARCHIVE = libtool -static -o");
+	delivery.line("else");
+	delivery.line("SHARED_FLAGS = -shared");
+	delivery.line("SHARED_EXT = so");
+	delivery.line("ARCHIVE = $(AR) rcs");
+	delivery.line("endif");
+	if (request.includeDirectory.length != 0)
+	{
+		delivery.put("INCLUDES = -I");
+		delivery.putText(request.includeDirectory);
+		delivery.endLine();
+	}
+	else
+		delivery.line("INCLUDES =");
+	if (shared)
+		delivery.line("PIC = -fPIC");
+	else
+		delivery.line("PIC =");
+	delivery.put("OBJECTS =");
+	for (uint index = 0; index < request.sourceCount; index++)
+	{
+		delivery.put(" ");
+		putDeliveryObject(delivery, request.sources[index], ".o");
+	}
+	delivery.endLine();
+	if (request.artifactKind == EXECUTABLE)
+		delivery.line("OUTPUT = build/$(NAME)");
+	else if (request.artifactKind == STATIC_LIBRARY)
+		delivery.line("OUTPUT = build/lib$(NAME).a");
+	else
+		delivery.line("OUTPUT = build/lib$(NAME).$(SHARED_EXT)");
+	delivery.endLine();
+	delivery.line(".PHONY: all clean");
+	delivery.line("all: $(OUTPUT)");
+	delivery.endLine();
+	delivery.line("$(OUTPUT): $(OBJECTS)");
+	if (request.artifactKind == EXECUTABLE)
+		delivery.line("\t$(CC) $(LDFLAGS) $(OBJECTS) -o $@ $(LDLIBS)");
+	else if (request.artifactKind == STATIC_LIBRARY)
+	{
+		delivery.line("\trm -f $@");
+		delivery.line("\t$(ARCHIVE) $@ $(OBJECTS)");
+	}
+	else
+		delivery.line("\t$(CC) $(SHARED_FLAGS) $(LDFLAGS) $(OBJECTS) -o $@ $(LDLIBS)");
+	for (uint index = 0; index < request.sourceCount; index++)
+	{
+		delivery.endLine();
+		putDeliveryObject(delivery, request.sources[index], ".o");
+		delivery.put(": ");
+		delivery.putText(request.sources[index]);
+		delivery.endLine();
+		delivery.line("\t@mkdir -p build");
+		delivery.put("\t$(CC) $(STDFLAGS) $(CFLAGS) $(PIC) $(TARGET_DEFINE) $(INCLUDES) -c ");
+		delivery.putText(request.sources[index]);
+		delivery.put(" -o ");
+		putDeliveryObject(delivery, request.sources[index], ".o");
+		delivery.endLine();
+	}
+	delivery.endLine();
+	delivery.line("clean:");
+	delivery.line("\trm -rf build");
+	delivery.endFile();
+}
+
+void writeDeliveryBatch(ToolchainDelivery* delivery, const ToolchainDeliveryRequest* request)
+{
+	delivery.beginFile(true);
+	delivery.line("@echo off");
+	delivery.line("rem Generated by Waystone. Run from a Visual Studio developer prompt; see README.md.");
+	delivery.line("setlocal");
+	delivery.line("pushd \"%~dp0\"");
+	delivery.line("if \"%CC%\"==\"\" set CC=cl");
+	delivery.line("set WSTN_TARGET_FLAG=");
+	delivery.line("if not \"%WSTN_TARGET%\"==\"\" set WSTN_TARGET_FLAG=/D%WSTN_TARGET%");
+	delivery.line("if not exist build mkdir build");
+	delivery.put("set COMMON=/nologo /std:c11 /TC /O2 %WSTN_TARGET_FLAG%");
+	if (request.includeDirectory.length != 0)
+	{
+		delivery.put(" /I");
+		delivery.putPath(request.includeDirectory, true);
+	}
+	delivery.endLine();
+	delivery.put("set SOURCES=");
+	for (uint index = 0; index < request.sourceCount; index++)
+	{
+		if (index != 0)
+			delivery.put(" ");
+		delivery.putPath(request.sources[index], true);
+	}
+	delivery.endLine();
+	if (request.artifactKind == EXECUTABLE)
+	{
+		delivery.put("%CC% %COMMON% /Fobuild\\ /Fe:build\\");
+		delivery.putText(request.name);
+		delivery.line(".exe %SOURCES%");
+		delivery.line("if errorlevel 1 goto failed");
+	}
+	else if (request.artifactKind == STATIC_LIBRARY)
+	{
+		delivery.line("%CC% %COMMON% /c /Fobuild\\ %SOURCES%");
+		delivery.line("if errorlevel 1 goto failed");
+		delivery.put("lib /nologo /OUT:build\\");
+		delivery.putText(request.name);
+		delivery.put(".lib");
+		for (uint index = 0; index < request.sourceCount; index++)
+		{
+			delivery.put(" build\\");
+			delivery.putText(toolchainStem(request.sources[index]));
+			delivery.put(".obj");
+		}
+		delivery.endLine();
+		delivery.line("if errorlevel 1 goto failed");
+	}
+	else
+	{
+		delivery.put("%CC% %COMMON% /LD /Fobuild\\ /Fe:build\\");
+		delivery.putText(request.name);
+		delivery.line(".dll %SOURCES%");
+		delivery.line("if errorlevel 1 goto failed");
+	}
+	delivery.line("popd");
+	delivery.line("exit /b 0");
+	delivery.line(":failed");
+	delivery.line("popd");
+	delivery.line("exit /b 1");
+	delivery.endFile();
+}
+
+void writeDeliveryReadme(ToolchainDelivery* delivery, const ToolchainDeliveryRequest* request)
+{
+	delivery.beginFile(false);
+	delivery.put("# ");
+	delivery.putText(request.name);
+	delivery.endLine();
+	delivery.endLine();
+	delivery.line("This directory holds generated C99 source and the files that build it. Building needs a C");
+	delivery.line("compiler and nothing from Camp. Do not edit the source; regenerate it instead.");
+	delivery.endLine();
+	delivery.line("## Build");
+	delivery.endLine();
+	delivery.line("- Unix-like systems: run `make` with GNU make. The result is in `build/`. `make clean` removes it.");
+	delivery.line("  GCC and Clang compile with `-std=c99 -pedantic`.");
+	delivery.line("- Windows: run `build.bat` from a Visual Studio developer prompt. MSVC compiles the same");
+	delivery.line("  source as C11 in C mode. The result is in `build\\`.");
+	delivery.endLine();
+	delivery.put("The result is ");
+	if (request.artifactKind == EXECUTABLE)
+	{
+		delivery.put("`build/");
+		delivery.putText(request.name);
+		delivery.put("` (`build\\");
+		delivery.putText(request.name);
+		delivery.line(".exe` on Windows).");
+	}
+	else if (request.artifactKind == STATIC_LIBRARY)
+	{
+		delivery.put("`build/lib");
+		delivery.putText(request.name);
+		delivery.put(".a` (`build\\");
+		delivery.putText(request.name);
+		delivery.line(".lib` on Windows).");
+	}
+	else
+	{
+		delivery.put("`build/lib");
+		delivery.putText(request.name);
+		delivery.put(".dylib` on macOS, `build/lib");
+		delivery.putText(request.name);
+		delivery.put(".so` elsewhere on Unix-like systems and `build\\");
+		delivery.putText(request.name);
+		delivery.line(".dll` on Windows.");
+	}
+	delivery.endLine();
+	delivery.line("## Settings");
+	delivery.endLine();
+	delivery.line("`make` honors `CC`, `AR`, `CFLAGS`, `LDFLAGS` and `LDLIBS`; `build.bat` honors `CC`.");
+	delivery.endLine();
+	delivery.line("## Targets");
+	delivery.endLine();
+	delivery.line("The source is written for these targets. The build picks the target from the compiler's");
+	delivery.line("own macros. To name it instead, set `WSTN_TARGET` to one of the macros below, for example");
+	delivery.line("`make WSTN_TARGET=<macro>` or `set WSTN_TARGET=<macro>` before `build.bat`.");
+	delivery.endLine();
+	for (uint index = 0; index < request.targetCount; index++)
+	{
+		ToolchainTargetMacro description;
+		describeToolchainTargetMacro(request.targets[index], out description);
+		delivery.put("- `");
+		delivery.putText(request.targets[index]);
+		delivery.put("`: macro `");
+		delivery.putText(description.macro);
+		delivery.put("`, detected when `");
+		delivery.putText(description.detection);
+		delivery.line("`");
+	}
+	delivery.endFile();
+}
