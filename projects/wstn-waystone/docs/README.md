@@ -18,6 +18,8 @@ authors, target authors, and embedders.
   ownership, execution control, and native FFI.
 - [Targets](targets/builtin-targets.md) — built-in support, catalog lifecycle,
   extension ABI, specifications, conversions, and materialization.
+- [Native libraries](targets/native-library-v1.md) — the companion image, the manifest and the checks before
+  linking (provisional).
 - [C99 support](c99/support.md) — the supported source-language subset.
 
 Maintainer decisions, milestone summaries, and unresolved work are kept
