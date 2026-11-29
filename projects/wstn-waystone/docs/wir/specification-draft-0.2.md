@@ -1836,7 +1836,7 @@ Undefined behaviour includes an invalid pointer, insufficient object bounds, pro
 STORE rA, rB
 ```
 
-Stores scalar value `rA` to the object addressed by `rB`. The access type is derived from `rA` plus the pointer/access descriptor. The target converts the semantic value to its object representation.
+Stores the scalar value in `rB` to the object addressed by `rA`. The access type is derived from `rB` and the pointer/access descriptor. The target converts the semantic value to its object representation.
 
 The operation is undefined for invalid pointers, out-of-bounds access, prohibited misalignment, incompatible effective type, read-only storage, or expired object lifetime.
 
@@ -1847,7 +1847,7 @@ LOAD.X  rA, rB, #access8
 STORE.X rA, rB, #access8
 ```
 
-These are extended-access forms. The function-local access descriptor identifies a non-default address space, pointer flavour, special width, helper, or device access rule.
+`LOAD.X` loads from the address in `rB` into `rA`. `STORE.X` stores the scalar value in `rB` to the object addressed by `rA`. The function-local access descriptor identifies a non-default address space, pointer flavour, special width, helper, or device access rule.
 
 The bound descriptor contains the concrete interpreter handler family and AOT lowering information. Examples include AVR program-memory reads, 8051 `xdata` accesses, far-memory operations, memory-mapped I/O widths, and capability loads.
 
