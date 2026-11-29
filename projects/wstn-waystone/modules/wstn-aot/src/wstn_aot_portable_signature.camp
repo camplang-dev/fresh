@@ -1,0 +1,324 @@
+namespace Wstn;
+
+// The C signatures of the portable C view. A function whose image records its signature has the natural C signature of
+// those WIR types, so function values, callbacks and native libraries meet on the platform ABI. A function without a
+// record keeps one 64-bit slot for each parameter and for its result. Registers stay 64-bit slots inside a body; the
+// values convert where a call enters and leaves a function.
+internal enum WirAotAbiClass: byte
+{
+	SLOT,
+	NOTHING,
+	INTEGER,
+	ADDRESS,
+	SINGLE,
+	DOUBLE,
+	AGGREGATE,
+	INVALID,
+}
+
+// The signature records of one image, indexed by function ID. A record index is stored plus one; zero means none.
+internal struct WirAotSignatures
+{
+	WirSectionView section;
+	uint[] records;
+}
+
+internal struct WirAotSignature
+{
+	bool recorded;
+	uint returnType;
+	byte parameterCount;
+	uint flags;
+	nuint record;
+}
+
+internal void indexWirAotSignatures(WirAotSignatures* signatures)
+{
+	for (nuint index = 0; index < signatures.records.length; index++)
+		signatures.records[index] = 0;
+	const byte[] bytes = signatures.section.payload();
+	for (uint index = 0; index < signatures.section.entryCount(); index++)
+	{
+		uint function = readAotU32(bytes, (nuint)index * WIR_FUNCTION_SIGNATURE_RECORD_SIZE);
+		if (function < signatures.records.length)
+			signatures.records[function] = index + 1;
+	}
+}
+
+internal WirAotSignature findWirAotSignature(const WirAotSignatures* signatures, uint function)
+{
+	if (function >= signatures.records.length || signatures.records[function] == 0)
+		return default;
+	nuint record = (nuint)(signatures.records[function] - 1) * WIR_FUNCTION_SIGNATURE_RECORD_SIZE;
+	const byte[] bytes = signatures.section.payload();
+	return { true, readAotU32(bytes, record + 4), bytes[record + 8], readAotU32(bytes, record + 12), record };
+}
+
+// The declared type of parameter [index], or zero, the slot, for a function without a record.
+internal uint readWirAotParameterType(const WirAotSignatures* signatures, const WirAotSignature* signature, byte index)
+{
+	if (!signature.recorded || index >= signature.parameterCount)
+		return 0;
+	return readAotU32(signatures.section.payload(), signature.record + 16 + (nuint)index * 4);
+}
+
+internal WirAotAbiClass classifyWirAotAbi(WirSectionView types, uint type)
+{
+	if (type == 0)
+		return SLOT;
+	const byte[] bytes = types.payload();
+	nuint record;
+	if (!findWirAotPortableType(bytes, types.entryCount(), type, out record))
+		return INVALID;
+	WirTypeKind kind = (WirTypeKind)bytes[record + 4];
+	if (kind == POINTER)
+		return ADDRESS;
+	if (kind == BOUND_INT)
+		return INTEGER;
+	if (kind == STRUCT || kind == UNION || kind == BOUND_STRUCT)
+		return AGGREGATE;
+	if (kind != PRIMITIVE)
+		return INVALID;
+	WirPrimitiveType primitive = (WirPrimitiveType)bytes[record + 5];
+	if (primitive == WirPrimitiveType.VOID)
+		return NOTHING;
+	if (primitive == F32)
+		return SINGLE;
+	if (primitive == F64)
+		return DOUBLE;
+	return wirAotPrimitiveCType(primitive).length == 0 ? WirAotAbiClass.INVALID : WirAotAbiClass.INTEGER;
+}
+
+// The class of a result: a function without a record returns its slot.
+internal WirAotAbiClass classifyWirAotResult(WirSectionView types, const WirAotSignature* signature)
+{
+	return signature.recorded ? classifyWirAotAbi(types, signature.returnType) : WirAotAbiClass.SLOT;
+}
+
+internal void writeWirAotAbiType(WirAotTextOutput* output, WirSectionView types, uint type)
+{
+	WirAotAbiClass kind = classifyWirAotAbi(types, type);
+	if (kind == SLOT)
+		writeAotText(output, "int64_t");
+	else if (kind == NOTHING)
+		writeAotText(output, "void");
+	else if (kind == ADDRESS)
+		writeAotText(output, "void *");
+	else if (kind == SINGLE)
+		writeAotText(output, "float");
+	else if (kind == DOUBLE)
+		writeAotText(output, "double");
+	else
+		writeWirAotLayoutTypeName(output, type);
+}
+
+// Declares the alias or aggregate a signature position names, ahead of the text that names it.
+internal bool requireWirAotAbiType(WirAotTextOutput* output, WirAotPortableLayouts* layouts, WirEntitySelector* conditions,
+	WirAotPortablePredicates* predicates, ulong active, uint type, WirDiagnosticLocation location, WirDiagnosticList* diagnostics)
+{
+	WirAotAbiClass kind = classifyWirAotAbi(layouts.types, type);
+	if (kind == INVALID)
+	{
+		diagnostics.add({ ERROR, UNSUPPORTED_NATIVE_SIGNATURE, location });
+		return false;
+	}
+	if (kind != INTEGER && kind != AGGREGATE)
+		return true;
+	WirDiagnosticCode code = checkWirAotLayoutAvailability(conditions, predicates, WirConditionEntityKind.TYPE, type, active);
+	if (code == OK)
+		code = emitWirAotLayoutType(output, layouts, type, conditions, predicates, active);
+	if (code == OK)
+		return true;
+	if (code == EMITTER_CAPACITY_EXCEEDED)
+		output.status = RESOURCE_LIMIT;
+	diagnostics.add({ ERROR, code, location });
+	return false;
+}
+
+internal bool requireWirAotSignatureTypes(WirAotTextOutput* output, WirAotPortableLayouts* layouts, WirEntitySelector* conditions,
+	WirAotPortablePredicates* predicates, ulong active, uint function, WirDiagnosticLocation location, WirDiagnosticList* diagnostics)
+{
+	WirAotSignature signature = findWirAotSignature(&layouts.signatures, function);
+	if (!signature.recorded)
+		return true;
+	if (!requireWirAotAbiType(output, layouts, conditions, predicates, active, signature.returnType, location, diagnostics))
+		return false;
+	for (byte index = 0; index < signature.parameterCount; index++)
+		if (!requireWirAotAbiType(output, layouts, conditions, predicates, active,
+			readWirAotParameterType(&layouts.signatures, &signature, index), location, diagnostics))
+			return false;
+	return true;
+}
+
+// Writes the return type, the name and the parameter list of [function]. Parameters are named `p0` on.
+internal void writeWirAotPortableSignature(WirAotTextOutput* output, const WirAotPortableLayouts* layouts, WirAotFunctionInfo function)
+{
+	WirAotSignature signature = findWirAotSignature(&layouts.signatures, function.id.raw());
+	writeWirAotAbiType(output, layouts.types, signature.recorded ? signature.returnType : 0);
+	writeAotText(output, " ");
+	writeWirAotFunctionName(output, layouts.link, function.id.raw());
+	writeWirAotParameterList(output, layouts, &signature, function.parameterCount, true);
+}
+
+internal void writeWirAotParameterList(WirAotTextOutput* output, const WirAotPortableLayouts* layouts,
+	const WirAotSignature* signature, byte parameterCount, bool named)
+{
+	writeAotText(output, "(");
+	if (parameterCount == 0)
+		writeAotText(output, "void");
+	for (byte parameter = 0; parameter < parameterCount; parameter++)
+	{
+		if (parameter != 0)
+			writeAotText(output, ", ");
+		writeWirAotAbiType(output, layouts.types, readWirAotParameterType(&layouts.signatures, signature, parameter));
+		if (named)
+		{
+			writeAotText(output, " p");
+			writeAotUInt(output, parameter);
+		}
+	}
+	writeAotText(output, ")");
+}
+
+// Moves each parameter into its register slot. An aggregate parameter's slot holds the address of the parameter.
+internal void writeWirAotPortableParameters(WirAotTextOutput* output, const WirAotPortableLayouts* layouts, WirAotFunctionInfo function)
+{
+	WirAotSignature signature = findWirAotSignature(&layouts.signatures, function.id.raw());
+	for (byte parameter = 0; parameter < function.parameterCount; parameter++)
+	{
+		WirAotAbiClass kind = classifyWirAotAbi(layouts.types, readWirAotParameterType(&layouts.signatures, &signature, parameter));
+		writeAotText(output, "    r[");
+		writeAotUInt(output, parameter);
+		writeAotText(output, "] = ");
+		if (kind == ADDRESS)
+			writeAotText(output, "(int64_t)(uintptr_t)p");
+		else if (kind == SINGLE)
+			writeAotText(output, "wstn_slot_f32(p");
+		else if (kind == DOUBLE)
+			writeAotText(output, "wstn_slot_f64(p");
+		else if (kind == AGGREGATE)
+			writeAotText(output, "(int64_t)(uintptr_t)&p");
+		else if (kind == INTEGER)
+			writeAotText(output, "(int64_t)p");
+		else
+			writeAotText(output, "p");
+		writeAotUInt(output, parameter);
+		if (kind == SINGLE || kind == DOUBLE)
+			writeAotText(output, ")");
+		writeAotText(output, ";\n");
+	}
+}
+
+// Writes the value of register [reg] as the C value of [type].
+internal void writeWirAotAbiValue(WirAotTextOutput* output, WirSectionView types, uint type, byte reg)
+{
+	WirAotAbiClass kind = classifyWirAotAbi(types, type);
+	if (kind == ADDRESS)
+		writeAotText(output, "(void *)(uintptr_t)");
+	else if (kind == SINGLE)
+		writeAotText(output, "wstn_value_f32(");
+	else if (kind == DOUBLE)
+		writeAotText(output, "wstn_value_f64(");
+	else if (kind == AGGREGATE)
+	{
+		writeAotText(output, "*(");
+		writeWirAotLayoutTypeName(output, type);
+		writeAotText(output, " *)(uintptr_t)");
+	}
+	else if (kind == INTEGER)
+	{
+		writeAotText(output, "(");
+		writeWirAotLayoutTypeName(output, type);
+		writeAotText(output, ")");
+	}
+	writeWirAotMemoryRegister(output, reg);
+	if (kind == SINGLE || kind == DOUBLE)
+		writeAotText(output, ")");
+}
+
+// Writes the start of a statement that stores a call's result of class [kind] into register [reg]; the call text and
+// [writeWirAotAbiStoreEnd] follow. An aggregate result is kept in the callsite's own object, which the slot addresses.
+internal void writeWirAotAbiStoreStart(WirAotTextOutput* output, WirAotAbiClass kind, byte reg, uint pc)
+{
+	if (kind == NOTHING)
+		return;
+	if (kind == AGGREGATE)
+	{
+		writeWirAotResultName(output, pc);
+		writeAotText(output, " = ");
+		return;
+	}
+	writeWirAotMemoryRegister(output, reg);
+	if (kind == ADDRESS)
+		writeAotText(output, " = (int64_t)(uintptr_t)");
+	else if (kind == SINGLE)
+		writeAotText(output, " = wstn_slot_f32(");
+	else if (kind == DOUBLE)
+		writeAotText(output, " = wstn_slot_f64(");
+	else if (kind == INTEGER)
+		writeAotText(output, " = (int64_t)");
+	else
+		writeAotText(output, " = ");
+}
+
+internal void writeWirAotAbiStoreEnd(WirAotTextOutput* output, WirAotAbiClass kind, byte reg, uint pc)
+{
+	if (kind == SINGLE || kind == DOUBLE)
+		writeAotText(output, ")");
+	writeAotText(output, ";\n");
+	if (kind == AGGREGATE)
+	{
+		writeWirAotMemoryRegister(output, reg);
+		writeAotText(output, " = (int64_t)(uintptr_t)&");
+		writeWirAotResultName(output, pc);
+		writeAotText(output, ";\n");
+	}
+}
+
+internal void writeWirAotResultName(WirAotTextOutput* output, uint pc)
+{
+	writeAotText(output, "wstn_result_");
+	writeAotUInt(output, pc);
+}
+
+// Returns from a function, releasing its frame of dynamic storage first when it owns one. The returned value reads
+// storage that the release leaves in place.
+internal bool writeWirAotPortableReturn(WirAotTextOutput* output, const WirAotPortableLayouts* layouts,
+	const WirAotPortableMemory* memory, const WirAotOperation* operation)
+{
+	WirAotSignature signature = findWirAotSignature(&layouts.signatures, memory.function.id.raw());
+	WirAotAbiClass kind = classifyWirAotResult(layouts.types, &signature);
+	if (memory.usesStack)
+		writeAotText(output, "wstn_stack_used = wstn_frame;\n");
+	if (kind == NOTHING)
+		writeAotText(output, "return;\n");
+	else if (operation.opcode == RET)
+	{
+		writeAotText(output, "return ");
+		uint type = signature.recorded ? signature.returnType : (uint)0;
+		writeWirAotAbiValue(output, layouts.types, type, operation.instruction.a());
+		writeAotText(output, ";\n");
+	}
+	else if (kind == AGGREGATE)
+	{
+		writeAotText(output, "{\n    ");
+		writeWirAotLayoutTypeName(output, signature.returnType);
+		writeAotText(output, " wstn_zero;\n    memset(&wstn_zero, 0, sizeof(wstn_zero));\n    return wstn_zero;\n}\n");
+	}
+	else
+		writeAotText(output, "return 0;\n");
+	return true;
+}
+
+// The helpers that read and write a floating value as the low bytes of a slot.
+internal void writeWirAotPortableSlotHeader(WirAotTextOutput* output)
+{
+	writeAotText(output, "static inline float wstn_value_f32(int64_t slot)\n{\n    float value;\n");
+	writeAotText(output, "    memcpy(&value, &slot, sizeof(value));\n    return value;\n}\n\n");
+	writeAotText(output, "static inline double wstn_value_f64(int64_t slot)\n{\n    double value;\n");
+	writeAotText(output, "    memcpy(&value, &slot, sizeof(value));\n    return value;\n}\n\n");
+	writeAotText(output, "static inline int64_t wstn_slot_f32(float value)\n{\n    int64_t slot = 0;\n");
+	writeAotText(output, "    memcpy(&slot, &value, sizeof(value));\n    return slot;\n}\n\n");
+	writeAotText(output, "static inline int64_t wstn_slot_f64(double value)\n{\n    int64_t slot = 0;\n");
+	writeAotText(output, "    memcpy(&slot, &value, sizeof(value));\n    return slot;\n}\n\n");
+}

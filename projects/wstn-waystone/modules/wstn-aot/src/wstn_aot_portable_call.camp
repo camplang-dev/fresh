@@ -1,13 +1,13 @@
 namespace Wstn;
 
-// Function values and indirect calls of the portable C view. Every program function has the signature
-// `int64_t wstn_f<image>_N(int64_t p0, ...)`, so a function value is the function's address as a `uintptr_t` and an
-// indirect call casts it back to the function type the callsite's argument count names. Calling a null or incompatible
-// value is undefined, which the specification allows (30.3). Native entry points are not program functions and have no
-// such signature, so only a function with a body can be named.
+// Direct calls, function values and indirect calls of the portable C view. A function value is the address of its C
+// function as a `uintptr_t`. An indirect call casts it to the function type that the registers of the callsite's
+// arguments and the callsite's result type name, as the interpreter does for a native target. An image without
+// signature records gives every parameter and result one slot. Calling a null or incompatible value is undefined, which
+// the specification allows (30.3).
 internal bool isWirAotPortableCallOpcode(WirOpcode opcode) => opcode == ADDR_FUNC || opcode == CALL_I || opcode == CALL_I_W;
 
-// A function without a body is callable and addressable only when another image provides it.
+// A function without a body is callable and addressable only when another image or a native library provides it.
 internal bool findWirAotPortableFunctionParameters(WirImageView image, const WirAotPortableLink* link, WirFunctionId function,
 	out byte count)
 {
@@ -18,7 +18,8 @@ internal bool findWirAotPortableFunctionParameters(WirImageView image, const Wir
 	for (uint index = 0; index < section.entryCount(); index++)
 	{
 		WirAotFunctionInfo candidate = readAotFunctionInfo(section, index);
-		if (candidate.id.raw() == function.raw() && (candidate.codeCount != 0 || isWirAotImportedFunction(link, candidate.id.raw())))
+		if (candidate.id.raw() == function.raw() && (candidate.codeCount != 0 || isWirAotImportedFunction(link, candidate.id.raw())
+			|| isWirAotNativeFunction(link, candidate.id.raw())))
 		{
 			count = candidate.parameterCount;
 			return true;
@@ -27,41 +28,126 @@ internal bool findWirAotPortableFunctionParameters(WirImageView image, const Wir
 	return false;
 }
 
-internal bool writeWirAotPortableCallOperation(WirAotTextOutput* output, WirImageView image, const WirAotPortableLink* link,
-	const WirAotOperation* operation, byte callerRegisterCount, ulong reachedOn, WirEntitySelector* conditions,
+// The targets on which [function] is defined: its own condition, and the condition of the native import that provides it.
+internal WirAotPredicateTargets evaluateWirAotFunctionTargets(WirEntitySelector* conditions, WirAotPortablePredicates* predicates,
+	const WirAotPortableLink* link, uint function)
+{
+	WirAotPredicateTargets value = evaluateWirAotCondition(conditions, predicates, WirConditionEntityKind.FUNCTION, 0, function);
+	if (isWirAotNativeFunction(link, function))
+	{
+		WirAotPredicateTargets imported = evaluateWirAotCondition(conditions, predicates, WirConditionEntityKind.IMPORT, 0,
+			link.natives[function].id);
+		value.trueOn &= imported.trueOn;
+		value.falseOn |= imported.falseOn;
+	}
+	return value;
+}
+
+// Reports whether every target in [reachedOn] knows [function] and defines it.
+internal bool checkWirAotCallee(WirEntitySelector* conditions, WirAotPortablePredicates* predicates, const WirAotPortableLink* link,
+	uint function, ulong reachedOn, const WirAotOperation* operation, WirDiagnosticList* diagnostics)
+{
+	WirAotPredicateTargets callee = evaluateWirAotFunctionTargets(conditions, predicates, link, function);
+	if ((reachedOn & ~(callee.trueOn | callee.falseOn)) != 0)
+	{
+		diagnostics.add({ ERROR, PREDICATE_UNKNOWN_FACT, operation.location });
+		return false;
+	}
+	if ((reachedOn & ~callee.trueOn) != 0)
+	{
+		diagnostics.add({ ERROR, UNRESOLVED_IMPORT, operation.location });
+		return false;
+	}
+	return true;
+}
+
+// The function a direct call names, or zero for any other operation.
+internal uint readWirAotDirectCallee(WirImageView image, const WirAotOperation* operation)
+{
+	if (operation.opcode == CALL_D)
+		return operation.instruction.b();
+	WirCallsiteView callsite;
+	if (operation.opcode != CALL_D_W || !findWirCallsite(image, (WirCallsiteId)operation.instruction.ax(), out callsite))
+		return 0;
+	return callsite.getTarget().raw();
+}
+
+internal bool findWirAotIndirectCallsite(WirImageView image, const WirAotOperation* operation, out WirCallsiteView callsite)
+{
+	callsite = default;
+	WirCallsiteId id = (WirCallsiteId)(operation.opcode == CALL_I_W ? operation.instruction.ax() : (uint)operation.instruction.c());
+	return !id.isNone() && findWirCallsite(image, id, out callsite);
+}
+
+// The type of the aggregate a call returns, for which the function declares an object, or zero.
+internal uint readWirAotAggregateResult(WirImageView image, const WirAotPortableLayouts* layouts, const WirAotOperation* operation)
+{
+	uint type = 0;
+	uint callee = readWirAotDirectCallee(image, operation);
+	if (callee != 0)
+		type = findWirAotSignature(&layouts.signatures, callee).returnType;
+	else if ((operation.opcode == CALL_I || operation.opcode == CALL_I_W) && layouts.signatures.section.entryCount() != 0)
+	{
+		WirCallsiteView callsite;
+		if (findWirAotIndirectCallsite(image, operation, out callsite))
+			type = callsite.getReturnType().raw();
+	}
+	return type != 0 && classifyWirAotAbi(layouts.types, type) == AGGREGATE ? type : 0;
+}
+
+// Declares the types a call or a function value names, ahead of the function.
+internal bool prepareWirAotPortableCall(WirAotTextOutput* output, WirImageView image, const WirAotPortableMemory* memory,
+	WirAotPortableLayouts* layouts, WirEntitySelector* conditions, WirAotPortablePredicates* predicates, ulong active,
+	const WirAotOperation* operation, WirDiagnosticList* diagnostics)
+{
+	uint callee = readWirAotDirectCallee(image, operation);
+	if (callee != 0)
+	{
+		// A callee that some reaching target lacks is reported where the call is written.
+		WirAotPredicateTargets targets = evaluateWirAotFunctionTargets(conditions, predicates, layouts.link, callee);
+		if ((active & ~targets.trueOn) != 0)
+			return true;
+		return requireWirAotSignatureTypes(output, layouts, conditions, predicates, active, callee, operation.location, diagnostics);
+	}
+	WirCallsiteView callsite;
+	if (operation.opcode == ADDR_FUNC || layouts.signatures.section.entryCount() == 0
+		|| !findWirAotIndirectCallsite(image, operation, out callsite))
+		return true;
+	if (!requireWirAotAbiType(output, layouts, conditions, predicates, active, callsite.getReturnType().raw(), operation.location, diagnostics))
+		return false;
+	uint first = callsite.getFirstArgumentRegister();
+	for (uint argument = first; argument < first + callsite.getArgumentCount() && argument < memory.function.registerCount; argument++)
+		if (!requireWirAotAbiType(output, layouts, conditions, predicates, active,
+			readWirAotRegisterType(&memory.types, memory.function, (byte)argument), operation.location, diagnostics))
+			return false;
+	return true;
+}
+
+internal bool writeWirAotPortableCallOperation(WirAotTextOutput* output, WirImageView image, const WirAotPortableMemory* memory,
+	const WirAotPortableLayouts* layouts, const WirAotOperation* operation, ulong reachedOn, WirEntitySelector* conditions,
 	WirAotPortablePredicates* predicates, WirDiagnosticList* diagnostics)
 {
 	WirInstruction instruction = operation.instruction;
 	if (operation.opcode == ADDR_FUNC)
 	{
-		WirFunctionId function = (WirFunctionId)(uint)instruction.bx();
+		uint function = (uint)instruction.bx();
 		byte parameterCount;
-		if (!findWirAotPortableFunctionParameters(image, link, function, out parameterCount))
+		if (!findWirAotPortableFunctionParameters(image, layouts.link, (WirFunctionId)function, out parameterCount))
 		{
 			diagnostics.add({ ERROR, UNRESOLVED_IMPORT, operation.location });
 			return false;
 		}
-		WirAotPredicateTargets callee = evaluateWirAotCondition(conditions, predicates, WirConditionEntityKind.FUNCTION, 0, function.raw());
-		if ((reachedOn & ~(callee.trueOn | callee.falseOn)) != 0)
-		{
-			diagnostics.add({ ERROR, PREDICATE_UNKNOWN_FACT, operation.location });
+		if (!checkWirAotCallee(conditions, predicates, layouts.link, function, reachedOn, operation, diagnostics))
 			return false;
-		}
-		if ((reachedOn & ~callee.trueOn) != 0)
-		{
-			diagnostics.add({ ERROR, UNRESOLVED_IMPORT, operation.location });
-			return false;
-		}
 		writeWirAotMemoryRegister(output, instruction.a());
 		writeAotText(output, " = (int64_t)(uintptr_t)&");
-		writeWirAotFunctionName(output, link, function.raw());
+		writeWirAotFunctionName(output, layouts.link, function);
 		writeAotText(output, ";\n");
 		return true;
 	}
 	bool wide = operation.opcode == CALL_I_W;
-	WirCallsiteId id = (WirCallsiteId)(wide ? instruction.ax() : (uint)instruction.c());
 	WirCallsiteView callsite;
-	if (id.isNone() || !findWirCallsite(image, id, out callsite))
+	if (!findWirAotIndirectCallsite(image, operation, out callsite))
 	{
 		diagnostics.add({ ERROR, UNRESOLVED_IMPORT, operation.location });
 		return false;
@@ -70,17 +156,27 @@ internal bool writeWirAotPortableCallOperation(WirAotTextOutput* output, WirImag
 	byte resultRegister = wide ? callsite.getResultRegister() : instruction.a();
 	byte first = callsite.getFirstArgumentRegister();
 	byte count = callsite.getArgumentCount();
-	if ((uint)first + count > callerRegisterCount)
+	if ((uint)first + count > memory.function.registerCount)
 	{
 		diagnostics.add({ ERROR, REGISTER_INDEX_OUT_OF_RANGE, operation.location });
 		return false;
 	}
-	writeWirAotMemoryRegister(output, resultRegister);
-	writeAotText(output, " = ((int64_t (*)(");
+	bool typed = layouts.signatures.section.entryCount() != 0;
+	uint returnType = typed ? callsite.getReturnType().raw() : 0;
+	WirAotAbiClass kind = classifyWirAotAbi(layouts.types, returnType);
+	writeWirAotAbiStoreStart(output, kind, resultRegister, operation.location.pc);
+	writeAotText(output, "((");
+	writeWirAotAbiType(output, layouts.types, returnType);
+	writeAotText(output, " (*)(");
 	if (count == 0)
 		writeAotText(output, "void");
 	for (byte argument = 0; argument < count; argument++)
-		writeAotText(output, argument == 0 ? "int64_t" : ", int64_t");
+	{
+		if (argument != 0)
+			writeAotText(output, ", ");
+		writeWirAotAbiType(output, layouts.types,
+			typed ? readWirAotRegisterType(&memory.types, memory.function, (byte)(first + argument)) : 0);
+	}
 	writeAotText(output, "))(uintptr_t)");
 	writeWirAotMemoryRegister(output, pointerRegister);
 	writeAotText(output, ")(");
@@ -88,24 +184,31 @@ internal bool writeWirAotPortableCallOperation(WirAotTextOutput* output, WirImag
 	{
 		if (argument != 0)
 			writeAotText(output, ", ");
-		writeWirAotMemoryRegister(output, (byte)(first + argument));
+		byte reg = (byte)(first + argument);
+		uint type = typed ? readWirAotRegisterType(&memory.types, memory.function, reg) : (uint)0;
+		writeWirAotAbiValue(output, layouts.types, type, reg);
 	}
-	writeAotText(output, ");\n");
+	writeAotText(output, ")");
+	writeWirAotAbiStoreEnd(output, kind, resultRegister, operation.location.pc);
 	return true;
 }
 
-// A direct call names the callee's definition, which another image may provide.
-internal void writeWirAotPortableDirectCall(WirAotTextOutput* output, const WirAotPortableLink* link, const WirAotCallOperands* call)
+// A direct call names the callee's definition, which another image or a native library may provide.
+internal void writeWirAotPortableDirectCall(WirAotTextOutput* output, const WirAotPortableLayouts* layouts,
+	const WirAotCallOperands* call, uint pc)
 {
-	writeWirAotMemoryRegister(output, call.resultRegister);
-	writeAotText(output, " = ");
-	writeWirAotFunctionName(output, link, call.function.raw());
+	WirAotSignature signature = findWirAotSignature(&layouts.signatures, call.function.raw());
+	WirAotAbiClass kind = classifyWirAotResult(layouts.types, &signature);
+	writeWirAotAbiStoreStart(output, kind, call.resultRegister, pc);
+	writeWirAotFunctionName(output, layouts.link, call.function.raw());
 	writeAotText(output, "(");
 	for (byte argument = 0; argument < call.argumentCount; argument++)
 	{
 		if (argument != 0)
 			writeAotText(output, ", ");
-		writeWirAotMemoryRegister(output, (byte)(call.firstArgumentRegister + argument));
+		writeWirAotAbiValue(output, layouts.types, readWirAotParameterType(&layouts.signatures, &signature, argument),
+			(byte)(call.firstArgumentRegister + argument));
 	}
-	writeAotText(output, ");\n");
+	writeAotText(output, ")");
+	writeWirAotAbiStoreEnd(output, kind, call.resultRegister, pc);
 }

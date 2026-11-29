@@ -1,0 +1,183 @@
+namespace Wstn;
+
+// Native imports of the portable C view. Each image that imports from a native library has one translation unit that
+// includes no standard library header, so the prototype the image's types give a symbol is the only declaration of it
+// there. The unit defines the program function of each import as a call of that symbol, which an image then calls and
+// addresses like any other function. The atomic intrinsics, which no library provides, are defined with the compiler's
+// own operations.
+internal void writeWirAotPortableNatives(WirAotTextOutput* output, const byte[] bytes, WirImageView image, const WirAotPortableLink* link,
+	WirAotPortablePredicates* predicates, WirDiagnosticList* diagnostics, within allocator)
+{
+	WirSectionView functions;
+	WirSectionView imports;
+	if (!image.findSection(FUNCTIONS, out functions) || !image.findSection(IMPORTS, out imports))
+	{
+		diagnostics.add({ ERROR, SECTION_OUT_OF_RANGE });
+		return;
+	}
+	WirAotPortableScratch scratch = default;
+	finally releaseWirAotPortableScratch(&scratch);
+	WirAotStringTable strings = default;
+	finally releaseWirAotStringTable(&strings);
+	if (!openWirAotPortableScratch(image, &scratch) || !readWirAotStringTable(bytes, &strings))
+	{
+		output.status = RESOURCE_LIMIT;
+		diagnostics.add({ ERROR, EMITTER_CAPACITY_EXCEEDED });
+		return;
+	}
+	WirSectionView types;
+	WirSectionView fields;
+	WirSectionView expressions;
+	WirSectionView literals;
+	WirSectionView signatures;
+	image.findSection(TYPES, out types);
+	image.findSection(FIELDS, out fields);
+	image.findSection(CONST_EXPR, out expressions);
+	image.findSection(CONST_LITERALS, out literals);
+	image.findSection(FUNCTION_SIGNATURES, out signatures);
+	WirAotPortableLayouts layouts = { types, fields, expressions, literals, scratch.states, scratch.work, scratch.constantStates,
+		scratch.constantWork };
+	layouts.link = link;
+	layouts.signatures = { signatures, scratch.signatureRecords };
+	indexWirAotSignatures(&layouts.signatures);
+	// Darwin gives some symbols a dollar sign, which clang reports as an extension. GCC reports a declaration that spells a
+	// library function's pointer types differently from its own record of that function.
+	writeAotText(output, "#if defined(__clang__)\n#pragma clang diagnostic ignored \"-Wdollar-in-identifier-extension\"\n");
+	writeAotText(output, "#elif defined(__GNUC__)\n#pragma GCC diagnostic ignored \"-Wbuiltin-declaration-mismatch\"\n#endif\n\n");
+	writeAotText(output, "#include <stddef.h>\n#include <stdint.h>\n\n");
+	writeWirAotPortableScalarPrelude(output);
+	writeAotText(output, "#if defined(_MSC_VER)\n#include <intrin.h>\n#define WSTN_STDCALL __stdcall\n");
+	writeAotText(output, "#elif defined(__i386__)\n#define WSTN_STDCALL __attribute__((__stdcall__))\n");
+	writeAotText(output, "#else\n#define WSTN_STDCALL\n#endif\n\n");
+	WirEntitySelector conditions = createWirEntitySelector(image, default, true);
+	ulong all = predicates.allTargets();
+	for (uint index = 0; index < functions.entryCount() && pollWirAotText(output); index++)
+	{
+		WirAotFunctionInfo function = readAotFunctionInfo(functions, index);
+		if (!isWirAotNativeFunction(link, function.id.raw()))
+			continue;
+		ulong active = evaluateWirAotFunctionTargets(&conditions, predicates, link, function.id.raw()).trueOn;
+		if (active == 0)
+			continue;
+		nuint record = (nuint)(link.natives[function.id.raw()].record - 1) * WIR_IMPORT_RECORD_SIZE;
+		WirDiagnosticLocation location = { RECORD, IMPORTS, function.id, 0, imports.offset() + (ulong)record };
+		if (!writeWirAotPortableNative(output, &layouts, &strings, imports.payload(), record, function, &conditions,
+			predicates, active, all, location, diagnostics))
+			return;
+	}
+}
+
+bool writeWirAotPortableNative(WirAotTextOutput* output, WirAotPortableLayouts* layouts, const WirAotStringTable* strings,
+	const byte[] imports, nuint record, WirAotFunctionInfo function, WirEntitySelector* conditions,
+	WirAotPortablePredicates* predicates, ulong active, ulong all, WirDiagnosticLocation location, WirDiagnosticList* diagnostics)
+{
+	WirAotSignature signature = findWirAotSignature(&layouts.signatures, function.id.raw());
+	uint flags = readAotU32(imports, record + 8);
+	uint entry = readAotU32(imports, record + 28);
+	if (!signature.recorded || signature.parameterCount != function.parameterCount || (flags & WIR_IMPORT_FLAG_VARIADIC) != 0
+		|| !isWirAotNativeSymbol(strings, entry))
+	{
+		diagnostics.add({ ERROR, UNSUPPORTED_NATIVE_SIGNATURE, location });
+		return false;
+	}
+	bool standard = (WirCallingConvention)imports[record + 6] == STDCALL;
+	if ((flags & WIR_IMPORT_FLAG_CALLSPEC) != 0)
+	{
+		uint specification = readAotU32(imports, record + 24);
+		standard = wirAotStringIsText(strings, specification, { "_stdcall", 8 });
+		if (!standard && !wirAotStringIsText(strings, specification, { "_cdecl", 6 }))
+		{
+			diagnostics.add({ ERROR, UNSUPPORTED_CALLING_CONVENTION, location });
+			return false;
+		}
+	}
+	if (!requireWirAotSignatureTypes(output, layouts, conditions, predicates, active, function.id.raw(), location, diagnostics))
+		return false;
+	bool exchange = wirAotStringIsText(strings, entry, { "__intrinsic_atomic_exchange", 27 });
+	bool compare = wirAotStringIsText(strings, entry, { "__intrinsic_atomic_compare_exchange", 35 });
+	WirAotAbiClass kind = classifyWirAotAbi(layouts.types, signature.returnType);
+	if ((exchange && function.parameterCount != 2) || (compare && function.parameterCount != 3)
+		|| ((exchange || compare) && kind != INTEGER && kind != ADDRESS))
+	{
+		diagnostics.add({ ERROR, UNSUPPORTED_NATIVE_SIGNATURE, location });
+		return false;
+	}
+	bool guarded = openWirAotPortableGuard(output, predicates, active, all);
+	if (!exchange && !compare)
+	{
+		writeAotText(output, "extern ");
+		writeWirAotAbiType(output, layouts.types, signature.returnType);
+		writeAotText(output, standard ? " WSTN_STDCALL " : " ");
+		writeWirAotNativeSymbol(output, strings, entry);
+		writeWirAotParameterList(output, layouts, &signature, function.parameterCount, false);
+		writeAotText(output, ";\n");
+	}
+	writeWirAotPortableSignature(output, layouts, function);
+	writeAotText(output, "\n{\n");
+	if (exchange || compare)
+		writeWirAotAtomicIntrinsic(output, layouts.types, signature.returnType, compare);
+	else
+	{
+		writeAotText(output, kind == NOTHING ? "    " : "    return ");
+		writeWirAotNativeSymbol(output, strings, entry);
+		writeAotText(output, "(");
+		for (byte parameter = 0; parameter < function.parameterCount; parameter++)
+		{
+			writeAotText(output, parameter == 0 ? "p" : ", p");
+			writeAotUInt(output, parameter);
+		}
+		writeAotText(output, ");\n");
+	}
+	writeAotText(output, "}\n");
+	closeWirAotPortableGuard(output, guarded);
+	writeAotText(output, "\n");
+	return output.status == OK;
+}
+
+// Both intrinsics return the value that the destination held. Their operands are natural integers or pointers, which
+// have the width of a pointer on every eligible target.
+void writeWirAotAtomicIntrinsic(WirAotTextOutput* output, WirSectionView types, uint type, bool compare)
+{
+	writeAotText(output, "#if defined(_MSC_VER)\n    return (");
+	writeWirAotAbiType(output, types, type);
+	writeAotText(output, compare ? ")(intptr_t)_InterlockedCompareExchangePointer((void *volatile *)p0, (void *)(intptr_t)p2, (void *)(intptr_t)p1);\n"
+		: ")(intptr_t)_InterlockedExchangePointer((void *volatile *)p0, (void *)(intptr_t)p1);\n");
+	writeAotText(output, "#else\n");
+	if (compare)
+	{
+		writeAotText(output, "    ");
+		writeWirAotAbiType(output, types, type);
+		writeAotText(output, " wstn_expected = p1;\n    __atomic_compare_exchange_n((");
+		writeWirAotAbiType(output, types, type);
+		writeAotText(output, " *)p0, &wstn_expected, p2, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);\n    return wstn_expected;\n");
+	}
+	else
+	{
+		writeAotText(output, "    return __atomic_exchange_n((");
+		writeWirAotAbiType(output, types, type);
+		writeAotText(output, " *)p0, p1, __ATOMIC_SEQ_CST);\n");
+	}
+	writeAotText(output, "#endif\n");
+}
+
+// A symbol the C source can name: an identifier, with the dollar sign that some platform symbols carry.
+bool isWirAotNativeSymbol(const WirAotStringTable* strings, uint id)
+{
+	if (id == 0 || id > strings.count)
+		return false;
+	uint length = readAotU32(strings.payload, strings.offsets[id]);
+	for (uint index = 0; index < length; index++)
+	{
+		char value = (char)strings.payload[strings.offsets[id] + 4 + index];
+		bool letter = (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || value == '_' || value == '$';
+		if (!letter && (index == 0 || value < '0' || value > '9'))
+			return false;
+	}
+	return length != 0;
+}
+
+void writeWirAotNativeSymbol(WirAotTextOutput* output, const WirAotStringTable* strings, uint id)
+{
+	uint length = readAotU32(strings.payload, strings.offsets[id]);
+	writeAotText(output, { .elements = (char*)&strings.payload[strings.offsets[id] + 4], .length = length });
+}
