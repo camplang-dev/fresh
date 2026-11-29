@@ -61,81 +61,175 @@ struct WirAotFunctionInfo
 	uint codeCount;
 	byte registerCount;
 	byte parameterCount;
-	WirTypeId returnType;
-	fixed bool[256] labels;
 }
 
-struct WirAotLoweredFunction
+struct WirAotOperation
 {
-	WirFunctionId id;
-	uint codeFirst;
-	uint codeCount;
-	byte registerCount;
-	byte parameterCount;
-	uint stackSize;
-	fixed bool[256] labels;
-	fixed bool[256] skip;
+	WirInstruction instruction;
+	WirOpcode opcode;
+	WirDiagnosticLocation location;
+	uint branchTarget;
+	bool active;
+}
+
+/// A lowering outcome for an artifact staged through a target chunk writer.
+public struct WirAotStreamResult
+{
+	TargetAotStatus status;
+	WirDiagnosticList diagnostics;
+}
+
+struct WirAotTextOptions
+{
+	uint entryFunctionId;
+	const WirFactAssignment[] selectedFacts;
+	bool applyConditions;
+	bool assembly;
+	bool emitMain;
+}
+
+struct WirAotTextOutput
+{
+	List<char>* buffer;
+	const TargetAotChunkWriter* writer;
+	TargetAotStatus status;
+	fixed byte[4096] chunk;
+	uint chunkLength;
 }
 
 public WirAotResult compileWirToNativeC(const byte[] bytes, WirTarget target, WirAotOptions options, within allocator)
 {
-	WirAotResult result = default;
-	WirReadResult read = readWirImage(bytes);
-	if (!read.succeeded())
-	{
-		result.diagnostics.add(wirAotError(read.code, 0));
-		return result;
-	}
-	WirVerifyResult verified = verifyWirImage(bytes);
-	if (!verified.succeeded())
-	{
-		result.diagnostics = verified.diagnostics;
-		return result;
-	}
-	fixed WirBindResult[1] boundStorage = default;
-	bindWirImageInto(bytes, target, { true, default, options.selectedFacts, options.applyConditions }, &boundStorage[0]);
-	if (!boundStorage[0].succeeded())
-	{
-		result.diagnostics = boundStorage[0].diagnostics;
-		boundStorage[0].release();
-		return result;
-	}
-	result.text = emitWirNativeC(read.image, &boundStorage[0].module, options, &result.diagnostics);
-	boundStorage[0].release();
-	return result;
+	return compileWirAotText(bytes, target, { options.entryFunctionId, options.selectedFacts, options.applyConditions, false, true });
 }
 
 public WirAotResult compileWirToX64Assembly(const byte[] bytes, WirTarget target, WirAotX64Options options, within allocator)
 {
-	WirAotResult result = default;
+	return compileWirAotText(bytes, target,
+		{ options.entryFunctionId, options.selectedFacts, options.applyConditions, true, options.emitMain });
+}
+
+WirAotResult compileWirAotText(const byte[] bytes, WirTarget target, WirAotTextOptions options, within allocator)
+{
+	List<char>* buffer = new List<char>() finally delete;
+	if (buffer == null)
+	{
+		WirAotResult failure = default;
+		failure.diagnostics.add(wirAotError(EMITTER_CAPACITY_EXCEEDED, 0));
+		return failure;
+	}
+	WirAotTextOutput output = { .buffer = buffer };
+	WirAotStreamResult streamed = lowerWirAotText(bytes, target, options, &output);
+	if (streamed.status != OK)
+	{
+		if (!streamed.diagnostics.hasErrors())
+			streamed.diagnostics.add(wirAotError(EMITTER_CAPACITY_EXCEEDED, 0));
+		return { default, streamed.diagnostics };
+	}
+	return { buffer.takeBuffer(), streamed.diagnostics };
+}
+
+/// Streams generated C into an existing artifact transaction. A failure requires the caller to abort that transaction.
+public WirAotStreamResult streamWirToNativeC(const byte[] bytes, WirTarget target, WirAotOptions options,
+	const TargetAotChunkWriter* writer, within allocator)
+{
+	return streamWirAotText(bytes, target, { options.entryFunctionId, options.selectedFacts, options.applyConditions, false, true }, writer);
+}
+
+/// Streams NASM output into an existing artifact transaction. A failure requires the caller to abort that transaction.
+public WirAotStreamResult streamWirToX64Assembly(const byte[] bytes, WirTarget target, WirAotX64Options options,
+	const TargetAotChunkWriter* writer, within allocator)
+{
+	return streamWirAotText(bytes, target,
+		{ options.entryFunctionId, options.selectedFacts, options.applyConditions, true, options.emitMain }, writer);
+}
+
+WirAotStreamResult streamWirAotText(const byte[] bytes, WirTarget target, WirAotTextOptions options,
+	const TargetAotChunkWriter* writer, within allocator)
+{
+	if (writer == null || writer.write == default)
+		return { INVALID_REQUEST };
+	WirAotTextOutput output = { .writer = writer };
+	if (!pollWirAotText(&output))
+		return { output.status };
+	return lowerWirAotText(bytes, target, options, &output);
+}
+
+WirAotStreamResult lowerWirAotText(const byte[] bytes, WirTarget target, WirAotTextOptions options,
+	WirAotTextOutput* output, within allocator)
+{
+	WirAotStreamResult result = default;
 	WirReadResult read = readWirImage(bytes);
 	if (!read.succeeded())
 	{
+		result.status = INVALID_REQUEST;
 		result.diagnostics.add(wirAotError(read.code, 0));
 		return result;
 	}
 	WirVerifyResult verified = verifyWirImage(bytes);
 	if (!verified.succeeded())
+		return { INVALID_REQUEST, verified.diagnostics };
+	if (options.assembly && !isAotX64Target(target))
 	{
-		result.diagnostics = verified.diagnostics;
-		return result;
-	}
-	if (!isAotX64Target(target))
-	{
+		result.status = UNSUPPORTED;
 		result.diagnostics.add(wirAotError(TARGET_BINDING_FAILURE, target.pointerSize));
 		return result;
 	}
 	fixed WirBindResult[1] boundStorage = default;
 	bindWirImageInto(bytes, target, { true, default, options.selectedFacts, options.applyConditions }, &boundStorage[0]);
-	if (!boundStorage[0].succeeded())
+	if (boundStorage[0].succeeded() && pollWirAotText(output))
 	{
-		result.diagnostics = boundStorage[0].diagnostics;
-		boundStorage[0].release();
-		return result;
+		if (options.assembly)
+			emitWirX64Assembly(output, read.image, &boundStorage[0].module, options, &result.diagnostics);
+		else
+			emitWirNativeC(output, read.image, &boundStorage[0].module, options, &result.diagnostics);
 	}
-	result.text = emitWirX64Assembly(read.image, &boundStorage[0].module, options, &result.diagnostics);
+	else if (!boundStorage[0].succeeded())
+		result.diagnostics = boundStorage[0].diagnostics;
 	boundStorage[0].release();
+	if (output.status != OK)
+		return { output.status, result.diagnostics };
+	if (result.diagnostics.hasErrors())
+		return { UNSUPPORTED, result.diagnostics };
+	if (output.writer != null)
+	{
+		flushWirAotText(output);
+		pollWirAotText(output);
+	}
+	result.status = output.status;
 	return result;
+}
+
+bool pollWirAotText(WirAotTextOutput* output)
+{
+	if (output.status == OK && output.writer != null && output.writer.poll != default)
+		output.status = output.writer.poll(output.writer.context);
+	return output.status == OK;
+}
+
+void flushWirAotText(WirAotTextOutput* output)
+{
+	if (output.chunkLength != 0 && pollWirAotText(output))
+	{
+		output.status = output.writer.write(output.writer.context, output.chunk.elements, output.chunkLength);
+		output.chunkLength = 0;
+	}
+}
+
+void appendWirAotChar(WirAotTextOutput* output, char value)
+{
+	if (output.status != OK)
+		return;
+	if (output.writer == null)
+	{
+		nuint before = output.buffer.getLength();
+		output.buffer.add(value);
+		if (before == output.buffer.getLength())
+			output.status = RESOURCE_LIMIT;
+		return;
+	}
+	output.chunk[output.chunkLength++] = (byte)value;
+	if (output.chunkLength == output.chunk.length)
+		flushWirAotText(output);
 }
 
 bool isAotX64Target(WirTarget target)
@@ -147,9 +241,9 @@ bool isAotX64Target(WirTarget target)
 		&& wirTargetRuntimeSupportsPointerModel(target);
 }
 
-char[] emitWirNativeC(WirImageView image, WirBoundModule* module, WirAotOptions options, WirDiagnosticList* diagnostics, within allocator)
+void emitWirNativeC(WirAotTextOutput* output, WirImageView image, WirBoundModule* module,
+	WirAotTextOptions options, WirDiagnosticList* diagnostics, within allocator)
 {
-	auto output = new List<char>() finally delete;
 	WirSectionView functionSection;
 	WirSectionView codeSection;
 	bool hasSections = image.findSection(FUNCTIONS, out functionSection) && image.findSection(CODE, out codeSection);
@@ -171,12 +265,11 @@ char[] emitWirNativeC(WirImageView image, WirBoundModule* module, WirAotOptions 
 		writeAotText(output, "();\n}\n\n");
 		writeAotFunctions(output, image, functionSection, codeSection, module, diagnostics);
 	}
-	return output.takeBuffer();
 }
 
-char[] emitWirX64Assembly(WirImageView image, WirBoundModule* module, WirAotX64Options options, WirDiagnosticList* diagnostics, within allocator)
+void emitWirX64Assembly(WirAotTextOutput* output, WirImageView image, WirBoundModule* module,
+	WirAotTextOptions options, WirDiagnosticList* diagnostics, within allocator)
 {
-	auto output = new List<char>() finally delete;
 	WirSectionView functionSection;
 	WirSectionView codeSection;
 	bool hasSections = image.findSection(FUNCTIONS, out functionSection) && image.findSection(CODE, out codeSection);
@@ -190,79 +283,57 @@ char[] emitWirX64Assembly(WirImageView image, WirBoundModule* module, WirAotX64O
 		if (entry == 0)
 			entry = 1;
 
-		WirAotFunctionInfo[] functions = discoverAotFunctions(functionSection, codeSection) finally delete;
-		lowerAotFunctions(image, codeSection, functions, diagnostics);
 		writeX64Header(output, module, options, entry, diagnostics);
-		for (nuint i = 0; i < functions.length; i++)
-			writeX64Function(output, image, module, codeSection, functions[i], diagnostics);
-	}
-	return output.takeBuffer();
-}
-
-WirAotFunctionInfo[] discoverAotFunctions(WirSectionView functionSection, WirSectionView codeSection, within allocator)
-{
-	uint count = 0;
-	const byte[] functionBytes = functionSection.payload();
-	for (uint functionIndex = 0; functionIndex < functionSection.entryCount(); functionIndex++)
-	{
-		nuint offset = functionIndex * WIR_FUNCTION_RECORD_SIZE;
-		if (readAotU32(functionBytes, offset + 16) != 0)
-			count++;
-	}
-	WirAotFunctionInfo[] functions = new WirAotFunctionInfo[count];
-	uint written = 0;
-	for (uint i = 0; i < functionSection.entryCount(); i++)
-	{
-		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
-		uint codeCount = readAotU32(functionBytes, offset + 16);
-		if (codeCount == 0)
-			continue;
-		functions[written].id = (WirFunctionId)readAotU32(functionBytes, offset);
-		functions[written].returnType = (WirTypeId)readAotU32(functionBytes, offset + 8);
-		functions[written].codeFirst = readAotU32(functionBytes, offset + 12);
-		functions[written].codeCount = codeCount;
-		functions[written].registerCount = functionBytes[offset + 20];
-		functions[written].parameterCount = functionBytes[offset + 21];
-		written++;
-	}
-	return functions;
-}
-
-void lowerAotFunctions(WirImageView image, WirSectionView codeSection, WirAotFunctionInfo[] functions, WirDiagnosticList* diagnostics)
-{
-	WirCodeView code = image.codeView(codeSection);
-	for (nuint i = 0; i < functions.length; i++)
-	{
-		if (functions[i].codeCount > functions[i].labels.length)
+		for (uint index = 0; index < functionSection.entryCount() && pollWirAotText(output); index++)
 		{
-			diagnostics.add(wirAotError(EMITTER_CAPACITY_EXCEEDED, functions[i].id.raw()));
-			continue;
-		}
-		if (functions[i].codeCount != 0)
-			functions[i].labels[0] = true;
-		for (uint pc = 0; pc < functions[i].codeCount; pc++)
-		{
-			WirInstruction instruction = code.instructionAt(functions[i].codeFirst + pc);
-			WirOpcode opcode = (WirOpcode)instruction.opcode();
-			if (opcode == JMP)
-				markAotBranchTarget(&functions[i], pc, instruction.sax(), diagnostics);
-			else if (opcode == BR_ZERO || opcode == BR_NONZERO || opcode == BR_BOUND)
-			{
-				markAotBranchTarget(&functions[i], pc, instruction.sbx(), diagnostics);
-				if (pc + 1 < functions[i].codeCount)
-					functions[i].labels[pc + 1] = true;
-			}
-			else if (opcode == SWITCH)
-			{
-				markAotSwitchTargets(image, &functions[i], (WirSwitchId)(uint)instruction.bx(), pc, diagnostics);
-				if (pc + 1 < functions[i].codeCount)
-					functions[i].labels[pc + 1] = true;
-			}
+			WirAotFunctionInfo function = readAotFunctionInfo(functionSection, index);
+			if (function.codeCount != 0)
+				writeX64Function(output, image, module, codeSection, function, diagnostics);
 		}
 	}
 }
 
-void markAotSwitchTargets(WirImageView image, WirAotFunctionInfo* function, WirSwitchId id, uint pc, WirDiagnosticList* diagnostics)
+WirAotFunctionInfo readAotFunctionInfo(WirSectionView functions, uint index)
+{
+	const byte[] bytes = functions.payload();
+	nuint offset = (nuint)index * WIR_FUNCTION_RECORD_SIZE;
+	return {
+		(WirFunctionId)readAotU32(bytes, offset),
+		readAotU32(bytes, offset + 12),
+		readAotU32(bytes, offset + 16),
+		bytes[offset + 20],
+		bytes[offset + 21],
+	};
+}
+
+void markAotFunctionLabels(
+	WirAotTextOutput* output, WirImageView image, WirCodeView code, WirAotFunctionInfo function, byte[] labels, WirDiagnosticList* diagnostics)
+{
+	setAotLabel(labels, 0);
+	for (uint pc = 0; pc < function.codeCount; pc++)
+	{
+		if (pc % 1024 == 0 && !pollWirAotText(output))
+			return;
+		WirInstruction instruction = code.instructionAt(function.codeFirst + pc);
+		WirOpcode opcode = (WirOpcode)instruction.opcode();
+		if (opcode == JMP)
+			markAotBranchTarget(function, labels, pc, instruction.sax(), diagnostics);
+		else if (opcode == BR_ZERO || opcode == BR_NONZERO || opcode == BR_BOUND)
+		{
+			markAotBranchTarget(function, labels, pc, instruction.sbx(), diagnostics);
+			if (pc + 1 < function.codeCount)
+				setAotLabel(labels, pc + 1);
+		}
+		else if (opcode == SWITCH)
+		{
+			markAotSwitchTargets(image, function, labels, (WirSwitchId)(uint)instruction.bx(), pc, diagnostics);
+			if (pc + 1 < function.codeCount)
+				setAotLabel(labels, pc + 1);
+		}
+	}
+}
+
+void markAotSwitchTargets(WirImageView image, WirAotFunctionInfo function, byte[] labels, WirSwitchId id, uint pc, WirDiagnosticList* diagnostics)
 {
 	WirSectionView section;
 	if (!image.findSection(SWITCHES, out section))
@@ -272,11 +343,11 @@ void markAotSwitchTargets(WirImageView image, WirAotFunctionInfo* function, WirS
 	{
 		nuint offset = switchIndex * WIR_SWITCH_RECORD_SIZE;
 		if (readAotU32(bytes, offset) == id.raw())
-			markAotBranchTarget(function, pc, readAotI32(bytes, offset + 8), diagnostics);
+			markAotBranchTarget(function, labels, pc, readAotI32(bytes, offset + 8), diagnostics);
 	}
 }
 
-void markAotBranchTarget(WirAotFunctionInfo* function, uint pc, int displacement, WirDiagnosticList* diagnostics)
+void markAotBranchTarget(WirAotFunctionInfo function, byte[] labels, uint pc, int displacement, WirDiagnosticList* diagnostics)
 {
 	int target = (int)pc + 1 + displacement;
 	if (target < 0 || target >= (int)function.codeCount)
@@ -284,7 +355,12 @@ void markAotBranchTarget(WirAotFunctionInfo* function, uint pc, int displacement
 		diagnostics.add(wirAotError(INVALID_BRANCH_TARGET, pc));
 		return;
 	}
-	function.labels[(uint)target] = true;
+	setAotLabel(labels, (uint)target);
+}
+
+void setAotLabel(byte[] labels, uint pc)
+{
+	labels[pc / 8] = (byte)(labels[pc / 8] | (1 << (pc % 8)));
 }
 
 uint aotStackSize(byte registerCount)
@@ -297,7 +373,7 @@ uint aotStackSize(byte registerCount)
 	return size;
 }
 
-void writeX64Header(List<char>* output, WirBoundModule* module, WirAotX64Options options, uint entry, WirDiagnosticList* diagnostics)
+void writeX64Header(WirAotTextOutput* output, WirBoundModule* module, WirAotTextOptions options, uint entry, WirDiagnosticList* diagnostics)
 {
 	writeAotText(output, "default rel\nsection .text\n");
 	for (uint importIndex = 0; importIndex < module.importCount; importIndex++)
@@ -312,9 +388,9 @@ void writeX64Header(List<char>* output, WirBoundModule* module, WirAotX64Options
 	}
 	if (options.emitMain)
 	{
-		writeAotText(output, "global main\nmain:\n    call wstn_fn_");
+		writeAotText(output, "global main\nmain:\n    sub rsp, 8\n    call wstn_fn_");
 		writeAotUInt(output, entry);
-		writeAotText(output, "\n    ret\n");
+		writeAotText(output, "\n    add rsp, 8\n    ret\n");
 	}
 }
 
@@ -333,16 +409,34 @@ bool validateAotBridgeDescriptor(WirAotBridgeDescriptor descriptor, WirDiagnosti
 	return true;
 }
 
-void writeX64Function(List<char>* output, WirImageView image, WirBoundModule* module, WirSectionView codeSection, WirAotFunctionInfo function, WirDiagnosticList* diagnostics)
+void writeX64Function(WirAotTextOutput* output, WirImageView image, WirBoundModule* module, WirSectionView codeSection, WirAotFunctionInfo function, WirDiagnosticList* diagnostics, within allocator)
 {
-	WirAotLoweredFunction lowered = lowerAotFunction(function);
-	optimizeAotLoweredFunction(image.codeView(codeSection), module, &lowered);
+	if (function.parameterCount > 6)
+	{
+		diagnostics.add({ ERROR, UNSUPPORTED_NATIVE_SIGNATURE, { FUNCTION, FUNCTIONS, function.id, 0, 0 } });
+		return;
+	}
+	// Labels need one bit per instruction in this function, released before the next function.
+	// Workaround BB-B1: check allocation before clearing the label map.
+	byte[] labels = new byte[(function.codeCount - 1) / 8 + 1] { ? } finally delete;
+	if (labels.elements == null)
+	{
+		output.status = RESOURCE_LIMIT;
+		diagnostics.add({ ERROR, EMITTER_CAPACITY_EXCEEDED, { FUNCTION, FUNCTIONS, function.id, 0, 0 } });
+		return;
+	}
+	for (nuint index = 0; index < labels.length; index++)
+		labels[index] = 0;
+	WirCodeView code = image.codeView(codeSection);
+	markAotFunctionLabels(output, image, code, function, labels, diagnostics);
+	if (output.status != OK)
+		return;
 	writeAotText(output, "\nglobal wstn_fn_");
 	writeAotUInt(output, function.id.raw());
 	writeAotText(output, "\nwstn_fn_");
 	writeAotUInt(output, function.id.raw());
 	writeAotText(output, ":\n    push rbp\n    mov rbp, rsp\n    sub rsp, ");
-	writeAotUInt(output, lowered.stackSize);
+	writeAotUInt(output, aotStackSize(function.registerCount));
 	writeAotText(output, "\n");
 	for (byte parameter = 0; parameter < function.parameterCount; parameter++)
 	{
@@ -352,45 +446,40 @@ void writeX64Function(List<char>* output, WirImageView image, WirBoundModule* mo
 		writeX64ArgReg(output, parameter);
 		writeAotText(output, "\n");
 	}
-	WirCodeView code = image.codeView(codeSection);
-	for (uint pc = 0; pc < function.codeCount; pc++)
+	WirBlockScan scan = default;
+	for (uint pc = 0; pc < function.codeCount && output.status == OK; pc++)
 	{
-		if (lowered.labels[pc])
+		if ((labels[pc / 8] & (byte)(1 << (pc % 8))) != 0)
 			writeX64Label(output, function.id, pc);
-		if (!lowered.skip[pc])
-			writeX64Instruction(output, image, module, function, code.instructionAt(function.codeFirst + pc), pc, diagnostics);
+		WirAotOperation operation = readAotOperation(codeSection, code, module, function, pc, &scan);
+		WirInstruction instruction = operation.instruction;
+		if (operation.active && (operation.opcode != MOV || instruction.a() != instruction.b()))
+			writeX64Instruction(output, image, module, function, &operation, diagnostics);
 	}
 	writeX64Label(output, function.id, function.codeCount);
 	writeAotText(output, "    leave\n    ret\n");
 }
 
-WirAotLoweredFunction lowerAotFunction(WirAotFunctionInfo function)
+WirAotOperation readAotOperation(
+	WirSectionView codeSection,
+	WirCodeView code,
+	WirBoundModule* module,
+	WirAotFunctionInfo function,
+	uint pc,
+	WirBlockScan* scan)
 {
-	WirAotLoweredFunction lowered = default;
-	lowered.id = function.id;
-	lowered.codeFirst = function.codeFirst;
-	lowered.codeCount = function.codeCount;
-	lowered.registerCount = function.registerCount;
-	lowered.parameterCount = function.parameterCount;
-	lowered.stackSize = aotStackSize(function.registerCount);
-	for (uint i = 0; i < function.labels.length; i++)
-		lowered.labels[i] = function.labels[i];
-	return lowered;
-}
-
-void optimizeAotLoweredFunction(WirCodeView code, WirBoundModule* module, WirAotLoweredFunction* function)
-{
-	WirBlockScan scan = default;
-	for (uint pc = 0; pc < function.codeCount; pc++)
-	{
-		WirInstruction instruction = code.instructionAt(function.codeFirst + pc);
-		if ((WirOpcode)instruction.opcode() == MOV && instruction.a() == instruction.b())
-			function.skip[pc] = true;
-		// The binder selected the blocks and bound branches of a portable image: an inactive block is dropped, and a
-		// bound branch whose edge is inactive falls through.
-		if (aotInstructionInactive(code, module, function.id, function.codeFirst, function.codeCount, pc, &scan, instruction))
-			function.skip[pc] = true;
-	}
+	uint instructionIndex = function.codeFirst + pc;
+	WirInstruction instruction = code.instructionAt(instructionIndex);
+	WirOpcode opcode = (WirOpcode)instruction.opcode();
+	ulong byteOffset = codeSection.offset() + (ulong)instructionIndex * WIR_INSTRUCTION_SIZE;
+	uint branchTarget = 0;
+	if (opcode == JMP)
+		branchTarget = (uint)((int)pc + 1 + instruction.sax());
+	else if (opcode == BR_ZERO || opcode == BR_NONZERO || opcode == BR_BOUND)
+		branchTarget = (uint)((int)pc + 1 + instruction.sbx());
+	bool active = !aotInstructionInactive(code, module, function.id, function.codeFirst,
+		function.codeCount, pc, scan, instruction);
+	return { instruction, opcode, { INSTRUCTION, CODE, function.id, pc, byteOffset }, branchTarget, active };
 }
 
 // Reports whether the instruction at [pc] is in a block the selected facts make inactive, or is a bound branch whose
@@ -413,9 +502,12 @@ bool aotInstructionInactive(
 		&& !boundEntityActive(module, WirConditionEntityKind.EDGE, function.raw(), pc + 1);
 }
 
-void writeX64Instruction(List<char>* output, WirImageView image, WirBoundModule* module, WirAotFunctionInfo function, WirInstruction instruction, uint pc, WirDiagnosticList* diagnostics)
+void writeX64Instruction(
+	WirAotTextOutput* output, WirImageView image, WirBoundModule* module,
+	WirAotFunctionInfo function, const WirAotOperation* operation, WirDiagnosticList* diagnostics)
 {
-	WirOpcode opcode = (WirOpcode)instruction.opcode();
+	WirOpcode opcode = operation.opcode;
+	WirInstruction instruction = operation.instruction;
 	if (opcode == LDI16)
 	{
 		writeAotText(output, "    mov ");
@@ -435,15 +527,15 @@ void writeX64Instruction(List<char>* output, WirImageView image, WirBoundModule*
 	else if (opcode == NEG_S || opcode == NEG_W || opcode == NOT || opcode == TOBOOL)
 		writeX64Unary(output, opcode, instruction.a(), instruction.b());
 	else if (opcode == JMP)
-		writeX64Jump(output, function.id, (uint)((int)pc + 1 + instruction.sax()));
+		writeX64Jump(output, function.id, operation.branchTarget);
 	else if (opcode == BR_ZERO || opcode == BR_NONZERO)
-		writeX64Branch(output, opcode, function.id, instruction.a(), (uint)((int)pc + 1 + instruction.sbx()));
+		writeX64Branch(output, opcode, function.id, instruction.a(), operation.branchTarget);
 	else if (opcode == BR_BOUND)
-		writeX64Jump(output, function.id, (uint)((int)pc + 1 + instruction.sbx()));
+		writeX64Jump(output, function.id, operation.branchTarget);
 	else if (opcode == SWITCH)
-		writeX64Switch(output, image, function.id, instruction.a(), (WirSwitchId)(uint)instruction.bx(), pc);
+		writeX64Switch(output, image, function.id, instruction.a(), (WirSwitchId)(uint)instruction.bx(), operation.location.pc);
 	else if (opcode == CALL_D || opcode == CALL_D_W)
-		writeX64Call(output, image, module, instruction, diagnostics);
+		writeX64Call(output, image, module, operation, function.registerCount, diagnostics);
 	else if (opcode == RET)
 	{
 		writeAotText(output, "    mov rax, ");
@@ -464,12 +556,11 @@ void writeX64Instruction(List<char>* output, WirImageView image, WirBoundModule*
 	}
 	else
 	{
-		diagnostics.add(wirAotError(RUNTIME_UNSUPPORTED_INSTRUCTION, instruction.raw()));
-		writeAotText(output, "    ; unsupported instruction\n");
+		diagnostics.add({ ERROR, RUNTIME_UNSUPPORTED_INSTRUCTION, operation.location });
 	}
 }
 
-void writeX64Switch(List<char>* output, WirImageView image, WirFunctionId function, byte condition, WirSwitchId switchId, uint pc)
+void writeX64Switch(WirAotTextOutput* output, WirImageView image, WirFunctionId function, byte condition, WirSwitchId switchId, uint pc)
 {
 	WirSectionView section;
 	if (!image.findSection(SWITCHES, out section))
@@ -492,7 +583,7 @@ void writeX64Switch(List<char>* output, WirImageView image, WirFunctionId functi
 	}
 }
 
-void writeX64MoveSlot(List<char>* output, byte destination, byte source)
+void writeX64MoveSlot(WirAotTextOutput* output, byte destination, byte source)
 {
 	writeAotText(output, "    mov rax, ");
 	writeX64Slot(output, source);
@@ -501,7 +592,7 @@ void writeX64MoveSlot(List<char>* output, byte destination, byte source)
 	writeAotText(output, ", rax\n");
 }
 
-void writeX64Binary(List<char>* output, WirOpcode opcode, byte destination, byte left, byte right, WirDiagnosticList* diagnostics)
+void writeX64Binary(WirAotTextOutput* output, WirOpcode opcode, byte destination, byte left, byte right, WirDiagnosticList* diagnostics)
 {
 	if (opcode == DIV_S || opcode == DIV_U || opcode == REM_S || opcode == REM_U)
 	{
@@ -567,7 +658,7 @@ const char[] x64BinaryMnemonic(WirOpcode opcode, WirDiagnosticList* diagnostics)
 	return "add";
 }
 
-void writeX64Compare(List<char>* output, WirOpcode opcode, byte destination, byte left, byte right, WirDiagnosticList* diagnostics)
+void writeX64Compare(WirAotTextOutput* output, WirOpcode opcode, byte destination, byte left, byte right, WirDiagnosticList* diagnostics)
 {
 	writeAotText(output, "    mov rax, ");
 	writeX64Slot(output, left);
@@ -598,7 +689,7 @@ const char[] x64SetMnemonic(WirOpcode opcode, WirDiagnosticList* diagnostics)
 	return "sete";
 }
 
-void writeX64Unary(List<char>* output, WirOpcode opcode, byte destination, byte source)
+void writeX64Unary(WirAotTextOutput* output, WirOpcode opcode, byte destination, byte source)
 {
 	writeAotText(output, "    mov rax, ");
 	writeX64Slot(output, source);
@@ -614,7 +705,7 @@ void writeX64Unary(List<char>* output, WirOpcode opcode, byte destination, byte 
 	writeAotText(output, ", rax\n");
 }
 
-void writeX64Jump(List<char>* output, WirFunctionId function, uint target)
+void writeX64Jump(WirAotTextOutput* output, WirFunctionId function, uint target)
 {
 	writeAotText(output, "    jmp .L");
 	writeAotUInt(output, function.raw());
@@ -623,7 +714,7 @@ void writeX64Jump(List<char>* output, WirFunctionId function, uint target)
 	writeAotText(output, "\n");
 }
 
-void writeX64Branch(List<char>* output, WirOpcode opcode, WirFunctionId function, byte condition, uint target)
+void writeX64Branch(WirAotTextOutput* output, WirOpcode opcode, WirFunctionId function, byte condition, uint target)
 {
 	writeAotText(output, "    cmp ");
 	writeX64Slot(output, condition);
@@ -639,59 +730,85 @@ void writeX64Branch(List<char>* output, WirOpcode opcode, WirFunctionId function
 	writeAotText(output, "\n");
 }
 
-// Reads the operands of a direct call: the compact form names its callee and callsite, and the wide
-// form keeps both, and its result register, in the callsite descriptor.
-bool decodeAotDirectCall(WirImageView image, WirInstruction instruction, out byte resultRegister, out WirFunctionId target, out WirCallsiteId callsite)
+struct WirAotCallOperands
 {
-	resultRegister = instruction.a();
-	target = (WirFunctionId)(uint)instruction.b();
-	callsite = (WirCallsiteId)(uint)instruction.c();
-	if (instruction.opcode() != (byte)WirOpcode.CALL_D_W)
-		return true;
-	callsite = (WirCallsiteId)instruction.ax();
-	WirCallsiteView wide;
-	if (!findWirCallsite(image, callsite, out wide))
+	WirFunctionId function;
+	byte resultRegister;
+	byte firstArgumentRegister;
+	byte argumentCount;
+}
+
+// Both native emitters use the argument window from the WIR callsite. A compact
+// internal call without a callsite passes its arguments from register zero.
+bool lowerAotDirectCall(
+	WirImageView image, WirBoundModule* module, const WirAotOperation* operation,
+	byte callerRegisterCount, out WirAotCallOperands operands, out WirBoundImport import,
+	out bool imported, WirDiagnosticList* diagnostics)
+{
+	WirInstruction instruction = operation.instruction;
+	operands = { (WirFunctionId)(uint)instruction.b(), instruction.a(), 0, 0 };
+	import = default;
+	imported = false;
+	bool wide = operation.opcode == CALL_D_W;
+	WirCallsiteId id = (WirCallsiteId)(wide ? instruction.ax() : (uint)instruction.c());
+	WirCallsiteView callsite = default;
+	if (!id.isNone() && !findWirCallsite(image, id, out callsite))
+	{
+		diagnostics.add({ ERROR, UNRESOLVED_IMPORT, operation.location });
 		return false;
-	resultRegister = wide.getResultRegister();
-	target = wide.getTarget();
+	}
+	if (wide)
+	{
+		operands.function = callsite.getTarget();
+		operands.resultRegister = callsite.getResultRegister();
+	}
+	imported = findBoundImportRef(module, operands.function, out import);
+	byte parameterCount = 0;
+	if (imported)
+		parameterCount = import.parameterCount;
+	else if (!findAotFunctionParameterCount(image, operands.function, out parameterCount))
+	{
+		diagnostics.add({ ERROR, UNRESOLVED_IMPORT, operation.location });
+		return false;
+	}
+	operands.argumentCount = parameterCount;
+	if (!id.isNone())
+	{
+		operands.firstArgumentRegister = callsite.getFirstArgumentRegister();
+		operands.argumentCount = callsite.getArgumentCount();
+	}
+	if ((uint)operands.firstArgumentRegister + operands.argumentCount > callerRegisterCount)
+	{
+		diagnostics.add({ ERROR, REGISTER_INDEX_OUT_OF_RANGE, operation.location });
+		return false;
+	}
+	if (operands.argumentCount != parameterCount)
+	{
+		diagnostics.add({ ERROR, UNSUPPORTED_NATIVE_SIGNATURE, operation.location });
+		return false;
+	}
 	return true;
 }
 
-void writeX64Call(List<char>* output, WirImageView image, WirBoundModule* module, WirInstruction instruction, WirDiagnosticList* diagnostics)
+void writeX64Call(WirAotTextOutput* output, WirImageView image, WirBoundModule* module, const WirAotOperation* operation,
+	byte callerRegisterCount, WirDiagnosticList* diagnostics)
 {
-	byte callResult = 0;
-	WirFunctionId target = (WirFunctionId)0;
-	WirCallsiteId callsiteId = (WirCallsiteId)0;
-	if (!decodeAotDirectCall(image, instruction, out callResult, out target, out callsiteId))
-	{
-		diagnostics.add(wirAotError(UNRESOLVED_IMPORT, instruction.ax()));
-		return;
-	}
+	WirAotCallOperands operands;
 	WirBoundImport import;
-	bool imported = findBoundImportRef(module, target, out import);
-	byte firstArgumentRegister = 0;
-	byte parameterCount = 0;
-	if (imported)
+	bool imported;
+	if (!lowerAotDirectCall(image, module, operation, callerRegisterCount, out operands, out import, out imported, diagnostics))
+		return;
+	if (operands.argumentCount > 6)
 	{
-		if (!findAotCallsite(image, callsiteId, out firstArgumentRegister, out parameterCount))
-		{
-			diagnostics.add(wirAotError(UNRESOLVED_IMPORT, target.raw()));
-			return;
-		}
-	}
-	else
-		parameterCount = findAotFunctionParameterCount(image, target);
-	if (parameterCount > 6)
-	{
-		diagnostics.add(wirAotError(UNSUPPORTED_NATIVE_SIGNATURE, target.raw()));
+		diagnostics.add({ ERROR, UNSUPPORTED_NATIVE_SIGNATURE, operation.location });
 		return;
 	}
-	for (byte argument = 0; argument < parameterCount; argument++)
+	for (byte argument = 0; argument < operands.argumentCount; argument++)
 	{
 		writeAotText(output, "    mov ");
 		writeX64ArgReg(output, argument);
 		writeAotText(output, ", ");
-		writeX64Slot(output, (byte)(firstArgumentRegister + argument));
+		writeX64Slot(output, (byte)(operands.firstArgumentRegister + argument));
 		writeAotText(output, "\n");
 	}
 	writeAotText(output, "    call ");
@@ -704,14 +821,14 @@ void writeX64Call(List<char>* output, WirImageView image, WirBoundModule* module
 	else
 	{
 		writeAotText(output, "wstn_fn_");
-		writeAotUInt(output, target.raw());
+		writeAotUInt(output, operands.function.raw());
 	}
 	writeAotText(output, "\n    mov ");
-	writeX64Slot(output, callResult);
+	writeX64Slot(output, operands.resultRegister);
 	writeAotText(output, ", rax\n");
 }
 
-void writeX64Label(List<char>* output, WirFunctionId function, uint pc)
+void writeX64Label(WirAotTextOutput* output, WirFunctionId function, uint pc)
 {
 	writeAotText(output, ".L");
 	writeAotUInt(output, function.raw());
@@ -720,14 +837,14 @@ void writeX64Label(List<char>* output, WirFunctionId function, uint pc)
 	writeAotText(output, ":\n");
 }
 
-void writeX64Slot(List<char>* output, byte reg)
+void writeX64Slot(WirAotTextOutput* output, byte reg)
 {
 	writeAotText(output, "qword [rbp - ");
 	writeAotUInt(output, ((uint)reg + 1) * 8);
 	writeAotText(output, "]");
 }
 
-void writeX64ArgReg(List<char>* output, byte index)
+void writeX64ArgReg(WirAotTextOutput* output, byte index)
 {
 	if (index == 0)
 		writeAotText(output, "rdi");
@@ -743,7 +860,7 @@ void writeX64ArgReg(List<char>* output, byte index)
 		writeAotText(output, "r9");
 }
 
-void writeAotImports(List<char>* output, WirImageView image, WirBoundModule* module, WirDiagnosticList* diagnostics)
+void writeAotImports(WirAotTextOutput* output, WirImageView image, WirBoundModule* module, WirDiagnosticList* diagnostics)
 {
 	for (uint importIndex = 0; importIndex < module.importCount; importIndex++)
 	{
@@ -768,21 +885,17 @@ void writeAotImports(List<char>* output, WirImageView image, WirBoundModule* mod
 		writeAotText(output, "\n");
 }
 
-void writeAotFunctionPrototypes(List<char>* output, WirSectionView functionSection)
+void writeAotFunctionPrototypes(WirAotTextOutput* output, WirSectionView functionSection)
 {
-	const byte[] functionBytes = functionSection.payload();
-	for (uint index = 0; index < functionSection.entryCount(); index++)
+	for (uint index = 0; index < functionSection.entryCount() && pollWirAotText(output); index++)
 	{
-		nuint offset = index * WIR_FUNCTION_RECORD_SIZE;
-		uint codeCount = readAotU32(functionBytes, offset + 16);
-		if (codeCount == 0)
+		WirAotFunctionInfo function = readAotFunctionInfo(functionSection, index);
+		if (function.codeCount == 0)
 			continue;
-		WirFunctionId function = (WirFunctionId)readAotU32(functionBytes, offset);
-		byte parameterCount = functionBytes[offset + 21];
 		writeAotText(output, "static int64_t wstn_fn_");
-		writeAotUInt(output, function.raw());
+		writeAotUInt(output, function.id.raw());
 		writeAotText(output, "(");
-		for (byte signatureParameter = 0; signatureParameter < parameterCount; signatureParameter++)
+		for (byte signatureParameter = 0; signatureParameter < function.parameterCount; signatureParameter++)
 		{
 			if (signatureParameter != 0)
 				writeAotText(output, ", ");
@@ -793,24 +906,18 @@ void writeAotFunctionPrototypes(List<char>* output, WirSectionView functionSecti
 	}
 }
 
-void writeAotFunctions(List<char>* output, WirImageView image, WirSectionView functionSection, WirSectionView codeSection, WirBoundModule* module, WirDiagnosticList* diagnostics)
+void writeAotFunctions(WirAotTextOutput* output, WirImageView image, WirSectionView functionSection, WirSectionView codeSection, WirBoundModule* module, WirDiagnosticList* diagnostics)
 {
-	const byte[] functionBytes = functionSection.payload();
 	WirCodeView code = image.codeView(codeSection);
-	for (uint index = 0; index < functionSection.entryCount(); index++)
+	for (uint index = 0; index < functionSection.entryCount() && pollWirAotText(output); index++)
 	{
-		nuint offset = index * WIR_FUNCTION_RECORD_SIZE;
-		uint codeFirst = readAotU32(functionBytes, offset + 12);
-		uint codeCount = readAotU32(functionBytes, offset + 16);
-		if (codeCount == 0)
+		WirAotFunctionInfo function = readAotFunctionInfo(functionSection, index);
+		if (function.codeCount == 0)
 			continue;
-		WirFunctionId function = (WirFunctionId)readAotU32(functionBytes, offset);
-		byte registerCount = functionBytes[offset + 20];
-		byte parameterCount = functionBytes[offset + 21];
 		writeAotText(output, "static int64_t wstn_fn_");
-		writeAotUInt(output, function.raw());
+		writeAotUInt(output, function.id.raw());
 		writeAotText(output, "(");
-		for (byte parameter = 0; parameter < parameterCount; parameter++)
+		for (byte parameter = 0; parameter < function.parameterCount; parameter++)
 		{
 			if (parameter != 0)
 				writeAotText(output, ", ");
@@ -818,9 +925,9 @@ void writeAotFunctions(List<char>* output, WirImageView image, WirSectionView fu
 			writeAotUInt(output, parameter);
 		}
 		writeAotText(output, ")\n{\n    int64_t r[");
-		writeAotUInt(output, registerCount == 0 ? 1 : registerCount);
+		writeAotUInt(output, function.registerCount == 0 ? 1 : function.registerCount);
 		writeAotText(output, "] = {0};\n");
-		for (byte initParameter = 0; initParameter < parameterCount; initParameter++)
+		for (byte initParameter = 0; initParameter < function.parameterCount; initParameter++)
 		{
 			writeAotText(output, "    r[");
 			writeAotUInt(output, initParameter);
@@ -829,24 +936,27 @@ void writeAotFunctions(List<char>* output, WirImageView image, WirSectionView fu
 			writeAotText(output, ";\n");
 		}
 		WirBlockScan scan = default;
-		for (uint pc = 0; pc < codeCount; pc++)
+		for (uint pc = 0; pc < function.codeCount && output.status == OK; pc++)
 		{
-			WirInstruction instruction = code.instructionAt(codeFirst + pc);
+			WirAotOperation operation = readAotOperation(codeSection, code, module, function, pc, &scan);
 			writeAotText(output, "L");
 			writeAotUInt(output, pc);
 			writeAotText(output, ": ");
-			if (aotInstructionInactive(code, module, function, codeFirst, codeCount, pc, &scan, instruction))
+			if (!operation.active)
 				writeAotText(output, ";\n");
 			else
-				writeAotInstruction(output, image, module, instruction, pc, diagnostics);
+				writeAotInstruction(output, image, module, &operation, function.registerCount, diagnostics);
 		}
 		writeAotText(output, "    return 0;\n}\n\n");
 	}
 }
 
-void writeAotInstruction(List<char>* output, WirImageView image, WirBoundModule* module, WirInstruction instruction, uint pc, WirDiagnosticList* diagnostics)
+void writeAotInstruction(
+	WirAotTextOutput* output, WirImageView image, WirBoundModule* module,
+	const WirAotOperation* operation, byte callerRegisterCount, WirDiagnosticList* diagnostics)
 {
-	WirOpcode opcode = (WirOpcode)instruction.opcode();
+	WirOpcode opcode = operation.opcode;
+	WirInstruction instruction = operation.instruction;
 	if (opcode == LDI16)
 	{
 		writeAotRegAssign(output, instruction.a());
@@ -868,13 +978,13 @@ void writeAotInstruction(List<char>* output, WirImageView image, WirBoundModule*
 	else if (opcode >= CMP_EQ && opcode <= CMP_LE_U)
 		writeAotBinary(output, opcode, instruction.a(), instruction.b(), instruction.c(), diagnostics);
 	else if (opcode == JMP)
-		writeAotGoto(output, (uint)((int)pc + 1 + instruction.sax()));
+		writeAotGoto(output, operation.branchTarget);
 	else if (opcode == BR_ZERO)
 	{
 		writeAotText(output, "if (");
 		writeAotReg(output, instruction.a());
 		writeAotText(output, " == 0) goto L");
-		writeAotUInt(output, (uint)((int)pc + 1 + instruction.sbx()));
+		writeAotUInt(output, operation.branchTarget);
 		writeAotText(output, ";\n");
 	}
 	else if (opcode == BR_NONZERO)
@@ -882,13 +992,13 @@ void writeAotInstruction(List<char>* output, WirImageView image, WirBoundModule*
 		writeAotText(output, "if (");
 		writeAotReg(output, instruction.a());
 		writeAotText(output, " != 0) goto L");
-		writeAotUInt(output, (uint)((int)pc + 1 + instruction.sbx()));
+		writeAotUInt(output, operation.branchTarget);
 		writeAotText(output, ";\n");
 	}
 	else if (opcode == BR_BOUND)
-		writeAotGoto(output, (uint)((int)pc + 1 + instruction.sbx()));
+		writeAotGoto(output, operation.branchTarget);
 	else if (opcode == CALL_D || opcode == CALL_D_W)
-		writeAotDirectCall(output, image, module, instruction, diagnostics);
+		writeAotDirectCall(output, image, module, operation, callerRegisterCount, diagnostics);
 	else if (opcode == RET)
 	{
 		writeAotText(output, "return ");
@@ -899,12 +1009,11 @@ void writeAotInstruction(List<char>* output, WirImageView image, WirBoundModule*
 		writeAotText(output, "return 0;\n");
 	else
 	{
-		diagnostics.add(wirAotError(RUNTIME_UNSUPPORTED_INSTRUCTION, instruction.raw()));
-		writeAotText(output, "/* unsupported instruction */ return 0;\n");
+		diagnostics.add({ ERROR, RUNTIME_UNSUPPORTED_INSTRUCTION, operation.location });
 	}
 }
 
-void writeAotBinary(List<char>* output, WirOpcode opcode, byte a, byte b, byte c, WirDiagnosticList* diagnostics)
+void writeAotBinary(WirAotTextOutput* output, WirOpcode opcode, byte a, byte b, byte c, WirDiagnosticList* diagnostics)
 {
 	writeAotRegAssign(output, a);
 	if (opcode == CMP_EQ || opcode == CMP_NE || opcode == CMP_LT_S || opcode == CMP_LE_S || opcode == CMP_LT_U || opcode == CMP_LE_U)
@@ -951,7 +1060,7 @@ const char[] aotBinaryOperator(WirOpcode opcode, WirDiagnosticList* diagnostics)
 	return " + ";
 }
 
-void writeAotUnary(List<char>* output, WirOpcode opcode, byte a, byte b)
+void writeAotUnary(WirAotTextOutput* output, WirOpcode opcode, byte a, byte b)
 {
 	writeAotRegAssign(output, a);
 	if (opcode == NEG_S || opcode == NEG_W)
@@ -966,20 +1075,15 @@ void writeAotUnary(List<char>* output, WirOpcode opcode, byte a, byte b)
 	writeAotText(output, ";\n");
 }
 
-void writeAotDirectCall(List<char>* output, WirImageView image, WirBoundModule* module, WirInstruction instruction, WirDiagnosticList* diagnostics)
+void writeAotDirectCall(WirAotTextOutput* output, WirImageView image, WirBoundModule* module,
+	const WirAotOperation* operation, byte callerRegisterCount, WirDiagnosticList* diagnostics)
 {
-	byte callResult = 0;
-	WirFunctionId target = (WirFunctionId)0;
-	WirCallsiteId callsiteId = (WirCallsiteId)0;
-	if (!decodeAotDirectCall(image, instruction, out callResult, out target, out callsiteId))
-	{
-		diagnostics.add(wirAotError(UNRESOLVED_IMPORT, instruction.ax()));
-		return;
-	}
+	WirAotCallOperands operands;
 	WirBoundImport import;
-	bool imported = findBoundImportRef(module, target, out import);
-	byte parameterCount = imported ? findAotCallsiteArgumentCount(image, callsiteId) : findAotFunctionParameterCount(image, target);
-	writeAotRegAssign(output, callResult);
+	bool imported;
+	if (!lowerAotDirectCall(image, module, operation, callerRegisterCount, out operands, out import, out imported, diagnostics))
+		return;
+	writeAotRegAssign(output, operands.resultRegister);
 	if (imported)
 	{
 		if ((import.flags & WIR_IMPORT_FLAG_VARIADIC) != 0)
@@ -989,52 +1093,34 @@ void writeAotDirectCall(List<char>* output, WirImageView image, WirBoundModule* 
 	else
 	{
 		writeAotText(output, "wstn_fn_");
-		writeAotUInt(output, target.raw());
+		writeAotUInt(output, operands.function.raw());
 	}
 	writeAotText(output, "(");
-	for (byte argument = 0; argument < parameterCount; argument++)
+	for (byte argument = 0; argument < operands.argumentCount; argument++)
 	{
 		if (argument != 0)
 			writeAotText(output, ", ");
-		writeAotReg(output, argument);
+		writeAotReg(output, (byte)(operands.firstArgumentRegister + argument));
 	}
 	writeAotText(output, ");\n");
 }
 
-byte findAotFunctionParameterCount(WirImageView image, WirFunctionId function)
+bool findAotFunctionParameterCount(WirImageView image, WirFunctionId function, out byte count)
 {
+	count = 0;
 	WirSectionView section;
 	if (!image.findSection(FUNCTIONS, out section))
-		return 0;
-	const byte[] bytes = section.payload();
-	for (uint i = 0; i < section.entryCount(); i++)
-	{
-		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
-		if (readAotU32(bytes, offset) == function.raw())
-			return bytes[offset + 21];
-	}
-	return 0;
-}
-
-byte findAotCallsiteArgumentCount(WirImageView image, WirCallsiteId callsite)
-{
-	byte firstArgumentRegister = 0;
-	byte argumentCount = 0;
-	if (findAotCallsite(image, callsite, out firstArgumentRegister, out argumentCount))
-		return argumentCount;
-	return 0;
-}
-
-bool findAotCallsite(WirImageView image, WirCallsiteId callsite, out byte firstArgumentRegister, out byte argumentCount)
-{
-	firstArgumentRegister = 0;
-	argumentCount = 0;
-	WirCallsiteView view;
-	if (!findWirCallsite(image, callsite, out view))
 		return false;
-	firstArgumentRegister = view.getFirstArgumentRegister();
-	argumentCount = view.getArgumentCount();
-	return true;
+	for (uint index = 0; index < section.entryCount(); index++)
+	{
+		WirAotFunctionInfo candidate = readAotFunctionInfo(section, index);
+		if (candidate.id.raw() == function.raw() && candidate.codeCount != 0)
+		{
+			count = candidate.parameterCount;
+			return true;
+		}
+	}
+	return false;
 }
 
 uint findWirAotMainFunction(WirImageView image)
@@ -1080,52 +1166,52 @@ bool aotStringEquals(WirImageView image, WirStringId id, const char[] expected)
 	return false;
 }
 
-void writeAotRegAssign(List<char>* output, byte reg)
+void writeAotRegAssign(WirAotTextOutput* output, byte reg)
 {
 	writeAotText(output, "r[");
 	writeAotUInt(output, reg);
 	writeAotText(output, "] = ");
 }
 
-void writeAotReg(List<char>* output, byte reg)
+void writeAotReg(WirAotTextOutput* output, byte reg)
 {
 	writeAotText(output, "r[");
 	writeAotUInt(output, reg);
 	writeAotText(output, "]");
 }
 
-void writeAotGoto(List<char>* output, uint target)
+void writeAotGoto(WirAotTextOutput* output, uint target)
 {
 	writeAotText(output, "goto L");
 	writeAotUInt(output, target);
 	writeAotText(output, ";\n");
 }
 
-void writeAotSanitizedName(List<char>* output, const char[] text)
+void writeAotSanitizedName(WirAotTextOutput* output, const char[] text)
 {
 	for (nuint i = 0; i < text.length; i++)
 	{
 		char ch = text[i];
 		if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')
-			output.add(ch);
+			appendWirAotChar(output, ch);
 		else
-			output.add('_');
+			appendWirAotChar(output, '_');
 	}
 }
 
-void writeAotText(List<char>* output, const char[] text)
+void writeAotText(WirAotTextOutput* output, const char[] text)
 {
 	for (nuint i = 0; i < text.length; i++)
-		output.add(text[i]);
+		appendWirAotChar(output, text[i]);
 }
 
-void writeAotUInt(List<char>* output, uint value)
+void writeAotUInt(WirAotTextOutput* output, uint value)
 {
 	char[] text = value.toString();
 	writeAotText(output, text);
 }
 
-void writeAotInt(List<char>* output, int value)
+void writeAotInt(WirAotTextOutput* output, int value)
 {
 	char[] text = value.toString();
 	writeAotText(output, text);

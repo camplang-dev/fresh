@@ -1,0 +1,161 @@
+requires (TEST_MODULE);
+
+namespace Wstn;
+
+struct AotTextChunkCapture
+{
+	List<byte>* bytes;
+	uint writes;
+	uint largestChunk;
+	uint cancelAtWrite;
+}
+
+// Observe allocations of the label map's exact size while assembly streams.
+escaped sealed class AotLabelAllocationProbe: Allocator
+{
+	nuint labelBytes;
+	uint labelAllocations;
+	void* liveLabels;
+	bool overlappingLabels;
+	bool failLabels;
+
+	AotLabelAllocationProbe(nuint labelBytes, bool failLabels)
+	{
+		this.labelBytes = labelBytes;
+		this.failLabels = failLabels;
+	}
+
+	bool completed(uint functionCount) =>
+		this.labelAllocations == functionCount && this.liveLabels == null && !this.overlappingLabels;
+
+	escaped void* alloc(nuint size): Allocator
+	{
+		if (size != this.labelBytes)
+			return malloc(size);
+		this.labelAllocations++;
+		if (this.failLabels)
+			return null;
+		if (this.liveLabels != null)
+			this.overlappingLabels = true;
+		this.liveLabels = malloc(size);
+		return (escaped void*)this.liveLabels;
+	}
+
+	escaped void* realloc(void* pointer, nuint size): Allocator => Std::realloc(pointer, size);
+
+	void free(void* pointer): Allocator
+	{
+		if (pointer == this.liveLabels)
+			this.liveLabels = null;
+		Std::free(pointer);
+	}
+}
+
+@test void aotStreamsTheSameBytesWithBoundedChunks(within Allocator* allocator, thrown Assertion*)
+{
+	byte[] large = makeAotStreamFixture(1, 1024, false) finally delete;
+	byte[] many = makeAotStreamFixture(128, 4, false) finally delete;
+	assertAotStreamMatchesBufferedOutput(large, false, allocator);
+	assertAotStreamMatchesBufferedOutput(large, true, allocator);
+	assertAotStreamMatchesBufferedOutput(many, false, allocator);
+	assertAotStreamMatchesBufferedOutput(many, true, allocator);
+}
+
+@test void aotStopsStreamingOnCancellationAndReportsLateUnsupportedOperations(within Allocator* allocator, thrown Assertion*)
+{
+	byte[] image = makeAotStreamFixture(1, 1024, true) finally delete;
+	AotTextChunkCapture capture = { .cancelAtWrite = 2 };
+	TargetAotChunkWriter writer = { &capture, (TargetAotWriteChunk)(fn*)captureAotTextChunk };
+	WirAotStreamResult cancelled = streamWirToNativeC(image, makeWirFlat64Target(), default, &writer);
+	assert(cancelled.status == CANCELLED && capture.writes == 2);
+	capture = default;
+	WirAotStreamResult rejected = streamWirToNativeC(image, makeWirFlat64Target(), default, &writer);
+	assert(rejected.status == UNSUPPORTED && capture.writes > 1);
+	assert(rejected.diagnostics.firstErrorCode() == RUNTIME_UNSUPPORTED_INSTRUCTION);
+	WirDiagnosticLocation location = rejected.diagnostics.items[0].location;
+	assert(location.function.raw() == 1 && location.pc == 1024);
+}
+
+@test void aotReleasesEachAssemblyLabelMapAndReportsAllocationFailure(within Allocator* allocator, thrown Assertion*)
+{
+	byte[] large = makeAotStreamFixture(1, 1024, false) finally delete;
+	byte[] many = makeAotStreamFixture(128, 48, false) finally delete;
+	AotTextChunkCapture capture = default;
+	TargetAotChunkWriter writer = { &capture, (TargetAotWriteChunk)(fn*)captureAotTextChunk };
+	WirAotX64Options options = { 0, NASM_INTEL, true };
+	// Workaround BB-B2: select the allocator interface before passing it to within.
+	AotLabelAllocationProbe* largeProbe = new AotLabelAllocationProbe(129, false) finally delete;
+	Allocator* largeAllocator = largeProbe;
+	WirAotStreamResult largeStream = within (largeAllocator) streamWirToX64Assembly(large, makeWirFlat64Target(), options, &writer);
+	assert(largeStream.status == OK && largeProbe.completed(1));
+	AotLabelAllocationProbe* manyProbe = new AotLabelAllocationProbe(7, false) finally delete;
+	Allocator* manyAllocator = manyProbe;
+	WirAotStreamResult manyStream = within (manyAllocator) streamWirToX64Assembly(many, makeWirFlat64Target(), options, &writer);
+	assert(manyStream.status == OK && manyProbe.completed(128));
+	AotLabelAllocationProbe* failureProbe = new AotLabelAllocationProbe(129, true) finally delete;
+	Allocator* failureAllocator = failureProbe;
+	capture = default;
+	WirAotStreamResult failure = within (failureAllocator) streamWirToX64Assembly(large, makeWirFlat64Target(), options, &writer);
+	assert(failure.status == RESOURCE_LIMIT && failureProbe.completed(1));
+	assert(capture.writes == 0 && failure.diagnostics.firstErrorCode() == EMITTER_CAPACITY_EXCEEDED);
+}
+
+void assertAotStreamMatchesBufferedOutput(const byte[] image, bool assembly, within allocator, thrown Assertion*)
+{
+	List<byte>* bytes = new List<byte>() finally delete;
+	AotTextChunkCapture capture = { .bytes = bytes };
+	TargetAotChunkWriter writer = { &capture, (TargetAotWriteChunk)(fn*)captureAotTextChunk };
+	WirAotX64Options assemblyOptions = { 0, NASM_INTEL, true };
+	WirAotResult buffered = assembly
+		? compileWirToX64Assembly(image, makeWirFlat64Target(), assemblyOptions)
+		: compileWirToNativeC(image, makeWirFlat64Target(), default);
+	char[] text = buffered.text finally delete;
+	assert(buffered.succeeded());
+	WirAotStreamResult streamed = assembly
+		? streamWirToX64Assembly(image, makeWirFlat64Target(), assemblyOptions, &writer)
+		: streamWirToNativeC(image, makeWirFlat64Target(), default, &writer);
+	assert(streamed.status == OK && capture.writes > 1 && capture.largestChunk <= 4096);
+	assert(bytes.getLength() == text.length);
+	for (nuint index = 0; index < text.length; index++)
+		assert(bytes.getItem(index) == (byte)text[index]);
+}
+
+escaped byte[] makeAotStreamFixture(uint functionCount, uint instructions, bool unsupported,
+	within allocator, thrown Assertion*)
+{
+	WirEmitter* emitter = new WirEmitter() finally delete;
+	emitter.beginModule({ true });
+	WirTypeId intType = emitter.addPrimitiveType(C_INT);
+	WirStringId mainName = emitter.addString("main");
+	WirStringId helperName = emitter.addString("helper");
+	for (uint functionIndex = 0; functionIndex < functionCount; functionIndex++)
+	{
+		WirStringId name = functionIndex == 0 ? mainName : helperName;
+		WirFunctionId function = emitter.addFunctionPrototype(name, intType, 0);
+		emitter.beginFunction(function, 1, 0);
+		emitter.setRegisterType(0, intType);
+		for (uint index = 0; index < instructions; index++)
+			emitter.emit(makeWirAsBx(LDI16, 0, 7));
+		if (unsupported)
+			emitter.emit(makeWirABC(LOG, 0, (byte)WirLogKind.REG_SIGNED, 0));
+		emitter.emit(makeWirABC(RET, 0, 0, 0));
+		emitter.finishFunction();
+	}
+	WirEmitResult result = emitter.finish();
+	assert(result.succeeded());
+	return result.bytes;
+}
+
+_cdecl TargetAotStatus captureAotTextChunk(void* state, const byte* bytes, uint count)
+{
+	AotTextChunkCapture* capture = (AotTextChunkCapture*)state;
+	capture.writes++;
+	if (capture.cancelAtWrite == capture.writes)
+		return CANCELLED;
+	if (count > capture.largestChunk)
+		capture.largestChunk = count;
+	if (capture.bytes != null)
+		for (uint index = 0; index < count; index++)
+			capture.bytes.add(bytes[index]);
+	return OK;
+}
