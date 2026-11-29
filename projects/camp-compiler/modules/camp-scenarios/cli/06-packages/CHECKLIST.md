@@ -1,0 +1,5 @@
+# Packages — `cli/06-packages/`
+
+- [x] **cli-06-01-packPublishAndConsume** — A library is packed (with a dry run first, minting its identity), verified and published to a directory feed, a second publish of the same version is refused, and a consumer with no access to the producer's project is told to run `campc restore` until it does, then runs against the package image alone.
+- [x] **cli-06-02-refusalsAndYank** — `campc package` refuses a project with no package.ini, a package.ini whose name is not the project's `--name`, a project that references another project, and a package.ini key it does not know (a token cannot ride along); a yanked version is not selected for a new restore and an unyanked one is again.
+- [x] **cli-06-03-packingIsPathIndependent** — The same project packed from two folders gives the same archive bytes, so the second archive put in the feed in place of the first still restores; the archive of a changed project is refused as a hash mismatch; the restored package runs.
