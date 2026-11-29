@@ -406,9 +406,9 @@ the B10F gate.
 |---|---|---|---:|---:|---:|---:|
 | [x] | B10N.1 | Freeze extension-owned AOT request/plan/result contracts | 4 | 10 | 8 | 10 |
 | [ ] | B10N.2 | Implement shared native lowering with symbolic conditions and layouts | 10 | 10 | 5 | 10 |
-| [ ] | B10N.3 | Record declaration origins in WIR | 5 | 8 | 8 | 9 |
+| [x] | B10N.3 | Record declaration origins in WIR | 5 | 8 | 8 | 9 |
 | [ ] | B10N.4 | Generate one deterministic C source tree for all targets | 10 | 10 | 5 | 10 |
-| [ ] | B10N.5 | Implement C toolchain profiles and derive the target set | 8 | 9 | 9 | 9 |
+| [x] | B10N.5 | Implement C toolchain profiles and derive the target set | 8 | 9 | 9 | 9 |
 | [ ] | B10N.6 | Qualify immediate native publication across all lanes | 8 | 9 | 9 | 10 |
 | [ ] | B10N.7 | Complete native closure, libraries, companions and manifests | 8 | 9 | 6 | 9 |
 | [ ] | B10N.8 | Complete Camp native publication and the native self-build | 8 | 9 | 7 | 10 |

@@ -202,11 +202,20 @@ Work:
 
 Tests and completion criteria (macOS):
 
-- [ ] Every function, global and type has a valid origin or an explicit
+- [x] Every function, global and type has a valid origin or an explicit
   absence. Paths are project- or module-relative.
-- [ ] Origins survive materialization with debug mappings dropped.
-- [ ] PC-1 to PC-4 pass.
-- [ ] The `Beta-Stage: B10N.3` commit is reachable.
+- [x] Origins survive materialization with debug mappings dropped.
+- [x] PC-1 to PC-4 pass.
+- [x] The `Beta-Stage: B10N.3` commit is reachable.
+
+Outcome: The accepted B10N.3 commit `faeb1398` (Waystone side `99dd21fb`)
+adds the `ORIGINS` table (kind 33, ignorable by older readers) and the
+`FILES` table to the emitter, reader, verifier, WIRS and every
+materialization profile. Camp records the file and module of each function,
+global and struct, with paths relative to the directory of the root build
+file, so one project built in two checkouts gives identical bytes. Without a
+project directory neither table is written. The format is in
+`docs/wir/origins-v1.md`.
 
 ## B10N.4 — The C emitter
 
@@ -250,13 +259,19 @@ Work:
 
 Tests and completion criteria (macOS, Windows x86/x64 and WSL glibc x86/x64):
 
-- [ ] Fixed C fixtures build, link and run in the enabled lanes. On macOS,
+- [x] Fixed C fixtures build, link and run in the enabled lanes. On macOS,
   arm64 builds and inspects, and WASI fixtures run under Wasmtime.
-- [ ] Missing tools and tool failures are diagnosed before publication.
-- [ ] The target set is derived from image records alone. Ineligible
+- [x] Missing tools and tool failures are diagnosed before publication.
+- [x] The target set is derived from image records alone. Ineligible
   explicitly requested targets receive the requirement-and-image diagnostic.
-- [ ] PC-1 to PC-4 pass.
-- [ ] The `Beta-Stage: B10N.5` commit is reachable.
+- [x] PC-1 to PC-4 pass.
+- [x] The `Beta-Stage: B10N.5` commit is reachable.
+
+Outcome: The accepted B10N.5 commit `1bece95a` completes `wstn-toolchain`:
+plans, discovery, running and diagnosis of C builds for Clang on macOS, MSVC,
+GCC with glibc and the WASI SDK, the target set computed from image records,
+and artifacts streamed to the B10N.1 sinks. Fixtures passed on macOS, Windows
+x86 and x64, and WSL glibc x86 and x64.
 
 ## B10N.6 — Immediate native publication across all lanes
 
