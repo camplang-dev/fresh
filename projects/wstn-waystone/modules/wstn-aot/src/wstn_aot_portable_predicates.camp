@@ -1,0 +1,158 @@
+namespace Wstn;
+
+/// Records the eligible targets where a predicate is known true or false.
+/// @remarks A target absent from both masks has an unresolved fact.
+public struct WirAotPredicateTargets
+{
+	ulong trueOn;
+	ulong falseOn;
+}
+
+struct WirAotPortableMacro
+{
+	fixed char[TARGET_CATALOG_NAME_CAPACITY] text;
+	uint length;
+}
+
+/// Evaluates one portable image's predicate pool over a deterministic target set.
+public escaped class WirAotPortablePredicates
+{
+	fixed WirAotPredicateTargets[WIR_PREDICATE_MAX_EVALUATION_NODES + 1] values;
+	fixed WirAotPortableMacro[TOOLCHAIN_TARGET_CAPACITY] macros;
+	uint predicateCount;
+	uint count;
+	ulong all;
+
+	WirAotPortablePredicates(uint predicateCount)
+	{
+		this.predicateCount = predicateCount;
+	}
+
+	/// Returns the mask of every selected target.
+	public ulong allTargets() => this.all;
+
+	/// Returns truth masks for an image predicate. Predicate zero is implicit true.
+	public WirAotPredicateTargets evaluate(WirPredicateId predicate)
+	{
+		if (predicate.raw() > this.predicateCount)
+			return default;
+		return this.values[predicate.raw()];
+	}
+
+	/// Reads a target macro by mask bit index, in catalog order.
+	public bool macroAt(uint index, out TargetAotText macro)
+	{
+		macro = default;
+		if (index >= this.count)
+			return false;
+		macro = { &this.macros[index].text[0], this.macros[index].length };
+		return true;
+	}
+
+	internal bool addTarget(TargetAotText macro, WirPredicatePoolView pool, const WirFactAssignment[] facts)
+	{
+		if (this.count >= this.macros.length || macro.length > TARGET_CATALOG_NAME_CAPACITY)
+			return false;
+		ulong bit = (ulong)1 << (int)this.count;
+		for (uint index = 0; index < macro.length; index++)
+			this.macros[this.count].text[index] = macro.bytes[index];
+		this.macros[this.count].length = macro.length;
+		this.count++;
+		this.all |= bit;
+		this.values[0].trueOn |= bit;
+		for (uint index = 1; index <= this.predicateCount; index++)
+		{
+			WirPredicateId predicate = (WirPredicateId)index;
+			WirAotPredicateTargets value = this.evaluateForTarget(pool, predicate, facts, bit);
+			this.values[index].trueOn |= value.trueOn;
+			this.values[index].falseOn |= value.falseOn;
+		}
+		return true;
+	}
+
+	WirAotPredicateTargets evaluateForTarget(WirPredicatePoolView pool, WirPredicateId predicate,
+		const WirFactAssignment[] facts, ulong bit)
+	{
+		WirPredicateOpcode operation = pool.operation(predicate);
+		if (operation == WirPredicateOpcode.TRUE)
+			return { bit, 0 };
+		if (operation == WirPredicateOpcode.FALSE)
+			return { 0, bit };
+		uint first = pool.first(predicate);
+		if (operation == FACT)
+		{
+			if (first > facts.length || facts[first - 1].fact.isNone())
+				return default;
+			return facts[first - 1].value ? { bit, 0 } : { 0, bit };
+		}
+		WirAotPredicateTargets left = this.values[first];
+		if (operation == NOT)
+			return { left.falseOn & bit, left.trueOn & bit };
+		WirAotPredicateTargets right = this.values[pool.second(predicate)];
+		if (operation == AND)
+			return { left.trueOn & right.trueOn & bit, (left.falseOn | right.falseOn) & bit };
+		return { (left.trueOn | right.trueOn) & bit, left.falseOn & right.falseOn & bit };
+	}
+}
+
+/// Reports whether portable predicate evaluation is ready for lowering.
+public struct WirAotPortablePredicateResult
+{
+	WirDiagnosticCode code;
+	escaped WirAotPortablePredicates* predicates;
+}
+
+/// Builds predicate masks for a verified image using the eligible rows of [targets].
+/// @remarks [targets] must come from [catalog]. [buildFacts] contains fixed non-target facts for this image.
+public WirAotPortablePredicateResult prepareWirAotPortablePredicates(WirImageView image, TargetCatalog* catalog,
+	ToolchainTargetSet* targets, const WirFactAssignment[] buildFacts, within allocator)
+{
+	if (catalog == null || targets == null || targets.outcome() != ToolchainTargetSetStatus.OK || targets.selectedCount() == 0)
+		return { TARGET_BINDING_FAILURE, null };
+	WirPredicatePoolView pool = default;
+	WirSectionView section;
+	if (image.findSection(PREDICATES, out section))
+		pool = { section.payload(), section.entryCount() };
+	if (validateWirPredicatePool(pool) != WirPredicateValidationStatus.OK)
+		return { PREDICATE_MALFORMED, null };
+	WirAotPortablePredicates* predicates = new WirAotPortablePredicates(pool.count());
+	if (predicates == null)
+		return { EMITTER_CAPACITY_EXCEEDED, null };
+	for (uint index = 0; index < targets.targetsCount(); index++)
+	{
+		ToolchainTargetRow row;
+		TargetAotText name;
+		if (!targets.targetAt(index, out row, out name) || !row.selected)
+			continue;
+		WirDiagnosticCode code = addWirAotPortableTarget(predicates, pool, image, catalog, row, name, buildFacts, allocator);
+		if (code != OK)
+		{
+			delete predicates;
+			return { code, null };
+		}
+	}
+	return { OK, predicates };
+}
+
+WirDiagnosticCode addWirAotPortableTarget(WirAotPortablePredicates* predicates, WirPredicatePoolView pool,
+	WirImageView image, TargetCatalog* catalog, ToolchainTargetRow row, TargetAotText name,
+	const WirFactAssignment[] buildFacts, within allocator)
+{
+	TargetContextCreateResult selected = catalog.createContext(row.target);
+	if (!selected.succeeded())
+		return TARGET_BINDING_FAILURE;
+	TargetContext* context = selected.context finally delete;
+	ToolchainTargetMacro targetMacro;
+	if (!describeToolchainTargetMacro(name, out targetMacro))
+		return TARGET_BINDING_FAILURE;
+	WirFactAssignment[] facts = default;
+	finally delete facts;
+	WirMaterializationStatus status = resolveWirPortableTargetFacts(image, context, buildFacts, out facts);
+	if (status == CAPACITY_EXCEEDED)
+		return EMITTER_CAPACITY_EXCEEDED;
+	if (status != OK)
+		return TARGET_BINDING_FAILURE;
+	if (!predicates.addTarget(targetMacro.macro, pool, facts))
+		return EMITTER_CAPACITY_EXCEEDED;
+	return OK;
+}

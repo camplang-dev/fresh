@@ -1,0 +1,268 @@
+namespace Wstn;
+
+/// Selects the entry and already resolved build configuration of one portable image.
+public struct WirAotPortableCOptions
+{
+	uint entryFunctionId;
+	const WirFactAssignment[] buildFacts;
+}
+
+/// Stages C text for all eligible targets of [image], using one emitted source.
+/// @remarks The current legalization covers scalar moves, direct calls, control flow, and symbolic scalar size.
+/// A caller must abort its artifact transaction if the result has a failed status.
+public WirAotStreamResult streamWirToPortableC(const byte[] image, TargetCatalog* catalog, ToolchainTargetSet* targets,
+	WirAotPortableCOptions options, const TargetAotChunkWriter* writer, within allocator)
+{
+	if (writer == null || writer.write == default)
+		return { INVALID_REQUEST };
+	WirAotTextOutput output = { .writer = writer };
+	if (!pollWirAotText(&output))
+		return { output.status };
+	WirVerifyResult verified = verifyWirImage(image);
+	if (!verified.succeeded())
+		return { INVALID_REQUEST, verified.diagnostics };
+	WirImageView view = readWirImage(image).image;
+	WirAotPortablePredicateResult prepared = prepareWirAotPortablePredicates(view, catalog, targets, options.buildFacts);
+	if (prepared.code != OK)
+	{
+		WirAotStreamResult failed = { prepared.code == EMITTER_CAPACITY_EXCEEDED ? RESOURCE_LIMIT : UNSUPPORTED };
+		failed.diagnostics.add({ ERROR, prepared.code });
+		return failed;
+	}
+	WirAotPortablePredicates* predicates = prepared.predicates finally delete;
+	WirAotStreamResult result = default;
+	writeWirAotPortableC(&output, view, options.entryFunctionId, predicates, &result.diagnostics);
+	result.status = output.status;
+	if (result.status == OK && result.diagnostics.hasErrors())
+		result.status = UNSUPPORTED;
+	if (result.status == OK)
+	{
+		flushWirAotText(&output);
+		pollWirAotText(&output);
+		result.status = output.status;
+	}
+	return result;
+}
+
+void writeWirAotPortableC(WirAotTextOutput* output, WirImageView image, uint entry,
+	WirAotPortablePredicates* predicates, WirDiagnosticList* diagnostics, within allocator)
+{
+	WirSectionView functions;
+	WirSectionView code;
+	if (!image.findSection(FUNCTIONS, out functions) || !image.findSection(CODE, out code))
+	{
+		diagnostics.add({ ERROR, SECTION_OUT_OF_RANGE });
+		return;
+	}
+	if (entry == 0)
+		entry = findWirAotMainFunction(image);
+	if (entry == 0)
+		entry = 1;
+	WirEntitySelector conditions = createWirEntitySelector(image, default, true);
+	ulong all = predicates.allTargets();
+	bool entryFound = false;
+	writeAotText(output, "#include <stdint.h>\n\n#if (");
+	writeWirAotMacroTests(output, predicates, all, " + ");
+	writeAotText(output, ") != 1\n#error Select exactly one eligible Waystone target\n#endif\n\n");
+	for (uint index = 0; index < functions.entryCount() && pollWirAotText(output); index++)
+	{
+		WirAotFunctionInfo function = readAotFunctionInfo(functions, index);
+		if (function.codeCount == 0)
+			continue;
+		WirAotPredicateTargets present = evaluateWirAotCondition(&conditions, predicates, WirConditionEntityKind.FUNCTION, 0, function.id.raw());
+		WirDiagnosticLocation location = { FUNCTION, FUNCTIONS, function.id, 0, functions.offset() + (ulong)index * WIR_FUNCTION_RECORD_SIZE };
+		if ((present.trueOn | present.falseOn) != all)
+		{
+			diagnostics.add({ ERROR, PREDICATE_UNKNOWN_FACT, location });
+			return;
+		}
+		if (function.id.raw() == entry)
+		{
+			if (present.trueOn != all || function.parameterCount != 0)
+			{
+				diagnostics.add({ ERROR, UNSUPPORTED_NATIVE_SIGNATURE, location });
+				return;
+			}
+			entryFound = true;
+		}
+		if (present.trueOn == 0)
+			continue;
+		bool guarded = openWirAotPortableGuard(output, predicates, present.trueOn, all);
+		writeWirAotPortableSignature(output, function);
+		writeAotText(output, ";\n");
+		closeWirAotPortableGuard(output, guarded);
+	}
+	if (output.status != OK)
+		return;
+	if (!entryFound)
+	{
+		diagnostics.add({ ERROR, UNRESOLVED_IMPORT, { FUNCTION, FUNCTIONS, (WirFunctionId)entry } });
+		return;
+	}
+	writeAotText(output, "\nint main(void) { return (int)wstn_fn_");
+	writeAotUInt(output, entry);
+	writeAotText(output, "(); }\n\n");
+	for (uint index = 0; index < functions.entryCount() && pollWirAotText(output); index++)
+	{
+		WirAotFunctionInfo function = readAotFunctionInfo(functions, index);
+		ulong active = evaluateWirAotCondition(&conditions, predicates, WirConditionEntityKind.FUNCTION, 0, function.id.raw()).trueOn;
+		if (active != 0 && function.codeCount != 0
+			&& !writeWirAotPortableFunction(output, image, code, function, &conditions, predicates, active, diagnostics))
+			return;
+	}
+}
+
+bool writeWirAotPortableFunction(WirAotTextOutput* output, WirImageView image, WirSectionView section,
+	WirAotFunctionInfo function, WirEntitySelector* conditions, WirAotPortablePredicates* predicates, ulong active,
+	WirDiagnosticList* diagnostics, within allocator)
+{
+	// Workaround BB-B1: check both allocations before initializing the scratch.
+	WirAotPortableFlowRow[] flow = new WirAotPortableFlowRow[function.codeCount] { ? } finally delete;
+	uint[] work = new uint[function.codeCount] { ? } finally delete;
+	if (flow.elements == null || work.elements == null)
+	{
+		output.status = RESOURCE_LIMIT;
+		diagnostics.add({ ERROR, EMITTER_CAPACITY_EXCEEDED, { FUNCTION, FUNCTIONS, function.id } });
+		return false;
+	}
+	for (uint pc = 0; pc < function.codeCount; pc++)
+		flow[pc] = default;
+	if (!planWirAotPortableFlow(output, image, section, function, predicates, active, flow, work, diagnostics))
+		return false;
+	bool guardedFunction = openWirAotPortableGuard(output, predicates, active, predicates.allTargets());
+	writeWirAotPortableSignature(output, function);
+	writeAotText(output, "\n{\n    int64_t r[");
+	writeAotUInt(output, function.registerCount == 0 ? 1 : function.registerCount);
+	writeAotText(output, "] = {0};\n    (void)r;\n");
+	for (byte parameter = 0; parameter < function.parameterCount; parameter++)
+	{
+		writeAotText(output, "    r[");
+		writeAotUInt(output, parameter);
+		writeAotText(output, "] = p");
+		writeAotUInt(output, parameter);
+		writeAotText(output, ";\n");
+	}
+	WirCodeView code = image.codeView(section);
+	for (uint pc = 0; pc < function.codeCount && output.status == OK; pc++)
+	{
+		WirAotPortableFlowRow row = flow[pc];
+		if (row.reachedOn == 0)
+			continue;
+		bool guardedBody = openWirAotPortableGuard(output, predicates, row.reachedOn, active);
+		if (row.labelOn != 0)
+		{
+			bool guardedLabel = openWirAotPortableGuard(output, predicates, row.labelOn, row.reachedOn);
+			writeAotText(output, "L");
+			writeAotUInt(output, pc);
+			writeAotText(output, ": ;\n");
+			closeWirAotPortableGuard(output, guardedLabel);
+		}
+		WirAotOperation operation = decodeAotOperation(section, code, function, pc);
+		if (!writeWirAotPortableOperation(output, image, &operation, function.registerCount, row, conditions, predicates, diagnostics))
+			return false;
+		closeWirAotPortableGuard(output, guardedBody);
+	}
+	writeAotText(output, "}\n");
+	closeWirAotPortableGuard(output, guardedFunction);
+	writeAotText(output, "\n");
+	return true;
+}
+
+bool writeWirAotPortableOperation(WirAotTextOutput* output, WirImageView image, const WirAotOperation* operation,
+	byte registerCount, WirAotPortableFlowRow flow, WirEntitySelector* conditions, WirAotPortablePredicates* predicates,
+	WirDiagnosticList* diagnostics)
+{
+	WirOpcode opcode = operation.opcode;
+	if (opcode == BR_BOUND)
+	{
+		if (flow.jumpOn == 0)
+			return true;
+		bool guarded = openWirAotPortableGuard(output, predicates, flow.jumpOn, flow.reachedOn);
+		writeAotInstruction(output, image, null, operation, registerCount, diagnostics);
+		closeWirAotPortableGuard(output, guarded);
+		return true;
+	}
+	if (opcode == LOAD_BC)
+		return writeWirAotPortableSize(output, image, operation, conditions, predicates, flow.reachedOn, diagnostics);
+	if (opcode == CALL_D || opcode == CALL_D_W)
+	{
+		WirAotCallOperands call;
+		WirBoundImport import;
+		bool imported;
+		if (!lowerAotDirectCall(image, null, operation, registerCount, out call, out import, out imported, diagnostics))
+			return false;
+		WirAotPredicateTargets callee = evaluateWirAotCondition(conditions, predicates, WirConditionEntityKind.FUNCTION, 0, call.function.raw());
+		if ((flow.reachedOn & ~(callee.trueOn | callee.falseOn)) != 0)
+		{
+			diagnostics.add({ ERROR, PREDICATE_UNKNOWN_FACT, operation.location });
+			return false;
+		}
+		if ((flow.reachedOn & ~callee.trueOn) != 0)
+		{
+			diagnostics.add({ ERROR, UNRESOLVED_IMPORT, operation.location });
+			return false;
+		}
+		writeAotCallOperands(output, &call, &import, imported, diagnostics);
+		return true;
+	}
+	if (opcode != LDI16 && opcode != MOV && opcode != JMP && opcode != BR_ZERO && opcode != BR_NONZERO
+		&& opcode != RET && opcode != RET_VOID)
+	{
+		diagnostics.add({ ERROR, RUNTIME_UNSUPPORTED_INSTRUCTION, operation.location });
+		return false;
+	}
+	writeAotInstruction(output, image, null, operation, registerCount, diagnostics);
+	return true;
+}
+
+void writeWirAotPortableSignature(WirAotTextOutput* output, WirAotFunctionInfo function)
+{
+	writeAotText(output, "int64_t wstn_fn_");
+	writeAotUInt(output, function.id.raw());
+	writeAotText(output, "(");
+	if (function.parameterCount == 0)
+		writeAotText(output, "void");
+	for (byte parameter = 0; parameter < function.parameterCount; parameter++)
+	{
+		if (parameter != 0)
+			writeAotText(output, ", ");
+		writeAotText(output, "int64_t p");
+		writeAotUInt(output, parameter);
+	}
+	writeAotText(output, ")");
+}
+
+internal bool openWirAotPortableGuard(WirAotTextOutput* output, WirAotPortablePredicates* predicates, ulong selected, ulong enclosing)
+{
+	if (selected == enclosing)
+		return false;
+	writeAotText(output, "#if ");
+	writeWirAotMacroTests(output, predicates, selected, " || ");
+	writeAotText(output, "\n");
+	return true;
+}
+
+internal void closeWirAotPortableGuard(WirAotTextOutput* output, bool guarded)
+{
+	if (guarded)
+		writeAotText(output, "#endif\n");
+}
+
+void writeWirAotMacroTests(WirAotTextOutput* output, WirAotPortablePredicates* predicates, ulong selected, const char[] separator)
+{
+	bool first = true;
+	for (uint index = 0; index < TOOLCHAIN_TARGET_CAPACITY; index++)
+	{
+		if ((selected & ((ulong)1 << (int)index)) == 0)
+			continue;
+		TargetAotText macro;
+		if (!predicates.macroAt(index, out macro))
+			break;
+		if (!first)
+			writeAotText(output, separator);
+		first = false;
+		writeAotText(output, "defined(");
+		writeAotText(output, { .elements = macro.bytes, .length = macro.length });
+		writeAotText(output, ")");
+	}
+}
