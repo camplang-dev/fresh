@@ -45,4 +45,23 @@ for name in ext-ansiterm ext-argparser ext-json; do
 	set -e
 	[ "$from_package" -eq 42 ] && [ "$from_source" -eq 42 ] || { echo "smoke-ext-packages: $name: package exit $from_package, source exit $from_source (expected 42 both)" >&2; exit 1; }
 done
+# The three libraries share `namespace Ext` by design (Q-16): one consumer that uses all of them, from packages and from source, must
+# compile and run, so two libraries exporting the same symbol is caught here.
+echo "smoke-ext-packages: all three together"
+mkdir -p "$work/package-all" "$work/source-all"
+printf -- '--artifact exec\n--name app\n--use ext-ansiterm@0.1\n--use ext-argparser@0.1\n--use ext-json@0.1\napp.camp\n' > "$work/package-all/app.campbuild"
+{
+	printf -- '--artifact exec\n--name app\n'
+	for name in ext-ansiterm ext-argparser ext-json; do printf -- '--project-reference %s/projects/%s/package.campbuild\n' "$repo_root" "$name"; done
+	printf 'app.camp\n'
+} > "$work/source-all/app.campbuild"
+for place in package-all source-all; do
+	printf 'using Ext;\n\nexport int main()\n{\n\tstring[] args = default;\n\tconst ArgParseConfig* noConfig = null;\n\tnuint steps = 0;\n\tauto result = parseArgs(args, noConfig, step => { steps++; });\n\tJsonView view = { " true " };\n\tbool moved = AnsiStrings.moveTo(4, 2).compareTo("\\x1B[3;5H") == 0;\n\treturn result.status == OK && steps == 1 && view.isTrue() && moved ? 42 : 1;\n}\n' > "$work/$place/app.camp"
+done
+env -u CAMP_HOME "$campc" restore "$work/package-all/app.campbuild" --use-source "local=$work/feed" < /dev/null
+set +e
+(cd "$work/package-all" && env -u CAMP_HOME "$campc" run app.campbuild < /dev/null > /dev/null); from_package=$?
+(cd "$work/source-all" && env -u CAMP_HOME "$campc" run app.campbuild < /dev/null > /dev/null); from_source=$?
+set -e
+[ "$from_package" -eq 42 ] && [ "$from_source" -eq 42 ] || { echo "smoke-ext-packages: all three: package exit $from_package, source exit $from_source (expected 42 both)" >&2; exit 1; }
 echo "smoke-ext-packages: passed"
