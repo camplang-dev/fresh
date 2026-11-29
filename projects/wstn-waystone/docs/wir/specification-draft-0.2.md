@@ -4313,7 +4313,9 @@ SwitchCase:
     source location
 ```
 
-The bound switch record is process/runtime data and may have any optimized representation.
+The image's SWITCHES section encodes one 16-byte row per case, with four consecutive 32-bit fields. The fields are the switch ID, the signed case value, the signed relative instruction displacement, and the flags word. Rows sharing a switch ID belong to the same switch group. The displacement is measured from the instruction immediately following `SWITCH`. The interpreter sign-extends the case value before comparing it with the selector. With no matching case, execution continues at the next instruction.
+
+An interpreter may use an optimized in-memory representation of these records.
 
 ## E.12 Wide descriptor record
 
