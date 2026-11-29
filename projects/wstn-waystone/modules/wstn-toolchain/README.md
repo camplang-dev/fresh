@@ -61,14 +61,22 @@ before any C is written.
   bytes to a writer shaped like the B10N.1 chunk writer.
 - `describeToolchain...Failure` words a missing tool or SDK (1002, 1003), a
   refused build (1004), a failed tool (1005), a tool that did not start (1006)
-  and work-file failures (1007) as target AOT diagnostics, before anything is
-  published.
+  and work-file failures (1007), an unreadable built artifact (1008), a
+  requested target the target set refuses (1009, naming the target, the image
+  and the requirement or constraint it broke) and an unknown target (1010) as
+  target AOT diagnostics, before anything is published.
 
 Target macros and detection conditions (`describeToolchainTargetMacro`) live
 here, not in the target catalog.
 
-## Not here yet
+## Lanes
 
-The Windows process runner (`CreateProcessW`), Windows fixtures, and glibc
-runs are lane work for the same stage. A response file quotes only spaces and
-tabs.
+The module's tests run on macOS, Windows (MSVC, x86 and x64) and glibc Linux
+(x86 and x64). The fixture tests build fixed C sources and run the results:
+executables, static and shared libraries, a DLL imported through a generated
+import library, an arm64 build that is inspected, and a WASI program under
+Wasmtime. A lane picks the 32-bit machine with `WSTN_FIXTURE_ARCH=x86`. A
+response file quotes only spaces and tabs.
+
+`wstn-aot` carries the one file that publishes built files through the B10N.1
+sinks (`produceToolchainArtifact`); this module never references `wstn-aot`.
