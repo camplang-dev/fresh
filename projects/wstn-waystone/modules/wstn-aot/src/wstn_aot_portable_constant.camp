@@ -1,0 +1,407 @@
+namespace Wstn;
+
+// `LOAD.BC` in the portable C view. The constant-expression DAG of the image is written as one macro per node,
+// `WSTN_CE_<id>`, whose body is a C constant expression over the macros of the node's operands. The C compiler of each
+// target then folds the node exactly as the binder does, from that target's own `sizeof` and `offsetof`. A node is
+// written once, ahead of the first function that loads it; the types it measures are required for every target that
+// reaches the load.
+//
+// Every node is a 64-bit value. `ADD`, `SUB` and `MUL` wrap in unsigned arithmetic. The bind-time rejections of a
+// typed overflow, a division by zero or an invalid shift are not reproduced: a node that the binder would reject is a
+// defect of the image and is not diagnosed in generated C.
+internal bool isWirAotPortableConstantKind(WirConstExprKind kind)
+{
+	switch (kind)
+	{
+		case LITERAL:
+		case SIZEOF:
+		case ALIGNOF:
+		case OFFSETOF:
+		case ADD:
+		case SUB:
+		case MUL:
+		case SDIV:
+		case UDIV:
+		case SREM:
+		case UREM:
+		case AND:
+		case OR:
+		case XOR:
+		case NOT:
+		case SHL:
+		case SHR_S:
+		case SHR_U:
+		case NEG:
+		case EQ:
+		case NE:
+		case LT_S:
+		case LE_S:
+		case LT_U:
+		case LE_U:
+		case LAND:
+		case LOR:
+		case LNOT:
+		case SELECT:
+		case CONVERT:
+		case BITWIDTH:
+			return true;
+		default:
+			return false;
+	}
+}
+
+internal struct WirAotPortableConstant
+{
+	WirConstExprKind kind;
+	uint type;
+	uint data;
+	uint left;
+	uint right;
+}
+
+internal WirAotPortableConstant readWirAotPortableConstant(const WirAotPortableLayouts* layouts, uint expression)
+{
+	WirAotPortableConstant value = default;
+	if (expression == 0 || expression > layouts.expressions.entryCount())
+		return value;
+	const byte[] bytes = layouts.expressions.payload();
+	nuint at = (nuint)(expression - 1) * WIR_CONST_EXPR_RECORD_SIZE;
+	value.kind = (WirConstExprKind)bytes[at + 4];
+	value.type = readAotU32(bytes, at + 8);
+	value.data = readAotU32(bytes, at + 12);
+	value.left = readAotU32(bytes, at + 16);
+	value.right = readAotU32(bytes, at + 20);
+	return value;
+}
+
+// The bit set in a node's state once its macro text is written. The low bits are the targets it was prepared for.
+internal inline ulong WIR_AOT_CONSTANT_WRITTEN = 0x8000000000000000;
+
+internal bool wirAotConstantHasOperands(WirConstExprKind kind, out bool left, out bool right, out bool condition)
+{
+	left = kind >= ADD && kind <= CONVERT && kind != BYTES && kind != GLOBAL_ADDRESS && kind != FUNCTION_ADDRESS;
+	right = left && kind != NOT && kind != NEG && kind != LNOT && kind != CONVERT;
+	condition = kind == SELECT;
+	return true;
+}
+
+internal bool prepareWirAotPortableConstant(WirAotTextOutput* output, WirAotPortableLayouts* layouts, uint root,
+	WirEntitySelector* conditions, WirAotPortablePredicates* predicates, ulong active, const WirAotOperation* operation,
+	WirDiagnosticList* diagnostics)
+{
+	WirDiagnosticCode code = emitWirAotPortableConstant(output, layouts, root, conditions, predicates, active);
+	if (code == EMITTER_CAPACITY_EXCEEDED)
+		output.status = RESOURCE_LIMIT;
+	return code == OK || rejectWirAotPortableLayout(operation, diagnostics, code);
+}
+
+// Requires every node reachable from [root], writing the macro of each node not yet written, operands first.
+internal WirDiagnosticCode emitWirAotPortableConstant(WirAotTextOutput* output, WirAotPortableLayouts* layouts, uint root,
+	WirEntitySelector* conditions, WirAotPortablePredicates* predicates, ulong active)
+{
+	if (root == 0 || root > layouts.expressions.entryCount())
+		return INVALID_INSTRUCTION_OPERAND;
+	nuint depth = 0;
+	layouts.constantWork[depth++] = root;
+	while (depth != 0 && pollWirAotText(output))
+	{
+		uint entry = layouts.constantWork[--depth];
+		bool finish = (entry & 0x80000000) != 0;
+		uint id = entry & 0x7FFFFFFF;
+		WirAotPortableConstant node = readWirAotPortableConstant(layouts, id);
+		ulong* state = &layouts.constantStates[id - 1];
+		if (!finish)
+		{
+			if ((active & ~*state) == 0)
+				continue;
+			if (!isWirAotPortableConstantKind(node.kind))
+				return RUNTIME_UNSUPPORTED_INSTRUCTION;
+			bool left;
+			bool right;
+			bool condition;
+			wirAotConstantHasOperands(node.kind, out left, out right, out condition);
+			if (depth + 4 > layouts.constantWork.length)
+				return EMITTER_CAPACITY_EXCEEDED;
+			layouts.constantWork[depth++] = id | 0x80000000;
+			if (right)
+				layouts.constantWork[depth++] = node.right;
+			if (left)
+				layouts.constantWork[depth++] = node.left;
+			if (condition)
+				layouts.constantWork[depth++] = node.data;
+			continue;
+		}
+		WirDiagnosticCode code = requireWirAotConstantTypes(output, layouts, node, conditions, predicates, active);
+		if (code == OK && (*state & WIR_AOT_CONSTANT_WRITTEN) == 0)
+			code = writeWirAotPortableConstantMacro(output, layouts, id, node);
+		if (code != OK)
+			return code;
+		*state |= active | WIR_AOT_CONSTANT_WRITTEN;
+	}
+	return OK;
+}
+
+// The types a node measures or wraps to, available on every target that reaches the load.
+WirDiagnosticCode requireWirAotConstantTypes(WirAotTextOutput* output, WirAotPortableLayouts* layouts, WirAotPortableConstant node,
+	WirEntitySelector* conditions, WirAotPortablePredicates* predicates, ulong active)
+{
+	uint type = 0;
+	if (node.kind == SIZEOF || node.kind == ALIGNOF || node.kind == BITWIDTH)
+		type = node.type;
+	else if (node.kind == OFFSETOF)
+	{
+		WirAotField field = readWirAotField(layouts.fields, node.data);
+		if (field.id == 0)
+			return INVALID_INSTRUCTION_OPERAND;
+		WirDiagnosticCode available = checkWirAotLayoutAvailability(conditions, predicates, FIELD, field.id, active);
+		if (available != OK)
+			return available;
+		type = field.owner;
+	}
+	else if (wirAotConstantWrapsToType(node.kind))
+		type = node.type;
+	if (type == 0)
+		return OK;
+	return emitWirAotLayoutType(output, layouts, type, conditions, predicates, active);
+}
+
+internal bool wirAotConstantWrapsToType(WirConstExprKind kind) => kind == NOT || kind == SHL;
+
+// Kinds of a primitive type whose values the wrap of a typed constant operation can describe.
+// 0 is no wrap (an absent or unknown type), 1 signed, 2 unsigned, 3 one bit, 0xFF the wrap cannot be written.
+byte classifyWirAotConstantWrap(const WirAotPortableLayouts* layouts, uint type)
+{
+	if (type == 0)
+		return 0;
+	const byte[] bytes = layouts.types.payload();
+	nuint record;
+	if (!findWirAotPortableType(bytes, layouts.types.entryCount(), type, out record))
+		return 0xFF;
+	WirTypeKind kind = (WirTypeKind)bytes[record + 4];
+	if (kind == POINTER)
+		return 2;
+	if (kind != PRIMITIVE)
+		return 0xFF;
+	WirPrimitiveType primitive = (WirPrimitiveType)bytes[record + 5];
+	if (primitive == B1)
+		return 3;
+	if (primitive == C_CHAR || primitive == C_SHORT || primitive == C_INT || primitive == C_LONG || primitive == C_LLONG || primitive == NINT)
+		return 1;
+	if (primitive == F32 || primitive == F64 || primitive == VOID || primitive == NONE)
+		return 0;
+	return 2;
+}
+
+void writeWirAotConstantName(WirAotTextOutput* output, uint id)
+{
+	writeAotText(output, "WSTN_CE_");
+	writeAotUInt(output, id);
+}
+
+void writeWirAotConstantSigned(WirAotTextOutput* output, uint id)
+{
+	writeAotText(output, "((int64_t)");
+	writeWirAotConstantName(output, id);
+	writeAotText(output, ")");
+}
+
+void writeWirAotConstantUnsigned(WirAotTextOutput* output, uint id)
+{
+	writeAotText(output, "((uint64_t)");
+	writeWirAotConstantName(output, id);
+	writeAotText(output, ")");
+}
+
+// Wraps the expression that follows to the width and signedness of [type]; the caller closes the parenthesis.
+bool openWirAotConstantWrap(WirAotTextOutput* output, const WirAotPortableLayouts* layouts, uint type)
+{
+	byte wrap = classifyWirAotConstantWrap(layouts, type);
+	if (wrap == 0xFF)
+		return false;
+	if (wrap == 0)
+		writeAotText(output, "(int64_t)(");
+	else if (wrap == 3)
+		writeAotText(output, "(int64_t)((uint64_t)1 & (");
+	else
+	{
+		writeAotText(output, wrap == 1 ? "(int64_t)WSTN_S(" : "(int64_t)WSTN_U(");
+		writeWirAotLayoutTypeName(output, type);
+		writeAotText(output, ", ");
+	}
+	return true;
+}
+
+void closeWirAotConstantWrap(WirAotTextOutput* output, const WirAotPortableLayouts* layouts, uint type)
+{
+	writeAotText(output, classifyWirAotConstantWrap(layouts, type) == 3 ? "))" : ")");
+}
+
+WirDiagnosticCode writeWirAotPortableConstantMacro(WirAotTextOutput* output, const WirAotPortableLayouts* layouts, uint id,
+	WirAotPortableConstant node)
+{
+	WirConstExprKind kind = node.kind;
+	if ((kind == NOT || kind == SHL) && classifyWirAotConstantWrap(layouts, node.type) == 0xFF)
+		return RUNTIME_UNSUPPORTED_INSTRUCTION;
+	writeAotText(output, "#define ");
+	writeWirAotConstantName(output, id);
+	writeAotText(output, " (");
+	if (kind == LITERAL)
+	{
+		if (node.data == 0 || node.data > layouts.literals.entryCount())
+			return INVALID_INSTRUCTION_OPERAND;
+		const byte[] literals = layouts.literals.payload();
+		nuint at = (nuint)(node.data - 1) * WIR_CONST_LITERAL_RECORD_SIZE;
+		writeAotText(output, "(int64_t)(((uint64_t)");
+		writeAotUInt(output, readAotU32(literals, at + 12));
+		writeAotText(output, "u << 32) | (uint64_t)");
+		writeAotUInt(output, readAotU32(literals, at + 8));
+		writeAotText(output, "u)");
+	}
+	else if (kind == SIZEOF || kind == BITWIDTH)
+	{
+		writeAotText(output, kind == SIZEOF ? "(int64_t)sizeof(" : "(int64_t)(8 * sizeof(");
+		writeWirAotLayoutTypeName(output, node.type);
+		writeAotText(output, kind == SIZEOF ? ")" : "))");
+	}
+	else if (kind == ALIGNOF)
+	{
+		// The alignment of a type is the offset of a member of that type after one byte.
+		writeAotText(output, "(int64_t)offsetof(struct { char wstn_pad; ");
+		writeWirAotLayoutTypeName(output, node.type);
+		writeAotText(output, " wstn_value; }, wstn_value)");
+	}
+	else if (kind == OFFSETOF)
+	{
+		WirAotField field = readWirAotField(layouts.fields, node.data);
+		writeAotText(output, "(int64_t)offsetof(");
+		writeWirAotLayoutTypeName(output, field.owner);
+		writeAotText(output, ", wstn_field_");
+		writeAotUInt(output, field.id);
+		writeAotText(output, ")");
+	}
+	else if (kind == ADD || kind == SUB || kind == MUL)
+	{
+		writeAotText(output, "(int64_t)(");
+		writeWirAotConstantUnsigned(output, node.left);
+		writeAotText(output, kind == ADD ? " + " : kind == SUB ? " - " : " * ");
+		writeWirAotConstantUnsigned(output, node.right);
+		writeAotText(output, ")");
+	}
+	else if (kind == SDIV || kind == SREM)
+	{
+		writeWirAotConstantSigned(output, node.left);
+		writeAotText(output, kind == SDIV ? " / " : " % ");
+		writeWirAotConstantSigned(output, node.right);
+	}
+	else if (kind == UDIV || kind == UREM)
+	{
+		writeAotText(output, "(int64_t)(");
+		writeWirAotConstantUnsigned(output, node.left);
+		writeAotText(output, kind == UDIV ? " / " : " % ");
+		writeWirAotConstantUnsigned(output, node.right);
+		writeAotText(output, ")");
+	}
+	else if (kind == AND || kind == OR || kind == XOR)
+	{
+		writeWirAotConstantSigned(output, node.left);
+		writeAotText(output, kind == AND ? " & " : kind == OR ? " | " : " ^ ");
+		writeWirAotConstantSigned(output, node.right);
+	}
+	else if (kind == NOT)
+	{
+		openWirAotConstantWrap(output, layouts, node.type);
+		writeAotText(output, "~");
+		writeWirAotConstantUnsigned(output, node.left);
+		closeWirAotConstantWrap(output, layouts, node.type);
+	}
+	else if (kind == SHL)
+	{
+		openWirAotConstantWrap(output, layouts, node.type);
+		writeWirAotConstantUnsigned(output, node.left);
+		writeAotText(output, " << ");
+		writeWirAotConstantUnsigned(output, node.right);
+		closeWirAotConstantWrap(output, layouts, node.type);
+	}
+	else if (kind == SHR_S)
+	{
+		writeWirAotConstantSigned(output, node.left);
+		writeAotText(output, " >> ");
+		writeWirAotConstantUnsigned(output, node.right);
+	}
+	else if (kind == SHR_U)
+	{
+		writeAotText(output, "(int64_t)(");
+		byte wrap = classifyWirAotConstantWrap(layouts, node.type);
+		if (wrap == 1 || wrap == 2)
+		{
+			writeAotText(output, "WSTN_U(");
+			writeWirAotLayoutTypeName(output, node.type);
+			writeAotText(output, ", ");
+			writeWirAotConstantName(output, node.left);
+			writeAotText(output, ")");
+		}
+		else
+			writeWirAotConstantUnsigned(output, node.left);
+		writeAotText(output, " >> ");
+		writeWirAotConstantUnsigned(output, node.right);
+		writeAotText(output, ")");
+	}
+	else if (kind == NEG)
+	{
+		writeAotText(output, "(int64_t)((uint64_t)0 - ");
+		writeWirAotConstantUnsigned(output, node.left);
+		writeAotText(output, ")");
+	}
+	else if (kind >= EQ && kind <= LE_U)
+	{
+		bool unsignedCompare = kind == LT_U || kind == LE_U;
+		writeAotText(output, "(");
+		if (unsignedCompare)
+			writeWirAotConstantUnsigned(output, node.left);
+		else
+			writeWirAotConstantSigned(output, node.left);
+		writeAotText(output, kind == EQ ? " == " : kind == NE ? " != " : kind == LT_S || kind == LT_U ? " < " : " <= ");
+		if (unsignedCompare)
+			writeWirAotConstantUnsigned(output, node.right);
+		else
+			writeWirAotConstantSigned(output, node.right);
+		writeAotText(output, ") ? 1 : 0");
+	}
+	else if (kind == LAND || kind == LOR)
+	{
+		writeAotText(output, "(");
+		writeWirAotConstantName(output, node.left);
+		writeAotText(output, " != 0");
+		writeAotText(output, kind == LAND ? " && " : " || ");
+		writeWirAotConstantName(output, node.right);
+		writeAotText(output, " != 0) ? 1 : 0");
+	}
+	else if (kind == LNOT)
+	{
+		writeWirAotConstantName(output, node.left);
+		writeAotText(output, " == 0 ? 1 : 0");
+	}
+	else if (kind == SELECT)
+	{
+		writeAotText(output, "(");
+		writeWirAotConstantName(output, node.data);
+		writeAotText(output, " != 0) ? ");
+		writeWirAotConstantSigned(output, node.left);
+		writeAotText(output, " : ");
+		writeWirAotConstantSigned(output, node.right);
+	}
+	else
+	{
+		// CONVERT: to a one-bit type it asks whether the value is nonzero, otherwise the value is preserved.
+		byte wrap = classifyWirAotConstantWrap(layouts, node.type);
+		if (wrap == 3)
+		{
+			writeWirAotConstantName(output, node.left);
+			writeAotText(output, " != 0 ? 1 : 0");
+		}
+		else
+			writeWirAotConstantSigned(output, node.left);
+	}
+	writeAotText(output, ")\n");
+	return OK;
+}

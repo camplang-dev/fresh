@@ -6,8 +6,13 @@ internal struct WirAotPortableLayouts
 	WirSectionView types;
 	WirSectionView fields;
 	WirSectionView expressions;
+	WirSectionView literals;
 	WirAotPortableTypeEmission[] states;
 	WirAotPortableTypeFrame[] work;
+	ulong[] constantStates;
+	uint[] constantWork;
+	// The depth of the type work stack that a nested emission (an array count measuring a type) starts above.
+	nuint floor;
 }
 
 internal struct WirAotPortableTypeFrame
@@ -29,43 +34,6 @@ internal struct WirAotPortableTypeEmission
 	ulong visiting;
 }
 
-internal struct WirAotPortableLayoutOperand
-{
-	WirConstExprKind kind;
-	uint type;
-	uint field;
-}
-
-internal WirAotPortableLayoutOperand readWirAotPortableLayoutOperand(WirAotPortableLayouts* layouts, uint expression)
-{
-	if (expression == 0 || expression > layouts.expressions.entryCount())
-		return default;
-	const byte[] expressions = layouts.expressions.payload();
-	nuint at = (nuint)(expression - 1) * WIR_CONST_EXPR_RECORD_SIZE;
-	WirConstExprKind kind = (WirConstExprKind)expressions[at + 4];
-	if (kind == SIZEOF)
-		return { kind, readAotU32(expressions, at + 8) };
-	if (kind != OFFSETOF)
-		return default;
-	WirAotField field = readWirAotField(layouts.fields, readAotU32(expressions, at + 12));
-	return field.id == 0 ? default : { kind, field.owner, field.id };
-}
-
-internal bool prepareWirAotPortableLayoutOperand(WirAotTextOutput* output, WirAotPortableLayouts* layouts,
-	WirAotPortableLayoutOperand operand, WirEntitySelector* conditions, WirAotPortablePredicates* predicates,
-	ulong active, const WirAotOperation* operation, WirDiagnosticList* diagnostics)
-{
-	if (operand.kind == WirConstExprKind.NONE)
-		return true;
-	if (operand.kind == OFFSETOF)
-	{
-		WirDiagnosticCode field = checkWirAotLayoutAvailability(conditions, predicates, FIELD, operand.field, active);
-		if (field != OK)
-			return rejectWirAotPortableLayout(operation, diagnostics, field);
-	}
-	return requireWirAotLayoutType(output, layouts, operand.type, conditions, predicates, active, operation, diagnostics);
-}
-
 internal bool requireWirAotLayoutType(WirAotTextOutput* output, WirAotPortableLayouts* layouts, uint type,
 	WirEntitySelector* conditions, WirAotPortablePredicates* predicates, ulong active, const WirAotOperation* operation,
 	WirDiagnosticList* diagnostics)
@@ -85,12 +53,13 @@ internal WirDiagnosticCode checkWirAotLayoutAvailability(WirEntitySelector* cond
 	return (active & ~value.trueOn) == 0 ? WirDiagnosticCode.OK : WirDiagnosticCode.TARGET_BINDING_FAILURE;
 }
 
-WirDiagnosticCode emitWirAotLayoutType(WirAotTextOutput* output, WirAotPortableLayouts* layouts, uint type,
+internal WirDiagnosticCode emitWirAotLayoutType(WirAotTextOutput* output, WirAotPortableLayouts* layouts, uint type,
 	WirEntitySelector* conditions, WirAotPortablePredicates* predicates, ulong active)
 {
-	nuint depth = 0;
+	nuint floor = layouts.floor;
+	nuint depth = floor;
 	WirDiagnosticCode code = pushWirAotLayoutType(layouts, type, conditions, predicates, active, &depth);
-	while (code == OK && depth != 0 && pollWirAotText(output))
+	while (code == OK && depth != floor && pollWirAotText(output))
 	{
 		WirAotPortableTypeFrame* frame = &layouts.work[depth - 1];
 		uint dependency = 0;
@@ -103,7 +72,9 @@ WirDiagnosticCode emitWirAotLayoutType(WirAotTextOutput* output, WirAotPortableL
 			code = pushWirAotLayoutType(layouts, dependency, conditions, predicates, dependencyOn, &depth);
 			continue;
 		}
+		layouts.floor = depth;
 		code = finishWirAotLayoutType(output, layouts, conditions, predicates, frame);
+		layouts.floor = floor;
 		if (code == OK)
 		{
 			WirAotPortableTypeEmission* state = &layouts.states[frame.record / WIR_TYPE_RECORD_SIZE];
@@ -134,7 +105,7 @@ WirDiagnosticCode pushWirAotLayoutType(WirAotPortableLayouts* layouts, uint type
 	if (*depth == layouts.work.length)
 		return EMITTER_CAPACITY_EXCEEDED;
 	WirTypeKind kind = (WirTypeKind)types[record + 4];
-	uint cursor = kind == BOUND_STRUCT || kind == BOUND_INT ? readAotU32(types, record + 8) : 0;
+	uint cursor = kind == BOUND_STRUCT || kind == BOUND_INT ? readAotU32(types, record + 8) : kind == ARRAY ? 1 : 0;
 	layouts.work[*depth] = { .record = record, .id = type, .kind = kind, .active = active, .remaining = active, .cursor = cursor };
 	*depth = *depth + 1;
 	state.visiting |= active;
@@ -149,6 +120,16 @@ WirDiagnosticCode nextWirAotLayoutDependency(WirAotTextOutput* output, WirAotPor
 	dependencyOn = 0;
 	if (frame.kind == STRUCT || frame.kind == UNION)
 		return nextWirAotLayoutField(layouts.fields, conditions, predicates, frame, out dependency, out dependencyOn);
+	if (frame.kind == ARRAY)
+	{
+		if (frame.cursor != 0)
+		{
+			frame.cursor = 0;
+			dependency = readAotU32(layouts.types.payload(), frame.record + 8);
+			dependencyOn = frame.active;
+		}
+		return OK;
+	}
 	if (frame.kind != BOUND_STRUCT && frame.kind != BOUND_INT)
 		return OK;
 	if (frame.aliasType != 0)
@@ -224,6 +205,31 @@ WirDiagnosticCode finishWirAotLayoutType(WirAotTextOutput* output, WirAotPortabl
 		if (scalar.length == 0)
 			return RUNTIME_UNSUPPORTED_INSTRUCTION;
 		writeWirAotLayoutAlias(output, predicates, frame.id, frame.active, 0, scalar);
+	}
+	else if (frame.kind == POINTER)
+	{
+		// A data pointer is an address of the target's own width.
+		const byte[] bytes = layouts.types.payload();
+		if (readAotU32(bytes, frame.record + 16) != (uint)WirAddressSpace.DATA || readAotU32(bytes, frame.record + 20) != (uint)WirPointerFlavor.DATA)
+			return RUNTIME_UNSUPPORTED_INSTRUCTION;
+		writeWirAotLayoutAlias(output, predicates, frame.id, frame.active, 0, "uintptr_t");
+	}
+	else if (frame.kind == ARRAY)
+	{
+		const byte[] bytes = layouts.types.payload();
+		uint count = readAotU32(bytes, frame.record + 12);
+		WirDiagnosticCode code = emitWirAotPortableConstant(output, layouts, count, conditions, predicates, frame.active);
+		if (code != OK)
+			return code;
+		bool guarded = openWirAotPortableGuard(output, predicates, frame.active, predicates.allTargets());
+		writeAotText(output, "typedef ");
+		writeWirAotLayoutTypeName(output, readAotU32(bytes, frame.record + 8));
+		writeAotText(output, " ");
+		writeWirAotLayoutTypeName(output, frame.id);
+		writeAotText(output, "[WSTN_CE_");
+		writeAotUInt(output, count);
+		writeAotText(output, "];\n");
+		closeWirAotPortableGuard(output, guarded);
 	}
 	else if (frame.kind != BOUND_STRUCT && frame.kind != BOUND_INT)
 		return RUNTIME_UNSUPPORTED_INSTRUCTION;

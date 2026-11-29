@@ -68,11 +68,30 @@ void writeWirAotPortableC(WirAotTextOutput* output, WirImageView image, TargetCa
 	image.findSection(TYPES, out types);
 	image.findSection(FIELDS, out fields);
 	image.findSection(CONST_EXPR, out expressions);
+	WirSectionView literals;
+	image.findSection(CONST_LITERALS, out literals);
 	WirAotFunctionTypes functionTypes = readWirAotFunctionTypes(image);
 	WirAotPortableTypeEmission[] states = default;
 	finally delete states;
 	WirAotPortableTypeFrame[] layoutWork = default;
 	finally delete layoutWork;
+	ulong[] constantStates = default;
+	finally delete constantStates;
+	uint[] constantWork = default;
+	finally delete constantWork;
+	if (expressions.entryCount() != 0)
+	{
+		constantStates = new ulong[expressions.entryCount()] { ? };
+		constantWork = new uint[(nuint)expressions.entryCount() * 4 + 8] { ? };
+		if (constantStates.elements == null || constantWork.elements == null)
+		{
+			output.status = RESOURCE_LIMIT;
+			diagnostics.add({ ERROR, EMITTER_CAPACITY_EXCEEDED });
+			return;
+		}
+		for (uint index = 0; index < constantStates.length; index++)
+			constantStates[index] = 0;
+	}
 	if (types.entryCount() != 0)
 	{
 		// Workaround BB-B1: check the allocation before clearing the state table.
@@ -87,9 +106,14 @@ void writeWirAotPortableC(WirAotTextOutput* output, WirImageView image, TargetCa
 		for (uint index = 0; index < states.length; index++)
 			states[index] = default;
 	}
-	WirAotPortableLayouts layouts = { types, fields, expressions, states, layoutWork };
+	WirAotPortableLayouts layouts = { types, fields, expressions, literals, states, layoutWork, constantStates, constantWork };
 	writeAotText(output, "#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n\n");
 	writeWirAotPortableScalarPrelude(output);
+	writeWirAotPortableTrapPrelude(output);
+	if (wirAotImageUsesLog(image.codeView(code)))
+		writeWirAotPortableLogPrelude(output);
+	if (wirAotImageUsesStack(image.codeView(code)))
+		writeWirAotPortableStackPrelude(output);
 	writeAotText(output, "#if (");
 	writeWirAotMacroTests(output, predicates, all, " + ");
 	writeAotText(output, ") != 1\n#error Select exactly one eligible Waystone target\n#endif\n\n");
@@ -128,7 +152,9 @@ void writeWirAotPortableC(WirAotTextOutput* output, WirImageView image, TargetCa
 		diagnostics.add({ ERROR, UNRESOLVED_IMPORT, { FUNCTION, FUNCTIONS, (WirFunctionId)entry } });
 		return;
 	}
-	writeAotText(output, "\nint main(void) { return (int)wstn_fn_");
+	if (!writeWirAotPortableData(output, image, &layouts, &conditions, predicates, all, diagnostics))
+		return;
+	writeAotText(output, "\nint main(void) { wstn_init_globals(); return (int)wstn_fn_");
 	writeAotUInt(output, entry);
 	writeAotText(output, "(); }\n\n");
 	for (uint index = 0; index < functions.entryCount() && pollWirAotText(output); index++)
@@ -139,6 +165,8 @@ void writeWirAotPortableC(WirAotTextOutput* output, WirImageView image, TargetCa
 			&& !writeWirAotPortableFunction(output, image, code, function, &conditions, predicates, &layouts, &functionTypes, active, diagnostics))
 			return;
 	}
+	if (!writeWirAotPortableGlobalInitializer(output, image, &layouts, &conditions, predicates, all, diagnostics))
+		return;
 	writeWirAotLayoutAssertions(output, image, &layouts, predicates, catalog, targets, options.buildFacts, diagnostics);
 }
 
@@ -188,8 +216,7 @@ bool writeWirAotPortableFunction(WirAotTextOutput* output, WirImageView image, W
 		WirAotOperation operation = decodeAotOperation(section, code, function, pc);
 		if (operation.opcode == LOAD_BC)
 		{
-			WirAotPortableLayoutOperand operand = readWirAotPortableLayoutOperand(layouts, (uint)operation.instruction.bx());
-			if (!prepareWirAotPortableLayoutOperand(output, layouts, operand, conditions, predicates,
+			if (!prepareWirAotPortableConstant(output, layouts, (uint)operation.instruction.bx(), conditions, predicates,
 				flow[pc].reachedOn, &operation, diagnostics))
 				return false;
 		}
@@ -198,6 +225,15 @@ bool writeWirAotPortableFunction(WirAotTextOutput* output, WirImageView image, W
 			return false;
 		else if (isWirAotPortableAccessOpcode(operation.opcode)
 			&& !prepareWirAotPortableAccess(output, &memory, layouts, conditions, predicates, flow[pc].reachedOn, &operation, diagnostics))
+			return false;
+		else if (isWirAotPortableGlobalOpcode(operation.opcode)
+			&& !prepareWirAotPortableGlobal(output, &memory, layouts, conditions, predicates, flow[pc].reachedOn, &operation, diagnostics))
+			return false;
+		else if (isWirAotPortableStackOpcode(operation.opcode)
+			&& !prepareWirAotPortableStack(output, &memory, layouts, conditions, predicates, flow[pc].reachedOn, &operation, diagnostics))
+			return false;
+		else if (operation.opcode == LOG
+			&& !prepareWirAotPortableLog(output, &memory, layouts, conditions, predicates, flow[pc].reachedOn, &operation, diagnostics))
 			return false;
 		else if (isWirAotPortableBlockOpcode(operation.opcode)
 			&& !prepareWirAotPortableBlock(output, &memory, layouts, conditions, predicates, flow[pc].reachedOn, &operation, diagnostics))
@@ -209,12 +245,16 @@ bool writeWirAotPortableFunction(WirAotTextOutput* output, WirImageView image, W
 			&& !prepareWirAotPortableScalar(output, &memory, layouts, conditions, predicates, flow[pc].reachedOn, &operation, diagnostics))
 			return false;
 	}
+	if (memory.localCount != 0)
+		memory.usesStack = true;
 	bool guardedFunction = openWirAotPortableGuard(output, predicates, active, predicates.allTargets());
 	writeWirAotPortableSignature(output, function);
 	writeAotText(output, "\n{\n    int64_t r[");
 	writeAotUInt(output, function.registerCount == 0 ? 1 : function.registerCount);
 	writeAotText(output, "] = {0};\n    (void)r;\n");
-	writeWirAotPortableLocals(output, &memory, predicates, active);
+	if (memory.usesStack)
+		writeAotText(output, "    size_t wstn_frame = wstn_stack_used;\n");
+	writeWirAotPortableLocals(output, &memory, layouts.types, predicates, active);
 	for (byte parameter = 0; parameter < function.parameterCount; parameter++)
 	{
 		writeAotText(output, "    r[");
@@ -243,6 +283,7 @@ bool writeWirAotPortableFunction(WirAotTextOutput* output, WirImageView image, W
 		closeWirAotPortableGuard(output, guardedBody);
 	}
 	writeAotText(output, "}\n");
+	writeWirAotPortableLocalsEnd(output, &memory, predicates, active);
 	closeWirAotPortableGuard(output, guardedFunction);
 	writeAotText(output, "\n");
 	return true;
@@ -269,19 +310,11 @@ bool writeWirAotPortableOperation(WirAotTextOutput* output, WirImageView image, 
 		return writeWirAotPortableSwitch(output, image, memory.function, operation);
 	if (opcode == LOAD_BC)
 	{
-		WirAotPortableLayoutOperand operand = readWirAotPortableLayoutOperand(layouts, (uint)operation.instruction.bx());
-		if (operand.kind == WirConstExprKind.NONE)
-			return rejectWirAotPortableLayout(operation, diagnostics, RUNTIME_UNSUPPORTED_INSTRUCTION);
 		writeAotText(output, "r[");
 		writeAotUInt(output, operation.instruction.a());
-		writeAotText(output, operand.kind == OFFSETOF ? "] = (int64_t)offsetof(" : "] = (int64_t)sizeof(");
-		writeWirAotLayoutTypeName(output, operand.type);
-		if (operand.kind == OFFSETOF)
-		{
-			writeAotText(output, ", wstn_field_");
-			writeAotUInt(output, operand.field);
-		}
-		writeAotText(output, ");\n");
+		writeAotText(output, "] = WSTN_CE_");
+		writeAotUInt(output, (uint)operation.instruction.bx());
+		writeAotText(output, ";\n");
 		return true;
 	}
 	if (opcode == CALL_D || opcode == CALL_D_W)
@@ -307,6 +340,14 @@ bool writeWirAotPortableOperation(WirAotTextOutput* output, WirImageView image, 
 	}
 	if (opcode == ADDR_LOCAL || wirAotFieldOpcode(opcode) != NOP)
 		return writeWirAotPortableMemoryOperation(output, memory, layouts.fields, operation, diagnostics);
+	if (opcode == LOG)
+		return writeWirAotPortableLogOperation(output, memory, operation);
+	if (isWirAotPortableStackOpcode(opcode))
+		return writeWirAotPortableStackOperation(output, operation);
+	if (isWirAotPortableGlobalOpcode(opcode))
+		return writeWirAotPortableGlobalOperation(output, memory, layouts.types, operation);
+	if (memory.usesStack && (opcode == RET || opcode == RET_VOID))
+		return writeWirAotPortableFrameReturn(output, operation);
 	if (isWirAotPortableBlockOpcode(opcode))
 		return writeWirAotPortableBlockOperation(output, memory, operation);
 	if (isWirAotPortableFloatOpcode(opcode))

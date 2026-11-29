@@ -1,0 +1,314 @@
+namespace Wstn;
+
+// Globals and read-only data of the portable C view. Each read-only datum is a byte array, each global is a static
+// object of its own type, and `wstn_init_globals` gives them their initial values before the entry runs, in the order
+// of the interpreter: a scalar value, the bytes of a datum, then the chain of stored addresses and constants.
+internal bool isWirAotPortableGlobalOpcode(WirOpcode opcode)
+{
+	return opcode == ADDR_GLOBAL || opcode == ADDR_RODATA || opcode == LOAD_GLOBAL || opcode == STORE_GLOBAL;
+}
+
+internal bool isWirAotInitializerStep(WirConstExprKind kind)
+{
+	return kind == GLOBAL_ADDRESS || kind == FUNCTION_ADDRESS || kind == INIT_STORE || kind == INIT_GLOBAL_ADDRESS
+		|| kind == INIT_FUNCTION_ADDRESS;
+}
+
+internal bool prepareWirAotPortableGlobal(WirAotTextOutput* output, const WirAotPortableMemory* memory, WirAotPortableLayouts* layouts,
+	WirEntitySelector* conditions, WirAotPortablePredicates* predicates, ulong active, const WirAotOperation* operation,
+	WirDiagnosticList* diagnostics)
+{
+	WirOpcode opcode = operation.opcode;
+	uint id = (uint)operation.instruction.bx();
+	WirDiagnosticCode available = opcode == ADDR_RODATA
+		? checkWirAotLayoutAvailability(conditions, predicates, DATA, id, active)
+		: checkWirAotLayoutAvailability(conditions, predicates, GLOBAL, id, active);
+	if (available != OK)
+		return rejectWirAotPortableLayout(operation, diagnostics, available);
+	if (opcode == ADDR_GLOBAL || opcode == ADDR_RODATA)
+		return true;
+	uint type = readWirAotRegisterType(&memory.types, memory.function, operation.instruction.a());
+	if (classifyWirAotValue(layouts.types, type) == OTHER)
+		return rejectWirAotPortableLayout(operation, diagnostics, INVALID_INSTRUCTION_OPERAND);
+	return requireWirAotAccessType(output, layouts, conditions, predicates, active, type, false, operation, diagnostics);
+}
+
+internal bool writeWirAotPortableGlobalOperation(WirAotTextOutput* output, const WirAotPortableMemory* memory, WirSectionView types,
+	const WirAotOperation* operation)
+{
+	WirOpcode opcode = operation.opcode;
+	WirInstruction instruction = operation.instruction;
+	uint id = (uint)instruction.bx();
+	if (opcode == ADDR_GLOBAL || opcode == ADDR_RODATA)
+	{
+		writeWirAotMemoryRegister(output, instruction.a());
+		writeAotText(output, " = (int64_t)(uintptr_t)");
+		if (opcode == ADDR_GLOBAL)
+			writeAotText(output, "&");
+		writeWirAotGlobalName(output, opcode == ADDR_RODATA, id);
+		writeAotText(output, ";\n");
+		return true;
+	}
+	uint type = readWirAotRegisterType(&memory.types, memory.function, instruction.a());
+	bool isFloat = classifyWirAotValue(types, type) == FLOAT;
+	bool load = opcode == LOAD_GLOBAL;
+	writeAotText(output, "{\n    ");
+	writeWirAotAccessValueType(output, types, type);
+	writeAotText(output, " wstn_value");
+	if (!load)
+	{
+		if (isFloat)
+		{
+			writeAotText(output, ";\n    memcpy(&wstn_value, &");
+			writeWirAotMemoryRegister(output, instruction.a());
+			writeAotText(output, ", sizeof wstn_value)");
+		}
+		else
+		{
+			writeAotText(output, " = (");
+			writeWirAotAccessValueType(output, types, type);
+			writeAotText(output, ")");
+			writeWirAotMemoryRegister(output, instruction.a());
+		}
+	}
+	writeAotText(output, ";\n    memcpy(");
+	if (load)
+	{
+		writeAotText(output, "&wstn_value, &");
+		writeWirAotGlobalName(output, false, id);
+	}
+	else
+	{
+		writeAotText(output, "&");
+		writeWirAotGlobalName(output, false, id);
+		writeAotText(output, ", &wstn_value");
+	}
+	writeAotText(output, ", sizeof wstn_value);\n");
+	if (load)
+	{
+		writeAotText(output, "    ");
+		writeWirAotMemoryRegister(output, instruction.a());
+		if (isFloat)
+		{
+			writeAotText(output, " = 0;\n    memcpy(&");
+			writeWirAotMemoryRegister(output, instruction.a());
+			writeAotText(output, ", &wstn_value, sizeof wstn_value);\n");
+		}
+		else
+			writeAotText(output, " = (int64_t)wstn_value;\n");
+	}
+	writeAotText(output, "}\n");
+	return true;
+}
+
+void writeWirAotGlobalName(WirAotTextOutput* output, bool rodata, uint id)
+{
+	writeAotText(output, rodata ? "wstn_rodata_" : "wstn_global_");
+	writeAotUInt(output, id);
+}
+
+void writeWirAotHexByte(WirAotTextOutput* output, byte value)
+{
+	writeAotText(output, "0x");
+	const char[] digits = "0123456789abcdef";
+	appendWirAotChar(output, digits[(nuint)(value >> 4)]);
+	appendWirAotChar(output, digits[(nuint)(value & 15)]);
+}
+
+// Writes the read-only data and the storage of every global, then declares the function that initializes them.
+internal bool writeWirAotPortableData(WirAotTextOutput* output, WirImageView image, WirAotPortableLayouts* layouts,
+	WirEntitySelector* conditions, WirAotPortablePredicates* predicates, ulong all, WirDiagnosticList* diagnostics)
+{
+	writeAotText(output, "void wstn_store_le(void *destination, size_t width, uint64_t value)\n{\n");
+	writeAotText(output, "    unsigned char *bytes = (unsigned char *)destination;\n    size_t index;\n");
+	writeAotText(output, "    for (index = 0; index < width; index++)\n        bytes[index] = (unsigned char)(value >> (8 * index));\n}\n\n");
+	WirSectionView rodata;
+	if (image.findSection(RODATA, out rodata) && rodata.payload().length != 0)
+	{
+		const byte[] bytes = rodata.payload();
+		if (bytes.length < WIR_RODATA_HEADER_SIZE)
+		{
+			diagnostics.add({ ERROR, RUNTIME_UNSUPPORTED_INSTRUCTION, { RECORD, RODATA, (WirFunctionId)0, 0, 0 } });
+			return false;
+		}
+		uint count = readAotU32(bytes, 0);
+		uint dataStart = readAotU32(bytes, 4);
+		for (uint index = 0; index < count && pollWirAotText(output); index++)
+		{
+			nuint at = WIR_RODATA_HEADER_SIZE + (nuint)index * WIR_RODATA_RECORD_SIZE;
+			uint id = readAotU32(bytes, at);
+			uint dataOffset = readAotU32(bytes, at + 8);
+			uint size = readAotU32(bytes, at + 12);
+			ulong active = all & evaluateWirAotCondition(conditions, predicates, WirConditionEntityKind.DATA, 0, id).trueOn;
+			if (active == 0)
+				continue;
+			bool guarded = openWirAotPortableGuard(output, predicates, active, all);
+			writeAotText(output, "unsigned char wstn_rodata_");
+			writeAotUInt(output, id);
+			writeAotText(output, "[");
+			writeAotUInt(output, size == 0 ? 1 : size);
+			writeAotText(output, "] = {");
+			for (uint offset = 0; offset < size; offset++)
+			{
+				writeAotText(output, offset % 16 == 0 ? "\n    " : " ");
+				writeWirAotHexByte(output, bytes[dataStart + dataOffset + offset]);
+				if (offset + 1 != size)
+					writeAotText(output, ",");
+			}
+			writeAotText(output, size == 0 ? "0};\n" : "};\n");
+			closeWirAotPortableGuard(output, guarded);
+		}
+	}
+	WirSectionView globals;
+	if (image.findSection(GLOBALS, out globals))
+	{
+		const byte[] bytes = globals.payload();
+		for (uint index = 0; index < globals.entryCount() && pollWirAotText(output); index++)
+		{
+			nuint at = (nuint)index * WIR_GLOBAL_RECORD_SIZE;
+			uint id = readAotU32(bytes, at);
+			uint type = readAotU32(bytes, at + 8);
+			WirAotPredicateTargets present = evaluateWirAotCondition(conditions, predicates, WirConditionEntityKind.GLOBAL, 0, id);
+			ulong active = all & present.trueOn;
+			if (active == 0)
+				continue;
+			WirDiagnosticCode code = classifyWirAotValue(layouts.types, type) == POINTER
+				? OK : emitWirAotLayoutType(output, layouts, type, conditions, predicates, active);
+			if (code != OK)
+			{
+				diagnostics.add({ ERROR, code, { RECORD, GLOBALS, (WirFunctionId)0, id, 0 } });
+				return false;
+			}
+			bool guarded = openWirAotPortableGuard(output, predicates, active, all);
+			writeWirAotAccessValueType(output, layouts.types, type);
+			writeAotText(output, " ");
+			writeWirAotGlobalName(output, false, id);
+			writeAotText(output, ";\n");
+			closeWirAotPortableGuard(output, guarded);
+		}
+	}
+	writeAotText(output, "\nvoid wstn_init_globals(void);\n");
+	return output.status == OK;
+}
+
+// Writes `wstn_init_globals`, after every function it may name has been declared.
+internal bool writeWirAotPortableGlobalInitializer(WirAotTextOutput* output, WirImageView image, WirAotPortableLayouts* layouts,
+	WirEntitySelector* conditions, WirAotPortablePredicates* predicates, ulong all, WirDiagnosticList* diagnostics)
+{
+	writeAotText(output, "void wstn_init_globals(void)\n{\n");
+	WirSectionView globals;
+	if (image.findSection(GLOBALS, out globals))
+	{
+		const byte[] bytes = globals.payload();
+		for (uint index = 0; index < globals.entryCount() && pollWirAotText(output); index++)
+		{
+			nuint at = (nuint)index * WIR_GLOBAL_RECORD_SIZE;
+			uint id = readAotU32(bytes, at);
+			uint initializer = readAotU32(bytes, at + 12);
+			ulong active = all & evaluateWirAotCondition(conditions, predicates, WirConditionEntityKind.GLOBAL, 0, id).trueOn;
+			if (active == 0 || initializer == 0)
+				continue;
+			bool guarded = openWirAotPortableGuard(output, predicates, active, all);
+			if (!writeWirAotGlobalInitializer(output, layouts, conditions, predicates, active, id, initializer, diagnostics))
+				return false;
+			closeWirAotPortableGuard(output, guarded);
+		}
+	}
+	writeAotText(output, "}\n\n");
+	return output.status == OK;
+}
+
+bool failWirAotGlobalInitializer(WirDiagnosticList* diagnostics, WirDiagnosticCode code, uint id)
+{
+	diagnostics.add({ ERROR, code, { RECORD, GLOBALS, (WirFunctionId)0, id, 0 } });
+	return false;
+}
+
+bool writeWirAotGlobalInitializer(WirAotTextOutput* output, WirAotPortableLayouts* layouts, WirEntitySelector* conditions,
+	WirAotPortablePredicates* predicates, ulong active, uint id, uint initializer, WirDiagnosticList* diagnostics)
+{
+	WirAotPortableConstant head = readWirAotPortableConstant(layouts, initializer);
+	uint link = initializer;
+	if (head.kind == BYTES)
+	{
+		writeAotText(output, "    memcpy(&");
+		writeWirAotGlobalName(output, false, id);
+		writeAotText(output, ", wstn_rodata_");
+		writeAotUInt(output, head.data);
+		writeAotText(output, ", sizeof ");
+		writeWirAotGlobalName(output, false, id);
+		writeAotText(output, " < sizeof wstn_rodata_");
+		writeAotUInt(output, head.data);
+		writeAotText(output, " ? sizeof ");
+		writeWirAotGlobalName(output, false, id);
+		writeAotText(output, " : sizeof wstn_rodata_");
+		writeAotUInt(output, head.data);
+		writeAotText(output, ");\n");
+		link = head.left;
+	}
+	else if (!isWirAotInitializerStep(head.kind))
+	{
+		WirDiagnosticCode code = emitWirAotPortableConstant(output, layouts, initializer, conditions, predicates, active);
+		if (code != OK)
+			return failWirAotGlobalInitializer(diagnostics, code, id);
+		writeAotText(output, "    wstn_store_le(&");
+		writeWirAotGlobalName(output, false, id);
+		writeAotText(output, ", sizeof ");
+		writeWirAotGlobalName(output, false, id);
+		writeAotText(output, " < 8 ? sizeof ");
+		writeWirAotGlobalName(output, false, id);
+		writeAotText(output, " : 8, (uint64_t)WSTN_CE_");
+		writeAotUInt(output, initializer);
+		writeAotText(output, ");\n");
+		return true;
+	}
+	// The chain visits each expression at most once, so a cycle ends at the entry count.
+	for (uint steps = 0; link != 0 && steps <= layouts.expressions.entryCount(); steps++)
+	{
+		WirAotPortableConstant step = readWirAotPortableConstant(layouts, link);
+		if (!isWirAotInitializerStep(step.kind))
+			break;
+		bool bound = step.kind >= INIT_STORE;
+		if (bound)
+		{
+			WirDiagnosticCode code = emitWirAotPortableConstant(output, layouts, step.right, conditions, predicates, active);
+			if (code == OK && step.kind == INIT_STORE)
+				code = emitWirAotPortableConstant(output, layouts, step.data, conditions, predicates, active);
+			if (code == OK && step.kind == INIT_STORE)
+				code = emitWirAotLayoutType(output, layouts, step.type, conditions, predicates, active);
+			if (code != OK)
+				return failWirAotGlobalInitializer(diagnostics, code, id);
+		}
+		writeAotText(output, "    wstn_store_le((unsigned char *)&");
+		writeWirAotGlobalName(output, false, id);
+		writeAotText(output, " + ");
+		if (bound)
+		{
+			writeAotText(output, "(size_t)WSTN_CE_");
+			writeAotUInt(output, step.right);
+		}
+		else
+			writeAotUInt(output, step.type);
+		writeAotText(output, ", ");
+		if (step.kind == INIT_STORE)
+		{
+			writeAotText(output, "sizeof(");
+			writeWirAotLayoutTypeName(output, step.type);
+			writeAotText(output, "), (uint64_t)WSTN_CE_");
+			writeAotUInt(output, step.data);
+		}
+		else if (step.kind == GLOBAL_ADDRESS || step.kind == INIT_GLOBAL_ADDRESS)
+		{
+			writeAotText(output, "sizeof(uintptr_t), (uint64_t)(uintptr_t)&");
+			writeWirAotGlobalName(output, false, step.data);
+		}
+		else
+		{
+			writeAotText(output, "sizeof(uintptr_t), (uint64_t)(uintptr_t)&wstn_fn_");
+			writeAotUInt(output, step.data);
+		}
+		writeAotText(output, ");\n");
+		link = step.left;
+	}
+	return true;
+}
