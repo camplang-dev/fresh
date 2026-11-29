@@ -1,0 +1,455 @@
+namespace Wstn;
+
+// A command line longer than this many bytes moves its arguments into a response file.
+inline uint TOOLCHAIN_MSVC_COMMAND_LIMIT = 8000;
+inline uint TOOLCHAIN_DRIVER_COMMAND_LIMIT = 100000;
+
+/// Plans the commands that build [request] with the tools of its profile.
+/// - request: The sources, artifact kind, inputs and discovered tools.
+/// @returns The status and the owned plan. A failed plan carries no commands and
+/// names the reason and the input that caused it, so nothing is published.
+/// @remarks Planning runs no tool. The same request always gives the same plan.
+public ToolchainPlanResult planToolchain(const ToolchainRequest* request, within Allocator* allocator)
+{
+	ToolchainPlan* plan = new ToolchainPlan();
+	if (plan == null)
+		return { RESOURCE_LIMIT, null };
+	if (request == null)
+	{
+		plan.fail(INVALID_REQUEST, NONE);
+		return { plan.outcome(), plan };
+	}
+	if (validateToolchainRequest(plan, request))
+	{
+		if (request.profile == MSVC)
+			planMsvc(plan, request);
+		else
+			planDriver(plan, request);
+	}
+	return { plan.outcome(), plan };
+}
+
+bool validateToolchainRequest(ToolchainPlan* plan, const ToolchainRequest* request)
+{
+	if (!validToolchainArchitecture(request.profile, request.architecture))
+	{
+		if (request.profile == ToolchainProfile.NONE)
+			return plan.fail(INVALID_REQUEST, PROFILE_ARCHITECTURE);
+		return plan.fail(UNSUPPORTED, PROFILE_ARCHITECTURE);
+	}
+	bool executable = request.artifactKind == EXECUTABLE;
+	bool shared = request.artifactKind == SHARED_LIBRARY;
+	bool archive = request.artifactKind == STATIC_LIBRARY;
+	if (!executable && !shared && !archive)
+		return plan.fail(INVALID_REQUEST, ARTIFACT_KIND);
+	if (shared && request.profile == WASI_CLANG)
+		return plan.fail(UNSUPPORTED, ARTIFACT_KIND);
+	if (!validToolchainText(request.outputPath) || !validToolchainText(request.workDirectory)
+		|| !validOptionalToolchainText(request.includeDirectory) || !validOptionalToolchainText(request.targetMacro))
+		return plan.fail(INVALID_REQUEST, PATH_TEXT);
+	if (request.sourceCount == 0 || request.sources == null)
+		return plan.fail(INVALID_REQUEST, NO_SOURCES);
+	if (request.inputCount != 0 && request.inputs == null)
+		return plan.fail(INVALID_REQUEST, INPUT_KIND);
+	if (request.importCount != 0 && request.imports == null)
+		return plan.fail(INVALID_REQUEST, IMPORT_SYMBOLS);
+	if (request.tools.compiler.length == 0)
+		return plan.fail(UNSUPPORTED, MISSING_TOOL);
+	if (archive ? request.tools.archiver.length == 0 : request.tools.linker.length == 0)
+		return plan.fail(UNSUPPORTED, MISSING_TOOL);
+	if ((request.profile == CLANG_DARWIN || request.profile == WASI_CLANG) && request.tools.sdkRoot.length == 0)
+		return plan.fail(UNSUPPORTED, MISSING_SDK);
+	for (uint index = 0; index < request.sourceCount; index++)
+	{
+		TargetAotText source = request.sources[index];
+		if (!validToolchainText(source))
+			return plan.fail(INVALID_REQUEST, PATH_TEXT);
+		if (!endsWithToolchainText(source, ".c") || toolchainStem(source).length == 0)
+			return plan.fail(INVALID_REQUEST, SOURCE_NAME);
+		for (uint previous = 0; previous < index; previous++)
+			if (sameToolchainText(toolchainStem(request.sources[previous]), toolchainStem(source)))
+				return plan.fail(CONFLICT, DUPLICATE_OBJECT);
+	}
+	for (uint index = 0; index < request.inputCount; index++)
+	{
+		const TargetAotInput* input = &request.inputs[index];
+		if (input.kind < TargetAotInputKind.SHARED_LIBRARY || input.kind > TargetAotInputKind.FRAMEWORK)
+			return plan.fail(INVALID_REQUEST, INPUT_KIND, input.origin);
+		if (!validToolchainText(input.value) || !validOptionalToolchainText(input.logicalName))
+			return plan.fail(INVALID_REQUEST, PATH_TEXT, input.origin);
+		if (input.kind == FRAMEWORK && request.profile != CLANG_DARWIN)
+			return plan.fail(UNSUPPORTED, INPUT_KIND, input.origin);
+		if (request.profile == WASI_CLANG && input.kind != RAW_LINK_INPUT)
+			return plan.fail(UNSUPPORTED, INPUT_KIND, input.origin);
+		if (archive)
+			return plan.fail(INVALID_REQUEST, INPUT_KIND, input.origin);
+	}
+	return true;
+}
+
+// Plans the Clang, GCC and WASI Clang drivers, which compile, then link or archive, with one tool family.
+void planDriver(ToolchainPlan* plan, const ToolchainRequest* request)
+{
+	for (uint index = 0; index < request.sourceCount; index++)
+	{
+		plan.beginCommand(COMPILE);
+		plan.argumentText(request.tools.compiler);
+		plan.argumentLiteral("-c");
+		plan.argumentLiteral("-std=c99");
+		addDriverTarget(plan, request);
+		plan.argumentLiteral(request.optimize ? "-O2" : "-O0");
+		if (request.debugInfo)
+			plan.argumentLiteral("-g");
+		if (request.artifactKind != EXECUTABLE && request.profile != WASI_CLANG)
+			plan.argumentLiteral("-fPIC");
+		if (request.targetMacro.length != 0)
+			plan.argument("-D", request.targetMacro);
+		if (request.includeDirectory.length != 0)
+			plan.argument("-I", request.includeDirectory);
+		plan.argumentText(request.sources[index]);
+		plan.argumentLiteral("-o");
+		addToolchainObjectPath(plan, request, index);
+		plan.endCommand();
+	}
+	if (request.artifactKind == STATIC_LIBRARY)
+	{
+		plan.beginCommand(ARCHIVE);
+		plan.argumentText(request.tools.archiver);
+		if (request.profile == CLANG_DARWIN)
+		{
+			plan.argumentLiteral("-static");
+			plan.argumentLiteral("-o");
+			plan.argumentText(request.outputPath);
+		}
+		else
+		{
+			plan.argumentLiteral("rcs");
+			plan.argumentText(request.outputPath);
+		}
+		addToolchainObjects(plan, request);
+		plan.endCommand();
+		finishLongCommand(plan, request, TOOLCHAIN_DRIVER_COMMAND_LIMIT, request.profile != CLANG_DARWIN);
+		return;
+	}
+	plan.beginCommand(LINK);
+	plan.argumentText(request.tools.compiler);
+	addDriverTarget(plan, request);
+	if (request.profile == WASI_CLANG && request.tools.linker.length != 0)
+		plan.argument("-fuse-ld=", request.tools.linker);
+	if (request.artifactKind == SHARED_LIBRARY)
+		addSharedLibraryFlags(plan, request);
+	addToolchainObjects(plan, request);
+	for (uint index = 0; index < request.inputCount; index++)
+	{
+		const TargetAotInput* input = &request.inputs[index];
+		if (input.kind == FRAMEWORK)
+		{
+			plan.argumentLiteral("-framework");
+			plan.argumentText(input.value);
+		}
+		else
+			plan.argumentText(input.value);
+	}
+	if (request.profile == GCC_GLIBC)
+	{
+		plan.argumentLiteral("-lm");
+		plan.argumentLiteral("-ldl");
+		plan.argumentLiteral("-lpthread");
+	}
+	plan.argumentLiteral("-o");
+	plan.argumentText(request.outputPath);
+	plan.endCommand();
+	finishLongCommand(plan, request, TOOLCHAIN_DRIVER_COMMAND_LIMIT, true);
+}
+
+void addDriverTarget(ToolchainPlan* plan, const ToolchainRequest* request)
+{
+	if (request.profile == CLANG_DARWIN)
+	{
+		plan.argumentLiteral("-arch");
+		plan.argumentLiteral(request.architecture == ARM64 ? "arm64" : "x86_64");
+		plan.argumentLiteral("-isysroot");
+		plan.argumentText(request.tools.sdkRoot);
+	}
+	else if (request.profile == GCC_GLIBC)
+		plan.argumentLiteral(request.architecture == X86 ? "-m32" : "-m64");
+	else
+	{
+		plan.argumentLiteral("--target=wasm32-wasi");
+		plan.argument("--sysroot=", request.tools.sdkRoot);
+	}
+}
+
+void addSharedLibraryFlags(ToolchainPlan* plan, const ToolchainRequest* request)
+{
+	TargetAotText file = toolchainFileName(request.outputPath);
+	if (request.profile == CLANG_DARWIN)
+	{
+		plan.argumentLiteral("-dynamiclib");
+		plan.argumentLiteral("-install_name");
+		plan.beginArgument();
+		plan.appendLiteral("@rpath/");
+		plan.append(file);
+		plan.endArgument();
+	}
+	else
+	{
+		plan.argumentLiteral("-shared");
+		plan.argument("-Wl,-soname,", file);
+	}
+}
+
+// Plans MSVC, whose tools are separate and which needs an import library for a DLL.
+void planMsvc(ToolchainPlan* plan, const ToolchainRequest* request)
+{
+	for (uint index = 0; index < request.sourceCount; index++)
+	{
+		plan.beginCommand(COMPILE);
+		plan.argumentText(request.tools.compiler);
+		plan.argumentLiteral("/nologo");
+		plan.argumentLiteral("/c");
+		plan.argumentLiteral("/TC");
+		plan.argumentLiteral("/std:c11");
+		plan.argumentLiteral(request.optimize ? "/O2" : "/Od");
+		if (request.debugInfo)
+			plan.argumentLiteral("/Z7");
+		if (request.targetMacro.length != 0)
+			plan.argument("/D", request.targetMacro);
+		if (request.includeDirectory.length != 0)
+			plan.argument("/I", request.includeDirectory);
+		plan.beginArgument();
+		plan.appendLiteral("/Fo");
+		appendToolchainObjectPath(plan, request, index);
+		plan.endArgument();
+		plan.argumentText(request.sources[index]);
+		plan.endCommand();
+	}
+	if (request.artifactKind == STATIC_LIBRARY)
+	{
+		plan.beginCommand(ARCHIVE);
+		plan.argumentText(request.tools.archiver);
+		plan.argumentLiteral("/nologo");
+		plan.argument("/OUT:", request.outputPath);
+		plan.argumentLiteral(request.architecture == X86 ? "/MACHINE:X86" : "/MACHINE:X64");
+		addToolchainObjects(plan, request);
+		plan.endCommand();
+		finishLongCommand(plan, request, TOOLCHAIN_MSVC_COMMAND_LIMIT, true);
+		return;
+	}
+	for (uint index = 0; index < request.inputCount; index++)
+	{
+		const TargetAotInput* input = &request.inputs[index];
+		if (input.kind == SHARED_LIBRARY && !endsWithToolchainText(input.value, ".lib"))
+			planMsvcImportLibrary(plan, request, input);
+	}
+	plan.beginCommand(LINK);
+	plan.argumentText(request.tools.linker);
+	plan.argumentLiteral("/nologo");
+	plan.argument("/OUT:", request.outputPath);
+	plan.argumentLiteral(request.architecture == X86 ? "/MACHINE:X86" : "/MACHINE:X64");
+	if (request.artifactKind == SHARED_LIBRARY)
+		plan.argumentLiteral("/DLL");
+	else
+		plan.argumentLiteral(request.subsystem == WINDOWS ? "/SUBSYSTEM:WINDOWS" : "/SUBSYSTEM:CONSOLE");
+	if (request.debugInfo)
+		plan.argumentLiteral("/DEBUG");
+	addToolchainObjects(plan, request);
+	for (uint index = 0; index < request.inputCount; index++)
+	{
+		const TargetAotInput* input = &request.inputs[index];
+		if (input.kind == SHARED_LIBRARY && !endsWithToolchainText(input.value, ".lib"))
+		{
+			plan.beginArgument();
+			plan.append(request.workDirectory);
+			plan.appendLiteral("/");
+			plan.append(input.logicalName);
+			plan.appendLiteral(".lib");
+			plan.endArgument();
+		}
+		else
+			plan.argumentText(input.value);
+	}
+	plan.endCommand();
+	finishLongCommand(plan, request, TOOLCHAIN_MSVC_COMMAND_LIMIT, true);
+}
+
+// Generates a module-definition file from the program's imports and builds an import library from it.
+void planMsvcImportLibrary(ToolchainPlan* plan, const ToolchainRequest* request, const TargetAotInput* input)
+{
+	const ToolchainImport* import = null;
+	for (uint index = 0; index < request.importCount; index++)
+		if (sameToolchainText(request.imports[index].library, input.logicalName))
+			import = &request.imports[index];
+	if (input.logicalName.length == 0 || !validToolchainName(input.logicalName)
+		|| import == null || import.symbolCount == 0 || import.symbols == null)
+	{
+		plan.fail(INVALID_REQUEST, IMPORT_SYMBOLS, input.origin);
+		return;
+	}
+	if (request.tools.importLibrarian.length == 0)
+	{
+		plan.fail(UNSUPPORTED, MISSING_TOOL, input.origin);
+		return;
+	}
+	plan.beginCommand(WRITE_FILE);
+	plan.beginArgument();
+	plan.append(request.workDirectory);
+	plan.appendLiteral("/");
+	plan.append(input.logicalName);
+	plan.appendLiteral(".def");
+	plan.endArgument();
+	plan.beginArgument();
+	plan.appendLiteral("LIBRARY ");
+	plan.append(toolchainFileName(input.value));
+	plan.appendLiteral("\nEXPORTS\n");
+	for (uint index = 0; index < import.symbolCount; index++)
+	{
+		if (!validToolchainName(import.symbols[index]))
+		{
+			plan.fail(INVALID_REQUEST, IMPORT_SYMBOLS, input.origin);
+			return;
+		}
+		plan.appendLiteral("    ");
+		plan.append(import.symbols[index]);
+		plan.appendLiteral("\n");
+	}
+	plan.endArgument();
+	plan.endCommand();
+	plan.beginCommand(IMPORT_LIBRARY);
+	plan.argumentText(request.tools.importLibrarian);
+	plan.argumentLiteral("/nologo");
+	plan.beginArgument();
+	plan.appendLiteral("/DEF:");
+	plan.append(request.workDirectory);
+	plan.appendLiteral("/");
+	plan.append(input.logicalName);
+	plan.appendLiteral(".def");
+	plan.endArgument();
+	plan.beginArgument();
+	plan.appendLiteral("/OUT:");
+	plan.append(request.workDirectory);
+	plan.appendLiteral("/");
+	plan.append(input.logicalName);
+	plan.appendLiteral(".lib");
+	plan.endArgument();
+	plan.argumentLiteral(request.architecture == X86 ? "/MACHINE:X86" : "/MACHINE:X64");
+	plan.endCommand();
+}
+
+void addToolchainObjects(ToolchainPlan* plan, const ToolchainRequest* request)
+{
+	for (uint index = 0; index < request.sourceCount; index++)
+	{
+		plan.beginArgument();
+		appendToolchainObjectPath(plan, request, index);
+		plan.endArgument();
+	}
+}
+
+void addToolchainObjectPath(ToolchainPlan* plan, const ToolchainRequest* request, uint index)
+{
+	plan.beginArgument();
+	appendToolchainObjectPath(plan, request, index);
+	plan.endArgument();
+}
+
+void appendToolchainObjectPath(ToolchainPlan* plan, const ToolchainRequest* request, uint index)
+{
+	plan.append(request.workDirectory);
+	plan.appendLiteral("/");
+	plan.append(toolchainStem(request.sources[index]));
+	plan.appendLiteral(request.profile == MSVC ? ".obj" : ".o");
+}
+
+void finishLongCommand(ToolchainPlan* plan, const ToolchainRequest* request, uint limit, bool allowResponseFile)
+{
+	plan.limitLastCommand(request.workDirectory, limit, allowResponseFile);
+}
+
+bool validToolchainArchitecture(ToolchainProfile profile, ToolchainArchitecture architecture)
+{
+	if (profile == CLANG_DARWIN)
+		return architecture == X64 || architecture == ARM64;
+	if (profile == MSVC || profile == GCC_GLIBC)
+		return architecture == X86 || architecture == X64;
+	return profile == WASI_CLANG && architecture == WASM32;
+}
+
+bool validToolchainText(TargetAotText value) => value.length != 0 && validOptionalToolchainText(value);
+
+bool validOptionalToolchainText(TargetAotText value)
+{
+	if (value.length == 0)
+		return true;
+	if (value.bytes == null || value.length > TOOLCHAIN_TEXT_CAPACITY / 4)
+		return false;
+	for (uint index = 0; index < value.length; index++)
+	{
+		char next = value.bytes[index];
+		if (next == 0 || next == '"' || next == '\n' || next == '\r')
+			return false;
+	}
+	return true;
+}
+
+// Accepts the characters a library or symbol name can hold in a generated file name or definition.
+bool validToolchainName(TargetAotText value)
+{
+	if (value.length == 0 || value.bytes == null)
+		return false;
+	for (uint index = 0; index < value.length; index++)
+	{
+		char next = value.bytes[index];
+		bool letter = (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z');
+		if (!letter && !(next >= '0' && next <= '9') && next != '_' && next != '.' && next != '-')
+			return false;
+	}
+	return true;
+}
+
+bool sameToolchainText(TargetAotText left, TargetAotText right)
+{
+	if (left.length != right.length)
+		return false;
+	for (uint index = 0; index < left.length; index++)
+		if (left.bytes[index] != right.bytes[index])
+			return false;
+	return true;
+}
+
+bool endsWithToolchainText(TargetAotText value, const char[] suffix)
+{
+	if (value.length < suffix.length)
+		return false;
+	uint offset = value.length - (uint)suffix.length;
+	for (uint index = 0; index < suffix.length; index++)
+	{
+		char next = value.bytes[offset + index];
+		if (next >= 'A' && next <= 'Z')
+			next = (char)(next + 32);
+		if (next != suffix[index])
+			return false;
+	}
+	return true;
+}
+
+// Returns the text after the last `/` or `\`.
+TargetAotText toolchainFileName(TargetAotText path)
+{
+	uint start = 0;
+	for (uint index = 0; index < path.length; index++)
+		if (path.bytes[index] == '/' || path.bytes[index] == '\\')
+			start = index + 1;
+	return { &path.bytes[start], path.length - start };
+}
+
+// Returns the file name without its last extension.
+TargetAotText toolchainStem(TargetAotText path)
+{
+	TargetAotText name = toolchainFileName(path);
+	uint end = name.length;
+	for (uint index = 0; index < name.length; index++)
+		if (name.bytes[index] == '.')
+			end = index;
+	return { name.bytes, end };
+}
