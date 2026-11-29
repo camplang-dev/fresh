@@ -182,13 +182,35 @@ Work:
 
 Tests and completion criteria (macOS):
 
-- [ ] Every reachable operation lowers or gets a precise unsupported-target
+- [x] Every reachable operation lowers or gets a precise unsupported-target
   diagnostic before publication.
-- [ ] Both backend views preserve the required condition and layout semantics.
-- [ ] Output is deterministic. Peak per-function scratch is bounded and
+- [x] Both backend views preserve the required condition and layout semantics.
+- [x] Output is deterministic. Peak per-function scratch is bounded and
   measured for one large function and many small ones.
-- [ ] PC-1 to PC-4 pass.
-- [ ] The `Beta-Stage: B10N.2` commit is reachable.
+- [x] PC-1 to PC-4 pass.
+- [x] The `Beta-Stage: B10N.2` commit is reachable.
+
+Outcome: The portable C view in `wstn-aot` lowers, from one flow plan over
+the selected eligible targets, typed registers (64-bit slots holding each
+value in the canonical form of its register type), integer, floating and
+pointer operations, loads and stores through `memcpy`, typed frame locals,
+compact and wide field operations, `SWITCH`, `ADDR.FUNC`, direct and indirect
+calls, and symbolic sizes, alignments and offsets that the emitted C checks
+per target. The selected-target x64 view shares the operand decoding and
+plans locals and fields for one target. Every operation outside those
+classes, including tail calls (no interpreter handler), reports
+`RUNTIME_UNSUPPORTED_INSTRUCTION` at its instruction before any chunk is
+published. The classes that need emitted runtime support (traps, last error,
+allocator hooks, globals with initializers, lifetimes, atomics, intrinsics and
+callbacks) are B10N.4 work, as queue entry Q-08 proposes. Scratch is the
+flow table and worklist for the portable view and the label map and local plan
+for assembly, each released per function. The probes in `4e9b2b75`, `9dcaa88a`
+and the local-plan test measured one large function and 128 small ones. Output
+is repeatable. Qualification used the scalar smoke (21 fixtures compiled under
+all seven target macros with strict C99 flags and run on macOS x64 against the
+interpreter or a model of the specification), 51 AOT tests, PC-1 to PC-4,
+validation and a 1,054-input compiler comparison with zero differences.
+Divergences found on the way are queue entries Q-09 and Q-10.
 
 ## B10N.3 — Declaration origins in WIR
 
