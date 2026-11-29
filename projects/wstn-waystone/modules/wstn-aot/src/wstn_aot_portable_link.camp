@@ -1,0 +1,258 @@
+namespace Wstn;
+
+// The images of a portable C tree and how their module imports meet. A module import names a provider by module name
+// and an export by link name. At generation time the provider's own definition is named instead, so the C linker joins
+// the translation units. Function and global names carry the ordinal of the image that defines them.
+
+/// One portable WIR input of a C tree.
+public struct WirAotPortableInput
+{
+	/// The name other images import this one by. It is not used for the first image, the entry image.
+	TargetAotText moduleName;
+	TargetAotImage image;
+}
+
+// Where a local function or global that another image provides is defined: the provider's ordinal plus one (zero for a
+// symbol defined here) and its ID there.
+internal struct WirAotPortableTarget
+{
+	uint image;
+	uint id;
+}
+
+// The links of one image, indexed by the ID of the local function or global.
+internal struct WirAotPortableLink
+{
+	uint image;
+	escaped WirAotPortableTarget[] functions;
+	escaped WirAotPortableTarget[] globals;
+	escaped Allocator* allocator;
+}
+
+internal void writeWirAotImageSymbol(WirAotTextOutput* output, const char[] prefix, uint image, uint id)
+{
+	writeAotText(output, prefix);
+	writeAotUInt(output, image);
+	writeAotText(output, "_");
+	writeAotUInt(output, id);
+}
+
+internal uint wirAotLinkImage(const WirAotPortableLink* link)
+{
+	if (link == null)
+		return 0;
+	return link.image;
+}
+
+internal void writeWirAotFunctionName(WirAotTextOutput* output, const WirAotPortableLink* link, uint id)
+{
+	uint image = wirAotLinkImage(link);
+	uint target = id;
+	if (isWirAotImportedFunction(link, id))
+	{
+		image = link.functions[id].image - 1;
+		target = link.functions[id].id;
+	}
+	writeWirAotImageSymbol(output, "wstn_f", image, target);
+}
+
+internal bool isWirAotImportedFunction(const WirAotPortableLink* link, uint id)
+{
+	return link != null && id < link.functions.length && link.functions[id].image != 0;
+}
+
+internal bool isWirAotImportedGlobal(const WirAotPortableLink* link, uint id)
+{
+	return link != null && id < link.globals.length && link.globals[id].image != 0;
+}
+
+internal void writeWirAotGlobalName(WirAotTextOutput* output, const WirAotPortableLink* link, bool rodata, uint id)
+{
+	uint image = wirAotLinkImage(link);
+	uint target = id;
+	if (!rodata && isWirAotImportedGlobal(link, id))
+	{
+		image = link.globals[id].image - 1;
+		target = link.globals[id].id;
+	}
+	if (rodata)
+		writeWirAotImageSymbol(output, "wstn_ro", image, target);
+	else
+		writeWirAotImageSymbol(output, "wstn_g", image, target);
+}
+
+internal void writeWirAotInitializerName(WirAotTextOutput* output, uint image)
+{
+	writeAotText(output, "wstn_init_");
+	writeAotUInt(output, image);
+}
+
+// The strings of one image with the offset of each, so names compare without rescanning the table.
+internal struct WirAotStringTable
+{
+	escaped byte[] payload;
+	escaped uint[] offsets;
+	uint count;
+	escaped Allocator* allocator;
+}
+
+internal void releaseWirAotStringTable(WirAotStringTable* table)
+{
+	Allocator* allocator = table.allocator;
+	if (allocator == null)
+		return;
+	if (table.payload.elements != null)
+		within (allocator) delete table.payload;
+	if (table.offsets.elements != null)
+		within (allocator) delete table.offsets;
+	*table = default;
+}
+
+internal bool readWirAotStringTable(const byte[] image, WirAotStringTable* table, within allocator)
+{
+	WirImageView view = readWirImage(image).image;
+	WirSectionView strings;
+	*table = default;
+	if (!view.findSection(STRINGS, out strings))
+		return true;
+	const byte[] payload = strings.payload();
+	table.allocator = allocator;
+	table.count = strings.entryCount();
+	table.payload = within (allocator) new byte[payload.length + 1];
+	table.offsets = within (allocator) new uint[table.count + 1];
+	if (table.payload.elements == null || table.offsets.elements == null)
+		return false;
+	for (nuint index = 0; index < payload.length; index++)
+		table.payload[index] = payload[index];
+	nuint offset = 0;
+	for (uint index = 1; index <= table.count; index++)
+	{
+		table.offsets[index] = (uint)offset;
+		offset += 4 + (nuint)readAotU32(table.payload, offset);
+	}
+	return true;
+}
+
+internal bool sameWirAotString(const WirAotStringTable* left, uint leftId, const WirAotStringTable* right, uint rightId)
+{
+	if (leftId == 0 || rightId == 0 || leftId > left.count || rightId > right.count)
+		return false;
+	uint leftLength = readAotU32(left.payload, left.offsets[leftId]);
+	uint rightLength = readAotU32(right.payload, right.offsets[rightId]);
+	if (leftLength != rightLength)
+		return false;
+	for (uint index = 0; index < leftLength; index++)
+		if (left.payload[left.offsets[leftId] + 4 + index] != right.payload[right.offsets[rightId] + 4 + index])
+			return false;
+	return true;
+}
+
+internal bool wirAotStringIsText(const WirAotStringTable* table, uint id, TargetAotText text)
+{
+	if (id == 0 || id > table.count)
+		return false;
+	if (readAotU32(table.payload, table.offsets[id]) != text.length)
+		return false;
+	for (uint index = 0; index < text.length; index++)
+		if ((char)table.payload[table.offsets[id] + 4 + index] != text.bytes[index])
+			return false;
+	return true;
+}
+
+// Finds the export of the provider image that carries the link name [entry] of the importer, for a symbol of [kind].
+internal bool findWirAotExport(const WirAotPortableInput* provider, const WirAotStringTable* providerStrings, WirSymbolKind kind,
+	const WirAotStringTable* importerStrings, uint entry, out uint id)
+{
+	id = 0;
+	const byte[] image = { .elements = provider.image.bytes, .length = provider.image.length };
+	WirImageView view = readWirImage(image).image;
+	WirSectionView exports;
+	if (!view.findSection(EXPORTS, out exports))
+		return false;
+	const byte[] bytes = exports.payload();
+	for (uint index = 0; index < exports.entryCount(); index++)
+	{
+		nuint offset = (nuint)index * WIR_EXPORT_RECORD_SIZE;
+		if ((WirSymbolKind)bytes[offset + 4] != kind
+			|| !sameWirAotString(providerStrings, readAotU32(bytes, offset + 20), importerStrings, entry))
+			continue;
+		id = readAotU32(bytes, offset + (kind == SYMBOL_FUNCTION ? 12 : 16));
+		return id != 0;
+	}
+	return false;
+}
+
+internal void releaseWirAotPortableLink(WirAotPortableLink* link)
+{
+	Allocator* allocator = link.allocator;
+	if (allocator == null)
+		return;
+	if (link.functions.elements != null)
+		within (allocator) delete link.functions;
+	if (link.globals.elements != null)
+		within (allocator) delete link.globals;
+	*link = default;
+}
+
+// Resolves every module import of the image at [ordinal] against the other [inputs]. An import that no image provides is
+// reported at its import record.
+internal bool resolveWirAotPortableLink(const WirAotStringTable[] strings, const WirAotPortableInput[] inputs, uint ordinal,
+	WirAotPortableLink* link, WirDiagnosticList* diagnostics, within allocator)
+{
+	const byte[] image = { .elements = inputs[ordinal].image.bytes, .length = inputs[ordinal].image.length };
+	WirImageView view = readWirImage(image).image;
+	*link = default;
+	link.image = ordinal;
+	WirSectionView functions;
+	WirSectionView globals;
+	view.findSection(FUNCTIONS, out functions);
+	view.findSection(GLOBALS, out globals);
+	link.allocator = allocator;
+	link.functions = within (allocator) new WirAotPortableTarget[functions.entryCount() + 1];
+	link.globals = within (allocator) new WirAotPortableTarget[globals.entryCount() + 1];
+	if (link.functions.elements == null || link.globals.elements == null)
+		return false;
+	for (uint index = 0; index < link.functions.length; index++)
+		link.functions[index] = default;
+	for (uint index = 0; index < link.globals.length; index++)
+		link.globals[index] = default;
+	WirSectionView imports;
+	if (!view.findSection(IMPORTS, out imports))
+		return true;
+	const byte[] bytes = imports.payload();
+	for (uint index = 0; index < imports.entryCount(); index++)
+	{
+		nuint offset = (nuint)index * WIR_IMPORT_RECORD_SIZE;
+		if ((WirImportSource)bytes[offset + 5] != WIR_MODULE)
+			continue;
+		WirSymbolKind kind = (WirSymbolKind)bytes[offset + 4];
+		uint local = readAotU32(bytes, offset + (kind == SYMBOL_FUNCTION ? 12 : 16));
+		uint moduleName = readAotU32(bytes, offset + 24);
+		uint entryName = readAotU32(bytes, offset + 28);
+		WirDiagnosticLocation location = { RECORD, IMPORTS, (WirFunctionId)0, readAotU32(bytes, offset), 0 };
+		WirAotPortableTarget[] table = kind == SYMBOL_FUNCTION ? link.functions : link.globals;
+		if (local == 0 || local >= table.length)
+		{
+			diagnostics.add({ ERROR, UNRESOLVED_IMPORT, location });
+			return true;
+		}
+		bool found = false;
+		for (uint provider = 0; provider < inputs.length && !found; provider++)
+		{
+			uint id;
+			if (provider == ordinal || !wirAotStringIsText(&strings[ordinal], moduleName, inputs[provider].moduleName))
+				continue;
+			if (findWirAotExport(&inputs[provider], &strings[provider], kind, &strings[ordinal], entryName, out id))
+			{
+				table[local] = { provider + 1, id };
+				found = true;
+			}
+		}
+		if (!found)
+		{
+			diagnostics.add({ ERROR, UNRESOLVED_IMPORT, location });
+			return true;
+		}
+	}
+	return true;
+}
