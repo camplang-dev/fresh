@@ -147,6 +147,16 @@ Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,
 `wstn-core`, `wstn-bind`, `wstn-emit`, `wstn-materialize`, `wstn-read`,
 `wstn-runtime`, `wstn-target`, `wstn-target-flat64`, and `wstn-verify`.
 
+## C names
+
+Given the declarations, the signature set and the type system, the name string of each function, global,
+struct type and field record is the name that declaration has in the C the bootstrap compiler generates
+(`camp_wir_names.camp`), so a C view of the image needs no Camp tables to spell it. A record the
+compiler makes takes the name of the declaration it serves and a suffix, such as `_asyncResume`,
+`_literal` or `_array`. Names are not unique: a consumer that needs unique identifiers numbers the
+repeats. Without that information a record keeps a placeholder (`camp.body`, `camp.static`,
+`camp.aggregate` or `camp.field`). Locals and registers have no names.
+
 ## Module loading contract (B9.3)
 
 The contract is [`journals/MODULE_LOADING_CONTRACT.md`](../../../../journals/MODULE_LOADING_CONTRACT.md).
@@ -155,8 +165,7 @@ function export per body of kind `SOURCE` whose declaration is `public` or `expo
 type that encloses it (`camp_wir_exports.camp`), under the link name `semanticWriteLinkName` spells
 (`camp-semantics`, `camp_link_name.camp`; the contract's 5.1 has the spelling), with the declaration's own
 availability as the condition of the export. An explicit entry body is also exported as `main`. A call
-with neither argument, as in a hand-built fragment, exports nothing. Every function is still named
-`camp.body`. **Static storage (B9.6 slice D).** A global that is the storage of a `public` or `export` static field
+with neither argument, as in a hand-built fragment, exports nothing. **Static storage (B9.6 slice D).** A global that is the storage of a `public` or `export` static field
 (`LoweringGlobalDescriptor.getStaticField`) is exported under the field's link name with the field's availability. A
 global that lowering marked as imported (`getModuleImport`: the field of a project compiled apart, named by
 `getProviderName`) is emitted without an initializer and with a `WIR_MODULE` global import of that name, so the

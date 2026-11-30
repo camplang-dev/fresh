@@ -1,0 +1,780 @@
+namespace Camp;
+
+// The C names of an image's records. The name string of a function, global, struct type or field record holds the name
+// the declaration has in the C that the bootstrap compiler generates, so a C view of the image spells it the same way. A
+// record the compiler makes takes the name of the declaration it serves and a suffix.
+
+/// The longest C name, in bytes. A longer name keeps the placeholder of its record.
+inline uint CAMP_WIR_NAME_CAPACITY = 1024;
+
+/// The deepest chain of lambdas within lambdas a name spells.
+inline uint CAMP_WIR_NAME_LAMBDA_DEPTH = 32;
+
+/// The most pointers, arrays and qualifiers a receiver type spelling looks through.
+inline uint CAMP_WIR_NAME_TYPE_DEPTH = 32;
+
+/// A name being composed in a caller's buffer.
+internal struct CampWirNameText
+{
+	char[] text;
+	uint length;
+	bool overflowed;
+}
+
+internal void campWirNameAppend(CampWirNameText* name, const char[] part)
+{
+	if (name.overflowed || part.length > name.text.length - name.length)
+	{
+		name.overflowed = true;
+		return;
+	}
+	for (nuint index = 0; index < part.length; index++)
+		name.text[name.length++] = part[index];
+}
+
+internal void campWirNameAppendNumber(CampWirNameText* name, uint value)
+{
+	fixed char[10] digits = default;
+	nuint first = digits.length;
+	do
+	{
+		digits[--first] = (char)('0' + value % 10);
+		value /= 10;
+	} while (value != 0);
+	campWirNameAppend(name, digits[first..digits.length]);
+}
+
+/// Appends [name], a built-in type's with the capitals its extensions spell it with.
+void campWirNameAppendBuiltIn(CampWirNameText* text, const char[] name)
+{
+	if (campWirNameEquals(name, "astring"))
+		campWirNameAppend(text, "AString");
+	else if (campWirNameEquals(name, "bool"))
+		campWirNameAppend(text, "Bool");
+	else if (campWirNameEquals(name, "byte"))
+		campWirNameAppend(text, "Byte");
+	else if (campWirNameEquals(name, "sbyte"))
+		campWirNameAppend(text, "SByte");
+	else if (campWirNameEquals(name, "ushort"))
+		campWirNameAppend(text, "UShort");
+	else if (campWirNameEquals(name, "short"))
+		campWirNameAppend(text, "Short");
+	else if (campWirNameEquals(name, "uint"))
+		campWirNameAppend(text, "UInt");
+	else if (campWirNameEquals(name, "int"))
+		campWirNameAppend(text, "Int");
+	else if (campWirNameEquals(name, "ulong"))
+		campWirNameAppend(text, "ULong");
+	else if (campWirNameEquals(name, "long"))
+		campWirNameAppend(text, "Long");
+	else if (campWirNameEquals(name, "nuint"))
+		campWirNameAppend(text, "NUInt");
+	else if (campWirNameEquals(name, "nint"))
+		campWirNameAppend(text, "NInt");
+	else if (campWirNameEquals(name, "float"))
+		campWirNameAppend(text, "Float");
+	else if (campWirNameEquals(name, "double"))
+		campWirNameAppend(text, "Double");
+	else if (campWirNameEquals(name, "char"))
+		campWirNameAppend(text, "Char");
+	else if (campWirNameEquals(name, "wchar"))
+		campWirNameAppend(text, "WChar");
+	else if (campWirNameEquals(name, "achar"))
+		campWirNameAppend(text, "AChar");
+	else if (campWirNameEquals(name, "uchar"))
+		campWirNameAppend(text, "UChar");
+	else if (campWirNameEquals(name, "string"))
+		campWirNameAppend(text, "String");
+	else if (campWirNameEquals(name, "wstring"))
+		campWirNameAppend(text, "WString");
+	else if (campWirNameEquals(name, "untyped"))
+		campWirNameAppend(text, "Untyped");
+	else if (campWirNameEquals(name, "void"))
+		campWirNameAppend(text, "Void");
+	else
+		campWirNameAppend(text, name);
+}
+
+bool campWirNameEquals(const char[] left, const char[] right)
+{
+	if (left.length != right.length)
+		return false;
+	for (nuint index = 0; index < left.length; index++)
+		if (left[index] != right[index])
+			return false;
+	return true;
+}
+
+bool campWirNameEndsWith(const char[] text, const char[] suffix) => suffix.length <= text.length
+	&& campWirNameEquals(text[text.length - suffix.length..text.length], suffix);
+
+bool campWirNamesType(SymbolKind kind) => kind == SymbolKind.STRUCT || kind == SymbolKind.CLASS
+	|| kind == SymbolKind.INTERFACE || kind == SymbolKind.ENUM || kind == SymbolKind.NEWTYPE
+	|| kind == SymbolKind.PARAMS_TYPE;
+
+bool campWirNameIsCallable(SemanticTypeKind kind) => kind == SemanticTypeKind.DELEGATE
+	|| kind == SemanticTypeKind.ONCE || kind == SemanticTypeKind.ASYNC || kind == SemanticTypeKind.ITERATOR;
+
+/// Appends [part] as a C identifier spells it: any byte that no identifier has becomes an underscore.
+void campWirNameAppendIdentifier(CampWirNameText* name, const char[] part)
+{
+	uint start = name.length;
+	campWirNameAppend(name, part);
+	for (uint index = start; index < name.length; index++)
+	{
+		char value = name.text[index];
+		if (!(value >= 'a' && value <= 'z') && !(value >= 'A' && value <= 'Z') && !(value >= '0' && value <= '9')
+			&& (uint)value < 128)
+			name.text[index] = '_';
+	}
+}
+
+/// What naming a record reads: the declarations of the module and the records of its image.
+internal struct CampWirNaming
+{
+	SymbolIndex* symbols;
+	SemanticSignatureSet* signatures;
+	SemanticTypeSystem* types;
+	LoweringFragment* fragment;
+
+	/// Reports whether [id] names a declaration; the descriptor of no declaration has no names to read.
+	bool declares(SymbolId id) => (uint)id != 0 && (uint)id <= this.symbols.getSymbolCount();
+
+	SymbolDescriptor symbol(SymbolId id) => this.declares(id) ? this.symbols.getSymbol((uint)id - 1) : default;
+
+	/// Appends the part a receiver type gives an extension's name: the name of the type that the pointers and arrays of
+	/// [type] lead to, a built-in type's capitalized, and `Array` for each array. A generic receiver gives no type name.
+	void appendReceiverType(SemanticTypeId type, CampWirNameText* name)
+	{
+		uint arrays = 0;
+		SemanticTypeDescriptor current = this.types.getType(type);
+		for (uint depth = 0; depth < CAMP_WIR_NAME_TYPE_DEPTH; depth++)
+		{
+			SemanticTypeKind kind = current.getKind();
+			if (kind == SemanticTypeKind.ARRAY || kind == SemanticTypeKind.FIXED_ARRAY)
+				arrays++;
+			else if (kind != SemanticTypeKind.POINTER && kind != SemanticTypeKind.QUALIFIED
+				&& kind != SemanticTypeKind.OPTIONAL && kind != SemanticTypeKind.GENERIC_INSTANCE)
+				break;
+			current = this.types.getType(current.relatedType);
+		}
+		SemanticTypeKind kind = current.getKind();
+		if (kind == SemanticTypeKind.DELEGATE)
+			campWirNameAppend(name, "delegate");
+		else if (kind == SemanticTypeKind.ONCE)
+			campWirNameAppend(name, "once");
+		else if (kind == SemanticTypeKind.ASYNC)
+			campWirNameAppend(name, "async");
+		else if (kind == SemanticTypeKind.RAW_FUNCTION_POINTER || kind == SemanticTypeKind.FUNCTION)
+			campWirNameAppend(name, "fn");
+		else if (this.declares(current.getSymbol()) && kind != SemanticTypeKind.GENERIC_PARAMETER)
+			campWirNameAppend(name, this.symbol(current.getSymbol()).getName());
+		else if (kind != SemanticTypeKind.GENERIC_PARAMETER && kind != SemanticTypeKind.ERASED
+			&& kind != SemanticTypeKind.CARRIER)
+			campWirNameAppendBuiltIn(name, current.name());
+		for (uint array = 0; array < arrays; array++)
+			campWirNameAppend(name, "Array");
+	}
+
+	/// Reports whether [signature] is of a function declared outside a type with a receiver.
+	bool extendsReceiver(SymbolId symbol, SemanticSignatureId signature)
+	{
+		SymbolId owner = this.symbol(symbol).owner;
+		return (!this.declares(owner) || this.symbol(owner).getKind() == SymbolKind.NAMESPACE)
+			&& this.signatures.getSignature(signature).getParameterCount() != 0
+			&& this.signatures.getParameter(signature, 0).getKind() == SemanticParameterKind.THIS;
+	}
+
+	/// Appends the name of an extension of a receiver type or of a static member written outside its type, which the
+	/// namespace, the type and the callable name spell: `StdCharWriter_writeLineInt`. Reports false for any other
+	/// callable, and for one whose `@symbol` names it.
+	bool appendExtension(SymbolId symbol, SemanticSignatureId signature, CampWirNameText* name)
+	{
+		SymbolDescriptor declared = this.symbol(symbol);
+		bool outside = declared.getDeclarationForm() == SymbolDeclarationForm.OUT_OF_SCOPE_STATIC_MEMBER
+			&& (!this.declares(declared.owner) || this.symbol(declared.owner).getKind() == SymbolKind.NAMESPACE);
+		if (!outside && !this.extendsReceiver(symbol, signature))
+			return false;
+		SemanticSignatureDescriptor descriptor = this.signatures.getSignature(signature);
+		SemanticTypeId receiver = descriptor.getExtensionTarget();
+		if (receiver.isNone() && descriptor.getParameterCount() != 0)
+			receiver = this.signatures.getParameter(signature, 0).getType();
+		const char[] source = declared.getName();
+		const char[] native = declared.getNativeName();
+		if (receiver.isNone() || this.types == null || !campWirNameEndsWith(native, source)
+			|| (native.length != source.length && native[native.length - source.length - 1] != '_'))
+			return false;
+		fixed char[CAMP_WIR_NAME_CAPACITY] receiverText = default;
+		CampWirNameText type = { receiverText };
+		this.appendReceiverType(receiver, &type);
+		uint start = name.length;
+		if (this.declares(declared.owner))
+			campWirNameAppend(name, this.symbol(declared.owner).getNativeName());
+		if (type.length != 0)
+		{
+			if (name.length != start && !(receiverText[0] >= 'A' && receiverText[0] <= 'Z'))
+				campWirNameAppend(name, "_");
+			campWirNameAppend(name, receiverText[..type.length]);
+		}
+		if (name.length != start)
+			campWirNameAppend(name, "_");
+		const char[] callable = descriptor.getCallableName();
+		campWirNameAppend(name, callable.length == 0 || campWirNameEquals(callable, native) ? source : callable);
+		return true;
+	}
+
+	/// Appends the name of the state [id] of a generator written as an extension, which the namespace and the generator
+	/// name spell without the receiver type: `itemsIter`. Reports false when [id] is no such state.
+	bool appendExtensionIteratorState(SymbolId id, CampWirNameText* name)
+	{
+		SymbolDescriptor state = this.symbol(id);
+		if (!this.declares(id))
+			return false;
+		SymbolId generator = state.getContract().getSourceOrigin();
+		if (!campWirNameEndsWith(state.getName(), "Iter") || !this.declares(generator))
+			return false;
+		SemanticSignatureId signature = this.signatures.findBySymbol(generator);
+		if (signature.isNone() || !this.extendsReceiver(generator, signature))
+			return false;
+		SymbolDescriptor source = this.symbol(generator);
+		if (this.declares(source.owner))
+		{
+			campWirNameAppend(name, this.symbol(source.owner).getNativeName());
+			campWirNameAppend(name, "_");
+		}
+		campWirNameAppend(name, state.getName());
+		return true;
+	}
+
+	/// Appends the name of a member of the state of a generator written as an extension: `itemsIter_next`. Reports false
+	/// for any other function.
+	bool appendExtensionIteratorMember(SymbolId symbol, CampWirNameText* name)
+	{
+		SymbolDescriptor member = this.symbol(symbol);
+		if (!this.appendExtensionIteratorState(member.owner, name))
+			return false;
+		campWirNameAppend(name, "_");
+		campWirNameAppend(name, member.getName());
+		return true;
+	}
+
+	/// Appends the name of the callable [symbol]: its native name, ending in the name it is called by where that differs
+	/// from the declared name, as it does for an overload. A callable the compiler declares is called by its native name.
+	bool appendDeclaration(SymbolId symbol, SemanticSignatureId signature, CampWirNameText* name)
+	{
+		if (!this.declares(symbol))
+			return false;
+		SymbolDescriptor declared = this.symbol(symbol);
+		const char[] native = declared.getNativeName();
+		if (native.length == 0)
+			return false;
+		if (this.appendExtension(symbol, signature, name))
+			return true;
+		SemanticSignatureDescriptor descriptor = this.signatures.getSignature(signature);
+		const char[] callable = default;
+		if (descriptor.getSymbol() == symbol)
+			callable = descriptor.getCallableName();
+		const char[] source = declared.getName();
+		if (callable.length != 0 && !campWirNameEquals(callable, native) && campWirNameEndsWith(native, source))
+		{
+			campWirNameAppend(name, native[..native.length - source.length]);
+			campWirNameAppend(name, callable);
+		}
+		else
+			campWirNameAppend(name, native);
+		return true;
+	}
+
+	/// Appends the name of the async function that the frame [id] serves. Reports false when [id] is no such frame.
+	bool appendFrameFunction(SymbolId id, CampWirNameText* name)
+	{
+		SymbolDescriptor frame = this.symbol(id);
+		if (!this.declares(id) || !campWirNameEndsWith(frame.getName(), "Frame"))
+			return false;
+		SymbolId function = frame.getContract().getSourceOrigin();
+		SemanticSignatureId signature = this.signatures.findBySymbol(function);
+		if (signature.isNone())
+			return false;
+		uint flags = (uint)this.signatures.getSignature(signature).getFlags();
+		if ((flags & (uint)SemanticCallableFlags.SUSPENDS) == 0)
+			return false;
+		// The frame of a virtual method serves its code, whose name has two underscores.
+		bool dispatched = (flags & ((uint)SemanticCallableFlags.VIRTUAL | (uint)SemanticCallableFlags.OVERRIDE)) != 0;
+		return (dispatched && this.appendOwnedName(function, "__", this.symbol(function).getName(), name))
+			|| this.appendDeclaration(function, signature, name);
+	}
+
+	/// Appends the name of a member the compiler makes for the frame of an async function, which the function names:
+	/// `run_asyncResume`, and `run_asyncComplete0` for its first await. Reports false for any other function.
+	bool appendFrameMember(SymbolId symbol, CampWirNameText* name)
+	{
+		SymbolDescriptor member = this.symbol(symbol);
+		if (!this.declares(member.owner) || !this.appendFrameFunction(member.owner, name))
+			return false;
+		const char[] source = member.getName();
+		const char[] completion = "complete_";
+		if (source.length > completion.length && campWirNameEquals(source[..completion.length], completion))
+		{
+			uint site = 0;
+			for (nuint index = completion.length; index < source.length; index++)
+				site = site * 10 + (uint)(source[index] - '0');
+			campWirNameAppend(name, "_asyncComplete");
+			campWirNameAppendNumber(name, site - 1);
+		}
+		else if (campWirNameEquals(source, "resume"))
+			campWirNameAppend(name, "_asyncResume");
+		else
+		{
+			campWirNameAppend(name, "_asyncFrame_");
+			campWirNameAppend(name, source);
+		}
+		return true;
+	}
+
+	/// Appends the name of the lambda [signature]: the type and function that hold it, or the lambda that holds it, then
+	/// its number among the lambdas of the module in the order they are written.
+	bool appendLambda(SemanticSignatureId signature, CampWirNameText* name, uint depth = 0)
+	{
+		SemanticSignatureDescriptor lambda = this.signatures.getSignature(signature);
+		SemanticSignatureId holder = lambda.getLambdaOwner();
+		SymbolId held = holder.isNone() ? (SymbolId)0 : this.signatures.getSignature(holder).getSymbol();
+		if (!this.declares(held) || depth == CAMP_WIR_NAME_LAMBDA_DEPTH)
+			campWirNameAppend(name, "lambda_");
+		else if (this.signatures.getSignature(holder).isLambda())
+		{
+			if (!this.appendLambda(holder, name, depth + 1))
+				return false;
+			campWirNameAppend(name, "_");
+		}
+		else
+		{
+			SymbolDescriptor function = this.symbol(held);
+			SymbolDescriptor type = this.symbol(function.owner);
+			if (this.declares(function.owner) && campWirNamesType(type.getKind()))
+			{
+				campWirNameAppend(name, type.getName());
+				campWirNameAppend(name, "_");
+			}
+			SemanticSignatureDescriptor descriptor = this.signatures.getSignature(holder);
+			const char[] callable = descriptor.getCallableName();
+			if (callable.length == 0 || campWirNameEquals(callable, function.getNativeName()))
+				callable = function.getName();
+			campWirNameAppend(name, callable);
+			campWirNameAppend(name, "_");
+		}
+		uint earlier = 0;
+		for (uint index = 0; index < this.fragment.getBodyCount(); index++)
+		{
+			LoweringBodyDescriptor other = this.fragment.getBody(index);
+			if (other.getKind() != LoweringBodyKind.LAMBDA)
+				continue;
+			SemanticSignatureDescriptor written = this.signatures.getSignature(other.getSemanticBody());
+			if ((uint)written.getDocument() < (uint)lambda.getDocument()
+				|| (written.getDocument() == lambda.getDocument() && written.getSpan().start < lambda.getSpan().start))
+				earlier++;
+		}
+		campWirNameAppend(name, "lambda");
+		campWirNameAppendNumber(name, earlier);
+		return true;
+	}
+
+	/// Appends the name of the member [member] of the type that declares [symbol]: `Box_op_initnew`.
+	bool appendOwnedName(SymbolId symbol, const char[] separator, const char[] member, CampWirNameText* name)
+	{
+		SymbolId owner = this.symbol(symbol).owner;
+		if (!this.declares(owner))
+			return false;
+		campWirNameAppend(name, this.symbol(owner).getNativeName());
+		campWirNameAppend(name, separator);
+		campWirNameAppend(name, member);
+		return true;
+	}
+
+	/// Appends the name of the declared function that [body] implements.
+	bool appendImplemented(LoweringBodyDescriptor body, CampWirNameText* name)
+	{
+		SymbolId symbol = body.getCauseSymbol();
+		SemanticSignatureDescriptor signature = this.signatures.getSignature(body.getSemanticBody());
+		// The code of a virtual method: two underscores part the class from the member, whose stub has one.
+		bool implementation = body.getKind() == LoweringBodyKind.VIRTUAL_IMPLEMENTATION;
+		const char[] separator = implementation ? "__" : "_";
+		if (signature.isLambda())
+			return this.appendLambda(body.getSemanticBody(), name);
+		// A written constructor and destructor work on storage that `create` and `destroy` obtain and release.
+		if (signature.getKind() == SemanticCallableKind.CONSTRUCTOR)
+			return this.appendOwnedName(symbol, separator, "op_initnew", name);
+		if (signature.getKind() == SemanticCallableKind.DESTRUCTOR)
+			return this.appendOwnedName(symbol, separator, "op_delete", name);
+		if (implementation)
+		{
+			const char[] callable = signature.getCallableName();
+			SymbolDescriptor declared = this.symbol(symbol);
+			if (callable.length == 0 || campWirNameEquals(callable, declared.getNativeName()))
+				callable = declared.getName();
+			return this.appendOwnedName(symbol, separator, callable, name);
+		}
+		return this.appendFrameMember(symbol, name) || this.appendExtensionIteratorMember(symbol, name)
+			|| this.appendDefaultWitness(symbol, signature, name)
+			|| this.appendDeclaration(symbol, body.getSemanticBody(), name);
+	}
+
+	/// Appends the name of the function that runs an interface method's default for a type that omits it:
+	/// `Basic_LineSink_writeTwice_witness_default`. Reports false for any other function.
+	bool appendDefaultWitness(SymbolId symbol, SemanticSignatureDescriptor signature, CampWirNameText* name)
+	{
+		const char[] source = this.symbol(symbol).getName();
+		const char[] prefix = "default_";
+		if (((uint)signature.getFlags() & (uint)SemanticCallableFlags.GENERATED) == 0 || source.length <= prefix.length
+			|| !campWirNameEquals(source[..prefix.length], prefix))
+			return false;
+		if (!this.appendOwnedName(symbol, "_", source[prefix.length..source.length], name))
+			return false;
+		campWirNameAppend(name, "_witness_default");
+		return true;
+	}
+
+	/// Reports whether [body] is a callable the compiler declares for one name of a declaration that has a body of its
+	/// own under that name.
+	bool repeatsDeclaredName(LoweringBodyDescriptor body)
+	{
+		SemanticSignatureDescriptor signature = this.signatures.getSignature(body.getSemanticBody());
+		SymbolId origin = this.symbol(body.getCauseSymbol()).getContract().getSourceOrigin();
+		if (body.getKind() != LoweringBodyKind.SOURCE || !this.declares(origin) || origin == body.getCauseSymbol()
+			|| ((uint)signature.getFlags() & (uint)SemanticCallableFlags.GENERATED) == 0)
+			return false;
+		for (uint index = 0; index < this.fragment.getBodyCount(); index++)
+		{
+			LoweringBodyDescriptor other = this.fragment.getBody(index);
+			if (other.getKind() == LoweringBodyKind.SOURCE && other.getCauseSymbol() == origin
+				&& campWirNameEquals(this.signatures.getSignature(other.getSemanticBody()).getCallableName(),
+					signature.getCallableName()))
+				return true;
+		}
+		return false;
+	}
+
+	/// The type a value of [type] is stored as: a generic type for each of its instances.
+	SemanticTypeDescriptor storedType(SemanticTypeId type)
+	{
+		SemanticTypeDescriptor current = this.types.getType(type);
+		for (uint depth = 0; depth < CAMP_WIR_NAME_TYPE_DEPTH; depth++)
+		{
+			if (current.getKind() != SemanticTypeKind.QUALIFIED && current.getKind() != SemanticTypeKind.GENERIC_INSTANCE)
+				break;
+			current = this.types.getType(current.relatedType);
+		}
+		return current;
+	}
+
+	/// Appends what the component of [type] after the first one is called: an optional's `specified` flag, an array's
+	/// `length`, or the `context` of a callable. A pointer to a value held in components has the same ones.
+	void appendComponent(SemanticTypeId type, CampWirNameText* name)
+	{
+		SemanticTypeDescriptor current = this.types.getType(type);
+		for (uint depth = 0; depth < CAMP_WIR_NAME_TYPE_DEPTH && !current.relatedType.isNone(); depth++)
+		{
+			if (current.getKind() == SemanticTypeKind.PRIMITIVE || campWirNameIsCallable(current.getKind()))
+				break;
+			current = this.types.getType(current.relatedType);
+		}
+		if (current.getKind() != SemanticTypeKind.PRIMITIVE)
+			campWirNameAppend(name, "context");
+		else if (current.getPrimitive() == SemanticPrimitiveKind.BOOL)
+			campWirNameAppend(name, "specified");
+		else
+			campWirNameAppend(name, "length");
+	}
+
+	/// Appends the name of the struct type of [aggregate]: that of the declared struct or class, or for storage the
+	/// compiler lays out, the declaration it serves and what it holds.
+	bool appendAggregate(LoweringAggregateDescriptor aggregate, CampWirNameText* name)
+	{
+		SymbolDescriptor declared = this.symbol(aggregate.getSymbol());
+		SemanticTypeDescriptor stored = this.storedType(aggregate.getType());
+		SemanticTypeKind kind = stored.getKind();
+		bool named = this.declares(aggregate.getSymbol()) && declared.getNativeName().length != 0;
+		if (named && (kind == SemanticTypeKind.STRUCT || kind == SemanticTypeKind.CLASS)
+			&& campWirNamesType(declared.getKind()))
+		{
+			if (this.appendFrameFunction(aggregate.getSymbol(), name))
+				campWirNameAppend(name, "_asyncFrame");
+			else if (!this.appendExtensionIteratorState(aggregate.getSymbol(), name))
+			{
+				campWirNameAppendIdentifier(name, declared.getNativeName());
+				// The fields of a shadow class are in storage apart from the object it shadows.
+				if (stored.shadowStorage)
+					campWirNameAppend(name, "_ShadowData");
+			}
+			return true;
+		}
+		// Storage that serves no declaration is named by the compiler alone.
+		if (named)
+			campWirNameAppendIdentifier(name, declared.getNativeName());
+		else
+			campWirNameAppend(name, "camp");
+		if (kind == SemanticTypeKind.INTERFACE)
+			campWirNameAppend(name, "_carrier");
+		else if (kind == SemanticTypeKind.ARRAY)
+			campWirNameAppend(name, "_array");
+		else if (kind == SemanticTypeKind.OPTIONAL)
+			campWirNameAppend(name, "_optional");
+		else if (campWirNameIsCallable(kind))
+			campWirNameAppend(name, "_delegate");
+		else
+			campWirNameAppend(name, "_storage");
+		return true;
+	}
+
+	/// Appends the name of the declared field that holds the component [ordinal] of the fields that [symbol] declares in
+	/// the struct or class [type] and its bases, and says in [component] which of that field's components it is. One
+	/// symbol declares several fields where the compiler adds them. Reports false when no field has that symbol.
+	bool appendDeclaredField(SemanticTypeId type, SymbolId symbol, uint ordinal, out uint component, bool frame,
+		CampWirNameText* name)
+	{
+		component = ordinal;
+		SemanticTypeId owner = this.storedType(type).id;
+		for (uint depth = 0; depth < CAMP_WIR_NAME_TYPE_DEPTH && !owner.isNone(); depth++)
+		{
+			for (uint entry = this.types.fieldFirstOfOwner(owner); entry != 0; entry = this.types.fieldNextOfOwner(entry))
+			{
+				SemanticFieldDescriptor field = this.types.getField(entry - 1);
+				if (field.getOwner() != owner || field.getSymbol() != symbol || field.isStaticMember())
+					continue;
+				uint next = this.types.fieldNextOfOwner(entry);
+				bool last = next == 0 || this.types.getField(next - 1).getSymbol() != symbol;
+				uint width = this.storedType(field.getType()).getKind() == SemanticTypeKind.OPTIONAL ? 2
+					: semanticExpandedLeafCount(this.types, field.getType());
+				if (!last && component >= width)
+				{
+					component -= width;
+					continue;
+				}
+				this.appendFieldName(field.name(), frame, name);
+				return true;
+			}
+			owner = this.storedType(this.types.getBaseClass(owner)).id;
+		}
+		return false;
+	}
+
+	/// Appends the C name of a field declared as [source], of the frame of an async function when [frame] is set. The
+	/// fields the compiler adds to an object, a frame or the state of a generator have the names the bootstrap gives them.
+	void appendFieldName(const char[] source, bool frame, CampWirNameText* name)
+	{
+		const char[] carrier = "_iface_";
+		bool receiver = campWirNameEquals(source, "__this") || campWirNameEquals(source, "__receiver");
+		if (frame && (receiver || campWirNameEquals(source, "__state") || campWirNameEquals(source, "__complete")))
+			campWirNameAppend(name, source[2..source.length]);
+		else if (receiver)
+			campWirNameAppend(name, "__iter_this");
+		else if (source.length > carrier.length && campWirNameEquals(source[..carrier.length], carrier))
+		{
+			campWirNameAppend(name, "_vt_");
+			campWirNameAppendIdentifier(name, source[carrier.length..source.length]);
+		}
+		else
+			campWirNameAppendIdentifier(name, source);
+	}
+
+	/// Appends the name of the field [index] of the image: the declared field's, followed for a later component of a
+	/// value held in several by what that component is. A field the compiler adds has the name the bootstrap gives it.
+	bool appendField(uint index, CampWirNameText* name)
+	{
+		LoweringFieldDescriptor field = this.fragment.getField(index);
+		uint owner = (uint)field.getAggregate();
+		if (owner == 0 || owner > this.fragment.getAggregateCount())
+			return false;
+		LoweringAggregateDescriptor aggregate = this.fragment.getAggregate(owner - 1);
+		uint ordinal = 0;
+		while (ordinal < index && this.fragment.getField(index - ordinal - 1).getAggregate() == field.getAggregate()
+			&& this.fragment.getField(index - ordinal - 1).getSymbol() == field.getSymbol())
+			ordinal++;
+		SemanticTypeKind kind = this.storedType(aggregate.getType()).getKind();
+		// A field that carries its aggregate's own declaration is one the declaration does not list.
+		if (field.getSymbol() != aggregate.getSymbol())
+		{
+			if (!this.declares(field.getSymbol()))
+				return false;
+			uint component = ordinal;
+			bool frame = campWirNameEndsWith(this.symbol(aggregate.getSymbol()).getName(), "Frame");
+			if (!this.appendDeclaredField(aggregate.getType(), field.getSymbol(), ordinal, out component, frame, name))
+			{
+				// A slot of an interface is called as its method is, which an overload names apart.
+				SymbolDescriptor method = this.symbol(field.getSymbol());
+				const char[] source = method.getName();
+				SemanticSignatureId signature = this.signatures.findBySymbol(field.getSymbol());
+				if (!signature.isNone())
+				{
+					const char[] callable = this.signatures.getSignature(signature).getCallableName();
+					if (callable.length != 0 && !campWirNameEquals(callable, method.getNativeName()))
+						source = callable;
+				}
+				if (source.length == 0)
+					return false;
+				campWirNameAppendIdentifier(name, source);
+			}
+			if (component != 0)
+			{
+				campWirNameAppend(name, "_");
+				this.appendComponent(field.getType(), name);
+			}
+			return true;
+		}
+		if (kind == SemanticTypeKind.STRUCT || kind == SemanticTypeKind.CLASS)
+			campWirNameAppend(name, "_vt");
+		else if (kind == SemanticTypeKind.INTERFACE)
+			campWirNameAppend(name, "ctx");
+		else if (ordinal != 0)
+			this.appendComponent(field.getType(), name);
+		else if (kind == SemanticTypeKind.ARRAY)
+			campWirNameAppend(name, "elements");
+		else if (campWirNameIsCallable(kind))
+			campWirNameAppend(name, "call");
+		else
+			campWirNameAppend(name, "value");
+		return true;
+	}
+
+	/// Appends the name of a static field written outside its type, where that type is built in: the namespace, the
+	/// capitalized type and the field name spell it, as `StdByte_MIN`. Reports false for any other storage.
+	bool appendBuiltInStatic(SymbolDescriptor declared, CampWirNameText* name)
+	{
+		SymbolId owner = declared.owner;
+		const char[] source = declared.getName();
+		const char[] native = declared.getNativeName();
+		if (declared.getDeclarationForm() != SymbolDeclarationForm.OUT_OF_SCOPE_STATIC_MEMBER
+			|| (this.declares(owner) && this.symbol(owner).getKind() != SymbolKind.NAMESPACE)
+			|| native.length <= source.length + 1 || !campWirNameEndsWith(native, source)
+			|| native[native.length - source.length - 1] != '_')
+			return false;
+		const char[] space = this.declares(owner) ? this.symbol(owner).getNativeName() : default;
+		const char[] type = native[..native.length - source.length - 1];
+		if (space.length != 0 && type.length > space.length + 1 && campWirNameEquals(type[..space.length], space))
+			type = type[space.length + 1..type.length];
+		campWirNameAppendIdentifier(name, space);
+		campWirNameAppendBuiltIn(name, type);
+		campWirNameAppend(name, "_");
+		campWirNameAppendIdentifier(name, source);
+		return true;
+	}
+
+	/// Appends the name of the storage of [global]: that of the declared variable or static field, the table of a class's
+	/// virtual methods, or, for storage a function's code needs, the function and what the storage holds.
+	bool appendGlobal(LoweringGlobalDescriptor global, CampWirNameText* name)
+	{
+		if (!this.declares(global.getSymbol()))
+			return false;
+		SymbolDescriptor declared = this.symbol(global.getSymbol());
+		if (declared.getNativeName().length == 0)
+			return false;
+		if (global.getStaticField() && this.appendBuiltInStatic(declared, name))
+			return true;
+		bool table = !global.getStaticField() && declared.getKind() == SymbolKind.CLASS;
+		if (table)
+			campWirNameAppend(name, "_");
+		campWirNameAppendIdentifier(name, declared.getNativeName());
+		if (table)
+			campWirNameAppend(name, "__vt");
+		else if (!global.getStaticField())
+			campWirNameAppend(name, (uint)global.getTypedAggregate() != 0 ? "_witness" : "_literal");
+		return true;
+	}
+
+	/// Appends the name of the function that performs the atomic operation of the reserved identity [signature] declares,
+	/// which the operation and the type it works on spell: `atomicExchangeNInt`. Reports false for any other function.
+	bool appendAtomicHelper(SymbolId symbol, SemanticSignatureDescriptor signature, CampWirNameText* name)
+	{
+		IntrinsicAtomicKind operation = NONE;
+		if (!tryFindIntrinsicAtomicIdentity(this.symbol(symbol).getNativeName(), out operation))
+			return false;
+		IntrinsicAtomicValueKind value = classifyIntrinsicAtomicValue(this.types, signature.getResultType());
+		if (value == IntrinsicAtomicValueKind.NONE)
+			return false;
+		campWirNameAppend(name, operation == IntrinsicAtomicKind.EXCHANGE ? "atomicExchange" : "atomicCompareExchange");
+		campWirNameAppend(name, value == IntrinsicAtomicValueKind.SIGNED ? "NInt"
+			: value == IntrinsicAtomicValueKind.UNSIGNED ? "NUInt" : "Ptr");
+		return true;
+	}
+
+	/// Appends the C name of the function emitted for [body], the entry of an executable when [entry] is set.
+	bool appendFunction(LoweringBodyDescriptor body, bool entry, CampWirNameText* name)
+	{
+		SymbolId symbol = body.getCauseSymbol();
+		if (!this.declares(symbol) || this.symbol(symbol).getNativeName().length == 0)
+			return false;
+		LoweringBodyKind kind = body.getKind();
+		// The program's own `main` runs from the C entry, which has that name.
+		if (entry && kind == LoweringBodyKind.SOURCE && campWirNameEquals(this.symbol(symbol).getName(), "main"))
+		{
+			campWirNameAppend(name, "campmain");
+			return true;
+		}
+		// An adapter makes the function a delegate calls out of one that takes no context, or that takes its
+		// receiver in parts.
+		if (kind == LoweringBodyKind.RECEIVER_ADAPTER)
+		{
+			bool receiver = this.signatures.getSignature(body.getSemanticBody()).getParameterCount() != 0
+				&& this.signatures.getParameter(body.getSemanticBody(), 0).getKind() == SemanticParameterKind.THIS;
+			campWirNameAppend(name, receiver ? "__camp_boundReceiver_" : "__camp_delegate_");
+		}
+		SemanticSignatureDescriptor signature = this.signatures.getSignature(body.getSemanticBody());
+		// The body of an extern function only passes its arguments on to the import, which keeps the declared name.
+		bool forwards = kind == LoweringBodyKind.SOURCE
+			&& ((uint)signature.getFlags() & (uint)SemanticCallableFlags.EXTERN) != 0;
+		if (forwards && this.types != null && this.appendAtomicHelper(symbol, signature, name))
+			return true;
+		if (!this.appendImplemented(body, name))
+			return false;
+		if (forwards)
+			campWirNameAppend(name, "_importThunk");
+		else if (kind == LoweringBodyKind.VTABLE_INIT)
+			campWirNameAppend(name, "_vtableInit");
+		else if (this.repeatsDeclaredName(body))
+			campWirNameAppend(name, "_callable");
+		return true;
+	}
+}
+
+/// The name string of the function emitted for [body]: its C name, or the placeholder of a body that has none.
+internal Wstn::WirStringId campWirAddFunctionName(CampWirNaming* naming, LoweringBodyDescriptor body, bool entry,
+	Wstn::WirEmitter* emitter)
+{
+	fixed char[CAMP_WIR_NAME_CAPACITY] text = default;
+	CampWirNameText name = { text };
+	if (naming.symbols == null || naming.signatures == null || !naming.appendFunction(body, entry, &name) || name.overflowed)
+		return emitter.addString("camp.body");
+	return emitter.addString(text[..name.length]);
+}
+
+/// The name string of the struct type of [aggregate]: its C name, or the placeholder of an aggregate that has none.
+internal Wstn::WirStringId campWirAddAggregateName(CampWirNaming* naming, LoweringAggregateDescriptor aggregate,
+	Wstn::WirEmitter* emitter)
+{
+	fixed char[CAMP_WIR_NAME_CAPACITY] text = default;
+	CampWirNameText name = { text };
+	if (naming.symbols == null || naming.types == null || !naming.appendAggregate(aggregate, &name) || name.overflowed)
+		return emitter.addString("camp.aggregate");
+	return emitter.addString(text[..name.length]);
+}
+
+/// The name string of the field [index] of the image: its C name, or the placeholder of a field that has none.
+internal Wstn::WirStringId campWirAddFieldName(CampWirNaming* naming, uint index, Wstn::WirEmitter* emitter)
+{
+	fixed char[CAMP_WIR_NAME_CAPACITY] text = default;
+	CampWirNameText name = { text };
+	if (naming.symbols == null || naming.signatures == null || naming.types == null || !naming.appendField(index, &name)
+		|| name.overflowed)
+		return emitter.addString("camp.field");
+	return emitter.addString(text[..name.length]);
+}
+
+/// The name string of the storage of [global]: its C name, or the placeholder of a global that has none.
+internal Wstn::WirStringId campWirAddGlobalName(CampWirNaming* naming, LoweringGlobalDescriptor global,
+	Wstn::WirEmitter* emitter)
+{
+	fixed char[CAMP_WIR_NAME_CAPACITY] text = default;
+	CampWirNameText name = { text };
+	if (naming.symbols == null || !naming.appendGlobal(global, &name) || name.overflowed)
+		return emitter.addString("camp.static");
+	return emitter.addString(text[..name.length]);
+}
