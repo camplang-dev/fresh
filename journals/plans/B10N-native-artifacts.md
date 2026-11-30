@@ -70,9 +70,30 @@ remain passing. Generated declarations project natural Camp exports.
 6. Immediate publication explicitly supplies the selected target macro.
    Portable delivery can detect the target from compiler macros, diagnoses
    ambiguous or unsupported selections, and lists override macros in its
-   README. Compile-time layout checks catch incorrect detection.
+   README. A few compile-time checks of the detected target's basic facts,
+   such as pointer width, catch incorrect detection.
 7. The interpreter binds portable WIR at startup. Generated C binds layout
    and conditions when the C compiler compiles it.
+
+**C output direction, 2026-11-29**
+
+- Waystone semantics are C semantics. The C backend expresses WIR
+  directly in C and never uses C as a virtual machine that runs WIR.
+  Where Waystone differs from C, Waystone is fixed; generated C does
+  not work around the difference.
+- Generated C names functions, types, fields and globals from the
+  image's Camp metadata, and locals where the image records them.
+  Numbered names are only for what the compiler made up.
+- Registers are typed C locals, fields are read and written as C
+  members, stack locals are C locals and read-only data is
+  `static const`.
+- Each image is generated separately. A referenced image, the standard
+  library included, is linked as a library, with unused code stripped.
+- The C compiler owns layout. Generated C has no per-type layout checks.
+- D2 stands. Each target condition is defined once and guards whole
+  functions or blocks.
+- Output size close to the bootstrap's is measured and reported; it is
+  not yet a criterion.
 
 ## Pipeline
 
@@ -254,9 +275,12 @@ Work:
   Generate one C file per declaration origin and a module file for anything
   without an origin. Make sanitized paths and collisions deterministic.
   Emit selected source mappings as `#line` directives.
-- Emit a private header per module, using the common prelude, target
-  selection, target condition branches and per-target layout checks.
+- Emit a private header per image, using the common prelude, target
+  selection and target conditions, each defined once.
   The public-header projection is completed in B10N.10.
+- Generate each image as its own tree. A consumer declares what it uses
+  from a referenced image through that image's header and calls it by
+  name. Name, type and lay out everything as the C output direction says.
 
 Tests and completion criteria (macOS with Clang):
 
@@ -267,8 +291,12 @@ Tests and completion criteria (macOS with Clang):
   adds no C golden. The `wstn-aot` determinism tests and a comparison of the
   standard library tree's digest across hosts meet the criterion (owner,
   2026-11-29).
-- [ ] The same tree compiles warning-free for macOS x64 and arm64. Layout
-  checks compile under the explicit macro for every eligible target.
+- [ ] The same tree compiles warning-free for macOS x64 and arm64, and
+  compiles under the explicit macro for every eligible target.
+- [ ] Generated C follows the C output direction. The stage outcome
+  reports, beside the bootstrap's, the generated source and Debug binary
+  size of a hello program and the standard library's code size per
+  function at `-O0`.
 - [ ] PC-1 to PC-4 pass.
 - [ ] The `Beta-Stage: B10N.4` commit is reachable.
 
@@ -309,6 +337,8 @@ Work:
 - Compile the B10N.4 tree through the B10N.5 profiles with selected target
   macros and flags. Qualify executables, static libraries and shared
   libraries where the lane supports them.
+- Compile each referenced image to a library once and link it, stripping
+  unused code.
 - Report compiler diagnostics against generated code as Waystone defects
   with WIR provenance. Diagnose unsupported WASM capabilities early.
   Qualify WASI materialization, including the portable library's own
