@@ -246,7 +246,11 @@ Work:
 - Generate C through B10N.2 for scalar values, memory, aggregates, direct
   and indirect calls, traps, cleanup, errors and `thrown` slots, lifetimes,
   async and iterator state, atomics, native imports and callbacks.
-- Emit Waystone runtime support for traps, last error and allocator hooks.
+- Emit Waystone runtime support for traps and atomics. Last error is
+  preserved by construction, since each native import is a direct call,
+  and B10N.6 adds a Windows scenario for it. No allocator hook exists
+  until a WIR operation or the B10N.10 embedding API defines one
+  (owner, 2026-11-29).
   Generate one C file per declaration origin and a module file for anything
   without an origin. Make sanitized paths and collisions deterministic.
   Emit selected source mappings as `#line` directives.
@@ -259,7 +263,10 @@ Tests and completion criteria (macOS with Clang):
 - [ ] Compiled C and interpretation agree on results, traps, cleanup counts
   and ABI-visible values across the conformance corpus.
 - [ ] Repeated generation gives the same bytes on different hosts and for
-  every target in the set. Each C golden has one expected tree.
+  every target in the set. Each C golden has one expected tree. This stage
+  adds no C golden. The `wstn-aot` determinism tests and a comparison of the
+  standard library tree's digest across hosts meet the criterion (owner,
+  2026-11-29).
 - [ ] The same tree compiles warning-free for macOS x64 and arm64. Layout
   checks compile under the explicit macro for every eligible target.
 - [ ] PC-1 to PC-4 pass.
