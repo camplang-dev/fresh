@@ -766,6 +766,12 @@ An active frame retains the exact `FunctionVersion` that supplied its code and d
 
 A global symbol similarly resolves through a stable `GlobalSlot` or link binding containing its current storage address, type, size, placement, visibility, and module identity. This supports debugger lookup, relocation, module replacement, and targets where placement is not a flat address.
 
+A global may be flagged read-only: no code stores to it, and its storage holds its initial value for the life of the
+image, so an implementation may place it in read-only memory. The `GLOBALS` record then has a flags word whose bit 0 is
+that flag (see [container-v1.md](container-v1.md)). Its initializer, if it has one, gives the whole value: a chain of
+start-up stores is invalid, and so is `STORE.GLOBAL` to it. A store through an address computed from a read-only global
+is undefined; the verifier does not detect it.
+
 ## 13.3 Imports and exports
 
 Imports name a symbol, kind, semantic type, extension requirements, linkage, and optional version. A runtime import may bind to:
@@ -778,7 +784,7 @@ Imports name a symbol, kind, semantic type, extension requirements, linkage, and
 
 Exports expose stable function/global identities. AOT output maps them to the native object format and may generate wrappers when the external ABI differs from internal optimized calling conventions.
 
-A global that a `WIR_MODULE` import names is the storage of the provider's global of that link name: the importing module declares a global of the same shape without an initializer, and a loaded program holds one instance of the storage, in the provider. An import that names no export, an export of another kind, or a global of another shape fails the link before any initializer runs (`MISSING_IMPORT`, `IMPORT_TYPE_MISMATCH`).
+A global that a `WIR_MODULE` import names is the storage of the provider's global of that link name: the importing module declares a global of the same shape without an initializer, and a loaded program holds one instance of the storage, in the provider. An import that names no export, an export of another kind, or a global of another shape fails the link before any initializer runs (`MISSING_IMPORT`, `IMPORT_TYPE_MISMATCH`). The imported global is flagged read-only exactly when the export is; any other pairing is a global of another shape.
 
 ## 13.4 Native and interpreted interoperation
 
@@ -3856,6 +3862,8 @@ error: unsupported pointer conversion for target avr5
 The header major version changes for incompatible container or instruction semantics. Minor versions may add optional sections, optional feature bits, or reserved opcodes whose absence does not change existing meaning.
 
 Draft 0.2 advances the minor version from 0.1 for exactly this reason: it adds the `LOG` opcode (Section 31.3), the `WirLogKind` enum, and required `WirFeature.LOGGING = 6`, none of which change the meaning of a module that does not use them.
+
+Format 0.4 adds the optional flags word of a `GLOBALS` record (Section 13.2) and declares no feature. An image without a read-only global keeps the records it had; a consumer from before the change rejects the longer records by their size.
 
 ## 48.2 Feature declarations
 

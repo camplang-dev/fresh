@@ -215,7 +215,7 @@ name STRUCT "tag"
 name UNION "tag"
 name EQU integer : type
 name RODATA [ALIGN power-of-two] = byte-literal
-name GLOBAL type [= constant]
+name GLOBAL [READONLY] type [= constant]
 library alias = "native-library-name"
 extern name : convention (parameter-types) -> return-type = alias."entry-name"
 export function-name
@@ -350,8 +350,10 @@ Unspecified bytes are zero-filled. A fragment must fit within `size`, and two
 fragments may not initialize the same byte. This makes zero-fill and overlap
 errors explicit while preserving the exact final byte sequence in WIR.
 
-`GLOBAL` declares mutable module storage. Its optional initializer names an
-earlier WIR constant expression; omitted initialization is zero storage.
+`GLOBAL` declares module storage. Its optional initializer names an earlier WIR
+constant expression; omitted initialization is zero storage. `READONLY` marks a
+global that no instruction stores to; its initializer may not store addresses or
+other values at start-up.
 `LOCAL` appears in a `PROC` before `REGISTERS`, belongs to that function, and
 creates a WIR local-object record.
 

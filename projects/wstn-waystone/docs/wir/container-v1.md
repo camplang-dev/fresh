@@ -10,10 +10,10 @@ forming a native pointer.
 Producer order is the canonical v1 section order. Padding is zero. The 32-byte
 content hash is SHA-256 over the complete image with bytes 60–91 treated as
 zero; the flags field, directory, padding, and every section byte are in the
-hash domain. A reader accepts major 0 and minor versions through 1. An unknown
-required feature or required section rejects the image; an unknown optional
-section is ignored by an execution-only reader and retained by a future
-preservation-capable reader.
+hash domain. This producer writes format 0.4. A reader accepts major 0. An unknown
+required feature or required section, or a record size a section's kind does not
+allow, rejects the image; an unknown optional section is ignored by an
+execution-only reader and retained by a future preservation-capable reader.
 
 ## Header and directory
 
@@ -62,6 +62,14 @@ fixed-width DAG encoding is defined by [predicates-v1.md](predicates-v1.md).
 
 `CONDITIONS` is section kind 29 and requires the `CONDITIONS` feature. Its
 sparse association encoding is defined by [conditions-v1.md](conditions-v1.md).
+
+A `GLOBALS` record is four `u32` values: the global's ID, the string ID of its
+name, its type ID and the constant expression ID of its initializer, zero for
+none. In an image with a flagged global every record of the section is 20 bytes
+and has a fifth `u32`, the flags: bit 0 marks a read-only global and every other
+bit is zero. The section's entry size says which form its records have. A
+read-only global has no start-up store in its initializer and no `STORE.GLOBAL`
+names it.
 
 `REG_TYPES` contains four-byte `TypeId` entries. Each `FUNCTIONS` record names
 its vector with the zero-based `reg_type_first` entry index at byte offset 24

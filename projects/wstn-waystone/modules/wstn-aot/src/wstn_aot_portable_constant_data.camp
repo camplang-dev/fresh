@@ -1,0 +1,302 @@
+namespace Wstn;
+
+// Read-only data of a portable C tree. A global the image flags as read-only is a C `const` object with a static
+// initializer, and so is every `RODATA` datum. A `const` object one unit names is `static` there, defined for the
+// targets on which that unit's code reaches the name; one that several units or another image name has external linkage
+// and a declaration in its image's private header. A single translation unit defines no `static` object.
+
+// Where the C of one datum is.
+internal enum WirAotDataPlace: byte
+{
+	// A global the program may store to, which the image's initializer function fills.
+	WRITABLE,
+	// A `const` object whose naming units are not yet known.
+	UNNAMED,
+	// A `static const` object of the unit of one file.
+	UNIT,
+	// A `const` object with external linkage.
+	SHARED,
+	// A datum that only static initializers read, so it has no object of its own.
+	OMITTED,
+}
+
+internal struct WirAotPortableDatum
+{
+	WirAotDataPlace place;
+	uint file;
+	// The targets on which the code or the initializer function of the datum's unit names it.
+	ulong namedOn;
+}
+
+// The bytes of one `RODATA` datum.
+internal struct WirAotPortableBytes
+{
+	bool found;
+	uint start;
+	uint length;
+}
+
+internal WirAotPortableDatum readWirAotPortableDatum(const WirAotPortableLink* link, bool rodata, uint id)
+{
+	if (rodata)
+		return link != null && id < link.readOnlyData.length ? link.readOnlyData[id]
+			: (WirAotPortableDatum){ .place = SHARED };
+	if (link != null && id < link.globalData.length)
+		return link.globalData[id];
+	return default;
+}
+
+internal WirAotPortableBytes findWirAotPortableBytes(const byte[] rodata, uint id)
+{
+	if (rodata.length < WIR_RODATA_HEADER_SIZE)
+		return default;
+	uint count = readAotU32(rodata, 0);
+	uint dataStart = readAotU32(rodata, 4);
+	for (uint index = 0; index < count; index++)
+	{
+		nuint at = WIR_RODATA_HEADER_SIZE + (nuint)index * WIR_RODATA_RECORD_SIZE;
+		if (readAotU32(rodata, at) == id)
+			return { true, dataStart + readAotU32(rodata, at + 8), readAotU32(rodata, at + 12) };
+	}
+	return default;
+}
+
+// The elements a byte array [type] holds, or zero when it is not an array of `uchar` with a literal count.
+internal uint readWirAotByteArrayCount(const WirAotPortableLayouts* layouts, uint type)
+{
+	const byte[] bytes = layouts.types.payload();
+	nuint record;
+	nuint element;
+	if (!findWirAotPortableType(bytes, layouts.types.entryCount(), type, out record) || (WirTypeKind)bytes[record + 4] != ARRAY
+		|| !findWirAotPortableType(bytes, layouts.types.entryCount(), readAotU32(bytes, record + 8), out element)
+		|| (WirTypeKind)bytes[element + 4] != PRIMITIVE || (WirPrimitiveType)bytes[element + 5] != UCHAR)
+		return 0;
+	WirAotPortableConstant count = readWirAotPortableConstant(layouts, readAotU32(bytes, record + 12));
+	if (count.kind != LITERAL || count.data == 0 || count.data > layouts.literals.entryCount())
+		return 0;
+	const byte[] literals = layouts.literals.payload();
+	nuint at = (nuint)(count.data - 1) * WIR_CONST_LITERAL_RECORD_SIZE;
+	return readAotU32(literals, at + 12) == 0 ? readAotU32(literals, at + 8) : 0;
+}
+
+// Whether C can give a global of [type] the value of [initializer] where it defines it: no value, an integer or
+// address, or the bytes of a datum in a byte array. Any other read-only global is written as a writable one is.
+bool hasWirAotStaticInitializer(const WirAotPortableLayouts* layouts, const byte[] rodata, uint type, uint initializer)
+{
+	if (initializer == 0)
+		return true;
+	WirAotPortableConstant head = readWirAotPortableConstant(layouts, initializer);
+	if (head.kind == BYTES)
+		return head.left == 0 && readWirAotByteArrayCount(layouts, type) != 0
+			&& findWirAotPortableBytes(rodata, head.data).found;
+	WirAotValueClass held = classifyWirAotValue(layouts.types, type);
+	return !isWirAotInitializerStep(head.kind) && (held == INTEGER || held == POINTER);
+}
+
+// Records that code the targets [targets] reach names the datum. The header's declaring pass sees every function of
+// the image before a unit defines anything.
+internal void noteWirAotDatumTargets(const WirAotPortableLink* link, bool rodata, uint id, ulong targets)
+{
+	if (link == null)
+		return;
+	WirAotPortableDatum[] data = rodata ? link.readOnlyData : link.globalData;
+	if (id < data.length)
+		data[id].namedOn |= targets;
+}
+
+void nameWirAotDatum(WirAotPortableDatum[] data, uint id, uint file)
+{
+	if (id >= data.length)
+		return;
+	if (data[id].place == UNNAMED)
+		data[id] = { UNIT, file };
+	else if (data[id].place == UNIT && data[id].file != file)
+		data[id].place = SHARED;
+}
+
+// The initializer function, in the generated unit, names the datum on every target that has it.
+void nameWirAotInitialized(WirAotPortableDatum[] data, uint id)
+{
+	nameWirAotDatum(data, id, 0);
+	if (id < data.length)
+		data[id].namedOn = ulong.MAX;
+}
+
+void shareWirAotDatum(WirAotPortableDatum[] data, uint id)
+{
+	if (id < data.length && data[id].place != WRITABLE)
+		data[id].place = SHARED;
+}
+
+// Finds the record of [global] and its flags.
+bool findWirAotGlobalFlags(WirImageView image, uint global, out uint flags)
+{
+	flags = 0;
+	WirSectionView globals;
+	if (!image.findSection(GLOBALS, out globals))
+		return false;
+	const byte[] bytes = globals.payload();
+	for (uint index = 0; index < globals.entryCount(); index++)
+		if (readAotU32(bytes, (nuint)index * globals.entrySize()) == global)
+		{
+			flags = readWirGlobalFlags(globals, index);
+			return true;
+		}
+	return false;
+}
+
+// Decides the place of every datum of the image at [ordinal] from what its own code and initializers name. Returns false
+// when memory runs out.
+bool planWirAotImageConstants(const WirAotPortableInput* input, WirAotPortableLink* link, within allocator)
+{
+	const byte[] bytes = { .elements = input.image.bytes, .length = input.image.length };
+	WirImageView image = readWirImage(bytes).image;
+	WirSectionView globals = default;
+	WirSectionView rodata = default;
+	WirSectionView types = default;
+	WirSectionView expressions = default;
+	WirSectionView literals = default;
+	image.findSection(TYPES, out types);
+	image.findSection(CONST_EXPR, out expressions);
+	image.findSection(CONST_LITERALS, out literals);
+	image.findSection(GLOBALS, out globals);
+	WirAotPortableLayouts tables = { .types = types, .expressions = expressions, .literals = literals };
+	const byte[] data = default;
+	uint dataCount = 0;
+	if (image.findSection(RODATA, out rodata) && rodata.payload().length >= WIR_RODATA_HEADER_SIZE)
+	{
+		data = rodata.payload();
+		for (uint index = 0; index < readAotU32(data, 0); index++)
+		{
+			uint id = readAotU32(data, WIR_RODATA_HEADER_SIZE + (nuint)index * WIR_RODATA_RECORD_SIZE);
+			if (id > dataCount)
+				dataCount = id;
+		}
+	}
+	link.globalData = within (link.allocator) new WirAotPortableDatum[globals.entryCount() + 1];
+	link.readOnlyData = within (link.allocator) new WirAotPortableDatum[(nuint)dataCount + 1];
+	bool[] copied = new bool[(nuint)dataCount + 1] { ? } finally delete;
+	if (link.globalData.elements == null || link.readOnlyData.elements == null || copied.elements == null)
+		return false;
+	for (nuint id = 0; id < link.globalData.length; id++)
+		link.globalData[id] = default;
+	for (nuint id = 0; id < link.readOnlyData.length; id++)
+	{
+		link.readOnlyData[id] = { .place = UNNAMED };
+		copied[id] = false;
+	}
+	const byte[] records = globals.payload();
+	for (uint index = 0; index < globals.entryCount(); index++)
+	{
+		nuint at = (nuint)index * globals.entrySize();
+		uint id = readAotU32(records, at);
+		if (id < link.globalData.length && (readWirGlobalFlags(globals, index) & WIR_GLOBAL_FLAG_READONLY) != 0
+			&& (isWirAotImportedGlobal(link, id)
+				|| hasWirAotStaticInitializer(&tables, data, readAotU32(records, at + 8), readAotU32(records, at + 12))))
+			link.globalData[id].place = UNNAMED;
+	}
+	WirSectionView functions;
+	WirSectionView section;
+	if (image.findSection(FUNCTIONS, out functions) && image.findSection(CODE, out section))
+	{
+		WirCodeView code = image.codeView(section);
+		for (uint index = 0; index < functions.entryCount(); index++)
+		{
+			WirAotFunctionInfo function = readAotFunctionInfo(functions, index);
+			if (function.codeCount == 0)
+				continue;
+			uint file = readWirAotPortableUnitFile(image, WirOriginKind.FUNCTION, function.id.raw());
+			for (uint pc = 0; pc < function.codeCount; pc++)
+			{
+				WirInstruction instruction = code.instructionAt(function.codeFirst + pc);
+				WirOpcode opcode = (WirOpcode)instruction.opcode();
+				if (opcode == ADDR_RODATA)
+					nameWirAotDatum(link.readOnlyData, (uint)instruction.bx(), file);
+				else if (isWirAotPortableGlobalOpcode(opcode))
+					nameWirAotDatum(link.globalData, (uint)instruction.bx(), file);
+			}
+		}
+	}
+	// The initializer function, in the generated unit, names what the writable globals start with.
+	for (uint index = 0; index < globals.entryCount(); index++)
+	{
+		nuint at = (nuint)index * globals.entrySize();
+		uint id = readAotU32(records, at);
+		uint chain = readAotU32(records, at + 12);
+		bool constant = id < link.globalData.length && link.globalData[id].place != WRITABLE;
+		for (uint steps = 0; chain != 0 && steps <= tables.expressions.entryCount(); steps++)
+		{
+			WirAotPortableConstant step = readWirAotPortableConstant(&tables, chain);
+			if (step.kind == BYTES && step.data < link.readOnlyData.length)
+			{
+				if (constant)
+					copied[step.data] = true;
+				else
+					nameWirAotInitialized(link.readOnlyData, step.data);
+			}
+			else if (!isWirAotInitializerStep(step.kind))
+				break;
+			else if (step.kind == GLOBAL_ADDRESS || step.kind == INIT_GLOBAL_ADDRESS)
+				nameWirAotInitialized(link.globalData, step.data);
+			chain = step.left;
+		}
+	}
+	WirSectionView exports;
+	if (image.findSection(EXPORTS, out exports))
+		for (uint index = 0; index < exports.entryCount(); index++)
+		{
+			nuint at = (nuint)index * WIR_EXPORT_RECORD_SIZE;
+			if ((WirSymbolKind)exports.payload()[at + 4] == SYMBOL_GLOBAL)
+				shareWirAotDatum(link.globalData, readAotU32(exports.payload(), at + 16));
+		}
+	for (nuint id = 0; id < link.readOnlyData.length; id++)
+		if (link.readOnlyData[id].place == UNNAMED && copied[id])
+			link.readOnlyData[id].place = OMITTED;
+	return true;
+}
+
+// Decides where the read-only data of every image is. An imported global is read-only exactly when its provider's is; an
+// image that disagrees is reported. Returns false when memory runs out.
+internal bool planWirAotPortableConstants(const WirAotPortableInput[] inputs, WirAotPortableLink[] links,
+	WirDiagnosticList* diagnostics, within allocator)
+{
+	for (uint index = 0; index < inputs.length; index++)
+		if (!planWirAotImageConstants(&inputs[index], &links[index]))
+			return false;
+	for (uint index = 0; index < inputs.length; index++)
+	{
+		const byte[] bytes = { .elements = inputs[index].image.bytes, .length = inputs[index].image.length };
+		WirImageView image = readWirImage(bytes).image;
+		for (uint id = 0; id < links[index].globals.length; id++)
+		{
+			if (!isWirAotImportedGlobal(&links[index], id))
+				continue;
+			uint provider = links[index].globals[id].image - 1;
+			uint target = links[index].globals[id].id;
+			const byte[] providerBytes = { .elements = inputs[provider].image.bytes, .length = inputs[provider].image.length };
+			uint flags;
+			uint providerFlags;
+			if (!findWirAotGlobalFlags(image, id, out flags)
+				|| !findWirAotGlobalFlags(readWirImage(providerBytes).image, target, out providerFlags)
+				|| flags != providerFlags)
+			{
+				diagnostics.add({ ERROR, UNRESOLVED_IMPORT, { RECORD, GLOBALS, (WirFunctionId)0, id, 0 } });
+				continue;
+			}
+			// The provider decides: a read-only global it cannot initialize where it defines it stays writable.
+			shareWirAotDatum(links[provider].globalData, target);
+			if (target < links[provider].globalData.length && id < links[index].globalData.length)
+				links[index].globalData[id] = links[provider].globalData[target];
+		}
+	}
+	for (uint index = 0; index < inputs.length; index++)
+	{
+		for (nuint id = 0; id < links[index].globalData.length; id++)
+			if (links[index].globalData[id].place == UNNAMED)
+				links[index].globalData[id].place = SHARED;
+		for (nuint id = 0; id < links[index].readOnlyData.length; id++)
+			if (links[index].readOnlyData[id].place == UNNAMED)
+				links[index].readOnlyData[id].place = SHARED;
+	}
+	return true;
+}
