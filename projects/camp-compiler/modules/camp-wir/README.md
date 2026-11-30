@@ -153,8 +153,10 @@ Given the declarations, the signature set and the type system, the name string o
 struct type and field record is the name that declaration has in the C the bootstrap compiler generates
 (`camp_wir_names.camp`), so a C view of the image needs no Camp tables to spell it. A record the
 compiler makes takes the name of the declaration it serves and a suffix, such as `_asyncResume`,
-`_literal` or `_array`. Names are not unique: a consumer that needs unique identifiers numbers the
-repeats. Without that information a record keeps a placeholder (`camp.body`, `camp.static`,
+`_literal` or `_array`. The fields of an async frame that
+receive what an `await` site delivers are `await<n>_result` and `await<n>_error`, and a frame keeps a
+`sizeof`, `typenameof` or `vtableof` parameter under the parameter's name. Names are not unique: a
+consumer that needs unique identifiers numbers the repeats. Without that information a record keeps a placeholder (`camp.body`, `camp.static`,
 `camp.aggregate` or `camp.field`). Locals and registers have no names.
 
 ## Module loading contract (B9.3)
