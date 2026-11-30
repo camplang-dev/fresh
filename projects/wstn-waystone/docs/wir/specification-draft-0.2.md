@@ -1784,19 +1784,21 @@ These instructions support C99 VLAs and source extensions such as `alloca`. A pr
 ## 23.10 `ALLOCA.BYTES`
 
 ```text
-ALLOCA.BYTES rA, rB, rC
+ALLOCA.BYTES rA, rB, #alignment
 ```
 
-Allocates `rB` target bytes with alignment `rC` in the current frame's dynamic allocation area and stores the resulting pointer in `rA`.
+Allocates `rB` target bytes in the current frame's dynamic allocation area and stores the resulting pointer in `rA`. The encoded C field is an immediate alignment request. Use `0` to leave alignment unspecified. The baseline interpreter supports this form and uses its default stack alignment.
 
 Requirements:
 
 - `rB` is a nonnegative target-sized integer;
-- `rC` is a positive power-of-two target-sized integer accepted by the target;
+- a nonzero alignment request requires explicit support from the selected target implementation;
 - the destination pointer's address space/flavour is the target's dynamic-local storage class; and
 - size multiplication and alignment rounding performed by the producer must have defined semantics.
 
 Allocation failure raises a defined runtime failure unless the selected runtime profile maps it to another documented behaviour.
+
+Each allocation begins with all bytes set to zero, including when it reuses stack storage after `STACK.RESET` or a return.
 
 ## 23.11 `ALLOCA.TYPE`
 
@@ -1805,6 +1807,8 @@ ALLOCA.TYPE rA, #type
 ```
 
 Allocates one object of the bound type using its size and alignment. The type must be complete and layoutable at binding time. For a runtime-sized VLA, the producer uses `ALLOCA.BYTES` after computing the runtime size.
+
+The allocated bytes begin at zero, as with `ALLOCA.BYTES`.
 
 ## 23.12 `ASSUME`
 
@@ -1826,7 +1830,7 @@ LOAD rA, rB
 
 Loads one scalar object of `rA`'s type from the address in `rB`.
 
-The pointer type of `rB` must designate a compatible object type in the default access class for that pointer. The operation applies target byte order, scalar representation, alignment, address-space rules, and trap-representation semantics.
+The value in `rB` must designate a compatible object in the default access class for that pointer. The receiver may have a generic data-pointer type such as `void*` or `byte*`. The type of `rA` determines the scalar access. The operation applies target byte order, scalar representation, alignment, address-space rules, and trap-representation semantics.
 
 Undefined behaviour includes an invalid pointer, insufficient object bounds, prohibited misalignment, lifetime violation, incompatible typed access, or read of an indeterminate/trap representation where the C rules do not permit it.
 
@@ -1874,6 +1878,8 @@ Computes the address of a named field within the aggregate object addressed by `
 
 The result is a pointer to the field type with the correct address space and pointer flavour. It is undefined if `rB` does not designate a live compatible aggregate or permitted one-past/subobject state.
 
+The receiver may have a generic data-pointer type such as `void*` or `byte*`. The field descriptor supplies the aggregate and field types.
+
 The field identity remains visible to the AOT compiler, which may preserve alias and object-path information before lowering it to a byte offset.
 
 ## 24.6 `LOAD.FIELD` and `STORE.FIELD`
@@ -1885,7 +1891,7 @@ STORE.FIELD rA, rB, #field_access8
 
 These fuse `ADDR.FIELD` with a scalar load or store. They are interpreter-friendly semantic superinstructions and remain decomposable for AOT.
 
-The descriptor identifies the field. The value register type must match the field's scalar type. Aggregate fields use `ADDR.FIELD` plus `OBJECT.COPY`; bit-fields use the dedicated bit-field operations.
+The descriptor identifies the field. As with `ADDR.FIELD`, the receiver may have a generic data-pointer type such as `void*` or `byte*`. The value register type must match the field's scalar type. Aggregate fields use `ADDR.FIELD` plus `OBJECT.COPY`; bit-fields use the dedicated bit-field operations.
 
 ## 24.7 `LOAD.BITFIELD`
 
@@ -2004,6 +2010,8 @@ MUL.S rA, rB, rC
 ```
 
 Compute the signed mathematical result. If it is not representable in the destination signed type, behaviour is undefined. A checked interpreter traps; an AOT compiler may attach no-signed-wrap semantics.
+
+For address calculations on a flat target, `rB` and `rC` may also hold pointer-class values in the target's integer address representation. `rA` may have an integer type that can represent the result. The target's pointer and object rules apply to any subsequent memory access.
 
 ```text
 ADD.W rA, rB, rC
@@ -2421,7 +2429,7 @@ Returns from a void function or from a function whose aggregate result has alrea
 RET.OBJECT rA
 ```
 
-`rA` is an address to a complete object of the function's aggregate return type in callee storage. The interpreter copies that object to the caller-provided aggregate result destination recorded by the call. It then pops the frame.
+`rA` holds the address of a complete object of the function's aggregate return type in callee storage. The interpreter places the address in the caller's call-base result register and rewinds the callee's stack. The returned bytes remain readable until the caller next allocates on that stack, including through a call that allocates frame storage. The caller copies the bytes into its own storage before that allocation.
 
 This is a semantic MIR convention only. AOT backends may return small aggregates in registers, use an ABI hidden result pointer, or apply any other native classification.
 
@@ -3665,8 +3673,7 @@ STACK.MARK  r10
 SEXT        r11, r0                  /* target-sized n */
 LOAD.BC     r12, #sizeof_c_int
 MUL.W       r13, r11, r12            /* checked/assumed valid size */
-LOAD.BC     r14, #alignof_c_int
-ALLOCA.BYTES r15, r13, r14
+ALLOCA.BYTES r15, r13, #0
 /* r15 is pointer to first element */
 ...
 STACK.RESET r10
