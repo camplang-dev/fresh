@@ -32,7 +32,7 @@ D1 to D12 together; a change to any of them is a change to this document first.
 ### D1. Repository forms
 
 **Decision.** Two forms, one layout: a **directory feed** (a local or network-share directory) and a **static HTTPS feed**
-(the same directory served read-only over HTTPS). A feed is read through `--use-source NAME=LOCATION`, where LOCATION is a
+(the same directory served read-only over HTTPS). A feed is read through `--use-source NAME LOCATION`, where LOCATION is a
 path or an `https://` URL. The layout is the one of proposal 019:
 
 ```text
@@ -189,7 +189,7 @@ nothing, not even a scratch file. Build, run, test and the editor are always off
 | `packages.ini` (lock) | the consuming project's root | yes |
 | installed packages | `<project-root>/cache/pkg/<name>/<version>/` | no |
 | feed state (serials) | the user cache, `cache/feeds/<source-name>` | no |
-| sources | `--use-source` lines in a build file, or the user's global configuration | build file yes |
+| sources | `--use-source` options in commands, build files, source preludes, or global configuration | build file yes |
 | tokens | the environment only | never |
 
 The compiler-root `cache/pkg` of the bootstrap is not read: the standard library is the compiler's own image
@@ -216,7 +216,7 @@ and tells the user to run `campc restore` to complete it. Source names are never
 | Spelling | Meaning | Writes |
 |---|---|---|
 | `--use NAME[@REQUEST]` | a package dependency of a project (build file or command line) | nothing |
-| `--use-source NAME=LOCATION` | a named source (path or `https://`), local configuration | nothing |
+| `--use-source NAME [LOCATION]` | a named source (path or `https://`), local configuration. The command line requires `LOCATION`. | nothing |
 | `campc restore PROJECT [--upgrade [NAME[@REQUEST]]] [--offline] [--dry-run]` | resolve, verify and install, then write the lock | cache, `packages.ini` |
 | `campc package PROJECT [-o DIR] [--dry-run]` | build and pack the project's archive from its `package.ini` | the archive in DIR |
 | `campc package publish ARCHIVE --to FEED` | add an archive to a directory feed: archive, then catalog, atomically | the feed |

@@ -5,12 +5,32 @@ internal inline uint CAMP_CLI_MAX_RESTORE_SOURCES = 16;
 
 internal bool campCliRestoreIsOption(const char[] text) => text.length != 0 && text[0] == '-';
 
-/// Runs `campc restore PROJECT.campbuild [--use-source NAME=LOCATION]... [--upgrade [NAME]] [--offline] [--dry-run]`.
+/// Checks the exact two operands required by the command-line form of `--use-source`.
+internal bool hasCampCliPackageSourceOperands(string[] args, nuint index, within allocator)
+{
+	if (index + 2 >= args.length)
+		return false;
+	fixed BuildArgument[3] arguments = {
+		{ args[index], default }, { args[index + 1], default }, { args[index + 2], default },
+	};
+	BuildArgumentParseResult parsed = parseBuildArguments(arguments[..]);
+	return parsed.succeeded() && parsed.kind == PACKAGE_SOURCE;
+}
+
+const char[] campCliRestoreUsage() =>
+	"Usage: campc restore PROJECT.campbuild [--use-source NAME LOCATION] [--upgrade [NAME]] [--offline] [--dry-run]";
+
+/// Runs `campc restore PROJECT.campbuild [--use-source NAME LOCATION]... [--upgrade [NAME]] [--offline] [--dry-run]`.
 /// @remarks The one command that downloads or installs packages and writes `packages.ini` and `cache/`; build, run, test and
 /// the editor never do (`journals/PACKAGE_CONTRACT_DESIGN.md`, sections 1 and 6). The `--use` lines of the root build file name
 /// the packages; every conditional alternative is locked, so a lock serves any configuration.
 internal CampCliResult runCampCliRestore(string[] args, CampCliWriters writers, within allocator)
 {
+	if (args.length == 1 && (campCliTextEquals(args[0], "--help") || campCliTextEquals(args[0], "-h")))
+	{
+		writers.output.writeLine(campCliRestoreUsage());
+		return { 0, OK };
+	}
 	const char[] project = default;
 	fixed PackageSourceSpec[CAMP_CLI_MAX_RESTORE_SOURCES] sources = default;
 	uint sourceCount = 0;
@@ -43,23 +63,13 @@ internal CampCliResult runCampCliRestore(string[] args, CampCliWriters writers, 
 		}
 		else if (campCliTextEquals(argument, "--use-source"))
 		{
-			if (index + 1 >= args.length)
+			if (sourceCount == sources.length || !hasCampCliPackageSourceOperands(args, index))
 			{
-				writers.error.write("campc: error: --use-source takes NAME=LOCATION");
-				writers.error.newLine();
+				writers.error.writeLine("campc: error: --use-source takes NAME LOCATION, at most 16 times");
 				return { 2, INVALID_ARGUMENT };
 			}
-			index++;
-			const char[] spec = args[index];
-			nuint separator = 0;
-			while (separator < spec.length && spec[separator] != '=') separator++;
-			if (separator == 0 || separator + 1 >= spec.length || sourceCount == sources.length)
-			{
-				writers.error.write("campc: error: --use-source takes NAME=LOCATION, at most 16 times");
-				writers.error.newLine();
-				return { 2, INVALID_ARGUMENT };
-			}
-			sources[sourceCount++] = { spec[..separator], spec[separator + 1..] };
+			sources[sourceCount++] = { args[index + 1], args[index + 2] };
+			index += 2;
 		}
 		else if (campCliRestoreIsOption(argument))
 		{
@@ -79,28 +89,170 @@ internal CampCliResult runCampCliRestore(string[] args, CampCliWriters writers, 
 	}
 	if (project.length == 0 || !campCliTextEndsWith(project, ".campbuild"))
 	{
-		writers.error.write("campc: error: restore takes one PROJECT.campbuild. Usage: campc restore PROJECT.campbuild [--use-source NAME=LOCATION] [--upgrade [NAME]] [--offline] [--dry-run]");
-		writers.error.newLine();
+		writers.error.writeLine("campc: error: restore takes one PROJECT.campbuild");
+		writers.error.writeLine(campCliRestoreUsage());
 		return { 2, INVALID_ARGUMENT };
 	}
-	string projectPath = copyCampCliText(project) finally delete;
-	uint textLength = 0;
-	IoError readError = default;
-	string buildText = projectPath == null ? null : readCampCliBuildText(projectPath, out textLength, out readError) finally delete;
-	if (buildText == null)
+	return restoreCampCliProject(project, sources[..sourceCount], upgrade, upgradeName, offline, dryRun, writers);
+}
+
+// Retains resolved feed locations until the restore has consumed them.
+struct CampCliRestoreSources
+{
+	fixed PackageSourceSpec[256] entries;
+	fixed escaped string[256] names;
+	fixed escaped string[256] locations;
+	uint count;
+}
+
+bool collectCampCliRestoreDirectives(
+	BuildGraph* graph,
+	CampCliBuildUniverse* universe,
+	CampCliRestoreSources* sources,
+	CharWriter references,
+	bool collectUses,
+	within allocator)
+{
+	for (uint moduleIndex = 0; moduleIndex < graph.getModuleCount(); moduleIndex++)
 	{
-		writers.error.write("campc: error: restore cannot read ");
-		writers.error.write(project);
-		writers.error.newLine();
-		return { 1, FAILED };
+		BuildModuleDescriptor module = graph.getModule(moduleIndex);
+		if (module.buildPath.compareTo(universe.getRootBuildPath()) != 0)
+			continue;
+		string physical = universe.findPhysicalPath(module.buildPath);
+		string directory = physical == null ? null : campCliParentPath(physical) finally delete;
+		if (directory == null)
+			return false;
+		for (uint index = 0; index < graph.getDirectiveCount(moduleIndex); index++)
+		{
+			BuildDirectiveDescriptor directive = graph.getDirective(moduleIndex, index);
+			if (collectUses && directive.kind == PACKAGE_REFERENCE)
+			{
+				references.write("--use ");
+				references.writeLine(directive.value);
+			}
+			if (directive.kind != PACKAGE_SOURCE || directive.packageSourceLocation == null)
+				continue;
+			if (sources.count == sources.entries.length)
+				return false;
+			const char[] location = directive.packageSourceLocation;
+			string resolved = isPackageNetworkSource(location) || campCliIsAbsolutePath(location)
+				? copyCampCliText(location) : campCliJoinPath(directory, location);
+			string name = copyCampCliText(directive.value);
+			if (name == null || resolved == null)
+			{
+				delete name;
+				delete resolved;
+				return false;
+			}
+			uint slot = sources.count++;
+			sources.entries[slot] = { name, resolved };
+			sources.names[slot] = name;
+			sources.locations[slot] = resolved;
+		}
+		break;
 	}
+	return true;
+}
+
+bool collectCampCliRestoreBuild(
+	Workspace* workspace,
+	TargetCatalog* catalog,
+	const char[] project,
+	CampCliRestoreSources* sources,
+	CharWriter references,
+	bool collectUses,
+	CharWriter error,
+	within allocator)
+{
+	CampCliBuildUniverse* universe = null;
+	BuildModelLoadResult loaded = loadCampCliBuildModel(workspace, project, out universe, catalog);
+	finally
+	{
+		delete universe;
+		delete loaded.graph;
+		delete loaded.diagnostics;
+	}
+	if (!loaded.succeeded())
+	{
+		string directory = campCliParentPath(project) finally delete;
+		writeCampCliCompilationDiagnostics(error, loaded.diagnostics, loaded.graph, universe, directory);
+		if (loaded.diagnostics == null || loaded.diagnostics.getDiagnosticCount() == 0)
+			writeCampCliBuildInputFailure(error, project, loaded.status);
+		return false;
+	}
+	if (!collectCampCliRestoreDirectives(loaded.graph, universe, sources, references, collectUses))
+	{
+		error.writeLine("campc: could not collect package sources");
+		return false;
+	}
+	return true;
+}
+
+escaped string campCliPackageConfigurationHome(within allocator)
+{
+	fixed char[2048] buffer = default;
+	nuint length = Env.getVariable("CAMP_HOME", buffer: buffer[..]);
+	if (length != 0)
+		return copyCampCliText(buffer[..length]);
+	length = Env.getExecutablePath(buffer: buffer[..]);
+	if (length == 0)
+		return null;
+	string bin = campCliParentPath(buffer[..length]) finally delete;
+	return bin == null ? null : campCliParentPath(bin);
+}
+
+CampCliResult restoreCampCliProject(
+	const char[] project,
+	PackageSourceSpec[] commandSources,
+	bool upgrade,
+	const char[] upgradeName,
+	bool offline,
+	bool dryRun,
+	CampCliWriters writers,
+	within allocator)
+{
+	CompilerServiceCreateResult created = CompilerService.begin({ .profile = BATCH_LEGACY });
+	if (!created.succeeded())
+		return { 1, created.status };
+	CompilerService* service = created.service finally delete;
+	WorkspaceCreateResult opened = service.createWorkspace();
+	if (!opened.succeeded())
+		return { 1, opened.status };
+	Workspace* workspace = opened.workspace finally delete;
+	List<char>* references = new List<char>() finally delete;
+	if (references == null)
+		return { 1, RESOURCE_LIMIT };
+	CampCliRestoreSources sources = default;
+	finally
+	{
+		for (uint index = 0; index < sources.count; index++)
+		{
+			delete sources.names[index];
+			delete sources.locations[index];
+		}
+	}
+	string home = campCliPackageConfigurationHome() finally delete;
+	string baseConfig = home == null ? null : campCliJoinPath(home, "base.campbuild") finally delete;
+	string globalConfig = home == null ? null : campCliJoinPath(home, "global.campbuild") finally delete;
+	TargetCatalog* catalog = service.getTargetCatalog();
+	if ((baseConfig != null && FileSystem.exists(baseConfig)
+			&& !collectCampCliRestoreBuild(workspace, catalog, baseConfig, &sources, references.CharWriter, false, writers.error))
+		|| (globalConfig != null && FileSystem.exists(globalConfig)
+			&& !collectCampCliRestoreBuild(workspace, catalog, globalConfig, &sources, references.CharWriter, false, writers.error))
+		|| !collectCampCliRestoreBuild(workspace, catalog, project, &sources, references.CharWriter, true, writers.error))
+		return { 1, FAILED };
+	if (sources.count + commandSources.length > sources.entries.length)
+		return { 1, RESOURCE_LIMIT };
+	for (nuint index = 0; index < commandSources.length; index++)
+		sources.entries[sources.count + index] = commandSources[index];
 	string directory = campCliParentPath(project) finally delete;
 	if (directory == null)
 		return { 1, RESOURCE_LIMIT };
+	char[] useLines = references.takeBuffer() finally delete;
 	PackageRestoreRequest request = {
 		.projectDirectory = directory,
-		.buildText = { .elements = buildText, .length = textLength },
-		.sources = sources[..sourceCount],
+		.buildText = useLines,
+		.sources = sources.entries[..sources.count + commandSources.length],
 		.upgrade = upgrade,
 		.upgradeName = upgradeName,
 		.offline = offline,
