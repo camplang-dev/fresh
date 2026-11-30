@@ -1947,10 +1947,12 @@ The type determines size, alignment, address spaces, and whether a special copy 
 ## 24.11 `OBJECT.ZERO`
 
 ```text
-OBJECT.ZERO rA, #type
+OBJECT.ZERO #local
 ```
 
-Initializes the object at `rA` to the C semantic zero-initialized state for the referenced type. This is not necessarily equivalent to filling all bytes with zero because a pointer member may have a non-zero null representation or a target may define other non-zero semantic zero representations.
+`Bx` is the ID of one of the current function's local objects. `A` is zero and the instruction reads no register.
+
+Initializes that local object to the C semantic zero-initialized state for its type. This is not necessarily equivalent to filling all bytes with zero because a pointer member may have a non-zero null representation or a target may define other non-zero semantic zero representations.
 
 The binder may reduce this to `memset(0)` only when the complete bound type has an all-bits-zero zero representation.
 
