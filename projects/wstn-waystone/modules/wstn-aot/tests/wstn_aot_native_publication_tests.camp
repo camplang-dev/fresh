@@ -1,4 +1,4 @@
-requires (TEST_MODULE && (SYSABI_DARWIN || SYSABI_GLIBC));
+requires (TEST_MODULE && (SYSABI_DARWIN || SYSABI_GLIBC || OS_WINDOWS));
 
 namespace Wstn;
 
@@ -60,12 +60,21 @@ const char[] aotNativeHostTarget()
 {
 	if (configured(SYSABI_DARWIN))
 		return "macos-x64";
-	// A 64-bit test process publishes 32-bit glibc programs when the lane asks for them.
+	// A 64-bit test process publishes 32-bit programs when the lane asks for them.
 	fixed char[16] value = default;
 	char[] buffer = { .elements = &value[0], .length = 16 };
 	uint count = (uint)Env.getVariable("WSTN_FIXTURE_ARCH", buffer: buffer);
 	bool narrow = configured(ARCH_X86) || (count == 3 && value[0] == 'x' && value[1] == '8' && value[2] == '6');
+	if (configured(OS_WINDOWS))
+		return narrow ? "windows-x86" : "windows-x64";
 	return narrow ? "linux-x86-glibc" : "linux-x64-glibc";
+}
+
+const char[] aotNativeLibraryName(TargetAotArtifactKind kind)
+{
+	if (!configured(OS_WINDOWS))
+		return "library";
+	return kind == TargetAotArtifactKind.SHARED_LIBRARY ? "library.dll" : "library.lib";
 }
 
 // Publishes one image for the target named [targetName] and returns the publication, which the caller deletes.
@@ -122,25 +131,98 @@ WirAotNativePublication* publishAotNativeFixture(const byte[] image, const char[
 	byte[] image = makeAotPortableNativeFixture(allocator) finally delete;
 	List<byte>* bytes = new List<byte>() finally delete;
 	AotNativeSink sink = { bytes };
+	const char[] name = configured(OS_WINDOWS) ? "app.exe" : "app";
+	const char[] built = configured(OS_WINDOWS) ? "/tmp/wstn-aot-tests/publish/executable/out/app.exe"
+		: "/tmp/wstn-aot-tests/publish/executable/out/app";
 	// The second run reuses the work directory.
 	for (uint run = 0; run < 2; run++)
 	{
 		bytes.clear();
 		// Workaround BUG-661: an assertion raised in a helper is lost when its result is read inside assert(...).
-		WirAotNativePublication* publication = publishAotNativeFixture(image, aotNativeHostTarget(), EXECUTABLE, "app",
+		WirAotNativePublication* publication = publishAotNativeFixture(image, aotNativeHostTarget(), EXECUTABLE, name,
 			"/tmp/wstn-aot-tests/publish/executable", default, null, default, &sink, allocator) finally delete;
 		TargetAotStatus outcome = publication.outcome();
 		assert(outcome == TargetAotStatus.OK);
 		assert(sink.opened == run + 1 && sink.committed == run + 1 && sink.aborted == 0);
-		AotNativeBuiltBytes built = { bytes };
-		ToolchainChunkWriter compared = { &built, (ToolchainWriteChunk)(fn*)compareAotNativeChunk, default };
-		assert(streamToolchainFile(aotCompileText("/tmp/wstn-aot-tests/publish/executable/out/app"), &compared) == TargetAotStatus.OK);
-		assert(!built.differs && built.matched != 0 && built.matched == bytes.getLength());
+		AotNativeBuiltBytes state = { bytes };
+		ToolchainChunkWriter compared = { &state, (ToolchainWriteChunk)(fn*)compareAotNativeChunk, default };
+		assert(streamToolchainFile(aotCompileText(built), &compared) == TargetAotStatus.OK);
+		assert(!state.differs && state.matched != 0 && state.matched == bytes.getLength());
 	}
-	TargetAotText[] command = { aotCompileText("/tmp/wstn-aot-tests/publish/executable/out/app") };
+	TargetAotText[] command = { aotCompileText(built) };
 	ToolchainRunResult ran = runToolchainProcess(command.elements, 1, aotCompileText("/tmp/wstn-aot-tests/publish/executable/run.txt"),
 		allocator);
 	assert(ran.status == ToolchainRunStatus.EXITED_NONZERO && ran.code == 56);
+}
+
+// `main` sets the calling thread's last error through kernel32, exchanges a global through the runtime's atomic and
+// returns the value kernel32 then reads back.
+escaped byte[] makeAotNativeLastErrorFixture(within allocator, thrown Assertion*)
+{
+	WirEmitter* emitter = new WirEmitter() finally delete;
+	emitter.beginModule({ true });
+	WirTypeId intType = emitter.addPrimitiveType(C_INT);
+	WirTypeId voidType = emitter.addPrimitiveType(VOID);
+	WirTypeId naturalType = emitter.addPrimitiveType(NINT);
+	WirTypeId naturalPointer = emitter.addPointerType(naturalType);
+	WirStringId runtime = emitter.addString("c");
+	WirStringId system = emitter.addString("kernel32");
+	WirConstExprId initializer = emitter.addLiteralExpr(emitter.addIntLiteral(naturalType, 3), naturalType);
+	WirGlobalId cell = emitter.addGlobal(emitter.addString("cell"), naturalType, initializer);
+	WirFunctionId entry = emitter.addFunctionPrototype(emitter.addString("main"), intType, 0);
+	emitter.setFunctionSignature(entry, intType, default, 0);
+	WirFunctionId set = emitter.addFunctionPrototype(emitter.addString("SetLastError"), voidType, 1);
+	emitter.setFunctionSignature(set, voidType, { intType }, 0);
+	WirFunctionId get = emitter.addFunctionPrototype(emitter.addString("GetLastError"), intType, 0);
+	emitter.setFunctionSignature(get, intType, default, 0);
+	WirFunctionId exchange = emitter.addFunctionPrototype(emitter.addString("exchange"), naturalType, 2);
+	emitter.setFunctionSignature(exchange, naturalType, { naturalPointer, naturalType }, 0);
+	assert(!emitter.addNativeLibraryImport(system, emitter.addString("SetLastError"), set, STDCALL).isNone());
+	assert(!emitter.addNativeLibraryImport(system, emitter.addString("GetLastError"), get, STDCALL).isNone());
+	assert(!emitter.addNativeLibraryImport(runtime, emitter.addString("__intrinsic_atomic_exchange"), exchange, CDECL).isNone());
+	WirCallsiteId setting = emitter.addCallsite(entry, 0, 1, voidType);
+	WirCallsiteId swapping = emitter.addCallsite(entry, 1, 2, naturalType);
+	WirCallsiteId reading = emitter.addCallsite(entry, 4, 0, intType);
+	emitter.beginFunction(entry, 5, 0);
+	emitter.setRegisterType(0, intType);
+	emitter.setRegisterType(1, naturalPointer);
+	emitter.setRegisterType(2, naturalType);
+	emitter.setRegisterType(3, naturalType);
+	emitter.setRegisterType(4, intType);
+	emitter.emit(makeWirAsBx(LDI16, 0, 77));
+	emitter.emit(makeWirABC(CALL_D, 0, (byte)set.raw(), (byte)setting.raw()));
+	emitter.emit(makeWirABx(ADDR_GLOBAL, 1, (ushort)cell.raw()));
+	emitter.emit(makeWirAsBx(LDI16, 2, 40));
+	emitter.emit(makeWirABC(CALL_D, 3, (byte)exchange.raw(), (byte)swapping.raw()));
+	emitter.emit(makeWirABC(CALL_D, 4, (byte)get.raw(), (byte)reading.raw()));
+	emitter.emit(makeWirABC(RET, 4, 0, 0));
+	emitter.finishFunction();
+	WirEmitResult emitted = emitter.finish();
+	assert(emitted.succeeded());
+	return emitted.bytes;
+}
+
+@test void aotNativePublicationKeepsTheLastErrorBetweenImportsOnWindows(within Allocator* allocator, thrown Assertion*)
+{
+	byte[] image = makeAotNativeLastErrorFixture(allocator) finally delete;
+	List<byte>* bytes = new List<byte>() finally delete;
+	AotNativeSink sink = { bytes };
+	// Workaround BB-B5: a conditional argument takes the next argument with it.
+	const char[] target = configured(OS_WINDOWS) ? aotNativeHostTarget() : "windows-x64";
+	WirAotNativePublication* publication = publishAotNativeFixture(image, target, EXECUTABLE, "app.exe",
+		"/tmp/wstn-aot-tests/publish/last-error", default, null, default, &sink, allocator) finally delete;
+	TargetAotDiagnostic result = publication.failure();
+	if (!configured(OS_WINDOWS))
+	{
+		// A host without MSVC binds the image for the Windows target and stops at the missing compiler.
+		assert(result.extensionCode == TOOLCHAIN_DIAGNOSTIC_TOOL_MISSING && sink.opened == 0);
+		return;
+	}
+	assert(result.status == TargetAotStatus.OK && sink.committed == 1 && bytes.getLength() != 0);
+	TargetAotText[] command = { aotCompileText("/tmp/wstn-aot-tests/publish/last-error/out/app.exe") };
+	ToolchainRunResult ran = runToolchainProcess(command.elements, 1,
+		aotCompileText("/tmp/wstn-aot-tests/publish/last-error/run.txt"), allocator);
+	assert(ran.status == ToolchainRunStatus.EXITED_NONZERO && ran.code == 77);
 }
 
 @test void aotNativePublicationBuildsAProgramForWasiOnMacOS(within Allocator* allocator, thrown Assertion*)
@@ -171,13 +253,17 @@ WirAotNativePublication* publishAotNativeFixture(const byte[] image, const char[
 	{
 		List<byte>* bytes = new List<byte>() finally delete;
 		AotNativeSink sink = { bytes };
-		WirAotNativePublication* publication = publishAotNativeFixture(image, aotNativeHostTarget(), kinds[index], "library",
+		WirAotNativePublication* publication = publishAotNativeFixture(image, aotNativeHostTarget(), kinds[index],
+			aotNativeLibraryName(kinds[index]),
 			"/tmp/wstn-aot-tests/publish/library", default, null, default, &sink, allocator) finally delete;
 		TargetAotStatus outcome = publication.outcome();
 		assert(outcome == TargetAotStatus.OK && sink.committed == 1 && bytes.getLength() != 0);
 		IoError ioError = default;
-		FileHandle entry = FileHandle.open("/tmp/wstn-aot-tests/publish/library/obj/wstn_main.o", FileAccess.READ,
-			FileMode.OPEN_EXISTING, default, catch ioError);
+		// Workaround BB-B5: a conditional argument takes the next argument with it.
+		const char[] object = configured(OS_WINDOWS) ? "/tmp/wstn-aot-tests/publish/library/obj/wstn_main.obj"
+			: "/tmp/wstn-aot-tests/publish/library/obj/wstn_main.o";
+		FileHandle entry = FileHandle.open((string)object.elements, FileAccess.READ, FileMode.OPEN_EXISTING, default,
+			catch ioError);
 		assert(ioError != default);
 	}
 }
@@ -188,7 +274,8 @@ WirAotNativePublication* publishAotNativeFixture(const byte[] image, const char[
 	List<byte>* bytes = new List<byte>() finally delete;
 	AotNativeSink sink = { bytes };
 
-	ToolchainSearch nowhere = { .path = aotCompileText("/tmp/wstn-aot-tests/publish/no-tools"), .pathSeparator = ':' };
+	ToolchainSearch nowhere = { .path = aotCompileText("/tmp/wstn-aot-tests/publish/no-tools"),
+		.pathSeparator = configured(OS_WINDOWS) ? ';' : ':' };
 	WirAotNativePublication* untooled = publishAotNativeFixture(image, aotNativeHostTarget(), EXECUTABLE, "app",
 		"/tmp/wstn-aot-tests/publish/failure", default, &nowhere, default, &sink, allocator) finally delete;
 	TargetAotDiagnostic missing = untooled.failure();
@@ -274,6 +361,9 @@ WirAotNativePublication* publishAotNativeFixture(const byte[] image, const char[
 	assert(locateWirAotCompilerFailure(inputs, tree, CLANG_DARWIN, relative, detail[..], out length, out origin));
 	assert(origin.functionId == 3);
 
+	TargetAotText parenthesized = aotCompileText("src/main.camp(13): error C2039: no such member\r\n");
+	assert(locateWirAotCompilerFailure(inputs, tree, MSVC, parenthesized, detail[..], out length, out origin));
+	assert(origin.functionId != 0 && origin.instructionIndex == 2);
 	TargetAotText elsewhere = aotCompileText("/usr/include/stdio.h:1:1: error: broken header\n");
 	assert(!locateWirAotCompilerFailure(inputs, tree, CLANG_DARWIN, elsewhere, detail[..], out length, out origin));
 	TargetAotText quiet = aotCompileText("src/main.camp:13:2: warning: unused\nld: symbol not found\n");
