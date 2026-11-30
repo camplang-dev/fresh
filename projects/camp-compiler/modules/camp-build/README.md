@@ -57,7 +57,9 @@ work. `BUILD_AOT` applies only to native import conditions. It is true when
 building a native artifact and false when interpreting. Use
 `--import{!BUILD_AOT} NAME=LIBRARY` for an interpreter-only provider.
 A compile records the root module's `--import` lines as written in its image
-(`camp.imports`). The consumer of that image selects the directives.
+(`camp.imports`). The consumer of that image selects the directives. A bare library name such as `user32`
+is recorded as written and resolved by the host loader. A library with a directory or extension is a file.
+Its image records the alias, and the consumer supplies the file on `run` or `test`.
 See *Native providers of an image* in the camp-cli README.
 `--link` and `--framework` remain B10 AOT
 placeholders. Reference directives are checked at load, with a code and the directive's location: `--project-reference` takes only a `.campbuild` file (a `.wir` is named as the wrong kind), `--reference` only a `.wir` file (a project or a native library is named as the wrong kind), a referenced build file that cannot be read is `MISSING_REFERENCE`, a well-formed `--reference` of a `.wir` is kept as a directive (the compiler reads the file when it builds), and a well-formed `--use` is reported as not yet available (B10P).

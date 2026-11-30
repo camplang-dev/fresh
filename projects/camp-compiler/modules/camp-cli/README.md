@@ -512,7 +512,7 @@ sentence after the status line, as `run PROJECT` does.
 ## Native providers of an image
 
 An image records the `--import` lines of its own build (the root build file and the files it includes) in the metadata
-set `camp.imports`: the alias with its default applied, the library when it is a logical name (`c`, `m`, `kernel32`),
+set `camp.imports`: the alias with its default applied, the library when it is a bare name,
 the condition as formula text, and a `PATH` flag when the build named a file, which the image never keeps. A `run` or
 `test` adds the providers its images select when the session starts; the build files of the project and of the
 projects it references name theirs themselves, so only the standard library and the `-r` files bring lines.
@@ -530,8 +530,10 @@ projects it references name theirs themselves, so only the standard library and 
   `campc: native library 'x' for alias 'a' was not found (required by module 'm')`.
 - **`campc run FILE.wir`** reads the program's own lines in the same way.
 
-Only `c`, `m` and `kernel32` are logical names today; any other library a build names is a file, so it is recorded as a
-`PATH` line. Conditions over a flag that no image or build declares are an error naming the module.
+A name without a directory or extension, such as `user32`, is a library name. The host loader finds it as
+`user32.dll` on Windows, `libuser32.so` on Linux, or `libuser32.dylib` on macOS. `c`, `m`, and `kernel32` retain
+their system-library mappings. A name with a directory or extension is a file and is recorded as a `PATH` line.
+Conditions over a flag that no image or build declares are an error naming the module.
 
 ## Module loading contract (B9.3)
 

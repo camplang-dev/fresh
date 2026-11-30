@@ -370,7 +370,7 @@ Each item is checkable. The check that catches it is named.
 | A layout: a struct size, a field offset, an array stride, a padding byte count, or a byte array standing for a by-value field | PC-2 (offsets and sizes differ by target) and PC-1 (no `getDataLayout`-style query). |
 | A chosen `requires` or `configured(...)` branch | PC-3: both alternatives of the standard library are present, each under its condition. |
 | An absolute or host-specific path, a user, machine or temporary-directory name, or a time, in strings, metadata or debug records | PC-4's test scans the strings and metadata of the image it runs. PC-5: any of them would differ between hosts. |
-| A host address, a handle, a process identifier, or a resolved native library | PC-4 (the disk and memory runs agree) and the materialization rule that these exist only in a materialized module. An image's `camp.imports` rows name a provider alias and a logical library (`c`, `m`, `kernel32`); a library the build wrote as a file is recorded by its alias alone, and the PC-4 test scans for the path. |
+| A host address, a handle, a process identifier, or a resolved native library | PC-4 (the disk and memory runs agree) and the materialization rule that these exist only in a materialized module. An image's `camp.imports` rows name a provider alias and a logical library (a bare name); a library the build wrote as a file is recorded by its alias alone, and the PC-4 test scans for the path. |
 | A target fingerprint, or a materialized side table | PC-1 and PC-5. |
 
 The PC-4 string scan is part of B9.4's PC-4 test, not a seventh check.
@@ -442,7 +442,7 @@ interface fingerprint does not cover it). A row holds:
 | Column | Meaning |
 |---|---|
 | `alias` | The provider name the module's native calls use, the default (the library's file name without directory and extension) applied |
-| `library` | The library when the build wrote a logical name (`c`, `m`, `kernel32`); empty when it wrote a file |
+| `library` | The library when the build wrote a bare name; empty when it wrote a file |
 | `condition` | The formula text of `--import{...}`; empty means always |
 | `declaring_module` | The module whose build wrote the line (the image's own name) |
 | `flags` | Bit 1 `PATH`: the build named a file, which the image does not keep |
@@ -459,6 +459,9 @@ The consumer decides, when the session starts, on the host it runs on:
    supplies is an error naming the alias and the module. A library the host cannot open is an error naming the library, the
    alias and the module. All three are reported before the session runs any initializer.
 4. `campc run FILE.wir` reads the program's own lines in the same way.
+5. A name with no directory or extension is a logical library. The host loader resolves it as `X.dll`, `libX.so`,
+   or `libX.dylib` on its standard search path. The `c`, `m`, and `kernel32` mappings stay in place. A name with
+   a directory or extension names a file.
 
 The rule that a `.wir` contains no host path (section 10) holds: a file's path is never recorded, only the alias that
 needs a provider.

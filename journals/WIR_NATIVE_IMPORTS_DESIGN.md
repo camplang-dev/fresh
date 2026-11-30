@@ -201,9 +201,8 @@ build files: "an inactive directive causes no provider or path work").
 2. **A library written as a path.** Record alias only and let the consumer supply the file (D1), or
    refuse such a build when it produces a `.wir`? *Recommend record the alias:* a `.wir` is a build
    output a consumer may well run with its own copy of the file.
-3. **Other logical names.** Resolve `cairo` by the platform's naming in the loader's search path (D3),
-   or only `c`, `m`, `kernel32` and let anything else come from the consumer's `--import`? *Recommend
-   the platform naming:* it is what a package would need, and it never reads a file beside a build.
+3. **Other logical names.** Decided 2026-11-30 (tix 5740). A name with no directory or extension follows
+   the platform's naming and the loader's search path (D3).
 4. **Precedence.** Command line over root over referenced projects over images, with an error for
    a clash at equal rank (D4, D5)? *Recommend yes:* the program's owner always has the last word, and
    a silent first-wins would make results depend on reference order.
