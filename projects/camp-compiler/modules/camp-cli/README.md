@@ -240,27 +240,20 @@ The scenario group `camp-scenarios/cli/06-packages` runs these commands end to e
 
 ### Build options in a source (B10P.4)
 
-A `#build` line in the prelude of a source file (before its first token that is not a comment or a `#` line) carries one option in the
-`.campbuild` grammar: `#build --declare FLAG=true`. A source may write `--declare`/`-d`, `--configure`/`-c`, `--requires`, `--use`,
-`--reference`/`-r`, `--nostdlib`, `--artifact`, `--explicit-requires` and `--implicit-requires`, with a `{CONDITION}` suffix where the option takes one. Any other option, and a positional source, is
-`BUILD_PRAGMA_OPTION_NOT_ALLOWED`; a `#build` line after the prelude is `BUILD_LATE_DIRECTIVE`; both are reported at the line, in the source file.
-The build model reads the lines (`camp-build`, `camp_build_pragma.camp`): they become directives of every module that selects the source, with
-`ConfigurationProvenance.SOURCE_DIRECTIVE`, so the CLI, the service, the editor analysis and the language server see them through the one loader.
-The CLI's part is only to give the loader the text of each collected source (`loadCampCliSourceTexts`); a build with no source text has no pragmas.
-The editor reads the saved file: an unsaved edit of a `#build` line applies after the buffer is saved and the language server sees the change.
+A source prelude can give several build-file options on one line, for example
+`#build --nostdlib --declare FLAG=true`. Relative paths resolve from the source file.
+Source paths and `@` response-file includes belong in build files or on the command line.
+Each option keeps its source location, and a pragma after the prelude is a diagnostic.
 
-Precedence is the bootstrap's: a `#build` line is below the build file and the command line. The repeatable options join theirs. For
-`--artifact` and for the requirement mode (`--explicit-requires`, `--implicit-requires`), a value in the build file or on the command line
-overrides every line, and two lines of one module that disagree are `BUILD_CONFLICTING_PRAGMA_OPTION`, which names both lines, even when a
-higher level overrides them. A relative `--reference` path is taken from the directory of the module's build file, as in a line of that file;
-the bootstrap takes it from the current directory. `--api` is not a beta option (beta reads a module's interface from its `.wir`).
+The build file and command line override single-valued source options. Conflicting
+source values report both locations, and repeatable options accumulate.
 
 ### Differences from the bootstrap `campc`
 
 - A diagnostic whose position lies in the interface of a referenced module, whether a project reference or a `-r` `.wir`, reads `<interface of NAME>(line,column): error: message [declaration 'X' of module 'NAME']`: the position is measured in the interface text that `campc metadata camp` prints for that module, not in any source file.
 - `-r`/`--reference PATH.wir` (and a `--reference` directive in the root's build file, relative to it) binds the interface a compiled `.wir` records: calls into it become imports of its module, and the file is never rebuilt. A file that is missing, unreadable, corrupt, of another format or nameless, a project given to `-r`, or a module name two references share is an error naming the file and the fix. The `.wir`'s content hash joins the build fingerprint of every project of the build. `run` and `test` load every `-r` file beside the program (B9.6). A `--use NAME[@VERSION]` directive in the root's build file binds the locked, installed package of that name: the CLI reads `packages.ini` beside the build file, verifies `cache/pkg/NAME/VERSION` against the lock, the request and this compiler's contracts (identity, version, `.wir` content hash, Camp/API-schema/WIR-format majors), and then treats its portable `.wir` like an `-r` file. It never restores, downloads or writes: a missing lock or entry, an unmet request, a corrupt image or another contract is an error that names `campc restore`. A conditional `--use{FORMULA}` is read only when the final configuration selects it. The packages a package's manifest `use=` lists are read after it from the same lock, each image once. A command-line `--use NAME[@VERSION]` (with `build`, `run` or `test` and at least one input) becomes a `--use` line of the build text the command line is, and its lock is the `packages.ini` in the current directory; `campc restore` reads build files only, so lock a command-line `--use` by naming it in a build file. `--link`/`--framework` wait for B10N.
 - There is no `check` command: use `build -o`.
-- `build` requires `-o FILE.wir` and takes no `--target`; the bootstrap's `build` writes native artifacts.
+- `build` writes portable WIR. Use `-o FILE.wir` or set the project’s `--out-dir` to write `NAME.wir` there.
 - `init` has no `--template` or `--list`: it writes the one starter project.
 - A source file is not accepted where a build file is expected; the message shows the build file to write.
 

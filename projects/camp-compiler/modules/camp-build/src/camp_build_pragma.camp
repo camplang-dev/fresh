@@ -1,28 +1,9 @@
 namespace Camp;
 
-/// `#build` lines: build options written in the prelude of a source file (`compiler/02-build-files-and-pragmas.md`, "`#build`
-/// Pragmas"; queue Q-17).
-///
-/// The loader reads them from the text of each source a module selects. A source's prelude is everything before its first
-/// token that is not a comment or a `#` directive line. A line there that starts with `#build` carries one option in the
-/// `.campbuild` line grammar (`#build --declare FLAG=true`); its directive joins the selecting module's directives with
-/// `ConfigurationProvenance.SOURCE_DIRECTIVE` and a location in the source, so every consumer of the graph sees it and a
-/// diagnostic names the source file. A `#build` line after the prelude is `BuildDiagnosticCode.LATE_DIRECTIVE`.
-///
-/// A source may decide only what it owns: `--declare`/`-d`, `--configure`/`-c`, `--requires`, `--use`, `--reference`/`-r`,
-/// `--nostdlib`, `--artifact`, `--explicit-requires` and `--implicit-requires`. Any other option, and a positional source, is
-/// `BuildDiagnosticCode.PRAGMA_OPTION_NOT_ALLOWED`. A source with no text in the input (a caller that does not supply it) has
-/// no pragmas.
-///
-/// The options that accumulate join the build file's. `--artifact` and the requirement mode are single-valued: two `#build`
-/// lines of one module that disagree are `BuildDiagnosticCode.CONFLICTING_PRAGMA_OPTION`, and a value in the build file or on
-/// the command line overrides the lines (`dropSupersededBuildPragmas`). A relative `--reference` path is relative to the
-/// directory of the module's build file, as in a line of that file.
-
-/// Reports whether [kind] may be written in a `#build` line.
-internal bool buildPragmaMayWrite(BuildDirectiveKind kind) =>
-	kind == DEFINE || kind == CONFIGURE || kind == REQUIRES || kind == PACKAGE_REFERENCE || kind == NO_STANDARD_LIBRARY
-		|| kind == WIR_REFERENCE || kind == ARTIFACT || kind == EXPLICIT_REQUIRES || kind == IMPLICIT_REQUIRES;
+/// The loader reads build options from each selected source prelude. A line can hold several options in
+/// the build-file grammar. A source path or an `@` include is invalid. Paths in an option are relative to
+/// the source. Each directive keeps its source location and SOURCE_DIRECTIVE provenance, so the build
+/// file and command line can override single-valued options and diagnostics point to the pragma.
 
 /// Reports whether the text at [position] is `#build` followed by a blank or the end of the line.
 internal bool buildPragmaKeywordAt(const char[] text, uint position, uint lineEnd)
@@ -36,11 +17,13 @@ internal bool buildPragmaKeywordAt(const char[] text, uint position, uint lineEn
 	return position + keyword.length == lineEnd || isBuildWhitespace(text[position + keyword.length]) || text[position + keyword.length] == '\r';
 }
 
-/// Parses the body of the `#build` line that has its option between [bodyStart] and [lineEnd], and adds its directive.
+/// Parses the options between [bodyStart] and [lineEnd] and adds their directives.
 internal bool addBuildPragmaLine(
 	BuildGraph* graph,
 	BuildModuleRecord* module,
 	DocumentId document,
+	const char[] path,
+	const char[] betaRoot,
 	const char[] text,
 	uint bodyStart,
 	uint lineEnd,
@@ -49,50 +32,142 @@ internal bool addBuildPragmaLine(
 	within allocator)
 {
 	diagnostic = default;
-	BuildTokenStore tokens = default;
-	if (!tokenizeBuildLine(text, bodyStart, lineEnd, out tokens))
+	uint cursor = bodyStart;
+	while (cursor < lineEnd)
+		if (!addBuildPragmaOption(graph, module, document, path, betaRoot, text, &cursor, lineEnd,
+			acceptPackageReferences, out diagnostic))
+			return false;
+	return true;
+}
+
+bool addBuildPragmaOption(
+	BuildGraph* graph,
+	BuildModuleRecord* module,
+	DocumentId document,
+	const char[] path,
+	const char[] betaRoot,
+	const char[] text,
+	uint* cursor,
+	uint lineEnd,
+	bool acceptPackageReferences,
+	out BuildDiagnostic diagnostic,
+	within allocator)
+{
+	uint start = *cursor;
+	string option = null;
+	string value = null;
+	string rebased = null;
+	finally
 	{
-		diagnostic = makeBuildDiagnostic(MALFORMED_DIRECTIVE, makeBuildLocation(document, { bodyStart, lineEnd - bodyStart }));
+		delete option;
+		delete value;
+		delete rebased;
+	}
+	diagnostic = default;
+	if (!nextBuildLineToken(text, lineEnd, cursor, out option, out TextSpan optionSpan))
+	{
+		diagnostic = makeBuildDiagnostic(MALFORMED_DIRECTIVE, makeBuildLocation(document, { start, lineEnd - start }));
 		return false;
 	}
-	// A `#build` line with no option is blank.
-	if (tokens.count == 0)
+	if (option == null)
+	{
+		*cursor = lineEnd;
 		return true;
-	fixed BuildArgument[4] arguments = default;
-	for (uint tokenIndex = 0; tokenIndex < tokens.count; tokenIndex++)
-		arguments[tokenIndex] = { tokens.values[tokenIndex], tokens.spans[tokenIndex] };
-	BuildArgumentParseResult parsed = parseBuildArguments(arguments[..tokens.count]);
-	SourceLocation location = makeBuildLocation(document, parsed.span);
-	if (!parsed.succeeded())
-	{
-		disposeBuildTokenStore(&tokens);
-		diagnostic = makeBuildDiagnostic(MALFORMED_DIRECTIVE, location);
-		return false;
 	}
-	if (!buildPragmaMayWrite(parsed.kind))
+	SourceLocation location = makeBuildLocation(document, optionSpan);
+	if (option.Length == 0 || option[0] != '-')
 	{
-		disposeBuildTokenStore(&tokens);
 		diagnostic = makeBuildDiagnostic(PRAGMA_OPTION_NOT_ALLOWED, location);
 		return false;
 	}
-	BuildDiagnosticCode referenceProblem = parsed.kind == WIR_REFERENCE
+	fixed BuildArgument[2] arguments = { { option, optionSpan } };
+	BuildArgumentParseResult parsed = parseBuildArguments(arguments[..1]);
+	if (!parsed.succeeded())
+	{
+		if (nextBuildLineToken(text, lineEnd, cursor, out value, out TextSpan valueSpan) && value != null)
+		{
+			arguments[1] = { value, valueSpan };
+			parsed = parseBuildArguments(arguments[..]);
+		}
+		if (!parsed.succeeded())
+		{
+			diagnostic = makeBuildDiagnostic(MALFORMED_DIRECTIVE, location);
+			return false;
+		}
+	}
+	location = makeBuildLocation(document, parsed.span);
+	BuildDiagnosticCode problem = parsed.kind == WIR_REFERENCE
 		? checkBuildWirReferenceKind(parsed.value)
 		: parsed.kind == PACKAGE_REFERENCE && !acceptPackageReferences
-			? BuildDiagnosticCode.PACKAGE_REFERENCE_UNAVAILABLE
-			: BuildDiagnosticCode.NONE;
-	if (referenceProblem != BuildDiagnosticCode.NONE)
+			? BuildDiagnosticCode.PACKAGE_REFERENCE_UNAVAILABLE : BuildDiagnosticCode.NONE;
+	if (problem != BuildDiagnosticCode.NONE)
 	{
-		disposeBuildTokenStore(&tokens);
-		diagnostic = makeBuildDiagnostic(referenceProblem, location);
+		diagnostic = makeBuildDiagnostic(problem, location);
+		return false;
+	}
+	rebased = rebaseBuildPragmaValue(module.descriptor.buildPath, path, parsed.kind, parsed.value);
+	if (rebased == null)
+	{
+		diagnostic = makeBuildDiagnostic(RESOURCE_LIMIT, location);
 		return false;
 	}
 	SourceLocation conditionLocation = parsed.hasCondition()
-		? makeBuildLocation(document, parsed.conditionSpan)
-		: default;
-	bool added = appendBuildDirective(graph, module, parsed.kind, parsed.value, location,
-		parsed.condition, conditionLocation, out diagnostic, ConfigurationProvenance.SOURCE_DIRECTIVE);
-	disposeBuildTokenStore(&tokens);
-	return added;
+		? makeBuildLocation(document, parsed.conditionSpan) : default;
+	if (!appendBuildDirective(graph, module, parsed.kind, rebased, location,
+		parsed.condition, conditionLocation, out diagnostic, ConfigurationProvenance.SOURCE_DIRECTIVE))
+		return false;
+	return parsed.kind != PROJECT_REFERENCE || addBuildReference(module, module.descriptor.buildPath,
+		rebased, location, parsed.condition, betaRoot, out diagnostic);
+}
+
+bool buildPragmaPathLike(const char[] value)
+{
+	for (uint index = 0; index < value.length; index++)
+		if (value[index] == '/' || value[index] == '\\')
+			return true;
+	return value.length != 0 && value[0] == '.';
+}
+
+// Directives in the graph are expressed from the build file, including those whose original location is a source.
+escaped string rebaseBuildPragmaValue(
+	const char[] buildPath,
+	const char[] sourcePath,
+	BuildDirectiveKind kind,
+	const char[] value,
+	within allocator)
+{
+	uint prefix = 0;
+	if (kind == NATIVE_IMPORT)
+		for (uint index = 0; index < value.length; index++)
+			if (value[index] == '=')
+			{
+				prefix = index + 1;
+				break;
+			}
+	const char[] path = value[prefix..];
+	bool pathLike = buildRequestPathDirective(kind)
+		|| ((kind == NATIVE_IMPORT || kind == NATIVE_FRAMEWORK || kind == NATIVE_LINK) && buildPragmaPathLike(path));
+	if (!pathLike || path.length == 0 || path[0] == '/' || path[0] == '\\'
+		|| (path.length > 1 && path[1] == ':'))
+		return copyBuildText(value);
+	string relative = relativeBuildRequestPath(buildPath, sourcePath) finally delete;
+	if (relative == null)
+		return null;
+	uint directoryEnd = 0;
+	for (uint index = 0; index < relative.Length; index++)
+		if (relative[index] == '/')
+			directoryEnd = index + 1;
+	char[] rebased = new char[value.length + directoryEnd + 1];
+	if (rebased.elements == null)
+		return null;
+	for (uint index = 0; index < prefix; index++)
+		rebased[index] = value[index];
+	for (uint index = 0; index < directoryEnd; index++)
+		rebased[prefix + index] = relative[index];
+	for (uint index = 0; index < path.length; index++)
+		rebased[prefix + directoryEnd + index] = path[index];
+	rebased[value.length + directoryEnd] = '\0';
+	return (string)rebased.elements;
 }
 
 /// Adds the directives of the `#build` lines in [text], the text of the source document [document], to [module].
@@ -102,6 +177,8 @@ internal bool addBuildSourcePragmas(
 	BuildGraph* graph,
 	BuildModuleRecord* module,
 	DocumentId document,
+	const char[] path,
+	const char[] betaRoot,
 	const char[] text,
 	bool acceptPackageReferences,
 	out BuildDiagnostic diagnostic,
@@ -153,7 +230,7 @@ internal bool addBuildSourcePragmas(
 						diagnostic = makeBuildDiagnostic(LATE_DIRECTIVE, makeBuildLocation(document, { cursor, 6 }));
 						return false;
 					}
-					if (!addBuildPragmaLine(graph, module, document, text, cursor + 6, lineEnd, acceptPackageReferences, out diagnostic))
+					if (!addBuildPragmaLine(graph, module, document, path, betaRoot, text, cursor + 6, lineEnd, acceptPackageReferences, out diagnostic))
 						return false;
 				}
 				break;
