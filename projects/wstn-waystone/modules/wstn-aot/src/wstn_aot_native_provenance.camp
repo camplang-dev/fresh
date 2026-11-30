@@ -1,0 +1,198 @@
+namespace Wstn;
+
+// The place in the input images that a C compiler's error about generated code stands for. A message about a source
+// file of the images comes from a `#line` directive, and the debug lines name the instruction. A message about a file of
+// the tree names the function whose definition it follows.
+
+inline uint AOT_NATIVE_LINE_PREFIX = 256;
+
+// Reads a generated file up to one line and keeps the last function definition at or before it.
+struct WirAotDefinitionScan
+{
+	fixed char[AOT_NATIVE_LINE_PREFIX] line;
+	uint length;
+	// The last character of the line, which a long line has beyond the kept prefix.
+	char last;
+	uint number;
+	uint target;
+	uint image;
+	uint function;
+}
+
+/// Finds the first error of a compiler's [log] and the place in [inputs] it comes from.
+/// - tree: The directory of the C tree that was compiled.
+/// - detail: Receives the words of the failure, which name the file, the line and the compiler's text.
+/// - origin: Receives the image, function, instruction and source file of the error.
+/// @returns False when the log holds no error about generated code.
+internal bool locateWirAotCompilerFailure(const WirAotPortableInput[] inputs, TargetAotText tree, ToolchainProfile profile,
+	TargetAotText log, char[] detail, out uint detailLength, out TargetAotOrigin origin, within allocator)
+{
+	detailLength = 0;
+	origin = default;
+	uint position = 0;
+	ToolchainCompilerMessage message;
+	while (nextToolchainCompilerMessage(profile, log, &position, out message))
+	{
+		if (message.severity != ToolchainMessageSeverity.ERROR)
+			continue;
+		if (!locateWirAotSourceLine(inputs, message.file, message.line, out origin)
+			&& !locateWirAotTreeLine(tree, message.file, message.line, out origin))
+			return false;
+		appendWirAotDetail(detail, &detailLength, "Waystone defect: the C compiler rejected generated code at ");
+		appendWirAotDetail(detail, &detailLength, { .elements = (unsafe char*)message.file.bytes, .length = message.file.length });
+		appendWirAotDetail(detail, &detailLength, ":");
+		fixed char[10] digits = default;
+		uint count = writeWirAotDigits(digits[..], message.line);
+		appendWirAotDetail(detail, &detailLength, digits[..count]);
+		appendWirAotDetail(detail, &detailLength, ": ");
+		appendWirAotDetail(detail, &detailLength, { .elements = (unsafe char*)message.text.bytes, .length = message.text.length });
+		return true;
+	}
+	return false;
+}
+
+// Keeps as much of [text] as the detail has room for.
+internal void appendWirAotDetail(char[] detail, uint* length, const char[] text)
+{
+	for (nuint index = 0; index < text.length && *length < detail.length; index++)
+		detail[(*length)++] = text[index];
+}
+
+internal uint writeWirAotDigits(char[] destination, uint value)
+{
+	fixed char[10] reversed = default;
+	uint count = 0;
+	do
+	{
+		reversed[count++] = (char)('0' + value % 10);
+		value /= 10;
+	}
+	while (value != 0);
+	for (uint index = 0; index < count && index < destination.length; index++)
+		destination[index] = reversed[count - index - 1];
+	return count;
+}
+
+// The first instruction that a debug line of an image gives this line of this source file.
+bool locateWirAotSourceLine(const WirAotPortableInput[] inputs, TargetAotText file, uint line, out TargetAotOrigin origin,
+	within allocator)
+{
+	origin = default;
+	for (uint image = 0; image < inputs.length; image++)
+	{
+		const byte[] bytes = { .elements = inputs[image].image.bytes, .length = inputs[image].image.length };
+		WirImageView view = readWirImage(bytes).image;
+		WirSectionView lines;
+		if (!view.findSection(DEBUG_LINES, out lines))
+			continue;
+		WirAotStringTable strings = default;
+		finally releaseWirAotStringTable(&strings);
+		if (!readWirAotStringTable(bytes, &strings))
+			return false;
+		const byte[] records = lines.payload();
+		for (uint index = 0; index < lines.entryCount(); index++)
+		{
+			nuint at = (nuint)index * WIR_DEBUG_LINE_RECORD_SIZE;
+			if (readAotU32(records, at + 12) != line)
+				continue;
+			uint source = readAotU32(records, at + 8);
+			const byte[] path = readWirAotSourcePath(view, &strings, source);
+			if (path.length == 0 || path.length != file.length)
+				continue;
+			bool same = true;
+			for (uint character = 0; character < file.length && same; character++)
+				same = (char)path[character] == file.bytes[character];
+			if (!same)
+				continue;
+			origin = {
+				.imageIndex = image,
+				.functionId = readAotU32(records, at),
+				.instructionIndex = readAotU32(records, at + 4),
+				.sourceFileId = source,
+			};
+			return true;
+		}
+	}
+	return false;
+}
+
+// A file of the tree is named by its full path, or after a source mapping ends by its path inside the tree.
+bool locateWirAotTreeLine(TargetAotText tree, TargetAotText file, uint line, out TargetAotOrigin origin)
+{
+	origin = default;
+	const char[] name = { .elements = (unsafe char*)file.bytes, .length = file.length };
+	const char[] directory = { .elements = (unsafe char*)tree.bytes, .length = tree.length };
+	const char[] relative = name;
+	if (name.length > directory.length + 1 && name[..directory.length].compareTo(directory) == 0
+		&& (name[directory.length] == '/' || name[directory.length] == '\\'))
+		relative = name[directory.length + 1..];
+	if (relative.length < 5 || relative[..5].compareTo("wstn_") != 0)
+		return false;
+	fixed char[TOOLCHAIN_PATH_CAPACITY] path = default;
+	uint length;
+	if (!joinWirAotNativePath(path[..], tree, relative, out length))
+		return false;
+	WirAotDefinitionScan scan = { .target = line, .number = 1 };
+	ToolchainChunkWriter reader = { &scan, (ToolchainWriteChunk)(fn*)scanWirAotDefinitions, default };
+	if (streamToolchainFile({ &path[0], length }, &reader) != TargetAotStatus.OK)
+		return false;
+	// The line the message names may be the last one, without a break after it.
+	finishWirAotDefinitionLine(&scan);
+	origin = { .imageIndex = scan.image, .functionId = scan.function };
+	return true;
+}
+
+_cdecl TargetAotStatus scanWirAotDefinitions(void* context, const byte* bytes, uint length)
+{
+	WirAotDefinitionScan* scan = (WirAotDefinitionScan*)context;
+	for (uint index = 0; index < length; index++)
+	{
+		char value = (char)bytes[index];
+		if (value == '\n')
+		{
+			finishWirAotDefinitionLine(scan);
+			scan.number++;
+			scan.length = 0;
+			scan.last = '\0';
+			continue;
+		}
+		if (scan.length < scan.line.length)
+			scan.line[scan.length++] = value;
+		if (value != '\r')
+			scan.last = value;
+	}
+	return OK;
+}
+
+// A definition starts in the first column, names the function before its parameters and ends in no semicolon.
+void finishWirAotDefinitionLine(WirAotDefinitionScan* scan)
+{
+	if (scan.number > scan.target || scan.length == 0 || scan.line[0] == ' ' || scan.last == ';')
+		return;
+	for (uint start = 0; start + 6 < scan.length; start++)
+	{
+		const char[] rest = scan.line[start..scan.length];
+		if (rest[..6].compareTo("wstn_f") != 0)
+			continue;
+		uint at = 6;
+		uint image;
+		uint function;
+		if (!takeWirAotNumber(rest, &at, out image) || at == rest.length || rest[at] != '_')
+			continue;
+		at++;
+		if (!takeWirAotNumber(rest, &at, out function) || at == rest.length || rest[at] != '(')
+			continue;
+		scan.image = image;
+		scan.function = function;
+		return;
+	}
+}
+
+bool takeWirAotNumber(const char[] text, uint* at, out uint value)
+{
+	value = 0;
+	uint first = *at;
+	while (*at < text.length && text[*at] >= '0' && text[*at] <= '9')
+		value = value * 10 + (uint)(text[(*at)++] - '0');
+	return *at != first;
+}
