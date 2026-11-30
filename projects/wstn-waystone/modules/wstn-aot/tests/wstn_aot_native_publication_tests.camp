@@ -1,0 +1,241 @@
+requires (TEST_MODULE && (SYSABI_DARWIN || SYSABI_GLIBC));
+
+namespace Wstn;
+
+// Native publication with the host toolchain: what the sink receives is the built file, and a failure before the
+// publication transaction opens nothing.
+
+struct AotNativeSink
+{
+	List<byte>* bytes;
+	uint opened;
+	uint committed;
+	uint aborted;
+}
+
+_cdecl TargetAotStatus beginAotNativeSink(void* context, const TargetAotOutput* outputs, uint count)
+{
+	((AotNativeSink*)context).opened += count;
+	return OK;
+}
+
+_cdecl TargetAotStatus writeAotNativeSink(void* context, uint index, const byte* bytes, uint length)
+{
+	AotNativeSink* sink = (AotNativeSink*)context;
+	for (uint at = 0; at < length; at++)
+		sink.bytes.add(bytes[at]);
+	return OK;
+}
+
+_cdecl TargetAotStatus commitAotNativeSink(void* context)
+{
+	((AotNativeSink*)context).committed++;
+	return OK;
+}
+
+_cdecl void abortAotNativeSink(void* context)
+{
+	((AotNativeSink*)context).aborted++;
+}
+
+_cdecl TargetAotStatus cancelAotNativeBuild(void* context) => CANCELLED;
+
+_cdecl TargetAotStatus compareAotNativeChunk(void* context, const byte* bytes, uint length)
+{
+	AotNativeBuiltBytes* state = (AotNativeBuiltBytes*)context;
+	for (uint index = 0; index < length; index++)
+		if (state.matched >= state.published.getLength() || state.published.getItem(state.matched++) != bytes[index])
+			state.differs = true;
+	return OK;
+}
+
+struct AotNativeBuiltBytes
+{
+	List<byte>* published;
+	uint matched;
+	bool differs;
+}
+
+const char[] aotNativeHostTarget()
+{
+	if (configured(SYSABI_DARWIN))
+		return "macos-x64";
+	return configured(ARCH_X86) ? "linux-x86-glibc" : "linux-x64-glibc";
+}
+
+// Publishes one image for the target named [targetName] and returns the publication, which the caller deletes.
+WirAotNativePublication* publishAotNativeFixture(const byte[] image, const char[] targetName, TargetAotArtifactKind kind,
+	const char[] outputName, const char[] work, const TargetAotInput[] inputs, const ToolchainSearch* search,
+	TargetAotControl control, AotNativeSink* sink, within Allocator* allocator, thrown Assertion*)
+{
+	TargetCatalogBuilderCreateResult begun = TargetCatalogBuilder.begin(null);
+	assert(begun.succeeded());
+	TargetCatalogBuilder* builder = begun.builder finally delete;
+	TargetCatalogCreateResult frozen = builder.freeze();
+	assert(frozen.succeeded());
+	TargetCatalog* catalog = frozen.catalog finally delete;
+	TargetContext* target = null;
+	fixed char[TARGET_CATALOG_NAME_CAPACITY] storage = default;
+	for (uint index = 0; index < catalog.targetCount(); index++)
+	{
+		TargetInfo candidate;
+		uint length;
+		assert(catalog.targetAt(index, out candidate) && candidate.copyName(storage, out length));
+		if (storage[..length].compareTo(targetName) != 0)
+			continue;
+		TargetContextCreateResult selected = catalog.createContext(candidate.identifier());
+		assert(selected.succeeded());
+		target = selected.context;
+	}
+	assert(target != null);
+	finally delete target;
+	WirAotPortableInput[] images = { { default, { image.elements, (uint)image.length } } };
+	WirAotNativeRequest request = {
+		.images = images,
+		.catalog = catalog,
+		.target = target,
+		.inputs = inputs,
+		.artifactKind = kind,
+		.outputName = aotCompileText(outputName),
+		.workDirectory = aotCompileText(work),
+		.search = search,
+	};
+	TargetAotArtifactSink transaction = {
+		sink,
+		(TargetAotBeginArtifacts)(fn*)beginAotNativeSink,
+		(TargetAotWriteArtifact)(fn*)writeAotNativeSink,
+		(TargetAotCommitArtifacts)(fn*)commitAotNativeSink,
+		(TargetAotAbortArtifacts)(fn*)abortAotNativeSink,
+	};
+	WirAotNativePublication* publication = publishWirAotNative(&request, transaction, control, allocator);
+	assert(publication != null);
+	return publication;
+}
+
+@test void aotNativePublicationPublishesTheExecutableItBuilt(within Allocator* allocator, thrown Assertion*)
+{
+	byte[] image = makeAotPortableNativeFixture(allocator) finally delete;
+	List<byte>* bytes = new List<byte>() finally delete;
+	AotNativeSink sink = { bytes };
+	// The second run reuses the work directory.
+	for (uint run = 0; run < 2; run++)
+	{
+		bytes.clear();
+		// Workaround BUG-661: an assertion raised in a helper is lost when its result is read inside assert(...).
+		WirAotNativePublication* publication = publishAotNativeFixture(image, aotNativeHostTarget(), EXECUTABLE, "app",
+			"/tmp/wstn-aot-tests/publish/executable", default, null, default, &sink, allocator) finally delete;
+		TargetAotStatus outcome = publication.outcome();
+		assert(outcome == TargetAotStatus.OK);
+		assert(sink.opened == run + 1 && sink.committed == run + 1 && sink.aborted == 0);
+		AotNativeBuiltBytes built = { bytes };
+		ToolchainChunkWriter compared = { &built, (ToolchainWriteChunk)(fn*)compareAotNativeChunk, default };
+		assert(streamToolchainFile(aotCompileText("/tmp/wstn-aot-tests/publish/executable/out/app"), &compared) == TargetAotStatus.OK);
+		assert(!built.differs && built.matched != 0 && built.matched == bytes.getLength());
+	}
+	TargetAotText[] command = { aotCompileText("/tmp/wstn-aot-tests/publish/executable/out/app") };
+	ToolchainRunResult ran = runToolchainProcess(command.elements, 1, aotCompileText("/tmp/wstn-aot-tests/publish/executable/run.txt"),
+		allocator);
+	assert(ran.status == ToolchainRunStatus.EXITED_NONZERO && ran.code == 56);
+}
+
+@test void aotNativePublicationBuildsAProgramForWasiOnMacOS(within Allocator* allocator, thrown Assertion*)
+{
+	if (!configured(SYSABI_DARWIN))
+		return;
+	WirC99CompileResult compiled = compileC99ToWir("int main() { return 7; }", { true });
+	assert(compiled.succeeded());
+	byte[] image = compiled.bytes finally delete;
+	List<byte>* bytes = new List<byte>() finally delete;
+	AotNativeSink sink = { bytes };
+	WirAotNativePublication* publication = publishAotNativeFixture(image, "wasi", EXECUTABLE, "app.wasm",
+		"/tmp/wstn-aot-tests/publish/wasi", default, null, default, &sink, allocator) finally delete;
+	TargetAotStatus outcome = publication.outcome();
+	assert(outcome == TargetAotStatus.OK && sink.committed == 1 && bytes.getLength() != 0);
+	TargetAotText[] command = { aotCompileText("/usr/local/bin/wasmtime"),
+		aotCompileText("/tmp/wstn-aot-tests/publish/wasi/out/app.wasm") };
+	ToolchainRunResult ran = runToolchainProcess(command.elements, 2, aotCompileText("/tmp/wstn-aot-tests/publish/wasi/run.txt"),
+		allocator);
+	assert(ran.status == ToolchainRunStatus.EXITED_NONZERO && ran.code == 7);
+}
+
+@test void aotNativePublicationBuildsBothLibraryKindsWithoutTheProgramEntry(within Allocator* allocator, thrown Assertion*)
+{
+	byte[] image = makeAotPortableGuardedTargetFixture(true, allocator) finally delete;
+	fixed TargetAotArtifactKind[2] kinds = { STATIC_LIBRARY, SHARED_LIBRARY };
+	for (uint index = 0; index < kinds.length; index++)
+	{
+		List<byte>* bytes = new List<byte>() finally delete;
+		AotNativeSink sink = { bytes };
+		WirAotNativePublication* publication = publishAotNativeFixture(image, aotNativeHostTarget(), kinds[index], "library",
+			"/tmp/wstn-aot-tests/publish/library", default, null, default, &sink, allocator) finally delete;
+		TargetAotStatus outcome = publication.outcome();
+		assert(outcome == TargetAotStatus.OK && sink.committed == 1 && bytes.getLength() != 0);
+		IoError ioError = default;
+		FileHandle entry = FileHandle.open("/tmp/wstn-aot-tests/publish/library/obj/wstn_main.o", FileAccess.READ,
+			FileMode.OPEN_EXISTING, default, catch ioError);
+		assert(ioError != default);
+	}
+}
+
+@test void aotNativePublicationFailuresPublishNothing(within Allocator* allocator, thrown Assertion*)
+{
+	byte[] image = makeAotPortableGuardedTargetFixture(true, allocator) finally delete;
+	List<byte>* bytes = new List<byte>() finally delete;
+	AotNativeSink sink = { bytes };
+
+	ToolchainSearch nowhere = { .path = aotCompileText("/tmp/wstn-aot-tests/publish/no-tools"), .pathSeparator = ':' };
+	WirAotNativePublication* untooled = publishAotNativeFixture(image, aotNativeHostTarget(), EXECUTABLE, "app",
+		"/tmp/wstn-aot-tests/publish/failure", default, &nowhere, default, &sink, allocator) finally delete;
+	TargetAotDiagnostic missing = untooled.failure();
+	assert(missing.status == TargetAotStatus.UNSUPPORTED && missing.extensionCode == TOOLCHAIN_DIAGNOSTIC_TOOL_MISSING);
+	assert(missing.detail.length != 0);
+
+	TargetAotInput[] absent = { { RAW_LINK_INPUT, default, aotCompileText("/tmp/wstn-aot-tests/publish/never-built.o") } };
+	WirAotNativePublication* unlinked = publishAotNativeFixture(image, aotNativeHostTarget(), EXECUTABLE, "app",
+		"/tmp/wstn-aot-tests/publish/failure", absent, null, default, &sink, allocator) finally delete;
+	TargetAotDiagnostic failed = unlinked.failure();
+	assert(failed.status == TargetAotStatus.EXTENSION_FAILED && failed.extensionCode == TOOLCHAIN_DIAGNOSTIC_TOOL_FAILED);
+
+	// The binder refuses one of the image's constants under Linux, so that target is not eligible.
+	byte[] faulting = makeAotPortableFaultingConstantFixture(allocator) finally delete;
+	WirAotNativePublication* refused = publishAotNativeFixture(faulting, "linux-x64-glibc", EXECUTABLE, "app",
+		"/tmp/wstn-aot-tests/publish/failure", default, null, default, &sink, allocator) finally delete;
+	TargetAotDiagnostic ineligible = refused.failure();
+	assert(ineligible.status == TargetAotStatus.UNSUPPORTED
+		&& ineligible.extensionCode == TOOLCHAIN_DIAGNOSTIC_TARGET_INELIGIBLE);
+
+	WirAotNativePublication* unshared = publishAotNativeFixture(image, "wasi", SHARED_LIBRARY, "app.so",
+		"/tmp/wstn-aot-tests/publish/failure", default, null, default, &sink, allocator) finally delete;
+	TargetAotStatus unsupported = unshared.outcome();
+	assert(unsupported == TargetAotStatus.UNSUPPORTED);
+
+	WirAotNativePublication* nested = publishAotNativeFixture(image, aotNativeHostTarget(), EXECUTABLE, "../app",
+		"/tmp/wstn-aot-tests/publish/failure", default, null, default, &sink, allocator) finally delete;
+	TargetAotStatus rejected = nested.outcome();
+	assert(rejected == TargetAotStatus.INVALID_REQUEST);
+
+	TargetAotControl control = { .poll = (TargetAotPoll)(fn*)cancelAotNativeBuild };
+	WirAotNativePublication* cancelled = publishAotNativeFixture(image, aotNativeHostTarget(), EXECUTABLE, "app",
+		"/tmp/wstn-aot-tests/publish/failure", default, null, control, &sink, allocator) finally delete;
+	TargetAotStatus stopped = cancelled.outcome();
+	assert(stopped == TargetAotStatus.CANCELLED);
+
+	assert(sink.opened == 0 && sink.committed == 0 && bytes.getLength() == 0);
+}
+
+@test void aotNativePublicationTakesTheImportedSymbolsOfOneLibrary(within Allocator* allocator, thrown Assertion*)
+{
+	byte[] image = makeAotPortableNativeFixture(allocator) finally delete;
+	WirAotPortableInput[] inputs = { { default, { image.elements, (uint)image.length } } };
+	WirAotStringTable[] strings = new WirAotStringTable[1] { ? } finally delete;
+	strings[0] = default;
+	assert(readWirAotStringTable(image, &strings[0], allocator));
+	finally releaseWirAotStringTable(&strings[0]);
+	fixed TargetAotText[4] symbols = default;
+	uint count;
+	assert(collectWirAotImportSymbols(inputs, strings, aotCompileText("c"), symbols[..], out count));
+	assert(count == 2);
+	assert(sameAotText(symbols[0], aotCompileText("abs")) && sameAotText(symbols[1], aotCompileText("bsearch")));
+	assert(collectWirAotImportSymbols(inputs, strings, aotCompileText("other"), symbols[..], out count) && count == 0);
+	assert(!collectWirAotImportSymbols(inputs, strings, aotCompileText("c"), symbols[..1], out count));
+}
