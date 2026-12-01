@@ -1,8 +1,9 @@
 namespace Wstn;
 
-// Native publication: the C tree of the images is written to the work directory, built there with the selected target's
-// toolchain, and the built file is streamed through one publication transaction. Every step before that transaction can
-// fail, and then the sink is never opened.
+// Native publication: each image's C tree is written to the work directory and built there with the selected target's
+// toolchain. A referenced image becomes a static library, which an executable or a shared library links, dropping what
+// nothing uses; a static library holds the objects of every tree. The built file is streamed through one publication
+// transaction. Every step before that transaction can fail, and then the sink is never opened.
 
 inline uint AOT_NATIVE_IMAGE_CAPACITY = 64;
 inline uint AOT_NATIVE_INPUT_CAPACITY = 64;
@@ -15,11 +16,13 @@ inline uint AOT_NATIVE_DETAIL_CAPACITY = 2048;
 /// @remarks All views stay valid for the duration of publication. Paths use `/`.
 public struct WirAotNativeRequest
 {
-	/// The entry image first, then the providers of its module imports.
+	/// The entry image first, then the providers of its module imports. A static library takes the first image's module
+	/// name, which it therefore needs.
 	const WirAotPortableInput[] images;
 	/// The catalog that [target] was selected from.
 	TargetCatalog* catalog;
 	TargetContext* target;
+	/// The entry and the build configuration. The artifact kind below takes the place of the one here.
 	WirAotPortableCOptions options;
 	/// The native link inputs, in the form target planning takes them.
 	const TargetAotInput[] inputs;
@@ -30,8 +33,8 @@ public struct WirAotNativeRequest
 	ToolchainSubsystem subsystem;
 	bool debugInfo;
 	bool optimize;
-	/// An empty or new directory for the C tree, the objects, the tool logs and the built file. A failed build leaves
-	/// them for diagnosis; the caller removes the directory.
+	/// An empty or new directory for the C trees, the objects, the tool logs, the libraries of referenced images and the
+	/// built file. A failed build leaves them for diagnosis; the caller removes the directory.
 	TargetAotText workDirectory;
 	/// Where to look for the toolchain. Null reads the environment of the running process.
 	const ToolchainSearch* search;
@@ -63,13 +66,14 @@ public escaped class WirAotNativePublication
 
 	// Reports a compiler's error about generated code at the place of the images it comes from. Returns false when the
 	// log of the failed command names no such place.
-	bool keepCompilerFailure(const WirAotPortableInput[] images, TargetAotText tree, ToolchainProfile profile,
-		TargetAotText log, within allocator)
+	bool keepCompilerFailure(const WirAotPortableInput[] images, const uint[] ordinals, TargetAotText tree,
+		TargetAotArtifactKind kind, ToolchainProfile profile, TargetAotText log, within allocator)
 	{
 		uint length;
 		TargetAotOrigin origin;
-		if (!locateWirAotCompilerFailure(images, tree, profile, log, this.detail[..], out length, out origin))
+		if (!locateWirAotCompilerFailure(images, tree, kind, profile, log, this.detail[..], out length, out origin))
 			return false;
+		origin.imageIndex = ordinals[origin.imageIndex];
 		this.diagnostic = {
 			EXTENSION_FAILED,
 			TOOLCHAIN_DIAGNOSTIC_TOOL_FAILED,
@@ -91,7 +95,7 @@ public escaped class WirAotNativePublication
 	}
 }
 
-// The paths of one build, each ending in a zero byte that its length does not count.
+// The paths of one image's tree and what is built from it, each ending in a zero byte that its length does not count.
 struct WirAotNativePaths
 {
 	fixed char[TOOLCHAIN_PATH_CAPACITY] tree;
@@ -111,12 +115,34 @@ struct WirAotNativeTree
 	TargetAotControl control;
 	Allocator* allocator;
 	TargetAotText directory;
-	escaped char[] text;
-	TargetAotText[] sources;
-	uint textUsed;
-	uint sourceCount;
-	bool library;
+	WirAotNativeSources* sources;
+	// Set for a tree whose runtime another tree of the same library already gives.
+	bool withoutRuntime;
 	bool failed;
+}
+
+// The full paths of the C sources of the trees, in the order they were first written.
+struct WirAotNativeSources
+{
+	escaped char[] text;
+	escaped TargetAotText[] paths;
+	uint textUsed;
+	uint count;
+}
+
+// What the builds of one publication share.
+struct WirAotNativeBuild
+{
+	WirAotNativePublication* publication;
+	const WirAotNativeRequest* request;
+	ToolchainTargetSet* targets;
+	ToolchainDiscovery* discovery;
+	ToolchainProfile profile;
+	TargetAotControl control;
+	Allocator* allocator;
+	// The directory and the paths of each image, by its ordinal.
+	WirAotNativePaths[] paths;
+	WirAotNativeSources sources;
 }
 
 /// Builds the portable images of [request] into a native artifact for its target and publishes that file through [sink].
@@ -125,8 +151,8 @@ struct WirAotNativeTree
 /// - control: Optional progress and cancellation callbacks. Cancellation is checked between build steps, not while a
 ///   tool runs.
 /// @returns The outcome and its diagnostic, or null when the result cannot be allocated.
-/// @remarks The C tree is generated for the selected target alone and compiled with that target's selection macro. A
-/// library is built from every unit of the tree except the program's entry.
+/// @remarks The C trees are generated for the selected target alone and compiled with that target's selection macro. A
+/// referenced image is built once, as a static library of its tree.
 public WirAotNativePublication* publishWirAotNative(const WirAotNativeRequest* request, TargetAotArtifactSink sink,
 	TargetAotControl control, within Allocator* allocator)
 {
@@ -180,17 +206,28 @@ TargetAotStatus runWirAotNativePublication(WirAotNativePublication* publication,
 		return publication.keepToolFailure(describeToolchainTargetSetFailure(targets, allocator));
 	ToolchainProfile profile = findWirAotNativeProfile(targets);
 
-	WirAotNativePaths paths = default;
-	if (!makeWirAotNativePaths(request, &paths))
-		return INVALID_REQUEST;
+	WirAotNativePaths[] paths = new WirAotNativePaths[imageCount] { ? } finally delete;
+	if (paths.elements == null)
+		return RESOURCE_LIMIT;
+	for (uint index = 0; index < imageCount; index++)
+	{
+		paths[index] = default;
+		if (!makeWirAotNativePaths(request, index, profile, &paths[index]))
+			return INVALID_REQUEST;
+	}
 	IoError ioError = default;
-	FileSystem.createDirectory((string)&paths.outputDirectory[0], true, catch ioError);
+	FileSystem.createDirectory((string)&paths[0].outputDirectory[0], true, catch ioError);
+	if (ioError == default && imageCount > 1 && request.artifactKind != STATIC_LIBRARY)
+		FileSystem.createDirectory((string)&paths[1].outputDirectory[0], true, catch ioError);
 	if (ioError != default)
 		return publication.keepToolFailure(describeToolchainExecutionFailure({ WORK_DIRECTORY_FAILED }, request.workDirectory,
 			allocator));
 	// A file an earlier run left must not stand for this build, and an archiver would add to an old library.
-	IoError missing = default;
-	FileSystem.deleteFile((string)&paths.output[0], catch missing);
+	for (uint index = 0; index < imageCount; index++)
+	{
+		IoError missing = default;
+		FileSystem.deleteFile((string)&paths[index].output[0], catch missing);
+	}
 
 	ToolchainHostSearch* host = null;
 	ToolchainSearch search = default;
@@ -218,41 +255,63 @@ TargetAotStatus runWirAotNativePublication(WirAotNativePublication* publication,
 	TargetAotStatus status = pollWirAotNative(control);
 	if (status != OK)
 		return status;
+	fixed uint[AOT_NATIVE_IMAGE_CAPACITY] sequence = default;
+	WirDiagnosticList unresolved = default;
+	uint failing;
+	status = orderWirAotPortableInputs(request.images, sequence[..], &unresolved, out failing);
+	if (status != OK)
+	{
+		describeWirAotNativeGeneration(publication, &unresolved, failing);
+		return status;
+	}
 	char[] sourceText = new char[AOT_NATIVE_SOURCE_TEXT_CAPACITY] finally delete;
-	TargetAotText[] sources = new TargetAotText[TOOLCHAIN_TREE_FILE_CAPACITY] finally delete;
-	if (sourceText.elements == null || sources.elements == null)
+	TargetAotText[] sourcePaths = new TargetAotText[TOOLCHAIN_TREE_FILE_CAPACITY] finally delete;
+	if (sourceText.elements == null || sourcePaths.elements == null)
 		return RESOURCE_LIMIT;
-	TargetAotText treeDirectory = { &paths.tree[0], paths.treeLength };
-	WirAotNativeTree tree = {
+	WirAotNativeBuild build = {
+		.publication = publication,
+		.request = request,
+		.targets = targets,
+		.discovery = discovery,
+		.profile = profile,
 		.control = control,
 		.allocator = allocator,
-		.directory = treeDirectory,
-		.text = sourceText,
-		.sources = sources,
-		.library = request.artifactKind != EXECUTABLE,
+		.paths = paths,
+		.sources = { sourceText, sourcePaths },
 	};
-	tree.builder = createToolchainTreeBuilder(treeDirectory, allocator);
-	finally delete tree.builder;
-	if (tree.builder == null)
-		return publication.keepToolFailure(describeToolchainExecutionFailure({ WORK_DIRECTORY_FAILED }, request.workDirectory,
-			allocator));
-	WirAotTreeWriter writer = {
-		&tree,
-		(WirAotTreeWrite)(fn*)writeWirAotNativeFile,
-		(TargetAotPoll)(fn*)pollWirAotNativeTree,
-	};
-	WirAotStreamResult streamed = streamWirToPortableCTree(request.images, request.catalog, targets, request.options, &writer);
-	if (streamed.status != OK)
-	{
-		if (tree.failed)
-			return publication.keepToolFailure(describeToolchainExecutionFailure({ WRITE_FAILED }, request.workDirectory,
-				allocator));
-		describeWirAotNativeGeneration(publication, &streamed.diagnostics);
-		return streamed.status;
-	}
 
-	TargetAotInput[] inputs = stackalloc TargetAotInput[request.inputs.length + 1];
+	bool linked = request.artifactKind != STATIC_LIBRARY;
+	for (uint position = 0; position < imageCount; position++)
+	{
+		uint image = sequence[position];
+		if (image == 0)
+			continue;
+		status = writeWirAotNativeTree(&build, image);
+		if (status != OK)
+			return status;
+		if (!linked)
+			continue;
+		status = buildWirAotNativeFiles(&build, image, STATIC_LIBRARY, default, default);
+		if (status != OK)
+			return status;
+		build.sources.count = 0;
+		build.sources.textUsed = 0;
+	}
+	status = writeWirAotNativeTree(&build, 0);
+	if (status != OK)
+		return status;
+
+	// The libraries of referenced images come first among the link inputs, each before what it imports from.
+	TargetAotInput[] inputs = stackalloc TargetAotInput[request.inputs.length + imageCount + 1];
 	uint inputCount = 0;
+	if (linked)
+		for (uint position = imageCount; position != 0; position--)
+		{
+			uint image = sequence[position - 1];
+			if (image != 0)
+				inputs[inputCount++] = { RAW_LINK_INPUT, default, { &paths[image].output[0], paths[image].outputLength } };
+		}
+	uint providerCount = inputCount;
 	for (nuint index = 0; index < request.inputs.length; index++)
 		if (request.inputs[index].kind != TargetAotInputKind.SHARED_LIBRARY
 			|| request.inputs[index].availability != INTERPRETER_ONLY)
@@ -273,7 +332,7 @@ TargetAotStatus runWirAotNativePublication(WirAotNativePublication* publication,
 		if (!readWirAotStringTable(bytes, &strings[index]))
 			return RESOURCE_LIMIT;
 	}
-	for (uint index = 0; index < inputCount; index++)
+	for (uint index = providerCount; index < inputCount; index++)
 	{
 		if (inputs[index].kind != TargetAotInputKind.SHARED_LIBRARY || inputs[index].logicalName.length == 0)
 			continue;
@@ -285,49 +344,14 @@ TargetAotStatus runWirAotNativePublication(WirAotNativePublication* publication,
 			imports[importCount++] = { inputs[index].logicalName, &symbols[symbolCount], taken };
 		symbolCount += taken;
 	}
-
-	ToolchainRequest build = {
-		.artifactKind = request.artifactKind,
-		.subsystem = request.subsystem,
-		.debugInfo = request.debugInfo,
-		.optimize = request.optimize,
-		.outputPath = { &paths.output[0], paths.outputLength },
-		.workDirectory = { &paths.objects[0], paths.objectsLength },
-		.includeDirectory = treeDirectory,
-		.sources = tree.sources.elements,
-		.sourceCount = tree.sourceCount,
-		.inputs = inputs.elements,
-		.inputCount = inputCount,
-		.imports = imports.elements,
-		.importCount = importCount,
-		.tools = discovery.tools(),
-	};
-	ToolchainPlanResult commands = planWirAotToolchain(request.target, targets, &build, allocator);
-	ToolchainPlan* commandPlan = commands.plan finally delete;
-	if (commands.status != OK)
-	{
-		ToolchainDiagnostic refusal = { commands.status };
-		if (commandPlan != null)
-			refusal = commandPlan.failure();
-		return publication.keepToolFailure(describeToolchainPlanFailure(refusal, allocator));
-	}
-	status = pollWirAotNative(control);
+	if (linked)
+		inputs[inputCount++] = { RAW_LINK_INPUT, default, describeWirAotStripFlag(profile) };
+	status = buildWirAotNativeFiles(&build, 0, request.artifactKind, inputs[..inputCount], imports[..importCount]);
 	if (status != OK)
 		return status;
-	ToolchainExecutionResult executed = executeToolchainPlan(commandPlan, build.workDirectory, allocator);
-	if (executed.status == TOOL_FAILED && commandPlan.commandKind(executed.commandIndex) == COMPILE)
-	{
-		char[] log = new char[AOT_NATIVE_LOG_CAPACITY] finally delete;
-		if (log.elements == null)
-			return RESOURCE_LIMIT;
-		TargetAotText messages = readWirAotCommandLog(build.workDirectory, executed.commandIndex, log);
-		if (publication.keepCompilerFailure(request.images, treeDirectory, profile, messages))
-			return EXTENSION_FAILED;
-	}
-	if (executed.status != OK)
-		return publication.keepToolFailure(describeToolchainExecutionFailure(executed, build.workDirectory, allocator));
 
-	ToolchainArtifactFiles files = { &build.outputPath, 1 };
+	TargetAotText output = { &paths[0].output[0], paths[0].outputLength };
+	ToolchainArtifactFiles files = { &output, 1 };
 	TargetAotPublicationResult published = publishTargetAotPlan(publication.plan, makeToolchainArtifactProducer(&files), sink,
 		control);
 	if (published.status != OK)
@@ -340,11 +364,143 @@ TargetAotStatus runWirAotNativePublication(WirAotNativePublication* publication,
 	return published.status;
 }
 
+// The inputs of the tree of [image]: the image itself and the others that can provide its imports, which for the entry
+// image are all of them. [ordinals] receives each input's place among the images of the request.
+uint selectWirAotNativeTreeInputs(unscoped(inputs) const WirAotPortableInput[] images, uint image,
+	WirAotPortableInput[] inputs, uint[] ordinals)
+{
+	uint count = 0;
+	inputs[count] = images[image];
+	ordinals[count++] = image;
+	for (uint other = 1; other < images.length; other++)
+		if (other != image)
+		{
+			inputs[count] = images[other];
+			ordinals[count++] = other;
+		}
+	return count;
+}
+
+// Writes the C tree of [image] to its directory and adds its sources to those of the build.
+TargetAotStatus writeWirAotNativeTree(WirAotNativeBuild* build, uint image, within Allocator* allocator)
+{
+	const WirAotNativeRequest* request = build.request;
+	WirAotNativePaths* paths = &build.paths[image];
+	TargetAotText directory = { &paths.tree[0], paths.treeLength };
+	WirAotNativeTree tree = {
+		.control = build.control,
+		.allocator = allocator,
+		.directory = directory,
+		.sources = &build.sources,
+		.withoutRuntime = image != 0 && request.artifactKind == STATIC_LIBRARY,
+	};
+	tree.builder = createToolchainTreeBuilder(directory, allocator);
+	finally delete tree.builder;
+	if (tree.builder == null)
+		return build.publication.keepToolFailure(describeToolchainExecutionFailure({ WORK_DIRECTORY_FAILED },
+			request.workDirectory, allocator));
+	WirAotTreeWriter writer = {
+		&tree,
+		(WirAotTreeWrite)(fn*)writeWirAotNativeFile,
+		(TargetAotPoll)(fn*)pollWirAotNativeTree,
+	};
+	fixed WirAotPortableInput[AOT_NATIVE_IMAGE_CAPACITY] inputs = default;
+	fixed uint[AOT_NATIVE_IMAGE_CAPACITY] ordinals = default;
+	uint count = selectWirAotNativeTreeInputs(request.images, image, inputs[..], ordinals[..]);
+	WirAotPortableCOptions options = request.options;
+	options.artifactKind = image == 0 ? request.artifactKind : TargetAotArtifactKind.STATIC_LIBRARY;
+	WirAotStreamResult streamed = streamWirToPortableCTree(inputs[..count], request.catalog, build.targets, options, &writer);
+	if (streamed.status == OK)
+		return OK;
+	if (tree.failed)
+		return build.publication.keepToolFailure(describeToolchainExecutionFailure({ WRITE_FAILED }, request.workDirectory,
+			allocator));
+	describeWirAotNativeGeneration(build.publication, &streamed.diagnostics, image);
+	return streamed.status;
+}
+
+// Builds the sources gathered so far into the file of [image].
+TargetAotStatus buildWirAotNativeFiles(WirAotNativeBuild* build, uint image, TargetAotArtifactKind kind,
+	const TargetAotInput[] inputs, const ToolchainImport[] imports, within Allocator* allocator)
+{
+	const WirAotNativeRequest* request = build.request;
+	WirAotNativePaths* paths = &build.paths[image];
+	ToolchainRequest toolchain = {
+		.artifactKind = kind,
+		.subsystem = request.subsystem,
+		.debugInfo = request.debugInfo,
+		.optimize = request.optimize,
+		.outputPath = { &paths.output[0], paths.outputLength },
+		.workDirectory = { &paths.objects[0], paths.objectsLength },
+		.includeDirectory = { &paths.tree[0], paths.treeLength },
+		.sources = build.sources.paths.elements,
+		.sourceCount = build.sources.count,
+		.inputs = inputs.elements,
+		.inputCount = (uint)inputs.length,
+		.imports = imports.elements,
+		.importCount = (uint)imports.length,
+		.tools = build.discovery.tools(),
+	};
+	ToolchainPlanResult commands = planWirAotToolchain(request.target, build.targets, &toolchain, allocator);
+	ToolchainPlan* commandPlan = commands.plan finally delete;
+	if (commands.status != OK)
+	{
+		ToolchainDiagnostic refusal = { commands.status };
+		if (commandPlan != null)
+			refusal = commandPlan.failure();
+		return build.publication.keepToolFailure(describeToolchainPlanFailure(refusal, allocator));
+	}
+	TargetAotStatus status = pollWirAotNative(build.control);
+	if (status != OK)
+		return status;
+	ToolchainExecutionResult executed = executeToolchainPlan(commandPlan, toolchain.workDirectory, allocator);
+	if (executed.status == TOOL_FAILED && commandPlan.commandKind(executed.commandIndex) == COMPILE)
+	{
+		char[] log = new char[AOT_NATIVE_LOG_CAPACITY] finally delete;
+		if (log.elements == null)
+			return RESOURCE_LIMIT;
+		TargetAotText messages = readWirAotCommandLog(toolchain.workDirectory, executed.commandIndex, log);
+		// A static library compiles the trees of all images together, so each tree may hold the place.
+		uint trees = image == 0 && kind == STATIC_LIBRARY ? (uint)request.images.length : 1u;
+		for (uint tree = 0; tree < trees; tree++)
+			if (keepWirAotNativeCompilerFailure(build, image + tree, messages))
+				return EXTENSION_FAILED;
+	}
+	if (executed.status != OK)
+		return build.publication.keepToolFailure(describeToolchainExecutionFailure(executed, toolchain.workDirectory,
+			allocator));
+	return OK;
+}
+
+// Reports a compiler's error about the tree of [image], when [log] names a place in it.
+bool keepWirAotNativeCompilerFailure(WirAotNativeBuild* build, uint image, TargetAotText log)
+{
+	const WirAotNativeRequest* request = build.request;
+	fixed WirAotPortableInput[AOT_NATIVE_IMAGE_CAPACITY] inputs = default;
+	fixed uint[AOT_NATIVE_IMAGE_CAPACITY] ordinals = default;
+	uint count = selectWirAotNativeTreeInputs(request.images, image, inputs[..], ordinals[..]);
+	TargetAotArtifactKind kind = image == 0 ? request.artifactKind : TargetAotArtifactKind.STATIC_LIBRARY;
+	TargetAotText tree = { &build.paths[image].tree[0], build.paths[image].treeLength };
+	return within (build.allocator) build.publication.keepCompilerFailure(inputs[..count], ordinals[..count], tree, kind,
+		build.profile, log);
+}
+
+// The linker's option that drops what nothing in the artifact uses.
+TargetAotText describeWirAotStripFlag(ToolchainProfile profile)
+{
+	if (profile == MSVC)
+		return { "/OPT:REF", 8 };
+	if (profile == CLANG_DARWIN)
+		return { "-Wl,-dead_strip", 15 };
+	return { "-Wl,--gc-sections", 17 };
+}
+
 bool validWirAotNativeRequest(const WirAotNativeRequest* request)
 {
 	if (request == null || request.catalog == null || request.target == null
 		|| request.images.length == 0 || request.images.length > AOT_NATIVE_IMAGE_CAPACITY
 		|| request.inputs.length > AOT_NATIVE_INPUT_CAPACITY
+		|| (request.artifactKind == STATIC_LIBRARY && request.images[0].moduleName.length == 0)
 		|| request.workDirectory.length == 0 || request.workDirectory.bytes == null)
 		return false;
 	TargetAotText name = request.outputName;
@@ -373,15 +529,38 @@ ToolchainProfile findWirAotNativeProfile(ToolchainTargetSet* targets)
 	return NONE;
 }
 
-bool makeWirAotNativePaths(const WirAotNativeRequest* request, WirAotNativePaths* paths)
+// The paths of [image]. The entry image's tree, objects and artifact are in `tree`, `obj` and `out`; another image's
+// are in `tree<N>`, `obj<N>` and the library `lib/image<N>` with the toolchain's extension.
+bool makeWirAotNativePaths(const WirAotNativeRequest* request, uint image, ToolchainProfile profile,
+	WirAotNativePaths* paths)
 {
 	TargetAotText work = request.workDirectory;
-	if (!joinWirAotNativePath(paths.tree, work, "tree", out paths.treeLength)
-		|| !joinWirAotNativePath(paths.objects, work, "obj", out paths.objectsLength)
-		|| !joinWirAotNativePath(paths.outputDirectory, work, "out", out paths.outputDirectoryLength))
+	fixed char[24] tree = default;
+	fixed char[24] objects = default;
+	fixed char[24] library = default;
+	uint treeLength = 0;
+	uint objectsLength = 0;
+	uint libraryLength = 0;
+	appendWirAotDetail(tree[..], &treeLength, "tree");
+	appendWirAotDetail(objects[..], &objectsLength, "obj");
+	appendWirAotDetail(library[..], &libraryLength, "image");
+	if (image != 0)
+	{
+		fixed char[10] digits = default;
+		uint count = writeWirAotDigits(digits[..], image);
+		appendWirAotDetail(tree[..], &treeLength, digits[..count]);
+		appendWirAotDetail(objects[..], &objectsLength, digits[..count]);
+		appendWirAotDetail(library[..], &libraryLength, digits[..count]);
+		appendWirAotDetail(library[..], &libraryLength, profile == MSVC ? ".lib" : ".a");
+	}
+	if (!joinWirAotNativePath(paths.tree, work, tree[..treeLength], out paths.treeLength)
+		|| !joinWirAotNativePath(paths.objects, work, objects[..objectsLength], out paths.objectsLength)
+		|| !joinWirAotNativePath(paths.outputDirectory, work, image == 0 ? "out" : "lib", out paths.outputDirectoryLength))
 		return false;
 	TargetAotText directory = { &paths.outputDirectory[0], paths.outputDirectoryLength };
 	TargetAotText name = request.outputName;
+	if (image != 0)
+		name = { &library[0], libraryLength };
 	return joinWirAotNativePath(paths.output, directory, { .elements = (unsafe char*)name.bytes, .length = name.length },
 		out paths.outputLength);
 }
@@ -413,33 +592,35 @@ _cdecl TargetAotStatus writeWirAotNativeFile(void* context, TargetAotText path, 
 	return OK;
 }
 
-// Keeps the full path of a C source the first time the tree writes it. A library leaves out the program's entry.
+// Keeps the full path of a C source the first time a tree writes it.
 bool keepWirAotNativeSource(WirAotNativeTree* tree, TargetAotText path)
 {
 	const char[] name = { .elements = (unsafe char*)path.bytes, .length = path.length };
 	if (name.length < 2 || name[name.length - 2..].compareTo(".c") != 0
-		|| (tree.library && name.compareTo("wstn_main.c") == 0))
+		|| (tree.withoutRuntime && name.compareTo("wstn_runtime.c") == 0))
 		return true;
+	WirAotNativeSources* sources = tree.sources;
 	uint needed = tree.directory.length + 1 + path.length;
 	// A file's chunks arrive together, so only the last source can be this one.
-	if (tree.sourceCount != 0)
+	if (sources.count != 0)
 	{
-		TargetAotText last = tree.sources[tree.sourceCount - 1];
+		TargetAotText last = sources.paths[sources.count - 1];
 		if (last.length == needed)
 		{
-			const char[] tail = { .elements = (unsafe char*)&last.bytes[tree.directory.length + 1], .length = path.length };
-			if (tail.compareTo(name) == 0)
+			const char[] whole = { .elements = (unsafe char*)last.bytes, .length = last.length };
+			if (whole[..tree.directory.length].compareTo({ .elements = (unsafe char*)tree.directory.bytes,
+				.length = tree.directory.length }) == 0 && whole[(nuint)tree.directory.length + 1..].compareTo(name) == 0)
 				return true;
 		}
 	}
-	if (tree.sourceCount == tree.sources.length || needed >= tree.text.length - tree.textUsed)
+	if (sources.count == sources.paths.length || needed >= sources.text.length - sources.textUsed)
 		return false;
-	char[] room = { .elements = &tree.text[tree.textUsed], .length = tree.text.length - tree.textUsed };
+	char[] room = { .elements = &sources.text[sources.textUsed], .length = sources.text.length - sources.textUsed };
 	uint length;
 	if (!joinWirAotNativePath(room, tree.directory, name, out length))
 		return false;
-	tree.sources[tree.sourceCount++] = { &tree.text[tree.textUsed], length };
-	tree.textUsed += length + 1;
+	sources.paths[sources.count++] = { &sources.text[sources.textUsed], length };
+	sources.textUsed += length + 1;
 	return true;
 }
 
@@ -452,8 +633,8 @@ TargetAotStatus pollWirAotNative(TargetAotControl control)
 	return control.poll(control.context);
 }
 
-// The first error of C generation, located where the emitter reports it.
-void describeWirAotNativeGeneration(WirAotNativePublication* publication, const WirDiagnosticList* diagnostics)
+// The first error of C generation of [image], located where the emitter reports it.
+void describeWirAotNativeGeneration(WirAotNativePublication* publication, const WirDiagnosticList* diagnostics, uint image)
 {
 	for (nuint index = 0; index < diagnostics.count; index++)
 	{
@@ -462,6 +643,7 @@ void describeWirAotNativeGeneration(WirAotNativePublication* publication, const 
 			continue;
 		publication.diagnostic = {
 			.origin = {
+				.imageIndex = image,
 				.functionId = first.location.function.raw(),
 				.instructionIndex = first.location.pc,
 				.wirByteOffset = (uint)first.location.byteOffset,

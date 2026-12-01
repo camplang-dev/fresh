@@ -1,10 +1,13 @@
 namespace Wstn;
 
-/// Selects the entry and already resolved build configuration of one portable image.
+/// Selects the entry, the artifact and the already resolved build configuration of one C tree.
 public struct WirAotPortableCOptions
 {
 	uint entryFunctionId;
 	const WirFactAssignment[] buildFacts;
+	/// What the tree is built into. `NONE` and `EXECUTABLE` give a program, which starts in the entry function; a library
+	/// has none. A static library gives what its first image does not export its module's prefix.
+	TargetAotArtifactKind artifactKind;
 }
 
 /// Receives the bytes of one file of a C tree, in order, as chunks.
@@ -53,12 +56,14 @@ internal struct WirAotPortableSink
 	const TargetAotChunkWriter* single;
 }
 
-/// Stages the C files for all eligible targets of the [inputs] to [writer]: `wstn_runtime.h` and `wstn_runtime.c`;
-/// for each input, in input order, a directory `wstn_image<N>` with the private header `wstn_module.h`, one unit for
-/// each source file that the image's declaration origins give a definition, named after the file, and the unit
-/// `wstn_generated<N>.c` with the rest; one `wstn_native<N>.c` for each input with native imports; and `wstn_main.c`.
-/// The first input is the entry image; the others provide the module imports of the images before them. Every `.c` file
-/// compiles on its own with `-D` of one eligible target macro, and the files link into one program.
+/// Stages the C tree of the first of the [inputs], for all eligible targets, to [writer]: `wstn_conditions.h`,
+/// `wstn_runtime.h` and `wstn_runtime.c`; the directory `wstn_image0` with the private header `wstn_module.h`, one unit
+/// for each source file that the image's declaration origins give a definition, named after the file, and the unit
+/// `wstn_generated0.c` with the rest; `wstn_native0.c` when the image has native imports; and, for a program,
+/// `wstn_main.c`. The other inputs provide the module imports of the first one and of each other. The tree declares
+/// what it uses of them and calls it by the name their own trees give it: each of them is a static library, built from
+/// its own tree, in which it is the first input. Every `.c` file compiles on its own with `-D` of one eligible target
+/// macro, and a program's objects and those libraries link into one program.
 /// @remarks The current legalization covers integer, floating and pointer operations, control flow, direct and indirect
 /// calls, native imports, symbolic layouts, locals and fields, globals, constants, `LOG` and the software stack. A
 /// function whose image records its signature has the matching C signature. A caller must abort its artifact transaction
@@ -89,19 +94,21 @@ WirAotStreamResult writeWirAotPortableTree(const WirAotPortableInput[] inputs, T
 	ToolchainTargetSet* targets, WirAotPortableCOptions options, const WirAotPortableSink* sink, within allocator)
 {
 	WirAotStreamResult result = default;
-	if (inputs.length == 0 || inputs.length > 64)
+	if (inputs.length == 0 || inputs.length > 64
+		|| (options.artifactKind == STATIC_LIBRARY && inputs[0].moduleName.length == 0))
 		return { INVALID_REQUEST };
 	WirAotPortableLink[] links = new WirAotPortableLink[inputs.length] { ? } finally delete;
 	if (links.elements == null)
 		return { RESOURCE_LIMIT };
 	for (uint index = 0; index < inputs.length; index++)
 		links[index] = default;
-	result.status = resolveWirAotPortableImages(inputs, links, &result.diagnostics);
+	uint failing;
+	result.status = resolveWirAotPortableImages(inputs, links, &result.diagnostics, out failing);
 	if (result.status == OK)
 		result.status = markWirAotAbsentProviders(inputs, catalog, targets, options.buildFacts, links, &result.diagnostics);
 	WirAotPortableNames names = default;
 	finally releaseWirAotPortableNames(&names);
-	if (result.status == OK && !nameWirAotPortableImages(inputs, &names))
+	if (result.status == OK && !nameWirAotPortableImages(inputs, links, options.artifactKind, &names))
 		result.status = RESOURCE_LIMIT;
 	for (uint index = 0; index < links.length && result.status == OK; index++)
 		links[index].names = names;
@@ -114,8 +121,10 @@ WirAotStreamResult writeWirAotPortableTree(const WirAotPortableInput[] inputs, T
 	return result;
 }
 
-// Names the functions and globals of all images.
-internal bool nameWirAotPortableImages(const WirAotPortableInput[] inputs, WirAotPortableNames* names, within allocator)
+// Names the functions and globals of all images of the tree of the first of the [inputs]. Every other image is a static
+// library, as the first is when [kind] says so.
+internal bool nameWirAotPortableImages(const WirAotPortableInput[] inputs, const WirAotPortableLink[] links,
+	TargetAotArtifactKind kind, WirAotPortableNames* names, within allocator)
 {
 	WirAotStringTable[] strings = new WirAotStringTable[inputs.length] { ? } finally delete;
 	if (strings.elements == null)
@@ -126,16 +135,58 @@ internal bool nameWirAotPortableImages(const WirAotPortableInput[] inputs, WirAo
 	for (uint index = 0; index < inputs.length && read; index++)
 		read = readWirAotStringTable({ .elements = inputs[index].image.bytes, .length = inputs[index].image.length },
 			&strings[index]);
-	bool named = read && buildWirAotPortableNames(inputs, strings, names);
+	ulong libraries = 0;
+	for (uint index = kind == STATIC_LIBRARY ? 0u : 1u; index < inputs.length; index++)
+		libraries |= (ulong)1 << (int)index;
+	bool named = read && buildWirAotPortableNames(inputs, strings, links, libraries, names);
 	for (uint index = 0; index < inputs.length; index++)
 		releaseWirAotStringTable(&strings[index]);
 	return named;
 }
 
-// Verifies every input and resolves its module imports against the other inputs, before any file is written.
-TargetAotStatus resolveWirAotPortableImages(const WirAotPortableInput[] inputs, WirAotPortableLink[] links,
-	WirDiagnosticList* diagnostics, within allocator)
+// Resolves the imports of the [inputs] and names them as the tree of the first one does. Returns false when that fails.
+internal bool readWirAotPortableTreeNames(const WirAotPortableInput[] inputs, TargetAotArtifactKind kind,
+	WirAotPortableNames* names, within allocator)
 {
+	WirAotPortableLink[] links = new WirAotPortableLink[inputs.length] { ? } finally delete;
+	if (links.elements == null)
+		return false;
+	for (uint index = 0; index < inputs.length; index++)
+		links[index] = default;
+	WirDiagnosticList diagnostics = default;
+	uint failing;
+	bool read = resolveWirAotPortableImages(inputs, links, &diagnostics, out failing) == OK
+		&& nameWirAotPortableImages(inputs, links, kind, names);
+	for (uint index = 0; index < inputs.length; index++)
+		releaseWirAotPortableLink(&links[index]);
+	return read;
+}
+
+// Lists the ordinals of the [inputs], providers before the images that import from them. [failing] is the input a
+// failure comes from.
+internal TargetAotStatus orderWirAotPortableInputs(const WirAotPortableInput[] inputs, uint[] sequence,
+	WirDiagnosticList* diagnostics, out uint failing, within allocator)
+{
+	failing = 0;
+	WirAotPortableLink[] links = new WirAotPortableLink[inputs.length] { ? } finally delete;
+	if (links.elements == null)
+		return RESOURCE_LIMIT;
+	for (uint index = 0; index < inputs.length; index++)
+		links[index] = default;
+	TargetAotStatus status = resolveWirAotPortableImages(inputs, links, diagnostics, out failing);
+	if (status == OK)
+		orderWirAotPortableImages(links, sequence);
+	for (uint index = 0; index < inputs.length; index++)
+		releaseWirAotPortableLink(&links[index]);
+	return status;
+}
+
+// Verifies every input and resolves its module imports against the other inputs, before any file is written. [failing]
+// is the input a failure comes from.
+TargetAotStatus resolveWirAotPortableImages(const WirAotPortableInput[] inputs, WirAotPortableLink[] links,
+	WirDiagnosticList* diagnostics, out uint failing, within allocator)
+{
+	failing = 0;
 	WirAotStringTable[] strings = new WirAotStringTable[inputs.length] { ? } finally delete;
 	if (strings.elements == null)
 		return RESOURCE_LIMIT;
@@ -144,6 +195,7 @@ TargetAotStatus resolveWirAotPortableImages(const WirAotPortableInput[] inputs, 
 	TargetAotStatus status = OK;
 	for (uint index = 0; index < inputs.length && status == OK; index++)
 	{
+		failing = index;
 		const byte[] bytes = { .elements = inputs[index].image.bytes, .length = inputs[index].image.length };
 		WirVerifyResult verified = verifyWirImage(bytes);
 		if (!verified.succeeded())
@@ -156,6 +208,7 @@ TargetAotStatus resolveWirAotPortableImages(const WirAotPortableInput[] inputs, 
 	}
 	for (uint index = 0; index < inputs.length && status == OK; index++)
 	{
+		failing = index;
 		if (!resolveWirAotPortableLink(strings, inputs, index, &links[index], diagnostics))
 			status = RESOURCE_LIMIT;
 		else if (diagnostics.hasErrors())
@@ -184,7 +237,10 @@ TargetAotStatus writeWirAotPortableFiles(const WirAotPortableInput[] inputs, Tar
 	WirAotPortableCOptions options, const WirAotPortableSink* sink, WirAotPortableLink[] links, WirDiagnosticList* diagnostics,
 	within allocator)
 {
-	uint entry = readWirAotPortableEntry(&inputs[0], options);
+	bool program = options.artifactKind == NONE || options.artifactKind == EXECUTABLE;
+	uint entry = 0;
+	if (program)
+		entry = readWirAotPortableEntry(&inputs[0], options);
 	if (sink.single != null)
 	{
 		// Native declarations stand apart from the standard headers an image includes, so one unit cannot hold them.
@@ -207,7 +263,7 @@ TargetAotStatus writeWirAotPortableFiles(const WirAotPortableInput[] inputs, Tar
 			status = writeWirAotPortableContent(&single, inputs, catalog, targets, options, links, diagnostics, RUNTIME_SOURCE, 0, entry, false);
 		if (status == OK)
 			status = writeWirAotPortableContent(&single, inputs, catalog, targets, options, links, diagnostics, IMAGE, 0, entry, false);
-		if (status == OK)
+		if (status == OK && program)
 			status = writeWirAotPortableContent(&single, inputs, catalog, targets, options, links, diagnostics, MAIN, 0, entry, false);
 		return finishWirAotPortableOutput(&single, status);
 	}
@@ -218,29 +274,27 @@ TargetAotStatus writeWirAotPortableFiles(const WirAotPortableInput[] inputs, Tar
 		status = writeWirAotPortableFile(inputs, catalog, targets, options, sink, links, diagnostics, RUNTIME_SOURCE, 0, entry);
 	WirAotPortableUnits units = default;
 	finally releaseWirAotPortableUnits(&units);
-	if (status == OK && !planWirAotPortableUnits(inputs, links, &units))
+	if (status == OK && !planWirAotPortableUnits(inputs[..1], links[..1], &units))
 	{
 		diagnostics.add({ ERROR, EMITTER_CAPACITY_EXCEEDED });
 		status = RESOURCE_LIMIT;
 	}
-	for (uint index = 0; index < inputs.length && status == OK; index++)
+	if (status != OK)
+		return status;
+	const byte[] bytes = { .elements = inputs[0].image.bytes, .length = inputs[0].image.length };
+	WirAotPortablePredicateResult prepared = prepareWirAotPortablePredicates(readWirImage(bytes).image, catalog, targets,
+		options.buildFacts);
+	if (prepared.code != OK)
 	{
-		const byte[] bytes = { .elements = inputs[index].image.bytes, .length = inputs[index].image.length };
-		WirAotPortablePredicateResult prepared = prepareWirAotPortablePredicates(readWirImage(bytes).image, catalog, targets,
-			options.buildFacts);
-		if (prepared.code != OK)
-		{
-			diagnostics.add({ ERROR, prepared.code });
-			return prepared.code == EMITTER_CAPACITY_EXCEEDED ? RESOURCE_LIMIT : UNSUPPORTED;
-		}
-		WirAotPortablePredicates* predicates = prepared.predicates finally delete;
-		status = writeWirAotPortableImage(inputs, catalog, targets, options, sink, null, links, &units, predicates, diagnostics,
-			index, entry);
+		diagnostics.add({ ERROR, prepared.code });
+		return prepared.code == EMITTER_CAPACITY_EXCEEDED ? RESOURCE_LIMIT : UNSUPPORTED;
 	}
-	for (uint index = 0; index < inputs.length && status == OK; index++)
-		if (links[index].nativeCount != 0)
-			status = writeWirAotPortableFile(inputs, catalog, targets, options, sink, links, diagnostics, NATIVE, index, entry);
-	if (status == OK)
+	WirAotPortablePredicates* predicates = prepared.predicates finally delete;
+	status = writeWirAotPortableImage(inputs, catalog, targets, options, sink, null, links, &units, predicates, diagnostics,
+		0, entry);
+	if (status == OK && links[0].nativeCount != 0)
+		status = writeWirAotPortableFile(inputs, catalog, targets, options, sink, links, diagnostics, NATIVE, 0, entry);
+	if (status == OK && program)
 		status = writeWirAotPortableFile(inputs, catalog, targets, options, sink, links, diagnostics, MAIN, 0, entry);
 	return status;
 }
@@ -325,7 +379,7 @@ TargetAotStatus writeWirAotPortableContent(WirAotTextOutput* output, const WirAo
 	else if (kind == MAIN)
 		writeWirAotPortableMain(output, links);
 	else if (kind == CONDITIONS)
-		return writeWirAotPortableConditions(output, inputs, catalog, targets, options.buildFacts, diagnostics);
+		return writeWirAotPortableConditions(output, inputs[..1], catalog, targets, options.buildFacts, diagnostics);
 	else
 	{
 		// Every image prepares its own predicates; the header takes the first image's.
@@ -342,7 +396,7 @@ TargetAotStatus writeWirAotPortableContent(WirAotTextOutput* output, const WirAo
 		if (kind == RUNTIME_HEADER)
 		{
 			// Every unit includes the header, so whichever compiles first names a refused constant.
-			writeWirAotPortableConstantFaults(output, inputs, catalog, targets, options.buildFacts);
+			writeWirAotPortableConstantFaults(output, inputs[..1], catalog, targets, options.buildFacts);
 			writeWirAotPortableRuntimeHeader(output, predicates, tree);
 		}
 		else if (kind == NATIVE)
@@ -360,35 +414,13 @@ TargetAotStatus writeWirAotPortableContent(WirAotTextOutput* output, const WirAo
 // entry function of the first image.
 void writeWirAotPortableMain(WirAotTextOutput* output, const WirAotPortableLink[] links)
 {
-	ulong done = 0;
-	uint order = 0;
 	uint count = (uint)links.length;
-	fixed uint[64] sequence;
-	// A cycle of imports has no order; its images follow the rest by ordinal.
-	for (uint pass = 0; pass < count && order < count; pass++)
-	{
-		bool progress = false;
-		for (uint index = 0; index < count; index++)
-		{
-			if ((done & ((ulong)1 << (int)index)) != 0)
-				continue;
-			ulong needs = wirAotPortableProviders(&links[index]) & ~((ulong)1 << (int)index);
-			if ((needs & ~done) != 0)
-				continue;
-			sequence[order++] = index;
-			done |= (ulong)1 << (int)index;
-			progress = true;
-		}
-		if (!progress)
-			break;
-	}
-	for (uint index = 0; index < count; index++)
-		if ((done & ((ulong)1 << (int)index)) == 0)
-			sequence[order++] = index;
+	fixed uint[64] sequence = default;
+	orderWirAotPortableImages(links, sequence[..]);
 	for (uint index = 0; index < count; index++)
 	{
 		writeAotText(output, "void ");
-		writeWirAotInitializerName(output, index);
+		writeWirAotInitializerName(output, &links[0], index);
 		writeAotText(output, "(void);\n");
 	}
 	// A Windows program writes its output bytes as they are, as it does on every other host.
@@ -397,7 +429,7 @@ void writeWirAotPortableMain(WirAotTextOutput* output, const WirAotPortableLink[
 	for (uint index = 0; index < count; index++)
 	{
 		writeAotText(output, "    ");
-		writeWirAotInitializerName(output, sequence[index]);
+		writeWirAotInitializerName(output, &links[0], sequence[index]);
 		writeAotText(output, "();\n");
 	}
 	writeAotText(output, "    return wstn_entry();\n}\n");

@@ -1,9 +1,13 @@
 namespace Wstn;
 
-// The C names of a portable tree. The compiler writes into the name string of a function, global, type or field record
-// the name its declaration has in C, so a definition takes that string where C leaves it to the program. A function or
-// global spelling has one owner in a tree: a native symbol or a name the C view declares itself, then the definitions in
-// image order, an image's functions before its globals, in record order. A struct or union tag has one owner in its image,
+// The C names of the images of a portable tree. The compiler writes into the name string of a function, global, type or
+// field record the name its declaration has in C, so a definition takes that string where C leaves it to the program.
+// The images are named providers first, each from itself and its providers alone, so an image has the same names in its
+// own tree and in the tree of a consumer. A function or global spelling has one owner there: a native symbol, a name the
+// C view declares itself or a provider's export, then the image's definitions, its functions before its globals, in
+// record order. The program's entry image also leaves every other image's native symbols and exports their spellings.
+// What a static library defines and does not export takes the library's prefix, `__camp_<hash>_`, where the hash is the
+// first twelve hexadecimal digits of the SHA-256 of the module name. A struct or union tag has one owner in its image,
 // whose translation units declare no tag of another image, and a field name one owner in its type. A later record that
 // wants an owned spelling takes it with `_2`, `_3` and so on. A record that declares what another image or a library
 // defines has no name of its own, and one whose string is no such identifier keeps its numbered name.
@@ -11,8 +15,10 @@ namespace Wstn;
 inline uint AOT_NAME_CAPACITY = 240;
 // The room a spelling leaves for the number that tells it from an earlier one.
 inline uint AOT_NAME_SUFFIX = 11;
-// The room it leaves for a scope number or a keyword ahead of it.
-inline uint AOT_NAME_PREFIX = 7;
+// The room it leaves for a scope number, a keyword or a library's prefix ahead of it.
+inline uint AOT_NAME_PREFIX = 20;
+// The characters of a library's prefix: `__camp_`, twelve digits and `_`.
+internal inline uint AOT_LIBRARY_PREFIX_LENGTH = 20;
 
 // The records of an image that a tree names.
 internal enum WirAotNameTable: byte
@@ -35,6 +41,9 @@ internal struct WirAotPortableNames
 	escaped uint[] first;
 	escaped uint[] offsets;
 	escaped List<byte>* text;
+	// The images compiled as static libraries, as a bit set of ordinals, and the prefix each takes then, one after another.
+	ulong libraries;
+	escaped char[] prefixes;
 	escaped Allocator* allocator;
 }
 
@@ -56,6 +65,9 @@ struct WirAotImageNaming
 	uint[] offsets;
 	uint first;
 	uint count;
+	// The prefix of what a static library defines without exporting it, and the records the image exports, by ID.
+	TargetAotText prefix;
+	bool[] exported;
 }
 
 internal void releaseWirAotPortableNames(WirAotPortableNames* names)
@@ -69,7 +81,38 @@ internal void releaseWirAotPortableNames(WirAotPortableNames* names)
 		within (allocator) delete names.offsets;
 	if (names.text != null)
 		within (allocator) delete names.text;
+	if (names.prefixes.elements != null)
+		within (allocator) delete names.prefixes;
 	*names = default;
+}
+
+// The prefix of what the image [image] defines for itself, or an empty text when it is no static library.
+internal TargetAotText findWirAotLibraryPrefix(const WirAotPortableNames* names, uint image)
+{
+	if (names == null || image >= 64 || (names.libraries & ((ulong)1 << (int)image)) == 0)
+		return default;
+	return { &names.prefixes[(nuint)image * AOT_LIBRARY_PREFIX_LENGTH], AOT_LIBRARY_PREFIX_LENGTH };
+}
+
+// Writes the prefix of the library [moduleName] to [prefix].
+void writeWirAotLibraryPrefix(TargetAotText moduleName, char[] prefix)
+{
+	const byte[] name = { .elements = (unsafe byte*)moduleName.bytes, .length = moduleName.length };
+	WirContentHashState state = default;
+	initializeWirContentHash(&state);
+	// The content hash reads a WIR file's own digest as zeros, so other bytes are hashed as if they followed that field.
+	appendWirContentHash(&state, name, (ulong)WIR_CONTENT_HASH_OFFSET + WIR_CONTENT_HASH_SIZE);
+	fixed byte[WIR_CONTENT_HASH_SIZE] digest = default;
+	finishWirContentHash(&state, digest);
+	uint length = 0;
+	appendWirAotSpelling(prefix, &length, "__camp_");
+	const char[] digits = "0123456789abcdef";
+	for (nuint index = 0; index < 6; index++)
+	{
+		prefix[length++] = digits[digest[index] >> 4];
+		prefix[length++] = digits[digest[index] & 15];
+	}
+	prefix[length] = '_';
 }
 
 // The name of the record [id] in a table of [image], or an empty text when its numbered name stays.
@@ -107,11 +150,12 @@ internal bool findWirAotPortableNamed(const WirAotPortableNames* names, const ch
 	return false;
 }
 
-// Names the functions, globals, types and fields of [inputs]. Returns false when memory runs out.
+// Names the functions, globals, types and fields of [inputs], whose imports [links] resolves. [libraries] holds the
+// images that are static libraries. Returns false when memory runs out.
 internal bool buildWirAotPortableNames(const WirAotPortableInput[] inputs, const WirAotStringTable[] strings,
-	WirAotPortableNames* names, within allocator)
+	const WirAotPortableLink[] links, ulong libraries, WirAotPortableNames* names, within allocator)
 {
-	*names = { .allocator = allocator };
+	*names = { .libraries = libraries, .allocator = allocator };
 	nuint tables = inputs.length * AOT_NAME_TABLES;
 	names.first = within (allocator) new uint[tables + 1] { ? };
 	if (names.first.elements == null)
@@ -133,37 +177,101 @@ internal bool buildWirAotPortableNames(const WirAotPortableInput[] inputs, const
 	names.first[tables] = total;
 	names.offsets = within (allocator) new uint[total + 1] { ? };
 	names.text = within (allocator) new List<byte>();
-	if (names.offsets.elements == null || names.text == null)
+	names.prefixes = within (allocator) new char[inputs.length * AOT_LIBRARY_PREFIX_LENGTH] { ? };
+	if (names.offsets.elements == null || names.text == null || names.prefixes.elements == null)
 		return false;
 	for (uint index = 0; index <= total; index++)
 		names.offsets[index] = 0;
-	// A definition owns at most its spelling and one numbered form of it.
-	nuint wanted = ((nuint)total * 2 + countWirAotNativeSymbols(inputs) + 8) * 2;
+	for (uint index = 0; index < inputs.length; index++)
+		writeWirAotLibraryPrefix(inputs[index].moduleName,
+			names.prefixes[(nuint)index * AOT_LIBRARY_PREFIX_LENGTH .. (nuint)(index + 1) * AOT_LIBRARY_PREFIX_LENGTH]);
+	// A definition owns at most its spelling and one numbered form of it, and may meet the exports of other images.
+	nuint wanted = ((nuint)total * 3 + countWirAotNativeSymbols(inputs) + 8) * 2;
 	nuint slotCount = 16;
 	while (slotCount < wanted)
 		slotCount *= 2;
 	WirAotNameSet owned = { new uint[slotCount] { ? } finally delete, new uint[slotCount] { ? } finally delete, names.text };
 	if (owned.slots.elements == null || owned.next.elements == null)
 		return false;
-	for (nuint slot = 0; slot < slotCount; slot++)
+	fixed uint[64] sequence = default;
+	orderWirAotPortableImages(links, sequence[..]);
+	for (uint position = 0; position < inputs.length; position++)
 	{
-		owned.slots[slot] = 0;
-		owned.next[slot] = 2;
-	}
-	takeWirAotRuntimeSymbols(&owned);
-	takeWirAotNativeSymbols(inputs, strings, &owned);
-	for (uint index = 0; index < inputs.length; index++)
-	{
+		uint index = sequence[position];
+		for (nuint slot = 0; slot < slotCount; slot++)
+		{
+			owned.slots[slot] = 0;
+			owned.next[slot] = 2;
+		}
+		takeWirAotRuntimeSymbols(&owned);
+		bool library = (libraries & ((ulong)1 << (int)index)) != 0;
+		bool entry = index == 0 && !library;
+		ulong providers = wirAotPortableProviders(&links[index]);
+		for (uint other = 0; other < inputs.length; other++)
+		{
+			if (entry || other == index)
+				takeWirAotNativeSymbols(&inputs[other], &strings[other], &owned);
+			if (other != index && (entry || (providers & ((ulong)1 << (int)other)) != 0))
+				takeWirAotExportedNames(&inputs[other], names, other, &owned);
+		}
 		const byte[] bytes = { .elements = inputs[index].image.bytes, .length = inputs[index].image.length };
 		const uint* first = &names.first[index * AOT_NAME_TABLES];
-		WirAotImageNaming naming = { &strings[index], &owned, names.offsets, first[0], first[1] - first[0] };
+		TargetAotText prefix = findWirAotLibraryPrefix(names, index);
+		WirAotImageNaming naming = { &strings[index], &owned, names.offsets, first[0], first[1] - first[0], prefix };
+		bool[] exported = new bool[(nuint)(first[2] - first[0]) + 1] { ? } finally delete;
+		if (exported.elements == null)
+			return false;
+		markWirAotExports(bytes, exported, first[1] - first[0]);
+		naming.exported = exported;
 		nameWirAotFunctions(bytes, &naming);
+		naming.exported = exported[(nuint)(first[1] - first[0]) ..];
 		naming.first = first[1];
 		naming.count = first[2] - first[1];
 		if (!nameWirAotGlobals(bytes, &naming) || !nameWirAotLayouts(bytes, &strings[index], names, first))
 			return false;
 	}
 	return true;
+}
+
+// Marks the functions of an image that it exports, by ID, and after [functions] entries its exported globals.
+void markWirAotExports(const byte[] image, bool[] exported, uint functions)
+{
+	for (nuint index = 0; index < exported.length; index++)
+		exported[index] = false;
+	WirSectionView exports;
+	if (!readWirImage(image).image.findSection(EXPORTS, out exports))
+		return;
+	const byte[] records = exports.payload();
+	for (uint index = 0; index < exports.entryCount(); index++)
+	{
+		nuint at = (nuint)index * WIR_EXPORT_RECORD_SIZE;
+		WirSymbolKind kind = (WirSymbolKind)records[at + 4];
+		nuint entry = kind == SYMBOL_FUNCTION ? (nuint)readAotU32(records, at + 12)
+			: (nuint)functions + readAotU32(records, at + 16);
+		if ((kind != SYMBOL_FUNCTION || entry < functions) && entry < exported.length)
+			exported[entry] = true;
+	}
+}
+
+// Leaves the spelled exports of the named image [image] their names in [owned].
+void takeWirAotExportedNames(const WirAotPortableInput* input, const WirAotPortableNames* names, uint image,
+	WirAotNameSet* owned)
+{
+	const byte[] bytes = { .elements = input.image.bytes, .length = input.image.length };
+	WirSectionView exports;
+	if (!readWirImage(bytes).image.findSection(EXPORTS, out exports))
+		return;
+	const byte[] records = exports.payload();
+	for (uint index = 0; index < exports.entryCount(); index++)
+	{
+		nuint at = (nuint)index * WIR_EXPORT_RECORD_SIZE;
+		bool function = (WirSymbolKind)records[at + 4] == SYMBOL_FUNCTION;
+		uint id = readAotU32(records, at + (function ? 12 : 16));
+		nuint entry = (nuint)image * AOT_NAME_TABLES + (byte)(function ? WirAotNameTable.FUNCTION_NAME
+			: WirAotNameTable.GLOBAL_NAME);
+		if (id < names.first[entry + 1] - names.first[entry] && names.offsets[names.first[entry] + id] != 0)
+			addWirAotName(owned, names.offsets[names.first[entry] + id]);
+	}
 }
 
 // The C library functions that the runtime of a tree declares.
@@ -188,31 +296,27 @@ nuint countWirAotNativeSymbols(const WirAotPortableInput[] inputs)
 }
 
 // A native import declares its symbol in the tree, so no function may take that name.
-void takeWirAotNativeSymbols(const WirAotPortableInput[] inputs, const WirAotStringTable[] strings, WirAotNameSet* taken)
+void takeWirAotNativeSymbols(const WirAotPortableInput* input, const WirAotStringTable* strings, WirAotNameSet* taken)
 {
-	for (nuint index = 0; index < inputs.length; index++)
+	const byte[] bytes = { .elements = input.image.bytes, .length = input.image.length };
+	WirSectionView imports;
+	if (!readWirImage(bytes).image.findSection(IMPORTS, out imports))
+		return;
+	const byte[] records = imports.payload();
+	for (uint record = 0; record < imports.entryCount(); record++)
 	{
-		const byte[] bytes = { .elements = inputs[index].image.bytes, .length = inputs[index].image.length };
-		WirSectionView imports;
-		if (!readWirImage(bytes).image.findSection(IMPORTS, out imports))
+		nuint at = (nuint)record * WIR_IMPORT_RECORD_SIZE;
+		if ((WirImportSource)records[at + 5] != NATIVE_LIBRARY)
 			continue;
-		const byte[] records = imports.payload();
-		for (uint record = 0; record < imports.entryCount(); record++)
-		{
-			nuint at = (nuint)record * WIR_IMPORT_RECORD_SIZE;
-			if ((WirImportSource)records[at + 5] != NATIVE_LIBRARY)
-				continue;
-			uint symbol = readAotU32(records, at + 28);
-			if (symbol == 0 || symbol > strings[index].count)
-				continue;
-			uint offset = strings[index].offsets[symbol];
-			uint length = readAotU32(strings[index].payload, offset);
-			if (length > AOT_NAME_CAPACITY)
-				continue;
-			uint added = appendWirAotName(taken.text, { .elements = (unsafe char*)&strings[index].payload[offset + 4],
-				.length = length });
-			addWirAotName(taken, added);
-		}
+		uint symbol = readAotU32(records, at + 28);
+		if (symbol == 0 || symbol > strings.count)
+			continue;
+		uint offset = strings.offsets[symbol];
+		uint length = readAotU32(strings.payload, offset);
+		if (length > AOT_NAME_CAPACITY)
+			continue;
+		uint added = appendWirAotName(taken.text, { .elements = (char*)&strings.payload[offset + 4], .length = length });
+		addWirAotName(taken, added);
 	}
 }
 
@@ -330,13 +434,23 @@ const char[] readWirAotRecordSpelling(const WirAotImageNaming* naming, uint id, 
 	return { .elements = (char*)&strings.payload[offset + 4], .length = length };
 }
 
-// Gives the definition [id] the spelling of the string [name], or that spelling with the first number that leaves it
-// unowned. A string that is no plain name leaves the definition its numbered name.
+// Gives the definition [id] the spelling of the string [name], with the library's prefix when it takes one, or that name
+// with the first number that leaves it unowned. A string that is no plain name leaves the definition its numbered name.
 void nameWirAotDefinition(WirAotImageNaming* naming, uint id, uint name)
 {
 	const char[] spelling = readWirAotRecordSpelling(naming, id, name);
 	if (spelling.length == 0 || !isWirAotPlainName(spelling))
 		return;
+	if (naming.prefix.length != 0 && !(id < naming.exported.length && naming.exported[id]))
+	{
+		fixed char[AOT_NAME_CAPACITY] prefixed = default;
+		uint length = 0;
+		appendWirAotSpelling(prefixed[..], &length, { .elements = (unsafe char*)naming.prefix.bytes,
+			.length = naming.prefix.length });
+		appendWirAotSpelling(prefixed[..], &length, spelling);
+		naming.offsets[naming.first + id] = claimWirAotName(naming.owned, prefixed[..length], false);
+		return;
+	}
 	// A register or a parameter of a body would hide a definition of its name, so that one takes a number at once.
 	naming.offsets[naming.first + id] = claimWirAotName(naming.owned, spelling, isWirAotBodyName(spelling));
 }
