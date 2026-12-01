@@ -528,6 +528,8 @@ projects it references name theirs themselves, so only the standard library and 
   `campc: native alias 'a' of module 'm' has no library: pass --import a=LIBRARY`.
 - **A library the host cannot open** stops the session before any initializer runs:
   `campc: native library 'x' for alias 'a' was not found (required by module 'm')`.
+- **A missing symbol** is reported when the program reaches the call. The message names the symbol, provider alias,
+  and library, and identifies the extern by its source file and line or by its Camp declaration and module.
 - **`campc run FILE.wir`** reads the program's own lines in the same way.
 
 A name without a directory or extension, such as `user32`, is a library name. The host loader finds it as

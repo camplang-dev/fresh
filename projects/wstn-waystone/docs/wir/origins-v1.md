@@ -22,7 +22,9 @@ eight bytes:
 File IDs are one-based record ordinals. `DEBUG_LINES` names files by the same
 IDs, so the table gives them a meaning: when an image has `FILES`, a debug line
 names one of its files, or zero for none. An image without `FILES` leaves the
-debug-line file numbers unchecked.
+debug-line file numbers unchecked. For a native import prototype, a row at
+PC zero identifies the declaration's position for diagnostics. The prototype
+has no executable instructions.
 
 ### Paths
 
