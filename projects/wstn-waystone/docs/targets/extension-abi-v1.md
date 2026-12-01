@@ -73,6 +73,12 @@ legalization, emission, or linking phase and carry a WIR and source origin.
 The built-in macOS x64 planner can declare the explicit generated-C output.
 Native object and linker providers add their supported plans as they land.
 
+`publishWirAotDelivery` stages the whole portable C tree first. The generated-C
+plan declares each staged file by its project-relative path and exact byte
+count, with declaration storage sized from the staged files. One existing
+artifact-sink transaction publishes all declared files. A staging or planning
+failure leaves the sink unopened.
+
 ## Registration and lifetime
 
 After the handshake, Waystone translates transport records into

@@ -1,0 +1,152 @@
+requires (TEST_MODULE && (OS_WINDOWS || SYSABI_DARWIN || SYSABI_GLIBC));
+
+namespace Wstn;
+
+struct AotDeliverySinkFixture
+{
+	fixed ulong[80] expected;
+	fixed ulong[80] written;
+	uint beginCount;
+	uint outputCount;
+	uint commitCount;
+	uint abortCount;
+	uint writtenChunks;
+	uint totalPathBytes;
+	bool rejectSecondOutput;
+	bool rootBuild;
+	bool providerBuild;
+}
+
+_cdecl TargetAotStatus beginAotDeliverySink(void* context, const TargetAotOutput* outputs, uint count)
+{
+	AotDeliverySinkFixture* state = (AotDeliverySinkFixture*)context;
+	state.beginCount++;
+	if (count == 0 || count > state.expected.length)
+		return INVALID_REQUEST;
+	state.outputCount = count;
+	for (uint index = 0; index < count; index++)
+	{
+		TargetAotOutput output = outputs[index];
+		if (output.kind != GENERATED_C || output.byteCount == 0 || !isToolchainTreePath(output.name))
+			return INVALID_REQUEST;
+		state.expected[index] = output.byteCount;
+		state.totalPathBytes += output.name.length;
+		state.rootBuild = state.rootBuild || sameAotText(output.name, { "build.bat", 9 });
+		state.providerBuild = state.providerBuild || sameAotText(output.name, { "providers/01/build.bat", 22 });
+	}
+	return OK;
+}
+
+_cdecl TargetAotStatus writeAotDeliverySink(void* context, uint index, const byte* bytes, uint length)
+{
+	AotDeliverySinkFixture* state = (AotDeliverySinkFixture*)context;
+	if (index >= state.outputCount || length > state.expected[index] - state.written[index])
+		return INVALID_REQUEST;
+	if (state.rejectSecondOutput && index == 1)
+		return SINK_FAILED;
+	state.written[index] += length;
+	state.writtenChunks++;
+	return OK;
+}
+
+_cdecl TargetAotStatus commitAotDeliverySink(void* context)
+{
+	AotDeliverySinkFixture* state = (AotDeliverySinkFixture*)context;
+	for (uint index = 0; index < state.outputCount; index++)
+		if (state.written[index] != state.expected[index])
+			return SINK_FAILED;
+	state.commitCount++;
+	return OK;
+}
+
+_cdecl void abortAotDeliverySink(void* context)
+{
+	AotDeliverySinkFixture* state = (AotDeliverySinkFixture*)context;
+	state.abortCount++;
+	for (uint index = 0; index < state.outputCount; index++)
+		state.written[index] = 0;
+}
+
+TargetAotArtifactSink aotDeliverySink(AotDeliverySinkFixture* state)
+{
+	return {
+		state,
+		(TargetAotBeginArtifacts)(fn*)beginAotDeliverySink,
+		(TargetAotWriteArtifact)(fn*)writeAotDeliverySink,
+		(TargetAotCommitArtifacts)(fn*)commitAotDeliverySink,
+		(TargetAotAbortArtifacts)(fn*)abortAotDeliverySink,
+	};
+}
+
+@test
+void aotDeliveryPublishesEveryStagedFileAndAbortsOnASinkFailure(within Allocator* allocator, thrown Assertion*)
+{
+	byte[] importer = makeAotPortableImporterFixture("lib", false, allocator) finally delete;
+	byte[] provider = makeAotPortableProviderFixture(false, allocator) finally delete;
+	TargetCatalogBuilderCreateResult begun = TargetCatalogBuilder.begin(null);
+	assert(begun.succeeded());
+	TargetCatalogBuilder* builder = begun.builder finally delete;
+	TargetCatalogCreateResult frozen = builder.freeze();
+	assert(frozen.succeeded());
+	TargetCatalog* catalog = frozen.catalog finally delete;
+	WirAotPortableInput[] inputs = {
+		{ default, { importer.elements, (uint)importer.length } },
+		{ aotCompileText("lib"), { provider.elements, (uint)provider.length } },
+	};
+	TargetAotImage[] images = { inputs[0].image, inputs[1].image };
+	TargetAotText[] selected = { aotCompileText("windows-x64") };
+	ToolchainTargetSetResult computed = computeToolchainTargetSet(catalog, images, selected);
+	ToolchainTargetSet* targets = computed.set finally delete;
+	assert(computed.status == ToolchainTargetSetStatus.OK);
+	WirAotDeliveryRequest request = { .images = inputs, .catalog = catalog, .targets = targets, .name = aotCompileText("app") };
+	TargetAotText directory = aotCompileText("wstn-aot-delivery-publication/real");
+	AotDeliverySinkFixture published = default;
+	WirAotDeliveryPublicationResult result = publishWirAotDelivery(&request, directory, aotDeliverySink(&published), default);
+	assert(result.publication.status == OK);
+	assert(published.beginCount == 1 && published.commitCount == 1 && published.abortCount == 0);
+	assert(published.rootBuild && published.providerBuild && published.writtenChunks >= published.outputCount);
+
+	AotDeliverySinkFixture refused = { .rejectSecondOutput = true };
+	result = publishWirAotDelivery(&request, directory, aotDeliverySink(&refused), default);
+	assert(result.publication.status == SINK_FAILED && result.publication.outputIndex == 1);
+	assert(refused.beginCount == 1 && refused.commitCount == 0 && refused.abortCount == 1 && refused.writtenChunks != 0);
+	assert(refused.written[0] == 0);
+
+	// An unresolved provider prevents the transaction from opening at all.
+	request.images = inputs[..1];
+	AotDeliverySinkFixture unresolved = default;
+	result = publishWirAotDelivery(&request, directory, aotDeliverySink(&unresolved), default);
+	assert(result.publication.status != OK && unresolved.beginCount == 0 && unresolved.writtenChunks == 0);
+}
+
+TargetAotPlan* makeWideAotDeliveryPlan(TargetAotText directory, within Allocator* allocator, thrown Assertion*)
+{
+	ToolchainTreeBuilder* tree = createToolchainTreeBuilder(directory) finally delete;
+	assert(tree != null);
+	const char[] segment = "long-project-relative-path-for-a-generated-source-unit";
+	for (uint index = 0; index < 72; index++)
+	{
+		string name = new $"{segment}/{segment}/unit{index}.c" finally delete;
+		const byte[] first = { 1, 2, 3 };
+		const byte[] last = { 4, 5 };
+		assert(appendToolchainTreeFile(tree, aotCompileText(name), first.elements, (uint)first.length) == ToolchainTreeStatus.OK);
+		assert(appendToolchainTreeFile(tree, aotCompileText(name), last.elements, (uint)last.length) == ToolchainTreeStatus.OK);
+	}
+	TargetAotPlanResult planned = planStagedGeneratedC(tree, default);
+	assert(planned.status == OK);
+	return planned.plan;
+}
+
+@test
+void aotDeliveryPlanOwnsSizedDeclarationsBeyondTheExtensionLimits(within Allocator* allocator, thrown Assertion*)
+{
+	TargetAotText directory = aotCompileText("wstn-aot-delivery-publication/w");
+	TargetAotPlan* plan = makeWideAotDeliveryPlan(directory) finally delete;
+	assert(plan.artifactsCount() == 72);
+	TargetAotOutput last;
+	assert(plan.artifactAt(71, out last) && last.byteCount == 5);
+	TargetAotArtifactProducer producer = { &directory, (TargetAotProduceArtifact)(fn*)produceStagedAotDelivery };
+	AotDeliverySinkFixture state = default;
+	assert(publishTargetAotPlan(plan, producer, aotDeliverySink(&state), default).status == OK);
+	assert(state.beginCount == 1 && state.commitCount == 1 && state.abortCount == 0 && state.totalPathBytes > 8192);
+}
