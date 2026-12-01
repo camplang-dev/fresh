@@ -6,6 +6,8 @@ public inline uint TOOLCHAIN_DELIVERY_CAPACITY = 262144;
 /// The most C sources one delivery lists.
 public inline uint TOOLCHAIN_DELIVERY_SOURCE_LIMIT = 512;
 
+inline uint TOOLCHAIN_DELIVERY_DEPENDENCY_LIMIT = 64;
+
 /// Reports how generating the delivery files ended.
 public enum ToolchainDeliveryStatus: uint
 {
@@ -20,6 +22,16 @@ public enum ToolchainDeliveryStatus: uint
 	UNSUPPORTED_TARGET,
 	TOO_LARGE,
 	RESOURCE_LIMIT,
+	INVALID_DEPENDENCY,
+}
+
+/// A delivered provider tree that builds a static library.
+public struct ToolchainDeliveryDependency
+{
+	/// The project-relative directory containing the provider's build files.
+	TargetAotText directory;
+	/// The base name used by the provider's build files.
+	TargetAotText name;
 }
 
 /// Describes one generated C tree for portable delivery.
@@ -28,6 +40,8 @@ public enum ToolchainDeliveryStatus: uint
 /// - includeDirectory: A directory of headers inside the tree, or empty for none.
 /// - sources: The C files, as project-relative paths with `/`, in link order.
 /// - targets: The built-in target names the tree is meant for.
+/// - dependencies: Static provider trees for an executable or shared library, in link order
+///   (each consumer before its providers). Each tree has its own build files with no dependencies.
 /// @remarks Every path is relative to the directory that holds the generated
 /// files, so the same request gives the same bytes on any host and in any directory.
 public struct ToolchainDeliveryRequest
@@ -39,10 +53,12 @@ public struct ToolchainDeliveryRequest
 	uint sourceCount;
 	const TargetAotText* targets;
 	uint targetCount;
+	const ToolchainDeliveryDependency* dependencies;
+	uint dependencyCount;
 }
 
 /// Returns the delivery files, or why there are none.
-/// @remarks `index` is the source or target that stopped the request.
+/// @remarks `index` is the source, target or dependency that stopped the request.
 public struct ToolchainDeliveryResult
 {
 	ToolchainDeliveryStatus status;
@@ -197,11 +213,7 @@ bool validDeliveryPath(TargetAotText value)
 		if (index == value.length || value.bytes[index] == '/')
 		{
 			uint length = index - segmentStart;
-			if (length == 0)
-				return false;
-			if (length == 1 && value.bytes[segmentStart] == '.')
-				return false;
-			if (length == 2 && value.bytes[segmentStart] == '.' && value.bytes[segmentStart + 1] == '.')
+			if (length == 0 || value.bytes[index - 1] == '.')
 				return false;
 			segmentStart = index + 1;
 			continue;
@@ -221,11 +233,8 @@ ToolchainDeliveryStatus validateToolchainDelivery(const ToolchainDeliveryRequest
 		return INVALID_REQUEST;
 	if (request.artifactKind != EXECUTABLE && request.artifactKind != STATIC_LIBRARY && request.artifactKind != SHARED_LIBRARY)
 		return INVALID_REQUEST;
-	if (!validToolchainName(request.name) || request.name.length > 64 || request.name.bytes[0] == '.' || request.name.bytes[0] == '-')
+	if (!validDeliveryName(request.name))
 		return INVALID_NAME;
-	for (uint at = 0; at < request.name.length; at++)
-		if (request.name.bytes[at] == '.')
-			return INVALID_NAME;
 	if (request.includeDirectory.length != 0 && !validDeliveryPath(request.includeDirectory))
 		return INVALID_INCLUDE;
 	if (request.sourceCount == 0 || request.sources == null)
@@ -255,6 +264,44 @@ ToolchainDeliveryStatus validateToolchainDelivery(const ToolchainDeliveryRequest
 			if (sameToolchainText(request.targets[earlier], request.targets[at]))
 				return UNSUPPORTED_TARGET;
 	}
+	return validateDeliveryDependencies(request, out index);
+}
+
+bool validDeliveryName(TargetAotText name)
+{
+	if (!validToolchainName(name) || name.length > 64 || name.bytes[0] == '-')
+		return false;
+	for (uint at = 0; at < name.length; at++)
+		if (name.bytes[at] == '.')
+			return false;
+	return true;
+}
+
+ToolchainDeliveryStatus validateDeliveryDependencies(const ToolchainDeliveryRequest* request, out uint index)
+{
+	index = 0;
+	if (request.dependencyCount == 0)
+		return OK;
+	if (request.dependencies == null || request.artifactKind == STATIC_LIBRARY)
+		return INVALID_DEPENDENCY;
+	if (request.dependencyCount > TOOLCHAIN_DELIVERY_DEPENDENCY_LIMIT)
+		return TOO_LARGE;
+	for (uint at = 0; at < request.dependencyCount; at++)
+	{
+		index = at;
+		ToolchainDeliveryDependency dependency = request.dependencies[at];
+		if (!validDeliveryPath(dependency.directory) || !validDeliveryName(dependency.name))
+			return INVALID_DEPENDENCY;
+		uint first = 0;
+		while (first < dependency.directory.length && dependency.directory.bytes[first] != '/')
+			first++;
+		TargetAotText firstDirectory = { dependency.directory.bytes, first };
+		if (sameToolchainName(firstDirectory, toolchainLiteral("build")))
+			return INVALID_DEPENDENCY;
+		for (uint earlier = 0; earlier < at; earlier++)
+			if (sameToolchainName(dependency.directory, request.dependencies[earlier].directory))
+				return INVALID_DEPENDENCY;
+	}
 	index = 0;
 	return OK;
 }
@@ -273,9 +320,35 @@ void putDeliveryObject(ToolchainDelivery* delivery, TargetAotText source, const 
 	delivery.put(extension);
 }
 
+void putDeliveryArchive(ToolchainDelivery* delivery, ToolchainDeliveryDependency dependency, bool windows)
+{
+	delivery.putPath(dependency.directory, windows);
+	delivery.put(windows ? "\\build\\" : "/build/lib");
+	delivery.putText(dependency.name);
+	delivery.put(windows ? ".lib" : ".a");
+}
+
+void writeDeliveryMakeDependencies(ToolchainDelivery* delivery, const ToolchainDeliveryRequest* request)
+{
+	if (request.dependencyCount == 0)
+		return;
+	delivery.endLine();
+	delivery.line(".PHONY: force-dependency-build");
+	for (uint index = 0; index < request.dependencyCount; index++)
+	{
+		ToolchainDeliveryDependency dependency = request.dependencies[index];
+		putDeliveryArchive(delivery, dependency, false);
+		delivery.line(": force-dependency-build");
+		delivery.put("\t$(MAKE) -C ");
+		delivery.putText(dependency.directory);
+		delivery.line(" PIC=\"$(PIC)\"");
+	}
+}
+
 void writeDeliveryMakefile(ToolchainDelivery* delivery, const ToolchainDeliveryRequest* request)
 {
 	bool shared = request.artifactKind == SHARED_LIBRARY;
+	bool hasDependencies = request.dependencyCount != 0;
 	delivery.beginFile(false);
 	delivery.line("# Generated by Waystone. Build with GNU make; see README.md.");
 	delivery.put("NAME = ");
@@ -321,6 +394,16 @@ void writeDeliveryMakefile(ToolchainDelivery* delivery, const ToolchainDeliveryR
 		putDeliveryObject(delivery, request.sources[index], ".o");
 	}
 	delivery.endLine();
+	if (hasDependencies)
+	{
+		delivery.put("PROVIDER_ARCHIVES =");
+		for (uint index = 0; index < request.dependencyCount; index++)
+		{
+			delivery.put(" ");
+			putDeliveryArchive(delivery, request.dependencies[index], false);
+		}
+		delivery.endLine();
+	}
 	if (request.artifactKind == EXECUTABLE)
 		delivery.line("OUTPUT = build/$(NAME)");
 	else if (request.artifactKind == STATIC_LIBRARY)
@@ -331,16 +414,23 @@ void writeDeliveryMakefile(ToolchainDelivery* delivery, const ToolchainDeliveryR
 	delivery.line(".PHONY: all clean");
 	delivery.line("all: $(OUTPUT)");
 	delivery.endLine();
-	delivery.line("$(OUTPUT): $(OBJECTS)");
-	if (request.artifactKind == EXECUTABLE)
-		delivery.line("\t$(CC) $(STRIP_FLAGS) $(LDFLAGS) $(OBJECTS) -o $@ $(LDLIBS)");
-	else if (request.artifactKind == STATIC_LIBRARY)
+	delivery.line(hasDependencies ? "$(OUTPUT): $(OBJECTS) $(PROVIDER_ARCHIVES)" : "$(OUTPUT): $(OBJECTS)");
+	if (request.artifactKind == STATIC_LIBRARY)
 	{
 		delivery.line("\trm -f $@");
 		delivery.line("\t$(ARCHIVE) $@ $(OBJECTS)");
 	}
 	else
-		delivery.line("\t$(CC) $(SHARED_FLAGS) $(STRIP_FLAGS) $(LDFLAGS) $(OBJECTS) -o $@ $(LDLIBS)");
+	{
+		delivery.put("\t$(CC)");
+		if (shared)
+			delivery.put(" $(SHARED_FLAGS)");
+		delivery.put(" $(STRIP_FLAGS) $(LDFLAGS) $(OBJECTS) -o $@");
+		if (hasDependencies)
+			delivery.put(" $(PROVIDER_ARCHIVES)");
+		delivery.line(" $(LDLIBS)");
+	}
+	writeDeliveryMakeDependencies(delivery, request);
 	for (uint index = 0; index < request.sourceCount; index++)
 	{
 		delivery.endLine();
@@ -358,6 +448,12 @@ void writeDeliveryMakefile(ToolchainDelivery* delivery, const ToolchainDeliveryR
 	delivery.endLine();
 	delivery.line("clean:");
 	delivery.line("\trm -rf build");
+	for (uint index = 0; index < request.dependencyCount; index++)
+	{
+		delivery.put("\t$(MAKE) -C ");
+		delivery.putText(request.dependencies[index].directory);
+		delivery.line(" clean");
+	}
 	delivery.endFile();
 }
 
@@ -372,6 +468,13 @@ void writeDeliveryBatch(ToolchainDelivery* delivery, const ToolchainDeliveryRequ
 	delivery.line("set WSTN_TARGET_FLAG=");
 	delivery.line("if not \"%WSTN_TARGET%\"==\"\" set WSTN_TARGET_FLAG=/D%WSTN_TARGET%");
 	delivery.line("if not exist build mkdir build");
+	for (uint index = 0; index < request.dependencyCount; index++)
+	{
+		delivery.put("call \"");
+		delivery.putPath(request.dependencies[index].directory, true);
+		delivery.line("\\build.bat\"");
+		delivery.line("if errorlevel 1 goto failed");
+	}
 	delivery.put("set COMMON=/nologo /std:c11 /TC /O2 /Gy /Gw %WSTN_TARGET_FLAG%");
 	if (request.includeDirectory.length != 0)
 	{
@@ -391,7 +494,8 @@ void writeDeliveryBatch(ToolchainDelivery* delivery, const ToolchainDeliveryRequ
 	{
 		delivery.put("%CC% %COMMON% /Fobuild\\ /Fe:build\\");
 		delivery.putText(request.name);
-		delivery.line(".exe %SOURCES% /link /OPT:REF");
+		delivery.put(".exe %SOURCES% /link /OPT:REF");
+		writeDeliveryBatchArchives(delivery, request);
 		delivery.line("if errorlevel 1 goto failed");
 	}
 	else if (request.artifactKind == STATIC_LIBRARY)
@@ -414,7 +518,8 @@ void writeDeliveryBatch(ToolchainDelivery* delivery, const ToolchainDeliveryRequ
 	{
 		delivery.put("%CC% %COMMON% /LD /Fobuild\\ /Fe:build\\");
 		delivery.putText(request.name);
-		delivery.line(".dll %SOURCES% /link /OPT:REF");
+		delivery.put(".dll %SOURCES% /link /OPT:REF");
+		writeDeliveryBatchArchives(delivery, request);
 		delivery.line("if errorlevel 1 goto failed");
 	}
 	delivery.line("popd");
@@ -423,6 +528,16 @@ void writeDeliveryBatch(ToolchainDelivery* delivery, const ToolchainDeliveryRequ
 	delivery.line("popd");
 	delivery.line("exit /b 1");
 	delivery.endFile();
+}
+
+void writeDeliveryBatchArchives(ToolchainDelivery* delivery, const ToolchainDeliveryRequest* request)
+{
+	for (uint index = 0; index < request.dependencyCount; index++)
+	{
+		delivery.put(" ");
+		putDeliveryArchive(delivery, request.dependencies[index], true);
+	}
+	delivery.endLine();
 }
 
 void writeDeliveryReadme(ToolchainDelivery* delivery, const ToolchainDeliveryRequest* request)
@@ -441,6 +556,11 @@ void writeDeliveryReadme(ToolchainDelivery* delivery, const ToolchainDeliveryReq
 	delivery.line("  GCC and Clang compile with `-std=c99 -pedantic`.");
 	delivery.line("- Windows: run `build.bat` from a Visual Studio developer prompt. MSVC compiles the same");
 	delivery.line("  source as C11 in C mode. The result is in `build\\`.");
+	if (request.dependencyCount != 0)
+	{
+		delivery.endLine();
+		delivery.line("Both build commands also build the static libraries in their provider directories.");
+	}
 	delivery.endLine();
 	delivery.put("The result is ");
 	if (request.artifactKind == EXECUTABLE)

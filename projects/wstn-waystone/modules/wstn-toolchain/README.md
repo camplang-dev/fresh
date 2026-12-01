@@ -21,6 +21,10 @@ references a `camp-*` one.
   in `.lib` is an explicit import library and is linked directly.
 - A link or archive line longer than a profile's limit moves its arguments into
   a response file, planned as a `WRITE_FILE` command that runs first.
+- `generateToolchainDelivery` writes a Makefile, `build.bat` and a README for a
+  portable C tree. A delivered executable or shared library can list separate
+  static provider trees in link order. Each provider has its own build files.
+  The root build compiles those providers and links their archives.
 - A request a profile cannot serve fails at planning, before any command is
   returned: an architecture the profile does not build, a missing tool or SDK,
   a framework off macOS, a shared library for WASI, an input path that holds a
