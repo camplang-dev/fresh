@@ -10,6 +10,9 @@ direct project reference is validated against that universe before graph
 construction. Syntax, target resolution, and package loading remain separate
 responsibilities. Source-set directives for native inputs are preserved, while
 the graph's source descriptors identify only Camp documents for frontend work.
+A source pattern's `*` stays within one directory. `**` can cross directories,
+and `**/` also matches zero directories, so `src/**/*.camp` includes files
+directly in `src` as well as files below it.
 
 The same `ext-argparser`-backed directive parser recognizes command arguments,
 `.campbuild` lines, and source-directive adapters. `-d` declares a symbolic
