@@ -162,6 +162,8 @@ public struct WirRuntimeFunction
 	uint localCount;
 	/// The position of this function's first register in the module's register table.
 	uint registerFirst;
+	/// The result type the function record names.
+	WirTypeId returnType;
 }
 
 /// Describes what the interpreter needs to know about one register without looking at its type again.
@@ -384,6 +386,10 @@ internal struct WirRuntimeExecutionFrame
 	// The stack region's state when this frame started, restored when it ends.
 	uint stackChunk;
 	ulong stackUsed;
+	// Where RET.OBJECT copies the aggregate result, and its size. Both are zero when the function's result is not
+	// a structure or union.
+	long resultAddress;
+	ulong resultSize;
 	// The module of the program this frame runs in when it is not the module the run entered: a debugger run
 	// keeps a call into another module of the program as a frame of its own (B10D.7). Null is the run's module.
 	escaped WirRuntimeModule* owner;
@@ -966,7 +972,7 @@ WirRuntimeResult runWirRuntimeModuleCore(WirRuntimeModule* module, WirRuntimeOpt
 	}
 	result.returnValue = executeFunctionCore(&module.context, module.image, &module.bound, module, host,
 		(WirFunctionId)entry, maxDepth, options.arguments.elements,
-		options.argumentCount, &result);
+		options.argumentCount, null, &result);
 	finishRuntimeExecutionResult(&module.context, &result, module.stackDepth);
 	clearRuntimeExecutionControl(&module.context);
 	return result;
@@ -1024,6 +1030,7 @@ internal WirRuntimeDebugStatus startWirRuntimeDebugExecution(
 		options.arguments.elements,
 		options.argumentCount,
 		0,
+		null,
 		&debug.runtimeResult))
 	{
 		finishRuntimeDebugExecution(module, debug);
@@ -1168,15 +1175,15 @@ public void disposeWirRuntimeModule(WirRuntimeModule* module)
 
 long executeFunction(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirRuntimeModule* loaded, WirFunctionId functionId, uint depthRemaining, long* incoming, byte incomingCount, WirRuntimeResult* result, within allocator)
 {
-	return executeFunctionCore(context, image, module, loaded, null, functionId, depthRemaining, incoming, incomingCount, result);
+	return executeFunctionCore(context, image, module, loaded, null, functionId, depthRemaining, incoming, incomingCount, null, result);
 }
 
 long executeFunctionWithHost(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirRuntimeModule* loaded, WirRuntimeHost host, WirFunctionId functionId, uint depthRemaining, long* incoming, byte incomingCount, WirRuntimeResult* result, within allocator)
 {
-	return executeFunctionCore(context, image, module, loaded, &host, functionId, depthRemaining, incoming, incomingCount, result);
+	return executeFunctionCore(context, image, module, loaded, &host, functionId, depthRemaining, incoming, incomingCount, null, result);
 }
 
-long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirRuntimeModule* loaded, WirRuntimeHost* host, WirFunctionId functionId, uint depthRemaining, long* incoming, byte incomingCount, WirRuntimeResult* result, within allocator)
+long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirRuntimeModule* loaded, WirRuntimeHost* host, WirFunctionId functionId, uint depthRemaining, long* incoming, byte incomingCount, const long* callerResult, WirRuntimeResult* result, within allocator)
 {
 	uint frameLimit = depthRemaining;
 	if (frameLimit > WIR_RUNTIME_MAX_FRAME_COUNT)
@@ -1202,6 +1209,7 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		incoming,
 		incomingCount,
 		0,
+		callerResult,
 		result))
 	{
 		delete frames;
@@ -1325,6 +1333,7 @@ long resumeRuntimeExecutionFrames(
 				&frame.registers[transition.firstArgumentRegister],
 				transition.argumentCount,
 				transition.returnRegister,
+				&frame.registers[transition.returnRegister],
 				result))
 				break;
 			frames[*frameCount].owner = calleeOwner == loaded ? null : calleeOwner;
@@ -1373,8 +1382,9 @@ long resumeRuntimeExecutionFrames(
 		long returnValue = transition.returnValue;
 		releaseRuntimeExecutionFrame(frame);
 		// A returning frame releases its stack storage: its locals, its by-value copies and every
-		// ALLOCA area it made (tix f2f6). An aggregate result is the address of callee storage that
-		// the caller copies out before it allocates again, so rewinding does not clear the bytes.
+		// ALLOCA area it made (tix f2f6). RET.OBJECT copied an aggregate result into the caller's
+		// storage before this; the storage the runtime supplies for a native or host caller is
+		// released too, and rewinding does not clear its bytes.
 		rewindRuntimeStackToFrame(frameContext, frame);
 		popRuntimeFrame(frameLoaded);
 		(*frameCount)--;
@@ -1411,6 +1421,7 @@ bool initializeRuntimeExecutionFrame(
 	long* incoming,
 	byte incomingCount,
 	byte returnRegister,
+	const long* callerResult,
 	WirRuntimeResult* result,
 	within allocator)
 {
@@ -1425,6 +1436,8 @@ bool initializeRuntimeExecutionFrame(
 	frame.localAllocator = null;
 	frame.stackChunk = 0;
 	frame.stackUsed = 0;
+	frame.resultAddress = 0;
+	frame.resultSize = 0;
 	frame.owner = null;
 
 	if (loaded != null)
@@ -1471,6 +1484,14 @@ bool initializeRuntimeExecutionFrame(
 		return false;
 	}
 	copyAggregateParameters(context, image, module, functionId, frame.registers, result);
+	WirBoundType resultType;
+	if (!result.trapped
+		&& findBoundTypeRef(versionModule != null ? &versionModule.bound : module, frame.function.returnType, out resultType)
+		&& resultType.executionClass == OBJECT)
+	{
+		frame.resultSize = resultType.byteSize;
+		frame.resultAddress = runtimeAggregateDestination(context, image, callerResult, resultType.byteSize, result, functionId, 0);
+	}
 	if (result.trapped)
 	{
 		releaseRuntimeExecutionFrame(frame);
@@ -2373,7 +2394,7 @@ long executeRuntimeFrame(
 					beginRuntimeLinkedCallFrame(image, loaded, linkedEdge, (WirCallsiteId)callsiteNumber, callResult, frame, pc, transition, result, functionId);
 					return 0;
 				}
-				value = executeLinkedImport(context, image, loaded, module, host, linkedEdge, (WirCallsiteId)callsiteNumber, registers, result, functionId, pc);
+				value = executeLinkedImport(context, image, loaded, module, host, linkedEdge, (WirCallsiteId)callsiteNumber, registers, callResult, result, functionId, pc);
 				if (result.trapped)
 					return 0;
 				registers[callResult] = value;
@@ -2461,7 +2482,7 @@ long executeRuntimeFrame(
 						beginRuntimeLinkedCallFrame(image, loaded, ownerEdge, (WirCallsiteId)callsiteNumber, callResult, frame, pc, transition, result, functionId);
 						return 0;
 					}
-					long ownerValue = executeLinkedImport(context, image, loaded, module, host, ownerEdge, (WirCallsiteId)callsiteNumber, registers, result, functionId, pc);
+					long ownerValue = executeLinkedImport(context, image, loaded, module, host, ownerEdge, (WirCallsiteId)callsiteNumber, registers, callResult, result, functionId, pc);
 					if (result.trapped)
 						return 0;
 					registers[callResult] = ownerValue;
@@ -2473,7 +2494,7 @@ long executeRuntimeFrame(
 				{
 					// An address that did not come from a function of the program is native code: call it through
 					// the generated stubs with the callsite's argument and result types.
-					long nativeValue = executeNativeIndirect(context, image, module, host, pointerValue, (WirCallsiteId)callsiteNumber, registers, result, functionId, pc);
+					long nativeValue = executeNativeIndirect(context, image, module, host, pointerValue, (WirCallsiteId)callsiteNumber, registers, callResult, result, functionId, pc);
 					if (result.trapped)
 						return 0;
 					registers[callResult] = nativeValue;
@@ -2499,7 +2520,7 @@ long executeRuntimeFrame(
 						beginRuntimeLinkedCallFrame(image, loaded, linkedEdge, (WirCallsiteId)callsiteNumber, callResult, frame, pc, transition, result, functionId);
 						return 0;
 					}
-					value = executeLinkedImport(context, image, loaded, module, host, linkedEdge, (WirCallsiteId)callsiteNumber, registers, result, functionId, pc);
+					value = executeLinkedImport(context, image, loaded, module, host, linkedEdge, (WirCallsiteId)callsiteNumber, registers, callResult, result, functionId, pc);
 					if (result.trapped)
 						return 0;
 					registers[callResult] = value;
@@ -2554,7 +2575,8 @@ long executeRuntimeFrame(
 		else if (opcode == (byte)WirOpcode.RET_VOID)
 		{
 			transition.kind = RETURN;
-			transition.returnValue = 0;
+			// A function with an aggregate result leaves its destination address in the caller's call-base register.
+			transition.returnValue = frame.resultAddress;
 			frame.pc = pc;
 			return 0;
 		}
@@ -2562,8 +2584,9 @@ long executeRuntimeFrame(
 		{
 			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc))
 				return 0;
+			copyRuntimeBytes(frame.resultAddress, registers[operandA], frame.resultSize);
 			transition.kind = RETURN;
-			transition.returnValue = registers[operandA];
+			transition.returnValue = frame.resultAddress;
 			frame.pc = pc;
 			return 0;
 		}
@@ -3217,7 +3240,7 @@ void beginRuntimeLinkedCallFrame(WirImageView image, WirRuntimeModule* loaded, W
 // Calls the provider's exported function for a module import: a nested run in the provider's own context. Values
 // are the long registers of the call convention, so the arguments and the result cross as they are; a pointer is a
 // host address and means the same in both modules.
-long executeLinkedImport(WirRuntimeContext* context, WirImageView image, WirRuntimeModule* loaded, WirBoundModule* module, WirRuntimeHost* host, WirRuntimeLinkEdgeRef edge, WirCallsiteId callsite, long[] registers, WirRuntimeResult* result, WirFunctionId caller, uint pc, within allocator)
+long executeLinkedImport(WirRuntimeContext* context, WirImageView image, WirRuntimeModule* loaded, WirBoundModule* module, WirRuntimeHost* host, WirRuntimeLinkEdgeRef edge, WirCallsiteId callsite, long[] registers, byte resultRegister, WirRuntimeResult* result, WirFunctionId caller, uint pc, within allocator)
 {
 	byte firstArgumentRegister = 0;
 	byte argumentCount = 0;
@@ -3246,7 +3269,7 @@ long executeLinkedImport(WirRuntimeContext* context, WirImageView image, WirRunt
 	uint savedLinkDepth = provider.context.linkDepth;
 	provider.context.linkDepth = context.linkDepth + 1;
 	long returned = executeFunctionCore(&provider.context, provider.image, &provider.bound, provider, host,
-		edge.exportedFunction, remaining, values.elements, argumentCount, result);
+		edge.exportedFunction, remaining, values.elements, argumentCount, &registers[resultRegister], result);
 	context.executedInstructions = provider.context.executedInstructions;
 	provider.context.linkDepth = savedLinkDepth;
 	return returned;
@@ -3269,11 +3292,12 @@ long executeNativeImport(WirRuntimeContext* context, WirImageView image, WirRunt
 	fixed long[255] values = default;
 	for (byte argument = 0; argument < argumentCount; argument++)
 		values[argument] = registers[firstArgumentRegister + argument];
-	return callNativeImport(context, image, loaded, module, host, import, values.elements, argumentCount, resultRegister, result, caller, pc);
+	return callNativeImport(context, image, loaded, module, host, import, values.elements, argumentCount, resultRegister, &registers[resultRegister], result, caller, pc);
 }
 
-// Calls the native import with the argument values [values].
-long callNativeImport(WirRuntimeContext* context, WirImageView image, WirRuntimeModule* loaded, WirBoundModule* module, WirRuntimeHost* host, WirBoundImport import, long* values, byte argumentCount, byte resultRegister, WirRuntimeResult* result, WirFunctionId caller, uint pc, within allocator)
+// Calls the native import with the argument values [values]. [callerResult] is null when no WIR caller supplies the
+// destination of an aggregate result.
+long callNativeImport(WirRuntimeContext* context, WirImageView image, WirRuntimeModule* loaded, WirBoundModule* module, WirRuntimeHost* host, WirBoundImport import, long* values, byte argumentCount, byte resultRegister, const long* callerResult, WirRuntimeResult* result, WirFunctionId caller, uint pc, within allocator)
 {
 	WirNativeImportCall nativeCall = default;
 	nativeCall.libraryName = import.libraryName();
@@ -3297,6 +3321,7 @@ long callNativeImport(WirRuntimeContext* context, WirImageView image, WirRuntime
 			host,
 			import,
 			&nativeCall,
+			callerResult,
 			result,
 			caller,
 			pc);
@@ -3310,7 +3335,16 @@ long callNativeImport(WirRuntimeContext* context, WirImageView image, WirRuntime
 		trapRuntime(result, image, UNRESOLVED_IMPORT, caller, pc);
 		return 0;
 	}
-	return nativeCall.returnValue;
+	// A resolver returns the address of an aggregate result; the object is copied to the caller's destination.
+	WirBoundType returnType;
+	if (callerResult == null || !findBoundTypeRef(module, import.returnType, out returnType)
+		|| returnType.executionClass != WirExecutionClass.OBJECT)
+		return nativeCall.returnValue;
+	long destination = runtimeAggregateDestination(context, image, callerResult, returnType.byteSize, result, caller, pc);
+	if (result != null && result.trapped)
+		return 0;
+	copyRuntimeBytes(destination, nativeCall.returnValue, returnType.byteSize);
+	return destination;
 }
 
 // Binds the native function of every import the first time any native call runs. Looking up a symbol can change the
@@ -3336,7 +3370,7 @@ void bindRuntimeNativeImports(WirRuntimeContext* context, WirBoundModule* module
 
 // Calls the native code at [address], which a function pointer supplied, with the callsite's arguments. The
 // types of the arguments are those of the caller's registers and the result type is the callsite's.
-long executeNativeIndirect(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirRuntimeHost* host, long address, WirCallsiteId callsite, long[] registers, WirRuntimeResult* result, WirFunctionId caller, uint pc, within allocator)
+long executeNativeIndirect(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirRuntimeHost* host, long address, WirCallsiteId callsite, long[] registers, byte resultRegister, WirRuntimeResult* result, WirFunctionId caller, uint pc, within allocator)
 {
 	byte firstArgumentRegister = 0;
 	byte argumentCount = 0;
@@ -3365,7 +3399,7 @@ long executeNativeIndirect(WirRuntimeContext* context, WirImageView image, WirBo
 		nativeCall.arguments[argument] = registers[firstArgumentRegister + argument];
 	}
 	fn* target = (unsafe fn*)(void*)(nuint)address;
-	long value = invokeRuntimeNativeCall(context, image, module, host, described, &nativeCall, target, true, result, caller, pc);
+	long value = invokeRuntimeNativeCall(context, image, module, host, described, &nativeCall, target, true, &registers[resultRegister], result, caller, pc);
 	if (result != null && result.trapped)
 		return 0;
 	return value;
@@ -3378,12 +3412,13 @@ long invokeRuntimeTargetFfi(
 	WirRuntimeHost* host,
 	WirBoundImport import,
 	WirNativeImportCall* nativeCall,
+	const long* callerResult,
 	WirRuntimeResult* result,
 	WirFunctionId caller,
 	uint pc,
 	within allocator)
 {
-	return invokeRuntimeNativeCall(context, image, module, host, import, nativeCall, default, false, result, caller, pc);
+	return invokeRuntimeNativeCall(context, image, module, host, import, nativeCall, default, false, callerResult, result, caller, pc);
 }
 
 // Calls native code through the target's FFI. The call is the bound import [import] with the values in [nativeCall],
@@ -3397,6 +3432,7 @@ long invokeRuntimeNativeCall(
 	WirNativeImportCall* nativeCall,
 	fn* directFunction,
 	bool direct,
+	const long* callerResult,
 	WirRuntimeResult* result,
 	WirFunctionId caller,
 	uint pc,
@@ -3441,13 +3477,13 @@ long invokeRuntimeNativeCall(
 	TargetFfiValue returned = default;
 	if (returnKind == TargetFfiValueKind.AGGREGATE)
 	{
-		// The callee writes a structure result straight into frame storage.
+		// The callee writes a structure result straight into the destination.
 		if (!describeRuntimeAggregate(module, &returnType, &returned))
 		{
 			trapRuntime(result, image, UNSUPPORTED_NATIVE_SIGNATURE, caller, pc);
 			return 0;
 		}
-		returned.pointer = (escaped void*)(nuint)allocateRuntimeStack(context, returnType.byteSize, result);
+		returned.pointer = (escaped void*)(nuint)runtimeAggregateDestination(context, image, callerResult, returnType.byteSize, result, caller, pc);
 		if (result != null && result.trapped)
 			return 0;
 	}
@@ -3936,11 +3972,11 @@ void runRuntimeCallback(WirRuntimeContext* context, TargetCallbackData* data, ul
 	if (findBoundImportRef(binding.module, function, out import))
 		value = within (binding.allocator) callNativeImport(
 			context, binding.image, binding.loaded, binding.module, binding.host, import,
-			incoming.elements, parameterCount, 0, &callbackResult, function, 0);
+			incoming.elements, parameterCount, 0, null, &callbackResult, function, 0);
 	else
 		value = within (binding.allocator) executeFunctionCore(
 			context, binding.image, binding.module, binding.loaded, binding.host, function,
-			WIR_RUNTIME_MAX_FRAME_COUNT, incoming.elements, parameterCount, &callbackResult);
+			WIR_RUNTIME_MAX_FRAME_COUNT, incoming.elements, parameterCount, null, &callbackResult);
 	if (callbackResult.trapped || callbackResult.longjmpActive)
 	{
 		context.callbackFailed = true;
@@ -4240,6 +4276,18 @@ bool runtimeIsLibcServiceEntry(const char[] name)
 		|| name.compareTo("memcmp") == 0 || name.compareTo("strlen") == 0 || name.compareTo("strcmp") == 0
 		|| name.compareTo("strncmp") == 0 || name.compareTo("strcpy") == 0 || name.compareTo("strncpy") == 0
 		|| name.compareTo("strchr") == 0;
+}
+
+// The storage an aggregate result goes to. The caller's call-base register, [callerResult], holds the address. A call
+// that native code or the host made has no such register, so the runtime supplies storage on the stack; the bytes
+// stay readable until the next allocation there, by which time that caller has read them.
+long runtimeAggregateDestination(WirRuntimeContext* context, WirImageView image, const long* callerResult, ulong size, WirRuntimeResult* result, WirFunctionId function, uint pc)
+{
+	if (callerResult == null)
+		return allocateRuntimeStack(context, size, result);
+	if (*callerResult == 0)
+		trapRuntime(result, image, RUNTIME_TRAP, function, pc);
+	return *callerResult;
 }
 
 void copyAggregateParameters(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirFunctionId function, long[] registers, WirRuntimeResult* result)
@@ -5517,7 +5565,7 @@ void loadRuntimeFunctionCache(WirRuntimeModule* module, WirDiagnosticList* diagn
 		}
 		nuint offset = i * WIR_FUNCTION_RECORD_SIZE;
 		WirFunctionId id = (WirFunctionId)readRuntimeU32(bytes, offset);
-		module.functions[module.functionCount] = { id, readRuntimeU32(bytes, offset + 12), readRuntimeU32(bytes, offset + 16), bytes[offset + 20], 0, 0, readRuntimeU32(bytes, offset + 24) };
+		module.functions[module.functionCount] = { id, readRuntimeU32(bytes, offset + 12), readRuntimeU32(bytes, offset + 16), bytes[offset + 20], 0, 0, readRuntimeU32(bytes, offset + 24), (WirTypeId)readRuntimeU32(bytes, offset + 8) };
 		module.functionCount++;
 	}
 	assignRuntimeLocalRanges(module);
@@ -5769,7 +5817,7 @@ internal bool findRuntimeFunction(WirImageView image, WirFunctionId id, out WirR
 	nuint offset;
 	if (!findRuntimeFunctionRecord(section, bytes, id, out offset))
 		return false;
-	function = { id, readRuntimeU32(bytes, offset + 12), readRuntimeU32(bytes, offset + 16), bytes[offset + 20], 0, 0, readRuntimeU32(bytes, offset + 24) };
+	function = { id, readRuntimeU32(bytes, offset + 12), readRuntimeU32(bytes, offset + 16), bytes[offset + 20], 0, 0, readRuntimeU32(bytes, offset + 24), (WirTypeId)readRuntimeU32(bytes, offset + 8) };
 	assignRuntimeImageLocalRange(image, &function);
 	return true;
 }

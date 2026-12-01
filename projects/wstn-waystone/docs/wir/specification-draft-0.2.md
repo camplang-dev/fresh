@@ -2437,7 +2437,11 @@ Returns from a void function or from a function whose aggregate result has alrea
 RET.OBJECT rA
 ```
 
-`rA` holds the address of a complete object of the function's aggregate return type in callee storage. The interpreter places the address in the caller's call-base result register and rewinds the callee's stack. The returned bytes remain readable until the caller next allocates on that stack, including through a call that allocates frame storage. The caller copies the bytes into its own storage before that allocation.
+`rA` holds the address of a complete object of the function's aggregate return type. The instruction copies that object into the destination the caller supplied (§30.1) and then releases the callee's frame; the caller's call-base register keeps the destination address. The object may be in the callee's frame, and the copy behaves as though the object were read completely before the destination is written. A tail call keeps the destination of the function that makes it.
+
+When native code or the host calls a function with an aggregate result, there is no caller register, and the runtime supplies the destination.
+
+`RET.OBJECT` is valid only in a function whose return type is a structure or union, and `rA` must hold an address.
 
 This is a semantic MIR convention only. AOT backends may return small aggregates in registers, use an ABI hidden result pointer, or apply any other native classification.
 
