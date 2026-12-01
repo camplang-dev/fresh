@@ -4,7 +4,9 @@
 set -uo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 sync="$repo_root/tools/sync-std-lib.sh"
-work="$(mktemp -d "${TMPDIR:-/tmp}/std-sync-fixtures.XXXXXX")"
+scratch="$repo_root/tmp/run-std-sync-fixtures"
+mkdir -p "$scratch" || exit 2
+work="$(mktemp -d "$scratch/run.XXXXXX")" || exit 2
 trap 'rm -rf "$work"' EXIT
 failures=0
 

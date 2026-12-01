@@ -4,7 +4,9 @@ set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 validator="$repo_root/tools/validate-portability.sh"
-work="$(mktemp -d "${TMPDIR:-/tmp}/portability-fixtures.XXXXXX")"
+scratch="$repo_root/tmp/run-portability-fixtures"
+mkdir -p "$scratch"
+work="$(mktemp -d "$scratch/run.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 modules="camp-syntax camp-symbols camp-expansion camp-semantics camp-lowering camp-wir camp-metadata camp-service camp-build camp-workspace camp-cli"

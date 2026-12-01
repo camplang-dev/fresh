@@ -29,7 +29,6 @@ function Invoke-Check([string] $Name, [scriptblock] $Body) {
 
 $bash = Find-Bash
 Set-Location -LiteralPath $repoRoot
-Invoke-Check 'validate-plan' { & (Join-Path $repoRoot 'tools/validate-plan.ps1') }
 Invoke-Check 'validate-structure' { & $bash 'tools/validate-structure.sh' }
 Invoke-Check 'validate-portability' { & $bash 'tools/validate-portability.sh' }
 Invoke-Check 'validate-seeded-world' { & $bash 'tools/validate-seeded-world.sh' }

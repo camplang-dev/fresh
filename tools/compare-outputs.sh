@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Records what a beta `campc` produces for a fixed corpus and compares two such records (BETA-022).
+# Records what a fresh `campc` produces for a fixed corpus and compares two such records.
 #
 # usage:
 #   tools/compare-outputs.sh record  [options]            write a manifest for the compiler under test
@@ -8,16 +8,15 @@
 # options:
 #   --campc PATH     the compiler under test (default: the installed release, bin/campc, which finds lib/std/std.wir beside
 #                    its bin directory; a Debug compiler with its campc.ini is found the same way. A compiler that cannot
-#                    find its library gets CAMP_HOME set to a scratch root, tmp/BETA-022/home)
-#   --out DIR        where manifests live (default: tmp/BETA-022/outputs)
+#                    find its library gets CAMP_HOME set to a scratch root, tmp/compare-outputs/home)
+#   --out DIR        where manifests live (default: tmp/compare-outputs/outputs)
 #   --tag NAME       manifest directory name (default: the short commit hash, plus `-dirty` with tracked changes)
 #   --only TEXT      only the inputs whose id contains TEXT (repeatable)
 #   --jobs N         compiles in parallel (default: the CPU count)
 #   --timeout SEC    per compiler command (default 900)
 #   --new DIR        compare: compare BASELINE with the existing manifest DIR instead of recording a new one
 #   --max-diff N     compare: diagnostic diff lines shown per step (default 12)
-#   --with-modules   also build beta's own compiler and Waystone modules (module-*). Not part of the baseline: the beta
-#                    compiler rejects them today, and the builds are not repeatable under parallel load (tix e24a)
+#   --with-modules   also build the compiler and Waystone modules (module-*), which the default corpus excludes
 #
 # The corpus is compile only; nothing is executed. Each input is compiled with the compiler's own commands and its
 # record holds, per step: the exit status, a hash of stdout, the complete stderr (the diagnostics, in order) and a hash
@@ -27,7 +26,7 @@
 #   std-lib    the standard library with its tests: build, test --list, metadata
 #   ext-*      the three Ext packages with their tests: build, test --list, metadata
 #   probe-*    the tools/probe-limits.sh shapes at the language limits and one past them: build
-# Each input is compiled in its own fixed directory under tmp/BETA-022/cmpwork, so no output depends on a temporary
+# Each input is compiled in its own fixed directory under tmp/compare-outputs/cmpwork, so no output depends on a temporary
 # name. A manifest is repeatable: two records at one commit are identical (see tools/README.md for the one
 # normalization applied, absolute repository and install-root paths in diagnostic text).
 #
@@ -50,7 +49,8 @@ if mode == 'compare':
     if not args or args[0].startswith('--'): sys.exit('compare needs a baseline manifest directory')
     baseline, args = args[0], args[1:]
 with_modules = False
-campc, out_root, tag, only, jobs, timeout, new_dir, max_diff = '', os.path.join(repo, 'tmp', 'BETA-022', 'outputs'), '', [], os.cpu_count() or 4, 900, '', 12
+scratch = os.path.join(repo, 'tmp', 'compare-outputs')
+campc, out_root, tag, only, jobs, timeout, new_dir, max_diff = '', os.path.join(scratch, 'outputs'), '', [], os.cpu_count() or 4, 900, '', 12
 i = 0
 while i < len(args):
     a = args[i]
@@ -86,8 +86,8 @@ if mode != 'list' and (not campc or not os.path.exists(campc)): sys.exit('campc 
 if campc: campc = os.path.abspath(campc)
 
 goldens = os.path.join(repo, 'projects', 'camp-compiler', 'modules', 'camp-testsuite', 'goldens')
-work_root = os.path.join(repo, 'tmp', 'BETA-022', 'cmpwork')
-home = os.path.join(repo, 'tmp', 'BETA-022', 'home')
+work_root = os.path.join(scratch, 'cmpwork')
+home = os.path.join(scratch, 'home')
 # A compiler that finds its own library (an installation beside its bin directory, or a campc.ini beside it) needs no
 # CAMP_HOME and no scratch root.
 def finds_own_library():

@@ -45,7 +45,9 @@ case "$per_group" in
 	*) echo "PER_GROUP must be a positive number or 'all'" >&2; exit 2 ;;
 esac
 
-work="$(mktemp -d "${TMPDIR:-/tmp}/campc-parity.XXXXXX")"
+scratch="$repo_root/tmp/run-cli-parity"
+mkdir -p "$scratch"
+work="$(mktemp -d "$scratch/run.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 passed=0

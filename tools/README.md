@@ -1,26 +1,57 @@
-# Beta Tools
+# Fresh tools
 
-Repository tools use paired shell and PowerShell entry points where supported.
-They must keep
-generated data within ignored `bin/`, `pub/`, `cache/`, or `tmp/` directories,
-avoid machine-specific configuration, and produce stable diagnostics suitable
-for automation.
+Scripts with both a shell and a PowerShell entry point are listed together. Keep tool
+output in the repository's ignored build directories or in `tmp/<tool-name>/`.
+Fixture runners build copies under their own `tmp/` directory. See
+[`TESTING.md`](../TESTING.md) for the test workflow.
 
-`install.sh`/`install.ps1` install beta from a fresh clone (see "Install"
-below). `build-debug.sh`/`build-debug.ps1`, `build-release.sh`/`build-release.ps1` and
-`validate.sh`/`validate.ps1` provide the repository entry points (see "Builds" below); `TESTING.md` says how to run tests. The bootstrap
-wrappers require `CAMP_BOOTSTRAP_TOOL`; they never discover or modify alpha
-implicitly. `run-tests` and `bootstrap-golden` take the bootstrap from, in order, `CAMP_BOOTSTRAP_TOOL`, the first line
-of the ignored file `local/bootstrap-tool`, and `campc` on the path. `validate-public-docs.sh` fails when a public or exported compiler declaration lacks a `///` comment
-(destructors and one-line field accessors are exempt). Structure, source, style, seeded-world, and plan validators remain
-individually callable so failures can be isolated without running a build.
+## Index
 
-`run-tests.sh`/`run-tests.ps1` run tests by name (`golden`, `scenario`, `module`, `changed`, `bootstrap`, `gate`) with the
-bootstrap compiler, always print the `campc test` command they ran and one line per group, and keep the log of a run in
-`tmp/run-tests/` (`TESTING.md` section 7). `accept.sh ID...` shows the diff between the `NAME.actual.*` file a failing golden or
-scenario wrote and its expected file, then copies actual to expected for the named IDs only. `bootstrap-golden.sh ID` runs one
-golden through the bootstrap Release compiler first (`TESTING.md` section 3; `run-tests.sh bootstrap ID` calls it); it needs
-bash, also under Git bash on Windows.
+| Tool | Who runs it and when | Why it needs a tool | When to revisit |
+| --- | --- | --- | --- |
+| `install.sh`, `install.ps1` | Users install from a fresh clone with a bootstrap Release compiler. | Locates and checks the bootstrap and verifies the installation through its public CLI. A library test cannot install the compiler. | When a packaged installer owns this workflow. |
+| `build-debug.sh`, `build-debug.ps1` | Compiler maintainers build modules in dependency order for local development. | Orchestrates several builds and configures the Debug compiler's library lookup. A single compiler invocation builds only its selected projects. | When a build entry point handles both the project graph and Debug installation. |
+| `build-release.sh`, `build-release.ps1` | Compiler maintainers promote a committed tree to an installation. | Builds, stages and smoke-tests the compiler, library and servers before replacing installed artifacts. The build command alone has no promotion step. | When the release orchestrator can stage and verify the complete installation. |
+| `stamp-compiler.sh`, `stamp-compiler.ps1` | Debug and Release builds stamp each compiler they produce. | Gets build identity from Git and the executable on disk outside the compiler. Tests can read the stamp but cannot create the identity. | When build publication writes the identity itself. |
+| `run-tests.sh`, `run-tests.ps1` | Maintainers run targeted checks during development and orchestrate full gates when directed. | Selects several project-level test runs and gate checks, prints the commands and records a combined log. A single `campc test` invocation covers one test selection. | When the test runner can orchestrate repository-wide test selections and gates. |
+| `accept.sh` | Test authors review and accept actual output for explicitly named golden or scenario IDs. | Updating tracked expectations is a separate authoring action. The test runner writes actual output for review. | When the testsuite supports reviewing and accepting selected outputs. |
+| `bootstrap-golden.sh` | Golden authors check a new or changed case against the bootstrap. The shell test wrapper also calls it. | Adapts fixtures for the bootstrap and shows its output or diagnostics before checking the fresh result. The regular golden runs only through fresh. | When the testsuite supports a bootstrap oracle for an individual golden. |
+| `validate.sh`, `validate.ps1` | Maintainers and the test gate run repository checks before merging. | Coordinates checks spanning project manifests, generated files and sources across modules. An `@test` sees one built test project. | When a repository check command covers the same checks on each host. |
+| `validate-structure.sh` | Validation checks the production module graph and source inclusion boundaries. | Reads build files across the tracked tree and rejects graph and ownership errors that can precede a successful build. | When the build model can validate the whole repository's graph and inclusion policy. |
+| `validate-portability.sh` | Validation checks the portable compiler modules for forbidden use of concrete target details. | This is a source rule across module boundaries. A golden can pass even when source has acquired a target dependency. | When a portable compiler lint covers these boundaries and exceptions. |
+| `validate-seeded-world.sh` | Validation checks the source and build boundaries of seeded trees. | Scans tracked source and metadata across the repository. These constraints are outside any one compiled test project. | When a maintained repository policy checker covers the seeded trees. |
+| `validate-projection-coverage.sh` | Shell validation checks projection coverage against the `// Covers:` lines in API goldens. | Matches the coverage inventory to the set of tracked golden declarations. Each golden exercises one projection case. | When golden discovery enforces the shared coverage inventory. |
+| `validate-public-docs.sh` | Shell validation checks that public and exported compiler declarations have documentation. | API documentation is a source-level requirement beyond the result of a compiled test. | When compiler lint enforces this policy and its accessor and destructor exceptions. |
+| `generate-diagnostics.py` | Compiler maintainers regenerate diagnostics after editing `diagnostics.def`. Shell validation runs `--check`. | Generates several sources and code maps from one input. The compiler needs the generated definitions to build before tests can run. | When the compiler build generates and checks these definitions. |
+| `sync-std-lib.sh`, `sync-std-lib.ps1` | Library maintainers update or compare a bootstrap library snapshot. Validation checks the tracked stamp. | Reconciles a shared source tree with a separate installation and verifies file hashes before compilation. | When a package or build step can import and verify the shared source set and exclusions. |
+| `smoke-lsp.sh`, `smoke-lsp.ps1` | Release builds and maintainers check a staged or installed language server. | Uses real process pipes to cover protocol framing, diagnostics, hover, shutdown and trace output. Unit tests stop at the server's in-process boundary. | When the Camp harness can exercise the installed server and capture its streams. |
+| `smoke-dap.sh`, `smoke-dap.ps1` | Release builds and maintainers check a staged or installed debug adapter. | Uses real process pipes to cover a debug session from launch to disconnect, including the adapter's exit status. | When the Camp harness can drive a complete installed-adapter session. |
+| `smoke-ext-packages.sh` | Maintainers check an installed compiler's external package workflow. | Packs, verifies, publishes and restores through a disposable feed and compares installed-package and source-reference execution. This spans several CLI processes and a real feed. | When package scenarios can drive that complete installed-compiler workflow. |
+| `run-cli-parity.sh` | Compiler maintainers check the installed `campc run` CLI against output goldens and command-line smoke cases. | Covers the OS argument vector, exit status and separate stdout and stderr streams of the installed executable. The golden harness checks the language in process. | When the Camp test runner can launch the installed compiler and capture these outputs. |
+| `run-test-parity.sh` | Compiler maintainers compare fresh and the bootstrap when changing `campc test`. | Runs both real executables and compares streams, status and normalized manifest and results JSON. A unit test cannot drive the two installed CLIs. | When the Camp harness can run both installed compilers with captured outputs. |
+| `test-parity-fixtures/` | `run-test-parity.sh` copies these projects for its test cases. | The projects, arguments and expected rejections supply inputs shared by both installed compilers. | Retire with the parity runner if the replacement covers these cases. |
+| `run-portability-fixtures.sh` | The test gate and maintainers changing the portability check run it against small generated module trees. | Verifies allowed and rejected source patterns at the validator's filesystem and exit-status boundary. | When the replacement portability lint tests the same examples directly. |
+| `run-std-sync-fixtures.sh` | The test gate and maintainers changing the sync tool exercise its modes and failures on generated libraries. | Checks the sync process exit, tracked changes and file contents, including missing, changed and excluded files. | When the sync tool can be exercised through an equivalent file and process harness. |
+| `run-structure-fixtures.sh` | The test gate and maintainers changing graph validation exercise valid and invalid manifests and a missing tool. | A project test cannot compile an invalid module graph or remove tools from the validator's process path. | When a replacement graph check can exercise the same negative cases. |
+| `structure-fixtures/` | `run-structure-fixtures.sh` reads the graph and source-inclusion examples. | They supply intentionally malformed repository structures separate from the buildable source tree. | Retire with the structure runner if the replacement covers these cases. |
+| `compare-outputs.sh` | Compiler maintainers record and compare compile artifacts and diagnostics across the golden corpus, standard library, Ext packages and generated limit inputs when merging changes that can affect compiler output. | The manifests compare two compiler installations and files emitted by multiple CLI commands, which a module test or a golden cannot represent. Default workspace: `tmp/compare-outputs/`. | When the testsuite can compare two installed compilers' diagnostics and artifacts over the same corpus. |
+| `probe-limits.sh` | Compiler maintainers run it when parser or requirement limits change, and `compare-outputs.sh` calls its emit mode. | It generates paired at-limit and beyond-limit sources and can run the compiler at a constrained process stack size. Keep settled behavior in goldens. Default workspace: `tmp/probe-limits/`. | When goldens and the testsuite can generate the same boundary inputs and exercise stack limits. |
+
+## Tool reference
+
+`run-tests.sh` and its PowerShell twin select `golden`, `scenario`, `module`,
+`changed`, `bootstrap` or `gate`. They print the bootstrap test command and
+one line per group and keep the run log in `tmp/run-tests/`. `run-tests.sh`
+and `bootstrap-golden.sh` look for the bootstrap in `CAMP_BOOTSTRAP_TOOL`,
+the first line of the ignored `local/bootstrap-tool` and then `PATH`.
+
+`accept.sh ID...` shows the diff and copies actual to expected for the named
+golden or scenario IDs. `bootstrap-golden.sh ID` needs Bash (including Git Bash
+on Windows). See [the language golden workflow](../TESTING.md#3-language-goldens).
+
+`generate-diagnostics.py [--check]` uses the Python 3 standard library.
+`validate.sh` looks for Python as `python3` or `python`. See
+[Adding a diagnostic code](../projects/camp-compiler/modules/camp-service/README.md#adding-a-diagnostic-code).
 
 `probe-limits.sh CAMPC STACK` (bash, also under Git bash on Windows) probes the language limits of a
 compiler: 63 levels of expression nesting (parentheses, calls, indexes, casts, prefix operators, assignment right
@@ -33,39 +64,23 @@ needs) and prints one line per probe. Run `tools/probe-limits.sh` without argume
 `probe-limits.sh --emit DIR` writes the probes it would run (`DIR/NAME/main.camp` and `probe.campbuild`) without running
 them; `compare-outputs.sh` compiles those.
 
-`generate-diagnostics.py [--check]` (Python 3, standard library only; `validate.sh` needs it on the path as `python3` or `python`) generates the compiler's diagnostic enumerations, catalog, message texts and code maps from
-`projects/camp-compiler/diagnostics/diagnostics.def`; `validate.sh` runs it with `--check`. See the camp-service README,
-"Adding a diagnostic code".
-
-`compare-outputs.sh` (bash with an embedded Python 3, so it also runs under Git bash on Windows; put Git's `bin` before System32 on the PATH, or the probe generator meets WSL's `bash`) is the output
-comparison every beta commit of the codebase-health plan (`journals/plans/H-codebase-health.md`) is checked with. It
+`compare-outputs.sh` (bash with an embedded Python 3, so it also runs under Git bash on Windows; put Git's `bin` before System32 on the PATH, or the probe generator meets WSL's `bash`) records and compares compiler output. It
 compiles a fixed corpus with the compiler under test, executes nothing, and records per input and per command the exit
 status, a hash of stdout, the complete diagnostic text (stderr, in order) and a hash of every file written. Modes:
-`record` writes a manifest under `tmp/BETA-022/outputs/<short-hash>/` (`-dirty` after a commit hash when tracked files
+`record` writes a manifest under `tmp/compare-outputs/outputs/<short-hash>/` (`-dirty` after a commit hash when tracked files
 are modified; `--tag` overrides), `compare BASELINE` records again and lists every input whose record differs with the
 diagnostic diff, and `list` prints the input ids. The corpus drives `campc` directly (no `camp-testsuite` change is
 needed): every active golden as the testsuite compiles it (a standalone source in a one-source project, a project root
 from a copy of its group folder, no standard library, the harness's global flags; commands `build -o`, `parse`,
 `analyze`, `metadata json`, `metadata camp` and `metadata emit`), the standard library with its tests and the three Ext
 packages (`build`, `test --list`, `metadata`), and the `probe-limits.sh` shapes (`build`). Each input is compiled in its
-own fixed directory below `tmp/BETA-022/cmpwork`, so no output depends on a temporary name; the only normalization is that
+own fixed directory below `tmp/compare-outputs/cmpwork`, so no output depends on a temporary name; the only normalization is that
 the absolute repository and install-root paths in diagnostic text become `<repo>` and `<home>`. The compiler under test is the
 installed `bin/campc` unless `--campc` names another; one that finds its own library (an installation beside its `bin`, or a
-`campc.ini` beside it) runs with no `CAMP_HOME`, and only one that cannot gets the scratch root `tmp/BETA-022/home`, whose
-`lib/std` links to the library (a record taken with an installed compiler differs from one taken through that scratch root in the `ext-*` inputs: the library image is found, so `build` and `test --list` succeed). Two records at one commit give identical manifests. The beta
-compiler does not accept its own compiler and Waystone modules or the Ext sources yet (a rejection is recorded like any
-other result), and concurrent `campc build` runs of one module graph can crash (tix e24a), so the module builds are
-not in the corpus; `--with-modules` adds them for experiments. A full record takes about two minutes on macOS. The
+`campc.ini` beside it) runs with no `CAMP_HOME`, and only one that cannot gets the scratch root `tmp/compare-outputs/home`, whose
+`lib/std` links to the library (a record taken with an installed compiler differs from one taken through that scratch root in the `ext-*` inputs: the library image is found, so `build` and `test --list` succeed). Two records at one commit give identical manifests. Compiler and Waystone module builds are excluded from the default corpus.
+`--with-modules` adds them for experiments. A full record takes about two minutes on macOS. The
 generated C headers of the bootstrap-built modules are the bootstrap's output and are not part of this corpus.
-
-`probe-performance.sh CAMPC` times the compiler and the interpreter: the size shapes of the scale journal (`stmts`,
-`locals`, `localuse`, `funcs`, `structs`, `cleanups`, up to 20,000 where they compile) with a growth exponent per shape,
-nested calls, parentheses and member calls at depths 4 to 63 with a ratio per depth (each case has a timeout, so an
-exponential case reports `timeout`), and an interpreter benchmark: one fixed loop placed as the first and as the last
-function of modules with 10, 1,000 and 10,000 functions, reporting loop iterations per second (one iteration is a fixed
-instruction sequence, so ratios are instructions-per-second ratios; the CLI does not expose the instruction counter).
-Lines are tab separated (`RESULT`, `SERIES`, `RATIO`) or `INTERP key=value`, and `--json FILE` writes the same data.
-Run it on a quiet machine; it takes several minutes with the defaults.
 
 `validate-portability.sh` is PC-1, run by `validate.sh`. It fails when `camp-syntax`, `camp-symbols`,
 `camp-expansion`, `camp-semantics`, `camp-lowering`, `camp-wir`, `camp-metadata`, `camp-service`, `camp-build`,
@@ -135,19 +150,13 @@ artifacts only (`campc`, `campc.stamp`, `std.wir`), and `lib/std` holds nothing 
 - `smoke-ext-packages.sh [CAMPC]` packs each sponsored Ext library from its `package.campbuild` and `package.ini`, verifies and
   publishes it to a scratch directory feed (`tmp/smoke-ext-packages`), restores it into a clean consumer, and checks that a program
   using the library exits 42 both from the package and from the library's source (`--project-reference`). It needs a compiler
-  that finds its standard library (the Release `bin/campc`, or a Debug one with its `campc.ini`) and writes nothing in the
-  repository.
+  that finds its standard library (the Release `bin/campc`, or a Debug one with its `campc.ini`). Its scratch data stays
+  in the ignored directory above.
 - `smoke-dap.sh [PATH]` (`smoke-dap.ps1 -Adapter PATH`) drives a `camp-dap` executable over real pipes: initialize, launch a
   small project, set a breakpoint, run to it, read the stack, the locals and an evaluation, continue to the program's exit,
   disconnect, exit code 0 (scratch folder `tmp/smoke-dap`). With no argument it tests `bin/camp-dap`. `build-release`
   builds the Release `camp-dap`, runs this on the staged copy, and installs it as `bin/camp-dap` only when it passes. The
   `.sh` needs `python3`.
-
-- `lsp-pass-project.sh DIR` (`lsp-pass-project.ps1 DIR`) writes the project of the hands-on language server pass into `DIR`,
-  which must be outside the checkout and must not exist: an app and a library it references, a test source with
-  `TEST_MODULE` (one passing test, one failing, one the runner cannot call), a documented function, a generator, and a
-  source no build file lists. It builds the project once with the installed `bin/campc` and the real `std.wir`, then prints
-  the commands to open it and to run its tests with JSON results.
 
 ### Which build to run
 
@@ -161,8 +170,8 @@ artifacts only (`campc`, `campc.stamp`, `std.wir`), and `lib/std` holds nothing 
 ## Install
 
 `install.sh [BOOTSTRAP_CAMPC]` (`install.ps1 [-Bootstrap PATH]` on Windows) turns a fresh clone and a bootstrap Release
-`campc` into a working beta, with no environment variable set by the user. It finds and checks the bootstrap, then runs
-`build-release.sh`:
+`campc` into a working fresh installation, with no environment variable set by the user. It finds and checks the
+bootstrap, then runs `build-release.sh`.
 
 - It finds the bootstrap from, in order, the argument, `CAMP_BOOTSTRAP_TOOL` and `campc` on the path, and checks its
   `--version` against the minimum version below. A missing, unusable or too-old bootstrap gets a message that names the
@@ -185,40 +194,20 @@ code), and whose library is the one `projects/std-lib` was synchronized from
 (its fixes for BUG-586 and BUG-588 changed library tests, so an older
 installation fails `sync-std-lib.sh --check`). The minimum version is
 `v0.14.0-preview.1+7fd7affe4fe36d2aa83fa2410e58c83c2aba3abc`, with fixes for
-BUG-644 and BUG-651 through BUG-663. Tools find the
-bootstrap only through `CAMP_BOOTSTRAP_TOOL`; beta builds from a Release
-installation alone and never needs a bootstrap source checkout.
+BUG-644 and BUG-651 through BUG-663. The build wrappers take the bootstrap from
+`CAMP_BOOTSTRAP_TOOL`. Fresh builds from a Release installation alone.
 
-## External test exceptions
+## External test commands
 
-Tests normally use Camp `@test`. The following boundary tests require an
-external process or repository fixture and are retained with paired platform
-entry points where the boundary is platform-sensitive:
-
-- `run-bootstrap-fixtures.sh` checks bootstrap executable identity and stable
-  process exit codes before Camp code can run. Revisit when bootstrap is removed.
-- `run-std-sync-fixtures.sh` checks `sync-std-lib.sh` (update, check, verify, a
-  missing source, a hand-edited file, added and removed files, and the excluded
-  bootstrap-only files) against generated libraries; the tool's behavior
-  is file-system and process-exit based, which an `@test` cannot launch. Owner:
-  compiler maintainers. Revisit when the Camp test runner can launch external
-  tools with captured streams. A PowerShell twin is not written; Windows runs it
-  from a POSIX shell.
-- `run-structure-fixtures.sh` checks malformed repository graphs that cannot be
-  represented inside a module test. Revisit when repository validation is
-  implemented by the self-hosted toolchain.
-- `tools/style-fixtures/run-style-fixtures.sh` checks the repository style
-  validator against intentionally invalid source trees. Revisit with the style
-  validator's eventual portable replacement.
 - Waystone's WIRS documentation tests execute published files through the real
   CLI, and its interruption tests exercise operating-system process signals.
   Their shell and PowerShell implementations are owned by Waystone and remain
   until the CLI exposes a portable process-test harness.
 - `run-cli-parity.sh` runs every camp-testsuite output golden (`PER_GROUP=all`, about a
   minute on a laptop), or one per group folder by default, through the installed Release `campc run`
-  executable and compares the program's log lines and exit status with the expected file. It also runs
-  six smokes: Hello World through the real standard library (the implicit `std` reference), Hello World through a
-  native import (stdout and exit status), `--arg`, a trap, `build -o`, and running a native-import WIR file.
+  executable and compares the program's log lines and exit status with the expected file. It also checks standard
+  library and native-import programs from source and WIR, `--arg`, trap reporting, `build -o`, a repeated output
+  directory, and project references split across command-line and response-file arguments.
   Goldens test the language without the library, so the script runs them with `--nostdlib`; the default executable is the installed `bin/campc`, which finds its own library. This is the one place the OS argument vector, exit status and
   separate stdout/stderr streams of the real executable are checked, which an `@test` cannot launch.
   Owner: compiler maintainers. Revisit and remove when the Camp test runner can launch an installed
@@ -227,11 +216,12 @@ entry points where the boundary is platform-sensitive:
   `projects/camp-compiler/modules/`; `tools/build-release.sh` rebuilds it, so run that first, and state the binary's path and build time with the result. A PowerShell twin is not written
   yet; Windows runs the script from a POSIX shell.
 - `run-test-parity.sh` runs the `campc test` fixtures in `test-parity-fixtures/` (classes, factory, assertions; one run
-  per line of each `cases.txt`) through beta's `campc` and the bootstrap named by `CAMP_BOOTSTRAP_TOOL`, and
+  per line of each `cases.txt`) through fresh's `campc` and the bootstrap named by `CAMP_BOOTSTRAP_TOOL`, and
   compares stdout, stderr, exit status and the parsed manifest and results JSON without durations. It is outside
   the `@test` runner for the same reason as `run-cli-parity.sh`: it compares two real executables' streams and
   exit statuses. Owner: compiler maintainers; revisit with `run-cli-parity.sh`. Intended differences are listed in
-  the camp-cli README ("Test command parity"). `CAMPC` overrides beta's executable; `FIXTURES` selects fixtures.
+  the camp-cli README ("Test command parity"). `CAMPC` overrides the installed Release executable and
+  `FIXTURES` selects fixtures. Set `CAMP_HOME` if the selected fresh executable needs an explicit library root.
   A fixture's `windows-pending.txt` lists whole `cases.txt` lines left out of the Windows run until a bootstrap fix is
   in a Release (reported as pending; `PARITY_INCLUDE_PENDING=1` runs them); `factory-storage` waits on BUG-587.
   A fixture with `rejection.txt` instead verifies that both compilers exit 1, write no test output, and name

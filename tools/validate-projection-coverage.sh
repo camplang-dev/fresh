@@ -6,7 +6,9 @@ set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 list="$repo_root/projects/camp-compiler/modules/camp-metadata/projection-coverage.txt"
 goldens="$repo_root/projects/camp-compiler/modules/camp-testsuite/goldens"
-work="$(mktemp -d "${TMPDIR:-/tmp}/projection-coverage.XXXXXX")"
+scratch="$repo_root/tmp/validate-projection-coverage"
+mkdir -p "$scratch"
+work="$(mktemp -d "$scratch/run.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 covers="$work/covers.txt"
 : > "$covers"

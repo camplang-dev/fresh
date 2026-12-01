@@ -87,7 +87,9 @@ stamp_manifest() {
 	grep -v -e '^#' -e '^bootstrap-version ' "$stamp" | awk -F '  ' 'NF == 2 { printf "%s\t%s\n", $2, $1 }' | LC_ALL=C sort
 }
 
-work="$(mktemp -d "${TMPDIR:-/tmp}/std-sync.XXXXXX")"
+scratch="$repo_root/tmp/sync-std-lib"
+mkdir -p "$scratch"
+work="$(mktemp -d "$scratch/run.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 [ -d "$target_dir" ] || fail "STDSYNC001 missing-target $target_dir"

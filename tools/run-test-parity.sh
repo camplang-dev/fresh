@@ -5,7 +5,8 @@
 # and `cases.txt`, one run per line (the arguments after `test PROJECT`; `-` is a run with none).
 #
 # Environment:
-#   CAMPC                 beta's executable (default: the Release build under projects/camp-compiler/bin/)
+#   CAMPC                 fresh's executable (defaults to the installed Release, then the project Release)
+#   CAMP_HOME             optional library root for fresh if the executable cannot find its own
 #   CAMP_BOOTSTRAP_TOOL   the bootstrap `campc` (required)
 #   FIXTURES              space-separated fixture names (default: every fixture)
 #   PARITY_INCLUDE_PENDING  set to 1 to run the cases listed in a fixture's `windows-pending.txt` on Windows too
@@ -18,15 +19,10 @@
 set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-if [ -z "${CAMP_HOME:-}" ]; then
-	export CAMP_HOME="$repo_root/tmp/cli-parity-home"
-	mkdir -p "$CAMP_HOME/lib"
-	ln -sfn "$repo_root/projects/std-lib" "$CAMP_HOME/lib/std"
-fi
-beta_home="$CAMP_HOME"
 campc="${CAMPC:-}"
 if [ -z "$campc" ]; then
-	for candidate in "$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc "$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc.exe; do
+	for candidate in "$repo_root/bin/campc" "$repo_root/bin/campc.exe" \
+		"$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc "$repo_root"/projects/camp-compiler/bin/*_RELEASE/campc.exe; do
 		[ -x "$candidate" ] && campc="$candidate" && break
 	done
 fi
@@ -37,7 +33,9 @@ if [ -z "$campc" ] || [ ! -x "$campc" ] || [ -z "$bootstrap" ] || [ ! -x "$boots
 fi
 fixtures_root="$repo_root/tools/test-parity-fixtures"
 selected="${FIXTURES:-$(ls "$fixtures_root")}"
-work="$(mktemp -d "${TMPDIR:-/tmp}/campc-test-parity.XXXXXX")"
+scratch="$repo_root/tmp/run-test-parity"
+mkdir -p "$scratch"
+work="$(mktemp -d "$scratch/run.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 passed=0
@@ -64,11 +62,11 @@ run_one() {
 		if [ "$argument" = "--list" ]; then listed=1; fi
 	done
 	if [ "$listed" = 1 ]; then outarg=(--test-output-dir "$dir/out"); fi
-	# The bootstrap must not see beta's library root, and beta needs it.
+	# Any explicit CAMP_HOME belongs to fresh. Let the bootstrap find its own library.
 	if [ "$tool" = "$bootstrap" ]; then
 		(cd "$dir" && env -u CAMP_HOME "$tool" test "$(basename "$build")" "$@" ${outarg[@]+"${outarg[@]}"} >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
 	else
-		(cd "$dir" && CAMP_HOME="$beta_home" "$tool" test "$(basename "$build")" "$@" ${outarg[@]+"${outarg[@]}"} >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
+		(cd "$dir" && "$tool" test "$(basename "$build")" "$@" ${outarg[@]+"${outarg[@]}"} >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
 	fi
 	echo "$status" >"$dir/status.txt"
 	if [ "$listed" = 0 ]; then

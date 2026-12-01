@@ -31,7 +31,10 @@ for path in "${matches[@]:-}"; do
 done
 [ "${#roots[@]}" -eq 1 ] || { echo "bootstrap-golden: '$id' names ${#roots[@]} goldens; give a longer ID" >&2; printf '  %s\n' "${roots[@]:-}" >&2; exit 2; }
 root="${roots[0]}"
-work="$(mktemp -d "${TMPDIR:-/tmp}/bootstrap-golden.XXXXXX")"
+scratch="$repo_root/tmp/bootstrap-golden"
+mkdir -p "$scratch" || exit 2
+work="$(mktemp -d "$scratch/run.XXXXXX")" || exit 2
+trap 'rm -rf "$work"' EXIT
 flags=$'-d TEST_TRUE=true\n-d TEST_TRUE_2=true\n-d TEST_FALSE=false\n-d TEST_FALSE_2=false'
 swap() { # the log intrinsic and the allocator externs become `Std`
 	perl -ne 'print unless /^(export )?extern (escaped )?void\*? (malloc|free)\(/' "$1" \

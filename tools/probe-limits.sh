@@ -12,7 +12,7 @@
 #   --n NAME=COUNT              override one probe's size (repeatable), for example --n expr-call=40
 #   --stress-n COUNT            size of the stress probes (default 20000)
 #   --timeout SECONDS           per probe (default 300)
-#   --keep DIR                  keep the generated probes in DIR
+#   --keep DIR                  keep the generated probes in DIR (default: temporary runs under tmp/probe-limits)
 #   --list                      print the probe names and sizes and exit
 #   --emit DIR                  write every selected probe (DIR/NAME/main.camp and probe.campbuild) without running
 #                               anything, and exit; tools/compare-outputs.sh compiles these
@@ -31,15 +31,16 @@
 set -u
 if [ $# -lt 2 ]; then sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; fi
 CAMPC=$1; STACK=$2; shift 2
+repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)" || exit 2
 PY=python3; command -v python3 > /dev/null 2>&1 || PY=python
-exec "$PY" -I - "$CAMPC" "$STACK" "$@" <<'PYEOF'
+exec "$PY" -I - "$repo_root" "$CAMPC" "$STACK" "$@" <<'PYEOF'
 import os, shutil, subprocess, sys, tempfile, time
 
-campc, stack = sys.argv[1], sys.argv[2]
+repo, campc, stack = sys.argv[1:4]
 if os.path.exists(campc): campc = os.path.abspath(campc)
 group, only, timeout, keep, stress_n, listing, emit = 'limits', '', 300, '', 20000, False, ''
 overrides = {}
-args = sys.argv[3:]
+args = sys.argv[4:]
 i = 0
 while i < len(args):
     a = args[i]
@@ -361,7 +362,12 @@ if emit:
     for name, n, make in selected: write_probe(name, n, make, emit)
     print('probe-limits: wrote %d probes to %s' % (len(selected), emit))
     sys.exit(0)
-root = keep if keep else tempfile.mkdtemp(prefix='probe-limits-')
+if keep:
+    root = keep
+else:
+    scratch = os.path.join(repo, 'tmp', 'probe-limits')
+    os.makedirs(scratch, exist_ok=True)
+    root = tempfile.mkdtemp(prefix='run.', dir=scratch)
 os.makedirs(root, exist_ok=True)
 failed = 0
 for name, n, make in selected:

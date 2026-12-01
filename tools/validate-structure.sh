@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Every check below runs through these tools. A missing one must fail the validation: in a pipeline or a
 # `|| true` guard it would only make its check find nothing, and the validation would still pass.
-for required_tool in grep git tsort awk find realpath sort uniq cut basename dirname mkdir tail; do
+for required_tool in grep git tsort awk find realpath sort uniq cut basename dirname mkdir mktemp rm tail; do
 	if ! command -v "$required_tool" >/dev/null 2>&1; then
 		echo "STRUCT117 missing-tool $required_tool" >&2
 		exit 1
@@ -11,15 +11,19 @@ for required_tool in grep git tsort awk find realpath sort uniq cut basename dir
 done
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-mkdir -p "$repo_root/tmp"
-edge_file="$repo_root/tmp/module-edges.tsv"
-module_file="$repo_root/tmp/modules.actual.tsv"
+scratch="$repo_root/tmp/validate-structure"
+mkdir -p "$scratch"
+work="$(mktemp -d "$scratch/run.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+edge_file="$work/module-edges.tsv"
+module_file="$work/modules.actual.tsv"
+cycle_file="$work/module-cycle.txt"
 : > "$edge_file"
 
 validate_edges() {
 	# BSD tsort can report a cycle on stderr and return success.
-	if ! tsort "$edge_file" >/dev/null 2>"$repo_root/tmp/module-cycle.txt" \
-		|| grep -Eq 'cycle|loop' "$repo_root/tmp/module-cycle.txt"; then
+	if ! tsort "$edge_file" >/dev/null 2>"$cycle_file" \
+		|| grep -Eq 'cycle|loop' "$cycle_file"; then
 		echo "STRUCT108 dependency-cycle" >&2
 		exit 1
 	fi
