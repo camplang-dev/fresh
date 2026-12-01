@@ -18,7 +18,7 @@ references a `camp-*` one.
 - A shared-library input becomes a link input by path. A DLL input on MSVC
   needs no user-supplied import library: the plan writes a module-definition
   file from the program's imported symbols and runs `lib` on it. A name ending
-  in `.lib` is an explicit import library and is linked as given.
+  in `.lib` is an explicit import library and is linked directly.
 - A link or archive line longer than a profile's limit moves its arguments into
   a response file, planned as a `WRITE_FILE` command that runs first.
 - A request a profile cannot serve fails at planning, before any command is
@@ -29,6 +29,9 @@ references a `camp-*` one.
 Object files take the stem of their source and live in the request's work
 directory. When two sources share a stem, ignoring case, every object name
 starts with its source's position (`0_main.o`). Paths in a request use `/`.
+MSVC paths that start with `/` are written with backslashes in the plan.
+Raw linker switches such as `/MAP` keep their spelling. Use `\name` or add
+an extension when naming a raw input at the drive root with no directory part.
 
 ## The target set
 
