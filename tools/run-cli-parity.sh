@@ -146,6 +146,12 @@ smoke run-wir-native 'Hello, World!' 42 no "$campc" run smoke/hello.wir
 # A program that links the standard library runs from its image too: the run loads `std.wir` the image records.
 smoke run-wir-std 'HELLO WORLD' 0 no sh -c "\"$campc\" build -o smoke/stdhello.wir smoke/stdhello.campbuild && \"$campc\" run smoke/stdhello.wir"
 
+# Both build files name one output directory. Check the process stderr for speculative parser diagnostics.
+printf -- '--name repeated_output\n--nostdlib\n--out-dir chosen\nrepeated-output.camp\n' > "$work/smoke/output-first.campbuild"
+printf -- '--out-dir chosen\nrepeated-output.camp\n' > "$work/smoke/output-second.campbuild"
+printf 'export int main() => 7;\n' > "$work/smoke/repeated-output.camp"
+smoke repeated-out-dir '' 0 no "$campc" build smoke/output-first.campbuild smoke/output-second.campbuild -o smoke/repeated-output.wir
+
 for group in "$goldens"/*/; do
 	name="$(basename "$group")"
 	if [ -n "$groups_only" ]; then
