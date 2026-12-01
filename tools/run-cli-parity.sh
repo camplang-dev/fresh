@@ -152,6 +152,14 @@ printf -- '--out-dir chosen\nrepeated-output.camp\n' > "$work/smoke/output-secon
 printf 'export int main() => 7;\n' > "$work/smoke/repeated-output.camp"
 smoke repeated-out-dir '' 0 no "$campc" build smoke/output-first.campbuild smoke/output-second.campbuild -o smoke/repeated-output.wir
 
+# Rebase a split project reference from a response file without reporting a speculative missing value.
+mkdir -p "$work/smoke/ref-app" "$work/smoke/ref-lib"
+printf -- '--nostdlib\n--project-reference ../ref-lib/library.campbuild:static\n' > "$work/smoke/ref-app/refs.campbuild"
+printf 'export int main() => ReferenceLib::amount();\n' > "$work/smoke/ref-app/main.camp"
+printf -- '--nostdlib\n--name library\nvalue.camp\n' > "$work/smoke/ref-lib/library.campbuild"
+printf 'namespace ReferenceLib; export int amount() => 13;\n' > "$work/smoke/ref-lib/value.camp"
+smoke split-project-reference '' 13 no sh -c 'cd smoke/ref-app && exec "$1" run main.camp @refs.campbuild' smoke "$campc"
+
 for group in "$goldens"/*/; do
 	name="$(basename "$group")"
 	if [ -n "$groups_only" ]; then
