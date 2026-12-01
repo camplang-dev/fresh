@@ -1327,6 +1327,12 @@ Before target binding, a verifier must check at least:
 - function code ranges and 4-byte alignment;
 - opcode validity and reserved bits;
 - register indexes and static register types;
+- that every address operand is a pointer register, a register of aggregate
+  type (which holds the object's address) or an integer register at least as
+  wide as a pointer (`nint`, `nuint`, `long long`, `unsigned long long`, or a
+  bound-width integer whose every arm is one of these). An address operand is a
+  register an instruction reads, writes or calls through, or does pointer
+  arithmetic on;
 - descriptor-table kinds and ranges;
 - branch targets within the same function and on instruction boundaries;
 - that control cannot fall off a function body;

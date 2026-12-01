@@ -899,6 +899,12 @@ bool isBoundArmSigned(WirPrimitiveType primitive)
 bool findVerifyTypeRecord(const byte[] bytes, uint count, uint type, out nuint offset)
 {
 	offset = 0;
+	// Writers number types from 1 in record order, so the first probe usually finds the record.
+	if (type != 0 && type <= count && readVerifyU32(bytes, (nuint)(type - 1) * WIR_TYPE_RECORD_SIZE) == type)
+	{
+		offset = (nuint)(type - 1) * WIR_TYPE_RECORD_SIZE;
+		return true;
+	}
 	for (uint index = 0; index < count; index++)
 	{
 		nuint candidate = index * WIR_TYPE_RECORD_SIZE;
@@ -1377,7 +1383,7 @@ void verifyFunctions(WirImageView image, WirDiagnosticList* diagnostics)
 
 		verifyFunctionRegisterTypes(image, functionId, regTypeFirst, registerCount, diagnostics);
 		WirTypeId returnType = (WirTypeId)readVerifyU32(functionBytes, recordOffset + 8);
-		verifyFunctionCode(image, code, codeSection, functionId, returnType, codeFirst, codeCount, registerCount, diagnostics);
+		verifyFunctionCode(image, code, codeSection, functionId, returnType, codeFirst, codeCount, regTypeFirst, registerCount, diagnostics);
 	}
 	verifyFunctionSignatures(image, diagnostics);
 }
@@ -1455,7 +1461,7 @@ void verifyFunctionSignatures(WirImageView image, WirDiagnosticList* diagnostics
 	}
 }
 
-void verifyFunctionCode(WirImageView image, WirCodeView code, WirSectionView codeSection, WirFunctionId functionId, WirTypeId returnType, uint codeFirst, uint codeCount, byte registerCount, WirDiagnosticList* diagnostics)
+void verifyFunctionCode(WirImageView image, WirCodeView code, WirSectionView codeSection, WirFunctionId functionId, WirTypeId returnType, uint codeFirst, uint codeCount, uint registerTypeFirst, byte registerCount, WirDiagnosticList* diagnostics)
 {
 	for (uint relativePc = 0; relativePc < codeCount; relativePc++)
 	{
@@ -1471,6 +1477,7 @@ void verifyFunctionCode(WirImageView image, WirCodeView code, WirSectionView cod
 		verifyBranchTarget(instruction, relativePc, codeCount, diagnostics, location);
 		verifyCallsiteMetadata(image, instruction, registerCount, diagnostics, location);
 		verifyGlobalStore(image, instruction, diagnostics, location);
+		verifyAddressOperands(image, instruction, registerTypeFirst, registerCount, diagnostics, location);
 	}
 
 	if (codeCount > 0)
@@ -1497,6 +1504,122 @@ void verifyGlobalStore(
 		&& (readWirGlobalFlags(section, (uint)(offset / section.entrySize())) & WIR_GLOBAL_FLAG_READONLY) != 0)
 		diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, location));
 }
+
+// Every register an instruction reads, writes or calls through, or does pointer arithmetic on, holds a pointer,
+// the address of an aggregate (the register has the aggregate's type), or an integer at least as wide as a
+// pointer. A backend that keeps a register at its declared width would truncate a narrower address. The atomic
+// and LOG instructions have stricter rules of their own.
+void verifyAddressOperands(
+	WirImageView image,
+	WirInstruction instruction,
+	uint registerTypeFirst,
+	byte registerCount,
+	WirDiagnosticList* diagnostics,
+	WirDiagnosticLocation location)
+{
+	byte opcode = instruction.opcode();
+	byte a = instruction.a();
+	byte b = instruction.b();
+	byte c = instruction.c();
+	byte compact = wideDescriptorCompactOpcode(opcode);
+	if (compact != 0)
+	{
+		WirWideDescriptorView descriptor;
+		if (!findWirWideDescriptor(image, instruction.ax(), out descriptor) || descriptor.getKind() != compact)
+			return;
+		opcode = compact;
+		a = descriptor.getA();
+		b = descriptor.getB();
+		c = descriptor.getC();
+	}
+	else if (opcode == (byte)WirOpcode.CALL_I_W)
+	{
+		WirCallsiteView callsite;
+		if (!findWirCallsite(image, (WirCallsiteId)instruction.ax(), out callsite))
+			return;
+		opcode = (byte)WirOpcode.CALL_I;
+		b = callsite.getPointerRegister();
+	}
+
+	bool usesA = isAddressInA(opcode);
+	bool usesB = isAddressInB(opcode);
+	bool usesC = opcode == (byte)WirOpcode.PSUB;
+	if (!usesA && !usesB && !usesC)
+		return;
+	WirSectionView types;
+	WirSectionView registerTypes;
+	if (!image.findSection(TYPES, out types)
+		|| !image.findSection(REG_TYPES, out registerTypes)
+		|| types.entrySize() != WIR_TYPE_RECORD_SIZE
+		|| registerTypes.entrySize() != WIR_REG_TYPE_RECORD_SIZE
+		|| (ulong)registerTypeFirst + (ulong)registerCount > (ulong)registerTypes.entryCount())
+		return;
+	// An out-of-range register index has its own diagnostic.
+	if ((usesA && a < registerCount && !isAddressRegisterType(types, registerTypes, registerTypeFirst + (uint)a))
+		|| (usesB && b < registerCount && !isAddressRegisterType(types, registerTypes, registerTypeFirst + (uint)b))
+		|| (usesC && c < registerCount && !isAddressRegisterType(types, registerTypes, registerTypeFirst + (uint)c)))
+		diagnostics.add(errorDiagnostic(TYPE_MISMATCH, location));
+}
+
+bool isAddressInA(byte opcode)
+{
+	return opcode == (byte)WirOpcode.STORE
+		|| opcode == (byte)WirOpcode.STORE_X
+		|| opcode == (byte)WirOpcode.VSTORE
+		|| opcode == (byte)WirOpcode.STORE_FIELD
+		|| opcode == (byte)WirOpcode.OBJECT_COPY
+		|| (opcode >= (byte)WirOpcode.MEMCPY && opcode <= (byte)WirOpcode.MEMSET)
+		|| opcode == (byte)WirOpcode.RET_OBJECT;
+}
+
+// `OBJECT.ZERO` is absent: it names a local object, not a register.
+bool isAddressInB(byte opcode)
+{
+	return opcode == (byte)WirOpcode.LOAD
+		|| opcode == (byte)WirOpcode.LOAD_X
+		|| opcode == (byte)WirOpcode.VLOAD
+		|| (opcode >= (byte)WirOpcode.ADDR_FIELD && opcode <= (byte)WirOpcode.LOAD_FIELD)
+		|| opcode == (byte)WirOpcode.LOAD_BITFIELD
+		|| opcode == (byte)WirOpcode.STORE_BITFIELD
+		|| opcode == (byte)WirOpcode.OBJECT_COPY
+		|| opcode == (byte)WirOpcode.MEMCPY
+		|| opcode == (byte)WirOpcode.MEMMOVE
+		|| opcode == (byte)WirOpcode.PADD
+		|| opcode == (byte)WirOpcode.PADD_I8
+		|| opcode == (byte)WirOpcode.PSUB
+		|| opcode == (byte)WirOpcode.CALL_I
+		|| opcode == (byte)WirOpcode.TAILCALL_I;
+}
+
+bool isAddressRegisterType(WirSectionView types, WirSectionView registerTypes, uint registerType)
+{
+	uint type = readVerifyU32(registerTypes.payload(), (nuint)registerType * WIR_REG_TYPE_RECORD_SIZE);
+	const byte[] bytes = types.payload();
+	nuint offset;
+	if (!findVerifyTypeRecord(bytes, types.entryCount(), type, out offset))
+		return false;
+	WirTypeKind kind = (WirTypeKind)bytes[offset + 4];
+	if (kind == POINTER || kind == ARRAY || kind == STRUCT || kind == UNION || kind == BOUND_STRUCT)
+		return true;
+	if (kind == PRIMITIVE)
+		return isAddressWidthPrimitive((WirPrimitiveType)bytes[offset + 5]);
+	if (kind != BOUND_INT)
+		return false;
+	// A bound-width integer qualifies only when every arm does, since the verifier selects no target.
+	uint arm = readVerifyU32(bytes, offset + 8);
+	for (uint depth = 0; depth < 16 && arm != 0; depth++)
+	{
+		nuint armOffset;
+		if (!findVerifyTypeRecord(bytes, types.entryCount(), arm, out armOffset)
+			|| !isAddressWidthPrimitive((WirPrimitiveType)bytes[armOffset + 5]))
+			return false;
+		arm = readVerifyU32(bytes, armOffset + 8);
+	}
+	return arm == 0;
+}
+
+bool isAddressWidthPrimitive(WirPrimitiveType primitive)
+	=> primitive == NINT || primitive == NUINT || primitive == C_LLONG || primitive == ULLONG;
 
 void verifyAtomicInstruction(
 	WirImageView image,
