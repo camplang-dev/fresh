@@ -68,8 +68,8 @@ name, its type ID and the constant expression ID of its initializer, zero for
 none. In an image with a flagged global every record of the section is 20 bytes
 and has a fifth `u32`, the flags: bit 0 marks a read-only global and every other
 bit is zero. The section's entry size says which form its records have. A
-read-only global has no start-up store in its initializer and no `STORE.GLOBAL`
-names it.
+read-only global may hold static function-address relocations in its
+initializer. No `STORE.GLOBAL` names it.
 
 `REG_TYPES` contains four-byte `TypeId` entries. Each `FUNCTIONS` record names
 its vector with the zero-based `reg_type_first` entry index at byte offset 24
