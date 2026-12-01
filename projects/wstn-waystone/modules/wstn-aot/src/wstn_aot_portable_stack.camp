@@ -1,84 +1,56 @@
 namespace Wstn;
 
-// Dynamic storage of the portable C view, which C itself cannot release before a function returns. `ALLOCA` areas are
-// carved from one bump region that a frame releases when it returns, and `STACK.MARK` and `STACK.RESET` save and restore
-// its fill, as the interpreter does. The region is a static array of `WSTN_STACK_BYTES` (16 MiB unless the build defines
-// it) in the runtime source. Like the interpreter's, each allocation reads as zero.
-internal bool isWirAotPortableStackOpcode(WirOpcode opcode)
-{
-	return opcode == ALLOCA_BYTES || opcode == ALLOCA_TYPE || opcode == STACK_MARK || opcode == STACK_RESET;
-}
+// Dynamic storage of the portable C view. `ALLOCA` takes it from the C stack with the compiler's `alloca`, so it lasts
+// until the function returns, and it begins as zero bytes. `STACK.MARK` and `STACK.RESET` release storage before then,
+// which C cannot express, so an image that holds them is rejected.
+internal bool isWirAotPortableStackOpcode(WirOpcode opcode) => opcode == ALLOCA_BYTES || opcode == ALLOCA_TYPE;
 
+// The runtime header names the target's `alloca` once, for every unit of the tree.
 internal void writeWirAotPortableStackHeader(WirAotTextOutput* output)
 {
-	writeAotText(output, "extern size_t wstn_stack_used;\nuintptr_t wstn_alloca(uint64_t size, uint64_t align);\n\n");
+	writeAotText(output, "#if defined(_MSC_VER)\n#include <malloc.h>\n#define WSTN_ALLOCA(size) _alloca(size)\n");
+	writeAotText(output, "#else\n#define WSTN_ALLOCA(size) __builtin_alloca(size)\n#endif\n\n");
 }
 
-internal void writeWirAotPortableStackSource(WirAotTextOutput* output)
+internal bool prepareWirAotPortableStack(WirAotTextOutput* output, WirAotPortableLayouts* layouts, WirEntitySelector* conditions,
+	WirAotPortablePredicates* predicates, ulong active, const WirAotOperation* operation, WirDiagnosticList* diagnostics)
 {
-	writeAotText(output, "#ifndef WSTN_STACK_BYTES\n#define WSTN_STACK_BYTES (16u * 1024u * 1024u)\n#endif\n\n");
-	writeAotText(output, "static union\n{\n    unsigned char bytes[WSTN_STACK_BYTES];\n    long double wide;\n    double real;\n");
-	writeAotText(output, "    int64_t integer;\n    void *address;\n} wstn_stack_area;\n\n");
-	writeAotText(output, "size_t wstn_stack_used = 0;\n\n");
-	writeAotText(output, "uintptr_t wstn_alloca(uint64_t size, uint64_t align)\n{\n");
-	writeAotText(output, "    uintptr_t base = (uintptr_t)wstn_stack_area.bytes;\n");
-	writeAotText(output, "    uintptr_t mask = (uintptr_t)(align > 16u ? align : 16u) - 1u;\n");
-	writeAotText(output, "    uintptr_t start = (base + wstn_stack_used + mask) & ~mask;\n");
-	writeAotText(output, "    if (size == 0 || size > (uint64_t)WSTN_STACK_BYTES || start - base > WSTN_STACK_BYTES - (size_t)size)\n");
-	writeAotText(output, "        wstn_trap();\n");
-	writeAotText(output, "    wstn_stack_used = (size_t)(start - base) + (size_t)size;\n");
-	writeAotText(output, "    memset((void *)start, 0, (size_t)size);\n    return start;\n}\n\n");
-}
-
-internal bool prepareWirAotPortableStack(WirAotTextOutput* output, WirAotPortableMemory* memory, WirAotPortableLayouts* layouts,
-	WirEntitySelector* conditions, WirAotPortablePredicates* predicates, ulong active, const WirAotOperation* operation,
-	WirDiagnosticList* diagnostics)
-{
-	memory.usesStack = true;
-	WirInstruction instruction = operation.instruction;
-	if (operation.opcode == ALLOCA_TYPE)
-	{
-		uint type = (uint)instruction.bx();
-		WirDiagnosticCode available = checkWirAotLayoutAvailability(conditions, predicates, TYPE, type, active);
-		if (available != OK)
-			return rejectWirAotPortableLayout(operation, diagnostics, available);
-		return requireWirAotLayoutType(output, layouts, type, conditions, predicates, active, operation, diagnostics);
-	}
-	return true;
+	if (operation.opcode != ALLOCA_TYPE)
+		return true;
+	uint type = (uint)operation.instruction.bx();
+	WirDiagnosticCode available = checkWirAotLayoutAvailability(conditions, predicates, TYPE, type, active);
+	if (available != OK)
+		return rejectWirAotPortableLayout(operation, diagnostics, available);
+	return requireWirAotLayoutType(output, layouts, type, conditions, predicates, active, operation, diagnostics);
 }
 
 internal bool writeWirAotPortableStackOperation(WirAotTextOutput* output, const WirAotPortableMemory* memory, WirSectionView types,
 	const WirAotOperation* operation)
 {
-	WirOpcode opcode = operation.opcode;
 	WirInstruction instruction = operation.instruction;
-	if (opcode == STACK_RESET)
+	bool typed = operation.opcode == ALLOCA_TYPE;
+	// As an interpreted run does, a program traps on a request for no bytes or for a negative number of them.
+	if (!typed)
 	{
-		writeAotText(output, "wstn_stack_used = (size_t)");
-		writeWirAotRegister(output, instruction.a());
-		writeAotText(output, ";\n");
-		return true;
+		writeAotText(output, "if ((int64_t)");
+		writeWirAotRegister(output, instruction.b());
+		writeAotText(output, " <= 0)\n    wstn_trap();\n");
 	}
-	writeWirAotRegisterAssign(output, memory, types, instruction.a());
-	if (opcode == STACK_MARK)
-	{
-		writeAotText(output, "wstn_stack_used;\n");
-		return true;
-	}
-	writeAotText(output, "wstn_alloca(");
-	if (opcode == ALLOCA_TYPE)
+	// The call stands apart from the argument list of `memset`, which a call of `alloca` may not appear in.
+	writeAotText(output, "{\n    size_t wstn_size = ");
+	if (typed)
 	{
 		writeAotText(output, "sizeof(");
 		writeWirAotLayoutTypeName(output, (uint)instruction.bx());
-		writeAotText(output, "), 1");
+		writeAotText(output, ")");
 	}
 	else
 	{
-		// The interpreter takes the size alone: producers leave the alignment operand zero, which names no alignment.
-		writeAotText(output, "(uint64_t)");
+		writeAotText(output, "(size_t)");
 		writeWirAotRegister(output, instruction.b());
-		writeAotText(output, ", 1");
 	}
-	writeAotText(output, ");\n");
+	writeAotText(output, ";\n    void *wstn_area = WSTN_ALLOCA(wstn_size);\n    ");
+	writeWirAotRegisterAssign(output, memory, types, instruction.a());
+	writeAotText(output, "(uintptr_t)memset(wstn_area, 0, wstn_size);\n}\n");
 	return true;
 }
