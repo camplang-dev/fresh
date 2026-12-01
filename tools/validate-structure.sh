@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Every check below runs through these tools. A missing one must fail the validation: in a pipeline or a
 # `|| true` guard it would only make its check find nothing, and the validation would still pass.
-for required_tool in rg tsort awk find realpath sort uniq cut basename dirname; do
+for required_tool in grep git tsort awk find realpath sort uniq cut basename dirname mkdir tail; do
 	if ! command -v "$required_tool" >/dev/null 2>&1; then
 		echo "STRUCT117 missing-tool $required_tool" >&2
 		exit 1
@@ -11,35 +11,37 @@ for required_tool in rg tsort awk find realpath sort uniq cut basename dirname; 
 done
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+mkdir -p "$repo_root/tmp"
 edge_file="$repo_root/tmp/module-edges.tsv"
 module_file="$repo_root/tmp/modules.actual.tsv"
 : > "$edge_file"
 
 validate_edges() {
-	tsort "$edge_file" >/dev/null 2>"$repo_root/tmp/module-cycle.txt" || true
-	if rg -q 'cycle' "$repo_root/tmp/module-cycle.txt"; then
+	# BSD tsort can report a cycle on stderr and return success.
+	if ! tsort "$edge_file" >/dev/null 2>"$repo_root/tmp/module-cycle.txt" \
+		|| grep -Eq 'cycle|loop' "$repo_root/tmp/module-cycle.txt"; then
 		echo "STRUCT108 dependency-cycle" >&2
 		exit 1
 	fi
 }
 
-# Rejects every cross-module Camp source inclusion under $1 except the one
+# Rejects cross-module Camp source inclusions in the listed build files except the one
 # approved guarded factorytest golden shared-support exception
 # (beta/AGENTS.md): "../camp-test-support/src/*.camp". This does not check
 # that the referenced files exist or are guarded; see the unguarded-shared-
 # test-support check in the main body for that.
 check_cross_module_source_inclusion() {
-	local scan_root="$1"
-	local cross_module_source_file="$repo_root/tmp/cross-module-source.txt"
-	: > "$cross_module_source_file"
-	rg -n '^\.\./.*\.camp$' "$scan_root" --glob '*.campbuild' > "$cross_module_source_file" 2>/dev/null || true
-	while IFS=: read -r source_build_file _source_line source_pattern; do
-		[ -z "$source_build_file" ] && continue
-		if [ "$source_pattern" != '../camp-test-support/src/*.camp' ]; then
-			echo "STRUCT110 cross-module-source-inclusion ${source_build_file#$repo_root/}" >&2
-			exit 1
-		fi
-	done < "$cross_module_source_file"
+	local source_build_file source_pattern
+	while IFS= read -r -d '' source_build_file; do
+		[ -f "$source_build_file" ] || continue
+		while IFS= read -r source_pattern || [ -n "$source_pattern" ]; do
+			source_pattern="${source_pattern%$'\r'}"
+			if [[ "$source_pattern" == ../*.camp && "$source_pattern" != '../camp-test-support/src/*.camp' ]]; then
+				echo "STRUCT110 cross-module-source-inclusion ${source_build_file#"$repo_root/"}" >&2
+				exit 1
+			fi
+		done < "$source_build_file"
+	done
 }
 
 if [ "${1:-}" = "--source-inclusion-only" ]; then
@@ -48,7 +50,7 @@ if [ "${1:-}" = "--source-inclusion-only" ]; then
 		echo "STRUCT100 missing-manifest" >&2
 		exit 1
 	fi
-	check_cross_module_source_inclusion "$scan_root"
+	check_cross_module_source_inclusion < <(find "$scan_root" -type f -name '*.campbuild' -print0)
 	echo "structure validation: passed"
 	exit 0
 fi
@@ -59,12 +61,13 @@ if [ "${1:-}" = "--graph-only" ]; then
 		echo "STRUCT100 missing-manifest" >&2
 		exit 1
 	fi
-	if tail -n +2 "$manifest" | cut -f2 | sort | uniq -d | rg -q .; then
+	if [ -n "$(tail -n +2 "$manifest" | cut -f2 | sort | uniq -d)" ]; then
 		echo "STRUCT102 duplicate-module" >&2
 		exit 1
 	fi
 	while IFS=$'\t' read -r _project module _build_file _namespace dependency_list; do
 		[ "$module" = "module" ] && continue
+		dependency_list="${dependency_list%$'\r'}"
 		if [ -z "$module" ] || [ -z "$dependency_list" ]; then
 			echo "STRUCT101 malformed-manifest-row" >&2
 			exit 1
@@ -87,6 +90,7 @@ if [ "${1:-}" = "--graph-only" ]; then
 	exit 0
 fi
 
+git -C "$repo_root" rev-parse --show-toplevel >/dev/null
 printf 'module\tbuild_file\n' > "$module_file"
 while IFS= read -r build_path; do
 	build_file="${build_path#"$repo_root/"}"
@@ -113,7 +117,9 @@ while IFS= read -r build_path; do
 		projects/std-lib/*) namespace=Std ;;
 		*) namespace= ;;
 	esac
-	if [ -n "$namespace" ] && rg -n "^namespace ${namespace}::" "$module_dir/src" "$module_dir/tests" 2>/dev/null >/dev/null; then
+	relative_module_dir="${module_dir#"$repo_root/"}"
+	if [ -n "$namespace" ] && git -C "$repo_root" grep --untracked -IqE "^namespace ${namespace}::" -- \
+		"$relative_module_dir/src" "$relative_module_dir/tests"; then
 		echo "STRUCT105 nested-namespace $module" >&2
 		exit 1
 	fi
@@ -140,6 +146,7 @@ while IFS=$'\t' read -r module build_path; do
 	[ "$module" = "module" ] && continue
 	module_dir="$(dirname "$build_path")"
 	while IFS= read -r reference; do
+		reference="${reference%$'\r'}"
 		reference="${reference#--project-reference }"
 	case "$reference" in
 		*:static) reference="${reference%:static}" ;;
@@ -175,18 +182,22 @@ while IFS=$'\t' read -r module build_path; do
 				;;
 		esac
 		printf '%s %s\n' "$dependency" "$module" >> "$edge_file"
-	done < <(rg '^--project-reference ' "$build_path" || true)
+	done < <(grep '^--project-reference ' "$build_path" || true)
 done < "$module_file"
 
 validate_edges
 
-check_cross_module_source_inclusion "$repo_root/projects"
+(
+	cd "$repo_root"
+	check_cross_module_source_inclusion < <(git ls-files -z --cached --others --exclude-standard -- ':(glob)projects/**/*.campbuild')
+)
 
 support_src_dir="$repo_root/projects/camp-compiler/modules/camp-test-support/src"
 if [ -d "$support_src_dir" ]; then
 	for support_file in "$support_src_dir"/*.camp; do
 		[ -e "$support_file" ] || continue
 		first_declaration="$(awk 'NF && $1 !~ /^\/\// { print; exit }' "$support_file")"
+		first_declaration="${first_declaration%$'\r'}"
 		if [ "$first_declaration" != 'requires (TEST_MODULE);' ]; then
 			echo "STRUCT112 unguarded-shared-test-support ${support_file#$repo_root/}" >&2
 			exit 1
@@ -196,15 +207,21 @@ fi
 
 golden_dir="$repo_root/projects/camp-compiler/modules/camp-testsuite/goldens"
 if [ -d "$golden_dir" ]; then
-	if rg -n --glob '*.campbuild' -e '^[[:space:]]*(--target|--variant|-t)([[:space:]={]|$)' "$golden_dir"; then
+	golden_builds=":(glob)${golden_dir#"$repo_root/"}/**/*.campbuild"
+	golden_sources=":(glob)${golden_dir#"$repo_root/"}/**/*.camp"
+	golden_expected=":(glob)${golden_dir#"$repo_root/"}/**/*.expected.txt"
+	if git -C "$repo_root" grep --untracked -InE '^[[:space:]]*(--target|--variant|-t)([[:space:]={]|$)' -- "$golden_builds"; then
 		echo "STRUCT113 target-selected-language-golden" >&2
 		exit 1
 	fi
-	if rg -n --glob '*.camp' --glob '*.campbuild' -e '\b(OS_[A-Z0-9_]+|SYSABI_[A-Z0-9_]+|ARCH_[A-Z0-9_]+|HAS_INT64|HAS_ATOMIC|UNICODE)\b' "$golden_dir"; then
+	if git -C "$repo_root" grep --untracked -InE '(^|[^[:alnum:]_])(OS_[A-Z0-9_]+|SYSABI_[A-Z0-9_]+|ARCH_[A-Z0-9_]+|HAS_INT64|HAS_ATOMIC|UNICODE)([^[:alnum:]_]|$)' -- \
+		"$golden_sources" "$golden_builds"; then
 		echo "STRUCT114 waystone-fact-in-language-golden" >&2
 		exit 1
 	fi
-	while IFS= read -r build_path; do
+	while IFS= read -r -d '' build_path; do
+		build_path="$repo_root/$build_path"
+		[ -f "$build_path" ] || continue
 		build_name="${build_path##*/}"
 		if [[ "$build_name" =~ ^([0-9]{2}-[0-9]-[0-9]{2}-[a-z][A-Za-z0-9]*)-[a-z][A-Za-z0-9]*\.campbuild$ ]]; then
 			root_stem="${BASH_REMATCH[1]}"
@@ -212,13 +229,13 @@ if [ -d "$golden_dir" ]; then
 			# The harness checks root reachability in its closed build graph. Here
 			# require the one root and an explicit same-family helper reference.
 			if [ ! -f "$family_dir/$root_stem.campbuild" ] \
-				|| ! rg -q -- "^[[:space:]]*--project-reference[[:space:]]+(\\./)?${build_name//./\\.}(:static|:shared)?[[:space:]]*$" \
+				|| ! grep -qE -- "^[[:space:]]*--project-reference[[:space:]]+(\\./)?${build_name//./\\.}(:static|:shared)?[[:space:]]*$" \
 					"$family_dir/$root_stem"*.campbuild; then
 				echo "STRUCT115 orphan-build-helper-for-golden $build_name" >&2
 				exit 1
 			fi
 		fi
-	done < <(rg --files --glob '*.campbuild' "$golden_dir")
+	done < <(git -C "$repo_root" ls-files -z --cached --others --exclude-standard -- "$golden_builds")
 	# A cross-module golden is a folder named with its ID: it holds the root build file and the expected file
 	# named like it, and one subfolder per module.
 	while IFS= read -r folder_path; do
@@ -232,7 +249,7 @@ if [ -d "$golden_dir" ]; then
 	# Existing generic transcripts are grandfathered only until their own
 	# diagnostics are migrated. New error goldens must assert a useful cause
 	# and a precise source span, never the fallback SEMANTIC_INVALID code.
-	while IFS= read -r expected_path; do
+	while IFS= read -r -d '' expected_path; do
 		case "${expected_path##*/}" in
 			02-2-04-unknownRequirementFlag.expected.txt|\
 			05-1-05-missingRequiredArgument.expected.txt|\
@@ -242,7 +259,7 @@ if [ -d "$golden_dir" ]; then
 				exit 1
 				;;
 		esac
-	done < <(rg -l -F '[SEMANTIC_INVALID]' --glob '*.expected.txt' "$golden_dir" || true)
+	done < <(git -C "$repo_root" grep --untracked -IlzF '[SEMANTIC_INVALID]' -- "$golden_expected" || true)
 fi
 
 echo "structure validation: passed"

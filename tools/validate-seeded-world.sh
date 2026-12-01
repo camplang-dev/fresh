@@ -2,37 +2,46 @@
 set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+git -C "$repo_root" rev-parse --show-toplevel >/dev/null
 
-if rg -n '^namespace (Camp|Wstn|Std|Ext)::' \
-	"$repo_root/projects/camp-compiler" \
-	"$repo_root/projects/wstn-waystone/modules" \
-	"$repo_root/projects/std-lib" \
-	"$repo_root/projects/ext-ansiterm" \
-	"$repo_root/projects/ext-argparser" \
-	"$repo_root/projects/ext-json" -g '*.camp' >/dev/null; then
+if git -C "$repo_root" grep --untracked -IqE '^namespace (Camp|Wstn|Std|Ext)::' -- \
+	':(glob)projects/camp-compiler/**/*.camp' \
+	':(glob)projects/wstn-waystone/modules/**/*.camp' \
+	':(glob)projects/std-lib/**/*.camp' \
+	':(glob)projects/ext-ansiterm/**/*.camp' \
+	':(glob)projects/ext-argparser/**/*.camp' \
+	':(glob)projects/ext-json/**/*.camp'; then
 
 	echo "SEED100 nested-beta-namespace" >&2
 	exit 1
 fi
 
-if rg -n '(^|\.\./)(dev|packages|playground)(/|$)|/Users/|/home/' \
-	"$repo_root/projects" -g '*.camp' -g '*.campbuild' -g '*.sh' -g '*.ps1' >/dev/null; then
+if git -C "$repo_root" grep --untracked -IqE '(^|\.\./)(dev|packages|playground)(/|$)|/Users/|/home/' -- \
+	':(glob)projects/**/*.camp' ':(glob)projects/**/*.campbuild' \
+	':(glob)projects/**/*.sh' ':(glob)projects/**/*.ps1'; then
 
 	echo "SEED101 beta-reach-back" >&2
 	exit 1
 fi
 
 # No tracked file may name a path into a bootstrap checkout or a machine-specific home directory.
-if rg -n '\.\./dev/|/Users/|/home/[a-z]' "$repo_root/tools" "$repo_root/journals" "$repo_root/README.md" "$repo_root/projects" \
-	-g '*.md' -g '*.tsv' -g '*.sh' -g '*.ps1' -g '*.camp' -g '*.campbuild' \
-	-g '!validate-seeded-world.sh' -g '!**/tmp/**' -g '!**/bin/**' >/dev/null; then
+seed_paths=(README.md)
+for directory in tools journals projects; do
+	for extension in md tsv sh ps1 camp campbuild; do
+		seed_paths+=(":(glob)$directory/**/*.$extension")
+	done
+done
+if git -C "$repo_root" grep --untracked -IqE '\.\./dev/|/Users/|/home/[a-z]' -- \
+	"${seed_paths[@]}" ':(exclude,glob)**/tmp/**' ':(exclude,glob)**/bin/**' \
+	':(exclude)tools/validate-seeded-world.sh'; then
 
 	echo "SEED103 bootstrap-or-machine-path" >&2
 	exit 1
 fi
 
-if rg -n '^public (?:escaped )?(?:abstract )?(?:fixed )?(?:class|struct|enum|interface|newtype|delegate) (?!Ansi)' \
-	"$repo_root/projects/ext-ansiterm/src" -g '*.camp' --pcre2 >/dev/null; then
+public_type='^public (escaped )?(abstract )?(fixed )?(class|struct|enum|interface|newtype|delegate) '
+if git -C "$repo_root" grep --untracked -IhE "$public_type" -- ':(glob)projects/ext-ansiterm/src/**/*.camp' \
+	| grep -Ev "${public_type}Ansi" >/dev/null; then
 
 	echo "SEED102 unprefixed-AnsiTerm-public-type" >&2
 	exit 1
