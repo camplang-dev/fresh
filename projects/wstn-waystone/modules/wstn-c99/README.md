@@ -20,7 +20,7 @@ Its "64-Bit Integer Operands" section lists the 64-bit sites that stay unsupport
 | `wstn-c99-cli` (`waystone-c99`, built by `tools/build-deliverables.sh`) | `compile` and `preprocess` over one input file with `-o`, `-I`, `-D`, `-U` and `--export`. |
 | `tools/profile-waystone.sh` | Compiles a small integer checksum program (`while`, `+=`, `^`, `*`, `++`, one call) and runs it through verify, run, AOT assembly and executable packaging. |
 | `wstn-aot` tests | Compile tiny snippets: direct calls, local arrays, `extern` scalar and variadic prototypes (`native_add`, `native_sum(int, ...)`), `!!x`, `if` with unary minus. |
-| Qualification (`../../journals/c99-qualification.md`) | The zlib 1.3.2 and libpng 1.6.58 workloads. Nothing in the tree compiles them automatically; `tools/fetch-corpus.sh` only fetches and pins them. |
+| [Qualification](../../docs/c99/qualification-corpus.md) | The zlib 1.3.2 and libpng 1.6.58 workloads. Nothing in the tree compiles them automatically; `tools/fetch-corpus.sh` only fetches and pins them. |
 | The module's own tests (`tests/wir_c99_tests.camp`) | The constructs listed below, one test each. |
 | Header overlay (`../../include/waystone-c99/`) | Shim headers for `assert`, `errno`, `float`, `limits`, `setjmp`, `stdarg`, `stdbool`, `stddef`, `stdint`, `stdio`, `stdlib`, `string` and `time`. They are plain C that this frontend must keep compiling. |
 

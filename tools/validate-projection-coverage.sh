@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the Camp source projection coverage list against the `// Covers:` lines
-# of the `api` goldens (journals/CAMP_SOURCE_PROJECTION_PLAN.md section 7.7).
+# of the `api` goldens. The coverage list lives beside the camp-metadata module.
 set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"

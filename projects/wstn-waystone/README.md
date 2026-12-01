@@ -5,7 +5,7 @@ monorepo. Its implementation modules share the flat `Wstn` namespace and live
 under `modules/`; their names are build boundaries, not namespaces.
 
 The imported baseline is summarized in
-[`../../journals/provenance/imports.md`](../../journals/provenance/imports.md).
+[`../../design/provenance/imports.md`](../../design/provenance/imports.md).
 Future Camp releases pin a compatible Waystone identity, but Waystone
 release/version metadata never uses a Camp release version.
 
@@ -13,7 +13,6 @@ release/version metadata never uses a Camp release version.
 
 - `modules/` — buildable `wstn-*` modules and retained baseline tool adapters.
 - `docs/` — Waystone user and implementer documentation.
-- `journals/` — curated Waystone maintainer decisions, milestones, and open work.
 - `tools/` — Waystone-only build, packaging, profiling, and release support.
 - `bin/` and `tmp/` — ignored deliverable and temporary roots.
 

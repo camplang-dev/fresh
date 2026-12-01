@@ -13,5 +13,5 @@ It has no beta dependency outside the standard library.
 `package.ini` and `package.campbuild` pack the library alone (`src/`, no tests): `campc package package.campbuild`. The package
 `ext-ansiterm` at version `0.1.0` carries the portable `.wir`, the source and these documents. Consumers name it with `--use ext-ansiterm@0.1`
 after `campc restore`, or use the project directly with `--project-reference`; `tools/smoke-ext-packages.sh` checks that both give the
-same result. The project was imported from the sponsored package repository (`journals/provenance/imports.md`).
+same result. The project was imported from the sponsored package repository (`design/provenance/imports.md`).
 

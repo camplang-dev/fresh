@@ -161,7 +161,7 @@ consumer that needs unique identifiers numbers the repeats. Without that informa
 
 ## Module loading contract (B9.3)
 
-The contract is [`journals/MODULE_LOADING_CONTRACT.md`](../../../../journals/MODULE_LOADING_CONTRACT.md).
+The contract is [`design/MODULE_LOADING_CONTRACT.md`](../../../../design/MODULE_LOADING_CONTRACT.md).
 **Exports (B9.5).** `emitCampWirWithAvailability` given the signature set and the type system emits one
 function export per body of kind `SOURCE` whose declaration is `public` or `export` and so is every
 type that encloses it (`camp_wir_exports.camp`), under the link name `semanticWriteLinkName` spells

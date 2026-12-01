@@ -539,7 +539,7 @@ Conditions over a flag that no image or build declares are an error naming the m
 
 ## Module loading contract (B9.3)
 
-The contract is [`journals/MODULE_LOADING_CONTRACT.md`](../../../../journals/MODULE_LOADING_CONTRACT.md). From B9.6 `run` and `test` load the root, every
+The contract is [`design/MODULE_LOADING_CONTRACT.md`](../../../../design/MODULE_LOADING_CONTRACT.md). From B9.6 `run` and `test` load the root, every
 `--project-reference` and every `-r` as separate modules through Waystone's `linkWirRuntimeModules`
 (sections 3 and 7); the library still compiles into the root until it is its own module. A project the root
 references is built apart, silently, into `bin/references/NAME.wir` beside the root's build file and is rebuilt

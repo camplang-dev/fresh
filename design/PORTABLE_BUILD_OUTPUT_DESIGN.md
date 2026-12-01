@@ -1,7 +1,7 @@
 # Portable build output — B9.4 design note
 
 Status: proposed, not accepted. Written for stage B9.4 of the B9 plan
-(`journals/plans/B9-day-to-day-beta.md`) at beta `ee63de67`. No lowering,
+(`plans/B9-day-to-day-beta.md` in `camp/hq`) at beta `ee63de67`. No lowering,
 emission, analysis, binder, materializer or interpreter change is made for B9.4
 until a steering file accepts this note. Owner decision 1 and rule 1 apply: every
 `.wir` is portable; no build-path command selects or resolves a target.
@@ -15,7 +15,7 @@ allow-list, and costs the stage.
 Documents checked: dev semantics 12 ("Type Specs And Call Specs", "Requirement-Aware
 Native Emission") and 14 ("Named Constants"); plan 2 section 8; plan 3 sections 10.4
 and 17.6; the WIR specification sections 14.2, 14.6, 16.6, 45.2, 52.1;
-`docs/wir/conditions-v1.md`; `journals/MODULE_LOADING_CONTRACT.md`; the audit
+`docs/wir/conditions-v1.md`; `design/MODULE_LOADING_CONTRACT.md`; the audit
 `handoffs/B9-B10-planning/waystone-usage-audit.md`.
 
 ## 1. What the compiler does today
@@ -597,5 +597,4 @@ feeding them symbolic layouts.
 - Section 10 (PC table): PC-1's allow-list as in section 5.
 - WIR specification section 9.2 and the type-record description, and `wstn-waystone` docs: the
   bound-width integer kinds (section 4.7).
-- `camp-cli/README.md`, `wstn-waystone/journals/open-items.md` row 1 (closed when S1 lands),
-  the B9 plan's B9.4 "Outcome".
+- `camp-cli/README.md` and the B9 plan's B9.4 "Outcome".

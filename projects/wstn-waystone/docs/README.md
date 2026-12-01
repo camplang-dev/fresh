@@ -20,7 +20,7 @@ authors, target authors, and embedders.
   extension ABI, specifications, conversions, and materialization.
 - [Native libraries](targets/native-library-v1.md) — the companion image, the manifest and the checks before
   linking (provisional).
-- [C99 support](c99/support.md) — the supported source-language subset.
-
-Maintainer decisions, milestone summaries, and unresolved work are kept
-separately in `../journals/`; they are not part of the published documentation.
+- [C99 support](c99/support.md) and [qualification corpus](c99/qualification-corpus.md)
+  — the supported source-language subset and the workloads used to qualify it.
+- WIR format decisions — rationale for [conditional entity encoding](decisions/W0.7-conditional-entity-encoding.md)
+  and [Boolean predicate encoding](decisions/W0.8-boolean-predicate-encoding.md).

@@ -78,7 +78,7 @@ sanitizer and test-timeout surfaces.
 
 ## Module loading contract (B9.3)
 
-The contract is [`journals/MODULE_LOADING_CONTRACT.md`](../../../../journals/MODULE_LOADING_CONTRACT.md).
+The contract is [`design/MODULE_LOADING_CONTRACT.md`](../../../../design/MODULE_LOADING_CONTRACT.md).
 B9.6 adds to this module: calls through an import into the provider module, the shape and
 interface-fingerprint checks, the module name read from the image, errors that name
 consumer, provider and link name, flag formulas evaluated once for the whole link, and input-sized

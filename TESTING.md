@@ -3,7 +3,7 @@
 This is the complete testing policy for beta: what test to write, where it
 goes, how to run it, how to keep it, and how old tests move to the new
 kinds. It stands alone. `AGENTS.md`, module READMEs and
-`journals/standards/factorytest-golden-testing.md` point here. Where one of
+`standards/factorytest-golden-testing.md` point here. Where one of
 them disagrees with this file, this file is right and the other is fixed.
 
 The policy was approved by the owner on 2026-11-22. Stage B9.T built the
@@ -441,7 +441,7 @@ exit code or a diagnostic. About 330 of some 550 compiler-module tests do,
 mostly in camp-service, camp-cli, camp-semantics, camp-wir, camp-metadata
 and camp-lowering. They move to the kinds above, incrementally.
 
-1. **The inventory.** `journals/test-migration.md` tags every
+1. **The inventory.** `test-migration.md` in `camp/hq` (see `camp/hq#700`) tags every
    compiler-module `@test` with one of:
    - **K**: keep as a unit test;
    - **G**: becomes a language golden row;

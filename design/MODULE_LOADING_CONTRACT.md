@@ -6,7 +6,7 @@ It starts from Waystone's loader (`projects/wstn-waystone/docs/runtime/loader.md
 plan wins and this document is corrected.
 
 It agrees with owner decisions 1 (every `.wir` is portable), 5 (references) and 7
-(visibility) of `journals/plans/B9-day-to-day-beta.md`. It restates them only where a
+(visibility) of `plans/B9-day-to-day-beta.md` in `camp/hq`. It restates them only where a
 rule below depends on them.
 
 ## 1. What exists today
@@ -154,6 +154,8 @@ references.
    an erased result as caller storage, capabilities last) is computed from the
    declaration's signature by `camp-lowering` on both sides. Both sides read the same
    declaration, so the shapes agree; the link check in 5.3 proves it.
+   Taking an imported function's address yields a thunk in the consumer. The thunk
+   forwards the call through the module import and returns the provider's result.
 5. **Virtual dispatch.** A class method is called through its stub, which the provider
    exports. A call through an interface goes through the interface's vtable, built by
    each side from the interface's slot order. A class declared in one module is never
@@ -427,8 +429,8 @@ module's formulas (section 7, rule 7).
 - `camp-cli/README.md`: loading at `run` and `test` (B9.6), native providers of an image (ticket 5189).
 - `wstn-runtime/README.md` and `wstn-waystone/docs/runtime/loader.md`: the link checks,
   global linking and the new limits (B9.6).
-- `wstn-waystone/journals/open-items.md`, row 2: the limits above name this document as
-  their owner.
+- `camp/hq#701` tracks Waystone's fixed result workspaces and the measurements
+  that would warrant revisiting the limits above.
 
 Each of those documents gets a short section that points here at B9.3 and states what the
 module owns; the stage that implements an item rewrites its section.
@@ -458,6 +460,7 @@ The consumer decides, when the session starts, on the host it runs on:
 3. Two images that select one alias with different libraries are an error naming both modules. A `PATH` line that nobody
    supplies is an error naming the alias and the module. A library the host cannot open is an error naming the library, the
    alias and the module. All three are reported before the session runs any initializer.
+   Image rows that select the same alias and resolve to the same library share one provider.
 4. `campc run FILE.wir` reads the program's own lines in the same way.
 5. A name with no directory or extension is a logical library. The host loader resolves it as `X.dll`, `libX.so`,
    or `libX.dylib` on its standard search path. The `c`, `m`, and `kernel32` mappings stay in place. A name with

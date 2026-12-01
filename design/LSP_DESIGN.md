@@ -4,7 +4,7 @@ Status: design note, written before the code. Each slice in section 8 is built a
 statement that depends on code not yet read is marked "check".
 
 Owner decision 8 fixes the parity list and says `camp-lsp` is a protocol adapter: it holds no parser, binder, resolver,
-index or lowering. B9.8 built the queries (`journals/EDITOR_QUERIES_DESIGN.md`, section 9 maps each parity feature to one).
+index or lowering. B9.8 built the queries. The feature table in D8 maps each parity feature to its query.
 This note covers what is left: the process, the protocol, the documents, the timing, the three features that are not
 compiler queries, the tests and the install.
 
@@ -52,9 +52,10 @@ a result for a version that is no longer current is dropped (D6).
 
 **D5. Projects.** A document belongs to the nearest `.campbuild` above it whose sources list the file; none: it is
 analyzed alone as a one-file project (an ad-hoc root, as `campc run FILE.camp` would). One `ProjectAnalysis` is kept per
-project and rebuilt, with `previous`, when a document of it changes (the B9.8 reuse: files, projects and referenced modules,
-not bodies). The open documents override the disk for every project that lists them. A referenced `.wir` is read from the
-path its build names, once. The analysis uses the configuration the build file names and the host target's facts for
+project. Reanalysis consumes `previous` even on failure. The caller serializes queries with the rebuild and then
+releases the consumed analysis. The new analysis reuses syntax trees for unchanged source and interface text and
+binds the project's bodies again. The open documents override the disk for every project that lists them. A referenced
+`.wir` is read once from the path its build names. The analysis uses the configuration the build file names and the host target's facts for
 `campc run` (never a target of its own).
 
 **D6. Timing, staleness and cancellation.**

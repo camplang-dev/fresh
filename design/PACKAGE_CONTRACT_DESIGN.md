@@ -3,7 +3,7 @@
 Written for B10P.1 (BETA-027). **Status: proposed, awaiting the owner's approval** (queue entry Q-09). Nothing in B10P.2
 or later is a stage commit until a steering file approves it. It fixes the model that B10P.2 to B10P.6 build and the
 vocabulary that B10N.9 must not collide with. Sources: compiler plan sections 16.1, 17.9 and 18.5; program gate P4.3;
-B6.9 (`camp-packages`); `journals/MODULE_LOADING_CONTRACT.md`; the accepted bootstrap proposal 019 (source-only package
+B6.9 (`camp-packages`); `design/MODULE_LOADING_CONTRACT.md`; the accepted bootstrap proposal 019 (source-only package
 publishing), which beta keeps where it fits and changes where portable `.wir` packages need more.
 
 ## 1. What a package is

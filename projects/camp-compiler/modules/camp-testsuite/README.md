@@ -52,7 +52,7 @@ of the now-removed `camp-test-support` module: `camp-service`'s and
 `camp-syntax`'s own former asset-based module-local golden fixtures and
 discovery runners were both fully migrated/retired before this suite took
 over their coverage, leaving `camp-test-support` with no remaining consumer
-(BETA-013 removed it; see `journals/standards/factorytest-golden-testing.md`
+(BETA-013 removed it; see `standards/factorytest-golden-testing.md`
 to reinstate the pattern if a future module needs it). No production module
 references this suite.
 

@@ -49,8 +49,7 @@ These instructions apply to all work under `beta/`.
   or orchestrator accepts it as `done`. Do not delete/archive tickets without
   instruction. Use `on-hold` and a next-action note for blocked work.
 - Canonical plans remain authoritative for architecture and numbered stages.
-  Tickets track actionable issues; avoid parallel issue-status records in
-  journals. Bootstrap defects continue under the existing
+  The issues in `camp/hq` track actionable work. Bootstrap defects continue under the existing
   `dev/tests/OutstandingBugs.md` protocol, including its standing authorization
   to record confirmed bugs. A separate beta blocker ticket requires approval.
 - `TESTING.md` is the testing policy: which kind of test to write, where it
@@ -73,30 +72,16 @@ These instructions apply to all work under `beta/`.
 - Keep remote work inside the agent-owned test location identified by the local
   runbook. Never alter a user working copy or its remotes.
 
-## Documentation and journal hygiene
+## Repository documentation
 
 - Every `docs/` directory is reserved for organized, user-facing documentation
   that is suitable for publication with its owning product.
-- `journals/` contains only durable maintainer knowledge: consequential
-  decisions, brief milestone summaries, unresolved work, active migration
-  provenance, and standards that do not belong in user documentation.
-- Place product-specific records in that product's `journals/` directory. Keep
-  compiler-only and genuinely cross-product records in the beta-root journal;
-  link when discovery benefits, but do not duplicate records across journals.
-- Do not retain raw logs, generated inventories, command transcripts,
-  per-test results, duplicated plan criteria, or a per-stage audit trail. Put
-  disposable work in ignored `tmp/`, machine-specific material in `local/`, and
-  CI results in the CI system.
-- Before adding a journal entry, confirm that it will help a future maintainer
-  and cannot be recovered more naturally from source, tests, Git history, or
-  the canonical plans. Give temporary records an explicit removal trigger.
-- Keep `journals/milestones.md` brief. Stage checkboxes and `Beta-Stage` commit
-  trailers are the completion record; a separate evidence file or closure
-  ledger is not required.
-- Track new actionable issues in tix under its approval policy. Retain existing
-  `journals/open-items.md` entries until resolved or explicitly migrated; remove
-  resolved entries instead of preserving an audit trail. Do not duplicate a
-  ticket's status there.
+- Keep standing contracts and provenance in `design/` and standing coding and
+  testing rules in `standards/`. Follow the approval process in `camp/hq`
+  before adding a document there.
+- Use Gitea issues, milestones, and packet boards in `camp/hq` for work lists,
+  stage outcomes, findings, and agent context. Keep disposable work in ignored
+  scratch directories as directed by `camp/hq`'s `AGENTS.md`.
 
 ## Work protocol
 
@@ -122,7 +107,7 @@ These instructions apply to all work under `beta/`.
   rather than interrupting active builds for routine status checks.
 - Keep remote agent-owned environments warm and incremental; use clean builds
   only when the active criterion requires them. Test output is transient unless
-  a still-relevant platform or resource result is summarized in the journal.
+  a still-relevant platform or resource result is summarized on its issue.
 - Use `rg`/`rg --files` first for searches and `apply_patch` for manual edits.
 - Preserve unrelated user changes and avoid destructive repository commands.
 - Run targeted tests while iterating, then every test required by the stage.
@@ -130,7 +115,7 @@ These instructions apply to all work under `beta/`.
   the runner needs the written exception `TESTING.md` section 2 (rule 6)
   describes. Do not add a platform-specific test script where a portable test
   path is available. The harness internals of discovery-driven golden fixtures
-  are in `journals/standards/factorytest-golden-testing.md`: each `@factorytest`
+  are in `standards/factorytest-golden-testing.md`: each `@factorytest`
   child is a maintained Camp test, and its `tests/assets/` files are fixture
   inputs, not test-module sources, and do not begin with
   `requires (TEST_MODULE);`.
@@ -152,7 +137,7 @@ These instructions apply to all work under `beta/`.
 
 ## Code and documentation
 
-- Read and follow `journals/standards/camp-coding-style.md` before writing Camp
+- Read and follow `standards/camp-coding-style.md` before writing Camp
   source. All new beta Camp code and tests must conform to it. Imported
   historical source is not subject to a wholesale style rewrite unless an
   active stage approves one.
@@ -187,7 +172,7 @@ These instructions apply to all work under `beta/`.
   allowlisting only that exact inclusion pattern so direct inclusion never
   becomes transitive. No module currently exercises this exception (both
   former consumers are retired, so the `camp-test-support` project itself was
-  removed); see `journals/standards/factorytest-golden-testing.md` for the
+  removed); see `standards/factorytest-golden-testing.md` for the
   full contract and retrieve the project from Git history to reinstate it if
   a module needs it again.
 - Never use alpha's legacy `call(..., within allocator)` argument form; apply

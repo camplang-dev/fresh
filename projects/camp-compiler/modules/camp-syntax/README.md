@@ -11,7 +11,7 @@ camp-testsuite entries in the same pre-BETA-013 commit), leaving the
 directory empty. Its former `camp-test-support` build inclusion and
 discovery-based runner sat unused until BETA-013's 20M confirmed no
 fixture or other consumer needed them and retired both. See
-`journals/standards/factorytest-golden-testing.md` for the shared
+`standards/factorytest-golden-testing.md` for the shared
 discovery/comparison contract those fixtures once used, and for how to
 reinstate a module-local `tokens`/`cst` lane if a future need arises.
 

@@ -17,7 +17,7 @@ This is the complete ID-assigned Semantic Golden Checklist, originating in `beta
 - Group/section/test identifiers are permanent, not recalculated from future document order. Append within a section; never recycle or renumber. Existing unsectioned groups use section 1. File pattern is `##-#-##-camelCaseName[.skip].camp`.
 - Initial placeholder creation is complete; do not recreate or reset existing fixtures. Unimplemented entries retain skipped, code-free placeholders with `// Purpose:` and no required expected output. Optional `//!expected` mode is only a hint; do not force a future project test into a single-source shape.
 - Active golden headers follow `handoffs/beta-handoff-onboarding.md` and
-  `journals/standards/factorytest-golden-testing.md`: stable verb-first
+  `standards/factorytest-golden-testing.md`: stable verb-first
   `// Purpose:`, optional brief `// Regressions:` and `// Incomplete:` bullet
   lists, and one-line Purpose only for skipped placeholders. Read code before
   setting Purpose; keep it synchronized with this inventory when scope changes.

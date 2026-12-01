@@ -80,7 +80,7 @@ Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,
 
 ## Module loading contract (B9.3)
 
-The contract is [`journals/MODULE_LOADING_CONTRACT.md`](../../../../journals/MODULE_LOADING_CONTRACT.md). This module will carry, from B9.4 and B9.5, the module name as the
+The contract is [`design/MODULE_LOADING_CONTRACT.md`](../../../../design/MODULE_LOADING_CONTRACT.md). This module will carry, from B9.4 and B9.5, the module name as the
 module identity (never a path), the interface with layout-only members for hidden fields,
 the interface fingerprint and the build fingerprint (sections 3, 6, 8 and 9). The
 declaration key stays a metadata index; the link name is its canonical text.

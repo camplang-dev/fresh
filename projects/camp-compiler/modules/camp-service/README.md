@@ -3,7 +3,7 @@
 `camp-service` no longer owns any module-local factorytest fixtures; its
 former `output`/`errors` goldens in `tests/assets/` were fully migrated into
 the independent `camp-testsuite` language suite and the module-local runner
-retired. See `journals/standards/factorytest-golden-testing.md` for the
+retired. See `standards/factorytest-golden-testing.md` for the
 shared contract and `camp-testsuite/README.md` for the suite that now owns
 this coverage.
 

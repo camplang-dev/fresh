@@ -4,7 +4,7 @@ The Camp language server as a library: the whole protocol over an abstract byte 
 the small module `../camp-lsp-main/`, which only moves bytes between the process's standard streams and the server.
 `camp-scenarios` links this library and replays transcripts in process (`LSP FILE`, group `editor/02-protocol`).
 
-The design, the decisions and the order of work are in `beta/journals/LSP_DESIGN.md`. In short: the server is a thin
+The design, the decisions and the order of work are in `design/LSP_DESIGN.md`. In short: the server is a thin
 protocol adapter over the queries of `camp-service` (`ProjectAnalysis`); it parses, binds, resolves, indexes and
 lowers nothing.
 
