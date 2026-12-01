@@ -1,0 +1,221 @@
+namespace Wstn;
+
+inline uint AOT_DELIVERY_IMAGE_LIMIT = 64;
+
+/// Selects the input closure, target set and artifact for portable C delivery.
+public struct WirAotDeliveryRequest
+{
+	/// The entry image followed by its providers, which carry their module names.
+	const WirAotPortableInput[] images;
+	TargetCatalog* catalog;
+	ToolchainTargetSet* targets;
+	WirAotPortableCOptions options;
+	/// The base name for the root build's artifact.
+	TargetAotText name;
+}
+
+struct AotDeliveryDirectory
+{
+	fixed char[12] path;
+}
+
+struct AotDeliverySource
+{
+	uint start;
+	uint length;
+}
+
+struct AotDeliveryTree
+{
+	const WirAotTreeWriter* destination;
+	TargetAotText directory;
+	char[] sourceText;
+	AotDeliverySource[] sources;
+	uint sourceCount;
+	uint sourceTextUsed;
+}
+
+/// Streams the original C files and portable build files through [writer].
+/// @remarks Each provider has its own tree and static archive. The root builds an executable or shared library
+/// with those archives, or builds a static library for a single image. A failed result requires the caller to
+/// discard any staged files. No compiler, linker, or file system is used by this function.
+public WirAotStreamResult streamWirAotDelivery(const WirAotDeliveryRequest* request, const WirAotTreeWriter* writer,
+	within Allocator* allocator)
+{
+	if (request == null || request.catalog == null || request.targets == null || writer == null || writer.write == default
+		|| request.images.length == 0 || request.images.length > AOT_DELIVERY_IMAGE_LIMIT)
+		return { INVALID_REQUEST };
+	WirAotPortableCOptions options = request.options;
+	if (options.artifactKind == TargetAotArtifactKind.NONE)
+		options.artifactKind = EXECUTABLE;
+	uint imageCount = (uint)request.images.length;
+	if (options.artifactKind != EXECUTABLE && options.artifactKind != SHARED_LIBRARY
+		&& (options.artifactKind != STATIC_LIBRARY || imageCount != 1))
+		return { UNSUPPORTED };
+	uint targetCount = request.targets.selectedCount();
+	if (targetCount == 0 || request.targets.outcome() != ToolchainTargetSetStatus.OK)
+		return { INVALID_REQUEST };
+	TargetAotText[] targets = stackalloc TargetAotText[targetCount];
+	uint selected = 0;
+	for (uint index = 0; index < request.targets.targetsCount(); index++)
+	{
+		ToolchainTargetRow row;
+		TargetAotText name;
+		if (request.targets.targetAt(index, out row, out name) && row.selected)
+			targets[selected++] = name;
+	}
+
+	WirAotStreamResult result = default;
+	uint[] order = stackalloc uint[imageCount];
+	uint failing;
+	result.status = orderWirAotPortableInputs(request.images, order, &result.diagnostics, out failing);
+	if (result.status != OK)
+		return result;
+	AotDeliveryDirectory[] directories = stackalloc AotDeliveryDirectory[imageCount];
+	ToolchainDeliveryDependency[] dependencies = stackalloc ToolchainDeliveryDependency[imageCount - 1];
+	uint dependencyCount = 0;
+	// The emitter's order is providers-first; a static linker searches in the opposite order.
+	for (uint position = imageCount; position != 0; position--)
+	{
+		uint image = order[position - 1];
+		if (image == 0)
+			continue;
+		writeAotDeliveryDirectory(image, &directories[image]);
+		dependencies[dependencyCount++] = { aotDeliveryDirectory(&directories[image]), { "module", 6 } };
+	}
+	char[] sourceText = new char[TOOLCHAIN_TREE_TEXT_CAPACITY] finally delete;
+	if (sourceText.elements == null)
+		return { RESOURCE_LIMIT };
+	AotDeliverySource[] sources = stackalloc AotDeliverySource[TOOLCHAIN_DELIVERY_SOURCE_LIMIT];
+	WirAotPortableInput[] inputs = stackalloc WirAotPortableInput[imageCount];
+	AotDeliveryTree tree = { .destination = writer, .sourceText = sourceText, .sources = sources };
+	for (uint image = 1; image < imageCount; image++)
+	{
+		inputs[0] = request.images[image];
+		uint count = 1;
+		for (uint other = 1; other < imageCount; other++)
+			if (other != image)
+				inputs[count++] = request.images[other];
+		tree.directory = aotDeliveryDirectory(&directories[image]);
+		WirAotPortableCOptions library = options;
+		library.artifactKind = STATIC_LIBRARY;
+		result = streamAotDeliveryTree(request, inputs[..count], library, { "module", 6 }, targets, default, &tree);
+		if (result.status != OK)
+			return result;
+	}
+	tree.directory = default;
+	return streamAotDeliveryTree(request, request.images, options, request.name, targets, dependencies[..dependencyCount], &tree);
+}
+
+// Use input ordinals instead of module names in paths so spelling restrictions do not depend on source metadata.
+void writeAotDeliveryDirectory(uint image, AotDeliveryDirectory* directory)
+{
+	const char[] prefix = "providers/";
+	for (uint index = 0; index < prefix.length; index++)
+		directory.path[index] = prefix[index];
+	directory.path[10] = (char)('0' + image / 10);
+	directory.path[11] = (char)('0' + image % 10);
+}
+
+TargetAotText aotDeliveryDirectory(AotDeliveryDirectory* directory) => { &directory.path[0], 12 };
+
+WirAotStreamResult streamAotDeliveryTree(const WirAotDeliveryRequest* request, const WirAotPortableInput[] inputs,
+	WirAotPortableCOptions options, TargetAotText name, const TargetAotText[] targets,
+	const ToolchainDeliveryDependency[] dependencies, AotDeliveryTree* tree, within Allocator* allocator)
+{
+	tree.sourceCount = 0;
+	tree.sourceTextUsed = 0;
+	WirAotTreeWriter capture = { tree, (WirAotTreeWrite)(fn*)writeAotDeliverySource, (TargetAotPoll)(fn*)pollAotDelivery };
+	WirAotStreamResult streamed = streamWirToPortableCTree(inputs, request.catalog, request.targets, options, &capture);
+	if (streamed.status != OK)
+		return streamed;
+	TargetAotText[] sources = stackalloc TargetAotText[tree.sourceCount];
+	for (uint index = 0; index < tree.sourceCount; index++)
+	{
+		AotDeliverySource source = tree.sources[index];
+		sources[index] = { &tree.sourceText[source.start], source.length };
+	}
+	ToolchainDeliveryRequest delivery = {
+		.artifactKind = options.artifactKind,
+		.name = name,
+		.sources = sources.elements,
+		.sourceCount = tree.sourceCount,
+		.targets = targets.elements,
+		.targetCount = (uint)targets.length,
+		.dependencies = dependencies.elements,
+		.dependencyCount = (uint)dependencies.length,
+		.detectTarget = true,
+	};
+	ToolchainDeliveryResult generated = generateToolchainDelivery(&delivery);
+	ToolchainDelivery* files = generated.delivery finally delete;
+	if (generated.status == ToolchainDeliveryStatus.TOO_LARGE || generated.status == ToolchainDeliveryStatus.RESOURCE_LIMIT)
+		return { RESOURCE_LIMIT };
+	if (generated.status != ToolchainDeliveryStatus.OK)
+		return { INVALID_REQUEST };
+	for (uint index = 0; index < files.filesCount(); index++)
+	{
+		TargetAotText path;
+		TargetAotText content;
+		if (!files.fileAt(index, out path, out content))
+			return { EXTENSION_FAILED };
+		uint offset = 0;
+		while (offset < content.length)
+		{
+			uint length = content.length - offset;
+			if (length > 4096)
+				length = 4096;
+			TargetAotStatus status = pollAotDelivery(tree);
+			if (status == OK)
+				status = writeAotDeliveredFile(tree, path, (const byte*)&content.bytes[offset], length);
+			if (status != OK)
+				return { status };
+			offset += length;
+		}
+	}
+	return streamed;
+}
+
+_cdecl TargetAotStatus pollAotDelivery(void* context)
+{
+	const WirAotTreeWriter* writer = ((AotDeliveryTree*)context).destination;
+	return writer.poll == default ? OK : writer.poll(writer.context);
+}
+
+_cdecl TargetAotStatus writeAotDeliverySource(void* context, TargetAotText path, const byte* bytes, uint length)
+{
+	AotDeliveryTree* tree = (AotDeliveryTree*)context;
+	bool source = path.length > 2 && path.bytes[path.length - 2] == '.' && path.bytes[path.length - 1] == 'c';
+	if (source && tree.sourceCount != 0)
+	{
+		AotDeliverySource previous = tree.sources[tree.sourceCount - 1];
+		source = !sameAotText({ &tree.sourceText[previous.start], previous.length }, path);
+	}
+	if (source)
+	{
+		uint start = tree.sourceTextUsed;
+		if (tree.sourceCount == tree.sources.length || path.length > tree.sourceText.length - start)
+			return RESOURCE_LIMIT;
+		for (uint index = 0; index < path.length; index++)
+			tree.sourceText[start + index] = path.bytes[index];
+		tree.sources[tree.sourceCount++] = { start, path.length };
+		tree.sourceTextUsed += path.length;
+	}
+	return writeAotDeliveredFile(tree, path, bytes, length);
+}
+
+TargetAotStatus writeAotDeliveredFile(AotDeliveryTree* tree, TargetAotText path, const byte* bytes, uint length)
+{
+	const WirAotTreeWriter* writer = tree.destination;
+	if (tree.directory.length == 0)
+		return writer.write(writer.context, path, bytes, length);
+	fixed char[TOOLCHAIN_TREE_PATH_CAPACITY] name;
+	uint prefix = tree.directory.length;
+	if (path.length > name.length - prefix - 1)
+		return RESOURCE_LIMIT;
+	for (uint index = 0; index < prefix; index++)
+		name[index] = tree.directory.bytes[index];
+	name[prefix++] = '/';
+	for (uint index = 0; index < path.length; index++)
+		name[prefix + index] = path.bytes[index];
+	return writer.write(writer.context, { &name[0], prefix + path.length }, bytes, length);
+}
