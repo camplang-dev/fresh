@@ -489,11 +489,11 @@ In memory, the target binder defines the object representation. At call boundari
 
 ## 10.1 Virtual registers
 
-Each function declares between 0 and 256 registers. Register numbers fit in one byte and every register has one static `TypeId` for the entire function version.
+Each function declares between 0 and 255 registers. The function record stores the count in one byte. Register numbers are zero-based, and every register has one static `TypeId` for the entire function version.
 
 Registers hold scalar values, pointers, function pointers, `b1`, stack marks, or implementation-defined opaque scalar handles. Aggregate values reside in memory and are manipulated through addresses.
 
-The 256-register limit is an intentional interpreter-oriented compromise. A producer may use typed local spill objects when a function requires more simultaneously live values. An AOT compiler should recognize compiler spill objects and promote them back to SSA where possible.
+The 255-register limit is an intentional interpreter-oriented compromise. A producer may use typed local spill objects when a function requires more simultaneously live values. An AOT compiler should recognize compiler spill objects and promote them back to SSA where possible.
 
 ## 10.2 Register value representation
 
@@ -3803,7 +3803,7 @@ The producer performs a lightweight virtual-register allocation sufficient for t
 - contiguous argument ranges at calls; and
 - stable debug locations in debug builds.
 
-When pressure exceeds 256 registers, spill to typed local objects using `LOAD.LOCAL`/`STORE.LOCAL`. Mark compiler spills so AOT can re-promote them.
+When pressure exceeds 255 registers, spill to typed local objects using `LOAD.LOCAL`/`STORE.LOCAL`. Mark compiler spills so AOT can re-promote them.
 
 ## 45.4 Control flow
 

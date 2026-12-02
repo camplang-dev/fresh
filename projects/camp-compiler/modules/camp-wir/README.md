@@ -76,9 +76,10 @@ lowering instructions, calls and storage operations.
 ## Registers, capacity and failures
 
 A function body may use at most 255 WIR registers at once. The emitter reuses a
-value's register after its last use, shares call scratch spans between calls
-whose argument types match, and, when a body still needs more, spills values to
-typed local objects and reloads them through scratch registers. A call
+value's register after its last use and shares scratch registers between calls,
+addresses, and field operations with matching types. When a body still needs
+more, the emitter spills values to typed local objects and reloads them through
+scratch registers. A call
 carries at most 16 arguments. Hard format limits are 65535 functions per module
 (a direct call names its callee through a callsite descriptor and `ADDR_FUNC`
 carries a 16-bit function number) and a 31-bit stride or allocation size.
