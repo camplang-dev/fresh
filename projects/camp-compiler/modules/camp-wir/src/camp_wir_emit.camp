@@ -62,6 +62,7 @@ struct CampWirFunctionTable
 	CampWirFunctionId[] ids;
 	uint[] symbolHeads;
 	uint[] bodyNext;
+	LoweringScalarType[] parameters;
 }
 
 struct CampWirBodyEmission
@@ -192,6 +193,7 @@ internal CampWirLoweringResult emitCampWirWithLimits(
 			maxCauseSymbol = (uint)fragment.getBody(indexedBody).getCauseSymbol();
 	uint[] symbolHeads = new uint[maxCauseSymbol + 1] finally delete;
 	uint[] bodyNext = new uint[fragment.getBodyCount()] finally delete;
+	LoweringScalarType[] parameterShapes = new LoweringScalarType[fragment.getBodyCount() * CAMP_WIR_MAX_CALL_ARGUMENTS] finally delete;
 	Wstn::WirFunctionId[] nativeFunctions = new Wstn::WirFunctionId[fragment.getInstructionCount()] finally delete;
 	uint[] moduleCallScratch = new uint[fragment.getInstructionCount()] finally delete;
 	CampWirBodyEmission[] bodies = new CampWirBodyEmission[fragment.getBodyCount()] finally delete;
@@ -210,7 +212,7 @@ internal CampWirLoweringResult emitCampWirWithLimits(
 		|| poolUsed.elements == null
 		|| (fragment.getLocalCount() != 0 && localSlots.elements == null)
 		|| blockCodeOffsets.elements == null || bodyFunctionIds.elements == null || nativeFunctions.elements == null || moduleCallScratch.elements == null
-		|| symbolHeads.elements == null || bodyNext.elements == null
+		|| symbolHeads.elements == null || bodyNext.elements == null || parameterShapes.elements == null
 		|| bodies.elements == null || bodyReturnsVoid.elements == null
 		|| (fragment.getInstructionCount() != 0 && callScratchStarts.elements == null)
 		|| (fragment.getInstructionCount() != 0 && aggregateScratchStarts.elements == null)
@@ -227,14 +229,20 @@ internal CampWirLoweringResult emitCampWirWithLimits(
 		bodyNext[chainIndex - 1] = symbolHeads[chainSymbol];
 		symbolHeads[chainSymbol] = chainIndex;
 	}
-	CampWirFunctionTable bodyFunctions = { bodyFunctionIds, symbolHeads, bodyNext };
+	for (uint index = 0; index < fragment.getLocalCount(); index++)
+	{
+		LoweringLocalDescriptor local = fragment.getLocal(index);
+		if (local.getCategory() == LoweringValueCategory.PARAMETER && local.getOrdinal() < CAMP_WIR_MAX_CALL_ARGUMENTS)
+			parameterShapes[((uint)local.getBody() - 1) * CAMP_WIR_MAX_CALL_ARGUMENTS + local.getOrdinal()] = local.getScalar();
+	}
+	CampWirFunctionTable bodyFunctions = { bodyFunctionIds, symbolHeads, bodyNext, parameterShapes };
 
 	for (uint bodyIndex = 0; bodyIndex < fragment.getBodyCount(); bodyIndex++)
 	{
 		bodies[bodyIndex].body = fragment.getBody(bodyIndex);
 		CampWirDiagnostic preparation = campWirPrepareBody(fragment, &bodies[bodyIndex],
 			valueRegisters, valueAssigned, valueFacts, poolEntries, &poolCursor, localSlots,
-			callScratchStarts, aggregateScratchStarts, limits);
+			callScratchStarts, aggregateScratchStarts, bodyFunctions, limits);
 		if (!preparation.succeeded())
 			return makeCampWirLoweringResult(OperationStatus.FAILED,
 				(escaped CampWirModule*)null, preparation);
@@ -345,8 +353,8 @@ internal CampWirLoweringResult emitCampWirWithLimits(
 		fixed Wstn::WirTypeId[CAMP_WIR_MAX_CALL_ARGUMENTS] parameterTypes = default;
 		for (uint parameter = 0; parameter < body.parameterCount; parameter++)
 		{
-			parameterTypes[parameter] = campWirBodyParameterType(fragment, body.body,
-				parameter, primitiveTypes);
+			parameterTypes[parameter] = campWirResolveScalarType(
+				parameterShapes[prototypeBodyIndex * CAMP_WIR_MAX_CALL_ARGUMENTS + parameter], primitiveTypes);
 			if (parameterTypes[parameter] == (Wstn::WirTypeId)0)
 				return campWirFailure(UNSUPPORTED_LOWERING, 0, body.body.getCauseSymbol(),
 					campWirRootLocation(fragment, body.body));
@@ -526,7 +534,7 @@ internal CampWirLoweringResult emitCampWirWithLimits(
 		emitter.beginFunction(function, body.registerCount, body.parameterCount);
 		CampWirDiagnostic registerTypes = campWirSetBodyRegisterTypes(fragment, body,
 			valueRegisters, valueAssigned, valueFacts, poolEntries, callScratchStarts,
-			aggregateScratchStarts, primitiveTypes, emitter);
+			aggregateScratchStarts, primitiveTypes, bodyFunctions, emitter);
 		if (!registerTypes.succeeded())
 			return makeCampWirLoweringResult(OperationStatus.FAILED,
 				(escaped CampWirModule*)null, registerTypes);
@@ -1020,6 +1028,47 @@ bool campWirUsesCallScratch(LoweringInstructionDescriptor instruction)
 	return !(opcode == LoweringOpcode.DESTROY && instruction.getOperandCount() == 1);
 }
 
+struct CampWirCallParameterShape
+{
+	LoweringBodyId body;
+	uint functionPointer;
+}
+
+CampWirCallParameterShape campWirDescribeCallParameters(LoweringFragment* fragment,
+	LoweringInstructionDescriptor instruction, CampWirFunctionTable functions)
+{
+	LoweringOperandDescriptor callee = campWirOperand(fragment, instruction, 0);
+	LoweringOpcode opcode = instruction.getOpcode();
+	if (opcode == LoweringOpcode.CALL_DIRECT || opcode == LoweringOpcode.CONSTRUCT || opcode == LoweringOpcode.DESTROY)
+		return { campWirFindFunctionBody(fragment, callee.getValue(), functions, campWirCallBodyKind(callee.getKind())), 0 };
+	if (opcode == LoweringOpcode.CALL_INDIRECT && callee.getKind() == LoweringOperandKind.VALUE
+		&& callee.getValue() != 0 && callee.getValue() <= fragment.getValueCount())
+	{
+		uint pointee = fragment.getValue(callee.getValue() - 1).getScalar().getPointeeKey();
+		if (pointee != 0)
+			return { (LoweringBodyId)0, fragment.getPointee(pointee).getFunctionKey() };
+	}
+	return default;
+}
+
+LoweringScalarType campWirCallParameterScalar(LoweringFragment* fragment, CampWirFunctionTable functions,
+	CampWirCallParameterShape shape, uint ordinal, LoweringScalarType fallback)
+{
+	if ((uint)shape.body != 0 && ordinal < CAMP_WIR_MAX_CALL_ARGUMENTS)
+	{
+		LoweringScalarType type = functions.parameters[((uint)shape.body - 1) * CAMP_WIR_MAX_CALL_ARGUMENTS + ordinal];
+		if (type.getKind() != LoweringScalarKind.NONE)
+			return type;
+	}
+	if (shape.functionPointer != 0)
+	{
+		LoweringFunctionPointerSignature signature = fragment.getFunctionPointer(shape.functionPointer);
+		if (ordinal < signature.getParameterCount())
+			return signature.getParameterType(ordinal);
+	}
+	return fallback;
+}
+
 // The native bridge represents otherwise untyped C pointer arguments as byte pointers.
 // A declared pointee, including a function signature, is already the native type.
 bool campWirUsesNativeBytePointer(LoweringInstructionDescriptor instruction, uint ordinal, LoweringScalarType scalar) =>
@@ -1101,6 +1150,7 @@ CampWirDiagnostic campWirAllocateCallScratch(
 	uint firstRegister,
 	byte[] callScratchStarts,
 	byte[] aggregateScratchStarts,
+	CampWirFunctionTable bodyFunctions,
 	CampWirEmissionLimits limits,
 	out uint endRegister,
 	within allocator)
@@ -1156,6 +1206,7 @@ CampWirDiagnostic campWirAllocateCallScratch(
 				return campWirInstructionDiagnostic(fragment, scratchInstruction,
 					CALL_ARGUMENT_LIMIT);
 			uint argumentCount = scratchInstruction.getOperandCount() - 1;
+			CampWirCallParameterShape shape = campWirDescribeCallParameters(fragment, scratchInstruction, bodyFunctions);
 			bool shareable = true;
 			for (uint argument = 0; argument < argumentCount; argument++)
 			{
@@ -1165,7 +1216,8 @@ CampWirDiagnostic campWirAllocateCallScratch(
 				if (operand.getKind() == LoweringOperandKind.VALUE && operand.getValue() != 0
 					&& operand.getValue() <= fragment.getValueCount())
 				{
-					LoweringScalarType scalar = fragment.getValue(operand.getValue() - 1).getScalar();
+					LoweringScalarType scalar = campWirCallParameterScalar(fragment, bodyFunctions, shape, argument,
+						fragment.getValue(operand.getValue() - 1).getScalar());
 					key = campWirUsesNativeBytePointer(scratchInstruction, argument, scalar)
 						? uint.MAX - 1 : campWirScalarKey(scalar);
 				}
@@ -1418,6 +1470,7 @@ CampWirDiagnostic campWirPrepareBody(
 	ushort[] localSlots,
 	byte[] callScratchStarts,
 	byte[] aggregateScratchStarts,
+	CampWirFunctionTable bodyFunctions,
 	CampWirEmissionLimits limits,
 	within allocator)
 {
@@ -1513,7 +1566,7 @@ CampWirDiagnostic campWirPrepareBody(
 	bool fits = false;
 	if (!needsSpill)
 		fits = campWirAllocateCallScratch(fragment, body, valueRegisterCount, callScratchStarts,
-			aggregateScratchStarts, limits, out nextCallScratch).succeeded();
+			aggregateScratchStarts, bodyFunctions, limits, out nextCallScratch).succeeded();
 	if (!fits)
 	{
 		// Values and scratch together exceed the register namespace. Keep the scratch where
@@ -1522,7 +1575,7 @@ CampWirDiagnostic campWirPrepareBody(
 		// that budget, so the budget shrinks until the spill set stops growing.
 		uint scratchSize = 0;
 		CampWirDiagnostic measured = campWirAllocateCallScratch(fragment, body, 0,
-			callScratchStarts, aggregateScratchStarts, limits, out scratchSize);
+			callScratchStarts, aggregateScratchStarts, bodyFunctions, limits, out scratchSize);
 		if (!measured.succeeded())
 			return measured;
 		uint reserve = 0;
@@ -1556,7 +1609,7 @@ CampWirDiagnostic campWirPrepareBody(
 		if (!registerDiagnostic.succeeded())
 			return registerDiagnostic;
 		registerDiagnostic = campWirAllocateCallScratch(fragment, body,
-			valueRegisterCount + committedSize, callScratchStarts, aggregateScratchStarts, limits,
+			valueRegisterCount + committedSize, callScratchStarts, aggregateScratchStarts, bodyFunctions, limits,
 			out nextCallScratch);
 		if (!registerDiagnostic.succeeded())
 			return registerDiagnostic;
@@ -2694,11 +2747,8 @@ CampWirDiagnostic campWirEmitDirectCall(
 		&& symbolOperand.getKind() != LoweringOperandKind.IMPLEMENTATION
 		&& symbolOperand.getKind() != LoweringOperandKind.INITIALIZER)
 		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
-	CampWirFunctionId callee = campWirFindFunction(fragment, symbolOperand.getValue(),
-		bodyFunctions, symbolOperand.getKind() == LoweringOperandKind.IMPLEMENTATION
-			? LoweringBodyKind.VIRTUAL_IMPLEMENTATION
-			: symbolOperand.getKind() == LoweringOperandKind.INITIALIZER
-			? LoweringBodyKind.VTABLE_INIT : LoweringBodyKind.SOURCE);
+	CampWirFunctionId callee = campWirFindFunction(fragment, symbolOperand.getValue(), bodyFunctions,
+		campWirCallBodyKind(symbolOperand.getKind()));
 	if (callee == (CampWirFunctionId)0)
 		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
 	if ((uint)callee > limits.maxFunctions)
@@ -2720,9 +2770,8 @@ CampWirDiagnostic campWirEmitDirectCall(
 			argument + 1), valueRegisters, valueAssigned, out source))
 			return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
 		uint pc = emitter.codeOffset() - body.codeStart;
-		Wstn::WirInstruction move = Wstn::makeWirABC(MOV,
-			(byte)(callScratchStarts[(uint)instruction.getId() - 1] + argument), source, 0);
-		emitter.emit(move);
+		byte destination = (byte)(callScratchStarts[(uint)instruction.getId() - 1] + argument);
+		emitter.emit(campWirCallArgumentMove(emitter, destination, source));
 		campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
 	}
 	uint result = (uint)instruction.getResult();
@@ -3247,10 +3296,9 @@ CampWirDiagnostic campWirEmitIndirectCall(
 		if (!campWirValueRegister(fragment, campWirOperand(fragment, instruction,
 			argument + 1), valueRegisters, valueAssigned, out source))
 				return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
-			uint pc = emitter.codeOffset() - body.codeStart;
-			Wstn::WirInstruction move = Wstn::makeWirABC(MOV,
-				(byte)(callScratchStarts[(uint)instruction.getId() - 1] + argument), source, 0);
-			emitter.emit(move);
+		uint pc = emitter.codeOffset() - body.codeStart;
+		byte destination = (byte)(callScratchStarts[(uint)instruction.getId() - 1] + argument);
+		emitter.emit(campWirCallArgumentMove(emitter, destination, source));
 		campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
 	}
 	Wstn::WirTypeId returnType = primitiveTypes.voidType;
@@ -3933,14 +3981,22 @@ bool campWirValueRegister(
 	return true;
 }
 
-CampWirFunctionId campWirFindFunction(
-	LoweringFragment* fragment,
-	uint symbol,
-	CampWirFunctionTable functions,
+LoweringBodyKind campWirCallBodyKind(LoweringOperandKind operand) => operand == LoweringOperandKind.IMPLEMENTATION
+	? LoweringBodyKind.VIRTUAL_IMPLEMENTATION
+	: operand == LoweringOperandKind.INITIALIZER ? LoweringBodyKind.VTABLE_INIT : LoweringBodyKind.SOURCE;
+
+CampWirFunctionId campWirFindFunction(LoweringFragment* fragment, uint symbol, CampWirFunctionTable functions,
 	LoweringBodyKind kind = LoweringBodyKind.SOURCE)
 {
+	uint body = (uint)campWirFindFunctionBody(fragment, symbol, functions, kind);
+	return body == 0 ? (CampWirFunctionId)0 : functions.ids[body - 1];
+}
+
+LoweringBodyId campWirFindFunctionBody(LoweringFragment* fragment, uint symbol, CampWirFunctionTable functions,
+	LoweringBodyKind kind)
+{
 	if (symbol >= functions.symbolHeads.length)
-		return (CampWirFunctionId)0;
+		return (LoweringBodyId)0;
 	for (uint chained = functions.symbolHeads[symbol]; chained != 0; chained = functions.bodyNext[chained - 1])
 	{
 		uint bodyIndex = chained - 1;
@@ -3948,9 +4004,9 @@ CampWirFunctionId campWirFindFunction(
 		// A lambda's body is a function like a declaration's: its address and its calls name it
 		// the way they name a source body.
 		if (found == kind || (kind == LoweringBodyKind.SOURCE && found == LoweringBodyKind.LAMBDA))
-			return functions.ids[bodyIndex];
+			return (LoweringBodyId)chained;
 	}
-	return (CampWirFunctionId)0;
+	return (LoweringBodyId)0;
 }
 
 void campWirAppendMap(
@@ -4672,6 +4728,15 @@ CampWirDiagnostic campWirEmitAllocate(
 	return default;
 }
 
+Wstn::WirInstruction campWirCallArgumentMove(Wstn::WirEmitter* emitter, byte destination, byte source)
+{
+	Wstn::WirTypeId expected = emitter.getRegisterType(destination);
+	Wstn::WirTypeId actual = emitter.getRegisterType(source);
+	if (expected != actual && (!emitter.getPointerTarget(expected).isNone() || !emitter.getPointerTarget(actual).isNone()))
+		return campWirPointerConversion(emitter, destination, source);
+	return Wstn::makeWirABC(MOV, destination, source, 0);
+}
+
 // Builds a conversion between the pointer and integer representations used by an access.
 Wstn::WirInstruction campWirPointerConversion(Wstn::WirEmitter* emitter, byte destination, byte source)
 {
@@ -5286,23 +5351,6 @@ Wstn::WirTypeId campWirResolveScalarType(LoweringScalarType scalar,
 	return (Wstn::WirTypeId)0;
 }
 
-Wstn::WirTypeId campWirBodyParameterType(
-	LoweringFragment* fragment,
-	LoweringBodyDescriptor body,
-	uint ordinal,
-	CampWirPrimitiveTypes primitiveTypes)
-{
-	for (uint localIndex = 0; localIndex < fragment.getLocalCount(); localIndex++)
-	{
-		LoweringLocalDescriptor local = fragment.getLocal(localIndex);
-		if (local.getBody() == body.getId()
-			&& local.getCategory() == LoweringValueCategory.PARAMETER
-			&& local.getOrdinal() == ordinal)
-			return campWirResolveScalarType(local.getScalar(), primitiveTypes);
-	}
-	return (Wstn::WirTypeId)0;
-}
-
 CampWirDiagnostic campWirSetBodyRegisterTypes(
 	LoweringFragment* fragment,
 	CampWirBodyEmission body,
@@ -5313,6 +5361,7 @@ CampWirDiagnostic campWirSetBodyRegisterTypes(
 	byte[] callScratchStarts,
 	byte[] aggregateScratchStarts,
 	CampWirPrimitiveTypes primitiveTypes,
+	CampWirFunctionTable bodyFunctions,
 	Wstn::WirEmitter* emitter)
 {
 	// Waystone requires every retained register record to name a valid type.
@@ -5359,6 +5408,7 @@ CampWirDiagnostic campWirSetBodyRegisterTypes(
 			}
 			if (!campWirUsesCallScratch(instruction))
 				continue;
+			CampWirCallParameterShape shape = campWirDescribeCallParameters(fragment, instruction, bodyFunctions);
 			byte scratch = callScratchStarts[(uint)instruction.getId() - 1];
 			for (uint argument = 1; argument < instruction.getOperandCount(); argument++)
 			{
@@ -5366,7 +5416,8 @@ CampWirDiagnostic campWirSetBodyRegisterTypes(
 				if (operand.getKind() != LoweringOperandKind.VALUE || operand.getValue() == 0
 					|| operand.getValue() > fragment.getValueCount())
 					return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
-				LoweringScalarType scalar = fragment.getValue(operand.getValue() - 1).getScalar();
+				LoweringScalarType scalar = campWirCallParameterScalar(fragment, bodyFunctions, shape, argument - 1,
+					fragment.getValue(operand.getValue() - 1).getScalar());
 				Wstn::WirTypeId type = campWirUsesNativeBytePointer(instruction, argument - 1, scalar)
 					? primitiveTypes.nativeDataPointer : campWirResolveScalarType(scalar, primitiveTypes);
 				if (type == (Wstn::WirTypeId)0 || (uint)scratch + argument - 1 >= body.registerCount)
