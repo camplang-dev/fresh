@@ -898,6 +898,8 @@ Late constants are represented as a typed, side-effect-free directed acyclic gra
 
 `FUNCTION_ADDRESS` is the function counterpart of `ADDRESS` (const-expr kind 10; `ADDRESS` is kind 9). It names a function in the functions section, defined or imported, and is valid only in a global initializer, in the same chain as `ADDRESS`: its record stores the function ID in the data field, the byte offset of the stored pointer in the type slot, and the next expression of the chain in `left`. A verifier rejects a target that is not in the functions section. At instantiation the runtime stores the function's code address, pointer-sized, at that offset; the interpreter's code address is the function ID. The new kind is an additive extension of the constant-expression record: images that never use it are unchanged.
 
+`ADDRESS`, `FUNCTION_ADDRESS`, `INIT_GLOBAL_ADDRESS` and `INIT_FUNCTION_ADDRESS` retain their existing verification. [hq#718](http://192.168.0.7:33000/camp/hq/issues/718) will provide typed static address initializers.
+
 `SPECWIDTH` (const-expr kind 38) is a late constant with no operand but a name: its data field holds the string ID of a type specifier such as `_far`, and its value is the number of bytes the bound target gives data under that specifier. A target that lists no width for the name gives it the natural width. It exists so that a constraint can state the width range a producer assumed for a specifier, the way `SIZEOF` of `nint` states the natural-width range; a verifier rejects a name that is not a string of the image. The kind is an additive extension of the constant-expression record: images that never use it are unchanged.
 
 `PREDICATE` (const-expr kind 39) is a late constant with no operand but a predicate: its data field holds a nonzero ID of the image's predicate pool (section `PREDICATES`), and its value is 1 when the predicate holds under the fact assignment of the bound target, else 0, typed `b1`. A fact the target does not declare is the bind error `PREDICATE_UNKNOWN_FACT`, never false (the rule that conditions follow). It combines with `SELECT`, whose condition is any node, so a producer writes `configured(F) ? a : b` as `SELECT(PREDICATE(p), a, b)` and the target, not the producer, chooses the arm; every node of the table is evaluated, so both arms must evaluate. The predicate pool is read for this kind even when no entity of the image is conditioned. A verifier rejects a zero or out-of-range predicate ID and an image with no pool. The kind is an additive extension of the constant-expression record: images that never use it are unchanged. A conditioned image has no semantic `.wirs` text, so the lossless form carries the kind.
@@ -2409,7 +2411,7 @@ If the current implementation is native or AOT-compiled, a typed thunk or mixed-
 CALL.I rA, rB, #callsite8
 ```
 
-Calls the function-pointer value in `rB` using the function type and argument metadata in the callsite descriptor. The target validates the code address space, pointer flavour, calling class, and signature.
+Calls the function-pointer value in `rB` using its static function type and the argument register list in the callsite descriptor. The verifier checks the result and fixed arguments against the static signature. The target validates the code address space, pointer flavour and calling class.
 
 `CALL.I.W` uses a wide descriptor when the compact callsite table is insufficient.
 
