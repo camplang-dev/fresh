@@ -1,0 +1,155 @@
+namespace Camp;
+
+internal LoweringBodyDescriptor scalarFindVirtualBody(ScalarLoweringState* state, SymbolId symbol, LoweringBodyKind kind)
+{
+	for (uint index = 0; index < state.builder.getBodyCount(); index++)
+	{
+		LoweringBodyDescriptor body = state.builder.getBody(index);
+		if (body.getCauseSymbol() == symbol && body.getKind() == kind)
+			return body;
+	}
+	return default;
+}
+
+/// Converts the loaded table word to the dispatch stub's static function pointer type.
+internal LoweringValueId scalarTypeVirtualSlotTarget(ScalarLoweringState* state, SemanticSignatureId method,
+	LoweringBlockId block, LoweringOriginId origin, SemanticTypeId resultType,
+	LoweringValueId[] parameters, LoweringValueId address)
+{
+	LoweringFunctionPointerSignature signature = default;
+	if (!scalarClassifyType(state, resultType, out signature.returnType))
+	{
+		scalarFail(state, UNSUPPORTED_OPERATION, method);
+		return (LoweringValueId)0;
+	}
+	signature.aggregateResult = scalarResultStorageType(state, resultType);
+	signature.callingConvention = CDECL;
+	signature.parameterCount = (byte)parameters.length;
+	for (uint index = 0; index < parameters.length; index++)
+		signature.parameters[index] = state.builder.getValue((uint)parameters[index] - 1).getScalar();
+	uint key = state.builder.appendFunctionPointer(signature);
+	uint pointee = key == 0 ? (uint)0 : state.builder.internPointee({ .functionKey = key });
+	if (pointee == 0)
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, method);
+		return (LoweringValueId)0;
+	}
+	LoweringOperandId operand = state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)address);
+	LoweringInstructionId instruction = state.builder.appendInstruction(block, LoweringOpcode.CONVERT,
+		LoweringOperationKind.NONE, (LoweringValueId)0, operand, 1, origin, LoweringInstructionFlags.SUPPORTED);
+	SemanticTypeId type = state.builder.getValue((uint)address - 1).getType();
+	LoweringValueId target = state.builder.appendValue(type, makeLoweringDataPointer(pointee),
+		LoweringValueCategory.SCALAR, instruction, origin);
+	if ((uint)operand == 0 || (uint)instruction == 0 || (uint)target == 0)
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, method);
+		return (LoweringValueId)0;
+	}
+	state.builder.setInstructionResult(instruction, target);
+	return target;
+}
+
+/// Collects the physical parameters already chosen for this body's entry.
+uint scalarVirtualSlotParameters(ScalarLoweringState* state, LoweringBodyDescriptor body,
+	ScalarAdapterParameter[] parameters)
+{
+	LoweringBlockDescriptor entry = state.builder.getBlock(body.getFirstBlock() - 1);
+	uint count = 0;
+	for (uint index = 0; index < entry.getInstructionCount(); index++)
+	{
+		LoweringInstructionDescriptor instruction = state.builder.getInstruction((uint)entry.getFirstInstruction() - 1 + index);
+		if (instruction.getOpcode() != LoweringOpcode.PARAMETER)
+			continue;
+		LoweringOperandDescriptor operand = state.builder.getOperand((uint)instruction.getFirstOperand() - 1);
+		LoweringLocalDescriptor local = state.builder.getLocal(operand.getValue() - 1);
+		uint ordinal = local.getOrdinal();
+		if (ordinal >= parameters.length)
+			return uint.MAX;
+		parameters[ordinal] = { local.getType(), local.getScalar() };
+		if (ordinal >= count)
+			count = ordinal + 1;
+	}
+	return count;
+}
+
+bool scalarVirtualSlotScalarMatches(LoweringScalarType slot, LoweringScalarType target)
+{
+	return slot.kind == target.kind && slot.bitWidth == target.bitWidth
+		&& slot.nativeWidth == target.nativeWidth && slot.typeKey == target.typeKey;
+}
+
+/// Makes a vtable entry use the introducing declaration's ABI while the direct call to the
+/// implementation uses its own ABI. Ordinary call and return lowering insert pointer conversions.
+void scalarLowerVirtualSlotAdapter(ScalarLoweringState* state, LoweringBodyDescriptor slot,
+	LoweringBodyDescriptor implementation)
+{
+	fixed ScalarAdapterParameter[128] parameters = default;
+	fixed ScalarAdapterParameter[128] targetParameters = default;
+	uint count = scalarVirtualSlotParameters(state, slot, parameters[..]);
+	uint targetCount = scalarVirtualSlotParameters(state, implementation, targetParameters[..]);
+	SemanticSignatureId method = implementation.getSemanticBody();
+	if (count == uint.MAX || count != targetCount || count == 0)
+	{
+		scalarFail(state, INVALID_REFERENCE, method);
+		return;
+	}
+	bool adapt = !scalarVirtualSlotScalarMatches(slot.getResultScalar(), implementation.getResultScalar());
+	for (uint index = 0; index < count && !adapt; index++)
+		adapt = !scalarVirtualSlotScalarMatches(parameters[index].scalar, targetParameters[index].scalar);
+	if (!adapt)
+		return;
+
+	LoweringOriginId origin = implementation.getRootOrigin();
+	SymbolId symbol = implementation.getCauseSymbol();
+	LoweringBodyId adapter = state.builder.appendBody(method, symbol, origin, slot.getResultType(),
+		slot.getResultScalar(), LoweringBodyKind.VIRTUAL_SLOT_ADAPTER);
+	LoweringBlockId entry = state.builder.appendBlock(adapter, 0, 0);
+	if ((uint)adapter == 0 || (uint)entry == 0)
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, method);
+		return;
+	}
+	fixed LoweringValueId[128] arguments = default;
+	for (uint index = 0; index < count && !state.failed; index++)
+		arguments[index] = scalarAppendAdapterParameter(state, method, adapter, entry, origin,
+			parameters[index].type, parameters[index].scalar, index);
+	if (state.failed)
+		return;
+	LoweringOperandId call = state.builder.appendOperand(LoweringOperandKind.IMPLEMENTATION, (uint)symbol);
+	for (uint index = 0; index < count; index++)
+		state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)arguments[index]);
+	if (slot.getResultScalar().getKind() == LoweringScalarKind.VOID)
+	{
+		if (scalarAppendWrapperVoid(state, method, entry, origin, LoweringOpcode.CALL_DIRECT, call, count + 1))
+			scalarAppendWrapperVoid(state, method, entry, origin, LoweringOpcode.RETURN);
+		return;
+	}
+	LoweringValueId result = scalarAppendWrapperValue(state, method, entry, origin, LoweringOpcode.CALL_DIRECT,
+		LoweringOperationKind.NONE, implementation.getResultType(), LoweringValueCategory.CALL_RESULT, call, count + 1);
+	if ((uint)result != 0)
+		scalarAppendWrapperVoid(state, method, entry, origin, LoweringOpcode.RETURN,
+			state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)result), 1);
+}
+
+internal void scalarLowerVirtualSlotAdapters(ScalarLoweringState* state)
+{
+	for (uint index = 0; index < state.vtables.count && !state.failed; index++)
+	{
+		SemanticTypeId type = state.vtables.at(index).classType;
+		uint slots = scalarVirtualSlotCount(state, type);
+		for (uint ordinal = 0; ordinal < slots && !state.failed; ordinal++)
+		{
+			SymbolId declaration = scalarVirtualMethodAt(state, type, ordinal);
+			SymbolId concrete = scalarVirtualImplementation(state, type, declaration);
+			if (declaration == concrete || (uint)concrete == 0
+				|| semanticAvailabilityDisproved(state.types, state.symbols, state.symbols.getAvailability(concrete))
+				|| (uint)scalarFindVirtualBody(state, concrete,
+				LoweringBodyKind.VIRTUAL_SLOT_ADAPTER).getId() != 0)
+				continue;
+			LoweringBodyDescriptor implementation = scalarFindVirtualBody(state, concrete, LoweringBodyKind.VIRTUAL_IMPLEMENTATION);
+			LoweringBodyDescriptor slot = scalarFindVirtualBody(state, declaration, LoweringBodyKind.SOURCE);
+			if ((uint)slot.getId() != 0 && (uint)implementation.getId() != 0)
+				scalarLowerVirtualSlotAdapter(state, slot, implementation);
+		}
+	}
+}
