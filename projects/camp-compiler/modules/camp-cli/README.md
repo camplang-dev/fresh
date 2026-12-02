@@ -30,6 +30,7 @@ at most `DEBUG_MODULE_LIMIT` referenced builds.
 ## Build and run
 
 ```sh
+campc build PROJECT.campbuild            # writes bin/wir/NAME.wir (see `--target` below)
 campc build -o OUTPUT.wir PROJECT.campbuild
 campc run PROJECT.campbuild
 campc test PROJECT.campbuild --list
@@ -103,9 +104,9 @@ build files named together on the command line agree (the bootstrap compared the
 fixed). Paths that leave the
 current directory with `..` in a source pattern are refused by the build model, in a build file as well.
 
-Beta keeps its own design where it differs from the bootstrap: a build writes a portable `.wir` and still needs
-`-o OUTPUT.wir` for source files as for a build file, so `campc build hello.camp` does not write `bin/<target>/hello`;
-`run` interprets the program, so it writes nothing under `bin/`; and the bootstrap's `dump`, `restore` and
+Beta keeps its own design where it differs from the bootstrap: a build with no `--target` writes a portable `.wir`, to
+`bin/wir/NAME.wir` unless `-o OUTPUT.wir` names the file (source files as for a build file), so `campc build hello.camp` does not write
+`bin/<target>/hello`; `run` interprets the program, so it writes nothing under `bin/`; and the bootstrap's `dump`, `restore` and
 `package` commands have no beta twin.
 
 `campc --version` prints one line, `v<version>+<commit>`, and needs no project and no `CAMP_HOME`. The version number
@@ -159,8 +160,18 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   target other than the host's, a library, `--arg`, `-l`/`-f`, and `test` and `cover` for any native target.
 
 The output root is `bin` beside the build file, or the build file's `--out-dir`; it holds only generated files and is safe to
-delete. A direct output folder (`--out-dir path/.`) has no shared root: the program goes in that folder and the C tree in its
-`build/src/`.
+delete. Every target has a folder in it, named as the bootstrap names artifact folders:
+
+- `bin/wir[_<flags>]/` holds the portable WIR: `NAME.wir` of the root and, beside it, the `.wir` of each project it references
+  (`build` with no `-o`). The `<flags>` part is the one of the C tree's folder, read from the final configuration of the whole
+  build before anything is compiled, because the referenced projects' up-to-date check reads their previous `.wir` there. Camp
+  has no profile yet, so there is no profile part. `-o` still names one file, and the referenced projects' images then go beside it.
+- `bin/c99[_<flags>]/` holds the C tree and `bin/<target>[_<flags>]_<PROFILE>/` the native program, as above.
+- `campc run` and `campc test` keep the `.wir` of the projects they build in `bin/references/`, and write test files to
+  `bin/wir[_<flags>][_static|_shared]_DEBUG_TEST/` (`campc cover`: `..._DEBUG_COVER/`; see "Artifact directory").
+
+A direct output folder (`--out-dir path/.`) has no shared root: the `.wir` files go in that folder (`NAME.wir` and the referenced
+projects'), the program too, and the C tree in its `build/src/`.
 
 `-p`/`--profile DEBUG|RELEASE` (default `DEBUG`) is the profile of the C toolchain for a native program, and ends its folder's
 name. `--target host` no longer means "interpret on this machine".
@@ -275,7 +286,7 @@ source values report both locations, and repeatable options accumulate.
 - A diagnostic whose position lies in the interface of a referenced module, whether a project reference or a `-r` `.wir`, reads `<interface of NAME>(line,column): error: message [declaration 'X' of module 'NAME']`: the position is measured in the interface text that `campc metadata camp` prints for that module, not in any source file.
 - `-r`/`--reference PATH.wir` (and a `--reference` directive in the root's build file, relative to it) binds the interface a compiled `.wir` records: calls into it become imports of its module, and the file is never rebuilt. A file that is missing, unreadable, corrupt, of another format or nameless, a project given to `-r`, or a module name two references share is an error naming the file and the fix. The `.wir`'s content hash joins the build fingerprint of every project of the build. `run` and `test` load every `-r` file beside the program (B9.6). A `--use NAME[@VERSION]` directive in the root's build file binds the locked, installed package of that name: the CLI reads `packages.ini` beside the build file, verifies `cache/pkg/NAME/VERSION` against the lock, the request and this compiler's contracts (identity, version, `.wir` content hash, Camp/API-schema/WIR-format majors), and then treats its portable `.wir` like an `-r` file. It never restores, downloads or writes: a missing lock or entry, an unmet request, a corrupt image or another contract is an error that names `campc restore`. A conditional `--use{FORMULA}` is read only when the final configuration selects it. The packages a package's manifest `use=` lists are read after it from the same lock, each image once. A command-line `--use NAME[@VERSION]` (with `build`, `run` or `test` and at least one input) becomes a `--use` line of the build text the command line is, and its lock is the `packages.ini` in the current directory; `campc restore` reads build files only, so lock a command-line `--use` by naming it in a build file. `--link`/`--framework` wait for B10N.
 - There is no `check` command: use `build -o`.
-- `build` writes portable WIR. Use `-o FILE.wir` or set the project’s `--out-dir` to write `NAME.wir` there.
+- `build` writes portable WIR to `bin/wir[_<flags>]/NAME.wir` in the output root (the project's `--out-dir`, or `bin` beside the build file); `-o FILE.wir` names the file instead.
 - `init` has no `--template` or `--list`: it writes the one starter project.
 - A source file is not accepted where a build file is expected; the message shows the build file to write.
 
@@ -325,15 +336,15 @@ project that references the production project; only the root module sees `@test
 
 A plain `campc test` writes its result files into `bin/<name>/` beside the build file, where `<name>` follows the
 bootstrap's `BuildArtifactLayout` (compiler document 05, "Artifact Directory Names"):
-`<target>[_flags][_static|_shared]_<PROFILE>_TEST`. The target of a WIR build is `wir`, the reserved name of portable output (`--target wir`, the default); WIR is portable, so a target
+`<target>[_flags][_static|_shared]_<PROFILE>_TEST` (`_COVER` for `campc cover`, as the bootstrap ends it). The target of a WIR build is `wir`, the reserved name of portable output (`--target wir`, the default); WIR is portable, so a target
 condition in a build file never changes the name.
 Configured library flags follow the target as the bootstrap names them: in ordinal name order, a flag whose final
 value differs from its default and whose declaring module did not configure it adds `NAME` (true) or `NAME-false`.
 An executable project has no link-kind part and a library root (`--artifact static` or `shared`) has `_static` or
 `_shared`; beta has no variants and no profiles yet, so the profile is `DEBUG`. Examples:
 `bin/wir_DEBUG_TEST/` and `bin/wir_static_DEBUG_TEST/`. The name comes from one
-function, `campCliArtifactDirectoryName`, for later commands to share; only `campc test` uses it today (`campc
-build` keeps `-o`).
+function, `campCliArtifactDirectoryName`; `campc test` and `campc cover` use it. `campc build` names its folder `wir[_flags]` by
+the same flag rule and, for now, without the profile and link-kind parts (see the output root under `--target`).
 
 ### Test command parity
 
@@ -562,7 +573,7 @@ Conditions over a flag that no image or build declares are an error naming the m
 The contract is [`design/MODULE_LOADING_CONTRACT.md`](../../../../design/MODULE_LOADING_CONTRACT.md). From B9.6 `run` and `test` load the root, every
 `--project-reference` and every `-r` as separate modules through Waystone's `linkWirRuntimeModules`
 (sections 3 and 7); the library still compiles into the root until it is its own module. A project the root
-references is built apart, silently, into `bin/references/NAME.wir` beside the root's build file and is rebuilt
+references is built apart, silently, into `bin/references/NAME.wir` beside the root's build file (a `build` puts it beside the root's `.wir`, in `bin/wir[_<flags>]/`) and is rebuilt
 only when its build fingerprint changed; it is built as production code, so its `requires (TEST_MODULE)` files are
 not part of it. A program that calls through an interface of another module, or uses a static variable of one,
 waits for global imports (B9.6, slice D). `run x.wir` runs the function the image exports as `main`
