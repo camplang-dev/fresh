@@ -1,14 +1,12 @@
 # Instruction coverage
 
 A loaded module can count how often each of its instructions runs. Counting
-adds no instructions to the image and never changes a program's result; it is
-one extra check in the interpreter loop while counting is enabled.
+adds no instructions to the image and never changes a program's result.
 
-`WirLoadedModule.enableCoverage()` allocates one `WirRuntimeCoverageCounter`
-per instruction of the module's code section. It returns `BUSY` while an
-execution is running, and keeps the existing counts when called twice.
-`copyCoverage()` reads the counters of one function in instruction order, and
-`resetCoverage()` zeroes all of them.
+`WirLoadedModule.enableCoverage()` allocates counters for the original code
+and for each replacement generation with an installed function. It returns
+`BUSY` while an execution is running and keeps the existing counts when called
+twice. `resetCoverage()` zeroes the loaded module's counts across generations.
 
 Each counter holds two values:
 
@@ -19,15 +17,23 @@ Each counter holds two values:
   resume after a pause or yield, and the first instruction of a frame do not
   count as jumps.
 
-A copied counter also carries two flags the stored counters never hold: `branch` marks a compare-and-branch
-instruction (`BR_ZERO` to `BR_LE_U`; a `SWITCH` has several outcomes and is not one), and `inactive` marks an
-instruction that the selected target and configuration facts left out, because its function or its block is inactive.
-An inactive instruction never runs and belongs in no coverage denominator; the image still holds it, since a `.wir`
-is portable.
+A counter also carries instruction metadata. `branch` marks compare-and-branch
+instructions from `BR_ZERO` through `BR_LE_U`. A `SWITCH` reports its individual
+outcomes. `inactive` marks an instruction in a function or block excluded by
+the selected target and configuration facts. Exclude inactive instructions
+from the coverage denominator.
 
 Both values stop at the largest 32-bit value instead of wrapping, so merging
 the counters of several runs gives the same result in any order.
 
-Only the module's own generation is counted. After a compatible replacement,
-instructions of a replaced function version that came from a candidate module
-have no counters; the counters of the original generation stay readable.
+A compatible replacement starts a new set of counters for the versions it
+installs. A frame counts against the generation of the version it executes,
+including when it resumes after another replacement. The loaded module keeps
+these counters until it closes. Executing or resetting the candidate module
+has its own effect on the candidate's counters.
+
+`copyCoverage()` and `copySwitchCoverage()` read the original generation.
+`copyGenerationCoverage()` and `copyGenerationSwitchCoverage()` read the
+specified generation. Use the generation reported by the replacement or
+execution event. A generation that was superseded before coverage was enabled
+may have no data and returns `UNKNOWN_GENERATION`.

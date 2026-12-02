@@ -14,6 +14,8 @@ public enum WirRuntimeCoverageStatus: byte
 	/// The requested module index is not part of the program.
 	UNKNOWN_MODULE,
 	ALLOCATION_FAILED,
+	/// No instruction data was recorded for the requested generation.
+	UNKNOWN_GENERATION,
 }
 
 /// Holds the execution counters of one WIR instruction.
@@ -25,62 +27,239 @@ public struct WirRuntimeCoverageCounter
 	uint hits;
 	/// How many times the instruction was followed by a jump instead of the next instruction of its function.
 	uint jumped;
-	/// Set by the copy operation on a conditional branch instruction, whose [jumped] count is its taken count.
-	/// The stored counters never carry it.
+	/// Identifies a conditional branch instruction, whose [jumped] count is its taken count.
 	bool branch;
-	/// Set by the copy operation on an instruction the selected target and configuration facts left out: its function
-	/// or the block it is in is inactive. Such an instruction never runs and belongs in no coverage denominator.
-	/// The stored counters never carry it.
+	/// Identifies an instruction the selected target and configuration facts left out.
+	/// An inactive instruction never runs or belongs in a coverage denominator.
 	bool inactive;
-	/// Set by the copy operation to the number of outcomes of a switch, including its default edge.
+	/// The number of outcomes of a switch, including its default edge.
 	uint switchArms;
 }
 
 // Adds one to a counter that stops at the largest value.
 internal uint saturatingRuntimeCoverageIncrement(uint value) => value == uint.MAX ? value : value + 1;
 
-// Counters are indexed by the instruction's position in the module's code section, which is unique across
-// functions: the function's first instruction plus the instruction index inside it.
+internal struct WirRuntimeCoveredFunction
+{
+	WirFunctionId id;
+	uint counterFirst;
+	uint codeCount;
+}
+
+// Each logical module owns its generation records. A replacement source only supplies immutable
+// instruction metadata during construction and is never used to store or read this module's counters.
+internal escaped class WirRuntimeGenerationCoverage
+{
+	WirRuntimeModuleGenerationId generation;
+	escaped WirRuntimeGenerationCoverage* next;
+	escaped WirRuntimeCoveredFunction[] functions;
+	escaped WirRuntimeCoverageCounter[] counters;
+	// Offsets for every instruction, followed by the switch arm counters.
+	escaped uint[] arms;
+
+	WirRuntimeGenerationCoverage(WirRuntimeModuleGenerationId generation,
+		escaped WirRuntimeGenerationCoverage* next, within this.allocator)
+	{
+		this.generation = generation;
+		this.next = next;
+	}
+
+	~WirRuntimeGenerationCoverage()
+	{
+		within (this.allocator)
+		{
+			delete this.functions;
+			delete this.counters;
+			delete this.arms;
+		}
+	}
+
+	internal bool initialize(WirRuntimeModule* source, const WirRuntimeFunction[] definitions)
+	{
+		ulong count = 0;
+		for (uint index = 0; index < definitions.length; index++)
+			count += definitions[index].codeCount;
+		if (count == 0)
+			return true;
+		WirSectionView codeSection;
+		if (count > uint.MAX || !source.image.findSection(CODE, out codeSection))
+			return false;
+		WirRuntimeCoveredFunction[] functions = within (this.allocator) new WirRuntimeCoveredFunction[definitions.length];
+		WirRuntimeCoverageCounter[] counters = within (this.allocator) new WirRuntimeCoverageCounter[(uint)count];
+		this.functions = (escaped WirRuntimeCoveredFunction[])functions;
+		this.counters = (escaped WirRuntimeCoverageCounter[])counters;
+		if (functions.elements == null || counters.elements == null)
+			return false;
+		WirCodeView code = source.image.codeView(codeSection);
+		return this.initializeSwitches(this.describeInstructions(source, code, definitions));
+	}
+
+	ulong describeInstructions(WirRuntimeModule* source, WirCodeView code, const WirRuntimeFunction[] definitions)
+	{
+		bool conditional = source.bound.inactiveCount != 0;
+		ulong totalArms = 0;
+		uint counter = 0;
+		for (uint index = 0; index < definitions.length; index++)
+		{
+			WirRuntimeFunction function = definitions[index];
+			this.functions[index] = { function.id, counter, function.codeCount };
+			bool functionInactive = conditional
+				&& !boundEntityActive(&source.bound, WirConditionEntityKind.FUNCTION, 0, function.id.raw());
+			WirBlockScan scan = default;
+			for (uint pc = 0; pc < function.codeCount; pc++)
+			{
+				WirInstruction instruction = code.instructionAt(function.codeFirst + pc);
+				byte opcode = instruction.opcode();
+				this.counters[counter].branch = opcode >= (byte)WirOpcode.BR_ZERO && opcode <= (byte)WirOpcode.BR_LE_U;
+				bool active = !functionInactive;
+				if (conditional && !functionInactive)
+					active = scan.isActive(code, function.codeFirst, function.codeCount, pc,
+						!boundEntityActive(&source.bound, WirConditionEntityKind.BLOCK, function.id.raw(), pc + 1));
+				this.counters[counter].inactive = !active;
+				uint armCount = runtimeSwitchArmCount(source, instruction);
+				this.counters[counter++].switchArms = armCount;
+				totalArms += armCount;
+			}
+		}
+		return totalArms;
+	}
+
+	bool initializeSwitches(ulong totalArms)
+	{
+		if (totalArms == 0)
+			return true;
+		uint count = (uint)this.counters.length;
+		ulong storageCount = (ulong)count + 1 + totalArms;
+		if (storageCount > uint.MAX)
+			return false;
+		uint[] arms = within (this.allocator) new uint[(uint)storageCount];
+		if (arms.elements == null)
+			return false;
+		this.arms = (escaped uint[])arms;
+		uint start = count + 1;
+		for (uint index = 0; index < count; index++)
+		{
+			this.arms[index] = start;
+			start += this.counters[index].switchArms;
+		}
+		this.arms[count] = start;
+		return true;
+	}
+
+	internal bool findFunction(WirFunctionId id, out WirRuntimeCoveredFunction function)
+	{
+		uint index = id.raw();
+		if (index != 0 && index <= this.functions.length && this.functions[index - 1].id.raw() == index)
+		{
+			function = this.functions[index - 1];
+			return true;
+		}
+		for (uint candidate = 0; candidate < this.functions.length; candidate++)
+		{
+			if (this.functions[candidate].id.raw() == index)
+			{
+				function = this.functions[candidate];
+				return true;
+			}
+		}
+		function = default;
+		return false;
+	}
+
+	internal void reset()
+	{
+		for (uint index = 0; index < this.counters.length; index++)
+		{
+			this.counters[index].hits = 0;
+			this.counters[index].jumped = 0;
+		}
+		for (nuint index = this.counters.length + 1; index < this.arms.length; index++)
+			this.arms[index] = 0;
+	}
+}
+
+internal void releaseRuntimeCoverageGenerations(escaped WirRuntimeGenerationCoverage* head)
+{
+	while (head != null)
+	{
+		WirRuntimeGenerationCoverage* next = head.next;
+		within (head.allocator) delete head;
+		head = (escaped WirRuntimeGenerationCoverage*)next;
+	}
+}
+
+internal escaped WirRuntimeGenerationCoverage* findRuntimeCoverageGeneration(
+	escaped WirRuntimeGenerationCoverage* head, WirRuntimeModuleGenerationId generation)
+{
+	for (WirRuntimeGenerationCoverage* item = head; item != null; item = item.next)
+		if (item.generation == generation)
+			return (escaped WirRuntimeGenerationCoverage*)item;
+	return null;
+}
+
+internal escaped WirRuntimeGenerationCoverage* prepareRuntimeCoverageGeneration(
+	WirRuntimeModule* source,
+	const WirRuntimeFunction[] definitions,
+	WirRuntimeModuleGenerationId generation,
+	escaped WirRuntimeGenerationCoverage* next,
+	within allocator)
+{
+	WirRuntimeGenerationCoverage* data = new WirRuntimeGenerationCoverage(generation, next);
+	if (data == null)
+		return null;
+	if (data.initialize(source, definitions))
+		return (escaped WirRuntimeGenerationCoverage*)data;
+	delete data;
+	return null;
+}
+
 internal WirRuntimeCoverageStatus enableRuntimeCoverage(WirRuntimeModule* module)
 {
 	if (module == null || !module.loaded || module.storage == null)
 		return CLOSED;
-	if (module.executionOwner != 0)
+	if (!tryBeginRuntimeReplacement(module))
 		return BUSY;
-	if (module.coverageCount != 0)
+	finally endRuntimeReplacement(module);
+	if (module.storage.coverage != null)
 		return OK;
-	uint count = 0;
-	for (uint index = 0; index < module.functionCount; index++)
+	WirRuntimeFunction[] installed = default;
+	if ((uint)module.generationId > 1)
 	{
-		uint end = module.functions[index].codeFirst + module.functions[index].codeCount;
-		if (end > count)
-			count = end;
+		installed = within (module.storage.allocator) new WirRuntimeFunction[module.slotCount];
+		if (installed.elements == null)
+			return ALLOCATION_FAILED;
 	}
-	if (count == 0)
-		return OK;
-	WirSectionView codeSection;
-	if (!runtimeCachedSection(&module.context, module.image, CODE, out codeSection))
-		return CLOSED;
-	WirCodeView code = module.image.codeView(codeSection);
-	ulong totalArms = 0;
-	for (uint index = 0; index < count; index++)
-		totalArms += runtimeSwitchArmCount(module, code.instructionAt(index));
-	ulong switchStorageCount = totalArms == 0 ? 0 : (ulong)count + 1 + totalArms;
-	if (switchStorageCount > uint.MAX || !module.storage.allocateCoverage(count, (uint)switchStorageCount))
+	finally within (module.storage.allocator) delete installed;
+	WirRuntimeGenerationCoverage* head = within (module.storage.allocator)
+		prepareRuntimeCoverageGeneration(module, module.functions[..module.functionCount],
+			(WirRuntimeModuleGenerationId)1, null);
+	if (head == null)
 		return ALLOCATION_FAILED;
-	module.coverage = module.storage.coverage;
-	module.coverageCount = count;
-	if (totalArms != 0)
+	// Coverage can be enabled after replacement. Include each generation that still has an installed function.
+	for (uint index = 0; index < module.slotCount; index++)
 	{
-		uint[] arms = module.storage.switchCoverage;
-		uint start = count + 1;
-		for (uint index = 0; index < count; index++)
+		WirRuntimeFunctionVersion version = module.storage.slotAt(index).current;
+		if (findRuntimeCoverageGeneration((escaped WirRuntimeGenerationCoverage*)head, version.generation) != null)
+			continue;
+		uint count = 0;
+		for (uint candidate = index; candidate < module.slotCount; candidate++)
 		{
-			arms[index] = start;
-			start += runtimeSwitchArmCount(module, code.instructionAt(index));
+			WirRuntimeFunctionVersion other = module.storage.slotAt(candidate).current;
+			if (other.generation == version.generation)
+				installed[count++] = other.definition;
 		}
-		arms[count] = start;
+		WirRuntimeModule* source = getRuntimeFunctionVersionModule(module, version);
+		WirRuntimeGenerationCoverage* next = within (module.storage.allocator)
+			prepareRuntimeCoverageGeneration(source, installed[..count], version.generation,
+				(escaped WirRuntimeGenerationCoverage*)head);
+		if (next == null)
+		{
+			releaseRuntimeCoverageGenerations((escaped WirRuntimeGenerationCoverage*)head);
+			return ALLOCATION_FAILED;
+		}
+		head = next;
 	}
+	module.storage.coverage = (escaped WirRuntimeGenerationCoverage*)head;
 	return OK;
 }
 
@@ -99,110 +278,84 @@ uint runtimeSwitchArmCount(const WirRuntimeModule* module, WirInstruction instru
 	return arms;
 }
 
-internal void recordRuntimeSwitchCoverage(WirRuntimeModule* module, uint instruction, uint arm)
+internal void recordRuntimeSwitchCoverage(WirRuntimeGenerationCoverage* coverage, uint instruction, uint arm)
 {
-	uint[] data = module.storage.switchCoverage;
-	if (data.length == 0 || instruction >= module.coverageCount)
+	uint[] data = coverage.arms;
+	if (data.length == 0 || arm >= coverage.counters[instruction].switchArms)
 		return;
-	uint start = data[instruction];
-	if (arm < data[instruction + 1] - start)
-		data[start + arm] = saturatingRuntimeCoverageIncrement(data[start + arm]);
+	uint index = data[instruction] + arm;
+	data[index] = saturatingRuntimeCoverageIncrement(data[index]);
 }
 
-// Counts one entered instruction. [previous] is the counter index of the instruction that ran just before in
-// the same frame, or the largest [uint] after a call, a resume or the first instruction. Returns [index], which
-// the caller passes back as the next [previous].
-internal uint recordRuntimeCoverage(WirRuntimeModule* module, uint index, uint previous)
+// Returns the counter index for the next instruction in this frame. A new frame or a resume starts with uint.MAX.
+internal uint recordRuntimeCoverage(WirRuntimeGenerationCoverage* coverage, uint index, uint previous)
 {
-	if (index >= module.coverageCount)
-		return uint.MAX;
-	module.coverage[index].hits = saturatingRuntimeCoverageIncrement(module.coverage[index].hits);
+	coverage.counters[index].hits = saturatingRuntimeCoverageIncrement(coverage.counters[index].hits);
 	if (previous != uint.MAX && index != previous + 1)
-		module.coverage[previous].jumped = saturatingRuntimeCoverageIncrement(module.coverage[previous].jumped);
+		coverage.counters[previous].jumped = saturatingRuntimeCoverageIncrement(coverage.counters[previous].jumped);
 	return index;
 }
 
 internal WirRuntimeCoverageStatus resetRuntimeCoverage(WirRuntimeModule* module)
 {
-	if (module == null || !module.loaded)
+	if (module == null || !module.loaded || module.storage == null)
 		return CLOSED;
-	if (module.executionOwner != 0)
+	if (!tryBeginRuntimeReplacement(module))
 		return BUSY;
-	if (module.coverageCount == 0)
+	finally endRuntimeReplacement(module);
+	if (module.storage.coverage == null || module.storage.coverage.counters.length == 0)
 		return NOT_ENABLED;
-	for (uint index = 0; index < module.coverageCount; index++)
-		module.coverage[index] = default;
-	uint[] arms = module.storage.switchCoverage;
-	if (arms.length != 0)
-		for (nuint index = (nuint)module.coverageCount + 1; index < arms.length; index++)
-			arms[index] = 0;
+	for (WirRuntimeGenerationCoverage* item = module.storage.coverage; item != null; item = item.next)
+		item.reset();
 	return OK;
 }
 
 internal WirRuntimeCoverageStatus copyRuntimeCoverage(
 	WirRuntimeModule* module,
+	WirRuntimeModuleGenerationId generation,
 	WirFunctionId function,
 	uint firstPc,
 	WirRuntimeCoverageCounter[] destination,
 	out uint written)
 {
 	written = 0;
-	if (module == null || !module.loaded)
+	if (module == null || !module.loaded || module.storage == null)
 		return CLOSED;
-	if (module.coverageCount == 0)
+	if (module.storage.coverage == null || module.storage.coverage.counters.length == 0)
 		return NOT_ENABLED;
-	WirRuntimeFunction found;
-	if (!findRuntimeFunction(module.image, function, out found))
+	WirRuntimeGenerationCoverage* coverage = findRuntimeCoverageGeneration(module.storage.coverage, generation);
+	if (coverage == null)
+		return UNKNOWN_GENERATION;
+	WirRuntimeCoveredFunction found;
+	if (!coverage.findFunction(function, out found))
 		return UNKNOWN_FUNCTION;
-	WirSectionView codeSection;
-	bool hasCode = runtimeCachedSection(&module.context, module.image, CODE, out codeSection);
-	WirCodeView code = module.image.codeView(codeSection);
-	// The selected facts can leave out a whole function or a block of it. The block scan is sequential, so it starts
-	// at the function's first instruction whatever [firstPc] is.
-	bool conditional = module.bound.inactiveCount != 0;
-	bool functionInactive = conditional && !boundEntityActive(&module.bound, WirConditionEntityKind.FUNCTION, 0, found.id.raw());
-	WirBlockScan scan = default;
-	for (uint relative = 0; relative < found.codeCount && written < destination.length; relative++)
-	{
-		bool active = !functionInactive;
-		if (conditional && !functionInactive)
-			active = scan.isActive(code, found.codeFirst, found.codeCount, relative,
-				!boundEntityActive(&module.bound, WirConditionEntityKind.BLOCK, found.id.raw(), relative + 1));
-		if (relative < firstPc)
-			continue;
-		uint index = found.codeFirst + relative;
-		destination[written] = module.coverage[index];
-		// Compare-and-branch instructions have two outcomes. Switches report their separate arm counters.
-		byte opcode = hasCode ? (byte)(code.instructionAt(index).raw() & (uint)0xFF) : 0;
-		destination[written].branch = opcode >= (byte)WirOpcode.BR_ZERO && opcode <= (byte)WirOpcode.BR_LE_U;
-		destination[written].inactive = !active;
-		const uint[] arms = module.storage.switchCoverage;
-		if (arms.length != 0)
-			destination[written].switchArms = arms[index + 1] - arms[index];
-		written++;
-	}
+	for (uint pc = firstPc; pc < found.codeCount && written < destination.length; pc++)
+		destination[written++] = coverage.counters[found.counterFirst + pc];
 	return OK;
 }
 
-internal WirRuntimeCoverageStatus copyRuntimeSwitchCoverage(WirRuntimeModule* module, WirFunctionId function,
-	uint pc, uint firstArm, uint[] destination, out uint written)
+internal WirRuntimeCoverageStatus copyRuntimeSwitchCoverage(WirRuntimeModule* module,
+	WirRuntimeModuleGenerationId generation, WirFunctionId function, uint pc, uint firstArm,
+	uint[] destination, out uint written)
 {
 	written = 0;
-	if (module == null || !module.loaded)
+	if (module == null || !module.loaded || module.storage == null)
 		return CLOSED;
-	if (module.coverageCount == 0)
+	if (module.storage.coverage == null || module.storage.coverage.counters.length == 0)
 		return NOT_ENABLED;
-	WirRuntimeFunction found;
-	if (!findRuntimeFunction(module.image, function, out found) || pc >= found.codeCount)
+	WirRuntimeGenerationCoverage* coverage = findRuntimeCoverageGeneration(module.storage.coverage, generation);
+	if (coverage == null)
+		return UNKNOWN_GENERATION;
+	WirRuntimeCoveredFunction found;
+	if (!coverage.findFunction(function, out found) || pc >= found.codeCount)
 		return UNKNOWN_FUNCTION;
-	const uint[] arms = module.storage.switchCoverage;
-	if (arms.length == 0)
+	uint instruction = found.counterFirst + pc;
+	uint count = coverage.counters[instruction].switchArms;
+	if (count == 0)
 		return OK;
-	uint instruction = found.codeFirst + pc;
-	uint start = arms[instruction];
-	uint count = arms[instruction + 1] - start;
+	uint start = coverage.arms[instruction];
 	for (uint arm = firstArm; arm < count && written < destination.length; arm++)
-		destination[written++] = arms[start + arm];
+		destination[written++] = coverage.arms[start + arm];
 	return OK;
 }
 
