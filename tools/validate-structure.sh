@@ -185,6 +185,14 @@ while IFS=$'\t' read -r module build_path; do
 				esac
 				;;
 		esac
+		# `camp-native` is the command line's one bridge to the native pipeline (portable C and the host toolchain); the
+		# language server and the debug adapter run no native build and must not take it.
+		case "$module:$dependency" in
+			camp-lsp:camp-native|camp-dap:camp-native|camp-lsp-main:camp-native|camp-dap-main:camp-native)
+				echo "STRUCT111 frontend-waystone-dependency $module:$dependency" >&2
+				exit 1
+				;;
+		esac
 		printf '%s %s\n' "$dependency" "$module" >> "$edge_file"
 	done < <(grep '^--project-reference ' "$build_path" || true)
 done < "$module_file"
