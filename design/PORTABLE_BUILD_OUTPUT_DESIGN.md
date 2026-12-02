@@ -211,8 +211,8 @@ target-dependent value is folded into metadata.
 5. The full constant-expression grammar of WIR specification section 14.4 (`SDIV`, `UDIV`,
    `SREM`, `UREM`, `AND`, `OR`, `XOR`, `NOT`, `SHL`, `SHR_S`, `SHR_U`, `NEG`, the comparisons,
    `LAND`, `LOR`, `LNOT`, `SELECT`, `CONVERT`), with its evaluation errors (division by zero,
-   invalid shift, overflow, unrepresentable conversion). A static initializer that is still
-   not a constant expression may use a start-up initializer function, as today.
+   invalid shift, overflow, unrepresentable conversion). A static initializer that is not a constant
+   expression is rejected: there is no start-up initializer function (hq#718).
 6. `run` and `test` load `.wir` and materialize it for the host the same way whether it
    came from this build or from disk (stage work item 4).
 
