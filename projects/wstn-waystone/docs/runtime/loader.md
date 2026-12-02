@@ -9,8 +9,8 @@ after the entire link set passes preflight.
 
 Preflight performs these operations in order:
 
-1. validate each mapped image or validate its container through
-   `WirBufferedReader`;
+1. validate each image directly in the borrowed byte slice supplied by the caller.
+   Both mapped and buffered inputs supply the complete slice.
 2. consume a content-bound `WirRuntimeVerificationProof`, or structurally verify
    the image when no proof is supplied;
 3. compare exact target, catalog, and profile identities;

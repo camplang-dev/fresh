@@ -31,7 +31,7 @@ Sources: [S03] in full; [S12] — Conversion Policy Tables. Each entry tests the
 - [x] **10-2-02-voidFenceKeepsQualifiers** (E, PASSING) — A void fence does not implicitly remove const/volatile.
 - [x] **10-2-03-voidFenceDepthChange** (E, PASSING) — Recovery to a different physical depth requires the documented unsafe step.
 - [x] **10-2-04-voidIsNotFunctionFence** (E, PASSING) — A data pointer fence is not a portable function-pointer carrier.
-- [x] **10-2-05-fnFenceErasesSignature** (O, PASSING) — `fn*` erases and recovers concrete signature, newtype and callspec facts. A function declaration cast directly through `fn*` to a callable field invokes with its recovered signature.
+- [x] **10-2-05-fnFenceErasesSignature** (O, PASSING) — `fn*` erases and recovers concrete signature, newtype and callspec facts. Casts of bare function declarations cover both a callable field and recovery of a `void` callback with a pointer parameter.
 - [x] **10-2-06-rawFnNotCallable** (E, PASSING) — fn* cannot be invoked until recovered to a concrete fn type.
 - [x] **10-2-07-fnFenceKeepsDomain** (O, PASSING) — Signature erasure does not bypass target-defined function-pointer domain restrictions. Exercised with the compiler-defined `_targettype` domain, which exists on every target; no golden depends on `_near`, `_far` or another platform-specific specifier.
 - [x] **10-2-08-naturalPointerRoundTrip** (O, PASSING) — Explicit nint/nuint erasure and recovery preserve data-pointer bits on the target the program runs on.
