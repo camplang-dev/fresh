@@ -100,6 +100,8 @@ internal struct WirAotPortableTypeEmission
 {
 	ulong emitted;
 	ulong visiting;
+	ulong declared;
+	ulong nameHash;
 	// Set for a type that ends in an array of no elements. C does not let another structure hold one.
 	bool flexible;
 }
@@ -207,6 +209,8 @@ WirDiagnosticCode nextWirAotLayoutDependency(WirAotTextOutput* output, WirAotPor
 		}
 		return OK;
 	}
+	if (frame.kind == POINTER)
+		return nextWirAotPointerDependency(output, layouts, conditions, predicates, frame, out dependency, out dependencyOn);
 	if (frame.kind != BOUND_STRUCT && frame.kind != BOUND_INT)
 		return OK;
 	if (frame.aliasType != 0)
@@ -241,6 +245,55 @@ WirDiagnosticCode nextWirAotLayoutDependency(WirAotTextOutput* output, WirAotPor
 		writeWirAotLayoutAlias(output, predicates, frame.id, selected.active, 0, scalar);
 	}
 	return frame.remaining == 0 ? WirDiagnosticCode.OK : WirDiagnosticCode.BOUND_TYPE_NO_ARM;
+}
+
+WirDiagnosticCode nextWirAotPointerDependency(WirAotTextOutput* output, WirAotPortableLayouts* layouts,
+	WirEntitySelector* conditions, WirAotPortablePredicates* predicates, WirAotPortableTypeFrame* frame,
+	out uint dependency, out ulong dependencyOn)
+{
+	dependency = 0;
+	dependencyOn = frame.active;
+	uint baseType = wirAotCallbackTypeBase(layouts.types, frame.id, out _);
+	if (baseType == 0)
+		return OK;
+
+	WirFunctionTypeView signature;
+	bool callback = findWirFunctionType(output.typeImage, (WirTypeId)baseType, out signature);
+	if (callback && !isWirAotCallbackSupported(&signature))
+		return UNSUPPORTED_NATIVE_SIGNATURE;
+	uint count = callback ? (uint)1 + signature.getParameterCount() : (uint)1;
+	const byte[] records = layouts.types.payload();
+	while (frame.cursor < count)
+	{
+		uint index = frame.cursor++;
+		uint type = !callback ? baseType : index == 0 ? signature.getReturnType().raw() : signature.getParameterType(index - 1).raw();
+		nuint record;
+		if (!findWirAotPortableType(records, layouts.types.entryCount(), type, out record))
+			return INVALID_INSTRUCTION_OPERAND;
+		WirTypeKind kind = (WirTypeKind)records[record + 4];
+		if (kind == STRUCT || kind == UNION)
+		{
+			WirDiagnosticCode available = checkWirAotLayoutAvailability(conditions, predicates, TYPE, type, frame.active);
+			if (available != OK)
+				return available;
+			WirAotPortableTypeEmission* state = &layouts.states[record / WIR_TYPE_RECORD_SIZE];
+			ulong needed = frame.active & ~(state.declared | state.emitted);
+			if (needed != 0)
+			{
+				bool guarded = openWirAotPortableGuard(output, predicates, needed, predicates.allTargets());
+				writeWirAotNamedLayoutType(output, type);
+				writeAotText(output, ";\n");
+				closeWirAotPortableGuard(output, guarded);
+				state.declared |= needed;
+			}
+			continue;
+		}
+		if (kind == PRIMITIVE)
+			continue;
+		dependency = type;
+		return OK;
+	}
+	return OK;
 }
 
 WirDiagnosticCode nextWirAotLayoutField(WirSectionView section, WirEntitySelector* conditions,
@@ -281,13 +334,9 @@ WirDiagnosticCode finishWirAotLayoutType(WirAotTextOutput* output, WirAotPortabl
 		const char[] scalar = wirAotPrimitiveCType((WirPrimitiveType)layouts.types.payload()[frame.record + 5]);
 		if (scalar.length == 0)
 			return RUNTIME_UNSUPPORTED_INSTRUCTION;
-		writeWirAotLayoutAlias(output, predicates, frame.id, frame.active, 0, scalar);
 	}
 	else if (frame.kind == POINTER)
-	{
-		// Every eligible target is flat, so a data or code pointer is an address of the target's own width.
-		writeWirAotLayoutAlias(output, predicates, frame.id, frame.active, 0, "uintptr_t");
-	}
+		return OK;
 	else if (frame.kind == ARRAY)
 	{
 		const byte[] bytes = layouts.types.payload();
@@ -296,21 +345,26 @@ WirDiagnosticCode finishWirAotLayoutType(WirAotTextOutput* output, WirAotPortabl
 		if (code != OK)
 			return code;
 		bool guarded = openWirAotPortableGuard(output, predicates, frame.active, predicates.allTargets());
+		bool generated = openWirAotGeneratedTypeGuard(output, frame.id);
 		writeAotText(output, "typedef ");
-		writeWirAotLayoutTypeName(output, readAotU32(bytes, frame.record + 8));
+		uint element = readAotU32(bytes, frame.record + 8);
+		writeWirAotTypeStart(output, element);
 		writeAotText(output, " ");
-		writeWirAotLayoutTypeName(output, frame.id);
+		writeWirAotNamedLayoutType(output, frame.id);
 		if (isWirAotEmptyArray(layouts, frame.id))
 		{
 			layouts.states[frame.record / WIR_TYPE_RECORD_SIZE].flexible = true;
-			writeAotText(output, "[];\n");
+			writeAotText(output, "[]");
 		}
 		else
 		{
 			writeAotText(output, "[");
 			writeWirAotConstantName(output, count);
-			writeAotText(output, "];\n");
+			writeAotText(output, "]");
 		}
+		writeWirAotTypeEnd(output, element);
+		writeAotText(output, ";\n");
+		closeWirAotPortableGuard(output, generated);
 		closeWirAotPortableGuard(output, guarded);
 	}
 	else if (frame.kind != BOUND_STRUCT && frame.kind != BOUND_INT)
@@ -323,15 +377,9 @@ void writeWirAotLayoutAggregate(WirAotTextOutput* output, WirAotPortableLayouts*
 {
 	WirSectionView section = layouts.fields;
 	bool guarded = openWirAotPortableGuard(output, predicates, frame.active, predicates.allTargets());
-	// A named type is a tag. One without a name is a type name of the tree's own.
-	bool tagged = findWirAotOutputName(output, TYPE_NAME, frame.id).length != 0;
-	if (tagged)
-	{
-		writeWirAotLayoutTypeName(output, frame.id);
-		writeAotText(output, " {\n");
-	}
-	else
-		writeAotText(output, frame.kind == STRUCT ? "typedef struct {\n" : "typedef union {\n");
+	bool generated = openWirAotGeneratedTypeGuard(output, frame.id);
+	writeWirAotNamedLayoutType(output, frame.id);
+	writeAotText(output, " {\n");
 	const byte[] fields = section.payload();
 	WirAotPortableRun run = beginWirAotPortableRun(frame.active);
 	for (uint index = 0; index < section.entryCount(); index++)
@@ -345,21 +393,18 @@ void writeWirAotLayoutAggregate(WirAotTextOutput* output, WirAotPortableLayouts*
 			continue;
 		moveWirAotPortableRun(output, predicates, &run, selected);
 		writeAotText(output, "    ");
-		if (isWirAotFlexibleType(layouts, readAotU32(fields, at + 12)))
+		uint fieldType = readAotU32(fields, at + 12);
+		if (isWirAotFlexibleType(layouts, fieldType))
 			layouts.states[frame.record / WIR_TYPE_RECORD_SIZE].flexible = true;
-		writeWirAotLayoutTypeName(output, readAotU32(fields, at + 12));
+		writeWirAotTypeStart(output, fieldType);
 		writeAotText(output, " ");
 		writeWirAotFieldName(output, field);
+		writeWirAotTypeEnd(output, fieldType);
 		writeAotText(output, ";\n");
 	}
 	endWirAotPortableRun(output, &run);
-	writeAotText(output, "}");
-	if (!tagged)
-	{
-		writeAotText(output, " ");
-		writeWirAotLayoutTypeName(output, frame.id);
-	}
-	writeAotText(output, ";\n");
+	writeAotText(output, "};\n");
+	closeWirAotPortableGuard(output, generated);
 	closeWirAotPortableGuard(output, guarded);
 }
 
@@ -367,6 +412,7 @@ void writeWirAotLayoutAlias(WirAotTextOutput* output, WirAotPortablePredicates* 
 	uint aggregate, const char[] scalar)
 {
 	bool guarded = openWirAotPortableGuard(output, predicates, active, predicates.allTargets());
+	bool generated = openWirAotGeneratedTypeGuard(output, type);
 	writeAotText(output, "typedef ");
 	if (aggregate != 0)
 		writeWirAotLayoutTypeName(output, aggregate);
@@ -375,30 +421,96 @@ void writeWirAotLayoutAlias(WirAotTextOutput* output, WirAotPortablePredicates* 
 	writeAotText(output, " ");
 	writeWirAotLayoutTypeName(output, type);
 	writeAotText(output, ";\n");
+	closeWirAotPortableGuard(output, generated);
 	closeWirAotPortableGuard(output, guarded);
 }
 
 // Writes what names the type [type] in the image being written.
 internal void writeWirAotLayoutTypeName(WirAotTextOutput* output, uint type)
 {
+	writeWirAotTypeStart(output, type);
+	writeWirAotTypeEnd(output, type);
+}
+
+// C attaches the identifier, array dimensions, or function parameters between these parts of a type.
+internal void writeWirAotTypeStart(WirAotTextOutput* output, uint type)
+{
+	if (type == 0)
+	{
+		writeAotText(output, "int64_t");
+		return;
+	}
+	uint stars;
+	WirSectionView types = output.layouts.types;
+	uint baseType = wirAotCallbackTypeBase(types, type, out stars);
+	WirFunctionTypeView function;
+	if (findWirFunctionType(output.typeImage, (WirTypeId)baseType, out function))
+	{
+		writeWirAotTypeStart(output, function.getReturnType().raw());
+		writeWirAotCallbackPointer(output, function.getCallingConvention(), stars);
+		return;
+	}
+	const byte[] records = types.payload();
+	nuint record;
+	if (baseType == 0)
+		writeAotText(output, "void");
+	else if (findWirAotPortableType(records, types.entryCount(), baseType, out record)
+		&& (WirTypeKind)records[record + 4] == PRIMITIVE)
+	{
+		WirPrimitiveType primitive = (WirPrimitiveType)records[record + 5];
+		writeAotText(output, primitive == WirPrimitiveType.VOID ? "void" : wirAotPrimitiveCType(primitive));
+	}
+	else
+		writeWirAotNamedLayoutType(output, baseType);
+	if (stars != 0)
+		writeAotText(output, " ");
+	for (uint star = 0; star < stars; star++)
+		writeAotText(output, "*");
+}
+
+internal void writeWirAotTypeEnd(WirAotTextOutput* output, uint type)
+{
+	uint baseType = wirAotCallbackTypeBase(output.layouts.types, type, out _);
+	WirFunctionTypeView function;
+	if (findWirFunctionType(output.typeImage, (WirTypeId)baseType, out function))
+	{
+		writeAotText(output, ")(");
+		writeWirAotCallbackParameters(output, &function);
+		writeWirAotTypeEnd(output, function.getReturnType().raw());
+	}
+}
+
+void writeWirAotNamedLayoutType(WirAotTextOutput* output, uint type)
+{
 	TargetAotText name = findWirAotOutputName(output, TYPE_NAME, type);
 	if (name.length != 0)
 		writeAotText(output, { .elements = (unsafe char*)name.bytes, .length = name.length });
 	else
 	{
-		writeWirAotPublicHeaderPrefix(output);
-		writeAotText(output, "wstn_type_");
-		writeAotUInt(output, type);
+		WirSectionView types = output.layouts.types;
+		const byte[] records = types.payload();
+		nuint record;
+		if (!findWirAotPortableType(records, types.entryCount(), type, out record))
+			return;
+		WirTypeKind kind = (WirTypeKind)records[record + 4];
+		if (kind == STRUCT || kind == UNION)
+			writeAotText(output, kind == STRUCT ? "struct " : "union ");
+		writeWirAotGeneratedTypeName(output, type, kind, record);
 	}
 }
 
 // Makes the text that [output] takes from here name the types and fields of [link]'s image.
-internal void borrowWirAotPortableNames(WirAotTextOutput* output, const WirAotPortableLink* link)
+internal void borrowWirAotPortableNames(WirAotTextOutput* output, const WirAotPortableLink* link, WirImageView image,
+	WirAotPortableLayouts* layouts, WirAotPortablePredicates* predicates)
 {
 	output.names.first = link.names.first;
 	output.names.offsets = link.names.offsets;
 	output.names.text = link.names.text;
 	output.image = link.image;
+	// The caller keeps the image bytes and layouts alive until this unit has been written.
+	output.typeImage = (escaped)image;
+	output.layouts = (escaped)layouts;
+	output.predicates = predicates;
 }
 
 // Writes the member name of the field [field] of the image being written.
@@ -410,9 +522,28 @@ internal void writeWirAotFieldName(WirAotTextOutput* output, uint field)
 	else
 	{
 		writeAotText(output, "wstn_field_");
-		writeAotUInt(output, field);
+		writeAotUInt(output, wirAotMemberOrdinal(output.layouts.fields, field));
 	}
 }
 
-TargetAotText findWirAotOutputName(const WirAotTextOutput* output, WirAotNameTable table, uint id)
+// Two WIR records can describe the same anonymous C type.
+bool openWirAotGeneratedTypeGuard(WirAotTextOutput* output, uint type)
+{
+	if (findWirAotOutputName(output, TYPE_NAME, type).length != 0)
+		return false;
+	WirSectionView types = output.layouts.types;
+	const byte[] records = types.payload();
+	nuint record;
+	if (!findWirAotPortableType(records, types.entryCount(), type, out record))
+		return false;
+	WirTypeKind kind = (WirTypeKind)records[record + 4];
+	writeAotText(output, "#ifndef WSTN_DEFINED_");
+	writeWirAotGeneratedTypeName(output, type, kind, record);
+	writeAotText(output, "\n#define WSTN_DEFINED_");
+	writeWirAotGeneratedTypeName(output, type, kind, record);
+	writeAotText(output, "\n");
+	return true;
+}
+
+internal TargetAotText findWirAotOutputName(const WirAotTextOutput* output, WirAotNameTable table, uint id)
 	=> findWirAotPortableName(&output.names, output.image, table, id);
