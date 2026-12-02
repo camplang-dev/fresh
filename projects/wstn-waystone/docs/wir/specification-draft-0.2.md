@@ -341,17 +341,20 @@ Recommended core type kinds are:
 | `c_int`, `c_uint` | semantic C int types |
 | `c_long`, `c_ulong` | semantic C long types |
 | `c_llong`, `c_ullong` | semantic C long long types |
-| `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64` | exact-width implementation types |
+| `i8`, `u8` | signed and unsigned 8-bit integers, size and alignment 1 byte |
+| `i16`, `u16` | signed and unsigned 16-bit integers, size and alignment 2 bytes |
+| `i32`, `u32` | signed and unsigned 32-bit integers, size and alignment 4 bytes |
+| `i64`, `u64` | signed and unsigned 64-bit integers, size and alignment 8 bytes |
 | `c_size`, `c_ptrdiff`, `c_intptr`, `c_uintptr` | target-sized semantic integer types |
 | `nint`, `nuint` | signed and unsigned natural integers with pointer-model width |
 | `f32`, `f64`, `fext` | floating semantic classes |
 | `stackmark` | opaque dynamic-frame mark |
 
-The `c_*` arithmetic types are fixed by the semantic profile. Exact-width types are useful for object-representation work, compiler-generated helpers, and targets that expose `<stdint.h>` types. Target-sized semantic integer types are bound with the target's pointer model and must not be silently replaced by a fixed-width type in canonical MIR.
+The target's C data model sets the sizes and alignments of the `c_*` arithmetic types. Exact-width integers use the same sizes and alignments on every target. Their `TYPES` primitive byte values are 17 through 24 in the order `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`. Portable C spells them `int8_t` through `uint64_t` from `<stdint.h>`. Target-sized semantic integer types follow the target's pointer model.
 
 ### 9.2.1 Bound-width integer types
 
-A bound-width integer is an integer scalar whose primitive the target chooses at binding from an ordered list of arms. It is two type kinds in the `TYPES` section: `BOUND_INT` (kind 6), the type that fields, registers, parameters, return types and array elements name, and `BOUND_ARM` (kind 7), one arm. A `BOUND_INT` record's `relatedType` is the first arm and its other slots are zero. A `BOUND_ARM` record carries an integer primitive (`c_char`, `c_short`, `c_int`, `c_long`, `c_llong`, their unsigned counterparts, `nint` or `nuint`) in its primitive slot, the next arm in `relatedType` (zero for the last arm) and a type condition (conditions v1, kind 1, owner 0) holding the arm's predicate. The last arm has no condition and is therefore active on every target.
+A bound-width integer is an integer scalar whose primitive the target chooses at binding from an ordered list of arms. It is two type kinds in the `TYPES` section: `BOUND_INT` (kind 6), the type that fields, registers, parameters, return types and array elements name, and `BOUND_ARM` (kind 7), one arm. A `BOUND_INT` record's `relatedType` is the first arm and its other slots are zero. A `BOUND_ARM` record carries a C, natural or exact-width integer primitive in its primitive slot, the next arm in `relatedType` (zero for the last arm) and a type condition (conditions v1, kind 1, owner 0) holding the arm's predicate. The last arm has no condition and is therefore active on every target.
 
 Binding takes the first arm of the list whose condition is active and binds the head as a primitive of that arm's primitive, with that primitive's size, alignment and execution class on the target. Nothing after binding sees a bound-width integer. A list with no active arm is the bind error `BOUND_TYPE_NO_ARM`. An arm is never bound, referenced by a register, field, parameter, return, pointer or array type, or named by more than one list; the verifier reports `BOUND_TYPE_INVALID` for these, for an arm that is not an integer primitive, for a list longer than 16, and for an arm other than the last without a condition. The reference rule of conditions v1 does not apply to the list link: a head never needs its arms active.
 

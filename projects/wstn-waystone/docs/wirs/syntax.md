@@ -248,10 +248,20 @@ Float     TYPE f32
 Double    TYPE f64
 NativeInt TYPE nint
 NativeUInt TYPE nuint
+I8        TYPE i8
+U8        TYPE u8
+I16       TYPE i16
+U16       TYPE u16
+I32       TYPE i32
+U32       TYPE u32
+I64       TYPE i64
+U64       TYPE u64
 ```
 
 The declaration creates a distinct WIR type record even when two primitive
-records use the same primitive kind.
+records use the same primitive kind. The exact-width integers use 1, 2, 4 or
+8 bytes and align to their size on every target. The C types use their target's
+C data model.
 
 ### Pointer types
 
