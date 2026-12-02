@@ -2219,6 +2219,24 @@ PTR.CONVERT rA, rB, #conversion8
 
 Converts pointer value `rB` to the destination pointer type of `rA` using the bound conversion descriptor. The descriptor preserves whether the source operation was implicit or explicit.
 
+A pointer value carries its pointee type, address space, and pointer flavor.
+Different pointer records represent the same type when their facets and
+pointee types agree. Aggregates and arrays retain their type identity.
+Loads and stores through a typed pointer use its pointee type. Field
+instructions use the declared field type and its owning aggregate. A return or
+direct call uses the declared function types for the values it transfers.
+
+Use `PTR.CONVERT` or `PTR.CONVERT.W` to change a pointer type, including
+conversion to or from `void*`. Use `PTR.TO.INT` or `INT.TO.PTR` for a
+pointer/integer conversion with an integer operand. `BITCAST` accepts
+non-pointer operands. `ZERO` and a zero literal can create a null value of an
+existing pointer type.
+
+`POINTER_TYPE_MISMATCH` identifies the instruction or initializer that used a
+pointer where another type was expected. `POINTER_CONVERSION_TYPE_INVALID`
+identifies a conversion with invalid source or destination types, or a literal
+that tries to create a nonzero pointer.
+
 Possible bound implementations include identity, widening, narrowing, retagging, segment construction, normalization, checked conversion, null-only conversion, or helper call. If the target cannot support the declared conversion, module binding fails before execution.
 
 ## 27.6 Pointer/integer conversions

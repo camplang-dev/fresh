@@ -274,6 +274,12 @@ The first `PTR` facet is the WIR address space and the second is the pointer
 flavor. Each facet is `NONE`, `DATA`, or `PROGRAM`. They are written separately
 because WIR preserves them separately; WIRS does not infer one from the other.
 
+The pointee, address space, and flavor determine pointer compatibility.
+Convert before moving a value between different pointer types, including
+pointers to and from `void`. Use `PTR.CONVERT` for a pointer-to-pointer
+conversion and `PTR.TO.INT` or `INT.TO.PTR` to convert between pointers and
+integers. A zero literal can create a null value of its declared pointer type.
+
 ### Arrays and constants
 
 ```wirs

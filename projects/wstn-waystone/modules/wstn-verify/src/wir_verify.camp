@@ -208,7 +208,10 @@ void verifySections(WirImageView image, WirDiagnosticList* diagnostics)
 		if (section.kind() == CONSTRAINT_ORIGINS)
 			verifyConstraintOrigins(image, section, diagnostics);
 		if (section.kind() == GLOBALS)
+		{
 			verifyGlobalFlags(image, section, diagnostics);
+			verifyGlobalPointerInitializers(image, section, diagnostics);
+		}
 		if (section.kind() == FILES)
 			verifySourceFiles(image, section, diagnostics);
 		if (section.kind() == DEBUG_LINES)
@@ -703,6 +706,13 @@ void verifyConstExprs(WirImageView image, WirSectionView section, WirDiagnosticL
 	{
 		nuint offset = i * WIR_CONST_EXPR_RECORD_SIZE;
 		WirConstExprKind kind = (WirConstExprKind)bytes[offset + 4];
+		if (kind == LITERAL || kind == SELECT || kind == INIT_STORE)
+		{
+			WirDiagnosticCode pointerError = verifyConstantPointers(image, section, offset, kind);
+			if (pointerError != OK)
+				diagnostics.add(errorDiagnostic(pointerError, { RECORD, CONST_EXPR, (WirFunctionId)0, i,
+					section.offset() + (ulong)offset }));
+		}
 		if (kind == FUNCTION_ADDRESS
 			&& !functionExists(image, (WirFunctionId)readVerifyU32(bytes, offset + 12)))
 			diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, sectionLocation(section)));
@@ -715,6 +725,64 @@ void verifyConstExprs(WirImageView image, WirSectionView section, WirDiagnosticL
 		if (kind >= INIT_STORE && kind <= INIT_FUNCTION_ADDRESS
 			&& !verifyInitializerStep(image, bytes, offset, kind, section.entryCount()))
 			diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, sectionLocation(section)));
+	}
+}
+
+// The kind decides whether the expression's type slot is the result type or another operand.
+uint verifyTypedConstantResult(WirImageView image, uint expression)
+{
+	WirConstExprKind kind = (WirConstExprKind)(pointerVerifyEntitySlot(image, CONST_EXPR, expression, 4) & 255u);
+	if (kind == LITERAL || kind == CONVERT || kind == SELECT)
+		return pointerVerifyEntitySlot(image, CONST_EXPR, expression, 8);
+	return 0;
+}
+
+WirDiagnosticCode verifyConstantPointers(WirImageView image, WirSectionView expressions, nuint at, WirConstExprKind kind)
+{
+	WirSectionView types;
+	if (!image.findSection(TYPES, out types) || types.entrySize() != WIR_TYPE_RECORD_SIZE)
+		return OK;
+	const byte[] bytes = expressions.payload();
+	uint expected = readVerifyU32(bytes, at + 8);
+	uint data = readVerifyU32(bytes, at + 12);
+	if (kind == LITERAL)
+	{
+		uint literalType = pointerVerifyEntitySlot(image, CONST_LITERALS, data, 4);
+		if (mismatchedWirPointerValue(types, expected, literalType))
+			return POINTER_TYPE_MISMATCH;
+		uint referent;
+		if (readWirPointerReferent(types, expected, out referent)
+			&& (pointerVerifyEntitySlot(image, CONST_LITERALS, data, 8) != 0
+				|| pointerVerifyEntitySlot(image, CONST_LITERALS, data, 12) != 0))
+			return POINTER_CONVERSION_TYPE_INVALID;
+		return OK;
+	}
+	if (kind == INIT_STORE)
+		return mismatchedWirPointerValue(types, expected, verifyTypedConstantResult(image, data))
+			? POINTER_TYPE_MISMATCH : OK;
+	uint left = verifyTypedConstantResult(image, readVerifyU32(bytes, at + 16));
+	uint right = verifyTypedConstantResult(image, readVerifyU32(bytes, at + 20));
+	return mismatchedWirPointerValue(types, expected, left) || mismatchedWirPointerValue(types, expected, right)
+		? POINTER_TYPE_MISMATCH : OK;
+}
+
+void verifyGlobalPointerInitializers(WirImageView image, WirSectionView globals, WirDiagnosticList* diagnostics)
+{
+	WirSectionView types;
+	uint size = globals.entrySize();
+	if ((size != WIR_GLOBAL_RECORD_SIZE && size != WIR_GLOBAL_FLAGGED_RECORD_SIZE)
+		|| (ulong)globals.entryCount() * size > (ulong)globals.payload().length
+		|| !image.findSection(TYPES, out types) || types.entrySize() != WIR_TYPE_RECORD_SIZE)
+		return;
+	const byte[] bytes = globals.payload();
+	for (uint index = 0; index < globals.entryCount(); index++)
+	{
+		nuint at = (nuint)index * size;
+		uint declared = readVerifyU32(bytes, at + 8);
+		uint initializer = verifyTypedConstantResult(image, readVerifyU32(bytes, at + 12));
+		if (mismatchedWirPointerValue(types, declared, initializer))
+			diagnostics.add(errorDiagnostic(POINTER_TYPE_MISMATCH, { RECORD, GLOBALS, (WirFunctionId)0, index,
+				globals.offset() + (ulong)at }));
 	}
 }
 
@@ -1460,6 +1528,14 @@ void verifyFunctionSignatures(WirImageView image, WirDiagnosticList* diagnostics
 
 void verifyFunctionCode(WirImageView image, WirCodeView code, WirSectionView codeSection, WirFunctionId functionId, WirTypeId returnType, uint codeFirst, uint codeCount, uint registerTypeFirst, byte registerCount, WirDiagnosticList* diagnostics)
 {
+	WirSectionView types = default;
+	WirSectionView registers = default;
+	bool checkPointers = image.findSection(TYPES, out types)
+		&& types.entrySize() == WIR_TYPE_RECORD_SIZE
+		&& image.findSection(REG_TYPES, out registers)
+		&& registers.entrySize() == WIR_REG_TYPE_RECORD_SIZE
+		&& (ulong)registerTypeFirst + registerCount <= registers.entryCount();
+	WirPointerVerification pointers = { types, registers, registerTypeFirst, registerCount };
 	for (uint relativePc = 0; relativePc < codeCount; relativePc++)
 	{
 		uint absolutePc = codeFirst + relativePc;
@@ -1475,6 +1551,12 @@ void verifyFunctionCode(WirImageView image, WirCodeView code, WirSectionView cod
 		verifyCallsiteMetadata(image, instruction, registerCount, diagnostics, location);
 		verifyGlobalStore(image, instruction, diagnostics, location);
 		verifyAddressOperands(image, instruction, registerTypeFirst, registerCount, diagnostics, location);
+		if (checkPointers)
+		{
+			WirDiagnosticCode pointerError = verifyWirPointerValueInstruction(image, &pointers, instruction, returnType.raw());
+			if (pointerError != OK)
+				diagnostics.add(errorDiagnostic(pointerError, location));
+		}
 	}
 
 	if (codeCount > 0)
@@ -1483,6 +1565,294 @@ void verifyFunctionCode(WirImageView image, WirCodeView code, WirSectionView cod
 		if (!isTerminator(last.opcode()))
 			diagnostics.add(errorDiagnostic(FUNCTION_CAN_FALL_OFF_END, { INSTRUCTION, CODE, functionId, codeCount - 1, codeSection.offset() + (ulong)((codeFirst + codeCount - 1) * WIR_INSTRUCTION_SIZE) }));
 	}
+}
+
+
+/// Holds the type and register tables needed to check pointer use in one function.
+struct WirPointerVerification
+{
+	WirSectionView types;
+	WirSectionView registers;
+	uint firstRegister;
+	byte registerCount;
+}
+
+uint pointerVerifyRegister(const WirPointerVerification* view, byte reg)
+{
+	if (reg >= view.registerCount)
+		return 0;
+	return readVerifyU32(view.registers.payload(), ((nuint)view.firstRegister + reg) * WIR_REG_TYPE_RECORD_SIZE);
+}
+
+// This looks through pointer records but compares each address space and flavor. Structs, unions and arrays
+// keep their identities. The bound caps walks through malformed images with cyclic pointer records.
+bool equivalentWirPointerTypes(WirSectionView types, uint expected, uint actual)
+{
+	const byte[] bytes = types.payload();
+	uint count = types.entryCount();
+	for (uint depth = 0; depth <= count; depth++)
+	{
+		if (expected == actual)
+			return true;
+		nuint expectedAt;
+		nuint actualAt;
+		if (!findVerifyTypeRecord(bytes, count, expected, out expectedAt)
+			|| !findVerifyTypeRecord(bytes, count, actual, out actualAt))
+			return false;
+		WirTypeKind kind = (WirTypeKind)bytes[expectedAt + 4];
+		if (kind != (WirTypeKind)bytes[actualAt + 4])
+			return false;
+		if (kind == PRIMITIVE)
+			return bytes[expectedAt + 5] == bytes[actualAt + 5];
+		if (kind != POINTER
+			|| readVerifyU32(bytes, expectedAt + 16) != readVerifyU32(bytes, actualAt + 16)
+			|| readVerifyU32(bytes, expectedAt + 20) != readVerifyU32(bytes, actualAt + 20))
+			return false;
+		expected = readVerifyU32(bytes, expectedAt + 8);
+		actual = readVerifyU32(bytes, actualAt + 8);
+	}
+	return false;
+}
+
+bool readWirPointerReferent(WirSectionView types, uint type, out uint referent)
+{
+	referent = 0;
+	const byte[] bytes = types.payload();
+	nuint offset;
+	if (!findVerifyTypeRecord(bytes, types.entryCount(), type, out offset)
+		|| (WirTypeKind)bytes[offset + 4] != POINTER)
+		return false;
+	referent = readVerifyU32(bytes, offset + 8);
+	return true;
+}
+
+bool mismatchedWirPointerValue(WirSectionView types, uint expected, uint actual)
+{
+	// A missing register or type already has a diagnostic from the record or operand checks.
+	if (expected == 0 || actual == 0 || expected == actual)
+		return false;
+	uint referent;
+	bool expectsPointer = readWirPointerReferent(types, expected, out referent);
+	bool hasPointer = readWirPointerReferent(types, actual, out referent);
+	return (expectsPointer || hasPointer)
+		&& (!expectsPointer || !hasPointer || !equivalentWirPointerTypes(types, expected, actual));
+}
+
+// Finds the type or owner slot of a keyed table record. Writers put the record at its ID minus one.
+uint pointerVerifyEntitySlot(WirImageView image, WirSectionKind kind, uint entity, uint slot)
+{
+	WirSectionView section;
+	if (entity == 0 || !image.findSection(kind, out section))
+		return 0;
+	const byte[] bytes = section.payload();
+	uint size = section.entrySize();
+	uint count = section.entryCount();
+	if (size < slot + 4 || (ulong)count * size > (ulong)bytes.length)
+		return 0;
+	if (entity <= count && readVerifyU32(bytes, (nuint)(entity - 1) * size) == entity)
+		return readVerifyU32(bytes, (nuint)(entity - 1) * size + slot);
+	for (uint index = 0; index < count; index++)
+	{
+		nuint at = (nuint)index * size;
+		if (readVerifyU32(bytes, at) == entity)
+			return readVerifyU32(bytes, at + slot);
+	}
+	return 0;
+}
+
+bool mismatchedWirDereference(WirSectionView types, uint address, uint value)
+{
+	uint referent;
+	return value != 0 && readWirPointerReferent(types, address, out referent)
+		&& !equivalentWirPointerTypes(types, referent, value);
+}
+
+WirDiagnosticCode verifyWirPointerValueInstruction(WirImageView image, const WirPointerVerification* view,
+	WirInstruction instruction, uint returnType)
+{
+	WirOpcode opcode = (WirOpcode)instruction.opcode();
+	byte a = instruction.a();
+	byte b = instruction.b();
+	byte c = instruction.c();
+	uint entity = (uint)instruction.bx();
+	byte compact = wideDescriptorCompactOpcode(instruction.opcode());
+	if (compact != 0)
+	{
+		WirWideDescriptorView descriptor;
+		if (!findWirWideDescriptor(image, instruction.ax(), out descriptor) || descriptor.getKind() != compact)
+			return OK;
+		opcode = (WirOpcode)compact;
+		a = descriptor.getA();
+		b = descriptor.getB();
+		c = descriptor.getC();
+		entity = descriptor.getEntity();
+	}
+	else if (opcode >= ADDR_FIELD && opcode <= STORE_BITFIELD)
+		entity = c;
+
+	uint typeA = pointerVerifyRegister(view, a);
+	uint typeB = pointerVerifyRegister(view, b);
+	WirSectionView types = view.types;
+	bool mismatch = false;
+	switch (opcode)
+	{
+		case MOV:
+		case PADD:
+		case PADD_I8:
+			mismatch = mismatchedWirPointerValue(types, typeA, typeB);
+			break;
+		case PSUB:
+		case PCMP_EQ:
+		case PCMP_NE:
+		case PCMP_LT:
+		case PCMP_LE:
+			mismatch = mismatchedWirPointerValue(types, typeB, pointerVerifyRegister(view, c));
+			break;
+		case LDI16:
+		{
+			uint referent;
+			if (instruction.bx() != 0 && readWirPointerReferent(types, typeA, out referent))
+				return POINTER_CONVERSION_TYPE_INVALID;
+			break;
+		}
+		case LOAD_K:
+			mismatch = mismatchedWirPointerValue(types, typeA, pointerVerifyEntitySlot(image, CONST_LITERALS, entity, 4));
+			break;
+		case LOAD_BC:
+		{
+			mismatch = mismatchedWirPointerValue(types, typeA, verifyTypedConstantResult(image, entity));
+			break;
+		}
+		case ALLOCA_TYPE:
+			mismatch = mismatchedWirDereference(types, typeA, entity);
+			break;
+		case RET:
+			mismatch = mismatchedWirPointerValue(types, returnType, typeA);
+			break;
+		case RET_OBJECT:
+			mismatch = mismatchedWirDereference(types, typeA, returnType);
+			break;
+		case LOAD:
+		case LOAD_X:
+		case VLOAD:
+			mismatch = mismatchedWirDereference(types, typeB, typeA);
+			break;
+		case STORE:
+		case STORE_X:
+		case VSTORE:
+			mismatch = mismatchedWirDereference(types, typeA, typeB);
+			break;
+		case LOAD_LOCAL:
+		case STORE_LOCAL:
+			mismatch = mismatchedWirPointerValue(types,
+				pointerVerifyEntitySlot(image, LOCAL_OBJECTS, entity, 8), typeA);
+			break;
+		case LOAD_GLOBAL:
+		case STORE_GLOBAL:
+			mismatch = mismatchedWirPointerValue(types, pointerVerifyEntitySlot(image, GLOBALS, entity, 8), typeA);
+			break;
+		case ADDR_LOCAL:
+			mismatch = mismatchedWirDereference(types, typeA,
+				pointerVerifyEntitySlot(image, LOCAL_OBJECTS, entity, 8));
+			break;
+		case ADDR_GLOBAL:
+			mismatch = mismatchedWirDereference(types, typeA, pointerVerifyEntitySlot(image, GLOBALS, entity, 8));
+			break;
+		case ADDR_FIELD:
+		case LOAD_FIELD:
+		case STORE_FIELD:
+		{
+			uint owner = pointerVerifyEntitySlot(image, FIELDS, entity, 4);
+			uint fieldType = pointerVerifyEntitySlot(image, FIELDS, entity, 12);
+			uint receiver = opcode == STORE_FIELD ? typeA : typeB;
+			uint referent;
+			// A bound-struct receiver has a separate proof that the field belongs to its selected arm.
+			if (owner != 0 && readWirPointerReferent(types, receiver, out referent)
+				&& verifyTypeKind(image, (WirTypeId)referent) != BOUND_STRUCT && referent != owner)
+				return POINTER_TYPE_MISMATCH;
+			if (opcode == ADDR_FIELD)
+				mismatch = mismatchedWirDereference(types, typeA, fieldType);
+			else
+				mismatch = mismatchedWirPointerValue(types, fieldType, opcode == LOAD_FIELD ? typeA : typeB);
+			break;
+		}
+		case CALL_D:
+		case CALL_D_W:
+		case TAILCALL_D:
+		case CALL_I:
+		case CALL_I_W:
+		case TAILCALL_I:
+			mismatch = mismatchedWirCallPointers(image, view, instruction, returnType);
+			break;
+		case PTR_CONVERT:
+		case PTR_TO_INT:
+		case INT_TO_PTR:
+		case BITCAST:
+		{
+			uint referent;
+			bool destinationPointer = readWirPointerReferent(types, typeA, out referent);
+			bool sourcePointer = readWirPointerReferent(types, typeB, out referent);
+			if (opcode == PTR_CONVERT && (!destinationPointer || !sourcePointer)
+				|| opcode == PTR_TO_INT && (!isWirIntegerConversionType(image, typeA) || !sourcePointer)
+				|| opcode == INT_TO_PTR && (!destinationPointer || !isWirIntegerConversionType(image, typeB))
+				|| opcode == BITCAST && (destinationPointer || sourcePointer))
+				return POINTER_CONVERSION_TYPE_INVALID;
+			break;
+		}
+	}
+	return mismatch ? POINTER_TYPE_MISMATCH : OK;
+}
+
+bool isWirIntegerConversionType(WirImageView image, uint type)
+{
+	WirPrimitiveType primitive;
+	if (tryGetLogPrimitiveType(image, (WirTypeId)type, out primitive))
+		return isBoundArmPrimitive(primitive);
+	uint signedness;
+	return boundIntegerSignedness(image, (WirTypeId)type, out signedness);
+}
+
+// Compact calls name their target and result in the instruction. Wide calls keep them in the callsite.
+bool mismatchedWirCallPointers(WirImageView image, const WirPointerVerification* view,
+	WirInstruction instruction, uint callerReturnType)
+{
+	WirOpcode opcode = (WirOpcode)instruction.opcode();
+	bool wide = opcode == CALL_D_W || opcode == CALL_I_W;
+	bool direct = opcode == CALL_D || opcode == CALL_D_W || opcode == TAILCALL_D;
+	bool tail = opcode == TAILCALL_D || opcode == TAILCALL_I;
+	WirCallsiteId callsiteId = (WirCallsiteId)(wide ? instruction.ax() : (uint)instruction.c());
+	WirCallsiteView callsite = default;
+	bool hasCallsite = findWirCallsite(image, callsiteId, out callsite);
+	if (wide && !hasCallsite)
+		return false;
+	uint destination = tail ? callerReturnType : pointerVerifyRegister(view,
+		wide ? callsite.getResultRegister() : instruction.a());
+	uint callsiteResult = callsite.getReturnType().raw();
+	if (mismatchedWirPointerValue(view.types, callsiteResult, destination))
+		return true;
+	if (!direct)
+		return false;
+	WirFunctionId callee = wide ? callsite.getTarget() : (WirFunctionId)(uint)instruction.b();
+	uint result = pointerVerifyEntitySlot(image, FUNCTION_SIGNATURES, callee.raw(), 4);
+	if (result == 0)
+		result = pointerVerifyEntitySlot(image, FUNCTIONS, callee.raw(), 8);
+	if (mismatchedWirPointerValue(view.types, result, destination)
+		|| mismatchedWirPointerValue(view.types, result, callsiteResult))
+		return true;
+	byte formal = 0;
+	bool defined = findDefinedFunctionParameterCount(image, callee, out formal);
+	uint limit = hasCallsite ? callsite.getArgumentCount() : formal;
+	uint first = hasCallsite ? callsite.getFirstArgumentRegister() : 0;
+	for (uint index = 0; index < limit && first + index < view.registerCount; index++)
+	{
+		uint parameter = index < 16
+			? pointerVerifyEntitySlot(image, FUNCTION_SIGNATURES, callee.raw(), 16 + index * 4) : 0;
+		if (parameter == 0 && defined && index < formal)
+			parameter = registerTypeForFunction(image, callee, (byte)index).raw();
+		if (mismatchedWirPointerValue(view.types, parameter, pointerVerifyRegister(view, (byte)(first + index))))
+			return true;
+	}
+	return false;
 }
 
 // A read-only global takes no store. A store through an address computed at run time is not detected.
