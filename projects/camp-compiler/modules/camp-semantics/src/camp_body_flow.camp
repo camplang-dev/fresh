@@ -214,16 +214,20 @@ bool bodyThisFieldAssigned(SemanticBodyBindState* state, const char[] field, uin
 internal void validateSemanticLocalReads(SemanticBodyBindState* state)
 {
 	LexedDocument* document = state.tree.getLexedDocument();
-	for (uint localIndex = 0; localIndex < state.locals.count; localIndex++)
+	SemanticLocalRecord[] locals = state.locals.range(0, state.locals.count);
+	for (uint localIndex = 0; localIndex < locals.length; localIndex++)
 	{
-		SemanticLocalRecord local = (*state.locals.at(localIndex));
+		SemanticLocalRecord local = locals[localIndex];
 		if (local.firstAssignmentStart == 0
 			|| local.firstAssignmentStart == local.declarationSpan.start)
 			continue;
-		uint tokenEnd5182 = bodyTokenIndexAtOrAfter(document, state.body.span.start + state.body.span.length);
+		uint scopeEnd = state.body.span.start + state.body.span.length;
+		if (local.scopeEnd < scopeEnd)
+			scopeEnd = local.scopeEnd;
+		uint tokenEnd = bodyTokenIndexAtOrAfter(document, scopeEnd);
 		for (uint tokenIndex = bodyNameFirst(state, local.name(),
 				bodyTokenIndexAtOrAfter(document, local.declarationSpan.start + local.declarationSpan.length));
-			tokenIndex < tokenEnd5182; tokenIndex = bodyNameAfter(state, tokenIndex))
+			tokenIndex < tokenEnd; tokenIndex = bodyNameAfter(state, tokenIndex))
 		{
 			SyntaxToken token = default;
 			if (!document.getToken(tokenIndex, out token)
@@ -231,9 +235,10 @@ internal void validateSemanticLocalReads(SemanticBodyBindState* state)
 				|| token.span.start >= state.body.span.start + state.body.span.length
 				|| !bodyTokenEquals(state.tree, token, local.name()))
 				continue;
+			// A spelling can belong to another local in a sibling block or a lambda.
 			if (bodyTokenIsMemberName(state.tree, document, tokenIndex)
-				|| bodyTokenIsSimpleAssignmentDestination(
-					state.tree, document, tokenIndex))
+				|| bodyTokenIsSimpleAssignmentDestination(state.tree, document, tokenIndex)
+				|| expressionFindLocal(locals, local.name(), token.span.start) != localIndex)
 				continue;
 			if (bodyLocalHasDominatingAssignment(state, document, local, token.span))
 				continue;
@@ -660,10 +665,124 @@ bool bodyLocalHasDominatingAssignment(
 			|| bodyTokenIsMemberName(state.tree, document, index)
 			|| !bodyTokenIsSimpleAssignmentDestination(state.tree, document, index))
 			continue;
-		if (bodyAssignmentDominates(state.tree, state.body, token.span, read))
+		if (bodyAssignmentDominates(state.tree, state.body, token.span, read)
+			|| bodyOutGuardDominates(state, document, index, token.span, read))
 			return true;
 	}
 	return bodyConditionalBranchesAssign(state, document, local, read);
+}
+
+inline uint BODY_OUT_WHEN_FALSE = 1;
+inline uint BODY_OUT_WHEN_TRUE = 2;
+inline uint BODY_OUT_ALWAYS = BODY_OUT_WHEN_FALSE | BODY_OUT_WHEN_TRUE;
+
+// After a guard returns on its true branch, only a false condition reaches the read.
+// A call writes its out argument on both outcomes once it runs.
+bool bodyOutGuardDominates(SemanticBodyBindState* state, LexedDocument* document, uint token,
+	TextSpan assignment, TextSpan read)
+{
+	SyntaxTree* tree = state.tree;
+	SyntaxToken previous = default;
+	if (token == 0 || !document.getToken(token - 1, out previous) || !bodyTokenEquals(tree, previous, "out"))
+		return false;
+	SyntaxNodeDescriptor child = bodyInnermostNodeAt(tree, assignment);
+	if (child.id == (SyntaxId)0)
+		return false;
+	uint outcomes = BODY_OUT_ALWAYS;
+	bool called = false;
+	for (SyntaxNodeDescriptor parent = tree.getParent(child.id); parent.id != (SyntaxId)0;
+		parent = tree.getParent(child.id))
+	{
+		if (parent.kind == SyntaxNodeKind.CONDITION_CLAUSE)
+		{
+			SyntaxNodeDescriptor guard = tree.getParent(parent.id);
+			if (guard.kind == SyntaxNodeKind.CLAUSE_CONDITION)
+				guard = tree.getParent(guard.id);
+			if (!called || !bodyKeywordEquals(tree, guard, "if")
+				|| read.start < guard.span.start + guard.span.length)
+				return false;
+			SyntaxNodeDescriptor branch = bodyLastDirectNode(tree, guard);
+			while (branch.kind == SyntaxNodeKind.BLOCK_STATEMENT)
+				branch = bodyLastDirectNode(tree, branch);
+			uint reachesRead = branch.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(tree, branch, "return")
+				? BODY_OUT_WHEN_FALSE : BODY_OUT_ALWAYS;
+			return (outcomes & reachesRead) == reachesRead
+				&& bodyAssignmentDominates(tree, state.body, assignment, read, guard.id);
+		}
+		if (parent.kind == SyntaxNodeKind.LAMBDA_EXPRESSION || bodyIsStatementKind(parent.kind))
+			return false;
+		if (called)
+		{
+			if (parent.kind == SyntaxNodeKind.BINARY_EXPRESSION)
+				outcomes = bodyOutBinaryOutcomes(tree, parent, child, outcomes);
+			else if (parent.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+				outcomes = child.id == bodyFirstDirectNode(tree, parent).id && outcomes == BODY_OUT_ALWAYS
+					? BODY_OUT_ALWAYS : 0;
+			else if (parent.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+			{
+				SyntaxNodeDescriptor prefix = bodyDirectNode(tree, parent, SyntaxNodeKind.UNARY_PREFIX, 0);
+				if (tree.getNodeOperator(prefix.id) == SyntaxOperator.LOGICAL_NOT)
+					outcomes = (outcomes & BODY_OUT_WHEN_FALSE) << 1 | (outcomes & BODY_OUT_WHEN_TRUE) >> 1;
+				else if (outcomes != BODY_OUT_ALWAYS)
+					outcomes = 0;
+			}
+			else if (parent.kind != SyntaxNodeKind.PARENTHESIZED_EXPRESSION
+				&& parent.kind != SyntaxNodeKind.BINARY_EXPRESSION_PART && outcomes != BODY_OUT_ALWAYS)
+				outcomes = 0;
+		}
+		called = called || parent.kind == SyntaxNodeKind.CALL_POSTFIX;
+		child = parent;
+	}
+	return false;
+}
+
+uint bodyOutBinaryPrecedence(SyntaxTree* tree, SyntaxNodeDescriptor binary, uint ordinal)
+{
+	SyntaxNodeDescriptor part = semanticExecutableBinaryPart(tree, binary, ordinal);
+	return part.id == (SyntaxId)0 ? 0 : semanticExecutableOperatorPrecedence(semanticExecutableOperator(tree, part));
+}
+
+// Grow from the operand through the flat syntax chain in precedence order.
+// At each level a left operator combines its right operand first, then peers associate to the left.
+uint bodyOutBinaryOutcomes(SyntaxTree* tree, SyntaxNodeDescriptor binary, SyntaxNodeDescriptor child, uint outcomes)
+{
+	uint first = 0;
+	if (child.kind == SyntaxNodeKind.BINARY_EXPRESSION_PART)
+	{
+		while (semanticExecutableBinaryPart(tree, binary, first).id != child.id)
+		{
+			if (semanticExecutableBinaryPart(tree, binary, first).id == (SyntaxId)0)
+				return 0;
+			first++;
+		}
+		first++;
+	}
+	uint last = first;
+	uint andPrecedence = semanticExecutableOperatorPrecedence(SemanticExecutableOperator.LOGICAL_AND);
+	uint orPrecedence = semanticExecutableOperatorPrecedence(SemanticExecutableOperator.LOGICAL_OR);
+	uint highest = semanticExecutableOperatorPrecedence(SemanticExecutableOperator.MULTIPLY);
+	for (uint precedence = highest; precedence != 0 && outcomes != 0; precedence--)
+	{
+		if (first != 0 && bodyOutBinaryPrecedence(tree, binary, first - 1) == precedence)
+		{
+			outcomes = precedence == andPrecedence ? outcomes & BODY_OUT_WHEN_TRUE
+				: precedence == orPrecedence ? outcomes & BODY_OUT_WHEN_FALSE
+				: outcomes == BODY_OUT_ALWAYS ? outcomes : 0;
+			first--;
+			while (first != 0 && bodyOutBinaryPrecedence(tree, binary, first - 1) >= precedence)
+				first--;
+		}
+		while (bodyOutBinaryPrecedence(tree, binary, last) == precedence)
+		{
+			if (outcomes != BODY_OUT_ALWAYS)
+				outcomes = precedence == andPrecedence ? outcomes & BODY_OUT_WHEN_TRUE
+					: precedence == orPrecedence ? outcomes & BODY_OUT_WHEN_FALSE : 0;
+			last++;
+			while (bodyOutBinaryPrecedence(tree, binary, last) > precedence)
+				last++;
+		}
+	}
+	return first == 0 && semanticExecutableBinaryPart(tree, binary, last).id == (SyntaxId)0 ? outcomes : 0;
 }
 
 /// Returns the smallest node whose span holds [span] and starts where [span] does, or an empty descriptor when
@@ -693,14 +812,15 @@ bool bodyAssignmentDominates(
 	SyntaxTree* tree,
 	SyntaxNodeDescriptor body,
 	TextSpan assignment,
-	TextSpan read)
+	TextSpan read,
+	SyntaxId completedGuard = (SyntaxId)0)
 {
 	SyntaxNodeDescriptor inner = bodyInnermostNodeAt(tree, assignment);
 	if ((uint)inner.id == 0)
-		return bodyAssignmentDominatesInFull(tree, body, assignment, read);
+		return bodyAssignmentDominatesInFull(tree, body, assignment, read, completedGuard);
 	for (SyntaxNodeDescriptor node = inner; (uint)node.id != 0; node = tree.getParent(node.id))
 	{
-		if (node.kind != SyntaxNodeKind.KEYWORD_STATEMENT
+		if (node.id == completedGuard || node.kind != SyntaxNodeKind.KEYWORD_STATEMENT
 			|| !bodySpanContains(body.span, node.span)
 			|| !bodyKeywordIsConditional(tree, node))
 			continue;
@@ -714,7 +834,8 @@ bool bodyAssignmentDominatesInFull(
 	SyntaxTree* tree,
 	SyntaxNodeDescriptor body,
 	TextSpan assignment,
-	TextSpan read)
+	TextSpan read,
+	SyntaxId completedGuard)
 {
 	uint window5518First = 0;
 	uint window5518End = 0;
@@ -723,6 +844,7 @@ bool bodyAssignmentDominatesInFull(
 	{
 		SyntaxNodeDescriptor node = default;
 		if (!tree.getNode(index, out node)
+			|| node.id == completedGuard
 			|| node.kind != SyntaxNodeKind.KEYWORD_STATEMENT
 			|| !bodySpanContains(body.span, node.span)
 			|| !bodySpanContains(node.span, assignment)
