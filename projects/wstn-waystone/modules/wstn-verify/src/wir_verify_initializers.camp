@@ -1,0 +1,244 @@
+namespace Wstn;
+
+// Typed static initializers of globals (specification section 15). A global's initializer is one of:
+// - no initializer: the zero object;
+// - `BYTES`: the bytes of a read-only datum, for a global that is a fixed array of integer units;
+// - a chain of `INIT_STORE`, `INIT_GLOBAL_ADDRESS` and `INIT_FUNCTION_ADDRESS` steps, each into a destination that a
+//   path of `INIT_FIELD` and `INIT_ELEMENT` nodes names (zero: the whole global), over a zeroed object;
+// - one constant expression, the value of a scalar global.
+// The verifier checks every step's value against the type of its destination, so a producer never states a byte offset.
+
+// The most path nodes one destination may have, and the most steps one chain may have beyond the section's own count.
+inline uint WIR_INITIALIZER_PATH_LIMIT = 32;
+
+// The records of the sections that give an initializer its types.
+internal struct WirInitializerTypes
+{
+	WirSectionView types;
+	WirSectionView fields;
+	WirSectionView expressions;
+	WirSectionView literals;
+	bool hasFields;
+	bool hasLiterals;
+}
+
+// Reads the type kind, or NONE when the type has no record.
+WirTypeKind readInitializerTypeKind(const WirInitializerTypes* view, uint type)
+{
+	nuint offset;
+	if (!findVerifyTypeRecord(view.types.payload(), view.types.entryCount(), type, out offset))
+		return NONE;
+	return (WirTypeKind)view.types.payload()[offset + 4];
+}
+
+// Reads the primitive of a primitive type, or NONE.
+WirPrimitiveType readInitializerPrimitive(const WirInitializerTypes* view, uint type)
+{
+	nuint offset;
+	if (!findVerifyTypeRecord(view.types.payload(), view.types.entryCount(), type, out offset)
+		|| (WirTypeKind)view.types.payload()[offset + 4] != PRIMITIVE)
+		return WirPrimitiveType.NONE;
+	return (WirPrimitiveType)view.types.payload()[offset + 5];
+}
+
+// Reads one slot of a type record, or zero when the type has no record.
+uint readInitializerTypeSlot(const WirInitializerTypes* view, uint type, nuint slot)
+{
+	nuint offset;
+	if (!findVerifyTypeRecord(view.types.payload(), view.types.entryCount(), type, out offset))
+		return 0;
+	return readVerifyU32(view.types.payload(), offset + slot);
+}
+
+bool isInitializerIntegerPrimitive(WirPrimitiveType primitive)
+	=> wirPrimitiveIsSignedInteger(primitive) || wirPrimitiveIsUnsignedInteger(primitive);
+
+// Finds the field record [field]; returns its owner and its type.
+bool findInitializerField(const WirInitializerTypes* view, uint field, out uint owner, out uint type)
+{
+	owner = 0;
+	type = 0;
+	if (!view.hasFields || view.fields.entrySize() != WIR_FIELD_RECORD_SIZE || field == 0)
+		return false;
+	const byte[] bytes = view.fields.payload();
+	uint count = view.fields.entryCount();
+	if ((ulong)count * WIR_FIELD_RECORD_SIZE > (ulong)bytes.length)
+		return false;
+	for (uint index = field <= count && readVerifyU32(bytes, (nuint)(field - 1) * WIR_FIELD_RECORD_SIZE) == field ? field - 1 : 0;
+		index < count; index++)
+	{
+		nuint at = (nuint)index * WIR_FIELD_RECORD_SIZE;
+		if (readVerifyU32(bytes, at) == field)
+		{
+			owner = readVerifyU32(bytes, at + 4);
+			type = readVerifyU32(bytes, at + 12);
+			return true;
+		}
+	}
+	return false;
+}
+
+// Reads a slot of the constant expression [expression], or zero when it is not one of the section.
+uint readInitializerExprSlot(const WirInitializerTypes* view, uint expression, nuint slot)
+{
+	if (expression == 0 || expression > view.expressions.entryCount())
+		return 0;
+	return readVerifyU32(view.expressions.payload(), (nuint)(expression - 1) * WIR_CONST_EXPR_RECORD_SIZE + slot);
+}
+
+WirConstExprKind readInitializerExprKind(const WirInitializerTypes* view, uint expression)
+{
+	if (expression == 0 || expression > view.expressions.entryCount())
+		return NONE;
+	return (WirConstExprKind)view.expressions.payload()[(nuint)(expression - 1) * WIR_CONST_EXPR_RECORD_SIZE + 4];
+}
+
+// Walks the destination path [path] from an object of type [root] and gives the type of the object it reaches. A field
+// must belong to the aggregate the path so far reaches, and an element names that array's element type.
+WirDiagnosticCode resolveInitializerPath(const WirInitializerTypes* view, uint root, uint path, uint depth, out uint reached)
+{
+	reached = root;
+	if (path == 0)
+		return OK;
+	if (depth >= WIR_INITIALIZER_PATH_LIMIT)
+		return INITIALIZER_PATH_INVALID;
+	WirConstExprKind kind = readInitializerExprKind(view, path);
+	if (kind != INIT_FIELD && kind != INIT_ELEMENT)
+		return INITIALIZER_PATH_INVALID;
+	uint outer;
+	WirDiagnosticCode outerCode = resolveInitializerPath(view, root, readInitializerExprSlot(view, path, 16), depth + 1, out outer);
+	if (outerCode != OK)
+		return outerCode;
+	WirTypeKind outerKind = readInitializerTypeKind(view, outer);
+	if (kind == INIT_FIELD)
+	{
+		uint owner;
+		uint fieldType;
+		if ((outerKind != STRUCT && outerKind != UNION)
+			|| !findInitializerField(view, readInitializerExprSlot(view, path, 12), out owner, out fieldType))
+			return INITIALIZER_PATH_INVALID;
+		// A bound struct names the fields of the arm that the target chooses, so it holds any arm's field.
+		if (owner != outer && !equivalentWirPointerTypes(view.types, owner, outer))
+			return INITIALIZER_PATH_INVALID;
+		reached = fieldType;
+		return OK;
+	}
+	uint index = readInitializerExprSlot(view, path, 12);
+	uint element = readInitializerExprSlot(view, path, 8);
+	if (outerKind != ARRAY || index == 0 || index > view.expressions.entryCount()
+		|| !equivalentWirPointerTypes(view.types, readInitializerTypeSlot(view, outer, 8), element))
+		return INITIALIZER_PATH_INVALID;
+	reached = element;
+	return OK;
+}
+
+// Reports whether the value [value], a constant expression, has a type that [destination] holds. A literal states its
+// own type; the late-constant operations produce integers, and only an integer or boolean destination takes one.
+bool initializerValueFits(const WirInitializerTypes* view, uint destination, uint value)
+{
+	WirConstExprKind kind = readInitializerExprKind(view, value);
+	if (kind == NONE)
+		return false;
+	WirTypeKind destinationKind = readInitializerTypeKind(view, destination);
+	if (kind == LITERAL)
+	{
+		uint literal = readInitializerExprSlot(view, value, 12);
+		uint literalType = view.hasLiterals && literal != 0 && literal <= view.literals.entryCount()
+			? readVerifyU32(view.literals.payload(), (nuint)(literal - 1) * WIR_CONST_LITERAL_RECORD_SIZE + 4) : 0;
+		return literalType != 0 && equivalentWirPointerTypes(view.types, destination, literalType);
+	}
+	if (destinationKind != PRIMITIVE)
+		return false;
+	WirPrimitiveType primitive = readInitializerPrimitive(view, destination);
+	return primitive == WirPrimitiveType.B1 || isInitializerIntegerPrimitive(primitive);
+}
+
+// Checks one global's initializer against the global's type.
+WirDiagnosticCode verifyGlobalInitializer(const WirInitializerTypes* view, uint globalType, uint initializer)
+{
+	if (initializer == 0)
+		return OK;
+	WirConstExprKind head = readInitializerExprKind(view, initializer);
+	if (head == GLOBAL_ADDRESS || head == FUNCTION_ADDRESS)
+		return INITIALIZER_KIND_INVALID;
+	if (head == BYTES)
+	{
+		uint element = readInitializerTypeSlot(view, globalType, 8);
+		if (readInitializerTypeKind(view, globalType) != ARRAY
+			|| !isInitializerIntegerPrimitive(readInitializerPrimitive(view, element))
+			|| readInitializerExprSlot(view, initializer, 16) != 0)
+			return INITIALIZER_KIND_INVALID;
+		return OK;
+	}
+	if (head != INIT_STORE && head != INIT_GLOBAL_ADDRESS && head != INIT_FUNCTION_ADDRESS)
+		return initializerValueFits(view, globalType, initializer) ? OK : INITIALIZER_TYPE_MISMATCH;
+	uint step = initializer;
+	// The chain visits each expression at most once, so a cycle ends at the section's count.
+	for (uint remaining = view.expressions.entryCount(); step != 0; remaining--)
+	{
+		WirConstExprKind kind = readInitializerExprKind(view, step);
+		if (remaining == 0 || (kind != INIT_STORE && kind != INIT_GLOBAL_ADDRESS && kind != INIT_FUNCTION_ADDRESS))
+			return INITIALIZER_KIND_INVALID;
+		uint destination;
+		WirDiagnosticCode code = resolveInitializerPath(view, globalType, readInitializerExprSlot(view, step, 20), 0, out destination);
+		if (code != OK)
+			return code;
+		uint stored = readInitializerExprSlot(view, step, 8);
+		WirTypeKind destinationKind = readInitializerTypeKind(view, destination);
+		if (kind == INIT_STORE)
+		{
+			if ((destinationKind != PRIMITIVE && destinationKind != POINTER)
+				|| !equivalentWirPointerTypes(view.types, destination, stored)
+				|| !initializerValueFits(view, destination, readInitializerExprSlot(view, step, 12)))
+				return INITIALIZER_TYPE_MISMATCH;
+		}
+		else if (destinationKind != POINTER || readInitializerTypeKind(view, stored) != POINTER
+			|| !equivalentWirPointerTypes(view.types, destination, stored))
+			return INITIALIZER_TYPE_MISMATCH;
+		step = readInitializerExprSlot(view, step, 16);
+	}
+	return OK;
+}
+
+// Checks the structure of one path node: its field, index and outer path name entities of the image.
+internal bool verifyInitializerPathNode(const WirInitializerTypes* view, uint expression)
+{
+	WirConstExprKind kind = readInitializerExprKind(view, expression);
+	uint data = readInitializerExprSlot(view, expression, 12);
+	uint outer = readInitializerExprSlot(view, expression, 16);
+	if (outer > view.expressions.entryCount())
+		return false;
+	if (kind == INIT_FIELD)
+	{
+		uint owner;
+		uint type;
+		return findInitializerField(view, data, out owner, out type);
+	}
+	return data != 0 && data <= view.expressions.entryCount() && readInitializerExprSlot(view, expression, 8) != 0;
+}
+
+// Checks the typed initializers of every global of the image.
+internal void verifyGlobalInitializers(WirImageView image, WirSectionView globals, WirDiagnosticList* diagnostics)
+{
+	uint size = globals.entrySize();
+	WirSectionView types;
+	WirSectionView expressions;
+	if ((size != WIR_GLOBAL_RECORD_SIZE && size != WIR_GLOBAL_FLAGGED_RECORD_SIZE)
+		|| (ulong)globals.entryCount() * size > (ulong)globals.payload().length
+		|| !image.findSection(TYPES, out types) || types.entrySize() != WIR_TYPE_RECORD_SIZE
+		|| !image.findSection(CONST_EXPR, out expressions) || expressions.entrySize() != WIR_CONST_EXPR_RECORD_SIZE)
+		return;
+	WirSectionView fields;
+	WirSectionView literals;
+	bool hasFields = image.findSection(FIELDS, out fields);
+	bool hasLiterals = image.findSection(CONST_LITERALS, out literals) && literals.entrySize() == WIR_CONST_LITERAL_RECORD_SIZE;
+	WirInitializerTypes view = { types, fields, expressions, literals, hasFields, hasLiterals };
+	const byte[] bytes = globals.payload();
+	for (uint index = 0; index < globals.entryCount(); index++)
+	{
+		nuint at = (nuint)index * size;
+		WirDiagnosticCode code = verifyGlobalInitializer(&view, readVerifyU32(bytes, at + 8), readVerifyU32(bytes, at + 12));
+		if (code != OK)
+			diagnostics.add(errorDiagnostic(code, { RECORD, GLOBALS, (WirFunctionId)0, index, globals.offset() + (ulong)at }));
+	}
+}

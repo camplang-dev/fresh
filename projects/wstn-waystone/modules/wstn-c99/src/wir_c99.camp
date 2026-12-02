@@ -246,17 +246,27 @@ struct WirC99Cursor
 	byte gotoPatchCount;
 	escaped byte[] rodata;
 	uint rodataCount;
-	// A function named in a static aggregate initializer is a relocation, not a number: its slot in the
-	// aggregate's read-only bytes stays zero and the global's initializer chains a function address at
-	// that offset. [functionRelocationOffsets] are absolute offsets into [rodata].
-	fixed uint[1024] functionRelocationOffsets;
-	fixed uint[1024] functionRelocationTargets;
-	uint functionRelocationCount;
-	// Each global that holds function addresses gets its own read-only data entry, copied from a slice of
-	// [rodata] when the module is finished. The shared entry is always id 1, so these are ids 2 and up.
-	fixed uint[256] relocatedGlobalStarts;
-	fixed uint[256] relocatedGlobalLengths;
-	uint relocatedGlobalCount;
+	// A static aggregate initializer is read as flat bytes. Alongside the bytes it notes each nonzero store and each
+	// function it names as a step: the type of the stored field, the value or function, and the destination path in
+	// the global. A global that holds function addresses takes its initial value from those steps instead of the
+	// bytes. [staticStepOffsets] are absolute offsets into [rodata].
+	fixed uint[2048] staticStepOffsets;
+	fixed uint[2048] staticStepTypes;
+	fixed uint[2048] staticStepTargets;
+	fixed uint[2048] staticStepPaths;
+	fixed long[2048] staticStepValues;
+	uint staticStepCount;
+	// One more than the offset of the first step that did not fit, or zero.
+	uint staticStepDropped;
+	// The destination paths of the steps, as nodes that name a field or an element of their parent node (an index plus
+	// one; zero is the whole global). [staticPathNodes] holds the WIR node of each once a global's chain needs it.
+	fixed byte[256] staticPathKinds;
+	fixed uint[256] staticPathData;
+	fixed uint[256] staticPathTypes;
+	fixed uint[256] staticPathParents;
+	fixed uint[256] staticPathNodes;
+	uint staticPathCount;
+	uint staticPath;
 	WirTypeId intType;
 	WirTypeId charType;
 	WirTypeId voidType;
@@ -596,13 +606,6 @@ WirC99CompileResult compilePreprocessedC99ToWirWithExports(const char[] source, 
 		for (uint i = 0; i < cursor.rodataCount; i++)
 			rodata[i] = cursor.rodata[i];
 		emitter.addRodataBytes(rodata);
-		for (uint relocated = 0; relocated < cursor.relocatedGlobalCount; relocated++)
-		{
-			byte[] slice = new byte[cursor.relocatedGlobalLengths[relocated]] finally delete;
-			for (uint i = 0; i < slice.length; i++)
-				slice[i] = cursor.rodata[cursor.relocatedGlobalStarts[relocated] + i];
-			emitter.addRodataBytes(slice);
-		}
 	}
 
 	WirEmitResult emitted = emitter.finish();
@@ -687,7 +690,7 @@ bool parseC99TopLevel(WirC99Cursor* cursor, WirEmitter* emitter)
 		}
 		else
 		{
-			WirConstExprId initializer = makeC99ZeroConst(emitter, cursor.intType);
+			WirConstExprId initializer = (WirConstExprId)0;
 			bool rodataBacked = false;
 			uint rodataOffset = 0;
 			if (peekC99(cursor) == '=')
@@ -733,7 +736,7 @@ bool parseC99ExternDeclaration(WirC99Cursor* cursor, WirEmitter* emitter)
 		const char[] globalName = c99DeclaratorName(cursor, declarator);
 		if (findC99Global(cursor, globalName).raw() == 0)
 		{
-			WirConstExprId initializer = makeC99ZeroConst(emitter, cursor.intType);
+			WirConstExprId initializer = (WirConstExprId)0;
 			WirGlobalId global = emitter.addGlobal(emitter.addString(globalName), declarator.type.wirType, initializer);
 			if (!addC99Global(cursor, globalName, global, declarator.type, declarator.isArray, false, false, 0))
 				return false;
@@ -4021,14 +4024,15 @@ bool parseC99FunctionParameterList(WirC99Cursor* cursor, WirEmitter* emitter, Wi
 
 bool parseC99GlobalInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99Type type, out WirConstExprId initializer, out bool rodataBacked, out uint rodataOffset)
 {
-	initializer = makeC99ZeroConst(emitter, cursor.intType);
+	// A global without a value is the zero object.
+	initializer = (WirConstExprId)0;
 	rodataBacked = false;
 	rodataOffset = 0;
 	skipC99Space(cursor);
 		if (peekC99(cursor) == '{')
 		{
 			uint aggregateRodataOffset = 0;
-			uint relocationMark = cursor.functionRelocationCount;
+			uint relocationMark = cursor.staticStepCount;
 			if (type.arrayCount != 0 && parseC99RodataAggregateArrayInitializer(cursor, emitter, type, out aggregateRodataOffset))
 			{
 				rodataBacked = true;
@@ -4084,7 +4088,7 @@ bool parseC99GlobalInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99
 			rodataBacked = true;
 			rodataOffset = offset;
 		}
-		initializer = makeC99ZeroConst(emitter, cursor.intType);
+		initializer = (WirConstExprId)0;
 		return true;
 	}
 	long value = 0;
@@ -4094,32 +4098,98 @@ bool parseC99GlobalInitializer(WirC99Cursor* cursor, WirEmitter* emitter, WirC99
 	return true;
 }
 
-// A global whose read-only initializer names functions becomes an ordinary global: its bytes are a
-// slice of the read-only data (own entry, id 2 and up) and each function is an address relocation at
-// its offset, so a native target can resolve it. Without functions the global stays read-only data.
+// Builds the typed destination path of the node [path] (an index plus one into the cursor's path nodes; zero is the whole
+// global) once, outer node first. Returns zero for the whole global or when the emitter has no room.
+WirConstExprId buildC99StaticPath(WirC99Cursor* cursor, WirEmitter* emitter, uint path)
+{
+	if (path == 0)
+		return (WirConstExprId)0;
+	uint at = path - 1;
+	if (cursor.staticPathNodes[at] != 0)
+		return (WirConstExprId)cursor.staticPathNodes[at];
+	WirConstExprId outer = buildC99StaticPath(cursor, emitter, cursor.staticPathParents[at]);
+	WirConstExprId node = cursor.staticPathKinds[at] == 1
+		? emitter.addInitFieldPath((WirFieldId)cursor.staticPathData[at], outer)
+		: emitter.addInitElementPath(makeC99IntConst(emitter, cursor.intType, (long)cursor.staticPathData[at]),
+			(WirTypeId)cursor.staticPathTypes[at], outer);
+	cursor.staticPathNodes[at] = node.raw();
+	return node;
+}
+
+// Pushes a destination path node, a field (kind 1, [data] its field ID) or an array element (kind 2, [data] its index and
+// [type] its type) of the current path, and makes it current. Returns the path to restore, or `uint.MAX` when the table is full.
+uint pushC99StaticPath(WirC99Cursor* cursor, byte kind, uint data, WirTypeId type)
+{
+	uint saved = cursor.staticPath;
+	if (cursor.staticPathCount >= 256)
+	{
+		cursor.staticPath = uint.MAX;
+		return saved;
+	}
+	uint at = cursor.staticPathCount;
+	cursor.staticPathKinds[at] = kind;
+	cursor.staticPathData[at] = data;
+	cursor.staticPathTypes[at] = type.raw();
+	cursor.staticPathParents[at] = saved;
+	cursor.staticPathNodes[at] = 0;
+	cursor.staticPathCount++;
+	cursor.staticPath = at + 1;
+	return saved;
+}
+
+// Notes that the initializer stores [value] in a field of [type] or, for a nonzero [function], the address of that function.
+// The step stays at the offset the field's bytes are written at. A store of zero is nothing, as the global starts zero.
+void noteC99StaticStep(WirC99Cursor* cursor, WirTypeId type, long value, uint function)
+{
+	if (value == 0 && function == 0)
+		return;
+	if (cursor.staticStepCount >= 2048 || cursor.staticPath == uint.MAX)
+	{
+		if (cursor.staticStepDropped == 0)
+			cursor.staticStepDropped = cursor.rodataCount + 1;
+		return;
+	}
+	uint at = cursor.staticStepCount;
+	cursor.staticStepOffsets[at] = cursor.rodataCount;
+	cursor.staticStepTypes[at] = type.raw();
+	cursor.staticStepTargets[at] = function;
+	cursor.staticStepPaths[at] = cursor.staticPath;
+	cursor.staticStepValues[at] = value;
+	cursor.staticStepCount++;
+}
+
+// A global whose static initializer names functions takes a typed chain of the stores and function addresses it noted
+// from [mark], placed by field and element; its bytes, copied from read-only data, are not what it starts with. Without
+// functions the steps are dropped and the global stays read-only data.
 bool bindC99FunctionRelocations(WirC99Cursor* cursor, WirEmitter* emitter, uint mark, uint start, out WirConstExprId initializer, out bool rodataBacked)
 {
-	initializer = makeC99ZeroConst(emitter, cursor.intType);
+	initializer = (WirConstExprId)0;
 	rodataBacked = true;
-	uint end = cursor.rodataCount;
-	if (cursor.functionRelocationCount <= mark)
+	uint first = mark;
+	bool functions = false;
+	for (uint index = mark; index < cursor.staticStepCount; index++)
+		functions = functions || cursor.staticStepTargets[index] != 0;
+	if (!functions)
+	{
+		cursor.staticStepCount = mark;
 		return true;
-	if (cursor.relocatedGlobalCount >= 256)
-		return c99SemanticError(cursor, "at most 256 globals holding function addresses", "more such globals", "while lowering a static aggregate initializer");
+	}
+	if (cursor.staticStepDropped != 0 && cursor.staticStepDropped - 1 >= start)
+		return c99SemanticError(cursor, "at most 2048 stored values in a static initializer that names functions", "more stored values", "while lowering a static aggregate initializer");
 	WirConstExprId chain = (WirConstExprId)0;
-	uint index = cursor.functionRelocationCount;
-	while (index > mark)
+	uint index = cursor.staticStepCount;
+	while (index > first)
 	{
 		index--;
-		chain = emitter.addFunctionAddressExpr((WirFunctionId)cursor.functionRelocationTargets[index],
-			cursor.functionRelocationOffsets[index] - start, chain);
+		WirConstExprId path = buildC99StaticPath(cursor, emitter, cursor.staticStepPaths[index]);
+		WirTypeId type = (WirTypeId)cursor.staticStepTypes[index];
+		if (cursor.staticStepTargets[index] != 0)
+			chain = emitter.addInitFunctionAddressExpr((WirFunctionId)cursor.staticStepTargets[index], type, path, chain);
+		else
+			chain = emitter.addInitStoreExpr(makeC99IntConst(emitter, type, cursor.staticStepValues[index]), type, path, chain);
 	}
-	cursor.functionRelocationCount = mark;
-	uint blob = cursor.relocatedGlobalCount;
-	cursor.relocatedGlobalStarts[blob] = start;
-	cursor.relocatedGlobalLengths[blob] = end - start;
-	cursor.relocatedGlobalCount++;
-	initializer = emitter.addRodataBytesExpr((WirRodataId)(blob + 2), (WirTypeId)0, chain);
+	cursor.staticStepCount = mark;
+	initializer = chain;
 	rodataBacked = false;
 	return true;
 }
@@ -4507,6 +4577,9 @@ bool parseC99RodataAggregateInitializer(WirC99Cursor* cursor, WirEmitter* emitte
 	skipC99Space(cursor);
 	if (!c99TypeIsAggregate(type))
 		return false;
+	// Every step of the earlier globals is gone, so the destination paths start again.
+	cursor.staticPathCount = 0;
+	cursor.staticPath = 0;
 	offset = cursor.rodataCount;
 	if (parseC99RodataAggregateElement(cursor, emitter, type))
 		return true;
@@ -4532,6 +4605,8 @@ bool parseC99RodataAggregateArrayInitializer(WirC99Cursor* cursor, WirEmitter* e
 		elementType.wirType = elementType.aggregateWirType;
 	if (!c99TypeIsAggregate(elementType))
 		return false;
+	cursor.staticPathCount = 0;
+	cursor.staticPath = 0;
 	cursor.offset++;
 	offset = cursor.rodataCount;
 	uint count = 0;
@@ -4545,7 +4620,10 @@ bool parseC99RodataAggregateArrayInitializer(WirC99Cursor* cursor, WirEmitter* e
 		}
 		if (type.arrayCount != 0 && count >= type.arrayCount)
 			return c99SemanticError(cursor, "array initializer within declared bound", "too many initializer values", "while lowering global aggregate rodata initializer");
-		if (!parseC99RodataAggregateElement(cursor, emitter, elementType))
+		uint outerPath = pushC99StaticPath(cursor, 2, count, elementType.wirType);
+		bool parsedElement = parseC99RodataAggregateElement(cursor, emitter, elementType);
+		cursor.staticPath = outerPath;
+		if (!parsedElement)
 		{
 			cursor.offset = start;
 			rewindC99Rodata(cursor, rodataStart);
@@ -4603,7 +4681,10 @@ bool parseC99RodataAggregateElement(WirC99Cursor* cursor, WirEmitter* emitter, W
 			WirC99FieldSymbol field = cursor.fields.getItem(fieldIndex);
 			if (field.ownerType.raw() != type.wirType.raw())
 				continue;
-			if (!parseC99RodataFieldInitializer(cursor, emitter, field.type))
+			uint outerPath = pushC99StaticPath(cursor, 1, field.field.raw(), (WirTypeId)0);
+			bool parsed = parseC99RodataFieldInitializer(cursor, emitter, field.type);
+			cursor.staticPath = outerPath;
+			if (!parsed)
 				return false;
 			uint written = (uint)c99FlatTypeSize(cursor, field.type);
 			if (written < maxSize && !appendC99ZeroBytes(cursor, maxSize - written))
@@ -4628,7 +4709,10 @@ bool parseC99RodataAggregateElement(WirC99Cursor* cursor, WirEmitter* emitter, W
 		if (aligned > written && !appendC99ZeroBytes(cursor, aligned - written))
 			return false;
 		written = aligned;
-		if (!parseC99RodataFieldInitializer(cursor, emitter, field.type))
+		uint outerPath = pushC99StaticPath(cursor, 1, field.field.raw(), (WirTypeId)0);
+		bool parsed = parseC99RodataFieldInitializer(cursor, emitter, field.type);
+		cursor.staticPath = outerPath;
+		if (!parsed)
 			return false;
 		written += (uint)c99FlatTypeSize(cursor, field.type);
 		skipC99Space(cursor);
@@ -4668,7 +4752,10 @@ bool parseC99RodataFieldInitializer(WirC99Cursor* cursor, WirEmitter* emitter, W
 		}
 		long castedValue = 0;
 		if (depth == 0 && parseC99ConstInt(cursor, emitter, out castedValue))
+		{
+			noteC99StaticStep(cursor, type.wirType, castedValue, 0);
 			return appendC99IntegerLittleEndian(cursor, castedValue, 8);
+		}
 		cursor.offset = before;
 		restoreC99Diagnostics(cursor, diagnosticStart, sourceDiagnosticStart);
 	}
@@ -4678,16 +4765,15 @@ bool parseC99RodataFieldInitializer(WirC99Cursor* cursor, WirEmitter* emitter, W
 		WirFunctionId function = findC99Function(cursor, name);
 		if (function.raw() != 0)
 		{
-			if (cursor.functionRelocationCount >= 1024)
-				return c99SemanticError(cursor, "at most 1024 function addresses in static initializers", "more function addresses", "while lowering a static aggregate initializer");
-			cursor.functionRelocationOffsets[cursor.functionRelocationCount] = cursor.rodataCount;
-			cursor.functionRelocationTargets[cursor.functionRelocationCount] = function.raw();
-			cursor.functionRelocationCount++;
+			noteC99StaticStep(cursor, type.wirType, 0, function.raw());
 			return appendC99IntegerLittleEndian(cursor, 0, 8);
 		}
 		WirC99VariableInfo global = findC99VariableInfo(cursor, name);
 		if (global.found && global.isGlobal && global.rodataBacked)
+		{
+			noteC99StaticStep(cursor, type.wirType, ((long)1 << 32) + (long)global.rodataOffset, 0);
 			return appendC99IntegerLittleEndian(cursor, ((long)1 << 32) + (long)global.rodataOffset, 8);
+		}
 		cursor.offset = before;
 	}
 	else
@@ -4695,6 +4781,7 @@ bool parseC99RodataFieldInitializer(WirC99Cursor* cursor, WirEmitter* emitter, W
 	long value = 0;
 	if (!parseC99ConstInt(cursor, emitter, out value))
 		return false;
+	noteC99StaticStep(cursor, type.wirType, value, 0);
 	return appendC99IntegerLittleEndian(cursor, value, (byte)c99FlatTypeSize(cursor, type));
 }
 
@@ -4702,9 +4789,10 @@ bool parseC99RodataFieldInitializer(WirC99Cursor* cursor, WirEmitter* emitter, W
 void rewindC99Rodata(WirC99Cursor* cursor, uint start)
 {
 	cursor.rodataCount = start;
-	while (cursor.functionRelocationCount != 0
-		&& cursor.functionRelocationOffsets[cursor.functionRelocationCount - 1] >= start)
-		cursor.functionRelocationCount--;
+	while (cursor.staticStepCount != 0 && cursor.staticStepOffsets[cursor.staticStepCount - 1] >= start)
+		cursor.staticStepCount--;
+	if (cursor.staticStepDropped != 0 && cursor.staticStepDropped - 1 >= start)
+		cursor.staticStepDropped = 0;
 }
 
 bool appendC99ZeroBytes(WirC99Cursor* cursor, uint count)

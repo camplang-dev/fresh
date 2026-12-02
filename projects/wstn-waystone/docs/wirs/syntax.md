@@ -306,18 +306,19 @@ K7 EQU MUL(K6, K4)
 ```
 
 `OFFSETOF` takes the canonical numeric field label emitted by the disassembler.
-`BYTES` takes a declared `RODATA` name and may only initialize a global: the global starts as
-those bytes, followed by zero bytes up to its size. An optional second operand names an
-`ADDRESS` constant whose chain is applied after the bytes.
-`ADDRESS(G1, 8)` may only initialize a global too, or be chained from `BYTES` or another
-`ADDRESS`: it stores the address of the global with the canonical numeric label `G1` at byte
-offset 8 of the global being initialized, pointer-sized and little-endian. A third operand names
-the next `ADDRESS` constant, so one global can hold many addresses; a global initialized by an
-`ADDRESS` alone starts zeroed.
-`FUNCADDR(1, 8)` is the function counterpart of `ADDRESS`: it stores the code address of the function
-with the numeric ID `1`, defined or imported, at byte offset 8 of the global being initialized. It
-takes an optional third operand naming the next `ADDRESS` or `FUNCADDR` constant, and shares the
-chain rules of `ADDRESS`. An ID that is not in the functions section is rejected by the verifier.
+`BYTES` takes a declared `RODATA` name and may only initialize a global that is a fixed array of fixed-width integer
+units: the global starts as those bytes, followed by zero bytes up to its size. Nothing follows it in the chain.
+A global's other initial values are typed steps over the zero object, each into a destination that a path names.
+`INITFIELD(F1)` is the path node of the field with the canonical numeric label `F1` of the object the path reaches;
+an optional second operand names the outer path node (`INITFIELD(F2, K7)`). `INITELEM(K3, UInt)` is the path node of the
+element of an array whose index is the earlier constant `K3` and whose element type is `UInt`; it takes the same
+optional outer path. A path is written in a step as `K<n>`, or `-` for the whole global.
+`INITSTORE(K4, K8, UInt)` stores the earlier constant `K4`, a literal of the destination's type, in the destination
+`K8` names, whose type is `UInt`. `INITADDR(G1, K8, PtrInt)` stores the address of the global with the canonical numeric
+label `G1`, and `INITFUNC(1, K8, PtrFn)` the code address of the function with the numeric ID `1`, defined or imported.
+Each takes a type, the destination's pointer type for an address step, and an optional fourth operand that names the next
+step of the chain. A verifier rejects a path that does not name a field or element of the object it reaches, a value or
+address that the destination's type does not hold, and an ID that is not in the functions section.
 `SIZEOF` and `ALIGNOF` take a declared type name. `ADD`, `SUB`, and `MUL` take
 two earlier constant names. Literal constants retain their explicit result type
 after `:`. In a type position, a primitive WIR spelling such as `c_int` may also
@@ -372,8 +373,7 @@ errors explicit while preserving the exact final byte sequence in WIR.
 
 `GLOBAL` declares module storage. Its optional initializer names an earlier WIR
 constant expression; omitted initialization is zero storage. `READONLY` marks a
-global that no instruction stores to; its initializer may not store addresses or
-other values at start-up.
+global that no instruction stores to; its initializer is as static as any global's.
 `LOCAL` appears in a `PROC` before `REGISTERS`, belongs to that function, and
 creates a WIR local-object record.
 

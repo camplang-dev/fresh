@@ -771,9 +771,9 @@ A global symbol similarly resolves through a stable `GlobalSlot` or link binding
 
 A global may be flagged read-only: no code stores to it, and its storage holds its initial value for the life of the
 image, so an implementation may place it in read-only memory. The `GLOBALS` record then has a flags word whose bit 0 is
-that flag (see [container-v1.md](container-v1.md)). Its initializer, if it has one, gives the whole value: a chain of
-start-up stores is invalid, and so is `STORE.GLOBAL` to it. A store through an address computed from a read-only global
-is undefined; the verifier does not detect it.
+that flag (see [container-v1.md](container-v1.md)). Its initializer, if it has one, gives the whole value, as every
+global's static initializer does (section 15); `STORE.GLOBAL` to it is invalid. A store through an address computed from
+a read-only global is undefined; the verifier does not detect it.
 
 ## 13.3 Imports and exports
 
@@ -882,9 +882,9 @@ Late constants are represented as a typed, side-effect-free directed acyclic gra
 | `BITWIDTH` | `TypeId` | value width in bits |
 | `PREDICATE` | predicate ID | 1 when the predicate of the image's predicate pool holds on the bound target, else 0 (`b1`) |
 | `SPECWIDTH` | image string | width in bytes the bound target gives the type specifier of that name; the natural width (pointer size) when the target lists none |
-| `ADDRESS` | symbol/rodata identity | relocatable address value |
-| `FUNCTION_ADDRESS` | function identity | relocatable code address of a defined or imported function |
-| `INIT_STORE`, `INIT_GLOBAL_ADDRESS`, `INIT_FUNCTION_ADDRESS` | value node or entity identity, offset node | initializer step that stores a value, a global's address or a function's address at a bound offset |
+| `ADDRESS`, `FUNCTION_ADDRESS` | | retired kinds 9 and 10; a verifier rejects them |
+| `INIT_STORE`, `INIT_GLOBAL_ADDRESS`, `INIT_FUNCTION_ADDRESS` | value node or entity identity, destination path | typed initializer step that stores a value, a global's address or a function's address in the destination its path names |
+| `INIT_FIELD`, `INIT_ELEMENT` | field; index node and element type | destination path node: a field or an array element of the object the outer path names |
 | `ADD`, `SUB`, `MUL` | two integer nodes | typed arithmetic |
 | `SDIV`, `UDIV`, `SREM`, `UREM` | two nodes | typed division/remainder |
 | `AND`, `OR`, `XOR`, `NOT` | integer nodes | bitwise operation |
@@ -896,15 +896,13 @@ Late constants are represented as a typed, side-effect-free directed acyclic gra
 | `CONVERT` | value, destination type | semantic constant conversion |
 | `PTR_ADD` | link value, element count | relocatable pointer arithmetic |
 
-`FUNCTION_ADDRESS` is the function counterpart of `ADDRESS` (const-expr kind 10; `ADDRESS` is kind 9). It names a function in the functions section, defined or imported, and is valid only in a global initializer, in the same chain as `ADDRESS`: its record stores the function ID in the data field, the byte offset of the stored pointer in the type slot, and the next expression of the chain in `left`. A verifier rejects a target that is not in the functions section. At instantiation the runtime stores the function's code address, pointer-sized, at that offset; the interpreter's code address is the function ID. The new kind is an additive extension of the constant-expression record: images that never use it are unchanged.
-
-`ADDRESS`, `FUNCTION_ADDRESS`, `INIT_GLOBAL_ADDRESS` and `INIT_FUNCTION_ADDRESS` retain their existing verification. [hq#718](http://192.168.0.7:33000/camp/hq/issues/718) will provide typed static address initializers.
+Kinds 9 and 10 (`ADDRESS` and `FUNCTION_ADDRESS`) were address steps whose byte offset a producer stated as a node. A verifier rejects both with `INITIALIZER_KIND_INVALID`: the typed steps of section 15 replace them.
 
 `SPECWIDTH` (const-expr kind 38) is a late constant with no operand but a name: its data field holds the string ID of a type specifier such as `_far`, and its value is the number of bytes the bound target gives data under that specifier. A target that lists no width for the name gives it the natural width. It exists so that a constraint can state the width range a producer assumed for a specifier, the way `SIZEOF` of `nint` states the natural-width range; a verifier rejects a name that is not a string of the image. The kind is an additive extension of the constant-expression record: images that never use it are unchanged.
 
 `PREDICATE` (const-expr kind 39) is a late constant with no operand but a predicate: its data field holds a nonzero ID of the image's predicate pool (section `PREDICATES`), and its value is 1 when the predicate holds under the fact assignment of the bound target, else 0, typed `b1`. A fact the target does not declare is the bind error `PREDICATE_UNKNOWN_FACT`, never false (the rule that conditions follow). It combines with `SELECT`, whose condition is any node, so a producer writes `configured(F) ? a : b` as `SELECT(PREDICATE(p), a, b)` and the target, not the producer, chooses the arm; every node of the table is evaluated, so both arms must evaluate. The predicate pool is read for this kind even when no entity of the image is conditioned. A verifier rejects a zero or out-of-range predicate ID and an image with no pool. The kind is an additive extension of the constant-expression record: images that never use it are unchanged. A conditioned image has no semantic `.wirs` text, so the lossless form carries the kind.
 
-`INIT_STORE`, `INIT_GLOBAL_ADDRESS` and `INIT_FUNCTION_ADDRESS` (const-expr kinds 35, 36 and 37) are the initializer steps whose byte offset is a bound constant. They are valid only in a global initializer, in the same chain as `ADDRESS` and `FUNCTION_ADDRESS` (a chain may mix all five kinds, and a `BYTES` initializer's `left` may name one). Each record keeps the next step of the chain in `left` and the constant node that gives the byte offset in the initialized object in `right`; the data field holds the node whose value is stored (`INIT_STORE`, whose type slot is the scalar type that gives the stored width), the target global ID (`INIT_GLOBAL_ADDRESS`) or the target function ID (`INIT_FUNCTION_ADDRESS`). A global whose initializer is one of these starts zeroed with every step applied at instantiation, so the offset is `OFFSETOF` of a field, `SIZEOF` of an element times its index, or any sum of them, and the producer chooses no number that depends on the target. A verifier rejects a step whose offset or next step is not a node of the table, a store whose value is not a node of the table, and a function address whose target is not in the functions section; the runtime traps a step whose bound offset and width do not fit the object. The kinds are an additive extension of the constant-expression record: images that never use them are unchanged.
+`INIT_STORE`, `INIT_GLOBAL_ADDRESS` and `INIT_FUNCTION_ADDRESS` (const-expr kinds 35, 36 and 37) are the typed initializer steps, and `INIT_FIELD` and `INIT_ELEMENT` (kinds 40 and 41) are the nodes of the destination paths they name. Section 15 defines them; the table above lists their operands. They are valid only in a global's initializer. The kinds are an additive extension of the constant-expression record: images that never use them are unchanged.
 
 The graph must be acyclic. Nodes are memoized during binding. Evaluation must use the semantic type's rules and detect division by zero, invalid shifts, overflow where the operation has a no-overflow contract, unrepresentable conversions, missing layouts, and unresolved symbols.
 
@@ -920,17 +918,18 @@ A target-dependent condition that is constant for the module instance may be rep
 
 # 15. Static initializers
 
-A static initializer is a typed symbolic initializer tree, not a producer-endian byte blob when its representation depends on the target.
+Every global has a static initial value. No code runs to set it up: the interpreter materializes it before the first instruction, and a native emitter writes it as the object's own initial data. A global's initializer is one of:
 
-Required initializer node kinds include:
+- none: the zero object, which is the target's semantic zero for each field, never an assumption that all bits zero is valid for every pointer class;
+- one constant expression: the value of a scalar global, a `LITERAL` of the global's type or, for an integer or `b1` global, a late constant;
+- `BYTES`: the bytes of a read-only datum for a global that is a fixed array of fixed-width integer units, the string-to-array initializer; or
+- a chain of typed steps over the zero object.
 
-- scalar literal or constant expression;
-- link/address expression;
-- aggregate member initializer;
-- array element or designated-index initializer;
-- string-to-array initializer;
-- zero-fill range; and
-- union selected-member initializer.
+A typed step is `INIT_STORE` (a constant value), `INIT_GLOBAL_ADDRESS` (the address of a global) or `INIT_FUNCTION_ADDRESS` (the address of a defined or imported function), and each names its destination. The `type` slot of a step is the destination's type, the `data` slot its value node or target entity, the `right` slot the destination path (zero: the whole global), and the `left` slot the next step; the first step of the chain is the initializer. A path is a chain of nodes from the global inward, each an `INIT_FIELD` (the `data` slot holds the field; a struct or union global or an object inside it) or an `INIT_ELEMENT` (the `data` slot holds the index node, the `type` slot the element type; an array), and the outer path is the node's `left` slot. A producer never states a byte offset: the binder evaluates a path to `OFFSETOF` of each field and `SIZEOF` of each element type times its index, so one image places the same value correctly on every target.
+
+A verifier checks each step against the object it reaches. A path must walk a field of the struct or union it has reached (or of the bound arm the target chooses) and an element of an array whose element type it names. A store's value must be a `LITERAL` of the destination's type, or a late integer constant for an integer or `b1` destination, and the destination must be a primitive or a pointer. An address step needs a pointer destination of the stored pointer type, and an address of a global of another type keeps the producer's explicit pointer conversion in that type. Failures are `INITIALIZER_PATH_INVALID`, `INITIALIZER_TYPE_MISMATCH` and `INITIALIZER_KIND_INVALID` (a retired kind, `BYTES` beside a step, or a chain that does not end).
+
+The Camp front ends emit only the subset C99 allows in a static initializer: constants, addresses of objects and functions, and no calls or reads of variables. A target that cannot express a supported initializer statically (a data address that is not a link-time constant, for example) reports a target-specific diagnostic and does not fall back to start-up code.
 
 After type layout and constraints are complete, the interpreter binder allocates the target object and materializes its exact target-endian representation. BSS-equivalent zero initialization uses the target's semantic zero for each object, not an assumption that all-bits-zero is valid for every pointer class.
 
