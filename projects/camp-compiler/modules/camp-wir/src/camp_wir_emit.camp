@@ -1020,6 +1020,16 @@ bool campWirUsesCallScratch(LoweringInstructionDescriptor instruction)
 	return !(opcode == LoweringOpcode.DESTROY && instruction.getOperandCount() == 1);
 }
 
+// The native bridge represents otherwise untyped C pointer arguments as byte pointers.
+// A declared pointee, including a function signature, is already the native type.
+bool campWirUsesNativeBytePointer(LoweringInstructionDescriptor instruction, uint ordinal, LoweringScalarType scalar) =>
+	instruction.getOpcode() == LoweringOpcode.CALL_EXTERN && !instruction.getModuleImport()
+	&& ((instruction.getNativeAggregateMask() >> ordinal) & 1) == 0
+	&& scalar.getKind() == LoweringScalarKind.POINTER && scalar.getPointeeKey() == 0;
+
+bool campWirLogReadsBytes(LoweringLogKind kind) => kind == LoweringLogKind.UTF8_Z
+	|| kind == LoweringLogKind.UTF8_ARRAY || kind == LoweringLogKind.HEX_ARRAY;
+
 // A function address is a pointer, whatever scalar its value records.
 bool campWirDefinesFunctionAddress(LoweringInstructionDescriptor instruction)
 	=> instruction.getOpcode() == LoweringOpcode.FUNCTION_ADDRESS
@@ -1142,7 +1152,11 @@ CampWirDiagnostic campWirAllocateCallScratch(
 				uint key = uint.MAX;
 				if (operand.getKind() == LoweringOperandKind.VALUE && operand.getValue() != 0
 					&& operand.getValue() <= fragment.getValueCount())
-					key = campWirScalarKey(fragment.getValue(operand.getValue() - 1).getScalar());
+				{
+					LoweringScalarType scalar = fragment.getValue(operand.getValue() - 1).getScalar();
+					key = campWirUsesNativeBytePointer(scratchInstruction, argument, scalar)
+						? uint.MAX - 1 : campWirScalarKey(scalar);
+				}
 				spanKeys[keyCount + argument] = key;
 				if (key == uint.MAX)
 					shareable = false;
@@ -1193,6 +1207,7 @@ CampWirDiagnostic campWirAllocateCallScratch(
 	byte sharedResultScratch = 0;
 	bool sharedElementScratchAllocated = false;
 	byte sharedElementScratch = 0;
+	byte memoryLogScratch = 0;
 	// A default-initialised inline aggregate field is zeroed in place with MEMSET, which needs
 	// the field address, a zero byte and the size in three registers that no value shares.
 	bool sharedZeroScratchAllocated = false;
@@ -1283,6 +1298,18 @@ CampWirDiagnostic campWirAllocateCallScratch(
 					sharedStoreScratchAllocated = true;
 				}
 				aggregateScratchStarts[(uint)scratchInstruction.getId() - 1] = sharedStoreScratch;
+				continue;
+			}
+			if (scratchInstruction.getOpcode() == LoweringOpcode.LOG && campWirLogReadsBytes(
+				(LoweringLogKind)(byte)campWirOperand(fragment, scratchInstruction, 1).getImmediate()))
+			{
+				if (memoryLogScratch == 0)
+				{
+					if (nextCallScratch == limits.maxRegisters)
+						return campWirInstructionDiagnostic(fragment, scratchInstruction, REGISTER_CAPACITY_EXCEEDED);
+					memoryLogScratch = (byte)nextCallScratch++;
+				}
+				aggregateScratchStarts[(uint)scratchInstruction.getId() - 1] = memoryLogScratch;
 				continue;
 			}
 			if (scratchInstruction.getOpcode() == LoweringOpcode.ALLOCATE
@@ -2305,17 +2332,16 @@ pc = emitter.codeOffset() - body.codeStart;
 		// identical to the frozen `WirLogKind` ordinals this passes
 		// straight through as, so no translation table is needed here.
 		LoweringLogKind logKind = (LoweringLogKind)(byte)kindOperand.getImmediate();
-		if (logKind == LoweringLogKind.UTF8_Z || logKind == LoweringLogKind.UTF8_ARRAY
-			|| logKind == LoweringLogKind.HEX_ARRAY)
+		if (campWirLogReadsBytes(logKind) && emitter.getRegisterType(valueRegister) != primitiveTypes.nativeDataPointer)
 		{
-			// `campWirSetBodyRegisterTypes` resolved this register's pointer
-			// scalar to the generic, pointee-blind `voidPointer` (lowering's
-			// portable pointer scalar carries no pointee kind at all). LOG's
-			// memory kinds require a byte-pointee pointer for verification
-			// (WIR spec section 31.3.3), so retype it here the same way
-			// native call emission already does for its own pointer
-			// arguments (see `campWirPrepareNativeImports` below).
-			emitter.setRegisterType(valueRegister, primitiveTypes.nativeDataPointer);
+			byte scratch = aggregateScratchStarts[(uint)instruction.getId() - 1];
+			if (scratch == 0)
+				return campWirInstructionDiagnostic(fragment, instruction, REGISTER_CAPACITY_EXCEEDED);
+			emitter.setRegisterType(scratch, primitiveTypes.nativeDataPointer);
+			emitter.emit(Wstn::makeWirABC(PTR_CONVERT, scratch, valueRegister, 0));
+			campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
+			pc = emitter.codeOffset() - body.codeStart;
+			valueRegister = scratch;
 		}
 		if (logKind == LoweringLogKind.UTF8_ARRAY || logKind == LoweringLogKind.HEX_ARRAY)
 		{
@@ -2430,17 +2456,6 @@ Wstn::WirTypeId campWirLocalStorageType(
 	return storage == 0 || storage > storageTypes.length
 		? campWirResolveScalarType(local.getScalar(), primitiveTypes)
 		: storageTypes[storage - 1];
-}
-
-bool campWirInstructionStoresAggregateLocal(
-	LoweringFragment* fragment,
-	LoweringInstructionDescriptor instruction)
-{
-	if (instruction.getOperandCount() != 2)
-		return false;
-	LoweringOperandDescriptor local = campWirOperand(fragment, instruction, 0);
-	return campWirIsLocal(fragment, local)
-		&& campWirLocalHasStorage(fragment, fragment.getLocal(local.getValue() - 1));
 }
 
 /// Returns the 1-based inline storage index of [field], or zero when the field holds a
@@ -2790,7 +2805,7 @@ CampWirDiagnosticCode campWirPrepareNativeImports(
 				return CampWirDiagnosticCode.INVALID_LOWERING;
 			LoweringScalarType scalar = fragment.getValue(
 				operand.getValue() - 1).getScalar();
-			parameters[parameter] = scalar.getKind() == LoweringScalarKind.POINTER
+			parameters[parameter] = campWirUsesNativeBytePointer(instruction, parameter, scalar)
 				? primitiveTypes.nativeDataPointer
 				: campWirResolveScalarType(scalar, primitiveTypes);
 			// A struct the native function takes by value keeps its own type, so the interpreter passes its
@@ -3084,13 +3099,15 @@ CampWirDiagnostic campWirEmitExternCall(
 	for (uint argument = 0; argument < argumentCount; argument++)
 	{
 		byte source = 0;
-		if (!campWirValueRegister(fragment, campWirOperand(fragment, instruction, argument + 1),
-			valueRegisters, valueAssigned, out source))
+		LoweringOperandDescriptor operand = campWirOperand(fragment, instruction, argument + 1);
+		if (!campWirValueRegister(fragment, operand, valueRegisters, valueAssigned, out source))
 			return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+		byte destination = (byte)(callScratchStarts[instructionIndex] + argument);
+		LoweringScalarType scalar = fragment.getValue(operand.getValue() - 1).getScalar();
+		Wstn::WirOpcode move = campWirUsesNativeBytePointer(instruction, argument, scalar)
+			&& emitter.getRegisterType(source) != primitiveTypes.nativeDataPointer ? Wstn::WirOpcode.PTR_CONVERT : Wstn::WirOpcode.MOV;
 		uint pc = emitter.codeOffset() - body.codeStart;
-			Wstn::WirInstruction move = Wstn::makeWirABC(MOV,
-				(byte)(callScratchStarts[instructionIndex] + argument), source, 0);
-			emitter.emit(move);
+		emitter.emit(Wstn::makeWirABC(move, destination, source, 0));
 		campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
 	}
 	Wstn::WirTypeId returnType = instruction.getResult() == (LoweringValueId)0
@@ -5321,8 +5338,9 @@ CampWirDiagnostic campWirSetBodyRegisterTypes(
 				if (operand.getKind() != LoweringOperandKind.VALUE || operand.getValue() == 0
 					|| operand.getValue() > fragment.getValueCount())
 					return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
-				Wstn::WirTypeId type = campWirResolveScalarType(
-					fragment.getValue(operand.getValue() - 1).getScalar(), primitiveTypes);
+				LoweringScalarType scalar = fragment.getValue(operand.getValue() - 1).getScalar();
+				Wstn::WirTypeId type = campWirUsesNativeBytePointer(instruction, argument - 1, scalar)
+					? primitiveTypes.nativeDataPointer : campWirResolveScalarType(scalar, primitiveTypes);
 				if (type == (Wstn::WirTypeId)0 || (uint)scratch + argument - 1 >= body.registerCount)
 					return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
 				emitter.setRegisterType((byte)((uint)scratch + argument - 1), type);
