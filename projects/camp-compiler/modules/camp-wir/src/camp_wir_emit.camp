@@ -1069,6 +1069,28 @@ LoweringScalarType campWirCallParameterScalar(LoweringFragment* fragment, CampWi
 	return fallback;
 }
 
+LoweringScalarType campWirConvertedCallResult(LoweringFragment* fragment, LoweringInstructionDescriptor instruction,
+	CampWirCallParameterShape shape)
+{
+	if (!instruction.getAggregateResult().isNone())
+		return default;
+	LoweringScalarType declared = default;
+	if ((uint)shape.body != 0)
+		declared = fragment.getBody((uint)shape.body - 1).getResultScalar();
+	else if (shape.functionPointer != 0)
+		declared = fragment.getFunctionPointer(shape.functionPointer).getReturnType();
+	if (declared.getKind() == LoweringScalarKind.NONE || declared.getKind() == LoweringScalarKind.VOID)
+		return default;
+	uint result = (uint)instruction.getResult();
+	if (result == 0 && shape.functionPointer != 0)
+		return declared;
+	LoweringScalarType actual = result == 0 || result > fragment.getValueCount() ? default : fragment.getValue(result - 1).getScalar();
+	if (campWirScalarKey(declared) != campWirScalarKey(actual)
+		&& (declared.getKind() == LoweringScalarKind.POINTER || actual.getKind() == LoweringScalarKind.POINTER))
+		return declared;
+	return default;
+}
+
 // The native bridge represents otherwise untyped C pointer arguments as byte pointers.
 // A declared pointee, including a function signature, is already the native type.
 bool campWirUsesNativeBytePointer(LoweringInstructionDescriptor instruction, uint ordinal, LoweringScalarType scalar) =>
@@ -1096,6 +1118,43 @@ uint campWirScalarKey(LoweringScalarType scalar)
 
 bool campWirIsElementAccess(LoweringOpcode opcode) => opcode == LoweringOpcode.ELEMENT_LOAD
 	|| opcode == LoweringOpcode.ELEMENT_STORE || opcode == LoweringOpcode.ARRAY_SLICE;
+
+bool campWirIsIndirectLoadOrStore(LoweringFragment* fragment, LoweringInstructionDescriptor instruction)
+{
+	LoweringOpcode opcode = instruction.getOpcode();
+	return (opcode == LoweringOpcode.LOAD || opcode == LoweringOpcode.STORE)
+		&& campWirOperand(fragment, instruction, 0).getKind() == LoweringOperandKind.VALUE;
+}
+
+LoweringScalarType campWirPointerStoreTarget(LoweringFragment* fragment, LoweringInstructionDescriptor instruction)
+{
+	if (instruction.getOpcode() != LoweringOpcode.STORE || instruction.getOperandCount() != 2)
+		return default;
+	LoweringOperandDescriptor destination = campWirOperand(fragment, instruction, 0);
+	LoweringOperandDescriptor source = campWirOperand(fragment, instruction, 1);
+	if (source.getKind() != LoweringOperandKind.VALUE || source.getValue() == 0
+		|| source.getValue() > fragment.getValueCount())
+		return default;
+	LoweringScalarType expected = default;
+	if (campWirIsLocal(fragment, destination))
+	{
+		LoweringLocalDescriptor local = fragment.getLocal(destination.getValue() - 1);
+		if (local.getCategory() != LoweringValueCategory.PARAMETER && !campWirLocalHasStorage(fragment, local))
+			expected = local.getScalar();
+	}
+	else if (destination.getKind() == LoweringOperandKind.GLOBAL && destination.getValue() != 0
+		&& destination.getValue() <= fragment.getGlobalCount())
+	{
+		LoweringGlobalDescriptor global = fragment.getGlobal(destination.getValue() - 1);
+		if (!global.getAggregate())
+			expected = global.getScalar();
+	}
+	LoweringScalarType actual = fragment.getValue(source.getValue() - 1).getScalar();
+	if (campWirScalarKey(expected) != campWirScalarKey(actual)
+		&& (expected.getKind() == LoweringScalarKind.POINTER || actual.getKind() == LoweringScalarKind.POINTER))
+		return expected;
+	return default;
+}
 
 struct CampWirElementScratchType
 {
@@ -1140,6 +1199,29 @@ bool campWirFindInstructionField(LoweringFragment* fragment, LoweringInstruction
 		return false;
 	LoweringOperandDescriptor field = campWirOperand(fragment, instruction, operandIndex);
 	return field.getKind() == LoweringOperandKind.FIELD && campWirFindFieldIndex(fragment, field.getValue(), out index);
+}
+
+// A scalar field on its own nominal receiver needs no pointer conversion.
+bool campWirFieldNeedsScratch(LoweringFragment* fragment, LoweringInstructionDescriptor instruction, uint fieldIndex)
+{
+	LoweringFieldDescriptor field = fragment.getField(fieldIndex);
+	LoweringOpcode opcode = instruction.getOpcode();
+	if (opcode == LoweringOpcode.ADDRESS_OF || field.getScalar().getKind() == LoweringScalarKind.POINTER
+		|| campWirFieldStorageIndex(fragment, field) != 0)
+		return true;
+	LoweringOperandDescriptor receiver = campWirOperand(fragment, instruction, 0);
+	if (receiver.getKind() != LoweringOperandKind.VALUE || receiver.getValue() == 0
+		|| receiver.getValue() > fragment.getValueCount())
+		return true;
+	uint pointee = fragment.getValue(receiver.getValue() - 1).getScalar().getPointeeKey();
+	uint owner = (uint)field.getAggregate();
+	if (pointee == 0 || owner == 0 || owner > fragment.getAggregateCount()
+		|| fragment.getPointee(pointee).getNominalType() != fragment.getAggregate(owner - 1).getType())
+		return true;
+	uint value = opcode == LoweringOpcode.FIELD_STORE ? campWirOperand(fragment, instruction, 1).getValue()
+		: (uint)instruction.getResult();
+	return value == 0 || value > fragment.getValueCount()
+		|| fragment.getValue(value - 1).getScalar().getKind() == LoweringScalarKind.POINTER;
 }
 
 /// Places every call span and aggregate scratch register from [firstRegister] up and returns
@@ -1225,13 +1307,15 @@ CampWirDiagnostic campWirAllocateCallScratch(
 				if (key == uint.MAX)
 					shareable = false;
 			}
+			LoweringScalarType convertedResult = campWirConvertedCallResult(fragment, scratchInstruction, shape);
+			spanKeys[keyCount + argumentCount] = campWirScalarKey(convertedResult);
 			uint span = spanCount;
 			for (uint candidate = 0; shareable && candidate < spanCount; candidate++)
 			{
 				if (spanArgumentCounts[candidate] != argumentCount)
 					continue;
 				bool same = true;
-				for (uint argument = 0; same && argument < argumentCount; argument++)
+				for (uint argument = 0; same && argument <= argumentCount; argument++)
 					same = spanKeys[spanKeyOffsets[candidate] + argument]
 						== spanKeys[keyCount + argument];
 				if (same)
@@ -1248,7 +1332,7 @@ CampWirDiagnostic campWirAllocateCallScratch(
 				spanStarts[span] = nextCallScratch;
 				spanArgumentCounts[span] = argumentCount;
 				spanKeyOffsets[span] = keyCount;
-				keyCount += argumentCount;
+				keyCount += argumentCount + 1;
 				spanCount++;
 				// Every direct-call shape reserves one trailing register for a void or
 				// discarded result. WIR CALL_D always writes its result register, including
@@ -1269,6 +1353,7 @@ CampWirDiagnostic campWirAllocateCallScratch(
 		return campWirDiagnostic(EMISSION_FAILED, (LoweringInstructionId)0,
 			body.body.getCauseSymbol(), campWirRootLocation(fragment, body.body));
 	body.elementOffsetScratch = 0;
+	bool elementOffsetsAllocated = false;
 	byte memoryLogScratch = 0;
 	byte returnScratch = 0;
 	uint elementTypeCapacity = 0;
@@ -1279,7 +1364,8 @@ CampWirDiagnostic campWirAllocateCallScratch(
 		for (uint offset = 0; offset < countBlock.getInstructionCount(); offset++)
 		{
 			LoweringInstructionDescriptor instruction = fragment.getInstruction((uint)countBlock.getFirstInstruction() - 1 + offset);
-			if (campWirIsElementAccess(instruction.getOpcode()))
+			if (campWirIsElementAccess(instruction.getOpcode()) || campWirIsIndirectLoadOrStore(fragment, instruction)
+				|| campWirPointerStoreTarget(fragment, instruction).getKind() != LoweringScalarKind.NONE)
 				elementTypeCapacity++;
 			if (!instruction.getAggregateResult().isNone())
 				resultTypeCapacity++;
@@ -1313,9 +1399,9 @@ CampWirDiagnostic campWirAllocateCallScratch(
 				{
 					if (nextCallScratch == limits.maxRegisters)
 						return campWirInstructionDiagnostic(fragment, scratchInstruction, REGISTER_CAPACITY_EXCEEDED);
-					objectAddressScratch[objectKey - 1] = (byte)nextCallScratch++;
+					objectAddressScratch[objectKey - 1] = (byte)(++nextCallScratch);
 				}
-				aggregateScratchStarts[(uint)scratchInstruction.getId() - 1] = objectAddressScratch[objectKey - 1];
+				aggregateScratchStarts[(uint)scratchInstruction.getId() - 1] = (byte)(objectAddressScratch[objectKey - 1] - 1);
 				continue;
 			}
 			if (scratchInstruction.getOpcode() == LoweringOpcode.RETURN && scratchInstruction.getOperandCount() == 1)
@@ -1356,14 +1442,16 @@ CampWirDiagnostic campWirAllocateCallScratch(
 			uint fieldIndex = 0;
 			if (campWirFindInstructionField(fragment, scratchInstruction, out fieldIndex))
 			{
+				if (!campWirFieldNeedsScratch(fragment, scratchInstruction, fieldIndex))
+					continue;
 				if (fieldScratch[fieldIndex] == 0)
 				{
 					if (nextCallScratch + CAMP_WIR_FIELD_SCRATCH_COUNT > limits.maxRegisters)
 						return campWirInstructionDiagnostic(fragment, scratchInstruction, REGISTER_CAPACITY_EXCEEDED);
-					fieldScratch[fieldIndex] = (byte)nextCallScratch;
+					fieldScratch[fieldIndex] = (byte)(nextCallScratch + 1);
 					nextCallScratch += CAMP_WIR_FIELD_SCRATCH_COUNT;
 				}
-				aggregateScratchStarts[(uint)scratchInstruction.getId() - 1] = fieldScratch[fieldIndex];
+				aggregateScratchStarts[(uint)scratchInstruction.getId() - 1] = (byte)(fieldScratch[fieldIndex] - 1);
 				continue;
 			}
 			if (scratchInstruction.getOpcode() == LoweringOpcode.LOG && campWirLogReadsBytes(
@@ -1373,9 +1461,9 @@ CampWirDiagnostic campWirAllocateCallScratch(
 				{
 					if (nextCallScratch == limits.maxRegisters)
 						return campWirInstructionDiagnostic(fragment, scratchInstruction, REGISTER_CAPACITY_EXCEEDED);
-					memoryLogScratch = (byte)nextCallScratch++;
+					memoryLogScratch = (byte)(++nextCallScratch);
 				}
-				aggregateScratchStarts[(uint)scratchInstruction.getId() - 1] = memoryLogScratch;
+				aggregateScratchStarts[(uint)scratchInstruction.getId() - 1] = (byte)(memoryLogScratch - 1);
 				continue;
 			}
 			if (scratchInstruction.getOpcode() == LoweringOpcode.ALLOCATE
@@ -1388,25 +1476,32 @@ CampWirDiagnostic campWirAllocateCallScratch(
 				continue;
 			}
 			LoweringOpcode opcode = scratchInstruction.getOpcode();
-			if (!campWirIsElementAccess(opcode))
+			bool elementAccess = campWirIsElementAccess(opcode);
+			LoweringScalarType storeTarget = campWirPointerStoreTarget(fragment, scratchInstruction);
+			bool typedStore = storeTarget.getKind() != LoweringScalarKind.NONE;
+			if (!elementAccess && !typedStore && !campWirIsIndirectLoadOrStore(fragment, scratchInstruction))
 				continue;
-			if (body.elementOffsetScratch == 0)
+			if (elementAccess && !elementOffsetsAllocated)
 			{
 				if (nextCallScratch + 4 > limits.maxRegisters)
 					return campWirInstructionDiagnostic(fragment, scratchInstruction, REGISTER_CAPACITY_EXCEEDED);
 				body.elementOffsetScratch = (byte)nextCallScratch;
 				nextCallScratch += 4;
+				elementOffsetsAllocated = true;
 			}
-			bool store = opcode == LoweringOpcode.ELEMENT_STORE;
-			LoweringValueId value = store ? (LoweringValueId)campWirOperand(fragment, scratchInstruction, 2).getValue()
+			bool store = opcode == LoweringOpcode.ELEMENT_STORE || opcode == LoweringOpcode.STORE;
+			LoweringValueId value = store ? (LoweringValueId)campWirOperand(fragment, scratchInstruction, elementAccess ? 2 : 1).getValue()
 				: scratchInstruction.getResult();
 			if ((uint)value == 0 || (uint)value > fragment.getValueCount())
 				return campWirInstructionDiagnostic(fragment, scratchInstruction, INVALID_LOWERING);
 			LoweringValueDescriptor element = fragment.getValue((uint)value - 1);
-			if (opcode == LoweringOpcode.ARRAY_SLICE || (!store && element.getCategory() == LoweringValueCategory.ADDRESS))
+			if (opcode == LoweringOpcode.ARRAY_SLICE
+				|| (opcode == LoweringOpcode.ELEMENT_LOAD && element.getCategory() == LoweringValueCategory.ADDRESS))
 				continue;
-			uint storage = store ? campWirStorageIndexForType(fragment, element.getType()) : 0;
-			uint scalar = storage == 0 ? campWirScalarKey(element.getScalar()) : 0;
+			// A scalar slot needs the converted value itself. An indirect access needs a pointer to it.
+			uint storage = typedStore ? uint.MAX
+				: opcode == LoweringOpcode.ELEMENT_STORE ? campWirStorageIndexForType(fragment, element.getType()) : 0;
+			uint scalar = typedStore ? campWirScalarKey(storeTarget) : storage == 0 ? campWirScalarKey(element.getScalar()) : 0;
 			uint slot = 0;
 			while (slot < elementTypeCount && (elementTypes[slot].storage != storage || elementTypes[slot].scalar != scalar))
 				slot++;
@@ -1732,16 +1827,14 @@ void campWirEmitResultAddress(
 	campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
 }
 
-Wstn::WirInstruction campWirFinishAggregateCall(LoweringFragment* fragment, LoweringInstructionDescriptor instruction,
-	CampWirBodyEmission body, CampWirCallResult storage, byte result, Wstn::WirInstruction call,
+Wstn::WirInstruction campWirFinishCallResult(LoweringFragment* fragment, LoweringInstructionDescriptor instruction,
+	CampWirBodyEmission body, byte source, byte result, Wstn::WirInstruction call,
 	Wstn::WirEmitter* emitter, CampWirInstructionMap[] maps, uint* mapCount)
 {
 	uint pc = emitter.codeOffset() - body.codeStart;
 	emitter.emit(call);
 	campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
-	return emitter.getRegisterType(result) == emitter.getRegisterType(storage.scratch)
-		? Wstn::makeWirABC(MOV, result, storage.scratch, 0)
-		: campWirPointerConversion(emitter, result, storage.scratch);
+	return campWirCallArgumentMove(emitter, result, source);
 }
 
 bool campWirTakePoolRegister(
@@ -1988,6 +2081,11 @@ CampWirDiagnostic campWirEmitInstruction(
 			if (!campWirValueRegister(fragment, localOperand, valueRegisters, valueAssigned,
 				out address))
 				return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+			CampWirDiagnostic typed = campWirEmitMemoryAddress(fragment, instruction, body, address, result,
+				aggregateScratchStarts[(uint)instruction.getId() - 1], emitter, maps, mapCount, out address);
+			if (!typed.succeeded())
+				return typed;
+			pc = emitter.codeOffset() - body.codeStart;
 			output = Wstn::makeWirABC(LOAD, result, address, 0);
 		}
 	}
@@ -2004,13 +2102,18 @@ CampWirDiagnostic campWirEmitInstruction(
 				return campWirInstructionDiagnostic(fragment, instruction, FORMAT_LIMIT);
 			if (localOperand.getValue() == 0)
 				return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
-			output = Wstn::makeWirABx(STORE_GLOBAL, result, (ushort)localOperand.getValue());
+			ushort global = (ushort)localOperand.getValue();
+			CampWirDiagnostic stored = campWirEmitScalarStore(fragment, instruction, body, result, global, STORE_GLOBAL,
+				aggregateScratchStarts[(uint)instruction.getId() - 1], emitter, maps, mapCount, out output);
+			if (!stored.succeeded())
+				return stored;
+			pc = emitter.codeOffset() - body.codeStart;
 		}
 		else if (campWirIsLocal(fragment, localOperand))
 		{
 			LoweringLocalDescriptor local = fragment.getLocal(localOperand.getValue() - 1);
 			if (local.getCategory() == LoweringValueCategory.PARAMETER)
-				output = Wstn::makeWirABC(MOV, (byte)local.getOrdinal(), result, 0);
+				output = campWirCallArgumentMove(emitter, (byte)local.getOrdinal(), result);
 			else if (campWirLocalHasStorage(fragment, local)
 				&& campWirInstructionStoresDefault(fragment, instruction))
 				output = Wstn::makeWirABx(OBJECT_ZERO, 0,
@@ -2041,8 +2144,14 @@ CampWirDiagnostic campWirEmitInstruction(
 					return campWirInstructionDiagnostic(fragment, instruction, EMISSION_FAILED);
 			}
 			else
-				output = Wstn::makeWirABx(STORE_LOCAL, result,
-					localSlots[localOperand.getValue() - 1]);
+			{
+				ushort slot = localSlots[localOperand.getValue() - 1];
+				CampWirDiagnostic stored = campWirEmitScalarStore(fragment, instruction, body, result, slot, STORE_LOCAL,
+					aggregateScratchStarts[(uint)instruction.getId() - 1], emitter, maps, mapCount, out output);
+				if (!stored.succeeded())
+					return stored;
+				pc = emitter.codeOffset() - body.codeStart;
+			}
 		}
 		else
 		{
@@ -2050,6 +2159,11 @@ CampWirDiagnostic campWirEmitInstruction(
 			if (!campWirValueRegister(fragment, localOperand, valueRegisters, valueAssigned,
 				out address))
 				return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
+			CampWirDiagnostic typed = campWirEmitMemoryAddress(fragment, instruction, body, address, result,
+				aggregateScratchStarts[(uint)instruction.getId() - 1], emitter, maps, mapCount, out address);
+			if (!typed.succeeded())
+				return typed;
+			pc = emitter.codeOffset() - body.codeStart;
 			output = Wstn::makeWirABC(STORE, address, result, 0);
 		}
 	}
@@ -2781,7 +2895,8 @@ CampWirDiagnostic campWirEmitDirectCall(
 		return campWirInstructionDiagnostic(fragment, instruction, EMISSION_FAILED);
 	dependencies[*dependencyCount] = makeCampWirCallDependency(body.function, callee);
 	(*dependencyCount)++;
-	byte resultRegister = 0;
+	byte destination = result == 0 ? 0 : valueRegisters[result - 1];
+	byte resultRegister = destination;
 	CampWirCallResult storage = callResults[(uint)instruction.getId() - 1];
 	if (storage.slot != 0)
 	{
@@ -2790,24 +2905,20 @@ CampWirDiagnostic campWirEmitDirectCall(
 		resultRegister = storage.scratch;
 		campWirEmitResultAddress(fragment, instruction, body, storage, emitter, maps, mapCount);
 	}
-	else if (result == 0 || returnType == primitiveTypes.voidType)
+	else if (result == 0 || returnType == primitiveTypes.voidType
+		|| campWirPointerTypesDiffer(emitter, returnType, emitter.getRegisterType(destination)))
 	{
-		uint discardRegister = (uint)callScratchStarts[(uint)instruction.getId() - 1]
-			+ argumentCount;
-		if (discardRegister >= body.registerCount)
-			return campWirInstructionDiagnostic(fragment, instruction,
-				REGISTER_CAPACITY_EXCEEDED);
-		resultRegister = (byte)discardRegister;
+		uint scratch = (uint)callScratchStarts[(uint)instruction.getId() - 1] + argumentCount;
+		if (scratch >= body.registerCount)
+			return campWirInstructionDiagnostic(fragment, instruction, REGISTER_CAPACITY_EXCEEDED);
+		resultRegister = (byte)scratch;
 	}
-	else
-		resultRegister = valueRegisters[result - 1];
 	if (!campWirEmitDirectCallsite(emitter, (uint)body.function, (uint)callee, resultRegister,
 		callScratchStarts[(uint)instruction.getId() - 1], (byte)argumentCount, returnType,
 		out output))
 		return campWirInstructionDiagnostic(fragment, instruction, EMISSION_FAILED);
-	if (storage.slot != 0 && result != 0)
-		output = campWirFinishAggregateCall(fragment, instruction, body, storage, valueRegisters[result - 1],
-			output, emitter, maps, mapCount);
+	if (result != 0 && resultRegister != destination && returnType != primitiveTypes.voidType)
+		output = campWirFinishCallResult(fragment, instruction, body, resultRegister, destination, output, emitter, maps, mapCount);
 	return default;
 }
 
@@ -3209,7 +3320,7 @@ CampWirDiagnostic campWirEmitExternCall(
 		(byte)argumentCount, returnType, out output))
 		return campWirInstructionDiagnostic(fragment, instruction, EMISSION_FAILED);
 	if (storage.slot != 0 && value != 0)
-		output = campWirFinishAggregateCall(fragment, instruction, body, storage, valueRegisters[value - 1],
+		output = campWirFinishCallResult(fragment, instruction, body, storage.scratch, valueRegisters[value - 1],
 			output, emitter, maps, mapCount);
 	return default;
 }
@@ -3301,26 +3412,19 @@ CampWirDiagnostic campWirEmitIndirectCall(
 		emitter.emit(campWirCallArgumentMove(emitter, destination, source));
 		campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
 	}
-	Wstn::WirTypeId returnType = primitiveTypes.voidType;
-	if (instruction.getResult() != (LoweringValueId)0)
-	{
-		if ((uint)instruction.getResult() > fragment.getValueCount())
-			return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
-		returnType = campWirResolveScalarType(fragment.getValue(
-			(uint)instruction.getResult() - 1).getScalar(), primitiveTypes);
-		// A result scalar WIR has no type for is the unsupported-lowering case.
-		if (returnType == (Wstn::WirTypeId)0)
-			return campWirInstructionDiagnostic(fragment, instruction, UNSUPPORTED_LOWERING);
-		if (returnType == primitiveTypes.voidType)
-			return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
-	}
-	byte scratchStart = callScratchStarts[(uint)instruction.getId() - 1];
 	uint result = (uint)instruction.getResult();
-	if (result != 0 && !valueAssigned[result - 1])
+	if (result != 0 && (result > fragment.getValueCount() || !valueAssigned[result - 1]))
 		return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
-	byte resultRegister = result == 0
-		? (byte)(callScratchStarts[(uint)instruction.getId() - 1] + argumentCount)
-		: valueRegisters[result - 1];
+	byte destination = result == 0 ? 0 : valueRegisters[result - 1];
+	Wstn::WirTypeId returnType = result == 0 ? primitiveTypes.voidType : emitter.getRegisterType(destination);
+	CampWirCallParameterShape shape = campWirDescribeCallParameters(fragment, instruction, default);
+	if (shape.functionPointer != 0)
+		returnType = campWirResolveScalarType(fragment.getFunctionPointer(shape.functionPointer).getReturnType(), primitiveTypes);
+	if (returnType.isNone())
+		return campWirInstructionDiagnostic(fragment, instruction, UNSUPPORTED_LOWERING);
+	byte scratchStart = callScratchStarts[(uint)instruction.getId() - 1];
+	byte resultRegister = result == 0 || campWirPointerTypesDiffer(emitter, returnType, emitter.getRegisterType(destination))
+		? (byte)(scratchStart + argumentCount) : destination;
 	CampWirCallResult storage = callResults[(uint)instruction.getId() - 1];
 	if (storage.slot != 0)
 	{
@@ -3333,9 +3437,8 @@ CampWirDiagnostic campWirEmitIndirectCall(
 	if (!campWirEmitIndirectCallsite(emitter, (uint)body.function, callee, resultRegister,
 		scratchStart, (byte)argumentCount, returnType, out output))
 		return campWirInstructionDiagnostic(fragment, instruction, EMISSION_FAILED);
-	if (storage.slot != 0)
-		output = campWirFinishAggregateCall(fragment, instruction, body, storage, valueRegisters[result - 1],
-			output, emitter, maps, mapCount);
+	if (result != 0 && resultRegister != destination)
+		output = campWirFinishCallResult(fragment, instruction, body, resultRegister, destination, output, emitter, maps, mapCount);
 	return default;
 }
 
@@ -4728,11 +4831,55 @@ CampWirDiagnostic campWirEmitAllocate(
 	return default;
 }
 
+CampWirDiagnostic campWirEmitScalarStore(LoweringFragment* fragment, LoweringInstructionDescriptor instruction,
+	CampWirBodyEmission body, byte value, ushort slot, Wstn::WirOpcode opcode, byte scratch, Wstn::WirEmitter* emitter,
+	CampWirInstructionMap[] maps, uint* mapCount, out Wstn::WirInstruction output)
+{
+	output = default;
+	Wstn::WirTypeId expected = opcode == Wstn::WirOpcode.STORE_LOCAL ? emitter.getLocalObjectType((Wstn::WirLocalObjectId)slot)
+		: emitter.getGlobalType((Wstn::WirGlobalId)slot);
+	Wstn::WirTypeId actual = emitter.getRegisterType(value);
+	if (expected != actual && (!emitter.getPointerTarget(expected).isNone() || !emitter.getPointerTarget(actual).isNone()))
+	{
+		if (scratch == 0)
+			return campWirInstructionDiagnostic(fragment, instruction, REGISTER_CAPACITY_EXCEEDED);
+		emitter.setRegisterType(scratch, expected);
+		uint pc = emitter.codeOffset() - body.codeStart;
+		emitter.emit(campWirPointerConversion(emitter, scratch, value));
+		campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
+		value = scratch;
+	}
+	output = Wstn::makeWirABx(opcode, value, slot);
+	return default;
+}
+
+CampWirDiagnostic campWirEmitMemoryAddress(LoweringFragment* fragment, LoweringInstructionDescriptor instruction,
+	CampWirBodyEmission body, byte address, byte value, byte scratch, Wstn::WirEmitter* emitter,
+	CampWirInstructionMap[] maps, uint* mapCount, out byte typedAddress)
+{
+	typedAddress = address;
+	Wstn::WirTypeId valueType = emitter.getRegisterType(value);
+	if (emitter.getPointerTarget(emitter.getRegisterType(address)) == valueType)
+		return default;
+	Wstn::WirTypeId pointer = emitter.internDataPointerType(valueType);
+	if (scratch == 0 || pointer.isNone())
+		return campWirInstructionDiagnostic(fragment, instruction, EMISSION_FAILED);
+	emitter.setRegisterType(scratch, pointer);
+	uint pc = emitter.codeOffset() - body.codeStart;
+	emitter.emit(campWirPointerConversion(emitter, scratch, address));
+	campWirAppendMap(fragment, instruction, body.function, pc, maps, mapCount);
+	typedAddress = scratch;
+	return default;
+}
+
+bool campWirPointerTypesDiffer(Wstn::WirEmitter* emitter, Wstn::WirTypeId expected, Wstn::WirTypeId actual) =>
+	expected != actual && (!emitter.getPointerTarget(expected).isNone() || !emitter.getPointerTarget(actual).isNone());
+
 Wstn::WirInstruction campWirCallArgumentMove(Wstn::WirEmitter* emitter, byte destination, byte source)
 {
 	Wstn::WirTypeId expected = emitter.getRegisterType(destination);
 	Wstn::WirTypeId actual = emitter.getRegisterType(source);
-	if (expected != actual && (!emitter.getPointerTarget(expected).isNone() || !emitter.getPointerTarget(actual).isNone()))
+	if (campWirPointerTypesDiffer(emitter, expected, actual))
 		return campWirPointerConversion(emitter, destination, source);
 	return Wstn::makeWirABC(MOV, destination, source, 0);
 }
@@ -5424,6 +5571,10 @@ CampWirDiagnostic campWirSetBodyRegisterTypes(
 					return campWirInstructionDiagnostic(fragment, instruction, INVALID_LOWERING);
 				emitter.setRegisterType((byte)((uint)scratch + argument - 1), type);
 			}
+			LoweringScalarType converted = campWirConvertedCallResult(fragment, instruction, shape);
+			if (converted.getKind() != LoweringScalarKind.NONE)
+				emitter.setRegisterType((byte)((uint)scratch + instruction.getOperandCount() - 1),
+					campWirResolveScalarType(converted, primitiveTypes));
 		}
 	}
 	for (uint poolIndex = 0; poolIndex < body.poolEntryCount; poolIndex++)
