@@ -21,6 +21,10 @@ internal struct SemanticFoldedValue
 	bool alternative;
 	/// The largest value of an [alternative].
 	long other;
+	/// A `bool` constant whose value is [truth]; none of the integer fields describes it.
+	bool truthKnown;
+	/// The value of a [truthKnown] constant.
+	bool truth;
 }
 
 /// What a fold needs: the syntax tree, and the body being bound when casts, named constants and
@@ -55,23 +59,29 @@ internal SemanticFoldedValue semanticFoldExtent(
 {
 	if (expression.id != (SyntaxId)0 && expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
 		return semanticFoldExtent(tree, executable, expressionFirstChildExpression(tree, expression));
+	SemanticFoldScope scope = { tree, null, executable };
 	if (expression.id != (SyntaxId)0 && expression.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
 	{
-		SyntaxNodeDescriptor condition = expressionNthChildExpression(tree, expression, 0);
-		while (condition.id != (SyntaxId)0 && condition.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
-			condition = expressionFirstChildExpression(tree, condition);
-		if (condition.id != (SyntaxId)0 && condition.kind == SyntaxNodeKind.LITERAL_EXPRESSION)
-		{
-			fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] text = default;
-			uint length = bodyFirstToken(tree, condition, text);
-			bool isTrue = bodyTextEquals(text[..length], "true");
-			if (isTrue || bodyTextEquals(text[..length], "false"))
-				return semanticFoldExtent(tree, executable,
-					expressionNthChildExpression(tree, expression, isTrue ? 1 : 2));
-		}
+		SemanticFoldedValue condition = foldExpression(&scope,
+			expressionNthChildExpression(tree, expression, 0), false);
+		if (condition.truthKnown)
+			return semanticFoldExtent(tree, executable,
+				expressionNthChildExpression(tree, expression, condition.truth ? 1 : 2));
 	}
-	SemanticFoldScope scope = { tree, null, executable };
 	return foldExpression(&scope, expression, false);
+}
+
+/// Folds [condition] as a constant truth value, with the constants of the body being bound: a boolean
+/// literal or named constant, `!`, comparisons of integer constants, and `&&` and `||`, which need only
+/// their left side folded when it decides the result. Returns false for any other form.
+internal bool semanticFoldTruth(
+	SemanticBodyBindState* state,
+	SyntaxNodeDescriptor condition,
+	out bool value)
+{
+	SemanticFoldedValue folded = semanticFoldBodyExpression(state, condition, false);
+	value = folded.truthKnown && folded.truth;
+	return folded.truthKnown;
 }
 
 /// Folds [expression] by its literals alone: unsuffixed literals joined by operators, signs,
@@ -251,6 +261,13 @@ SemanticFoldedValue foldLiteral(
 	SemanticFoldedValue result = default;
 	fixed char[SEMANTIC_EXECUTABLE_TEXT_CAPACITY] text = default;
 	uint length = bodyFirstToken(scope.tree, literal, text);
+	if (length != 0 && !negated && (text[0] == 't' || text[0] == 'f'))
+	{
+		bool isTrue = bodyTextEquals(text[..length], "true");
+		result.truthKnown = isTrue || bodyTextEquals(text[..length], "false");
+		result.truth = isTrue;
+		return result;
+	}
 	if (length == 0 || text[0] < '0' || text[0] > '9')
 		return result;
 	SemanticNumericLiteral parsed = semanticParseNumericLiteral(text[..length]);
@@ -290,9 +307,17 @@ SemanticFoldedValue foldUnary(
 	bool negate = expressionHasUnaryPrefix(scope.tree, expression, SyntaxOperator.SUBTRACT);
 	bool identity = expressionHasUnaryPrefix(scope.tree, expression, SyntaxOperator.ADD);
 	bool complement = expressionHasUnaryPrefix(scope.tree, expression, SyntaxOperator.BITWISE_NOT);
+	bool logical = expressionHasUnaryPrefix(scope.tree, expression, SyntaxOperator.LOGICAL_NOT);
+	SyntaxNodeDescriptor operand = expressionLastChildExpression(scope.tree, expression);
+	if (logical)
+	{
+		SemanticFoldedValue truth = foldExpression(scope, operand, false);
+		result.truthKnown = truth.truthKnown;
+		result.truth = truth.truthKnown && !truth.truth;
+		return result;
+	}
 	if (!negate && !identity && !complement)
 		return result;
-	SyntaxNodeDescriptor operand = expressionLastChildExpression(scope.tree, expression);
 	// `-2147483648` is an `int` although `2147483648` alone is a `long`.
 	if (negate && operand.kind == SyntaxNodeKind.LITERAL_EXPRESSION)
 		return foldLiteral(scope, operand, true);
@@ -395,8 +420,15 @@ SemanticFoldedValue foldNamedConstant(SemanticFoldScope* scope, SyntaxNodeDescri
 		return result;
 	SemanticConstantDescriptor constant = constants.findConstantBySymbol(
 		bound.referencedSymbol);
-	if ((uint)constant.symbol == 0 || constant.kind != SemanticConstantKind.INTEGER
-		&& constant.kind != SemanticConstantKind.CHARACTER)
+	if ((uint)constant.symbol == 0)
+		return result;
+	if (constant.kind == SemanticConstantKind.BOOLEAN)
+	{
+		result.truthKnown = constant.evaluated;
+		result.truth = constant.evaluated && constant.booleanValue;
+		return result;
+	}
+	if (constant.kind != SemanticConstantKind.INTEGER && constant.kind != SemanticConstantKind.CHARACTER)
 		return result;
 	// A constant the target settles (it reads a target fact) has no value at build, so nothing folds from it.
 	if (constant.residual && !constant.evaluated)
@@ -500,6 +532,11 @@ SemanticFoldedValue foldOperation(
 		result.failed = true;
 		return result;
 	}
+	if (operation == SemanticExecutableOperator.LOGICAL_AND
+		|| operation == SemanticExecutableOperator.LOGICAL_OR)
+		return foldLogical(operation, left, right);
+	if (semanticExecutableIsComparison(operation))
+		return foldComparison(scope, operation, left, right);
 	bool arithmetic = operation == SemanticExecutableOperator.ADD
 		|| operation == SemanticExecutableOperator.SUBTRACT
 		|| operation == SemanticExecutableOperator.MULTIPLY
@@ -571,6 +608,71 @@ SemanticFoldedValue foldOperation(
 	result.shaped = left.shaped && right.shaped;
 	result.type = type;
 	result.value = computed;
+	return result;
+}
+
+/// Folds `&&` and `||` with a folded left side, which short-circuits as it does at run time: the left side
+/// alone settles the result, or else the result is the right side's truth value.
+SemanticFoldedValue foldLogical(
+	SemanticExecutableOperator operation,
+	SemanticFoldedValue left,
+	SemanticFoldedValue right)
+{
+	SemanticFoldedValue result = default;
+	if (!left.truthKnown)
+		return result;
+	bool settles = operation == SemanticExecutableOperator.LOGICAL_AND ? !left.truth : left.truth;
+	if (settles)
+	{
+		result.truthKnown = true;
+		result.truth = left.truth;
+		return result;
+	}
+	result.truthKnown = right.truthKnown;
+	result.truth = right.truthKnown && right.truth;
+	return result;
+}
+
+/// Folds a comparison of two integer constants, computed in their common type, or of two truth values.
+SemanticFoldedValue foldComparison(
+	SemanticFoldScope* scope,
+	SemanticExecutableOperator operation,
+	SemanticFoldedValue left,
+	SemanticFoldedValue right)
+{
+	SemanticFoldedValue result = default;
+	bool ordering = operation != SemanticExecutableOperator.EQUAL
+		&& operation != SemanticExecutableOperator.NOT_EQUAL;
+	int order = 0;
+	if (left.truthKnown && right.truthKnown)
+	{
+		if (ordering)
+			return result;
+		order = left.truth == right.truth ? 0 : 1;
+	}
+	else if (left.known && right.known && !left.floating && !right.floating)
+	{
+		SemanticNaturalRange range = default;
+		if (scope.body != null)
+			range = scope.body.types.getNaturalRange();
+		SemanticPrimitiveKind type = foldCommonType(left, right, range);
+		if (type == SemanticPrimitiveKind.NONE)
+			return result;
+		if (foldSignedType(type))
+			order = left.value < right.value ? -1 : left.value > right.value ? 1 : 0;
+		else
+			order = (ulong)left.value < (ulong)right.value ? -1
+				: (ulong)left.value > (ulong)right.value ? 1 : 0;
+	}
+	else
+		return result;
+	result.truthKnown = true;
+	if (operation == SemanticExecutableOperator.EQUAL) result.truth = order == 0;
+	else if (operation == SemanticExecutableOperator.NOT_EQUAL) result.truth = order != 0;
+	else if (operation == SemanticExecutableOperator.LESS) result.truth = order < 0;
+	else if (operation == SemanticExecutableOperator.LESS_EQUAL) result.truth = order <= 0;
+	else if (operation == SemanticExecutableOperator.GREATER) result.truth = order > 0;
+	else result.truth = order >= 0;
 	return result;
 }
 
