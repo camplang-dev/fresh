@@ -36,7 +36,8 @@ repeat a dependency's transitive references.
 | `camp-packages` | camp-core, camp-build, camp-metadata, wstn-core, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-expansion |
 | `camp-workspace` | camp-core, camp-build, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-packages, camp-metadata, camp-expansion |
 | `camp-service` | camp-core, camp-syntax, camp-build, camp-target, camp-workspace, camp-symbols, camp-semantics, camp-metadata, camp-expansion, camp-lowering, camp-wir |
-| `camp-cli` | camp-core, camp-syntax, camp-build, camp-target, camp-service, ext-argparser, ext-json |
+| `camp-native` | camp-core, wstn-core, wstn-verify, wstn-target, wstn-toolchain, wstn-aot |
+| `camp-cli` | camp-core, camp-syntax, camp-build, camp-target, camp-service, camp-native, ext-argparser, ext-json |
 | `camp-testsuite` (test only) | camp-build, camp-service |
 
 The `camp-core` module provides stable IDs, source spans/locations, shared
@@ -44,7 +45,8 @@ statuses, service profiles, and exported API conventions. `camp-build` parses
 closed beta `.campbuild` document sets into deterministic module graphs and
 resolves symbolic `-d`/`-c` configuration formulas. `camp-target-waystone`
 contains the opaque Waystone boundary, while `camp-target` exposes the
-compiler-owned read-only target catalog façade.
+compiler-owned read-only target catalog façade. `camp-native` is the bridge from the
+command line to Waystone's C delivery tree and C toolchain, which `camp-cli` may not reference directly.
 `camp-workspace` provides normalized immutable source text, source providers,
 ordered edits, and streaming extraction. `camp-service` provides the initial
 owning service/workspace/snapshot façade, frozen target root, finite memory

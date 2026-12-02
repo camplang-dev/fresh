@@ -139,11 +139,23 @@ A completed `int main()` result is the process exit status (`42` for the
 canonical program); compiler or runtime failure is `1`, and command misuse is
 `2`.
 
-`--target` is accepted only by `run` and `test`, and only as `host` or this machine's own target name (beta has no
-target variants yet): Waystone interprets only the host target, and a `.wir` file is portable, so the target is chosen
-when the program runs. `build`, `parse`, `analyze`, `metadata` and `api compare` reject `--target`, and any other
-target is rejected on `run` and `test`; the message names `waystone materialize --target`, which shows another
-target's layout.
+`--target` selects what a command produces (`build`, `run` and `test` take it; `parse`, `analyze`, `metadata` and
+`api compare` reject it, and the message names `waystone materialize --target`, which shows another target's layout):
+
+- No `--target`, or `--target wir`: portable WIR. `build` writes the `.wir`, `run` and `test` interpret it.
+- `--target c99`: `build` generates the portable C tree of the program, writes it to `dist/src/<name>/` beside the build file
+  and prints the path; no toolchain runs. `<name>` is the program's configured flags joined by `_`, or `default`
+  (Camp has no profile yet). Beside the files of the tree it keeps a `stamp` (the SHA-256 of the images, the commit of the
+  compiler and the digest of the tree's manifest). A later build reuses the tree when the stamp still names the same images
+  and compiler and the manifest still matches every file; a compiler of unknown identity always writes the tree again. The
+  tree is complete when its stamp exists: it is written beside the final directory and moved into place, and the stamp comes
+  last. `-o` does not apply and `run --target c99` has nothing to run. `test` and `cover` take no native target yet
+  (B10N.8).
+- `--target host` or a target of the catalog: a native program built from that tree (a later stage of hq#734; until then the
+  command says it is not available yet).
+
+`-p`/`--profile DEBUG|RELEASE` (default `DEBUG`) is the profile of the C toolchain for a native program. `--target host`
+no longer means "interpret on this machine".
 
 Both commands accept repeatable `--waystone-extension PATH`,
 repeatable `--import [NAME=]LIBRARY`, `-d`/`--declare NAME=EXPRESSION`,
@@ -305,13 +317,13 @@ project that references the production project; only the root module sees `@test
 
 A plain `campc test` writes its result files into `bin/<name>/` beside the build file, where `<name>` follows the
 bootstrap's `BuildArtifactLayout` (compiler document 05, "Artifact Directory Names"):
-`<target>[_flags][_static|_shared]_<PROFILE>_TEST`. Beta's target is `wstn-portable-wir` (toolchain `wstn`, platform
-`portable`, architecture `wir`); WIR is portable, so a target condition in a build file never changes the name.
+`<target>[_flags][_static|_shared]_<PROFILE>_TEST`. The target of a WIR build is `wir`, the reserved name of portable output (`--target wir`, the default); WIR is portable, so a target
+condition in a build file never changes the name.
 Configured library flags follow the target as the bootstrap names them: in ordinal name order, a flag whose final
 value differs from its default and whose declaring module did not configure it adds `NAME` (true) or `NAME-false`.
 An executable project has no link-kind part and a library root (`--artifact static` or `shared`) has `_static` or
 `_shared`; beta has no variants and no profiles yet, so the profile is `DEBUG`. Examples:
-`bin/wstn-portable-wir_DEBUG_TEST/` and `bin/wstn-portable-wir_static_DEBUG_TEST/`. The name comes from one
+`bin/wir_DEBUG_TEST/` and `bin/wir_static_DEBUG_TEST/`. The name comes from one
 function, `campCliArtifactDirectoryName`, for later commands to share; only `campc test` uses it today (`campc
 build` keeps `-o`).
 

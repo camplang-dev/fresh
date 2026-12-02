@@ -1,0 +1,205 @@
+namespace Camp;
+
+/// The number of characters of the digest of a tree's manifest: lowercase hexadecimal SHA-256.
+public inline uint CAMP_NATIVE_DIGEST_LENGTH = 64;
+
+/// The most images one build may take: the executable's own and the modules it references.
+public inline uint CAMP_NATIVE_IMAGE_LIMIT = 64;
+
+/// How a native bridge call ended.
+public enum CampNativeStatus
+{
+	OK,
+	/// The request is malformed: no image, a name that is not usable, or a directory that cannot be formed.
+	INVALID_REQUEST,
+	/// The images are not portable programs that the C generator accepts; the result names the first diagnostic.
+	GENERATION_FAILED,
+	/// No target of the catalog can take the images.
+	NO_TARGET,
+	/// A file or directory could not be written, moved or read.
+	FILE_FAILED,
+	RESOURCE_LIMIT,
+	CANCELLED,
+}
+
+/// The outcome of a native bridge call: a status, and for a failure a sentence and, when one exists, its detail.
+public struct CampNativeResult
+{
+	CampNativeStatus status;
+	const char[] message;
+	const char[] detail;
+
+	public bool succeeded() => this.status == CampNativeStatus.OK;
+}
+
+/// One `.wir` image of a build.
+public struct CampNativeImage
+{
+	/// The name other images import this module by. It is not used for the first image, the entry image.
+	const char[] moduleName;
+	const byte[] bytes;
+}
+
+/// Describes the portable C tree of one build.
+public struct CampNativeTreeRequest
+{
+	/// The entry image first, then the modules it references.
+	const CampNativeImage[] images;
+	/// The base name of the program, without a directory.
+	const char[] name;
+	/// The directory that holds the tree when it is complete. A tree already there is replaced.
+	const char[] directory;
+}
+
+/// Says in words what [status] means when nothing more specific is known.
+public const char[] campNativeStatusText(CampNativeStatus status)
+{
+	switch (status)
+	{
+		case CampNativeStatus.OK: return "";
+		case CampNativeStatus.INVALID_REQUEST: return "the build cannot be turned into C: the request is malformed";
+		case CampNativeStatus.GENERATION_FAILED: return "the C generator rejected the program";
+		case CampNativeStatus.NO_TARGET: return "no target of the catalog can take this program";
+		case CampNativeStatus.FILE_FAILED: return "the C tree could not be written";
+		case CampNativeStatus.RESOURCE_LIMIT: return "the C tree exceeds a limit of the generator";
+		case CampNativeStatus.CANCELLED: return "cancelled";
+		default: return "the C generator failed";
+	}
+}
+
+CampNativeResult campNativeFailure(CampNativeStatus status, const char[] message = default, const char[] detail = default)
+{
+	return { status, message.length != 0 ? message : campNativeStatusText(status), detail };
+}
+
+Wstn::TargetAotText campNativeText(const char[] text) => { text.elements, (uint)text.length };
+
+// What the tree writer needs while the generator streams files into it.
+struct CampNativeStage
+{
+	Wstn::ToolchainTreeBuilder* tree;
+	Allocator* allocator;
+	Wstn::ToolchainTreeStatus failure;
+}
+
+_cdecl Wstn::TargetAotStatus appendCampNativeTreeFile(void* context, Wstn::TargetAotText path, const byte* bytes, uint length)
+{
+	CampNativeStage* stage = (CampNativeStage*)context;
+	stage.failure = within (stage.allocator) Wstn::appendToolchainTreeFile(stage.tree, path, bytes, length);
+	if (stage.failure == Wstn::ToolchainTreeStatus.OK)
+		return OK;
+	if (stage.failure == Wstn::ToolchainTreeStatus.RESOURCE_LIMIT)
+		return RESOURCE_LIMIT;
+	return stage.failure == Wstn::ToolchainTreeStatus.INVALID_PATH ? INVALID_REQUEST : EXTENSION_FAILED;
+}
+
+/// Generates the portable C delivery tree of [request] into its directory.
+/// - digest: Receives the [CAMP_NATIVE_DIGEST_LENGTH] characters of the digest of the tree's manifest.
+/// @remarks The files are written to a directory beside the final one, which replaces it only when the whole tree is
+/// written, so a failed or interrupted generation leaves the old tree as it was. The tree is the one the portable
+/// delivery of Waystone ships: it covers every target of the catalog that can take the images.
+public CampNativeResult campNativeWriteTree(const CampNativeTreeRequest* request, char[] digest, within Allocator* allocator)
+{
+	if (request == null || request.images.length == 0 || request.name.length == 0 || request.directory.length == 0
+		|| digest.length < CAMP_NATIVE_DIGEST_LENGTH)
+		return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+	uint imageCount = (uint)request.images.length;
+	if (imageCount > CAMP_NATIVE_IMAGE_LIMIT)
+		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	Wstn::WirAotPortableInput[] inputs = stackalloc Wstn::WirAotPortableInput[imageCount];
+	Wstn::TargetAotImage[] images = stackalloc Wstn::TargetAotImage[imageCount];
+	for (uint index = 0; index < imageCount; index++)
+	{
+		if (request.images[index].bytes.length == 0)
+			return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+		images[index] = { request.images[index].bytes.elements, (uint)request.images[index].bytes.length };
+		inputs[index] = { index == 0 ? default : campNativeText(request.images[index].moduleName), images[index] };
+	}
+	Wstn::TargetCatalogBuilderCreateResult begun = Wstn::TargetCatalogBuilder.begin(null);
+	if (!begun.succeeded())
+		return campNativeFailure(CampNativeStatus.NO_TARGET);
+	Wstn::TargetCatalogBuilder* builder = begun.builder finally delete;
+	Wstn::TargetCatalogCreateResult frozen = builder.freeze();
+	if (!frozen.succeeded())
+		return campNativeFailure(CampNativeStatus.NO_TARGET);
+	Wstn::TargetCatalog* catalog = frozen.catalog finally delete;
+	Wstn::ToolchainTargetSetResult computed = Wstn::computeToolchainTargetSet(catalog, images, default);
+	Wstn::ToolchainTargetSet* targets = computed.set finally delete;
+	if (targets == null)
+		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	if (computed.status != Wstn::ToolchainTargetSetStatus.OK || targets.selectedCount() == 0)
+		return campNativeFailure(CampNativeStatus.NO_TARGET);
+
+	string staging = copyCampNativeText($"{request.directory}.new") finally delete;
+	string directory = copyCampNativeText(request.directory) finally delete;
+	if (staging == null || directory == null)
+		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	IoError ioError = default;
+	if (FileSystem.exists(staging))
+	{
+		FileSystem.deleteDirectory(staging, true, catch ioError);
+		if (ioError != default)
+			return campNativeFailure(CampNativeStatus.FILE_FAILED);
+	}
+	Wstn::ToolchainTreeBuilder* tree = Wstn::createToolchainTreeBuilder(campNativeText(staging)) finally delete;
+	if (tree == null)
+		return campNativeFailure(CampNativeStatus.FILE_FAILED);
+	CampNativeStage stage = { tree, allocator, Wstn::ToolchainTreeStatus.OK };
+	Wstn::WirAotTreeWriter writer = { &stage, (Wstn::WirAotTreeWrite)(fn*)appendCampNativeTreeFile, default };
+	Wstn::WirAotDeliveryRequest delivery = { .images = inputs, .catalog = catalog, .targets = targets,
+		.name = campNativeText(request.name) };
+	Wstn::WirAotStreamResult emitted = Wstn::streamWirAotDelivery(&delivery, &writer);
+	CampNativeResult failed = default;
+	if (emitted.status != Wstn::TargetAotStatus.OK)
+	{
+		const char[] detail = default;
+		if (emitted.diagnostics.count != 0)
+			detail = Wstn::wirDiagnosticText(emitted.diagnostics.items[0].code);
+		CampNativeStatus status = emitted.status == Wstn::TargetAotStatus.CANCELLED ? CampNativeStatus.CANCELLED
+			: emitted.status == Wstn::TargetAotStatus.RESOURCE_LIMIT ? CampNativeStatus.RESOURCE_LIMIT
+			: stage.failure == Wstn::ToolchainTreeStatus.WRITE_FAILED ? CampNativeStatus.FILE_FAILED
+			: CampNativeStatus.GENERATION_FAILED;
+		failed = campNativeFailure(status, default, detail);
+	}
+	else if (Wstn::finishToolchainTree(tree, digest) != Wstn::ToolchainTreeStatus.OK)
+		failed = campNativeFailure(CampNativeStatus.FILE_FAILED);
+	if (failed.status != CampNativeStatus.OK)
+	{
+		IoError ignored = default;
+		FileSystem.deleteDirectory(staging, true, catch ignored);
+		return failed;
+	}
+	if (FileSystem.exists(directory))
+	{
+		FileSystem.deleteDirectory(directory, true, catch ioError);
+		if (ioError != default)
+			return campNativeFailure(CampNativeStatus.FILE_FAILED);
+	}
+	FileSystem.moveFile(staging, directory, false, catch ioError);
+	if (ioError != default)
+		return campNativeFailure(CampNativeStatus.FILE_FAILED);
+	return { CampNativeStatus.OK };
+}
+
+/// Checks that [directory] still holds the tree whose manifest has the digest [digest]: every file listed, with its
+/// length and content.
+public bool campNativeVerifyTree(const char[] directory, const char[] digest, within Allocator* allocator)
+{
+	if (directory.length == 0 || digest.length != CAMP_NATIVE_DIGEST_LENGTH)
+		return false;
+	uint failedLine = 0;
+	uint failedRequired = 0;
+	return Wstn::verifyToolchainTree(campNativeText(directory), campNativeText(digest), null, 0,
+		out failedLine, out failedRequired) == Wstn::ToolchainTreeStatus.OK;
+}
+
+escaped string copyCampNativeText(const char[] text, within allocator)
+{
+	char[] copy = new char[text.length + 1] { ? };
+	if (copy.elements == null)
+		return null;
+	for (nuint index = 0; index < text.length; index++)
+		copy[index] = text[index];
+	copy[text.length] = '\0';
+	return (string)copy.elements;
+}
