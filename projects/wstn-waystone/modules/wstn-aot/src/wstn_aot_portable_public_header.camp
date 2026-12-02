@@ -26,17 +26,19 @@ internal void writeWirAotPublicHeaderPrefix(WirAotTextOutput* output)
 	}
 }
 
-internal TargetAotStatus writeWirAotPublicDeclarations(WirAotTextOutput* output, WirAotPortableImage* context,
-	const byte[] bytes, within allocator)
+internal TargetAotStatus writeWirAotPublicDeclarations(WirAotTextOutput* output, WirAotPortableImage* context, within allocator)
 {
+	WirSectionView globals;
+	context.image.findSection(GLOBALS, out globals);
 	uint functionIds = context.functions.entryCount() + 1;
-	bool[] exported = new bool[functionIds] { ? } finally delete;
+	ulong[] exported = new ulong[(nuint)functionIds + globals.entryCount() + 1] finally delete;
 	if (exported.elements == null)
 	{
 		output.status = RESOURCE_LIMIT;
 		return output.status;
 	}
-	markWirAotExports(bytes, exported, functionIds);
+	if (!selectWirAotPublicExports(context, functionIds, exported))
+		return UNSUPPORTED;
 	borrowWirAotPortableNames(output, context.link, context.image, context.layouts, context.predicates);
 	if (!writeWirAotPublicHeaderPrelude(output, context))
 		return output.status;
@@ -44,21 +46,92 @@ internal TargetAotStatus writeWirAotPublicDeclarations(WirAotTextOutput* output,
 	{
 		WirAotFunctionInfo function = readAotFunctionInfo(context.functions, index);
 		uint id = function.id.raw();
-		if (id >= functionIds || !exported[id])
+		if (id >= functionIds || exported[id] == 0)
 			continue;
 		WirAotPredicateTargets present = evaluateWirAotFunctionTargets(context.conditions, context.predicates, context.link, id);
 		WirDiagnosticLocation location = { FUNCTION, FUNCTIONS, function.id, 0,
 			context.functions.offset() + (ulong)index * WIR_FUNCTION_RECORD_SIZE };
-		if ((present.trueOn | present.falseOn) != context.all)
+		if ((exported[id] & ~(present.trueOn | present.falseOn)) != 0)
 		{
 			context.diagnostics.add({ ERROR, PREDICATE_UNKNOWN_FACT, location });
 			return UNSUPPORTED;
 		}
-		if (!writeWirAotPortableDeclaration(output, context, function, present.trueOn, location))
+		if (!writeWirAotPortableDeclaration(output, context, function, present.trueOn & exported[id], location))
 			return output.status == OK ? UNSUPPORTED : output.status;
 	}
+	if (!writeWirAotPublicGlobals(output, context, globals, exported[functionIds..]))
+		return output.status == OK ? UNSUPPORTED : output.status;
 	writeAotText(output, "\n#endif\n");
 	return output.status;
+}
+
+internal bool selectWirAotPublicExports(WirAotPortableImage* context, uint functionIds, ulong[] targets)
+{
+	WirSectionView exports;
+	if (!context.image.findSection(EXPORTS, out exports))
+		return true;
+	const byte[] bytes = exports.payload();
+	for (uint index = 0; index < exports.entryCount(); index++)
+	{
+		nuint record = (nuint)index * WIR_EXPORT_RECORD_SIZE;
+		uint id = readAotU32(bytes, record);
+		WirSymbolKind kind = (WirSymbolKind)bytes[record + 4];
+		nuint target = kind == SYMBOL_FUNCTION ? (nuint)readAotU32(bytes, record + 12)
+			: (nuint)functionIds + readAotU32(bytes, record + 16);
+		if ((kind == SYMBOL_FUNCTION && target >= functionIds) || (kind != SYMBOL_FUNCTION && kind != SYMBOL_GLOBAL)
+			|| target >= targets.length)
+			continue;
+		WirAotPredicateTargets present = evaluateWirAotCondition(context.conditions, context.predicates, EXPORT, 0, id);
+		if ((present.trueOn | present.falseOn) != context.all)
+		{
+			context.diagnostics.add({ ERROR, PREDICATE_UNKNOWN_FACT,
+				{ RECORD, EXPORTS, (WirFunctionId)0, id, exports.offset() + (ulong)record } });
+			return false;
+		}
+		targets[target] |= present.trueOn;
+	}
+	return true;
+}
+
+bool writeWirAotPublicGlobals(WirAotTextOutput* output, WirAotPortableImage* context, WirSectionView globals, const ulong[] exported)
+{
+	const byte[] records = globals.payload();
+	WirAotPortableLayouts* layouts = context.layouts;
+	for (uint index = 0; index < globals.entryCount() && pollWirAotText(output); index++)
+	{
+		nuint record = (nuint)index * globals.entrySize();
+		uint id = readAotU32(records, record);
+		if (id >= exported.length || exported[id] == 0)
+			continue;
+		WirDiagnosticLocation location = { RECORD, GLOBALS, (WirFunctionId)0, id, globals.offset() + (ulong)record };
+		WirAotPredicateTargets present = evaluateWirAotCondition(context.conditions, context.predicates, GLOBAL, 0, id);
+		ulong active = exported[id] & present.trueOn;
+		if ((exported[id] & ~(present.trueOn | present.falseOn)) != 0)
+		{
+			context.diagnostics.add({ ERROR, PREDICATE_UNKNOWN_FACT, location });
+			return false;
+		}
+		if (active == 0)
+			continue;
+		uint type = readAotU32(records, record + 8);
+		WirDiagnosticCode code = emitWirAotLayoutType(output, layouts, type, context.conditions, context.predicates, active);
+		if (code != OK)
+		{
+			context.diagnostics.add({ ERROR, code, location });
+			return false;
+		}
+		WirAotPortableDatum datum = readWirAotPortableDatum(layouts.link, false, id);
+		bool guarded = openWirAotPortableGuard(output, context.predicates, active, context.all);
+		if (context.options.artifactKind == SHARED_LIBRARY)
+			writeAotText(output, "#if defined(_MSC_VER)\n__declspec(dllimport)\n#endif\n");
+		writeAotText(output, "extern ");
+		WirAotPortableConstant initializer = readWirAotPortableConstant(layouts, readAotU32(records, record + 12));
+		bool constTable = readWirAotStaticTableAddress(layouts, type, initializer) != 0;
+		writeWirAotGlobalDeclarator(output, layouts, type, id, datum.place != WRITABLE, constTable);
+		writeAotText(output, ";\n");
+		closeWirAotPortableGuard(output, guarded);
+	}
+	return output.status == OK;
 }
 
 bool writeWirAotPublicHeaderPrelude(WirAotTextOutput* output, WirAotPortableImage* context)

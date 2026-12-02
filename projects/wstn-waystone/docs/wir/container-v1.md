@@ -78,13 +78,24 @@ vectors for every function and retains the container-wide 32-bit ID model.
 
 `FUNCTION_TYPES` (kind 34) is a required semantic section when an image has
 static function types. A `TYPES` record of kind 10 names its signature by a
-one-based record index in the related-type slot. A signature record is 80
-bytes. At offsets 0 and 4 it stores the owning TypeId and return TypeId as
-`u32`. Offsets 8 through 11 give the fixed parameter count, calling convention,
-code address space and pointer flavor as bytes. A `u32` at offset 12 holds the
-flags, with bit 0 meaning variadic. Up to 16 parameter TypeIds start at offset
-16. Unused parameter slots are zero. A pointer to a function type uses the
-address space and pointer flavor recorded in the signature.
+one-based index in the related-type slot. The directory entry size is zero.
+The payload starts with one 24-byte header per signature, followed by a
+packed pool of little-endian parameter TypeIds as `u32`.
+
+Each header stores the owner TypeId, return TypeId, fixed parameter count and
+zero-based first parameter index as `u32` at offsets 0, 4, 8 and 12. Bytes 16
+through 18 give the calling convention, code address space and pointer flavor.
+Byte 19 is reserved and zero. A `u32` at offset 20 holds the flags, with bit 0
+meaning variadic. Parameter lists are consecutive in header order and use the
+entire pool. An empty list starts at the current pool index. A pointer to a
+function type uses the address space and pointer flavor recorded in its signature.
+
+The `u16` at offset 6 of a named `STRUCT` or `UNION` type record can describe
+its public C declaration. Zero uses the default projection. One requests a
+complete definition even when reached from a pointer. Two marks an opaque
+class and three marks an interface dispatch table whose fields are callable
+slots. Only structures use values two and three. This annotation changes no
+WIR size or field layout.
 
 An `IMPORTS` record is 32 bytes. Its final three `u32` string IDs at offsets
 20, 24, and 28 name the library, module/call-spec, and entry point. For a native
