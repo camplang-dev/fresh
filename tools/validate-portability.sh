@@ -17,7 +17,8 @@ repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 modules="${PC1_MODULES:-$repo_root/projects/camp-compiler/modules}"
 
 # Scanned modules: every `src/*.camp` of each, except the allow-listed files. `camp-target` and
-# `camp-target-waystone` (the catalog and its adapter) are the target's own and are not scanned.
+# `camp-target-waystone` (the catalog and its adapter) are the target's own and are not scanned; `camp-native` is the
+# command line's only bridge to the native pipeline (portable C and the host toolchain), so it is the target's too.
 scanned="camp-syntax camp-symbols camp-expansion camp-semantics camp-lowering camp-wir camp-metadata camp-service camp-build camp-workspace camp-cli"
 
 # NAMES: name, the modules where it is still permitted (blank: none), and what it asks. Fields are separated by

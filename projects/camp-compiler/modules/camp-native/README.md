@@ -16,6 +16,11 @@ boundary.
   complete.
 - `campNativeVerifyTree` checks that a directory still holds the tree a digest
   names, so a tree can be reused instead of generated again.
+- `campNativeBuildTree` compiles and links the executable of a tree for a catalog target (the host's by default) with
+  that target's C toolchain. Each provider directory of the tree becomes a static library and the entry sources link
+  them. The tree is only read; objects, logs and libraries go to a work directory, and a failed build leaves no file at the
+  output path. A missing toolchain, a target that cannot take the program and a failing tool are separate statuses.
+- `campNativeRunProgram` runs a built program with this process's streams and returns its exit code.
 
 Direct static references: `camp-core`, `wstn-core`, `wstn-verify`,
 `wstn-target`, `wstn-toolchain` and `wstn-aot`.

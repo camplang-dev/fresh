@@ -143,19 +143,27 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
 `api compare` reject it, and the message names `waystone materialize --target`, which shows another target's layout):
 
 - No `--target`, or `--target wir`: portable WIR. `build` writes the `.wir`, `run` and `test` interpret it.
-- `--target c99`: `build` generates the portable C tree of the program, writes it to `dist/src/<name>/` beside the build file
-  and prints the path; no toolchain runs. `<name>` is the program's configured flags joined by `_`, or `default`
-  (Camp has no profile yet). Beside the files of the tree it keeps a `stamp` (the SHA-256 of the images, the commit of the
-  compiler and the digest of the tree's manifest). A later build reuses the tree when the stamp still names the same images
-  and compiler and the manifest still matches every file; a compiler of unknown identity always writes the tree again. The
-  tree is complete when its stamp exists: it is written beside the final directory and moved into place, and the stamp comes
-  last. `-o` does not apply and `run --target c99` has nothing to run. `test` and `cover` take no native target yet
-  (B10N.8).
-- `--target host` or a target of the catalog: a native program built from that tree (a later stage of hq#734; until then the
-  command says it is not available yet).
+- `--target c99`: `build` generates the portable C tree of the program and prints the path; no toolchain runs. The tree is
+  `bin/c99[_<flags>]/` in the output root (below). `<flags>` are the program's configured flags joined by `_`; Camp has no
+  profile yet, so there is no profile part. Beside the files of the tree it keeps a `stamp` (the SHA-256 of the images, the
+  commit of the compiler and the digest of the tree's manifest). A later build reuses the tree when the stamp still names the
+  same images and compiler and the manifest still matches every file; a compiler of unknown identity always writes the tree
+  again. The tree is complete when its stamp exists: it is written beside the final directory and moved into place, and the
+  stamp comes last. A build never writes an object or a log into it. `-o` does not apply and `run --target c99` has nothing to
+  run.
+- `--target host` or a target of the catalog: a native program. `build` makes the tree as above, compiles and links it with the
+  target's C toolchain and puts the executable at the top of `bin/<target>[_<flags>]_<PROFILE>/` (`-o` names the file
+  instead); the objects, the libraries and the tool logs are in that folder's `build/`. `run` builds the program and runs it
+  with this process's streams; its exit status is the command's. A failed or cancelled build leaves no program there, and a
+  missing toolchain is an error that names `campc run`, which runs the program without one. Not available yet (B10N.8): a
+  target other than the host's, a library, `--arg`, `-l`/`-f`, and `test` and `cover` for any native target.
 
-`-p`/`--profile DEBUG|RELEASE` (default `DEBUG`) is the profile of the C toolchain for a native program. `--target host`
-no longer means "interpret on this machine".
+The output root is `bin` beside the build file, or the build file's `--out-dir`; it holds only generated files and is safe to
+delete. A direct output folder (`--out-dir path/.`) has no shared root: the program goes in that folder and the C tree in its
+`build/src/`.
+
+`-p`/`--profile DEBUG|RELEASE` (default `DEBUG`) is the profile of the C toolchain for a native program, and ends its folder's
+name. `--target host` no longer means "interpret on this machine".
 
 Both commands accept repeatable `--waystone-extension PATH`,
 repeatable `--import [NAME=]LIBRARY`, `-d`/`--declare NAME=EXPRESSION`,
