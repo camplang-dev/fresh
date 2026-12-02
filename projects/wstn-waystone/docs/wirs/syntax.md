@@ -260,8 +260,8 @@ U64       TYPE u64
 
 The declaration creates a distinct WIR type record even when two primitive
 records use the same primitive kind. The exact-width integers use 1, 2, 4 or
-8 bytes and align to their size on every target. The C types use their target's
-C data model.
+8 bytes and take their alignment from the target's C data model. The C types
+take both size and alignment from that model.
 
 ### Pointer types
 

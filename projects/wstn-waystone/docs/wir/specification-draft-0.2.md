@@ -341,16 +341,16 @@ Recommended core type kinds are:
 | `c_int`, `c_uint` | semantic C int types |
 | `c_long`, `c_ulong` | semantic C long types |
 | `c_llong`, `c_ullong` | semantic C long long types |
-| `i8`, `u8` | signed and unsigned 8-bit integers, size and alignment 1 byte |
-| `i16`, `u16` | signed and unsigned 16-bit integers, size and alignment 2 bytes |
-| `i32`, `u32` | signed and unsigned 32-bit integers, size and alignment 4 bytes |
-| `i64`, `u64` | signed and unsigned 64-bit integers, size and alignment 8 bytes |
+| `i8`, `u8` | signed and unsigned 8-bit integers, size 1 byte, C data model alignment |
+| `i16`, `u16` | signed and unsigned 16-bit integers, size 2 bytes, C data model alignment |
+| `i32`, `u32` | signed and unsigned 32-bit integers, size 4 bytes, C data model alignment |
+| `i64`, `u64` | signed and unsigned 64-bit integers, size 8 bytes, C data model alignment |
 | `c_size`, `c_ptrdiff`, `c_intptr`, `c_uintptr` | target-sized semantic integer types |
 | `nint`, `nuint` | signed and unsigned natural integers with pointer-model width |
 | `f32`, `f64`, `fext` | floating semantic classes |
 | `stackmark` | opaque dynamic-frame mark |
 
-The target's C data model sets the sizes and alignments of the `c_*` arithmetic types. Exact-width integers use the same sizes and alignments on every target. Their `TYPES` primitive byte values are 17 through 24 in the order `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`. Portable C spells them `int8_t` through `uint64_t` from `<stdint.h>`. Target-sized semantic integer types follow the target's pointer model.
+The target's C data model sets the sizes and alignments of the `c_*` arithmetic types. Exact-width integers have fixed sizes and take the alignment of the corresponding `<stdint.h>` type in the target's C data model. Their `TYPES` primitive byte values are 17 through 24 in the order `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`. Portable C spells them `int8_t` through `uint64_t` from `<stdint.h>`. Target-sized semantic integer types follow the target's pointer model.
 
 ### 9.2.1 Bound-width integer types
 
