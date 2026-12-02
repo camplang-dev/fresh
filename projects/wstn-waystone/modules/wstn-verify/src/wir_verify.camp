@@ -186,7 +186,7 @@ void verifySections(WirImageView image, WirDiagnosticList* diagnostics)
 		}
 		if (section.reserved() != 0)
 			diagnostics.add(errorDiagnostic(INVALID_INSTRUCTION_OPERAND, sectionLocation(section)));
-		if (section.rawKind() > (uint)WirSectionKind.ORIGINS && (section.flags() & WIR_SECTION_FLAG_OPTIONAL_UNKNOWN_IGNORABLE) == 0)
+		if (section.rawKind() > (uint)WirSectionKind.FUNCTION_TYPES && (section.flags() & WIR_SECTION_FLAG_OPTIONAL_UNKNOWN_IGNORABLE) == 0)
 			diagnostics.add(errorDiagnostic(UNKNOWN_REQUIRED_SECTION, sectionLocation(section)));
 		if (section.kind() == CODE)
 			hasCode = true;
@@ -204,7 +204,12 @@ void verifySections(WirImageView image, WirDiagnosticList* diagnostics)
 		if (section.kind() == CONST_EXPR)
 			verifyConstExprs(image, section, diagnostics);
 		if (section.kind() == TYPES)
+		{
 			verifyBoundTypes(image, section, diagnostics);
+			verifyFunctionTypeReferences(image, section, diagnostics);
+		}
+		if (section.kind() == FUNCTION_TYPES)
+			verifyFunctionTypeRecords(image, section, diagnostics);
 		if (section.kind() == CONSTRAINT_ORIGINS)
 			verifyConstraintOrigins(image, section, diagnostics);
 		if (section.kind() == GLOBALS)
@@ -463,6 +468,8 @@ uint fixedRecordSizeForSection(WirSectionKind kind)
 		return WIR_REG_TYPE_RECORD_SIZE;
 	if (kind == FUNCTION_SIGNATURES)
 		return WIR_FUNCTION_SIGNATURE_RECORD_SIZE;
+	if (kind == FUNCTION_TYPES)
+		return WIR_FUNCTION_TYPE_RECORD_SIZE;
 	if (kind == LOCAL_OBJECTS)
 		return WIR_LOCAL_OBJECT_RECORD_SIZE;
 	if (kind == CALLSITES)
@@ -1492,6 +1499,73 @@ void verifyFunctionRegisterTypes(
 	}
 }
 
+void verifyFunctionTypeRecords(WirImageView image, WirSectionView section, WirDiagnosticList* diagnostics)
+{
+	if (section.entrySize() != WIR_FUNCTION_TYPE_RECORD_SIZE)
+		return;
+	for (uint index = 0; index < section.entryCount(); index++)
+	{
+		WirFunctionTypeView shape;
+		if (!readWirFunctionTypeAt(section, index, out shape))
+			break;
+		bool valid = verifyTypeKind(image, shape.getId()) == WirTypeKind.FUNCTION
+			&& functionTypeSlot(image, shape.getId()) == index + 1
+			&& validWirFunctionValueType(image, shape.getReturnType(), true)
+			&& shape.getParameterCount() <= WIR_FUNCTION_TYPE_MAX_PARAMETERS
+			&& (!shape.isVariadic() || shape.getParameterCount() != 0)
+			&& (shape.getFlags() & ~WIR_FUNCTION_TYPE_FLAG_VARIADIC) == 0
+			&& (uint)shape.getCallingConvention() <= (uint)WirCallingConvention.PASCAL
+			&& (uint)shape.getAddressSpace() <= (uint)WirAddressSpace.PROGRAM
+			&& (uint)shape.getPointerFlavor() <= (uint)WirPointerFlavor.PROGRAM;
+		for (uint parameter = 0; valid && parameter < shape.getParameterCount(); parameter++)
+			valid = validWirFunctionValueType(image, shape.getParameterType(parameter), false);
+		const byte[] bytes = section.payload();
+		nuint at = (nuint)index * WIR_FUNCTION_TYPE_RECORD_SIZE;
+		for (uint parameter = shape.getParameterCount(); valid && parameter < WIR_FUNCTION_TYPE_MAX_PARAMETERS; parameter++)
+			valid = readVerifyU32(bytes, at + 16 + parameter * 4) == 0;
+		if (!valid)
+			diagnostics.add(errorDiagnostic(FUNCTION_TYPE_INVALID, { RECORD, FUNCTION_TYPES, (WirFunctionId)0, index,
+				section.offset() + (ulong)index * WIR_FUNCTION_TYPE_RECORD_SIZE }));
+	}
+}
+
+uint functionTypeSlot(WirImageView image, WirTypeId type) =>
+	pointerVerifyEntitySlot(image, TYPES, type.raw(), 8);
+
+bool validWirFunctionValueType(WirImageView image, WirTypeId type, bool allowVoid)
+{
+	WirTypeKind kind = verifyTypeKind(image, type);
+	if (kind == WirTypeKind.NONE || kind == WirTypeKind.FUNCTION || kind == BOUND_ARM
+		|| kind == BOUND_STRUCT_ARM || kind == ARRAY)
+		return false;
+	if (allowVoid || kind != PRIMITIVE)
+		return true;
+	WirPrimitiveType primitive;
+	return tryGetLogPrimitiveType(image, type, out primitive) && primitive != WirPrimitiveType.VOID;
+}
+
+void verifyFunctionTypeReferences(WirImageView image, WirSectionView types, WirDiagnosticList* diagnostics)
+{
+	if (types.entrySize() != WIR_TYPE_RECORD_SIZE || (ulong)types.entryCount() * WIR_TYPE_RECORD_SIZE > types.byteSize())
+		return;
+	const byte[] bytes = types.payload();
+	for (uint index = 0; index < types.entryCount(); index++)
+	{
+		nuint at = (nuint)index * WIR_TYPE_RECORD_SIZE;
+		WirTypeKind kind = (WirTypeKind)bytes[at + 4];
+		WirFunctionTypeView shape;
+		bool invalid = false;
+		if (kind == WirTypeKind.FUNCTION)
+			invalid = !findWirFunctionType(image, (WirTypeId)readVerifyU32(bytes, at), out shape);
+		else if (kind == POINTER && findWirFunctionType(image, (WirTypeId)readVerifyU32(bytes, at + 8), out shape))
+			invalid = readVerifyU32(bytes, at + 16) != (uint)shape.getAddressSpace()
+				|| readVerifyU32(bytes, at + 20) != (uint)shape.getPointerFlavor();
+		if (invalid)
+			diagnostics.add(errorDiagnostic(FUNCTION_TYPE_INVALID, { RECORD, TYPES, (WirFunctionId)0, index,
+				types.offset() + (ulong)at }));
+	}
+}
+
 void verifyFunctionSignatures(WirImageView image, WirDiagnosticList* diagnostics)
 {
 	WirSectionView section;
@@ -1776,12 +1850,17 @@ WirDiagnosticCode verifyWirPointerValueInstruction(WirImageView image, const Wir
 				mismatch = mismatchedWirPointerValue(types, fieldType, opcode == LOAD_FIELD ? typeA : typeB);
 			break;
 		}
-		case CALL_D:
-		case CALL_D_W:
-		case TAILCALL_D:
 		case CALL_I:
 		case CALL_I_W:
 		case TAILCALL_I:
+			if (mismatchedWirIndirectCall(image, view, instruction, returnType))
+				return INDIRECT_CALL_TYPE_MISMATCH;
+			// Continue checking legacy callsites' result types while producers adopt function types.
+			mismatch = mismatchedWirCallPointers(image, view, instruction, returnType);
+			break;
+		case CALL_D:
+		case CALL_D_W:
+		case TAILCALL_D:
 			mismatch = mismatchedWirCallPointers(image, view, instruction, returnType);
 			break;
 		case PTR_CONVERT:
@@ -1810,6 +1889,40 @@ bool isWirIntegerConversionType(WirImageView image, uint type)
 		return isBoundArmPrimitive(primitive);
 	uint signedness;
 	return boundIntegerSignedness(image, (WirTypeId)type, out signedness);
+}
+
+bool mismatchedWirIndirectCall(WirImageView image, const WirPointerVerification* view,
+	WirInstruction instruction, uint callerReturnType)
+{
+	WirOpcode opcode = (WirOpcode)instruction.opcode();
+	bool wide = opcode == CALL_I_W;
+	bool tail = opcode == TAILCALL_I;
+	WirCallsiteView site;
+	if (!findWirCallsite(image, (WirCallsiteId)(wide ? instruction.ax() : (uint)instruction.c()), out site))
+		return false;
+	WirTypeId pointer = (WirTypeId)pointerVerifyRegister(view, wide ? site.getPointerRegister() : instruction.b());
+	WirFunctionTypeView shape;
+	if (!findWirPointeeFunctionType(image, pointer, out shape))
+		return false;
+	uint result = shape.getReturnType().raw();
+	if (!equivalentWirPointerTypes(view.types, result, site.getReturnType().raw()))
+		return true;
+	uint destination = tail ? callerReturnType : pointerVerifyRegister(view,
+		wide ? site.getResultRegister() : instruction.a());
+	if ((tail || validWirFunctionValueType(image, shape.getReturnType(), false))
+		&& !equivalentWirPointerTypes(view.types, result, destination))
+		return true;
+	uint fixedCount = shape.getParameterCount();
+	if (site.getArgumentCount() < fixedCount || (!shape.isVariadic() && site.getArgumentCount() != fixedCount))
+		return true;
+	uint first = site.getFirstArgumentRegister();
+	if (first + site.getArgumentCount() > view.registerCount)
+		return true;
+	for (uint index = 0; index < fixedCount; index++)
+		if (!equivalentWirPointerTypes(view.types, shape.getParameterType(index).raw(),
+			pointerVerifyRegister(view, (byte)(first + index))))
+			return true;
+	return false;
 }
 
 // Compact calls name their target and result in the instruction. Wide calls keep them in the callsite.

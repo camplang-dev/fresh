@@ -76,6 +76,16 @@ its vector with the zero-based `reg_type_first` entry index at byte offset 24
 and the register count at byte offset 20. This permits exact independent type
 vectors for every function and retains the container-wide 32-bit ID model.
 
+`FUNCTION_TYPES` (kind 34) is a required semantic section when an image has
+static function types. A `TYPES` record of kind 10 names its signature by a
+one-based record index in the related-type slot. A signature record is 80
+bytes. At offsets 0 and 4 it stores the owning TypeId and return TypeId as
+`u32`. Offsets 8 through 11 give the fixed parameter count, calling convention,
+code address space and pointer flavor as bytes. A `u32` at offset 12 holds the
+flags, with bit 0 meaning variadic. Up to 16 parameter TypeIds start at offset
+16. Unused parameter slots are zero. A pointer to a function type uses the
+address space and pointer flavor recorded in the signature.
+
 An `IMPORTS` record is 32 bytes. Its final three `u32` string IDs at offsets
 20, 24, and 28 name the library, module/call-spec, and entry point. For a native
 library import, flag bit 1 means the offset-24 field is a symbolic call-spec

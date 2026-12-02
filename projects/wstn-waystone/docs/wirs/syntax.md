@@ -280,6 +280,10 @@ pointers to and from `void`. Use `PTR.CONVERT` for a pointer-to-pointer
 conversion and `PTR.TO.INT` or `INT.TO.PTR` to convert between pointers and
 integers. A zero literal can create a null value of its declared pointer type.
 
+Images with static function-signature records currently use lossless WIRS.
+It preserves the function type, its fixed parameter and return types, the
+calling convention, and the pointer's code address space and flavor.
+
 ### Arrays and constants
 
 ```wirs
