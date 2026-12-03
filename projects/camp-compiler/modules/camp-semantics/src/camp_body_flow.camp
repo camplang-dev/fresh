@@ -654,8 +654,9 @@ bool bodyLocalHasDominatingAssignment(
 {
 	// The `out T name` argument that declares the local is its first assignment.
 	if (local.outDeclared
-		&& (bodyAssignmentDominates(state.tree, state.body, local.declarationSpan, read)
-			|| bodyOutGuardDominates(state, document, 0, local.declarationSpan, read, true)))
+		&& (bodyOutGuardDominates(state, document, 0, local.declarationSpan, read, true)
+			|| (!state.tree.startOrderAvailable()
+				&& bodyAssignmentDominates(state.tree, state.body, local.declarationSpan, read))))
 		return true;
 	uint tokenEnd5547 = bodyTokenIndexAtOrAfter(document, read.start);
 	for (uint index = bodyNameFirst(state, local.name(),
@@ -705,7 +706,11 @@ bool bodyOutGuardDominates(SemanticBodyBindState* state, LexedDocument* document
 			SyntaxNodeDescriptor guard = tree.getParent(parent.id);
 			if (guard.kind == SyntaxNodeKind.CLAUSE_CONDITION)
 				guard = tree.getParent(guard.id);
-			if (!called || read.start < guard.span.start + guard.span.length)
+			if (!called)
+				return false;
+			if (declaration)
+				return bodyOutHeaderAssigned(state, guard, parent, outcomes, assignment, read);
+			if (read.start < guard.span.start + guard.span.length)
 				return false;
 			// The selector of a `switch` always runs, so a call there assigns on every path that reaches the read.
 			if (bodyKeywordEquals(tree, guard, "switch"))
@@ -722,7 +727,12 @@ bool bodyOutGuardDominates(SemanticBodyBindState* state, LexedDocument* document
 				&& bodyAssignmentDominates(tree, state.body, assignment, read, guard.id);
 		}
 		if (parent.kind == SyntaxNodeKind.LAMBDA_EXPRESSION || bodyIsStatementKind(parent.kind))
-			return false;
+		{
+			// An `out T name` argument outside a statement header is assigned after its statement only where its call
+			// always ran: not in the right operand of `&&` or `||`, nor in an arm of `?:`.
+			return declaration && (!called || outcomes == BODY_OUT_ALWAYS)
+				&& bodyAssignmentDominates(tree, state.body, assignment, read);
+		}
 		if (called)
 		{
 			if (parent.kind == SyntaxNodeKind.BINARY_EXPRESSION)
@@ -746,6 +756,40 @@ bool bodyOutGuardDominates(SemanticBodyBindState* state, LexedDocument* document
 		child = parent;
 	}
 	return false;
+}
+
+/// Reports whether an `out T name` argument in the header [condition] of the statement [guard] is assigned at [read],
+/// where [outcomes] holds the condition results for which the call has run. A statement body runs for a true
+/// condition, an attached `else` for a false one, and the selector of a `switch` or the collection of a `foreach`
+/// always runs. The variable of a loop header is not visible after the loop.
+bool bodyOutHeaderAssigned(SemanticBodyBindState* state, SyntaxNodeDescriptor guard, SyntaxNodeDescriptor condition,
+	uint outcomes, TextSpan assignment, TextSpan read)
+{
+	SyntaxTree* tree = state.tree;
+	if (bodySpanContains(condition.span, read))
+		return true;
+	bool selector = bodyKeywordEquals(tree, guard, "switch") || bodyKeywordEquals(tree, guard, "foreach");
+	bool inside = read.start < guard.span.start + guard.span.length;
+	uint required = selector ? BODY_OUT_ALWAYS : BODY_OUT_WHEN_TRUE;
+	if (!inside && bodyKeywordEquals(tree, guard, "if"))
+	{
+		SyntaxNodeDescriptor alternative = semanticExecutableAttachedElse(tree, guard);
+		if (alternative.id != (SyntaxId)0 && bodySpanContains(alternative.span, read))
+			required = BODY_OUT_WHEN_FALSE;
+		else
+		{
+			SyntaxNodeDescriptor branch = bodyLastDirectNode(tree, guard);
+			while (branch.kind == SyntaxNodeKind.BLOCK_STATEMENT)
+				branch = bodyLastDirectNode(tree, branch);
+			required = branch.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(tree, branch, "return")
+				? BODY_OUT_WHEN_FALSE : BODY_OUT_ALWAYS;
+		}
+	}
+	else if (!inside && !selector)
+		return false;
+	else if (!inside)
+		required = BODY_OUT_ALWAYS;
+	return (outcomes & required) == required && bodyAssignmentDominates(tree, state.body, assignment, read, guard.id);
 }
 
 uint bodyOutBinaryPrecedence(SyntaxTree* tree, SyntaxNodeDescriptor binary, uint ordinal)
@@ -817,6 +861,13 @@ SyntaxNodeDescriptor bodyInnermostNodeAt(SyntaxTree* tree, TextSpan span)
 	return best;
 }
 
+/// Reports whether [read] is in the conditional statement [node], including the `else` statements that attach to the
+/// `if`s nested in its unbraced bodies: `else if (c) { } else { read }` is one statement.
+bool bodyStatementHoldsRead(SyntaxTree* tree, SyntaxNodeDescriptor node, TextSpan read)
+{
+	return read.start >= node.span.start && read.start + read.length <= semanticExecutableStatementScopeEnd(tree, node);
+}
+
 /// Reports whether every conditional statement of [body] that holds [assignment] also holds [read].
 /// @remarks The statements that hold the assignment are the ancestors of the node that starts at it, so the
 /// walk climbs from there. A tree with no such node is searched in full.
@@ -830,16 +881,42 @@ bool bodyAssignmentDominates(
 	SyntaxNodeDescriptor inner = bodyInnermostNodeAt(tree, assignment);
 	if ((uint)inner.id == 0)
 		return bodyAssignmentDominatesInFull(tree, body, assignment, read, completedGuard);
+	SyntaxNodeDescriptor previous = inner;
 	for (SyntaxNodeDescriptor node = inner; (uint)node.id != 0; node = tree.getParent(node.id))
 	{
+		SyntaxNodeDescriptor below = previous;
+		previous = node;
+		// A `case` or `default` label after the assignment starts a section the assignment did not run in.
+		if (node.kind == SyntaxNodeKind.BLOCK_STATEMENT && bodySpanContains(node.span, read)
+			&& bodySwitchLabelBetween(tree, node, below, read))
+			return false;
 		if (node.id == completedGuard || node.kind != SyntaxNodeKind.KEYWORD_STATEMENT
 			|| !bodySpanContains(body.span, node.span)
 			|| !bodyKeywordIsConditional(tree, node))
 			continue;
-		if (!bodySpanContains(node.span, read))
+		if (!bodyStatementHoldsRead(tree, node, read))
 			return false;
 	}
 	return true;
+}
+
+/// Reports whether the block [block], which is the body of a `switch`, has a `case` or `default` label after its
+/// statement [below] and before [read].
+bool bodySwitchLabelBetween(SyntaxTree* tree, SyntaxNodeDescriptor block, SyntaxNodeDescriptor below, TextSpan read)
+{
+	SyntaxNodeDescriptor owner = tree.getParent(block.id);
+	if (owner.kind != SyntaxNodeKind.KEYWORD_STATEMENT || !bodyKeywordEquals(tree, owner, "switch"))
+		return false;
+	for (uint index = 0; index < block.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(block.id, index, out child) || child.kind != SyntaxChildKind.NODE)
+			continue;
+		if ((child.node.kind == SyntaxNodeKind.CASE_STATEMENT || child.node.kind == SyntaxNodeKind.DEFAULT_STATEMENT)
+			&& child.node.span.start >= below.span.start + below.span.length && child.node.span.start < read.start)
+			return true;
+	}
+	return false;
 }
 
 bool bodyAssignmentDominatesInFull(
@@ -862,7 +939,7 @@ bool bodyAssignmentDominatesInFull(
 			|| !bodySpanContains(node.span, assignment)
 			|| !bodyKeywordIsConditional(tree, node))
 			continue;
-		if (!bodySpanContains(node.span, read))
+		if (!bodyStatementHoldsRead(tree, node, read))
 			return false;
 	}
 	return true;
