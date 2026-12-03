@@ -83,6 +83,10 @@ Pointers, arrays and function types each count toward the depth-eight limit.
 The default C convention writes no prefix. Callback types nest, for example
 `void(^void(^c_int(c_int)))`.
 
+Top-level variadic signatures also end in `...`, as in `c_int(*c_char,...)`
+or `void(...)`. Fixed and variadic signatures are distinct in companion and
+runtime import checks.
+
 For example `c_int(c_int,*c_char)`, `void(*struct:Pair)` and
 `c_int(^c_int(c_int))`. A consumer that holds
 its own import record compares the text; `nativeImageHasSignature` tells whether
