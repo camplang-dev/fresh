@@ -18,9 +18,10 @@ with its own flags and alignment, in the container's section order:
 | `TYPES`, `FIELDS` | The types the signatures use, with struct and union names and fields. |
 | `FUNCTION_SIGNATURES` | Return and parameter types of every function that has a signature, by function id. |
 | `METADATA_TABLES` | The producer's own metadata, never decoded by Waystone. |
+| `FUNCTION_TYPES` | Static callback signatures, including calling convention and variadic parameters. |
 
-The first four are the language-neutral interface: a consumer that does not read
-a producer's metadata schema can still check types from them. A section the
+The language-neutral sections let a consumer check types without reading
+a producer's metadata schema. A section the
 source lacks is left out. The companion holds no `CODE`, `FUNCTIONS`, `GLOBALS`
 or `INITIALIZERS`, so a reader accepts it in the role the container
 specification names, and the verifier checks its signatures' types but not that
@@ -65,19 +66,25 @@ writer could have written), and `findNativeLibraryFile` and
 ## Signatures
 
 `writeNativeFunctionSignature(image, functionId, destination)` writes
-`RETURN(PARAMETER,PARAMETER)` from the image's `FUNCTION_SIGNATURES`, `TYPES` and
-`STRINGS`. A type is written as:
+`RETURN(PARAMETER,PARAMETER)` from the image's `FUNCTION_SIGNATURES`, `TYPES`,
+`FUNCTION_TYPES` and `STRINGS`. A type is written as:
 
 | Type | Text |
 |---|---|
 | Primitive | its name: `b1`, `c_char`, `c_short`, `c_int`, `c_long`, `c_llong`, `uchar`, `ushort`, `uint`, `ulong`, `ullong`, `void`, `f32`, `f64`, `nint`, `nuint` |
 | Data pointer | `*` and the pointee, as in `*c_char` |
-| Code pointer | `^` and the pointee |
+| Code pointer | `^` and its function type: `^RETURN(PARAMETERS)`; a non-default convention precedes the return type, e.g. `^stdcall:c_int(c_int)` |
+| Function type | `RETURN(PARAMETERS)`; `sysv:`, `win64:`, `stdcall:` or `pascal:` precedes it for a non-default convention; a variadic list ends in `...` |
 | Array | the element and `[]` |
 | Struct, union | `struct:NAME` or `union:NAME`, with the name from `STRINGS` |
 | Anything else (a bound-width type, a chain deeper than eight) | `?` |
 
-For example `c_int(c_int,*c_char)` and `void(*struct:Pair)`. A consumer that holds
+Pointers, arrays and function types each count toward the depth-eight limit.
+The default C convention writes no prefix. Callback types nest, for example
+`void(^void(^c_int(c_int)))`.
+
+For example `c_int(c_int,*c_char)`, `void(*struct:Pair)` and
+`c_int(^c_int(c_int))`. A consumer that holds
 its own import record compares the text; `nativeImageHasSignature` tells whether
 some function of an image has a given text.
 

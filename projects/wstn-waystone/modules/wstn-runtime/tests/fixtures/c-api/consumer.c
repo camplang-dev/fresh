@@ -17,6 +17,7 @@ static void release(void *context, void *value) {
     if (value) { p->live--; free(value); }
 }
 static int host_abs(int value) { return value + 30; }
+static int32_t host_callback(int32_t (*callback)(int32_t)) { return callback(7); }
 int main(int argc, char **argv) {
     if (argc != 2) return 9;
     FILE *file = fopen(argv[1], "rb");
@@ -30,11 +31,16 @@ int main(int argc, char **argv) {
     if (wstn_runtime_abi_version() != WSTN_RUNTIME_ABI_VERSION) return 14;
     WstnRuntime *runtime = NULL;
     if (wstn_runtime_open(image, (uintptr_t)length, NULL, &runtime) != WSTN_RUNTIME_IMPORT_NOT_FOUND || runtime) return 15;
-    WstnRuntimeImport entry = { "abs", (void (*)(void))host_abs, "i32()" };
+    WstnRuntimeImport entries[] = {
+        { "abs", (void (*)(void))host_abs, "i32()" },
+        { "use_callback", (void (*)(void))host_callback, "i32(^i32(uint))" }
+    };
     Probe probe = {0};
-    WstnRuntimeOptions options = { allocate, release, &probe, 0, &entry, 1 };
+    WstnRuntimeOptions options = { allocate, release, &probe, 0, entries, 2 };
     if (wstn_runtime_open(image, (uintptr_t)length, &options, &runtime) != WSTN_RUNTIME_SIGNATURE_MISMATCH || probe.live) return 16;
-    entry.signature = "i32(i32)";
+    entries[0].signature = "i32(i32)";
+    if (wstn_runtime_open(image, (uintptr_t)length, &options, &runtime) != WSTN_RUNTIME_SIGNATURE_MISMATCH || runtime || probe.live) return 25;
+    entries[1].signature = "i32(^i32(i32))";
     probe.attempts = 0;
     if (wstn_runtime_open(image, (uintptr_t)length, &options, &runtime) != 0 || !runtime) return 17;
     unsigned allocation_count = probe.attempts;
@@ -44,6 +50,26 @@ int main(int argc, char **argv) {
     if (wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 37) return 19;
     if (wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 37) return 20;
     if (wstn_runtime_last_error(runtime) != 0) return 21;
+    if (wstn_runtime_find_export(runtime, "member:withCallback", &id) != 0) return 26;
+    if (wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 14) return 27;
+    if (wstn_runtime_find_export(runtime, "member:next", &id) != 0) return 28;
+    if (wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 1) return 29;
+    if (wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 2) return 30;
+    Probe second_probe = {0};
+    WstnRuntimeOptions second_options = options;
+    second_options.context = &second_probe;
+    WstnRuntime *second = NULL;
+    if (wstn_runtime_open(image, (uintptr_t)length, &second_options, &second) != 0) return 31;
+    if (wstn_runtime_invoke(second, id, NULL, 0, &result) != 0 || result != 1) return 32;
+    wstn_runtime_close(second);
+    if (second_probe.live) return 33;
+    if (wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 3) return 34;
+    uint32_t divide_id = 0;
+    int64_t zero = 0;
+    if (wstn_runtime_find_export(runtime, "member:divide", &divide_id) != 0) return 35;
+    if (wstn_runtime_invoke(runtime, divide_id, &zero, 1, &result) != WSTN_RUNTIME_DIVIDE_BY_ZERO) return 36;
+    if (wstn_runtime_last_error(runtime) != WSTN_RUNTIME_DIVIDE_BY_ZERO) return 37;
+    if (wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 4 || wstn_runtime_last_error(runtime)) return 38;
     wstn_runtime_close(runtime);
     if (probe.live || allocation_count < 2) return 22;
     for (unsigned position = 1; position <= allocation_count; position++) {
