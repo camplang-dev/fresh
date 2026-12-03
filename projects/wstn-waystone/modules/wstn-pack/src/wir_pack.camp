@@ -7,13 +7,6 @@ public enum WirPackageArtifactKind: byte
 	SHARED_LIBRARY = 2,
 }
 
-public enum WirCallbackTrapPolicy: byte
-{
-	DEFAULT_RETURN = 1,
-	ABORT = 2,
-	STORE_LAST_ERROR = 3,
-}
-
 public struct WirCallbackCatalogOptions
 {
 	byte maxParameterCount;
@@ -28,8 +21,8 @@ public struct WirPackageOptions
 {
 	WirPackageArtifactKind kind;
 	WirCallbackCatalogOptions callbackCatalog;
-	WirCallbackTrapPolicy callbackTrapPolicy;
-	bool includeExactCallbackStubs;
+	/// Module name used for the generated C handle operations and header guard.
+	const char[] moduleName;
 }
 
 public struct WirPackageResult
@@ -49,7 +42,7 @@ public WirCallbackCatalogOptions defaultWirCallbackCatalog()
 
 public WirPackageOptions defaultWirPackageOptions(WirPackageArtifactKind kind)
 {
-	return { kind, defaultWirCallbackCatalog(), STORE_LAST_ERROR, true };
+	return { kind, defaultWirCallbackCatalog(), "wstn_package" };
 }
 
 public WirPackageResult packageWirImage(const byte[] bytes, WirTarget target, WirPackageOptions options, within allocator)
@@ -158,7 +151,7 @@ void validateWirCallbackCatalog(WirImageView image, WirBoundModule* module, WirC
 		WirFunctionId function = (WirFunctionId)readPackU32(bytes, offset + 12);
 		byte parameterCount = packFunctionParameterCount(image, function);
 		WirTypeId returnType = packFunctionReturnType(image, function);
-		if (parameterCount > catalog.maxParameterCount)
+		if (parameterCount > catalog.maxParameterCount || parameterCount > 8)
 			diagnostics.add(wirPackError(UNSUPPORTED_NATIVE_SIGNATURE, function.raw()));
 		if (!packCatalogSupportsReturn(module, returnType, catalog))
 			diagnostics.add(wirPackError(UNSUPPORTED_NATIVE_SIGNATURE, function.raw()));
@@ -205,41 +198,121 @@ bool packCatalogSupportsParameter(WirBoundModule* module, WirTypeId type, WirCal
 	return catalog.supportsAggregate;
 }
 
+// Both package forms link the static runtime; neither embeds a second interpreter.
+void writePackImage(List<char>* source, WirImageView image)
+{
+	writePackText(source, "#include \"wstn-runtime.h\"\n#include <stdio.h>\n#include <string.h>\n\n");
+	writePackText(source, "static const unsigned char wstn_embedded_wir[] = {\n");
+	writePackBytes(source, image.bytes);
+	writePackText(source, "};\n");
+}
+
 void emitInterpretedExecutablePackage(WirImageView image, WirBoundModule* module, WirPackageOptions options, WirPackageResult* result, within allocator)
 {
 	auto manifest = new List<char>() finally delete;
 	auto source = new List<char>() finally delete;
 	writePackCommonManifest(manifest, "interpreted-executable", module, options);
 	writePackText(source, "/* Generated Waystone interpreted executable stub. */\n");
-	writePackText(source, "#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n");
-	writePackText(source, "static const unsigned char wstn_embedded_wir[] = {\n");
-	writePackBytes(source, image.bytes);
-	writePackText(source, "};\n");
-	writePackRuntimeSupport(source);
-	writePackText(source, "\nint main(int argc, char** argv)\n{\n    return WstnWaystoneRunEmbeddedArgs(wstn_embedded_wir, sizeof(wstn_embedded_wir), 0, argc, argv);\n}\n");
+	writePackImage(source, image);
+	writePackText(source, "\nint main(int argc, char** argv)\n{\n    WstnRuntime* runtime = NULL;\n    WstnRuntimeOptions options = {0};\n");
+	writePackPrintfImport(source, image);
+	writePackText(source, "    int status = wstn_runtime_open(wstn_embedded_wir, sizeof(wstn_embedded_wir), &options, &runtime);\n    if (status) { fprintf(stderr, \"waystone package open: %d\\n\", status); return 1; }\n");
+	WirFunctionId entry;
+	packFindNamedFunction(image, "main", out entry);
+	if (packFunctionParameterCount(image, entry) == 2)
+		writePackText(source, "    int64_t args[2] = { (int64_t)argc, (int64_t)(uintptr_t)argv };\n");
+	else
+		writePackText(source, "    (void)argc; (void)argv;\n    const int64_t* args = NULL;\n");
+	writePackText(source, "    int64_t value = 0;\n    status = wstn_runtime_invoke(runtime, ");
+	writePackUInt(source, entry.raw());
+	writePackText(source, ", args, ");
+	writePackUInt(source, packFunctionParameterCount(image, entry));
+	writePackText(source, ", &value);\n    wstn_runtime_close(runtime);\n    if (status) { fprintf(stderr, \"waystone package trap: %d\\n\", status); return 1; }\n    return (int)value;\n}\n");
 	result.manifest = manifest.takeBuffer();
 	result.stubSource = source.takeBuffer();
 	result.headerSource = default;
+}
+
+// The only host function supplied by the executable adapter is printf. All other imports fail open.
+void writePackPrintfImport(List<char>* output, WirImageView image)
+{
+	WirSectionView imports;
+	if (!image.findSection(IMPORTS, out imports))
+		return;
+	const byte[] bytes = imports.payload();
+	for (uint index = 0; index < imports.entryCount(); index++)
+	{
+		nuint offset = index * 32;
+		if ((WirImportSource)bytes[offset + 5] != NATIVE_LIBRARY
+			|| !packStringEquals(image, (WirStringId)readPackU32(bytes, offset + 28), "printf"))
+			continue;
+		fixed char[WIR_NATIVE_SIGNATURE_MAX_LENGTH] signature;
+		nuint length = writeWirNativeFunctionSignature(image.bytes, readPackU32(bytes, offset + 12), signature);
+		writePackText(output, "    const WstnRuntimeImport imports[] = { { \"printf\", (void (*)(void))printf, \"");
+		if (length <= signature.length)
+			writePackText(output, signature[..length]);
+		writePackText(output, "\" } };\n    options.imports = imports; options.importCount = 1;\n");
+		return;
+	}
 }
 
 void emitSharedLibraryPackage(WirImageView image, WirBoundModule* module, WirPackageOptions options, WirPackageResult* result, within allocator)
 {
 	auto manifest = new List<char>() finally delete;
 	auto source = new List<char>() finally delete;
+	auto header = new List<char>() finally delete;
 	writePackCommonManifest(manifest, "shared-library", module, options);
 	writePackText(source, "/* Generated Waystone shared-library export stub. */\n");
-	writePackText(source, "#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n");
-	writePackText(source, "static const unsigned char wstn_embedded_wir[] = {\n");
-	writePackBytes(source, image.bytes);
-	writePackText(source, "};\n");
-	writePackRuntimeSupport(source);
-	auto header = new List<char>() finally delete;
-	writePackText(header, "/* Generated Waystone shared-library header. */\n#ifndef WSTN_GENERATED_PACKAGE_H\n#define WSTN_GENERATED_PACKAGE_H\n#include <stdint.h>\n#include <stddef.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n/* WstnWaystoneLastError() returns 40 if execution reached a LOG\n * instruction: this packaged interpreter does not implement LOG. */\nint WstnWaystoneLastError(void);\n");
-	writeSharedExports(source, header, image, module, options);
+	writePackImage(source, image);
+	writePackText(source, "#if defined(_WIN32)\n#define WSTN_PACKAGE_EXPORT __declspec(dllexport)\n#else\n#define WSTN_PACKAGE_EXPORT __attribute__((visibility(\"default\")))\n#endif\n");
+	writePackText(header, "/* Generated Waystone shared-library header. */\n#ifndef WSTN_PACKAGE_");
+	writePackIdentifier(header, options.moduleName);
+	writePackText(header, "_H\n#define WSTN_PACKAGE_");
+	writePackIdentifier(header, options.moduleName);
+	writePackText(header, "_H\n#include \"wstn-runtime.h\"\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n/* One thread at a time per handle. Globals persist across calls; handles are independent.\n * Call these package operations, never wstn_runtime_* on a package handle.\n * Callbacks are synchronous during invoke; a callback trap fails invoke and sets this handle's last error.\n * Results are written only on success. */\n");
+	writePackHandleDeclaration(header, options.moduleName, "open", "const WstnRuntimeOptions* options, WstnRuntime** runtime");
+	writePackHandleDeclaration(header, options.moduleName, "close", "WstnRuntime* runtime");
+	writePackHandleDeclaration(header, options.moduleName, "last_error", "WstnRuntime* runtime");
+	writePackText(source, "\nWSTN_PACKAGE_EXPORT int ");
+	writePackIdentifier(source, options.moduleName);
+	writePackText(source, "_open(const WstnRuntimeOptions* options, WstnRuntime** runtime)\n{\n    return wstn_runtime_open(wstn_embedded_wir, sizeof(wstn_embedded_wir), options, runtime);\n}\nWSTN_PACKAGE_EXPORT void ");
+	writePackIdentifier(source, options.moduleName);
+	writePackText(source, "_close(WstnRuntime* runtime) { wstn_runtime_close(runtime); }\nWSTN_PACKAGE_EXPORT int ");
+	writePackIdentifier(source, options.moduleName);
+	writePackText(source, "_last_error(WstnRuntime* runtime) { return wstn_runtime_last_error(runtime); }\n");
+	writeSharedExports(source, header, image, module);
 	writePackText(header, "#ifdef __cplusplus\n}\n#endif\n#endif\n");
 	result.manifest = manifest.takeBuffer();
 	result.stubSource = source.takeBuffer();
 	result.headerSource = header.takeBuffer();
+}
+
+void writePackHandleDeclaration(List<char>* output, const char[] name, const char[] operation, const char[] parameters)
+{
+	writePackText(output, operation.compareTo("close") == 0 ? "void " : "int ");
+	writePackIdentifier(output, name);
+	writePackText(output, "_");
+	writePackText(output, operation);
+	writePackText(output, "(");
+	writePackText(output, parameters);
+	writePackText(output, ");\n");
+}
+
+void writePackIdentifier(List<char>* output, const char[] name)
+{
+	if (name.length == 0)
+	{
+		writePackText(output, "wstn_package");
+		return;
+	}
+	if (name[0] >= '0' && name[0] <= '9')
+		writePackText(output, "p_");
+	for (nuint index = 0; index < name.length; index++)
+	{
+		char ch = name[index];
+		bool valid = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+		output.add(valid ? ch : '_');
+	}
 }
 
 void writePackCommonManifest(List<char>* output, const char[] kind, WirBoundModule* module, WirPackageOptions options)
@@ -258,22 +331,15 @@ void writePackCommonManifest(List<char>* output, const char[] kind, WirBoundModu
 	writePackText(output, options.callbackCatalog.supportsFloat ? "true" : "false");
 	writePackText(output, "\ncallback.aggregate: ");
 	writePackText(output, options.callbackCatalog.supportsAggregate ? "true" : "false");
-	writePackText(output, "\ncallback.trap_policy: ");
-	if (options.callbackTrapPolicy == DEFAULT_RETURN)
-		writePackText(output, "default-return");
-	else if (options.callbackTrapPolicy == ABORT)
-		writePackText(output, "abort");
-	else
-		writePackText(output, "store-last-error");
 	writePackText(output, "\npointer_size: ");
 	writePackUInt(output, module.pointerSize);
-	writePackText(output, "\nruntime: embedded-interpreter-c");
+	writePackText(output, "\nruntime: static-handle-api-v1");
 	writePackText(output, "\npaths: none");
-	writePackText(output, "\nlog: unsupported (WstnWaystoneLastError() == 40 if a LOG instruction executes)");
+	writePackText(output, "\ncallbacks: synchronous-during-invoke");
 	writePackText(output, "\n");
 }
 
-void writeSharedExports(List<char>* output, List<char>* header, WirImageView image, WirBoundModule* module, WirPackageOptions options)
+void writeSharedExports(List<char>* output, List<char>* header, WirImageView image, WirBoundModule* module)
 {
 	WirSectionView exports;
 	if (!image.findSection(EXPORTS, out exports))
@@ -286,55 +352,54 @@ void writeSharedExports(List<char>* output, List<char>* header, WirImageView ima
 			continue;
 		WirFunctionId function = (WirFunctionId)readPackU32(bytes, offset + 12);
 		WirStringId name = (WirStringId)readPackU32(bytes, offset + 20);
-		writePackText(output, "\n");
-		writePackCType(output, module, packFunctionReturnType(image, function));
-		writePackText(output, " ");
-		writePackSanitizedString(output, image, name);
-		writePackText(output, "(");
-		writePackExportParameters(output, image, module, function);
-		writePackText(output, ")\n{\n    int64_t args[8];\n");
+		writePackText(output, "\nWSTN_PACKAGE_EXPORT ");
+		writePackExportDeclaration(output, image, module, function, name);
+		writePackText(output, "\n{\n    int64_t args[8] = {0};\n    int64_t value = 0;\n");
+		if (packHasResult(image, module, function))
+		{
+			writePackText(output, "    if (result == NULL) return wstn_runtime_invoke(runtime, ");
+			writePackUInt(output, function.raw());
+			writePackText(output, ", NULL, 0, NULL);\n");
+		}
 		writePackExportArgumentPacking(output, image, module, function);
-		writePackText(output, "    int64_t result = WstnWaystoneInvokeEmbedded(");
+		writePackText(output, "    int status = wstn_runtime_invoke(runtime, ");
 		writePackUInt(output, function.raw());
 		writePackText(output, ", args, ");
-		writePackUInt(output, (uint)packFunctionParameterCount(image, function));
-		writePackText(output, ");\n");
-		writePackExportTrapPolicy(output, options);
+		writePackUInt(output, packFunctionParameterCount(image, function));
+		writePackText(output, ", &value);\n    if (status) return status;\n");
 		writePackExportReturn(output, module, packFunctionReturnType(image, function));
-		writePackText(output, "}\n");
-		writePackCType(header, module, packFunctionReturnType(image, function));
-		writePackText(header, " ");
-		writePackSanitizedString(header, image, name);
-		writePackText(header, "(");
-		writePackExportParameters(header, image, module, function);
-		writePackText(header, ");\n");
+		writePackText(output, "    return 0;\n}\n");
+		writePackExportDeclaration(header, image, module, function, name);
+		writePackText(header, ";\n");
 	}
 }
 
-void writePackExportTrapPolicy(List<char>* output, WirPackageOptions options)
+bool packHasResult(WirImageView image, WirBoundModule* module, WirFunctionId function)
 {
-	if (options.callbackTrapPolicy == ABORT)
-		writePackText(output, "    if (WstnWaystoneLastError()) abort();\n");
-	else
-		writePackText(output, "    if (WstnWaystoneLastError()) { }\n");
+	WirBoundType bound;
+	return findBoundTypeRef(module, packFunctionReturnType(image, function), out bound) && bound.executionClass != VOID;
 }
 
-void writePackExportParameters(List<char>* output, WirImageView image, WirBoundModule* module, WirFunctionId function)
+void writePackExportDeclaration(List<char>* output, WirImageView image, WirBoundModule* module, WirFunctionId function, WirStringId name)
 {
+	writePackText(output, "int ");
+	writePackSanitizedString(output, image, name);
+	writePackText(output, "(WstnRuntime* runtime");
 	byte parameterCount = packFunctionParameterCount(image, function);
-	if (parameterCount == 0)
-	{
-		writePackText(output, "void");
-		return;
-	}
 	for (byte parameter = 0; parameter < parameterCount; parameter++)
 	{
-		if (parameter != 0)
-			writePackText(output, ", ");
+		writePackText(output, ", ");
 		writePackCType(output, module, packFunctionParameterType(image, function, parameter));
 		writePackText(output, " a");
-		writePackUInt(output, (uint)parameter);
+		writePackUInt(output, parameter);
 	}
+	if (packHasResult(image, module, function))
+	{
+		writePackText(output, ", ");
+		writePackCType(output, module, packFunctionReturnType(image, function));
+		writePackText(output, "* result");
+	}
+	writePackText(output, ")");
 }
 
 void writePackExportArgumentPacking(List<char>* output, WirImageView image, WirBoundModule* module, WirFunctionId function)
@@ -344,26 +409,23 @@ void writePackExportArgumentPacking(List<char>* output, WirImageView image, WirB
 	{
 		WirBoundType bound;
 		WirTypeId type = packFunctionParameterType(image, function, parameter);
-		if (findBoundTypeRef(module, type, out bound) && (bound.executionClass == FP32 || bound.executionClass == FP64))
+		findBoundTypeRef(module, type, out bound);
+		if (bound.executionClass == FP32 || bound.executionClass == FP64)
 		{
-			writePackText(output, "    union { double f; int64_t i; } u");
-			writePackUInt(output, (uint)parameter);
-			writePackText(output, "; u");
-			writePackUInt(output, (uint)parameter);
-			writePackText(output, ".f = (double)a");
-			writePackUInt(output, (uint)parameter);
-			writePackText(output, "; args[");
-			writePackUInt(output, (uint)parameter);
-			writePackText(output, "] = u");
-			writePackUInt(output, (uint)parameter);
-			writePackText(output, ".i;\n");
+			writePackText(output, "    memcpy(&args[");
+			writePackUInt(output, parameter);
+			writePackText(output, "], &a");
+			writePackUInt(output, parameter);
+			writePackText(output, ", sizeof(a");
+			writePackUInt(output, parameter);
+			writePackText(output, "));\n");
 		}
 		else
 		{
 			writePackText(output, "    args[");
-			writePackUInt(output, (uint)parameter);
-			writePackText(output, "] = (int64_t)(intptr_t)a");
-			writePackUInt(output, (uint)parameter);
+			writePackUInt(output, parameter);
+			writePackText(output, bound.executionClass == PTR ? "] = (int64_t)(uintptr_t)a" : "] = (int64_t)a");
+			writePackUInt(output, parameter);
 			writePackText(output, ";\n");
 		}
 	}
@@ -373,20 +435,15 @@ void writePackExportReturn(List<char>* output, WirBoundModule* module, WirTypeId
 {
 	WirBoundType bound;
 	if (!findBoundTypeRef(module, type, out bound) || bound.executionClass == VOID)
-	{
-		writePackText(output, "    (void)result;\n    return;\n");
 		return;
-	}
 	if (bound.executionClass == FP32 || bound.executionClass == FP64)
 	{
-		writePackText(output, "    union { double f; int64_t i; } u; u.i = result; return (");
-		writePackCType(output, module, type);
-		writePackText(output, ")u.f;\n");
+		writePackText(output, "    memcpy(result, &value, sizeof(*result));\n");
 		return;
 	}
-	writePackText(output, "    return (");
+	writePackText(output, "    *result = (");
 	writePackCType(output, module, type);
-	writePackText(output, ")(intptr_t)result;\n");
+	writePackText(output, bound.executionClass == PTR ? ")(uintptr_t)value;\n" : ")value;\n");
 }
 
 void writePackCType(List<char>* output, WirBoundModule* module, WirTypeId type)
@@ -401,63 +458,8 @@ void writePackCType(List<char>* output, WirBoundModule* module, WirTypeId type)
 		writePackText(output, "void");
 	else if (bound.executionClass == PTR)
 		writePackText(output, "void*");
-	else if (bound.executionClass == FP32)
-		writePackText(output, "float");
-	else if (bound.executionClass == FP64)
-		writePackText(output, "double");
-	else if (bound.byteSize <= 4)
-		writePackText(output, "int32_t");
 	else
-		writePackText(output, "int64_t");
-}
-
-/// Emits the generated embedded interpreter shared by both package kinds.
-/// @remarks `LOG` (opcode `0xa3`) is deliberately unimplemented here: this
-/// interpreter's registers carry no width/signedness metadata at runtime
-/// (see the generated `WstnVm` struct), so it cannot reproduce the exact-width, exact-byte
-/// rendering the WIR specification requires. Encountering `LOG` sets
-/// `wstn_last_error_code` to 40 -- a code distinct from every other trap
-/// this interpreter reports -- rather than falling through to the generic
-/// unknown-opcode code 23, so a packaged program's failure is
-/// unambiguously attributable to `LOG` rather than to a malformed image.
-/// This is a deliberately unreleased boundary, not a silent no-op; see the
-/// WIR specification section 31.3 and proposal section 6.
-void writePackRuntimeSupport(List<char>* output)
-{
-	writePackText(output, "\nstatic int wstn_last_error_code;\n");
-	writePackText(output, "typedef struct { const unsigned char* p; uint32_t count; uint32_t size; } WstnSec;\n");
-	writePackText(output, "typedef struct { const unsigned char* image; size_t size; WstnSec strings; WstnSec literals; WstnSec consts; WstnSec funcs; WstnSec code; WstnSec imports; WstnSec exports; WstnSec calls; WstnSec rodata; WstnSec globals; WstnSec locals; } WstnImg;\n");
-	writePackText(output, "typedef struct { unsigned char mem[65536]; uint32_t off[256]; uint32_t size[256]; uint32_t count; int64_t globals[256]; int64_t rodata; } WstnVm;\n");
-	writePackText(output, "static uint16_t wstn_u16(const unsigned char* p){ return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }\n");
-	writePackText(output, "static uint32_t wstn_u32(const unsigned char* p){ return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }\n");
-	writePackText(output, "static uint64_t wstn_u64(const unsigned char* p){ return (uint64_t)wstn_u32(p) | ((uint64_t)wstn_u32(p + 4) << 32); }\n");
-	writePackText(output, "static int16_t wstn_s16(uint32_t x){ return (int16_t)((x >> 16) & 65535u); }\n");
-	writePackText(output, "static int32_t wstn_s24(uint32_t x){ uint32_t v = x >> 8; return (v & 0x800000u) ? (int32_t)(v | 0xff000000u) : (int32_t)v; }\n");
-	writePackText(output, "static uint8_t wstn_a(uint32_t x){ return (uint8_t)(x >> 8); }\n");
-	writePackText(output, "static uint8_t wstn_b(uint32_t x){ return (uint8_t)(x >> 16); }\n");
-	writePackText(output, "static uint8_t wstn_c(uint32_t x){ return (uint8_t)(x >> 24); }\n");
-	writePackText(output, "static uint16_t wstn_bx(uint32_t x){ return (uint16_t)(x >> 16); }\n");
-	writePackText(output, "static const unsigned char* wstn_section(const WstnImg* img, uint32_t kind, uint32_t* count, uint32_t* size){ uint64_t dir = wstn_u64(img->image + 28); uint32_t n = wstn_u32(img->image + 36); for(uint32_t i=0;i<n;i++){ const unsigned char* e = img->image + dir + i*40; if(wstn_u32(e)==kind){ if(count)*count=wstn_u32(e+24); if(size)*size=(uint32_t)wstn_u64(e+16); return img->image + wstn_u64(e+8); }} if(count)*count=0; if(size)*size=0; return 0; }\n");
-	writePackText(output, "static void wstn_open(WstnImg* img, const unsigned char* bytes, size_t size){ memset(img,0,sizeof(*img)); img->image=bytes; img->size=size; img->strings.p=wstn_section(img,1,&img->strings.count,&img->strings.size); img->literals.p=wstn_section(img,7,&img->literals.count,&img->literals.size); img->consts.p=wstn_section(img,8,&img->consts.count,&img->consts.size); img->rodata.p=wstn_section(img,10,&img->rodata.count,&img->rodata.size); img->globals.p=wstn_section(img,11,&img->globals.count,&img->globals.size); img->funcs.p=wstn_section(img,13,&img->funcs.count,&img->funcs.size); img->locals.p=wstn_section(img,15,&img->locals.count,&img->locals.size); img->calls.p=wstn_section(img,17,&img->calls.count,&img->calls.size); img->code.p=wstn_section(img,19,&img->code.count,&img->code.size); img->imports.p=wstn_section(img,20,&img->imports.count,&img->imports.size); img->exports.p=wstn_section(img,21,&img->exports.count,&img->exports.size); }\n");
-	writePackText(output, "static const char* wstn_string(const WstnImg* img, uint32_t id, uint32_t* len){ const unsigned char* p=img->strings.p; if(!p || id==0){ if(len)*len=0; return \"\"; } for(uint32_t i=1;i<=img->strings.count;i++){ uint32_t n=wstn_u32(p); p+=4; if(i==id){ if(len)*len=n; return (const char*)p; } p+=n; } if(len)*len=0; return \"\"; }\n");
-	writePackText(output, "static size_t wstn_cstrlen(const char* text){ size_t n=0; while(text[n]) n++; return n; }\n");
-	writePackText(output, "static int wstn_streq(const WstnImg* img, uint32_t id, const char* text){ uint32_t n=0; const char* s=wstn_string(img,id,&n); return wstn_cstrlen(text)==n && memcmp(s,text,n)==0; }\n");
-	writePackText(output, "static uint32_t wstn_find_main(const WstnImg* img){ if(!img->funcs.p) return 1; for(uint32_t i=0;i<img->funcs.count;i++){ const unsigned char* f=img->funcs.p+i*60; if(wstn_streq(img,wstn_u32(f+4),\"main\")) return wstn_u32(f); } return 1; }\n");
-	writePackText(output, "static const unsigned char* wstn_find_func(const WstnImg* img, uint32_t id){ if(!img->funcs.p) return 0; for(uint32_t i=0;i<img->funcs.count;i++){ const unsigned char* f=img->funcs.p+i*60; if(wstn_u32(f)==id) return f; } return 0; }\n");
-	writePackText(output, "static const unsigned char* wstn_find_import(const WstnImg* img, uint32_t function){ if(!img->imports.p) return 0; for(uint32_t i=0;i<img->imports.count;i++){ const unsigned char* r=img->imports.p+i*32; if(wstn_u32(r+12)==function) return r; } return 0; }\n");
-	writePackText(output, "static int wstn_callsite(const WstnImg* img, uint32_t id, uint8_t* first, uint8_t* count){ if(!img->calls.p || id==0){ *first=0; *count=0; return id==0; } for(uint32_t i=0;i<img->calls.count;i++){ const unsigned char* c=img->calls.p+i*16; if(wstn_u32(c)==id){ *first=c[8]; *count=c[9]; return 1; }} return 0; }\n");
-	writePackText(output, "static int64_t wstn_const(const WstnImg* img, uint32_t id){ if(!img->consts.p || id==0 || id>img->consts.count){ wstn_last_error_code=23; return 0; } const unsigned char* e=img->consts.p+(id-1)*24; uint8_t kind=e[4]; uint32_t payload=wstn_u32(e+12); if(kind==1){ if(!img->literals.p || payload==0 || payload>img->literals.count){ wstn_last_error_code=23; return 0; } return (int64_t)wstn_u64(img->literals.p+(payload-1)*16+8); } if(kind==5 || kind==6 || kind==7){ int64_t l=wstn_const(img,wstn_u32(e+16)); int64_t r=wstn_const(img,wstn_u32(e+20)); if(wstn_last_error_code) return 0; if(kind==5) return l+r; if(kind==6) return l-r; return l*r; } wstn_last_error_code=23; return 0; }\n");
-	writePackText(output, "static int64_t wstn_alloc(WstnVm* vm, uint32_t size){ if(size==0) size=1; if(vm->count>=255) return 0; uint32_t top=0; for(uint32_t i=1;i<=vm->count;i++) if(vm->off[i]+vm->size[i]>top) top=vm->off[i]+vm->size[i]; if(top+size>sizeof(vm->mem)) return 0; vm->count++; vm->off[vm->count]=top; vm->size[vm->count]=size; memset(vm->mem+top,0,size); return (int64_t)((uint64_t)vm->count<<32); }\n");
-	writePackText(output, "static unsigned char* wstn_ptr(WstnVm* vm, int64_t addr, uint32_t size){ uint64_t u=(uint64_t)addr; uint32_t obj=(uint32_t)(u>>32); uint32_t off=(uint32_t)u; if(obj==0 || obj>vm->count) return (unsigned char*)(uintptr_t)addr; if(off+size>vm->size[obj]){ wstn_last_error_code=23; return 0; } return vm->mem+vm->off[obj]+off; }\n");
-	writePackText(output, "static int64_t wstn_load(WstnVm* vm, int64_t addr, uint32_t size){ unsigned char* p=wstn_ptr(vm,addr,size); int64_t v=0; if(!p) return 0; memcpy(&v,p,size>8?8:size); return v; }\n");
-	writePackText(output, "static void wstn_store(WstnVm* vm, int64_t addr, int64_t value, uint32_t size){ unsigned char* p=wstn_ptr(vm,addr,size); if(p) memcpy(p,&value,size>8?8:size); }\n");
-	writePackText(output, "static const char* wstn_cstr(WstnVm* vm, int64_t addr){ unsigned char* p=wstn_ptr(vm,addr,1); return p?(const char*)p:\"\"; }\n");
-	writePackText(output, "static void wstn_init_vm(WstnVm* vm, const WstnImg* img){ memset(vm,0,sizeof(*vm)); if(img->rodata.p && img->rodata.size){ vm->rodata=wstn_alloc(vm,img->rodata.size); memcpy(wstn_ptr(vm,vm->rodata,img->rodata.size),img->rodata.p,img->rodata.size); } if(img->globals.p){ for(uint32_t i=0;i<img->globals.count && i<255;i++){ uint32_t id=wstn_u32(img->globals.p+i*16); vm->globals[id]=wstn_alloc(vm,64); } } }\n");
-	writePackText(output, "static int64_t WstnWaystoneExec(const WstnImg* img, WstnVm* vm, uint32_t function, const int64_t* args, uint8_t argc){ const unsigned char* f=wstn_find_func(img,function); if(!f){ wstn_last_error_code=23; return 0; } int64_t r[256]; double fr[256]; int init[256]; int64_t locals[256]; memset(r,0,sizeof(r)); memset(fr,0,sizeof(fr)); memset(init,0,sizeof(init)); memset(locals,0,sizeof(locals)); for(uint8_t i=0;i<argc;i++){ r[i]=args[i]; memcpy(&fr[i],&args[i],8); init[i]=1; } if(img->locals.p){ for(uint32_t i=0;i<img->locals.count;i++){ const unsigned char* l=img->locals.p+i*16; if(wstn_u32(l+4)==function) locals[wstn_u32(l)]=wstn_alloc(vm,512); }} uint32_t first=wstn_u32(f+12), count=wstn_u32(f+16), pc=0; while(pc<count && !wstn_last_error_code){ uint32_t ins=wstn_u32(img->code.p+(first+pc)*4); uint8_t op=(uint8_t)ins,a=wstn_a(ins),b=wstn_b(ins),c=wstn_c(ins); switch(op){ case 0x00: pc++; break; case 0x01: r[a]=r[b]; fr[a]=fr[b]; init[a]=1; pc++; break; case 0x02: r[a]=0; fr[a]=0; init[a]=1; pc++; break; case 0x04: r[a]=wstn_s16(ins); init[a]=1; pc++; break; case 0x06: r[a]=wstn_const(img,wstn_bx(ins)); init[a]=1; pc++; break; case 0x07: r[a]=locals[wstn_bx(ins)]; init[a]=1; pc++; break; case 0x08: r[a]=vm->globals[wstn_bx(ins)]; init[a]=1; pc++; break; case 0x09: r[a]=wstn_bx(ins)?vm->rodata:0; init[a]=1; pc++; break; case 0x10: r[a]=wstn_load(vm,r[b],4); init[a]=1; pc++; break; case 0x11: wstn_store(vm,r[a],r[b],4); pc++; break; case 0x12: r[a]=wstn_load(vm,r[b],c); if(c==8) memcpy(&fr[a],&r[a],8); init[a]=1; pc++; break; case 0x13: wstn_store(vm,r[a],r[b],c); pc++; break; case 0x1b: r[a]=wstn_load(vm,vm->globals[wstn_bx(ins)],4); init[a]=1; pc++; break; case 0x1c: wstn_store(vm,vm->globals[wstn_bx(ins)],r[a],4); pc++; break; case 0x30: case 0x31: r[a]=r[b]+r[c]; init[a]=1; pc++; break; case 0x32: case 0x33: r[a]=r[b]-r[c]; init[a]=1; pc++; break; case 0x34: case 0x35: r[a]=r[b]*r[c]; init[a]=1; pc++; break; case 0x36: r[a]=r[b]/r[c]; init[a]=1; pc++; break; case 0x37: r[a]=(int64_t)((uint64_t)r[b]/(uint64_t)r[c]); init[a]=1; pc++; break; case 0x38: r[a]=r[b]%r[c]; init[a]=1; pc++; break; case 0x39: r[a]=(int64_t)((uint64_t)r[b]%(uint64_t)r[c]); init[a]=1; pc++; break; case 0x3a: case 0x3b: r[a]=-r[b]; init[a]=1; pc++; break; case 0x3c: r[a]=r[b]&r[c]; init[a]=1; pc++; break; case 0x3d: r[a]=r[b]|r[c]; init[a]=1; pc++; break; case 0x3e: r[a]=r[b]^r[c]; init[a]=1; pc++; break; case 0x3f: r[a]=~r[b]; init[a]=1; pc++; break; case 0x40: case 0x41: r[a]=r[b]<<(int)r[c]; init[a]=1; pc++; break; case 0x42: r[a]=r[b]>>(int)r[c]; init[a]=1; pc++; break; case 0x43: r[a]=(int64_t)((uint64_t)r[b]>>(int)r[c]); init[a]=1; pc++; break; case 0x44: case 0x45: r[a]=r[b]+c; init[a]=1; pc++; break; case 0x46: r[a]=r[b]&c; init[a]=1; pc++; break; case 0x47: r[a]=r[b]|c; init[a]=1; pc++; break; case 0x48: r[a]=r[b]^c; init[a]=1; pc++; break; case 0x49: case 0x4a: r[a]=r[b]<<(int)c; init[a]=1; pc++; break; case 0x4b: r[a]=r[b]>>(int)c; init[a]=1; pc++; break; case 0x4c: r[a]=(int64_t)((uint64_t)r[b]>>(int)c); init[a]=1; pc++; break; case 0x4d: r[a]=r[b]==r[c]; init[a]=1; pc++; break; case 0x4e: r[a]=r[b]!=r[c]; init[a]=1; pc++; break; case 0x4f: r[a]=r[b]<r[c]; init[a]=1; pc++; break; case 0x50: r[a]=r[b]<=r[c]; init[a]=1; pc++; break; case 0x51: r[a]=(uint64_t)r[b]<(uint64_t)r[c]; init[a]=1; pc++; break; case 0x52: r[a]=(uint64_t)r[b]<=(uint64_t)r[c]; init[a]=1; pc++; break; case 0x53: r[a]=r[b]!=0; init[a]=1; pc++; break; case 0x58: fr[a]=fr[b]+fr[c]; memcpy(&r[a],&fr[a],8); init[a]=1; pc++; break; case 0x6b: fr[a]=(double)r[b]; memcpy(&r[a],&fr[a],8); init[a]=1; pc++; break; case 0x6d: r[a]=(int64_t)fr[b]; init[a]=1; pc++; break; case 0x78: r[a]=r[b]+r[c]; init[a]=1; pc++; break; case 0x79: r[a]=r[b]+(int8_t)c; init[a]=1; pc++; break; case 0x80: pc=(uint32_t)((int32_t)pc+1+wstn_s24(ins)); break; case 0x81: pc=r[a]==0?(uint32_t)((int32_t)pc+1+wstn_s16(ins)):pc+1; break; case 0x82: pc=r[a]!=0?(uint32_t)((int32_t)pc+1+wstn_s16(ins)):pc+1; break; case 0x90:{ uint8_t fa=0,ac=0; int64_t ca[8]; const unsigned char* imp=wstn_find_import(img,b); if(!wstn_callsite(img,c,&fa,&ac)){ wstn_last_error_code=23; return 0; } for(uint8_t i=0;i<ac;i++) ca[i]=r[fa+i]; if(imp){ uint32_t en=wstn_u32(imp+28); if(wstn_streq(img,en,\"printf\")){ r[a]=printf(\"%s\",wstn_cstr(vm,ca[0])); } else { wstn_last_error_code=18; }} else r[a]=WstnWaystoneExec(img,vm,b,ca,ac); init[a]=1; pc++; break;} case 0x95: return r[a]; case 0x96: return 0; case 0x97: return r[a]; case 0xa3: wstn_last_error_code=40; return 0; default: wstn_last_error_code=23; return 0; }} return 0; }\n");
-	writePackText(output, "int WstnWaystoneLastError(void){ return wstn_last_error_code; }\n");
-	writePackText(output, "int WstnWaystoneRunEmbeddedArgs(const unsigned char* image, size_t image_size, uint32_t entry_function, int argc, char** argv){ WstnImg img; WstnVm vm; int64_t args[2]; uint8_t arg_count=0; wstn_last_error_code=0; wstn_open(&img,image,image_size); wstn_init_vm(&vm,&img); uint32_t entry=entry_function?entry_function:wstn_find_main(&img); const unsigned char* f=wstn_find_func(&img,entry); if(!f){ wstn_last_error_code=23; } else { uint8_t params=f[21]; if(params==2){ args[0]=argc; args[1]=(int64_t)(intptr_t)argv; arg_count=2; } else if(params!=0){ wstn_last_error_code=31; }} int64_t result=0; if(!wstn_last_error_code) result=WstnWaystoneExec(&img,&vm,entry,args,arg_count); if(wstn_last_error_code){ fprintf(stderr,\"waystone package trap: %d\\n\",wstn_last_error_code); return 1; } return (int)result; }\n");
-	writePackText(output, "int WstnWaystoneRunEmbedded(const unsigned char* image, size_t image_size, uint32_t entry_function){ return WstnWaystoneRunEmbeddedArgs(image,image_size,entry_function,0,0); }\n");
-	writePackText(output, "int64_t WstnWaystoneInvokeEmbedded(uint32_t function_id, const int64_t* args, uint8_t arg_count){ WstnImg img; WstnVm vm; wstn_last_error_code=0; wstn_open(&img,wstn_embedded_wir,sizeof(wstn_embedded_wir)); wstn_init_vm(&vm,&img); return WstnWaystoneExec(&img,&vm,function_id,args,arg_count); }\n");
+		writePackText(output, wirAotPrimitiveCType(bound.primitive));
 }
 
 bool packFindNamedFunction(WirImageView image, const char[] name, out WirFunctionId function)

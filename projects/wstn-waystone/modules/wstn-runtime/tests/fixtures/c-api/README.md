@@ -15,3 +15,22 @@ It also checks missing and mismatched imports, repeated calls returning 37,
 persistent globals, independent handles, a division trap and last-error recovery,
 the version, cleanup, a one-byte limit, and failure of each allocation made by open.
 Its allocator fills successful allocations with nonzero bytes.
+
+`package-consumer.c` crosses the generated shared-library ABI, which a Camp
+`@test` cannot exercise as a C caller. For B10N.10 qualification, copy the image
+and compile it as above. Run `waystone package-lib -o package.c image.wir`, then
+copy that WIR as `peer.wir` and generate `peer.c`. Build both shared libraries
+with the matching static runtime and keep its symbols private (see the
+[package command contract](../../../../../docs/commands/cli.md)). Compile the
+consumer against both import libraries and generated headers, then run it with
+both shared libraries on the loader path. The two headers must coexist; the
+consumer uses each package's own handle operations. It checks imports, repeated
+calls, globals, independent handles, synchronous callbacks and callback traps,
+unchanged results on failure, last error and recovery. The runtime maintainer
+owns this external test; revisit it when the host-scenario runner can compile
+and invoke an external C consumer.
+
+Assemble `package-main.wirs` with `waystone assemble`, package it with
+`waystone package-exe`, and compile its generated C against the same runtime.
+Running it with one extra argument prints `packaged` followed by a newline and
+exits 2, exercising the adapter's `printf` import and `argc`/`argv` entry shape.

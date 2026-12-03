@@ -43,6 +43,11 @@ interpreter's WIR calling representation. A successful call writes its result
 and resets the handle's last error. `wstn_runtime_last_error(runtime)` returns the
 last call's error; `wstn_runtime_close(runtime)` releases the handle and image.
 
+Callbacks are synchronous during `wstn_runtime_invoke`; retaining one beyond
+that invoke is outside the v1 contract. A callback trap fails the enclosing
+invoke and sets the same handle's last error. There is no separate callback
+trap policy.
+
 The functions return zero on success. Negative `WstnRuntimeError` values identify
 API, loading and binding failures. Positive values are Waystone diagnostic codes
 for runtime traps, including the named values in the generated header. An open

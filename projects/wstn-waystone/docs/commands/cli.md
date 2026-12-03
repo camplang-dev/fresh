@@ -48,6 +48,31 @@ waystone materialize [--extension FILE] --target TARGET
                      -o FILE INPUT.wir
 ```
 
+Both package commands generate C adapters that link the matching static Waystone
+runtime and include its generated `wstn-runtime.h`; they do not embed another
+interpreter. `package-exe` opens the embedded image with the host `printf` import
+when needed, invokes `main` with zero arguments or `argc`/`argv`, closes the
+handle, and returns the program result. Open failures and traps print their
+status to stderr and exit with status 1.
+
+For `package-lib`, the input file stem supplies the module name `P`, sanitized
+to a C identifier (punctuation becomes `_`, leading digits gain `p_`). The
+library declares `P_open(options, &runtime)`, `P_close(runtime)` and
+`P_last_error(runtime)`. Every generated export returns an integer status, takes
+the package handle first, and takes a result pointer last when it returns a
+value. A result is written only on success. The host supplies imports and
+allocator options at open, uses only the package operations on that handle,
+and uses one thread at a time per handle. Globals persist between calls;
+several handles have independent state. Callbacks are synchronous during an
+invoke; a callback trap fails that invoke and becomes the handle's last error.
+
+Only package entry points may be exported from the shared library. On Windows
+the generated adapter marks those functions with `dllexport`; do not export all
+archive symbols. On ELF, hide archive symbols when linking, for example with
+`-Wl,--exclude-libs,ALL`; on macOS use an exported-symbol list containing the
+package operations and generated exports. This keeps the linked static runtime
+private to each packaged library.
+
 Set, table, and entity IDs are unsigned 32-bit values. Lossless disassembly is
 the CLI default so metadata-only images, unknown producer schemas, explicit IDs,
 references, indexes, and extension bytes survive reassembly. JSON is compact by
