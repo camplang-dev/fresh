@@ -55,7 +55,7 @@ before any C is written.
 - `discoverToolchainTools` finds the compiler, linker, archiver and SDK for a
   profile from a `ToolchainSearch` (`readToolchainHostSearch` fills one from
   `PATH`, `SDKROOT` and `WASI_SDK_PATH`). Clang and GCC drive both compiling and
-  linking; macOS archives with `libtool`; WASI uses the SDK's own `clang`,
+  linking; macOS archives with `libtool -static -D` and the others with `ar rcsD`, so an archive of the same objects is the same file whenever it is built; WASI uses the SDK's own `clang`,
   `wasm-ld` and `llvm-ar`, never a `wasm-ld` found on the path; the macOS SDK is
   a named root, then `xcrun`, then the developer-tools directory.
 - `executeToolchainPlan` writes a plan's generated files, runs its commands in
