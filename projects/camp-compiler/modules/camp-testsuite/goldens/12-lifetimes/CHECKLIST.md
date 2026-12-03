@@ -10,7 +10,7 @@ Sources: [S05] in full; [S03] — lifetime erasure; [S06] — Generic Boundaries
 - [x] **12-1-04-unknownNotEscaped** (E, PASSING) — An unproven pointer-bearing result cannot satisfy escaped storage.
 - [x] **12-1-05-parameterLifetimeDefault** (E, PASSING) — Unannotated pointer-bearing parameters retain their scoped input relationship.
 - [x] **12-1-06-receiverReturnLifetime** (E, PASSING) — An ordinary pointer-bearing method result remains tied to its receiver.
-- [x] **12-1-07-lifetimeAnchorSubstitution** (O, PASSING) — A result explicitly tied to an argument remains usable for that argument's valid lifetime.
+- [x] **12-1-07-lifetimeAnchorSubstitution** (O, PASSING) — A result explicitly tied to an argument remains usable for that argument's valid lifetime. A scalar field passed to a call does not add its receiver to the returned pointer's lifetime.
 - [x] **12-1-08-invalidLifetimeAnchor** (E, PASSING) — Missing/circular/ineligible within or thrown anchors fail at the annotation.
 - [x] **12-1-09-fieldLifetimeAnnotations** (E, PASSING) — Reject non-escaped field lifetime annotations and invalid annotations on non-pointer-bearing fields. Each error is at the annotated type, after the lifetime keyword, as in the bootstrap; a lifetime written on a global variable is rejected the same way (ticket 000f). An alias is its target: `escaped` on an alias of a string type, plain or optional, is accepted, and on an alias of `int` it is still rejected (ticket 6867; a target-selected alias is `targets-02-01`).
 - [x] **12-1-10-escapedClassFieldRetention** (E, PASSING) — Escaped-class fields cannot retain scoped data even without explicit escaped on each field.
