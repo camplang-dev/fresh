@@ -173,5 +173,14 @@ consumer compiles, a DLL imported through a generated import library, a macOS
 framework, an arm64 build that is inspected, and a WASI program under Wasmtime.
 A response file quotes only spaces and tabs.
 
+The tests of `wstn-aot` that build for the host run on x64 Windows; under an x86 developer prompt they would build for
+`windows-x64` with 32-bit libraries. One of them writes a path longer than 260 characters below the working directory,
+so a Windows checkout is run through a short drive root (`subst`).
+
+A delivery tree written by `campc build --target c99` is qualified the same way as the fixture trees: copied from macOS,
+checked against `tree.manifest`, built with its own `Makefile` or `build.bat`, run, and compared with interpretation. A
+program that prints the size of a structure with an 8-byte member differs on 32-bit glibc, whose i386 alignment is 4,
+because the emitted C takes the layout of the C compiler; its expectation is per target family.
+
 `wstn-aot` carries the one file that publishes built files through the B10N.1
 sinks (`produceToolchainArtifact`); this module never references `wstn-aot`.
