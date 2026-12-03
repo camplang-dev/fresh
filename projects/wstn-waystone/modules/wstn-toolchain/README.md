@@ -61,6 +61,23 @@ before any C is written.
 - `executeToolchainPlan` writes a plan's generated files, runs its commands in
   order through `runToolchainProcess` (no shell; output goes to
   `<work>/log-<n>.txt`), and stops at the first failure.
+- On Windows, `getToolchainNativeHostTargetName` chooses the native default
+  from `VSCMD_ARG_TGT_ARCH`, then `Platform` when the first is blank, then OS
+  bitness. Trimmed, case-insensitive `x64`/`amd64` and `x86`/`win32` aliases,
+  including `_amd64` and `_x86` suffixes, are accepted. An unknown nonblank
+  first variable prevents fallback to `Platform`. This selection does not
+  change the interpreter's physical-host ABI.
+- A native MSVC build sets `ToolchainSearch.architecture`. Matching tools on
+  `PATH` are reused; otherwise discovery locates `vcvarsall.bat` through
+  `CAMP_VCVARSALL`, `CAMP_VSINSTALLDIR`, `vswhere` (optionally `CAMP_VSWHERE`),
+  then known Visual Studio installation roots. Invalid explicit setup/root
+  overrides fail. Discovery captures the requested x86/x64 environment and
+  verifies its `VSCMD_ARG_TGT_ARCH` before compiling. A missing or mismatched
+  setup produces diagnostic 1014 with the required architecture and remedy.
+  `executeDiscoveredToolchainPlan` applies that environment only to child
+  tools. It never changes the parent environment or serializes it into a
+  portable plan, manifest, or log. Leaving `architecture` as `NONE` preserves
+  caller-supplied direct tool discovery and inherited-environment execution.
 - A shared-library input is found beside the artifact that uses it: the plan
   adds `-Wl,-rpath,@loader_path` on macOS and `-Wl,-rpath,$ORIGIN` on glibc.
   Deployment copies each shared input next to the artifact.

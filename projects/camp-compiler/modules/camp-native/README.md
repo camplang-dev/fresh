@@ -22,5 +22,15 @@ boundary.
   output path. A missing toolchain, a target that cannot take the program and a failing tool are separate statuses.
 - `campNativeRunProgram` runs a built program with this process's streams and returns its exit code.
 
+On Windows the native default (`--target host`) follows the MSVC developer
+environment: `VSCMD_ARG_TGT_ARCH`, then `Platform` if the first is blank,
+then OS bitness. Both explicit `windows-x86` and `windows-x64` builds are
+available. A matching environment is reused; otherwise Waystone locates and
+runs `vcvarsall.bat` for the requested architecture and applies the captured
+settings only to compiler/linker children. `CAMP_VCVARSALL` and
+`CAMP_VSINSTALLDIR` override setup discovery. A missing or mismatched setup
+fails before C compilation with the requested architecture and a remedy.
+The interpreter continues using the physical host ABI.
+
 Direct static references: `camp-core`, `wstn-core`, `wstn-verify`,
 `wstn-target`, `wstn-toolchain` and `wstn-aot`.

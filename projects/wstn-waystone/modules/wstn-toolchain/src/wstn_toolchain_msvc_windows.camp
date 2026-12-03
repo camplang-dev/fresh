@@ -1,0 +1,275 @@
+requires (OS_WINDOWS);
+
+namespace Wstn;
+
+@symbol("GetCurrentProcess")
+extern _winapi void* msvcCurrentProcess();
+@symbol("IsWow64Process")
+extern _winapi int msvcIsWow64Process(void* process, out int wow64);
+@symbol("CreatePipe")
+extern _winapi int msvcCreatePipe(out void* reader, out void* writer, ToolchainSecurityAttributes* security, uint size);
+@symbol("SetHandleInformation")
+extern _winapi int msvcSetHandleInformation(void* handle, uint mask, uint flags);
+@symbol("PeekNamedPipe")
+extern _winapi int msvcPeekPipe(void* pipe, void* buffer, uint capacity, uint* read, out uint available, uint* remaining);
+@symbol("ReadFile")
+extern _winapi int msvcReadPipe(void* pipe, void* buffer, uint capacity, out uint read, void* overlapped);
+@symbol("GetTickCount64")
+extern _winapi ulong msvcTicks();
+@symbol("TerminateProcess")
+extern _winapi int msvcTerminateProcess(void* process, uint code);
+
+internal bool toolchainWindowsOperatingSystem64()
+{
+	if (configured(ARCH_X64 || ARCH_ARM64)) return true;
+	int wow64 = 0;
+	return msvcIsWow64Process(msvcCurrentProcess(), out wow64) != 0 && wow64 != 0;
+}
+
+bool existingMsvcPath(ToolchainDiscovery* found, TargetAotText path, out ToolchainSpan stored, within allocator)
+{
+	stored = default;
+	if (path.length == 0 || hasNulByte(path)) return false;
+	for (uint index = 0; index < path.length; index++)
+		if (path.bytes[index] == '"' || path.bytes[index] == '\r' || path.bytes[index] == '\n') return false;
+	char[] name = toolchainCString(path) finally delete;
+	return name.elements != null && FileSystem.exists((string)name.elements)
+		&& !FileSystem.isDirectory((string)name.elements) && found.store(path, out stored);
+}
+
+TargetAotText trimmedMsvcText(TargetAotText value)
+{
+	uint start = 0;
+	uint end = value.length;
+	while (start < end && value.bytes[start] <= ' ') start++;
+	while (end > start && value.bytes[end - 1] <= ' ') end--;
+	return { start == 0 ? value.bytes : &value.bytes[start], end - start };
+}
+
+bool findMsvcSetup(ToolchainDiscovery* found, const ToolchainSearch* search, out ToolchainSpan setup, within allocator)
+{
+	setup = default;
+	TargetAotText explicitPath = trimmedMsvcText(search.vcVarsAll);
+	if (explicitPath.length != 0) return existingMsvcPath(found, explicitPath, out setup);
+	TargetAotText install = trimmedMsvcText(search.vsInstallDirectory);
+	if (install.length != 0)
+		return findToolchainFile(found, install, toolchainLiteral("VC/Auxiliary/Build/vcvarsall.bat"), default, false, out setup);
+	ToolchainSpan locator;
+	TargetAotText explicitLocator = trimmedMsvcText(search.vsWhere);
+	bool located = explicitLocator.length != 0
+		? existingMsvcPath(found, explicitLocator, out locator)
+		: findToolchainFile(found, search.programFilesX86,
+			toolchainLiteral("Microsoft Visual Studio/Installer/vswhere.exe"), default, false, out locator);
+	if (located)
+	{
+		fixed char[TOOLCHAIN_PATH_CAPACITY] output;
+		ToolchainTextWriter path = { &output[0], (uint)output.length };
+		path.append(search.scratchDirectory); path.literal("/msvc-installation.txt");
+		if (path.overflow) return false;
+		TargetAotText log = { &output[0], path.used };
+		TargetAotText[] command = { found.view(locator), toolchainLiteral("-latest"), toolchainLiteral("-products"),
+			toolchainLiteral("*"), toolchainLiteral("-requires"), toolchainLiteral("Microsoft.VisualStudio.Component.VC.Tools.x86.x64"),
+			toolchainLiteral("-property"), toolchainLiteral("installationPath"), toolchainLiteral("-utf8") };
+		ToolchainRunResult run = runToolchainProcess(command.elements, (uint)command.length, log, allocator);
+		fixed char[4096] answer;
+		uint count = run.status == OK ? readToolchainTextFile(log, &answer[0], (uint)answer.length) : 0;
+		uint start = count >= 3 && (byte)answer[0] == 0xEF && (byte)answer[1] == 0xBB && (byte)answer[2] == 0xBF ? 3u : 0u;
+		while (start < count && (answer[start] == '\r' || answer[start] == '\n')) start++;
+		uint end = start;
+		while (end < count && answer[end] != '\r' && answer[end] != '\n') end++;
+		TargetAotText discoveredInstall = trimmedMsvcText({ &answer[start], end - start });
+		if (discoveredInstall.length != 0 && findToolchainFile(found, discoveredInstall,
+			toolchainLiteral("VC/Auxiliary/Build/vcvarsall.bat"), default, false, out setup)) return true;
+	}
+	if (search.programFilesX86.length == 0) return false;
+	TargetAotText[] versions = { toolchainLiteral("2022"), toolchainLiteral("2019") };
+	TargetAotText[] editions = { toolchainLiteral("BuildTools"), toolchainLiteral("Community"),
+		toolchainLiteral("Professional"), toolchainLiteral("Enterprise") };
+	for (uint version = 0; version < versions.length; version++)
+		for (uint edition = 0; edition < editions.length; edition++)
+		{
+			fixed char[1024] relative;
+			ToolchainTextWriter path = { &relative[0], (uint)relative.length };
+			path.literal("Microsoft Visual Studio/"); path.append(versions[version]); path.literal("/");
+			path.append(editions[edition]); path.literal("/VC/Auxiliary/Build/vcvarsall.bat");
+			if (!path.overflow && findToolchainFile(found, search.programFilesX86,
+				{ &relative[0], path.used }, default, false, out setup)) return true;
+		}
+	return false;
+}
+
+// cmd /u writes only the final `set` output to this pipe. It never becomes a log or a portable plan field.
+ToolchainRunResult captureMsvcEnvironment(TargetAotText setup, const char[] architecture, TargetAotText errors,
+	List<byte>* output, within Allocator* allocator)
+{
+	fixed char[8192] command;
+	ToolchainTextWriter line = { &command[0], (uint)command.length };
+	line.literal("cmd.exe /d /u /s /c \"\""); line.append(setup); line.literal("\" ");
+	line.literal(architecture); line.literal(" >nul && set\"");
+	if (line.overflow) return { RESOURCE_LIMIT, 0 };
+	wchar[] wideLine = widenToolchainText({ &command[0], line.used }, allocator) finally delete;
+	wchar[] wideErrors = widenToolchainText(errors, allocator) finally delete;
+	if (wideLine.elements == null || wideErrors.elements == null) return { RESOURCE_LIMIT, 0 };
+	ToolchainSecurityAttributes security = { (uint)sizeof(ToolchainSecurityAttributes), null, 1 };
+	void* reader = null;
+	void* writer = null;
+	if (msvcCreatePipe(out reader, out writer, &security, 0) == 0) return { SPAWN_FAILED, (int)toolchainLastError() };
+	finally { toolchainCloseHandle(reader); if (writer != null) toolchainCloseHandle(writer); }
+	if (msvcSetHandleInformation(reader, 1, 0) == 0) return { SPAWN_FAILED, (int)toolchainLastError() };
+	void* error = toolchainCreateFile(wideErrors.elements, TOOLCHAIN_GENERIC_WRITE, TOOLCHAIN_SHARE_READ_WRITE,
+		&security, TOOLCHAIN_CREATE_ALWAYS, TOOLCHAIN_FILE_ATTRIBUTE_NORMAL, null);
+	if ((nint)error == -1) return { SPAWN_FAILED, (int)toolchainLastError() };
+	finally toolchainCloseHandle(error);
+	ToolchainStartupInfo startup = default;
+	startup.size = (uint)sizeof(ToolchainStartupInfo);
+	startup.flags = TOOLCHAIN_STARTF_USESTDHANDLES;
+	startup.standardOutput = writer;
+	startup.standardError = error;
+	ToolchainProcessInformation process = default;
+	if (toolchainCreateProcess(null, wideLine.elements, null, null, 1, TOOLCHAIN_CREATE_NO_WINDOW, null, null,
+		&startup, out process) == 0) return { SPAWN_FAILED, (int)toolchainLastError() };
+	toolchainCloseHandle(process.thread);
+	toolchainCloseHandle(writer); writer = null;
+	bool finished = false;
+	finally
+	{
+		if (!finished) { msvcTerminateProcess(process.process, 1); toolchainWaitForObject(process.process, 1000); }
+		toolchainCloseHandle(process.process);
+	}
+	ulong started = msvcTicks();
+	fixed byte[4096] buffer;
+	while (true)
+	{
+		uint available = 0;
+		if (msvcPeekPipe(reader, null, 0, null, out available, null) == 0 && toolchainLastError() != 109)
+			return { WAIT_FAILED, (int)toolchainLastError() };
+		if (available != 0)
+		{
+			uint count = available < buffer.length ? available : (uint)buffer.length;
+			uint read;
+			if (msvcReadPipe(reader, &buffer[0], count, out read, null) == 0) return { WAIT_FAILED, (int)toolchainLastError() };
+			nuint before = output.Length;
+			if (before + read > 1048576) return { RESOURCE_LIMIT, 0 };
+			output.addRange(buffer[..read]);
+			if (output.Length != before + read) return { RESOURCE_LIMIT, 0 };
+		}
+		uint waited = toolchainWaitForObject(process.process, available == 0 ? 10u : 0u);
+		if (waited == TOOLCHAIN_WAIT_OBJECT_0)
+		{
+			finished = true;
+			if (available == 0)
+			{
+				uint code;
+				if (toolchainExitCode(process.process, out code) == 0) return { WAIT_FAILED, (int)toolchainLastError() };
+				if (code == 0) return { OK, 0 };
+				return { EXITED_NONZERO, (int)code };
+			}
+		}
+		else if (waited != 258) return { WAIT_FAILED, (int)toolchainLastError() };
+		if (msvcTicks() - started >= 30000) return { WAIT_FAILED, 1460 };
+	}
+	return { WAIT_FAILED, 1460 };
+}
+
+// Preserves the whole captured environment, including hidden per-drive entries, as a double-NUL block.
+bool decodeMsvcEnvironment(List<byte>* bytes, List<wchar>* block)
+{
+	byte[] raw = bytes.take();
+	if (raw.length % 2 != 0) return false;
+	for (nuint index = 0; index < raw.length; index += 2)
+		block.add((wchar)((uint)raw[index] | ((uint)raw[index + 1] << 8)));
+	if (block.Length != raw.length / 2) return false;
+	wchar[] text = block.take();
+	nuint used = 0;
+	nuint start = text.length != 0 && text[0] == (wchar)0xFEFF ? 1u : 0u;
+	while (start < text.length)
+	{
+		nuint end = start;
+		while (end < text.length && text[end] != '\r' && text[end] != '\n') end++;
+		nuint equal = start + (start < end && text[start] == '=' ? 1u : 0u);
+		while (equal < end && text[equal] != '=') equal++;
+		if (equal > start && equal < end)
+		{
+			for (nuint index = start; index < end; index++) text[used++] = text[index];
+			text[used++] = 0;
+		}
+		start = end;
+		while (start < text.length && (text[start] == '\r' || text[start] == '\n')) start++;
+	}
+	// `remove` only changes the used length; no returned view is retained.
+	block.removeRange(used..);
+	if (used == 0) block.add((wchar)0);
+	block.add((wchar)0);
+	return block.Length == used + (used == 0 ? 2u : 1u);
+}
+
+const wchar[] msvcEnvironmentValue(List<wchar>* block, const wchar[] name)
+{
+	wchar[] text = block.take();
+	nuint start = 0;
+	while (start < text.length && text[start] != 0)
+	{
+		nuint end = start;
+		while (end < text.length && text[end] != 0) end++;
+		bool match = end - start > name.length && text[start + name.length] == '=';
+		for (nuint index = 0; match && index < name.length; index++)
+		{
+			wchar character = text[start + index];
+			if (character >= 'a' && character <= 'z') character = (wchar)(character - ('a' - 'A'));
+			if (character != name[index]) match = false;
+		}
+		if (match) return text[start + name.length + 1..end];
+		start = end + 1;
+	}
+	return default;
+}
+
+internal ToolchainDiscoveryStatus prepareToolchainMsvcEnvironment(ToolchainDiscovery* found,
+	const ToolchainSearch* search, within Allocator* allocator)
+{
+	const char[] wanted = search.architecture == X64 ? "x64" : search.architecture == X86 ? "x86" : "unknown";
+	ToolchainArchitecture current = toolchainMsvcEnvironmentArchitecture(search.msvcTarget, search.msvcPlatform);
+	const char[] actual = current == X64 ? "x64" : current == X86 ? "x86" : "unknown";
+	if (search.architecture != X86 && search.architecture != X64)
+		return found.failEnvironment("MSVC supports only x86 and x64 targets");
+	const char[] failure = $"MSVC target {wanted} is required; current environment targets {actual}. Could not configure it. Run vcvarsall.bat {wanted}, or set CAMP_VCVARSALL/CAMP_VSINSTALLDIR.";
+	if (search.scratchDirectory.length == 0) return found.failEnvironment(failure);
+	char[] directory = toolchainCString(search.scratchDirectory) finally delete;
+	if (directory.elements == null) return RESOURCE_LIMIT;
+	IoError error = default;
+	FileSystem.createDirectory((string)directory.elements, true, catch error);
+	if (error != default) return found.failEnvironment(failure);
+	ToolchainSpan setup;
+	if (!findMsvcSetup(found, search, out setup)) return found.failEnvironment(failure);
+	fixed char[TOOLCHAIN_PATH_CAPACITY] errors;
+	ToolchainTextWriter log = { &errors[0], (uint)errors.length };
+	log.append(search.scratchDirectory); log.literal("/msvc-setup-error.txt");
+	if (log.overflow) return RESOURCE_LIMIT;
+	List<byte>* output = new List<byte>() finally delete;
+	if (output == null) return RESOURCE_LIMIT;
+	ToolchainRunResult captured = captureMsvcEnvironment(found.view(setup), wanted, { &errors[0], log.used }, output);
+	if (captured.status != OK) return captured.status == RESOURCE_LIMIT ? ToolchainDiscoveryStatus.RESOURCE_LIMIT : found.failEnvironment(failure);
+	List<wchar>* block = new List<wchar>();
+	List<char>* path = new List<char>();
+	bool kept = false;
+	finally { if (!kept) { delete block; delete path; } }
+	if (block == null || path == null) return RESOURCE_LIMIT;
+	if (!decodeMsvcEnvironment(output, block)) return found.failEnvironment(failure);
+	const wchar[] target = msvcEnvironmentValue(block, "VSCMD_ARG_TGT_ARCH");
+	fixed char[128] targetText;
+	int targetLength = toolchainNarrow(TOOLCHAIN_CP_UTF8, 0, target.elements, (int)target.length,
+		&targetText[0], (int)targetText.length, null, null);
+	if (targetLength <= 0 || normalizeToolchainMsvcArchitecture({ &targetText[0], (uint)targetLength }) != search.architecture)
+		return found.failEnvironment(failure);
+	const wchar[] widePath = msvcEnvironmentValue(block, "PATH");
+	char[] pathText = new char[widePath.length * 3 + 1] finally delete;
+	if (pathText.elements == null) return RESOURCE_LIMIT;
+	int pathLength = toolchainNarrow(TOOLCHAIN_CP_UTF8, 0, widePath.elements, (int)widePath.length,
+		pathText.elements, (int)pathText.length, null, null);
+	if (pathLength <= 0) return found.failEnvironment(failure);
+	path.addRange(pathText[..(uint)pathLength]);
+	if (path.Length != (nuint)pathLength) return RESOURCE_LIMIT;
+	found.adoptEnvironment(block, path);
+	kept = true;
+	return OK;
+}
