@@ -144,3 +144,18 @@ Lossless WIRS represents `PREDICATES` and `CONDITIONS` using ordinary canonical
 section records, so unknown language schemas and all entity domains round-trip
 without special source-language syntax. Readers unaware of either required
 section/feature reject the image rather than silently selecting alternatives.
+
+## Builder ownership and resource limits
+
+`WirConditionBuilder` owns a growable attachment table. Pass the same `within Allocator*`
+to `add` and `release`, and call `release` when finished, including after an allocation failure.
+`write` returns separately owned encoded bytes; releasing the builder does not invalidate them.
+Failed growth or output allocation returns `RESOURCE_LIMIT`; malformed or duplicate identities
+remain separate errors. The record format stays 20 bytes per attachment.
+
+Readers check the image's attachment count against the section byte length. There is no fixed
+4,096-attachment limit. A caller may provide an explicit resource bound to
+`validateWirConditionTable`; its default accepts the count represented by the bytes.
+`createWirEntitySelector` allocates its ordering index for that count through the caller's allocator.
+Release that index with `WirEntitySelector.release` in the same allocation context. The image and
+fact assignments remain borrowed; copying a selector does not transfer ownership of its index.

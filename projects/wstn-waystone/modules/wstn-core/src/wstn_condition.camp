@@ -3,9 +3,6 @@ namespace Wstn;
 /// Defines the byte width of one sparse WIR condition attachment.
 public inline uint WIR_CONDITION_RECORD_SIZE = 20;
 
-/// Defines the bounded capacity of the in-memory condition builder.
-public inline uint WIR_CONDITION_BUILDER_CAPACITY = 4096;
-
 /// Identifies a language-neutral kind of condition-bearing WIR entity.
 /// @remarks The 16-bit carrier is part of the packed condition record.
 public enum WirConditionEntityKind: ushort
@@ -111,11 +108,12 @@ public struct WirConditionWriteResult
 	public bool succeeded() => this.status == OK;
 }
 
-/// Builds a bounded sparse condition-association table.
+/// Builds a growable sparse condition-association table.
+/// @remarks Pass the same allocator to [add] and [release]. Release the builder when finished;
+/// [write] returns separately owned encoded bytes.
 public fixed struct WirConditionBuilder
 {
-	fixed WirConditionRecord[WIR_CONDITION_BUILDER_CAPACITY] records;
-	uint recordCount;
+	WstnTable<WirConditionRecord> records;
 	bool exceededCapacity;
 	bool duplicateEntity;
 
@@ -133,16 +131,17 @@ public fixed struct WirConditionBuilder
 		uint ownerId,
 		uint entityId,
 		WirPredicateId predicate,
-		uint description = 0)
+		uint description = 0,
+		within Allocator* allocator)
 	{
 		if (!validWirConditionEntityKind(kind)
 			|| entityId == 0
 			|| predicate.isImplicitTrue()
 			|| (description != 0 && kind != WirConditionEntityKind.MODULE_REQUIREMENT))
 			return false;
-		for (uint index = 0; index < this.recordCount; index++)
+		for (uint index = 0; index < this.records.count; index++)
 		{
-			WirConditionRecord current = this.records[index];
+			WirConditionRecord current = *this.records.at(index);
 			if (current.entityKind == kind
 				&& current.ownerId == ownerId
 				&& current.entityId == entityId)
@@ -151,14 +150,24 @@ public fixed struct WirConditionBuilder
 				return false;
 			}
 		}
-		if (this.recordCount >= WIR_CONDITION_BUILDER_CAPACITY)
+		WirConditionRecord record = { kind, ownerId, entityId, predicate, description };
+		if (!this.records.append(record))
 		{
 			this.exceededCapacity = true;
 			return false;
 		}
-		this.records[this.recordCount] = { kind, ownerId, entityId, predicate, description };
-		this.recordCount++;
 		return true;
+	}
+
+	/// Reports whether growing the attachment table failed.
+	public bool allocationFailed() => this.exceededCapacity;
+
+	/// Releases the attachment storage and resets the builder for reuse.
+	public void release(within Allocator* allocator)
+	{
+		this.records.release();
+		this.exceededCapacity = false;
+		this.duplicateEntity = false;
 	}
 
 	/// Encodes all attachments as fixed-width WIR records.
@@ -171,11 +180,15 @@ public fixed struct WirConditionBuilder
 			return { RESOURCE_LIMIT, default, 0 };
 		if (this.duplicateEntity)
 			return { MALFORMED, default, 0 };
-		byte[] bytes = new byte[(nuint)this.recordCount * WIR_CONDITION_RECORD_SIZE];
-		for (uint index = 0; index < this.recordCount; index++)
+		if ((ulong)this.records.count * WIR_CONDITION_RECORD_SIZE > (ulong)nuint.MAX)
+			return { RESOURCE_LIMIT, default, 0 };
+		byte[] bytes = new byte[(nuint)this.records.count * WIR_CONDITION_RECORD_SIZE];
+		if (bytes.elements == null && this.records.count != 0)
+			return { RESOURCE_LIMIT, default, 0 };
+		for (uint index = 0; index < this.records.count; index++)
 		{
 			nuint offset = (nuint)index * WIR_CONDITION_RECORD_SIZE;
-			WirConditionRecord record = this.records[index];
+			WirConditionRecord record = *this.records.at(index);
 			writeConditionU16(bytes, offset, (ushort)record.entityKind);
 			writeConditionU16(bytes, offset + 2, 0);
 			writeConditionU32(bytes, offset + 4, record.ownerId);
@@ -183,7 +196,7 @@ public fixed struct WirConditionBuilder
 			writeConditionU32(bytes, offset + 12, record.predicate.raw());
 			writeConditionU32(bytes, offset + 16, record.description);
 		}
-		return { OK, bytes, this.recordCount };
+		return { OK, bytes, this.records.count };
 	}
 }
 
@@ -191,14 +204,21 @@ public fixed struct WirConditionBuilder
 /// - order: At least [WirConditionTableView.count] elements; the first of them receive the indices.
 /// @returns False when two records name the same entity, or [order] is too short.
 /// @remarks A table is unsorted in its section, so this makes the index that [findWirConditionOrdered] searches.
-public bool orderWirConditionTable(WirConditionTableView table, uint[] order)
+public bool orderWirConditionTable(WirConditionTableView table, uint[] order, within Allocator* allocator)
+{
+	uint[] spare = new uint[table.recordCount] finally delete;
+	if (table.recordCount != 0 && spare.elements == null)
+		return false;
+	return orderWirConditionsWithScratch(table, order, spare);
+}
+
+bool orderWirConditionsWithScratch(WirConditionTableView table, uint[] order, uint[] spare)
 {
 	uint count = table.recordCount;
 	if (order.length < count)
 		return false;
 	if (count == 0)
 		return true;
-	uint[] spare = stackalloc uint[count];
 	for (uint index = 0; index < count; index++)
 		order[index] = index;
 	// A bottom-up merge sort, so the cost stays n log n for any order of the records.
@@ -293,21 +313,20 @@ public bool findWirConditionOrdered(
 /// Validates condition attachments against a predicate-pool size.
 /// - table: The borrowed fixed-width condition records.
 /// - predicateCount: The number of nodes in the associated predicate pool.
-/// - maxRecords: The maximum accepted attachment count; zero selects the hard
-/// builder capacity used by v1.
+/// - maxRecords: An optional caller resource limit; zero accepts the count supported by the section's bytes.
 /// - order: Optional room for as many indices as the table has records. A valid table's receives the index
 /// [orderWirConditionTable] makes, which [findWirConditionOrdered] searches.
 public WirConditionValidationStatus validateWirConditionTable(
 	WirConditionTableView table,
 	uint predicateCount,
 	uint maxRecords = 0,
-	uint[] order = default)
+	uint[] order = default,
+	within Allocator* allocator)
 {
-	uint limit = maxRecords == 0 ? WIR_CONDITION_BUILDER_CAPACITY : maxRecords;
-	if (table.recordCount > limit)
-		return RESOURCE_LIMIT;
 	if ((ulong)table.recordCount * WIR_CONDITION_RECORD_SIZE != (ulong)table.bytes.length)
 		return MALFORMED;
+	if (maxRecords != 0 && table.recordCount > maxRecords)
+		return RESOURCE_LIMIT;
 	for (uint index = 0; index < table.recordCount; index++)
 	{
 		nuint offset = (nuint)index * WIR_CONDITION_RECORD_SIZE;
@@ -323,10 +342,15 @@ public WirConditionValidationStatus validateWirConditionTable(
 	if (table.recordCount == 0)
 		return OK;
 	// Two records of one entity make the table malformed.
+	uint[] spare = new uint[table.recordCount] finally delete;
+	if (spare.elements == null)
+		return RESOURCE_LIMIT;
 	if (order.length >= table.recordCount)
-		return orderWirConditionTable(table, order) ? OK : MALFORMED;
-	uint[] local = stackalloc uint[table.recordCount];
-	return orderWirConditionTable(table, local) ? OK : MALFORMED;
+		return orderWirConditionsWithScratch(table, order, spare) ? OK : MALFORMED;
+	uint[] local = new uint[table.recordCount] finally delete;
+	if (local.elements == null)
+		return RESOURCE_LIMIT;
+	return orderWirConditionsWithScratch(table, local, spare) ? OK : MALFORMED;
 }
 
 bool validWirConditionEntityKind(WirConditionEntityKind kind)
