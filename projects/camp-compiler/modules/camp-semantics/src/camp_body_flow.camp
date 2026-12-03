@@ -671,11 +671,20 @@ bool bodyLocalHasDominatingAssignment(
 			|| bodyTokenIsMemberName(state.tree, document, index)
 			|| !bodyTokenIsSimpleAssignmentDestination(state.tree, document, index))
 			continue;
-		if (bodyAssignmentDominates(state.tree, state.body, token.span, read)
-			|| bodyOutGuardDominates(state, document, index, token.span, read))
+		// An `out name` argument assigns where its call ran, which is not everywhere its statement does.
+		if (bodyTokenIsOutArgument(state.tree, document, index)
+			? bodyOutGuardDominates(state, document, index, token.span, read)
+			: bodyAssignmentDominates(state.tree, state.body, token.span, read))
 			return true;
 	}
 	return bodyConditionalBranchesAssign(state, document, local, read);
+}
+
+/// Reports whether the token at [index] is the name of an `out name` argument.
+bool bodyTokenIsOutArgument(SyntaxTree* tree, LexedDocument* document, uint index)
+{
+	SyntaxToken previous = default;
+	return index != 0 && document.getToken(index - 1, out previous) && bodyTokenEquals(tree, previous, "out");
 }
 
 inline uint BODY_OUT_WHEN_FALSE = 1;
@@ -708,30 +717,20 @@ bool bodyOutGuardDominates(SemanticBodyBindState* state, LexedDocument* document
 				guard = tree.getParent(guard.id);
 			if (!called)
 				return false;
-			if (declaration)
-				return bodyOutHeaderAssigned(state, guard, parent, outcomes, assignment, read);
-			if (read.start < guard.span.start + guard.span.length)
-				return false;
-			// The selector of a `switch` always runs, so a call there assigns on every path that reaches the read.
-			if (bodyKeywordEquals(tree, guard, "switch"))
-				return outcomes == BODY_OUT_ALWAYS
-					&& bodyAssignmentDominates(tree, state.body, assignment, read, guard.id);
-			if (!bodyKeywordEquals(tree, guard, "if"))
-				return false;
-			SyntaxNodeDescriptor branch = bodyLastDirectNode(tree, guard);
-			while (branch.kind == SyntaxNodeKind.BLOCK_STATEMENT)
-				branch = bodyLastDirectNode(tree, branch);
-			uint reachesRead = branch.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(tree, branch, "return")
-				? BODY_OUT_WHEN_FALSE : BODY_OUT_ALWAYS;
-			return (outcomes & reachesRead) == reachesRead
-				&& bodyAssignmentDominates(tree, state.body, assignment, read, guard.id);
+			return bodyOutHeaderAssigned(state, guard, parent, outcomes, assignment, read, declaration);
 		}
-		if (parent.kind == SyntaxNodeKind.LAMBDA_EXPRESSION || bodyIsStatementKind(parent.kind))
+		// The body of a lambda does not run where the lambda is written.
+		if (parent.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
+			return false;
+		if (bodyIsStatementKind(parent.kind))
 		{
-			// An `out T name` argument outside a statement header is assigned after its statement only where its call
+			// An `out` argument outside a statement header is assigned after its statement only where its call
 			// always ran: not in the right operand of `&&` or `||`, nor in an arm of `?:`.
-			return declaration && (!called || outcomes == BODY_OUT_ALWAYS)
-				&& bodyAssignmentDominates(tree, state.body, assignment, read);
+			// The collection of a `foreach` is evaluated once, before its body and whatever the body does.
+			SyntaxId completed = parent.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(tree, parent, "foreach")
+				? parent.id : (SyntaxId)0;
+			return (!called || outcomes == BODY_OUT_ALWAYS)
+				&& bodyAssignmentDominates(tree, state.body, assignment, read, completed);
 		}
 		if (called)
 		{
@@ -758,16 +757,19 @@ bool bodyOutGuardDominates(SemanticBodyBindState* state, LexedDocument* document
 	return false;
 }
 
-/// Reports whether an `out T name` argument in the header [condition] of the statement [guard] is assigned at [read],
-/// where [outcomes] holds the condition results for which the call has run. A statement body runs for a true
-/// condition, an attached `else` for a false one, and the selector of a `switch` or the collection of a `foreach`
-/// always runs. The variable of a loop header is not visible after the loop.
+/// Reports whether an `out` argument in the header [condition] of the statement [guard] is assigned at [read], where
+/// [outcomes] holds the condition results for which the call has run. A statement body runs for a true condition,
+/// an attached `else` for a false one, and the selector of a `switch` or the collection of a `foreach` always runs.
+/// A variable [declaration] of a loop header is not visible after the loop; an existing local is assigned after a
+/// loop whose exit (a false condition) ran the call, and never by the iterator clause of a `for`.
 bool bodyOutHeaderAssigned(SemanticBodyBindState* state, SyntaxNodeDescriptor guard, SyntaxNodeDescriptor condition,
-	uint outcomes, TextSpan assignment, TextSpan read)
+	uint outcomes, TextSpan assignment, TextSpan read, bool declaration)
 {
 	SyntaxTree* tree = state.tree;
 	if (bodySpanContains(condition.span, read))
 		return true;
+	if (bodyKeywordEquals(tree, guard, "for") && bodyIsForIterator(tree, condition))
+		return false;
 	bool selector = bodyKeywordEquals(tree, guard, "switch") || bodyKeywordEquals(tree, guard, "foreach");
 	bool inside = read.start < guard.span.start + guard.span.length;
 	uint required = selector ? BODY_OUT_ALWAYS : BODY_OUT_WHEN_TRUE;
@@ -786,10 +788,34 @@ bool bodyOutHeaderAssigned(SemanticBodyBindState* state, SyntaxNodeDescriptor gu
 		}
 	}
 	else if (!inside && !selector)
-		return false;
+	{
+		bool loop = bodyKeywordEquals(tree, guard, "while") || bodyKeywordEquals(tree, guard, "for")
+			|| bodyKeywordEquals(tree, guard, "do");
+		if (declaration || !loop)
+			return false;
+		required = BODY_OUT_WHEN_FALSE;
+	}
 	else if (!inside)
 		required = BODY_OUT_ALWAYS;
 	return (outcomes & required) == required && bodyAssignmentDominates(tree, state.body, assignment, read, guard.id);
+}
+
+/// Reports whether [condition] is the third clause of a `for` header, which runs after the body.
+bool bodyIsForIterator(SyntaxTree* tree, SyntaxNodeDescriptor condition)
+{
+	SyntaxNodeDescriptor header = tree.getParent(condition.id);
+	uint clauses = 0;
+	for (uint index = 0; index < header.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(header.id, index, out child) || child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.CONDITION_CLAUSE)
+			continue;
+		if (child.node.id == condition.id)
+			return clauses != 0;
+		clauses++;
+	}
+	return false;
 }
 
 uint bodyOutBinaryPrecedence(SyntaxTree* tree, SyntaxNodeDescriptor binary, uint ordinal)
@@ -1035,7 +1061,9 @@ bool bodyBranchAssignsLocal(
 			|| bodyTokenIsMemberName(state.tree, document, index)
 			|| !bodyTokenIsSimpleAssignmentDestination(state.tree, document, index))
 			continue;
-		if (bodyAssignmentDominates(state.tree, branch, token.span, end))
+		if (bodyTokenIsOutArgument(state.tree, document, index)
+			? bodyOutGuardDominates(state, document, index, token.span, end)
+			: bodyAssignmentDominates(state.tree, branch, token.span, end))
 			return true;
 	}
 	return false;
