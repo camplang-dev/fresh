@@ -1,0 +1,63 @@
+# Static runtime C API (version 1)
+
+The generated `wstn-runtime.h` and static runtime archive are a matching pair.
+`WSTN_RUNTIME_ABI_VERSION` and `wstn_runtime_abi_version()` identify their
+version. The runtime can also be built from its generated C tree and provider
+closure.
+
+`wstn_runtime_open(image, size, options, &runtime)` copies and verifies the WIR
+image, binds it for the host, and returns a handle. `options` may be null. Its
+allocation and release callbacks must be supplied together; with neither, the
+runtime uses the process allocator. The callback context and function addresses
+must stay valid until `wstn_runtime_close`. A nonzero memory limit bounds bytes
+requested from that allocator, including the runtime's bookkeeping and alignment
+slack. Failed opens release their allocations and return no handle. Use one handle
+from one thread at a time; closing a null handle does nothing.
+
+A host import entry supplies a NUL-terminated entry name, a function pointer and a
+NUL-terminated canonical signature, as specified by
+[native-library-v1](../targets/native-library-v1.md#signatures). Open checks the
+active image imports against the table before it returns a handle. Missing names,
+mismatched signatures, non-default C calling conventions, custom call specifications
+and unrenderable signatures or signatures containing `?` fail open. The host must
+keep each supplied function address valid for the handle's lifetime. Cast the
+function pointer to the field's `void (*)(void)` type for storage; the runtime
+does not call it through that type. The table and its strings are borrowed only
+for the duration of open. Struct and union names are checked as names; host
+and image layout agreement is the embedder's responsibility.
+
+`wstn_runtime_find_export(runtime, name, &id)` finds an exported function by its
+WIR export name (for example, `member:entry` for a global Camp function). A caller
+that already knows an image's function ID may also invoke a non-exported function;
+the API is not an access-control boundary.
+`wstn_runtime_invoke(runtime, id, args, count, &result)` invokes a defined function
+by its image ID with up to eight 64-bit interpreter value carriers and checks the
+argument count. Integer values and pointer-sized addresses occupy one carrier;
+floating values use their raw bits. Aggregate and pointer arguments follow the
+interpreter's WIR calling representation. A successful call writes its result
+and resets the handle's last error. `wstn_runtime_last_error(runtime)` returns the
+last call's error; `wstn_runtime_close(runtime)` releases the handle and image.
+
+The functions return zero on success. Negative `WstnRuntimeError` values identify
+API, loading and binding failures. Positive values are Waystone diagnostic codes
+for runtime traps, including the named values in the generated header. An open
+failure has no handle on which to retain an error; inspect its return value.
+
+| Result | Value | Meaning |
+|---|---:|---|
+| `WSTN_RUNTIME_OK` | 0 | Completed successfully. |
+| `WSTN_RUNTIME_INVALID_ARGUMENT` | -1 | A required pointer, argument count or import table is invalid. |
+| `WSTN_RUNTIME_ALLOCATION_FAILED` | -2 | The allocator refused a request or the memory limit was reached. |
+| `WSTN_RUNTIME_INVALID_IMAGE` | -3 | The image could not be read, verified or bound for the host. |
+| `WSTN_RUNTIME_IMPORT_NOT_FOUND` | -4 | An active native import has no host table entry. |
+| `WSTN_RUNTIME_FUNCTION_NOT_FOUND` | -5 | The requested export name or function ID was not found. |
+| `WSTN_RUNTIME_EXECUTION_STOPPED` | -6 | Execution stopped without a runtime trap. |
+| `WSTN_RUNTIME_SIGNATURE_MISMATCH` | -7 | An import's signature differs from the supplied text. |
+| `WSTN_RUNTIME_CALLING_CONVENTION` | -8 | An import requests a non-default convention or call specification. |
+| `WSTN_RUNTIME_UNCHECKABLE_SIGNATURE` | -9 | An import's signature cannot be rendered or contains `?`. |
+
+Positive results are the `WirDiagnosticCode` numbers in
+[the WIR diagnostic definitions](../../modules/wstn-core/src/wir_diagnostics.camp).
+The generated header names the runtime trap codes, including divide-by-zero,
+bounds, invalid indirect call, frame and allocation limits, and native invocation
+failures. The call returns the exact code; it does not map all traps to one value.

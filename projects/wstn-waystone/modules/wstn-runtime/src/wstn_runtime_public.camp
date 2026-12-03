@@ -1,0 +1,284 @@
+using Wstn;
+
+// Negative values are API failures; positive values are Waystone diagnostic/trap codes.
+internal inline int WSTN_API_INVALID_ARGUMENT = -1;
+internal inline int WSTN_API_ALLOCATION_FAILED = -2;
+internal inline int WSTN_API_INVALID_IMAGE = -3;
+internal inline int WSTN_API_IMPORT_NOT_FOUND = -4;
+internal inline int WSTN_API_FUNCTION_NOT_FOUND = -5;
+internal inline int WSTN_API_EXECUTION_STOPPED = -6;
+internal inline int WSTN_API_SIGNATURE_MISMATCH = -7;
+internal inline int WSTN_API_CALLING_CONVENTION = -8;
+internal inline int WSTN_API_UNCHECKABLE_SIGNATURE = -9;
+
+export inline uint WSTN_RUNTIME_ABI_VERSION = 1;
+export struct WstnRuntimeImport
+{
+	const char* name;
+	fn void() function;
+	const char* signature;
+}
+export struct WstnRuntimeOptions
+{
+	fn void*(void*, nuint) allocate;
+	fn void(void*, void*) release;
+	void* context;
+	nuint memoryLimit;
+	const WstnRuntimeImport* imports;
+	nuint importCount;
+}
+export escaped class WstnRuntime
+{
+	WirHostRetainedAllocator* heap;
+	escaped byte[] image;
+	escaped WirRuntimeLoadResult[] loadResult;
+	escaped WirRuntimeNativeBinding[] bindings;
+	escaped TargetContext* targetContext;
+	int lastError;
+
+	WstnRuntime(escaped WirHostRetainedAllocator* heap)
+	{
+		this.heap = heap;
+		this.image = default;
+		this.loadResult = default;
+		this.bindings = default;
+		this.targetContext = null;
+		this.lastError = 0;
+	}
+	~WstnRuntime()
+	{
+		if (this.targetContext != null) within (this.heap) delete this.targetContext;
+		if (this.bindings.elements != null) within (this.heap) delete this.bindings;
+		if (this.loadResult.elements != null)
+		{
+			disposeWirRuntimeModule(&this.loadResult[0].module);
+			within (this.heap) delete this.loadResult;
+		}
+		if (this.image.elements != null)
+			within (this.heap) delete this.image;
+	}
+}
+export uint wstn_runtime_abi_version() => WSTN_RUNTIME_ABI_VERSION;
+export int wstn_runtime_open(
+	const byte* image, nuint size, const WstnRuntimeOptions* options, WstnRuntime** output)
+{
+	if (output == null)
+		return WSTN_API_INVALID_ARGUMENT;
+	*output = null;
+	if (image == null || size == 0)
+		return WSTN_API_INVALID_ARGUMENT;
+	WirHostBootstrapAllocator* bootstrap = stackalloc WirHostBootstrapAllocator();
+	bootstrap.state = default;
+	if (options != null)
+	{
+		if ((options.allocate == default) != (options.release == default))
+			return WSTN_API_INVALID_ARGUMENT;
+		bootstrap.state.allocate = options.allocate;
+		bootstrap.state.release = options.release;
+		bootstrap.state.context = (escaped void*)options.context;
+		bootstrap.state.limit = options.memoryLimit;
+	}
+	Allocator* temporary = (escaped Allocator*)bootstrap;
+	WirHostRetainedAllocator* heap = within (temporary) new WirHostRetainedAllocator(bootstrap.state);
+	if (heap == null)
+		return WSTN_API_ALLOCATION_FAILED;
+	Allocator* retained = (escaped Allocator*)heap;
+	WstnRuntime* handle = within (retained) new WstnRuntime(heap);
+	if (handle == null)
+	{
+		within (retained) delete heap;
+		return WSTN_API_ALLOCATION_FAILED;
+	}
+	byte[] copied = within (retained) new byte[size];
+	if (copied.elements == null)
+	{
+		within (retained) delete handle;
+		within (retained) delete heap;
+		return WSTN_API_ALLOCATION_FAILED;
+	}
+	handle.image = (escaped byte[])copied;
+	for (nuint index = 0; index < size; index++)
+		copied[index] = *(const byte*)((nuint)image + index);
+	WirRuntimeLoadResult[] loaded = within (retained) new WirRuntimeLoadResult[1];
+	if (loaded.elements == null)
+	{
+		within (retained) delete handle;
+		within (retained) delete heap;
+		return WSTN_API_ALLOCATION_FAILED;
+	}
+	handle.loadResult = (escaped WirRuntimeLoadResult[])loaded;
+	WirTarget target = makeWirHostTarget();
+	within (retained) loadWirRuntimeModuleInto(copied, target, &loaded[0]);
+	if (!loaded[0].succeeded())
+	{
+		int error = loaded[0].diagnostics.firstErrorCode() == RESOURCE_LIMIT ? WSTN_API_ALLOCATION_FAILED : WSTN_API_INVALID_IMAGE;
+		within (retained) delete handle;
+		within (retained) delete heap;
+		return error;
+	}
+	int imports = within (retained) wstnRuntimeBindImports(handle, options);
+	if (imports != 0)
+	{
+		within (retained) delete handle;
+		within (retained) delete heap;
+		return imports;
+	}
+	*output = (escaped WstnRuntime*)handle;
+	return 0;
+}
+export void wstn_runtime_close(WstnRuntime* handle)
+{
+	if (handle == null) return;
+	WirHostRetainedAllocator* heap = handle.heap;
+	Allocator* retained = (escaped Allocator*)heap;
+	within (retained) delete handle;
+	within (retained) delete heap;
+}
+export int wstn_runtime_last_error(WstnRuntime* handle)
+{
+	return handle == null ? WSTN_API_INVALID_ARGUMENT : handle.lastError;
+}
+
+// A function record supplies the parameter count even when an older image has no signature table.
+bool wstnRuntimeEntryParameters(WirRuntimeModule* module, uint function, out byte count)
+{
+	count = 0;
+	WirRuntimeFunction found;
+	if (!findRuntimeFunction(module.image, (WirFunctionId)function, out found) || found.codeCount == 0)
+		return false;
+	if (readRuntimeInspectionFunctionSignature(module, (WirFunctionId)function, out count))
+		return true;
+	WirSectionView section;
+	if (!module.image.findSection(FUNCTIONS, out section))
+		return false;
+	const byte[] records = section.payload();
+	for (uint index = 0; index < section.entryCount(); index++)
+	{
+		nuint at = (nuint)index * section.entrySize();
+		if (runtimeLinkU32(records, at) == function) { count = records[at + 21]; return true; }
+	}
+	return false;
+}
+
+export int wstn_runtime_find_export(WstnRuntime* handle, const char* name, uint* id)
+{
+	if (handle == null)
+		return WSTN_API_INVALID_ARGUMENT;
+	if (name == null || id == null) { handle.lastError = WSTN_API_INVALID_ARGUMENT; return WSTN_API_INVALID_ARGUMENT; }
+	*id = 0;
+	uint length = 0;
+	while (length < WIR_RUNTIME_LINK_NAME_CAPACITY && name[length] != 0) length++;
+	if (length == WIR_RUNTIME_LINK_NAME_CAPACITY) { handle.lastError = WSTN_API_INVALID_ARGUMENT; return WSTN_API_INVALID_ARGUMENT; }
+	const char[] text = { .elements = name, .length = length };
+	WirSymbolKind kind;
+	uint entity;
+	if (!findRuntimeExportRecord(handle.loadResult[0].module.image, text, length, out kind, out entity)
+		|| kind != SYMBOL_FUNCTION)
+	{ handle.lastError = WSTN_API_FUNCTION_NOT_FOUND; return WSTN_API_FUNCTION_NOT_FOUND; }
+	*id = entity;
+	handle.lastError = 0;
+	return 0;
+}
+
+export int wstn_runtime_invoke(WstnRuntime* handle, uint id, const long* arguments, nuint argumentCount, long* result)
+{
+	if (handle == null)
+		return WSTN_API_INVALID_ARGUMENT;
+	if (result == null || argumentCount > 8 || (argumentCount != 0 && arguments == null))
+	{ handle.lastError = WSTN_API_INVALID_ARGUMENT; return WSTN_API_INVALID_ARGUMENT; }
+	*result = 0;
+	WirRuntimeModule* module = &handle.loadResult[0].module;
+	byte expected;
+	if (!wstnRuntimeEntryParameters(module, id, out expected))
+	{ handle.lastError = WSTN_API_FUNCTION_NOT_FOUND; return WSTN_API_FUNCTION_NOT_FOUND; }
+	if (argumentCount != expected) { handle.lastError = WSTN_API_INVALID_ARGUMENT; return WSTN_API_INVALID_ARGUMENT; }
+	WirRuntimeOptions options = { .entryFunctionId = id, .argumentCount = (byte)argumentCount };
+	for (nuint index = 0; index < argumentCount; index++) options.arguments[index] = arguments[index];
+	Allocator* retained = (escaped Allocator*)handle.heap;
+	WirRuntimeHost host = { .targetContext = handle.targetContext,
+		.nativeBindings = handle.bindings, .strictNativeBindings = true };
+	WirRuntimeResult run = within (retained) runWirRuntimeModuleWithHost(module, options, host);
+	if (!run.succeeded())
+	{ handle.lastError = run.trapped ? (int)run.trap.code : WSTN_API_EXECUTION_STOPPED; return handle.lastError; }
+	*result = run.returnValue;
+	handle.lastError = 0;
+	return 0;
+}
+
+// The options and their strings are borrowed during open; only validated function addresses are retained.
+int wstnRuntimeBindImports(WstnRuntime* handle, const WstnRuntimeOptions* options, within allocator)
+{
+	WirBoundModule* bound = &handle.loadResult[0].module.bound;
+	if (options != null && options.importCount != 0 && options.imports == null)
+		return WSTN_API_INVALID_ARGUMENT;
+	if (bound.importCount == 0)
+		return 0;
+	if (options == null || options.importCount == 0)
+		return WSTN_API_IMPORT_NOT_FOUND;
+	WirRuntimeNativeBinding[] bindings = new WirRuntimeNativeBinding[bound.importCount];
+	if (bindings.elements == null)
+		return WSTN_API_ALLOCATION_FAILED;
+	handle.bindings = (escaped WirRuntimeNativeBinding[])bindings;
+	for (uint index = 0; index < bound.importCount; index++)
+	{
+		WirBoundImport* import = &bound.imports[index];
+		if ((import.callingConvention != CDECL && import.callingConvention != WirCallingConvention.NONE)
+			|| (import.flags & WIR_IMPORT_FLAG_CALLSPEC) != 0) return WSTN_API_CALLING_CONVENTION;
+		fixed char[WIR_NATIVE_SIGNATURE_MAX_LENGTH] signature = default;
+		nuint length = writeWirNativeFunctionSignature(handle.image, import.function.raw(), signature[..]);
+		if (length == 0)
+			return WSTN_API_UNCHECKABLE_SIGNATURE;
+		for (nuint character = 0; character < length; character++)
+			if (signature[character] == '?')
+				return WSTN_API_UNCHECKABLE_SIGNATURE;
+		bool found = false;
+		for (nuint entry = 0; entry < options.importCount; entry++)
+		{
+			const WstnRuntimeImport* candidate = &options.imports[entry];
+			if (candidate.name == null || candidate.signature == null || candidate.function == default)
+				return WSTN_API_INVALID_ARGUMENT;
+			const char[] name = import.entryName();
+			nuint position = 0;
+			while (position < name.length && candidate.name[position] == name[position]) position++;
+			if (position != name.length || candidate.name[position] != 0) continue;
+			if (found)
+				return WSTN_API_INVALID_ARGUMENT;
+			found = true;
+			position = 0;
+			while (position < length && candidate.signature[position] == signature[position]) position++;
+			if (position != length || candidate.signature[position] != 0)
+				return WSTN_API_SIGNATURE_MISMATCH;
+			// The host must keep each supplied code address valid for the handle lifetime.
+			bindings[index] = { import.id, (escaped fn*)(fn*)candidate.function };
+		}
+		if (!found)
+			return WSTN_API_IMPORT_NOT_FOUND;
+	}
+	TargetCatalogBuilderCreateResult begun = TargetCatalogBuilder.begin(null);
+	if (!begun.succeeded())
+		return WSTN_API_ALLOCATION_FAILED;
+	TargetCatalogBuilder* builder = begun.builder;
+	TargetCatalogCreateResult frozen = builder.freeze();
+	delete builder;
+	if (!frozen.succeeded())
+		return WSTN_API_ALLOCATION_FAILED;
+	TargetCatalog* catalog = frozen.catalog;
+	TargetId target = (TargetId)0;
+	const char[] name = getBuiltInHostTargetName();
+	for (uint index = 0; index < catalog.targetCount(); index++)
+	{
+		TargetInfo info;
+		if (!catalog.targetAt(index, out info)) continue;
+		fixed char[64] text = default;
+		uint length;
+		if (info.copyName(text, out length) && text[..length].compareTo(name) == 0)
+		{ target = info.identifier(); break; }
+	}
+	if (target.isNone()) { delete catalog; return WSTN_API_UNCHECKABLE_SIGNATURE; }
+	TargetContextCreateResult created = catalog.createContext(target);
+	delete catalog;
+	if (!created.succeeded())
+		return WSTN_API_ALLOCATION_FAILED;
+	handle.targetContext = (escaped TargetContext*)created.context;
+	return 0;
+}

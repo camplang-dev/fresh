@@ -24,3 +24,5 @@ authors, target authors, and embedders.
   — the supported source-language subset and the workloads used to qualify it.
 - WIR format decisions — rationale for [conditional entity encoding](decisions/W0.7-conditional-entity-encoding.md)
   and [Boolean predicate encoding](decisions/W0.8-boolean-predicate-encoding.md).
+
+- [Static runtime C API](runtime/static-c-api.md) � versioned handle, allocator, and host-import contract.
