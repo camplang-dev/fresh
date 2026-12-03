@@ -1101,6 +1101,54 @@ internal SemanticSignatureId scalarGeneratedCreate(ScalarLoweringState* state, S
 	return (SemanticSignatureId)0;
 }
 
+/// Finds the generated destroy that owns the non-shadow base object's release.
+internal SemanticSignatureId scalarGeneratedBaseDestroy(ScalarLoweringState* state, SemanticTypeId classType)
+{
+	SymbolId owner = state.types.getType(classType).symbol;
+	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+		if (candidate.getOwner() == owner
+			&& scalarFindSymbol(state, candidate.getSymbol()).getName().compareTo("destroy") == 0
+			&& ((uint)candidate.getFlags() & (uint)SemanticCallableFlags.STATIC) == 0)
+			return candidate.getId();
+	}
+	return (SemanticSignatureId)0;
+}
+
+/// Calls the base's destroy pair. An extern base supplies its own create and destroy symbols.
+internal bool scalarAppendBaseDestroy(ScalarLoweringState* state, SemanticSignatureId body,
+	LoweringBlockId block, LoweringOriginId origin, SemanticSignatureId destroy,
+	LoweringValueId instance, SemanticSignatureId create)
+{
+	// An extern base with no destructor has no release contract. QA-39 leaves it
+	// allocated on failure; never invent a native symbol or use raw free.
+	if (destroy.isNone())
+		return scalarSignatureIsNative(state, create);
+	SymbolId symbol = state.signatures.getSignature(destroy).getSymbol();
+	LoweringOperandId first = state.builder.appendOperand(LoweringOperandKind.SYMBOL, (uint)symbol);
+	state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)instance);
+	if (!scalarSignatureIsNative(state, create))
+		return scalarAppendWrapperVoid(state, body, block, origin, LoweringOpcode.CALL_DIRECT,
+			first, 2, destroy);
+	const char[] name = scalarFindSymbol(state, symbol).getNativeName();
+	LoweringInstructionId call = state.builder.appendInstruction(block, LoweringOpcode.CALL_EXTERN,
+		LoweringOperationKind.NONE, (LoweringValueId)0, first, 2, origin,
+		LoweringInstructionFlags.SUPPORTED);
+	if ((uint)call == 0 || name.length == 0)
+	{
+		scalarFail(state, INVALID_REFERENCE, body);
+		return false;
+	}
+	SymbolDescriptor generated = scalarFindSymbol(state, symbol);
+	SemanticSignatureId source = state.signatures.findBySymbol(generated.getContract().getSourceOrigin());
+	if (source.isNone())
+		source = destroy;
+	scalarAttachNamedNativeImport(state, body, call, symbol, source,
+		state.signatures.getSignature(source).getCallSpec(), name);
+	return !state.failed;
+}
+
 /// Lowers the generated `create` of a shadow class. It creates the first non-shadow base object,
 /// then allocates and zeroes the shadow data and installs it through the `@setshadow` hook, so
 /// the constructor body already finds the data in place.
@@ -1127,8 +1175,10 @@ bool scalarLowerShadowCreate(ScalarLoweringState* state, SemanticSignatureId bod
 		baseType = state.types.getBaseClassDefinition(baseType);
 	SemanticSignatureId baseCreate = baseType.isNone() ? (SemanticSignatureId)0
 		: scalarGeneratedCreate(state, baseType, 0);
+	SemanticSignatureId baseDestroy = baseType.isNone() ? (SemanticSignatureId)0
+		: scalarGeneratedBaseDestroy(state, baseType);
 	SemanticSignatureId setter = (SemanticSignatureId)0;
-	if (baseCreate.isNone()
+	if (baseCreate.isNone() || (baseDestroy.isNone() && !scalarSignatureIsNative(state, baseCreate))
 		|| semanticShadowFindHooks(state.types, state.signatures, storageType, "setshadow",
 			out setter) == 0)
 	{
@@ -1144,6 +1194,7 @@ bool scalarLowerShadowCreate(ScalarLoweringState* state, SemanticSignatureId bod
 	LoweringBlockId allocateShadow = state.builder.appendBlock(lowered, 0, 0);
 	LoweringBlockId initialize = state.builder.appendBlock(lowered, 0, 0);
 	LoweringBlockId failed = state.builder.appendBlock(lowered, 0, 0);
+	LoweringBlockId shadowFailed = state.builder.appendBlock(lowered, 0, 0);
 	LoweringValueId nullPointer = scalarAppendWrapperValue(state, body, block, origin,
 		LoweringOpcode.CONSTANT, LoweringOperationKind.NONE, resultType,
 		LoweringValueCategory.DEFAULT_VALUE, (LoweringOperandId)0, 0);
@@ -1153,7 +1204,7 @@ bool scalarLowerShadowCreate(ScalarLoweringState* state, SemanticSignatureId bod
 		LoweringOpcode.COMPARE, LoweringOperationKind.NOT_EQUAL,
 		state.types.getPrimitive(SemanticPrimitiveKind.BOOL), LoweringValueCategory.SCALAR, baseCompare, 2);
 	if ((uint)instance == 0 || (uint)allocateShadow == 0 || (uint)initialize == 0
-		|| (uint)failed == 0 || (uint)nullPointer == 0 || (uint)basePresent == 0
+		|| (uint)failed == 0 || (uint)shadowFailed == 0 || (uint)nullPointer == 0 || (uint)basePresent == 0
 		|| !scalarAppendWrapperConditionalBranch(state, body, block, basePresent, allocateShadow, failed, origin))
 		return false;
 	LoweringValueId dataBytes = scalarWrapperStorageSize(state, body, storageType, allocateShadow, origin);
@@ -1167,9 +1218,13 @@ bool scalarLowerShadowCreate(ScalarLoweringState* state, SemanticSignatureId bod
 		LoweringOpcode.COMPARE, LoweringOperationKind.NOT_EQUAL,
 		state.types.getPrimitive(SemanticPrimitiveKind.BOOL), LoweringValueCategory.SCALAR, dataCompare, 2);
 	if ((uint)data == 0 || (uint)dataPresent == 0
-		|| !scalarAppendWrapperConditionalBranch(state, body, allocateShadow, dataPresent, initialize, failed, origin)
+		|| !scalarAppendWrapperConditionalBranch(state, body, allocateShadow, dataPresent, initialize, shadowFailed, origin)
 		|| !scalarAppendWrapperVoid(state, body, failed, origin, LoweringOpcode.RETURN,
-			state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)instance), 1))
+			state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)nullPointer), 1))
+		return false;
+	if (!scalarAppendBaseDestroy(state, body, shadowFailed, origin, baseDestroy, instance, baseCreate)
+		|| !scalarAppendWrapperVoid(state, body, shadowFailed, origin, LoweringOpcode.RETURN,
+			state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)nullPointer), 1))
 		return false;
 	block = initialize;
 	bool dataLaidOut = false;
@@ -1259,6 +1314,8 @@ bool scalarLowerShadowCreate(ScalarLoweringState* state, SemanticSignatureId bod
 		// A native base create and hook have no body to lower.
 		if (!scalarSignatureIsNative(state, baseCreate))
 			lowerScalarDemand(state, baseCreate, LoweringDemandKind.DECLARED_DEPENDENCY, body);
+		if (!baseDestroy.isNone() && !scalarSignatureIsNative(state, baseCreate))
+			lowerScalarDemand(state, baseDestroy, LoweringDemandKind.DECLARED_DEPENDENCY, body);
 		if (!scalarSignatureIsNative(state, setter))
 			lowerScalarDemand(state, setter, LoweringDemandKind.DECLARED_DEPENDENCY, body);
 		if (!sourceBody.isNone())
