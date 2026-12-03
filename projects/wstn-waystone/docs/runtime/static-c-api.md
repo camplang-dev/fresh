@@ -19,7 +19,9 @@ NUL-terminated canonical signature, as specified by
 [native-library-v1](../targets/native-library-v1.md#signatures). Open checks the
 active image imports against the table before it returns a handle. Missing names,
 mismatched signatures, non-default C calling conventions, custom call specifications
-and unrenderable signatures or signatures containing `?` fail open. The host must
+and unrenderable signatures or signatures containing `?` fail open. In v1, callback
+parameters render with `?`, so an image importing a callback-bearing host function
+returns `WSTN_RUNTIME_UNCHECKABLE_SIGNATURE` at open. The host must
 keep each supplied function address valid for the handle's lifetime. Cast the
 function pointer to the field's `void (*)(void)` type for storage; the runtime
 does not call it through that type. The table and its strings are borrowed only
