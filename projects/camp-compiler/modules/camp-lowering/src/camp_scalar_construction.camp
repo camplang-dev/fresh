@@ -1,8 +1,7 @@
 namespace Camp;
 
 /// Allocates the object storage of a heap construction through the allocation
-/// context it runs in. A failed allocation is not checked here, so a null
-/// result still reaches the constructor call.
+/// context it runs in. The caller checks the returned pointer before initialization.
 LoweringValueId scalarAllocateThroughContext(
 	ScalarBodyState* state,
 	SemanticExecutableValueDescriptor value,
@@ -49,7 +48,8 @@ LoweringValueId scalarConstructThroughContext(
 	uint argumentCount,
 	LoweringBlockId block,
 	LoweringOriginId origin,
-	uint semanticIndex)
+	uint semanticIndex,
+	bool deferArguments = false)
 {
 	scalarPrepareAggregateLayouts(state.shared, storageType);
 	if (state.shared.failed)
@@ -74,17 +74,52 @@ LoweringValueId scalarConstructThroughContext(
 			scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
 		return (LoweringValueId)0;
 	}
-	if (!scalarBuildVirtualDispatchTable(state, block, origin, physicalStorageType, allocation))
+	LoweringBlockId initialize = block;
+	LoweringBlockId failed = default;
+	LoweringBlockId join = default;
+	if (value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP)
+	{
+		if (!scalarBranchOnNonNull(state, block, origin, allocation, value.getType(),
+			out initialize, out failed, out join))
+			return (LoweringValueId)0;
+		scalarEmitBranch(state, failed, join, origin);
+	}
+	if (!scalarBuildVirtualDispatchTable(state, initialize, origin, physicalStorageType, allocation))
 		return (LoweringValueId)0;
+	fixed LoweringValueId[128] deferred = default;
+	if (deferArguments)
+	{
+		SemanticSignatureDescriptor selected = state.shared.signatures.getSignature(value.getSelectedSignature());
+		argumentCount = 0;
+		for (uint argumentIndex = 0; argumentIndex < state.executable.getArgumentCount(); argumentIndex++)
+		{
+			SemanticExecutableArgumentDescriptor argument = state.executable.getArgument(argumentIndex);
+			if (argument.getCall() != value.getId()) continue;
+			if (!scalarAppendExpandedConstructionArgument(state, value, selected, argument,
+				initialize, origin, deferred[..], &argumentCount))
+				return (LoweringValueId)0;
+		}
+		argumentCount = scalarAppendCallCapabilities(state, value, selected, initialize,
+			deferred[..], argumentCount);
+		if (state.shared.failed)
+			return (LoweringValueId)0;
+		arguments = deferred[..];
+	}
 	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
 		(uint)constructor);
 	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)allocation);
 	for (uint emittedIndex = 0; emittedIndex < argumentCount; emittedIndex++)
 		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
 			(uint)arguments[emittedIndex]);
-	return scalarEmitValue(state, block, LoweringOpcode.CONSTRUCT, LoweringOperationKind.NONE,
+	LoweringValueId constructed = scalarEmitUnmappedValue(state, initialize, LoweringOpcode.CONSTRUCT,
 		value.getType(), scalarStorageValueCategory(state.shared, storageType), origin, first,
-		argumentCount + 2, semanticIndex);
+		argumentCount + 2);
+	if ((uint)constructed == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	if ((uint)join != 0)
+		scalarEmitBranch(state, initialize, join, origin);
+	state.values[semanticIndex] = allocation;
+	return allocation;
 }
 
 /// Reports whether [value] heap-constructs a shadow class inside an explicit allocation context.
@@ -408,6 +443,17 @@ internal LoweringValueId scalarLowerConstruction(
 			scalarFail(state.shared, CAPACITY_EXCEEDED, state.executable.getOwner());
 			return (LoweringValueId)0;
 		}
+		if (value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
+			&& !value.getWithinContext().isNone() && !scalarConstructsShadowInContext(state, value))
+		{
+			SymbolId constructor = scalarFindSymbol(state.shared, selectedSignature.getSymbol())
+				.getContract().getSourceOrigin();
+			SemanticSignatureId source = state.shared.signatures.findBySymbol(constructor);
+			if (!source.isNone() && state.shared.signatures.getSignature(source).getKind()
+					== SemanticCallableKind.CONSTRUCTOR && !scalarSignatureIsNative(state.shared, source))
+				return scalarConstructThroughContext(state, value, storageType, constructor, source,
+					default, 0, block, origin, semanticIndex, true);
+		}
 		for (uint argumentIndex = 0; argumentIndex < state.executable.getArgumentCount();
 			argumentIndex++)
 		{
@@ -461,6 +507,18 @@ internal LoweringValueId scalarLowerConstruction(
 				return scalarConstructThroughContext(state, value, storageType, constructor,
 					constructorSignature, arguments[..], argumentCount, block, origin,
 					semanticIndex);
+		}
+		if (value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
+			&& !value.getWithinContext().isNone()
+			&& value.getArgumentCount() == 0
+			&& state.shared.types.getType(storageType).getKind() == SemanticTypeKind.STRUCT)
+		{
+			scalarPrepareAggregateLayouts(state.shared, storageType);
+			LoweringValueId allocated = scalarAllocateThroughContext(state, value, storageType, block, origin);
+			if ((uint)allocated == 0 || state.shared.failed)
+				return (LoweringValueId)0;
+			state.values[semanticIndex] = allocated;
+			return allocated;
 		}
 		if (value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
 			&& !scalarRequireHeapAllocation(state.shared, state.executable.getOwner(), value.getLocation()))
@@ -667,6 +725,17 @@ internal LoweringValueId scalarLowerConstruction(
 	}
 	if ((uint)allocation == 0 || state.shared.failed)
 		return (LoweringValueId)0;
+	LoweringBlockId afterConstruction = default;
+	if (value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP)
+	{
+		LoweringBlockId initialize = default;
+		LoweringBlockId failed = default;
+		if (!scalarBranchOnNonNull(state, block, origin, allocation, value.getType(),
+			out initialize, out failed, out afterConstruction))
+			return (LoweringValueId)0;
+		scalarEmitBranch(state, failed, afterConstruction, origin);
+		block = initialize;
+	}
 	if (!erasedStorage && (value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
 			|| value.getStorageDuration() == SemanticExecutableStorageDuration.STACK
 			|| (value.getStorageDuration() == SemanticExecutableStorageDuration.DESTINATION
@@ -764,6 +833,8 @@ internal LoweringValueId scalarLowerConstruction(
 					return (LoweringValueId)0;
 			}
 		}
+		if ((uint)afterConstruction != 0)
+			scalarEmitBranch(state, block, afterConstruction, origin);
 		state.values[semanticIndex] = allocation;
 		return allocation;
 	}
@@ -774,12 +845,16 @@ internal LoweringValueId scalarLowerConstruction(
 		scalarRunCapabilityBaseConstructor(state, value, allocation, block, origin);
 		if (state.shared.failed)
 			return (LoweringValueId)0;
+		if ((uint)afterConstruction != 0)
+			scalarEmitBranch(state, block, afterConstruction, origin);
 		state.values[semanticIndex] = allocation;
 		return allocation;
 	}
 	SymbolId selected = scalarSelectedSymbol(state, value);
 	if ((uint)selected == 0)
 	{
+		if ((uint)afterConstruction != 0)
+			scalarEmitBranch(state, block, afterConstruction, origin);
 		state.values[semanticIndex] = allocation;
 		return allocation;
 	}
@@ -819,9 +894,15 @@ internal LoweringValueId scalarLowerConstruction(
 	for (uint writeArgumentIndex = 0; writeArgumentIndex < argumentCount; writeArgumentIndex++)
 		state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
 			(uint)arguments[writeArgumentIndex]);
-	return scalarEmitValue(state, block, LoweringOpcode.CONSTRUCT,
-		LoweringOperationKind.NONE, value.getType(), scalarStorageValueCategory(state.shared,
-			storageType), origin, first, argumentCount + 2, semanticIndex);
+	LoweringValueId constructed = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTRUCT,
+		value.getType(), scalarStorageValueCategory(state.shared, storageType), origin, first,
+		argumentCount + 2);
+	if ((uint)constructed == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	if ((uint)afterConstruction != 0)
+		scalarEmitBranch(state, block, afterConstruction, origin);
+	state.values[semanticIndex] = allocation;
+	return allocation;
 }
 
 /// Returns the instance field of [structType] at declaration position [ordinal].
