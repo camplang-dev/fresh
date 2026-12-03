@@ -249,6 +249,77 @@ internal void validateSemanticLocalReads(SemanticBodyBindState* state)
 	}
 }
 
+/// Reports an `out` parameter that is not assigned on every path to a `return` or to the end of the body.
+/// @remarks Each `return` of the function (not of a lambda in it) reads every `out` parameter at its last
+/// character, and a body that can reach its end reads them at the end, with the dominance rules that govern a
+/// read of a local after an `out` argument: an assignment behind the right operand of `&&` or `||`, or in one
+/// arm of `?:`, does not count. An expression body returns its expression.
+internal void validateSemanticOutParameters(SemanticBodyBindState* state)
+{
+	if (state.record().summary.generatorBody || state.body.kind == SyntaxNodeKind.NONE)
+		return;
+	LexedDocument* document = state.tree.getLexedDocument();
+	uint outCount = 0;
+	for (uint index = 0; index < state.locals.count; index++)
+		if (bodyIsOutParameter(state, state.locals.at(index)))
+			outCount++;
+	if (outCount == 0)
+		return;
+	uint bodyEnd = state.body.span.start + state.body.span.length;
+	if (state.body.kind == SyntaxNodeKind.EXPRESSION_METHOD_BODY)
+	{
+		TextSpan read = { bodyEnd - 1, 1 };
+		if (!bodyOutParametersAssigned(state, document, read))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.OUT_PARAMETER_UNASSIGNED, state.body.span);
+		return;
+	}
+	uint first = 0;
+	uint end = 0;
+	state.tree.nodeIndexWindow(state.body.span, out first, out end);
+	for (uint index = first; index < end; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node) || node.kind != SyntaxNodeKind.KEYWORD_STATEMENT
+			|| !bodyKeywordEquals(state.tree, node, "return")
+			|| !bodySpanContains(state.body.span, node.span)
+			|| semanticAwaitInsideLambda(state.tree, node, state.body))
+			continue;
+		TextSpan read = { node.span.start + node.span.length - 1, 1 };
+		if (!bodyOutParametersAssigned(state, document, read))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.OUT_PARAMETER_UNASSIGNED, node.span);
+	}
+	if (bodyCanReachEnd(state.tree, state.body))
+	{
+		TextSpan read = { bodyEnd - 1, 1 };
+		if (!bodyOutParametersAssigned(state, document, read))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.OUT_PARAMETER_UNASSIGNED, state.body.span);
+	}
+}
+
+/// Reports whether [local] is an `out` parameter of the function whose body is bound.
+bool bodyIsOutParameter(SemanticBodyBindState* state, SemanticLocalRecord* local)
+{
+	if (local.parameterOrdinal == 0 || local.lambdaParameter || local.scopeEnd != uint.MAX
+		|| local.parameterOrdinal > state.signature.parameterCount)
+		return false;
+	SemanticParameterDescriptor parameter = state.signatures.getParameter(state.signature.id,
+		local.parameterOrdinal - 1);
+	return parameter.kind == SemanticParameterKind.VALUE
+		&& ((uint)parameter.flags & (uint)SemanticParameterFlags.OUT) != 0;
+}
+
+/// Reports whether every `out` parameter is assigned at [read].
+bool bodyOutParametersAssigned(SemanticBodyBindState* state, LexedDocument* document, TextSpan read)
+{
+	for (uint index = 0; index < state.locals.count; index++)
+	{
+		SemanticLocalRecord local = (*state.locals.at(index));
+		if (bodyIsOutParameter(state, &local) && !bodyLocalHasDominatingAssignment(state, document, local, read))
+			return false;
+	}
+	return true;
+}
+
 /// Reports a generator body that contains no `yield` or `yield break;` statement, at the opening
 /// brace of the body.
 internal void validateSemanticGeneratorYield(SemanticBodyBindState* state)
@@ -737,26 +808,80 @@ bool bodyOutGuardDominates(SemanticBodyBindState* state, LexedDocument* document
 				&& bodyAssignmentDominates(tree, state.body, assignment, read, completed);
 		}
 		if (called)
-		{
-			if (parent.kind == SyntaxNodeKind.BINARY_EXPRESSION)
-				outcomes = bodyOutBinaryOutcomes(tree, parent, child, outcomes);
-			else if (parent.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
-				outcomes = child.id == bodyFirstDirectNode(tree, parent).id && outcomes == BODY_OUT_ALWAYS
-					? BODY_OUT_ALWAYS : 0;
-			else if (parent.kind == SyntaxNodeKind.UNARY_EXPRESSION)
-			{
-				SyntaxNodeDescriptor prefix = bodyDirectNode(tree, parent, SyntaxNodeKind.UNARY_PREFIX, 0);
-				if (tree.getNodeOperator(prefix.id) == SyntaxOperator.LOGICAL_NOT)
-					outcomes = (outcomes & BODY_OUT_WHEN_FALSE) << 1 | (outcomes & BODY_OUT_WHEN_TRUE) >> 1;
-				else if (outcomes != BODY_OUT_ALWAYS)
-					outcomes = 0;
-			}
-			else if (parent.kind != SyntaxNodeKind.PARENTHESIZED_EXPRESSION
-				&& parent.kind != SyntaxNodeKind.BINARY_EXPRESSION_PART && outcomes != BODY_OUT_ALWAYS)
-				outcomes = 0;
-		}
+			outcomes = bodyOutAscend(state, document, assignment, parent, child, outcomes);
 		called = called || parent.kind == SyntaxNodeKind.CALL_POSTFIX;
 		child = parent;
+	}
+	return false;
+}
+
+/// The results of an expression for which the call of an `out` argument has run, once its value passes up through
+/// [parent] from [child]: [outcomes] holds the results of [child] for which the call ran, and the answer those of
+/// [parent]. The arm of a `?:` keeps the call only where the other arm assigns the same variable too.
+uint bodyOutAscend(SemanticBodyBindState* state, LexedDocument* document, TextSpan assignment,
+	SyntaxNodeDescriptor parent, SyntaxNodeDescriptor child, uint outcomes)
+{
+	SyntaxTree* tree = state.tree;
+	if (parent.kind == SyntaxNodeKind.BINARY_EXPRESSION)
+		return bodyOutBinaryOutcomes(tree, parent, child, outcomes);
+	if (parent.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+	{
+		if (child.id == bodyFirstDirectNode(tree, parent).id)
+			return outcomes == BODY_OUT_ALWAYS ? BODY_OUT_ALWAYS : 0;
+		SyntaxNodeDescriptor thenArm = expressionNthChildExpression(tree, parent, 1);
+		SyntaxNodeDescriptor elseArm = expressionNthChildExpression(tree, parent, 2);
+		SyntaxNodeDescriptor other = child.id == thenArm.id ? elseArm : thenArm;
+		return outcomes == BODY_OUT_ALWAYS && bodyOutArmAssigns(state, document, assignment, other)
+			? BODY_OUT_ALWAYS : 0;
+	}
+	if (parent.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+	{
+		SyntaxNodeDescriptor prefix = bodyDirectNode(tree, parent, SyntaxNodeKind.UNARY_PREFIX, 0);
+		if (tree.getNodeOperator(prefix.id) == SyntaxOperator.LOGICAL_NOT)
+			return (outcomes & BODY_OUT_WHEN_FALSE) << 1 | (outcomes & BODY_OUT_WHEN_TRUE) >> 1;
+		return outcomes != BODY_OUT_ALWAYS ? 0 : outcomes;
+	}
+	if (parent.kind != SyntaxNodeKind.PARENTHESIZED_EXPRESSION && parent.kind != SyntaxNodeKind.BINARY_EXPRESSION_PART
+		&& outcomes != BODY_OUT_ALWAYS)
+		return 0;
+	return outcomes;
+}
+
+/// Reports whether the arm [arm] of a `?:` assigns the variable that the `out` argument at [assignment] names:
+/// an `out` argument of that name whose call runs whenever the arm does.
+bool bodyOutArmAssigns(SemanticBodyBindState* state, LexedDocument* document, TextSpan assignment,
+	SyntaxNodeDescriptor arm)
+{
+	if (arm.id == (SyntaxId)0)
+		return false;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] text = default;
+	uint length = 0;
+	if (state.tree.copySource(assignment, text, out length) != OperationStatus.OK)
+		return false;
+	const char[] name = text[..length];
+	uint tokenEnd = bodyTokenIndexAtOrAfter(document, arm.span.start + arm.span.length);
+	for (uint index = bodyNameFirst(state, name, bodyTokenIndexAtOrAfter(document, arm.span.start));
+		index < tokenEnd; index = bodyNameAfter(state, index))
+	{
+		SyntaxToken token = default;
+		if (!document.getToken(index, out token) || !bodySpanContains(arm.span, token.span)
+			|| !bodyTokenEquals(state.tree, token, name) || !bodyTokenIsOutArgument(state.tree, document, index))
+			continue;
+		SyntaxNodeDescriptor child = bodyInnermostNodeAt(state.tree, token.span);
+		uint outcomes = BODY_OUT_ALWAYS;
+		bool called = false;
+		for (; child.id != (SyntaxId)0 && child.id != arm.id; child = state.tree.getParent(child.id))
+		{
+			SyntaxNodeDescriptor parent = state.tree.getParent(child.id);
+			if (parent.id == (SyntaxId)0 || parent.kind == SyntaxNodeKind.LAMBDA_EXPRESSION
+				|| bodyIsStatementKind(parent.kind))
+				break;
+			if (called)
+				outcomes = bodyOutAscend(state, document, token.span, parent, child, outcomes);
+			called = called || parent.kind == SyntaxNodeKind.CALL_POSTFIX;
+		}
+		if (child.id == arm.id && called && outcomes == BODY_OUT_ALWAYS)
+			return true;
 	}
 	return false;
 }
