@@ -2,6 +2,341 @@ requires (TEST_MODULE);
 
 namespace Wstn;
 
+// Deny one specific allocation while letting the rest of the runtime proceed.
+escaped sealed class RuntimeAllocationFailureProbe: Allocator
+{
+	nuint deniedSize;
+	uint denied;
+	uint live;
+	uint attempts;
+	uint failAt;
+
+	RuntimeAllocationFailureProbe(nuint deniedSize) { this.deniedSize = deniedSize; }
+
+	escaped void* alloc(nuint size): Allocator
+	{
+		this.attempts++;
+		if (size == this.deniedSize || (this.failAt != 0 && this.attempts == this.failAt))
+		{
+			this.denied++;
+			return null;
+		}
+		void* pointer = malloc(size);
+		if (pointer != null)
+			this.live++;
+		return (escaped void*)pointer;
+	}
+
+	escaped void* realloc(void* pointer, nuint size): Allocator
+	{
+		this.attempts++;
+		if (size == this.deniedSize || (this.failAt != 0 && this.attempts == this.failAt))
+		{
+			this.denied++;
+			return null;
+		}
+		void* result = Std::realloc(pointer, size);
+		if (pointer == null && result != null)
+			this.live++;
+		else if (pointer != null && size == 0 && result == null)
+			this.live--;
+		return (escaped void*)result;
+	}
+	void free(void* pointer): Allocator
+	{
+		if (pointer != null)
+			this.live--;
+		Std::free(pointer);
+	}
+}
+
+// Intentionally return only eight-byte alignment to exercise region alignment and matching frees.
+escaped sealed class RuntimeAlignmentProbe: Allocator
+{
+	uint live;
+
+	escaped void* alloc(nuint size): Allocator
+	{
+		byte* raw = (byte*)malloc(size + 8);
+		if (raw == null)
+			return null;
+		this.live++;
+		return (escaped void*)((nuint)raw + 8);
+	}
+	escaped void* realloc(void* pointer, nuint size): Allocator => null;
+	void free(void* pointer): Allocator
+	{
+		if (pointer == null)
+			return;
+		this.live--;
+		Std::free((void*)((nuint)pointer - 8));
+	}
+}
+
+@test void wirRuntimeRegionsUseAndAlignTheRetainedAllocator(within Allocator* allocator, thrown Assertion*)
+{
+	RuntimeAlignmentProbe* probe = new RuntimeAlignmentProbe() finally delete;
+	Allocator* custom = (escaped Allocator*)probe;
+	WirRuntimeRegion region = default;
+	setRuntimeRegionAllocator(&region, custom);
+	long first = allocateRuntimeRegion(&region, 65536);
+	long second = allocateRuntimeRegion(&region, 65537);
+	assert(first != 0 && second != 0);
+	assert(((ulong)first & 15) == 0 && ((ulong)second & 15) == 0);
+	assert(probe.live == 2);
+	releaseRuntimeRegion(&region);
+	assert(probe.live == 0);
+}
+
+@test void wirRuntimeLoadCleansUpEveryAllocationFailure(within Allocator* allocator, thrown Assertion*)
+{
+	WirEmitter* emitter = new WirEmitter() finally delete;
+	emitter.beginModule({ true });
+	WirTypeId intType = emitter.addPrimitiveType(C_INT);
+	WirConstLiteralId initial = emitter.addIntLiteral(intType, 7);
+	WirConstExprId initializer = emitter.addLiteralExpr(initial, intType);
+	emitter.addGlobal(emitter.addString("value"), intType, initializer);
+	WirFunctionId mainFunction = addMain(emitter, intType, 1);
+	emitter.emit(makeWirABx(LOAD_GLOBAL, 0, 1));
+	emitter.emit(makeWirABC(RET, 0, 0, 0));
+	emitter.finishFunction();
+	WirEmitResult emitted = emitter.finish();
+	finally delete emitted.bytes;
+	assert(emitted.succeeded());
+	RuntimeAllocationFailureProbe* probe = new RuntimeAllocationFailureProbe(nuint.MAX) finally delete;
+	Allocator* failing = (escaped Allocator*)probe;
+	WirRuntimeInstanceCreateResult created = within (failing) WirRuntimeInstance.begin();
+	assert(created.succeeded());
+	uint baseline = probe.live;
+	bool reachedSuccess = false;
+	for (uint attempt = 1; attempt <= 128; attempt++)
+	{
+		probe.attempts = 0;
+		probe.denied = 0;
+		probe.failAt = attempt;
+		WirLoadedModuleCreateResult loaded = created.runtime.load(emitted.bytes, makeWirHostTarget());
+		if (probe.denied == 0)
+		{
+			assert(loaded.succeeded());
+			within (failing) delete loaded.module;
+			reachedSuccess = true;
+		}
+		else
+		{
+			assert(!loaded.succeeded());
+			assert(loaded.module == null);
+		}
+		assert(probe.live == baseline);
+		if (reachedSuccess)
+			break;
+	}
+	assert(reachedSuccess);
+	within (failing) delete created.runtime;
+	assert(probe.live == 0);
+}
+
+@test void wirRuntimeRunCleansUpEveryAllocationFailure(within Allocator* allocator, thrown Assertion*)
+{
+	WirEmitter* emitter = new WirEmitter() finally delete;
+	emitter.beginModule({ true });
+	WirTypeId intType = emitter.addPrimitiveType(C_INT);
+	WirFunctionId mainFunction = addMain(emitter, intType, 1);
+	emitter.addLocalObject(mainFunction, intType, 0);
+	emitter.emit(makeWirAsBx(LDI16, 0, 7));
+	emitter.emit(makeWirABC(RET, 0, 0, 0));
+	emitter.finishFunction();
+	WirEmitResult emitted = emitter.finish();
+	finally delete emitted.bytes;
+	assert(emitted.succeeded());
+	WirRuntimeLoadResult[] loaded = new WirRuntimeLoadResult[1] finally delete;
+	finally disposeWirRuntimeModule(&loaded[0].module);
+	loadWirRuntimeModuleInto(emitted.bytes, makeWirHostTarget(), &loaded[0]);
+	assert(loaded[0].succeeded());
+	RuntimeAllocationFailureProbe* probe = new RuntimeAllocationFailureProbe(nuint.MAX) finally delete;
+	Allocator* failing = (escaped Allocator*)probe;
+	bool reachedSuccess = false;
+	for (uint attempt = 1; attempt <= 128; attempt++)
+	{
+		probe.attempts = 0;
+		probe.denied = 0;
+		probe.failAt = attempt;
+		WirRuntimeResult result = within (failing) runWirRuntimeModule(
+			&loaded[0].module, { mainFunction.raw(), 16 });
+		if (probe.denied == 0)
+		{
+			assert(result.succeeded() && result.returnValue == 7);
+			reachedSuccess = true;
+		}
+		else
+			assert(!result.succeeded());
+		assert(probe.live == 0);
+		if (reachedSuccess)
+			break;
+	}
+	assert(reachedSuccess);
+	WirRuntimeResult retried = runWirRuntimeModule(&loaded[0].module, { mainFunction.raw(), 16 });
+	assert(retried.succeeded() && retried.returnValue == 7);
+}
+
+@test void wirRuntimeLoadReleasesPartialStorageOnAllocationFailure(within Allocator* allocator, thrown Assertion*)
+{
+	WirEmitter* emitter = new WirEmitter() finally delete;
+	emitter.beginModule({ true });
+	WirTypeId intType = emitter.addPrimitiveType(C_INT);
+	WirConstLiteralId initial = emitter.addIntLiteral(intType, 7);
+	WirConstExprId initializer = emitter.addLiteralExpr(initial, intType);
+	emitter.addGlobal(emitter.addString("value"), intType, initializer);
+	WirFunctionId mainFunction = addMain(emitter, intType, 1);
+	emitter.addLocalObject(mainFunction, intType, 0);
+	emitter.emit(makeWirABx(LOAD_GLOBAL, 0, 1));
+	emitter.emit(makeWirABC(RET, 0, 0, 0));
+	emitter.finishFunction();
+	WirEmitResult emitted = emitter.finish();
+	finally delete emitted.bytes;
+	assert(emitted.succeeded());
+	RuntimeAllocationFailureProbe* probe = new RuntimeAllocationFailureProbe(nuint.MAX) finally delete;
+	Allocator* failing = (escaped Allocator*)probe;
+	WirRuntimeInstanceCreateResult created = within (failing) WirRuntimeInstance.begin();
+	assert(created.succeeded());
+	uint baseline = probe.live;
+	probe.deniedSize = emitted.bytes.length;
+	WirLoadedModuleCreateResult failed = created.runtime.load(emitted.bytes, makeWirHostTarget());
+	assert(failed.status == ALLOCATION_FAILED && failed.module == null);
+	assert(probe.denied == 1 && probe.live == baseline);
+	probe.deniedSize = sizeof(WirRuntimeLoadResult);
+	failed = created.runtime.load(emitted.bytes, makeWirHostTarget());
+	assert(failed.status == ALLOCATION_FAILED && failed.module == null);
+	assert(probe.denied == 2 && probe.live == baseline);
+	probe.deniedSize = 65551;
+	failed = created.runtime.load(emitted.bytes, makeWirHostTarget());
+	assert(failed.status == ALLOCATION_FAILED && failed.module == null);
+	assert(probe.denied == 3 && probe.live == baseline);
+	probe.deniedSize = nuint.MAX;
+	WirLoadedModuleCreateResult loaded = created.runtime.load(emitted.bytes, makeWirHostTarget());
+	assert(loaded.succeeded());
+	WirExecutionCreateResult execution = loaded.module.createExecution();
+	assert(execution.succeeded());
+	probe.deniedSize = 65551;
+	WirRuntimeResult run = execution.execution.call({ mainFunction.raw(), 16 });
+	assert(probe.denied == 4 && run.trapped && run.trap.code == RESOURCE_LIMIT);
+	within (failing) delete execution.execution;
+	within (failing) delete loaded.module;
+	assert(probe.live == baseline);
+	within (failing) delete created.runtime;
+	assert(probe.live == 0);
+}
+
+@test void wirRuntimeLinkReportsFailedBindingStorage(within Allocator* allocator, thrown Assertion*)
+{
+	WirEmitter* emitter = new WirEmitter() finally delete;
+	emitter.beginModule({ true });
+	WirTypeId intType = emitter.addPrimitiveType(C_INT);
+	WirFunctionId entry = addMain(emitter, intType, 1);
+	emitter.emit(makeWirAsBx(LDI16, 0, 7));
+	emitter.emit(makeWirABC(RET, 0, 0, 0));
+	emitter.finishFunction();
+	WirEmitResult emitted = emitter.finish();
+	finally delete emitted.bytes;
+	assert(emitted.succeeded());
+	WirRuntimeInstanceCreateResult runtime = WirRuntimeInstance.begin();
+	assert(runtime.succeeded());
+	finally delete runtime.runtime;
+	WirRuntimeBindingIdentity identity = runtimeLinkTestIdentity();
+	WirRuntimeModuleInput[] inputs = { { "base", emitted.bytes, MAPPED, null, identity, entry.raw() } };
+	WirRuntimeLinkRequest request = { inputs, identity, default, makeWirHostTarget() };
+	RuntimeAllocationFailureProbe* probe = new RuntimeAllocationFailureProbe(sizeof(WirBindResult)) finally delete;
+	Allocator* failing = (escaped Allocator*)probe;
+	WirRuntimeLinkResult failed = within (failing) linkWirRuntimeModulesInContext(runtime.runtime, &request);
+	assert(probe.denied == 1);
+	assert(failed.status == ALLOCATION_FAILED && failed.program == null && failed.diagnostic == RESOURCE_LIMIT);
+	assert(probe.live == 0);
+}
+
+@test void wirRuntimeLogDiscardsTextWhenAllocationFails(within Allocator* allocator, thrown Assertion*)
+{
+	byte[] text = { (byte)'a', (byte)0 };
+	long address = (long)(nuint)text.elements;
+	TestLogSink* sink = new TestLogSink() finally delete;
+	RuntimeAllocationFailureProbe* probe = new RuntimeAllocationFailureProbe(7) finally delete;
+	Allocator* failing = (escaped Allocator*)probe;
+	within (failing) executeRuntimeLogUtf8Z(null, sink.sink, address, 4);
+	assert(probe.denied == 1 && sink.getCallCount() == 0);
+	probe.deniedSize = 8;
+	within (failing) executeRuntimeLogUtf8Array(null, sink.sink, address, 1, 4);
+	assert(probe.denied == 2 && sink.getCallCount() == 0 && probe.live == 0);
+	executeRuntimeLogUtf8Z(null, sink.sink, address, 4);
+	assert(sink.getCallCount() == 1 && sink.matches("a"));
+}
+
+@test void wirRuntimeFormatReportsAllocationFailure(within Allocator* allocator, thrown Assertion*)
+{
+	byte[] format = { (byte)'x', (byte)0 };
+	WirNativeImportCall call = default;
+	call.arguments[0] = (long)(nuint)format.elements;
+	call.argumentCount = 1;
+	RuntimeAllocationFailureProbe* probe = new RuntimeAllocationFailureProbe(nuint.MAX) finally delete;
+	Allocator* failing = (escaped Allocator*)probe;
+	for (uint failure = 1; failure <= 2; failure++)
+	{
+		probe.failAt = failure;
+		probe.attempts = 0;
+		probe.denied = 0;
+		WirRuntimeResult result = default;
+		char[] rendered = within (failing) renderRuntimeFormat(null, &call, 1, &result, (WirFunctionId)1, 0);
+		assert(probe.denied == 1 && result.trapped && result.trap.code == RESOURCE_LIMIT);
+		assert(rendered.elements == null && probe.live == 0);
+	}
+}
+
+@test void wirRuntimeReportsFailedFrameAllocationAndCanRunAgain(within Allocator* allocator, thrown Assertion*)
+{
+	WirEmitter* emitter = new WirEmitter() finally delete;
+	emitter.beginModule({ true });
+	WirTypeId intType = emitter.addPrimitiveType(C_INT);
+	WirFunctionId mainFunction = addMain(emitter, intType, 1);
+	emitter.emit(makeWirAsBx(LDI16, 0, 7));
+	emitter.emit(makeWirABC(RET, 0, 0, 0));
+	emitter.finishFunction();
+	WirEmitResult emitted = emitter.finish();
+	finally delete emitted.bytes;
+	assert(emitted.succeeded());
+	WirRuntimeLoadResult[] loaded = new WirRuntimeLoadResult[1] finally delete;
+	finally disposeWirRuntimeModule(&loaded[0].module);
+	loadWirRuntimeModuleInto(emitted.bytes, makeWirHostTarget(), &loaded[0]);
+	assert(loaded[0].succeeded());
+
+	RuntimeAllocationFailureProbe* probe = new RuntimeAllocationFailureProbe(
+		sizeof(WirRuntimeExecutionFrame) * 16) finally delete;
+	Allocator* failing = (escaped Allocator*)probe;
+	WirRuntimeResult failed = within (failing) runWirRuntimeModule(&loaded[0].module, { mainFunction.raw(), 16 });
+	assert(probe.denied == 1);
+	assert(!failed.succeeded() && failed.trap.code == RESOURCE_LIMIT);
+	WirRuntimeResult retried = runWirRuntimeModule(&loaded[0].module, { mainFunction.raw(), 16 });
+	assert(retried.succeeded() && retried.returnValue == 7);
+
+	WirRuntimeDebugController debug = default;
+	initializeRuntimeDebugController(&debug);
+	WirRuntimeDebugStatus status = within (failing) startWirRuntimeDebugExecution(
+		&loaded[0].module, &debug, { mainFunction.raw(), 16 }, null);
+	assert(status == OK && probe.denied == 2);
+	assert(debug.runtimeResult.trapped && debug.runtimeResult.trap.code == RESOURCE_LIMIT);
+	assert(debug.stopReason == TRAP && debug.frameCount == 0);
+	status = startWirRuntimeDebugExecution(&loaded[0].module, &debug, { mainFunction.raw(), 16 }, null);
+	assert(status == OK && debug.runtimeResult.succeeded() && debug.runtimeResult.returnValue == 7);
+
+	probe.deniedSize = sizeof(WirRuntimeContext);
+	WirRuntime runtime = default;
+	WirRuntimeResult failedContext = within (failing) runtime.run(
+		loaded[0].module.image, &loaded[0].module.bound, { mainFunction.raw(), 16 });
+	assert(probe.denied == 3);
+	assert(!failedContext.succeeded() && failedContext.trap.code == RESOURCE_LIMIT);
+	WirRuntimeHost host = default;
+	failedContext = within (failing) runtime.runWithHost(
+		loaded[0].module.image, &loaded[0].module.bound, { mainFunction.raw(), 16 }, host);
+	assert(probe.denied == 4);
+	assert(!failedContext.succeeded() && failedContext.trap.code == RESOURCE_LIMIT);
+}
+
 @test void wirRuntimeRunsScalarReturn(within Allocator* allocator, thrown Assertion*)
 {
 	WirEmitter* emitter = new WirEmitter();
