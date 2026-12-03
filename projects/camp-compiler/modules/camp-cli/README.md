@@ -152,12 +152,18 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   again. The tree is complete when its stamp exists: it is written beside the final directory and moved into place, and the
   stamp comes last. A build never writes an object or a log into it. `-o` does not apply and `run --target c99` has nothing to
   run.
-- `--target host` or a target of the catalog: a native program. `build` makes the tree as above, compiles and links it with the
-  target's C toolchain and puts the executable at the top of `bin/<target>[_<flags>]_<PROFILE>/` (`-o` names the file
-  instead); the objects, the libraries and the tool logs are in that folder's `build/`. `run` builds the program and runs it
-  with this process's streams; its exit status is the command's. A failed or cancelled build leaves no program there, and a
-  missing toolchain is an error that names `campc run`, which runs the program without one. Not available yet (B10N.8): a
-  target other than the host's, a library, `--arg`, `-l`/`-f`, and `test` and `cover` for any native target.
+- `--target host` or a target of the catalog: a native program or library. `build` makes the tree as above, compiles and links
+  it with the target's C toolchain and puts the artifact at the top of `bin/<target>[_<flags>]_<PROFILE>/` (`-o` names the
+  file instead). The objects, the libraries of referenced modules and the tool logs are in that folder's `build/`, and the
+  artifact is built in `build/product/` and moved to its place when the toolchain has succeeded, so a module may be named
+  `lib` or `obj`; one named `build` is refused, because its file would be that folder. A program is `<name>` (`<name>.exe` for
+  Windows). A library (`--artifact static` or `shared`) is `lib<name>.a` (`<name>.lib` for Windows), `lib<name>.dylib` or
+  `lib<name>.so` (`<name>.dll`, with its import library `<name>.lib`), published with its public header `<name>.h` beside it.
+  A shared library holds the modules it references, the standard library among them. A static library holds one image, so it
+  cannot reference other modules yet and needs `--nostdlib`. `run` builds a program and runs it with this process's streams;
+  its exit status is the command's. A failed or cancelled build leaves no artifact there, and a missing toolchain is an error
+  that names `campc run`, which runs the program without one. Not available yet (B10N.8): a target other than the host's,
+  `--arg`, `-l`/`-f`, a static library that references other modules, and `test` and `cover` for any native target.
 
 The output root is `bin` beside the build file, or the build file's `--out-dir`; it holds only generated files and is safe to
 delete. Every target has a folder in it, named as the bootstrap names artifact folders:
