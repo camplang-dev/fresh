@@ -722,6 +722,10 @@ bool bodyOutGuardDominates(SemanticBodyBindState* state, LexedDocument* document
 		// The body of a lambda does not run where the lambda is written.
 		if (parent.kind == SyntaxNodeKind.LAMBDA_EXPRESSION)
 			return false;
+		// A read in the expression that holds the call sees the call only where it has run.
+		if (called && !bodyIsStatementKind(parent.kind) && parent.kind != SyntaxNodeKind.CONDITION_CLAUSE
+			&& bodySpanContains(parent.span, read))
+			return bodyOutSharedExpressionAssigned(tree, parent, child, read, outcomes);
 		if (bodyIsStatementKind(parent.kind))
 		{
 			// An `out` argument outside a statement header is assigned after its statement only where its call
@@ -865,6 +869,138 @@ uint bodyOutBinaryOutcomes(SyntaxTree* tree, SyntaxNodeDescriptor binary, Syntax
 		}
 	}
 	return first == 0 && semanticExecutableBinaryPart(tree, binary, last).id == (SyntaxId)0 ? outcomes : 0;
+}
+
+/// Reports whether the call of an `out` argument that [child] holds has run where [read] is read, when [expression]
+/// is the smallest expression that holds both and [outcomes] holds the results of [child] for which the call ran.
+/// The operands of a binary chain run left to right, and the right operand of `&&` or `||` only for some results of
+/// the left; the arms of `?:` run after its condition, the first for a true one.
+bool bodyOutSharedExpressionAssigned(SyntaxTree* tree, SyntaxNodeDescriptor expression, SyntaxNodeDescriptor child,
+	TextSpan read, uint outcomes)
+{
+	if (expression.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+	{
+		if (child.id != bodyFirstDirectNode(tree, expression).id)
+			return false;
+		uint required = bodySpanContains(bodyLastDirectNode(tree, expression).span, read)
+			? BODY_OUT_WHEN_FALSE : BODY_OUT_WHEN_TRUE;
+		return (outcomes & required) == required;
+	}
+	if (expression.kind != SyntaxNodeKind.BINARY_EXPRESSION)
+		return outcomes == BODY_OUT_ALWAYS;
+	SyntaxNodeDescriptor readChild = bodyInnermostNodeAt(tree, read);
+	while (readChild.id != (SyntaxId)0 && tree.getParent(readChild.id).id != expression.id)
+		readChild = tree.getParent(readChild.id);
+	if (readChild.id == (SyntaxId)0)
+		return true;
+	uint callOperand = bodyOutOperandIndex(tree, expression, child);
+	uint readOperand = bodyOutOperandIndex(tree, expression, readChild);
+	uint last = 0;
+	while (semanticExecutableBinaryPart(tree, expression, last).id != (SyntaxId)0)
+		last++;
+	if (callOperand >= BODY_OUT_MAX_OPERANDS || readOperand >= BODY_OUT_MAX_OPERANDS || last >= BODY_OUT_MAX_OPERANDS)
+		return true;
+	if (callOperand >= readOperand)
+		return false;
+	fixed uint[BODY_OUT_MAX_RUNS] runs = default;
+	uint count = bodyOutChainRuns(tree, expression, 0, last, callOperand, outcomes, runs[..BODY_OUT_MAX_RUNS]);
+	if (count > BODY_OUT_MAX_RUNS)
+		return true;
+	// Every way the chain can run that reaches the read must have run the call.
+	for (uint index = 0; index < count; index++)
+		if (((runs[index] >> readOperand) & 1) != 0 && (runs[index] & BODY_OUT_ASSIGNED) == 0)
+			return false;
+	return true;
+}
+
+inline uint BODY_OUT_MAX_OPERANDS = 30;
+inline uint BODY_OUT_MAX_RUNS = 32;
+inline uint BODY_OUT_RESULT_TRUE = 0x80000000;
+inline uint BODY_OUT_ASSIGNED = 0x40000000;
+
+/// Returns the index of the operand of the binary chain [binary] that [child] is, or 0xFFFFFFFF.
+uint bodyOutOperandIndex(SyntaxTree* tree, SyntaxNodeDescriptor binary, SyntaxNodeDescriptor child)
+{
+	if (child.kind != SyntaxNodeKind.BINARY_EXPRESSION_PART)
+		return 0;
+	for (uint part = 0; semanticExecutableBinaryPart(tree, binary, part).id != (SyntaxId)0; part++)
+		if (semanticExecutableBinaryPart(tree, binary, part).id == child.id)
+			return part + 1;
+	return 0xFFFFFFFF;
+}
+
+/// Lists how the operands [low] to [high] of a binary chain can run, grouped by precedence as the parser groups
+/// them: each entry has a bit for each operand that ran, [BODY_OUT_RESULT_TRUE] when the group's result is true, and
+/// [BODY_OUT_ASSIGNED] when the operand [callOperand] ran and its result is one of [outcomes], so its call ran.
+/// Operands of an operator other than `&&` and `||` always run, and either result is possible. Returns the number
+/// of entries, or more than [BODY_OUT_MAX_RUNS] when they do not fit.
+uint bodyOutChainRuns(SyntaxTree* tree, SyntaxNodeDescriptor binary, uint low, uint high, uint callOperand,
+	uint outcomes, uint[] runs)
+{
+	uint andPrecedence = semanticExecutableOperatorPrecedence(SemanticExecutableOperator.LOGICAL_AND);
+	uint orPrecedence = semanticExecutableOperatorPrecedence(SemanticExecutableOperator.LOGICAL_OR);
+	// The operator that binds loosest, the last of equals, is the one that joins the two sides.
+	uint split = 0;
+	uint loosest = 0xFFFFFFFF;
+	for (uint operand = low + 1; operand <= high; operand++)
+	{
+		uint precedence = bodyOutBinaryPrecedence(tree, binary, operand - 1);
+		if (precedence <= loosest)
+		{
+			loosest = precedence;
+			split = operand;
+		}
+	}
+	if (split == 0 || (loosest != andPrecedence && loosest != orPrecedence))
+	{
+		uint all = 0;
+		for (uint operand = low; operand <= high; operand++)
+			all |= (uint)1 << operand;
+		bool holdsCall = callOperand >= low && callOperand <= high;
+		// A call inside a larger group has run for either result only when it always ran.
+		bool assignedFalse = holdsCall && (low == high ? (outcomes & BODY_OUT_WHEN_FALSE) != 0 : outcomes == BODY_OUT_ALWAYS);
+		bool assignedTrue = holdsCall && (low == high ? (outcomes & BODY_OUT_WHEN_TRUE) != 0 : outcomes == BODY_OUT_ALWAYS);
+		if (runs.length < 2)
+			return BODY_OUT_MAX_RUNS + 1;
+		runs[0] = all | (assignedFalse ? BODY_OUT_ASSIGNED : 0);
+		runs[1] = all | BODY_OUT_RESULT_TRUE | (assignedTrue ? BODY_OUT_ASSIGNED : 0);
+		return 2;
+	}
+	fixed uint[BODY_OUT_MAX_RUNS] left = default;
+	fixed uint[BODY_OUT_MAX_RUNS] right = default;
+	uint leftCount = bodyOutChainRuns(tree, binary, low, split - 1, callOperand, outcomes, left[..BODY_OUT_MAX_RUNS]);
+	uint rightCount = bodyOutChainRuns(tree, binary, split, high, callOperand, outcomes, right[..BODY_OUT_MAX_RUNS]);
+	if (leftCount > BODY_OUT_MAX_RUNS || rightCount > BODY_OUT_MAX_RUNS)
+		return BODY_OUT_MAX_RUNS + 1;
+	// `&&` skips its right side for a false left; `||` for a true one.
+	uint skipResult = loosest == andPrecedence ? 0 : BODY_OUT_RESULT_TRUE;
+	uint count = 0;
+	for (uint leftIndex = 0; leftIndex < leftCount; leftIndex++)
+	{
+		if ((left[leftIndex] & BODY_OUT_RESULT_TRUE) == skipResult)
+		{
+			count = bodyOutAddRun(runs, count, left[leftIndex]);
+			continue;
+		}
+		for (uint rightIndex = 0; rightIndex < rightCount; rightIndex++)
+			count = bodyOutAddRun(runs, count,
+				(left[leftIndex] & 0x7FFFFFFF) | right[rightIndex]);
+	}
+	return count;
+}
+
+/// Adds [run] to [runs] unless it is there, and returns the new count, or more than the capacity.
+uint bodyOutAddRun(uint[] runs, uint count, uint run)
+{
+	if (count > runs.length)
+		return count;
+	for (uint index = 0; index < count; index++)
+		if (runs[index] == run)
+			return count;
+	if (count == runs.length)
+		return count + 1;
+	runs[count] = run;
+	return count + 1;
 }
 
 /// Returns the smallest node whose span holds [span] and starts where [span] does, or an empty descriptor when
