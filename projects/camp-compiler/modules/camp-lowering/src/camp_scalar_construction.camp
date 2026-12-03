@@ -122,20 +122,18 @@ LoweringValueId scalarConstructThroughContext(
 	return allocation;
 }
 
-/// Reports whether [value] heap-constructs a shadow class inside an explicit allocation context.
-bool scalarConstructsShadowInContext(
+/// Reports whether [value] heap-constructs a shadow class.
+bool scalarConstructsHeapShadow(
 	ScalarBodyState* state,
 	SemanticExecutableValueDescriptor value)
 {
 	return value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
-		&& !value.getWithinContext().isNone() && !value.getStorageType().isNone()
+		&& !value.getStorageType().isNone()
 		&& state.shared.types.getType(value.getStorageType()).shadowStorage;
 }
 
-/// Lowers `new` of a shadow class in an explicit allocation context. The generated `create`
-/// takes no `within` parameter, so the sequence it performs is repeated here with the shadow
-/// data allocated through the context: base object, shadow data, hook, dispatch table, then the
-/// source constructor.
+/// Lowers `new` of a shadow class: base object, shadow data, hook, dispatch table, then the
+/// source constructor. Both allocations must succeed before constructor arguments are evaluated.
 LoweringValueId scalarConstructShadowThroughContext(
 	ScalarBodyState* state,
 	SemanticExecutableValueDescriptor value,
@@ -178,6 +176,10 @@ LoweringValueId scalarConstructShadowThroughContext(
 		scalarFail(shared, INVALID_REFERENCE, state.executable.getOwner());
 		return (LoweringValueId)0;
 	}
+	// Evaluate the allocation context before creating the base, as bootstrap does.
+	if (!value.getWithinContext().isNone()
+		&& ((uint)scalarLowerValue(state, value.getWithinContext(), block) == 0 || shared.failed))
+		return (LoweringValueId)0;
 	LoweringOperandId createFirst = shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
 		(uint)shared.signatures.getSignature(baseCreate).getSymbol());
 	bool nativeCreate = scalarSignatureIsNative(shared, baseCreate);
@@ -190,13 +192,41 @@ LoweringValueId scalarConstructShadowThroughContext(
 		scalarAttachNativeImport(state, shared.builder.getValue((uint)instance - 1).getDefinition(),
 			shared.signatures.getSignature(baseCreate).getSymbol(), baseCreate,
 			shared.signatures.getSignature(baseCreate).getCallSpec());
-	LoweringValueId data = scalarAllocateThroughContext(state, value, storageType, block, origin);
-	if ((uint)instance == 0 || (uint)data == 0)
+	if ((uint)instance == 0)
 	{
-		if (!shared.failed)
-			scalarFail(shared, INVALID_REFERENCE, state.executable.getOwner());
+		if (!shared.failed) scalarFail(shared, INVALID_REFERENCE, state.executable.getOwner());
 		return (LoweringValueId)0;
 	}
+	LoweringBlockId allocateShadow = default;
+	LoweringBlockId baseFailed = default;
+	LoweringBlockId done = default;
+	if (!scalarBranchOnNonNull(state, block, origin, instance, value.getType(),
+		out allocateShadow, out baseFailed, out done))
+		return (LoweringValueId)0;
+	scalarEmitBranch(state, baseFailed, done, origin);
+	LoweringValueId data = (LoweringValueId)0;
+	if (!value.getWithinContext().isNone())
+		data = scalarAllocateThroughContext(state, value, storageType, allocateShadow, origin);
+	else
+	{
+		LoweringValueId size = scalarStorageSizeConstant(state, storageType, allocateShadow, origin);
+		if ((uint)size != 0)
+			data = scalarAppendHeapAllocation(shared, state.executable.getOwner(), value.getLocation(),
+				allocateShadow, origin, size, value.getType(), scalarStorageValueCategory(shared, storageType));
+	}
+	if ((uint)data == 0)
+	{
+		if (!shared.failed) scalarFail(shared, INVALID_REFERENCE, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	LoweringBlockId initialize = default;
+	LoweringBlockId shadowFailed = default;
+	LoweringBlockId shadowDone = default;
+	if (!scalarBranchOnNonNull(state, allocateShadow, origin, data, value.getType(),
+		out initialize, out shadowFailed, out shadowDone))
+		return (LoweringValueId)0;
+	scalarEmitBranch(state, shadowFailed, shadowDone, origin);
+	block = initialize;
 	LoweringOperandId zeroLiteral = shared.builder.appendOperand(
 		LoweringOperandKind.UNSIGNED_INTEGER, 0, 0);
 	LoweringValueId zero = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT,
@@ -236,8 +266,28 @@ LoweringValueId scalarConstructShadowThroughContext(
 	SymbolId run = (uint)constructor != 0 ? constructor : inherited;
 	if ((uint)run == 0)
 	{
+		scalarEmitBranch(state, block, shadowDone, origin);
+		scalarEmitBranch(state, shadowDone, done, origin);
 		state.values[semanticIndex] = instance;
 		return instance;
+	}
+	fixed LoweringValueId[128] deferred = default;
+	if ((uint)constructor != 0)
+	{
+		SemanticSignatureDescriptor selected = shared.signatures.getSignature(value.getSelectedSignature());
+		argumentCount = 0;
+		for (uint argumentIndex = 0; argumentIndex < state.executable.getArgumentCount(); argumentIndex++)
+		{
+			SemanticExecutableArgumentDescriptor argument = state.executable.getArgument(argumentIndex);
+			if (argument.getCall() != value.getId()) continue;
+			if (!scalarAppendExpandedConstructionArgument(state, value, selected, argument,
+				block, origin, deferred[..], &argumentCount))
+				return (LoweringValueId)0;
+		}
+		argumentCount = scalarAppendCallCapabilities(state, value, selected, block,
+			deferred[..], argumentCount);
+		if (shared.failed) return (LoweringValueId)0;
+		arguments = deferred[..];
 	}
 	LoweringOperandId first = shared.builder.appendOperand(LoweringOperandKind.SYMBOL, (uint)run);
 	shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)instance);
@@ -245,9 +295,14 @@ LoweringValueId scalarConstructShadowThroughContext(
 		emittedIndex++)
 		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)arguments[emittedIndex]);
 	uint operandCount = (uint)constructor != 0 ? argumentCount + 2 : 2;
-	return scalarEmitValue(state, block, LoweringOpcode.CONSTRUCT, LoweringOperationKind.NONE,
-		value.getType(), scalarStorageValueCategory(shared, storageType), origin, first,
-		operandCount, semanticIndex);
+	LoweringValueId constructed = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTRUCT,
+		value.getType(), scalarStorageValueCategory(shared, storageType), origin, first, operandCount);
+	if ((uint)constructed == 0 || shared.failed)
+		return (LoweringValueId)0;
+	scalarEmitBranch(state, block, shadowDone, origin);
+	scalarEmitBranch(state, shadowDone, done, origin);
+	state.values[semanticIndex] = instance;
+	return instance;
 }
 
 /// Reports whether [value] heap-constructs a class that has no source constructor
@@ -403,7 +458,7 @@ void scalarRunCapabilityBaseConstructor(
 bool scalarStackConstructionWithoutConstructor(ScalarBodyState* state, SemanticExecutableValueDescriptor value)
 {
 	if (value.getStorageDuration() != SemanticExecutableStorageDuration.STACK
-		|| value.getSelectedSignature().isNone() || scalarConstructsShadowInContext(state, value))
+		|| value.getSelectedSignature().isNone() || scalarConstructsHeapShadow(state, value))
 		return false;
 	SemanticSignatureDescriptor selected = state.shared.signatures.getSignature(value.getSelectedSignature());
 	for (uint index = 0; index < state.shared.signatures.getSignatureCount(); index++)
@@ -432,7 +487,7 @@ internal LoweringValueId scalarLowerConstruction(
 	if (scalarConstructionUsesExpandedCreate(state.shared, value)
 		&& !scalarStackConstructionWithoutConstructor(state, value)
 		&& (!scalarConstructsDefaultInContext(state, value)
-			|| scalarConstructsShadowInContext(state, value)))
+			|| scalarConstructsHeapShadow(state, value)))
 	{
 		fixed LoweringValueId[128] arguments = default;
 		uint argumentCount = 0;
@@ -444,7 +499,7 @@ internal LoweringValueId scalarLowerConstruction(
 			return (LoweringValueId)0;
 		}
 		if (value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
-			&& !value.getWithinContext().isNone() && !scalarConstructsShadowInContext(state, value))
+			&& !value.getWithinContext().isNone() && !scalarConstructsHeapShadow(state, value))
 		{
 			SymbolId constructor = scalarFindSymbol(state.shared, selectedSignature.getSymbol())
 				.getContract().getSourceOrigin();
@@ -453,6 +508,23 @@ internal LoweringValueId scalarLowerConstruction(
 					== SemanticCallableKind.CONSTRUCTOR && !scalarSignatureIsNative(state.shared, source))
 				return scalarConstructThroughContext(state, value, storageType, constructor, source,
 					default, 0, block, origin, semanticIndex, true);
+		}
+		if (scalarConstructsHeapShadow(state, value))
+		{
+			SymbolId shadowConstructor = scalarFindSymbol(state.shared,
+				selectedSignature.getSymbol()).getContract().getSourceOrigin();
+			SemanticSignatureId shadowConstructorSignature = state.shared.signatures.findBySymbol(
+				shadowConstructor);
+			if (shadowConstructorSignature.isNone()
+				|| state.shared.signatures.getSignature(shadowConstructorSignature).getKind()
+					!= SemanticCallableKind.CONSTRUCTOR)
+			{
+				shadowConstructor = (SymbolId)0;
+				shadowConstructorSignature = (SemanticSignatureId)0;
+			}
+			return scalarConstructShadowThroughContext(state, value, storageType,
+				shadowConstructor, shadowConstructorSignature, arguments[..], argumentCount,
+				block, origin, semanticIndex);
 		}
 		for (uint argumentIndex = 0; argumentIndex < state.executable.getArgumentCount();
 			argumentIndex++)
@@ -470,23 +542,7 @@ internal LoweringValueId scalarLowerConstruction(
 		if (state.shared.failed)
 			return (LoweringValueId)0;
 		SymbolId selected = scalarSelectedSymbol(state, value);
-		if (scalarConstructsShadowInContext(state, value))
-		{
-			SymbolId shadowConstructor = scalarFindSymbol(state.shared,
-				selectedSignature.getSymbol()).getContract().getSourceOrigin();
-			SemanticSignatureId shadowConstructorSignature = state.shared.signatures.findBySymbol(
-				shadowConstructor);
-			if (shadowConstructorSignature.isNone()
-				|| state.shared.signatures.getSignature(shadowConstructorSignature).getKind()
-					!= SemanticCallableKind.CONSTRUCTOR)
-			{
-				shadowConstructor = (SymbolId)0;
-				shadowConstructorSignature = (SemanticSignatureId)0;
-			}
-			return scalarConstructShadowThroughContext(state, value, storageType,
-				shadowConstructor, shadowConstructorSignature, arguments[..], argumentCount,
-				block, origin, semanticIndex);
-		}
+
 		if ((value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
 				&& !value.getWithinContext().isNone())
 			|| value.getStorageDuration() == SemanticExecutableStorageDuration.STACK)
