@@ -114,6 +114,23 @@ A data signature describes an external object; it adds no storage, initializer o
 `GLOBALS` section to the companion. Static references bind the exported storage directly.
 Shared data references on Windows declare that object with `dllimport`.
 
+For C generation, `WirAotPortableInput.nativeProvider` marks a metadata-only
+provider. Its `WirAotNativeExportBinding` records map module export names and
+function-signature or data TypeIds to the verified C symbols, convention and
+read-only data flags. The caller retains these borrowed descriptors throughout
+generation. AOT refuses malformed identifiers, ambiguous bindings and mismatched
+signature spellings; the bridge must first verify the manifest, producer export
+identity and complete type closure. A named aggregate's signature alone does
+not prove that its fields agree.
+
+The companion supplies declarations only. It has no executable `FUNCTIONS`,
+`GLOBALS`, `CODE` or `INITIALIZERS` section, creates no provider C tree or archive,
+and does not constrain the eligibility of code already compiled for the checked
+target. The verified binary is a separate native link input. Static data uses an
+ordinary external declaration; shared data adds `dllimport` on Windows. Root
+images must contain the program or library implementation, rather than being
+native-provider interfaces.
+
 ## The target fingerprint
 
 `computeNativeTargetFingerprint(context, destination)` is the SHA-256 of this text,
