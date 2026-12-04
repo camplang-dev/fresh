@@ -5,6 +5,11 @@ The generated `wstn-runtime.h` and static runtime archive are a matching pair.
 version. The runtime can also be built from its generated C tree and provider
 closure.
 
+Define `WSTN_RUNTIME_STATIC` before including the header when linking the static
+archive. Windows declarations otherwise import a shared library. Generated
+`package-exe` and `package-lib` adapters define the static flag themselves;
+the runtime linked into a packaged shared library remains private to it.
+
 `wstn_runtime_open(image, size, options, &runtime)` copies and verifies the WIR
 image, binds it for the host, and returns a handle. `options` may be null. Its
 allocation and release callbacks must be supplied together; with neither, the

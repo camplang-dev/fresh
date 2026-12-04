@@ -1,3 +1,4 @@
+#define WSTN_RUNTIME_STATIC 1
 #include "wstn-runtime.h"
 #include <stdio.h>
 #include <stdlib.h>

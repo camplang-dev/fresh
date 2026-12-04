@@ -40,7 +40,8 @@ boundary.
   measured for the actual path. The publication layer writes it before committing the manifest.
 - `campNativeReuseLibrary` reads a publication before any C-tree generation can replace it. No publication or a
   valid changed input key requests a build; unchanged inputs require the record, header, manifest, companion and
-  every named native file to verify. Missing or damaged outputs are refused with the publication path and an
+  every named native file to verify. A missing input record means no graph-cache publication and requests a build.
+  With a record present, missing or damaged outputs are refused with the publication path and an
   explicit producer-build recovery instruction. A successful reuse returns an owned verified provider.
 - `campNativeSelectLibraryEnvironment` evaluates the producer's resolved flag graph against the selected catalog
   target and captures the discovered C compiler's version and debug/release profile. It owns the enabled project
@@ -49,6 +50,7 @@ boundary.
   retains replaced files for rollback, and commits the manifest last. I/O failure or a cancellation poll restores
   prior outputs. The manifest binds the existing C-tree header by relative path and digest; no copy is published
   in a binary directory. A recovery path is reported if restoration or post-commit backup cleanup cannot finish.
+  A non-cache publication also removes an older input record transactionally, restoring it on cancellation.
 - `campNativeBuildTree` compiles and links the executable of a tree for a catalog target (the host's by default) with
   that target's C toolchain. Each provider directory of the tree becomes a static library and the entry sources link
   them. The tree is only read; objects, logs and libraries go to a work directory, and a failed build leaves no file at the

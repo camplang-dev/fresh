@@ -64,13 +64,16 @@ to the manifest's folder and confines the result to the module's output root;
 it checks the expected path and supplied header bytes before linking. This does
 not relax the basename-only rule for native binary files.
 
-Camp publications always include the header row, and Camp consumers require it.
+Computed Camp publications include the header row, and graph consumers require it.
 Their static and shared binaries live in separate
 `bin/<target>[_flags]_static_<PROFILE>/` and
 `bin/<target>[_flags]_shared_<PROFILE>/` folders. Both refer to the same
 `../c99[_flags]/NAME.h`, whose bytes depend only on the source and configured
 flags. The header is generated from the portable closure and every eligible
-target; it is not copied into binary folders. Other producers may omit the row.
+target; it is not copied into binary folders. Explicit `-o` and direct `--out-dir path/.`
+destinations are honored. A binary folder outside that C-tree output root omits the
+header row and the private graph-cache input record; it is not reused automatically.
+Other producers may omit the row.
 
 A digest is 64 lower-case hexadecimal characters. A WIR name, a native symbol and
 a file name have no space; no two exports share a WIR name or a symbol. The

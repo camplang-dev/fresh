@@ -171,6 +171,9 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   The `.inputs` sidecar binds tracked producer inputs to that manifest and header. Publication stages the native
   files and sidecars, commits the manifest last, and restores prior files if commit fails or is cancelled.
   Static and shared outputs coexist without rewriting one another's publication; header bytes depend only on source and flags.
+  Explicit `-o PATH` and direct `--out-dir path/.` destinations keep their exact locations. If the binary folder is
+  outside the C-tree output root, its manifest omits the optional header row and no `.inputs` cache record is kept.
+  Automatic graph references use computed in-root publications with both; a missing record requests a producer build.
   A shared library holds the modules it references, the standard library among them. A static library holds one image, so it
   cannot reference other modules yet and needs `--nostdlib`. `run` builds a program and runs it with this process's streams;
   its exit status is the command's. A failed or cancelled build leaves no artifact there, and a missing toolchain is an error

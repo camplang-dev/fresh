@@ -49,7 +49,7 @@ waystone materialize [--extension FILE] --target TARGET
 ```
 
 Both package commands generate C adapters that link the matching static Waystone
-runtime and include its generated `wstn-runtime.h`; they do not embed another
+runtime, define `WSTN_RUNTIME_STATIC`, and include its generated `wstn-runtime.h`; they do not embed another
 interpreter. `package-exe` opens the embedded image with the host `printf` import
 when needed, invokes `main` with zero arguments or `argc`/`argv`, closes the
 handle, and returns the program result. Open failures and traps print their
