@@ -147,7 +147,7 @@ and does not constrain the eligibility of code already compiled for the checked
 target. The verified binary is a separate native link input. Static data uses an
 ordinary external declaration; shared data adds `dllimport` on Windows. Root
 images must contain the program or library implementation, rather than being
-native-provider interfaces.
+native-provider interfaces. An unbacked metadata-only image is refused before tree output.
 
 ## The target fingerprint
 
