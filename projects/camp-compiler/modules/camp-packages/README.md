@@ -19,6 +19,11 @@ keeping ordinary source-name lookup free of extension-only members.
 Discovery, acquisition, restore, and lock mutation remain explicit host actions;
 this module does not perform them as a side effect of build or editor queries.
 
+`splitPackageReferenceMode` separates a case-insensitive `:static`, `:shared` or `:api` suffix from
+`NAME[@VERSION]`. Acquisition uses the name and version alone, so the suffix does not change a locked version or
+its cache location. Resolved dependency descriptors retain the link mode for native publication; source-project
+descriptors retain the mode of their graph edge. This module does not link native artifacts.
+
 Direct static references: `camp-core`, `camp-build`, `camp-syntax`,
 `camp-symbols`, `camp-target`, `camp-semantics`, `camp-expansion`,
 `camp-metadata`, and `wstn-core`. Source and package inputs are normalized to the same public

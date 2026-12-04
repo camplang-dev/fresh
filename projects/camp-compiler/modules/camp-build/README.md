@@ -27,8 +27,8 @@ flags are part of the build. `--explicit-requires` and `--implicit-requires` sel
 level are `BUILD_CONFLICTING_OPTION`. The configuration keeps the written requirements (`getRequirement`); the proof and
 the modes are camp-service's and camp-semantics's, and publishing belongs to the later BETA-029 parts.
 
-`--project-reference PATH:static` contributes a direct source-module edge. The link kind is `:static` or left out
-(beta links no other way; `:shared` and any other kind are `PROJECT_REFERENCE_LINK_UNSUPPORTED`), and the path is a
+`--project-reference PATH:static` or `PATH:shared` contributes a direct source-module edge. The graph retains the
+selected mode; an omitted mode means static. Other modes are `PROJECT_REFERENCE_LINK_UNSUPPORTED`. The path is a
 relative path to a `.campbuild` file, which may climb out of the build file's tree. The CLI resolves the other forms
 (absolute, a directory, no `.campbuild`) to that one before the model reads the text, and a build file outside every
 `projects/NAME` directory is a project named for its own directory.
