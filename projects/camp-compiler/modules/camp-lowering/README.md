@@ -15,6 +15,12 @@ product format.
 Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,
 `camp-target`, `camp-semantics`, and `camp-expansion`.
 
+`lowerSemanticScalarBody` lowers one root and its call closure;
+`lowerSemanticScalarModule` lowers the module's roots. Both accept
+`SemanticScalarLoweringOptions` for expansion, constants, configuration facts,
+failure collection, factory tests and compiled-module context. These views are
+borrowed for the synchronous call; the resulting fragment owns its records.
+
 ## Source layout
 
 The scalar lowering pass is split by feature across `src/camp_scalar_*.camp`.
