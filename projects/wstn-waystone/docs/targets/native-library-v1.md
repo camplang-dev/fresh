@@ -92,6 +92,20 @@ For example `c_int(c_int,*c_char)`, `void(*struct:Pair)` and
 its own import record compares the text; `nativeImageHasSignature` tells whether
 some function of an image has a given text.
 
+A global-data export uses `data:TYPE`, with the same type spelling. For example,
+`data:c_int`, `data:struct:Pair` and `data:^stdcall:c_int(c_int)` describe an integer,
+a record and a function-pointer variable. `writeNativeDataSignature(image, typeId, destination)`
+writes this form from `TYPES`, `FUNCTION_TYPES` and `STRINGS`.
+`nativeImageHasSignature` checks a data signature against the type descriptions, including in
+an image with no function signatures. Aggregate fields remain in `TYPES` and `FIELDS`;
+the signature text names their type, and the companion verifier checks the field descriptions.
+Camp's bridge must also check the export's identity and type
+against the producer's public metadata before binding its real C symbol.
+
+A data signature describes an external object; it adds no storage, initializer or executable
+`GLOBALS` section to the companion. Static references bind the exported storage directly.
+Shared data references on Windows declare that object with `dllimport`.
+
 ## The target fingerprint
 
 `computeNativeTargetFingerprint(context, destination)` is the SHA-256 of this text,
@@ -129,7 +143,7 @@ files the consumer found, each by name.
 7. Every file the manifest lists was found, and its SHA-256 equals the line's.
 8. The companion's SHA-256 equals `companion`.
 9. The companion reads, verifies and is metadata-only.
-10. Every export's signature is one the companion describes.
+10. Every export's function or `data:TYPE` signature is one the companion describes.
 
 A library re-signed or stripped after publication is a mismatch at step 7, and the
 diagnostic names the file and its role and gives both hashes, the file's and the

@@ -6,13 +6,14 @@ library and the link (B10N.7). The format is in
 
 - `makeNativeCompanion` writes the metadata-only companion of a WIR image: the
   producer's `METADATA_TABLES` plus the language-neutral interface (`STRINGS`,
-  `TYPES`, `FIELDS`, `FUNCTION_SIGNATURES`).
+  `TYPES`, `FIELDS`, `FUNCTION_SIGNATURES`, `FUNCTION_TYPES`).
 - `writeNativeLibraryManifest`, `parseNativeLibraryManifest`,
   `findNativeLibraryFile` and `findNativeLibraryExport` write and read the manifest
   text: header keys, one `file:` line per published file, one `export:` line per
   export with its signature.
-- `writeNativeFunctionSignature` and `nativeImageHasSignature` spell and look up
-  the signature text.
+- `writeNativeFunctionSignature`, `writeNativeDataSignature` and `nativeImageHasSignature`
+  spell and look up function signatures and `data:TYPE` signatures. Data signatures use the companion's
+  type descriptions without adding global storage to it.
 - `computeNativeTargetFingerprint` and `writeNativeTargetFactEncoding` hash and
   write the canonical encoding of a target's fact set.
 - `checkNativeLibrary` refuses a mismatched file, companion, manifest, source image
