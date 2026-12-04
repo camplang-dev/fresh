@@ -16,6 +16,9 @@ library and the link (B10N.7). The format is in
   facts. It composes that interface with producer-selected metadata, keeps stable
   source type/function identities, and verifies the result. Only literal constants
   needed for array extents remain; no object storage or initializer is introduced.
+  Interned pointer, array and function types whose components were excluded are
+  removed transitively. An active field, global or signature needing a removed
+  type still refuses publication.
 - `writeNativeLibraryManifest`, `parseNativeLibraryManifest`,
   `findNativeLibraryFile` and `findNativeLibraryExport` write and read the manifest
   text: header keys, one `file:` line per published file, one `export:` line per
