@@ -15,7 +15,9 @@ boundary.
   tree is written beside the directory and moved into place only when it is
   complete. A library's one canonical `NAME.h` is at the C-tree root. It is generated from the original portable
   closure and every source-eligible target, so its bytes depend on source and flags rather than target, mode or profile.
-  Define `NAME_STATIC` for a static C consumer; Windows imports are the default. Build instructions name the flag.
+  Define `NAME_STATIC` for a static C consumer; Windows imports are the default. Uppercase the name, replace non-ASCII
+  letters/digits with `_`, prefix `_` for a leading digit, then append `_STATIC`. The header and build instructions
+  name the exact flag. Verified static providers automatically define it in the implementation tree.
 - `campNativeVerifyTree` checks that a directory still holds the tree a digest
   names, so a tree can be reused instead of generated again.
 - `campNativeCheckLibrary` checks publication bytes against the current source closure and exact target,

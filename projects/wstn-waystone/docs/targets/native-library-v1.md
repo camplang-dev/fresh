@@ -59,7 +59,7 @@ share a name.
 The optional `header` row uses a tab between the relative path and digest. Its
 path uses `/`, has no absolute prefix, drive, backslash, empty or `.` component,
 and no component beginning/ending with a space or ending with a dot,
-and permits at most one leading `..` component. The consumer resolves it relative
+and permits leading `..` components. This is a syntax check; the consumer resolves it relative
 to the manifest's folder and confines the result to the module's output root;
 it checks the expected path and supplied header bytes before linking. This does
 not relax the basename-only rule for native binary files.

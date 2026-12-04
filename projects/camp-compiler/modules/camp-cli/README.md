@@ -162,7 +162,8 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   It is `lib<name>.a` (`<name>.lib` for Windows), `lib<name>.dylib` or
   `lib<name>.so` (`<name>.dll`, with its import library `<name>.lib`). Its one public header is
   `bin/c99[_<flags>]/<name>.h`, with no copy in either binary folder. Package the desired binary with that header.
-  For a static C consumer, define the uppercase module name followed by `_STATIC` before including it;
+  For a static C consumer, uppercase the module name, replace non-ASCII letters/digits with `_`, prefix `_` for a
+  leading digit and append `_STATIC`; define that macro before including the header.
   Windows shared imports are the default. The generated build instructions name the exact flag.
   Libraries retain their portable source image at `bin/<name>.wir` and publish matching `<name>.static.wir` /
   `<name>.shared.wir` companions and `.manifest` sidecars beside the native files. The manifest identifies the exact
