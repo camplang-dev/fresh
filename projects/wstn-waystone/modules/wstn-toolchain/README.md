@@ -64,6 +64,10 @@ before any C is written.
   linking; macOS archives with `libtool -static -D` and the others with `ar rcsD`, so an archive of the same objects is the same file whenever it is built; WASI uses the SDK's own `clang`,
   `wasm-ld` and `llvm-ar`, never a `wasm-ld` found on the path; the macOS SDK is
   a named root, then `xcrun`, then the developer-tools directory.
+- `queryToolchainCompilerIdentity` runs the discovered compiler's version query
+  in its captured environment and returns a bounded one-line profile/version
+  identity for native publication and reuse. The caller supplies the probe log;
+  the query compiles no source.
 - `executeToolchainPlan` writes a plan's generated files, runs its commands in
   order through `runToolchainProcess` (no shell; output goes to
   `<work>/log-<n>.txt`), and stops at the first failure.
