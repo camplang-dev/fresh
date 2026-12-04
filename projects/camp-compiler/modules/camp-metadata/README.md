@@ -34,6 +34,9 @@ A module image that carries code also carries its source mapping in `camp.wir-ma
 from the compiler's instruction map: one `SEQUENCE_POINT` row where a function's source span
 changes). `CampMetadataReader.getDebugLocationCount()` and `debugLocationAt()` read the rows
 with their file path and span, so a module read from disk maps its instructions to source.
+Logical exports also carry `LOGICAL_EXPORT` associations to their source declaration
+keys, including global data. `CampMetadataReader.declarationForExport` reads this
+producer identity from a full module; native companions omit the private map.
 The canonical image retains erased annotations. `projectCampMetadataType` and
 `projectCampMetadataCallable` derive viewer-specific contracts without changing
 that image; inaccessible annotations yield opaque pointer/storage components.

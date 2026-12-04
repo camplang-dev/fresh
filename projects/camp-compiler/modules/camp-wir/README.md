@@ -108,6 +108,10 @@ after the map count equals the emitted instruction count.
 
 ## Debug records
 
+`CampWirExportRow` records each logical export's source declaration, including
+exported static storage and ABI tables. Module publication copies these records
+into the producer's private metadata map for native-library identity checks.
+
 An emitted `CampWirModule` keeps the Camp-private records a debugger needs, because Camp WIR carries no portable debug
 lines: `CampWirSourceRow` (instruction to source position), `CampWirFunctionRow`, `CampWirVariableRow` (a parameter or local
 with its Camp type, its storage as an argument index, a position among the function's local objects, or a field of the
