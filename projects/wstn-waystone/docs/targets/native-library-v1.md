@@ -45,8 +45,9 @@ this order and nothing else is allowed:
 | `toolchain: TEXT` | The C toolchain profile and version that built it. |
 | `target: NAME` | The catalog target it was built for. |
 | `target-fingerprint: DIGEST` | SHA-256 of the canonical encoding of the target's fact set (below). |
+| `header: RELATIVE_PATH<TAB>DIGEST` | Optional public header reference, followed by one tab and its SHA-256. It follows the fixed header lines and precedes every `file` or `export` row. |
 | `file: ROLE NAME DIGEST` | One line per published file, at least one: its role, its file name with no directory, and the SHA-256 of its bytes. |
-| `export: WIRNAME NATIVESYMBOL SIGNATURE` | One line per export, in export order, at least one: the name the WIR image exports, the symbol the object defines, and the export's signature (below). |
+| `export: WIRNAME NATIVESYMBOL SIGNATURE` | One line per export, in export order; zero is valid: the name the WIR image exports, the symbol the object defines, and the export's signature (below). |
 
 The `file` lines come before the `export` lines. The roles are
 `static-library`, `shared-library`, `import-library` and `debug-symbols`. Exactly
@@ -54,6 +55,22 @@ one file has the role named by `kind`: it is the library itself. `import-library
 (a Windows DLL's import `.lib`) and the library roles appear once; `debug-symbols`
 may repeat, with other names. A static library has no import library. No two files
 share a name.
+
+The optional `header` row uses a tab between the relative path and digest. Its
+path uses `/`, has no absolute prefix, drive, backslash, empty or `.` component,
+and no component beginning/ending with a space or ending with a dot,
+and permits at most one leading `..` component. The consumer resolves it relative
+to the manifest's folder and confines the result to the module's output root;
+it checks the expected path and supplied header bytes before linking. This does
+not relax the basename-only rule for native binary files.
+
+Camp publications always include the header row, and Camp consumers require it.
+Their static and shared binaries live in separate
+`bin/<target>[_flags]_static_<PROFILE>/` and
+`bin/<target>[_flags]_shared_<PROFILE>/` folders. Both refer to the same
+`../c99[_flags]/NAME.h`, whose bytes depend only on the source and configured
+flags. The header is generated from the portable closure and every eligible
+target; it is not copied into binary folders. Other producers may omit the row.
 
 A digest is 64 lower-case hexadecimal characters. A WIR name, a native symbol and
 a file name have no space; no two exports share a WIR name or a symbol. The
