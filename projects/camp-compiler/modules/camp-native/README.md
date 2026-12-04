@@ -20,6 +20,9 @@ boundary.
   that target's C toolchain. Each provider directory of the tree becomes a static library and the entry sources link
   them. The tree is only read; objects, logs and libraries go to a work directory, and a failed build leaves no file at the
   output path. A missing toolchain, a target that cannot take the program and a failing tool are separate statuses.
+  Its request carries the selected native libraries as plain alias/name-or-path pairs. Export availability and import
+  ABI are checked before C compilation; unqualified externs must have one provider (or use the C driver's libraries).
+  On Windows, inspection maps DLL resources without running their entry points and checks the selected machine.
 - `campNativeRunProgram` runs a built program with this process's streams and returns its exit code.
 
 On Windows the native default (`--target host`) follows the MSVC developer

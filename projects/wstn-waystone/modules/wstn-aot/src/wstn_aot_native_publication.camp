@@ -6,8 +6,8 @@ namespace Wstn;
 // transaction. Every step before that transaction can fail, and then the sink is never opened.
 
 internal inline uint AOT_NATIVE_IMAGE_CAPACITY = 64;
-inline uint AOT_NATIVE_INPUT_CAPACITY = 64;
-inline uint AOT_NATIVE_SYMBOL_CAPACITY = 4096;
+internal inline uint AOT_NATIVE_INPUT_CAPACITY = 64;
+internal inline uint AOT_NATIVE_SYMBOL_CAPACITY = 4096;
 internal inline uint AOT_NATIVE_SOURCE_TEXT_CAPACITY = 524288;
 inline uint AOT_NATIVE_LOG_CAPACITY = 65536;
 inline uint AOT_NATIVE_DETAIL_CAPACITY = 2048;
@@ -319,7 +319,8 @@ TargetAotStatus runWirAotNativePublication(WirAotNativePublication* publication,
 			inputs[inputCount++] = request.inputs[index];
 	WirAotStringTable[] strings = new WirAotStringTable[imageCount] { ? } finally delete;
 	TargetAotText[] symbols = new TargetAotText[AOT_NATIVE_SYMBOL_CAPACITY] finally delete;
-	if (strings.elements == null || symbols.elements == null)
+	ToolchainImportAbi[] importAbi = new ToolchainImportAbi[AOT_NATIVE_SYMBOL_CAPACITY] {} finally delete;
+	if (strings.elements == null || symbols.elements == null || importAbi.elements == null)
 		return RESOURCE_LIMIT;
 	for (uint index = 0; index < imageCount; index++)
 		strings[index] = default;
@@ -338,11 +339,15 @@ TargetAotStatus runWirAotNativePublication(WirAotNativePublication* publication,
 		if (inputs[index].kind != TargetAotInputKind.SHARED_LIBRARY || inputs[index].logicalName.length == 0)
 			continue;
 		TargetAotText[] room = { .elements = &symbols[symbolCount], .length = symbols.length - symbolCount };
+		ToolchainImportAbi[] abiRoom = { .elements = &importAbi[symbolCount], .length = importAbi.length - symbolCount };
 		uint taken;
-		if (!collectWirAotImportSymbols(request.images, strings, inputs[index].logicalName, room, out taken))
-			return RESOURCE_LIMIT;
+		TargetAotStatus collected = collectWirAotImportSymbols(request.images, strings, inputs[index].logicalName,
+			room, abiRoom, request.target, out taken);
+		if (collected != OK)
+			return collected == RESOURCE_LIMIT ? collected : publication.keepToolFailure(describeToolchainImportFailure(
+				inputs[index].logicalName, default, "has an unsupported calling convention or argument layout"));
 		if (taken != 0)
-			imports[importCount++] = { inputs[index].logicalName, &symbols[symbolCount], taken };
+			imports[importCount++] = { inputs[index].logicalName, &symbols[symbolCount], taken, &importAbi[symbolCount] };
 		symbolCount += taken;
 	}
 	status = buildWirAotNativeFiles(&build, 0, request.artifactKind, inputs[..inputCount], imports[..importCount]);
@@ -650,14 +655,27 @@ void describeWirAotNativeGeneration(WirAotNativePublication* publication, const 
 }
 
 // The distinct symbols that the images import as functions from the native library [library]. The views borrow
-// [strings]. Returns false when [symbols] cannot hold them.
-internal bool collectWirAotImportSymbols(const WirAotPortableInput[] inputs, const WirAotStringTable[] strings,
-	TargetAotText library, TargetAotText[] symbols, out uint count)
+// [strings]. The ABI view carries the matching calling convention and x86 stack size.
+internal TargetAotStatus collectWirAotImportSymbols(const WirAotPortableInput[] inputs, const WirAotStringTable[] strings,
+	TargetAotText library, TargetAotText[] symbols, ToolchainImportAbi[] abi, TargetContext* target, out uint count,
+	within Allocator* allocator)
 {
 	count = 0;
 	for (nuint image = 0; image < inputs.length; image++)
 	{
 		const byte[] bytes = { .elements = inputs[image].image.bytes, .length = inputs[image].image.length };
+		WirImageView view = readWirImage(bytes).image;
+		WirFactAssignment[] facts = default;
+		finally delete facts;
+		if (resolveWirMaterializationFacts(view, target, out facts) != OK)
+			return UNSUPPORTED;
+		WirEntitySelector selector = createWirEntitySelector(view, facts, true);
+		finally selector.release();
+		if (selector.allocationFailed())
+			return RESOURCE_LIMIT;
+		WirBindResult bound = default;
+		finally bound.release();
+		bool boundReady = false;
 		WirSectionView imports;
 		if (!readWirImage(bytes).image.findSection(IMPORTS, out imports))
 			continue;
@@ -665,6 +683,11 @@ internal bool collectWirAotImportSymbols(const WirAotPortableInput[] inputs, con
 		for (uint index = 0; index < imports.entryCount(); index++)
 		{
 			nuint offset = (nuint)index * WIR_IMPORT_RECORD_SIZE;
+			WirPredicateEvaluationStatus selected = selector.evaluate(WirConditionEntityKind.IMPORT, 0, readAotU32(records, offset));
+			if (selected == WirPredicateEvaluationStatus.FALSE)
+				continue;
+			if (selected != WirPredicateEvaluationStatus.TRUE)
+				return UNSUPPORTED;
 			if ((WirImportSource)records[offset + 5] != NATIVE_LIBRARY || (WirSymbolKind)records[offset + 4] != SYMBOL_FUNCTION
 				|| !wirAotStringIsText(&strings[image], readAotU32(records, offset + 20), library))
 				continue;
@@ -679,20 +702,29 @@ internal bool collectWirAotImportSymbols(const WirAotPortableInput[] inputs, con
 			// The atomic intrinsics are the compiler's own operations, which no library provides.
 			if (isWirAotAtomicSymbol(symbol))
 				continue;
+			ToolchainImportAbi binding = default;
+			if (!readWirAotImportAbi(view, target, &strings[image], records, offset, &bound, &boundReady, out binding))
+				return UNSUPPORTED;
 			bool known = false;
 			for (uint other = 0; other < count && !known; other++)
-				known = sameAotText(symbols[other], symbol);
+				if (sameAotText(symbols[other], symbol))
+				{
+					if (abi[other].stdcall != binding.stdcall || abi[other].parameterBytes != binding.parameterBytes)
+						return UNSUPPORTED;
+					known = true;
+				}
 			if (known)
 				continue;
-			if (count == symbols.length)
-				return false;
+			if (count == symbols.length || count == abi.length)
+				return RESOURCE_LIMIT;
+			abi[count] = binding;
 			symbols[count++] = symbol;
 		}
 	}
-	return true;
+	return OK;
 }
 
-bool isWirAotAtomicSymbol(TargetAotText symbol)
+internal bool isWirAotAtomicSymbol(TargetAotText symbol)
 {
 	const char[] text = { .elements = (unsafe char*)symbol.bytes, .length = symbol.length };
 	return text.compareTo("__intrinsic_atomic_exchange") == 0 || text.compareTo("__intrinsic_atomic_compare_exchange") == 0;

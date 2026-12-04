@@ -18,7 +18,13 @@ references a `camp-*` one.
 - A shared-library input becomes a link input by path. A DLL input on MSVC
   needs no user-supplied import library: the plan writes a module-definition
   file from the program's imported symbols and runs `lib` on it. A name ending
-  in `.lib` is an explicit import library and is linked directly.
+  in `.lib` is an explicit import library and is linked directly. Generated names start with `wstn-import-`, so a
+  partial import library cannot hide an SDK library such as `kernel32.lib`. On x86, `ToolchainImport.abi` carries
+  stdcall parameter sizes; generated definitions map the decorated COFF symbol to the actual DLL export with
+  `EXPORTAS`. The import-library commands precede C compilation. Plain logical names on GCC/Clang become `-lNAME`.
+- `ToolchainLibrary` checks whether a selected library exports a name before a native build. Windows maps the
+  selected-bitness image as a resource, without `DllMain`; POSIX inspects a host-library handle. The retained handle
+  is released with the object.
 - A link or archive line longer than a profile's limit moves its arguments into
   a response file, planned as a `WRITE_FILE` command that runs first.
 - `generateToolchainDelivery` writes a Makefile, `build.bat` and a README for a
