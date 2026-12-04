@@ -170,6 +170,13 @@ the name's bytes, each once. Every line, the last too, ends with one LF. The
 target's own name is not in the encoding, so the `target` line and the
 fingerprint are two checks. `writeNativeTargetFactEncoding` writes the text.
 
+Both functions also take an optional set of enabled project-owned build atoms.
+These follow the catalog facts as sorted, unique `build-fact: NAME` lines. Camp
+publication and reuse supply this set for the exact selected configuration, so
+libraries built with different project flags have different fingerprints even
+when their public API happens to be identical. Atom names are nonempty, at most
+128 characters, and contain no ASCII whitespace or control characters.
+
 ## Checks before linking
 
 `checkNativeLibrary(expected, manifestText, companion, files)` runs these in order
