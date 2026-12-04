@@ -56,6 +56,12 @@ marshalling shapes, stable failures, callback behavior, and the explicit warning
 that native calls run with host-process authority are documented in
 [`../../docs/runtime/native-ffi.md`](../../docs/runtime/native-ffi.md).
 
+The small version 1 static embedding ABI is documented in
+[`../../docs/runtime/static-c-api.md`](../../docs/runtime/static-c-api.md).
+Its generated public header accompanies the static archive and the generated
+C tree with its provider closure. Interpreted callbacks currently require x64;
+x86 rejects them with diagnostic 31 before native invocation.
+
 ## Long stress and sanitizer qualification
 
 `B615PersistentRuntimeStress` remains a Camp `@test` in this module. It is

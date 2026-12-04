@@ -17,7 +17,8 @@ static void release(void *context, void *value) {
     if (value) { p->live--; free(value); }
 }
 static int host_abs(int value) { return value + 30; }
-static int32_t host_callback(int32_t (*callback)(int32_t)) { return callback(7); }
+static unsigned callback_calls;
+static int32_t host_callback(int32_t (*callback)(int32_t)) { callback_calls++; return callback(7); }
 int main(int argc, char **argv) {
     if (argc != 2) return 9;
     FILE *file = fopen(argv[1], "rb");
@@ -51,7 +52,13 @@ int main(int argc, char **argv) {
     if (wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 37) return 20;
     if (wstn_runtime_last_error(runtime) != 0) return 21;
     if (wstn_runtime_find_export(runtime, "member:withCallback", &id) != 0) return 26;
+#if defined(_M_IX86) || defined(__i386__)
+    if (wstn_runtime_invoke(runtime, id, NULL, 0, &result) != WSTN_RUNTIME_UNSUPPORTED_NATIVE_SIGNATURE
+        || result != 0 || callback_calls || wstn_runtime_last_error(runtime) != WSTN_RUNTIME_UNSUPPORTED_NATIVE_SIGNATURE) return 27;
+#else
     if (wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 14) return 27;
+    if (callback_calls != 1) return 39;
+#endif
     if (wstn_runtime_find_export(runtime, "member:next", &id) != 0) return 28;
     if (wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 1) return 29;
     if (wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 2) return 30;

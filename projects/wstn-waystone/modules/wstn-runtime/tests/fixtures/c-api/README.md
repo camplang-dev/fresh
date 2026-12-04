@@ -11,6 +11,8 @@ The consumer supplies function pointers for `abs` with signature `i32(i32)` and
 `use_callback` with signature `i32(^i32(i32))`. It rejects a signature differing
 only in the callback parameter type, then calls the matching host function,
 which invokes the WIR callback and returns 14.
+On x86 it instead checks diagnostic 31, no host callback invocation, and a
+usable handle afterward. Native x86 callback trampolines are separate work.
 It also checks missing and mismatched imports, repeated calls returning 37,
 persistent globals, independent handles, a division trap and last-error recovery,
 the version, cleanup, a one-byte limit, and failure of each allocation made by open.
@@ -26,9 +28,11 @@ consumer against both import libraries and generated headers, then run it with
 both shared libraries on the loader path. The two headers must coexist; the
 consumer uses each package's own handle operations. It checks imports, repeated
 calls, globals, independent handles, synchronous callbacks and callback traps,
-unchanged results on failure, last error and recovery. The runtime maintainer
-owns this external test; revisit it when the host-scenario runner can compile
-and invoke an external C consumer.
+unchanged results on failure, last error and recovery.
+On x86, ordinary and trapping callback cases check rejection with diagnostic 31
+before the host function is called, preserving caller result storage.
+The runtime maintainer owns this external test; revisit it when the host-scenario
+runner can compile and invoke an external C consumer.
 
 Assemble `package-main.wirs` with `waystone assemble`, package it with
 `waystone package-exe`, and compile its generated C against the same runtime.

@@ -89,6 +89,11 @@ Trampolines that make interpreted functions callable are generated at run time
 in memory that is writable and executable. The interpreter is not intended for
 release or production use.
 
+The current trampoline implementation requires x64. On x86, an interpreted
+function passed to native code is rejected with `UNSUPPORTED_NATIVE_SIGNATURE`
+(31) before native invocation. The runtime can still make later calls; native
+x86 callback trampolines are tracked separately in `camp/hq#779`.
+
 ## Threads
 
 Interpreted code may run on native threads it did not start, under a global
