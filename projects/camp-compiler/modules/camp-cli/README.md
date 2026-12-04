@@ -117,6 +117,9 @@ says `unknown`. `campc help` lists the option.
 `build` loads the closed static project graph through the existing build-model
 loader, compiles the closed project, and writes verified portable WIR by
 first writing a sibling temporary file and then replacing the requested output.
+A static project reference receives the final flag formulas for its own dependency
+closure, including choices in the parent's build file. Target atoms stay symbolic;
+parent and sibling flag declarations stay outside the child's visible declarations.
 Compilation or writing failure preserves any previous output and removes the
 temporary file it created. A pre-existing sibling temporary file causes a safe
 failure and is never removed as though this invocation owned it. `build` never
