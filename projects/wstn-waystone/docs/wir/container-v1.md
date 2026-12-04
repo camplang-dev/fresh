@@ -90,6 +90,8 @@ Byte 19 is reserved and zero. A `u32` at offset 20 holds the flags, with bit 0
 meaning variadic. Parameter lists are consecutive in header order and use the
 entire pool. An empty list starts at the current pool index. A pointer to a
 function type uses the address space and pointer flavor recorded in its signature.
+Variadic metadata may have zero fixed parameters, including `void(...)`.
+The C99 backend refuses that shape because C99 requires a named fixed parameter.
 
 The `u16` at offset 6 of a named `STRUCT` or `UNION` type record can describe
 its public C declaration. Zero uses the default projection. One requests a
