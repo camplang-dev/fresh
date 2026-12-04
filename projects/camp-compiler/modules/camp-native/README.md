@@ -16,6 +16,10 @@ boundary.
   complete.
 - `campNativeVerifyTree` checks that a directory still holds the tree a digest
   names, so a tree can be reused instead of generated again.
+- `campNativeCheckLibrary` checks publication bytes against the current source closure and exact target,
+  project flags, artifact kind and toolchain identity before linking. It independently selects the complete Camp
+  interface, checks each export's stable producer declaration and canonical signature, and compares the actual
+  C symbol from the generator's naming pass. It writes no files and starts no toolchain process.
 - `campNativeBuildTree` compiles and links the executable of a tree for a catalog target (the host's by default) with
   that target's C toolchain. Each provider directory of the tree becomes a static library and the entry sources link
   them. The tree is only read; objects, logs and libraries go to a work directory, and a failed build leaves no file at the
@@ -35,5 +39,9 @@ settings only to compiler/linker children. `CAMP_VCVARSALL` and
 fails before C compilation with the requested architecture and a remedy.
 The interpreter continues using the physical host ABI.
 
-Direct static references: `camp-core`, `wstn-core`, `wstn-verify`,
-`wstn-target`, `wstn-toolchain` and `wstn-aot`.
+Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`, `camp-semantics`, `camp-metadata`,
+`wstn-core`, `wstn-read`, `wstn-verify`, `wstn-emit`,
+`wstn-target`, `wstn-materialize`, `wstn-companion`, `wstn-toolchain` and `wstn-aot`.
+The syntax, symbols, semantics and emitter references also support the existing bridge unit test's small
+producer fixture. It checks a valid publication and refusals for changed exports, files, configuration,
+toolchain identity and missing source-export associations without invoking a native toolchain.
