@@ -14,6 +14,12 @@ when asked.
 sections, fingerprints, flags, imports, requirement and source mapping through
 `CampMetadataPublicationOptions`. These views are borrowed for the call; the
 returned artifact owns its encoded image.
+`emitCampMetadataWithoutStorage` copies an interface to metadata-only WIR, empties
+the private `camp.wir-map` tables and removes field/global initializer text, flags
+and evaluated storage bits. It compacts the string heap, while retaining inline
+constants, parameter defaults, layouts, documentation and source availability.
+Native publication selects its configuration separately before using this
+storage-free interface with the companion's language-neutral types.
 Compiler-created declarations that Camp can name are emitted as ordinary
 declaration rows with explicit origin, addressability, reconstruction, and
 collision contracts; readers never infer those contracts from generated names.
