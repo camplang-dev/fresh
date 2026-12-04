@@ -76,3 +76,12 @@ Positive results are the `WirDiagnosticCode` numbers in
 The generated header names the runtime trap codes, including divide-by-zero,
 bounds, invalid indirect call, frame and allocation limits, and native invocation
 failures. The call returns the exact code; it does not map all traps to one value.
+
+Build the generated runtime closure and the C consumer with debug information
+when debugging the embedding code: MSVC `/Od /Zi /MDd` with `/DEBUG` at link time,
+or GCC `-O0 -g`. Keep the same CRT selection for the archive and consumer.
+Native debuggers can break on generated C names such as `wstn_runtime_open`
+and inspect typed parameters and fields such as `options.importCount`. Add the
+runtime module's source directory to the debugger's source search path for the
+generated `#line` mappings. The v1 C API does not expose the interpreted WIR
+debugger's breakpoint, stepping or inspection operations.

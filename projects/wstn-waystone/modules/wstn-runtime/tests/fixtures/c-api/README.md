@@ -38,3 +38,12 @@ Assemble `package-main.wirs` with `waystone assemble`, package it with
 `waystone package-exe`, and compile its generated C against the same runtime.
 Running it with one extra argument prints `packaged` followed by a newline and
 exits 2, exercising the adapter's `printf` import and `argc`/`argv` entry shape.
+
+Run the same consumer matrix against a Debug runtime closure and Debug C
+consumers: MSVC `/Od /Zi /MDd` with `/DEBUG` when linking, or GCC `-O0 -g`.
+For native-debugger qualification, break on `wstn_runtime_open` by its generated
+C name. The first call has null options; the next call has a typed
+`WstnRuntimeOptions` whose `importCount` is 2 and whose first import is `abs`.
+With cdb, step past the function prologue before inspecting parameters. With
+gdb, the function breakpoint already stops after the prologue. Continue after
+the inspection and require the consumer to finish successfully.
