@@ -1,0 +1,199 @@
+namespace Camp;
+
+/// Owns the matching native companion and manifest ready for transactional publication.
+public escaped class CampNativeLibraryDescription
+{
+	escaped byte[] companion;
+	escaped char[] manifest;
+
+	CampNativeLibraryDescription(escaped byte[] companion, escaped char[] manifest, within this.allocator)
+	{
+		this.companion = companion;
+		this.manifest = manifest;
+	}
+
+	/// Releases both sidecars with the allocator that made them.
+	public ~CampNativeLibraryDescription()
+	{
+		within (this.allocator)
+		{
+			delete this.companion;
+			delete this.manifest;
+		}
+	}
+
+	/// The exact selected complete interface; it contains no executable storage or private source associations.
+	public const byte[] getCompanion() => this.companion;
+	/// The manifest identifying this companion, current source, native files, exports and configuration.
+	public const char[] getManifest() => this.manifest;
+}
+
+struct CampNativeExportDescription
+{
+	CampNativeExportCheck producer;
+	const byte[] companion;
+	Wstn::NativeLibraryExport[] exports;
+	char[] text;
+	uint characters;
+	uint count;
+	bool copying;
+}
+
+scoped(description) const char[] copyCampNativeExportText(CampNativeExportDescription* description, const char[] text)
+{
+	uint first = description.characters;
+	for (uint index = 0; index < text.length; index++)
+		description.text[description.characters++] = text[index];
+	return description.text[first..description.characters];
+}
+
+_cdecl Wstn::TargetAotStatus describeCampNativeExport(void* context, Wstn::WirSymbolKind kind, uint entity,
+	uint valueType, Wstn::TargetAotText linkName, Wstn::TargetAotText cSymbol)
+{
+	CampNativeExportDescription* description = (CampNativeExportDescription*)context;
+	if (!selectCampNativeProducerExport(&description.producer, kind, entity))
+		return Wstn::TargetAotStatus.INVALID_REQUEST;
+	fixed char[Wstn::NATIVE_SIGNATURE_MAX_LENGTH] signature = default;
+	nuint length = kind == Wstn::WirSymbolKind.SYMBOL_FUNCTION
+		? Wstn::writeNativeFunctionSignature(description.companion, entity, signature[..])
+		: Wstn::writeNativeDataSignature(description.companion, valueType, signature[..]);
+	ulong needed = (ulong)description.characters + linkName.length + cSymbol.length + length;
+	if (length == 0 || needed > uint.MAX || description.count == uint.MAX)
+		return Wstn::TargetAotStatus.RESOURCE_LIMIT;
+	if (description.copying)
+	{
+		if (description.count >= description.exports.length || needed > description.text.length)
+			return Wstn::TargetAotStatus.INVALID_REQUEST;
+		const char[] link = copyCampNativeExportText(description, { .elements = linkName.bytes, .length = linkName.length });
+		const char[] symbol = copyCampNativeExportText(description, { .elements = cSymbol.bytes, .length = cSymbol.length });
+		const char[] shape = copyCampNativeExportText(description, signature[..length]);
+		// All three views point into the caller-owned text buffer, retained for both passes and manifest writing.
+		description.exports[description.count] = {
+			(unscoped(context))link, (unscoped(context))symbol, (unscoped(context))shape };
+	}
+	else
+		description.characters = (uint)needed;
+	description.count++;
+	return Wstn::TargetAotStatus.OK;
+}
+
+/// Describes the actual built native files with matching selected companion and manifest bytes.
+/// - request: Current source closure and selected configuration, with publication roles on all supplied files.
+/// - description: Receives the owned sidecars on success, otherwise null.
+/// @remarks Ignores request's existing manifest and companion. No file is written and no toolchain child is started.
+/// The publication layer writes the returned companion and commits the manifest after its native files are in place.
+public CampNativeResult campNativeDescribeLibrary(const CampNativeLibraryCheckRequest* request,
+	out escaped CampNativeLibraryDescription* description, within Allocator* allocator)
+{
+	description = null;
+	if (!validCampNativeLibraryRequest(request))
+		return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+	Wstn::TargetContext* target = null;
+	CampNativeResult prepared = createCampNativeLibraryTarget(request.target, out target);
+	finally delete target;
+	if (!prepared.succeeded())
+		return prepared;
+	fixed char[CAMP_NATIVE_DIGEST_LENGTH] fingerprint = default;
+	CampMetadataArtifact* metadata = null;
+	Wstn::WirFactAssignment[] facts = default;
+	prepared = selectCampNativeLibraryMetadata(request, target, fingerprint[..], out metadata, out facts);
+	finally delete metadata;
+	finally delete facts;
+	if (!prepared.succeeded())
+		return prepared;
+	Wstn::ToolchainBindTarget bound = Wstn::makeToolchainBindTarget(target);
+	if (!bound.available)
+		return campNativeFailure(CampNativeStatus.TARGET_REFUSED);
+	const byte[] source = request.images[0].bytes;
+	Wstn::NativeCompanionResult made = Wstn::makeNativeCompanionForTarget(source, metadata.getBytes(), bound.target, facts);
+	if (!made.succeeded())
+		return campNativeFailure(CampNativeStatus.LIBRARY_REFUSED);
+	bool adopted = false;
+	finally
+	{
+		if (!adopted)
+			delete made.image;
+	}
+	CampMetadataReadResult sourceRead = readCampMetadata(source);
+	CampMetadataReadResult companionRead = readCampMetadata(made.image);
+	Wstn::WirImageView image = Wstn::readWirImage(source).image;
+	Wstn::WirSectionView exports;
+	if (!sourceRead.succeeded() || !companionRead.succeeded() || !sourceRead.reader.getCompleteInterface()
+		|| !companionRead.reader.getCompleteInterface() || !image.findSection(Wstn::WirSectionKind.EXPORTS, out exports))
+		return campNativeFailure(CampNativeStatus.LIBRARY_REFUSED);
+	Wstn::WirEntitySelector conditions = Wstn::createWirEntitySelector(image, facts, true);
+	finally conditions.release();
+	if (conditions.allocationFailed())
+		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	Wstn::WirAotPortableInput[] inputs = stackalloc Wstn::WirAotPortableInput[request.images.length];
+	if (!fillCampNativeLibraryInputs(request, inputs))
+		return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+	CampNativeExportDescription output = { .producer = { .producer = &sourceRead.reader, .selected = &companionRead.reader,
+		.exports = exports, .conditions = &conditions }, .companion = made.image };
+	Wstn::WirAotStreamResult measured = Wstn::streamWirAotExportSymbols(inputs, campNativeArtifactKind(request.artifact),
+		facts, &output, (Wstn::WirAotExportSymbolWrite)describeCampNativeExport);
+	if (measured.status != Wstn::TargetAotStatus.OK || output.count == 0)
+		return campNativeFailure(measured.status == Wstn::TargetAotStatus.RESOURCE_LIMIT
+			? CampNativeStatus.RESOURCE_LIMIT : CampNativeStatus.LIBRARY_REFUSED);
+	if ((nuint)output.count > nuint.MAX / sizeof(Wstn::NativeLibraryExport))
+		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	Wstn::NativeLibraryExport[] rows = new Wstn::NativeLibraryExport[output.count] finally delete;
+	char[] exportText = new char[output.characters] finally delete;
+	if (rows.elements == null || exportText.elements == null)
+		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	output.producer.cursor = 0;
+	output.count = 0;
+	output.characters = 0;
+	output.exports = rows;
+	output.text = exportText;
+	output.copying = true;
+	measured = Wstn::streamWirAotExportSymbols(inputs, campNativeArtifactKind(request.artifact), facts,
+		&output, (Wstn::WirAotExportSymbolWrite)describeCampNativeExport);
+	if (measured.status != Wstn::TargetAotStatus.OK || output.count != rows.length || output.characters != exportText.length)
+		return campNativeFailure(CampNativeStatus.LIBRARY_REFUSED);
+	Wstn::NativeLibraryFile[] files = stackalloc Wstn::NativeLibraryFile[request.files.length];
+	char[] digests = stackalloc char[request.files.length * CAMP_NATIVE_DIGEST_LENGTH];
+	for (uint index = 0; index < files.length; index++)
+	{
+		if (!Wstn::computeNativeDigestText(request.files[index].bytes,
+			digests[(nuint)index * CAMP_NATIVE_DIGEST_LENGTH..(nuint)(index + 1) * CAMP_NATIVE_DIGEST_LENGTH]))
+			return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+		files[index] = { request.files[index].role, request.files[index].name,
+			digests[(nuint)index * CAMP_NATIVE_DIGEST_LENGTH..(nuint)(index + 1) * CAMP_NATIVE_DIGEST_LENGTH] };
+	}
+	fixed char[CAMP_NATIVE_DIGEST_LENGTH] sourceDigest = default;
+	fixed char[CAMP_NATIVE_DIGEST_LENGTH] companionDigest = default;
+	if (!Wstn::computeNativeDigestText(source, sourceDigest[..])
+		|| !Wstn::computeNativeDigestText(made.image, companionDigest[..]))
+		return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+	Wstn::NativeLibraryManifest manifest = { request.name,
+		request.artifact == CampNativeArtifact.STATIC_LIBRARY ? "static-library" : "shared-library",
+		sourceDigest[..], companionDigest[..], request.toolchain, request.target, fingerprint[..] };
+	nuint length = Wstn::measureNativeLibraryManifest(&manifest, files, rows);
+	if (length == 0)
+		return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+	char[] text = new char[length];
+	finally
+	{
+		if (!adopted)
+			delete text;
+	}
+	if (text.elements == null)
+		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	nuint written = 0;
+	if (Wstn::writeNativeLibraryManifest(&manifest, files, rows, text, out written) != Wstn::NativeManifestStatus.OK
+		|| written != text.length)
+		return campNativeFailure(CampNativeStatus.LIBRARY_REFUSED);
+	CampNativeLibraryCheckRequest candidate = *request;
+	candidate.manifest = text;
+	candidate.companion = made.image;
+	fixed char[2048] detail = default;
+	CampNativeResult checked = campNativeCheckLibrary(&candidate, detail[..]);
+	if (!checked.succeeded())
+		return campNativeFailure(checked.status, checked.message);
+	description = new CampNativeLibraryDescription(made.image, text);
+	if (description == null)
+		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	adopted = true;
+	return { CampNativeStatus.OK };
+}

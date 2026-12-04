@@ -20,6 +20,9 @@ boundary.
   project flags, artifact kind and toolchain identity before linking. It independently selects the complete Camp
   interface, checks each export's stable producer declaration and canonical signature, and compares the actual
   C symbol from the generator's naming pass. It writes no files and starts no toolchain process.
+- `campNativeDescribeLibrary` generates matching companion and manifest sidecars from that current source and
+  the actual built files. It uses the same identity checks before returning the owned sidecars; the publisher
+  commits the manifest after its files and companion. It does not invoke the toolchain or publish files itself.
 - `campNativeBuildTree` compiles and links the executable of a tree for a catalog target (the host's by default) with
   that target's C toolchain. Each provider directory of the tree becomes a static library and the entry sources link
   them. The tree is only read; objects, logs and libraries go to a work directory, and a failed build leaves no file at the
