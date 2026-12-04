@@ -13,7 +13,7 @@ This is the complete ID-assigned Semantic Golden Checklist, originating in `beta
 
 ## Contract and numbering
 
-- 766 reserved entries: 688 original entries plus 78 narrowly scoped additions. 740 are language/syntax or Camp-source-projection candidates; 26 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite. Five 24-3 entries (01, 04, 05, 06, 07) were reclassified from excluded to M on 2026-11-08 (see the evidence codes), and 24-5-02 from E to excluded on 2026-11-09.
+- 768 reserved entries: 688 original entries plus 80 narrowly scoped additions. 742 are language/syntax or Camp-source-projection candidates; 26 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite. Five 24-3 entries (01, 04, 05, 06, 07) were reclassified from excluded to M on 2026-11-08 (see the evidence codes), and 24-5-02 from E to excluded on 2026-11-09.
 - Group/section/test identifiers are permanent, not recalculated from future document order. Append within a section; never recycle or renumber. Existing unsectioned groups use section 1. File pattern is `##-#-##-camelCaseName[.skip].camp`.
 - Initial placeholder creation is complete; do not recreate or reset existing fixtures. Unimplemented entries retain skipped, code-free placeholders with `// Purpose:` and no required expected output. Optional `//!expected` mode is only a hint; do not force a future project test into a single-source shape.
 - Active golden headers follow `handoffs/beta-handoff-onboarding.md` and
@@ -38,7 +38,7 @@ This is the complete ID-assigned Semantic Golden Checklist, originating in `beta
 
 Each group keeps its own checklist beside its goldens, with every ID and its history. Entries are listed as `[x]` checked or `[ ]` open; IDs are permanent.
 
-- [01. Source structure, lookup, visibility, and static containers](goldens/01-structure/CHECKLIST.md) — 68 entries, 61 checked
+- [01. Source structure, lookup, visibility, and static containers](goldens/01-structure/CHECKLIST.md) — 70 entries, 63 checked
 - [02. Availability and target-dependent language rules](goldens/02-availability/CHECKLIST.md) — 42 entries, 40 checked
 - [03. Literals, scalar expressions, constants, and nominal values](goldens/03-values/CHECKLIST.md) — 62 entries, 59 checked
 - [04. Arrays, optionals, grouped values, and expanded storage](goldens/04-storage/CHECKLIST.md) — 77 entries, 74 checked
