@@ -7,6 +7,10 @@ library and the link (B10N.7). The format is in
 - `makeNativeCompanion` writes the metadata-only companion of a WIR image: the
   producer's `METADATA_TABLES` plus the language-neutral interface (`STRINGS`,
   `TYPES`, `FIELDS`, `FUNCTION_SIGNATURES`, `FUNCTION_TYPES`).
+- `makeNativeCompanionWithMetadata` combines a producer-projected metadata-only
+  interface with the source's language-neutral interface, then verifies the
+  result. The producer selects configuration and removes its private mappings;
+  Waystone preserves the replacement metadata without interpreting its schema.
 - `writeNativeLibraryManifest`, `parseNativeLibraryManifest`,
   `findNativeLibraryFile` and `findNativeLibraryExport` write and read the manifest
   text: header keys, one `file:` line per published file, one `export:` line per
