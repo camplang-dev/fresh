@@ -31,6 +31,11 @@ library and the link (B10N.7). The format is in
 - `checkNativeLibrary` refuses a mismatched file, companion, manifest, source image
   or target before linking, naming the provider and the consumer; a changed file is
   named with both hashes.
+- `checkNativeLibrarySource` additionally requires the current source digest and
+  regenerates its selected interface from independently projected producer metadata.
+  Comparing the complete deterministic companion catches changed aggregate fields
+  and producer rows even when the sidecar hashes were updated together. The producer
+  bridge still checks export identities and actual C symbol mappings.
 - `computeNativeDigestText` and `nativeDigestMatches` give plain SHA-256 digests.
 
 The module depends on `wstn-core`, `wstn-read`, `wstn-write`, `wstn-verify` and

@@ -177,7 +177,7 @@ and stops at the first failure. It repairs nothing, and `files` are the publishe
 files the consumer found, each by name.
 
 1. The manifest parses.
-2. Its `name` equals the consumer's, when the consumer gives one.
+2. Its `name`, artifact `kind` and `toolchain` equal the consumer's, for each expected value supplied.
 3. The library file's name equals the consumer's, when given.
 4. A consumer that links through an import library (a Windows shared library) finds
    an `import-library` file listed.
@@ -187,6 +187,14 @@ files the consumer found, each by name.
 8. The companion's SHA-256 equals `companion`.
 9. The companion reads, verifies and is metadata-only.
 10. Every export's function or `data:TYPE` signature is one the companion describes.
+
+`checkNativeLibrarySource` adds an independent current-source check. Its producer
+metadata input must be projected from that source for the selected configuration,
+never copied from the sidecar under inspection. The check always hashes the current
+source, then regenerates the settled companion and compares the entire deterministic
+image. Changed aggregate fields, array geometry, static function ABI types and
+producer rows are refused even if both sidecar hashes were updated consistently.
+The producer bridge separately checks export identity and the actual C symbol map.
 
 A library re-signed or stripped after publication is a mismatch at step 7, and the
 diagnostic names the file and its role and gives both hashes, the file's and the
