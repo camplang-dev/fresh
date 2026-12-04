@@ -13,7 +13,9 @@ boundary.
 - `campNativeWriteTree` generates the portable C delivery tree of a set of
   images into a directory, and returns the digest of the tree's manifest. The
   tree is written beside the directory and moved into place only when it is
-  complete.
+  complete. A library's one canonical `NAME.h` is at the C-tree root. It is generated from the original portable
+  closure and every source-eligible target, so its bytes depend on source and flags rather than target, mode or profile.
+  Define `NAME_STATIC` for a static C consumer; Windows imports are the default. Build instructions name the flag.
 - `campNativeVerifyTree` checks that a directory still holds the tree a digest
   names, so a tree can be reused instead of generated again.
 - `campNativeCheckLibrary` checks publication bytes against the current source closure and exact target,
@@ -31,14 +33,16 @@ boundary.
   Windows DLL; its publication fingerprint joins the consumer tree's cache key. Keep the descriptor alive through
   both calls. Public bridge types contain no Waystone descriptors.
 - `campNativeDescribeLibraryInputs` and `campNativeCheckLibraryInputs` encode and check the independent producer
-  input record. A valid changed input key requests a rebuild. With the same key, manifest/header changes are
-  refused. The canonical record has its own checksum and leaves WIR and native-library-v1 unchanged.
+  input record, including the relative canonical-header path. A valid changed input key requests a rebuild. With
+  the same key, manifest/header/path changes are refused. The canonical record has its own checksum; its size is
+  measured for the actual path. The publication layer writes it before committing the manifest.
 - `campNativeSelectLibraryEnvironment` evaluates the producer's resolved flag graph against the selected catalog
   target and captures the discovered C compiler's version and debug/release profile. It owns the enabled project
   atom names; target facts stay inside the bridge. Its compiler version query compiles no source and runs no program.
-- `campNativePublishLibrary` stages the native files, public header and generated sidecars beside their destinations,
+- `campNativePublishLibrary` stages the native files, input record and generated sidecars beside their destinations,
   retains replaced files for rollback, and commits the manifest last. I/O failure or a cancellation poll restores
-  prior outputs. A recovery path is reported if restoration or post-commit backup cleanup cannot finish.
+  prior outputs. The manifest binds the existing C-tree header by relative path and digest; no copy is published
+  in a binary directory. A recovery path is reported if restoration or post-commit backup cleanup cannot finish.
 - `campNativeBuildTree` compiles and links the executable of a tree for a catalog target (the host's by default) with
   that target's C toolchain. Each provider directory of the tree becomes a static library and the entry sources link
   them. The tree is only read; objects, logs and libraries go to a work directory, and a failed build leaves no file at the

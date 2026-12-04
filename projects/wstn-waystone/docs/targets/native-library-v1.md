@@ -158,6 +158,13 @@ signature spellings; the bridge must first verify the manifest, producer export
 identity and complete type closure. A named aggregate's signature alone does
 not prove that its fields agree.
 
+Camp also supplies `WirAotPortableInput.namingImage`, the original portable
+producer image, for naming. Inactive exports continue to reserve their names,
+so selecting a native companion cannot rename a consumer's public C symbols.
+Static and shared roots use the same private-name prefixing. This keeps the
+actual public ABI consistent with the one canonical portable header; provider
+type checking and calls still use the verified companion and C bindings.
+
 The companion supplies declarations only. It has no executable `FUNCTIONS`,
 `GLOBALS`, `CODE` or `INITIALIZERS` section, creates no provider C tree or archive,
 and does not constrain the eligibility of code already compiled for the checked
