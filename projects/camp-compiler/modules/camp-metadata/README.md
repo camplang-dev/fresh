@@ -20,6 +20,12 @@ and evaluated storage bits. It compacts the string heap, while retaining inline
 constants, parameter defaults, layouts, documentation and source availability.
 Native publication selects its configuration separately before using this
 storage-free interface with the companion's language-neutral types.
+`emitCampNativeMetadata` performs both operations from an explicit set of enabled
+atoms. It removes inactive declarations and dependent rows, remaps references and
+indexes, selects the first matching alias alternative and clears availability.
+Project flags retain their settled boolean values for residual API expressions;
+native-import declarations retain the selected logical bindings without guards.
+The operation selects no host target and does not publish a native artifact.
 Compiler-created declarations that Camp can name are emitted as ordinary
 declaration rows with explicit origin, addressability, reconstruction, and
 collision contracts; readers never infer those contracts from generated names.
