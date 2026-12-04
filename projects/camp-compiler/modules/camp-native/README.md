@@ -25,6 +25,14 @@ boundary.
   commits the manifest after its files and companion. It does not invoke the toolchain or publish files itself.
   Codeless producers keep their requested static/shared artifact and publish zero export rows. Windows requires
   an import library only when ABI exports need it; zero-export libraries retain every other identity check.
+- `campNativeOpenLibrary` performs the complete current-source check and owns the verified companion and actual
+  C export associations. A `CampNativeImage` can select this descriptor instead of portable definitions during
+  generation and linking. Its link input comes from the manifest's role, including no import input for an empty
+  Windows DLL; its publication fingerprint joins the consumer tree's cache key. Keep the descriptor alive through
+  both calls. Public bridge types contain no Waystone descriptors.
+- `campNativeDescribeLibraryInputs` and `campNativeCheckLibraryInputs` encode and check the independent producer
+  input record. A valid changed input key requests a rebuild. With the same key, manifest/header changes are
+  refused. The canonical record has its own checksum and leaves WIR and native-library-v1 unchanged.
 - `campNativeSelectLibraryEnvironment` evaluates the producer's resolved flag graph against the selected catalog
   target and captures the discovered C compiler's version and debug/release profile. It owns the enabled project
   atom names; target facts stay inside the bridge. Its compiler version query compiles no source and runs no program.

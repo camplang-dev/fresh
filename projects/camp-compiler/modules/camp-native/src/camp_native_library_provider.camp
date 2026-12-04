@@ -1,0 +1,300 @@
+namespace Camp;
+
+struct CampNativeProviderExport
+{
+	uint kind;
+	uint interfaceId;
+	uint globalFlags;
+}
+
+/// Owns a verified native interface and its actual C export associations.
+/// @remarks Only campNativeOpenLibrary creates these descriptors. Retain one through tree generation and linking.
+public escaped class CampNativeLibraryProvider
+{
+	escaped byte[] companion;
+	escaped char[] manifest;
+	escaped CampNativeProviderExport[] exports;
+	bool shared;
+	bool windows;
+
+	CampNativeLibraryProvider(escaped byte[] companion, escaped char[] manifest,
+		escaped CampNativeProviderExport[] exports, bool shared, bool windows, within this.allocator)
+	{
+		this.companion = companion;
+		this.manifest = manifest;
+		this.exports = exports;
+		this.shared = shared;
+		this.windows = windows;
+	}
+
+	/// Releases the retained publication metadata with its original allocator.
+	public ~CampNativeLibraryProvider()
+	{
+		within (this.allocator)
+		{
+			delete this.companion;
+			delete this.manifest;
+			delete this.exports;
+		}
+	}
+
+	/// The selected complete interface used in place of the producer's portable definitions.
+	public const byte[] getCompanion() => this.companion;
+
+	/// The mode of this verified implementation.
+	public CampNativeArtifact getArtifact() => this.shared ? CampNativeArtifact.SHARED_LIBRARY : CampNativeArtifact.STATIC_LIBRARY;
+
+	/// The exact catalog target for which the publication was verified.
+	public const char[] getTarget()
+	{
+		Wstn::NativeLibraryManifest manifest;
+		nuint files = 0;
+		nuint exports = 0;
+		if (Wstn::parseNativeLibraryManifest(this.manifest, out manifest, out files, out exports) != Wstn::NativeManifestStatus.OK)
+			return default;
+		return manifest.target;
+	}
+
+	/// Copies the publication identity as lowercase SHA-256 text for a consumer's generated-tree cache key.
+	public bool copyPublicationFingerprint(char[] destination)
+	{
+		return Wstn::computeNativeDigestText({ .elements = (const byte*)this.manifest.elements,
+			.length = this.manifest.length }, destination);
+	}
+
+	/// The manifest's link-input basename, or empty for a Windows shared library with no exported ABI.
+	public const char[] getLinkFile()
+	{
+		if (this.shared && this.windows && this.exports.length == 0)
+			return default;
+		const char[] wanted = this.shared ? (this.windows ? "import-library" : "shared-library") : "static-library";
+		const char[] role;
+		const char[] name;
+		const char[] digest;
+		for (uint index = 0; Wstn::findNativeLibraryFile(this.manifest, index, out role, out name, out digest); index++)
+			if (role.compareTo(wanted) == 0)
+				return name;
+		return default;
+	}
+
+	internal uint getExportCount() => (uint)this.exports.length;
+
+	internal bool matchesSource(const byte[] source)
+	{
+		Wstn::NativeLibraryManifest manifest;
+		nuint files = 0;
+		nuint exports = 0;
+		fixed char[CAMP_NATIVE_DIGEST_LENGTH] digest = default;
+		return Wstn::parseNativeLibraryManifest(this.manifest, out manifest, out files, out exports)
+			== Wstn::NativeManifestStatus.OK && Wstn::computeNativeDigestText(source, digest[..])
+			&& manifest.sourceImage.compareTo(digest[..]) == 0;
+	}
+
+	internal bool fillBindings(Wstn::WirAotNativeExportBinding[] bindings)
+	{
+		if (bindings.length != this.exports.length)
+			return false;
+		for (uint index = 0; index < bindings.length; index++)
+		{
+			const char[] link;
+			const char[] symbol;
+			const char[] signature;
+			if (!Wstn::findNativeLibraryExport(this.manifest, index, out link, out symbol, out signature))
+				return false;
+			CampNativeProviderExport item = this.exports[index];
+			// Both text views borrow the descriptor retained by the synchronous bridge call.
+			bindings[index] = (escaped Wstn::WirAotNativeExportBinding){ campNativeText(link), campNativeText(symbol),
+				(Wstn::WirSymbolKind)item.kind, item.interfaceId, item.globalFlags };
+		}
+		return true;
+	}
+
+	internal bool isShared() => this.shared;
+}
+
+struct CampNativeProviderCollector
+{
+	CampNativeProviderExport[] exports;
+	const byte[] source;
+	uint count;
+}
+
+_cdecl Wstn::TargetAotStatus collectCampNativeProviderExport(void* context, Wstn::WirSymbolKind kind, uint entity,
+	uint valueType, Wstn::TargetAotText linkName, Wstn::TargetAotText cSymbol)
+{
+	CampNativeProviderCollector* collector = (CampNativeProviderCollector*)context;
+	if (collector.count >= collector.exports.length)
+		return Wstn::TargetAotStatus.INVALID_REQUEST;
+	uint flags = 0;
+	if (kind == Wstn::WirSymbolKind.SYMBOL_GLOBAL)
+	{
+		Wstn::WirSectionView globals;
+		if (!Wstn::readWirImage(collector.source).image.findSection(Wstn::WirSectionKind.GLOBALS, out globals))
+			return Wstn::TargetAotStatus.INVALID_REQUEST;
+		bool found = false;
+		for (uint index = 0; index < globals.entryCount(); index++)
+			if (nativeLibraryU32(globals.payload(), (nuint)index * globals.entrySize()) == entity)
+			{
+				flags = Wstn::readWirGlobalFlags(globals, index) & Wstn::WIR_GLOBAL_FLAG_READONLY;
+				found = true;
+				break;
+			}
+		if (!found)
+			return Wstn::TargetAotStatus.INVALID_REQUEST;
+	}
+	collector.exports[collector.count++] = { (uint)kind,
+		kind == Wstn::WirSymbolKind.SYMBOL_FUNCTION ? entity : valueType, flags };
+	return Wstn::TargetAotStatus.OK;
+}
+
+/// Verifies a native publication against its current producer, then retains its interface and actual C bindings.
+/// - provider: Receives the owned descriptor on success, otherwise null.
+/// - detailBuffer: Receives the refusal diagnostic, borrowed by the result.
+/// @remarks No compiler or linker child runs. Publication file bytes remain the caller's responsibility until linking.
+public CampNativeResult campNativeOpenLibrary(const CampNativeLibraryCheckRequest* request,
+	out escaped CampNativeLibraryProvider* provider, char[] detailBuffer, within Allocator* allocator)
+{
+	provider = null;
+	CampNativeResult checked = campNativeCheckLibrary(request, detailBuffer);
+	if (!checked.succeeded())
+		return checked;
+	Wstn::NativeLibraryManifest manifest;
+	nuint fileCount = 0;
+	nuint exportCount = 0;
+	if (Wstn::parseNativeLibraryManifest(request.manifest, out manifest, out fileCount, out exportCount)
+		!= Wstn::NativeManifestStatus.OK || exportCount > uint.MAX
+		|| exportCount > nuint.MAX / sizeof(CampNativeProviderExport))
+		return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+	byte[] companion = new byte[request.companion.length];
+	char[] text = new char[request.manifest.length];
+	CampNativeProviderExport[] exports = default;
+	if (exportCount != 0)
+		exports = new CampNativeProviderExport[exportCount];
+	bool adopted = false;
+	finally
+	{
+		if (!adopted)
+		{
+			delete companion;
+			delete text;
+			delete exports;
+		}
+	}
+	if (companion.elements == null || text.elements == null || (exportCount != 0 && exports.elements == null))
+		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	for (nuint index = 0; index < companion.length; index++)
+		companion[index] = request.companion[index];
+	for (nuint index = 0; index < text.length; index++)
+		text[index] = request.manifest[index];
+	Wstn::TargetContext* target = null;
+	checked = createCampNativeLibraryTarget(request.target, out target);
+	finally delete target;
+	if (!checked.succeeded())
+		return checked;
+	fixed char[CAMP_NATIVE_DIGEST_LENGTH] fingerprint = default;
+	CampMetadataArtifact* metadata = null;
+	Wstn::WirFactAssignment[] facts = default;
+	checked = selectCampNativeLibraryMetadata(request, target, fingerprint[..], out metadata, out facts);
+	finally delete metadata;
+	finally delete facts;
+	if (!checked.succeeded())
+		return checked;
+	Wstn::WirAotPortableInput[] inputs = stackalloc Wstn::WirAotPortableInput[request.images.length];
+	Wstn::WirAotNativeExportBinding[] bindings = default;
+	checked = allocateCampNativeBindings(request.images, out bindings);
+	finally delete bindings;
+	if (!checked.succeeded())
+		return checked;
+	if (!fillCampNativeLibraryInputs(request, inputs, bindings))
+		return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+	CampNativeProviderCollector collector = { exports, request.images[0].bytes };
+	Wstn::WirAotStreamResult result = Wstn::streamWirAotExportSymbols(inputs, campNativeArtifactKind(request.artifact),
+		facts, &collector, (Wstn::WirAotExportSymbolWrite)collectCampNativeProviderExport);
+	if (result.status != Wstn::TargetAotStatus.OK || collector.count != exportCount)
+		return campNativeFailure(result.status == Wstn::TargetAotStatus.RESOURCE_LIMIT
+			? CampNativeStatus.RESOURCE_LIMIT : CampNativeStatus.LIBRARY_REFUSED);
+	provider = new CampNativeLibraryProvider(companion, text, exports,
+		request.artifact == CampNativeArtifact.SHARED_LIBRARY, target.factEnabled("OS_WINDOWS"));
+	if (provider == null)
+		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	adopted = true;
+	return { CampNativeStatus.OK };
+}
+
+internal bool countCampNativeProviderBindings(const CampNativeImage[] images, out uint count)
+{
+	count = 0;
+	for (uint index = 0; index < images.length; index++)
+	{
+		CampNativeLibraryProvider* provider = images[index].nativeProvider;
+		if (provider == null)
+			continue;
+		uint added = provider.getExportCount();
+		if (index == 0 || added > uint.MAX - count || !provider.matchesSource(images[index].bytes))
+			return false;
+		count += added;
+	}
+	return count <= nuint.MAX / sizeof(Wstn::WirAotNativeExportBinding);
+}
+
+internal bool selectCampNativeProviderTarget(const CampNativeImage[] images, out const char[] target)
+{
+	target = default;
+	for (uint index = 0; index < images.length; index++)
+	{
+		CampNativeLibraryProvider* provider = images[index].nativeProvider;
+		if (provider == null)
+			continue;
+		const char[] selected = provider.getTarget();
+		if (selected.length == 0 || (target.length != 0 && target.compareTo(selected) != 0))
+			return false;
+		target = selected;
+	}
+	return true;
+}
+
+internal CampNativeResult allocateCampNativeBindings(const CampNativeImage[] images,
+	out escaped Wstn::WirAotNativeExportBinding[] bindings, within Allocator* allocator)
+{
+	bindings = default;
+	uint count = 0;
+	if (!countCampNativeProviderBindings(images, out count))
+		return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+	if (count != 0)
+	{
+		bindings = new Wstn::WirAotNativeExportBinding[count];
+		if (bindings.elements == null)
+			return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	}
+	return { CampNativeStatus.OK };
+}
+
+internal bool fillCampNativeInputs(const CampNativeImage[] images,
+	CampNativeArtifact artifact, const char[] name, Wstn::WirAotPortableInput[] inputs,
+	Wstn::WirAotNativeExportBinding[] bindings)
+{
+	if (images.length != inputs.length)
+		return false;
+	uint used = 0;
+	for (uint index = 0; index < images.length; index++)
+	{
+		const byte[] bytes = images[index].bytes;
+		CampNativeLibraryProvider* provider = images[index].nativeProvider;
+		if (provider != null)
+			bytes = provider.getCompanion();
+		if (bytes.length == 0 || bytes.length > uint.MAX || (index == 0 && provider != null))
+			return false;
+		// The bridge retains the request and provider owners until its synchronous emission/build returns.
+		inputs[index] = (escaped Wstn::WirAotPortableInput){ index == 0 ? (artifact == CampNativeArtifact.STATIC_LIBRARY ? campNativeText(name) : default)
+			: campNativeText(images[index].moduleName), { bytes.elements, (uint)bytes.length } };
+		if (provider == null)
+			continue;
+		uint count = provider.getExportCount();
+		if (used > bindings.length || count > bindings.length - used
+			|| !provider.fillBindings(bindings[used..used + count]))
+			return false;
+		inputs[index].nativeProvider = (escaped Wstn::WirAotNativeProvider){ true, provider.isShared(), bindings[used..used + count] };
+		used += count;
+	}
+	return used == bindings.length;
+}
