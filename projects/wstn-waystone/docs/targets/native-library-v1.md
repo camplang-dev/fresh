@@ -127,8 +127,9 @@ the result.
 
 For C generation, `WirAotPortableInput.nativeProvider` marks a metadata-only
 provider. Its `WirAotNativeExportBinding` records map module export names and
-function-signature or data TypeIds to the verified C symbols, convention and
-read-only data flags. The caller retains these borrowed descriptors throughout
+function-signature or data TypeIds to the verified C symbols and read-only data
+flags. The convention comes from the function's associated static type, with no
+second convention field in the descriptor. The caller retains these borrowed descriptors throughout
 generation. AOT refuses malformed identifiers, ambiguous bindings and mismatched
 signature spellings; the bridge must first verify the manifest, producer export
 identity and complete type closure. A named aggregate's signature alone does

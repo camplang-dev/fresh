@@ -10,7 +10,8 @@ forming a native pointer.
 Producer order is the canonical v1 section order. Padding is zero. The 32-byte
 content hash is SHA-256 over the complete image with bytes 60–91 treated as
 zero; the flags field, directory, padding, and every section byte are in the
-hash domain. This producer writes format 0.4. A reader accepts major 0. An unknown
+hash domain. This producer and reader use format 0.5. Other format versions are rejected;
+there is no compatibility reader for the former 80-byte function-signature record. An unknown
 required feature or required section, or a record size a section's kind does not
 allow, rejects the image; an unknown optional section is ignored by an
 execution-only reader and retained by a future preservation-capable reader.
@@ -127,8 +128,26 @@ execution readers may ignore them.
 A metadata-only image sets header flag bit 1, contains `METADATA_TABLES`, and
 contains no `CODE`, `FUNCTIONS`, `GLOBALS`, or `INITIALIZERS` section. Readers
 reject a contradictory flag/section combination. It may also carry `STRINGS`,
-`TYPES`, `FIELDS`, and `FUNCTION_SIGNATURES`, which give the language-neutral
+`TYPES`, `FIELDS`, `FUNCTION_SIGNATURES` and `FUNCTION_TYPES`, which give the language-neutral
 interface: the verifier checks each signature's types but not that its function
 exists, since the functions belong to the image the metadata describes. Metadata-only images need no
 fake function or code record. Mixed executable images carry metadata without
 the role flag.
+
+## Defined function types (format 0.5)
+
+A `FUNCTION_SIGNATURES` record is 84 bytes. Offsets 0 and 4 hold the FunctionId
+and return TypeId. Byte 8 is the fixed parameter count (at most 16); bytes 9–11
+are reserved. Offset 12 holds flags, with bit 0 meaning variadic. Sixteen
+parameter TypeId slots occupy offsets 16–79. Offset 80 holds `function_type`,
+a nonzero TypeId of kind `FUNCTION` with its `FUNCTION_TYPES` entry.
+
+That function type is authoritative for return and parameter types, variadic
+state and calling convention. The verifier requires agreement with the signature's
+existing fields and, when present, the `FUNCTIONS` return and parameter count.
+Typed `ADDR_FUNC` and initializer function addresses must agree with this static
+type, including the calling convention. A metadata-only companion retains the
+association without introducing a function definition. Source emitters intern
+the lowered ABI type from the declaration's resolved call-spec; neither names nor
+address uses infer it. C definitions and declarations and native manifest
+signature text use this association. This changes no runtime C API layout.
