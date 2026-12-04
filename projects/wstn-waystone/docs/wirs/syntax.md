@@ -412,6 +412,16 @@ addOne ENDP
 
 `PROC` creates the WIR function and function-signature records. Parameters are a
 comma-separated list of declared types. The return type after `->` is mandatory.
+An optional convention between `PROC` and `(` selects `cdecl` (the default),
+`stdcall`, `sysv`, or `win64`. A final `...` marks a variadic signature.
+The signature's static function type carries these properties in WIR 0.5.
+
+Function types can also be named explicitly, for example
+`Callback TYPE FN stdcall (Int) -> Int`, then used as the target of a `PTR`
+type. This semantic form describes DATA address space and DATA pointer flavor,
+with up to 16 fixed parameters. Other function-type facets or longer signatures
+use the complete-image form so disassembly preserves their information.
+
 The first statement must be exactly one `REGISTERS` declaration. Its list gives
 the static WIR type of each register in register-number order; an empty list is
 valid. A function ends with the same identifier followed by `ENDP`.
@@ -583,7 +593,7 @@ where WIR requires information or behavior that MASM does not represent:
 | `PTR(address-space, flavor) target` has two facets. | WIR stores address space and pointer flavor independently for non-flat targets. |
 | Array counts name constant expressions. | WIR array records refer to a constant-expression ID, not an assembler-time byte count. |
 | Fields carry quoted names and explicit types. | WIR retains field identity and semantic type rather than only byte offsets. |
-| `PROC` includes typed parameters and a return type. | WIR has an exact function-signature table independent of a native calling convention. |
+| `PROC` includes typed parameters, a return type and an optional convention. | WIR associates each signature with its static ABI function type. |
 | `REGISTERS` gives every register's type. | WIR registers are per-function typed values, not untyped physical CPU registers. |
 | Native imports use `library` and `extern` records. | WIR preserves library, entry point, signature, flags, and calling convention as structured records. |
 | Functions may call only earlier declarations. | Deterministic single-pass ID assignment avoids an implicit linker or source-language declaration model. |

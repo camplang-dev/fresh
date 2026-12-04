@@ -95,6 +95,12 @@ Top-level variadic signatures also end in `...`, as in `c_int(*c_char,...)`
 or `void(...)`. Fixed and variadic signatures are distinct in companion and
 runtime import checks.
 
+Defined function signatures use the static function TypeId associated at offset
+80 of their format-0.5 `FUNCTION_SIGNATURES` record. A non-default convention
+prefixes the complete signature, for example `stdcall:c_int(c_int)`. The same
+association survives in the companion and controls generated C definitions and
+declarations.
+
 For example `c_int(c_int,*c_char)`, `void(*struct:Pair)` and
 `c_int(^c_int(c_int))`. A consumer that holds
 its own import record compares the text; `nativeImageHasSignature` tells whether
