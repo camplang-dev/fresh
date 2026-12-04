@@ -190,10 +190,11 @@ dot, and a build-file import is selected only when its final configuration
 predicate is true. `BUILD_AOT` applies only to native import conditions.
 It is true when building a native artifact and false when interpreting.
 Use `--import{!BUILD_AOT} NAME=LIBRARY` in a build file for an interpreter-only
-provider. Providers are opened once per execution session. A foreign
+provider. Interpreted execution opens providers once per session. A foreign
 `@import("name")` selects a provider, while an unqualified foreign symbol must
-exist in exactly one active provider. Portable WIR records the logical import
-for selection by its consumer. The build-argument grammar
+exist in exactly one active provider. Native Windows builds inspect DLL exports to generate import libraries;
+POSIX builds pass the selected libraries to the linker without loading them and report its link failures.
+Portable WIR records the logical import for selection by its consumer. The build-argument grammar
 also reserves `--link`/`-l`, `--framework`/`-f`, `--reference`/`-r`,
 and `--include`; each currently gives an explicit owning-stage
 diagnostic rather than being ignored (`-l`/`-f`: B10N). `-r`/`--reference` binds a compiled `.wir` (below). In a build file the same

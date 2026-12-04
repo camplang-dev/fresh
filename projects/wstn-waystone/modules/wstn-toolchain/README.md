@@ -22,9 +22,9 @@ references a `camp-*` one.
   partial import library cannot hide an SDK library such as `kernel32.lib`. On x86, `ToolchainImport.abi` carries
   stdcall parameter sizes; generated definitions map the decorated COFF symbol to the actual DLL export with
   `EXPORTAS`. The import-library commands precede C compilation. Plain logical names on GCC/Clang become `-lNAME`.
-- `ToolchainLibrary` checks whether a selected library exports a name before a native build. Windows maps the
-  selected-bitness image as a resource, without `DllMain`; POSIX inspects a host-library handle. The retained handle
-  is released with the object.
+- `ToolchainLibrary` checks Windows export names before generating an import library. It maps the selected-bitness
+  image as a resource, without running `DllMain`, and releases the mapping with the object. POSIX builds pass
+  libraries to the linker without loading them; missing libraries or symbols produce the toolchain's link diagnostic.
 - A link or archive line longer than a profile's limit moves its arguments into
   a response file, planned as a `WRITE_FILE` command that runs first.
 - `generateToolchainDelivery` writes a Makefile, `build.bat` and a README for a
