@@ -10,6 +10,10 @@ Its compiler-facing boundary opens complete interfaces before declaration
 queries, emits normalized metadata-only companions, compares APIs by stable
 declaration key, and streams a Camp-oriented JSON projection or a Camp source projection only
 when asked.
+`emitCampSourceMetadataWir` takes its optional document selection, executable
+sections, fingerprints, flags, imports, requirement and source mapping through
+`CampMetadataPublicationOptions`. These views are borrowed for the call; the
+returned artifact owns its encoded image.
 Compiler-created declarations that Camp can name are emitted as ordinary
 declaration rows with explicit origin, addressability, reconstruction, and
 collision contracts; readers never infer those contracts from generated names.
