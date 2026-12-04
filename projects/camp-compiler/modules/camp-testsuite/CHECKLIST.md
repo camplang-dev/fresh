@@ -49,10 +49,10 @@ Each group keeps its own checklist beside its goldens, with every ID and its his
 - [09. Interpolated text](goldens/09-interpolation/CHECKLIST.md) — 27 entries, 25 checked
 - [10. Conversion categories and raw fences](goldens/10-conversions/CHECKLIST.md) — 54 entries, 54 checked
 - [11. Dependent constness and signature compatibility](goldens/11-constness/CHECKLIST.md) — 22 entries, 21 checked
-- [12. Lifetimes and retained state](goldens/12-lifetimes/CHECKLIST.md) — 38 entries, 38 checked
+- [12. Lifetimes and retained state](goldens/12-lifetimes/CHECKLIST.md) — 38 entries, 38 checked; escaped struct conformance rejected (hq#790)
 - [13. Generics, capabilities, and materialized results](goldens/13-generics/CHECKLIST.md) — 65 entries, 64 checked
 - [14. Callable values and explicit ascription](goldens/14-callables/CHECKLIST.md) — 40 entries, 38 checked
-- [15. Interfaces, ascription, slot precedence, and conformance](goldens/15-interfaces/CHECKLIST.md) — 44 entries, 42 checked
+- [15. Interfaces, ascription, slot precedence, and conformance](goldens/15-interfaces/CHECKLIST.md) — 44 entries, 42 checked; explicit escaped-interface struct slot/accessor covered (hq#790)
 - [16. Abstract and virtual class hierarchies](goldens/16-hierarchies/CHECKLIST.md) — 39 entries, 39 checked
 - [17. Construction, storage, deletion, and allocators](goldens/17-lifecycle/CHECKLIST.md) — 56 entries, 54 checked
 - [18. Shadow classes](goldens/18-shadow/CHECKLIST.md) — 28 entries, 27 checked
