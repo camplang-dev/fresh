@@ -114,6 +114,17 @@ A data signature describes an external object; it adds no storage, initializer o
 `GLOBALS` section to the companion. Static references bind the exported storage directly.
 Shared data references on Windows declare that object with `dllimport`.
 
+`makeNativeCompanionForTarget` combines producer-selected metadata with types
+selected by the binder for explicit target facts. Bound integer and struct heads
+become their selected shapes, inactive fields and static function types are
+removed, and retained function-type slots and parameter pools are remapped.
+Source TypeIds and function-signature identities stay stable. Array extents are
+frozen into literal `CONST_EXPR` and `CONST_LITERALS` records, referenced only by
+the interface's array types. These constants describe type geometry; they do not
+initialize objects. No source initializer expression, storage, body or condition
+section is copied. Missing facts or an inconsistent remaining type closure refuse
+the result.
+
 For C generation, `WirAotPortableInput.nativeProvider` marks a metadata-only
 provider. Its `WirAotNativeExportBinding` records map module export names and
 function-signature or data TypeIds to the verified C symbols, convention and

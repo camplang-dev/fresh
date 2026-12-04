@@ -1,0 +1,313 @@
+namespace Wstn;
+
+struct NativeCompanionFields
+{
+	uint first;
+	uint count;
+}
+
+/// Writes a metadata-only native interface for one explicit target and complete fact assignment.
+/// @remarks The producer supplies its already selected metadata. The binder selects language-neutral types and fields;
+/// array extents become literal interface constants, with no storage initializer or executable code. Source TypeIds
+/// and function IDs remain stable. The caller owns the returned image. Neither input is changed.
+public NativeCompanionResult makeNativeCompanionForTarget(const byte[] sourceImage, const byte[] metadataImage,
+	WirTarget target, const WirFactAssignment[] facts, within Allocator* allocator)
+{
+	WirReadResult source = readWirImage(sourceImage);
+	if (!source.succeeded() || !verifyWirImage(sourceImage).succeeded())
+		return { INVALID_SOURCE };
+	WirReadResult replacement = readWirImage(metadataImage);
+	if (!replacement.succeeded() || !replacement.image.isMetadataOnly() || !verifyWirImage(metadataImage).succeeded())
+		return { INVALID_METADATA };
+	WirSectionView metadata;
+	if (!replacement.image.findSection(METADATA_TABLES, out metadata))
+		return { NO_METADATA };
+	WirBindResult[] bound = new WirBindResult[1] finally delete;
+	if (bound.elements == null)
+		return { RESOURCE_LIMIT };
+	bound[0] = default;
+	finally releaseWirBoundModule(&bound[0].module);
+	if (!bindWirImageInto(sourceImage, target, { true, default, facts, true }, &bound[0]))
+		return { TARGET_REFUSED };
+	WirBoundModule* module = &bound[0].module;
+	HashMap<uint, uint>* selectedTypes = new HashMap<uint, uint>(uint.HASH_POLICY) finally delete;
+	if (selectedTypes == null)
+		return { RESOURCE_LIMIT };
+	for (uint index = 0; index < module.typeCount; index++)
+	{
+		uint id = module.types[index].id.raw();
+		selectedTypes.setItem(id, index + 1);
+		if (selectedTypes.getItem(id) != index + 1)
+			return { RESOURCE_LIMIT };
+	}
+	WirSectionView sourceTypes;
+	WirSectionView sourceFields;
+	source.image.findSection(TYPES, out sourceTypes);
+	bool hasFields = source.image.findSection(FIELDS, out sourceFields);
+	HashMap<uint, NativeCompanionFields>* owners = new HashMap<uint, NativeCompanionFields>(uint.HASH_POLICY) finally delete;
+	uint[] nextFields = new uint[module.fieldCount] finally delete;
+	if (owners == null || (module.fieldCount != 0 && nextFields.elements == null))
+		return { RESOURCE_LIMIT };
+	for (uint index = module.fieldCount; index != 0; index--)
+	{
+		uint owner = module.fields[index - 1].ownerType.raw();
+		NativeCompanionFields group = owners.getItem(owner);
+		nextFields[index - 1] = group.first;
+		group.first = index;
+		group.count++;
+		owners.setItem(owner, group);
+		if (owners.getItem(owner).first != index)
+			return { RESOURCE_LIMIT };
+	}
+	uint fieldCount = countNativeCompanionSelectedFields(module, owners);
+	if (fieldCount == uint.MAX)
+		return { RESOURCE_LIMIT };
+	uint arrayCount = 0;
+	for (uint index = 0; index < module.typeCount; index++)
+		if (module.types[index].kind == ARRAY)
+			arrayCount++;
+	byte[] types = new byte[(nuint)module.typeCount * WIR_TYPE_RECORD_SIZE] {} finally delete;
+	byte[] fields = new byte[(nuint)fieldCount * WIR_FIELD_RECORD_SIZE] {} finally delete;
+	byte[] literals = new byte[(nuint)arrayCount * WIR_CONST_LITERAL_RECORD_SIZE] {} finally delete;
+	byte[] expressions = new byte[(nuint)arrayCount * WIR_CONST_EXPR_RECORD_SIZE] {} finally delete;
+	if ((module.typeCount != 0 && types.elements == null) || (fieldCount != 0 && fields.elements == null)
+		|| (arrayCount != 0 && (literals.elements == null || expressions.elements == null)))
+		return { RESOURCE_LIMIT };
+	uint nextField = 0;
+	uint nextArray = 0;
+	WirSectionView functionTypes;
+	bool hasFunctionTypes = source.image.findSection(FUNCTION_TYPES, out functionTypes);
+	uint functionTypeCount = hasFunctionTypes ? functionTypes.entryCount() : 0;
+	uint[] functionSlots = new uint[functionTypeCount + 1] {} finally delete;
+	byte[] selectedFunctionTypes = new byte[hasFunctionTypes ? functionTypes.payload().length : (nuint)0] finally delete;
+	if (functionSlots.elements == null || (functionTypeCount != 0 && selectedFunctionTypes.elements == null))
+		return { RESOURCE_LIMIT };
+	uint selectedFunctionCount = 0;
+	for (uint index = 0; index < functionTypeCount; index++)
+	{
+		WirFunctionTypeView shape;
+		if (!readWirFunctionTypeAt(functionTypes, index, out shape))
+			return { TARGET_REFUSED };
+		if (boundEntityActive(module, WirConditionEntityKind.TYPE, 0, shape.getId().raw()))
+			functionSlots[index + 1] = ++selectedFunctionCount;
+	}
+	nuint functionBytes = (nuint)selectedFunctionCount * WIR_FUNCTION_TYPE_HEADER_SIZE;
+	uint parameterCount = 0;
+	for (uint index = 0; index < functionTypeCount; index++)
+	{
+		if (functionSlots[index + 1] == 0)
+			continue;
+		WirFunctionTypeView shape;
+		readWirFunctionTypeAt(functionTypes, index, out shape);
+		nuint at = (nuint)(functionSlots[index + 1] - 1) * WIR_FUNCTION_TYPE_HEADER_SIZE;
+		copyNativeCompanionBytes(selectedFunctionTypes, at, functionTypes.payload(),
+			(nuint)index * WIR_FUNCTION_TYPE_HEADER_SIZE, WIR_FUNCTION_TYPE_HEADER_SIZE);
+		writeSelectedCompanionU32(selectedFunctionTypes, at + 12, parameterCount);
+		for (uint parameter = 0; parameter < shape.getParameterCount(); parameter++)
+		{
+			writeSelectedCompanionU32(selectedFunctionTypes, functionBytes, shape.getParameterType(parameter).raw());
+			functionBytes += 4;
+			parameterCount++;
+		}
+	}
+	for (uint index = 0; index < module.typeCount; index++)
+	{
+		WirBoundType* type = &module.types[index];
+		if ((type.kind == POINTER || type.kind == ARRAY) && !type.relatedType.isNone()
+			&& !selectedTypes.containsKey(type.relatedType.raw()))
+			return { TARGET_REFUSED };
+		nuint original;
+		if (!findSelectedCompanionRecord(sourceTypes, type.id.raw(), out original))
+			return { TARGET_REFUSED };
+		nuint at = (nuint)index * WIR_TYPE_RECORD_SIZE;
+		copyNativeCompanionBytes(types, at, sourceTypes.payload(), original, WIR_TYPE_RECORD_SIZE);
+		types[at + 4] = (byte)type.kind;
+		types[at + 5] = (byte)type.primitive;
+		if (type.kind == PRIMITIVE)
+		{
+			writeSelectedCompanionU32(types, at + 8, 0);
+			writeSelectedCompanionU32(types, at + 12, 0);
+			writeSelectedCompanionU32(types, at + 16, 0);
+			writeSelectedCompanionU32(types, at + 20, 0);
+		}
+		if (type.kind == WirTypeKind.FUNCTION)
+		{
+			uint slot = readSelectedCompanionU32(sourceTypes.payload(), original + 8);
+			if (slot == 0 || slot > functionTypeCount || functionSlots[slot] == 0)
+				return { TARGET_REFUSED };
+			writeSelectedCompanionU32(types, at + 8, functionSlots[slot]);
+		}
+		if (type.kind == ARRAY)
+		{
+			uint expression = type.countExpr.raw();
+			if (expression == 0 || expression > module.constantCount || !module.constants[expression - 1].valid
+				|| module.constants[expression - 1].value < 0)
+				return { TARGET_REFUSED };
+			ulong value = (ulong)module.constants[expression - 1].value;
+			uint valueType = nativeCompanionExtentType(module, value);
+			if (valueType == 0)
+				return { TARGET_REFUSED };
+			uint id = ++nextArray;
+			writeSelectedCompanionU32(types, at + 12, id);
+			nuint literalAt = (nuint)(id - 1) * WIR_CONST_LITERAL_RECORD_SIZE;
+			writeSelectedCompanionU32(literals, literalAt, id);
+			writeSelectedCompanionU32(literals, literalAt + 4, valueType);
+			writeSelectedCompanionU32(literals, literalAt + 8, (uint)value);
+			writeSelectedCompanionU32(literals, literalAt + 12, (uint)(value >> 32));
+			nuint expressionAt = (nuint)(id - 1) * WIR_CONST_EXPR_RECORD_SIZE;
+			writeSelectedCompanionU32(expressions, expressionAt, id);
+			expressions[expressionAt + 4] = (byte)WirConstExprKind.LITERAL;
+			writeSelectedCompanionU32(expressions, expressionAt + 8, valueType);
+			writeSelectedCompanionU32(expressions, expressionAt + 12, id);
+		}
+		if (type.kind != STRUCT && type.kind != UNION)
+			continue;
+		uint owner = type.boundAggregate.isNone() ? type.id.raw() : type.boundAggregate.raw();
+		if (!type.boundAggregate.isNone())
+		{
+			nuint arm;
+			if (!findSelectedCompanionRecord(sourceTypes, type.boundAggregate.raw(), out arm))
+				return { TARGET_REFUSED };
+			// The selected arm supplies the aggregate's name and C layout policy.
+			copyNativeCompanionBytes(types, at + 6, sourceTypes.payload(), arm + 6, 6);
+			writeSelectedCompanionU32(types, at + 12, 0);
+		}
+		writeSelectedCompanionU32(types, at + 16, nextField);
+		uint first = nextField;
+		NativeCompanionFields group = owners.getItem(owner);
+		for (uint field = group.first; field != 0; field = nextFields[field - 1])
+		{
+			WirBoundField* item = &module.fields[field - 1];
+			if (!selectedTypes.containsKey(item.fieldType.raw()))
+				return { TARGET_REFUSED };
+			nuint sourceAt;
+			if (!hasFields || !findSelectedCompanionRecord(sourceFields, item.id.raw(), out sourceAt))
+				return { TARGET_REFUSED };
+			nuint fieldAt = (nuint)nextField * WIR_FIELD_RECORD_SIZE;
+			copyNativeCompanionBytes(fields, fieldAt, sourceFields.payload(), sourceAt, WIR_FIELD_RECORD_SIZE);
+			writeSelectedCompanionU32(fields, fieldAt, ++nextField);
+			writeSelectedCompanionU32(fields, fieldAt + 4, type.id.raw());
+		}
+		writeSelectedCompanionU32(types, at + 20, nextField - first);
+	}
+	WirSectionView signatures;
+	uint signatureCount = source.image.findSection(FUNCTION_SIGNATURES, out signatures) ? signatures.entryCount() : 0;
+	byte[] selectedSignatures = new byte[(nuint)signatureCount * WIR_FUNCTION_SIGNATURE_RECORD_SIZE] finally delete;
+	if (signatureCount != 0 && selectedSignatures.elements == null)
+		return { RESOURCE_LIMIT };
+	uint selectedCount = 0;
+	for (uint index = 0; index < signatureCount; index++)
+	{
+		nuint at = (nuint)index * WIR_FUNCTION_SIGNATURE_RECORD_SIZE;
+		uint function = readSelectedCompanionU32(signatures.payload(), at);
+		if (!boundEntityActive(module, WirConditionEntityKind.FUNCTION, 0, function))
+			continue;
+		const byte[] signature = signatures.payload();
+		if (!selectedTypes.containsKey(readSelectedCompanionU32(signature, at + 4)))
+			return { TARGET_REFUSED };
+		for (uint parameter = 0; parameter < (uint)signature[at + 8]; parameter++)
+			if (!selectedTypes.containsKey(readSelectedCompanionU32(signature, at + 16 + (nuint)parameter * 4)))
+				return { TARGET_REFUSED };
+		copyNativeCompanionBytes(selectedSignatures, (nuint)selectedCount++ * WIR_FUNCTION_SIGNATURE_RECORD_SIZE,
+			signatures.payload(), at, WIR_FUNCTION_SIGNATURE_RECORD_SIZE);
+	}
+	fixed WirSectionData[8] sections = default;
+	uint count = 0;
+	WirSectionView strings;
+	if (source.image.findSection(STRINGS, out strings))
+		sections[count++] = { STRINGS, strings.flags(), strings.payload(), strings.entryCount(), strings.entrySize(), strings.alignment() };
+	sections[count++] = { TYPES, 0, types, module.typeCount, WIR_TYPE_RECORD_SIZE, WIR_RECORD_ALIGNMENT };
+	if (fieldCount != 0)
+		sections[count++] = { FIELDS, 0, fields, fieldCount, WIR_FIELD_RECORD_SIZE, WIR_RECORD_ALIGNMENT };
+	if (arrayCount != 0)
+	{
+		sections[count++] = { CONST_LITERALS, 0, literals, arrayCount, WIR_CONST_LITERAL_RECORD_SIZE, WIR_RECORD_ALIGNMENT };
+		sections[count++] = { CONST_EXPR, 0, expressions, arrayCount, WIR_CONST_EXPR_RECORD_SIZE, WIR_RECORD_ALIGNMENT };
+	}
+	if (selectedCount != 0)
+		sections[count++] = { FUNCTION_SIGNATURES, 0, selectedSignatures[..(nuint)selectedCount * WIR_FUNCTION_SIGNATURE_RECORD_SIZE],
+			selectedCount, WIR_FUNCTION_SIGNATURE_RECORD_SIZE, WIR_RECORD_ALIGNMENT };
+	sections[count++] = { METADATA_TABLES, metadata.flags(), metadata.payload(), metadata.entryCount(), metadata.entrySize(), metadata.alignment() };
+	if (selectedFunctionCount != 0)
+		sections[count++] = { FUNCTION_TYPES, functionTypes.flags(), selectedFunctionTypes[..functionBytes], selectedFunctionCount,
+			functionTypes.entrySize(), functionTypes.alignment() };
+	WirWriter writer = default;
+	byte[] image = writer.write(sections[..count]);
+	if (image.elements == null)
+		return { RESOURCE_LIMIT };
+	if (!verifyWirImage(image).succeeded())
+	{
+		delete image;
+		return { TARGET_REFUSED };
+	}
+	return { OK, image };
+}
+
+uint countNativeCompanionSelectedFields(WirBoundModule* module, HashMap<uint, NativeCompanionFields>* owners)
+{
+	uint count = 0;
+	for (uint index = 0; index < module.typeCount; index++)
+	{
+		WirBoundType* type = &module.types[index];
+		if (type.kind != STRUCT && type.kind != UNION)
+			continue;
+		uint owner = type.boundAggregate.isNone() ? type.id.raw() : type.boundAggregate.raw();
+		uint added = owners.getItem(owner).count;
+		if (added > uint.MAX - count)
+			return uint.MAX;
+		count += added;
+	}
+	return count;
+}
+
+uint nativeCompanionExtentType(WirBoundModule* module, ulong value)
+{
+	for (uint index = 0; index < module.typeCount; index++)
+	{
+		WirBoundType* type = &module.types[index];
+		if (type.kind != PRIMITIVE || type.byteSize == 0)
+			continue;
+		bool signedInteger = wirPrimitiveIsSignedInteger(type.primitive);
+		if (!signedInteger && !wirPrimitiveIsUnsignedInteger(type.primitive))
+			continue;
+		uint bits = (uint)type.byteSize * 8 - (signedInteger ? 1u : 0u);
+		if (bits >= 64 || value < (1ul << bits))
+			return type.id.raw();
+	}
+	return 0;
+}
+
+bool findSelectedCompanionRecord(WirSectionView section, uint id, out nuint offset)
+{
+	const byte[] bytes = section.payload();
+	uint size = section.entrySize();
+	if (id != 0 && id <= section.entryCount())
+	{
+		offset = (nuint)(id - 1) * size;
+		if (readSelectedCompanionU32(bytes, offset) == id)
+			return true;
+	}
+	for (uint index = 0; index < section.entryCount(); index++)
+	{
+		offset = (nuint)index * size;
+		if (readSelectedCompanionU32(bytes, offset) == id)
+			return true;
+	}
+	offset = 0;
+	return false;
+}
+
+void copyNativeCompanionBytes(byte[] destination, nuint at, const byte[] source, nuint from, nuint count)
+{
+	for (nuint index = 0; index < count; index++)
+		destination[at + index] = source[from + index];
+}
+
+uint readSelectedCompanionU32(const byte[] bytes, nuint at) =>
+	(uint)bytes[at] | ((uint)bytes[at + 1] << 8) | ((uint)bytes[at + 2] << 16) | ((uint)bytes[at + 3] << 24);
+
+void writeSelectedCompanionU32(byte[] bytes, nuint at, uint value)
+{
+	for (uint index = 0; index < 4; index++)
+		bytes[at + index] = (byte)(value >> (index * 8));
+}

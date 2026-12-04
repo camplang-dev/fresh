@@ -11,6 +11,11 @@ library and the link (B10N.7). The format is in
   interface with the source's language-neutral interface, then verifies the
   result. The producer selects configuration and removes its private mappings;
   Waystone preserves the replacement metadata without interpreting its schema.
+- `makeNativeCompanionForTarget` settles language-neutral bound types, conditional
+  fields and array extents through the binder using an explicit target and complete
+  facts. It composes that interface with producer-selected metadata, keeps stable
+  source type/function identities, and verifies the result. Only literal constants
+  needed for array extents remain; no object storage or initializer is introduced.
 - `writeNativeLibraryManifest`, `parseNativeLibraryManifest`,
   `findNativeLibraryFile` and `findNativeLibraryExport` write and read the manifest
   text: header keys, one `file:` line per published file, one `export:` line per
@@ -26,6 +31,6 @@ library and the link (B10N.7). The format is in
 - `computeNativeDigestText` and `nativeDigestMatches` give plain SHA-256 digests.
 
 The module depends on `wstn-core`, `wstn-read`, `wstn-write`, `wstn-verify` and
-`wstn-target`, and (for its tests) `wstn-metadata` and `wstn-emit`; no `wstn-*`
+`wstn-target`, `wstn-bind`, `wstn-target-flat64`, and (for its tests) `wstn-metadata` and `wstn-emit`; no `wstn-*`
 module references a `camp-*` one. It runs no tool and writes no file: the caller
 supplies bytes and text.
