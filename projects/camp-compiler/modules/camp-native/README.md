@@ -23,6 +23,8 @@ boundary.
 - `campNativeDescribeLibrary` generates matching companion and manifest sidecars from that current source and
   the actual built files. It uses the same identity checks before returning the owned sidecars; the publisher
   commits the manifest after its files and companion. It does not invoke the toolchain or publish files itself.
+  Codeless producers keep their requested static/shared artifact and publish zero export rows. Windows requires
+  an import library only when ABI exports need it; zero-export libraries retain every other identity check.
 - `campNativeSelectLibraryEnvironment` evaluates the producer's resolved flag graph against the selected catalog
   target and captures the discovered C compiler's version and debug/release profile. It owns the enabled project
   atom names; target facts stay inside the bridge. Its compiler version query compiles no source and runs no program.

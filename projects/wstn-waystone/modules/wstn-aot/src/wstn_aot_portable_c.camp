@@ -126,6 +126,12 @@ internal WirAotStreamResult writeWirAotPortableTree(const WirAotPortableInput[] 
 		links[index] = default;
 	uint failing;
 	result.status = resolveWirAotPortableImages(inputs, links, &result.diagnostics, out failing);
+	if (result.status == OK && options.artifactKind != STATIC_LIBRARY && options.artifactKind != SHARED_LIBRARY)
+	{
+		const byte[] root = { .elements = inputs[0].image.bytes, .length = inputs[0].image.length };
+		if (readWirImage(root).image.isMetadataOnly())
+			result.status = INVALID_REQUEST;
+	}
 	if (result.status == OK)
 		result.status = markWirAotAbsentProviders(inputs, catalog, targets, options.buildFacts, links, &result.diagnostics);
 	WirAotPortableNames names = default;
@@ -225,7 +231,8 @@ internal TargetAotStatus resolveWirAotPortableImages(const WirAotPortableInput[]
 			*diagnostics = verified.diagnostics;
 			status = INVALID_REQUEST;
 		}
-		else if (readWirImage(bytes).image.isMetadataOnly() && !inputs[index].nativeProvider.present)
+		else if (readWirImage(bytes).image.isMetadataOnly() && !inputs[index].nativeProvider.present
+			&& !wirAotMetadataHasNoDefinitions(readWirImage(bytes).image))
 			status = INVALID_REQUEST;
 		else if (!readWirAotStringTable(bytes, &strings[index]))
 			status = RESOURCE_LIMIT;
@@ -502,6 +509,8 @@ internal struct WirAotPortableImage
 	const bool[] exportedFunctions;
 	const bool[] exportedGlobals;
 	bool runtimeApi;
+	// Zero when the optional function section is absent.
+	uint functionCount;
 }
 
 // A reserved runtime export must not silently acquire a suffix when an earlier symbol owns its name.
@@ -512,14 +521,14 @@ bool validateWirAotRuntimeNames(WirAotPortableImage* context)
 		return true;
 	const byte[] records = exports.payload();
 	const byte[] functions = context.functions.payload();
-	WirAotImageNaming naming = { .strings = context.strings, .count = context.functions.entryCount() + 1 };
+	WirAotImageNaming naming = { .strings = context.strings, .count = context.functionCount + 1 };
 	for (uint index = 0; index < exports.entryCount(); index++)
 	{
 		nuint at = (nuint)index * WIR_EXPORT_RECORD_SIZE;
 		if ((WirSymbolKind)records[at + 4] != SYMBOL_FUNCTION)
 			continue;
 		uint function = readAotU32(records, at + 12);
-		for (uint candidate = 0; candidate < context.functions.entryCount(); candidate++)
+		for (uint candidate = 0; candidate < context.functionCount; candidate++)
 		{
 			nuint record = (nuint)candidate * context.functions.entrySize();
 			if (readAotU32(functions, record) != function)
@@ -562,7 +571,9 @@ TargetAotStatus writeWirAotPortableImage(const WirAotPortableInput[] inputs, Tar
 	WirImageView image = readWirImage(bytes).image;
 	WirSectionView functions;
 	WirSectionView code;
-	if (!image.findSection(FUNCTIONS, out functions) || !image.findSection(CODE, out code))
+	uint functionCount = image.findSection(FUNCTIONS, out functions) ? functions.entryCount() : 0;
+	bool hasCode = image.findSection(CODE, out code);
+	if (functionCount != 0 && !hasCode)
 	{
 		diagnostics.add({ ERROR, SECTION_OUT_OF_RANGE });
 		return UNSUPPORTED;
@@ -588,7 +599,7 @@ TargetAotStatus writeWirAotPortableImage(const WirAotPortableInput[] inputs, Tar
 	image.findSection(FIELDS, out fields);
 	image.findSection(CONST_EXPR, out expressions);
 	image.findSection(CONST_LITERALS, out literals);
-	image.findSection(FUNCTION_SIGNATURES, out signatures);
+	bool hasSignatures = image.findSection(FUNCTION_SIGNATURES, out signatures);
 	WirEntitySelector conditions = createWirEntitySelector(image, default, true);
 	finally conditions.release();
 	if (conditions.allocationFailed())
@@ -600,13 +611,14 @@ TargetAotStatus writeWirAotPortableImage(const WirAotPortableInput[] inputs, Tar
 		scratch.constantWork };
 	layouts.link = &links[index];
 	layouts.signatures = { signatures, scratch.signatureRecords };
-	indexWirAotSignatures(&layouts.signatures);
+	indexWirAotSignatures(&layouts.signatures, hasSignatures);
 	WirAotFunctionTypes functionTypes = readWirAotFunctionTypes(image);
 	uint imageEntry = 0;
 	if (index == 0)
 		imageEntry = entry;
 	WirAotPortableImage context = { image, &links[index], predicates, &conditions, &layouts, &functionTypes, &lines, &strings,
 		catalog, targets, options, functions, code, imageEntry, predicates.allTargets(), diagnostics };
+	context.functionCount = functionCount;
 	context.runtimeApi = isWirAotRuntimeModule(inputs[index].moduleName);
 	if (context.runtimeApi && !validateWirAotRuntimeNames(&context))
 		return UNSUPPORTED;
@@ -616,7 +628,7 @@ TargetAotStatus writeWirAotPortableImage(const WirAotPortableInput[] inputs, Tar
 	{
 		WirSectionView globals;
 		uint globalIds = image.findSection(GLOBALS, out globals) ? globals.entryCount() + 1 : 1u;
-		uint functionIds = functions.entryCount() + 1;
+		uint functionIds = functionCount + 1;
 		exported = new bool[(nuint)functionIds + globalIds] { ? };
 		if (exported.elements == null)
 		{
@@ -725,7 +737,7 @@ bool writeWirAotPortablePrototypes(WirAotTextOutput* output, WirAotPortableImage
 	bool entryFound = context.entry == 0;
 	WirAotPortableLayouts* layouts = context.layouts;
 	WirDiagnosticList* diagnostics = context.diagnostics;
-	for (uint index = 0; index < context.functions.entryCount() && pollWirAotText(output); index++)
+	for (uint index = 0; index < context.functionCount && pollWirAotText(output); index++)
 	{
 		WirAotFunctionInfo function = readAotFunctionInfo(context.functions, index);
 		if (function.codeCount == 0 && !isWirAotImportedFunction(context.link, function.id.raw())
@@ -814,7 +826,7 @@ internal bool writeWirAotPortableDeclaration(WirAotTextOutput* output, WirAotPor
 bool writeWirAotPortableFunctions(WirAotTextOutput* output, WirAotPortableImage* context, bool declaring, bool filtered,
 	uint file, TargetAotText unit, within allocator)
 {
-	for (uint index = 0; index < context.functions.entryCount() && pollWirAotText(output); index++)
+	for (uint index = 0; index < context.functionCount && pollWirAotText(output); index++)
 	{
 		WirAotFunctionInfo function = readAotFunctionInfo(context.functions, index);
 		ulong active = evaluateWirAotCondition(context.conditions, context.predicates, WirConditionEntityKind.FUNCTION, 0,

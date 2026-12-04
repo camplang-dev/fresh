@@ -22,7 +22,8 @@ library and the link (B10N.7). The format is in
 - `writeNativeLibraryManifest`, `parseNativeLibraryManifest`,
   `findNativeLibraryFile` and `findNativeLibraryExport` write and read the manifest
   text: header keys, one `file:` line per published file, one `export:` line per
-  export with its signature.
+  export with its signature. A zero-export native library is valid; its file,
+  source, companion, configuration and toolchain identity checks still apply.
 - `writeNativeFunctionSignature`, `writeNativeDataSignature` and `nativeImageHasSignature`
   spell and look up function signatures and `data:TYPE` signatures. Data signatures use the companion's
   type descriptions without adding global storage to it.
