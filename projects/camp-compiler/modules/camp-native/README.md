@@ -36,6 +36,10 @@ boundary.
   input record, including the relative canonical-header path. A valid changed input key requests a rebuild. With
   the same key, manifest/header/path changes are refused. The canonical record has its own checksum; its size is
   measured for the actual path. The publication layer writes it before committing the manifest.
+- `campNativeReuseLibrary` reads a publication before any C-tree generation can replace it. No publication or a
+  valid changed input key requests a build; unchanged inputs require the record, header, manifest, companion and
+  every named native file to verify. Missing or damaged outputs are refused with the publication path and an
+  explicit producer-build recovery instruction. A successful reuse returns an owned verified provider.
 - `campNativeSelectLibraryEnvironment` evaluates the producer's resolved flag graph against the selected catalog
   target and captures the discovered C compiler's version and debug/release profile. It owns the enabled project
   atom names; target facts stay inside the bridge. Its compiler version query compiles no source and runs no program.
@@ -69,4 +73,4 @@ The syntax, symbols, semantics and emitter references also support the existing 
 producer fixture. It checks a valid publication and refusals for changed exports, files, configuration,
 toolchain identity and missing source-export associations without invoking a native toolchain.
 The CLI's existing target/profile host check exercises real static/shared publication, their exact sidecars,
-target-dependent flags, destination refusal, and cancellation after a header replacement with prior bytes restored.
+target-dependent flags, destination refusal, and cancellation after a native-file replacement with prior bytes restored.
