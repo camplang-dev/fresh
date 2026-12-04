@@ -23,6 +23,12 @@ boundary.
 - `campNativeDescribeLibrary` generates matching companion and manifest sidecars from that current source and
   the actual built files. It uses the same identity checks before returning the owned sidecars; the publisher
   commits the manifest after its files and companion. It does not invoke the toolchain or publish files itself.
+- `campNativeSelectLibraryEnvironment` evaluates the producer's resolved flag graph against the selected catalog
+  target and captures the discovered C compiler's version and debug/release profile. It owns the enabled project
+  atom names; target facts stay inside the bridge. Its compiler version query compiles no source and runs no program.
+- `campNativePublishLibrary` stages the native files, public header and generated sidecars beside their destinations,
+  retains replaced files for rollback, and commits the manifest last. I/O failure or a cancellation poll restores
+  prior outputs. A recovery path is reported if restoration or post-commit backup cleanup cannot finish.
 - `campNativeBuildTree` compiles and links the executable of a tree for a catalog target (the host's by default) with
   that target's C toolchain. Each provider directory of the tree becomes a static library and the entry sources link
   them. The tree is only read; objects, logs and libraries go to a work directory, and a failed build leaves no file at the
@@ -42,9 +48,11 @@ settings only to compiler/linker children. `CAMP_VCVARSALL` and
 fails before C compilation with the requested architecture and a remedy.
 The interpreter continues using the physical host ABI.
 
-Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`, `camp-semantics`, `camp-metadata`,
+Direct static references: `camp-core`, `camp-build`, `camp-syntax`, `camp-symbols`, `camp-semantics`, `camp-metadata`,
 `wstn-core`, `wstn-read`, `wstn-verify`, `wstn-emit`,
 `wstn-target`, `wstn-materialize`, `wstn-companion`, `wstn-toolchain` and `wstn-aot`.
 The syntax, symbols, semantics and emitter references also support the existing bridge unit test's small
 producer fixture. It checks a valid publication and refusals for changed exports, files, configuration,
 toolchain identity and missing source-export associations without invoking a native toolchain.
+The CLI's existing target/profile host check exercises real static/shared publication, their exact sidecars,
+target-dependent flags, destination refusal, and cancellation after a header replacement with prior bytes restored.

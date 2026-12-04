@@ -157,8 +157,12 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   file instead). The objects, the libraries of referenced modules and the tool logs are in that folder's `build/`, and the
   artifact is built in `build/product/` and moved to its place when the toolchain has succeeded, so a module may be named
   `lib` or `obj`; one named `build` is refused, because its file would be that folder. A program is `<name>` (`<name>.exe` for
-  Windows). A library (`--artifact static` or `shared`) is `lib<name>.a` (`<name>.lib` for Windows), `lib<name>.dylib` or
+  Windows). A library (`--artifact static` or `shared`) is `lib<name>.a` (`<name>.static.lib` for Windows), `lib<name>.dylib` or
   `lib<name>.so` (`<name>.dll`, with its import library `<name>.lib`), published with its public header `<name>.h` beside it.
+  Libraries retain their portable source image at `bin/<name>.wir` and publish matching `<name>.static.wir` /
+  `<name>.shared.wir` companions and `.manifest` sidecars beside the native files. The manifest identifies the exact
+  source, selected target/flags, C compiler/profile and native file bytes. Publication stages all files, commits the
+  manifest last, and restores prior files if commit fails or is cancelled. Static and shared outputs can coexist.
   A shared library holds the modules it references, the standard library among them. A static library holds one image, so it
   cannot reference other modules yet and needs `--nostdlib`. `run` builds a program and runs it with this process's streams;
   its exit status is the command's. A failed or cancelled build leaves no artifact there, and a missing toolchain is an error

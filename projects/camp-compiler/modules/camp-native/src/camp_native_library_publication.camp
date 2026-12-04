@@ -1,0 +1,232 @@
+namespace Camp;
+
+/// Returns true when the caller has cancelled native publication.
+public newtype CampNativePublicationPoll: fn _cdecl bool(void* context);
+
+/// Optional synchronous cancellation poll; its context remains borrowed for the publication call.
+public struct CampNativePublicationControl
+{
+	void* context;
+	CampNativePublicationPoll cancelled;
+}
+
+/// Complete native library bytes and header ready to publish in one directory.
+public struct CampNativeLibraryPublicationRequest
+{
+	const CampNativeLibraryCheckRequest* library;
+	const char[] directory;
+	const byte[] header;
+	CampNativePublicationControl control;
+}
+
+bool campNativePublicationCancelled(const CampNativeLibraryPublicationRequest* request) =>
+	request.control.cancelled != default && request.control.cancelled(request.control.context);
+
+struct CampNativePublicationRow
+{
+	escaped string destination;
+	escaped string staged;
+	escaped string backup;
+	bool backed;
+	bool published;
+}
+
+bool validCampNativePublicationName(const char[] name)
+{
+	if (name.length == 0 || name.compareTo(".") == 0 || name.compareTo("..") == 0)
+		return false;
+	for (uint index = 0; index < name.length; index++)
+		if (name[index] <= ' ' || name[index] == (char)127 || name[index] == '/' || name[index] == '\\' || name[index] == ':')
+			return false;
+	return true;
+}
+
+bool writeCampNativePublicationFile(string path, const byte[] bytes)
+{
+	IoError error = default;
+	FileHandle file = FileHandle.open(path, WRITE, CREATE_OR_TRUNCATE, SHARE_READ, catch error);
+	if (error != default)
+		return false;
+	file.write(bytes, catch error);
+	file.close();
+	return error == default;
+}
+
+bool restoreCampNativePublication(CampNativePublicationRow[] rows)
+{
+	bool restored = true;
+	for (nuint ordinal = rows.length; ordinal != 0;)
+	{
+		CampNativePublicationRow* row = &rows[--ordinal];
+		IoError error = default;
+		if (row.published)
+		{
+			FileSystem.deleteFile(row.destination, catch error);
+			if (error != default)
+			{
+				restored = false;
+				continue;
+			}
+			row.published = false;
+		}
+		if (row.backed)
+		{
+			FileSystem.moveFile(row.backup, row.destination, false, catch error);
+			if (error != default)
+				restored = false;
+			else
+				row.backed = false;
+		}
+	}
+	return restored;
+}
+
+CampNativeResult campNativePublicationPathResult(CampNativeStatus status, escaped const char[] message,
+	const char[] path, char[] detail)
+{
+	nuint kept = path.length < detail.length ? path.length : detail.length;
+	for (uint index = 0; index < kept; index++)
+		detail[index] = path[index];
+	return { status, message, detail[..kept] };
+}
+
+/// Publishes a native library, header, selected companion and manifest after validating the complete description.
+/// - detailBuffer: Receives a recovery directory if an I/O failure prevents rollback or backup cleanup.
+/// @remarks All files stage beside their destinations before any named output changes. Replaced files are retained
+/// until the manifest commits last. A failed commit restores the prior files; if restoration itself fails, backups
+/// remain in the reported recovery directory. A successful commit with retained backups still returns OK with a note.
+public CampNativeResult campNativePublishLibrary(const CampNativeLibraryPublicationRequest* request, char[] detailBuffer,
+	within Allocator* allocator)
+{
+	if (request == null || request.library == null || request.directory.length == 0 || request.header.length == 0
+		|| !validCampNativeLibraryRequest(request.library))
+		return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+	if (campNativePublicationCancelled(request))
+		return campNativeFailure(CampNativeStatus.CANCELLED);
+	CampNativeLibraryDescription* description = null;
+	CampNativeResult described = campNativeDescribeLibrary(request.library, out description);
+	finally delete description;
+	if (!described.succeeded())
+		return described;
+	if (campNativePublicationCancelled(request))
+		return campNativeFailure(CampNativeStatus.CANCELLED);
+	string directory = copyCampNativeText(request.directory) finally delete;
+	const char[] mode = request.library.artifact == CampNativeArtifact.STATIC_LIBRARY ? "static" : "shared";
+	string headerName = new $"{request.library.name}.h" finally delete;
+	string companionName = new $"{request.library.name}.{mode}.wir" finally delete;
+	string manifestName = new $"{request.library.name}.{mode}.manifest" finally delete;
+	if (directory == null || headerName == null || companionName == null || manifestName == null)
+		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	uint count = (uint)request.library.files.length + 3;
+	CampNativePublicationRow[] rows = new CampNativePublicationRow[count] {} finally delete;
+	if (rows.elements == null)
+		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	finally
+	{
+		for (uint index = 0; index < rows.length; index++)
+		{
+			delete rows[index].destination;
+			delete rows[index].staged;
+			delete rows[index].backup;
+		}
+	}
+	IoError error = default;
+	FileSystem.createDirectory(directory, true, catch error);
+	if (error != default)
+		return campNativeFailure(CampNativeStatus.FILE_FAILED);
+	string staging = null;
+	for (uint attempt = 1; attempt <= 256; attempt++)
+	{
+		delete staging;
+		staging = new $"{directory}/.camp-native-publication-{attempt}";
+		if (staging == null || !FileSystem.exists(staging))
+			break;
+	}
+	finally delete staging;
+	if (staging == null)
+		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+	if (FileSystem.exists(staging))
+		return campNativeFailure(CampNativeStatus.FILE_FAILED, "no native publication staging directory is available");
+	FileSystem.createDirectory(staging, false, catch error);
+	if (error != default)
+		return campNativeFailure(CampNativeStatus.FILE_FAILED);
+	bool retain = false;
+	bool cleaned = false;
+	finally
+	{
+		if (!retain && !cleaned)
+		{
+			IoError ignored = default;
+			FileSystem.deleteDirectory(staging, true, catch ignored);
+		}
+	}
+	for (uint index = 0; index < count; index++)
+	{
+		if (campNativePublicationCancelled(request))
+			return campNativeFailure(CampNativeStatus.CANCELLED);
+		const char[] name = index < request.library.files.length ? request.library.files[index].name
+			: index == count - 3 ? headerName : index == count - 2 ? companionName : manifestName;
+		if (!validCampNativePublicationName(name))
+			return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+		rows[index].destination = new $"{directory}/{name}";
+		rows[index].staged = new $"{staging}/{index}.new";
+		rows[index].backup = new $"{staging}/{index}.old";
+		if (rows[index].destination == null || rows[index].staged == null || rows[index].backup == null)
+			return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
+		if (FileSystem.isDirectory(rows[index].destination, true))
+			return campNativeFailure(CampNativeStatus.FILE_FAILED, "a native output name is already a directory");
+		for (uint previous = 0; previous < index; previous++)
+		{
+			const char[] previousName = rows[previous].destination;
+			if (previousName.compareTo(rows[index].destination, configured(OS_WINDOWS || OS_MACOSX)) == 0)
+				return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+		}
+		const char[] manifest = description.getManifest();
+		const byte[] bytes = index < request.library.files.length ? request.library.files[index].bytes
+			: index == count - 3 ? request.header : index == count - 2 ? description.getCompanion()
+			: { .elements = (const byte*)manifest.elements, .length = manifest.length };
+		if (!writeCampNativePublicationFile(rows[index].staged, bytes))
+			return campNativeFailure(CampNativeStatus.FILE_FAILED);
+	}
+	bool cancelled = false;
+	for (uint index = 0; index < count; index++)
+	{
+		if (campNativePublicationCancelled(request))
+		{
+			cancelled = true;
+			break;
+		}
+		CampNativePublicationRow* row = &rows[index];
+		if (FileSystem.exists(row.destination))
+		{
+			FileSystem.moveFile(row.destination, row.backup, false, catch error);
+			if (error != default)
+				break;
+			row.backed = true;
+		}
+		FileSystem.moveFile(row.staged, row.destination, false, catch error);
+		if (error != default)
+			break;
+		row.published = true;
+	}
+	if (error != default || cancelled)
+	{
+		if (!restoreCampNativePublication(rows))
+		{
+			retain = true;
+			return campNativePublicationPathResult(CampNativeStatus.FILE_FAILED,
+				"native publication could not restore the prior files; recovery backups remain", staging, detailBuffer);
+		}
+		return cancelled ? campNativeFailure(CampNativeStatus.CANCELLED)
+			: campNativeFailure(CampNativeStatus.FILE_FAILED, "native publication failed; the prior files were restored");
+	}
+	FileSystem.deleteDirectory(staging, true, catch error);
+	if (error != default)
+	{
+		retain = true;
+		return campNativePublicationPathResult(CampNativeStatus.OK,
+			"native library published; old backups could not be removed", staging, detailBuffer);
+	}
+	cleaned = true;
+	return { CampNativeStatus.OK };
+}

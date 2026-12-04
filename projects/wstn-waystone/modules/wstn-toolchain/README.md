@@ -45,6 +45,7 @@ an extension when naming a raw input at the drive root with no directory part.
 
 ## The target set
 
+`toolchainProfileForTarget` resolves a built-in catalog target's C profile and architecture without discovering tools.
 `computeToolchainTargetSet` lists the catalog targets a build can produce C
 for. A target is eligible when it has a toolchain profile (macOS x64 and arm64,
 Windows x86 and x64, glibc Linux x86 and x64, WASI), its native build is
