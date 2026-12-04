@@ -1,0 +1,129 @@
+namespace Wstn;
+
+/// Receives one selected export's WIR identity and the C spelling used by the library tree.
+/// @remarks Both text views are borrowed for the callback only. For functions, entity is also the function-signature
+/// ID; valueType is zero. For globals, entity is the global ID and valueType names its type in the root image.
+public newtype WirAotExportSymbolWrite: fn _cdecl TargetAotStatus(void* context, WirSymbolKind kind, uint entity,
+	uint valueType, TargetAotText linkName, TargetAotText cSymbol);
+
+struct WirAotExportSymbolText
+{
+	char[] buffer;
+	uint length;
+}
+
+_cdecl TargetAotStatus appendWirAotExportSymbol(void* context, const byte* bytes, uint length)
+{
+	WirAotExportSymbolText* text = (WirAotExportSymbolText*)context;
+	if (length > text.buffer.length - text.length)
+		return RESOURCE_LIMIT;
+	for (uint index = 0; index < length; index++)
+		text.buffer[text.length++] = (char)bytes[index];
+	return OK;
+}
+
+// All links borrow the one names owner; releasing a link does not release that owner.
+void releaseWirAotExportLinks(WirAotPortableLink[] links)
+{
+	for (uint index = 0; index < links.length; index++)
+		releaseWirAotPortableLink(&links[index]);
+}
+
+/// Streams the selected exports and actual C symbols of the root library's verified input closure.
+/// @remarks Uses the same import resolution and naming pass as C emission, including collisions and provider names.
+/// No compiler, linker or file system is used. A callback failure stops enumeration; callers discard partial output.
+/// - inputs: Root image first, followed by its providers.
+/// - kind: Static or shared library, matching the tree being published.
+/// - facts: Complete producer fact assignment used to select conditional exports.
+/// - context: Caller state passed to write.
+/// - write: Receives each selected function or global export in source export order.
+public WirAotStreamResult streamWirAotExportSymbols(const WirAotPortableInput[] inputs, TargetAotArtifactKind kind,
+	const WirFactAssignment[] facts, void* context, WirAotExportSymbolWrite write, within allocator)
+{
+	if (inputs.length == 0 || inputs.length > 64 || write == default
+		|| (kind != STATIC_LIBRARY && kind != SHARED_LIBRARY))
+		return { INVALID_REQUEST };
+	WirAotPortableLink[] links = new WirAotPortableLink[inputs.length] { ? } finally delete;
+	if (links.elements == null)
+		return { RESOURCE_LIMIT };
+	for (uint index = 0; index < links.length; index++)
+		links[index] = default;
+	finally releaseWirAotExportLinks(links);
+	WirAotStreamResult result = default;
+	uint failing;
+	result.status = resolveWirAotPortableImages(inputs, links, &result.diagnostics, out failing);
+	if (result.status != OK)
+		return result;
+	WirAotPortableNames names = default;
+	finally releaseWirAotPortableNames(&names);
+	if (!nameWirAotPortableImages(inputs, links, kind, &names))
+		return { RESOURCE_LIMIT };
+	links[0].names = names;
+	const byte[] source = { .elements = inputs[0].image.bytes, .length = inputs[0].image.length };
+	WirImageView image = readWirImage(source).image;
+	WirSectionView exports;
+	if (!image.findSection(EXPORTS, out exports))
+		return result;
+	WirAotStringTable strings = default;
+	finally releaseWirAotStringTable(&strings);
+	if (!readWirAotStringTable(source, &strings))
+		return { RESOURCE_LIMIT };
+	WirEntitySelector conditions = createWirEntitySelector(image, facts, true);
+	finally conditions.release();
+	if (conditions.allocationFailed())
+		return { RESOURCE_LIMIT };
+	fixed char[512] characters = default;
+	const byte[] records = exports.payload();
+	for (uint index = 0; index < exports.entryCount(); index++)
+	{
+		nuint offset = (nuint)index * WIR_EXPORT_RECORD_SIZE;
+		WirSymbolKind symbolKind = (WirSymbolKind)records[offset + 4];
+		uint entity = readAotU32(records, offset + (symbolKind == SYMBOL_FUNCTION ? 12 : 16));
+		WirPredicateEvaluationStatus selected = conditions.evaluate(WirConditionEntityKind.EXPORT, 0,
+			readAotU32(records, offset));
+		WirPredicateEvaluationStatus defined = conditions.evaluate(symbolKind == SYMBOL_FUNCTION
+			? WirConditionEntityKind.FUNCTION : WirConditionEntityKind.GLOBAL, 0, entity);
+		if (selected == WirPredicateEvaluationStatus.FALSE || defined == WirPredicateEvaluationStatus.FALSE)
+			continue;
+		if (selected != WirPredicateEvaluationStatus.TRUE || defined != WirPredicateEvaluationStatus.TRUE)
+		{
+			result.status = UNSUPPORTED;
+			result.diagnostics.add({ ERROR, PREDICATE_UNKNOWN_FACT, { RECORD, EXPORTS, (WirFunctionId)0, index, 0 } });
+			return result;
+		}
+		if (symbolKind != SYMBOL_FUNCTION && symbolKind != SYMBOL_GLOBAL)
+			return { UNSUPPORTED };
+		WirAotExportSymbolText symbol = { characters[..], 0 };
+		TargetAotChunkWriter writer = { .context = &symbol, .write = (TargetAotWriteChunk)appendWirAotExportSymbol };
+		WirAotTextOutput output = { .writer = &writer };
+		if (symbolKind == SYMBOL_FUNCTION)
+			writeWirAotFunctionName(&output, &links[0], entity);
+		else
+			writeWirAotGlobalName(&output, &links[0], false, entity);
+		flushWirAotText(&output);
+		if (output.status != OK)
+			return { output.status };
+		uint name = readAotU32(records, offset + 20);
+		uint nameOffset = strings.offsets[name];
+		TargetAotText linkName = { (char*)&strings.payload[nameOffset + 4], readAotU32(strings.payload, nameOffset) };
+		uint valueType = 0;
+		if (symbolKind == SYMBOL_GLOBAL)
+		{
+			WirSectionView globals;
+			image.findSection(GLOBALS, out globals);
+			nuint direct = (nuint)(entity - 1) * globals.entrySize();
+			if (entity <= globals.entryCount() && readAotU32(globals.payload(), direct) == entity)
+				valueType = readAotU32(globals.payload(), direct + 8);
+			for (uint global = 0; valueType == 0 && global < globals.entryCount(); global++)
+			{
+				nuint at = (nuint)global * globals.entrySize();
+				if (readAotU32(globals.payload(), at) == entity)
+					valueType = readAotU32(globals.payload(), at + 8);
+			}
+		}
+		result.status = write(context, symbolKind, entity, valueType, linkName, { characters.elements, symbol.length });
+		if (result.status != OK)
+			return result;
+	}
+	return result;
+}

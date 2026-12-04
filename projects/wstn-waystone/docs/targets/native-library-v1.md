@@ -63,6 +63,14 @@ give equal bytes. `writeNativeLibraryManifest` writes it,
 writer could have written), and `findNativeLibraryFile` and
 `findNativeLibraryExport` read one `file` or `export` line.
 
+For a C library tree, `streamWirAotExportSymbols` in `wstn-aot` obtains this mapping
+from the emitter's import-resolution and naming passes. It selects the root's
+exports from explicit producer facts and streams each WIR name, entity, data type
+and actual C symbol. Text is borrowed during the callback. This includes names
+changed to avoid a C collision; a publisher must use the emitted symbol rather
+than derive one from a source declaration. A failed callback or unresolved fact
+invalidates the partial enumeration.
+
 ## Signatures
 
 `writeNativeFunctionSignature(image, functionId, destination)` writes
