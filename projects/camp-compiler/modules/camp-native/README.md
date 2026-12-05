@@ -20,6 +20,11 @@ boundary.
   name the exact flag. Verified static providers automatically define it in the implementation tree.
 - `campNativeVerifyTree` checks that a directory still holds the tree a digest
   names, so a tree can be reused instead of generated again.
+- `campNativeReadLibraryConfiguration` reconstructs an artifact-only image's
+  fixed symbolic project formulas in an owned configuration. It preserves the
+  declaring/configuring provenance used for artifact names, accepts target atom
+  names without settling their values, and takes no consumer overrides. Formula
+  storage is measured from the metadata and uses the existing configuration limits.
 - `campNativeCheckLibrary` checks publication bytes against the current source closure and exact target,
   project flags, artifact kind and toolchain identity before linking. It independently selects the complete Camp
   interface, checks each export's stable producer declaration and canonical signature, and compares the actual
