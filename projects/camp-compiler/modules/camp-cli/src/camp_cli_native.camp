@@ -1,5 +1,19 @@
 namespace Camp;
 
+struct CampCliNativeLinkValidation
+{
+	CampCliBuildSession* session;
+	CampCliWriters writers;
+	bool refused;
+}
+
+_cdecl bool validateCampCliNativeLink(void* context)
+{
+	CampCliNativeLinkValidation* validation = (CampCliNativeLinkValidation*)context;
+	validation.refused = validation.session != null && !validation.session.recheckNative(validation.writers);
+	return !validation.refused;
+}
+
 // `campc build --target c99|host`: the portable C tree of a build, and what the host's C toolchain makes of it.
 // The tree lives in `c99[_<flags>]/` under the output root and is reused while its stamp matches (B10N command line).
 
@@ -159,7 +173,8 @@ internal CampCliResult buildCampCliCTree(
 	const char[] moduleName,
 	CampNativeArtifact artifact,
 	bool run,
-	const char[] buildFingerprint)
+	const char[] buildFingerprint,
+	CampCliReferences* references = null)
 {
 	// The root module's image, then the images of the modules it references, each with its module name.
 	CompilerMetadataEmitResult module = compilation.emitModuleWir({ moduleName, "0.0.0", default });
@@ -182,7 +197,12 @@ internal CampCliResult buildCampCliCTree(
 	CampNativeImage[] images = imageStorage[..referenced + 1];
 	images[0] = { moduleName, rootBytes };
 	for (uint index = 0; index < referenced; index++)
-		images[index + 1] = { compilation.getProgramImageName(index), compilation.getProgramImage(index) };
+	{
+		const char[] name = compilation.getProgramImageName(index);
+		CampCliNativeReference* provider = references == null ? null : references.nativeFor(name);
+		images[index + 1] = provider == null ? (CampNativeImage){ name, compilation.getProgramImage(index) }
+			: (CampNativeImage){ name, provider.getSource(), provider.getProvider() };
+	}
 	CampCliTreeStamp stamp = default;
 	if (!campCliFingerprintImages(images, artifact, stamp.wir[..]))
 		return { 1, FAILED };
@@ -202,6 +222,23 @@ internal CampCliResult buildCampCliCTree(
 	}
 	CampCliTreeStamp found = default;
 	bool native = options.outputTarget == CampCliOutputTarget.NATIVE;
+	if (native && options.nativeReference != null)
+	{
+		const char[] target = options.target.length == 0 ? campNativeHostTargetName() : options.target;
+		fixed char[4096] detail = default;
+		CampNativeResult prepared = options.nativeReference.prepare(images, moduleName, outputRoot, directory,
+			target, options.releaseProfile, compilation.getConfiguration(), buildFingerprint, options.session);
+		bool rebuild = false;
+		if (prepared.succeeded())
+			prepared = options.nativeReference.open(out rebuild, detail[..]);
+		if (!prepared.succeeded())
+		{
+			writeCampCliNativeFailure(writers.error, prepared);
+			return { 1, FAILED };
+		}
+		if (!rebuild && unknown.length == 0)
+			return { 0, OK };
+	}
 	if (native && artifact != CampNativeArtifact.EXECUTABLE)
 	{
 		string sourcePath = new $"{outputRoot}/{moduleName}.wir" finally delete;
@@ -222,7 +259,7 @@ internal CampCliResult buildCampCliCTree(
 	{
 		if (native)
 			return buildCampCliNativeProgram(options, writers, images, directory, outputRoot, compilation.getConfiguration(),
-				moduleName, artifact, run, buildFingerprint);
+				moduleName, artifact, run, buildFingerprint, references);
 		writers.output.write("C tree up to date: ");
 		writers.output.write(directory);
 		writers.output.newLine();
@@ -244,7 +281,7 @@ internal CampCliResult buildCampCliCTree(
 	}
 	if (native)
 		return buildCampCliNativeProgram(options, writers, images, directory, outputRoot, compilation.getConfiguration(),
-			moduleName, artifact, run, buildFingerprint);
+			moduleName, artifact, run, buildFingerprint, references);
 	writers.output.write("wrote C tree: ");
 	writers.output.write(directory);
 	writers.output.newLine();
@@ -329,7 +366,7 @@ OperationStatus campCliPublishNativeFile(string from, string to, out IoError rea
 }
 
 /// Copies [from] to [to], replacing what is there, and creates the folder it goes to.
-OperationStatus campCliCopyNativeFile(string from, string to, out IoError reason)
+internal OperationStatus campCliCopyNativeFile(string from, string to, out IoError reason)
 {
 	OperationStatus parents = createCampCliOutputParents(to, out reason);
 	if (parents != OK)
@@ -354,7 +391,8 @@ internal CampCliResult buildCampCliNativeProgram(
 	const char[] moduleName,
 	CampNativeArtifact artifact,
 	bool run,
-	const char[] buildFingerprint)
+	const char[] buildFingerprint,
+	CampCliReferences* references = null)
 {
 	const char[] host = campNativeHostTargetName();
 	const char[] target = options.target.length == 0 ? host : options.target;
@@ -395,12 +433,50 @@ internal CampCliResult buildCampCliNativeProgram(
 		return { 1, FAILED };
 	}
 	CampNativeBuildRequest request = { images, options.target, treeDirectory, work, built, options.releaseProfile, artifact };
-	fixed CampNativeImport[CAMP_CLI_MAX_NATIVE_IMPORTS] imports = default;
+	fixed CampNativeImport[CAMP_CLI_MAX_NATIVE_IMPORTS + CAMP_CLI_MAX_COMPILED_REFERENCES] imports = default;
 	for (uint index = 0; index < options.nativeImportCount; index++)
 		imports[index] = { options.nativeImportNames[index], options.nativeImportPaths[index] };
-	request.imports = imports[..options.nativeImportCount];
+	uint importCount = options.nativeImportCount;
+	if (references != null && artifact != CampNativeArtifact.STATIC_LIBRARY)
+	{
+		fixed bool[CAMP_CLI_MAX_COMPILED_REFERENCES] emitted = default;
+		uint count = references.getNativeCount();
+		for (uint output = 0; output < count; output++)
+		{
+			uint selected = count;
+			for (uint candidate = 0; candidate < count; candidate++)
+			{
+				if (emitted[candidate])
+					continue;
+				bool dependent = false;
+				for (uint other = 0; other < count; other++)
+					if (other != candidate && !emitted[other]
+						&& references.getNative(other).dependsOn(references.getNative(candidate)))
+						dependent = true;
+				if (!dependent)
+				{
+					selected = candidate;
+					break;
+				}
+			}
+			if (selected == count)
+				return { 1, INCOMPATIBLE };
+			emitted[selected] = true;
+			CampCliNativeReference* provider = references.getNative(selected);
+			if (provider.getLink().length != 0)
+				imports[importCount++] = { provider.getName(), provider.getLink(), CampNativeImportKind.RAW_LINK_INPUT };
+		}
+	}
+	request.imports = imports[..importCount];
+	if (options.session != null && !options.session.recheckNative(writers))
+		return { 1, FAILED };
+	CampCliNativeLinkValidation validation = { options.session, writers };
+	request.validateLink = (CampNativeValidateLink)validateCampCliNativeLink;
+	request.validationContext = &validation;
 	fixed char[2048] detail = default;
 	CampNativeResult result = campNativeBuildTree(&request, detail[..]);
+	if (validation.refused)
+		return { 1, FAILED };
 	if (!result.succeeded())
 	{
 		writeCampCliNativeBuildFailure(writers.error, target, result, work);
@@ -417,6 +493,8 @@ internal CampCliResult buildCampCliNativeProgram(
 			program, reason, published);
 		return { 1, published };
 	}
+	if (options.session != null && !options.session.copyNativeRuntimes(directory, writers))
+		return { 1, FAILED };
 	if (!run)
 	{
 		writers.output.write("wrote program: ");

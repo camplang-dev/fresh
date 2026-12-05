@@ -1,0 +1,330 @@
+namespace Wstn;
+
+struct PrivateToolchainArchive
+{
+	escaped string path;
+	fixed char[TOOLCHAIN_DIGEST_LENGTH] digest;
+}
+
+/// Owns derived COFF archives whose absorbed implementation symbols do not become DLL exports.
+/// @remarks Original input views stay valid until this owner is deleted. Only /EXPORT directives are blanked;
+/// object lengths, archive indexes, relocations and unrelated directives retain their original offsets and bytes.
+public escaped class ToolchainPrivateArchives
+{
+	Allocator* ownerAllocator;
+	escaped TargetAotInput[] inputs;
+	escaped PrivateToolchainArchive[] files;
+	ToolchainExecutionStatus status;
+	uint failedInput;
+
+	ToolchainPrivateArchives(within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+	}
+
+	/// Releases derived path storage; ordinary work-directory cleanup owns the files.
+	public ~ToolchainPrivateArchives()
+	{
+		within (this.ownerAllocator)
+		{
+			if (this.files.elements != null)
+				for (nuint index = 0; index < this.files.length; index++)
+					delete this.files[index].path;
+			delete this.files;
+			delete this.inputs;
+		}
+	}
+
+	/// The preparation outcome; the caller does not plan a link after a failure.
+	public ToolchainExecutionStatus outcome() => this.status;
+	/// The input list with derived copies substituted for archives that carried export directives.
+	public const TargetAotInput[] getInputs() => this.inputs;
+
+	/// Rechecks every derived file immediately before a linker child consumes it.
+	public bool validate()
+	{
+		within (this.ownerAllocator)
+			for (uint index = 0; index < this.files.length; index++)
+			{
+				if (this.files[index].path == null)
+					continue;
+				byte[] bytes = default;
+				ToolchainExecutionStatus read = readPrivateToolchainArchive(toolchainLiteral(this.files[index].path), out bytes);
+				finally delete bytes;
+				fixed char[TOOLCHAIN_DIGEST_LENGTH] digest = default;
+				if (read == OK)
+					computeToolchainDigest(bytes, digest[..]);
+				bool same = read == OK;
+				for (uint cursor = 0; same && cursor < digest.length; cursor++)
+					same = digest[cursor] == this.files[index].digest[cursor];
+				if (!same)
+				{
+					this.status = INPUT_REFUSED;
+					this.failedInput = index;
+					return false;
+				}
+			}
+		return true;
+	}
+
+	/// Describes the archive whose preparation or final validation failed.
+	public ToolchainFailure* failure(within Allocator* allocator)
+	{
+		ToolchainFailure* failure = new ToolchainFailure();
+		if (failure == null)
+			return null;
+		failure.status = this.status == RESOURCE_LIMIT ? TargetAotStatus.RESOURCE_LIMIT : TargetAotStatus.INVALID_REQUEST;
+		failure.extensionCode = TOOLCHAIN_DIAGNOSTIC_BUILD_REFUSED;
+		failure.add("Cannot prepare or validate private static archive: ");
+		if (this.inputs.elements != null && this.failedInput < this.inputs.length)
+			failure.addText(this.inputs[this.failedInput].value);
+		return failure;
+	}
+
+	bool initialize(const TargetAotInput[] inputs, TargetAotText workDirectory)
+	{
+		if (inputs.length > TOOLCHAIN_ARGUMENT_CAPACITY)
+		{
+			this.status = RESOURCE_LIMIT;
+			return false;
+		}
+		within (this.ownerAllocator)
+		{
+			this.inputs = new TargetAotInput[inputs.length];
+			this.files = new PrivateToolchainArchive[inputs.length] {};
+			if (inputs.length != 0 && (this.inputs.elements == null || this.files.elements == null))
+			{
+				this.status = RESOURCE_LIMIT;
+				return false;
+			}
+			for (uint index = 0; index < inputs.length; index++)
+				// The synchronous caller retains the original request through this owner's lifetime.
+				this.inputs[index] = (escaped)inputs[index];
+			for (uint index = 0; index < inputs.length; index++)
+			{
+				this.failedInput = index;
+				if (inputs[index].kind != RAW_LINK_INPUT || !endsWithToolchainText(inputs[index].value, ".lib"))
+					continue;
+				byte[] bytes = default;
+				this.status = readPrivateToolchainArchive(inputs[index].value, out bytes);
+				finally delete bytes;
+				if (this.status != OK)
+					return false;
+				bool changed = false;
+				if (!stripPrivateToolchainArchiveExports(bytes, out changed))
+				{
+					this.status = INVALID_REQUEST;
+					return false;
+				}
+				if (!changed)
+					continue;
+				fixed char[TOOLCHAIN_DIGEST_LENGTH] identity = default;
+				computeToolchainDigest({ .elements = (const byte*)inputs[index].value.bytes,
+					.length = inputs[index].value.length }, identity[..]);
+				for (uint cursor = 0; cursor < 16; cursor++)
+					if (identity[cursor] >= 'a' && identity[cursor] <= 'f')
+						identity[cursor] -= 32;
+				const char[] work = { .elements = workDirectory.bytes, .length = workDirectory.length };
+				TargetAotText file = toolchainFileName(inputs[index].value);
+				const char[] name = { .elements = file.bytes, .length = file.length };
+				string directory = new $"{work}/private-static/{identity[..16]}" finally delete;
+				string path = new $"{directory}/{name}";
+				if (directory == null || path == null)
+				{
+					delete path;
+					this.status = RESOURCE_LIMIT;
+					return false;
+				}
+				this.files[index].path = path;
+				if (!makeToolchainDirectory(toolchainLiteral(directory)) || !writePrivateToolchainArchive(path, bytes))
+				{
+					this.status = WRITE_FAILED;
+					return false;
+				}
+				computeToolchainDigest(bytes, this.files[index].digest[..]);
+				this.inputs[index].value = toolchainLiteral(path);
+			}
+		}
+		return true;
+	}
+}
+
+/// Prepares private archive copies for one MSVC shared link, without modifying the supplied archives.
+/// @returns An owned result, including on ordinary failure; null only when the owner cannot be allocated.
+public ToolchainPrivateArchives* preparePrivateToolchainArchives(const TargetAotInput[] inputs,
+	TargetAotText workDirectory, within Allocator* allocator)
+{
+	ToolchainPrivateArchives* archives = new ToolchainPrivateArchives();
+	if (archives != null)
+		archives.initialize(inputs, workDirectory);
+	return archives;
+}
+
+ToolchainExecutionStatus readPrivateToolchainArchive(TargetAotText path, out escaped byte[] bytes,
+	within Allocator* allocator)
+{
+	bytes = default;
+	char[] name = toolchainCString(path) finally delete;
+	if (name.elements == null)
+		return RESOURCE_LIMIT;
+	IoError ioError = default;
+	FileHandle file = FileHandle.open((string)name.elements, READ, OPEN_EXISTING, SHARE_READ, catch ioError);
+	if (ioError != default)
+		return INVALID_REQUEST;
+	finally file.close();
+	ulong length = file.getLength(catch ioError);
+	if (ioError != default || length > uint.MAX)
+		return INVALID_REQUEST;
+	byte[] owned = new byte[(nuint)length];
+	if (length != 0 && owned.elements == null)
+		return RESOURCE_LIMIT;
+	nuint read = 0;
+	file.read(owned, out read, catch ioError);
+	if (ioError != default || read != owned.length)
+	{
+		delete owned;
+		return INVALID_REQUEST;
+	}
+	bytes = owned;
+	return OK;
+}
+
+bool writePrivateToolchainArchive(string path, const byte[] bytes, within Allocator* allocator)
+{
+	IoError ioError = default;
+	FileHandle file = FileHandle.open(path, WRITE, CREATE_OR_TRUNCATE, default, catch ioError);
+	if (ioError != default)
+		return false;
+	finally file.close();
+	file.write(bytes, catch ioError);
+	return ioError == default;
+}
+
+uint privateCoffU16(const byte[] bytes, uint at) => (uint)bytes[at] | ((uint)bytes[at + 1] << 8);
+uint privateCoffU32(const byte[] bytes, uint at) => privateCoffU16(bytes, at) | (privateCoffU16(bytes, at + 2) << 16);
+
+bool privateCoffText(const byte[] bytes, const char[] text)
+{
+	if (bytes.length != text.length)
+		return false;
+	for (uint index = 0; index < bytes.length; index++)
+		if (bytes[index] != (byte)text[index])
+			return false;
+	return true;
+}
+
+bool privateCoffSeparator(byte value) => value == 0 || value == 32 || value == 9 || value == 13 || value == 10;
+
+bool stripPrivateCoffObjectExports(byte[] member, bool* changed)
+{
+	if (member.length < 20)
+		return false;
+	uint headerSize = 20 + privateCoffU16(member, 16);
+	uint sections = privateCoffU16(member, 2);
+	if (privateCoffU16(member, 0) == 0 && sections == 0xffff)
+	{
+		uint version = privateCoffU16(member, 4);
+		if (version == 0)
+			return true;
+		if (version != 2 || member.length < 56)
+			return false;
+		headerSize = 56;
+		sections = privateCoffU32(member, 44);
+	}
+	if (headerSize > member.length || sections > (member.length - headerSize) / 40)
+		return false;
+	for (uint section = 0; section < sections; section++)
+	{
+		uint header = headerSize + section * 40;
+		if (!privateCoffText(member[header..header + 8], ".drectve"))
+			continue;
+		uint length = privateCoffU32(member, header + 16);
+		uint offset = privateCoffU32(member, header + 20);
+		if (offset > member.length || length > member.length - offset)
+			return false;
+		byte[] directives = member[offset..offset + length];
+		uint position = 0;
+		while (position < directives.length)
+		{
+			while (position < directives.length && privateCoffSeparator(directives[position]))
+				position++;
+			uint start = position;
+			bool quoted = false;
+			while (position < directives.length)
+			{
+				byte value = directives[position];
+				if (value == (byte)'"')
+					quoted = !quoted;
+				if (!quoted && privateCoffSeparator(value))
+					break;
+				position++;
+			}
+			if (quoted)
+				return false;
+			uint prefix = start;
+			while (prefix < position && directives[prefix] == (byte)'"')
+				prefix++;
+			const char[] option = "EXPORT:";
+			bool exported = position - prefix >= 8 && (directives[prefix] == (byte)'/' || directives[prefix] == (byte)'-');
+			for (uint index = 0; exported && index < option.length; index++)
+			{
+				byte value = directives[prefix + 1 + index];
+				if (value >= (byte)'a' && value <= (byte)'z')
+					value -= 32;
+				exported = value == (byte)option[index];
+			}
+			if (exported)
+			{
+				for (uint cursor = start; cursor < position; cursor++)
+					directives[cursor] = 32;
+				*changed = true;
+			}
+		}
+	}
+	return true;
+}
+
+internal bool stripPrivateToolchainArchiveExports(byte[] bytes, out bool changed)
+{
+	changed = false;
+	if (bytes.length < 8 || !privateCoffText(bytes[..8], "!<arch>\n"))
+		return false;
+	nuint position = 8;
+	while (position < bytes.length)
+	{
+		if (bytes.length - position < 60 || bytes[position + 58] != (byte)'`' || bytes[position + 59] != 10)
+			return false;
+		uint length = 0;
+		uint cursor = 48;
+		while (cursor < 58 && bytes[position + cursor] == 32)
+			cursor++;
+		bool digit = false;
+		for (; cursor < 58 && bytes[position + cursor] >= (byte)'0' && bytes[position + cursor] <= (byte)'9'; cursor++)
+		{
+			uint value = (uint)(bytes[position + cursor] - (byte)'0');
+			if (length > (uint.MAX - value) / 10)
+				return false;
+			length = length * 10 + value;
+			digit = true;
+		}
+		while (cursor < 58 && bytes[position + cursor] == 32)
+			cursor++;
+		if (!digit || cursor != 58 || length > bytes.length - position - 60)
+			return false;
+		uint nameLength = 16;
+		while (nameLength != 0 && bytes[position + nameLength - 1] == 32)
+			nameLength--;
+		const byte[] name = bytes[position..position + nameLength];
+		if (!privateCoffText(name, "/") && !privateCoffText(name, "//") && !privateCoffText(name, "/SYM64/")
+			&& !stripPrivateCoffObjectExports(bytes[position + 60..position + 60 + length], &changed))
+			return false;
+		position += 60 + (nuint)length;
+		if ((length & 1) != 0)
+		{
+			if (position == bytes.length)
+				return false;
+			position++;
+		}
+	}
+	return true;
+}

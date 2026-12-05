@@ -35,6 +35,14 @@ public struct WirAotTreeBuildRequest
 	const ToolchainSearch* search;
 	/// Selected native libraries and link inputs, in addition to the archives of the tree's providers.
 	const TargetAotInput[] inputs;
+	/// Archives only the entry image; dependencies remain separate link inputs for its consumers.
+	/// The default retains the portable delivery's merged static archive behavior.
+	bool ownImageOnly;
+	/// Shared publication keeps its absorbed implementation archives private.
+	bool privateStaticDependencies;
+	/// Rechecks caller-owned link inputs after compilation, immediately before each linker or archiver child.
+	TargetAotPoll beforeLink;
+	void* linkContext;
 }
 
 /// Builds the executable or library of the portable C tree in [request], and reports how that went.
@@ -176,12 +184,53 @@ bool collectWirAotTreeSources(const WirAotTreeBuildRequest* request, const char[
 	return sources.count != 0;
 }
 
+struct WirAotTreeLinkValidation
+{
+	const WirAotTreeBuildRequest* request;
+	TargetAotStatus status;
+	ToolchainPrivateArchives* archives;
+}
+
+_cdecl bool validateWirAotTreeLink(void* context)
+{
+	WirAotTreeLinkValidation* validation = (WirAotTreeLinkValidation*)context;
+	if (validation.archives != null && !validation.archives.validate())
+	{
+		validation.status = TargetAotStatus.INVALID_REQUEST;
+		return false;
+	}
+	validation.status = validation.request.beforeLink == default ? TargetAotStatus.OK
+		: validation.request.beforeLink(validation.request.linkContext);
+	return validation.status == TargetAotStatus.OK;
+}
+
 // Plans and runs one build of [toolchain], and keeps the failure when it does not succeed.
 TargetAotStatus runWirAotTreeToolchain(WirAotNativePublication* publication, const WirAotTreeBuildRequest* request,
 	ToolchainTargetSet* targets, ToolchainDiscovery* discovery, ToolchainRequest* toolchain,
 	TargetAotControl control, within Allocator* allocator)
 {
-	ToolchainPlanResult commands = planWirAotToolchain(request.target, targets, toolchain);
+	toolchain.privateStaticDependencies = request.privateStaticDependencies;
+	for (uint index = 1; index < request.images.length; index++)
+		if (request.images[index].nativeProvider.present && request.images[index].nativeProvider.shared
+			&& request.images[index].nativeProvider.exports.length != 0)
+			toolchain.siblingRuntimeLibraries = true;
+	ToolchainRequest selected = *toolchain;
+	ToolchainPrivateArchives* archives = null;
+	finally delete archives;
+	ToolchainProfile profile = findWirAotNativeProfile(targets, out ToolchainArchitecture architecture);
+	if (selected.privateStaticDependencies && selected.artifactKind == SHARED_LIBRARY
+		&& profile == MSVC)
+	{
+		archives = preparePrivateToolchainArchives({ .elements = selected.inputs, .length = selected.inputCount }, request.workDirectory);
+		if (archives == null)
+			return RESOURCE_LIMIT;
+		if (archives.outcome() != OK)
+			return publication.keepToolFailure(archives.failure());
+		const TargetAotInput[] privateInputs = archives.getInputs();
+		selected.inputs = privateInputs.elements;
+		selected.inputCount = (uint)privateInputs.length;
+	}
+	ToolchainPlanResult commands = planWirAotToolchain(request.target, targets, &selected);
 	ToolchainPlan* commandPlan = commands.plan finally delete;
 	if (commands.status != OK)
 	{
@@ -193,7 +242,15 @@ TargetAotStatus runWirAotTreeToolchain(WirAotNativePublication* publication, con
 	TargetAotStatus status = pollWirAotNative(control);
 	if (status != OK)
 		return status;
-	ToolchainExecutionResult executed = executeDiscoveredToolchainPlan(commandPlan, toolchain.workDirectory, discovery);
+	WirAotTreeLinkValidation validation = { .request = request, .archives = archives };
+	ToolchainExecutionResult executed = executeCheckedToolchainPlan(commandPlan, toolchain.workDirectory,
+		discovery, (ToolchainValidateLink)validateWirAotTreeLink, &validation);
+	if (executed.status == ToolchainExecutionStatus.INPUT_REFUSED)
+	{
+		if (archives != null && archives.outcome() != OK)
+			return publication.keepToolFailure(archives.failure());
+		return validation.status;
+	}
 	if (executed.status != OK)
 		return publication.keepToolFailure(describeToolchainExecutionFailure(executed, toolchain.workDirectory));
 	return OK;
@@ -352,6 +409,8 @@ TargetAotStatus runWirAotTreeBuild(WirAotNativePublication* publication, const W
 		const char[] word = nextWirAotTreeProvider(&remaining, &providerLine);
 		if (word.length == 0)
 			break;
+		if (kind == STATIC_LIBRARY && request.ownImageOnly)
+			continue;
 		// `providers/NN/build/libmodule.a`: the group is `providers/NN/`.
 		if (inputCount >= inputs.length - nativeCount)
 			return RESOURCE_LIMIT;

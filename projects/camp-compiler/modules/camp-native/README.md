@@ -57,6 +57,9 @@ boundary.
   output path. A missing toolchain, a target that cannot take the program and a failing tool are separate statuses.
   Its request distinguishes C import providers from raw object, archive and import-library linker inputs.
   A verified Camp library uses a raw input, so C-import symbol filtering does not discard its implementation.
+  A Camp static archive contains only its entry image; dependency archives remain separate. The optional
+  `validateLink` callback rechecks caller-owned publications after C compilation, immediately before every linker
+  or archiver child. A refusal returns `LIBRARY_REFUSED` without starting that child.
   Export availability and import
   ABI are checked before C compilation; unqualified externs must have one provider (or use the C driver's libraries).
   On Windows, inspection maps DLL resources without running their entry points and checks the selected machine.

@@ -125,6 +125,16 @@ temporary file it created. A pre-existing sibling temporary file causes a safe
 failure and is never removed as though this invocation owned it. `build` never
 restores packages.
 
+For a native target, source project references select their own checked native
+publications for the consumer's target and profile. Static edges retain the
+scope's final symbolic flag formulas. A shared edge starts a separate scope and
+binds the producer's selected companion; private dependencies and flags stay
+inside that scope. Unchanged valid publications are reused before C-tree
+regeneration. Changed tracked inputs rebuild, while unchanged damaged
+publications are refused with an explicit producer-build recovery instruction.
+The selected closure is checked again immediately before linker and archiver
+children. Shared runtime files are copied beside the executable.
+
 `run` sends the same in-memory project result to the compiler service, selects
 the host target, creates one persistent in-memory Waystone
 execution session, starts it, and resumes the same session through paused
@@ -177,11 +187,12 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   Explicit `-o PATH` and direct `--out-dir path/.` destinations keep their exact locations. If the binary folder is
   outside the C-tree output root, its manifest omits the optional header row and no `.inputs` cache record is kept.
   Automatic graph references use computed in-root publications with both; a missing record requests a producer build.
-  A shared library holds the modules it references, the standard library among them. A static library holds one image, so it
-  cannot reference other modules yet and needs `--nostdlib`. `run` builds a program and runs it with this process's streams;
+  A shared library holds its selected static closure. A static library holds one image; its consumers link its dependencies
+  separately. `run` builds a program and runs it with this process's streams;
   its exit status is the command's. A failed or cancelled build leaves no artifact there, and a missing toolchain is an error
   that names `campc run`, which runs the program without one. Not available yet (B10N.8): a target other than the host's,
-  `--arg`, `-l`/`-f`, a static library that references other modules, and `test` and `cover` for any native target.
+  `--arg`, `-l`/`-f`, and `test` and `cover` for any native target. Source-only C delivery for graphs with selected native
+  project dependencies is still under construction.
 
 The output root is `bin` beside the build file, or the build file's `--out-dir`; it holds only generated files and is safe to
 delete. Every target has a folder in it, named as the bootstrap names artifact folders:

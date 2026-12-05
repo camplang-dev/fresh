@@ -72,6 +72,11 @@ before any C is written.
 - `executeToolchainPlan` writes a plan's generated files, runs its commands in
   order through `runToolchainProcess` (no shell; output goes to
   `<work>/log-<n>.txt`), and stops at the first failure.
+- `executeCheckedToolchainPlan` also calls the supplied validation callback
+  immediately before each link or archive command, after preceding compilation
+  and response-file writes. Refusal returns `INPUT_REFUSED` without starting
+  that child. `executeDiscoveredToolchainPlan` keeps the same execution path
+  without a callback.
 - On Windows, `getToolchainNativeHostTargetName` chooses the native default
   from `VSCMD_ARG_TGT_ARCH`, then `Platform` when the first is blank, then OS
   bitness. Trimmed, case-insensitive `x64`/`amd64` and `x86`/`win32` aliases,
@@ -91,7 +96,17 @@ before any C is written.
   caller-supplied direct tool discovery and inherited-environment execution.
 - A shared-library input is found beside the artifact that uses it: the plan
   adds `-Wl,-rpath,@loader_path` on macOS and `-Wl,-rpath,$ORIGIN` on glibc.
-  Deployment copies each shared input next to the artifact.
+  Deployment copies each shared input next to the artifact. A verified native
+  provider passed as a raw linker input selects the same policy through
+  `ToolchainRequest.siblingRuntimeLibraries`.
+- `privateStaticDependencies` keeps absorbed static implementations inside a
+  shared library: hidden compilation visibility plus `--exclude-libs,ALL` on
+  glibc, or `-load_hidden` for raw archives on macOS. For MSVC,
+  `preparePrivateToolchainArchives` owns derived archive paths under the work
+  directory. It blanks only COFF `/EXPORT:` directives, preserving object and
+  archive offsets, indexes and unrelated directives. Original archives stay
+  unchanged; `validate` rechecks the derived files before linking. Unsupported
+  or malformed object formats refuse preparation.
 - `streamToolchainFile` streams a built artifact in chunks of at most 65,536
   bytes to a writer shaped like the B10N.1 chunk writer.
 - `describeToolchain...Failure` words a missing tool or SDK (1002, 1003), a
