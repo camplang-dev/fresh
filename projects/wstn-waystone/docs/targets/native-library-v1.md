@@ -202,7 +202,9 @@ toolchain and uses its own cache identity. In Camp this role belongs to package
 Portable API preparation uses a storage-free, unselected metadata companion
 and streams potential exports with `allConfigurations`. This preserves
 conditional declarations and checks their availability against the original
-source when emitting calls. Ordinary native publication enumeration still
+source when emitting calls, using `apiAssociation.portable`. A selected API
+keeps its producer's availability decisions; the consumer never evaluates its
+private flags again. Ordinary native publication enumeration still
 requires a complete fact assignment. No API preparation certifies a binary.
 
 The companion supplies declarations only. It has no executable `FUNCTIONS`,
