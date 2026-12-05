@@ -130,6 +130,12 @@ compiles a project as a library (`ProjectCompilationRequest.library`) against th
 the kept modules to the build of a project that references them (`ProjectCompilationRequest.compiledModules`). The
 cross-module goldens of camp-testsuite use it.
 
+A compiled input selected across a `:shared` boundary sets
+`CompilationCompiledModule.settledConfiguration`. The service then excludes its producer's private flag
+declarations and formulas from the consumer configuration. The caller sets this default-false marker from the
+reference kind; image content never implies it. Ordinary `:static` and `:api` inputs leave it false and contribute
+their flags normally. The marker changes no image, companion, or loader ABI.
+
 `CompilerService.compileBuildRequest()` accepts a closed `BuildModelInput`
 universe and a logical root `.campbuild` path, or command-line-style build
 tokens in `ProjectCompilationRequest.arguments` with a logical path for their

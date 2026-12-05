@@ -362,6 +362,9 @@ internal escaped class CampCliReferences
 	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES] fingerprints;
 	fixed escaped CampCliNativeReference*[CAMP_CLI_MAX_COMPILED_REFERENCES] nativeNodes;
 	fixed escaped CampNativeApi*[CAMP_CLI_MAX_COMPILED_REFERENCES] apis;
+	fixed CampNativeImage[CAMP_CLI_MAX_COMPILED_REFERENCES] apiSources;
+	fixed escaped CampCliPackageScope*[CAMP_CLI_MAX_COMPILED_REFERENCES] packageScopes;
+	uint packageScopeCount;
 	fixed escaped string[CAMP_CLI_MAX_COMPILED_REFERENCES] nativeCacheRoots;
 	fixed escaped string[CAMP_CLI_MAX_COMPILED_REFERENCES] nativeCacheFallbacks;
 	/// The `.wir` image of every kept module, one after another; [imageStarts] holds where each one begins.
@@ -379,6 +382,9 @@ internal escaped class CampCliReferences
 
 	internal ~CampCliReferences()
 	{
+		within (this.ownerAllocator)
+			for (uint index = 0; index < this.packageScopeCount; index++)
+				delete this.packageScopes[index];
 		within (this.ownerAllocator)
 			for (uint index = 0; index < this.count; index++)
 			{
@@ -410,6 +416,62 @@ internal escaped class CampCliReferences
 	}
 
 	internal void keepApiAt(uint module, escaped CampNativeApi* api) => this.apis[module] = api;
+	internal void setSettledConfiguration(uint module, bool settled) => this.entries[module].settledConfiguration = settled;
+	internal void setReferenceRole(uint module, CompilationReferenceRole role)
+	{
+		this.entries[module].referenceRole = role;
+		if (role == CompilationReferenceRole.IMPLEMENTATION)
+			this.apis[module] = null;
+	}
+
+	internal void keepApiSourceAt(uint module, CampNativeImage source)
+	{
+		// The build session owns these original bytes and names through generation and link preflight.
+		this.apiSources[module] = (escaped)source;
+	}
+
+	internal const byte[] apiSourceFor(const char[] name)
+	{
+		for (uint index = 0; index < this.count; index++)
+			if (campCliTextEquals(this.names[index], name))
+				return this.apiSources[index].bytes;
+		return default;
+	}
+
+	internal const byte[] imageForNative(uint module)
+	{
+		if (this.nativeNodes[module] != null)
+			return this.nativeNodes[module].getSource();
+		if (this.apiSources[module].bytes.length != 0)
+			return this.apiSources[module].bytes;
+		return this.imageBytes[this.imageStarts[module]..this.imageStarts[module + 1]];
+	}
+
+	internal uint getPackageScopeCount() => this.packageScopeCount;
+	internal CampCliPackageScope* getPackageScope(uint index) => this.packageScopes[index];
+
+	internal CampCliPackageScope* findPackageScope(const char[] source)
+	{
+		for (uint index = 0; index < this.packageScopeCount; index++)
+			if (campCliTextEquals(this.packageScopes[index].getSourcePath(), source))
+				return this.packageScopes[index];
+		return null;
+	}
+
+	internal bool keepPackageScope(escaped CampCliPackageScope* scope)
+	{
+		for (uint index = 0; index < this.packageScopeCount; index++)
+			if (campCliTextEquals(this.packageScopes[index].getSourcePath(), scope.getSourcePath()))
+			{
+				within (this.ownerAllocator) delete this.packageScopes[index];
+				this.packageScopes[index] = scope;
+				return true;
+			}
+		if (this.packageScopeCount == this.packageScopes.length)
+			return false;
+		this.packageScopes[this.packageScopeCount++] = scope;
+		return true;
+	}
 
 	internal CampNativeApi* apiFor(const char[] name)
 	{
@@ -671,7 +733,8 @@ internal bool campCliKeepReferenceInterface(
 	CampCliWriters writers,
 	const char[] buildPath,
 	const char[] name,
-	CampCliReferences* references)
+	CampCliReferences* references,
+	within Allocator* allocator)
 {
 	CompilerMetadataSourceOptions projection = { false, true, 0, 0, true };
 	uint required = 0;
@@ -864,7 +927,9 @@ internal bool campCliReadPackageReference(
 	CampCliReferences* references,
 	uint depth = 0,
 	bool sourceDelivery = false,
-	bool apiOnly = false)
+	bool apiOnly = false,
+	bool nativeBuild = false,
+	within Allocator* allocator)
 {
 	const char[] name;
 	const char[] request;
@@ -876,11 +941,11 @@ internal bool campCliReadPackageReference(
 	}
 	if (mode == DependencyLinkMode.API)
 		apiOnly = true;
-	if (mode != DependencyLinkMode.STATIC && mode != DependencyLinkMode.API)
+	if (mode == DependencyLinkMode.SHARED && (sourceDelivery || (!nativeBuild && !apiOnly)))
 	{
-		writeCampCliPackageError(writers, reference, sourceDelivery && mode == DependencyLinkMode.SHARED
+		writeCampCliPackageError(writers, reference, sourceDelivery
 			? "selects a shared reference; portable C source delivery of shared scopes requires hq#801"
-			: "selects a package link mode that is not supported yet; use :static for this build");
+			: "selects a shared package, which requires a native target; use --target host or :static");
 		return false;
 	}
 	if (depth > CAMP_CLI_MAX_PACKAGE_DEPTH)
@@ -945,6 +1010,19 @@ internal bool campCliReadPackageReference(
 		writeCampCliPackageError(writers, reference, campCliPackageProblem(status, mismatch));
 		return false;
 	}
+	const char[] uses;
+	if (!readPackageManifestUses(manifestText, out uses))
+	{
+		writeCampCliPackageError(writers, reference, "has a manifest that does not read: run `campc restore`");
+		return false;
+	}
+	string nativeRoot = campCliJoinPath(entry, "bin") finally delete;
+	string fallback = new $"cache/pkg/{name}/{version}/bin" finally delete;
+	if (nativeRoot == null || fallback == null)
+		return false;
+	if (mode == DependencyLinkMode.SHARED)
+		return campCliQueueSharedPackage(writers, directory, imagePath, artifact, bytes, actualHash[..], uses,
+			nativeRoot, fallback, references, depth, sourceDelivery, nativeBuild, apiOnly);
 	// A separate implementation reference upgrades an earlier API-only use, including its dependency closure.
 	// An API use never downgrades an already selected implementation.
 	if (references.hasWirHash(actualHash[..]))
@@ -960,7 +1038,7 @@ internal bool campCliReadPackageReference(
 			if (campCliTextEquals(references.names[index], moduleName[..length])
 				&& references.entries[index].referenceRole == CompilationReferenceRole.API_ONLY)
 			{
-				references.entries[index].referenceRole = CompilationReferenceRole.IMPLEMENTATION;
+				references.setReferenceRole(index, CompilationReferenceRole.IMPLEMENTATION);
 				upgraded = true;
 			}
 		if (!upgraded)
@@ -968,20 +1046,9 @@ internal bool campCliReadPackageReference(
 	}
 	else
 	{
-		if (!campCliReadWirReference(writers, imagePath, references))
+		CompilationReferenceRole role = apiOnly ? CompilationReferenceRole.API_ONLY : CompilationReferenceRole.IMPLEMENTATION;
+		if (!campCliKeepPackageImage(writers, imagePath, artifact, bytes, actualHash[..], nativeRoot, fallback, references, role))
 			return false;
-		if (apiOnly)
-			references.entries[references.count - 1].referenceRole = CompilationReferenceRole.API_ONLY;
-		string nativeRoot = campCliJoinPath(entry, "bin") finally delete;
-		string fallback = new $"cache/pkg/{name}/{version}/bin" finally delete;
-		if (nativeRoot == null || fallback == null || !references.keepNativeCacheRoots(nativeRoot, fallback))
-			return false;
-	}
-	const char[] uses;
-	if (!readPackageManifestUses(manifestText, out uses))
-	{
-		writeCampCliPackageError(writers, reference, "has a manifest that does not read: run `campc restore`");
-		return false;
 	}
 	nuint position = 0;
 	while (position < uses.length)
@@ -989,9 +1056,41 @@ internal bool campCliReadPackageReference(
 		const char[] token;
 		position = nextPackageUse(uses, position, out token);
 		if (token.length != 0 && !campCliReadPackageReference(writers, directory, token, references,
-			depth + 1, sourceDelivery, apiOnly))
+			depth + 1, sourceDelivery, apiOnly, nativeBuild))
 			return false;
 	}
+	return true;
+}
+
+internal bool campCliKeepPackageImage(CampCliWriters writers, const char[] imagePath,
+	CompilerMetadataArtifact* metadata, const byte[] verifiedImage, const char[] hash,
+	const char[] primary, const char[] fallback, CampCliReferences* references, CompilationReferenceRole role,
+	within Allocator* allocator)
+{
+	if (references.count == CAMP_CLI_MAX_COMPILED_REFERENCES)
+	{
+		writeCampCliWirReferenceError(writers, imagePath, "exceeds the compiled-reference limit for this build");
+		return false;
+	}
+	fixed char[256] name = default;
+	nuint length = 0;
+	if (metadata.copyModuleName(name[..], out length) != OK)
+	{
+		writeCampCliWirReferenceError(writers, imagePath, "records no module name: rebuild it from a project with `--name`");
+		return false;
+	}
+	for (uint index = 0; index < references.count; index++)
+		if (campCliTextEquals(references.names[index], name[..length]))
+		{
+			writeCampCliWirReferenceError(writers, imagePath, "names a module that another reference already provides");
+			return false;
+		}
+	// Retain exactly the bytes verified against the lock, without reopening a potentially changed package payload.
+	if (!references.appendWirHash(hash)
+		|| !campCliKeepReferenceInterface(metadata, writers, imagePath, name[..length], references)
+		|| !references.keepImage(verifiedImage) || !references.keepNativeCacheRoots(primary, fallback))
+		return false;
+	references.setReferenceRole(references.count - 1, role);
 	return true;
 }
 
@@ -1004,7 +1103,8 @@ internal bool campCliReadWirReferences(
 	BuildGraph* graph,
 	CampCliBuildUniverse* universe,
 	CampCliReferences* references,
-	CampCliSelection* selection = null)
+	CampCliSelection* selection = null,
+	within Allocator* allocator)
 {
 	if (!options.referencedBuild)
 		for (uint index = 0; index < options.wirReferenceCount; index++)
@@ -1032,7 +1132,7 @@ internal bool campCliReadWirReferences(
 				if (!selected)
 					continue;
 				if (!campCliReadPackageReference(writers, directory, directive.value, references, 0,
-					options.sourceDelivery))
+					options.sourceDelivery, false, options.outputTarget == CampCliOutputTarget.NATIVE))
 					return false;
 				continue;
 			}
@@ -1248,6 +1348,18 @@ internal CampCliResult campCliBuildReferences(
 	CampCliSelection* selection = null,
 	within Allocator* allocator)
 {
+	if (options.outputTarget == CampCliOutputTarget.NATIVE)
+	{
+		string outputRoot = campCliOutputRoot(graph, universe.getRootBuildPath(), campCliOutputAnchor(options)) finally delete;
+		if (outputRoot == null || !session.keepNativeCacheRoot(outputRoot))
+			return { 1, RESOURCE_LIMIT };
+		CampCliResult reserved = reserveCampCliNativeRoot(options, graph, universe, selection, session);
+		if (reserved.exitCode != 0)
+			return reserved;
+	}
+	CampCliResult sharedPackages = campCliPrepareSharedPackages(service, options, writers, references);
+	if (sharedPackages.exitCode != 0)
+		return sharedPackages;
 	if (options.outputTarget == CampCliOutputTarget.NATIVE)
 		return campCliBuildNativeReferences(service, workspace, options, writers, graph, universe, session,
 			references, cancellation, selection);

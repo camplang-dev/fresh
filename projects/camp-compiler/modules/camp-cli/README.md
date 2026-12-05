@@ -150,6 +150,18 @@ consumer definitions do not configure it again. Selected code imports determine
 the provider order and check recorded interface identities before generation.
 Missing providers and cycles name the consumer and required inputs.
 
+For native targets, package `:shared` prepares a shared library from a private
+closure of locked WIR dependencies. The consumer binds its selected root
+interface. Private dependency declarations and flags stay inside that closure;
+its static dependencies belong to the shared library. A separately selected
+static instance in the consumer has independent data. Required shared runtime
+files are copied beside the executable.
+
+Installed WIR keeps its recorded flag formulas in every scope. Consumer
+`--configure` does not rewrite an installed image or use optional package
+sources. Parent-formula inheritance applies to source projects compiled in the
+scope. Locked payloads and package manifests remain inputs to native preparation.
+
 Package references also accept `:api`. Their interfaces take part in ordinary
 type and import checking, with an explicit declaration-only role retained by
 the compiler service. C declarations use the canonical static dependency-header
@@ -380,7 +392,7 @@ source values report both locations, and repeatable options accumulate.
   input and the fix. Content hashes join build fingerprints. `run` and `test`
   load implementation references beside the program; API-only references supply
   declarations and are excluded from executable loading.
-- `--use NAME[@VERSION][:static|:api]` binds a locked installed package. The CLI
+- `--use NAME[@VERSION][:static|:shared|:api]` binds a locked installed package. The CLI
   reads `packages.ini` beside the build file and verifies the installed
   `cache/pkg/NAME/VERSION` payload against its identity, version, image hash and
   Camp/API-schema/WIR contracts. Reading never restores or downloads a package;

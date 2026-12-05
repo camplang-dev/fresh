@@ -24,6 +24,9 @@ struct NativeConsumerLinkRefusal
 	const char[] directory;
 	const char[] inputKey;
 	string file;
+	string companionPath;
+	string manifestPath;
+	uint fault;
 	bool changedFile;
 	bool refusedMismatch;
 	fixed char[2048] detail;
@@ -37,6 +40,34 @@ _cdecl bool refuseNativeConsumerLink(void* context)
 	within (refusal.allocator)
 	{
 		IoError ioError = default;
+		CampNativeLibraryCheckRequest expected = *refusal.expected;
+		if (refusal.fault == 5)
+		{
+			expected.toolchain = "mismatched publication toolchain";
+			refusal.changedFile = true;
+		}
+		else if (refusal.fault == 6)
+		{
+			expected.target = campCliTextEquals(expected.target, "linux-x64-glibc") ? "windows-x64" : "linux-x64-glibc";
+			refusal.changedFile = true;
+		}
+		else if (refusal.fault == 1)
+		{
+			FileSystem.deleteFile(refusal.file, catch ioError);
+			if (ioError != default)
+				return false;
+			refusal.changedFile = true;
+		}
+		else if (refusal.fault >= 2)
+		{
+			fixed byte[1] damaged = { 99 };
+			const byte[] replacement = refusal.fault == 3 ? refusal.expected.images[0].bytes : damaged[..];
+			string path = refusal.fault == 4 ? refusal.manifestPath : refusal.companionPath;
+			if (writeCampCliBinaryFileReason(path, replacement, out ioError) != OK)
+				return false;
+			refusal.changedFile = true;
+		}
+		else
 		{
 			FileHandle file = FileHandle.open(refusal.file, WRITE, OPEN_EXISTING, SHARE_READ, catch ioError);
 			if (ioError != default)
@@ -50,7 +81,7 @@ _cdecl bool refuseNativeConsumerLink(void* context)
 		}
 		bool rebuild = false;
 		CampNativeLibraryProvider* reopened = null;
-		CampNativeResult checked = campNativeReuseLibrary(refusal.expected, refusal.directory, refusal.inputKey,
+		CampNativeResult checked = campNativeReuseLibrary(&expected, refusal.directory, refusal.inputKey,
 			out rebuild, out reopened, refusal.detail[..]);
 		finally delete reopened;
 		refusal.refusedMismatch = checked.status == CampNativeStatus.LIBRARY_REFUSED && !rebuild && reopened == null;
@@ -147,11 +178,12 @@ internal void checkCampCliNativeLibraryPublication(within Allocator* allocator, 
 	uint targets = configured(OS_WINDOWS) ? 2u : 1u;
 	for (uint targetIndex = 0; targetIndex < targets; targetIndex++)
 	{
-		const char[] target = configured(OS_WINDOWS) ? (targetIndex == 0 ? "windows-x86" : "windows-x64")
+		const char[] target = configured(OS_WINDOWS) ? (targetIndex == 0 ? "windows-x64" : "windows-x86")
 			: campNativeHostTargetName();
 		checkCampCliNativeLibraryPublicationTarget(target, false, allocator);
 		checkCampCliNativeLibraryPublicationTarget(target, true, allocator);
 		checkCampCliNativeProjectGraph(target, allocator);
+		checkCampCliNativeSharedPackages(target, allocator);
 	}
 	checkCampCliNativeStandardLibraryCache(allocator);
 }
@@ -370,6 +402,100 @@ void checkCampCliNativePackageApi(const char[] root, string producer, within All
 	assert(campCliReadPackageReference({ output.CharWriter, errors.CharWriter }, root, "prod@1:static", references));
 	assert(references.list().length == 1
 		&& references.list()[0].referenceRole == CompilationReferenceRole.IMPLEMENTATION);
+}
+
+void checkCampCliNativeSharedPackages(const char[] target, within Allocator* allocator, thrown Assertion*)
+{
+	string root = new $"tmp/camp-cli-native-library-publication/{target}/shared-package" finally delete;
+	IoError ioError = default;
+	if (FileSystem.exists(root))
+		FileSystem.deleteDirectory(root, true, catch ioError);
+	assert(ioError == default);
+	string app = new $"{root}/app" finally delete;
+	FileSystem.createDirectory(app, true, catch ioError);
+	assert(ioError == default);
+	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] baseHash = default;
+	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] leafHash = default;
+	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] wrapperHash = default;
+	campCliBuildTestLibrary(root, "basepkg", "public int counter = 7; public int bump() { counter += 5; return counter; }",
+		baseHash[..], "--nostdlib\n--declare LOCKED_CHOICE\n--configure LOCKED_CHOICE=false\n");
+	campCliBuildTestLibrary(root, "leafpkg", "public struct HiddenToken { public int value; } public int secret() => 2;",
+		leafHash[..], "--nostdlib\n");
+	campCliBuildTestLibrary(root, "wrapperpkg", "public int privateValue() => configured(PRIVATE_SWITCH) ? bump() + counter + secret() : 0;",
+		wrapperHash[..], "--nostdlib\n--reference ../basepkg.wir\n--reference ../leafpkg.wir\n--declare PRIVATE_SWITCH\n--configure PRIVATE_SWITCH=true\n");
+	string baseLock = campCliInstallLibrary(root, app, "basepkg", "01", "", baseHash[..]) finally delete;
+	string leafLock = campCliInstallLibrary(root, app, "leafpkg", "02", "", leafHash[..]) finally delete;
+	string wrapperLock = campCliInstallLibrary(root, app, "wrapperpkg", "03", "basepkg@1:static leafpkg@1:static", wrapperHash[..]) finally delete;
+	string lock = new $"{baseLock}{leafLock}{wrapperLock}" finally delete;
+	writeCampCliFixture(new $"{app}/packages.ini" finally delete, lock);
+	string project = new $"{app}/app.campbuild" finally delete;
+	string source = new $"{app}/app.camp" finally delete;
+	string log = new $"{root}/shared-package.log" finally delete;
+	const char[] independentBuild = "--nostdlib\n--name sharedapp\n--out-dir bin\n--use wrapperpkg@1:shared\n--use basepkg@1:static\napp.camp\n";
+	writeCampCliFixture(project, independentBuild);
+	const char[] body = "export int main() => bump() + privateValue() + privateValue() + counter;";
+	writeCampCliFixture(source, body);
+	fixed char[256] previous = default;
+	nuint previousLength = Env.getVariable("CAMP_COMPILER_IDENTITY", buffer: previous[..]);
+	assert(previousLength <= previous.length);
+	string saved = copyCampCliText(previous[..previousLength]) finally delete;
+	Env.setVariable("CAMP_COMPILER_IDENTITY", "shared-package-cache-test", catch ioError);
+	assert(ioError == default);
+	finally
+	{
+		if (previousLength == 0)
+			Env.removeVariable("CAMP_COMPILER_IDENTITY", catch ioError);
+		else
+			Env.setVariable("CAMP_COMPILER_IDENTITY", saved, catch ioError);
+	}
+	runNativeLibraryPublicationFixture(project, target, true, log, allocator);
+	string file = campCliNativeArtifactFileName("sharedapp", CampNativeArtifact.EXECUTABLE, target) finally delete;
+	string program = new $"{app}/bin/{target}_DEBUG/{file}" finally delete;
+	int value = 0;
+	assert(campNativeRunProgram(program, out value).succeeded() && value == 86);
+	string wrapperManifest = new $"{app}/cache/pkg/wrapperpkg/1.0.0/bin/{target}_shared_DEBUG/wrapperpkg.shared.manifest" finally delete;
+	CampCliBinaryReadResult ready = readCampCliBinaryFile(wrapperManifest);
+	finally delete ready.bytes;
+	assert(ready.status == OK);
+	string compileLog = new $"{app}/cache/pkg/wrapperpkg/1.0.0/bin/{target}_shared_DEBUG/build/obj/log-0.txt" finally delete;
+	writeCampCliVerbatimFixture(compileLog, "shared package cache reuse marker\n");
+	writeCampCliFixture(source, "export int main() { HiddenToken value = default; return value.value; }");
+	runNativeLibraryPublicationFixture(project, target, false, log, allocator);
+	CampCliBinaryReadResult hidden = readCampCliBinaryFile(log);
+	finally delete hidden.bytes;
+	assert(hidden.status == OK && campCliTextContains({ .elements = (const char*)hidden.bytes.elements,
+		.length = hidden.bytes.length }, "app.camp(1,21): error: This type name does not resolve to any type declaration in scope."));
+	CampCliBinaryReadResult unchanged = readCampCliBinaryFile(wrapperManifest);
+	finally delete unchanged.bytes;
+	assert(unchanged.status == OK && sameNativePublicationBytes(ready.bytes, unchanged.bytes));
+	CampCliBinaryReadResult reused = readCampCliBinaryFile(compileLog);
+	finally delete reused.bytes;
+	assert(reused.status == OK && campCliTextEquals({ .elements = (const char*)reused.bytes.elements,
+		.length = reused.bytes.length }, "shared package cache reuse marker\n"));
+	writeCampCliFixture(project, "--nostdlib\n--name sharedapp\n--out-dir bin\n--declare PRIVATE_SWITCH\n--use wrapperpkg@1:shared\n--use basepkg@1:static\napp.camp\n");
+	writeCampCliFixture(source, "export int main() => (configured(PRIVATE_SWITCH) ? -1 : bump()) + privateValue() + privateValue() + counter;");
+	runNativeLibraryPublicationFixture(project, target, true, log, allocator);
+	assert(campNativeRunProgram(program, out value).succeeded() && value == 86);
+	writeCampCliFixture(project, independentBuild);
+	writeCampCliFixture(source, body);
+	for (uint choice = 0; choice < 2; choice++)
+	{
+		List<char>* configureOutput = new List<char>() finally delete;
+		List<char>* configureErrors = new List<char>() finally delete;
+		fixed string[6] configureArgs = { "build", project, "--target", (string)target.elements, "--configure",
+			choice == 0 ? "LOCKED_CHOICE=true" : "PRIVATE_SWITCH=false" };
+		CampCliResult configureResult = runCampCliArgs(configureArgs[..], { configureOutput.CharWriter, configureErrors.CharWriter });
+		char[] configureText = configureErrors.copyArray() finally delete;
+		writeCampCliVerbatimFixture(new $"{root}/configure-{choice}.log" finally delete, configureText);
+		assert(configureResult.exitCode == 1, choice == 0 ? "static package override accepted" : "shared-private override accepted");
+		assert(campCliTextContains(configureText, "configured but never declared"));
+	}
+	string installed = new $"{app}/cache/pkg/wrapperpkg/1.0.0/lib/wrapperpkg.wir" finally delete;
+	CampCliBinaryReadResult original = readCampCliBinaryFile(new $"{root}/wrapperpkg.wir" finally delete);
+	finally delete original.bytes;
+	CampCliBinaryReadResult kept = readCampCliBinaryFile(installed);
+	finally delete kept.bytes;
+	assert(original.status == OK && kept.status == OK && sameNativePublicationBytes(original.bytes, kept.bytes));
 }
 
 void checkCampCliNativeStandardLibraryCache(within Allocator* allocator, thrown Assertion*)
@@ -930,10 +1056,12 @@ void checkCampCliNativeStaticProviderConsumer(const char[] root, const char[] ta
 	CampNativeLibraryCheckRequest current = *expected;
 	current.provider = library;
 	current.consumer = project;
-	for (uint mode = 0; mode < 2; mode++)
+	for (uint attempt = 0; attempt < 14; attempt++)
 	{
+		uint mode = attempt / 7;
+		uint fault = attempt % 7;
 		CampNativeArtifact artifact = mode == 0 ? CampNativeArtifact.EXECUTABLE : CampNativeArtifact.STATIC_LIBRARY;
-		string refusalRoot = new $"{root}/link-refusal-{mode}" finally delete;
+		string refusalRoot = new $"{root}/link-refusal-{mode}-{fault}" finally delete;
 		string refusalTree = new $"{refusalRoot}/source" finally delete;
 		string refusalWork = new $"{refusalRoot}/build" finally delete;
 		string refusedName = campCliNativeArtifactFileName("refused", artifact, target) finally delete;
@@ -945,6 +1073,9 @@ void checkCampCliNativeStaticProviderConsumer(const char[] root, const char[] ta
 		refusal.directory = directory;
 		refusal.inputKey = inputKey;
 		refusal.file = (string)library.elements;
+		refusal.companionPath = new $"{directory}/kit.static.wir" finally delete;
+		refusal.manifestPath = new $"{directory}/kit.static.manifest" finally delete;
+		refusal.fault = fault;
 		CampNativeBuildRequest refusedRequest = request;
 		refusedRequest.tree = refusalTree;
 		refusedRequest.workDirectory = refusalWork;
@@ -959,6 +1090,8 @@ void checkCampCliNativeStaticProviderConsumer(const char[] root, const char[] ta
 		writeCampCliVerbatimFixture(refusalLog, refusalText);
 		IoError ioError = default;
 		assert(writeCampCliBinaryFileReason((string)library.elements, expected.files[0].bytes, out ioError) == OK);
+		assert(writeCampCliBinaryFileReason(refusal.companionPath, expected.companion, out ioError) == OK);
+		writeCampCliVerbatimFixture(refusal.manifestPath, expected.manifest);
 		assert(refused.status == CampNativeStatus.LIBRARY_REFUSED && refusal.calls == 1 && refusal.changedFile
 			&& refusal.refusedMismatch && !FileSystem.exists(refusedOutput));
 		string compiledLog = new $"{refusalWork}/obj/log-0.txt" finally delete;
