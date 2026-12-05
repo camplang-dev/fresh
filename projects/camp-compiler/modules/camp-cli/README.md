@@ -150,6 +150,9 @@ the original path and module name, with all 256 bits encoded in case-insensitive
 Base32 to keep path overhead down. Each cache root contains the usual native
 target/profile folders and `c99[_flags]/<module-name>/` tree with its canonical
 header. Package sources, payloads and locks are not build outputs.
+An unchanged damaged cache refuses reuse. Rebuild a source producer explicitly;
+for a fixed portable image, remove its derived cache directory and rebuild the
+consumer. The original image and package payload stay intact.
 
 `run` sends the same in-memory project result to the compiler service, selects
 the host target, creates one persistent in-memory Waystone
