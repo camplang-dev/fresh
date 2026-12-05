@@ -135,6 +135,15 @@ publications are refused with an explicit producer-build recovery instruction.
 The selected closure is checked again immediately before linker and archiver
 children. Shared runtime files are copied beside the executable.
 
+Two scoped producers can select the same public native folder and filename
+while retaining different original inputs. The outermost scope owns that public
+path, with stable graph order breaking ties. Other colliding copies use
+`<consumer output root>/cache/n/<input identity>/`, with all 256 input-identity
+bits encoded in Base32. The key includes target, profile, flags and toolchain,
+so native files live directly below it. Their original WIR, C tree, header and
+native publication stay together there. Only collisions use this placement;
+original source and publication hashes remain distinct and are checked on every reuse.
+
 For a native build, static portable WIR references also build or reuse checked
 native libraries. Each image keeps its producer's recorded flag formulas;
 consumer definitions do not configure it again. Selected code imports determine

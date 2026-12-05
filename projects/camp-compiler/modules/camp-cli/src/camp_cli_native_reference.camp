@@ -15,12 +15,14 @@ internal escaped class CampCliNativeReference
 	escaped string buildPath;
 	escaped string consumer;
 	CampNativeArtifact artifact;
+	uint scopeDepth;
 	bool ready;
 	fixed CampNativeImage[CAMP_NATIVE_IMAGE_LIMIT] imageViews;
 	uint imageCount;
 	escaped string name;
 	escaped string target;
 	escaped string directory;
+	escaped string publicDirectory;
 	escaped string file;
 	escaped string header;
 	escaped string link;
@@ -31,7 +33,7 @@ internal escaped class CampCliNativeReference
 	escaped CampNativeLibraryProvider* provider;
 
 	internal CampCliNativeReference(const char[] key, const char[] buildPath, CampNativeArtifact artifact,
-		const char[] consumer,
+		const char[] consumer, uint scopeDepth,
 		within this.allocator)
 	{
 		this.ownerAllocator = this.allocator;
@@ -39,6 +41,7 @@ internal escaped class CampCliNativeReference
 		this.buildPath = copyCampCliText(buildPath);
 		this.consumer = copyCampCliText(consumer);
 		this.artifact = artifact;
+		this.scopeDepth = scopeDepth;
 	}
 
 	internal ~CampCliNativeReference()
@@ -51,6 +54,7 @@ internal escaped class CampCliNativeReference
 			delete this.name;
 			delete this.target;
 			delete this.directory;
+			delete this.publicDirectory;
 			delete this.file;
 			delete this.header;
 			delete this.link;
@@ -66,7 +70,27 @@ internal escaped class CampCliNativeReference
 	internal const char[] getName() => this.name;
 	internal const char[] getLink() => this.link;
 	internal const char[] getRuntime() => this.runtime;
+	internal const char[] getDirectory()
+	{
+		if (this.directory == null)
+			return default;
+		return this.directory;
+	}
 	internal CampNativeArtifact getArtifact() => this.artifact;
+	internal uint getScopeDepth() => this.scopeDepth;
+	internal const char[] getPublicDirectory()
+	{
+		if (this.publicDirectory == null)
+			return default;
+		return this.publicDirectory;
+	}
+	internal const char[] getFile()
+	{
+		if (this.file == null)
+			return default;
+		return this.file;
+	}
+	internal const char[] getInputKey() => this.publicDirectory == null ? default : this.inputKey[..];
 	internal bool isReady() => this.ready;
 	internal CampNativeLibraryProvider* getProvider() => this.provider;
 	internal const byte[] getSource() => this.imageCount == 0 ? default : this.imageViews[0].bytes;
@@ -144,6 +168,48 @@ internal escaped class CampCliNativeReference
 			if (!campCliNativeLibraryInputKey(this.imageViews[..this.imageCount], this.artifact,
 				buildFingerprint, target, this.environment, this.inputKey[..]))
 				return { CampNativeStatus.RESOURCE_LIMIT };
+			fixed char[CAMP_CLI_SOURCEFILE_PATH_CAPACITY] current = default;
+			nuint length = Env.getCurrentDirectory(buffer: current[..]);
+			this.publicDirectory = length == 0 || length > current.length ? null
+				: campCliLexicalPath(current[..length], this.directory);
+			if (this.publicDirectory == null)
+				return { CampNativeStatus.RESOURCE_LIMIT };
+		}
+		return { CampNativeStatus.OK };
+	}
+
+	internal CampNativeResult redirect(const char[] outputRoot, const char[] tree, bool release,
+		ResolvedConfiguration* configuration, const char[] buildFingerprint)
+	{
+		if (this.ready || this.publicDirectory == null)
+			return { CampNativeStatus.INVALID_REQUEST };
+		within (this.ownerAllocator)
+		{
+			delete this.directory;
+			delete this.runtime;
+			delete this.header;
+			delete this.environment;
+			this.environment = null;
+			// A collision key already includes target, profile, flags and toolchain; no second variant folder is needed.
+			this.directory = copyCampCliText(outputRoot);
+			this.runtime = this.directory == null ? null : this.artifact == CampNativeArtifact.SHARED_LIBRARY
+				? campCliJoinPath(this.directory, this.file) : copyCampCliText("");
+			string publicHeader = new $"{tree}/{this.name}.h" finally delete;
+			this.header = this.directory == null || publicHeader == null ? null
+				: campCliNativeHeaderReference(outputRoot, this.directory, publicHeader);
+			if (this.directory == null || this.runtime == null || this.header == null)
+				return { CampNativeStatus.RESOURCE_LIMIT };
+			string work = new $"{this.directory}/build" finally delete;
+			if (work == null)
+				return { CampNativeStatus.RESOURCE_LIMIT };
+			CampNativeResult selected = campNativeSelectLibraryEnvironment(this.target, configuration, release, work,
+				out this.environment);
+			if (!selected.succeeded())
+				return selected;
+			fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] key = default;
+			if (!campCliNativeLibraryInputKey(this.imageViews[..this.imageCount], this.artifact, buildFingerprint,
+				this.target, this.environment, key[..]) || !campCliTextEquals(key[..], this.inputKey[..]))
+				return { CampNativeStatus.LIBRARY_REFUSED, "the selected native toolchain changed during the consumer build" };
 		}
 		return { CampNativeStatus.OK };
 	}
@@ -231,63 +297,31 @@ internal CampCliResult campCliBuildNativeReferences(CompilerService* service, Wo
 	CampCliBuildSession* session, CampCliReferences* references, CancellationToken* cancellation,
 	CampCliSelection* selection, within Allocator* allocator)
 {
-	for (uint module = 0; module < graph.getModuleCount(); module++)
+	string outputRoot = campCliOutputRoot(graph, universe.getRootBuildPath(), campCliOutputAnchor(options)) finally delete;
+	if (outputRoot == null || !session.keepNativeCacheRoot(outputRoot))
+		return { 1, RESOURCE_LIMIT };
+	CampCliResult root = reserveCampCliNativeRoot(options, graph, universe, selection, session);
+	if (root.exitCode != 0)
+		return root;
+	for (uint phase = 0; phase < 2; phase++)
 	{
-		BuildModuleDescriptor descriptor = graph.getModule(module);
-		if (campCliTextEquals(descriptor.buildPath, universe.getRootBuildPath()))
-			continue;
-		string physical = universe.findPhysicalPath(descriptor.buildPath);
-		if (physical == null)
-			return { 1, FAILED };
-		CampCliResult built = campCliSelectNativeProject(service, workspace, options, writers, graph, universe,
-			session, references, selection, module, physical, descriptor.buildPath,
-			CampNativeArtifact.STATIC_LIBRARY, cancellation);
-		if (built.exitCode != 0)
-			return built;
+		CampCliResult visited = visitCampCliNativeSourceScope(service, workspace, options, writers, graph, universe,
+			session, references, selection, cancellation, phase == 0);
+		if (visited.exitCode != 0)
+			return visited;
 	}
-	// Shared producers are deliberately absent from this scope's input universe.
-	for (uint module = 0; module < graph.getModuleCount(); module++)
-		for (uint index = 0; index < graph.getReferenceCount(module); index++)
-		{
-			if (graph.getReferenceMode(module, index) != DependencyLinkMode.SHARED)
-				continue;
-			string condition = graph.getReferenceCondition(module, index);
-			if (condition != null)
-			{
-				bool selected = false;
-				if (selection == null || !selection.configuration.evaluateExpression(condition,
-					selection.values[..selection.factCount], out selected))
-					return { 1, FAILED };
-				if (!selected)
-					continue;
-			}
-			const char[] path = graph.getReference(module, index);
-			string logicalDirectory = campCliParentPath(graph.getModule(module).buildPath) finally delete;
-			string physicalDirectory = campCliParentPath(universe.findPhysicalPath(graph.getModule(module).buildPath)) finally delete;
-			string relative = logicalDirectory == null ? null : campCliRelativePathBetween(logicalDirectory, path) finally delete;
-			string physical = physicalDirectory == null || relative == null ? null
-				: campCliLexicalPath(physicalDirectory, relative) finally delete;
-			if (physical == null)
-				return { 1, RESOURCE_LIMIT };
-			CampCliResult built = campCliSelectNativeProject(service, workspace, options, writers, graph, universe,
-				session, references, selection, module, physical, path, CampNativeArtifact.SHARED_LIBRARY, cancellation);
-			if (built.exitCode != 0)
-				return built;
-		}
 	CampCliNativeWirClosure* closure = new CampCliNativeWirClosure() finally delete;
 	const char[] target = options.target.length == 0 ? campNativeHostTargetName() : options.target;
 	if (closure == null || !closure.read(service, writers, references, target))
 		return { 1, FAILED };
-	string outputRoot = campCliOutputRoot(graph, universe.getRootBuildPath(), campCliOutputAnchor(options)) finally delete;
-	if (outputRoot == null)
-		return { 1, RESOURCE_LIMIT };
 	return campCliBuildNativeWirReferences(options, writers, references, closure, outputRoot, target);
 }
 
-CampCliResult campCliSelectNativeProject(CompilerService* service, Workspace* workspace, CampCliOptions* options,
+internal CampCliResult campCliSelectNativeProject(CompilerService* service, Workspace* workspace, CampCliOptions* options,
 	CampCliWriters writers, BuildGraph* graph, CampCliBuildUniverse* universe, CampCliBuildSession* session,
 	CampCliReferences* references, CampCliSelection* selection, uint module, const char[] physical,
-	const char[] logical, CampNativeArtifact artifact, CancellationToken* cancellation, within Allocator* allocator)
+	const char[] logical, CampNativeArtifact artifact, CancellationToken* cancellation, bool reserveOnly = false,
+	within Allocator* allocator)
 {
 	fixed char[CAMP_CLI_SOURCEFILE_PATH_CAPACITY] currentDirectory = default;
 	nuint directoryLength = Env.getCurrentDirectory(buffer: currentDirectory[..]);
@@ -317,10 +351,15 @@ CampCliResult campCliSelectNativeProject(CompilerService* service, Workspace* wo
 		project.wirReferenceCount = 0;
 		project.nativeImportCount = 0;
 		project.configurationScope = path;
+		if (project.nativeScopeDepth == CAMP_CLI_MAX_COMPILED_REFERENCES)
+			return { 1, RESOURCE_LIMIT };
+		project.nativeScopeDepth++;
 	}
 	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] key = default;
 	if (!campCliNativeReferenceKey(path, project.configurationScope, &project, artifact, key[..]))
 		return { 1, RESOURCE_LIMIT };
+	if (reserveOnly)
+		return reserveCampCliNativeProject(service, workspace, &project, writers, session, key[..], artifact);
 	CampCliNativeReference* node = session.findNative(key[..]);
 	if (session.nativeActive(path))
 	{
@@ -331,7 +370,7 @@ CampCliResult campCliSelectNativeProject(CompilerService* service, Workspace* wo
 	}
 	if (node == null)
 	{
-		node = session.addNative(key[..], path, artifact, options.input);
+		node = session.addNative(key[..], path, artifact, options.input, project.nativeScopeDepth);
 		if (node == null)
 			return { 1, RESOURCE_LIMIT };
 		project.nativeReference = node;
