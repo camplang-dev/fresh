@@ -842,6 +842,8 @@ export escaped class Compilation
 	escaped byte[] programImages;
 	escaped uint[] programImageStarts;
 	escaped CompilationReferenceRole[] programImageRoles;
+	// Each retained image keeps its original compiled-reference index, including gaps.
+	escaped uint[] programImageReferenceIndices;
 	escaped char[] programNames;
 	escaped uint[] programNameStarts;
 	/// The name each image's metadata declares and its interface fingerprint, as `2 * i` and `2 * i + 1` of the
@@ -1092,6 +1094,8 @@ export escaped class Compilation
 				delete this.programImageStarts;
 			if (this.programImageRoles.elements != null)
 				delete this.programImageRoles;
+			if (this.programImageReferenceIndices.elements != null)
+				delete this.programImageReferenceIndices;
 			if (this.referenceNames.elements != null)
 				delete this.referenceNames;
 			if (this.referenceNameStarts.elements != null)
@@ -1373,6 +1377,17 @@ export escaped class Compilation
 		return this.referenceNames[this.referenceNameStarts[position]..this.referenceNameStarts[position + 1]];
 	}
 
+	/// Returns the exact image that supplied a declaration-only document, including when names repeat.
+	internal const byte[] getReferenceImageOf(DocumentId document)
+	{
+		int reference = this.diagnostics == null ? -1 : this.diagnostics.getDocumentInterface(document);
+		if (reference < 0) return default;
+		for (uint index = 0; index < this.programImageCount; index++)
+			if (this.programImageReferenceIndices[index] == (uint)reference)
+				return this.getProgramImage(index);
+		return default;
+	}
+
 	/// Returns how many reference images this compilation retains, including declaration-only APIs.
 	/// @remarks [getProgramImageRole] distinguishes implementation inputs from APIs that a session must not load.
 	export uint getProgramImageCount() => this.programImageCount;
@@ -1420,11 +1435,13 @@ export escaped class Compilation
 		this.programImages = within (this.ownerAllocator) new byte[imageTotal];
 		this.programImageStarts = within (this.ownerAllocator) new uint[count + 1];
 		this.programImageRoles = within (this.ownerAllocator) new CompilationReferenceRole[count];
+		this.programImageReferenceIndices = within (this.ownerAllocator) new uint[count];
 		this.programNames = within (this.ownerAllocator) new char[nameTotal];
 		this.programNameStarts = within (this.ownerAllocator) new uint[count + 1];
 		this.programChecks = within (this.ownerAllocator) new char[checkTotal];
 		this.programCheckStarts = within (this.ownerAllocator) new uint[2 * count + 1];
-		if (this.programImages.elements == null || this.programImageStarts.elements == null || this.programImageRoles.elements == null
+		if (this.programImages.elements == null || this.programImageStarts.elements == null
+			|| this.programImageRoles.elements == null || this.programImageReferenceIndices.elements == null
 			|| this.programNames.elements == null || this.programNameStarts.elements == null
 			|| (checkTotal != 0 && this.programChecks.elements == null) || this.programCheckStarts.elements == null)
 			return false;
@@ -1438,6 +1455,7 @@ export escaped class Compilation
 				continue;
 			this.programImageStarts[kept] = imageCursor;
 			this.programImageRoles[kept] = modules[index].referenceRole;
+			this.programImageReferenceIndices[kept] = (uint)index;
 			this.programNameStarts[kept] = nameCursor;
 			if (kept < this.programInGraph.length)
 				for (uint moduleIndex = 0; moduleIndex < graph.getModuleCount(); moduleIndex++)
@@ -2589,6 +2607,9 @@ CompilationResult compileProjectOnce(
 	}
 	if (phase != CompilationPhaseOutcome.CONTINUE)
 		return compilationAbandon(compilation, symbols, phase);
+	phase = compilationValidateProjectionIdentities(compilation, symbols, options.graph);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationAbandon(compilation, symbols, phase);
 	// An analysis goes on past a declaration that failed to bind: the errors are what it is for, and the bodies
 	// that do not touch the failed declaration still answer queries.
 	if ((declarationsFailed || availabilityFailed) && !options.analysisOnly)
@@ -2674,6 +2695,57 @@ CompilationResult compileProjectOnce(
 		return compilationAbandon(compilation, null, CompilationPhaseOutcome.RESOURCE_FAILED);
 	compilation.initialized = true;
 	return { OK, compilation, null };
+}
+
+// A compiled projection is trusted only when its resolved target has the producer key recorded in its image.
+// Looking up the spelling locates a candidate; the two-part key decides its identity.
+CompilationPhaseOutcome compilationValidateProjectionIdentities(Compilation* compilation, SymbolIndex* symbols, BuildGraph* graph)
+{
+	for (uint index = 0; index < symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor projection = symbols.getSymbol(index);
+		if (projection.kind != SymbolKind.EXPORT_PROJECTION) continue;
+		const char[] ownerName = compilation.getReferenceNameOf(projection.document);
+		if (ownerName.length == 0) continue;
+		const byte[] ownerImage = compilation.getReferenceImageOf(projection.document);
+		CampDeclarationKey expected = ownerImage.length == 0 ? default
+			: findCampMetadataProjectionTargetKey(ownerImage, symbols, projection);
+		SymbolLookupResult target = symbols.resolveProjectionTarget(projection.id);
+		CampDeclarationKey actual = default;
+		if (target.succeeded())
+		{
+			const byte[] targetImage = compilation.getReferenceImageOf(target.symbol.document);
+			if (targetImage.length != 0)
+				actual = findCampMetadataSymbolKey(targetImage, symbols, target.symbol);
+			// A referenced projection may bind a source declaration in the current graph. Compute that
+			// source declaration's key using its module identity and original logical path.
+			if (!actual.isValid() && targetImage.length == 0 && graph != null)
+			{
+				ModuleId module = symbols.getDocumentModule(target.symbol.document);
+				for (uint graphIndex = 0; graphIndex < graph.getModuleCount(); graphIndex++)
+				{
+					BuildModuleDescriptor owner = graph.getModule(graphIndex);
+					if (owner.id != module) continue;
+					for (uint file = 0; file < symbols.getFileCount(); file++)
+					{
+						SymbolFileShard shard = symbols.getFile(file);
+						if (shard.document != target.symbol.document) continue;
+						actual = makeCampSymbolDeclarationKey(owner.name, symbols, compilation.signatures,
+							target.symbol, shard.logicalPath);
+						break;
+					}
+					break;
+				}
+			}
+		}
+		if (expected.isValid() && actual.isValid() && expected.module == actual.module
+			&& expected.declaration == actual.declaration) continue;
+		if (!appendCatalogDiagnostic(compilation.diagnostics, SERVICE_PROJECTION_IDENTITY_MISMATCH,
+			{ projection.document, projection.span }))
+			return CompilationPhaseOutcome.RESOURCE_FAILED;
+		return CompilationPhaseOutcome.FAILED;
+	}
+	return CompilationPhaseOutcome.CONTINUE;
 }
 
 // Appends [text] to [storage] at [cursor]; false when there is no room.

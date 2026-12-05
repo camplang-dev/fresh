@@ -245,7 +245,7 @@ Stable bit sets are: type qualifiers `CONST=1`, `VOLATILE=2`; declaration flags
 | `0x1009` | `callable` | `declaration REF32 -> declaration`, `owner REF32? -> declaration`, `kind U32`, `flags U32`, `result_type REF32 -> type`, `parameter_count U32`, `generic_count U32`, `property_kind U32`, `overload_ordinal I32`, `source_name STRING32`, `invoker_name STRING32`, `callable_name STRING32`, `property_name STRING32`, `call_spec STRING32` |
 | `0x100A` | `parameter` | `callable REF32 -> callable`, `ordinal U32`, `kind U32`, `flags U32`, `type REF32? -> type`, `capability_type REF32? -> type`, `name STRING32`, `default_value STRING32`, `source_capture U32`, `source_capture_argument STRING32`, `source_start U32`, `source_length U32` |
 | `0x100B` | `generic` | `owner_kind U32`, `owner_declaration REF32? -> declaration`, `owner_callable REF32? -> callable`, `ordinal U32`, `type REF32 -> type`, `constraint U32`, `interface_type REF32? -> type`, `representation U32`, `name STRING32`, `flags U32` |
-| `0x100C` | `projection` | `source REF32 -> declaration`, `projected_owner REF32? -> declaration`, `kind U32`, `flags U32`, `name STRING32`, `availability REF32? -> condition`, `ordinal U32` |
+| `0x100C` | `projection` | `source REF32 -> declaration`, `projected_owner REF32? -> declaration`, `kind U32`, `flags U32`, `name STRING32`, `availability REF32? -> condition`, `ordinal U32`, `target_external_reference REF32? -> external_reference` |
 | `0x100D` | `condition` | `kind U32`, `left REF32? -> condition`, `right REF32? -> condition`, `atom STRING32`, `role U32`, `scope U32`, `provenance STRING32`, `documentation STRING32`, `flags U32` |
 | `0x100E` | `attribute` | `owner_kind U32`, `owner_declaration REF32? -> declaration`, `owner_callable REF32? -> callable`, `owner_parameter REF32? -> parameter`, `ordinal U32`, `name STRING32`, `argument_kind U32`, `argument_name STRING32`, `argument_type REF32? -> type`, `value STRING32`, `symbol REF32? -> declaration`, `flags U32` |
 | `0x100F` | `documentation` | `owner_kind U32`, `owner_declaration REF32? -> declaration`, `owner_callable REF32? -> callable`, `owner_parameter REF32? -> parameter`, `owner_generic REF32? -> generic`, `kind U32`, `ordinal U32`, `name STRING32`, `text STRING32`, `target REF32? -> declaration`, `flags U32` |
@@ -442,6 +442,11 @@ Relationship rows record these facts of a written declaration, all of them withi
 - `IMPLEMENTED_SLOT`: `source_declaration` is a method written with an `: Interface` marker,
   `target_declaration` the interface member the marker selects and `target_type` the interface type the
   marker names.
+An export projection's `target_external_reference` (version 1.9) names the resolved producer declaration. The
+external-reference row carries the producer module and declaration keys, its kind, and its qualified spelling.
+A consumer checks those keys when it binds the projected declaration; a selected native companion retains the
+referenced row. A spelling alone is not the declaration's identity.
+
 - `SOURCE_REFERENCE`: a declaration whose written form names something else. With `target_declaration`, it is
   the function an interface method runs when an implementer omits it. With only `target_type`, it is the
   type E of a generator written `iter(T, thrown E)`.

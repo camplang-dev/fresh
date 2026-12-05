@@ -49,6 +49,8 @@ API schema 1.2 preserves callable `in`/`out` component modes, and rejects those
 roles if an image claims an older schema.
 API schema 1.8 adds the module's requirement (a `module` row column): the Camp source projection prints it as a file-level
 `requires (...);`, the JSON view as `require`, and a declaration prints only the requirement its owner does not already hold.
+API schema 1.9 records each re-export target through a keyed external-reference row, for both types and callables.
+The reader requires 1.9 or newer.
 Normalized availability predicate rows are preserved by the standalone
 dependency-interface emitter as well as source projection, so compiled
 consumers evaluate the same configuration surface as source consumers.
