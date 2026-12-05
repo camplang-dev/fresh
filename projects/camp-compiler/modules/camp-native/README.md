@@ -25,6 +25,9 @@ boundary.
   declaring/configuring provenance used for artifact names, accepts target atom
   names without settling their values, and takes no consumer overrides. Formula
   storage is measured from the metadata and uses the existing configuration limits.
+- `campNativeSelectConfigurationValues` fills imported atom values from a named
+  target for native artifact placement, without running a toolchain or changing
+  the recorded symbolic configuration.
 - `campNativeCheckLibrary` checks publication bytes against the current source closure and exact target,
   project flags, artifact kind and toolchain identity before linking. It independently selects the complete Camp
   interface, checks each export's stable producer declaration and canonical signature, and compares the actual

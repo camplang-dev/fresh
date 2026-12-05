@@ -174,6 +174,7 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   `lib` or `obj`; one named `build` is refused, because its file would be that folder. A program is `<name>` (`<name>.exe` for
   Windows). A library (`--artifact static` or `shared`) uses a separate
   `bin/<target>[_<flags>]_static_<PROFILE>/` or `bin/<target>[_<flags>]_shared_<PROFILE>/` folder.
+  Native flag suffixes use the selected target's facts when comparing final values with their defaults.
   It is `lib<name>.a` (`<name>.lib` for Windows), `lib<name>.dylib` or
   `lib<name>.so` (`<name>.dll`, with its import library `<name>.lib`). Its one public header is
   `bin/c99[_<flags>]/<name>/<name>.h`, with no copy in either binary folder. Package the desired binary with that header.
