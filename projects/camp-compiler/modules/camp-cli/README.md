@@ -105,7 +105,7 @@ fixed). Paths that leave the
 current directory with `..` in a source pattern are refused by the build model, in a build file as well.
 
 Beta keeps its own design where it differs from the bootstrap: a build with no `--target` writes a portable `.wir`, to
-`bin/wir/NAME.wir` unless `-o OUTPUT.wir` names the file (source files as for a build file), so `campc build hello.camp` does not write
+`bin/NAME.wir` unless `-o OUTPUT.wir` names the file (source files as for a build file), so `campc build hello.camp` does not write
 `bin/<target>/hello`; `run` interprets the program, so it writes nothing under `bin/`; and the bootstrap's `dump`, `restore` and
 `package` commands have no beta twin.
 
@@ -134,6 +134,22 @@ regeneration. Changed tracked inputs rebuild, while unchanged damaged
 publications are refused with an explicit producer-build recovery instruction.
 The selected closure is checked again immediately before linker and archiver
 children. Shared runtime files are copied beside the executable.
+
+For a native build, static portable WIR references also build or reuse checked
+native libraries. Each image keeps its producer's recorded flag formulas;
+consumer definitions do not configure it again. Selected code imports determine
+the provider order and check recorded interface identities before generation.
+Missing providers and cycles name the consumer and required inputs.
+
+Installed packages keep derived artifacts in `cache/pkg/NAME/VERSION/bin/` at
+their installation root. Bundled Std uses the compiler installation's
+`cache/lib/std/bin/`. If either installation is read-only, the same relative
+cache path below the working directory is used. Path-based WIR references use
+`<consumer output root>/cache/w/<provider identity>/`; the identity hashes
+the original path and module name, with all 256 bits encoded in case-insensitive
+Base32 to keep path overhead down. Each cache root contains the usual native
+target/profile folders and `c99[_flags]/<module-name>/` tree with its canonical
+header. Package sources, payloads and locks are not build outputs.
 
 `run` sends the same in-memory project result to the compiler service, selects
 the host target, creates one persistent in-memory Waystone
