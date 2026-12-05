@@ -68,9 +68,11 @@ Computed Camp publications include the header row, and graph consumers require i
 Their static and shared binaries live in separate
 `bin/<target>[_flags]_static_<PROFILE>/` and
 `bin/<target>[_flags]_shared_<PROFILE>/` folders. Both refer to the same
-`../c99[_flags]/NAME.h`, whose bytes depend only on the source and configured
+`../c99[_flags]/NAME/NAME.h`, whose bytes depend only on the source and configured
 flags. The header is generated from the portable closure and every eligible
-target; it is not copied into binary folders. Explicit `-o` and direct `--out-dir path/.`
+target; each module owns its whole C tree under its generated file-stem spelling,
+so rebuilding another module under the same output root cannot remove the header.
+It is not copied into binary folders. Explicit `-o` and direct `--out-dir path/.`
 destinations are honored. A binary folder outside that C-tree output root omits the
 header row and the private graph-cache input record; it is not reused automatically.
 Other producers may omit the row.

@@ -158,13 +158,15 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
 
 - No `--target`, or `--target wir`: portable WIR. `build` writes the `.wir`, `run` and `test` interpret it.
 - `--target c99`: `build` generates the portable C tree of the program and prints the path; no toolchain runs. The tree is
-  `bin/c99[_<flags>]/` in the output root (below). `<flags>` are the program's configured flags joined by `_`; Camp has no
+  `bin/c99[_<flags>]/<name>/` in the output root (below). Each module owns its complete tree, so modules can share an
+  output root. `<flags>` are the program's configured flags joined by `_`; Camp has no
   profile yet, so there is no profile part. Beside the files of the tree it keeps a `stamp` (the SHA-256 of the images, the
   commit of the compiler and the digest of the tree's manifest). A later build reuses the tree when the stamp still names the
   same images and compiler and the manifest still matches every file; a compiler of unknown identity always writes the tree
   again. The tree is complete when its stamp exists: it is written beside the final directory and moved into place, and the
   stamp comes last. A build never writes an object or a log into it. `-o` does not apply and `run --target c99` has nothing to
-  run.
+  run. Source delivery supports static references. A shared reference is refused with a diagnostic naming hq#801,
+  which tracks portable delivery of separate shared scopes.
 - `--target host` or a target of the catalog: a native program or library. `build` makes the tree as above, compiles and links
   it with the target's C toolchain and puts a program at the top of `bin/<target>[_<flags>]_<PROFILE>/` (`-o` names the
   file instead). The objects, the libraries of referenced modules and the tool logs are in that folder's `build/`, and the
@@ -174,7 +176,7 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   `bin/<target>[_<flags>]_static_<PROFILE>/` or `bin/<target>[_<flags>]_shared_<PROFILE>/` folder.
   It is `lib<name>.a` (`<name>.lib` for Windows), `lib<name>.dylib` or
   `lib<name>.so` (`<name>.dll`, with its import library `<name>.lib`). Its one public header is
-  `bin/c99[_<flags>]/<name>.h`, with no copy in either binary folder. Package the desired binary with that header.
+  `bin/c99[_<flags>]/<name>/<name>.h`, with no copy in either binary folder. Package the desired binary with that header.
   For a static C consumer, uppercase the module name, replace non-ASCII letters/digits with `_`, prefix `_` for a
   leading digit and append `_STATIC`; define that macro before including the header.
   Windows shared imports are the default. The generated build instructions name the exact flag.
@@ -191,8 +193,7 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   separately. `run` builds a program and runs it with this process's streams;
   its exit status is the command's. A failed or cancelled build leaves no artifact there, and a missing toolchain is an error
   that names `campc run`, which runs the program without one. Not available yet (B10N.8): a target other than the host's,
-  `--arg`, `-l`/`-f`, and `test` and `cover` for any native target. Source-only C delivery for graphs with selected native
-  project dependencies is still under construction.
+  `--arg`, `-l`/`-f`, and `test` and `cover` for any native target.
 
 The output root is `bin` beside the build file, or the build file's `--out-dir`; it holds only generated files and is safe to
 delete. Every target has a folder in it, named as the bootstrap names artifact folders:
@@ -201,7 +202,7 @@ delete. Every target has a folder in it, named as the bootstrap names artifact f
   (`build` with no `-o`). The `<flags>` part is the one of the C tree's folder, read from the final configuration of the whole
   build before anything is compiled, because the referenced projects' up-to-date check reads their previous `.wir` there. Camp
   has no profile yet, so there is no profile part. `-o` still names one file, and the referenced projects' images then go beside it.
-- `bin/c99[_<flags>]/` holds the C tree and `bin/<target>[_<flags>]_<PROFILE>/` the native program, as above.
+- `bin/c99[_<flags>]/<name>/` holds each module's C tree and `bin/<target>[_<flags>]_<PROFILE>/` the native program, as above.
 - `campc run` and `campc test` keep the `.wir` of the projects they build in `bin/references/`, and write test files to
   `bin/wir[_<flags>][_static|_shared]_DEBUG_TEST/` (`campc cover`: `..._DEBUG_COVER/`; see "Artifact directory").
 
