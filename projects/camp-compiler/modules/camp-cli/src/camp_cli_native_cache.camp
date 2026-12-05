@@ -118,6 +118,13 @@ internal CampCliResult campCliBuildNativeWirReferences(CampCliOptions* options, 
 	for (uint ordinal = 0; ordinal < closure.getCount(); ordinal++)
 	{
 		uint module = closure.getModule(ordinal);
+		if (modules[module].referenceRole == CompilationReferenceRole.API_ONLY)
+		{
+			CampCliResult prepared = campCliPrepareApiReference(options, writers, references, closure, module, target);
+			if (prepared.exitCode != 0)
+				return prepared;
+			continue;
+		}
 		if (references.nativeFor(modules[module].name) != null)
 			continue;
 		fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] provider = default;
@@ -148,6 +155,14 @@ internal CampCliResult campCliBuildNativeWirReferences(CampCliOptions* options, 
 				if (!closure.dependsOn(module, dependency))
 					continue;
 				CampCliNativeReference* selected = references.nativeFor(modules[dependency].name);
+				CampNativeApi* api = references.apiFor(modules[dependency].name);
+				if (api != null)
+				{
+					if (count == images.length)
+						return { 1, RESOURCE_LIMIT };
+					images[count++] = { modules[dependency].name, modules[dependency].image, null, api };
+					continue;
+				}
 				if (selected == null || !selected.isReady() || count == images.length)
 					return { 1, INCOMPATIBLE };
 				images[count++] = { selected.getName(), selected.getSource(), selected.getProvider() };
@@ -189,6 +204,178 @@ internal CampCliResult campCliBuildNativeWirReferences(CampCliOptions* options, 
 			}
 		}
 		references.keepNativeAt(module, node);
+	}
+	return { 0, OK };
+}
+
+// API preparation has a separate compiler/content/configuration key and never asks for a native environment.
+internal CampCliResult campCliPrepareApiReference(CampCliOptions* options, CampCliWriters writers,
+	CampCliReferences* references, CampCliNativeWirClosure* closure, uint module, const char[] target,
+	within Allocator* allocator)
+{
+	CompilationCompiledModule[] modules = references.list();
+	if (options.session == null || module >= modules.length)
+		return { 1, INCOMPATIBLE };
+	fixed CampNativeImage[CAMP_NATIVE_IMAGE_LIMIT] images = default;
+	uint count = 1;
+	images[0] = { modules[module].name, modules[module].image };
+	bool portable = options.outputTarget == CampCliOutputTarget.C99;
+	for (uint dependency = 0; dependency < modules.length; dependency++)
+	{
+		if (dependency == module || (!portable && !closure.dependsOn(module, dependency)))
+			continue;
+		if (count == images.length)
+			return { 1, RESOURCE_LIMIT };
+		CampCliNativeReference* native = references.nativeFor(modules[dependency].name);
+		images[count++] = native != null
+			? (CampNativeImage){ native.getName(), native.getSource(), native.getProvider() }
+			: (CampNativeImage){ modules[dependency].name, modules[dependency].image, null,
+				references.apiFor(modules[dependency].name) };
+	}
+	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] sourceKey = default;
+	if (!campCliFingerprintImages(images[..count], CampNativeArtifact.STATIC_LIBRARY, sourceKey[..]))
+		return { 1, FAILED };
+	fixed char[CAMP_CLI_COMPILER_COMMIT_CAPACITY] compiler = default;
+	nuint compilerLength = 0;
+	const char[] unknown = campCliCompilerIdentity(compiler[..], out compilerLength);
+	CampFingerprintHasher hasher = default;
+	hasher.begin();
+	hasher.appendField("camp-api-preparation 1");
+	hasher.appendField(unknown.length == 0 ? compiler[..compilerLength] : "unknown");
+	hasher.appendField(sourceKey[..]);
+	hasher.appendField(portable ? "portable" : target);
+	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] key = default;
+	hasher.finish(key[..]);
+	CampNativeApi* api = options.session.findApi(key[..]);
+	if (api == null)
+	{
+		ResolvedConfiguration* configuration = closure.getConfiguration(module);
+		if (configuration == null)
+			return { 1, INCOMPATIBLE };
+		ConfigurationAtomValueInput[] values = stackalloc ConfigurationAtomValueInput[configuration.getImportedAtomCount()];
+		for (uint index = 0; index < values.length; index++)
+			values[index] = { configuration.getImportedAtomName(index), false };
+		CampNativeResult selected = campNativeSelectConfigurationValues(target, values);
+		if (!selected.succeeded())
+		{
+			writeCampCliNativeWirFailure(writers, modules[module].buildPath, selected);
+			return { 1, FAILED };
+		}
+		string[] enabled = new string[configuration.getFlagCount()] {} finally delete;
+		if (enabled.length != 0 && enabled.elements == null)
+			return { 1, RESOURCE_LIMIT };
+		finally
+			for (uint index = 0; index < enabled.length; index++)
+				delete enabled[index];
+		uint enabledCount = 0;
+		for (uint index = 0; index < configuration.getFlagCount(); index++)
+		{
+			bool active = false;
+			if (!configuration.evaluateFlag(index, values, out active))
+				return { 1, INCOMPATIBLE };
+			if (!active)
+				continue;
+			enabled[enabledCount] = copyCampCliText(configuration.getFlagName(index));
+			if (enabled[enabledCount++] == null)
+				return { 1, RESOURCE_LIMIT };
+		}
+		CampNativeApiRequest request = { images[..count], target, enabled[..enabledCount], key[..], portable };
+		CampNativeResult prepared = campNativePrepareApi(&request, out api);
+		if (!prepared.succeeded())
+		{
+			writeCampCliNativeWirFailure(writers, modules[module].buildPath, prepared);
+			return { 1, FAILED };
+		}
+		if (!options.session.keepApi(api))
+		{
+			delete api;
+			return { 1, RESOURCE_LIMIT };
+		}
+	}
+	if (!portable)
+	{
+		CampCliResult cached = campCliWriteApiCache(options, writers, references, module,
+			closure.getConfiguration(module), target, api);
+		if (cached.exitCode != 0)
+			return cached;
+	}
+	references.keepApiAt(module, api);
+	return { 0, OK };
+}
+
+CampCliResult campCliWriteApiCache(CampCliOptions* options, CampCliWriters writers,
+	CampCliReferences* references, uint module, ResolvedConfiguration* configuration,
+	const char[] target, CampNativeApi* api, within Allocator* allocator)
+{
+	CompilationCompiledModule[] modules = references.list();
+	const char[] primary = references.getNativeCacheRoot(module);
+	if (primary.length == 0)
+		return { 1, INCOMPATIBLE };
+	string root = campCliSelectNativeCacheRoot(primary, references.getNativeCacheFallback(module), writers) finally delete;
+	CampNativeResult placement = default;
+	string directory = root == null ? null : campCliNativeDirectory(root, configuration, target,
+		options.releaseProfile, CampNativeArtifact.EXECUTABLE, &placement, true) finally delete;
+	if (directory == null)
+		return { 1, FAILED };
+	string companionPath = new $"{directory}/{modules[module].name}.api.wir" finally delete;
+	string identityPath = new $"{directory}/{modules[module].name}.api.inputs" finally delete;
+	if (companionPath == null || identityPath == null)
+		return { 1, RESOURCE_LIMIT };
+	const char[] scope = api.getScopeIdentity();
+	if (scope.length != CAMP_FINGERPRINT_TEXT_LENGTH)
+		return { 1, INCOMPATIBLE };
+	fixed byte[CAMP_FINGERPRINT_TEXT_LENGTH + 1] identity = default;
+	for (uint index = 0; index < scope.length; index++)
+		identity[index] = (byte)scope[index];
+	identity[scope.length] = (byte)'\n';
+	CampCliBinaryReadResult kept = readCampCliBinaryFile(companionPath);
+	finally delete kept.bytes;
+	CampCliBinaryReadResult key = readCampCliBinaryFile(identityPath);
+	finally delete key.bytes;
+	// Recompute the typed descriptor from current source; a disk API never certifies a native library.
+	if (kept.status == OK && key.status == OK && campCliEqualBytes(kept.bytes, api.getCompanion())
+		&& campCliEqualBytes(key.bytes, identity[..]))
+		return { 0, OK };
+	IoError reason = default;
+	OperationStatus stored = writeCampCliBinaryFileReason(companionPath, api.getCompanion(), out reason);
+	if (stored == OK)
+		stored = writeCampCliBinaryFileReason(identityPath, identity[..], out reason);
+	if (stored != OK)
+		writeCampCliOutputFailure(writers.error, "API preparation cache", directory, reason, stored);
+	return { stored == OK ? 0 : 1, stored };
+}
+
+bool campCliEqualBytes(const byte[] left, const byte[] right)
+{
+	if (left.length != right.length)
+		return false;
+	for (nuint index = 0; index < left.length; index++)
+		if (left[index] != right[index])
+			return false;
+	return true;
+}
+
+internal CampCliResult campCliPreparePortableApis(CompilerService* service, CampCliOptions* options,
+	CampCliWriters writers, CampCliReferences* references, within Allocator* allocator)
+{
+	CompilationCompiledModule[] modules = references.list();
+	bool needed = false;
+	for (uint index = 0; index < modules.length; index++)
+		needed = needed || modules[index].referenceRole == CompilationReferenceRole.API_ONLY;
+	if (!needed)
+		return { 0, OK };
+	CampCliNativeWirClosure* closure = new CampCliNativeWirClosure() finally delete;
+	const char[] target = options.target.length == 0 ? campNativeHostTargetName() : options.target;
+	if (closure == null || !closure.read(service, writers, references, target))
+		return { 1, FAILED };
+	for (uint ordinal = 0; ordinal < closure.getCount(); ordinal++)
+	{
+		uint module = closure.getModule(ordinal);
+		if (modules[module].referenceRole != CompilationReferenceRole.API_ONLY)
+			continue;
+		CampCliResult prepared = campCliPrepareApiReference(options, writers, references, closure, module, target);
+		if (prepared.exitCode != 0)
+			return prepared;
 	}
 	return { 0, OK };
 }

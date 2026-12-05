@@ -150,6 +150,23 @@ consumer definitions do not configure it again. Selected code imports determine
 the provider order and check recorded interface identities before generation.
 Missing providers and cycles name the consumer and required inputs.
 
+Package references also accept `:api`. Their interfaces take part in ordinary
+type and import checking, with an explicit declaration-only role retained by
+the compiler service. C declarations use the canonical static dependency-header
+ABI, including function conventions and data qualifiers. No package definition,
+initializer, archive or automatic link input is generated. A native program
+that uses the API supplies its implementation explicitly with `--link PATH`;
+without it the C linker reports the missing implementation. Project references
+continue to refuse `:api`.
+
+API preparation itself invokes no C toolchain. Native-target preparation keeps
+`NAME.api.wir` and a separate compiler/content/configuration input key in
+`<target>[_flags]_api_<PROFILE>/` below the package's derived-artifact root.
+The current source recomputes its typed associations and naming plan; unchanged
+API bytes are left in place, while a changed or damaged API is regenerated.
+These files never certify or refresh a native library. Portable C preparation
+retains conditional API declarations rather than selecting the current host.
+
 Installed packages keep derived artifacts in `cache/pkg/NAME/VERSION/bin/` at
 their installation root. Bundled Std uses the compiler installation's
 `cache/lib/std/bin/`. If either installation is read-only, the same relative
@@ -222,7 +239,7 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   separately. `run` builds a program and runs it with this process's streams;
   its exit status is the command's. A failed or cancelled build leaves no artifact there, and a missing toolchain is an error
   that names `campc run`, which runs the program without one. Not available yet (B10N.8): a target other than the host's,
-  `--arg`, `-l`/`-f`, and `test` and `cover` for any native target.
+  `--arg`, `-f`, and `test` and `cover` for any native target.
 
 The output root is `bin` beside the build file, or the build file's `--out-dir`; it holds only generated files and is safe to
 delete. Every target has a folder in it, named as the bootstrap names artifact folders:
@@ -253,10 +270,16 @@ provider. Interpreted execution opens providers once per session. A foreign
 `@import("name")` selects a provider, while an unqualified foreign symbol must
 exist in exactly one active provider. Native Windows builds inspect DLL exports to generate import libraries;
 POSIX builds pass the selected libraries to the linker without loading them and report its link failures.
-Portable WIR records the logical import for selection by its consumer. The build-argument grammar
-also reserves `--link`/`-l`, `--framework`/`-f`, `--reference`/`-r`,
+Portable WIR records the logical import for selection by its consumer.
+For native builds, repeatable `--link`/`-l PATH` passes an explicit object,
+archive or import-library file to the linker without inspecting DLL exports or
+adding a language-level import. Command-line paths are relative to the working
+directory; build-file paths are relative to that build file and conditional
+directives use its final configuration. Selected raw-file contents join native
+build fingerprints. The option requires a native target.
+The build-argument grammar also reserves `--framework`/`-f`, `--reference`/`-r`,
 and `--include`; each currently gives an explicit owning-stage
-diagnostic rather than being ignored (`-l`/`-f`: B10N). `-r`/`--reference` binds a compiled `.wir` (below). In a build file the same
+diagnostic rather than being ignored (`-f`: B10N). `-r`/`--reference` binds a compiled `.wir` (below). In a build file the same
 checks are reported at the directive as `file(line,column): error: message`: `--project-reference` takes only a
 `.campbuild`, `-r` only a `.wir`, and a missing referenced build file is named. `--project-reference` takes the forms
 the bootstrap documents (dev docs 02, "Project References In Build Files"): the `.campbuild` file, the path without
@@ -350,7 +373,23 @@ source values report both locations, and repeatable options accumulate.
 ### Differences from the bootstrap `campc`
 
 - A diagnostic whose position lies in the interface of a referenced module, whether a project reference or a `-r` `.wir`, reads `<interface of NAME>(line,column): error: message [declaration 'X' of module 'NAME']`: the position is measured in the interface text that `campc metadata camp` prints for that module, not in any source file.
-- `-r`/`--reference PATH.wir` (and a `--reference` directive in the root's build file, relative to it) binds the interface a compiled `.wir` records: calls into it become imports of its module, and the file is never rebuilt. A file that is missing, unreadable, corrupt, of another format or nameless, a project given to `-r`, or a module name two references share is an error naming the file and the fix. The `.wir`'s content hash joins the build fingerprint of every project of the build. `run` and `test` load every `-r` file beside the program (B9.6). A `--use NAME[@VERSION]` directive in the root's build file binds the locked, installed package of that name: the CLI reads `packages.ini` beside the build file, verifies `cache/pkg/NAME/VERSION` against the lock, the request and this compiler's contracts (identity, version, `.wir` content hash, Camp/API-schema/WIR-format majors), and then treats its portable `.wir` like an `-r` file. It never restores, downloads or writes: a missing lock or entry, an unmet request, a corrupt image or another contract is an error that names `campc restore`. A conditional `--use{FORMULA}` is read only when the final configuration selects it. The packages a package's manifest `use=` lists are read after it from the same lock, each image once. A command-line `--use NAME[@VERSION]` (with `build`, `run` or `test` and at least one input) becomes a `--use` line of the build text the command line is, and its lock is the `packages.ini` in the current directory; `campc restore` reads build files only, so lock a command-line `--use` by naming it in a build file. `--link`/`--framework` wait for B10N.
+- `-r`/`--reference PATH.wir` (and a root build file's relative `--reference`)
+  binds the interface a compiled `.wir` records. Calls become module imports;
+  the file is never rebuilt. Missing, corrupt, incompatible or nameless images,
+  a project passed to `-r`, and duplicate module names are errors naming the
+  input and the fix. Content hashes join build fingerprints. `run` and `test`
+  load implementation references beside the program; API-only references supply
+  declarations and are excluded from executable loading.
+- `--use NAME[@VERSION][:static|:api]` binds a locked installed package. The CLI
+  reads `packages.ini` beside the build file and verifies the installed
+  `cache/pkg/NAME/VERSION` payload against its identity, version, image hash and
+  Camp/API-schema/WIR contracts. Reading never restores or downloads a package;
+  an unavailable or invalid payload names `campc restore`. A conditional
+  `--use{FORMULA}` is read only when its final configuration selects it.
+  Manifest `use=` dependencies come from the same lock, each image once.
+  A command-line `--use` becomes a directive in the command line's build text;
+  its lock is in the working directory. Restore reads build files, so record
+  that use in a build file before restoring it. `--framework` still waits for B10N.
 - There is no `check` command: use `build -o`.
 - `build` writes portable WIR to `bin/wir[_<flags>]/NAME.wir` in the output root (the project's `--out-dir`, or `bin` beside the build file); `-o FILE.wir` names the file instead.
 - `init` has no `--template` or `--list`: it writes the one starter project.

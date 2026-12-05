@@ -190,6 +190,21 @@ renaming. Type checking and calls still use the selected companion and exact
 verified C bindings. A shared library's private dependencies stay inside its
 configuration scope.
 
+`WirAotPortableInput.apiAssociation` is a separate declaration-only role,
+mutually exclusive with `nativeProvider`. Its `WirAotApiAssociation` supplies
+canonical static-ABI bindings and the same original-scope naming plan, with
+ordinary signature and import verification. It neither claims a verified native
+binary nor generates definitions, a provider archive or an automatic link input.
+The caller explicitly selects any implementation to link; a missing
+implementation is an ordinary linker error. API preparation needs no C
+toolchain and uses its own cache identity. In Camp this role belongs to package
+`:api` references; project references do not accept that mode.
+Portable API preparation uses a storage-free, unselected metadata companion
+and streams potential exports with `allConfigurations`. This preserves
+conditional declarations and checks their availability against the original
+source when emitting calls. Ordinary native publication enumeration still
+requires a complete fact assignment. No API preparation certifies a binary.
+
 The companion supplies declarations only. It has no executable `FUNCTIONS`,
 `GLOBALS`, `CODE` or `INITIALIZERS` section, creates no provider C tree or archive,
 and does not constrain the eligibility of code already compiled for the checked
