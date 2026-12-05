@@ -28,6 +28,11 @@ boundary.
 - `campNativeSelectConfigurationValues` fills imported atom values from a named
   target for native artifact placement, without running a toolchain or changing
   the recorded symbolic configuration.
+- `campNativeStreamLibraryDependencies` reads selected WIR-module imports from
+  verified code and its target/project facts. It omits native C imports and
+  retains module names, logical link names and imported interface identities,
+  including repeated imports for the caller to deduplicate. This code closure
+  comes from WIR imports rather than an optional Camp API dependency table.
 - `campNativeCheckLibrary` checks publication bytes against the current source closure and exact target,
   project flags, artifact kind and toolchain identity before linking. It independently selects the complete Camp
   interface, checks each export's stable producer declaration and canonical signature, and compares the actual
