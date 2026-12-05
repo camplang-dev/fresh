@@ -18,6 +18,7 @@ boundary.
   Define `NAME_STATIC` for a static C consumer; Windows imports are the default. Uppercase the name, replace non-ASCII
   letters/digits with `_`, prefix `_` for a leading digit, then append `_STATIC`. The header and build instructions
   name the exact flag. Verified static providers automatically define it in the implementation tree.
+  This canonical header placement and `<NAME>_STATIC` convention are temporary until after the B10N gate.
 - `campNativeVerifyTree` checks that a directory still holds the tree a digest
   names, so a tree can be reused instead of generated again.
 - `campNativeReadLibraryConfiguration` reconstructs an artifact-only image's
@@ -42,6 +43,7 @@ boundary.
   commits the manifest after its files and companion. It does not invoke the toolchain or publish files itself.
   Codeless producers keep their requested static/shared artifact and publish zero export rows. Windows requires
   an import library only when ABI exports need it; zero-export libraries retain every other identity check.
+  The current companion and manifest arrangement is temporary until after the B10N gate.
 - `campNativeOpenLibrary` performs the complete current-source check and owns the verified companion and actual
   C export associations. A `CampNativeImage` can select this descriptor instead of portable definitions during
   generation and linking. Its link input comes from the manifest's role, including no import input for an empty

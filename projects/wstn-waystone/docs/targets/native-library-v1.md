@@ -6,6 +6,8 @@ together: the native library, any files it needs beside it, a metadata-only
 against what it expects before it links anything. The module `wstn-companion`
 implements this page.
 
+This companion and manifest arrangement is temporary until after the B10N gate.
+
 ## The companion
 
 `makeNativeCompanion(sourceImage)` writes a metadata-only image (container
@@ -76,6 +78,8 @@ It is not copied into binary folders. Explicit `-o` and direct `--out-dir path/.
 destinations are honored. A binary folder outside that C-tree output root omits the
 header row and the private graph-cache input record; it is not reused automatically.
 Other producers may omit the row.
+
+Camp's per-flagset C-tree and public-header placement are temporary until after the B10N gate.
 
 A digest is 64 lower-case hexadecimal characters. N is at least one, with no
 leading zero. The reader takes exactly N bytes after the colon as the WIR name,

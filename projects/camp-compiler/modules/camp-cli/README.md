@@ -133,7 +133,8 @@ inside that scope. Unchanged valid publications are reused before C-tree
 regeneration. Changed tracked inputs rebuild, while unchanged damaged
 publications are refused with an explicit producer-build recovery instruction.
 The selected closure is checked again immediately before linker and archiver
-children. Shared runtime files are copied beside the executable.
+children. Shared runtime files are copied beside the executable. This runtime
+copying and the current runtime search-path policy are temporary until after the B10N gate.
 
 Two scoped producers can select the same public native folder and filename
 while retaining different original inputs. The outermost scope owns that public
@@ -143,6 +144,7 @@ bits encoded in Base32. The key includes target, profile, flags and toolchain,
 so native files live directly below it. Their original WIR, C tree, header and
 native publication stay together there. Only collisions use this placement;
 original source and publication hashes remain distinct and are checked on every reuse.
+These consumer-owned collision copies are temporary until after the B10N gate.
 
 For a native build, static portable WIR references also build or reuse checked
 native libraries. Each image keeps its producer's recorded flag formulas;
@@ -217,7 +219,8 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
 - `--target c99`: `build` generates the portable C tree of the program and prints the path; no toolchain runs. The tree is
   `bin/c99[_<flags>]/<name>/` in the output root (below). Each module owns its complete tree, so modules can share an
   output root. `<flags>` are the program's configured flags joined by `_`; Camp has no
-  profile yet, so there is no profile part. Beside the files of the tree it keeps a `stamp` (the SHA-256 of the images, the
+  profile yet, so there is no profile part. These per-flagset C trees, including the current naming for formula settings,
+  are temporary until after the B10N gate. Beside the files of the tree it keeps a `stamp` (the SHA-256 of the images, the
   commit of the compiler and the digest of the tree's manifest). A later build reuses the tree when the stamp still names the
   same images and compiler and the manifest still matches every file; a compiler of unknown identity always writes the tree
   again. The tree is complete when its stamp exists: it is written beside the final directory and moved into place, and the
@@ -238,11 +241,13 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   For a static C consumer, uppercase the module name, replace non-ASCII letters/digits with `_`, prefix `_` for a
   leading digit and append `_STATIC`; define that macro before including the header.
   Windows shared imports are the default. The generated build instructions name the exact flag.
+  This header location and `<NAME>_STATIC` convention are temporary until after the B10N gate.
   Libraries retain their portable source image at `bin/<name>.wir` and publish matching `<name>.static.wir` /
   `<name>.shared.wir` companions and `.manifest` sidecars beside the native files. The manifest identifies the exact
   source, selected target/flags, C compiler/profile, native file bytes and relative canonical-header path/digest.
   The `.inputs` sidecar binds tracked producer inputs to that manifest and header. Publication stages the native
   files and sidecars, commits the manifest last, and restores prior files if commit fails or is cancelled.
+  This companion and manifest arrangement is temporary until after the B10N gate.
   Static and shared outputs coexist without rewriting one another's publication; header bytes depend only on source and flags.
   Explicit `-o PATH` and direct `--out-dir path/.` destinations keep their exact locations. If the binary folder is
   outside the C-tree output root, its manifest omits the optional header row and no `.inputs` cache record is kept.

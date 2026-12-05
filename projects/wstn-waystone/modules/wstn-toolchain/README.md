@@ -99,6 +99,7 @@ before any C is written.
   Deployment copies each shared input next to the artifact. A verified native
   provider passed as a raw linker input selects the same policy through
   `ToolchainRequest.siblingRuntimeLibraries`.
+  This shared-runtime copying and search-path policy is temporary until after the B10N gate.
 - `privateStaticDependencies` keeps absorbed static implementations inside a
   shared library: hidden compilation visibility plus `--exclude-libs,ALL` on
   glibc, or `-load_hidden` for raw archives on macOS. For MSVC,
@@ -118,6 +119,7 @@ before any C is written.
 
 Target macros and detection conditions (`describeToolchainTargetMacro`) live
 here, not in the target catalog.
+The current `WSTN_TARGET_*` macros are temporary until after the B10N gate.
 
 ## Compiler messages
 
