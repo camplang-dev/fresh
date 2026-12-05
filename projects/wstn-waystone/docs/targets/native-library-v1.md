@@ -171,12 +171,24 @@ signature spellings; the bridge must first verify the manifest, producer export
 identity and complete type closure. A named aggregate's signature alone does
 not prove that its fields agree.
 
-Camp also supplies `WirAotPortableInput.namingImage`, the original portable
-producer image, for naming. Inactive exports continue to reserve their names,
-so selecting a native companion cannot rename a consumer's public C symbols.
-Static and shared roots use the same private-name prefixing. This keeps the
-actual public ABI consistent with the one canonical portable header; provider
-type checking and calls still use the verified companion and C bindings.
+Every native provider also supplies its original portable `namingImage`, an
+owned `WirAotNamingPlan`, and the exact `namingScope` input identity used by its
+native cache. `createWirAotNamingPlan` computes function, global, type and field
+names in the producer's complete original scope, including inactive export
+spellings. The identity covers the original images and configuration scope;
+an image hash alone cannot identify a scope. Consumers validate the plan's
+scope, module and original source identity and refuse a missing or mismatched
+plan before writing files. They never resolve a provider's private body imports
+against their own inputs. The bridge retains the plan with its verified provider
+and recomputes it from the checked original scope on disk reuse; there is no
+additional persisted file or WIR, manifest, runtime or DLL ABI change.
+
+The same plan supplies canonical public-header naming and inactive export
+reservations, so companion selection cannot rename a consumer's public symbols.
+Static and shared roots keep identical private-name prefixing and collision
+renaming. Type checking and calls still use the selected companion and exact
+verified C bindings. A shared library's private dependencies stay inside its
+configuration scope.
 
 The companion supplies declarations only. It has no executable `FUNCTIONS`,
 `GLOBALS`, `CODE` or `INITIALIZERS` section, creates no provider C tree or archive,

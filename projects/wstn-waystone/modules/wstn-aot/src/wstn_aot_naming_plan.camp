@@ -1,0 +1,143 @@
+namespace Wstn;
+
+/// Owns a library's canonical C names, computed in its complete original configuration scope.
+/// @remarks Retain the plan through calls that borrow it. It holds no source-image views and is not a disk format.
+public escaped class WirAotNamingPlan
+{
+	WirAotPortableNames names;
+	escaped char[] scope;
+	escaped char[] moduleName;
+	escaped uint[] exports;
+	fixed byte[WIR_CONTENT_HASH_SIZE] sourceDigest;
+
+	internal WirAotNamingPlan(escaped WirAotPortableNames names, escaped char[] scope, escaped char[] moduleName,
+		escaped uint[] exports, const byte[] sourceDigest, within this.allocator)
+	{
+		this.names = names;
+		this.scope = scope;
+		this.moduleName = moduleName;
+		this.exports = exports;
+		for (uint index = 0; index < this.sourceDigest.length; index++)
+			this.sourceDigest[index] = sourceDigest[index];
+	}
+
+	/// Releases the plan with its original allocation context.
+	public ~WirAotNamingPlan()
+	{
+		within (this.allocator)
+		{
+			releaseWirAotPortableNames(&this.names);
+			delete this.scope;
+			delete this.moduleName;
+			delete this.exports;
+		}
+	}
+
+	/// Checks the exact scope input identity, module name and original image before borrowing this plan.
+	/// - scope: The producer's complete native-cache input identity.
+	/// - moduleName: The producer module whose original scope was named.
+	/// - source: The exact original portable image, before companion selection.
+	/// @remarks A false result requires refusal; the caller must not reconstruct names in the consumer's scope.
+	public bool matches(TargetAotText scope, TargetAotText moduleName, TargetAotImage source)
+	{
+		const char[] key = { .elements = scope.bytes, .length = scope.length };
+		const char[] module = { .elements = moduleName.bytes, .length = moduleName.length };
+		if (key.length == 0 || this.scope.compareTo(key) != 0 || this.moduleName.compareTo(module) != 0
+			|| source.bytes == null || source.length == 0)
+			return false;
+		fixed byte[WIR_CONTENT_HASH_SIZE] digest = default;
+		hashWirAotNamingSource(source, digest[..]);
+		for (uint index = 0; index < digest.length; index++)
+			if (this.sourceDigest[index] != digest[index])
+				return false;
+		return true;
+	}
+
+	internal uint count(uint table) => this.names.first[table + 1] - this.names.first[table];
+	internal uint exportCount() => (uint)this.exports.length;
+	internal TargetAotText name(uint table, uint id) => findWirAotPortableName(&this.names, 0, (WirAotNameTable)table, id);
+	internal TargetAotText exportName(uint index)
+	{
+		uint offset = this.exports[index];
+		if (offset == 0)
+			return default;
+		const byte* text = this.names.text.getAddressOf(offset - 1);
+		return { (const char*)&text[2], (uint)text[0] | ((uint)text[1] << 8) };
+	}
+}
+
+/// Computes a library's naming plan before substituting its selected metadata-only companion.
+/// - inputs: The original root image and its complete scope, with verified naming plans for native dependencies.
+/// - kind: Static or shared library, matching the producer's artifact.
+/// - scopeIdentity: The exact original-image/configuration input identity used by the caller's native cache.
+/// - plan: Receives the owned plan on success, otherwise null.
+/// @remarks Consumers must supply the same scope identity and original source; missing or mismatched plans refuse.
+public TargetAotStatus createWirAotNamingPlan(const WirAotPortableInput[] inputs, TargetAotArtifactKind kind,
+	TargetAotText scopeIdentity, out escaped WirAotNamingPlan* plan, within allocator)
+{
+	plan = null;
+	if (inputs.length == 0 || inputs.length > 64 || scopeIdentity.bytes == null || scopeIdentity.length == 0
+		|| (kind != STATIC_LIBRARY && kind != SHARED_LIBRARY))
+		return INVALID_REQUEST;
+	WirAotPortableNames names = default;
+	char[] scope = default;
+	char[] moduleName = default;
+	uint[] exports = default;
+	bool adopted = false;
+	finally
+	{
+		if (!adopted)
+		{
+			releaseWirAotPortableNames(&names);
+			delete scope;
+			delete moduleName;
+			delete exports;
+		}
+	}
+	if (!readWirAotPortableTreeNames(inputs, kind, &names))
+		return UNSUPPORTED;
+	fixed byte[WIR_CONTENT_HASH_SIZE] digest = default;
+	hashWirAotNamingSource(inputs[0].image, digest[..]);
+	scope = new char[scopeIdentity.length];
+	moduleName = new char[inputs[0].moduleName.length];
+	if (scope.elements == null || (moduleName.length != 0 && moduleName.elements == null))
+		return RESOURCE_LIMIT;
+	for (uint index = 0; index < scope.length; index++)
+		scope[index] = scopeIdentity.bytes[index];
+	for (uint index = 0; index < moduleName.length; index++)
+		moduleName[index] = inputs[0].moduleName.bytes[index];
+	WirSectionView section;
+	const byte[] source = { .elements = inputs[0].image.bytes, .length = inputs[0].image.length };
+	if (readWirImage(source).image.findSection(EXPORTS, out section) && section.entryCount() != 0)
+	{
+		exports = new uint[section.entryCount()] {};
+		if (exports.elements == null)
+			return RESOURCE_LIMIT;
+		for (uint index = 0; index < exports.length; index++)
+		{
+			nuint at = (nuint)index * WIR_EXPORT_RECORD_SIZE;
+			WirSymbolKind exportKind = (WirSymbolKind)section.payload()[at + 4];
+			if (exportKind != SYMBOL_FUNCTION && exportKind != SYMBOL_GLOBAL)
+				continue;
+			uint table = exportKind == SYMBOL_FUNCTION ? 0u : 1u;
+			uint id = readAotU32(section.payload(), at + (exportKind == SYMBOL_FUNCTION ? 12 : 16));
+			if (id < names.first[table + 1] - names.first[table])
+				exports[index] = names.offsets[names.first[table] + id];
+		}
+	}
+	// Every table and text buffer in names is allocator-owned; transfer ownership without retaining this activation.
+	plan = new WirAotNamingPlan((escaped WirAotPortableNames)names, scope, moduleName, exports, digest[..]);
+	if (plan == null)
+		return RESOURCE_LIMIT;
+	adopted = true;
+	return OK;
+}
+
+void hashWirAotNamingSource(TargetAotImage image, byte[] digest)
+{
+	WirContentHashState state = default;
+	initializeWirContentHash(&state);
+	appendWirContentHash(&state, { .elements = image.bytes, .length = image.length },
+		(ulong)WIR_CONTENT_HASH_OFFSET + WIR_CONTENT_HASH_SIZE);
+	finishWirContentHash(&state, digest);
+}
