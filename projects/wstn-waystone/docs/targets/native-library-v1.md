@@ -1,4 +1,4 @@
-# Native library companions and manifests, version 1
+# Native library companions and manifests, version 2
 
 A native library built from a WIR image is published as several files that belong
 together: the native library, any files it needs beside it, a metadata-only
@@ -37,7 +37,7 @@ this order and nothing else is allowed:
 
 | Line | Meaning |
 |---|---|
-| `format: wstn-native-library 1` | The format and its version. |
+| `format: wstn-native-library 2` | The format and its version. Only version 2 is accepted. |
 | `name: NAME` | The library's name, as consumers name it. |
 | `kind: static-library` or `kind: shared-library` | The kind of library. |
 | `source-image: DIGEST` | SHA-256 of the source `.wir`. |
@@ -47,7 +47,7 @@ this order and nothing else is allowed:
 | `target-fingerprint: DIGEST` | SHA-256 of the canonical encoding of the target's fact set (below). |
 | `header: RELATIVE_PATH<TAB>DIGEST` | Optional public header reference, followed by one tab and its SHA-256. It follows the fixed header lines and precedes every `file` or `export` row. |
 | `file: ROLE NAME DIGEST` | One line per published file, at least one: its role, its file name with no directory, and the SHA-256 of its bytes. |
-| `export: WIRNAME NATIVESYMBOL SIGNATURE` | One line per export, in export order; zero is valid: the name the WIR image exports, the symbol the object defines, and the export's signature (below). |
+| `export: N:WIRNAME NATIVESYMBOL SIGNATURE` | One line per export, in export order; a library may have no exports. N is the decimal byte length of the exact WIR name, followed by the symbol the object defines and the export's signature (below). |
 
 The `file` lines come before the `export` lines. The roles are
 `static-library`, `shared-library`, `import-library` and `debug-symbols`. Exactly
@@ -77,13 +77,21 @@ destinations are honored. A binary folder outside that C-tree output root omits 
 header row and the private graph-cache input record; it is not reused automatically.
 Other producers may omit the row.
 
-A digest is 64 lower-case hexadecimal characters. A WIR name, a native symbol and
-a file name have no space; no two exports share a WIR name or a symbol. The
+A digest is 64 lower-case hexadecimal characters. N is at least one, with no
+leading zero. The reader takes exactly N bytes after the colon as the WIR name,
+then requires one space. Spaces, tabs, percent signs and quotes in that name are
+preserved without escaping or decoding; the returned name borrows the original
+text. Line breaks and NUL remain invalid. Native symbols and file names have no
+space; no two exports share a WIR name or a symbol. The
 signature is the rest of the `export` line, up to 512 characters. Equal inputs
 give equal bytes. `writeNativeLibraryManifest` writes it,
 `parseNativeLibraryManifest` reads it strictly (it accepts only text a conforming
 writer could have written), and `findNativeLibraryFile` and
 `findNativeLibraryExport` read one `file` or `export` line.
+
+The writer emits version 2 and the reader accepts version 2 only. Version 1 is
+refused as an unsupported format version; its diagnostic names the found version.
+Remove old local native caches and rebuild them; no migration is performed.
 
 For a C library tree, `streamWirAotExportSymbols` in `wstn-aot` obtains this mapping
 from the emitter's import-resolution and naming passes. It selects the root's
