@@ -1,0 +1,188 @@
+namespace Camp;
+
+struct CampCliNativeDependencyScan
+{
+	CompilationCompiledModule[] modules;
+	bool[] dependencies;
+	uint consumer;
+	CampCliWriters writers;
+	bool refused;
+}
+
+_cdecl bool recordCampCliNativeDependency(void* context, const CampNativeLibraryDependency* dependency)
+{
+	CampCliNativeDependencyScan* scan = (CampCliNativeDependencyScan*)context;
+	for (uint index = 0; index < scan.modules.length; index++)
+	{
+		CompilationCompiledModule provider = scan.modules[index];
+		if (!campCliTextEquals(provider.name, dependency.moduleName))
+			continue;
+		if (dependency.interfaceFingerprint.length == 0
+			|| campCliTextEquals(provider.interfaceFingerprint, dependency.interfaceFingerprint))
+		{
+			scan.dependencies[index] = true;
+			return true;
+		}
+		scan.writers.error.write("campc: native dependency ");
+		scan.writers.error.write(provider.buildPath);
+		scan.writers.error.write(" has a different interface identity (consumer ");
+		scan.writers.error.write(scan.modules[scan.consumer].buildPath);
+		scan.writers.error.write(", import ");
+		scan.writers.error.write(dependency.linkName);
+		scan.writers.error.write(")");
+		scan.writers.error.newLine();
+		scan.refused = true;
+		return false;
+	}
+	scan.writers.error.write("campc: missing native dependency ");
+	scan.writers.error.write(dependency.moduleName);
+	scan.writers.error.write(" (consumer ");
+	scan.writers.error.write(scan.modules[scan.consumer].buildPath);
+	scan.writers.error.write(", import ");
+	scan.writers.error.write(dependency.linkName);
+	scan.writers.error.write(")");
+	scan.writers.error.newLine();
+	scan.refused = true;
+	return false;
+}
+
+// A fixed WIR's own formulas select its imports. Consumer configuration never rewrites them.
+// The module limit is the reference table's existing limit; imports share deduplicated module edges.
+internal escaped class CampCliNativeWirClosure
+{
+	Allocator* ownerAllocator;
+	fixed bool[CAMP_CLI_MAX_COMPILED_REFERENCES * CAMP_CLI_MAX_COMPILED_REFERENCES] dependencies;
+	fixed uint[CAMP_CLI_MAX_COMPILED_REFERENCES] order;
+	fixed escaped ResolvedConfiguration*[CAMP_CLI_MAX_COMPILED_REFERENCES] configurations;
+	uint count;
+
+	internal CampCliNativeWirClosure(within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+	}
+
+	internal ~CampCliNativeWirClosure()
+	{
+		within (this.ownerAllocator)
+			for (uint index = 0; index < this.configurations.length; index++)
+				delete this.configurations[index];
+	}
+
+	internal uint getCount() => this.count;
+	internal uint getModule(uint ordinal) => this.order[ordinal];
+	internal ResolvedConfiguration* getConfiguration(uint module) => this.configurations[module];
+	internal bool dependsOn(uint consumer, uint provider) =>
+		this.dependencies[consumer * CAMP_CLI_MAX_COMPILED_REFERENCES + provider];
+
+	internal bool read(CompilerService* service, CampCliWriters writers, CampCliReferences* references,
+		const char[] target, within Allocator* allocator)
+	{
+		CompilationCompiledModule[] modules = references.list();
+		TargetCatalog* catalog = service.getTargetCatalog();
+		if (this.count != 0 || catalog == null || catalog.getFactCount() > 128
+			|| modules.length > this.order.length)
+			return false;
+		fixed ConfigurationImportedAtomInput[128] imported = default;
+		fixed TargetFactDescriptor[128] facts = default;
+		for (uint index = 0; index < catalog.getFactCount(); index++)
+		{
+			if (!catalog.getFact(index, out facts[index]))
+				return false;
+			imported[index] = { facts[index].name.characters[..facts[index].name.length] };
+		}
+		for (uint module = 0; module < modules.length; module++)
+		{
+			// Source nodes already verified their scoped closure. A shared node's private imports stay private.
+			if (references.nativeFor(modules[module].name) != null)
+				continue;
+			CampNativeResult reconstructed = within (this.ownerAllocator) campNativeReadLibraryConfiguration(
+				modules[module].image, imported[..catalog.getFactCount()], out this.configurations[module]);
+			if (!reconstructed.succeeded())
+			{
+				writeCampCliNativeWirFailure(writers, modules[module].buildPath, reconstructed);
+				return false;
+			}
+			ResolvedConfiguration* configuration = this.configurations[module];
+			ConfigurationAtomValueInput[] values = stackalloc ConfigurationAtomValueInput[configuration.getImportedAtomCount()];
+			for (uint index = 0; index < values.length; index++)
+				values[index] = { configuration.getImportedAtomName(index), false };
+			CampNativeResult selected = campNativeSelectConfigurationValues(target, values);
+			if (!selected.succeeded())
+			{
+				writeCampCliNativeWirFailure(writers, modules[module].buildPath, selected);
+				return false;
+			}
+			string[] enabled = new string[configuration.getFlagCount()] {} finally delete;
+			if (enabled.length != 0 && enabled.elements == null)
+				return false;
+			finally
+				for (uint index = 0; index < enabled.length; index++)
+					delete enabled[index];
+			uint enabledCount = 0;
+			for (uint index = 0; index < configuration.getFlagCount(); index++)
+			{
+				bool active = false;
+				if (!configuration.evaluateFlag(index, values, out active))
+					return false;
+				if (!active)
+					continue;
+				enabled[enabledCount] = copyCampCliText(configuration.getFlagName(index));
+				if (enabled[enabledCount++] == null)
+					return false;
+			}
+			nuint start = (nuint)module * CAMP_CLI_MAX_COMPILED_REFERENCES;
+			CampCliNativeDependencyScan scan = { modules, this.dependencies[start..start + modules.length], module, writers };
+			CampNativeResult queried = campNativeStreamLibraryDependencies(modules[module].image, target,
+				enabled[..enabledCount], (CampNativeDependencyWrite)recordCampCliNativeDependency, &scan);
+			if (!queried.succeeded())
+			{
+				if (!scan.refused)
+					writeCampCliNativeWirFailure(writers, modules[module].buildPath, queried);
+				return false;
+			}
+		}
+		fixed bool[CAMP_CLI_MAX_COMPILED_REFERENCES] emitted = default;
+		while (this.count < modules.length)
+		{
+			uint selected = (uint)modules.length;
+			for (uint candidate = 0; candidate < modules.length; candidate++)
+			{
+				if (emitted[candidate])
+					continue;
+				bool pending = false;
+				for (uint provider = 0; provider < modules.length; provider++)
+					if (this.dependsOn(candidate, provider) && !emitted[provider])
+						pending = true;
+				if (!pending)
+				{
+					selected = candidate;
+					break;
+				}
+			}
+			if (selected == modules.length)
+			{
+				writers.error.write("campc: native WIR dependency cycle leaves unresolved modules:");
+				for (uint index = 0; index < modules.length; index++)
+					if (!emitted[index])
+					{
+						writers.error.write(" ");
+						writers.error.write(modules[index].buildPath);
+					}
+				writers.error.newLine();
+				return false;
+			}
+			emitted[selected] = true;
+			this.order[this.count++] = selected;
+		}
+		return true;
+	}
+}
+
+void writeCampCliNativeWirFailure(CampCliWriters writers, const char[] consumer, CampNativeResult result)
+{
+	writers.error.write("campc: native WIR dependency of ");
+	writers.error.write(consumer);
+	writers.error.write(": ");
+	writers.error.write(result.message.length == 0 ? campNativeStatusText(result.status) : result.message);
+	writers.error.newLine();
+}
