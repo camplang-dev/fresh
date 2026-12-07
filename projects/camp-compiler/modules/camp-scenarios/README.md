@@ -31,6 +31,8 @@ builds with `--nostdlib` or its own fixture library.
 The scenario folder is copied to `tmp/camp-scenarios/NAME` below this module and becomes the current directory. The
 transcript holds each step, the exit code and the output, with paths relative to that folder; hashes of twelve or more
 hexadecimal digits, the compiler's install folder (`<compiler>`, its executable's folder `<compiler>/bin`) and parenthesized byte sizes are masked.
+In a final CLI `--timing` report, well-formed nonnegative seconds are masked as `<seconds>`; module and phase names,
+reuse and success/failure remain checked. Diagnostics before that report and program output are not time-masked.
 
 ## Running
 

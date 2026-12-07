@@ -114,6 +114,15 @@ is `campCliVersionNumber()` in `src/camp_cli_compiler_identity.camp` (`0.1.0-bet
 `campc.stamp` beside the compiler (`tools/stamp-compiler.sh`; `+dirty` is kept), and `dev` when there is no stamp or it
 says `unknown`. `campc help` lists the option.
 
+`build`, `run`, `test` and `cover` accept `--timing`, off by default. The final report goes to standard error,
+starting `Timing: cli ... <seconds>s success` (or `failed`), followed by each module's load, parse, bind, lower and
+WIR-emission times. Native builds also report C generation, native preparation, actual C-compiler children,
+archives and links; execution is reported separately for programs and tests. Only phases that ran are listed;
+a reused project lists load and `up to date`. Times are monotonic elapsed wall time, to three decimal places.
+Module times exclude work in nested dependency builds; the command total also includes setup and cleanup.
+The flag changes no build identity or output artifact, and prints no progress lines. An unavailable host clock
+or timing storage reports `Timing: unavailable` without changing the command result.
+
 `build` loads the closed static project graph through the existing build-model
 loader, compiles the closed project, and writes verified portable WIR by
 first writing a sibling temporary file and then replacing the requested output.

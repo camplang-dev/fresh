@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Writes `campc.stamp` beside the compiler named by $1: the beta commit the compiler was built from, `+dirty` when the
+# Writes `campc.stamp` beside the compiler named by $1: the Fresh commit the compiler was built from, `+dirty` when the
 # compiler's sources had uncommitted changes, and the byte size of the compiler file, on one line.
-# The compiler reads the stamp for its identity in a build fingerprint (module loading contract, section 9). A compiler
-# with no stamp, a `+dirty` stamp, or a size that does not match the file is of unknown identity, so a project `.wir` is
-# never reused with it. The size catches a compiler rebuilt by hand after the stamp was written.
+# `--version` reads the commit. Build reuse independently hashes the compiler executable's bytes (module loading
+# contract, section 9); a missing or changed stamp does not affect that identity. The size remains provenance.
 set -euo pipefail
 compiler="${1:?usage: stamp-compiler.sh PATH-TO-CAMPC}"
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"

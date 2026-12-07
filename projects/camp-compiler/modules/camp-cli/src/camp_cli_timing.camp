@@ -1,0 +1,256 @@
+namespace Camp;
+
+internal enum CampCliTimingPhase
+{
+	LOAD,
+	PARSE,
+	BIND,
+	LOWER,
+	WIR_EMISSION,
+	C_GENERATION,
+	NATIVE_SETUP,
+	C_COMPILER,
+	ARCHIVE,
+	LINK,
+	EXECUTION,
+	TEST_REPORTING,
+}
+
+inline uint CAMP_CLI_TIMING_PHASE_COUNT = 12;
+
+requires (OS_WINDOWS)
+{
+	@symbol("QueryPerformanceCounter")
+	extern _winapi int campCliTimingCounter(long* value);
+	@symbol("QueryPerformanceFrequency")
+	extern _winapi int campCliTimingFrequency(long* value);
+}
+
+requires (SYSABI_DARWIN || SYSABI_GLIBC)
+{
+	// Match the default platform headers, including glibc i386's default 32-bit time_t.
+	alias CampCliTimingSeconds = configured(SYSABI_GLIBC && ARCH_X86): int, nint;
+	alias CampCliClockId = configured(SYSABI_DARWIN): uint, int;
+	struct CampCliTimingTimespec { CampCliTimingSeconds seconds; nint nanoseconds; }
+	@symbol("clock_gettime")
+	extern int campCliTimingClock(CampCliClockId clock, CampCliTimingTimespec* value);
+}
+
+// Microseconds on a monotonic host clock. Zero means that no reliable reading is available.
+internal ulong readCampCliTimingClock()
+{
+	if (configured(OS_WINDOWS))
+	{
+		long ticks = 0;
+		long frequency = 0;
+		if (campCliTimingFrequency(&frequency) == 0 || frequency <= 0
+			|| campCliTimingCounter(&ticks) == 0 || ticks < 0)
+			return 0;
+		return (ulong)(ticks / frequency) * 1000000 + (ulong)(ticks % frequency) * 1000000 / (ulong)frequency;
+	}
+	if (configured(SYSABI_DARWIN || SYSABI_GLIBC))
+	{
+		CampCliTimingTimespec value = default;
+		CampCliClockId clock = (CampCliClockId)(configured(SYSABI_DARWIN) ? 6 : 1);
+		if (campCliTimingClock(clock, &value) != 0 || value.seconds < 0 || value.nanoseconds < 0)
+			return 0;
+		return (ulong)value.seconds * 1000000 + (ulong)value.nanoseconds / 1000;
+	}
+	return 0;
+}
+
+internal struct CampCliTimingModule
+{
+	escaped string name;
+	uint parent;
+	CampCliTimingPhase phase;
+	uint seen;
+	ulong since;
+	fixed ulong[CAMP_CLI_TIMING_PHASE_COUNT] elapsed;
+	bool reused;
+	CampCliTimingPhase nativePrevious;
+}
+
+// Module records are addressed by index: nested builds may grow the list and move its storage.
+internal escaped class CampCliTimingReport
+{
+	Allocator* ownerAllocator;
+	escaped List<CampCliTimingModule>* modules;
+	uint active;
+	ulong started;
+	bool unavailable;
+
+	internal CampCliTimingReport(within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+		this.started = readCampCliTimingClock();
+		this.modules = new List<CampCliTimingModule>();
+		this.unavailable = this.started == 0 || this.modules == null;
+	}
+
+	internal ~CampCliTimingReport()
+	{
+		within (this.ownerAllocator)
+		{
+			if (this.modules != null)
+			{
+				for (nuint index = 0; index < this.modules.Length; index++)
+					delete this.modules.getAddressOf(index).name;
+				delete this.modules;
+			}
+		}
+	}
+
+	void pause(ulong now)
+	{
+		if (this.active == 0 || this.unavailable) return;
+		CampCliTimingModule* module = this.modules.getAddressOf(this.active - 1);
+		if (now == 0 || now < module.since) { this.unavailable = true; return; }
+		module.elapsed[(uint)module.phase] += now - module.since;
+		module.since = now;
+	}
+
+	internal bool beginModule(const char[] name)
+	{
+		if (this.unavailable) return false;
+		ulong now = readCampCliTimingClock();
+		this.pause(now);
+		string kept = within (this.ownerAllocator) copyCampCliText(name);
+		if (kept == null) { this.unavailable = true; return false; }
+		CampCliTimingModule module = { .name = kept, .parent = this.active,
+			.phase = CampCliTimingPhase.LOAD, .seen = 1, .since = now };
+		nuint count = this.modules.Length;
+		this.modules.add(module);
+		if (this.modules.Length == count)
+		{
+			within (this.ownerAllocator) delete kept;
+			this.unavailable = true;
+			return false;
+		}
+		this.active = (uint)count + 1;
+		return true;
+	}
+
+	internal void endModule()
+	{
+		if (this.active == 0 || this.unavailable) return;
+		ulong now = readCampCliTimingClock();
+		this.pause(now);
+		this.active = this.modules.getAddressOf(this.active - 1).parent;
+		if (this.active != 0) this.modules.getAddressOf(this.active - 1).since = now;
+	}
+
+	internal void nameModule(const char[] name)
+	{
+		if (this.active == 0 || this.unavailable) return;
+		string kept = within (this.ownerAllocator) copyCampCliText(name);
+		if (kept == null) { this.unavailable = true; return; }
+		CampCliTimingModule* module = this.modules.getAddressOf(this.active - 1);
+		within (this.ownerAllocator) delete module.name;
+		module.name = kept;
+	}
+
+	internal void reuseModule()
+	{
+		if (this.active != 0 && !this.unavailable)
+			this.modules.getAddressOf(this.active - 1).reused = true;
+	}
+
+	internal CampCliTimingPhase phase(CampCliTimingPhase next)
+	{
+		if (this.active == 0 || this.unavailable) return next;
+		this.pause(readCampCliTimingClock());
+		CampCliTimingModule* module = this.modules.getAddressOf(this.active - 1);
+		CampCliTimingPhase previous = module.phase;
+		module.phase = next;
+		module.seen |= (uint)1 << (uint)next;
+		return previous;
+	}
+
+	internal void nativeCommand(Wstn::ToolchainCommandKind kind, bool starting)
+	{
+		if (this.active == 0 || this.unavailable) return;
+		CampCliTimingModule* module = this.modules.getAddressOf(this.active - 1);
+		if (starting)
+			module.nativePrevious = this.phase(kind == Wstn::ToolchainCommandKind.COMPILE ? CampCliTimingPhase.C_COMPILER
+				: kind == Wstn::ToolchainCommandKind.ARCHIVE ? CampCliTimingPhase.ARCHIVE : CampCliTimingPhase.LINK);
+		else
+			this.phase(module.nativePrevious);
+	}
+
+	internal void write(CharWriter output, CampCliOptions* options, int exitCode)
+	{
+		ulong finished = readCampCliTimingClock();
+		if (this.unavailable || finished == 0 || finished < this.started)
+		{
+			output.write("Timing: unavailable (clock or timing storage)\n");
+			return;
+		}
+		output.write("Timing: cli ");
+		output.write(options.command == CampCliCommand.BUILD ? "build"
+			: options.command == CampCliCommand.RUN ? "run" : options.cover ? "cover" : "test");
+		output.write(" ");
+		output.write(options.input);
+		output.write(" ");
+		writeCampCliTimingSeconds(output, finished - this.started);
+		output.write(exitCode == 0 ? " success\n" : " failed\n");
+		for (nuint index = 0; index < this.modules.Length; index++)
+		{
+			CampCliTimingModule* module = this.modules.getAddressOf(index);
+			ulong total = 0;
+			for (uint phase = 0; phase < CAMP_CLI_TIMING_PHASE_COUNT; phase++) total += module.elapsed[phase];
+			output.write("  "); output.write(module.name); output.write(" ");
+			writeCampCliTimingSeconds(output, total);
+			output.write(module.reused ? " up to date\n" : "\n");
+			for (uint phase = 0; phase < CAMP_CLI_TIMING_PHASE_COUNT; phase++)
+				if ((module.seen & ((uint)1 << phase)) != 0)
+				{
+					output.write("    "); output.write(campCliTimingPhaseText((CampCliTimingPhase)phase)); output.write(" ");
+					writeCampCliTimingSeconds(output, module.elapsed[phase]); output.newLine();
+				}
+		}
+	}
+}
+
+void writeCampCliTimingSeconds(CharWriter output, ulong microseconds)
+{
+	output.write(microseconds / 1000000);
+	output.write(".");
+	uint milliseconds = (uint)(microseconds / 1000 % 1000);
+	fixed char[3] digits = { (char)('0' + milliseconds / 100),
+		(char)('0' + milliseconds / 10 % 10), (char)('0' + milliseconds % 10) };
+	output.write(digits[..]);
+	output.write("s");
+}
+
+const char[] campCliTimingPhaseText(CampCliTimingPhase phase)
+{
+	switch (phase)
+	{
+		case LOAD: return "load";
+		case PARSE: return "parse";
+		case BIND: return "bind";
+		case LOWER: return "lower";
+		case WIR_EMISSION: return "WIR emission";
+		case C_GENERATION: return "C generation";
+		case NATIVE_SETUP: return "native preparation";
+		case C_COMPILER: return "C compiler";
+		case ARCHIVE: return "archive";
+		case LINK: return "link";
+		case EXECUTION: return "execution";
+		case TEST_REPORTING: return "test setup and results";
+	}
+	return "unknown";
+}
+
+internal _cdecl void observeCampCliCompilationPhase(void* context, CompilationTimingPhase phase)
+{
+	CampCliTimingReport* report = (CampCliTimingReport*)context;
+	if (report != null) report.phase((CampCliTimingPhase)((uint)phase + 1));
+}
+
+internal _cdecl void observeCampCliNativeCommand(void* context, Wstn::ToolchainPlan* plan, uint command, bool starting)
+{
+	CampCliTimingReport* report = (CampCliTimingReport*)context;
+	if (report != null && plan != null) report.nativeCommand(plan.commandKind(command), starting);
+}
