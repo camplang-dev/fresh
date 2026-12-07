@@ -510,13 +510,15 @@ directory before these PowerShell commands:
 $wpt = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Windows Performance Toolkit'
 $env:_NT_SYMBOL_PATH = $symbols
 $env:_NT_SYMCACHE_PATH = Join-Path $scratch 'symcache'
-& "$wpt\wpr.exe" -start CPU
+& "$wpt\wpr.exe" -start CPU -filemode
 & "$symbols\campc.exe" build path/to/project.campbuild --profile RELEASE --timing
 & "$wpt\wpr.exe" -stop "$scratch\run.etl"
 & "$wpt\xperf.exe" -i "$scratch\run.etl" -symbols -o "$scratch\exclusive.txt" -a profile -detail
 & "$wpt\xperf.exe" -i "$scratch\run.etl" -symbols -o "$scratch\inclusive.html" -a stack -butterfly 1 -process '.*campc[.]exe.*' -event '.*Sample.*'
 ```
 
+File mode keeps the complete run instead of a circular buffer's recent tail.
+Check free disk space during long captures and leave room for Stop's merge.
 Check each command's exit status. If capture uses scheduled tasks, wait for
 the task to finish and check its result; successful task submission is not
 successful capture. Stop includes trace merging and can take several minutes.
