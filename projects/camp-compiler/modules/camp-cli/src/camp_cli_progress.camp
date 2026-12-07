@@ -1,0 +1,167 @@
+namespace Camp;
+
+struct CampCliProgressModule
+{
+	escaped string name;
+	escaped string directory;
+	uint nativeSteps;
+	bool reported;
+	bool ambiguous;
+}
+
+// Only command-local presentation state: it never joins a build fingerprint or a serialized artifact.
+internal escaped class CampCliProgress
+{
+	Allocator* ownerAllocator;
+	escaped List<CampCliProgressModule>* modules;
+	ulong started;
+	bool printed;
+	bool finished;
+
+	internal CampCliProgress(within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+		this.modules = new List<CampCliProgressModule>();
+		this.started = readCampCliTimingClock();
+	}
+
+	internal ~CampCliProgress()
+	{
+		within (this.ownerAllocator)
+		{
+			if (this.modules != null)
+			{
+				for (nuint index = 0; index < this.modules.Length; index++)
+				{
+					delete this.modules.getAddressOf(index).name;
+					delete this.modules.getAddressOf(index).directory;
+				}
+				delete this.modules;
+			}
+		}
+	}
+
+	internal uint module(const char[] name, const char[] directory)
+	{
+		if (this.modules == null) return 0;
+		fixed char[CAMP_CLI_SOURCEFILE_PATH_CAPACITY] current = default;
+		nuint length = Env.getCurrentDirectory(buffer: current[..]);
+		string path = length == 0 || length > current.length ? null
+			: within (this.ownerAllocator) campCliLexicalPath(current[..length], directory);
+		if (path == null) return 0;
+		bool ambiguous = false;
+		for (nuint index = 0; index < this.modules.Length; index++)
+		{
+			CampCliProgressModule* item = this.modules.getAddressOf(index);
+			if (!campCliTextEquals(item.name, name)) continue;
+			if (campCliTextEquals(item.directory, path))
+			{
+				within (this.ownerAllocator) delete path;
+				return (uint)index + 1;
+			}
+			item.ambiguous = true;
+			ambiguous = true;
+		}
+		string kept = within (this.ownerAllocator) copyCampCliText(name);
+		if (kept == null) { within (this.ownerAllocator) delete path; return 0; }
+		nuint count = this.modules.Length;
+		this.modules.add({ .name = kept, .directory = path, .ambiguous = ambiguous });
+		if (this.modules.Length == count)
+		{
+			within (this.ownerAllocator) { delete kept; delete path; }
+			return 0;
+		}
+		return (uint)count + 1;
+	}
+
+	internal void step(CharWriter output, uint module, const char[] text)
+	{
+		if (this.finished || module == 0 || this.modules == null || module > this.modules.Length) return;
+		CampCliProgressModule* item = this.modules.getAddressOf(module - 1);
+		if (campCliTextEquals(text, "up to date") && item.reported) return;
+		item.reported = true;
+		writeCampCliProgressTime(output);
+		output.write(item.name);
+		if (item.ambiguous)
+		{
+			output.write(" ["); output.write(campCliFileName(item.directory)); output.write("]");
+		}
+		output.write(": "); output.write(text); output.newLine();
+		this.printed = true;
+	}
+
+	internal void nativeCommand(CharWriter output, uint module, Wstn::ToolchainPlan* plan, uint command)
+	{
+		if (module == 0 || this.modules == null || module > this.modules.Length) return;
+		Wstn::ToolchainCommandKind kind = plan.commandKind(command);
+		uint bit = kind == Wstn::ToolchainCommandKind.COMPILE ? 1
+			: kind == Wstn::ToolchainCommandKind.ARCHIVE ? 2 : kind == Wstn::ToolchainCommandKind.LINK ? 4 : 0;
+		CampCliProgressModule* item = this.modules.getAddressOf(module - 1);
+		if (bit == 0 || (item.nativeSteps & bit) != 0) return;
+		item.nativeSteps |= bit;
+		if (bit != 1) { this.step(output, module, bit == 2 ? "archive" : "link"); return; }
+		uint count = 0;
+		for (uint index = 0; index < plan.commandsCount(); index++)
+			if (plan.commandKind(index) == Wstn::ToolchainCommandKind.COMPILE) count++;
+		fixed char[64] text = $"C compiler ({count} {count == 1 ? "file" : "files"})";
+		this.step(output, module, text[..]);
+	}
+
+	internal void finish(CharWriter output, bool success)
+	{
+		if (this.finished) return;
+		this.finished = true;
+		if (!success && !this.printed) return;
+		ulong now = readCampCliTimingClock();
+		ulong elapsed = this.started != 0 && now >= this.started ? now - this.started : 0;
+		ulong tenths = (elapsed + 50000) / 100000;
+		writeCampCliProgressTime(output);
+		output.write(success ? "done in " : "failed after ");
+		output.write(tenths / 10); output.write('.');
+		output.write((char)('0' + tenths % 10)); output.write("s\n");
+	}
+}
+
+void writeCampCliProgressTime(CharWriter output)
+{
+	TimeOfDay time = DateTime.now().time;
+	fixed char[9] text = { (char)('0' + time.hour / 10), (char)('0' + time.hour % 10), ':',
+		(char)('0' + time.minute / 10), (char)('0' + time.minute % 10), ':',
+		(char)('0' + time.second / 10), (char)('0' + time.second % 10), ' ' };
+	output.write(text[..]);
+}
+
+internal void campCliProgressStep(CampCliOptions* options, CampCliWriters writers, const char[] text)
+{
+	if (options.progress != null) options.progress.step(writers.error, options.progressModule, text);
+}
+
+internal void finishCampCliProgress(CampCliOptions* options, CampCliWriters writers, bool success)
+{
+	if (options.progress != null) options.progress.finish(writers.error, success);
+}
+
+internal uint prepareCampCliProgressModule(CampCliOptions* options, BuildGraph* graph,
+	CampCliBuildUniverse* universe, CampCliSelection* selection, within Allocator* allocator)
+{
+	if (options.progress == null) return 0;
+	const char[] name = campCliRootModuleName(graph, universe.getRootBuildPath());
+	string root = campCliOutputRoot(graph, universe.getRootBuildPath(), campCliOutputAnchor(options)) finally delete;
+	if (root == null) return 0;
+	string directory = null;
+	finally delete directory;
+	if (options.outputTarget == CampCliOutputTarget.NATIVE)
+	{
+		const char[] link = campCliRootLinkKind(graph, universe.getRootBuildPath());
+		CampNativeArtifact artifact = options.nativeReference != null ? options.nativeReference.getArtifact()
+			: campCliTextEquals(link, "static") ? CampNativeArtifact.STATIC_LIBRARY
+			: campCliTextEquals(link, "shared") ? CampNativeArtifact.SHARED_LIBRARY : CampNativeArtifact.EXECUTABLE;
+		directory = campCliNativeDirectory(root, selection == null ? null : selection.configuration,
+			options.target.length == 0 ? campNativeHostTargetName() : options.target, options.releaseProfile, artifact);
+	}
+	else if (options.outputTarget == CampCliOutputTarget.C99)
+		directory = campCliCTreeDirectory(root, name, selection == null ? null : selection.configuration, false);
+	else
+		directory = options.outputPath.length == 0 ? copyCampCliText(root) : campCliParentPath(options.outputPath);
+	return directory == null ? 0 : options.progress.module(name, directory);
+}

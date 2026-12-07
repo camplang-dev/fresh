@@ -114,13 +114,22 @@ is `campCliVersionNumber()` in `src/camp_cli_compiler_identity.camp` (`0.1.0-bet
 `campc.stamp` beside the compiler (`tools/stamp-compiler.sh`; `+dirty` is kept), and `dev` when there is no stamp or it
 says `unknown`. `campc help` lists the option.
 
+`build`, `run`, `test` and `cover` print progress to standard error as steps start: local `HH:mm:ss`, the
+artifact's module name, and `compile`, `generate C`, `C compiler (N files)`, `archive`, `link`, `run tests`, or
+`up to date`. One file uses `(1 file)`. The last line says `done in 1.2s` or `failed after 1.2s`; a failure
+before any step has no last line. `run` prints its build summary before the program starts, so the program's
+exit status does not turn a successful build into a failed build summary. Tests print the summary after results.
+Same-named results acquire their artifact-directory suffix when the second one appears. `--quiet` (`-q`)
+suppresses progress and the summary throughout project references; diagnostics, test results and program output
+are preserved. Editor and package clients request quiet when invoking the build library internally.
+
 `build`, `run`, `test` and `cover` accept `--timing`, off by default. The final report goes to standard error,
 starting `Timing: cli ... <seconds>s success` (or `failed`), followed by each module's load, parse, bind, lower and
 WIR-emission times. Native builds also report C generation, native preparation, actual C-compiler children,
 archives and links; execution is reported separately for programs and tests. Only phases that ran are listed;
 a reused project lists load and `up to date`. Times are monotonic elapsed wall time, to three decimal places.
 Module times exclude work in nested dependency builds; the command total also includes setup and cleanup.
-The flag changes no build identity or output artifact, and prints no progress lines. An unavailable host clock
+The flag changes no build identity or output artifact and is independent of progress and `--quiet`. An unavailable host clock
 or timing storage reports `Timing: unavailable` without changing the command result.
 
 `build` loads the closed static project graph through the existing build-model

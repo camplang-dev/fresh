@@ -66,7 +66,7 @@ run_one() {
 	if [ "$tool" = "$bootstrap" ]; then
 		(cd "$dir" && env -u CAMP_HOME "$tool" test --quiet "$(basename "$build")" "$@" ${outarg[@]+"${outarg[@]}"} >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
 	else
-		(cd "$dir" && "$tool" test "$(basename "$build")" "$@" ${outarg[@]+"${outarg[@]}"} >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
+		(cd "$dir" && "$tool" test --quiet "$(basename "$build")" "$@" ${outarg[@]+"${outarg[@]}"} >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
 	fi
 	echo "$status" >"$dir/status.txt"
 	if [ "$listed" = 0 ]; then

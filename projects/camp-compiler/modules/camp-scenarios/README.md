@@ -22,8 +22,9 @@ camp-scenarios/
 
 ## Steps
 
-`CAMPC ARGS`, `COPY A B`, `REMOVE P`, `ENV NAME=VALUE`, `FILES GLOB`, `STDLIB DIR` and `LSP FILE`, in capitals; an unknown or
-lower-case command is an error in the scenario. `STDLIB DIR` builds the in-tree standard library into `DIR/lib/std/std.wir`, the
+`CAMPC ARGS`, `CAMPC_PROGRESS ARGS`, `COPY A B`, `REMOVE P`, `ENV NAME=VALUE`, `FILES GLOB`, `STDLIB DIR` and `LSP FILE`, in capitals; an unknown or
+lower-case command is an error in the scenario. `CAMPC` passes `--quiet` for build/run/test/cover;
+`CAMPC_PROGRESS` checks default progress, masking only valid timestamps and summary durations. `STDLIB DIR` builds the in-tree standard library into `DIR/lib/std/std.wir`, the
 image an installation holds, and points `CAMP_HOME` at it, for the scenarios that run on the real library; every other scenario
 builds with `--nostdlib` or its own fixture library.
 `LSP FILE` feeds a request file to a fresh language server in process and records both directions: one message per line, `{...}` for a framed JSON message and `RAW TEXT` (with `\r`, `\n` and `\\` escapes) for bytes that are not a well-formed frame, then `-> ` for each message sent and `<- ` for each one the server answered The messages between a `BATCH` line and an `END` line reach the server in one read, so a request can be cancelled or made stale by a message that follows it. A `CLOCK +N` line advances the fake clock by N milliseconds and ticks the server, so debounced analyses run; `${ROOT}` in a request line is the scenario's directory, and the transcript shows it the same way (`editor/02-protocol`, `design/LSP_DESIGN.md`).
