@@ -58,6 +58,11 @@ boundary.
   every named native file to verify. A missing input record means no graph-cache publication and requests a build.
   With a record present, missing or damaged outputs are refused with the publication path and an
   explicit producer-build recovery instruction. A successful reuse returns an owned verified provider.
+  Publications made with a known compiler identity also record the whole-image digest and module name of every
+  source dependency. An exact compiler/image match skips previously checked export signatures; target, settled
+  configuration, toolchain, manifest, header, companion and native-file integrity still verify. Legacy records,
+  unknown compiler identities and changed images take the complete source/export check. The optional rows extend
+  the Camp-owned input record; WIR and native manifest versions are unchanged.
 - `campNativeSelectLibraryEnvironment` evaluates the producer's resolved flag graph against the selected catalog
   target and captures the discovered C compiler's version and debug/release profile. It owns the enabled project
   atom names; target facts stay inside the bridge. Its compiler version query compiles no source and runs no program.
