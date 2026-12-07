@@ -116,10 +116,11 @@ stamp verification, which needs no bootstrap.
 
 `build-debug.sh`, `build-release.sh` and their PowerShell twins write `campc.stamp` beside each compiler they produce, through
 `stamp-compiler.sh` (`stamp-compiler.ps1`): the commit the compiler was built from, `+dirty` when `projects/camp-compiler`
-or `projects/wstn-waystone` had uncommitted changes, and the compiler file's size. `campc` reads it as its identity in a
-build fingerprint (module loading contract, section 9). A compiler with no stamp, a `+dirty` stamp or a stamp of another
-size is of unknown identity, and a build with it never reuses a project `.wir`; it rebuilds and says why. Set
-`CAMP_COMPILER_IDENTITY` to a fixed text to run one compiler as a known one (`compare-outputs.sh` does).
+or `projects/wstn-waystone` had uncommitted changes, and the compiler file's size. `campc --version` reads its commit.
+Build fingerprints use the SHA-256 of the compiler executable instead (module loading contract, section 9), read once
+per process. Changing or removing the stamp leaves reuse intact; changing the executable bytes invalidates it.
+An unreadable executable has unknown identity and prevents reuse. `CAMP_COMPILER_IDENTITY` still overrides the hash
+for tools that vouch for an identity (`compare-outputs.sh` does).
 
 ## Builds
 
@@ -164,8 +165,8 @@ artifacts only (`campc`, `campc.stamp`, `std.wir`), and `lib/std` holds nothing 
 - `build-release` is a promotion. Run it after an accepted stage commit, or when the owner asks for a fix, and only when
   the focused tests pass and nothing is newly known to be broken. Record the version it installed on the board.
 - `campc.stamp`, beside each compiler, is one line: the commit the compiler was built from, `+dirty` when that tree had
-  uncommitted changes, and the compiler file's size. `campc` uses it as its identity to decide whether a project `.wir`
-  can be reused.
+  uncommitted changes, and the compiler file's size. `campc --version` uses its commit; project `.wir` reuse uses the
+  compiler executable's SHA-256 independently of that stamp.
 
 ## Install
 

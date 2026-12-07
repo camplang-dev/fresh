@@ -1,7 +1,12 @@
 namespace Camp;
 
-/// The most characters of a compiler's commit text the build fingerprint records.
+/// The most characters of a compiler identity the build fingerprint records, including a tool's override.
 internal inline uint CAMP_CLI_COMPILER_COMMIT_CAPACITY = 128;
+
+// Executable bytes do not change in a running compiler. Publish one digest for all invocations and workers;
+// the environment override is still read at every request. State: 0 unstarted, 1 reading, 2 ready, 3 failed.
+nuint campCliBinaryIdentityState = 0;
+fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] campCliBinaryIdentity = default;
 
 /// The version number `campc --version` prints before the commit. A release changes this one line.
 internal const char[] campCliVersionNumber() => "0.1.0-beta";
@@ -47,67 +52,81 @@ internal void writeCampCliVersion(CharWriter output)
 	output.newLine();
 }
 
-/// Finds the commit this compiler was built from, for the build fingerprint (module loading contract, section 9).
-/// @remarks The commit is written into `campc.stamp` beside the compiler by `tools/build-debug.sh` and
-/// `tools/build-release.sh` (`tools/stamp-compiler.sh`): the commit, `+dirty` when the compiler's sources had uncommitted
-/// changes, and the byte size of the compiler file. The identity is unknown, so a project `.wir` is never reused,
-/// when the stamp is missing, unreadable, `+dirty` or written for another compiler file. A tool that runs one
-/// compiler many times (`tools/compare-outputs.sh`) names the identity in `CAMP_COMPILER_IDENTITY`, which wins and
-/// is trusted: the caller vouches for it.
-/// - commit: Receives the commit text; empty when the identity is unknown.
-/// - commitLength: Receives the number of characters written.
-/// @returns The empty text when the identity is known, or why it is not.
-internal const char[] campCliCompilerIdentity(char[] commit, out nuint commitLength)
+/// Hashes the raw bytes of [path], without depending on its name, timestamps or a sibling stamp.
+/// @returns False when the file cannot be read completely or [identity] cannot hold the digest.
+internal bool campCliHashCompilerBinary(const char[] path, char[] identity)
 {
-	commitLength = 0;
-	nuint named = Env.getVariable("CAMP_COMPILER_IDENTITY", buffer: commit);
-	if (named != 0 && named <= commit.length)
+	if (identity.length < CAMP_FINGERPRINT_TEXT_LENGTH)
+		return false;
+	string copiedPath = copyCampCliText(path) finally delete;
+	if (copiedPath == null)
+		return false;
+	IoError error = default;
+	FileHandle handle = FileHandle.open(copiedPath, READ, OPEN_EXISTING, SHARE_READ, catch error);
+	if (error != default)
+		return false;
+	finally handle.close();
+	ulong length = handle.getLength(catch error);
+	if (error != default)
+		return false;
+	CampFingerprintHasher hasher = default;
+	hasher.begin();
+	fixed byte[16384] buffer = default;
+	ulong remaining = length;
+	while (remaining != 0)
 	{
-		commitLength = named;
+		nuint requested = remaining > buffer.length ? buffer.length : (nuint)remaining;
+		nuint read = 0;
+		handle.read(buffer[..requested], out read, catch error);
+		if (error != default || read == 0 || read > requested)
+			return false;
+		hasher.appendBytes(buffer[..read]);
+		remaining -= (ulong)read;
+	}
+	ulong finalLength = handle.getLength(catch error);
+	if (error != default || finalLength != length)
+		return false;
+	hasher.finish(identity);
+	return true;
+}
+
+/// Finds the SHA-256 of this compiler binary for the build fingerprint (module loading contract, section 9).
+/// @remarks The binary is read once per process. An unreadable binary gives an unknown identity and prevents
+/// reuse. `campc.stamp` only supplies `--version`. `CAMP_COMPILER_IDENTITY` wins and is trusted: its caller vouches
+/// for it, as tools comparing outputs from separately built compilers do.
+/// - identity: Receives the digest or override; empty when the identity is unknown.
+/// - identityLength: Receives the number of characters written.
+/// @returns The empty text when the identity is known, or why it is not.
+internal escaped const char[] campCliCompilerIdentity(char[] identity, out nuint identityLength)
+{
+	identityLength = 0;
+	nuint named = Env.getVariable("CAMP_COMPILER_IDENTITY", buffer: identity);
+	if (named != 0 && named <= identity.length)
+	{
+		identityLength = named;
 		return "";
 	}
-	fixed char[2048] executableBuffer = default;
-	nuint executableLength = Env.getExecutablePath(buffer: executableBuffer[..]);
-	if (executableLength == 0)
-		return "the compiler's location is unknown";
-	const char[] executable = executableBuffer[..executableLength];
-	string stampPath = campCliCompilerStampPath(executable) finally delete;
-	if (stampPath == null)
-		return "the compiler's stamp path is unknown";
-	uint stampLength = 0;
-	IoError readError = default;
-	string stamp = readCampCliBuildText(stampPath, out stampLength, out readError) finally delete;
-	if (stamp == null || readError != default)
-		return "the compiler has no commit stamp";
-	const char[] text = { .elements = stamp, .length = stampLength };
-	nuint commitEnd = 0;
-	while (commitEnd < text.length && text[commitEnd] != ' ' && text[commitEnd] != '\n' && text[commitEnd] != '\r')
-		commitEnd++;
-	if (commitEnd == 0 || commitEnd > commit.length)
-		return "the compiler's commit stamp is unreadable";
-	const char[] stamped = text[..commitEnd];
-	if (campCliTextEquals(stamped, "unknown"))
-		return "the compiler's commit was unknown when it was built";
-	for (nuint index = 0; index < stamped.length; index++)
-		if (stamped[index] == '+')
-			return "the compiler was built from uncommitted changes";
-	// The stamp is for the compiler file it was written beside: a compiler rebuilt by hand has another size.
-	nuint sizeStart = commitEnd;
-	while (sizeStart < text.length && text[sizeStart] == ' ')
-		sizeStart++;
-	ulong stampedSize = 0;
-	nuint sizeEnd = sizeStart;
-	while (sizeEnd < text.length && text[sizeEnd] >= '0' && text[sizeEnd] <= '9')
-		stampedSize = stampedSize * 10 + (ulong)(text[sizeEnd++] - '0');
-	if (sizeEnd == sizeStart)
-		return "the compiler's commit stamp holds no size";
-	string executablePath = copyCampCliText(executable) finally delete;
-	IoError sizeError = default;
-	ulong actualSize = executablePath == null ? 0 : FileSystem.getSize(executablePath, catch sizeError);
-	if (executablePath == null || sizeError != default || actualSize != stampedSize)
-		return "the compiler does not match its commit stamp";
-	for (nuint index = 0; index < stamped.length; index++)
-		commit[index] = stamped[index];
-	commitLength = stamped.length;
+	if (identity.length < CAMP_FINGERPRINT_TEXT_LENGTH)
+		return "the compiler identity buffer is too short";
+	nuint state = atomicCompareExchange(&campCliBinaryIdentityState, 0, 1);
+	if (state == 0)
+	{
+		fixed char[2048] executable = default;
+		nuint length = Env.getExecutablePath(buffer: executable[..]);
+		bool known = length != 0 && length <= executable.length
+			&& campCliHashCompilerBinary(executable[..length], campCliBinaryIdentity[..]);
+		state = known ? 2 : 3;
+		atomicExchange(&campCliBinaryIdentityState, state);
+	}
+	while (state == 1)
+	{
+		Wstn::targetThreadYield();
+		state = atomicCompareExchange(&campCliBinaryIdentityState, 0, 0);
+	}
+	if (state != 2)
+		return "the compiler binary could not be read";
+	for (nuint index = 0; index < CAMP_FINGERPRINT_TEXT_LENGTH; index++)
+		identity[index] = campCliBinaryIdentity[index];
+	identityLength = CAMP_FINGERPRINT_TEXT_LENGTH;
 	return "";
 }

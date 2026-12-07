@@ -319,7 +319,7 @@ decision 5). It is the SHA-256 of, in a fixed order:
    (*B9.5 spelling:* the hashes of every `-r` of the build, the command line's and the root's `--reference`
    directives, are one field of every project's fingerprint, in the order read. A changed `.wir` therefore
    rebuilds a referenced project that does not use it: conservative, never stale.)
-5. the compiler identity: the beta version, the commit hash it was built from, and the
+5. the compiler identity: the Fresh version, the SHA-256 of its executable bytes, and the
    WIR and metadata format versions;
 6. the build mode (normal or test).
 
@@ -333,7 +333,7 @@ reproducible function of the inputs: two hosts that build the same inputs write 
 
 *Spelling (B9.5):* `computeCampBuildFingerprint` (`camp-service`) hashes, with a length before every text, the
 tag `camp-build 1`, the compiler identity text (`campCompilerIdentity`: beta stage, WIR image version,
-`camp.api` schema), the commit the compiler was built from (below), the build mode, the project's
+`camp.api` schema), the compiler executable's digest (below), the build mode, the project's
 sources in the graph's order (path under the build file's directory, then the text with `CR LF` read as `LF`),
 its directives except the output, publication and artifact directories, the definitions of the command line
 (they can change any project), and for each reference its name and its own build fingerprint. A project
@@ -341,15 +341,15 @@ that nothing references is not affected by an edit of its consumer. The 64 hexad
 `build_fingerprint` column of the module row (schema 1.6); `campc build -o` records it, and
 `CompilerMetadataArtifact.copyBuildFingerprint` reads it.
 
-*The compiler's commit (B9.5, steering 27):* `tools/build-debug.sh` and `tools/build-release.sh` (`.ps1` on Windows) write
-`campc.stamp` beside each compiler they produce (`tools/stamp-compiler.sh`): one line, `<commit>[+dirty] <size>`, where `+dirty`
-says the compiler's sources (`projects/camp-compiler`, `projects/wstn-waystone`) had uncommitted changes and the size
-is that of the compiler file. `campc` reads it (`campCliCompilerIdentity`). The commit joins the fingerprint, so a
-compiler of another commit never reuses a project `.wir`, and two hosts that build one clean commit still write the same
-bytes (PC-5). The identity is *unknown* when the stamp is missing, unreadable, `+dirty` or written for another file size
-(a compiler rebuilt by hand): the build then never reuses a project `.wir`, it rebuilds and says why
-(`building: <name> (the compiler has no commit stamp)`). A tool that runs one compiler many times, such as
-`tools/compare-outputs.sh`, names an identity in `CAMP_COMPILER_IDENTITY`; it wins and is trusted, and the caller vouches for it.
+*The compiler binary (B10S):* `campCliCompilerIdentity` hashes the raw bytes of the running compiler executable
+with SHA-256, once per process. A different commit, a missing or dirty `campc.stamp`, a changed file time, or moving
+an identical executable does not change this identity. Different executable bytes do, including equal-size changes.
+An unreadable executable has *unknown* identity: the build never reuses a project `.wir` and says why. The stamp
+written by `tools/stamp-compiler.sh` (`.ps1` on Windows) remains the source of the commit printed by `--version`.
+Separately built compilers may have different executable bytes even at the same commit. Tools comparing their WIR
+outputs, such as `tools/compare-outputs.sh`, name a common identity in `CAMP_COMPILER_IDENTITY`; it wins and is
+trusted, and the caller vouches for equivalence. With that common identity, the same inputs still produce the same
+WIR bytes across hosts (PC-5).
 
 **Reuse.** A build reads the existing `.wir`, recomputes the fingerprint and compares.
 Equal means reuse, and the build says why (`up to date: <name> <short fingerprint>`).
