@@ -182,7 +182,8 @@ def run_step(argv, cwd, outputs, env):
     for f in outputs:
         p = os.path.join(cwd, f)
         if os.path.exists(p):
-            with open(p, 'rb') as fh: files[f] = sha(fh.read())
+            label = os.path.basename(f) if os.path.isabs(f) else f
+            with open(p, 'rb') as fh: files[label] = sha(fh.read())
     text = normalize(err.decode('utf-8', 'replace'))
     return {'rc': rc, 'stdout': sha(out) if out else '', 'stderr': sha(text.encode()) if text else '', 'files': files}, text
 
@@ -217,9 +218,9 @@ def prepare(item, work):
 def steps_for(item, build, source, outdir):
     id_, kind, info = item
     if kind == 'module':
-        return [('build', ['build', build, '-o', os.path.join(outdir, 'out.wir')], [])]
+        return [('build', ['build', build, '-o', os.path.join(outdir, 'out.wir')], [os.path.join(outdir, 'out.wir')])]
     if kind == 'library':
-        return [('build', ['build', build, '-o', os.path.join(outdir, 'out.wir')], []),
+        return [('build', ['build', build, '-o', os.path.join(outdir, 'out.wir')], [os.path.join(outdir, 'out.wir')]),
                 ('test-list', ['test', build, '--list'], []),
                 ('metadata', ['metadata', 'json', build], []),
                 ('metadata-camp', ['metadata', 'camp', build], [])]
