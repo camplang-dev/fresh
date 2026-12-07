@@ -63,6 +63,10 @@ boundary.
   configuration, toolchain, manifest, header, companion and native-file integrity still verify. Legacy records,
   unknown compiler identities and changed images take the complete source/export check. The optional rows extend
   the Camp-owned input record; WIR and native manifest versions are unchanged.
+- `campNativeRecheckLibrary` checks a held publication before a link or archive child. Its exact manifest fingerprint
+  and matching compiler/image proof retain the already verified provider and naming plan; all file, companion,
+  target and configuration integrity checks still run. Legacy records use the complete provider check. Missing or
+  changed publications are refused rather than rebuilt during a consumer's link.
 - `campNativeSelectLibraryEnvironment` evaluates the producer's resolved flag graph against the selected catalog
   target and captures the discovered C compiler's version and debug/release profile. It owns the enabled project
   atom names; target facts stay inside the bridge. Its compiler version query compiles no source and runs no program.
