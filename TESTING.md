@@ -491,3 +491,47 @@ and camp-lowering. They move to the kinds above, incrementally.
 | B10P packages: network sources | the credential rule, retries, a cut or oversized body, a changed body, no transport | unit tests of `camp-packages` over a fake transport (the standard library has no network API; queue Q-12) |
 | B10F clients and hardening | API and ABI snapshots, command-line parity, malformed input | `api` goldens, scenarios |
 | B10F profiles, B11 reproducibility | time, memory, byte comparisons across hosts | measurement scripts, not goldens; results go in plan outcomes |
+
+## 11. Windows CPU profiles
+
+Use an optimized compiler built by the Release bootstrap with `--profile
+RELEASE --debug-info`. Keep its executable and matching PDB together. Record
+both source commits, the command, cold or warm state, elapsed time and peak
+process memory on the owning issue. A profile is a measurement, not an
+additional test run. Take both host locks on a machine shared with WSL.
+
+Windows Performance Toolkit supplies `wpr.exe` and `xperf.exe`. Recording
+requires profiling rights; use the host's approved capture mechanism, or ask
+for one. Do not install software or change privileges as part of a run. Set
+`$symbols` to the compiler/PDB directory and `$scratch` to the issue's scratch
+directory before these PowerShell commands:
+
+```powershell
+$wpt = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Windows Performance Toolkit'
+$env:_NT_SYMBOL_PATH = $symbols
+$env:_NT_SYMCACHE_PATH = Join-Path $scratch 'symcache'
+& "$wpt\wpr.exe" -start CPU
+& "$symbols\campc.exe" build path/to/project.campbuild --profile RELEASE --timing
+& "$wpt\wpr.exe" -stop "$scratch\run.etl"
+& "$wpt\xperf.exe" -i "$scratch\run.etl" -symbols -o "$scratch\exclusive.txt" -a profile -detail
+& "$wpt\xperf.exe" -i "$scratch\run.etl" -symbols -o "$scratch\inclusive.html" -a stack -butterfly 1 -process '.*campc[.]exe.*' -event '.*Sample.*'
+```
+
+Check each command's exit status. If capture uses scheduled tasks, wait for
+the task to finish and check its result; successful task submission is not
+successful capture. Stop includes trace merging and can take several minutes.
+On a failed workload, cancel the recording through the approved mechanism
+before releasing the locks. Never overwrite an existing, unowned trace.
+
+The exclusive report contains all processes: select the measured `campc.exe`
+PID or PIDs and rank their function weights. Its usage percentages are for
+the whole machine. The inclusive HTML report has tables for unique inclusive
+hits, exclusive hits, and callers/callees; the process regex includes the
+executable's full path, and the event regex selects sampled CPU stacks. Both
+exports must contain resolved compiler function names before relying on
+them. With several compiler processes in the trace, `-pid` can replace the
+inclusive report's `-process` filter to select one invocation.
+
+Keep the command, top functions and useful small exports on the issue. The
+owner can open the same ETL in WPA. Delete the raw trace after inspection and
+export, then clean the issue's scratch when its work is delivered.
