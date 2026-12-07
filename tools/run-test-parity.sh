@@ -64,7 +64,7 @@ run_one() {
 	if [ "$listed" = 1 ]; then outarg=(--test-output-dir "$dir/out"); fi
 	# Any explicit CAMP_HOME belongs to fresh. Let the bootstrap find its own library.
 	if [ "$tool" = "$bootstrap" ]; then
-		(cd "$dir" && env -u CAMP_HOME "$tool" test "$(basename "$build")" "$@" ${outarg[@]+"${outarg[@]}"} >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
+		(cd "$dir" && env -u CAMP_HOME "$tool" test --quiet "$(basename "$build")" "$@" ${outarg[@]+"${outarg[@]}"} >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
 	else
 		(cd "$dir" && "$tool" test "$(basename "$build")" "$@" ${outarg[@]+"${outarg[@]}"} >"$dir/stdout.txt" 2>"$dir/stderr.txt") || status=$?
 	fi

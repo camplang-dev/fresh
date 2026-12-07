@@ -63,7 +63,7 @@ fi
 case "$mode" in
 	*"expected output"*)
 		printf -- '--artifact exec\n' >> "$build"
-		( cd "$(dirname "$build")" && "$tool" run "$(basename "$build")" > "$work/out.txt" 2> "$work/err.txt"; echo "ERRORLEVEL $?" >> "$work/out.txt" )
+		( cd "$(dirname "$build")" && "$tool" run --quiet "$(basename "$build")" > "$work/out.txt" 2> "$work/err.txt"; echo "ERRORLEVEL $?" >> "$work/out.txt" )
 		cat "$work/err.txt" "$work/out.txt" > "$work/actual.txt"
 		if diff -u <(cat "$expected"; [ -z "$(tail -c 1 "$expected")" ] || echo) "$work/actual.txt" > "$work/diff.txt"; then
 			echo "bootstrap-golden: $name: the bootstrap's output equals the expected file"
@@ -71,7 +71,7 @@ case "$mode" in
 			echo "bootstrap-golden: $name: the bootstrap's output differs from the expected file:"; head -60 "$work/diff.txt"
 		fi ;;
 	*"expected errors"*)
-		( cd "$(dirname "$build")" && "$tool" build "$(basename "$build")" 2>&1 | sed "s#$work/##" ) > "$work/diagnostics.txt"
+		( cd "$(dirname "$build")" && "$tool" build --quiet "$(basename "$build")" 2>&1 | sed "s#$work/##" ) > "$work/diagnostics.txt"
 		echo "bootstrap-golden: $name: the bootstrap's diagnostics (file, line, column and message; the expected file follows):"
 		if grep -qE 'error|failed' "$work/diagnostics.txt"; then grep -E 'error|failed' "$work/diagnostics.txt" | cut -c1-220 | head -40; else head -15 "$work/diagnostics.txt" | cut -c1-220; fi
 		echo "--- expected:"; grep -E 'error' "$expected" | cut -c1-220 | head -40 ;;
