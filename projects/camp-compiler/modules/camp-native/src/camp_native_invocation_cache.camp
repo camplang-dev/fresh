@@ -1,0 +1,203 @@
+namespace Camp;
+
+/// Owns an immutable image and its exact byte digest for one native build invocation.
+/// @remarks Views returned by this object borrow its storage. Keep every snapshot supplied to a
+/// [CampNativeLibraryCache] alive until after that cache and its borrowed providers are released.
+public escaped class CampNativeImageSnapshot
+{
+	escaped char[] name;
+	escaped byte[] bytes;
+	fixed char[CAMP_NATIVE_DIGEST_LENGTH] digest;
+
+	CampNativeImageSnapshot(escaped char[] name, escaped byte[] bytes, within this.allocator)
+	{
+		this.name = name;
+		this.bytes = bytes;
+	}
+
+	/// Copies an image once and computes its exact SHA-256 proof; null reports failure.
+	public static escaped CampNativeImageSnapshot* copy(const char[] name, const byte[] bytes, within Allocator* allocator)
+	{
+		char[] keptName = new char[name.length];
+		byte[] keptBytes = new byte[bytes.length];
+		if ((name.length != 0 && keptName.elements == null) || (bytes.length != 0 && keptBytes.elements == null))
+		{
+			delete keptName; delete keptBytes;
+			return null;
+		}
+		for (nuint index = 0; index < name.length; index++) keptName[index] = name[index];
+		for (nuint index = 0; index < bytes.length; index++) keptBytes[index] = bytes[index];
+		CampNativeImageSnapshot* result = new CampNativeImageSnapshot(keptName, keptBytes);
+		if (result == null) { delete keptName; delete keptBytes; return null; }
+		if (!Wstn::computeNativeDigestText(result.bytes, result.digest[..])) { delete result; return null; }
+		return result;
+	}
+
+	/// Releases the owned image and name using their original allocator.
+	public ~CampNativeImageSnapshot()
+	{
+		within (this.allocator) { delete this.name; delete this.bytes; }
+	}
+
+	/// The copied module name, borrowed from this snapshot.
+	public const char[] getName() => this.name;
+	/// The immutable image bytes, borrowed from this snapshot.
+	public const byte[] getBytes() => this.bytes;
+	/// Copies the exact byte digest without reading or hashing the image again.
+	public bool copyDigest(char[] destination)
+	{
+		if (destination.length < CAMP_NATIVE_DIGEST_LENGTH) return false;
+		for (uint index = 0; index < CAMP_NATIVE_DIGEST_LENGTH; index++) destination[index] = this.digest[index];
+		return true;
+	}
+
+	internal bool matches(const CampNativeImage* image) => image != null
+		&& image.bytes.elements == this.bytes.elements && image.bytes.length == this.bytes.length
+		&& image.moduleName.compareTo(this.name) == 0;
+}
+
+internal struct CampNativeLibraryCacheEntry
+{
+	fixed char[CAMP_NATIVE_DIGEST_LENGTH] key;
+	fixed char[CAMP_NATIVE_DIGEST_LENGTH] targetFingerprint;
+	escaped CampNativeLibraryProvider* provider;
+}
+
+/// Retains verified native providers for one synchronous compiler invocation.
+/// @remarks Publication files are still read and checked on every use. Only immutable image proofs and
+/// verified plans are reused. Returned providers are borrowed: callers must not delete them. Snapshots and
+/// any external API/provider bindings used by a request must outlive this cache. This object is not global.
+public escaped class CampNativeLibraryCache
+{
+	fixed CampNativeLibraryCacheEntry[CAMP_NATIVE_IMAGE_LIMIT + 1] entries;
+	uint count;
+
+	/// Creates an empty command-local provider cache.
+	public CampNativeLibraryCache(within this.allocator) { }
+
+	/// Releases dependent plans before the providers they were created from.
+	public ~CampNativeLibraryCache()
+	{
+		within (this.allocator)
+			for (uint index = this.count; index != 0; index--) delete this.entries[index - 1].provider;
+	}
+
+	/// Opens a publication using the supplied owned immutable images; the descriptor borrows this cache.
+	public scoped(detail) CampNativeResult reuse(const CampNativeLibraryCheckRequest* expected,
+		const char[] directory, const char[] inputKey, CampNativeImageSnapshot*[] snapshots,
+		out bool rebuild, out escaped CampNativeLibraryProvider* provider, char[] detail)
+	{
+		provider = null;
+		rebuild = false;
+		if (!campNativeSnapshotsMatch(expected, snapshots)) return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+		CampNativeLibraryProvider* borrowed = null;
+		CampNativeResult result = within (this.allocator) reuseCampNativeCachedLibrary(expected, directory, inputKey,
+			default, out rebuild, out borrowed, detail, this, snapshots);
+		provider = borrowed;
+		return contextCampNativeCacheFailure(result, expected, detail);
+	}
+
+	/// Rechecks a held publication without rehashing immutable source buffers or recreating its plan.
+	public scoped(detail) CampNativeResult recheck(const CampNativeLibraryCheckRequest* expected,
+		const char[] directory, const char[] inputKey, const char[] publication,
+		CampNativeImageSnapshot*[] snapshots, char[] detail)
+	{
+		if (!validCampNativeInputDigest(publication) || !campNativeSnapshotsMatch(expected, snapshots))
+			return campNativeFailure(CampNativeStatus.INVALID_REQUEST);
+		bool rebuild = false;
+		CampNativeLibraryProvider* borrowed = null;
+		CampNativeResult result = within (this.allocator) reuseCampNativeCachedLibrary(expected, directory, inputKey,
+			publication, out rebuild, out borrowed, detail, this, snapshots);
+		if (result.succeeded() && rebuild)
+			result = campNativePublicationPathResult(CampNativeStatus.LIBRARY_REFUSED,
+				"the selected native publication changed during the consumer build", directory, detail);
+		return contextCampNativeCacheFailure(result, expected, detail);
+	}
+
+	internal CampNativeLibraryCacheEntry* find(const char[] key)
+	{
+		for (uint index = 0; index < this.count; index++)
+			if (key.compareTo(this.entries[index].key[..]) == 0) return &this.entries[index];
+		return null;
+	}
+
+	internal bool keep(const char[] key, const char[] manifest, escaped CampNativeLibraryProvider* provider)
+	{
+		Wstn::NativeLibraryManifest parsed;
+		nuint files = 0;
+		nuint exports = 0;
+		if (this.count == this.entries.length || key.length != CAMP_NATIVE_DIGEST_LENGTH
+			|| Wstn::parseNativeLibraryManifest(manifest, out parsed, out files, out exports) != Wstn::NativeManifestStatus.OK
+			|| parsed.targetFingerprint.length != CAMP_NATIVE_DIGEST_LENGTH) return false;
+		CampNativeLibraryCacheEntry* entry = &this.entries[this.count++];
+		for (uint index = 0; index < CAMP_NATIVE_DIGEST_LENGTH; index++)
+		{
+			entry.key[index] = key[index];
+			entry.targetFingerprint[index] = parsed.targetFingerprint[index];
+		}
+		entry.provider = provider;
+		return true;
+	}
+}
+
+bool campNativeSnapshotsMatch(const CampNativeLibraryCheckRequest* request, CampNativeImageSnapshot*[] snapshots)
+{
+	if (request == null || snapshots.length != request.images.length || snapshots.length == 0) return false;
+	for (uint index = 0; index < snapshots.length; index++)
+		if (snapshots[index] == null || !snapshots[index].matches(&request.images[index])) return false;
+	return true;
+}
+
+scoped(detail) CampNativeResult contextCampNativeCacheFailure(unscoped(detail) CampNativeResult result,
+	const CampNativeLibraryCheckRequest* expected, char[] detail)
+{
+	if (result.status != CampNativeStatus.LIBRARY_REFUSED || expected == null) return result;
+	const char[] context = $"native library '{expected.provider}' needed by '{expected.consumer}': {result.detail}";
+	return campNativePublicationPathResult(result.status, result.message, context, detail);
+}
+
+// This key is never persisted. Include every naming/verification input as well as the exact publication.
+internal bool campNativeInvocationKey(const CampNativeLibraryCheckRequest* request, const char[] inputKey,
+	const char[] publication, CampNativeImageSnapshot*[] snapshots, char[] destination)
+{
+	if (!campNativeSnapshotsMatch(request, snapshots)) return false;
+	CampFingerprintHasher hasher = default;
+	hasher.begin(); hasher.appendField("camp-native-invocation 1");
+	hasher.appendField(inputKey); hasher.appendField(publication);
+	hasher.appendField(request.name); hasher.appendField(request.target); hasher.appendField(request.toolchain);
+	hasher.appendField(request.file); hasher.appendField(request.headerPath); hasher.appendField(request.compilerIdentity);
+	hasher.appendField(request.scopeIdentity);
+	hasher.appendField(request.artifact == CampNativeArtifact.STATIC_LIBRARY ? "static" : "shared");
+	for (uint index = 0; index < request.enabledAtoms.length; index++) hasher.appendField(request.enabledAtoms[index]);
+	for (uint index = 0; index < request.images.length; index++)
+	{
+		fixed char[CAMP_NATIVE_DIGEST_LENGTH] digest = default;
+		if (!snapshots[index].copyDigest(digest[..])) return false;
+		hasher.appendField(request.images[index].moduleName); hasher.appendField(digest[..]);
+		CampNativeLibraryProvider* provider = request.images[index].nativeProvider;
+		if (provider != null)
+		{
+			if (!provider.copyPublicationFingerprint(digest[..])) return false;
+			hasher.appendField(digest[..]); hasher.appendField(provider.getNamingScope());
+		}
+		if (request.images[index].api != null) hasher.appendField(request.images[index].api.getScopeIdentity());
+	}
+	hasher.finish(destination);
+	return true;
+}
+
+internal scoped(detail) CampNativeResult checkCampNativeRetainedIntegrity(const CampNativeLibraryCheckRequest* request,
+	CampNativeLibraryCacheEntry* entry, const char[] sourceDigest, char[] detail)
+{
+	Wstn::NativeLibraryFileBytes[] files = stackalloc Wstn::NativeLibraryFileBytes[request.files.length];
+	for (uint index = 0; index < files.length; index++) files[index] = { request.files[index].name, request.files[index].bytes };
+	Wstn::NativeLibraryExpectation expected = { .provider = request.provider, .consumer = request.consumer,
+		.name = request.name, .sourceImage = sourceDigest, .file = request.file, .target = request.target,
+		.targetFingerprint = entry.targetFingerprint[..], .importLibraryRequired = entry.provider.requiresImportLibrary(),
+		.kind = request.artifact == CampNativeArtifact.STATIC_LIBRARY ? "static-library" : "shared-library",
+		.toolchain = request.toolchain, .headerPath = request.headerPath, .header = request.header };
+	Wstn::NativeLibraryCheck checked = Wstn::checkNativeLibraryIntegrity(&expected, request.manifest, request.companion, files);
+	if (checked.succeeded()) return { CampNativeStatus.OK };
+	nuint length = Wstn::writeNativeLibraryDiagnostic(&checked, detail);
+	return campNativeFailure(CampNativeStatus.LIBRARY_REFUSED, default, detail[..length]);
+}
