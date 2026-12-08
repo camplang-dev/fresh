@@ -4,6 +4,7 @@ escaped class CampNativeToolchainSelection
 {
 	escaped string target;
 	bool release;
+	bool forced;
 	Wstn::ToolchainDiscovery* discovery;
 	fixed char[4096] identity;
 	uint identityLength;
@@ -13,6 +14,7 @@ escaped class CampNativeToolchainSelection
 	{
 		this.target = null;
 		this.release = false;
+		this.forced = false;
 		this.discovery = null;
 		this.identityLength = 0;
 		this.next = null;
@@ -31,7 +33,8 @@ escaped class CampNativeToolchainSelection
 /// Owns native toolchain selections for one invocation with an immutable host environment.
 /// @remarks Each exact target and debug/release profile has its own selection. The cache captures the host search
 /// inputs on first use and retains discovery, its child environment and compiler version until destruction.
-/// Create a new cache after changing environment inputs. Nothing is persisted. Keep it alive until every library
+/// Create a new cache after changing environment inputs. An explicit record directory enables project-local
+/// persistence; a restored selection still queries the compiler's version. Keep it alive until every library
 /// environment selected through it and every native build using those environments has finished.
 public escaped class CampNativeToolchainCache
 {
@@ -61,12 +64,14 @@ public escaped class CampNativeToolchainCache
 	}
 
 	CampNativeResult select(const char[] targetName, bool release, const char[] workDirectory,
+		const char[] recordDirectory, bool forceSearch,
 		out escaped CampNativeToolchainSelection* selection)
 	{
 		selection = null;
 		for (CampNativeToolchainSelection* current = this.first; current != null; current = current.next)
-			if (current.release == release && current.target.compareTo(targetName) == 0)
+			if (current.release == release && current.target.compareTo(targetName) == 0 && (!forceSearch || current.forced))
 			{
+				this.persistMissing(current, recordDirectory);
 				selection = current;
 				return { CampNativeStatus.OK };
 			}
@@ -78,7 +83,9 @@ public escaped class CampNativeToolchainCache
 				return campNativeFailure(CampNativeStatus.TARGET_REFUSED);
 			string directory = copyCampNativeText(workDirectory) finally delete;
 			string log = new $"{workDirectory}/compiler-version.txt" finally delete;
-			if (directory == null || log == null)
+			string record = recordDirectory.length == 0 ? null : new $"{recordDirectory}/.camp-toolchain";
+			finally delete record;
+			if (directory == null || log == null || (recordDirectory.length != 0 && record == null))
 				return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
 			IoError error = default;
 			FileSystem.createDirectory(directory, true, catch error);
@@ -91,38 +98,86 @@ public escaped class CampNativeToolchainCache
 			Wstn::ToolchainSearch search = this.host.search();
 			search.scratchDirectory = campNativeText(workDirectory);
 			search.architecture = architecture;
-			Wstn::ToolchainDiscoveryResult found = Wstn::discoverToolchainTools(profile, &search);
-			Wstn::ToolchainDiscovery* tools = found.discovery;
-			if (found.status != Wstn::ToolchainDiscoveryStatus.OK)
-			{
-				delete tools;
-				return campNativeFailure(found.status == Wstn::ToolchainDiscoveryStatus.RESOURCE_LIMIT
-					? CampNativeStatus.RESOURCE_LIMIT : CampNativeStatus.TOOLCHAIN_MISSING);
-			}
 			CampNativeToolchainSelection* result = new CampNativeToolchainSelection();
 			if (result == null)
-			{
-				delete tools;
 				return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
-			}
-			result.discovery = tools;
+			bool kept = false;
+			finally { if (!kept) delete result; }
 			result.target = copyCampNativeText(targetName);
 			result.release = release;
+			result.forced = forceSearch;
+			if (result.target == null) return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
 			const char[] prefix = release ? "release " : "debug ";
 			for (uint index = 0; index < prefix.length; index++)
 				result.identity[index] = prefix[index];
 			uint written = 0;
-			if (result.target == null || !Wstn::queryToolchainCompilerIdentity(profile, tools, campNativeText(log),
-				result.identity[prefix.length..], out written))
+			if (record != null && !forceSearch)
 			{
-				delete result;
-				return campNativeFailure(CampNativeStatus.TOOLCHAIN_FAILED, "the selected C compiler did not report its identity");
+				fixed char[4096] banner = default;
+				uint length = 0;
+				result.discovery = Wstn::restoreToolchainDiscovery(profile, &search, campNativeText(record), banner[..], out length);
+				if (result.discovery != null)
+				{
+					bool same = Wstn::queryToolchainCompilerIdentity(profile, result.discovery, campNativeText(log),
+						result.identity[prefix.length..], out written) && length == written;
+					for (uint index = 0; index < length && same; index++)
+						same = banner[index] == result.identity[prefix.length + index];
+					if (!same)
+					{
+						delete result.discovery;
+						result.discovery = null;
+					}
+				}
+			}
+			if (result.discovery == null)
+			{
+				// Invalidate before a fresh search so an interruption cannot publish a partial replacement.
+				if (record != null && FileSystem.exists(record))
+				{
+					FileSystem.deleteFile(record, catch error);
+					if (error != default) return campNativeFailure(CampNativeStatus.FILE_FAILED);
+				}
+				Wstn::ToolchainDiscoveryResult found = Wstn::discoverToolchainTools(profile, &search);
+				result.discovery = found.discovery;
+				if (found.status != Wstn::ToolchainDiscoveryStatus.OK)
+					return campNativeFailure(found.status == Wstn::ToolchainDiscoveryStatus.RESOURCE_LIMIT
+						? CampNativeStatus.RESOURCE_LIMIT : CampNativeStatus.TOOLCHAIN_MISSING);
+				if (!Wstn::queryToolchainCompilerIdentity(profile, result.discovery, campNativeText(log),
+					result.identity[prefix.length..], out written))
+					return campNativeFailure(CampNativeStatus.TOOLCHAIN_FAILED, "the selected C compiler did not report its identity");
+				if (record != null)
+					Wstn::saveToolchainDiscovery(profile, &search, result.discovery,
+						campNativeText(result.identity[prefix.length..prefix.length + written]), campNativeText(record));
 			}
 			result.identityLength = (uint)prefix.length + written;
 			result.next = this.first;
 			this.first = result;
 			selection = result;
+			kept = true;
 			return { CampNativeStatus.OK };
+		}
+	}
+
+	// Referenced projects can have separate output roots while sharing this invocation's validated selection.
+	void persistMissing(CampNativeToolchainSelection* selection, const char[] directory)
+	{
+		if (directory.length == 0 || this.host == null) return;
+		within (this.allocator)
+		{
+			string record = new $"{directory}/.camp-toolchain" finally delete;
+			string folder = copyCampNativeText(directory) finally delete;
+			if (record == null || folder == null || FileSystem.exists(record)) return;
+			IoError error = default;
+			FileSystem.createDirectory(folder, true, catch error);
+			if (error != default) return;
+			Wstn::ToolchainProfile profile;
+			Wstn::ToolchainArchitecture architecture;
+			if (!Wstn::toolchainProfileForTarget(campNativeText(selection.target), out profile, out architecture)) return;
+			Wstn::ToolchainSearch search = this.host.search();
+			search.architecture = architecture;
+			const char[] prefix = selection.release ? "release " : "debug ";
+			Wstn::saveToolchainDiscovery(profile, &search, selection.discovery,
+				campNativeText(selection.identity[prefix.length..selection.identityLength]), campNativeText(record));
 		}
 	}
 }
@@ -170,6 +225,7 @@ public escaped class CampNativeLibraryEnvironment
 
 	CampNativeResult initialize(ResolvedConfiguration* configuration, Wstn::TargetContext* target,
 		const char[] targetName, const char[] workDirectory, bool release, CampNativeToolchainCache* toolchains,
+		const char[] recordDirectory, bool forceSearch,
 		within Allocator* allocator)
 	{
 		uint importedCount = configuration == null ? 0 : configuration.getImportedAtomCount();
@@ -231,7 +287,7 @@ public escaped class CampNativeLibraryEnvironment
 		}
 		if (toolchains == null)
 			return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
-		return toolchains.select(targetName, release, workDirectory, out this.selection);
+		return toolchains.select(targetName, release, workDirectory, recordDirectory, forceSearch, out this.selection);
 	}
 }
 
@@ -241,11 +297,14 @@ public escaped class CampNativeLibraryEnvironment
 /// - workDirectory: Native build work directory for compiler discovery and version logs.
 /// - environment: Receives the owned selection on success, otherwise null.
 /// - toolchains: Optional invocation cache, which must outlive the returned environment. Null selects independently.
+/// - recordDirectory: Optional project native target folder for saved discovery; empty disables persistence.
+/// - forceSearch: Bypasses saved discovery for rebuild and explicit verification.
 /// @remarks The version query starts the C driver without compiling source. It uses the same selected architecture
 /// and captured child environment as normal native builds. It never runs an output program.
 public CampNativeResult campNativeSelectLibraryEnvironment(const char[] targetName, ResolvedConfiguration* configuration,
 	bool release, const char[] workDirectory, out escaped CampNativeLibraryEnvironment* environment,
 	CampNativeToolchainCache* toolchains = null,
+	const char[] recordDirectory = default, bool forceSearch = false,
 	within Allocator* allocator)
 {
 	environment = null;
@@ -259,7 +318,7 @@ public CampNativeResult campNativeSelectLibraryEnvironment(const char[] targetNa
 	CampNativeLibraryEnvironment* result = new CampNativeLibraryEnvironment();
 	if (result == null)
 		return campNativeFailure(CampNativeStatus.RESOURCE_LIMIT);
-	selected = result.initialize(configuration, target, targetName, workDirectory, release, toolchains);
+	selected = result.initialize(configuration, target, targetName, workDirectory, release, toolchains, recordDirectory, forceSearch);
 	if (!selected.succeeded())
 	{
 		delete result;

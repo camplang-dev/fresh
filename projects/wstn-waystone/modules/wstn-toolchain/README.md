@@ -94,6 +94,12 @@ before any C is written.
   tools. It never changes the parent environment or serializes it into a
   portable plan, manifest, or log. Leaving `architecture` as `NONE` preserves
   caller-supplied direct tool discovery and inherited-environment execution.
+- Callers can save discovery in their project's build output with `saveToolchainDiscovery` and restore it with
+  `restoreToolchainDiscovery`. A record keeps search inputs, tool paths/sizes, the banner and the captured child
+  environment. MSVC also checks its selected installation/toolset and the contents of
+  `Microsoft.VCToolsVersion.default.txt`; modification times are not used. Restoration returns a candidate:
+  the caller must query the compiler in that environment and compare the saved banner. Missing, old, incomplete
+  or changed records miss. This local record is separate from portable plans and published artifacts.
 - A shared-library input is found beside the artifact that uses it: the plan
   adds `-Wl,-rpath,@loader_path` on macOS and `-Wl,-rpath,$ORIGIN` on glibc.
   Deployment copies each shared input next to the artifact. A verified native

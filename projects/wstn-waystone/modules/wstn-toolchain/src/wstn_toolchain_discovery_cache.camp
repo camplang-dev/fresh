@@ -1,0 +1,314 @@
+namespace Wstn;
+
+inline uint TOOLCHAIN_DISCOVERY_RECORD_LIMIT = 4194304;
+
+struct ToolchainDiscoveryRecordWriter
+{
+	List<byte>* bytes;
+	bool valid;
+
+	void word(uint value)
+	{
+		if (!this.valid) return;
+		nuint before = this.bytes.Length;
+		if (before > TOOLCHAIN_DISCOVERY_RECORD_LIMIT - 4) { this.valid = false; return; }
+		for (uint shift = 0; shift < 32; shift += 8) this.bytes.add((byte)(value >> shift));
+		this.valid = this.bytes.Length == before + 4;
+	}
+
+	void field(TargetAotText text)
+	{
+		this.word(text.length);
+		if (!this.valid || text.length > TOOLCHAIN_DISCOVERY_RECORD_LIMIT - this.bytes.Length)
+		{ this.valid = false; return; }
+		nuint before = this.bytes.Length;
+		for (uint index = 0; index < text.length; index++) this.bytes.add((byte)text.bytes[index]);
+		this.valid = this.bytes.Length == before + text.length;
+	}
+}
+
+struct ToolchainDiscoveryRecordReader
+{
+	byte[] bytes;
+	uint cursor;
+	bool valid;
+
+	uint word()
+	{
+		if (!this.valid || this.cursor > this.bytes.length || this.bytes.length - this.cursor < 4)
+		{ this.valid = false; return 0; }
+		uint value = 0;
+		for (uint shift = 0; shift < 32; shift += 8) value |= (uint)this.bytes[this.cursor + shift / 8] << shift;
+		this.cursor += 4;
+		return value;
+	}
+
+	TargetAotText field()
+	{
+		uint length = this.word();
+		if (!this.valid || this.cursor > this.bytes.length || length > this.bytes.length - this.cursor)
+		{ this.valid = false; return default; }
+		TargetAotText text = default;
+		if (length != 0) text = { (const char*)&this.bytes[this.cursor], length };
+		this.cursor += length;
+		return text;
+	}
+}
+
+// The scratch directory is a destination, rather than an input to tool selection.
+TargetAotText toolchainDiscoverySearchField(const ToolchainSearch* search, uint index)
+{
+	switch (index)
+	{
+		case 0: return search.path;
+		case 1: return search.sdkRoot;
+		case 2: return search.wasiSdk;
+		case 3: return search.msvcTarget;
+		case 4: return search.msvcPlatform;
+		case 5: return search.vcVarsAll;
+		case 6: return search.vsInstallDirectory;
+		case 7: return search.vsWhere;
+		default: return search.programFilesX86;
+	}
+}
+
+// A saved MSVC environment must not freeze later changes to compiler flags or developer-prompt inputs.
+string toolchainDiscoveryMsvcHostVariable(uint index)
+{
+	switch (index)
+	{
+		case 0: return "CL";
+		case 1: return "_CL_";
+		case 2: return "LINK";
+		case 3: return "_LINK_";
+		case 4: return "INCLUDE";
+		case 5: return "LIB";
+		case 6: return "LIBPATH";
+		case 7: return "VCINSTALLDIR";
+		case 8: return "VCToolsInstallDir";
+		case 9: return "VCToolsVersion";
+		case 10: return "WindowsSdkDir";
+		default: return "WindowsSDKVersion";
+	}
+}
+
+bool toolchainDiscoveryFileSize(TargetAotText path, out ulong size, within Allocator* allocator)
+{
+	size = 0;
+	if (path.length == 0) return true;
+	if (hasNulByte(path)) return false;
+	char[] name = toolchainCString(path) finally delete;
+	if (name.elements == null || !FileSystem.exists((string)name.elements)
+		|| FileSystem.isDirectory((string)name.elements)) return false;
+	IoError error = default;
+	size = FileSystem.getSize((string)name.elements, catch error);
+	return error == default;
+}
+
+// MSVC's compiler path names both the selected installation and the exact toolset, including developer prompts.
+bool toolchainDiscoveryMsvcParts(TargetAotText compiler, out TargetAotText install, out TargetAotText toolset)
+{
+	install = default;
+	toolset = default;
+	const char[] marker = "vc/tools/msvc/";
+	for (uint start = 1; start + marker.length < compiler.length; start++)
+	{
+		if (compiler.bytes[start - 1] != '/' && compiler.bytes[start - 1] != '\\') continue;
+		bool same = true;
+		for (uint index = 0; index < marker.length && same; index++)
+		{
+			char value = compiler.bytes[start + index];
+			if (value == '\\') value = '/';
+			if (value >= 'A' && value <= 'Z') value = (char)(value + ('a' - 'A'));
+			same = value == marker[index];
+		}
+		if (!same) continue;
+		uint first = start + (uint)marker.length;
+		uint end = first;
+		while (end < compiler.length && compiler.bytes[end] != '/' && compiler.bytes[end] != '\\') end++;
+		if (end == first || end == compiler.length) return false;
+		install = { compiler.bytes, start - 1 };
+		toolset = { &compiler.bytes[first], end - first };
+		return install.length != 0;
+	}
+	return false;
+}
+
+bool toolchainDiscoveryMsvcDefault(TargetAotText install, char[] destination, out uint length, within Allocator* allocator)
+{
+	length = 0;
+	fixed char[TOOLCHAIN_PATH_CAPACITY] path = default;
+	ToolchainTextWriter writer = { &path[0], (uint)path.length };
+	writer.append(install);
+	writer.literal("/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt");
+	if (writer.overflow) return false;
+	TargetAotText file = { &path[0], writer.used };
+	ulong size = 0;
+	if (!toolchainDiscoveryFileSize(file, out size) || size == 0 || size > destination.length) return false;
+	length = readToolchainTextFile(file, destination.elements, (uint)destination.length);
+	return length == size;
+}
+
+/// Saves a successful selection in a caller-chosen project build-output file.
+/// @remarks Includes the search inputs, exact tool paths and sizes, compiler banner, and captured MSVC child
+/// environment. MSVC records also keep the selected installation/toolset and the default-toolset file's contents.
+/// No timestamps are used. False means a new record was not published; callers may continue without a cache.
+public bool saveToolchainDiscovery(ToolchainProfile profile, const ToolchainSearch* search, ToolchainDiscovery* discovery,
+	TargetAotText banner, TargetAotText path, within Allocator* allocator)
+{
+	if (search == null || discovery == null || !discovery.matchesSelection(profile, search.architecture)
+		|| banner.length == 0 || banner.length > 4096 || path.length == 0) return false;
+	List<byte>* data = new List<byte>() finally delete;
+	if (data == null) return false;
+	ToolchainDiscoveryRecordWriter writer = { data, true };
+	writer.word(0x57544331);
+	writer.word(1);
+	writer.word((uint)profile);
+	writer.word((uint)search.architecture);
+	writer.word((uint)search.pathSeparator);
+	for (uint index = 0; index < 9; index++) writer.field(toolchainDiscoverySearchField(search, index));
+	fixed char[TOOLCHAIN_PATH_CAPACITY] currentDirectory = default;
+	nuint directoryLength = Env.getCurrentDirectory(buffer: currentDirectory[..]);
+	if (directoryLength == 0 || directoryLength >= currentDirectory.length) return false;
+	writer.field({ &currentDirectory[0], (uint)directoryLength });
+	if (profile == MSVC)
+	{
+		fixed char[TOOLCHAIN_HOST_CAPACITY] value = default;
+		for (uint index = 0; index < 12; index++)
+		{
+			nuint length = Env.getVariable(toolchainDiscoveryMsvcHostVariable(index), buffer: value[..]);
+			if (length >= value.length) return false;
+			writer.field({ &value[0], (uint)length });
+		}
+	}
+	ToolchainTools tools = discovery.tools();
+	fixed TargetAotText[4] files = { tools.compiler, tools.linker, tools.archiver, tools.importLibrarian };
+	for (uint index = 0; index < files.length; index++) writer.field(files[index]);
+	writer.field(tools.sdkRoot);
+	TargetAotText install = default;
+	TargetAotText toolset = default;
+	fixed char[4096] defaultToolset = default;
+	uint defaultLength = 0;
+	if (profile == MSVC && (!toolchainDiscoveryMsvcParts(tools.compiler, out install, out toolset)
+		|| !toolchainDiscoveryMsvcDefault(install, defaultToolset[..], out defaultLength))) return false;
+	writer.field(install);
+	writer.field(toolset);
+	writer.field({ &defaultToolset[0], defaultLength });
+	for (uint index = 0; index < files.length; index++)
+	{
+		ulong size = 0;
+		if (!toolchainDiscoveryFileSize(files[index], out size)) return false;
+		writer.word((uint)size);
+		writer.word((uint)(size >> 32));
+	}
+	writer.field(banner);
+	wchar[] environment = discovery.environment();
+	if (environment.length > 524288) return false;
+	writer.word((uint)environment.length);
+	for (nuint index = 0; index < environment.length; index++) writer.word((uint)environment[index]);
+	if (!writer.valid) return false;
+	byte[] bytes = data.take();
+	return writeToolchainFile(path, { (const char*)bytes.elements, (uint)bytes.length }) == ToolchainExecutionStatus.OK;
+}
+
+/// Restores a project-local selection only when search inputs, tools and MSVC's default-toolset file still match.
+/// @remarks Null is a cache miss, including missing, old, truncated or changed records. The caller must query the
+/// compiler using this selection's environment and compare that banner with [banner] before accepting the result.
+/// The returned discovery owns its tools and environment independently of the record's bytes.
+public escaped ToolchainDiscovery* restoreToolchainDiscovery(ToolchainProfile profile, const ToolchainSearch* search,
+	TargetAotText path, char[] banner, out uint bannerLength, within Allocator* allocator)
+{
+	bannerLength = 0;
+	ulong size = 0;
+	if (search == null || path.length == 0 || !toolchainDiscoveryFileSize(path, out size)
+		|| size < 20 || size > TOOLCHAIN_DISCOVERY_RECORD_LIMIT) return null;
+	char[] name = toolchainCString(path) finally delete;
+	byte[] bytes = new byte[(nuint)size] finally delete;
+	if (name.elements == null || bytes.elements == null) return null;
+	IoError error = default;
+	FileHandle file = FileHandle.open((string)name.elements, FileAccess.READ, FileMode.OPEN_EXISTING, default, catch error);
+	if (error != default) return null;
+	finally file.close();
+	nuint read = 0;
+	while (read < bytes.length)
+	{
+		nuint copied = 0;
+		file.read(bytes[read..], out copied, catch error);
+		if (error != default || copied == 0) return null;
+		read += copied;
+	}
+	ToolchainDiscoveryRecordReader reader = { bytes, 0, true };
+	if (reader.word() != 0x57544331 || reader.word() != 1 || reader.word() != (uint)profile
+		|| reader.word() != (uint)search.architecture || reader.word() != (uint)search.pathSeparator) return null;
+	for (uint index = 0; index < 9; index++)
+		if (!sameToolchainText(reader.field(), toolchainDiscoverySearchField(search, index))) return null;
+	fixed char[TOOLCHAIN_PATH_CAPACITY] currentDirectory = default;
+	nuint directoryLength = Env.getCurrentDirectory(buffer: currentDirectory[..]);
+	if (directoryLength == 0 || directoryLength >= currentDirectory.length
+		|| !sameToolchainText(reader.field(), { &currentDirectory[0], (uint)directoryLength })) return null;
+	if (profile == MSVC)
+	{
+		fixed char[TOOLCHAIN_HOST_CAPACITY] value = default;
+		for (uint index = 0; index < 12; index++)
+		{
+			nuint length = Env.getVariable(toolchainDiscoveryMsvcHostVariable(index), buffer: value[..]);
+			if (length >= value.length || !sameToolchainText(reader.field(), { &value[0], (uint)length })) return null;
+		}
+	}
+	ToolchainDiscovery* found = new ToolchainDiscovery();
+	if (found == null) return null;
+	bool complete = false;
+	finally { if (!complete) delete found; }
+	if (!found.store(reader.field(), out found.compiler) || !found.store(reader.field(), out found.linker)
+		|| !found.store(reader.field(), out found.archiver) || !found.store(reader.field(), out found.importLibrarian)
+		|| !found.store(reader.field(), out found.sdkRoot)) return null;
+	TargetAotText install = reader.field();
+	TargetAotText toolset = reader.field();
+	TargetAotText recordedDefault = reader.field();
+	ToolchainTools tools = found.tools();
+	if (tools.compiler.length == 0 || tools.linker.length == 0 || tools.archiver.length == 0) return null;
+	if (profile == MSVC)
+	{
+		TargetAotText actualInstall = default;
+		TargetAotText actualToolset = default;
+		fixed char[4096] actualDefault = default;
+		uint length = 0;
+		if (!toolchainDiscoveryMsvcParts(tools.compiler, out actualInstall, out actualToolset)
+			|| !sameToolchainText(install, actualInstall) || !sameToolchainText(toolset, actualToolset)
+			|| !toolchainDiscoveryMsvcDefault(install, actualDefault[..], out length)
+			|| !sameToolchainText(recordedDefault, { &actualDefault[0], length })) return null;
+	}
+	else if (install.length != 0 || toolset.length != 0 || recordedDefault.length != 0) return null;
+	fixed TargetAotText[4] files = { tools.compiler, tools.linker, tools.archiver, tools.importLibrarian };
+	for (uint index = 0; index < files.length; index++)
+	{
+		ulong recorded = reader.word();
+		recorded |= (ulong)reader.word() << 32;
+		ulong actual = 0;
+		if (!toolchainDiscoveryFileSize(files[index], out actual) || actual != recorded) return null;
+	}
+	TargetAotText savedBanner = reader.field();
+	if (savedBanner.length == 0 || savedBanner.length > banner.length) return null;
+	uint characters = reader.word();
+	if (characters > 524288 || (characters != 0 && (profile != MSVC || characters < 2))) return null;
+	if (characters != 0)
+	{
+		List<wchar>* environment = new List<wchar>();
+		if (environment == null) return null;
+		found.adoptEnvironment(environment, null);
+		for (uint index = 0; index < characters; index++)
+		{
+			uint character = reader.word();
+			if (character > 65535 || !reader.valid) return null;
+			environment.add((wchar)character);
+		}
+		if (environment.Length != characters || environment.getItem(characters - 1) != 0
+			|| environment.getItem(characters - 2) != 0) return null;
+	}
+	if (!reader.valid || reader.cursor != bytes.length) return null;
+	found.finishSelection(profile, search.architecture);
+	for (uint index = 0; index < savedBanner.length; index++) banner[index] = savedBanner.bytes[index];
+	bannerLength = savedBanner.length;
+	complete = true;
+	return (escaped)found;
+}
