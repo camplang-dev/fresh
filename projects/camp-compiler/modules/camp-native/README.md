@@ -70,6 +70,11 @@ boundary.
 - `campNativeSelectLibraryEnvironment` evaluates the producer's resolved flag graph against the selected catalog
   target and captures the discovered C compiler's version and debug/release profile. It owns the enabled project
   atom names; target facts stay inside the bridge. Its compiler version query compiles no source and runs no program.
+  An optional `CampNativeToolchainCache` owns selections for one invocation with immutable host environment inputs,
+  separately from each project's flag graph. Exact targets and debug/release profiles have distinct entries. Keep the
+  cache alive through its environments and builds; create a new one after changing environment inputs. A selected
+  environment can be passed to `campNativeBuildTree`, so compilation and publication use the same tools and captured
+  child environment. No selection is persisted, and standalone callers retain independent discovery by default.
 - `campNativePublishLibrary` stages the native files, input record and generated sidecars beside their destinations,
   retains replaced files for rollback, and commits the manifest last. I/O failure or a cancellation poll restores
   prior outputs. The manifest binds the existing C-tree header by relative path and digest; no copy is published
