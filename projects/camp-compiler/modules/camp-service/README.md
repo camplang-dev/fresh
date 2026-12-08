@@ -92,8 +92,10 @@ camp-lowering): the factory's own body asks `begin` whether the call runs, runs 
 implementation body) with a failure slot of its own, and reports the outcome to `end`; a call inside the body
 is followed by a check that returns through the pending cleanups once a nested factory call has interrupted it.
 So every valid declaration shape is covered and no source text is rewritten.
-`CompilationOptions.testFilters` (the `--filter` patterns, one per line) is baked into the generated
-harness: a call that no `parent/child` pattern selects, by its `@testname` value or by that name followed by `.N` (its
+`CompilationTestRunOptions.filters` supplies the current `--filter` patterns, one per line, with
+`overrideFilters` selecting that view even when empty. `CompilationOptions.testFilters` supplies a default for
+source API callers; filters are never baked into the generated harness. A call that no `parent/child` pattern
+selects, by its `@testname` value or by that name followed by `.N` (its
 call number under the parent), reports `filtered` and does not run its body; it still takes part in the numbering of
 repeated names and is left out of the children. Calls are numbered by exact name using growing storage;
 neither names nor call counts have the old fixed cuts. Name records cross the harness log boundary in
