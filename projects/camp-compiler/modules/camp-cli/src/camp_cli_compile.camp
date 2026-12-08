@@ -331,6 +331,21 @@ internal CampCliResult runCampCliWirFileCommand(
 			return { 1, FAILED };
 		break;
 	}
+	if (options.progress != null)
+	{
+		const char[] name = campCliFileName(options.input);
+		string directory = campCliParentPath(options.input) finally delete;
+		if (directory != null)
+			options.progressModule = options.progress.module(name[..(name.length - 4)], directory);
+		campCliProgressStep(options, writers, "up to date");
+	}
+	return runCampCliWirImage(service, options, writers, bytes, references, cancellation);
+}
+
+// Executes a captured, verified root image against the dependencies selected for this invocation.
+internal CampCliResult runCampCliWirImage(CompilerService* service, CampCliOptions* options, CampCliWriters writers,
+	const byte[] bytes, CampCliReferences* references, CancellationToken* cancellation = null, within allocator)
+{
 	fixed CompilerWirFileReference[CAMP_CLI_MAX_COMPILED_REFERENCES] imported = default;
 	for (uint referenceIndex = 0; referenceIndex < references.count; referenceIndex++)
 		imported[referenceIndex] = {
@@ -359,33 +374,26 @@ internal CampCliResult runCampCliWirFileCommand(
 		return { 1, FAILED };
 	}
 	ExecutionSession* session = execution.getSession();
-	if (options.progress != null)
-	{
-		const char[] name = campCliFileName(options.input);
-		string directory = campCliParentPath(options.input) finally delete;
-		if (directory != null)
-			options.progressModule = options.progress.module(name[..(name.length - 4)], directory);
-		campCliProgressStep(options, writers, "up to date");
-	}
 	finishCampCliProgress(options, writers, true);
 	if (options.timing != null) options.timing.phase(CampCliTimingPhase.EXECUTION);
-	ExecutionResult executed = session.start(cancellation);
+	ExecutionResult executed = session.startWithArguments(options.programArguments[..options.programArgumentCount], cancellation);
 	while (executed.getEvent() == PAUSED)
 		executed = session.resume(cancellation);
 	if (!executed.succeeded())
 	{
 		if (executed.getDiagnostic() != CompilerDiagnosticCode.NATIVE_SYMBOL_NOT_FOUND)
 			writeCampCliFailure(writers.error, "execution", executed.status);
-		const char[] trapReason = session.getTrapText();
+		const char[] trapReason = session.getTrapText().length != 0
+			? session.getTrapText() : compilerDiagnosticCodeText(executed.getDiagnostic());
 		if (trapReason.length != 0)
 		{
 			writers.error.write("campc: ");
 			writers.error.write(trapReason);
 			writers.error.newLine();
 		}
-		return { 1, FAILED, 0, default, false, executed.getEvent(), executed.getDiagnostic() };
+		return { 1, executed.status, 0, default, false, executed.getEvent(), executed.getDiagnostic() };
 	}
-	return { (int)executed.getExitCode(), OK };
+	return { (int)executed.getExitCode(), OK, 0, default, false, executed.getEvent(), executed.getDiagnostic() };
 }
 
 /// Finds the function a module exports as `main` (module loading contract 3, rule 6), then a function named
@@ -489,13 +497,22 @@ internal CampCliResult runCampCliCompilationCommand(
 		return { 1, loaded.status };
 	}
 	if (timingModule) options.timing.nameModule(campCliRootModuleName(loaded.graph, universe.getRootBuildPath()));
+	if (options.clean)
+	{
+		CampCliResult cleaned = campCliCleanBuild(options, writers, loaded.graph, universe);
+		delete loaded.graph;
+		delete loaded.diagnostics;
+		delete universe;
+		return cleaned;
+	}
 	// A native build is placed by its target and profile in the output root, so only a `.wir` needs an output file.
-	bool wantsWirOutput = options.command == CampCliCommand.BUILD && options.outputTarget == CampCliOutputTarget.WIR;
+	bool interpretedRun = options.command == CampCliCommand.RUN && options.outputTarget == CampCliOutputTarget.WIR;
+	bool wantsWirOutput = (options.command == CampCliCommand.BUILD || interpretedRun) && options.outputTarget == CampCliOutputTarget.WIR;
 	string defaultOutput = null;
 	if (wantsWirOutput && options.outputPath.length == 0)
 	{
 		defaultOutput = campCliDefaultWirPath(loaded.graph, universe.getRootBuildPath(),
-			campCliOutputAnchor(options), universe.getArtifactFlags());
+			campCliOutputAnchor(options), universe.getArtifactFlags(), options.releaseProfile);
 		if (defaultOutput == null)
 		{
 			writeCampCliFailure(writers.error, "output path", RESOURCE_LIMIT);
@@ -505,6 +522,25 @@ internal CampCliResult runCampCliCompilationCommand(
 			return { 1, RESOURCE_LIMIT };
 		}
 		options.outputPath = defaultOutput;
+		if (options.referencedBuild)
+		{
+			string root = campCliOutputRoot(loaded.graph, universe.getRootBuildPath(), campCliOutputAnchor(options)) finally delete;
+			bool whole = root != null && !campCliTextEquals(root, ".") && !campCliTextEndsWith(root, "/.");
+			IoError reason = default;
+			string selected = campCliSelectProjectWirOutput(defaultOutput, options.referenceCacheRoot,
+				options.input, whole, out reason);
+			delete defaultOutput;
+			defaultOutput = selected;
+			if (selected == null)
+			{
+				writeCampCliOutputFailure(writers.error, "project artifact directory", options.input, reason, FAILED);
+				delete loaded.graph;
+				delete loaded.diagnostics;
+				delete universe;
+				return { 1, FAILED };
+			}
+			options.outputPath = defaultOutput;
+		}
 	}
 	finally delete defaultOutput;
 	// Only a program that runs on this machine needs its native imports selected, and the host decides them.
@@ -540,6 +576,13 @@ internal CampCliResult runCampCliCompilationCommand(
 	// The build fingerprint records what the `.wir` was built from, so a later build can tell whether it is stale.
 	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] buildFingerprint = default;
 	bool fingerprinted = false;
+	CampCliModuleKeys moduleKeys = default;
+	PackageWirIdentity cachedIdentity = default;
+	bool reusableModuleKey = false;
+	string nativeFrontend = null;
+	finally { delete nativeFrontend; }
+	bool nativeCompile = options.outputTarget == CampCliOutputTarget.NATIVE
+		&& (options.command == CampCliCommand.BUILD || options.command == CampCliCommand.RUN);
 	// The compiler binary's identity joins the fingerprint; an unknown compiler never reuses a project `.wir`.
 	fixed char[CAMP_CLI_COMPILER_COMMIT_CAPACITY] compilerCommit = default;
 	nuint compilerCommitLength = 0;
@@ -570,7 +613,7 @@ internal CampCliResult runCampCliCompilationCommand(
 				options.progress.step(writers.error, options.progress.module(loadedModules[index].name, directory), "up to date");
 		}
 	}
-	for (uint moduleIndex = 0; options.command == CampCliCommand.BUILD
+	for (uint moduleIndex = 0; (options.command == CampCliCommand.BUILD || nativeCompile || interpretedRun)
 		&& moduleIndex < loaded.graph.getModuleCount(); moduleIndex++)
 		if (loaded.graph.getModule(moduleIndex).buildPath.compareTo(universe.getRootBuildPath()) == 0)
 		{
@@ -608,6 +651,13 @@ internal CampCliResult runCampCliCompilationCommand(
 			options.session = ownedSession;
 		}
 		CampCliResult prepared = { 1, RESOURCE_LIMIT };
+		if (wantsWirOutput && !options.session.keepWirOutput(options.input, options.outputPath))
+		{
+			delete loaded.graph;
+			delete loaded.diagnostics;
+			delete universe;
+			return { 1, RESOURCE_LIMIT };
+		}
 		if (references != null)
 			prepared = campCliBuildReferences(service, workspace, options, writers, loaded.graph, universe,
 				options.session, references, cancellation, selectionResolved ? selection : null);
@@ -618,22 +668,129 @@ internal CampCliResult runCampCliCompilationCommand(
 			delete universe;
 			return prepared;
 		}
-		if (options.referencedBuild && options.outputTarget == CampCliOutputTarget.WIR
-			&& fingerprinted && options.debugProgram == null)
+		if ((wantsWirOutput || nativeCompile)
+			&& fingerprinted && unknownCompiler.length == 0 && options.debugProgram == null)
+		{
+			for (uint module = 0; module < loaded.graph.getModuleCount(); module++)
+				if (campCliTextEquals(loaded.graph.getModule(module).buildPath, universe.getRootBuildPath()))
+				{
+					reusableModuleKey = campCliComputeModuleKeys(loaded.graph, inputs.inputs[..inputs.count], module,
+						options, references, compilerCommit[..compilerCommitLength], buildFingerprint[..], &moduleKeys);
+					break;
+				}
+		}
+		if (nativeCompile && reusableModuleKey && selectionResolved && options.debugProgram == null)
+		{
+			IoError reason = default;
+			nativeFrontend = campCliNativeFrontendPath(loaded.graph, universe, options, selection.configuration,
+				&moduleKeys, out reason);
+			if (nativeFrontend == null)
+			{
+				writeCampCliOutputFailure(writers.error, "native frontend directory", options.input, reason, FAILED);
+				delete loaded.graph;
+				delete loaded.diagnostics;
+				delete universe;
+				return { 1, FAILED };
+			}
+			if (campCliWirBuildRecordMatches(nativeFrontend, &moduleKeys, options.rebuild, out cachedIdentity)
+				&& campCliReferenceStaleReason(nativeFrontend, moduleKeys.compile[..]).length == 0)
+			{
+				CampCliBinaryReadResult cached = readCampCliBinaryFile(nativeFrontend);
+				finally delete cached.bytes;
+				if (cached.status == OK)
+				{
+					string root = campCliOutputRoot(loaded.graph, universe.getRootBuildPath(), campCliOutputAnchor(options)) finally delete;
+					string name = copyCampCliText(campCliRootModuleName(loaded.graph, universe.getRootBuildPath())) finally delete;
+					const char[] link = campCliRootLinkKind(loaded.graph, universe.getRootBuildPath());
+					CampNativeArtifact artifact = options.nativeReference != null ? options.nativeReference.getArtifact()
+						: campCliTextEquals(link, "static") ? CampNativeArtifact.STATIC_LIBRARY
+						: campCliTextEquals(link, "shared") ? CampNativeArtifact.SHARED_LIBRARY : CampNativeArtifact.EXECUTABLE;
+					delete loaded.graph;
+					delete loaded.diagnostics;
+					delete universe;
+					if (root == null || name == null)
+						return { 1, RESOURCE_LIMIT };
+					bool run = options.command == CampCliCommand.RUN;
+					if (run && (uint)cachedIdentity.getEntrySymbol() == 0)
+					{
+						writers.error.write("campc: root module does not declare int main()");
+						writers.error.newLine();
+						return { 1, FAILED };
+					}
+					campCliProgressStep(options, writers, "reuse WIR");
+					CampCliResult built = buildCampCliRootImageCTree(cached.bytes, selection.configuration, options,
+						writers, root, name, artifact, run, buildFingerprint[..], references);
+					return { built.exitCode, built.status, 0, cachedIdentity, true };
+				}
+			}
+			if (!campCliInvalidateWirBuildRecord(nativeFrontend))
+			{
+				writeCampCliFailure(writers.error, "native frontend record invalidation", FAILED);
+				delete loaded.graph;
+				delete loaded.diagnostics;
+				delete universe;
+				return { 1, FAILED };
+			}
+		}
+		if (wantsWirOutput
+			&& reusableModuleKey && options.debugProgram == null)
 		{
 			// Reuse that cannot be proved must not happen (contract section 9): an unknown compiler rebuilds.
-			const char[] reason = unknownCompiler.length != 0 ? unknownCompiler
-				: campCliReferenceStaleReason(options.outputPath, buildFingerprint[..CAMP_FINGERPRINT_TEXT_LENGTH]);
+			const char[] reason = campCliWirBuildRecordMatches(options.outputPath, &moduleKeys, options.rebuild, out cachedIdentity)
+				? campCliReferenceStaleReason(options.outputPath, moduleKeys.compile[..]) : "the build record does not match";
 			if (reason.length == 0)
 			{
+				IoError ownershipReason = default;
+				if (!campCliClaimWirBuildOutput(options, loaded.graph, universe, defaultOutput != null, out ownershipReason))
+				{
+					writeCampCliOutputFailure(writers.error, "build ownership", options.outputPath, ownershipReason, FAILED);
+					delete loaded.graph;
+					delete loaded.diagnostics;
+					delete universe;
+					return { 1, FAILED };
+				}
 				if (timingModule) options.timing.reuseModule();
 				campCliProgressStep(options, writers, "up to date");
 				delete loaded.graph;
 				delete loaded.diagnostics;
 				delete universe;
-				return { 0, OK };
+				if (interpretedRun)
+				{
+					CampCliBinaryReadResult cached = readCampCliBinaryFile(options.outputPath);
+					finally delete cached.bytes;
+					if (cached.status != OK || !campCliWirBuildRecordMatches(options.outputPath, &moduleKeys,
+						options.rebuild, out cachedIdentity, cached.bytes))
+					{
+						writeCampCliFailure(writers.error, "cached run image changed", FAILED);
+						return { 1, FAILED };
+					}
+					return runCampCliCachedProgram(service, options, writers, cached.bytes, references, cachedIdentity, cancellation);
+				}
+				return { 0, OK, 0, cachedIdentity, true };
 			}
 		}
+	}
+	if (wantsWirOutput
+		&& options.debugProgram == null)
+	{
+		IoError reason = default;
+		if (!campCliClaimWirBuildOutput(options, loaded.graph, universe, defaultOutput != null, out reason))
+		{
+			writeCampCliOutputFailure(writers.error, "build ownership", options.outputPath, reason, FAILED);
+			delete loaded.graph;
+			delete loaded.diagnostics;
+			delete universe;
+			return { 1, FAILED };
+		}
+	}
+	if (wantsWirOutput
+		&& options.debugProgram == null && !campCliInvalidateWirBuildRecord(options.outputPath))
+	{
+		delete loaded.graph;
+		delete loaded.diagnostics;
+		delete universe;
+		writeCampCliFailure(writers.error, "build record invalidation", FAILED);
+		return { 1, FAILED };
 	}
 	// Generic call substitutions are already retained in the service semantic
 	// projection; the CLI remains a thin build/run client of that same artifact.
@@ -717,6 +874,8 @@ internal CampCliResult runCampCliCompilationCommand(
 		return { 0, OK };
 	}
 	Compilation* compilation = compiled.getCompilation() finally delete;
+	if (nativeCompile)
+		options.nativeFrontendRecompiled = true;
 	if (options.command == CampCliCommand.TEST)
 	{
 		string testDirectory = campCliParentPath(campCliOutputAnchor(options)) finally delete;
@@ -762,23 +921,65 @@ internal CampCliResult runCampCliCompilationCommand(
 			writers.error.newLine();
 			return { 1, FAILED };
 		}
+		const char[] frontendPath = default;
+		const CampCliModuleKeys* frontendKeys = null;
+		if (nativeFrontend != null)
+		{
+			frontendPath = nativeFrontend;
+			frontendKeys = &moduleKeys;
+		}
 		CampCliResult built = buildCampCliCTree(compilation, options, writers, outputRoot, moduleName, rootArtifact, running,
-			fingerprinted ? buildFingerprint[..CAMP_FINGERPRINT_TEXT_LENGTH] : default, references);
+			fingerprinted ? buildFingerprint[..CAMP_FINGERPRINT_TEXT_LENGTH] : default, references,
+			frontendPath, frontendKeys);
 		if (running)
 			return { built.exitCode, built.status, 0, identity, true };
 		if (built.exitCode == 0)
 			built = { 0, OK, 0, identity, true };
 		return built;
 	}
-	if (options.command == CampCliCommand.BUILD)
+	if (options.command == CampCliCommand.BUILD || interpretedRun)
 	{
 		CampCliResult written = writeCampCliModuleWir(compilation, options, writers, moduleName,
-			fingerprinted ? buildFingerprint[..CAMP_FINGERPRINT_TEXT_LENGTH] : default);
+			reusableModuleKey ? moduleKeys.compile[..]
+				: fingerprinted ? buildFingerprint[..CAMP_FINGERPRINT_TEXT_LENGTH] : default);
+		if (written.exitCode == 0 && reusableModuleKey
+			&& !campCliWriteWirBuildRecord(options.outputPath, &moduleKeys, identity))
+		{
+			writeCampCliFailure(writers.error, "build record publication", FAILED);
+			return { 1, FAILED };
+		}
+		if (written.exitCode == 0 && interpretedRun)
+		{
+			CampCliBinaryReadResult image = readCampCliBinaryFile(options.outputPath);
+			finally delete image.bytes;
+			if (image.status != OK)
+			{
+				writeCampCliFailure(writers.error, "run image", FAILED);
+				return { 1, FAILED };
+			}
+			return runCampCliCachedProgram(service, options, writers, image.bytes, references, identity, cancellation);
+		}
 		if (written.exitCode == 0)
 			written = { 0, OK, 0, identity, true };
 		return written;
 	}
 	return runCampCliCompiledProgram(compilation, options, writers, cancellation, identity);
+}
+
+
+internal CampCliResult runCampCliCachedProgram(CompilerService* service, CampCliOptions* options,
+	CampCliWriters writers, const byte[] image, CampCliReferences* references, PackageWirIdentity identity,
+	CancellationToken* cancellation, within allocator)
+{
+	if ((uint)identity.getEntrySymbol() == 0)
+	{
+		writers.error.write("campc: root module does not declare int main()\n");
+		return { 1, FAILED };
+	}
+	CampCliResult result = runCampCliWirImage(service, options, writers, image, references, cancellation);
+	result.identity = identity;
+	result.hasPackageWirIdentity = true;
+	return result;
 }
 
 // Runs an already compiled program after build and publication decisions are complete.

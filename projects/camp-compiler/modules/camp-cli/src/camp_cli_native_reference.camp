@@ -16,6 +16,7 @@ internal escaped class CampCliNativeReference
 	CampNativeArtifact artifact;
 	uint scopeDepth;
 	bool ready;
+	bool pendingPublication;
 	fixed CampNativeImage[CAMP_NATIVE_IMAGE_LIMIT] imageViews;
 	fixed CampNativeImageSnapshot*[CAMP_NATIVE_IMAGE_LIMIT] imageSnapshots;
 	fixed CampCliNativeReference*[CAMP_NATIVE_IMAGE_LIMIT] imageProviders;
@@ -32,7 +33,10 @@ internal escaped class CampCliNativeReference
 	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] publication;
 	CampNativeLibraryEnvironment* environment;
 	escaped CampNativeLibraryProvider* provider;
+	escaped CampNativeLibraryProvider* pendingProvider;
 	escaped CampNativeLibraryCache* providerCache;
+
+	internal CampNativeLibraryEnvironment* getEnvironment() => this.environment;
 
 	internal CampCliNativeReference(const char[] key, const char[] buildPath, CampNativeArtifact artifact,
 		const char[] consumer, uint scopeDepth,
@@ -148,7 +152,8 @@ internal escaped class CampCliNativeReference
 
 	internal CampNativeResult prepare(const CampNativeImage[] images, const char[] name, const char[] outputRoot,
 		const char[] tree, const char[] target, bool release, ResolvedConfiguration* configuration,
-		const char[] buildFingerprint, CampCliBuildSession* session)
+		const char[] buildFingerprint, CampCliBuildSession* session, bool cacheDirectory = false,
+		const char[] linkInputs = default)
 	{
 		if (!this.keepImages(images, session))
 			return { CampNativeStatus.RESOURCE_LIMIT };
@@ -159,7 +164,8 @@ internal escaped class CampCliNativeReference
 			this.name = copyCampCliText(name);
 			this.target = copyCampCliText(target);
 			CampNativeResult placement = default;
-			this.directory = campCliNativeDirectory(outputRoot, configuration, target, release, this.artifact, &placement);
+			this.directory = cacheDirectory ? copyCampCliText(outputRoot)
+				: campCliNativeDirectory(outputRoot, configuration, target, release, this.artifact, &placement);
 			if (this.directory == null)
 				return { placement.status, placement.message, this.target };
 			this.file = campCliNativeArtifactFileName(name, this.artifact, target);
@@ -171,7 +177,8 @@ internal escaped class CampCliNativeReference
 			if (this.runtime == null)
 				return { CampNativeStatus.RESOURCE_LIMIT };
 			this.header = campCliNativeHeaderReference(outputRoot, this.directory, header);
-			string work = new $"{this.directory}/build" finally delete;
+			string work = campCliNativeToolWorkDirectory(outputRoot, this.directory, configuration, target,
+				release, this.artifact, name) finally delete;
 			if (this.header == null || work == null)
 				return { CampNativeStatus.INVALID_REQUEST };
 			CampNativeResult selected = campNativeSelectLibraryEnvironment(target, configuration, release, work,
@@ -179,7 +186,7 @@ internal escaped class CampCliNativeReference
 			if (!selected.succeeded())
 				return selected;
 			if (!campCliNativeLibraryInputKey(this.imageViews[..this.imageCount], this.artifact,
-				buildFingerprint, target, this.environment, this.inputKey[..]))
+				buildFingerprint, target, this.environment, this.inputKey[..], linkInputs))
 				return { CampNativeStatus.RESOURCE_LIMIT };
 			fixed char[CAMP_CLI_SOURCEFILE_PATH_CAPACITY] current = default;
 			nuint length = Env.getCurrentDirectory(buffer: current[..]);
@@ -192,7 +199,7 @@ internal escaped class CampCliNativeReference
 	}
 
 	internal CampNativeResult redirect(const char[] outputRoot, const char[] tree, bool release,
-		ResolvedConfiguration* configuration, const char[] buildFingerprint)
+		ResolvedConfiguration* configuration, const char[] buildFingerprint, const char[] linkInputs = default)
 	{
 		if (this.ready || this.publicDirectory == null)
 			return { CampNativeStatus.INVALID_REQUEST };
@@ -212,7 +219,7 @@ internal escaped class CampCliNativeReference
 				: campCliNativeHeaderReference(outputRoot, this.directory, publicHeader);
 			if (this.directory == null || this.runtime == null || this.header == null)
 				return { CampNativeStatus.RESOURCE_LIMIT };
-			string work = new $"{this.directory}/build" finally delete;
+			string work = new $"{this.directory}/build/{this.name}" finally delete;
 			if (work == null)
 				return { CampNativeStatus.RESOURCE_LIMIT };
 			CampNativeResult selected = campNativeSelectLibraryEnvironment(this.target, configuration, release, work,
@@ -221,20 +228,36 @@ internal escaped class CampCliNativeReference
 				return selected;
 			fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] key = default;
 			if (!campCliNativeLibraryInputKey(this.imageViews[..this.imageCount], this.artifact, buildFingerprint,
-				this.target, this.environment, key[..]) || !campCliTextEquals(key[..], this.inputKey[..]))
+				this.target, this.environment, key[..], linkInputs) || !campCliTextEquals(key[..], this.inputKey[..]))
 				return { CampNativeStatus.LIBRARY_REFUSED, "the selected native toolchain changed during the consumer build" };
 		}
 		return { CampNativeStatus.OK };
 	}
 
-	internal CampNativeResult open(out bool rebuild, char[] detail)
+	internal CampNativeResult open(out bool rebuild, char[] detail, bool adopt = true)
 	{
 		rebuild = false;
 		if (this.ready) return this.recheck(detail);
+		if (!this.pendingPublication && this.ownOutputsMissing())
+		{
+			rebuild = true;
+			return { CampNativeStatus.OK };
+		}
 		CampNativeLibraryProvider* provider = null;
-		CampNativeResult checked = this.read(out rebuild, out provider, detail);
+		const char[] expected = default;
+		if (this.pendingPublication)
+			expected = this.publication[..];
+		CampNativeResult checked = this.read(out rebuild, out provider, detail, expected);
 		if (!checked.succeeded() || rebuild)
 			return checked;
+		if (provider == null || !provider.copyPublicationFingerprint(this.publication[..]))
+			return { CampNativeStatus.LIBRARY_REFUSED };
+		if (!adopt)
+		{
+			this.pendingProvider = provider;
+			this.pendingPublication = true;
+			return checked;
+		}
 		within (this.ownerAllocator)
 		{
 			this.provider = provider;
@@ -247,7 +270,69 @@ internal escaped class CampCliNativeReference
 				return { CampNativeStatus.RESOURCE_LIMIT };
 		}
 		this.ready = true;
+		this.pendingPublication = false;
+		this.pendingProvider = null;
 		return { CampNativeStatus.OK };
+	}
+
+	// A producer may replace its own preflight result; a provider already handed to a consumer stays immutable.
+	internal bool beginBuild()
+	{
+		if (this.ready)
+			return false;
+		this.pendingPublication = false;
+		this.pendingProvider = null;
+		return true;
+	}
+
+	bool ownOutputsMissing()
+	{
+		within (this.ownerAllocator)
+		{
+			const char[] mode = this.artifact == CampNativeArtifact.STATIC_LIBRARY ? "static" : "shared";
+			string manifestPath = new $"{this.directory}/{this.name}.{mode}.manifest" finally delete;
+			string headerPath = campCliJoinPath(this.directory, this.header) finally delete;
+			string inputsPath = new $"{this.directory}/{this.name}.{mode}.inputs" finally delete;
+			if (manifestPath == null || headerPath == null || inputsPath == null)
+				return false;
+			if (!FileSystem.exists(manifestPath) || !FileSystem.exists(headerPath) || !FileSystem.exists(inputsPath))
+				return true;
+			IoError reason = default;
+			string inputs = campCliReadOwned(inputsPath, out reason) finally delete;
+			if (inputs == null || reason != default)
+				return false;
+			if (!campNativeCheckLibraryInputRecord(inputs).succeeded())
+				return true;
+			CampCliBinaryReadResult read = readCampCliBinaryFile(manifestPath);
+			finally delete read.bytes;
+			if (read.status != OK)
+				return false;
+			const char[] text = { .elements = (const char*)read.bytes.elements, .length = read.bytes.length };
+			Wstn::NativeLibraryManifest manifest;
+			nuint files = 0;
+			nuint exports = 0;
+			if (Wstn::parseNativeLibraryManifest(text, out manifest, out files, out exports) != Wstn::NativeManifestStatus.OK)
+				return false;
+			for (uint index = 0; index < files; index++)
+			{
+				const char[] role;
+				const char[] name;
+				const char[] digest;
+				if (!Wstn::findNativeLibraryFile(text, index, out role, out name, out digest)
+					|| name.length == 0 || campCliTextEquals(name, ".") || campCliTextEquals(name, ".."))
+					return false;
+				for (nuint character = 0; character < name.length; character++)
+					if (campCliPathSeparator(name[character]) || name[character] == ':' || name[character] == '\0'
+						|| name[character] == '\r' || name[character] == '\n')
+						return false;
+				string path = campCliJoinPath(this.directory, name) finally delete;
+				if (path == null)
+					return false;
+				if (!FileSystem.exists(path))
+					return true;
+			}
+		}
+		return false;
 	}
 
 	internal CampNativeResult recheck(char[] detail)
@@ -276,8 +361,13 @@ internal escaped class CampCliNativeReference
 		if (campCliCompilerIdentity(compilerIdentity[..], out compilerLength).length == 0)
 			request.compilerIdentity = compilerIdentity[..compilerLength];
 		if (publication.length != 0)
-			return this.providerCache.recheck(&request, this.directory, this.inputKey[..], publication,
+		{
+			CampNativeResult checked = this.providerCache.recheck(&request, this.directory, this.inputKey[..], publication,
 				this.imageSnapshots[..this.imageCount], detail);
+			if (checked.succeeded())
+				provider = this.ready ? this.provider : this.pendingProvider;
+			return checked;
+		}
 		CampNativeLibraryProvider* borrowed = null;
 		CampNativeResult result = this.providerCache.reuse(&request, this.directory, this.inputKey[..],
 			this.imageSnapshots[..this.imageCount], out rebuild, out borrowed, detail);
@@ -386,6 +476,7 @@ internal CampCliResult campCliSelectNativeProject(const CampCliNativeProjectRequ
 	project.referencedBuild = true;
 	project.debugProgram = null;
 	project.nativeReference = null;
+	project.nativeCacheDirectory = false;
 	char[] flagText = new char[65536] finally delete;
 	if (artifact == CampNativeArtifact.STATIC_LIBRARY)
 	{

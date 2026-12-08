@@ -114,14 +114,17 @@ is `campCliVersionNumber()` in `src/camp_cli_compiler_identity.camp` (`0.1.0-bet
 `campc.stamp` beside the compiler (`tools/stamp-compiler.sh`; `+dirty` is kept), and `dev` when there is no stamp or it
 says `unknown`. `campc help` lists the option.
 
-`build`, `run`, `test` and `cover` print progress to standard error as steps start: local `HH:mm:ss`, the
+`build`, `rebuild` and `clean` print progress by default. `run`, `test` and `cover` print it only with
+`--verbose` (`-v`). Progress goes to standard error as steps start: local `HH:mm:ss`, the
 artifact's module name, and `compile`, `generate C`, `C compiler (N files)`, `archive`, `link`, `run tests`, or
 `up to date`. One file uses `(1 file)`. The last line says `done in 1.2s` or `failed after 1.2s`; a failure
 before any step has no last line. `run` prints its build summary before the program starts, so the program's
 exit status does not turn a successful build into a failed build summary. Tests print the summary after results.
 Same-named results acquire their artifact-directory suffix when the second one appears. `--quiet` (`-q`)
 suppresses progress and the summary throughout project references; diagnostics, test results and program output
-are preserved. Editor and package clients request quiet when invoking the build library internally.
+are preserved. `--verbose` also prints generated-file notices; `-q -v` keeps those notices while hiding progress.
+The root command controls presentation throughout its project references. Editor and package clients request
+quiet when invoking the build library internally.
 
 `build`, `run`, `test` and `cover` accept `--timing`, off by default. The final report goes to standard error,
 starting `Timing: cli ... <seconds>s success` (or `failed`), followed by each module's load, parse, bind, lower and
@@ -148,8 +151,8 @@ publications for the consumer's target and profile. Static edges retain the
 scope's final symbolic flag formulas. A shared edge starts a separate scope and
 binds the producer's selected companion; private dependencies and flags stay
 inside that scope. Unchanged valid publications are reused before C-tree
-regeneration. Changed tracked inputs rebuild, while unchanged damaged
-publications are refused with an explicit producer-build recovery instruction.
+regeneration. Changed own code or dependency APIs require compilation; changed
+link inputs require linking. Unchanged damaged publications are refused with an explicit producer-build recovery instruction.
 The selected closure is checked again immediately before linker and archiver
 children. Shared runtime files are copied beside the executable. This runtime
 copying and the current runtime search-path policy are temporary until after the B10N gate.
@@ -205,19 +208,21 @@ their installation root. Bundled Std uses the compiler installation's
 cache path below the working directory is used. Path-based WIR references use
 `<consumer output root>/cache/w/<provider identity>/`; the identity hashes
 the original path and module name, with all 256 bits encoded in case-insensitive
-Base32 to keep path overhead down. Each cache root contains the usual native
-target/profile folders and `c99[_flags]/<module-name>/` tree with its canonical
-header. Package sources, payloads and locks are not build outputs.
-An unchanged damaged cache refuses reuse. Rebuild a source producer explicitly;
+Base32 to keep path overhead down. This identity also distinguishes the target,
+profile and artifact kind, so that hash directory is the artifact directory.
+Installed package and bundled-library caches keep the usual native target/profile folders.
+The native C tree and canonical header are under `build/src/<module-name>/`.
+Package sources, payloads and locks are not build outputs.
+An unchanged damaged native publication refuses reuse. Rebuild a source producer explicitly;
 for a fixed portable image, remove its derived cache directory and rebuild the
 consumer. The original image and package payload stay intact.
 
-`run` sends the same in-memory project result to the compiler service, selects
-the host target, creates one persistent in-memory Waystone
-execution session, starts it, and resumes the same session through paused
-events until `int main()` or `int main(int)` completes. It does not serialize
-and reread the portable artifact, invoke a C compiler, or launch a Waystone
-process. The whole language the compiler lowers is runnable; a source error, an
+An interpreted `run` builds or reuses the root project's portable WIR by the same compile-key rules as
+`build`. Its build record checks the captured image's content before reuse, and the current invocation
+supplies the selected dependency images. The compiler service selects the host target, creates one
+persistent in-memory Waystone execution session, starts it with the program arguments, and resumes
+that same session through paused events until the entry completes. This invokes no C compiler or
+Waystone process. The whole language the compiler lowers is runnable; a source error, an
 unsupported entry signature or a target that lacks a capability produces
 structured compiler diagnostics before an artifact or session is published.
 
@@ -255,12 +260,12 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   Native flag suffixes use the selected target's facts when comparing final values with their defaults.
   It is `lib<name>.a` (`<name>.lib` for Windows), `lib<name>.dylib` or
   `lib<name>.so` (`<name>.dll`, with its import library `<name>.lib`). Its one public header is
-  `bin/c99[_<flags>]/<name>/<name>.h`, with no copy in either binary folder. Package the desired binary with that header.
+  `build/src/<name>/<name>.h` inside that artifact directory, with no copy beside the binary. Package the desired binary with that header.
   For a static C consumer, uppercase the module name, replace non-ASCII letters/digits with `_`, prefix `_` for a
   leading digit and append `_STATIC`; define that macro before including the header.
   Windows shared imports are the default. The generated build instructions name the exact flag.
   This header location and `<NAME>_STATIC` convention are temporary until after the B10N gate.
-  Libraries retain their portable source image at `bin/<name>.wir` and publish matching `<name>.static.wir` /
+  Libraries retain their portable source image at `build/<name>.wir` inside the artifact directory and publish matching `<name>.static.wir` /
   `<name>.shared.wir` companions and `.manifest` sidecars beside the native files. The manifest identifies the exact
   source, selected target/flags, C compiler/profile, native file bytes and relative canonical-header path/digest.
   The `.inputs` sidecar binds tracked producer inputs to that manifest and header. Publication stages the native
@@ -276,19 +281,41 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   that names `campc run`, which runs the program without one. Not available yet (B10N.8): a target other than the host's,
   `--arg`, `-f`, and `test` and `cover` for any native target.
 
-The output root is `bin` beside the build file, or the build file's `--out-dir`; it holds only generated files and is safe to
-delete. Every target has a folder in it, named as the bootstrap names artifact folders:
+The output root is `bin` beside the build file, or the build file's `--out-dir`. `clean` removes the compiler's
+owned results while preserving files the user placed there. Every target has a folder in it, named as the
+bootstrap names artifact folders:
 
-- `bin/wir[_<flags>]/` holds the portable WIR: `NAME.wir` of the root and, beside it, the `.wir` of each project it references
-  (`build` with no `-o`). The `<flags>` part is the one of the C tree's folder, read from the final configuration of the whole
-  build before anything is compiled, because the referenced projects' up-to-date check reads their previous `.wir` there. Camp
-  has no profile yet, so there is no profile part. `-o` still names one file, and the referenced projects' images then go beside it.
+- `bin/wir[_<flags>][_static|_shared]_<PROFILE>/` holds a project's portable `NAME.wir`
+  when `build` has no `-o`, and the ordinary root image reused by interpreted `run`. Each project reference keeps its own result beside its own build file,
+  with its selected configuration and profile. `-o` names only the root project's output.
+  A read-only project artifact directory uses a derived cache under the root project's output root.
 - `bin/c99[_<flags>]/<name>/` holds each module's C tree and `bin/<target>[_<flags>]_<PROFILE>/` the native program, as above.
-- `campc run` and `campc test` keep the `.wir` of the projects they build in `bin/references/`, and write test files to
+- `campc run` and `campc test` use referenced projects' own portable artifact directories, and write test files to
   `bin/wir[_<flags>][_static|_shared]_DEBUG_TEST/` (`campc cover`: `..._DEBUG_COVER/`; see "Artifact directory").
 
-A direct output folder (`--out-dir path/.`) has no shared root: the `.wir` files go in that folder (`NAME.wir` and the referenced
-projects'), the program too, and the C tree in its `build/src/`.
+A direct output folder (`--out-dir path/.`) has no shared root: the project's `NAME.wir`
+and program go in that folder. Native work is separated by target,
+flags, artifact kind and profile under `build/`; each work directory holds its
+C tree in `src/<name>/`. Standalone C99 delivery keeps its own tree under
+`build/c99[_<flags>]/<name>/`.
+
+Compilation reuse has a key for the module's own sources, compiler program identity, target, configuration and
+dependencies' published Camp APIs. Documentation and private dependency bodies do not change that API key;
+declaration order remains significant. A separate complete-input key lets `rebuild` recompile a consumer after
+a transitive body change. An ordinary `build` recompiles that dependency and relinks programs without compiling
+unchanged consumers. Static archives contain their own objects and are not rewritten for dependency body changes.
+
+Native frontend WIR, object compilation and linking have separate checked success records. A missing or invalid
+object record recompiles; a missing final output or invalid link record relinks with the retained valid objects.
+Shared-runtime copies are checked by content even when compilation and linking are reused, including beside an
+explicit `-o` executable. Private producer input records may be discarded before provider selection; a damaged
+publication or a change to an already selected provider still fails the build.
+
+Ownership is recorded separately in `.camp-owned` before output files are written. Success records are invalidated
+before replacing their outputs and published after success. `clean` reads the project-reference graph without
+compiling sources and removes every owned target/profile variant unless the command line explicitly selects a
+target. It does not implicitly clean installed packages or bundled libraries. Cleaning a bundled library's own
+project also removes its derived installation cache.
 
 `-p`/`--profile DEBUG|RELEASE` (default `DEBUG`) is the profile of the C toolchain for a native program, and ends its folder's
 name. `--target host` no longer means "interpret on this machine".

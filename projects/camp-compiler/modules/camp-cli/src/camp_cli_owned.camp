@@ -1,0 +1,382 @@
+namespace Camp;
+
+// Compatible with bootstrap's append-only ownership list. Success/cache records are separate.
+inline uint CAMP_CLI_OWNED_LIMIT = 8 * 1024 * 1024;
+
+bool campCliOwnedPrefix(const char[] text, const char[] prefix)
+{
+	if(text.length < prefix.length) return false;
+	for(nuint i=0;i<prefix.length;i++) if(text[i]!=prefix[i]) return false;
+	return true;
+}
+
+bool campCliOwnedTargetEquals(const char[] left, const char[] right)
+{
+	if(left.length!=right.length)return false;
+	for(nuint i=0;i<left.length;i++)
+	{
+		char a=left[i];char b=right[i];
+		if(a>='A' && a<='Z')a=(char)(a+('a'-'A'));
+		if(b>='A' && b<='Z')b=(char)(b+('a'-'A'));
+		if(a!=b)return false;
+	}
+	return true;
+}
+
+bool campCliOwnedFileEquals(const char[] left, const char[] right) => configured(OS_WINDOWS)
+	? campCliOwnedTargetEquals(left,right) : campCliTextEquals(left,right);
+
+bool campCliOwnedName(const char[] name)
+{
+	if(name.length==0 || campCliTextEquals(name,".") || campCliTextEquals(name,".."))return false;
+	for(nuint i=0;i<name.length;i++)
+		if(name[i]=='/' || name[i]=='\\' || name[i]=='\r' || name[i]=='\n' || name[i]=='\0')return false;
+	return true;
+}
+
+bool campCliOwnedLine(const char[] text, nuint* cursor, out const char[] line)
+{
+	line=default;
+	if(*cursor>=text.length)return false;
+	nuint start=*cursor;
+	while(*cursor<text.length && text[*cursor]!='\n')(*cursor)++;
+	nuint end=*cursor;
+	if(*cursor<text.length)(*cursor)++;
+	if(end>start && text[end-1]=='\r')end--;
+	line=text[start..end];
+	return true;
+}
+
+internal escaped string campCliReadOwned(const char[] path, out IoError reason, within allocator)
+{
+	reason=default;
+	string file=copyCampCliText(path) finally delete;
+	if(file==null){reason=NO_MEMORY;return null;}
+	FileHandle handle=FileHandle.open(file,READ,OPEN_EXISTING,SHARE_READ,catch reason);
+	if(reason!=default)return null;
+	finally handle.close();
+	ulong size=handle.getLength(catch reason);
+	if(reason!=default || size>CAMP_CLI_OWNED_LIMIT)return null;
+	byte[] bytes=new byte[(nuint)size] finally delete;
+	if(size!=0 && bytes.elements==null){reason=NO_MEMORY;return null;}
+	nuint count=0;handle.read(bytes,out count,catch reason);
+	if(reason!=default || count!=bytes.length)return null;
+	char[] text=new char[count+1];
+	if(text.elements==null){reason=NO_MEMORY;return null;}
+	for(nuint i=0;i<count;i++)text[i]=(char)bytes[i];
+	text[count]='\0';
+	return (string)text.elements;
+}
+
+bool campCliValidateOwned(const char[] text, out bool whole, out const char[] lastTarget)
+{
+	whole=false;lastTarget=default;
+	nuint cursor=0;const char[] line=default;
+	if(!campCliOwnedLine(text,&cursor,out line) || !campCliTextEquals(line,"camp-owned 1"))return false;
+	bool mode=false;bool files=false;
+	while(campCliOwnedLine(text,&cursor,out line))
+	{
+		if(line.length==0)continue;
+		if(campCliTextEquals(line,"directory")){mode=true;if(!files)whole=true;}
+		else if(campCliTextEquals(line,"files")){mode=true;files=true;whole=false;}
+		else if(campCliOwnedPrefix(line,"target "))
+		{
+			lastTarget=line[7..];if(!campCliOwnedName(lastTarget))return false;
+		}
+		else if(campCliOwnedPrefix(line,"file "))
+		{
+			if(lastTarget.length==0 || !campCliOwnedName(line[5..]) || campCliTextEquals(line[5..],".camp-owned"))return false;
+		}
+		else return false;
+	}
+	return mode && lastTarget.length!=0;
+}
+
+bool campCliWriteOwnedText(const char[] path, const char[] text, bool append, out IoError reason, within allocator)
+{
+	reason=default;
+	string file=copyCampCliText(path) finally delete;
+	if(file==null){reason=NO_MEMORY;return false;}
+	FileHandle handle=FileHandle.open(file,WRITE,append?FileMode.APPEND:FileMode.CREATE_OR_TRUNCATE,WRITE_THROUGH,catch reason);
+	if(reason!=default)return false;
+	finally handle.close();
+	const byte[] bytes={.elements=(const byte*)text.elements,.length=text.length};
+	handle.write(bytes,catch reason);
+	return reason==default;
+}
+
+// Claim before the first output. A shared/direct directory can never be upgraded to whole-directory ownership.
+internal bool campCliClaimOwnedDirectory(const char[] directory, const char[] target, bool whole,
+	out IoError reason, within allocator)
+{
+	reason=default;
+	if(!campCliOwnedName(target))return false;
+	string marker=campCliJoinPath(directory,".camp-owned") finally delete;
+	if(marker==null || createCampCliOutputParents(marker,out reason)!=OK)return false;
+	if(!FileSystem.exists(marker))
+		return campCliWriteOwnedText(marker,$"camp-owned 1\n{whole?"directory":"files"}\ntarget {target}\n",false,out reason);
+	string kept=campCliReadOwned(marker,out reason) finally delete;
+	if(kept==null)return false;
+	const char[] text=kept;bool previousWhole=false;const char[] last=default;
+	if(!campCliValidateOwned(text,out previousWhole,out last))return false;
+	if((!previousWhole || whole) && campCliOwnedTargetEquals(last,target))return true;
+	const char[] downgrade=previousWhole && !whole?"files\n":"";
+	const char[] separator=text.length!=0 && text[text.length-1]!='\n'?"\n":"";
+	return campCliWriteOwnedText(marker,$"{separator}{downgrade}target {target}\n",true,out reason);
+}
+
+bool campCliOwnedHasFile(const char[] text, const char[] target, const char[] name, bool otherTarget)
+{
+	nuint cursor=0;const char[] line=default;const char[] active=default;
+	while(campCliOwnedLine(text,&cursor,out line))
+	{
+		if(campCliOwnedPrefix(line,"target "))active=line[7..];
+		else if(campCliOwnedPrefix(line,"file ") && campCliOwnedFileEquals(line[5..],name)
+			&& (otherTarget?!campCliOwnedTargetEquals(active,target):campCliOwnedTargetEquals(active,target)))return true;
+	}
+	return false;
+}
+
+// Preserve existing ownership when a native publication chooses an explicit destination.
+internal bool campCliClaimPublishedDirectory(const char[] directory, const char[] target,
+	out IoError reason, within allocator)
+{
+	reason = default;
+	string marker = campCliJoinPath(directory, ".camp-owned") finally delete;
+	// Keep an existing artifact-directory claim; an explicit destination starts with file ownership only.
+	return marker != null && campCliClaimOwnedDirectory(directory, target, FileSystem.exists(marker), out reason);
+}
+
+internal bool campCliClaimWirBuildOutput(CampCliOptions* options, BuildGraph* graph,
+	CampCliBuildUniverse* universe, bool defaultOutput, out IoError reason, within allocator)
+{
+	reason = default;
+	string parent = campCliParentPath(options.outputPath) finally delete;
+	string root = campCliOutputRoot(graph, universe.getRootBuildPath(), campCliOutputAnchor(options)) finally delete;
+	string record = new $"{options.outputPath}.campc-build" finally delete;
+	bool whole = defaultOutput && root != null && !campCliTextEquals(root, ".") && !campCliTextEndsWith(root, "/.");
+	return parent != null && record != null && campCliClaimOwnedDirectory(parent, "wir", whole, out reason)
+		&& campCliRegisterOwnedFile(options.outputPath, out reason) && campCliRegisterOwnedFile(record, out reason);
+}
+
+internal escaped string campCliSelectProjectWirOutput(const char[] output, const char[] cacheRoot,
+	const char[] project, bool whole, out IoError reason, within allocator)
+{
+	reason = default;
+	string parent = campCliParentPath(output) finally delete;
+	if (parent == null)
+		return null;
+	if (campCliClaimOwnedDirectory(parent, "wir", whole, out reason))
+		return copyCampCliText(output);
+	if ((reason != PERMISSION_DENIED && reason != READ_ONLY) || cacheRoot.length == 0)
+		return null;
+	fixed char[CAMP_CLI_SOURCEFILE_PATH_CAPACITY] current = default;
+	nuint length = Env.getCurrentDirectory(buffer: current[..]);
+	string physical = length == 0 || length > current.length ? null
+		: campCliLexicalPath(current[..length], project) finally delete;
+	if (physical == null)
+		return null;
+	CampFingerprintHasher hash = default;
+	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] digest = default;
+	fixed char[CAMP_CLI_NATIVE_CACHE_NAME_LENGTH] name = default;
+	hash.begin();
+	hash.appendField("camp-project-output 1");
+	hash.appendField(physical);
+	hash.finish(digest[..]);
+	if (!campCliNativeCacheName(digest[..], name[..]))
+		return null;
+	string directory = new $"{cacheRoot}/cache/p/{name[..]}/{campCliFileName(parent)}" finally delete;
+	if (directory == null || !campCliClaimOwnedDirectory(directory, "wir", true, out reason))
+		return null;
+	return campCliJoinPath(directory, campCliFileName(output));
+}
+
+// Generic writers track only already claimed immediate parents; metadata commands do not claim arbitrary folders.
+internal bool campCliRegisterOwnedFile(const char[] path, out IoError reason, within allocator)
+{
+	reason=default;
+	const char[] name=campCliFileName(path);
+	if(campCliTextEquals(name,".camp-owned"))return true;
+	if(!campCliOwnedName(name))return false;
+	string parent=campCliParentPath(path) finally delete;
+	string marker=parent==null?null:campCliJoinPath(parent,".camp-owned") finally delete;
+	if(marker==null)return false;
+	if(!FileSystem.exists(marker))return true;
+	string kept=campCliReadOwned(marker,out reason) finally delete;
+	if(kept==null)return false;
+	const char[] text=kept;bool whole=false;const char[] target=default;
+	if(!campCliValidateOwned(text,out whole,out target))return false;
+	if(campCliOwnedHasFile(text,target,name,false))return true;
+	const char[] separator=text.length!=0 && text[text.length-1]!='\n'?"\n":"";
+	return campCliWriteOwnedText(marker,$"{separator}target {target}\nfile {name}\n",true,out reason);
+}
+
+bool campCliOwnedDirectoryEmpty(string directory)
+{
+	bool empty=true;
+	try { foreach(string entry in FileSystem.iterateDirectory(directory)){empty=false;break;} }
+	catch(IoError error){return false;}
+	return empty;
+}
+
+bool campCliCleanOwnedDirectory(string directory, const char[] selected, out bool removed, out bool direct,
+	out IoError reason, within allocator)
+{
+	removed=false;direct=false;reason=default;
+	string marker=campCliJoinPath(directory,".camp-owned") finally delete;
+	if(marker==null)return false;
+	if(!FileSystem.exists(marker))return true;
+	string kept=campCliReadOwned(marker,out reason) finally delete;
+	if(kept==null)return false;
+	const char[] text=kept;bool whole=false;const char[] last=default;
+	// An unknown or malformed marker grants no ownership.
+	if(!campCliValidateOwned(text,out whole,out last))return true;
+	direct=!whole;
+	nuint cursor=0;const char[] line=default;bool matched=false;bool retained=false;
+	while(campCliOwnedLine(text,&cursor,out line))
+		if(campCliOwnedPrefix(line,"target "))
+		{
+			if(selected.length==0 || campCliOwnedTargetEquals(line[7..],selected))matched=true;
+			else retained=true;
+		}
+	if(!matched)return true;
+	if(whole && !retained)
+	{
+		FileSystem.deleteDirectory(directory,true,catch reason);removed=reason==default;return removed;
+	}
+	char[] remaining=new char[text.length+64] finally delete;
+	if(remaining.elements==null){reason=NO_MEMORY;return false;}
+	uint length=0;
+	campCliArtifactNameAppend(remaining,&length,whole?"camp-owned 1\ndirectory\n":"camp-owned 1\nfiles\n");
+	cursor=0;const char[] active=default;bool keep=false;
+	while(campCliOwnedLine(text,&cursor,out line))
+	{
+		if(campCliOwnedPrefix(line,"target "))
+		{
+			active=line[7..];keep=selected.length!=0 && !campCliOwnedTargetEquals(active,selected);
+			if(keep){campCliArtifactNameAppend(remaining,&length,line);campCliArtifactNameAppend(remaining,&length,"\n");}
+		}
+		else if(campCliOwnedPrefix(line,"file "))
+		{
+			if(keep){campCliArtifactNameAppend(remaining,&length,line);campCliArtifactNameAppend(remaining,&length,"\n");}
+			else if(!retained || !campCliOwnedHasFile(text,selected,line[5..],true))
+			{
+				string file=campCliJoinPath(directory,line[5..]) finally delete;
+				if(file==null)return false;
+				if(FileSystem.exists(file))
+				{
+					FileSystem.deleteFile(file,catch reason);
+					if(reason!=default)return false;
+				}
+			}
+		}
+	}
+	// Direct output folders own their build subtree, even when a build failed before writing its record.
+	if(!retained)
+	{
+		string work=campCliJoinPath(directory,"build") finally delete;
+		if(work==null)return false;
+		if(FileSystem.isDirectory(work,noFollow:true))FileSystem.deleteDirectory(work,true,catch reason);
+		if(reason!=default)return false;
+	}
+	if(retained)return campCliWriteOwnedText(marker,remaining[..length],false,out reason);
+	FileSystem.deleteFile(marker,catch reason);
+	if(reason!=default)return false;
+	if(campCliOwnedDirectoryEmpty(directory)){FileSystem.deleteDirectory(directory,false,catch reason);removed=reason==default;}
+	return reason==default;
+}
+
+// Search for ownership markers without following links or claiming unmarked directories.
+internal bool campCliCleanOutputTree(const char[] path, const char[] selected, out IoError reason,
+	bool cache=false, uint depth=0, within allocator)
+{
+	reason=default;
+	fixed char[4096] current=default;
+	nuint currentLength=Env.getCurrentDirectory(buffer:current[..]);
+	string directory=currentLength==0 || currentLength>current.length?null:campCliLexicalPath(current[..currentLength],path) finally delete;
+	if(directory==null){reason=NO_MEMORY;return false;}
+	if(!FileSystem.isDirectory(directory,noFollow:true))return true;
+	if(depth>64)return false;
+	bool removed=false;bool direct=false;
+	if(!campCliCleanOwnedDirectory(directory,selected,out removed,out direct,out reason))return false;
+	if(removed)return true;
+	try
+	{
+		foreach(string entry in FileSystem.iterateDirectory(directory))
+		{
+			string child=campCliJoinPath(directory,entry) finally delete;
+			if(child==null)return false;
+			if(!FileSystem.isDirectory(child,noFollow:true))continue;
+			bool nested=cache || campCliTextEquals(entry,"cache") || (direct && campCliTextEquals(entry,"build"));
+			if(!campCliCleanOutputTree(child,selected,out reason,nested,depth+1))return false;
+		}
+	}
+	catch(IoError error){reason=error;return false;}
+	if((depth==0 || cache || direct) && campCliOwnedDirectoryEmpty(directory))
+		FileSystem.deleteDirectory(directory,false,catch reason);
+	return reason==default;
+}
+
+// Clean only the project-reference graph. Implicit standard-library and package images are not graph projects.
+internal CampCliResult campCliCleanBuild(CampCliOptions* options, CampCliWriters writers,
+	BuildGraph* graph, CampCliBuildUniverse* universe, within allocator)
+{
+	const char[] selected=options.cleanTarget;
+	if(campCliOwnedTargetEquals(selected,"host"))selected=campNativeHostTargetName();
+	for(uint index=0;index<graph.getModuleCount();index++)
+	{
+		const char[] build=graph.getModule(index).buildPath;
+		string physical=universe.findPhysicalPath(build);
+		bool root=campCliTextEquals(build,universe.getRootBuildPath());
+		const char[] anchor=build;
+		if(root)anchor=campCliOutputAnchor(options);
+		else if(physical!=null)anchor=physical;
+		string output=campCliOutputRoot(graph,build,anchor) finally delete;
+		if(output==null)return {1,RESOURCE_LIMIT};
+		if(options.progress!=null)options.progress.step(writers.error,
+			options.progress.module(campCliModuleName(graph,index),output),"clean");
+		IoError reason=default;
+		if(!campCliCleanOutputTree(output,selected,out reason))
+		{
+			writeCampCliOutputFailure(writers.error,"clean",output,reason,FAILED);
+			return {1,FAILED};
+		}
+		if(root && options.outputPath.length!=0)
+		{
+			string destination=campCliParentPath(options.outputPath) finally delete;
+			bool removed=false;bool direct=false;
+			if(destination==null || !campCliCleanOwnedDirectory(destination,selected,out removed,out direct,out reason))
+			{
+				writeCampCliOutputFailure(writers.error,"clean explicit output",options.outputPath,reason,FAILED);
+				return {1,FAILED};
+			}
+		}
+	}
+	// Cleaning the bundled library's own source project also clears its shared derived cache.
+	string standard=campCliHomeStandardLibraryImage();
+	if(standard==null)standard=campCliInstalledStandardLibraryImage();
+	finally delete standard;
+	string standardDirectory=standard==null?null:campCliParentPath(standard) finally delete;
+	string libraries=standardDirectory==null?null:campCliParentPath(standardDirectory) finally delete;
+	string home=libraries==null?null:campCliParentPath(libraries) finally delete;
+	string projectDirectory=campCliParentPath(campCliOutputAnchor(options)) finally delete;
+	string parent=projectDirectory==null?null:campCliParentPath(projectDirectory) finally delete;
+	fixed char[4096] current=default;
+	nuint length=Env.getCurrentDirectory(buffer:current[..]);
+	string libraryPath=libraries==null || length==0 || length>current.length?null:campCliLexicalPath(current[..length],libraries) finally delete;
+	string projectParent=parent==null || length==0 || length>current.length?null:campCliLexicalPath(current[..length],parent) finally delete;
+	if(libraryPath!=null && projectParent!=null && campCliOwnedFileEquals(libraryPath,projectParent))
+	{
+		const char[] name=campCliFileName(projectDirectory);
+		string cache=campCliJoinPath(home,$"cache/lib/{name}/bin") finally delete;
+		IoError reason=default;
+		if(cache==null || !campCliCleanOutputTree(cache,selected,out reason))
+		{
+			const char[] cachePath="";
+			if(cache!=null)cachePath=cache;
+			writeCampCliOutputFailure(writers.error,"clean bundled cache",cachePath,reason,FAILED);
+			return {1,FAILED};
+		}
+	}
+	return {0,OK};
+}

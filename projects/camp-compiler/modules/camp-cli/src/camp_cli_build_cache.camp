@@ -1,0 +1,210 @@
+namespace Camp;
+
+// Compile reuse is separate from the complete transitive input key used by rebuild.
+internal struct CampCliModuleKeys
+{
+	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] compile;
+	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] inputs;
+}
+
+bool campCliModuleDirectiveAffectsCompilation(BuildDirectiveKind kind)
+{
+	return kind != BuildDirectiveKind.OUTPUT_DIRECTORY && kind != BuildDirectiveKind.PUBLICATION_DIRECTORY
+		&& kind != BuildDirectiveKind.SOURCE_SET && kind != BuildDirectiveKind.SOURCE_EXCLUDE
+		&& kind != BuildDirectiveKind.INCLUDE && kind != BuildDirectiveKind.PACKAGE_SOURCE;
+}
+
+// The caller has built the selected dependencies. Their source-ordered, documentation-free interfaces
+// join the module's own sources; dependency bodies belong only to the transitive input key.
+internal bool campCliComputeModuleKeys(BuildGraph* graph, BuildModelInput[] inputs, uint moduleIndex,
+	CampCliOptions* options, CampCliReferences* references, const char[] compilerIdentity,
+	const char[] completeInputs, CampCliModuleKeys* keys)
+{
+	if (moduleIndex >= graph.getModuleCount() || compilerIdentity.length == 0
+		|| completeInputs.length != CAMP_FINGERPRINT_TEXT_LENGTH || references == null)
+		return false;
+	BuildModuleDescriptor module = graph.getModule(moduleIndex);
+	CampFingerprintHasher hash = default;
+	hash.begin();
+	hash.appendField("camp-module-compile 2");
+	hash.appendField(compilerIdentity);
+	hash.appendField(options.target);
+	hash.appendField(options.releaseProfile ? "release" : "debug");
+	hash.appendNumber(options.naturalMinBytes);
+	hash.appendNumber(options.naturalMaxBytes);
+	hash.appendNumber((uint)options.requirePolicy);
+	hash.appendNumber(options.referencedBuild ? 1u : 0u);
+	hash.appendNumber(options.sourceDelivery ? 1u : 0u);
+	hash.appendNumber(options.nativeReference == null ? 0u : (uint)options.nativeReference.getArtifact() + 1);
+	for (uint index = 0; index < options.nativeImportCount; index++)
+	{
+		hash.appendField(options.nativeImportNames[index]);
+		hash.appendField(options.nativeImportPaths[index]);
+	}
+	hash.appendNumber(options.sourcefileAbsolute ? 1u : 0u);
+	for (uint index = 0; index < options.sourcefileRootCount; index++)
+		hash.appendField(options.sourcefileRoots[index].path);
+	for (uint index = 0; index < graph.getSourceCount(); index++)
+	{
+		BuildSourceDescriptor source = graph.getSource(index);
+		if (source.moduleId != module.id || source.projectId != module.projectId)
+			continue;
+		hash.appendField(source.path);
+		bool found = false;
+		for (uint document = 0; document < inputs.length; document++)
+			if (campCliTextEquals(inputs[document].path, source.path))
+			{
+				hash.appendField(inputs[document].text);
+				found = true;
+				break;
+			}
+		if (!found)
+			return false;
+	}
+	for (uint index = 0; index < graph.getDirectiveCount(moduleIndex); index++)
+	{
+		BuildDirectiveDescriptor directive = graph.getDirective(moduleIndex, index);
+		if (!campCliModuleDirectiveAffectsCompilation(directive.kind))
+			continue;
+		hash.appendNumber((uint)directive.kind);
+		hash.appendField(directive.value == null ? "" : directive.value);
+		hash.appendField(directive.condition == null ? "" : directive.condition);
+	}
+	for (uint index = 0; index < options.definitionCount; index++)
+	{
+		hash.appendNumber((uint)options.definitions[index].kind);
+		hash.appendField(options.definitions[index].value);
+	}
+	CompilationCompiledModule[] dependencies = references.list();
+	for (uint index = 0; index < dependencies.length; index++)
+	{
+		const char[] api = references.getBuildApiKey(index);
+		if (api.length != CAMP_FINGERPRINT_TEXT_LENGTH)
+			return false;
+		hash.appendField(dependencies[index].name);
+		hash.appendNumber((uint)dependencies[index].referenceRole);
+		hash.appendField(api);
+	}
+	hash.finish(keys.compile[..]);
+	hash.begin();
+	hash.appendField("camp-module-inputs 1");
+	hash.appendField(keys.compile[..]);
+	hash.appendField(completeInputs);
+	hash.finish(keys.inputs[..]);
+	return true;
+}
+
+const char[] campCliWirBuildRecordHeader() => "campc-wir-build 2\n";
+
+internal bool campCliInvalidateWirBuildRecord(const char[] output, within allocator)
+{
+	string path = new $"{output}.campc-build" finally delete;
+	if (path == null)
+		return false;
+	IoError error = default;
+	if (FileSystem.exists(path))
+		FileSystem.deleteFile(path, catch error);
+	return error == default;
+}
+
+internal bool campCliWirBuildRecordMatches(const char[] output, const CampCliModuleKeys* keys,
+	bool rebuild, out PackageWirIdentity identity, const byte[] captured = default, within allocator)
+{
+	identity = default;
+	string path = new $"{output}.campc-build" finally delete;
+	if (path == null)
+		return false;
+	const char[] header = campCliWirBuildRecordHeader();
+	nuint expected = header.length + 3 * (CAMP_FINGERPRINT_TEXT_LENGTH + 1) + 60 + CAMP_FINGERPRINT_TEXT_LENGTH;
+	IoError error = default;
+	FileHandle file = FileHandle.open(path, READ, OPEN_EXISTING, SHARE_READ, catch error);
+	if (error != default)
+		return false;
+	finally file.close();
+	if (file.getLength(catch error) != expected || error != default)
+		return false;
+	fixed byte[512] storage = default;
+	byte[] record = storage[..expected];
+	nuint received = 0;
+	file.read(record, out received, catch error);
+	if (error != default || received != expected)
+		return false;
+	for (uint index = 0; index < header.length; index++)
+		if (record[index] != (byte)header[index])
+			return false;
+	const char[] text = { .elements = (const char*)record.elements, .length = record.length };
+	nuint first = header.length;
+	nuint second = first + CAMP_FINGERPRINT_TEXT_LENGTH + 1;
+	nuint third = second + CAMP_FINGERPRINT_TEXT_LENGTH + 1;
+	if (!campCliTextEquals(text[first..first + CAMP_FINGERPRINT_TEXT_LENGTH], keys.compile[..])
+		|| (rebuild && !campCliTextEquals(text[second..second + CAMP_FINGERPRINT_TEXT_LENGTH], keys.inputs[..]))
+		|| text[second - 1] != '\n' || text[third - 1] != '\n' || text[third + CAMP_FINGERPRINT_TEXT_LENGTH] != '\n')
+		return false;
+	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] digest = default;
+	CampFingerprintHasher hash = default;
+	hash.begin();
+	hash.appendBytes(record[..record.length - CAMP_FINGERPRINT_TEXT_LENGTH]);
+	hash.finish(digest[..]);
+	if (!campCliTextEquals(text[text.length - CAMP_FINGERPRINT_TEXT_LENGTH..], digest[..]))
+		return false;
+	if (captured.elements != null)
+	{
+		hash.begin();
+		hash.appendBytes(captured);
+		hash.finish(digest[..]);
+	}
+	else if (!campCliHashCompilerBinary(output, digest[..]))
+		return false;
+	if (!campCliTextEquals(text[third..third + CAMP_FINGERPRINT_TEXT_LENGTH], digest[..]))
+		return false;
+	fixed ulong[11] values = default;
+	nuint cursor = third + CAMP_FINGERPRINT_TEXT_LENGTH + 1;
+	for (uint index = 0; index < values.length; index++)
+	{
+		uint width = index >= 2 && index <= 5 ? 8u : 4u;
+		for (uint part = 0; part < width; part++)
+			values[index] |= (ulong)record[cursor++] << (int)(8 * part);
+	}
+	identity = { (ProjectId)(uint)values[0], (ModuleId)(uint)values[1], values[2], values[3], values[4], values[5],
+		(SymbolId)(uint)values[6], (SourceId)(uint)values[7],
+		{ (DocumentId)(uint)values[8], { (uint)values[9], (uint)values[10] } } };
+	return true;
+}
+
+internal bool campCliWriteWirBuildRecord(const char[] output, const CampCliModuleKeys* keys,
+	PackageWirIdentity identity, within allocator)
+{
+	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] digest = default;
+	if (!campCliHashCompilerBinary(output, digest[..]))
+		return false;
+	string path = new $"{output}.campc-build" finally delete;
+	string text = new $"{campCliWirBuildRecordHeader()}{keys.compile[..]}\n{keys.inputs[..]}\n{digest[..]}\n" finally delete;
+	if (path == null || text == null)
+		return false;
+	const char[] characters = text;
+	byte[] bytes = new byte[characters.length + 60 + CAMP_FINGERPRINT_TEXT_LENGTH] finally delete;
+	if (bytes.elements == null)
+		return false;
+	for (nuint index = 0; index < characters.length; index++)
+		bytes[index] = (byte)characters[index];
+	SourceLocation entry = identity.getEntryLocation();
+	fixed ulong[11] values = { (uint)identity.getRootProject(), (uint)identity.getRootModule(),
+		identity.getGraphFingerprint(), identity.getSemanticFingerprint(), identity.getConfigurationFingerprint(),
+		identity.getTargetFingerprint(), (uint)identity.getEntrySymbol(), (uint)identity.getEntrySource(),
+		(uint)entry.document, entry.span.start, entry.span.length };
+	nuint cursor = characters.length;
+	for (uint index = 0; index < values.length; index++)
+	{
+		uint width = index >= 2 && index <= 5 ? 8u : 4u;
+		for (uint part = 0; part < width; part++)
+			bytes[cursor++] = (byte)(values[index] >> (int)(8 * part));
+	}
+	CampFingerprintHasher hash = default;
+	hash.begin();
+	hash.appendBytes(bytes[..cursor]);
+	hash.finish(digest[..]);
+	for (uint index = 0; index < digest.length; index++)
+		bytes[cursor++] = (byte)digest[index];
+	IoError error = default;
+	return writeCampCliAtomicBytes(path, bytes, out error) == OK;
+}
