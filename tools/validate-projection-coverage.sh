@@ -4,79 +4,84 @@
 set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-list="$repo_root/projects/camp-compiler/modules/camp-metadata/projection-coverage.txt"
-goldens="$repo_root/projects/camp-compiler/modules/camp-testsuite/goldens"
-scratch="$repo_root/tmp/validate-projection-coverage"
-mkdir -p "$scratch"
-work="$(mktemp -d "$scratch/run.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
-covers="$work/covers.txt"
-: > "$covers"
+PY=python3; command -v python3 > /dev/null 2>&1 || PY=python
+exec "$PY" -X utf8 - "$repo_root" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 
-if [ ! -f "$list" ] || [ ! -d "$goldens" ]; then
-	echo "validate-projection-coverage: missing $list or $goldens" >&2
-	exit 66
-fi
+root = Path(sys.argv[1])
+inventory = root / "projects/camp-compiler/modules/camp-metadata/projection-coverage.txt"
+goldens = root / "projects/camp-compiler/modules/camp-testsuite/goldens"
+if not inventory.is_file() or not goldens.is_dir():
+    print(f"validate-projection-coverage: missing {inventory} or {goldens}", file=sys.stderr)
+    sys.exit(66)
 
-golden_count=0
-while IFS= read -r -d '' file; do
-	case "$(head -n 1 "$file")" in
-		"//!expected api"|"//!expected api "*) is_api=1 ;;
-		*) is_api=0 ;;
-	esac
-	if [ "$is_api" = 1 ]; then
-		golden_count=$((golden_count + 1))
-		if ! grep -q '^// Covers:' "$file"; then
-			echo "$file: an api golden needs a // Covers: line" >&2
-			echo "missing-covers" > "$work/failed"
-		fi
-		grep '^// Covers:' "$file" >> "$covers" || true
-	fi
-done < <(find "$goldens" -type f -name '*.camp' -print0 | sort -z)
+# Reading the marker and Covers lines in one process avoids a head/grep child per golden.
+status = 0
+golden_count = 0
+covers = bytearray()
+for file in sorted(goldens.rglob("*.camp")):
+    if not file.name.endswith(".camp") or file.is_symlink() or not file.is_file():
+        continue
+    with file.open("rb") as source:
+        first = source.readline().rstrip(b"\n")
+        if first != b"//!expected api" and not first.startswith(b"//!expected api "):
+            continue
+        golden_count += 1
+        lines = [line for line in source if line.startswith(b"// Covers:")]
+    if not lines:
+        print(f"{file}: an api golden needs a // Covers: line", file=sys.stderr)
+        status = 1
+    for line in lines:
+        covers.extend(line)
+        if not line.endswith(b"\n"):
+            covers.extend(b"\n")
 
-status=0
-[ -f "$work/failed" ] && status=1
-entry_count=0
-deferred_count=0
+entry_count = 0
+deferred_count = 0
+# Feed patterns through stdin: Windows MSYS grep otherwise expands unquoted
+# wildcard characters in a native Python child's command line.
+scratch = root / "tmp/validate-projection-coverage"
+scratch.mkdir(parents=True, exist_ok=True)
+work = tempfile.TemporaryDirectory(prefix="run.", dir=scratch)
+covers_file = Path(work.name) / "covers.txt"
+covers_file.write_bytes(covers)
+# As with the shell read loop, only newline-terminated inventory rows are processed.
+for raw in inventory.read_bytes().split(b"\n")[:-1]:
+    line = raw.decode("utf-8", errors="surrogateescape")
+    if not line or line.startswith("#"):
+        continue
+    fields = line.split(" | ")
+    identifier = fields[0]
+    pattern = fields[1] if len(fields) > 1 else ""
+    reason = fields[3] if len(fields) > 3 else ""
+    if not identifier or not pattern:
+        print(f"projection-coverage.txt: malformed entry: {line}", file=sys.stderr)
+        status = 1
+        continue
+    entry_count += 1
+    # Keep the documented extended-regexp engine, including POSIX classes and word boundaries.
+    found = subprocess.run(
+        ["grep", "-E", "-i", "-q", "-f", "-", str(covers_file)], input=raw.split(b" | ")[1] + b"\n"
+    ).returncode == 0
+    if reason:
+        deferred_count += 1
+        if found:
+            print(f"{identifier}: now covered; remove its deferred reason ({reason})", file=sys.stderr)
+            status = 1
+        else:
+            print(f"deferred: {identifier} ({reason})")
+    elif not found:
+        print(f"{identifier}: no api golden covers this (pattern: {pattern})", file=sys.stderr)
+        status = 1
 
-while IFS= read -r line; do
-	case "$line" in
-		''|'#'*) continue ;;
-	esac
-	id="$(printf '%s\n' "$line" | awk -F' [|] ' '{print $1}')"
-	pattern="$(printf '%s\n' "$line" | awk -F' [|] ' '{print $2}')"
-	reason="$(printf '%s\n' "$line" | awk -F' [|] ' '{print $4}')"
-	if [ -z "$id" ] || [ -z "$pattern" ]; then
-		echo "projection-coverage.txt: malformed entry: $line" >&2
-		status=1
-		continue
-	fi
-	entry_count=$((entry_count + 1))
-	if grep -E -i -q -e "$pattern" "$covers"; then
-		found=1
-	else
-		found=0
-	fi
-	if [ -n "$reason" ]; then
-		deferred_count=$((deferred_count + 1))
-		if [ "$found" = 1 ]; then
-			echo "$id: now covered; remove its deferred reason ($reason)" >&2
-			status=1
-		else
-			echo "deferred: $id ($reason)"
-		fi
-	elif [ "$found" = 0 ]; then
-		echo "$id: no api golden covers this (pattern: $pattern)" >&2
-		status=1
-	fi
-done < "$list"
-
-if [ "$golden_count" = 0 ]; then
-	echo "validate-projection-coverage: no api goldens found" >&2
-	status=1
-fi
-
-if [ "$status" = 0 ]; then
-	echo "projection coverage: $entry_count entries, $deferred_count deferred, $golden_count api goldens"
-fi
-exit "$status"
+if golden_count == 0:
+    print("validate-projection-coverage: no api goldens found", file=sys.stderr)
+    status = 1
+if status == 0:
+    print(f"projection coverage: {entry_count} entries, {deferred_count} deferred, {golden_count} api goldens")
+work.cleanup()
+sys.exit(status)
+PY
