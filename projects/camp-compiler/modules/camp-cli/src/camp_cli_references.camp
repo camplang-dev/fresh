@@ -469,6 +469,11 @@ internal escaped class CampCliBuildSession
 	}
 }
 
+struct CampCliRetainedImage
+{
+	escaped byte[] bytes;
+}
+
 /// The interfaces of the projects a build compiled apart, each read from the project's own `.wir`.
 internal escaped class CampCliReferences
 {
@@ -480,6 +485,7 @@ internal escaped class CampCliReferences
 	/// The module name and interface fingerprint each image's own metadata declares; empty when it records none.
 	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES] declaredNames;
 	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES] fingerprints;
+	fixed escaped string[CAMP_CLI_MAX_COMPILED_REFERENCES] pendingImages;
 	fixed escaped string[CAMP_CLI_MAX_COMPILED_REFERENCES] buildApiKeys;
 	fixed escaped CampCliNativeReference*[CAMP_CLI_MAX_COMPILED_REFERENCES] nativeNodes;
 	fixed escaped CampNativeApi*[CAMP_CLI_MAX_COMPILED_REFERENCES] apis;
@@ -488,9 +494,8 @@ internal escaped class CampCliReferences
 	uint packageScopeCount;
 	fixed escaped string[CAMP_CLI_MAX_COMPILED_REFERENCES] nativeCacheRoots;
 	fixed escaped string[CAMP_CLI_MAX_COMPILED_REFERENCES] nativeCacheFallbacks;
-	/// The `.wir` image of every kept module, one after another; [imageStarts] holds where each one begins.
-	escaped byte[] imageBytes;
-	fixed uint[CAMP_CLI_MAX_COMPILED_REFERENCES + 1] imageStarts;
+	// Each image has its own stable allocation; appending a reference never recopies the existing closure.
+	fixed CampCliRetainedImage[CAMP_CLI_MAX_COMPILED_REFERENCES] images;
 	uint count;
 	/// The content hashes of the `-r` files, one line each, in the order read.
 	fixed char[CAMP_CLI_MAX_COMPILED_REFERENCES * 65] wirHashText;
@@ -517,14 +522,58 @@ internal escaped class CampCliReferences
 				delete this.buildApiKeys[index];
 				delete this.nativeCacheRoots[index];
 				delete this.nativeCacheFallbacks[index];
+				delete this.images[index].bytes;
+				delete this.pendingImages[index];
 			}
-		within (this.ownerAllocator)
-			if (this.imageBytes.elements != null)
-				delete this.imageBytes;
 	}
 
-	/// Returns how many bytes of `.wir` images are kept: the images of the kept modules, one after another.
-	internal nuint getKeptImageByteCount() => this.count == 0 ? 0 : this.imageStarts[this.count];
+	/// Returns the total bytes of the selected immutable images.
+	internal nuint getKeptImageByteCount()
+	{
+		nuint total = 0;
+		for (uint index = 0; index < this.count; index++) total += this.images[index].bytes.length;
+		return total;
+	}
+
+	internal const byte[] imageAt(uint module) => this.images[module].bytes;
+
+	internal bool appendSummary(const char[] buildPath, const char[] name, const char[] image,
+		const CampCliWirBuildSummary* summary)
+	{
+		if (!this.append(buildPath, name, "")) return false;
+		uint index = this.count - 1;
+		within (this.ownerAllocator)
+		{
+			this.buildApiKeys[index] = copyCampCliText(summary.api[..]);
+			this.pendingImages[index] = copyCampCliText(image);
+		}
+		return this.buildApiKeys[index] != null && this.pendingImages[index] != null;
+	}
+
+	// Reuse decisions need only summaries. A real compilation or execution consumes the immutable images.
+	internal bool materialize(CampCliOptions* options, CampCliWriters writers)
+	{
+		within (this.ownerAllocator)
+			for (uint index = 0; index < this.count; index++)
+			{
+				if (this.pendingImages[index] == null) continue;
+				CampCliReferences* loaded = new CampCliReferences() finally delete;
+				if (loaded == null || !campCliReadReference(null, null, options, writers, this.paths[index],
+					this.names[index], this.pendingImages[index], loaded))
+					return false;
+				// Both collections use this allocator. Move the completed entry, retaining its stable image allocation.
+				delete this.paths[index]; delete this.names[index]; delete this.projections[index];
+				delete this.declaredNames[index]; delete this.fingerprints[index]; delete this.buildApiKeys[index];
+				delete this.pendingImages[index];
+				this.pendingImages[index] = null;
+				this.paths[index] = loaded.paths[0]; this.names[index] = loaded.names[0];
+				this.projections[index] = loaded.projections[0]; this.declaredNames[index] = loaded.declaredNames[0];
+				this.fingerprints[index] = loaded.fingerprints[0]; this.buildApiKeys[index] = loaded.buildApiKeys[0];
+				this.images[index] = loaded.images[0]; this.entries[index] = loaded.entries[0];
+				loaded.count = 0;
+			}
+		return true;
+	}
 
 	internal void keepNative(escaped CampCliNativeReference* node)
 	{
@@ -566,7 +615,7 @@ internal escaped class CampCliReferences
 			return this.nativeNodes[module].getSource();
 		if (this.apiSources[module].bytes.length != 0)
 			return this.apiSources[module].bytes;
-		return this.imageBytes[this.imageStarts[module]..this.imageStarts[module + 1]];
+		return this.images[module].bytes;
 	}
 
 	internal uint getPackageScopeCount() => this.packageScopeCount;
@@ -719,20 +768,14 @@ internal escaped class CampCliReferences
 	/// Keeps a copy of the `.wir` image of the module most recently appended.
 	internal bool keepImage(const byte[] image)
 	{
-		if (this.count == 0)
+		if (this.count == 0 || this.images[this.count - 1].bytes.elements != null)
 			return false;
-		uint start = this.imageStarts[this.count - 1];
-		byte[] grown = within (this.ownerAllocator) new byte[start + image.length];
-		if (grown.elements == null)
+		byte[] kept = within (this.ownerAllocator) new byte[image.length];
+		if (kept.elements == null)
 			return false;
-		for (uint index = 0; index < start; index++)
-			grown[index] = this.imageBytes[index];
 		for (nuint index = 0; index < image.length; index++)
-			grown[start + index] = image[index];
-		if (this.imageBytes.elements != null)
-			within (this.ownerAllocator) delete this.imageBytes;
-		this.imageBytes = grown;
-		this.imageStarts[this.count] = (uint)(start + image.length);
+			kept[index] = image[index];
+		this.images[this.count - 1].bytes = kept;
 		return true;
 	}
 
@@ -818,7 +861,7 @@ internal escaped class CampCliReferences
 	internal CompilationCompiledModule[] list()
 	{
 		for (uint index = 0; index < this.count; index++)
-			this.entries[index].image = this.imageBytes[this.imageStarts[index]..this.imageStarts[index + 1]];
+			this.entries[index].image = this.images[index].bytes;
 		return this.entries[..this.count];
 	}
 }
@@ -927,12 +970,12 @@ internal bool campCliKeepMetadataReference(
 	CompilerMetadataSourceOptions projection = { false, true, 0, 0, true };
 	uint required = 0;
 	CompilerMetadataSourceResult measured = artifact.copyCampSource(default, out required, projection);
-	if (measured.getStatus() != BUFFER_TOO_SMALL)
+	if (measured.getStatus() != BUFFER_TOO_SMALL && !(measured.succeeded() && required == 0))
 	{
 		writeCampCliFailure(writers.error, "referenced module interface", measured.getStatus());
 		return false;
 	}
-	byte[] bytes = new byte[required] finally delete;
+	byte[] bytes = new byte[required == 0 ? 1u : required] finally delete;
 	if (bytes.elements == null)
 		return false;
 	CompilerMetadataSourceResult written = artifact.copyCampSource(bytes, out required, projection);
@@ -941,7 +984,7 @@ internal bool campCliKeepMetadataReference(
 		writeCampCliFailure(writers.error, "referenced module interface", written.getStatus());
 		return false;
 	}
-	char[] text = new char[required] finally delete;
+	char[] text = new char[required == 0 ? 1u : required] finally delete;
 	if (text.elements == null)
 		return false;
 	for (uint index = 0; index < required; index++)
@@ -1539,6 +1582,7 @@ internal CampCliResult campCliBuildReferences(
 	CampCliReferences* references,
 	CancellationToken* cancellation,
 	CampCliSelection* selection = null,
+	bool planManaged = false,
 	within Allocator* allocator)
 {
 	if (options.outputTarget == CampCliOutputTarget.NATIVE)
@@ -1612,6 +1656,16 @@ internal CampCliResult campCliBuildReferences(
 		const char[] artifactPath = session.findWirOutput(physical);
 		if (artifactPath.length == 0)
 			return { 1, FAILED };
+		if (planManaged)
+		{
+			CampCliWirBuildSummary summary = default;
+			if (campCliReadWirBuildSummary(artifactPath, &summary))
+			{
+				if (!references.appendSummary(module.buildPath, moduleName, artifactPath, &summary))
+					return { 1, RESOURCE_LIMIT };
+				continue;
+			}
+		}
 		if (!campCliReadReference(service, workspace, options, writers, module.buildPath, moduleName, artifactPath, references))
 			return { 1, FAILED };
 	}
