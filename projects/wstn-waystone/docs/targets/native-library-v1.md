@@ -39,11 +39,11 @@ this order and nothing else is allowed:
 
 | Line | Meaning |
 |---|---|
-| `format: wstn-native-library 2` | The format and its version. Only version 2 is accepted. |
+| `format: wstn-native-library 3` | The format and its version. Only version 3 is accepted. |
 | `name: NAME` | The library's name, as consumers name it. |
 | `kind: static-library` or `kind: shared-library` | The kind of library. |
-| `source-image: DIGEST` | SHA-256 of the source `.wir`. |
-| `companion: DIGEST` | SHA-256 of the companion image's bytes. |
+| `source-image: DIGEST` | Stored WIR content identity of the source image. |
+| `companion: DIGEST` | Stored WIR content identity of the companion image. |
 | `toolchain: TEXT` | The C toolchain profile and version that built it. |
 | `target: NAME` | The catalog target it was built for. |
 | `target-fingerprint: DIGEST` | SHA-256 of the canonical encoding of the target's fact set (below). |
@@ -253,6 +253,14 @@ when their public API happens to be identical. Atom names are nonempty, at most
 and stops at the first failure. It repairs nothing, and `files` are the published
 files the consumer found, each by name.
 
+These are the default embedded Waystone checks. A caller can set
+`NativeLibraryExpectation.skipContentVerification` to trust the stored content
+identities. File presence, container extents, target, toolchain and ABI agreement
+remain checked. `skipWirVerification` independently hands off a successful WIR
+and metadata check of the exact immutable image; native file contents are still
+checked. Camp uses the trusted path for ordinary commands and full admission
+checks when `--verify` is requested.
+
 1. The manifest parses.
 2. Its `name`, artifact `kind` and `toolchain` equal the consumer's, for each expected value supplied.
 3. The library file's name equals the consumer's, when given.
@@ -260,15 +268,15 @@ files the consumer found, each by name.
    an `import-library` file listed.
 5. Its `target` and `target-fingerprint` equal the consumer's selected target.
 6. Its `source-image` equals the digest the consumer holds, when given.
-7. Every file the manifest lists was found, and its SHA-256 equals the line's.
-8. The companion's SHA-256 equals `companion`.
-9. The companion reads, verifies and is metadata-only.
+7. Every file the manifest lists was found; its SHA-256 equals the line's when content checking is enabled.
+8. The companion's stored WIR content identity equals `companion`.
+9. The companion reads and is metadata-only; it is fully verified by default or carries the caller's check.
 10. Every export's function or `data:TYPE` signature is one the companion describes.
 
 `checkNativeLibrarySource` adds an independent current-source check. Its producer
 metadata input must be projected from that source for the selected configuration,
-never copied from the sidecar under inspection. The check always hashes the current
-source, then regenerates the settled companion and compares the entire deterministic
+never copied from the sidecar under inspection. The check compares the current
+source's stored WIR identity, then regenerates the settled companion and compares the entire deterministic
 image. Changed aggregate fields, array geometry, static function ABI types and
 producer rows are refused even if both sidecar hashes were updated consistently.
 The producer bridge separately checks export identity and the actual C symbol map.
@@ -286,6 +294,12 @@ native library 'codec' needed by 'app': a file is not the one its manifest names
 
 ## Digests
 
-A digest is the plain SHA-256 of the file's bytes. The WIR content hash is the same
-algorithm with the header's hash field read as zero; `computeNativeDigestText`
-hashes the bytes with that window out of range.
+Header and native-library file digests are plain SHA-256 of their bytes. The
+`source-image` and `companion` fields instead copy the WIR content identity
+stored in each image's header: SHA-256 with the header's hash field read as zero.
+An image without a valid stored identity cannot match a publication.
+
+Version 2 used whole-file SHA-256 for those two WIR fields and is not read as
+version 3. Camp regenerates a v2 publication it derived itself; an external
+publication it cannot rebuild receives an unsupported-format diagnostic and
+must be republished. `computeNativeDigestText` remains the plain file-hash helper.

@@ -19,6 +19,12 @@ requested from that allocator, including the runtime's bookkeeping and alignment
 slack. Failed opens release their allocations and return no handle. Use one handle
 from one thread at a time; closing a null handle does nothing.
 
+`wstn_runtime_open_trusted` has the same parameters and ownership rules. It
+skips content hashing and WIR verification for an image the caller trusts.
+Container bounds, host compatibility and import binding are still checked.
+The existing `wstn_runtime_open` always verifies; the options layout and ABI
+version remain unchanged.
+
 A host import entry supplies a NUL-terminated entry name, a function pointer and a
 NUL-terminated canonical signature, as specified by
 [native-library-v1](../targets/native-library-v1.md#signatures). Open checks the

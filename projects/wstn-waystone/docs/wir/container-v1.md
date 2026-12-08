@@ -37,6 +37,11 @@ size `u64`, entry count `u32`, entry size `u32`, alignment `u32`, and reserved
 `u32`. Directory arithmetic and every `offset + size` relation are validated
 without wrapping before a pointer or source read is formed.
 
+`readWirImage` and `WirBufferedReader.validate` read container structure without re-hashing by default.
+Their explicit content-hash option performs that check when requested. `copyWirContentHash` and
+`copyWirContentHashText` return the identity stored by the producer. Explicit verifier entry points check
+contents; ordinary Camp commands trust stored identities and request full checks with `--verify`.
+
 ## Standard section and feature vocabulary
 
 Section values 1–29 are: `STRINGS`, `FILES`, `SEMANTIC_PROFILE`, `EXTENSIONS`,

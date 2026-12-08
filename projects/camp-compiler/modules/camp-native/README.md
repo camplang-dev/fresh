@@ -20,7 +20,9 @@ boundary.
   name the exact flag. Verified static providers automatically define it in the implementation tree.
   This canonical header placement and `<NAME>_STATIC` convention are temporary until after the B10N gate.
 - `campNativeVerifyTree` checks that a directory still holds the tree a digest
-  names, so a tree can be reused instead of generated again.
+  names. Its default checks file contents; `verifyContents = false` checks the
+  manifest and required file presence. The CLI uses that mode unless `--verify`
+  was requested, and writes the completion stamp only after generation finishes.
 - `campNativeReadLibraryConfiguration` reconstructs an artifact-only image's
   fixed symbolic project formulas in an owned configuration. It preserves the
   declaring/configuring provenance used for artifact names, accepts target atom
@@ -30,7 +32,7 @@ boundary.
   target for native artifact placement, without running a toolchain or changing
   the recorded symbolic configuration.
 - `campNativeStreamLibraryDependencies` reads selected WIR-module imports from
-  verified code and its target/project facts. It omits native C imports and
+  code and its target/project facts, without repeating content verification. It omits native C imports and
   retains module names, logical link names and imported interface identities,
   including repeated imports for the caller to deduplicate. This code closure
   comes from WIR imports rather than an optional Camp API dependency table.
@@ -44,29 +46,33 @@ boundary.
   Codeless producers keep their requested static/shared artifact and publish zero export rows. Windows requires
   an import library only when ABI exports need it; zero-export libraries retain every other identity check.
   The current companion and manifest arrangement is temporary until after the B10N gate.
-- `campNativeOpenLibrary` performs the complete current-source check and owns the verified companion and actual
+- `campNativeOpenLibrary` performs the current-source compatibility check and owns the companion and actual
   C export associations. A `CampNativeImage` can select this descriptor instead of portable definitions during
   generation and linking. Its link input comes from the manifest's role, including no import input for an empty
   Windows DLL; its publication fingerprint joins the consumer tree's cache key. Keep the descriptor alive through
   both calls. Public bridge types contain no Waystone descriptors.
 - `campNativeDescribeLibraryInputs` and `campNativeCheckLibraryInputs` encode and check the independent producer
   input record, including the relative canonical-header path. A valid changed input key requests a rebuild. With
-  the same key, manifest/header/path changes are refused. The canonical record has its own checksum; its size is
+  the same key, manifest/path changes are refused; header contents are checked when verification is requested.
+  The canonical record has its own checksum; its size is
   measured for the actual path. The publication layer writes it before committing the manifest.
 - `campNativeReuseLibrary` reads a publication before any C-tree generation can replace it. No publication or a
   valid changed input key requests a build; unchanged inputs require the record, header, manifest, companion and
-  every named native file to verify. A missing input record means no graph-cache publication and requests a build.
-  With a record present, missing or damaged outputs are refused with the publication path and an
-  explicit producer-build recovery instruction. A successful reuse returns an owned verified provider.
-  Publications made with a known compiler identity also record the whole-image digest and module name of every
+  every named native file to exist. Set `CampNativeLibraryCheckRequest.verify` to check content hashes and WIR;
+  ordinary use trusts the producer's stored identities. A missing input record requests a build.
+  Native manifest v3 stores the WIR header identities for source and companion. Compiler-owned derived v2
+  publications can request regeneration with `rebuildObsoletePublication`; external v2 publications are refused.
+  With a record present, missing outputs and explicitly checked damaged outputs are refused with the publication path
+  and an explicit producer-build recovery instruction. A successful reuse returns an owned provider.
+  Publications made with a known compiler identity also record the stored WIR identity and module name of every
   source dependency. An exact compiler/image match skips previously checked export signatures; target, settled
-  configuration, toolchain, manifest, header, companion and native-file integrity still verify. Legacy records,
+  configuration, toolchain, manifest and required file presence remain checked. Legacy records,
   unknown compiler identities and changed images take the complete source/export check. The optional rows extend
-  the Camp-owned input record; WIR and native manifest versions are unchanged.
+  the Camp-owned input record.
 - `campNativeRecheckLibrary` checks a held publication before a link or archive child. Its exact manifest fingerprint
-  and matching compiler/image proof retain the already verified provider and naming plan; all file, companion,
-  target and configuration integrity checks still run. Legacy records use the complete provider check. Missing or
-  changed publications are refused rather than rebuilt during a consumer's link.
+  and matching compiler/image proof retain the provider and naming plan. An invocation cache retains immutable
+  publication bytes and successful content checks, so another consumer does not repeat them. Required file presence,
+  target and configuration checks remain. Missing publications are refused during a consumer's link.
 - `campNativeSelectLibraryEnvironment` evaluates the producer's resolved flag graph against the selected catalog
   target and captures the discovered C compiler's version and debug/release profile. It owns the enabled project
   atom names; target facts stay inside the bridge. Its compiler version query compiles no source and runs no program.

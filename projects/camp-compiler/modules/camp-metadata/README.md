@@ -4,7 +4,13 @@
 schemas (`camp.flags` records the project flags of a build: names, formulas as text, and the declaring and
 configuring modules; see `docs/metadata/camp-metadata-v1.md`). A fourth set, `camp.imports` (`CIMP`, 1.0, one `IMPORT` table, optional and preservable), records the `--import` lines of a build: the provider alias, the library when it is a logical name, the condition as formula text, the declaring module and a `PATH` flag for a library the build named by a file, so no host path reaches the image; a reader that does not know the set skips it, and the interface fingerprint does not cover it. It projects bound Camp declarations into deterministic Waystone
 metadata tables, validates Camp relationships above Waystone's structural
-verification, and queries verified tables through borrowed mapped views.
+verification, and queries tables through borrowed mapped views.
+
+Ordinary `readCampMetadata` calls trust the producer's stored content identity. They check container and metadata
+extents, schema versions, interface availability and the minimum row layouts needed by typed accessors.
+`readCampMetadata(bytes, true, true)` additionally checks the content hash, WIR semantics and complete Camp schema
+relationships. The compiler's `--verify` and package intake use that full-check path. An owned
+`CompilerMetadataArtifact` retains a successful explicit check, so its `verify()` need not repeat it.
 
 Its compiler-facing boundary opens complete interfaces before declaration
 queries, emits normalized metadata-only companions, compares APIs by stable

@@ -20,6 +20,15 @@ Preflight performs these operations in order:
 6. compute a dependency-first, lexical-tie-broken initialization order; and
 7. bind each input against the selected target using one reused workspace.
 
+Embedding verifies contents by default. A caller that trusts its inputs, or has already performed its requested
+check, can set `WirRuntimeLinkRequest.skipVerification`. The loader then retains container bounds, identity
+comparisons, import compatibility, ordering and target binding. `WirRuntimeOptions.skipVerification` makes the
+same choice for `runWirImage` and `runWirImageWithHost`; `loadWirRuntimeModuleInto` takes `verify = true` by default.
+Camp owns this policy at admission: ordinary commands trust stored hashes, and `--verify` checks captured inputs
+once before passing trusted captures to the runtime.
+The C API keeps `wstn_runtime_open` verified and offers `wstn_runtime_open_trusted` as an additive opt-out;
+the options layout and ABI version remain unchanged.
+
 No loaded module, global storage, rodata object, or initializer exists during
 preflight. Therefore missing/duplicate imports, invalid WIR or proof data,
 target/catalog/profile mismatch, link cycles, and target binding failure return

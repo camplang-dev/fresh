@@ -135,8 +135,15 @@ Module times exclude work in nested dependency builds; the command total also in
 The flag changes no build identity or output artifact and is independent of progress and `--quiet`. An unavailable host clock
 or timing storage reports `Timing: unavailable` without changing the command result.
 
+`build`, `run`, `test` and `cover` also accept `--verify`. Ordinary commands trust producer-written content hashes;
+they retain container bounds, version checks, missing-file errors and target/ABI compatibility checks.
+`--verify` requests content re-hashing, WIR verification and complete Camp metadata validation for inputs and outputs.
+The invocation retains successful checks with its immutable captures. Package restore, install/upgrade and
+`package verify` always request full checks. Generated-C content edits are ignored by ordinary reuse; a missing
+file or completion stamp still requires regeneration.
+
 `build` loads the closed static project graph through the existing build-model
-loader, compiles the closed project, and writes verified portable WIR by
+loader, compiles the closed project, and writes portable WIR by
 first writing a sibling temporary file and then replacing the requested output.
 A static project reference receives the final flag formulas for its own dependency
 closure, including choices in the parent's build file. Target atoms stay symbolic;
@@ -152,9 +159,9 @@ scope's final symbolic flag formulas. A shared edge starts a separate scope and
 binds the producer's selected companion; private dependencies and flags stay
 inside that scope. Unchanged valid publications are reused before C-tree
 regeneration. Changed own code or dependency APIs require compilation; changed
-link inputs require linking. Unchanged damaged publications are refused with an explicit producer-build recovery instruction.
-The selected closure is checked again immediately before linker and archiver
-children. Shared runtime files are copied beside the executable. This runtime
+link inputs require linking. `--verify` refuses damaged publications with an explicit producer-build recovery instruction.
+The selected closure's required file presence is checked before linker and archiver
+children; successful content checks belong to the invocation's immutable captures. Shared runtime files are copied beside the executable. This runtime
 copying and the current runtime search-path policy are temporary until after the B10N gate.
 
 Two scoped producers can select the same public native folder and filename
@@ -164,7 +171,8 @@ path, with stable graph order breaking ties. Other colliding copies use
 bits encoded in Base32. The key includes target, profile, flags and toolchain,
 so native files live directly below it. Their original WIR, C tree, header and
 native publication stay together there. Only collisions use this placement;
-original source and publication hashes remain distinct and are checked on every reuse.
+original source and publication identities remain distinct. Ordinary reuse compares stored identities;
+`--verify` also checks the publication's contents.
 These consumer-owned collision copies are temporary until after the B10N gate.
 
 For a native build, static portable WIR references also build or reuse checked
@@ -213,12 +221,12 @@ profile and artifact kind, so that hash directory is the artifact directory.
 Installed package and bundled-library caches keep the usual native target/profile folders.
 The native C tree and canonical header are under `build/src/<module-name>/`.
 Package sources, payloads and locks are not build outputs.
-An unchanged damaged native publication refuses reuse. Rebuild a source producer explicitly;
+With `--verify`, a damaged native publication refuses reuse. Rebuild a source producer explicitly;
 for a fixed portable image, remove its derived cache directory and rebuild the
 consumer. The original image and package payload stay intact.
 
 An interpreted `run` builds or reuses the root project's portable WIR by the same compile-key rules as
-`build`. Its build record checks the captured image's content before reuse, and the current invocation
+`build`. Its build record compares stored keys and requires the output to exist; `--verify` checks its contents. The current invocation
 supplies the selected dependency images. The compiler service selects the host target, creates one
 persistent in-memory Waystone execution session, starts it with the program arguments, and resumes
 that same session through paused events until the entry completes. This invokes no C compiler or
@@ -245,9 +253,9 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   profile yet, so there is no profile part. These per-flagset C trees, including the current naming for formula settings,
   are temporary until after the B10N gate. Beside the files of the tree it keeps a `stamp` (the SHA-256 of the images, the
   commit of the compiler and the digest of the tree's manifest). A later build reuses the tree when the stamp still names the
-  same images and compiler and the manifest still matches every file; a compiler of unknown identity always writes the tree
+  same stored image identities and compiler and the manifest's files exist; `--verify` also checks their contents. A compiler of unknown identity always writes the tree
   again. The tree is complete when its stamp exists: it is written beside the final directory and moved into place, and the
-  stamp comes last. A build never writes an object or a log into it. `-o` does not apply and `run --target c99` has nothing to
+  stamp is removed before regeneration and written last. A build never writes an object or a log into it. `-o` does not apply and `run --target c99` has nothing to
   run. Source delivery supports static references. A shared reference is refused with a diagnostic naming hq#801,
   which tracks portable delivery of separate shared scopes.
 - `--target host` or a target of the catalog: a native program or library. `build` makes the tree as above, compiles and links
@@ -308,8 +316,8 @@ unchanged consumers. Static archives contain their own objects and are not rewri
 Native frontend WIR, object compilation and linking have separate checked success records. A missing or invalid
 object record recompiles; a missing final output or invalid link record relinks with the retained valid objects.
 Shared-runtime copies are checked by content even when compilation and linking are reused, including beside an
-explicit `-o` executable. Private producer input records may be discarded before provider selection; a damaged
-publication or a change to an already selected provider still fails the build.
+explicit `-o` executable. Private producer input records may be discarded before provider selection. Missing
+publications fail the build; content damage is checked with `--verify`.
 
 Ownership is recorded separately in `.camp-owned` before output files are written. Success records are invalidated
 before replacing their outputs and published after success. `clean` reads the project-reference graph without
@@ -443,8 +451,8 @@ source values report both locations, and repeatable options accumulate.
   load implementation references beside the program; API-only references supply
   declarations and are excluded from executable loading.
 - `--use NAME[@VERSION][:static|:shared|:api]` binds a locked installed package. The CLI
-  reads `packages.ini` beside the build file and verifies the installed
-  `cache/pkg/NAME/VERSION` payload against its identity, version, image hash and
+  reads `packages.ini` beside the build file and compares the installed
+  `cache/pkg/NAME/VERSION` payload's identity, version and stored image hash, together with its
   Camp/API-schema/WIR contracts. Reading never restores or downloads a package;
   an unavailable or invalid payload names `campc restore`. A conditional
   `--use{FORMULA}` is read only when its final configuration selects it.

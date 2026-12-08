@@ -7,6 +7,14 @@ source and API semantics without depending on executable WIR IDs.
 source/debug roles. Waystone verifies and preserves the physical tables without
 interpreting either Camp schema.
 
+Ordinary Camp artifact consumption trusts producer-written content identities.
+It checks container and table extents, supported versions, interface availability
+and row layouts required for typed access. Full WIR, metadata-reference and Camp
+schema validation is requested by `--verify`, package intake and compiler tests.
+An invocation retains successful checks with its immutable image, rather than
+repeating them for each metadata query. The Waystone metadata reader used by
+other applications still verifies by default and permits an explicit opt-out.
+
 The numeric set IDs are `0x43415049` (`camp.api`) and `0x434D4150`
 (`camp.wir-map`). `camp.api` version 1.1 adds explicit generated-declaration
 reconstruction contracts. Table IDs `0x1001` through `0x1013` belong to

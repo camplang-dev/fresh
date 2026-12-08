@@ -48,6 +48,12 @@ file's `--use` lines, a `use=` list, a lock section). `camp_package_restore_engi
 CLI's `restore` command calls: it needs `STD_FILE`, reads directory feeds, and is the only code here that writes files. Tests of the
 engine run against feeds and projects under `tmp/camp-packages-restore-*`.
 
+Restore, install, upgrade and `package verify` request the full WIR content-hash,
+WIR semantics and Camp metadata checks. Ordinary build, run and test consumption
+trusts the stored image identity and compares it with the lock; `--verify` adds
+the full content checks. File presence, format and package compatibility checks
+remain part of ordinary consumption.
+
 ### Consumption and its memory bound
 
 Build, run, test and the editor consume packages through the CLI's `--use` (see `camp-cli`), never through this module's engine: they

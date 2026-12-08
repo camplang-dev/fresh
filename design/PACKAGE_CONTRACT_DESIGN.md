@@ -12,7 +12,8 @@ A **package** is one library, published as one immutable **archive** that holds 
 (the file `campc build` writes, rule 1) with its complete Camp metadata, an optional source tree and documentation, and a
 manifest. A package is identified by a **name** and a stable **identity**, selected by an exact **version**, and checked
 by two hashes: the **archive hash** (what restore downloads) and the **`.wir` content hash** (what the compiler and the
-loader verify before any declaration is used; this is the `sha256` that B6.9's lock check already reads).
+loader compare with the producer-written WIR header; this is the `sha256` that B6.9's lock check already reads).
+Restore, install/upgrade and explicit verification recompute that hash and validate the complete image.
 
 Everything below follows from these rules, which are the plan's owner decisions applied:
 
@@ -100,9 +101,10 @@ package (it makes the lock and the cache keys structured for no consumer).
 2. The lock (`packages.ini`) records the identity, the version, the `.wir` content hash (`sha256`) and the archive hash
    (`archive`). Once a package is locked, the lock is the authority: a catalog, a mirror or a cache that offers different
    bytes for the locked version is an error, never an update.
-3. Before any declaration of a package is used, the compiler verifies the `.wir` content hash against the lock and the
-   identity and version against the image's metadata, then the metadata schema, language and runtime capabilities, the
-   complete-interface marker and the embedded dependency closure (the B6.9 check, unchanged).
+3. Ordinary use compares the stored `.wir` content hash against the lock, the identity and version against the
+   metadata, and the supported schema/language/runtime contracts, complete-interface marker and dependency closure.
+   Container and typed-table bounds remain checked. Restore and `--verify` additionally recompute content hashes
+   and verify WIR and the complete metadata schema. Successful checks are retained for the invocation's immutable inputs.
 4. The first restore of an unlocked dependency is trust on first use: the lock it writes is committed, and review of that
    diff is the trust decision.
 5. **Signing is not part of v1.** The catalog and manifest carry `format=1`; a reader rejects an unknown major format, so
@@ -132,7 +134,7 @@ silent choice. Two versions of one package never coexist in one build (a conflic
   the package, the version and the sources consulted. Recovery is explicit: add a source that serves the same identity,
   version and hash (the hash proves it is the same archive), or `campc restore --upgrade NAME`, which selects another
   version and changes the lock.
-- **A corrupt or edited cache entry** is detected at use by the `.wir` hash check and reported with the restore action. A
+- **Content damage in a cache entry** is detected by `--verify` or restore; ordinary use trusts its stored hash. A
   restore verifies the entry and replaces it atomically from a verified archive; the bad entry is moved aside, never
   deleted in place.
 - **A failed restore changes nothing:** archives are extracted into a scratch directory beside the cache and renamed into
