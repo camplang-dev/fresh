@@ -225,6 +225,10 @@ With `--verify`, a damaged native publication refuses reuse. Rebuild a source pr
 for a fixed portable image, remove its derived cache directory and rebuild the
 consumer. The original image and package payload stay intact.
 
+Portable project builds read the producer's saved API summary before loading its image. An unchanged managed
+output is checked for presence; compilation or execution loads the images it needs. Within one command,
+reference collections borrow immutable cached images and the bundled standard library is captured once.
+
 An interpreted `run` builds or reuses the root project's portable WIR by the same compile-key rules as
 `build`. Its build record compares stored keys and requires the output to exist; `--verify` checks its contents. The current invocation
 supplies the selected dependency images. The compiler service selects the host target, creates one
