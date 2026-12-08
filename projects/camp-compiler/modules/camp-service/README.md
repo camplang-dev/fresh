@@ -117,6 +117,14 @@ a session of its own, so no state survives from one test to the next, and classi
 file and line, and the allocation counts. `CompilationTestRunOptions.ignoreLeaks` turns a leak into a pass that
 still reports it. The generated source is a document named `<test harness>`; production code never sees it.
 
+`Compilation.writeTestArtifact()` writes a private, versioned test-build bundle containing the complete root harness,
+discovery catalog and immutable coverage/admission data. `CompilerService.openTestArtifact()` copies that bundle and
+the current dependency images supplied in `CompilerTestArtifactOptions`; it retains no compilation, syntax tree or
+binding model. `CompilerTestArtifact` shares the source runner's discovery, filtering, child-name loans, outcomes and
+coverage behavior. Target selection, the unlowered-extern guard and native-provider choices are prepared once for
+the owner, while each `runTest()` creates fresh runtime storage and counters. Missing, old or malformed bundles miss;
+the private byte format is not a portable publication contract. Dependencies are not embedded in the bundle.
+
 `CompilationTestRunOptions.coverage` takes a `CompilationCoverage`, which counts the instructions each test runs and
 adds them to the accumulator as `LINE`, `FUNCTION` and `BRANCH` records of the compilation's own sources: the
 generated harness, `@test`, `@factorytest` and `@testonly` declarations and code the configuration removed are left

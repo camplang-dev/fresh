@@ -649,6 +649,7 @@ bool executionSelectRecordedImports(
 	uint consumerCount,
 	unscoped(providers) char[] text,
 	uint* cursor,
+	bool rejectConflicts = false,
 	within allocator)
 {
 	ResolvedTarget* target = execution.target;
@@ -729,11 +730,11 @@ bool executionSelectRecordedImports(
 		if (!selected)
 			continue;
 		// A provider the command line binds, or an earlier line of the image, already serves the alias.
-		bool bound = false;
+		uint bound = *count;
 		for (uint existing = 0; existing < *count; existing++)
 			if (compilationTextEquals(providers[existing].name, line.getAlias()))
-				bound = true;
-		if (bound)
+				bound = existing;
+		if (bound < consumerCount || bound < *count && !rejectConflicts)
 			continue;
 		if (line.isPath() || line.getLibrary().length == 0)
 		{
@@ -742,7 +743,8 @@ bool executionSelectRecordedImports(
 			compilationImportFailureAppend(execution, "=LIBRARY");
 			return false;
 		}
-		if (*count == providers.length || *cursor + line.getAlias().length + line.getLibrary().length + 64 > text.length)
+		if ((*count == providers.length && bound == *count)
+			|| *cursor + line.getAlias().length + line.getLibrary().length + 64 > text.length)
 			return compilationImportFailed(execution, "too many native providers");
 		uint start = *cursor;
 		if (!compilationAppendText(text, cursor, line.getAlias()))
@@ -756,6 +758,13 @@ bool executionSelectRecordedImports(
 		if (!compilationAppendText(text, cursor, path))
 			return compilationImportFailed(execution, "native library of module '", moduleName, "' is too long");
 		path = text[pathStart..*cursor];
+		if (bound < *count)
+		{
+			if (compilationTextEquals(providers[bound].path, path)) continue;
+			return compilationImportFailed(execution, "native alias '", providerAlias,
+				"' is bound to different libraries by the program's modules; pass --import ", providerAlias,
+				"=LIBRARY to choose");
+		}
 		fixed Wstn::TargetNativeImportProvider[1] probe = { { providerAlias, path } };
 		Wstn::TargetOperationStatus probeStatus = default;
 		Wstn::TargetNativeImportSession* probed = Wstn::TargetNativeImportSession.begin(probe[..], out probeStatus);
@@ -769,5 +778,208 @@ bool executionSelectRecordedImports(
 		delete (escaped Wstn::TargetNativeImportSession*)probed;
 		providers[(*count)++] = { providerAlias, path };
 	}
+	return true;
+}
+
+// A restored test build keeps immutable target/import preparation, but every run gets a fresh runtime instance.
+internal escaped class CompilationTestImageExecution
+{
+	Allocator* owner;
+	escaped CompilationExecution* execution;
+	escaped byte[] images;
+	escaped CompilerWirFileReference[] references;
+	escaped string[] text;
+	uint textCount;
+	fixed CampWirNativeImportProvider[COMPILATION_MAX_NATIVE_IMPORTS] providers;
+	uint providerCount;
+	CompilerDiagnosticCode diagnostic;
+
+	internal CompilationTestImageExecution(within this.allocator) { this.owner = this.allocator; }
+
+	internal ~CompilationTestImageExecution()
+	{
+		within (this.owner)
+		{
+			delete this.execution;
+			delete this.images;
+			delete this.references;
+			for (uint index = 0; index < this.textCount; index++) delete this.text[index];
+			delete this.text;
+		}
+	}
+
+	const char[] keep(const char[] value, within Allocator* allocator)
+	{
+		if (this.textCount >= this.text.length) return default;
+		string kept = copyCompilationText(value);
+		if (kept == null) return default;
+		this.text[this.textCount++] = kept;
+		return kept;
+	}
+
+	internal bool initialize(CompilerServiceCore* core, CompilationTestArtifactData* data,
+		const CompilerTestArtifactOptions* options, within Allocator* allocator)
+	{
+		if (options.references.length > COMPILATION_MAX_PROGRAM_REFERENCES
+			|| options.nativeImports.length > this.providers.length) return false;
+		this.execution = new CompilationExecution(null);
+		if (this.execution == null) return false;
+		ResolvedTargetCreateResult target = options.target.name.length == 0 ? core.targetCatalog.resolveHostTarget()
+			: core.targetCatalog.resolveTarget(options.target.name, options.target.variants);
+		if (!target.succeeded())
+		{ this.diagnostic = TARGET_RESOLUTION_FAILED; return true; }
+		this.execution.target = (escaped)target.target;
+		if (!executionTestArtifactAdmission(core.targetCatalog, this.execution, data, out this.diagnostic)) return false;
+		if (this.diagnostic != default) return true;
+		nuint bytes = 0;
+		for (nuint index = 0; index < options.references.length; index++)
+		{
+			if (options.references[index].referenceRole == CompilationReferenceRole.API_ONLY) continue;
+			if (options.references[index].image.length > nuint.MAX - bytes) return false;
+			bytes += options.references[index].image.length;
+		}
+		this.images = new byte[bytes];
+		this.references = new CompilerWirFileReference[options.references.length] {};
+		this.text = new string[options.references.length * 3 + this.providers.length * 2] {};
+		if ((bytes != 0 && this.images.elements == null)
+			|| (options.references.length != 0 && this.references.elements == null) || this.text.elements == null)
+			return false;
+		nuint cursor = 0;
+		for (uint index = 0; index < options.references.length; index++)
+		{
+			CompilerWirFileReference source = options.references[index];
+			CompilerWirFileReference* kept = &this.references[index];
+			kept.name = (escaped const char[])this.keep(source.name);
+			kept.declaredName = (escaped const char[])this.keep(source.declaredName);
+			kept.interfaceFingerprint = (escaped const char[])this.keep(source.interfaceFingerprint);
+			if (this.textCount != (index + 1) * 3) return false;
+			kept.referenceRole = source.referenceRole;
+			if (source.referenceRole == CompilationReferenceRole.API_ONLY) continue;
+			for (nuint offset = 0; offset < source.image.length; offset++) this.images[cursor + offset] = source.image[offset];
+			kept.image = this.images[cursor..cursor + source.image.length];
+			cursor += source.image.length;
+		}
+		fixed Wstn::TargetNativeImportProvider[COMPILATION_MAX_NATIVE_IMPORTS] providers = default;
+		fixed char[8192] paths = default;
+		uint used = 0;
+		uint count = 0;
+		for (uint index = 0; index < options.nativeImports.length; index++)
+		{
+			const char[] path = default;
+			if (!compilationLogicalLibraryPath(this.execution.target, options.nativeImports[index].path, paths[..], &used, out path))
+			{ this.diagnostic = EXECUTION_FAILED; return true; }
+			providers[count++] = { options.nativeImports[index].name, path };
+		}
+		uint consumerCount = count;
+		for (uint index = 0; index <= this.references.length; index++)
+		{
+			if (index != 0 && this.references[index - 1].referenceRole == CompilationReferenceRole.API_ONLY) continue;
+			const byte[] image = data.image;
+			if (index != 0) image = this.references[index - 1].image;
+			// Most compiler modules have no native providers. Read their borrowed directory, not an owned image copy.
+			CampMetadataReadResult recorded = readCampMetadata(image, false);
+			if (!recorded.succeeded() || recorded.reader.getImportCount() == 0) continue;
+			CompilerMetadataOpenResult opened = openCompilerMetadataArtifact(image);
+			if (!opened.succeeded()) { this.diagnostic = EXECUTION_FAILED; return true; }
+			CompilerMetadataArtifact* metadata = opened.getArtifact() finally delete;
+			if (!executionSelectRecordedImports(core.targetCatalog, this.execution, metadata, providers[..], &count,
+				consumerCount, paths[..], &used, true))
+			{ this.diagnostic = EXECUTION_FAILED; return true; }
+		}
+		for (uint index = 0; index < count; index++)
+		{
+			uint before = this.textCount;
+			const char[] name = this.keep(providers[index].name);
+			const char[] path = this.keep(providers[index].path);
+			if (this.textCount != before + 2) return false;
+			CampWirNativeImportProvider provider = { name, path };
+			this.providers[this.providerCount++] = (escaped)provider;
+		}
+		return true;
+	}
+
+	internal ExecutionSessionCreateResult createSession(CompilerServiceCore* core, const byte[] image, uint entry,
+		ExecutionOptions options, within Allocator* allocator)
+	{
+		if (this.diagnostic != default) return { FAILED, null, this.diagnostic };
+		fixed CampWirProgramReference[COMPILATION_MAX_PROGRAM_REFERENCES] references = default;
+		uint count = 0;
+		for (uint index = 0; index < this.references.length; index++)
+		{
+			CompilerWirFileReference reference = this.references[index];
+			if (reference.referenceRole == CompilationReferenceRole.API_ONLY) continue;
+			references[count++] = { reference.name, reference.image, reference.declaredName, reference.interfaceFingerprint };
+		}
+		CampWirExecutionCreateResult created = createCampWirImageExecution(image, entry, references[..count],
+			this.execution.target, null, this.providers[..this.providerCount], null, options, &this.execution.linkFailure);
+		if (!created.succeeded()) return { created.status, null, compilationSessionDiagnostic(created.getDiagnostic().getCode()) };
+		CampWirExecutionSession* wir = (escaped)created.getSession();
+		if (!core.tryRetain()) { delete wir; return { FAILED, null, EXECUTION_FAILED }; }
+		ExecutionSession* session = new ExecutionSession(wir, (escaped)core, 3);
+		if (session == null) { core.release(); delete wir; return { RESOURCE_LIMIT, null, default }; }
+		return { OK, (escaped)session, default };
+	}
+}
+
+// Reconstructs the root's recorded formulas once, then evaluates the exact condition IDs captured during lowering.
+bool executionTestArtifactAdmission(TargetCatalog* catalog, CompilationExecution* execution,
+	CompilationTestArtifactData* data, out CompilerDiagnosticCode diagnostic, within Allocator* allocator)
+{
+	diagnostic = default;
+	if (data.admission.length == 0) return true;
+	CampMetadataReadResult opened = readCampMetadata(data.image);
+	if (!opened.succeeded() || catalog.getFactCount() > 128 || opened.reader.getFlagCount() > 256) return false;
+	fixed TargetFactDescriptor[128] facts = default;
+	fixed ConfigurationImportedAtomInput[128] imports = default;
+	fixed ConfigurationAtomValueInput[128] atoms = default;
+	for (uint index = 0; index < catalog.getFactCount(); index++)
+	{
+		if (!catalog.getFact(index, out facts[index])) return false;
+		const char[] name = facts[index].name.characters[..facts[index].name.length];
+		imports[index] = { name };
+		atoms[index] = { name, execution.target.isFactEnabled(name) };
+	}
+	fixed ConfigurationDefinitionInput[256] definitions = default;
+	List<char>* text = new List<char>() finally delete;
+	if (text == null) return false;
+	// Stabilize the backing array before borrowing slices for the resolver.
+	for (uint row = 1; row <= opened.reader.getFlagCount(); row++)
+	{
+		CampMetadataFlagView flag;
+		if (!opened.reader.flagAt(row, out flag)) return false;
+		for (nuint index = 0; index < flag.getName().length; index++) text.add((char)flag.getName()[index]);
+		text.add('=');
+		for (nuint index = 0; index < flag.getActiveFormula().length; index++) text.add((char)flag.getActiveFormula()[index]);
+	}
+	char[] characters = text.copyArray() finally delete;
+	if (text.Length != 0 && characters.elements == null) return false;
+	uint cursor = 0;
+	for (uint row = 1; row <= opened.reader.getFlagCount(); row++)
+	{
+		CampMetadataFlagView flag;
+		if (!opened.reader.flagAt(row, out flag)) return false;
+		uint length = (uint)(flag.getName().length + 1 + flag.getActiveFormula().length);
+		definitions[row - 1] = { DECLARE, characters[cursor..cursor + length], default, default, default, COMMAND_LINE };
+		cursor += length;
+	}
+	ConfigurationResolveResult resolved = resolveConfiguration(definitions[..opened.reader.getFlagCount()], imports[..catalog.getFactCount()]);
+	if (!resolved.succeeded()) return false;
+	ResolvedConfiguration* configuration = resolved.configuration finally delete;
+	SyntaxConfigurationValue[] values = stackalloc SyntaxConfigurationValue[catalog.getFactCount() + configuration.getFlagCount() + 1] {};
+	uint count = 0;
+	for (uint index = 0; index < catalog.getFactCount(); index++) values[count++] = { atoms[index].name, atoms[index].enabled };
+	for (uint index = 0; index < configuration.getFlagCount(); index++)
+	{
+		bool enabled = false;
+		if (!configuration.evaluateFlag(index, atoms[..catalog.getFactCount()], out enabled)) return false;
+		values[count++] = { configuration.getFlagName(index), enabled };
+	}
+	bool known = false;
+	for (uint index = 0; index < count; index++)
+		if (compilationTextEquals(values[index].name, "TEST_MODULE")) { values[index].enabled = true; known = true; }
+	if (!known) values[count++] = { "TEST_MODULE", true };
+	bool blocked = false;
+	if (!compilationEvaluateTestAdmission(&opened.reader, data.admission, values[..count], out blocked)) return false;
+	if (blocked) diagnostic = UNSUPPORTED_NATIVE_CALL;
 	return true;
 }
