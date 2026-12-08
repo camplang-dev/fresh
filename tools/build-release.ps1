@@ -33,7 +33,6 @@ function Invoke-In([string] $Directory, [scriptblock] $Block, [string] $What) {
 
 try {
 	Write-Output 'build-release: Release campc'
-	Invoke-In (Join-Path $modules 'camp-cli') { & $tool build camp-cli.campbuild --profile RELEASE } 'the camp-cli Release build'
 	Invoke-In (Join-Path $modules 'campc') { & $tool build campc.campbuild --profile RELEASE } 'the campc Release build'
 	$artifact = Get-ChildItem -LiteralPath $compilerBin -Directory | Where-Object { $_.Name -like '*_RELEASE' } |
 		ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -File | Where-Object { $_.Name -eq 'campc.exe' -or $_.Name -eq 'campc' } } |

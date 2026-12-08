@@ -38,7 +38,6 @@ compiler_bin="$repo_root/projects/camp-compiler/bin"
 
 # --- build the Release campc ------------------------------------------------------------------------------------
 echo "build-release: Release campc"
-(cd "$modules/camp-cli" && "$tool" build camp-cli.campbuild --profile RELEASE)
 (cd "$modules/campc" && "$tool" build campc.campbuild --profile RELEASE)
 artifact=''
 while IFS= read -r -d '' candidate; do
