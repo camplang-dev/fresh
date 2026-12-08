@@ -31,6 +31,12 @@ segments retain exact spans plus parsed expression subtrees.
 syntax IDs for unchanged subtrees outside the supplied edit span. The previous
 snapshot remains immutable and queryable.
 
+Finalized snapshots retain using-declaration node indices in the order of a full
+node scan. `getUsingDeclarationCount` and `getUsingDeclaration` enumerate those
+candidates without inspecting unrelated expressions. Names, aliases and namespace
+targets are still resolved by each consumer. A failed index allocation retains
+the scan fallback, and reparsing builds an independent index for the new snapshot.
+
 ## Canonical requirements
 
 `ConditionalAvailabilityTable.canonicalize()` gives a requirement its one canonical form (BUG-638 rule 9): constants and double negations
