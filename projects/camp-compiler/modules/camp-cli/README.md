@@ -511,6 +511,14 @@ instead of the artifact directory, in the bootstrap's formats. Without it, the d
 command with no argument reads that file. A test project can be the project that holds the tests or a separate
 project that references the production project; only the root module sees `@test` and `@testonly`.
 
+The complete test harness, discovery catalog and coverage mapping are saved in a private
+`NAME.camp-test-build` beside the default test reports, with its completion record written last.
+Unchanged `test` and `cover` invocations share that build; filters, leak policy and report destinations
+are run inputs. Current dependency implementations are loaded for each invocation, and each test still
+gets fresh interpreter state. Changed build inputs or missing, obsolete or incomplete output rebuild it.
+`--list` can save a declaration-only catalog, which cannot replace an executable test build.
+`campc clean` removes the private build and its record.
+
 ### Artifact directory
 
 A plain `campc test` writes its result files into `bin/<name>/` beside the build file, where `<name>` follows the
@@ -530,8 +538,8 @@ the same flag rule and, for now, without the profile and link-kind parts (see th
 `tools/run-test-parity.sh` runs the fixtures in `tools/test-parity-fixtures/` through this `campc` and the
 bootstrap and compares stdout, stderr, exit status and the parsed result files. Intended differences:
 every test runs in an interpreter session of its own (the bootstrap shares one process); a trapping test is a
-`trap` failure (the bootstrap's harness crashes with exit 139); `durationMs` is always 0; a validated compilation is not reused and no
-`.camp-test-cache.json` is written (beta keeps no validated cache record), and the artifact directory is named
+`trap` failure (the bootstrap's harness crashes with exit 139); `durationMs` is always 0; reusable test output uses
+the private format described above rather than `.camp-test-cache.json`, and the artifact directory is named
 for beta's target (below), not the bootstrap's C toolchain.
 A factory test's calls are reported by a wrapper that lowering builds (tix 5136), so every valid declaration shape
 is covered: unnamed parameters, `in` parameters, comments in the parameter list, expression bodies, and a

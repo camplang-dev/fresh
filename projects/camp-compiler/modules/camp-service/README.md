@@ -124,6 +124,9 @@ binding model. `CompilerTestArtifact` shares the source runner's discovery, filt
 coverage behavior. Target selection, the unlowered-extern guard and native-provider choices are prepared once for
 the owner, while each `runTest()` creates fresh runtime storage and counters. Missing, old or malformed bundles miss;
 the private byte format is not a portable publication contract. Dependencies are not embedded in the bundle.
+For metadata-only test compilations, the bundle holds discovery without an executable harness.
+`CompilerTestArtifactOptions.discoveryOnly` opens either kind for listing without resolving a target or native
+providers; `runTest()` returns false on an owner opened in that mode. Production compilations do not write test bundles.
 
 `CompilationTestRunOptions.coverage` takes a `CompilationCoverage`, which counts the instructions each test runs and
 adds them to the accumulator as `LINE`, `FUNCTION` and `BRANCH` records of the compilation's own sources: the
