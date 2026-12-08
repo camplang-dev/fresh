@@ -152,6 +152,62 @@ public struct CompilationTestResult
 	public scoped(this) const char[] getSourceFile() => this.sourcefileCharacters[..this.sourcefileLength];
 }
 
+// Runner state is independent of syntax/semantic ownership, so restored test artifacts can use the same collector.
+internal struct CompilationTestRunState
+{
+	Allocator* ownerAllocator;
+	Table<CompilationTestChild> children;
+	escaped List<string>* names;
+	uint count;
+
+	internal void release()
+	{
+		within (this.ownerAllocator)
+		{
+			this.children.release();
+			if (this.names != null)
+			{
+				for (nuint index = 0; index < this.names.getLength(); index++) delete this.names.getItem(index);
+				delete this.names;
+				this.names = null;
+			}
+		}
+		this.count = 0;
+	}
+}
+
+// One session is owned either directly or by a WIR-file execution wrapper.
+internal struct CompilationTestSession
+{
+	ExecutionSession* session;
+	escaped ExecutionSession* owned;
+	escaped CompilerWirFileExecution* image;
+	CompilerDiagnosticCode diagnostic;
+}
+
+internal struct CompilationTestRunner
+{
+	CompilationTestRunState* state;
+	const CompilationTest[] tests;
+	const char[] defaultFilters;
+	bool hasHarness;
+	void* context;
+	fn void(void* context, CompilationTestCollector* collector, ulong limit, Allocator* allocator,
+		out CompilationTestSession session) createSession;
+	fn bool(void* context, ExecutionSession* session, CompilationCoverage* coverage, Allocator* allocator) collectCoverage;
+}
+
+void compilationSourceTestSession(void* context, CompilationTestCollector* collector, ulong limit, Allocator* allocator,
+	out CompilationTestSession session)
+{
+	Compilation* compilation = (Compilation*)context;
+	ExecutionSessionCreateResult created = within (allocator) compilation.createLoggedSession(collector.write, limit);
+	session = { created.getSession(), created.getSession(), null, created.getDiagnostic() };
+}
+
+bool compilationSourceTestCoverage(void* context, ExecutionSession* session, CompilationCoverage* coverage,
+	Allocator* allocator) => within (allocator) compilationCollectCoverage((Compilation*)context, session, coverage);
+
 // Reads the log lines of one test run: the harness record is kept, every other line is the test's own.
 class CompilationTestCollector
 {
@@ -160,7 +216,7 @@ class CompilationTestCollector
 	uint field;
 	uint childField;
 	bool complete;
-	Compilation* compilation;
+	CompilationTestRunState* state;
 	uint childNameRemaining;
 	CompilationTestChild current;
 	fixed char[COMPILATION_TEST_KIND_CAPACITY] status;
@@ -183,19 +239,19 @@ class CompilationTestCollector
 			uint length = (uint)compilationTestParse(value);
 			if (length > uint.MAX - 12)
 				return false;
-			within (this.compilation.ownerAllocator)
+			within (this.state.ownerAllocator)
 			{
-				if (this.compilation.testChildNames == null)
-					this.compilation.testChildNames = new List<string>();
+				if (this.state.names == null)
+					this.state.names = new List<string>();
 				char[] name = new char[length + 12];
-				if (this.compilation.testChildNames == null || name.elements == null)
+				if (this.state.names == null || name.elements == null)
 				{
 					delete name;
 					return false;
 				}
-				nuint before = this.compilation.testChildNames.getLength();
-				this.compilation.testChildNames.add((escaped string)name.elements);
-				if (this.compilation.testChildNames.getLength() == before)
+				nuint before = this.state.names.getLength();
+				this.state.names.add((escaped string)name.elements);
+				if (this.state.names.getLength() == before)
 				{
 					delete name;
 					return false;
@@ -238,10 +294,10 @@ class CompilationTestCollector
 		else
 		{
 			this.current.sourceline = (uint)compilationTestParse(value);
-			// The name buffer is owned by this compilation, rather than by the collector's current record.
+			// The runner owns the name buffer across runs, rather than the collector's current record.
 			CompilationTestChild stored = (escaped CompilationTestChild)this.current;
 			bool kept = false;
-			within (this.compilation.ownerAllocator) kept = this.compilation.testChildren.append(stored);
+			within (this.state.ownerAllocator) kept = this.state.children.append(stored);
 			if (!kept)
 				return false;
 			this.childField = 0;
@@ -366,10 +422,10 @@ void compilationTestLocate(CompilationTestResult* result, CompilationTest* test)
 }
 
 // Orders the children the last run reported by the call they came from, and numbers the names that repeat.
-bool compilationFinishChildren(Compilation* compilation, uint count)
+bool compilationFinishChildren(CompilationTestRunState* state, uint count)
 {
-	compilation.testChildCount = count;
-	CompilationTestChild[] children = compilation.testChildren.range(0, count);
+	state.count = count;
+	CompilationTestChild[] children = state.children.range(0, count);
 	for (uint index = 1; index < count; index++)
 	{
 		CompilationTestChild item = children[index];
@@ -382,7 +438,7 @@ bool compilationFinishChildren(Compilation* compilation, uint count)
 		children[position] = item;
 	}
 	// A name that more than one child reports gets `.1`, `.2` and so on in call order.
-	uint[] numbers = within (compilation.ownerAllocator) new uint[count];
+	uint[] numbers = within (state.ownerAllocator) new uint[count];
 	if (count != 0 && numbers.elements == null)
 		return false;
 	for (uint index = 0; index < count; index++)
@@ -411,8 +467,8 @@ bool compilationFinishChildren(Compilation* compilation, uint count)
 	for (uint index = 0; index < count; index++)
 		if (!children[index].filtered)
 			children[kept++] = children[index];
-	compilation.testChildCount = kept;
-	within (compilation.ownerAllocator) delete numbers;
+	state.count = kept;
+	within (state.ownerAllocator) delete numbers;
 	return true;
 }
 
@@ -426,20 +482,37 @@ internal bool compilationRunTest(
 	within Allocator* allocator)
 {
 	result = default;
-	compilation.testChildCount = 0;
-	compilation.testChildren.clear();
+	compilation.testRun.ownerAllocator = compilation.ownerAllocator;
+	CompilationTestRunner runner = {
+		.state = &compilation.testRun,
+		.tests = compilation.testTable[..compilation.testTableCount],
+		.defaultFilters = compilation.defaultTestFilters,
+		.hasHarness = (uint)compilation.generatedDocument != 0,
+		.context = compilation,
+		.createSession = compilationSourceTestSession,
+		.collectCoverage = compilationSourceTestCoverage
+	};
+	return compilationRunTestRunner(&runner, ordinal, options, out result, cancellation);
+}
+
+internal bool compilationRunTestRunner(CompilationTestRunner* runner, uint ordinal, CompilationTestRunOptions options,
+	out CompilationTestResult result, CancellationToken* cancellation, within Allocator* allocator)
+{
+	result = default;
+	runner.state.count = 0;
+	runner.state.children.clear();
 	CompilationTestCollector* collector = new CompilationTestCollector(options.output, options.forwardOutput) finally delete;
 	if (collector == null)
 		return false;
-	collector.compilation = compilation;
-	bool ran = compilationRunTestWith(compilation, ordinal, options, out result, collector, cancellation);
-	bool finished = compilationFinishChildren(compilation, compilation.testChildren.count);
+	collector.state = runner.state;
+	bool ran = compilationRunTestWith(runner, ordinal, options, out result, collector, cancellation);
+	bool finished = compilationFinishChildren(runner.state, runner.state.children.count);
 	return ran && finished;
 }
 
 // Runs the test with the collector that reads its records.
 bool compilationRunTestWith(
-	Compilation* compilation,
+	CompilationTestRunner* runner,
 	uint ordinal,
 	CompilationTestRunOptions options,
 	out CompilationTestResult result,
@@ -448,9 +521,9 @@ bool compilationRunTestWith(
 	within Allocator* allocator)
 {
 	result = default;
-	CompilationTest test = default;
-	if (!compilation.getTest(ordinal, out test))
+	if (ordinal >= runner.tests.length)
 		return false;
+	CompilationTest test = runner.tests[ordinal];
 	if (test.isSkipped())
 	{
 		result.outcome = CompilationTestOutcome.SKIPPED;
@@ -466,21 +539,22 @@ bool compilationRunTestWith(
 		return true;
 	}
 	result.outcome = CompilationTestOutcome.ERROR;
-	if ((uint)compilation.generatedDocument == 0)
+	if (!runner.hasHarness)
 		return true;
-	ExecutionSessionCreateResult created = compilation.createLoggedSession(
-		collector.write, options.logInputLimit);
-	if (!created.succeeded())
+	CompilationTestSession created = default;
+	runner.createSession(runner.context, collector, options.logInputLimit, allocator, out created);
+	finally { delete created.owned; delete created.image; }
+	if (created.session == null)
 	{
 		result.kindLength = compilationTestCopy(result.kindCharacters[..], "session-creation-failed");
 		result.messageLength = compilationTestCopy(result.messageCharacters[..],
-			created.getDiagnostic() == CompilerDiagnosticCode.UNSUPPORTED_NATIVE_CALL
+			created.diagnostic == CompilerDiagnosticCode.UNSUPPORTED_NATIVE_CALL
 				? "the session was not created: an explicit extern of the root module that this target selects was not lowered"
 				: "the session was not created");
 		return true;
 	}
-	ExecutionSession* session = created.getSession() finally delete;
-	const char[] filters = options.overrideFilters ? options.filters : compilation.defaultTestFilters;
+	ExecutionSession* session = created.session;
+	const char[] filters = options.overrideFilters ? options.filters : runner.defaultFilters;
 	fixed long[3] arguments = default;
 	arguments[0] = (long)ordinal;
 	arguments[1] = (long)(nuint)filters.elements;
@@ -488,7 +562,7 @@ bool compilationRunTestWith(
 	bool counting = options.coverage != null && session.enableCoverage();
 	ExecutionResult executed = session.runWithArguments(arguments[..], cancellation);
 	if (counting)
-		compilationCollectCoverage(compilation, session, options.coverage);
+		runner.collectCoverage(runner.context, session, options.coverage, allocator);
 	if (executed.getEvent() == ExecutionEventKind.TRAPPED)
 	{
 		result.outcome = CompilationTestOutcome.TRAPPED;
