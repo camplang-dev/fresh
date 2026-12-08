@@ -599,6 +599,82 @@ struct CampCliPrepareProjectRequest
 	bool defaultOutput;
 }
 
+// Keep cache-hit execution in its own frame rather than retaining its temporaries in project preparation.
+bool tryRunCampCliCachedTests(const CampCliPrepareProjectRequest* input, CampCliReferences* references,
+	ResolvedConfiguration* configuration, CampCliTestCache* cache, out CampCliResult result,
+	within Allocator* allocator)
+{
+	CampCliOptions* options = input.options;
+	CampCliWriters writers = input.writers;
+	CampCliBuildUniverse* universe = input.universe;
+	result = { 1, FAILED };
+	if (!options.testList && !references.materialize(options, writers)) return true;
+	CompilerTestArtifact* restored = null;
+	finally delete restored;
+	{
+		CampCliBinaryReadResult read = readCampCliBinaryFile(cache.getFile());
+		finally delete read.bytes;
+		if (read.status == OK) restored = campCliOpenTestBuild(input.service, options, references, read.bytes);
+	}
+	if (restored == null) return false;
+	string build = campCliParentPath(campCliOutputAnchor(options)) finally delete;
+	string reports = build == null ? null : campCliTestArtifactDirectory(build, configuration,
+		campCliRootLinkKind(input.loaded.graph, universe.getRootBuildPath()), options.cover) finally delete;
+	if (build == null || reports == null)
+	{
+		result = { 1, RESOURCE_LIMIT };
+		return true;
+	}
+	if (input.timingModule) options.timing.reuseModule();
+	campCliProgressStep(options, writers, "up to date");
+	result = runCampCliTestCommand(restored, options, writers, universe, build, reports, input.cancellation);
+	return true;
+}
+
+bool tryBuildCampCliCachedNative(const CampCliPrepareProjectRequest* input, ResolvedConfiguration* configuration,
+	const CampCliModuleKeys* keys, const char[] frontend, const char[] buildFingerprint,
+	CampCliReferences* references, out CampCliResult result, within Allocator* allocator)
+{
+	result = default;
+	CampCliOptions* options = input.options;
+	CampCliWriters writers = input.writers;
+	PackageWirIdentity identity = default;
+	if (!campCliWirBuildRecordMatches(frontend, keys, options.rebuild, out identity)
+		|| options.verify && campCliReferenceStaleReason(frontend, keys.compile[..], options).length != 0)
+		return false;
+	CampCliBinaryReadResult cached = readCampCliBinaryFile(frontend);
+	finally delete cached.bytes;
+	if (cached.status != OK) return false;
+	CampCliBuildUniverse* universe = input.universe;
+	BuildGraph* graph = input.loaded.graph;
+	string root = campCliOutputRoot(graph, universe.getRootBuildPath(), campCliOutputAnchor(options)) finally delete;
+	string name = copyCampCliText(campCliRootModuleName(graph, universe.getRootBuildPath())) finally delete;
+	const char[] link = campCliRootLinkKind(graph, universe.getRootBuildPath());
+	CampNativeArtifact artifact = options.nativeReference != null ? options.nativeReference.getArtifact()
+		: campCliTextEquals(link, "static") ? CampNativeArtifact.STATIC_LIBRARY
+		: campCliTextEquals(link, "shared") ? CampNativeArtifact.SHARED_LIBRARY : CampNativeArtifact.EXECUTABLE;
+	// Native generation needs the image and placement, so release the loaded source graph first.
+	delete graph; delete input.loaded.diagnostics; delete universe;
+	if (root == null || name == null)
+	{
+		result = { 1, RESOURCE_LIMIT };
+		return true;
+	}
+	bool run = options.command == CampCliCommand.RUN;
+	if (run && (uint)identity.getEntrySymbol() == 0)
+	{
+		writers.error.write("campc: root module does not declare int main()");
+		writers.error.newLine();
+		result = { 1, FAILED };
+		return true;
+	}
+	campCliProgressStep(options, writers, "reuse WIR");
+	CampCliResult built = buildCampCliRootImageCTree(cached.bytes, configuration, options, writers,
+		root, name, artifact, run, buildFingerprint, references);
+	result = { built.exitCode, built.status, 0, identity, true };
+	return true;
+}
+
 CampCliResult prepareCampCliProject(const CampCliPrepareProjectRequest* input, within Allocator* allocator)
 {
 	CompilerService* service = input.service;
@@ -775,31 +851,9 @@ CampCliResult prepareCampCliProject(const CampCliPrepareProjectRequest* input, w
 			}
 			if (testCache.matches(options.rebuild, options.testList))
 			{
-				if (!options.testList && !references.materialize(options, writers))
+				CampCliResult tested = default;
+				if (tryRunCampCliCachedTests(input, references, selection.configuration, testCache, out tested))
 				{
-					delete loaded.graph; delete loaded.diagnostics; delete universe;
-					return { 1, FAILED };
-				}
-				CompilerTestArtifact* restored = null;
-				finally delete restored;
-				{
-					CampCliBinaryReadResult read = readCampCliBinaryFile(testCache.getFile());
-					finally delete read.bytes;
-					if (read.status == OK) restored = campCliOpenTestBuild(service, options, references, read.bytes);
-				}
-				if (restored != null)
-				{
-					string build = campCliParentPath(campCliOutputAnchor(options)) finally delete;
-					string reports = build == null ? null : campCliTestArtifactDirectory(build, selection.configuration,
-						campCliRootLinkKind(loaded.graph, universe.getRootBuildPath()), options.cover) finally delete;
-					if (build == null || reports == null)
-					{
-						delete loaded.graph; delete loaded.diagnostics; delete universe;
-						return { 1, RESOURCE_LIMIT };
-					}
-					if (timingModule) options.timing.reuseModule();
-					campCliProgressStep(options, writers, "up to date");
-					CampCliResult tested = runCampCliTestCommand(restored, options, writers, universe, build, reports, cancellation);
 					delete loaded.graph; delete loaded.diagnostics; delete universe;
 					return tested;
 				}
@@ -824,37 +878,12 @@ CampCliResult prepareCampCliProject(const CampCliPrepareProjectRequest* input, w
 				delete universe;
 				return { 1, FAILED };
 			}
-			if (campCliWirBuildRecordMatches(nativeFrontend, &moduleKeys, options.rebuild, out cachedIdentity)
-				&& (!options.verify || campCliReferenceStaleReason(nativeFrontend, moduleKeys.compile[..], options).length == 0))
+			CampCliResult cachedNative = default;
+			if (tryBuildCampCliCachedNative(input, selection.configuration, &moduleKeys, nativeFrontend,
+				buildFingerprint[..], references, out cachedNative))
 			{
-				CampCliBinaryReadResult cached = readCampCliBinaryFile(nativeFrontend);
-				finally delete cached.bytes;
-				if (cached.status == OK)
-				{
-					string root = campCliOutputRoot(loaded.graph, universe.getRootBuildPath(), campCliOutputAnchor(options)) finally delete;
-					string name = copyCampCliText(campCliRootModuleName(loaded.graph, universe.getRootBuildPath())) finally delete;
-					const char[] link = campCliRootLinkKind(loaded.graph, universe.getRootBuildPath());
-					CampNativeArtifact artifact = options.nativeReference != null ? options.nativeReference.getArtifact()
-						: campCliTextEquals(link, "static") ? CampNativeArtifact.STATIC_LIBRARY
-						: campCliTextEquals(link, "shared") ? CampNativeArtifact.SHARED_LIBRARY : CampNativeArtifact.EXECUTABLE;
-					delete loaded.graph;
-					delete loaded.diagnostics;
-					delete universe;
-					if (root == null || name == null)
-						return { 1, RESOURCE_LIMIT };
-					bool run = options.command == CampCliCommand.RUN;
-					if (run && (uint)cachedIdentity.getEntrySymbol() == 0)
-					{
-						writers.error.write("campc: root module does not declare int main()");
-						writers.error.newLine();
-						return { 1, FAILED };
-					}
-					campCliProgressStep(options, writers, "reuse WIR");
-					CampCliResult built = buildCampCliRootImageCTree(cached.bytes, selection.configuration, options,
-						writers, root, name, artifact, run, buildFingerprint[..], references);
-					actionCompleted = built.exitCode == 0;
-					return { built.exitCode, built.status, 0, cachedIdentity, true };
-				}
+				actionCompleted = cachedNative.exitCode == 0;
+				return cachedNative;
 			}
 			if (!campCliInvalidateWirBuildRecord(nativeFrontend))
 			{
