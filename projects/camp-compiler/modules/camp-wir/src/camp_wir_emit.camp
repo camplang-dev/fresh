@@ -63,7 +63,23 @@ struct CampWirFunctionTable
 	uint[] symbolHeads;
 	uint[] bodyNext;
 	LoweringScalarType[] parameters;
+	const uint[] parameterOffsets;
 	const uint[] moduleCallShapes;
+}
+
+// Emission adds one row per actual instruction, including argument moves and spills.
+// Keep growth independent of the maximum supported arity and report allocation failure atomically.
+struct CampWirInstructionMaps
+{
+	Allocator* allocator;
+	Table<CampWirInstructionMap> rows;
+	bool failed;
+
+	void append(in CampWirInstructionMap value)
+	{
+		if (!this.failed && !(within (this.allocator) this.rows.append(value)))
+			this.failed = true;
+	}
 }
 
 struct CampWirBodyEmission
@@ -223,7 +239,28 @@ CampWirLoweringResult emitCampWirInto(
 			maxCauseSymbol = (uint)fragment.getBody(indexedBody).getCauseSymbol();
 	uint[] symbolHeads = new uint[maxCauseSymbol + 1] finally delete;
 	uint[] bodyNext = new uint[fragment.getBodyCount()] finally delete;
-	LoweringScalarType[] parameterShapes = new LoweringScalarType[fragment.getBodyCount() * CAMP_WIR_MAX_CALL_ARGUMENTS] finally delete;
+	uint[] parameterOffsets = new uint[fragment.getBodyCount() + 1] {} finally delete;
+	if (parameterOffsets.elements == null)
+		return campWirFailure(EMISSION_FAILED, 0, default, default);
+	for (uint index = 0; index < fragment.getLocalCount(); index++)
+	{
+		LoweringLocalDescriptor local = fragment.getLocal(index);
+		if (local.getCategory() == LoweringValueCategory.PARAMETER)
+		{
+			uint body = (uint)local.getBody();
+			uint count = local.getOrdinal() + 1;
+			if (count > parameterOffsets[body]) parameterOffsets[body] = count;
+		}
+	}
+	ulong parameterTotal = 0;
+	for (uint body = 1; body <= fragment.getBodyCount(); body++)
+	{
+		parameterTotal += parameterOffsets[body];
+		if (parameterTotal > uint.MAX / sizeof(LoweringScalarType))
+			return campWirFailure(EMISSION_FAILED, 0, default, default);
+		parameterOffsets[body] = (uint)parameterTotal;
+	}
+	LoweringScalarType[] parameterShapes = new LoweringScalarType[(nuint)parameterTotal] finally delete;
 	Wstn::WirFunctionId[] nativeFunctions = new Wstn::WirFunctionId[fragment.getInstructionCount()] finally delete;
 	uint[] moduleCallShapes = new uint[fragment.getInstructionCount()] finally delete;
 	bool[] moduleCallMixed = new bool[fragment.getInstructionCount()] {} finally delete;
@@ -244,7 +281,8 @@ CampWirLoweringResult emitCampWirInto(
 		|| (fragment.getLocalCount() != 0 && localSlots.elements == null)
 		|| blockCodeOffsets.elements == null || bodyFunctionIds.elements == null || nativeFunctions.elements == null || moduleCallShapes.elements == null
 		|| (fragment.getInstructionCount() != 0 && moduleCallMixed.elements == null)
-		|| symbolHeads.elements == null || bodyNext.elements == null || parameterShapes.elements == null
+		|| symbolHeads.elements == null || bodyNext.elements == null
+		|| (parameterTotal != 0 && parameterShapes.elements == null)
 		|| bodies.elements == null
 		|| (fragment.getInstructionCount() != 0 && callScratchStarts.elements == null)
 		|| (fragment.getInstructionCount() != 0 && aggregateScratchStarts.elements == null)
@@ -259,6 +297,7 @@ CampWirLoweringResult emitCampWirInto(
 	initInputs.symbolHeads = symbolHeads;
 	initInputs.bodyNext = bodyNext;
 	initInputs.parameterShapes = parameterShapes;
+	initInputs.parameterOffsets = parameterOffsets;
 	initInputs.localSlots = localSlots;
 	initInputs.bodies = bodies;
 	initInputs.moduleCallShapes = moduleCallShapes;
@@ -268,7 +307,7 @@ CampWirLoweringResult emitCampWirInto(
 	CampWirDiagnostic initFailure = campWirInitializeBodies(&initInputs);
 	if (!initFailure.succeeded())
 		return makeCampWirLoweringResult(OperationStatus.FAILED, (escaped CampWirModule*)null, initFailure);
-	CampWirFunctionTable bodyFunctions = { bodyFunctionIds, symbolHeads, bodyNext, parameterShapes, moduleCallShapes };
+	CampWirFunctionTable bodyFunctions = { bodyFunctionIds, symbolHeads, bodyNext, parameterShapes, parameterOffsets, moduleCallShapes };
 
 	emitter.beginModule({ assumptions.verifyOutput });
 	CampWirPrimitiveTypes primitiveTypes = default;
@@ -334,6 +373,7 @@ CampWirLoweringResult emitCampWirInto(
 	prototypeInputs.entryBody = entryBody;
 	prototypeInputs.emitter = emitter;
 	prototypeInputs.parameterShapes = parameterShapes;
+	prototypeInputs.parameterOffsets = parameterOffsets;
 	prototypeInputs.bodyFunctionIds = bodyFunctionIds;
 	prototypeInputs.functionReturnTypes = functionReturnTypes;
 	prototypeInputs.functions = functions;
@@ -385,13 +425,9 @@ CampWirLoweringResult emitCampWirInto(
 			return makeCampWirLoweringResult(OperationStatus.FAILED, (escaped CampWirModule*)null, preparation);
 	}
 
-	// Every emitted instruction carries one map entry, which includes the loads and stores
-	// that spilled values add around the instruction that reads or writes them.
-	uint mapCapacity = fragment.getInstructionCount() * (CAMP_WIR_MAX_CALL_ARGUMENTS + 4)
-		+ spillSchedule.accesses.count;
-	CampWirInstructionMap[] maps = new CampWirInstructionMap[mapCapacity] finally delete;
-	if (maps.elements == null)
-		return campWirFailure(EMISSION_FAILED, 0, default, default);
+	CampWirInstructionMaps mapStorage = { .allocator = allocator };
+	finally { mapStorage.rows.release(); }
+	CampWirInstructionMaps* maps = &mapStorage;
 
 	uint documentSpan = campWirDocumentFileSpan(availability, assumptions);
 	uint[] documentFiles = new uint[documentSpan] finally delete;
@@ -440,6 +476,9 @@ CampWirLoweringResult emitCampWirInto(
 	CampWirDiagnostic emissionFailure = campWirEmitBodies(&emissionInputs);
 	if (!emissionFailure.succeeded())
 		return makeCampWirLoweringResult(OperationStatus.FAILED, (escaped CampWirModule*)null, emissionFailure);
+	if (maps.failed)
+		return campWirFailure(EMISSION_FAILED, 0, default, default);
+	const CampWirInstructionMap[] emittedMaps = maps.rows.range(0, mapCount);
 
 	for (uint versionIndex = 0; versionIndex < assumptions.moduleVersions.length; versionIndex++)
 	{
@@ -447,19 +486,19 @@ CampWirLoweringResult emitCampWirInto(
 		if (version.name.length != 0 && version.version.length != 0)
 			emitter.setWirModuleImportVersion(version.name, version.version);
 	}
-	campWirAddDebugLines(availability, assumptions, emitter, documentFiles, maps[..mapCount]);
+	campWirAddDebugLines(availability, assumptions, emitter, documentFiles, emittedMaps);
 	campWirAddNativeDeclarationLocations(fragment, availability, assumptions, emitter, documentFiles, nativeFunctions);
 	Wstn::WirEmitResult emitted = emitter.finish();
 	if (!emitted.succeeded())
 	{
 		CampWirLoweringResult rejected = campWirVerificationFailure(emitted.getDiagnostics(),
-			(const CampWirInstructionMap[])maps[..mapCount],
+			(const CampWirInstructionMap[])emittedMaps,
 			(const CampWirFunctionMap[])functions[..fragment.getBodyCount()]);
 		emitted.release();
 		return rejected;
 	}
 	CampWirLoweringResult published = campWirPublishModule(emitted.getBytes(),
-		(const CampWirInstructionMap[])maps[..mapCount], emitter.codeOffset(),
+		(const CampWirInstructionMap[])emittedMaps, emitter.codeOffset(),
 		(const CampWirFunctionMap[])functions[..fragment.getBodyCount()],
 		(const CampWirCallDependency[])dependencies[..dependencyCount], bodyFunctionIds[(uint)entryBody - 1]);
 	emitted.release();
@@ -470,7 +509,7 @@ CampWirLoweringResult emitCampWirInto(
 			delete published.getModule();
 			return campWirFailure(EMISSION_FAILED, 0, default, default);
 		}
-		campWirRecordVariables(fragment, published.getModule(), maps[..mapCount], bodyFunctionIds, localSlots);
+		campWirRecordVariables(fragment, published.getModule(), emittedMaps, bodyFunctionIds, localSlots);
 		campWirRecordFields(fragment, published.getModule(), fieldTypes);
 	}
 	return published;
@@ -854,9 +893,10 @@ CampWirCallParameterShape campWirDescribeCallParameters(LoweringFragment* fragme
 LoweringScalarType campWirCallParameterScalar(LoweringFragment* fragment, CampWirFunctionTable functions,
 	CampWirCallParameterShape shape, uint ordinal, LoweringScalarType fallback)
 {
-	if ((uint)shape.body != 0 && ordinal < CAMP_WIR_MAX_CALL_ARGUMENTS)
+	if ((uint)shape.body != 0 && ordinal < functions.parameterOffsets[(uint)shape.body]
+		- functions.parameterOffsets[(uint)shape.body - 1])
 	{
-		LoweringScalarType type = functions.parameters[((uint)shape.body - 1) * CAMP_WIR_MAX_CALL_ARGUMENTS + ordinal];
+		LoweringScalarType type = functions.parameters[functions.parameterOffsets[(uint)shape.body - 1] + ordinal];
 		if (type.getKind() != LoweringScalarKind.NONE)
 			return type;
 	}
@@ -1143,7 +1183,19 @@ CampWirDiagnostic campWirPlanCallOperands(
 {
 	// Place the longest spans first, since shorter signatures can reuse any matching
 	// part of a longer one. Reserve these spans before planning single-register scratch.
-	for (uint count = CAMP_WIR_MAX_CALL_ARGUMENTS; count != 0; count--)
+	uint largest = 0;
+	for (uint blockOffset = 0; blockOffset < body.getBlockCount(); blockOffset++)
+	{
+		LoweringBlockDescriptor block = fragment.getBlock(body.getFirstBlock() - 1 + blockOffset);
+		for (uint offset = 0; offset < block.getInstructionCount(); offset++)
+		{
+			LoweringInstructionDescriptor instruction = fragment.getInstruction((uint)block.getFirstInstruction() - 1 + offset);
+			if (campWirUsesCallScratch(instruction) && instruction.getOperandCount() > largest + 1)
+				largest = instruction.getOperandCount() - 1;
+		}
+	}
+	Wstn::WirTypeId[] arguments = stackalloc Wstn::WirTypeId[largest];
+	for (uint count = largest; count != 0; count--)
 	{
 		uint position = 0;
 		for (uint blockOffset = 0; blockOffset < body.getBlockCount(); blockOffset++)
@@ -1156,7 +1208,6 @@ CampWirDiagnostic campWirPlanCallOperands(
 				if (!campWirUsesCallScratch(instruction) || instruction.getOperandCount() != count + 1)
 					continue;
 				CampWirCallParameterShape shape = campWirDescribeCallParameters(fragment, instruction, functions);
-				fixed Wstn::WirTypeId[CAMP_WIR_MAX_CALL_ARGUMENTS] arguments = default;
 				for (uint index = 0; index < count; index++)
 				{
 					arguments[index] = campWirCallArgumentType(fragment, instruction, functions, shape, index, primitiveTypes);
@@ -1376,6 +1427,7 @@ struct CampWirBodyInitInputs
 	uint[] symbolHeads;
 	uint[] bodyNext;
 	LoweringScalarType[] parameterShapes;
+	const uint[] parameterOffsets;
 	ushort[] localSlots;
 	CampWirBodyEmission[] bodies;
 	uint[] moduleCallShapes;
@@ -1418,7 +1470,7 @@ CampWirDiagnostic campWirInitializeBodies(CampWirBodyInitInputs* inputs, within 
 		if (ordinal >= bodies[bodyIndex].parameterCount)
 			bodies[bodyIndex].parameterCount = (byte)(ordinal + 1);
 		if (ordinal < limits.maxCallArguments)
-			parameterShapes[bodyIndex * CAMP_WIR_MAX_CALL_ARGUMENTS + ordinal] = local.getScalar();
+			parameterShapes[inputs.parameterOffsets[bodyIndex] + ordinal] = local.getScalar();
 		localSlots[index] = (ushort)(ordinal + 1);
 	}
 	if (!campWirIndexModuleCallShapes(fragment, moduleCallShapes, inputs.moduleCallMixed, inputs.availability))
@@ -1459,6 +1511,7 @@ struct CampWirPrototypeInputs
 	LoweringBodyId entryBody;
 	Wstn::WirEmitter* emitter;
 	LoweringScalarType[] parameterShapes;
+	const uint[] parameterOffsets;
 	CampWirFunctionId[] bodyFunctionIds;
 	Wstn::WirTypeId[] functionReturnTypes;
 	CampWirFunctionMap[] functions;
@@ -1486,6 +1539,10 @@ CampWirLoweringResult campWirEmitPrototypes(CampWirPrototypeInputs* inputs)
 	SymbolIndex* availability = inputs.availability;
 	CampWirFlagTable* flags = inputs.flags;
 	SemanticSignatureSet* signatures = inputs.signatures;
+	uint largest = 0;
+	for (uint index = 0; index < bodies.length; index++)
+		if (bodies[index].parameterCount > largest) largest = bodies[index].parameterCount;
+	Wstn::WirTypeId[] parameterTypes = stackalloc Wstn::WirTypeId[largest];
 	for (uint prototypeBodyIndex = 0; prototypeBodyIndex < fragment.getBodyCount(); prototypeBodyIndex++)
 	{
 		CampWirBodyEmission body = bodies[prototypeBodyIndex];
@@ -1505,11 +1562,10 @@ CampWirLoweringResult campWirEmitPrototypes(CampWirPrototypeInputs* inputs)
 		if (function == (Wstn::WirFunctionId)0)
 			return campWirFailure(FUNCTION_CAPACITY_EXCEEDED, 0, body.body.getCauseSymbol(),
 				campWirRootLocation(fragment, body.body));
-		fixed Wstn::WirTypeId[CAMP_WIR_MAX_CALL_ARGUMENTS] parameterTypes = default;
 		for (uint parameter = 0; parameter < body.parameterCount; parameter++)
 		{
 			parameterTypes[parameter] = campWirResolveScalarType(
-				parameterShapes[prototypeBodyIndex * CAMP_WIR_MAX_CALL_ARGUMENTS + parameter], primitiveTypes);
+				parameterShapes[inputs.parameterOffsets[prototypeBodyIndex] + parameter], primitiveTypes);
 			if (parameterTypes[parameter] == (Wstn::WirTypeId)0)
 				return campWirFailure(UNSUPPORTED_LOWERING, 0, body.body.getCauseSymbol(),
 					campWirRootLocation(fragment, body.body));
@@ -1587,7 +1643,7 @@ CampWirDiagnostic campWirEmitBodies(CampWirBodyEmissionInputs* inputs)
 	byte[] aggregateScratchStarts = instructionInputs.aggregateScratchStarts;
 	CampWirFieldRegisters[] fieldRegisters = instructionInputs.fieldRegisters;
 	Wstn::WirEmitter* emitter = instructionInputs.emitter;
-	CampWirInstructionMap[] maps = instructionInputs.maps;
+	CampWirInstructionMaps* maps = instructionInputs.maps;
 	uint* mapCount = instructionInputs.mapCount;
 	CampWirCallDependency[] dependencies = instructionInputs.dependencies;
 	uint* dependencyCount = instructionInputs.dependencyCount;
@@ -2068,7 +2124,7 @@ void campWirEmitResultAddress(
 	CampWirBodyEmission body,
 	CampWirCallResult storage,
 	Wstn::WirEmitter* emitter,
-	CampWirInstructionMap[] maps,
+	CampWirInstructionMaps* maps,
 	uint* mapCount)
 {
 	uint pc = emitter.codeOffset() - body.codeStart;
@@ -2079,7 +2135,7 @@ void campWirEmitResultAddress(
 
 Wstn::WirInstruction campWirFinishCallResult(LoweringFragment* fragment, LoweringInstructionDescriptor instruction,
 	CampWirBodyEmission body, byte source, byte result, Wstn::WirInstruction call,
-	Wstn::WirEmitter* emitter, CampWirInstructionMap[] maps, uint* mapCount)
+	Wstn::WirEmitter* emitter, CampWirInstructionMaps* maps, uint* mapCount)
 {
 	uint pc = emitter.codeOffset() - body.codeStart;
 	emitter.emit(call);
@@ -2096,7 +2152,7 @@ void campWirReloadSpilledOperands(
 	uint[] valueFacts,
 	CampWirSpillSchedule* schedule,
 	Wstn::WirEmitter* emitter,
-	CampWirInstructionMap[] maps,
+	CampWirInstructionMaps* maps,
 	uint* mapCount)
 {
 	CampWirSpillRange range = schedule.ranges[(uint)instruction.getId() - 1];
@@ -2120,7 +2176,7 @@ void campWirStoreSpilledResult(
 	byte[] valueRegisters,
 	uint[] valueFacts,
 	Wstn::WirEmitter* emitter,
-	CampWirInstructionMap[] maps,
+	CampWirInstructionMaps* maps,
 	uint* mapCount)
 {
 	if (instruction.getResult() == (LoweringValueId)0)
@@ -2174,7 +2230,7 @@ struct CampWirInstructionInputs
 	byte[] aggregateScratchStarts;
 	CampWirFieldRegisters[] fieldRegisters;
 	Wstn::WirEmitter* emitter;
-	CampWirInstructionMap[] maps;
+	CampWirInstructionMaps* maps;
 	uint* mapCount;
 	CampWirCallDependency[] dependencies;
 	uint* dependencyCount;
@@ -2206,7 +2262,7 @@ CampWirDiagnostic campWirEmitInstruction(
 	byte[] aggregateScratchStarts = inputs.aggregateScratchStarts;
 	CampWirFieldRegisters[] fieldRegisters = inputs.fieldRegisters;
 	Wstn::WirEmitter* emitter = inputs.emitter;
-	CampWirInstructionMap[] maps = inputs.maps;
+	CampWirInstructionMaps* maps = inputs.maps;
 	uint* mapCount = inputs.mapCount;
 	CampWirCallDependency[] dependencies = inputs.dependencies;
 	uint* dependencyCount = inputs.dependencyCount;
@@ -3075,7 +3131,7 @@ CampWirDiagnostic campWirEmitDirectCall(
 	CampWirPrimitiveTypes primitiveTypes = inputs.primitiveTypes;
 	CampWirCallRegisters[] callScratchStarts = inputs.callScratchStarts;
 	Wstn::WirEmitter* emitter = inputs.emitter;
-	CampWirInstructionMap[] maps = inputs.maps;
+	CampWirInstructionMaps* maps = inputs.maps;
 	uint* mapCount = inputs.mapCount;
 	CampWirCallDependency[] dependencies = inputs.dependencies;
 	uint* dependencyCount = inputs.dependencyCount;
@@ -3444,7 +3500,7 @@ CampWirDiagnostic campWirEmitAtomic(
 	byte[] aggregateScratchStarts,
 	CampWirPrimitiveTypes primitiveTypes,
 	Wstn::WirEmitter* emitter,
-	CampWirInstructionMap[] maps,
+	CampWirInstructionMaps* maps,
 	uint* mapCount,
 	byte result,
 	out Wstn::WirInstruction output)
@@ -3509,7 +3565,7 @@ CampWirDiagnostic campWirEmitExternCall(
 	Wstn::WirFunctionId[] nativeFunctions = inputs.nativeFunctions;
 	CampWirCallRegisters[] callScratchStarts = inputs.callScratchStarts;
 	Wstn::WirEmitter* emitter = inputs.emitter;
-	CampWirInstructionMap[] maps = inputs.maps;
+	CampWirInstructionMaps* maps = inputs.maps;
 	uint* mapCount = inputs.mapCount;
 	const CampWirCallResult[] callResults = inputs.callResults;
 	CampWirEmissionLimits limits = inputs.limits;
@@ -3567,7 +3623,7 @@ CampWirDiagnostic campWirEmitConstruct(
 	CampWirPrimitiveTypes primitiveTypes = inputs.primitiveTypes;
 	CampWirCallRegisters[] callScratchStarts = inputs.callScratchStarts;
 	Wstn::WirEmitter* emitter = inputs.emitter;
-	CampWirInstructionMap[] maps = inputs.maps;
+	CampWirInstructionMaps* maps = inputs.maps;
 	uint* mapCount = inputs.mapCount;
 	CampWirCallDependency[] dependencies = inputs.dependencies;
 	uint* dependencyCount = inputs.dependencyCount;
@@ -3611,7 +3667,7 @@ CampWirDiagnostic campWirEmitIndirectCall(
 	CampWirPrimitiveTypes primitiveTypes = inputs.primitiveTypes;
 	CampWirCallRegisters[] callScratchStarts = inputs.callScratchStarts;
 	Wstn::WirEmitter* emitter = inputs.emitter;
-	CampWirInstructionMap[] maps = inputs.maps;
+	CampWirInstructionMaps* maps = inputs.maps;
 	uint* mapCount = inputs.mapCount;
 	const CampWirCallResult[] callResults = inputs.callResults;
 	CampWirEmissionLimits limits = inputs.limits;
@@ -3852,7 +3908,7 @@ CampWirDiagnostic campWirEmitSelect(
 	byte[] valueRegisters,
 	bool[] valueAssigned,
 	Wstn::WirEmitter* emitter,
-	CampWirInstructionMap[] maps,
+	CampWirInstructionMaps* maps,
 	uint* mapCount,
 	out Wstn::WirInstruction output)
 {
@@ -4353,11 +4409,11 @@ void campWirAppendMap(
 	LoweringInstructionDescriptor instruction,
 	CampWirFunctionId function,
 	uint pc,
-	CampWirInstructionMap[] maps,
+	CampWirInstructionMaps* maps,
 	uint* count,
 	bool conditionalEdge = false)
 {
-	if (*count >= maps.length)
+	if (maps.failed)
 		return;
 	LoweringOriginDescriptor origin = fragment.getOrigin((uint)instruction.getOrigin() - 1);
 	CampWirInstructionMap map = makeCampWirInstructionMap(instruction.getId(), function,
@@ -4378,8 +4434,8 @@ void campWirAppendMap(
 				map.switchMiss = campWirOriginLocation(fragment, (LoweringOriginId)edge.getValue());
 		}
 	}
-	maps[*count] = map;
-	(*count)++;
+	maps.append(map);
+	*count = maps.rows.count;
 }
 
 CampWirDiagnostic campWirInstructionDiagnostic(
@@ -5193,7 +5249,7 @@ CampWirDiagnostic campWirEmitAllocate(
 
 CampWirDiagnostic campWirEmitScalarSlot(LoweringFragment* fragment, LoweringInstructionDescriptor instruction,
 	CampWirBodyEmission body, byte value, ushort slot, Wstn::WirOpcode opcode, byte scratch, Wstn::WirEmitter* emitter,
-	CampWirInstructionMap[] maps, uint* mapCount, out Wstn::WirInstruction output)
+	CampWirInstructionMaps* maps, uint* mapCount, out Wstn::WirInstruction output)
 {
 	output = default;
 	bool local = opcode == Wstn::WirOpcode.LOAD_LOCAL || opcode == Wstn::WirOpcode.STORE_LOCAL;
@@ -5224,7 +5280,7 @@ CampWirDiagnostic campWirEmitScalarSlot(LoweringFragment* fragment, LoweringInst
 
 CampWirDiagnostic campWirEmitMemoryAddress(LoweringFragment* fragment, LoweringInstructionDescriptor instruction,
 	CampWirBodyEmission body, byte address, byte value, byte scratch, Wstn::WirEmitter* emitter,
-	CampWirInstructionMap[] maps, uint* mapCount, out byte typedAddress)
+	CampWirInstructionMaps* maps, uint* mapCount, out byte typedAddress)
 {
 	typedAddress = address;
 	Wstn::WirTypeId valueType = emitter.getRegisterType(value);
@@ -5277,7 +5333,7 @@ CampWirDiagnostic campWirEmitFieldAccess(
 	bool[] valueAssigned = inputs.valueAssigned;
 	Wstn::WirFieldId[] fieldTypes = inputs.fieldTypes;
 	Wstn::WirEmitter* emitter = inputs.emitter;
-	CampWirInstructionMap[] maps = inputs.maps;
+	CampWirInstructionMaps* maps = inputs.maps;
 	uint* mapCount = inputs.mapCount;
 	output = default;
 	uint fieldIndex = 0;
@@ -5362,7 +5418,7 @@ bool campWirEmitScratchImmediate(
 	CampWirBodyEmission body,
 	CampWirPrimitiveTypes primitiveTypes,
 	Wstn::WirEmitter* emitter,
-	CampWirInstructionMap[] maps,
+	CampWirInstructionMaps* maps,
 	uint* mapCount,
 	byte scratch,
 	ulong value)
@@ -5401,7 +5457,7 @@ CampWirDiagnostic campWirEmitElementAccess(
 	CampWirPrimitiveTypes primitiveTypes = inputs.primitiveTypes;
 	Wstn::WirTypeId[] storageTypes = inputs.storageTypes;
 	Wstn::WirEmitter* emitter = inputs.emitter;
-	CampWirInstructionMap[] maps = inputs.maps;
+	CampWirInstructionMaps* maps = inputs.maps;
 	uint* mapCount = inputs.mapCount;
 	output = default;
 	bool loading = instruction.getOpcode() == LoweringOpcode.ELEMENT_LOAD;
