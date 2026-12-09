@@ -18,7 +18,7 @@ with its own flags and alignment, in the container's section order:
 |---|---|
 | `STRINGS` | Names that `TYPES`, `FIELDS` and the metadata point into. The whole table is kept, so no string id changes. |
 | `TYPES`, `FIELDS` | The types the signatures use, with struct and union names and fields. |
-| `FUNCTION_SIGNATURES` | Return and parameter types of every function that has a signature, by function id. |
+| `FUNCTION_SIGNATURES` | Associates each function id with its authoritative static function type in `FUNCTION_TYPES`. |
 | `METADATA_TABLES` | The producer's own metadata, never decoded by Waystone. |
 | `FUNCTION_TYPES` | Static callback signatures, including calling convention and variadic parameters. |
 
@@ -130,7 +130,9 @@ or `void(...)`. Fixed and variadic signatures are distinct in companion and
 runtime import checks.
 
 Defined function signatures use the static function TypeId associated at offset
-80 of their format-0.5 `FUNCTION_SIGNATURES` record. A non-default convention
+4 of their 8-byte format-0.6 `FUNCTION_SIGNATURES` record. Return type, parameter
+count and vector, calling convention and variadic state come from that type;
+the association duplicates none of them. A non-default convention
 prefixes the complete signature, for example `stdcall:c_int(c_int)`. The same
 association survives in the companion and controls generated C definitions and
 declarations.

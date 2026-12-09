@@ -52,7 +52,7 @@ optional C99 features, and target-specific semantics.
 | storage classes | Partial | `extern`, `static`, `auto`, `register`, and `typedef` parse; external function definitions/imports are distinguished. |
 | `inline` | Partial | Accepted as a function specifier; full inline linkage semantics are not implemented. |
 | multi-translation-unit compile | Partial | Logical source units preprocess and compile together with duplicate-definition diagnostics. |
-| function signatures | Partial | WIR `FUNCTION_SIGNATURES` records carry return type, parameter type ids, parameter count, and variadic flag. |
+| function signatures | Partial | Format-0.6 `FUNCTION_SIGNATURES` records associate a function with its static type. Return type, variable parameter vector and count, calling convention and variadic state come from `FUNCTION_TYPES`; a defined signature supports up to 127 fixed parameters. |
 
 ## Expressions And Statements
 

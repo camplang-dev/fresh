@@ -3899,7 +3899,7 @@ Draft 0.2 advances the minor version from 0.1 for exactly this reason: it adds t
 
 Format 0.4 adds the optional flags word of a `GLOBALS` record (Section 13.2) and declares no feature. An image without a read-only global keeps the records it had; a consumer from before the change rejects the longer records by their size.
 
-The implemented format 0.5 appends a static `function_type: u32` at offset 80 of
+Format 0.5 appended a static `function_type: u32` at offset 80 of
 `FUNCTION_SIGNATURES`, making each record 84 bytes. It refers to `TYPES.kind FUNCTION`
 and its `FUNCTION_TYPES` entry, which is authoritative for return/parameters,
 variadic state and calling convention; existing signature fields must agree.
@@ -3908,6 +3908,14 @@ This association remains in metadata-only companions. The implemented
 not reinterpret that slot as the conceptual `WaystoneFunction.function_type`
 shown above. The exact implemented layout is in [container-v1.md](container-v1.md).
 No 80-byte legacy reader is provided.
+
+The implemented format 0.6 replaces that duplicated signature with an 8-byte
+`FUNCTION_SIGNATURES` association: FunctionId at offset 0 and static function
+TypeId at offset 4. Return type, the variable parameter vector, calling
+convention and variadic state come only from the associated function type.
+Defined signatures support up to 127 fixed parameters. This association is
+retained in metadata-only companions; the `FUNCTIONS` record remains 60 bytes.
+Readers reject the former 84-byte format rather than guessing its layout.
 
 ## 48.2 Feature declarations
 
