@@ -9,9 +9,10 @@ forming a native pointer.
 
 Producer order is the canonical v1 section order. Padding is zero. The 32-byte
 content hash is SHA-256 over the complete image with bytes 60–91 treated as
-zero; the flags field, directory, padding, and every section byte are in the
-hash domain. This producer and reader use format 0.6. Other format versions are rejected;
-there is no compatibility reader for the former inline function-signature records. An unknown
+zero, together with the payload of the optional fixed-size `BUILD_RECORD` section below.
+The flags field, directory, padding, and all other section bytes remain in the
+hash domain. This producer and both reader paths use format 0.7. Other format versions are rejected;
+there is no compatibility reader for the former inline function-signature records or build-record-free hash domain. An unknown
 required feature or required section, or a record size a section's kind does not
 allow, rejects the image; an unknown optional section is ignored by an
 execution-only reader and retained by a future preservation-capable reader.
@@ -58,6 +59,42 @@ and 5 `CONDITIONS`.
 source file and producing module of types, globals and functions, as defined by
 [origins-v1.md](origins-v1.md). Kinds 30–32 are `MATERIALIZATION`,
 `WIDE_DESCRIPTORS` and `CONSTRAINT_ORIGINS`.
+
+`BUILD_RECORD` is kind 35. It is optional and nonsemantic: exactly one 192-byte
+entry, entry size 192, flags `OPTIONAL_UNKNOWN_IGNORABLE` (8), reserved zero.
+Its aligned payload must follow the directory and overlap no other section.
+The payload bytes hash as zero, so replacing build facts changes neither the
+program's content identity nor consumers' content-based identities. A producer
+may omit the section; an execution reader never interprets its contents.
+Camp emits an empty placeholder with its module images. An empty, missing or
+invalid producer record cannot prove that a build is current.
+
+Camp's `CBR1` payload is little-endian:
+
+| Payload offset | Width | Field |
+|---:|---:|---|
+| 0 | 4 | `CBR1` magic/version |
+| 4 | 32 | compile digest: own sources, compiler identity, target/configuration and ordered dependency API digests |
+| 36 | 32 | full-input digest used by `rebuild` |
+| 68 | 32 | the module's own public-API digest |
+| 100 | 60 | the existing Camp project/module, graph/semantic/configuration/target and entry identity facts |
+| 160 | 32 | SHA-256 of payload bytes 0–159 |
+
+The identity facts are root project and module `u32`; graph, semantic,
+configuration and target fingerprints `u64`; entry symbol, entry source,
+entry document, span start and span length `u32`. The record contains no
+per-dependency vector or duplicate image hash: its compile digest combines
+the dependency API digests, and the container header already identifies the
+program. Other producers need not use this Camp payload schema.
+
+An unchanged build reads the header, directory and this fixed record, not the
+image payload. Consuming the program or explicit verification still performs
+the corresponding image checks. A dependency-body change can update the
+full-input digest without changing the program hash. Successful publication
+writes image and record in one sibling temporary file, then replaces the
+output atomically. A failed compilation keeps the complete previous output;
+its old compile key does not prove new inputs current. Record refresh preserves
+the program bytes and header hash in the same atomic-file manner.
 
 `METADATA_TABLES` is section kind 27 and requires the `METADATA_TABLES` feature.
 It is a language-neutral container facility. Its schema and table identifiers
@@ -141,7 +178,7 @@ exists, since the functions belong to the image the metadata describes. Metadata
 fake function or code record. Mixed executable images carry metadata without
 the role flag.
 
-## Defined function types (format 0.6)
+## Defined function types (introduced in format 0.6)
 
 A `FUNCTION_SIGNATURES` record is 8 bytes. Offset 0 holds the FunctionId;
 offset 4 holds `function_type`, a nonzero TypeId of kind `FUNCTION` with its

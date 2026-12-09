@@ -153,6 +153,14 @@ temporary file it created. A pre-existing sibling temporary file causes a safe
 failure and is never removed as though this invocation owned it. `build` never
 restores packages.
 
+Managed WIR outputs carry their build facts in the optional 192-byte `BUILD_RECORD`
+container section, published atomically with the image. Its combined compile key
+includes dependency APIs; its full-input key supports `rebuild`. Unchanged `build`
+reads only the header, section directory and record. A dependency-body change can
+refresh those facts without recompiling the consumer or changing its program
+content hash. An absent, damaged or obsolete record requires compilation. There
+is no WIR `.campc-build` sidecar. The interpreted test cache is a separate format.
+
 For a native target, source project references select their own checked native
 publications for the consumer's target and profile. Static edges retain the
 scope's final symbolic flag formulas. A shared edge starts a separate scope and
