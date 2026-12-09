@@ -293,6 +293,13 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   that names `campc run`, which runs the program without one. Not available yet (B10N.8): a target other than the host's,
   `--arg`, `-f`, and `test` and `cover` for any native target.
 
+On Windows, run `vcvarsall.bat x64` or `vcvarsall.bat x86` in your shell before building for that MSVC target.
+Fresh uses that environment when `VSCMD_ARG_TGT_ARCH` (or `Platform` when the former is blank) matches the target
+and `cl`, `link` and `lib` are on `PATH`. An x86 build from an x64 prompt needs x86 setup. Fresh can run setup
+for its child tools as a convenience, but warns because setup is slow and may be repeated on every command.
+Within one command, modules and Debug/Release selections share the discovered tools and compiler banner for
+the same target; their profile identities and build flags remain distinct.
+
 The output root is `bin` beside the build file, or the build file's `--out-dir`. `clean` removes the compiler's
 owned results while preserving files the user placed there. Every target has a folder in it, named as the
 bootstrap names artifact folders:

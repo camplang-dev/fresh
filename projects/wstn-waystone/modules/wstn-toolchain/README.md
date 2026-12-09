@@ -94,6 +94,9 @@ before any C is written.
   tools. It never changes the parent environment or serializes it into a
   portable plan, manifest, or log. Leaving `architecture` as `NONE` preserves
   caller-supplied direct tool discovery and inherited-environment execution.
+  An optional `ToolchainSearch.observeMsvcSetup` callback runs immediately before an actual setup invocation,
+  including one that fails. A matching inherited environment and a restored selection do not call it. The callback
+  and its context are borrowed only during discovery and are never saved in the discovery record.
 - Callers can save discovery in their project's build output with `saveToolchainDiscovery` and restore it with
   `restoreToolchainDiscovery`. A record keeps search inputs, tool paths/sizes, the banner and the captured child
   environment. MSVC also checks its selected installation/toolset and the contents of
