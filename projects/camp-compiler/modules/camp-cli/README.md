@@ -308,8 +308,8 @@ for its child tools as a convenience, but warns because setup is slow and may be
 Within one command, modules and Debug/Release selections share the discovered tools and compiler banner for
 the same target; their profile identities and build flags remain distinct.
 
-The output root is `bin` beside the build file, or the build file's `--out-dir`. `clean` removes the compiler's
-owned results while preserving files the user placed there. Every target has a folder in it, named as the
+The output root is `bin` beside the build file, or the build file's `--out-dir`. `clean` removes derived artifact
+folders whole; direct destinations preserve unrelated files. Every target has a folder in it, named as the
 bootstrap names artifact folders:
 
 - `bin/wir[_<flags>][_static|_shared]_<PROFILE>/` holds a project's portable `NAME.wir`
@@ -352,9 +352,15 @@ For explicit WIR references, `clean --target` derives `cache/w/` native folders 
 module, target and profile hash as build, using readable WIR metadata without compiling or discovering a toolchain.
 It removes selected folders whole, including partial output. It preserves other recognized targets and leaves
 unmatched old folders with one notice; bare `clean` removes the `cache/w/` tree even when its inputs are unavailable.
+`clean --target` leaves the entire collision-only `cache/n/` tree untouched and prints one notice naming it.
+A bare `clean` removes `cache/n/` whole, including partial output, without reading ownership markers.
 
-Ownership is recorded separately in `.camp-owned` before output files are written. Success records are invalidated
-before replacing their outputs and published after success. `clean` reads the project-reference graph without
+Some output paths still use `.camp-owned` during the transition: explicit WIR/native files and native companion,
+debug and runtime copies use per-file lists; native publication/toolchain paths, API preparation and read-only
+project fallbacks still make directory claims, as do ordinary WIR destinations. Removing that shared layer is deferred to the planned output/cache
+layout rewrite. Default artifact folders, direct work folders, `cache/w/` and `cache/n/` use the rules above;
+the interpreted test cache creates no ownership marker. Build success facts use WIR sections or `inputs.stamp`.
+`clean` reads the project-reference graph without
 compiling sources and removes every owned target/profile variant unless the command line explicitly selects a
 target. It does not implicitly clean installed packages or bundled libraries. Cleaning a bundled library's own
 project also removes its derived installation cache.
