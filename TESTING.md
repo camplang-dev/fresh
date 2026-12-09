@@ -510,20 +510,32 @@ directory before these PowerShell commands:
 $wpt = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Windows Performance Toolkit'
 $env:_NT_SYMBOL_PATH = $symbols
 $env:_NT_SYMCACHE_PATH = Join-Path $scratch 'symcache'
-& "$wpt\wpr.exe" -start CPU -filemode
+& "$wpt\xperf.exe" -on PROC_THREAD+LOADER+PROFILE -stackwalk Profile -BufferSize 1024 -MinBuffers 256 -MaxBuffers 1024 -f "$scratch\kernel.etl"
 & "$symbols\campc.exe" build path/to/project.campbuild --profile RELEASE --timing
-& "$wpt\wpr.exe" -stop "$scratch\run.etl"
+& "$wpt\xperf.exe" -d "$scratch\run.etl"
 & "$wpt\xperf.exe" -i "$scratch\run.etl" -symbols -o "$scratch\exclusive.txt" -a profile -detail
 & "$wpt\xperf.exe" -i "$scratch\run.etl" -symbols -o "$scratch\inclusive.html" -a stack -butterfly 1 -process '.*campc[.]exe.*' -event '.*Sample.*'
+& "$wpt\xperf.exe" -i "$scratch\run.etl" -o "$scratch\trace-stats.txt" -a tracestats
 ```
 
-File mode keeps the complete run instead of a circular buffer's recent tail.
+This CPU sampling recipe records process/thread and image-load events with sampled
+stacks. On a host with managed capture tasks, use those approved tasks
+for Start and Stop, with their configured output paths and options; do not edit them.
+Move their completed output and intermediate trace to the issue's scratch after Stop.
+Sequential file capture keeps the complete run instead of a circular buffer's recent tail.
 Check free disk space during long captures and leave room for Stop's merge.
 Check each command's exit status. If capture uses scheduled tasks, wait for
 the task to finish and check its result; successful task submission is not
 successful capture. Stop includes trace merging and can take several minutes.
 On a failed workload, cancel the recording through the approved mechanism
 before releasing the locks. Never overwrite an existing, unowned trace.
+
+Read `tracestats` before quoting sample percentages. Both lost-event and lost-buffer
+counts must be zero. Keep the counts with the report; a trace with losses can still
+accompany phase timings, but its percentages do not qualify a performance claim.
+Report losses and seek an approved recipe change rather than retrying the same capture.
+If the workload fails, label its profile and timing as a partial failed run: it cannot
+stand in for a completed cold-build result.
 
 The exclusive report contains all processes: select the measured `campc.exe`
 PID or PIDs and rank their function weights. Its usage percentages are for
@@ -533,6 +545,8 @@ executable's full path, and the event regex selects sampled CPU stacks. Both
 exports must contain resolved compiler function names before relying on
 them. With several compiler processes in the trace, `-pid` can replace the
 inclusive report's `-process` filter to select one invocation.
+Check callers and source before treating a tiny accessor's displayed name as an
+independent hotspot in an optimized build.
 
 Keep the command, top functions and useful small exports on the issue. The
 owner can open the same ETL in WPA. Delete the raw trace after inspection and
