@@ -333,6 +333,10 @@ For `--out-dir path/.`, `path` itself and unrelated files there are preserved. I
 under `path/build/` and its module's `path/build/c99[_<flags>]/<name>/` tree are derived folders: `clean` deletes
 each selected folder whole, including partial output and any user files inside. It removes `path/build/` only
 when empty, preserving another module's C tree and unrelated files under `build/`.
+For explicit WIR references, `clean --target` derives `cache/w/` native folders from the same producer-path,
+module, target and profile hash as build, using readable WIR metadata without compiling or discovering a toolchain.
+It removes selected folders whole, including partial output. It preserves other recognized targets and leaves
+unmatched old folders with one notice; bare `clean` removes the `cache/w/` tree even when its inputs are unavailable.
 
 Ownership is recorded separately in `.camp-owned` before output files are written. Success records are invalidated
 before replacing their outputs and published after success. `clean` reads the project-reference graph without
