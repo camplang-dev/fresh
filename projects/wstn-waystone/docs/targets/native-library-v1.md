@@ -87,7 +87,13 @@ then requires one space. Spaces, tabs, percent signs and quotes in that name are
 preserved without escaping or decoding; the returned name borrows the original
 text. Line breaks and NUL remain invalid. Native symbols and file names have no
 space; no two exports share a WIR name or a symbol. The
-signature is the rest of the `export` line, up to 512 characters. Equal inputs
+signature is the rest of the `export` line. It has no separate fixed character
+limit: writers measure the complete text and write into storage sized for it,
+and readers retain a view of that line. A 127-parameter `c_int` function requires
+768 characters. The existing type-depth limit remains eight; deeper types render
+as `?` and cannot pass native binding's checkable-signature requirement. Length
+arithmetic is checked against the host's addressable size; no larger fixed text
+buffer or per-export storage limit is introduced. Equal inputs
 give equal bytes. `writeNativeLibraryManifest` writes it,
 `parseNativeLibraryManifest` reads it strictly (it accepts only text a conforming
 writer could have written), and `findNativeLibraryFile` and
