@@ -172,16 +172,13 @@ The selected closure's required file presence is checked before linker and archi
 children; successful content checks belong to the invocation's immutable captures. Shared runtime files are copied beside the executable. This runtime
 copying and the current runtime search-path policy are temporary until after the B10N gate.
 
-Two scoped producers can select the same public native folder and filename
-while retaining different original inputs. The outermost scope owns that public
-path, with stable graph order breaking ties. Other colliding copies use
-`<consumer output root>/cache/n/<input identity>/`, with all 256 input-identity
-bits encoded in Base32. The key includes target, profile, flags and toolchain,
-so native files live directly below it. Their original WIR, C tree, header and
-native publication stay together there. Only collisions use this placement;
-original source and publication identities remain distinct. Ordinary reuse compares stored identities;
-`--verify` also checks the publication's contents.
-These consumer-owned collision copies are temporary until after the B10N gate.
+A native library has one folder for each final configuration: its module, target, final flag values, artifact kind
+and profile name it, and no folder under `bin/` is a hash. Two scopes that reach the same final values hold one
+library, not two: the first one built serves them all, and no diagnostic is needed because nothing differs. They
+share the folder and the files in it, so a library built for the outermost scope is the one an inner scope links
+whenever their final values agree. Two different producers that would publish into one folder and file are refused
+with a message naming both, never moved into a second folder. Reuse compares stored identities; `--verify` also
+checks the publication's contents.
 
 For a native build, static portable WIR references also build or reuse checked
 native libraries. Each image keeps its producer's recorded flag formulas;
@@ -210,25 +207,19 @@ that uses the API supplies its implementation explicitly with `--link PATH`;
 without it the C linker reports the missing implementation. Project references
 continue to refuse `:api`.
 
-API preparation itself invokes no C toolchain. Native-target preparation keeps
-`NAME.api.wir` and a separate compiler/content/configuration input key in
-`<target>[_flags]_api_<PROFILE>/` below the package's derived-artifact root.
-The current source recomputes its typed associations and naming plan; unchanged
-API bytes are left in place, while a changed or damaged API is regenerated.
-These files never certify or refresh a native library. Portable C preparation
-retains conditional API declarations rather than selecting the current host.
+API preparation itself invokes no C toolchain and writes nothing: a `:api` reference reads its declarations
+straight from the package's `.wir`, builds no library and creates no folder. The current source recomputes its typed
+associations and naming plan from that image. Portable C preparation retains conditional API declarations rather
+than selecting the current host.
 
-Installed packages keep derived artifacts in `cache/pkg/NAME/VERSION/bin/` at
-their installation root. Bundled Std uses the compiler installation's
-`cache/lib/std/bin/`. If either installation is read-only, the same relative
-cache path below the working directory is used. Path-based WIR references use
-`<consumer output root>/cache/w/<provider identity>/`; the identity hashes
-the original path and module name, with all 256 bits encoded in case-insensitive
-Base32 to keep path overhead down. This identity also distinguishes the target,
-profile and artifact kind, so that hash directory is the artifact directory.
-Installed package and bundled-library caches keep the usual native target/profile folders.
+Native builds of everything the build's own projects do not make go side by side in one flat folder of the root
+consumer's target folder: `build/deps/<module>[_<version>]_<static|shared>/`. An installed package adds its version, a path-named `.wir` or the bundled library adds none. Nothing nests, so a
+shared package's private dependencies sit beside it rather than inside it. A folder is the artifact directory itself:
+its files are the library, its `.wir`, manifest and input record directly, with the toolchain work in `build/`.
+Bundled Std builds in the compiler installation's `lib/std/bin/<target>[_<flags>]_static_<PROFILE>/`; if that
+installation is read-only it falls back to `build/deps/std_static/` of the consumer. Package sources, payloads and
+locks are not build outputs.
 The native C tree and canonical header are under `build/src/<module-name>/`.
-Package sources, payloads and locks are not build outputs.
 With `--verify`, a damaged native publication refuses reuse. Rebuild a source producer explicitly;
 for a fixed portable image, remove its derived cache directory and rebuild the
 consumer. The original image and package payload stay intact.
@@ -308,17 +299,17 @@ for its child tools as a convenience, but warns because setup is slow and may be
 Within one command, modules and Debug/Release selections share the discovered tools and compiler banner for
 the same target; their profile identities and build flags remain distinct.
 
-The output root is `bin` beside the build file, or the build file's `--out-dir`. `clean` removes derived artifact
-folders whole; direct destinations preserve unrelated files. Every target has a folder in it, named as the
-bootstrap names artifact folders:
+The output root is `bin` beside the build file, or the build file's `--out-dir`. `clean` removes the folders a build
+writes, recognized by their names alone; direct destinations preserve unrelated files. Every target has a folder in it:
 
-- `bin/wir[_<flags>][_static|_shared]_<PROFILE>/` holds a project's portable `NAME.wir`
-  when `build` has no `-o`, and the ordinary root image reused by interpreted `run`. Each project reference keeps its own result beside its own build file,
-  with its selected configuration and profile. `-o` names only the root project's output.
-  A read-only project artifact directory uses a derived cache under the root project's output root.
-- `bin/c99[_<flags>]/<name>/` holds each module's C tree and `bin/<target>[_<flags>]_<PROFILE>/` the native program, as above.
+- `bin/wir[_<flags>]/` holds a project's portable `NAME.wir` when `build` has no `-o`, and the ordinary root image
+  reused by interpreted `run`. Portable output has no profile and no link kind. Each project reference keeps its own
+  result beside its own build file, with its selected configuration. `-o` names only the root project's output.
+  A read-only project artifact directory uses the same-named folder under the root project's output root.
+- `bin/c99[_<flags>]/<name>/` holds each module's C tree and `bin/<target>[_<flags>][_static|_shared]_<PROFILE>/` the
+  native program or library, as above, with `build/deps/` holding the dependency libraries it needs.
 - `campc run` and `campc test` use referenced projects' own portable artifact directories, and write test files to
-  `bin/wir[_<flags>][_static|_shared]_DEBUG_TEST/` (`campc cover`: `..._DEBUG_COVER/`; see "Artifact directory").
+  `bin/wir[_<flags>]_TEST/` (`campc cover`: `..._COVER/`; see "Artifact directory").
 
 A direct output folder (`--out-dir path/.`) has no shared root: the project's `NAME.wir`
 and program go in that folder. Native work is separated by target,
@@ -341,29 +332,21 @@ Shared-runtime copies are checked by content even when compilation and linking a
 explicit `-o` executable. Private producer input records may be discarded before provider selection. Missing
 publications fail the build; content damage is checked with `--verify`.
 
-Default artifact folders are derived from catalog targets, the build graph's flag names, library kind and profile.
-`clean` removes each matching folder whole, including partial output and any user files placed inside it.
-Unrelated folder names and arbitrary nested folders are preserved.
-For `--out-dir path/.`, `path` itself and unrelated files there are preserved. Its named native work folders
-under `path/build/` and its module's `path/build/c99[_<flags>]/<name>/` tree are derived folders: `clean` deletes
-each selected folder whole, including partial output and any user files inside. It removes `path/build/` only
-when empty, preserving another module's C tree and unrelated files under `build/`.
-For explicit WIR references, `clean --target` derives `cache/w/` native folders from the same producer-path,
-module, target and profile hash as build, using readable WIR metadata without compiling or discovering a toolchain.
-It removes selected folders whole, including partial output. It preserves other recognized targets and leaves
-unmatched old folders with one notice; bare `clean` removes the `cache/w/` tree even when its inputs are unavailable.
-`clean --target` leaves the entire collision-only `cache/n/` tree untouched and prints one notice naming it.
-A bare `clean` removes `cache/n/` whole, including partial output, without reading ownership markers.
+Artifact folders are recognized from catalog targets, the build graph's flag names, library kind and profile; no folder
+carries a hash or an ownership marker. `clean --target X` removes `bin/X…/` whole, including partial output and any user
+files placed inside it. A bare `clean` removes every recognized folder of the project graph, then the output root if
+nothing else is left in it. Unrelated folder names and arbitrary nested folders are preserved.
+For `--out-dir path/.`, `path` itself and unrelated files there are preserved. The module's own files there (the
+program or library, its `.wir`, manifest and input record, and its portable image) are removed by name; its named
+native work folders under `path/build/` and its module's `path/build/c99[_<flags>]/<name>/` tree are derived folders:
+`clean` deletes each selected folder whole. It removes `path/build/` only when empty, preserving another module's C
+tree and unrelated files under `build/`. A file named with `-o` on the `clean` command line is removed too.
+A `cache/` folder of an older layout beside the artifact folders is never read or removed: `clean` reports it once
+and leaves it. The dependency folders are inside the target folder, so they go with it.
 
-Some output paths still use `.camp-owned` during the transition: explicit WIR/native files and native companion,
-debug and runtime copies use per-file lists; native publication/toolchain paths, API preparation and read-only
-project fallbacks still make directory claims, as do ordinary WIR destinations. Removing that shared layer is deferred to the planned output/cache
-layout rewrite. Default artifact folders, direct work folders, `cache/w/` and `cache/n/` use the rules above;
-the interpreted test cache creates no ownership marker. Build success facts use WIR sections or `inputs.stamp`.
-`clean` reads the project-reference graph without
-compiling sources and removes every owned target/profile variant unless the command line explicitly selects a
-target. It does not implicitly clean installed packages or bundled libraries. Cleaning a bundled library's own
-project also removes its derived installation cache.
+`clean` reads the project-reference graph without compiling sources and removes every recognized target/profile variant
+unless the command line explicitly selects a target. It does not implicitly clean installed packages or bundled
+libraries. Cleaning a bundled library's own project also removes its `lib/std/bin` build folders.
 
 `-p`/`--profile DEBUG|RELEASE` (default `DEBUG`) is the profile of the C toolchain for a native program, and ends its folder's
 name. `--target host` no longer means "interpret on this machine".
@@ -558,17 +541,14 @@ gets fresh interpreter state. Changed build inputs or missing, obsolete or incom
 
 ### Artifact directory
 
-A plain `campc test` writes its result files into `bin/<name>/` beside the build file, where `<name>` follows the
-bootstrap's `BuildArtifactLayout` (compiler document 05, "Artifact Directory Names"):
-`<target>[_flags][_static|_shared]_<PROFILE>_TEST` (`_COVER` for `campc cover`, as the bootstrap ends it). The target of a WIR build is `wir`, the reserved name of portable output (`--target wir`, the default); WIR is portable, so a target
-condition in a build file never changes the name.
-Configured library flags follow the target as the bootstrap names them: in ordinal name order, a flag whose final
+A plain `campc test` writes its result files into `bin/<name>/` beside the build file, where `<name>` is
+`wir[_flags]_TEST` (`_COVER` for `campc cover`). The target of a WIR build is `wir`, the reserved name of portable
+output (`--target wir`, the default); WIR is portable, so a target condition in a build file never changes the name,
+and portable output has no link-kind or profile part.
+Configured flags follow the target as the bootstrap names them: in ordinal name order, a flag whose final
 value differs from its default and whose declaring module did not configure it adds `NAME` (true) or `NAME-false`.
-An executable project has no link-kind part and a library root (`--artifact static` or `shared`) has `_static` or
-`_shared`; beta has no variants and no profiles yet, so the profile is `DEBUG`. Examples:
-`bin/wir_DEBUG_TEST/` and `bin/wir_static_DEBUG_TEST/`. The name comes from one
-function, `campCliArtifactDirectoryName`; `campc test` and `campc cover` use it. `campc build` names its folder `wir[_flags]` by
-the same flag rule and, for now, without the profile and link-kind parts (see the output root under `--target`).
+Examples: `bin/wir_TEST/` and `bin/wir_FAST_TEST/`. The name comes from one
+function, `campCliArtifactDirectoryName`; `campc build`, `campc test` and `campc cover` use it.
 
 ### Test command parity
 

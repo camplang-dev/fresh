@@ -1,0 +1,190 @@
+namespace Camp;
+
+inline uint CAMP_CLI_TEXT_FILE_LIMIT = 8 * 1024 * 1024;
+
+// Target names compare as ASCII text without case, as the command line spells them.
+bool campCliCleanTargetEquals(const char[] left, const char[] right)
+{
+	if (left.length != right.length) return false;
+	for (nuint index = 0; index < left.length; index++)
+	{
+		char a = left[index];
+		char b = right[index];
+		if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+		if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+		if (a != b) return false;
+	}
+	return true;
+}
+
+/// Reads a small text file whole, as a NUL-terminated copy; null when it cannot be read or is over the limit.
+internal escaped string campCliReadTextFile(const char[] path, out IoError reason, within allocator)
+{
+	reason = default;
+	string file = copyCampCliText(path) finally delete;
+	if (file == null) { reason = NO_MEMORY; return null; }
+	FileHandle handle = FileHandle.open(file, READ, OPEN_EXISTING, SHARE_READ, catch reason);
+	if (reason != default) return null;
+	finally handle.close();
+	ulong size = handle.getLength(catch reason);
+	if (reason != default || size > CAMP_CLI_TEXT_FILE_LIMIT) return null;
+	byte[] bytes = new byte[(nuint)size] finally delete;
+	if (size != 0 && bytes.elements == null) { reason = NO_MEMORY; return null; }
+	nuint count = 0;
+	handle.read(bytes, out count, catch reason);
+	if (reason != default || count != bytes.length) return null;
+	char[] text = new char[count + 1];
+	if (text.elements == null) { reason = NO_MEMORY; return null; }
+	for (nuint index = 0; index < count; index++) text[index] = (char)bytes[index];
+	text[count] = '\0';
+	return (string)text.elements;
+}
+
+internal bool campCliDirectoryEmpty(string directory)
+{
+	bool empty = true;
+	try { foreach (string entry in FileSystem.iterateDirectory(directory)) { empty = false; break; } }
+	catch (IoError error) { return false; }
+	return empty;
+}
+
+// Deletes [name] in [directory] when it is a file; a missing name or a folder of that name is left as it is.
+bool campCliCleanNamedFile(const char[] directory, const char[] name, out IoError reason, within allocator)
+{
+	reason = default;
+	string path = campCliJoinPath(directory, name) finally delete;
+	if (path == null) { reason = NO_MEMORY; return false; }
+	if (!FileSystem.exists(path) || FileSystem.isDirectory(path, noFollow: true)) return true;
+	FileSystem.deleteFile(path, catch reason);
+	return reason == default;
+}
+
+// A direct destination holds the build's files beside the user's own. Clean removes the files this module's build
+// names itself, by name alone: the program or library, its `.wir`, manifest and input record, and the portable image.
+internal bool campCliCleanDirectArtifacts(const char[] directory, const char[] moduleName, const char[] selected,
+	TargetCatalog* catalog, out IoError reason, within allocator)
+{
+	reason = default;
+	if (moduleName.length == 0) return true;
+	if (selected.length == 0 || campCliCleanTargetEquals(selected, "wir"))
+	{
+		string image = new $"{moduleName}.wir" finally delete;
+		string record = new $"{moduleName}.wir.campc-build" finally delete;
+		if (image == null || record == null) { reason = NO_MEMORY; return false; }
+		if (!campCliCleanNamedFile(directory, image, out reason) || !campCliCleanNamedFile(directory, record, out reason))
+			return false;
+	}
+	for (uint index = 0; catalog != null && index < catalog.getTargetCount(); index++)
+	{
+		TargetDescriptor target = default;
+		if (!catalog.getTarget(index, out target)) continue;
+		const char[] name = target.name.characters[..target.name.length];
+		if (selected.length != 0 && !campCliCleanTargetEquals(selected, name)) continue;
+		for (uint kind = 0; kind < 3; kind++)
+		{
+			CampNativeArtifact artifact = kind == 0 ? CampNativeArtifact.EXECUTABLE
+				: kind == 1 ? CampNativeArtifact.STATIC_LIBRARY : CampNativeArtifact.SHARED_LIBRARY;
+			string file = campCliNativeArtifactFileName(moduleName, artifact, name) finally delete;
+			if (file == null) { reason = NO_MEMORY; return false; }
+			if (!campCliCleanNamedFile(directory, file, out reason)) return false;
+			if (kind == 0) continue;
+			const char[] mode = kind == 1 ? "static" : "shared";
+			for (uint part = 0; part < 3; part++)
+			{
+				string companion = new $"{moduleName}.{mode}.{(part == 0 ? "wir" : part == 1 ? "manifest" : "inputs")}" finally delete;
+				if (companion == null) { reason = NO_MEMORY; return false; }
+				if (!campCliCleanNamedFile(directory, companion, out reason)) return false;
+			}
+		}
+	}
+	return true;
+}
+
+// Clean recognizes the folders a build writes by their names alone; nothing in a folder says who made it.
+// A selected target deletes its folders whole. A bare clean deletes every recognized folder, then the output root
+// if nothing else is left in it. An old `cache/` folder, which earlier layouts kept beside the artifact folders, is
+// not recognized: it is reported and left alone.
+internal bool campCliCleanOutputRoot(const char[] path, const char[] selected, out IoError reason,
+	ResolvedConfiguration* configuration, TargetCatalog* catalog, const char[] moduleName, bool* oldCache,
+	within allocator)
+{
+	reason = default;
+	fixed char[4096] current = default;
+	nuint currentLength = Env.getCurrentDirectory(buffer: current[..]);
+	string directory = currentLength == 0 || currentLength > current.length ? null
+		: campCliLexicalPath(current[..currentLength], path) finally delete;
+	if (directory == null) { reason = NO_MEMORY; return false; }
+	if (!FileSystem.isDirectory(directory, noFollow: true)) return true;
+	if (campCliTextEquals(path, ".") || campCliTextEndsWith(path, "/."))
+		return campCliCleanDirectArtifacts(directory, moduleName, selected, catalog, out reason)
+			&& campCliCleanDirectWork(directory, moduleName, selected, configuration, catalog, out reason);
+	try
+	{
+		foreach (string entry in FileSystem.iterateDirectory(directory))
+		{
+			string child = campCliJoinPath(directory, entry) finally delete;
+			if (child == null) return false;
+			if (!FileSystem.isDirectory(child, noFollow: true)) continue;
+			if (campCliTextEquals(entry, "cache")) { *oldCache = true; continue; }
+			if (catalog == null) continue;
+			if (!campCliIsDerivedOutputFolder(entry, selected, configuration, catalog, out reason))
+			{
+				if (reason != default) return false;
+				continue;
+			}
+			FileSystem.deleteDirectory(child, true, catch reason);
+			if (reason != default) return false;
+		}
+	}
+	catch (IoError error) { reason = error; return false; }
+	if (campCliDirectoryEmpty(directory)) FileSystem.deleteDirectory(directory, false, catch reason);
+	return reason == default;
+}
+
+// Clean only the project-reference graph. Implicit standard-library and package images are not graph projects.
+internal CampCliResult campCliCleanBuild(CampCliOptions* options, CampCliWriters writers,
+	BuildGraph* graph, CampCliBuildUniverse* universe, TargetCatalog* catalog, within allocator)
+{
+	const char[] selected = options.cleanTarget;
+	if (campCliCleanTargetEquals(selected, "host")) selected = campNativeHostTargetName();
+	bool oldCache = false;
+	// A file named with -o is the user's choice of output: clean removes it, and only it, when it is a file.
+	if (options.outputPath.length != 0)
+	{
+		string file = copyCampCliText(options.outputPath) finally delete;
+		if (file == null) return { 1, RESOURCE_LIMIT };
+		if (FileSystem.exists(file) && !FileSystem.isDirectory(file, noFollow: true))
+		{
+			IoError named = default;
+			FileSystem.deleteFile(file, catch named);
+			if (named != default)
+			{
+				writeCampCliOutputFailure(writers.error, "clean", options.outputPath, named, FAILED);
+				return { 1, FAILED };
+			}
+		}
+	}
+	for (uint index = 0; index < graph.getModuleCount(); index++)
+	{
+		const char[] build = graph.getModule(index).buildPath;
+		string physical = universe.findPhysicalPath(build);
+		bool root = campCliTextEquals(build, universe.getRootBuildPath());
+		const char[] anchor = build;
+		if (root) anchor = campCliOutputAnchor(options);
+		else if (physical != null) anchor = physical;
+		string output = campCliOutputRoot(graph, build, anchor) finally delete;
+		if (output == null) return { 1, RESOURCE_LIMIT };
+		if (options.progress != null) options.progress.step(writers.error,
+			options.progress.module(campCliModuleName(graph, index), output), "clean");
+		IoError reason = default;
+		if (!campCliCleanOutputRoot(output, selected, out reason, universe.getCleanConfiguration(), catalog,
+			campCliModuleName(graph, index), &oldCache))
+		{
+			writeCampCliOutputFailure(writers.error, "clean", output, reason, FAILED);
+			return { 1, FAILED };
+		}
+	}
+	if (oldCache)
+		writers.error.writeLine("campc: clean left a cache folder in the output folder; it belongs to an older layout and is no longer used. Delete it by hand.");
+	return { 0, OK };
+}

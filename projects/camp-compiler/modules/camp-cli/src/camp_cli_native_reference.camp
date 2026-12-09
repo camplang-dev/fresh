@@ -221,8 +221,8 @@ internal escaped class CampCliNativeReference
 				return { CampNativeStatus.INVALID_REQUEST };
 			const char[] toolchainDirectory = campCliNativeToolchainDirectory(outputRoot, this.directory);
 			IoError recordReason = default;
-			if (!campCliClaimNativeToolchainRecord(toolchainDirectory, target, out recordReason))
-				return { CampNativeStatus.FILE_FAILED, "cannot claim the toolchain record" };
+			if (!campCliPrepareToolchainDirectory(toolchainDirectory, out recordReason))
+				return { CampNativeStatus.FILE_FAILED, "cannot create the toolchain record folder" };
 			CampNativeResult selected = campNativeSelectLibraryEnvironment(target, configuration, release, work,
 				out this.environment, this.toolchains, toolchainDirectory, this.forceToolchainSearch);
 			if (!selected.succeeded())
@@ -236,46 +236,6 @@ internal escaped class CampCliNativeReference
 				: campCliLexicalPath(current[..length], this.directory);
 			if (this.publicDirectory == null)
 				return { CampNativeStatus.RESOURCE_LIMIT };
-		}
-		return { CampNativeStatus.OK };
-	}
-
-	internal CampNativeResult redirect(const char[] outputRoot, const char[] tree, bool release,
-		ResolvedConfiguration* configuration, const char[] buildFingerprint, const char[] linkInputs = default)
-	{
-		if (this.ready || this.publicDirectory == null)
-			return { CampNativeStatus.INVALID_REQUEST };
-		within (this.ownerAllocator)
-		{
-			delete this.directory;
-			delete this.runtime;
-			delete this.header;
-			delete this.environment;
-			this.environment = null;
-			// A collision key already includes target, profile, flags and toolchain; no second variant folder is needed.
-			this.directory = copyCampCliText(outputRoot);
-			this.runtime = this.directory == null ? null : this.artifact == CampNativeArtifact.SHARED_LIBRARY
-				? campCliJoinPath(this.directory, this.file) : copyCampCliText("");
-			string publicHeader = new $"{tree}/{this.name}.h" finally delete;
-			this.header = this.directory == null || publicHeader == null ? null
-				: campCliNativeHeaderReference(outputRoot, this.directory, publicHeader);
-			if (this.directory == null || this.runtime == null || this.header == null)
-				return { CampNativeStatus.RESOURCE_LIMIT };
-			string work = new $"{this.directory}/build/{this.name}" finally delete;
-			if (work == null)
-				return { CampNativeStatus.RESOURCE_LIMIT };
-			const char[] toolchainDirectory = campCliNativeToolchainDirectory(outputRoot, this.directory);
-			IoError recordReason = default;
-			if (!campCliClaimNativeToolchainRecord(toolchainDirectory, this.target, out recordReason))
-				return { CampNativeStatus.FILE_FAILED, "cannot claim the toolchain record" };
-			CampNativeResult selected = campNativeSelectLibraryEnvironment(this.target, configuration, release, work,
-				out this.environment, this.toolchains, toolchainDirectory, this.forceToolchainSearch);
-			if (!selected.succeeded())
-				return selected;
-			fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] key = default;
-			if (!campCliNativeLibraryInputKey(this.imageViews[..this.imageCount], this.artifact, buildFingerprint,
-				this.target, this.environment, key[..], linkInputs) || !campCliTextEquals(key[..], this.inputKey[..]))
-				return { CampNativeStatus.LIBRARY_REFUSED, "the selected native toolchain changed during the consumer build" };
 		}
 		return { CampNativeStatus.OK };
 	}
@@ -344,7 +304,7 @@ internal escaped class CampCliNativeReference
 			if (!FileSystem.exists(manifestPath) || !FileSystem.exists(headerPath) || !FileSystem.exists(inputsPath))
 				return true;
 			IoError reason = default;
-			string inputs = campCliReadOwned(inputsPath, out reason) finally delete;
+			string inputs = campCliReadTextFile(inputsPath, out reason) finally delete;
 			if (inputs == null || reason != default)
 				return false;
 			if (!campNativeCheckLibraryInputRecord(inputs).succeeded())
@@ -448,13 +408,37 @@ internal bool campCliNativeReferenceKey(const char[] path, const char[] scope, C
 	return true;
 }
 
+// Names what a scope would publish into one native folder: the project's source, the target, profile and kind, the
+// folder itself (whose name carries the final flag values) and the explicit link inputs. The flag formulas that
+// reach the same final values are not part of it, so two scopes that agree on the values hold one library.
+internal bool campCliNativeOutputSelection(const char[] path, CampCliOptions* options, CampNativeArtifact artifact,
+	const char[] directory, const char[] file, char[] destination)
+{
+	if (destination.length < CAMP_FINGERPRINT_TEXT_LENGTH)
+		return false;
+	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] links = default;
+	if (!campCliFingerprintNativeLinks(options, links[..]))
+		return false;
+	CampFingerprintHasher hasher = default;
+	hasher.begin();
+	hasher.appendField("camp-native-selection 1");
+	hasher.appendField(path);
+	hasher.appendField(options.target);
+	hasher.appendField(options.releaseProfile ? "release" : "debug");
+	hasher.appendField(artifact == CampNativeArtifact.SHARED_LIBRARY ? "shared" : "static");
+	hasher.appendField(directory);
+	hasher.appendField(file);
+	hasher.appendField(links[..]);
+	hasher.finish(destination);
+	return true;
+}
+
 internal CampCliResult campCliBuildNativeReferences(CompilerService* service, Workspace* workspace,
 	CampCliOptions* options, CampCliWriters writers, BuildGraph* graph, CampCliBuildUniverse* universe,
 	CampCliBuildSession* session, CampCliReferences* references, CancellationToken* cancellation,
 	CampCliSelection* selection, within Allocator* allocator)
 {
-	string outputRoot = campCliOutputRoot(graph, universe.getRootBuildPath(), campCliOutputAnchor(options)) finally delete;
-	if (outputRoot == null || !session.keepNativeCacheRoot(outputRoot))
+	if (!campCliKeepNativeDepsRoot(options, graph, universe, selection, session))
 		return { 1, RESOURCE_LIMIT };
 	CampCliResult root = reserveCampCliNativeRoot(options, graph, universe, selection, session);
 	if (root.exitCode != 0)
@@ -470,7 +454,28 @@ internal CampCliResult campCliBuildNativeReferences(CompilerService* service, Wo
 	const char[] target = options.target.length == 0 ? campNativeHostTargetName() : options.target;
 	if (closure == null || !closure.read(service, writers, references, target))
 		return { 1, FAILED };
-	return campCliBuildNativeWirReferences(options, writers, references, closure, outputRoot, target);
+	return campCliBuildNativeWirReferences(options, writers, references, closure, target);
+}
+
+// The first command is the root consumer. Its target folder's `build/deps` takes the native builds of everything
+// the build's projects do not own: installed packages, `.wir` files named by path and a shared library's private
+// dependencies, all side by side, nothing nested. Later commands, such as a referenced project's, keep that folder.
+internal bool campCliKeepNativeDepsRoot(CampCliOptions* options, BuildGraph* graph, CampCliBuildUniverse* universe,
+	CampCliSelection* selection, CampCliBuildSession* session, within Allocator* allocator)
+{
+	string outputRoot = campCliOutputRoot(graph, universe.getRootBuildPath(), campCliOutputAnchor(options)) finally delete;
+	const char[] kind = campCliRootLinkKind(graph, universe.getRootBuildPath());
+	CampNativeArtifact artifact = options.nativeReference != null ? options.nativeReference.getArtifact()
+		: campCliTextEquals(kind, "static") ? CampNativeArtifact.STATIC_LIBRARY
+		: campCliTextEquals(kind, "shared") ? CampNativeArtifact.SHARED_LIBRARY : CampNativeArtifact.EXECUTABLE;
+	const char[] target = options.target.length == 0 ? campNativeHostTargetName() : options.target;
+	ResolvedConfiguration* configuration = selection == null ? null : selection.configuration;
+	string directory = outputRoot == null ? null
+		: campCliNativeDirectory(outputRoot, configuration, target, options.releaseProfile, artifact) finally delete;
+	string work = directory == null ? null : campCliNativeWorkDirectory(outputRoot, directory, configuration,
+		target, options.releaseProfile, artifact) finally delete;
+	string deps = work == null ? null : campCliJoinPath(work, "deps") finally delete;
+	return deps != null && session.keepNativeDepsRoot(deps);
 }
 
 // Borrowed inputs for synchronous native project selection.
@@ -550,6 +555,9 @@ internal CampCliResult campCliSelectNativeProject(const CampCliNativeProjectRequ
 	if (reserveOnly)
 		return reserveCampCliNativeProject(service, workspace, &project, writers, session, key[..], artifact);
 	CampCliNativeReference* node = session.findNative(key[..]);
+	// A scope that ends with the same folder, file and inputs uses the copy that is already built.
+	if (node == null)
+		node = session.findNativeSharingOutput(key[..]);
 	if (session.nativeActive(path))
 	{
 		writers.error.write("campc: error: native project reference cycle at ");
