@@ -500,6 +500,13 @@ both source commits, the command, cold or warm state, elapsed time and peak
 process memory on the owning issue. A profile is a measurement, not an
 additional test run. Take both host locks on a machine shared with WSL.
 
+For a cold build, use a pinned source snapshot with project outputs absent;
+state whether OS and tool caches were retained. Record the measured source
+commit separately from the compiler executable's commit and hash. Prepare
+the driver, standard library and native toolchain environment before starting
+the build timer, and report that exclusion. A failed build leaves partial
+outputs: use a new output-free snapshot for a subsequent cold measurement.
+
 Windows Performance Toolkit supplies `wpr.exe` and `xperf.exe`. Recording
 requires profiling rights; use the host's approved capture mechanism, or ask
 for one. Do not install software or change privileges as part of a run. Set
