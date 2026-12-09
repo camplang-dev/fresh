@@ -21,6 +21,13 @@ Direct static references: `camp-core`, `camp-syntax`, `camp-symbols`,
 failure collection, factory tests and compiled-module context. These views are
 borrowed for the synchronous call; the resulting fragment owns its records.
 
+Instruction storage contains compact common records and an indexed native-call
+table for symbol, provider, call-spec and ABI data. `getInstruction()` returns a
+borrowed `LoweringInstructionDescriptor` view, so reading an opcode or operand
+does not copy either record. Fragment views remain valid while their immutable
+fragment lives. Reacquire a builder view after an instruction, native-payload or
+native-argument append; those arenas may grow.
+
 ## Source layout
 
 The scalar lowering pass is split by feature across `src/camp_scalar_*.camp`.
