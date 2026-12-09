@@ -32,6 +32,8 @@ structure and do not themselves certify image integrity.
   text: header keys, one `file:` line per published file, one `export:` line per
   export with its signature. A zero-export native library is valid; its file,
   source, companion, configuration and toolchain identity checks still apply.
+  `nextNativeLibraryExport` walks parsed exports with one byte cursor initially zero; indexed lookup remains for
+  individual queries. Both forms return borrowed text and use the same field parser.
 - `writeNativeFunctionSignature`, `writeNativeDataSignature` and `nativeImageHasSignature`
   spell and look up function signatures and `data:TYPE` signatures. Data signatures use the companion's
   type descriptions without adding global storage to it.
