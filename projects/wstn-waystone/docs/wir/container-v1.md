@@ -96,6 +96,41 @@ output atomically. A failed compilation keeps the complete previous output;
 its old compile key does not prove new inputs current. Record refresh preserves
 the program bytes and header hash in the same atomic-file manner.
 
+### Test-build sections
+
+Kinds 36–38 are `TEST_CATALOG`, `TEST_COVERAGE` and `TEST_ADMISSION`. Each is
+an optional blob: flags 8, entry count 1, entry size 0, alignment 4 and reserved
+zero. A Camp test build carries exactly one of each, beside its ordinary code,
+metadata and `BUILD_RECORD`. There is no outer test-build envelope. Execution
+readers may ignore these sections; a test-artifact reader requires and validates
+all three. Their payloads participate in the program content hash.
+
+Camp uses these little-endian payloads (all words are `u32`):
+
+- `TEST_CATALOG`: magic `0x43544331`, version 1, test count, factory count;
+  then ordinary test descriptions followed by factory descriptions. A description
+  has signature ID, source line, flags, test-name ordinal, then six length-prefixed
+  byte strings: name, qualified name, source file, summary, skip reason and test
+  name. Flag bits 0–4 mean skipped, valid, allocator slot, factory and has test name.
+- `TEST_COVERAGE`: magic `0x43565031`, version 1, text-byte count, site count,
+  instruction count; then the text bytes, 40-byte site records and 36-byte
+  instruction records. A site has cause ID, document ID, path start/length,
+  name start/length, declaration line, body start, origin and test flag. An
+  instruction has function ID, PC, site index, line, column, source offset,
+  flags, miss line and miss column; flag bits 0–2 mean resumed, async setup
+  and switch dispatch. Text spans and site indices are bounded by these tables.
+- `TEST_ADMISSION`: version 1, harness entry function ID, harness-present flag
+  (0 or 1), condition count, then that many condition IDs from the Camp metadata
+  condition table. The entry is zero exactly when the harness is absent. A
+  present entry must name a defined function with the three harness parameters.
+
+Decoders reject unsupported payload versions, trailing or truncated data,
+invalid flags and out-of-range references. A discovery-only build has no
+execution harness and cannot satisfy a request to run tests. The build contains
+only its root module; callers supply current dependency implementations when
+opening it. Its build record follows the same `CBR1` rules as other module images,
+and image and record are published atomically as `NAME.wir`.
+
 `METADATA_TABLES` is section kind 27 and requires the `METADATA_TABLES` feature.
 It is a language-neutral container facility. Its schema and table identifiers
 are 32-bit values, and its table references are explicitly 16- or 32-bit.

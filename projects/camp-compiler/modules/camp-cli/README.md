@@ -159,7 +159,7 @@ includes dependency APIs; its full-input key supports `rebuild`. Unchanged `buil
 reads only the header, section directory and record. A dependency-body change can
 refresh those facts without recompiling the consumer or changing its program
 content hash. An absent, damaged or obsolete record requires compilation. There
-is no WIR `.campc-build` sidecar. The interpreted test cache is a separate format.
+is no WIR `.campc-build` sidecar. The interpreted test cache uses the same WIR container and record.
 
 For a native target, source project references select their own checked native
 publications for the consumer's target and profile. Static edges retain the
@@ -541,13 +541,14 @@ instead of the artifact directory, in the bootstrap's formats. Without it, the d
 command with no argument reads that file. A test project can be the project that holds the tests or a separate
 project that references the production project; only the root module sees `@test` and `@testonly`.
 
-The complete test harness, discovery catalog and coverage mapping are saved in a private
-`NAME.camp-test-build` beside the default test reports, with its completion record written last.
+The complete test harness, discovery catalog, coverage mapping and admission data are saved in
+`NAME.wir` beside the default test reports. This is an ordinary WIR container: test data occupies
+optional sections, and the common `BUILD_RECORD` section is published atomically with the image.
 Unchanged `test` and `cover` invocations share that build; filters, leak policy and report destinations
 are run inputs. Current dependency implementations are loaded for each invocation, and each test still
 gets fresh interpreter state. Changed build inputs or missing, obsolete or incomplete output rebuild it.
 `--list` can save a declaration-only catalog, which cannot replace an executable test build.
-`campc clean` removes the private build and its record.
+`campc clean` removes the test build. It has no adjacent build-record file.
 
 ### Artifact directory
 
