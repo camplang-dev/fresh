@@ -213,27 +213,6 @@ internal bool scalarRequestImplementation(ScalarLoweringState* state, SemanticSi
 	return true;
 }
 
-/// Reports whether a root body must run the vtable initializer, and names the initializer after
-/// the first root that does. Only programs with a virtual method have vtables.
-internal bool scalarNeedsVtableInit(ScalarLoweringState* state, SemanticSignatureId root)
-{
-	if (!state.virtualsKnown)
-	{
-		state.virtualsKnown = true;
-		for (uint index = 0; index < state.signatures.getSignatureCount() && !state.anyVirtual;
-			index++)
-			state.anyVirtual = scalarIsVirtualClassMethod(state, state.signatures.getSignatureAt(index));
-	}
-	if (!state.anyVirtual)
-		return false;
-	if ((uint)state.initializerSymbol == 0)
-	{
-		state.initializerSymbol = state.signatures.getSignature(root).getSymbol();
-		state.initializerBody = root;
-	}
-	return true;
-}
-
 /// Finds the class's vtable pointer, including one in its inherited prefix.
 LoweringFieldId scalarVtableField(ScalarLoweringState* state, SemanticTypeId classType)
 {
@@ -252,7 +231,7 @@ LoweringFieldId scalarVtableField(ScalarLoweringState* state, SemanticTypeId cla
 }
 
 /// Finds or creates the global that holds the vtable of [classType]: one pointer per virtual
-/// slot, stored by the vtable initializer.
+/// slot, initialized statically after implementation bodies have been lowered.
 LoweringGlobalId scalarVtableGlobal(ScalarLoweringState* state, SemanticTypeId classType,
 	SemanticSignatureId failedBody)
 {
@@ -261,10 +240,13 @@ LoweringGlobalId scalarVtableGlobal(ScalarLoweringState* state, SemanticTypeId c
 			return state.vtables.at(index).global;
 	uint slots = scalarVirtualSlotCount(state, classType);
 	// The table is an array of one native-width pointer per slot; the binder decides its size.
-	LoweringGlobalId global = state.builder.appendGlobal(state.types.getType(classType).symbol,
-		classType, makeLoweringScalarType(LoweringScalarKind.POINTER, 0, true),
-		0, 0, false, 0, true, default, slots);
-	if ((uint)global == 0)
+	SemanticTypeId tableType;
+	LoweringStorageId storage = scalarInterfaceWordsStorage(state, failedBody, slots, out tableType);
+	LoweringGlobalId global = (uint)storage == 0 ? (LoweringGlobalId)0
+		: state.builder.appendGlobal(state.types.getType(classType).symbol,
+			tableType, scalarTargetPointer(state, LoweringScalarKind.POINTER), 0, 0, false, 0, true);
+	if ((uint)global == 0 || !state.builder.setGlobalStorage(global, storage)
+		|| !state.builder.setGlobalReadOnly(global))
 	{
 		scalarFail(state, CAPACITY_EXCEEDED, failedBody);
 		return (LoweringGlobalId)0;
@@ -483,45 +465,23 @@ internal void scalarEmitDispatchStubBody(ScalarBodyState* state)
 			shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)result), 1);
 }
 
-/// Lowers the fragment's vtable initializer: it stores the address of each implementation into
-/// the vtable global of every class the fragment constructs. WIR has no static function-address
-/// data, so each root body calls it first.
-internal void scalarLowerVtableInit(ScalarLoweringState* state)
+/// Completes read-only class tables after their implementation and ABI-adapter bodies are known.
+internal void scalarLowerVtables(ScalarLoweringState* state)
 {
-	if (state.failed || (uint)state.initializerSymbol == 0)
+	if (state.failed)
 		return;
 	scalarLowerVirtualSlotAdapters(state);
 	if (state.failed)
 		return;
-	SemanticSignatureId body = state.initializerBody;
-	SemanticSignatureDescriptor root = state.signatures.getSignature(body);
-	SemanticTypeId resultType = state.types.getVoid();
-	LoweringScalarType resultScalar = default;
-	if (!scalarClassifyType(state, resultType, out resultScalar))
-	{
-		scalarFail(state, UNSUPPORTED_OPERATION, body);
-		return;
-	}
-	SourceLocation location = { root.getDocument(), root.getSpan() };
-	LoweringOriginId origin = state.builder.appendOrigin((LoweringOriginId)0,
-		state.initializerSymbol, (SyntaxId)(uint)body, location);
-	LoweringBodyId lowered = state.builder.appendBody(body, state.initializerSymbol, origin,
-		resultType, resultScalar, LoweringBodyKind.VTABLE_INIT);
-	LoweringBlockId block = state.builder.appendBlock(lowered, 0, 0);
-	if ((uint)origin == 0 || (uint)lowered == 0 || (uint)block == 0)
-	{
-		scalarFail(state, CAPACITY_EXCEEDED, body);
-		return;
-	}
 	for (uint index = 0; index < state.vtables.count && !state.failed; index++)
 	{
 		SemanticTypeId classType = state.vtables.at(index).classType;
-		LoweringValueId table = scalarAppendWrapperValue(state, body, block, origin,
-			LoweringOpcode.ADDRESS_OF, LoweringOperationKind.NONE, classType,
-			LoweringValueCategory.ADDRESS, state.builder.appendOperand(LoweringOperandKind.GLOBAL,
-			(uint)state.vtables.at(index).global), 1);
+		LoweringGlobalId global = state.vtables.at(index).global;
+		LoweringStorageId storage = state.builder.getGlobal((uint)global - 1).getStorage();
+		uint first = 0;
+		uint count = 0;
 		uint slots = scalarVirtualSlotCount(state, classType);
-		for (uint slot = 0; slot < slots && (uint)table != 0 && !state.failed; slot++)
+		for (uint slot = 0; slot < slots && !state.failed; slot++)
 		{
 			SymbolId concrete = scalarVirtualImplementation(state, classType,
 				scalarVirtualMethodAt(state, classType, slot));
@@ -533,43 +493,28 @@ internal void scalarLowerVtableInit(ScalarLoweringState* state)
 			uint availability = state.symbols.getAvailability(concrete);
 			if (semanticAvailabilityDisproved(state.types, state.symbols, availability))
 				continue;
-			LoweringBlockId storeBlock = block;
-			LoweringBlockId continuation = (LoweringBlockId)0;
-			if (!semanticAvailabilityDisproved(state.types, state.symbols, availability, false))
+			LoweringBodyDescriptor target = scalarFindVirtualBody(state, concrete, LoweringBodyKind.VIRTUAL_SLOT_ADAPTER);
+			if ((uint)target.getId() == 0)
+				target = scalarFindVirtualBody(state, concrete, LoweringBodyKind.VIRTUAL_IMPLEMENTATION);
+			if ((uint)target.getId() == 0)
 			{
-				// A late-bound slot takes its implementation's address only on targets where it exists.
-				fixed uint[2] conditions = { availability, 0 };
-				fixed LoweringBlockId[2] arms = default;
-				if (!scalarAppendArmDispatch(state, lowered, body, block, origin,
-					conditions[..], arms[..], &continuation, location)
-					|| !scalarAppendWrapperBranch(state, body, arms[1], continuation, origin))
-					return;
-				storeBlock = arms[0];
+				scalarFail(state, INVALID_REFERENCE, implementation);
+				return;
 			}
-			LoweringOperandKind target = (uint)scalarFindVirtualBody(state, concrete, LoweringBodyKind.VIRTUAL_SLOT_ADAPTER).getId() == 0
-				? LoweringOperandKind.IMPLEMENTATION : LoweringOperandKind.VIRTUAL_SLOT_ADAPTER;
-			LoweringValueId function = scalarAppendWrapperValue(state, body, storeBlock, origin,
-				LoweringOpcode.FUNCTION_ADDRESS, LoweringOperationKind.NONE, classType,
-				LoweringValueCategory.ADDRESS, state.builder.appendOperand(target, (uint)concrete), 1);
-			if ((uint)function == 0)
-				return;
-			LoweringOperandId first = state.builder.appendOperand(LoweringOperandKind.VALUE,
-				(uint)table);
-			state.builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, slot);
-			state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)function);
-			state.builder.appendOperand(LoweringOperandKind.BOUND_SIZEOF, 0, 3);
-			if (!scalarAppendWrapperVoid(state, body, storeBlock, origin, LoweringOpcode.ELEMENT_STORE,
-				first, 4))
-				return;
-			if ((uint)continuation != 0)
+			uint path = 0;
+			uint position = 0;
+			if (!state.builder.appendStaticPathStep({ .storage = storage, .index = slot }, out path)
+				|| !state.builder.appendStaticInit({ .kind = LoweringStaticInitKind.FUNCTION_ADDRESS,
+					.pathStart = path, .pathCount = 1, .functionBody = target.getId() }, out position))
 			{
-				if (!scalarAppendWrapperBranch(state, body, storeBlock, continuation, origin))
-					return;
-				block = continuation;
+				scalarFail(state, CAPACITY_EXCEEDED, implementation);
+				return;
 			}
+			if (count++ == 0) first = position;
 		}
+		if (!state.builder.setGlobalStaticInits(global, first, count))
+			scalarFail(state, INVALID_REFERENCE, (SemanticSignatureId)0);
 	}
-	scalarAppendWrapperVoid(state, body, block, origin, LoweringOpcode.RETURN);
 }
 
 internal bool scalarInterfaceConversionDependencies(

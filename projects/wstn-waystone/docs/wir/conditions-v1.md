@@ -67,7 +67,11 @@ may impose stronger declaration rules without changing this WIR rule.
 
 The entity ID of each domain is the ID its own table gives the record: a type ID, a field ID, a
 constant-expression ID (`constant`), a rodata ID (`data`), a global ID, a function ID, an import ID,
-an export ID, a constraint ID. Every one of those has owner zero. Two domains name a place in code
+an export ID, a constraint ID. An `initializer` attachment names the constant-expression ID of one
+typed initializer step. An inactive step does not write its destination and continues with the next
+step; it does not require the value or function it would store. A global starts zero. Portable C guards the corresponding
+static initializer entry, with a zero initializer when no step is active. Every one of those has
+owner zero. Two domains name a place in code
 rather than a table record, and their owner is the function ID:
 
 | Domain | Entity ID |

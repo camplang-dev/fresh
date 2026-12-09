@@ -61,6 +61,11 @@ file calls it.
 
 ## Core and aggregate representation
 
+Class virtual tables are read-only globals of static function addresses, completed after the implementation and
+ABI-adapter bodies are known. Object construction stores the table address in the object. Root bodies make no
+table-initialization call. Each address keeps the implementation's availability, so an unavailable slot remains
+zero and requires no function on that target.
+
 Every lowered scalar local, value, and callable result carries an explicit
 Camp-owned representation. `void`, `bool`, signed and unsigned fixed-width
 integers, native-width integers, and `float`/`double` map to the corresponding
