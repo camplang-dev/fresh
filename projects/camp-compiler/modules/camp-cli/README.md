@@ -329,6 +329,10 @@ publications fail the build; content damage is checked with `--verify`.
 Default artifact folders are derived from catalog targets, the build graph's flag names, library kind and profile.
 `clean` removes each matching folder whole, including partial output and any user files placed inside it.
 Unrelated folder names and arbitrary nested folders are preserved.
+For `--out-dir path/.`, `path` itself and unrelated files there are preserved. Its named native work folders
+under `path/build/` and its module's `path/build/c99[_<flags>]/<name>/` tree are derived folders: `clean` deletes
+each selected folder whole, including partial output and any user files inside. It removes `path/build/` only
+when empty, preserving another module's C tree and unrelated files under `build/`.
 
 Ownership is recorded separately in `.camp-owned` before output files are written. Success records are invalidated
 before replacing their outputs and published after success. `clean` reads the project-reference graph without
