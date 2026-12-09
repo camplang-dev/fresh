@@ -326,6 +326,10 @@ Shared-runtime copies are checked by content even when compilation and linking a
 explicit `-o` executable. Private producer input records may be discarded before provider selection. Missing
 publications fail the build; content damage is checked with `--verify`.
 
+Default artifact folders are derived from catalog targets, the build graph's flag names, library kind and profile.
+`clean` removes each matching folder whole, including partial output and any user files placed inside it.
+Unrelated folder names and arbitrary nested folders are preserved.
+
 Ownership is recorded separately in `.camp-owned` before output files are written. Success records are invalidated
 before replacing their outputs and published after success. `clean` reads the project-reference graph without
 compiling sources and removes every owned target/profile variant unless the command line explicitly selects a
