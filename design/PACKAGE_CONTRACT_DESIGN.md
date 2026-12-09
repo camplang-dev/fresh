@@ -8,12 +8,13 @@ publishing), which beta keeps where it fits and changes where portable `.wir` pa
 
 ## 1. What a package is
 
-A **package** is one library, published as one immutable **archive** that holds the library's **portable `.wir`**
-(the file `campc build` writes, rule 1) with its complete Camp metadata, an optional source tree and documentation, and a
-manifest. A package is identified by a **name** and a stable **identity**, selected by an exact **version**, and checked
-by two hashes: the **archive hash** (what restore downloads) and the **`.wir` content hash** (what the compiler and the
-loader compare with the producer-written WIR header; this is the `sha256` that B6.9's lock check already reads).
-Restore, install/upgrade and explicit verification recompute that hash and validate the complete image.
+A **package** is one library, published as one immutable file: its **portable `.wir`** (the file `campc build` writes,
+rule 1) with its complete Camp metadata, whose `camp.package` metadata set carries the manifest (section 5). There is
+no archive, no source tree and no separate documentation (owner ruling, 2026-12-09). A package is identified by a
+**name** and a stable **identity**, selected by an exact **version**, and checked by two hashes: the **file hash** (the
+SHA-256 of the file, what restore downloads) and the **`.wir` content hash** (what the compiler and the loader compare
+with the producer-written WIR header; this is the `sha256` that B6.9's lock check already reads). Restore, install/upgrade
+and explicit verification recompute that hash and validate the complete image.
 
 Everything below follows from these rules, which are the plan's owner decisions applied:
 
@@ -38,7 +39,7 @@ path or an `https://` URL. The layout is the one of proposal 019:
 
 ```text
 <feed>/<package-name>/versions.ini                  the catalog of that package
-<feed>/<package-name>/<package-name>_<version>.campkg   one archive per version
+<feed>/<package-name>/<package-name>_<version>.wir   one package file per version
 ```
 
 There is no registry server, no search, no index of packages and no upload protocol in v1. Publication writes to a
@@ -63,7 +64,7 @@ independently served feeds).
   suffixes in v1. A request is a prefix: `1`, `1.2` or `1.2.3` (the rule `packageVersionMatches` already implements); no
   request selects the highest published, unyanked version.
 - **Immutability:** a published (name, version) never changes. Publishing a version that exists is an error, whatever the
-  bytes; a corrected package is a new version. The catalog never lists two archives for one version.
+  bytes; a corrected package is a new version. The catalog never lists two files for one version.
 
 **Why.** Prefix requests and exact selection are what 019 settled and B6.9 tests; adding ranges or pre-releases adds a
 resolver that backtracks, which D5 rules out. **Rejected:** author-chosen identities (collisions and squatting need a
@@ -71,16 +72,9 @@ registry to settle); content-derived identities (a package would change identity
 
 ### D3. Contents, and one image per package
 
-**Decision.** The archive is a deterministic zip (sorted paths, `/` separators, fixed timestamps, no absolute paths, no
-extra fields) with this tree:
-
-```text
-package.ini              the published manifest (section 5), always first
-lib/<name>.wir           the portable image, always present; the only executable content
-src/**                   optional: the source files and the build file, for documentation and source-equivalent tooling
-docs/**                  optional: documentation files
-LICENSE, README.md       optional
-```
+**Decision.** A package is **one `.wir` and nothing else**: the portable image `campc build` writes, with the manifest in
+its `camp.package` metadata set (section 5). It holds no source and no documentation; the library's source and docs belong
+to the library's own repository (`source-url` points at it).
 
 A package is **one `.wir`**. A library made of several projects is several packages that `--use` one another. **There is
 no merged image in v1 and no merge command.** A package project may not name a `--project-reference` or an `-r` outside
@@ -89,17 +83,19 @@ loads as one module of the program, with its own module identity, interface fing
 loader (B9.6), the debugger (B10D.7) and the diagnostics need no new case.
 
 **Why.** Merging would change module identity, initialization order and fingerprints, would break per-module debugging, and
-the plan allows merging only if packages need it; none does. **Rejected:** a merged image per package; several `.wir` per
-package (it makes the lock and the cache keys structured for no consumer).
+the plan allows merging only if packages need it; none does. A container around one file added a format, a reader and a
+second hash for no consumer, and the image already carries its own metadata. **Rejected:** a zip archive around the image;
+a merged image per package; several `.wir` per package (it makes the lock and the cache keys structured for no consumer).
 
 ### D4. Integrity, identity of content and trust
 
 **Decision.** v1 integrity is **hash pinning**, not signing.
 
-1. The catalog records, per version, the SHA-256 of the archive. A restore verifies the archive hash **before** it
-   extracts a byte.
-2. The lock (`packages.ini`) records the identity, the version, the `.wir` content hash (`sha256`) and the archive hash
-   (`archive`). Once a package is locked, the lock is the authority: a catalog, a mirror or a cache that offers different
+1. The catalog records, per version, the SHA-256 of the package file. A restore downloads it beside its final place as
+   `NAME.wir.partial` and renames it only when its file hash and its image verify; a file that does not verify is deleted
+   after its error is reported.
+2. The lock (`packages.ini`) records the identity, the version, the `.wir` content hash (`sha256`) and the file hash
+   (`file`). Once a package is locked, the lock is the authority: a catalog, a mirror or a cache that offers different
    bytes for the locked version is an error, never an update.
 3. Ordinary use compares the stored `.wir` content hash against the lock, the identity and version against the
    metadata, and the supported schema/language/runtime contracts, complete-interface marker and dependency closure.
@@ -130,22 +126,21 @@ silent choice. Two versions of one package never coexist in one build (a conflic
   resolution** (an unlocked dependency or `--upgrade`). A lock that names the exact version and hash still restores it,
   with a warning that names the reason, so a published build stays reproducible. `unyank` removes the mark. A yank never
   removes bytes and never changes a hash.
-- **A withdrawn archive** (the feed no longer serves a locked version) is the error `locked but unavailable`, which names
+- **A withdrawn package file** (the feed no longer serves a locked version) is the error `locked but unavailable`, which names
   the package, the version and the sources consulted. Recovery is explicit: add a source that serves the same identity,
-  version and hash (the hash proves it is the same archive), or `campc restore --upgrade NAME`, which selects another
+  version and hash (the hash proves it is the same file), or `campc restore --upgrade NAME`, which selects another
   version and changes the lock.
 - **Content damage in a cache entry** is detected by `--verify` or restore; ordinary use trusts its stored hash. A
-  restore verifies the entry and replaces it atomically from a verified archive; the bad entry is moved aside, never
-  deleted in place.
-- **A failed restore changes nothing:** archives are extracted into a scratch directory beside the cache and renamed into
-  place; the lock is written last, by an atomic rename, and only when every package verified.
+  restore verifies the installed file and replaces it atomically (by rename) from a verified download.
+- **A failed restore changes nothing:** each download is written as `NAME.wir.partial` beside its final place and renamed
+  into place only when it verifies; the lock is written last, by an atomic rename, and only when every package verified.
 
 ### D7. Replay and rollback
 
 A catalog carries a monotonic integer `serial`, increased by every publish, yank or unyank. A restore records the highest
-serial seen per source in the user cache (`cache/feeds/<source-name>`) and **refuses a catalog with a lower serial**
-(`catalog is older than the one seen`), and refuses a catalog that lists a different archive hash for a version it
-already listed. Re-serving an old archive for a locked version fails the lock check anyway. This detects replay and
+serial seen per source, with the hash it listed for each version, in one file in the project, `packages/feeds.ini` and **refuses a catalog with a lower serial**
+(`catalog is older than the one seen`), and refuses a catalog that lists a different file hash for a version it
+already listed. Re-serving an old file for a locked version fails the lock check anyway. This detects replay and
 rollback for a user who has seen the feed before; a first contact cannot be protected without signing (D4).
 
 ### D8. Authentication
@@ -165,8 +160,7 @@ rollback for a user who has seen the feed before; a first contact cannot be prot
 The published manifest records, informationally and never as a compatibility check: the producer's tool and version
 (`campc/<version>`), the language version, and an optional `source-url` and `source-revision` that the author writes in
 `package.ini`. It records **no path, host name, user name, time or environment**, so identical logical inputs from the
-same compiler give the same archive bytes whatever the machine. Hashes of each archive entry are the zip's own checksums;
-the `.wir` hash is repeated in the manifest.
+same compiler give the same package bytes whatever the machine. The `.wir` content hash is in the image's own header.
 
 ### D10. Versions of Camp, Waystone and packages are independent
 
@@ -178,7 +172,7 @@ error. Camp and Waystone versions need not move together; a package built by an 
 
 ### D11. Offline use and dry runs
 
-`campc restore --offline` uses only the project's `cache/pkg` and the user cache and contacts no source; a locked package
+`campc restore --offline` uses only the project's `packages` folder and contacts no source; a locked package
 that is cached verifies and succeeds, one that is not fails with `locked but not installed`. `campc restore --dry-run` and
 `campc package --dry-run` print what would be read, written and changed (packages, versions, hashes, paths) and write
 nothing, not even a scratch file. Build, run, test and the editor are always offline.
@@ -189,12 +183,12 @@ nothing, not even a scratch file. Build, run, test and the editor are always off
 |---|---|---|
 | `package.ini` (authoring manifest) | beside the library's `.campbuild` | yes |
 | `packages.ini` (lock) | the consuming project's root | yes |
-| installed packages | `<project-root>/cache/pkg/<name>/<version>/` | no |
-| feed state (serials) | the user cache, `cache/feeds/<source-name>` | no |
+| installed packages | `<project-root>/packages/<name>/<version>/<name>.wir` | no |
+| feed state (serials and listed hashes) | `<project-root>/packages/feeds.ini` | no |
 | sources | `--use-source` options in commands, build files, source preludes, or global configuration | build file yes |
 | tokens | the environment only | never |
 
-The compiler-root `cache/pkg` of the bootstrap is not read: the standard library is the compiler's own image
+There is no dot-folder under `packages/`. A `cache/pkg` or `cache/feeds` folder of an older layout is not read; restore says so once and leaves it for the user to delete. The standard library is the compiler's own image
 (`lib/std/std.wir`) and is not a package.
 
 ## 3. Compatibility with the lock that B6.9 reads
@@ -207,10 +201,10 @@ The existing lock sections keep their three keys, with `sha256` meaning the **`.
 identity=<32 hex>
 version=1.2.0
 sha256=<64 hex: the .wir content hash>
-archive=<64 hex: the archive hash>
+file=<64 hex: the SHA-256 of the package file>
 ```
 
-`archive` is new and required once restore exists; a lock without it still verifies a package that is already installed
+`file` is new and required once restore exists; a lock without it still verifies a package that is already installed
 and tells the user to run `campc restore` to complete it. Source names are never recorded.
 
 ## 4. Command-line vocabulary
@@ -219,12 +213,12 @@ and tells the user to run `campc restore` to complete it. Source names are never
 |---|---|---|
 | `--use NAME[@REQUEST]` | a package dependency of a project (build file or command line) | nothing |
 | `--use-source NAME [LOCATION]` | a named source (path or `https://`), local configuration. The command line requires `LOCATION`. | nothing |
-| `campc restore PROJECT [--upgrade [NAME[@REQUEST]]] [--offline] [--dry-run]` | resolve, verify and install, then write the lock | cache, `packages.ini` |
-| `campc package PROJECT [-o DIR] [--dry-run]` | build and pack the project's archive from its `package.ini` | the archive in DIR |
-| `campc package publish ARCHIVE --to FEED` | add an archive to a directory feed: archive, then catalog, atomically | the feed |
+| `campc restore PROJECT [--upgrade [NAME[@REQUEST]]] [--offline] [--dry-run]` | resolve, verify and install, then write the lock | `packages/`, `packages.ini` |
+| `campc package PROJECT [-o DIR] [--dry-run]` | build the project into its package `.wir` from its `package.ini` | `NAME_VERSION.wir` in DIR |
+| `campc package publish FILE.wir --to FEED` | add a package file to a directory feed: file, then catalog, atomically | the feed |
 | `campc package yank NAME VERSION --reason TEXT --in FEED` | mark a version | the catalog |
 | `campc package unyank NAME VERSION --in FEED` | clear the mark | the catalog |
-| `campc package verify ARCHIVE` | check an archive against its manifest and hashes | nothing |
+| `campc package verify FILE.wir` | check a package file against its manifest and hashes | nothing |
 
 `campc help` lists them with these words. The verbs are `restore` and `package`, as B9 reserved; no package command uses
 the word `native`, `publish` appears only as `package publish`, and no command writes a package as a side effect of
@@ -245,12 +239,13 @@ version=1.2.0
 description=Text helpers.
 license=MIT
 source-url=https://example.org/textlib
-include-source=true
-include-docs=true
 ```
 
-**`package.ini` in the archive (published)** adds `format=1`, `wir=lib/textlib.wir`, `wir-sha256=…`, the resolved `use=`
-requests of the project's `--use` lines, the `[requires]` section of D10, and the producer line of D9.
+**The manifest in the package (published)** is not a file: `campc package` builds the project and writes the same
+fields into the image's `camp.package` metadata set, one `package` row (`name`, `version`, `identity`, `description`,
+`license`, `source-url`, the producer of D9 and the Camp language major of D10) and one `use` row per `--use` line of the
+project's build file. The `camp.api` schema major and the WIR format major of D10 are the image's own. A reader takes the
+manifest from the image; an image with no `package` row is a module, not a package.
 
 **`versions.ini` (catalog):**
 
@@ -262,8 +257,8 @@ identity=b3570b68026a47d79548bf949ba58f7e
 serial=7
 
 [1.2.0]
-sha256=<archive hash>
-src=textlib_1.2.0.campkg
+sha256=<file hash>
+src=textlib_1.2.0.wir
 use=ext-ansiterm@1.2
 yanked=
 ```
@@ -274,30 +269,30 @@ Only these operations write, and each is explicit, bounded and atomic:
 
 | Operation | Writes | Never writes |
 |---|---|---|
-| `restore` | scratch files beside `cache/pkg`; verified entries by rename; `cache/feeds`; `packages.ini` last | a build file, a source file, anything outside the project and the user cache |
-| `package` | the archive, by rename, in the named directory | the project, its cache, the lock |
-| `package publish`, `yank`, `unyank` | the feed's archive and catalog: archive first, catalog by rename last | the project |
+| `restore` | `NAME.wir.partial` beside the final place; verified files by rename; `packages/feeds.ini`; `packages.ini` last | a build file, a source file, anything outside the project |
+| `package` | the package `.wir`, by rename, in the named directory | the project, its `packages` folder, the lock |
+| `package publish`, `yank`, `unyank` | the feed's package file and catalog: file first, catalog by rename last | the project |
 
-A failed, cancelled, conflicting or corrupt operation leaves the destination as it was: no partial archive, no catalog
-that lists a missing archive. Concurrent publication to one feed is serialized by creating the lock file
+A failed, cancelled, conflicting or corrupt operation leaves the destination as it was: no partial file, no catalog
+that lists a missing file. Concurrent publication to one feed is serialized by creating the lock file
 `<feed>/<name>/.publish` exclusively (success means held; the standard library's directory creation accepts an existing
-directory, so a directory could not be the lock); a held lock is an error, never broken. An archive that an interrupted
+directory, so a directory could not be the lock); a held lock is an error, never broken. A package file that an interrupted
 publish left unlisted is finished by publishing the same bytes again and refused for other bytes.
 
 ## 7. Diagnostics every contract has
 
 Each is a structured diagnostic with a stable code (numbers assigned in B10P.2 from the next free block), the package, the
 version, the source and the one action that fixes it: `package not installed (run restore)`, `locked but not installed`,
-`locked but unavailable`, `lock mismatch` (identity, version, `.wir` hash, archive hash), `catalog format unsupported`,
-`catalog older than seen`, `catalog changed a listed hash`, `source requires a credential`, `archive corrupt`,
+`locked but unavailable`, `lock mismatch` (identity, version, `.wir` hash, file hash), `catalog format unsupported`,
+`catalog older than seen`, `catalog changed a listed hash`, `source requires a credential`, `package file corrupt`,
 `manifest invalid`, `contract mismatch` (D10), `identity ambiguity`, `version conflict` (D5), `version exists`
 (publish), `version yanked` (warning on a locked restore; error on a new request that names only yanked versions).
 
 ## 8. Tests that model the contract (B10P.1, macOS)
 
 A model of the contract, with no network and no real feed, in `camp-packages`: compatible and conflicting requests
-(D5), a corrupt archive and a corrupt `.wir` (D4), a missing credential (D8, with a fake source answering 401), replay of
-an old catalog and a changed hash (D7), yank and recovery including a withdrawn archive (D6), offline use (D11) and a
+(D5), a corrupt package file and a corrupt `.wir` (D4), a missing credential (D8, with a fake source answering 401), replay of
+an old catalog and a changed hash (D7), yank and recovery including a withdrawn package file (D6), offline use (D11) and a
 package built for another language or `wir-format` major (D10). They run against the resolver data types, and B10P.2 to
 B10P.5 reuse them against the real commands.
 
@@ -306,21 +301,21 @@ B10P.5 reuse them against the real commands.
 | | Package (B10P) | Native (B10N.9) |
 |---|---|---|
 | Verbs | `restore`, `package` | its own, chosen in B10N.9; never `package` or `restore` |
-| Artifact | `.campkg` archive holding the portable `.wir` | executable, static or shared library with a target |
-| Manifest | `package.ini`, `format=1`, `[requires]` | the plan's own manifest, never named `package.ini` |
-| API types | `Package*` (`PackageLock`, `PackageArchive`, `PackageCatalog`) | `Native*`/`Aot*` (the B10N.1 extension-owned plan and sinks) |
+| Artifact | the portable `.wir` with a `camp.package` manifest | executable, static or shared library with a target |
+| Manifest | the image's `camp.package` set (authored in `package.ini`) | the plan's own manifest, never named `package.ini` |
+| API types | `Package*` (`PackageLock`, `PackageManifest`, `PackageCatalog`) | `Native*`/`Aot*` (the B10N.1 extension-owned plan and sinks) |
 | Chooses a target | never | always, at publication |
 | Config | `--use`, `--use-source` | `--import`, `--link`, `--framework` and the native request |
 | Help | listed under "Packages" | listed under "Native artifacts" |
 
-A native variant added later to a package would be a **second file in the archive with its own manifest section and hash**,
+A native variant added later to a package would be a **second file beside the package `.wir` with its own manifest and hash**,
 selected by an explicit native request; the portable `.wir` stays the only file a build or run ever loads on its own.
 
 ## 10. What could still change B10P.2
 
 B10P.2 (consumption and restore) can start before approval only on what these cannot change: the lock reader with the
-`archive` key, the loader of an installed `cache/pkg/<name>/<version>/` entry, the `--use` aggregation and the
-restore-oriented diagnostics. It waits for the approval on the archive layout (D3), the catalog and manifest keys (section
+`file` key, the loader of an installed `packages/<name>/<version>/<name>.wir` file, the `--use` aggregation and the
+restore-oriented diagnostics. It waits for the approval on the package file (D3), the catalog and manifest keys (section
 5), the source forms (D1) and the credential rule (D8), because each fixes a format.
 
 ## 11. Open points for the owner

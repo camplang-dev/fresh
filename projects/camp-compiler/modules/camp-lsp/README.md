@@ -59,12 +59,12 @@ The server itself watches no file; it asks the client to (next paragraph).
 Every open document belongs to the project of the nearest build file above it that lists it, so documents of several folders
 (several workspace roots, or one root holding several projects) are several projects, each analyzed alone. A client that
 declares `workspace.didChangeWatchedFiles.dynamicRegistration` is asked, after `initialized`, to watch `**/*.campbuild`,
-`**/packages.ini`, `**/cache/pkg/**` and `**/*.wir`, and the server applies `workspace/didChangeWatchedFiles`. A changed file
+`**/packages.ini`, `**/packages/**` and `**/*.wir`, and the server applies `workspace/didChangeWatchedFiles`. A changed file
 schedules (after the usual debounce, one analysis for a burst) exactly the projects whose last analysis read it: their build
 files and sources, a referenced `.wir`, an installed package's image, a source under a referenced project; plus every project
-whose own lock (`packages.ini` beside the build file) or package cache (`cache/pkg/`) it is, so a restore the user runs after
+whose own lock (`packages.ini` beside the build file) or package folder (`packages/`) it is, so a restore the user runs after
 an analysis that could not find the package is noticed. A build file that appears or disappears gives the open documents their
-projects again. Unrelated projects keep their analysis. The server never restores, installs, writes a lock or a cache: a package
+projects again. Unrelated projects keep their analysis. The server never restores, installs, writes a lock or a package: a package
 that is not installed is the analysis's error, and the restore is the user's `campc restore`. Hover, definition and completion
 into a package dependency give the same answers, byte for byte, as for the same library referenced as a project (the declaration
 is the referenced module's projection, `camp-metadata:/NAME/...`), as the scenarios `editor/04-packages` check (watched files, and

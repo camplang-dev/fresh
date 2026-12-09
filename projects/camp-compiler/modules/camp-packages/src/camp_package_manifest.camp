@@ -1,174 +1,155 @@
 namespace Camp;
 
-/// What the published `package.ini` of an installed package says (`design/PACKAGE_CONTRACT_DESIGN.md`, section 5).
-internal struct PackageManifest
+/// The largest manifest text a package image may carry; a larger one is refused as malformed.
+public inline uint PACKAGE_MANIFEST_MAX_BYTES = 16384;
+
+/// What the `camp.package` metadata set of a package image says (`design/PACKAGE_CONTRACT_DESIGN.md`, section 5).
+/// @remarks Every text borrows from the storage the caller passed to `readPackageManifest`.
+public struct PackageManifest
 {
 	const char[] name;
 	const char[] identity;
 	const char[] version;
-	/// The path of the portable image inside the package, always `lib/<name>.wir`.
-	const char[] wir;
-	/// The SHA-256 of that image, which the lock's `sha256` must equal.
+	/// The image's content hash as 64 lowercase hexadecimal characters, which the lock's `sha256` must equal.
 	const char[] wirHash;
+	/// The package's `--use` references, comma separated, as its build file wrote them.
 	const char[] uses;
 	const char[] producer;
+	const char[] description;
+	const char[] license;
+	const char[] sourceUrl;
 	/// The contracts the package was built against, as majors.
 	PackageContractValues contracts;
 }
 
-/// Why a published manifest was refused.
-internal enum PackageManifestStatus
+/// Why an image does not hold a package of the form `campc package` writes.
+public enum PackageImageProblem
 {
-	OK,
-	/// An unknown key or section, a repeated key, a bad value, or text outside a section.
-	MALFORMED,
-	/// The manifest's `format` is not 1.
-	FORMAT_UNSUPPORTED,
-	/// A required key is absent.
-	INCOMPLETE,
+	NONE,
+	/// The bytes are not a readable `.wir`, or the image has no content hash.
+	IMAGE_UNREADABLE,
+	/// The image is a `.wir` but not a package: it has no `camp.package` manifest row.
+	NOT_A_PACKAGE,
+	/// The manifest is incomplete, a name, identity or version is not valid, or the texts do not fit in [PACKAGE_MANIFEST_MAX_BYTES].
+	MANIFEST_INVALID,
+	/// The package was built for another Camp language major.
+	CONTRACT_CAMP,
+	/// The package was built for another `camp.api` schema major.
+	CONTRACT_API,
+	/// The package was built for another WIR format major.
+	CONTRACT_WIR,
+	/// The image's content hash is not the one the lock records.
+	IMAGE_HASH_MISMATCH,
 }
 
-/// Reads the major of a `MAJOR` or `MAJOR.MINOR` contract value.
-bool readPackageContractMajor(const char[] value, out uint major)
+/// Spells a problem the way every command reports it.
+public const char[] describePackageImageProblem(PackageImageProblem problem)
 {
-	major = 0;
-	nuint dot = 0;
-	while (dot < value.length && value[dot] != '.') dot++;
-	if (!readPackageVersionPart(value[..dot], out major))
+	switch (problem)
+	{
+		case IMAGE_UNREADABLE: return "package corrupt: it is not a readable .wir";
+		case NOT_A_PACKAGE: return "not a package: the .wir carries no package manifest; write it with `campc package`";
+		case MANIFEST_INVALID: return "manifest invalid: it is malformed or incomplete";
+		case CONTRACT_CAMP: return "contract mismatch: it was built for another Camp language major";
+		case CONTRACT_API: return "contract mismatch: it was built for another camp.api schema major";
+		case CONTRACT_WIR: return "contract mismatch: it was built for another WIR format major";
+		case IMAGE_HASH_MISMATCH: return "lock mismatch: the image's content hash is not the one the lock records";
+		default: return "";
+	}
+}
+
+/// Copies [bytes] into [storage] after what is already used and tells where the copy starts; the copy ends at [used].
+internal bool keepPackageManifestText(char[] storage, nuint* used, const byte[] bytes, out nuint start)
+{
+	start = *used;
+	if (bytes.length > storage.length - *used)
 		return false;
-	uint minor = 0;
-	return dot == value.length || readPackageVersionPart(value[dot + 1..], out minor);
+	for (nuint index = 0; index < bytes.length; index++)
+		storage[start + index] = (char)bytes[index];
+	*used = start + bytes.length;
+	return true;
 }
 
-/// Reads a published `package.ini`.
-/// @remarks The reader is strict like the catalog's: an unknown key or section, a repeated key or a value that does not
-/// parse is `MALFORMED`; `format` other than 1 is `FORMAT_UNSUPPORTED`. A package with no `[requires]` section is
-/// `INCOMPLETE`, because the compiler cannot check contracts it was not told.
-internal PackageManifestStatus readPackageManifest(const char[] text, out scoped(text) PackageManifest manifest)
+/// Spells the content hash of an image's metadata as 64 lowercase hexadecimal characters.
+internal bool copyPackageImageHashText(CampMetadataReader* reader, char[] text)
+{
+	if (text.length < 64 || !reader.getContentHashValid())
+		return false;
+	fixed byte[32] digest = default;
+	if (reader.copyContentHash(digest) != OK)
+		return false;
+	const char[] digits = "0123456789abcdef";
+	for (uint index = 0; index < 32; index++)
+	{
+		text[index * 2] = digits[digest[index] >> 4];
+		text[index * 2 + 1] = digits[digest[index] & 15];
+	}
+	return true;
+}
+
+/// Reads the manifest of a package image.
+/// - image: The package's `.wir`.
+/// - storage: Receives the manifest's texts, at least [PACKAGE_MANIFEST_MAX_BYTES] characters; [manifest] borrows from it.
+/// - manifest: Receives the manifest when it reads.
+/// - verify: Also checks the image's content, WIR semantics and the complete Camp schema; restore and `package verify` ask for it,
+/// ordinary consumption trusts the stored hash and compares it with the lock.
+/// @returns [PackageImageProblem.NONE] when the image holds a complete manifest. A package built for another `camp.api`
+/// schema major is not readable by this compiler at all, which reports `CONTRACT_API`.
+internal PackageImageProblem readPackageManifest(const byte[] image, char[] storage, out scoped(storage) PackageManifest manifest, bool verify = false)
 {
 	manifest = default;
-	bool sawFormat = false;
-	bool sawPackage = false;
-	bool sawRequires = false;
-	bool inRequires = false;
-	bool inPackage = false;
-	bool haveLanguage = false;
-	bool haveSchema = false;
-	bool haveWirFormat = false;
-	nuint position = 0;
-	while (position <= text.length)
+	CampMetadataReadResult opened = readCampMetadata(image, true, verify);
+	if (!opened.succeeded())
+		return opened.status.diagnostic.code == CampMetadataDiagnosticCode.SCHEMA_VERSION_UNSUPPORTED
+			? PackageImageProblem.CONTRACT_API : PackageImageProblem.IMAGE_UNREADABLE;
+	CampMetadataReader metadata = opened.getReader();
+	if (storage.length < 64 + 1 || !copyPackageImageHashText(&metadata, storage[..64]))
+		return PackageImageProblem.IMAGE_UNREADABLE;
+	nuint used = 64;
+	manifest.wirHash = storage[..64];
+	CampMetadataPackageView view;
+	if (!metadata.getPackage(out view))
+		return PackageImageProblem.NOT_A_PACKAGE;
+	nuint at = 0;
+	if (!keepPackageManifestText(storage, &used, view.getName(), out at)) return PackageImageProblem.MANIFEST_INVALID;
+	manifest.name = storage[at..used];
+	if (!keepPackageManifestText(storage, &used, view.getIdentity(), out at)) return PackageImageProblem.MANIFEST_INVALID;
+	manifest.identity = storage[at..used];
+	if (!keepPackageManifestText(storage, &used, view.getVersion(), out at)) return PackageImageProblem.MANIFEST_INVALID;
+	manifest.version = storage[at..used];
+	if (!keepPackageManifestText(storage, &used, view.getProducer(), out at)) return PackageImageProblem.MANIFEST_INVALID;
+	manifest.producer = storage[at..used];
+	if (!keepPackageManifestText(storage, &used, view.getDescription(), out at)) return PackageImageProblem.MANIFEST_INVALID;
+	manifest.description = storage[at..used];
+	if (!keepPackageManifestText(storage, &used, view.getLicense(), out at)) return PackageImageProblem.MANIFEST_INVALID;
+	manifest.license = storage[at..used];
+	if (!keepPackageManifestText(storage, &used, view.getSourceUrl(), out at)) return PackageImageProblem.MANIFEST_INVALID;
+	manifest.sourceUrl = storage[at..used];
+	PackageVersionNumber number;
+	if (!isValidPackageName(manifest.name) || !isValidPackageIdentity(manifest.identity)
+		|| !parsePackageVersion(manifest.version, out number))
+		return PackageImageProblem.MANIFEST_INVALID;
+	nuint usesStart = used;
+	for (uint index = 1; index <= metadata.getUseCount(); index++)
 	{
-		const char[] line;
-		position = nextPackageLine(text, position, out line);
-		if (line.length == 0 || line[0] == '#' || line[0] == ';')
-			continue;
-		if (line[0] == '[')
+		CampMetadataUseView use;
+		if (!metadata.useAt(index, out use))
+			return PackageImageProblem.MANIFEST_INVALID;
+		if (index != 1)
 		{
-			if (packageTextEquals(line, "[package]") && !sawPackage)
-			{
-				sawPackage = true;
-				inPackage = true;
-				inRequires = false;
-			}
-			else if (packageTextEquals(line, "[requires]") && !sawRequires)
-			{
-				sawRequires = true;
-				inRequires = true;
-				inPackage = false;
-			}
-			else
-				return MALFORMED;
-			continue;
+			if (used >= storage.length)
+				return PackageImageProblem.MANIFEST_INVALID;
+			storage[used] = ',';
+			used++;
 		}
-		nuint separator = 0;
-		while (separator < line.length && line[separator] != '=') separator++;
-		if (separator == 0 || separator == line.length || (!inPackage && !inRequires))
-			return MALFORMED;
-		const char[] key = trimPackageText(line[..separator]);
-		const char[] value = trimPackageText(line[separator + 1..]);
-		if (inRequires)
-		{
-			if (packageTextEquals(key, "camp-language"))
-			{
-				if (haveLanguage || !readPackageContractMajor(value, out manifest.contracts.campLanguageMajor))
-					return MALFORMED;
-				haveLanguage = true;
-			}
-			else if (packageTextEquals(key, "camp-api-schema"))
-			{
-				if (haveSchema || !readPackageContractMajor(value, out manifest.contracts.apiSchemaMajor))
-					return MALFORMED;
-				haveSchema = true;
-			}
-			else if (packageTextEquals(key, "wir-format"))
-			{
-				if (haveWirFormat || !readPackageContractMajor(value, out manifest.contracts.wirFormatMajor))
-					return MALFORMED;
-				haveWirFormat = true;
-			}
-			else
-				return MALFORMED;
-			continue;
-		}
-		if (packageTextEquals(key, "format"))
-		{
-			if (sawFormat)
-				return MALFORMED;
-			sawFormat = true;
-			if (!packageTextEquals(value, "1"))
-				return FORMAT_UNSUPPORTED;
-		}
-		else if (packageTextEquals(key, "name"))
-		{
-			if (manifest.name.length != 0 || !isValidPackageName(value))
-				return MALFORMED;
-			manifest.name = value;
-		}
-		else if (packageTextEquals(key, "identity"))
-		{
-			if (manifest.identity.length != 0 || !isValidPackageIdentity(value))
-				return MALFORMED;
-			manifest.identity = value;
-		}
-		else if (packageTextEquals(key, "version"))
-		{
-			PackageVersionNumber number;
-			if (manifest.version.length != 0 || !parsePackageVersion(value, out number))
-				return MALFORMED;
-			manifest.version = value;
-		}
-		else if (packageTextEquals(key, "wir"))
-		{
-			if (manifest.wir.length != 0 || value.length == 0)
-				return MALFORMED;
-			manifest.wir = value;
-		}
-		else if (packageTextEquals(key, "wir-sha256"))
-		{
-			if (manifest.wirHash.length != 0 || !isPackageHashText(value))
-				return MALFORMED;
-			manifest.wirHash = value;
-		}
-		else if (packageTextEquals(key, "use"))
-		{
-			if (manifest.uses.length != 0)
-				return MALFORMED;
-			manifest.uses = value;
-		}
-		else if (packageTextEquals(key, "producer"))
-		{
-			if (manifest.producer.length != 0)
-				return MALFORMED;
-			manifest.producer = value;
-		}
-		else if (!isPackageAuthoringKey(key))
-			return MALFORMED;
+		const byte[] reference = use.getReference();
+		if (reference.length > storage.length - used)
+			return PackageImageProblem.MANIFEST_INVALID;
+		for (nuint character = 0; character < reference.length; character++)
+			storage[used + character] = (char)reference[character];
+		used += reference.length;
 	}
-	if (!sawFormat)
-		return INCOMPLETE;
-	if (manifest.name.length == 0 || manifest.identity.length == 0 || manifest.version.length == 0
-		|| manifest.wir.length == 0 || manifest.wirHash.length == 0 || !sawRequires
-		|| !haveLanguage || !haveSchema || !haveWirFormat)
-		return INCOMPLETE;
-	return OK;
+	manifest.uses = storage[usesStart..used];
+	manifest.contracts = { view.getCampLanguage(), CAMP_API_SCHEMA_MAJOR, Wstn::WIR_FORMAT_MAJOR };
+	return PackageImageProblem.NONE;
 }

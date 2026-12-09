@@ -30,15 +30,15 @@ for name in ext-ansiterm ext-argparser ext-json; do
 	grep -q '^identity=' "$project/package.ini" || { echo "smoke-ext-packages: $name/package.ini has no identity; run campc package once and commit it" >&2; exit 1; }
 	echo "smoke-ext-packages: $name"
 	env -u CAMP_HOME "$campc" package "$project/package.campbuild" -o "$work/out-$name" < /dev/null
-	archive="$(ls "$work/out-$name"/*.campkg)"
-	env -u CAMP_HOME "$campc" package verify "$archive" < /dev/null
-	env -u CAMP_HOME "$campc" package publish "$archive" --to "$work/feed" < /dev/null
+	package="$(ls "$work/out-$name"/*.wir)"
+	env -u CAMP_HOME "$campc" package verify "$package" < /dev/null
+	env -u CAMP_HOME "$campc" package publish "$package" --to "$work/feed" < /dev/null
 	mkdir -p "$work/package-$name" "$work/source-$name"
 	printf -- '--artifact exec\n--name app\n--use %s@0.1\napp.camp\n' "$name" > "$work/package-$name/app.campbuild"
 	printf -- '--artifact exec\n--name app\n--project-reference %s/package.campbuild\napp.camp\n' "$project" > "$work/source-$name/app.campbuild"
 	program "$name" > "$work/package-$name/app.camp"
 	program "$name" > "$work/source-$name/app.camp"
-	env -u CAMP_HOME "$campc" restore "$work/package-$name/app.campbuild" --use-source "local=$work/feed" < /dev/null
+	env -u CAMP_HOME "$campc" restore "$work/package-$name/app.campbuild" --use-source local "$work/feed" < /dev/null
 	set +e
 	(cd "$work/package-$name" && env -u CAMP_HOME "$campc" run app.campbuild < /dev/null > /dev/null); from_package=$?
 	(cd "$work/source-$name" && env -u CAMP_HOME "$campc" run app.campbuild < /dev/null > /dev/null); from_source=$?
@@ -58,7 +58,7 @@ printf -- '--artifact exec\n--name app\n--use ext-ansiterm@0.1\n--use ext-argpar
 for place in package-all source-all; do
 	printf 'using Ext;\n\nexport int main()\n{\n\tstring[] args = default;\n\tconst ArgParseConfig* noConfig = null;\n\tnuint steps = 0;\n\tauto result = parseArgs(args, noConfig, step => { steps++; });\n\tJsonView view = { " true " };\n\tbool moved = AnsiStrings.moveTo(4, 2).compareTo("\\x1B[3;5H") == 0;\n\treturn result.status == OK && steps == 1 && view.isTrue() && moved ? 42 : 1;\n}\n' > "$work/$place/app.camp"
 done
-env -u CAMP_HOME "$campc" restore "$work/package-all/app.campbuild" --use-source "local=$work/feed" < /dev/null
+env -u CAMP_HOME "$campc" restore "$work/package-all/app.campbuild" --use-source local "$work/feed" < /dev/null
 set +e
 (cd "$work/package-all" && env -u CAMP_HOME "$campc" run app.campbuild < /dev/null > /dev/null); from_package=$?
 (cd "$work/source-all" && env -u CAMP_HOME "$campc" run app.campbuild < /dev/null > /dev/null); from_source=$?

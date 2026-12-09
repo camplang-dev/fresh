@@ -426,11 +426,12 @@ never overwrites: an existing `NAME` is reported and left alone. The project run
 `campc restore PROJECT.campbuild [--use-source NAME LOCATION]... [--upgrade [NAME]] [--offline] [--dry-run]` is the one command that
 installs packages. It reads the root module's `--use` directives from the build file and source preludes (a conditional `--use{FORMULA}` counts too, so the lock serves
 every configuration), keeps what `packages.ini` already locks unless `--upgrade` names it, and for every other package selects the
-highest unyanked version a directory feed lists, verifies the archive hash before extraction, the manifest, the Camp, API-schema and
-WIR-format majors and the image's content hash, installs `cache/pkg/NAME/VERSION` by atomic file moves, follows the manifest's `use=`
-list, and writes `packages.ini` last. `--offline` uses only the project's cache; `--dry-run` writes nothing, not even a scratch file.
-A bad cache entry is moved to `cache/pkg/.bad`, never deleted. The per-source catalog serial and every listed archive hash are kept
-in `cache/feeds/SOURCE/NAME`, so a rolled-back catalog or a changed listed hash is refused. `build`, `run` and `test` never restore;
+highest unyanked version a directory feed lists, downloads each package file beside its final place as `NAME.wir.partial` and renames it when its file hash, its manifest, its Camp,
+API-schema and WIR-format majors and its content hash verify (a download that does not verify is deleted after the error is
+reported), installs `packages/NAME/VERSION/NAME.wir`, follows the manifest's `use` list, and writes `packages.ini` last. `--offline`
+uses only the project's `packages` folder; `--dry-run` writes nothing, not even a scratch file. The per-source catalog serial and
+every listed file hash are kept in one file, `packages/feeds.ini`, so a rolled-back catalog or a changed listed hash is refused. A
+`cache/pkg` or `cache/feeds` folder of the older layout is not read; restore says so and leaves it to be deleted. `build`, `run` and `test` never restore;
 a missing or mismatched entry names this command. `--use-source NAME LOCATION` takes two arguments on the command line.
 In a build file or `#build` line, omit `LOCATION` to refer to an already configured source. Feed declarations accumulate.
 Relative locations resolve from the file containing them, or from the working directory on the command line.
@@ -438,16 +439,16 @@ Relative locations resolve from the file containing them, or from the working di
 
 ### Package (B10P.3)
 
-`campc package PROJECT.campbuild [-o DIR] [--dry-run]` builds the project and packs `NAME_VERSION.campkg` (default directory `bin` beside the
-project). The project's `package.ini` beside the build file is the authoring manifest: `name`, `version`, optional `identity`,
-`description`, `license`, `source-url`, `include-source` (every `.camp` and `.campbuild` under the project, as `src/...`) and
-`include-docs` (`docs/**`, `LICENSE`, `README.md`); an unknown or repeated key is refused, so a secret cannot ride along. Hidden
-entries and `bin`, `cache`, `tmp` and `obj` are never packed. A package may not use `--reference` or `--project-reference` (D3): package
-the dependency and `--use` it. The project's `--name` must be the package's name. The archive records no path, time, user or host, so
-the same inputs give the same bytes on every host. A missing `identity` is minted once and written into `package.ini` (queue Q-13) only after the archive has been assembled, so a refused pack leaves the project unchanged;
-`--dry-run` builds nothing and writes nothing.
-`campc package verify ARCHIVE` checks an archive the way restore does. `campc package publish ARCHIVE --to DIR` adds the version to a
-directory feed under an exclusive `.publish` lock file, writing the archive, then the version's catalog line and a new serial, each by
+`campc package PROJECT.campbuild [-o DIR] [--dry-run]` builds the project into `NAME_VERSION.wir` (default directory `bin` beside the
+project), one file: the portable image with the manifest in its `camp.package` metadata set. The project's `package.ini` beside the
+build file is the authoring manifest: `name`, `version`, optional `identity`, `description`, `license` and `source-url`; an unknown or
+repeated key is refused, so a secret cannot ride along. The package holds no source and no documentation. A package may not use
+`--reference` or `--project-reference` (D3): package the dependency and `--use` it. The project's `--name` must be the package's name.
+The file records no path, time, user or host, so the same inputs give the same bytes on every host. The manifest lists every `--use`
+of the build file. A missing `identity` is minted once and written into `package.ini` (queue Q-13) only after the package has been
+built and checked, so a refused pack leaves the project unchanged; `--dry-run` builds nothing and writes nothing.
+`campc package verify FILE.wir` checks a package file the way restore does. `campc package publish FILE.wir --to DIR` adds the version to a
+directory feed under an exclusive `.publish` lock file, writing the package file, then the version's catalog line and a new serial, each by
 atomic move; a published version is never replaced (`version exists`), and a failed publish leaves no partial package.
 `campc package yank NAME VERSION --reason TEXT --in DIR` and `unyank NAME VERSION --in DIR` (both take `--dry-run`) mark a version, which blocks only new selection; locks that already
 name it keep working. `https://` feeds are not available yet (queue Q-12).
@@ -475,11 +476,11 @@ source values report both locations, and repeatable options accumulate.
   declarations and are excluded from executable loading.
 - `--use NAME[@VERSION][:static|:shared|:api]` binds a locked installed package. The CLI
   reads `packages.ini` beside the build file and compares the installed
-  `cache/pkg/NAME/VERSION` payload's identity, version and stored image hash, together with its
+  `packages/NAME/VERSION/NAME.wir` package's identity, version and stored image hash, together with its
   Camp/API-schema/WIR contracts. Reading never restores or downloads a package;
-  an unavailable or invalid payload names `campc restore`. A conditional
+  an unavailable or invalid package names `campc restore`. A conditional
   `--use{FORMULA}` is read only when its final configuration selects it.
-  Manifest `use=` dependencies come from the same lock, each image once.
+  The manifest's `use` dependencies come from the same lock, each image once.
   A command-line `--use` becomes a directive in the command line's build text;
   its lock is in the working directory. Restore reads build files, so record
   that use in a build file before restoring it. `--framework` still waits for B10N.

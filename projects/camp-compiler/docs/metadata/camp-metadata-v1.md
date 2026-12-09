@@ -363,6 +363,25 @@ of `flags` (`CAMP_FLAGS_CONFIGURED`) is set when a configuration named the flag.
 The interface fingerprint includes the rows, so changing a flag's value changes the fingerprint of a module that records
 it. A reader accepts an image with no `camp.flags` set.
 
+## `camp.package` tables
+
+`camp.package` (set tag `0x43504B47`, major 1, minor 0, preservable) makes an image a **package**
+(`design/PACKAGE_CONTRACT_DESIGN.md`): it holds the manifest a restore, a verify and a `--use` read, so a package is one
+`.wir` and nothing else. It is written only by `campc package`; a module built any other way has no such set, and a reader
+accepts an image without it (the image is then a module, not a package).
+
+| ID | Table | Columns |
+|---|---|---|
+| `0x5001` | `package` | `name STRING32`, `version STRING32`, `identity STRING32`, `description STRING32`, `license STRING32`, `source_url STRING32`, `producer STRING32`, `camp_language U32`, `ordinal U32` |
+| `0x5002` | `use` | `reference STRING32`, `ordinal U32` |
+
+`package` has exactly one row. `identity` is the 32 lowercase hexadecimal digits of the package identity, `producer` is the
+tool and its version (`campc/<version>`), and `camp_language` is the Camp language major the package was built for. The
+`camp.api` schema major and the WIR format major of a package are those of the image itself, so the manifest never repeats
+them. `use` has one row per `--use` line of the project's build file, in file order, each as written (`NAME`, `NAME@REQUEST`
+and an optional `:static`, `:shared` or `:api` suffix); `ordinal` is the row's index. The rows are not part of the interface
+fingerprint, but the image's content hash covers them, so a changed manifest is a changed package file.
+
 ## Representative WIRS shape
 
 WIRS represents metadata as exact physical records, so the hexadecimal bytes,
