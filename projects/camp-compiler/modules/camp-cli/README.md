@@ -317,8 +317,11 @@ declaration order remains significant. A separate complete-input key lets `rebui
 a transitive body change. An ordinary `build` recompiles that dependency and relinks programs without compiling
 unchanged consumers. Static archives contain their own objects and are not rewritten for dependency body changes.
 
-Native frontend WIR, object compilation and linking have separate checked success records. A missing or invalid
-object record recompiles; a missing final output or invalid link record relinks with the retained valid objects.
+Native object compilation, linking and the unchanged root action keep their checked decisions together in
+`build/inputs.stamp` inside each native target/profile folder, including static and shared library folders.
+Entries distinguish modules and stages; replacing or invalidating one preserves the others. No root-action
+receipt is written beside the program. A missing or invalid object entry recompiles; a missing final output or
+invalid link entry relinks with the retained valid objects. The C source-delivery tree keeps its completion stamp.
 Shared-runtime copies are checked by content even when compilation and linking are reused, including beside an
 explicit `-o` executable. Private producer input records may be discarded before provider selection. Missing
 publications fail the build; content damage is checked with `--verify`.
