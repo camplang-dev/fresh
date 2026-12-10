@@ -64,11 +64,25 @@ internal bool scalarIntroducesSlot(SemanticSignatureDescriptor signature)
 		&& (flags & (uint)SemanticCallableFlags.OVERRIDE) == 0;
 }
 
+/// A provider owns its virtual slots. A derived class in a consumer starts a separate table.
+internal SemanticTypeId scalarVirtualBase(ScalarLoweringState* state, SemanticTypeId classType)
+{
+	SemanticTypeId baseType = state.types.getBaseClassDefinition(classType);
+	if (baseType.isNone() || !semanticClassInheritsBaseFields(state.types, classType))
+		return (SemanticTypeId)0;
+	SymbolId owner = state.types.getType(classType).symbol;
+	SymbolId baseOwner = state.types.getType(baseType).symbol;
+	DocumentId document = scalarFindSymbol(state, owner).document;
+	DocumentId baseDocument = scalarFindSymbol(state, baseOwner).document;
+	return state.symbols.getDocumentModule(document) == state.symbols.getDocumentModule(baseDocument)
+		? baseType : (SemanticTypeId)0;
+}
+
 internal uint scalarVirtualSlotCount(ScalarLoweringState* state, SemanticTypeId classType)
 {
 	SemanticTypeDescriptor descriptor = state.types.getType(classType);
 	SymbolId owner = descriptor.symbol;
-	SemanticTypeId baseType = state.types.getBaseClassDefinition(classType);
+	SemanticTypeId baseType = scalarVirtualBase(state, classType);
 	uint count = baseType.isNone() ? 0 : scalarVirtualSlotCount(state, baseType);
 	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
 	{
@@ -83,7 +97,7 @@ internal SymbolId scalarVirtualMethodAt(ScalarLoweringState* state, SemanticType
 {
 	SemanticTypeDescriptor descriptor = state.types.getType(classType);
 	SymbolId owner = descriptor.symbol;
-	SemanticTypeId baseType = state.types.getBaseClassDefinition(classType);
+	SemanticTypeId baseType = scalarVirtualBase(state, classType);
 	uint baseCount = baseType.isNone() ? 0 : scalarVirtualSlotCount(state, baseType);
 	if (slot < baseCount)
 		return scalarVirtualMethodAt(state, baseType, slot);
@@ -216,6 +230,12 @@ internal bool scalarRequestImplementation(ScalarLoweringState* state, SemanticSi
 /// Finds the class's vtable pointer, including one in its inherited prefix.
 LoweringFieldId scalarVtableField(ScalarLoweringState* state, SemanticTypeId classType)
 {
+	SemanticTypeId owner = classType;
+	for (SemanticTypeId ancestor = scalarVirtualBase(state, classType);
+		!ancestor.isNone() && scalarClassUsesVtable(state, ancestor);
+		ancestor = scalarVirtualBase(state, ancestor))
+		owner = ancestor;
+	SymbolId vtableSymbol = state.types.getType(owner).symbol;
 	for (uint index = 0; index < state.builder.getAggregateCount(); index++)
 	{
 		LoweringAggregateDescriptor aggregate = state.builder.getAggregate(index);
@@ -223,7 +243,8 @@ LoweringFieldId scalarVtableField(ScalarLoweringState* state, SemanticTypeId cla
 			continue;
 		uint first = aggregate.getFirstField() - 1;
 		for (uint field = first; field < first + aggregate.getFieldCount(); field++)
-			if (state.builder.getField(field).getRole() == LoweringFieldRole.CLASS_VTABLE)
+			if (state.builder.getField(field).getRole() == LoweringFieldRole.CLASS_VTABLE
+				&& state.builder.getField(field).getSymbol() == vtableSymbol)
 				return state.builder.getField(field).getId();
 		break;
 	}
@@ -272,6 +293,12 @@ internal bool scalarBuildVirtualDispatchTableCore(ScalarLoweringState* shared,
 	if (shared.failed || !scalarInstallInterfaceCarriers(shared, failedBody, block, origin,
 		storageType, allocation))
 		return false;
+	return scalarInstallClassVtable(shared, failedBody, block, origin, storageType, allocation);
+}
+
+internal bool scalarInstallClassVtable(ScalarLoweringState* shared, SemanticSignatureId failedBody,
+	LoweringBlockId block, LoweringOriginId origin, SemanticTypeId storageType, LoweringValueId allocation)
+{
 	uint slotCount = scalarVirtualSlotCount(shared, storageType);
 	if (slotCount == 0)
 		return true;
@@ -321,6 +348,57 @@ internal bool scalarBuildVirtualDispatchTableCore(ScalarLoweringState* shared,
 	shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)vtableField);
 	return scalarAppendWrapperVoid(shared, failedBody, block, origin, LoweringOpcode.FIELD_STORE,
 		first, 3);
+}
+
+/// A consumer constructs the provider's base in zeroed storage. The provider supplies its table;
+/// within its own module the most-derived construction has already installed the table.
+internal LoweringBlockId scalarInitializeProviderVtable(ScalarBodyState* state, LoweringBlockId entry)
+{
+	ScalarLoweringState* shared = state.shared;
+	SemanticSignatureId body = state.executable.getOwner();
+	SemanticSignatureDescriptor constructor = shared.signatures.getSignature(body);
+	if (!shared.libraryRoots || constructor.getKind() != SemanticCallableKind.CONSTRUCTOR
+		|| !semanticSymbolIsLinkable(shared.symbols, constructor.getSymbol()))
+		return entry;
+	SemanticTypeId owner = shared.types.findBySymbol(constructor.getOwner());
+	SemanticTypeDescriptor type = shared.types.getType(owner);
+	if (type.getKind() != SemanticTypeKind.CLASS || type.shadowStorage
+		|| scalarVirtualSlotCount(shared, owner) == 0)
+		return entry;
+	scalarPrepareAggregateLayouts(shared, owner);
+	LoweringFieldId field = scalarVtableField(shared, owner);
+	LoweringValueId receiver = scalarReceiverValue(state);
+	if (shared.failed || (uint)field == 0 || (uint)receiver == 0)
+	{
+		if (!shared.failed) scalarFail(shared, INVALID_REFERENCE, body);
+		return entry;
+	}
+	LoweringOriginId origin = state.rootOrigin;
+	LoweringBlockId install = shared.builder.appendBlock(state.body, 0, 0);
+	LoweringBlockId proceed = shared.builder.appendBlock(state.body, 0, 0);
+	SemanticTypeId pointer = shared.types.expansionPointer(shared.types.getVoid()).type;
+	LoweringOperandId first = shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)receiver);
+	shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
+	LoweringValueId table = scalarAppendWrapperValue(shared, body, entry, origin,
+		LoweringOpcode.FIELD_LOAD, LoweringOperationKind.NONE, pointer,
+		LoweringValueCategory.ADDRESS, first, 2);
+	LoweringValueId empty = scalarAppendWrapperValue(shared, body, entry, origin,
+		LoweringOpcode.CONSTANT, LoweringOperationKind.NONE, pointer,
+		LoweringValueCategory.DEFAULT_VALUE, (LoweringOperandId)0, 0);
+	LoweringOperandId compare = shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)table);
+	shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)empty);
+	LoweringValueId missing = scalarAppendWrapperValue(shared, body, entry, origin,
+		LoweringOpcode.COMPARE, LoweringOperationKind.EQUAL, shared.types.getPrimitive(SemanticPrimitiveKind.BOOL),
+		LoweringValueCategory.SCALAR, compare, 2);
+	if (shared.failed || (uint)install == 0 || (uint)proceed == 0
+		|| !scalarAppendWrapperConditionalBranch(shared, body, entry, missing, install, proceed, origin)
+		|| !scalarInstallClassVtable(shared, body, install, origin, owner, receiver))
+	{
+		if (!shared.failed) scalarFail(shared, CAPACITY_EXCEEDED, body);
+		return entry;
+	}
+	scalarEmitBranch(state, install, proceed, origin);
+	return proceed;
 }
 
 internal bool scalarBuildVirtualDispatchTable(ScalarBodyState* state, LoweringBlockId block,
