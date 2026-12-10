@@ -38,6 +38,8 @@ public struct ToolchainTargetRow
 	bool selected;
 	uint nameStart;
 	uint nameLength;
+	/// The target is built under its `unicode` variant, so its C compiler defines `UNICODE` and `_UNICODE`.
+	bool unicode;
 	/// What an ineligible target broke, as text: the failed requirement, or the constraint.
 	fixed char[TOOLCHAIN_DETAIL_CAPACITY] detail;
 	uint detailLength;
@@ -51,6 +53,30 @@ public struct ToolchainTargetSetResult
 }
 
 inline uint TOOLCHAIN_DETAIL_CAPACITY = 192;
+
+// The most variants a tree that serves every target can apply.
+inline uint TOOLCHAIN_PORTABLE_CHOICE_LIMIT = 8;
+
+// The room for one dimension or value name of those variants: the catalog's name capacity.
+inline uint TOOLCHAIN_PORTABLE_NAME_CAPACITY = 64;
+
+// Whether the catalog gives the target [name] a variant with the dimension and value of [choice].
+bool toolchainTargetHasVariant(TargetCatalog* catalog, const char[] name, TargetVariantChoice choice)
+{
+	fixed char[TARGET_CATALOG_NAME_CAPACITY] text = default;
+	for (uint index = 0; index < catalog.variantCount(); index++)
+	{
+		TargetVariantInfo variant = default;
+		uint length = 0;
+		if (!catalog.variantAt(index, out variant) || !variant.copyTargetName(text[..], out length)
+			|| name.compareTo(text[..length]) != 0 || !variant.copyDimensionName(text[..], out length)
+			|| choice.dimension.compareTo(text[..length]) != 0 || !variant.copyName(text[..], out length)
+			|| choice.value.compareTo(text[..length]) != 0)
+			continue;
+		return true;
+	}
+	return false;
+}
 
 // Room for the longest names of the most targets: 64 targets of 64 characters.
 inline uint TOOLCHAIN_TARGET_NAME_CAPACITY = 4096;
@@ -72,6 +98,10 @@ public escaped class ToolchainTargetSet
 	// The caller's context, whose variants apply to its target; owned, with the allocator that holds it.
 	escaped TargetContext* chosen;
 	Allocator* chosenAllocator;
+	// Variants chosen for every target that has them, as dimension and value text, for a tree that serves all targets.
+	fixed char[TOOLCHAIN_PORTABLE_CHOICE_LIMIT * 2 * TOOLCHAIN_PORTABLE_NAME_CAPACITY] choiceText;
+	fixed uint[TOOLCHAIN_PORTABLE_CHOICE_LIMIT * 2] choiceLengths;
+	uint choiceCount;
 
 	ToolchainTargetSet()
 	{
@@ -90,7 +120,62 @@ public escaped class ToolchainTargetSet
 		TargetInfo info;
 		if (this.chosen != null && this.chosen.selectedTargetInfo(out info) && info.identifier().raw() == target.raw())
 			return this.chosen.duplicate();
-		return catalog.createContext(target);
+		if (this.choiceCount == 0)
+			return catalog.createContext(target);
+		fixed char[TARGET_CATALOG_NAME_CAPACITY] name = default;
+		uint nameLength = 0;
+		for (uint index = 0; index < catalog.targetCount(); index++)
+			if (catalog.targetAt(index, out info) && info.identifier().raw() == target.raw())
+				info.copyName(name[..], out nameLength);
+		fixed TargetVariantChoice[TOOLCHAIN_PORTABLE_CHOICE_LIMIT] picked = default;
+		uint pickedCount = 0;
+		for (uint index = 0; index < this.choiceCount; index++)
+		{
+			TargetVariantChoice choice = this.choiceAt(index);
+			if (toolchainTargetHasVariant(catalog, name[..nameLength], choice))
+				picked[pickedCount++] = choice;
+		}
+		return catalog.createContextWithVariants(target, picked[..pickedCount]);
+	}
+
+	// Keeps the variants a tree that serves every target applies to each target that has them.
+	internal bool keepChoices(const TargetVariantChoice[] choices)
+	{
+		if (choices.length > TOOLCHAIN_PORTABLE_CHOICE_LIMIT)
+			return false;
+		for (uint index = 0; index < choices.length; index++)
+		{
+			const char[] dimension = choices[index].dimension;
+			const char[] value = choices[index].value;
+			if (dimension.length > TOOLCHAIN_PORTABLE_NAME_CAPACITY || value.length > TOOLCHAIN_PORTABLE_NAME_CAPACITY)
+				return false;
+			for (nuint at = 0; at < dimension.length; at++)
+				this.choiceText[(nuint)index * 2 * TOOLCHAIN_PORTABLE_NAME_CAPACITY + at] = dimension[at];
+			for (nuint at = 0; at < value.length; at++)
+				this.choiceText[((nuint)index * 2 + 1) * TOOLCHAIN_PORTABLE_NAME_CAPACITY + at] = value[at];
+			this.choiceLengths[index * 2] = (uint)dimension.length;
+			this.choiceLengths[index * 2 + 1] = (uint)value.length;
+		}
+		this.choiceCount = (uint)choices.length;
+		return true;
+	}
+
+	scoped(this) TargetVariantChoice choiceAt(uint index)
+	{
+		nuint dimensionStart = (nuint)index * 2 * TOOLCHAIN_PORTABLE_NAME_CAPACITY;
+		nuint valueStart = ((nuint)index * 2 + 1) * TOOLCHAIN_PORTABLE_NAME_CAPACITY;
+		return { this.choiceText[dimensionStart..dimensionStart + this.choiceLengths[index * 2]],
+			this.choiceText[valueStart..valueStart + this.choiceLengths[index * 2 + 1]] };
+	}
+
+	/// Reports whether a C build of the selected Windows targets defines `UNICODE`, which their build file then asks of
+	/// the compiler.
+	public bool unicodeCharacters()
+	{
+		for (uint index = 0; index < this.rowCount; index++)
+			if (this.rows[index].selected && this.rows[index].profile == MSVC && this.rows[index].unicode)
+				return true;
+		return false;
 	}
 
 	internal bool keepChosen(TargetContext* context, within Allocator* allocator)
@@ -189,6 +274,7 @@ public escaped class ToolchainTargetSet
 /// - requested: Explicitly requested target names, or none for the default set.
 /// - verifyImages: Fully checks input contents by default; false still binds target layouts and requirements.
 /// - chosen: A context whose variants apply to its target; null, and every other target, uses the default variants.
+/// - choices: Variants every target that has them is built under, for a tree that serves all targets.
 /// @returns The status and the owned set. A requested target the catalog lacks, or
 /// one an image does not allow, fails the whole request with that target's row.
 public ToolchainTargetSetResult computeToolchainTargetSet(
@@ -197,12 +283,18 @@ public ToolchainTargetSetResult computeToolchainTargetSet(
 	const TargetAotText[] requested,
 	bool verifyImages = true,
 	TargetContext* chosen = null,
+	const TargetVariantChoice[] choices = default,
 	within Allocator* allocator)
 {
 	ToolchainTargetSet* set = new ToolchainTargetSet();
 	if (set == null)
 		return { RESOURCE_LIMIT, null };
 	if (catalog == null || images.length == 0)
+	{
+		set.fail(INVALID_REQUEST, 0);
+		return { set.outcome(), set };
+	}
+	if (!set.keepChoices(choices))
 	{
 		set.fail(INVALID_REQUEST, 0);
 		return { set.outcome(), set };
@@ -286,6 +378,7 @@ ToolchainEligibility evaluateToolchainTarget(
 	if (!created.succeeded())
 		return NO_NATIVE_BUILD;
 	TargetContext* context = created.context finally delete;
+	row.unicode = context.factEnabled("UNICODE");
 	ToolchainBindTarget bindTarget = makeToolchainBindTarget(context);
 	if (!bindTarget.available)
 		return NO_NATIVE_BUILD;

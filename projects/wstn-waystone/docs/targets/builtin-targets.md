@@ -46,8 +46,11 @@ AOT allows its type and call specifications to exercise compiler binding.
 
 ## Variants and validation
 
-Every Windows target has a `charset` dimension with `ansi` as its default and
-`unicode` as its alternative. The Unicode choice controls `UNICODE`. Windows
+Every Windows target has a `charset` dimension with `ansi` and `unicode`. For
+Windows X86 and X64 `unicode` is the default, as in the bootstrap; `--variant ansi`
+selects ANSI. Windows X16 keeps `ansi` as its default, since Win16 has no wide
+character API. The Unicode choice controls `UNICODE`, and a C build under it passes
+`/DUNICODE /D_UNICODE` to MSVC. Windows
 X16 additionally has a `memory` dimension containing `tiny`, `small`,
 `medium`, `compact`, `large`, and `huge`; `medium` is the default.
 

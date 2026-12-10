@@ -390,14 +390,17 @@ when a build is read, so every target fact is false in `TARGET_EXPRESSION`:
 Request cancellation is injected through the CLI adapter/service boundary; it
 is not a separate user-facing command-line option.
 
-`--variant NAME` selects a variant of the target for `build`, `run` and `test`: on Windows, `unicode` or `ansi` (the
-default). Repeat it to give one for each group of variants. It is also a build-file option and a `#build` option; the
+`--variant NAME` selects a variant of the target for `build`, `run` and `test`: on Windows, `unicode` (the
+default, as in the bootstrap) or `ansi`. Repeat it to give one for each group of variants. It is also a build-file option and a `#build` option; the
 command line's names replace the build file's, which replace those of `#build` lines. The names are looked up on the
 selected target (`--target`, else the host); an unknown name, or two different names of one group, is an error. The root
 project's choice applies to every project it references, whose own `--variant` is not read. A `--variant` takes no
 condition. Portable WIR is the same for every variant, so a `.wir` build only checks the names. A native build with a
 variant that is not the default has its own folder, `bin/<target>_<variant>[_<flags>]_<PROFILE>/`; naming the default
-is the same as naming nothing. `clean` accepts the option and removes every variant's folders.
+is the same as naming nothing. `build --target c99` writes one tree for every target, so its names are looked up among
+the variants of all targets and apply to each target that has them; a name that is every such target's default changes
+nothing, and any other puts the tree in `bin/c99_<variant>[_<flags>]/` and records it in the tree's stamp (`variants
+<names>`), so switching variants never reuses the other's tree. `clean` accepts the option and removes every variant's folders.
 
 `--natural-min BYTES` and `--natural-max BYTES` (2, 4 or 8; default 4 and 8) set the width range a compilation
 assumes for plain `nint` and `nuint`, on every command that compiles. A conversion into `nint` must hold for the
