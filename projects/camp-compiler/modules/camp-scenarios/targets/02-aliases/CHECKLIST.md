@@ -1,3 +1,5 @@
 # Aliases selected by a target fact — `targets/02-aliases/`
 
+The existing **targets-02-01-targetSelectedAliasChecks** also checks selected string encodings through ordinary struct stores and initializers, including both widths and physical terminators (hq#918).
+
 - [x] **targets-02-01-targetSelectedAliasChecks** — An alias that a target fact selects is a second name for its arms: a check that needs the type's pointer-bearing shape accepts the alias when every arm has it (an `escaped` field of the alias, plain or optional) and rejects it when an arm lacks it, as the bootstrap does (tix 6867); a callable newtype ascription accepts a parameter written with the same alias, and rejects other arms, a plain type against an alias, an alias against a plain type and another alias with the same arms (tix 6cb7, tix c833).
