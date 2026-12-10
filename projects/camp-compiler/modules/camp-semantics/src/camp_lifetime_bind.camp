@@ -1214,10 +1214,15 @@ SemanticLifetimeFact lifetimePostfix(
 	}
 	SyntaxNodeDescriptor index = bodyDirectNode(state.tree, node, SyntaxNodeKind.INDEX_POSTFIX, 0);
 	if ((uint)index.id != 0
-		&& bodyDescendantNode(state.tree, index, SyntaxNodeKind.RANGE_EXPRESSION, 0).id == (SyntaxId)0
-		&& (lifetimeTypeIs(state, lifetimeDescribe(state, primary).type, SemanticTypeKind.POINTER)
-			|| lifetimeTypeIs(state, lifetimeDescribe(state, primary).type, SemanticTypeKind.ARRAY)))
-		targetFact.origin |= (uint)SemanticLifetimeOrigin.HELD_CONTENT;
+		&& bodyDescendantNode(state.tree, index, SyntaxNodeKind.RANGE_EXPRESSION, 0).id == (SyntaxId)0)
+	{
+		SemanticTypeId indexedType = lifetimeDescribe(state, primary).type;
+		bool array = lifetimeTypeIs(state, indexedType, SemanticTypeKind.ARRAY);
+		if (array || lifetimeTypeIs(state, indexedType, SemanticTypeKind.POINTER))
+			targetFact.origin |= (uint)SemanticLifetimeOrigin.HELD_CONTENT;
+		if (array)
+			targetFact.origin |= (uint)SemanticLifetimeOrigin.RETAINED_ELEMENT;
+	}
 	return targetFact;
 }
 
@@ -2036,6 +2041,87 @@ bool lifetimeElementStoreSatisfied(SemanticLifetimeFact fact, uint destination)
 		&& !fact.stackAllocated() && (fact.origin & (uint)SemanticLifetimeOrigin.ARRAY_LITERAL) == 0;
 }
 
+/// Finds the ordinary pointer parameter or receiver whose storage is being written, without changing its ABI to out.
+bool lifetimePointerStoreDestination(SemanticBodyBindState* state, SyntaxNodeDescriptor target, out uint position)
+{
+	position = 0;
+	SyntaxNodeDescriptor root = lifetimeStrip(state, target);
+	if (root.kind == SyntaxNodeKind.UNARY_EXPRESSION
+		&& expressionHasUnaryPrefix(state.tree, root, SyntaxOperator.MULTIPLY))
+		root = lifetimeStrip(state, expressionLastChildExpression(state.tree, root));
+	else if (lifetimeFieldReference(state, root))
+		root = lifetimeStrip(state, bodyFirstDirectNode(state.tree, root));
+	else return false;
+	if (root.kind == SyntaxNodeKind.THIS_EXPRESSION)
+	{
+		position = 255;
+		return true;
+	}
+	nuint found = lifetimeFindLocal(state, root);
+	if (found >= state.locals.count || state.locals.at((uint)found).scopeEnd != uint.MAX
+		|| state.locals.at((uint)found).parameterOrdinal == 0) return false;
+	SemanticParameterDescriptor parameter = state.signatures.getParameter(state.signature.id,
+		state.locals.at((uint)found).parameterOrdinal - 1);
+	if (((uint)parameter.getFlags() & (uint)SemanticParameterFlags.OUT) != 0
+		|| !lifetimeTypeIs(state, semanticResolveAlias(state.types, parameter.getType()), SemanticTypeKind.POINTER))
+		return false;
+	position = parameter.getKind() == SemanticParameterKind.THIS ? 255
+		: state.locals.at((uint)found).parameterOrdinal;
+	return true;
+}
+
+/// Reports a rejected ordinary pointer store using its parameter names; only a real source parameter gets a hint.
+bool lifetimeReportPointerStore(SemanticBodyBindState* state, SyntaxNodeDescriptor target,
+	SyntaxNodeDescriptor value, SemanticLifetimeFact fact)
+{
+	uint destination = 0;
+	if (!lifetimePointerStoreDestination(state, target, out destination)) return false;
+	SemanticBodyDiagnostic diagnostic = default;
+	diagnostic.code = SemanticBodyDiagnosticCode.LIFETIME_POINTER_STORE_NO_HINT;
+	diagnostic.body = state.signature.id;
+	diagnostic.location = { state.signature.document, value.span };
+	uint source = 0;
+	if (fact.anchorCount != 0 && fact.anchors[0] == SEMANTIC_LIFETIME_THIS) source = 255;
+	else if (fact.anchorCount != 0 && semanticLifetimeAnchorIsLocal(fact.anchors[0]))
+	{
+		uint index = semanticLifetimeAnchorLocalIndex(fact.anchors[0]);
+		if (index < state.locals.count)
+		{
+			SemanticLocalRecord local = *state.locals.at(index);
+			if (local.scopeEnd == uint.MAX && !local.lambdaParameter) source = local.parameterOrdinal;
+			if (source == 0)
+			{
+				LexedDocument* document = state.tree.getLexedDocument();
+				uint end = bodyTokenIndexAtOrAfter(document, local.declarationSpan.start + local.declarationSpan.length);
+				for (uint token = bodyNameFirst(state, local.name(), bodyTokenIndexAtOrAfter(document, local.declarationSpan.start));
+					token < end; token = bodyNameAfter(state, token))
+				{
+					SyntaxToken nameToken = default;
+					if (document.getToken(token, out nameToken) && bodyTokenEquals(state.tree, nameToken, local.name()))
+					{
+						diagnostic.related = { state.signature.document, nameToken.span };
+						break;
+					}
+				}
+			}
+		}
+	}
+	SyntaxNodeDescriptor stripped = lifetimeStrip(state, value);
+	bool address = stripped.kind == SyntaxNodeKind.UNARY_EXPRESSION
+		&& expressionHasUnaryPrefix(state.tree, stripped, SyntaxOperator.BITWISE_AND);
+	address = address || (fact.origin & ((uint)SemanticLifetimeOrigin.PARAMETER_ADDRESS
+		| (uint)SemanticLifetimeOrigin.IN_ADDRESS)) != 0;
+	if (source != 0 && source != 255 && source != destination && !address
+		&& state.signatures.getParameter(state.signature.id, source - 1).getKind() == SemanticParameterKind.VALUE)
+		diagnostic.code = (fact.origin & (uint)SemanticLifetimeOrigin.RETAINED_ELEMENT) != 0
+			? SemanticBodyDiagnosticCode.LIFETIME_POINTER_STORE_ELEMENT : SemanticBodyDiagnosticCode.LIFETIME_POINTER_STORE;
+	// The low byte names the destination; the next names the source. 255 is the receiver.
+	diagnostic.detail = destination | (source << 8);
+	if (!state.analysis.appendDiagnostic(diagnostic)) state.resourceFailed = true;
+	state.failed = true;
+	return true;
+}
+
 void lifetimeCheckAssignment(SemanticBodyBindState* state, SyntaxNodeDescriptor assignment)
 {
 	if (bodyAssignmentIsCompound(state, assignment))
@@ -2086,8 +2172,9 @@ void lifetimeCheckAssignment(SemanticBodyBindState* state, SyntaxNodeDescriptor 
 			&& relation.getKind() == SemanticLifetimeKind.UNSCOPED
 			&& lifetimeOwnInput(state, fact, valueType, out input))
 		{
-			lifetimeReportOwnInput(state, SemanticBodyDiagnosticCode.LIFETIME_OUT_INPUT,
-				right, left, fact);
+			if (!lifetimeReportPointerStore(state, left, right, fact))
+				lifetimeReportOwnInput(state, SemanticBodyDiagnosticCode.LIFETIME_OUT_INPUT,
+					right, left, fact);
 			lifetimeRecordAssignment(state, left, fact);
 			return;
 		}
@@ -2110,7 +2197,8 @@ void lifetimeCheckAssignment(SemanticBodyBindState* state, SyntaxNodeDescriptor 
 			if (!lifetimeOutParameterStoreSatisfied(state, fact, relation,
 				lifetimePointsIntoOwn(state, right, 0, out ownerOfValue)
 				|| (fact.origin & (uint)SemanticLifetimeOrigin.OWN_MEMORY) != 0))
-				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_OUT_PARAMETER_STORE, right.span);
+				if (!lifetimeReportPointerStore(state, left, right, fact))
+					reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_OUT_PARAMETER_STORE, right.span);
 		}
 		else if (lifetimeIndexParameterTarget(state, left, out anchor))
 		{
@@ -2121,7 +2209,10 @@ void lifetimeCheckAssignment(SemanticBodyBindState* state, SyntaxNodeDescriptor 
 			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_STORAGE, right.span);
 		else if (lifetimeAnchoredTarget(state, left, out anchor)
 			&& !semanticLifetimeOutlivesAnchor(fact, anchor))
-			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ANCHORED_STORAGE, right.span);
+		{
+			if (!lifetimeReportPointerStore(state, left, right, fact))
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ANCHORED_STORAGE, right.span);
+		}
 		else if (lifetimeOuterLocalTarget(state, left, fact))
 			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ANCHORED_STORAGE, right.span);
 	}
