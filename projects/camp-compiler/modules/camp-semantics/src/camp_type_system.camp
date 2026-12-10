@@ -12,6 +12,7 @@ public escaped class SemanticTypeSystem
 	uint typeCount;
 	SemanticTypeDescriptor noType;
 	Table<SemanticTypeId> components;
+	Table<SemanticLifetimeAnnotation> callableLifetimes;
 	Table<SemanticFieldDescriptor> fields;
 	Table<SemanticAliasChoice> aliasChoices;
 	// The arms of every bound-width integer, grouped by type (design note 4.7), and those types in creation order.
@@ -145,6 +146,7 @@ public escaped class SemanticTypeSystem
 			this.lateExtents.release();
 			this.fields.release();
 			this.components.release();
+			this.callableLifetimes.release();
 			for (uint index = 0; index < this.typePages.count; index++)
 				within (this.ownerAllocator) delete this.typePages.at(index).items;
 			this.typePages.release();
@@ -484,6 +486,14 @@ public escaped class SemanticTypeSystem
 		return raw == 0 || raw > this.typeCount ? &this.noType : this.typeSlot(raw - 1);
 	}
 
+	/// Borrows a descriptor through a read-only receiver; descriptor pages never move.
+	internal scoped(this) const SemanticTypeDescriptor* typeView(const this, SemanticTypeId type)
+	{
+		uint raw = type.raw();
+		return raw == 0 || raw > this.typeCount ? &this.noType
+			: &this.typePages.at((raw - 1) / SEMANTIC_TYPE_PAGE_SIZE).items[(raw - 1) % SEMANTIC_TYPE_PAGE_SIZE];
+	}
+
 	/// Returns the kind of one type without copying its descriptor.
 	public SemanticTypeKind typeKind(SemanticTypeId type)
 	{
@@ -504,6 +514,27 @@ public escaped class SemanticTypeSystem
 		? (*this.components.at(index))
 		: (SemanticTypeId)0;
 
+	/// Returns the written result relation of a concrete callable, or an unwritten relation.
+	public SemanticLifetimeAnnotation getCallableResultLifetime(SemanticTypeId type)
+	{
+		const SemanticTypeDescriptor* value = this.typeView(type);
+		return !semanticCallableTypeKind(value.kind) || value.callableLifetimeStart == 0 ? default
+			: *this.callableLifetimes.at(value.callableLifetimeStart - 1);
+	}
+
+	/// Returns parameter [ordinal]'s normalized relation, or an unwritten default relation.
+	public SemanticLifetimeAnnotation getCallableParameterLifetime(SemanticTypeId type, uint ordinal)
+	{
+		const SemanticTypeDescriptor* value = this.typeView(type);
+		return !semanticCallableTypeKind(value.kind) || value.callableLifetimeStart == 0
+			|| ordinal >= value.componentCount ? default
+			: *this.callableLifetimes.at(value.callableLifetimeStart + ordinal);
+	}
+
+	/// Borrows a concrete callable's result and parameter relations until another callable is appended.
+	internal scoped(this) SemanticLifetimeAnnotation[] getCallableLifetimes(SemanticTypeId type) =>
+		this.storedCallableLifetimes(*this.typeView(type));
+
 	/// Reports whether two concrete callable types have the same normalized
 	/// result, parameters, target specifier, and calling convention.
 	public bool callableShapesMatch(SemanticTypeId left, SemanticTypeId right)
@@ -519,6 +550,8 @@ public escaped class SemanticTypeSystem
 			|| first.thrownParameters != second.thrownParameters
 			|| first.withinParameters != second.withinParameters
 			|| first.asyncCompletionError != second.asyncCompletionError
+			|| !semanticCallableCompatibilityLifetimesEqual(this.storedCallableLifetimes(*first),
+				this.storedCallableLifetimes(*second))
 			|| !semanticTextEquals(first.storedAuxiliary, second.storedAuxiliary)
 			|| first.typeSpec().compareTo(second.typeSpec()) != 0
 			|| first.getCallSpecName().compareTo(second.getCallSpecName()) != 0)
@@ -925,7 +958,8 @@ public escaped class SemanticTypeSystem
 		SemanticCallableParameterFlags flags,
 		const char[] typeSpec = default,
 		const char[] callSpec = default,
-		uint prepSlot = 0)
+		uint prepSlot = 0,
+		SemanticLifetimeAnnotation[] lifetimes = default)
 	{
 		if (kind != SemanticTypeKind.FUNCTION && kind != SemanticTypeKind.DELEGATE
 			&& kind != SemanticTypeKind.ONCE && kind != SemanticTypeKind.ASYNC)
@@ -933,6 +967,8 @@ public escaped class SemanticTypeSystem
 		if (prepSlot > parameters.length)
 			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_FUNCTION_PARAMETER,
 				result, prepSlot - 1);
+		if (lifetimes.length != 0 && lifetimes.length != parameters.length + 1)
+			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_TYPE, result);
 		if (typeSpec.length != 0)
 		{
 			if (!this.typeSpecApplies(typeSpec, false, false))
@@ -982,11 +1018,33 @@ public escaped class SemanticTypeSystem
 			|| !this.storeName(callSpec, out candidate.storedCallSpec)
 			|| !this.storeName(high[..highCount], out candidate.storedAuxiliary))
 			return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, result);
-		SemanticTypeId existing = this.findStructural(candidate, parameters);
+		SemanticLifetimeAnnotation[] normalized = stackalloc SemanticLifetimeAnnotation[lifetimes.length];
+		bool written = false;
+		for (uint index = 0; index < lifetimes.length; index++)
+		{
+			if (lifetimes[index].anchorCount > SEMANTIC_LIFETIME_ANCHOR_CAPACITY)
+				return semanticTypeFailure(SemanticDiagnosticCode.INVALID_FUNCTION_PARAMETER, result, index);
+			bool input = index != 0 && !flags.output.contains(index - 1) && !flags.thrownSlots.contains(index - 1);
+			normalized[index] = semanticCanonicalCallableLifetime(lifetimes[index], input);
+			written = written || normalized[index].written();
+		}
+		SemanticLifetimeAnnotation[] relations = written ? normalized : default;
+		SemanticTypeId existing = this.findStructural(candidate, parameters, relations);
 		if (!existing.isNone())
 			return { OperationStatus.OK, existing, default };
 		if (!(within (this.ownerAllocator) this.components.reserve((uint)parameters.length)))
 			return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, result);
+		if (written)
+		{
+			if (!(within (this.ownerAllocator) this.callableLifetimes.reserve((uint)relations.length)))
+				return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, result);
+			candidate.callableLifetimeStart = this.callableLifetimes.count + 1;
+			for (uint index = 0; index < relations.length; index++)
+			{
+				SemanticLifetimeAnnotation relation = relations[index];
+				within (this.ownerAllocator) this.callableLifetimes.append(relation);
+			}
+		}
 		candidate.componentStart = this.components.count;
 		candidate.componentCount = (uint)parameters.length;
 		for (nuint componentIndex = 0; componentIndex < parameters.length; componentIndex++)
@@ -3266,7 +3324,8 @@ public escaped class SemanticTypeSystem
 		|| kind == SemanticTypeKind.GENERIC_PARAMETER || kind == SemanticTypeKind.ALIAS
 		|| kind == SemanticTypeKind.NEWTYPE;
 
-	static uint structuralHash(SemanticTypeDescriptor value, SemanticTypeId[] valueComponents)
+	static uint structuralHash(SemanticTypeDescriptor value, SemanticTypeId[] valueComponents,
+		SemanticLifetimeAnnotation[] lifetimes)
 	{
 		uint hash = 2166136261;
 		hash = (hash ^ (uint)value.kind) * 16777619;
@@ -3283,6 +3342,14 @@ public escaped class SemanticTypeSystem
 		hash = (hash ^ value.thrownParameters) * 16777619;
 		hash = (hash ^ value.withinParameters) * 16777619;
 		if (value.asyncCompletionError) hash = (hash ^ 0x80000000u) * 16777619;
+		for (uint index = 0; index < lifetimes.length; index++)
+		{
+			SemanticLifetimeAnnotation annotation = lifetimes[index];
+			hash = (hash ^ (uint)annotation.kind) * 16777619;
+			hash = (hash ^ annotation.anchorCount) * 16777619;
+			for (uint anchor = 0; anchor < annotation.anchorCount; anchor++)
+				hash = (hash ^ annotation.anchors[anchor]) * 16777619;
+		}
 		for (nuint index = 0; index < valueComponents.length; index++)
 			hash = (hash ^ (uint)valueComponents[index]) * 16777619;
 		const char[] spec = value.typeSpec();
@@ -3329,10 +3396,15 @@ public escaped class SemanticTypeSystem
 	SemanticTypeId[] storedComponents(SemanticTypeDescriptor value) =>
 		this.components.range(value.componentStart, value.componentCount);
 
+	SemanticLifetimeAnnotation[] storedCallableLifetimes(const this, SemanticTypeDescriptor value) =>
+		value.callableLifetimeStart == 0 || !semanticCallableTypeKind(value.kind) ? default
+			: this.callableLifetimes.range(value.callableLifetimeStart - 1, value.componentCount + 1);
+
 	void placeStructural(Table<uint>* table, uint index)
 	{
 		uint slotCount = table.count;
-		uint slot = SemanticTypeSystem.structuralHash(*this.typeSlot(index), this.storedComponents(*this.typeSlot(index)))
+		uint slot = SemanticTypeSystem.structuralHash(*this.typeSlot(index), this.storedComponents(*this.typeSlot(index)),
+			this.storedCallableLifetimes(*this.typeSlot(index)))
 			% slotCount;
 		while (*table.at(slot) != 0)
 			slot = (slot + 1) % slotCount;
@@ -3363,11 +3435,13 @@ public escaped class SemanticTypeSystem
 		}
 	}
 
-	SemanticTypeId findStructural(SemanticTypeDescriptor candidate, SemanticTypeId[] candidateComponents)
+	SemanticTypeId findStructural(SemanticTypeDescriptor candidate, SemanticTypeId[] candidateComponents,
+		SemanticLifetimeAnnotation[] lifetimes = default)
 	{
 		if (this.structuralSlots.count == 0)
 			return (SemanticTypeId)0;
-		uint slot = SemanticTypeSystem.structuralHash(candidate, candidateComponents) % this.structuralSlots.count;
+		if (lifetimes.length == 0) lifetimes = this.storedCallableLifetimes(candidate);
+		uint slot = SemanticTypeSystem.structuralHash(candidate, candidateComponents, lifetimes) % this.structuralSlots.count;
 		while (*this.structuralSlots.at(slot) != 0)
 		{
 			SemanticTypeDescriptor* existing = this.typeSlot((*this.structuralSlots.at(slot)) - 1);
@@ -3382,6 +3456,7 @@ public escaped class SemanticTypeSystem
 				|| existing.thrownParameters != candidate.thrownParameters
 				|| existing.withinParameters != candidate.withinParameters
 				|| existing.asyncCompletionError != candidate.asyncCompletionError
+				|| !semanticCallableLifetimesEqual(this.storedCallableLifetimes(*existing), lifetimes)
 				|| !semanticTextEquals(existing.typeSpec(), candidate.typeSpec())
 				|| !semanticTextEquals(existing.getCallSpecName(),
 					candidate.getCallSpecName())
@@ -3594,7 +3669,9 @@ public escaped class SemanticTypeSystem
 				&& (!appendSemanticDisplayText(destination, offset, value.getCallSpecName())
 					|| !appendSemanticDisplayText(destination, offset, " ")))
 				return false;
-			if (!this.appendDisplay(value.relatedType, destination, offset, depth + 1)
+			bool contextual = value.kind != SemanticTypeKind.FUNCTION;
+			if (!this.appendCallableLifetime(this.getCallableResultLifetime(type), contextual, destination, offset)
+				|| !this.appendDisplay(value.relatedType, destination, offset, depth + 1)
 				|| !appendSemanticDisplayText(destination, offset, "("))
 				return false;
 			for (uint index = 0; index < value.componentCount; index++)
@@ -3614,8 +3691,15 @@ public escaped class SemanticTypeSystem
 					|| (value.isThrownParameter(index)
 						&& !appendSemanticDisplayText(destination, offset, "thrown ")))
 					return false;
-				if (!this.appendDisplay((*this.components.at(value.componentStart + index)), destination, offset, depth + 1))
+				if (!this.appendCallableLifetime(this.getCallableParameterLifetime(type, index), contextual, destination, offset)
+					|| !this.appendDisplay((*this.components.at(value.componentStart + index)), destination, offset, depth + 1))
 					return false;
+				if (value.callableLifetimeStart != 0
+					&& !this.typeRef(this.getComponent(value.componentStart + index)).isCapabilitySlot())
+				{
+					appendSemanticDisplayText(destination, offset, " arg");
+					appendSemanticDisplayUInt(destination, offset, index + (contextual ? 1 : 0));
+				}
 			}
 			return appendSemanticDisplayText(destination, offset, ")");
 		}
@@ -3725,6 +3809,32 @@ public escaped class SemanticTypeSystem
 			return this.appendDisplay(value.relatedType, destination, offset, depth + 1);
 		}
 		return appendSemanticDisplayText(destination, offset, value.name());
+	}
+
+	bool appendCallableLifetime(SemanticLifetimeAnnotation annotation, bool contextual,
+		char[] destination, uint* offset)
+	{
+		if (!annotation.written()) return true;
+		appendSemanticDisplayText(destination, offset, annotation.kind == SemanticLifetimeKind.ESCAPED
+			? "escaped" : annotation.kind == SemanticLifetimeKind.SCOPED ? "scoped" : "unscoped");
+		if (annotation.anchorCount != 0)
+		{
+			appendSemanticDisplayText(destination, offset, "(");
+			for (uint index = 0; index < annotation.anchorCount; index++)
+			{
+				if (index != 0) appendSemanticDisplayText(destination, offset, ", ");
+				uint anchor = annotation.anchors[index];
+				if (anchor == SEMANTIC_CONSTOF_THIS_ANCHOR)
+					appendSemanticDisplayText(destination, offset, "this");
+				else
+				{
+					appendSemanticDisplayText(destination, offset, "arg");
+					appendSemanticDisplayUInt(destination, offset, anchor - 1 + (contextual ? 1 : 0));
+				}
+			}
+			appendSemanticDisplayText(destination, offset, ")");
+		}
+		return appendSemanticDisplayText(destination, offset, " ");
 	}
 }
 
@@ -4351,7 +4461,7 @@ internal bool semanticTextEquals(const char[] left, const char[] right)
 	return true;
 }
 
-bool appendSemanticDisplayText(char[] destination, uint* offset, const char[] text)
+internal bool appendSemanticDisplayText(char[] destination, uint* offset, const char[] text)
 {
 	for (nuint index = 0; index < text.length; index++)
 	{
@@ -4362,7 +4472,7 @@ bool appendSemanticDisplayText(char[] destination, uint* offset, const char[] te
 	return true;
 }
 
-bool appendSemanticDisplayUInt(char[] destination, uint* offset, uint value)
+internal bool appendSemanticDisplayUInt(char[] destination, uint* offset, uint value)
 {
 	fixed char[10] digits = default;
 	uint count = 0;

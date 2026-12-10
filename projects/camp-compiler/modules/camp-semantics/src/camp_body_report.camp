@@ -1,9 +1,29 @@
 namespace Camp;
 
+/// Reports callable-type lifetime failures equally in declarations and local type forms.
+internal bool reportBodyCallableTypeFailure(SemanticBodyBindState* state,
+	SemanticDiagnostic failure, TextSpan fallback)
+{
+	SemanticBodyDiagnosticCode code = SemanticBodyDiagnosticCode.NONE;
+	switch (failure.code)
+	{
+		case UNRESOLVED_LIFETIME_ANCHOR: code = SemanticBodyDiagnosticCode.UNRESOLVED_LIFETIME_ANCHOR; break;
+		case INVALID_LIFETIME_ANCHOR: code = SemanticBodyDiagnosticCode.INVALID_LIFETIME_ANCHOR; break;
+		case THROWN_LIFETIME_ANCHOR: code = SemanticBodyDiagnosticCode.THROWN_LIFETIME_ANCHOR; break;
+		case CIRCULAR_LIFETIME_ANCHOR: code = SemanticBodyDiagnosticCode.CIRCULAR_LIFETIME_ANCHOR; break;
+		case ESCAPED_TYPE_LIFETIME: code = SemanticBodyDiagnosticCode.ESCAPED_TYPE_LIFETIME; break;
+		case RESOURCE_LIMIT: state.resourceFailed = true; return true;
+		default: return false;
+	}
+	reportBodyDiagnostic(state, code, failure.location.span.length != 0 ? failure.location.span : fallback,
+		failure.detail);
+	return true;
+}
+
 internal void reportBodyDiagnostic(
 	SemanticBodyBindState* state,
 	SemanticBodyDiagnosticCode code,
-	TextSpan span)
+	TextSpan span, uint detail = 0)
 {
 	// The same cause at the same place is reported once, however many checks find it.
 	for (uint index = 0; index < state.analysis.getDiagnosticCount(); index++)
@@ -21,11 +41,12 @@ internal void reportBodyDiagnostic(
 			return;
 		}
 	}
-	if (!state.analysis.appendDiagnostic({
-		code,
-		state.signature.id,
-		{ state.signature.document, span },
-	}))
+	SemanticBodyDiagnostic diagnostic = default;
+	diagnostic.code = code;
+	diagnostic.body = state.signature.id;
+	diagnostic.location = { state.signature.document, span };
+	diagnostic.detail = detail;
+	if (!state.analysis.appendDiagnostic(diagnostic))
 		state.resourceFailed = true;
 	state.failed = true;
 }
@@ -182,6 +203,41 @@ internal void reportBodyCopyFailure(
 		}
 	}
 	SemanticTypeKind kind = state.types.typeKind(destination);
+	SemanticTypeId lifetimeSource = semanticCallableCarrier(state.types, bound.type);
+	SemanticSignatureId sourceSignature = default;
+	if (bound.category == SemanticValueCategory.CALLABLE)
+	{
+		sourceSignature = bound.getSelectedSignature();
+		if (sourceSignature.isNone()) sourceSignature = state.signatures.findBySymbol(bound.referencedSymbol);
+		if (!sourceSignature.isNone())
+			lifetimeSource = semanticSignatureCallableShape(state.types, state.signatures, sourceSignature, default,
+				bodyExtensionReferenceRequiresContext(state.signatures, bound)
+					|| state.signatures.signatureRef(sourceSignature).getKind() == SemanticCallableKind.METHOD);
+	}
+	if (semanticCallableTypeKind(kind)
+		&& semanticCallableShapesCompatible(state.types, lifetimeSource, destination, true)
+		&& !semanticCallableShapesCompatible(state.types, lifetimeSource, destination))
+	{
+		SemanticBodyDiagnostic diagnostic = default;
+		diagnostic.code = SemanticBodyDiagnosticCode.CALLABLE_LIFETIME_MISMATCH;
+		diagnostic.body = state.signature.id;
+		diagnostic.location = { state.signature.document, span };
+		diagnostic.sourceType = lifetimeSource;
+		diagnostic.destinationType = destination;
+		diagnostic.detail = bodyCallableLifetimeDifference(state.types, lifetimeSource, destination);
+		if (!sourceSignature.isNone()) diagnostic.subject = state.signatures.signatureRef(sourceSignature).getSymbol();
+		SyntaxNodeDescriptor primary = default;
+		state.tree.findNode(bound.syntax, out primary);
+		SemanticArgumentNames names = semanticBodyCallableArgumentNames(state, primary, bound.type,
+			state.types.typeRef(lifetimeSource));
+		if ((uint)names.written.id != 0)
+			for (uint index = 0; index < state.inputs.length; index++)
+				if (state.inputs[index].tree == names.tree)
+					diagnostic.related = { state.inputs[index].document, names.written.span };
+		if (!state.analysis.appendDiagnostic(diagnostic)) state.resourceFailed = true;
+		state.failed = true;
+		return;
+	}
 	if ((kind == SemanticTypeKind.FUNCTION || kind == SemanticTypeKind.DELEGATE
 			|| kind == SemanticTypeKind.ONCE)
 		&& (bound.category == SemanticValueCategory.CALLABLE
@@ -190,6 +246,31 @@ internal void reportBodyCopyFailure(
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.CALLABLE_SHAPE_MISMATCH, span);
 	else
 		reportBodyConversion(state, span, bound.type, destination);
+}
+
+/// Identifies the first result/parameter difference, including one inside a nested callable.
+uint bodyCallableLifetimeDifference(SemanticTypeSystem* types, SemanticTypeId source, SemanticTypeId destination)
+{
+	SemanticTypeDescriptor from = types.getType(source);
+	SemanticTypeDescriptor to = types.getType(destination);
+	for (uint slot = 0; slot <= from.componentCount; slot++)
+	{
+		SemanticLifetimeAnnotation left = slot == 0 ? types.getCallableResultLifetime(source)
+			: types.getCallableParameterLifetime(source, slot - 1);
+		SemanticLifetimeAnnotation right = slot == 0 ? types.getCallableResultLifetime(destination)
+			: types.getCallableParameterLifetime(destination, slot - 1);
+		if (left.kind == SemanticLifetimeKind.SCOPED) left = default;
+		if (right.kind == SemanticLifetimeKind.SCOPED) right = default;
+		if (left.kind != right.kind || left.anchorCount != right.anchorCount) return slot;
+		for (uint index = 0; index < left.anchorCount; index++)
+			if (left.anchors[index] != right.anchors[index]) return slot;
+		SemanticTypeId fromType = slot == 0 ? from.relatedType : types.getComponent(from.componentStart + slot - 1);
+		SemanticTypeId toType = slot == 0 ? to.relatedType : types.getComponent(to.componentStart + slot - 1);
+		uint variance = slot == 0 || from.isOutParameter(slot - 1)
+			? SEMANTIC_VARIANCE_COVARIANT : SEMANTIC_VARIANCE_CONTRAVARIANT;
+		if (!semanticCallableComponentsCompatible(types, fromType, toType, slot == 0, 0, variance)) return slot;
+	}
+	return 0;
 }
 
 /// Returns the span a failed conversion of the expression at [span] is reported at: the last member name,

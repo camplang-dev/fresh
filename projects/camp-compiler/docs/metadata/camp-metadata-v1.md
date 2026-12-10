@@ -494,6 +494,18 @@ referenced row. A spelling alone is not the declaration's identity.
   has `target_type` null and a `value` row of kind `ALIAS_SPEC` (5): `owner_type` is the alias, `evaluated_bits`
   is the `ordinal` of the relationship it completes, and `source_value` is the spelling. The row has no
   declaration, so it is no member of a declaration; a reader of 1.7 without the kind rejects the table.
+- `CALLABLE_LIFETIME` (version 1.10): `source_type` owns a lifetime of a concrete `fn`, `delegate` or
+  `once` type. The declaration and target references are null. `ordinal` is 0 for the result or the
+  one-based parameter position. The low byte of `flags` is `SCOPED=1`, `UNSCOPED=2` or `ESCAPED=3`;
+  bits 8–31 hold a one-based input position, zero for no anchor, or `0xFFFFFF` for the stored context
+  (`this`, only on `delegate` and `once`). Each member of an anchor union has one row. `escaped`
+  has one row with no anchor. Parameter names do not affect identity: the source projection uses
+  positional `arg0` names for `fn`, and starts at `arg1` for a callable with context. Images carrying
+  these rows mark the owning type with `CALLABLE_LIFETIME=16` and require minor version 10;
+  older readers that verify row semantics reject the unknown type flag or relationship kind.
+  Readers that skip row verification can ignore these additive rows; their source projections
+  do not preserve the callable's lifetime constraints. The declaration-owned
+  `LIFETIME` rows and escaped declaration flags retain their existing meaning.
 
 ### Documentation rows
 
